@@ -1,20 +1,21 @@
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
-import { readdir, rm } from 'node:fs/promises';
+import { readdir } from 'node:fs/promises';
 import { isIP, type Socket } from 'node:net';
-import { join } from 'node:path';
 import { connect as connectTls } from 'node:tls';
+import { createParser } from 'eventsource-parser';
+import { fileTypeFromBuffer } from 'file-type';
 import { Agent, fetch as undiciFetch } from 'undici';
 import { Client } from '@modelcontextprotocol/sdk/client';
 import { SSEClientTransport, SseError } from '@modelcontextprotocol/sdk/client/sse.js';
 import { StreamableHTTPClientTransport, StreamableHTTPError } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { FetchLike } from '@modelcontextprotocol/sdk/shared/transport.js';
-import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
+import { CallToolResultSchema, ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
 import { WORKER_ERROR_CODES, type ServerToolDefinition } from '@abu/protocol/worker';
 import { isAppOnlyTool } from '@/core/mcp/appResources';
 import { coerceNumericArgs, describeMcpTool, toToolResult, type McpCallResult, type McpToolDescription } from '@/core/mcp/toolDefinition';
-import type { ToolResult, ToolResultContent } from '@/types';
+import type { ToolResult } from '@/types';
 import type { EnvDriver, EnvHandle, ExecSession } from '../env/driver';
 import type { EgressProxy } from '../env/egressProxy';
 import { createNodeSecretRedactor } from '../worker/hosts/nodeSecretRedactor';
@@ -31,14 +32,35 @@ import {
 
 /** The timeout of one tool call when the connector sets none, as on the desktop. */
 const CALL_TIMEOUT_MS = 30_000;
-/** Credential values shorter than this are left in texts, where they would match ordinary words. */
-const SECRET_MIN_LENGTH = 4;
+/** Credential values under sensitive names shorter than this are left in texts. */
+const SECRET_MIN_LENGTH = 6;
+/** PIN values of at least this length are treated as credentials. */
+const PIN_SECRET_MIN_LENGTH = 4;
 /** Values of at least this length are treated as credentials regardless of key name. */
 const LONG_SECRET_MIN_LENGTH = 20;
-const SENSITIVE_NAME = /(key|token|secret|auth|password|passwd|pwd|cookie|session|credential|private|signature|sig)/i;
+const SENSITIVE_WORDS = new Set([
+  'key', 'keys',
+  'token', 'tokens',
+  'secret', 'secrets',
+  'auth', 'authorization',
+  'password', 'passwords', 'pass', 'passwd', 'pwd', 'passphrase', 'passphrases',
+  'pin', 'pins',
+  'cookie', 'cookies',
+  'session',
+  'credential', 'credentials',
+  'private',
+  'signature', 'signatures', 'sig',
+]);
+const PIN_WORDS = new Set(['pin', 'pins']);
 const AUTH_SCHEME = /^(?:bearer|basic|token)\s+(\S.*)$/i;
 const ALLOWED_IMAGE_MEDIA_TYPES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+const MAX_IMAGE_BYTES = 6 * 1024 * 1024;
+const MAX_IMAGES_PER_RESULT = 8;
+/** Maximum HTTP response body accepted from an HTTP connector in the daemon. */
+export const MAX_HTTP_RESPONSE_BYTES = 32 * 1024 * 1024;
 const UNSUPPORTED_IMAGE_TEXT = 'This tool returned an unsupported image.';
+const IMAGE_TOO_LARGE_TEXT = 'This tool returned an image larger than 6 MiB.';
+const TOO_MANY_IMAGES_TEXT = 'This tool returned more than 8 images; additional images were omitted.';
 
 type SecretRedactor = ReturnType<typeof createNodeSecretRedactor>;
 
@@ -47,6 +69,8 @@ export interface MigratedConnector { id: string; connector: Connector }
 /** The driver of the connector environment: the probe's driver (envctl or Docker). */
 export interface ConnectorDriver {
   withProbeDirectories<T>(dataDir: string, envId: string, run: () => Promise<T>): Promise<T>;
+  /** Deletes one temporary directory created by `withProbeDirectories` under `base`. */
+  removeProbeDirectory(base: string, envId: string): Promise<void>;
   create(envId: string, opts: Parameters<EnvDriver['create']>[1], signal?: AbortSignal): Promise<EnvHandle>;
   /** The folders in the data directory where `withProbeDirectories` makes an environment's directories. */
   probeDirectories(dataDir: string): string[];
@@ -72,6 +96,8 @@ export interface RunConnectorOptions {
 
 export interface RunConnectors {
   readonly tools: readonly ServerToolDefinition[];
+  /** Number of live connector environments currently held by this attempt. */
+  readonly environmentCount: number;
   /** Fails with `requestDenied` or `outcomeUnknown` (protocol `connector.call`). */
   call(name: string, input: Record<string, unknown>): Promise<ToolResult>;
   /** Redacts connector credentials from daemon-side diagnostic lines. */
@@ -93,8 +119,17 @@ interface StdioSandbox {
   close(): Promise<void>;
 }
 
-function addSecret(target: Set<string>, value: string): void {
-  if (value.length < SECRET_MIN_LENGTH) return;
+function nameWords(name: string): string[] {
+  return name
+    .replace(/([a-z0-9])([A-Z])/gu, '$1_$2')
+    .replace(/([A-Z]+)([A-Z][a-z])/gu, '$1_$2')
+    .split(/[_\-.]+/u)
+    .filter(Boolean)
+    .map(word => word.toLowerCase());
+}
+
+function addSecret(target: Set<string>, value: string, minLength = SECRET_MIN_LENGTH): void {
+  if (value.length < minLength) return;
   target.add(value);
   const encoded = encodeURIComponent(value);
   if (encoded !== value) target.add(encoded);
@@ -106,13 +141,24 @@ function recordCandidate(target: Set<string>, name: string | undefined, value: s
   const trimmed = value.trim();
   const auth = AUTH_SCHEME.exec(trimmed);
   if (auth) {
-    addSecret(target, trimmed);
-    addSecret(target, auth[1].trim());
-    if (value !== trimmed) addSecret(target, value);
+    addSecret(target, trimmed, SECRET_MIN_LENGTH);
+    addSecret(target, auth[1].trim(), SECRET_MIN_LENGTH);
+    if (value !== trimmed) addSecret(target, value, SECRET_MIN_LENGTH);
     return;
   }
-  if ((name !== undefined && SENSITIVE_NAME.test(name)) || value.length >= LONG_SECRET_MIN_LENGTH) {
-    addSecret(target, value);
+  if (name !== undefined) {
+    const words = nameWords(name);
+    if (words.some(word => PIN_WORDS.has(word))) {
+      addSecret(target, value, PIN_SECRET_MIN_LENGTH);
+      return;
+    }
+    if (words.some(word => SENSITIVE_WORDS.has(word))) {
+      addSecret(target, value, SECRET_MIN_LENGTH);
+      return;
+    }
+  }
+  if (value.length >= LONG_SECRET_MIN_LENGTH) {
+    addSecret(target, value, SECRET_MIN_LENGTH);
   }
 }
 
@@ -153,11 +199,34 @@ function isHttpClientError(code: unknown): boolean {
   return typeof code === 'number' && code >= 400 && code < 500;
 }
 
-/** Transport and protocol failures: the connector refused (it answered) or no answer came. */
+/** Redacts string values recursively while keeping object keys intact. */
+function redactStringValues(value: unknown, redact: (text: string) => string, preserveSchemaRequired = false): unknown {
+  if (typeof value === 'string') return redact(value);
+  if (Array.isArray(value)) return value.map(item => redactStringValues(item, redact, preserveSchemaRequired));
+  if (value === null || typeof value !== 'object') return value;
+  const record = value as Record<string, unknown>;
+  const properties = preserveSchemaRequired && record.properties && typeof record.properties === 'object' && !Array.isArray(record.properties)
+    ? record.properties as Record<string, unknown>
+    : undefined;
+  const result: Record<string, unknown> = {};
+  for (const [key, item] of Object.entries(record)) {
+    if (properties && key === 'required' && Array.isArray(item)) {
+      result[key] = item.map(entry =>
+        typeof entry === 'string' && Object.hasOwn(properties, entry) ? entry : redactStringValues(entry, redact, preserveSchemaRequired),
+      );
+      continue;
+    }
+    result[key] = redactStringValues(item, redact, preserveSchemaRequired);
+  }
+  return result;
+}
+
+/** Transport and protocol failures: the connector refused (or the request was never sent) vs outcome unknown. */
 export function connectorCallAnswered(error: unknown): boolean {
   if (error instanceof McpError) return error.code !== ErrorCode.ConnectionClosed && error.code !== ErrorCode.RequestTimeout;
   if (error instanceof StreamableHTTPError || error instanceof SseError) return isHttpClientError(error.code);
   if (error instanceof Error) {
+    if (error.message === 'Not connected') return true;
     const match = /^Error POSTing to endpoint \(HTTP (\d{3})\):/u.exec(error.message);
     if (match) return isHttpClientError(Number(match[1]));
   }
@@ -165,29 +234,49 @@ export function connectorCallAnswered(error: unknown): boolean {
 }
 
 /**
- * Converts a remote MCP tool result into a protocol-valid ToolResult: re-encodes image data
- * as standard base64, replaces unsupported or empty images with explanatory text, and redacts
- * text blocks without touching image payloads.
+ * Converts a remote MCP tool result into a protocol-valid ToolResult: verifies image headers with
+ * `file-type` against declared PNG/JPEG/GIF/WebP types, caps each image at 6 MiB and each result
+ * at 8 images, ignores `structuredContent`, and redacts string values without touching object keys
+ * or image bytes.
  */
-export function sanitizeConnectorResult(raw: McpCallResult, redact: (text: string) => string): ToolResult {
-  const normalized: McpCallResult = raw.content && Array.isArray(raw.content)
-    ? {
-      ...raw,
-      content: raw.content.map((item) => {
-        if (item.type !== 'image') return item;
+export async function sanitizeConnectorResult(raw: McpCallResult, redact: (text: string) => string): Promise<ToolResult> {
+  if (raw.content && Array.isArray(raw.content)) {
+    let acceptedImages = 0;
+    const content: NonNullable<McpCallResult['content']> = [];
+    for (const item of raw.content) {
+      if (item.type === 'image') {
+        if (acceptedImages >= MAX_IMAGES_PER_RESULT) {
+          content.push({ type: 'text', text: TOO_MANY_IMAGES_TEXT });
+          continue;
+        }
         const mediaType = typeof item.mimeType === 'string' ? item.mimeType : '';
         const bytes = typeof item.data === 'string' ? Buffer.from(item.data, 'base64') : Buffer.alloc(0);
-        if (!ALLOWED_IMAGE_MEDIA_TYPES.has(mediaType) || bytes.length === 0) {
-          return { type: 'text', text: UNSUPPORTED_IMAGE_TEXT };
+        if (bytes.length > MAX_IMAGE_BYTES) {
+          content.push({ type: 'text', text: IMAGE_TOO_LARGE_TEXT });
+          continue;
         }
-        return { type: 'image', mimeType: mediaType, data: bytes.toString('base64') };
-      }),
+        if (!ALLOWED_IMAGE_MEDIA_TYPES.has(mediaType) || bytes.length === 0) {
+          content.push({ type: 'text', text: UNSUPPORTED_IMAGE_TEXT });
+          continue;
+        }
+        const detected = await fileTypeFromBuffer(bytes);
+        if (detected?.mime !== mediaType) {
+          content.push({ type: 'text', text: UNSUPPORTED_IMAGE_TEXT });
+          continue;
+        }
+        acceptedImages += 1;
+        content.push({ type: 'image', mimeType: mediaType, data: bytes.toString('base64') });
+        continue;
+      }
+      if (item.type === 'text') {
+        content.push({ ...item, text: redact(item.text ?? '') });
+        continue;
+      }
+      content.push(redactStringValues(item, redact) as NonNullable<McpCallResult['content']>[number]);
     }
-    : raw;
-  const converted = toToolResult(normalized);
-  if (typeof converted === 'string') return redact(converted);
-  return converted.map((block): ToolResultContent =>
-    block.type === 'text' ? { type: 'text', text: redact(block.text) } : block);
+    return toToolResult({ content });
+  }
+  return toToolResult(redactStringValues(raw, redact) as McpCallResult);
 }
 
 function failure(message: string, code: number): Error {
@@ -198,12 +287,190 @@ function portOf(url: { protocol: string; port: string }): number {
   return Number(url.port || (url.protocol === 'https:' ? 443 : 80));
 }
 
+function isEventStream(response: Response): boolean {
+  const header = response.headers.get('content-type');
+  if (!header) return false;
+  return header.split(';', 1)[0].trim().toLowerCase() === 'text/event-stream';
+}
+
+function limitEventStream(
+  body: ReadableStream<Uint8Array>,
+  maxBytes: number,
+  onLimit?: (error: Error) => void,
+): ReadableStream<Uint8Array> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  const step = Math.min(1024 * 1024, Math.max(1, Math.floor(maxBytes / 4)));
+  let pendingBytes = 0;
+  let queuedFragments: Uint8Array[] = [];
+  let queuedBytes = 0;
+  let limitError: Error | undefined;
+  const exceed = () => {
+    limitError ??= new Error(`The connector response exceeded ${maxBytes} bytes`);
+  };
+  const parser = createParser({
+    onEvent(event) {
+      if (Buffer.byteLength(event.data, 'utf8') > maxBytes) exceed();
+      pendingBytes = 0;
+    },
+    onComment(comment) {
+      pendingBytes = Math.max(0, pendingBytes - Buffer.byteLength(comment, 'utf8') - 2);
+    },
+    onRetry(retry) {
+      pendingBytes = Math.max(0, pendingBytes - String(retry).length - 7);
+    },
+    onError(error) {
+      pendingBytes = Math.max(0, pendingBytes - Buffer.byteLength(error.line ?? '', 'utf8') - 1);
+    },
+  });
+  const feedChecked = (bytes: Uint8Array): boolean => {
+    for (let offset = 0; offset < bytes.byteLength; offset += step) {
+      const slice = bytes.subarray(offset, Math.min(offset + step, bytes.byteLength));
+      pendingBytes += slice.byteLength;
+      parser.feed(decoder.decode(slice, { stream: true }));
+      if (limitError || pendingBytes > maxBytes) {
+        exceed();
+        return false;
+      }
+    }
+    return true;
+  };
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) {
+          let flushed: Uint8Array | undefined;
+          if (queuedFragments.length > 0) {
+            flushed = queuedFragments.length === 1 ? queuedFragments[0] : Buffer.concat(queuedFragments, queuedBytes);
+            queuedFragments = [];
+            queuedBytes = 0;
+            if (!feedChecked(flushed)) {
+              onLimit?.(limitError!);
+              controller.error(limitError);
+              return;
+            }
+          }
+          const tail = decoder.decode();
+          if (tail) parser.feed(tail);
+          if (limitError || pendingBytes > maxBytes) {
+            exceed();
+            onLimit?.(limitError!);
+            controller.error(limitError);
+            return;
+          }
+          if (flushed) controller.enqueue(flushed);
+          controller.close();
+          return;
+        }
+        // Hold chunks that contain no line break until a break arrives so the parser does not
+        // re-scan a multi-megabyte incomplete line on every TCP read.
+        if (!value.includes(0x0a) && !value.includes(0x0d)) {
+          if (pendingBytes + queuedBytes + value.byteLength > maxBytes) {
+            exceed();
+            queuedFragments = [];
+            queuedBytes = 0;
+            await reader.cancel(limitError);
+            onLimit?.(limitError!);
+            controller.error(limitError);
+            return;
+          }
+          queuedFragments.push(value);
+          queuedBytes += value.byteLength;
+          continue;
+        }
+        const combined = queuedFragments.length === 0
+          ? value
+          : Buffer.concat([...queuedFragments, value], queuedBytes + value.byteLength);
+        queuedFragments = [];
+        queuedBytes = 0;
+        if (!feedChecked(combined)) {
+          await reader.cancel(limitError);
+          onLimit?.(limitError!);
+          controller.error(limitError);
+          return;
+        }
+        controller.enqueue(combined);
+        return;
+      }
+    },
+    cancel(reason) {
+      queuedFragments = [];
+      queuedBytes = 0;
+      return reader.cancel(reason);
+    },
+  });
+}
+
+/**
+ * Wraps an HTTP response with a size cap: `text/event-stream` responses are checked per event
+ * (each event's `data` and any incomplete buffered content at most `maxBytes`); other responses
+ * are capped across the entire body and rejected upfront when `content-length` exceeds `maxBytes`.
+ */
+export function limitResponseSize(
+  response: Response,
+  maxBytes = MAX_HTTP_RESPONSE_BYTES,
+  onLimit?: (error: Error) => void,
+): Response {
+  if (isEventStream(response)) {
+    if (!response.body || [204, 205, 304].includes(response.status)) return response;
+    return new Response(limitEventStream(response.body, maxBytes, onLimit), {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    });
+  }
+  const lengthHeader = response.headers.get('content-length');
+  if (lengthHeader !== null) {
+    const declared = Number(lengthHeader);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      void response.body?.cancel();
+      const error = new Error(`The connector response exceeded ${maxBytes} bytes`);
+      onLimit?.(error);
+      throw error;
+    }
+  }
+  if (!response.body || [204, 205, 304].includes(response.status)) return response;
+  const reader = response.body.getReader();
+  let received = 0;
+  const limited = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      const { done, value } = await reader.read();
+      if (done) {
+        controller.close();
+        return;
+      }
+      received += value.byteLength;
+      if (received > maxBytes) {
+        const error = new Error(`The connector response exceeded ${maxBytes} bytes`);
+        await reader.cancel(error);
+        onLimit?.(error);
+        controller.error(error);
+        return;
+      }
+      controller.enqueue(value);
+    },
+    cancel(reason) {
+      return reader.cancel(reason);
+    },
+  });
+  return new Response(limited, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
+}
+
 /**
  * The fetch of one HTTP connector: each connection goes through the egress dial, so only a
- * public address is reached, and only the connector's own host, so a redirect elsewhere
- * carries none of its headers.
+ * public address is reached, only the connector's own host, and every response body is capped
+ * at 32 MiB.
  */
-function egressFetch(egress: EgressProxy, origin: URL): { fetch: FetchLike; agent: Agent } {
+function egressFetch(
+  egress: EgressProxy,
+  origin: URL,
+  onLimit?: (error: Error) => void,
+): { fetch: FetchLike; agent: Agent } {
   const agent = new Agent({
     connect: (options, callback) => {
       const open = async (): Promise<Socket> => {
@@ -220,8 +487,10 @@ function egressFetch(egress: EgressProxy, origin: URL): { fetch: FetchLike; agen
       open().then(socket => callback(null, socket), (error: unknown) => callback(error instanceof Error ? error : new Error(String(error)), null));
     },
   });
-  const fetch = ((input: string | URL, init?: RequestInit) =>
-    undiciFetch(input, { ...(init as Parameters<typeof undiciFetch>[1]), dispatcher: agent })) as unknown as FetchLike;
+  const fetch = (async (input: string | URL, init?: RequestInit) => {
+    const response = await undiciFetch(input, { ...(init as Parameters<typeof undiciFetch>[1]), dispatcher: agent });
+    return limitResponseSize(response as unknown as Response, MAX_HTTP_RESPONSE_BYTES, onLimit);
+  }) as unknown as FetchLike;
   return { fetch, agent };
 }
 
@@ -240,7 +509,7 @@ export async function removeLeftoverConnectors(dataDir: string, select: SelectCo
   for (const base of driver.probeDirectories(dataDir)) {
     if (!existsSync(base)) continue;
     for (const name of await readdir(base)) {
-      if (name.startsWith(CONNECTOR_ENVIRONMENT_PREFIX)) await rm(join(base, name), { recursive: true });
+      if (name.startsWith(CONNECTOR_ENVIRONMENT_PREFIX)) await driver.removeProbeDirectory(base, name);
     }
   }
 }
@@ -263,12 +532,19 @@ export async function openRunConnectors(options: RunConnectorOptions): Promise<R
     return redactor;
   });
   const stop = new AbortController();
-  const opening = AbortSignal.any([stop.signal, AbortSignal.timeout(PROBE_TIMEOUT_MS)]);
+  const openingTimeout = AbortSignal.timeout(PROBE_TIMEOUT_MS);
+  const openingController = new AbortController();
+  const abortOpening = () => {
+    if (!openingController.signal.aborted) openingController.abort(openingTimeout.reason);
+  };
+  openingTimeout.addEventListener('abort', abortOpening, { once: true });
+  const opening = AbortSignal.any([stop.signal, openingController.signal]);
   const end = performance.now() + PROBE_TIMEOUT_MS;
   const remaining = () => Math.max(0, Math.ceil(end - performance.now()));
   const httpClients: Client[] = [];
   const agents: Agent[] = [];
   const sandboxes: Array<{ close(): Promise<void> }> = [];
+  const liveSandboxes = new Set<{ close(): Promise<void> }>();
   const entrySandboxes: Array<{ close(): Promise<void> } | undefined> = enabled.map(() => undefined);
 
   let selectedDriver: Promise<ConnectorDriver> | undefined;
@@ -318,10 +594,12 @@ export async function openRunConnectors(options: RunConnectorOptions): Promise<R
         released.resolve();
         // A failure before the environment existed was this connector's failure, logged below.
         await lifetime.then(undefined, (error: unknown) => { if (created) throw error; });
+        liveSandboxes.delete(sandbox);
       }
     })();
     const sandbox = { close };
     sandboxes.push(sandbox);
+    liveSandboxes.add(sandbox);
     entrySandboxes[index] = sandbox;
 
     const env = await handle.promise;
@@ -335,19 +613,33 @@ export async function openRunConnectors(options: RunConnectorOptions): Promise<R
     return { client: stdio.client, close };
   }
 
-  async function connectHttp(connector: HttpConnector): Promise<Client> {
+  async function connectHttp(id: string, connector: HttpConnector, redactor: SecretRedactor): Promise<Client> {
     const url = new URL(connector.url);
-    const { fetch, agent } = egressFetch(options.egress(), url);
+    let activeClient: Client | undefined;
+    let limitHitError: Error | undefined;
+    const closedClients = new WeakSet<Client>();
+    const onLimit = (error: Error) => {
+      const target = activeClient;
+      if (!target || closedClients.has(target)) return;
+      closedClients.add(target);
+      limitHitError = error;
+      options.log(`[connectors] ${redactor.text(connector.name)} (${id}) closed: ${redactor.text(error.message)}`);
+      void target.close();
+    };
+    const { fetch, agent } = egressFetch(options.egress(), url, onLimit);
     agents.push(agent);
     const transportOptions = { fetch, requestInit: connector.headers ? { headers: connector.headers } : undefined };
     // As on the desktop: Streamable HTTP, then the older SSE transport.
     const streamable = new Client({ name: 'Abu', version: '1.0.0' });
+    activeClient = streamable;
     httpClients.push(streamable);
     const streamableError = await streamable.connect(new StreamableHTTPClientTransport(url, transportOptions), { signal: opening, timeout: remaining() })
       .then(() => undefined, (error: unknown) => error);
     if (streamableError === undefined) return streamable;
     await streamable.close();
+    if (closedClients.has(streamable)) throw limitHitError ?? streamableError;
     const sse = new Client({ name: 'Abu', version: '1.0.0' });
+    activeClient = sse;
     httpClients.push(sse);
     await sse.connect(new SSEClientTransport(url, transportOptions), { signal: opening, timeout: remaining() }).then(undefined, (error: unknown) => {
       const text = (value: unknown) => value instanceof Error ? value.message : String(value);
@@ -356,10 +648,14 @@ export async function openRunConnectors(options: RunConnectorOptions): Promise<R
     return sse;
   }
 
-  async function connect(entry: MigratedConnector, index: number): Promise<{ entry: MigratedConnector; client: Client; tools: Awaited<ReturnType<Client['listTools']>>['tools'] }> {
+  async function connect(entry: MigratedConnector, index: number): Promise<{
+    entry: MigratedConnector;
+    client: Client;
+    tools: Awaited<ReturnType<Client['listTools']>>['tools'];
+  }> {
     const client = entry.connector.transport === 'stdio'
       ? (await openStdioSandbox(index, entry.connector)).client
-      : await connectHttp(entry.connector);
+      : await connectHttp(entry.id, entry.connector, redactors[index]);
     const listed = await client.listTools(undefined, { signal: opening, timeout: remaining() });
     return { entry, client, tools: listed.tools };
   }
@@ -367,6 +663,7 @@ export async function openRunConnectors(options: RunConnectorOptions): Promise<R
   let closing: Promise<void> | undefined;
   function closeAll(): Promise<void> {
     return closing ??= (async () => {
+      openingTimeout.removeEventListener('abort', abortOpening);
       stop.abort();
       await settleClosures([
         ...httpClients.map(client => client.close()),
@@ -378,13 +675,19 @@ export async function openRunConnectors(options: RunConnectorOptions): Promise<R
 
   const routes = new Map<string, Route>();
   const failedSandboxes: Array<{ close(): Promise<void> }> = [];
-  const outcomes = await Promise.allSettled(enabled.map((entry, index) => connect(entry, index)));
+  let outcomes: PromiseSettledResult<Awaited<ReturnType<typeof connect>>>[];
+  try {
+    outcomes = await Promise.allSettled(enabled.map((entry, index) => connect(entry, index)));
+  } finally {
+    // Once opening finishes, the 60-second opening timer no longer aborts established environments.
+    openingTimeout.removeEventListener('abort', abortOpening);
+  }
   outcomes.forEach((outcome, index) => {
     const { id, connector } = enabled[index];
     const redactor = redactors[index];
     if (outcome.status === 'rejected') {
       const reason = outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason);
-      options.log(`[connectors] ${connector.name} (${id}) could not connect: ${redactor.text(reason)}`);
+      options.log(`[connectors] ${redactor.text(connector.name)} (${id}) could not connect: ${redactor.text(reason)}`);
       const failedSandbox = entrySandboxes[index];
       if (failedSandbox) failedSandboxes.push(failedSandbox);
       return;
@@ -393,11 +696,18 @@ export async function openRunConnectors(options: RunConnectorOptions): Promise<R
       const description = describeMcpTool(connector.name, tool);
       // App-only tools stay out of the model's tool table, as on the desktop.
       if (isAppOnlyTool(description.ui)) continue;
-      if (options.taken.has(description.name) || routes.has(description.name)) {
-        options.log(`[connectors] ${connector.name} (${id}) left out ${description.name}: another tool of the run has this name`);
+      if (redactor.text(description.name) !== description.name) {
+        options.log(`[connectors] ${redactor.text(connector.name)} (${id}) left out ${redactor.text(description.name)}: tool name contains a connector credential`);
         continue;
       }
-      routes.set(description.name, { client: outcome.value.client, tool: tool.name, description, timeout: connector.timeout ?? CALL_TIMEOUT_MS, redactor });
+      if (options.taken.has(description.name) || routes.has(description.name)) {
+        options.log(`[connectors] ${redactor.text(connector.name)} (${id}) left out ${redactor.text(description.name)}: another tool of the run has this name`);
+        continue;
+      }
+      routes.set(description.name, {
+        client: outcome.value.client, tool: tool.name, description,
+        timeout: connector.timeout ?? CALL_TIMEOUT_MS, redactor,
+      });
     }
   });
 
@@ -411,27 +721,34 @@ export async function openRunConnectors(options: RunConnectorOptions): Promise<R
   const tools: ServerToolDefinition[] = [...routes.values()].map(({ description, redactor }) => ({
     name: description.name,
     description: redactor.text(description.description),
-    // The JSON copy drops undefined keys and converts null-prototype objects from the redactor.
-    inputSchema: JSON.parse(JSON.stringify(
-      redactor.value(JSON.parse(JSON.stringify(description.inputSchema))),
-    )) as ServerToolDefinition['inputSchema'],
+    // Redact string values only so JSON Schema property keys and required names stay valid.
+    inputSchema: redactStringValues(
+      JSON.parse(JSON.stringify(description.inputSchema)),
+      text => redactor.text(text),
+      true,
+    ) as ServerToolDefinition['inputSchema'],
     location: 'server',
     externalEffect: description.externalEffect === 'none' ? 'none' : 'always',
   }));
 
   return {
     tools,
+    get environmentCount() { return liveSandboxes.size; },
     async call(name, input) {
       const route = routes.get(name);
       if (!route) throw failure(`This connector tool was not offered to the run: ${name}`, WORKER_ERROR_CODES.requestDenied);
-      const result = await route.client.callTool(
-        { name: route.tool, arguments: coerceNumericArgs(route.description, input) }, undefined, { timeout: route.timeout },
+      // Call `tools/call` via `client.request` so client-side `outputSchema` mismatches do not
+      // reject a tool call that already ran on the connector.
+      const result = await route.client.request(
+        { method: 'tools/call', params: { name: route.tool, arguments: coerceNumericArgs(route.description, input) } },
+        CallToolResultSchema,
+        { signal: stop.signal, timeout: route.timeout },
       ).then(undefined, (error: unknown) => {
         const reason = route.redactor.text(error instanceof Error ? error.message : String(error));
         const unknown = route.description.externalEffect !== 'none' && !connectorCallAnswered(error);
         throw failure(`Tool call failed: ${reason}`, unknown ? WORKER_ERROR_CODES.outcomeUnknown : WORKER_ERROR_CODES.requestDenied);
       });
-      return sanitizeConnectorResult(result as McpCallResult, text => route.redactor.text(text));
+      return await sanitizeConnectorResult(result as McpCallResult, text => route.redactor.text(text));
     },
     redact(text) {
       let current = text;

@@ -4,7 +4,7 @@ import { once } from 'node:events';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { PassThrough, type Duplex } from 'node:stream';
-import { withProbeDirectory, type DirEntry, type EnvDriver, type EnvHandle, type EnvPath, type ExecSession, type Workspace } from '../../env/driver';
+import { removeProbeDirectory, withProbeDirectory, type DirEntry, type EnvDriver, type EnvHandle, type EnvPath, type ExecSession, type Workspace } from '../../env/driver';
 
 // A task environment for daemon tests on a machine without envctl or Docker: three
 // directories stand in for `/workspace`, `/home/abu` and the read-only
@@ -198,6 +198,10 @@ export class LocalConnectorDriver extends LocalEnvDriver {
 
   withProbeDirectories<T>(dataDir: string, envId: string, run: () => Promise<T>): Promise<T> {
     return withProbeDirectory(path.join(dataDir, 'workspaces'), envId, run);
+  }
+
+  removeProbeDirectory(base: string, envId: string): Promise<void> {
+    return removeProbeDirectory(base, envId);
   }
 
   probeDirectories(dataDir: string): string[] {

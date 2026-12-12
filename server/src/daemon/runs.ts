@@ -133,6 +133,8 @@ interface Attempt {
   deviceTools?: DeviceToolDefinition[];
   /** The attempt's connector connections and environment; closed when the attempt ends. */
   connectors?: RunConnectors;
+  /** Stdio connector environments this attempt plans to start before `connectors` is opened. */
+  plannedConnectorEnvironments: number;
   runId: string;
   conversationId: string;
   source: RunSource;
@@ -687,7 +689,7 @@ export class RunService {
   private takeSlot(runId: string): Attempt {
     const run = this.run(runId);
     const conversationId = run.conversation_id;
-    const attempt: Attempt = { runId, conversationId, source: run.source, started: false, stopRequested: false };
+    const attempt: Attempt = { runId, conversationId, source: run.source, started: false, stopRequested: false, plannedConnectorEnvironments: 0 };
     let recoveryTexts: RecoveryTexts | undefined;
     if (this.options.settings()) {
       const texts = this.texts();
@@ -721,10 +723,28 @@ export class RunService {
     const settings = this.options.settings();
     if (!settings) throw new RunRefusal(SETTINGS_NOT_SYNCED);
     const start = JSON.parse(readFileSync(startFilePath(this.store.dataDir, conversationId, runId), 'utf8')) as StartFile;
+    // A run takes the connectors on the server when it first starts; a change synced later
+    // reaches the next run, and the run's later attempts keep its list.
+    const current = this.options.connectors();
+    if (!start.connectors) {
+      start.connectors = current.map(entry => entry.id);
+      writeStartFile(startFilePath(this.store.dataDir, conversationId, runId), start);
+    }
+    const ids = start.connectors;
+    const selectedConnectors = current.filter(entry => ids.includes(entry.id));
+    attempt.plannedConnectorEnvironments = selectedConnectors.filter(
+      entry => entry.connector.enabled !== false && entry.connector.transport === 'stdio',
+    ).length;
+    const activeConnectorEnvironments = [...this.attempts.values()].reduce(
+      (sum, entry) => sum + (entry.connectors ? entry.connectors.environmentCount : entry.plannedConnectorEnvironments),
+      0,
+    );
     // The run's own paused environment resumes for it: it is counted as running, and its
     // processes (a background command among them) stay.
     const reclaimed = await reclaimForStart({
-      running: this.attempts.size - 1, totalMemoryBytes: this.options.totalMemoryBytes,
+      running: this.attempts.size - 1,
+      connectors: activeConnectorEnvironments,
+      totalMemoryBytes: this.options.totalMemoryBytes,
       paused: this.pausedEnvironments().filter((environment) => environment.conversationId !== conversationId),
     });
     if (this.halted) return;
@@ -743,16 +763,8 @@ export class RunService {
         throw new Error('The stored automation permission ceiling is missing or invalid');
       }
     }
-    // A run takes the connectors on the server when it first starts; a change synced later
-    // reaches the next run, and the run's later attempts keep its list.
-    const current = this.options.connectors();
-    if (!start.connectors) {
-      start.connectors = current.map(entry => entry.id);
-      writeStartFile(startFilePath(this.store.dataDir, conversationId, runId), start);
-    }
-    const ids = start.connectors;
     attempt.connectors = await openRunConnectors({
-      connectors: current.filter(entry => ids.includes(entry.id)),
+      connectors: selectedConnectors,
       taken: new Set(attempt.deviceTools.map(tool => tool.name)),
       egress: () => this.options.egress(conversationId), dataDir: this.store.dataDir, imageVersion: this.options.imageVersion,
       select: this.options.connectorDriver, log: line => console.warn(line),

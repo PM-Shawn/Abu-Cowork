@@ -3,17 +3,21 @@ import { readdir } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { totalmem } from 'node:os';
 import type { Duplex } from 'node:stream';
-import { addAbortSignal } from 'node:stream';
-import { acquireEnvironment, environmentId, validateLimits, withProbeDirectory, type EnvDriver } from './driver';
-import { join } from 'node:path';
+import { acquireEnvironment, environmentId, removeProbeDirectory, validateLimits, withProbeDirectory, type EnvDriver } from './driver';
+import { dirname, join } from 'node:path';
 import { EgressProxy } from './egressProxy';
 import { attachEnvironment } from './frames';
+import { grantTaskFolder } from './taskFolders';
 
 export const envctlSocket = '/run/abu/envctl.sock';
-type Request = { op: string; envId: string; [key: string]: unknown };
+type Request = { op: string; [key: string]: unknown };
 type Reply = Record<string, unknown>;
 /** Usage and limits that envctl reads from the environment's cgroup. */
 export interface CgroupState { bytes: number; memoryMax: string; cpuMax: string; pidsMax: string; oomKills: number }
+
+function abortError(signal: AbortSignal): Error {
+  return Object.assign(new Error('The operation was aborted', { cause: signal.reason }), { name: 'AbortError' });
+}
 
 export async function envctlRequest(wire: Duplex, request: Request): Promise<Reply> {
   let acknowledged = false;
@@ -48,10 +52,23 @@ export async function envctlRequest(wire: Duplex, request: Request): Promise<Rep
 async function action(request: Request, signal?: AbortSignal) {
   signal?.throwIfAborted();
   const wire = createConnection(envctlSocket);
-  if (signal) addAbortSignal(signal, wire);
-  const reply = await envctlRequest(wire, request);
-  wire.end();
-  return reply;
+  const onAbort = () => { wire.destroy(abortError(signal!)); };
+  signal?.addEventListener('abort', onAbort, { once: true });
+  try {
+    const reply = await envctlRequest(wire, request);
+    wire.end();
+    return reply;
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+  }
+}
+
+type Tree = { envId: string } | { workspace: { kind: 'upload' | 'cloudFolder'; id: string } };
+
+/** Grants the abu group access to entries written by the task account before the daemon touches them. */
+export async function envctlGrantAccess(request: Tree): Promise<void> {
+  environmentId('envId' in request ? request.envId : request.workspace.id);
+  await action({ op: 'grantAccess', ...request });
 }
 
 export async function cgroupState(envId: string): Promise<CgroupState> {
@@ -67,7 +84,10 @@ export class RunscDriver implements EnvDriver {
   private readonly proxy: (id: string) => EgressProxy;
   constructor(proxy = (id: string) => new EgressProxy(id)) { this.proxy = proxy; }
   withProbeDirectories<T>(dataDir: string, envId: string, run: () => Promise<T>) {
-    return withProbeDirectory(join(dataDir, 'workspaces'), envId, run);
+    return withProbeDirectory(join(dataDir, 'workspaces'), envId, run, () => grantTaskFolder(dataDir, 'workspaces', envId));
+  }
+  removeProbeDirectory(base: string, envId: string) {
+    return removeProbeDirectory(base, envId, () => grantTaskFolder(dirname(base), 'workspaces', envId));
   }
   probeDirectories(dataDir: string) {
     return [join(dataDir, 'workspaces')];
@@ -85,7 +105,7 @@ export class RunscDriver implements EnvDriver {
   }
   private async createEnvironment(envId: string, opts: Parameters<EnvDriver['create']>[1], signal?: AbortSignal) {
     environmentId(envId);
-    validateLimits(opts.limits, totalmem());
+    validateLimits(opts.limits, totalmem(), opts.imageKind);
     const { workspace, imageVersion, imageKind, limits: { upperBytes, memoryBytes } } = opts;
     signal?.throwIfAborted();
     // Wait for ownership of an in-flight allocation so the probe can always delete it.
@@ -111,17 +131,24 @@ export class RunscDriver implements EnvDriver {
     environmentId(envId);
     signal?.throwIfAborted();
     const wire = createConnection(envctlSocket);
-    if (signal) addAbortSignal(signal, wire);
-    await envctlRequest(wire, { op: 'exec', envId });
-    const perform = async (op: string) => { await action({ op, envId }); };
-    const handle = attachEnvironment(wire, {
-      pause: () => perform('pause'), resume: () => perform('resume'),
-      reclaim: async () => { await perform('stop'); wire.destroy(); },
-      destroy: async () => { await perform('delete'); wire.destroy(); },
-      memoryCurrent: async () => (await cgroupState(envId)).bytes,
-    }, this.proxy(envId));
-    const ready = handle.ready();
-    void ready.then(undefined, error => wire.destroy(error));
-    return { handle, ready };
+    const onAbort = () => { wire.destroy(abortError(signal!)); };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    const detach = () => { signal?.removeEventListener('abort', onAbort); };
+    try {
+      await envctlRequest(wire, { op: 'exec', envId });
+      const perform = async (op: string) => { await action({ op, envId }); };
+      const handle = attachEnvironment(wire, {
+        pause: () => perform('pause'), resume: () => perform('resume'),
+        reclaim: async () => { await perform('stop'); wire.destroy(); },
+        destroy: async () => { await perform('delete'); wire.destroy(); },
+        memoryCurrent: async () => (await cgroupState(envId)).bytes,
+      }, this.proxy(envId));
+      const ready = handle.ready().finally(detach);
+      void ready.then(undefined, error => wire.destroy(error));
+      return { handle, ready };
+    } catch (error) {
+      detach();
+      throw error;
+    }
   }
 }

@@ -198,7 +198,7 @@ impl Runtime {
                 let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
                 if pages <= 0 || page_size <= 0 { return Err(io::Error::other("Cannot determine host memory")); }
                 let total = pages as u64 * page_size as u64;
-                abu_envctl::validate_limits(total, memory_bytes, upper_bytes)?;
+                abu_envctl::validate_limits(image_kind, total, memory_bytes, upper_bytes)?;
                 self.create(env_id, Binding { workspace, image: image_version, image_kind }, total, upper_bytes)?;
             }
             Request::Exec { env_id } => return Ok(Reply::Attach(self.live.get(&env_id).ok_or_else(|| io::Error::other("Environment has no live streams"))?.relay.clone())),
@@ -266,7 +266,7 @@ impl Runtime {
         let fd_path = |file: &File| format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd());
         let workspace_mount = bundle.join("workspace-mount");
         let skills_mount = bundle.join("skills-mount");
-        let config = oci_config(id, workspace_mount.to_str().unwrap(), skills_mount.to_str().unwrap(), envd.to_str().unwrap(), total)?;
+        let config = oci_config(id, workspace_mount.to_str().unwrap(), skills_mount.to_str().unwrap(), envd.to_str().unwrap(), binding.image_kind, total)?;
         persist(&bundle.join("config.json"), &serde_json::to_vec(&config)?)?;
         let options = overlay_options(&lower, bundle);
         let (host, guest) = UnixStream::pair()?;

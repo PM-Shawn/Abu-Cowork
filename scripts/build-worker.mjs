@@ -38,14 +38,15 @@ const sidecarModules = new Set([
 ].map(name => `sidecar/src/${name}.ts`));
 const packages = new Set([
   // Model and HTTP clients, including their authentication and transport dependencies.
-  '@anthropic-ai/sdk', 'undici', 'standardwebhooks', '@stablelib/base64', 'fast-sha256',
+  '@anthropic-ai/sdk', 'undici', 'standardwebhooks', '@stablelib/base64', 'fast-sha256', 'eventsource-parser',
   // Validate device tool inputs and protocol messages, and hash canonical operation arguments.
   '@cfworker/json-schema', 'zod', 'json-canonicalize', 'unicode-case-folding',
   // Extract article text from HTML, including DOM, selector and CSS dependencies.
   '@mozilla/readability', 'linkedom', 'htmlparser2', 'dom-serializer', 'domelementtype', 'domhandler', 'domutils',
   'entities', 'css-select', 'css-what', 'cssom', 'boolbase', 'nth-check', 'uhyphen',
-  // Read documents and archives supplied as task-environment bytes.
-  'fflate', 'geometry-interfaces', 'pdfjs-dist', 'tar', 'xlsx',
+  // Read documents, images and archives supplied as task-environment bytes.
+  'fflate', 'file-type', '@tokenizer/inflate', '@tokenizer/token', 'strtok3', 'token-types', 'uint8array-extras', 'debug', 'ms',
+  'geometry-interfaces', 'pdfjs-dist', 'tar', 'xlsx',
   // Parse resource metadata, match paths, compare text and format command output.
   'yaml', 'semver', 'minimatch', 'balanced-match', 'brace-expansion', 'diff', 'ansi-regex', 'strip-ansi',
 ]);

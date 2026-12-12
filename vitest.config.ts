@@ -18,6 +18,7 @@ export default defineConfig({
       { find: '@modelcontextprotocol/sdk/client/streamableHttp.js', replacement: path.resolve(__dirname, './node_modules/@modelcontextprotocol/sdk/dist/esm/client/streamableHttp.js') },
       { find: '@modelcontextprotocol/sdk/client/sse.js', replacement: path.resolve(__dirname, './node_modules/@modelcontextprotocol/sdk/dist/esm/client/sse.js') },
       { find: '@modelcontextprotocol/sdk/server/streamableHttp.js', replacement: path.resolve(__dirname, './node_modules/@modelcontextprotocol/sdk/dist/esm/server/streamableHttp.js') },
+      { find: '@modelcontextprotocol/sdk/server/sse.js', replacement: path.resolve(__dirname, './node_modules/@modelcontextprotocol/sdk/dist/esm/server/sse.js') },
       { find: '@modelcontextprotocol/sdk/validation/cfworker', replacement: path.resolve(__dirname, './src/test/__mocks__/mcp.ts') },
       // Own stub file (not mcp.ts): test files that vi.mock the client entry would
       // otherwise replace the shared module and drop the notification schemas.

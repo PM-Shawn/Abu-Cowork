@@ -1,12 +1,14 @@
 import { PassThrough } from 'node:stream';
-import { mkdirSync, readdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createConnectorProbe, probeStdioSession, serverConnectorProbe } from './connectors';
+import { connectorEnvironment, createConnectorProbe, probeStdioSession, serverConnectorProbe } from './connectors';
 import { DockerDriver } from '../env/dockerDriver';
 import type { EnvHandle } from '../env/driver';
+import { RunscDriver } from '../env/runscDriver';
+import { setTaskFolderGrant } from '../env/taskFolders';
 import { testDir } from '../testing/fixtures';
 
 describe('connector placement', () => {
@@ -115,6 +117,69 @@ describe('connector placement', () => {
     } finally {
       processExit.resolve(0);
       await server.close();
+    }
+  });
+
+  it('sizes connectorEnvironment at 1 GiB memory and 1 CPU', () => {
+    expect(connectorEnvironment('connector-x', 'v1').limits).toEqual({
+      cpus: 1, pids: 1024, memoryBytes: 2 ** 30, upperBytes: 20 * 2 ** 30,
+    });
+  });
+
+  it('grants access before removing a probe folder under RunscDriver and leaves it when grant fails', async () => {
+    const dir = testDir();
+    mkdirSync(join(dir.path, 'workspaces'));
+    const driver = new RunscDriver();
+    const order: string[] = [];
+    let createdId = '';
+    const gate = Promise.withResolvers<void>();
+    const entered = Promise.withResolvers<void>();
+    vi.spyOn(driver, 'create').mockImplementation(async (envId) => {
+      createdId = envId;
+      const subdir = join(dir.path, 'workspaces', envId, 'cache');
+      mkdirSync(subdir);
+      writeFileSync(join(subdir, 'state'), 'x');
+      return {
+        exec: () => {
+          const stdin = new PassThrough();
+          const stdout = new PassThrough();
+          const stderr = new PassThrough();
+          const exit = Promise.resolve(0);
+          stdout.end();
+          return { stdin, stdout, stderr, exit, terminate: async () => {} };
+        },
+        destroy: async () => {},
+      } as unknown as EnvHandle;
+    });
+    setTaskFolderGrant(async (dataDir, root, id) => {
+      expect(root).toBe('workspaces');
+      expect(existsSync(join(dataDir, root, id))).toBe(true);
+      order.push(`grant:start:${id}`);
+      entered.resolve();
+      await gate.promise;
+      expect(existsSync(join(dataDir, root, id))).toBe(true);
+      order.push(`grant:end:${id}`);
+    });
+    try {
+      const probe = serverConnectorProbe({ dataDir: dir.path }, 'v1-d0', async () => driver);
+      const pending = probe({ transport: 'stdio', name: 'Probed', command: 'node' }).then((result) => {
+        order.push(`removed:${createdId}`);
+        return result;
+      });
+      await entered.promise;
+      await Promise.resolve();
+      expect(existsSync(join(dir.path, 'workspaces', createdId))).toBe(true);
+      gate.resolve();
+      await expect(pending).resolves.toEqual({ status: 'localOnly', reason: 'startupFailed' });
+      expect(order).toEqual([`grant:start:${createdId}`, `grant:end:${createdId}`, `removed:${createdId}`]);
+      expect(readdirSync(join(dir.path, 'workspaces'))).toEqual([]);
+
+      setTaskFolderGrant(async () => { throw new Error('envctl grant failed'); });
+      await expect(probe({ transport: 'stdio', name: 'Denied', command: 'node' })).rejects.toThrow('envctl grant failed');
+      expect(existsSync(join(dir.path, 'workspaces', createdId))).toBe(true);
+    } finally {
+      setTaskFolderGrant(undefined);
+      dir.remove();
     }
   });
 });

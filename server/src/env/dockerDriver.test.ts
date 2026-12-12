@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
 import { afterEach, expect, it, vi } from 'vitest';
 import { DockerDriver } from './dockerDriver';
-import { environmentLimits } from './driver';
+import { connectorEnvironmentLimits, environmentLimits } from './driver';
 import { decodeFrames, encodeFrame } from './frames';
 
 const boundary = vi.hoisted(() => ({ cli: vi.fn(), attach: vi.fn(), stats: vi.fn() }));
@@ -279,7 +279,7 @@ it('rejects live duplicates, changed bindings and containers owned by another ap
   await expect(driver.create('task', opts)).rejects.toThrow('already exists');
   await env.reclaim();
   await expect(driver.create('task', { ...opts, imageVersion: 'v2' })).rejects.toThrow('binding');
-  await expect(driver.create('task', { ...opts, imageKind: 'connector' })).rejects.toThrow('binding');
+  await expect(driver.create('task', { ...opts, imageKind: 'connector', limits: connectorEnvironmentLimits() })).rejects.toThrow('binding');
   labels['org.abu.environment'] = 'someone-else';
   await expect(driver.open('task')).rejects.toThrow('Unexpected Docker container');
 });
@@ -325,4 +325,38 @@ it('lists environments by their label and removes one by its container identifie
   label = 'someone-else';
   await expect(driver.remove('connector-a')).rejects.toThrow('Unexpected Docker container');
   expect(calls.at(-1)).toEqual(['container', 'inspect', 'connector-a']);
+});
+
+it('keeps the environment wire open when the creation signal aborts after create succeeded', async () => {
+  const f = fixture();
+  const abort = new AbortController();
+  const env = await f.driver.create('long-lived', f.opts, abort.signal);
+  try {
+    abort.abort(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
+    expect(await env.file.list({ root: 'home', path: '.' })).toEqual([]);
+  } finally {
+    await env.destroy();
+  }
+});
+
+it('creates and verifies a connector container with 1 CPU and 1 GiB memory', async () => {
+  const f = fixture();
+  f.host.NanoCpus = 1e9;
+  f.host.Memory = 2 ** 30;
+  f.host.MemorySwap = 2 ** 30;
+  const connectorOpts = {
+    workspace: { kind: 'empty' as const, id: 'files' },
+    imageVersion: 'v1',
+    imageKind: 'connector' as const,
+    limits: { cpus: 1 as const, pids: 1024 as const, memoryBytes: 2 ** 30, upperBytes: 20 * 2 ** 30 },
+  };
+  const env = await f.driver.create('connector-limits', connectorOpts);
+  try {
+    expect(await env.file.list({ root: 'home', path: '.' })).toEqual([]);
+    const binding = JSON.parse(f.labels['org.abu.binding']) as string[];
+    expect(binding).toContain('--cpus=1');
+    expect(binding).toContain(`--memory=${2 ** 30}`);
+  } finally {
+    await env.destroy();
+  }
 });

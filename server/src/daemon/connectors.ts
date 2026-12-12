@@ -1,13 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
-import { totalmem } from 'node:os';
 import { Client } from '@modelcontextprotocol/sdk/client';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { methods } from '@abu/protocol';
 import type { DeviceToolDefinition } from '@abu/protocol/worker';
 import type { z } from 'zod';
-import { CONNECTOR_ENVIRONMENT_PREFIX, environmentLimits, proxyEnvironment, type EnvHandle, type ExecSession } from '../env/driver';
+import { CONNECTOR_ENVIRONMENT_PREFIX, connectorEnvironmentLimits, proxyEnvironment, type EnvHandle, type ExecSession } from '../env/driver';
 import { permittedAddresses } from '../env/egressProxy';
 import { selectProbeDriver } from '../env/select';
 import type { Store } from '../store/store';
@@ -100,9 +99,9 @@ export function createConnectorProbe(deps: {
   };
 }
 
-/** A connector environment: no task folder, the connector image of `imageVersion`. */
+/** A connector environment: no task folder, the connector image of `imageVersion`, capped at 1 CPU and 1 GiB. */
 export function connectorEnvironment(id: string, imageVersion: string) {
-  return { workspace: { kind: 'empty' as const, id }, imageVersion, imageKind: 'connector' as const, limits: environmentLimits(totalmem()) };
+  return { workspace: { kind: 'empty' as const, id }, imageVersion, imageKind: 'connector' as const, limits: connectorEnvironmentLimits() };
 }
 
 /** Starts a stdio connector in its environment; its credentials reach that process alone. */

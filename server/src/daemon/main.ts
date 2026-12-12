@@ -16,7 +16,9 @@ import { defaultVersions, startLinkServices, type LinkServices } from '../link/s
 import type { ServerVersions } from '../link/session';
 import type { EnvDriver } from '../env/driver';
 import { EgressProxy } from '../env/egressProxy';
+import { envctlGrantAccess, RunscDriver } from '../env/runscDriver';
 import { selectEnvDriver, selectProbeDriver } from '../env/select';
+import { setTaskFolderGrant } from '../env/taskFolders';
 import { AdminError, prepareAdminDirectory, startAdminSocket, type AdminHandler, type AdminSocket } from './adminSocket';
 import { listDeviceTools } from './connectors';
 import { registerRunMethods, RunService } from './runs';
@@ -183,8 +185,13 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
   let link = await startLink();
   const localWebhook = options.runs && options.webhookOrigin ? createWebhookServer(webhooks) : undefined;
   if (options.runs) {
+    const envDriver = options.runs.envDriver(options.dataDir);
+    // Set before RunService.start so leftover connector directories can request grantAccess on startup.
+    setTaskFolderGrant(envDriver instanceof RunscDriver
+      ? (_dataDir, root, id) => envctlGrantAccess({ workspace: { kind: root === 'cloud-folders' ? 'cloudFolder' : 'upload', id } })
+      : undefined);
     runs = await RunService.start({
-      store, events: () => link.events, envDriver: options.runs.envDriver(options.dataDir), imageVersion: options.runs.imageVersion,
+      store, events: () => link.events, envDriver, imageVersion: options.runs.imageVersion,
       cpus: availableParallelism(), totalMemoryBytes: totalmem(),
       workerPath: options.runs.workerPath, resourceDir: options.runs.resourceDir,
       // What the paired desktops synced, read again for each run.

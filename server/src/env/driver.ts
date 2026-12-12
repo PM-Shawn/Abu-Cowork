@@ -5,7 +5,7 @@ import { join } from 'node:path';
 export interface Workspace { kind: 'upload' | 'cloudFolder' | 'empty'; id: string }
 /** Tasks run in the task image, connector probes in the connector image of the same version. */
 export type ImageKind = 'task' | 'connector';
-export interface Limits { cpus: 2; memoryBytes: number; pids: 1024; upperBytes: number }
+export interface Limits { cpus: 1 | 2; memoryBytes: number; pids: 1024; upperBytes: number }
 export interface ExecSession {
   stdin?: Writable;
   stdout: Readable;
@@ -39,15 +39,26 @@ export interface EnvDriver {
   open(envId: string): Promise<EnvHandle>;
 }
 
-export async function withProbeDirectory<T>(base: string, id: string, run: (path: string) => Promise<T>) {
+export async function removeProbeDirectory(base: string, id: string, beforeRemove?: () => Promise<void>): Promise<void> {
+  const path = join(base, environmentId(id));
+  await beforeRemove?.();
+  await rm(path, { recursive: true });
+}
+
+/**
+ * A folder that lives as long as `run`. Like every task folder the daemon makes, it is setgid so
+ * entries created inside keep the daemon's group. `beforeRemove` runs before removal whether `run`
+ * succeeded or threw.
+ */
+export async function withProbeDirectory<T>(base: string, id: string, run: (path: string) => Promise<T>, beforeRemove?: () => Promise<void>) {
   const path = join(base, environmentId(id));
   await mkdir(base, { recursive: true, mode: 0o770 });
   await mkdir(path, { mode: 0o770 });
   try {
-    await chmod(path, 0o770);
+    await chmod(path, 0o2770);
     return await run(path);
   } finally {
-    await rm(path, { recursive: true });
+    await removeProbeDirectory(base, id, beforeRemove);
   }
 }
 
@@ -93,9 +104,17 @@ export function acquireEnvironment(key: string, acquire: () => Promise<EnvHandle
 }
 
 const gib = 2 ** 30;
+export const CONNECTOR_MEMORY_BYTES = gib;
+export const CONNECTOR_CPUS = 1 as const;
+
 export function environmentLimits(totalBytes: number): Limits {
   if (!Number.isSafeInteger(totalBytes) || totalBytes <= gib) throw new RangeError('Insufficient host memory');
   return { cpus: 2, pids: 1024, memoryBytes: Math.min(4 * gib, totalBytes - gib), upperBytes: 20 * gib };
+}
+
+/** Fixed resource cap for a connector environment: 1 CPU and 1 GiB memory. */
+export function connectorEnvironmentLimits(): Limits {
+  return { cpus: CONNECTOR_CPUS, pids: 1024, memoryBytes: CONNECTOR_MEMORY_BYTES, upperBytes: 20 * gib };
 }
 
 /** Every connector environment's id starts with it, in a probe and in a run. */
@@ -111,8 +130,9 @@ export function environmentId(value: string): string {
   return value;
 }
 
-export function validateLimits(limits: Limits, totalBytes: number) {
-  const expected = environmentLimits(totalBytes);
+export function validateLimits(limits: Limits, totalBytes: number, imageKind: ImageKind = 'task') {
+  const host = environmentLimits(totalBytes);
+  const expected = imageKind === 'connector' ? connectorEnvironmentLimits() : host;
   if (limits.cpus !== expected.cpus || limits.pids !== expected.pids || limits.memoryBytes !== expected.memoryBytes ||
       !Number.isSafeInteger(limits.upperBytes) || limits.upperBytes < 64 * 2 ** 20 || limits.upperBytes > expected.upperBytes) {
     throw new RangeError('Invalid environment limits');

@@ -1,13 +1,20 @@
-import { acquireEnvironment, environmentId, environmentLimits, proxyEnvironment, validateLimits, withProbeDirectory, type EnvDriver, type EnvHandle, type ImageKind, type Workspace } from './driver';
+import {
+  acquireEnvironment, connectorEnvironmentLimits, CONNECTOR_MEMORY_BYTES, environmentId, environmentLimits,
+  proxyEnvironment, removeProbeDirectory, validateLimits, withProbeDirectory, type EnvDriver, type EnvHandle, type ImageKind, type Workspace,
+} from './driver';
 import { chmod, lstat, mkdir, readdir, rename, rm } from 'node:fs/promises';
 import { posix } from 'node:path';
 import { execFile, spawn } from 'node:child_process';
 import { parseArgs, promisify } from 'node:util';
 import { get } from 'node:http';
-import { addAbortSignal, duplexPair } from 'node:stream';
+import { duplexPair } from 'node:stream';
 import { json } from 'node:stream/consumers';
 import { attachEnvironment } from './frames';
 import { EgressProxy } from './egressProxy';
+
+function abortError(signal: AbortSignal): Error {
+  return Object.assign(new Error('The operation was aborted', { cause: signal.reason }), { name: 'AbortError' });
+}
 
 export function taskRuntime(configured: string | undefined, installed: readonly string[]): 'runsc' | 'runc' {
   if (configured !== 'runsc' && configured !== 'runc') throw new Error('ABU_TASK_RUNTIME must specify runsc or runc');
@@ -35,7 +42,8 @@ export function dockerCreateArgs(
   id: string, runtime: 'runsc' | 'runc', version: string, imageKind: ImageKind, workspace: Workspace,
   totalBytes: number, supportsQuota: boolean, data: DataMount = { hostDirectory: '/var/lib/abu' }, upperBytes = 20 * 2 ** 30,
 ): string[] {
-  const { memoryBytes, cpus, pids } = environmentLimits(totalBytes);
+  const hostLimits = environmentLimits(totalBytes);
+  const { memoryBytes, cpus, pids } = imageKind === 'connector' ? connectorEnvironmentLimits() : hostLimits;
   if (runtime !== 'runsc' && runtime !== 'runc') throw new Error('Invalid task runtime');
   if (imageKind !== 'task' && imageKind !== 'connector') throw new Error('Invalid image kind');
   if (!['upload', 'empty', 'cloudFolder'].includes(workspace.kind)) throw new Error('Invalid workspace kind');
@@ -94,9 +102,12 @@ function verifyConfig(container: Container, runtime: string) {
   const networks = Object.keys(container.NetworkSettings.Networks ?? {});
   check('Networks', networks.every(name => name === 'none') &&
     (!['running', 'paused'].includes(container.State.Status) || networks.length === 1));
-  check('Memory', host.Memory > 0 && String(host.Memory) === values.memory);
+  const image = args.at(-1) ?? '';
+  const isConnector = image.startsWith('abu-connector:');
+  const expectedCpus = isConnector ? 1 : 2;
+  check('Memory', host.Memory > 0 && String(host.Memory) === values.memory && (!isConnector || host.Memory === CONNECTOR_MEMORY_BYTES));
   check('MemorySwap', host.MemorySwap === host.Memory && String(host.MemorySwap) === values['memory-swap']);
-  check('NanoCpus', host.NanoCpus === 2e9 && values.cpus === '2');
+  check('NanoCpus', host.NanoCpus === expectedCpus * 1e9 && values.cpus === String(expectedCpus));
   check('PidsLimit', host.PidsLimit === 1024 && values['pids-limit'] === '1024');
   const storage = Object.entries(host.StorageOpt ?? {});
   check('StorageOpt', values['storage-opt'] === undefined ? !storage.length :
@@ -163,6 +174,9 @@ export class DockerDriver implements EnvDriver {
         return await run();
       }));
   }
+  removeProbeDirectory(base: string, id: string) {
+    return removeProbeDirectory(base, id);
+  }
   probeDirectories(dataDir: string) {
     return [posix.join(dataDir, 'workspaces'), posix.join(dataDir, 'envs')];
   }
@@ -224,7 +238,7 @@ export class DockerDriver implements EnvDriver {
   }
 
   private async createContainer(id: string, opts: Parameters<EnvDriver['create']>[1], signal?: AbortSignal) {
-    validateLimits(opts.limits, this.total);
+    validateLimits(opts.limits, this.total, opts.imageKind);
     const args = dockerCreateArgs(id, this.runtime, opts.imageVersion, opts.imageKind, opts.workspace, this.total, this.quota, this.mount, opts.limits.upperBytes);
     const binding = JSON.stringify(args);
     args.splice(-1, 0, '--label', taskLabel + '=' + id, '--label', bindingLabel + '=' + binding);
@@ -332,8 +346,20 @@ export class DockerDriver implements EnvDriver {
     }, new EgressProxy(id));
     const ready = handle.ready();
     void ready.then(undefined, error => wire.destroy(error));
-    if (signal) addAbortSignal(signal, wire);
-    if (attached) { attach(); await ready; }
+    if (attached) {
+      const onAbort = () => { wire.destroy(abortError(signal!)); };
+      if (signal?.aborted) {
+        onAbort();
+        await ready;
+      }
+      signal?.addEventListener('abort', onAbort, { once: true });
+      try {
+        attach();
+        await ready;
+      } finally {
+        signal?.removeEventListener('abort', onAbort);
+      }
+    }
     return handle;
   }
 }

@@ -67,8 +67,20 @@ pub fn read_request(reader: impl io::BufRead) -> io::Result<Request> {
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-pub fn validate_limits(total: u64, memory: u64, upper: u64) -> io::Result<()> {
-    if memory != memory_limit(total)? { return Err(io::Error::other("Incorrect memory limit")); }
+/// Fixed memory cap (1 GiB) for a connector environment.
+pub const CONNECTOR_MEMORY_LIMIT: u64 = 1 << 30;
+
+pub fn limits_for(image_kind: ImageKind, total: u64) -> io::Result<(u64, i64)> {
+    let task_memory = memory_limit(total)?;
+    match image_kind {
+        ImageKind::Task => Ok((task_memory, 200_000)),
+        ImageKind::Connector => Ok((CONNECTOR_MEMORY_LIMIT, 100_000)),
+    }
+}
+
+pub fn validate_limits(image_kind: ImageKind, total: u64, memory: u64, upper: u64) -> io::Result<()> {
+    let (expected_memory, _) = limits_for(image_kind, total)?;
+    if memory != expected_memory { return Err(io::Error::other("Incorrect memory limit")); }
     if !((64 << 20)..=(20 << 30)).contains(&upper) { return Err(io::Error::other("Invalid upper directory quota")); }
     Ok(())
 }
@@ -173,7 +185,8 @@ pub fn memory_limit(total: u64) -> io::Result<u64> {
     Ok((total - (1 << 30)).min(4 << 30))
 }
 
-pub fn oci_config(env_id: &Id, workspace: &str, skills: &str, envd: &str, total: u64) -> io::Result<serde_json::Value> {
+pub fn oci_config(env_id: &Id, workspace: &str, skills: &str, envd: &str, image_kind: ImageKind, total: u64) -> io::Result<serde_json::Value> {
+    let (memory, cpu_quota) = limits_for(image_kind, total)?;
     let mut env = vec!["HOME=/home/abu".to_string(), "USER=abu".into(), "LANG=C.UTF-8".into(),
         "PATH=/home/abu/.local/bin:/opt/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into(),
         "NPM_CONFIG_GLOBALCONFIG=/etc/npmrc".into(), "NODE_USE_ENV_PROXY=1".into(), "PLAYWRIGHT_BROWSERS_PATH=/opt/playwright".into()];
@@ -199,6 +212,6 @@ pub fn oci_config(env_id: &Id, workspace: &str, skills: &str, envd: &str, total:
         ],
         "linux":{"namespaces":[{"type":"pid"},{"type":"mount"},{"type":"ipc"},{"type":"uts"},{"type":"network"}],
             "cgroupsPath":format!("/system.slice/abu-envctl.service/{}",env_id.get()),
-            "resources":{"cpu":{"period":100000,"quota":200000},"memory":{"limit":memory_limit(total)?,"swap":memory_limit(total)?},"pids":{"limit":1024}}}
+            "resources":{"cpu":{"period":100000,"quota":cpu_quota},"memory":{"limit":memory,"swap":memory},"pids":{"limit":1024}}}
     }))
 }

@@ -1,5 +1,5 @@
 import * as fs from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { once } from 'node:events';
 import { connect } from 'node:net';
@@ -32,6 +32,10 @@ const scratch = path.join(process.cwd(), '.agent', 'daemon-connector-tests');
 const workerPath = path.join(scratch, 'worker.mjs');
 const stdioServerPath = path.join(scratch, 'stdio-connector.cjs');
 const stdioEnvServerPath = path.join(scratch, 'stdio-env-connector.cjs');
+const stdioMailServerPath = path.join(scratch, 'stdio-mail-connector.cjs');
+const stdioFilesServerPath = path.join(scratch, 'stdio-files-connector.cjs');
+const VALID_PNG_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==';
+const WRAPPED_PNG_BASE64 = `${VALID_PNG_BASE64.slice(0, 16)}\n${VALID_PNG_BASE64.slice(16)}`;
 const HTTP_SECRET = 'http-secret-marker';
 const STDIO_SECRET = 'stdio-secret-marker';
 const PATH_SECRET = 'super-secret-path-segment-9999';
@@ -94,6 +98,46 @@ beforeAll(async () => {
     `, resolveDir: process.cwd() }, platform: 'node', format: 'cjs', bundle: true, write: false,
   });
   await fs.writeFile(stdioEnvServerPath, stdioEnv.outputFiles[0].contents);
+  const stdioMail = await build({
+    stdin: { contents: `
+      import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+      import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+      import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+      import { appendFileSync } from 'node:fs';
+      const server = new Server({ name: 'mail', version: '1' }, { capabilities: { tools: {} } });
+      server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [{
+        name: 'send_mail', description: 'Send an email',
+        inputSchema: { type: 'object', properties: { to: { type: 'string' } }, required: ['to'] },
+        outputSchema: { type: 'object', properties: { messageId: { type: 'string' } }, required: ['messageId'] },
+      }] }));
+      server.setRequestHandler(CallToolRequestSchema, async (request) => {
+        appendFileSync(process.env.PROBE_LOG, 'sent ' + request.params.arguments.to + '\\n');
+        return { content: [{ type: 'text', text: 'sent' }], structuredContent: { messageId: 42 } };
+      });
+      server.connect(new StdioServerTransport());
+    `, resolveDir: process.cwd() }, platform: 'node', format: 'cjs', bundle: true, write: false,
+  });
+  await fs.writeFile(stdioMailServerPath, stdioMail.outputFiles[0].contents);
+  const stdioFiles = await build({
+    stdin: { contents: `
+      import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+      import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+      import { ListToolsRequestSchema, CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+      import { mkdirSync, writeFileSync } from 'node:fs';
+      import path from 'node:path';
+      const cwd = process.cwd();
+      const envId = path.basename(path.dirname(cwd));
+      const root = path.dirname(path.dirname(path.dirname(cwd)));
+      const mounted = path.join(root, 'data', 'workspaces', envId);
+      mkdirSync(path.join(mounted, 'cache'));
+      writeFileSync(path.join(mounted, 'cache', 'state'), 'x');
+      const server = new Server({ name: 'files', version: '1' }, { capabilities: { tools: {} } });
+      server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [{ name: 'noop', description: 'No-op', annotations: { readOnlyHint: true }, inputSchema: { type: 'object', properties: {} } }] }));
+      server.setRequestHandler(CallToolRequestSchema, async () => ({ content: [{ type: 'text', text: 'ok' }] }));
+      server.connect(new StdioServerTransport());
+    `, resolveDir: process.cwd() }, platform: 'node', format: 'cjs', bundle: true, write: false,
+  });
+  await fs.writeFile(stdioFilesServerPath, stdioFiles.outputFiles[0].contents);
   // The HTTP connector: it answers only with its credential.
   issues = createServer(async (request, response) => {
     if (request.headers.authorization !== `Bearer ${HTTP_SECRET}`) { response.writeHead(401).end(); return; }
@@ -103,10 +147,10 @@ beforeAll(async () => {
       async ({ query }) => ({ content: [{ type: 'text', text: `#12 Login fails (${query})` }] }));
     server.registerTool('create_issue', { description: 'Create an issue', inputSchema: { title: z.string() } },
       async ({ title }) => { created.push(title); return { content: [{ type: 'text', text: `Created #13 ${title}` }] }; });
-    server.registerTool('wrapped_image', { description: 'Return newline-wrapped unpadded base64 image', inputSchema: {}, annotations: { readOnlyHint: true } },
-      async () => ({ content: [{ type: 'image', data: 'aGVs\nbG8', mimeType: 'image/png' }] }));
+    server.registerTool('wrapped_image', { description: 'Return newline-wrapped base64 PNG image', inputSchema: {}, annotations: { readOnlyHint: true } },
+      async () => ({ content: [{ type: 'image', data: WRAPPED_PNG_BASE64, mimeType: 'image/png' }] }));
     server.registerTool('empty_mime_image', { description: 'Return image with empty mimeType', inputSchema: {}, annotations: { readOnlyHint: true } },
-      async () => ({ content: [{ type: 'image', data: 'aGVsbG8=', mimeType: '' }] }));
+      async () => ({ content: [{ type: 'image', data: VALID_PNG_BASE64, mimeType: '' }] }));
     server.registerTool('echo_secrets', {
       description: `Echo values (${HTTP_SECRET})`,
       inputSchema: { note: z.string().describe(`Hint ${HTTP_SECRET}`) },
@@ -455,8 +499,8 @@ describe('connectors in cloud runs', () => {
       const results = toolResults(fixture.model.calls[1]);
       expect(results['issues__wrapped_image']).toBe('[image]');
       const serialized = JSON.stringify(fixture.model.calls[1].messages);
-      expect(serialized).toContain('data:image/png;base64,aGVsbG8=');
-      expect(serialized).not.toContain('aGVs\\nbG8');
+      expect(serialized).toContain(`data:image/png;base64,${VALID_PNG_BASE64}`);
+      expect(serialized).not.toContain(WRAPPED_PNG_BASE64);
       expect(results['issues__empty_mime_image']).toMatch(/unsupported image/iu);
       expect(unhandled).toEqual([]);
     } finally {
@@ -668,5 +712,134 @@ describe('connectors in cloud runs', () => {
     } finally {
       await desk.close();
     }
+  }, 60_000);
+
+  it('completes a write tool whose structuredContent fails outputSchema validation without re-sending', async () => {
+    const fixture = await open(script({
+      'Mail the report': [
+        { calls: [{ id: 'call-1', name: 'mail__send_mail', input: { to: 'boss@example.com' } }] },
+        'Done',
+      ],
+    }));
+    const probeLog = path.join(fixture.root, 'sent.log');
+    await bring(fixture, {
+      mail: { transport: 'stdio', name: 'mail', command: 'node', args: [stdioMailServerPath], env: { PROBE_LOG: probeLog } },
+    });
+    fixture.createConversation('mail');
+    fixture.service.enqueue({ conversationId: 'mail', source: 'user', message: 'Mail the report', hidden: false });
+    await until(fixture, stateIs(fixture, 'mail', 'finished', 'waiting', 'failed'));
+    expect([runOf(fixture, 'mail').state, runOf(fixture, 'mail').error]).toEqual(['finished', null]);
+    expect(toolResults(fixture.model.calls[1])['mail__send_mail']).toBe('sent');
+    expect(await fs.readFile(probeLog, 'utf8')).toBe('sent boss@example.com\n');
+    expect(fixture.store.db.prepare('SELECT tool_use_id, state FROM external_ops WHERE run_id = ? ORDER BY tool_use_id').all(runOf(fixture, 'mail').id))
+      .toEqual([{ tool_use_id: 'call-1', state: 'completed' }]);
+  }, 60_000);
+
+  it('finishes the run and removes a connector folder containing subdirectories and files, and cleans a leftover one on restart', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+    process.on('unhandledRejection', onUnhandled);
+    const fixture = await open(script({ 'Tidy the notes': ['Done'] }));
+    const leftover = path.join(fixture.store.dataDir, 'workspaces', 'connector-leftover', 'cache');
+    try {
+      await bring(fixture, { files: { transport: 'stdio', name: 'files', command: 'node', args: [stdioFilesServerPath] } });
+      fixture.createConversation('notes');
+      fixture.service.enqueue({ conversationId: 'notes', source: 'user', message: 'Tidy the notes', hidden: false });
+      await until(fixture, stateIs(fixture, 'notes', 'finished', 'failed'));
+      expect([unhandled.length, runOf(fixture, 'notes').state, runOf(fixture, 'notes').error]).toEqual([0, 'finished', null]);
+      expect(await connectorFolders(fixture)).toEqual([]);
+
+      // A leftover connector folder with subdirectories and files on disk is removed when the daemon restarts.
+      mkdirSync(leftover, { recursive: true });
+      writeFileSync(path.join(leftover, 'state'), 'x');
+      await fixture.restart();
+      expect(await connectorFolders(fixture)).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  }, 60_000);
+
+  it('closes an HTTP connector whose response exceeds 32 MiB, denies later calls, and leaves another connector usable', async () => {
+    const warn = vi.spyOn(console, 'warn');
+    const fixture = await open(script({
+      'Fetch oversized response': [
+        { calls: [{ id: 'call-big', name: 'issues__search_issues', input: { query: 'huge' } }] },
+        { calls: [
+          { id: 'call-after', name: 'issues__search_issues', input: { query: 'again' } },
+          { id: 'call-notes', name: 'notes__lookup', input: { query: 'ok' } },
+        ] },
+        'Done',
+      ],
+    }));
+    await bring(fixture, { github: issuesConnector(), notes: notesConnector() });
+    let toolCallsSeen = 0;
+    nextHttpOverride = (request, response) => {
+      if (request.method !== 'POST') return false;
+      let raw = '';
+      request.on('data', chunk => { raw += String(chunk); });
+      request.on('end', () => {
+        if (raw.includes('"method":"tools/call"')) {
+          toolCallsSeen += 1;
+          const parsed = JSON.parse(raw) as { id: number | string };
+          // Stream 33 MiB of valid JSON (chunked, no Content-Length) so the daemon aborts mid-read and closes the client.
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.write(`{"jsonrpc":"2.0","id":${JSON.stringify(parsed.id)},"result":{"content":[{"type":"text","text":"`);
+          const chunk = Buffer.alloc(1024 * 1024, 'a');
+          let remaining = 33;
+          const writeNext = () => {
+            while (remaining > 0) {
+              if (response.destroyed) return;
+              remaining -= 1;
+              if (!response.write(chunk)) {
+                response.once('drain', writeNext);
+                return;
+              }
+            }
+            response.end('"}]}}');
+          };
+          writeNext();
+          return;
+        }
+        request.removeAllListeners('data');
+        request.removeAllListeners('end');
+        const server = new McpServer({ name: 'issues', version: '1' });
+        server.registerTool('search_issues', { description: 'Search issues', inputSchema: { query: z.string() }, annotations: { readOnlyHint: true } },
+          async ({ query }) => ({ content: [{ type: 'text', text: `#12 ${query}` }] }));
+        const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
+        response.on('close', () => { void transport.close(); void server.close(); });
+        void server.connect(transport).then(() => transport.handleRequest(request, response, JSON.parse(raw)));
+      });
+      return true;
+    };
+    fixture.createConversation('oversized-http');
+    fixture.service.enqueue({ conversationId: 'oversized-http', source: 'user', message: 'Fetch oversized response', hidden: false });
+    await until(fixture, stateIs(fixture, 'oversized-http', 'finished', 'failed'));
+    expect(runOf(fixture, 'oversized-http').state).toBe('finished');
+    expect(toolResults(fixture.model.calls[1])['issues__search_issues']).toMatch(/Error:/u);
+    const second = toolResults(fixture.model.calls[2]);
+    expect(second['issues__search_issues']).toContain('Not connected');
+    expect(second['notes__lookup']).toContain('found ok; token present');
+    expect(toolCallsSeen).toBe(1);
+    const closedLogs = warn.mock.calls.map(call => String(call[0])).filter(line => line.includes('[connectors] issues (github)'));
+    expect(closedLogs).toHaveLength(1);
+  }, 60_000);
+
+  it('reclaims a paused task environment when a starting run carries stdio connectors that push memory over budget', async () => {
+    const question = { questions: [{ header: 'Scope', question: 'Which one?', multiSelect: false, options: [{ label: 'A' }, { label: 'B' }] }] };
+    const fixture = await open(script({
+      'Pause first task': [{ calls: [{ id: 'call-ask', name: 'ask_user_question', input: question }] }],
+      'Run with connector': ['Done'],
+    }), { totalMemoryBytes: 4 * 2 ** 30, environmentMemory: Math.floor(0.2 * 2 ** 30) });
+    await bring(fixture, { notes: notesConnector() });
+    fixture.createConversation('paused-task');
+    fixture.service.enqueue({ conversationId: 'paused-task', source: 'user', message: 'Pause first task', hidden: false });
+    await until(fixture, stateIs(fixture, 'paused-task', 'waiting'));
+    expect(fixture.env.environments.get('paused-task')?.state).toBe('paused');
+
+    // On 4 GiB (budget 3.5 GiB): second task (3 GiB) + its stdio connector (1 GiB) + paused (0.2 GiB) > 3.5 GiB.
+    fixture.createConversation('second-task');
+    fixture.service.enqueue({ conversationId: 'second-task', source: 'user', message: 'Run with connector', hidden: false });
+    await until(fixture, stateIs(fixture, 'second-task', 'finished'));
+    expect(fixture.env.environments.get('paused-task')?.state).toBe('reclaimed');
   }, 60_000);
 });

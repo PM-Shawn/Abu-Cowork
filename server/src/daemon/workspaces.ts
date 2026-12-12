@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { lstatSync, mkdirSync, readdirSync } from 'node:fs';
+import { lstatSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { methods, RpcErrorCode } from '@abu/protocol';
 import type { z } from 'zod';
@@ -12,6 +12,7 @@ import { readConversationGoal } from './goals';
 import { queuePositions } from './queue';
 import { pendingItems } from './waits';
 import type { RunService } from './runs';
+import { makeDirectory } from './runState';
 
 type WorkspaceKind = Workspace['kind'];
 type CreateParams = z.output<(typeof methods)['tasks.create']['params']>;
@@ -86,8 +87,8 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
       return { kind: 'cloudFolder', id: workspace.cloudFolderId };
     }
     store.afterCommit(() => {
-      mkdirSync(workspaceDirectory(store.dataDir, 'empty', conversationId), { recursive: true, mode: 0o770 });
-    });
+      makeDirectory(workspaceDirectory(store.dataDir, 'empty', conversationId), 0o770);
+    }, 'storage');
     return { kind: 'empty', id: conversationId };
   }
 
@@ -110,9 +111,9 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
           if (!set.ok) throw new RpcFailure(RpcErrorCode.invalidParams, `The goal could not be set: ${set.error}`);
         }
         const runId = runs().enqueue({ conversationId, source: 'user', message: params.message, hidden: false, createdByDeviceId: deviceId });
-        const queuePosition = queuePositions(store).find((entry) => entry.runId === runId)?.position ?? 0;
+        const queuePosition = runs().queuePositionAfterCommit(runId);
         const goal = params.goal ? readConversationGoal(store, conversationId) ?? undefined : undefined;
-        return { conversationId, queuePosition, ...(goal ? { goal } : {}) };
+        return { conversationId, ...(queuePosition === undefined ? {} : { queuePosition }), ...(goal ? { goal } : {}) };
       });
     },
 

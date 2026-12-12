@@ -4,7 +4,7 @@ import type { LinkConnection, LinkEndpoint } from '@abu/link-native';
 import type { z } from 'zod';
 import { deviceByPublicKey, getDevice, recordDeviceSeen, touchDevice, type Device } from '../store/devices';
 import { getSetting } from '../store/settings';
-import type { Store } from '../store/store';
+import { StorageFailure, type Store } from '../store/store';
 import type { ServerIdentity } from '../store/identity';
 import type { EventLog, EventRecord } from './events';
 import { IdempotencyCache } from './idempotency';
@@ -377,6 +377,7 @@ export class Session {
       const result = await this.dispatch(method, message.params ?? {}, deferred);
       await this.write(encodeLine({ jsonrpc: '2.0', id, result: result as never }));
     } catch (cause) {
+      if (cause instanceof StorageFailure) throw cause;
       deferred.length = 0;
       const error = this.deps.router.failure(method, message.params, this.device, cause);
       if (error instanceof RpcFailure) {

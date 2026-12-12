@@ -1,6 +1,7 @@
 import { expect, it } from 'vitest';
 import { methods } from '@abu/protocol';
 import listed from '../../../protocol/fixtures/v1/conversations.list.response.json';
+import created from '../../../protocol/fixtures/v1/tasks.create.response.json';
 import applied from '../../../protocol/fixtures/v1/results.applied.request.json';
 import changed from '../../../protocol/fixtures/v1/results.changes.response.json';
 import gotten from '../../../protocol/fixtures/v1/results.get.response.json';
@@ -30,6 +31,13 @@ function deps(results: Record<string, unknown>, answers: Partial<Record<CloudAct
   };
   return { value, hostCalls, rpcCalls };
 }
+
+it('distinguishes immediate creation from position zero in v1', () => {
+  const schema = methods['tasks.create'].result;
+  expect(schema.parse(created.result)).not.toHaveProperty('queuePosition');
+  expect(schema.parse({ ...created.result, queuePosition: 0 })).toHaveProperty('queuePosition', 0);
+  expect(schema.safeParse({ ...created.result, queuePosition: -1 }).success).toBe(false);
+});
 
 it('finds the v1 conversations this computer has to write back', async () => {
   const result = methods['conversations.list'].result.parse(listed.result);

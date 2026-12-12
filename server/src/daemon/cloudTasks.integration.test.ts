@@ -112,7 +112,7 @@ describe('cloud tasks', () => {
       { entry: fileEntry('old.txt', old), bytes: old },
     ]);
     const { conversationId, queuePosition } = await create({ kind: 'upload', uploadId }, 'TASK_A');
-    expect(queuePosition).toBe(0);
+    expect(queuePosition).toBeUndefined();
     await expect(create({ kind: 'upload', uploadId }, 'TASK_A')).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
     expect(await settle(conversationId)).toBe('finished');
 

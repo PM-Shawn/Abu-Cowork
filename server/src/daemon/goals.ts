@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { AgentLoopResult } from '@/core/agent/agentLoop';
 import { setConversationReader, type ConversationReader } from '@/core/agent/ports/conversationReader';
@@ -33,7 +33,7 @@ import type { Conversation, ToolExecutionContext } from '@/types';
 import { RpcErrorCode } from '@abu/protocol';
 import { RpcFailure } from '../link/rpcFailure';
 import type { Store } from '../store/store';
-import { conversationDirectory } from './runState';
+import { conversationDirectory, makeDirectory, syncDirectory } from './runState';
 
 // The goal driver of the desktop runs inside the daemon (tech plan §12). Its ports are
 // served from the server's records: the goal itself in `conversations/<id>/goal.json`,
@@ -124,9 +124,11 @@ function writeGoalFile(dataDir: string, conversationId: string, goal: GoalState 
     rmSync(path, { force: true });
     return;
   }
-  mkdirSync(conversationDirectory(dataDir, conversationId), { recursive: true });
-  writeFileSync(`${path}.tmp`, JSON.stringify(goal), { mode: 0o600 });
+  const directory = conversationDirectory(dataDir, conversationId);
+  makeDirectory(directory);
+  writeFileSync(`${path}.tmp`, JSON.stringify(goal), { mode: 0o600, flush: true });
   renameSync(`${path}.tmp`, path);
+  syncDirectory(directory);
 }
 
 function stageGoal(store: Store, conversationId: string, goal: GoalState | undefined, writeToDisk: boolean): void {
@@ -158,7 +160,7 @@ function stageGoal(store: Store, conversationId: string, goal: GoalState | undef
     const final = current[current.length - 1];
     pendingGoals.get(store)?.delete(conversationId);
     if (final.writeToDisk) writeGoalFile(store.dataDir, conversationId, final.goal ?? undefined);
-  });
+  }, writeToDisk ? 'storage' : undefined);
 }
 
 export class ServerGoals {
@@ -357,7 +359,7 @@ export class ServerGoals {
       if (hadGoal) this.activations.delete(conversationId);
       return;
     }
-    this.activations.set(conversationId, { goalId: goal.id, armed });
+    this.activations.set(conversationId, { goalId: goal.id, armed, ...(armed ? { armedAt: this.store.now() } : {}) });
     this.store.db.prepare('UPDATE goal_state SET rounds_used = ?, elapsed_ms = ? WHERE conversation_id = ?')
       .run(goal.roundsStarted, goal.elapsedMs, conversationId);
   }
@@ -410,11 +412,23 @@ export class ServerGoals {
     stopReason: string,
     startedUnder: GoalRef | null,
     roundBaseline: GoalRoundBaseline | null = null,
+    retryableLLMError = false,
   ): void {
-    const result = (stopReason === 'error' ? { reason: 'error', messageTaken: true } : { reason: stopReason }) as AgentLoopResult;
-    this.withSyncedLanguage(conversationId, () => handleDispatchSettled(conversationId, result, {
+    const result = (stopReason === 'error' ? { reason: 'error', messageTaken: true, retryableLLMError } : { reason: stopReason }) as AgentLoopResult;
+    const settle = () => handleDispatchSettled(conversationId, result, {
       startedUnder, roundBaseline, retryPolicy: 'every15Min', hostManagesRetryTimer: true,
-    }));
+    });
+    if (stopReason === 'aborted' || (stopReason === 'error' && !retryableLLMError)) {
+      this.held.delete(conversationId);
+      // A crash can leave the activation committed before goal.json was created.
+      const activation = this.activations.get(conversationId);
+      if (activation?.armed && startedUnder && activation.goalId === startedUnder.id
+        && (activation.armedRevision === undefined || startedUnder.revision >= activation.armedRevision)
+        && !readGoal(this.store, conversationId)) {
+        this.activations.set(conversationId, { goalId: activation.goalId, armed: false, disarmReason: 'run-error' });
+      }
+      settle();
+    } else this.withSyncedLanguage(conversationId, settle);
   }
 
   /** `goals.continue`: the goal gets more rounds and starts again. */

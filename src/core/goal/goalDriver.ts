@@ -271,7 +271,8 @@ export async function startNextRound(conversationId: string, handoff?: HandoffRo
         onHandoffDispatchReady: handoff.onHandoffDispatchReady }),
       goalRound: { goalId: started.goal.id, revision: started.goal.revision, round },
     });
-  } catch {
+  } catch (error) {
+    if (error instanceof Error && error.name === 'StorageFailure') throw error;
     // A dispatch that threw after its run settled was already handled at the
     // settle seam, which may have scheduled a retry. One that threw before
     // settling never got there: stop automatic rounds; the goal stays active
@@ -336,7 +337,8 @@ export function handleDispatchSettled(conversationId: string, result: GoalRunRes
     reason: result.reason,
     eligible: isGoalEligibleConversation(conversation),
     isTeam: Boolean(conversation.teamId),
-    retryable: isRetryableRunError(result),
+    retryable: result.reason === 'error' && result.retryableLLMError !== undefined
+      ? result.retryableLLMError : isRetryableRunError(result),
     retriesUsed: getGoalActivation(conversationId, goal.id)?.retriesUsed ?? 0,
     retryPolicy,
   });

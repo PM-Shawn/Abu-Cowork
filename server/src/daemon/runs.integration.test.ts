@@ -1102,19 +1102,30 @@ describe('RunService', () => {
       expect(notifications(fixture, 'g').map((row) => row.kind)).toEqual(['goalStopped']);
     }, 90_000);
 
+    it('disarms a goal after a non-retryable model rejection', async () => {
+      const fixture = await open({ answer: script({ '<goal_round': [{ status: 400 }] }) });
+      fixture.createConversation('g', 'Goal');
+      createConversationGoal('g', { objective: 'GOAL_OBJECTIVE', maxRounds: 20, by: 'person' });
+      kickGoalDriver('g');
+      await until(fixture, stateIs(fixture, 'g', 'failed'));
+      await Promise.all(fixture.service['work']);
+      expect(fixture.store.db.prepare("SELECT armed,next_retry_at FROM goal_state WHERE conversation_id='g'").get())
+        .toEqual({ armed: 0, next_retry_at: null });
+    }, 60_000);
+
     it('retries a failed round after 1, 5 and 15 minutes, then every 15 minutes, and notifies once when the 15-minute retries begin', async () => {
-      const fixture = await open({ answer: script({ '<goal_round': Array.from({ length: 6 }, () => ({ status: 400 })) }) });
+      const fixture = await open({ answer: () => ({ status: 500 }) });
       fixture.createConversation('g', 'Goal');
       createConversationGoal('g', { objective: 'GOAL_OBJECTIVE', maxRounds: 20, by: 'person' });
       kickGoalDriver('g');
       const failed = (count: number) => () => runsOf(fixture.store, 'g').filter((run) => run.state === 'failed').length === count;
       await until(fixture, failed(1));
-      const startTimes: number[] = [];
+      await Promise.all(fixture.service['work']);
+      expect(fixture.store.db.prepare("SELECT retries_used FROM goal_state WHERE conversation_id='g'").get()).toEqual({ retries_used: 1 });
       for (const [index, delay] of [MINUTE, 5 * MINUTE, 15 * MINUTE, 15 * MINUTE, 15 * MINUTE].entries()) {
         await vi.advanceTimersByTimeAsync(delay - 1);
         expect(runsOf(fixture.store, 'g')).toHaveLength(index + 1);
         await vi.advanceTimersByTimeAsync(1);
-        startTimes.push(Date.now());
         await until(fixture, failed(index + 2));
       }
       expect(notifications(fixture, 'g').map((row) => row.kind)).toEqual(['retrying']);

@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { methods, RpcErrorCode } from '@abu/protocol';
@@ -15,7 +16,8 @@ import clearRequest from '../../../protocol/fixtures/v1/goals.clear.request.json
 import clearResponse from '../../../protocol/fixtures/v1/goals.clear.response.json';
 import handoffToCloudFixture from '../../../protocol/fixtures/v1/handoff.toCloud.request.json';
 import { createEventLog, type EventRecord } from '../link/events';
-import { MethodRouter, type MethodContext } from '../link/session';
+import { MethodRouter, SessionRegistry, type MethodContext } from '../link/session';
+import { openStore } from '../store/store';
 import { registerDevice } from '../store/devices';
 import { testStore } from '../testing/fixtures';
 import { newRequestId } from '../testing/linkFixture';
@@ -49,7 +51,7 @@ async function open(opts: { cpus?: number; blockStart?: boolean } = {}) {
         open: () => new Promise<never>((_resolve, reject) => { pendingEnvs.push(reject); }),
       }
     : new LocalEnvDriver(dir, 0, () => {});
-  const start = () => RunService.start({ store, events: () => events, cpus: opts.cpus ?? 2, totalMemoryBytes: 4 * 1024 ** 3,
+  const start = (database = store, log = events) => RunService.start({ store: database, events: () => log, cpus: opts.cpus ?? 2, totalMemoryBytes: 4 * 1024 ** 3,
     settings: () => ({ revision: 1, settings: { language: 'en-US', activeModel: { providerId: 'p', modelId: 'm' } } }), deviceTools: () => [],
     envDriver, imageVersion: 'test', resourceDir: dir, workerPath: join(dir, 'worker.mjs'),
     egress: () => { throw new Error('Unexpected worker request'); } });
@@ -57,7 +59,8 @@ async function open(opts: { cpus?: number; blockStart?: boolean } = {}) {
   registerRunMethods(router, () => service);
   registerTaskMethods(router, createTasks(store, () => service));
   registerHandoffMethods(router, store, () => service, events, async () => []);
-  const desk = await openFileSession(store, { router, events });
+  const registry = new SessionRegistry();
+  const desk = await openFileSession(store, { router, events, registry });
   mkdirSync(join(dir, 'conversations', ID, 'runs'), { recursive: true });
   store.db.prepare("INSERT INTO conversations(id,title,location,status,created_at,updated_at) VALUES(?,'Contracts','cloud','waiting',1,2)").run(ID);
   store.db.prepare("INSERT INTO runs(id,conversation_id,source,state,waiting_for,started_at) VALUES('run',?,'user','waiting','question',1)").run(ID);
@@ -65,7 +68,7 @@ async function open(opts: { cpus?: number; blockStart?: boolean } = {}) {
     .filter((event) => event.type === 'goal.changed' && event.conversationId === conversationId)
     .map((event) => event.payload);
   return {
-    store, desk, router, service, published, goalEvents, clock, start,
+    store, desk, router, service, published, goalEvents, clock, start, registry,
     call: <M extends 'goals.set' | 'goals.edit' | 'goals.pause' | 'goals.resume' | 'goals.clear' | 'goals.continue'>(method: M, params: Record<string, unknown>) =>
       desk.client.call(method, { ...params, clientRequestId: newRequestId() } as never),
     close: async () => {
@@ -87,13 +90,136 @@ beforeEach(async () => {
 });
 afterEach(async () => { await f.close(); vi.useRealTimers(); });
 
-function createGoalTask(h: typeof f) {
-  return h.desk.client.call('tasks.create', {
+function goalParams(h: typeof f) {
+  return {
     message: 'Audit reports', permissionMode: 'smart', model: { providerId: 'p', modelId: 'm' },
     workspace: { kind: 'empty' }, origin: { deviceId: h.desk.device.deviceId },
     goal: { objective: 'Audit reports' }, clientRequestId: newRequestId(),
-  });
+  } as const;
 }
+
+function createGoalTask(h: typeof f) {
+  return h.desk.client.call('tasks.create', goalParams(h));
+}
+
+async function obstructCreate(kind: 'workspace' | 'goal' | 'start') {
+  const { dataDir, db } = f.store;
+  const workspace = join(dataDir, 'workspaces');
+  if (kind === 'workspace') writeFileSync(workspace, 'blocked');
+  else {
+    db.function('obstruct', (cid, rid) => {
+      const dir = join(dataDir, 'conversations', String(cid));
+      mkdirSync(kind === 'goal' ? join(dir, 'goal.json.tmp') : join(dir, 'runs', rid + '.json.tmp'), { recursive: true });
+      return 1;
+    });
+    db.exec('CREATE TEMP TRIGGER obstruct_run AFTER INSERT ON runs BEGIN SELECT obstruct(NEW.conversation_id,NEW.id); END');
+  }
+  const session = f.registry.sessions()[0];
+  const line = JSON.stringify({ jsonrpc: '2.0', id: 42, method: 'tasks.create', params: goalParams(f) });
+  const [reply] = await Promise.allSettled([session['handleLine'](line)]);
+  const row = db.prepare("SELECT id,conversation_id FROM runs WHERE id != 'run' AND state='queued'").get()!;
+  const id = String(row.conversation_id);
+  const dir = join(dataDir, 'conversations', id);
+  const path = join(dir, 'runs', row.id + '.json');
+  if (kind === 'workspace') rmSync(workspace);
+  else rmSync(kind === 'goal' ? join(dir, 'goal.json.tmp') : path + '.tmp', { recursive: true });
+  return { id, dir, path, reply };
+}
+
+it.each(['workspace', 'goal', 'start'] as const)('propagates a committed %s write failure out of the RPC session', async (kind) => {
+  const { reply, path } = await obstructCreate(kind);
+  expect(existsSync(path)).toBe(false);
+  expect(reply).toMatchObject({ status: 'rejected', reason: { name: 'StorageFailure', cause: { code: kind === 'workspace' ? 'ENOTDIR' : 'EISDIR' } } });
+});
+
+async function restart(check: (service: RunService) => Promise<void>) {
+  await f.service.halt();
+  resetGoalDriverForTest();
+  const database = openStore(join(f.store.dataDir, 'abu.db'), f.clock);
+  const events = createEventLog(database);
+  const off = events.listen(event => { f.published.push(event); });
+  let service: RunService | undefined;
+  try {
+    service = await f.start(database, events);
+    await check(service);
+  } finally {
+    await service?.halt();
+    off();
+    database.close();
+  }
+}
+
+it.each(['directory', 'missing', 'json', 'queuedInput', 'goal', 'deviceTools', 'hidden', 'message', 'unknown'])(
+  'fails once and disarms the goal on restart with an invalid start file (%s)', async (kind) => {
+    const { id, path, dir } = await obstructCreate(kind === 'directory' ? 'workspace' : 'start');
+    if (kind === 'directory') expect(existsSync(dir)).toBe(false);
+    else if (kind === 'json') writeFileSync(path, '{');
+    else if (kind !== 'missing') writeFileSync(path, JSON.stringify({ message: 'Audit', hidden: false, [kind]: { id: 123 } }));
+    const { spawn } = controlledWorker();
+    try {
+      await restart(async service => {
+        await Promise.all(service['work']);
+        f.clock.advance(60_000);
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(service.store.db.prepare('SELECT state,error FROM runs WHERE conversation_id=?').all(id))
+          .toEqual([{ state: 'failed', error: expect.stringContaining('could not start') }]);
+        expect(service.store.db.prepare('SELECT armed,next_retry_at FROM goal_state WHERE conversation_id=?').get(id))
+          .toEqual({ armed: 0, next_retry_at: null });
+        expect(f.published).toContainEqual(expect.objectContaining({ type: 'run.state', conversationId: id, payload: expect.objectContaining({ state: 'failed' }) }));
+        expect(spawn).not.toHaveBeenCalled();
+      });
+    } finally { spawn.mockRestore(); }
+  },
+);
+
+it.each(['ELOOP', 'EISDIR'])('propagates %s from the start file through the pump', async code => {
+  const { path } = await obstructCreate('start');
+  if (code === 'ELOOP') symlinkSync(path, path);
+  else mkdirSync(path);
+  const fatal = Promise.withResolvers<void>();
+  const track = vi.spyOn(RunService.prototype as unknown as { track(work: Promise<void>): void }, 'track')
+    .mockImplementationOnce(work => fatal.resolve(work));
+  try {
+    await restart(async () => {
+      await expect(fatal.promise).rejects.toMatchObject({ name: 'StorageFailure', cause: { code } });
+    });
+  } finally { track.mockRestore(); }
+});
+
+it('syncs each new directory entry before starting the worker', async () => {
+  await f.close();
+  f = await open({ blockStart: true });
+  const opens = vi.spyOn(fs, 'openSync');
+  const creates = vi.spyOn(fs, 'mkdirSync');
+  const syncs = vi.spyOn(fs, 'fsyncSync');
+  syncBuiltinESMExports();
+  try {
+    const { conversationId } = await createGoalTask(f);
+    const dir = join(f.store.dataDir, 'conversations', conversationId);
+    const synced = syncs.mock.calls.map(([fd], index) => {
+      const i = opens.mock.results.findLastIndex((result, k) => result.value === fd && opens.mock.invocationCallOrder[k] < syncs.mock.invocationCallOrder[index]);
+      return opens.mock.calls[i][0];
+    });
+    expect(synced).toEqual(expect.arrayContaining([f.store.dataDir, join(f.store.dataDir, 'workspaces'), join(f.store.dataDir, 'conversations'), dir, join(dir, 'runs')]));
+    const created = creates.mock.calls.findIndex(([path]) => path === join(dir, 'runs'));
+    expect(syncs.mock.invocationCallOrder[synced.lastIndexOf(dir)]).toBeGreaterThan(creates.mock.invocationCallOrder[created]);
+  } finally {
+    creates.mockRestore();
+    opens.mockRestore();
+    syncs.mockRestore();
+    syncBuiltinESMExports();
+  }
+});
+
+it('omits the position only for the task taking the free slot', async () => {
+  await f.close();
+  f = await open({ blockStart: true });
+  const first = await createGoalTask(f);
+  expect(f.service.activeRun(first.conversationId)?.state).toBe('running');
+  expect.soft(first).not.toHaveProperty('queuePosition');
+  expect(await createGoalTask(f)).toMatchObject({ queuePosition: 0 });
+  expect(await createGoalTask(f)).toMatchObject({ queuePosition: 1 });
+});
 
 it('leaves no files, events, pending changes or worker attempt after tasks.create rolls back after enqueue', async () => {
   const { db, dataDir } = f.store;
@@ -148,7 +274,7 @@ it.each(['goals.pause', 'tasks.stop'] as const)('rejects late manage_goal calls 
   } finally { await h.close(); }
 });
 
-it.each(['before completion', 'during environment pause'])('ends a stopped run without another round when the worker reports completed (%s)', async (timing) => {
+function controlledWorker() {
   const exit = Promise.withResolvers<number>();
   const started = Promise.withResolvers<workerProcess.WorkerHandler>();
   const spawn = vi.spyOn(workerProcess, 'spawnWorker').mockImplementation(({ handler }) => ({
@@ -159,12 +285,24 @@ it.each(['before completion', 'during environment pause'])('ends a stopped run w
     },
     notify: () => {}, kill: async () => { exit.resolve(-1); return exit.promise; },
   }));
+  return { spawn, started, exit };
+}
+
+it.each([
+  ['completed', 'before report'], ['completed', 'after report'], ['error', 'after report'],
+  ['max_turns', 'after report'], ['no_progress', 'after report'], ['exit', 'before exit'],
+  ['suspended', 'after report'], ['suspended', 'during pause'], ['completed', 'during pause'],
+])('honours a stop across worker exit and restart (%s, %s)', async (reason, timing) => {
+  const { spawn, started, exit } = controlledWorker();
   try {
     const { conversationId } = await createGoalTask(f);
     const worker = await started.promise;
     const stop = () => f.desk.client.call('tasks.stop', { conversationId, clientRequestId: newRequestId() });
-    if (timing === 'before completion') await stop();
-    else {
+    if (timing === 'before report') await stop();
+    if (reason === 'suspended') await worker.request('wait.enter', { kind: 'question', toolUseId: 'q1', detail: { questions: [] } });
+    if (reason !== 'exit') await worker.request('run.settled', { stopReason: reason, roundsUsed: 1 });
+    if (timing === 'after report' || timing === 'before exit') await stop();
+    if (timing === 'during pause') {
       const handle = f.service['handles'].get(conversationId)!;
       const pause = handle.pause.bind(handle);
       vi.spyOn(handle, 'pause').mockImplementationOnce(async () => {
@@ -172,15 +310,78 @@ it.each(['before completion', 'during environment pause'])('ends a stopped run w
         await pause();
       });
     }
-    await worker.request('run.settled', { stopReason: 'completed', roundsUsed: 1 });
-    const ended = Promise.withResolvers<void>();
-    const off = f.service.onChange(() => ended.resolve());
-    exit.resolve(0);
-    await ended.promise;
-    off();
+    exit.resolve(reason === 'exit' ? 1 : 0);
+    await exit.promise;
+    await Promise.all(f.service['work']);
     await vi.advanceTimersByTimeAsync(0);
-    expect(f.store.db.prepare('SELECT state FROM runs WHERE conversation_id=?').all(conversationId)).toEqual([{ state: 'stopped' }]);
-    expect(getGoal(conversationId)?.phase).toBe('paused');
+    expect.soft(f.store.db.prepare('SELECT state FROM runs WHERE conversation_id=?').all(conversationId)).toEqual([{ state: 'stopped' }]);
+    expect.soft(getGoal(conversationId)?.phase).toBe('paused');
+    if (reason === 'suspended') expect.soft(f.store.db.prepare('SELECT state FROM questions').all()).toEqual([{ state: 'cancelled' }]);
+    await restart(async () => {
+      f.clock.advance(60_000);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(spawn).toHaveBeenCalledTimes(1);
+    });
+  } finally { spawn.mockRestore(); }
+});
+
+it.each(['ordinary', 'handoff'] as const)('cancels a persisted retry on tasks.stop (%s)', async (kind) => {
+  const { spawn, started, exit } = controlledWorker();
+  try {
+    const { conversationId } = await createGoalTask(f);
+    const worker = await started.promise;
+    await worker.request('state.save', { expectedRevision: 0, state: { status: 'terminal', result: { reason: 'error', retryableLLMError: true } } });
+    await worker.request('run.settled', { stopReason: 'error', roundsUsed: 1 });
+    exit.resolve(0);
+    await exit.promise;
+    await Promise.all(f.service['work']);
+    expect(readConversationGoal(f.store, conversationId)?.activation?.retry?.attempt).toBe(1);
+    if (kind === 'handoff') {
+      await f.desk.client.call('handoff.toDevice.request', {
+        conversationId, deviceId: f.desk.device.deviceId, locationRevision: 0, clientRequestId: newRequestId(),
+      });
+      f.clock.advance(60_000);
+      await vi.advanceTimersByTimeAsync(60_000);
+    }
+    await f.desk.client.call('tasks.stop', { conversationId, clientRequestId: newRequestId() });
+    expect.soft(getGoal(conversationId)?.phase).toBe('paused');
+    expect.soft(f.store.db.prepare('SELECT armed,next_retry_at FROM goal_state WHERE conversation_id=?').get(conversationId))
+      .toEqual({ armed: 0, next_retry_at: null });
+    await restart(async () => {
+      f.clock.advance(60_000);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(spawn).toHaveBeenCalledTimes(1);
+    });
+  } finally { spawn.mockRestore(); }
+});
+
+it('disarms a worker failure without a retryable LLM error', async () => {
+  const { spawn, started, exit } = controlledWorker();
+  try {
+    const { conversationId } = await createGoalTask(f);
+    const worker = await started.promise;
+    await worker.request('run.settled', { stopReason: 'error', roundsUsed: 1 });
+    exit.resolve(0);
+    await exit.promise;
+    await Promise.all(f.service['work']);
+    expect(f.store.db.prepare('SELECT armed,next_retry_at FROM goal_state WHERE conversation_id=?').get(conversationId))
+      .toEqual({ armed: 0, next_retry_at: null });
+  } finally { spawn.mockRestore(); }
+});
+
+it('counts the first cloud interval of an armed handoff goal', async () => {
+  const { spawn, started } = controlledWorker();
+  try {
+    const { conversationId, package: packet } = handoffToCloudFixture.params;
+    await f.desk.client.call('handoff.toCloud', {
+      conversationId, locationRevision: 0, clientRequestId: newRequestId(),
+      origin: { deviceId: f.desk.device.deviceId }, package: { ...packet, queuedInputs: [] },
+    } as never);
+    await started.promise;
+    f.clock.advance(2500);
+    await vi.advanceTimersByTimeAsync(2500);
+    await f.call('goals.pause', { conversationId, goalId: packet.goal.state.id });
+    expect(getGoal(conversationId)?.elapsedMs).toBe(packet.goal.state.elapsedMs + 2500);
   } finally { spawn.mockRestore(); }
 });
 
@@ -193,7 +394,7 @@ async function settleInitialRun(reason: 'completed' | 'error') {
   f.store.db.prepare('DELETE FROM run_queue WHERE run_id=?').run(run.id);
   f.store.db.prepare('UPDATE runs SET state=? WHERE id=?').run(reason === 'completed' ? 'finished' : 'failed', run.id);
   const { id, revision } = goal!.state;
-  f.service.goals.onRunSettled(conversationId, reason, { id, revision });
+  f.service.goals.onRunSettled(conversationId, reason, { id, revision }, null, reason === 'error');
   await vi.advanceTimersByTimeAsync(0);
   return conversationId;
 }
@@ -373,7 +574,7 @@ it('creates a cloud task with a goal in one transaction so Round 0 carries goal_
       origin: { deviceId: h.desk.device.deviceId },
       goal: { objective: 'FIX_ALL_BUGS' },
       clientRequestId: newRequestId(),
-    } as never) as { conversationId: string; queuePosition: number; goal?: { state: { id: string; revision: number; objective: string }; activation: { armed: boolean; armedRevision?: number } } };
+    } as never) as { conversationId: string; queuePosition?: number; goal?: { state: { id: string; revision: number; objective: string }; activation: { armed: boolean; armedRevision?: number } } };
     const convId = created.conversationId;
     expect(created.goal).toMatchObject({
       state: { objective: 'FIX_ALL_BUGS', phase: 'active', revision: 1, roundsStarted: 0 },
@@ -412,7 +613,7 @@ it('creates a cloud task with a goal in one transaction so Round 0 carries goal_
       id: string; goal_id: string; goal_revision: number;
     };
     h.store.db.prepare("UPDATE runs SET state = 'failed' WHERE id = ?").run(errRun0.id);
-    h.service.goals.onRunSettled(createdErr.conversationId, 'error', { id: errRun0.goal_id, revision: errRun0.goal_revision });
+    h.service.goals.onRunSettled(createdErr.conversationId, 'error', { id: errRun0.goal_id, revision: errRun0.goal_revision }, null, true);
     await vi.advanceTimersByTimeAsync(0);
     expect(readConversationGoal(h.store, createdErr.conversationId)?.activation?.retry).toMatchObject({ attempt: 1 });
     expect(h.store.db.prepare('SELECT count(*) AS n FROM runs WHERE conversation_id = ?').get(createdErr.conversationId)).toEqual({ n: 1 });
@@ -735,7 +936,7 @@ it('pushes worker.goal notifications to a running worker on goal changes and pas
       origin: { deviceId: h.desk.device.deviceId },
       goal: { objective: 'INITIAL_GOAL' },
       clientRequestId: newRequestId(),
-    }) as { conversationId: string; queuePosition: number; goal?: { state: { id: string } } };
+    }) as { conversationId: string; queuePosition?: number; goal?: { state: { id: string } } };
     const convId = created.conversationId;
     const goalId = created.goal!.state.id;
 

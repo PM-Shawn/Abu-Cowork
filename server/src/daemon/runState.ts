@@ -1,6 +1,6 @@
-import { closeSync, fsyncSync, openSync, readdirSync, renameSync, rmSync } from 'node:fs';
-import { mkdir, open, readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { closeSync, fsyncSync, mkdirSync, openSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs';
+import { open, readFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { WORKER_ERROR_CODES } from '@abu/protocol/worker';
 import type { Store } from '../store/store';
 import { WorkerRequestFailure } from './workerProcess';
@@ -34,6 +34,14 @@ export function syncDirectory(directory: string): void {
   } finally {
     closeSync(fd);
   }
+}
+
+export function makeDirectory(directory: string, mode?: number): void {
+  if (statSync(directory, { throwIfNoEntry: false })?.isDirectory()) return;
+  const parent = dirname(directory);
+  if (!statSync(parent, { throwIfNoEntry: false })) makeDirectory(parent, mode);
+  mkdirSync(directory, { mode });
+  syncDirectory(parent);
 }
 
 export class RunStateStore {
@@ -104,7 +112,7 @@ export class RunStateStore {
       if (!running() || this.revision(runId) !== expectedRevision) throw conflict();
       const revision = expectedRevision + 1;
       const directory = conversationDirectory(this.store.dataDir, conversationId);
-      await mkdir(directory, { recursive: true });
+      makeDirectory(directory);
       const temporary = `${this.path(conversationId)}.${revision}.tmp`;
       const handle = await open(temporary, 'w', 0o600);
       try {
@@ -145,6 +153,7 @@ export class RunStateStore {
       const file = await this.readFile(conversationId);
       if (file && file.runId === runId) rmSync(this.path(conversationId));
       const directory = conversationDirectory(this.store.dataDir, conversationId);
+      if (!statSync(directory, { throwIfNoEntry: false })) return;
       for (const name of readdirSync(directory)) {
         if (name.startsWith(`${RUN_STATE_FILENAME}.`) && name.endsWith('.tmp')) rmSync(join(directory, name));
       }

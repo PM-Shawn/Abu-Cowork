@@ -42,19 +42,19 @@ const MOVING_BACK = `EXISTS (SELECT 1 FROM settings s WHERE s.key = 'handoff:mir
 // yet the ones its records describe.
 const FILES_UNFINISHED = 'EXISTS (SELECT 1 FROM handoff_file_ops o WHERE o.conversation_id = r.conversation_id)';
 
+export function nextRuns(store: Store, slots: number, freshOnly: boolean): string[] {
+  return store.db.prepare(`SELECT q.run_id FROM run_queue q JOIN runs r ON r.id = q.run_id
+    WHERE ${freshOnly ? 'r.state_revision IS NULL AND' : ''} NOT (${MOVING_BACK}) AND NOT ${FILES_UNFINISHED}
+    ORDER BY q.enqueued_seq LIMIT ?`).all(slots).map(row => String(row.run_id));
+}
+
 export function queueHead(store: Store): string | undefined {
-  const row = store.db.prepare(`SELECT q.run_id FROM run_queue q JOIN runs r ON r.id = q.run_id WHERE NOT (${MOVING_BACK}) AND NOT ${FILES_UNFINISHED}
-    ORDER BY q.enqueued_seq LIMIT 1`).get() as { run_id: string } | undefined;
-  return row?.run_id;
+  return nextRuns(store, 1, false)[0];
 }
 
 /** The first queued run that has saved no continuation state, so it starts from its message. */
 export function firstFreshInQueue(store: Store): string | undefined {
-  const row = store.db.prepare(`
-    SELECT q.run_id FROM run_queue q JOIN runs r ON r.id = q.run_id WHERE r.state_revision IS NULL AND NOT (${MOVING_BACK}) AND NOT ${FILES_UNFINISHED}
-    ORDER BY q.enqueued_seq LIMIT 1
-  `).get() as { run_id: string } | undefined;
-  return row?.run_id;
+  return nextRuns(store, 1, true)[0];
 }
 
 /** Each queued run with the number of runs ahead of it. */

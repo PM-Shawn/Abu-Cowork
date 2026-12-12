@@ -837,6 +837,8 @@ export type AgentLoopResult =
   | (AgentLoopResultBase & {
       reason: 'error';
       messageTaken: boolean;
+      /** Saved with a worker continuation so the daemon can decide whether to retry. */
+      retryableLLMError?: boolean;
     });
 
 /**
@@ -1804,6 +1806,7 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
         reason: 'error',
         error: terminalErrorMessage,
         messageTaken: true,
+        ...(continuation && err instanceof LLMError && err.retryable ? { retryableLLMError: true } : {}),
         ...(err instanceof LLMError && err.upstream ? { upstream: err.upstream } : {}),
       };
       if (delegateState) delegateState.phase = 'applied';
@@ -1833,6 +1836,7 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
   let exitReason: AgentLoopExitReason = 'completed';
   let exitError: string | undefined;
   let exitUpstream: UpstreamErrorDetails | undefined;
+  let retryableLLMError = false;
   let awaitingUserRecovery = false;
   // Cache of filePath → base64 for image rehydration, shared across every turn
   // of this request's tool-use loop so a stripped image is read from disk once,
@@ -3641,13 +3645,15 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
       exitReason = 'error';
       exitError = terminalErrorMessage;
       exitUpstream = err instanceof LLMError ? err.upstream : undefined;
+      retryableLLMError = err instanceof LLMError && err.retryable;
       continueLoop = false;
     } finally {
       if (streamFlushTimer) clearInterval(streamFlushTimer);
     }
   }
   const result: AgentLoopResult = exitReason === 'error'
-    ? { reason: 'error', error: exitError, messageTaken: true, ...(exitUpstream ? { upstream: exitUpstream } : {}) }
+    ? { reason: 'error', error: exitError, messageTaken: true, ...(exitUpstream ? { upstream: exitUpstream } : {}),
+        ...(continuation && retryableLLMError ? { retryableLLMError: true } : {}) }
     : { reason: exitReason, error: exitError,
       ...(continuation && exitReason === 'aborted' && browserDenials.tripped ? { abortCause: BROWSER_DENIAL_ABORT_CAUSE } : {}) };
   await saveProgress(undefined, result);

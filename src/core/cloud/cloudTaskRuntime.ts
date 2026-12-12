@@ -248,10 +248,10 @@ async function runSend(deps: CloudTaskDeps, localId: string, request: CloudSendR
   }
 }
 
-function joinConversation(localId: string, cloudId: string, queuePosition: number, goal?: CloudGoal): void {
+function joinConversation(localId: string, cloudId: string, queuePosition?: number, goal?: CloudGoal): void {
   const store = useCloudTaskStore.getState();
   store.link(localId, cloudId);
-  store.applyRunState(queuePosition > 0
+  store.applyRunState(queuePosition !== undefined
     ? { conversationId: cloudId, state: 'queued', queuePosition }
     : { conversationId: cloudId, state: 'running' });
   if (goal) {
@@ -389,7 +389,7 @@ export function startCloudTaskWatch(
 
   const resumeListedUploads = async (deps: CloudTaskDeps, retired: Set<string>) => {
     for (const record of await unfinishedUploads(deps)) {
-      if (retired.has(record.clientRequestId)) continue;
+      if (record.handoffConversationId || retired.has(record.clientRequestId)) continue;
       const current = useCloudTaskStore.getState();
       const [localId, upload] = Object.entries(current.uploadRequests).find(([, entry]) => entry.clientRequestId === record.clientRequestId) ?? [];
       if (localId && sendInProgress(localId)) continue;

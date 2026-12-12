@@ -287,7 +287,7 @@ describe('notices and goal retries while no desktop has synced its settings', ()
     expect(notificationKinds(fixture, 'a')).toEqual(['action', 'action']);
   }, 60_000);
 
-  it('holds a goal retry with no notice while no desktop has synced its settings, and retries once a desktop syncs', async () => {
+  it('disarms a goal that could not start before settings synced', async () => {
     const fixture = await open({ '<goal_round': ['Round two done.'] });
     const laptop = desktop(fixture, 'laptop');
     await laptop.provider('synced-key-1');
@@ -297,7 +297,6 @@ describe('notices and goal retries while no desktop has synced its settings', ()
     const unhandled = await unhandledDuring(async () => {
       kickGoalDriver('g');
       await until(fixture, stateIs(fixture, 'g', 'failed'));
-      // Past the 1, 5 and 15 minute retries and into the 15-minute ones, whose start has a notice.
       await vi.advanceTimersByTimeAsync((1 + 5 + 15 + 15 + 15) * MINUTE);
     });
     expect(unhandled).toEqual([]);
@@ -307,14 +306,11 @@ describe('notices and goal retries while no desktop has synced its settings', ()
 
     await laptop.preferences(preferences());
     fixture.service.settingsSynced();
-    // The failed round counts from now: its first retry comes a minute later.
-    await vi.advanceTimersByTimeAsync(MINUTE - 1);
+    await vi.advanceTimersByTimeAsync(MINUTE);
     expect(runStatesOf(fixture, 'g')).toEqual(['failed']);
-    await vi.advanceTimersByTimeAsync(1);
-    await until(fixture, () => runStatesOf(fixture, 'g').join() === 'failed,finished');
-    await until(fixture, () => notificationKinds(fixture, 'g').length > 0);
-    expect(notificationKinds(fixture, 'g')).toEqual(['goalStopped']);
-    expect(fixture.model.authorizations).toEqual(['Bearer synced-key-1']);
+    expect(fixture.store.db.prepare("SELECT armed,next_retry_at FROM goal_state WHERE conversation_id='g'").get())
+      .toEqual({ armed: 0, next_retry_at: null });
+    expect(fixture.model.authorizations).toEqual([]);
   }, 60_000);
 
   it('ends a run that settled while the server stopped with no desktop left, and sends its notice once a desktop syncs', async () => {

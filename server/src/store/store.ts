@@ -14,6 +14,14 @@ const MIGRATIONS: readonly string[] = [initSql, automationsSql, externalOpsRemin
 
 export type Clock = () => number;
 
+export class StorageFailure extends Error {
+  override readonly name = 'StorageFailure';
+
+  constructor(message: string, cause: unknown) {
+    super(message, { cause });
+  }
+}
+
 export interface Store {
   readonly db: DatabaseSync;
   /** Directory holding `abu.db`; the rest of the server data lives beside it (tech plan §3.4). */
@@ -24,8 +32,9 @@ export interface Store {
   /**
    * Runs `work` once the current transaction commits, or now outside a transaction. Work
    * registered inside a savepoint that rolls back, or a transaction that rolls back, never runs.
+   * Storage work precedes all other callbacks. Its failure after commit ends the daemon.
    */
-  afterCommit(work: () => void): void;
+  afterCommit(work: () => void, phase?: 'storage'): void;
   /**
    * Runs `work` when the savepoint or transaction around this call rolls back, inside the
    * transaction around that one, or right after a rolled back transaction. Once the
@@ -79,37 +88,48 @@ export function openStore(path: string, now: Clock = Date.now): Store {
   migrate(db);
 
   let depth = 0;
+  let storage: Array<() => void> = [];
   let committed: Array<() => void> = [];
   let rolledBack: Array<() => void> = [];
   const transaction = <T>(fn: () => T, onRollback?: (error: unknown) => T): T => {
     if (depth > 0 && !onRollback) return fn();
     const savepoint = depth > 0 ? `nested_${depth}` : null;
     const registered = committed.length;
+    const staged = storage.length;
     const undoable = rolledBack.length;
     db.exec(savepoint ? `SAVEPOINT ${savepoint}` : 'BEGIN IMMEDIATE');
     depth++;
     let result: T;
+    let persisted = false;
+    let publish: Array<() => void> = [];
     try {
       result = fn();
       db.exec(savepoint ? `RELEASE SAVEPOINT ${savepoint}` : 'COMMIT');
+      depth--;
+      if (!savepoint) {
+        persisted = true;
+        rolledBack = [];
+        publish = committed;
+        committed = [];
+        // A publication can start any queued run. All its files must already exist.
+        const writes = storage;
+        storage = [];
+        for (const write of writes) write();
+      }
     } catch (error) {
+      if (persisted) throw new StorageFailure('Failed to persist files after SQLite commit', error);
       depth--;
       if (savepoint && db.isTransaction) {
         db.exec(`ROLLBACK TO SAVEPOINT ${savepoint}`);
         db.exec(`RELEASE SAVEPOINT ${savepoint}`);
       } else if (db.isTransaction) db.exec('ROLLBACK');
       committed.length = savepoint ? registered : 0;
+      storage.length = staged;
       for (const work of rolledBack.splice(undoable)) work();
       if (onRollback) return onRollback(error);
       throw error;
     }
-    depth--;
-    if (!savepoint) {
-      rolledBack = [];
-      const work = committed;
-      committed = [];
-      for (const item of work) item();
-    }
+    for (const item of publish) item();
     return result;
   };
 
@@ -119,8 +139,8 @@ export function openStore(path: string, now: Clock = Date.now): Store {
     now,
     secrets: createSecretBox(db, dataDir, now),
     transaction,
-    afterCommit: (work) => {
-      if (depth > 0) committed.push(work);
+    afterCommit: (work, phase) => {
+      if (depth > 0) (phase === 'storage' ? storage : committed).push(work);
       else work();
     },
     afterRollback: (work) => {

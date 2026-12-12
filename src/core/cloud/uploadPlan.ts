@@ -31,7 +31,7 @@ export interface UploadProgress {
 type CreatedGoal = NonNullable<z.output<(typeof methods)['tasks.create']['result']>['goal']>;
 
 export type SendResult =
-  | { status: 'created'; conversationId: string; queuePosition: number; goal?: CreatedGoal }
+  | { status: 'created'; conversationId: string; queuePosition?: number; goal?: CreatedGoal }
   /** The folder is larger than the server's free space; both numbers are shown (S3). */
   | { status: 'noSpace'; neededBytes: number; freeBytes: number };
 
@@ -193,7 +193,7 @@ export async function sendCloudTask(deps: CloudTaskDeps, record: UploadRecord, o
   return {
     status: 'created',
     conversationId: created.conversationId,
-    queuePosition: created.queuePosition,
+    ...(created.queuePosition !== undefined ? { queuePosition: created.queuePosition } : {}),
     ...(created.goal ? { goal: created.goal } : {}),
   };
 }

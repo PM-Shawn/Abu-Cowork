@@ -49,7 +49,7 @@ describe('ServerGoals while no desktop has synced its settings', () => {
   it('keeps one piece of held work per goal conversation, the last one, and none for a conversation without a goal', async () => {
     expect(createConversationGoal('g', { objective: 'GOAL_OBJECTIVE', maxRounds: 5, by: 'person' }).ok).toBe(true);
     const startedUnder = goalRef(readConversationGoal(fixture.store, 'g')!.state);
-    for (let round = 0; round < 3; round++) goals.onRunSettled('g', 'error', startedUnder);
+    for (let round = 0; round < 3; round++) goals.onRunSettled('g', 'error', startedUnder, null, true);
     for (let round = 0; round < 100; round++) goals.onRunSettled('plain', 'completed', null);
     expect(retriesUsed('g')).toBe(0);
     // A goal set later does not take the work held for the conversation before it had one.

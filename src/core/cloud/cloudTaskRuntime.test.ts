@@ -2,6 +2,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { listen } from '@tauri-apps/api/event';
 import { RpcErrorCode } from '@abu/protocol';
+import { createUploadRecords } from '../../../electron/cloud/uploadRecords.cjs';
+import { testDir } from '../../../server/src/testing/fixtures';
 import type { CloudConnection, CloudSnapshot } from './connection';
 import { CloudDisconnectedError, type CloudEvent } from './client';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
@@ -99,6 +101,13 @@ describe('cloud task runtime', () => {
   });
 
   describe('sendCloudTaskFromConversation', () => {
+    it.each([undefined, 0])('uses the presence of queuePosition to set the initial status (%s)', async queuePosition => {
+      const { connection } = fakeConnection(async () => ({ conversationId: 'cloud', ...(queuePosition === undefined ? {} : { queuePosition }) }));
+      await sendCloudTaskFromConversation(connection, 'local', { task: TASK, localFolderPath: null, attachments: [], messageId: 'm' });
+      expect(useCloudTaskStore.getState().conversations.cloud).toMatchObject(queuePosition === undefined
+        ? { status: 'running' } : { status: 'queued', queuePosition: 0 });
+    });
+
     it.each([undefined, 'folder-1'])('creates one task for overlapping sends without an upload (folder %s)', async (cloudFolderId) => {
       const gate = Promise.withResolvers<void>();
       const { connection } = fakeConnection(async (method) => {
@@ -167,7 +176,7 @@ describe('cloud task runtime', () => {
       await sendCloudTaskFromConversation(connection, 'local-1', failed!.request);
       expect(host.mock.calls.filter(([action]) => action === 'upload.prepare')).toHaveLength(1);
       expect(useCloudTaskStore.getState().links['local-1']).toBe('cloud-1');
-      expect(useCloudTaskStore.getState().conversations['cloud-1']?.status).toBe('running');
+      expect(useCloudTaskStore.getState().conversations['cloud-1']).toMatchObject({ status: 'queued', queuePosition: 0 });
     });
 
     it('stops at no space with both sizes, and 改用这台电脑 forgets the upload', async () => {
@@ -358,6 +367,37 @@ describe('cloud task runtime', () => {
   });
 
   describe('startCloudTaskWatch', () => {
+    it('leaves a persisted handoff upload for the handoff flow on reconnect', async () => {
+      const dir = testDir();
+      const records = createUploadRecords(dir.path);
+      const record = uploadRecord({ handoffConversationId: 'existing', scan: { ...SCAN, identity: { device: '1', inode: '2' } } });
+      records.put(record);
+      const done = Promise.withResolvers<void>();
+      installHost({
+        'upload.list': () => records.list('upload', SERVER.serverId),
+        'upload.update': request => records.put({ ...records.get('upload', record.clientRequestId), ...request.patch as object }),
+        'upload.created': () => null,
+        'writeBack.list': () => { done.resolve(); return []; },
+      });
+      const { connection } = fakeConnection(async method => {
+        if (method === 'conversations.list' || method === 'cloudFolders.list') return { items: [] };
+        if (method === 'uploads.begin') return { uploadId: 'u1', missing: [], freeBytes: 1024, capacityKind: 'disk' };
+        if (method === 'uploads.commit') return { workspaceId: 'w1' };
+        if (method === 'tasks.create') return { conversationId: 'duplicate' };
+        throw new Error(method);
+      });
+      const stop = startCloudTaskWatch(connection, recordingRecorder().recorder);
+      try {
+        await done.promise;
+        expect(vi.mocked(connection.call).mock.calls.map(([method]) => method)).not.toContain('tasks.create');
+        expect(records.list('upload', SERVER.serverId)).toEqual([record]);
+      } finally {
+        stop();
+        records.close();
+        dir.remove();
+      }
+    });
+
     it.each(['abandoned', 'abandoning', 'sending', 'linked'])('rechecks an upload that became %s while listing unfinished uploads', async (phase) => {
       const task = { ...TASK, goal: { objective: TASK.message } };
       const record = uploadRecord({ task });

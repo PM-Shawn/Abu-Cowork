@@ -624,6 +624,14 @@ describe('conversationStorage', () => {
         await expect(storage.catalogSearch('widget')).resolves.toEqual([]);
       });
 
+      it('with { strict: true } rejects with the error invoke threw', async () => {
+        const failure = new Error('IPC failure');
+        (invoke as ReturnType<typeof vi.fn>).mockImplementation(async () => {
+          throw failure;
+        });
+        await expect(storage.catalogSearch('widget', 10, { strict: true })).rejects.toBe(failure);
+      });
+
       it('returns [] when catalog_search resolves nothing useful', async () => {
         (invoke as ReturnType<typeof vi.fn>).mockImplementation(async () => undefined);
         await expect(storage.catalogSearch('ab')).resolves.toEqual([]);

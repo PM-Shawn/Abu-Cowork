@@ -25,11 +25,6 @@ export function base64ToUint8Array(b64: string): Uint8Array {
   return bytes;
 }
 
-/** Whether `err` is what `atob` throws for input that is not Base64 (a DOMException named InvalidCharacterError). */
-export function isInvalidBase64Error(err: unknown): boolean {
-  return typeof err === 'object' && err !== null && (err as { name?: unknown }).name === 'InvalidCharacterError';
-}
-
 const BASE64_SPACE = /[\t\n\f\r ]/;
 
 /**

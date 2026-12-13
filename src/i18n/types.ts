@@ -1022,10 +1022,19 @@ export interface TranslationDict {
     running: string;
     /** Shown in tool-call detail when the task was aborted mid-execution */
     cancelled: string;
-    /** Tool-row labels of background commands; {command} is the command text, or its id */
+    /** Tool-row labels of background commands. {command} in runInBackground is the model's
+     *  plain-language purpose; the other two are fixed sentences with no placeholder */
     runInBackground: string;
     readBackgroundCommandOutput: string;
     stopBackgroundCommand: string;
+    /** A command step the model gave no usable purpose for: a generic sentence, never the command */
+    commandFallback: string;
+    commandFallbackBackground: string;
+    /** Step titles of connector tools; {server} is the connector's name */
+    connectorStep: string;
+    connectorBrowser: string;
+    /** A tool with no plain name of its own */
+    toolFallback: string;
     /** Tool views: command, file read, search, directory and web page results */
     exitCode: string;
     commandEnded: string;
@@ -1462,6 +1471,8 @@ export interface TranslationDict {
     imageGenEditBackend: string;
     imageGenNoBackends: string;
     imageGenNoBackendsHint: string;
+    imageGenWatermark: string;
+    imageGenWatermarkDesc: string;
     imageGenSetDefault: string;
     imageGenDefaultBadge: string;
     imageGenDeleteConfirmTitle: string;
@@ -4055,6 +4066,9 @@ export interface TranslationDict {
 
   // Command Confirmation Dialog
   commandConfirm: {
+    /** A command's purpose in the model's own words, as a marked line above the command at every
+     *  level; {purpose} */
+    purposeLine: string;
     title: string;
     titleDanger: string;
     titleBlock: string;
@@ -4261,7 +4275,7 @@ export interface TranslationDict {
 
   // Mid-task queued-message staging strip above the composer
   queueStrip: {
-    /** Tooltip on a staged pill */
+    /** Tooltip of a pill that waits for the end of the task */
     queuedHint: string;
     /** aria-label / tooltip of the cancel button */
     cancel: string;
@@ -4269,6 +4283,24 @@ export interface TranslationDict {
     paused: string;
     /** Resumes the paused FIFO queue. */
     resume: string;
+    /** Pill label: the running task reads this message after its current step. */
+    steerLabel: string;
+    /** Tooltip of that pill. */
+    steerHint: string;
+    /** Pill label: the message becomes its own turn after the task. */
+    afterRunLabel: string;
+    /** Button on a steering pill: wait for the end of the task instead. */
+    sendAfterRun: string;
+    /** Pill label in a team conversation: the lead reads it, not a member. */
+    steerLabelTeam: string;
+    /** Tooltip of that pill. */
+    steerHintTeam: string;
+    /** Pill label while the queue is paused after a Stop. */
+    pausedLabel: string;
+    /** Tooltip of a paused pill. */
+    pausedHint: string;
+    /** Paused-queue line while another task runs. */
+    pausedWhileRunning: string;
   };
 
   reference: {
@@ -4291,6 +4323,8 @@ export interface TranslationDict {
   // ask_user_question — interactive choice card
   userQuestion: {
     cardTitle: string;
+    /** Header of a card the user answered by writing in the chat instead */
+    repliedInChatLabel: string;
     singleSelectHint: string;
     multiSelectHint: string;
     otherOptionLabel: string;
@@ -5120,11 +5154,40 @@ export interface TranslationDict {
       sectionMemories: string;
       /** {count} */
       sectionTasks: string;
-      /** {title}, {count}, {time} */
+      /** {title}, {id}, {count}, {time} */
       convLine: string;
       untitled: string;
       /** {count} */
       sectionConversations: string;
+      /** {count} */
+      sectionConversationHits: string;
+      /** {title}, {id}, {time}, {snippet} (the match, plain text) */
+      convHitLine: string;
+      /** One page of a conversation: {title}, {id}, {from}, {to}, {total} (segments) */
+      convReadHeader: string;
+      convReadUser: string;
+      /** {role}: a later segment of a long message */
+      convReadContinued: string;
+      convReadAssistant: string;
+      /** {count}: characters of the message still to come */
+      convReadTruncated: string;
+      /** {id}, {offset}: how to ask for the next page */
+      convReadNext: string;
+      convReadEnd: string;
+      /** {id} */
+      convReadNotFound: string;
+      /** {title} */
+      convReadEmpty: string;
+      /** {offset}, {total} */
+      convReadOffsetBeyond: string;
+      /** IM run with a sender not in the channel's non-empty allowlist: a conversation is not read */
+      convReadNotAllowed: string;
+      /** Run of a trigger whose source is an IM channel: a conversation is not read, whoever sent the message */
+      convReadNotAllowedImTrigger: string;
+      /** Either case above: appended to a keyword search, which matched titles only */
+      convSearchTitlesOnly: string;
+      /** The full-text catalog search failed: appended to a keyword search, which matched titles only */
+      convSearchFailed: string;
       /** {query} */
       noResultsQuery: string;
       noResultsEmpty: string;
@@ -5320,9 +5383,22 @@ export interface TranslationDict {
        *  endpoint — the exact shape the V41 migration produced from a legacy
        *  chat-endpoint config, which 404s with an empty body. {url} */
       hintVolcChatEndpoint: string;
+      errRefNotSupported: string;
+      errTooManyRefs: string;
+      errRefTooLarge: string;
+      errRefUnsupportedType: string;
+      errRefRead: string;
+      refsUsed: string;
       /** Generic hint appended to 404/401 errors: check baseUrl, image model
        *  (doubao-seedream series for Volcengine), and API key. */
       hintCheckImageBackend: string;
+      hintVolcLimit: string;
+      hintVolcLimitModel: string;
+      hintVolcLimitEndpoint: string;
+      hintVolcModelNotOpen: string;
+      hintVolcOverdue: string;
+      hintVolcSensitive: string;
+      hintVolcBadKey: string;
     };
     // create_todo
     todo: {
@@ -5406,6 +5482,8 @@ export interface TranslationDict {
       cancelled: string;
       /** Header line for the answers result. */
       answersHeader: string;
+      /** The user wrote in the chat instead of choosing; `{text}` is the message. */
+      repliedInChat: string;
     };
     // update_soul
     updateSoul: {
@@ -5415,6 +5493,26 @@ export interface TranslationDict {
       updated: string;
       /** Update failed. {error} */
       updateFailed: string;
+    };
+    // read_file's document reading (core/tools/fileRead)
+    fileRead: {
+      /** The PDF needs a password to open. */
+      pdfPasswordProtected: string;
+      /** The PDF reader could not open the file. {detail} */
+      pdfDamaged: string;
+      /** The PDF reader itself raised an error that is not about the file. {detail} */
+      pdfReaderFailed: string;
+      /** The file is over the document reader's input limit. {name}, {size}, {limit} */
+      tooLarge: string;
+      /** A picture file the viewer could not open. {detail} */
+      pictureUnopenable: string;
+      /** A .docx/.xlsx/.pptx that could not be opened. {detail} */
+      officeDamaged: string;
+      /** A .docx/.xlsx/.pptx that is an encrypted (password-protected) package. */
+      officePasswordProtected: string;
+      officeTooLarge: string;
+      /** A .docx/.pptx that holds an older binary Office file. {ext}, {format} */
+      officeOldFormat: string;
     };
     // read_file / write_file / edit_file
     file: {

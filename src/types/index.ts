@@ -298,6 +298,12 @@ export interface UserQuestionAnswerItem {
 
 export interface UserQuestionResult {
   answers: UserQuestionAnswerItem[];
+  /**
+   * The user wrote this in the chat while the card was open instead of
+   * choosing on it (`answers` is then empty). The card is answered once, with
+   * the text as written: it may answer the questions or be a new instruction.
+   */
+  chatReply?: string;
 }
 
 export interface ToolCall {
@@ -563,6 +569,10 @@ export interface Message {
   plannedSteps?: import('./execution').PlannedStep[];
   // System-injected messages (e.g. max_tokens recovery) — hidden from chat UI
   isSystem?: boolean;
+  // A user message typed while this run worked and delivered to it at a step
+  // boundary (userInputQueue.ts). It shares the run's loopId, sits after the
+  // step it followed and is shown inside that run's block, not as a new turn.
+  steered?: true;
   // Goal mode: set on the (isSystem) user message that opens an automatic goal
   // round, so the UI can render a round marker and the goal tool can tell an
   // automatic round from a human-initiated run.
@@ -949,6 +959,15 @@ export interface ToolExecutionContext {
    * desktop / scheduled / trigger runs, so `send_file` refuses outside IM.
    */
   imReplyTarget?: { platform: string; chatId: string };
+  /**
+   * IM runs: whether the sender is in the channel's non-empty allowlist
+   * (`IMContext.senderInAllowlist`). Shell-owned like `imReplyTarget`: stamped
+   * by the trusted runtime from the run's IM context, never taken from model
+   * input or a sidecar's copy of the context. In an IM run anything but `true`
+   * means "not in the allowlist" (see `core/permissions/imSenderTrust.ts`); runs that did
+   * not come from an IM channel leave it absent and are not restricted by it.
+   */
+  imSenderInAllowlist?: boolean;
 }
 
 export interface ToolDefinition {

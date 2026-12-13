@@ -327,6 +327,7 @@ test.describe.serial('Electron local and third-party model compatibility', () =>
     // Six completed turns supply the history for the long file-reading task.
     const turnAnswers = Array.from({ length: 6 }, (_, index) => `abu-e2e-lmstudio-turn-${index}-${runId}`);
     const finalAnswer = `abu-e2e-lmstudio-after-tidy-${runId}`;
+    const loadedContextLength = 32_768;
     dataRoot = createElectronDataRoot();
     const fixtureDir = createReadingFixtureDirectory(runId);
     const fixtures = ['first', 'second'].map((name) => ({
@@ -345,15 +346,32 @@ test.describe.serial('Electron local and third-party model compatibility', () =>
         toolName: 'read_file',
       })),
       { kind: 'complete', responseText: finalAnswer },
-    ], 32768);
+    ], loadedContextLength);
 
     // 前面几轮每轮带一段较长的内容，让对话逐步接近 32K
     const input = page.getByPlaceholder(CHAT_PLACEHOLDER);
-    const longPayload = 'x'.repeat(6_000);
+    // Compaction starts before a request that would use 90 % of the input budget: the window less
+    // the answer reserve (the request's max_tokens) and a safety margin of at most 5 % of the rest.
+    // The system prompt and the tool list that every request carries grow from release to release.
+    // The first turn is short and measures that fixed part; the later turns are sized so that the
+    // last one brings the request to the window less the answer reserve, past the threshold by at
+    // least a tenth of it whatever the fixed part is. Sizes are counted in characters of ASCII
+    // text, four to a token as the app estimates them.
+    const firstPayload = 3_000;
+    const charsPerToken = 4;
+    let payload = firstPayload;
     for (const [index, answer] of turnAnswers.entries()) {
-      await send(page, `abu-e2e-lmstudio-step-${index}-${runId}\n${longPayload}`);
+      await send(page, `abu-e2e-lmstudio-step-${index}-${runId}\n${'x'.repeat(payload)}`);
       await expect(page.getByText(answer, { exact: true })).toBeVisible({ timeout: READY_TIMEOUT });
       await expect(input).toBeEditable({ timeout: READY_TIMEOUT });
+      if (index === 0) {
+        const first = taskRequests(mock!)[0].body as ChatRequestBody;
+        const answerReserve = first.max_tokens ?? 0;
+        expect(answerReserve).toBeGreaterThan(0);
+        const inputChars = charsPerToken * (loadedContextLength - answerReserve);
+        const fixedChars = JSON.stringify(first.messages).length + JSON.stringify(first.tools ?? []).length - firstPayload;
+        payload = Math.max(500, Math.round((inputChars - fixedChars - firstPayload) / (turnAnswers.length - 1)));
+      }
     }
     await send(page, `请依次读取 ${fixtures[0].path} 和 ${fixtures[1].path}`);
     for (const fixture of fixtures) await allowFileRead(page, fixture.path);
@@ -382,8 +400,8 @@ test.describe.serial('Electron local and third-party model compatibility', () =>
     await expectRunEnded(page);
 
     expect(mock!.getRequests).toContain('/api/v0/models');
-    // 请求发出前就停下：模拟服务一次对话请求都没收到
-    expect(mock!.requests).toHaveLength(0);
+    // 请求发出前就停下：模拟服务一次对话请求都没收到（标题请求不算，它与任务请求无关）
+    expect(taskRequests(mock!)).toHaveLength(0);
     await expect(page.getByText('abu-e2e-never-sent')).toHaveCount(0);
   });
 

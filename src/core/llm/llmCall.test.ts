@@ -3,7 +3,7 @@ import { useSettingsStore } from '../../stores/settingsStore';
 import type { ProviderInstance } from '../../types/provider';
 import { getConversationReader, setConversationReader, type ConversationReader } from '../agent/ports/conversationReader';
 import { resolveEffectiveLlmCreds } from '../enterprise/llm-resolver';
-import { llmCall } from './llmCall';
+import { llmCall, llmCallModelIssue } from './llmCall';
 
 const mockChat = vi.fn();
 
@@ -159,6 +159,22 @@ describe('llmCall', () => {
         expect.stringContaining('[llmCall]'),
         expect.objectContaining({ providerId: 'default', modelId: 'default-model' }),
       );
+      warn.mockRestore();
+    });
+
+    it('llmCallModelIssue gives the same reason without calling or warning, and null for a usable model', () => {
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      useSettingsStore.setState({
+        providers: [{ ...provider('default'), enabled: false }],
+        activeModel: { providerId: 'default', modelId: 'default-model' },
+      });
+      expect(llmCallModelIssue()).toBe('provider-disabled');
+
+      useSettingsStore.setState({ providers: [provider('default')] });
+      expect(llmCallModelIssue()).toBeNull();
+
+      expect(mockChat).not.toHaveBeenCalled();
+      expect(warn).not.toHaveBeenCalled();
       warn.mockRestore();
     });
 

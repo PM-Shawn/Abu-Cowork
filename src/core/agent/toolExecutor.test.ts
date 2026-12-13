@@ -564,6 +564,31 @@ describe('executeToolBatch · hard run restrictions', () => {
     });
   });
 
+  it('stores a long command result cut once, with its exit code and without its section positions', async () => {
+    const stdout = Array.from({ length: 12000 }, (_, i) => `out ${i + 1}`).join('\n');
+    const whole = `stdout:\n${stdout}\n\nexit code: 1`;
+    const executeAnyTool = vi.fn(
+      async (
+        _name: string,
+        _input: Record<string, unknown>,
+        _confirm: unknown,
+        _filePermission: unknown,
+        context?: ToolExecutionContext,
+      ) => {
+        context?.reportMetadata?.({ commandOutcome: { exitCode: 1, stdout: [8, 8 + stdout.length] } });
+        return whole;
+      },
+    );
+    const toolCall = makeToolCall('run_command');
+
+    await executeToolBatch(makeParams(toolCall, makeInvoker(executeAnyTool)));
+
+    const [, , , stored, , , , metadata] = mocks.updateToolCall.mock.calls[0];
+    expect(stored.length).toBeLessThan(whole.length);
+    expect(stored).toContain(`/data/conversations/conv-1/results/${toolCall.id}.txt`);
+    expect(metadata).toEqual({ commandOutcome: { exitCode: 1 } });
+  });
+
   it('persists structured subagent failure metadata and routes the delegate step as an error', async () => {
     const executeAnyTool = vi.fn(async (
       _name: string,

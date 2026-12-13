@@ -1042,6 +1042,11 @@ function changesFolder(stage: Stage, context: LineContext): boolean {
   }
   if (/^(?:pushd|push-location)$/.test(stage.program)) context.folderStack = { folder: context.folder, below: context.folderStack };
   const args = stage.words.slice(1);
+  // cmd's `cd /d <dir>` (also `/d<dir>`) moves to the folder and its drive (ReactOS `internal.c`).
+  if (context.reading === 'cmd' && stage.program === 'set-location' && /^\/d/i.test(args[0] ?? '')) {
+    if (args[0].length > 2) args[0] = args[0].slice(2);
+    else args.shift();
+  }
   const pathOption = args.findIndex((word) => /^-(?:Literal)?Path$/i.test(word));
   const target = pathOption >= 0 ? args[pathOption + 1] : args.find((word) => !word.startsWith('-') || word === '-');
   if (target === undefined) {
@@ -2862,11 +2867,25 @@ function judgeHandedScript(stage: Stage, index: number, stages: Stage[], context
   if (stage.program === 'start-process') {
     if (reading === 'cmd') {
       // cmd's `start ["title"] [/d <dir>] [/b /wait /min …] <program> <arguments>`: the program runs in the folder of `/d`.
-      let at = /^"/.test(rest[0] ?? '') ? 1 : 0;
+      // As cmd reads them (ReactOS `start.c`), the first quoted word among the switches is the title, wherever it
+      // stands, and the folder is glued to `/d` (`/d"C:\x y"`, `/dC:\x`) or the word after it.
+      let at = 0;
+      let titled = false;
       let folderWord: string | undefined;
-      while (at < rest.length && /^\//.test(rest[at])) {
-        if (/^\/d$/i.test(rest[at])) folderWord = rest[at + 1];
-        at += /^\/(?:d|node|affinity)$/i.test(rest[at]) ? 2 : 1;
+      while (at < rest.length) {
+        const word = rest[at];
+        if (word.startsWith('"') && !titled) {
+          titled = true;
+          at++;
+          continue;
+        }
+        if (!word.startsWith('/')) break;
+        if (/^\/d/i.test(word)) {
+          folderWord = word.length > 2 ? word.slice(2) : rest[at + 1];
+          at += word.length > 2 ? 1 : 2;
+        } else {
+          at += /^\/(?:node|affinity)$/i.test(word) ? 2 : 1;
+        }
       }
       if (at >= rest.length) return false;
       const runIn = startedIn(context, folderWord, reading);

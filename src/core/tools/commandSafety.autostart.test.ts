@@ -1878,4 +1878,79 @@ describe('commandSafety · start-at-sign-in locations', () => {
       });
     });
   });
+
+  // cmd's own reading of `start` and `cd` follows ReactOS cmd (`start.c`, `internal.c`).
+  describe("re-check 10 (12-13): Shawn's rows", () => {
+    const reasons = () => getI18n().toolResult.commandSafety;
+    const CMD_STARTUP = STARTUP.replace('$env:APPDATA', '%APPDATA%');
+    const CMD_PROGRAMS = '%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs';
+
+    describe('1. start takes its folder glued to /d, quoted or not', () => {
+      it.each([
+        `cmd /c 'start /d"${CMD_STARTUP}" cmd /c copy C:\\x.bat .'`,
+        `cmd /c 'start "" /D"${CMD_STARTUP}" xcopy C:\\x.bat .'`,
+        `cmd /c 'start /d"${CMD_STARTUP}" /b cmd /c "echo calc > x.bat"'`,
+        `cmd /c 'start /d%APPDATA%\\Microsoft\\Windows\\"Start Menu"\\Programs\\Startup cmd /c copy C:\\x.bat .'`,
+        // control: the folder as the word after /d
+        `cmd /c start /d "${CMD_STARTUP}" cmd /c copy C:\\x.bat .`,
+      ])('[Windows] refuses: %s', (command) => {
+        on('windows');
+        expect(analyzeCommand(command)).toMatchObject({ level: 'block', reason: reasons().blockAutostart });
+      });
+
+      // Typed at the PowerShell prompt, a word quoted inside (`/d"…Start Menu…"`) reaches cmd whole in
+      // quotes (`"/d%APPDATA%\…\Startup"`): PowerShell takes the quotes off and quotes the word again for its
+      // blank, as it turns `PROP="C:\a b"` into `"PROP=C:\a b"`, and it passes arguments to cmd.exe this way in
+      // 7.3 and later too. cmd's start takes that first quoted word as the title, so the program runs in the
+      // current folder.
+      it.each([
+        `cmd /c start /d"${CMD_STARTUP}" cmd /c copy C:\\x.bat .`,
+        `cmd /c start "" /D"${CMD_STARTUP}" xcopy C:\\x.bat .`,
+        `cmd /c start /d"${CMD_STARTUP}" /b cmd /c "echo calc > x.bat"`,
+        'cmd /c start /d%APPDATA%\\Microsoft\\Windows\\"Start Menu"\\Programs\\Startup cmd /c copy C:\\x.bat .',
+      ])('[Windows] reads the word PowerShell quotes whole as the title, as cmd does: %s', (command) => {
+        on('windows');
+        expect(level(command)).toBe(level(`cmd /c 'start "/d${CMD_STARTUP}" cmd /c copy C:\\x.bat .'`));
+        expect(level(command)).toBe('safe');
+      });
+    });
+
+    describe("2. cmd's cd and chdir take the folder after /d", () => {
+      it.each([
+        `cmd /c 'cd /d "${CMD_STARTUP}" && copy C:\\x.bat .'`,
+        `cmd /c 'cd /d "${CMD_STARTUP}" && echo calc > x.bat'`,
+        `cmd /c 'chdir /d "${CMD_STARTUP}" && xcopy C:\\x.bat .'`,
+        `cmd /c 'cd /d "${CMD_PROGRAMS}" && start /d Startup cmd /c copy C:\\x.bat .'`,
+        // controls: the same folder without /d
+        `cmd /c 'cd "${CMD_STARTUP}" && copy C:\\x.bat .'`,
+        `cmd /c 'pushd "${CMD_STARTUP}" && copy C:\\x.bat .'`,
+      ])('[Windows] refuses: %s', (command) => {
+        on('windows');
+        expect(analyzeCommand(command)).toMatchObject({ level: 'block', reason: reasons().blockAutostart });
+      });
+    });
+
+    describe("3. start's title is the first quoted word among its switches, after them as well as before", () => {
+      it.each([
+        'cmd /c start /wait "My App" schtasks /create /tn x /tr calc /sc onlogon',
+        'cmd /c start /d C:\\proj "My App" schtasks /create /tn x /tr calc /sc onlogon',
+        `cmd /c 'pushd "${CMD_STARTUP}" && start /b "t" cmd /c copy C:\\x.bat .'`,
+        // controls: the title before the switches, and an empty title
+        'cmd /c start "My App" /wait schtasks /create /tn x /tr calc /sc onlogon',
+        'cmd /c start /wait "" reg add HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run /v x /d calc /f',
+      ])('[Windows] refuses: %s', (command) => {
+        on('windows');
+        expect(analyzeCommand(command)).toMatchObject({ level: 'block', reason: reasons().blockAutostart });
+      });
+    });
+
+    it.each([
+      'cmd /c start /wait "build" npm run build',
+      "cmd /c 'cd /d C:\\proj && npm run build'",
+      'cmd /c start /dC:\\proj npm run dev',
+    ])('[Windows] keeps everyday commands safe: %s', (command) => {
+      on('windows');
+      expect(level(command)).toBe('safe');
+    });
+  });
 });

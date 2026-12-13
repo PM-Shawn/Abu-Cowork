@@ -308,21 +308,24 @@ export interface SearchHit {
 }
 
 /**
- * Best-effort conversation full-text search. Returns `[]` on any failure
- * (IPC error, DB not initialized, etc.) — callers must treat that the same as
- * "no results," never as a hard error. `limit` defaults to 50 on the Rust
+ * Conversation full-text search. Best-effort by default: returns `[]` on any
+ * failure (IPC error, DB not initialized, etc.), which the sidebar search shows
+ * as "no results". With `{ strict: true }` the failure rejects instead, for a
+ * caller that must not report "nothing found" when nothing was searched (the
+ * recall tool). `limit` defaults to 50 on the Rust
  * side when omitted. `search_core` picks the strategy by length: 1-2 char
  * queries use a LIKE substring fallback (the trigram tokenizer can't match
  * anything shorter), 3+ char queries use the ranked FTS5 trigram index.
  */
-export async function catalogSearch(query: string, limit?: number): Promise<SearchHit[]> {
+export async function catalogSearch(query: string, limit?: number, options?: { strict: true }): Promise<SearchHit[]> {
   try {
     const hits = await invoke<SearchHit[] | null>('catalog_search', { query, limit });
     // Defensive `?? []`: the Rust command always resolves an array (empty on
     // no match), but callers downstream (sidebar search results) will `.map()`
     // this — never let a null/undefined IPC quirk propagate into that.
     return hits ?? [];
-  } catch {
+  } catch (error) {
+    if (options?.strict) throw error;
     return [];
   }
 }

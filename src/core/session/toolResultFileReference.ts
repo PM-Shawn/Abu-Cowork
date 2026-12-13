@@ -2,7 +2,8 @@ import type { ToolResultFileRef } from '@/types';
 
 export const SPILL_NOTE_ENDING = 'Read the part you need with read_file using offset and limit, or search it with search_files.]';
 const SPILL_NOTE = /^\[The full output(?: \((\d+) characters\))? is saved at (.+)\. Read the part you need with read_file using offset and limit, or search it with search_files\.\]$/;
-const MISSING_NOTE = '[The full output file is unavailable; only the saved preview remains.]';
+/** The last line in a branch whose copy of the full output is missing, in place of the spill note. */
+export const MISSING_NOTE = '[The full output file is unavailable; only the saved preview remains.]';
 
 /** Recognizes only the application's generated final line. */
 export function readToolResultFileReference(result: string, conversationId: string): ToolResultFileRef | undefined {

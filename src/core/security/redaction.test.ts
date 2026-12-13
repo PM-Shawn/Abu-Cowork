@@ -185,6 +185,15 @@ describe('redactSensitiveMediaText', () => {
       expect(redactSensitiveMediaText('截图已保存到/Users/alice/a.png，请查看。')).toBe('截图已保存到[REDACTED:path]，请查看。');
       expect(redactSensitiveMediaText('文件（D:\\合同\\a.pdf）已读')).toBe('文件（[REDACTED:path]）已读');
     });
+
+    // A user's folder name may hold a space; upstream/dev cuts the path there and leaves the rest.
+    it.each([
+      ['/Users/Zhang San/Documents/a.png', '[REDACTED:path]'],
+      ['C:\\Users\\Zhang San\\Desktop\\a.png', '[REDACTED:path]'],
+      ['see /home/zhang san/a.png now', 'see [REDACTED:path] now'],
+    ])('takes a user name with a space whole: %s', (text, expected) => {
+      expect(redactSensitiveMediaText(text)).toBe(expected);
+    });
   });
 
   // The narrowing against upstream/dev: these shapes name no place on this
@@ -274,9 +283,10 @@ describe('redactSensitiveMediaText', () => {
       expect(redactSensitiveMediaText(text)).toBe(expected);
     });
 
-    // The folder names are matched as written: `Users` and `home`.
-    it.each(['see ./users/alice/x.txt', 'see ./src/pages/Home/index.tsx'])('keeps %s (another spelling of the folder)', (text) => {
-      expect(redactSensitiveMediaText(text)).toBe(text);
+    // The folder names are matched in any case: the default file systems of
+    // macOS and Windows ignore case, so `/USERS/alice` is `/Users/alice`.
+    it.each(['see ./users/alice/x.txt', 'see ./src/pages/Home/index.tsx'])('redacts %s (another spelling of the folder)', (text) => {
+      expect(redactSensitiveMediaText(text)).toBe('see [REDACTED:path]');
     });
 
     // Which lone names count: a file name, or a plain ASCII name that starts with a letter.
@@ -296,6 +306,41 @@ describe('redactSensitiveMediaText', () => {
       ['.\\', 'see .\\Users\\alice\\x.txt'],
     ])('still redacts a relative path through a user folder (%s)', (_label, text) => {
       expect(redactSensitiveMediaText(text)).toBe('see [REDACTED:path]');
+    });
+  });
+
+  // Inputs from the review of #845 where upstream/dev removes the user name:
+  // a path right after a URL, and a user folder spelled in another case.
+  describe('the user name next to a URL or in another case', () => {
+    it.each([
+      '链接：https://h.example/x，路径：/Users/alice/x.txt',
+      '链接：https://h.example/x，路径：C:\\Users\\alice\\x.txt',
+      '见 https://h.example/x。/Users/alice/x.txt',
+      'see https://h.example/x,/Users/alice/x.txt',
+      'https://h.example/a?p=/Users/alice/x.txt',
+      'https://h.example/x?f=C:\\Users\\alice\\x.txt',
+      'https://h.example/#/Users/alice/x.txt',
+      'http://localhost:5173/__open-in-editor?file=/Users/alice/proj/a.ts',
+      'e.g./USERS/alice/x.txt',
+      'x./Home/alice/x.txt',
+      'foo-/HOME/alice',
+    ])('removes the user name from %s', (text) => {
+      const sanitized = redactSensitiveMediaText(text);
+      expect(sanitized).not.toContain('alice');
+      expect(sanitized).toContain('[REDACTED:path]');
+    });
+
+    // The URL itself stays: only the path after it, or in its query or fragment, goes.
+    it.each([
+      ['链接：https://h.example/x，路径：/Users/alice/x.txt', '链接：https://h.example/x，路径：[REDACTED:path]'],
+      ['see https://h.example/x,/Users/alice/x.txt', 'see https://h.example/x,[REDACTED:path]'],
+      ['http://localhost:5173/__open-in-editor?file=/Users/alice/proj/a.ts', 'http://localhost:5173/__open-in-editor?file=[REDACTED:path]'],
+      ['https://h.example/#/Users/alice/x.txt', 'https://h.example/#[REDACTED:path]'],
+      ['https://h.example/x?u=file:///Users/alice/x.txt', 'https://h.example/x?u=file://[REDACTED:path]'],
+      ['file:///tmp/a.png，/Users/alice/x.txt', 'file://[REDACTED:path]，[REDACTED:path]'],
+      ['/Users/alice https://h.example/x', '[REDACTED:path] https://h.example/x'],
+    ])('keeps the URL in %s', (text, expected) => {
+      expect(redactSensitiveMediaText(text)).toBe(expected);
     });
   });
 
@@ -386,6 +431,32 @@ describe('redactSensitiveMediaText', () => {
       ['line one /Users/alice/Documents\nMy Great Folder holds it', 'line one [REDACTED:path]\nMy Great Folder holds it'],
     ])('keeps the prose after a path: %s', (text, expected) => {
       expect(redactSensitiveMediaText(text)).toBe(expected);
+    });
+  });
+
+  describe('long input', () => {
+    // Every case reads its text once: a quadratic scan takes seconds on these.
+    it.each([
+      ['a path followed by 10,000 `)`', '见 /tmp/a' + ')'.repeat(10_000)],
+      ['a path followed by 50,000 `)`', '见 /tmp/a' + ')'.repeat(50_000)],
+      ['a path followed by 50,000 `]`', '见 /tmp/a' + ']'.repeat(50_000)],
+      ['5,000 `/home/u<n>`, space-separated', Array.from({ length: 5_000 }, (_, i) => `/home/u${i}`).join(' ')],
+      ['`/Users/a ` 6,000 times', '/Users/a '.repeat(6_000)],
+      ['`C:\\Users\\a ` 5,000 times', 'C:\\Users\\a '.repeat(5_000)],
+      ['`客/` 25,000 times', '客/'.repeat(25_000)],
+      ['`e.g./x` 8,000 times', 'e.g./x'.repeat(8_000)],
+      ['`\\/` 25,000 times', '\\/'.repeat(25_000)],
+      // Names under a user's folder hold spaces: the words after each space are looked at once.
+      ['`~/a` and ` b/c` 20,000 times, one path', '~/a' + ' b/c'.repeat(20_000)],
+      ['`/Users/a/b` and 25,000 plain words', '/Users/a/b ' + 'w '.repeat(25_000)],
+      ['`/Users/a/b w w w w ` 5,000 times', '/Users/a/b w w w w '.repeat(5_000)],
+      ['`C:\\Users\\a\\My Folder ` 5,000 times', 'C:\\Users\\a\\My Folder '.repeat(5_000)],
+      ['`/home/u/a b.txt ` 5,000 times', '/home/u/a b.txt '.repeat(5_000)],
+    ])('finishes %s in under 100 ms', (_, text) => {
+      redactSensitiveMediaText('见 /tmp/a)');
+      const start = performance.now();
+      redactSensitiveMediaText(text);
+      expect(performance.now() - start).toBeLessThan(100);
     });
   });
 });

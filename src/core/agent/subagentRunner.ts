@@ -111,6 +111,7 @@ import { captureToolOperationOwner } from '../tools/operationAuthorization';
 import { requiresHostFileExecution } from '../tools/fileToolTargets';
 import { attachTrustedSkillCommandApproval } from './skillCommandApproval';
 import { normalizeIMRunCapability } from '../permissions/runPermissionCeiling';
+import { imSenderInAllowlistOf } from '../permissions/imSenderTrust';
 import {
   createRunResourceSettlement,
   registerRunResourceSettlement,
@@ -123,7 +124,7 @@ const logger = createLogger('subagent-transport');
 /** Security boundary for tool-triggered nesting: inherit the parent run's
  * frozen provider/model snapshot and conversation identity as one unit. */
 export function getSubagentRunInheritance(
-  loopContext: Pick<LoopContext, 'loopId' | 'conversationId' | 'settingsReader' | 'authorizationScopeId' | 'runPermissionCeiling' | 'imReplyTarget' | 'triggerId' | 'scheduledTaskId' | 'initiatedBy' | 'reportBrowserDenial' | 'reportBrowserAllow' | 'operationOwner'> | null | undefined,
+  loopContext: Pick<LoopContext, 'loopId' | 'conversationId' | 'settingsReader' | 'authorizationScopeId' | 'runPermissionCeiling' | 'imReplyTarget' | 'imContext' | 'triggerId' | 'scheduledTaskId' | 'initiatedBy' | 'reportBrowserDenial' | 'reportBrowserAllow' | 'operationOwner'> | null | undefined,
   authorizationScopeId?: string,
   workspacePath?: string | null,
 ): Pick<SubagentLoopOptions, 'parentLoopId' | 'parentConversationId' | 'settingsReader' | 'authorizationScopeId' | 'runPermissionCeiling' | 'workspaceReader' | 'imContext' | 'triggerId' | 'scheduledTaskId' | 'initiatedBy' | 'reportBrowserDenial' | 'reportBrowserAllow' | 'operationOwner'> {
@@ -135,6 +136,8 @@ export function getSubagentRunInheritance(
         replyChatId: imReplyTarget.chatId,
         workspacePath: workspacePath ?? null,
         capability: normalizeIMRunCapability(runPermissionCeiling.capability),
+        // The delegated run answers the same sender as its parent run.
+        senderInAllowlist: loopContext?.imContext?.senderInAllowlist === true,
       }
     : undefined;
   return {
@@ -433,6 +436,9 @@ function buildTrustedSubagentToolContext(
     // dispatches, and a sidecar-supplied value must not reach that key.
     teamTaskId: undefined,
     imReplyTarget: session.imReplyTarget ? { ...session.imReplyTarget } : undefined,
+    // Shell-owned like the reply target: from the session's IM context, not
+    // from the sidecar's copy of the tool context.
+    imSenderInAllowlist: imSenderInAllowlistOf(session.options.imContext),
     interactionMode: resolveSubagentInteractionMode(session.options),
     // Inherited from the parent run at delegation time — the sidecar's copy
     // is not consulted, same as `interactionMode` above.

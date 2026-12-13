@@ -7,6 +7,7 @@ import { format, useI18n } from '@/i18n';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { grantBrowserPermissionTargets } from '@/core/permissions/browserPermissionConfig';
 import { mayOfferPersistentGrant } from '@/core/permissions/alwaysAskPolicy';
+import { cleanPurpose } from '@/utils/commandPurpose';
 import type { DangerLevel } from '@/core/tools/commandSafety';
 
 export interface CommandConfirmRequest {
@@ -34,6 +35,14 @@ export interface CommandConfirmRequest {
   browserPermissionResource?: import('@/core/permissions/browserPermissionDefaults').BrowserPermissionResource;
   browserPermissionTargets?: import('@/core/permissions/browserPermissionConfig').BrowserPermissionTarget[];
   allowPersistentGrant?: boolean;
+  /**
+   * Command confirmations: the model's own one-line statement of what the command is for, in
+   * plain words. It explains the step to a person who cannot read the command. It is the
+   * model's claim and nothing checks it against the command, so at every level it is one marked
+   * line in the body: the title, the description and the risk reason stay the system's own, and
+   * the exact command is always shown.
+   */
+  purpose?: string;
 }
 
 /**
@@ -192,6 +201,13 @@ export default function CommandConfirmDialog({
     if (saved) onCancel(); else setSaveFailed(true);
   }, [request.browserOrigin, current, saving, onCancel, setSaving, setSaveFailed]);
 
+  // What the model says a command is for. It is the model's claim: it is checked for its shape
+  // only, never against what the command does, and the commands that reach this window are the
+  // ones the system rates as risky. So it never takes the place of the title, the description
+  // or the command: at every level it is a second, marked line in the body.
+  const purpose = request.kind === undefined || request.kind === 'command'
+    ? cleanPurpose(request.purpose, request.command)
+    : undefined;
   const title = isUpload
     ? uploadTitle
     : request.kind === 'browser'
@@ -206,6 +222,7 @@ export default function CommandConfirmDialog({
       : request.kind === 'self-extension'
         ? t.commandConfirm.selfExtensionDescription
         : t.commandConfirm[config.descKey];
+  const reasonLine = request.reason ? <InlineMessage tone={config.tone}>{request.reason}</InlineMessage> : null;
 
   return (
     <Dialog
@@ -221,7 +238,8 @@ export default function CommandConfirmDialog({
       description={description}
       initialFocus={(content) => content.querySelector<HTMLElement>('[data-approval-cancel]')}
       onFocusUnplaced={onFocusUnplaced}
-      header={(
+      // The reason banner carries its own icon; a second one above it says nothing more.
+      header={reasonLine ? undefined : (
         <div className="flex items-start gap-3">
           <StatusIcon tone={config.tone} size="lg" />
         </div>
@@ -264,10 +282,21 @@ export default function CommandConfirmDialog({
       <div className="space-y-3">
         {saveFailed && <InlineMessage tone="danger">{t.settings.browserSaveFailed}</InlineMessage>}
 
-        {/* The command, verbatim. E2E reads it as a `code` element. */}
-        <pre className="whitespace-pre-wrap break-all rounded-control bg-code p-3 font-code text-ui-sm text-label">
-          <code>{request.command}</code>
-        </pre>
+        {reasonLine}
+
+        {purpose !== undefined && (
+          <p className="break-words text-ui text-label">{format(t.commandConfirm.purposeLine, { purpose })}</p>
+        )}
+
+        {request.kind === 'self-extension' ? (
+          // A sentence about what is about to happen, not a command: plain text.
+          <p className="break-words text-ui font-medium text-label">{request.command}</p>
+        ) : (
+          // The command, verbatim and always on the page. E2E reads it as a `code` element.
+          <pre className="whitespace-pre-wrap break-all rounded-control bg-code p-3 font-code text-ui-sm text-label">
+            <code>{request.command}</code>
+          </pre>
+        )}
 
         {isBrowserKind && request.browserPermissionTargets && request.browserPermissionTargets.length > 0 && (
           <div className="break-all text-ui-sm text-label-tertiary">
@@ -300,8 +329,6 @@ export default function CommandConfirmDialog({
             )}
           </p>
         )}
-
-        {request.reason && <InlineMessage tone={config.tone}>{request.reason}</InlineMessage>}
       </div>
     </Dialog>
   );

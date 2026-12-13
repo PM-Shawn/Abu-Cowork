@@ -17,34 +17,10 @@ import { isReadOnlyCommand } from '../readOnlyDetector';
 import { TOOL_NAMES } from '../toolNames';
 import { format, getI18n } from '../../../i18n';
 import { hasElectronCommandHost } from '../../../utils/electronHost';
-import { COMMAND_OUTPUT_RULE, truncateText, type TruncationRule } from '../../context/truncation';
 
 const PART_SEPARATOR = '\n\n';
 const STDOUT_HEADING = 'stdout:\n';
 const STDERR_HEADING = 'stderr:\n';
-
-/**
- * Cut each output stream on its own, so the joined result fits `rule` and the
- * recorded positions point into the text the model receives. When both
- * streams have text, stderr gets at most half of the budget and stdout the rest.
- */
-function boundCommandOutput(stdout: string, stderr: string, rule: TruncationRule): { stdout: string; stderr: string } {
-  if (stdout && stderr) {
-    const boundedStderr = truncateText(stderr, {
-      headLines: Math.floor(rule.headLines / 2),
-      tailLines: Math.floor(rule.tailLines / 2),
-      maxChars: Math.floor(rule.maxChars / 2),
-    });
-    return {
-      stdout: truncateText(stdout, { ...rule, maxChars: rule.maxChars - boundedStderr.length }),
-      stderr: boundedStderr,
-    };
-  }
-  return {
-    stdout: stdout ? truncateText(stdout, rule) : '',
-    stderr: stderr ? truncateText(stderr, rule) : '',
-  };
-}
 
 /**
  * Global-workspace fallback for direct invocations that carry no context.
@@ -108,6 +84,7 @@ Use it for: moving/copying/renaming files (mv/cp), package management (npm/pip/b
     type: 'object',
     properties: {
       command: { type: 'string', description: 'The shell command to execute' },
+      purpose: { type: 'string', description: "Always include. One short plain sentence, in the user's language, saying what this step does for them, as it should read to someone who has never seen code (for example 'Convert page 18 of the contract to an image' or 'Merge the three spreadsheets into one'). It is shown to the user as the step title and in the approval window. Never put a command, a file path, a script or a tool name in it." },
       cwd: { type: 'string', description: 'Working directory for the command (optional, defaults to user home)' },
       background: { type: 'boolean', description: 'Set to true for long-running commands, including services and finite jobs such as rendering. Returns initial output after a few seconds; use background_command_output to check completion and the exit result. Unavailable in scoped unattended runs.' },
       timeout: { type: 'number', description: 'Timeout in seconds (default 30, max 300). Command will be killed if it exceeds this.' },
@@ -209,11 +186,11 @@ Use it for: moving/copying/renaming files (mv/cp), package management (npm/pip/b
         showSandboxBlockedToast(resolvedCommand);
       }
 
-      const { stdout, stderr } = boundCommandOutput(
-        output.stdout.trim(),
-        output.stderr.trim(),
-        COMMAND_OUTPUT_RULE,
-      );
+      // No cut here: the result is bounded once, by `boundToolResult`, which
+      // saves the whole text to a file. (The command host already caps each
+      // stream at ~2 MB, which is what protects memory.)
+      const stdout = output.stdout.trim();
+      const stderr = output.stderr.trim();
       const commandOutcome: CommandOutcome = { exitCode: output.code };
       const parts: string[] = [];
       // Where the next part starts in the joined result.

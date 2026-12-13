@@ -983,6 +983,30 @@ describe('TriggerEngine', () => {
       expect(disposeAuthorizationScopeMock).toHaveBeenCalledWith('scope-trigger-test');
     });
 
+    it('marks the ceiling of a run whose trigger listens to an IM channel, and of no other', async () => {
+      const im = makeTrigger({
+        id: 'trigger-im-source',
+        source: { type: 'im', channelId: 'ch1', listenScope: 'all' },
+      });
+      const http = makeTrigger({ id: 'trigger-http-source' });
+      useTriggerStore.setState({ triggers: { [im.id]: im, [http.id]: http } });
+
+      await triggerEngine.handleEvent(im.id, { data: { text: 'what did we agree on', senderId: 'u1' } });
+      expect(runAgentLoopMock.mock.calls.at(-1)?.[2]?.runPermissionCeiling).toEqual({
+        version: 1,
+        source: 'trigger',
+        capability: 'read_tools',
+        eventSource: 'im',
+      });
+
+      await triggerEngine.handleEvent(http.id, { data: { n: 1 } });
+      expect(runAgentLoopMock.mock.calls.at(-1)?.[2]?.runPermissionCeiling).toEqual({
+        version: 1,
+        source: 'trigger',
+        capability: 'read_tools',
+      });
+    });
+
     it('creates a full shell authorization scope for full-capability trigger runs', async () => {
       const trigger = makeTrigger({
         id: 'trigger-scope-full',

@@ -1,4 +1,4 @@
-import { base64Start, base64ToUint8Array, isInvalidBase64Error } from './base64';
+import { base64Start, base64ToUint8Array } from './base64';
 
 /** Pixel size of a picture. */
 export interface PixelSize { w: number; h: number }
@@ -59,17 +59,14 @@ export function imageHeaderSize(bytes: Uint8Array): PixelSize | null {
  */
 const BASE64_HEADER_STEPS = [64, 1 << 12, 1 << 16, 1 << 20];
 
-/** Pixel size from the start of base64 image data, decoding no more than needed; null when not found there. */
+/**
+ * Pixel size from the start of base64 image data, decoding no more than needed; null when not found there.
+ * `data` must pass `isDecodableBase64` (the caller checks it): `atob` then never refuses the start
+ * `base64Start` cuts from it, so nothing here is caught and data that is not Base64 throws.
+ */
 export function base64ImageHeaderSize(data: string): PixelSize | null {
   for (const chars of BASE64_HEADER_STEPS) {
-    let size: PixelSize | null;
-    try {
-      size = imageHeaderSize(base64ToUint8Array(base64Start(data, chars)));
-    } catch (err) {
-      // atob refuses data that is not Base64 (a caller that did not check it first); anything else is a defect and surfaces.
-      if (!isInvalidBase64Error(err)) throw err;
-      return null;
-    }
+    const size = imageHeaderSize(base64ToUint8Array(base64Start(data, chars)));
     if (size || data.length <= chars) return size;
   }
   return null;

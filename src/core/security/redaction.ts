@@ -4,8 +4,6 @@ const BASE64_PAYLOAD_CHARACTER = /^[a-zA-Z0-9+/_=-]$/;
 const PATH_STOP = /[\s"'`<>，。；：！？、）】」』》]/u;
 /** A word that begins a URL: never the rest of a path before it. */
 const URL_WORD = /^[a-zA-Z][a-zA-Z0-9+.-]+:\/\//;
-/** A space and the word after it, read from where a path met the space. */
-const NEXT_WORD = / [^\s"'`<>]*/y;
 /**
  * Characters at the end of a path that may belong to the sentence or the markup
  * around it instead: punctuation, Markdown emphasis, and closing brackets (kept
@@ -119,6 +117,43 @@ function isSeparator(character: string | undefined): boolean {
 /** Whether `text[from, to)` is a user's folder name (`Users`, `home`, in any case). */
 function isUserFolder(text: string, from: number, to: number): boolean {
   return (to - from === 4 || to - from === 5) && USER_FOLDER.test(text.slice(from, to));
+}
+
+/**
+ * The words after a space that may still belong to a path: one space apart, on
+ * the same line, and at most four, the most words a folder or file name may hold
+ * after the space that ends its first word. Read from the space (sticky).
+ */
+const FOLLOWING_WORDS = /(?: [^\s"'`<>，。；：！？、）】」』》]+){1,4}/uy;
+/** A word that begins a new path, so it is not the rest of this one. */
+const PATH_WORD_START = /^(?:[A-Za-z]:[\\/]|\\\\|[\\/]|~[\\/]|\.\.?[\\/])/;
+/** `and/or`, `TCP/IP`: a slash between two plain words. */
+const SLASHED_WORDS = /^[A-Za-z]+\/[A-Za-z]+$/;
+const FILE_NAME_WORD = /^[^\s\\/]+\.[A-Za-z0-9]{1,5}$/;
+/** A word that ends a sentence, so the words after it are not part of a name. */
+const SENTENCE_END = /[.,;:!?*]$/;
+
+/**
+ * Whether the words after the space at `at`, taken as the rest of a name under a
+ * user's folder, reach the end of the path: a word with a separator inside it
+ * (`Folder\contract.pdf`) that is not a URL or, when the segment so far has no
+ * extension (`segmentHasDot`), a file name (`b.docx`), within the next four
+ * words and before any word that ends a sentence or starts a path or a URL.
+ * Prose after the path (`and then closed the file.`) reaches neither.
+ */
+function nameContinues(text: string, at: number, segmentHasDot: boolean): boolean {
+  if (SENTENCE_END.test(text[at - 1])) return false;
+  FOLLOWING_WORDS.lastIndex = at;
+  const words = (FOLLOWING_WORDS.exec(text)?.[0] ?? '').slice(1).split(' ');
+  for (const word of words) {
+    const startsAnother = PATH_WORD_START.test(word) || URL_WORD.test(word);
+    // After a file name (`a.pdf and/or …`) a slash between two plain words is prose.
+    const prose = segmentHasDot && SLASHED_WORDS.test(word);
+    const separated = /[\\/]/.test(word) && !startsAnother && !prose;
+    if (separated || (!segmentHasDot && FILE_NAME_WORD.test(word))) return true;
+    if (startsAnother || SENTENCE_END.test(word)) return false;
+  }
+  return false;
 }
 
 /**
@@ -268,38 +303,40 @@ function isLocalPosixPath(path: string, before: string, loneNameCounts: boolean)
 
 /**
  * Read a path from `start` to where it stops, and index what was read. A path
- * stops at `PATH_STOP`, except that a user's folder name may hold spaces
- * (`C:\Users\Zhang San\…`): while the segment after `Users` or `home` is being
- * read, a space followed by more of the path (a word with a separator in it
- * that is not a URL) continues it.
+ * stops at `PATH_STOP`, except that names under a user's folder (`~` included)
+ * may hold several spaces (`C:\Users\Zhang San\AppData\…`,
+ * `…/Library/Application Support/…`, `My Great Folder/contract.pdf`): at a
+ * space the path goes on when `nameContinues` finds its end in the next few
+ * words. A space right after a separator ends the path.
  */
 function readPath(text: string, start: number): PathStretch {
   let end = start;
   let continued = false;
-  // The segment being read, and the one before it, as the path is read.
-  let separators = 0;
-  let previousStart = start;
-  let previousEnd = start;
+  // The segment being read: where it starts and whether it holds a dot.
   let segmentStart = start;
+  let segmentHasDot = false;
+  // Whether the segment before the last separator is a user's folder (or a leading `~`),
+  // and whether the path has gone on past such a folder: it is then under a user's folder.
+  let afterUserFolder = false;
+  let underUser = false;
   while (end < text.length) {
     const character = text[end];
     if (!PATH_STOP.test(character)) {
       if (isSeparator(character)) {
         if (end === start || !isSeparator(text[end - 1])) {
-          previousStart = segmentStart;
-          previousEnd = end;
-          separators++;
+          afterUserFolder = isUserFolder(text, segmentStart, end) || (segmentStart === start && end === start + 1 && text[start] === '~');
         }
         segmentStart = end + 1;
+        segmentHasDot = false;
+      } else {
+        if (afterUserFolder) underUser = true;
+        if (character === '.') segmentHasDot = true;
       }
       end++;
       continue;
     }
     if (character !== ' ') break;
-    if (separators === 0 || end === segmentStart || !isUserFolder(text, previousStart, previousEnd)) break;
-    NEXT_WORD.lastIndex = end;
-    const next = NEXT_WORD.exec(text)?.[0] ?? '';
-    if (!/[\\/]/.test(next) || URL_WORD.test(next.slice(1))) break;
+    if (!underUser || end === segmentStart || !nameContinues(text, end, segmentHasDot)) break;
     continued = true;
     end++;
   }
@@ -309,9 +346,10 @@ function readPath(text: string, start: number): PathStretch {
 /**
  * Replace every path that a start pattern finds, when `redact` says it is
  * local. A start inside the stretch that the path before it was read over
- * ends where that path ends, unless that path went on past a space (a path
- * goes on only through a user's folder, and no start begins inside a folder
- * name), so the stretch is read once for all of them.
+ * ends where that path ends, so the stretch is read once for all of them.
+ * A path that went on past a space (only one under a user's folder does) is
+ * the exception: a start inside it may lie past that folder and stop at the
+ * first space, so it reads its own path.
  */
 function replacePaths(
   text: string,

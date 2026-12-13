@@ -716,10 +716,11 @@ export const PICTURE_UNOPENABLE = 'Unopenable';
 
 /**
  * The error for an exception the program reported that says nothing about the file: a defect
- * of the reader, thrown like a reader that could not run, never told as a fault of the file.
+ * of the reader, said in the same words as a reader that could not run (the exception is the
+ * detail), never told as a fault of the file.
  */
 export function readerDefect(failure: { error: string; message: string }): Error {
-  return readerError(`failed: ${failure.message ? `${failure.error}: ${failure.message}` : failure.error}`);
+  return readerError(failure.message ? `${failure.error}: ${failure.message}` : failure.error);
 }
 
 /**

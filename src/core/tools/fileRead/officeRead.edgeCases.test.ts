@@ -398,7 +398,7 @@ describe('the renderer cannot start: what the user\'s folders look like in the a
     vi.mocked(fsReadFile).mockResolvedValueOnce(bytes);
     vi.mocked(invoke).mockResolvedValueOnce(output);
     const failure = await readOffice('/Users/zhang san/报告.docx', params(), {}).then(() => null, (err: Error) => err);
-    expect(failure?.message).toBe(`The document reader (the bundled Python) did not run to its end: ${reason}`);
+    expect(failure?.message).toBe(`The document reader (the bundled Python) failed (${reason}). This is a fault in the reader, not a sign that the file is damaged.`);
   });
 
   it('a failure of the host itself is the read\'s error, not a missing renderer', async () => {

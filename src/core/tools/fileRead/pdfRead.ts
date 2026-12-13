@@ -1,6 +1,7 @@
 import type { ToolExecutionContext, ToolResultContent } from '@/types';
 import { getBaseName } from '@/utils/pathUtils';
 import { format, getI18n } from '@/i18n';
+import enUS from '@/i18n/locales/en-US';
 import {
   cleanProbeDetail,
   runDocumentProbe,
@@ -178,7 +179,8 @@ export function buildPdfReadResult(
     const overLimit = skipped.filter((p) => !p.skip!.startsWith(RENDER_ERROR)).map((p) => p.n);
     const renderErrors = new Map<string, number[]>();
     for (const p of skipped.filter((s) => s.skip!.startsWith(RENDER_ERROR))) {
-      const detail = cleanProbeDetail(p.skip!.slice(RENDER_ERROR.length).trim()) || 'no detail';
+      // The manifest is English, whatever the user's language.
+      const detail = cleanProbeDetail(p.skip!.slice(RENDER_ERROR.length).trim(), enUS.toolResult.fileRead) || 'no detail';
       renderErrors.set(detail, [...(renderErrors.get(detail) ?? []), p.n]);
     }
     const wanted = (options.explicitPages ? pages.map((p) => p.n) : look).filter((n) => !shown.has(n) && !failed.includes(n));
@@ -265,10 +267,7 @@ function probeFailure(outcome: Exclude<ProbeOutcome<unknown>, { status: 'ok' }>,
       return { kind: 'done', result: tooLargeError(fileName, outcome.bytes, outcome.limit) };
     case 'limit':
       // The time limit or the output limit stopped the reader: fewer pages are less work and less output.
-      return {
-        kind: 'done',
-        result: `Error: The PDF reader was stopped before it finished (${outcome.detail}). Read fewer pages at a time, e.g. pages="1-10".`,
-      };
+      return { kind: 'done', result: format(t.pdfReaderStopped, { detail: outcome.detail }) };
     case 'failed':
       if (outcome.message === 'password-protected') return { kind: 'done', result: t.pdfPasswordProtected };
       if (outcome.error === 'ValueError') return { kind: 'done', result: `Error: ${outcome.message}` };

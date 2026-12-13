@@ -1,5 +1,6 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
+import { getLanguageSetting, setLanguage } from '@/i18n';
 import type { ToolResultContent } from '@/types';
 import type { PdfPageProbe, PdfReadProbe, PdfViewProbe } from './documentProbe';
 import { buildPdfReadResult, buildPdfViewResult, lookReasons, readPdf } from './pdfRead';
@@ -142,6 +143,19 @@ describe('buildPdfReadResult', () => {
     expect(text).not.toContain('--- Page 3 ---');
   });
 
+  it('keeps the English manifest English when the user reads in Chinese: a missing library is said in English', () => {
+    const previous = getLanguageSetting();
+    setLanguage('zh-CN');
+    try {
+      const text = textOf(buildPdfReadResult(pdf([
+        page(1, { chars: 0, image_share: 1, images: 1, skip: "error: No module named 'PIL'" }),
+      ], { pages: 1 }), { fileName, vision: true, explicitPages: false }));
+      expect(text).toContain('The renderer failed on page 1 (the Python library "PIL" is missing), so its image is not available; only the text below was read from it.');
+    } finally {
+      setLanguage(previous);
+    }
+  });
+
   it('reports a page whose render raised an error as that error, not as a time or size limit', () => {
     const text = textOf(buildPdfReadResult(pdf([
       page(1, { chars: 0, image_share: 1, images: 1, skip: 'error: Failed to render page (bitmap allocation)' }),
@@ -258,9 +272,9 @@ describe('readPdf', () => {
 
   it('throws when Python cannot run or the reader fails: there is no second way of reading a PDF', async () => {
     vi.mocked(invoke).mockResolvedValueOnce({ code: 127, stdout: '', stderr: 'python3: command not found' });
-    await expect(readPdf('/d/a.pdf', params(), {})).rejects.toThrow('The document reader (the bundled Python) did not run to its end: Python was not found');
+    await expect(readPdf('/d/a.pdf', params(), {})).rejects.toThrow('The document reader (the bundled Python) failed (Python was not found). This is a fault in the reader, not a sign that the file is damaged.');
     vi.mocked(invoke).mockResolvedValueOnce({ code: 1, stdout: '', stderr: 'Segmentation fault' });
-    await expect(readPdf('/d/a.pdf', params(), {})).rejects.toThrow('did not run to its end: Segmentation fault');
+    await expect(readPdf('/d/a.pdf', params(), {})).rejects.toThrow('failed (Segmentation fault).');
     expect(invoke).toHaveBeenCalledTimes(2);
   });
 

@@ -83,7 +83,7 @@ describe('withDocumentReading dispatch', () => {
     upstream.mockClear();
     const access = files(output);
     const result = await tool.execute({ path: '/d/a.pdf' }, { files: access });
-    expect(result).toBe(`Error reading file: The document reader (the bundled Python) did not run to its end: ${detail}`);
+    expect(result).toBe(`Error reading file: The document reader (the bundled Python) failed (${detail}). This is a fault in the reader, not a sign that the file is damaged.`);
     expect(upstream).not.toHaveBeenCalled();
   });
 
@@ -137,7 +137,7 @@ describe('withDocumentReading dispatch', () => {
   ])('reports any other exception of the viewer as the read\'s error, never as a picture that could not be opened: %s', async (error, message) => {
     const defect = files({ code: 0, stdout: JSON.stringify({ ok: false, error, message }), stderr: '' });
     const result = await tool.execute({ path: '/d/scan.png', rotate: 90 }, { files: defect });
-    expect(result).toBe(`Error reading file: The document reader (the bundled Python) failed: ${message ? `${error}: ${message}` : error}`);
+    expect(result).toBe(`Error reading file: The document reader (the bundled Python) failed (${message ? `${error}: ${message}` : error}). This is a fault in the reader, not a sign that the file is damaged.`);
     expect(result).not.toContain('could not be opened');
   });
 
@@ -145,7 +145,7 @@ describe('withDocumentReading dispatch', () => {
     upstream.mockClear();
     const access = files({ code: 127, stdout: '', stderr: 'python3: command not found' });
     const result = await tool.execute({ path: '/d/scan.png', rotate: 90 }, { files: access });
-    expect(result).toBe('Error reading file: The document reader (the bundled Python) did not run to its end: Python was not found');
+    expect(result).toBe('Error reading file: The document reader (the bundled Python) failed (Python was not found). This is a fault in the reader, not a sign that the file is damaged.');
     expect(upstream).not.toHaveBeenCalled();
   });
 
@@ -155,7 +155,7 @@ describe('withDocumentReading dispatch', () => {
       .toBe('Error: The picture viewer was stopped before it finished (it ran for more than 30 seconds). Try a smaller region.');
     const crashed = files({ code: 1, stdout: '', stderr: 'Segmentation fault' });
     expect(await tool.execute({ path: '/d/scan.png', region: { x0: 0, y0: 0, x1: 1, y1: 1 } }, { files: crashed }))
-      .toBe('Error reading file: The document reader (the bundled Python) did not run to its end: Segmentation fault');
+      .toBe('Error reading file: The document reader (the bundled Python) failed (Segmentation fault). This is a fault in the reader, not a sign that the file is damaged.');
   });
 });
 

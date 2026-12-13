@@ -384,11 +384,11 @@ describe('readOffice', () => {
 
   it.each([
     ['an exception of the renderer itself', { ok: false, error: 'TypeError', message: "'>' not supported between instances of 'float' and 'str'" },
-      "The document reader (the bundled Python) failed: TypeError: '>' not supported between instances of 'float' and 'str'"],
+      "The document reader (the bundled Python) failed (TypeError: '>' not supported between instances of 'float' and 'str'). This is a fault in the reader, not a sign that the file is damaged."],
     ['an exception with Pillow\'s name raised outside a picture\'s opening', { ok: false, error: 'UnidentifiedImageError', message: '' },
-      'The document reader (the bundled Python) failed: UnidentifiedImageError'],
+      'The document reader (the bundled Python) failed (UnidentifiedImageError). This is a fault in the reader, not a sign that the file is damaged.'],
     ['fewer answers than pictures', { ok: true, views: [view(970, 788)] },
-      'The document reader (the bundled Python) failed: office-image: no answer for each of the 2 pictures asked for'],
+      'The document reader (the bundled Python) failed (office-image: no answer for each of the 2 pictures asked for). This is a fault in the reader, not a sign that the file is damaged.'],
   ])('throws for %s, like a renderer that cannot run: the text is not returned with a note', async (_case, answer, message) => {
     const ctx = contextFor(docx('two'));
     vi.mocked(ctx.files!.runProcessor).mockResolvedValue(probeAnswer(answer));
@@ -407,7 +407,7 @@ describe('readOffice', () => {
     const ctx = contextFor(docx('two'));
     vi.mocked(ctx.files!.runProcessor).mockResolvedValueOnce({ code: 127, stdout: '', stderr: '/Users/zhangsan/Library/Application Support/阿布/python/bin/python3: No such file or directory' });
     const failure = await readOffice('/d/report.docx', params(), ctx).then(() => null, (err: Error) => err);
-    expect(failure?.message).toBe('The document reader (the bundled Python) did not run to its end: Python was not found');
+    expect(failure?.message).toBe('The document reader (the bundled Python) failed (Python was not found). This is a fault in the reader, not a sign that the file is damaged.');
   });
 
   it('reads the text and says why the pictures are missing when a limit stopped the renderer', async () => {

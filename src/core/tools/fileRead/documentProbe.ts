@@ -1,6 +1,7 @@
 import type { ToolExecutionContext } from '@/types';
 import { isWindows } from '@/utils/platform';
 import { format, getI18n } from '@/i18n';
+import type { TranslationDict } from '@/i18n/types';
 import { redactSensitiveMediaText } from '@/core/security/redaction';
 import { invokeTaskCommand, isTaskCommandAbortedError } from '../helpers/scopedCommand';
 import type { CommandOutput } from '../helpers/toolHelpers';
@@ -696,10 +697,16 @@ const HOST_TRUNCATED_MARK = '[truncated: output too large]';
  */
 const HOST_PYTHON_MISSING = /Bundled Python executable is missing/;
 
-/** The error for a reader that did not do its work: a fault of the installation or of the program, never of the file. */
-function readerError(what: string, cause?: unknown): Error {
-  return new Error(`The document reader (the bundled Python) ${what}`, cause === undefined ? undefined : { cause });
+/**
+ * The error for a reader that did not do its work: a fault of the installation or of the program, never of
+ * the file. `detail` says what went wrong (`cleanProbeDetail` keeps local paths out of it).
+ */
+function readerError(detail: string, cause?: unknown): Error {
+  return new Error(format(getI18n().toolResult.fileRead.readerFailed, { detail }), cause === undefined ? undefined : { cause });
 }
+
+/** The fixed notes of a reader fault, in the language of the text they go into. */
+type ReaderNotes = TranslationDict['toolResult']['fileRead'];
 
 /**
  * The error the program reports for a picture Pillow could not open or decode; its message is
@@ -709,23 +716,26 @@ export const PICTURE_UNOPENABLE = 'Unopenable';
 
 /**
  * The error for an exception the program reported that says nothing about the file: a defect
- * of the reader, thrown like a reader that could not run, never told as a fault of the file.
+ * of the reader, said in the same words as a reader that could not run (the exception is the
+ * detail), never told as a fault of the file.
  */
 export function readerDefect(failure: { error: string; message: string }): Error {
-  return readerError(`failed: ${failure.message ? `${failure.error}: ${failure.message}` : failure.error}`);
+  return readerError(failure.message ? `${failure.error}: ${failure.message}` : failure.error);
 }
 
 /**
  * What went wrong, in words that hold no local path: an interpreter's or a
  * library's error names the folders it looked in, which hold the user's name.
+ * A missing library or interpreter is said in `notes`: the user's language for
+ * a result the user sees, English for a line of the English manifest.
  */
-export function cleanProbeDetail(detail: string): string {
+export function cleanProbeDetail(detail: string, notes: ReaderNotes = getI18n().toolResult.fileRead): string {
   const library = /No module named '?([\w.]+)'?/.exec(detail)?.[1];
-  if (library) return `the Python library "${library.split('.')[0]}" is missing`;
+  if (library) return format(notes.pythonLibraryMissing, { library: library.split('.')[0] });
   // The host's message ends with the install path, which holds the user's name on Windows.
-  if (HOST_PYTHON_MISSING.test(detail)) return 'Python was not found';
+  if (HOST_PYTHON_MISSING.test(detail)) return notes.pythonMissing;
   if (/python[\w.]*(?:\.exe)?['"]?:?\s*(?:command not found|No such file or directory)|is not recognized as an internal or external command|spawn\s+.*python[^\s/\\]*\s+ENOENT/i.test(detail)) {
-    return 'Python was not found';
+    return notes.pythonMissing;
   }
   return redactSensitiveMediaText(detail);
 }
@@ -771,16 +781,17 @@ export async function runDocumentProbe<T>(
     // A missing interpreter is the same fault whether the host refuses the command or a shell
     // answers 127: the same error, without the install path.
     const refusal = err instanceof Error ? err.message : String(err);
-    if (HOST_PYTHON_MISSING.test(refusal)) throw readerError(`did not run to its end: ${cleanProbeDetail(refusal)}`, err);
+    if (HOST_PYTHON_MISSING.test(refusal)) throw readerError(cleanProbeDetail(refusal), err);
     throw err;
   }
   if (context?.abortSignal?.aborted) return { status: 'aborted' };
-  if (typeof output !== 'object' || output === null) throw readerError('gave no answer.');
+  const notes = getI18n().toolResult.fileRead;
+  if (typeof output !== 'object' || output === null) throw readerError(notes.programGaveNoAnswer);
   const stderr = String(output.stderr ?? '');
   if (output.code !== 0) {
-    if (HOST_TIMEOUT_MARK.test(stderr)) return { status: 'limit', detail: `it ran for more than ${PROBE_TIMEOUT_SECONDS} seconds` };
-    const detail = cleanProbeDetail(stderr.trim().split('\n').slice(-3).join('\n').slice(0, 500) || `exit code ${output.code}`);
-    throw readerError(`did not run to its end: ${detail}`);
+    if (HOST_TIMEOUT_MARK.test(stderr)) return { status: 'limit', detail: format(notes.programRanTooLong, { seconds: PROBE_TIMEOUT_SECONDS }) };
+    const printed = stderr.trim().split('\n').slice(-3).join('\n').slice(0, 500);
+    throw readerError(printed ? cleanProbeDetail(printed) : format(notes.programExitCode, { code: output.code }));
   }
   const stdout = String(output.stdout);
   let parsed: unknown;
@@ -788,16 +799,16 @@ export async function runDocumentProbe<T>(
     parsed = JSON.parse(stdout);
   } catch (err) {
     if (!(err instanceof SyntaxError)) throw err;
-    if (stdout.endsWith(HOST_TRUNCATED_MARK)) return { status: 'limit', detail: 'its answer was larger than a command may print' };
-    throw readerError('printed an answer that is not JSON.', err);
+    if (stdout.endsWith(HOST_TRUNCATED_MARK)) return { status: 'limit', detail: notes.programAnswerTooLarge };
+    throw readerError(notes.programAnswerNotJson, err);
   }
-  if (typeof parsed !== 'object' || parsed === null) throw readerError('printed an answer of an unknown form.');
+  if (typeof parsed !== 'object' || parsed === null) throw readerError(notes.programAnswerUnknown);
   const record = parsed as Record<string, unknown>;
   if (record.ok === true) return { status: 'ok', value: parsed as T };
   const error = typeof record.error === 'string' ? record.error : 'Error';
   const message = typeof record.message === 'string' ? cleanProbeDetail(record.message) : '';
   // The program imports its libraries as it needs them and reports a failed import like any exception.
-  if (error === 'ModuleNotFoundError' || error === 'ImportError') throw readerError(`did not run to its end: ${message || error}`);
+  if (error === 'ModuleNotFoundError' || error === 'ImportError') throw readerError(message || error);
   return { status: 'failed', error, message };
 }
 

@@ -31,7 +31,7 @@
  * tests use), so no store mocking is needed.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { readDir, readTextFile, readFile, writeTextFile, exists, stat } from '@tauri-apps/plugin-fs';
+import { readDir, readFile, readTextFile, writeTextFile, exists, stat } from '@tauri-apps/plugin-fs';
 import { invoke } from '@tauri-apps/api/core';
 import { strToU8, zipSync } from 'fflate';
 import * as XLSX from 'xlsx';
@@ -271,6 +271,43 @@ describe('executeLocalTool — read_file PDF/PPTX/archive escalation (P1-3d-4)',
     await expect(executeLocalTool('read_file', { path: '/tmp/scan.png' }, { supportsVision: false }))
       .resolves.toContain('/tmp/scan.png');
   });
+  // The open-source build gives read_file no file access, so the sidecar's own read has no
+  // encoder to fit a picture with: Python runs in the shell. A picture inside the limits needs none.
+  it('escalates a plain picture over the side or byte limit, and reads one inside the limits locally', async () => {
+    const png = (w: number, h: number, length = 64) => {
+      const bytes = new Uint8Array(length);
+      bytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
+      new DataView(bytes.buffer).setUint32(16, w);
+      new DataView(bytes.buffer).setUint32(20, h);
+      return bytes;
+    };
+    vi.mocked(readFile).mockResolvedValueOnce(png(10032, 4178));
+    await expect(executeLocalTool('read_file', { path: '/tmp/wide.png' }, { supportsVision: true })).rejects.toThrow(/run_argv_command/);
+    vi.mocked(readFile).mockResolvedValueOnce(png(1200, 800, 6 * 1024 * 1024));
+    await expect(executeLocalTool('read_file', { path: '/tmp/heavy.png' }, { supportsVision: true })).rejects.toThrow(/run_argv_command/);
+    // Inside both limits: read here, the original bytes.
+    vi.mocked(readFile).mockResolvedValue(png(1200, 800));
+    const result = await executeLocalTool('read_file', { path: '/tmp/ok.png' }, { supportsVision: true });
+    expect(JSON.stringify(result)).toContain('Image: /tmp/ok.png');
+    vi.mocked(readFile).mockReset();
+  });
+
+  it('leaves a missing picture to read_file\'s own "File not found", and lets any other failure to read it surface', async () => {
+    vi.mocked(exists).mockResolvedValue(false);
+    await expect(executeLocalTool('read_file', { path: '/tmp/gone.png' }, { supportsVision: true }))
+      .resolves.toBe('Error reading file: File not found: /tmp/gone.png');
+    expect(readFile).not.toHaveBeenCalled();
+
+    vi.mocked(exists).mockResolvedValue(true);
+    vi.mocked(readFile).mockRejectedValueOnce(new Error('EACCES: permission denied'));
+    const denied = await executeLocalTool('read_file', { path: '/tmp/locked.png' }, { supportsVision: true });
+    // The pre-check's own read failed: the error is reported, not turned into "needs no fit".
+    expect(denied).toContain('EACCES: permission denied');
+    expect(readFile).toHaveBeenCalledTimes(1);
+    vi.mocked(readFile).mockReset();
+    vi.mocked(exists).mockReset();
+  });
+
   // An Office read unzips and parses here; only a picture render goes to the
   // shell, as the one run_argv_command it runs for the sidecar.
   it.each([

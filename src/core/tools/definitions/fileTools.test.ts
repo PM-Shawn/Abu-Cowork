@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { createRequire } from 'node:module';
 import { invoke } from '@tauri-apps/api/core';
-import { writeTextFile, readTextFile, exists, stat } from '@tauri-apps/plugin-fs';
+import { writeTextFile, readTextFile, readFile, exists, stat } from '@tauri-apps/plugin-fs';
 import { readFileTool, writeFileTool, deleteFileTool, editFileTool, searchFilesTool, findFilesTool, checkOpenDocumentTool } from './fileTools';
 import { registerBuiltinTools } from '../builtins';
 import { toolRegistry } from '../registry';
@@ -197,6 +197,31 @@ describe('readFileTool — PDF shell injection regression', () => {
       expect(result).not.toContain('zhangsan');
       expect(invoke).toHaveBeenCalledTimes(1);
       expect(nthCall(0)[1].args[2]).toBe('pdf-read');
+    });
+
+    // A picture over the admission limit, read with no file access (the open-source build): the
+    // bundled Python fits it, and the host refuses to start that Python in the same words.
+    function pngHeader(width: number, height: number): Uint8Array {
+      const bytes = new Uint8Array(64);
+      bytes.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52]);
+      new DataView(bytes.buffer).setUint32(16, width);
+      new DataView(bytes.buffer).setUint32(20, height);
+      return bytes;
+    }
+
+    it.each([
+      ['as the host throws it', () => hostRefusal()],
+      ['as Electron relays it from the main process', () => new Error(`Error invoking remote method 'tauri-invoke': ${String(hostRefusal())}`)],
+    ])('reports the refusal to start the picture encoder without the install path: %s', async (_form, refusal) => {
+      vi.mocked(readFile).mockResolvedValueOnce(pngHeader(20000, 100));
+      vi.mocked(invoke).mockRejectedValue(refusal());
+
+      const result = String(await readFileTool.execute({ path: '/tmp/wide.png' }, { supportsVision: true }));
+
+      expect(result).toBe('Error reading file: The picture encoder (the bundled Python) failed (Python was not found). This is a fault in the encoder, not a sign that the picture is damaged.');
+      expect(result).not.toContain('zhangsan');
+      expect(invoke).toHaveBeenCalledTimes(1);
+      expect(nthCall(0)[1].args[2]).toBe('/tmp/wide.png');
     });
   });
 

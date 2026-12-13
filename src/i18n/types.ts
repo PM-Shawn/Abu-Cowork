@@ -5504,6 +5504,24 @@ export interface TranslationDict {
       tooLarge: string;
       /** A picture file the viewer could not open. {detail} */
       pictureUnopenable: string;
+      /**
+       * The bundled Python that fits a picture to the size limits did not do its work: it could not start,
+       * Pillow is missing, it failed, or it printed no answer that can be used. The message of the error
+       * read_file reports as `Error reading file: …`. {detail}
+       */
+      pictureEncoderFailed: string;
+      /*
+       * Fixed notes in the {detail} of the reader and encoder faults, for what happened to a bundled
+       * program. What the program printed itself stays as it printed it.
+       */
+      /** The run of the bundled program returned nothing. */
+      programGaveNoAnswer: string;
+      /** The bundled program printed something that is not JSON. */
+      programAnswerNotJson: string;
+      /** The bundled program printed JSON of a form it never answers with. */
+      programAnswerUnknown: string;
+      /** The bundled program ended with this exit code and printed no error. {code} */
+      programExitCode: string;
       /** A .docx/.xlsx/.pptx that could not be opened. {detail} */
       officeDamaged: string;
       /** A .docx/.xlsx/.pptx that is an encrypted (password-protected) package. */

@@ -4,7 +4,7 @@ import type { ToolExecutionContext } from '@/types';
 import type { ToolFileAccess } from '@/core/tools/fileOperation';
 import { TaskCommandAbortedError } from '../helpers/scopedCommand';
 import { getLanguageSetting, setLanguage } from '@/i18n';
-import { cleanProbeDetail, DOCUMENT_PROBE_SCRIPT, isDocumentProbeCommand, PROCESSOR_MAX_INPUT_BYTES, runDocumentProbe, tooLargeError } from './documentProbe';
+import { cleanProbeDetail, DOCUMENT_PROBE_SCRIPT, isDocumentProbeCommand, PROCESSOR_MAX_INPUT_BYTES, readerDefect, runDocumentProbe, tooLargeError } from './documentProbe';
 
 /** Electron's file processor validates every argument at this many characters. */
 const PROCESSOR_ARGUMENT_LIMIT = 32_768;
@@ -187,6 +187,13 @@ describe('runDocumentProbe in the user\'s language', () => {
     vi.mocked(invoke).mockResolvedValueOnce(output);
     await expect(runDocumentProbe('/tmp/a.pdf', 'pdf-read', {}, undefined))
       .rejects.toThrow(`文档读取器（内置 Python）出错了（${detail}）。这是读取器自身的故障，不代表文件已损坏。`);
+  });
+
+  it('says an exception the program reported in the same sentence, the exception as it printed it', () => {
+    expect(readerDefect({ error: 'TypeError', message: "'>' not supported" }).message)
+      .toBe("文档读取器（内置 Python）出错了（TypeError: '>' not supported）。这是读取器自身的故障，不代表文件已损坏。");
+    expect(readerDefect({ error: 'UnidentifiedImageError', message: '' }).message)
+      .toBe('文档读取器（内置 Python）出错了（UnidentifiedImageError）。这是读取器自身的故障，不代表文件已损坏。');
   });
 
   it('says the two limits in Chinese', async () => {

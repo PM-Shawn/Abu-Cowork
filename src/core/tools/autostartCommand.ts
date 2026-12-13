@@ -563,9 +563,14 @@ function mayReachAutostartPlace(tail: string[]): boolean {
   });
 }
 
-/** Whether a folder holds an autostart place: home, `~/Library`, `/Library`, `~/.config`, a drive root. */
+/**
+ * Whether a folder holds an autostart place: home, `~/Library`, `/Library`, `~/.config`, a drive root, and
+ * a `WindowsPowerShell` or `PowerShell` folder, which holds a profile wherever it is (`isPowerShellProfile`).
+ */
 function holdsAutostartPlace(segments: string[]): boolean {
   if (segments.length === 1 && (segments[0] === HOME || segments[0] === '/' || /^[A-Za-z]:$/.test(segments[0]))) return true;
+  const last = segments[segments.length - 1] ?? '';
+  if (segmentMayBe(last, 'WindowsPowerShell') || segmentMayBe(last, 'PowerShell')) return true;
   return AUTOSTART_PLACES.some((place) => place.length > segments.length
     && segments.every((part, index) => segmentMayBe(part, place[index])));
 }
@@ -1407,6 +1412,29 @@ const POWERSHELL_SWITCHES = new Set([
 
 interface PowerShellArgs { named: Array<{ name: string; value: string | null }>; positional: string[] }
 
+/** Copy-Item's and Move-Item's parameters that take no value, the common ones included. */
+const ITEM_SWITCHES = ['recurse', 'force', 'passthru', 'container', 'whatif', 'confirm', 'verbose', 'debug'];
+/** Their parameters that take a value, the common ones included. */
+const ITEM_VALUED = [
+  'path', 'literalpath', 'destination', 'filter', 'include', 'exclude', 'credential', 'fromsession', 'tosession',
+  'erroraction', 'warningaction', 'informationaction', 'progressaction', 'errorvariable', 'warningvariable',
+  'informationvariable', 'outvariable', 'outbuffer', 'pipelinevariable',
+];
+const ITEM_ALIASES: Record<string, string> = { vb: 'verbose', db: 'debug', wi: 'whatif', cf: 'confirm' };
+
+/**
+ * The Copy-Item or Move-Item parameter a name stands for, as PowerShell resolves it: the whole name, an
+ * alias (`-vb`), or a prefix only one parameter has (`-fo` is `-Force`, `-r` `-Recurse`). Null when the
+ * prefix is ambiguous (`-f`), which PowerShell refuses, or the name is none of them.
+ */
+function itemParameter(name: string): string | null {
+  if (ITEM_ALIASES[name]) return ITEM_ALIASES[name];
+  const all = [...ITEM_SWITCHES, ...ITEM_VALUED];
+  if (all.includes(name)) return name;
+  const matches = all.filter((parameter) => parameter.startsWith(name));
+  return matches.length === 1 ? matches[0] : null;
+}
+
 /** Start-Process's parameters by their aliases (`-Args`), and those that take no value. */
 const START_PROCESS_PARAMETERS = [
   'filepath', 'argumentlist', 'workingdirectory', 'credential', 'verb', 'windowstyle', 'environment',
@@ -1890,9 +1918,10 @@ function judgeStage(stage: Stage, index: number, stages: Stage[], context: LineC
       return;
     }
     case 'copy-item': case 'move-item': {
-      // Copy-Item has one parameter that starts with `r`: `-r`, `-rec` are `-Recurse` (`cp -r <src> <dest>`).
-      const recurse = (name: string) => stage.program === 'copy-item' && 'recurse'.startsWith(name);
-      const ps = powerShellArgs(args, recurse);
+      // `-r`, `-rec` are `-Recurse` (`cp -r <src> <dest>`), `-fo` is `-Force`, `-vb` is `-Verbose`: switches
+      // that take no value, so the path after them stays a path.
+      const recurse = (name: string) => stage.program === 'copy-item' && itemParameter(name) === 'recurse';
+      const ps = powerShellArgs(args, (name) => ITEM_SWITCHES.includes(itemParameter(name) ?? ''));
       const sources = (named(ps, 'path', 'literalpath') ?? ps.positional[0]);
       const destination = named(ps, 'destination') ?? (named(ps, 'path', 'literalpath') ? ps.positional[0] : ps.positional[1]);
       // A folder copied with `-Recurse` lands with all it holds (`judgeUnixCopy`).

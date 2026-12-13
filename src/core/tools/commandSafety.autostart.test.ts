@@ -1944,6 +1944,41 @@ describe('commandSafety · start-at-sign-in locations', () => {
       });
     });
 
+    describe('4. Copy-Item and Move-Item read -fo and -vb as switches, and a WindowsPowerShell folder holds a profile', () => {
+      const PROGRAMS = '$env:APPDATA\\Microsoft\\Windows\\Start Menu\\Programs';
+
+      it.each([
+        `cp -r -fo C:\\src\\Startup "${PROGRAMS}"`,
+        `cp -r -vb C:\\src\\Startup "${PROGRAMS}"`,
+        `cp -fo C:\\x.bat "${STARTUP}"`,
+        `Move-Item -fo C:\\x.bat "${STARTUP}"`,
+        // controls: the whole name, and the switches the other way round
+        `cp -r -Force C:\\src\\Startup "${PROGRAMS}"`,
+        `cp -fo -r C:\\src\\Startup "${PROGRAMS}"`,
+      ])('[Windows] refuses: %s', (command) => {
+        on('windows');
+        expect(analyzeCommand(command)).toMatchObject({ level: 'block', reason: reasons().blockAutostart });
+      });
+
+      it('[Windows] asks before a folder is copied whole into a WindowsPowerShell folder, as for AppData', () => {
+        on('windows');
+        expect(level('Copy-Item C:\\src\\WindowsPowerShell $HOME\\Documents -Recurse')).toBe('warn');
+        expect(level('Copy-Item C:\\src\\PowerShell $HOME\\Documents -Recurse')).toBe('warn');
+        expect(level('Copy-Item C:\\src\\Roaming -Destination $env:USERPROFILE\\AppData -Recurse -Force')).toBe('warn');
+        // control: the profile written by name
+        expect(level('Set-Content $HOME\\Documents\\WindowsPowerShell\\profile.ps1 x')).toBe('block');
+      });
+
+      it.each([
+        'cp -r -fo C:\\src\\proj C:\\dest',
+        'Copy-Item -vb .\\a .\\b',
+        'Copy-Item C:\\src\\docs $HOME\\Documents -Recurse',
+      ])("[Windows] keeps dev's verdict for a copy that reaches no place: %s", (command) => {
+        on('windows');
+        expect(autostartCommand(command)).toBeNull();
+      });
+    });
+
     it.each([
       'cmd /c start /wait "build" npm run build',
       "cmd /c 'cd /d C:\\proj && npm run build'",

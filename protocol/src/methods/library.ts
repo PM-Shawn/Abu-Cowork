@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { browserPermissionConfigSchema } from '../browserPermissions.ts';
 import { ack, empty, id, jsonObject, name, mutation, sha256, timestamp, transfer, uint } from './common.ts';
 import { filePath } from './files.ts';
 import { permissionMode } from './tasks.ts';
@@ -63,6 +64,7 @@ const serverSettings = settings.extend({
  * desktop: the language resolved, values left unset absent. The server takes no other key.
  */
 export const taskPreferences = z.strictObject({
+  browserPermissionConfigV2: browserPermissionConfigSchema.optional(),
   language: z.enum(['zh-CN', 'en-US']),
   activeModel: z.strictObject({ providerId: z.string(), modelId: z.string() }).optional(),
   maxOutputTokens: z.number().optional(),

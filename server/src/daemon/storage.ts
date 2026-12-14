@@ -504,6 +504,7 @@ export function registerStorageMethods(router: MethodRouter, store: Store, servi
         runs.stopConversation(id);
         return;
       }
+      if (runs.hasLiveAttempt(id)) return;
       cleaning.add(id);
       try {
         await cleanup.run(id, remove);

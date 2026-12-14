@@ -15,7 +15,7 @@ const nodeVersion = '24.14.0';
 const runscVersion = '20261207.1';
 const envctlProtocolFile = join(server, 'envctl/protocol.json');
 const envctlProtocol = JSON.parse(await readFile(envctlProtocolFile, 'utf8')).version;
-if (!Number.isSafeInteger(envctlProtocol) || envctlProtocol < 2) throw new Error('Environment inspection and recreation require envctl protocol 2');
+if (!Number.isSafeInteger(envctlProtocol) || envctlProtocol < 3) throw new Error('Environment inspection, recreation and isolated accounts require envctl protocol 3');
 const main = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 const opts = parseArgs({ args: main ? process.argv.slice(2) : [], options: {
   arch: { type: 'string' },
@@ -331,6 +331,7 @@ export async function bundlePrograms(program, release) {
     banner: { js: "import { createRequire as __releaseRequire } from 'node:module';\nconst require = __releaseRequire(import.meta.url);" },
   });
   await buildWorker({ outfile: join(program, 'bin/abu-worker.mjs') });
+  await cp(join(root, 'node_modules/playwright-core'), join(program, 'node_modules/playwright-core'), { recursive: true });
   await build({
     entryPoints: [join(server, 'src/update/dockerMain.ts')], outfile: join(program, 'bin/abu-docker-update.mjs'),
     format: 'esm', platform: 'node', target: 'node24', bundle: true,

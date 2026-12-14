@@ -74,6 +74,9 @@ export type PairOutcome =
   | { kind: 'clientTooOld' };
 
 export type DeviceItem = z.output<(typeof methods)['devices.list']['result']>['items'][number];
+export type BrowserLoginItem = z.output<(typeof methods)['browserLogins.list']['result']>['items'][number];
+export type BrowserTakeoverOffer = z.output<(typeof methods)['browser.takeover.open']['result']>;
+export type BrowserTakeoverInput = z.input<(typeof methods)['browser.takeover.input']['params']>['input'];
 
 /** Abu's own connection domains for the two gate groups; empty until the project registers them. */
 export { OFFICIAL_ZONES };
@@ -361,6 +364,50 @@ export class CloudConnection {
   /** Removes every device except this computer. */
   async removeOtherDevices(): Promise<void> {
     await this.connected().call('devices.removeOthers', { clientRequestId: this.deps.newRequestId() });
+  }
+
+  async listBrowserLogins(): Promise<BrowserLoginItem[]> {
+    return (await this.connected().call('browserLogins.list', {})).items;
+  }
+
+  async deleteBrowserLogin(site: string): Promise<void> {
+    await this.connected().call('browserLogins.delete', { site, clientRequestId: this.deps.newRequestId() });
+  }
+
+  async openBrowserTakeover(conversationId: string): Promise<BrowserTakeoverOffer> {
+    return this.connected().call('browser.takeover.open', {
+      conversationId,
+      clientRequestId: this.deps.newRequestId(),
+    });
+  }
+
+  async sendBrowserTakeoverInput(
+    conversationId: string,
+    transferId: string,
+    input: BrowserTakeoverInput,
+  ): Promise<void> {
+    await this.connected().call('browser.takeover.input', {
+      conversationId,
+      transferId,
+      input,
+      clientRequestId: this.deps.newRequestId(),
+    });
+  }
+
+  /** Withdraws a takeover whose screen this computer closed without 「完成了」, so the page can be opened again at once. */
+  async cancelBrowserTakeover(transferId: string): Promise<void> {
+    await this.connected().call('browser.takeover.cancel', {
+      transferId,
+      clientRequestId: this.deps.newRequestId(),
+    });
+  }
+
+  async completeBrowserTakeover(conversationId: string, transferId: string): Promise<void> {
+    await this.connected().call('browser.takeover.done', {
+      conversationId,
+      transferId,
+      clientRequestId: this.deps.newRequestId(),
+    });
   }
 
   /** Closes the connection (the app is quitting, or a test ends). */

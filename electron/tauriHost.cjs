@@ -2000,7 +2000,7 @@ function registerTauriHost(app, options = {}) {
   });
   ipcMain.handle(CLOUD_CHANNEL, (e, payload) => {
     assertTrustedMainIpcSender(e);
-    return cloudReply(cloudHost, payload);
+    return cloudReply(cloudHost, payload, e.sender);
   });
 
   ipcMain.handle(APP_PAGE_CHANNEL, async (e, payload) => {

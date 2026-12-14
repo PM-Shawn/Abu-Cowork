@@ -1013,6 +1013,80 @@ describe('login walls and dead ends (U6)', () => {
   });
 
   describe('login walls', () => {
+    it('reads the login notice after the local select change handler updates the page', async () => {
+      document.body.innerHTML = '<select id="region"><option>North</option><option>South</option></select><div></div>';
+      const field = document.querySelector('select')!;
+      const notice = document.querySelector('div')!;
+      field.addEventListener('change', () => {
+        void Promise.resolve().then(() => field.value).then(region => {
+          notice.textContent = region + ': Your session has expired. Please sign in again.';
+        });
+      });
+      const result = select({ css: '#region' }, 'South');
+      expect(field.value).toBe('South');
+      await expect(result).resolves.toMatchObject({ success: true, authState: 'login_required' });
+    });
+
+    it('reads the login notice after a custom combobox option click queues two microtasks', async () => {
+      document.body.innerHTML =
+        '<button id="region" role="combobox" aria-expanded="true" aria-controls="region-list">North</button>'
+        + '<div id="region-list" role="listbox"><div id="opt-south" role="option">South</div></div>'
+        + '<div id="notice"></div>';
+      const option = document.getElementById('opt-south')!;
+      const notice = document.getElementById('notice')!;
+      option.addEventListener('click', () => {
+        void Promise.resolve().then(() => 'South').then(region => {
+          notice.textContent = region + ': Your session has expired. Please sign in again.';
+        });
+      });
+      await expect(select({ css: '#region' }, 'South'))
+        .resolves.toMatchObject({ success: true, authState: 'login_required' });
+    });
+
+    it('reads the login and handoff notices queued across two microtasks when local wait_for is met immediately', async () => {
+      document.body.innerHTML = '<div id="ready">Loaded</div><div id="notice"></div>';
+      const notice = document.getElementById('notice')!;
+      void Promise.resolve().then(() => 'expired').then(() => {
+        notice.innerHTML = 'Your session has expired. Please sign in again.<iframe title="reCAPTCHA" src="about:blank"></iframe>';
+      });
+      const result = await handleAction('wait_for', {
+        condition: { type: 'appear', locator: { css: '#ready' } },
+      }) as Advised & { success: boolean };
+      expect(result).toMatchObject({
+        success: true,
+        authState: 'login_required',
+        handoff: { kind: 'captcha' },
+      });
+    });
+
+    it('reads the login notice queued across three microtasks when local wait_for resolves asynchronously', async () => {
+      document.body.innerHTML = '<button id="ready" disabled>Save</button><div id="notice"></div>';
+      const button = document.getElementById('ready') as HTMLButtonElement;
+      const notice = document.getElementById('notice')!;
+      const pending = handleAction('wait_for', {
+        condition: { type: 'enabled', locator: { css: '#ready' } },
+        timeout: 1000,
+      });
+      let unlocked = false;
+      Object.defineProperty(button, 'disabled', {
+        configurable: true,
+        get() {
+          if (unlocked) {
+            void Promise.resolve().then(() => {}).then(() => {}).then(() => {
+              notice.textContent = 'Your session has expired. Please sign in again.';
+            });
+          }
+          return !unlocked;
+        },
+      });
+      unlocked = true;
+      button.setAttribute('data-ready', 'true');
+      await expect(pending).resolves.toMatchObject({
+        success: true,
+        authState: 'login_required',
+      });
+    });
+
     it('reports login_required on a sign-in-shaped form', async () => {
       // A password box ALONE is not the signal — signup and password-change
       // pages have one too. What makes it a login is the single

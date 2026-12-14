@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { RuntimeSuspended } from '@/core/agent/runtimeContinuation';
 import type { DaemonChannel } from './daemonChannel';
-import { answerQuestion, decideApproval, enterWait, waitForBrowserHandoff } from './waits';
+import { answerQuestion, decideApproval, enterWait } from './waits';
 
 interface Recorded { method: string; params: unknown }
 
@@ -16,18 +16,11 @@ function daemon(answers: Record<string, unknown>, log: Recorded[]) {
 }
 
 describe('waits', () => {
-  it.each(['approval', 'question', 'localStep', 'login', 'verification', 'payment'] as const)('records a %s wait and then suspends', async kind => {
+  it.each(['approval', 'question', 'localStep'] as const)('records a %s wait and then suspends', async kind => {
     const log: Recorded[] = [];
     const error = await enterWait(daemon({ 'wait.enter': { ok: true } }, log), kind, 'tool-1', { note: 'x' }).then(() => null, (caught: unknown) => caught);
     expect(error).toBeInstanceOf(RuntimeSuspended);
     expect(log).toEqual([{ method: 'wait.enter', params: { kind, toolUseId: 'tool-1', detail: { note: 'x' } } }]);
-  });
-
-  it.each(['login', 'verification', 'payment'] as const)('hands a %s page to the person with its address and title', async kind => {
-    const log: Recorded[] = [];
-    await expect(waitForBrowserHandoff(daemon({ 'wait.enter': { ok: true } }, log), kind, 'tool-2', { url: 'https://shop.example/pay', title: 'Checkout' }))
-      .rejects.toBeInstanceOf(RuntimeSuspended);
-    expect(log).toEqual([{ method: 'wait.enter', params: { kind, toolUseId: 'tool-2', detail: { url: 'https://shop.example/pay', title: 'Checkout' } } }]);
   });
 
   it('does not suspend when the wait cannot be recorded', async () => {

@@ -1,7 +1,9 @@
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { join } from 'node:path';
-import { RpcErrorCode } from '@abu/protocol';
+import { methods, RpcErrorCode } from '@abu/protocol';
+import { ZodError } from 'zod';
+import { restorePrepareReceipt } from '../link/idempotency';
 import { RpcFailure } from '../link/rpcFailure';
 import { requireDesktop, type MethodContext, type MethodRouter } from '../link/session';
 import type { TransferRegistry } from '../link/transfers';
@@ -10,21 +12,24 @@ import type { Store } from '../store/store';
 import { autoCopyDevice } from './auto';
 import { createBackup, getBackup, type BackupRecord } from './create';
 import { checkRestoreSpace, restoreBackup, undoRestore, type RestoreLifecycle } from './restore';
+import { BackupVerificationError } from './verify';
 import { grantTaskFolders } from '../env/taskFolders';
 
 /** The byte-array transport reads the complete offer into memory. */
 const MAX_BUFFERED_BACKUP = 16 * 1024 * 1024;
 
-interface BackupTransfers extends TransferRegistry {
-  offerRestoreUpload?(deviceId: string, directory: string, size: number, requestId: string): { transferId: string; offset: number };
-  confirmedRestoreUpload?(deviceId: string, transferId: string): string | undefined;
-}
-
-function requireRestoreUploads(transfers: BackupTransfers) {
-  if (!transfers.offerRestoreUpload || !transfers.confirmedRestoreUpload) {
-    throw new RpcFailure(RpcErrorCode.methodNotFound, 'Restore uploads are unavailable on this server');
+/** Only fixed reasons may cross RPC. Archive entries and parser diagnostics can include private paths. */
+function verificationReason(error: Error): string | undefined {
+  if (error instanceof BackupVerificationError) return error.reason;
+  const { message } = error;
+  if (message === "no identity matched any of the file's recipients" || message === 'invalid tag' || message === 'invalid header HMAC'
+    || /^(invalid (stanza|header|version)|ciphertext |final chunk )/u.test(message)) {
+    return 'Backup decryption failed';
   }
-  return { offer: transfers.offerRestoreUpload.bind(transfers), confirmed: transfers.confirmedRestoreUpload.bind(transfers) };
+  if (error instanceof SyntaxError || error instanceof ZodError || /^(TAR_|Z_)/u.test(String((error as NodeJS.ErrnoException).code))
+    || message.startsWith('Unsupported backup ')) {
+    return 'Invalid backup archive';
+  }
 }
 
 function offerDownload(store: Store, transfers: TransferRegistry, deviceId: string, backup: BackupRecord) {
@@ -51,7 +56,7 @@ function offerDownload(store: Store, transfers: TransferRegistry, deviceId: stri
     fileName: 'Abu-' + backup.id + '.abubackup', transferId, kind: 'backup' as const, offset: 0 };
 }
 
-export function registerBackupOperations(router: MethodRouter, store: Store, transfers: BackupTransfers,
+export function registerBackupOperations(router: MethodRouter, store: Store, transfers: TransferRegistry,
   lifecycle: (context: MethodContext) => RestoreLifecycle): void {
   router.registerDurable('backup.create', async (_params, context, record) => {
     const device = requireDesktop(context);
@@ -81,21 +86,39 @@ export function registerBackupOperations(router: MethodRouter, store: Store, tra
     };
   };
 
+  router.onFailure('backup.restore', (params, device, error) => {
+    if (params?.stage !== 'commit' || !(error instanceof Error) || error instanceof RpcFailure) return error;
+    if (error instanceof ZodError && !methods['backup.restore'].params.safeParse(params).success) return error;
+    const reason = verificationReason(error);
+    if (!reason) return error;
+    if (transfers.confirmedRestoreUpload(device.deviceId, params.transferId)) {
+      transfers.cancelUpload(device.deviceId, params.transferId);
+    }
+    return new RpcFailure(RpcErrorCode.invalidParams, reason);
+  });
+
   router.registerDurable('backup.restore', async (params, context, record) => {
     const device = requireDesktop(context);
     if (params.stage === 'prepare') {
       await grantTaskFolders(store.dataDir);
-      checkRestoreSpace(store, params.size, params.originalSize);
-      const uploads = requireRestoreUploads(transfers);
-      const offer = uploads.offer(device, join(store.dataDir, 'restore-staging'), params.size, params.clientRequestId);
+      const directory = join(store.dataDir, 'staging', 'restore');
+      const offer = transfers.offerRestoreUpload(device, directory, params.size, params.clientRequestId, {
+        originalSize: params.originalSize,
+        check: credit => checkRestoreSpace(store, params.size, params.originalSize, dir => transfers.unreservedBytes(dir) + credit),
+      });
       record(store, { stage: 'prepare', kind: 'restore', ...offer });
       return;
     }
-    const path = requireRestoreUploads(transfers).confirmed(device, params.transferId);
-    if (!path) throw new RpcFailure(RpcErrorCode.invalidParams, 'Restore upload is incomplete or unknown');
-    await restoreBackup(store, path, params.identity, {
-      ...stopping(context),
-      onPrepared: (target, dataEpoch) => record(target, { stage: 'commit', verified: true, restored: true, dataEpoch }),
+    await transfers.withRestoreUpload(device, params.transferId, async (path, handle, prepare) => {
+      const recordPrepare = restorePrepareReceipt(store, device, params.clientRequestId, prepare);
+      await restoreBackup(store, path, params.identity, {
+        ...stopping(context),
+        onPrepared: (target, dataEpoch) => {
+          const receipt = { stage: 'commit', verified: true, restored: true, dataEpoch } as const;
+          record(target, receipt);
+          recordPrepare(target, receipt);
+        },
+      }, handle);
     });
   });
 

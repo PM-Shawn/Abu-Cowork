@@ -41,7 +41,7 @@ test('cloud identity survives generic secret operations and forgetting a server'
   fs.writeFileSync(path.join(dir, 'server.json'), JSON.stringify({
     deviceId: 'desktop', serverId: 'office', serverName: 'Office', serverEndpointId: 'registered',
   }));
-  for (const action of ['link.open', 'bulk.download', 'bulk.upload']) {
+  for (const action of ['link.open', 'bulk.download', 'bulk.upload', 'takeover.open']) {
     await assert.rejects(host.dispatch(action, { serverId: 'office', serverEndpointId: 'other' }), /paired server/i);
     await assert.rejects(host.dispatch(action, { serverId: 'office', ownAddress: 'other' }), /paired server/i);
   }
@@ -85,6 +85,7 @@ test('cloud startup and server lookup work without loading native networking', a
   await assert.rejects(host.dispatch('link.open', { serverId: 'unknown' }), /paired server/i);
   await assert.rejects(host.dispatch('bulk.download', { serverId: 'unknown' }), /paired server/i);
   await assert.rejects(host.dispatch('bulk.upload', { serverId: 'unknown', path: 'memory/note.md' }), /paired server/i);
+  await assert.rejects(host.dispatch('takeover.open', { serverId: 'unknown' }), /paired server/i);
   await assert.rejects(host.dispatch('pair.register', { code: 'a'.repeat(256), ownAddress: null }), /pairing code/i);
   await assert.rejects(host.dispatch('link.send', { linkId: 1, line: 'not json\n' }), /Invalid JSON/);
   await assert.rejects(host.dispatch('link.send', { linkId: 1, line: '{"jsonrpc":"2.0","id":1,"result":"unexpected"}\n' }), /control request/i);
@@ -150,6 +151,26 @@ test('a failed control stream propagates its own error without waiting for the c
   const id = await host.open({ deviceId: 'test', serverId: 'test', serverName: 'test', serverEndpointId: 'test' });
   await assert.rejects(host.read(id), failure);
   await host.closeAll();
+});
+
+test('the desktop validates the screen header before reading or allocating its JPEG', async () => {
+  const { createLinkHost } = require('./cloud/linkHost.cjs');
+  const frame = { frameId: 1, size: 2, width: 10, height: 10, url: 'https://shop.example/', focusOrigin: null };
+  const chunks = [];
+  const stream = { write: async () => {}, read: async () => chunks.shift() ?? null };
+  const connection = { openBi: async () => stream, close() {} };
+  const host = createLinkHost({ LinkEndpoint: { bind: async () => ({ connect: async () => connection, close() {} }) } },
+    { deviceSeed: () => Buffer.alloc(32) });
+  const server = { deviceId: 'desktop', serverId: 'server', serverName: 'Office', serverEndpointId: 'paired' };
+  const header = { transferId: 'screen', kind: 'screencast', offset: 0 };
+  chunks.push(Buffer.from(JSON.stringify({ ...frame, size: 12 * 2 ** 20 + 1 }) + '\n'), Buffer.from([1]));
+  await assert.rejects(host.screencast(server, header).next(), /size/);
+  assert.equal(chunks.length, 1);
+  chunks.length = 0;
+  chunks.push(Buffer.from(JSON.stringify(frame)), Buffer.from([10, 1]), Buffer.from([2]));
+  const cast = host.screencast(server, header);
+  assert.deepEqual(await cast.next(), { done: false, value: { header: frame, jpeg: Buffer.from([1, 2]) } });
+  assert.equal((await cast.next()).done, true);
 });
 
 test('a connection the server closes before the control stream opens reports its close code', async () => {
@@ -918,6 +939,7 @@ test('preload exposes only narrow file, media, diagnostics, and receive-only sid
     'saveImageAttachment',
     'selectUserAttachments',
     'speech',
+    'subscribeCloudTakeoverEvents',
     'subscribeSidecarEvents',
     'subscribeSpeechEvents',
     'windowMaterial',
@@ -968,6 +990,15 @@ test('preload exposes only narrow file, media, diagnostics, and receive-only sid
   await assert.rejects(shellBridge.cloud('exec', {}), /unsupported action/);
   await shellBridge.cloud('server.get');
   assert.deepEqual(JSON.parse(JSON.stringify(invoked.pop())), { channel: 'abu:cloud', payload: { action: 'server.get', request: {} } });
+  await shellBridge.cloud('takeover.close', { transferId: 'screen-1' });
+  assert.deepEqual(JSON.parse(JSON.stringify(invoked.pop())), { channel: 'abu:cloud', payload: { action: 'takeover.close', request: { transferId: 'screen-1' } } });
+  const takeoverEvents = [];
+  const untakeover = shellBridge.subscribeCloudTakeoverEvents((event) => takeoverEvents.push(event));
+  ipcListeners.get('abu:cloud-takeover-event')({}, { type: 'closed', transferId: 'screen-1' });
+  assert.deepEqual(JSON.parse(JSON.stringify(takeoverEvents)), [{ type: 'closed', transferId: 'screen-1' }]);
+  untakeover();
+  ipcListeners.get('abu:cloud-takeover-event')({}, { type: 'closed', transferId: 'screen-2' });
+  assert.equal(takeoverEvents.length, 1);
   // This sandbox has no `process`, which is the point: assembling the bridge
   // must never depend on a Node global. Without the launch flag the scheme
   // stays on the production default rather than throwing at preload eval.

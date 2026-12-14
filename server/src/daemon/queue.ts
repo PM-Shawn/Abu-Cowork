@@ -56,18 +56,24 @@ export function ending(store: Store, id: string): boolean {
 }
 
 /** Only the tasks.create position estimate projects its own publication past commit. */
-export function nextRuns(store: Store, slots: number, freshOnly: boolean, projectedRun?: string, inspecting?: ReadonlySet<string>): string[] {
+export function nextRuns(
+  store: Store, slots: number, freshOnly: boolean, projectedRun?: string, inspecting?: ReadonlySet<string>,
+  candidates?: readonly string[],
+): string[] {
+  const among = candidates ? JSON.stringify(candidates) : null;
   return store.db.prepare(`SELECT q.run_id FROM run_queue q JOIN runs r ON r.id = q.run_id
     WHERE r.state = 'queued' AND ${freshOnly ? "r.state_revision IS NULL AND r.source != 'goal' AND" : ''}
       NOT (${MOVING_BACK}) AND NOT ${FILES_UNFINISHED} AND NOT ${END_UNFINISHED}
       AND NOT ${environmentCleanupPending} AND (r.id = ? OR NOT ${UNPUBLISHED})
       AND r.conversation_id NOT IN (SELECT value FROM json_each(?))
-    ORDER BY q.enqueued_seq LIMIT ?`).all(projectedRun ?? null, JSON.stringify(inspecting ? [...inspecting] : []), slots)
+      AND (? IS NULL OR q.run_id IN (SELECT value FROM json_each(?)))
+    ORDER BY q.enqueued_seq LIMIT ?`).all(projectedRun ?? null, JSON.stringify(inspecting ? [...inspecting] : []), among, among, slots)
     .map(row => String(row.run_id));
 }
 
-export function queueHead(store: Store, inspecting?: ReadonlySet<string>): string | undefined {
-  return nextRuns(store, 1, false, undefined, inspecting)[0];
+/** A resident page may resume ahead of a blocked run, subject to the same checks: `candidates` limits the choice to those runs. */
+export function queueHead(store: Store, inspecting?: ReadonlySet<string>, candidates?: readonly string[]): string | undefined {
+  return nextRuns(store, 1, false, undefined, inspecting, candidates)[0];
 }
 
 /** Without settings, both continuations and automatic rounds keep their queue positions. */

@@ -1,4 +1,6 @@
 import { spawn } from 'node:child_process';
+import { RpcErrorCode } from '@abu/protocol';
+import { RpcFailure } from '../link/rpcFailure';
 import { createInterface } from 'node:readline';
 import { fatal, StorageFailure } from '../store/store';
 import {
@@ -122,9 +124,10 @@ export function spawnWorker(launch: WorkerLaunch): WorkerProcess {
       return;
     }
     const reply = replies.get(message.id as number);
-    if (!reply) throw new Error(`Unexpected worker reply: ${line}`);
+    if (!reply) throw new Error('Unexpected worker reply ID');
     replies.delete(message.id as number);
-    if (message.error) reply.reject(new Error(`${reply.method} was refused: ${message.error.message}`));
+    if (message.error?.code === RpcErrorCode.focusChanged) reply.reject(new RpcFailure(RpcErrorCode.focusChanged, 'focusChanged'));
+    else if (message.error) reply.reject(new Error(`${reply.method} was refused: ${message.error.message}`));
     else reply.resolve(parseWorkerResult(reply.method, message.result));
   });
 

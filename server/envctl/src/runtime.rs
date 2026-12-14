@@ -396,17 +396,47 @@ fn assign_project(_: File, _: u32) -> io::Result<()> {
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[serde(try_from = "StoredBinding")]
 struct Binding {
+    #[serde(rename = "envId", skip_serializing_if = "Option::is_none")]
+    env_id: Option<Id>,
+    #[serde(rename = "conversationId", skip_serializing_if = "Option::is_none")]
+    conversation_id: Option<Id>,
+    workspace: Workspace, image: Id, image_kind: ImageKind, isolated_accounts: bool,
+}
+
+#[derive(Deserialize)]
+struct StoredBinding {
     #[serde(rename = "envId")]
     env_id: Option<Id>,
     #[serde(rename = "conversationId")]
     conversation_id: Option<Id>,
-    workspace: Workspace, image: Id, image_kind: ImageKind,
+    workspace: Workspace, image: Id, image_kind: ImageKind, isolated_accounts: Option<bool>,
+}
+
+impl StoredBinding {
+    /// The record as written. `isolated_accounts` is false for a bundle created before the
+    /// task and browser accounts were separate.
+    fn recorded(self) -> Binding {
+        Binding { env_id: self.env_id, conversation_id: self.conversation_id, workspace: self.workspace,
+            image: self.image, image_kind: self.image_kind, isolated_accounts: self.isolated_accounts == Some(true) }
+    }
+}
+
+impl TryFrom<StoredBinding> for Binding {
+    type Error = &'static str;
+
+    fn try_from(stored: StoredBinding) -> Result<Self, Self::Error> {
+        if stored.isolated_accounts != Some(true) {
+            return Err("Incompatible binding.json: isolated_accounts must be true. Delete and recreate the environment with isolated task and browser accounts.");
+        }
+        Ok(stored.recorded())
+    }
 }
 
 impl Binding {
     fn new(id: &Id, workspace: Workspace, image: Id, image_kind: ImageKind) -> Self {
-        Self { env_id: Some(id.clone()), conversation_id: Some(id.clone()), workspace, image, image_kind }
+        Self { env_id: Some(id.clone()), conversation_id: Some(id.clone()), workspace, image, image_kind, isolated_accounts: true }
     }
 }
 
@@ -415,7 +445,7 @@ impl Binding {
 fn owned_binding(id: &Id, bundle: &Path) -> io::Result<Option<Binding>> {
     let saved = bundle.join("binding.json");
     if !saved.try_exists()? || !fs::symlink_metadata(&saved)?.is_file() { return Ok(None); }
-    let mut binding: Binding = serde_json::from_slice(&fs::read(saved)?)?;
+    let mut binding = serde_json::from_slice::<StoredBinding>(&fs::read(saved)?)?.recorded();
     if binding.env_id.is_none() && binding.conversation_id.is_none() {
         let config = bundle.join("config.json");
         if !config.try_exists()? || !fs::symlink_metadata(&config)?.is_file() { return Ok(None); }
@@ -441,8 +471,10 @@ fn environment_status(id: &Id, bundle: &Path, state: Option<&str>, expected: &Ex
     let Some(binding) = owned_binding(id, bundle)? else {
         return Ok(if state.is_some() || bundle.try_exists()? { Foreign } else { Missing });
     };
+    let isolated_accounts = binding.isolated_accounts;
     let recorded = ExpectedEnvironment { workspace: binding.workspace, image_version: binding.image, image_kind: binding.image_kind };
-    if recorded != *expected { return Ok(Changed { recorded }); }
+    // An environment from before the isolated accounts is replaced like one with other parameters.
+    if recorded != *expected || !isolated_accounts { return Ok(Changed { recorded }); }
     match state {
         // Pause the owned container even when its layer disappeared. The next inspection
         // reports the loss before a paused container can be resumed.
@@ -749,7 +781,7 @@ impl Runtime {
                 if status == EnvironmentStatus::Foreign { clear_owned_skills(&env_id, &bundle)?; }
                 return Ok(Reply::Status(status));
             }
-            Request::Exec { env_id } => {
+            Request::Exec { env_id, .. } => {
                 let bundle = bundle_path(&env_id);
                 protected(&bundle)?;
                 owned_skills(&env_id, &bundle, "skills")?;
@@ -848,6 +880,9 @@ impl Runtime {
         protected(&image)?;
         let lower = image.join(binding.image_kind.rootfs());
         protected(&lower)?;
+        let image_kind = fs::read_to_string(lower.join("opt/abu-env-kind"))?;
+        let expected = match binding.image_kind { ImageKind::Task => "task", ImageKind::Connector => "connector" };
+        if image_kind.trim_end() != expected { return Err(io::Error::other("Unsupported environment image")); }
         installed_program(&envd, 0)?;
         let quota = prepare_quota(&self.projects, bundle, upper_bytes, (binding.workspace.kind != Kind::CloudFolder).then_some(&workspace))?;
         let fd_path = |file: &File| format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd());
@@ -1040,13 +1075,25 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn legacy_binding_requires_recreation_with_isolated_accounts() {
+        let old = r#"{"workspace":{"kind":"empty","id":"a"},"image":"v1","image_kind":"task"}"#;
+        let current = r#"{"workspace":{"kind":"empty","id":"a"},"image":"v1","image_kind":"task","isolated_accounts":true}"#;
+        let binding = serde_json::from_str::<Binding>(current).unwrap();
+        assert_eq!(serde_json::to_value(binding).unwrap(), serde_json::from_str::<serde_json::Value>(current).unwrap());
+        for invalid in [old, &current.replace("true", "false")] {
+            let error = serde_json::from_str::<Binding>(invalid).err().unwrap().to_string();
+            assert!(error.contains("isolated_accounts") && error.contains("recreate"), "{error}");
+        }
+    }
+
+    #[test]
     fn memory_read_requires_a_live_environment() {
         let request = serde_json::from_str(r#"{"op":"memoryCurrent","envId":"missing"}"#).unwrap();
         assert!(Runtime::new(Host::installed()).dispatch(request).is_err());
     }
 
     #[test]
-    fn recreation_requires_protocol_two_and_an_existing_layer() {
+    fn recreation_requires_protocol_three_and_an_existing_layer() {
         let request: Request = serde_json::from_str(r#"{"op":"recreate","envId":"absent-test-layer","expected":{
             "workspace":{"kind":"upload","id":"files"},"imageVersion":"v1","imageKind":"task"},
             "limits":{"memoryBytes":3221225472,"upperBytes":21474836480,"cpus":2,"pids":1024}}"#).unwrap();
@@ -1060,7 +1107,7 @@ mod tests {
         assert!(ensure_task_root(&upper, TASK_UID, TASK_GID, true).is_err());
         assert!(!upper.exists());
         let protocol: serde_json::Value = serde_json::from_str(include_str!("../protocol.json")).unwrap();
-        assert_eq!(protocol["version"], 2);
+        assert_eq!(protocol["version"], 3);
     }
 
     #[test]
@@ -1076,7 +1123,7 @@ mod tests {
         assert_eq!(status(None).unwrap(), Foreign);
         assert_eq!(status(Some("running")).unwrap(), Foreign);
         fs::create_dir(bundle.join("upper")).unwrap();
-        fs::write(bundle.join("binding.json"), r#"{"workspace":{"kind":"upload","id":"files"},"image":"v1","image_kind":"task"}"#).unwrap();
+        fs::write(bundle.join("binding.json"), r#"{"workspace":{"kind":"upload","id":"files"},"image":"v1","image_kind":"task","isolated_accounts":true}"#).unwrap();
         let config = oci_config(&env_id, "files", "skills", "envd", ImageKind::Task, 4 << 30).unwrap();
         fs::write(bundle.join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
         assert!(can_recreate(&env_id, bundle, &expected).unwrap());
@@ -1093,7 +1140,7 @@ mod tests {
         assert_eq!(status(None).unwrap(), Missing);
         assert_eq!(status(Some("paused")).unwrap(), Missing);
         assert_eq!(status(Some("running")).unwrap(), Running);
-        fs::write(bundle.join("binding.json"), r#"{"workspace":{"kind":"upload","id":"other"},"image":"v1","image_kind":"task"}"#).unwrap();
+        fs::write(bundle.join("binding.json"), r#"{"workspace":{"kind":"upload","id":"other"},"image":"v1","image_kind":"task","isolated_accounts":true}"#).unwrap();
         assert!(matches!(status(Some("running")).unwrap(), Changed { .. }));
     }
 
@@ -1146,6 +1193,21 @@ mod tests {
     }
 
     #[test]
+    fn environment_from_before_isolated_accounts_is_replaced_through_its_recorded_parameters() {
+        let dir = scratch();
+        let bundle = dir.path();
+        let (id, expected) = reclaimed_bundle(bundle);
+        fs::write(bundle.join("binding.json"), r#"{"workspace":{"kind":"upload","id":"files"},"image":"v1","image_kind":"task"}"#).unwrap();
+        for state in [Some("running"), Some("paused"), None] {
+            let EnvironmentStatus::Changed { recorded } = environment_status(&id, bundle, state, &expected).unwrap() else { panic!("Expected changed parameters") };
+            assert_eq!(recorded, expected);
+            verify_removal(&id, bundle, Some(&recorded)).unwrap();
+        }
+        assert_eq!(can_recreate(&id, bundle, &expected).unwrap_err().to_string(), "Environment binding changed");
+        assert_eq!(fs::read(bundle.join("upper/tool")).unwrap(), b"installed");
+    }
+
+    #[test]
     fn layer_without_binding_is_foreign() {
         let dir = scratch();
         let bundle = dir.path();
@@ -1164,7 +1226,7 @@ mod tests {
         let Request::Recreate { env_id, expected, .. } = request else { panic!("Expected recreation") };
         fs::create_dir(bundle.join("upper")).unwrap();
         fs::write(bundle.join("upper/tool"), "installed").unwrap();
-        fs::write(bundle.join("binding.json"), r#"{"workspace":{"kind":"upload","id":"files"},"image":"v1","image_kind":"task"}"#).unwrap();
+        fs::write(bundle.join("binding.json"), r#"{"workspace":{"kind":"upload","id":"files"},"image":"v1","image_kind":"task","isolated_accounts":true}"#).unwrap();
         let config = oci_config(&env_id, "files", "skills", "envd", ImageKind::Task, 4 << 30).unwrap();
         fs::write(bundle.join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
         (env_id, expected)
@@ -1177,7 +1239,7 @@ mod tests {
             let bundle = dir.path();
             let (id, expected) = reclaimed_bundle(bundle);
             let mut binding = serde_json::json!({"envId":"task", "conversationId":"task",
-                "workspace":{"kind":"upload","id":"files"}, "image":"v1", "image_kind":"task"});
+                "workspace":{"kind":"upload","id":"files"}, "image":"v1", "image_kind":"task", "isolated_accounts":true});
             binding[field] = serde_json::json!("other");
             persist(&bundle.join("binding.json"), &serde_json::to_vec(&binding).unwrap()).unwrap();
             assert_eq!(environment_status(&id, bundle, Some("paused"), &expected).unwrap(), EnvironmentStatus::Foreign);

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { RpcErrorCode } from '@abu/protocol';
+import { methods, RpcErrorCode } from '@abu/protocol';
+import { DATA_EPOCH_SQL } from '../store/settings';
 import type { Store } from '../store/store';
 import { RetryableRpcFailure, RpcFailure } from './rpcFailure';
 
@@ -18,7 +19,10 @@ export function pruneRequestResults(store: Store): void {
   store.db.prepare('DELETE FROM handoff_receipts WHERE created_at <= ?').run(expired);
   store.db.prepare('DELETE FROM settings WHERE substr(key,1,?)=? AND updated_at <= ?').run(REFUSAL_PREFIX.length, REFUSAL_PREFIX, expired);
   store.db.prepare('DELETE FROM aborted_uploads WHERE aborted_at <= ?').run(requestExpired);
-  store.db.prepare(`DELETE FROM request_results WHERE created_at <= ? AND NOT EXISTS (
+  // Keep both receipts for the current restore as long as a retry could replace its undo point.
+  store.db.prepare(`DELETE FROM request_results WHERE created_at <= ?
+    AND NOT (json_extract(result,'$.result.stage') IS 'commit' AND json_extract(result,'$.result.dataEpoch') IS ${DATA_EPOCH_SQL})
+    AND NOT EXISTS (
     SELECT 1 FROM handoff_receipts h WHERE h.device_id=request_results.device_id AND h.request_id=request_results.request_id
   )`).run(requestExpired);
 }
@@ -31,9 +35,11 @@ function canonical(value: unknown): unknown {
   return value;
 }
 
-function digestOf(method: string, params: Record<string, unknown>): string {
+function digestOf(store: Store, method: string, params: Record<string, unknown>): string {
   const { clientRequestId: _omitted, ...content } = params;
-  return createHash('sha256').update(JSON.stringify([method, canonical(content)])).digest('hex');
+  const serialized = JSON.stringify([method, canonical(content)]);
+  if (method === 'browser.takeover.input') return store.secrets.browserInputDigest(serialized);
+  return createHash('sha256').update(serialized).digest('hex');
 }
 
 type Outcome = { result: unknown } | { error: { code: RpcErrorCode; message: string } };
@@ -41,6 +47,19 @@ export type RecordResult = (target: Store, result: unknown) => void;
 
 function conflict(): never {
   throw new RpcFailure(RpcErrorCode.requestConflict, 'This clientRequestId was already used for a different request');
+}
+
+function saveOutcome(target: Store, deviceId: string, requestId: string, digest: string, outcome: Outcome): void {
+  target.db.prepare('INSERT INTO request_results VALUES (?,?,?,?,?)').run(deviceId, requestId, digest, JSON.stringify(outcome), target.now());
+}
+
+/** A reconnect starts at prepare, even if the previous commit already installed the database. */
+export function restorePrepareReceipt(store: Store, deviceId: string, commitId: string,
+  prepare: { clientRequestId: string; size: number; originalSize?: number }): RecordResult {
+  const requestId = prepare.clientRequestId;
+  if (requestId === commitId || store.db.prepare('SELECT 1 FROM request_results WHERE device_id=? AND request_id=?').get(deviceId, requestId)) conflict();
+  const digest = digestOf(store, 'backup.restore', { stage: 'prepare', ...prepare });
+  return (target, result) => saveOutcome(target, deviceId, requestId, digest, { result });
 }
 
 /**
@@ -59,6 +78,7 @@ export class IdempotencyCache {
   private readonly store: Store;
   private readonly pending = new Map<string, { digest: string; reply: Promise<unknown> }>();
   private readonly forwarding = new Map<string, { digest: string; reply: Promise<unknown> }>();
+  private readonly preparing = new Map<string, { digest: string; result: Promise<unknown> }>();
 
   constructor(store: Store) {
     this.store = store;
@@ -69,7 +89,7 @@ export class IdempotencyCache {
     work: (record: RecordResult) => Promise<void>, onDuplicate: () => void): Promise<unknown> {
     const requestId = String(params.clientRequestId);
     const key = JSON.stringify([deviceId, requestId]);
-    const digest = digestOf(method, params);
+    const digest = digestOf(this.store, method, params);
     const pending = this.pending.get(key);
     if (pending) {
       if (pending.digest !== digest) conflict();
@@ -77,24 +97,35 @@ export class IdempotencyCache {
       return pending.reply;
     }
     pruneRequestResults(this.store);
+    const restore = method === 'backup.restore';
+    const offer = restore && params.stage === 'prepare';
+    if (restore) {
+      // An obsolete receipt frees either ID before digest comparison. A new upload changes the commit's transferId.
+      this.store.db.prepare(`DELETE FROM request_results WHERE device_id=? AND request_id=?
+        AND json_extract(result,'$.result.stage') IS 'commit'
+        AND json_extract(result,'$.result.dataEpoch') IS NOT ${DATA_EPOCH_SQL}`).run(deviceId, requestId);
+    }
     const existing = this.store.db.prepare('SELECT digest,result FROM request_results WHERE device_id=? AND request_id=?').get(deviceId, requestId);
     if (existing) {
       if (existing.digest !== digest) conflict();
       const outcome: Outcome = JSON.parse(String(existing.result));
-      if ('error' in outcome) throw new RpcFailure(outcome.error.code, outcome.error.message);
-      return outcome.result;
+      // Only the receipt installed with a restored database survives a reconnect. Older
+      // daemons also recorded transfer IDs and temporary refusals here.
+      if (restore && ('error' in outcome || methods['backup.restore'].result.parse(outcome.result).stage === 'prepare')) {
+        this.store.db.prepare('DELETE FROM request_results WHERE device_id=? AND request_id=?').run(deviceId, requestId);
+      } else {
+        if ('error' in outcome) throw new RpcFailure(outcome.error.code, outcome.error.message);
+        return outcome.result;
+      }
     }
-    const save = (target: Store, outcome: Outcome) => {
-      target.db.prepare('INSERT INTO request_results VALUES (?,?,?,?,?)').run(deviceId, requestId, digest, JSON.stringify(outcome), target.now());
-    };
     const reply = Promise.resolve().then(async () => {
       let response: { result: unknown } | undefined;
       await work((target, result) => {
         response = { result };
-        save(target, response);
+        if (!offer) saveOutcome(target, deviceId, requestId, digest, response);
       }).catch((error: unknown) => {
-        if (error instanceof RpcFailure && this.store.db.isOpen) {
-          save(this.store, { error: { code: error.code, message: error.message } });
+        if (!restore && error instanceof RpcFailure && !(error instanceof RetryableRpcFailure) && this.store.db.isOpen) {
+          saveOutcome(this.store, deviceId, requestId, digest, { error: { code: error.code, message: error.message } });
         }
         throw error;
       });
@@ -108,7 +139,7 @@ export class IdempotencyCache {
   async forward(deviceId: string, method: string, params: Record<string, unknown>, send: () => Promise<unknown>): Promise<unknown> {
     const requestId = String(params.clientRequestId);
     const key = JSON.stringify([deviceId, requestId]);
-    const digest = digestOf(method, params);
+    const digest = digestOf(this.store, method, params);
     const conflict = () => new RpcFailure(RpcErrorCode.requestConflict, 'Request content changed');
     const inFlight = this.forwarding.get(key);
     if (inFlight) {
@@ -138,10 +169,24 @@ export class IdempotencyCache {
   }
 
   async runPrepared(deviceId: string, method: string, params: Record<string, unknown>, prepare: () => Promise<void>, work: () => unknown) {
-    if (this.pending.has(JSON.stringify([deviceId, params.clientRequestId]))) conflict();
+    const key = JSON.stringify([deviceId, params.clientRequestId]);
+    if (this.pending.has(key)) conflict();
+    const digest = digestOf(this.store, method, params);
+    const pending = this.preparing.get(key);
+    if (pending) {
+      if (pending.digest !== digest) conflict();
+      return pending.result;
+    }
+    const result = this.prepareAndCommit(deviceId, method, params, prepare, work);
+    this.preparing.set(key, { digest, result });
+    try { return await result; }
+    finally { this.preparing.delete(key); }
+  }
+
+  private async prepareAndCommit(deviceId: string, method: string, params: Record<string, unknown>, prepare: () => Promise<void>, work: () => unknown) {
     const cached = this.store.db.prepare('SELECT digest FROM request_results WHERE device_id=? AND request_id=? AND created_at>?')
       .get(deviceId, String(params.clientRequestId), this.store.now() - IDEMPOTENCY_TTL_MS);
-    if (!cached || (ASKED_AGAIN.has(method) && cached.digest === digestOf(method, params))) {
+    if (!cached || (ASKED_AGAIN.has(method) && cached.digest === digestOf(this.store, method, params))) {
       await prepare().then(undefined, error => {
         this.run(deviceId, method, params, () => { throw error; });
       });
@@ -157,7 +202,7 @@ export class IdempotencyCache {
   }
 
   private mutate(deviceId: string, method: string, params: Record<string, unknown>, clientRequestId: string, work: () => unknown): unknown {
-    const digest = digestOf(method, params);
+    const digest = digestOf(this.store, method, params);
     const { db, now } = this.store;
     const outcome: Outcome = this.store.transaction(() => {
       pruneRequestResults(this.store);

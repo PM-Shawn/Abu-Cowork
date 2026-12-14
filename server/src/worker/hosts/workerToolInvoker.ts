@@ -46,6 +46,7 @@ export interface WorkerToolInvokerOptions {
   serverTools: readonly ServerToolDefinition[];
   /** The conversation's goal changed through `manage_goal`: the run's own view of it follows. */
   goalChanged: (goal: GoalState | null) => void;
+  browserTools?: readonly ToolDefinition[];
 }
 
 /**
@@ -80,6 +81,7 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
   const fetchTool = createEnvFetchTool(options.daemon);
   catalog.set(fetchTool.name, fetchTool);
   for (const tool of createEnvJobTools(options.daemon)) catalog.set(tool.name, tool);
+  for (const tool of options.browserTools ?? []) catalog.set(tool.name, tool);
   catalog.set(askUserQuestionTool.name, { ...askUserQuestionTool, externalEffect: 'none', location: 'server' });
   // The daemon owns the conversation's goal: it applies the call and words the result.
   catalog.set(manageGoalSpec.name, {

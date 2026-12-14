@@ -66,7 +66,7 @@ const NOW = 1_796_860_800_000;
 const ID = setRequest.params.conversationId;
 const launchWorker = workerProcess.spawnWorker;
 
-async function open(opts: { cpus?: number; blockStart?: boolean; mountWorkspace?: boolean } = {}, database = testStore()) {
+async function open(opts: { cpus?: number; blockStart?: boolean; mountWorkspace?: boolean; totalMemoryBytes?: number } = {}, database = testStore()) {
   const { store, dispose, clock } = database;
   const events = createEventLog(store);
   const published: EventRecord[] = [];
@@ -85,7 +85,7 @@ async function open(opts: { cpus?: number; blockStart?: boolean; mountWorkspace?
         destroy: (id: string) => local.destroy(id),
       }
     : local;
-  const start = (database = store, log = events, imageVersion = 'test', totalMemoryBytes = 4 * 1024 ** 3, pauseDispatch = false) => RunService.start({
+  const start = (database = store, log = events, imageVersion = 'test', totalMemoryBytes = opts.totalMemoryBytes ?? 4 * 1024 ** 3, pauseDispatch = false) => RunService.start({
     store: database, events: () => log, cpus: opts.cpus ?? 2, totalMemoryBytes,
     settings: () => sync.ready ? { revision: 1, settings: { language: 'en-US', permissionMode: 'smart', activeModel: { providerId: 'p', modelId: 'm' } } } : undefined,
     deviceTools: () => [],
@@ -1087,18 +1087,38 @@ describe('writable layer removal', () => {
     expect(command).not.toHaveBeenCalled();
   });
 
-  it.each(['malformed binding', 'mismatched mount', 'privileged isolation'] as const)(
+  it.each(['privileged isolation', 'no isolated accounts'] as const)(
+    'removes its own container with %s through the recorded parameters', async kind => {
+      const { id, runId, original } = await waitingTask('approval', false, true);
+      const { docker, destroy, command, inspected } = await checkDockerBinding(id, original);
+      if (kind === 'privileged isolation') inspected.HostConfig.Privileged = true;
+      else inspected.Config.Labels['org.abu.isolated-accounts'] = '0';
+      const driver: EnvDriver = f.local;
+      vi.spyOn(driver, 'status').mockImplementation(docker.status.bind(docker));
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+
+      approve(f.service, runId);
+      await advance();
+
+      const recorded = { workspace: original.workspace, imageKind: original.imageKind, imageVersion: original.imageVersion };
+      expect(f.service.run(runId)).toMatchObject({ state: 'failed', env_state: 'none', environment_loss: 'changed' });
+      expect(f.service.run(runId).error).toContain('Environment parameters changed');
+      expect(destroy).toHaveBeenCalledExactlyOnceWith(id, recorded);
+      expect(command).toHaveBeenCalledExactlyOnceWith(['rm', '--force', inspected.Id]);
+      expect(allocation(id)).toBeUndefined();
+    },
+  );
+
+  it.each(['malformed binding', 'mismatched mount'] as const)(
     'clears the ready registration without retrying when a container with Abu labels has %s', async kind => {
       const { id, runId, original } = await waitingTask('approval', false, true);
       const { docker, destroy, command, inspected } = await checkDockerBinding(id, original);
       if (kind === 'malformed binding') {
         inspected.Config.Labels['org.abu.binding'] = 'not-valid-json';
-      } else if (kind === 'mismatched mount') {
+      } else {
         inspected.HostConfig.Memory = 0;
         inspected.HostConfig.MemorySwap = 0;
         inspected.HostConfig.Mounts[0].VolumeOptions = { Subpath: 'workspaces/foreign' };
-      } else {
-        inspected.HostConfig.Privileged = true;
       }
       const driver: EnvDriver = f.local;
       const status = vi.spyOn(driver, 'status').mockImplementation(docker.status.bind(docker));
@@ -2097,10 +2117,11 @@ async function checkDockerBinding(id: string, original: EnvironmentOptions, diff
   const engine = docker as unknown as { readContainer: DockerDriver['readContainer']; command: DockerDriver['command'] };
   const inspected = {
     Id: 'a'.repeat(64), State: { Status: 'paused' },
-    Config: { Image: 'abu-task:test', Labels: { 'org.abu.environment': differentTask ? 'other' : id,
-      'org.abu.binding': JSON.stringify(args), 'org.abu.workspaceKind': original.workspace.kind } },
+    Config: { Image: 'abu-task:test', User: '0:0', WorkingDir: '/', Entrypoint: ['/usr/local/bin/envd'], Cmd: null,
+      Labels: { 'org.abu.environment': differentTask ? 'other' : id, 'org.abu.isolated-accounts': '1',
+        'org.abu.binding': JSON.stringify(args), 'org.abu.workspaceKind': original.workspace.kind } },
     HostConfig: {
-      Runtime: 'runsc', Privileged: false, CapDrop: ['CAP_ALL'], CapAdd: null, SecurityOpt: ['no-new-privileges'],
+      Runtime: 'runsc', Privileged: false, CapDrop: ['CAP_ALL'], CapAdd: ['CAP_SETUID', 'CAP_SETGID', 'CAP_KILL'], SecurityOpt: ['no-new-privileges'],
       NetworkMode: 'none', NanoCpus: 2e9, Memory: original.limits.memoryBytes, MemorySwap: original.limits.memoryBytes,
       PidsLimit: 1024, StorageOpt: { size: '20g' }, Mounts: mounts,
     },
@@ -3077,6 +3098,9 @@ it('finishes once when the environment exits between inspection and pause', asyn
 });
 
 it('recovers a saved result and a stop after both environments exited', async () => {
+  // Two tasks at their memory limits run side by side on a 16 GiB server.
+  await f.close();
+  f = await open({ totalMemoryBytes: 16 * 1024 ** 3 });
   f.store.db.prepare("INSERT INTO settings(key,value,updated_at) VALUES('concurrency','2',1)").run();
   const workers = observeWorkers();
   const first = await createGoalTask(f);

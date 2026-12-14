@@ -43,7 +43,8 @@ const MAX_SNAPSHOT_CHARS = 30_000;
 interface ElectronBrowserRuntime {
   referenceBase?: number;
   nativeFrames?: boolean;
-  handleAction?: (action: string, payload: Record<string, unknown>) => Promise<unknown>;
+  handleAction?: (action: string, payload: Record<string, unknown>, deadline?: number) => Promise<unknown>;
+  continueAction?: (operationId: string) => Promise<unknown>;
   cancelAction?: (operationId: string) => void;
 }
 
@@ -58,17 +59,50 @@ const electronBrowserRuntime = (
 // - Electron main requests in a dedicated WebContents isolated world.
 // The Electron marker exists only in that isolated world; arbitrary pages
 // cannot see it and still receive no Node/preload privileges.
+type ResumeInput = () => Promise<unknown>;
+type PauseInput = (resume: ResumeInput) => { __abuNextInput: string };
+interface ActiveAction { cancel: () => void; resume?: ResumeInput }
+
 if (electronBrowserRuntime) {
-  const activeActions = new Map<string, AbortController>();
-  electronBrowserRuntime.cancelAction = (id) => activeActions.get(id)?.abort();
-  electronBrowserRuntime.handleAction = async (action, payload) => {
+  const activeActions = new Map<string, ActiveAction>();
+  electronBrowserRuntime.cancelAction = (id) => activeActions.get(id)?.cancel();
+  electronBrowserRuntime.continueAction = (id) => {
+    const resume = activeActions.get(id)?.resume;
+    if (!resume) throw new Error('Browser input is no longer pending');
+    return resume();
+  };
+  electronBrowserRuntime.handleAction = async (action, payload, deadline) => {
     const id = payload.__abuOperationId;
     if (typeof id !== 'string') return handleAction(action, payload);
     if (activeActions.has(id)) throw new Error('Browser operation identity was reused');
     const controller = new AbortController();
-    activeActions.set(id, controller);
-    try { return await handleAction(action, payload, controller.signal); }
-    finally { activeActions.delete(id); }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = () => {
+      clearTimeout(timer);
+      activeActions.delete(id);
+    };
+    const entry: ActiveAction = {
+      cancel() { finish(); controller.abort(); },
+    };
+    const run = async (step: ResumeInput) => {
+      entry.resume = undefined;
+      try {
+        controller.signal.throwIfAborted();
+        if (deadline !== undefined && Date.now() >= deadline) throw new Error('Browser input expired');
+        return await step();
+      } finally {
+        if (!entry.resume) finish();
+      }
+    };
+    // Only the cloud host supplies a deadline. A pause can only be resumed by another command in this world.
+    const pause: PauseInput | undefined = deadline === undefined ? undefined : resume => {
+      controller.signal.throwIfAborted();
+      entry.resume = () => run(resume);
+      return { __abuNextInput: id };
+    };
+    activeActions.set(id, entry);
+    if (deadline !== undefined) timer = setTimeout(entry.cancel, Math.max(0, deadline - Date.now()));
+    return run(() => handleAction(action, payload, controller.signal, pause));
   };
 } else {
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
@@ -882,7 +916,7 @@ const FRAME_SCOPED_ACTIONS = new Set([
   'upload_file',
 ]);
 
-async function handleAction(action: string, payload: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
+async function handleAction(action: string, payload: Record<string, unknown>, signal?: AbortSignal, pause?: PauseInput): Promise<unknown> {
   // Which frame this copy of the runtime IS. Stamped by the extension worker
   // on every message it routes (`__abuFrameId`), so it is reachable only from
   // the extension's isolated world — a page cannot author it, and the model
@@ -916,15 +950,38 @@ async function handleAction(action: string, payload: Record<string, unknown>, si
   // U6 — advisory annotation runs AFTER the action and AFTER the pin, so a
   // page-derived detection can never reorder, skip, or excuse the pin. See
   // `annotateAdvisory`'s "advisory only" note.
-  return annotateAdvisory(action, await dispatchAction(action, payload, scope, signal));
+  const steps = dispatchAction(action, payload, scope, signal);
+  const runSteps = async (): Promise<unknown> => {
+    for (;;) {
+      if (pause) signal?.throwIfAborted();
+      const step = steps.next();
+      if (step.done) return step.value;
+      if (step.value) await step.value;
+      else if (pause) return pause(runSteps);
+    }
+  };
+  if (pause) return annotateAdvisory(action, await runSteps());
+  // Local dispatch adopts each async action's returned Promise before reading advisory DOM updates.
+  const dispatchLocal = async (): Promise<unknown> => {
+    if (action === 'select') return runSteps();
+    for (;;) {
+      const step = steps.next();
+      if (step.done) return step.value;
+      if (step.value) await step.value;
+    }
+  };
+  return annotateAdvisory(action, await dispatchLocal());
 }
 
-async function dispatchAction(
+// Yield before each input. Local callers advance synchronously through these points and await only promises.
+type ActionSteps<T = unknown> = Generator<void | Promise<void>, T>;
+
+function* dispatchAction(
   action: string,
   payload: Record<string, unknown>,
   scope: DomScope,
   signal?: AbortSignal,
-): Promise<unknown> {
+): ActionSteps {
   switch (action) {
     case 'snapshot': return takeSnapshot(
       scope,
@@ -934,15 +991,17 @@ async function dispatchAction(
     case 'find': return findElements(scope, payload.query, payload.limit);
     case 'frames': return enumerateFrames();
     case 'locate': return locateOnly(scope, payload.locator as ElementLocator);
-    case 'click': return clickElement(scope, payload.locator as ElementLocator);
-    case 'fill': return fillElement(scope, payload.locator as ElementLocator, payload.value as string);
-    case 'select': return selectOption(scope, payload.locator as ElementLocator, payload.value as string);
-    case 'upload_file': return uploadFiles(scope, payload.locator as ElementLocator, payload.files);
+    case 'click': return yield* clickElement(scope, payload.locator as ElementLocator);
+    case 'fill': return yield* fillElement(scope, payload.locator as ElementLocator, payload.value as string);
+    case 'select': return yield* selectOption(scope, payload.locator as ElementLocator, payload.value as string);
+    case 'upload_file': return yield* uploadFiles(scope, payload.locator as ElementLocator, payload.files);
     case 'wait_for': return waitFor(scope, payload.condition as Record<string, unknown>, payload.timeout as number | undefined, signal);
     case 'get_html': return getHtml(payload.selector as string | undefined);
     case 'extract_text': return extractText(scope, payload.selector as string | undefined);
     case 'extract_table': return extractTable(scope, payload.selector as string | undefined);
-    case 'scroll': return scrollPage(payload as Record<string, unknown>);
+    case 'scroll':
+      yield;
+      return scrollPage(payload);
     case 'keyboard': return sendKeyboard(payload as Record<string, unknown>);
     case 'start_recording': return startRecording();
     case 'stop_recording': return stopRecording();
@@ -2703,36 +2762,42 @@ function targetInfo(el: Element): { ref: string; tag: string; id?: string; role?
  * driving real input events needs the debugger/CDP transport, which is a
  * separate change.
  */
-function dispatchClickSequence(el: HTMLElement): void {
+function* dispatchClickSequence(el: HTMLElement): ActionSteps<void> {
   const opts = { bubbles: true, cancelable: true, composed: true };
   if (typeof PointerEvent === 'function') {
+    yield;
     el.dispatchEvent(new PointerEvent('pointerdown', opts));
   }
+  yield;
   el.dispatchEvent(new MouseEvent('mousedown', opts));
   if (typeof PointerEvent === 'function') {
+    yield;
     el.dispatchEvent(new PointerEvent('pointerup', opts));
   }
+  yield;
   el.dispatchEvent(new MouseEvent('mouseup', opts));
+  yield;
   el.click();
 }
 
-function clickElement(scope: DomScope, locator: ElementLocator): {
+function* clickElement(scope: DomScope, locator: ElementLocator): ActionSteps<{
   success: boolean;
   message: string;
   elementText?: string;
   target: ReturnType<typeof targetInfo>;
-} {
+}> {
   const el = findElementOrThrow(scope, locator);
   const target = targetInfo(el);
 
   // Scroll into view if needed
+  yield;
   el.scrollIntoView({ behavior: 'instant', block: 'center' });
 
   // Visual feedback
   highlightElement(el);
   showStatus(`Click: ${target.text ?? 'element'}`, 'info');
 
-  dispatchClickSequence(el as HTMLElement);
+  yield* dispatchClickSequence(el as HTMLElement);
 
   return {
     success: true,
@@ -2748,7 +2813,7 @@ function clickElement(scope: DomScope, locator: ElementLocator): {
 // 4. FILL
 // =============================================================================
 
-function fillElement(scope: DomScope, locator: ElementLocator, value: string): { success: boolean; message: string; previousValue?: string } {
+function* fillElement(scope: DomScope, locator: ElementLocator, value: string): ActionSteps<{ success: boolean; message: string; previousValue?: string }> {
   const el = findElementOrThrow(scope, locator) as HTMLInputElement | HTMLTextAreaElement;
   // Same rule as the snapshot: what was ALREADY in the field is the user's
   // secret (a browser-autofilled password, a saved card), and handing it back
@@ -2766,6 +2831,7 @@ function fillElement(scope: DomScope, locator: ElementLocator, value: string): {
     'value'
   )?.set;
 
+  yield;
   if (nativeSetter) {
     nativeSetter.call(el, value);
   } else {
@@ -2773,8 +2839,11 @@ function fillElement(scope: DomScope, locator: ElementLocator, value: string): {
   }
 
   // Trigger events for framework compatibility
+  yield;
   el.dispatchEvent(new Event('input', { bubbles: true }));
+  yield;
   el.dispatchEvent(new Event('change', { bubbles: true }));
+  yield;
   el.dispatchEvent(new Event('blur', { bubbles: true }));
 
   return {
@@ -2847,15 +2916,15 @@ function decodeBase64ToBytes(base64: string): Uint8Array {
  * what this exists to avoid: it raises a native modal that no automated run
  * can answer and that Chromium keeps up until a human clicks it.
  */
-function uploadFiles(
+function* uploadFiles(
   scope: DomScope,
   locator: ElementLocator,
   rawFiles: unknown,
-): {
+): ActionSteps<{
     success: boolean;
     message: string;
     attached: Array<{ name: string; size: number }>;
-  } {
+  }> {
   const declared = Array.isArray(rawFiles) ? rawFiles : [];
   if (declared.length === 0) {
     throw new Error('Refused: this upload carried no file, so nothing was attached.');
@@ -2912,11 +2981,14 @@ function uploadFiles(
   // a file lives on the user's disk is not the page's business.
   showStatus(`Upload: ${files.map((f) => f.name).join(', ')}`, 'info');
 
+  yield;
   input.files = transfer.files;
   // The events a framework-backed form listens for. Without them React/Vue
   // never learn the field changed and the submit button stays disabled — the
   // failure that looks like "the upload silently did nothing".
+  yield;
   input.dispatchEvent(new Event('input', { bubbles: true }));
+  yield;
   input.dispatchEvent(new Event('change', { bubbles: true }));
 
   // Read BACK from the input rather than reporting what we sent: the page may
@@ -3149,10 +3221,10 @@ function renderedRowLabels(popup: Element): string[] {
  * view. On a real antd dropdown of six options, two were in the DOM. So "not
  * found" among the rendered rows is not an answer; the list has to be walked.
  */
-async function findOption(
+function* findOption(
   trigger: Element,
   value: string,
-): Promise<{ option: Element | null; label: string; seen: string[] }> {
+): ActionSteps<{ option: Element | null; label: string; seen: string[] }> {
   const wanted = value.trim();
   const squashed = wanted.replace(/\s+/g, '');
   const seen = new Set<string>();
@@ -3192,7 +3264,7 @@ async function findOption(
     const hit = attempt();
     if (hit) return { ...hit, seen: [...seen] };
     if (Date.now() >= deadline) break;
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    yield new Promise<void>((resolve) => setTimeout(resolve, 50));
   }
 
   // Still nothing: the row may not be mounted at all. Walk the list.
@@ -3206,9 +3278,11 @@ async function findOption(
   let previousTop = -1;
   for (let guard = 0; guard < 40 && scroller.scrollTop !== previousTop; guard++) {
     previousTop = scroller.scrollTop;
+    yield;
     scroller.scrollTop += Math.max(1, scroller.clientHeight - 8);
+    yield;
     scroller.dispatchEvent(new Event('scroll', { bubbles: true }));
-    await new Promise((resolve) => setTimeout(resolve, 40));
+    yield new Promise<void>((resolve) => setTimeout(resolve, 40));
     const hit = attempt();
     if (hit) return { ...hit, seen: [...seen] };
   }
@@ -3224,11 +3298,11 @@ async function findOption(
  * render, so one implementation covers them instead of a per-library
  * selector list that rots whenever a library renames a class.
  */
-async function selectOption(
+function* selectOption(
   scope: DomScope,
   locator: ElementLocator,
   value: string,
-): Promise<{ success: boolean; message: string; target?: ReturnType<typeof targetInfo> }> {
+): ActionSteps<{ success: boolean; message: string; target?: ReturnType<typeof targetInfo> }> {
   const el = findElementOrThrow(scope, locator);
 
   if (el.tagName.toLowerCase() === 'select') {
@@ -3240,9 +3314,13 @@ async function selectOption(
         `Option "${value}" not found. Available options: ${options.map((o) => `"${o.text}"`).join(', ') || '(none)'}`
       );
     }
+    yield;
     select.value = match.value;
+    yield;
     select.focus();
+    yield;
     select.dispatchEvent(new Event('input', { bubbles: true }));
+    yield;
     select.dispatchEvent(new Event('change', { bubbles: true }));
     return { success: true, message: `Selected option: "${match.text}"`, target: targetInfo(select) };
   }
@@ -3263,16 +3341,19 @@ async function selectOption(
 
   // NEVER the value: same reason as fill (see `fieldLabel`).
   showStatus(`Select: ${fieldLabel(el)}`, 'info');
+  yield;
   el.scrollIntoView({ behavior: 'instant', block: 'center' });
 
   // Open it if it is not already open. `aria-expanded` is the library's own
   // answer to that question — asking beats clicking twice and toggling it shut.
   if (el.getAttribute('aria-expanded') !== 'true' && optionsFor(el).length === 0) {
     // (`aria-expanded` is checked first: clicking an open dropdown closes it.)
-    dispatchClickSequence(el as HTMLElement);
+    yield* dispatchClickSequence(el as HTMLElement);
   }
 
-  const { option: chosen, label: chosenLabel, seen } = await findOption(el, value);
+  const { option: chosen, label: chosenLabel, seen } = yield* findOption(el, value);
+  // Preserve the asynchronous handoff from option lookup even when the list was already open.
+  yield Promise.resolve();
   if (seen.length === 0) {
     throw new Error(
       `Opened ${describeElement(el)} but no options appeared within ${DROPDOWN_OPEN_TIMEOUT_MS}ms. ` +
@@ -3295,8 +3376,9 @@ async function selectOption(
   }
 
   highlightElement(chosen);
+  yield;
   chosen.scrollIntoView({ behavior: 'instant', block: 'nearest' });
-  dispatchClickSequence(chosen as HTMLElement);
+  yield* dispatchClickSequence(chosen as HTMLElement);
 
   return {
     success: true,

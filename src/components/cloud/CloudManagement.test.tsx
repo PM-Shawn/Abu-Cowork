@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import type { CloudConnection } from '@/core/cloud/connection';
-import { setLanguage } from '@/i18n';
+import { getI18n, setLanguage } from '@/i18n';
 import CloudManagement from './CloudManagement';
 import { createBackupKey } from '@/core/cloud/backupKey';
 import { base64ToUint8Array } from '@/utils/base64';
@@ -11,23 +11,97 @@ import { base64ToUint8Array } from '@/utils/base64';
 afterEach(() => { cleanup(); setLanguage('system'); localStorage.clear(); vi.unstubAllGlobals(); });
 
 describe('cloud management settings', () => {
-  it('guides the first backup and shows a wrong restore password without uploading', async () => {
-    setLanguage('zh-CN');
-    const key = await createBackupKey('original backup password', 10);
+  function renderRestore(encryptedIdentity: Uint8Array, receiptEpoch?: string, disconnectAfterReply = false) {
     const cloud = vi.fn(async (action: string) => ({ ok: true, value: action === 'backup.open' ? {
-      token: 'restore-token', path: '/chosen.abubackup', sha256: 'a'.repeat(64), size: 1024,
+      token: 'restore-token', clientRequestId: '00000000-0000-4000-8000-000000000002', path: '/chosen.abubackup', sha256: 'a'.repeat(64), size: 1024,
+      commitRequestId: '00000000-0000-4000-8000-000000000003',
       format: { version: 2, backupId: '00000000-0000-4000-8000-000000000001', createdAt: 0, serverId: 'source', originalSize: 4096, entryCount: 1 },
-      encryptedIdentity: base64ToUint8Array(key.identityFile),
+      encryptedIdentity,
     } : null }));
     vi.stubGlobal('__ABU_SHELL__', { cloud });
-    const call = vi.fn(async (method: string) => {
+    let reason = '';
+    let connected = true;
+    const call = vi.fn(async (method: string, params?: { stage?: string }) => {
+      if (method === 'backup.restore') {
+        if (disconnectAfterReply) connected = false;
+        if (receiptEpoch) return { stage: 'commit', verified: true, restored: true, dataEpoch: receiptEpoch };
+        if (params?.stage === 'prepare') return { stage: 'prepare', kind: 'restore', transferId: 'upload', offset: 0 };
+        throw new Error(reason);
+      }
       if (method === 'settings.get') return { concurrency: 2, autoUpdate: false, autoBackup: false, backupKeySet: false };
       if (method === 'storage.usage') return { conversations: [], backups: 0, cloudFolders: 0, freeBytes: 100 };
       if (method === 'update.status') return { state: 'idle' };
       throw new Error(method);
     });
-    const connection = { call, onEvent: () => () => {} } as unknown as CloudConnection;
+    const connection = { call, onEvent: () => () => {},
+      connectionClock: () => connected ? { hello: { dataEpoch: 'current' } } : null,
+    } as unknown as CloudConnection;
     render(<DesignSystemProvider><CloudManagement connection={connection} server={{ serverId: 'server', deviceId: 'device' }} revision={1} /></DesignSystemProvider>);
+    return { cloud, call, refuse: (message: string) => { reason = message; } };
+  }
+
+  it.each([
+    ['zh-CN', false, '云端数据已更改，无法确认这次恢复是否成功。请重新选择备份并重试。'],
+    ['en-US', false, 'The cloud data has changed. This restore could not be confirmed. Select the backup again and retry.'],
+    ['zh-CN', true, '无法确认这次恢复是否成功。请重新连接后再试。'],
+    ['en-US', true, 'This restore could not be confirmed. Reconnect and try again.'],
+  ] as const)('explains an unconfirmed restore in %s (disconnected: %s)', async (locale, disconnected, message) => {
+    setLanguage(locale);
+    const m = getI18n().cloud.management;
+    const password = 'original backup password';
+    const key = await createBackupKey(password, 10);
+    const { cloud } = renderRestore(base64ToUint8Array(key.identityFile), disconnected ? 'current' : 'earlier', disconnected);
+    const restore = screen.getByRole('button', { name: m.restore });
+    await waitFor(() => expect(restore).toBeEnabled());
+    fireEvent.click(restore);
+    const prompt = await screen.findByRole('dialog', { name: m.password });
+    fireEvent.change(within(prompt).getByLabelText(m.password), { target: { value: password } });
+    fireEvent.click(within(prompt).getByRole('button', { name: m.restore }));
+    await waitFor(() => expect(cloud).toHaveBeenCalledWith('backup.close', expect.objectContaining({ restored: false })));
+    expect((await screen.findByRole('alert')).textContent).toBe(message);
+    expect(cloud.mock.calls.map(([action]) => action)).toEqual(['backup.open', 'backup.close']);
+  });
+
+  it.each([
+    ['zh-CN', 'tag'], ['en-US', 'tag'], ['zh-CN', 'header'], ['en-US', 'header'], ['zh-CN', 'encoding'], ['en-US', 'encoding'],
+  ] as const)('explains a damaged identity.age locally in %s (%s)', async (locale, damage) => {
+    setLanguage(locale);
+    const m = getI18n().cloud.management;
+    const password = 'original backup password';
+    const key = await createBackupKey(password, 10);
+    const encryptedIdentity = base64ToUint8Array(key.identityFile);
+    // An exclamation mark in the encoded scrypt stanza is outside the base64 alphabet.
+    if (damage === 'encoding') encryptedIdentity[64] = '!'.charCodeAt(0);
+    else encryptedIdentity[damage === 'tag' ? encryptedIdentity.length - 1 : 0] ^= 1;
+    const { cloud, call } = renderRestore(encryptedIdentity);
+    const restore = screen.getByRole('button', { name: m.restore });
+    await waitFor(() => expect(restore).toBeEnabled());
+    fireEvent.click(restore);
+    const prompt = await screen.findByRole('dialog', { name: m.password });
+    fireEvent.change(within(prompt).getByLabelText(m.password), { target: { value: password } });
+    fireEvent.click(within(prompt).getByRole('button', { name: m.restore }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(m.backupDecryptionFailed);
+    expect(cloud.mock.calls.map(([action]) => action)).toEqual(['backup.open', 'backup.close']);
+    expect(call.mock.calls.map(([method]) => method)).not.toContain('backup.restore');
+  });
+
+  it('reports an empty identity.age before asking for a password', async () => {
+    setLanguage('zh-CN');
+    const m = getI18n().cloud.management;
+    const { cloud, call } = renderRestore(new Uint8Array());
+    const restore = screen.getByRole('button', { name: m.restore });
+    await waitFor(() => expect(restore).toBeEnabled());
+    fireEvent.click(restore);
+    expect(await screen.findByRole('alert')).toHaveTextContent(m.backupDecryptionFailed);
+    expect(screen.queryByRole('dialog', { name: m.password })).not.toBeInTheDocument();
+    expect(cloud.mock.calls.map(([action]) => action)).toEqual(['backup.open', 'backup.close']);
+    expect(call.mock.calls.map(([method]) => method)).not.toContain('backup.restore');
+  });
+
+  it('guides the first backup, rejects a wrong password locally and explains server verification failures', async () => {
+    setLanguage('zh-CN');
+    const key = await createBackupKey('original backup password', 10);
+    const { cloud, call, refuse } = renderRestore(base64ToUint8Array(key.identityFile));
     const manual = screen.getByRole('button', { name: '立即备份' });
     await waitFor(() => expect(manual).toBeEnabled());
     fireEvent.click(manual);
@@ -44,6 +118,22 @@ describe('cloud management settings', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('备份密码不对');
     expect(cloud.mock.calls.map(([action]) => action)).toEqual(['backup.open', 'backup.close']);
     expect(call.mock.calls.map(([method]) => method)).not.toContain('backup.restore');
+    for (const [message, expected] of [
+      ['Invalid backup archive', '备份文件格式错误或内容损坏'],
+      ['Backup decryption failed', '备份中的加密内容未通过校验'],
+      ['服务器剩余空间不足', '服务器剩余空间不足，请释放空间后重试。'],
+      ['Backup archive SHA-256 mismatch', '备份文件的 SHA-256 校验失败'],
+      ['Unsupported database schema version', '备份中的数据库版本较新'],
+      ['Database integrity_check failed', '备份中的数据库完整性检查失败'],
+    ]) {
+      refuse(message);
+      await waitFor(() => expect(restore).toBeEnabled());
+      fireEvent.click(restore);
+      const retry = await screen.findByRole('dialog', { name: '备份密码' });
+      fireEvent.change(within(retry).getByLabelText('备份密码'), { target: { value: 'original backup password' } });
+      fireEvent.click(within(retry).getByRole('button', { name: '从备份恢复' }));
+      expect(await screen.findByRole('alert')).toHaveTextContent(expected);
+    }
   }, 30_000);
   it('shows conversation usage and requests the selected update mode', async () => {
     setLanguage('zh-CN');

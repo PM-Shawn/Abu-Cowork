@@ -10,6 +10,7 @@ import type { AgentRunParams } from '../../../../sidecar/src/agentLoopHost';
 import * as agentLoopHost from '../../../../sidecar/src/agentLoopHost';
 import * as tauriPathRun from '../../../../sidecar/src/shims/tauriPathRun';
 import { testStore } from '../../testing/fixtures';
+import { createBrowserTakeover } from './browserTakeover';
 import { createNodeSecretRedactor } from './nodeSecretRedactor';
 import * as workerResourceFs from './workerResourceFs';
 import { runWorkerAttempt } from './workerRuntimeHost';
@@ -169,6 +170,7 @@ describe('workerRuntimeHost goal synchronization', () => {
         signal: new AbortController().signal,
         log: () => {},
         handoffRequested: () => false,
+        browserTakeover: createBrowserTakeover(daemon as never, new AbortController().signal),
       });
       expect(capturedGoals[0]?.objective).toBe('EDITED_OBJECTIVE');
       expect(capturedGoals[0]?.revision).toBe(2);
@@ -195,6 +197,7 @@ describe('workerRuntimeHost goal synchronization', () => {
         signal: new AbortController().signal,
         log: () => {},
         handoffRequested: () => false,
+        browserTakeover: createBrowserTakeover(daemon as never, new AbortController().signal),
       });
       expect(capturedGoals[1]).toBeUndefined();
     } finally {
@@ -369,6 +372,7 @@ describe('workerRuntimeHost goal synchronization', () => {
         signal: new AbortController().signal,
         log: () => {},
         handoffRequested: () => false,
+        browserTakeover: createBrowserTakeover(daemon as never, new AbortController().signal),
       });
 
       const params = startAgent.mock.calls[0][0] as AgentRunParams;

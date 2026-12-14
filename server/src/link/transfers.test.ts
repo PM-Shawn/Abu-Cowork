@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { RpcErrorCode } from '@abu/protocol';
+import { existsSync, readdirSync, readFileSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { MAX_LIBRARY_FILE_BYTES, RpcErrorCode } from '@abu/protocol';
 import { createLibrary } from '../daemon/library';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { manualClock, testDir, testStore, type TestDir } from '../testing/fixtures';
@@ -13,7 +13,38 @@ const file = { path: 'memory/preferences.md', sha256, size: content.length };
 const deviceId = 'desktop-a';
 const end = new Error('Test connection finished');
 
-describe('bulk library uploads', () => {
+it('binds single-use screencasts to the paired device and cancels active delivery on revocation', async () => {
+  const registry = new TransferRegistry(manualClock());
+  const started = Promise.withResolvers<void>();
+  const sent: Uint8Array[] = [];
+  const id = registry.offerScreencast(deviceId, async (write, signal) => {
+    await write(content);
+    const stopped = Promise.withResolvers<void>();
+    signal.addEventListener('abort', () => stopped.resolve(), { once: true });
+    started.resolve();
+    await stopped.promise;
+  });
+  const header = Buffer.from(JSON.stringify({ kind: 'screencast', transferId: id, offset: 0 }) + '\n');
+  const connection = () => {
+    let accepted = false;
+    return { close() {}, async acceptBi() {
+      if (accepted) throw end;
+      accepted = true;
+      return { async read() { return header; }, async write(bytes: Uint8Array) { sent.push(bytes); }, async finish() {} };
+    } };
+  };
+  await registry.serve(connection(), 'another-device', () => {});
+  expect(sent).toEqual([]);
+  const transfer = registry.serve(connection(), deviceId, () => {});
+  await started.promise;
+  await registry.serve(connection(), deviceId, () => {});
+  expect(sent).toEqual([content]);
+  registry.revoke(deviceId);
+  await expect(transfer).rejects.toBe(end);
+  expect(registry.has(id)).toBe(false);
+});
+
+describe('bulk uploads', () => {
   let dir: TestDir;
   let transfers: TransferRegistry;
 
@@ -23,9 +54,9 @@ describe('bulk library uploads', () => {
   });
   afterEach(() => dir.remove());
 
-  async function upload(transferId: string, offset: number, bytes: Uint8Array, owner = deviceId) {
-    const header = Buffer.from(JSON.stringify({ kind: 'upload', transferId, offset }) + '\n');
-    const reads = [Buffer.concat([header, bytes]), null];
+  async function upload(transferId: string, offset: number, bytes: Uint8Array, owner = deviceId, kind = 'upload') {
+    const header = Buffer.from(JSON.stringify({ kind, transferId, offset }) + '\n');
+    const reads = [Buffer.concat([header, bytes.subarray(0, 2)]), bytes.subarray(2), null];
     const replies: Uint8Array[] = [];
     const stream = {
       read: async () => reads.shift() ?? null,
@@ -44,6 +75,226 @@ describe('bulk library uploads', () => {
     await expect(transfers.serve(connection, owner, () => {})).rejects.toBe(end);
     return JSON.parse(Buffer.concat(replies).toString('utf8')) as unknown;
   }
+
+  describe('restore uploads', () => {
+    const offer = () => transfers.offerRestoreUpload(deviceId, dir.path, content.length, '../request');
+    const send = (id: string, offset: number, bytes: Uint8Array, owner = deviceId) => upload(id, offset, bytes, owner, 'restore');
+
+    it('renews an upload on progress and resume, then expires it after one idle interval', async () => {
+      const clock = manualClock();
+      transfers = new TransferRegistry(clock);
+      const { transferId } = offer();
+      const header = Buffer.from(JSON.stringify({ kind: 'restore', transferId, offset: 0 }) + '\n');
+      const chunks = [content.subarray(0, 2), content.subarray(2, 5), null];
+      const read = vi.fn(async () => {
+        clock.advance(TRANSFER_TTL_MS - 1);
+        transfers.sweep();
+        return chunks.shift() ?? null;
+      }).mockResolvedValueOnce(header);
+      const acceptBi = vi.fn().mockResolvedValueOnce({ read, write: vi.fn(), finish: vi.fn() }).mockRejectedValue(end);
+      await expect(transfers.serve({ acceptBi, close: vi.fn() }, deviceId, () => {})).rejects.toBe(end);
+      expect(offer()).toEqual({ transferId, offset: 5 });
+      clock.advance(TRANSFER_TTL_MS - 1);
+      expect(await send(transferId, 5, content.subarray(5))).toEqual({ ok: true });
+      clock.advance(TRANSFER_TTL_MS);
+      transfers.sweep();
+      expect(readdirSync(dir.path)).toEqual([]);
+    });
+
+    it('releases the previous restore reservation of just this computer before checking space', async () => {
+      transfers = new TransferRegistry(manualClock(), () => content.length * 2);
+      const other = transfers.offerRestoreUpload('other', dir.path, content.length, 'other');
+      const first = offer();
+      await send(first.transferId, 0, content.subarray(0, 3));
+      const next = transfers.offerRestoreUpload(deviceId, dir.path, content.length, 'next');
+      expect(readdirSync(dir.path).sort()).toEqual([other.transferId, next.transferId].sort());
+      expect(transfers.unreservedBytes(dir.path)).toBe(0);
+    });
+
+    it('reports a disk refusal on the stream and keeps the prefix for a retry', async () => {
+      let space = content.length;
+      transfers = new TransferRegistry(manualClock(), () => space);
+      const { transferId } = offer();
+      await send(transferId, 0, content.subarray(0, 4));
+      space = 0;
+      expect(await send(transferId, 4, content.subarray(4))).toMatchObject({
+        ok: false, reason: 'refused', error: { code: RpcErrorCode.diskFull },
+      });
+      space = content.length;
+      expect(offer()).toEqual({ transferId, offset: 4 });
+      expect(await send(transferId, 4, content.subarray(4))).toEqual({ ok: true });
+    });
+
+    it.each(['unknown', 'excess', 'confirmed'])('bounds reads after stream rejection (%s)', async mode => {
+      const { transferId } = offer();
+      if (mode === 'confirmed') await send(transferId, 0, content);
+      const header = { kind: 'restore', transferId: mode === 'unknown' ? 'gone' : transferId, offset: mode === 'confirmed' ? content.length : 0 };
+      const chunk = Buffer.alloc(256 * 1024);
+      const read = vi.fn().mockResolvedValueOnce(Buffer.from(JSON.stringify(header) + '\n'))
+        .mockResolvedValueOnce(chunk).mockResolvedValueOnce(chunk).mockResolvedValueOnce(chunk).mockRejectedValue(end);
+      const close = vi.fn();
+      const write = vi.fn();
+      await transfers.serve({ acceptBi: async () => ({ read, write, finish: vi.fn() }), close }, deviceId, () => {});
+      expect(close).toHaveBeenCalledOnce();
+      expect(JSON.parse(write.mock.calls[0][0].toString())).toMatchObject({ ok: false });
+    });
+
+    it('releases pending archives on link shutdown and refuses delayed offers', () => {
+      offer();
+      transfers.stopRestoreUploads();
+      expect(readdirSync(dir.path)).toEqual([]);
+      expect(offer).toThrow(/stopping/);
+    });
+
+    it('closes a rejected stream even when the sender never finishes writing', async () => {
+      vi.useFakeTimers();
+      try {
+        const header = Buffer.from(JSON.stringify({ kind: 'restore', transferId: 'gone', offset: 0 }) + '\n');
+        const read = vi.fn().mockResolvedValueOnce(header).mockReturnValue(new Promise(() => {}));
+        const close = vi.fn();
+        const serving = transfers.serve({ acceptBi: async () => ({ read, write: vi.fn(), finish: vi.fn() }), close }, deviceId, () => {});
+        await vi.advanceTimersByTimeAsync(5000);
+        await serving;
+        expect(close).toHaveBeenCalledOnce();
+      } finally { vi.useRealTimers(); }
+    });
+
+    it('keeps the confirmed file open throughout verification and protects a running commit', async () => {
+      const clock = manualClock();
+      transfers = new TransferRegistry(clock);
+      const { transferId } = offer();
+      await send(transferId, 0, content);
+      await transfers.withRestoreUpload(deviceId, transferId, async (path, handle) => {
+        clock.advance(TRANSFER_TTL_MS);
+        transfers.sweep();
+        expect(() => transfers.offerRestoreUpload(deviceId, dir.path, content.length, 'next')).toThrow();
+        renameSync(path, path + '.original');
+        writeFileSync(path, 'replacement');
+        expect(await handle.readFile()).toEqual(content);
+      });
+    });
+
+    it('resumes only the original device and request, and confirms only the complete archive', async () => {
+      const first = offer();
+      const { transferId } = first;
+      expect(first.offset).toBe(0);
+      expect(offer()).toEqual(first);
+      expect(() => transfers.offerRestoreUpload(deviceId, dir.path, content.length + 1, '../request')).toThrow(/changed/);
+      expect(transfers.offerRestoreUpload('other', dir.path, content.length, '../request').transferId).not.toBe(transferId);
+      expect(await send(transferId, 0, content.subarray(0, 4))).toEqual({ ok: false, reason: 'sizeMismatch' });
+      expect(transfers.confirmedRestoreUpload(deviceId, transferId)).toBeUndefined();
+      expect(offer()).toEqual({ transferId, offset: 4 });
+      expect(await send(transferId, 4, content.subarray(4), 'other')).toEqual({ ok: false, reason: 'unknownTransfer' });
+      expect(await send(transferId, 3, content.subarray(3))).toEqual({ ok: false, reason: 'offsetMismatch' });
+      expect(await upload(transferId, 4, content.subarray(4))).toEqual({ ok: false, reason: 'unknownTransfer' });
+      expect(await send(transferId, 4, content.subarray(4))).toEqual({ ok: true });
+      expect(offer()).toEqual({ transferId, offset: content.length });
+      expect(await send(transferId, content.length, Buffer.alloc(0))).toEqual({ ok: true });
+      expect(transfers.confirmedRestoreUpload('other', transferId)).toBeUndefined();
+      expect(transfers.confirmedUpload(deviceId, transferId, file)).toBeUndefined();
+      const path = transfers.confirmedRestoreUpload(deviceId, transferId)!;
+      expect(dirname(path)).toBe(dir.path);
+      expect(readFileSync(path)).toEqual(content);
+      transfers.revoke(deviceId);
+      expect(existsSync(path)).toBe(false);
+    });
+
+    it('keeps ordinary uploads and speed tests separate from restore streams', async () => {
+      const id = transfers.offerUpload(deviceId, dir.path, file);
+      expect(await send(id, 0, content)).toEqual({ ok: false, reason: 'unknownTransfer' });
+      expect(await upload(id, 0, content)).toEqual({ ok: true });
+      expect(transfers.confirmedRestoreUpload(deviceId, id)).toBeUndefined();
+      expect(await send(transfers.offerSpeedTest(deviceId), 0, content)).toEqual({ ok: false, reason: 'unknownTransfer' });
+    });
+
+    it('resumes after transport failure without acknowledging a partial stream', async () => {
+      const { transferId } = offer();
+      const header = Buffer.from(JSON.stringify({ kind: 'restore', transferId, offset: 0 }) + '\n');
+      const broken = new Error('Connection interrupted');
+      const writes = vi.fn();
+      const stream = {
+        read: vi.fn().mockResolvedValueOnce(header).mockResolvedValueOnce(content.subarray(0, 5)).mockRejectedValue(broken),
+        write: writes, finish: vi.fn(),
+      };
+      await expect(transfers.serve({ acceptBi: async () => stream, close: vi.fn() }, deviceId, () => {})).rejects.toBe(broken);
+      expect(writes).not.toHaveBeenCalled();
+      expect(offer()).toEqual({ transferId, offset: 5 });
+      expect(await send(transferId, 5, content.subarray(5))).toEqual({ ok: true });
+      expect(readFileSync(transfers.confirmedRestoreUpload(deviceId, transferId)!)).toEqual(content);
+    });
+
+    it('rejects excess bytes, removes the prefix and releases the reservation', async () => {
+      transfers = new TransferRegistry(manualClock(), () => content.length);
+      const { transferId } = offer();
+      expect(await send(transferId, 0, content.subarray(0, 4))).toMatchObject({ ok: false });
+      expect(await send(transferId, 4, content.subarray(3))).toEqual({ ok: false, reason: 'sizeMismatch' });
+      expect(transfers.confirmedRestoreUpload(deviceId, transferId)).toBeUndefined();
+      expect(readdirSync(dir.path)).toEqual([]);
+      expect(offer().offset).toBe(0);
+    });
+
+    it('reserves the advertised bytes across offers and expires unfinished restores', async () => {
+      const clock = manualClock();
+      transfers = new TransferRegistry(clock, () => content.length);
+      expect(() => transfers.offerRestoreUpload(deviceId, dir.path, content.length + 1, 'large')).toThrow();
+      expect(readdirSync(dir.path)).toEqual([]);
+      const { transferId } = offer();
+      expect(() => transfers.offerRestoreUpload('other', dir.path, 1, 'second')).toThrow();
+      await send(transferId, 0, content.subarray(0, 4));
+      clock.advance(TRANSFER_TTL_MS);
+      transfers.sweep();
+      expect(readdirSync(dir.path)).toEqual([]);
+      expect(await send(transferId, 4, content.subarray(4))).toEqual({ ok: false, reason: 'unknownTransfer' });
+      expect(offer().transferId).not.toBe(transferId);
+    });
+
+    it('allows archives above the library limit and rejects invalid sizes', () => {
+      transfers = new TransferRegistry(manualClock(), () => Number.MAX_SAFE_INTEGER);
+      for (const size of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+        expect(() => transfers.offerRestoreUpload(deviceId, dir.path, size, 'invalid')).toThrow();
+      }
+      expect(transfers.offerRestoreUpload(deviceId, dir.path, MAX_LIBRARY_FILE_BYTES + 1, 'large').offset).toBe(0);
+    });
+
+    it('compares the full staged digest with the bytes received across streams', async () => {
+      const { transferId } = offer();
+      await send(transferId, 0, content.subarray(0, 4));
+      const [name] = readdirSync(dir.path);
+      writeFileSync(join(dir.path, name), 'xxxx');
+      expect(await send(transferId, 4, content.subarray(4))).toEqual({ ok: false, reason: 'digestMismatch' });
+      expect(transfers.confirmedRestoreUpload(deviceId, transferId)).toBeUndefined();
+      expect(readdirSync(dir.path)).toEqual([]);
+    });
+
+    it('does not follow a replaced archive when resuming or confirming', async () => {
+      const target = join(dir.path, 'target');
+      writeFileSync(target, 'safe');
+      const { transferId } = offer();
+      await send(transferId, 0, content.subarray(0, 4));
+      const path = join(dir.path, readdirSync(dir.path).find(name => name !== 'target')!);
+      unlinkSync(path);
+      symlinkSync(target, path);
+      expect(await send(transferId, 4, content.subarray(4))).toEqual({ ok: false, reason: 'digestMismatch' });
+      expect(readFileSync(target, 'utf8')).toBe('safe');
+      const replacement = offer();
+      expect(await send(replacement.transferId, 0, content)).toEqual({ ok: true });
+      const confirmed = transfers.confirmedRestoreUpload(deviceId, replacement.transferId)!;
+      unlinkSync(confirmed);
+      symlinkSync(target, confirmed);
+      expect(transfers.confirmedRestoreUpload(deviceId, replacement.transferId)).toBeUndefined();
+    });
+
+    it('never writes or removes a file through a substituted restore directory', async () => {
+      const directory = join(dir.path, 'restore');
+      const { transferId } = transfers.offerRestoreUpload(deviceId, directory, content.length, 'request');
+      const target = join(dir.path, transferId);
+      writeFileSync(target, 'untouched');
+      renameSync(directory, join(dir.path, 'old'));
+      symlinkSync(dir.path, directory, 'dir');
+      expect(await send(transferId, 0, content)).toEqual({ ok: false, reason: 'digestMismatch' });
+      expect(readFileSync(target, 'utf8')).toBe('untouched');
+    });
+  });
 
   it('rejects SHA-256 mismatches and never exposes unconfirmed data', async () => {
     const transferId = transfers.offerUpload(deviceId, dir.path, { ...file, sha256: 'a'.repeat(64) });

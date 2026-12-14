@@ -11,7 +11,7 @@ fn reports_the_embedded_protocol_without_starting_the_service() {
 }
 
 #[test]
-fn protocol_two_keeps_limits_out_of_expected_parameters() {
+fn protocol_three_keeps_limits_out_of_expected_parameters() {
     let protocol: serde_json::Value = serde_json::from_str(include_str!("../protocol.json")).unwrap();
     let examples = &protocol["examples"];
     for operation in ["status", "recreate", "delete"] {
@@ -41,7 +41,7 @@ fn validates_all_identifiers_and_refuses_extra_arguments() {
         assert!(serde_json::from_str::<Request>(json).is_err(), "{json}");
     }
     assert!(serde_json::from_str::<Request>(r#"{"op":"pause","envId":"a-123"}"#).is_ok());
-    for op in ["start", "exec", "resume", "stop", "delete"] {
+    for op in ["start", "resume", "stop", "delete"] {
         assert!(serde_json::from_value::<Request>(serde_json::json!({"op":op,"envId":"task-1"})).is_ok());
     }
     assert!(serde_json::from_str::<Request>(r#"{"op":"create","envId":"task-1","imageVersion":"v1","imageKind":"task","workspace":{"kind":"upload","id":"files"},"memoryBytes":4294967296,"upperBytes":67108864}"#).is_ok());
@@ -54,6 +54,29 @@ fn starts_each_kind_of_environment_from_the_root_file_system_of_its_image() {
         let Request::Create { image_kind, .. } = serde_json::from_str::<Request>(&json).unwrap() else { panic!("{json}") };
         assert_eq!(image_kind.rootfs(), rootfs);
     }
+}
+
+#[test]
+fn protocol_three_replaces_the_legacy_exec_request() {
+    let old = r#"{"op":"exec","envId":"a"}"#;
+    let current = r#"{"op":"exec","envId":"a","isolatedAccounts":true}"#;
+    assert!(serde_json::from_str::<Request>(old).unwrap_err().to_string().contains("isolatedAccounts"));
+    assert!(matches!(serde_json::from_str::<Request>(current), Ok(Request::Exec { .. })));
+    let protocol: serde_json::Value = serde_json::from_str(include_str!("../protocol.json")).unwrap();
+    assert_eq!(protocol["version"], 3);
+}
+
+#[test]
+fn exec_requires_isolated_accounts() {
+    for request in [
+        r#"{"op":"exec","envId":"task"}"#,
+        r#"{"op":"exec","envId":"task","isolatedAccounts":false}"#,
+        r#"{"op":"exec","envId":"task","isolatedAccounts":"true"}"#,
+        r#"{"op":"exec","envId":"task","isolatedAccounts":true,"cmd":"sh"}"#,
+    ] {
+        assert!(serde_json::from_str::<Request>(request).is_err(), "{request}");
+    }
+    assert!(serde_json::from_str::<Request>(r#"{"op":"exec","envId":"task","isolatedAccounts":true}"#).is_ok());
 }
 
 #[test]
@@ -482,7 +505,7 @@ fn reports_cgroup_usage_and_limits_from_the_environment_directory() {
 fn reads_one_bounded_json_request_and_preserves_trailing_frames() {
     use std::io::{Cursor, Read};
     use abu_envctl::read_request;
-    let json = br#"{"op":"exec","envId":"task"}"#;
+    let json = br#"{"op":"exec","envId":"task","isolatedAccounts":true}"#;
     let mut bytes = json.to_vec();
     bytes.resize(4096, b' ');
     bytes.extend_from_slice(b"\nframe");

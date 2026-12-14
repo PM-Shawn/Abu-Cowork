@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import { ack, base64, empty, id, jsonObject, jsonValue, sha256, uint } from './methods/common.ts';
 import { goalState, permissionMode, taskEvents } from './methods/tasks.ts';
+import { adminMethods } from './methods/admin.ts';
 import { ProtocolError } from './errors.ts';
 import { localStepFields, localStepResult } from './methods/handoff.ts';
 
@@ -100,6 +101,14 @@ const cdpParams = z.discriminatedUnion('op', [
 const cdpResults = { read: z.strictObject({ data: base64.nullable() }), write: ack };
 
 const questionAnswer = z.strictObject({ header: z.string(), question: z.string(), selected: z.array(z.string()) });
+const browserLease = z.strictObject({ toolUseId: id, transferId: id });
+// Playwright may include partition keys and serialized IndexedDB records.
+const storageState = z.strictObject({
+  cookies: z.array(z.object({ name: z.string(), value: z.string(), domain: id, path: id,
+    expires: z.number(), httpOnly: z.boolean(), secure: z.boolean(), sameSite: z.enum(['Strict', 'Lax', 'None']) }).catchall(jsonValue)),
+  origins: z.array(z.object({ origin: id, localStorage: z.array(z.strictObject({ name: z.string(), value: z.string() })) }).catchall(jsonValue)),
+});
+const snapshot = z.strictObject({ state: storageState });
 
 /** Requests the daemon sends to a worker. */
 export const workerMethods = {
@@ -107,6 +116,11 @@ export const workerMethods = {
   'worker.stopAtStepBoundary': { params: z.strictObject({ runId: id }), result: ack },
   'worker.cancelStopAtStepBoundary': { params: z.strictObject({ runId: id }), result: ack },
   'worker.abort': { params: z.strictObject({ runId: id }), result: ack },
+  'worker.browser.open': { params: browserLease, result: ack },
+  'worker.browser.serve': { params: browserLease, result: ack },
+  'worker.browser.input': { params: browserLease.extend({ input: adminMethods['browser.takeover.input'].params.shape.input }), result: ack },
+  'worker.browser.snapshot': { params: browserLease, result: snapshot.extend({ visitedOrigins: z.array(id) }) },
+  'worker.browser.close': { params: browserLease, result: ack },
   // A partial settings object merged over the worker's current settings. The first one
   // arrives before `worker.start` and carries the whole set the run needs.
   'worker.settings': { params: z.strictObject({ revision: uint, settings: jsonObject }), result: ack },
@@ -114,6 +128,10 @@ export const workerMethods = {
 
 /** Requests a worker sends to the daemon. */
 export const daemonMethods = {
+  'browser.login.load': { params: z.strictObject({ url: id }), result: z.strictObject({ site: id, state: storageState.optional() }) },
+  'browser.login.invalidate': { params: z.strictObject({ site: id }), result: ack },
+  'browser.login.refresh': { params: snapshot.extend({ sites: z.array(id) }), result: ack },
+  'browser.frame': { params: z.strictObject({ transferId: id, data: base64.max(24 * 1024 * 1024) }), result: ack },
   'state.load': { params: empty, result: z.strictObject({ revision: uint, state: jsonObject }).nullable() },
   'state.save': {
     params: z.strictObject({ expectedRevision: uint, state: jsonObject }),

@@ -219,11 +219,11 @@ it('installs the signed program and both images without changing the installed s
       `abu-${kind}-1.3.0-linux-x64${kind === 'server' ? '' : '-rootfs'}.tar.zst`,
       { version: '1.3.0', size: contents.length, sha256: createHash('sha256').update(contents).digest('hex') },
     ]));
-    const manifest = Buffer.from(JSON.stringify({ version: '1.3.0', imageVersion: 'v1-d3-d0', issuedAt: '2026-12-01T00:00:00.000Z', envctlProtocol: 1, files }));
+    const manifest = Buffer.from(JSON.stringify({ version: '1.3.0', imageVersion: 'v1-d3-d0', issuedAt: '2026-12-01T00:00:00.000Z', envctlProtocol: 3, files }));
     const { publicKey, privateKey } = generateKeyPairSync('ed25519');
     const signature = sign(null, manifest, privateKey);
     const installRelease = () => installVerifiedRelease({
-      install, images, base: new URL('https://release.example/'), publicKey, version: '1.3.0', architecture: 'x64',
+      install, images, base: new URL('https://release.example/'), publicKey, version: '1.3.0', architecture: 'x64', installedEnvctlProtocol: 3,
       get: async url => new Response(url.pathname.endsWith('.sig') ? signature : url.pathname.endsWith('.json') ? manifest : contents),
     });
     await installRelease();

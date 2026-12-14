@@ -52845,7 +52845,17 @@ var zhCN = {
     moveToDevice: "移回这台电脑",
     waitingToMoveToCloud: "做完这一步后交给云端",
     waitingToMoveToDevice: "做完这一步后移回这台电脑",
-    allowRemoteControl: "允许远程控制这台电脑"
+    allowRemoteControl: "允许远程控制这台电脑",
+    takeoverAction: "在云端浏览器里接管",
+    takeoverDone: "完成了",
+    takeoverScreenAlt: "云端浏览器画面",
+    takeoverInputLabel: "向云端浏览器输入文字",
+    takeoverFailed: "无法继续在云端浏览器里接管。",
+    browserLogins: "云端浏览器保存的登录",
+    browserLoginSite: "网站",
+    browserLoginSavedAt: "保存时间",
+    browserLoginClear: "清除",
+    browserLoginClearConfirmTitle: "清除云端浏览器保存的登录？"
   },
   cloudRun: {
     commandInterrupted: "服务器重启，这条命令被中断。",
@@ -57659,7 +57669,17 @@ The task was blocked by permissions at the "{mode}" tier: {list}. Raise the task
     moveToDevice: "Move back to this computer",
     waitingToMoveToCloud: "Moving to the cloud after this step",
     waitingToMoveToDevice: "Moving back to this computer after this step",
-    allowRemoteControl: "Allow remote control of this computer"
+    allowRemoteControl: "Allow remote control of this computer",
+    takeoverAction: "Take over in the cloud browser",
+    takeoverDone: "Done",
+    takeoverScreenAlt: "Cloud browser screen",
+    takeoverInputLabel: "Type into the cloud browser",
+    takeoverFailed: "Unable to continue taking over in the cloud browser.",
+    browserLogins: "Saved sign-ins in the cloud browser",
+    browserLoginSite: "Website",
+    browserLoginSavedAt: "Saved",
+    browserLoginClear: "Clear",
+    browserLoginClearConfirmTitle: "Clear the sign-in saved in the cloud browser?"
   },
   cloudRun: {
     commandInterrupted: "The server restarted and this command was interrupted.",

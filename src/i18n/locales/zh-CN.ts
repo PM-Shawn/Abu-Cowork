@@ -4007,6 +4007,16 @@ const zhCN: TranslationDict = {
     waitingToMoveToCloud: '做完这一步后交给云端',
     waitingToMoveToDevice: '做完这一步后移回这台电脑',
     allowRemoteControl: '允许远程控制这台电脑',
+    takeoverAction: '在云端浏览器里接管',
+    takeoverDone: '完成了',
+    takeoverScreenAlt: '云端浏览器画面',
+    takeoverInputLabel: '向云端浏览器输入文字',
+    takeoverFailed: '无法继续在云端浏览器里接管。',
+    browserLogins: '云端浏览器保存的登录',
+    browserLoginSite: '网站',
+    browserLoginSavedAt: '保存时间',
+    browserLoginClear: '清除',
+    browserLoginClearConfirmTitle: '清除云端浏览器保存的登录？',
   },
 
   cloudRun: {

@@ -3,6 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { DesignSystemProvider } from '@/components/ds/provider';
+import { closeCloudTakeover, getCloudTakeoverState } from '@/core/cloud/takeover';
 import { setLanguage } from '@/i18n';
 import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore, type CloudSendState } from '@/stores/cloudTaskStore';
@@ -104,6 +105,21 @@ describe('CloudTaskStatus', () => {
 
     act(() => useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', state: 'failed' }));
     expect(screen.getByTestId('cloud-task-status')).toHaveTextContent('出错了');
+  });
+
+  it('offers 在云端浏览器里接管 beside a wait for a sign-in, a verification or a payment, and opens it for the cloud conversation', () => {
+    useCloudTaskStore.getState().link(LOCAL_ID, 'cloud-1');
+    useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', state: 'waiting', waitingFor: 'approval' });
+    renderStatus();
+    expect(screen.queryByRole('button', { name: '在云端浏览器里接管' })).toBeNull();
+
+    for (const waitingFor of ['login', 'verification', 'payment'] as const) {
+      act(() => useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', state: 'waiting', waitingFor }));
+      expect(screen.getByRole('button', { name: '在云端浏览器里接管' })).toBeInTheDocument();
+    }
+    fireEvent.click(screen.getByRole('button', { name: '在云端浏览器里接管' }));
+    expect(getCloudTakeoverState()).toEqual({ open: true, conversationId: 'cloud-1' });
+    act(() => closeCloudTakeover());
   });
 
   it('shows why the upload stopped, offers 重新上传, and 改用这台电脑 runs the message on this computer instead', async () => {

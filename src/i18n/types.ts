@@ -4846,6 +4846,16 @@ export interface TranslationDict {
     waitingToMoveToCloud: string;
     waitingToMoveToDevice: string;
     allowRemoteControl: string;
+    takeoverAction: string;
+    takeoverDone: string;
+    takeoverScreenAlt: string;
+    takeoverInputLabel: string;
+    takeoverFailed: string;
+    browserLogins: string;
+    browserLoginSite: string;
+    browserLoginSavedAt: string;
+    browserLoginClear: string;
+    browserLoginClearConfirmTitle: string;
   };
 
   // Written by the server: tool results it records for a run and the texts

@@ -4005,6 +4005,16 @@ const enUS: TranslationDict = {
     waitingToMoveToCloud: 'Moving to the cloud after this step',
     waitingToMoveToDevice: 'Moving back to this computer after this step',
     allowRemoteControl: 'Allow remote control of this computer',
+    takeoverAction: 'Take over in the cloud browser',
+    takeoverDone: 'Done',
+    takeoverScreenAlt: 'Cloud browser screen',
+    takeoverInputLabel: 'Type into the cloud browser',
+    takeoverFailed: 'Unable to continue taking over in the cloud browser.',
+    browserLogins: 'Saved sign-ins in the cloud browser',
+    browserLoginSite: 'Website',
+    browserLoginSavedAt: 'Saved',
+    browserLoginClear: 'Clear',
+    browserLoginClearConfirmTitle: 'Clear the sign-in saved in the cloud browser?',
   },
 
   cloudRun: {

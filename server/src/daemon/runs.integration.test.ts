@@ -117,6 +117,11 @@ function workspaceOf(fixture: RunFixture, conversationId: string): string {
   return path.join(fixture.root, 'env', conversationId, 'workspace');
 }
 
+function endPublished(fixture: RunFixture, id: string, ...states: string[]): boolean {
+  const run = runOf(fixture, id);
+  return !!run && states.includes(run.state) && runStates(fixture.published, id).at(-1)?.runId === run.id;
+}
+
 async function expectEnvironmentRemoved(fixture: RunFixture, id: string) {
   await until(fixture, () => runStates(fixture.published, id).at(-1)?.runId === runOf(fixture, id).id);
   await waitForEnvironmentCleanup(fixture.service, id);
@@ -128,6 +133,74 @@ const RM = { id: 'call-rm', name: 'run_command', input: { command: 'rm -f note.t
 const WRITE = (content: string, file = 'note.txt') => ({ id: `call-write-${content}`, name: 'write_file', input: { path: file, content } });
 
 describe('RunService', () => {
+  it('keeps the preloaded skill and command files together until the next run', async () => {
+    const read = (id: string) => ({ calls: [
+      { id: id + '-file', name: 'read_file', input: { path: '/opt/abu-skills/report/data.txt' } },
+      // LocalEnvDriver mounts skills beside the command's working directory.
+      { id, name: 'run_command', input: { command: 'cat ../skills/report/data.txt' } },
+    ] });
+    const fixture = await open({ answer: script({ TASK_A: [
+      { calls: [RM] }, read('first'), 'Done.', read('second'), 'Done.',
+    ] }) });
+    const source = path.join(fixture.store.dataDir, 'home/.abu/skills/report');
+    const main = path.join(source, '../main');
+    await fs.mkdir(main, { recursive: true });
+    await fs.writeFile(path.join(main, 'SKILL.md'), '---\nname: main\ncontext: fork\nskills: [report]\n---\nWrite a report.');
+    const sync = async (version: string) => {
+      await fs.writeFile(path.join(source, 'SKILL.md'), '---\nname: report\n---\nREPORT_BODY_' + version);
+      await fs.writeFile(path.join(source, 'data.txt'), 'REPORT_DATA_' + version);
+    };
+    const system = () => fixture.model.calls.at(-1)!.messages.filter(message => message.role === 'system')
+      .map(message => message.content).join('\n');
+    // A skill disabled for automatic discovery can still be invoked explicitly.
+    const builtin = path.join(fixture.root, 'resources/builtin-skills/theme-factory');
+    await fs.mkdir(builtin);
+    await fs.writeFile(path.join(builtin, 'SKILL.md'), '---\nname: theme-factory\n---\nThemes');
+    await fs.mkdir(source, { recursive: true });
+    await sync('A');
+    fixture.createConversation('a');
+    const start = () => fixture.service.enqueue({ conversationId: 'a', source: 'user', message: '/main TASK_A', hidden: false });
+    start();
+    await until(fixture, stateIs(fixture, 'a', 'waiting'));
+    expect(system()).toContain('REPORT_BODY_A');
+    const mounted = path.join(fixture.root, 'env/a/skills/report/data.txt');
+    await sync('B');
+    expect(await fs.readFile(mounted, 'utf8')).toBe('REPORT_DATA_A');
+    expect(await fs.readFile(path.join(fixture.root, 'env/a/skills/theme-factory/SKILL.md'), 'utf8')).toContain('Themes');
+    const [item] = pendingItems(fixture.store, runOf(fixture, 'a').id);
+    fixture.service.decideApproval({ approvalId: item.id, revision: 0, allow: false, deviceId: 'laptop' });
+    await until(fixture, stateIs(fixture, 'a', 'finished', 'failed'));
+    expect(system()).toContain('REPORT_BODY_A');
+    expect(system()).not.toContain('REPORT_BODY_B');
+    expect(toolResults(fixture.model.calls.at(-1)!)).toMatchObject({
+      read_file: expect.stringContaining('REPORT_DATA_A'), run_command: expect.stringContaining('REPORT_DATA_A'),
+    });
+    await expectEnvironmentRemoved(fixture, 'a');
+    start();
+    await until(fixture, stateIs(fixture, 'a', 'finished', 'failed'));
+    expect(system()).toContain('REPORT_BODY_B');
+    expect(system()).not.toContain('REPORT_BODY_A');
+    expect(toolResults(fixture.model.calls.at(-1)!)).toMatchObject({
+      read_file: expect.stringContaining('REPORT_DATA_B'), run_command: expect.stringContaining('REPORT_DATA_B'),
+    });
+  }, 60_000);
+
+  it('starts no worker on a partial skill copy and can run again after the source is repaired', async () => {
+    const fixture = await open({ answer: () => 'Done.' });
+    const source = path.join(fixture.store.dataDir, 'home/.abu/skills/report');
+    await fs.mkdir(source, { recursive: true });
+    await fs.writeFile(path.join(source, 'SKILL.md'), '---\nname: report\n---\nReport');
+    await fs.symlink(fixture.store.dataDir, path.join(source, 'link'));
+    fixture.createConversation('a');
+    fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'First', hidden: false });
+    await until(fixture, stateIs(fixture, 'a', 'failed'));
+    expect(fixture.model.calls).toHaveLength(0);
+    await fs.unlink(path.join(source, 'link'));
+    fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'Second', hidden: false });
+    await until(fixture, stateIs(fixture, 'a', 'finished'));
+    expect(fixture.model.calls).toHaveLength(1);
+  }, 60_000);
+
   it('ends a run with unreadable task files at its step boundary and allows queued work to proceed', async () => {
     const held = heldAnswer();
     const fixture = await open({ answer: script({ TASK_A: [() => held.promise], TASK_B: ['Finished.'] }) });
@@ -138,7 +211,7 @@ describe('RunService', () => {
     fixture.service.enqueue({ conversationId: 'b', source: 'user', message: 'TASK_B', hidden: false });
     await fixture.service.failForDisk(id, 'workspaceUnreadable', false);
     held.release({ calls: [WRITE('CURRENT_STEP')] });
-    await until(fixture, stateIs(fixture, 'b', 'finished'));
+    await until(fixture, () => endPublished(fixture, 'a', 'failed') && stateIs(fixture, 'b', 'finished')());
     expect(await fs.readFile(path.join(workspaceOf(fixture, 'a'), 'note.txt'), 'utf8')).toBe('CURRENT_STEP');
     expect(runOf(fixture, 'a')).toMatchObject({ state: 'failed', error: 'workspaceUnreadable' });
     expect(runStates(fixture.published, 'a').at(-1)).toMatchObject({ state: 'failed', reason: 'workspaceUnreadable' });
@@ -157,7 +230,7 @@ describe('RunService', () => {
     while (!existsSync(partial) || readFileSync(partial, 'utf8') !== 'partial\n') await new Promise(resolve => setImmediate(resolve));
     fixture.service.enqueue({ conversationId: 'b', source: 'user', message: 'TASK_B', hidden: false });
     await fixture.service.failForDisk(id, reason, false);
-    await until(fixture, stateIs(fixture, 'b', 'finished'));
+    await until(fixture, () => endPublished(fixture, 'a', 'failed') && stateIs(fixture, 'b', 'finished')());
     expect(runOf(fixture, 'a')).toMatchObject({ state: 'failed', error: reason });
     expect(runStates(fixture.published, 'a').at(-1)).toMatchObject({ state: 'failed', reason });
     expect(await fs.readFile(partial, 'utf8')).toBe('partial\n');
@@ -496,7 +569,7 @@ describe('RunService', () => {
       await session.client.call('handoff.toDevice.request', { ...args(), deviceId: session.device.deviceId, locationRevision: 1 });
       await session.client.call('handoff.cancel', args());
       first.release({ calls: [{ id: 'list', name: 'list_directory', input: { path: '/workspace' } }] });
-      await until(fixture, stateIs(fixture, conversationId, 'finished', 'stoppedForHandoff', 'failed'));
+      await until(fixture, () => endPublished(fixture, conversationId, 'finished', 'stoppedForHandoff', 'failed'));
       expect(runsOf(fixture.store, conversationId)).toMatchObject([{ state: 'finished', source: 'handoff' }]);
       expect(fixture.published.some(event => event.type === 'handoff.pendingChanged')).toBe(false);
     } finally {
@@ -616,7 +689,7 @@ describe('RunService', () => {
       expect(fixture.store.db.prepare('SELECT ended_at FROM schedule_runs WHERE run_id=?').get(runId)).toEqual({ ended_at: fixture.store.now() });
     } finally { off(); automations.stop(); blocker.release('Released'); await desk.close(); }
   }, 60_000);
-  it('answers the question of a run held for a move back after restoring a backup taken while the move was ready', async () => {
+  it('accepts the restored question but fails the continuation without its original skills', async () => {
     const question = { questions: [{ header: 'Scope', question: 'Which folder?', multiSelect: false, options: [{ label: 'reports' }, { label: 'drafts' }] }] };
     const fixture = await open({ answer: script({ 'Review the notes': [{ calls: [{ id: 'call-ask', name: 'ask_user_question', input: question }] }, 'Reviewed.'] }) });
     const serve = () => {
@@ -659,11 +732,12 @@ describe('RunService', () => {
       const [item] = pendingItems(fixture.store, runOf(fixture, 'notes').id);
       expect(item).toMatchObject({ kind: 'question', summary: 'Which folder?', revision: 0 });
       fixture.service.answerQuestion({ questionId: item.id, revision: item.revision, answer: 'reports', deviceId: desk.device.deviceId });
-      await until(fixture, stateIs(fixture, 'notes', 'finished'));
-      expect(toolResults(fixture.model.calls[1]).ask_user_question).toContain('reports');
+      await until(fixture, stateIs(fixture, 'notes', 'finished', 'failed'));
+      expect(runOf(fixture, 'notes')).toMatchObject({ state: 'failed', error: expect.stringMatching(/skills/i) });
+      expect(fixture.model.calls).toHaveLength(1);
     } finally { off(); await desk.close(); }
   }, 60_000);
-  it('continues a run held at a running step boundary after restoring a backup taken while its move back was ready', async () => {
+  it('fails a restored step boundary without its original skills after cancelling the move back', async () => {
     const first = heldAnswer();
     const fixture = await open({ answer: script({ 'Write the note': [() => first.promise, 'Written.'] }) });
     const serve = () => {
@@ -697,10 +771,9 @@ describe('RunService', () => {
       desk = await serve();
       expect(await desk.client.call('handoff.toDevice.complete', { conversationId: 'writing', requestId, clientRequestId: newRequestId() }))
         .toEqual({ state: 'cancelled' });
-      // The run continues from the step boundary where the move back stopped it.
-      await until(fixture, stateIs(fixture, 'writing', 'finished'));
-      expect(fixture.model.calls).toHaveLength(2);
-      expect(toolResults(fixture.model.calls[1]).write_file).toBeDefined();
+      await until(fixture, stateIs(fixture, 'writing', 'finished', 'failed'));
+      expect(runOf(fixture, 'writing')).toMatchObject({ state: 'failed', error: expect.stringMatching(/skills/i) });
+      expect(fixture.model.calls).toHaveLength(1);
       expect(existsSync(path.join(fixture.store.dataDir, 'conversations', 'writing', `handoff-${requestId}.boundary`))).toBe(false);
     } finally { off(); first.release('Finished'); await desk.close(); }
   }, 60_000);
@@ -734,7 +807,7 @@ describe('RunService', () => {
       await until(fixture, () => workers.mock.calls.length === 2 || stateIs(fixture, id, 'finished', 'stoppedForHandoff', 'failed')());
       expect(cancelAtExit).toBeUndefined();
       // The run went back to the queue and continues from its boundary in a second worker.
-      await until(fixture, stateIs(fixture, id, 'finished', 'stoppedForHandoff', 'failed'));
+      await until(fixture, () => endPublished(fixture, id, 'finished', 'stoppedForHandoff', 'failed'));
       expect(runsOf(fixture.store, id)).toMatchObject([{ state: 'finished', error: null }]);
       expect(fixture.model.calls).toHaveLength(2);
       expect(toolResults(fixture.model.calls[1]).write_file).toBeDefined();
@@ -847,7 +920,7 @@ describe('RunService', () => {
 
       // A waits for approval: it holds no slot, so B starts and C moves up.
       first.release({ calls: [RM] });
-      await until(fixture, stateIs(fixture, 'c', 'finished'));
+      await until(fixture, () => endPublished(fixture, 'b', 'finished') && endPublished(fixture, 'c', 'finished'));
       expect(runOf(fixture, 'a').state).toBe('waiting');
       expect(runStates(fixture.published, 'b').map((payload) => payload.state)).toEqual(['queued', 'running', 'finished']);
       expect(runStates(fixture.published, 'c')).toEqual([
@@ -952,7 +1025,7 @@ describe('RunService', () => {
       await until(fixture, () => fixture.model.calls.length === 2);
       fixture.service.stopConversation('a');
       held.release('Too late.');
-      await until(fixture, stateIs(fixture, 'a', 'stopped'));
+      await until(fixture, () => endPublished(fixture, 'a', 'stopped'));
       expect(existsSync(fixture.runState('a'))).toBe(false);
       expect(await fs.readFile(path.join(workspaceOf(fixture, 'a'), 'note.txt'), 'utf8')).toBe('STEP_ONE');
     }, 60_000);
@@ -1136,7 +1209,7 @@ describe('RunService', () => {
       expect(runOf(fixture, 'a').state).toBe('waiting');
       const [item] = pendingItems(fixture.store, runOf(fixture, 'a').id);
       fixture.service.decideApproval({ approvalId: item.id, revision: 0, allow: true, deviceId: 'laptop' });
-      await until(fixture, stateIs(fixture, 'a', 'finished'));
+      await until(fixture, () => endPublished(fixture, 'a', 'finished'));
       expect(notifications(fixture, 'a').map((row) => row.kind)).toEqual(['action', 'action', 'done']);
     }, 60_000);
   });
@@ -1206,7 +1279,7 @@ describe('RunService', () => {
       await until(fixture, () => fixture.model.calls.length === 1);
       synced = false;
       first.release('Finished');
-      await until(fixture, stateIs(fixture, 'weekly', 'finished'));
+      await until(fixture, () => endPublished(fixture, 'weekly', 'finished'));
       expect(fixture.published.filter(event => event.type === 'notification').map(event => event.payload))
         .toEqual([expect.objectContaining({ kind: 'scheduleDone', text: 'Task finished: Weekly report' })]);
       await fixture.restart();
@@ -1226,7 +1299,7 @@ describe('RunService', () => {
       await fs.rm(fixture.runState('b'));
       held.release('Done.');
       await fixture.restart();
-      await until(fixture, () => stateIs(fixture, 'a', 'finished')() && stateIs(fixture, 'b', 'failed')());
+      await until(fixture, () => stateIs(fixture, 'a', 'finished')() && endPublished(fixture, 'b', 'failed'));
       expect(runOf(fixture, 'b').error).toContain('no state file');
       expect(runStates(fixture.published, 'b').at(-1)).toEqual({ conversationId: 'b', runId: runOf(fixture, 'b').id, state: 'failed' });
     }, 60_000);
@@ -1276,7 +1349,8 @@ describe('RunService', () => {
       const unhandled = await endedDuring(async () => {
         fixture.service.enqueue({ conversationId: 'weekly', source: 'schedule', message: 'Send the weekly report', hidden: false,
           runPermissionCeiling: fixture.service.scheduledPermissionCeiling() });
-        await until(fixture, stateIs(fixture, 'weekly', 'failed'));
+        // The terminal event is published once the run's end work finishes, after the row commits.
+        await until(fixture, () => runStates(fixture.published, 'weekly').some(state => state.state === 'failed'));
       });
       expect(unhandled).toEqual([]);
       expect(fixture.store.db.prepare('SELECT state,error,started_at,end_texts FROM runs WHERE id = ?').get(runOf(fixture, 'weekly').id))
@@ -1296,7 +1370,7 @@ describe('RunService', () => {
       await fs.writeFile(path.join(runs, 'left.json'), JSON.stringify({ message: 'Send the weekly report', hidden: false }));
       const unhandled = await endedDuring(async () => {
         await fixture.restart();
-        await until(fixture, stateIs(fixture, 'weekly', 'failed'));
+        await until(fixture, () => endPublished(fixture, 'weekly', 'failed'));
       });
       expect(unhandled).toEqual([]);
       expect(fixture.store.db.prepare("SELECT state,error FROM runs WHERE id='left'").get()).toEqual({ state: 'failed', error: 'settingsNotSynced' });
@@ -1464,7 +1538,7 @@ describe('RunService', () => {
       resumed.release({ calls: [WRITE('ROUND_TWO', 'round-two.txt')] });
       await until(fixture, () => {
         const row = fixture.store.db.prepare("SELECT armed FROM goal_state WHERE conversation_id = 'g'").get() as { armed: number };
-        return row.armed === 0;
+        return row.armed === 0 && endPublished(fixture, 'g', 'finished');
       });
       const goal = JSON.parse(await fs.readFile(goalFile, 'utf8'));
       expect(goal).toMatchObject({ roundsStarted: 3, elapsedMs: 8 * MINUTE, phase: 'blocked' });
@@ -1490,7 +1564,7 @@ describe('RunService', () => {
       fixture.createConversation('g', 'Goal');
       createConversationGoal('g', { objective: 'GOAL_OBJECTIVE', maxRounds: 20, by: 'person' });
       kickGoalDriver('g');
-      const failed = (count: number) => () => runsOf(fixture.store, 'g').filter((run) => run.state === 'failed').length === count;
+      const failed = (count: number) => () => runStates(fixture.published, 'g').filter(run => run.state === 'failed').length === count;
       await until(fixture, failed(1));
       await Promise.all(fixture.service['work']);
       expect(fixture.store.db.prepare("SELECT retries_used FROM goal_state WHERE conversation_id='g'").get()).toEqual({ retries_used: 1 });
@@ -1531,7 +1605,7 @@ describe('RunService', () => {
         fixture.createConversation('g', 'Goal');
         const set = await desk.client.call('goals.set', { conversationId: 'g', objective: 'SET_OBJECTIVE', maxRounds: 2, clientRequestId: newRequestId() });
         expect(set).toMatchObject({ ok: true, objectiveSent: true, goal: { state: { objective: 'SET_OBJECTIVE', phase: 'active' }, activation: { armed: true } } });
-        await until(fixture, () => goalOf(fixture, 'g')?.phase === 'blocked' && !fixture.service.activeRun('g'));
+        await until(fixture, () => goalOf(fixture, 'g')?.phase === 'blocked' && endPublished(fixture, 'g', 'finished'));
         expect(runsOf(fixture.store, 'g').map((run) => [run.source, run.state])).toEqual([['user', 'finished'], ['goal', 'finished'], ['goal', 'finished']]);
         expect(fixture.model.calls[0].messages.filter((message) => message.role === 'user').map((message) => message.content))
           .toContainEqual('SET_OBJECTIVE');
@@ -1562,7 +1636,7 @@ describe('RunService', () => {
 
         expect(await call('goals.pause', { goalId })).toMatchObject({ ok: true, goal: { state: { phase: 'paused' }, activation: { armed: false } } });
         first.release('Not used.');
-        await until(fixture, stateIs(fixture, 'g', 'stopped'));
+        await until(fixture, () => endPublished(fixture, 'g', 'stopped'));
         await vi.advanceTimersByTimeAsync(60 * MINUTE);
         expect(runsOf(fixture.store, 'g').map((run) => [run.source, run.state])).toEqual([['user', 'finished'], ['goal', 'stopped']]);
         expect(fixture.model.calls).toHaveLength(2);
@@ -1573,7 +1647,7 @@ describe('RunService', () => {
 
         expect(await call('goals.clear', { goalId })).toEqual({ ok: true, goal: null });
         second.release('Round done.');
-        await until(fixture, stateIs(fixture, 'g', 'finished'));
+        await until(fixture, () => endPublished(fixture, 'g', 'finished'));
         await vi.advanceTimersByTimeAsync(60 * MINUTE);
         expect(runsOf(fixture.store, 'g').map((run) => [run.source, run.state])).toEqual([['user', 'finished'], ['goal', 'stopped'], ['goal', 'finished']]);
         expect(goalOf(fixture, 'g')).toBeUndefined();
@@ -1601,7 +1675,7 @@ describe('RunService', () => {
       try {
         fixture.createConversation('g', 'Goal');
         await desk.client.call('goals.set', { conversationId: 'g', objective: 'COMPLETE_OBJECTIVE', maxRounds: 5, clientRequestId: newRequestId() });
-        await until(fixture, () => runsOf(fixture.store, 'g').length >= 2 && !fixture.service.activeRun('g'));
+        await until(fixture, () => runsOf(fixture.store, 'g').length >= 2 && endPublished(fixture, 'g', 'finished'));
         await vi.advanceTimersByTimeAsync(60 * MINUTE);
 
         const t = getI18n().toolResult.goal;
@@ -1662,7 +1736,7 @@ describe('RunService', () => {
       try {
         fixture.createConversation('g', 'Goal');
         await desk.client.call('goals.set', { conversationId: 'g', objective: 'BLOCK_OBJECTIVE', maxRounds: 10, clientRequestId: newRequestId() });
-        await until(fixture, () => runsOf(fixture.store, 'g').length >= 4 && !fixture.service.activeRun('g'));
+        await until(fixture, () => runsOf(fixture.store, 'g').length >= 4 && endPublished(fixture, 'g', 'finished'));
         await vi.advanceTimersByTimeAsync(60 * MINUTE);
 
         const t = getI18n().toolResult.goal;
@@ -1779,6 +1853,8 @@ describe('RunService', () => {
       return {
         create: async (envId) => wrap(change.create ? await change.create(envId, await local.create(envId)) : await local.create(envId)),
         open: async (envId) => wrap(await local.open(envId)),
+        status: local.status.bind(local),
+        verifySkills: local.verifySkills.bind(local),
         destroy: envId => local.destroy(envId),
       };
     }
@@ -1821,7 +1897,11 @@ describe('RunService', () => {
         answer: script({ TASK_A: ['A done.'] }),
         driver: {
           imageVersion: 'test-image',
-          envDriver: { create: (envId, opts) => created.create(envId, opts), open: envId => created.open(envId), destroy: envId => created.destroy(envId) },
+          envDriver: {
+            create: (envId, opts) => created.create(envId, opts), open: envId => created.open(envId), destroy: envId => created.destroy(envId),
+            status: (id, expected) => created.status(id, expected),
+            verifySkills: (id, runId) => created.verifySkills(id, runId),
+          },
         },
       });
       // The worker is spawned right after the environment exists; the stop comes before it answers.
@@ -1849,6 +1929,8 @@ describe('RunService', () => {
         answer: script({ TASK_B: ['B done.'] }),
         driver: { imageVersion: 'test-image', envDriver: {
           create: (envId, opts) => opened.driver!.create(envId, opts), open: envId => opened.driver!.open(envId), destroy: envId => opened.driver!.destroy(envId),
+          status: (id, expected) => opened.driver!.status(id, expected),
+          verifySkills: (id, runId) => opened.driver!.verifySkills(id, runId),
         } },
       });
       opened.driver = localDriver(fixture, {
@@ -1862,7 +1944,7 @@ describe('RunService', () => {
       const unhandled = await unhandledDuring(async () => {
         fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
         fixture.service.enqueue({ conversationId: 'b', source: 'user', message: 'TASK_B', hidden: false });
-        await until(fixture, stateIs(fixture, 'b', 'finished'));
+        await until(fixture, () => endPublished(fixture, 'a', 'failed') && stateIs(fixture, 'b', 'finished')());
       });
       expect(unhandled).toEqual([]);
       expect(fixture.store.db.prepare('SELECT state, error FROM runs WHERE id = ?').get(runOf(fixture, 'a').id))
@@ -1977,6 +2059,8 @@ describe('RunService', () => {
         answer: script({ TASK_A: ['A done.'] }),
         driver: { imageVersion: 'test-image', envDriver: {
           create: (envId, opts) => pausing.driver!.create(envId, opts), open: envId => pausing.driver!.open(envId), destroy: envId => pausing.driver!.destroy(envId),
+          status: (id, expected) => pausing.driver!.status(id, expected),
+          verifySkills: (id, runId) => pausing.driver!.verifySkills(id, runId),
         } },
       });
       pausing.driver = localDriver(fixture, {
@@ -2000,7 +2084,7 @@ describe('RunService', () => {
       expect(runStates(fixture.published, 'a').map((payload) => payload.state)).toEqual(['queued', 'running']);
 
       await fixture.restart();
-      await until(fixture, stateIs(fixture, 'a', 'finished'));
+      await until(fixture, () => endPublished(fixture, 'a', 'finished'));
       expect(notifications(fixture, 'a').map((row) => row.kind)).toEqual(['done']);
     }, 60_000);
   });

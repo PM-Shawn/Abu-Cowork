@@ -217,7 +217,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
     if (options.runs) {
       const service = startedRunService(() => runs);
       resumeHandoffs = registerHandoffMethods(started.router, store, service, started.events, async (id) => (await results.changes(id)).changes);
-      registerRunMethods(started.router, service);
+      registerRunMethods(started.router, () => runs);
       registerTaskMethods(started.router, createTasks(store, service, started.registry));
     }
     if (automation) registerAutomations(started, automation);
@@ -335,11 +335,14 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
   updateTimer.unref();
 
   async function freezeWriters(context?: MethodContext) {
+    runs?.beginShutdown();
+    const drained = link.registry.quiesce(context);
     clearInterval(librarySweep);
     clearInterval(sweep);
     clearInterval(updateTimer);
     automation?.stop();
-    await link.registry.quiesce(context);
+    await drained;
+    if (restoring) await updates.stop();
     await stopStorage?.();
     await cleaning;
     await renewal;
@@ -351,7 +354,9 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
   const lifecycle = (afterReply: (work: () => void) => void, context?: MethodContext) => ({
     async stopRuns() {
       if (!options.restart) throw new AdminError('当前服务器启动方式不支持恢复后重启');
-      if (!runs && store.db.prepare("SELECT 1 FROM runs WHERE env_state!='none' LIMIT 1").get()) {
+      if (!runs && store.db.prepare(`SELECT 1 FROM task_environments
+        UNION ALL SELECT 1 FROM runs WHERE env_state!='none'
+        UNION ALL SELECT 1 FROM settings WHERE key GLOB 'run:remove-environment:*' LIMIT 1`).get()) {
         throw new AdminError('恢复备份需要启动任务环境服务');
       }
       if (changingRelay || restoring || freezingUpdate || ['waitingForTasks', 'downloading', 'installing'].includes(updates.status().state)) {
@@ -360,7 +365,6 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
       restoring = true;
       let ready = false;
       try {
-        await updates.stop();
         await freezeWriters(context);
         await runs?.disposeRestoreEnvironments();
         ready = true;
@@ -452,7 +456,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
     }
   };
   const handler: AdminHandler = async (method, params, afterReply) => {
-    if (freezingUpdate || restoring || trialPending) throw new AdminError('服务器正在处理其他管理操作');
+    if (freezingUpdate || restoring || link.registry.quiescing) throw new AdminError('服务器正在处理其他管理操作');
     if (method === 'backup.restore' || method === 'backup.undoRestore') return manage(method, params, afterReply);
     if (method === 'config.setRelay') {
       if (changingRelay || restoring) throw new AdminError('服务器正在处理其他管理操作');
@@ -470,21 +474,24 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
   const daemon: Daemon = {
     services,
     async stop() {
+      runs?.beginShutdown();
+      const drained = link.registry.quiesce();
       clearInterval(librarySweep);
       clearInterval(sweep);
       clearInterval(updateTimer);
+      automation?.stop();
+      await drained;
       await stopStorage?.();
       await updates.stop();
-      automation?.stop();
       if (localWebhook?.listening) await new Promise<void>((resolve, reject) => localWebhook.close(err => err ? reject(err) : resolve()));
       await cleaning;
       await renewal;
       await admin.close();
-      await runs?.halt();
       await entry.close();
       await pairing.close();
       await link.stop();
       uploads?.stop();
+      await runs?.halt();
       store.close();
       holdWorkingFolder(startedIn);
     },

@@ -15,7 +15,7 @@ const nodeVersion = '24.14.0';
 const runscVersion = '20261207.1';
 const envctlProtocolFile = join(server, 'envctl/protocol.json');
 const envctlProtocol = JSON.parse(await readFile(envctlProtocolFile, 'utf8')).version;
-if (!Number.isSafeInteger(envctlProtocol) || envctlProtocol < 1) throw new Error('Invalid envctl protocol version');
+if (!Number.isSafeInteger(envctlProtocol) || envctlProtocol < 2) throw new Error('Environment inspection and recreation require envctl protocol 2');
 const main = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 const opts = parseArgs({ args: main ? process.argv.slice(2) : [], options: {
   arch: { type: 'string' },
@@ -356,7 +356,7 @@ export async function bundlePrograms(program, release) {
   await cp(join(root, 'builtin-skills'), join(program, 'resources/builtin-skills'), { recursive: true });
   await copyFile(join(server, 'envctl/abu-envctl.service'), join(program, 'supervisor/abu-envctl.service'));
   // The install command copies supervisor/ to installed-tools; the update helper reads the protocol there.
-  await copyFile(envctlProtocolFile, join(program, 'supervisor/envctl-protocol.json'));
+  await writeFile(join(program, 'supervisor/envctl-protocol.json'), JSON.stringify({ version: envctlProtocol }) + '\n');
   await writeFile(join(program, 'bin/abu'), [
     '#!/bin/sh',
     'set -eu',

@@ -305,7 +305,7 @@ describe('notices and goal retries while no desktop has synced its settings', ()
 
     await laptop.preferences(preferences());
     fixture.service.settingsSynced();
-    await until(fixture, stateIs(fixture, 'g', 'finished'));
+    await until(fixture, () => runStates(fixture.published, 'g').at(-1)?.state === 'finished');
     await vi.advanceTimersByTimeAsync(MINUTE);
     expect(runStatesOf(fixture, 'g')).toEqual(['finished']);
     expect(fixture.store.db.prepare("SELECT armed,next_retry_at FROM goal_state WHERE conversation_id='g'").get())
@@ -319,6 +319,8 @@ describe('notices and goal retries while no desktop has synced its settings', ()
     const fixture = await open({ TASK_A: ['A done.'] }, {
       driver: { imageVersion: 'test-image', envDriver: {
         create: (envId, opts) => pausing.driver!.create(envId, opts), open: envId => pausing.driver!.open(envId), destroy: envId => pausing.driver!.destroy(envId),
+        status: (id, expected) => pausing.driver!.status(id, expected),
+        verifySkills: (id, runId) => pausing.driver!.verifySkills(id, runId),
       } },
     });
     const local = new LocalEnvDriver(path.join(fixture.root, 'own-env'));
@@ -328,7 +330,11 @@ describe('notices and goal retries while no desktop has synced its settings', ()
       await gate.promise;
       await handle.pause();
     } });
-    pausing.driver = { create: async envId => wrap(await local.create(envId)), open: async envId => wrap(await local.open(envId)), destroy: envId => local.destroy(envId) };
+    pausing.driver = {
+      create: async envId => wrap(await local.create(envId)), open: async envId => wrap(await local.open(envId)),
+      destroy: envId => local.destroy(envId), status: local.status.bind(local),
+      verifySkills: local.verifySkills.bind(local),
+    };
     const laptop = desktop(fixture, 'laptop');
     await laptop.provider('synced-key-1');
     await laptop.preferences(preferences());
@@ -344,7 +350,7 @@ describe('notices and goal retries while no desktop has synced its settings', ()
     await halting;
     expect(runOf(fixture, 'a').state).toBe('running');
     await fixture.restart();
-    await until(fixture, stateIs(fixture, 'a', 'finished'));
+    await until(fixture, () => runStates(fixture.published, 'a').at(-1)?.state === 'finished');
     await vi.advanceTimersByTimeAsync(0);
     expect(notificationKinds(fixture, 'a')).toEqual([]);
 
@@ -416,7 +422,7 @@ describe('notices and goal retries while no desktop has synced its settings', ()
     await office.provider('synced-key-2');
     await office.preferences(preferences());
     fixture.service.settingsSynced();
-    await until(fixture, stateIs(fixture, 'a', 'finished'));
+    await until(fixture, () => runStates(fixture.published, 'a').at(-1)?.state === 'finished');
     expect(toolResults(fixture.model.calls[1]).http_fetch).toContain('用户确认这一步已经完成。');
     expect(fixture.model.pages).toHaveLength(1);
     expect(fixture.model.authorizations).toEqual(['Bearer synced-key-1', 'Bearer synced-key-2']);

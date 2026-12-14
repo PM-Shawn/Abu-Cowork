@@ -3,8 +3,11 @@ import fs, { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSy
 import { open as openFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { PassThrough, Readable } from 'node:stream';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { pipeline } from 'node:stream/promises';
+import { createGzip } from 'node:zlib';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { methods, RpcErrorCode } from '@abu/protocol';
 import { resetGoalDriverForTest } from '@/core/goal/goalDriver';
 import { getGoal } from '@/core/goal/goalService';
@@ -19,22 +22,33 @@ import resumeResponse from '../../../protocol/fixtures/v1/goals.resume.response.
 import clearRequest from '../../../protocol/fixtures/v1/goals.clear.request.json';
 import clearResponse from '../../../protocol/fixtures/v1/goals.clear.response.json';
 import handoffToCloudFixture from '../../../protocol/fixtures/v1/handoff.toCloud.request.json';
+import { createPayload } from '../backup/create';
+import * as backupOperations from '../backup/operations';
+import { prepareRestoreDatabase } from '../backup/restore';
+import { unpackPayload } from '../backup/verify';
 import { DockerDriver, dockerCreateArgs } from '../env/dockerDriver';
-import type { EnvDriver } from '../env/driver';
+import { environmentParameters, type EnvDriver, type EnvironmentOptions, type RuntimeEnvDriver } from '../env/driver';
 import { createEventLog, type EventRecord } from '../link/events';
+import { PairingService } from '../link/pairing';
+import * as linkServices from '../link/services';
 import { MethodRouter, SessionRegistry, type MethodContext } from '../link/session';
+import { TransferRegistry } from '../link/transfers';
 import { AutomationService } from '../scheduler/timer';
 import { createWebhookServer } from '../scheduler/webhooks';
 import { openStore, StorageFailure } from '../store/store';
 import * as storeProcess from '../store/store';
 import { registerDevice } from '../store/devices';
-import { setSetting } from '../store/settings';
+import { createServerIdentity } from '../store/identity';
+import { DATA_EPOCH_SQL, setSetting } from '../store/settings';
 import { testStore } from '../testing/fixtures';
 import { newRequestId } from '../testing/linkFixture';
+import * as adminSocket from './adminSocket';
 import { readConversationGoal } from './goals';
-import { locationRevision, registerHandoffMethods } from './handoff';
+import { locationRevision, pendingHandoff, registerHandoffMethods } from './handoff';
+import { startDaemon } from './main';
+import { createMigration } from './migration';
 import { PENDING_MIRROR_PREFIX } from './mirrors';
-import { environmentCleanupPrefix, needsEnvironmentCleanup } from './queue';
+import { needsEnvironmentCleanup, queuePositions } from './queue';
 import { commandOutputDirectory, commandOutputPath } from './recovery';
 import { registerRunMethods, RunService } from './runs';
 import { localSpaceMeter, registerStorageMethods } from './storage';
@@ -42,6 +56,7 @@ import * as workerProcess from './workerProcess';
 import { openFileSession } from './testing/fileServer';
 import { LocalConnectorDriver, LocalEnvDriver } from './testing/localEnvDriver';
 import { waitForEnvironmentCleanup, waitForWorkerEnd } from './testing/runFixture';
+import { pendingItems } from './waits';
 import { createTasks, registerTaskMethods } from './workspaces';
 
 // The five `/goal` methods of a cloud conversation against the shared fixtures. The
@@ -51,8 +66,8 @@ const NOW = 1_796_860_800_000;
 const ID = setRequest.params.conversationId;
 const launchWorker = workerProcess.spawnWorker;
 
-async function open(opts: { cpus?: number; blockStart?: boolean } = {}) {
-  const { store, dispose, clock } = testStore();
+async function open(opts: { cpus?: number; blockStart?: boolean; mountWorkspace?: boolean } = {}, database = testStore()) {
+  const { store, dispose, clock } = database;
   const events = createEventLog(store);
   const published: EventRecord[] = [];
   const stopListening = events.listen((event) => { published.push(event); });
@@ -60,25 +75,30 @@ async function open(opts: { cpus?: number; blockStart?: boolean } = {}) {
   const dir = store.dataDir;
   const pendingEnvs: Array<(err: Error) => void> = [];
   const sync = { ready: true };
-  const local = new LocalEnvDriver(dir);
+  const local = opts.mountWorkspace ? new LocalEnvDriver(join(dir, 'envs'), { dataDir: dir }) : new LocalEnvDriver(dir);
   const envDriver = opts.blockStart
     ? {
         create: () => new Promise<never>((_resolve, reject) => { pendingEnvs.push(reject); }),
         open: () => new Promise<never>((_resolve, reject) => { pendingEnvs.push(reject); }),
+        status: local.status.bind(local),
+        verifySkills: local.verifySkills.bind(local),
         destroy: (id: string) => local.destroy(id),
       }
     : local;
-  const start = (database = store, log = events, imageVersion = 'test') => RunService.start({ store: database, events: () => log, cpus: opts.cpus ?? 2, totalMemoryBytes: 4 * 1024 ** 3,
+  const start = (database = store, log = events, imageVersion = 'test', totalMemoryBytes = 4 * 1024 ** 3, pauseDispatch = false) => RunService.start({
+    store: database, events: () => log, cpus: opts.cpus ?? 2, totalMemoryBytes,
     settings: () => sync.ready ? { revision: 1, settings: { language: 'en-US', permissionMode: 'smart', activeModel: { providerId: 'p', modelId: 'm' } } } : undefined,
     deviceTools: () => [],
     connectors: () => [], connectorDriver: async () => new LocalConnectorDriver(join(dir, 'connector-environments')),
     envDriver, imageVersion, resourceDir: dir, workerPath: join(dir, 'worker.mjs'),
-    egress: () => { throw new Error('Unexpected worker request'); } });
+    egress: () => { throw new Error('Unexpected worker request'); } }, pauseDispatch);
   const service = await start();
-  registerRunMethods(router, () => service);
-  registerTaskMethods(router, createTasks(store, () => service));
+  let current = service;
+  const runs = () => current;
+  registerRunMethods(router, runs);
+  registerTaskMethods(router, createTasks(store, runs));
   const changes = vi.fn(async (): Promise<[]> => []);
-  registerHandoffMethods(router, store, () => service, events, changes);
+  registerHandoffMethods(router, store, runs, events, changes);
   const registry = new SessionRegistry();
   const desk = await openFileSession(store, { router, events, registry });
   const dispatch = (line: string) => {
@@ -92,7 +112,12 @@ async function open(opts: { cpus?: number; blockStart?: boolean } = {}) {
     .filter((event) => event.type === 'goal.changed' && event.conversationId === conversationId)
     .map((event) => event.payload);
   return {
-    store, desk, router, service, published, goalEvents, clock, start, registry, sync, dispatch, local, changes, events,
+    store, desk, router, service, published, goalEvents, clock, registry, sync, dispatch, local, changes, events,
+    async start(...args: Parameters<typeof start>) {
+      const next = await start(...args);
+      if (next.store === store) current = next;
+      return next;
+    },
     call: <M extends 'goals.set' | 'goals.edit' | 'goals.pause' | 'goals.resume' | 'goals.clear' | 'goals.continue'>(method: M, params: Record<string, unknown>) =>
       desk.client.call(method, { ...params, clientRequestId: newRequestId() } as never),
     close: async () => {
@@ -160,7 +185,7 @@ it.each(['workspace', 'goal', 'start'] as const)('propagates a committed %s writ
   expect(reply).toMatchObject({ status: 'rejected', reason: { name: 'StorageFailure', cause: { code: kind === 'workspace' ? 'ENOTDIR' : 'EISDIR' } } });
 });
 
-async function restart(check: (service: RunService) => Promise<void>) {
+async function restart(check: (service: RunService) => Promise<void>, imageVersion = 'test', totalMemoryBytes?: number) {
   await f.service.halt();
   resetGoalDriverForTest();
   const database = openStore(join(f.store.dataDir, 'abu.db'), f.clock);
@@ -168,7 +193,7 @@ async function restart(check: (service: RunService) => Promise<void>) {
   const off = events.listen(event => { f.published.push(event); });
   let service: RunService | undefined;
   try {
-    service = await f.start(database, events);
+    service = await f.start(database, events, imageVersion, totalMemoryBytes);
     await check(service);
   } finally {
     await service?.halt();
@@ -310,14 +335,14 @@ function controlledWorker() {
 }
 
 function observeWorkers(beforeStart?: () => Promise<void>) {
-  const workers: Array<{ handler: workerProcess.WorkerHandler; exit: ReturnType<typeof Promise.withResolvers<number>> }> = [];
+  const workers: Array<{ handler: workerProcess.WorkerHandler; exit: ReturnType<typeof Promise.withResolvers<number>>; mode: unknown }> = [];
   vi.spyOn(workerProcess, 'spawnWorker').mockImplementation(({ handler }) => {
     const exit = Promise.withResolvers<number>();
     return {
       exited: exit.promise, stderr: () => '', running: () => true,
-      request: async method => {
+      request: async (method, params) => {
         if (method === 'worker.settings') await beforeStart?.();
-        if (method === 'worker.start') workers.push({ handler, exit });
+        if (method === 'worker.start') workers.push({ handler, exit, mode: params.mode });
         return { ok: true };
       },
       notify: () => {}, kill: async () => { exit.resolve(-1); return exit.promise; },
@@ -384,6 +409,72 @@ async function ordinaryTask() {
   return { id: conversationId, runId: f.service.activeRun(conversationId)!.id };
 }
 
+async function revokeTask(id: string, action: 'reclaim' | 'delete') {
+  const sweep = registerStorageMethods(f.router, f.store, f.service, f.local, localSpaceMeter(f.store.dataDir));
+  if (action === 'reclaim') {
+    f.store.db.prepare("UPDATE conversations SET location_epoch='old' WHERE id=?").run(id);
+    await f.desk.client.call('handoff.reclaim', { conversationId: id, clientRequestId: newRequestId() });
+  } else {
+    await f.desk.client.call('conversations.delete', { id, clientRequestId: newRequestId() });
+  }
+  expect(f.store.db.prepare('SELECT state FROM task_environments WHERE conversation_id=?').get(id)).toEqual({ state: 'deleting' });
+  return sweep;
+}
+
+it.each(['reclaim', 'delete'] as const)('revokes new worker operations on %s but accepts state and settlement', async action => {
+  const workers = observeWorkers();
+  const { id, runId } = await ordinaryTask();
+  const { handler } = workers[0];
+  const list = () => handler.request('env.file', { op: 'list', path: { root: 'workspace', path: '' } });
+  expect(await list()).toMatchObject({ entries: [] });
+  await revokeTask(id, action);
+  const denied = { code: -32044 };
+  const command = { toolUseId: 'late', cmd: ['echo', 'late'], cwd: '/workspace', env: {}, maxOutputBytes: 512, timeoutMs: 1000 };
+  await expect(list()).rejects.toMatchObject(denied);
+  await expect(handler.request('env.file', { op: 'write', path: { root: 'workspace', path: 'late' }, data: 'YQ==' })).rejects.toMatchObject(denied);
+  await expect(handler.request('env.exec', command)).rejects.toMatchObject(denied);
+  await expect(handler.request('env.job.start', { ...command, background: true })).rejects.toMatchObject(denied);
+  await expect(handler.request('env.fetch', { toolUseId: 'late', method: 'GET', url: 'https://example.invalid', headers: {} })).rejects.toMatchObject(denied);
+  await expect(handler.request('env.cdp', { op: 'read' })).rejects.toMatchObject(denied);
+  expect(await handler.request('state.save', { expectedRevision: 0, state: { status: 'running' } })).toMatchObject({ stopRequested: true });
+  await settle(workers[0], 'aborted');
+  await advance();
+  expect(f.service.run(runId).state).toBe('stopped');
+});
+
+it.each(['reclaim', 'delete'] as const)('pauses the checked handle on %s even when removal fails', async action => {
+  const workers = observeWorkers();
+  const { id, runId } = await ordinaryTask();
+  const destroy = vi.spyOn(f.local, 'destroy').mockRejectedValueOnce(new Error('Busy'));
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  const sweep = await revokeTask(id, action);
+  await settle(workers[0], 'aborted');
+  await advance();
+  if (action === 'delete') await sweep();
+  await advance();
+  expect(destroy).toHaveBeenCalledOnce();
+  expect(f.service.run(runId)).toMatchObject({ state: 'stopped', env_state: 'paused' });
+  expect(f.local.environments.get(id)?.state).toBe('paused');
+  expect(f.store.db.prepare('SELECT state FROM task_environments WHERE conversation_id=?').get(id)).toEqual({ state: 'deleting' });
+  await advance(30_000);
+  if (action === 'delete') await sweep();
+  await advance();
+  expect(f.service.run(runId).env_state).toBe('none');
+  expect(f.local.environments.has(id)).toBe(false);
+});
+
+it('pauses a revoked attempt when shutdown kills its worker before settlement', async () => {
+  observeWorkers();
+  const { id, runId } = await ordinaryTask();
+  const open = vi.spyOn(f.local, 'open');
+  await revokeTask(id, 'reclaim');
+  await f.service.halt();
+  expect(open).not.toHaveBeenCalled();
+  expect(f.local.environments.get(id)?.state).toBe('paused');
+  expect(f.service.run(runId).env_state).toBe('paused');
+  expect(needsEnvironmentCleanup(f.store, id)).toBe(true);
+});
+
 it.each([['completed', 'finished'], ['error', 'failed'], ['aborted', 'stopped']])(
   'removes the environment after the worker reports %s and keeps its workspace and result', async (reason, state) => {
     const workers = observeWorkers();
@@ -417,6 +508,1189 @@ it('keeps the environment for a run queued while its predecessor is ending', asy
   await settle(workers[1], 'completed');
   await advance();
   expect(f.local.environments.has(id)).toBe(false);
+});
+
+it.each(['creating', 'legacy', 'flag-only', 'upgraded', 'resized'])('checks a %s allocation before a different run can start after restart', async mode => {
+  const workers = observeWorkers();
+  const { id } = await ordinaryTask();
+  const original = f.service.environmentOptions(id);
+  const gate = delayCleanup();
+  await settle(workers[0], 'completed');
+  await gate.entered;
+  f.service.setUpdatePause(true);
+  const next = f.service.enqueue({ conversationId: id, source: 'user', message: 'Next', hidden: false });
+  gate.release();
+  await advance();
+  await f.service.halt();
+  if (mode === 'creating') f.store.db.prepare("UPDATE task_environments SET state='creating' WHERE conversation_id=?").run(id);
+  if (mode === 'legacy' || mode === 'flag-only') f.store.db.prepare('DELETE FROM task_environments WHERE conversation_id=?').run(id);
+  if (mode === 'flag-only') {
+    f.store.db.prepare("UPDATE runs SET env_state='none' WHERE conversation_id=?").run(id);
+    f.store.db.prepare("INSERT INTO settings(key,value,updated_at) VALUES(?,'true',1)").run('run:remove-environment:' + id);
+  }
+  if (mode === 'legacy' || mode === 'resized') {
+    const existing = f.local.environments.get(id);
+    const destroy = vi.spyOn(f.local, 'destroy');
+    await restart(async service => {
+      await advance(0, service);
+      expect(service.run(next).state).toBe('running');
+      expect(destroy).not.toHaveBeenCalled();
+      expect(f.local.environments.get(id)).toBe(existing);
+    }, 'test', mode === 'resized' ? 8 * 1024 ** 3 : undefined);
+    return;
+  }
+  const removal = holdRemoval();
+  const version = mode === 'upgraded' ? 'upgrade' : 'test';
+  const create = vi.spyOn(f.local, 'create');
+  await restart(async service => {
+    try {
+      expect(await removal.entered).toBe(id);
+      expect(service.run(next).state).toBe('queued');
+      expect(removal.destroy.mock.calls).toEqual([[id, environmentParameters(original)]]);
+      expect(create).not.toHaveBeenCalled();
+    } finally { removal.release(); }
+    await advance(0, service);
+    expect(service.run(next).state).toBe('running');
+    if (mode === 'flag-only') expect(f.store.db.prepare('SELECT 1 FROM settings WHERE key=?').get('run:remove-environment:' + id)).toBeUndefined();
+    const expected = { ...original, imageVersion: version };
+    expect(create).toHaveBeenCalledWith(id, expected);
+  }, version);
+});
+
+it('keeps the image and limits of an interrupted run across a daemon upgrade', async () => {
+  const workers = observeWorkers();
+  const id = await uploadedTask();
+  const run = f.service.activeRun(id)!;
+  const original = f.service.environmentOptions(id);
+  const binding = await checkDockerBinding(id, original);
+  await workers[0].handler.request('state.save', { expectedRevision: 0, state: { status: 'running' } });
+  const environment = f.local.environments.get(id)!;
+  await restart(async service => {
+    await advance(0, service);
+    expect(service.activeRun(id)?.id).toBe(run.id);
+    expect(service.environmentOptions(id)).toEqual(original);
+    expect(f.local.environments.get(id)).toBe(environment);
+    await settle(workers[1], 'completed');
+    await advance(0, service);
+    expect(binding.destroy).toHaveBeenCalledWith(id, expect.objectContaining({ imageVersion: 'test' }));
+  }, 'upgrade', 8 * 1024 ** 3);
+});
+
+async function pendingTask(kind: 'approval' | 'question' | 'localStep', saveState: boolean) {
+  const workers = observeWorkers();
+  f.local.memoryBytes = 1024 ** 3;
+  const { id, runId } = await ordinaryTask();
+  const original = f.service.environmentOptions(id);
+  const marker = join(f.local.environments.get(id)!.home, 'installed');
+  writeFileSync(marker, 'kept');
+  if (saveState) await workers[0].handler.request('state.save', {
+    expectedRevision: 0, state: { status: 'suspended', loop: { execution: { plannedSteps: [] } } },
+  });
+  const detail = kind === 'question' ? { payload: { questions: [{ header: 'Review', question: 'Continue?' }] } } : { summary: 'check' };
+  await workers[0].handler.request('wait.enter', { kind, toolUseId: 'call', detail });
+  return { workers, id, runId, original, marker };
+}
+
+async function waitingTask(kind: 'approval' | 'question' | 'localStep', reclaim: boolean, saveState = false) {
+  const { workers, id, runId, original, marker } = await pendingTask(kind, saveState);
+  await settle(workers[0], 'suspended');
+  await advance();
+  if (reclaim) {
+    await ordinaryTask();
+    await settle(workers[1], 'completed');
+    await advance();
+  }
+  expect(f.service.run(runId)).toMatchObject({ state: 'waiting', env_state: reclaim ? 'reclaimed' : 'paused' });
+  const item = pendingItems(f.store, runId)[0];
+  function answer(service: RunService) {
+    if (kind === 'question') service.answerQuestion({ questionId: item.id, revision: item.revision, answer: 'yes', deviceId: null });
+    else service.decideApproval({ approvalId: item.id, revision: item.revision, allow: false, deviceId: null });
+  }
+  return { workers, id, runId, original, marker, answer };
+}
+
+function allocation(id: string) {
+  return f.store.db.prepare('SELECT * FROM task_environments WHERE conversation_id=?').get(id);
+}
+
+function approve(service: RunService, runId: string) {
+  const item = pendingItems(service.store, runId)[0];
+  service.decideApproval({ approvalId: item.id, revision: item.revision, allow: true, deviceId: null });
+}
+
+function upgradeApproval(version: number) {
+  const path = join(f.store.dataDir, 'upgrade.db');
+  const db = new DatabaseSync(path);
+  try {
+    const migrations = readdirSync('server/migrations').filter(name => name.endsWith('.sql')).sort();
+    for (const name of migrations.slice(0, version)) db.exec(readFileSync(join('server/migrations', name), 'utf8'));
+    db.exec('PRAGMA user_version=' + version);
+    db.prepare('ATTACH DATABASE ? AS fixture').run(join(f.store.dataDir, 'abu.db'));
+    const tables = ['conversations', 'runs', 'approvals'];
+    if (version >= 11) tables.push('task_environments');
+    for (const table of tables) {
+      const columns = db.prepare('SELECT name FROM pragma_table_info(?,?)').all(table, 'main').map(column => column.name);
+      db.exec(`INSERT INTO main.${table} SELECT ${columns.join(',')} FROM fixture.${table}`);
+    }
+  } finally { db.close(); }
+  return openStore(path, f.clock);
+}
+
+describe('writable layer retention', () => {
+  it.each([
+    [10, 'paused'], [10, 'running'], [10, 'unavailable'], [10, 'missing'], [10, 'foreign'], [11, 'paused'], [12, 'paused'],
+  ] as const)('checks a v%s approval before resuming when the environment is %s', async (version, state) => {
+    const { id, runId, original, workers, marker } = await waitingTask('approval', false, true);
+    await f.service.halt();
+    resetGoalDriverForTest();
+    if (state === 'running') f.local.environments.get(id)!.state = 'running';
+    if (state === 'missing') await f.local.destroy(id);
+    const foreign = state === 'foreign' ? await checkDockerBinding(id, original, true) : undefined;
+    const driver: EnvDriver = f.local;
+    const status = vi.spyOn(driver, 'status');
+    if (foreign) status.mockImplementation(foreign.docker.status.bind(foreign.docker));
+    if (state === 'unavailable') status.mockRejectedValueOnce(new Error('Inspection unavailable'));
+    const destroy = foreign?.destroy ?? vi.spyOn(driver, 'destroy');
+    const store = upgradeApproval(version);
+    const record = () => store.db.prepare('SELECT * FROM task_environments WHERE conversation_id=?').get(id);
+    const service = await f.start(store, createEventLog(store));
+    try {
+      await advance(0, service);
+      expect(status.mock.calls[0]).toEqual([id, { workspace: original.workspace, imageKind: original.imageKind, imageVersion: original.imageVersion }]);
+      expect(destroy).not.toHaveBeenCalled();
+      if (state === 'foreign' || state === 'missing') {
+        expect(service.run(runId)).toMatchObject({ env_state: 'none', environment_loss: state });
+        if (foreign) {
+          expect(record()).toBeUndefined();
+          expect(foreign.command).not.toHaveBeenCalled();
+        }
+        approve(service, runId);
+        await advance(0, service);
+        expect(service.run(runId).state).toBe('failed');
+        return;
+      }
+      expect(record()).toMatchObject({ state: 'ready', operation: null });
+      if (state !== 'unavailable') expect(record()?.last_status).toBe('paused');
+      approve(service, runId);
+      if (state === 'unavailable') {
+        await advance(29_999, service);
+        expect(status).toHaveBeenCalledOnce();
+        expect(service.run(runId).state).toBe('queued');
+        expect(service['attempts'].size).toBe(0);
+        expect(readFileSync(marker, 'utf8')).toBe('kept');
+        await advance(1, service);
+      } else await advance(0, service);
+      expect(service.activeRun(id)).toMatchObject({ id: runId, state: 'running', environment_loss: null });
+      expect(workers[1].mode).toBe('resume');
+      expect(readFileSync(marker, 'utf8')).toBe('kept');
+      expect(destroy).not.toHaveBeenCalled();
+    } finally {
+      await service.halt();
+      store.close();
+    }
+  });
+
+  it.each(['inspection', 'recreation'])('retries %s every 30 seconds without repeating logs or queue events', async phase => {
+    const { id, runId, workers, marker } = await waitingTask('approval', false, true);
+    const inspect = phase === 'inspection';
+    if (!inspect) await f.service['pausedEnvironments']()[0].reclaim();
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const failure = inspect
+      ? vi.spyOn(f.local, 'status').mockRejectedValue(new Error('Inspection unavailable'))
+      : vi.spyOn(f.local, 'create').mockRejectedValue(new Error('Cleanup pending'));
+    const eventCount = () => f.store.db.prepare('SELECT count(*) AS n FROM events').get()!.n;
+    approve(f.service, runId);
+    await advance();
+    const before = eventCount();
+    const calls = inspect ? 2 : 1;
+    expect(runEvents(id).at(-1)).toBe('queued');
+    try {
+      const retries = inspect ? 120 : 21;
+      for (let i = 0; i < retries; i++) {
+        await advance(29_999);
+        expect(failure).toHaveBeenCalledTimes(calls + i);
+        expect(log).toHaveBeenCalledOnce();
+        await advance(1);
+        expect(failure).toHaveBeenCalledTimes(calls + i + 1);
+        expect(f.service.run(runId).state).toBe('queued');
+        expect(f.service['attempts'].size).toBe(0);
+        expect(f.service['freeSlots']()).toBe(1);
+      }
+    } finally { failure.mockRestore(); }
+    expect(log).toHaveBeenCalledTimes(inspect ? 2 : 1);
+    expect(info).not.toHaveBeenCalled();
+    expect(eventCount()).toBe(before);
+    await advance(30_000);
+    expect(f.service.run(runId).state).toBe('running');
+    expect(runEvents(id).slice(-2)).toEqual(['queued', 'running']);
+    expect(workers[1].mode).toBe('resume');
+    expect(readFileSync(marker, 'utf8')).toBe('kept');
+  });
+
+  it.each(['shutdown', 'restart', 'status failure', 'interrupted recreation', 'lost delete reply', 'late result'])(
+    'resumes the original run after %s', async phase => {
+      const { id, runId, answer, workers, marker } = await waitingTask('approval', false, true);
+      const original = allocation(id)!;
+      const destroy = vi.spyOn(f.local, 'destroy');
+      if (phase === 'lost delete reply') {
+        const handle = f.service['handles'].get(id)!;
+        const reclaim = handle.reclaim.bind(handle);
+        vi.spyOn(handle, 'reclaim').mockImplementationOnce(async () => {
+          await reclaim();
+          throw new Error('runsc deleted its record before returning an error');
+        });
+      }
+      await f.service['pausedEnvironments']()[0].reclaim();
+      expect(allocation(id)?.last_status).toBe('reclaimed');
+      if (phase === 'shutdown') {
+        await f.service.halt();
+        expect(f.service.run(runId).state).toBe('waiting');
+      } else if (phase === 'restart' || phase === 'interrupted recreation') {
+        f.service.setUpdatePause(true);
+        answer(f.service);
+        await f.service.halt();
+        if (phase === 'interrupted recreation') {
+          f.store.db.prepare("UPDATE task_environments SET operation='recreate' WHERE conversation_id=?").run(id);
+        }
+      } else {
+        if (phase === 'late result') {
+          const create = f.local.create.bind(f.local);
+          vi.spyOn(f.local, 'create').mockImplementationOnce(async (...args) => {
+            const handle = await create(...args);
+            f.service.beginShutdown();
+            return handle;
+          });
+        } else if (phase === 'lost delete reply') {
+          vi.spyOn(f.local, 'create').mockRejectedValueOnce(new Error('Environment already exists'));
+        } else vi.spyOn(f.local, 'status').mockRejectedValueOnce(new Error('Inspection unavailable'));
+        answer(f.service);
+        await advance();
+        if (phase !== 'late result') {
+          expect(f.service.run(runId).state).toBe('queued');
+          expect(f.service['attempts'].size).toBe(0);
+        }
+        await f.service.halt();
+      }
+      expect(readFileSync(marker, 'utf8')).toBe('kept');
+      expect(allocation(id)).toMatchObject({ state: 'ready', options: original.options });
+      await restart(async service => {
+        if (phase === 'shutdown') answer(service);
+        await advance(0, service);
+        expect(service.activeRun(id)).toMatchObject({ id: runId, state: 'running', environment_loss: null });
+        expect(workers).toHaveLength(2);
+        expect(workers[1].mode).toBe('resume');
+        expect(allocation(id)).toMatchObject({ state: 'ready', operation: null, options: original.options });
+        expect(readFileSync(marker, 'utf8')).toBe('kept');
+        expect(destroy).not.toHaveBeenCalled();
+      });
+    });
+
+  it('retains the original run when measuring another paused environment fails', async () => {
+    const { id, runId, workers, marker, answer } = await waitingTask('approval', false, true);
+    await f.service['pausedEnvironments']()[0].reclaim();
+    const other = await ordinaryTask();
+    await workers[1].handler.request('wait.enter', { kind: 'approval', toolUseId: 'other', detail: { summary: 'check' } });
+    await settle(workers[1], 'suspended');
+    await advance();
+    vi.spyOn(f.service['handles'].get(other.id)!, 'memoryCurrent').mockRejectedValueOnce(new Error('Measurement unavailable'));
+    answer(f.service);
+    await advance();
+    expect(f.service.run(runId).state).toBe('queued');
+    expect(allocation(id)?.state).toBe('ready');
+    await advance(30_000);
+    expect(f.service.activeRun(id)).toMatchObject({ id: runId, state: 'running' });
+    expect(workers[2].mode).toBe('resume');
+    expect(readFileSync(marker, 'utf8')).toBe('kept');
+  });
+
+  it.each([true, false])('rechecks a failed recreation without occupying a slot with status available=%s', async available => {
+    const { id, runId, answer, workers, marker } = await waitingTask('approval', false, true);
+    await f.service['pausedEnvironments']()[0].reclaim();
+    const create = vi.spyOn(f.local, 'create').mockImplementationOnce(async () => {
+      if (!available) vi.spyOn(f.local, 'status').mockRejectedValueOnce(new Error('Inspection unavailable'));
+      throw new Error('Cleanup pending');
+    });
+    answer(f.service);
+    await advance();
+    expect(allocation(id)).toMatchObject({ state: 'ready', operation: null, last_status: 'reclaimed' });
+    expect(f.service.activeRun(id)).toMatchObject({ id: runId, state: 'queued' });
+    expect(f.service['attempts'].size).toBe(0);
+    await advance(29_999);
+    expect(create).toHaveBeenCalledOnce();
+    await advance(1);
+    expect(f.service.activeRun(id)).toMatchObject({ id: runId, state: 'running' });
+    expect(workers[1].mode).toBe('resume');
+    expect(readFileSync(marker, 'utf8')).toBe('kept');
+  });
+});
+
+it('keeps a queued approval through a handoff while recreation is pending', async () => {
+  const { id, runId, answer, marker } = await waitingTask('approval', false, true);
+  await f.service['pausedEnvironments']()[0].reclaim();
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  vi.spyOn(f.local, 'create').mockImplementationOnce(async () => {
+    entered.resolve();
+    await release.promise;
+    throw new Error('Recreation unavailable');
+  });
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  answer(f.service);
+  await entered.promise;
+  const queue = () => f.store.db.prepare('SELECT * FROM run_queue WHERE run_id=?').get(runId);
+  const position = queue();
+  const cancel = await moveBack(id);
+  release.resolve();
+  await advance();
+  expect(f.service.run(runId).state).toBe('stoppedForHandoff');
+  await cancel();
+  await advance();
+  expect(queue()).toEqual(position);
+  await advance(30_000);
+  expect(f.service.run(runId).state).toBe('running');
+  expect(readFileSync(marker, 'utf8')).toBe('kept');
+});
+
+it('retires a queued run reclaimed during acquisition before accepting another cloud handoff on restart', async () => {
+  const workers = observeWorkers();
+  const id = await uploadedTask();
+  const runId = f.service.activeRun(id)!.id;
+  await workers[0].handler.request('state.save', {
+    expectedRevision: 0, state: { status: 'suspended', loop: { execution: { plannedSteps: [] } } },
+  });
+  await workers[0].handler.request('wait.enter', { kind: 'approval', toolUseId: 'reclaim-gate', detail: { summary: 'Approve' } });
+  await settle(workers[0], 'suspended');
+  await advance();
+
+  const { id: otherId, runId: firstOther } = await ordinaryTask();
+  await settle(workers[1], 'completed');
+  await advance();
+  expect(f.service.run(firstOther).state).toBe('finished');
+
+  f.store.db.prepare("UPDATE conversations SET location_epoch='old' WHERE id=?").run(id);
+
+  const enteredStatus = Promise.withResolvers<void>();
+  const releaseStatus = Promise.withResolvers<void>();
+  const rawStatus = f.local.status.bind(f.local);
+  vi.spyOn(f.local, 'status').mockImplementationOnce(async target => {
+    const state = await rawStatus(target);
+    enteredStatus.resolve();
+    await releaseStatus.promise;
+    return state;
+  });
+
+  approve(f.service, runId);
+  await enteredStatus.promise;
+  expect(f.service.run(runId)).toMatchObject({ state: 'queued', stop_at_step_boundary: 0 });
+  expect(f.service['attempts'].has(runId)).toBe(true);
+
+  expect(await f.desk.client.call('handoff.reclaim', { conversationId: id, clientRequestId: newRequestId() })).toEqual({ ok: true });
+  expect(f.service.run(runId)).toMatchObject({
+    state: 'queued',
+    stop_at_step_boundary: 1,
+    error: 'restoredElsewhere',
+  });
+
+  const halting = f.service.halt();
+  releaseStatus.resolve();
+  await halting;
+
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  const destroy = vi.spyOn(f.local, 'destroy').mockRejectedValue(new Error('Environment busy'));
+  const { package: packet } = methods['handoff.toCloud'].params.parse(handoffToCloudFixture.params);
+
+  resetGoalDriverForTest();
+  const service = await f.start();
+  try {
+    await advance(0, service);
+    expect(service.run(runId)).toMatchObject({
+      state: 'stopped',
+      stop_at_step_boundary: 1,
+      error: 'restoredElsewhere',
+    });
+    expect(service.store.db.prepare('SELECT run_id FROM run_queue WHERE run_id=?').get(runId)).toBeUndefined();
+
+    service.setUpdatePause(true);
+    const otherRun = service.enqueue({ conversationId: otherId, source: 'user', message: 'Other', hidden: false });
+    expect(queuePositions(service.store)).toEqual([
+      { runId: otherRun, conversationId: otherId, position: 0 },
+    ]);
+    service.setUpdatePause(false);
+    await advance(0, service);
+    expect(service.run(otherRun).state).toBe('running');
+    await settle(workers[2], 'completed');
+    await advance(0, service);
+
+    expect(await f.desk.client.call('handoff.toCloud', {
+      conversationId: id,
+      locationRevision: locationRevision(service.store, id),
+      clientRequestId: newRequestId(),
+      origin: { deviceId: f.desk.device.deviceId },
+      package: { ...packet, goal: null, queuedInputs: [{ id: 'q-input-1', text: 'New cloud turn', timestamp: 100 }] },
+    })).toEqual({ ok: true });
+    await advance(0, service);
+
+    const handedOff = service.activeRun(id);
+    expect(handedOff?.id).toBeDefined();
+    expect(handedOff?.id).not.toBe(runId);
+    expect(service.pendingHandoffInputs(id)).toEqual([]);
+
+    destroy.mockRestore();
+    await advance(59_999, service);
+    expect(service.run(handedOff!.id).state).toBe('queued');
+    await advance(1, service);
+    expect(service.run(handedOff!.id).state).toBe('running');
+    await settle(workers[3], 'completed');
+    await advance(0, service);
+  } finally {
+    await service.halt();
+  }
+});
+
+it.each(['inspection', 'rebuild', 'mixed'])('keeps queue entries across concurrent %s retries', async phase => {
+  const workers = observeWorkers();
+  const runs: string[] = [];
+  const ids: string[] = [];
+  for (let i = 0; i < 16; i++) {
+    const { id, runId } = await ordinaryTask();
+    ids.push(id);
+    runs.push(runId);
+    await workers[i].handler.request('state.save', { expectedRevision: 0, state: { status: 'suspended', loop: { execution: { plannedSteps: [] } } } });
+    await workers[i].handler.request('wait.enter', { kind: 'approval', toolUseId: 'call-' + i, detail: { summary: 'Approve' } });
+    await settle(workers[i], 'suspended');
+    await advance();
+    await f.service['pausedEnvironments']().find(env => env.conversationId === id)!.reclaim();
+  }
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  const inspect = vi.spyOn(f.local, 'status').mockImplementation(async id => {
+    if (phase === 'inspection' || (phase === 'mixed' && ids.indexOf(id) % 2)) throw new Error('Inspection unavailable');
+    return LocalEnvDriver.prototype.status.call(f.local, id);
+  });
+  const rebuild = vi.spyOn(f.local, 'create').mockRejectedValue(new Error('Recreation unavailable'));
+  for (const run of runs) {
+    approve(f.service, run);
+    await advance();
+  }
+  const queue = () => f.store.db.prepare('SELECT * FROM run_queue ORDER BY enqueued_seq').all();
+  const before = queue();
+  expect(before.map(row => row.run_id)).toEqual(runs);
+  for (let round = 0; round < 3; round++) {
+    const seq = f.events.currentSeq();
+    inspect.mockClear();
+    rebuild.mockClear();
+    await advance(30_000);
+    expect(f.service['inspecting'].size).toBe(16);
+    expect(f.service['freeSlots']()).toBe(1);
+    expect(new Set(inspect.mock.calls.map(([id]) => id))).toEqual(new Set(ids));
+    expect(rebuild).toHaveBeenCalledTimes(phase === 'inspection' ? 0 : phase === 'mixed' ? 8 : 16);
+    expect(f.events.since(seq)).toHaveLength(0);
+    expect(queue()).toEqual(before);
+  }
+  inspect.mockRestore();
+  rebuild.mockRestore();
+  await advance(30_000);
+  expect(f.service.run(runs[0]).state).toBe('running');
+  expect(queue()).toEqual(before.slice(1));
+});
+
+describe('writable layer removal', () => {
+  it('removes a legacy layer with its recorded image before starting a new run', async () => {
+    const { id, runId, original, marker } = await waitingTask('approval', false, true);
+    await f.service.halt();
+    f.store.db.prepare('DELETE FROM task_environments WHERE conversation_id=?').run(id);
+    const { docker, destroy, command } = await checkDockerBinding(id, original);
+    const driver: EnvDriver = f.local;
+    const status = vi.spyOn(driver, 'status').mockImplementation(docker.status.bind(docker));
+    command.mockRejectedValueOnce(new Error('Busy'));
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await restart(async service => {
+      await advance(0, service);
+      expect(allocation(id)?.state).toBe('deleting');
+      expect(JSON.parse(String(allocation(id)?.options))).toEqual(original);
+      expect(service.run(runId)).toMatchObject({ environment_loss: 'changed', env_state: 'none' });
+      expect(readFileSync(marker, 'utf8')).toBe('kept');
+      await advance(30_000, service);
+      expect(allocation(id)).toBeUndefined();
+      expect(existsSync(marker)).toBe(false);
+      expect(destroy).toHaveBeenLastCalledWith(id, environmentParameters(original));
+      expect(command).toHaveBeenLastCalledWith(['rm', '--force', 'a'.repeat(64)]);
+      approve(service, runId);
+      await advance(0, service);
+      expect(service.run(runId)).toMatchObject({ state: 'failed', error: expect.stringContaining('Environment parameters changed') });
+      status.mockRestore();
+      destroy.mockRestore();
+      const next = service.enqueue({ conversationId: id, source: 'user', message: 'Next', hidden: false });
+      await advance(0, service);
+      expect(service.run(next).state).toBe('running');
+      expect(service.environmentOptions(id).imageVersion).toBe('upgrade');
+    }, 'upgrade');
+  });
+
+  it.each(['foreign', 'changed'] as const)('preserves a committed deletion after a failed pause confirms %s', async loss => {
+    const { id, original } = await waitingTask('approval', false, true);
+    f.store.db.prepare("UPDATE task_environments SET state='deleting' WHERE conversation_id=?").run(id);
+    const driver: EnvDriver = f.local;
+    const recorded = { workspace: original.workspace, imageKind: original.imageKind, imageVersion: 'other' };
+    vi.spyOn(driver, 'status').mockResolvedValueOnce('running')
+      .mockResolvedValueOnce(loss === 'foreign' ? loss : { status: loss, recorded });
+    vi.spyOn(f.service['handles'].get(id)!, 'pause').mockRejectedValueOnce(new Error('Environment changed during pause'));
+    await f.service['quiesceEnvironment'](id);
+    expect(allocation(id)).toMatchObject({ state: 'deleting', last_status: loss });
+    expect(JSON.parse(String(allocation(id)?.options))).toEqual(original);
+  });
+
+  it.each(['foreign', 'changed'] as const)('finishes a %s inspection after a failed startup pause', async loss => {
+    const { id, runId, original } = await waitingTask('approval', false, true);
+    await f.service.halt();
+    if (loss === 'foreign') await f.local.destroy(id);
+    const driver: EnvDriver = f.local;
+    const recorded = { workspace: original.workspace, imageKind: original.imageKind, imageVersion: 'previous' };
+    const inspect = vi.spyOn(driver, 'status').mockResolvedValueOnce('running')
+      .mockResolvedValueOnce(loss === 'foreign' ? loss : { status: loss, recorded });
+    vi.spyOn(driver, 'open').mockRejectedValueOnce(new Error('Environment changed during pause'));
+    const destroy = vi.spyOn(driver, 'destroy').mockImplementation(async target => {
+      expect(allocation(target)).toMatchObject({ state: 'deleting' });
+      expect(JSON.parse(String(allocation(target)?.options))).toEqual({ ...recorded, limits: original.limits });
+      await LocalEnvDriver.prototype.destroy.call(f.local, target);
+    });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await restart(async service => {
+      await advance(0, service);
+      approve(service, runId);
+      await advance(0, service);
+      expect(service.run(runId)).toMatchObject({ state: 'failed', environment_loss: loss, env_state: 'none',
+        error: expect.stringContaining(loss === 'foreign' ? 'Environment ownership changed' : 'Environment parameters changed') });
+      expect(allocation(id)).toBeUndefined();
+      if (loss === 'changed') expect(destroy).toHaveBeenCalledExactlyOnceWith(id, recorded);
+      else expect(destroy).not.toHaveBeenCalled();
+      inspect.mockRestore();
+      destroy.mockRestore();
+      const next = service.enqueue({ conversationId: id, source: 'user', message: 'Next', hidden: false });
+      await advance(0, service);
+      expect(service.run(next).state).toBe('running');
+    });
+  });
+  it('reports a changed binding only when the original run fails to resume', async () => {
+    const { id, runId, original } = await waitingTask('approval', false, true);
+    const { docker, destroy, command } = await checkDockerBinding(id, original, true);
+    const driver: EnvDriver = f.local;
+    vi.spyOn(driver, 'status').mockImplementation(docker.status.bind(docker));
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    approve(f.service, runId);
+    await advance();
+    expect(f.service.run(runId)).toMatchObject({ state: 'failed', env_state: 'none', environment_loss: 'foreign' });
+    expect(f.service.run(runId).error).toContain('Environment ownership changed');
+    expect(log).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(runId), id, expect.objectContaining({ message: 'Environment ownership changed' }));
+    expect(allocation(id)).toBeUndefined();
+    expect(destroy).not.toHaveBeenCalled();
+    expect(command).not.toHaveBeenCalled();
+  });
+
+  it.each(['malformed binding', 'mismatched mount', 'privileged isolation'] as const)(
+    'clears the ready registration without retrying when a container with Abu labels has %s', async kind => {
+      const { id, runId, original } = await waitingTask('approval', false, true);
+      const { docker, destroy, command, inspected } = await checkDockerBinding(id, original);
+      if (kind === 'malformed binding') {
+        inspected.Config.Labels['org.abu.binding'] = 'not-valid-json';
+      } else if (kind === 'mismatched mount') {
+        inspected.HostConfig.Memory = 0;
+        inspected.HostConfig.MemorySwap = 0;
+        inspected.HostConfig.Mounts[0].VolumeOptions = { Subpath: 'workspaces/foreign' };
+      } else {
+        inspected.HostConfig.Privileged = true;
+      }
+      const driver: EnvDriver = f.local;
+      const status = vi.spyOn(driver, 'status').mockImplementation(docker.status.bind(docker));
+
+      approve(f.service, runId);
+      await advance();
+
+      expect(f.service.run(runId)).toMatchObject({ state: 'failed', env_state: 'none', environment_loss: 'foreign' });
+      expect(f.service.run(runId).error).toContain('Environment ownership changed');
+      expect(f.store.db.prepare('SELECT * FROM run_queue').all()).toEqual([]);
+      expect(allocation(id)).toBeUndefined();
+      expect(destroy).not.toHaveBeenCalled();
+      expect(command).not.toHaveBeenCalled();
+      status.mockClear();
+      await advance(30_000);
+      expect(status).not.toHaveBeenCalled();
+    },
+  );
+
+  it('releases the queue when an interrupted run finds a replacement Docker container after restart', async () => {
+    const workers = observeWorkers();
+    const { id, runId } = await ordinaryTask();
+    await workers[0].handler.request('state.save', { expectedRevision: 0, state: { status: 'running' } });
+    const original = f.service.environmentOptions(id);
+    await f.service.halt();
+    await f.local.destroy(id);
+    const { docker, destroy, command } = await checkDockerBinding(id, original, true);
+    const driver: EnvDriver = f.local;
+    const inspected = Promise.withResolvers<void>();
+    const status = vi.spyOn(driver, 'status').mockImplementation(async (...args) => {
+      await inspected.promise;
+      return docker.status(...args);
+    });
+    await restart(async service => {
+      inspected.resolve();
+      expect(service.run(runId).state).toBe('queued');
+      await advance(0, service);
+      expect(service.run(runId)).toMatchObject({ state: 'failed', env_state: 'none', environment_loss: 'foreign' });
+      expect(service.store.db.prepare('SELECT * FROM run_queue').all()).toEqual([]);
+      expect(allocation(id)).toBeUndefined();
+      expect(destroy).not.toHaveBeenCalled();
+      expect(command).not.toHaveBeenCalled();
+      status.mockRestore();
+      destroy.mockRestore();
+      const next = service.enqueue({ conversationId: id, source: 'user', message: 'Next', hidden: false });
+      await advance(0, service);
+      expect(service.run(next).state).toBe('running');
+      expect(workers[1].mode).toBe('new');
+    });
+  });
+
+  it.each(['delete', 'reclaim'] as const)('removes the revoked conversation on %s', async action => {
+    const { id, marker } = await waitingTask('approval', false, true);
+    const sweep = await revokeTask(id, action);
+    await advance();
+    await sweep();
+    expect(allocation(id)).toBeUndefined();
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it.each(['completed', 'error', 'stop'])('removes the last run environment on %s', async outcome => {
+    const workers = observeWorkers();
+    const { id } = await ordinaryTask();
+    const marker = join(f.local.environments.get(id)!.home, 'installed');
+    writeFileSync(marker, 'kept');
+    if (outcome === 'stop') await stopTask(id);
+    await settle(workers[0], outcome === 'stop' ? 'aborted' : outcome);
+    await advance();
+    expect(allocation(id)).toBeUndefined();
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it('removes the registered environment on a workspace change', async () => {
+    const { id, marker, original } = await waitingTask('approval', false, true);
+    const destroy = vi.spyOn(f.local, 'destroy');
+    f.store.db.prepare("UPDATE conversations SET workspace_id='changed' WHERE id=?").run(id);
+    f.service.checkIdleEnvironment(id);
+    await advance();
+    expect(destroy).toHaveBeenCalledWith(id, environmentParameters(original));
+    expect(allocation(id)).toBeUndefined();
+    expect(existsSync(marker)).toBe(false);
+  });
+
+  it('removes the registered environment before restoring a backup', async () => {
+    const { id, marker } = await waitingTask('approval', false, true);
+    await f.service.halt();
+    await f.service.disposeRestoreEnvironments();
+    expect(allocation(id)).toBeUndefined();
+    expect(existsSync(marker)).toBe(false);
+  });
+});
+
+it('refuses a missing layer inside recreation and allows a fresh run', async () => {
+  const { id, runId, answer, workers, marker } = await waitingTask('approval', false, true);
+  await f.service['pausedEnvironments']()[0].reclaim();
+  const create = f.local.create.bind(f.local);
+  vi.spyOn(f.local, 'create').mockImplementationOnce(async (...args) => {
+    expect(allocation(id)).toMatchObject({ operation: 'recreate', last_status: 'reclaimed' });
+    await f.local.destroy(id);
+    return create(...args);
+  });
+  answer(f.service);
+  await advance();
+  expect(existsSync(marker)).toBe(false);
+  expect(f.service.run(runId)).toMatchObject({
+    state: 'failed', environment_loss: 'missing', env_state: 'none', error: expect.stringContaining('Environment is missing'),
+  });
+  expect(workers).toHaveLength(1);
+  const next = f.service.enqueue({ conversationId: id, source: 'user', message: 'New task', hidden: false });
+  await advance();
+  expect(f.service.run(next)).toMatchObject({ state: 'running', environment_loss: null });
+  expect(workers[1].mode).toBe('new');
+});
+
+it.each(['suspend', 'restart', 'reclaimed', 'measure', 'halt'] as const)(
+  'fails only the original run when its writable layer disappears during %s', async phase => {
+    const { id, runId, workers } = await pendingTask('approval', true);
+    if (phase === 'restart') await f.service.halt();
+    if (phase !== 'suspend' && phase !== 'restart') {
+      await settle(workers[0], 'suspended');
+      await advance();
+    }
+    if (phase === 'reclaimed') await f.service['pausedEnvironments']()[0].reclaim();
+    const approve = (service: RunService) => {
+      const item = pendingItems(service.store, runId)[0];
+      service.decideApproval({ approvalId: item.id, revision: item.revision, allow: true, deviceId: null });
+    };
+    if (phase === 'halt') {
+      const { entered, release } = holdResume(id);
+      approve(f.service);
+      await entered;
+      await f.local.destroy(id);
+      vi.spyOn(f.service['handles'].get(id)!, 'pause').mockRejectedValueOnce(new Error('gone'));
+      const halting = f.service.halt();
+      release();
+      await halting;
+    } else await f.local.destroy(id);
+    if (phase === 'suspend') await settle(workers[0], 'suspended');
+    if (phase === 'measure') await f.service['pausedEnvironments']()[0].memoryCurrent();
+    const check = async (service: RunService) => {
+      await advance(0, service);
+      if (phase !== 'reclaimed') expect(service.run(runId)).toMatchObject({ env_state: 'none', environment_loss: 'missing' });
+      if (service.run(runId).state === 'waiting') approve(service);
+      await advance(0, service);
+      expect(service.run(runId)).toMatchObject({
+        state: 'failed', env_state: 'none', environment_loss: 'missing', error: expect.stringContaining('Environment is missing'),
+      });
+      expect(workers).toHaveLength(1);
+      const next = service.enqueue({ conversationId: id, source: 'user', message: 'New task', hidden: false });
+      await advance(0, service);
+      expect(service.run(next)).toMatchObject({ state: 'running', env_state: 'running' });
+      expect(workers).toHaveLength(2);
+    };
+    if (phase === 'restart' || phase === 'halt') await restart(check);
+    else await check(f.service);
+  },
+);
+
+function holdResume(id: string, loseReply = false) {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const handle = f.service['handles'].get(id)!;
+  const resume = handle.resume.bind(handle);
+  vi.spyOn(handle, 'resume').mockImplementationOnce(async () => {
+    expect.soft(allocation(id)).toMatchObject({ operation: 'resume' });
+    await resume();
+    entered.resolve();
+    await release.promise;
+    if (loseReply) throw new Error('Resume reply lost');
+  });
+  return { entered: entered.promise, release: release.resolve };
+}
+
+it.each(['already running', 'lost resume reply'])('keeps the mounted skills when reconnecting (%s)', async phase => {
+  const source = join(f.store.dataDir, 'home/.abu/skills/report');
+  mkdirSync(source, { recursive: true });
+  const manifest = join(source, 'SKILL.md');
+  writeFileSync(manifest, '---\nname: report\n---\nInitial');
+  const { id, answer, workers } = await waitingTask('approval', false, true);
+  const environment = f.local.environments.get(id)!;
+  const mounted = join(environment.skills, 'report/SKILL.md');
+  if (phase === 'already running') {
+    await f.service['handles'].get(id)!.resume();
+  } else {
+    writeFileSync(manifest, '---\nname: report\n---\nWhile paused');
+  }
+  const gate = phase === 'lost resume reply' ? holdResume(id, true) : undefined;
+  if (gate) {
+    answer(f.service);
+    await gate.entered;
+  }
+  try {
+    expect(environment.state).toBe('running');
+    expect(readFileSync(mounted, 'utf8')).toContain('Initial');
+    writeFileSync(manifest, '---\nname: report\n---\nWhile running');
+  } finally {
+    gate?.release();
+  }
+  if (!gate) answer(f.service);
+  await advance();
+  expect(workers).toHaveLength(2);
+  expect(readFileSync(mounted, 'utf8')).toContain('Initial');
+});
+
+it.each(['already running', 'lost resume reply'] as const)(
+  'refreshes skills once for a new run on a retained environment (%s) and resumes it',
+  async phase => {
+    const source = join(f.store.dataDir, 'home/.abu/skills/report');
+    mkdirSync(source, { recursive: true });
+    const manifest = join(source, 'SKILL.md');
+    writeFileSync(manifest, '---\nname: report\n---\nInitial');
+    const workers = observeWorkers();
+    const { conversationId: id } = await createGoalTask(f);
+    await advance();
+    const environment = f.local.environments.get(id)!;
+    const mounted = join(environment.skills, 'report/SKILL.md');
+    expect(readFileSync(mounted, 'utf8')).toContain('Initial');
+
+    f.service.setUpdatePause(true);
+    await settle(workers[0], 'completed');
+    await advance();
+    await advance();
+    const run2Id = f.service.activeRun(id)!.id;
+    expect(f.service.run(run2Id)).toMatchObject({ state: 'queued', source: 'goal' });
+
+    let refreshes = 0;
+    const countRefreshes = (target: Awaited<ReturnType<typeof f.local.open>>) => {
+      const refresh = target.refreshSkills.bind(target);
+      vi.spyOn(target, 'refreshSkills').mockImplementation(async sources => {
+        refreshes++;
+        await refresh(sources);
+      });
+      return target;
+    };
+    const handle = countRefreshes(f.service['handles'].get(id)!);
+    const openHandle = f.local.open.bind(f.local);
+    vi.spyOn(f.local, 'open').mockImplementation(async envId => countRefreshes(await openHandle(envId)));
+    writeFileSync(manifest, '---\nname: report\n---\nUpdated');
+    if (phase === 'already running') await handle.resume();
+    const gate = phase === 'lost resume reply' ? holdResume(id, true) : undefined;
+    f.service.setUpdatePause(false);
+    if (gate) {
+      await gate.entered;
+      writeFileSync(manifest, '---\nname: report\n---\nAfter lost reply');
+      gate.release();
+    }
+    await advance();
+
+    expect(refreshes).toBe(1);
+    expect(workers).toHaveLength(2);
+    expect(workers[1].mode).toBe('new');
+    expect(readFileSync(mounted, 'utf8')).toContain('Updated');
+
+    await workers[1].handler.request('state.save', {
+      expectedRevision: 0, state: { status: 'suspended', loop: { execution: { plannedSteps: [] } } },
+    });
+    await workers[1].handler.request('wait.enter', { kind: 'approval', toolUseId: 'call-2', detail: { summary: 'check' } });
+    await settle(workers[1], 'suspended');
+    await advance();
+
+    approve(f.service, run2Id);
+    await advance();
+    expect(f.service.run(run2Id)).toMatchObject({ state: 'running' });
+    expect(workers).toHaveLength(3);
+    expect(workers[2].mode).toBe('resume');
+    expect(refreshes).toBe(1);
+    expect(readFileSync(mounted, 'utf8')).toContain('Updated');
+  },
+);
+
+it.each([
+  ['question', 'reclaim'], ['question', 'restart'], ['localStep', 'reclaim'],
+] as const)('keeps the skills of a saved %s across %s', async (kind, phase) => {
+  const source = join(f.store.dataDir, 'home/.abu/skills/report');
+  mkdirSync(source, { recursive: true });
+  const manifest = join(source, 'SKILL.md');
+  writeFileSync(manifest, '---\nname: report\n---\nInitial');
+  const { id, answer, workers } = await waitingTask(kind, false, true);
+  const mounted = join(f.local.environments.get(id)!.skills, 'report/SKILL.md');
+  writeFileSync(manifest, '---\nname: report\n---\nWhile paused');
+  const check = async (service: RunService) => {
+    answer(service);
+    await advance(0, service);
+    expect(workers).toHaveLength(2);
+    expect(readFileSync(mounted, 'utf8')).toContain('Initial');
+  };
+  if (phase === 'restart') await restart(check);
+  else {
+    await f.service['pausedEnvironments']()[0].reclaim();
+    await check(f.service);
+  }
+});
+
+it.each(['missing', 'replaced', 'missing before recreation', 'removed during recreation'])('fails before dispatch when the saved skills directory is %s', async phase => {
+  const { id, runId, answer, workers } = await waitingTask('approval', false, true);
+  const skills = f.local.environments.get(id)!.skills;
+  if (phase.endsWith('recreation')) await f.service['pausedEnvironments']()[0].reclaim();
+  if (phase === 'removed during recreation') {
+    const create = f.local.create.bind(f.local);
+    vi.spyOn(f.local, 'create').mockImplementationOnce((...args) => {
+      fs.renameSync(skills, skills + '-original');
+      return create(...args);
+    });
+  } else {
+    fs.renameSync(skills, skills + '-original');
+    if (phase === 'replaced') fs.cpSync(skills + '-original', skills, { recursive: true });
+  }
+  answer(f.service);
+  await advance();
+  expect(f.service.run(runId)).toMatchObject({ state: 'failed', error: expect.stringMatching(/skills/i) });
+  expect(workers).toHaveLength(1);
+});
+
+it.each(['missing', 'replaced', 'missing before recreation', 'removed during recreation'] as const)(
+  'replaces the environment for the next queued handoff input after saved skills are %s on resume',
+  async phase => {
+    const source = join(f.store.dataDir, 'home/.abu/skills/report');
+    mkdirSync(source, { recursive: true });
+    writeFileSync(join(source, 'SKILL.md'), '---\nname: report\n---\nReport skill');
+    const workers = observeWorkers();
+    const { conversationId: id, package: packet } = handoffToCloudFixture.params;
+    await f.desk.client.call('handoff.toCloud', {
+      conversationId: id,
+      locationRevision: 0,
+      clientRequestId: newRequestId(),
+      origin: { deviceId: f.desk.device.deviceId },
+      package: { ...packet, goal: null },
+    } as never);
+    await advance();
+    const run1Id = f.service.activeRun(id)!.id;
+    expect(workers).toHaveLength(1);
+    expect(workers[0].mode).toBe('new');
+
+    await workers[0].handler.request('state.save', {
+      expectedRevision: 0, state: { status: 'suspended', loop: { execution: { plannedSteps: [] } } },
+    });
+    await workers[0].handler.request('wait.enter', { kind: 'approval', toolUseId: 'call-1', detail: { summary: 'check' } });
+    await settle(workers[0], 'suspended');
+    await advance();
+
+    const firstEnvironment = f.local.environments.get(id)!;
+    const skills = firstEnvironment.skills;
+    if (phase.endsWith('recreation')) await f.service['pausedEnvironments']()[0].reclaim();
+    if (phase === 'removed during recreation') {
+      const create = f.local.create.bind(f.local);
+      vi.spyOn(f.local, 'create').mockImplementationOnce((...args) => {
+        fs.renameSync(skills, skills + '-original');
+        return create(...args);
+      });
+    } else {
+      fs.renameSync(skills, skills + '-original');
+      if (phase === 'replaced') fs.cpSync(skills + '-original', skills, { recursive: true });
+    }
+
+    approve(f.service, run1Id);
+    await advance();
+    expect(f.service.run(run1Id)).toMatchObject({ state: 'failed', error: expect.stringMatching(/skills/i) });
+
+    const run2 = f.service.activeRun(id);
+    expect(run2?.id).not.toBe(run1Id);
+    expect(run2).toMatchObject({ state: 'running', env_state: 'running' });
+    expect(workers).toHaveLength(2);
+    expect(workers[1].mode).toBe('new');
+    const replacement = f.local.environments.get(id)!;
+    expect(replacement).not.toBe(firstEnvironment);
+    expect(readFileSync(join(replacement.skills, 'report/SKILL.md'), 'utf8')).toContain('Report skill');
+  },
+);
+
+it.each(['open', 'status', 'halt'] as const)('pauses after a lost resume reply and a failed %s check', async phase => {
+  const { id, runId, answer, workers } = await waitingTask('approval', false, true);
+  const { entered, release } = holdResume(id, true);
+  const failure = new Error('Cannot ' + phase);
+  const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const reconnect = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  vi.spyOn(f.local, 'destroy').mockRejectedValue(new Error('Busy'));
+  answer(f.service);
+  await entered;
+  if (phase === 'status') vi.spyOn(f.local, 'status').mockRejectedValueOnce(failure);
+  else vi.spyOn(f.local, 'open').mockImplementationOnce(async () => {
+    reconnect.resolve();
+    if (phase === 'halt') await finish.promise;
+    throw failure;
+  });
+  release();
+  if (phase === 'halt') {
+    await reconnect.promise;
+    const halting = f.service.halt();
+    finish.resolve();
+    await halting;
+    expect(allocation(id)).toMatchObject({ state: 'ready' });
+  } else {
+    await advance();
+    expect(f.service.run(runId)).toMatchObject({ state: 'queued', environment_loss: null });
+  }
+  expect(workers).toHaveLength(1);
+  if (phase === 'halt') expect(errors).not.toHaveBeenCalled();
+  else expect(errors).toHaveBeenCalledExactlyOnceWith('Runs waiting for environment inspection', id, failure);
+  expect(f.service['attempts'].size).toBe(0);
+  expect(f.local.environments.get(id)?.state).toBe('paused');
+  expect(f.service.run(runId).env_state).toBe('paused');
+  expect(allocation(id)).toMatchObject({ operation: null });
+});
+
+it.each(['create', 'recreate', 'resume'] as const)('quiesces an interrupted %s before dispatch or deletion', async operation => {
+  const waiting = operation === 'create' ? undefined : await waitingTask('approval', false, true);
+  if (operation === 'recreate') await f.service['pausedEnvironments']()[0].reclaim();
+  const entered = Promise.withResolvers<string>();
+  const release = Promise.withResolvers<void>();
+  if (operation === 'resume') {
+    const gate = holdResume(waiting!.id);
+    void gate.entered.then(() => entered.resolve(waiting!.id));
+    void release.promise.then(gate.release);
+  } else {
+    const create = f.local.create.bind(f.local);
+    vi.spyOn(f.local, 'create').mockImplementationOnce(async (...args) => {
+      expect.soft(allocation(args[0])).toMatchObject({ operation });
+      const handle = await create(...args);
+      entered.resolve(args[0]);
+      await release.promise;
+      return handle;
+    });
+  }
+  vi.spyOn(f.local, 'destroy').mockRejectedValue(new Error('Busy'));
+  if (waiting) waiting.answer(f.service);
+  else await f.desk.client.call('tasks.create', { ...goalParams(f), goal: undefined });
+  const id = await entered.promise;
+  const runId = f.service.activeRun(id)!.id;
+  if (operation === 'resume') {
+    const opening = new Set(f.service['work']);
+    f.service.stopConversation(id);
+    await Promise.all([...f.service['work']].filter(task => !opening.has(task)));
+    expect(f.service.run(runId).state).toBe('stopped');
+  }
+  // The next daemon sees the committed database and the container before the reply arrives.
+  const stopped = f.service.halt();
+  try {
+    resetGoalDriverForTest();
+    const service = await f.start(f.store, f.events, 'test', undefined, true);
+    try {
+      await advance(0, service);
+      expect(service['attempts'].size).toBe(0);
+      expect(f.local.environments.get(id)?.state).toBe('paused');
+      expect(allocation(id)).toMatchObject({ state: operation === 'recreate' ? 'ready' : 'deleting', operation: null, last_status: 'paused' });
+    } finally { await service.halt(); }
+  } finally {
+    release.resolve();
+    await stopped;
+  }
+});
+
+it('pauses a waiting environment on deletion before the file sweep begins', async () => {
+  const { id, runId, original } = await waitingTask('approval', false, true);
+  await (await f.local.open(id)).resume();
+  const status = vi.spyOn(f.local, 'status');
+  const sweep = await revokeTask(id, 'delete');
+  await advance();
+  expect(status).toHaveBeenCalledWith(id, { workspace: original.workspace, imageKind: original.imageKind, imageVersion: original.imageVersion });
+  expect(f.local.environments.get(id)?.state).toBe('paused');
+  expect(f.service.run(runId)).toMatchObject({ state: 'stopped', env_state: 'paused' });
+  await sweep();
+  expect(allocation(id)).toBeUndefined();
+});
+
+it('grants the resumed run to its new attempt alone', async () => {
+  const { id, workers, runId, answer } = await waitingTask('approval', false);
+  answer(f.service);
+  await advance();
+  expect(f.service.activeRun(id)?.id).toBe(runId);
+  const list = { op: 'list', path: { root: 'workspace', path: '' } };
+  await expect(workers[0].handler.request('env.file', list)).rejects.toMatchObject({ code: -32603 });
+  await expect(workers[0].handler.request('state.save', { expectedRevision: 0, state: { status: 'running' } }))
+    .rejects.toMatchObject({ code: -32603 });
+  expect(await workers[1].handler.request('env.file', list)).toEqual({ entries: [] });
+  await workers[1].handler.request('run.settled', { stopReason: 'completed', roundsUsed: 1 });
+  await expect(workers[1].handler.request('env.file', list)).rejects.toMatchObject({ code: -32603 });
+  workers[1].exit.resolve(0);
+  await advance();
+});
+
+it('does not resume a paused layer when shutdown interrupts inspection', async () => {
+  const { id, workers, answer } = await waitingTask('approval', false);
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const status = f.local.status.bind(f.local);
+  vi.spyOn(f.local, 'status').mockImplementationOnce(async target => {
+    const state = await status(target);
+    entered.resolve();
+    await release.promise;
+    return state;
+  });
+  answer(f.service);
+  await entered.promise;
+  const halted = f.service.halt();
+  release.resolve();
+  await halted;
+  expect(workers).toHaveLength(1);
+  expect(f.local.log).not.toContain('resume:' + id);
+  expect(f.local.environments.get(id)?.state).toBe('paused');
+});
+
+it.each(['halt', 'stop', 'halt with a lost reply'])('preserves a ready layer during %s while resume is returning', async action => {
+  const { id, runId, workers, marker, answer } = await waitingTask('approval', false, true);
+  const destroy = vi.spyOn(f.local, 'destroy');
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const handle = f.service['handles'].get(id)!;
+  const resume = handle.resume.bind(handle);
+  vi.spyOn(handle, 'resume').mockImplementationOnce(async () => {
+    await resume();
+    entered.resolve();
+    await release.promise;
+    if (action === 'halt with a lost reply') throw new Error('Resume reply lost');
+  });
+  answer(f.service);
+  await entered.promise;
+  const halting = action === 'stop' ? undefined : f.service.halt();
+  try {
+    if (!halting) await stopTask(id);
+    expect(f.store.db.prepare('SELECT state FROM task_environments WHERE conversation_id=?').get(id)).toEqual({ state: 'ready' });
+  } finally { release.resolve(); }
+  if (!halting) {
+    await advance();
+    expect(f.service.run(runId)).toMatchObject({ state: 'stopped', env_state: 'none' });
+    expect(f.local.log.filter(entry => entry === 'pause:' + id)).toHaveLength(2);
+    expect(destroy).toHaveBeenCalledOnce();
+    return;
+  }
+  await halting;
+  expect(f.local.environments.get(id)?.state).toBe('paused');
+  expect(f.store.db.prepare('SELECT state FROM task_environments WHERE conversation_id=?').get(id)).toEqual({ state: 'ready' });
+  await restart(async service => {
+    await advance(0, service);
+    expect(destroy).not.toHaveBeenCalled();
+    expect(readFileSync(marker, 'utf8')).toBe('kept');
+    expect(service.activeRun(id)?.id).toBe(runId);
+    expect(workers).toHaveLength(2);
+    expect(workers[1].mode).toBe('resume');
+  });
+});
+
+it.each([
+  ['approval', true, 'upgrade', 4], ['approval', true, 'test', 8], ['approval', true, 'test', 2],
+  ['question', false, 'upgrade', 8], ['localStep', true, 'upgrade', 8],
+] as const)('retains the waiting %s layer across restart (reclaimed=%s, image=%s, memory=%i)', async (kind, reclaim, image, memory) => {
+  const { id, runId, original, marker, answer } = await waitingTask(kind, reclaim);
+  const create = vi.spyOn(f.local, 'create');
+  await restart(async service => {
+    await advance(0, service);
+    expect(f.store.db.prepare('SELECT state FROM task_environments WHERE conversation_id=?').get(id)).toEqual({ state: 'ready' });
+    expect(readFileSync(marker, 'utf8')).toBe('kept');
+    answer(service);
+    await advance(0, service);
+    expect(service.run(runId)).toMatchObject({ state: 'running', env_state: 'running' });
+    const current = reclaim ? { ...original, limits: { ...original.limits, memoryBytes: Math.min(memory - 1, 4) * 1024 ** 3 } } : original;
+    expect(service.environmentOptions(id)).toEqual(current);
+    expect(JSON.parse(String(allocation(id)?.options))).toEqual(current);
+    if (reclaim) expect(create).toHaveBeenCalledExactlyOnceWith(id, { ...current, layer: 'existing' });
+    else expect(create).not.toHaveBeenCalled();
+    expect(readFileSync(marker, 'utf8')).toBe('kept');
+  }, image, memory * 1024 ** 3);
+});
+
+it('pauses a recreated handle returned after shutdown during approval resumption', async () => {
+  const { id, runId, workers, answer, marker } = await waitingTask('approval', true, true);
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const create = f.local.create.bind(f.local);
+  vi.spyOn(f.local, 'create').mockImplementationOnce(async (...args) => {
+    const handle = await create(...args);
+    entered.resolve();
+    await release.promise;
+    return handle;
+  });
+  answer(f.service);
+  await entered.promise;
+  const halted = f.service.halt();
+  release.resolve();
+  await halted;
+  expect(workers).toHaveLength(2);
+  expect(allocation(id)).toMatchObject({ state: 'ready', operation: null, last_status: 'paused' });
+  expect(f.local.environments.get(id)?.state).toBe('paused');
+  const destroy = vi.spyOn(f.local, 'destroy');
+  await restart(async service => {
+    await advance(0, service);
+    expect(destroy).not.toHaveBeenCalled();
+    expect(service.activeRun(id)?.id).toBe(runId);
+    expect(readFileSync(marker, 'utf8')).toBe('kept');
+    expect(workers).toHaveLength(3);
+    expect(workers[2].mode).toBe('resume');
+  });
 });
 
 it('stops the background command process group when a task releases its environment', async () => {
@@ -732,26 +2006,60 @@ it('logs alternating removal errors once per message per hour', async () => {
   expect(log.mock.calls.map(call => call[2].message)).toEqual(['busy', 'locked']);
 });
 
-async function uploadedTask() {
+function seedUpload(store = f.store) {
   const id = handoffToCloudFixture.params.conversationId;
-  f.store.db.prepare(`INSERT INTO conversations(id,title,location,workspace_kind,workspace_id,permission_mode,model,status,created_at,updated_at)
-    VALUES(?, 'Notes', 'cloud', 'upload', 'upload-1', 'standard', ?, 'idle', 1, 1)`).run(id, JSON.stringify({ providerId: 'p', modelId: 'm' }));
+  mkdirSync(join(store.dataDir, 'workspaces', 'upload-1'), { recursive: true });
+  store.db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,workspace_kind,workspace_id,permission_mode,model,status,created_at,updated_at)
+    VALUES(?, 'Notes', 'cloud', ${DATA_EPOCH_SQL}, 'upload', 'upload-1', 'standard', ?, 'idle', 1, 1)`).run(id, JSON.stringify({ providerId: 'p', modelId: 'm' }));
+  return id;
+}
+
+async function restoredUpload(undo: boolean, sameFolder = false) {
+  const source = testStore();
+  const { store, clock } = source;
+  createServerIdentity(store);
+  const id = seedUpload(store);
+  if (sameFolder) {
+    store.db.prepare("UPDATE conversations SET workspace_kind='empty',workspace_id=id WHERE id=?").run(id);
+    mkdirSync(join(store.dataDir, 'workspaces', id));
+  }
+  const scratch = fs.mkdtempSync(join(store.dataDir, 'snapshot-'));
+  const staged = fs.mkdtempSync(join(store.dataDir, 'verified-'));
+  const file = join(scratch, 'payload.gz');
+  const info = { originalSize: 0, manifestSha256: '' };
+  await pipeline(createPayload(store, scratch, !undo, '1', info), createGzip(), fs.createWriteStream(file));
+  await unpackPayload(fs.createReadStream(file), staged, info.originalSize, !undo);
+  prepareRestoreDatabase(store, staged, undo);
+  const copy = openStore(join(staged, 'abu.db'), clock);
+  await f.close();
+  f = await open({ mountWorkspace: true }, {
+    ...source, store: copy, dispose: () => { copy.close(); source.dispose(); },
+  });
+  return id;
+}
+
+async function uploadedTask() {
+  const id = seedUpload();
   f.service.enqueue({ conversationId: id, source: 'user', message: 'Notes', hidden: false });
   await advance();
   return id;
 }
 
-async function returnWithEmptyWorkspace() {
+async function returnWithEmptyWorkspace(reclaim = false) {
   const { conversationId: id, package: packet } = methods['handoff.toCloud'].params.parse(handoffToCloudFixture.params);
   const deviceId = f.desk.device.deviceId;
   const requestId = newRequestId();
-  const ready = Promise.withResolvers<void>();
-  const off = f.events.listen(event => { if (event.type === 'handoff.pendingChanged') ready.resolve(); });
-  try {
-    await f.desk.client.call('handoff.toDevice.request', { conversationId: id, locationRevision: 0, deviceId, clientRequestId: requestId });
-    await ready.promise;
-  } finally { off(); }
-  expect(await f.desk.client.call('handoff.toDevice.complete', { conversationId: id, requestId, clientRequestId: newRequestId() })).toEqual({ ok: true });
+  if (reclaim) {
+    expect(await f.desk.client.call('handoff.reclaim', { conversationId: id, clientRequestId: requestId })).toEqual({ ok: true });
+  } else {
+    const ready = Promise.withResolvers<void>();
+    const off = f.events.listen(event => { if (event.type === 'handoff.pendingChanged') ready.resolve(); });
+    try {
+      await f.desk.client.call('handoff.toDevice.request', { conversationId: id, locationRevision: 0, deviceId, clientRequestId: requestId });
+      await ready.promise;
+    } finally { off(); }
+    expect(await f.desk.client.call('handoff.toDevice.complete', { conversationId: id, requestId, clientRequestId: newRequestId() })).toEqual({ ok: true });
+  }
   expect(await f.desk.client.call('handoff.toCloud', {
     conversationId: id, locationRevision: locationRevision(f.store, id), clientRequestId: newRequestId(), origin: { deviceId },
     package: { ...packet, goal: null, queuedInputs: undefined },
@@ -771,28 +2079,26 @@ it('retains the old binding when a round trip completes before the terminal file
     await returnWithEmptyWorkspace();
   } finally { gate.release(); }
   await advance();
-  expect(destroy.mock.calls).toEqual([[id, original]]);
+  expect(destroy.mock.calls).toEqual([[id, environmentParameters(original)]]);
   expect(create).toHaveBeenCalledWith(id, expect.objectContaining({ workspace: { kind: 'empty', id } }));
   expect(f.service.activeRun(id)?.state).toBe('running');
 });
 
-it.each(['retry', 'restart', 'conversation deletion'])('checks the original Docker mounts after a round trip through the desktop on %s', async mode => {
-  const workers = observeWorkers();
-  const id = await uploadedTask();
-  const original = f.service.environmentOptions(id);
+async function checkDockerBinding(id: string, original: EnvironmentOptions, differentTask = false) {
   const total = 4 * 1024 ** 3;
   const mount = { volume: 'data' };
   const docker = new DockerDriver('runsc', total, true, mount, 'unused', f.store.dataDir);
   const args = dockerCreateArgs(id, 'runsc', original.imageVersion, 'task', original.workspace, total, true, mount);
   const mounts = [
-    { Type: 'volume' as const, Source: 'data', Target: '/workspace', VolumeOptions: { Subpath: 'workspaces/upload-1' } },
+    { Type: 'volume' as const, Source: 'data', Target: '/workspace', VolumeOptions: { Subpath: 'workspaces/' + original.workspace.id } },
     { Type: 'volume' as const, Source: 'data', Target: '/opt/abu-skills', ReadOnly: true, VolumeOptions: { Subpath: `envs/${id}/skills` } },
     { Type: 'volume' as const, Source: 'data', Target: '/usr/local/bin/envd', ReadOnly: true, VolumeOptions: { Subpath: 'images/test/envd' } },
   ];
   const engine = docker as unknown as { readContainer: DockerDriver['readContainer']; command: DockerDriver['command'] };
-  vi.spyOn(engine, 'readContainer').mockResolvedValue({
+  const inspected = {
     Id: 'a'.repeat(64), State: { Status: 'paused' },
-    Config: { Image: 'abu-task:test', Labels: { 'org.abu.environment': id, 'org.abu.binding': JSON.stringify(args) } },
+    Config: { Image: 'abu-task:test', Labels: { 'org.abu.environment': differentTask ? 'other' : id,
+      'org.abu.binding': JSON.stringify(args), 'org.abu.workspaceKind': original.workspace.kind } },
     HostConfig: {
       Runtime: 'runsc', Privileged: false, CapDrop: ['CAP_ALL'], CapAdd: null, SecurityOpt: ['no-new-privileges'],
       NetworkMode: 'none', NanoCpus: 2e9, Memory: original.limits.memoryBytes, MemorySwap: original.limits.memoryBytes,
@@ -800,15 +2106,151 @@ it.each(['retry', 'restart', 'conversation deletion'])('checks the original Dock
     },
     NetworkSettings: { Networks: { none: {} } },
     Mounts: mounts.map(m => ({ Type: 'volume', Name: 'data', Source: 'data', Destination: m.Target, RW: !m.ReadOnly })),
-  });
-  const command = vi.spyOn(engine, 'command').mockRejectedValue(new Error('Busy'));
-  expect(await docker.status(id, original)).toBe('paused');
+  };
+  vi.spyOn(engine, 'readContainer').mockResolvedValue(inspected);
+  const command = vi.spyOn(engine, 'command').mockResolvedValue('');
+  expect(await docker.status(id, original)).toBe(differentTask ? 'foreign' : 'paused');
   const local: EnvDriver = f.local;
   const remove = local.destroy.bind(local);
   const destroy = vi.spyOn(local, 'destroy').mockImplementation(async (target, options) => {
-    await docker.destroy(target, options);
+    if (target === id) await docker.destroy(target, options);
     await remove(target);
   });
+  return { docker, command, destroy, inspected };
+}
+
+it.each(['changed workspace', 'different task'] as const)('diagnoses a legacy flag with a %s once per hour across restarts', async kind => {
+  const id = seedUpload();
+  const { command, destroy } = await checkDockerBinding(id, f.service.environmentOptions(id), kind === 'different task');
+  if (kind === 'changed workspace') f.store.db.prepare("UPDATE conversations SET workspace_kind='empty',workspace_id=id WHERE id=?").run(id);
+  const key = 'run:remove-environment:' + id;
+  f.store.db.prepare("INSERT INTO settings(key,value,updated_at) VALUES(?,'true',1)").run(key);
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  await restart(async service => {
+    service.enqueue({ conversationId: id, source: 'user', message: 'Continue', hidden: false });
+    await advance(30_000, service);
+    expect(service.activeRun(id)?.state).toBe('queued');
+    expect(destroy.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(command).not.toHaveBeenCalled();
+    expect(log).toHaveBeenCalledExactlyOnceWith(expect.stringMatching(/original.*parameters.*manually.*ownership/i), id,
+      expect.objectContaining({ message: kind === 'changed workspace' ? 'Environment binding changed' : 'Unexpected Docker container' }));
+  });
+  await restart(async service => {
+    await advance(0, service);
+    expect(log).toHaveBeenCalledOnce();
+    await advance(3_600_000, service);
+    expect(log).toHaveBeenCalledTimes(2);
+    expect(log.mock.calls[1][0]).toEqual(log.mock.calls[0][0]);
+    expect(command).not.toHaveBeenCalled();
+    expect(f.store.db.prepare('SELECT state FROM task_environments WHERE conversation_id=?').get(id)).toEqual({ state: 'deleting' });
+  });
+});
+
+for (const driver of ['local', 'Docker']) {
+  it.each([
+    ['creating', false, false], ['creating', true, false], ['completed', true, false],
+    ['aborted', true, false], ['aborted', false, false], ['completed', true, true],
+  ] as const)('replaces the %s allocation after a round trip (reclaim=%s, same folder=%s) with ' + driver, async (phase, reclaim, sameFolder) => {
+    const id = await restoredUpload(phase === 'aborted', sameFolder);
+    const workers = observeWorkers();
+    const original = f.service.environmentOptions(id);
+    const binding = driver === 'Docker' ? await checkDockerBinding(id, original) : undefined;
+    const destroy = binding?.destroy ?? vi.spyOn(f.local, 'destroy');
+    const create = f.local.create.bind(f.local);
+    const creating = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const allocations = vi.spyOn(f.local, 'create');
+    if (phase === 'creating') allocations.mockImplementationOnce(async (...args) => {
+      const handle = await create(...args);
+      creating.resolve();
+      await release.promise;
+      return handle;
+    });
+    const runId = f.service.enqueue({ conversationId: id, source: 'user', message: 'Notes', hidden: false });
+    const gate = phase === 'creating' ? { entered: creating.promise, release: release.resolve } : delayCleanup();
+    try {
+      if (phase !== 'creating') {
+        await advance();
+        await settle(workers[0], phase);
+      }
+      await gate.entered;
+      if (phase === 'creating') await stopTask(id);
+      expect(f.service.run(runId).state).toBe(phase === 'completed' ? 'finished' : 'stopped');
+      expect(f.local.environments.get(id)?.workspace).toBe(join(f.store.dataDir, 'workspaces', original.workspace.id));
+      if (binding) {
+        const local: RuntimeEnvDriver = f.local;
+        vi.spyOn(local, 'status').mockImplementation(binding.docker.status.bind(binding.docker));
+      }
+      await returnWithEmptyWorkspace(reclaim);
+      expect(allocations).toHaveBeenCalledOnce();
+      expect(f.store.db.prepare('SELECT state FROM task_environments WHERE conversation_id=?').get(id)).toEqual({ state: 'deleting' });
+    } finally { gate.release(); }
+    await advance();
+    expect(f.service.activeRun(id)?.state).toBe('running');
+    expect(f.service.pendingHandoffInputs(id)).toEqual([]);
+    expect(destroy.mock.calls).toEqual([[id, environmentParameters(original)]]);
+    expect(allocations.mock.invocationCallOrder[1]).toBeGreaterThan(destroy.mock.invocationCallOrder[0]);
+    expect(f.local.environments.get(id)?.workspace).toBe(join(f.store.dataDir, 'workspaces', id));
+    if (binding) expect(binding.command).toHaveBeenCalledWith(['rm', '--force', 'a'.repeat(64)]);
+  });
+
+  it('retries a failed restore independently across two restarts with ' + driver, async () => {
+    const id = await restoredUpload(false);
+    const workers = observeWorkers();
+    const original = f.service.environmentOptions(id);
+    const binding = driver === 'Docker' ? await checkDockerBinding(id, original) : undefined;
+    const create = f.local.create.bind(f.local);
+    vi.spyOn(f.local, 'create').mockImplementationOnce(async (...args) => {
+      await create(...args);
+      throw new Error('Handshake');
+    });
+    const destroy = binding?.destroy ?? vi.spyOn(f.local, 'destroy');
+    const failure = binding?.command ?? destroy;
+    failure.mockRejectedValue(new Error('Busy'));
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    f.service.enqueue({ conversationId: id, source: 'user', message: 'Notes', hidden: false });
+    await advance();
+    expect(runEvents(id).at(-1)).toBe('failed');
+    await returnWithEmptyWorkspace(true);
+    await advance();
+    await f.service.halt();
+    await expect(f.service.disposeRestoreEnvironments()).rejects.toThrow('Busy');
+    await restart(async service => {
+      await advance(0, service);
+      expect(service.activeRun(id)?.state).toBe('queued');
+    });
+    await restart(async service => {
+      await advance(0, service);
+      expect(service.activeRun(id)?.state).toBe('queued');
+      const other = 'other-task';
+      mkdirSync(join(f.store.dataDir, 'workspaces', other));
+      f.store.db.prepare(`INSERT INTO conversations(id,title,location,status,permission_mode,model,created_at,updated_at)
+        VALUES(?,'Other','cloud','idle','standard',?,1,1)`).run(other, JSON.stringify({ providerId: 'p', modelId: 'm' }));
+      service.enqueue({ conversationId: other, source: 'user', message: 'Other', hidden: false });
+      await advance(0, service);
+      expect(service.activeRun(other)?.state).toBe('running');
+      expect(workers).toHaveLength(1);
+      if (binding) binding.command.mockResolvedValue('');
+      else destroy.mockImplementation(target => LocalEnvDriver.prototype.destroy.call(f.local, target));
+      await advance(30_000, service);
+      expect(needsEnvironmentCleanup(f.store, id)).toBe(false);
+      expect(service.activeRun(id)?.state).toBe('queued');
+      await settle(workers[0], 'completed');
+      await advance(0, service);
+      expect(service.activeRun(id)?.state).toBe('running');
+      expect(workers).toHaveLength(2);
+    });
+    for (const call of destroy.mock.calls.filter(([target]) => target === id)) expect(call).toEqual([id, environmentParameters(original)]);
+    expect(log.mock.calls.filter(call => call[1] === id)).toHaveLength(1);
+  });
+}
+
+it.each(['retry', 'restart', 'conversation deletion'])('checks the original Docker mounts after a round trip through the desktop on %s', async mode => {
+  const workers = observeWorkers();
+  const id = await uploadedTask();
+  const original = f.service.environmentOptions(id);
+  const { docker, command, destroy } = await checkDockerBinding(id, original);
+  command.mockRejectedValue(new Error('Busy'));
   vi.spyOn(console, 'error').mockImplementation(() => {});
   await settle(workers[0], 'completed');
   await advance();
@@ -819,7 +2261,9 @@ it.each(['retry', 'restart', 'conversation deletion'])('checks the original Dock
   await advance();
   const current = f.service.environmentOptions(id);
   expect(current.workspace).toEqual({ kind: 'empty', id });
-  expect(await docker.status(id, current)).toBe('foreign');
+  expect(await docker.status(id, current)).toEqual({ status: 'changed', recorded: {
+    workspace: original.workspace, imageKind: original.imageKind, imageVersion: original.imageVersion,
+  } });
   expect(f.service.activeRun(id)?.state).toBe('queued');
   command.mockResolvedValue('');
   if (mode === 'conversation deletion') {
@@ -838,7 +2282,7 @@ it.each(['retry', 'restart', 'conversation deletion'])('checks the original Dock
     else await check(f.service);
   }
   expect(needsEnvironmentCleanup(f.store, id)).toBe(false);
-  for (const call of destroy.mock.calls) expect(call).toEqual([id, original]);
+  for (const call of destroy.mock.calls) expect(call).toEqual([id, environmentParameters(original)]);
   expect(command).toHaveBeenLastCalledWith(['rm', '--force', 'a'.repeat(64)]);
 });
 
@@ -851,16 +2295,17 @@ it('commits the cleanup marker before destroy and clears it atomically with the 
     pending.push(needsEnvironmentCleanup(f.store, target));
     await remove(target);
   });
-  vi.spyOn(console, 'error').mockImplementation(() => {});
-  f.store.db.exec(`CREATE TEMP TRIGGER hold_cleanup BEFORE DELETE ON settings
-    WHEN OLD.key LIKE '${environmentCleanupPrefix}%' BEGIN SELECT RAISE(ABORT,'interrupted'); END`);
+  const fatal = vi.spyOn(storeProcess, 'fatal').mockImplementation(() => {});
+  f.store.db.exec(`CREATE TEMP TRIGGER hold_cleanup BEFORE DELETE ON task_environments
+    BEGIN SELECT RAISE(ABORT,'interrupted'); END`);
   await settle(workers[0], 'completed');
-  await advance();
+  while (f.service['work'].size) await Promise.allSettled(f.service['work']);
+  expect(fatal).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ name: 'StorageFailure', cause: expect.objectContaining({ message: 'interrupted' }) }));
   expect(pending).toEqual([true]);
   expect(needsEnvironmentCleanup(f.store, id)).toBe(true);
   expect(f.service.run(runId).env_state).toBe('paused');
   f.store.db.exec('DROP TRIGGER hold_cleanup');
-  await advance(30_000);
+  await restart(async service => advance(0, service));
   expect(pending).toEqual([true, true]);
   expect(needsEnvironmentCleanup(f.store, id)).toBe(false);
   expect(f.service.run(runId).env_state).toBe('none');
@@ -887,7 +2332,7 @@ it('removes a new layer after the startup handshake fails and retries on restart
   const create = f.local.create.bind(f.local);
   let registered: unknown;
   vi.spyOn(f.local, 'create').mockImplementationOnce(async (...args) => {
-    registered = JSON.parse(String(f.store.db.prepare('SELECT value FROM settings WHERE key=?').get(environmentCleanupPrefix + args[0])!.value));
+    registered = JSON.parse(String(f.store.db.prepare("SELECT options FROM task_environments WHERE conversation_id=? AND state='creating'").get(args[0])!.options));
     const handle = await create(...args);
     await handle.reclaim();
     throw new Error('Task handshake failed');
@@ -1129,7 +2574,7 @@ it('starts the committed attempt even when onChange throws', async () => {
   expect(workers).toHaveLength(2);
 });
 
-it('starts a recovered attempt when running delivery fails during settings sync', async () => {
+it('starts a recovered attempt when running delivery fails after the environment check', async () => {
   const workers = observeWorkers();
   const { conversationId } = await createGoalTask(f);
   await advance();
@@ -1142,8 +2587,11 @@ it('starts a recovered attempt when running delivery fails during settings sync'
       throw new TypeError('running delivery');
     });
     f.sync.ready = true;
-    expect(() => service.settingsSynced()).toThrow(AggregateError);
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    service.settingsSynced();
+    expect(service.activeRun(conversationId)?.state).toBe('queued');
     await advance(0, service);
+    expect(log).toHaveBeenCalledWith('[store] Detached observer failed:', expect.objectContaining({ message: 'running delivery' }));
     expect(service.activeRun(conversationId)?.state).toBe('running');
     expect(workers).toHaveLength(2);
   });
@@ -1191,13 +2639,411 @@ it('waits for an in-flight measurement and discards it when the conversation is 
   expect(f.service['handles'].has(conversationId)).toBe(false);
 });
 
-it('propagates an environment service outage during restart', async () => {
+it('queues only the conversation awaiting startup inspection until the retry succeeds', async () => {
   observeWorkers();
-  await createGoalTask(f);
+  const { id, runId } = await ordinaryTask();
+  await f.service.halt();
+  vi.spyOn(f.local, 'status').mockRejectedValueOnce(new Error('Environment service unavailable'));
+  await restart(async service => {
+    await advance(0, service);
+    expect(service.run(runId).state).toBe('queued');
+    expect(allocation(id)).toMatchObject({ state: 'ready' });
+    await advance(30_000, service);
+    expect(service.run(runId).state).toBe('running');
+  });
+});
+
+describe('shutdown admission', () => {
+  it('refuses new messages, approvals and repeated deletion requests immediately', async () => {
+    const { id, runId } = await waitingTask('approval', false, true);
+    const item = pendingItems(f.store, runId)[0];
+    registerStorageMethods(f.router, f.store, f.service, f.local, localSpaceMeter(f.store.dataDir));
+    const remove = { id, clientRequestId: newRequestId() };
+    f.service.beginShutdown();
+    const results = await Promise.allSettled([
+      f.desk.client.call('tasks.send', { conversationId: ID, message: 'Next', clientRequestId: newRequestId() }),
+      f.desk.client.call('approvals.decide', { approvalId: item.id, revision: item.revision, allow: true, clientRequestId: newRequestId() }),
+      f.desk.client.call('conversations.delete', remove),
+      f.desk.client.call('conversations.delete', remove),
+    ]);
+    for (const result of results) expect(result).toMatchObject({ status: 'rejected', reason: { code: -32003 } });
+    expect(f.service.run(runId).state).toBe('waiting');
+    expect(f.store.db.prepare('SELECT deleted_at FROM conversations WHERE id=?').get(id)?.deleted_at).toBeNull();
+  });
+
+  it('acknowledges a committed deletion when shutdown precedes cleanup and resumes it on restart', async () => {
+    const { id, marker } = await waitingTask('approval', false, true);
+    registerStorageMethods(f.router, f.store, f.service, f.local, localSpaceMeter(f.store.dataDir));
+    f.store.db.function('shutdown_after_delete', () => {
+      f.store.afterCommit(() => f.service.beginShutdown());
+      return 1;
+    });
+    f.store.db.exec('CREATE TEMP TRIGGER closing AFTER UPDATE OF deleted_at ON conversations BEGIN SELECT shutdown_after_delete(); END');
+    await expect(f.desk.client.call('conversations.delete', { id, clientRequestId: newRequestId() })).resolves.toEqual({ ok: true });
+    expect(allocation(id)?.state).toBe('deleting');
+    await restart(async service => {
+      await advance(0, service);
+      const sweep = registerStorageMethods(new MethodRouter(), service.store, service, f.local, localSpaceMeter(service.store.dataDir));
+      await sweep();
+      expect(allocation(id)).toBeUndefined();
+      expect(existsSync(marker)).toBe(false);
+    });
+  });
+
+  it('releases a handoff boundary and listener and retains the request for resumeHandoffs', async () => {
+    observeWorkers();
+    const { id, runId } = await ordinaryTask();
+    const service = f.service;
+    const listeners = service['listeners'].size;
+    const stopping = vi.spyOn(service, 'stopForHandoff');
+    await moveBack(id);
+    await advance();
+    const pending = pendingHandoff(f.store, id)!;
+    expect(service['handoffBoundaries'].has(id)).toBe(true);
+    let done = false;
+    void stopping.mock.results[0].value.then(() => { done = true; });
+    service.beginShutdown();
+    await f.registry.quiesce();
+    await service.halt();
+    expect(done).toBe(true);
+    expect(service['handoffBoundaries'].has(id)).toBe(false);
+    expect(service['listeners'].size).toBeLessThanOrEqual(listeners);
+    expect(service.run(runId).state).toBe('running');
+    expect(pendingHandoff(f.store, id)).toEqual(pending);
+    await restart(async next => {
+      const resume = registerHandoffMethods(new MethodRouter(), next.store, () => next, createEventLog(next.store), f.changes);
+      const boundary = vi.spyOn(next, 'stopForHandoff');
+      resume();
+      expect(boundary).toHaveBeenCalledWith(id, expect.any(Function));
+      await expect(boundary.mock.results[0].value).resolves.toBe(true);
+      await advance(0, next);
+      expect(pendingHandoff(next.store, id)?.id).toBe(pending.id);
+      expect(next.store.db.prepare('SELECT value FROM settings WHERE key=?').get('handoff:ready:' + id)?.value).toBe('ready');
+    });
+  });
+});
+
+it.each(['daemon shutdown', 'backup restore'])('stops startup retries before %s waits for a storage deletion', async phase => {
+  const workers = observeWorkers();
+  const { id, runId } = await ordinaryTask();
+  await f.service.halt();
+  resetGoalDriverForTest();
+  const { dataDir, db } = f.store;
+  const { deviceId } = f.desk.device;
+  const migrate = createMigration(f.store, async () => { throw new Error('Unexpected connector probe'); });
+  await migrate(deviceId, {
+    clientRequestId: newRequestId(), preferences: { hlc: { time: f.clock(), counter: 0, deviceId }, values: { language: 'en-US' } },
+  });
+  db.exec("INSERT INTO conversations(id,title,location,status,created_at,updated_at) VALUES('other','Other','cloud','waiting',1,2)");
+  const options = f.service.environmentOptions('other');
+  await f.local.create('other', options);
+  db.prepare("INSERT INTO task_environments(env_id,conversation_id,options,state) VALUES('other','other',?,'ready')").run(JSON.stringify(options));
+  db.exec("UPDATE conversations SET deleted_at=3 WHERE id='other'");
+  const removal = holdRemoval();
+  let unavailable = true;
+  const inspections = vi.spyOn(f.local, 'status').mockImplementation(async target => {
+    if (target === id && unavailable) {
+      unavailable = false;
+      throw new Error('Environment service unavailable');
+    }
+    return LocalEnvDriver.prototype.status.call(f.local, target);
+  });
+  vi.spyOn(linkServices, 'startLinkServices').mockImplementation(async ({ store, identity }) => ({
+    endpointId: identity.endpointId, router: new MethodRouter(), registry: new SessionRegistry(),
+    events: createEventLog(store), transfers: new TransferRegistry(store.now), stop: async () => {},
+  }));
+  vi.spyOn(PairingService.prototype, 'startEntry').mockResolvedValue({ port: 0, close: async () => {} });
+  vi.spyOn(adminSocket, 'prepareAdminDirectory').mockReturnValue(1);
+  vi.spyOn(adminSocket, 'startAdminSocket').mockResolvedValue({ close: async () => {} });
+  const backups = vi.spyOn(backupOperations, 'registerBackupOperations');
+  const daemon = await startDaemon({
+    dataDir, adminSocket: join(dataDir, 'admin.sock'), port: 0, versions: linkServices.defaultVersions('0.63.0'),
+    restart: vi.fn(),
+    runs: {
+      envDriver: () => f.local, connectorDriver: async () => new LocalConnectorDriver(join(dataDir, 'connectors')),
+      imageVersion: 'test', workerPath: join(dataDir, 'worker.mjs'), resourceDir: dataDir,
+    },
+  });
+  const service = daemon.services().runs!;
+  await removal.entered;
+  const { link, store } = daemon.services();
+  const desk = await openFileSession(store, { ...link, name: 'shutdown' });
+  const finish = link.registry.beginActivity();
+  const stopping = phase === 'daemon shutdown' ? daemon.stop() : backups.mock.calls[0][3]({
+    device: f.desk.device, session: f.registry.sessions()[0], afterReply: vi.fn(),
+  }).stopRuns();
+  try {
+    expect(link.registry.quiescing).toBe(true);
+    await expect(desk.client.call('conversations.delete', { id, clientRequestId: newRequestId() })).rejects.toMatchObject({ code: -32003 });
+    expect(service['freeSlots']()).toBe(0);
+    await advance(30_000, service);
+    expect(service.run(runId).state).toBe('queued');
+    expect(service['attempts'].size).toBe(0);
+    expect(workers).toHaveLength(1);
+    expect(inspections.mock.calls.filter(([target]) => target === id)).toHaveLength(1);
+    removal.release();
+    await advance(0, service);
+    expect(service['halting']).toBeUndefined();
+  } finally {
+    await desk.close();
+    finish();
+    removal.release();
+    await stopping;
+    if (phase === 'backup restore') await daemon.stop();
+  }
+  expect(allocation('other')).toBeUndefined();
+  if (phase === 'backup restore') expect(allocation(id)).toBeUndefined();
+  else expect(allocation(id)).toMatchObject({ state: 'ready' });
+});
+
+it('waits for a run state write before killing its worker during shutdown', async () => {
+  const worker = controlledWorker();
+  const { runId } = await ordinaryTask();
+  const handler = await worker.started.promise;
+  const states = f.service['runStates'];
+  const save = states.save.bind(states);
+  const release = Promise.withResolvers<void>();
+  vi.spyOn(states, 'save').mockImplementationOnce(async (...args) => {
+    await release.promise;
+    return save(...args);
+  });
+  const saving = saveRetryableError(handler);
+  const kill = vi.spyOn(f.service['attempts'].get(runId)!.worker!, 'kill');
+  const stopping = f.service.halt();
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(kill).not.toHaveBeenCalled();
+  } finally {
+    release.resolve();
+    await Promise.all([saving, stopping]);
+  }
+  expect(kill).toHaveBeenCalledOnce();
+  expect(states.revision(runId)).toBe(1);
+});
+
+it('keeps an unanswered startup inspection out of the slot count and resumes other conversations', async () => {
+  const workers = observeWorkers();
+  const first = await ordinaryTask();
+  const { conversationId } = await f.desk.client.call('tasks.create', { ...goalParams(f), goal: undefined });
+  expect(f.service.activeRun(conversationId)?.state).toBe('queued');
+  await f.service.halt();
+  resetGoalDriverForTest();
+  const release = Promise.withResolvers<void>();
+  const status = f.local.status.bind(f.local);
+  vi.spyOn(f.local, 'status').mockImplementationOnce(async id => {
+    await release.promise;
+    return status(id);
+  });
+  const starting = f.start();
+  try {
+    await vi.waitFor(() => expect(workers).toHaveLength(2));
+    const service = await starting;
+    expect(service.run(first.runId).state).toBe('queued');
+    expect(service.activeRun(conversationId)?.state).toBe('running');
+    expect(service['attempts'].size).toBe(1);
+    expect(service['pausedEnvironments']()).toEqual([]);
+    await settle(workers[1], 'completed');
+    await vi.waitFor(() => expect(service.activeRun(conversationId)).toBeUndefined());
+    expect(service.run(first.runId).state).toBe('queued');
+    release.resolve();
+    await advance(0, service);
+    expect(service.run(first.runId).state).toBe('running');
+  } finally {
+    release.resolve();
+    await (await starting).halt();
+  }
+});
+
+it('reports a startup inspection storage failure without scheduling a driver retry', async () => {
+  observeWorkers();
+  const { runId } = await ordinaryTask();
+  await f.service.halt();
+  const fatal = vi.spyOn(storeProcess, 'fatal').mockImplementation(() => {});
+  const failure = new StorageFailure('read failed', new Error('disk'));
+  const inspect = vi.spyOn(f.local, 'status').mockRejectedValueOnce(failure);
+  await restart(async service => {
+    await advance(30_000, service);
+    expect(fatal).toHaveBeenCalledExactlyOnceWith(failure);
+    expect(inspect).toHaveBeenCalledOnce();
+    expect(service.run(runId).state).toBe('queued');
+  });
+});
+
+it('keeps the startup inspection retry when a queued run stops during a driver outage', async () => {
+  observeWorkers();
+  const { id, runId } = await ordinaryTask();
+  await f.service.halt();
+  const fatal = vi.spyOn(storeProcess, 'fatal').mockImplementation(() => {});
+  const status = vi.spyOn(f.local, 'status').mockRejectedValue(new Error('Driver unavailable'));
+  await restart(async service => {
+    await advance(0, service);
+    service.stopConversation(id);
+    while (service['work'].size) await Promise.allSettled(service['work']);
+    status.mockRestore();
+    expect(fatal).not.toHaveBeenCalled();
+    expect(service.run(runId).state).toBe('stopped');
+    expect(allocation(id)).toBeDefined();
+    await advance(30_000, service);
+    expect(allocation(id)).toBeUndefined();
+  });
+});
+
+it.each(['error', 'pending'])('continues other startup deletions while one inspection is %s', async phase => {
+  const workers = observeWorkers();
+  const destroy = vi.spyOn(f.local, 'destroy').mockRejectedValue(new Error('Busy'));
+  const ids: string[] = [];
+  for (const index of [0, 1]) {
+    const { id } = await ordinaryTask();
+    ids.push(id);
+    await settle(workers[index], 'completed');
+    await advance();
+    expect(allocation(id)?.state).toBe('deleting');
+  }
+  await f.service.halt();
+  resetGoalDriverForTest();
+  destroy.mockRestore();
+  const release = Promise.withResolvers<void>();
+  const status = f.local.status.bind(f.local);
+  let blocked = true;
+  vi.spyOn(f.local, 'status').mockImplementation(async id => {
+    if (id === ids[0] && blocked) {
+      if (phase === 'error') throw new Error('Inspection unavailable');
+      await release.promise;
+    }
+    return status(id);
+  });
+  const service = await f.start();
+  try {
+    await vi.waitFor(() => expect(ids.map(id => allocation(id)?.state)).toEqual(['deleting', undefined]));
+    blocked = false;
+    release.resolve();
+    await advance(30_000, service);
+    expect(allocation(ids[0])).toBeUndefined();
+  } finally {
+    release.resolve();
+    await service.halt();
+  }
+});
+
+it('quiesces after connector close fails on worker exit', async () => {
+  const workers = observeWorkers();
+  const { id, runId } = await ordinaryTask();
+  const failure = new Error('connector close failed');
+  const fatal = vi.spyOn(storeProcess, 'fatal').mockImplementation(() => {});
+  vi.spyOn(f.service['attempts'].get(runId)!.connectors!, 'close').mockRejectedValueOnce(failure);
+  await settle(workers[0], 'completed');
+  await Promise.allSettled(f.service['work']);
+  expect(fatal).toHaveBeenCalledExactlyOnceWith(failure);
+  expect(allocation(id)?.last_status).toBe('paused');
+});
+
+it('quiesces after a storage failure between acquisition and worker startup', async () => {
+  const fatal = vi.spyOn(storeProcess, 'fatal').mockImplementation(() => {});
+  const failure = new StorageFailure('read run', new Error('disk'));
+  const create = f.local.create.bind(f.local);
+  vi.spyOn(f.local, 'create').mockImplementationOnce(async (...args) => {
+    const handle = await create(...args);
+    vi.spyOn(f.service, 'run').mockImplementationOnce(() => { throw failure; });
+    return handle;
+  });
+  const { conversationId } = await createGoalTask(f);
+  await vi.advanceTimersByTimeAsync(0);
+  await Promise.allSettled(f.service['work']);
+  expect(fatal).toHaveBeenCalledExactlyOnceWith(failure);
+  expect(allocation(conversationId)?.last_status).toBe('paused');
+});
+
+it.each(['stop', 'refusal'])('quiesces after worker and connector cleanup failures during startup %s', async phase => {
+  const fatal = vi.spyOn(storeProcess, 'fatal').mockImplementation(() => {});
+  const worker = new Error('kill failed');
+  const connector = new Error('close failed');
+  const storage = new StorageFailure('read failed', new Error('disk'));
+  observeWorkers(async () => {
+    const [attempt] = f.service['attempts'].values();
+    const kill = attempt.worker!.kill.bind(attempt.worker);
+    vi.spyOn(attempt.worker!, 'kill').mockImplementationOnce(async () => { await kill(); throw worker; });
+    vi.spyOn(attempt.connectors!, 'close').mockRejectedValueOnce(connector);
+    if (phase === 'stop') f.service.stopConversation(attempt.conversationId);
+    else throw storage;
+  });
+  const { conversationId } = await createGoalTask(f);
+  await vi.advanceTimersByTimeAsync(0);
+  while (f.service['work'].size) await Promise.allSettled(f.service['work']);
+  const errors = phase === 'stop' ? [worker, connector] : [worker, connector, storage];
+  expect(fatal).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ errors: expect.arrayContaining(errors) }));
+  if (phase === 'refusal') expect(fatal.mock.calls[0][0]).toBeInstanceOf(StorageFailure);
+  expect(await f.local.status(conversationId)).not.toBe('running');
+});
+
+it('preserves a SQLite removal failure during halt', async () => {
+  const workers = observeWorkers();
+  const { id } = await ordinaryTask();
+  await f.service.halt();
+  resetGoalDriverForTest();
+  const service = await f.start();
+  await advance(0, service);
+  f.store.db.exec("CREATE TRIGGER refuse_delete BEFORE DELETE ON task_environments BEGIN SELECT RAISE(ABORT, 'cannot delete'); END;");
+  const removal = holdRemoval();
+  await settle(workers[1], 'completed');
+  await removal.entered;
+  const halting = service.halt();
+  removal.release();
+  await expect(halting).rejects.toMatchObject({ name: 'StorageFailure', cause: { message: 'cannot delete' } });
+  expect(allocation(id)).toMatchObject({ state: 'deleting', last_status: 'missing' });
+});
+
+it('preserves the first failed halt result on subsequent calls', async () => {
+  observeWorkers();
+  const { id } = await ordinaryTask();
+  await f.service.halt();
+  resetGoalDriverForTest();
+  const service = await f.start();
+  await advance(0, service);
+  const failure = new Error('pause unavailable');
+  vi.spyOn(service['handles'].get(id)!, 'pause').mockRejectedValueOnce(failure);
+  await expect(service.halt()).rejects.toBe(failure);
+  await expect(service.halt()).rejects.toBe(failure);
+});
+
+it('clears a foreign binding confirmed after a failed pause', async () => {
+  const { workers, id, runId } = await pendingTask('approval', true);
+  const fatal = vi.spyOn(storeProcess, 'fatal').mockImplementation(() => {});
+  const failure = new Error('binding changed');
+  const driver: EnvDriver = f.local;
+  const inspect = vi.spyOn(driver, 'status');
+  vi.spyOn(f.service['handles'].get(id)!, 'pause').mockImplementationOnce(async () => {
+    inspect.mockResolvedValueOnce('foreign');
+    throw failure;
+  });
+  await settle(workers[0], 'suspended');
+  await Promise.allSettled(f.service['work']);
+  expect(fatal).not.toHaveBeenCalled();
+  expect(allocation(id)).toBeUndefined();
+  expect(f.service.run(runId)).toMatchObject({ environment_loss: 'foreign', env_state: 'none' });
+});
+
+it('cleans other deleted conversations while one removal is pending', async () => {
+  const sweep = registerStorageMethods(f.router, f.store, f.service, f.local, localSpaceMeter(f.store.dataDir));
+  for (const id of ['first', 'second']) {
+    f.store.db.prepare("INSERT INTO conversations(id,title,location,status,created_at,updated_at) VALUES(?,'','cloud','idle',1,1)").run(id);
+    const options = f.service.environmentOptions(id);
+    await f.local.create(id, options);
+    f.store.db.prepare("INSERT INTO task_environments(env_id,conversation_id,options,state) VALUES(?,?,?,'ready')").run(id, id, JSON.stringify(options));
+    await f.desk.client.call('conversations.delete', { id, clientRequestId: newRequestId() });
+  }
   await advance();
-  const failure = new Error('Environment service unavailable');
-  vi.spyOn(LocalEnvDriver.prototype, 'status').mockRejectedValueOnce(failure);
-  await expect(restart(async () => {})).rejects.toBe(failure);
+  const removal = holdRemoval();
+  const cleaning = sweep();
+  await removal.entered;
+  const other = sweep();
+  try {
+    await vi.waitFor(() => expect(f.store.db.prepare('SELECT id FROM conversations WHERE files_deleted_at IS NOT NULL').all())
+      .toEqual([{ id: 'second' }]));
+  } finally {
+    removal.release();
+    await Promise.all([cleaning, other]);
+  }
+  expect(removal.destroy.mock.calls.map(([id]) => id)).toEqual(['first', 'second']);
 });
 
 it('reports a failed pause of a live environment to the fatal error handler', async () => {
@@ -1267,6 +3113,176 @@ it('records an exited environment while a recovered run waits for settings', asy
     expect(workers).toHaveLength(2);
     expect(service.activeRun(conversationId)).toMatchObject({ state: 'running', env_state: 'running' });
   });
+});
+
+it('keeps a missing layer distinct from a reclaimed one when another run checks memory during recovery', async () => {
+  const workers = observeWorkers();
+  const { id, runId } = await ordinaryTask();
+  await workers[0].handler.request('state.save', { expectedRevision: 0, state: { status: 'running' } });
+  f.sync.ready = false;
+  await restart(async service => {
+    expect(service.run(runId)).toMatchObject({ state: 'queued', env_state: 'paused' });
+    const [paused] = service['pausedEnvironments']();
+    await f.local.destroy(id);
+    const driver: EnvDriver = f.local;
+    vi.spyOn(driver, 'status').mockResolvedValue('missing');
+    const create = vi.spyOn(driver, 'create');
+    expect(await paused.memoryCurrent()).toBe(0);
+    f.sync.ready = true;
+    service.settingsSynced();
+    await advance(0, service);
+    expect(service.run(runId)).toMatchObject({ state: 'failed', error: expect.stringContaining('Environment is missing') });
+    expect(create).not.toHaveBeenCalled();
+    expect(workers).toHaveLength(1);
+  });
+});
+
+it('pauses before requeueing a recovered run while dispatch is frozen', async () => {
+  observeWorkers();
+  const { id, runId } = await ordinaryTask();
+  await f.service.halt();
+  expect(f.local.environments.get(id)?.state).toBe('paused');
+  expect(f.service.run(runId).env_state).toBe('paused');
+  expect(f.service['attempts'].size).toBe(0);
+  const destroy = vi.spyOn(f.local, 'destroy').mockRejectedValueOnce(new Error('Busy'));
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  resetGoalDriverForTest();
+  const service = await f.start(f.store, f.events, 'test', undefined, true);
+  try {
+    expect(service.run(runId)).toMatchObject({ state: 'queued', env_state: 'paused' });
+    expect(f.local.environments.get(id)?.state).toBe('paused');
+    const router = new MethodRouter();
+    registerHandoffMethods(router, f.store, () => service, f.events, f.changes);
+    const desk = await openFileSession(f.store, { router, events: f.events });
+    try {
+      f.store.db.prepare("UPDATE conversations SET location_epoch='old' WHERE id=?").run(id);
+      await desk.client.call('handoff.reclaim', { conversationId: id, clientRequestId: newRequestId() });
+    } finally { await desk.close(); }
+    await advance(0, service);
+    expect(service.run(runId)).toMatchObject({ state: 'stopped', env_state: 'paused' });
+    expect(destroy).toHaveBeenCalledOnce();
+    expect(needsEnvironmentCleanup(f.store, id)).toBe(true);
+    expect(f.local.environments.get(id)?.state).toBe('paused');
+  } finally { await service.halt(); }
+});
+
+it('rejects a driver without inspection before recovering a revoked environment', async () => {
+  observeWorkers();
+  const { id } = await ordinaryTask();
+  await f.service.halt();
+  f.store.db.prepare("UPDATE task_environments SET state='deleting' WHERE conversation_id=?").run(id);
+  Object.defineProperty(f.local, 'status', { value: undefined, configurable: true });
+  resetGoalDriverForTest();
+  await expect(f.start(f.store, f.events, 'test', undefined, true)).rejects.toThrow(/status/);
+});
+
+it.each(['reclaim', 'delete'])('pauses the registered environment after a crash during %s despite a busy removal', async action => {
+  observeWorkers();
+  const { id, runId } = await ordinaryTask();
+  const original = f.service.environmentOptions(id);
+  await f.service.halt();
+  // The daemon exited after the ownership transaction committed, before the worker stopped.
+  await (await f.local.open(id)).resume();
+  f.store.transaction(() => {
+    f.store.db.prepare("UPDATE runs SET env_state='running' WHERE id=?").run(runId);
+    if (action === 'reclaim') {
+      f.store.db.prepare("UPDATE conversations SET location='device',device_id=? WHERE id=?").run(f.desk.device.deviceId, id);
+      f.store.db.prepare("UPDATE runs SET error='restoredElsewhere' WHERE id=?").run(runId);
+    } else f.store.db.prepare('UPDATE conversations SET deleted_at=? WHERE id=?').run(NOW, id);
+    f.store.db.prepare('UPDATE runs SET stop_at_step_boundary=1 WHERE id=?').run(runId);
+  });
+  expect(needsEnvironmentCleanup(f.store, id)).toBe(true);
+  expect(f.local.environments.get(id)?.state).toBe('running');
+  const status = vi.spyOn(f.local, 'status');
+  const destroy = vi.spyOn(f.local, 'destroy').mockRejectedValueOnce(new Error('Busy'));
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  await restart(async service => {
+    await advance(0, service);
+    if (action === 'delete') {
+      const sweep = registerStorageMethods(new MethodRouter(), service.store, service, f.local, localSpaceMeter(f.store.dataDir));
+      await sweep();
+    }
+    expect(status).toHaveBeenCalledWith(id, { workspace: original.workspace, imageKind: original.imageKind, imageVersion: original.imageVersion });
+    expect(service.run(runId)).toMatchObject({ state: 'stopped', env_state: 'paused' });
+    expect(destroy).toHaveBeenCalledExactlyOnceWith(id, environmentParameters(original));
+    expect(needsEnvironmentCleanup(service.store, id)).toBe(true);
+    expect(f.local.environments.get(id)?.state).toBe('paused');
+  }, 'upgrade', 8 * 1024 ** 3);
+});
+
+it.each(['stop', 'reclaim'])('finishes %s when a discarded creation has already exited', async action => {
+  const fatal = vi.spyOn(storeProcess, 'fatal').mockImplementation(() => {});
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const create = f.local.create.bind(f.local);
+  vi.spyOn(f.local, 'create').mockImplementationOnce(async (...args) => {
+    const handle = await create(...args);
+    entered.resolve();
+    await release.promise;
+    await handle.reclaim();
+    return handle;
+  });
+  const { conversationId: id } = await f.desk.client.call('tasks.create', { ...goalParams(f), goal: undefined });
+  await entered.promise;
+  const runId = f.service.activeRun(id)!.id;
+  try {
+    if (action === 'stop') await stopTask(id);
+    else await revokeTask(id, 'reclaim');
+  } finally { release.resolve(); }
+  while (f.service['work'].size) await Promise.allSettled(f.service['work']);
+  expect(fatal).not.toHaveBeenCalled();
+  expect(f.service['attempts'].has(runId)).toBe(false);
+  expect(f.service.run(runId)).toMatchObject({ state: 'stopped', env_state: 'none' });
+  expect(f.store.db.prepare('SELECT state FROM task_environments WHERE conversation_id=?').get(id)).toBeUndefined();
+});
+
+it.each(['paused', 'reclaimed', 'missing', 'running', 'storage'])('finishes reclaim after a discarded handle fails to pause (%s)', async state => {
+  const fatal = vi.spyOn(storeProcess, 'fatal').mockImplementation(() => {});
+  const failure = state === 'storage' ? new StorageFailure('Pause failed', new Error('IO')) : new Error('Pause failed');
+  const create = f.local.create.bind(f.local);
+  const driver: EnvDriver = f.local;
+  const status = vi.spyOn(driver, 'status');
+  vi.spyOn(f.local, 'create').mockImplementationOnce(async (...args) => {
+    const handle = await create(...args);
+    const pause = handle.pause.bind(handle);
+    vi.spyOn(handle, 'pause').mockImplementationOnce(async () => {
+      if (state === 'paused' || state === 'storage') await pause();
+      if (state === 'reclaimed') await handle.reclaim();
+      if (state === 'missing') {
+        await f.local.destroy(args[0]);
+        status.mockResolvedValueOnce('missing');
+      }
+      throw failure;
+    });
+    await revokeTask(args[0], 'reclaim');
+    return handle;
+  });
+  const { conversationId } = await f.desk.client.call('tasks.create', { ...goalParams(f), goal: undefined });
+  while (f.service['work'].size) await Promise.allSettled(f.service['work']);
+  if (state === 'running' || state === 'storage') expect(fatal).toHaveBeenCalledExactlyOnceWith(failure);
+  else expect(fatal).not.toHaveBeenCalled();
+  expect(f.service['attempts'].size).toBe(0);
+  expect(runEvents(conversationId)).toEqual(['queued', 'running', 'stopped']);
+  expect(f.store.db.prepare('SELECT state FROM task_environments WHERE conversation_id=?').get(conversationId)).toBeUndefined();
+});
+
+it('releases a revoked attempt even when its discarded resume cannot pause the running container', async () => {
+  const { id, runId, answer } = await waitingTask('approval', false);
+  const fatal = vi.spyOn(storeProcess, 'fatal').mockImplementation(() => {});
+  const failure = new Error('Pause refused');
+  const handle = f.service['handles'].get(id)!;
+  const resume = handle.resume.bind(handle);
+  vi.spyOn(handle, 'resume').mockImplementationOnce(async () => {
+    await resume();
+    await revokeTask(id, 'reclaim');
+  });
+  const pause = vi.spyOn(handle, 'pause').mockRejectedValue(failure);
+  answer(f.service);
+  while (f.service['work'].size) await Promise.allSettled(f.service['work']);
+  expect(f.service['attempts'].has(runId)).toBe(false);
+  expect(f.service.run(runId)).toMatchObject({ state: 'stopped', env_state: 'none' });
+  expect(pause).toHaveBeenCalledOnce();
+  expect(fatal).toHaveBeenCalledExactlyOnceWith(failure);
 });
 
 it('reports a failed pause when a stop overtakes environment creation', async () => {

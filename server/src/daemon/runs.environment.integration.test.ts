@@ -123,7 +123,6 @@ describe.runIf(dockerServer && (process.platform === 'linux' || process.platform
     for (const id of [a, b]) {
       names.set(id, 'abu-' + directory + '-' + id);
       await mkdir(path.join(data, 'workspaces', id), { recursive: true });
-      await mkdir(path.join(data, 'envs', id, 'skills'), { recursive: true });
       fixture.createConversation(id);
     }
     await send(a);
@@ -273,7 +272,7 @@ describe.runIf(dockerServer && (process.platform === 'linux' || process.platform
     await fixture.restart();
     await expectFinished(b);
     await waitForEnvironmentCleanup(fixture.service, a);
-    expect(runOf(fixture, a)).toMatchObject({ state: 'failed', env_state: replacement ? 'reclaimed' : 'none' });
+    expect(runOf(fixture, a)).toMatchObject({ state: 'failed', env_state: 'none' });
     expect(fixture.store.db.prepare('SELECT * FROM run_queue').all()).toEqual([]);
     await fixture.restart();
     expect(fixture.model.calls).toHaveLength(2);
@@ -338,7 +337,6 @@ describe.runIf(dockerServer && (process.platform === 'linux' || process.platform
       await rm(other, { recursive: true });
     });
     await mkdir(path.join(other, 'workspaces', a), { recursive: true });
-    await mkdir(path.join(other, 'envs', a, 'skills'), { recursive: true });
     next.createConversation(a);
     next.service.enqueue({ conversationId: a, source: 'user', message: 'Second directory', hidden: false });
     await until(next, stateIs(next, a, 'waiting', 'failed'));
@@ -360,7 +358,6 @@ describe.runIf(dockerServer && (process.platform === 'linux' || process.platform
     const other = await mkdtemp(path.join(data, 'other-'));
     onTestFinished(() => rm(other, { recursive: true }));
     await mkdir(path.join(other, 'workspaces', a), { recursive: true });
-    await mkdir(path.join(other, 'envs', a, 'skills'), { recursive: true });
     const mount = driver['mount'];
     const child = path.basename(other);
     const otherMount = 'volume' in mount
@@ -382,8 +379,9 @@ describe.runIf(dockerServer && (process.platform === 'linux' || process.platform
     await clean();
     expect(container(a)).toBe(before);
     expect(status(a)).toBe('exited');
-    expect(logged.mock.calls.filter(([, id, error]) => id === a && error?.message === 'Environment binding changed')).toHaveLength(1);
-    expect(runsOf(fixture.store, a)[0].env_state).toBe('reclaimed');
+    expect(logged.mock.calls.filter(([, id, error]) => id === a && error?.message === 'Environment ownership changed')).toHaveLength(1);
+    expect(runOf(fixture, a).error).toContain('Environment ownership changed');
+    expect(runsOf(fixture.store, a)[0].env_state).toBe('none');
   }, 60_000);
 
   it('starts another task while a deleted conversation is being cleaned', async () => {

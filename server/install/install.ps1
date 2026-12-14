@@ -347,11 +347,17 @@ function main {
         Set-AbuFileOwner (Join-Path $Exchange 'command.lock')
         if (-not (Get-CimInstance Win32_UserProfile -Filter "SID='$Sid'")) { throw '未找到 abu-svc 的用户配置文件' }
 
-        if (-not $Service) {
-            $Config = Join-Path $Target 'AbuServer.xml'
+        $Config = Join-Path $Target 'AbuServer.xml'
+        if ($Service) {
+            [xml]$InstalledConfig = Get-Content -Raw -LiteralPath $Config
+            $Timeout = $InstalledConfig.SelectSingleNode('/service/stoptimeout')
+            if (-not $Timeout) { $Timeout = $InstalledConfig.DocumentElement.AppendChild($InstalledConfig.CreateElement('stoptimeout')) }
+            $Timeout.InnerText = '210 sec'
+            $InstalledConfig.Save($Config)
+        } else {
             Copy-Item $WinSW $Wrapper
             Set-AbuFileOwner $Wrapper
-            $Xml = "<service><id>AbuServer</id><name>Abu Server</name><description>Abu server in WSL</description><executable>$env:WINDIR\System32\wsl.exe</executable><arguments>-d Abu --exec /usr/bin/sleep infinity</arguments><startmode>Automatic</startmode><onfailure action=`"restart`" delay=`"5 sec`"/><logpath>%BASE%\logs</logpath></service>"
+            $Xml = "<service><id>AbuServer</id><name>Abu Server</name><description>Abu server in WSL</description><executable>$env:WINDIR\System32\wsl.exe</executable><arguments>-d Abu --exec /usr/bin/sleep infinity</arguments><startmode>Automatic</startmode><stoptimeout>210 sec</stoptimeout><onfailure action=`"restart`" delay=`"5 sec`"/><logpath>%BASE%\logs</logpath></service>"
             $ServiceAccount = "<serviceaccount><domain>$env:COMPUTERNAME</domain><user>$User</user><password>$Password</password><allowservicelogon>true</allowservicelogon></serviceaccount>"
             Set-Content -Encoding UTF8 $Config $Xml
             Set-AbuFileOwner $Config

@@ -43,13 +43,12 @@ const MOVING_BACK = `EXISTS (SELECT 1 FROM settings s WHERE s.key = 'handoff:mir
 const FILES_UNFINISHED = 'EXISTS (SELECT 1 FROM handoff_file_ops o WHERE o.conversation_id = r.conversation_id)';
 export const endPrefix = 'run:end:';
 export const publishPrefix = 'run:publish:';
-export const environmentCleanupPrefix = 'run:remove-environment:';
 const END_UNFINISHED = `EXISTS (SELECT 1 FROM settings s WHERE s.key = '${endPrefix}' || r.conversation_id)`;
 const UNPUBLISHED = `EXISTS (SELECT 1 FROM settings s WHERE s.key = '${publishPrefix}' || r.id)`;
-export const environmentCleanupPending = `EXISTS (SELECT 1 FROM settings s WHERE s.key = '${environmentCleanupPrefix}' || r.conversation_id)`;
+const environmentCleanupPending = `EXISTS (SELECT 1 FROM task_environments e WHERE e.conversation_id=r.conversation_id AND e.state!='ready')`;
 
 export function needsEnvironmentCleanup(store: Store, id: string): boolean {
-  return Boolean(store.db.prepare('SELECT 1 FROM settings WHERE key=?').get(environmentCleanupPrefix + id));
+  return Boolean(store.db.prepare("SELECT 1 FROM task_environments WHERE conversation_id=? AND state!='ready'").get(id));
 }
 
 export function ending(store: Store, id: string): boolean {
@@ -57,21 +56,23 @@ export function ending(store: Store, id: string): boolean {
 }
 
 /** Only the tasks.create position estimate projects its own publication past commit. */
-export function nextRuns(store: Store, slots: number, freshOnly: boolean, projectedRun?: string): string[] {
+export function nextRuns(store: Store, slots: number, freshOnly: boolean, projectedRun?: string, inspecting?: ReadonlySet<string>): string[] {
   return store.db.prepare(`SELECT q.run_id FROM run_queue q JOIN runs r ON r.id = q.run_id
     WHERE r.state = 'queued' AND ${freshOnly ? "r.state_revision IS NULL AND r.source != 'goal' AND" : ''}
       NOT (${MOVING_BACK}) AND NOT ${FILES_UNFINISHED} AND NOT ${END_UNFINISHED}
       AND NOT ${environmentCleanupPending} AND (r.id = ? OR NOT ${UNPUBLISHED})
-    ORDER BY q.enqueued_seq LIMIT ?`).all(projectedRun ?? null, slots).map(row => String(row.run_id));
+      AND r.conversation_id NOT IN (SELECT value FROM json_each(?))
+    ORDER BY q.enqueued_seq LIMIT ?`).all(projectedRun ?? null, JSON.stringify(inspecting ? [...inspecting] : []), slots)
+    .map(row => String(row.run_id));
 }
 
-export function queueHead(store: Store): string | undefined {
-  return nextRuns(store, 1, false)[0];
+export function queueHead(store: Store, inspecting?: ReadonlySet<string>): string | undefined {
+  return nextRuns(store, 1, false, undefined, inspecting)[0];
 }
 
 /** Without settings, both continuations and automatic rounds keep their queue positions. */
-export function firstFreshInQueue(store: Store): string | undefined {
-  return nextRuns(store, 1, true)[0];
+export function firstFreshInQueue(store: Store, inspecting?: ReadonlySet<string>): string | undefined {
+  return nextRuns(store, 1, true, undefined, inspecting)[0];
 }
 
 /** Each queued run with the number of runs ahead of it. */

@@ -1,6 +1,6 @@
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
-import type { Conversation, Skill, ToolExecutionContext } from '@/types';
+import type { Conversation, ToolExecutionContext } from '@/types';
 import type { RuntimeHost } from '@/core/agent/runtimeHost';
 import type { RuntimeModelIdentity } from '@/core/agent/runtimeModelIdentity';
 import type { OrchestrationResources } from '@/core/agent/orchestrationResources';
@@ -11,20 +11,15 @@ import { loadAllRules, type ProjectRulesSource } from '@/core/agent/projectRules
 import { createOrchestrator } from '@/core/agent/orchestratorCore';
 import { createEntryOrchestration } from '@/core/agent/entryOrchestrationCore';
 import { runtimeHostContext } from '../../../sidecar/src/runtimeHostContext';
-import { ENV_SKILLS_DIR, ENV_WORKSPACE, isEnvPath, withEnvSkillFiles, type EnvFiles } from './hosts/envFiles';
-
-function environmentSkill<T extends Skill | undefined | null>(skill: T): T {
-  if (!skill || skill.source === 'project' || skill.source === 'project-standard') return skill;
-  const skillDir = path.posix.join(ENV_SKILLS_DIR, skill.name);
-  return { ...skill, skillDir, filePath: path.posix.join(skillDir, path.basename(skill.filePath)) };
-}
+import { BUILTIN_SKILL_MARKER, decodeSkillFile, SKILL_MANIFESTS } from './skillMount';
+import { ENV_SKILLS_DIR, ENV_WORKSPACE, EnvPathNotFound, isEnvPath, withEnvSkillFiles, type EnvFiles } from './hosts/envFiles';
 
 function isMissing(error: unknown): boolean {
   return (error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT';
 }
 
 async function readOptional(target: string): Promise<string> {
-  return fs.readFile(target, 'utf8').then(undefined, (error: unknown) => {
+  return fs.readFile(target).then(decodeSkillFile, (error: unknown) => {
     if (isMissing(error)) return '';
     throw error;
   });
@@ -44,8 +39,8 @@ export function createRuleSource(homeDir: string, env: EnvFiles): ProjectRulesSo
   return {
     userRulesPath: path.join(serverRoot, 'ABU.md'),
     async readTextFile(target) {
-      if (isEnvPath(target)) return new TextDecoder().decode(await env.read(target));
-      return fs.readFile(serverPath(target), 'utf8');
+      if (isEnvPath(target)) return decodeSkillFile(await env.read(target));
+      return decodeSkillFile(await fs.readFile(serverPath(target)));
     },
     async exists(target) {
       if (isEnvPath(target)) return (await env.kind(target)) !== null;
@@ -81,29 +76,78 @@ export interface WorkerOrchestrationInput {
   projectKey?: string;
 }
 
-/**
- * The resources the entry orchestration reads, taken from the server: the
- * skills and experts under the server home, the person's rules and memory
- * index, and the settings brought to the server.
- */
+// Present the merged mount as SkillLoader's two global roots. Read the manifests
+// before its optional directory scans so a failed env.file request stops startup.
+async function skillDiscoveryFiles(host: RuntimeHost, env: EnvFiles): Promise<RuntimeHost['resourceFiles']> {
+  const files = host.resourceFiles;
+  const user = path.join(host.directories.homeDir, '.abu', 'skills');
+  const builtin = path.join(host.directories.resourceDir, 'builtin-skills');
+  const roots = new Map<string, string[]>([[user, []], [builtin, []]]);
+  const manifests = new Map<string, Uint8Array>();
+  for (const entry of await env.list(ENV_SKILLS_DIR)) {
+    if (entry.kind !== 'directory') continue;
+    const directory = path.posix.join(ENV_SKILLS_DIR, entry.name);
+    const contents = await env.list(directory);
+    const root = contents.some(item => item.name === BUILTIN_SKILL_MARKER && item.kind === 'file') ? builtin : user;
+    roots.get(root)!.push(entry.name);
+    for (const filename of SKILL_MANIFESTS) {
+      if (!contents.some(item => item.name === filename && item.kind === 'file')) continue;
+      manifests.set(path.join(root, entry.name, filename), await env.read(path.posix.join(directory, filename)));
+    }
+  }
+  function manifest(target: string) {
+    if (!roots.has(path.dirname(path.dirname(target)))) return;
+    const bytes = manifests.get(target);
+    if (!bytes) throw new EnvPathNotFound(target);
+    return bytes;
+  }
+  return {
+    ...files,
+    exists: async target => roots.has(target) || files.exists(target),
+    async readDir(target) {
+      const names = roots.get(target);
+      if (!names) return files.readDir(target);
+      return names.map(name => ({ name, isDirectory: true, isFile: false, isSymlink: false }));
+    },
+    async lstat(target) {
+      const bytes = manifest(target);
+      if (!bytes) return files.lstat!(target);
+      return { isDirectory: false, isFile: true, isSymlink: false, size: bytes.length, mtime: null };
+    },
+    async readTextFile(target) {
+      const bytes = manifest(target);
+      return bytes ? decodeSkillFile(bytes) : files.readTextFile(target);
+    },
+  };
+}
+
+/** Build the worker's routing and prompt resources for this task environment. */
 export async function createWorkerOrchestrationResources(input: WorkerOrchestrationInput): Promise<OrchestrationResources> {
   const { host, conversation, env, locale, projectKey } = input;
   const { homeDir } = host.directories;
   const skills = new SkillLoader();
   const agents = new AgentRegistry();
   const skillHost = { ...host, resourceFiles: withEnvSkillFiles(host.resourceFiles, env) };
-  await runtimeHostContext.run(skillHost, async () => {
-    await skills.discoverWorkspaceSkills(ENV_WORKSPACE, projectKey);
-    await agents.discoverAgents();
+  const discoveryHost = { ...skillHost, resourceFiles: await skillDiscoveryFiles(skillHost, env) };
+  await runtimeHostContext.run(discoveryHost, async () => {
+    const discovered = await skills.discoverWorkspaceSkills(ENV_WORKSPACE, projectKey);
+    // Refresh and supporting-file lookups use the loader's own records.
+    for (const { name } of discovered) {
+      const skill = skills.getSkill(name);
+      if (!skill || skill.source === 'project' || skill.source === 'project-standard') continue;
+      skill.skillDir = path.posix.join(ENV_SKILLS_DIR, name);
+      skill.filePath = path.posix.join(skill.skillDir, path.basename(skill.filePath));
+    }
   });
+  await runtimeHostContext.run(skillHost, () => agents.discoverAgents());
   const rules = createRuleSource(homeDir, env);
   return {
     skills: {
       fileReferenceRoot: ENV_SKILLS_DIR,
-      getSkill: name => environmentSkill(skills.getSkill(name)),
+      getSkill: name => skills.getSkill(name),
       getAvailableSkills: () => skills.getAvailableSkills(),
-      refreshSkill: name => runtimeHostContext.run(skillHost, async () => environmentSkill(await skills.refreshSkill(name))),
-      loadSkill: name => runtimeHostContext.run(skillHost, async () => environmentSkill(await skills.loadSkill(name))),
+      refreshSkill: name => runtimeHostContext.run(skillHost, () => skills.refreshSkill(name)),
+      loadSkill: name => runtimeHostContext.run(skillHost, () => skills.loadSkill(name)),
       listSupportingFiles: name => runtimeHostContext.run(skillHost, () => skills.listSupportingFiles(name)),
     },
     agents: {

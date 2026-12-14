@@ -7,17 +7,17 @@ import {
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { environmentLimits } from '../env/driver';
-import { EnvctlFailure } from '../env/runscDriver';
+import { DockerDriver } from '../env/dockerDriver';
+import { EnvctlFailure, RunscDriver } from '../env/runscDriver';
 import { setTaskFolderGrant } from '../env/taskFolders';
 import { createEventLog } from '../link/events';
 import { MethodRouter } from '../link/session';
 import { LocalConnectorDriver, LocalEnvDriver } from './testing/localEnvDriver';
-import { environmentCleanupPrefix } from './queue';
+import { waitForEnvironmentCleanup } from './testing/runFixture';
 import { RunService } from './runs';
-import { recordWork } from '../store/store';
 import { testStore } from '../testing/fixtures';
 import {
-  checkDiskSpace, deleteConversationFiles, diskPressureFailures, fileBytes, localSpaceMeter, lowSpaceWatch, notifyLowSpace, recordStorageChange,
+  checkDiskSpace, cleanupWithRetry, deleteConversationFiles, diskPressureFailures, fileBytes, localSpaceMeter, lowSpaceWatch, notifyLowSpace, recordStorageChange,
   registerManagementSettings, registerStorageMethods, reserveSpace, startStorageMonitor, storageUsage, type EnvironmentUsage,
 } from './storage';
 import { registerDevice } from '../store/devices';
@@ -56,6 +56,34 @@ const allocated = (...paths: string[]) => paths.reduce((sum, path) => sum + lsta
 
 /** A writable layer measured without the task folder. */
 const separate = (bytes: number) => ({ bytes, includesWorkspace: false, initialWorkspaceBytes: 0, projectQuota: false });
+
+it('expires cleanup log timestamps on a storage tick without another error', async () => {
+  const { store, clock } = setup();
+  const cleanup = cleanupWithRetry(store, 'cleanup');
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const count = () => store.db.prepare("SELECT count(*) AS n FROM settings WHERE key GLOB 'cleanup:logged:*'").get()?.n;
+  const fail = (i: number) => cleanup.run('task', async () => { throw new Error('Busy ' + i); }, true);
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  const stop = startStorageMonitor(store, createEventLog(store), {
+    failRun: async () => {}, meter: localSpaceMeter(store.dataDir), cleanDeleted: async () => {},
+  });
+  try {
+    for (let i = 0; i < 256; i++) await fail(i);
+    await fail(0);
+    expect(log).toHaveBeenCalledTimes(256);
+    clock.advance(3_599_999);
+    await fail(256);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(count()).toBe(257);
+    clock.advance(1);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(count()).toBe(1);
+  } finally {
+    await stop();
+    log.mockRestore();
+    vi.useRealTimers();
+  }
+});
 
 function runningConversation(store: ReturnType<typeof testStore>['store'], id: string) {
   store.db.prepare("INSERT INTO conversations(id,title,location,status,created_at,updated_at) VALUES(?,'','cloud','running',0,0)").run(id);
@@ -346,7 +374,10 @@ it('deletes conversation files, a private workspace and mirror records and prese
     mkdirSync(join(store.dataDir, dir), { recursive: true });
     writeFileSync(join(store.dataDir, dir, 'file'), 'abc');
   }
-  deleteConversationFiles(store, 'one');
+  const driver = new DockerDriver('runc', 4 * gib, false, { hostDirectory: store.dataDir }, '/var/run/docker.sock', store.dataDir);
+  mkdirSync(join(store.dataDir, 'envs/one'), { recursive: true });
+  deleteConversationFiles(store, 'one', driver);
+  expect(existsSync(join(store.dataDir, 'envs/one'))).toBe(false);
   expect(existsSync(join(store.dataDir, 'conversations/one'))).toBe(false);
   expect(existsSync(join(store.dataDir, 'workspaces/one'))).toBe(false);
   expect(existsSync(join(store.dataDir, 'shares', tokenHash))).toBe(false);
@@ -355,24 +386,52 @@ it('deletes conversation files, a private workspace and mirror records and prese
   expect(store.db.prepare('SELECT count(*) AS n FROM mirror_chunks').get()).toEqual({ n: 0 });
 });
 
+it('refuses a linked Docker environment root and keeps unowned contents on retry', () => {
+  const { store } = setup();
+  store.db.exec("INSERT INTO conversations(id,title,location,status,created_at,updated_at) VALUES ('one','','cloud','finished',0,0)");
+  const driver = new DockerDriver('runc', 4 * gib, false, { hostDirectory: store.dataDir }, '/var/run/docker.sock', store.dataDir);
+  const root = join(store.dataDir, 'envs');
+  mkdirSync(join(store.dataDir, 'other/one'), { recursive: true });
+  symlinkSync(join(store.dataDir, 'other'), root);
+  expect(() => deleteConversationFiles(store, 'one', driver)).toThrow('Invalid environment directory');
+  expect(existsSync(join(store.dataDir, 'other/one'))).toBe(true);
+  expect(store.db.prepare("SELECT files_deleted_at FROM conversations WHERE id='one'").get()?.files_deleted_at).toBeNull();
+  rmSync(root);
+  mkdirSync(join(root, 'one/skills'), { recursive: true });
+  deleteConversationFiles(store, 'one', driver);
+  expect(existsSync(join(root, 'one/skills'))).toBe(true);
+});
+
+it('leaves runsc directories to envctl when deleting conversation files', () => {
+  const { store } = setup();
+  store.db.exec("INSERT INTO conversations(id,title,location,status,created_at,updated_at) VALUES ('one','','cloud','finished',0,0)");
+  mkdirSync(join(store.dataDir, 'envs/one'), { recursive: true });
+  deleteConversationFiles(store, 'one', new RunscDriver());
+  expect(existsSync(join(store.dataDir, 'envs/one'))).toBe(true);
+});
+
 it('refuses to remove conversation files through a linked workspace root', () => {
   const { store } = setup();
   store.db.exec("INSERT INTO conversations(id,title,location,status,created_at,updated_at) VALUES ('one','','cloud','finished',0,0)");
   mkdirSync(join(store.dataDir, 'other/one'), { recursive: true });
   writeFileSync(join(store.dataDir, 'other/one/document'), 'keep');
   symlinkSync(join(store.dataDir, 'other'), join(store.dataDir, 'workspaces'));
-  expect(() => deleteConversationFiles(store, 'one')).toThrow();
+  expect(() => deleteConversationFiles(store, 'one', new RunscDriver())).toThrow();
   expect(existsSync(join(store.dataDir, 'other/one/document'))).toBe(true);
 });
+
+function savedEnvironment(store: ReturnType<typeof testStore>['store'], id: string, state: 'ready' | 'deleting') {
+  store.db.prepare('INSERT INTO task_environments(env_id,conversation_id,options,state) VALUES(?,?,?,?)').run(id, id, JSON.stringify({
+    workspace: { kind: 'empty', id }, imageVersion: 'test', imageKind: 'task', limits: environmentLimits(4 * gib),
+  }), state);
+}
 
 it('keeps the workspace while a failed allocation still needs cleanup', () => {
   const { store } = setup();
   runningConversation(store, 'one');
   store.db.exec("UPDATE runs SET state='failed', env_state='none' WHERE id='one'");
-  recordWork(store, environmentCleanupPrefix + 'one', {
-    workspace: { kind: 'empty', id: 'one' }, imageVersion: 'test', imageKind: 'task', limits: environmentLimits(4 * gib),
-  });
-  expect(() => deleteConversationFiles(store, 'one')).toThrow('Release the conversation environment');
+  savedEnvironment(store, 'one', 'deleting');
+  expect(() => deleteConversationFiles(store, 'one', new RunscDriver())).toThrow('Release the conversation environment');
   expect(existsSync(join(store.dataDir, 'workspaces/one'))).toBe(true);
 });
 
@@ -537,6 +596,7 @@ it.each(['paused', 'reclaimed'] as const)('releases a %s environment before remo
   try {
     store.db.exec("INSERT INTO conversations(id,title,location,status,created_at,updated_at) VALUES ('one','','cloud','finished',0,0)");
     store.db.prepare("INSERT INTO runs(id,conversation_id,source,state,env_state) VALUES ('r','one','user','finished',?)").run(state);
+    savedEnvironment(store, 'one', 'ready');
     const handle = await driver.create('one');
     await handle.pause();
     if (state === 'reclaimed') await handle.reclaim();
@@ -667,6 +727,7 @@ it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('tries a del
       mkdirSync(join(store.dataDir, 'workspaces', id), { recursive: true });
     }
     store.db.prepare("INSERT INTO runs(id,conversation_id,source,state,env_state) VALUES('run-three','three','user','finished','paused')").run();
+    savedEnvironment(store, 'three', 'deleting');
     mkdirSync(locked);
     writeFileSync(join(locked, 'file'), 'kept');
     chmodSync(locked, 0o500);
@@ -719,6 +780,7 @@ it('finishes interrupted environment disposal before restarting tasks and keeps 
   for (const state of ['paused', 'reclaimed', 'running']) {
     conversation.run(state);
     insert.run(state, state, state);
+    savedEnvironment(store, state, 'ready');
   }
   await (await driver.create('paused')).pause();
   await (await driver.create('reclaimed')).reclaim();
@@ -733,10 +795,12 @@ it('finishes interrupted environment disposal before restarting tasks and keeps 
   };
   await expect(runs.disposeRestoreEnvironments()).rejects.toThrow('Receipt lost');
   expect(store.db.prepare("SELECT env_state FROM runs WHERE id='paused'").get()?.env_state).toBe('none');
-  expect(store.db.prepare("SELECT env_state FROM runs WHERE id='running'").get()?.env_state).toBe('running');
+  expect(store.db.prepare("SELECT env_state FROM runs WHERE id='running'").get()?.env_state).toBe('paused');
+  expect(await driver.status('running')).toBe('paused');
   driver.destroy = destroy;
   const reopened = await RunService.start(options);
   try {
+    await waitForEnvironmentCleanup(reopened, 'reclaimed');
     expect(store.db.prepare("SELECT env_state FROM runs WHERE id='reclaimed'").get()?.env_state).toBe('none');
   } finally { await reopened.halt(); }
   await reopened.disposeRestoreEnvironments();

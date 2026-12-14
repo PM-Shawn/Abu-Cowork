@@ -1,12 +1,20 @@
 import { spawnSync } from 'node:child_process';
 import { generateKeyPairSync, sign, createHash } from 'node:crypto';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, symlinkSync, statSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync, existsSync, symlinkSync, statSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
 const installer = resolve('server/install/install.sh');
 const scratch = resolve('.agent');
 const directories: string[] = [];
+
+it('sets explicit stop timeouts for the daemon and the services hosting it', () => {
+  const script = readFileSync(installer, 'utf8');
+  expect(script).toContain("'TimeoutStopSec=150s'");
+  expect(readFileSync('server/envctl/abu-envctl.service', 'utf8')).toContain('TimeoutStopSec=150s');
+  expect(script).toContain('<key>ExitTimeOut</key><integer>210</integer>');
+  expect(readFileSync('server/install/install.ps1', 'utf8')).toContain('<stoptimeout>210 sec</stoptimeout>');
+});
 
 function fixture() {
   mkdirSync(scratch, { recursive: true });
@@ -344,6 +352,143 @@ describe('安装命令', () => {
     const complete = spawnSync('sh', ['-s'], { input: source, env: { ...process.env, ABU_TEST_MARKER: marker } });
     expect(complete.status).toBe(0);
     expect(existsSync(marker)).toBe(true);
+  });
+
+  it.each(['first install', 'same version', 'upgrade'])('checks the selected server and the new envctl against the signed protocol on %s', scenario => {
+    const work = fixture();
+    const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+    const key = publicKey.export({ format: 'der', type: 'spki' }).toString('base64');
+    const version = join(work, 'versions', '2.0.0');
+    const program = join(work, 'program');
+    const selected = scenario === 'same version' ? version : program;
+    const tools = join(program, 'supervisor');
+    const marker = (dir: string, value: number) => {
+      mkdirSync(join(dir, 'supervisor'), { recursive: true });
+      writeFileSync(join(dir, 'supervisor', 'envctl-protocol.json'), JSON.stringify({ version: value }));
+    };
+    if (scenario !== 'first install') {
+      const current = scenario === 'same version' ? version : join(work, 'versions', '1.0.0');
+      marker(current, 1);
+      symlinkSync(current, join(work, 'current'));
+    }
+    marker(program, 2);
+    writeFileSync(join(tools, 'abu-envctl'), `#!/bin/sh
+      [ "$1" = --protocol-version ] || exit 2
+      printf '%s\\n' "$report"
+    `, { mode: 0o755 });
+    const check = (protocol: unknown, report: string) => {
+      const manifest = JSON.stringify({ version: '2.0.0', envctlProtocol: protocol });
+      writeFileSync(join(work, 'latest.json'), manifest);
+      writeFileSync(join(work, 'latest.json.sig'), sign(null, Buffer.from(manifest), privateKey));
+      return shell(`work=$1 public_key=$2 version_dir=$3 staged_tools=$4
+        export report=$5
+        runuser() { shift 3; "$@"; }
+        verify_manifest "$work"
+        check_envctl_protocol "$version_dir" "$staged_tools"`, work, key, version, tools, report);
+    };
+    const rejected = (protocol: unknown, report: string) => {
+      const result = check(protocol, report);
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('协议');
+    };
+    marker(selected, 1);
+    rejected(2, '2');
+    marker(selected, 2);
+    rejected(1, '2');
+    rejected(2, '1');
+    expect(check(2, '2').status).toBe(0);
+    if (scenario === 'same version') {
+      marker(program, 1);
+      rejected(2, '2');
+    } else if (scenario === 'first install') {
+      rejected('2', '2');
+      rejected(undefined, '2');
+      rejected(2, '2\n1');
+      rmSync(join(tools, 'abu-envctl'));
+      rejected(2, '2');
+    }
+  });
+
+  it.each(['copy failure', 'interrupted switch', 'completed switch'])('cleans only unselected legacy tools after %s', phase => {
+    const root = fixture();
+    const host = join(root, 'host-tools');
+    mkdirSync(join(host, 'stage'), { recursive: true });
+    mkdirSync(join(root, 'work'));
+    if (phase !== 'copy failure') {
+      mkdirSync(join(root, 'bin'));
+      writeFileSync(join(root, 'bin/abu-envctl'), 'previous');
+    }
+    const lines = readFileSync(installer, 'utf8').split('\n');
+    const start = lines.findIndex(line => line.includes('legacy=$(mktemp'));
+    const end = lines.findIndex((line, index) => index > start && line.trim() === 'fi');
+    const result = shell(`root=$1 phase=$2 work=$1/work staged_tools=$1/host-tools/stage
+      trap 'cleanup_install "$root/installed-tools"' EXIT
+      mktemp() { command mktemp -d "$root/host-tools/.previous.XXXXXXXX"; }
+      cp() { command cp -a "$root/bin/." "$legacy/"; }
+      switch_link() {
+        ln -s "$1" "$root/installed-tools"
+        if [ "$phase" = 'interrupted switch' ]; then exit 23; fi
+      }
+      ${lines.slice(start, end).join('\n')}
+      test -z "$legacy"`, root, phase);
+    expect(existsSync(join(root, 'work'))).toBe(false);
+    if (phase === 'copy failure') {
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toContain('cp:');
+      expect(readdirSync(host)).toEqual([]);
+    } else {
+      expect(result.status, result.stderr).toBe(phase === 'interrupted switch' ? 23 : 0);
+      expect(readdirSync(host)).toEqual([expect.stringMatching(/^\.previous\./)]);
+      expect(readFileSync(join(root, 'installed-tools/abu-envctl'), 'utf8')).toBe('previous');
+    }
+  });
+
+  it.each(['first', 'same', 'upgrade'])('cleans unselected tools after protocol rejection on %s install', scenario => {
+    const root = fixture();
+    const host = join(root, 'host-tools');
+    const work = join(root, 'work');
+    const version = join(root, 'versions/2');
+    const old = scenario === 'same' ? version : join(root, 'versions/1');
+    mkdirSync(host);
+    if (scenario !== 'first') {
+      mkdirSync(join(old, 'supervisor'), { recursive: true });
+      writeFileSync(join(old, 'supervisor/envctl-protocol.json'), '{"version":2}');
+      for (const link of ['installed-tools', 'current']) symlinkSync(old, join(root, link));
+    }
+    const lines = readFileSync(installer, 'utf8').split('\n');
+    const trap = lines.find(line => line.includes('trap ') && line.endsWith(' EXIT'));
+    const stage = lines.slice(lines.findIndex(line => line.includes('staged_tools=$(mktemp')),
+      lines.findIndex(line => line.trim() === 'check_envctl_protocol "$version_dir" "$staged_tools"') + 1);
+    for (const protocol of [1, 1, 2]) {
+      const tools = join(work, 'program/supervisor');
+      mkdirSync(join(tools, 'gvisor-bin'), { recursive: true });
+      writeFileSync(join(work, 'latest.json'), JSON.stringify({ envctlProtocol: protocol }));
+      writeFileSync(join(tools, 'envctl-protocol.json'), '{"version":2}');
+      for (const file of ['runsc', 'gvisor-bin/gvisor_sentry', 'abu-envctl']) {
+        writeFileSync(join(tools, file), '#!/bin/sh\necho 2\n', { mode: 0o755 });
+      }
+      const result = shell(`work=$1 version_dir=$2 host=$3
+        runuser() { shift 3; "$@"; }
+        mktemp() { command mktemp -d "$host/.install.XXXXXXXX"; }
+        ${trap}
+        ${stage.join('\n')}`, work, version, host);
+      expect(result.status, result.stderr).toBe(protocol === 1 ? 1 : 0);
+      if (protocol === 1) expect(result.stderr).toContain('协议');
+      expect(existsSync(work)).toBe(false);
+      expect(readdirSync(host)).toEqual([]);
+      for (const link of ['installed-tools', 'current']) {
+        if (scenario === 'first') expect(existsSync(join(root, link))).toBe(false);
+        else expect(readlinkSync(join(root, link))).toBe(old);
+      }
+    }
+  });
+
+  it('checks the protocol before publishing the version directory or changing a service link', () => {
+    const script = readFileSync(installer, 'utf8');
+    const check = script.indexOf('check_envctl_protocol "$version_dir" "$staged_tools"');
+    expect(check).toBeGreaterThan(script.indexOf('cp -a "$work/program/supervisor/." "$staged_tools/"'));
+    expect(check).toBeLessThan(script.indexOf('mv -T "$staged_version" "$version_dir"'));
+    expect(check).toBeLessThan(script.indexOf('switch_link '));
   });
 
   it('验证签名及下载文件，并拒绝签名错误和 sha256 不符', () => {

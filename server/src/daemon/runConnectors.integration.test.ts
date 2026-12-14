@@ -26,7 +26,7 @@ import * as workerProcess from './workerProcess';
 import { createTasks, registerTaskMethods } from './workspaces';
 import { openFileSession } from './testing/fileServer';
 import { pendingItems } from './waits';
-import { heldAnswer, runOf, script, startRunFixture, stateIs, toolResults, until, type RunFixture } from './testing/runFixture';
+import { heldAnswer, runOf, runStates, script, startRunFixture, stateIs, toolResults, until, type RunFixture } from './testing/runFixture';
 
 // Runs with the connectors desktops brought to the server: real worker processes, a real
 // MCP server over HTTP reached through the task environment's egress, and a real stdio MCP
@@ -49,6 +49,13 @@ const PRIVATE_ADDRESS = '10.20.30.40';
 const clientRequestId = '00000000-0000-4000-8000-000000000001';
 
 const fixtures: RunFixture[] = [];
+
+async function closeAfterRemovalFailure(fixture: RunFixture) {
+  const index = fixtures.indexOf(fixture);
+  expect(index).toBeGreaterThanOrEqual(0);
+  fixtures.splice(index, 1);
+  await expect(fixture.close()).rejects.toMatchObject({ code: 'ENOENT' });
+}
 vi.mock('node:crypto', async original => {
   const crypto = await original<typeof import('node:crypto')>();
   return { ...crypto, randomUUID: vi.fn(crypto.randomUUID) };
@@ -390,6 +397,7 @@ describe('connectors in cloud runs', () => {
       { status: 'rejected', reason: { code: 'ENOENT' } },
     ]);
     expect(connectorEnv.environments.size).toBe(0);
+    await closeAfterRemovalFailure(fixture);
   });
 
   it.each(['stopConversation', 'halt', 'halt with removal failure'])('cancels startup before endpoint on %s and releases the stdio environment', async mode => {
@@ -423,6 +431,7 @@ describe('connectors in cloud runs', () => {
     expect(aborted).toBe(true);
     expect(fixture.connectorEnv.environments.size).toBe(0);
     expect(fixture.model.calls).toHaveLength(0);
+    if (mode === 'halt with removal failure') await closeAfterRemovalFailure(fixture);
   }, 20_000);
 
   it.each(['probe', 'closing', 'planned'])('accounts for %s connector environments before starting another task', async kind => {
@@ -452,7 +461,9 @@ describe('connectors in cloud runs', () => {
     if (kind !== 'planned') await destroying.promise;
     if (kind === 'closing') store.db.prepare('UPDATE connectors SET deleted=1').run();
     fixture.createConversation('older');
-    await (await env.create('older')).pause();
+    const options = service.environmentOptions('older');
+    store.db.prepare("INSERT INTO task_environments(env_id,conversation_id,options,state) VALUES('older','older',?,'ready')").run(JSON.stringify(options));
+    await (await env.create('older', options)).pause();
     store.db.prepare("INSERT INTO runs (id,conversation_id,source,state,env_state,ended_at) VALUES ('prior','older','user','finished','paused',?)").run(store.now());
     const entering = Promise.withResolvers<void>();
     const createTask = env.create.bind(env);
@@ -510,7 +521,7 @@ describe('connectors in cloud runs', () => {
     await bring(fixture, { github: issuesConnector(), notes: notesConnector() });
     fixture.createConversation('login');
     fixture.service.enqueue({ conversationId: 'login', source: 'user', message: 'Check the login issue', hidden: false });
-    await until(fixture, stateIs(fixture, 'login', 'finished'));
+    await until(fixture, () => runStates(fixture.published, 'login').at(-1)?.state === 'finished');
 
     expect(toolNames(fixture)).toEqual(expect.arrayContaining(['issues__search_issues', 'issues__create_issue', 'notes__lookup']));
     const first = toolResults(fixture.model.calls[1]);

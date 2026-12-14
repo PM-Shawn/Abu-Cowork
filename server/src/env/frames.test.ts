@@ -7,7 +7,7 @@ import { EgressProxy } from './egressProxy';
 
 function fixture(proxy = new EgressProxy('task-a')) {
   const [wire, fromGuest] = duplexPair();
-  const lifecycle = { pause: vi.fn(), resume: vi.fn(), reclaim: vi.fn(), destroy: vi.fn(), memoryCurrent: vi.fn() };
+  const lifecycle = { pause: vi.fn(), resume: vi.fn(), reclaim: vi.fn(), destroy: vi.fn(), memoryCurrent: vi.fn(), refreshSkills: vi.fn() };
   const requests: ReturnType<typeof decodeFrames>['frames'] = [];
   const received = new EventEmitter();
   fromGuest.on('data', bytes => { requests.push(...decodeFrames(bytes).frames); received.emit('frame'); });

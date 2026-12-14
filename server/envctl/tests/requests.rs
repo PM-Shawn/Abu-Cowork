@@ -2,6 +2,28 @@ use abu_envctl::{Request, checked_directory, group_allowed};
 use std::{fs, os::unix::fs::symlink, path::Path};
 
 #[test]
+fn reports_the_embedded_protocol_without_starting_the_service() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_abu-envctl"))
+        .arg("--protocol-version").output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let protocol: serde_json::Value = serde_json::from_str(include_str!("../protocol.json")).unwrap();
+    assert_eq!(String::from_utf8(output.stdout).unwrap(), format!("{}\n", protocol["version"].as_u64().unwrap()));
+}
+
+#[test]
+fn protocol_two_keeps_limits_out_of_expected_parameters() {
+    let protocol: serde_json::Value = serde_json::from_str(include_str!("../protocol.json")).unwrap();
+    let examples = &protocol["examples"];
+    for operation in ["status", "recreate", "delete"] {
+        let mut request = examples[operation].clone();
+        serde_json::from_value::<Request>(request.clone()).unwrap();
+        request["expected"]["limits"] = examples["recreate"]["limits"].clone();
+        assert!(serde_json::from_value::<Request>(request).is_err());
+    }
+    assert_eq!(examples["changed"]["recorded"], examples["delete"]["expected"]);
+}
+
+#[test]
 fn validates_all_identifiers_and_refuses_extra_arguments() {
     for id in ["../x", "a/b", "x\\y", ".", "..", "", "-h", "abc\n", "café"] {
         let request = serde_json::json!({"op":"pause","envId":id});

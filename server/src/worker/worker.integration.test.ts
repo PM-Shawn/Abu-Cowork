@@ -5,6 +5,7 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { duplexPair, PassThrough } from 'node:stream';
 import { EnvBackgroundJobs } from '../env/backgroundJobs';
+import { refreshSkills } from '../env/skills';
 import path from 'node:path';
 import sharp from 'sharp';
 import { useSettingsStore } from '@/stores/settingsStore';
@@ -308,10 +309,11 @@ describe('worker', () => {
 
   it('extracts a mounted skill PDF in the bundled worker from env.file bytes', async () => {
     const run = await fixture((_call, index) => index ? 'Done.' : {
-      calls: [{ id: 'read-pdf', name: 'read_file', input: { path: '/opt/abu-skills/theme-showcase.pdf' } }],
+      calls: [{ id: 'read-pdf', name: 'read_file', input: { path: '/opt/abu-skills/theme-factory/theme-showcase.pdf' } }],
     });
-    await fs.copyFile(path.join(process.cwd(), 'builtin-skills/theme-factory/theme-showcase.pdf'), path.join(run.root, 'env/skills/theme-showcase.pdf'));
-    const attempt = await launch(run.options({ workerArgs: ['--no-addons'] }));
+    const options = run.options({ resourceDir: process.cwd(), workerArgs: ['--no-addons'] });
+    await refreshSkills(options.environment.skills, options);
+    const attempt = await launch(options);
     expect((await settle(attempt)).settled, attempt.stderr()).toMatchObject({ stopReason: 'completed' });
     expect(toolResults(run.model.calls[1]).read_file).toMatch(/Ocean Depths/i);
     expect(requestsOf(attempt, 'env.exec')).toEqual([]);
@@ -367,6 +369,48 @@ describe('worker', () => {
     expect(toolResults(run.model.calls[1]).read_file).toContain('auto-resized to 1280px width');
   }, 30_000);
 
+  it('preloads user and bundled manifests from the task copy even after the library changes', async () => {
+    const run = await fixture(() => 'Routed.');
+    const options = run.options({ start: { message: '/main Write it.' } });
+    const user = path.join(options.dataDir, 'home/.abu/skills');
+    const main = path.join(user, 'main');
+    const local = path.join(user, 'local');
+    const builtin = path.join(options.resourceDir, 'builtin-skills/template');
+    for (const dir of [main, local, builtin]) await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(path.join(main, 'SKILL.md'), '---\nname: main\ncontext: fork\nskills: [report, template]\n---\nWrite a report.');
+    await fs.writeFile(path.join(local, 'SKILL.md'), '\uFEFF---\nname: report\ndescription: REPORT_A\n---\nREPORT_BODY_A');
+    await fs.writeFile(path.join(builtin, 'skill.md'), '---\nname: template\ndescription: TEMPLATE_A\n---\nTEMPLATE_BODY_A');
+    await refreshSkills(options.environment.skills, options);
+    await fs.writeFile(path.join(local, 'SKILL.md'), '---\nname: report\ndescription: REPORT_B\n---\nREPORT_BODY_B');
+    await fs.rm(builtin, { recursive: true });
+
+    const attempt = await launch(options);
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    const system = run.model.calls[0].messages.filter(message => message.role === 'system').map(message => message.content).join('\n');
+    expect(system).toContain('REPORT_BODY_A');
+    expect(system).toContain('REPORT_A');
+    expect(system).toContain('TEMPLATE_BODY_A');
+    expect(system).toContain('TEMPLATE_A');
+    expect(system).not.toMatch(/REPORT_(BODY_)?B\b/);
+    expect(fileReads(attempt)).toEqual(expect.arrayContaining(['skills:report/SKILL.md', 'skills:template/skill.md']));
+  });
+
+  it('stops before calling the model when a mounted manifest cannot be read', async () => {
+    const run = await fixture(() => 'Unexpected.');
+    const options = run.options({
+      intercept: async ({ method, params }) => method === 'env.file' && params.op === 'read'
+        ? { error: { code: -32603, message: 'Manifest unavailable' } } : undefined,
+    });
+    const directory = path.join(options.resourceDir, 'builtin-skills/report');
+    await fs.mkdir(directory);
+    await fs.writeFile(path.join(directory, 'SKILL.md'), '---\nname: report\n---\nReport.');
+    await refreshSkills(options.environment.skills, options);
+    const attempt = await launch(options);
+    expect((await settle(attempt)).settled, attempt.stderr()).toMatchObject({ stopReason: 'error' });
+    expect(fileReads(attempt)).toContain('skills:report/SKILL.md');
+    expect(run.model.calls).toHaveLength(0);
+  });
+
   it('builds routing and the system prompt in the worker from the server skills and experts', async () => {
     const run = await fixture(() => 'Routed.');
     const abu = path.join(run.root, 'data', 'home', '.abu');
@@ -376,11 +420,16 @@ describe('worker', () => {
     await fs.writeFile(path.join(abu, 'ABU.md'), 'USER_RULE_MARKER');
     await fs.mkdir(path.join(abu, 'memory'), { recursive: true });
     await fs.writeFile(path.join(abu, 'memory', 'MEMORY.md'), 'MEMORY_INDEX_MARKER');
-    const attempt = await launch(run.options({ start: { message: '/quarterly-report Write it.' } }));
+    const options = run.options({ start: { message: '/quarterly-report Write it.' } });
+    await refreshSkills(options.environment.skills, options);
+    await fs.writeFile(path.join(abu, 'skills', 'quarterly-report', 'SKILL.md'),
+      '---\nname: quarterly-report\ndescription: Write the quarterly report\n---\nNext run only.');
+    const attempt = await launch(options);
     const { code, settled } = await settle(attempt);
     expect(settled, attempt.stderr()).toMatchObject({ stopReason: 'completed' });
     expect(code).toBe(0);
     const system = run.model.calls[0].messages.filter(message => message.role === 'system').map(message => String(message.content)).join('\n');
+    expect(fileReads(attempt)).toContain('skills:quarterly-report/SKILL.md');
     expect(system).toContain('SKILL_BODY_MARKER');
     expect(system).toContain('USER_RULE_MARKER');
     expect(system).toContain('MEMORY_INDEX_MARKER');
@@ -389,6 +438,37 @@ describe('worker', () => {
     const tools = (run.model.calls[0].tools ?? []).map(tool => tool.function.name);
     expect(tools).toEqual(expect.arrayContaining(['read_file', 'write_file', 'run_command', 'http_fetch', 'ask_user_question']));
     expect(tools).not.toContain('delete_file');
+  }, 20_000);
+
+  it('strips a leading UTF-8 BOM from project skills and server text resources', async () => {
+    const run = await fixture(() => 'Routed.');
+    const abu = path.join(run.root, 'data', 'home', '.abu');
+    const localSkill = path.join(abu, 'projects', 'demo', 'skills', 'local');
+    await fs.mkdir(localSkill, { recursive: true });
+    await fs.writeFile(path.join(localSkill, 'SKILL.md'),
+      '\uFEFF---\nname: summary\ndescription: Summarize project notes\n---\nPROJECT_BOM_SKILL_MARKER');
+    const agentDir = path.join(abu, 'agents', 'reviewer');
+    await fs.mkdir(agentDir, { recursive: true });
+    await fs.writeFile(path.join(agentDir, 'AGENT.md'),
+      '\uFEFF---\nname: reviewer\ndescription: Review summaries\n---\nBOM_AGENT_MARKER');
+    await fs.writeFile(path.join(abu, 'ABU.md'), '\uFEFFBOM_RULE_MARKER');
+    await fs.writeFile(path.join(abu, 'SOUL.md'), '\uFEFFBOM_SOUL_MARKER');
+    await fs.mkdir(path.join(abu, 'projects', 'demo', 'memory'), { recursive: true });
+    await fs.writeFile(path.join(abu, 'projects', 'demo', 'memory', 'MEMORY.md'), '\uFEFFBOM_MEMORY_MARKER');
+
+    const options = run.options({ start: { projectKey: 'demo', message: '/summary Summarize the notes.' } });
+    await refreshSkills(options.environment.skills, options);
+    const attempt = await launch(options);
+    const { code, settled } = await settle(attempt);
+    expect(settled, attempt.stderr()).toMatchObject({ stopReason: 'completed' });
+    expect(code).toBe(0);
+    const system = run.model.calls[0].messages.filter(message => message.role === 'system').map(message => String(message.content)).join('\n');
+    expect(system).toContain('PROJECT_BOM_SKILL_MARKER');
+    expect(system).toContain('reviewer');
+    expect(system).toContain('BOM_RULE_MARKER');
+    expect(system).toContain('BOM_SOUL_MARKER');
+    expect(system).toContain('BOM_MEMORY_MARKER');
+    expect(system).not.toContain('\uFEFF');
   }, 20_000);
 
   it('resumes the mentioned expert with its tool calls and returns its answer to the conversation', async () => {

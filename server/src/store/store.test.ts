@@ -25,7 +25,7 @@ const TABLES = [
   'schedule_runs', 'triggers', 'trigger_runs', 'notifications', 'push_registrations',
   'library_entries', 'browser_logins', 'connectors', 'device_connectors', 'shares', 'storage_usage', 'updates',
   'backups', 'events', 'gate_operations', 'request_results', 'handoff_packages', 'mirror_chunks', 'handoff_receipts',
-  'handoff_file_ops', 'attachment_messages', 'aborted_uploads',
+  'handoff_file_ops', 'attachment_messages', 'aborted_uploads', 'task_environments',
 ];
 
 describe('store', () => {
@@ -252,7 +252,7 @@ describe('store', () => {
       old.close();
       const first = openStore(path, manualClock());
       const directory = getSetting(first, 'dataDirectoryId');
-      expect(first.db.prepare('PRAGMA user_version').get()).toEqual({ user_version: 10 });
+      expect(first.db.prepare('PRAGMA user_version').get()).toEqual({ user_version: SCHEMA_VERSION });
       expect(first.db.prepare("SELECT files_deleted_at FROM conversations WHERE id='empty'").get()).toEqual({ files_deleted_at: 2 });
       expect(first.db.prepare("SELECT goal_id, goal_revision, goal_round_tool_calls FROM runs WHERE id='r'").get())
         .toEqual({ goal_id: null, goal_revision: null, goal_round_tool_calls: null });
@@ -263,6 +263,30 @@ describe('store', () => {
         expect(getSetting(second, 'dataDirectoryId')).toBe(directory);
         expect(second.db.prepare('SELECT id FROM conversations WHERE docker_legacy_name=1').all()).toEqual([{ id: 'kept' }]);
       } finally { second.close(); }
+    });
+
+    it('keeps the parameters of a pending removal through the version 11 migration', () => {
+      const dir = testDir();
+      dirs.push(dir);
+      const path = join(dir.path, 'abu.db');
+      const old = new DatabaseSync(path);
+      old.exec(initSql);
+      old.exec(`PRAGMA user_version=1;
+        INSERT INTO conversations(id,title,location,status,created_at,updated_at) VALUES('task','','cloud','idle',1,1);
+        INSERT INTO settings(key,value,updated_at) VALUES('restoreEnvironmentCleanup','task',1)`);
+      const options = JSON.stringify({ workspace: { kind: 'upload', id: 'original' }, imageVersion: '1', imageKind: 'task',
+        limits: { cpus: 2, pids: 1024, memoryBytes: 3 * 2 ** 30, upperBytes: 20 * 2 ** 30 } });
+      old.prepare("INSERT INTO settings(key,value,updated_at) VALUES('run:remove-environment:task',?,1)").run(options);
+      old.close();
+      const store = openStore(path, manualClock());
+      try {
+        expect(store.db.prepare('SELECT * FROM task_environments').all())
+          .toEqual([{ env_id: 'task', conversation_id: 'task', options, state: 'deleting', operation: null, last_status: null }]);
+        expect(() => store.db.exec("UPDATE task_environments SET operation='invalid'")).toThrow();
+        expect(store.db.prepare("SELECT key FROM settings WHERE key IN ('restoreEnvironmentCleanup','run:remove-environment:task')").all()).toEqual([]);
+        expect(() => store.db.exec("UPDATE task_environments SET options='{}'")).toThrow();
+        expect(() => store.db.exec("UPDATE task_environments SET state='ready'")).toThrow();
+      } finally { store.close(); }
     });
 
     it('uses WAL with full synchronous writes and reopens without migrating again', () => {

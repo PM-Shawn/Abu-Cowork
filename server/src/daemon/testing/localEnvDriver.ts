@@ -6,8 +6,9 @@ import type { Socket } from 'node:net';
 import path from 'node:path';
 import { PassThrough, type Duplex } from 'node:stream';
 import { text } from 'node:stream/consumers';
+import { refreshSkills, verifySkills } from '../../env/skills';
 import type { DirEntry, EnvDriver, EnvHandle, EnvPath, ExecSession, Limits, RuntimeEnvDriver, Workspace } from '../../env/driver';
-import { environmentId, isConnectorEnvironmentId, removeProbeDirectory, withProbeDirectory } from '../../env/driver';
+import { environmentId, isConnectorEnvironmentId, MissingEnvironmentLayer, removeProbeDirectory, withProbeDirectory } from '../../env/driver';
 
 // A task environment for daemon tests on a machine without envctl or Docker: three
 // directories stand in for `/workspace`, `/home/abu` and the read-only
@@ -91,6 +92,7 @@ export class LocalEnvDriver implements RuntimeEnvDriver {
   async create(envId: string, opts?: Parameters<EnvDriver['create']>[1]): Promise<EnvHandle> {
     if (opts) this.limits.set(envId, opts.limits);
     const existing = this.environments.get(envId);
+    if (opts?.layer === 'existing' && !existing) throw new MissingEnvironmentLayer();
     if (existing && existing.state !== 'reclaimed') throw new Error('Environment already exists');
     const workspace = await this.workspacePath(envId, opts?.workspace);
     const home = path.join(this.root, envId, 'home');
@@ -105,10 +107,13 @@ export class LocalEnvDriver implements RuntimeEnvDriver {
     return this.handle(envId, environment);
   }
 
+  verifySkills(envId: string, runId: string) {
+    verifySkills(path.join(this.root, envId, 'skills'), runId);
+  }
+
   async status(envId: string) {
     const environment = this.environments.get(envId);
-    if (!environment) throw new Error('Unknown environment');
-    return environment.state;
+    return environment ? environment.state : 'missing' as const;
   }
 
   async remove(envId: string) {
@@ -259,6 +264,7 @@ export class LocalEnvDriver implements RuntimeEnvDriver {
         }
         this.log.push(`reclaim:${envId}`);
       },
+      refreshSkills: sources => refreshSkills(environment.skills, sources),
       memoryCurrent: async () => environment.memoryBytes,
       destroy: () => this.destroy(envId),
     };

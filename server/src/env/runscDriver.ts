@@ -3,10 +3,11 @@ import { readdir } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { totalmem } from 'node:os';
 import type { Duplex } from 'node:stream';
-import { acquireEnvironment, destroyEnvironment, environmentId, removeProbeDirectory, validateLimits, withCleanup, withProbeDirectory, type EnvDriver, type RuntimeEnvDriver } from './driver';
+import { acquireEnvironment, destroyEnvironment, environmentBindingSchema, environmentId, environmentParameters, inspectEnvironment, MissingEnvironmentLayer, removeProbeDirectory, validateLimits, withCleanup, withProbeDirectory, type EnvDriver, type EnvironmentBinding, type EnvironmentStatus, type RuntimeEnvDriver } from './driver';
 import { dirname, join } from 'node:path';
 import { EgressProxy } from './egressProxy';
 import { attachEnvironment } from './frames';
+import { refreshSkills, verifySkills } from './skills';
 import { grantTaskFolder } from './taskFolders';
 
 export const envctlSocket = '/run/abu/envctl.sock';
@@ -56,6 +57,7 @@ export async function envctlRequest(wire: Duplex, request: Request): Promise<Rep
       const message = JSON.parse(reply.toString('utf8', 4, 4 + length));
       if (message.ok !== true) {
         if (typeof message.error !== 'string') throw new Error('Invalid envctl reply');
+        if (message.error === 'missingLayer') throw new MissingEnvironmentLayer();
         throw new EnvctlFailure(message.error, message.retryable === true);
       }
       result = message;
@@ -144,6 +146,8 @@ export async function cgroupState(envId: string): Promise<CgroupState> {
 }
 
 export class RunscDriver implements RuntimeEnvDriver {
+  /** The envctl delete operation moves the entire bundle to envs/.removed for disposal. */
+  readonly removeConversationDirectory = undefined;
   /** envctl runs its environments on this host. */
   readonly totalMemoryBytes = totalmem();
   private readonly proxy: (id: string) => EgressProxy;
@@ -180,7 +184,9 @@ export class RunscDriver implements RuntimeEnvDriver {
     const { workspace, imageVersion, imageKind, limits: { upperBytes, memoryBytes } } = opts;
     signal?.throwIfAborted();
     // Wait for ownership of an in-flight allocation so the probe can always delete it.
-    await action({ op: 'create', envId, workspace, imageVersion, imageKind, upperBytes, memoryBytes });
+    if (opts.layer === 'existing') {
+      await action({ op: 'recreate', envId, expected: environmentParameters(opts), limits: opts.limits });
+    } else await action({ op: 'create', envId, workspace, imageVersion, imageKind, upperBytes, memoryBytes });
     let ready = false;
     return withCleanup(async () => {
       await action({ op: 'start', envId }, signal);
@@ -189,7 +195,7 @@ export class RunscDriver implements RuntimeEnvDriver {
       ready = true;
       return connection.handle;
     }, async () => {
-      if (!ready) await action({ op: signal ? 'delete' : 'stop', envId });
+      if (!ready) await action({ op: signal && opts.layer !== 'existing' ? 'delete' : 'stop', envId });
     });
   }
 
@@ -198,9 +204,33 @@ export class RunscDriver implements RuntimeEnvDriver {
     return acquireEnvironment(envctlSocket + '/' + envId, async () => (await this.connect(envId)).handle);
   }
 
-  destroy(envId: string): Promise<void> {
+  verifySkills(envId: string, runId: string) {
+    const bundle = join('/var/lib/abu/envs', environmentId(envId));
+    verifySkills(join(bundle, 'skills'), runId, join(bundle, 'skills-owner.json'));
+  }
+
+  status(envId: string, expected: EnvironmentBinding): Promise<EnvironmentStatus> {
+    return inspectEnvironment(envctlSocket + '/' + envId, async expire => {
+      const status = await this.inspect(envId, expected);
+      if (status !== 'running' && status !== 'paused') expire();
+      return status;
+    });
+  }
+
+  private async inspect(envId: string, expected: EnvironmentBinding): Promise<EnvironmentStatus> {
+    const { status, recorded } = await action({ op: 'status', envId: environmentId(envId), expected: environmentParameters(expected) });
+    if (status === 'changed') return { status, recorded: environmentBindingSchema.parse(recorded) };
+    if (status === 'running' || status === 'paused' || status === 'reclaimed' || status === 'missing' || status === 'foreign') return status;
+    throw new Error('Invalid environment status');
+  }
+
+  destroy(envId: string, expected?: EnvironmentBinding): Promise<void> {
     environmentId(envId);
     return destroyEnvironment(envctlSocket + '/' + envId, async () => {
+      if (expected) {
+        await action({ op: 'delete', envId, expected: environmentParameters(expected) });
+        return;
+      }
       const root = '/var/lib/abu/envs';
       if (!lstatSync(root).isDirectory()) throw new Error('Invalid environment directory');
       if (lstatSync(join(root, envId), { throwIfNoEntry: false })) await action({ op: 'delete', envId });
@@ -216,8 +246,11 @@ export class RunscDriver implements RuntimeEnvDriver {
     const detach = () => { signal?.removeEventListener('abort', onAbort); };
     try {
       await envctlRequest(wire, { op: 'exec', envId });
+      const bundle = join('/var/lib/abu/envs', envId);
       const perform = async (op: string) => { await action({ op, envId }); };
       const handle = attachEnvironment(wire, {
+        // envctl prepares this group-writable directory under a root-controlled bundle.
+        refreshSkills: sources => refreshSkills(join(bundle, 'skills'), sources, join(bundle, 'skills-owner.json')),
         pause: () => perform('pause'), resume: () => perform('resume'),
         reclaim: async () => { await perform('stop'); wire.destroy(); },
         destroy: async () => { await perform('delete'); wire.destroy(); },

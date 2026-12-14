@@ -1,7 +1,7 @@
 import { expect, it, vi } from 'vitest';
 import { strToU8, zipSync } from 'fflate';
 import { createEnvFileAccess } from './envFileAccess';
-import { createEnvFiles } from './envFiles';
+import { createEnvFiles, withEnvSkillFiles } from './envFiles';
 import type { DaemonChannel } from '../daemonChannel';
 import { runEnvCommand } from './envJobs';
 
@@ -19,6 +19,24 @@ it.each(['', 'label\n'])('reports only existing lines for an empty-line search',
   const env = { ...createEnvFiles({ request: vi.fn() }), read: vi.fn().mockResolvedValue(Buffer.from(content)) };
   const files = createEnvFileAccess(env, {}, new AbortController().signal);
   expect((await files.searchLines('/workspace/entry', '^$', 4)).matches).toEqual([]);
+});
+
+it('uses env.file for skill resources including the mount root, with exact directory boundaries', async () => {
+  const request = vi.fn(async (_method, params) => params.op === 'read'
+    ? { data: 'b2s=' } : { entries: [{ name: 'guide', kind: 'file' }] });
+  const host = { exists: vi.fn(), readDir: vi.fn(), readTextFile: vi.fn(), stat: vi.fn(), lstat: vi.fn() };
+  const files = withEnvSkillFiles(host, createEnvFiles({ request: request as DaemonChannel['request'] }));
+  const target = '/opt/abu-skills/guide';
+  expect(await files.exists(target)).toBe(true);
+  expect(await files.readDir('/opt/abu-skills')).toMatchObject([{ name: 'guide', isFile: true }]);
+  expect(await files.readTextFile(target)).toBe('ok');
+  expect(await files.stat(target)).toMatchObject({ isFile: true, size: 2 });
+  expect(await files.lstat!(target)).toMatchObject({ isFile: true, size: 2 });
+  expect(request).toHaveBeenCalledWith('env.file', { op: 'read', path: { root: 'skills', path: 'guide' } });
+  expect(request).toHaveBeenCalledWith('env.file', { op: 'list', path: { root: 'skills', path: '' } });
+  for (const operation of Object.values(host)) expect(operation).not.toHaveBeenCalled();
+  await files.exists('/opt/abu-skills-other');
+  expect(host.exists).toHaveBeenCalledWith('/opt/abu-skills-other');
 });
 
 it('reads the mounted skills tree and rejects mutations before dispatch', async () => {

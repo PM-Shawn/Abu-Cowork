@@ -8,13 +8,13 @@ import type { EventLog } from '../link/events';
 import { requireDesktop, type MethodContext, type MethodRouter } from '../link/session';
 import { RpcErrorCode } from '@abu/protocol';
 import { RpcFailure } from '../link/rpcFailure';
-import { finishWork, type Store } from '../store/store';
+import { fatal, StorageFailure, type Store } from '../store/store';
 import { getSetting, setSetting } from '../store/settings';
 import { environmentId, type EnvDriver } from '../env/driver';
 import { EnvctlFailure } from '../env/runscDriver';
 import { grantTaskFolder } from '../env/taskFolders';
 import type { RunService } from './runs';
-import { environmentCleanupPrefix, needsEnvironmentCleanup, slotCount } from './queue';
+import { slotCount } from './queue';
 import { undoPoint } from '../backup/undo';
 import { rejectReservedConversationId } from './workspaces';
 
@@ -248,12 +248,13 @@ export async function storageUsage(store: Store, meter: SpaceMeter) {
 }
 
 /** Called after RunService has released this conversation's environment. */
-export function deleteConversationFiles(store: Store, id: string): void {
+export function deleteConversationFiles(store: Store, id: string, driver: EnvDriver): void {
+  rejectReservedConversationId(id);
   environmentId(id);
   const { db, dataDir } = store;
   const row = db.prepare('SELECT id, workspace_kind, workspace_id FROM conversations WHERE id=?').get(id) as Conversation | undefined;
   if (!row) throw new Error('Unknown conversation');
-  if (needsEnvironmentCleanup(store, id) || db.prepare(`SELECT 1 FROM runs WHERE conversation_id=?
+  if (db.prepare('SELECT 1 FROM task_environments WHERE conversation_id=?').get(id) || db.prepare(`SELECT 1 FROM runs WHERE conversation_id=?
     AND (state IN ('running','queued','waiting','retrying','uploading') OR env_state != 'none')`).get(id)) {
     throw new Error('Release the conversation environment before deleting its files');
   }
@@ -272,6 +273,7 @@ export function deleteConversationFiles(store: Store, id: string): void {
     if (root && !root.isDirectory()) throw new Error('Invalid storage directory: ' + scope);
   }
   db.prepare(`UPDATE conversations SET deleted_at=${DELETED_AT_SQL} WHERE id=?`).run(store.now(), id);
+  driver.removeConversationDirectory?.(row.id);
   // Keep the share paths in SQLite until all file removals have succeeded.
   for (const [scope, name] of paths) rmSync(join(dataDir, scope, name), { recursive: true, force: true });
   store.transaction(() => {
@@ -407,23 +409,22 @@ export function lowSpaceWatch(now: () => number) {
   };
 }
 
-export function finishEnvironmentCleanup(store: Store, id: string): void {
-  store.transaction(() => {
-    store.db.prepare("UPDATE runs SET env_state='none' WHERE conversation_id=?").run(id);
-    finishWork(store, environmentCleanupPrefix + id);
-  });
+function expireCleanupLogs(store: Store, now: number): void {
+  store.db.prepare('DELETE FROM settings WHERE key GLOB ? AND updated_at<=?').run(cleanupLogPrefix + '*', now - cleanupLogMs);
 }
 
 function shouldLogCleanupError(store: Store, id: string, error: unknown, now: number): boolean {
   const key = cleanupLogPrefix + createHash('sha256').update(JSON.stringify([id, String(error)])).digest('hex');
   return store.transaction(() => {
-    store.db.prepare('DELETE FROM settings WHERE key GLOB ? AND updated_at<=?').run(cleanupLogPrefix + '*', now - cleanupLogMs);
+    expireCleanupLogs(store, now);
     return !!store.db.prepare("INSERT INTO settings(key,value,updated_at) VALUES(?,'true',?) ON CONFLICT(key) DO NOTHING").run(key, now).changes;
   });
 }
 
 /** The storage sweep retries deleted conversations. Idle environments schedule their own checks. */
-export function cleanupWithRetry(store: Store, message: string, retry?: (id: string) => void) {
+export function cleanupWithRetry(
+  store: Store, message: string, retry?: (id: string) => void, interval: 'fixed' | 'exponential' = 'exponential',
+) {
   const failures = new Map<string, {
     attempts: number; next: number; timer?: ReturnType<typeof setTimeout>;
   }>();
@@ -440,21 +441,33 @@ export function cleanupWithRetry(store: Store, message: string, retry?: (id: str
       forget(id);
       return true;
     } catch (error) {
-      const now = store.now();
-      const attempts = (failed?.attempts ?? 0) + 1;
-      if (shouldLogCleanupError(store, id, error, now)) console.error(message, id, error);
-      const delay = Math.min(cleanupRetryMs * 2 ** (attempts - 1), cleanupRetryLimitMs);
-      failures.set(id, {
-        attempts, next: now + delay,
-        timer: retry && setTimeout(() => {
-          failures.get(id)!.timer = undefined;
-          retry(id);
-        }, delay),
-      });
+      defer(id, error);
       return false;
     }
   }
-  return { run, forget, stop: () => { for (const id of failures.keys()) forget(id); } };
+  function defer(id: string, error: unknown) {
+    if (error instanceof StorageFailure) throw error;
+    const now = store.now();
+    const failed = failures.get(id);
+    clearTimeout(failed?.timer);
+    const attempts = (failed?.attempts ?? 0) + 1;
+    if (shouldLogCleanupError(store, id, error, now)) {
+      const legacy = store.db.prepare("SELECT 1 FROM settings WHERE key=? AND value='true'").get('run:remove-environment:' + id);
+      const guidance = legacy
+        ? '. The legacy flag lacks the original environment parameters. Manually verify ownership against the data directory, conversation and workspace before removing only the confirmed environment. Cleanup will retry.'
+        : '';
+      console.error(message + guidance, id, error);
+    }
+    const delay = interval === 'fixed' ? cleanupRetryMs : Math.min(cleanupRetryMs * 2 ** (attempts - 1), cleanupRetryLimitMs);
+    failures.set(id, {
+      attempts, next: now + delay,
+      timer: retry && setTimeout(() => {
+        failures.get(id)!.timer = undefined;
+        retry(id);
+      }, delay),
+    });
+  }
+  return { run, defer, forget, stop: () => { for (const id of failures.keys()) forget(id); } };
 }
 
 /** A committed tombstone prevents new runs. Cleanup can resume on the next daemon sweep. */
@@ -472,31 +485,33 @@ export function registerStorageMethods(router: MethodRouter, store: Store, servi
     currentService().deleteConversation(id);
     return { ok: true };
   });
-  let cleaning: Promise<void> | undefined;
+  const cleaning = new Set<string>();
   const remove = async (id: string) => {
     const runs = currentService();
     await runs.detachEnvironment(id);
-    if (runs.hasRecordedEnvironment(id) || needsEnvironmentCleanup(store, id)) {
-      await driver.destroy(id, runs.registerEnvironmentCleanup(id));
-      finishEnvironmentCleanup(store, id);
-    }
+    await runs.destroyEnvironment(id, driver);
     const row = store.db.prepare('SELECT id, workspace_kind, workspace_id FROM conversations WHERE id=?').get(id) as Conversation;
     if (row.workspace_kind !== 'cloudFolder') await grantTaskFolder(store.dataDir, 'workspaces', row.workspace_id ?? id);
-    deleteConversationFiles(store, id);
+    deleteConversationFiles(store, id, driver);
   };
   const cleanup = cleanupWithRetry(store, 'Removing deleted conversation failed');
-  const clean = async () => {
+  return async () => {
     const deleted = store.db.prepare('SELECT id FROM conversations WHERE deleted_at IS NOT NULL AND files_deleted_at IS NULL ORDER BY rowid').all() as { id: string }[];
-    for (const { id } of deleted) {
+    await Promise.all(deleted.map(async ({ id }) => {
+      if (cleaning.has(id)) return;
       const runs = currentService();
       if (runs.activeRun(id)) {
         runs.stopConversation(id);
-        continue;
+        return;
       }
-      await cleanup.run(id, remove);
-    }
+      cleaning.add(id);
+      try {
+        await cleanup.run(id, remove);
+      } finally {
+        cleaning.delete(id);
+      }
+    }));
   };
-  return () => cleaning ??= clean().finally(() => { cleaning = undefined; });
 }
 
 export function startStorageMonitor(store: Store, events: EventLog, options: {
@@ -510,7 +525,13 @@ export function startStorageMonitor(store: Store, events: EventLog, options: {
   let changed = new Map<string, number>();
   let lastScan: number | undefined;
   let pending: Promise<void> | undefined;
+  const sweeps = new Set<Promise<void>>();
+  const failed = (error: unknown) => {
+    if (error instanceof StorageFailure) fatal(error);
+    else console.error('Storage monitor check failed', error);
+  };
   const tick = async () => {
+    expireCleanupLogs(store, store.now());
     const disk = statfsSync(store.dataDir);
     const freeBytes = disk.bavail * disk.bsize;
     checkDiskSpace(store, events, freeBytes, disk.blocks * disk.bsize);
@@ -562,7 +583,9 @@ export function startStorageMonitor(store: Store, events: EventLog, options: {
     }
     previous = new Map([...kept, ...samples.map(run => [run.runId, run.upperBytes + run.workspaceBytes] as const)]);
     changed = changing;
-    await options.cleanDeleted();
+    const sweep = options.cleanDeleted().finally(() => { sweeps.delete(sweep); });
+    sweeps.add(sweep);
+    void sweep.then(undefined, failed);
     const day = new Date(store.now()).setHours(0, 0, 0, 0);
     if (lastScan !== day) {
       await storageUsage(store, options.meter);
@@ -570,9 +593,9 @@ export function startStorageMonitor(store: Store, events: EventLog, options: {
     }
   };
   const poll = () => pending ??= tick().finally(() => { pending = undefined; });
-  const scheduled = () => { void poll().catch(error => console.error('Storage monitor check failed', error)); };
+  const scheduled = () => { void poll().then(undefined, failed); };
   const timer = setInterval(scheduled, 30_000);
   timer.unref();
   scheduled();
-  return async () => { clearInterval(timer); await pending; };
+  return async () => { clearInterval(timer); await pending; await Promise.all(sweeps); };
 }

@@ -1,3 +1,22 @@
 {
-  "version": 1
+  "version": 2,
+  "examples": {
+    "status": {
+      "op": "status", "envId": "task",
+      "expected": { "workspace": { "kind": "upload", "id": "files" }, "imageKind": "task", "imageVersion": "v2" }
+    },
+    "changed": {
+      "ok": true, "status": "changed",
+      "recorded": { "workspace": { "kind": "upload", "id": "files" }, "imageKind": "task", "imageVersion": "v1" }
+    },
+    "delete": {
+      "op": "delete", "envId": "task",
+      "expected": { "workspace": { "kind": "upload", "id": "files" }, "imageKind": "task", "imageVersion": "v1" }
+    },
+    "recreate": {
+      "op": "recreate", "envId": "task",
+      "expected": { "workspace": { "kind": "upload", "id": "files" }, "imageKind": "task", "imageVersion": "v1" },
+      "limits": { "cpus": 2, "pids": 1024, "memoryBytes": 3221225472, "upperBytes": 21474836480 }
+    }
+  }
 }

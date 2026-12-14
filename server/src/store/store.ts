@@ -11,12 +11,16 @@ import conversationFilesDeletedSql from '../../migrations/0007_conversation_file
 import attachmentMessagesSql from '../../migrations/0008_attachment_messages.sql?raw';
 import goalArmingSql from '../../migrations/0009_goal_arming.sql?raw';
 import dockerOwnershipSql from '../../migrations/0010_docker_ownership.sql?raw';
+import taskEnvironmentsSql from '../../migrations/0011_task_environments.sql?raw';
+import environmentOperationsSql from '../../migrations/0012_environment_operations.sql?raw';
+import environmentChangesSql from '../../migrations/0013_environment_changes.sql?raw';
 import { createSecretBox, type SecretBox } from './secrets';
 
-export const SCHEMA_VERSION = 10;
+export const SCHEMA_VERSION = 13;
 const MIGRATIONS: readonly string[] = [
   initSql, automationsSql, externalOpsRemindedAtSql, cloudTransfersSql, handoffStorageSql,
   locationEpochSql, conversationFilesDeletedSql, attachmentMessagesSql, goalArmingSql, dockerOwnershipSql,
+  taskEnvironmentsSql, environmentOperationsSql, environmentChangesSql,
 ];
 /** The version whose migration adds `conversations.location_epoch`. */
 const LOCATION_EPOCH_VERSION = MIGRATIONS.indexOf(locationEpochSql) + 1;

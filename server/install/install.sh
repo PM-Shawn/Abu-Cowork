@@ -126,6 +126,22 @@ check_gvisor() {
   [ -z "$invalid" ] || fail "runsc 的程序文件无效，安装已停止：$invalid"
 }
 
+# Reinstallation keeps the existing server directory but always replaces the host tools.
+check_envctl_protocol() {
+  server_dir=$1
+  if [ ! -d "$server_dir" ]; then server_dir=$work/program; fi
+  reported=$(runuser -u abu -- "$2/abu-envctl" --protocol-version) || fail '无法读取新版 abu-envctl 的协议编号'
+  jq -en --arg reported "$reported" --slurpfile manifest "$work/latest.json" \
+    --slurpfile server "$server_dir/supervisor/envctl-protocol.json" \
+    --slurpfile tools "$2/envctl-protocol.json" '
+      $manifest[0].envctlProtocol as $version |
+      ($manifest | length) == 1 and ($version | type) == "number" and
+      $version >= 2 and ($version | floor) == $version and
+      $server == [{version: $version}] and $tools == $server and
+      $reported == ($version | tostring)
+    ' > /dev/null || fail '发布清单、服务器和新版 abu-envctl 的协议编号无效或不一致，安装已停止'
+}
+
 # The agent of the task image. Every environment starts it from a root-owned copy beside the
 # image, mounted read-only over the file in the task's own root file system.
 check_envd() {
@@ -246,6 +262,13 @@ install_linux() {
   install -o root -g root -m 0755 "$work/task-rootfs/usr/local/bin/envd" "$work/envd"
   image_dir="/var/lib/abu/images/$image_version"
   version_dir="/opt/abu/versions/$release_version"
+  install -d -m 0755 /opt/abu/host-tools
+  staged_tools=$(mktemp -d /opt/abu/host-tools/.install.XXXXXXXX)
+  cp -a "$work/program/supervisor/." "$staged_tools/"
+  chmod 0755 "$staged_tools"
+  check_gvisor "$staged_tools"
+  check_envctl_protocol "$version_dir" "$staged_tools"
+
   if [ ! -d "$image_dir" ]; then
     staged_images=$(mktemp -d /var/lib/abu/images/.install.XXXXXXXX)
     mv "$work/task-rootfs" "$work/connector-rootfs" "$work/envd" "$staged_images/"
@@ -263,11 +286,6 @@ install_linux() {
     mv -T "$staged_version" "$version_dir"
   fi
 
-  install -d -m 0755 /opt/abu/host-tools
-  staged_tools=$(mktemp -d /opt/abu/host-tools/.install.XXXXXXXX)
-  cp -a "$work/program/supervisor/." "$staged_tools/"
-  chmod 0755 "$staged_tools"
-  check_gvisor "$staged_tools"
   old_dir=
   if [ -L /opt/abu/current ]; then
     old_dir=$(readlink -e /opt/abu/current)
@@ -282,6 +300,7 @@ install_linux() {
       cp -a /opt/abu/bin/. "$legacy/"
       chmod 0755 "$legacy"
       switch_link "$legacy" /opt/abu/installed-tools
+      legacy=
     fi
   fi
   # Keep the root helper paths independent of application-managed updates.
@@ -311,6 +330,7 @@ install_linux() {
   trial=no
   if [ -L /opt/abu/install-trial ]; then trial=yes; fi
   switch_link "$staged_tools" /opt/abu/installed-tools
+  staged_tools=
   switch_link "$version_dir" /opt/abu/current
   systemctl enable --now abu-update.socket abu-update-prune.timer
   switch_link /opt/abu/current/bin/abu /usr/local/bin/abu
@@ -367,7 +387,7 @@ write_service() {
     'Wants=network-online.target' 'Requires=abu-envctl.service' 'OnFailure=abu-install-recovery.service' \
     'StartLimitIntervalSec=600' 'StartLimitBurst=5' \
     '[Service]' 'User=abu' 'Group=abu' 'Type=exec' 'Restart=on-failure' 'RestartSec=5s' 'OOMScoreAdjust=-900' 'KillMode=mixed' \
-    'RuntimeDirectory=abu-admin' 'RuntimeDirectoryMode=0750' \
+    'TimeoutStopSec=150s' 'RuntimeDirectory=abu-admin' 'RuntimeDirectoryMode=0750' \
     'ProtectSystem=strict' 'ReadWritePaths=/var/lib/abu /run/abu-admin' 'ProtectHome=true' 'PrivateTmp=true' \
     "Environment=ABU_ADMIN_SOCKET=/run/abu-admin/admin.sock ABU_SUPERVISOR_SYSTEMD=1 ABU_MIRROR=${mirror:-global} HOME=/var/lib/abu/home ABU_ENV_IMAGE_VERSION=$image_version" \
     'EnvironmentFile=-/opt/abu/current/image.env' \
@@ -482,6 +502,7 @@ install_macos() {
     '<key>Label</key><string>com.abu.server</string>' "<key>UserName</key><string>$SUDO_USER</string>" \
     "<key>EnvironmentVariables</key><dict><key>HOME</key><string>$user_home</string><key>LIMA_HOME</key><string>$user_home/.lima</string><key>LIMA_SSH_PORT_FORWARDER</key><string>false</string></dict>" \
     '<key>ProgramArguments</key><array><string>/opt/abu/lima/bin/limactl</string><string>start</string><string>abu</string><string>--foreground</string></array>' \
+    '<key>ExitTimeOut</key><integer>210</integer>' \
     '<key>RunAtLoad</key><true/><key>KeepAlive</key><true/>' '</dict></plist>' > "$work/com.abu.server.plist"
   if launchctl print system/com.abu.server > /dev/null 2>&1; then launchctl bootout system/com.abu.server; fi
   install -o root -g wheel -m 0644 "$work/com.abu.server.plist" /Library/LaunchDaemons/com.abu.server.plist
@@ -505,8 +526,7 @@ main() {
   for setting in "$cn_base" "$global_base" "$public_key" "$ssh_signer"; do
     case "$setting" in ''|*@ABU_*@*) fail '安装命令缺少下载地址或发布公钥，请使用发布版本' ;; esac
   done
-  host_checked=no show_pair=yes
-  complete=no
+  host_checked=no show_pair=yes complete=no staged_tools= legacy=
   for arg in "$@"; do
     case "$arg" in
       --host-checked) host_checked=yes ;;
@@ -562,7 +582,7 @@ main() {
     work_parent=/private/var
   fi
   work=$(mktemp -d "$work_parent/abu-install.XXXXXXXX")
-  trap 'rm -r "$work"' EXIT
+  trap 'cleanup_install /opt/abu/installed-tools' EXIT
   trap 'exit 1' HUP INT TERM
   if [ -n "${ABU_INSTALL_SOURCE:-}" ]; then
     [ "$os" = Linux ] || fail '本地安装文件需要 Linux'
@@ -581,6 +601,16 @@ main() {
   done
   if [ "$os" = Linux ]; then install_linux; else install_macos; fi
   if [ "$show_pair" = yes ]; then printf '%s\n' '使用自己的地址时，请同时转发 7810 端口的 TCP 和 UDP。'; fi
+}
+
+cleanup_install() {
+  # A signal may arrive between publishing either link and clearing its directory.
+  for tools_dir in "${staged_tools:-}" "${legacy:-}"; do
+    if [ -n "$tools_dir" ] && ! [ "$tools_dir" -ef "$1" ]; then
+      rm -r "$tools_dir"
+    fi
+  done
+  rm -r "$work"
 }
 
 main "$@" 'ABU_INSTALL_COMPLETE'

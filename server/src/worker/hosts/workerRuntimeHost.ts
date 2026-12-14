@@ -38,6 +38,7 @@ import { loadMessages } from '../../../../sidecar/src/shims/conversationStorageR
 import type { DaemonChannel } from '../daemonChannel';
 import { answerQuestion } from '../waits';
 import { createWorkerOrchestrationResources, orchestrateEntry } from '../orchestration';
+import { decodeSkillFile } from '../skillMount';
 import { createNodeContinuation } from './nodeContinuation';
 import { createNodeConversationPersistence } from './nodeConversationPersistence';
 import { createNodeEventRedactor } from './nodeEventRedactor';
@@ -296,7 +297,7 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
     locale: options.locale,
     resourceFiles: {
       exists: async target => nodeFs.exists(await resourcePath(target)),
-      readTextFile: async target => fs.readFile(await resourcePath(target), 'utf8'),
+      readTextFile: async target => decodeSkillFile(await fs.readFile(await resourcePath(target))),
       readDir: async target => (await fs.readdir(await resourcePath(target), { withFileTypes: true })).map(entry => ({
         name: entry.name, isFile: entry.isFile(), isDirectory: entry.isDirectory(), isSymlink: entry.isSymbolicLink(),
       })),

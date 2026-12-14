@@ -39,7 +39,8 @@ export async function installAndActivate(input: {
   base: URL; publicKey: KeyObject; get: Download; confirmPending: () => Promise<void>;
 }): Promise<Activation> {
   const manifest = await fetchUpdate(input.base, input.publicKey, input.get);
-  if (manifest.envctlProtocol > installedEnvctlProtocol(input.tools)) return 'installCommandRequired';
+  const installed = installedEnvctlProtocol(input.tools);
+  if (manifest.envctlProtocol > installed || (installed >= 2 && manifest.envctlProtocol < 2)) return 'installCommandRequired';
   await installVerifiedRelease({ install: input.install, images: input.images, base: input.base, publicKey: input.publicKey,
     version: input.to, architecture: input.architecture, get: input.get });
   await input.confirmPending();

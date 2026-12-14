@@ -4,7 +4,7 @@ import type { Store } from './store';
 export type ServerSettingKey =
   | 'dataDirectoryId' | 'dataEpoch' | 'addressGeneration' | 'gateEndpointId' | 'relayUrl' | 'concurrency'
   | 'autoUpdate' | 'autoBackup' | 'backupRecipient' | 'backupIdentityFile' | 'eventsPrunedThrough' | 'addressRegistrationPending'
-  | 'restoreEnvironmentCleanup' | 'updateIssuedAt';
+  | 'updateIssuedAt';
 
 /**
  * The server's current `dataEpoch` as an SQL expression. Each change of a conversation's

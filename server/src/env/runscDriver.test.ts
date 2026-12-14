@@ -1,17 +1,56 @@
-import { lstatSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { duplexPair } from 'node:stream';
 import { createConnection, type Socket } from 'node:net';
 import { totalmem } from 'node:os';
 import { join, resolve } from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
+import { resetGoalDriverForTest } from '@/core/goal/goalDriver';
+import handoffToCloudFixture from '../../../protocol/fixtures/v1/handoff.toCloud.request.json';
+import { registerHandoffMethods } from '../daemon/handoff';
+import { registerRunMethods, RunService } from '../daemon/runs';
+import { openFileSession } from '../daemon/testing/fileServer';
+import { LocalConnectorDriver } from '../daemon/testing/localEnvDriver';
+import { pendingItems } from '../daemon/waits';
+import * as workerProcess from '../daemon/workerProcess';
+import { createEventLog } from '../link/events';
+import { MethodRouter, SessionRegistry } from '../link/session';
+import { openStore } from '../store/store';
+import { manualClock } from '../testing/fixtures';
+import { newRequestId } from '../testing/linkFixture';
 import { cgroupState, EnvctlFailure, EnvctlVersionMismatch, envctlAddWorkspaceBytes, envctlAdoptRestored, envctlGrantAccess, envctlRequest, envctlSocket, envctlUsage, RunscDriver } from './runscDriver';
 import { connectorEnvironmentLimits, environmentLimits } from './driver';
 import { decodeFrames, encodeFrame } from './frames';
+import { refreshSkills, verifySkills } from './skills';
+
+const envRootMap = vi.hoisted(() => ({
+  dir: undefined as string | undefined,
+  map<T>(target: T): T {
+    if (this.dir && typeof target === 'string' && (target === '/var/lib/abu/envs' || target.startsWith('/var/lib/abu/envs/'))) {
+      return (this.dir + target.slice('/var/lib/abu/envs'.length)) as T;
+    }
+    return target;
+  },
+}));
 
 vi.mock('node:net', async original => ({ ...await original<typeof import('node:net')>(), createConnection: vi.fn() }));
 vi.mock('node:fs', async original => {
   const fs = await original<typeof import('node:fs')>();
-  return { ...fs, lstatSync: vi.fn(fs.lstatSync) };
+  return {
+    ...fs,
+    lstatSync: vi.fn(((target, options) => fs.lstatSync(envRootMap.map(target), options as never)) as typeof fs.lstatSync),
+    readFileSync: vi.fn(((target, options) => fs.readFileSync(envRootMap.map(target), options as never)) as typeof fs.readFileSync),
+  };
+});
+vi.mock('node:fs/promises', async original => {
+  const fs = await original<typeof import('node:fs/promises')>();
+  return {
+    ...fs,
+    mkdir: vi.fn(((target, options) => fs.mkdir(envRootMap.map(target), options)) as typeof fs.mkdir),
+    open: vi.fn(((target, flags, mode) => fs.open(envRootMap.map(target), flags, mode)) as typeof fs.open),
+    readdir: vi.fn(((target, options) => fs.readdir(envRootMap.map(target), options as never)) as typeof fs.readdir),
+    rm: vi.fn(((target, options) => fs.rm(envRootMap.map(target), options)) as typeof fs.rm),
+    writeFile: vi.fn(((target, data, options) => fs.writeFile(envRootMap.map(target), data, options)) as typeof fs.writeFile),
+  };
 });
 
 it('sends one JSON line and preserves envd bytes following a fragmented reply', async () => {
@@ -41,6 +80,67 @@ it('rejects oversized requests before sending any bytes', async () => {
   const [wire, peer] = duplexPair();
   await expect(envctlRequest(wire, { op: 'create', envId: 'a'.repeat(4096) })).rejects.toThrow('4096');
   expect(peer.readableLength).toBe(0);
+});
+
+it('rejects a replaced envctl owner record even when the skills directory survives', async () => {
+  const dataDir = mkdtempSync(resolve('.agent/runsc-driver-'));
+  onTestFinished(() => rmSync(dataDir, { recursive: true }));
+  const target = join(dataDir, 'skills');
+  const owner = join(dataDir, 'skills-owner.json');
+  mkdirSync(target);
+  writeFileSync(owner, '[ "task", 1, 2 ]', { mode: 0o600 });
+  await refreshSkills(target, { dataDir, resourceDir: dataDir, runId: 'first' }, owner);
+  verifySkills(target, 'first', owner);
+  renameSync(owner, owner + '-original');
+  writeFileSync(owner, '[ "other", 1, 2 ]', { mode: 0o600 });
+  expect(() => verifySkills(target, 'first', owner)).toThrow(/ownership/i);
+});
+
+it('requires the registered runsc layer in the recreation request', async () => {
+  const expected = { workspace: { kind: 'empty' as const, id: 'files' }, imageVersion: 'v2',
+    imageKind: 'task' as const, limits: environmentLimits(totalmem()) };
+  const requests: unknown[] = [];
+  vi.mocked(createConnection).mockImplementationOnce(() => {
+    const [client, peer] = duplexPair();
+    peer.once('data', bytes => {
+      requests.push(JSON.parse(bytes.toString()));
+      const response = Buffer.from(JSON.stringify({ error: 'missingLayer', retryable: false }));
+      const size = Buffer.alloc(4);
+      size.writeUInt32BE(response.length);
+      peer.end(Buffer.concat([size, response]));
+    });
+    return client as Socket;
+  });
+  await expect(new RunscDriver().create('lost', { ...expected, layer: 'existing' })).rejects.toMatchObject({ name: 'MissingEnvironmentLayer' });
+  const { limits, ...binding } = expected;
+  expect(requests).toEqual([{ op: 'recreate', envId: 'lost', expected: binding, limits }]);
+});
+
+it('inspects the registered runsc binding without attaching and rejects unknown states', async () => {
+  const expected = { workspace: { kind: 'empty' as const, id: 'files' }, imageVersion: 'v2',
+    imageKind: 'task' as const, limits: environmentLimits(4 * 2 ** 30) };
+  const driver = new RunscDriver();
+  const binding = { workspace: expected.workspace, imageVersion: 'v2', imageKind: 'task' };
+  const recorded = { ...binding, imageVersion: 'v1' };
+  for (const status of ['running', 'paused', 'reclaimed', 'missing', 'foreign', 'unknown', 'changed', 'delete']) {
+    const requests: unknown[] = [];
+    vi.mocked(createConnection).mockImplementationOnce(() => {
+      const [client, peer] = duplexPair();
+      peer.once('data', bytes => {
+        requests.push(JSON.parse(bytes.toString()));
+        const response = Buffer.from(JSON.stringify({ ok: true, status, recorded: status === 'changed' ? recorded : undefined }));
+        const size = Buffer.alloc(4);
+        size.writeUInt32BE(response.length);
+        peer.end(Buffer.concat([size, response]));
+      });
+      return client as Socket;
+    });
+    if (status === 'delete') await driver.destroy('task', expected);
+    else if (status === 'unknown') await expect(driver.status('task', expected)).rejects.toThrow('Invalid environment status');
+    else if (status === 'changed') expect(await driver.status('task', expected)).toEqual({ status: 'changed', recorded });
+    else expect(await driver.status('task', expected)).toBe(status);
+    expect(requests).toEqual([{ op: status === 'delete' ? 'delete' : 'status', envId: 'task', expected: binding }]);
+  }
 });
 
 it('creates through envctl with the requested quota and uses a separate connection for each lifecycle request', async () => {
@@ -222,6 +322,16 @@ function replyWith(requests: Record<string, unknown>[], replies: Record<string, 
   });
 }
 
+it('stops an existing layer on start failure even with a cancellation signal', async () => {
+  const requests: Record<string, unknown>[] = [];
+  replyWith(requests, [{ ok: true }, { error: 'start failed' }, { ok: true }]);
+  await expect(new RunscDriver().create('kept', {
+    workspace: { kind: 'empty', id: 'files' }, imageVersion: 'v1', layer: 'existing',
+    imageKind: 'connector', limits: connectorEnvironmentLimits(),
+  }, new AbortController().signal)).rejects.toThrow('start failed');
+  expect(requests.map(request => request.op)).toEqual(['recreate', 'start', 'stop']);
+});
+
 it.each(['delete', 'stop'])('preserves start and %s failures together', async cleanup => {
   const requests: Record<string, unknown>[] = [];
   replyWith(requests, [{ ok: true }, { error: 'start failed' }, { error: cleanup + ' failed' }]);
@@ -349,5 +459,167 @@ it('grants the abu group access to a writable layer or a task folder through env
     { op: 'grantAccess', workspace: { kind: 'cloudFolder', id: 'shared' } },
     { op: 'grantAccess', envId: 'task' },
   ]);
+});
+
+it('replaces the runsc environment for the next queued handoff input when skills verification fails on resume', async () => {
+  mkdirSync(resolve('.agent'), { recursive: true });
+  const dataDir = mkdtempSync(resolve('.agent/runsc-driver-'));
+  const envsRoot = join(dataDir, 'envs');
+  mkdirSync(envsRoot, { recursive: true });
+  envRootMap.dir = envsRoot;
+  onTestFinished(() => {
+    envRootMap.dir = undefined;
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  const { conversationId: id, package: packet } = handoffToCloudFixture.params;
+  const skillSource = join(dataDir, 'home/.abu/skills/report');
+  mkdirSync(skillSource, { recursive: true });
+  writeFileSync(join(skillSource, 'SKILL.md'), '---\nname: report\n---\nReport skill');
+
+  const bundles = new Map<string, { state: 'created' | 'running' | 'paused' | 'reclaimed' }>();
+  const attached = new Map<string, Array<ReturnType<typeof duplexPair>[1]>>();
+  const operations: string[] = [];
+  vi.mocked(createConnection).mockImplementation(() => {
+    const [client, peer] = duplexPair();
+    peer.once('data', bytes => {
+      const req = JSON.parse(bytes.toString()) as { op: string; envId: string };
+      operations.push(req.op);
+      let reply: Record<string, unknown> = { ok: true };
+      if (req.op === 'create') {
+        const bundle = join(envsRoot, req.envId);
+        mkdirSync(join(bundle, 'skills'), { recursive: true });
+        writeFileSync(join(bundle, 'skills-owner.json'), JSON.stringify([req.envId, 1, 2]), { mode: 0o600 });
+        bundles.set(req.envId, { state: 'created' });
+      } else if (req.op === 'start' || req.op === 'resume') {
+        bundles.get(req.envId)!.state = 'running';
+      } else if (req.op === 'pause') {
+        bundles.get(req.envId)!.state = 'paused';
+      } else if (req.op === 'stop') {
+        bundles.get(req.envId)!.state = 'reclaimed';
+      } else if (req.op === 'status') {
+        reply = { ok: true, status: bundles.get(req.envId)?.state ?? 'missing' };
+      } else if (req.op === 'memoryCurrent') {
+        reply = { ok: true, bytes: 1024, memoryMax: '4294967296', cpuMax: '200000 100000', pidsMax: '1024', oomKills: 0 };
+      } else if (req.op === 'delete') {
+        rmSync(join(envsRoot, req.envId), { recursive: true, force: true });
+        bundles.delete(req.envId);
+        for (const stream of attached.get(req.envId)?.splice(0) ?? []) stream.end();
+      }
+      const payload = Buffer.from(JSON.stringify(reply));
+      const size = Buffer.alloc(4);
+      size.writeUInt32BE(payload.length);
+      peer.write(Buffer.concat([size, payload]));
+      if (req.op === 'exec') {
+        const list = attached.get(req.envId) ?? [];
+        list.push(peer);
+        attached.set(req.envId, list);
+        peer.on('data', buffer => {
+          for (const frame of decodeFrames(buffer).frames) {
+            const op = JSON.parse(frame.payload.toString()).op;
+            peer.write(encodeFrame({ channel: 0, id: frame.id, payload: Buffer.from(JSON.stringify({ result: op === 'list' ? [] : null })) }));
+          }
+        });
+      } else {
+        peer.end();
+      }
+    });
+    return client as Socket;
+  });
+
+  resetGoalDriverForTest();
+  const driver = new RunscDriver();
+  const totalMemoryBytes = driver.totalMemoryBytes;
+  const clock = manualClock();
+  const store = openStore(join(dataDir, 'abu.db'), clock);
+  const events = createEventLog(store);
+  const router = new MethodRouter();
+  const workers: Array<{ handler: workerProcess.WorkerHandler; exit: ReturnType<typeof Promise.withResolvers<number>>; mode: unknown }> = [];
+  const spawnSpy = vi.spyOn(workerProcess, 'spawnWorker').mockImplementation(({ handler }) => {
+    const exit = Promise.withResolvers<number>();
+    return {
+      exited: exit.promise, stderr: () => '', running: () => true,
+      request: async (method, params) => {
+        if (method === 'worker.start') workers.push({ handler, exit, mode: params.mode });
+        return { ok: true };
+      },
+      notify: () => {}, kill: async () => { exit.resolve(-1); return exit.promise; },
+    };
+  });
+  const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const service = await RunService.start({
+    store, events: () => events, cpus: 2, totalMemoryBytes,
+    settings: () => ({ revision: 1, settings: { language: 'en-US', permissionMode: 'smart', activeModel: { providerId: 'p', modelId: 'm' } } }),
+    deviceTools: () => [],
+    connectors: () => [], connectorDriver: async () => new LocalConnectorDriver(join(dataDir, 'connector-environments')),
+    envDriver: driver, imageVersion: 'v1', resourceDir: dataDir, workerPath: join(dataDir, 'worker.mjs'),
+    egress: () => { throw new Error('Unexpected worker request'); },
+  });
+  registerRunMethods(router, () => service);
+  registerHandoffMethods(router, store, () => service, events, async () => []);
+  const desk = await openFileSession(store, { router, events, registry: new SessionRegistry() });
+  const drain = async () => {
+    await Promise.resolve();
+    while (service['work'].size) {
+      await Promise.all(service['work']);
+      await Promise.resolve();
+    }
+  };
+  try {
+    await desk.client.call('handoff.toCloud', {
+      conversationId: id,
+      locationRevision: 0,
+      clientRequestId: newRequestId(),
+      origin: { deviceId: desk.device.deviceId },
+      package: { ...packet, goal: null },
+    } as never);
+    await drain();
+    const run1Id = service.activeRun(id)!.id;
+    expect(workers).toHaveLength(1);
+    expect(workers[0].mode).toBe('new');
+    expect(readFileSync(join(envsRoot, id, 'skills/report/SKILL.md'), 'utf8')).toContain('Report skill');
+
+    await workers[0].handler.request('state.save', {
+      expectedRevision: 0, state: { status: 'suspended', loop: { execution: { plannedSteps: [] } } },
+    });
+    await workers[0].handler.request('wait.enter', { kind: 'approval', toolUseId: 'call-1', detail: { summary: 'check' } });
+    await workers[0].handler.request('run.settled', { stopReason: 'suspended', roundsUsed: 1 });
+    workers[0].exit.resolve(0);
+    await workers[0].exit.promise;
+    await drain();
+    expect(service.run(run1Id)).toMatchObject({ state: 'waiting', env_state: 'paused' });
+
+    rmSync(join(envsRoot, id, 'skills'), { recursive: true });
+
+    const [item] = pendingItems(store, run1Id);
+    service.decideApproval({ approvalId: item.id, revision: item.revision, allow: true, deviceId: null });
+    await drain();
+
+    expect(service.run(run1Id)).toMatchObject({
+      state: 'failed',
+      error: expect.stringContaining('Saved skills directory is missing'),
+    });
+    const run2 = service.activeRun(id);
+    expect(run2?.id).not.toBe(run1Id);
+    expect(run2).toMatchObject({ state: 'running', env_state: 'running' });
+    expect(workers).toHaveLength(2);
+    expect(workers[1].mode).toBe('new');
+    expect(operations).toContain('delete');
+    expect(operations.filter(op => op === 'create')).toHaveLength(2);
+    expect(readFileSync(join(envsRoot, id, 'skills/report/SKILL.md'), 'utf8')).toContain('Report skill');
+
+    await workers[1].handler.request('run.settled', { stopReason: 'completed', roundsUsed: 1 });
+    workers[1].exit.resolve(0);
+    await workers[1].exit.promise;
+    await drain();
+    expect(service.run(run2!.id)).toMatchObject({ state: 'finished' });
+  } finally {
+    await desk.close();
+    await service.halt();
+    store.close();
+    errorSpy.mockRestore();
+    spawnSpy.mockRestore();
+    resetGoalDriverForTest();
+  }
 });
 

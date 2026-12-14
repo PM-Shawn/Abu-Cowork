@@ -47,15 +47,28 @@ impl ImageKind {
     }
 }
 
-/// A request of the daemon. `server/envctl/protocol.json` numbers the requests and replies: a
-/// change the daemon relies on raises it, and a release that needs a higher number than the
-/// installed abu-envctl's is installed only by the install command.
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExpectedEnvironment {
+    pub workspace: Workspace, pub image_version: Id, pub image_kind: ImageKind,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EnvironmentLimits {
+    pub cpus: u32, pub pids: u32, pub memory_bytes: u64, pub upper_bytes: u64,
+}
+
+/// Protocol 2 requires status and recreation over the original layer. Changes the daemon
+/// relies on raise the version in `server/envctl/protocol.json`.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
 pub enum Request {
     Create { env_id: Id, workspace: Workspace, image_version: Id, image_kind: ImageKind, upper_bytes: u64, memory_bytes: u64 },
+    Recreate { env_id: Id, expected: ExpectedEnvironment, limits: EnvironmentLimits },
+    Status { env_id: Id, expected: ExpectedEnvironment },
     Start { env_id: Id }, Exec { env_id: Id }, Pause { env_id: Id }, Resume { env_id: Id },
-    Stop { env_id: Id }, Delete { env_id: Id }, MemoryCurrent { env_id: Id },
+    Stop { env_id: Id }, Delete { env_id: Id, expected: Option<ExpectedEnvironment> }, MemoryCurrent { env_id: Id },
     /// Disk use of an environment's writable layer (`envId`) or of a task folder (`workspace`).
     Usage { env_id: Option<Id>, workspace: Option<Workspace> },
     /// Gives the abu group what the task account has in an environment's writable layer or a task folder.
@@ -72,8 +85,8 @@ impl Request {
     pub fn env_id(&self) -> Option<&Id> {
         match self {
             Self::Create { env_id, .. } | Self::Start { env_id } | Self::Exec { env_id } | Self::Pause { env_id }
-            | Self::Resume { env_id } | Self::Stop { env_id } | Self::Delete { env_id } | Self::MemoryCurrent { env_id }
-            | Self::AddWorkspaceBytes { env_id, .. } => Some(env_id),
+            | Self::Resume { env_id } | Self::Stop { env_id } | Self::Delete { env_id, .. } | Self::MemoryCurrent { env_id }
+            | Self::Status { env_id, .. } | Self::Recreate { env_id, .. } | Self::AddWorkspaceBytes { env_id, .. } => Some(env_id),
             Self::Usage { env_id, .. } | Self::GrantAccess { env_id, .. } => env_id.as_ref(),
             Self::AdoptRestored { .. } => None,
         }
@@ -108,22 +121,24 @@ pub fn changed_entry(error: &io::Error) -> bool {
     matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP))
 }
 
-/// An error a walk met inside the tree because a task changed it while it was read.
+/// A transient failure of a tree walk or cleanup of a verified, reclaimed environment.
 #[derive(Debug)]
-struct TreeChanged(io::Error);
+struct Retryable(io::Error);
 
-impl fmt::Display for TreeChanged {
+impl fmt::Display for Retryable {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result { self.0.fmt(formatter) }
 }
 
-impl std::error::Error for TreeChanged {
+impl std::error::Error for Retryable {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> { Some(&self.0) }
 }
 
-/// Another attempt can succeed: a task changed the tree while a walk read it. A task folder that
-/// is gone, a broken `binding.json` or a failed quotactl stay as they are.
+pub fn retryable_error(error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), Retryable(error))
+}
+
 pub fn retryable(error: &io::Error) -> bool {
-    error.get_ref().is_some_and(|inner| inner.is::<TreeChanged>())
+    error.get_ref().is_some_and(|inner| inner.is::<Retryable>())
 }
 
 fn skip_changed<T>(result: rustix::io::Result<T>) -> io::Result<Option<T>> {
@@ -258,7 +273,7 @@ pub fn walk_tree<S>(root: File, mut start: impl FnMut() -> S, mut visit: impl Fn
             Err(error) if changed_entry(&error) => error,
             Err(error) => return Err(error),
         };
-        if walks == WALKS { return Err(io::Error::new(changed.kind(), TreeChanged(changed))); }
+        if walks == WALKS { return Err(retryable_error(changed)); }
     }
     unreachable!()
 }

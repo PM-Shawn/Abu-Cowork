@@ -1,4 +1,4 @@
-use abu_envctl::{CgroupState, Id, ImageKind, Kind, Request, TASK_GID, TASK_UID, Workspace, cgroup_state, checked_directory, oci_config, persist, set_aside};
+use abu_envctl::{CgroupState, ExpectedEnvironment, Id, ImageKind, Kind, Request, TASK_GID, TASK_UID, Workspace, cgroup_state, checked_directory, oci_config, persist, set_aside};
 use crate::relay::Relay;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fmt, fs::{self, File, Permissions}, io::{self, Read, Write}, os::{fd::{AsRawFd, OwnedFd}, unix::{fs::{MetadataExt, PermissionsExt}, net::UnixStream}}, path::{Path, PathBuf}, process::{Child, Command, ExitStatus, Stdio}, sync::{Arc, Mutex}, thread, time::{Duration, Instant}};
@@ -38,11 +38,21 @@ pub type Log = Arc<Mutex<dyn Write + Send>>;
 
 /// The runsc executable, the cgroup that holds the environments' cgroups, how long a runsc call
 /// may take, and the log.
-pub struct Host { pub runsc: PathBuf, pub cgroup: PathBuf, pub limit: Duration, pub log: Log }
+pub struct Host {
+    pub runsc: PathBuf,
+    pub cgroup: PathBuf,
+    pub limit: Duration,
+    pub log: Log,
+    pub elapsed: Box<dyn Fn(&Instant) -> Duration + Send + Sync>,
+}
 
 impl Host {
     pub fn installed() -> Self {
-        Self { runsc: RUNSC.into(), cgroup: CGROUP.into(), limit: RUNSC_LIMIT, log: Arc::new(Mutex::new(io::stderr())) }
+        Self { runsc: RUNSC.into(), cgroup: CGROUP.into(), limit: RUNSC_LIMIT, log: Arc::new(Mutex::new(io::stderr())), elapsed: Box::new(Instant::elapsed) }
+    }
+
+    fn output(&self, args: &[&str]) -> io::Result<Vec<u8>> {
+        run_with_clock(self.runsc().args(args), self.limit, &self.elapsed)
     }
 
     /// With directfs, the sentry holds a host descriptor for every file it has looked up and every
@@ -100,13 +110,53 @@ fn exited(child: &Child) -> io::Result<bool> {
     Ok(waitid(WaitId::Pid(Pid::from_child(child)), WaitIdOptions::EXITED | WaitIdOptions::NOHANG | WaitIdOptions::NOWAIT)?.is_some())
 }
 
+// XNU's pgrp_iterate skips a process as soon as proc_find loses it, before waitid
+// can report its exit. After reaping, only an absent group rules out a denied member.
+#[cfg(target_os = "macos")]
+fn confirm_group_exit(
+    mut reaped: impl FnMut() -> io::Result<bool>,
+    probe_group: impl FnOnce() -> rustix::io::Result<()>,
+    mut poll: impl FnMut() -> bool,
+) -> io::Result<()> {
+    use rustix::io::Errno;
+    while !reaped()? {
+        if !poll() { return Err(Errno::PERM.into()); }
+    }
+    match probe_group() {
+        Err(Errno::SRCH) => Ok(()),
+        Ok(()) => Err(Errno::PERM.into()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Ends `child` with every process left in its group, and reaps it.
 fn end(child: &mut Child) -> io::Result<()> {
     use rustix::{io::Errno, process::{Pid, Signal, kill_process_group}};
-    match kill_process_group(Pid::from_child(child), Signal::KILL) {
-        // Only an exited `child` is left of the group; macOS answers EPERM for a group whose
-        // processes have all exited and wait to be reaped.
+    let pid = Pid::from_child(child);
+    match kill_process_group(pid, Signal::KILL) {
         Ok(()) | Err(Errno::SRCH) => {}
+        #[cfg(target_os = "macos")]
+        Err(Errno::PERM) => {
+            use rustix::process::{test_kill_process, test_kill_process_group};
+            // `child` is unreaped, so its process ID is not reused: ESRCH means it is in the
+            // same exit window, and only another error is a refusal.
+            match test_kill_process(pid) {
+                Ok(()) | Err(Errno::SRCH) => {}
+                Err(error) => return Err(error.into()),
+            }
+            let started = Instant::now();
+            return confirm_group_exit(
+                || Ok(child.try_wait()?.is_some()),
+                || test_kill_process_group(pid),
+                || {
+                    let left = KILL_LIMIT.saturating_sub(started.elapsed());
+                    if left.is_zero() { return false; }
+                    thread::sleep(POLL.min(left));
+                    true
+                },
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
         Err(Errno::PERM) if exited(child)? => {}
         Err(error) => return Err(error.into()),
     }
@@ -155,6 +205,10 @@ impl Output {
 /// both its pipes are closed, so a process it left holding them is ended with it at the limit, as
 /// is a call that writes more than `OUTPUT_LIMIT`.
 fn run(cmd: &mut Command, limit: Duration) -> io::Result<Vec<u8>> {
+    run_with_clock(cmd, limit, Instant::elapsed)
+}
+
+fn run_with_clock(cmd: &mut Command, limit: Duration, elapsed: impl Fn(&Instant) -> Duration) -> io::Result<Vec<u8>> {
     let started = Instant::now();
     let mut child = spawn(cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()))?;
     let (mut stdout, mut stderr) = (Output::read(child.stdout.take().unwrap()), Output::read(child.stderr.take().unwrap()));
@@ -163,7 +217,7 @@ fn run(cmd: &mut Command, limit: Duration) -> io::Result<Vec<u8>> {
             let read = stdout.done()? & stderr.done()?;
             if stdout.too_long() || stderr.too_long() { return Ok(false); }
             if read && exited(&child)? { return Ok(true); }
-            if started.elapsed() >= limit { return Err(past_limit(cmd, limit)); }
+            if elapsed(&started) >= limit { return Err(past_limit(cmd, limit)); }
             thread::sleep(POLL);
         }
     })();
@@ -211,8 +265,8 @@ fn ensure_directory(path: &Path) -> io::Result<()> {
 // The upper directory is the root directory inside the environment. The task user owns it, as it
 // owns every entry of the image, so package managers can create and remove top-level entries.
 // Its name lives in the root-controlled bundle, which keeps the entry itself out of the task's reach.
-fn ensure_task_root(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
-    if !path.try_exists()? { fs::create_dir(path)?; }
+fn ensure_task_root(path: &Path, uid: u32, gid: u32, require_existing: bool) -> io::Result<()> {
+    if !require_existing && !path.try_exists()? { fs::create_dir(path)?; }
     if path.canonicalize()? != path || !fs::symlink_metadata(path)?.is_dir() {
         return Err(io::Error::other(format!("Expected a directory: {}", path.display())));
     }
@@ -342,7 +396,175 @@ fn assign_project(_: File, _: u32) -> io::Result<()> {
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
-struct Binding { workspace: Workspace, image: Id, image_kind: ImageKind }
+struct Binding {
+    #[serde(rename = "envId")]
+    env_id: Option<Id>,
+    #[serde(rename = "conversationId")]
+    conversation_id: Option<Id>,
+    workspace: Workspace, image: Id, image_kind: ImageKind,
+}
+
+impl Binding {
+    fn new(id: &Id, workspace: Workspace, image: Id, image_kind: ImageKind) -> Self {
+        Self { env_id: Some(id.clone()), conversation_id: Some(id.clone()), workspace, image, image_kind }
+    }
+}
+
+// Task identifiers are conversation identifiers. A pre-v2 bundle recorded its
+// identifier in the root-controlled OCI configuration next to its binding.
+fn owned_binding(id: &Id, bundle: &Path) -> io::Result<Option<Binding>> {
+    let saved = bundle.join("binding.json");
+    if !saved.try_exists()? || !fs::symlink_metadata(&saved)?.is_file() { return Ok(None); }
+    let mut binding: Binding = serde_json::from_slice(&fs::read(saved)?)?;
+    if binding.env_id.is_none() && binding.conversation_id.is_none() {
+        let config = bundle.join("config.json");
+        if !config.try_exists()? || !fs::symlink_metadata(&config)?.is_file() { return Ok(None); }
+        let config: serde_json::Value = serde_json::from_slice(&fs::read(config)?)?;
+        if config["linux"]["cgroupsPath"] != format!("/system.slice/abu-envctl.service/{}", id.get()) { return Ok(None); }
+        binding.env_id = Some(id.clone());
+        binding.conversation_id = Some(id.clone());
+    }
+    Ok((binding.env_id.as_ref() == Some(id) && binding.conversation_id.as_ref() == Some(id)).then_some(binding))
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "camelCase")]
+pub enum EnvironmentStatus {
+    Running, Paused, Reclaimed, Missing, Foreign, Changed { recorded: ExpectedEnvironment },
+}
+
+#[derive(Deserialize)]
+struct Container { id: String, status: Option<String> }
+
+fn environment_status(id: &Id, bundle: &Path, state: Option<&str>, expected: &ExpectedEnvironment) -> io::Result<EnvironmentStatus> {
+    use EnvironmentStatus::*;
+    let Some(binding) = owned_binding(id, bundle)? else {
+        return Ok(if state.is_some() || bundle.try_exists()? { Foreign } else { Missing });
+    };
+    let recorded = ExpectedEnvironment { workspace: binding.workspace, image_version: binding.image, image_kind: binding.image_kind };
+    if recorded != *expected { return Ok(Changed { recorded }); }
+    match state {
+        // Pause the owned container even when its layer disappeared. The next inspection
+        // reports the loss before a paused container can be resumed.
+        Some("running") => Ok(Running),
+        None | Some("stopped" | "created" | "paused") => {
+            let layer = bundle.join("upper");
+            if !layer.try_exists()? { return Ok(Missing); }
+            if !fs::symlink_metadata(layer)?.is_dir() { return Err(io::Error::other("Invalid environment layer")); }
+            Ok(if state == Some("paused") { Paused } else { Reclaimed })
+        }
+        Some(_) => Err(io::Error::other("Unexpected runsc status")),
+    }
+}
+
+fn can_recreate(id: &Id, bundle: &Path, expected: &ExpectedEnvironment) -> io::Result<bool> {
+    match environment_status(id, bundle, None, expected)? {
+        EnvironmentStatus::Reclaimed => Ok(true),
+        EnvironmentStatus::Missing => Ok(false),
+        _ => Err(io::Error::other("Environment binding changed")),
+    }
+}
+
+fn verify_removal(id: &Id, bundle: &Path, expected: Option<&ExpectedEnvironment>) -> io::Result<()> {
+    let binding = owned_binding(id, bundle)?.ok_or_else(|| io::Error::other("Environment ownership changed"))?;
+    if expected.is_some_and(|parameters| parameters.workspace != binding.workspace
+        || parameters.image_version != binding.image || parameters.image_kind != binding.image_kind) {
+        return Err(io::Error::other("Environment parameters changed"));
+    }
+    Ok(())
+}
+
+fn skills_owner(id: &Id, metadata: &fs::Metadata) -> io::Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&(id, metadata.dev(), metadata.ino()))?)
+}
+
+// The daemon writes as group abu. Only envctl can replace the directory or its
+// marker in the bundle, and the guest receives a read-only bind of this inode.
+fn owned_skills(id: &Id, bundle: &Path, name: &str) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    if !fs::symlink_metadata(bundle.join(name))?.is_dir() {
+        return Err(io::Error::other("Invalid skills directory"));
+    }
+    let directory = checked_directory(bundle, name)?;
+    let expected = skills_owner(id, &directory.metadata()?)?;
+    let mut marker = File::options().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(bundle.join("skills-owner.json"))?;
+    let info = marker.metadata()?;
+    if !info.is_file() || info.nlink() != 1 || info.len() != expected.len() as u64 {
+        return Err(io::Error::other("Invalid skills owner"));
+    }
+    let mut bytes = vec![0; expected.len()];
+    marker.read_exact(&mut bytes)?;
+    if bytes != expected { return Err(io::Error::other("Skills ownership changed")); }
+    Ok(directory)
+}
+
+fn prepare_skills(id: &Id, bundle: &Path) -> io::Result<File> {
+    fn missing(path: &Path) -> io::Result<bool> {
+        match fs::symlink_metadata(path) {
+            Ok(_) => Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+            Err(error) => Err(error),
+        }
+    }
+    let path = bundle.join("skills");
+    if missing(&path)? {
+        // Publish the owner before the directory. A restart can finish the rename
+        // without claiming an unmarked directory at the mount source.
+        let stage = bundle.join("skills-pending");
+        let marker = bundle.join("skills-owner.json");
+        if missing(&stage)? { fs::create_dir(&stage)?; }
+        let info = fs::symlink_metadata(&stage)?;
+        if !info.is_dir() || info.uid() != unsafe { libc::geteuid() } || info.mode() & 0o022 != 0
+            || fs::read_dir(&stage)?.next().transpose()?.is_some() {
+            return Err(io::Error::other("Invalid skills staging directory"));
+        }
+        if missing(&marker)? {
+            let draft = marker.with_extension("pending");
+            let owner = skills_owner(id, &info)?;
+            if !missing(&draft)? {
+                let file = fs::symlink_metadata(&draft)?;
+                if !file.is_file() || file.nlink() != 1 || file.len() > owner.len() as u64
+                    || !owner.starts_with(&fs::read(&draft)?) {
+                    return Err(io::Error::other("Invalid skills owner draft"));
+                }
+                fs::remove_file(draft)?;
+            }
+            persist(&marker, &owner)?;
+        }
+        owned_skills(id, bundle, "skills-pending")?;
+        fs::rename(stage, &path)?;
+        File::open(bundle)?.sync_all()?;
+    }
+    let directory = owned_skills(id, bundle, "skills")?;
+    directory.set_permissions(Permissions::from_mode(0o770))?;
+    Ok(directory)
+}
+
+fn clear_owned_skills(id: &Id, bundle: &Path) -> io::Result<()> {
+    if !bundle.try_exists()? || !fs::symlink_metadata(bundle)?.is_dir() { return Ok(()); }
+    let marker = bundle.join("skills-owner.json");
+    let skills = bundle.join("skills");
+    if !marker.try_exists()? || !fs::symlink_metadata(&marker)?.is_file() || !skills.try_exists()? { return Ok(()); }
+    let metadata = fs::symlink_metadata(&skills)?;
+    if metadata.is_dir() && fs::read(&marker)? == skills_owner(id, &metadata)? {
+        abu_envctl::remove_tree(&skills)?;
+        fs::remove_file(marker)?;
+        if fs::read_dir(bundle)?.next().transpose()?.is_none() { fs::remove_dir(bundle)?; }
+    }
+    Ok(())
+}
+
+fn write_configuration(id: &Id, bundle: &Path, binding: &Binding, envd: &Path, total: u64) -> io::Result<()> {
+    let config = oci_config(id, bundle.join("workspace-mount").to_str().unwrap(), bundle.join("skills-mount").to_str().unwrap(),
+        envd.to_str().unwrap(), binding.image_kind, total)?;
+    persist(&bundle.join("config.json"), &serde_json::to_vec(&config)?)?;
+    persist(&bundle.join("binding.json"), &serde_json::to_vec(binding)?)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Allocation { Fresh, ReuseBundle, Recreate }
+
 struct Live { relay: Arc<Relay> }
 
 /// The environments. A request for an environment holds that environment's lock (`EnvLocks`) for
@@ -351,7 +573,7 @@ struct Live { relay: Arc<Relay> }
 /// runs while one is held: `live`, the streams of the running environments, and `projects`, the
 /// counter of quota projects.
 pub struct Runtime { host: Host, live: Mutex<HashMap<Id, Live>>, projects: Mutex<()> }
-pub enum Reply { Done, Attach(Arc<Relay>), Memory(CgroupState), Usage { bytes: u64, includes_workspace: bool, initial_workspace_bytes: u64, project_quota: bool } }
+pub enum Reply { Done, MissingLayer, Status(EnvironmentStatus), Attach(Arc<Relay>), Memory(CgroupState), Usage { bytes: u64, includes_workspace: bool, initial_workspace_bytes: u64, project_quota: bool } }
 
 /// The tree a usage or grant request names: an environment's writable layer or a task folder.
 enum Target { Environment(Id), Workspace(Workspace) }
@@ -506,9 +728,31 @@ impl Runtime {
             Request::Usage { .. } | Request::GrantAccess { .. } | Request::AdoptRestored { .. } | Request::AddWorkspaceBytes { .. } => {
                 return Err(io::Error::other("Request is served outside the environment lifecycle"));
             }
-            Request::Create { env_id, workspace, image_version, image_kind, upper_bytes, memory_bytes } =>
-                self.create(env_id, Binding { workspace, image: image_version, image_kind }, upper_bytes, memory_bytes)?,
+            Request::Create { env_id, workspace, image_version, image_kind, upper_bytes, memory_bytes } => {
+                let binding = Binding::new(&env_id, workspace, image_version, image_kind);
+                self.create(env_id, binding, upper_bytes, memory_bytes, false)?;
+            }
+            Request::Recreate { env_id, expected, limits } => {
+                let cpus = if expected.image_kind == ImageKind::Connector { 1 } else { 2 };
+                if limits.cpus != cpus || limits.pids != 1024 { return Err(io::Error::other("Incorrect environment limits")); }
+                let bundle = bundle_path(&env_id);
+                if bundle.try_exists()? { protected(&bundle)?; }
+                if !self.prepare_recreation(&env_id, &bundle, &expected)? { return Ok(Reply::MissingLayer); }
+                let binding = Binding::new(&env_id, expected.workspace, expected.image_version, expected.image_kind);
+                self.create(env_id, binding, limits.upper_bytes, limits.memory_bytes, true)?;
+            }
+            Request::Status { env_id, expected } => {
+                let bundle = bundle_path(&env_id);
+                if bundle.try_exists()? { protected(&bundle)?; }
+                let state = self.container_state(&env_id)?;
+                let status = environment_status(&env_id, &bundle, state.as_deref(), &expected)?;
+                if status == EnvironmentStatus::Foreign { clear_owned_skills(&env_id, &bundle)?; }
+                return Ok(Reply::Status(status));
+            }
             Request::Exec { env_id } => {
+                let bundle = bundle_path(&env_id);
+                protected(&bundle)?;
+                owned_skills(&env_id, &bundle, "skills")?;
                 let live = self.live.lock().unwrap();
                 return Ok(Reply::Attach(live.get(&env_id).ok_or_else(|| io::Error::other("Environment has no live streams"))?.relay.clone()));
             }
@@ -516,25 +760,49 @@ impl Runtime {
                 if !self.live.lock().unwrap().contains_key(&env_id) { return Err(io::Error::other("Unknown live environment")); }
                 return Ok(Reply::Memory(cgroup_state(&self.host.cgroup.join(env_id.get()))?));
             }
-            Request::Start { env_id } => { run(self.host.runsc().args(["start", env_id.get()]), self.host.limit)?; }
-            Request::Pause { env_id } => { run(self.host.runsc().args(["pause", env_id.get()]), self.host.limit)?; }
-            Request::Resume { env_id } => { run(self.host.runsc().args(["resume", env_id.get()]), self.host.limit)?; }
+            Request::Start { env_id } => { self.host.output(&["start", env_id.get()])?; }
+            Request::Pause { env_id } => { self.host.output(&["pause", env_id.get()])?; }
+            Request::Resume { env_id } => { self.host.output(&["resume", env_id.get()])?; }
             Request::Stop { env_id } => self.remove(&env_id, false)?,
-            Request::Delete { env_id } => self.remove(&env_id, true)?,
+            Request::Delete { env_id, expected } => {
+                let bundle = bundle_path(&env_id);
+                if bundle.try_exists()? { protected(&bundle)?; }
+                else if !self.exists(&env_id)? { return Ok(Reply::Done); }
+                verify_removal(&env_id, &bundle, expected.as_ref())?;
+                self.remove(&env_id, true)?;
+            }
         }
         Ok(Reply::Done)
     }
 
-    fn exists(&self, id: &Id) -> io::Result<bool> {
-        #[derive(Deserialize)]
-        struct Container { id: String }
-        let list = run(self.host.runsc().args(["list", "--format=json"]), self.host.limit)?;
+    fn container(&self, id: &Id) -> io::Result<Option<Container>> {
+        let list = self.host.output(&["list", "--format=json"])?;
         let containers: Option<Vec<Container>> = serde_json::from_slice(&list)?;
-        Ok(containers.into_iter().flatten().any(|entry| entry.id == id.get()))
+        Ok(containers.into_iter().flatten().find(|entry| entry.id == id.get()))
+    }
+
+    fn exists(&self, id: &Id) -> io::Result<bool> { Ok(self.container(id)?.is_some()) }
+
+    fn container_state(&self, id: &Id) -> io::Result<Option<String>> {
+        self.container(id)?.map(|entry| entry.status.ok_or_else(|| io::Error::other("Missing runsc status"))).transpose()
+    }
+
+    /// The caller holds the environment lock and has checked the bundle's owner.
+    fn prepare_recreation(&self, id: &Id, bundle: &Path, expected: &abu_envctl::ExpectedEnvironment) -> io::Result<bool> {
+        let state = self.container_state(id)?;
+        match environment_status(id, bundle, state.as_deref(), expected)? {
+            EnvironmentStatus::Missing => return Ok(false),
+            EnvironmentStatus::Reclaimed => (),
+            EnvironmentStatus::Foreign | EnvironmentStatus::Changed { .. } => return Err(io::Error::other("Environment binding changed")),
+            _ => return Err(io::Error::other("Environment already exists")),
+        }
+        // runsc can remove its record before reporting an error, leaving a relay or mounts.
+        self.stop_in_bundle(id, bundle).map_err(abu_envctl::retryable_error)?;
+        can_recreate(id, bundle, expected)
     }
 
     /// Creates an environment and walks its task folder, which can be large, for its quota.
-    fn create(&self, id: Id, binding: Binding, upper_bytes: u64, memory_bytes: u64) -> io::Result<()> {
+    fn create(&self, id: Id, binding: Binding, upper_bytes: u64, memory_bytes: u64, recreate: bool) -> io::Result<()> {
         let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         if pages <= 0 || page_size <= 0 { return Err(io::Error::other("Cannot determine host memory")); }
@@ -542,9 +810,11 @@ impl Runtime {
         abu_envctl::validate_limits(binding.image_kind, total, memory_bytes, upper_bytes)?;
         let bundle = Path::new(DATA).join("envs").join(id.get());
         if self.live.lock().unwrap().contains_key(&id) || self.exists(&id)? { return Err(io::Error::other("Environment already exists")); }
-        let fresh = !bundle.try_exists()?;
-        ensure_directory(&bundle)?;
-        let result = self.create_in_bundle(&id, binding, total, upper_bytes, &bundle, fresh);
+        let allocation = if recreate { Allocation::Recreate }
+            else if bundle.try_exists()? { Allocation::ReuseBundle } else { Allocation::Fresh };
+        let fresh = allocation == Allocation::Fresh;
+        if !recreate { ensure_directory(&bundle)?; }
+        let result = self.create_in_bundle(&id, binding, total, upper_bytes, &bundle, allocation);
         if result.is_err() && fresh { self.remove(&id, true)?; }
         let Some(quota) = result? else { return Ok(()) };
         if let Err(error) = quota.apply() {
@@ -554,40 +824,37 @@ impl Runtime {
         Ok(())
     }
 
-    fn create_in_bundle(&self, id: &Id, binding: Binding, total: u64, upper_bytes: u64, bundle: &Path, fresh: bool) -> io::Result<Option<Quota>> {
+    fn create_in_bundle(&self, id: &Id, binding: Binding, total: u64, upper_bytes: u64, bundle: &Path, allocation: Allocation) -> io::Result<Option<Quota>> {
         let data = Path::new(DATA);
-        let saved = bundle.join("binding.json");
-        let restoring = saved.try_exists()?;
-        if restoring && serde_json::from_slice::<Binding>(&fs::read(&saved)?)? != binding {
+        let image = data.join("images").join(binding.image.get());
+        let envd = image.join("envd");
+        if allocation == Allocation::Fresh {
+            write_configuration(id, bundle, &binding, &envd, total)?;
+        } else if owned_binding(id, bundle)?.as_ref() != Some(&binding) {
             return Err(io::Error::other("Environment binding changed"));
         }
         for subdir in ["upper", "work", "merged", "workspace-mount", "skills-mount"] {
             let path = bundle.join(subdir);
             if path.try_exists()? && mounted(&path)? { return Err(io::Error::other("Environment is already mounted")); }
-            if subdir == "upper" { ensure_task_root(&path, TASK_UID, TASK_GID)?; } else { ensure_directory(&path)?; }
+            if subdir == "upper" { ensure_task_root(&path, TASK_UID, TASK_GID, allocation == Allocation::Recreate)?; } else { ensure_directory(&path)?; }
         }
         let merged = bundle.join("merged");
         fs::set_permissions(bundle.join("work"), Permissions::from_mode(0o700))?;
         let workspace_base = data.join(binding.workspace.kind.directory());
         if workspace_base.canonicalize()? != workspace_base { return Err(io::Error::other("Invalid workspace base")); }
         let workspace = checked_directory(&workspace_base, binding.workspace.id.get())?;
-        let skills_path = bundle.join("skills");
-        if !skills_path.try_exists()? { fs::create_dir(&skills_path)?; }
-        let skills = checked_directory(bundle, "skills")?;
-        skills.set_permissions(Permissions::from_mode(0o770))?;
+        let skills = prepare_skills(id, bundle)?;
         fs::set_permissions(bundle, Permissions::from_mode(0o710))?;
-        let image = data.join("images").join(binding.image.get());
         protected(&image)?;
         let lower = image.join(binding.image_kind.rootfs());
         protected(&lower)?;
-        let envd = image.join("envd");
         installed_program(&envd, 0)?;
         let quota = prepare_quota(&self.projects, bundle, upper_bytes, (binding.workspace.kind != Kind::CloudFolder).then_some(&workspace))?;
         let fd_path = |file: &File| format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd());
         let workspace_mount = bundle.join("workspace-mount");
         let skills_mount = bundle.join("skills-mount");
-        let config = oci_config(id, workspace_mount.to_str().unwrap(), skills_mount.to_str().unwrap(), envd.to_str().unwrap(), binding.image_kind, total)?;
-        persist(&bundle.join("config.json"), &serde_json::to_vec(&config)?)?;
+        if allocation != Allocation::Fresh { write_configuration(id, bundle, &binding, &envd, total)?; }
+        if quota.is_none() { persist(&bundle.join("upper-bytes"), &serde_json::to_vec(&upper_bytes)?)?; }
         let options = overlay_options(&lower, bundle);
         let (host, guest) = UnixStream::pair()?;
         let relay = Arc::new(Relay::new(host, self.host.log.clone(), format!("Environment {} output", id.get()))?);
@@ -600,14 +867,12 @@ impl Runtime {
                 return Err(io::Error::other("Invalid overlay root ownership or permissions"));
             }
             for (relative, file) in MOUNT_POINTS { restore_mount_point(&merged, relative, file, TASK_UID, TASK_GID)?; }
-            self.create_sandbox(id, bundle, guest)?;
-            if !restoring { persist(&saved, &serde_json::to_vec(&binding)?)?; }
-            Ok(())
+            self.create_sandbox(id, bundle, guest)
         })();
         if let Err(error) = created {
             // Its reader ends once the socket is shut.
             relay.close()?;
-            if !fresh { self.remove(id, false).map_err(|cleanup| io::Error::other(format!("{error}; environment cleanup: {cleanup}")))?; }
+            if allocation != Allocation::Fresh { self.remove(id, false).map_err(|cleanup| io::Error::other(format!("{error}; environment cleanup: {cleanup}")))?; }
             return Err(error);
         }
         self.live.lock().unwrap().insert(id.clone(), Live { relay });
@@ -706,7 +971,7 @@ impl Runtime {
             return Ok(());
         }
         let started = Instant::now();
-        let deleted = run(self.host.runsc().args(["delete", "--force", id.get()]), self.host.limit);
+        let deleted = self.host.output(&["delete", "--force", id.get()]);
         let took = started.elapsed().as_millis();
         match &deleted {
             Ok(_) => self.note(id, format_args!("runsc delete --force finished after {took} ms"))?,
@@ -737,18 +1002,23 @@ impl Runtime {
     /// Stops the environment and, with `destroy`, removes its bundle: the writable layer with
     /// everything the task left in it moves aside whole, and `discard` deletes it.
     fn remove(&self, id: &Id, destroy: bool) -> io::Result<()> {
-        let bundle = Path::new(DATA).join("envs").join(id.get());
+        let bundle = bundle_path(id);
         protected(&bundle)?;
+        self.stop_in_bundle(id, &bundle)?;
+        if destroy {
+            let removed = set_aside(&bundle, Path::new(REMOVED), &format!("{}.", id.get()))?;
+            discard(self.host.log.clone(), format!("Environment {}", id.get()), removed);
+        }
+        Ok(())
+    }
+
+    fn stop_in_bundle(&self, id: &Id, bundle: &Path) -> io::Result<()> {
         self.end_sandbox(id)?;
         // Its reader ends, and so does a connection attached to it.
         if let Some(live) = self.live.lock().unwrap().remove(id) { live.relay.close()?; }
         for leaf in ["merged", "skills-mount", "workspace-mount"] {
             let path = bundle.join(leaf);
             if path.try_exists()? && mounted(&path)? { run(command("/usr/bin/umount").arg(&path), TOOL_LIMIT)?; }
-        }
-        if destroy {
-            let removed = set_aside(&bundle, Path::new(REMOVED), &format!("{}.", id.get()))?;
-            discard(self.host.log.clone(), format!("Environment {}", id.get()), removed);
         }
         Ok(())
     }
@@ -773,6 +1043,58 @@ mod tests {
     fn memory_read_requires_a_live_environment() {
         let request = serde_json::from_str(r#"{"op":"memoryCurrent","envId":"missing"}"#).unwrap();
         assert!(Runtime::new(Host::installed()).dispatch(request).is_err());
+    }
+
+    #[test]
+    fn recreation_requires_protocol_two_and_an_existing_layer() {
+        let request: Request = serde_json::from_str(r#"{"op":"recreate","envId":"absent-test-layer","expected":{
+            "workspace":{"kind":"upload","id":"files"},"imageVersion":"v1","imageKind":"task"},
+            "limits":{"memoryBytes":3221225472,"upperBytes":21474836480,"cpus":2,"pids":1024}}"#).unwrap();
+        assert_eq!(request.env_id().unwrap().get(), "absent-test-layer");
+        let Request::Recreate { env_id, expected, .. } = request else { panic!("Expected recreation") };
+        let dir = scratch();
+        let bundle = dir.path().join("absent");
+        assert!(!can_recreate(&env_id, &bundle, &expected).unwrap());
+        assert!(!bundle.exists());
+        let upper = dir.path().join("upper");
+        assert!(ensure_task_root(&upper, TASK_UID, TASK_GID, true).is_err());
+        assert!(!upper.exists());
+        let protocol: serde_json::Value = serde_json::from_str(include_str!("../protocol.json")).unwrap();
+        assert_eq!(protocol["version"], 2);
+    }
+
+    #[test]
+    fn status_checks_the_binding_and_layer_under_the_environment_lock() {
+        use EnvironmentStatus::*;
+        let request: Request = serde_json::from_str(r#"{"op":"status","envId":"task","expected":{
+            "workspace":{"kind":"upload","id":"files"},"imageVersion":"v1","imageKind":"task"}}"#).unwrap();
+        assert_eq!(request.env_id().unwrap().get(), "task");
+        let Request::Status { env_id, expected } = request else { panic!("Expected status") };
+        let dir = scratch();
+        let bundle = dir.path();
+        let status = |state| environment_status(&env_id, bundle, state, &expected);
+        assert_eq!(status(None).unwrap(), Foreign);
+        assert_eq!(status(Some("running")).unwrap(), Foreign);
+        fs::create_dir(bundle.join("upper")).unwrap();
+        fs::write(bundle.join("binding.json"), r#"{"workspace":{"kind":"upload","id":"files"},"image":"v1","image_kind":"task"}"#).unwrap();
+        let config = oci_config(&env_id, "files", "skills", "envd", ImageKind::Task, 4 << 30).unwrap();
+        fs::write(bundle.join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
+        assert!(can_recreate(&env_id, bundle, &expected).unwrap());
+        for (state, answer) in [(Some("running"), Running), (Some("paused"), Paused), (Some("stopped"), Reclaimed), (None, Reclaimed)] {
+            assert_eq!(status(state).unwrap(), answer);
+        }
+        assert!(status(Some("unknown")).is_err());
+        fs::write(bundle.join("upper-bytes"), "1024").unwrap();
+        assert!(can_recreate(&env_id, bundle, &expected).unwrap());
+        assert_eq!(status(Some("running")).unwrap(), Running);
+        fs::remove_file(bundle.join("upper-bytes")).unwrap();
+        fs::remove_dir(bundle.join("upper")).unwrap();
+        assert!(!can_recreate(&env_id, bundle, &expected).unwrap());
+        assert_eq!(status(None).unwrap(), Missing);
+        assert_eq!(status(Some("paused")).unwrap(), Missing);
+        assert_eq!(status(Some("running")).unwrap(), Running);
+        fs::write(bundle.join("binding.json"), r#"{"workspace":{"kind":"upload","id":"other"},"image":"v1","image_kind":"task"}"#).unwrap();
+        assert!(matches!(status(Some("running")).unwrap(), Changed { .. }));
     }
 
     // Linux check W15 item 10: the sentry keeps no host descriptor per file it walks.
@@ -800,10 +1122,184 @@ mod tests {
         fs::write(&runsc, format!("#!/bin/sh\ndir={}\necho \"$*\" >> \"$dir/calls\"\ncase \" $* \" in\n{body}\nesac\nexit 0\n", dir.display())).unwrap();
         fs::set_permissions(&runsc, fs::Permissions::from_mode(0o755)).unwrap();
         let log = Arc::new(Mutex::new(Vec::new()));
-        (Runtime::new(Host { runsc, cgroup: dir.join("cgroup"), limit, log: log.clone() }), log)
+        (Runtime::new(Host { runsc, cgroup: dir.join("cgroup"), limit, log: log.clone(), elapsed: Box::new(Instant::elapsed) }), log)
     }
 
     fn runtime(dir: &Path, body: &str, limit: Duration) -> Runtime { logged(dir, body, limit).0 }
+
+    #[test]
+    fn changed_image_returns_the_recorded_parameters_for_removal() {
+        let dir = scratch();
+        let bundle = dir.path();
+        let (id, mut expected) = reclaimed_bundle(bundle);
+        expected.image_version = serde_json::from_str(r#""v2""#).unwrap();
+        for state in [Some("running"), Some("paused"), None] {
+            let status = environment_status(&id, bundle, state, &expected).unwrap();
+            let actual = serde_json::to_value(&status).unwrap();
+            assert_eq!(actual, serde_json::json!({"status":"changed","recorded":{
+                "workspace":{"kind":"upload","id":"files"},"imageKind":"task","imageVersion":"v1"
+            }}));
+            let EnvironmentStatus::Changed { recorded } = status else { panic!("Expected changed parameters") };
+            verify_removal(&id, bundle, Some(&recorded)).unwrap();
+            assert!(verify_removal(&id, bundle, Some(&expected)).is_err());
+        }
+    }
+
+    #[test]
+    fn layer_without_binding_is_foreign() {
+        let dir = scratch();
+        let bundle = dir.path();
+        let (id, expected) = reclaimed_bundle(bundle);
+        fs::remove_file(bundle.join("binding.json")).unwrap();
+        for state in [Some("running"), Some("paused"), None] {
+            assert_eq!(environment_status(&id, bundle, state, &expected).unwrap(), EnvironmentStatus::Foreign);
+        }
+        assert!(verify_removal(&id, bundle, Some(&expected)).is_err());
+        assert_eq!(fs::read(bundle.join("upper/tool")).unwrap(), b"installed");
+    }
+
+    fn reclaimed_bundle(bundle: &Path) -> (Id, abu_envctl::ExpectedEnvironment) {
+        let protocol: serde_json::Value = serde_json::from_str(include_str!("../protocol.json")).unwrap();
+        let request: Request = serde_json::from_value(protocol["examples"]["recreate"].clone()).unwrap();
+        let Request::Recreate { env_id, expected, .. } = request else { panic!("Expected recreation") };
+        fs::create_dir(bundle.join("upper")).unwrap();
+        fs::write(bundle.join("upper/tool"), "installed").unwrap();
+        fs::write(bundle.join("binding.json"), r#"{"workspace":{"kind":"upload","id":"files"},"image":"v1","image_kind":"task"}"#).unwrap();
+        let config = oci_config(&env_id, "files", "skills", "envd", ImageKind::Task, 4 << 30).unwrap();
+        fs::write(bundle.join("config.json"), serde_json::to_vec(&config).unwrap()).unwrap();
+        (env_id, expected)
+    }
+
+    #[test]
+    fn another_environment_or_conversation_keeps_its_layer_and_unowned_directories() {
+        for field in ["envId", "conversationId"] {
+            let dir = scratch();
+            let bundle = dir.path();
+            let (id, expected) = reclaimed_bundle(bundle);
+            let mut binding = serde_json::json!({"envId":"task", "conversationId":"task",
+                "workspace":{"kind":"upload","id":"files"}, "image":"v1", "image_kind":"task"});
+            binding[field] = serde_json::json!("other");
+            persist(&bundle.join("binding.json"), &serde_json::to_vec(&binding).unwrap()).unwrap();
+            assert_eq!(environment_status(&id, bundle, Some("paused"), &expected).unwrap(), EnvironmentStatus::Foreign);
+            assert!(verify_removal(&id, bundle, Some(&expected)).is_err());
+            let skills = bundle.join("skills");
+            fs::create_dir(&skills).unwrap();
+            fs::write(skills.join("installed"), "task").unwrap();
+            clear_owned_skills(&id, bundle).unwrap();
+            assert!(skills.exists());
+            let owner = skills_owner(&id, &fs::symlink_metadata(&skills).unwrap()).unwrap();
+            persist(&bundle.join("skills-owner.json"), &owner).unwrap();
+            fs::rename(&skills, bundle.join("original")).unwrap();
+            fs::create_dir(&skills).unwrap();
+            clear_owned_skills(&id, bundle).unwrap();
+            fs::remove_dir(&skills).unwrap();
+            fs::rename(bundle.join("original"), &skills).unwrap();
+            clear_owned_skills(&id, bundle).unwrap();
+            assert!(!skills.exists());
+            assert_eq!(fs::read(bundle.join("upper/tool")).unwrap(), b"installed");
+        }
+    }
+
+    #[test]
+    fn recreation_updates_the_oci_limits_on_a_resized_host_and_keeps_the_layer() {
+        for (host, memory) in [(8u64, 4u64), (2, 1)] {
+            let dir = scratch();
+            let bundle = dir.path();
+            let (id, expected) = reclaimed_bundle(bundle);
+            let rt = runtime(bundle, r#"*" list "*) echo '[]';;"#, RUNSC_LIMIT);
+            assert!(rt.prepare_recreation(&id, bundle, &expected).unwrap());
+            let binding = owned_binding(&id, bundle).unwrap().unwrap();
+            write_configuration(&id, bundle, &binding, Path::new("envd"), host << 30).unwrap();
+            let config: serde_json::Value = serde_json::from_slice(&fs::read(bundle.join("config.json")).unwrap()).unwrap();
+            assert_eq!(config["linux"]["resources"]["memory"]["limit"], memory << 30);
+            let saved: serde_json::Value = serde_json::from_slice(&fs::read(bundle.join("binding.json")).unwrap()).unwrap();
+            assert_eq!(saved["envId"], "task");
+            assert_eq!(saved["conversationId"], "task");
+            assert!(can_recreate(&id, bundle, &expected).unwrap());
+            assert_eq!(fs::read(bundle.join("upper/tool")).unwrap(), b"installed");
+        }
+    }
+
+    #[test]
+    fn recreation_closes_the_relay_after_a_lost_runsc_delete_reply() {
+        let dir = scratch();
+        let bundle = dir.path();
+        let (id, expected) = reclaimed_bundle(bundle);
+        let rt = runtime(bundle, r#"
+            *" list "*) if test -f "$dir/released"; then echo '[]'; else echo '[{"id":"task","status":"paused"}]'; fi;;
+            *" delete --force task "*) touch "$dir/released"; exit 1;;
+            *) exit 2;;"#, RUNSC_LIMIT);
+        let (host, _guest) = UnixStream::pair().unwrap();
+        let relay = Arc::new(Relay::new(host, rt.host.log.clone(), "test".into()).unwrap());
+        rt.live.lock().unwrap().insert(id.clone(), Live { relay });
+        assert!(rt.stop_in_bundle(&id, bundle).is_err());
+        assert!(!rt.exists(&id).unwrap());
+        assert!(rt.prepare_recreation(&id, bundle, &expected).unwrap());
+        assert!(!rt.live.lock().unwrap().contains_key(&id));
+        assert_eq!(fs::read(bundle.join("upper/tool")).unwrap(), b"installed");
+    }
+
+    #[test]
+    fn recreation_cleanup_failure_is_retryable_and_keeps_the_binding() {
+        let dir = scratch();
+        let bundle = dir.path();
+        let (id, expected) = reclaimed_bundle(bundle);
+        let rt = runtime(bundle, r#"
+            *" list "*) if test -f "$dir/released"; then echo '[]'; else echo '[{"id":"task","status":"stopped"}]'; fi;;
+            *" delete --force task "*) touch "$dir/released"; exit 1;;"#, RUNSC_LIMIT);
+        let error = rt.prepare_recreation(&id, bundle, &expected).unwrap_err();
+        assert!(abu_envctl::retryable(&error));
+        assert!(rt.prepare_recreation(&id, bundle, &expected).unwrap());
+        assert_eq!(fs::read(bundle.join("upper/tool")).unwrap(), b"installed");
+    }
+
+    #[test]
+    fn recreation_releases_the_runsc_name_and_keeps_the_original_layer() {
+        for state in ["stopped", "created"] {
+            let dir = scratch();
+            let bundle = dir.path();
+            let (id, expected) = reclaimed_bundle(bundle);
+            let rt = runtime(bundle, &format!(r#"
+                *" list "*) if test -f "$dir/deleted"; then echo '[]'; else echo '[{{"id":"task","status":"{state}"}}]'; fi;;
+                *" delete --force task "*) touch "$dir/deleted";;"#), RUNSC_LIMIT);
+            let entry = rt.container(&id).unwrap().unwrap();
+            assert_eq!(environment_status(&id, bundle, entry.status.as_deref(), &expected).unwrap(), EnvironmentStatus::Reclaimed);
+            assert!(rt.prepare_recreation(&id, bundle, &expected).unwrap());
+            assert!(!rt.exists(&id).unwrap(), "Environment already exists: {state}");
+            assert_eq!(calls(bundle).iter().filter(|line| line.ends_with("delete --force task")).count(), 1);
+            assert_eq!(fs::read_to_string(bundle.join("upper/tool")).unwrap(), "installed");
+        }
+    }
+
+    #[test]
+    fn recreation_leaves_active_or_foreign_environments_alone() {
+        for state in ["running", "paused", "unknown", "stopped"] {
+            let dir = scratch();
+            let bundle = dir.path();
+            let (id, expected) = reclaimed_bundle(bundle);
+            if state == "stopped" { fs::remove_file(bundle.join("binding.json")).unwrap(); }
+            let rt = runtime(bundle, &format!(r#"*" list "*) echo '[{{"id":"task","status":"{state}"}}]';;"#), RUNSC_LIMIT);
+            assert!(rt.prepare_recreation(&id, bundle, &expected).is_err());
+            assert!(calls(bundle).iter().all(|line| line.ends_with("list --format=json")));
+            assert_eq!(fs::read_to_string(bundle.join("upper/tool")).unwrap(), "installed");
+        }
+    }
+
+    #[test]
+    fn recreation_rechecks_the_layer_and_binding_after_runsc_cleanup() {
+        for entry in ["upper", "binding.json"] {
+            let dir = scratch();
+            let bundle = dir.path();
+            let (id, expected) = reclaimed_bundle(bundle);
+            let change = if entry == "upper" { r#"mv "$dir/upper" "$dir/moved""# } else { r#"mv "$dir/binding.json" "$dir/moved""# };
+            let rt = runtime(bundle, &format!(r#"
+                *" list "*) echo '[{{"id":"task","status":"created"}}]';;
+                *" delete --force task "*) {change};;"#), RUNSC_LIMIT);
+            let result = rt.prepare_recreation(&id, bundle, &expected);
+            if entry == "upper" { assert!(!result.unwrap()); }
+            else { assert_eq!(result.unwrap_err().to_string(), "Environment binding changed"); }
+        }
+    }
 
     #[test]
     fn refuses_a_kernel_without_cgroup_kill_and_takes_the_manager_cgroup_on_one_with_it() {
@@ -1051,6 +1547,34 @@ mod tests {
         assert!(gone(fs::read_to_string(dir.path().join("left")).unwrap().trim().parse().unwrap()));
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_group_denied_while_exiting_must_disappear_after_reaping() {
+        use rustix::io::Errno;
+        let mut observations = [false, false, true].into_iter();
+        let mut polls = 0;
+        confirm_group_exit(
+            || Ok(observations.next().unwrap()),
+            || Err(Errno::SRCH),
+            || { polls += 1; true },
+        ).unwrap();
+        assert_eq!(polls, 2);
+
+        for remaining in [Err(Errno::PERM), Ok(())] {
+            let error = confirm_group_exit(|| Ok(true), || remaining, || panic!("already reaped")).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(libc::EPERM));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_live_child_at_the_reap_deadline_keeps_the_permission_error() {
+        let mut polls = [true, false].into_iter();
+        let error = confirm_group_exit(|| Ok(false), || panic!("child still running"), || polls.next().unwrap()).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EPERM));
+        assert_eq!(polls.len(), 0);
+    }
+
     // Linux check W15 round 8 item 4: a call that writes more than `OUTPUT_LIMIT` is ended.
     #[test]
     fn a_call_whose_output_exceeds_its_limit_is_ended() {
@@ -1164,7 +1688,7 @@ mod tests {
         let (uid, gid) = (unsafe { libc::geteuid() }, unsafe { libc::getegid() });
         let upper = fixture.path().join("upper");
         for mode in [0o700, 0o2777] {
-            ensure_task_root(&upper, uid, gid).unwrap();
+            ensure_task_root(&upper, uid, gid, false).unwrap();
             let root = fs::metadata(&upper).unwrap();
             assert!(is_task_root(&root, uid, gid));
             assert!(!is_task_root(&root, uid + 1, gid) && !is_task_root(&root, uid, gid + 1));
@@ -1174,9 +1698,145 @@ mod tests {
         assert!(protected(&upper).is_err());
         let link = fixture.path().join("link");
         std::os::unix::fs::symlink(&upper, &link).unwrap();
-        assert!(ensure_task_root(&link, uid, gid).is_err());
+        assert!(ensure_task_root(&link, uid, gid, false).is_err());
         let file = fixture.path().join("file");
         fs::write(&file, b"").unwrap();
-        assert!(ensure_task_root(&file, uid, gid).is_err());
+        assert!(ensure_task_root(&file, uid, gid, false).is_err());
+    }
+
+    #[test]
+    fn resumes_skills_publication_after_the_owner_was_written() {
+        let dir = scratch();
+        let bundle = dir.path();
+        let id: Id = serde_json::from_str(r#""task""#).unwrap();
+        let stage = bundle.join("skills-pending");
+        fs::create_dir(&stage).unwrap();
+        let info = fs::symlink_metadata(&stage).unwrap();
+        persist(&bundle.join("skills-owner.json"), &skills_owner(&id, &info).unwrap()).unwrap();
+        let mounted = prepare_skills(&id, bundle).unwrap();
+        assert_eq!(mounted.metadata().unwrap().ino(), info.ino());
+        assert!(!stage.exists());
+        let config = oci_config(&id, "files", "skills-mount", "envd", ImageKind::Task, 4 << 30).unwrap();
+        let skills = config["mounts"].as_array().unwrap().iter()
+            .find(|mount| mount["destination"] == "/opt/abu-skills").unwrap();
+        assert_eq!(skills["source"], "skills-mount");
+        assert!(skills["options"].as_array().unwrap().contains(&serde_json::json!("ro")));
+    }
+
+    #[test]
+    fn prepares_the_same_owned_skills_directory_and_rejects_substitutions() {
+        let dir = scratch();
+        let bundle = dir.path().join("bundle");
+        fs::create_dir(&bundle).unwrap();
+        let id: Id = serde_json::from_str(r#""task""#).unwrap();
+        let skills = bundle.join("skills");
+        let first = prepare_skills(&id, &bundle).unwrap();
+        fs::write(skills.join("partial"), "interrupted").unwrap();
+        let reopened = prepare_skills(&id, &bundle).unwrap();
+        assert_eq!(first.metadata().unwrap().ino(), reopened.metadata().unwrap().ino());
+        assert_eq!(reopened.metadata().unwrap().mode() & 0o777, 0o770);
+        let marker = bundle.join("skills-owner.json");
+        let saved = dir.path().join("saved");
+        fs::rename(&marker, &saved).unwrap();
+        std::os::unix::fs::symlink(&saved, &marker).unwrap();
+        assert!(prepare_skills(&id, &bundle).is_err());
+        fs::rename(&saved, marker).unwrap();
+        fs::rename(&skills, &saved).unwrap();
+        std::os::unix::fs::symlink(&saved, &skills).unwrap();
+        assert!(prepare_skills(&id, &bundle).is_err());
+        fs::remove_file(&skills).unwrap();
+        fs::create_dir(&skills).unwrap();
+        assert!(prepare_skills(&id, &bundle).is_err());
+        assert_eq!(fs::read_to_string(saved.join("partial")).unwrap(), "interrupted");
+    }
+
+    #[test]
+    fn clears_owned_skills_links_without_touching_workspace_and_removes_empty_bundle() {
+        let dir = scratch();
+        let workspace = dir.path().join("workspace");
+        fs::create_dir(&workspace).unwrap();
+        let important = workspace.join("important.txt");
+        fs::write(&important, "user-task-file").unwrap();
+
+        let bundle = dir.path().join("bundle");
+        fs::create_dir(&bundle).unwrap();
+        let id: Id = serde_json::from_str(r#""task""#).unwrap();
+
+        let skills = bundle.join("skills");
+        fs::create_dir(&skills).unwrap();
+        std::os::unix::fs::symlink(&workspace, skills.join("ws-symlink")).unwrap();
+        fs::hard_link(&important, skills.join("important-hardlink.txt")).unwrap();
+        let owner = skills_owner(&id, &fs::symlink_metadata(&skills).unwrap()).unwrap();
+        persist(&bundle.join("skills-owner.json"), &owner).unwrap();
+
+        clear_owned_skills(&id, &bundle).unwrap();
+        assert!(!skills.exists());
+        assert!(!bundle.join("skills-owner.json").exists());
+        assert!(!bundle.exists());
+        assert_eq!(fs::read_to_string(&important).unwrap(), "user-task-file");
+
+        // A non-empty bundle keeps its remaining entries after owned skills are cleared.
+        let retained = dir.path().join("retained");
+        fs::create_dir(&retained).unwrap();
+        fs::create_dir(retained.join("upper")).unwrap();
+        let retained_skills = retained.join("skills");
+        fs::create_dir(&retained_skills).unwrap();
+        let retained_owner = skills_owner(&id, &fs::symlink_metadata(&retained_skills).unwrap()).unwrap();
+        persist(&retained.join("skills-owner.json"), &retained_owner).unwrap();
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(&retained, &alias).unwrap();
+        clear_owned_skills(&id, &alias).unwrap();
+        assert!(retained_skills.is_dir());
+        clear_owned_skills(&id, &retained).unwrap();
+        assert!(!retained_skills.exists());
+        assert!(retained.join("upper").is_dir());
+
+        // Replacing skills or skills-owner.json with a symlink refuses removal.
+        let bundle2 = dir.path().join("bundle2");
+        fs::create_dir(&bundle2).unwrap();
+        let skills2 = bundle2.join("skills");
+        fs::create_dir(&skills2).unwrap();
+        let owner2 = skills_owner(&id, &fs::symlink_metadata(&skills2).unwrap()).unwrap();
+        persist(&bundle2.join("skills-owner.json"), &owner2).unwrap();
+        fs::remove_dir(&skills2).unwrap();
+        std::os::unix::fs::symlink(&workspace, &skills2).unwrap();
+        clear_owned_skills(&id, &bundle2).unwrap();
+        assert!(fs::symlink_metadata(&skills2).unwrap().is_symlink());
+        assert_eq!(fs::read_to_string(&important).unwrap(), "user-task-file");
+
+        let bundle3 = dir.path().join("bundle3");
+        fs::create_dir(&bundle3).unwrap();
+        let skills3 = bundle3.join("skills");
+        fs::create_dir(&skills3).unwrap();
+        fs::write(skills3.join("keep.txt"), "kept").unwrap();
+        let owner3 = skills_owner(&id, &fs::symlink_metadata(&skills3).unwrap()).unwrap();
+        let external_owner = dir.path().join("external-owner.json");
+        fs::write(&external_owner, &owner3).unwrap();
+        std::os::unix::fs::symlink(&external_owner, bundle3.join("skills-owner.json")).unwrap();
+        clear_owned_skills(&id, &bundle3).unwrap();
+        assert_eq!(fs::read_to_string(skills3.join("keep.txt")).unwrap(), "kept");
+    }
+
+    #[test]
+    fn writes_configuration_and_binding_before_subdirectories_on_fresh_creation() {
+        let dir = scratch();
+        let bundle = dir.path().join("bundle");
+        fs::create_dir(&bundle).unwrap();
+        // Stop at the first subdirectory, before the quota walk.
+        fs::write(bundle.join("upper"), b"obstruct").unwrap();
+
+        let protocol: serde_json::Value = serde_json::from_str(include_str!("../protocol.json")).unwrap();
+        let request: Request = serde_json::from_value(protocol["examples"]["recreate"].clone()).unwrap();
+        let Request::Recreate { env_id: id, expected, .. } = request else { panic!("Expected recreation") };
+        let rt = runtime(dir.path(), "*) exit 2;;", RUNSC_LIMIT);
+        let workspace = Workspace { kind: expected.workspace.kind, id: expected.workspace.id.clone() };
+        let binding = Binding::new(&id, workspace, expected.image_version.clone(), expected.image_kind);
+        assert!(rt.create_in_bundle(&id, binding, 4 << 30, 20 << 30, &bundle, Allocation::Fresh).is_err());
+
+        fs::remove_file(bundle.join("upper")).unwrap();
+        let config: serde_json::Value = serde_json::from_slice(&fs::read(bundle.join("config.json")).unwrap()).unwrap();
+        assert_eq!(config["linux"]["cgroupsPath"], format!("/system.slice/abu-envctl.service/{}", id.get()));
+        assert_eq!(environment_status(&id, &bundle, None, &expected).unwrap(), EnvironmentStatus::Missing);
+        verify_removal(&id, &bundle, Some(&expected)).unwrap();
     }
 }

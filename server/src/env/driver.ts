@@ -1,6 +1,8 @@
 import type { Duplex, Readable, Writable } from 'node:stream';
 import { chmod, mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { z } from 'zod';
+import type { SkillSources } from './skills';
 
 export interface Workspace { kind: 'upload' | 'cloudFolder' | 'empty'; id: string }
 /** Tasks run in the task image, connector probes in the connector image of the same version. */
@@ -16,6 +18,7 @@ export interface ExecSession {
 export interface EnvPath { root: 'workspace' | 'home' | 'skills'; path: string }
 export interface DirEntry { name: string; kind: 'file' | 'directory' | 'symlink' | 'other' }
 export interface EnvHandle {
+  refreshSkills(sources: SkillSources): Promise<void>;
   exec(cmd: string[], opts: { cwd: string; env: Record<string, string>; stdin?: boolean }): ExecSession;
   file: {
     read(path: EnvPath): Promise<Uint8Array>;
@@ -34,8 +37,23 @@ export interface EnvHandle {
   memoryCurrent(): Promise<number>;
   destroy(): Promise<void>;
 }
-export interface EnvironmentOptions { workspace: Workspace; imageVersion: string; imageKind: ImageKind; limits: Limits }
-export type EnvironmentStatus = 'running' | 'paused' | 'reclaimed' | 'missing' | 'foreign';
+export const environmentBindingSchema = z.strictObject({
+  workspace: z.strictObject({ kind: z.enum(['empty', 'upload', 'cloudFolder']), id: z.string().min(1) }),
+  imageKind: z.enum(['task', 'connector']),
+  imageVersion: z.string().min(1),
+});
+export type EnvironmentBinding = z.output<typeof environmentBindingSchema>;
+export function environmentParameters({ workspace, imageKind, imageVersion }: EnvironmentBinding): EnvironmentBinding {
+  return { workspace, imageKind, imageVersion };
+}
+export interface EnvironmentOptions extends EnvironmentBinding { limits: Limits }
+export type CreateOptions = EnvironmentOptions & { layer?: 'existing' };
+export class MissingEnvironmentLayer extends Error {
+  override readonly name = 'MissingEnvironmentLayer';
+  constructor() { super('Environment is missing'); }
+}
+export type EnvironmentStatus = 'running' | 'paused' | 'reclaimed' | 'missing' | 'foreign'
+  | { status: 'changed'; recorded: EnvironmentBinding };
 export interface EnvironmentDirectory {
   id: string;
   usesLegacyName(id: string): boolean;
@@ -44,13 +62,17 @@ export interface EnvironmentDirectory {
 export const occupiedContainerName = 'Docker container name is in use by another environment';
 export interface EnvDriver {
   bindDataDirectory?(directory: EnvironmentDirectory): void;
-  create(envId: string, opts: EnvironmentOptions): Promise<EnvHandle>;
+  create(envId: string, opts: CreateOptions): Promise<EnvHandle>;
   open(envId: string): Promise<EnvHandle>;
   /** Removes a running or reclaimed environment. A repeated deletion succeeds. */
-  destroy(envId: string, expected?: EnvironmentOptions): Promise<void>;
+  destroy(envId: string, expected?: EnvironmentBinding): Promise<void>;
+  /** Release a directory retained between runs once the conversation is deleted. */
+  removeConversationDirectory?(envId: string): void;
   /** Inspect an externally managed environment without opening its agent connection. */
-  status?(envId: string, expected?: EnvironmentOptions): Promise<EnvironmentStatus>;
-  remove?(envId: string, expected?: EnvironmentOptions): Promise<void>;
+  status(envId: string, expected: EnvironmentBinding): Promise<EnvironmentStatus>;
+  /** Check the saved mount before opening, resuming or recreating a task environment. */
+  verifySkills(envId: string, runId: string): void;
+  remove?(envId: string, expected?: EnvironmentBinding): Promise<void>;
 }
 /**
  * The driver of a runtime. Its environments are sized against `totalMemoryBytes`, the memory
@@ -149,6 +171,7 @@ export function acquireEnvironment(key: string, acquire: () => Promise<EnvHandle
       exec: handle.exec,
       file: handle.file,
       cdp: handle.cdp,
+      refreshSkills: sources => runOwned(() => handle.refreshSkills(sources)),
       pause: () => runOwned(handle.pause),
       resume: () => runOwned(handle.resume),
       memoryCurrent: () => runOwned(handle.memoryCurrent),

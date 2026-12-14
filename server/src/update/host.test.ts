@@ -36,12 +36,12 @@ function installation(root: string, protocol: number | undefined) {
   return { install, images, tools };
 }
 
-it('refuses, changing nothing, a release that needs a newer abu-envctl than the install command put in place', async () => {
-  for (const installed of [undefined, 1]) {
+it('requires the install command across the envctl protocol 2 boundary before changing files', async () => {
+  for (const [installed, required] of [[undefined, 2], [1, 2], [2, 1], [2, 3]] as const) {
     const dir = testDir();
     try {
       const paths = installation(dir.path, installed);
-      const release = await signedRelease(dir.path, 2);
+      const release = await signedRelease(dir.path, required);
       let confirmed = false;
       const outcome = await installAndActivate({ from: '1.2.0', to: '1.3.0', ...paths, architecture: 'x64', ...release,
         confirmPending: async () => { confirmed = true; } });

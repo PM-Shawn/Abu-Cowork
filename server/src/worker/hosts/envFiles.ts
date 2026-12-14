@@ -3,6 +3,7 @@ import type { RuntimeHost } from '@/core/agent/runtimeHost';
 import { FileOperationDenied } from '@/core/tools/fileOperation';
 import { WORKER_ERROR_CODES } from '@abu/protocol/worker';
 import { isDaemonError, type DaemonChannel, type DaemonParams, type DaemonResult } from '../daemonChannel';
+import { decodeSkillFile } from '../skillMount';
 
 /** Paths inside the task environment, as the model and the commands see them. */
 export const ENV_WORKSPACE = '/workspace';
@@ -68,8 +69,9 @@ export interface EnvFiles {
 }
 
 export function withEnvSkillFiles(nodeFiles: RuntimeHost['resourceFiles'], env: EnvFiles): RuntimeHost['resourceFiles'] {
-  function inWorkspace(target: string) {
-    return target === ENV_WORKSPACE || target.startsWith(ENV_WORKSPACE + '/');
+  function inEnvironment(target: string) {
+    return target === ENV_WORKSPACE || target.startsWith(ENV_WORKSPACE + '/')
+      || target === ENV_SKILLS_DIR || target.startsWith(ENV_SKILLS_DIR + '/');
   }
   async function stat(target: string) {
     const kind = await env.kind(target);
@@ -78,13 +80,13 @@ export function withEnvSkillFiles(nodeFiles: RuntimeHost['resourceFiles'], env: 
       size: kind === 'file' ? (await env.read(target)).length : 0, mtime: null };
   }
   return {
-    exists: target => inWorkspace(target) ? env.kind(target).then(kind => kind !== null) : nodeFiles.exists(target),
-    readTextFile: target => inWorkspace(target) ? env.read(target).then(bytes => new TextDecoder().decode(bytes)) : nodeFiles.readTextFile(target),
-    readDir: async target => inWorkspace(target) ? (await env.list(target)).map(entry => ({ name: entry.name,
+    exists: target => inEnvironment(target) ? env.kind(target).then(kind => kind !== null) : nodeFiles.exists(target),
+    readTextFile: target => inEnvironment(target) ? env.read(target).then(decodeSkillFile) : nodeFiles.readTextFile(target),
+    readDir: async target => inEnvironment(target) ? (await env.list(target)).map(entry => ({ name: entry.name,
       isFile: entry.kind === 'file', isDirectory: entry.kind === 'directory', isSymlink: entry.kind === 'symlink' })) : nodeFiles.readDir(target),
-    stat: target => inWorkspace(target) ? stat(target) : nodeFiles.stat(target),
+    stat: target => inEnvironment(target) ? stat(target) : nodeFiles.stat(target),
     lstat: target => {
-      if (inWorkspace(target)) return stat(target);
+      if (inEnvironment(target)) return stat(target);
       if (!nodeFiles.lstat) throw new Error('Resource reader requires lstat');
       return nodeFiles.lstat(target);
     },

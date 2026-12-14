@@ -60,7 +60,7 @@ export function decodeFrames(buffer: Buffer): { frames: EnvFrame[]; rest: Buffer
   return { frames, rest: buffer.subarray(offset) };
 }
 
-type Lifecycle = Pick<EnvHandle, 'pause' | 'resume' | 'reclaim' | 'destroy' | 'memoryCurrent'>;
+type Lifecycle = Pick<EnvHandle, 'pause' | 'resume' | 'reclaim' | 'destroy' | 'memoryCurrent' | 'refreshSkills'>;
 interface Receiver { frame(frame: EnvFrame): void | Promise<void>; fail(error: Error): void }
 type Done = (error?: Error | null) => void;
 interface Control { error?: string; result?: unknown; exit?: number; event?: string; written?: number }

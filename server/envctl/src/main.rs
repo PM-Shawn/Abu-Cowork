@@ -83,6 +83,12 @@ fn answer(mut peer: UnixStream, outcome: io::Result<runtime::Reply>) -> io::Resu
     match outcome {
         Ok(runtime::Reply::Attach(relay)) => { peer.set_read_timeout(None)?; relay.attach(peer) }
         Ok(runtime::Reply::Done) => reply(&mut peer, json!({"ok":true})),
+        Ok(runtime::Reply::MissingLayer) => reply(&mut peer, json!({"error":"missingLayer", "retryable":false})),
+        Ok(runtime::Reply::Status(status)) => {
+            let mut response = serde_json::to_value(status)?;
+            response["ok"] = json!(true);
+            reply(&mut peer, response)
+        }
         Ok(runtime::Reply::Memory(state)) => {
             let mut value = serde_json::to_value(state)?;
             value["ok"] = true.into();
@@ -96,6 +102,16 @@ fn answer(mut peer: UnixStream, outcome: io::Result<runtime::Reply>) -> io::Resu
 }
 
 fn main() -> io::Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    if let Some(arg) = args.next() {
+        if arg != "--protocol-version" || args.next().is_some() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Usage: abu-envctl [--protocol-version]"));
+        }
+        let protocol: Value = serde_json::from_str(include_str!("../protocol.json"))?;
+        let version = protocol["version"].as_u64().ok_or_else(|| io::Error::other("Invalid envctl protocol version"))?;
+        println!("{version}");
+        return Ok(());
+    }
     if !cfg!(target_os = "linux") { return Err(io::Error::other("abu-envctl requires Linux")); }
     let group = unsafe { libc::getgrnam(c"abu".as_ptr()) };
     if group.is_null() || unsafe { libc::geteuid() != 0 || libc::getegid() != (*group).gr_gid } { return Err(io::Error::other("Expected root:abu service identity")); }
@@ -129,12 +145,12 @@ fn main() -> io::Result<()> {
 #[cfg(test)]
 mod lock_tests {
     use super::*;
-    use std::{os::unix::fs::PermissionsExt, sync::{Mutex, mpsc}, time::Instant};
+    use std::{os::unix::fs::PermissionsExt, sync::{Mutex, Once, atomic::{AtomicBool, Ordering}, mpsc}};
 
     /// A stand-in for runsc: `start` of the environment `hang` never returns, every other call returns at once.
     fn hanging_runsc(dir: &Path) -> std::path::PathBuf {
         let path = dir.join("runsc");
-        fs::write(&path, format!("#!/bin/sh\nfor last; do :; done\nif [ \"$last\" = hang ]; then echo $$ > {}/hang.pid; exec sleep 600; fi\nexit 0\n", dir.display())).unwrap();
+        fs::write(&path, "#!/bin/sh -e\nfor last; do :; done\nif [ \"$last\" = hang ]; then echo $$ > \"$0.pid\"; : > \"$0.ready\"; exec sleep 600; fi\nexit 0\n").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         path
     }
@@ -146,34 +162,49 @@ mod lock_tests {
         let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.agent");
         fs::create_dir_all(&scratch).unwrap();
         let dir = tempfile::tempdir_in(scratch).unwrap();
-        let host = runtime::Host { runsc: hanging_runsc(dir.path()), cgroup: dir.path().join("cgroup"), limit: Duration::from_secs(2), log: Arc::new(Mutex::new(io::sink())) };
+        let limit = Duration::from_secs(2);
+        let watchdog = Duration::from_secs(30);
+        let (ready, started) = mpsc::channel();
+        let marker = dir.path().join("runsc.ready");
+        let notified = Once::new();
+        let expired = Arc::new(AtomicBool::new(false));
+        let clock = expired.clone();
+        let host = runtime::Host {
+            runsc: hanging_runsc(dir.path()), cgroup: dir.path().join("cgroup"), limit, log: Arc::new(Mutex::new(io::sink())),
+            elapsed: Box::new(move |_| {
+                if !notified.is_completed() && marker.try_exists().unwrap() { notified.call_once(|| ready.send(()).unwrap()); }
+                if clock.load(Ordering::Acquire) { limit } else { limit - Duration::from_nanos(1) }
+            }),
+        };
         let (runtime, locks) = (Arc::new(runtime::Runtime::new(host)), Arc::new(EnvLocks::default()));
         let start = |id: &str| serde_json::from_str::<Request>(&format!(r#"{{"op":"start","envId":"{id}"}}"#)).unwrap();
         let (sent, hung) = mpsc::channel();
-        let began = Instant::now();
         let waiting = {
             let (runtime, locks, request) = (runtime.clone(), locks.clone(), start("hang"));
             thread::spawn(move || sent.send(respond(request, &runtime, &locks, 1000, 1000).map(|_| ())).unwrap())
         };
-        while !dir.path().join("hang.pid").exists() {
-            // A call that ended before runsc wrote its process ID is the failure itself.
-            if let Ok(outcome) = hung.try_recv() { panic!("runsc for the first environment returned at once: {outcome:?}"); }
-            assert!(began.elapsed() < Duration::from_secs(30), "runsc for the first environment never started");
-            thread::sleep(Duration::from_millis(10));
-        }
-        // Another environment starts while runsc for the first one has not returned.
-        respond(start("other"), &runtime, &locks, 1000, 1000).unwrap();
-        assert!(hung.try_recv().is_err());
-        let memory = serde_json::from_str::<Request>(r#"{"op":"memoryCurrent","envId":"missing"}"#).unwrap();
-        assert!(respond(memory, &runtime, &locks, 1000, 1000).is_err());
-        assert!(hung.try_recv().is_err());
-        let error = hung.recv_timeout(Duration::from_secs(30)).unwrap().unwrap_err();
+        // Keep the call just inside its limit until both other requests have returned.
+        let (done, other) = mpsc::channel();
+        let serving = thread::spawn(move || {
+            started.recv_timeout(watchdog).unwrap();
+            respond(start("other"), &runtime, &locks, 1000, 1000).unwrap();
+            let memory = serde_json::from_str::<Request>(r#"{"op":"memoryCurrent","envId":"missing"}"#).unwrap();
+            assert!(respond(memory, &runtime, &locks, 1000, 1000).is_err());
+            done.send(()).unwrap();
+        });
+        let served = other.recv_timeout(watchdog);
+        let pending = hung.try_recv();
+        expired.store(true, Ordering::Release);
+        served.unwrap();
+        serving.join().unwrap();
+        assert!(matches!(pending, Err(mpsc::TryRecvError::Empty)), "{pending:?}");
+        let error = hung.recv_timeout(watchdog).unwrap().unwrap_err();
         waiting.join().unwrap();
         assert!(runtime::timed_out(&error), "{error}");
-        assert!(began.elapsed() >= Duration::from_secs(2));
         // The runsc process was ended.
-        let pid: i32 = fs::read_to_string(dir.path().join("hang.pid")).unwrap().trim().parse().unwrap();
+        let pid: i32 = fs::read_to_string(dir.path().join("runsc.pid")).unwrap().trim().parse().unwrap();
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+        assert_eq!(io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
     }
 }
 

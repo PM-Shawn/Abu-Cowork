@@ -419,6 +419,7 @@ describe('openRunConnectors environment lifecycle', () => {
             };
           },
           file: {} as EnvHandle['file'],
+          refreshSkills: vi.fn(),
           cdp: () => { throw new Error('unused'); },
           pause: async () => {},
           resume: async () => {},

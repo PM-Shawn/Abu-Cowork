@@ -35,6 +35,7 @@ it('writes a release manifest the server accepts, carrying the time it was issue
     version: '1.2.3', imageVersion: 'v1-d1-d0', files: { 'install.sh': { sha256, size: 1, version: '1.2.3' } }, containers: undefined,
   }, new Date(Date.UTC(2026, 11, 10, 3)));
   const { version: envctlProtocol } = JSON.parse(readFileSync(resolve('server/envctl/protocol.json'), 'utf8')) as { version: number };
+  expect(envctlProtocol).toBe(2);
   expect(release.parse(JSON.parse(written.toString('utf8')))).toEqual({
     version: '1.2.3', imageVersion: 'v1-d1-d0', issuedAt: '2026-12-10T03:00:00.000Z', envctlProtocol,
     files: { 'install.sh': { sha256, size: 1, version: '1.2.3' } },
@@ -124,9 +125,10 @@ describe('server release and installer contract', () => {
 
   it('ships the protocol of its abu-envctl beside it, where the install command puts the installed tools', () => {
     const declared = readFileSync(resolve('server/envctl/protocol.json'), 'utf8');
-    const { version } = JSON.parse(declared) as { version: number };
+    const { version, examples } = JSON.parse(declared) as { version: number; examples: Record<string, unknown> };
+    expect(examples.changed).toMatchObject({ ok: true, status: 'changed', recorded: expect.any(Object) });
     expect(Number.isSafeInteger(version) && version > 0).toBe(true);
-    expect(readFileSync(join(program, 'supervisor/envctl-protocol.json'), 'utf8')).toBe(declared);
+    expect(JSON.parse(readFileSync(join(program, 'supervisor/envctl-protocol.json'), 'utf8'))).toEqual({ version });
     for (const cpu of ['x64', 'arm64'] as const) expect(programEntries(cpu)).toContain('supervisor/envctl-protocol.json');
   });
 

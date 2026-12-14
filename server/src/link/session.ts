@@ -63,6 +63,8 @@ type RegisteredDurableHandler = (params: never, context: MethodContext, record: 
 
 /** Methods a session answers after `session.hello`; later work packages register theirs here. */
 export class MethodRouter {
+  /** A service can stop accepting work before the surrounding link is drained. */
+  stopping?: () => boolean;
   private readonly failures = new Map<string, (params: never, device: Device, error: unknown) => unknown>();
 
   onFailure<M extends RpcMethod>(method: M, handle: (params: Params<M>, device: Device, error: unknown) => unknown): void {
@@ -161,12 +163,15 @@ export class SessionRegistry {
   }
 
   async quiesce(context?: MethodContext): Promise<void> {
-    if (this.draining) throw new RpcFailure(RpcErrorCode.requestConflict, 'Server maintenance in progress');
-    this.draining = true;
-    for (const connections of this.bulk.values()) {
-      for (const connection of connections) connection.close(CloseCode.shutdown, 'server maintenance');
+    if (this.draining && context) throw new RpcFailure(RpcErrorCode.requestConflict, 'Server maintenance in progress');
+    if (!this.draining) {
+      this.draining = true;
+      for (const connections of this.bulk.values()) {
+        for (const connection of connections) connection.close(CloseCode.shutdown, 'server maintenance');
+      }
+      for (const connection of this.forwarded) connection.close(CloseCode.shutdown, 'server maintenance');
     }
-    for (const connection of this.forwarded) connection.close(CloseCode.shutdown, 'server maintenance');
+    // Shutdown also waits for the maintenance request itself if it is still replying.
     await Promise.all([...this.activities].filter(([finish]) => finish !== context?.finishActivity).map(([, done]) => done));
   }
 
@@ -409,7 +414,7 @@ export class Session {
       else if (pending && 'result' in message) pending.resolve(message.result);
       return;
     }
-    if (this.deps.registry.quiescing) {
+    if (this.deps.registry.quiescing || this.deps.router.stopping?.()) {
       if ('id' in message) await this.write(errorReply(message.id, RpcErrorCode.requestConflict, 'Server maintenance in progress'));
       return;
     }

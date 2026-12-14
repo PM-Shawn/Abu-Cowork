@@ -63,6 +63,7 @@ export function observed(driver: EnvDriver, onExec: () => void): EnvDriver {
       return session;
     },
     file: handle.file,
+    refreshSkills: sources => handle.refreshSkills(sources),
     cdp: () => handle.cdp(),
     pause: () => handle.pause(),
     resume: () => handle.resume(),
@@ -75,7 +76,8 @@ export function observed(driver: EnvDriver, onExec: () => void): EnvDriver {
     open: async (envId) => watch(await driver.open(envId)),
     destroy: driver.destroy.bind(driver),
     bindDataDirectory: driver.bindDataDirectory?.bind(driver),
-    status: driver.status?.bind(driver),
+    status: driver.status.bind(driver),
+    verifySkills: driver.verifySkills.bind(driver),
     remove: driver.remove?.bind(driver),
   };
 }
@@ -194,11 +196,14 @@ export async function startRunFixture(options: RunFixtureOptions): Promise<RunFi
       return fixture.service;
     },
     async close() {
-      await fixture.service.halt();
-      await model.close();
-      // A restore that stopped before `reopen` has closed the store already.
-      if (store.db.isOpen) store.close();
-      await fs.rm(root, { recursive: true, force: true });
+      try {
+        await fixture.service.halt();
+      } finally {
+        await model.close();
+        // A restore that stopped before `reopen` has closed the store already.
+        if (store.db.isOpen) store.close();
+        await fs.rm(root, { recursive: true, force: true });
+      }
     },
     runState(conversationId) {
       return path.join(dataDir, 'conversations', conversationId, 'run-state.json');

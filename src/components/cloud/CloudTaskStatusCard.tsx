@@ -7,7 +7,9 @@ import { Spinner } from '@/components/ds/spinner';
 import ChangedFilesCard from '@/components/chat/ChangedFilesCard';
 import type { ArrivedQuestion, ComposerAnswer } from '@/components/chat/UserQuestionDock';
 import CloudTaskWait from './CloudTaskWait';
+import TakeoverButton from './TakeoverButton';
 import { cloudConnection } from '@/core/cloud/connection';
+import { isTakeoverWaitingFor } from '@/core/cloud/takeover';
 import {
   abandonCloudSend,
   cloudRunStatusLabel,
@@ -65,7 +67,12 @@ function RunState({ conversation, onArrivedWithoutFocus, composerAnswerRef }: {
       );
     }
     const label = cloudRunStatusLabel(t.cloud, conversation.status, conversation.waitingFor, conversation.pendingDetail);
-    return label ? <InlineMessage tone="warning">{label}</InlineMessage> : null;
+    return label ? (
+      <InlineMessage tone="warning"
+        action={isTakeoverWaitingFor(waitingFor) ? <TakeoverButton conversationId={conversation.id} waitingFor={waitingFor} /> : undefined}>
+        {label}
+      </InlineMessage>
+    ) : null;
   }
   if (conversation.status === 'running' || conversation.status === 'retrying') {
     return <InlineMessage tone="success">{t.cloud.handedOff}</InlineMessage>;

@@ -27,6 +27,7 @@ export function taskRuntime(configured: string | undefined, installed: readonly 
 }
 
 export type DataMount = { volume: string; subpath?: string } | { hostDirectory: string };
+const supervisorCapabilities = ['SETUID', 'SETGID', 'KILL'];
 
 function mountSource(data: DataMount, subpath: string): string {
   if ('volume' in data) {
@@ -60,7 +61,8 @@ export function dockerCreateArgs(
   return [
     'create', '--interactive', '--pull=never', '--name', containerName(id, directoryId), `--runtime=${runtime}`, '--network=none',
     `--cpus=${cpus}`, `--pids-limit=${pids}`, `--memory=${memoryBytes}`, `--memory-swap=${memoryBytes}`,
-    '--cap-drop=ALL', '--security-opt=no-new-privileges', ...(supportsQuota ? ['--storage-opt=size=' + (upperBytes === 20 * 2 ** 30 ? '20g' : upperBytes)] : []),
+    '--user=0:0', '--cap-drop=ALL', ...supervisorCapabilities.map(cap => '--cap-add=' + cap),
+    '--security-opt=no-new-privileges', ...(supportsQuota ? ['--storage-opt=size=' + (upperBytes === 20 * 2 ** 30 ? '20g' : upperBytes)] : []),
     '--mount', workspaceMount(data, workspace),
     '--mount', `${mountSource(data, `envs/${id}/skills`)},dst=/opt/abu-skills,readonly`,
     // The agent is the copy the driver keeps beside the image, over whatever the task left at that path.
@@ -137,7 +139,7 @@ interface ConfiguredMount {
 interface Container {
   Id: string;
   State: { Status: string };
-  Config: { Labels: Record<string, string>; Image: string };
+  Config: { Labels: Record<string, string>; Image: string; User: string; WorkingDir: string; Entrypoint: string[]; Cmd: string[] | null };
   GraphDriver?: { Name: string; Data: Record<string, string> | null } | null;
   HostConfig: {
     Runtime: string; Privileged: boolean; CapDrop: string[] | null; CapAdd: string[] | null; SecurityOpt: string[] | null;
@@ -157,6 +159,15 @@ class ChangedContainer extends Error {
     this.recorded = recorded;
   }
 }
+/** This server's container, created under requirements that have changed since; it is replaced. */
+class OutdatedContainer extends ChangedContainer {
+  readonly containerId: string;
+  constructor(recorded: EnvironmentBinding, containerId: string, field: string) {
+    super(recorded);
+    this.message = 'Docker configuration mismatch: ' + field;
+    this.containerId = containerId;
+  }
+}
 
 function verifyConfig(container: Container, runtime: string, data: DataMount, id: string, name: string, options?: EnvironmentBinding) {
   const args: unknown = JSON.parse(container.Config.Labels[bindingLabel]);
@@ -164,8 +175,11 @@ function verifyConfig(container: Container, runtime: string, data: DataMount, id
   const { values } = parseArgs({ args, strict: false, allowPositionals: true, options: {
     mount: { type: 'string', multiple: true }, env: { type: 'string', multiple: true }, name: { type: 'string' },
   } });
+  // The labels above the call and the binding below say whose container this is. A container
+  // of this server that differs from the current requirements is replaced, never kept in use.
+  let outdated: string | undefined;
   function check(field: string, matches: boolean) {
-    if (!matches) throw new ForeignContainer('Docker configuration mismatch: ' + field);
+    if (!matches) outdated ??= field;
   }
   const expected = new Set(values.mount);
   const image = /^abu-(task|connector):([a-zA-Z0-9][a-zA-Z0-9-]{0,127})$/u.exec(args[args.length - 1]);
@@ -175,17 +189,23 @@ function verifyConfig(container: Container, runtime: string, data: DataMount, id
     throw new ForeignContainer('Environment binding changed');
   }
   const host = container.HostConfig;
-  check('HostConfig', !!host);
+  if (!host || !Array.isArray(host.Mounts) || !Array.isArray(container.Mounts)) throw new ForeignContainer('Invalid Docker container');
   check('Runtime', host.Runtime === runtime && host.Runtime === values.runtime);
   check('Privileged', host.Privileged === false);
   check('CapDrop', host.CapDrop?.length === 1 && ['ALL', 'CAP_ALL'].includes(host.CapDrop[0]));
-  check('CapAdd', !host.CapAdd?.length);
+  check('CapAdd', host.CapAdd?.length === supervisorCapabilities.length &&
+    supervisorCapabilities.every(cap => host.CapAdd?.some(entry => entry === cap || entry === 'CAP_' + cap)));
+  check('User', container.Config.User === '0:0' && values.user === '0:0');
+  check('WorkingDir', container.Config.WorkingDir === '/');
+  check('isolated accounts image', container.Config.Labels['org.abu.isolated-accounts'] === '1');
+  check('Entrypoint', container.Config.Entrypoint?.length === 1 && container.Config.Entrypoint[0] === '/usr/local/bin/envd' &&
+    !container.Config.Cmd?.length);
   check('SecurityOpt', host.SecurityOpt?.length === 1 && ['no-new-privileges', 'no-new-privileges:true'].includes(host.SecurityOpt[0]));
   check('NetworkMode', host.NetworkMode === 'none');
   const networks = Object.keys(container.NetworkSettings?.Networks ?? {});
   check('Networks', networks.every(name => name === 'none') &&
     (!['running', 'paused'].includes(container.State.Status) || networks.length === 1));
-  check('Mounts', values.mount?.length === 3 && expected.size === 3 && container.Mounts?.length === 3 && host.Mounts?.length === 3);
+  check('Mounts', values.mount?.length === 3 && expected.size === 3 && container.Mounts.length === 3 && host.Mounts.length === 3);
   for (const spec of host.Mounts) {
     const effective = container.Mounts.find(m => m.Destination === spec.Target);
     const source = spec.Type === 'volume' ? effective?.Name : effective?.Source;
@@ -204,13 +224,20 @@ function verifyConfig(container: Container, runtime: string, data: DataMount, id
   const workspaceId = posix.basename(source);
   if (!/^[a-zA-Z0-9][a-zA-Z0-9-]{0,127}$/u.test(workspaceId)) throw new ForeignContainer('Invalid workspace mount');
   const workspace: Workspace = { kind, id: workspaceId };
-  if (!values.mount?.includes(workspaceMount(data, workspace))) throw new ForeignContainer('Environment binding changed');
+  if (!values.mount?.includes(workspaceMount(data, workspace))) {
+    throw new ForeignContainer(outdated ? 'Docker configuration mismatch: ' + outdated : 'Environment binding changed');
+  }
+  const isConnector = image[1] === 'connector';
+  const recorded: EnvironmentBinding = { workspace, imageKind: isConnector ? 'connector' : 'task', imageVersion: image[2] };
+  if (outdated) {
+    throw options && !isDeepStrictEqual(environmentParameters(options), recorded)
+      ? new ChangedContainer(recorded) : new OutdatedContainer(recorded, container.Id, outdated);
+  }
 
   // Docker keeps the creation labels after an in-place memory update.
   function checkLimit(field: string, matches: boolean) {
     if (!matches) throw new Error('Docker configuration mismatch: ' + field);
   }
-  const isConnector = image[1] === 'connector';
   checkLimit('Memory', host.Memory > 0 && host.Memory <= 4 * 2 ** 30 && (!isConnector || host.Memory === CONNECTOR_MEMORY_BYTES));
   checkLimit('MemorySwap', host.MemorySwap === host.Memory);
   checkLimit('NanoCpus', host.NanoCpus > 0 && host.NanoCpus === Number(values.cpus) * 1e9 && (!isConnector || host.NanoCpus === 1e9));
@@ -218,7 +245,6 @@ function verifyConfig(container: Container, runtime: string, data: DataMount, id
   const storage = Object.entries(host.StorageOpt ?? {});
   checkLimit('StorageOpt', values['storage-opt'] === undefined ? !storage.length :
     storage.length === 1 && storage[0].join('=') === values['storage-opt']);
-  const recorded: EnvironmentBinding = { workspace, imageKind: isConnector ? 'connector' : 'task', imageVersion: image[2] };
   if (options && !isDeepStrictEqual(environmentParameters(options), recorded)) throw new ChangedContainer(recorded);
   return recorded.imageVersion;
 }
@@ -374,13 +400,16 @@ export class DockerDriver implements RuntimeEnvDriver {
 
   remove(id: string, expected?: EnvironmentBinding) {
     return this.inspectOwner(id, expected, async (container, expire) => {
-      if (container instanceof ForeignContainer || container instanceof ChangedContainer) throw container;
+      const outdated = container instanceof OutdatedContainer ? container : undefined;
+      if (container instanceof ForeignContainer || (container instanceof ChangedContainer && !outdated)) throw container;
       if (!(container instanceof MissingContainer)) {
-        const [removed] = await Promise.allSettled([this.docker('rm', '--force', container.Id)]);
+        const containerId = outdated ? outdated.containerId : (container as Container).Id;
+        const [removed] = await Promise.allSettled([this.docker('rm', '--force', containerId)]);
         if (removed.status === 'rejected') {
-          const [after] = await Promise.allSettled([this.inspect(id, container.Id)]);
-          if (after.status === 'fulfilled') throw removed.reason;
-          if (!(after.reason instanceof MissingContainer)) throw after.reason;
+          const after = await this.lookup(id, containerId);
+          if (after instanceof Error && !(after instanceof OutdatedContainer)) {
+            if (!(after instanceof MissingContainer)) throw after;
+          } else throw removed.reason;
         }
       }
       expire();

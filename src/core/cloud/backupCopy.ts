@@ -1,6 +1,6 @@
 import type { methods } from '@abu/protocol';
 import { z } from 'zod';
-import type { CloudClient, PairedServer } from '@/core/cloud/client';
+import type { CloudClient, HelloResult, PairedServer } from '@/core/cloud/client';
 import type { CloudConnection } from '@/core/cloud/connection';
 import { invokeCloud } from '@/core/cloud/bridge';
 import { getI18n } from '@/i18n';
@@ -26,16 +26,23 @@ export async function saveBackupToComputer(connection: Pick<CloudClient, 'call'>
 
 type RestoreOffer = Extract<z.output<typeof methods['backup.restore']['result']>, { stage: 'prepare' }>;
 type RestoreHeader = Omit<RestoreOffer, 'stage'>;
+type RestoreConnection = Pick<CloudClient, 'call'> & (
+  { hello: Pick<HelloResult, 'dataEpoch'> | null; state?: CloudClient['state'] } | Pick<CloudConnection, 'connectionClock'>
+);
 
 // The Electron host inspects the outer tar and uploads from the same open file.
 export interface OpenRestoreArchive {
+  clientRequestId: string;
+  commitRequestId: string;
   path: string;
   sha256: string;
   size: number;
   format: unknown;
   encryptedIdentity: Uint8Array;
+  onIdentityCheck?(active: boolean): void;
   upload(header: RestoreHeader): Promise<void>;
-  close(): Promise<void>;
+  /** null means the restore stopped locally. The host tracks whether a write began. */
+  close(restored: boolean | null): Promise<void>;
 }
 
 const restoreFormat = z.strictObject({
@@ -43,28 +50,45 @@ const restoreFormat = z.strictObject({
   originalSize: z.int().nonnegative(), entryCount: z.int().positive(),
 }).refine(format => format.entryCount <= Math.floor(format.originalSize / 4096), 'Invalid backup entry count');
 
+function currentRestoreEpoch(connection: RestoreConnection) {
+  if ('connectionClock' in connection) return connection.connectionClock()?.hello.dataEpoch;
+  // CloudClient retains the last hello after its link closes.
+  if (connection.state !== undefined && connection.state !== 'connected') return;
+  return connection.hello?.dataEpoch;
+}
+
 export async function uploadUnlockedBackup(
-  connection: Pick<CloudClient, 'call'>,
-  file: { size: number; originalSize: number; upload(header: RestoreHeader): Promise<void> },
+  connection: RestoreConnection,
+  file: Pick<OpenRestoreArchive, 'clientRequestId' | 'commitRequestId' | 'size' | 'upload'> & { originalSize: number },
   identity: string,
 ) {
   const offer = await connection.call('backup.restore', {
-    clientRequestId: crypto.randomUUID(), stage: 'prepare', size: file.size, originalSize: file.originalSize,
+    clientRequestId: file.clientRequestId, stage: 'prepare', size: file.size, originalSize: file.originalSize,
   });
-  if (offer.stage !== 'prepare' || offer.offset > file.size) throw new Error('Invalid restore transfer offer');
+  if (offer.stage === 'commit') {
+    // Only a replay answers prepare with a receipt. A fresh commit installs a new epoch.
+    const epoch = currentRestoreEpoch(connection);
+    if (!epoch) throw new Error(getI18n().cloud.management.restoreReconnect);
+    if (offer.dataEpoch !== epoch) throw new Error(getI18n().cloud.management.restoreUnconfirmed);
+    return offer;
+  }
+  if (offer.offset > file.size) throw new Error('Invalid restore transfer offer');
   await file.upload({ kind: offer.kind, transferId: offer.transferId, offset: offer.offset });
   const result = await connection.call('backup.restore', {
-    clientRequestId: crypto.randomUUID(), stage: 'commit', transferId: offer.transferId, identity,
+    clientRequestId: file.commitRequestId, stage: 'commit', transferId: offer.transferId, identity,
   });
   if (result.stage !== 'commit') throw new Error('Missing restore confirmation');
   return result;
 }
 
-async function restoreOpenedBackup(connection: Pick<CloudClient, 'call'>, file: OpenRestoreArchive, requestPassword: () => Promise<string | null>) {
-  const { originalSize, backupId } = restoreFormat.parse(file.format);
-  if (!Number.isSafeInteger(file.size) || file.size <= 0 || file.encryptedIdentity.length === 0 || file.encryptedIdentity.length > 16_384) {
-    throw new Error('Invalid backup metadata');
+async function unlockOpenedBackup(file: OpenRestoreArchive, requestPassword: () => Promise<string | null>) {
+  const format = restoreFormat.safeParse(file.format);
+  if (!format.success) throw new Error('Invalid backup archive');
+  const { originalSize, backupId } = format.data;
+  if (!Number.isSafeInteger(file.size) || file.size <= 0 || file.encryptedIdentity.length > 16_384) {
+    throw new Error('Invalid backup archive');
   }
+  if (!file.encryptedIdentity.length) throw new Error('Backup decryption failed');
   const byPath = localStorage.getItem('abu-backup-sha256:' + file.path)?.toLowerCase();
   const byId = localStorage.getItem('abu-backup-id-sha256:' + backupId)?.toLowerCase();
   if (byPath !== undefined && byId !== undefined && byPath !== byId) throw new Error('Backup archive SHA-256 mismatch');
@@ -73,33 +97,45 @@ async function restoreOpenedBackup(connection: Pick<CloudClient, 'call'>, file: 
   const password = await requestPassword();
   if (password === null) return null;
   const { unlockBackupIdentity } = await import('@/core/cloud/backupKey');
+  file.onIdentityCheck?.(true);
   const identity = await unlockBackupIdentity(file.encryptedIdentity, password);
-  return uploadUnlockedBackup(connection, { size: file.size, originalSize, upload: header => file.upload(header) }, identity);
+  file.onIdentityCheck?.(false);
+  return { identity, originalSize };
 }
 
 export async function restoreBackupFromComputer(
-  connection: Pick<CloudClient, 'call'>,
+  connection: RestoreConnection,
   select: () => Promise<OpenRestoreArchive | null>,
   requestPassword: () => Promise<string | null>,
 ) {
   const file = await select();
   if (file === null) return null;
+  let restored: boolean | null = null;
   try {
-    return await restoreOpenedBackup(connection, file, requestPassword);
+    const unlocked = await unlockOpenedBackup(file, requestPassword);
+    if (!unlocked) return null;
+    restored = false;
+    const result = await uploadUnlockedBackup(connection, {
+      clientRequestId: file.clientRequestId, commitRequestId: file.commitRequestId, size: file.size,
+      originalSize: unlocked.originalSize, upload: header => file.upload(header),
+    }, unlocked.identity);
+    restored = result.restored;
+    return result;
   } finally {
-    await file.close();
+    await file.close(restored);
   }
 }
 
-export async function restoreSelectedBackup(connection: Pick<CloudClient, 'call'>, serverId: string, requestPassword: () => Promise<string | null>) {
+export async function restoreSelectedBackup(connection: RestoreConnection, serverId: string,
+  requestPassword: () => Promise<string | null>, onIdentityCheck?: (active: boolean) => void) {
   return restoreBackupFromComputer(connection, async () => {
-    const selected = await invokeCloud<(Omit<OpenRestoreArchive, 'upload' | 'close'> & Destination) | null>(
+    const selected = await invokeCloud<(Omit<OpenRestoreArchive, 'upload' | 'close' | 'onIdentityCheck'> & Destination) | null>(
       'backup.open', { serverId, title: getI18n().cloud.management.restore });
     if (!selected) return null;
     const request = { serverId, token: selected.token };
     return {
-      ...selected, upload: header => invokeCloud('backup.upload', { ...request, header }),
-      close: () => invokeCloud('backup.close', request),
+      ...selected, onIdentityCheck, upload: header => invokeCloud('backup.upload', { ...request, header }),
+      close: restored => invokeCloud('backup.close', { ...request, restored }),
     };
   }, requestPassword);
 }

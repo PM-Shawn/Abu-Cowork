@@ -179,10 +179,15 @@ jobs:
           echo "ABU_ELECTRON_FEED=https://abu-agent.oss-cn-beijing.aliyuncs.com/electron/${FEED_CHANNEL}/" >> "$GITHUB_ENV"
           echo "ABU_OFFICIAL_BUILD=$OFFICIAL_BUILD" >> "$GITHUB_ENV"
 
+      - name: Install Chromium for cloud browser integration tests
+        working-directory: server
+        run: npx --no-install playwright-core install chromium chromium-headless-shell
+
       - name: Gates
         run: |
           npm run build
           npm run lint
+          npm run check:chromium-projects
           npm test
           npm run parity:check
           npm run electron:bootstrap-test
@@ -492,6 +497,10 @@ jobs:
       # Keep independent gate groups running so one failure does not hide the
       # rest of the Windows-specific diagnostics. The aggregate step below is
       # the single fail-closed boundary before packaging begins.
+      - name: Install Chromium for cloud browser integration tests
+        working-directory: server
+        run: npx --no-install playwright-core install chromium chromium-headless-shell
+
       - name: Windows frontend gates
         id: windows_frontend_gates
         continue-on-error: true
@@ -499,6 +508,7 @@ jobs:
         run: |
           npm run build
           npm run lint
+          npm run check:chromium-projects
           npm test
           npm run parity:check
 

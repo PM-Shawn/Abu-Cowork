@@ -23,6 +23,8 @@ import { listDeviceTools } from './connectors';
 import { registerRunMethods, RunService, startedRunService } from './runs';
 import type { SelectConnectorDriver } from './runConnectors';
 import { readMigratedConnectors, registerMigrationMethods } from './migration';
+import { BrowserLogins, registerBrowserLoginMethods } from './browserLogins';
+import { registerBrowserTakeoverMethods } from './browserTakeover';
 import { libraryStagingDirectory } from './library';
 import { createCloudFolders, registerCloudFolderMethods } from './cloudFolders';
 import { holdWorkingFolder } from './heldFolder';
@@ -42,7 +44,7 @@ import { RpcFailure } from '../link/rpcFailure';
 import { RpcErrorCode } from '@abu/protocol';
 import { DockerDriver } from '../env/dockerDriver';
 import { envctlAdoptRestored, envctlGrantAccess, RunscDriver } from '../env/runscDriver';
-import { handRestoredFolder, setRestoredFolderOwner, setTaskFolderGrant } from '../env/taskFolders';
+import { dockerRestoredFolderOwner, setRestoredFolderOwner, setTaskFolderGrant } from '../env/taskFolders';
 import {
   localSpaceMeter, notifyLowSpace, registerManagementSettings, registerStorageMethods, startStorageMonitor, storageUsage, type SpaceMeter,
 } from './storage';
@@ -138,6 +140,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
   const store = openStore(join(options.dataDir, 'abu.db'));
   // File changes of handoff steps that committed before the previous daemon stopped.
   applyFileOps(store);
+  const browserLogins = new BrowserLogins(store);
   rmSync(libraryStagingDirectory(store), { recursive: true, force: true });
   // Offers live in memory: staged downloads and unfinished folder files of a previous run are
   // no longer anyone's. Upload chunks stay; their uploads resume.
@@ -201,6 +204,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
       ensureCertificate: async () => { if (!options.webhookOrigin) await tls.ensureCertificate(); },
     });
   }
+  const syncBrowserPermissions = async () => { await runs?.syncBrowserPermissions(); };
   /** The uploads of the running link services; each start of them replaces it. */
   let uploads: Uploads | null = null;
   const startLink = async () => {
@@ -214,11 +218,16 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
     const results = createResults(store, started.transfers);
     registerResultMethods(started.router, results);
     registerCloudFolderMethods(started.router, createCloudFolders(store, started.transfers));
+    registerBrowserLoginMethods(started.router, browserLogins);
     if (options.runs) {
       const service = startedRunService(() => runs);
       resumeHandoffs = registerHandoffMethods(started.router, store, service, started.events, async (id) => (await results.changes(id)).changes);
       registerRunMethods(started.router, () => runs);
       registerTaskMethods(started.router, createTasks(store, service, started.registry));
+      for (const method of ['devices.remove', 'devices.removeOthers', 'devices.signOut'] as const) {
+        started.router.onCommitted(method, syncBrowserPermissions);
+      }
+      registerBrowserTakeoverMethods(started.router, service, started.transfers);
     }
     if (automation) registerAutomations(started, automation);
     // The parallel runs shown are the ones the run service allows: a server without tasks sizes them against the host.
@@ -243,7 +252,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
   const localWebhook = options.runs && options.webhookOrigin ? createWebhookServer(webhooks) : undefined;
   if (options.runs && driver) {
     runs = await RunService.start({
-      store, events: () => link.events, envDriver: driver, imageVersion: options.runs.imageVersion,
+      store, browserLogins, events: () => link.events, envDriver: driver, imageVersion: options.runs.imageVersion,
       // Environments, the parallel runs and reclaiming fit the memory the runtime has.
       cpus: availableParallelism(), totalMemoryBytes: driver.totalMemoryBytes,
       workerPath: options.runs.workerPath, resourceDir: options.runs.resourceDir,
@@ -266,9 +275,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
   // A restore writes task folders as the daemon's account; tasks of both drivers run as 1000:1000.
   setRestoredFolderOwner(driver instanceof RunscDriver
     ? (_dataDir, root, id) => envctlAdoptRestored({ kind: root === 'cloud-folders' ? 'cloudFolder' : 'upload', id })
-    : driver instanceof DockerDriver
-      ? async (dataDir, root, id) => handRestoredFolder(join(dataDir, root, id), process.getuid!(), 1000, 1000)
-      : undefined);
+    : driver instanceof DockerDriver ? dockerRestoredFolderOwner(process.getuid?.()) : undefined);
   const meter: SpaceMeter = driver instanceof DockerDriver
     ? { environmentBytes: async id => ({ bytes: await driver.writableBytes(id), includesWorkspace: false, initialWorkspaceBytes: 0, projectQuota: false }), workspaceBytes: localSpaceMeter(store.dataDir).workspaceBytes }
     : driver instanceof RunscDriver ? driver.meter : localSpaceMeter(store.dataDir);
@@ -288,7 +295,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
   };
   registerStorage();
   const settingsSynced = () => runs?.settingsSynced();
-  let scanLibrary = registerMigrationMethods(store, link, settingsSynced, options.runs?.imageVersion);
+  let scanLibrary = registerMigrationMethods(store, link, settingsSynced, options.runs?.imageVersion, syncBrowserPermissions);
   const librarySweep = setInterval(() => scanLibrary(), 1_000);
   librarySweep.unref();
   const entry: PairEntry = await pairing.startEntry(options.port, undefined, store.now);
@@ -341,6 +348,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
     clearInterval(sweep);
     clearInterval(updateTimer);
     automation?.stop();
+    uploads?.stop();
     await drained;
     if (restoring) await updates.stop();
     await stopStorage?.();
@@ -423,6 +431,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
           throw new AdminError(`没有编号为 ${String(deviceId)} 的设备`);
         }
         await removePairedDevices({ store, registry: link.registry, transfers: link.transfers, gate: () => gate }, [deviceId]);
+        await syncBrowserPermissions();
         return { ok: true };
       }
       case 'config.setRelay': {
@@ -449,7 +458,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
         updates.register(link.router);
         registerBackups();
         registerStorage();
-        scanLibrary = registerMigrationMethods(store, link, settingsSynced, options.runs?.imageVersion);
+        scanLibrary = registerMigrationMethods(store, link, settingsSynced, options.runs?.imageVersion, syncBrowserPermissions);
         await options.extend?.(services());
         return { relay: config.relayUrl };
       }
@@ -492,7 +501,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
       await link.stop();
       uploads?.stop();
       await runs?.halt();
-      store.close();
+      if (store.db.isOpen) store.close();
       holdWorkingFolder(startedIn);
     },
   };

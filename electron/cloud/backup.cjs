@@ -16,19 +16,19 @@ async function inspectArchive(file) {
   let index = 0;
   let eof = false;
   const parser = new Parser({ strict: true, onReadEntry(entry) {
-    if (entry.path !== names[index++] || entry.type !== 'File') throw new Error('Invalid backup member');
+    if (entry.path !== names[index++] || entry.type !== 'File') throw new Error('Invalid backup archive');
     if (index <= 2) {
-      if (entry.size > 16384) throw new Error('Backup metadata exceeds its size limit');
+      if (entry.size > 16384) throw new Error('Invalid backup archive');
       const chunks = [];
       entry.on('data', chunk => chunks.push(chunk));
       entry.on('end', () => metadata.push(Buffer.concat(chunks)));
     }
     entry.resume();
   } });
-  parser.on('ignoredEntry', () => { throw new Error('Unexpected backup member'); });
+  parser.on('ignoredEntry', () => { throw new Error('Invalid backup archive'); });
   parser.on('eof', () => { eof = true; });
   const first = Buffer.alloc(512);
-  if ((await file.read(first, 0, first.length, 0)).bytesRead !== 512 || !new Header(first).cksumValid) throw new Error('Invalid backup header');
+  if ((await file.read(first, 0, first.length, 0)).bytesRead !== 512 || !new Header(first).cksumValid) throw new Error('Invalid backup archive');
   const hash = createHash('sha256');
   const buffer = Buffer.alloc(256 * 1024);
   let size = 0;
@@ -41,13 +41,60 @@ async function inspectArchive(file) {
     size += bytesRead;
   }
   parser.end();
-  if (!eof || index !== 3 || metadata.length !== 2) throw new Error('Incomplete backup');
+  if (!eof || index !== 3 || metadata.length !== 2) throw new Error('Invalid backup archive');
   return { size, sha256: hash.digest('hex'), format: JSON.parse(metadata[0]), encryptedIdentity: new Uint8Array(metadata[1]) };
 }
 
 function createBackupHost(dataDir, links, dialogs) {
   const archives = new Map();
   const destinations = new Map();
+  const restoreRecord = path.join(dataDir, 'backup-restore.json');
+  const prepareRecord = z.strictObject({
+    serverId: z.string(), deviceId: z.string(), sha256: z.hash('sha256'), clientRequestId: z.uuid(),
+  });
+  // Older records have no send marker and may already have a receipt on the server.
+  const pendingRestores = z.array(prepareRecord.extend({ commitRequestId: z.uuid(), sent: z.boolean().optional() }));
+  function readRestores() {
+    if (!fs.existsSync(restoreRecord)) return [];
+    const saved = JSON.parse(fs.readFileSync(restoreRecord, 'utf8'));
+    if (Array.isArray(saved)) return pendingRestores.parse(saved);
+    // Upgrade a pending upload saved before the desktop kept both IDs.
+    const entries = [{ ...prepareRecord.parse(saved), commitRequestId: randomUUID(), sent: true }];
+    saveRestores(entries);
+    return entries;
+  }
+  function saveRestores(entries) {
+    if (!entries.length) return fs.rmSync(restoreRecord);
+    const stage = restoreRecord + '.' + randomUUID();
+    const fd = fs.openSync(stage, 'wx', 0o600);
+    let saved = false;
+    try {
+      try {
+        fs.writeFileSync(fd, JSON.stringify(entries));
+        fs.fsyncSync(fd);
+      } finally { fs.closeSync(fd); }
+      fs.renameSync(stage, restoreRecord);
+      saved = true;
+    } finally {
+      if (!saved) fs.rmSync(stage, { force: true });
+    }
+  }
+  function restoreRequest({ serverId, deviceId }, sha256) {
+    const entries = readRestores();
+    const previous = entries.find(entry => entry.serverId === serverId && entry.deviceId === deviceId && entry.sha256 === sha256);
+    if (previous) return previous;
+    const entry = { serverId, deviceId, sha256, clientRequestId: randomUUID(), commitRequestId: randomUUID(), sent: false };
+    saveRestores([...entries, entry]);
+    return entry;
+  }
+  function markRestoreSent({ serverId, deviceId }, clientRequestId) {
+    const entries = readRestores();
+    const pending = entries.find(entry => entry.serverId === serverId && entry.deviceId === deviceId && entry.clientRequestId === clientRequestId);
+    if (!pending) throw new Error('Unknown restore request');
+    if (pending.sent === true) return;
+    pending.sent = true;
+    saveRestores(entries);
+  }
   const dialog = () => dialogs ?? require('electron').dialog;
   const directoryRecord = (server, token) => path.join(dataDir, 'backup-directory-' + createHash('sha256')
     .update(JSON.stringify([server.serverId, server.deviceId, z.uuid().parse(token)])).digest('hex') + '.json');
@@ -61,6 +108,7 @@ function createBackupHost(dataDir, links, dialogs) {
     return record.directory;
   }
   return {
+    markRestoreSent,
     async dispatch(action, request, server) {
       const title = request.title;
       if (title !== undefined) z.string().max(200).parse(title);
@@ -144,22 +192,34 @@ function createBackupHost(dataDir, links, dialogs) {
         try {
           if (!(await file.stat()).isFile()) throw new Error('Expected a backup file');
           const metadata = await inspectArchive(file);
-          archives.set(token, { file, serverId: server.serverId, sha256: metadata.sha256 });
-          return { token, path: chosen.filePaths[0], ...metadata };
+          const pending = restoreRequest(server, metadata.sha256);
+          archives.set(token, { file, ...pending });
+          return { token, path: chosen.filePaths[0], clientRequestId: pending.clientRequestId, commitRequestId: pending.commitRequestId, ...metadata };
         } finally { if (!archives.has(token)) await file.close(); }
       }
       const archive = archives.get(request.token);
-      if (!archive || archive.serverId !== server.serverId) throw new Error('Unknown restore file');
+      if (!archive || archive.serverId !== server.serverId || archive.deviceId !== server.deviceId) throw new Error('Unknown restore file');
       if (action === 'backup.upload') {
         const header = require('../../protocol/src/index.ts').bulkHeaderSchema.parse(request.header);
         if (header.kind !== 'restore') throw new Error('Invalid restore transfer');
+        markRestoreSent(server, archive.clientRequestId);
         const result = await links().upload(server, header, async () => archive.file, archive.sha256);
-        if (!result.ok) throw new Error(result.reason);
+        if (!result.ok) throw new Error(result.reason === 'refused' ? result.error.message : result.reason);
         return;
       }
       if (action !== 'backup.close') throw new Error('Unknown backup action');
       archives.delete(request.token);
       await archive.file.close();
+      // Another selection may have sent this request while the password dialog was open.
+      if (request.restored !== true && [...archives.values()].some(other => other.commitRequestId === archive.commitRequestId)) return;
+      const entries = readRestores();
+      const remaining = entries.filter(entry => entry.commitRequestId !== archive.commitRequestId ||
+        (request.restored !== true && entry.sent !== false));
+      if (remaining.length !== entries.length) saveRestores(remaining);
+    },
+    async forget() {
+      await this.close();
+      fs.rmSync(restoreRecord, { force: true });
     },
     async close() {
       const files = [...archives.values()];

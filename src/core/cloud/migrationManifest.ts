@@ -53,11 +53,12 @@ export interface MigrationLedger {
 /**
  * The settings that shape how a task runs, as this desktop runs with them: the language
  * resolved, values left unset absent. Interface state, the window, appearance, shortcuts,
- * this computer's paths and the tools a server task cannot use (sandbox, browser, computer
+ * this computer's paths and the tools a server task cannot use (sandbox, computer
  * control) stay on the desktop.
  */
 export function readTaskPreferences(settings: SettingsState): Preferences {
   return JSON.parse(JSON.stringify({
+    browserPermissionConfigV2: settings.browserPermissionConfigV2,
     activeModel: settings.activeModel,
     maxOutputTokens: settings.maxOutputTokens,
     contextWindowSize: settings.contextWindowSize,

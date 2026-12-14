@@ -41,6 +41,12 @@ function requiredCheckStep(name, jobName = 'test') {
   return step;
 }
 
+test('Chromium project checks block CI and local verify', () => {
+  const command = 'npm run check:chromium-projects';
+  assert.ok(packageScripts['verify:full'].split(' && ').includes(command));
+  assert.match(requiredCheckStep('Check Chromium test projects', 'lint'), /run: npm run check:chromium-projects\s*$/);
+});
+
 test('browser host UI tests block check and local verify, including popup regressions', () => {
   assert.match(requiredCheckStep('Electron host UI tests'), /run: npm run electron:host-ui-test\s*$/);
   const stages = packageScripts['verify:full'].split(' && ');

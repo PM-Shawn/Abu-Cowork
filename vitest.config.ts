@@ -1,8 +1,11 @@
-import { defineConfig, configDefaults } from 'vitest/config';
+import { configDefaults, type ViteUserConfig } from 'vitest/config';
 import path from 'path';
 import { version as packageVersion } from './package.json';
 
-export default defineConfig({
+const __dirname = import.meta.dirname;
+
+// The native and enterprise suites supply their own file lists.
+export const baseConfig = {
   resolve: {
     alias: [
       { find: '@', replacement: path.resolve(__dirname, './src') },
@@ -82,10 +85,6 @@ export default defineConfig({
     // unverified. Keep them in.
     include: ['src/**/*.test.{ts,tsx}', 'src/__tests__/**/*.test.{ts,tsx}', 'scripts/**/*.test.ts', 'sidecar/**/*.test.ts', 'electron/**/*.test.ts', 'abu-chrome-extension/**/*.test.ts', 'abu-browser-bridge/**/*.test.ts', 'tests/fixtures/**/*.test.ts', 'protocol/**/*.contract.test.ts', 'server/src/**/*.test.ts'],
     exclude: [...configDefaults.exclude, 'src/__tests__/quarantine/**'],
-    // NOTE: the existing *.integration.test.ts files here are fast, in-process
-    // (Tauri/SDKs mocked — no real DB or network), so they stay in the default
-    // gate. If P3 introduces slow / external-dependency tests, give them a
-    // dedicated script + exclude them here then — never silently drop them.
     // Machine-readable outputs for CI: junit feeds the PR test report
     // (dorny/test-reporter); coverage json/lcov feed the PR coverage comment
     // (vitest-coverage-report-action) and the downloadable HTML report.
@@ -127,4 +126,54 @@ export default defineConfig({
       },
     },
   },
-});
+} satisfies ViteUserConfig;
+
+const chromiumTests = [
+  'server/src/daemon/browserLogins.integration.test.ts',
+  'server/src/daemon/browserTakeover.integration.test.ts',
+  'server/src/env/environment.integration.test.ts',
+  'server/src/worker/hosts/browserTakeover.integration.test.ts',
+  'server/src/worker/hosts/browserWait.integration.test.ts',
+  'server/src/worker/hosts/nodeBrowserLifecycle.integration.test.ts',
+  'server/src/worker/worker.integration.test.ts',
+];
+
+// Keep coverage and reporters on the root. Both projects use the same aliases,
+// build constants, environment, setup and timeouts. Vitest removes constants
+// from each define object as it prepares the globals for that project.
+const { resolve, define } = baseConfig;
+const { coverage, reporters, ...test } = baseConfig.test;
+
+export default {
+  resolve,
+  define,
+  test: {
+    ...test,
+    coverage,
+    reporters,
+    projects: [
+      {
+        resolve,
+        define: { ...define },
+        test: {
+          ...test,
+          name: 'general',
+          exclude: [...test.exclude, ...chromiumTests],
+          sequence: { groupOrder: 1 },
+        },
+      },
+      {
+        resolve,
+        define: { ...define },
+        test: {
+          ...test,
+          name: 'chromium',
+          include: chromiumTests,
+          sequence: { groupOrder: 2 },
+          fileParallelism: false,
+          maxWorkers: 1,
+        },
+      },
+    ],
+  },
+} satisfies ViteUserConfig;

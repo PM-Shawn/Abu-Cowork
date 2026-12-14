@@ -111,7 +111,7 @@ describe('migration manifest and settings', () => {
     const settings = { ...useSettingsStore.getState(), language: 'system' as const, agentMaxTurns: undefined, maxOutputTokens: 4096 };
     const preferences = readTaskPreferences(settings);
     expect(Object.keys(preferences).sort()).toEqual([
-      'activeModel', 'contextWindowSize', 'disabledAgents', 'disabledSkills', 'labs', 'language', 'maxOutputTokens',
+      'activeModel', 'browserPermissionConfigV2', 'contextWindowSize', 'disabledAgents', 'disabledSkills', 'labs', 'language', 'maxOutputTokens',
       'permissionMode', 'safety', 'soul', 'soulInitialized',
     ]);
     expect(preferences).toMatchObject({ language: 'en-US', maxOutputTokens: 4096, soul: { proactivity: settings.soul.proactivity } });

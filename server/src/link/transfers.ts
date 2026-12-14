@@ -1,6 +1,6 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { createReadStream, mkdirSync, rmSync, statfsSync } from 'node:fs';
-import { open, stat, type FileHandle } from 'node:fs/promises';
+import { createHash, randomUUID, type Hash } from 'node:crypto';
+import { constants, lstatSync, mkdirSync, rmSync, statfsSync, writeFileSync, type BigIntStats } from 'node:fs';
+import { open, type FileHandle } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import {
   BULK_CLOSE_CHANGED, bulkHeaderSchema, MAX_LIBRARY_FILE_BYTES, MAX_SPEED_TEST_BYTES, RpcErrorCode, type BulkHeader, type BulkUploadAck,
@@ -10,12 +10,13 @@ import type { Clock } from '../store/store';
 import { LineReader } from './lines';
 import { RpcFailure } from './rpcFailure';
 
-/** A transfer can be started, and resumed from an offset, for 10 minutes after it was offered. */
+/** Uploads expire after ten minutes without progress or a resume request. */
 export const TRANSFER_TTL_MS = 10 * 60 * 1000;
 /** A speed test sends for 2 seconds; one still sending after this long is cut off. */
 export const SPEED_TEST_DEADLINE_MS = 60 * 1000;
 const HEADER_LIMIT = 4 * 1024;
 const CHUNK = 256 * 1024;
+const REFUSAL_DEADLINE_MS = 5000;
 
 interface DownloadOffer {
   deviceId: string;
@@ -30,6 +31,8 @@ interface DownloadOffer {
 type Download = DownloadOffer & ({ read: () => Promise<Uint8Array> } | { stagedPath: string; readers: number }
   | { preparing: true }
   | { handle: FileHandle; size: number; sha256: string; readers: number });
+type ServeFrames = (write: (bytes: Uint8Array) => Promise<void>, signal: AbortSignal) => Promise<void>;
+interface LiveFrames extends DownloadOffer { serve: ServeFrames; active: boolean; controller: AbortController }
 
 interface UploadFile {
   path: string;
@@ -37,17 +40,55 @@ interface UploadFile {
   size: number;
 }
 
-interface Upload {
+interface UploadState {
   requestId?: string;
   deviceId: string;
-  file: UploadFile;
   stagedPath: string;
   received: number;
   confirmed: boolean;
   active: boolean;
   expiresAt: number;
+}
+
+interface FileUpload extends UploadState {
+  kind: 'upload';
+  file: UploadFile;
   /** Takes the staged file once its digest matched, before the sender is told; what it throws is the sender's answer (`handOver`). */
   onConfirmed?: (stagedPath: string) => void;
+}
+
+interface RestoreUpload extends UploadState {
+  kind: 'restore';
+  requestId: string;
+  file: { size: number };
+  receivedHash: Hash;
+  directory: BigIntStats;
+  staged: BigIntStats;
+  originalSize?: number;
+  committing: boolean;
+}
+
+type Upload = FileUpload | RestoreUpload;
+
+function originalDirectory(upload: RestoreUpload): boolean {
+  const current = lstatSync(dirname(upload.stagedPath), { bigint: true, throwIfNoEntry: false });
+  return !!current && current.isDirectory() && current.dev === upload.directory.dev && current.ino === upload.directory.ino;
+}
+
+function matchesArchive(upload: RestoreUpload, current: BigIntStats | undefined): boolean {
+  const staged = upload.staged;
+  return !!current && current.isFile() && current.nlink === 1n
+    && current.dev === staged.dev && current.ino === staged.ino && current.size === BigInt(upload.received)
+    && (!upload.confirmed || current.ctimeNs === staged.ctimeNs);
+}
+
+function archiveInPlace(upload: RestoreUpload): boolean {
+  return originalDirectory(upload) && matchesArchive(upload, lstatSync(upload.stagedPath, { bigint: true, throwIfNoEntry: false }));
+}
+
+function removeStaged(upload: Upload): void {
+  if (upload.kind === 'restore' && !originalDirectory(upload)) return;
+  rmSync(upload.stagedPath, { force: true });
 }
 
 /** Why an upload stream was not taken: a reason of the stream itself, or the owner's refusal as a JSON-RPC error. */
@@ -64,7 +105,7 @@ function ackFor(refusal: Refusal | undefined): BulkUploadAck {
  * sender's answer: an `RpcFailure` with its own code, anything else as an internal error whose
  * cause goes to the server's log only.
  */
-function handOver(upload: Upload): { code: number; message: string } | undefined {
+function handOver(upload: FileUpload): { code: number; message: string } | undefined {
   try {
     upload.onConfirmed?.(upload.stagedPath);
     return undefined;
@@ -81,7 +122,9 @@ function handOver(upload: Upload): { code: number; message: string } | undefined
  */
 export class TransferRegistry {
   private readonly downloads = new Map<string, Download>();
+  private readonly screencasts = new Map<string, LiveFrames>();
   private readonly uploads = new Map<string, Upload>();
+  private restoresStopped = false;
   /** Speed tests offered and not yet used: their bytes are read and thrown away. */
   private readonly speedTests = new Map<string, { deviceId: string; expiresAt: number }>();
   private readonly now: Clock;
@@ -105,11 +148,33 @@ export class TransferRegistry {
 
   has(transferId: string): boolean {
     this.sweep();
-    return this.downloads.has(transferId);
+    return this.downloads.has(transferId) || this.screencasts.has(transferId);
+  }
+
+  offerScreencast(deviceId: string, serve: ServeFrames): string {
+    this.sweep();
+    const id = randomUUID();
+    this.screencasts.set(id, { deviceId, serve, kind: 'screencast', active: false,
+      expiresAt: this.now() + TRANSFER_TTL_MS, controller: new AbortController() });
+    return id;
+  }
+
+  /** Withdraws a screencast offered to `deviceId`. An offer that already ended needs nothing. */
+  cancelScreencast(deviceId: string, id: string) {
+    const cast = this.screencasts.get(id);
+    if (!cast) return;
+    if (cast.deviceId !== deviceId) throw new RpcFailure(RpcErrorCode.invalidRequest, 'The screencast was offered to another device');
+    this.closeScreencast(id);
+  }
+
+  closeScreencast(id: string) {
+    this.screencasts.get(id)?.controller.abort();
+    this.screencasts.delete(id);
   }
 
   /** Withdraws every transfer of a removed device, its staged files and open files included. */
   revoke(deviceId: string): void {
+    for (const [id, cast] of this.screencasts) if (cast.deviceId === deviceId) this.closeScreencast(id);
     for (const [id, download] of this.downloads) if (download.deviceId === deviceId) this.endDownload(id, download);
     for (const [id, upload] of this.uploads) if (upload.deviceId === deviceId) this.cancelUpload(deviceId, id);
     for (const [id, test] of this.speedTests) if (test.deviceId === deviceId) this.speedTests.delete(id);
@@ -181,7 +246,7 @@ export class TransferRegistry {
     }
     if (requestId) {
       for (const [id, upload] of this.uploads) {
-        if (upload.deviceId !== deviceId) continue;
+        if (upload.kind !== 'upload' || upload.deviceId !== deviceId) continue;
         if (upload.requestId !== requestId) {
           if (!upload.confirmed && upload.file.path === file.path
             && (upload.file.sha256 !== file.sha256.toLowerCase() || upload.file.size !== file.size)) {
@@ -198,6 +263,7 @@ export class TransferRegistry {
           this.uploads.delete(id);
           continue;
         }
+        upload.expiresAt = this.now() + TRANSFER_TTL_MS;
         return id;
       }
     }
@@ -205,7 +271,7 @@ export class TransferRegistry {
     this.requireSpace(directory, file.size);
     const transferId = randomUUID();
     this.uploads.set(transferId, {
-      deviceId, requestId, file: { ...file, sha256: file.sha256.toLowerCase() },
+      kind: 'upload', deviceId, requestId, file: { ...file, sha256: file.sha256.toLowerCase() },
       stagedPath: join(directory, transferId), received: 0, confirmed: false, active: false,
       expiresAt: this.now() + TRANSFER_TTL_MS, onConfirmed,
     });
@@ -220,15 +286,101 @@ export class TransferRegistry {
     this.sweep();
     if (this.uploads.has(transferId)) return;
     this.uploads.set(transferId, {
-      deviceId, file: { ...file, sha256: file.sha256.toLowerCase() }, stagedPath: join(directory, transferId),
+      kind: 'upload', deviceId, file: { ...file, sha256: file.sha256.toLowerCase() }, stagedPath: join(directory, transferId),
       received: file.size, confirmed: true, active: false, expiresAt: this.now() + TRANSFER_TTL_MS,
     });
   }
 
-  requireSpace(directory: string, bytes: number) {
+  offerRestoreUpload(deviceId: string, directory: string, size: number, requestId: string,
+    space?: { originalSize: number; check(credit: number): void }) {
+    if (this.restoresStopped) throw new RpcFailure(RpcErrorCode.requestConflict, 'Link is stopping');
+    this.sweep();
+    if (!Number.isSafeInteger(size) || size <= 0) throw new Error('Invalid restore size');
+    for (const [transferId, upload] of this.uploads) {
+      if (upload.kind !== 'restore' || upload.deviceId !== deviceId) continue;
+      if (upload.committing) throw new RpcFailure(RpcErrorCode.requestConflict, '备份或恢复正在进行');
+      if (upload.requestId !== requestId) {
+        this.cancelUpload(deviceId, transferId);
+        continue;
+      }
+      if (upload.file.size !== size || upload.originalSize !== space?.originalSize || dirname(upload.stagedPath) !== directory) {
+        throw new RpcFailure(RpcErrorCode.requestConflict, 'Restore upload request content changed');
+      }
+      if (!upload.active && !archiveInPlace(upload)) {
+        this.cancelUpload(deviceId, transferId);
+        continue;
+      }
+      // The prefix is already on disk and the rest is already reserved.
+      space?.check(size);
+      upload.expiresAt = this.now() + TRANSFER_TTL_MS;
+      return { transferId, offset: upload.received };
+    }
+    space?.check(0);
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    const root = lstatSync(directory, { bigint: true });
+    if (!root.isDirectory()) throw new Error('Invalid restore upload directory');
+    this.requireSpace(directory, size);
+    const transferId = randomUUID();
+    const stagedPath = join(directory, transferId);
+    writeFileSync(stagedPath, '', { flag: 'wx', mode: 0o600 });
+    this.uploads.set(transferId, {
+      kind: 'restore', deviceId, requestId, file: { size }, receivedHash: createHash('sha256'),
+      directory: root, stagedPath, staged: lstatSync(stagedPath, { bigint: true }), originalSize: space?.originalSize, committing: false,
+      received: 0, confirmed: false, active: false,
+      expiresAt: this.now() + TRANSFER_TTL_MS,
+    });
+    return { transferId, offset: 0 };
+  }
+
+  confirmedRestoreUpload(deviceId: string, transferId: string): string | undefined {
+    this.sweep();
+    const upload = this.uploads.get(transferId);
+    if (upload?.kind !== 'restore' || upload.deviceId !== deviceId || !upload.confirmed) return;
+    if (archiveInPlace(upload)) return upload.stagedPath;
+    this.cancelUpload(deviceId, transferId);
+  }
+
+  stopRestoreUploads(): void {
+    this.restoresStopped = true;
+    for (const [id, upload] of this.uploads) {
+      if (upload.kind === 'restore' && !upload.committing) this.cancelUpload(upload.deviceId, id);
+    }
+  }
+
+  /** Hold the verified file open across asynchronous permission grants and extraction. */
+  async withRestoreUpload(deviceId: string, transferId: string,
+    restore: (path: string, handle: FileHandle, request: { clientRequestId: string; size: number; originalSize?: number }) => Promise<void>): Promise<void> {
+    const path = this.confirmedRestoreUpload(deviceId, transferId);
+    const upload = this.uploads.get(transferId);
+    if (!path || upload?.kind !== 'restore') throw new RpcFailure(RpcErrorCode.invalidParams, 'Restore upload is incomplete or unknown');
+    if (upload.committing) throw new RpcFailure(RpcErrorCode.requestConflict, '备份或恢复正在进行');
+    upload.committing = true;
+    let restored = false;
+    try {
+      const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      try {
+        const stat = await handle.stat({ bigint: true });
+        if (!this.uploads.has(transferId) || !originalDirectory(upload) || !matchesArchive(upload, stat)) {
+          throw new RpcFailure(RpcErrorCode.invalidParams, 'Restore upload changed');
+        }
+        await restore(path, handle, { clientRequestId: upload.requestId, size: upload.file.size, originalSize: upload.originalSize });
+        restored = true;
+      } finally { await handle.close(); }
+    } finally {
+      upload.committing = false;
+      upload.expiresAt = this.now() + TRANSFER_TTL_MS;
+      if ((restored || this.restoresStopped) && this.uploads.has(transferId)) this.cancelUpload(deviceId, transferId);
+    }
+  }
+
+  unreservedBytes(directory: string): number {
     let remaining = this.available(directory);
     for (const upload of this.uploads.values()) remaining -= upload.file.size - upload.received;
-    if (bytes > remaining) throw new Error('Insufficient space for the library file');
+    return remaining;
+  }
+
+  requireSpace(directory: string, bytes: number) {
+    if (bytes > this.unreservedBytes(directory)) throw new Error('Insufficient space for the library file');
   }
 
   uploadOffset(transferId: string): number {
@@ -246,20 +398,22 @@ export class TransferRegistry {
     const upload = this.uploads.get(transferId);
     if (!upload || upload.deviceId !== deviceId) throw new Error('Upload cannot be cancelled');
     this.uploads.delete(transferId);
-    rmSync(upload.stagedPath, { force: true });
+    removeStaged(upload);
   }
 
   confirmedUpload(deviceId: string, transferId: string, file: UploadFile): string | undefined {
     this.sweep();
     const upload = this.uploads.get(transferId);
-    if (upload?.confirmed && upload.deviceId === deviceId && upload.file.path === file.path
+    if (upload?.kind === 'upload' && upload.confirmed && upload.deviceId === deviceId && upload.file.path === file.path
       && upload.file.size === file.size && upload.file.sha256 === file.sha256.toLowerCase()) {
       return upload.stagedPath;
     }
   }
 
   /** Serves the transfers a device asks for on one bulk connection, a stream each. */
-  async serve(connection: Pick<LinkConnection, 'acceptBi' | 'close'>, deviceId: string, onRequest: () => void): Promise<void> {
+  async serve(connection: Pick<LinkConnection, 'acceptBi' | 'close'> & Partial<Pick<LinkConnection, 'closed'>>, deviceId: string, onRequest: () => void): Promise<void> {
+    let activeCast: string | undefined;
+    void connection.closed?.().then(() => { if (activeCast) this.closeScreencast(activeCast); });
     for (;;) {
       const stream = await connection.acceptBi();
       const reader = new LineReader(stream, HEADER_LIMIT);
@@ -269,7 +423,24 @@ export class TransferRegistry {
       const header = bulkHeaderSchema.parse(JSON.parse(line));
       onRequest();
       this.sweep();
-      if (header.kind === 'upload') {
+      if (header.kind === 'screencast') {
+        const cast = this.screencasts.get(header.transferId);
+        if (!cast || cast.deviceId !== deviceId || cast.active || header.offset !== 0) {
+          connection.close(1, 'unknown screencast');
+          return;
+        }
+        cast.active = true;
+        activeCast = header.transferId;
+        try {
+          await cast.serve(bytes => stream.write(bytes), cast.controller.signal);
+          await stream.finish();
+        } finally {
+          this.closeScreencast(header.transferId);
+          activeCast = undefined;
+        }
+        continue;
+      }
+      if (header.kind === 'upload' || header.kind === 'restore') {
         if (!await this.receiveUpload(stream, reader.takeRest(), deviceId, header, connection)) return;
         continue;
       }
@@ -332,34 +503,58 @@ export class TransferRegistry {
   private async receiveUpload(stream: LinkStream, rest: Uint8Array, deviceId: string, header: BulkHeader,
     connection: Pick<LinkConnection, 'close'>): Promise<boolean> {
     const test = this.speedTests.get(header.transferId);
-    if (test?.deviceId === deviceId) return this.receiveSpeedTest(stream, rest, header, connection);
+    if (header.kind === 'upload' && test?.deviceId === deviceId) return this.receiveSpeedTest(stream, rest, header, connection);
     const upload = this.uploads.get(header.transferId);
     let reason: Refusal | undefined;
-    if (!upload || upload.deviceId !== deviceId) reason = 'unknownTransfer';
+    if (!upload || upload.deviceId !== deviceId || header.kind !== upload.kind) reason = 'unknownTransfer';
     else if (upload.active) reason = 'transferInProgress';
     else if (header.offset !== upload.received) reason = 'offsetMismatch';
+    else if (upload.kind === 'restore' && !archiveInPlace(upload)) {
+      this.cancelUpload(deviceId, header.transferId);
+      reason = 'digestMismatch';
+    }
 
-    if (reason || !upload) {
-      while (await stream.read(CHUNK) !== null) {
-        // Drain the sending half so an upload can receive the rejection after finishing its write.
-      }
-    } else if (upload.confirmed) {
-      let extra = rest.length > 0;
-      for (let chunk = await stream.read(CHUNK); chunk !== null; chunk = await stream.read(CHUNK)) {
-        extra ||= chunk.length > 0;
-      }
-      if (extra) reason = 'sizeMismatch';
+    let close = false;
+    if (reason || !upload || upload.confirmed) {
+      if (!reason && upload) upload.expiresAt = this.now() + TRANSFER_TTL_MS;
+      const drained = await this.drainUpload(stream, rest.length);
+      if (!reason && drained !== 'empty') reason = 'sizeMismatch';
+      close = drained === 'limit';
     } else {
+      upload.expiresAt = this.now() + TRANSFER_TTL_MS;
       upload.active = true;
       try {
         reason = await this.stageUpload(stream, rest, upload, header.transferId);
       } finally {
         upload.active = false;
       }
+      if ((reason === 'sizeMismatch' && !this.uploads.has(header.transferId)) || reason === 'cancelled') {
+        close = await this.drainUpload(stream, 0) === 'limit';
+      }
     }
     await stream.write(Buffer.from(JSON.stringify(ackFor(reason)) + '\n'));
     await stream.finish();
-    return true;
+    // Deliver the refusal before draining bytes already in flight. Closing the connection discards unread replies.
+    if (upload?.kind === 'restore' && typeof reason === 'object' && reason.code === RpcErrorCode.diskFull) {
+      close = await this.drainUpload(stream, 0, upload.file.size - upload.received) === 'limit';
+    }
+    if (close) connection.close(1, 'upload refused');
+    return !close;
+  }
+
+  /** Let a sender finish its write, with bounds on both bytes and time. */
+  private async drainUpload(stream: LinkStream, received: number, limit = CHUNK): Promise<'empty' | 'extra' | 'limit'> {
+    let timer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<'timeout'>(resolve => { timer = setTimeout(() => resolve('timeout'), REFUSAL_DEADLINE_MS); });
+    try {
+      while (received <= limit) {
+        const chunk = await Promise.race([stream.read(CHUNK), deadline]);
+        if (chunk === 'timeout') return 'limit';
+        if (chunk === null) return received ? 'extra' : 'empty';
+        received += chunk.length;
+      }
+      return 'limit';
+    } finally { clearTimeout(timer); }
   }
 
   /** Writes a file from `offset` to its end; false when the offer ended on the way. */
@@ -442,45 +637,68 @@ export class TransferRegistry {
   private async stageUpload(stream: LinkStream, rest: Uint8Array, upload: Upload, id: string): Promise<Refusal | undefined> {
     let retain = false;
     try {
-      const handle = await open(upload.stagedPath, upload.received === 0 ? 'w' : 'a', 0o600);
+      const flags = upload.kind === 'restore'
+        ? constants.O_RDWR | constants.O_NOFOLLOW | constants.O_APPEND
+        : upload.received === 0 ? 'w+' : 'a+';
+      const handle = await open(upload.stagedPath, flags, 0o600);
       try {
+        if (upload.kind === 'restore' && !matchesArchive(upload, await handle.stat({ bigint: true }))) return 'digestMismatch';
         let chunk: Uint8Array | null = rest;
         while (chunk !== null) {
           if (!this.uploads.has(id)) return 'cancelled';
-          if (chunk.length > upload.file.size - upload.received || upload.received + chunk.length > MAX_LIBRARY_FILE_BYTES) {
+          if (chunk.length > upload.file.size - upload.received) {
             this.cancelUpload(upload.deviceId, id);
-            while (await stream.read(CHUNK) !== null) { /* Drain the sender before replying. */ }
             return 'sizeMismatch';
           }
-          this.requireSpace(dirname(upload.stagedPath), 0);
+          if (chunk.length) upload.expiresAt = this.now() + TRANSFER_TTL_MS;
+          if (upload.kind === 'restore') {
+            if (this.unreservedBytes(dirname(upload.stagedPath)) < 0) {
+              retain = true;
+              return { code: RpcErrorCode.diskFull, message: '服务器剩余空间不足' };
+            }
+          } else this.requireSpace(dirname(upload.stagedPath), 0);
           await handle.writeFile(chunk);
+          if (upload.kind === 'restore') upload.receivedHash.update(chunk);
           upload.received += chunk.length;
           // A broken stream preserves its acknowledged prefix for the next connection.
           retain = true;
           chunk = await stream.read(CHUNK);
           retain = false;
         }
+        if (!this.uploads.has(id)) return 'cancelled';
+        const staged = await handle.stat({ bigint: true });
+        if (staged.size !== BigInt(upload.received)) throw new Error('Upload staging length changed');
+        if (upload.received < upload.file.size) {
+          retain = true;
+          return 'sizeMismatch';
+        }
+        // Restore headers carry no digest. Compare the staged bytes with all bytes received,
+        // including earlier streams. The backup verifier authenticates the archive at commit.
+        const expected = upload.kind === 'restore' ? upload.receivedHash.digest('hex') : upload.file.sha256;
+        const hash = createHash('sha256');
+        for await (const chunk of handle.createReadStream({ start: 0, autoClose: false })) {
+          if (!this.uploads.has(id)) return 'cancelled';
+          upload.expiresAt = this.now() + TRANSFER_TTL_MS;
+          hash.update(chunk);
+        }
+        if (hash.digest('hex') !== expected) return 'digestMismatch';
+        if (upload.kind === 'restore') upload.staged = staged;
       } finally {
         await handle.close();
       }
-      // Withdrawn while the last read waited (`cancelUploadsIn`): its staged file is gone.
       if (!this.uploads.has(id)) return 'cancelled';
-      if ((await stat(upload.stagedPath)).size !== upload.received) throw new Error('Upload staging length changed');
-      if (upload.received < upload.file.size) {
-        retain = true;
-        return 'sizeMismatch';
+      if (upload.kind === 'restore') {
+        upload.confirmed = true;
+        if (!archiveInPlace(upload)) return 'digestMismatch';
+      } else {
+        const refused = handOver(upload);
+        if (refused) return refused;
+        upload.confirmed = true;
       }
-      const hash = createHash('sha256');
-      for await (const chunk of createReadStream(upload.stagedPath)) hash.update(chunk);
-      if (hash.digest('hex') !== upload.file.sha256) return 'digestMismatch';
-      // Refused, the upload ends here: the staged bytes and their space go in `finally`.
-      const refused = handOver(upload);
-      if (refused) return refused;
-      upload.confirmed = true;
       retain = true;
     } finally {
       if (!retain) {
-        rmSync(upload.stagedPath, { force: true });
+        removeStaged(upload);
         this.uploads.delete(id);
       }
     }
@@ -488,12 +706,13 @@ export class TransferRegistry {
 
   sweep(): void {
     const now = this.now();
+    for (const [id, cast] of this.screencasts) if (!cast.active && cast.expiresAt <= now) this.closeScreencast(id);
     for (const [id, download] of this.downloads) {
       if (download.expiresAt > now || ('readers' in download && download.readers > 0)) continue;
       this.endDownload(id, download);
     }
     for (const [id, upload] of this.uploads) {
-      if (upload.expiresAt <= now) this.cancelUpload(upload.deviceId, id);
+      if (upload.expiresAt <= now && !(upload.kind === 'restore' && upload.committing)) this.cancelUpload(upload.deviceId, id);
     }
     for (const [id, test] of this.speedTests) if (test.expiresAt <= now) this.speedTests.delete(id);
   }

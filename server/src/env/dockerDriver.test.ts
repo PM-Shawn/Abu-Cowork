@@ -53,9 +53,9 @@ function fixture(rejectAttach = false, agentPlaced = true, memory = 8) {
   const opts = { workspace: { kind: 'empty' as const, id: 'files' }, imageVersion: 'v1', imageKind: 'task' as const, limits: environmentLimits(memory * 2 ** 30) };
   const container = 'a'.repeat(64);
   const agentSource = 'b'.repeat(64);
-  const labels: Record<string, string> = {};
+  const labels: Record<string, string> = { 'org.abu.isolated-accounts': '1' };
   const host = {
-    Runtime: 'runsc', Privileged: false, CapDrop: ['CAP_ALL'], CapAdd: null, SecurityOpt: ['no-new-privileges'],
+    Runtime: 'runsc', Privileged: false, CapDrop: ['CAP_ALL'], CapAdd: ['CAP_SETUID', 'CAP_SETGID', 'CAP_KILL'], SecurityOpt: ['no-new-privileges'],
     NetworkMode: 'none', NanoCpus: 2e9, Memory: opts.limits.memoryBytes, MemorySwap: opts.limits.memoryBytes,
     PidsLimit: 1024, StorageOpt: { size: '20g' },
     Mounts: [
@@ -78,7 +78,8 @@ function fixture(rejectAttach = false, agentPlaced = true, memory = 8) {
     expect(options.path).toMatch(/^\/containers\/[^/]+\/json$/u);
     commands.push('container');
     events.push('container');
-    const body = { Id: container, State: { Status: status }, Config: { Labels: labels },
+    const body = { Id: container, State: { Status: status },
+      Config: { Labels: labels, User: '0:0', WorkingDir: '/', Entrypoint: ['/usr/local/bin/envd'], Cmd: null },
       HostConfig: host, Mounts: mounts, NetworkSettings: { Networks: networks } };
     callback(Object.assign(Readable.from([JSON.stringify(body)]), { statusCode: status ? 200 : 404 }));
     return new EventEmitter();
@@ -256,6 +257,13 @@ it('checks mounted subpaths, effective access and attached networks on open', as
   Object.assign(f.networks, { bridge: {} });
   await expect(f.driver.open('mounts')).rejects.toThrow('Network');
   await env.destroy();
+});
+
+it('refuses an image without the account-isolating envd before starting it', async () => {
+  const f = fixture();
+  delete f.labels['org.abu.isolated-accounts'];
+  await expect(f.driver.create('legacy', f.opts)).rejects.toThrow('isolated accounts image');
+  expect(f.commands).not.toContain('start');
 });
 
 it('checks a paused container before establishing a new attachment', async () => {
@@ -976,19 +984,13 @@ it.each<[string, (f: ReturnType<typeof fixture>) => void]>([
   ['a non-array binding', f => { f.labels['org.abu.binding'] = '{}'; }],
   ['empty arguments', f => { f.labels['org.abu.binding'] = '[]'; }],
   ['a different workspace', f => { f.host.Mounts[0].VolumeOptions.Subpath = 'workspaces/foreign'; }],
-  ['writable skills', f => { f.mounts[1].RW = true; }],
-  ['a missing agent mount', f => { f.host.Mounts.pop(); f.mounts.pop(); }],
   ['an invalid workspace identifier', f => {
     f.labels['org.abu.binding'] = f.labels['org.abu.binding'].replace('workspaces/files', 'workspaces/bad_id');
     f.host.Mounts[0].VolumeOptions.Subpath = 'workspaces/bad_id';
   }],
-  ['Runtime', f => { f.host.Runtime = 'runc'; }],
-  ['Privileged', f => { f.host.Privileged = true; }],
-  ['CapDrop', f => { f.host.CapDrop = []; }],
-  ['CapAdd', f => { Object.assign(f.host, { CapAdd: ['CAP_NET_ADMIN'] }); }],
-  ['SecurityOpt', f => { f.host.SecurityOpt = []; }],
-  ['NetworkMode', f => { f.host.NetworkMode = 'bridge'; }],
-  ['an attached network', f => { Object.assign(f.networks, { bridge: {} }); }],
+  ['the label of another environment', f => { f.labels['org.abu.environment'] = 'other'; }],
+  ['the label of another data directory', f => { f.labels['org.abu.dataDirectoryId'] = 'fedcba9876543210fedcba9876543210'; }],
+  ['no binding label', f => { delete f.labels['org.abu.binding']; }],
 ])('reports a foreign container for %s and only inspects it', async (_name, mutate) => {
   const f = fixture();
   f.driver.bindDataDirectory({ id: '0123456789abcdef0123456789abcdef', usesLegacyName: () => false, releaseLegacyName: () => {} });
@@ -1000,6 +1002,55 @@ it.each<[string, (f: ReturnType<typeof fixture>) => void]>([
   expect(readdirSync(join(f.dataDir, 'envs/task'))).toEqual([]);
   await expect(f.driver.destroy('task', f.opts)).rejects.toThrow();
   expect(f.commands).toEqual(['container', 'container']);
+});
+
+it.each<[string, (f: ReturnType<typeof fixture>) => void]>([
+  ['no isolated accounts label', f => { delete f.labels['org.abu.isolated-accounts']; }],
+  ['writable skills', f => { f.mounts[1].RW = true; }],
+  ['a missing agent mount', f => { f.host.Mounts.pop(); f.mounts.pop(); }],
+  ['Runtime', f => { f.host.Runtime = 'runc'; }],
+  ['Privileged', f => { f.host.Privileged = true; }],
+  ['CapDrop', f => { f.host.CapDrop = []; }],
+  ['CapAdd', f => { Object.assign(f.host, { CapAdd: ['CAP_NET_ADMIN'] }); }],
+  ['SecurityOpt', f => { f.host.SecurityOpt = []; }],
+  ['NetworkMode', f => { f.host.NetworkMode = 'bridge'; }],
+  ['an attached network', f => { Object.assign(f.networks, { bridge: {} }); }],
+])('reports its own container with %s as changed and removes it through its recorded parameters', async (_name, mutate) => {
+  const f = fixture();
+  f.driver.bindDataDirectory({ id: '0123456789abcdef0123456789abcdef', usesLegacyName: () => false, releaseLegacyName: () => {} });
+  await (await f.driver.create('task', f.opts)).reclaim();
+  f.setStatus('running');
+  mutate(f);
+  const recorded = { workspace: f.opts.workspace, imageVersion: 'v1', imageKind: 'task' as const };
+  expect(await f.driver.status('task', f.opts)).toEqual({ status: 'changed', recorded });
+  await expect(f.driver.open('task')).rejects.toThrow('Docker configuration mismatch');
+  // Parameters other than the recorded ones name another environment, which stays.
+  f.commands.length = 0;
+  await expect(f.driver.destroy('task', { ...f.opts, imageVersion: 'v2' })).rejects.toThrow('Environment binding changed');
+  expect(f.commands).toEqual(['container']);
+  await f.driver.destroy('task', { ...f.opts, ...recorded });
+  expect(f.commands).toEqual(['container', 'container', 'rm']);
+  expect(await f.driver.status('task', f.opts)).toBe('missing');
+});
+
+it('rebuilds an environment whose own container predates the isolated accounts image', async () => {
+  const f = fixture();
+  await (await f.driver.create('legacy', f.opts)).reclaim();
+  delete f.labels['org.abu.isolated-accounts'];
+  f.commands.length = 0;
+  const state = await f.driver.status('legacy', f.opts);
+  expect(state).toEqual({ status: 'changed', recorded: { workspace: f.opts.workspace, imageVersion: 'v1', imageKind: 'task' } });
+  await expect(f.driver.create('legacy', { ...f.opts, layer: 'existing' })).rejects.toThrow('isolated accounts image');
+  expect(f.commands).not.toContain('start');
+  await f.driver.destroy('legacy', f.opts);
+  expect(await f.driver.status('legacy', f.opts)).toBe('missing');
+  // The image installed since carries the label.
+  f.labels['org.abu.isolated-accounts'] = '1';
+  f.commands.length = 0;
+  const env = await f.driver.create('legacy', f.opts);
+  expect(f.commands).toContain('create');
+  expect(await f.driver.status('legacy', f.opts)).toBe('running');
+  await env.destroy();
 });
 
 it('replaces the Docker environment for the next queued handoff input when skills verification fails on resume', async () => {

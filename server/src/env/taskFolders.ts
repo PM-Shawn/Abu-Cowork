@@ -60,6 +60,12 @@ let restoredOwner: TaskFolderGrant | undefined;
 
 export function setRestoredFolderOwner(next: TaskFolderGrant | undefined): void { restoredOwner = next; }
 
+/** An unprivileged Docker host keeps the same owner as newly created and uploaded folders. */
+export function dockerRestoredFolderOwner(uid: number | undefined): TaskFolderGrant | undefined {
+  if (uid !== 0) return undefined;
+  return async (dataDir, root, id) => handRestoredFolder(join(dataDir, root, id), uid, 1000, 1000);
+}
+
 /** Hands every restored task and cloud folder to the task account, once the restore put them in place. */
 export async function adoptRestoredFolders(dataDir: string): Promise<void> {
   if (!restoredOwner) return;

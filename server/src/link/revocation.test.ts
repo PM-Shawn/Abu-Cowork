@@ -11,6 +11,37 @@ import { IdempotencyCache, IDEMPOTENCY_TTL_MS } from './idempotency';
 import { RpcFailure } from './rpcFailure';
 import { RpcErrorCode } from '@abu/protocol';
 
+it('sends one browser input when the same request is retried before Chromium acknowledges it', async () => {
+  const fixture = testStore();
+  try {
+    const cache = new IdempotencyCache(fixture.store);
+    const ack = Promise.withResolvers<void>();
+    const forward = vi.fn(() => ack.promise);
+    const params = { clientRequestId: 'entry', input: { kind: 'text', text: '项目记录' } };
+    const send = (args: typeof params) => cache.runPrepared('desktop', 'browser.takeover.input', args, forward, () => ({ ok: true }));
+    const first = send(params);
+    const retry = send(params);
+    expect(forward).toHaveBeenCalledTimes(1);
+    await expect(send({ ...params, input: { kind: 'text', text: '其他' } })).rejects.toThrow('different request');
+    ack.resolve();
+    expect(await Promise.all([first, retry])).toEqual([{ ok: true }, { ok: true }]);
+  } finally { fixture.dispose(); }
+});
+
+it('uses a server-specific digest for private browser input in the replay cache', () => {
+  const servers = [testStore(), testStore()];
+  try {
+    const digests = servers.map(({ store }) => {
+      const cache = new IdempotencyCache(store);
+      const params = { clientRequestId: 'one', transferId: 'display', input: { kind: 'text', text: '123456' } };
+      cache.run('owner', 'browser.takeover.input', params, () => ({ ok: true }));
+      expect(new IdempotencyCache(store).run('owner', 'browser.takeover.input', params, () => false)).toEqual({ ok: true });
+      return store.db.prepare('SELECT digest FROM request_results').get()?.digest;
+    });
+    expect(digests[0]).not.toEqual(digests[1]);
+  } finally { for (const server of servers) server.dispose(); }
+});
+
 it('replays an expected refusal without committing a partial mutation', () => {
   const { store, dispose } = testStore();
   try {

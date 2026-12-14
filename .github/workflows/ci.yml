@@ -54,6 +54,10 @@ jobs:
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: npm run lint
 
+      - name: Check Chromium test projects
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: npm run check:chromium-projects
+
   typecheck:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -106,9 +110,14 @@ jobs:
       - name: Set quarantine SLA as-of date
         run: echo "QUARANTINE_ASOF=$(date -u +%F)" >> "$GITHUB_ENV"
 
+      - name: Install Chromium for cloud browser integration tests
+        id: browsers
+        working-directory: server
+        run: npx --no-install playwright-core install --with-deps chromium chromium-headless-shell
+
       - name: Test with coverage
         id: test
-        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && steps.browsers.outcome == 'success' }}
         run: npm run test:coverage
 
       - name: Changed-lines coverage (80%)
@@ -281,6 +290,9 @@ jobs:
         run: |
           npm ci
           (cd abu-browser-bridge && npm ci)
+      - name: Install Chromium for cloud browser integration tests
+        working-directory: server
+        run: npx --no-install playwright-core install chromium chromium-headless-shell
       - name: Set quarantine SLA as-of date
         shell: bash
         run: echo "QUARANTINE_ASOF=$(date -u +%F)" >> "$GITHUB_ENV"

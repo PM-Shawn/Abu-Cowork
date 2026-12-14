@@ -2,10 +2,18 @@ import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs/promises';
 import { createWriteStream, existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { PassThrough } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { handoffPayload, methods, RpcErrorCode } from '@abu/protocol';
+import { WORKER_ERROR_CODES, type DaemonMethod } from '@abu/protocol/worker';
+import { BrowserLogins } from './browserLogins';
+import { createBrowserPermissionConfig } from '@/core/permissions/browserPermissionConfig';
+import { createEventLog } from '../link/events';
+import { markWriteBackPending } from './workspaces';
+import { RunService } from './runs';
+import { LocalConnectorDriver } from './testing/localEnvDriver';
 import { format, getI18n } from '@/i18n';
 import { createConversationGoal } from '@/core/goal/goalService';
 import { projectLedger } from '@/core/session/ledgerReader';
@@ -20,7 +28,7 @@ import { createLocalStepExecutor } from '@/core/cloud/localStepExecutor';
 import { listDeviceTools, replaceDeviceTools } from './connectors';
 import { openFileSession } from './testing/fileServer';
 import { registerHandoffMethods } from './handoff';
-import { registerMirrorMethods } from './mirrors';
+import { PENDING_MIRROR_PREFIX, registerMirrorMethods } from './mirrors';
 import { setSetting } from '../store/settings';
 import { newRequestId } from '../testing/linkFixture';
 import cloudPackage from '../../../protocol/fixtures/v1/handoff.toCloud.request.json';
@@ -61,6 +69,8 @@ const scratch = path.join(process.cwd(), '.agent', 'daemon-run-tests');
 const workerPath = path.join(scratch, 'worker.mjs');
 const START = new Date('2026-12-10T08:00:00Z');
 const MINUTE = 60_000;
+/** How long a stopped worker has to exit before the daemon ends its process. */
+const STOP_EXIT_MS = 10_000;
 const fixtures: RunFixture[] = [];
 
 beforeAll(async () => {
@@ -931,11 +941,11 @@ describe('RunService', () => {
       ]);
     }, 60_000);
 
-    it('gives an expert that a run delegates to no slot of its own: on 4 cores 8 GB a second run starts beside it', async () => {
+    it('gives an expert no slot of its own when two environments fit in memory', async () => {
       const expert = heldAnswer();
       const second = heldAnswer();
       const fixture = await open({
-        cpus: 4, totalMemoryBytes: 8 * GIB,
+        cpus: 4, totalMemoryBytes: 9 * GIB,
         answer: script({
           // The parent's later request carries the delegated task text as well.
           SUB_TASK: [() => expert.promise, 'A done.'],
@@ -1187,6 +1197,25 @@ describe('RunService', () => {
       } finally { await desk.close(); }
     }, 60_000);
 
+    it('ends the worker of a stopped run that has not exited 10 s after the stop, and the run ends as stopped', async () => {
+      const held = heldAnswer();
+      const fixture = await open({ answer: script({ TASK_A: [{ calls: [WRITE('STEP_ONE')] }, () => held.promise] }) });
+      fixture.createConversation('a');
+      fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+      await until(fixture, () => fixture.model.calls.length === 2);
+      // The worker hangs: it neither answers the stop nor exits.
+      const [worker] = execFileSync('pgrep', ['-P', String(process.pid), '-f', workerPath], { encoding: 'utf8' }).trim().split('\n').map(Number);
+      process.kill(worker, 'SIGSTOP');
+      fixture.service.stopConversation('a');
+      await vi.advanceTimersByTimeAsync(STOP_EXIT_MS - 1);
+      expect(runOf(fixture, 'a').state).toBe('running');
+      await vi.advanceTimersByTimeAsync(1);
+      await until(fixture, stateIs(fixture, 'a', 'stopped'));
+      expect(fixture.store.db.prepare('SELECT ended_at FROM runs WHERE id = ?').get(runOf(fixture, 'a').id))
+        .toEqual({ ended_at: START.getTime() + STOP_EXIT_MS });
+      held.release('Too late.');
+    }, 60_000);
+
     it('notifies on entering the wait and again after two hours, never refuses by time, and keeps the reminder time across a restart at one hour', async () => {
       const fixture = await open({ answer: script({ TASK_A: [{ calls: [RM] }, 'Removed.'] }) });
       fixture.createConversation('a', 'Clean build');
@@ -1239,7 +1268,7 @@ describe('RunService', () => {
       expect(await fs.readFile(path.join(workspaceOf(fixture, 'a'), 'note.txt'), 'utf8')).toBe('LAYER_MARKER');
     }, 60_000);
 
-    it('starts the next run even when every paused environment is stopped and it still does not fit', async () => {
+    it('reclaims paused environments before admitting the next queued run', async () => {
       const fixture = await open({
         cpus: 4, totalMemoryBytes: 4 * GIB, environmentMemory: GIB,
         answer: script({ TASK_A: [{ calls: [RM] }], TASK_B: [{ calls: [RM] }], TASK_C: ['C done.'] }),
@@ -1288,7 +1317,7 @@ describe('RunService', () => {
 
     it('ends a run whose recovery fails as failed and recovers the other runs', async () => {
       const held = heldAnswer();
-      const fixture = await open({ cpus: 4, totalMemoryBytes: 8 * GIB,
+      const fixture = await open({ cpus: 4, totalMemoryBytes: 9 * GIB,
         answer: script({ TASK_A: [() => held.promise, 'A done.'], TASK_B: [{ calls: [WRITE('B')] }, () => held.promise, 'B done.'] }) });
       for (const id of ['a', 'b']) fixture.createConversation(id);
       fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
@@ -2086,6 +2115,197 @@ describe('RunService', () => {
       await fixture.restart();
       await until(fixture, () => endPublished(fixture, 'a', 'finished'));
       expect(notifications(fixture, 'a').map((row) => row.kind)).toEqual(['done']);
+    }, 60_000);
+
+    it('refuses mutating worker requests after stopping a browser wait, while still answering read-only requests', async () => {
+      const fixture = await open({ answer: script({ TASK_A: ['Done.'] }) });
+      const { store } = fixture;
+      const logins = new BrowserLogins(store);
+      const completeInitial = logins.beginTakeover('shop.example');
+      completeInitial(
+        {
+          cookies: [{ name: 'sid', value: 'v1', domain: 'shop.example', path: '/', expires: -1, httpOnly: true, secure: true, sameSite: 'Lax' }],
+          origins: [],
+        },
+        ['https://shop.example'],
+      );
+      const driver = new LocalEnvDriver(path.join(fixture.root, 'stop-env'), { dataDir: store.dataDir });
+      const transport = new PassThrough();
+      const create = driver.create.bind(driver);
+      using _environment = vi.spyOn(driver, 'create').mockImplementationOnce(async (...args) => ({
+        ...await create(...args), cdp: () => transport,
+      }));
+      const events = createEventLog(store);
+      const config = createBrowserPermissionConfig();
+      const workers: Array<{ handler: workerProcess.WorkerHandler; started: Promise<void>; exit(): void; alive: boolean }> = [];
+      const firstSpawned = Promise.withResolvers<void>();
+
+      using _spawn = vi.spyOn(workerProcess, 'spawnWorker').mockImplementation(({ handler }) => {
+        const done = Promise.withResolvers<number>();
+        const started = Promise.withResolvers<void>();
+        const entry = {
+          handler,
+          started: started.promise,
+          alive: true,
+          exit() {
+            entry.alive = false;
+            done.resolve(0);
+          },
+        };
+        workers.push(entry);
+        firstSpawned.resolve();
+        return {
+          exited: done.promise,
+          kill: async () => { entry.alive = false; done.resolve(137); return 137; },
+          running: () => entry.alive,
+          stderr: () => '',
+          notify: () => {},
+          request: async method => {
+            if (method === 'worker.start') started.resolve();
+            return { ok: true };
+          },
+        };
+      });
+
+      const service = await RunService.start({
+        store,
+        browserLogins: logins,
+        events: () => events,
+        envDriver: driver,
+        imageVersion: 'fixture',
+        cpus: 2,
+        totalMemoryBytes: 4 * GIB,
+        workerPath: '',
+        resourceDir: fixture.root,
+        settings: () => ({ revision: 1, settings: { language: 'en-US', browserPermissionConfigV2: structuredClone(config) } }),
+        connectors: () => [],
+        connectorDriver: async () => new LocalConnectorDriver(path.join(fixture.root, 'stop-conn')),
+        deviceTools: () => [],
+        egress: () => { throw new Error('Unexpected network request'); },
+        onRunEnded: conversationId => markWriteBackPending(store, conversationId),
+      });
+
+      try {
+        const desk = registerDevice(store, { type: 'desktop', name: 'Desk', publicKey: 'pk-stop', appVersion: '1', protocolVersion: 1 });
+        const conversationId = 'conv-stop-write';
+        const workspaceDir = path.join(store.dataDir, 'workspaces', conversationId);
+        await fs.mkdir(workspaceDir, { recursive: true });
+        writeFileSync(path.join(workspaceDir, 'existing.txt'), 'before-stop');
+        store.db.prepare(`INSERT INTO conversations (id,title,location,status,workspace_kind,workspace_id,origin_device_id,permission_mode,model,created_at,updated_at)
+          VALUES (?,?,'cloud','idle','upload',?,?, 'standard','{}',0,0)`).run(conversationId, 'Task', conversationId, desk.deviceId);
+
+        const runId = service.enqueue({ conversationId, source: 'user', message: 'go', hidden: false });
+        await firstSpawned.promise;
+        const worker = workers[0];
+        await worker.started;
+
+        const command = { op: 'write', data: Buffer.from('{}\0').toString('base64') };
+        await expect(worker.handler.request('env.cdp', command)).resolves.toEqual({ ok: true });
+        await worker.handler.request('browser.login.load', { url: 'https://shop.example/account' });
+        const job = await worker.handler.request('env.job.start', {
+          toolUseId: 'job-1',
+          cmd: ['/bin/sh', '-c', 'printf ready'],
+          cwd: '/workspace',
+          maxOutputBytes: 4096,
+        }) as { jobId: string };
+        const op = await worker.handler.request('ops.begin', {
+          toolUseId: 'op-1',
+          toolName: 'abu-browser__click',
+          inputDigest: 'digest-1',
+          userText: 'Submit',
+        }) as { opId: string };
+        const waiting = expect(worker.handler.request('wait.enter', {
+          kind: 'login',
+          toolUseId: 'signin-1',
+          detail: { site: 'shop.example', origin: 'https://shop.example', targetId: 'page-1' },
+        })).rejects.toThrow('Browser wait interrupted');
+        expect(service.run(runId).state).toBe('waiting');
+
+        // A reversible handoff keeps the resident page connected until the move is committed.
+        const pending = 'handoff:pending:' + conversationId;
+        const reservation = PENDING_MIRROR_PREFIX + conversationId;
+        const insert = store.db.prepare('INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)');
+        insert.run(pending, 'move', store.now());
+        insert.run(reservation, '0', store.now());
+        expect(await service.stopForHandoff(conversationId, async () => true)).toBe(true);
+        expect(service.run(runId).state).toBe('stoppedForHandoff');
+        await expect(worker.handler.request('env.cdp', command)).resolves.toEqual({ ok: true });
+        store.db.prepare('DELETE FROM settings WHERE key IN (?, ?)').run(pending, reservation);
+        service.restoreHandoffRun(conversationId);
+        expect(service.run(runId).state).toBe('waiting');
+
+        service.stopConversation(conversationId);
+        await waiting;
+        expect(service.run(runId).state).toBe('stopped');
+
+        const mutatingCalls: Array<[DaemonMethod, Record<string, unknown>]> = [
+          ['browser.login.refresh', {
+            sites: ['shop.example'],
+            state: {
+              cookies: [{ name: 'sid', value: 'v2-after-stop', domain: 'shop.example', path: '/', expires: -1, httpOnly: true, secure: true, sameSite: 'Lax' }],
+              origins: [],
+            },
+          }],
+          ['browser.login.invalidate', { site: 'shop.example' }],
+          ['browser.frame', { transferId: 'tr-1', data: '' }],
+          ['state.save', { expectedRevision: 0, state: { status: 'running' } }],
+          ['env.cdp', command],
+          ['env.exec', { cmd: ['/bin/sh', '-c', 'touch /workspace/exec-after-stop'], cwd: '/workspace', maxOutputBytes: 4096 }],
+          ['env.file', { op: 'mkdir', path: { root: 'workspace', path: 'downloads' } }],
+          ['env.file', { op: 'write', path: { root: 'workspace', path: 'after-stop.txt' }, data: Buffer.from('after-stop').toString('base64') }],
+          ['env.file', { op: 'rename', from: { root: 'workspace', path: 'existing.txt' }, to: { root: 'workspace', path: 'moved.txt' } }],
+          ['env.file', { op: 'remove', path: { root: 'workspace', path: 'existing.txt' } }],
+          ['env.fetch', { url: 'https://shop.example/api', method: 'POST', headers: [] }],
+          ['env.job.start', { toolUseId: 'job-2', cmd: ['/bin/sh', '-c', 'echo after-stop'], cwd: '/workspace', maxOutputBytes: 4096 }],
+          ['env.job.stop', { jobId: job.jobId }],
+          ['ops.begin', { toolUseId: 'op-2', toolName: 'abu-browser__click', inputDigest: 'digest-2', userText: 'Click' }],
+          ['ops.complete', { opId: op.opId, result: { ok: true } }],
+          ['wait.enter', { kind: 'question', toolUseId: 'q-1', detail: { questions: [] } }],
+          ['localStep.invoke', { deviceId: desk.deviceId, tool: 'local_tool', input: {} }],
+          ['connector.call', { name: 'mcp__tool', input: {} }],
+        ];
+        for (const [method, params] of mutatingCalls) {
+          await expect(worker.handler.request(method, params), method).rejects.toMatchObject({
+            code: WORKER_ERROR_CODES.requestDenied,
+          });
+        }
+
+        expect(existsSync(path.join(workspaceDir, 'after-stop.txt'))).toBe(false);
+        expect(existsSync(path.join(workspaceDir, 'downloads'))).toBe(false);
+        expect(readFileSync(path.join(workspaceDir, 'existing.txt'), 'utf8')).toBe('before-stop');
+        expect(logins.load('shop.example')?.state.cookies[0]?.value).toBe('v1');
+
+        await expect(worker.handler.request('browser.login.load', { url: 'https://shop.example/account' })).resolves.toMatchObject({
+          site: 'shop.example',
+        });
+        await expect(worker.handler.request('state.load', {})).resolves.toBeNull();
+        await expect(worker.handler.request('approvals.lookup', { toolUseId: 'a-1' })).resolves.toBeNull();
+        await expect(worker.handler.request('questions.lookup', { toolUseId: 'q-1' })).resolves.toBeNull();
+        await expect(worker.handler.request('env.file', { op: 'read', path: { root: 'workspace', path: 'existing.txt' } })).resolves.toMatchObject({
+          data: Buffer.from('before-stop').toString('base64'),
+        });
+        await expect(worker.handler.request('env.file', { op: 'list', path: { root: 'workspace', path: '.' } })).resolves.toMatchObject({
+          entries: expect.any(Array),
+        });
+        await expect(worker.handler.request('env.file', { op: 'digest', path: { root: 'workspace', path: 'existing.txt' } })).resolves.toMatchObject({
+          sha256: expect.any(String),
+        });
+        await expect(worker.handler.request('env.job.read', { jobId: job.jobId, offset: 0 })).resolves.toMatchObject({
+          output: expect.any(String),
+        });
+
+        const settled = Promise.withResolvers<void>();
+        const off = service.onChange(() => {
+          if (service.hasLiveAttempt(conversationId)) return;
+          off();
+          settled.resolve();
+        });
+        worker.exit();
+        await settled.promise;
+        expect(service.run(runId).env_state).toBe('paused');
+      } finally {
+        await service.halt();
+      }
     }, 60_000);
   });
 });

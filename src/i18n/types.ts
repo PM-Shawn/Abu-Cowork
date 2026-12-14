@@ -4744,6 +4744,15 @@ export interface TranslationDict {
       password: string;
       passwordHelp: string;
       wrongPassword: string;
+      invalidBackup: string;
+      backupChecksumFailed: string;
+      backupDatabaseTooNew: string;
+      backupDatabaseInvalid: string;
+      backupDecryptionFailed: string;
+      backupSpaceInsufficient: string;
+      backupBusy: string;
+      restoreUnconfirmed: string;
+      restoreReconnect: string;
       currentPassword: string;
       createBackup: string;
       autoBackup: string;
@@ -4839,6 +4848,16 @@ export interface TranslationDict {
     waitingToMoveToCloud: string;
     waitingToMoveToDevice: string;
     allowRemoteControl: string;
+    takeoverAction: string;
+    takeoverDone: string;
+    takeoverScreenAlt: string;
+    takeoverInputLabel: string;
+    takeoverFailed: string;
+    browserLogins: string;
+    browserLoginSite: string;
+    browserLoginSavedAt: string;
+    browserLoginClear: string;
+    browserLoginClearConfirmTitle: string;
   };
 
   // Written by the server: tool results it records for a run and the texts
@@ -4848,6 +4867,7 @@ export interface TranslationDict {
     commandOutputBefore: string;
     commandNoOutput: string;
     toolInterrupted: string;
+    browserPageClosed: string;
     outcomeConfirmed: string;
     notifyDone: string;
     notifyFailed: string;

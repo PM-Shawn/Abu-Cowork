@@ -35,7 +35,7 @@ it('writes a release manifest the server accepts, carrying the time it was issue
     version: '1.2.3', imageVersion: 'v1-d1-d0', files: { 'install.sh': { sha256, size: 1, version: '1.2.3' } }, containers: undefined,
   }, new Date(Date.UTC(2026, 11, 10, 3)));
   const { version: envctlProtocol } = JSON.parse(readFileSync(resolve('server/envctl/protocol.json'), 'utf8')) as { version: number };
-  expect(envctlProtocol).toBe(2);
+  expect(envctlProtocol).toBe(3);
   expect(release.parse(JSON.parse(written.toString('utf8')))).toEqual({
     version: '1.2.3', imageVersion: 'v1-d1-d0', issuedAt: '2026-12-10T03:00:00.000Z', envctlProtocol,
     files: { 'install.sh': { sha256, size: 1, version: '1.2.3' } },

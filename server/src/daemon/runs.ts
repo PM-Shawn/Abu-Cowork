@@ -27,6 +27,9 @@ import { fatal, finishWork, pendingWork, recordWork, StorageFailure, storageOper
 import { CommandLog, readCommandLog } from './commandLog';
 import { connectorEnvironmentCount, reserveConnectorEnvironment } from './connectors';
 import { answerFileRequest } from './envFiles';
+import { BrowserPipe } from './browserPipe';
+import { BrowserLogins, loginSite } from './browserLogins';
+import { BrowserTakeover, TaskBrowserLogins } from './browserTakeover';
 import { readConversationGoal, ServerGoals, LEDGER_FILENAME } from './goals';
 import { JobRecords } from './jobRecords';
 import { builtinDeviceTools, invokeLocalStep, lookupDeviceApproval, publishDeviceStepDenied } from './localStep';
@@ -38,7 +41,7 @@ import {
   dequeue, ending, endPrefix, enqueue, firstFreshInQueue,
   needsEnvironmentCleanup, nextRuns, publishPrefix, queueHead, queuePositions, slotCount,
 } from './queue';
-import { reclaimForStart, type PausedEnvironment } from './reclaim';
+import { fitsTaskMemory, reclaimForStart, type PausedEnvironment } from './reclaim';
 import { commandOutputDirectory, commandOutputPath, decideInterruptedTurn, type RecoveryTexts } from './recovery';
 import { Reminders } from './reminders';
 import { openRunConnectors, removeLeftoverConnectors, type MigratedConnector, type RunConnectors, type SelectConnectorDriver } from './runConnectors';
@@ -68,6 +71,7 @@ export interface WorkerSettings {
 
 export interface RunServiceOptions {
   store: Store;
+  browserLogins?: BrowserLogins;
   events: () => EventLog;
   envDriver: EnvDriver;
   imageVersion: string;
@@ -231,12 +235,24 @@ interface Attempt {
   source: RunSource;
   environment?: AttemptEnvironment;
   acquiringEnvironment?: boolean;
+  browserPipe?: BrowserPipe;
+  browserWait?: BrowserTakeover;
+  /** The worker holds a page for the person and takes no slot. */
+  parked?: boolean;
+  /** Called once the worker of a page whose run has ended has exited and its environment is set aside. */
+  released?: () => void;
+  logins: TaskBrowserLogins;
   worker?: WorkerProcess;
   startSent?: boolean;
+  settingsRevision?: number;
+  browserPermissions?: unknown;
+  settingsUpdate?: Promise<unknown>;
+  /** The worker was stopped because it did not take changed website permissions. */
+  permissionsRefused?: boolean;
   /** The worker answered `worker.start`; before that a stop waits for it. */
   started: boolean;
   stopRequested: boolean;
-  /** A reclaim's stop: the step boundary first, then the abort, then the end of the process. */
+  /** A reclaim requests a step boundary before the abort and the end of the process. */
   escalatingStop?: boolean;
   stopTimer?: ReturnType<typeof setTimeout>;
   /** The commands the worker is waiting on (`env.exec`). */
@@ -275,6 +291,9 @@ class RunRefusal extends Error {
   }
 }
 
+/** How long a stopped worker has to exit before its process is ended. */
+const STOP_EXIT_MS = 10_000;
+
 const ACTIVE_STATES = "('queued', 'running', 'waiting')";
 /** A reclaim's stop aborts a worker that did not stop at its step boundary after this long. */
 const STOP_ABORT_MS = 10_000;
@@ -309,6 +328,7 @@ export class RunService {
   readonly store: Store;
   readonly notifications: NotifyRouter;
   readonly goals: ServerGoals;
+  private readonly browserLogins: BrowserLogins;
   private readonly options: RunServiceOptions;
   private readonly runStates: RunStateStore;
   private readonly reminders: Reminders;
@@ -332,6 +352,9 @@ export class RunService {
   private readonly stopWatchingFileOps: () => void;
   private recovering = true;
   private halted = false;
+  /** A reading of the waiting pages' memory is in flight; it admits queued runs when it returns. */
+  private measuringPages = false;
+  private pumpRequested = false;
   private halting?: Promise<void>;
   private dispatchPaused = false;
   private pauseAtBoundary = false;
@@ -367,6 +390,7 @@ export class RunService {
   private constructor(options: RunServiceOptions) {
     this.options = options;
     this.store = options.store;
+    this.browserLogins = options.browserLogins ?? new BrowserLogins(options.store);
     this.runStates = new RunStateStore(options.store);
     this.environmentCleanup = cleanupWithRetry(this.store, 'Removing idle environment failed', id => this.checkIdleEnvironment(id));
     this.startupChecks = cleanupWithRetry(this.store, 'Runs waiting for environment inspection', id => this.inspectOnStartup(id), 'fixed');
@@ -558,6 +582,14 @@ export class RunService {
       .get(conversationId) as unknown as RunRow | undefined;
   }
 
+  /** True while a worker of `conversationId` has not exited and released its environment. */
+  hasLiveAttempt(conversationId: string): boolean {
+    for (const attempt of this.attempts.values()) {
+      if (attempt.conversationId === conversationId) return true;
+    }
+    return false;
+  }
+
   handoffModel(model: unknown) {
     this.texts();
     const parsed = methods['tasks.create'].params.shape.model.safeParse(model ?? this.options.settings()!.settings.activeModel);
@@ -611,7 +643,9 @@ export class RunService {
     // turn and stops at its first step boundary, so the package carries what it set out to do.
     const working = () => {
       const run = this.activeRun(id);
-      return run?.state === 'running' || (run?.state === 'queued' && this.attempts.has(run.id))
+      // A page waiting for the person is held with its run and keeps its worker.
+      const attempt = run && this.attempts.get(run.id);
+      return run?.state === 'running' || (run?.state === 'queued' && attempt !== undefined && !attempt.parked)
         || (run?.state === 'queued' && run.started_at === null && (run.source === 'schedule' || run.source === 'trigger'));
     };
     if (working()) {
@@ -665,12 +699,20 @@ export class RunService {
     if (!held) return;
     const restored = this.run(held.runId);
     if (restored.state === 'queued' && this.shouldStop(restored)) return this.end(restored.id, 'aborted');
+    // The held approvals were hidden from restart recovery. Never offer a page that no worker owns.
+    if (held.state === 'waiting' && this.lostBrowserPage(held.runId, pendingItems(this.store, held.runId))) return;
     this.publishAfterCommit(held.runId);
     this.store.afterCommit(() => {
       const run = this.run(held.runId);
       if (run.state !== 'queued' && run.state !== 'waiting') return;
       for (const item of pendingItems(this.store, held.runId)) this.reminders.schedule(item);
     });
+  }
+
+  private lostBrowserPage(runId: string, items: PendingItem[]): boolean {
+    const attempt = this.attempts.get(runId);
+    if (attempt?.browserWait && attempt.worker?.running()) return false;
+    return items.some(({ kind }) => kind === 'login' || kind === 'verification' || kind === 'payment');
   }
 
   completeHandoffRun(id: string, afterReply: (work: () => void) => void): void {
@@ -683,6 +725,12 @@ export class RunService {
     this.startNextHandoffInput(id);
     this.store.afterCommit(() => {
       const run = this.activeRun(id);
+      // refuseHandoff has registered all file changes before this callback. A failed change
+      // leaves the waiting run for startup recovery, which finishes the files first.
+      if (run?.state === 'waiting' && this.lostBrowserPage(run.id, pendingItems(this.store, run.id))) {
+        requireFinishedFileOps(this.store, id);
+        this.track(this.recoverRun({ ...run, lost_page: 1 }));
+      }
       const attempt = run && this.attempts.get(run.id);
       if (!run?.stop_at_step_boundary && attempt?.started && attempt.worker?.running()) {
         this.track(attempt.worker.request('worker.cancelStopAtStepBoundary', { runId: attempt.runId }).then(() => {}));
@@ -865,6 +913,25 @@ export class RunService {
     return this.options.settings()?.settings;
   }
 
+  async syncBrowserPermissions(): Promise<void> {
+    const config = this.options.settings()?.settings.browserPermissionConfigV2 ?? null;
+    await Promise.all([...this.attempts.values()].map(async attempt => {
+      if (!attempt.worker?.running() || attempt.settled || attempt.settingsRevision === undefined) return;
+      if (!isDeepStrictEqual(config, attempt.browserPermissions)) {
+        attempt.browserPermissions = config;
+        attempt.settingsUpdate = attempt.worker.request('worker.settings', { revision: ++attempt.settingsRevision,
+          settings: { browserPermissionConfigV2: config } });
+      }
+      // The settings are saved whatever a worker answers. A worker that did not take the new
+      // permissions is stopped, and its run continues on a new worker from its saved state.
+      const [delivered] = await Promise.allSettled([attempt.settingsUpdate]);
+      if (delivered.status === 'rejected' && attempt.worker.running()) {
+        attempt.permissionsRefused = true;
+        await attempt.worker.kill();
+      }
+    }));
+  }
+
   scheduledPermissionCeiling() {
     return buildScheduledRunPermissionCeiling([
       tools.READ_FILE, tools.WRITE_FILE, tools.EDIT_FILE, tools.LIST_DIRECTORY, tools.SEARCH_FILES, tools.FIND_FILES,
@@ -900,14 +967,26 @@ export class RunService {
     return slotCount(this.store, this.options.cpus, this.options.totalMemoryBytes);
   }
 
-  private freeSlots(): number {
-    if (this.halted || this.dispatchPaused) return 0;
-    const busy = [...this.attempts.values()].filter(attempt => !attempt.exiting).length;
-    return Math.max(0, this.slots() - busy);
+  /** Only a worker that is executing holds a slot. A page waiting for the person holds none. */
+  private busySlots(): number {
+    return [...this.attempts.values()].filter(attempt => !attempt.exiting && !attempt.parked).length;
   }
 
+  private freeSlots(): number {
+    if (this.halted || this.dispatchPaused) return 0;
+    return Math.max(0, this.slots() - this.busySlots());
+  }
+
+  /** The workers that hold a page for the person. */
+  private waitingPages(): Attempt[] {
+    return [...this.attempts.values()].filter(attempt => attempt.parked && !attempt.exiting && !attempt.stopRequested);
+  }
+
+  /** The queued run of a waiting page stays available: its own worker continues it. */
   private unavailableConversations(): ReadonlySet<string> {
-    return new Set([...this.inspecting, ...Array.from(this.attempts.values(), attempt => attempt.conversationId)]);
+    const pages = new Set(this.waitingPages());
+    return new Set([...this.inspecting, ...Array.from(this.attempts.values())
+      .filter(attempt => !pages.has(attempt)).map(attempt => attempt.conversationId)]);
   }
 
   queuePositionAfterCommit(runId: string): number | undefined {
@@ -950,22 +1029,88 @@ export class RunService {
   private pump(): void {
     if (this.recovering) return;
     this.store.afterCommit(() => {
-      while (this.freeSlots() > 0) {
-        const found = this.store.transaction(() => {
-          const synced = this.options.settings();
-          const unavailable = this.unavailableConversations();
-          const runId = synced ? queueHead(this.store, unavailable) : firstFreshInQueue(this.store, unavailable);
-          if (!runId) return false;
-          const id = this.run(runId).conversation_id;
-          const retained = this.readyEnvironment(id);
-          if (needsEnvironmentCleanup(this.store, id)) {
-            this.store.afterCommit(() => this.checkIdleEnvironment(id, true));
-          } else if (synced) this.takeSlot(runId, !!retained);
-          else this.refuseUnsynced(runId);
-          return true;
-        });
-        if (!found) return;
-      }
+      this.pumpRequested = true;
+      if (!this.measuringPages) this.admitQueued();
+    });
+  }
+
+  /**
+   * Starts queued runs while slots are free. `residentBytes` is a reading of the memory the
+   * waiting pages hold; a run that needs one and has none waits for `measurePages`.
+   */
+  private admitQueued(residentBytes?: number): void {
+    this.pumpRequested = false;
+    while (this.freeSlots() > 0) {
+      const next = this.store.transaction((): 'taken' | 'measure' | undefined => {
+        const synced = this.options.settings();
+        const unavailable = this.unavailableConversations();
+        const runId = synced ? queueHead(this.store, unavailable) : firstFreshInQueue(this.store, unavailable);
+        if (!runId) return;
+        const id = this.run(runId).conversation_id;
+        const retained = this.readyEnvironment(id);
+        if (needsEnvironmentCleanup(this.store, id)) {
+          this.store.afterCommit(() => this.checkIdleEnvironment(id, true));
+          return 'taken';
+        }
+        if (!synced) {
+          this.refuseUnsynced(runId);
+          return 'taken';
+        }
+        const page = this.attempts.get(runId);
+        if (page) {
+          this.resumePage(page);
+          return 'taken';
+        }
+        const pages = this.waitingPages();
+        if (pages.length && residentBytes === undefined) return 'measure';
+        if (fitsTaskMemory(this.busySlots(), this.options.totalMemoryBytes, residentBytes ?? 0)) {
+          this.takeSlot(runId, !!retained, residentBytes ?? 0);
+          return 'taken';
+        }
+        // A resident page can finish and release the memory the queue head needs.
+        const waiting = queueHead(this.store, unavailable, pages.map(attempt => attempt.runId));
+        const resumed = waiting === undefined ? undefined : this.attempts.get(waiting);
+        if (!resumed) return;
+        this.resumePage(resumed);
+        return 'taken';
+      });
+      if (next === 'measure') return this.measurePages();
+      if (!next) return;
+    }
+  }
+
+  /** Reads the memory of the waiting pages, then admits queued runs against that reading. */
+  private measurePages(): void {
+    this.measuringPages = true;
+    const reading = Promise.all(this.waitingPages().map(page => page.environment!.handle.memoryCurrent()));
+    this.track(reading.then(resident => {
+      this.measuringPages = false;
+      if (this.halted) return;
+      // A change of the queue or of the pages during the reading calls for a new one.
+      const residentBytes = this.pumpRequested ? undefined : resident.reduce((total, bytes) => total + bytes, 0);
+      this.store.detached(() => this.admitQueued(residentBytes));
+    }, (error: unknown) => {
+      this.measuringPages = false;
+      if (this.halted) return;
+      if (error instanceof StorageFailure) throw error;
+      // The run at the head of the queue ends with the reason. The next ones get a new reading.
+      const reason = error instanceof Error ? error.message : String(error);
+      this.store.detached(() => this.store.transaction(() => {
+        const head = this.options.settings() && queueHead(this.store, this.unavailableConversations());
+        if (head && !this.attempts.has(head)) this.end(head, 'error', { error: `The run could not start: ${reason}` });
+      }));
+    }));
+  }
+
+  /** The person is done with the page: its worker continues in the slot. */
+  private resumePage(page: Attempt): void {
+    const run = this.run(page.runId);
+    if (this.shouldStop(run)) return this.end(run.id, 'aborted');
+    this.startQueuedRun(run.id, run.conversation_id);
+    this.goals.workerStarted(run.conversation_id);
+    this.store.afterCommit(() => {
+      page.parked = false;
+      page.browserWait!.resume();
     });
   }
 
@@ -1391,12 +1536,12 @@ export class RunService {
   /** Publish the start and the positions of the remaining runs in the same transaction. */
   private startQueuedRun(runId: string, conversationId: string): void {
     dequeue(this.store, runId);
-    this.store.db.prepare("UPDATE runs SET state = 'running', waiting_for = NULL, started_at = ?, ended_at = NULL WHERE id = ?").run(this.store.now(), runId);
+    this.store.db.prepare("UPDATE runs SET state = 'running', waiting_for = NULL, started_at = COALESCE(started_at, ?), ended_at = NULL WHERE id = ?").run(this.store.now(), runId);
     this.setConversationStatus(conversationId, 'running');
     this.stageState(runId, true);
   }
 
-  private takeSlot(runId: string, retained: boolean): void {
+  private takeSlot(runId: string, retained: boolean, residentBytes: number): void {
     const run = this.run(runId);
     if (this.shouldStop(run)) {
       // A missing directory removes both the arming evidence and the start file.
@@ -1410,7 +1555,7 @@ export class RunService {
     const attempt: Attempt = {
       mode: (run.state_revision ?? 0) > 0 ? 'resume' : 'new',
       runId, conversationId, source: run.source, started: false, stopRequested: false,
-      commands: new Set(), opening: new AbortController(),
+      commands: new Set(), opening: new AbortController(), logins: new TaskBrowserLogins(this.browserLogins),
     };
     let recoveryTexts: RecoveryTexts | undefined;
     if (this.options.settings()) {
@@ -1418,7 +1563,7 @@ export class RunService {
       attempt.outcomeConfirmed = texts.outcomeConfirmed;
       attempt.endTexts = { notifyDone: texts.notifyDone, notifyFailed: texts.notifyFailed, catchupTaskName: getI18n().schedule.catchupTaskName };
       recoveryTexts = { commandInterrupted: texts.commandInterrupted, commandOutputBefore: texts.commandOutputBefore,
-        commandNoOutput: texts.commandNoOutput, toolInterrupted: texts.toolInterrupted };
+        commandNoOutput: texts.commandNoOutput, toolInterrupted: texts.toolInterrupted, browserPageClosed: texts.browserPageClosed };
     }
     if (recoveryTexts) {
       this.store.db.prepare('UPDATE runs SET end_texts = ?, recovery_texts = ? WHERE id = ?')
@@ -1427,7 +1572,7 @@ export class RunService {
     this.store.afterCommit(() => {
       this.attempts.set(runId, attempt);
       // A startup refusal ends the run. Cleanup failures must not enter the startup refusal path.
-      this.trackPreparation(conversationId, this.startAttempt(attempt, start).then(async stopped => {
+      this.trackPreparation(conversationId, this.startAttempt(attempt, start, residentBytes).then(async stopped => {
         if (typeof stopped === 'object') return this.endUnstartedAttempt(attempt, undefined, stopped.discard);
         if (stopped === 'pause') await this.setAsideEnvironment(attempt);
         if (stopped === 'abort') return this.endUnstartedAttempt(attempt);
@@ -1440,7 +1585,7 @@ export class RunService {
     return [...this.options.deviceTools(), ...builtinDeviceTools(this.store, id, this.options.deviceSessions?.())];
   }
 
-  private async startAttempt(attempt: Attempt, start: StartFile): Promise<AttemptStart> {
+  private async startAttempt(attempt: Attempt, start: StartFile, residentBytes: number): Promise<AttemptStart> {
     const { runId, conversationId } = attempt;
     const previous = this.preparing.get(conversationId);
     if (previous) await previous;
@@ -1467,7 +1612,7 @@ export class RunService {
           reservations.set(id, reserveConnectorEnvironment(this.store.dataDir));
         }
       }
-      return await this.launchAttempt(attempt, start, settings, selectedConnectors, reservations);
+      return await this.launchAttempt(attempt, start, settings, selectedConnectors, reservations, residentBytes);
     } finally {
       for (const reservation of reservations.values()) reservation.releaseUnused();
     }
@@ -1475,14 +1620,14 @@ export class RunService {
 
   private async launchAttempt(
     attempt: Attempt, start: StartFile, settings: WorkerSettings, selectedConnectors: MigratedConnector[],
-    reservations: ReadonlyMap<string, ReturnType<typeof reserveConnectorEnvironment>>,
+    reservations: ReadonlyMap<string, ReturnType<typeof reserveConnectorEnvironment>>, residentBytes: number,
   ): Promise<AttemptStart> {
     const { runId, conversationId } = attempt;
     // The run's own paused environment resumes for it: it is counted as running, and its
     // processes (a background command among them) stay.
     attempt.acquiringEnvironment = true;
-    const reclaimed = await reclaimForStart({
-      running: this.attempts.size - 1,
+    const { reclaimed } = await reclaimForStart({
+      running: this.busySlots() - 1, residentBytes,
       connectors: connectorEnvironmentCount(this.store.dataDir),
       totalMemoryBytes: this.options.totalMemoryBytes,
       paused: this.pausedEnvironments().filter((environment) => environment.conversationId !== conversationId),
@@ -1552,8 +1697,11 @@ export class RunService {
       code => this.track(this.finishAttempt(attempt, code), fatal),
       (error: unknown) => this.track(this.endUnstartedAttempt(attempt, { error }), fatal),
     );
-    await worker.request('worker.settings', { revision: settings.revision, settings: settings.settings });
-    if (this.halted || this.attempts.get(runId) !== attempt) return;
+    attempt.settingsRevision = settings.revision;
+    attempt.browserPermissions = this.options.settings()?.settings.browserPermissionConfigV2 ?? null;
+    await worker.request('worker.settings', { revision: settings.revision,
+      settings: { ...settings.settings, browserPermissionConfigV2: attempt.browserPermissions } });
+    if (this.halted || this.attempts.get(runId) !== attempt || !worker.running()) return;
     const ready = this.store.detached(() => this.store.transaction(() => {
       if (!this.readyEnvironment(conversationId) || this.shouldStop(this.run(runId))) return false;
       this.goals.workerStarted(conversationId);
@@ -1584,7 +1732,11 @@ export class RunService {
       worker.notify('worker.goal', { runId, goalState: latestGoal });
     }
     // A stop that came while the worker was starting.
-    if (attempt.stopRequested) await this.sendStop(attempt);
+    if (attempt.stopRequested && worker.running()) {
+      clearTimeout(attempt.stopTimer);
+      attempt.stopTimer = undefined;
+      await this.sendStop(attempt);
+    }
   }
 
   /**
@@ -1606,9 +1758,19 @@ export class RunService {
     });
   }
 
-  /** Asks the worker to stop at its next step boundary; a worker that exits meanwhile has stopped. */
+  private scheduleStopExit(attempt: Attempt): void {
+    const worker = attempt.worker!;
+    if (!attempt.stopTimer) {
+      attempt.stopTimer = setTimeout(() => {
+        if (!worker.running()) return;
+        this.track(worker.kill().then(() => {}));
+      }, STOP_EXIT_MS);
+    }
+  }
+
   private async abort(attempt: Attempt): Promise<void> {
     const worker = attempt.worker!;
+    this.scheduleStopExit(attempt);
     await worker.request('worker.abort', { runId: attempt.runId }).then(undefined, (error: unknown) => {
       if (worker.running()) throw error;
     });
@@ -1667,6 +1829,8 @@ export class RunService {
       return;
     }
     attempt.exiting = true;
+    attempt.browserWait?.cancel();
+    attempt.browserPipe?.close();
     clearTimeout(attempt.stopTimer);
     if (attempt.environment) await this.cleanAttempt(attempt, true, storage);
     else this.goals.workerExited(conversationId, this.store.now());
@@ -1684,16 +1848,34 @@ export class RunService {
   }
 
   private async finishAttempt(attempt: Attempt, code?: number): Promise<void> {
+    try {
+      await this.settleAttempt(attempt, code);
+    } finally {
+      attempt.released?.();
+    }
+  }
+
+  private async settleAttempt(attempt: Attempt, code?: number): Promise<void> {
+    attempt.browserWait?.cancel();
+    attempt.browserPipe?.close();
     const { runId, conversationId } = attempt;
     clearTimeout(attempt.stopTimer);
     if (this.halted || attempt.exiting || this.attempts.get(runId) !== attempt) return;
     attempt.exiting = true;
+    const settled = code === 0 ? attempt.settled : undefined;
+    const left = this.run(runId);
+    // The worker held a page for the person, or was stopped for refusing changed website
+    // permissions: the page is closed and the run continues from its saved step. The person's
+    // prompt goes before the environment is set aside.
+    const lostPage = !left.stop_at_step_boundary && !attempt.pausedForUpdate
+      && ((attempt.parked === true && (left.state === 'waiting' || left.state === 'queued'))
+        || (attempt.permissionsRefused === true && !settled && left.state === 'running'));
+    if (lostPage) this.store.detached(() => this.closeLostPage(left, 'pageClosed'));
     await this.cleanAttempt(attempt, false);
     if (this.halted) return;
-    const settled = code === 0 ? attempt.settled : undefined;
     const exiting = this.run(runId);
-    const uncertain = exiting.state === 'running' && !exiting.stop_at_step_boundary && !attempt.pausedForUpdate
-      && !settled && startedOperations(this.store, runId).length > 0;
+    const uncertain = lostPage || (exiting.state === 'running' && !exiting.stop_at_step_boundary && !attempt.pausedForUpdate
+      && !settled && startedOperations(this.store, runId).length > 0);
     if (uncertain) {
       await this.applyRestartDecision(exiting, await this.runStates.load(conversationId, runId));
       if (this.halted) return;
@@ -1718,7 +1900,7 @@ export class RunService {
     if (!run.stop_at_step_boundary && (settled?.stopReason === 'suspended' || uncertain)) {
       this.store.detached(() => this.store.transaction(() => {
         this.goals.workerEnded(conversationId);
-        if (attempt.lateDeviceOutcome && !pendingItems(this.store, runId).length) this.queueContinuation(this.run(runId));
+        if ((attempt.lateDeviceOutcome || lostPage) && !pendingItems(this.store, runId).length) this.queueContinuation(this.run(runId));
         else this.suspend(runId);
         this.pump();
         this.changed();
@@ -1803,6 +1985,7 @@ export class RunService {
       if (this.recovering) return;
       this.store.afterCommit(() => {
         const finish = () => {
+          this.stopBrowserWait(runId);
           const current = this.finishing.get(id);
           const requests: EndRequests = current ?? new Map();
           // Deletion and reclaim only commit the tombstone when older cleanup is pending.
@@ -1816,6 +1999,20 @@ export class RunService {
         else finish();
       });
     });
+  }
+
+  /**
+   * The worker that held a page for the person ends with the page's run. It gets the time a
+   * stop gives a worker, and the conversation's environment stays its own until it has exited.
+   */
+  private stopBrowserWait(runId: string): void {
+    const page = this.attempts.get(runId);
+    if (!page?.parked || page.exiting || page.stopRequested) return;
+    page.stopRequested = true;
+    page.browserWait?.cancel();
+    const released = Promise.withResolvers<void>();
+    page.released = released.resolve;
+    this.trackPreparation(page.conversationId, Promise.all([this.abort(page), released.promise]).then(() => {}));
   }
 
   /** The restart decision's texts the run's last attempt recorded when it started. */
@@ -1982,10 +2179,41 @@ export class RunService {
         || !this.readyEnvironment(conversationId))) {
       throw new WorkerRequestFailure(WORKER_ERROR_CODES.requestDenied, 'The task environment is no longer available');
     }
+    // A worker that holds a page while its run waits for the person, for a slot or for a
+    // move changes nothing of the run until the run is running again.
+    const requireActiveAttempt = () => {
+      const { state } = this.run(runId);
+      // A resident page keeps its transport while awaiting a slot or a reversible handoff.
+      if (method === 'env.cdp' && attempt.parked && attempt.browserPipe) {
+        if (state === 'queued') return;
+        if (state === 'stoppedForHandoff' && this.store.db
+          .prepare("SELECT 1 FROM settings WHERE key=? AND json_extract(value,'$.runId')=?")
+          .get(heldRunKey(conversationId), runId)) return;
+      }
+      if (state !== 'running' && !(state === 'waiting' && attempt.parked)) {
+        throw new WorkerRequestFailure(WORKER_ERROR_CODES.requestDenied, 'The run has stopped');
+      }
+    };
     switch (method) {
+      case 'browser.login.load':
+        return attempt.logins.load(params.url as string);
+      case 'browser.login.invalidate':
+        requireActiveAttempt();
+        attempt.logins.invalidate(params.site as string);
+        return { ok: true };
+      case 'browser.login.refresh':
+        requireActiveAttempt();
+        attempt.logins.refresh(params.sites as string[], params.state as Parameters<TaskBrowserLogins['refresh']>[1]);
+        return { ok: true };
+      case 'browser.frame':
+        requireActiveAttempt();
+        if (!attempt.browserWait) throw new Error('No browser wait is active');
+        await attempt.browserWait.frame(params.transferId as string, params.data as string);
+        return { ok: true };
       case 'state.load':
         return this.trackStateOperation(this.runStates.load(conversationId, runId));
       case 'state.save': {
+        requireActiveAttempt();
         const revision = await this.trackStateOperation(this.runStates.save(
           conversationId, runId, params.expectedRevision as number, params.state as Record<string, unknown>));
         const snapshot = params.state as { status: string; result?: { reason: string; retryableLLMError?: boolean }; loop?: { turn?: unknown; result?: unknown; delegate?: unknown } };
@@ -2019,38 +2247,71 @@ export class RunService {
       case 'questions.lookup':
         return lookupAnswers(this.store, conversationId, params.toolUseId as string);
       case 'env.exec':
+        requireActiveAttempt();
         return this.exec(attempt, environment.handle, params);
       case 'env.file':
+        if (params.op !== 'read' && params.op !== 'list' && params.op !== 'digest') requireActiveAttempt();
         return answerFileRequest(environment.handle, params);
+      case 'env.cdp': {
+        if (params.op !== 'read' || !attempt.browserPipe) requireActiveAttempt();
+        const pipe = attempt.browserPipe ??= new BrowserPipe(environment.handle.cdp());
+        return params.op === 'read' ? pipe.read() : pipe.write(params.data as string);
+      }
       case 'env.fetch':
+        requireActiveAttempt();
         return this.options.egress(conversationId).fetch(params as unknown as EnvFetchRequest);
       case 'env.job.start':
+        requireActiveAttempt();
         return this.jobsOf(conversationId).start(params as unknown as Parameters<EnvBackgroundJobs['start']>[0]);
       case 'env.job.read':
         return this.jobsOf(conversationId).read({ jobId: params.jobId as string, offset: params.offset as number });
       case 'env.job.stop':
+        requireActiveAttempt();
         return this.jobsOf(conversationId).stop({ jobId: params.jobId as string });
       case 'ops.begin':
+        requireActiveAttempt();
         return beginOperation(this.store, {
           runId, conversationId, toolUseId: params.toolUseId as string, toolName: params.toolName as string,
           inputDigest: params.inputDigest as string, userText: params.userText as string, confirmedText: attempt.outcomeConfirmed!,
         });
       case 'ops.complete':
+        requireActiveAttempt();
         completeOperation(this.store, { runId, opId: params.opId as string, result: params.result });
         return { ok: true };
-      case 'wait.enter':
+      case 'wait.enter': {
+        requireActiveAttempt();
+        const detail = params.detail as Record<string, unknown>;
         if (params.kind === 'outcome' && attempt.lateDeviceOutcome
           && ['completed', 'resolved'].includes(operationState(this.store, String(params.toolUseId)) ?? '')) return { ok: true };
         if (params.kind === 'localStep') {
-          const detail = params.detail as Record<string, unknown>;
           const device = this.store.db.prepare('SELECT name FROM devices WHERE id=?').get(String(detail.deviceId));
           if (device) detail.deviceName = device.name;
         }
+        const browser = params.kind === 'login' || params.kind === 'verification' || params.kind === 'payment';
+        if (browser && (!attempt.worker || attempt.stopRequested || this.run(runId).stop_at_step_boundary || attempt.browserWait || typeof detail.site !== 'string' ||
+          typeof detail.origin !== 'string' || typeof detail.targetId !== 'string')) throw new Error('Browser wait requires a live page');
         enterWait(this.store, {
-          runId, conversationId, kind: params.kind as never, toolUseId: params.toolUseId as string, detail: params.detail as Record<string, unknown>,
+          runId, conversationId, kind: params.kind as never, toolUseId: params.toolUseId as string, detail,
         });
+        if (browser) {
+          const site = loginSite('https://' + detail.site);
+          const wait = new BrowserTakeover(params.toolUseId as string, site, attempt.worker!, attempt.logins);
+          attempt.browserWait = wait;
+          attempt.parked = true;
+          this.store.transaction(() => {
+            // The time the person spends on the page is no part of a goal's working time.
+            this.goals.workerExited(conversationId, this.store.now());
+            this.goals.workerEnded(conversationId);
+            this.suspend(runId);
+          });
+          this.pump();
+          try { await wait.continuation; }
+          finally { attempt.browserWait = undefined; }
+        }
         return { ok: true };
+      }
       case 'localStep.invoke':
+        requireActiveAttempt();
         if (!attempt.deviceTools?.some(tool => tool.name === params.tool && tool.deviceId === params.deviceId)) {
           throw new WorkerRequestFailure(-32602, 'This device tool was not offered to the run');
         }
@@ -2061,6 +2322,7 @@ export class RunService {
           })
           : { deferred: true };
       case 'connector.call':
+        requireActiveAttempt();
         if (!attempt.connectors) throw new WorkerRequestFailure(WORKER_ERROR_CODES.requestDenied, 'No connector tools were offered to the run');
         return attempt.connectors.call(params.name as string, params.input as Record<string, unknown>);
       case 'goal.manage':
@@ -2071,6 +2333,8 @@ export class RunService {
         }, attempt.stopRequested);
       case 'run.settled':
         attempt.settled = params as unknown as Settled;
+        attempt.browserWait?.cancel();
+        attempt.browserPipe?.close();
         return { ok: true };
       default:
         throw new WorkerRequestFailure(-32601, `Method not found: ${method}`);
@@ -2137,9 +2401,33 @@ export class RunService {
 
   // ── Answers from the person ────────────────────────────────────────────
 
+  displayedBrowser(conversationId: string): BrowserTakeover {
+    const run = this.activeRun(conversationId);
+    const wait = run?.state === 'waiting' && this.attempts.get(run.id)?.browserWait;
+    if (!wait) throw new RpcFailure(RpcErrorCode.notFound, 'No browser page is waiting in this conversation');
+    return wait;
+  }
+
+  completeBrowser(conversationId: string, deviceId: string, transferId: string, snapshot: Awaited<ReturnType<BrowserTakeover['snapshot']>>) {
+    const wait = this.displayedBrowser(conversationId);
+    const run = this.activeRun(conversationId)!;
+    this.store.transaction(() => {
+      const changed = this.store.db.prepare(`UPDATE approvals SET state='allowed', revision=revision+1, decided_by=?, decided_at=?
+        WHERE run_id=? AND tool_use_id=? AND state='pending' AND json_extract(detail, '$.kind') IN ('login','verification','payment')`)
+        .run(deviceId, this.store.now(), run.id, wait.toolUseId);
+      if (!changed.changes) throw new RpcFailure(RpcErrorCode.alreadyHandled, 'This browser wait was already handled');
+      wait.save(deviceId, transferId, snapshot);
+    });
+    this.afterAnswer(run.id);
+  }
+
   decideApproval(input: { approvalId: string; revision: number; allow: boolean; deviceId: string | null }): void {
     const { runId } = decideApproval(this.store, input);
     if (!input.allow) publishDeviceStepDenied(this.store, this.options.events(), input.approvalId);
+    const wait = this.attempts.get(runId)?.browserWait;
+    if (wait && lookupApproval(this.store, this.run(runId).conversation_id, wait.toolUseId)?.decision === 'deny') {
+      wait.closeDisplay();
+    }
     this.afterAnswer(runId);
   }
 
@@ -2285,9 +2573,10 @@ export class RunService {
    */
   private stopRun(runId: string, relinquishing = false): void {
     const run = this.run(runId);
-    if (run.state === 'running' || (run.state === 'queued' && this.attempts.has(runId))) {
+    const attempt = this.attempts.get(runId);
+    // A queued or waiting run whose worker holds a page ends now, as one without a worker does.
+    if (run.state === 'running' || (run.state === 'queued' && attempt !== undefined && !attempt.parked)) {
       this.store.db.prepare('UPDATE runs SET stop_at_step_boundary = 1 WHERE id = ?').run(runId);
-      const attempt = this.attempts.get(runId);
       this.discardUnfinishedCreation(run.conversation_id);
       if (attempt?.exiting) return;
       if (!attempt) {
@@ -2319,11 +2608,14 @@ export class RunService {
         attempt.stopRequested = true;
         attempt.escalatingStop ||= run.error === 'restoredElsewhere';
         if (attempt.started) this.track(this.sendStop(attempt), fatal);
+        // A worker that never answers `worker.start` ends with the time a stop gives it.
+        else this.scheduleStopExit(attempt);
       });
       return;
     }
     if (run.state !== 'queued' && run.state !== 'waiting') return;
-    this.quiesceAfterCommit(run.conversation_id);
+    // The end of the run sets a page's worker and environment aside.
+    if (!attempt) this.quiesceAfterCommit(run.conversation_id);
     this.end(runId, 'aborted', { relinquishing });
   }
 
@@ -2350,14 +2642,16 @@ export class RunService {
   private async recover(): Promise<void> {
     // A stop can already be published, or a create can still lack an associated run.
     for (const id of this.environmentIds()) this.inspectOnStartup(id);
-    // A retained run can be reclaimed while it is still queued for its environment.
-    const interrupted = this.store.db.prepare(`SELECT * FROM runs
-      WHERE state = 'running' OR (state = 'queued' AND stop_at_step_boundary = 1)
-      ORDER BY started_at`).all() as unknown as RunRow[];
+    // A retained run can be reclaimed while it is still queued for its environment. A page a
+    // run waited on went with the daemon that held it.
+    const interrupted = this.store.db.prepare(`SELECT r.*, EXISTS (SELECT 1 FROM approvals a WHERE a.run_id=r.id
+      AND a.state='pending' AND json_extract(a.detail,'$.kind') IN ('login','verification','payment')) AS lost_page
+      FROM runs r WHERE r.state='running' OR (r.state IN ('queued','waiting') AND (r.stop_at_step_boundary=1 OR lost_page))
+      ORDER BY r.started_at`).all() as unknown as (RunRow & { lost_page: number })[];
     for (const run of interrupted) await this.recoverRun(run);
   }
 
-  private async recoverRun(run: RunRow): Promise<void> {
+  private async recoverRun(run: RunRow & { lost_page?: number }): Promise<void> {
     if (run.stop_at_step_boundary) {
       // The person, or a disk check with its reason, stopped the run before the restart.
       this.end(run.id, 'aborted', { relinquishing: run.error === 'restoredElsewhere' });
@@ -2369,6 +2663,7 @@ export class RunService {
       this.end(run.id, 'error', { error: SETTINGS_NOT_SYNCED });
       return;
     }
+    if (run.lost_page) this.closeLostPage(run, 'serverRestarted');
     const saved = await this.runStates.load(run.conversation_id, run.id).catch((error: unknown) => {
       if (error instanceof InvalidRunState) return error;
       throw error;
@@ -2385,11 +2680,14 @@ export class RunService {
       this.end(run.id, reason, { retryableLLMError });
       return;
     }
-    if (saved?.state.status === 'suspended' && pendingItems(this.store, run.id).length > 0) {
+    // The step that opened a lost page gets its result from the restart decision.
+    if (!run.lost_page && saved?.state.status === 'suspended' && pendingItems(this.store, run.id).length > 0) {
       this.suspend(run.id);
       return;
     }
     await this.applyRestartDecision(run, saved);
+    // A page can be lost while a move is cancelled, with the service running: a stop may have ended the run.
+    if (this.halted || this.run(run.id).state !== 'running') return;
     if (pendingItems(this.store, run.id).length > 0) {
       this.suspend(run.id);
       return;
@@ -2402,6 +2700,20 @@ export class RunService {
   }
 
   /**
+   * The page a run waited on is gone, with the worker or the daemon that held it. Its wait is
+   * cancelled and the run is running again, so the restart decision can save the step's results.
+   */
+  private closeLostPage(run: RunRow, reason: 'pageClosed' | 'serverRestarted'): void {
+    this.store.transaction(() => {
+      dequeue(this.store, run.id);
+      this.store.db.prepare("UPDATE runs SET state='running', waiting_for=NULL WHERE id=?").run(run.id);
+      this.setConversationStatus(run.conversation_id, 'running');
+      this.store.db.prepare(`UPDATE approvals SET state='cancelled', revision=revision+1, decided_at=?, detail=json_set(detail,'$.reason',?)
+        WHERE run_id=? AND state='pending' AND json_extract(detail,'$.kind') IN ('login','verification','payment')`).run(this.store.now(), reason, run.id);
+    });
+  }
+
+  /**
    * The restart decision (tech plan §13) for a run whose worker ended mid-step: each tool
    * of the current step without a result gets the result its case calls for, and each
    * external operation that started and never completed becomes uncertain, for the person.
@@ -2409,12 +2721,17 @@ export class RunService {
   private async applyRestartDecision(run: RunRow, saved: SavedRunState | null): Promise<void> {
     const started = startedOperations(this.store, run.id);
     if (saved) {
+      const closed = this.store.db.prepare(`SELECT tool_use_id FROM approvals WHERE run_id=? AND state='cancelled'
+        AND json_extract(detail,'$.reason')='serverRestarted'`).all(run.id);
+      const closedCalls = new Set(closed.map(row => row.tool_use_id));
+      const texts = this.startedRecoveryTexts(run);
       const decision = decideInterruptedTurn({
         state: saved.state,
         operation: (toolUseId) => operationState(this.store, toolUseId),
         waiting: (toolUseId) => waitsForPerson(this.store, run.id, toolUseId),
+        closedBrowserPage: toolUseId => closedCalls.has(toolUseId) ? texts.browserPageClosed : undefined,
         commandOutput: (toolUseId) => readCommandLog(commandOutputPath(this.store.dataDir, run.conversation_id, toolUseId)),
-        texts: this.startedRecoveryTexts(run),
+        texts,
       });
       if (decision.changed) await this.runStates.replace(run.conversation_id, run.id, saved.revision, decision.state);
     }
@@ -2459,6 +2776,8 @@ export class RunService {
     for (const attempt of attempts) {
       clearTimeout(attempt.stopTimer);
       attempt.opening.abort();
+      attempt.browserWait?.cancel();
+      attempt.browserPipe?.close();
     }
     const pending = await Promise.allSettled([...this.pausedOperations.values(), ...this.stateOperations]);
     const workers = await Promise.allSettled(attempts.map(async attempt => attempt.worker?.kill()));

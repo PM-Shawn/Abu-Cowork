@@ -1,5 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
+import * as workerProcess from './workerProcess';
+import { createBrowserPermissionConfig } from '@/core/permissions/browserPermissionConfig';
 import {
   chmodSync, closeSync, constants, existsSync, ftruncateSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync,
   statSync, symlinkSync, writeFileSync,
@@ -864,3 +866,132 @@ it('allocates a 256 MiB reserve and releases it before writing the low-space eve
   checkDiskSpace(store, events, 20 * gib, 100 * gib);
   expect(statSync(path).size).toBe(256 * 2 ** 20);
 }, 30_000);
+
+it.each(['worker.settings', 'worker.start', 'running', 'waiting', 'waiting with normal exit'])('defers deletion until the worker exits during %s', async phase => {
+  vi.useFakeTimers();
+  const { store, clock } = setup();
+  vi.setSystemTime(clock());
+  const driver = new LocalEnvDriver(join(store.dataDir, 'testing-environments'), { dataDir: store.dataDir });
+  const destroySpy = vi.spyOn(driver, 'destroy');
+  const events = createEventLog(store);
+  const config = createBrowserPermissionConfig();
+  const workers: Array<{ handler: workerProcess.WorkerHandler; started: Promise<void>; exit(): void; alive: boolean }> = [];
+  const firstSpawned = Promise.withResolvers<void>();
+  const killed = vi.fn();
+
+  using _spawn = vi.spyOn(workerProcess, 'spawnWorker').mockImplementation(({ handler }) => {
+    const done = Promise.withResolvers<number>();
+    const started = Promise.withResolvers<void>();
+    const entry = {
+      handler,
+      started: started.promise,
+      alive: true,
+      exit() { entry.alive = false; done.resolve(0); },
+    };
+    workers.push(entry);
+    firstSpawned.resolve();
+    return {
+      exited: done.promise,
+      kill: async () => { killed(); entry.alive = false; done.resolve(137); return 137; },
+      running: () => entry.alive,
+      stderr: () => '',
+      notify: () => {},
+      request: async method => {
+        if (method === phase) started.resolve();
+        else if (method === 'worker.start') queueMicrotask(started.resolve);
+        if (method === phase || method === 'worker.abort') {
+          await done.promise;
+          throw new Error('Worker exited');
+        }
+        return { ok: true };
+      },
+    };
+  });
+
+  const runs = await RunService.start({
+    store,
+    events: () => events,
+    envDriver: driver,
+    imageVersion: 'test',
+    cpus: 2,
+    totalMemoryBytes: 4 * gib,
+    workerPath: '',
+    resourceDir: store.dataDir,
+    settings: () => ({ revision: 1, settings: { language: 'en-US', browserPermissionConfigV2: structuredClone(config) } }),
+    connectors: () => [],
+    connectorDriver: async () => new LocalConnectorDriver(join(store.dataDir, 'connector-environments')),
+    deviceTools: () => [],
+    egress: () => { throw new Error('Unexpected task execution'); },
+  });
+
+  try {
+    const router = new MethodRouter();
+    const cleanDeleted = registerStorageMethods(router, store, runs, driver, localSpaceMeter(store.dataDir));
+
+    const conversationId = 'conv-delete-wait';
+    const workspaceDir = join(store.dataDir, 'workspaces', conversationId);
+    mkdirSync(workspaceDir, { recursive: true });
+    writeFileSync(join(workspaceDir, 'keep.txt'), 'until-exit');
+    store.db.prepare(`INSERT INTO conversations (id,title,location,status,workspace_kind,workspace_id,permission_mode,model,created_at,updated_at)
+      VALUES (?,?,'cloud','idle','empty',?,'standard','{}',0,0)`).run(conversationId, 'DeleteWait', conversationId);
+
+    const runId = runs.enqueue({ conversationId, source: 'user', message: 'go', hidden: false });
+    await firstSpawned.promise;
+    const worker = workers[0];
+    await worker.started;
+    const waiting = phase.startsWith('waiting') && worker.handler.request('wait.enter', {
+      kind: 'login',
+      toolUseId: 'signin-del',
+      detail: { site: 'shop.example', origin: 'https://shop.example', targetId: 'page-1' },
+    });
+    expect(runs.run(runId).state).toBe(waiting ? 'waiting' : 'running');
+
+    // A browser wait can publish its end independently of worker exit.
+    const stopped = Promise.withResolvers<void>();
+    const offStopped = events.listen(event => {
+      if (event.type === 'run.state' && event.conversationId === conversationId && runs.run(runId).state === 'stopped') {
+        offStopped();
+        stopped.resolve();
+      }
+    });
+    router.get('conversations.delete')!({ id: conversationId, clientRequestId: 'ee76320d-5171-4820-9ca5-8943cc048349' } as never, {
+      device: { deviceId: 'desk-1', type: 'desktop' },
+    } as Parameters<NonNullable<ReturnType<MethodRouter['get']>>>[1]);
+    if (waiting) await expect(waiting).rejects.toThrow('Browser wait interrupted');
+
+    expect(worker.alive).toBe(true);
+    if (waiting) expect(runs.activeRun(conversationId)).toBeUndefined();
+
+    // A worker that was never given its run has nothing to finish and ends at once.
+    const unstarted = phase === 'worker.settings';
+    await vi.advanceTimersByTimeAsync(9999);
+    expect(killed).toHaveBeenCalledTimes(unstarted ? 1 : 0);
+    if (!unstarted) {
+      await cleanDeleted();
+      expect(destroySpy).not.toHaveBeenCalled();
+      expect(existsSync(join(workspaceDir, 'keep.txt'))).toBe(true);
+    }
+
+    const normalExit = phase === 'waiting with normal exit';
+    const settled = Promise.withResolvers<void>();
+    const off = runs.onChange(() => {
+      if (runs.hasLiveAttempt(conversationId)) return;
+      off();
+      settled.resolve();
+    });
+    if (normalExit) worker.exit();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(killed).toHaveBeenCalledTimes(normalExit ? 0 : 1);
+    expect(worker.alive).toBe(false);
+    await Promise.all([stopped.promise, settled.promise]);
+    expect(runs.run(runId).state).toBe('stopped');
+    expect(runs.hasLiveAttempt(conversationId)).toBe(false);
+
+    await cleanDeleted();
+    expect(destroySpy).toHaveBeenCalledWith(conversationId, { imageKind: 'task', imageVersion: 'test', workspace: { kind: 'empty', id: conversationId } });
+    expect(existsSync(workspaceDir)).toBe(false);
+  } finally {
+    vi.useRealTimers();
+    await runs.halt();
+  }
+});

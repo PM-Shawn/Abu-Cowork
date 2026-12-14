@@ -22,6 +22,7 @@ export interface RecoveryTexts {
   commandOutputBefore: string;
   commandNoOutput: string;
   toolInterrupted: string;
+  browserPageClosed: string;
 }
 
 export type OperationState = 'started' | 'completed' | 'uncertain' | 'resolved';
@@ -58,6 +59,7 @@ export function decideInterruptedTurn(input: {
   operation(toolUseId: string): OperationState | undefined;
   /** Whether the tool use waits for an approval, an answer or another step of the person. */
   waiting(toolUseId: string): boolean;
+  closedBrowserPage?(toolUseId: string): string | undefined;
   commandOutput(toolUseId: string): string | undefined;
   texts: RecoveryTexts;
 }): InterruptedTurnDecision {
@@ -70,6 +72,12 @@ export function decideInterruptedTurn(input: {
   for (const call of turn.dispatchCalls ?? turn.calls) {
     const record = records[call.id];
     if (record?.result || input.waiting(call.id)) continue;
+    const closed = input.closedBrowserPage?.(call.id);
+    if (closed) {
+      records[call.id] = { ...record, result: interruptedResult(call.id, closed) };
+      changed = true;
+      continue;
+    }
     const operation = input.operation(call.id);
     if (operation !== undefined) {
       if (operation === 'started') uncertain.push(call.id);

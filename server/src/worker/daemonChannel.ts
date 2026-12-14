@@ -29,6 +29,8 @@ export function isDaemonError(error: unknown, code: number): boolean {
 }
 
 export interface DaemonChannel {
+  /** An aborted write returns undefined before it enters the pipe or the pending map. */
+  request(method: 'env.cdp', params: Params<'env.cdp'>, signal: AbortSignal): Promise<Result<'env.cdp'> | undefined>;
   request<M extends DaemonMethod>(method: M, params: Params<M>): Promise<Result<M>>;
   notify(method: 'run.lines', params: unknown): void;
   /** Routes one response line from the daemon. */
@@ -57,23 +59,27 @@ export function createDaemonChannel(options: {
     if (waiting.size) return;
     for (const resolve of idleWaiters.splice(0)) resolve();
   }
+  function request(method: 'env.cdp', params: Params<'env.cdp'>, signal: AbortSignal): Promise<Result<'env.cdp'> | undefined>;
+  function request<M extends DaemonMethod>(method: M, params: Params<M>): Promise<Result<M>>;
+  function request<M extends DaemonMethod>(method: M, params: Params<M>, signal?: AbortSignal): Promise<Result<M> | undefined> {
+    if (closed) return Promise.reject(new Error('The daemon input is closed'));
+    // Validate the form that crosses the pipe: absent optional fields are dropped by JSON.
+    const parsed = Promise.resolve().then(() => parseWorkerParams(method, JSON.parse(JSON.stringify(params))));
+    counter += 1;
+    const id = `sq-${counter}`;
+    return parsed.then(valid => new Promise<Result<M> | undefined>((resolve, reject) => {
+      if (closed) { reject(new Error('The daemon input is closed')); return; }
+      if (signal?.aborted) { resolve(undefined); return; }
+      waiting.set(id, {
+        method, params: valid,
+        resolve: value => resolve(value as Result<M>),
+        reject,
+      });
+      options.write({ jsonrpc: '2.0', id, method, params: valid });
+    }), error => { options.fatal(error); throw error; });
+  }
   return {
-    request(method, params) {
-      if (closed) return Promise.reject(new Error('The daemon input is closed'));
-      // Validate the form that crosses the pipe: absent optional fields are dropped by JSON.
-      const parsed = Promise.resolve().then(() => parseWorkerParams(method, JSON.parse(JSON.stringify(params))));
-      counter += 1;
-      const id = `sq-${counter}`;
-      return parsed.then(valid => new Promise<Result<typeof method>>((resolve, reject) => {
-        if (closed) { reject(new Error('The daemon input is closed')); return; }
-        waiting.set(id, {
-          method, params: valid,
-          resolve: value => resolve(value as never),
-          reject,
-        });
-        options.write({ jsonrpc: '2.0', id, method, params: valid });
-      }), error => { options.fatal(error); throw error; });
-    },
+    request,
     notify(method, params) {
       const result = Promise.resolve().then(() => parseWorkerNotification(method, params));
       void result.then(valid => options.write({ jsonrpc: '2.0', method, params: valid }), options.fatal);

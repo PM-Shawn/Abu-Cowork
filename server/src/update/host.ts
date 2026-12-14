@@ -5,7 +5,7 @@ import { basename, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { z } from 'zod';
 import gt from 'semver/functions/gt.js';
-import { fetchUpdate, installVerifiedRelease, releaseArtifacts, type Download } from './check';
+import { installVerifiedRelease, releaseArtifacts, type Download } from './check';
 import { activateUpdate, pruneOldVersions, syncFile } from './install';
 import { releaseConfiguration } from './releaseConfig';
 
@@ -31,18 +31,15 @@ export function installedEnvctlProtocol(tools: string): number {
 export type Activation = 'activated' | 'installCommandRequired';
 
 /**
- * abu-envctl, the supervisor and runsc change only through the install command, so a release
- * that needs a newer abu-envctl protocol is refused before anything is installed or switched.
+ * abu-envctl, the supervisor and runsc change together through the install command.
  */
 export async function installAndActivate(input: {
   from: string; to: string; install: string; images: string; tools: string; architecture: 'x64' | 'arm64';
   base: URL; publicKey: KeyObject; get: Download; confirmPending: () => Promise<void>;
 }): Promise<Activation> {
-  const manifest = await fetchUpdate(input.base, input.publicKey, input.get);
-  const installed = installedEnvctlProtocol(input.tools);
-  if (manifest.envctlProtocol > installed || (installed >= 2 && manifest.envctlProtocol < 2)) return 'installCommandRequired';
-  await installVerifiedRelease({ install: input.install, images: input.images, base: input.base, publicKey: input.publicKey,
-    version: input.to, architecture: input.architecture, get: input.get });
+  const result = await installVerifiedRelease({ install: input.install, images: input.images, base: input.base, publicKey: input.publicKey,
+    version: input.to, architecture: input.architecture, get: input.get, installedEnvctlProtocol: installedEnvctlProtocol(input.tools) });
+  if (result === 'installCommandRequired') return result;
   await input.confirmPending();
   activateUpdate(input.install, input.from, input.to);
   return 'activated';

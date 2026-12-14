@@ -159,6 +159,7 @@ describe('environment limits and launch arguments', () => {
     for (const option of ['--pids-limit=1024', '--network=none', '--cpus=2', '--memory=2147483648', '--memory-swap=2147483648', '--cap-drop=ALL', '--security-opt=no-new-privileges', '--storage-opt=size=20g']) expect(args).toContain(option);
     expect(args.join(' ')).toContain('/var/lib/abu/workspaces/files');
     expect(args.join(' ')).toContain('/opt/abu-skills,readonly');
+    for (const flag of ['--user=0:0', '--cap-add=SETUID', '--cap-add=SETGID', '--cap-add=KILL']) expect(args).toContain(flag);
   });
   it('creates environments from the images installed with the server and never pulls one', () => {
     const args = dockerCreateArgs('task-1', 'runc', 'v1', 'task', { kind: 'empty', id: 'files' }, 3 * gib, false);
@@ -258,12 +259,12 @@ describe('environment image recipes', () => {
     const workflow = readFileSync(new URL('../../../.github/workflows/cloud-environment.yml', import.meta.url), 'utf8');
     expect(workflow).toMatch(/docker buildx create [^\n]*--driver-opt image=moby\/buildkit@sha256:[0-9a-f]{64}\b/u);
   });
-  it.each(['task', 'connector'])('runs %s as the environment user and sets every proxy', name => {
+  it.each(['task', 'connector'])('starts the %s image supervisor and sets every proxy', name => {
     const recipe = readFileSync(new URL(`../../image/${name}.Dockerfile`, import.meta.url), 'utf8');
-    expect(recipe).toContain('USER abu');
+    expect(recipe).toContain('USER 0:0');
     const bases = recipe.match(/^FROM .+$/gmu) ?? [];
-    expect(bases).toHaveLength(2);
-    for (const base of bases) expect(base).toMatch(/@sha256:[0-9a-f]{64}(?: AS builder)?$/u);
+    expect(bases).toHaveLength(name === 'task' ? 3 : 2);
+    for (const base of bases) expect(base).toMatch(/@sha256:[0-9a-f]{64}(?: AS (?:builder|task))?$/u);
     expect(recipe).toContain('--require-hashes');
     expect(recipe).toContain('debian.sources');
     expect(recipe).toContain('ENTRYPOINT ["/usr/local/bin/envd"]');

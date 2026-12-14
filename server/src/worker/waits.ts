@@ -5,12 +5,14 @@ import type { DaemonChannel, DaemonParams, DaemonResult } from './daemonChannel'
 
 export type WaitDetail = DaemonParams<'wait.enter'>['detail'];
 export type ApprovalDecision = NonNullable<DaemonResult<'approvals.lookup'>>;
+/** Browser pages that need the person: sign-in, a verification step or a payment. */
+export type BrowserHandoffKind = Extract<WaitKind, 'login' | 'verification' | 'payment'>;
 
 /**
  * Records a wait with the daemon, then suspends the run. The agent loop saves
  * its progress on the signal and ends `suspended`; the worker then exits.
  */
-export async function enterWait(daemon: Pick<DaemonChannel, 'request'>, kind: WaitKind, toolUseId: string, detail: WaitDetail): Promise<never> {
+export async function enterWait(daemon: Pick<DaemonChannel, 'request'>, kind: Exclude<WaitKind, BrowserHandoffKind>, toolUseId: string, detail: WaitDetail): Promise<never> {
   await daemon.request('wait.enter', { kind, toolUseId, detail });
   throw new RuntimeSuspended(kind);
 }
@@ -27,12 +29,4 @@ export async function answerQuestion(daemon: Pick<DaemonChannel, 'request'>, too
   const answered = await daemon.request('questions.lookup', { toolUseId });
   if (answered) return answered;
   return enterWait(daemon, 'question', toolUseId, detail);
-}
-
-/** Browser pages that need the person: sign-in, a verification step or a payment. */
-export type BrowserHandoffKind = Extract<WaitKind, 'login' | 'verification' | 'payment'>;
-
-export function waitForBrowserHandoff(daemon: Pick<DaemonChannel, 'request'>, kind: BrowserHandoffKind, toolUseId: string,
-  page: { url: string; title: string }): Promise<never> {
-  return enterWait(daemon, kind, toolUseId, { url: page.url, title: page.title });
 }

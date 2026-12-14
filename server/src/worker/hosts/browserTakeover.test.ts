@@ -1,0 +1,78 @@
+import { EventEmitter } from 'node:events';
+import type { Page } from 'playwright-core';
+import { expect, it, vi } from 'vitest';
+import type { DaemonChannel } from '../daemonChannel';
+import { closingTakeoverWindows, createBrowserTakeover } from './browserTakeover';
+
+const detail = { site: 'workspace.example', origin: 'https://workspace.example', targetId: 'target' };
+const context = { read: async () => ({ url: detail.origin, focusOrigin: null, field: null }), navigating: () => false };
+function pageFixture() {
+  const browser = Object.assign(new EventEmitter(), { isConnected: () => true });
+  const events = Object.assign(new EventEmitter(), { frames: () => [], isClosed: () => false,
+    context: () => ({ browser: () => browser }) });
+  return { page: events as unknown as Page, events, browser };
+}
+
+it.each([
+  ['login', 'allow', true], ['verification', 'allow', true], ['payment', 'deny', false],
+] as const)('retains the page during a %s handoff until the %s decision', async (kind, decision, expected) => {
+  const done = Promise.withResolvers<{ ok: true }>();
+  const request = vi.fn((method: string) => method === 'wait.enter' ? done.promise : Promise.resolve({ decision }));
+  const browser = createBrowserTakeover({ request: request as DaemonChannel['request'] }, new AbortController().signal);
+  const waiting = browser.wait(pageFixture().page, kind, 'tool', detail, context);
+
+  expect(browser.waiting).toBe(true);
+  expect(request).toHaveBeenCalledExactlyOnceWith('wait.enter', { kind, toolUseId: 'tool', detail });
+  await expect(browser.open({ toolUseId: 'different-tool', transferId: 'display' })).rejects.toThrow('unavailable');
+  done.resolve({ ok: true });
+  await expect(waiting).resolves.toBe(expected);
+  expect(request).toHaveBeenLastCalledWith('approvals.lookup', { toolUseId: 'tool' });
+  expect(browser.waiting).toBe(false);
+});
+
+it('releases the page wait when the worker aborts', async () => {
+  const done = Promise.withResolvers<{ ok: true }>();
+  const request = vi.fn(() => done.promise);
+  const controller = new AbortController();
+  const browser = createBrowserTakeover({ request: request as DaemonChannel['request'] }, controller.signal);
+  const { page: originalPage, events } = pageFixture();
+  const waiting = browser.wait(originalPage, 'login', 'tool', detail, context);
+  controller.abort(new Error('Worker stopped'));
+  await expect(waiting).rejects.toThrow('Worker stopped');
+  expect(browser.waiting).toBe(false);
+  expect(events.listenerCount('request')).toBe(0);
+  done.resolve({ ok: true });
+});
+
+it.each(['close', 'disconnected'] as const)('ends the handoff after the %s event', async event => {
+  const done = Promise.withResolvers<{ ok: true }>();
+  const request = vi.fn(() => done.promise);
+  const browser = createBrowserTakeover({ request: request as DaemonChannel['request'] }, new AbortController().signal);
+  const { page: originalPage, events, browser: browserEvents } = pageFixture();
+  const waiting = browser.wait(originalPage, 'login', 'tool', detail, context);
+  if (event === 'close') events.emit(event);
+  else browserEvents.emit(event);
+  await expect(waiting).rejects.toThrow(event === 'close' ? 'The browser page closed' : 'The browser disconnected');
+  expect(browser.waiting).toBe(false);
+  done.resolve({ ok: true });
+});
+
+it.each([
+  ['the takeover\'s failure when both fail', new Error('The browser disconnected'), new Error('Target.closeTarget: Internal error'), 'The browser disconnected'],
+  ['the failure of closing the windows after a takeover that ended', undefined, new Error('Target.closeTarget: Internal error'), 'Internal error'],
+] as const)('closes the takeover\'s windows after it ends and throws %s', async (_case, takeover, closing, thrown) => {
+  const closed = vi.fn(async () => { throw closing; });
+  const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    await expect(closingTakeoverWindows(takeover ? Promise.reject(takeover) : Promise.resolve(true), closed, 'TARGET-1')).rejects.toThrow(thrown);
+    expect(closed).toHaveBeenCalledOnce();
+    // A closing failure the takeover's own failure hides leaves one line naming the page and the error.
+    expect(logged.mock.calls).toEqual(takeover ? [['[browser] Closing the windows of a takeover failed', 'TARGET-1', closing.message]] : []);
+  } finally { logged.mockRestore(); }
+});
+
+it('closes the takeover\'s windows after it ends and returns the person\'s answer', async () => {
+  const closed = vi.fn(async () => {});
+  await expect(closingTakeoverWindows(Promise.resolve(false), closed, 'TARGET-1')).resolves.toBe(false);
+  expect(closed).toHaveBeenCalledOnce();
+});

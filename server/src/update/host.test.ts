@@ -36,8 +36,8 @@ function installation(root: string, protocol: number | undefined) {
   return { install, images, tools };
 }
 
-it('requires the install command across the envctl protocol 2 boundary before changing files', async () => {
-  for (const [installed, required] of [[undefined, 2], [1, 2], [2, 1], [2, 3]] as const) {
+it.each([[undefined, 3], [1, 3], [2, 3], [2, 2], [3, 2], [3, 1], [3, 4]] as const)(
+  'leaves the installation untouched when abu-envctl %s cannot serve server protocol %s', async (installed, required) => {
     const dir = testDir();
     try {
       const paths = installation(dir.path, installed);
@@ -52,19 +52,24 @@ it('requires the install command across the envctl protocol 2 boundary before ch
       expect(readlinkSync(join(paths.install, 'current'))).toBe('versions/1.2.0');
       expect(existsSync(join(paths.install, 'previous'))).toBe(false);
     } finally { dir.remove(); }
-  }
-});
+  });
 
 it('installs and switches to a release whose envctl protocol the installed abu-envctl speaks', async () => {
-  for (const installed of [2, 3]) {
+  for (const installed of [3, 4]) {
     const dir = testDir();
     try {
       const paths = installation(dir.path, installed);
-      const release = await signedRelease(dir.path, 2);
+      const release = await signedRelease(dir.path, 3);
+      let manifests = 0;
       let confirmed = false;
       const outcome = await installAndActivate({ from: '1.2.0', to: '1.3.0', ...paths, architecture: 'x64', ...release,
+        get(url) {
+          if (url.pathname.endsWith('.json')) manifests++;
+          return release.get(url);
+        },
         confirmPending: async () => { confirmed = true; } });
       expect(outcome).toBe('activated');
+      expect(manifests).toBe(1);
       expect(confirmed).toBe(true);
       expect(readFileSync(join(paths.install, 'current/content'), 'utf8')).toBe('release data');
       expect(readlinkSync(join(paths.install, 'previous'))).toBe('versions/1.2.0');

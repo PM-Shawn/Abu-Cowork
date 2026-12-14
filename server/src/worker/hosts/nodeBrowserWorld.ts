@@ -2,13 +2,21 @@ import type { CDPSession } from 'playwright-core';
 import { RuntimeCapabilityFailure } from '@/core/tools/runtimeCapabilityFailure';
 import { normalizeBrowserOrigin } from '@/core/permissions/browserToolPolicy';
 import { BrowserCommandTimeout, CDP_COMMAND_TIMEOUT_MS, within } from './cdpLimit';
+import { withBrowserWrites } from './nodeBrowserLifecycle';
 
 interface NativeFrameTree {
   frame: { id: string; loaderId: string; securityOrigin: string; url: string };
   childFrames?: NativeFrameTree[];
 }
 
+/** Shared only by the documents starting one sign-in check. */
+export type InspectionTrees = Map<CDPSession, Promise<{ frameTree: NativeFrameTree }>>;
+
 export class NodeBrowserActionError extends Error {}
+
+class ActionRefused extends NodeBrowserActionError {
+  constructor(cause?: unknown) { super(NOT_SENT, { cause }); }
+}
 
 /**
  * What an action sent to the page came to. `navigated` tells the model that the document it acted on is gone or
@@ -32,9 +40,11 @@ export interface NodeBrowserActionOutcome {
 export const NOT_SENT = 'The page changed before the action was sent; the action did not run. Take a fresh snapshot before acting.';
 /** The browser left a command unanswered before the action reached the page. */
 export const NOT_SENT_UNANSWERED = 'The browser did not answer before the action was sent; the action did not run. Observe the page again later.';
-/** The browser left a command unanswered after the action reached the page. */
-export const SENT_UNANSWERED = 'The action was sent and the browser did not answer within the time limit; its result is unknown. '
-  + 'Observe the page again later; do not replay the action.';
+/** The command may already be in the pipe when the deadline expires. */
+export const SENT_UNANSWERED = 'The action may have been sent. The browser did not answer within the time limit and the result is unknown. '
+  + 'Observe the page again later. Do not replay the action.';
+export const NAVIGATION_CANCELLED = 'The navigation was cancelled by the page.';
+const INPUT_INTERRUPTED = 'The action was sent but its execution context left before the next input. Do not replay the action.';
 
 /** The refusal the model reads for a command the browser left unanswered; any other failure as it is. */
 function unanswered(error: unknown, text: string): unknown {
@@ -105,6 +115,11 @@ export function createNodeBrowserWorld(options: {
   const contexts = new Map<number, { uniqueId: string; frameId: string; name: string; isDefault: boolean }>();
   const worldName = `abu-browser-${options.referenceBase}`;
   let uniqueContextId: string | undefined;
+  let mainContextUniqueId: string | undefined;
+  let sharedInspectionId: number | undefined;
+  let sharedInspectionPending: Promise<number> | undefined;
+  let documentLeft = false;
+  const inspectionStops = new Set<() => void>();
   let initializing: Promise<void> | undefined;
   let operationSequence = 0;
   const pending = new Set<Promise<unknown>>();
@@ -117,15 +132,44 @@ export function createNodeBrowserWorld(options: {
       isDefault: auxiliary.isDefault === true,
     });
   };
-  const destroyed = (event: { executionContextId: number }) => { contexts.delete(event.executionContextId); };
-  const cleared = () => { contexts.clear(); };
+  const destroyed = (event: { executionContextId: number }) => {
+    contexts.delete(event.executionContextId);
+    if (sharedInspectionId === event.executionContextId) {
+      sharedInspectionId = undefined;
+      sharedInspectionPending = undefined;
+    }
+  };
+  const cleared = () => {
+    contexts.clear();
+    sharedInspectionId = undefined;
+    sharedInspectionPending = undefined;
+  };
+  const leaveDocument = () => {
+    documentLeft = true;
+    sharedInspectionId = undefined;
+    sharedInspectionPending = undefined;
+    for (const stop of inspectionStops) stop();
+  };
+  const frameNavigated = (event: { frame: { id: string; loaderId: string } }) => {
+    if (event.frame.id === options.frameId && event.frame.loaderId !== options.loaderId) leaveDocument();
+  };
+  const frameDetached = (event: { frameId: string }) => {
+    if (event.frameId === options.frameId) leaveDocument();
+  };
   options.session.on('Runtime.executionContextCreated', created);
   options.session.on('Runtime.executionContextDestroyed', destroyed);
   options.session.on('Runtime.executionContextsCleared', cleared);
+  options.session.on('Page.frameNavigated', frameNavigated);
+  options.session.on('Page.frameDetached', frameDetached);
 
   /** This world's frame as the frame tree shows it now, whichever document it holds; undefined once it left the page. */
-  async function nativeFrame() {
-    const result = await options.session.send('Page.getFrameTree');
+  async function nativeFrame(openingTrees?: InspectionTrees) {
+    let pending = openingTrees?.get(options.session);
+    if (!pending) {
+      pending = options.session.send('Page.getFrameTree');
+      openingTrees?.set(options.session, pending);
+    }
+    const result = await pending;
     const find = (tree: NativeFrameTree): NativeFrameTree['frame'] | undefined => {
       if (tree.frame.id === options.frameId) return tree.frame;
       for (const child of tree.childFrames ?? []) {
@@ -137,14 +181,18 @@ export function createNodeBrowserWorld(options: {
     return find(result.frameTree);
   }
   /** This world's document as the frame tree shows it now, or undefined once the frame holds another document. */
-  async function liveFrame() {
-    const frame = await nativeFrame();
+  async function liveFrame(openingTrees?: InspectionTrees) {
+    const frame = await nativeFrame(openingTrees);
     return frame?.loaderId === options.loaderId ? frame : undefined;
   }
-  async function currentFrame(changed: Error = new PageChangedDuringObservation('Browser document changed; observe it again')) {
+  function assertUsable() {
     options.assertActive();
     if (disposed) throw new RuntimeCapabilityFailure('Browser world is disposed');
-    const frame = await liveFrame();
+  }
+  async function currentFrame(changed: Error = new PageChangedDuringObservation('Browser document changed; observe it again'),
+    openingTrees?: InspectionTrees) {
+    assertUsable();
+    const frame = await liveFrame(openingTrees);
     if (!frame) throw changed;
     const origin = normalizeBrowserOrigin(frame.securityOrigin);
     if (!origin) throw new RuntimeCapabilityFailure('Browser frame has no authorized web origin');
@@ -153,23 +201,38 @@ export function createNodeBrowserWorld(options: {
   }
   /** This world's execution context, checked before anything is sent into it. */
   function worldContext(changed: Error = new RuntimeCapabilityFailure('Browser execution context changed; observe it again')): string {
-    if (!uniqueContextId || ![...contexts.values()].some(value => value.uniqueId === uniqueContextId)) throw changed;
+    if (documentLeft || !uniqueContextId || ![...contexts.values()].some(value => value.uniqueId === uniqueContextId)) throw changed;
     return uniqueContextId;
   }
-  /** Runs `expression` in this world; `awaitPromise` marks an action, whose caller bounds how long it runs. */
-  async function evaluate(expression: string, context = worldContext(), awaitPromise = false, userGesture = false): Promise<unknown> {
-    const response = await options.session.send('Runtime.evaluate', {
-      expression, uniqueContextId: context, returnByValue: true, awaitPromise, userGesture,
-    });
+  async function evaluate(expression: string, context = worldContext(),
+    action?: { first: boolean; userGesture: boolean; timeout?: number }): Promise<unknown> {
+    const [command] = await Promise.allSettled([options.session.send('Runtime.evaluate', {
+      expression, uniqueContextId: context, returnByValue: true, awaitPromise: !!action, userGesture: action?.userGesture ?? false,
+      ...(action?.timeout !== undefined ? { timeout: action.timeout } : {}),
+    })]);
+    // Playwright exposes a CDP refusal as a rejected send. Exceptions from executed code arrive in a successful reply.
+    if (command.status === 'rejected') {
+      if (action && command.reason instanceof Error
+        && /^(?:cdpSession\.send: )?Protocol error \(Runtime\.evaluate\): Cannot find context with specified id$/.test(command.reason.message)) {
+        if (action.first) throw new ActionRefused(command.reason);
+        throw new NodeBrowserActionError(INPUT_INTERRUPTED, { cause: command.reason });
+      }
+      throw command.reason;
+    }
+    const response = command.value;
     if (response.exceptionDetails) {
-      throw new NodeBrowserActionError(response.exceptionDetails.exception?.description ?? response.exceptionDetails.text);
+      const detail = response.exceptionDetails.exception?.description ?? response.exceptionDetails.text;
+      throw new NodeBrowserActionError(action ? `The action was sent and the script raised an exception. ${detail}` : detail);
     }
     return response.result.value;
   }
   function initialize(): Promise<void> {
     initializing ??= (async () => {
       await currentFrame();
+      if (documentLeft) throw new PageChangedDuringObservation('Browser document changed; observe it again');
       await options.session.send('Runtime.enable');
+      const mainCandidates = [...contexts.values()].filter(entry => entry.frameId === options.frameId && entry.isDefault);
+      const pinnedMain = mainCandidates.length === 1 && mainCandidates[0].uniqueId ? mainCandidates[0].uniqueId : undefined;
       const world = await options.session.send('Page.createIsolatedWorld', {
         frameId: options.frameId, worldName, grantUniveralAccess: false,
       });
@@ -179,6 +242,10 @@ export function createNodeBrowserWorld(options: {
       }
       uniqueContextId = context.uniqueId;
       await currentFrame();
+      if (documentLeft || (pinnedMain !== undefined && ![...contexts.values()].some(value => value.uniqueId === pinnedMain))) {
+        throw new PageChangedDuringObservation('Browser document changed; observe it again');
+      }
+      mainContextUniqueId = pinnedMain;
       await evaluate(`globalThis.__ABU_ELECTRON_BROWSER_RUNTIME__ = ${JSON.stringify({ referenceBase: options.referenceBase, nativeFrames: true })};\n${options.source}`);
       if (await evaluate('typeof globalThis.__ABU_ELECTRON_BROWSER_RUNTIME__?.handleAction === "function"') !== true) {
         throw new RuntimeCapabilityFailure('Browser content runtime did not initialize');
@@ -202,7 +269,7 @@ export function createNodeBrowserWorld(options: {
    * Once the frame holds another document the action's own failure is that document leaving, and the outcome names
    * where the navigating frame went; an exception the page raised is still the action's failure.
    */
-  async function issue(send: () => Promise<unknown>, limitMs: number, abandoned: Promise<void>): Promise<NodeBrowserActionOutcome> {
+  async function issue(send: () => Promise<unknown>, limitMs: number, abandoned: Promise<void>, signal: AbortSignal): Promise<NodeBrowserActionOutcome> {
     let requested: string | undefined;
     // The frame whose navigation was requested: this one, or the top frame of the session.
     let navigating: string | undefined;
@@ -254,10 +321,10 @@ export function createNodeBrowserWorld(options: {
     options.session.on('Page.frameStoppedLoading', onStopped);
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const [sent] = await Promise.allSettled([within(send(), limitMs, 'Browser action')]);
+      const [sent] = await Promise.allSettled([withBrowserWrites(() => within(send(), limitMs, 'Browser action'), signal)]);
       if (sent.status === 'rejected' && sent.reason instanceof BrowserCommandTimeout) throw sent.reason;
       // The browser refused to run the action: its document had already left.
-      if (sent.status === 'rejected' && contextMissing(sent.reason)) throw new NodeBrowserActionError(NOT_SENT);
+      if (sent.status === 'rejected' && sent.reason instanceof ActionRefused) throw sent.reason;
       // A command the page answers after the action carries the navigation requests the action made before its
       // answer. Once one is seen the browser defers that command until the navigation ends, so it is not awaited.
       const [roundtrip] = await Promise.race([Promise.allSettled([options.session.send('Page.enable')]), seen.promise.then(() => [undefined])]);
@@ -299,72 +366,128 @@ export function createNodeBrowserWorld(options: {
       options.session.off('Page.frameStoppedLoading', onStopped);
     }
   }
-  /** An action sent with `send`; `cancel` stops waiting for the navigation it started. */
-  function dispatch(send: (sent: () => void) => Promise<unknown>, limitMs: number) {
+  /** Give input checks their own deadline so a late reply cannot trigger a send. */
+  function dispatch(send: (answered: () => void, signal: AbortSignal) => Promise<unknown>, limitMs: number, check?: () => Promise<void>) {
     const abandoned = Promise.withResolvers<void>();
+    const lifetime = new AbortController();
     let answered = false;
     const result = (async () => {
       const [ready] = await Promise.allSettled([prepare()]);
       if (ready.status === 'rejected') throw unanswered(ready.reason, NOT_SENT_UNANSWERED);
-      const [issued] = await Promise.allSettled([issue(() => send(() => { answered = true; }), limitMs, abandoned.promise)]);
+      if (check && !lifetime.signal.aborted) {
+        const [checked] = await Promise.allSettled([within(check(), CDP_COMMAND_TIMEOUT_MS, 'Browser input check')]);
+        if (checked.status === 'rejected') throw unanswered(checked.reason, NOT_SENT_UNANSWERED);
+      }
+      lifetime.signal.throwIfAborted();
+      const [issued] = await Promise.allSettled([issue(
+        () => send(() => { answered = true; }, lifetime.signal), limitMs, abandoned.promise, lifetime.signal,
+      )]);
       if (issued.status === 'rejected') throw unanswered(issued.reason, SENT_UNANSWERED);
       return issued.value;
     })();
     pending.add(result);
-    void result.then(() => { pending.delete(result); }, () => { pending.delete(result); });
-    return { result, abandon(): boolean { abandoned.resolve(); return answered; } };
+    const finish = () => { lifetime.abort(); pending.delete(result); };
+    void result.then(finish, finish);
+    return { result, abandon(reason: unknown = new NodeBrowserActionError('Browser action cancelled.')): boolean {
+      lifetime.abort(reason);
+      abandoned.resolve();
+      return answered;
+    } };
   }
   /** `limitMs`: how long the action itself may run in the page. */
   /**
    * Starts `action` in the automation world. `activates`, asked as the action is sent, gives the action the user
    * activation a window it opens needs: only a click whose window the popup policy would admit gets it.
    */
-  function start(action: string, payload: Record<string, unknown>, limitMs: number, activates: () => boolean = () => false) {
+  function start(action: string, payload: Record<string, unknown>, limitMs: number,
+    activates: () => boolean = () => false, markSent?: () => void) {
     if (!Number.isSafeInteger(++operationSequence)) throw new RuntimeCapabilityFailure('Browser operation identities exhausted');
     const id = String(operationSequence);
-    let cancelled = false;
-    let cancellationReason: unknown;
     let issued = false;
-    const operation = dispatch(async answered => {
-      if (cancelled) throw cancellationReason;
-      const context = worldContext(new NodeBrowserActionError(NOT_SENT));
+    const operation = dispatch(async (answered, signal) => {
+      const context = worldContext(new ActionRefused());
+      const deadline = Date.now() + limitMs + ACTION_MARGIN_MS;
+      const runtime = 'globalThis.__ABU_ELECTRON_BROWSER_RUNTIME__';
+      const args = JSON.stringify({ ...payload, __abuOperationId: id, __abuFrameId: options.frameHandle });
+      const expression = `if (${runtime}?.referenceBase !== ${options.referenceBase}) throw new Error("Browser runtime changed");\n`
+        + `${runtime}.handleAction(${JSON.stringify(action)}, ${args}, ${deadline})`;
+      const gesture = () => action === 'click' && activates();
       issued = true;
-      return evaluate(`if (globalThis.__ABU_ELECTRON_BROWSER_RUNTIME__?.referenceBase !== ${options.referenceBase}) throw new Error(${JSON.stringify(NOT_SENT)});\n`
-        + `globalThis.__ABU_ELECTRON_BROWSER_RUNTIME__.handleAction(${JSON.stringify(action)}, ${JSON.stringify({ ...payload, __abuOperationId: id, __abuFrameId: options.frameHandle })})`,
-      context, true, action === 'click' && activates()).finally(answered);
+      markSent?.();
+      try {
+        let value = await evaluate(expression, context, { first: true, userGesture: gesture() });
+        // A reply may arrive after the host returned. Only a live operation can authorize another input.
+        while (value && typeof value === 'object' && '__abuNextInput' in value && value.__abuNextInput === id) {
+          signal.throwIfAborted();
+          assertUsable();
+          if (Date.now() >= deadline) throw new BrowserCommandTimeout('Browser input expired');
+          if (documentLeft) return;
+          worldContext(new NodeBrowserActionError(INPUT_INTERRUPTED));
+          value = await evaluate(`${runtime}.continueAction(${JSON.stringify(id)})`, context, { first: false, userGesture: gesture() });
+        }
+        return value;
+      } finally { answered(); }
     }, limitMs + ACTION_MARGIN_MS);
     return Object.freeze({ id, result: operation.result, async cancel(reason: unknown = new Error('Browser action cancelled before dispatch')): Promise<void> {
-      cancelled = true;
-      cancellationReason = reason;
       // An action the page already answered has nothing left to cancel; only its navigation wait ends.
-      if (operation.abandon() || !issued) return;
+      if (operation.abandon(reason) || !issued) return;
       const [sent] = await Promise.allSettled([evaluate(`if (globalThis.__ABU_ELECTRON_BROWSER_RUNTIME__?.referenceBase === ${options.referenceBase}) globalThis.__ABU_ELECTRON_BROWSER_RUNTIME__.cancelAction(${JSON.stringify(id)})`)]);
       // A document that left the page took the action with it; there is nothing left to cancel.
       if (sent.status === 'rejected' && await liveFrame()) throw sent.reason;
     } });
   }
-  /** Sends input with `send`; `cancel` stops waiting for the navigation it started. */
-  function input(send: () => Promise<unknown>) {
-    const operation = dispatch(answered => send().finally(answered), CDP_COMMAND_TIMEOUT_MS);
+  /** Finish all asynchronous checks before invoking the input command. */
+  function input(send: () => Promise<unknown>, check?: () => Promise<void>) {
+    const operation = dispatch(answered => send().finally(answered), CDP_COMMAND_TIMEOUT_MS, check);
     return Object.freeze({ result: operation.result, cancel(): void { operation.abandon(); } });
   }
-  function evaluateMain(expression: string) {
+  function mainWorldContext(): string {
+    if (!mainContextUniqueId) throw new RuntimeCapabilityFailure('Browser main world identity is unavailable');
+    if (documentLeft || ![...contexts.values()].some(value => value.uniqueId === mainContextUniqueId)) {
+      throw new ActionRefused();
+    }
+    return mainContextUniqueId;
+  }
+  function evaluateMain(expression: string, markSent?: () => void) {
     const operation = dispatch(async answered => {
-      const main = [...contexts.values()].filter(context => context.frameId === options.frameId && context.isDefault);
-      if (main.length !== 1 || !main[0].uniqueId) throw new RuntimeCapabilityFailure('Browser main world identity is unavailable');
-      const response = await options.session.send('Runtime.evaluate', { expression, uniqueContextId: main[0].uniqueId,
-        returnByValue: true, awaitPromise: true, userGesture: true, timeout: PAGE_CODE_TIMEOUT_MS }).finally(answered);
-      if (response.exceptionDetails) throw new NodeBrowserActionError(response.exceptionDetails.exception?.description ?? response.exceptionDetails.text);
-      return response.result.value;
+      const uniqueId = mainWorldContext();
+      markSent?.();
+      return evaluate(expression, uniqueId, { first: true, userGesture: true, timeout: PAGE_CODE_TIMEOUT_MS }).finally(answered);
     }, PAGE_CODE_TIMEOUT_MS + ACTION_MARGIN_MS);
     return Object.freeze({ result: operation.result, async cancel(): Promise<void> {
       // Page code that already answered has nothing left to end; only its navigation wait ends.
       if (!operation.abandon()) await options.session.send('Runtime.terminateExecution');
     } });
   }
-  async function inspectionWorld(): Promise<number> {
+  async function createInspectionWorld(): Promise<number> {
     return (await options.session.send('Page.createIsolatedWorld', { frameId: options.frameId, worldName: 'abu-browser-inspection' }))
       .executionContextId;
+  }
+  function sharedInspectionWorld(): Promise<number> {
+    if (sharedInspectionId !== undefined) return Promise.resolve(sharedInspectionId);
+    sharedInspectionPending ??= createInspectionWorld().then(id => {
+      if (!disposed && !documentLeft) sharedInspectionId = id;
+      return id;
+    }, error => {
+      sharedInspectionPending = undefined;
+      throw error;
+    });
+    return sharedInspectionPending;
+  }
+  // Once the document leaves, the page can finish checking its siblings. The outstanding
+  // command still owns its reply and releases any objects it received.
+  async function inspectTree<T>(pick: (document: DescribedNode) => number[], read: (element: Node) => T,
+    openingTrees?: InspectionTrees) {
+    checkDocument();
+    const left = Promise.withResolvers<never>();
+    const stop = () => left.reject(new PageChangedDuringObservation('Browser document changed during inspection'));
+    inspectionStops.add(stop);
+    try {
+      return await Promise.race([readTree(pick, read, openingTrees), left.promise]);
+    } finally { inspectionStops.delete(stop); }
+  }
+  function checkDocument() {
+    if (documentLeft) throw new PageChangedDuringObservation('Browser document changed during inspection');
   }
   /**
    * Reads this world's document through the browser's own view of it, open and closed shadow roots included:
@@ -373,7 +496,8 @@ export function createNodeBrowserWorld(options: {
    * page before that world is made, or the document leaving before it is read, is a change of the page the caller
    * observes again.
    */
-  async function inspectTree<T>(pick: (document: DescribedNode) => number[], read: (element: Node) => T): Promise<{ document: DescribedNode; read: T[] }> {
+  async function readTree<T>(pick: (document: DescribedNode) => number[], read: (element: Node) => T,
+    openingTrees?: InspectionTrees): Promise<{ document: DescribedNode; read: T[] }> {
     function checkSession() {
       if (options.remoteSessionClosed?.(options.session)) {
         options.assertActive();
@@ -381,9 +505,13 @@ export function createNodeBrowserWorld(options: {
       }
     }
     checkSession();
-    const before = await currentFrame().finally(checkSession);
-    const [created] = await Promise.allSettled([inspectionWorld()]);
+    assertUsable();
+    // Creating a world runs no page code. Read nothing in it until the opening loader check passes.
+    const [opening, created] = await Promise.allSettled([currentFrame(undefined, openingTrees), createInspectionWorld()]);
     checkSession();
+    checkDocument();
+    if (opening.status === 'rejected') throw opening.reason;
+    const before = opening.value;
     if (created.status === 'rejected' && frameMissing(created.reason)) {
       throw new PageChangedDuringObservation('Browser frame left the page during inspection');
     }
@@ -396,6 +524,7 @@ export function createNodeBrowserWorld(options: {
       const objectId = 'object' in answer ? answer.object.objectId : answer.result.objectId;
       if (!objectId) throw new RuntimeCapabilityFailure('Browser node has no object in its document');
       held.push(objectId);
+      checkDocument();
       return objectId;
     };
     const walk = async () => {
@@ -403,12 +532,14 @@ export function createNodeBrowserWorld(options: {
         executionContextId: context, functionDeclaration: '() => document', returnByValue: false,
       }));
       const { node } = await options.session.send('DOM.describeNode', { objectId: documentObject, depth: -1, pierce: true });
+      checkDocument();
       const values: T[] = [];
       for (const backendNodeId of pick(node)) {
         const element = await object(() => options.session.send('DOM.resolveNode', { backendNodeId, executionContextId: context }));
         const result = await options.session.send('Runtime.callFunctionOn', {
           objectId: element, functionDeclaration: read.toString(), arguments: [{ objectId: element }], returnByValue: true,
         });
+        checkDocument();
         if (result.exceptionDetails) throw new PageChangedDuringObservation('Browser document changed during inspection');
         values.push(result.result.value as T);
       }
@@ -427,6 +558,7 @@ export function createNodeBrowserWorld(options: {
       verify(), ...held.map(objectId => options.session.send('Runtime.releaseObject', { objectId })),
     ] as const);
     checkSession();
+    checkDocument();
     if (walked.status === 'rejected') {
       // A command refused because the document left, with its world and objects, is that change of the page.
       if (!(walked.reason instanceof PageChangedDuringObservation) && (contextMissing(walked.reason) || !await liveFrame().finally(checkSession))) {
@@ -456,9 +588,18 @@ export function createNodeBrowserWorld(options: {
    * native frame (`frame`, absent while the element holds no frame) then holds the focus, or nowhere (null) when the
    * document has no focus.
    */
-  async function focusTarget(): Promise<{ node: number } | { frame: string | undefined } | null> {
+  async function focusTarget(isTextField?: (element: Node) => boolean): Promise<{ node: number; text?: boolean } | { frame: string | undefined } | null> {
+    checkDocument();
     const before = await currentFrame();
-    const context = await inspectionWorld();
+    checkDocument();
+    const [created] = await Promise.allSettled([sharedInspectionWorld()]);
+    if (created.status === 'rejected') {
+      if (frameMissing(created.reason) || !await liveFrame()) {
+        throw new PageChangedDuringObservation('Browser frame left the page during inspection');
+      }
+      throw created.reason;
+    }
+    const context = created.value;
     const held: string[] = [];
     const call = async (target: { executionContextId: number } | { objectId: string }, functionDeclaration: string) => {
       const result = await options.session.send('Runtime.callFunctionOn', { ...target, functionDeclaration, returnByValue: false });
@@ -466,7 +607,7 @@ export function createNodeBrowserWorld(options: {
       if (result.result.objectId) held.push(result.result.objectId);
       return result.result.objectId;
     };
-    const find = async (): Promise<{ node: number } | { frame: string | undefined } | null> => {
+    const find = async () => {
       let objectId = await call({ executionContextId: context }, '() => document.hasFocus() ? document.activeElement : null');
       for (let depth = 0; objectId; depth++) {
         if (depth > 32) throw new RuntimeCapabilityFailure('Focused element exceeds the shadow root limit');
@@ -484,63 +625,146 @@ export function createNodeBrowserWorld(options: {
           return call({ objectId: object.objectId }, 'function () { return this.activeElement; }');
         })();
         if (!inner) {
-          if ((await currentFrame()).url !== before.url) throw new PageChangedDuringObservation('Browser document changed during inspection');
-          return { node: node.backendNodeId };
+          if (!isTextField) return { node: node.backendNodeId };
+          // The screen needs the type of this exact element. Its object is still held until verification.
+          const type = await options.session.send('Runtime.callFunctionOn', {
+            objectId, functionDeclaration: `function () { return this.isConnected ? (${isTextField.toString()})(this) : null; }`,
+            returnByValue: true,
+          });
+          if (type.exceptionDetails) throw new RuntimeCapabilityFailure('Browser focused element check failed');
+          if (type.result.value === null) return null;
+          if (typeof type.result.value !== 'boolean') throw new RuntimeCapabilityFailure('Invalid browser focused element type');
+          return { node: node.backendNodeId, text: type.result.value };
         }
         objectId = inner;
       }
-      if ((await currentFrame()).url !== before.url) throw new PageChangedDuringObservation('Browser document changed during inspection');
       return null;
     };
     const [found] = await Promise.allSettled([find()]);
-    const released = await Promise.allSettled(held.map(objectId => options.session.send('Runtime.releaseObject', { objectId })));
-    if (found.status === 'rejected') throw found.reason;
+    const verify = async () => {
+      if (found.status === 'rejected') throw found.reason;
+      if (!found.value || !('frame' in found.value)) {
+        if ((await currentFrame()).url !== before.url) throw new PageChangedDuringObservation('Browser document changed during inspection');
+      }
+      return found.value;
+    };
+    const [verified, ...released] = await Promise.allSettled([
+      verify(), ...held.map(objectId => options.session.send('Runtime.releaseObject', { objectId })),
+    ] as const);
+    checkDocument();
+    if (verified.status === 'rejected') {
+      if (contextMissing(verified.reason) && sharedInspectionId === context) {
+        sharedInspectionId = undefined;
+        sharedInspectionPending = undefined;
+      }
+      if (!(verified.reason instanceof PageChangedDuringObservation) && (contextMissing(verified.reason) || !await liveFrame())) {
+        throw new PageChangedDuringObservation('Browser document changed during inspection');
+      }
+      throw verified.reason;
+    }
     const refused = released.find(result => result.status === 'rejected');
-    // Objects of a document that left the page left with it.
-    if (refused && await liveFrame()) throw refused.reason;
-    return found.value;
+    // Objects of a document that left the page left with it, and what was read there is of that change.
+    if (refused) {
+      if (await liveFrame()) throw refused.reason;
+      throw new PageChangedDuringObservation('Browser document changed during inspection');
+    }
+    checkDocument();
+    return verified.value;
   }
   /**
    * Calls `call` with the node itself in this document's inspection world. Null when the document or the node is no
    * longer on the page.
    */
   async function callOnNode<A, R>(backendNodeId: number, call: (node: Node, argument: A) => R, argument: A): Promise<{ value: R } | null> {
-    const present = async () => {
+    const noNode = (error: unknown) => error instanceof Error && (
+      error.message.includes('No node with given id found') || error.message.includes('Could not find node with given id')
+    );
+    const live = async () => {
       options.assertActive();
-      if (disposed || !await liveFrame()) return false;
-      await options.session.send('DOM.getDocument', { depth: 0 });
-      const [nodeId] = (await options.session.send('DOM.pushNodesByBackendIdsToFrontend', { backendNodeIds: [backendNodeId] })).nodeIds;
-      return nodeId !== 0;
+      return !disposed && !documentLeft && Boolean(await liveFrame());
     };
-    if (!await present()) return null;
-    const [called] = await Promise.allSettled([(async () => {
-      const { object } = await options.session.send('DOM.resolveNode', { backendNodeId, executionContextId: await inspectionWorld() });
-      if (!object.objectId) throw new RuntimeCapabilityFailure('Browser node has no object in its document');
-      const result = await options.session.send('Runtime.callFunctionOn', {
-        objectId: object.objectId, functionDeclaration: call.toString(), arguments: [{ objectId: object.objectId }, { value: argument }],
+    options.assertActive();
+    if (disposed || documentLeft) return null;
+    let executionContextId = sharedInspectionId;
+    let resolvedNode: PromiseSettledResult<{ object: { objectId?: string } }> | undefined;
+    if (executionContextId !== undefined) {
+      const [frame, resolved] = await Promise.allSettled([
+        liveFrame(),
+        options.session.send('DOM.resolveNode', { backendNodeId, executionContextId }),
+      ]);
+      options.assertActive();
+      if (frame.status === 'rejected') throw frame.reason;
+      if (!frame.value) {
+        if (resolved.status === 'fulfilled' && resolved.value.object.objectId) {
+          await Promise.allSettled([options.session.send('Runtime.releaseObject', { objectId: resolved.value.object.objectId })]);
+        }
+        return null;
+      }
+      resolvedNode = resolved;
+    } else {
+      const [created, frame] = await Promise.allSettled([sharedInspectionWorld(), liveFrame()]);
+      options.assertActive();
+      if (frame.status === 'rejected') throw frame.reason;
+      if (!frame.value) return null;
+      if (created.status === 'rejected') {
+        if (frameMissing(created.reason) || !await live()) return null;
+        throw created.reason;
+      }
+      executionContextId = created.value;
+      [resolvedNode] = await Promise.allSettled([
+        options.session.send('DOM.resolveNode', { backendNodeId, executionContextId }),
+      ]);
+    }
+    if (resolvedNode.status === 'rejected') {
+      if (contextMissing(resolvedNode.reason) && sharedInspectionId === executionContextId) {
+        sharedInspectionId = undefined;
+        sharedInspectionPending = undefined;
+      }
+      if (noNode(resolvedNode.reason) || !await live()) return null;
+      throw resolvedNode.reason;
+    }
+    const objectId = resolvedNode.value.object.objectId;
+    if (!objectId) throw new RuntimeCapabilityFailure('Browser node has no object in its document');
+    const [called] = await Promise.allSettled([
+      withBrowserWrites(() => options.session.send('Runtime.callFunctionOn', {
+        objectId,
+        functionDeclaration: `function(argument) { if (!this.isConnected) return { present: false }; return { present: true, value: (${call.toString()})(this, argument) }; }`,
+        arguments: [{ value: argument }],
         returnByValue: true,
-      });
-      // The call can make the document leave, as a field that submits its form does; its objects leave with it.
-      const [released] = await Promise.allSettled([options.session.send('Runtime.releaseObject', { objectId: object.objectId })]);
-      if (released.status === 'rejected' && await present()) throw released.reason;
-      return result;
-    })()]);
+      })),
+    ]);
+    const [released] = await Promise.allSettled([options.session.send('Runtime.releaseObject', { objectId })]);
+    if (disposed || documentLeft) return null;
     if (called.status === 'rejected') {
-      // The document or the node can leave the page between the check and the call; only then is the call refused.
-      if (await present()) throw called.reason;
-      return null;
+      if (contextMissing(called.reason) && sharedInspectionId === executionContextId) {
+        sharedInspectionId = undefined;
+        sharedInspectionPending = undefined;
+      }
+      if (noNode(called.reason) || !await live()) return null;
+      throw called.reason;
     }
     const result = called.value;
     if (result.exceptionDetails) {
       throw new RuntimeCapabilityFailure('Browser node call failed: ' + (result.exceptionDetails.exception?.description ?? result.exceptionDetails.text));
     }
-    return { value: result.result.value as R };
+    const outcome = result.result.value as { present: false } | { present: true; value: R } | undefined;
+    if (released.status === 'rejected' && outcome?.present) {
+      if (await live()) throw released.reason;
+      return null;
+    }
+    if (disposed || documentLeft || !outcome?.present) return null;
+    return { value: outcome.value };
   }
-  /** Inserts `text` as typed input into the element focused in this document's widget. */
-  async function insertText(text: string): Promise<void> {
+  /** Inserts `text` as typed input into the element focused in this document's widget while the document stays there. */
+  async function insertText(text: string): Promise<boolean> {
     options.assertActive();
     if (disposed) throw new RuntimeCapabilityFailure('Browser world is disposed');
-    await options.session.send('Input.insertText', { text });
+    if (documentLeft || !await liveFrame()) return false;
+    options.assertActive();
+    if (disposed) throw new RuntimeCapabilityFailure('Browser world is disposed');
+    if (documentLeft) return false;
+    await withBrowserWrites(() => options.session.send('Input.insertText', { text }));
+    return true;
   }
   return Object.freeze({ initialize, currentFrame, unsent, input, start, evaluateMain, inspectTree, focusedNode, focusTarget, callOnNode, insertText, dispose(): void {
     if (pending.size) throw new RuntimeCapabilityFailure('Browser operations must finish before releasing their world');
@@ -548,6 +772,10 @@ export function createNodeBrowserWorld(options: {
     options.session.off('Runtime.executionContextCreated', created);
     options.session.off('Runtime.executionContextDestroyed', destroyed);
     options.session.off('Runtime.executionContextsCleared', cleared);
+    options.session.off('Page.frameNavigated', frameNavigated);
+    options.session.off('Page.frameDetached', frameDetached);
+    sharedInspectionId = undefined;
+    sharedInspectionPending = undefined;
     contexts.clear();
   } });
 }

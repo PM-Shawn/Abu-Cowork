@@ -47,12 +47,11 @@ export class UpdateFailure extends Error {
 }
 
 /**
- * The update helper refused the release before it changed any installed file: the release needs
- * an abu-envctl newer than the one the install command put in place.
+ * The update helper refused an incompatible release before it changed any installed file.
  */
 export class ActivationRefused extends UpdateFailure {
   constructor() {
-    super('installCommandRequired', 'The release needs a newer abu-envctl than the installed one');
+    super('installCommandRequired', 'The installed abu-envctl cannot serve this release');
     this.name = 'ActivationRefused';
   }
 }
@@ -241,10 +240,13 @@ async function releaseDigest(directory: string): Promise<string> {
 /** The root helper supplies the trusted directories and pinned public key. */
 export async function installVerifiedRelease(input: {
   install: string; images: string; base: URL; publicKey: KeyObject; version: string;
-  architecture: 'x64' | 'arm64'; get?: Download;
-}) {
+  architecture: 'x64' | 'arm64'; get?: Download; installedEnvctlProtocol: number;
+}): Promise<'installed' | 'installCommandRequired'> {
   const manifest = await fetchUpdate(input.base, input.publicKey, input.get);
   if (manifest.version !== input.version) throw new Error('The signed update has changed');
+  // Protocol 2 requires isolatedAccounts on exec. Protocol 1 rejects the same field.
+  if (manifest.envctlProtocol > input.installedEnvctlProtocol ||
+      (manifest.envctlProtocol === 1 && input.installedEnvctlProtocol >= 2)) return 'installCommandRequired';
   const versions = join(input.install, 'versions');
   const stage = await mkdtemp(join(versions, '.release-'));
   try {
@@ -275,6 +277,7 @@ export async function installVerifiedRelease(input: {
       }
     } finally { await rm(imageStage, { recursive: true, force: true }); }
   } finally { await rm(stage, { recursive: true, force: true }); }
+  return 'installed';
 }
 
 export class UpdateService {

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { isVerificationUrl } from '../../../../abu-browser-shared/verificationSites.mjs';
-import { browserWaitChecks, browserWaitReason, inspectBrowserWait, signalElements } from './browserWait';
+import { browserWaitChecks, browserWaitReason, inspectBrowserWait, screenContext, signalElements } from './browserWait';
 import type { NodeBrowserPage } from './nodeBrowserPage';
 import { PageChangedDuringObservation, type DescribedNode } from './nodeBrowserWorld';
 
@@ -147,5 +147,45 @@ describe('reading the documents of a page for a sign-in', () => {
     expect(targets.get('f0')!.world.inspectTree).toHaveBeenCalledTimes(2);
     for (const read of reads.values()) read.resolve(none());
     await expect(found).resolves.toBeNull();
+  });
+
+  it('reads focus across all web frames concurrently in screenContext', async () => {
+    const activeFocusReads: string[] = [];
+    const pendingFocus = new Map<string, PromiseWithResolvers<{ node: number; text: boolean } | null>>();
+    const worlds = new Map(rows.map(row => [row.frameId, {
+      focusTarget: vi.fn(() => {
+        activeFocusReads.push(row.frameId);
+        const deferred = Promise.withResolvers<{ node: number; text: boolean } | null>();
+        pendingFocus.set(row.frameId, deferred);
+        return deferred.promise;
+      }),
+      callOnNode: vi.fn(async () => ({ value: true })),
+      insertText: vi.fn(async () => true),
+    }]));
+    const page = {
+      page: { url: () => 'https://shop.test/' },
+      dialogOpen: () => false,
+      opening: () => undefined,
+      currentTopLoaderId: () => 'loader-f0',
+      hasTopDocument: (loaderId: string) => loaderId === 'loader-f0',
+      hasFrameDocument: (nativeId: string, loaderId: string) => loaderId === 'loader-' + nativeId,
+      frames: vi.fn(async () => rows),
+      resolve: (frameId: string) => ({ frameId, nativeId: frameId, loaderId: 'loader-' + frameId, world: worlds.get(frameId)! }),
+    } as unknown as NodeBrowserPage;
+
+    const reading = screenContext(page);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(activeFocusReads).toEqual(['f0', 'f1', 'f2']);
+
+    pendingFocus.get('f0')!.resolve(null);
+    pendingFocus.get('f1')!.resolve(null);
+    pendingFocus.get('f2')!.resolve({ node: 55, text: true });
+
+    const context = await reading;
+    expect(context.focusOrigin).toBe('https://login.test');
+    expect(context.field?.text).toBe(true);
+    expect(worlds.get('f2')!.callOnNode).not.toHaveBeenCalled();
+    await expect(context.field!.write({ type: 'text', text: 'a' })).resolves.toBe(true);
+    expect(worlds.get('f2')!.callOnNode).toHaveBeenCalledWith(55, expect.any(Function), { type: 'text', text: 'a' });
   });
 });

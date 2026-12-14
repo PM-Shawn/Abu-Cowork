@@ -40,7 +40,7 @@ it('keeps the selected history site when back redirects to an identity provider'
   currentIndex = 1;
 
   const destination = await history.destination(entries[1].url, -1);
-  expect(destination).toEqual({ url: entries[0].url, site: 'work.example' });
+  expect(destination).toEqual({ entryId: entries[0].id, url: entries[0].url, site: 'work.example' });
   currentIndex = 0;
   entries[0].url = 'https://identity.example/sign-in';
   await expect(history.site(entries[0].url)).resolves.toBeUndefined();
@@ -72,4 +72,36 @@ it('applies a login once, invalidates it when rejected and refreshes a completed
   await logins.refresh();
   expect(request).toHaveBeenCalledWith('browser.login.refresh', { sites: [site], state: current });
   expect(storageState).toHaveBeenCalledWith({ indexedDB: true });
+});
+
+it('skips refreshing browser logins when the run stops before or during storage capture', async () => {
+  let stopped = false;
+  let stopDuringCapture = false;
+  const saved = { cookies: [], origins: [{ origin: 'https://work.example', localStorage: [{ name: 'sid', value: 'v1' }] }] };
+  const storageState = vi.fn(async () => {
+    if (stopDuringCapture) stopped = true;
+    return saved;
+  });
+  const setStorageState = vi.fn(async () => {});
+  const request = vi.fn(async (method: string) => method === 'browser.login.load'
+    ? { site: 'work.example', state: saved } : { ok: true });
+  const logins = createBrowserLoginState(
+    { storageState, setStorageState },
+    { request: request as DaemonChannel['request'] },
+    () => stopped,
+  );
+
+  await logins.restore('https://work.example/');
+  storageState.mockClear();
+  request.mockClear();
+
+  stopDuringCapture = true;
+  await logins.refresh();
+  expect(storageState).toHaveBeenCalledOnce();
+  expect(request).not.toHaveBeenCalled();
+
+  storageState.mockClear();
+  await logins.refresh();
+  expect(storageState).not.toHaveBeenCalled();
+  expect(request).not.toHaveBeenCalled();
 });

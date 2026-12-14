@@ -342,7 +342,23 @@ fn assign_project(_: File, _: u32) -> io::Result<()> {
 }
 
 #[derive(Deserialize, Serialize, PartialEq, Eq)]
+#[serde(try_from = "StoredBinding")]
 struct Binding { workspace: Workspace, image: Id, image_kind: ImageKind, isolated_accounts: bool }
+
+#[derive(Deserialize)]
+struct StoredBinding { workspace: Workspace, image: Id, image_kind: ImageKind, isolated_accounts: Option<bool> }
+
+impl TryFrom<StoredBinding> for Binding {
+    type Error = &'static str;
+
+    fn try_from(stored: StoredBinding) -> Result<Self, Self::Error> {
+        if stored.isolated_accounts != Some(true) {
+            return Err("Incompatible binding.json: isolated_accounts must be true. Delete and recreate the environment with isolated task and browser accounts.");
+        }
+        Ok(Self { workspace: stored.workspace, image: stored.image, image_kind: stored.image_kind, isolated_accounts: true })
+    }
+}
+
 struct Live { relay: Arc<Relay> }
 
 /// The environments. A request for an environment holds that environment's lock (`EnvLocks`) for
@@ -771,6 +787,18 @@ fn populated(cgroup: &Path) -> io::Result<bool> {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn legacy_binding_requires_recreation_with_isolated_accounts() {
+        let old = r#"{"workspace":{"kind":"empty","id":"a"},"image":"v1","image_kind":"task"}"#;
+        let current = r#"{"workspace":{"kind":"empty","id":"a"},"image":"v1","image_kind":"task","isolated_accounts":true}"#;
+        let binding = serde_json::from_str::<Binding>(current).unwrap();
+        assert_eq!(serde_json::to_value(binding).unwrap(), serde_json::from_str::<serde_json::Value>(current).unwrap());
+        for invalid in [old, &current.replace("true", "false")] {
+            let error = serde_json::from_str::<Binding>(invalid).err().unwrap().to_string();
+            assert!(error.contains("isolated_accounts") && error.contains("recreate"), "{error}");
+        }
+    }
 
     #[test]
     fn memory_read_requires_a_live_environment() {

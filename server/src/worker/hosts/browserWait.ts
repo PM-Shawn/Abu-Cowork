@@ -1,7 +1,7 @@
-import type { FieldInput, ScreenContext } from '../../daemon/screencast';
+import { bindScreenDocument, type FieldInput, type ScreenContext } from '../../daemon/screencast';
 import type { NodeBrowserPage } from './nodeBrowserPage';
 import { isVerificationUrl } from '../../../../abu-browser-shared/verificationSites.mjs';
-import { PageChangedDuringObservation, type createNodeBrowserWorld, type DescribedNode } from './nodeBrowserWorld';
+import { PageChangedDuringObservation, type createNodeBrowserWorld, type DescribedNode, type InspectionTrees } from './nodeBrowserWorld';
 
 /** How many times the page is read again while its top document keeps leaving. */
 const INSPECTION_ATTEMPTS = 20;
@@ -60,8 +60,9 @@ function fieldSignals(element: Node): Omit<PageSignals, 'resources'> {
 }
 
 /** The sign-in and verification signals of the document of `world`, read through closed shadow roots as well. */
-async function documentSignals(world: Pick<ReturnType<typeof createNodeBrowserWorld>, 'inspectTree'>): Promise<PageSignals> {
-  const { document, read } = await world.inspectTree(tree => signalElements(tree).fields, fieldSignals);
+async function documentSignals(world: Pick<ReturnType<typeof createNodeBrowserWorld>, 'inspectTree'>,
+  openingTrees: InspectionTrees): Promise<PageSignals> {
+  const { document, read } = await world.inspectTree(tree => signalElements(tree).fields, fieldSignals, openingTrees);
   return { password: read.some(field => field.password), oneTimeCode: read.some(field => field.oneTimeCode),
     resources: signalElements(document).resources };
 }
@@ -86,7 +87,8 @@ export async function inspectBrowserWait(page: NodeBrowserPage, observed?: reado
     }
     const frames = listed.filter(frame => frame.origin);
     const targets = frames.map(frame => page.resolve(frame.frameId));
-    const results = await Promise.allSettled(targets.map(target => documentSignals(target.world)));
+    const openingTrees: InspectionTrees = new Map();
+    const results = await Promise.allSettled(targets.map(target => documentSignals(target.world, openingTrees)));
     for (const [index, inspected] of results.entries()) {
       const frame = frames[index];
       if (inspected.status === 'rejected') {
@@ -226,28 +228,41 @@ export async function screenContext(page: NodeBrowserPage): Promise<ScreenContex
   const url = page.page.url();
   // While a dialog is open or the top document is still opening another, the browser answers no command that reaches
   // the page; the screen shows it with no field to type into.
-  if (page.dialogOpen() || page.opening() !== undefined) return { url, focusOrigin: null, field: null };
-  const focused = [];
-  for (const frame of await page.frames()) {
-    if (!frame.origin) continue;
-    const { world } = page.resolve(frame.frameId);
-    const node = await world.focusedNode();
-    if (node !== null) focused.push({ origin: frame.origin, world, node });
+  if (page.dialogOpen() || page.opening() !== undefined) {
+    return bindScreenDocument({ url, focusOrigin: null, field: null }, () => false);
   }
-  const only = page.page.url() === url && focused.length === 1 ? focused[0] : undefined;
-  if (!only) return { url, focusOrigin: null, field: null };
-  const textField = async () => (await only.world.callOnNode(only.node, isTextField, null))?.value === true;
-  return { url, focusOrigin: only.origin, field: {
-    text: await textField(),
+  const webFrames = (await page.frames()).filter((frame): frame is typeof frame & { origin: string } => frame.origin !== null);
+  const topLoaderId = page.currentTopLoaderId();
+  const focused = (await Promise.all(webFrames.map(async frame => {
+    const record = page.resolve(frame.frameId);
+    const target = await record.world.focusTarget(isTextField);
+    return target && 'node' in target && target.text !== undefined
+      ? { origin: frame.origin, record, world: record.world, node: target.node, text: target.text } : null;
+  }))).filter(entry => entry !== null);
+  const sameTop = () => topLoaderId !== undefined && !page.dialogOpen() && page.hasTopDocument(topLoaderId);
+  const only = page.page.url() === url && sameTop() && focused.length === 1 ? focused[0] : undefined;
+  if (!only) return bindScreenDocument({ url, focusOrigin: null, field: null }, sameTop);
+  const sameFocused = () => sameTop() && page.hasFrameDocument(only.record.nativeId, only.record.loaderId);
+  return bindScreenDocument({ url, focusOrigin: only.origin, field: {
+    text: only.text,
     async write(input) {
+      if (!sameFocused()) return false;
       const typed = await only.world.callOnNode(only.node, typeIntoField, input);
-      if (!typed) return false;
+      if (!typed || !sameFocused()) return false;
       if (typeof typed.value === 'boolean') return typed.value;
-      await only.world.insertText(typed.value.insert);
+      if (!await only.world.insertText(typed.value.insert)) return false;
       const admitted = await only.world.callOnNode(only.node, typedIntoField, null);
       // The field's document can leave with the text it took, as a field whose input opens another page does.
       return admitted === null || admitted.value;
     },
-    async holdsFocus() { return await only.world.focusedNode() === only.node && !await textField(); },
-  } };
+    async holdsFocus() {
+      if (!sameFocused()) return false;
+      const [target] = await Promise.allSettled([only.world.focusTarget(isTextField)]);
+      if (target.status === 'rejected') {
+        if (target.reason instanceof PageChangedDuringObservation) return false;
+        throw target.reason;
+      }
+      return sameFocused() && !!target.value && 'node' in target.value && target.value.node === only.node && target.value.text === false;
+    },
+  } }, sameFocused);
 }

@@ -36,18 +36,46 @@
   var electronBrowserRuntime = globalThis.__ABU_ELECTRON_BROWSER_RUNTIME__;
   if (electronBrowserRuntime) {
     const activeActions = /* @__PURE__ */ new Map();
-    electronBrowserRuntime.cancelAction = (id) => activeActions.get(id)?.abort();
-    electronBrowserRuntime.handleAction = async (action, payload) => {
+    electronBrowserRuntime.cancelAction = (id) => activeActions.get(id)?.cancel();
+    electronBrowserRuntime.continueAction = (id) => {
+      const resume = activeActions.get(id)?.resume;
+      if (!resume) throw new Error("Browser input is no longer pending");
+      return resume();
+    };
+    electronBrowserRuntime.handleAction = async (action, payload, deadline) => {
       const id = payload.__abuOperationId;
       if (typeof id !== "string") return handleAction(action, payload);
       if (activeActions.has(id)) throw new Error("Browser operation identity was reused");
       const controller = new AbortController();
-      activeActions.set(id, controller);
-      try {
-        return await handleAction(action, payload, controller.signal);
-      } finally {
+      let timer;
+      const finish = () => {
+        clearTimeout(timer);
         activeActions.delete(id);
-      }
+      };
+      const entry = {
+        cancel() {
+          finish();
+          controller.abort();
+        }
+      };
+      const run = async (step) => {
+        entry.resume = void 0;
+        try {
+          controller.signal.throwIfAborted();
+          if (deadline !== void 0 && Date.now() >= deadline) throw new Error("Browser input expired");
+          return await step();
+        } finally {
+          if (!entry.resume) finish();
+        }
+      };
+      const pause = deadline === void 0 ? void 0 : (resume) => {
+        controller.signal.throwIfAborted();
+        entry.resume = () => run(resume);
+        return { __abuNextInput: id };
+      };
+      activeActions.set(id, entry);
+      if (deadline !== void 0) timer = setTimeout(entry.cancel, Math.max(0, deadline - Date.now()));
+      return run(() => handleAction(action, payload, controller.signal, pause));
     };
   } else {
     chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
@@ -394,7 +422,7 @@
     // straight back to scripting the page.
     "upload_file"
   ]);
-  async function handleAction(action, payload, signal) {
+  async function handleAction(action, payload, signal, pause) {
     const stamped = payload?.__abuFrameId;
     if (isFrameRef(stamped)) hostFrameId = stamped;
     if (!FRAME_SCOPED_ACTIONS.has(action) && payload?.frameId !== void 0) {
@@ -409,9 +437,28 @@
     } else if (ORIGIN_PINNED_READ_ACTIONS.has(action)) {
       assertOriginPin(action, payload, scope);
     }
-    return annotateAdvisory(action, await dispatchAction(action, payload, scope, signal));
+    const steps = dispatchAction(action, payload, scope, signal);
+    const runSteps = async () => {
+      for (; ; ) {
+        if (pause) signal?.throwIfAborted();
+        const step = steps.next();
+        if (step.done) return step.value;
+        if (step.value) await step.value;
+        else if (pause) return pause(runSteps);
+      }
+    };
+    if (pause) return annotateAdvisory(action, await runSteps());
+    const dispatchLocal = async () => {
+      if (action === "select") return runSteps();
+      for (; ; ) {
+        const step = steps.next();
+        if (step.done) return step.value;
+        if (step.value) await step.value;
+      }
+    };
+    return annotateAdvisory(action, await dispatchLocal());
   }
-  async function dispatchAction(action, payload, scope, signal) {
+  function* dispatchAction(action, payload, scope, signal) {
     switch (action) {
       case "snapshot":
         return takeSnapshot(
@@ -426,13 +473,13 @@
       case "locate":
         return locateOnly(scope, payload.locator);
       case "click":
-        return clickElement(scope, payload.locator);
+        return yield* clickElement(scope, payload.locator);
       case "fill":
-        return fillElement(scope, payload.locator, payload.value);
+        return yield* fillElement(scope, payload.locator, payload.value);
       case "select":
-        return selectOption(scope, payload.locator, payload.value);
+        return yield* selectOption(scope, payload.locator, payload.value);
       case "upload_file":
-        return uploadFiles(scope, payload.locator, payload.files);
+        return yield* uploadFiles(scope, payload.locator, payload.files);
       case "wait_for":
         return waitFor(scope, payload.condition, payload.timeout, signal);
       case "get_html":
@@ -442,6 +489,7 @@
       case "extract_table":
         return extractTable(scope, payload.selector);
       case "scroll":
+        yield;
         return scrollPage(payload);
       case "keyboard":
         return sendKeyboard(payload);
@@ -1298,25 +1346,31 @@ Pick one by ref, or call find to search by text.` : ` Call find to search the pa
       ...text ? { text } : {}
     };
   }
-  function dispatchClickSequence(el) {
+  function* dispatchClickSequence(el) {
     const opts = { bubbles: true, cancelable: true, composed: true };
     if (typeof PointerEvent === "function") {
+      yield;
       el.dispatchEvent(new PointerEvent("pointerdown", opts));
     }
+    yield;
     el.dispatchEvent(new MouseEvent("mousedown", opts));
     if (typeof PointerEvent === "function") {
+      yield;
       el.dispatchEvent(new PointerEvent("pointerup", opts));
     }
+    yield;
     el.dispatchEvent(new MouseEvent("mouseup", opts));
+    yield;
     el.click();
   }
-  function clickElement(scope, locator) {
+  function* clickElement(scope, locator) {
     const el = findElementOrThrow(scope, locator);
     const target = targetInfo(el);
+    yield;
     el.scrollIntoView({ behavior: "instant", block: "center" });
     highlightElement(el);
     showStatus(`Click: ${target.text ?? "element"}`, "info");
-    dispatchClickSequence(el);
+    yield* dispatchClickSequence(el);
     return {
       success: true,
       // Naming the element that was actually hit — not just the text that was
@@ -1326,7 +1380,7 @@ Pick one by ref, or call find to search by text.` : ` Call find to search the pa
       target
     };
   }
-  function fillElement(scope, locator, value) {
+  function* fillElement(scope, locator, value) {
     const el = findElementOrThrow(scope, locator);
     const previousValue = reportableValue(el, el.value, 100);
     highlightElement(el);
@@ -1335,13 +1389,17 @@ Pick one by ref, or call find to search by text.` : ` Call find to search the pa
       el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype,
       "value"
     )?.set;
+    yield;
     if (nativeSetter) {
       nativeSetter.call(el, value);
     } else {
       el.value = value;
     }
+    yield;
     el.dispatchEvent(new Event("input", { bubbles: true }));
+    yield;
     el.dispatchEvent(new Event("change", { bubbles: true }));
+    yield;
     el.dispatchEvent(new Event("blur", { bubbles: true }));
     return {
       success: true,
@@ -1365,7 +1423,7 @@ Pick one by ref, or call find to search by text.` : ` Call find to search the pa
     for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
     return bytes;
   }
-  function uploadFiles(scope, locator, rawFiles) {
+  function* uploadFiles(scope, locator, rawFiles) {
     const declared = Array.isArray(rawFiles) ? rawFiles : [];
     if (declared.length === 0) {
       throw new Error("Refused: this upload carried no file, so nothing was attached.");
@@ -1407,8 +1465,11 @@ Pick one by ref, or call find to search by text.` : ` Call find to search the pa
     }
     highlightElement(input);
     showStatus(`Upload: ${files.map((f) => f.name).join(", ")}`, "info");
+    yield;
     input.files = transfer.files;
+    yield;
     input.dispatchEvent(new Event("input", { bubbles: true }));
+    yield;
     input.dispatchEvent(new Event("change", { bubbles: true }));
     const attached = Array.from(input.files ?? []).map((f) => ({ name: f.name, size: f.size }));
     if (attached.length === 0) {
@@ -1516,7 +1577,7 @@ Pick one by ref, or call find to search by text.` : ` Call find to search the pa
     }
     return labels;
   }
-  async function findOption(trigger, value) {
+  function* findOption(trigger, value) {
     const wanted = value.trim();
     const squashed = wanted.replace(/\s+/g, "");
     const seen = /* @__PURE__ */ new Set();
@@ -1541,7 +1602,7 @@ Pick one by ref, or call find to search by text.` : ` Call find to search the pa
       const hit = attempt();
       if (hit) return { ...hit, seen: [...seen] };
       if (Date.now() >= deadline) break;
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      yield new Promise((resolve) => setTimeout(resolve, 50));
     }
     const ariaOptions = optionsFor(trigger);
     const popup = ariaOptions.length > 0 ? popupRootFor(ariaOptions[0].parentElement ?? ariaOptions[0]) : null;
@@ -1550,15 +1611,17 @@ Pick one by ref, or call find to search by text.` : ` Call find to search the pa
     let previousTop = -1;
     for (let guard = 0; guard < 40 && scroller.scrollTop !== previousTop; guard++) {
       previousTop = scroller.scrollTop;
+      yield;
       scroller.scrollTop += Math.max(1, scroller.clientHeight - 8);
+      yield;
       scroller.dispatchEvent(new Event("scroll", { bubbles: true }));
-      await new Promise((resolve) => setTimeout(resolve, 40));
+      yield new Promise((resolve) => setTimeout(resolve, 40));
       const hit = attempt();
       if (hit) return { ...hit, seen: [...seen] };
     }
     return { option: null, label: "", seen: [...seen] };
   }
-  async function selectOption(scope, locator, value) {
+  function* selectOption(scope, locator, value) {
     const el = findElementOrThrow(scope, locator);
     if (el.tagName.toLowerCase() === "select") {
       const select = el;
@@ -1569,9 +1632,13 @@ Pick one by ref, or call find to search by text.` : ` Call find to search the pa
           `Option "${value}" not found. Available options: ${options.map((o) => `"${o.text}"`).join(", ") || "(none)"}`
         );
       }
+      yield;
       select.value = match.value;
+      yield;
       select.focus();
+      yield;
       select.dispatchEvent(new Event("input", { bubbles: true }));
+      yield;
       select.dispatchEvent(new Event("change", { bubbles: true }));
       return { success: true, message: `Selected option: "${match.text}"`, target: targetInfo(select) };
     }
@@ -1583,11 +1650,13 @@ Pick one by ref, or call find to search by text.` : ` Call find to search the pa
       );
     }
     showStatus(`Select: ${fieldLabel(el)}`, "info");
+    yield;
     el.scrollIntoView({ behavior: "instant", block: "center" });
     if (el.getAttribute("aria-expanded") !== "true" && optionsFor(el).length === 0) {
-      dispatchClickSequence(el);
+      yield* dispatchClickSequence(el);
     }
-    const { option: chosen, label: chosenLabel, seen } = await findOption(el, value);
+    const { option: chosen, label: chosenLabel, seen } = yield* findOption(el, value);
+    yield Promise.resolve();
     if (seen.length === 0) {
       throw new Error(
         `Opened ${describeElement(el)} but no options appeared within ${DROPDOWN_OPEN_TIMEOUT_MS}ms. Take a snapshot to see the current state of the page.`
@@ -1602,8 +1671,9 @@ Pick one by ref, or call find to search by text.` : ` Call find to search the pa
       );
     }
     highlightElement(chosen);
+    yield;
     chosen.scrollIntoView({ behavior: "instant", block: "nearest" });
-    dispatchClickSequence(chosen);
+    yield* dispatchClickSequence(chosen);
     return {
       success: true,
       message: `Selected "${chosenLabel}" in ${describeElement(el)}`,

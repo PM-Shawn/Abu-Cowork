@@ -16,11 +16,12 @@ it('withdraws a takeover offer the desktop never started, so the page can be ope
     const takeover = new BrowserTakeover('tool-1', 'shop.example', { running: () => true, request: async () => ({ ok: true }) },
       new TaskBrowserLogins(new BrowserLogins(store)));
     const router = new MethodRouter();
-    registerBrowserTakeoverMethods(router, () => ({ displayedBrowser: () => takeover }) as unknown as RunService, transfers);
+    registerBrowserTakeoverMethods(router, () => ({ store, displayedBrowser: () => takeover }) as unknown as RunService, transfers);
     const call = async (method: string, deviceId: string, params: Record<string, unknown>) => {
       const name = 'browser.takeover.' + method;
       const args = { clientRequestId: crypto.randomUUID(), ...params } as never;
-      const context = { device: { deviceId } } as MethodContext;
+      router.check(name, args);
+      const context = { device: { deviceId, type: 'desktop' } } as MethodContext;
       context.prepared = await router.preparation(name)?.(args, context);
       return router.get(name)!(args, context);
     };

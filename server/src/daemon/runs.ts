@@ -178,7 +178,7 @@ interface Attempt {
   settingsUpdate?: Promise<unknown>;
   /** The worker was stopped because it did not take changed website permissions. */
   permissionsRefused?: boolean;
-  /** The worker answered `worker.start`; before that a stop waits for it. */
+  /** The worker answered `worker.start` and can receive stop requests. */
   started: boolean;
   stopRequested: boolean;
   /** A reclaim requests a step boundary before the abort and the end of the process. */
@@ -261,6 +261,7 @@ export class RunService {
   /** Background commands per environment, for the environment instance this daemon runs. */
   private readonly envJobs = new Map<string, EnvBackgroundJobs>();
   private readonly attempts = new Map<string, Attempt>();
+  private readonly settlingAttempts = new Set<Attempt>();
   private readonly handoffBoundaries = new Map<string, () => Promise<boolean>>();
   private readonly handles = new Map<string, EnvHandle>();
   private readonly queuedPositions = new Map<string, number>();
@@ -432,6 +433,17 @@ export class RunService {
       .get(conversationId) as unknown as RunRow | undefined;
   }
 
+  /** True while any worker or environment cleanup of `conversationId` is still running. */
+  hasLiveAttempt(conversationId: string): boolean {
+    for (const attempt of this.attempts.values()) {
+      if (attempt.conversationId === conversationId) return true;
+    }
+    for (const attempt of this.settlingAttempts) {
+      if (attempt.conversationId === conversationId) return true;
+    }
+    return false;
+  }
+
   handoffModel(model: unknown) {
     this.texts();
     const parsed = methods['tasks.create'].params.shape.model.safeParse(model ?? this.options.settings()!.settings.activeModel);
@@ -519,6 +531,7 @@ export class RunService {
       this.setConversationStatus(run.conversation_id, 'stoppedForHandoff');
     });
     this.publishRunState(run.id);
+    if (run.state === 'queued') this.publishQueue();
   }
 
   private takeHeldRun(id: string): HeldRun | undefined {
@@ -529,8 +542,18 @@ export class RunService {
   restoreHandoffRun(id: string): void {
     const held = restoreHeldRun(this.store, id);
     if (!held) return;
+    const items = pendingItems(this.store, held.runId);
+    // The held approvals were hidden from restart recovery. Never offer a page that no worker owns.
+    if (held.state === 'waiting' && this.lostBrowserPage(held.runId, items)) return;
     this.publishRunState(held.runId);
-    for (const item of pendingItems(this.store, held.runId)) this.reminders.schedule(item);
+    if (held.state !== 'waiting') this.publishQueue();
+    for (const item of items) this.reminders.schedule(item);
+  }
+
+  private lostBrowserPage(runId: string, items: PendingItem[]): boolean {
+    const attempt = this.attempts.get(runId);
+    if (attempt?.browserWait && attempt.worker?.running()) return false;
+    return items.some(({ kind }) => kind === 'login' || kind === 'verification' || kind === 'payment');
   }
 
   completeHandoffRun(id: string, afterReply: (work: () => void) => void): void {
@@ -545,6 +568,16 @@ export class RunService {
 
   cancelHandoff(id: string): void {
     const run = this.activeRun(id);
+    if (run?.state === 'waiting') {
+      // refuseHandoff has registered all file changes before this callback. A failed change
+      // leaves the waiting run for startup recovery, which finishes the files first.
+      this.store.afterCommit(() => {
+        const current = this.run(run.id);
+        if (current.state !== 'waiting' || !this.lostBrowserPage(run.id, pendingItems(this.store, run.id))) return;
+        requireFinishedFileOps(this.store, id);
+        this.track(this.recoverInterruptedRun({ ...current, lost_page: 1 }).then(() => this.pump()));
+      });
+    }
     const attempt = run && this.attempts.get(run.id);
     if (attempt?.started && attempt.worker?.running()) {
       this.track(attempt.worker.request('worker.cancelStopAtStepBoundary', { runId: attempt.runId }).then(() => {}));
@@ -702,17 +735,31 @@ export class RunService {
     ]);
   }
 
-  /** A waiting run whose waits are all answered goes back into the queue and resumes. */
-  private requeue(runId: string): void {
-    const run = this.run(runId);
-    if (run.state !== 'waiting' || pendingItems(this.store, runId).length > 0) return;
-    this.store.transaction(() => {
+  private stopRequested(runId: string): boolean {
+    return this.run(runId).stop_at_step_boundary !== 0;
+  }
+
+  /** Recovery and worker cleanup can be running without an attempt when a stop arrives. */
+  private advanceRun(runId: string, change: () => void): boolean {
+    return this.store.transaction(() => {
+      if (this.stopRequested(runId)) {
+        this.finishStoppedRun(runId);
+        return false;
+      }
+      change();
+      return true;
+    });
+  }
+
+  /** A saved step can resume after an answer, an update, a cancelled move or a restart. */
+  private requeue(run: RunRow): void {
+    const runId = run.id;
+    const queued = this.advanceRun(runId, () => {
       this.store.db.prepare("UPDATE runs SET state = 'queued', waiting_for = NULL WHERE id = ?").run(runId);
       enqueue(this.store, runId);
       this.setConversationStatus(run.conversation_id, 'queued');
     });
-    this.publishRunState(runId);
-    this.pump();
+    if (queued) this.publishRunState(runId);
   }
 
   private slots(): number {
@@ -772,19 +819,23 @@ export class RunService {
         this.startRun(runId, 0);
         continue;
       }
-      const started = await this.admitWithPages(runId, pages).catch(async (error: unknown) => {
+      const keepChecking = await this.admitWithPages(runId, pages).catch(async (error: unknown) => {
         if (this.halted) return false;
         if (this.run(runId).state !== 'queued') return true;
         const attempt = this.takeSlot(runId);
-        await this.abandonAttempt(attempt, error);
+        if (attempt) await this.abandonAttempt(attempt, error);
         return true;
       });
-      if (!started) return;
+      if (!keepChecking) return;
     }
   }
 
   /** A run that would start from its message with no synced settings ends as failed and never runs. */
   private refuseUnsynced(runId: string): void {
+    if (this.stopRequested(runId)) {
+      this.finishStoppedRun(runId);
+      return;
+    }
     const run = this.recordEnd(runId, 'failed', SETTINGS_NOT_SYNCED);
     this.track(this.afterEnd(run, 'failed', SETTINGS_NOT_SYNCED));
     if (!this.startNextHandoffInput(run.conversation_id)) this.goals.onRunSettled(run.conversation_id, 'error');
@@ -795,8 +846,8 @@ export class RunService {
     let runId: string | undefined = head;
     if (!this.attempts.get(head)?.parked) {
       const resident = await Promise.all(pages.map(active => active.handle!.memoryCurrent()));
-      if (this.halted || this.dispatchPaused || this.pumpRequested || queueHead(this.store) !== head) return false;
-      if (!this.options.settings()) return true;
+      if (this.halted || this.dispatchPaused || this.pumpRequested) return false;
+      if (queueHead(this.store) !== head || !this.options.settings()) return true;
       const residentBytes = resident.reduce((total, bytes) => total + bytes, 0);
       if (fitsTaskMemory(this.busySlots(), this.options.totalMemoryBytes, residentBytes)) {
         this.startRun(head, residentBytes);
@@ -807,6 +858,7 @@ export class RunService {
       if (!runId) return false;
     }
     const attempt = this.takeSlot(runId);
+    if (!attempt) return true;
     attempt.parked = false;
     attempt.browserWait!.resume();
     return true;
@@ -814,6 +866,7 @@ export class RunService {
 
   private startRun(runId: string, residentBytes: number): void {
     const attempt = this.takeSlot(runId);
+    if (!attempt) return;
     this.track(this.startAttempt(attempt, residentBytes).catch((error: unknown) => {
       // A storage read failure leaves the run for the next daemon start.
       if (error instanceof StorageFailure) throw error.cause;
@@ -938,7 +991,7 @@ export class RunService {
    * The run leaves the queue and holds a slot as `running`. With synced settings the attempt
    * records the texts of its end notice and restart decision in their language.
    */
-  private takeSlot(runId: string): Attempt {
+  private takeSlot(runId: string): Attempt | undefined {
     const run = this.run(runId);
     const conversationId = run.conversation_id;
     const attempt: Attempt = this.attempts.get(runId) ?? {
@@ -953,8 +1006,7 @@ export class RunService {
       recoveryTexts = { commandInterrupted: texts.commandInterrupted, commandOutputBefore: texts.commandOutputBefore,
         commandNoOutput: texts.commandNoOutput, toolInterrupted: texts.toolInterrupted, browserPageClosed: texts.browserPageClosed };
     }
-    this.attempts.set(runId, attempt);
-    this.store.transaction(() => {
+    const admitted = this.advanceRun(runId, () => {
       dequeue(this.store, runId);
       this.store.db.prepare("UPDATE runs SET state = 'running', waiting_for = NULL, started_at = COALESCE(started_at, ?), ended_at = NULL WHERE id = ?").run(this.store.now(), runId);
       if (recoveryTexts) {
@@ -963,6 +1015,8 @@ export class RunService {
       }
       this.setConversationStatus(conversationId, 'running');
     });
+    if (!admitted) return;
+    this.attempts.set(runId, attempt);
     this.publishRunState(runId);
     this.publishQueue();
     return attempt;
@@ -1008,15 +1062,22 @@ export class RunService {
     }
   }
 
+  /** Before spawn there is no worker exit to trigger cleanup. */
+  private canSpawnWorker(attempt: Attempt): boolean {
+    if (this.halted) return false;
+    if (!this.stopRequested(attempt.runId)) return true;
+    this.track(this.finishAttempt(attempt));
+    return false;
+  }
+
   private async launchAttempt(
     attempt: Attempt, start: StartFile, settings: WorkerSettings, selectedConnectors: MigratedConnector[],
     reservations: ReadonlyMap<string, ReturnType<typeof reserveConnectorEnvironment>>,
   ): Promise<void> {
     const { runId, conversationId } = attempt;
+    if (!this.canSpawnWorker(attempt)) return;
     attempt.handle = await this.environment(conversationId, runId);
-    if (this.halted) return;
-
-    if (attempt.diskFailure) throw new RunRefusal(attempt.diskFailure);
+    if (!this.canSpawnWorker(attempt)) return;
     const conversation = this.store.db.prepare('SELECT permission_mode, model FROM conversations WHERE id = ?').get(conversationId) as { permission_mode: string | null; model: string | null };
     if (!conversation.permission_mode || !conversation.model) throw new Error(`Conversation ${conversationId} has no permission mode or model`);
     const resume = this.runStates.revision(runId) > 0;
@@ -1036,11 +1097,7 @@ export class RunService {
       select: this.options.connectorDriver, log: line => console.warn(line),
     });
     attempt.connectors = await attempt.connecting;
-    if (this.halted) return;
-    if (attempt.stopRequested || attempt.diskFailure) {
-      this.track(this.finishAttempt(attempt));
-      return;
-    }
+    if (!this.canSpawnWorker(attempt)) return;
     const serverTools = attempt.connectors.tools;
     // A scheduled run may use every tool its host offers (`buildScheduledRunPermissionCeiling`);
     // the run's connector tools are known once its connectors answered.
@@ -1067,6 +1124,12 @@ export class RunService {
     attempt.browserPermissions = this.options.settings()?.settings.browserPermissionConfigV2 ?? null;
     await worker.request('worker.settings', { revision: settings.revision,
       settings: { ...settings.settings, browserPermissionConfigV2: attempt.browserPermissions } });
+    if (this.halted || !worker.running()) return;
+    if (this.stopRequested(runId)) {
+      // The exit handler owns cleanup even when the agent loop never started.
+      await worker.kill();
+      return;
+    }
     await worker.request('worker.start', {
       runId, conversationId,
       mode: resume ? 'resume' : 'new',
@@ -1083,7 +1146,11 @@ export class RunService {
     });
     attempt.started = true;
     // A stop that came while the worker was starting.
-    if (attempt.stopRequested) await this.sendStop(attempt);
+    if (attempt.stopRequested && worker.running()) {
+      clearTimeout(attempt.stopTimer);
+      attempt.stopTimer = undefined;
+      await this.sendStop(attempt);
+    }
   }
 
   /**
@@ -1106,8 +1173,7 @@ export class RunService {
     });
   }
 
-  /** Abort the worker and end its process if it is still running after `STOP_EXIT_MS`. */
-  private async abort(attempt: Attempt): Promise<void> {
+  private scheduleStopExit(attempt: Attempt): void {
     const worker = attempt.worker!;
     if (!attempt.stopTimer) {
       attempt.stopTimer = setTimeout(() => {
@@ -1116,6 +1182,11 @@ export class RunService {
         this.track(worker.kill().then(() => {}));
       }, STOP_EXIT_MS);
     }
+  }
+
+  private async abort(attempt: Attempt): Promise<void> {
+    const worker = attempt.worker!;
+    this.scheduleStopExit(attempt);
     await worker.request('worker.abort', { runId: attempt.runId }).then(undefined, (error: unknown) => {
       if (worker.running()) throw error;
     });
@@ -1141,17 +1212,23 @@ export class RunService {
     attempt.browserPipe?.close();
     clearTimeout(attempt.stopTimer);
     this.attempts.delete(runId);
-    const worker = await Promise.allSettled([attempt.worker?.kill()]);
-    const connectors = await Promise.allSettled([attempt.connectors?.close()]);
-    throwFailures([...worker, ...connectors]);
-    if (this.halted) return;
-    await this.setAsideEnvironment(attempt);
-    if (this.halted) return;
-    await this.end(runId, 'failed', this.run(runId).error ?? (error instanceof RunRefusal ? error.reason : `The run could not start: ${reason}${this.stderrTail(attempt)}`), attempt.endTexts);
-    if (this.halted) return;
-    if (!this.startNextHandoffInput(conversationId)) this.goals.onRunSettled(conversationId, 'error');
-    this.changed();
-    this.pump();
+    this.settlingAttempts.add(attempt);
+    try {
+      const worker = await Promise.allSettled([attempt.worker?.kill()]);
+      const connectors = await Promise.allSettled([attempt.connectors?.close()]);
+      throwFailures([...worker, ...connectors]);
+      if (this.halted) return;
+      await this.setAsideEnvironment(attempt);
+      if (this.halted) return;
+      const failure = error instanceof RunRefusal ? error.reason : `The run could not start: ${reason}${this.stderrTail(attempt)}`;
+      const state = await this.end(runId, 'failed', this.run(runId).error ?? failure, attempt.endTexts);
+      if (this.halted) return;
+      if (!this.startNextHandoffInput(conversationId)) this.goals.onRunSettled(conversationId, state === 'stopped' ? 'aborted' : 'error');
+      this.changed();
+      this.pump();
+    } finally {
+      this.settlingAttempts.delete(attempt);
+    }
   }
 
   private async finishAttempt(attempt: Attempt, code?: number): Promise<void> {
@@ -1161,80 +1238,73 @@ export class RunService {
     clearTimeout(attempt.stopTimer);
     if (this.halted || this.attempts.get(runId) !== attempt) return;
     this.attempts.delete(runId);
-    // Whatever the worker's exit means for the run (its end, a stop, a wait, a move to a
-    // computer), the attempt's connectors and their environment go with it.
-    await attempt.connectors?.close();
-    if (this.halted) return;
-    const run = this.run(runId);
-    // A worker aborted before its agent loop began reports the abort as an error, and one a
-    // reclaim stopped at its step boundary reports a stop for a handoff: the run was stopped,
-    // so it ends as stopped, as does one whose process the reclaim's stop ended.
-    const aborted = (attempt.stopRequested && attempt.settled?.stopReason === 'error') ||
-      (attempt.escalatingStop && attempt.settled?.stopReason === 'stoppedForHandoff');
-    const settled = code === 0 && attempt.settled
-      ? (aborted ? { stopReason: 'aborted', roundsUsed: attempt.settled.roundsUsed } : attempt.settled)
-      : attempt.killedAfterStop || (code === undefined && attempt.stopRequested)
-        ? { stopReason: 'aborted', roundsUsed: 0 } : undefined;
-    if (run.state === 'running' && run.error === 'restoredElsewhere' && this.leftCloud(conversationId)) {
-      // A computer took the conversation back: its run ends as stopped however the worker ended,
-      // and waits for nobody, since the cloud no longer holds the conversation.
-      await this.pauseEnvironment(runId, conversationId);
+    this.settlingAttempts.add(attempt);
+    try {
+      // Whatever the worker's exit means for the run (its end, a stop, a wait, a move to a
+      // computer), the attempt's connectors and their environment go with it.
+      await attempt.connectors?.close();
       if (this.halted) return;
-      await this.end(runId, 'stopped');
-    } else if (run.state === 'running' && attempt.diskFailure) {
-      await this.setAsideEnvironment(attempt);
-      if (this.halted) return;
-      await this.end(runId, 'failed', attempt.diskFailure);
-      this.goals.onRunSettled(conversationId, 'error');
-    } else if (attempt.pausedForUpdate && run.stop_at_step_boundary) {
-      await this.pauseEnvironment(runId, conversationId);
-      if (this.halted) return;
-      await this.end(runId, 'stopped');
-      this.goals.onRunSettled(conversationId, 'aborted');
-    } else if (attempt.pausedForUpdate) {
-      await this.pauseEnvironment(runId, conversationId);
-      if (this.halted) return;
-      this.store.transaction(() => {
-        this.store.db.prepare("UPDATE runs SET state='queued' WHERE id=?").run(runId);
-        enqueue(this.store, runId);
-        this.setConversationStatus(conversationId, 'queued');
-      });
-      this.publishRunState(runId);
-    } else if ((attempt.parked && (run.state === 'waiting' || run.state === 'queued'))
-      || (attempt.permissionsRefused && !settled && run.state === 'running')) {
-      // A worker stopped for refused permissions is handled as one that held a page for the person.
-      await this.interruptBrowserRun(run, 'pageClosed');
-    } else if (run.state !== 'running') {
-      await this.pauseEnvironment(runId, conversationId);
-    } else if (settled?.stopReason === 'suspended') {
-      await this.pauseEnvironment(runId, conversationId);
-      if (this.halted) return;
-      if (attempt.stopRequested) await this.end(runId, 'stopped');
-      else if (attempt.lateDeviceOutcome && !pendingItems(this.store, runId).length) {
-        this.store.db.prepare("UPDATE runs SET state='waiting' WHERE id=?").run(runId);
-        this.requeue(runId);
-      } else this.suspend(runId);
-    } else if (!settled && startedOperations(this.store, runId).length > 0) {
-      // The worker ended with an external operation in flight: as after a restart, the
-      // person says whether it happened, and the run keeps its continuation state.
-      await this.applyRestartDecision(run);
-      if (this.halted) return;
-      await this.pauseEnvironment(runId, conversationId);
-      if (this.halted) return;
-      this.suspend(runId);
-    } else if (settled?.stopReason === 'stoppedForHandoff' && this.cancelledAtBoundary(run)) {
-      await this.pauseEnvironment(runId, conversationId);
-      if (this.halted) return;
-      await this.continueFromBoundary(run);
-    } else {
-      await this.pauseEnvironment(runId, conversationId);
-      if (this.halted) return;
-      if (settled) await this.end(runId, TERMINAL_BY_REASON[settled.stopReason] ?? 'finished', settled.error, attempt.endTexts);
-      else await this.end(runId, 'failed', `The worker exited with code ${code}${this.stderrTail(attempt)}`, attempt.endTexts);
-      if (this.halted) return;
-      if (!pendingHandoff(this.store, conversationId) && !this.startNextHandoffInput(conversationId)) {
-        this.goals.onRunSettled(conversationId, settled ? settled.stopReason : 'error');
+      const run = this.run(runId);
+      // A worker aborted before its agent loop began reports the abort as an error, and one a
+      // reclaim stopped at its step boundary reports a stop for a handoff: the run was stopped,
+      // so it ends as stopped, as does one whose process the reclaim's stop ended.
+      const aborted = (attempt.stopRequested && attempt.settled?.stopReason === 'error') ||
+        (attempt.escalatingStop && attempt.settled?.stopReason === 'stoppedForHandoff');
+      const settled = code === 0 && attempt.settled
+        ? (aborted ? { stopReason: 'aborted', roundsUsed: attempt.settled.roundsUsed } : attempt.settled)
+        : attempt.killedAfterStop || (code === undefined && attempt.stopRequested)
+          ? { stopReason: 'aborted', roundsUsed: 0 } : undefined;
+      if (run.state === 'running' && run.error === 'restoredElsewhere' && this.leftCloud(conversationId)) {
+        // A computer took the conversation back: its run ends as stopped however the worker ended,
+        // and waits for nobody, since the cloud no longer holds the conversation.
+        await this.pauseEnvironment(runId, conversationId);
+        if (this.halted) return;
+        await this.end(runId, 'stopped');
+      } else if (run.state === 'running' && attempt.diskFailure) {
+        await this.setAsideEnvironment(attempt);
+        if (this.halted) return;
+        await this.end(runId, 'failed', attempt.diskFailure);
+        this.goals.onRunSettled(conversationId, 'error');
+      } else if (attempt.pausedForUpdate) {
+        await this.pauseEnvironment(runId, conversationId);
+        if (this.halted) return;
+        this.requeue(run);
+      } else if ((attempt.parked && (run.state === 'waiting' || run.state === 'queued'))
+        || (attempt.permissionsRefused && !settled && run.state === 'running')) {
+        // A worker stopped for refused permissions is handled as one that held a page for the person.
+        await this.interruptBrowserRun(run, 'pageClosed');
+      } else if (run.state !== 'running') {
+        await this.pauseEnvironment(runId, conversationId);
+      } else if (settled?.stopReason === 'suspended') {
+        await this.pauseEnvironment(runId, conversationId);
+        if (this.halted) return;
+        if (attempt.lateDeviceOutcome && !pendingItems(this.store, runId).length) this.requeue(run);
+        else this.suspend(runId);
+      } else if (!settled && startedOperations(this.store, runId).length > 0) {
+        // The worker ended with an external operation in flight: as after a restart, the
+        // person says whether it happened, and the run keeps its continuation state.
+        await this.applyRestartDecision(run);
+        if (this.halted) return;
+        await this.pauseEnvironment(runId, conversationId);
+        if (this.halted) return;
+        this.suspend(runId);
+      } else if (settled?.stopReason === 'stoppedForHandoff' && this.cancelledAtBoundary(run)) {
+        await this.pauseEnvironment(runId, conversationId);
+        if (this.halted) return;
+        await this.continueFromBoundary(run);
+      } else {
+        await this.pauseEnvironment(runId, conversationId);
+        if (this.halted) return;
+        const state = settled
+          ? await this.end(runId, TERMINAL_BY_REASON[settled.stopReason] ?? 'finished', settled.error, attempt.endTexts)
+          : await this.end(runId, 'failed', `The worker exited with code ${code}${this.stderrTail(attempt)}`, attempt.endTexts);
+        if (this.halted) return;
+        if (!pendingHandoff(this.store, conversationId) && !this.startNextHandoffInput(conversationId)) {
+          this.goals.onRunSettled(conversationId, state === 'stopped' ? 'aborted' : settled?.stopReason ?? 'error');
+        }
       }
+    } finally {
+      this.settlingAttempts.delete(attempt);
     }
     if (this.halted) return;
     this.changed();
@@ -1258,39 +1328,41 @@ export class RunService {
     await this.runStates.replace(conversationId, runId, this.runStates.revision(runId), state);
     if (this.halted) return;
     rmSync(copy);
-    this.store.transaction(() => {
-      this.store.db.prepare("UPDATE runs SET state = 'queued', waiting_for = NULL WHERE id = ?").run(runId);
-      enqueue(this.store, runId);
-      this.setConversationStatus(conversationId, 'queued');
-    });
-    this.publishRunState(runId);
+    this.requeue(run);
   }
 
   /** The run waits for the person; each new wait is announced once and reminded later. */
   private suspend(runId: string): void {
     const run = this.run(runId);
     const items = pendingItems(this.store, runId);
-    if (!items.length) throw new Error(`Run ${runId} suspended without a wait`);
-    this.store.transaction(() => {
+    const waiting = this.advanceRun(runId, () => {
+      if (!items.length) throw new Error(`Run ${runId} suspended without a wait`);
       this.store.db.prepare("UPDATE runs SET state = 'waiting', waiting_for = ?, ended_at = ? WHERE id = ?").run(items[0].kind, this.store.now(), runId);
       this.setConversationStatus(run.conversation_id, 'waiting');
     });
+    if (!waiting) return;
     this.publishRunState(runId);
     for (const item of items) if (item.remindedAt === null) this.announceWait(item);
     for (const item of pendingItems(this.store, runId)) this.reminders.schedule(item);
   }
 
   /** Ends the run: its continuation state goes, the files it made stay in the environment. */
-  private async end(runId: string, state: RunState, error?: string, endTexts?: EndTexts): Promise<void> {
-    if (state === 'stoppedForHandoff') {
-      const run = this.run(runId);
-      if (pendingHandoff(this.store, run.conversation_id)) {
-        this.holdHandoffRun(run);
+  private async end(runId: string, state: RunState, error?: string, endTexts?: EndTexts): Promise<RunState> {
+    const run = this.store.transaction(() => {
+      const current = this.run(runId);
+      // Disk checks also set the stop flag and record the failure that ended the run.
+      if (current.stop_at_step_boundary && (!current.error || current.error === 'restoredElsewhere')) {
+        state = 'stopped';
+        error = undefined;
+      }
+      if (state === 'stoppedForHandoff' && pendingHandoff(this.store, current.conversation_id)) {
+        this.holdHandoffRun(current);
         return;
       }
-    }
-    const run = this.recordEnd(runId, state, error, endTexts);
-    await this.afterEnd(run, state, error);
+      return this.recordEnd(runId, state, error, endTexts);
+    });
+    if (run) await this.afterEnd(run, state, error);
+    return state;
   }
 
   /** The end notice texts the run's last attempt recorded when it started. */
@@ -1374,22 +1446,45 @@ export class RunService {
     const { runId, conversationId } = attempt;
     // A halted service answers nothing more, as a stopped daemon would not; its workers are being killed.
     if (this.halted) throw new WorkerRequestFailure(-32603, 'The server is stopping');
+    // A run asked to stop while running finishes its current step and records it; a run that
+    // has ended, or a worker no longer the run's attempt, changes nothing more.
+    const requireActiveAttempt = () => {
+      if (attempt.settled !== undefined || this.attempts.get(runId) !== attempt) {
+        throw new WorkerRequestFailure(WORKER_ERROR_CODES.requestDenied, 'The run has stopped');
+      }
+      const current = this.store.db.prepare('SELECT state FROM runs WHERE id = ?')
+        .get(runId) as { state: RunState } | undefined;
+      // A resident page keeps its transport while awaiting a slot or a reversible handoff.
+      if (method === 'env.cdp' && attempt.parked && attempt.browserPipe) {
+        if (current?.state === 'queued') return;
+        if (current?.state === 'stoppedForHandoff' && this.store.db
+          .prepare("SELECT 1 FROM settings WHERE key=? AND json_extract(value,'$.runId')=?")
+          .get(heldRunKey(conversationId), runId)) return;
+      }
+      if (!current || (current.state !== 'running' && !(current.state === 'waiting' && attempt.parked))) {
+        throw new WorkerRequestFailure(WORKER_ERROR_CODES.requestDenied, 'The run has stopped');
+      }
+    };
     switch (method) {
       case 'browser.login.load':
         return attempt.logins.load(params.url as string);
       case 'browser.login.invalidate':
+        requireActiveAttempt();
         attempt.logins.invalidate(params.site as string);
         return { ok: true };
       case 'browser.login.refresh':
+        requireActiveAttempt();
         attempt.logins.refresh(params.sites as string[], params.state as Parameters<TaskBrowserLogins['refresh']>[1]);
         return { ok: true };
       case 'browser.frame':
+        requireActiveAttempt();
         if (!attempt.browserWait) throw new Error('No browser wait is active');
         await attempt.browserWait.frame(params.transferId as string, params.data as string);
         return { ok: true };
       case 'state.load':
         return this.runStates.load(conversationId, runId);
       case 'state.save': {
+        requireActiveAttempt();
         const revision = await this.runStates.save(conversationId, runId, params.expectedRevision as number, params.state as Record<string, unknown>);
         const snapshot = params.state as { status: string; loop?: { turn?: unknown; result?: unknown; delegate?: unknown } };
         const atBoundary = snapshot.status === 'running' && snapshot.loop && !snapshot.loop.turn && !snapshot.loop.result && !snapshot.loop.delegate;
@@ -1418,31 +1513,40 @@ export class RunService {
       case 'questions.lookup':
         return lookupAnswers(this.store, conversationId, params.toolUseId as string);
       case 'env.exec':
+        requireActiveAttempt();
         return this.exec(attempt, params);
       case 'env.file':
+        if (params.op !== 'read' && params.op !== 'list' && params.op !== 'digest') requireActiveAttempt();
         return answerFileRequest(attempt.handle!, params);
       case 'env.cdp': {
+        if (params.op !== 'read' || !attempt.browserPipe) requireActiveAttempt();
         if (attempt.settled || !attempt.handle) throw new Error('Task browser is unavailable');
         const pipe = attempt.browserPipe ??= new BrowserPipe(attempt.handle.cdp());
         return params.op === 'read' ? pipe.read() : pipe.write(params.data as string);
       }
       case 'env.fetch':
+        requireActiveAttempt();
         return this.options.egress(conversationId).fetch(params as unknown as EnvFetchRequest);
       case 'env.job.start':
+        requireActiveAttempt();
         return this.jobsOf(conversationId, attempt.handle!).start(params as unknown as Parameters<EnvBackgroundJobs['start']>[0]);
       case 'env.job.read':
         return this.jobsOf(conversationId, attempt.handle!).read({ jobId: params.jobId as string, offset: params.offset as number });
       case 'env.job.stop':
+        requireActiveAttempt();
         return this.jobsOf(conversationId, attempt.handle!).stop({ jobId: params.jobId as string });
       case 'ops.begin':
+        requireActiveAttempt();
         return beginOperation(this.store, {
           runId, conversationId, toolUseId: params.toolUseId as string, toolName: params.toolName as string,
           inputDigest: params.inputDigest as string, userText: params.userText as string, confirmedText: attempt.outcomeConfirmed!,
         });
       case 'ops.complete':
+        requireActiveAttempt();
         completeOperation(this.store, { runId, opId: params.opId as string, result: params.result });
         return { ok: true };
       case 'wait.enter': {
+        requireActiveAttempt();
         const detail = params.detail as Record<string, unknown>;
         if (params.kind === 'outcome' && attempt.lateDeviceOutcome
           && ['completed', 'resolved'].includes(operationState(this.store, String(params.toolUseId)) ?? '')) return { ok: true };
@@ -1469,6 +1573,7 @@ export class RunService {
         return { ok: true };
       }
       case 'localStep.invoke':
+        requireActiveAttempt();
         if (!attempt.deviceTools?.some(tool => tool.name === params.tool && tool.deviceId === params.deviceId)) {
           throw new WorkerRequestFailure(-32602, 'This device tool was not offered to the run');
         }
@@ -1479,6 +1584,7 @@ export class RunService {
           })
           : { deferred: true };
       case 'connector.call':
+        requireActiveAttempt();
         if (!attempt.connectors) throw new WorkerRequestFailure(WORKER_ERROR_CODES.requestDenied, 'No connector tools were offered to the run');
         return attempt.connectors.call(params.name as string, params.input as Record<string, unknown>);
       case 'run.settled':
@@ -1593,7 +1699,10 @@ export class RunService {
     const run = this.run(runId);
     if (run.state !== 'waiting') return;
     if (pendingItems(this.store, runId).length > 0) this.publishRunState(runId);
-    else this.requeue(runId);
+    else {
+      this.requeue(run);
+      this.pump();
+    }
   }
 
   /** `tasks.stop`: a running run is aborted by its worker, a queued or waiting one ends now. */
@@ -1658,18 +1767,24 @@ export class RunService {
       attempt.stopRequested = true;
       attempt.escalatingStop ||= escalating;
       if (!attempt.worker) attempt.opening.abort();
-      // Before `worker.start` is answered, `startAttempt` sends the stop once it is.
-      if (attempt.started) this.track(this.sendStop(attempt));
+      else if (attempt.started) this.track(this.sendStop(attempt));
+      else this.scheduleStopExit(attempt);
       return;
     }
     if (run.state !== 'queued' && run.state !== 'waiting') return;
-    this.recordEnd(runId, 'stopped');
-    this.stopBrowserWait(runId);
-    this.track(this.afterEnd(run, 'stopped').then(() => {
-      if (this.halted) return;
-      if (run.source === 'goal') this.goals.onRunSettled(run.conversation_id, 'aborted');
-      this.pump();
-    }));
+    this.finishStoppedRun(runId);
+  }
+
+  private finishStoppedRun(runId: string): void {
+    const run = this.recordEnd(runId, 'stopped');
+    this.store.afterCommit(() => {
+      this.stopBrowserWait(runId);
+      this.track(this.afterEnd(run, 'stopped').then(() => {
+        if (this.halted) return;
+        if (run.source === 'goal' || run.state === 'running') this.goals.onRunSettled(run.conversation_id, 'aborted');
+        this.pump();
+      }));
+    });
   }
 
   private stopBrowserWait(runId: string): void {
@@ -1689,33 +1804,34 @@ export class RunService {
   private async recover(): Promise<void> {
     const interrupted = this.store.db.prepare(`SELECT r.*, EXISTS (SELECT 1 FROM approvals a WHERE a.run_id=r.id
       AND a.state='pending' AND json_extract(a.detail,'$.kind') IN ('login','verification','payment')) AS lost_page
-      FROM runs r WHERE r.state='running' OR (r.state IN ('queued','waiting') AND r.stop_at_step_boundary=0 AND lost_page)
+      FROM runs r WHERE r.state='running' OR (r.state IN ('queued','waiting') AND (r.stop_at_step_boundary=1 OR lost_page))
       ORDER BY r.started_at`).all() as unknown as (RunRow & { lost_page: number })[];
-    for (const run of interrupted) {
-      // A run whose own records cannot be recovered ends as failed with the reason; the
-      // other runs and the daemon go on.
-      await this.recoverRun(run).catch(async (error: unknown) => {
-        console.error(`[runs] run ${run.id} could not recover:`, error);
-        await this.end(run.id, 'failed', `The run could not recover after the restart: ${error instanceof Error ? error.message : String(error)}`);
-        this.goals.onRunSettled(run.conversation_id, 'error');
-      });
-    }
+    for (const run of interrupted) await this.recoverInterruptedRun(run);
+  }
+
+  /** Failure to recover a run ends that run with the reason and leaves the others running. */
+  private recoverInterruptedRun(run: RunRow & { lost_page: number }): Promise<void> {
+    return this.recoverRun(run).catch(async (error: unknown) => {
+      console.error(`[runs] run ${run.id} could not recover:`, error);
+      const state = await this.end(run.id, 'failed', `The run could not recover after the restart: ${error instanceof Error ? error.message : String(error)}`);
+      this.goals.onRunSettled(run.conversation_id, state === 'stopped' ? 'aborted' : 'error');
+    });
   }
 
   private async recoverRun(run: RunRow & { lost_page: number }): Promise<void> {
     if (run.stop_at_step_boundary) {
       // The person, or a disk check with its reason, stopped the run before the restart.
       await this.pauseEnvironment(run.id, run.conversation_id);
-      await this.end(run.id, run.error ? 'failed' : 'stopped', run.error ?? undefined);
-      this.goals.onRunSettled(run.conversation_id, run.error ? 'error' : 'aborted');
+      const state = await this.end(run.id, run.error ? 'failed' : 'stopped', run.error ?? undefined);
+      this.goals.onRunSettled(run.conversation_id, state === 'stopped' ? 'aborted' : 'error');
       return;
     }
     if (run.end_texts === null) {
       // An attempt an earlier daemon started without synced settings recorded no texts: the
       // run ends the way such a run is refused.
       await this.pauseEnvironment(run.id, run.conversation_id);
-      await this.end(run.id, 'failed', SETTINGS_NOT_SYNCED);
-      this.goals.onRunSettled(run.conversation_id, 'error');
+      const state = await this.end(run.id, 'failed', SETTINGS_NOT_SYNCED);
+      this.goals.onRunSettled(run.conversation_id, state === 'stopped' ? 'aborted' : 'error');
       return;
     }
     if (run.lost_page) {
@@ -1732,8 +1848,8 @@ export class RunService {
         return;
       }
       await this.pauseEnvironment(run.id, run.conversation_id);
-      await this.end(run.id, TERMINAL_BY_REASON[reason] ?? 'finished');
-      this.goals.onRunSettled(run.conversation_id, reason);
+      const state = await this.end(run.id, TERMINAL_BY_REASON[reason] ?? 'finished');
+      this.goals.onRunSettled(run.conversation_id, state === 'stopped' ? 'aborted' : reason);
       return;
     }
     if (status === 'suspended' && pendingItems(this.store, run.id).length > 0) {
@@ -1747,12 +1863,7 @@ export class RunService {
       this.suspend(run.id);
       return;
     }
-    this.store.transaction(() => {
-      this.store.db.prepare("UPDATE runs SET state = 'queued' WHERE id = ?").run(run.id);
-      enqueue(this.store, run.id);
-      this.setConversationStatus(run.conversation_id, 'queued');
-    });
-    this.publishRunState(run.id);
+    this.requeue(run);
   }
 
   private async interruptBrowserRun(run: RunRow, reason: 'pageClosed' | 'serverRestarted'): Promise<void> {
@@ -1760,23 +1871,14 @@ export class RunService {
       // The restart decision below saves the step's results, which only a running run may do.
       dequeue(this.store, run.id);
       this.store.db.prepare("UPDATE runs SET state='running', waiting_for=NULL WHERE id=?").run(run.id);
+      this.setConversationStatus(run.conversation_id, 'running');
       this.store.db.prepare(`UPDATE approvals SET state='cancelled', revision=revision+1, decided_at=?, detail=json_set(detail,'$.reason',?)
         WHERE run_id=? AND state='pending' AND json_extract(detail,'$.kind') IN ('login','verification','payment')`).run(this.store.now(), reason, run.id);
     });
     await this.pauseEnvironment(run.id, run.conversation_id);
     await this.applyRestartDecision(run);
-    if (pendingItems(this.store, run.id).length) {
-      dequeue(this.store, run.id);
-      this.suspend(run.id);
-    } else {
-      this.store.transaction(() => {
-        dequeue(this.store, run.id);
-        this.store.db.prepare("UPDATE runs SET state='queued', waiting_for=NULL WHERE id=?").run(run.id);
-        enqueue(this.store, run.id);
-        this.setConversationStatus(run.conversation_id, 'queued');
-      });
-      this.publishRunState(run.id);
-    }
+    if (pendingItems(this.store, run.id).length) this.suspend(run.id);
+    else this.requeue(run);
   }
 
   /**
@@ -1845,6 +1947,7 @@ export class RunService {
       for (const task of pending) this.work.delete(task);
     }
     this.attempts.clear();
+    this.settlingAttempts.clear();
     this.jobRecords.close();
     throwFailures([...workers, ...connections, ...work]);
   }

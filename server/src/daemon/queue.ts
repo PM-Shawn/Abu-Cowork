@@ -64,6 +64,7 @@ export function firstFreshInQueue(store: Store): string | undefined {
 export function queuePositions(store: Store): Array<{ runId: string; conversationId: string; position: number }> {
   const rows = store.db.prepare(`
     SELECT q.run_id AS runId, r.conversation_id AS conversationId FROM run_queue q JOIN runs r ON r.id = q.run_id
+    WHERE r.state = 'queued'
     ORDER BY q.enqueued_seq
   `).all() as Array<{ runId: string; conversationId: string }>;
   return rows.map((row, position) => ({ ...row, position }));

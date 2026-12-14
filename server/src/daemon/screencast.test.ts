@@ -4,7 +4,7 @@ import { Screencast, type FieldInput, type ScreenContext, type ScreenSource } fr
 
 /** The page of a test records no input of the person. */
 const unrecorded: ScreenSource['received'] = () => () => {};
-import { ScreencastFrameHeaderSchema } from '@abu/protocol';
+import { RpcErrorCode, ScreencastFrameHeaderSchema } from '@abu/protocol';
 
 it('limits a JPEG to 12 MiB before reading its body', () => {
   const header = { frameId: 1, width: 1, height: 1, url: 'https://shop.example/', focusOrigin: null };
@@ -392,6 +392,27 @@ it('presses a character key on a control the confirmed frame showed focused whil
   await expect(cast.input({ kind: 'key', frameId: 1, type: 'keyUp', key: ' ', code: 'Space' })).rejects.toThrow('focusChanged');
   expect(session.send).not.toHaveBeenCalledWith('Input.dispatchKeyEvent', expect.anything());
   expect(control.write).not.toHaveBeenCalled();
+  abort.abort();
+  await transfer;
+});
+
+it('refuses key events once the displayed document version advances before a new frame is confirmed', async () => {
+  const session = Object.assign(new EventEmitter(), { send: vi.fn(async () => {}) });
+  let version = 1;
+  const cast = new Screencast(session, async () => ({ url: 'https://shop.example/', focusOrigin: 'https://shop.example', field: null }),
+    () => version, () => false, () => false, unrecorded);
+  const delivered = Promise.withResolvers<void>();
+  const abort = new AbortController();
+  const transfer = cast.serve(async () => delivered.resolve(), abort.signal);
+  session.emit('Page.screencastFrame', { sessionId: 1, data: 'AQI=', metadata: { deviceWidth: 1, deviceHeight: 1 } });
+  await delivered.promise;
+  await cast.input({ kind: 'frameAck', frameId: 1 });
+  version = 2;
+  session.send.mockClear();
+  await expect(cast.input({ kind: 'key', frameId: 1, type: 'rawKeyDown', key: 'Escape', code: 'Escape' })).rejects.toMatchObject({
+    code: RpcErrorCode.focusChanged,
+  });
+  expect(session.send).not.toHaveBeenCalledWith('Input.dispatchKeyEvent', expect.anything());
   abort.abort();
   await transfer;
 });

@@ -93,7 +93,12 @@ function pathIsWithin(target: string, root: string): boolean {
   return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
 }
 
-function continuationPort(daemon: DaemonChannel, options: WorkerRunOptions, flushBoundary: () => Promise<void>): RuntimeContinuationPort {
+function continuationPort(
+  daemon: DaemonChannel,
+  options: WorkerRunOptions,
+  flushBoundary: () => Promise<void>,
+  progress: { confirmed: boolean; stopped: boolean },
+): RuntimeContinuationPort {
   return {
     async assertActive() {
       if (options.handoffRequested()) requestStopAtStepBoundary(options.start.conversationId);
@@ -104,9 +109,13 @@ function continuationPort(daemon: DaemonChannel, options: WorkerRunOptions, flus
       return loaded && { revision: String(loaded.revision), state: loaded.state };
     },
     async save(expectedRevision, state) {
+      // Only an acknowledged save permits a login refresh at shutdown.
+      progress.confirmed = false;
       const snapshot = state as { status: string; loop?: { turn?: unknown; result?: unknown; delegate?: unknown } };
       if (snapshot.status === 'running' && snapshot.loop && !snapshot.loop.turn && !snapshot.loop.result && !snapshot.loop.delegate) await flushBoundary();
       const saved = await daemon.request('state.save', { expectedRevision: Number(expectedRevision), state: state as never });
+      progress.confirmed = true;
+      if (saved.stopRequested) progress.stopped = true;
       return { revision: String(saved.revision), stopRequested: saved.stopRequested };
     },
   };
@@ -116,10 +125,11 @@ function continuationPort(daemon: DaemonChannel, options: WorkerRunOptions, flus
 export async function runWorkerAttempt(options: WorkerRunOptions): Promise<WorkerOutcome> {
   const { start, daemon, directories, redactor, signal } = options;
   const { runId, conversationId } = start;
+  const progress = { confirmed: false, stopped: false };
   const baseModel = Object.freeze({ providerId: start.model.providerId, modelId: start.model.modelId });
   const entrySettings: SettingsState = { ...options.settings.reader.getSnapshot(), activeModel: baseModel };
   const modelIdentity = Object.freeze(resolveRuntimeModelIdentity(entrySettings, baseModel));
-  const continuation = await createNodeContinuation(continuationPort(daemon, options, drain), {
+  const continuation = await createNodeContinuation(continuationPort(daemon, options, drain, progress), {
     runId, conversationId, workspacePath: ENV_WORKSPACE, model: baseModel,
   }, redactor.value);
   if (start.mode === 'resume' && !continuation.entry) {
@@ -132,7 +142,8 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
     daemon, env, runId, conversationId, environmentId: start.envId,
     config: () => options.settings.reader.getSnapshot().browserPermissionConfigV2,
     mode: start.permissionMode, ceiling: start.runPermissionCeiling as RunPermissionCeiling ?? null,
-    signal, takeover: options.browserTakeover, notifyFailure: error => options.log(error.message) });
+    signal, stopped: () => progress.stopped || !progress.confirmed || options.handoffRequested(),
+    takeover: options.browserTakeover, notifyFailure: error => options.log(error.message) });
   let delegate: ToolDefinition['execute'];
   const tools = createWorkerToolInvoker({
     ceiling: start.runPermissionCeiling, browserTools: browser?.tools,
@@ -411,13 +422,20 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
       await handleAgentStart(params);
       result = await handleAgentRun(params) as AgentLoopResult;
     } catch (error) {
-      if (!(error instanceof RuntimeSuspended)) throw error;
+      if (!(error instanceof RuntimeSuspended)) {
+        if (!queueFailure) {
+          await drain();
+          await writer.shutdown();
+        }
+        throw error;
+      }
       await persistence.checkpoint();
       await drain();
       await writer.shutdown();
       const stopped = await continuation.finish('suspended');
       return { stopReason: stopped?.reason ?? 'suspended', roundsUsed: continuation.roundsUsed() };
     }
+    if (result.reason === 'aborted') progress.stopped = true;
     await drain();
     await writer.shutdown();
     if (result.reason === 'suspended') {

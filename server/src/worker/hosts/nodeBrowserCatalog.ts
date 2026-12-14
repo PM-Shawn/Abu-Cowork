@@ -23,6 +23,7 @@ export interface NodeBrowserInvocation {
   readonly approvedConfig: unknown;
   readonly approved: boolean;
   readonly expectedTopLoaderId?: string;
+  readonly expectedTargetFrame?: { readonly nativeId: string; readonly loaderId: string };
   readonly authorization: RuntimeBrowserAuthorization;
   readonly input: Readonly<Record<string, unknown>>;
   readonly signal: AbortSignal;
@@ -35,6 +36,7 @@ export interface AuthorizedBrowserCall {
   approvedConfig: unknown;
   approved: boolean;
   expectedTopLoaderId?: string;
+  expectedTargetFrame?: { readonly nativeId: string; readonly loaderId: string };
   browserAuthorization: RuntimeBrowserAuthorization;
   browserOperation: RuntimeBrowserOperationContext;
   uploadBytes: ReadonlyMap<string, Uint8Array>;
@@ -143,6 +145,7 @@ export async function createNodeBrowserCatalog(options: {
     const operation = createNodeBrowserOperation({ identity, toolName: name, reportMetadata: call.report });
     const invocation: Invocation = { authorization, approvedConfig: call.approvedConfig, approved: call.approved,
       ...(call.expectedTopLoaderId ? { expectedTopLoaderId: call.expectedTopLoaderId } : {}),
+      ...(call.expectedTargetFrame ? { expectedTargetFrame: call.expectedTargetFrame } : {}),
       input: captured, signal, operation, observations: [], failed: false,
       toolName: name, toolUseId: context.toolCallId!, uploadBytes: call.uploadBytes };
     const meta: Record<string, unknown> = {

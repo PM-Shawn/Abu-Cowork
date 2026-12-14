@@ -222,7 +222,7 @@ it('installs the signed program and both images without changing the installed s
     const { publicKey, privateKey } = generateKeyPairSync('ed25519');
     const signature = sign(null, manifest, privateKey);
     const installRelease = () => installVerifiedRelease({
-      install, images, base: new URL('https://release.example/'), publicKey, version: '1.3.0', architecture: 'x64',
+      install, images, base: new URL('https://release.example/'), publicKey, version: '1.3.0', architecture: 'x64', installedEnvctlProtocol: 1,
       get: async url => new Response(url.pathname.endsWith('.sig') ? signature : url.pathname.endsWith('.json') ? manifest : contents),
     });
     await installRelease();

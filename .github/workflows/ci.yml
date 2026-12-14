@@ -54,6 +54,10 @@ jobs:
         if: ${{ !cancelled() && steps.install.outcome == 'success' }}
         run: npm run lint
 
+      - name: Check Chromium test projects
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: npm run check:chromium-projects
+
   typecheck:
     runs-on: ubuntu-latest
     timeout-minutes: 20

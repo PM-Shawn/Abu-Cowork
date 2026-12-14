@@ -187,6 +187,7 @@ jobs:
         run: |
           npm run build
           npm run lint
+          npm run check:chromium-projects
           npm test
           npm run parity:check
           npm run electron:bootstrap-test
@@ -507,6 +508,7 @@ jobs:
         run: |
           npm run build
           npm run lint
+          npm run check:chromium-projects
           npm test
           npm run parity:check
 

@@ -25,6 +25,14 @@ export interface FocusedField {
 
 export type ScreenContext = { url: string; focusOrigin: string | null; field: FocusedField | null };
 
+const screenDocuments = new WeakMap<ScreenContext, () => boolean>();
+
+/** Associates a screen observation with a synchronous check that the observed document is still on the page. */
+export function bindScreenDocument(context: ScreenContext, sameDocument: () => boolean): ScreenContext {
+  screenDocuments.set(context, sameDocument);
+  return context;
+}
+
 /** Text and the key events of a character without Alt, Control or Meta; the field receives them instead of the page. */
 function fieldInput(input: Exclude<BrowserInput, { kind: 'frameAck' | 'mouse' }>): FieldInput | undefined {
   if (input.kind === 'text') return { type: 'text', text: input.text };
@@ -96,7 +104,15 @@ export interface ScreenSource {
   received: (pressed: boolean) => () => void;
 }
 
-interface Shown { id: number; field: FocusedField | null; session: CastSession; received: ScreenSource['received'] }
+interface Shown {
+  id: number;
+  field: FocusedField | null;
+  session: CastSession;
+  source: ScreenSource;
+  version: number;
+  sameDocument?: () => boolean;
+  received: ScreenSource['received'];
+}
 
 const SCREENCAST = { format: 'jpeg', quality: 60, maxWidth: 800 } as const;
 
@@ -155,10 +171,17 @@ export class Screencast {
     return turn;
   }
 
+  private sameDisplayedDocument(displayed: Shown): boolean {
+    if (displayed.source !== this.source || displayed.source.closed()) return false;
+    if (displayed.sameDocument) return displayed.sameDocument();
+    return displayed.source.documentVersion() === displayed.version;
+  }
+
   private async apply(input: Exclude<BrowserInput, { kind: 'frameAck' }>) {
     const displayed = this.displayed;
     if (!displayed) throw this.moved && this.serving ? new FocusChanged() : new Error('The browser is not being displayed');
     if (input.frameId !== displayed.id) throw new FocusChanged();
+    if (input.kind !== 'mouse' && !this.sameDisplayedDocument(displayed)) throw new FocusChanged();
     // Characters go to the element the confirmed frame showed focused, and only while it holds the focus.
     const typed = input.kind === 'mouse' ? undefined : fieldInput(input);
     const pressed = input.kind === 'text' || input.type === 'mousePressed' || input.type === 'keyDown' || input.type === 'rawKeyDown';
@@ -179,6 +202,7 @@ export class Screencast {
     }
     if (input.kind === 'text') throw new Error('Text input reaches the page only through its field');
     const { kind, frameId: _frameId, ...params } = input;
+    if (kind === 'key' && !this.sameDisplayedDocument(displayed)) throw new FocusChanged();
     const applied = displayed.received(pressed);
     try {
       await displayed.session.send(kind === 'mouse' ? 'Input.dispatchMouseEvent' : 'Input.dispatchKeyEvent', params);
@@ -309,11 +333,21 @@ export class Screencast {
         clearTimeout(stall);
         stall = undefined;
         const bytes = Buffer.from(frame.data, 'base64');
-        const { url, focusOrigin, field } = observed.value.value;
+        const contextValue = observed.value.value;
+        const { url, focusOrigin, field } = contextValue;
         const header = ScreencastFrameHeaderSchema.parse({ frameId: ++this.frameId, size: bytes.length,
           width: frame.metadata.deviceWidth, height: frame.metadata.deviceHeight, url, focusOrigin });
         const ack = Promise.withResolvers<void>();
-        this.pending = { id: header.frameId, field, session: source.session, received: source.received, acknowledged: ack.resolve };
+        this.pending = {
+          id: header.frameId,
+          field,
+          session: source.session,
+          source,
+          version: observed.value.version,
+          sameDocument: screenDocuments.get(contextValue),
+          received: source.received,
+          acknowledged: ack.resolve,
+        };
         await write(Buffer.concat([Buffer.from(JSON.stringify(header) + '\n'), bytes]));
         await ack.promise;
         if (!closed && source === this.source && open(source)) {

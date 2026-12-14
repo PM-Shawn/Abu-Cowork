@@ -8,7 +8,7 @@ import { resolveBrowserPermissionConfig } from '@/core/permissions/browserPermis
 import { RuntimeCapabilityFailure } from '@/core/tools/runtimeCapabilityFailure';
 import { keyEventFor } from '../../../../abu-browser-shared/browserKeyboard.cjs';
 import { JS_DIALOG_AUTO_DISMISS_MS, JS_DIALOG_UNTRUSTED_NOTICE } from '../../../../abu-browser-bridge/src/types';
-import { createNodeBrowserLifecycle } from './nodeBrowserLifecycle';
+import { createNodeBrowserLifecycle, withBrowserWrites } from './nodeBrowserLifecycle';
 import { createNodeBrowserTemporary } from './nodeBrowserTemporary';
 import { ENV_WORKSPACE, type EnvFiles } from './envFiles';
 import type { DaemonChannel } from '../daemonChannel';
@@ -18,7 +18,7 @@ import { browserWaitChecks, inspectBrowserWait, screenContext } from './browserW
 import { createBrowserLoginHistory, createBrowserLoginState } from './browserLoginState';
 import { BrowserHandoffRequired, closingTakeoverWindows, type BrowserTakeover } from './browserTakeover';
 import { actsOnPage, evaluateCloudBrowserAction } from './browserPolicy';
-import { confirmDialogSource, createNodeBrowserPage, type ConfirmedDialogSource, type FrameRow, type NodeBrowserPage, type NodeBrowserDialogOpening } from './nodeBrowserPage';
+import { confirmDialogSource, createNodeBrowserPage, targetClosed, type ConfirmedDialogSource, type FrameRow, type NodeBrowserPage, type NodeBrowserDialogOpening } from './nodeBrowserPage';
 import { isHighRiskUrl } from '../../../../abu-browser-shared/highRiskSites.mjs';
 import { BrowserCommandTimeout, CDP_COMMAND_TIMEOUT_MS, within } from './cdpLimit';
 import type { RuntimeBrowserDialogReceipt } from '@/core/browser/runtimeBrowserOperation';
@@ -73,6 +73,9 @@ const UNOWNED_DIALOG_CLOSED = 'The page opened this dialog while no browser acti
   + 'closed without an answer. If the task needs it, repeat the step that opens it.';
 const UNCONFIRMED_DIALOG_CLOSED ='The page opened a dialog whose source could not be confirmed, so it was closed. '
   + 'If this step needs that dialog, ask the person to handle it on their computer.';
+const AUTO_DISMISSED_DIALOG = 'The page dialog was dismissed automatically.';
+const DIALOG_CHANGED = 'The dialog this answer was meant for is no longer open, so nothing was answered. '
+  + 'Read the current dialog with abu-browser__get_dialog before answering.';
 const MAX_DIALOG_DISMISS_ROUNDS = 10;
 const DIALOG_DISMISS_SETTLE_MS = 50;
 
@@ -101,6 +104,7 @@ interface Tab {
   readers?: { invocation: NodeBrowserInvocation; count: number };
   activeOperation?: { action: string; invocation: NodeBrowserInvocation; endActivation(): void; closePrevented?(): void; noteUnconfirmedDialog?(): void };
   nativeOpening?: NodeBrowserDialogOpening;
+  answeredOpening?: NodeBrowserDialogOpening;
   dialogHandle?: Dialog;
   pairing?: Promise<void>;
   dialog?: { native: Dialog; opening: NodeBrowserDialogOpening; confirmed: ConfirmedDialogSource; info: { type: string; message: string; defaultPrompt: string; url: string; openedAt: number };
@@ -122,13 +126,15 @@ export async function createNodeBrowserHost(options: {
   mode: PermissionMode;
   ceiling: RunPermissionCeiling | null;
   signal: AbortSignal;
+  stopped?(): boolean;
   notifyFailure(error: RuntimeCapabilityFailure): void;
 }) {
   let failure: RuntimeCapabilityFailure | undefined;
   const failed = (error: RuntimeCapabilityFailure) => { failure ??= error; options.notifyFailure(error); };
+  const isStopped = () => options.signal.aborted || options.stopped?.() === true;
   const directory = await createNodeBrowserTemporary(options.env);
   const lifecycle = await createNodeBrowserLifecycle({ ...options, artifactsDir: directory });
-  const logins = createBrowserLoginState(lifecycle.context, options.daemon);
+  const logins = createBrowserLoginState(lifecycle.context, options.daemon, isStopped);
   const resources = new Set<NodeBrowserPage>();
   async function releaseResources(): Promise<void> {
     const results = await Promise.allSettled([...resources].map(async resource => {
@@ -162,6 +168,7 @@ export async function createNodeBrowserHost(options: {
   const closingController = new AbortController();
   const activeSends = new Set<Promise<unknown>>();
   const dismissedHandles = new WeakSet<Dialog>();
+  const autoDismissedDialogs = new Set<string>();
   const owned = new Set<Promise<unknown>>();
   function own<T>(original: Promise<T>): Promise<T> {
     owned.add(original);
@@ -204,14 +211,8 @@ export async function createNodeBrowserHost(options: {
       }
       invocation.operation.setTarget(entry.receipt.target);
     }
-    entry.responding = true;
-    clearTimeout(entry.timer);
-    entry.disposition = automatic ? 'auto-dismissed' : accept ? 'accepted' : 'dismissed';
-    if (automatic && entry.operation && !entry.operation.terminal) entry.operation.markUnknown('dialog_expired');
     const source = tab.resource.dialogSource(entry.confirmed);
-    entry.ownerSignal?.throwIfAborted();
-    if (tab.nativeOpening !== entry.opening || tab.dialogHandle !== entry.native || entry.native.page() !== tab.resource.page
-      || (entry.operation && entry.operation.terminal)) {
+    if (tab.nativeOpening !== entry.opening || tab.dialogHandle !== entry.native || entry.native.page() !== tab.resource.page) {
       throw new RuntimeCapabilityFailure('The original dialog handle changed');
     }
     if (entry.receipt) {
@@ -229,17 +230,36 @@ export async function createNodeBrowserHost(options: {
         throw new RuntimeCapabilityFailure('Dialog source changed after its reply was authorized');
       }
     }
-    if (accept) await entry.native.accept(promptText);
-    else await entry.native.dismiss();
+    // Dismissal belongs to the dialog and can outlive the action that opened it.
+    entry.responding = true;
+    tab.answeredOpening = entry.opening;
     clearTimeout(entry.timer);
+    entry.disposition = automatic ? 'auto-dismissed' : accept ? 'accepted' : 'dismissed';
+    if (automatic && entry.receipt) autoDismissedDialogs.add(entry.receipt.dialogId);
+    if (automatic && entry.operation && !entry.operation.terminal) entry.operation.markUnknown('dialog_expired');
+    if (automatic) await dismissDialogOnce(dismissedHandles, entry.native);
+    else {
+      dismissedHandles.add(entry.native);
+      await withBrowserWrites(() => accept ? entry.native.accept(promptText) : entry.native.dismiss(), invocation?.signal);
+    }
     if (tab.dialog === entry) tab.dialog = undefined;
     tab.lastDialog = { ...entry.info, disposition: entry.disposition };
     return { tabId: tab.id, handled: true, action: accept ? 'accept' : 'dismiss', dialog: entry.info,
       untrustedContentNotice: JS_DIALOG_UNTRUSTED_NOTICE, message: 'The original dialog was answered.' };
   }
+  function hasUnpairedDialogEvent(tab: Tab): boolean {
+    if (tab.dialog) return false;
+    if (tab.answeredOpening && tab.nativeOpening === tab.answeredOpening) return false;
+    return Boolean(tab.nativeOpening || tab.dialogHandle);
+  }
+  function dialogAutoDismissed(tab: Tab, dialogId?: string): boolean {
+    if (dialogId !== undefined && autoDismissedDialogs.has(dialogId)) return true;
+    if (tab.dialog) return tab.dialog.responding && tab.dialog.disposition === 'auto-dismissed';
+    return tab.lastDialog?.disposition === 'auto-dismissed';
+  }
   function pairDialog(tab: Tab): Promise<void> {
     if (tab.pairing) return tab.pairing;
-    if (!tab.nativeOpening || !tab.dialogHandle) return Promise.resolve();
+    if (!tab.nativeOpening || !tab.dialogHandle || tab.nativeOpening === tab.answeredOpening) return Promise.resolve();
     const original = (async () => {
       const opening = tab.nativeOpening;
       const native = tab.dialogHandle;
@@ -258,9 +278,10 @@ export async function createNodeBrowserHost(options: {
       if (!found) {
         console.info('[browser] Dismissed a dialog whose source frame could not be confirmed',
           normalizeBrowserOrigin(tab.resource.page.url()) ?? 'without a website');
+        tab.answeredOpening = opening;
         tab.lastDialog = { type: opening.type, openedAt: Date.now(), disposition: 'unconfirmed-dismissed' };
         tab.activeOperation?.noteUnconfirmedDialog?.();
-        await native.dismiss();
+        await dismissDialogOnce(dismissedHandles, native);
         for (const wake of tab.dialogWaiters) wake();
         tab.dialogWaiters.clear();
         return;
@@ -285,7 +306,7 @@ export async function createNodeBrowserHost(options: {
     tab.pairing = original;
     void original.then(() => {
       if (tab.pairing === original) tab.pairing = undefined;
-      if (!closing && !options.signal.aborted && !tab.dialog && tab.nativeOpening && tab.dialogHandle) own(pairDialog(tab));
+      if (!closing && !options.signal.aborted && hasUnpairedDialogEvent(tab) && tab.nativeOpening && tab.dialogHandle) own(pairDialog(tab));
     },
       () => {
         if (tab.pairing === original) tab.pairing = undefined;
@@ -295,9 +316,12 @@ export async function createNodeBrowserHost(options: {
     return original;
   }
   /** Waits for an opening dialog on `tab` to finish pairing when either half of its browser events has arrived. */
-  async function waitForDialogReady(tab: Tab, signal?: AbortSignal): Promise<void> {
+  async function waitForDialogReady(tab: Tab, signal?: AbortSignal, untilAnsweredClosed = false): Promise<void> {
     if (tab.pairing) await tab.pairing;
-    while (!closing && !failure && !tab.dialog && (tab.nativeOpening || tab.dialogHandle)) {
+    // An answered dialog still covers the page until Chromium reports it closed; page tools wait for that.
+    const answeredOpen = () => untilAnsweredClosed && !tab.dialog && !!tab.answeredOpening
+      && tab.nativeOpening === tab.answeredOpening;
+    while (!closing && !failure && (hasUnpairedDialogEvent(tab) || answeredOpen())) {
       if (tab.pairing) {
         await tab.pairing;
         continue;
@@ -359,7 +383,7 @@ export async function createNodeBrowserHost(options: {
       if (!opening || opening.frameId !== closed.frameId || opening.session !== closed.session
         || opening.dialogSequence !== closed.dialogSequence) {
         if (closing) {
-          tab.dialog = undefined; tab.dialogHandle = undefined; tab.nativeOpening = undefined;
+          tab.dialog = undefined; tab.dialogHandle = undefined; tab.nativeOpening = undefined; tab.answeredOpening = undefined;
           return;
         }
         failed(new RuntimeCapabilityFailure('Native dialog close has another source')); return;
@@ -370,7 +394,7 @@ export async function createNodeBrowserHost(options: {
         tab.lastDialog = { ...entry.info, disposition: entry.disposition ?? 'closed' };
         if (entry.info.type === 'beforeunload' && !closed.result) tab.activeOperation?.closePrevented?.();
       }
-      tab.dialog = undefined; tab.dialogHandle = undefined; tab.nativeOpening = undefined;
+      tab.dialog = undefined; tab.dialogHandle = undefined; tab.nativeOpening = undefined; tab.answeredOpening = undefined;
       for (const wake of tab.dialogWaiters) wake();
       tab.dialogWaiters.clear();
     });
@@ -388,6 +412,7 @@ export async function createNodeBrowserHost(options: {
   }
   const makeResource = async (page: Parameters<typeof createNodeBrowserPage>[0]['page']) => {
     const resource = await createNodeBrowserPage({ page,
+    attached: page === lifecycle.initial.page ? lifecycle.initial : undefined,
     context: lifecycle.context, source: __NODE_BROWSER_CONTENT_SOURCE__, assertActive: lifecycle.assertActive,
     notifyFailure: failed,
     reserveReferences() {
@@ -407,7 +432,13 @@ export async function createNodeBrowserHost(options: {
     if (!tab) throw new RuntimeCapabilityFailure('The network closed a page the task created');
     return tab;
   }
-  for (const page of lifecycle.context.pages()) { explicitPages.add(page); await registerCreated(page); }
+  // The page created to identify the private context can serve the first create_tab until another call uses it.
+  let initialBlank: Tab | undefined;
+  for (const page of lifecycle.context.pages()) {
+    explicitPages.add(page);
+    const tab = await registerCreated(page);
+    if (page === lifecycle.initial.page && page.url() === 'about:blank') initialBlank = tab;
+  }
   lifecycle.context.on('page', page => {
     const original = (async () => {
       await Promise.allSettled([...creating]);
@@ -436,6 +467,10 @@ export async function createNodeBrowserHost(options: {
     own(original);
   });
   async function createTab() {
+    const blank = initialBlank;
+    initialBlank = undefined;
+    if (blank && tabs.size === 1 && tabs.get(blank.id) === blank && !blank.resource.page.isClosed()
+      && blank.resource.page.url() === 'about:blank' && !unanswering(blank)) return blank;
     const original = lifecycle.context.newPage();
     creating.add(original);
     try {
@@ -446,6 +481,7 @@ export async function createNodeBrowserHost(options: {
     } finally { creating.delete(original); }
   }
   function tabFor(payload: Record<string, unknown>): Tab {
+    initialBlank = undefined;
     const id = payload.tabId === undefined ? currentTab : payload.tabId;
     const tab = typeof id === 'number' ? tabs.get(id) : undefined;
     if (!tab || tab.resource.page.isClosed()) throw new RuntimeCapabilityFailure('This tab is unavailable to the execution');
@@ -549,31 +585,46 @@ export async function createNodeBrowserHost(options: {
   async function authorizeCall(name: string, input: Record<string, unknown>, context: ToolExecutionContext): Promise<AuthorizedBrowserCall | string> {
     if (options.takeover.waiting) return 'The browser is with the person.';
     const toolUseId = context.toolCallId!;
-    const navigation = (name === 'abu-browser__create_tab' || name === 'abu-browser__navigate') && typeof input.url === 'string';
+    const navigation = name === 'abu-browser__create_tab' || (name === 'abu-browser__navigate' && (input.action ?? 'goto') === 'goto');
+    const history = name === 'abu-browser__navigate' && !navigation;
     const listing = ['abu-browser__get_tabs', 'abu-browser__list_tabs', 'abu-browser__get_downloads', 'abu-browser__connection_status'].includes(name);
     const tab = listing || name === 'abu-browser__create_tab' ? undefined : tabFor(input);
-    if (tab) await waitForDialogReady(tab, context.abortSignal);
+    if (tab) await waitForDialogReady(tab, context.abortSignal, !DIALOG_TOOLS.includes(name));
     // While a dialog is open only the dialog tools run, and while the top document is still opening only the tools that
     // replace or close the page; they judge the frames the last scan observed.
     if (tab && dialogOpen(tab) && !DIALOG_TOOLS.includes(name)) return DIALOG_OPEN;
     const opening = tab?.resource.opening();
     if (opening !== undefined && !LEAVING_TOOLS.includes(name)) return stillOpening(opening);
     const readPage = !!tab && !unanswering(tab);
-    const topUrl = navigation ? String(input.url) : tab?.resource.page.url() ?? '';
+    const guardTopDocument = !!tab && readPage && !navigation && !DIALOG_TOOLS.includes(name);
+    const initialTopLoaderId = guardTopDocument ? tab.resource.currentTopLoaderId() : undefined;
     const frames = navigation || !tab ? [] : readPage ? await tab.resource.frames() : tab.resource.observed();
-    const topLoaderId = tab && readPage && !LEAVING_TOOLS.includes(name) && !DIALOG_TOOLS.includes(name)
-      ? tab.resource.resolve('f0', false).loaderId : undefined;
+    // History commands can leave a loading page. Its last scanned frame still identifies the committed document.
+    const loadingHistory = tab && !readPage && history;
+    if (loadingHistory && !frames.length) return 'Error: ' + NOT_SENT;
+    const topRecord = guardTopDocument ? tab.resource.resolve('f0', false) : undefined;
+    const topLoaderId = topRecord?.loaderId;
+    const topUrl = navigation ? String(input.url) : (topRecord?.url ?? tab?.resource.page.url() ?? '');
     const explicit = typeof input.frameId === 'string' ? input.frameId : undefined;
     if (explicit && !frames.some(frame => frame.frameId === explicit)) return 'Error: Unknown browser frame';
-    if (name === 'abu-browser__handle_dialog' && tab && !tab.dialog && tab.lastDialog?.disposition === 'unconfirmed-dismissed') {
-      return 'Error: ' + UNCONFIRMED_DIALOG_CLOSED;
+    const explicitRecord = guardTopDocument && explicit && explicit !== 'f0' ? tab.resource.resolve(explicit, false) : undefined;
+    if (name === 'abu-browser__handle_dialog' && tab) {
+      if (dialogAutoDismissed(tab)) return 'Error: ' + AUTO_DISMISSED_DIALOG;
+      if (!tab.dialog && tab.lastDialog?.disposition === 'unconfirmed-dismissed') {
+        return 'Error: ' + UNCONFIRMED_DIALOG_CLOSED;
+      }
     }
     // A dialog tool acts on the document that opened the dialog (or the top document when none is open),
     // and a key sent to no frame on the focused document, which is the only document the key reaches.
-    const source = DIALOG_TOOLS.includes(name) && tab?.dialog ? tab.resource.dialogSource(tab.dialog.confirmed) : undefined;
+    const source = DIALOG_TOOLS.includes(name) && tab?.dialog && !tab.dialog.responding
+      ? tab.resource.dialogSource(tab.dialog.confirmed) : undefined;
+    // An answer is approved for the dialog open now; the reply names it, and no later dialog takes its place.
+    const answered = name === 'abu-browser__handle_dialog' ? tab?.dialog : undefined;
     const focused = !explicit && name === 'abu-browser__keyboard' && tab && readPage ? await focusedRecord(tab) : undefined;
     if (focused && 'refused' in focused) return 'Error: ' + focused.refused;
     if (focused && !frames.some(frame => frame.frameId === focused.frameId)) return 'Error: ' + KEY_FOCUS_UNKNOWN;
+    const targetRecord = loadingHistory ? tab.resource.resolve('f0', false)
+      : explicitRecord ?? (guardTopDocument && focused && focused.frameId !== 'f0' ? focused : undefined);
     const reached = explicit ?? source?.frameId ?? (name === 'abu-browser__get_dialog' && frames.length ? 'f0' : undefined) ?? focused?.frameId;
     const relevant = reached ? frameAncestry(frames, reached) : frames;
     const origins = Object.fromEntries(relevant.flatMap(frame => frame.origin ? [[frame.frameId, frame.origin]] : []));
@@ -604,8 +655,18 @@ export async function createNodeBrowserHost(options: {
       const wait = await inspectBrowserWait(tab.resource, frames);
       if (wait) return (await handoff(tab, wait.kind, toolUseId, wait.target, name, input)).message;
     }
-    const expectedTopLoaderId = gate?.ask || name === 'abu-browser__execute_js' ? topLoaderId : undefined;
+    const scannedTopLoaderId = initialTopLoaderId ?? topLoaderId;
+    const tracksDocument = Boolean(gate?.ask || history || name === 'abu-browser__execute_js');
+    const expectedTopLoaderId = tracksDocument ? scannedTopLoaderId : undefined;
+    const expectedTargetFrame = tracksDocument && targetRecord
+      ? { nativeId: targetRecord.nativeId, loaderId: targetRecord.loaderId } : undefined;
     const files = name === 'abu-browser__upload_file' ? await prepareBrowserUpload(options.env, input.files, toolUseId) : [];
+    if (tab && (
+      (scannedTopLoaderId !== undefined && (topLoaderId !== scannedTopLoaderId || !tab.resource.hasTopDocument(scannedTopLoaderId)))
+      || (targetRecord !== undefined && !tab.resource.hasFrameDocument(targetRecord.nativeId, targetRecord.loaderId))
+    )) {
+      return 'Error: ' + NOT_SENT;
+    }
     const origin = normalizeBrowserOrigin(topUrl);
     const targetOrigin = name === 'abu-browser__execute_js' && explicit
       ? frames.find(frame => frame.frameId === explicit)?.origin ?? null
@@ -623,11 +684,15 @@ export async function createNodeBrowserHost(options: {
       if (approval.decision !== 'allow') return 'The person declined the browser action.';
       approved = true;
     }
-    const reply = name === 'abu-browser__handle_dialog' ? tab?.dialog?.receipt : undefined;
+    if (name === 'abu-browser__handle_dialog' && tab && tab.dialog !== answered) {
+      return 'Error: ' + (answered && dialogAutoDismissed(tab, answered.receipt?.dialogId) ? AUTO_DISMISSED_DIALOG : DIALOG_CHANGED);
+    }
+    const reply = answered?.receipt;
     return {
       approvedConfig,
       approved,
       ...(expectedTopLoaderId ? { expectedTopLoaderId } : {}),
+      ...(expectedTargetFrame ? { expectedTargetFrame } : {}),
       browserAuthorization: { unattended: true, expectedOrigin: origin ?? undefined, popupOrigin: origin ?? undefined,
         expectedFrameOrigins: origins, ...(files.length ? { approvedUploadFiles: files.map(file => file.approved) } : {}) },
       browserOperation: { actionId: randomUUID(), environmentId: options.environmentId,
@@ -640,6 +705,7 @@ export async function createNodeBrowserHost(options: {
     if (options.takeover.waiting) return 'The browser is with the person.';
     if (!context?.toolCallId || (input.reason !== 'login' && input.reason !== 'verification')) throw new Error('Invalid browser verification request');
     const tab = tabFor(input);
+    await waitForDialogReady(tab, context.abortSignal, true);
     if (dialogOpen(tab)) return DIALOG_OPEN;
     const opening = tab.resource.opening();
     if (opening !== undefined) return stillOpening(opening);
@@ -659,13 +725,13 @@ export async function createNodeBrowserHost(options: {
     return (await handoff(tab, gate.outcome === 'pauseForPayment' ? 'payment' : input.reason, context.toolCallId, tab.resource.resolve(), name, input)).message;
   }
   async function dom(tab: Tab, action: string, payload: Record<string, unknown>, invocation: NodeBrowserInvocation,
-    limitMs: number): Promise<NodeBrowserActionOutcome> {
+    limitMs: number, markSent: () => void): Promise<NodeBrowserActionOutcome> {
     const record = tab.resource.resolve(typeof payload.frameId === 'string' ? payload.frameId : 'f0');
     if (typeof payload.expectedOrigin !== 'string' || payload.expectedOrigin !== record.origin) {
       throw new RuntimeCapabilityFailure('The document differs from this invocation\'s approved origin');
     }
     invocation.signal.throwIfAborted();
-    const operation = record.world.start(action, payload, limitMs, () => tab.network.canActivate());
+    const operation = record.world.start(action, payload, limitMs, () => tab.network.canActivate(), markSent);
     const acknowledgements: Promise<PromiseSettledResult<void>>[] = [];
     const abort = () => {
       const original = operation.cancel(invocation.signal.reason);
@@ -719,28 +785,51 @@ export async function createNodeBrowserHost(options: {
     return !!target.value && 'node' in target.value;
   }
   /** Presses a key in the focused document, which has to be the frame `judged` the payment check judged. */
-  async function keyboard(tab: Tab, payload: Record<string, unknown>, invocation: NodeBrowserInvocation, judged: string): Promise<NodeBrowserActionOutcome> {
+  async function keyboard(tab: Tab, payload: Record<string, unknown>, invocation: NodeBrowserInvocation, judged: string,
+    markSent: () => void): Promise<NodeBrowserActionOutcome> {
+    const topLoaderId = tab.resource.resolve('f0', false).loaderId;
+    const laterStep = invocation.toolName === 'abu-browser__batch' && invocation.operation.hasTarget;
+    const { expectedTopLoaderId, expectedTargetFrame } = invocation;
+    const approvedDocumentUnchanged = () => laterStep || (
+      (expectedTopLoaderId === undefined || tab.resource.hasTopDocument(expectedTopLoaderId))
+      && (expectedTargetFrame === undefined || tab.resource.hasFrameDocument(expectedTargetFrame.nativeId, expectedTargetFrame.loaderId))
+    );
+    const sameTargetDocument = (current: ReturnType<NodeBrowserPage['resolve']>) =>
+      approvedDocumentUnchanged()
+      && tab.resource.hasTopDocument(topLoaderId)
+      && tab.resource.hasFrameDocument(current.nativeId, current.loaderId);
     const record = await focusedRecord(tab);
+    if (!approvedDocumentUnchanged() || !tab.resource.hasTopDocument(topLoaderId)) throw new NodeBrowserActionError(NOT_SENT);
     if ('refused' in record) throw new NodeBrowserActionError(record.refused);
     if (record.frameId !== judged) throw new NodeBrowserActionError(KEY_FOCUS_MOVED);
     const expected = record.frameId === 'f0' ? invocation.authorization.expectedOrigin
       : invocation.authorization.expectedFrameOrigins?.[record.frameId];
     if (!expected || record.origin !== expected) throw new RuntimeCapabilityFailure('The focused document has no matching origin approval');
+    if (!sameTargetDocument(record)) throw new NodeBrowserActionError(NOT_SENT);
     invocation.signal.throwIfAborted();
     const event = keyEventFor({ key: String(payload.key), modifiers: payload.modifiers as string[] | undefined });
     const message = `Key press: ${String(payload.key)}`;
-    const pressed = await untilStopped(record.world.input(async () => {
-      if (!await keepsFocus(record)) throw new NodeBrowserActionError(KEY_FOCUS_MOVED);
+    const checkFocus = async () => {
+      const focused = await keepsFocus(record);
+      if (!sameTargetDocument(record)) throw new NodeBrowserActionError(NOT_SENT);
+      if (!focused) throw new NodeBrowserActionError(KEY_FOCUS_MOVED);
+    };
+    const pressed = await untilStopped(record.world.input(() => {
+      invocation.signal.throwIfAborted();
+      if (!sameTargetDocument(record)) throw new NodeBrowserActionError(NOT_SENT);
+      markSent();
       return tab.resource.session.send('Input.dispatchKeyEvent', { ...event, type: event.text ? 'keyDown' : 'rawKeyDown', unmodifiedText: event.text });
-    }), invocation);
+    }, checkFocus), invocation);
     // The key's release belongs to the document that received the press.
     if (pressed.navigated !== undefined) return { ...pressed, value: { success: true, message } };
     invocation.signal.throwIfAborted();
-    if (!await keepsFocus(record)) {
+    const releaseFocused = await keepsFocus(record);
+    invocation.signal.throwIfAborted();
+    if (!releaseFocused || !tab.resource.hasTopDocument(topLoaderId) || !tab.resource.hasFrameDocument(record.nativeId, record.loaderId)) {
       return { value: { success: true, message: `${message}. The keyboard focus moved to another frame while the key was down; its release was not sent.` } };
     }
-    await tab.resource.session.send('Input.dispatchKeyEvent', { key: event.key, code: event.code, windowsVirtualKeyCode: event.windowsVirtualKeyCode,
-      modifiers: event.modifiers, type: 'keyUp' });
+    await withBrowserWrites(() => tab.resource.session.send('Input.dispatchKeyEvent', { key: event.key, code: event.code,
+      windowsVirtualKeyCode: event.windowsVirtualKeyCode, modifiers: event.modifiers, type: 'keyUp' }), invocation.signal);
     return { value: { success: true, message } };
   }
   const backend = {
@@ -758,6 +847,7 @@ export async function createNodeBrowserHost(options: {
         if (payload.ownerId !== options.conversationId || payload.runId !== options.runId) throw new RuntimeCapabilityFailure('Browser action has another owner');
         if (options.takeover.waiting) return { success: false, error: 'The browser is with the person.' };
         if (action === 'get_tabs') {
+          initialBlank = undefined;
           if (!tabs.size && payload.createIfEmpty !== false) await createTab();
           const rows = await Promise.all([...tabs.values()].filter(tab => visible(tab.resource.page.url())).map(async tab => ({ tabId: tab.id, title: await tab.resource.title(),
             url: tab.resource.page.url(), active: currentTab === tab.id, isCurrentTab: currentTab === tab.id,
@@ -783,19 +873,34 @@ export async function createNodeBrowserHost(options: {
         const tab = tabFor(payload);
         if (action === 'get_dialog') {
           await waitForDialogReady(tab, invocation.signal);
-          const unconfirmedClosed = !tab.dialog && tab.lastDialog?.disposition === 'unconfirmed-dismissed';
-          return { success: true, ...(tab.dialog?.receipt && tab.dialog.operation && !tab.dialog.operation.terminal
-            && tab.dialog.ownerSignal && !tab.dialog.ownerSignal.aborted ? { dialogReceipt: tab.dialog.receipt } : {}), data: { tabId: tab.id, pending: !!tab.dialog,
-            ...(tab.dialog ? { dialog: tab.dialog.info, waitingMs: Date.now() - tab.dialog.info.openedAt,
+          const activeDialog = tab.dialog && !tab.dialog.responding ? tab.dialog : undefined;
+          const unconfirmedClosed = !activeDialog && tab.lastDialog?.disposition === 'unconfirmed-dismissed';
+          const autoDismissed = !activeDialog && dialogAutoDismissed(tab);
+          const lastDialog = tab.lastDialog ?? (tab.dialog?.responding && tab.dialog.disposition
+            ? { ...tab.dialog.info, disposition: tab.dialog.disposition } : undefined);
+          return { success: true, ...(activeDialog?.receipt && activeDialog.operation && !activeDialog.operation.terminal
+            && activeDialog.ownerSignal && !activeDialog.ownerSignal.aborted ? { dialogReceipt: activeDialog.receipt } : {}), data: { tabId: tab.id, pending: !!activeDialog,
+            ...(activeDialog ? { dialog: activeDialog.info, waitingMs: Date.now() - activeDialog.info.openedAt,
               autoDismissAfterMs: JS_DIALOG_AUTO_DISMISS_MS, untrustedContentNotice: JS_DIALOG_UNTRUSTED_NOTICE } : {}),
-            ...(tab.lastDialog ? { last: tab.lastDialog } : {}),
-            message: tab.dialog ? 'A page-authored dialog is pending.'
-              : unconfirmedClosed ? UNCONFIRMED_DIALOG_CLOSED : 'No dialog is open.' } };
+            ...(lastDialog ? { last: lastDialog } : {}),
+            message: activeDialog ? 'A page-authored dialog is pending.'
+              : unconfirmedClosed ? UNCONFIRMED_DIALOG_CLOSED
+              : autoDismissed ? AUTO_DISMISSED_DIALOG : 'No dialog is open.' } };
         }
         if (action === 'handle_dialog') {
           await waitForDialogReady(tab, invocation.signal);
+          if (dialogAutoDismissed(tab, invocation.operation.identity.replyTo?.dialogId)) {
+            return {
+              success: false,
+              error: AUTO_DISMISSED_DIALOG,
+              data: { tabId: tab.id, handled: false, disposition: 'auto-dismissed' },
+            };
+          }
           if (!tab.dialog && tab.lastDialog?.disposition === 'unconfirmed-dismissed') {
             return { success: false, error: UNCONFIRMED_DIALOG_CLOSED };
+          }
+          if (tab.dialog && tab.dialog.receipt?.dialogId !== invocation.operation.identity.replyTo?.dialogId) {
+            return { success: false, error: DIALOG_CHANGED };
           }
           const source = tab.dialog && tab.resource.dialogSource(tab.dialog.confirmed);
           if (!source) return { success: false, error: 'The browser dialog is unavailable.' };
@@ -819,10 +924,14 @@ export async function createNodeBrowserHost(options: {
           }
           return { success: true, data: await answerDialog(tab, payload.action === 'accept', typeof payload.promptText === 'string' ? payload.promptText : undefined, false, invocation) };
         }
+        await waitForDialogReady(tab, invocation.signal, true);
         // A later batch step can follow a navigation started by an earlier step.
         const laterStep = invocation.toolName === 'abu-browser__batch' && invocation.operation.hasTarget;
-        const { expectedTopLoaderId } = invocation;
-        const documentChanged = () => !laterStep && expectedTopLoaderId !== undefined && !tab.resource.hasTopDocument(expectedTopLoaderId);
+        const { expectedTopLoaderId, expectedTargetFrame } = invocation;
+        const documentChanged = () => !laterStep && (
+          (expectedTopLoaderId !== undefined && !tab.resource.hasTopDocument(expectedTopLoaderId))
+          || (expectedTargetFrame !== undefined && !tab.resource.hasFrameDocument(expectedTargetFrame.nativeId, expectedTargetFrame.loaderId))
+        );
         if (documentChanged()) return { success: false, error: NOT_SENT };
         if (tab.dialog) return { success: false, error: `${DIALOG_OPEN}\n${JS_DIALOG_UNTRUSTED_NOTICE}\n${tab.dialog.info.message}` };
         if (dialogOpen(tab)) return { success: false, error: DIALOG_OPEN };
@@ -850,8 +959,8 @@ export async function createNodeBrowserHost(options: {
           }
         };
         invocation.signal.addEventListener('abort', abortPending, { once: true });
-        // Set once the action is under way: a command the browser leaves unanswered after it has an unknown result.
         let acted = false;
+        const markSent = () => { acted = true; };
         let unconfirmedDialogClosed = false;
         try {
           if (!readOnly) tab.activeOperation = { action, invocation, endActivation: () => { lease?.end(); },
@@ -861,12 +970,16 @@ export async function createNodeBrowserHost(options: {
           if (documentChanged()) return { success: false, error: NOT_SENT };
           const main = tab.resource.resolve('f0', action !== 'navigate');
           const target = typeof payload.frameId === 'string' ? tab.resource.resolve(payload.frameId) : main;
-          const navigating = action === 'navigate' && typeof payload.url === 'string';
+          const navigating = action === 'navigate' && (payload.action ?? 'goto') === 'goto';
           const topUrl = navigating ? String(payload.url) : tab.resource.page.url();
           // A key the model sends to no frame goes to the document that holds the focus, and reaches no other.
           const focused = typeof payload.frameId !== 'string' && action === 'keyboard' && readPage ? await focusedRecord(tab) : undefined;
+          if (documentChanged()) return { success: false, error: NOT_SENT };
           if (focused && 'refused' in focused) throw new NodeBrowserActionError(focused.refused);
           if (focused && !frames.some(frame => frame.frameId === focused.frameId)) throw new NodeBrowserActionError(KEY_FOCUS_UNKNOWN);
+          const observedTarget = typeof payload.frameId === 'string' && payload.frameId !== 'f0'
+            ? target
+            : (focused && focused.frameId !== 'f0' ? focused : undefined);
           const reached = typeof payload.frameId === 'string' ? payload.frameId : focused?.frameId;
           const relevant = navigating ? [] : reached ? frameAncestry(frames, reached) : frames;
           const actedFrame = reached ?? 'f0';
@@ -893,12 +1006,16 @@ export async function createNodeBrowserHost(options: {
                 invocation.toolName, invocation.input));
             }
           }
-          if (documentChanged()) return { success: false, error: NOT_SENT };
+          if (documentChanged() || (!navigating && readPage && (
+            !tab.resource.hasTopDocument(main.loaderId)
+            || (observedTarget !== undefined && !tab.resource.hasFrameDocument(observedTarget.nativeId, observedTarget.loaderId))
+          ))) {
+            return { success: false, error: NOT_SENT };
+          }
           invocation.operation.setTarget({ tabId: tab.id, frameId: target.frameId, nativeFrameId: target.nativeId, loaderId: target.loaderId });
           invocation.signal.throwIfAborted();
           if (!readOnly) lease = tab.network.begin(main.loaderId, invocation, ['click', 'keyboard'].includes(action) && !payload.frameId);
           currentTab = tab.id;
-          acted = true;
           let data: unknown;
           // Set while a navigation the action started is still opening; the browser answers no page command until it ends.
           let opening = false;
@@ -907,11 +1024,12 @@ export async function createNodeBrowserHost(options: {
           if (action === 'navigate') {
             const mode = payload.action ?? 'goto';
             const page = tab.resource.page;
-            const stop = () => { own(tab.resource.session.send('Page.stopLoading')); };
+            const stop = () => { if (acted) own(tab.resource.session.send('Page.stopLoading')); };
             invocation.signal.addEventListener('abort', stop, { once: true });
             try {
               invocation.signal.throwIfAborted();
               let loginSite: string | undefined;
+              let historyOutcome: { redirected: boolean; url: string } | undefined;
               if (mode === 'goto') {
                 const url = new URL(String(payload.url));
                 if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new RuntimeCapabilityFailure('Navigation requires an HTTP(S) URL without credentials');
@@ -919,28 +1037,57 @@ export async function createNodeBrowserHost(options: {
                 loginSite = await logins.restore(url.href);
                 invocation.signal.throwIfAborted();
                 tab.network.approvedNavigation(url.href);
-                await page.goto(url.href, { waitUntil: 'domcontentloaded', timeout: Math.min(timeoutMs ?? 30_000, 120_000) });
+                markSent();
+                await withBrowserWrites(() => page.goto(url.href, { waitUntil: 'domcontentloaded', timeout: limitMs }), invocation.signal);
               } else {
+                const currentOrigin = (readPage ? main.origin : normalizeBrowserOrigin(page.url())) ?? undefined;
+                if (currentOrigin !== invocation.authorization.expectedOrigin) {
+                  return { success: false, error: NOT_SENT };
+                }
                 const offset = mode === 'back' ? -1 : mode === 'forward' ? 1 : 0;
-                const destination = await tab.loginHistory.destination(page.url(), offset);
+                const destination = await tab.loginHistory.destination(page.url(), offset, new NodeBrowserActionError(NOT_SENT));
                 invocation.signal.throwIfAborted();
-                const navigationOptions = { waitUntil: 'domcontentloaded', timeout: 30_000 } as const;
-                if (mode === 'back') await page.goBack(navigationOptions);
-                else if (mode === 'forward') await page.goForward(navigationOptions);
-                else if (mode === 'reload') await page.reload(navigationOptions);
-                else throw new RuntimeCapabilityFailure('Unknown browser navigation mode');
+                const latestOrigin = normalizeBrowserOrigin(page.url()) ?? undefined;
+                const sameDocument = readPage ? tab.resource.hasTopDocument(main.loaderId)
+                  : tab.resource.hasFrameDocument(main.nativeId, main.loaderId);
+                if (latestOrigin !== invocation.authorization.expectedOrigin || documentChanged() || !sameDocument) {
+                  return { success: false, error: NOT_SENT };
+                }
+                if (mode === 'back' || mode === 'forward') {
+                  if (destination) historyOutcome = await tab.resource.navigateToHistoryEntry(destination.entryId, invocation.signal, markSent);
+                } else if (mode === 'reload') {
+                  markSent();
+                  await withBrowserWrites(() => page.reload({ waitUntil: 'domcontentloaded', timeout: 30_000 }), invocation.signal);
+                } else throw new RuntimeCapabilityFailure('Unknown browser navigation mode');
                 if (destination) {
-                  const origin = normalizeBrowserOrigin(destination.url);
-                  if (origin) loginSite = destination.site ?? (await options.daemon.request('browser.login.load', { url: origin })).site;
+                  const landedOrigin = normalizeBrowserOrigin(page.url());
+                  if (landedOrigin) {
+                    loginSite = landedOrigin === normalizeBrowserOrigin(destination.url) && destination.site
+                      ? destination.site
+                      : (await options.daemon.request('browser.login.load', { url: landedOrigin })).site;
+                  }
                 }
               }
               const landed = normalizeBrowserOrigin(page.url());
               if (!visible(page.url()) && landed !== invocation.authorization.expectedOrigin) throw new RuntimeCapabilityFailure('Navigation ended on an unapproved website');
-              if (loginSite) await tab.loginHistory.remember(page.url(), loginSite);
-              data = { tabId: tab.id, url: page.url(), title: await tab.resource.title() };
+              const url = page.url();
+              const [title] = await Promise.all([
+                tab.resource.title(),
+                loginSite && tab.loginHistory.remember(url, loginSite),
+              ]);
+              data = {
+                tabId: tab.id,
+                url,
+                title,
+                ...(historyOutcome?.redirected
+                  ? { navigation: `The history entry committed and the page navigated to ${addressOf(url)}.` }
+                  : {}),
+              };
             } finally { invocation.signal.removeEventListener('abort', stop); }
           } else if (action === 'close_tab') {
-            if (invocation.authorization.expectedOrigin !== main.origin) throw new RuntimeCapabilityFailure('Tab origin changed after approval');
+            if ((main.origin ?? undefined) !== invocation.authorization.expectedOrigin) {
+              return { success: false, error: NOT_SENT };
+            }
             let close!: () => void;
             let prevent!: () => void;
             const closed = new Promise<'closed'>(resolve => { close = () => resolve('closed'); });
@@ -948,7 +1095,8 @@ export async function createNodeBrowserHost(options: {
             tab.resource.page.once('close', close);
             if (tab.activeOperation) tab.activeOperation.closePrevented = prevent;
             try {
-              await tab.resource.page.close({ runBeforeUnload: true });
+              markSent();
+              await withBrowserWrites(() => tab.resource.page.close({ runBeforeUnload: true }), invocation.signal);
               const result = await Promise.race([closed, prevented]);
               data = result === 'closed' ? { tabId: tab.id, closed: true }
                 : { tabId: tab.id, closed: false, requires_user_action: true, success: false,
@@ -959,6 +1107,7 @@ export async function createNodeBrowserHost(options: {
             }
           } else if (action === 'screenshot' || action === 'screenshot_full_page') {
             if (invocation.authorization.expectedOrigin !== main.origin) throw new RuntimeCapabilityFailure('Screenshot origin changed after approval');
+            markSent();
             data = (await tab.resource.page.screenshot({ type: 'png', fullPage: action === 'screenshot_full_page', timeout: 30_000 })).toString('base64');
             await main.world.currentFrame();
           } else if (action === 'execute_js') {
@@ -968,8 +1117,8 @@ export async function createNodeBrowserHost(options: {
               throw new RuntimeCapabilityFailure('Script origin changed after approval');
             }
             invocation.signal.throwIfAborted();
-            data = outcomeData(await untilStopped(target.world.evaluateMain(String(payload.code)), invocation));
-          } else if (action === 'keyboard') data = outcomeData(await keyboard(tab, payload, invocation, actedFrame));
+            data = outcomeData(await untilStopped(target.world.evaluateMain(String(payload.code), markSent), invocation));
+          } else if (action === 'keyboard') data = outcomeData(await keyboard(tab, payload, invocation, actedFrame, markSent));
           else if (action === 'download') {
             const frame = tab.resource.resolve(typeof payload.frameId === 'string' ? payload.frameId : 'f0');
             if (payload.expectedOrigin !== frame.origin) throw new RuntimeCapabilityFailure('Download origin changed after approval');
@@ -986,7 +1135,7 @@ export async function createNodeBrowserHost(options: {
               });
               try {
                 // Follow the navigation only when it stays on expectedOrigin and avoids payment pages.
-                const outcome = await dom(tab, 'click', payload, invocation, limitMs);
+                const outcome = await dom(tab, 'click', payload, invocation, limitMs, markSent);
                 opening = outcome.opening === true;
                 const reached = outcome.document;
                 const followable = reached && (reached.frameId === frame.nativeId || reached.frameId === tab.network.nativeId);
@@ -1032,7 +1181,7 @@ export async function createNodeBrowserHost(options: {
             // A click on a download link saves the file as the download tool does.
             const armed = action === 'click' ? downloads.arm(target.nativeId, target.loaderId, invocation) : undefined;
             try {
-              const outcome = await dom(tab, action, forwarded, invocation, limitMs);
+              const outcome = await dom(tab, action, forwarded, invocation, limitMs, markSent);
               // A click's downloads are those of the document it acted on.
               armed?.settle();
               data = outcomeData(outcome);
@@ -1088,39 +1237,49 @@ export async function createNodeBrowserHost(options: {
       return running;
     },
   };
+  function dialogAlreadyClosed(error: unknown): boolean {
+    return targetClosed(error) || (error instanceof Error && (
+      /(?:^|: )(?:No dialog is showing|Cannot dismiss dialog which is already handled!)$/.test(error.message)
+    ));
+  }
   async function dismissOpenDialogsOnce(): Promise<number> {
     if (options.signal.aborted || !lifecycle.browser.isConnected()) return 0;
     const pairings = [...tabs.values()].flatMap(tab => tab.pairing ? [tab.pairing] : []);
     if (pairings.length) await within(Promise.allSettled(pairings), CDP_COMMAND_TIMEOUT_MS, 'Browser dialog pairing');
-    const pending: Promise<unknown>[] = [];
+    const pending: Array<{ page: Parameters<typeof createNodeBrowserPage>[0]['page']; promise: Promise<unknown> }> = [];
     for (const tab of tabs.values()) {
-      if (tab.resource.page.isClosed()) continue;
+      const { page } = tab.resource;
+      if (page.isClosed()) continue;
       if (tab.dialog) {
         clearTimeout(tab.dialog.timer);
         if (!tab.dialog.responding) {
           tab.dialog.responding = true;
+          tab.answeredOpening = tab.dialog.opening;
           tab.dialog.disposition = 'auto-dismissed';
+          if (tab.dialog.receipt) autoDismissedDialogs.add(tab.dialog.receipt.dialogId);
           if (tab.dialog.operation && !tab.dialog.operation.terminal) tab.dialog.operation.markUnknown('dialog_expired');
           const dismissed = dismissDialogOnce(dismissedHandles, tab.dialog.native);
-          if (dismissed) pending.push(dismissed);
+          if (dismissed) pending.push({ page, promise: dismissed });
         }
       } else if (tab.dialogHandle) {
         const handle = tab.dialogHandle;
         tab.dialogHandle = undefined;
         const dismissed = dismissDialogOnce(dismissedHandles, handle);
-        if (dismissed) pending.push(dismissed);
+        if (dismissed) pending.push({ page, promise: dismissed });
       }
     }
     for (const [page, handle] of earlyDialogHandles) {
       earlyDialogHandles.delete(page);
       if (!page.isClosed()) {
         const dismissed = dismissDialogOnce(dismissedHandles, handle);
-        if (dismissed) pending.push(dismissed);
+        if (dismissed) pending.push({ page, promise: dismissed });
       }
     }
     if (!pending.length) return 0;
-    const settled = await Promise.allSettled(pending);
-    const errors = settled.flatMap(result => result.status === 'rejected' ? [result.reason] : []);
+    const settled = await Promise.allSettled(pending.map(entry => entry.promise));
+    const errors = settled.flatMap((result, index) =>
+      result.status === 'rejected' && !pending[index].page.isClosed() && !dialogAlreadyClosed(result.reason)
+        ? [result.reason] : []);
     if (errors.length === 1) throw errors[0];
     if (errors.length > 1) throw new AggregateError(errors, 'Open browser dialogs could not be dismissed');
     return pending.length;
@@ -1134,9 +1293,13 @@ export async function createNodeBrowserHost(options: {
     const disabling: Promise<PromiseSettledResult<void>[]>[] = [];
     const results = await Promise.allSettled([dismissInRounds(disabling)]);
     for (const settled of await Promise.all(disabling)) results.push(...settled);
-    const errors = results.flatMap(result => result.status === 'rejected' ? [result.reason] : []);
-    if (errors.length === 1) throw errors[0];
-    if (errors.length > 1) throw new AggregateError(errors, 'Open browser dialogs could not be closed');
+    // Keep individual CDP errors visible in the worker log when several frames on one page refuse the command.
+    const errors = results.flatMap(result => {
+      if (result.status === 'fulfilled') return [];
+      const error: unknown = result.reason;
+      return error instanceof AggregateError && error.errors.length ? error.errors : [error];
+    });
+    if (errors.length) throw new AggregateError(errors, 'Open browser dialogs could not be closed');
   }
   /**
    * A page that keeps opening dialogs has its scripts disabled, which `disabling` collects. A page whose command has
@@ -1172,9 +1335,12 @@ export async function createNodeBrowserHost(options: {
       if (!page.isClosed()) stubbornPages.add(page);
     }
     if (!stubbornPages.size) return;
-    const closed = await Promise.allSettled([...stubbornPages].map(page =>
+    const pages = [...stubbornPages];
+    const closed = await Promise.allSettled(pages.map(page =>
       within(page.close({ runBeforeUnload: false }), CDP_COMMAND_TIMEOUT_MS, 'Browser page close')));
-    const errors = closed.flatMap(result => result.status === 'rejected' ? [result.reason] : []);
+    const errors = closed.flatMap((result, index) =>
+      result.status === 'rejected' && !pages[index].isClosed() && !dialogAlreadyClosed(result.reason)
+        ? [result.reason] : []);
     if (errors.length === 1) throw errors[0];
     if (errors.length > 1) throw new AggregateError(errors, 'Stubborn browser pages could not be closed');
   }
@@ -1186,8 +1352,12 @@ export async function createNodeBrowserHost(options: {
       if (!options.signal.aborted && lifecycle.browser.isConnected()) {
         results.push(...await Promise.allSettled([dismissAllDialogs()]));
         await Promise.allSettled([...activeSends]);
-        results.push(...await Promise.allSettled([logins.refresh()]));
-        results.push(...await Promise.allSettled([dismissAllDialogs()]));
+        if (!isStopped() && lifecycle.browser.isConnected()) {
+          results.push(...await Promise.allSettled([logins.refresh()]));
+        }
+        if (!options.signal.aborted && lifecycle.browser.isConnected()) {
+          results.push(...await Promise.allSettled([dismissAllDialogs()]));
+        }
       }
       network.beginClosing();
       results.push(...await Promise.allSettled([lifecycle.close()]));

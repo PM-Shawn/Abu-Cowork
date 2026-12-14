@@ -35,6 +35,16 @@ fn starts_each_kind_of_environment_from_the_root_file_system_of_its_image() {
 }
 
 #[test]
+fn protocol_two_replaces_the_legacy_exec_request() {
+    let old = r#"{"op":"exec","envId":"a"}"#;
+    let current = r#"{"op":"exec","envId":"a","isolatedAccounts":true}"#;
+    assert!(serde_json::from_str::<Request>(old).unwrap_err().to_string().contains("isolatedAccounts"));
+    assert!(matches!(serde_json::from_str::<Request>(current), Ok(Request::Exec { .. })));
+    let protocol: serde_json::Value = serde_json::from_str(include_str!("../protocol.json")).unwrap();
+    assert_eq!(protocol["version"], 2);
+}
+
+#[test]
 fn exec_requires_isolated_accounts() {
     for request in [
         r#"{"op":"exec","envId":"task"}"#,

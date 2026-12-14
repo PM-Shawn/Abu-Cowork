@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { generateKeyPairSync, sign, createHash } from 'node:crypto';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, symlinkSync, statSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync, existsSync, symlinkSync, statSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 
@@ -54,6 +54,76 @@ afterEach(() => {
 });
 
 describe('安装命令', () => {
+  it('requires the cached server and staged abu-envctl to match the signed protocol before switching either one', () => {
+    const work = fixture();
+    const server = join(work, 'version/supervisor');
+    const tools = join(work, 'tools');
+    mkdirSync(server, { recursive: true });
+    mkdirSync(tools);
+    writeFileSync(join(work, 'latest.json'), JSON.stringify({ envctlProtocol: 2 }));
+    const check = (required: number, staged: number) => {
+      writeFileSync(join(server, 'envctl-protocol.json'), JSON.stringify({ version: required }));
+      writeFileSync(join(tools, 'envctl-protocol.json'), JSON.stringify({ version: staged }));
+      return shell('work=$1; check_envctl_protocol "$work/version" "$work/tools"', work);
+    };
+    expect(check(2, 2).status).toBe(1);
+    writeFileSync(join(tools, 'abu-envctl'), 'helper', { mode: 0o755 });
+    expect(check(2, 2).status).toBe(0);
+    for (const [required, staged] of [[1, 1], [2, 1], [1, 2]]) {
+      expect(check(required, staged).status).toBe(1);
+    }
+  });
+
+  it.each([
+    { cached: null, incoming: 1, image: false },
+    { cached: null, incoming: 1, image: true },
+    { cached: 1, incoming: 2, image: true },
+    { cached: 2, incoming: 1, image: true },
+  ])('leaves the installation unchanged on protocol rejection and retry ($cached, $incoming, image=$image)', ({ cached, incoming, image }) => {
+    const root = fixture();
+    const pkg = fixture();
+    const writeProtocol = (dir: string, version: number) => {
+      mkdirSync(join(dir, 'supervisor'), { recursive: true });
+      writeFileSync(join(dir, 'supervisor/envctl-protocol.json'), JSON.stringify({ version }));
+    };
+    writeProtocol(pkg, incoming);
+    writeFileSync(join(pkg, 'supervisor/abu-envctl'), 'helper', { mode: 0o755 });
+    writeFileSync(join(pkg, 'latest.json'), JSON.stringify({ envctlProtocol: 2 }));
+    if (cached !== null) writeProtocol(join(root, 'versions/1.0.0'), cached);
+    if (image) mkdirSync(join(root, 'images/v1/task-rootfs'), { recursive: true });
+    const inventory = () => readdirSync(root, { recursive: true }).sort();
+    const before = inventory();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = shell(`
+        root=$1 package=$2 release_version=1.0.0 image_version=v1 arch=x64
+        prepare_work "$root"
+        cp "$package/latest.json" "$work/"
+        ps() { echo systemd; }
+        download() { :; }
+        tar() { cp -R "$package/." "$work/program/"; }
+        getent() { fail 'unexpected host setup'; }
+        install_linux "$root/versions" "$root/images" "$root/host-tools"
+      `, root, pkg);
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('协议版本与发布清单不符');
+      expect(inventory()).toEqual(before);
+    }
+  });
+
+  it('cleans up only the current work and host tools staging directories on validation failure', () => {
+    const root = fixture();
+    mkdirSync(join(root, 'host-tools/.install.existing'), { recursive: true });
+    const before = readdirSync(root, { recursive: true }).sort();
+    const result = shell(`
+      prepare_work "$1"
+      mkdir -p "$work/program/supervisor"
+      stage_tools "$1/host-tools"
+    `, root);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('安装包缺少 runsc');
+    expect(readdirSync(root, { recursive: true }).sort()).toEqual(before);
+  });
+
   it.each([
     ['abu:x:999:998::/var/lib/abu/home:/usr/sbin/nologin', 0],
     ['abu:x:1000:998::/var/lib/abu/home:/usr/sbin/nologin', 1],
@@ -364,5 +434,341 @@ describe('安装命令', () => {
     expect(verify().stderr).toContain('SHA-256 校验失败');
     writeFileSync(join(directory, 'latest.json'), `${manifest}\n`);
     expect(verify().stderr).toContain('签名验证失败');
+  });
+
+  it('refuses symbolic links across installation and data directories without touching link targets', () => {
+    const elf = Buffer.concat([Buffer.from([0x7f, 0x45, 0x4c, 0x46]), Buffer.alloc(60)]);
+    for (const linked of [
+      'opt',
+      'opt/abu',
+      'opt/abu/bin',
+      'opt/abu/versions',
+      'opt/abu/host-tools',
+      'opt/abu/versions/1.0.0',
+      'var',
+      'var/lib',
+      'var/lib/abu',
+      'var/lib/abu/images',
+      'var/lib/abu/envs',
+      'var/lib/abu/home',
+      'var/lib/abu/update',
+      'var/lib/abu/workspaces',
+      'var/lib/abu/cloud-folders',
+      'var/lib/abu/images/v1',
+      'var/lib/abu/images/v1/envd',
+    ]) {
+      const root = fixture();
+      const outside = fixture();
+      const pkg = fixture();
+      const workParent = fixture();
+      mkdirSync(join(pkg, 'supervisor/gvisor-bin'), { recursive: true });
+      writeFileSync(join(pkg, 'supervisor/envctl-protocol.json'), JSON.stringify({ version: 2 }));
+      writeFileSync(join(pkg, 'supervisor/abu-envctl'), 'helper', { mode: 0o755 });
+      writeFileSync(join(pkg, 'supervisor/runsc'), 'runsc', { mode: 0o755 });
+      writeFileSync(join(pkg, 'supervisor/gvisor-bin/gvisor_sentry'), 'sentry', { mode: 0o755 });
+      mkdirSync(join(pkg, 'task-rootfs/usr/local/bin'), { recursive: true });
+      writeFileSync(join(pkg, 'task-rootfs/usr/local/bin/envd'), elf, { mode: 0o755 });
+      writeFileSync(join(pkg, 'latest.json'), JSON.stringify({ envctlProtocol: 2 }));
+
+      const linkPath = join(root, linked);
+      mkdirSync(join(linkPath, '..'), { recursive: true });
+      if (linked.endsWith('/envd')) {
+        const targetFile = join(outside, 'external-envd');
+        writeFileSync(targetFile, 'keep');
+        symlinkSync(targetFile, linkPath);
+      } else {
+        const targetDir = join(outside, 'external-dir');
+        mkdirSync(targetDir, { recursive: true });
+        symlinkSync(targetDir, linkPath);
+      }
+
+      const beforeRoot = readdirSync(root, { recursive: true }).sort();
+      const beforeOutside = readdirSync(outside, { recursive: true }).sort();
+      const { uid, gid } = statSync(root);
+      const realSecureFn = readFileSync(installer, 'utf8')
+        .split('\nsecure_directory() {\n')[1]
+        .split('\n}\n')[0];
+      const result = shell(`
+        root=$1 package=$2 work_base=$3 test_uid=$4 test_gid=$5 release_version=1.0.0 image_version=v1 arch=x64
+        prepare_work "$work_base"
+        cp "$package/latest.json" "$work/"
+        ps() { echo systemd; }
+        download() { :; }
+        tar() {
+          case "$3" in
+            *abu-server-*) cp -R "$package/supervisor" "$work/program/" ;;
+            *abu-task-*) cp -R "$package/task-rootfs/." "$work/task-rootfs/" ;;
+          esac
+        }
+        getent() { :; }
+        groupadd() { :; }
+        useradd() { :; }
+        id() {
+          if [ "$1" = -u ]; then echo "$test_uid"; elif [ "$1" = -g ]; then echo "$test_gid"; else /usr/bin/id "$@"; fi
+        }
+        check_account() { :; }
+        chown() { :; }
+        findmnt() { echo btrfs; }
+        mv() {
+          while [ "$#" -gt 0 ]; do
+            case "$1" in -T|-Tf|-f) shift ;; *) break ;; esac
+          done
+          orig_count=$#
+          for arg in "$@"; do
+            case "$arg" in
+              /opt/abu*|/var/lib/abu*|/etc/*|/usr/*) arg="$root$arg" ;;
+            esac
+            set -- "$@" "$arg"
+          done
+          shift "$orig_count"
+          /bin/mv "$@"
+        }
+        install() {
+          orig_count=$#
+          skip_next=no
+          for arg in "$@"; do
+            if [ "$skip_next" = yes ]; then skip_next=no; continue; fi
+            case "$arg" in
+              -o|-g) skip_next=yes; continue ;;
+              /opt/abu*|/var/lib/abu*|/etc/*|/usr/*)
+                mkdir -p "$(dirname "$root$arg")"
+                arg="$root$arg"
+                ;;
+            esac
+            set -- "$@" "$arg"
+          done
+          shift "$orig_count"
+          /usr/bin/install "$@"
+        }
+        real_secure_directory() {
+${realSecureFn}
+        }
+        secure_directory() {
+          p=$1 n=$2 u=$3 g=$4 m=$5
+          case "$p" in /opt*|/var/lib*) p="$root$p" ;; esac
+          [ "$u" != 0 ] || u=$test_uid
+          [ "$g" != 0 ] || g=$test_gid
+          if [ "$#" -ge 6 ]; then
+            real_secure_directory "$p" "$n" "$u" "$g" "$m" "$6"
+          else
+            real_secure_directory "$p" "$n" "$u" "$g" "$m"
+          fi
+        }
+        systemctl() { :; }
+        switch_link() { :; }
+        start_services() { return 0; }
+        abu() { echo '{"devices":1}'; }
+        install_linux "$root/opt/abu/versions" "$root/var/lib/abu/images" "$root/opt/abu/host-tools"
+      `, root, pkg, workParent, String(uid), String(gid));
+
+      expect(result.status, `${linked}: ${result.stderr}`).not.toBe(0);
+      expect(readdirSync(root, { recursive: true }).sort(), linked).toEqual(beforeRoot);
+      expect(readdirSync(outside, { recursive: true }).sort(), linked).toEqual(beforeOutside);
+    }
+  });
+
+  it.each([
+    'non-systemd',
+    'update-pending',
+    'update-pending-same-version',
+    'update-activating',
+    'dangling-current',
+    'outside-current',
+    'symlink-version-current',
+    'non-link-current',
+    'missing-old-image-env',
+    'protocol-mismatch',
+    'missing-envd',
+    'invalid-account',
+    'missing-runsc-fresh',
+    'missing-runsc-existing',
+    'fail-after-creating-dirs-fresh',
+    'fail-after-creating-dirs-existing',
+    'fail-after-backfilling-envd',
+    'fail-before-activation-without-old-image-env',
+  ] as const)('keeps directory inventory unchanged and avoids overwriting host binaries on early exit (%s)', (exitPoint) => {
+    const root = fixture();
+    const outside = fixture();
+    const pkg = fixture();
+    const workParent = fixture();
+    const elf = Buffer.concat([Buffer.from([0x7f, 0x45, 0x4c, 0x46]), Buffer.alloc(60)]);
+
+    const fresh = exitPoint === 'missing-runsc-fresh' || exitPoint === 'fail-after-creating-dirs-fresh';
+    const installDir = join(root, 'opt/abu');
+    const dataDir = join(root, 'var/lib/abu');
+    const versionsDir = join(installDir, 'versions');
+    const toolsDir = join(installDir, 'host-tools');
+    const imagesDir = join(dataDir, 'images');
+
+    mkdirSync(join(root, 'opt'), { recursive: true });
+    mkdirSync(join(root, 'var/lib'), { recursive: true });
+
+    if (!fresh) {
+      mkdirSync(join(installDir, 'bin'), { recursive: true });
+      mkdirSync(join(versionsDir, '0.9.0/supervisor'), { recursive: true });
+      mkdirSync(join(toolsDir, '.install.ACTIVE'), { recursive: true });
+      mkdirSync(join(imagesDir, 'v1/task-rootfs'), { recursive: true });
+      mkdirSync(join(dataDir, 'update'), { recursive: true });
+      mkdirSync(join(dataDir, 'workspaces/conv-1'), { recursive: true });
+      writeFileSync(join(installDir, 'bin/node'), 'running-node', { mode: 0o755 });
+      writeFileSync(join(installDir, 'bin/abu-supervisor.mjs'), 'running-supervisor', { mode: 0o755 });
+      writeFileSync(join(versionsDir, '0.9.0/supervisor/envctl-protocol.json'), JSON.stringify({ version: 2 }));
+      if (exitPoint !== 'missing-old-image-env' && exitPoint !== 'fail-before-activation-without-old-image-env') {
+        writeFileSync(join(versionsDir, '0.9.0/image.env'), 'ABU_ENV_IMAGE_VERSION=v1\n');
+      }
+      symlinkSync(join(toolsDir, '.install.ACTIVE'), join(installDir, 'installed-tools'));
+      if (exitPoint === 'dangling-current') {
+        symlinkSync(join(versionsDir, 'missing'), join(installDir, 'current'));
+      } else if (exitPoint === 'outside-current') {
+        mkdirSync(join(outside, '0.9.0'), { recursive: true });
+        symlinkSync(join(outside, '0.9.0'), join(installDir, 'current'));
+      } else if (exitPoint === 'symlink-version-current') {
+        mkdirSync(join(outside, 'linked-ver'), { recursive: true });
+        symlinkSync(join(outside, 'linked-ver'), join(versionsDir, '0.8.0'));
+        symlinkSync(join(versionsDir, '0.8.0'), join(installDir, 'current'));
+      } else if (exitPoint === 'non-link-current') {
+        mkdirSync(join(installDir, 'current'), { recursive: true });
+      } else {
+        symlinkSync(join(versionsDir, '0.9.0'), join(installDir, 'current'));
+      }
+      writeFileSync(join(dataDir, 'workspaces/conv-1/notes.txt'), 'kept');
+    }
+
+    if (exitPoint === 'update-pending' || exitPoint === 'update-pending-same-version') {
+      writeFileSync(join(dataDir, 'update/pending'), '');
+    }
+    if (exitPoint === 'update-activating') {
+      writeFileSync(join(dataDir, 'update/activating'), JSON.stringify({ from: '0.9.0', to: '1.0.0' }));
+    }
+
+    const releaseVersion = exitPoint === 'update-pending-same-version' ? '0.9.0' : '1.0.0';
+    const imageVersion = exitPoint === 'fail-after-backfilling-envd' ? 'v1' : 'v2';
+    const protocolVersion = exitPoint === 'protocol-mismatch' ? 1 : 2;
+    mkdirSync(join(pkg, 'supervisor/gvisor-bin'), { recursive: true });
+    mkdirSync(join(pkg, 'node/bin'), { recursive: true });
+    writeFileSync(join(pkg, 'node/bin/node'), 'new-node', { mode: 0o755 });
+    writeFileSync(join(pkg, 'supervisor/abu-supervisor.mjs'), 'new-supervisor', { mode: 0o755 });
+    writeFileSync(join(pkg, 'supervisor/abu-envctl.service'), '[Unit]\n', { mode: 0o644 });
+    writeFileSync(join(pkg, 'supervisor/envctl-protocol.json'), JSON.stringify({ version: protocolVersion }));
+    writeFileSync(join(pkg, 'supervisor/abu-envctl'), 'helper', { mode: 0o755 });
+    if (exitPoint !== 'missing-runsc-fresh' && exitPoint !== 'missing-runsc-existing') {
+      writeFileSync(join(pkg, 'supervisor/runsc'), 'runsc', { mode: 0o755 });
+      writeFileSync(join(pkg, 'supervisor/gvisor-bin/gvisor_sentry'), 'sentry', { mode: 0o755 });
+    }
+    mkdirSync(join(pkg, 'task-rootfs/usr/local/bin'), { recursive: true });
+    mkdirSync(join(pkg, 'connector-rootfs'), { recursive: true });
+    if (exitPoint !== 'missing-envd') {
+      writeFileSync(join(pkg, 'task-rootfs/usr/local/bin/envd'), elf, { mode: 0o755 });
+    }
+    writeFileSync(join(pkg, 'latest.json'), JSON.stringify({ envctlProtocol: 2 }));
+
+    const before = readdirSync(root, { recursive: true }).sort();
+    const { uid, gid } = statSync(root);
+
+    const realSecureFn = readFileSync(installer, 'utf8')
+      .split('\nsecure_directory() {\n')[1]
+      .split('\n}\n')[0];
+    const result = shell(`
+      root=$1 package=$2 work_base=$3 rel=$4 img=$5 mode=$6 test_uid=$7 test_gid=$8
+      release_version=$rel image_version=$img arch=x64
+      prepare_work "$work_base"
+      cp "$package/latest.json" "$work/"
+      show_pair=no
+      ps() {
+        if [ "$mode" = non-systemd ]; then echo init; else echo systemd; fi
+      }
+      download() { :; }
+      tar() {
+        case "$3" in
+          *abu-server-*) cp -R "$package/supervisor" "$package/node" "$work/program/" ;;
+          *abu-task-*) cp -R "$package/task-rootfs/." "$work/task-rootfs/" ;;
+          *abu-connector-*) cp -R "$package/connector-rootfs/." "$work/connector-rootfs/" ;;
+        esac
+      }
+      systemctl() {
+        if [ "$1" = show ]; then
+          if [ "$mode" = missing-old-image-env ]; then echo 'PATH=/usr/bin'; else echo 'ABU_ENV_IMAGE_VERSION=v1'; fi
+          return 0
+        fi
+        return 0
+      }
+      getent() { :; }
+      groupadd() { :; }
+      useradd() { :; }
+      id() {
+        if [ "$1" = -u ]; then echo "$test_uid"; elif [ "$1" = -g ]; then echo "$test_gid"; else /usr/bin/id "$@"; fi
+      }
+      check_account() {
+        [ "$mode" != invalid-account ] || fail 'invalid account'
+      }
+      chown() { :; }
+      findmnt() {
+        case "$mode" in
+          fail-after-creating-dirs-*|fail-after-backfilling-envd|fail-before-activation-without-old-image-env)
+            fail 'simulated failure before link activation'
+            ;;
+        esac
+        echo btrfs
+      }
+      mv() {
+        while [ "$#" -gt 0 ]; do
+          case "$1" in -T|-Tf|-f) shift ;; *) break ;; esac
+        done
+        orig_count=$#
+        for arg in "$@"; do
+          case "$arg" in
+            /opt/abu*|/var/lib/abu*|/etc/*|/usr/*) arg="$root$arg" ;;
+          esac
+          set -- "$@" "$arg"
+        done
+        shift "$orig_count"
+        /bin/mv "$@"
+      }
+      install() {
+        is_dir=no
+        for check_arg in "$@"; do [ "$check_arg" != -d ] || is_dir=yes; done
+        orig_count=$#
+        skip_next=no
+        for arg in "$@"; do
+          if [ "$skip_next" = yes ]; then skip_next=no; continue; fi
+          case "$arg" in
+            -o|-g) skip_next=yes; continue ;;
+            /opt/abu*|/var/lib/abu*|/etc/*|/usr/*)
+              if [ "$is_dir" = no ]; then mkdir -p "$(dirname "$root$arg")"; fi
+              arg="$root$arg"
+              ;;
+          esac
+          set -- "$@" "$arg"
+        done
+        shift "$orig_count"
+        /usr/bin/install "$@"
+      }
+      real_secure_directory() {
+${realSecureFn}
+      }
+      secure_directory() {
+        p=$1 n=$2 u=$3 g=$4 m=$5
+        case "$p" in /opt*|/var/lib*) p="$root$p" ;; esac
+        [ "$u" != 0 ] || u=$test_uid
+        [ "$g" != 0 ] || g=$test_gid
+        if [ "$#" -ge 6 ]; then
+          real_secure_directory "$p" "$n" "$u" "$g" "$m" "$6"
+        else
+          real_secure_directory "$p" "$n" "$u" "$g" "$m"
+        fi
+      }
+      switch_link() { :; }
+      start_services() { return 0; }
+      abu() { :; }
+      install_linux "$root/opt/abu/versions" "$root/var/lib/abu/images" "$root/opt/abu/host-tools"
+    `, root, pkg, workParent, releaseVersion, imageVersion, exitPoint, String(uid), String(gid));
+
+    expect(result.status).toBe(1);
+    expect(readdirSync(root, { recursive: true }).sort()).toEqual(before);
+    if (!fresh) {
+      expect(readFileSync(join(installDir, 'bin/node'), 'utf8')).toBe('running-node');
+      expect(readFileSync(join(installDir, 'bin/abu-supervisor.mjs'), 'utf8')).toBe('running-supervisor');
+      expect(readFileSync(join(dataDir, 'workspaces/conv-1/notes.txt'), 'utf8')).toBe('kept');
+    }
   });
 });

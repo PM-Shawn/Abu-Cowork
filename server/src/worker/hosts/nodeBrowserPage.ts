@@ -1,8 +1,9 @@
-import type { BrowserContext, CDPSession, Frame, Page } from 'playwright-core';
+import type { BrowserContext, CDPSession, Frame, Page, Request } from 'playwright-core';
 import { RuntimeCapabilityFailure } from '@/core/tools/runtimeCapabilityFailure';
 import { normalizeBrowserOrigin } from '@/core/permissions/browserToolPolicy';
-import { createNodeBrowserWorld, PageChangedDuringObservation } from './nodeBrowserWorld';
-import { BrowserCommandTimeout, CDP_COMMAND_TIMEOUT_MS, limitCommands } from './cdpLimit';
+import { createNodeBrowserWorld, NAVIGATION_CANCELLED, NodeBrowserActionError, PageChangedDuringObservation } from './nodeBrowserWorld';
+import { BrowserCommandTimeout, CDP_COMMAND_TIMEOUT_MS, limitCommands, within } from './cdpLimit';
+import { withBrowserWrites } from './nodeBrowserLifecycle';
 
 interface FrameTree {
   frame: { id: string; loaderId: string; securityOrigin: string; url: string };
@@ -60,6 +61,10 @@ export function createNodeBrowserFrameObservations(onInvalidate?: (id: string) =
     hasLoader(session: object, frameId: string, loaderId: string) {
       const frame = state(session).frames.get(frameId);
       return frame && !frame.detached && frame.loaderId === loaderId;
+    },
+    loaderId(session: object, frameId: string) {
+      const frame = state(session).frames.get(frameId);
+      return frame && !frame.detached && frame.loaderId ? frame.loaderId : undefined;
     },
     touch(session: object) { state(session).revision++; },
     invalidateFrame(frameId: string) { invalidate(frameId, false); },
@@ -151,6 +156,13 @@ export function createNodeBrowserFrameObservations(onInvalidate?: (id: string) =
     },
   });
 }
+const HISTORY_NAVIGATION_TYPES = new Set([
+  'historySameDocument',
+  'historyDifferentDocument',
+  'restore',
+  'restoreWithPost',
+]);
+
 /** Runs in the page on the element of an embedded frame: it is rendered larger than 1×1 and can be seen. */
 function frameElementShown(element: Node): boolean {
   if (!(element instanceof Element)) return false;
@@ -161,8 +173,12 @@ function frameElementShown(element: Node): boolean {
 const SCAN_ATTEMPTS = 20;
 const SHARED_SESSION ='This frame does not have a separate CDP session, it is a part of the parent frame\'s session';
 /** True when the page or frame a command was sent to closed before it answered. */
-function targetClosed(error: unknown): boolean {
-  return error instanceof Error && error.message.includes('Target page, context or browser has been closed');
+export function targetClosed(error: unknown): boolean {
+  return error instanceof Error && (
+    error.message.includes('Target page, context or browser has been closed')
+    || error.message.includes('Session closed')
+    || error.message.includes('Target closed')
+  );
 }
 export interface NodeBrowserDialogOpening {
   frameId: string;
@@ -238,6 +254,8 @@ type InspectionChanges = ReturnType<typeof inspectionChanges>;
 export async function createNodeBrowserPage(options: {
   page: Page;
   context: BrowserContext;
+  /** The initial page already has a session from identifying the private browser context. */
+  attached?: { session: CDPSession; targetId: string };
   source: string;
   reserveReferences(): number;
   assertActive(): void;
@@ -329,13 +347,13 @@ export async function createNodeBrowserPage(options: {
     });
     owned.once('close', () => { unobserve.get(owned)?.(); unobserve.delete(owned); });
   }
-  const rawMainSession = await context.newCDPSession(page);
+  const rawMainSession = options.attached ? options.attached.session : await context.newCDPSession(page);
   const rawMainSend = rawMainSession.send.bind(rawMainSession);
   const session = limitCommands(rawMainSession);
   rawSends.set(session, rawMainSend);
   observeSession(session);
   // The browser answers this while the page holds a dialog or a navigation of its top document is pending.
-  const mainFrameId = (await session.send('Target.getTargetInfo')).targetInfo.targetId;
+  const mainFrameId = options.attached ? options.attached.targetId : (await session.send('Target.getTargetInfo')).targetInfo.targetId;
   /**
    * Where the top document is going, from the browser starting a navigation to another document until that
    * navigation commits or stops. Meanwhile the browser answers no command that reaches the page.
@@ -367,6 +385,170 @@ export async function createNodeBrowserPage(options: {
     if (observationFailure) throw observationFailure;
     options.assertActive();
     if (released || page.isClosed()) throw new RuntimeCapabilityFailure('Browser page is closed');
+  }
+  /** Playwright updates page.url() at commit. Only a freshly loaded document needs a new DOMContentLoaded. */
+  async function navigateToHistoryEntry(
+    entryId: number,
+    signal: AbortSignal,
+    markSent: () => void,
+  ): Promise<{ redirected: boolean; url: string }> {
+    check();
+    signal.throwIfAborted();
+    const ready = Promise.withResolvers<{ redirected: boolean; url: string }>();
+    const interrupted = Promise.withResolvers<never>();
+    // Both the CDP answer limit and the write owner must end on a page failure or cancellation.
+    function command<T>(method: string, send: () => Promise<T>) {
+      return withBrowserWrites(() => within(Promise.race([send(), interrupted.promise]),
+        CDP_COMMAND_TIMEOUT_MS, `Browser command ${method}`), signal);
+    }
+    let revision = 0;
+    let historyDispatched = false;
+    let acknowledged = false;
+    let checking = false;
+    let finished = false;
+    let pageCommitted = false;
+    let loadingDocument = false;
+    let documentReady = false;
+    let pendingHistoryCrossDoc = false;
+    let pendingHistorySameDoc = false;
+    let targetCommitted = false;
+    const navigationRequests = new WeakSet<Request>();
+    const beforeUnloadFrames = new Set<string>();
+    // CDP and Playwright can report commits in either order. A URL alone cannot identify a history entry.
+    const verify = () => {
+      const observed = ++revision;
+      if (checking || !acknowledged || !pageCommitted || !documentReady || finished) return;
+      checking = true;
+      void command('Page.getNavigationHistory', () => rawMainSend('Page.getNavigationHistory')).then(({ entries, currentIndex }) => {
+        checking = false;
+        if (finished) return;
+        if (observed !== revision) return verify();
+        const current = entries[currentIndex];
+        if (!current || current.url !== page.url()) return;
+        if (current.id === entryId) {
+          ready.resolve({ redirected: false, url: current.url });
+        } else if (targetCommitted && !loadingDocument && opening === undefined) {
+          ready.resolve({ redirected: true, url: current.url });
+        }
+      }, interrupted.reject);
+    };
+    const started = (event: { frameId: string; navigationType: string }) => {
+      if (event.frameId !== mainFrameId || !historyDispatched) return;
+      if (HISTORY_NAVIGATION_TYPES.has(event.navigationType)) {
+        pendingHistorySameDoc = event.navigationType === 'historySameDocument';
+        pendingHistoryCrossDoc = !pendingHistorySameDoc;
+      } else {
+        pendingHistorySameDoc = false;
+        pendingHistoryCrossDoc = false;
+      }
+    };
+    const stopped = (event: { frameId: string }) => {
+      if (event.frameId === mainFrameId) verify();
+    };
+    const committedInPage = (frame: Frame) => {
+      if (frame !== page.mainFrame()) return;
+      pageCommitted = true;
+      verify();
+    };
+    const navigated = (event: { frame: { id: string }; type: 'Navigation' | 'BackForwardCacheRestore' }) => {
+      if (event.frame.id !== mainFrameId) return;
+      if (pendingHistoryCrossDoc || event.type === 'BackForwardCacheRestore') {
+        targetCommitted = true;
+        pendingHistoryCrossDoc = false;
+      }
+      loadingDocument = event.type !== 'BackForwardCacheRestore';
+      documentReady = !loadingDocument;
+      verify();
+    };
+    const sameDocument = (event: { frameId: string }) => {
+      if (event.frameId !== mainFrameId || loadingDocument || opening !== undefined) return;
+      if (pendingHistorySameDoc) {
+        targetCommitted = true;
+        pendingHistorySameDoc = false;
+      }
+      documentReady = true;
+      verify();
+    };
+    // Chromium sends this event only for the root frame of this session.
+    const domReady = () => {
+      if (!loadingDocument) return;
+      loadingDocument = false;
+      documentReady = true;
+      verify();
+    };
+    const dialogOpening = (event: { frameId: string; type: string }) => {
+      if (historyDispatched && !targetCommitted && event.type === 'beforeunload') {
+        beforeUnloadFrames.add(event.frameId);
+      }
+    };
+    const dialogClosed = (event: { frameId: string; result: boolean }) => {
+      if (beforeUnloadFrames.delete(event.frameId) && !event.result && !targetCommitted) {
+        interrupted.reject(new NodeBrowserActionError(NAVIGATION_CANCELLED));
+      }
+    };
+    const abort = () => interrupted.reject(signal.reason);
+    const closed = () => interrupted.reject(new RuntimeCapabilityFailure('Browser page is closed'));
+    const detached = (frame: Frame) => { if (frame === page.mainFrame()) closed(); };
+    const onRequest = (request: Request) => {
+      if (!request.isNavigationRequest() || request.frame() !== page.mainFrame()) return;
+      const previous = typeof request.redirectedFrom === 'function' ? request.redirectedFrom() : null;
+      if (previous) {
+        if (navigationRequests.has(previous)) navigationRequests.add(request);
+      } else if (pendingHistoryCrossDoc) {
+        // Only the request of the history navigation itself; Chromium reports its start before its request.
+        navigationRequests.add(request);
+      }
+    };
+    const failed = (request: Request) => {
+      const failure = request.failure();
+      if (failure && navigationRequests.has(request)) {
+        interrupted.reject(new Error(failure.errorText));
+      }
+    };
+    page.on('framenavigated', committedInPage);
+    page.on('framedetached', detached);
+    page.on('request', onRequest);
+    page.on('requestfailed', failed);
+    page.on('close', closed);
+    page.on('crash', closed);
+    session.on('Page.frameStartedNavigating', started);
+    session.on('Page.frameStoppedLoading', stopped);
+    session.on('Page.frameNavigated', navigated);
+    session.on('Page.navigatedWithinDocument', sameDocument);
+    session.on('Page.domContentEventFired', domReady);
+    session.on('Page.javascriptDialogOpening', dialogOpening);
+    session.on('Page.javascriptDialogClosed', dialogClosed);
+    session.on('close', closed);
+    signal.addEventListener('abort', abort);
+    const timer = setTimeout(() => interrupted.reject(new BrowserCommandTimeout('History navigation was not answered within 30000 ms')), 30_000);
+    try {
+      markSent();
+      await command('Page.navigateToHistoryEntry', () => {
+        historyDispatched = true;
+        return rawMainSend('Page.navigateToHistoryEntry', { entryId });
+      });
+      acknowledged = true;
+      verify();
+      return await Promise.race([ready.promise, interrupted.promise]);
+    } finally {
+      finished = true;
+      clearTimeout(timer);
+      page.off('framenavigated', committedInPage);
+      page.off('framedetached', detached);
+      page.off('request', onRequest);
+      page.off('requestfailed', failed);
+      page.off('close', closed);
+      page.off('crash', closed);
+      signal.removeEventListener('abort', abort);
+      session.off('close', closed);
+      session.off('Page.javascriptDialogClosed', dialogClosed);
+      session.off('Page.javascriptDialogOpening', dialogOpening);
+      session.off('Page.domContentEventFired', domReady);
+      session.off('Page.navigatedWithinDocument', sameDocument);
+      session.off('Page.frameNavigated', navigated);
+      session.off('Page.frameStoppedLoading', stopped);
+      session.off('Page.frameStartedNavigating', started);
+    }
   }
   function remoteSessionClosed(owned: CDPSession): boolean {
     return owned !== session && !unobserve.has(owned);
@@ -725,11 +907,16 @@ export async function createNodeBrowserPage(options: {
     return true;
   }
   return Object.freeze({ page, session, frames, resolve, resolveNative, findNative: (nativeId: string) => records.get(nativeId),
-    lookupDialogSource, dialogSource, shown,
+    lookupDialogSource, dialogSource, shown, navigateToHistoryEntry,
     /** The address the top document is still opening, as `opening` above. */
     opening: () => opening,
+    currentTopLoaderId: () => opening === undefined ? observations.loaderId(session, mainFrameId) : undefined,
     // Before commit the old loader is still visible. After commit the navigation event carries the new loader.
     hasTopDocument: (loaderId: string) => opening === undefined && observations.hasLoader(session, mainFrameId, loaderId) === true,
+    hasFrameDocument: (nativeId: string, loaderId: string) => {
+      const record = records.get(nativeId);
+      return Boolean(record && unobserve.has(record.session) && observations.hasLoader(record.session, nativeId, loaderId));
+    },
     /** The top document is navigating or loading. */
     navigating: () => opening !== undefined || loading,
     dialogOpen: () => dialogShown,

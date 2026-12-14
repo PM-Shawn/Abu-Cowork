@@ -2,11 +2,13 @@ import { RpcErrorCode, type methods } from '@abu/protocol';
 import type { z } from 'zod';
 import type { BrowserContext } from 'playwright-core';
 import { RpcFailure } from '../link/rpcFailure';
-import type { MethodRouter } from '../link/session';
+import type { MethodContext, MethodRouter } from '../link/session';
 import type { TransferRegistry } from '../link/transfers';
 import { BrowserLogins, loginSite } from './browserLogins';
+import { requireFinishedFileOps } from './fileOps';
 import type { RunService } from './runs';
 import type { WorkerProcess } from './workerProcess';
+import { rejectReservedConversationId } from './workspaces';
 
 type StorageState = Awaited<ReturnType<BrowserContext['storageState']>>;
 type Input = z.output<(typeof methods)['browser.takeover.input']['params']>['input'];
@@ -194,18 +196,40 @@ export class BrowserTakeover {
 }
 
 export function registerBrowserTakeoverMethods(router: MethodRouter, runs: () => RunService, transfers: TransferRegistry) {
-  router.register('browser.takeover.open', ({ conversationId }, { device }) =>
-    runs().displayedBrowser(conversationId).open(device.deviceId, transfers));
-  router.registerPrepared('browser.takeover.input', async ({ conversationId, transferId, input }, { device }) =>
-    runs().displayedBrowser(conversationId).input(device.deviceId, transferId, input), () => ({ ok: true }));
-  router.register('browser.takeover.cancel', ({ transferId }, { device }) => {
-    transfers.cancelScreencast(device.deviceId, transferId);
+  const requireDesktop = ({ device }: MethodContext) => {
+    if (device.type !== 'desktop') throw new RpcFailure(RpcErrorCode.invalidRequest, 'Browser takeover requires a paired desktop');
+  };
+  const finished = (conversationId: string) => {
+    rejectReservedConversationId(conversationId);
+    requireFinishedFileOps(runs().store, conversationId);
+  };
+  router.guard('browser.takeover.open', ({ conversationId }) => finished(conversationId));
+  router.guard('browser.takeover.input', ({ conversationId }) => finished(conversationId));
+  router.guard('browser.takeover.done', ({ conversationId }) => finished(conversationId));
+  router.register('browser.takeover.open', ({ conversationId }, context) => {
+    requireDesktop(context);
+    return runs().displayedBrowser(conversationId).open(context.device.deviceId, transfers);
+  });
+  router.registerPrepared('browser.takeover.input', async ({ conversationId, transferId, input }, context) => {
+    requireDesktop(context);
+    return runs().displayedBrowser(conversationId).input(context.device.deviceId, transferId, input);
+  }, ({ conversationId }, context) => {
+    requireDesktop(context);
+    finished(conversationId);
     return { ok: true };
   });
-  router.registerPrepared('browser.takeover.done', async ({ conversationId, transferId }, { device }) =>
-    runs().displayedBrowser(conversationId).snapshot(device.deviceId, transferId),
-  ({ conversationId, transferId }, { device }, snapshot) => {
-    runs().completeBrowser(conversationId, device.deviceId, transferId, snapshot);
+  router.register('browser.takeover.cancel', ({ transferId }, context) => {
+    requireDesktop(context);
+    transfers.cancelScreencast(context.device.deviceId, transferId);
+    return { ok: true };
+  });
+  router.registerPrepared('browser.takeover.done', async ({ conversationId, transferId }, context) => {
+    requireDesktop(context);
+    return runs().displayedBrowser(conversationId).snapshot(context.device.deviceId, transferId);
+  }, ({ conversationId, transferId }, context, snapshot) => {
+    requireDesktop(context);
+    finished(conversationId);
+    runs().completeBrowser(conversationId, context.device.deviceId, transferId, snapshot);
     return { ok: true };
   });
 }

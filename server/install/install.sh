@@ -126,6 +126,16 @@ check_gvisor() {
   [ -z "$invalid" ] || fail "runsc 的程序文件无效，安装已停止：$invalid"
 }
 
+# An existing version directory may predate the tools staged from this release.
+check_envctl_protocol() {
+  [ -f "$2/abu-envctl" ] && [ ! -L "$2/abu-envctl" ] && [ -x "$2/abu-envctl" ] || fail '安装包缺少可执行的 abu-envctl，安装已停止'
+  required=$(manifest_field '' envctlProtocol)
+  for protocol in "$1/supervisor/envctl-protocol.json" "$2/envctl-protocol.json"; do
+    jq -e --argjson required "$required" '.version == $required and (.version | type == "number" and . > 0 and . == floor)' "$protocol" > /dev/null ||
+      fail '服务器或 abu-envctl 的协议版本与发布清单不符，安装已停止'
+  done
+}
+
 # The agent of the task image. Every environment starts it from a root-owned copy beside the
 # image, mounted read-only over the file in the task's own root file system.
 check_envd() {
@@ -138,22 +148,96 @@ secure_directory() {
 import os
 import sys
 
-parent, name, uid, gid, mode = sys.argv[1:]
+parent, name, uid, gid, mode = sys.argv[1:6]
+record = sys.argv[6] if len(sys.argv) > 6 else ""
+if os.path.islink(parent):
+    sys.exit(f"{parent} 是符号链接，安装已停止")
 flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 base = os.open(parent, flags)
+target = os.path.join(parent, name)
 created = False
 if name not in os.listdir(base):
     os.mkdir(name, 0o700, dir_fd=base)
     created = True
-if os.path.islink(os.path.join(parent, name)):
-    sys.exit(f"{parent}/{name} 是符号链接，安装已停止")
+    if record:
+        with open(record, "a", encoding="utf-8") as handle:
+            handle.write(target + "\n")
+if os.path.islink(target):
+    sys.exit(f"{target} 是符号链接，安装已停止")
 fd = os.open(name, flags, dir_fd=base)
 if created:
     os.fchown(fd, int(uid), int(gid))
 meta = os.fstat(fd)
 if (meta.st_uid, meta.st_gid) != (int(uid), int(gid)):
-    sys.exit(f"{parent}/{name} 的属主或所属组不符合要求，安装已停止")
+    sys.exit(f"{target} 的属主或所属组不符合要求，安装已停止")
 os.fchmod(fd, int(mode, 8))
+PYTHON
+}
+
+check_install_paths() {
+  python3 - "$@" <<'PYTHON'
+import os
+import sys
+
+versions_dir, images_dir, tools_dir, release_version, image_version = sys.argv[1:6]
+install_dir = os.path.dirname(versions_dir)
+data_dir = os.path.dirname(images_dir)
+data_parent = os.path.dirname(data_dir)
+dirs = [
+    os.path.dirname(install_dir),
+    install_dir,
+    os.path.join(install_dir, "bin"),
+    versions_dir,
+    tools_dir,
+    os.path.join(versions_dir, release_version),
+    data_parent,
+    data_dir,
+    images_dir,
+    os.path.join(data_dir, "envs"),
+    os.path.join(data_dir, "home"),
+    os.path.join(data_dir, "update"),
+    os.path.join(data_dir, "workspaces"),
+    os.path.join(data_dir, "cloud-folders"),
+    os.path.join(images_dir, image_version),
+]
+if os.path.basename(data_parent) == "lib":
+    dirs.insert(0, os.path.dirname(data_parent))
+for path in dirs:
+    if os.path.islink(path):
+        sys.exit(f"{path} 是符号链接，安装已停止")
+    if os.path.exists(path) and not os.path.isdir(path):
+        sys.exit(f"{path} 不是目录，安装已停止")
+envd_path = os.path.join(images_dir, image_version, "envd")
+if os.path.islink(envd_path):
+    sys.exit(f"{envd_path} 是符号链接，安装已停止")
+if os.path.exists(envd_path) and not os.path.isfile(envd_path):
+    sys.exit(f"{envd_path} 不是普通文件，安装已停止")
+for link_name in ("current", "previous", "installed-tools", "previous-tools", "install-trial"):
+    link_path = os.path.join(install_dir, link_name)
+    if os.path.exists(link_path) and not os.path.islink(link_path):
+        sys.exit(f"{link_path} 不是符号链接，安装已停止")
+PYTHON
+}
+
+resolve_existing_version() {
+  python3 - "$@" <<'PYTHON'
+import os
+import sys
+
+link, versions_dir = sys.argv[1], sys.argv[2]
+raw = os.readlink(link)
+target = raw if os.path.isabs(raw) else os.path.normpath(os.path.join(os.path.dirname(link), raw))
+versions_norm = os.path.normpath(versions_dir)
+if (
+    not os.path.exists(versions_norm)
+    or os.path.islink(versions_norm)
+    or os.path.dirname(target) != versions_norm
+    or os.path.islink(target)
+    or not os.path.isdir(target)
+    or os.path.realpath(target) != os.path.join(os.path.realpath(versions_norm), os.path.basename(target))
+):
+    sys.exit(1)
+print(target)
 PYTHON
 }
 
@@ -178,13 +262,14 @@ project_quota_unavailable() {
 }
 
 enable_project_quota() {
-  filesystem=$(findmnt -n -o FSTYPE -T /var/lib/abu)
-  options=$(findmnt -n -o OPTIONS -T /var/lib/abu)
+  data_target=${1:-/var/lib/abu}
+  filesystem=$(findmnt -n -o FSTYPE -T "$data_target")
+  options=$(findmnt -n -o OPTIONS -T "$data_target")
   case ",$options," in *,prjquota,*|*,pquota,*) return ;; esac
-  target=$(findmnt -n -o TARGET -T /var/lib/abu)
+  target=$(findmnt -n -o TARGET -T "$data_target")
   case "$filesystem" in
     ext4)
-      device=$(findmnt -n -o SOURCE -T /var/lib/abu)
+      device=$(findmnt -n -o SOURCE -T "$data_target")
       features=$(tune2fs -l "$device" | awk '/^Filesystem features:/ {print $0}')
       case " $features " in *' project '*) ;; *) project_quota_unavailable; return ;; esac
       case " $features " in *' quota '*) ;; *) project_quota_unavailable; return ;; esac
@@ -214,29 +299,87 @@ print_pairing() {
   fi
 }
 
+cleanup_install() {
+  for dir in "$staged_images" "$staged_version" "$staged_tools" "$legacy" "$created_image_dir" "$created_version_dir"; do
+    # A tool directory becomes permanent as soon as the link switches to it.
+    if [ -n "$dir" ] && [ ! -L "$dir" ] && [ -d "$dir" ] && [ ! "$dir" -ef /opt/abu/installed-tools ]; then
+      rm -r "$dir"
+    fi
+  done
+  if [ -n "$created_envd" ] && [ ! -L "$created_envd" ] && [ -f "$created_envd" ]; then
+    rm "$created_envd"
+  fi
+  if [ -n "$created_dirs" ] && [ -f "$created_dirs" ]; then
+    python3 - "$created_dirs" <<'PYTHON'
+import os
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as handle:
+    paths = [line.rstrip("\n") for line in handle if line.rstrip("\n")]
+for path in reversed(paths):
+    if not os.path.islink(path) and os.path.isdir(path):
+        os.rmdir(path)
+PYTHON
+  fi
+  rm -r "$work"
+}
+
+prepare_work() {
+  staged_images= staged_version= staged_tools= legacy=
+  created_image_dir= created_version_dir= created_envd= created_dirs=
+  work=$(mktemp -d "$1/abu-install.XXXXXXXX")
+  created_dirs="$work/created-dirs"
+  trap cleanup_install EXIT
+  trap 'exit 1' HUP INT TERM
+}
+
+stage_tools() {
+  staged_tools=$(mktemp -d "$1/.install.XXXXXXXX")
+  cp -a "$work/program/supervisor/." "$staged_tools/"
+  chmod 0755 "$staged_tools"
+  check_gvisor "$staged_tools"
+}
+
+check_no_active_update() {
+  if [ -L "$1/update/pending" ] || [ -e "$1/update/pending" ] || [ -L "$1/update/activating" ] || [ -e "$1/update/activating" ]; then
+    fail '服务器已有更新正在试运行'
+  fi
+}
+
 install_linux() {
+  versions_dir=$1 images_dir=$2 tools_dir=$3
   [ "$(ps -p 1 -o comm=)" = systemd ] || fail '服务器需要 systemd'
+  install_dir=$(dirname "$versions_dir")
+  data_dir=$(dirname "$images_dir")
+  version_dir="$versions_dir/$release_version"
+  image_dir="$images_dir/$image_version"
+
+  check_install_paths "$versions_dir" "$images_dir" "$tools_dir" "$release_version" "$image_version"
+  check_no_active_update "$data_dir"
+
+  old_dir=
+  old_image=
+  if [ -L "$install_dir/current" ]; then
+    old_dir=$(resolve_existing_version "$install_dir/current" "$versions_dir") || fail '现有版本目录无效'
+    [ ! -L "$old_dir/image.env" ] || fail '现有版本目录无效'
+    if [ ! -f "$old_dir/image.env" ]; then
+      old_image=$(systemctl show abu.service -p Environment --value | tr ' ' '\n' | grep '^ABU_ENV_IMAGE_VERSION=' || true)
+      printf '%s\n' "$old_image" | LC_ALL=C grep -Eq '^ABU_ENV_IMAGE_VERSION=[A-Za-z0-9][A-Za-z0-9-]{0,127}$' || fail '无法核对现有环境镜像的版本'
+    fi
+  fi
+
   pkg="abu-server-$release_version-linux-$arch.tar.zst"
   task="abu-task-$release_version-linux-$arch-rootfs.tar.zst"
   connector="abu-connector-$release_version-linux-$arch-rootfs.tar.zst"
   for artifact in "$pkg" "$task" "$connector"; do download "$artifact"; done
 
-  getent group abu > /dev/null || groupadd --system abu
-  id abu > /dev/null 2>&1 || useradd --system --no-create-home --gid abu --home-dir /var/lib/abu/home --shell /usr/sbin/nologin abu
-  check_account
-
-  install -d -o root -g root -m 0755 /opt/abu /opt/abu/bin /opt/abu/versions
-  abu_uid=$(id -u abu)
-  abu_gid=$(id -g abu)
-  secure_directory /var/lib abu 0 "$abu_gid" 1770
-  for directory in images envs; do secure_directory /var/lib/abu "$directory" 0 0 0755; done
-  for directory in home update workspaces cloud-folders; do
-    secure_directory /var/lib/abu "$directory" "$abu_uid" "$abu_gid" 0750
-  done
-  enable_project_quota
-
-  mkdir "$work/program" "$work/task-rootfs" "$work/connector-rootfs"
+  mkdir "$work/program"
   tar --zstd -xf "$work/$pkg" --no-same-owner -C "$work/program"
+  server_dir=$work/program
+  if [ -d "$version_dir" ]; then server_dir=$version_dir; fi
+  check_envctl_protocol "$server_dir" "$work/program/supervisor"
+
+  mkdir "$work/task-rootfs" "$work/connector-rootfs"
   tar --zstd -xf "$work/$task" --numeric-owner -C "$work/task-rootfs"
   tar --zstd -xf "$work/$connector" --numeric-owner -C "$work/connector-rootfs"
   # Entries of the task image belong to its task user. The host directories that hold the images belong to root.
@@ -244,44 +387,66 @@ install_linux() {
   chmod 0755 "$work/task-rootfs" "$work/connector-rootfs"
   check_envd "$work/task-rootfs/usr/local/bin/envd"
   install -o root -g root -m 0755 "$work/task-rootfs/usr/local/bin/envd" "$work/envd"
-  image_dir="/var/lib/abu/images/$image_version"
-  version_dir="/opt/abu/versions/$release_version"
+
+  getent group abu > /dev/null || groupadd --system abu
+  id abu > /dev/null 2>&1 || useradd --system --no-create-home --gid abu --home-dir /var/lib/abu/home --shell /usr/sbin/nologin abu
+  check_account
+
+  check_install_paths "$versions_dir" "$images_dir" "$tools_dir" "$release_version" "$image_version"
+  check_no_active_update "$data_dir"
+
+  abu_uid=$(id -u abu)
+  abu_gid=$(id -g abu)
+  secure_directory "$(dirname "$install_dir")" "$(basename "$install_dir")" 0 0 0755 "$created_dirs"
+  secure_directory "$install_dir" bin 0 0 0755 "$created_dirs"
+  secure_directory "$(dirname "$versions_dir")" "$(basename "$versions_dir")" 0 0 0755 "$created_dirs"
+  secure_directory "$(dirname "$tools_dir")" "$(basename "$tools_dir")" 0 0 0755 "$created_dirs"
+  secure_directory "$(dirname "$data_dir")" "$(basename "$data_dir")" 0 "$abu_gid" 1770 "$created_dirs"
+  secure_directory "$(dirname "$images_dir")" "$(basename "$images_dir")" 0 0 0755 "$created_dirs"
+  secure_directory "$data_dir" envs 0 0 0755 "$created_dirs"
+  for directory in home update workspaces cloud-folders; do
+    secure_directory "$data_dir" "$directory" "$abu_uid" "$abu_gid" 0750 "$created_dirs"
+  done
+  stage_tools "$tools_dir"
+
   if [ ! -d "$image_dir" ]; then
-    staged_images=$(mktemp -d /var/lib/abu/images/.install.XXXXXXXX)
+    staged_images=$(mktemp -d "$images_dir/.install.XXXXXXXX")
     mv "$work/task-rootfs" "$work/connector-rootfs" "$work/envd" "$staged_images/"
     chmod 0755 "$staged_images"
     mv -T "$staged_images" "$image_dir"
+    created_image_dir=$image_dir
+    staged_images=
   elif [ ! -e "$image_dir/envd" ]; then
-    install -o root -g root -m 0755 "$work/envd" "$image_dir/.envd.install"
-    mv -Tf "$image_dir/.envd.install" "$image_dir/envd"
+    staged_images=$(mktemp -d "$image_dir/.install.XXXXXXXX")
+    install -o root -g root -m 0755 "$work/envd" "$staged_images/envd"
+    mv -Tf "$staged_images/envd" "$image_dir/envd"
+    created_envd="$image_dir/envd"
+    rmdir "$staged_images"
+    staged_images=
   fi
   printf 'ABU_ENV_IMAGE_VERSION=%s\n' "$image_version" > "$work/program/image.env"
   if [ ! -d "$version_dir" ]; then
-    staged_version=$(mktemp -d /opt/abu/versions/.install.XXXXXXXX)
+    staged_version=$(mktemp -d "$versions_dir/.install.XXXXXXXX")
     cp -a "$work/program/." "$staged_version/"
     chmod 0755 "$staged_version"
     mv -T "$staged_version" "$version_dir"
+    created_version_dir=$version_dir
+    staged_version=
   fi
 
-  install -d -m 0755 /opt/abu/host-tools
-  staged_tools=$(mktemp -d /opt/abu/host-tools/.install.XXXXXXXX)
-  cp -a "$work/program/supervisor/." "$staged_tools/"
-  chmod 0755 "$staged_tools"
-  check_gvisor "$staged_tools"
-  old_dir=
-  if [ -L /opt/abu/current ]; then
-    old_dir=$(readlink -e /opt/abu/current)
-    [ "$(dirname "$old_dir")" = /opt/abu/versions ] || fail '现有版本目录无效'
-    if [ ! -f "$old_dir/image.env" ]; then
-      old_image=$(systemctl show abu.service -p Environment --value | tr ' ' '\n' | grep '^ABU_ENV_IMAGE_VERSION=')
-      printf '%s\n' "$old_image" | LC_ALL=C grep -Eq '^ABU_ENV_IMAGE_VERSION=[A-Za-z0-9][A-Za-z0-9-]{0,127}$' || fail '无法核对现有环境镜像的版本'
+  enable_project_quota "$data_dir"
+  check_no_active_update "$data_dir"
+
+  if [ -n "$old_dir" ]; then
+    if [ -n "$old_image" ] && [ ! -f "$old_dir/image.env" ]; then
       printf '%s\n' "$old_image" > "$old_dir/image.env"
     fi
-    if [ ! -L /opt/abu/installed-tools ]; then
-      legacy=$(mktemp -d /opt/abu/host-tools/.previous.XXXXXXXX)
-      cp -a /opt/abu/bin/. "$legacy/"
+    if [ ! -L "$install_dir/installed-tools" ]; then
+      legacy=$(mktemp -d "$tools_dir/.previous.XXXXXXXX")
+      cp -a "$install_dir/bin/." "$legacy/"
       chmod 0755 "$legacy"
       switch_link "$legacy" /opt/abu/installed-tools
+      legacy=
     fi
   fi
   # Keep the root helper paths independent of application-managed updates.
@@ -302,7 +467,6 @@ install_linux() {
   systemctl daemon-reload
   systemctl enable abu-envctl.service abu.service
   if [ -n "$old_dir" ] && [ "$old_dir" != "$version_dir" ]; then
-    [ ! -e /var/lib/abu/update/pending ] && [ ! -e /var/lib/abu/update/activating ] || fail '服务器已有更新正在试运行'
     switch_link "$old_dir" /opt/abu/previous
     switch_link "$(readlink /opt/abu/installed-tools)" /opt/abu/previous-tools
     switch_link "$version_dir" /opt/abu/install-trial
@@ -311,7 +475,9 @@ install_linux() {
   trial=no
   if [ -L /opt/abu/install-trial ]; then trial=yes; fi
   switch_link "$staged_tools" /opt/abu/installed-tools
+  staged_tools=
   switch_link "$version_dir" /opt/abu/current
+  created_image_dir= created_version_dir= created_envd= created_dirs=
   systemctl enable --now abu-update.socket abu-update-prune.timer
   switch_link /opt/abu/current/bin/abu /usr/local/bin/abu
   if ! start_services; then
@@ -561,9 +727,7 @@ main() {
     vm_disk=40
     work_parent=/private/var
   fi
-  work=$(mktemp -d "$work_parent/abu-install.XXXXXXXX")
-  trap 'rm -r "$work"' EXIT
-  trap 'exit 1' HUP INT TERM
+  prepare_work "$work_parent"
   if [ -n "${ABU_INSTALL_SOURCE:-}" ]; then
     [ "$os" = Linux ] || fail '本地安装文件需要 Linux'
     cp "$ABU_INSTALL_SOURCE/latest.json" "$ABU_INSTALL_SOURCE/latest.json.sig" "$work/"
@@ -579,7 +743,11 @@ main() {
     "abu-task-$release_version-linux-$arch-rootfs.tar.zst" "abu-connector-$release_version-linux-$arch-rootfs.tar.zst"; do
     manifest_field "$required" size > /dev/null || fail "发布清单缺少本机需要的文件：$required"
   done
-  if [ "$os" = Linux ]; then install_linux; else install_macos; fi
+  if [ "$os" = Linux ]; then
+    install_linux /opt/abu/versions /var/lib/abu/images /opt/abu/host-tools
+  else
+    install_macos
+  fi
   if [ "$show_pair" = yes ]; then printf '%s\n' '使用自己的地址时，请同时转发 7810 端口的 TCP 和 UDP。'; fi
 }
 

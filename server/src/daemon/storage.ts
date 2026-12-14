@@ -439,6 +439,7 @@ export function registerStorageMethods(router: MethodRouter, store: Store, runs:
         runs.stopConversation(id);
         continue;
       }
+      if (runs.hasLiveAttempt(id)) continue;
       const failed = failures.get(id);
       const now = store.now();
       if (failed && now < failed.next) continue;

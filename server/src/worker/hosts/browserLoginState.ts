@@ -8,18 +8,18 @@ type NavigationHistory = { currentIndex: number; entries: Array<{ id: number; ur
 export function createBrowserLoginHistory(read: () => Promise<NavigationHistory>) {
   const sites = new Map<number, { origin: string; site: string }>();
 
-  async function entryAt(url: string, offset: number) {
+  async function entryAt(url: string, offset: number, changed = new Error('The browser navigation changed')) {
     const { entries, currentIndex } = await read();
     const current = entries[currentIndex];
-    if (!current || new URL(current.url).href !== new URL(url).href) throw new Error('The browser navigation changed');
+    if (!current || new URL(current.url).href !== new URL(url).href) throw changed;
     return entries[currentIndex + offset];
   }
 
-  async function destination(url: string, offset = 0) {
-    const entry = await entryAt(url, offset);
+  async function destination(url: string, offset = 0, changed?: Error) {
+    const entry = await entryAt(url, offset, changed);
     if (!entry) return;
     const remembered = sites.get(entry.id);
-    return { url: entry.url, site: remembered?.origin === new URL(entry.url).origin ? remembered.site : undefined };
+    return { entryId: entry.id, url: entry.url, site: remembered?.origin === new URL(entry.url).origin ? remembered.site : undefined };
   }
 
   return {
@@ -46,7 +46,7 @@ function mergeEntries<T>(current: T[], saved: T[], key: (entry: T) => string): T
 }
 
 export function createBrowserLoginState(context: Pick<BrowserContext, 'storageState' | 'setStorageState'>,
-  daemon: Pick<DaemonChannel, 'request'>) {
+  daemon: Pick<DaemonChannel, 'request'>, stopped: () => boolean = () => false) {
   const visited = new Map<string, string>();
   const restored = new Set<string>();
   const refreshable = new Set<string>();
@@ -79,8 +79,9 @@ export function createBrowserLoginState(context: Pick<BrowserContext, 'storageSt
       refreshable.add(site);
     },
     async refresh(): Promise<void> {
-      if (!refreshable.size) return;
+      if (!refreshable.size || stopped()) return;
       const state = await captureBrowserStorage(context);
+      if (stopped()) return;
       await daemon.request('browser.login.refresh', { sites: [...refreshable], state });
     },
   };

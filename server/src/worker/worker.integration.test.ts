@@ -5,6 +5,7 @@ import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createServer, type ServerResponse } from 'node:http';
 import { duplexPair, PassThrough, type Readable, type Writable } from 'node:stream';
+import { debuglog } from 'node:util';
 import { EnvBackgroundJobs } from '../env/backgroundJobs';
 import path from 'node:path';
 import sharp from 'sharp';
@@ -16,6 +17,7 @@ import { RpcErrorCode } from '@abu/protocol';
 import { buildWorker } from '../../../scripts/build-worker.mjs';
 import { BrowserPipe } from '../daemon/browserPipe';
 import type { DaemonResult } from './daemonChannel';
+import { externalInputDigest } from './externalOps';
 import { createNodeContinuation } from './hosts/nodeContinuation';
 import { createDaemonStore, requestsOf, startAttempt, type AttemptOptions, type DaemonStore, type WorkerAttempt,
   type WorkerRequest } from './testing/testDaemon';
@@ -359,6 +361,13 @@ async function chromiumWorker(answer: Parameters<typeof fixture>[0], onWait: (pa
   } });
   options.settings.browserPermissionConfigV2 = config;
   return { run, attempt: await launch(options) };
+}
+
+async function setBrowseApproval(attempt: WorkerAttempt, revision: number, origin?: string): Promise<void> {
+  const config = createBrowserPermissionConfig();
+  if (origin) config.sites[origin] = { ...emptyBrowserSiteRule(), browse: 'ask' };
+  const reply = await attempt.request('worker.settings', { revision, settings: { browserPermissionConfigV2: config } });
+  expect(reply).toMatchObject({ result: { ok: true } });
 }
 
 interface ScreenFrame { frameId: number; url: string; focusOrigin: string | null }
@@ -1568,12 +1577,23 @@ describe('worker', () => {
   }, 60_000);
 
   it('refuses execute_js when the top document navigates same-origin during approval', async () => {
+    const docAReady = Promise.withResolvers<void>();
+    const releaseNav = Promise.withResolvers<void>();
     const navigated = Promise.withResolvers<void>();
-    const site = await twoSiteServer((url, response) => {
-      if (url === '/doc-a') response.end('<title>Doc A</title><script>setTimeout(() => { location.href = "/admin-settings"; }, 500);</script>');
-      else if (url === '/admin-settings') {
+    const site = await twoSiteServer(async (url, response) => {
+      if (url === '/doc-a') {
+        response.end('<title>Doc A</title><script>fetch("/nav-gate").then(() => { location.href = "/admin-settings"; }); new Image().src = "/doc-a-ready";</script>');
+      } else if (url === '/doc-a-ready') {
+        docAReady.resolve();
+        response.writeHead(204).end();
+      } else if (url === '/nav-gate') {
+        await releaseNav.promise;
+        response.writeHead(204).end();
+      } else if (url === '/admin-settings') {
+        response.end('<title>Admin</title><div id="secret">admin-token-123</div><script>new Image().src = "/admin-ready";</script>');
+      } else if (url === '/admin-ready') {
         navigated.resolve();
-        response.end('<title>Admin</title><div id="secret">admin-token-123</div>');
+        response.writeHead(204).end();
       } else response.writeHead(204).end();
     });
     const config = createBrowserPermissionConfig();
@@ -1582,14 +1602,15 @@ describe('worker', () => {
       if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/doc-a' } }] };
       const tabId = openedTab(call);
       if (index === 1) {
+        await docAReady.promise;
         return { calls: [{ id: 'js', name: 'abu-browser__execute_js', input: { tabId, frameId: 'f0',
           code: 'location.pathname + ":" + (document.getElementById("secret")?.textContent || "")' } }] };
       }
       return 'Finished.';
     }, () => {}, async request => {
       if (request.method === 'approvals.lookup' && String(request.params.toolUseId).includes(':')) {
-        await Promise.race([navigated.promise, delay(3_000)]);
-        await delay(300);
+        releaseNav.resolve();
+        await navigated.promise;
         return { result: { decision: 'allow' } };
       }
       return undefined;
@@ -1598,6 +1619,134 @@ describe('worker', () => {
     const jsResult = toolResults(run.model.calls[2])['abu-browser__execute_js'];
     expect(jsResult).toContain('The page changed before the action was sent; the action did not run.');
     expect(jsResult).not.toContain('admin-token-123');
+  }, 60_000);
+
+  it.each([
+    ['before-call-cross-origin-wait-detail', true, true],
+    ['before-call-cross-origin', true, false],
+    ['before-call-same-origin', false, false],
+    ['before-approval-created', false, false],
+    ['after-approval-before-dispatch', false, false],
+    ['after-approval-before-cdp-evaluate', false, false],
+  ] as const)('handles execute_js across deterministic top-document navigation timing (%s)', async (timing, crossOrigin, suspendForApproval) => {
+    const docAReady = Promise.withResolvers<void>();
+    const releaseNav = Promise.withResolvers<void>();
+    const navigated = Promise.withResolvers<void>();
+    let scriptRanOnAdmin = false;
+    const site = await twoSiteServer(async (url, response) => {
+      const destOrigin = crossOrigin ? site.embedded : site.page;
+      if (url === '/doc-a') {
+        response.end(`<title>Doc A</title><script>fetch("/nav-gate").then(() => { location.href = "${destOrigin}/admin-settings"; }); new Image().src = "/doc-a-ready";</script>`);
+      } else if (url === '/doc-a-ready') {
+        docAReady.resolve();
+        response.writeHead(204).end();
+      } else if (url === '/nav-gate') {
+        await releaseNav.promise;
+        response.writeHead(204).end();
+      } else if (url === '/admin-settings') {
+        response.end(`<title>Admin</title><div id="secret">admin-token-123</div><script>new Image().src = "${site.page}/admin-ready";</script>`);
+      } else if (url === '/admin-ready') {
+        navigated.resolve();
+        response.writeHead(204).end();
+      } else if (url === '/admin-script-ran') {
+        scriptRanOnAdmin = true;
+        response.writeHead(204).end();
+      } else response.writeHead(204).end();
+    });
+    const destOrigin = crossOrigin ? site.embedded : site.page;
+    const config = createBrowserPermissionConfig();
+    config.sites[site.page] = { ...emptyBrowserSiteRule(), browse: 'allow', script: 'ask' };
+    config.sites[site.embedded] = { ...emptyBrowserSiteRule(), browse: 'allow', script: 'ask' };
+    const code = `void (new Image().src = "${site.page}/admin-script-ran"); location.pathname + ":" + (document.getElementById("secret")?.textContent || "")`;
+    let tabIdForDigest = 1;
+    const approvalSites: string[] = [];
+    const waits: Record<string, unknown>[] = [];
+    const observer: BrowserCdpObserver | undefined = timing === 'after-approval-before-cdp-evaluate'
+      ? {
+          onBrowserMessage() {},
+          onNextRead() {},
+          hold(message) {
+            if (message.method === 'Runtime.evaluate' && String(message.params?.expression ?? '').includes('/admin-script-ran')) {
+              releaseNav.resolve();
+              return navigated.promise;
+            }
+            return undefined;
+          },
+        }
+      : undefined;
+
+    const { run, attempt } = await chromiumWorker(async (call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/doc-a' } }] };
+      const tabId = openedTab(call);
+      tabIdForDigest = tabId;
+      if (index === 1) {
+        await docAReady.promise;
+        if (timing.startsWith('before-call')) {
+          releaseNav.resolve();
+          await navigated.promise;
+        }
+        return { calls: [{ id: 'js', name: 'abu-browser__execute_js', input: { tabId, code } }] };
+      }
+      return 'Finished.';
+    }, params => waits.push(params), async request => {
+      if (request.method === 'approvals.lookup' && request.params.toolUseId === 'js') {
+        if (timing === 'before-approval-created') {
+          releaseNav.resolve();
+          await navigated.promise;
+        }
+        return { result: null };
+      }
+      if (request.method === 'approvals.lookup' && String(request.params.toolUseId).startsWith('js:')) {
+        if (suspendForApproval) return { result: null };
+        const digestFor = (candidate: string) => 'js:' + externalInputDigest({
+          name: 'abu-browser__execute_js',
+          input: { tabId: tabIdForDigest, code },
+          origin: candidate,
+          targetOrigin: candidate,
+          origins: { f0: candidate },
+          files: [],
+        });
+        if (request.params.toolUseId === digestFor(site.embedded)) approvalSites.push(site.embedded);
+        else if (request.params.toolUseId === digestFor(site.page)) approvalSites.push(site.page);
+        else approvalSites.push('unknown');
+        return { result: { decision: 'allow' } };
+      }
+      if (timing === 'after-approval-before-dispatch' && request.method === 'ops.begin' && request.params.toolName === 'abu-browser__execute_js') {
+        releaseNav.resolve();
+        await navigated.promise;
+      }
+      return undefined;
+    }, [], config, observer);
+
+    if (suspendForApproval) {
+      expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'suspended' } });
+      expect(waits).toEqual([
+        expect.objectContaining({
+          kind: 'approval',
+          detail: expect.objectContaining({ toolName: 'abu-browser__execute_js', site: destOrigin }),
+        }),
+      ]);
+      expect(scriptRanOnAdmin).toBe(false);
+      return;
+    }
+
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(waits).toEqual([]);
+    const jsResult = toolResults(run.model.calls[2])['abu-browser__execute_js'];
+    if (timing.startsWith('before-call')) {
+      expect(approvalSites).toEqual([destOrigin]);
+      expect(jsResult).toBe('/admin-settings:admin-token-123');
+    } else if (timing === 'before-approval-created') {
+      expect(approvalSites).toEqual([]);
+      expect(jsResult).toContain('The page changed before the action was sent; the action did not run.');
+      expect(jsResult).not.toContain('admin-token-123');
+      expect(scriptRanOnAdmin).toBe(false);
+    } else {
+      expect(approvalSites).toEqual([site.page]);
+      expect(jsResult).toContain('The page changed before the action was sent; the action did not run.');
+      expect(jsResult).not.toContain('admin-token-123');
+      expect(scriptRanOnAdmin).toBe(false);
+    }
   }, 60_000);
 
   it.each([
@@ -1712,6 +1861,361 @@ describe('worker', () => {
       return 'Finished.';
     }, () => {}, allowActions);
     expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+  }, 60_000);
+
+  it('refuses keyboard when a same-origin navigation commits after approval before Input.dispatchKeyEvent', async () => {
+    const docAReady = Promise.withResolvers<void>();
+    const releaseNav = Promise.withResolvers<void>();
+    const frameDelivered = Promise.withResolvers<void>();
+    let sawConfirmNavigated = false;
+    let keyReachedNewPage = false;
+    const site = await twoSiteServer(async (url, response) => {
+      if (url === '/doc-a') {
+        response.end('<title>Doc A</title><button id="ok" autofocus>OK</button>'
+          + '<script>document.getElementById("ok").focus(); fetch("/nav-gate").then(() => { location.href = "/confirm-delete"; }); new Image().src = "/doc-a-ready";</script>');
+      } else if (url === '/doc-a-ready') {
+        docAReady.resolve();
+        response.writeHead(204).end();
+      } else if (url === '/nav-gate') {
+        await releaseNav.promise;
+        response.writeHead(204).end();
+      } else if (url === '/confirm-delete') {
+        response.end('<title>Confirm</title><button id="del" autofocus>Delete</button>'
+          + '<script>document.getElementById("del").focus(); window.addEventListener("keydown", () => { new Image().src = "/deleted"; });</script>');
+      } else if (url === '/deleted') {
+        keyReachedNewPage = true;
+        response.writeHead(204).end();
+      } else response.writeHead(204).end();
+    });
+    const config = createBrowserPermissionConfig();
+    config.sites[site.page] = { ...emptyBrowserSiteRule(), browse: 'ask' };
+    let dispatched = false;
+    let focusDescribeCount = 0;
+    let holdNextRelease = false;
+    const observer: BrowserCdpObserver = {
+      onBrowserMessage(message) {
+        if (message.method === 'Page.frameNavigated' && String((message.params?.frame as { url?: string } | undefined)?.url ?? '').endsWith('/confirm-delete')) {
+          sawConfirmNavigated = true;
+        }
+      },
+      onNextRead() {
+        if (sawConfirmNavigated) frameDelivered.resolve();
+      },
+      hold(message) {
+        if (dispatched && message.method === 'DOM.describeNode' && message.params?.depth === 1) {
+          focusDescribeCount++;
+          if (focusDescribeCount === 3) holdNextRelease = true;
+        }
+        if (holdNextRelease && message.method === 'Runtime.releaseObject') {
+          holdNextRelease = false;
+          releaseNav.resolve();
+          return frameDelivered.promise;
+        }
+        return undefined;
+      },
+    };
+    const { run, attempt } = await chromiumWorker(async (call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/doc-a' } }] };
+      const tabId = openedTab(call);
+      if (index === 1) {
+        await docAReady.promise;
+        return { calls: [{ id: 'kbd', name: 'abu-browser__keyboard', input: { tabId, key: 'Enter' } }] };
+      }
+      return 'Finished.';
+    }, () => {}, async request => {
+      if (request.method === 'approvals.lookup') {
+        if (!String(request.params.toolUseId).includes(':')) return { result: null };
+        return { result: { decision: 'allow' } };
+      }
+      if (request.method === 'ops.begin' && request.params.toolName === 'abu-browser__keyboard') {
+        dispatched = true;
+      }
+      return undefined;
+    }, [], config, observer);
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(toolResults(run.model.calls[2])['abu-browser__keyboard'])
+      .toContain('The page changed before the action was sent; the action did not run.');
+    expect(keyReachedNewPage).toBe(false);
+  }, 60_000);
+
+  it('refuses a reload carrying a URL when a new document at that URL arrives during approval', async () => {
+    const release = Promise.withResolvers<void>();
+    const replaced = Promise.withResolvers<void>();
+    let loads = 0;
+    const site = await twoSiteServer(async (url, response) => {
+      if (url === '/report') {
+        response.setHeader('Cache-Control', 'no-store');
+        loads++;
+        response.end(loads === 1
+          ? '<title>Original</title><script>fetch("/release").then(() => location.reload())</script>'
+          : '<title>Replacement</title><script>fetch("/replaced")</script>');
+      } else {
+        if (url === '/release') await release.promise;
+        if (url === '/replaced') replaced.resolve();
+        response.writeHead(204).end();
+      }
+    });
+    const url = site.page + '/report';
+    const config = createBrowserPermissionConfig();
+    config.sites[site.page] = { ...emptyBrowserSiteRule(), browse: 'ask' };
+    const { run, attempt } = await chromiumWorker((call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url } }] };
+      if (index === 1) return { calls: [{ id: 'reload', name: 'abu-browser__navigate', input: { tabId: openedTab(call), action: 'reload', url } }] };
+      return 'Finished.';
+    }, () => {}, async request => {
+      if (request.method === 'approvals.lookup' && String(request.params.toolUseId).startsWith('reload:')) {
+        // Allow the page's own reload while the tool is waiting, then restore its approval policy.
+        await setBrowseApproval(attempt, 2);
+        release.resolve();
+        await replaced.promise;
+        await setBrowseApproval(attempt, 3, site.page);
+      }
+      return allowActions(request);
+    }, [], config);
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(toolResults(run.model.calls[2])['abu-browser__navigate']).toContain('The page changed before the action was sent');
+    expect(loads).toBe(2);
+  });
+
+  it.each([
+    'default', 'fresh document', 'same document',
+  ] as const)('navigates to each checked Chromium history entry with a single lookup before dispatch (%s)', async mode => {
+    const site = await twoSiteServer((url, response) => {
+      response.end(`<title>${url}</title>`);
+    });
+    const second = mode === 'same document' ? '/first#section' : '/second';
+    const args = mode === 'fresh document' ? ['--disable-back-forward-cache'] : [];
+    const trace = debuglog('abu-history');
+    type Traversal = { action: string; commands: string[]; events: string[]; sessionId?: string };
+    const traversals: Traversal[] = ['back', 'forward'].map(action => ({ action, commands: [], events: [] }));
+    let recording: Traversal | undefined;
+    const observer: BrowserCdpObserver = {
+      onBrowserMessage({ sessionId, method, params }) {
+        if (!recording?.sessionId) return;
+        // Playwright enables lifecycle events on its own session. Count commits on the dispatch session only.
+        if (method === 'Page.lifecycleEvent') {
+          trace('%s %s %s %s', mode, recording.action, method, params?.name);
+          return;
+        }
+        if (sessionId !== recording.sessionId || !method || !['Page.frameStartedNavigating', 'Page.frameNavigated',
+          'Page.navigatedWithinDocument', 'Page.domContentEventFired'].includes(method)) return;
+        const event = method === 'Page.frameNavigated' ? method + '.' + params?.type : method;
+        recording.events.push(event);
+        trace('%s %s %s %s', mode, recording.action, event, params?.navigationType ?? '');
+      },
+      onNextRead() {},
+      hold(message) {
+        if (recording && message.method === 'Page.getNavigationHistory' && !recording.sessionId) {
+          recording.commands.push(message.method);
+        }
+        if (recording && message.method === 'Page.navigateToHistoryEntry') {
+          recording.commands.push(message.method);
+          recording.sessionId = message.sessionId;
+        }
+        return undefined;
+      },
+    };
+    const { run, attempt } = await chromiumWorker((call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/first' } }] };
+      const tabId = openedTab(call);
+      if (index === 1) return { calls: [{ id: 'next', name: 'abu-browser__navigate', input: { tabId, url: site.page + second } }] };
+      if (index === 2 || index === 3) {
+        recording = traversals[index - 2];
+        const { action } = recording;
+        return { calls: [{ id: action, name: 'abu-browser__navigate', input: { tabId, action, url: site.page + '/unused' } }] };
+      }
+      return 'Finished.';
+    }, () => {}, allowActions, args, createBrowserPermissionConfig(), observer);
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    for (const [index, path] of ['/first', second].entries()) {
+      const { commands, events } = traversals[index];
+      expect(commands).toEqual(['Page.getNavigationHistory', 'Page.navigateToHistoryEntry']);
+      if (mode === 'same document') {
+        expect(events).toContain('Page.navigatedWithinDocument');
+      } else if (mode === 'default' && events.includes('Page.frameNavigated.BackForwardCacheRestore')) {
+        expect(events).not.toContain('Page.domContentEventFired');
+      } else {
+        expect(events).toContain('Page.frameNavigated.Navigation');
+        expect(events).toContain('Page.domContentEventFired');
+      }
+      const title = mode === 'same document' ? '/first' : path;
+      expect(JSON.parse(toolResults(run.model.calls[index + 3])['abu-browser__navigate'])).toMatchObject({ url: site.page + path, title });
+    }
+  }, 20_000);
+
+  it('refuses history navigate and close_tab when the top document navigates across origins during scan or approval', async () => {
+    const startReady = Promise.withResolvers<void>();
+    const releaseScanNav = Promise.withResolvers<void>();
+    const nextDelivered = Promise.withResolvers<void>();
+    const nextReady = Promise.withResolvers<void>();
+    const releaseApproveNav = Promise.withResolvers<void>();
+    const afterDelivered = Promise.withResolvers<void>();
+    const afterReady = Promise.withResolvers<void>();
+    let sawNext = false;
+    let sawAfter = false;
+    let afterHits = 0;
+    const site = await twoSiteServer(async (url, response) => {
+      if (url === '/start') {
+        response.end(`<title>Start</title><script>fetch("/scan-gate").then(() => { location.href = "${site.embedded}/next"; }); new Image().src = "/start-ready";</script>`);
+      } else if (url === '/start-ready') {
+        startReady.resolve();
+        response.writeHead(204).end();
+      } else if (url === '/scan-gate') {
+        await releaseScanNav.promise;
+        response.writeHead(204).end();
+      } else if (url === '/next') {
+        response.end(`<title>Next</title><script>fetch("${site.embedded}/approve-gate").then(() => { location.href = "${site.page}/after"; });</script>`);
+      } else if (url === '/approve-gate') {
+        nextReady.resolve();
+        await releaseApproveNav.promise;
+        response.writeHead(204).end();
+      } else if (url === '/after') {
+        afterHits++;
+        response.end('<title>After</title><script>new Image().src = "/after-ready";</script>');
+      } else if (url === '/after-ready') {
+        afterReady.resolve();
+        response.writeHead(204).end();
+      } else response.writeHead(204).end();
+    });
+    const config = createBrowserPermissionConfig();
+    config.sites[site.page] = { ...emptyBrowserSiteRule(), browse: 'ask' };
+    const observer: BrowserCdpObserver = {
+      onBrowserMessage(message) {
+        const navUrl = String((message.params?.frame as { url?: string } | undefined)?.url ?? '');
+        if (message.method === 'Page.frameNavigated' && navUrl.endsWith('/next')) sawNext = true;
+        if (message.method === 'Page.frameNavigated' && navUrl.endsWith('/after')) sawAfter = true;
+      },
+      onNextRead() {
+        if (sawNext) nextDelivered.resolve();
+        if (sawAfter) afterDelivered.resolve();
+      },
+    };
+    const waits: unknown[] = [];
+    const { run, attempt } = await chromiumWorker(async (call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/start' } }] };
+      const tabId = openedTab(call);
+      if (index === 1) {
+        await startReady.promise;
+        return { calls: [{ id: 'close-scan', name: 'abu-browser__close_tab', input: { tabId } }] };
+      }
+      if (index === 2) {
+        // Ask for the current page only. A page-initiated navigation has no tool approval of its own.
+        await setBrowseApproval(attempt, 2, site.embedded);
+        return { calls: [{ id: 'reload-approve', name: 'abu-browser__navigate', input: { tabId, action: 'reload' } }] };
+      }
+      return 'Finished.';
+    }, params => waits.push(params), async request => {
+      if (request.method === 'approvals.lookup') {
+        const id = String(request.params.toolUseId);
+        if (id === 'close-scan') {
+          releaseScanNav.resolve();
+          // A CDP read queues events. The new document's request also waits for the worker to handle Fetch.
+          await Promise.all([nextDelivered.promise, nextReady.promise]);
+          return { result: null };
+        }
+        if (id === 'reload-approve') return { result: null };
+        if (id.startsWith('reload-approve:')) {
+          releaseApproveNav.resolve();
+          await Promise.all([afterDelivered.promise, afterReady.promise]);
+          return { result: { decision: 'allow' } };
+        }
+        if (id.includes(':')) return { result: { decision: 'allow' } };
+      }
+      return undefined;
+    }, [], config, observer);
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(waits).toEqual([]);
+    const lookups = requestsOf(attempt, 'approvals.lookup').map(request => String(request.toolUseId));
+    expect(lookups.filter(id => id.startsWith('close-scan:'))).toHaveLength(0);
+    expect(lookups.filter(id => id.startsWith('reload-approve:'))).toHaveLength(1);
+    expect(sawNext && sawAfter).toBe(true);
+    expect(toolResults(run.model.calls[2])['abu-browser__close_tab'])
+      .toContain('The page changed before the action was sent; the action did not run.');
+    expect(toolResults(run.model.calls[3])['abu-browser__navigate'])
+      .toContain('The page changed before the action was sent; the action did not run.');
+    expect(afterHits).toBe(1);
+  }, 60_000);
+
+  it('refuses keyboard without frameId when the focused child frame navigates same-origin during approval', async () => {
+    const widgetReady = Promise.withResolvers<void>();
+    let widgetFocused = false;
+    const releaseChildNav = Promise.withResolvers<void>();
+    const childDelivered = Promise.withResolvers<void>();
+    const childReady = Promise.withResolvers<void>();
+    let sawWidget2 = false;
+    let keyReachedWidget2 = false;
+    const dispatched: string[] = [];
+    const site = await twoSiteServer(async (url, response) => {
+      if (url === '/host') {
+        response.end('<title>Host</title><iframe id="child" src="/widget-1" width="240" height="80"></iframe>');
+      } else if (url === '/widget-1') {
+        response.end('<input id="field" autofocus><script>const field = document.getElementById("field"); window.focus(); field.focus(); '
+          + 'fetch("/child-gate").then(() => { location.href = "/widget-2"; }); '
+          + 'new Image().src = "/widget-ready?" + (document.activeElement === field && parent.document.activeElement === frameElement);</script>');
+      } else if (url.startsWith('/widget-ready?')) {
+        widgetFocused = url === '/widget-ready?true';
+        widgetReady.resolve();
+        response.writeHead(204).end();
+      } else if (url === '/child-gate') {
+        await releaseChildNav.promise;
+        response.writeHead(204).end();
+      } else if (url === '/widget-2') {
+        response.end('<input id="field2" autofocus><script>window.addEventListener("keydown", () => { new Image().src = "/child-key"; });'
+          + 'new Image().src = "/child-ready";</script>');
+      } else if (url === '/child-ready') {
+        childReady.resolve();
+        response.writeHead(204).end();
+      } else if (url === '/child-key') {
+        keyReachedWidget2 = true;
+        response.writeHead(204).end();
+      } else response.writeHead(204).end();
+    });
+    const observer: BrowserCdpObserver = {
+      onBrowserMessage(message) {
+        const navUrl = String((message.params?.frame as { url?: string } | undefined)?.url ?? '');
+        if (message.method === 'Page.frameNavigated' && navUrl.endsWith('/widget-2')) sawWidget2 = true;
+      },
+      onNextRead() {
+        if (sawWidget2) childDelivered.resolve();
+      },
+      hold(message) {
+        if (message.method === 'Input.dispatchKeyEvent') dispatched.push(message.method);
+        return undefined;
+      },
+    };
+    const { run, attempt } = await chromiumWorker(async (call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/host' } }] };
+      const tabId = openedTab(call);
+      if (index === 1) {
+        await widgetReady.promise;
+        // The initial iframe load needs browse access before the keyboard action asks for approval.
+        await setBrowseApproval(attempt, 2, site.page);
+        return { calls: [{ id: 'kbd-child', name: 'abu-browser__keyboard', input: { tabId, key: 'Enter' } }] };
+      }
+      return 'Finished.';
+    }, () => {}, async request => {
+      if (request.method === 'approvals.lookup') {
+        const id = String(request.params.toolUseId);
+        if (id === 'kbd-child') return { result: null };
+        if (id.startsWith('kbd-child:')) {
+          // Permit the child to navigate on its own, then restore the keyboard action's original policy.
+          await setBrowseApproval(attempt, 3);
+          releaseChildNav.resolve();
+          await Promise.all([childDelivered.promise, childReady.promise]);
+          await setBrowseApproval(attempt, 4, site.page);
+          return { result: { decision: 'allow' } };
+        }
+        if (id.includes(':')) return { result: { decision: 'allow' } };
+      }
+      return undefined;
+    }, [], createBrowserPermissionConfig(), observer);
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(widgetFocused).toBe(true);
+    expect(sawWidget2).toBe(true);
+    expect(dispatched).toEqual([]);
+    expect(toolResults(run.model.calls[2])['abu-browser__keyboard'])
+      .toContain('The page changed before the action was sent; the action did not run.');
+    expect(keyReachedWidget2).toBe(false);
   }, 60_000);
 
   it('runs execute_js in a named normal frame on a page that also embeds a sandboxed frame', async () => {

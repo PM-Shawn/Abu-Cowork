@@ -5,7 +5,7 @@ import { pairWithServer, type PairingSocketHost } from '@/core/cloud/pairing';
 import { listDevices, registerDevice } from '../store/devices';
 import { activePairingCode, createPairingCode, PAIRING_CODE_TTL_MS } from '../store/pairingCodes';
 import { expect, it, vi } from 'vitest';
-import { PairingService, runServerHandshake } from './pairing';
+import { EntryLimits, PAIR_ENTRY_LIMIT_PER_MINUTE, PairingService, runServerHandshake } from './pairing';
 import { FrameSocket } from './frameSocket';
 import { createServerIdentity } from '../store/identity';
 import { testStore } from '../testing/fixtures';
@@ -136,4 +136,38 @@ it('keeps a gate channel open through the displayed pairing deadline', async () 
     dispose();
     vi.useRealTimers();
   }
+});
+
+it('forgets each source of the pairing entry a minute after its last connection', () => {
+  const limits = new EntryLimits();
+  const t0 = 1_796_860_800_000;
+  for (let i = 0; i < 1000; i++) expect(limits.admit('2001:db8::' + i.toString(16), t0 + i)).toBe(true);
+  expect(limits.size).toBe(1000);
+  expect(limits.admit('2001:db8::ffff', t0 + 60_500)).toBe(true);
+  // Sources whose last connection is a minute old are gone; the newer ones stay.
+  expect(limits.size).toBe(500);
+  expect(limits.admit('2001:db8::ffff', t0 + 200_000)).toBe(true);
+  expect(limits.size).toBe(1);
+});
+
+it('refuses a sixth connection of one source within a minute, counting refused ones, and admits it once they are a minute old', () => {
+  const limits = new EntryLimits();
+  const t0 = 1_796_860_800_000;
+  for (let i = 0; i < PAIR_ENTRY_LIMIT_PER_MINUTE; i++) expect(limits.admit('198.51.100.7', t0 + i)).toBe(true);
+  expect(limits.admit('198.51.100.7', t0 + 10)).toBe(false);
+  expect(limits.admit('198.51.100.8', t0 + 10)).toBe(true);
+  expect(limits.admit('198.51.100.7', t0 + 60_000)).toBe(false);
+  expect(limits.admit('198.51.100.7', t0 + 60_011)).toBe(true);
+});
+
+it('refuses a new source while the table is full and admits it once a source expired', () => {
+  const limits = new EntryLimits(2);
+  const t0 = 1_796_860_800_000;
+  expect(limits.admit('a', t0)).toBe(true);
+  expect(limits.admit('b', t0 + 1)).toBe(true);
+  expect(limits.admit('c', t0 + 2)).toBe(false);
+  expect(limits.admit('a', t0 + 3)).toBe(true);
+  expect(limits.size).toBe(2);
+  expect(limits.admit('c', t0 + 60_001)).toBe(true);
+  expect(limits.admit('a', t0 + 60_001)).toBe(true);
 });

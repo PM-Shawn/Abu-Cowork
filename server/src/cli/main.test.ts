@@ -11,6 +11,7 @@ vi.mock('node:child_process', async (importOriginal) => ({
 }));
 
 import { main } from './main';
+import { startAdminSocket } from '../daemon/adminSocket';
 
 let dir: TestDir;
 let root: string;
@@ -41,4 +42,24 @@ it.each([
   await expect(main(['daemon', '--admin-socket', socket, '--data-dir', join(root, 'data'), ...args]))
     .rejects.toThrow('Stopped after choosing the admin group');
   expect(chgrp).toHaveBeenCalledExactlyOnceWith('/usr/bin/chgrp', [group, dirname(socket)]);
+});
+
+it('tells the administrator where a new backup is and that the server removes it after 24 hours', async () => {
+  const path = join(root, 'admin.sock');
+  const archive = '/var/lib/abu/backups/staging/00000000-0000-4000-8000-000000000001.abubackup';
+  const record = { id: '00000000-0000-4000-8000-000000000001', kind: 'manual', path: archive, size: 1024, sha256: 'a'.repeat(64), createdAt: 1_796_860_800_000 };
+  const socket = await startAdminSocket(path, async method => {
+    expect(method).toBe('backup.create');
+    return record;
+  }, process.getgid!());
+  const written: string[] = [];
+  const write = vi.spyOn(process.stdout, 'write').mockImplementation((text) => { written.push(String(text)); return true; });
+  try {
+    expect(await main(['backup', 'create', '--admin-socket', path])).toBe(0);
+  } finally {
+    write.mockRestore();
+    await socket.close();
+  }
+  expect(written.join('')).toBe(`${JSON.stringify(record, null, 2)}\n`
+    + `备份文件保存在 ${archive}。服务器会在 24 小时后删除这份文件，请在那之前把它复制到别的地方。\n`);
 });

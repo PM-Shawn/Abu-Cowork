@@ -33,13 +33,16 @@ import { isCloudAttachmentPath, messageWithAttachments, planCloudAttachments } f
 import { addAttachmentsToCloudFolder, listCloudFolders } from './cloudFolders';
 import { deviceOnlyConnectors } from './migrationManifest';
 import { finishMoveBack, keepCloudTaskConversation } from './handoff';
-import { serverConversationId, useHandoffStore } from './handoffStore';
+import { localConversationId, serverConversationId, useHandoffStore } from './handoffStore';
+import { cloudConversationOf } from './conversationPlace';
 import {
   abortUpload,
+  createCloudTask,
   forgetUpload,
   prepareCloudTask,
+  recordTaskCreated,
+  renewUpload,
   sendCloudFollowUpMessage,
-  sendCloudTask,
   sendingFollowUp,
   startCloudTask,
   unfinishedUploads,
@@ -134,11 +137,22 @@ export function createCloudTaskDeps(connection: CloudConnection): CloudTaskDeps 
  * its own conversation id. A task with no conversation here (its record was cleared) keeps the
  * turn under the server's id.
  */
-function localTurnRecorder(recorder: WriteBackRecorder, serverId: string): WriteBackRecorder {
+function localTurnRecorder(recorder: WriteBackRecorder, server: { serverId: string; deviceId: string }): WriteBackRecorder {
   return {
     ...recorder,
-    conversationOf: (cloudId) => localIdForCloud(useCloudTaskStore.getState().links, cloudId, serverId) ?? recorder.conversationOf(cloudId),
+    conversationOf: (cloudId) => conversationShowing(cloudId, server) ?? recorder.conversationOf(cloudId),
   };
+}
+
+/**
+ * The conversation of this computer that shows the paired server's conversation `cloudId`: the
+ * one that sent it as a cloud task, or the one this computer moved there.
+ */
+function conversationShowing(cloudId: string, server: { serverId: string; deviceId: string }): string | undefined {
+  const cloudTasks = useCloudTaskStore.getState();
+  const handoff = useHandoffStore.getState();
+  const localId = localIdForCloud(cloudTasks.links, cloudId, server.serverId) ?? localConversationId(cloudId, server.serverId);
+  return cloudConversationOf(localId, { snapshot: { server }, handoff, cloudTasks }) === cloudId ? localId : undefined;
 }
 
 /** Writes the results of a cloud conversation into `root` and shows the outcome in its conversation. */
@@ -152,16 +166,16 @@ export async function writeBackToConversation(
   if (!base) return null;
   const deps: WriteBackDeps = {
     ...base,
-    recorder: localTurnRecorder(recorder, base.serverId),
+    recorder: localTurnRecorder(recorder, base),
     join: (folder, relative) => joinPath(folder, relative),
   };
   const result = await writeBack(deps, cloudId, root);
-  showWriteBackResult(result, base.serverId);
+  showWriteBackResult(result, base);
   return result;
 }
 
-function showWriteBackResult(result: WriteBackResult, serverId: string): void {
-  const localId = localIdForCloud(useCloudTaskStore.getState().links, result.conversationId, serverId);
+function showWriteBackResult(result: WriteBackResult, server: { serverId: string; deviceId: string }): void {
+  const localId = conversationShowing(result.conversationId, server);
   if (localId) showWriteBackInConversation(localId, result);
 }
 
@@ -173,9 +187,23 @@ export function cloudSendFailureReason(t: TranslationDict, failure: CloudSendFai
     case 'nameConflict': return t.cloud.excludedNameConflict;
     case 'nameTakenByFolder': return t.cloud.nameTakenByFolder;
     case 'nameTakenByFile': return t.cloud.nameTakenByFile;
-    case 'other': return failure.message;
+    case 'sourceChanged': return t.cloud.uploadSourceChanged;
+    case 'described': return failure.message;
+    case 'other': return t.cloud.failedUnexpected;
     case undefined: return '';
   }
+}
+
+/** Codes of the main process whose message `bridge.ts` words for the person. */
+const DESCRIBED_HOST_CODES: ReadonlySet<string> = new Set(['ENOSPC', 'hardLink', 'libraryFileError']);
+/** Codes of the server whose message `client.ts` words for the person. */
+const DESCRIBED_RPC_CODES: ReadonlySet<number> = new Set([RpcErrorCode.diskFull, RpcErrorCode.noModelConfigured]);
+
+/** The message of a failure the app words for the person itself; undefined for any other failure. */
+export function describedFailure(error: unknown): string | undefined {
+  if ((error instanceof CloudHostError && DESCRIBED_HOST_CODES.has(error.code))
+    || (error instanceof CloudRpcError && DESCRIBED_RPC_CODES.has(error.code))) return error.message;
+  return undefined;
 }
 
 function sendFailure(error: unknown): CloudSendFailure {
@@ -187,7 +215,10 @@ function sendFailure(error: unknown): CloudSendFailure {
   if (error instanceof CloudRpcError && error.code === RpcErrorCode.nameTakenByFolder) return { kind: 'nameTakenByFolder' };
   // A file in the cloud folder holds the name of a folder on the attachment's way.
   if (error instanceof CloudRpcError && error.code === RpcErrorCode.nameTakenByFile) return { kind: 'nameTakenByFile' };
-  return { kind: 'other', message: error instanceof Error ? error.message : String(error) };
+  // A file of the folder changed after the scan read it: 「重新上传」 reads the folder again.
+  if (error instanceof CloudHostError && error.code === 'sourceChanged') return { kind: 'sourceChanged' };
+  const described = describedFailure(error);
+  return described === undefined ? { kind: 'other' } : { kind: 'described', message: described };
 }
 
 export type CloudFollowUpOutcome =
@@ -262,27 +293,54 @@ export async function sendCloudTaskFromConversation(connection: CloudConnection,
   const deps = createCloudTaskDeps(connection);
   if (!deps) throw new Error('No cloud server is paired');
   if (sendInProgress(localId, deps.serverId)) return;
-  await runSend(deps, localId, request, useCloudTaskStore.getState().sends[localId]?.record);
+  const kept = useCloudTaskStore.getState().sends[localId];
+  await runSend(deps, localId, request, kept?.record, kept?.failure?.kind === 'sourceChanged');
 }
 
-async function runSend(deps: CloudTaskDeps, localId: string, request: CloudSendRequest, prepared: UploadRecord | undefined): Promise<void> {
+/** Upload records whose task this window has created and is joining to its conversation. */
+const joining = new Set<string>();
+
+/**
+ * The send of `request` is still the one its conversation shows. A conversation deleted here drops
+ * its send (`forgetLocal`), and the send then writes nothing of it again.
+ */
+function stillShown(localId: string, request: CloudSendRequest): boolean {
+  return useCloudTaskStore.getState().sends[localId]?.request === request;
+}
+
+/** `readAgain`: a file of the folder of `prepared` changed after the scan, which is read again first. */
+async function runSend(
+  deps: CloudTaskDeps, localId: string, request: CloudSendRequest, prepared: UploadRecord | undefined, readAgain = false,
+): Promise<void> {
   activeSends.add(localId);
   try {
-    const created = await createTask(deps, localId, request, prepared);
-    if (!created) return;
-    joinConversation(localId, created.conversationId, deps.serverId, created.queuePosition, created.goal, prepared !== undefined);
-    await keepCloudTaskConversation(localId, created.conversationId, deps);
+    const sent = await createTask(deps, localId, request, prepared, readAgain);
+    if (!sent) return;
+    const { created, record } = sent;
+    if (record) joining.add(record.clientRequestId);
+    try {
+      // A conversation deleted while its task was sent joins nothing: the task stays in the cloud, as started.
+      if (stillShown(localId, request)) {
+        joinConversation(localId, created.conversationId, deps.serverId, created.queuePosition, created.goal, prepared !== undefined);
+        await keepCloudTaskConversation(localId, created.conversationId, deps);
+      }
+      // The upload record goes once the conversation is joined, so an app that quits before finds the task again.
+      if (record) await recordTaskCreated(deps, record, created.conversationId);
+    } finally {
+      if (record) joining.delete(record.clientRequestId);
+    }
   } finally {
     activeSends.delete(localId);
   }
 }
 
 /** Uploads what the task needs and creates it; a send that stops says why in its conversation. */
-async function createTask(deps: CloudTaskDeps, localId: string, request: CloudSendRequest, prepared: UploadRecord | undefined) {
+async function createTask(deps: CloudTaskDeps, localId: string, request: CloudSendRequest, prepared: UploadRecord | undefined, readAgain: boolean) {
   const store = useCloudTaskStore.getState();
   let record = prepared;
   store.setSend(localId, { phase: 'preparing', sentBytes: 0, totalBytes: record ? uploadBytes(record) : 0, request, record });
   try {
+    if (record && readAgain) record = await renewUpload(deps, record);
     // In a cloud folder the attachments of this send keep a folder of their own, named by its message.
     const plan = planCloudAttachments(request.attachments, request.localFolderPath, request.cloudFolderId ? request.messageId : undefined);
     const goalObjective = request.task.goal?.objective ?? request.goalObjective;
@@ -294,34 +352,40 @@ async function createTask(deps: CloudTaskDeps, localId: string, request: CloudSe
     // Without an upload: a cloud folder (the attachments go into it), or a new empty folder.
     if (!record && !request.localFolderPath && (request.cloudFolderId || plan.staged.length === 0)) {
       if (request.cloudFolderId) await addAttachmentsToCloudFolder(deps, request.cloudFolderId, plan.staged, request.messageId);
-      return await startCloudTask(deps, { task, cloudFolderId: request.cloudFolderId });
+      return { created: await startCloudTask(deps, { task, cloudFolderId: request.cloudFolderId }), record: undefined };
     }
     const sending = record ?? await prepareCloudTask(deps, { root: request.localFolderPath, task, attachments: plan.staged });
     record = sending;
-    useCloudTaskStore.getState().setUploadRequest(localId, {
-      clientRequestId: sending.clientRequestId, messageId: request.messageId, ...(goalObjective ? { goalObjective } : {}),
-    });
-    const result = await sendCloudTask(deps, sending, (progress) => {
+    if (stillShown(localId, request)) {
+      useCloudTaskStore.getState().setUploadRequest(localId, {
+        clientRequestId: sending.clientRequestId, messageId: request.messageId, ...(goalObjective ? { goalObjective } : {}),
+      });
+    }
+    const result = await createCloudTask(deps, sending, (progress) => {
+      if (!stillShown(localId, request)) return;
       useCloudTaskStore.getState().setSend(localId, {
         phase: 'uploading', sentBytes: progress.sentBytes, totalBytes: progress.totalBytes, request, record: sending,
       });
     });
     if (result.status === 'noSpace') {
-      useCloudTaskStore.getState().setSend(localId, {
-        phase: 'noSpace', sentBytes: 0, totalBytes: uploadBytes(sending), request, record: sending,
-        neededBytes: result.neededBytes, freeBytes: result.freeBytes,
-      });
+      if (stillShown(localId, request)) {
+        useCloudTaskStore.getState().setSend(localId, {
+          phase: 'noSpace', sentBytes: 0, totalBytes: uploadBytes(sending), request, record: sending,
+          neededBytes: result.neededBytes, freeBytes: result.freeBytes,
+        });
+      }
       return null;
     }
-    return result;
+    return { created: result, record: sending };
   } catch (error) {
     // The send stops here and its conversation says why, with 「重新上传」 and 「改用这台电脑」 (S3).
-    const current = useCloudTaskStore.getState().sends[localId];
     const failure = sendFailure(error);
+    if (failure.kind === 'other') console.error('[cloud] sending the task failed', error);
+    if (!stillShown(localId, request)) return null;
+    const current = useCloudTaskStore.getState().sends[localId];
     useCloudTaskStore.getState().setSend(localId, {
       phase: 'failed', sentBytes: current?.sentBytes ?? 0, totalBytes: current?.totalBytes ?? 0, request, record, failure,
     });
-    if (failure.kind === 'other') console.error('[cloud] sending the task failed', error);
     return null;
   }
 }
@@ -401,8 +465,10 @@ export async function pickAndWriteBackMissingFolder(connection: CloudConnection,
     if (chosen !== null) await finishMoveBack(localId, chosen);
     return;
   }
-  const cloudId = linkedCloudId(useCloudTaskStore.getState().links, localId, deps.serverId);
-  if (!cloudId) throw new Error('This conversation has no cloud task');
+  const cloudId = cloudConversationOf(localId, {
+    snapshot: { server: deps }, handoff: useHandoffStore.getState(), cloudTasks: useCloudTaskStore.getState(),
+  });
+  if (!cloudId) throw new Error('This conversation is not in the cloud');
   const picked = await chooseWriteBackFolder(deps, cloudId, title);
   if (picked === null) return;
   await writeBackToConversation(connection, cloudId, picked);
@@ -561,13 +627,13 @@ export function startCloudTaskWatch(
 
     const writeDeps: WriteBackDeps = {
       ...deps,
-      recorder: localTurnRecorder(recorder, deps.serverId),
+      recorder: localTurnRecorder(recorder, deps),
       join: (folder, relative) => joinPath(folder, relative),
     };
     // Uploads that stopped (the computer slept, the app quit, the connection dropped) go on from
     // the main process's records, each in its conversation.
     await resumeUploads(deps);
-    for (const result of await writeBackPending(writeDeps)) showWriteBackResult(result, deps.serverId);
+    await writeBackPending(writeDeps, (result) => showWriteBackResult(result, deps));
   };
 
   // One read of the lists at a time, so no two write-backs run together: the reasons to read them
@@ -609,8 +675,9 @@ export function startCloudTaskWatch(
 
   const resumeListedUploads = async (deps: CloudTaskDeps, retired: Set<string>) => {
     for (const record of await unfinishedUploads(deps)) {
-      // The folder of a conversation moving to the cloud belongs to that move (`handoffToCloud`).
-      if (record.handoffConversationId || retired.has(record.clientRequestId)) continue;
+      // The folder of a conversation moving to the cloud belongs to that move (`handoffToCloud`);
+      // a task this window created is being joined to its conversation (`runSend`).
+      if (record.handoffConversationId || retired.has(record.clientRequestId) || joining.has(record.clientRequestId)) continue;
       if (record.attachmentConversationId !== undefined) {
         // The attachments of a message are sent with it; a window that stopped sending them left
         // this record, and the server gives up what it kept of them.
@@ -641,8 +708,14 @@ export function startCloudTaskWatch(
       }
       if (record.state !== 'uploading') continue;
       if (!localId || !request) {
-        // Its conversation was deleted on this computer: the task is still sent, as started.
-        await sendCloudTask(deps, recordWithGoal);
+        // The task was created and joined to its conversation before the app quit, or its
+        // conversation was deleted on this computer and the task is still sent, as started. The
+        // server answers a created task with its first replies.
+        const result = await createCloudTask(deps, recordWithGoal);
+        if (result.status !== 'created') continue;
+        const joined = localIdForCloud(useCloudTaskStore.getState().links, result.conversationId, deps.serverId);
+        if (joined !== undefined) await keepCloudTaskConversation(joined, result.conversationId, deps);
+        await recordTaskCreated(deps, recordWithGoal, result.conversationId);
         continue;
       }
       await runSend(deps, localId, request, recordWithGoal);
@@ -694,9 +767,12 @@ export function startCloudTaskWatch(
     store.applyRunState(change, serverId);
     if (!received && current(snapshot)) checkMetadata(payload.conversationId, snapshot);
     if (payload.state !== 'finished') return;
-    const localId = localIdForCloud(store.links, payload.conversationId, serverId);
     const deps = createCloudTaskDeps(connection);
+    const localId = deps && conversationShowing(payload.conversationId, deps);
     if (!localId || !deps) return;
+    // A move back to this computer writes the results back itself.
+    const phase = useHandoffStore.getState().conversations[localId];
+    if (phase !== undefined && phase !== 'cloud') return;
     void deps.call('conversations.list', {}).then(async ({ items }) => {
       if (!current(snapshot)) return;
       const item = items.find((entry) => entry.id === payload.conversationId);

@@ -6,6 +6,7 @@ import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { RpcErrorCode } from '@abu/protocol';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import { setLanguage } from '@/i18n';
+import { CloudRpcError } from '@/core/cloud/client';
 import type { CloudTaskDeps } from '@/core/cloud/uploadPlan';
 import { passSettleInterval } from '@/test/dsWindows';
 import CloudFoldersPanel from './CloudFoldersPanel';
@@ -141,6 +142,76 @@ describe('CloudFoldersPanel', () => {
     fireEvent.click(within(folderConfirm).getByRole('button', { name: '删除' }));
     await waitFor(() => expect(call).toHaveBeenCalledWith('cloudFolders.delete', expect.objectContaining({ folderId: 'f1' })));
     await waitFor(() => expect(within(folderSection).queryByText('每周资料')).toBeNull());
+  });
+
+  it('keeps the list of the folder in view when an upload into the folder left before finishes, and deletes the file there', async () => {
+    const { deps, call, host } = fakeCloudFolderDeps();
+    await deps.call('cloudFolders.create', { name: '月报素材', clientRequestId: deps.newRequestId() });
+    const put = { mtime: T, executable: false, clientRequestId: deps.newRequestId() };
+    await deps.call('cloudFolders.files.put', { ...put, folderId: 'f1', path: 'report.docx', size: 1, sha256: 'c'.repeat(64) });
+    await deps.call('cloudFolders.files.put', { ...put, folderId: 'f2', path: 'report.docx', size: 2048, sha256: 'd'.repeat(64) });
+    let finishSend = () => {};
+    const sent = new Promise<void>((resolve) => { finishSend = resolve; });
+    const answer = host.getMockImplementation()!;
+    host.mockImplementation(async (action: string, req: Record<string, unknown>) => {
+      if (action === 'file.send') await sent;
+      return answer(action, req);
+    });
+    render(
+      <DesignSystemProvider>
+        <CloudFoldersPanel deps={deps} revision={1} />
+      </DesignSystemProvider>,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: '每周资料' }));
+    expect(await screen.findByText('data.xlsx')).toBeInTheDocument();
+    vi.mocked(openDialog).mockResolvedValueOnce(['/Users/demo/notes.txt']);
+    fireEvent.click(screen.getByRole('button', { name: '上传文件' }));
+    await waitFor(() => expect(host).toHaveBeenCalledWith('file.send', expect.anything()));
+
+    fireEvent.click(screen.getByRole('button', { name: '月报素材' }));
+    const shown = await screen.findByRole('list', { name: '月报素材' });
+    expect(within(shown).getByText('report.docx').closest('li')).toHaveTextContent('2.0 KB');
+    finishSend();
+    await waitFor(() => expect(call).toHaveBeenCalledWith('cloudFolders.files.list', { folderId: 'f1' }));
+    await waitFor(() => expect(call.mock.calls.filter(([method]) => method === 'cloudFolders.files.list')).toHaveLength(3));
+
+    const files = screen.getByRole('list', { name: '月报素材' });
+    expect(within(files).getByText('report.docx').closest('li')).toHaveTextContent('2.0 KB');
+    expect(within(files).queryByText('data.xlsx')).toBeNull();
+    fireEvent.click(within(files).getByRole('button', { name: '删除' }));
+    const confirmDelete = await screen.findByRole('alertdialog', { name: '删除文件？' });
+    passSettleInterval();
+    fireEvent.click(within(confirmDelete).getByRole('button', { name: '删除' }));
+    await waitFor(() => expect(call).toHaveBeenCalledWith('cloudFolders.files.delete', expect.objectContaining({ folderId: 'f2', path: 'report.docx' })));
+  });
+
+  it('says a file another computer deleted is gone, and shows the folder as it is now', async () => {
+    const { deps, call } = fakeCloudFolderDeps();
+    render(
+      <DesignSystemProvider>
+        <CloudFoldersPanel deps={deps} revision={1} />
+      </DesignSystemProvider>,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: '每周资料' }));
+    const files = await screen.findByRole('list', { name: '每周资料' });
+    expect(within(files).getByText('data.xlsx')).toBeInTheDocument();
+    // Another computer deletes the file.
+    await deps.call('cloudFolders.files.delete', { folderId: 'f1', path: 'data.xlsx', clientRequestId: deps.newRequestId() });
+    const answer = call.getMockImplementation()!;
+    call.mockImplementation(async (method: string, params: Record<string, unknown>) => {
+      if (method === 'cloudFolders.files.delete') throw new CloudRpcError(RpcErrorCode.notFound, 'File not found');
+      return answer(method, params);
+    });
+
+    fireEvent.click(within(files).getByRole('button', { name: '删除' }));
+    const confirmDelete = await screen.findByRole('alertdialog', { name: '删除文件？' });
+    passSettleInterval();
+    fireEvent.click(within(confirmDelete).getByRole('button', { name: '删除' }));
+
+    expect(await screen.findByText('这个文件已经不在云端文件夹里了。')).toBeInTheDocument();
+    expect(screen.queryByText('File not found')).toBeNull();
+    await waitFor(() => expect(screen.queryByText('data.xlsx')).toBeNull());
   });
 
   it('says why a file the folder holds in another spelling was not uploaded', async () => {

@@ -182,8 +182,11 @@ export async function uploadPreparedFolder(deps: CloudTaskDeps, prepared: Upload
   return { status: 'committed' as const, uploadId: begun.uploadId };
 }
 
-/** Sends a prepared folder and its attachments (`uploadPreparedFolder`) and starts its task. */
-export async function sendCloudTask(deps: CloudTaskDeps, record: UploadRecord, onProgress: (progress: UploadProgress) => void = () => {}): Promise<SendResult> {
+/**
+ * Sends a prepared folder and its attachments (`uploadPreparedFolder`) and starts its task. The
+ * upload record stays until `recordTaskCreated`; sending it again gets the server's first replies.
+ */
+export async function createCloudTask(deps: CloudTaskDeps, record: UploadRecord, onProgress: (progress: UploadProgress) => void = () => {}): Promise<SendResult> {
   const begun = await uploadPreparedFolder(deps, record, onProgress);
   if (begun.status === 'noSpace') return begun;
   const { scan } = record;
@@ -196,13 +199,36 @@ export async function sendCloudTask(deps: CloudTaskDeps, record: UploadRecord, o
     origin: scan ? { deviceId: deps.deviceId, path: scan.root } : { deviceId: deps.deviceId },
     clientRequestId: record.createRequestId,
   });
-  await deps.host('upload.created', { serverId: deps.serverId, clientRequestId: record.clientRequestId, conversationId: created.conversationId });
   return {
     status: 'created',
     conversationId: created.conversationId,
     ...(created.queuePosition !== undefined ? { queuePosition: created.queuePosition } : {}),
     ...(created.goal ? { goal: created.goal } : {}),
   };
+}
+
+/**
+ * The task of the upload `record` exists as the server's conversation `conversationId`: the main
+ * process keeps the folder its results come back to and forgets the upload.
+ */
+export async function recordTaskCreated(deps: CloudTaskDeps, record: UploadRecord, conversationId: string): Promise<void> {
+  await deps.host('upload.created', { serverId: deps.serverId, clientRequestId: record.clientRequestId, conversationId });
+}
+
+/**
+ * A file of the folder of `record` changed after the scan: the main process reads the folder
+ * again under a new upload that keeps the attachments, and forgets `record`. The server gives up
+ * what it kept of the old upload once no one touches it for `UPLOAD_IDLE_MS`.
+ */
+export function renewUpload(deps: CloudTaskDeps, record: UploadRecord): Promise<UploadRecord> {
+  return deps.host<UploadRecord>('upload.renew', { serverId: deps.serverId, clientRequestId: record.clientRequestId });
+}
+
+/** `createCloudTask` for a task no conversation of this computer waits to show. */
+export async function sendCloudTask(deps: CloudTaskDeps, record: UploadRecord, onProgress: (progress: UploadProgress) => void = () => {}): Promise<SendResult> {
+  const result = await createCloudTask(deps, record, onProgress);
+  if (result.status === 'created') await recordTaskCreated(deps, record, result.conversationId);
+  return result;
 }
 
 /** Uploads this computer started and has not finished, for the list of tasks being sent. */

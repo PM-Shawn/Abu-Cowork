@@ -274,18 +274,35 @@ export async function pendingWriteBacks(deps: CloudTaskDeps): Promise<Array<{ co
 }
 
 /**
- * Writes back every pending conversation; those whose folder is gone come back as `needsFolder`.
- * A kept write-back the server no longer waits for (its receipt was taken before the app could
- * forget it, or the conversation is gone) is forgotten first.
+ * Writes back every pending conversation, one after another, and hands each result to `show` as
+ * it ends; those whose folder is gone come back as `needsFolder`. A conversation whose write-back
+ * fails leaves the others to theirs: the failures are thrown once every conversation had its
+ * turn, a single one as it is and several together in an `AggregateError`. A kept write-back the
+ * server no longer waits for (its receipt was taken before the app could forget it, or the
+ * conversation is gone) is forgotten first.
  */
-export async function writeBackPending(deps: WriteBackDeps): Promise<WriteBackResult[]> {
+export async function writeBackPending(
+  deps: WriteBackDeps,
+  show: (result: WriteBackResult) => void = () => {},
+): Promise<WriteBackResult[]> {
   const pending = await pendingWriteBacks(deps);
   const waiting = new Set(pending.map((item) => item.conversationId));
   for (const record of await deps.host<WriteBackRecord[]>('writeBack.list', { serverId: deps.serverId })) {
     if (!waiting.has(record.conversationId)) await deps.host('writeBack.forget', { serverId: deps.serverId, clientRequestId: record.clientRequestId });
   }
   const results: WriteBackResult[] = [];
-  for (const { conversationId, root } of pending) results.push(await writeBack(deps, conversationId, root));
+  const failures: unknown[] = [];
+  for (const { conversationId, root } of pending) {
+    const [outcome] = await Promise.allSettled([writeBack(deps, conversationId, root)]);
+    if (outcome.status === 'rejected') {
+      failures.push(outcome.reason);
+      continue;
+    }
+    results.push(outcome.value);
+    show(outcome.value);
+  }
+  if (failures.length === 1) throw failures[0];
+  if (failures.length > 1) throw new AggregateError(failures, 'Results of several cloud tasks could not be written back');
   return results;
 }
 

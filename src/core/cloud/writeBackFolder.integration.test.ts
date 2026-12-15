@@ -121,6 +121,22 @@ describe('folders a write-back may change', () => {
     expect(await fs.readFile(path.join(elsewhere, 'report.txt'), 'utf8')).toBe('cloud');
   });
 
+  it('writes back the other pending conversations, and shows each, when one cannot be written into its folder', async () => {
+    const blocked = await server.task({ base: {}, files: { '资料/report.docx': 'cloud' } });
+    const other = await server.task({ base: {}, files: { 'report.txt': 'cloud' } });
+    // The folder 「资料」 of the first conversation's folder became a file.
+    await fs.writeFile(path.join(local, '资料'), 'a file');
+    app = startDeskApp(server, { appData: path.join(server.dir, 'app'), chooseFolder: async (title) => title === blocked.conversationId ? local : elsewhere });
+    await chooseWriteBackFolder(app.deps, blocked.conversationId, blocked.conversationId);
+    await chooseWriteBackFolder(app.deps, other.conversationId, other.conversationId);
+
+    const shown: unknown[] = [];
+    await expect(writeBackPending(app.writeBackDeps(), (result) => shown.push(result))).rejects.toMatchObject({ code: 'blocked' });
+    expect(shown).toEqual([expect.objectContaining({ status: 'done', conversationId: other.conversationId, root: elsewhere })]);
+    expect(await fs.readFile(path.join(elsewhere, 'report.txt'), 'utf8')).toBe('cloud');
+    expect(await fs.readFile(path.join(local, '资料'), 'utf8')).toBe('a file');
+  });
+
   it('writes every result into a newly selected directory at the same path before sending a receipt', async () => {
     const task = await server.task({ base: {}, files: { 'a.txt': 'first', 'b.txt': 'second' } });
     app = startDeskApp(server, { appData: path.join(server.dir, 'app'), chooseFolder: async () => local });

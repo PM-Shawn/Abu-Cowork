@@ -101,7 +101,9 @@ export interface CloudSendState {
 /**
  * Why a send stopped: the connection to the server dropped, an attachment is a sensitive file,
  * the cloud folder already holds another spelling of an attachment's name, a folder there holds
- * an attachment's name, a file there holds the name of a folder on its way, or what else went wrong.
+ * an attachment's name, a file there holds the name of a folder on its way, a file of the folder
+ * changed after it was read, a failure the app words for the person itself (`described`), or
+ * what else went wrong, which the console keeps.
  */
 export type CloudSendFailure =
   | { kind: 'offline' }
@@ -109,7 +111,9 @@ export type CloudSendFailure =
   | { kind: 'nameConflict' }
   | { kind: 'nameTakenByFolder' }
   | { kind: 'nameTakenByFile' }
-  | { kind: 'other'; message: string };
+  | { kind: 'sourceChanged' }
+  | { kind: 'described'; message: string }
+  | { kind: 'other' };
 
 export interface CloudUploadRequest {
   /** The upload record's `clientRequestId` in the main process. */
@@ -343,6 +347,7 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
         return {
           links: without(state.links), writeBackTurns: without(state.writeBackTurns),
           needsFolder: without(state.needsFolder), resultFiles: without(state.resultFiles),
+          sends: without(state.sends), uploadRequests: without(state.uploadRequests),
         };
       }),
 

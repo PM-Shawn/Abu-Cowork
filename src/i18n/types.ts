@@ -4823,6 +4823,9 @@ export interface TranslationDict {
     queuedAhead: string;
     queuedShort: string;
     uploadFailed: string;
+    uploadSourceChanged: string;
+    failedUnexpected: string;
+    cloudFileGone: string;
     retryUpload: string;
     waitingApproval: string;
     waitingLocalStep: string;

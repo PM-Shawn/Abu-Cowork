@@ -24,7 +24,7 @@ import {
 } from '@/core/cloud/cloudFolders';
 import type { CloudTaskDeps } from '@/core/cloud/uploadPlan';
 import { chooseSaveFolder } from '@/core/cloud/writeBack';
-import { formatCloudBytes } from '@/core/cloud/cloudTaskRuntime';
+import { describedFailure, formatCloudBytes } from '@/core/cloud/cloudTaskRuntime';
 import { useCloudTaskStore, type CloudFolderSummary } from '@/stores/cloudTaskStore';
 import { useToastStore } from '@/stores/toastStore';
 
@@ -47,8 +47,9 @@ export default function CloudFoldersPanel({ deps, revision }: { deps: CloudTaskD
   const setGlobalCloudFolders = useCloudTaskStore((s) => s.setCloudFolders);
   const [folders, setFolders] = useState<CloudFolderSummary[] | null>(null);
   const [selectedFolderId, setSelectedFolderId] = useState<string | null>(null);
-  const [files, setFiles] = useState<CloudFolderFileItem[] | null>(null);
-  const [loadingFiles, setLoadingFiles] = useState(false);
+  // The latest list read of each folder: a list arriving for a folder no longer in view stays with that folder.
+  const [listed, setListed] = useState<Record<string, CloudFolderFileItem[]>>({});
+  const reads = useRef({ count: 0, latest: new Map<string, number>() });
   const [createOpen, setCreateOpen] = useState(false);
   const [newName, setNewName] = useState('');
   const [creating, setCreating] = useState(false);
@@ -59,7 +60,11 @@ export default function CloudFoldersPanel({ deps, revision }: { deps: CloudTaskD
   const deletingRef = useRef(false);
   const failureText = (error: unknown) => {
     if (error instanceof CloudDisconnectedError) return t.cloud.serverOffline;
-    return error instanceof Error ? error.message : String(error);
+    const described = describedFailure(error);
+    if (described !== undefined) return described;
+    // The words of the server or the main process stay in the console.
+    console.error('[cloud] a cloud folder action failed', error);
+    return t.cloud.failedUnexpected;
   };
 
   const reloadFolders = useCallback(async () => {
@@ -70,12 +75,12 @@ export default function CloudFoldersPanel({ deps, revision }: { deps: CloudTaskD
   }, [deps, setGlobalCloudFolders]);
 
   const reloadFiles = useCallback(async (folderId: string) => {
-    setLoadingFiles(true);
-    try {
-      setFiles(await listCloudFolderFiles(deps, folderId));
-    } finally {
-      setLoadingFiles(false);
-    }
+    const read = ++reads.current.count;
+    reads.current.latest.set(folderId, read);
+    const items = await listCloudFolderFiles(deps, folderId);
+    // An earlier read that ends after a later one leaves the later list.
+    if (reads.current.latest.get(folderId) !== read) return;
+    setListed((current) => ({ ...current, [folderId]: items }));
   }, [deps]);
 
   useEffect(() => {
@@ -83,14 +88,11 @@ export default function CloudFoldersPanel({ deps, revision }: { deps: CloudTaskD
   }, [reloadFolders, revision]);
 
   useEffect(() => {
-    if (!selectedFolderId) {
-      setFiles(null);
-      return;
-    }
-    void reloadFiles(selectedFolderId);
+    if (selectedFolderId) void reloadFiles(selectedFolderId);
   }, [selectedFolderId, reloadFiles]);
 
   const selectedFolder = folders?.find((folder) => folder.id === selectedFolderId) ?? null;
+  const files = selectedFolderId ? listed[selectedFolderId] : undefined;
 
   const handleCreate = async (event: FormEvent) => {
     event.preventDefault();
@@ -172,15 +174,26 @@ export default function CloudFoldersPanel({ deps, revision }: { deps: CloudTaskD
     }
   };
 
-  const handleDownloadFile = async (file: CloudFolderFileItem) => {
-    if (!selectedFolderId || busyId) return;
+  /** A file of the list shown is no longer in its folder: the message says so and the folder is read again. */
+  const fileFailure = (folderId: string, error: unknown) => {
+    if (error instanceof CloudRpcError && error.code === RpcErrorCode.notFound) {
+      setErrorText(t.cloud.cloudFileGone);
+      void reloadFiles(folderId);
+      return;
+    }
+    setErrorText(failureText(error));
+  };
+
+  // `folderId` is the folder of the list the file was chosen from.
+  const handleDownloadFile = async (folderId: string, file: CloudFolderFileItem) => {
+    if (busyId) return;
     const folder = await chooseSaveFolder(deps, t.cloud.downloadToComputer);
     if (folder === null) return;
     setBusyId(`download:${file.path}`);
     setErrorText(null);
     try {
       const savedName = await saveCloudFolderFile(deps, {
-        folderId: selectedFolderId,
+        folderId,
         path: file.path,
         sha256: file.sha256,
         executable: file.executable,
@@ -188,14 +201,14 @@ export default function CloudFoldersPanel({ deps, revision }: { deps: CloudTaskD
       });
       addToast({ type: 'success', title: format(t.cloud.savedFileNotice, { name: savedName }) });
     } catch (error) {
-      setErrorText(failureText(error));
+      fileFailure(folderId, error);
     } finally {
       setBusyId(null);
     }
   };
 
-  const handleDeleteFile = async (file: CloudFolderFileItem) => {
-    if (!selectedFolderId || deletingRef.current) return;
+  const handleDeleteFile = async (folderId: string, file: CloudFolderFileItem) => {
+    if (deletingRef.current) return;
     const yes = await confirm({
       title: t.cloud.deleteCloudFileTitle,
       message: format(t.cloud.deleteCloudFileMessage, { name: file.path }),
@@ -207,10 +220,10 @@ export default function CloudFoldersPanel({ deps, revision }: { deps: CloudTaskD
     setBusyId(`delete:${file.path}`);
     setErrorText(null);
     try {
-      await deleteCloudFolderFile(deps, selectedFolderId, file.path);
-      await reloadFiles(selectedFolderId);
+      await deleteCloudFolderFile(deps, folderId, file.path);
+      await reloadFiles(folderId);
     } catch (error) {
-      setErrorText(failureText(error));
+      fileFailure(folderId, error);
     } finally {
       deletingRef.current = false;
       setBusyId(null);
@@ -288,9 +301,9 @@ export default function CloudFoldersPanel({ deps, revision }: { deps: CloudTaskD
             </Button>
           </div>
 
-          {loadingFiles ? (
+          {!files ? (
             <Spinner size="sm" label={t.common.loading} />
-          ) : !files || files.length === 0 ? (
+          ) : files.length === 0 ? (
             <p className="py-3 text-ui-sm text-label-secondary">{t.cloud.cloudFolderEmpty}</p>
           ) : (
             <ul className="divide-y divide-separator" aria-label={selectedFolder.name} data-testid="cloud-folder-files">
@@ -302,7 +315,7 @@ export default function CloudFoldersPanel({ deps, revision }: { deps: CloudTaskD
                     size="sm"
                     variant="secondary"
                     busy={busyId === `download:${file.path}`}
-                    onClick={() => void handleDownloadFile(file)}
+                    onClick={() => void handleDownloadFile(selectedFolder.id, file)}
                   >
                     {t.cloud.downloadToComputer}
                   </Button>
@@ -310,7 +323,7 @@ export default function CloudFoldersPanel({ deps, revision }: { deps: CloudTaskD
                     size="sm"
                     variant="secondary"
                     busy={busyId === `delete:${file.path}`}
-                    onClick={() => void handleDeleteFile(file)}
+                    onClick={() => void handleDeleteFile(selectedFolder.id, file)}
                   >
                     {t.common.delete}
                   </Button>

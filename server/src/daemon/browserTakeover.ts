@@ -73,12 +73,13 @@ export class BrowserTakeover {
   readonly site: string;
   private readonly worker: Pick<WorkerProcess, 'running' | 'request'>;
   private readonly logins: TaskBrowserLogins;
-  constructor(toolUseId: string, site: string, worker: Pick<WorkerProcess, 'running' | 'request'>, logins: TaskBrowserLogins) {
+  /** `bound`: the sign-in is written only over the version of the entry this takeover began on. */
+  constructor(toolUseId: string, site: string, worker: Pick<WorkerProcess, 'running' | 'request'>, logins: TaskBrowserLogins, bound = false) {
     this.toolUseId = toolUseId;
     this.site = site;
     this.worker = worker;
     this.logins = logins;
-    this.capture = logins.records.beginTakeover(site);
+    this.capture = logins.records.beginTakeover(site, bound);
   }
 
   open(deviceId: string, transfers: TransferRegistry) {
@@ -168,14 +169,18 @@ export class BrowserTakeover {
     }
   }
 
-  save(deviceId: string, transferId: string, snapshot: Snapshot) {
+  /** Whether the sign-in was written: nothing is when the site's entry was cleared or replaced since the takeover began. */
+  save(deviceId: string, transferId: string, snapshot: Snapshot): boolean {
     const lease = this.owner(deviceId, transferId);
+    let login: ReturnType<typeof this.capture>;
     try {
-      this.logins.remember(this.site, this.capture(snapshot.state, snapshot.visitedOrigins));
+      login = this.capture(snapshot.state, snapshot.visitedOrigins);
+      this.logins.remember(this.site, login);
     } finally {
       lease.completing = false;
     }
     this.closeDisplay();
+    return login !== undefined;
   }
 
   closeDisplay() {

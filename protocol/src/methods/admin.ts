@@ -98,6 +98,14 @@ export const adminMethods = {
     }),
   },
   'browserLogins.delete': { params: mutation({ site: BrowserLoginSiteSchema }), result: ack },
+  // 「重新登录」: the cloud browser opens a site of the saved logins for the person, outside any task. `done` saves
+  // the sign-in back to that site's entry; `browser.takeover.cancel` ends the browser without saving.
+  'browserLogins.relogin.open': {
+    params: mutation({ site: BrowserLoginSiteSchema }),
+    result: transfer.extend({ kind: z.literal('screencast') }),
+  },
+  'browserLogins.relogin.input': { params: mutation({ transferId: id, input: browserInput }), result: ack },
+  'browserLogins.relogin.done': { params: mutation({ transferId: id }), result: ack },
   'browser.takeover.open': {
     params: mutation({ conversationId: id }),
     result: transfer.extend({ kind: z.literal('screencast') }),
@@ -105,6 +113,7 @@ export const adminMethods = {
   'browser.takeover.input': { params: mutation({ ...takeover, input: browserInput }), result: ack },
   'browser.takeover.done': { params: mutation(takeover), result: ack },
   // Withdraws an offer whose screen the desktop closed before it started; the page can be opened again at once.
+  // The screen of a 「重新登录」 browser is withdrawn at any time, which closes that browser.
   'browser.takeover.cancel': { params: mutation({ transferId: id }), result: ack },
 };
 

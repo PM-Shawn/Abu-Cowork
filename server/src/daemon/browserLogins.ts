@@ -90,6 +90,8 @@ function scopedState(state: StorageState, origins: string[]): StorageState {
 export class BrowserLogins {
   private readonly store: Store;
   private readonly captures = new Map<string, Set<symbol>>();
+  /** Told of each entry that left the list; a deletion that found no entry tells nothing. */
+  onDeleted?: (site: string) => void;
 
   constructor(store: Store) {
     this.store = store;
@@ -116,10 +118,25 @@ export class BrowserLogins {
     return row?.invalid ? undefined : row;
   }
 
-  /** Settle once with the final snapshot, or without one when the takeover is cancelled. */
-  beginTakeover(site: string) {
+  /**
+   * Where the person signs in again to a site of the list, valid or not: the first address of that site the saved
+   * sign-in passed through, else the site's own address. Undefined for a site the list does not hold.
+   */
+  signInUrl(site: string): string | undefined {
+    const saved = this.read(site);
+    if (!saved) return;
+    return (saved.origins.find(origin => loginSite(origin) === site) ?? 'https://' + site) + '/';
+  }
+
+  /**
+   * Settle once with the final snapshot, or without one when the takeover is cancelled. A takeover `bound` to the
+   * entry's version writes only while the entry still holds the sign-in it held when the takeover began: one that
+   * another takeover saved meanwhile is left as it is.
+   */
+  beginTakeover(site: string, bound = false) {
     BrowserLoginSiteSchema.parse(site);
-    const family = this.read(site)?.family;
+    const begun = this.read(site);
+    const family = begun?.family;
     const group = this.captures.get(site) ?? new Set<symbol>();
     const token = Symbol();
     this.captures.set(site, group.add(token));
@@ -128,6 +145,7 @@ export class BrowserLogins {
       const login = after && this.store.transaction(() => {
         const current = this.read(site);
         if (family !== undefined && current?.family !== family) return;
+        if (bound && current?.generation !== begun?.generation) return;
         const origins = [...new Set(visitedOrigins)];
         const version = { family: current?.family ?? randomUUID(), generation: randomUUID(),
           origins, state: scopedState(after, origins) };
@@ -170,11 +188,13 @@ export class BrowserLogins {
   }
 
   delete(site: string): void {
-    this.store.transaction(() => {
+    const removed = this.store.transaction(() => {
       const row = this.store.db.prepare('DELETE FROM browser_logins WHERE site = ? RETURNING state_ref').get(site);
       if (row) this.store.secrets.delete(String(row.state_ref));
+      return row !== undefined;
     });
     this.captures.get(site)?.clear();
     this.captures.delete(site);
+    if (removed) this.onDeleted?.(site);
   }
 }

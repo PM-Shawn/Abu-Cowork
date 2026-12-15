@@ -296,8 +296,21 @@ describe('electron/cloud/takeover', () => {
         await cloudHost.dispatch('link.send', { linkId, line: inputLine(3, 5) });
         expect(sentLines).toEqual([inputLine(3, 5)]);
 
+        // Input to a 「重新登录」 browser is held to the frames this window received, like a task's takeover.
+        const reloginLine = (id: number, transferId: string, frameId: number) => JSON.stringify({
+          jsonrpc: '2.0',
+          id,
+          method: 'browserLogins.relogin.input',
+          params: { transferId, clientRequestId: `00000000-0000-4000-8000-00000000000${id}`, input: { kind: 'frameAck', frameId } },
+        }) + '\n';
+        await expect(cloudHost.dispatch('link.send', { linkId, line: reloginLine(5, 'screen-1', 99) })).rejects.toThrow(/frameId/i);
+        await expect(cloudHost.dispatch('link.send', { linkId, line: reloginLine(6, 'screen-9', 5) })).rejects.toThrow(/transfer/i);
+        await cloudHost.dispatch('link.send', { linkId, line: reloginLine(7, 'screen-1', 5) });
+        expect(sentLines).toEqual([inputLine(3, 5), reloginLine(7, 'screen-1', 5)]);
+
         await cloudHost.dispatch('takeover.close', { transferId: 'screen-1' });
         await expect(cloudHost.dispatch('link.send', { linkId, line: inputLine(4, 5) })).rejects.toThrow(/transfer/i);
+        await expect(cloudHost.dispatch('link.send', { linkId, line: reloginLine(8, 'screen-1', 5) })).rejects.toThrow(/transfer/i);
         expect(owner.sent).toHaveLength(1);
       } finally {
         await cloudHost.dispose();

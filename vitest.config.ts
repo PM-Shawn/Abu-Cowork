@@ -130,6 +130,7 @@ export const baseConfig = {
 
 const chromiumTests = [
   'server/src/daemon/browserLogins.integration.test.ts',
+  'server/src/daemon/browserRelogin.integration.test.ts',
   'server/src/daemon/browserTakeover.integration.test.ts',
   'server/src/env/environment.integration.test.ts',
   'server/src/worker/hosts/browserTakeover.integration.test.ts',

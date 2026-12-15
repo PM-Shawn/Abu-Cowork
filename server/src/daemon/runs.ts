@@ -158,6 +158,14 @@ const noticePrefix = 'goal:notice:';
 type EndRequests = Map<string, PromiseWithResolvers<void>>;
 type AttemptStart = 'pause' | 'abort' | { discard: EnvHandle } | void;
 
+/** A request for an environment that belongs to no run, waiting for the queue's answer. */
+interface EnvironmentRequest {
+  /** With the bytes the waiting pages held when a slot was taken for it, or with nothing when it gets none. */
+  admit(residentBytes: number | undefined): void;
+  /** The waiting pages could not be read. */
+  fail(error: unknown): void;
+}
+
 /** StorageFailure is itself an AggregateError. Preserve its identity and its original cause. */
 function reportCleanupFailures(results: PromiseSettledResult<unknown>[], prior?: StorageFailure): void {
   const errors: unknown[] = prior ? [prior] : [];
@@ -360,11 +368,88 @@ export class RunService {
   private halting?: Promise<void>;
   private dispatchPaused = false;
   private pauseAtBoundary = false;
+  /** Environments admitted outside the queue; each holds a slot and the memory of a running task. */
+  private extraEnvironments = 0;
+  /** The requests for such an environment that `admitQueued` has not answered yet. */
+  private readonly environmentRequests = new Set<EnvironmentRequest>();
+  /** Aborts when the service stops. */
+  private readonly shutdown = new AbortController();
+
+  /**
+   * Admits one environment that belongs to no run, sized as a task environment (a sign-in browser). The request is
+   * answered by the code that admits queued runs (`admitQueued`): it takes a slot at the moment the queue would give
+   * one to a task, and holds none while the waiting pages are read. The environment counts as a running task until
+   * the returned function releases it. Undefined when the server is stopping, holds its queue, runs as many tasks as
+   * it may at once or has no memory for it. `signal` gives the request up: it is taken back, what it held is
+   * released, and the call rejects with the signal's reason.
+   */
+  async admitEnvironment(signal: AbortSignal): Promise<(() => void) | undefined> {
+    signal.throwIfAborted();
+    if (this.halted || this.dispatchPaused || this.recovering) return undefined;
+    const answer = Promise.withResolvers<number | undefined>();
+    const request: EnvironmentRequest = { admit: answer.resolve, fail: answer.reject };
+    const withdraw = () => {
+      this.environmentRequests.delete(request);
+      answer.reject(signal.reason);
+    };
+    signal.addEventListener('abort', withdraw, { once: true });
+    this.environmentRequests.add(request);
+    this.pump();
+    let residentBytes: number | undefined;
+    try {
+      residentBytes = await answer.promise;
+    } finally {
+      signal.removeEventListener('abort', withdraw);
+    }
+    if (residentBytes === undefined) return undefined;
+    let held = true;
+    const release = () => {
+      if (!held) return;
+      held = false;
+      this.extraEnvironments--;
+      if (!this.halted) this.pump();
+    };
+    // As for a task that took its slot: paused environments make room for it.
+    const reclaiming = reclaimForStart({
+      running: this.busySlots() - 1, residentBytes,
+      connectors: connectorEnvironmentCount(this.store.dataDir),
+      totalMemoryBytes: this.options.totalMemoryBytes,
+      paused: this.pausedEnvironments(),
+    }).then(({ reclaimed }) => {
+      if (reclaimed.length && !this.halted) this.store.detached(() => this.changed());
+    });
+    const given = Promise.withResolvers<never>();
+    const giveUp = () => given.reject(signal.reason);
+    signal.addEventListener('abort', giveUp, { once: true });
+    if (signal.aborted) giveUp();
+    try {
+      await Promise.race([reclaiming, given.promise]);
+    } catch (error) {
+      release();
+      // The reclaiming goes on without the request; its failure concerns no request any more.
+      if (signal.aborted) reclaiming.then(undefined, (late: unknown) => console.error('[runs] Reclaiming for a withdrawn environment failed:', late));
+      throw error;
+    } finally {
+      signal.removeEventListener('abort', giveUp);
+    }
+    if (this.halted || this.dispatchPaused) {
+      release();
+      return undefined;
+    }
+    return release;
+  }
+
+  /** Answers every waiting request for an environment outside the queue: the server admits none now. */
+  private refuseEnvironments(): void {
+    for (const request of this.environmentRequests) request.admit(undefined);
+    this.environmentRequests.clear();
+  }
 
   setUpdatePause(paused: boolean, atBoundary = false): void {
     this.dispatchPaused = paused;
     this.pauseAtBoundary = paused && atBoundary;
-    if (!paused) this.pump();
+    if (paused) this.refuseEnvironments();
+    else this.pump();
   }
 
   /**
@@ -971,7 +1056,7 @@ export class RunService {
 
   /** Only a worker that is executing holds a slot. A page waiting for the person holds none. */
   private busySlots(): number {
-    return [...this.attempts.values()].filter(attempt => !attempt.exiting && !attempt.parked).length;
+    return [...this.attempts.values()].filter(attempt => !attempt.exiting && !attempt.parked).length + this.extraEnvironments;
   }
 
   private freeSlots(): number {
@@ -1042,6 +1127,20 @@ export class RunService {
    */
   private admitQueued(residentBytes?: number): void {
     this.pumpRequested = false;
+    // An environment outside the queue goes before the queued runs, by the same count of slots and of memory.
+    for (const request of this.environmentRequests) {
+      if (this.freeSlots() > 0) {
+        if (this.waitingPages().length && residentBytes === undefined) return this.measurePages();
+        if (fitsTaskMemory(this.busySlots(), this.options.totalMemoryBytes, residentBytes ?? 0)) {
+          this.environmentRequests.delete(request);
+          this.extraEnvironments++;
+          request.admit(residentBytes ?? 0);
+          continue;
+        }
+      }
+      this.environmentRequests.delete(request);
+      request.admit(undefined);
+    }
     while (this.freeSlots() > 0) {
       const next = this.store.transaction((): 'taken' | 'measure' | undefined => {
         const synced = this.options.settings();
@@ -1081,13 +1180,24 @@ export class RunService {
     }
   }
 
+  /** `work`, or nothing once the service stops: a stop does not wait for a reading that is still out. */
+  private beforeShutdown<T>(work: Promise<T>): Promise<T | undefined> {
+    const { signal } = this.shutdown;
+    return new Promise((resolve, reject) => {
+      const stop = () => resolve(undefined);
+      signal.addEventListener('abort', stop, { once: true });
+      if (signal.aborted) stop();
+      void work.then(resolve, reject).then(() => signal.removeEventListener('abort', stop));
+    });
+  }
+
   /** Reads the memory of the waiting pages, then admits queued runs against that reading. */
   private measurePages(): void {
     this.measuringPages = true;
     const reading = Promise.all(this.waitingPages().map(page => page.environment!.handle.memoryCurrent()));
-    this.track(reading.then(resident => {
+    this.track(this.beforeShutdown(reading).then(resident => {
       this.measuringPages = false;
-      if (this.halted) return;
+      if (this.halted || !resident) return;
       // A change of the queue or of the pages during the reading calls for a new one.
       const residentBytes = this.pumpRequested ? undefined : resident.reduce((total, bytes) => total + bytes, 0);
       this.store.detached(() => this.admitQueued(residentBytes));
@@ -1095,12 +1205,20 @@ export class RunService {
       this.measuringPages = false;
       if (this.halted) return;
       if (error instanceof StorageFailure) throw error;
+      // The requests for an environment outside the queue that waited for this reading fail with it.
+      const outside = this.environmentRequests.size > 0;
+      for (const request of this.environmentRequests) request.fail(error);
+      this.environmentRequests.clear();
       // The run at the head of the queue ends with the reason. The next ones get a new reading.
       const reason = error instanceof Error ? error.message : String(error);
-      this.store.detached(() => this.store.transaction(() => {
-        const head = this.options.settings() && queueHead(this.store, this.unavailableConversations());
-        if (head && !this.attempts.has(head)) this.end(head, 'error', { error: `The run could not start: ${reason}` });
-      }));
+      this.store.detached(() => {
+        this.store.transaction(() => {
+          const head = this.options.settings() && queueHead(this.store, this.unavailableConversations());
+          if (head && !this.attempts.has(head)) this.end(head, 'error', { error: `The run could not start: ${reason}` });
+        });
+        // What joined the queue during a reading taken for such a request is admitted now.
+        if (outside) this.pump();
+      });
     }));
   }
 
@@ -2752,6 +2870,8 @@ export class RunService {
   beginShutdown(): void {
     if (this.halted) return;
     this.halted = true;
+    this.shutdown.abort();
+    this.refuseEnvironments();
     this.changed();
     this.stopWatchingFileOps();
     this.reminders.stop();

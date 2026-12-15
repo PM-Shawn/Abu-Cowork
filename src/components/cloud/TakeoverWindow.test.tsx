@@ -7,7 +7,7 @@ import { CloudConnectionContext } from '@/hooks/useCloudConnection';
 import { CloudDisconnectedError, CloudRpcError } from '@/core/cloud/client';
 import type { CloudConnection, CloudSnapshot } from '@/core/cloud/connection';
 import type { CloudTakeoverEvent, ScreencastFrameHeader } from '@/core/cloud/bridge';
-import { closeCloudTakeover, getCloudTakeoverState, openCloudTakeover } from '@/core/cloud/takeover';
+import { closeCloudTakeover, getCloudTakeoverState, openCloudRelogin, openCloudTakeover } from '@/core/cloud/takeover';
 import { setLanguage } from '@/i18n';
 import TakeoverButton from './TakeoverButton';
 import TakeoverWindow from './TakeoverWindow';
@@ -27,6 +27,7 @@ function createFakeConnection(overrides: Partial<{
   sendBrowserTakeoverInput: ReturnType<typeof vi.fn>;
   completeBrowserTakeover: ReturnType<typeof vi.fn>;
   cancelBrowserTakeover: ReturnType<typeof vi.fn>;
+  openBrowserRelogin: ReturnType<typeof vi.fn>;
 }> = {}) {
   const snapshot: CloudSnapshot = {
     status: 'connected',
@@ -48,6 +49,13 @@ function createFakeConnection(overrides: Partial<{
       kind: 'screencast' as const,
       offset: 0,
     })),
+    openBrowserRelogin: overrides.openBrowserRelogin ?? vi.fn(async () => ({
+      transferId: `relogin-${++transfers}`,
+      kind: 'screencast' as const,
+      offset: 0,
+    })),
+    sendBrowserReloginInput: vi.fn(async () => {}),
+    completeBrowserRelogin: vi.fn(async () => {}),
     sendBrowserTakeoverInput: overrides.sendBrowserTakeoverInput ?? vi.fn(async () => {}),
     completeBrowserTakeover: overrides.completeBrowserTakeover ?? vi.fn(async () => {}),
     cancelBrowserTakeover: overrides.cancelBrowserTakeover ?? vi.fn(async () => {}),
@@ -401,6 +409,99 @@ describe('TakeoverWindow', () => {
     // A late event of the first stream changes nothing.
     emitFrame('transfer-1', frameHeader(9));
     expect(screen.queryByRole('img', { name: '云端浏览器画面' })).toBeNull();
+  });
+
+  describe('「重新登录」', () => {
+    function renderRelogin(connection: ReturnType<typeof createFakeConnection>) {
+      return render(
+        <DesignSystemProvider>
+          <CloudConnectionContext.Provider value={connection as unknown as CloudConnection}>
+            <TakeoverWindow />
+            <TakeoverWindow relogin />
+          </CloudConnectionContext.Provider>
+        </DesignSystemProvider>,
+      );
+    }
+
+    it('shows the browser of the saved site, sends input to it and saves the sign-in with 「完成了」', async () => {
+      const connection = createFakeConnection();
+      renderRelogin(connection);
+      act(() => openCloudRelogin('bank.example'));
+
+      await waitFor(() => expect(connection.openBrowserRelogin).toHaveBeenCalledWith('bank.example'));
+      await waitFor(() => expect(cloudMock).toHaveBeenCalledWith('takeover.open', {
+        serverId: 'office',
+        header: { transferId: 'relogin-1', kind: 'screencast', offset: 0 },
+      }));
+      // One window, named after what the person pressed; the window of a task's takeover stays closed.
+      expect(screen.getAllByTestId('cloud-takeover-dialog')).toHaveLength(1);
+      expect(screen.getByRole('dialog', { name: '重新登录' })).toBeInTheDocument();
+      expect(connection.openBrowserTakeover).not.toHaveBeenCalled();
+
+      emitFrame('relogin-1', frameHeader(1, 'https://www.bank.example/login'));
+      const image = await screen.findByRole('img', { name: '云端浏览器画面' });
+      fireEvent.load(image);
+      expect(connection.sendBrowserReloginInput).toHaveBeenCalledWith('relogin-1', { kind: 'frameAck', frameId: 1 });
+      expect(screen.getByTestId('takeover-origin')).toHaveTextContent(/^https:\/\/www\.bank\.example$/);
+
+      vi.spyOn(image, 'getBoundingClientRect').mockReturnValue(rect(0, 0, 800, 600));
+      fireEvent.mouseMove(image, { clientX: 10, clientY: 10 });
+      expect(connection.sendBrowserReloginInput).toHaveBeenLastCalledWith('relogin-1', expect.objectContaining({
+        kind: 'mouse', type: 'mouseMoved', frameId: 1,
+      }));
+      expect(connection.sendBrowserTakeoverInput).not.toHaveBeenCalled();
+
+      fireEvent.click(screen.getByRole('button', { name: '完成了' }));
+      await waitFor(() => expect(connection.completeBrowserRelogin).toHaveBeenCalledWith('relogin-1'));
+      await waitFor(() => expect(getCloudTakeoverState()).toEqual({ open: false, conversationId: null }));
+      expect(connection.completeBrowserTakeover).not.toHaveBeenCalled();
+      // The browser was closed by 「完成了」: there is nothing left to withdraw.
+      expect(connection.cancelBrowserTakeover).not.toHaveBeenCalled();
+    });
+
+    it('closes the browser on the server when the window is closed without 「完成了」', async () => {
+      const connection = createFakeConnection();
+      renderRelogin(connection);
+      act(() => openCloudRelogin('bank.example'));
+      await waitFor(() => expect(cloudMock).toHaveBeenCalledWith('takeover.open', expect.anything()));
+      emitFrame('relogin-1', frameHeader(1, 'https://www.bank.example/login'));
+      fireEvent.load(await screen.findByRole('img', { name: '云端浏览器画面' }));
+
+      act(() => closeCloudTakeover());
+      await waitFor(() => expect(connection.cancelBrowserTakeover).toHaveBeenCalledWith('relogin-1'));
+      expect(cloudMock).toHaveBeenCalledWith('takeover.close', { transferId: 'relogin-1' });
+      expect(connection.completeBrowserRelogin).not.toHaveBeenCalled();
+    });
+
+    it('closes the browser whose screen is offered after the window was closed', async () => {
+      type Offer = { transferId: string; kind: 'screencast'; offset: number };
+      let offer!: (value: Offer) => void;
+      const offered = new Promise<Offer>((resolve) => { offer = resolve; });
+      const connection = createFakeConnection({ openBrowserRelogin: vi.fn(() => offered) });
+      renderRelogin(connection);
+      act(() => openCloudRelogin('bank.example'));
+      await waitFor(() => expect(connection.openBrowserRelogin).toHaveBeenCalledWith('bank.example'));
+      act(() => closeCloudTakeover());
+      await act(async () => { offer({ transferId: 'relogin-9', kind: 'screencast', offset: 0 }); });
+
+      expect(connection.cancelBrowserTakeover).toHaveBeenCalledWith('relogin-9');
+      expect(cloudMock).not.toHaveBeenCalledWith('takeover.open', expect.anything());
+      expect(listeners.size).toBe(0);
+    });
+
+    it('says that the browser cannot be shown when the server opens none', async () => {
+      const connection = createFakeConnection({
+        openBrowserRelogin: vi.fn(async () => { throw new CloudRpcError(RpcErrorCode.alreadyHandled, 'Another sign-in browser is open'); }),
+      });
+      renderRelogin(connection);
+      act(() => openCloudRelogin('bank.example'));
+
+      expect(await screen.findByText('无法继续在云端浏览器里接管。')).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: '完成了' })).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: '关闭' }));
+      await waitFor(() => expect(getCloudTakeoverState().open).toBe(false));
+      expect(cloudMock).not.toHaveBeenCalledWith('takeover.open', expect.anything());
+    });
   });
 });
 

@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":11,"method":"worker.browser.signIn","params":{"sessionId":"browser-login-1","url":"https://www.example.com/"}}

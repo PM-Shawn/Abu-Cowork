@@ -5,6 +5,8 @@ export type TakeoverWaitingFor = 'login' | 'verification' | 'payment';
 export interface CloudTakeoverWindowState {
   open: boolean;
   conversationId: string | null;
+  /** 「重新登录」: the window shows a cloud browser on this site of the saved logins, outside any conversation. */
+  site?: string;
 }
 
 let takeoverState: CloudTakeoverWindowState = { open: false, conversationId: null };
@@ -28,6 +30,14 @@ export function openCloudTakeover(conversationId: string): void {
   if (!conversationId) throw new Error('A cloud takeover needs a conversation');
   if (takeoverState.open && takeoverState.conversationId === conversationId) return;
   takeoverState = { open: true, conversationId };
+  notifyTakeoverListeners();
+}
+
+/** Opens the same dialog on a site of the saved logins whose sign-in the person enters again. */
+export function openCloudRelogin(site: string): void {
+  if (!site) throw new Error('A cloud sign-in needs a site');
+  if (takeoverState.open && takeoverState.site === site) return;
+  takeoverState = { open: true, conversationId: null, site };
   notifyTakeoverListeners();
 }
 

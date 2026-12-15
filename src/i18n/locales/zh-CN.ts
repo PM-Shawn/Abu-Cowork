@@ -4023,6 +4023,8 @@ const zhCN: TranslationDict = {
     browserLoginSavedAt: '保存时间',
     browserLoginClear: '清除',
     browserLoginClearConfirmTitle: '清除云端浏览器保存的登录？',
+    browserLoginInvalid: '已失效，需要重新登录',
+    browserLoginRelogin: '重新登录',
   },
 
   cloudRun: {

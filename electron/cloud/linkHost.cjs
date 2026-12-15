@@ -529,7 +529,7 @@ function createCloudHost(options) {
         if (!allowed) {
           throw hostError('invalid', 'Expected a desktop control request');
         }
-        if (message.method === 'browser.takeover.input') {
+        if (message.method === 'browser.takeover.input' || message.method === 'browserLogins.relogin.input') {
           takeovers().assertInput(message.params.transferId, message.params.input);
         }
         const beforeWrite = message.method === 'backup.restore' && message.params.stage === 'prepare'

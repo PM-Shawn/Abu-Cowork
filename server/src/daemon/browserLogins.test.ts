@@ -152,6 +152,49 @@ it('honors deletion while a takeover is open', () => {
   expect(logins.load(site)).toBeUndefined();
 });
 
+it('names where the person signs in again: an address of the site the saved sign-in passed through', () => {
+  expect(logins.signInUrl(site)).toBeUndefined();
+  // The identity provider's address belongs to another site; the sign-in starts on the site's own page.
+  const saved = logins.beginTakeover(site)(state, ['https://login.identity.test', 'https://app.example.co.uk'])!;
+  expect(logins.signInUrl(site)).toBe('https://app.example.co.uk/');
+  logins.invalidate(site, saved.ref);
+  expect(logins.signInUrl(site)).toBe('https://app.example.co.uk/');
+  expect(logins.signInUrl('identity.test')).toBeUndefined();
+  // An entry whose sign-in passed through other sites only opens the site itself.
+  logins.beginTakeover('shop.example')(state, ['https://login.identity.test']);
+  expect(logins.signInUrl('shop.example')).toBe('https://shop.example/');
+});
+
+it('tells of an entry that left the list, and of no deletion that removed nothing', () => {
+  const cleared: string[] = [];
+  logins.onDeleted = cleared.push.bind(cleared);
+  logins.delete(site);
+  expect(cleared).toEqual([]);
+  logins.beginTakeover(site)(state, visited);
+  logins.delete(site);
+  logins.delete(site);
+  expect(cleared).toEqual([site]);
+});
+
+it('writes a takeover bound to the entry\'s version only while that version is the entry', () => {
+  const first = logins.beginTakeover(site)(before, visited)!;
+  const bound = logins.beginTakeover(site, true);
+  const unbound = logins.beginTakeover(site);
+  // Marking the sign-in as no longer accepted leaves the version as it is.
+  logins.invalidate(site, first.ref);
+  const other = logins.beginTakeover(site)(state, visited)!;
+  expect(bound({ ...state, cookies: [] }, visited)).toBeUndefined();
+  expect(logins.load(site)?.generation).toBe(other.generation);
+  expect(logins.load(site)?.state).toEqual(selected);
+  // A takeover of a task keeps writing to the entry it began on.
+  expect(unbound({ ...state, cookies: [] }, visited)).toBeDefined();
+
+  const current = logins.beginTakeover(site, true);
+  logins.invalidate(site, logins.load(site)!.ref);
+  expect(current(state, visited)?.state).toEqual(selected);
+  expect(logins.list().items[0].invalidAt).toBeUndefined();
+});
+
 it('withdraws all open captures when the first saved login is deleted', () => {
   const first = logins.beginTakeover(site);
   const second = logins.beginTakeover(site);

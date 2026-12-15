@@ -374,6 +374,20 @@ export class CloudConnection {
     await this.connected().call('browserLogins.delete', { site, clientRequestId: this.deps.newRequestId() });
   }
 
+  /** 「重新登录」: the server opens a cloud browser on a site of the saved logins and offers its screen. */
+  async openBrowserRelogin(site: string): Promise<BrowserTakeoverOffer> {
+    return this.connected().call('browserLogins.relogin.open', { site, clientRequestId: this.deps.newRequestId() });
+  }
+
+  async sendBrowserReloginInput(transferId: string, input: BrowserTakeoverInput): Promise<void> {
+    await this.connected().call('browserLogins.relogin.input', { transferId, input, clientRequestId: this.deps.newRequestId() });
+  }
+
+  /** 「完成了」 of a 「重新登录」 browser: the sign-in is saved to the site's entry and the browser closes. */
+  async completeBrowserRelogin(transferId: string): Promise<void> {
+    await this.connected().call('browserLogins.relogin.done', { transferId, clientRequestId: this.deps.newRequestId() });
+  }
+
   async openBrowserTakeover(conversationId: string): Promise<BrowserTakeoverOffer> {
     return this.connected().call('browser.takeover.open', {
       conversationId,
@@ -394,7 +408,10 @@ export class CloudConnection {
     });
   }
 
-  /** Withdraws a takeover whose screen this computer closed without 「完成了」, so the page can be opened again at once. */
+  /**
+   * Withdraws a takeover whose screen this computer closed without 「完成了」, so the page can be opened again at once.
+   * For a 「重新登录」 browser this closes the browser.
+   */
   async cancelBrowserTakeover(transferId: string): Promise<void> {
     await this.connected().call('browser.takeover.cancel', {
       transferId,

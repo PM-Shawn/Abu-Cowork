@@ -941,6 +941,83 @@ describe('RunService', () => {
       ]);
     }, 60_000);
 
+    it('counts an environment admitted outside the queue as a running task, and admits none the memory has no room for', async () => {
+      const first = heldAnswer();
+      const fixture = await open({ answer: script({ TASK_A: [() => first.promise, 'A done.'] }) });
+      fixture.createConversation('a');
+      // 2 cores 4 GB: one environment at a time.
+      const release = await fixture.service.admitEnvironment(new AbortController().signal);
+      expect(release).toBeTypeOf('function');
+      expect(await fixture.service.admitEnvironment(new AbortController().signal)).toBeUndefined();
+      fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(runOf(fixture, 'a').state).toBe('queued');
+      expect(fixture.env.log).toEqual([]);
+
+      // Releasing it starts the queued run; releasing twice frees nothing more.
+      release!();
+      release!();
+      await until(fixture, () => fixture.model.calls.length === 1);
+      expect(runOf(fixture, 'a').state).toBe('running');
+      expect(await fixture.service.admitEnvironment(new AbortController().signal)).toBeUndefined();
+      first.release('A done.');
+      await until(fixture, stateIs(fixture, 'a', 'finished'));
+      await expectEnvironmentRemoved(fixture, 'a');
+      const again = await fixture.service.admitEnvironment(new AbortController().signal);
+      expect(again).toBeTypeOf('function');
+      again!();
+
+      // A server that holds its queue for an update admits none either.
+      fixture.service.setUpdatePause(true);
+      expect(await fixture.service.admitEnvironment(new AbortController().signal)).toBeUndefined();
+      fixture.service.setUpdatePause(false);
+    }, 60_000);
+
+    it('admits no environment outside the queue beyond the number of tasks set to run at once, whatever the memory', async () => {
+      const first = heldAnswer();
+      const fixture = await open({
+        cpus: 8, totalMemoryBytes: 32 * GIB,
+        answer: script({ TASK_A: [() => first.promise, 'A done.'] }),
+      });
+      fixture.store.db.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('concurrency', '2', 0)").run();
+      fixture.createConversation('a');
+      fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+      await until(fixture, () => fixture.model.calls.length === 1);
+
+      // One task runs and two may: one more environment fits, a second does not.
+      const release = await fixture.service.admitEnvironment(new AbortController().signal);
+      expect(release).toBeTypeOf('function');
+      expect(await fixture.service.admitEnvironment(new AbortController().signal)).toBeUndefined();
+      release!();
+      fixture.store.db.prepare("UPDATE settings SET value = '1' WHERE key = 'concurrency'").run();
+      expect(await fixture.service.admitEnvironment(new AbortController().signal)).toBeUndefined();
+      first.release('A done.');
+      await until(fixture, stateIs(fixture, 'a', 'finished'));
+    }, 60_000);
+
+    it('admits no environment outside the queue that the memory has no room for, with a place among the tasks free', async () => {
+      const first = heldAnswer();
+      // 8 GiB: one environment of 4 GiB fits beside the 0.5 GiB kept free, two do not.
+      const fixture = await open({
+        cpus: 8, totalMemoryBytes: 8 * GIB,
+        answer: script({ TASK_A: [() => first.promise, 'A done.'] }),
+      });
+      fixture.store.db.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('concurrency', '2', 0)").run();
+      fixture.createConversation('a');
+      fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+      await until(fixture, () => fixture.model.calls.length === 1);
+      expect(fixture.service['freeSlots']()).toBe(1);
+      expect(await fixture.service.admitEnvironment(new AbortController().signal)).toBeUndefined();
+      expect(fixture.service['freeSlots']()).toBe(1);
+
+      first.release('A done.');
+      await until(fixture, stateIs(fixture, 'a', 'finished'));
+      await expectEnvironmentRemoved(fixture, 'a');
+      const release = await fixture.service.admitEnvironment(new AbortController().signal);
+      expect(release).toBeTypeOf('function');
+      release!();
+    }, 60_000);
+
     it('gives an expert no slot of its own when two environments fit in memory', async () => {
       const expert = heldAnswer();
       const second = heldAnswer();

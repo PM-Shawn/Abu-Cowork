@@ -4,7 +4,7 @@ import { RpcErrorCode } from '@abu/protocol';
 import { projectLedger, STREAM_SNAPSHOT_FILENAME } from '@/core/session/ledgerReader';
 import type { Message, ToolCall, ToolCallForContext } from '@/types';
 import type { ExecutionStepSnapshot } from '@/types/execution';
-import { isConnectorEnvironmentId } from '../env/driver';
+import { isReservedEnvironmentId } from '../env/driver';
 import { listDevices, removeDevices, renameDevice, type Device } from '../store/devices';
 import type { Store } from '../store/store';
 import type { GateClient } from './gate';
@@ -59,7 +59,7 @@ function endOwnSessions(deps: CoreMethodDeps, context: MethodContext, reason: st
 }
 
 function conversationDir(store: Store, id: string): string {
-  if (isConnectorEnvironmentId(id)) throw new RpcFailure(RpcErrorCode.invalidParams, 'Invalid conversation id');
+  if (isReservedEnvironmentId(id)) throw new RpcFailure(RpcErrorCode.invalidParams, 'Invalid conversation id');
   const row = store.db.prepare('SELECT id FROM conversations WHERE id = ? AND deleted_at IS NULL').get(id);
   if (!row) throw new RpcFailure(RpcErrorCode.notFound, 'Conversation not found');
   const root = join(store.dataDir, 'conversations');

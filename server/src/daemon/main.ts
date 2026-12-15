@@ -25,6 +25,7 @@ import type { SelectConnectorDriver } from './runConnectors';
 import { readMigratedConnectors, registerMigrationMethods } from './migration';
 import { BrowserLogins, registerBrowserLoginMethods } from './browserLogins';
 import { registerBrowserTakeoverMethods } from './browserTakeover';
+import { BrowserRelogin, registerBrowserReloginMethods, removeLeftoverSignInBrowsers } from './browserRelogin';
 import { libraryStagingDirectory } from './library';
 import { createCloudFolders, registerCloudFolderMethods } from './cloudFolders';
 import { holdWorkingFolder } from './heldFolder';
@@ -205,6 +206,15 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
     });
   }
   const syncBrowserPermissions = async () => { await runs?.syncBrowserPermissions(); };
+  const relogin = options.runs && driver ? new BrowserRelogin({
+    store, logins: browserLogins, select: options.runs.connectorDriver, imageVersion: options.runs.imageVersion,
+    totalMemoryBytes: driver.totalMemoryBytes, workerPath: options.runs.workerPath, resourceDir: options.runs.resourceDir,
+    settings: () => readWorkerSettings(store),
+    admit: signal => startedRunService(() => runs)().admitEnvironment(signal),
+  }) : undefined;
+  // An entry that was really removed closes the browser signing in to it; a clearing answered from the record of an
+  // earlier request removes nothing and closes nothing.
+  browserLogins.onDeleted = site => relogin?.siteCleared(site);
   /** The uploads of the running link services; each start of them replaces it. */
   let uploads: Uploads | null = null;
   const startLink = async () => {
@@ -229,6 +239,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
       }
       registerBrowserTakeoverMethods(started.router, service, started.transfers);
     }
+    if (relogin) registerBrowserReloginMethods(started.router, relogin, started.transfers);
     if (automation) registerAutomations(started, automation);
     // The parallel runs shown are the ones the run service allows: a server without tasks sizes them against the host.
     registerManagementSettings(started.router, store, availableParallelism(), driver ? driver.totalMemoryBytes : totalmem());
@@ -251,6 +262,8 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
   updates.register(link.router);
   const localWebhook = options.runs && options.webhookOrigin ? createWebhookServer(webhooks) : undefined;
   if (options.runs && driver) {
+    // A sign-in browser belongs to one sign-in; none survives a daemon stop.
+    await removeLeftoverSignInBrowsers(options.dataDir, options.runs.connectorDriver, line => console.warn(line));
     runs = await RunService.start({
       store, browserLogins, events: () => link.events, envDriver: driver, imageVersion: options.runs.imageVersion,
       // Environments, the parallel runs and reclaiming fit the memory the runtime has.
@@ -347,6 +360,8 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
 
   async function freezeWriters(context?: MethodContext) {
     runs?.beginShutdown();
+    // The sign-in browser closes and the requests for one are answered now: the requests below finish without them.
+    const signInClosed = relogin?.stop();
     const drained = link.registry.quiesce(context);
     clearInterval(librarySweep);
     clearInterval(sweep);
@@ -358,6 +373,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
     await stopStorage?.();
     await cleaning;
     await renewal;
+    await signInClosed;
     await runs?.halt();
     await Promise.all([entry.close(), pairing.close()]);
     if (localWebhook?.listening) await new Promise<void>((resolve, reject) => localWebhook.close(err => err ? reject(err) : resolve()));
@@ -455,10 +471,16 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
         setSetting(store, 'gateEndpointId', gateEndpointId);
         setPrimaryRelay(store, config.relayUrl);
         gate = next;
-        // The endpoint is bound with its relay list, so it is bound again with the new one.
-        await stopStorage?.();
-        await link.stop();
-        link = await startLink();
+        // The endpoint is bound with its relay list, so it is bound again with the new one. No sign-in browser opens
+        // for the connections that are about to be replaced.
+        try {
+          await relogin?.suspend();
+          await stopStorage?.();
+          await link.stop();
+          link = await startLink();
+        } finally {
+          relogin?.resume();
+        }
         updates.register(link.router);
         registerBackups();
         registerStorage();
@@ -488,6 +510,8 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
     services,
     async stop() {
       runs?.beginShutdown();
+      // The sign-in browser closes and the requests for one are answered now: the requests below finish without them.
+      const signInClosed = relogin?.stop();
       const drained = link.registry.quiesce();
       clearInterval(librarySweep);
       clearInterval(sweep);
@@ -504,6 +528,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
       await pairing.close();
       await link.stop();
       uploads?.stop();
+      await signInClosed;
       await runs?.halt();
       if (store.db.isOpen) store.close();
       holdWorkingFolder(startedIn);

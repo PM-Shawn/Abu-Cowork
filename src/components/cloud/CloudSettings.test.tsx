@@ -7,6 +7,7 @@ import { getI18n, setLanguage } from '@/i18n';
 import { CloudConnection, type BrowserLoginItem, type CloudSnapshot, type DeviceItem } from '@/core/cloud/connection';
 import { createBackupKey } from '@/core/cloud/backupKey';
 import { useRemoteControlStore } from '@/core/cloud/remoteControl';
+import { closeCloudTakeover } from '@/core/cloud/takeover';
 import { CloudConnectionContext } from '@/hooks/useCloudConnection';
 import { passSettleInterval } from '@/test/dsWindows';
 import { base64ToUint8Array } from '@/utils/base64';
@@ -229,6 +230,13 @@ function createConnection(initialLogins: BrowserLoginItem[]) {
     deleteBrowserLogin: vi.fn(async (site: string) => {
       logins = logins.filter((item) => item.site !== site);
     }),
+    // 「重新登录」: the server saves the new sign-in to the site's entry when the person presses 「完成了」.
+    openBrowserRelogin: vi.fn(async () => ({ transferId: 'relogin-1', kind: 'screencast' as const, offset: 0 })),
+    sendBrowserReloginInput: vi.fn(async () => {}),
+    completeBrowserRelogin: vi.fn(async () => {
+      logins = logins.map((item) => (item.site === 'bank.example' ? { site: item.site, updatedAt: T } : item));
+    }),
+    cancelBrowserTakeover: vi.fn(async () => {}),
   };
 }
 
@@ -267,8 +275,10 @@ describe('CloudSettings saved browser logins', () => {
     expect(rows[0]).toHaveTextContent(/网站.*保存时间/);
     expect(rows[1]).toHaveTextContent('shop.example');
     expect(rows[1]).toHaveTextContent('5 分钟前');
-    // A sign-in the site no longer accepts shows the same row as any other: site, time, 「清除」.
-    expect(within(rows[2]).getAllByRole('cell').map((cell) => cell.textContent)).toEqual(['bank.example', '30 分钟前', '清除']);
+    expect(within(rows[1]).getAllByRole('cell').map((cell) => cell.textContent)).toEqual(['shop.example', '5 分钟前', '清除']);
+    // A sign-in the site no longer accepts says so, with the time it stopped working, and offers 「重新登录」.
+    expect(within(rows[2]).getAllByRole('cell').map((cell) => cell.textContent))
+      .toEqual(['bank.example已失效，需要重新登录1 分钟前', '30 分钟前', '重新登录清除']);
 
     fireEvent.click(within(rows[1]).getByRole('button', { name: '清除' }));
     const question = await screen.findByRole('alertdialog', { name: '清除云端浏览器保存的登录？' });
@@ -279,6 +289,127 @@ describe('CloudSettings saved browser logins', () => {
     await waitFor(() => expect(connection.deleteBrowserLogin).toHaveBeenCalledWith('shop.example'));
     await waitFor(() => expect(within(table).queryByText('shop.example')).toBeNull());
     expect(within(table).getByText('bank.example')).toBeInTheDocument();
+  });
+
+  describe('「重新登录」', () => {
+    type TakeoverEvent = { type: 'frame'; transferId: string; header: Record<string, unknown>; jpeg: Uint8Array };
+    type ShellGlobal = typeof globalThis & { __ABU_SHELL__?: Record<string, unknown> };
+    let listeners: Set<(event: TakeoverEvent) => void>;
+    let cloud: ReturnType<typeof vi.fn>;
+
+    beforeEach(() => {
+      listeners = new Set();
+      cloud = vi.fn(async (action: string) => (action === 'takeover.open'
+        ? { ok: true, value: { transferId: 'relogin-1' } } : { ok: true, value: null }));
+      (globalThis as ShellGlobal).__ABU_SHELL__ = {
+        cloud,
+        subscribeCloudTakeoverEvents: (listener: (event: TakeoverEvent) => void) => {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+      };
+      vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:relogin-frame');
+      vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    });
+
+    afterEach(() => {
+      act(() => closeCloudTakeover());
+      vi.restoreAllMocks();
+      delete (globalThis as ShellGlobal).__ABU_SHELL__;
+    });
+
+    async function openRelogin(connection: ReturnType<typeof createConnection>) {
+      renderSettings(connection);
+      const table = await screen.findByRole('table', { name: '云端浏览器保存的登录' });
+      const row = within(table).getByText('bank.example').closest('tr')!;
+      const relogin = within(row).getByRole('button', { name: '重新登录' });
+      relogin.focus();
+      fireEvent.click(relogin);
+      const window = await screen.findByRole('dialog', { name: '重新登录' });
+      await waitFor(() => expect(cloud).toHaveBeenCalledWith('takeover.open', {
+        serverId: 'server-1', header: { transferId: 'relogin-1', kind: 'screencast', offset: 0 },
+      }));
+      act(() => {
+        for (const listener of listeners) {
+          listener({ type: 'frame', transferId: 'relogin-1', jpeg: new Uint8Array([0xff, 1]),
+            header: { frameId: 1, size: 2, width: 800, height: 600, url: 'https://www.bank.example/login', focusOrigin: null } });
+        }
+      });
+      fireEvent.load(await within(window).findByRole('img', { name: '云端浏览器画面' }));
+      return { table, window };
+    }
+
+    it('opens the cloud browser on the site, and after 「完成了」 the row is a saved sign-in again', async () => {
+      const connection = createConnection([
+        { site: 'bank.example', updatedAt: T - 1_800_000, invalidAt: T - 60_000 },
+        { site: 'shop.example', updatedAt: T - 300_000 },
+      ]);
+      const { table, window } = await openRelogin(connection);
+      expect(connection.openBrowserRelogin).toHaveBeenCalledTimes(1);
+      expect(connection.openBrowserRelogin).toHaveBeenCalledWith('bank.example');
+      expect(within(window).getByTestId('takeover-origin')).toHaveTextContent(/^https:\/\/www\.bank\.example$/);
+      // The settings page stays under the window.
+      expect(screen.getByTestId('cloud-settings')).toBeInTheDocument();
+      expect(connection.listBrowserLogins).toHaveBeenCalledTimes(1);
+
+      fireEvent.click(within(window).getByRole('button', { name: '完成了' }));
+      await waitFor(() => expect(connection.completeBrowserRelogin).toHaveBeenCalledWith('relogin-1'));
+      await waitFor(() => expect(connection.listBrowserLogins).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(within(table).queryByText('已失效，需要重新登录')).toBeNull());
+      const row = within(table).getByText('bank.example').closest('tr')!;
+      expect(within(row).getAllByRole('cell').map((cell) => cell.textContent)).toEqual(['bank.example', '刚刚', '清除']);
+      expect(within(table).getByText('shop.example')).toBeInTheDocument();
+      expect(connection.cancelBrowserTakeover).not.toHaveBeenCalled();
+      // 「重新登录」 left the row with the focus on it; the focus stays in the row.
+      await waitFor(() => expect(within(row).getByRole('button', { name: '清除' })).toHaveFocus());
+    });
+
+    it('shows what the newest reading of the list said when an older reading is answered after it', async () => {
+      const stale: BrowserLoginItem[] = [{ site: 'bank.example', updatedAt: T - 1_800_000, invalidAt: T - 60_000 }];
+      const connection = createConnection(stale);
+      let answerOlder!: () => void;
+      const older = new Promise<void>((resolve) => { answerOlder = resolve; });
+      connection.listBrowserLogins
+        .mockImplementationOnce(async () => stale)
+        // Asked when the window was closed without 「完成了」, answered last.
+        .mockImplementationOnce(async () => { await older; return stale; });
+      const { table } = await openRelogin(connection);
+      act(() => closeCloudTakeover());
+      await waitFor(() => expect(connection.listBrowserLogins).toHaveBeenCalledTimes(2));
+
+      fireEvent.click(within(table).getByRole('button', { name: '重新登录' }));
+      const window = await screen.findByRole('dialog', { name: '重新登录' });
+      await waitFor(() => expect(connection.openBrowserRelogin).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(listeners.size).toBe(1));
+      act(() => {
+        for (const listener of listeners) {
+          listener({ type: 'frame', transferId: 'relogin-1', jpeg: new Uint8Array([0xff, 1]),
+            header: { frameId: 1, size: 2, width: 800, height: 600, url: 'https://www.bank.example/login', focusOrigin: null } });
+        }
+      });
+      fireEvent.load(await within(window).findByRole('img', { name: '云端浏览器画面' }));
+      fireEvent.click(within(window).getByRole('button', { name: '完成了' }));
+      await waitFor(() => expect(connection.listBrowserLogins).toHaveBeenCalledTimes(3));
+      await waitFor(() => expect(within(table).queryByText('已失效，需要重新登录')).toBeNull());
+
+      await act(async () => { answerOlder(); });
+      await act(async () => { await Promise.resolve(); });
+      expect(within(table).queryByText('已失效，需要重新登录')).toBeNull();
+      expect(within(table).queryByRole('button', { name: '重新登录' })).toBeNull();
+    });
+
+    it('keeps the row as it was when the window is closed without 「完成了」', async () => {
+      const connection = createConnection([{ site: 'bank.example', updatedAt: T - 1_800_000, invalidAt: T - 60_000 }]);
+      const { table } = await openRelogin(connection);
+
+      act(() => closeCloudTakeover());
+      await waitFor(() => expect(connection.cancelBrowserTakeover).toHaveBeenCalledWith('relogin-1'));
+      await waitFor(() => expect(connection.listBrowserLogins).toHaveBeenCalledTimes(2));
+      expect(connection.completeBrowserRelogin).not.toHaveBeenCalled();
+      const row = within(table).getByText('bank.example').closest('tr')!;
+      expect(within(row).getByText('已失效，需要重新登录')).toBeInTheDocument();
+      expect(within(row).getByRole('button', { name: '重新登录' })).toBeInTheDocument();
+    });
   });
 
   it('shows the heading alone when no sign-in is saved, and hands it the focus after the last one is cleared', async () => {

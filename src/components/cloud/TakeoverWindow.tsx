@@ -47,9 +47,12 @@ interface Frame {
   src: string;
 }
 
-/** One opening of the window: the conversation, its screen stream and how far it got. */
+/** What the window shows: the waiting page of a conversation's task, or a 「重新登录」 browser on a saved site. */
+type Target = { conversationId: string } | { site: string };
+
+/** One opening of the window: its page, its screen stream and how far it got. */
 interface Session {
-  conversationId: string;
+  target: Target;
   transferId: string | null;
   stopped: boolean;
   completing: boolean;
@@ -60,12 +63,21 @@ const keyIdentity = (event: { code: string; key: string }) => event.code || even
 /**
  * 「在云端浏览器里接管」 (PRD S19, flow 2.3): the cloud browser's page in a window, its origin
  * and 「完成了」. Mouse, keys, input method text and pasted text go to the page, aimed at the
- * frame on screen; 「完成了」 lets the task go on.
+ * frame on screen; 「完成了」 lets the task go on. With `relogin` it is the window of 「重新登录」, mounted inside the
+ * settings window so that window stays open under it: it shows a browser on a site of the saved logins, and
+ * 「完成了」 saves the sign-in to that site's entry.
  */
-function TakeoverWindow() {
+function TakeoverWindow({ relogin = false, onFocusUnplaced }: {
+  relogin?: boolean;
+  /** Called once the window has gone and the control that opened it is no longer on the page (`Dialog onFocusUnplaced`). */
+  onFocusUnplaced?: () => void;
+}) {
   const { t } = useI18n();
   const connection = useContext(CloudConnectionContext);
-  const { open, conversationId } = useSyncExternalStore(subscribeCloudTakeover, getCloudTakeoverState);
+  const state = useSyncExternalStore(subscribeCloudTakeover, getCloudTakeoverState);
+  const conversationId = relogin ? null : state.conversationId;
+  const site = relogin ? state.site : undefined;
+  const open = state.open && (conversationId !== null || site !== undefined);
 
   // The latest frame is decoded while the one before it stays on screen; input names the one on screen.
   const [received, setReceived] = useState<Frame | null>(null);
@@ -105,7 +117,10 @@ function TakeoverWindow() {
   const send = useCallback((session: Session, input: BrowserTakeoverInput) => {
     const { transferId } = session;
     if (session.stopped || session.completing || transferId === null) return;
-    void connection.sendBrowserTakeoverInput(session.conversationId, transferId, input).catch((error: unknown) => {
+    const sent = 'site' in session.target
+      ? connection.sendBrowserReloginInput(transferId, input)
+      : connection.sendBrowserTakeoverInput(session.target.conversationId, transferId, input);
+    void sent.catch((error: unknown) => {
       // Input aimed at a frame the screen has left never reached the page; the next frame goes on.
       if (error instanceof CloudRpcError && error.code === RpcErrorCode.focusChanged) return;
       if (session.completing) return;
@@ -114,8 +129,9 @@ function TakeoverWindow() {
   }, [connection, fail]);
 
   useEffect(() => {
-    if (!open || conversationId === null) return;
-    const session: Session = { conversationId, transferId: null, stopped: false, completing: false };
+    const target: Target | null = conversationId !== null ? { conversationId } : site !== undefined ? { site } : null;
+    if (!open || target === null) return;
+    const session: Session = { target, transferId: null, stopped: false, completing: false };
     sessionRef.current = session;
     shownRef.current = null;
     composingRef.current = false;
@@ -137,7 +153,9 @@ function TakeoverWindow() {
     const start = async () => {
       const serverId = connection.getSnapshot().server?.serverId;
       if (!serverId) throw new CloudDisconnectedError();
-      const offer = await connection.openBrowserTakeover(conversationId);
+      const offer = 'site' in target
+        ? await connection.openBrowserRelogin(target.site)
+        : await connection.openBrowserTakeover(target.conversationId);
       if (session.stopped) {
         withdraw(offer.transferId);
         return;
@@ -167,7 +185,7 @@ function TakeoverWindow() {
       if (urls.shown !== null && urls.shown !== urls.received) URL.revokeObjectURL(urls.shown);
       urlsRef.current = { received: null, shown: null };
     };
-  }, [open, conversationId, connection, fail, stop, withdraw]);
+  }, [open, conversationId, site, connection, fail, stop, withdraw]);
 
   // A frame is confirmed once it is on screen, and from then on input names it.
   const showFrame = (frame: Frame) => {
@@ -187,7 +205,8 @@ function TakeoverWindow() {
     session.completing = true;
     setCompleting(true);
     try {
-      await connection.completeBrowserTakeover(session.conversationId, session.transferId);
+      if ('site' in session.target) await connection.completeBrowserRelogin(session.transferId);
+      else await connection.completeBrowserTakeover(session.target.conversationId, session.transferId);
     } catch (error: unknown) {
       session.completing = false;
       setCompleting(false);
@@ -305,8 +324,9 @@ function TakeoverWindow() {
     <Dialog
       open={open}
       onOpenChange={(next) => { if (!next) closeCloudTakeover(); }}
+      onFocusUnplaced={onFocusUnplaced}
       size="viewer"
-      title={t.cloud.takeoverAction}
+      title={site !== undefined ? t.cloud.browserLoginRelogin : t.cloud.takeoverAction}
       titleHidden
       closeButton={failure === null}
       busy={completing}

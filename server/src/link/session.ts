@@ -293,6 +293,10 @@ export class Session {
   private requestSequence = 0;
   private readonly requests = new Map<string, { resolve(value: unknown): void; reject(reason: Error): void }>();
   private readonly lateReplies = new Map<string, (value: unknown) => void>();
+  private readonly over = new AbortController();
+
+  /** Aborts when this connection is over: closed by either side, ended, or its device removed. */
+  get ended(): AbortSignal { return this.over.signal; }
 
   acceptsRemoteControl(): boolean {
     return this.hasCurrentPresence() && this.presence.allowRemoteControl;
@@ -334,6 +338,7 @@ export class Session {
 
   beginRemoval(): void {
     this.ending = true;
+    this.over.abort();
     this.unsubscribe?.();
     const deadline = setTimeout(() => this.connection.close(CloseCode.removed, 'device removed'), 900);
     deadline.unref();
@@ -360,6 +365,7 @@ export class Session {
   close(code: number, reason: string): void {
     if (this.closed) return;
     this.closed = true;
+    this.over.abort();
     this.unsubscribe?.();
     this.connection.close(code, reason);
   }
@@ -373,6 +379,7 @@ export class Session {
     if (this.closed) return;
     const writer = this.writer;
     this.closed = true;
+    this.over.abort();
     this.unsubscribe?.();
     const timer = setTimeout(() => this.connection.close(code, reason), ENDING_GRACE_MS);
     timer.unref();
@@ -385,6 +392,7 @@ export class Session {
     if (this.greeted && !this.deps.registry.quiescing && this.deps.store.db.isOpen) touchDevice(this.deps.store, this.device.deviceId, true);
     this.unsubscribe?.();
     this.closed = true;
+    this.over.abort();
   }
 
   /**

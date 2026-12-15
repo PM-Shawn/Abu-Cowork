@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
-  daemonNotifications, parseDaemonNotification, parseWorkerNotification, parseWorkerParams, parseWorkerResult, workerInboundMessage,
+  daemonNotifications, parseDaemonNotification, parseWorkerNotification, parseWorkerParams, parseWorkerResult, SIGN_IN_FAILURES,
+  workerInboundMessage,
 } from './worker.ts';
 import { ProtocolError } from './errors.ts';
 
@@ -44,7 +45,7 @@ describe('worker protocol fixtures', () => {
       ...['worker.start', 'worker.stopAtStepBoundary', 'worker.cancelStopAtStepBoundary', 'worker.abort', 'worker.settings', 'state.load', 'state.save',
         'approvals.lookup', 'questions.lookup', 'env.exec', 'env.file', 'env.cdp', 'env.fetch', 'env.job.start',
         'env.job.read', 'env.job.stop', 'ops.begin', 'ops.complete', 'wait.enter', 'localStep.invoke', 'connector.call', 'run.settled',
-        'worker.browser.open', 'worker.browser.serve', 'worker.browser.input', 'worker.browser.snapshot', 'worker.browser.close',
+        'worker.browser.open', 'worker.browser.serve', 'worker.browser.input', 'worker.browser.snapshot', 'worker.browser.close', 'worker.browser.signIn',
         'browser.login.load', 'browser.login.refresh', 'browser.login.invalidate', 'browser.frame']
         .flatMap(name => [`${name}.request`, `${name}.response`]),
       'run.lines.notification',
@@ -59,6 +60,26 @@ describe('worker protocol rules', () => {
     runId: 'run-1', conversationId: 'conv-1', history: { source: 'ledger', ledgerWatermark: 0 },
     permissionMode: 'standard', model: { providerId: 'p', modelId: 'm' }, envId: 'env-1', deviceTools: [], serverTools: [],
   };
+
+  it('opens a sign-in page at a web address only', () => {
+    const signIn = { sessionId: 'browser-login-1' };
+    for (const url of ['https://www.example.com/', 'http://127.0.0.1:8080/']) {
+      expect(parseWorkerParams('worker.browser.signIn', { ...signIn, url })).toEqual({ ...signIn, url });
+    }
+    for (const url of ['file:///etc/passwd', 'chrome://settings', 'javascript:alert(1)', 'about:blank', 'www.example.com', '']) {
+      expect(() => parseWorkerParams('worker.browser.signIn', { ...signIn, url }), url).toThrow(ProtocolError);
+    }
+    expect(() => parseWorkerParams('worker.browser.signIn', { ...signIn, url: 'https://www.example.com/', runId: 'run-1' })).toThrow(ProtocolError);
+  });
+
+  it('names the kinds of a failed sign-in in words that hold no address', () => {
+    expect(SIGN_IN_FAILURES).toEqual({
+      blocked: 'The website permissions do not allow opening this site',
+      notOpened: 'The sign-in page did not open',
+      stopped: 'The sign-in was stopped before its page opened',
+      unfinished: 'The person did not finish signing in',
+    });
+  });
 
   it('requires the opening message for a new run and not for a resumed one', () => {
     expect(() => parseWorkerParams('worker.start', { ...start, mode: 'new' })).toThrow(ProtocolError);

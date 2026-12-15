@@ -48,7 +48,7 @@ describe('waits', () => {
     const wait = currentWait(db, 'r1');
     const event = events['run.state'].parse({ conversationId: 'c1', state: 'waiting', ...wait });
     const list = methods['conversations.list'].result.parse({
-      items: [{ id: 'c1', title: 'Report', location: 'cloud', locationCurrent: true, status: 'waiting', updatedAt: 1, ...wait }],
+      items: [{ id: 'c1', title: 'Report', location: 'cloud', locationCurrent: true, status: 'waiting', updatedAt: 1, contentRevision: 1, ...wait }],
       deletedIds: [], deletedCursor: 0,
     });
     const expected = { waitingFor: 'localStep', pending: { detail: { reason } } };

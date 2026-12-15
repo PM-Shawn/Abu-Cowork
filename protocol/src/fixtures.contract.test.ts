@@ -159,7 +159,7 @@ describe('RPC validation', () => {
   });
 
   it('lists the failure reason of a failed cloud task only', () => {
-    const item = { id: 'c1', title: 'Report', location: 'cloud', locationCurrent: true, status: 'failed', updatedAt: 1, reason: 'environmentLost' };
+    const item = { id: 'c1', title: 'Report', location: 'cloud', locationCurrent: true, status: 'failed', updatedAt: 1, contentRevision: 1, reason: 'environmentLost' };
     const listed = (entry: Record<string, unknown>) => methods['conversations.list'].result.safeParse({ items: [entry], deletedIds: [], deletedCursor: 0 }).success;
     expect(listed(item)).toBe(true);
     expect(listed({ ...item, status: 'finished' })).toBe(false);

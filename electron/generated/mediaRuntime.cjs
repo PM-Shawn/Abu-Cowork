@@ -52864,7 +52864,9 @@ var zhCN = {
     browserLoginSite: "网站",
     browserLoginSavedAt: "保存时间",
     browserLoginClear: "清除",
-    browserLoginClearConfirmTitle: "清除云端浏览器保存的登录？"
+    browserLoginClearConfirmTitle: "清除云端浏览器保存的登录？",
+    browserLoginInvalid: "已失效，需要重新登录",
+    browserLoginRelogin: "重新登录"
   },
   cloudRun: {
     commandInterrupted: "服务器重启，这条命令被中断。",
@@ -57698,7 +57700,9 @@ The task was blocked by permissions at the "{mode}" tier: {list}. Raise the task
     browserLoginSite: "Website",
     browserLoginSavedAt: "Saved",
     browserLoginClear: "Clear",
-    browserLoginClearConfirmTitle: "Clear the sign-in saved in the cloud browser?"
+    browserLoginClearConfirmTitle: "Clear the sign-in saved in the cloud browser?",
+    browserLoginInvalid: "Expired, sign in again",
+    browserLoginRelogin: "Sign in again"
   },
   cloudRun: {
     commandInterrupted: "The server restarted and this command was interrupted.",

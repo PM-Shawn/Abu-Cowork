@@ -11,7 +11,7 @@ import { logMoveFailure, MoveNoSpaceError, MoveRefusedError, type MoveRefusal } 
 import { cloudConversationOf, conversationPlace, type ConversationPlace } from '@/core/cloud/conversationPlace';
 import { useHandoffStore, type HandoffState } from '@/core/cloud/handoffStore';
 import { useChatStore } from '@/stores/chatStore';
-import { useCloudTaskStore, type CloudConversationState } from '@/stores/cloudTaskStore';
+import { linkedCloudId, useCloudTaskStore, type CloudConversationState } from '@/stores/cloudTaskStore';
 import { useToastStore } from '@/stores/toastStore';
 
 /** Where the conversation `id` runs and the move its menus offer; null for no conversation. */
@@ -51,8 +51,9 @@ export function useCloudConversationId(id: string | null | undefined): string | 
   const writable = useChatStore((s) => !!id && !!s.conversationIndex[id] && !s.conversationIndex[id].readOnly);
   const handoff = useHandoffStore(useShallow((s) => (id ? { phase: s.conversations[id], sent: s.sent[id], named: s.serverConversations[id] } : null)));
   if (!id || !handoff) return undefined;
-  if (!link && !handoff.sent && serverConversation(listed, snapshot, handoff.phase, writable)) return id;
   const only = <T>(value: T | undefined): Record<string, T> => (value === undefined ? {} : { [id]: value });
+  const linked = linkedCloudId(only(link), id, snapshot.server?.serverId);
+  if (!linked && !handoff.sent && serverConversation(listed, snapshot, handoff.phase, writable)) return id;
   return cloudConversationOf(id, {
     snapshot,
     handoff: { conversations: only(handoff.phase), sent: only(handoff.sent), serverConversations: only(handoff.named) },
@@ -86,7 +87,7 @@ export function useCloudWaitingConversations(): string[] {
         const { id, serverId } = item;
         if (item.status !== 'waiting' || item.location !== 'cloud' || (serverId && serverId !== snapshot.server?.serverId)) return false;
         if (localIds.has(id)) return true;
-        return !links[id] && !handoff.sent[id]
+        return !linkedCloudId(links, id, snapshot.server?.serverId) && !handoff.sent[id]
           && serverConversation(item, snapshot, handoff.conversations[id], !!index[id] && !index[id].readOnly);
       })
       .sort((a, b) => b.updatedAt - a.updatedAt)

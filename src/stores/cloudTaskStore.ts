@@ -1,14 +1,14 @@
 /**
  * Cloud tasks on this computer. A cloud task is shown in a conversation of this computer (its
- * local id); the server names the same task by its own conversation id. `links` joins the two
- * and `writeBackTurns` keeps the write-backs shown in each conversation: both are persisted.
- * Everything else is the server's state as last heard (`conversations.list`, `run.state`) and
- * the state of sends in progress, and is held in memory only.
+ * local id); the server names the same task by its own conversation id. `links` joins the two,
+ * with the server that holds the task, and `writeBackTurns` keeps the write-backs shown in each
+ * conversation: both are persisted. Everything else is the server's state as last heard
+ * (`conversations.list`, `run.state`) and the state of sends in progress, and is held in memory only.
  */
 import type { methods } from '@abu/protocol';
 import type { z } from 'zod';
 import { create } from 'zustand';
-import { persist } from 'zustand/middleware';
+import { createJSONStorage, persist, type StateStorage } from 'zustand/middleware';
 import type { FileChange, UploadRecord, CloudTaskRequest } from '@/core/cloud/uploadRecords';
 import type { WriteBackResult } from '@/core/cloud/writeBack';
 import type { CloudSnapshot } from '@/core/cloud/connection';
@@ -134,9 +134,19 @@ export interface CloudFolderSummary {
   createdAt: number;
 }
 
+/**
+ * The cloud task a conversation of this computer shows: the server's conversation id, and the
+ * server that holds it. The conversation shows the task only while this computer is paired with
+ * that server; paired with another server or with none, it is a conversation of this computer.
+ */
+export interface CloudTaskLink {
+  cloudId: string;
+  serverId: string;
+}
+
 interface CloudTaskState {
-  /** Local conversation id → the server's conversation id. Persisted. */
-  links: Record<string, string>;
+  /** Local conversation id → the cloud task it shows. Persisted. */
+  links: Record<string, CloudTaskLink>;
   /** Local conversation id → its write-backs, oldest first. Persisted. */
   writeBackTurns: Record<string, CloudWriteBackTurn[]>;
   /**
@@ -155,6 +165,8 @@ interface CloudTaskState {
   needsFolder: Record<string, true>;
   /** Local conversation id → the result files of a task without a folder. */
   resultFiles: Record<string, FileChange[]>;
+  /** Server conversation ids this computer had the server delete, until the next list is read. */
+  deletedHere: Record<string, true>;
   cloudFolders: CloudFolderSummary[];
 }
 
@@ -192,22 +204,47 @@ function applyEvent(previous: CloudConversationState | undefined, event: CloudRu
 }
 
 interface CloudTaskActions {
-  link: (localId: string, cloudId: string) => void;
+  /** The conversation `localId` shows the cloud task `cloudId` of the server `serverId`. */
+  link: (localId: string, cloudId: string, serverId: string) => void;
   /** The conversation no longer shows a cloud task: it moved back to this computer. */
   unlink: (localId: string) => void;
   setUploadRequest: (localId: string, request: CloudUploadRequest | null) => void;
   setConversations: (items: ListedConversations, snapshot?: CloudSnapshot, events?: CloudListEvent[]) => void;
+  /**
+   * The server deleted its conversation `cloudId`: its state and its goal go. `deletedHere` says
+   * this computer asked for the delete.
+   */
+  forgetConversation: (cloudId: string, options?: { deletedHere?: boolean }) => void;
+  /** The conversation `localId` of this computer was deleted: what it kept of its cloud task goes. */
+  forgetLocal: (localId: string) => void;
   applyRunState: (event: CloudRunEvent, serverId?: string) => void;
   setPendingResponse: (item: CloudConversationState, response: CloudConversationState['pendingResponse']) => boolean;
   applyGoal: (conversationId: string, goal: CloudGoal | null) => void;
   setSend: (localId: string, send: CloudSendState | null) => void;
   addWriteBackTurn: (localId: string, turn: CloudWriteBackTurn) => void;
+  /** The conversation `localId` shows these write-backs: those of the deleted conversation an undo brought back as it. */
+  setWriteBackTurns: (localId: string, turns: CloudWriteBackTurn[]) => void;
   setNeedsFolder: (localId: string, needsFolder: boolean) => void;
   setResultFiles: (localId: string, files: FileChange[]) => void;
   setCloudFolders: (folders: CloudFolderSummary[]) => void;
 }
 
 type CloudTaskStore = CloudTaskState & CloudTaskActions;
+
+/**
+ * True from the moment an older record's links wait for the paired server until they are made.
+ * While it holds, and for good when the paired server could not be read, nothing is written: the
+ * record on disk stays as it was, and the next start reads it again.
+ */
+let recordWritesHeld = false;
+
+const recordStorage: StateStorage = {
+  getItem: (name) => localStorage.getItem(name),
+  setItem: (name, value) => {
+    if (!recordWritesHeld) localStorage.setItem(name, value);
+  },
+  removeItem: (name) => localStorage.removeItem(name),
+};
 
 export const useCloudTaskStore = create<CloudTaskStore>()(
   persist(
@@ -220,9 +257,10 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
       sends: {},
       needsFolder: {},
       resultFiles: {},
+      deletedHere: {},
       cloudFolders: [],
 
-      link: (localId, cloudId) => set((state) => ({ links: { ...state.links, [localId]: cloudId } })),
+      link: (localId, cloudId, serverId) => set((state) => ({ links: { ...state.links, [localId]: { cloudId, serverId } } })),
 
       unlink: (localId) => set((state) => {
         const links = { ...state.links };
@@ -266,7 +304,28 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
             item.pendingResponse = previous.pendingResponse;
           }
         }
-        return { conversations: next, goals };
+        return { conversations: next, goals, deletedHere: {} };
+      }),
+
+      forgetConversation: (cloudId, options) => set((state) => {
+        const conversations = { ...state.conversations };
+        const goals = { ...state.goals };
+        delete conversations[cloudId];
+        delete goals[cloudId];
+        return { conversations, goals, deletedHere: options?.deletedHere ? { ...state.deletedHere, [cloudId]: true } : state.deletedHere };
+      }),
+
+      forgetLocal: (localId) => set((state) => {
+        const without = <T>(record: Record<string, T>) => {
+          if (!(localId in record)) return record;
+          const next = { ...record };
+          delete next[localId];
+          return next;
+        };
+        return {
+          links: without(state.links), writeBackTurns: without(state.writeBackTurns),
+          needsFolder: without(state.needsFolder), resultFiles: without(state.resultFiles),
+        };
       }),
 
       applyGoal: (conversationId, goal) => set((state) => {
@@ -304,6 +363,8 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
         writeBackTurns: { ...state.writeBackTurns, [localId]: [...(state.writeBackTurns[localId] ?? []), turn] },
       })),
 
+      setWriteBackTurns: (localId, turns) => set((state) => ({ writeBackTurns: { ...state.writeBackTurns, [localId]: turns } })),
+
       setNeedsFolder: (localId, needsFolder) => set((state) => {
         const next = { ...state.needsFolder };
         if (needsFolder) next[localId] = true;
@@ -320,16 +381,56 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
     {
       name: 'abu-cloud-tasks',
       // v2: an upload request may carry `goalObjective`; a v1 blob is read as it is.
-      version: 2,
-      migrate: (persisted) => persisted as CloudTaskStore,
+      // v3: a link names the server that holds its cloud task.
+      version: 3,
+      storage: createJSONStorage(() => recordStorage),
+      migrate: async (persisted, version) => {
+        let state = persisted as Pick<CloudTaskState, 'links' | 'writeBackTurns' | 'uploadRequests'>;
+        if (version < 3) {
+          // Before version 3 a link named the cloud task alone: it is a task of the server this
+          // computer is paired with now, and without a paired server it names a task no more. A
+          // link that names its server (an older build wrote a version 3 record back under its
+          // own version) stays as it is. The record on disk is kept until the links are made.
+          const stored = (persisted as { links?: Record<string, string | CloudTaskLink> }).links ?? {};
+          const links: Record<string, CloudTaskLink> = {};
+          const named: Array<[string, string]> = [];
+          for (const [localId, link] of Object.entries(stored)) {
+            if (typeof link === 'string') named.push([localId, link]);
+            else links[localId] = link;
+          }
+          if (named.length > 0) {
+            recordWritesHeld = true;
+            const { loadPairedServer } = await import('@/core/cloud/bridge');
+            const server = await loadPairedServer();
+            if (server) for (const [localId, cloudId] of named) links[localId] = { cloudId, serverId: server.serverId };
+            recordWritesHeld = false;
+          }
+          state = { ...state, links };
+        }
+        return state as CloudTaskStore;
+      },
+      // A record that could not be read (the paired server its links need was not answered) is
+      // reported; `recordWritesHeld` keeps it on disk for the next start.
+      onRehydrateStorage: () => (_state, error) => {
+        if (error) console.error('[cloud] The record abu-cloud-tasks could not be read:', error);
+      },
       partialize: (state) => ({ links: state.links, writeBackTurns: state.writeBackTurns, uploadRequests: state.uploadRequests }),
     },
   ),
 );
 
-/** The local conversation that shows a cloud conversation, if this computer has one. */
-export function localIdForCloud(links: Record<string, string>, cloudId: string): string | undefined {
-  for (const [localId, linked] of Object.entries(links)) if (linked === cloudId) return localId;
+/**
+ * The server's id of the cloud task the conversation `localId` shows on the server `serverId`;
+ * undefined for a conversation that shows none there, and while no server is paired.
+ */
+export function linkedCloudId(links: Record<string, CloudTaskLink>, localId: string, serverId: string | undefined): string | undefined {
+  const link = links[localId];
+  return link !== undefined && link.serverId === serverId ? link.cloudId : undefined;
+}
+
+/** The local conversation that shows the conversation `cloudId` of the server `serverId`, if this computer has one. */
+export function localIdForCloud(links: Record<string, CloudTaskLink>, cloudId: string, serverId: string | undefined): string | undefined {
+  for (const [localId, link] of Object.entries(links)) if (link.cloudId === cloudId && link.serverId === serverId) return localId;
   return undefined;
 }
 

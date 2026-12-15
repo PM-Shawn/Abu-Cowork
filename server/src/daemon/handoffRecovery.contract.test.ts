@@ -12,7 +12,7 @@ import { methods, RpcErrorCode } from '@abu/protocol';
 import toCloud from '../../../protocol/fixtures/v1/handoff.toCloud.request.json';
 import mirrorChunk from '../../../protocol/fixtures/v1/conversations.mirror.chunk.request.json';
 import { createEventLog } from '../link/events';
-import { MethodRouter, oversizedMirrorReply, SessionRegistry } from '../link/session';
+import { CloseCode, MethodRouter, oversizedMirrorReply, SessionRegistry } from '../link/session';
 import { StorageFailure } from '../store/store';
 import { pruneRequestResults } from '../link/idempotency';
 import { registerDevice, removeDevices } from '../store/devices';
@@ -58,7 +58,11 @@ async function open() {
   registerRunMethods(router, () => service);
   registerMirrorMethods(router, store, events);
   registerTaskMethods(router, createTasks(store, () => service));
-  const sweep = registerStorageMethods(router, store, service, driver, localSpaceMeter(dir));
+  // A delete has its conversation cleaned at once, as the daemon's storage monitor does.
+  const sweep: () => Promise<unknown> = registerStorageMethods(router, store, service, driver, localSpaceMeter(dir), () => {
+    void sweep();
+    return true;
+  });
   const registry = new SessionRegistry();
   const desk = await openFileSession(store, { router, events, registry });
   const dispatch = (method: string, params: unknown) => {
@@ -416,6 +420,100 @@ it('lists each deletion once to a computer that sends the cursor of the previous
   await remove('gone-3');
   expect(await list({ deletedSince: third.deletedCursor })).toEqual(expect.objectContaining({ deletedIds: [], deletedCursor: third.deletedCursor }));
   expect((await list({})).deletedIds).toEqual(['gone-1', 'gone-2', 'gone-3']);
+});
+
+const deletedAt = (id: string) => f.db.prepare('SELECT deleted_at FROM conversations WHERE id=?').get(id)?.deleted_at;
+/** A paired device of another kind, or another computer, with its own connection to the server's session. */
+const connected = (name: string, type: 'desktop' | 'mobile' | 'web' = 'desktop') =>
+  openFileSession(f.store, { router: f.router, events: f.events, name, type });
+const deleteFrom = (device: Awaited<ReturnType<typeof connected>>, id: string) =>
+  device.client.call('conversations.delete', { id, clientRequestId: newRequestId() });
+
+it('deletes a conversation that is on a computer only for that computer', async () => {
+  const other = await connected('Other');
+  const phone = await connected('Phone', 'mobile');
+  const web = await connected('Web', 'web');
+  try {
+    f.db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,device_id,status,permission_mode,created_at,updated_at)
+      VALUES('mine','Mine','device',${DATA_EPOCH_SQL},?,'finished','standard',1,2)`).run(f.deviceId);
+    const refusal = { code: RpcErrorCode.invalidParams, message: 'This device cannot delete that conversation' };
+    for (const device of [other, phone, web]) await expect(deleteFrom(device, 'mine')).rejects.toMatchObject(refusal);
+    expect(deletedAt('mine')).toBeNull();
+    expect((await f.desk.client.call('conversations.list', {})).items.map(item => item.id)).toContain('mine');
+    expect(await f.desk.client.call('conversations.delete', { id: 'mine', clientRequestId: newRequestId() })).toEqual({ ok: true });
+    expect(deletedAt('mine')).not.toBeNull();
+    // The record that remains is still that computer's.
+    await expect(other.client.call('conversations.delete', { id: 'mine', clientRequestId: newRequestId() })).rejects.toMatchObject(refusal);
+  } finally { await Promise.all([other.close(), phone.close(), web.close()]); }
+});
+
+it('deletes a cloud conversation for any paired device, once for a request sent twice', async () => {
+  const other = await connected('Other');
+  const phone = await connected('Phone', 'mobile');
+  const web = await connected('Web', 'web');
+  try {
+    const insert = f.db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,origin_device_id,status,permission_mode,created_at,updated_at)
+      VALUES(?,'Cloud','cloud',${DATA_EPOCH_SQL},?,'finished','standard',1,2)`);
+    for (const id of ['by-other', 'by-phone', 'by-web']) insert.run(id, f.deviceId);
+    const request = { id: 'by-other', clientRequestId: newRequestId() };
+    expect(await other.client.call('conversations.delete', request)).toEqual({ ok: true });
+    const first = deletedAt('by-other');
+    expect(first).not.toBeNull();
+    f.clock.advance(1000);
+    expect(await other.client.call('conversations.delete', request)).toEqual({ ok: true });
+    expect(await f.desk.client.call('conversations.delete', { id: 'by-other', clientRequestId: newRequestId() })).toEqual({ ok: true });
+    expect(deletedAt('by-other')).toBe(first);
+    expect(await deleteFrom(phone, 'by-phone')).toEqual({ ok: true });
+    expect(deletedAt('by-phone')).not.toBeNull();
+    expect(await deleteFrom(web, 'by-web')).toEqual({ ok: true });
+    expect(deletedAt('by-web')).not.toBeNull();
+    expect((await f.desk.client.call('conversations.list', {})).items.map(item => item.id)).toEqual(['notes']);
+  } finally { await Promise.all([other.close(), phone.close(), web.close()]); }
+});
+
+it.each(['desktop', 'mobile', 'web'] as const)('refuses the delete of a %s device that was removed, on the connection it still holds', async type => {
+  const removed = await connected('Removed', type);
+  try {
+    removeDevices(f.store, [removed.device.deviceId]);
+    // The server closes the connection of a removed device under its request, which gets no answer.
+    await expect(deleteFrom(removed, 'notes')).rejects.toThrow('The cloud server connection closed');
+    expect(removed.client.closeCode).toBe(CloseCode.removed);
+    expect(deletedAt('notes')).toBeNull();
+    expect(existsSync(f.folder)).toBe(true);
+    expect((await f.desk.client.call('conversations.list', {})).items.map(item => item.id)).toEqual(['notes']);
+  } finally { await removed.close(); }
+});
+
+it.each([
+  ['a conversation the server does not hold', 'absent', RpcErrorCode.notFound],
+  ['an id that is a path', '../notes', RpcErrorCode.notFound],
+  ['an id that differs in case from a conversation', 'NOTES', RpcErrorCode.notFound],
+  ['the id of a connector environment', 'connector-notes', RpcErrorCode.invalidParams],
+  ['the id of the environment of a sign-in browser', 'browser-login-notes', RpcErrorCode.invalidParams],
+  ['such an id in another case', 'Browser-Login-notes', RpcErrorCode.invalidParams],
+])('refuses to delete %s and deletes nothing', async (_name, id, code) => {
+  const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    await expect(f.desk.client.call('conversations.delete', { id, clientRequestId: newRequestId() })).rejects.toMatchObject({ code });
+    expect(logged).not.toHaveBeenCalled();
+  } finally { logged.mockRestore(); }
+  expect(deletedAt('notes')).toBeNull();
+  expect(existsSync(f.folder)).toBe(true);
+});
+
+it('stops the run of a conversation it deletes, then removes its results and its folder copy', async () => {
+  f.queueQuestion();
+  const workspace = join(f.store.dataDir, 'workspaces', 'notes');
+  mkdirSync(workspace, { recursive: true });
+  writeFileSync(join(workspace, 'result.md'), 'result');
+  writeFileSync(join(f.folder, 'ledger.jsonl'), '');
+  expect(await f.desk.client.call('conversations.delete', { id: 'notes', clientRequestId: newRequestId() })).toEqual({ ok: true });
+  expect(f.db.prepare("SELECT state FROM runs WHERE id='run'").get()).toEqual({ state: 'stopped' });
+  // The measurement answers once the server has removed the files, with no check of the monitor in between.
+  expect((await f.desk.client.call('storage.usage', {})).conversations).toEqual([]);
+  expect(existsSync(workspace)).toBe(false);
+  expect(existsSync(f.folder)).toBe(false);
+  expect(f.db.prepare("SELECT files_deleted_at IS NOT NULL AS cleaned FROM conversations WHERE id='notes'").get()).toEqual({ cleaned: 1 });
 });
 
 it('answers a computer that sends its cursor with a list whose size does not grow with the deletions it already read', async () => {

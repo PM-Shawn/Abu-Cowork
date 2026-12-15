@@ -55,7 +55,7 @@ it('leaves cloud tasks out and syncs a task moved back under the id the server g
     task: meta('task'), sending: meta('sending'), resuming: meta('resuming'), back: meta('back'), fresh: meta('fresh'),
   } });
   useCloudTaskStore.setState({
-    links: { task: 'cloud-task' },
+    links: { task: { cloudId: 'cloud-task', serverId: 'server' } },
     sends: { sending: { phase: 'preparing', sentBytes: 0, totalBytes: 0,
       request: { task: { message: 'm', permissionMode: 'smart', model: { providerId: 'p', modelId: 'm' } }, localFolderPath: null, attachments: [], messageId: 'm' } } },
     uploadRequests: { resuming: { clientRequestId: 'upload', messageId: 'm' } },

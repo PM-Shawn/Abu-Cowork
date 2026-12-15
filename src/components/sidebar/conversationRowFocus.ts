@@ -66,6 +66,16 @@ export interface ConversationRowFocus {
 }
 
 /**
+ * For a delete started outside the sidebar (占用空间 in 设置 → 云端): the focus is in a window
+ * over the page and its owner places it, so the sidebar's rows move none.
+ */
+export const NO_CONVERSATION_ROW_FOCUS: ConversationRowFocus = {
+  note: () => undefined,
+  forget: () => undefined,
+  afterMenuClose: () => undefined,
+};
+
+/**
  * For the owner of one list of rows. The focus moves only when it would otherwise be on the
  * window. `home` gives the control the focus goes to once the list is empty (a project's own
  * row); without it, or once that control has left the page, the entry that starts a conversation.

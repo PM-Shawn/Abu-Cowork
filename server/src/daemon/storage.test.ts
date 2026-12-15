@@ -19,8 +19,8 @@ import { waitForEnvironmentCleanup } from './testing/runFixture';
 import { RunService } from './runs';
 import { testStore } from '../testing/fixtures';
 import {
-  checkDiskSpace, cleanupWithRetry, deleteConversationFiles, diskPressureFailures, fileBytes, localSpaceMeter, lowSpaceWatch, notifyLowSpace, recordStorageChange,
-  registerManagementSettings, registerStorageMethods, reserveSpace, startStorageMonitor, storageUsage, type EnvironmentUsage,
+  checkDiskSpace, CLEANUP_WAIT_MS, cleanupWithRetry, deleteConversationFiles, diskPressureFailures, fileBytes, localSpaceMeter, lowSpaceWatch, notifyLowSpace, recordStorageChange,
+  registerManagementSettings, registerStorageMethods, reserveSpace, startStorageMonitor, storageUsage, type EnvironmentUsage, type SpaceMeter,
 } from './storage';
 import { registerDevice } from '../store/devices';
 
@@ -613,6 +613,205 @@ it.each(['paused', 'reclaimed'] as const)('releases a %s environment before remo
   } finally { await runs.halt(); }
 });
 
+/**
+ * The storage methods and the storage monitor joined as the daemon joins them (`main.ts`), with
+ * two finished cloud conversations, `one` and `kept`. `removed` lists the conversations whose
+ * `envs/<id>` folder the driver was asked to remove: the driver keeps that folder between runs,
+ * as the Docker driver does.
+ */
+async function monitoredStorage(measuredBy: (meter: SpaceMeter) => SpaceMeter = meter => meter) {
+  const { store, clock } = setup();
+  const removed: string[] = [];
+  const driver = Object.assign(new LocalEnvDriver(join(store.dataDir, 'testing-environments')), {
+    removeConversationDirectory(id: string) {
+      removed.push(id);
+      rmSync(join(store.dataDir, 'envs', id), { recursive: true, force: true });
+    },
+  });
+  const events = createEventLog(store);
+  const runs = await RunService.start({
+    store, events: () => createEventLog(store), envDriver: driver, imageVersion: 'test', workerPath: '', resourceDir: store.dataDir,
+    settings: () => ({ revision: 1, settings: {} }), cpus: 2, totalMemoryBytes: 4 * gib, deviceTools: () => [],
+    connectors: () => [], connectorDriver: async () => new LocalConnectorDriver(join(store.dataDir, 'connector-environments')),
+    egress: () => { throw new Error('Unexpected task execution'); },
+  });
+  const router = new MethodRouter();
+  const meter = measuredBy(localSpaceMeter(store.dataDir));
+  let startCleanup = () => false;
+  const cleanDeleted = vi.fn(registerStorageMethods(router, store, runs, driver, meter, () => startCleanup()));
+  const stop = startStorageMonitor(store, events, { cleanDeleted, failRun: async () => {}, meter });
+  startCleanup = stop.cleanDeletedNow;
+  const context = { device: { deviceId: 'desk-1', type: 'desktop' } } as Parameters<NonNullable<ReturnType<MethodRouter['get']>>>[1];
+  for (const id of ['one', 'kept']) {
+    store.db.prepare("INSERT INTO conversations(id,title,location,status,workspace_kind,workspace_id,created_at,updated_at) VALUES(?,?,'cloud','finished','empty',?,0,0)").run(id, id, id);
+    mkdirSync(join(store.dataDir, 'workspaces', id), { recursive: true });
+    writeFileSync(join(store.dataDir, 'workspaces', id, 'result.md'), 'result');
+    mkdirSync(join(store.dataDir, 'conversations', id), { recursive: true });
+    mkdirSync(join(store.dataDir, 'envs', id), { recursive: true });
+  }
+  return {
+    store, clock, runs, stop, cleanDeleted, removed,
+    /** The `storage.changed` events published so far. */
+    changes: () => events.since(0).filter(event => event.type === 'storage.changed').length,
+    remove: (id: string) => router.get('conversations.delete')!({ id, clientRequestId: 'ee76320d-5171-4820-9ca5-8943cc048349' } as never, context),
+    usage: () => router.get('storage.usage')!({} as never, context) as Promise<{ conversations: { conversationId: string; bytes: number }[] }>,
+  };
+}
+
+it('has the driver remove the environment folder of a conversation as soon as its delete commits', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  const { store, runs, stop, removed, remove, usage } = await monitoredStorage();
+  try {
+    expect(await remove('one')).toEqual({ ok: true });
+    await usage();
+    expect(removed).toEqual(['one']);
+    expect(existsSync(join(store.dataDir, 'envs', 'one'))).toBe(false);
+    expect(existsSync(join(store.dataDir, 'envs', 'kept'))).toBe(true);
+    expect(store.db.prepare("SELECT files_deleted_at IS NOT NULL AS cleaned FROM conversations WHERE id='one'").get()).toEqual({ cleaned: 1 });
+  } finally {
+    vi.useRealTimers();
+    await stop();
+    await runs.halt();
+  }
+});
+
+it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('measures the files of a deleted conversation it could not remove, and tells the computers once a later try removed them', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  const { store, clock, runs, stop, changes, remove, usage } = await monitoredStorage();
+  const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+  // An entry the server account cannot remove.
+  const locked = join(store.dataDir, 'workspaces/one/locked');
+  mkdirSync(locked);
+  writeFileSync(join(locked, 'file'), 'kept'.repeat(4096));
+  chmodSync(locked, 0o500);
+  try {
+    expect(await remove('one')).toEqual({ ok: true });
+    // The measurement does not wait for a cleanup that failed: it counts the files still there.
+    const measured = await usage();
+    expect(existsSync(join(locked, 'file'))).toBe(true);
+    expect(measured.conversations.map(item => item.conversationId)).toEqual(['kept', 'one']);
+    expect(measured.conversations[1].bytes).toBeGreaterThanOrEqual(4 * 4096);
+    expect(changes()).toBe(0);
+    // The next check tries again once the wait is over.
+    chmodSync(locked, 0o700);
+    clock.advance(30_000);
+    await vi.advanceTimersByTimeAsync(30_000);
+    await vi.waitFor(() => expect(changes()).toBe(1));
+    expect(existsSync(join(store.dataDir, 'workspaces/one'))).toBe(false);
+    expect((await usage()).conversations.map(item => item.conversationId)).toEqual(['kept']);
+  } finally {
+    if (existsSync(locked)) chmodSync(locked, 0o700);
+    logged.mockRestore();
+    vi.useRealTimers();
+    await stop();
+    await runs.halt();
+  }
+});
+
+it('starts the cleanup of a conversation when its delete commits, and measures the space once its files are gone', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  const { store, runs, stop, cleanDeleted, changes, remove, usage } = await monitoredStorage();
+  try {
+    // The first check of the monitor has run; the next one is 30 seconds away and never comes here.
+    await vi.waitFor(() => expect(cleanDeleted).toHaveBeenCalledTimes(1));
+    expect(await remove('one')).toEqual({ ok: true });
+    expect(cleanDeleted).toHaveBeenCalledTimes(2);
+    const measured = await usage();
+    // Every paired computer hears that the space changed.
+    await vi.waitFor(() => expect(changes()).toBe(1));
+    expect(existsSync(join(store.dataDir, 'workspaces/one'))).toBe(false);
+    expect(existsSync(join(store.dataDir, 'conversations/one'))).toBe(false);
+    expect(store.db.prepare("SELECT files_deleted_at IS NOT NULL AS cleaned FROM conversations WHERE id='one'").get()).toEqual({ cleaned: 1 });
+    expect(measured.conversations.map(item => item.conversationId)).toEqual(['kept']);
+    expect(existsSync(join(store.dataDir, 'workspaces/kept/result.md'))).toBe(true);
+    // A delete of the same conversation again leaves nothing for a measurement to wait for.
+    expect(await remove('one')).toEqual({ ok: true });
+    expect((await usage()).conversations.map(item => item.conversationId)).toEqual(['kept']);
+  } finally {
+    vi.useRealTimers();
+    await stop();
+    await runs.halt();
+  }
+});
+
+it('measures once its wait for a cleanup is over, and counts the files still there', async () => {
+  vi.useFakeTimers();
+  const { runs, stop, remove, usage } = await monitoredStorage();
+  // envctl, which opens a task folder to the server account before the folder is deleted, does not answer.
+  const access = Promise.withResolvers<void>();
+  setTaskFolderGrant(() => access.promise);
+  let answered = false;
+  try {
+    expect(await remove('one')).toEqual({ ok: true });
+    const measured = usage();
+    void measured.then(() => { answered = true; });
+    await vi.advanceTimersByTimeAsync(CLEANUP_WAIT_MS - 1);
+    expect(answered).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect((await measured).conversations.map(item => item.conversationId)).toEqual(['kept', 'one']);
+  } finally {
+    access.resolve();
+    setTaskFolderGrant(undefined);
+    vi.useRealTimers();
+    await stop();
+    await runs.halt();
+  }
+});
+
+it('leaves a conversation out of a measurement when its files were removed while the measurement read another conversation', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  // The conversations are measured in the order of their ids: `kept`, then `one`, whose measurement waits.
+  const reading = { held: false, entered: Promise.withResolvers<void>(), released: Promise.withResolvers<void>() };
+  const { store, runs, stop, changes, remove, usage } = await monitoredStorage(meter => ({
+    ...meter,
+    workspaceBytes: async (root, id) => {
+      if (reading.held && id === 'one') {
+        reading.entered.resolve();
+        await reading.released.promise;
+      }
+      return meter.workspaceBytes(root, id);
+    },
+  }));
+  const recorded = () => store.db.prepare("SELECT scope_id FROM storage_usage WHERE scope='conversation' ORDER BY scope_id").all().map(row => row.scope_id);
+  try {
+    // A first measurement records both conversations.
+    expect((await usage()).conversations.map(item => item.conversationId)).toEqual(['kept', 'one']);
+    expect(recorded()).toEqual(['kept', 'one']);
+    reading.held = true;
+    const measured = usage();
+    await reading.entered.promise;
+    // `kept` has been measured again. Its delete commits and the cleanup removes its files and its record.
+    expect(await remove('kept')).toEqual({ ok: true });
+    await vi.waitFor(() => expect(changes()).toBe(1));
+    expect(recorded()).toEqual(['one']);
+    reading.released.resolve();
+    expect((await measured).conversations.map(item => item.conversationId)).toEqual(['one']);
+    expect(recorded()).toEqual(['one']);
+  } finally {
+    reading.released.resolve();
+    vi.useRealTimers();
+    await stop();
+    await runs.halt();
+  }
+});
+
+it('answers a measurement after a delete that a stopped monitor no longer cleans', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  const { store, runs, stop, cleanDeleted, remove, usage } = await monitoredStorage();
+  try {
+    await stop();
+    const sweeps = cleanDeleted.mock.calls.length;
+    expect(await remove('one')).toEqual({ ok: true });
+    expect(cleanDeleted).toHaveBeenCalledTimes(sweeps);
+    // Its files are still there, and the measurement counts them.
+    expect((await usage()).conversations.map(item => item.conversationId)).toEqual(['kept', 'one']);
+    expect(existsSync(join(store.dataDir, 'workspaces/one'))).toBe(true);
+  } finally {
+    vi.useRealTimers();
+    await runs.halt();
+  }
+});
+
 it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('gets access to a task folder from envctl before it deletes the folder', async () => {
   const { store } = setup();
   const driver = new LocalEnvDriver(join(store.dataDir, 'testing-environments'));
@@ -924,9 +1123,19 @@ it.each(['worker.settings', 'worker.start', 'running', 'waiting', 'waiting with 
     egress: () => { throw new Error('Unexpected task execution'); },
   });
 
+  let stopMonitor: ReturnType<typeof startStorageMonitor> | undefined;
   try {
     const router = new MethodRouter();
-    const cleanDeleted = registerStorageMethods(router, store, runs, driver, localSpaceMeter(store.dataDir));
+    // The storage methods and the monitor, joined as the daemon joins them (`main.ts`): the cleanup
+    // a delete asks for is a sweep of the monitor, started only once the worker has gone.
+    const meter = localSpaceMeter(store.dataDir);
+    let startCleanup = () => false;
+    const cleanDeleted = vi.fn(registerStorageMethods(router, store, runs, driver, meter, () => startCleanup()));
+    stopMonitor = startStorageMonitor(store, events, { cleanDeleted, failRun: async () => {}, meter });
+    startCleanup = stopMonitor.cleanDeletedNow;
+    // The monitor's first check has swept; its next one is 30 seconds away and never comes here.
+    await vi.advanceTimersByTimeAsync(0);
+    expect(cleanDeleted).toHaveBeenCalledTimes(1);
 
     const conversationId = 'conv-delete-wait';
     const workspaceDir = join(store.dataDir, 'workspaces', conversationId);
@@ -967,7 +1176,7 @@ it.each(['worker.settings', 'worker.start', 'running', 'waiting', 'waiting with 
     await vi.advanceTimersByTimeAsync(9999);
     expect(killed).toHaveBeenCalledTimes(unstarted ? 1 : 0);
     if (!unstarted) {
-      await cleanDeleted();
+      expect(cleanDeleted).toHaveBeenCalledTimes(1);
       expect(destroySpy).not.toHaveBeenCalled();
       expect(existsSync(join(workspaceDir, 'keep.txt'))).toBe(true);
     }
@@ -986,12 +1195,14 @@ it.each(['worker.settings', 'worker.start', 'running', 'waiting', 'waiting with 
     await Promise.all([stopped.promise, settled.promise]);
     expect(runs.run(runId).state).toBe('stopped');
     expect(runs.hasLiveAttempt(conversationId)).toBe(false);
-
-    await cleanDeleted();
+    // The worker's exit started the sweep that removes the environment and the files; nothing else did.
+    expect(cleanDeleted).toHaveBeenCalledTimes(2);
+    await vi.waitFor(() => expect(existsSync(workspaceDir)).toBe(false));
     expect(destroySpy).toHaveBeenCalledWith(conversationId, { imageKind: 'task', imageVersion: 'test', workspace: { kind: 'empty', id: conversationId } });
-    expect(existsSync(workspaceDir)).toBe(false);
+    expect(events.since(0).filter(event => event.type === 'storage.changed')).toHaveLength(1);
   } finally {
     vi.useRealTimers();
+    await stopMonitor?.();
     await runs.halt();
   }
 });

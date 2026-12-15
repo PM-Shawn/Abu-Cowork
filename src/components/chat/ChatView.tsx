@@ -49,6 +49,7 @@ import { useBackgroundCommandStore } from '@/stores/backgroundCommandStore';
 import { isTauriEnv } from '@/utils/tauriEnv';
 import { ensureConversationModelUsable } from './sendModelGuard';
 import ChatInput, { type CloudSendOptions } from './ChatInput';
+import { deletedByThisComputer } from '@/core/cloud/conversationDeletion';
 import { useHandoffStore } from '@/core/cloud/handoffStore';
 import { focusComposer, focusComposerAfterPageChange, focusComposerFromWindow } from './composerFocus';
 import { ConversationBranchOrigin } from './ConversationBranchOrigin';
@@ -277,12 +278,13 @@ function cloudTaskRequest(message: string, conversation: Conversation | undefine
   };
 }
 
-function leaveDeletedConversation(id: string) {
+/** `deletedHere`: this computer had the server delete it (`deletedByThisComputer`), so nobody needs telling. */
+function leaveDeletedConversation(id: string, deletedHere: boolean) {
   const chat = useChatStore.getState();
   if (chat.activeConversationId !== id || chat.conversationIndex[id] || chat.conversations[id]) return;
   chat.startNewConversation();
   focusComposerAfterPageChange();
-  useToastStore.getState().addToast({ type: 'info', title: getI18n().cloud.conversationDeletedElsewhere });
+  if (!deletedHere) useToastStore.getState().addToast({ type: 'info', title: getI18n().cloud.conversationDeletedElsewhere });
 }
 
 function mirrorInputReason(mirror: CloudConversationState | undefined, snapshot: CloudSnapshot, t: TranslationDict) {
@@ -310,7 +312,7 @@ function useServerConversation(item: CloudConversationState | undefined, snapsho
     return useCloudTaskStore.subscribe((state, previous) => {
       const now = cloudConnection.getSnapshot();
       if (now.status === 'connected' && now.server?.serverId === serverId
-        && previous.conversations[id] && !state.conversations[id]) leaveDeletedConversation(id);
+        && previous.conversations[id] && !state.conversations[id]) leaveDeletedConversation(id, deletedByThisComputer(id));
     });
   }, [id, serverId]);
   useEffect(() => {
@@ -327,7 +329,7 @@ function useServerConversation(item: CloudConversationState | undefined, snapsho
         const page = await cloudConnection.call('conversations.read', { id, fromLine, limit: 1000 }).catch((error: unknown) => {
           if (!current()) return;
           if (error instanceof CloudRpcError && error.code === RpcErrorCode.notFound) {
-            leaveDeletedConversation(id);
+            leaveDeletedConversation(id, deletedByThisComputer(id));
           } else {
             setFailure({ id, revision: snapshot.revision });
           }

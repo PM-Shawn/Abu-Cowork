@@ -246,7 +246,7 @@ function errorReply(id: string | number | null, code: number, message: string): 
 }
 
 // Server management events, like settings.changed, reach paired desktops only.
-const desktopEvents = new Set(['update.status', 'storage.low', 'backup.autoFailed']);
+const desktopEvents = new Set(['update.status', 'storage.low', 'storage.changed', 'backup.autoFailed']);
 
 /** LineReader consumes the newline. Inspect only routing fields before decoding a large request. */
 export function oversizedMirrorReply(line: string): string | undefined {

@@ -46,6 +46,16 @@ const PORT = 27888;
 const TASK_TIMEOUT = 90_000;
 const GIB = 2 ** 30;
 const WEBHOOK_ORIGIN = 'https://e2e.abu.local';
+// What another device adds to the cloud folder while 占用空间 is open in the delete case.
+const ADDED_FOLDER_BYTES = 3 * 2 ** 20;
+
+/** The bytes of an amount as 占用空间 shows it (`displayBytes` in `CloudManagement.tsx`), e.g. 「云端文件夹 8.2 kB」. */
+function shownBytes(text: string): number {
+  const amount = /([\d.,]+)\s*(B|kB|MB|GB|TB)(?![A-Za-z])/.exec(text);
+  if (!amount) throw new Error(`No amount of space in: ${text}`);
+  const steps = ['B', 'kB', 'MB', 'GB', 'TB'].indexOf(amount[2]);
+  return Number(amount[1].replaceAll(',', '')) * 1000 ** steps;
+}
 
 const SCRIPTS: Record<string, CloudStep[]> = {
   生成报告并留中间文件: [
@@ -212,7 +222,53 @@ test.describe('S13 云端的占用空间和同时运行的任务', () => {
     await saveEvidence(page, 's13-storage-usage');
 
     // PRD S13: 「占用空间」 lets the user delete unneeded conversations to free space.
-    await expect(convRow.getByRole('button', { name: /删除/ })).toBeVisible({ timeout: 10_000 });
+    const remove = convRow.getByRole('button', { name: /删除/ });
+    await expect(remove).toBeVisible({ timeout: 10_000 });
+
+    const [conv] = server!.query<{ id: string; workspace_id: string | null }>(
+      "SELECT id, workspace_id FROM conversations WHERE title LIKE '整理空间测试%'",
+    );
+    const workspace = path.join(server!.dataDir, 'workspaces', conv.workspace_id ?? conv.id);
+    expect(fs.existsSync(workspace)).toBe(true);
+    // The rows of 云端文件夹 and 剩余空间: the name and, beside it, the amount.
+    const foldersRow = storage.locator('div').filter({ hasText: /^云端文件夹/ }).first();
+    const freeRow = storage.locator('div').filter({ hasText: /^剩余空间/ }).first();
+    const foldersBefore = shownBytes(await foldersRow.innerText());
+    // Another device adds a file to the cloud folder: the amounts on this page are as they were
+    // read when it opened, and only a measurement read after this shows the folder larger.
+    const [cloudFolder] = fs.readdirSync(path.join(server!.dataDir, 'cloud-folders'));
+    fs.writeFileSync(path.join(server!.dataDir, 'cloud-folders', cloudFolder, '另一台设备的素材.bin'), Buffer.alloc(ADDED_FOLDER_BYTES, 1));
+    expect(shownBytes(await foldersRow.innerText())).toBe(foldersBefore);
+
+    // Deleting from 占用空间 asks first, by name; nothing is deleted before the answer.
+    await remove.click();
+    const question = page.getByRole('alertdialog', { name: '删除这个对话？' });
+    await expect(question.getByText(/整理空间测试.*的结果和文件夹副本一起删除。$/)).toBeVisible({ timeout: 10_000 });
+    expect(server!.query<{ deleted_at: number | null }>('SELECT deleted_at FROM conversations WHERE id = ?', conv.id)[0]?.deleted_at).toBeNull();
+    await question.getByRole('button', { name: '删除', exact: true }).click();
+
+    // The conversation leaves the list and the other rows stay; the server removes its files at
+    // once, with no wait for its next storage check, and the free space is shown again.
+    await expect(storage.getByText('整理空间测试')).toHaveCount(0, { timeout: 45_000 });
+    await eventually(
+      () => !fs.existsSync(workspace) && !fs.existsSync(path.join(server!.dataDir, 'conversations', conv.id))
+        && !fs.existsSync(path.join(server!.dataDir, 'envs', conv.id)),
+      'deleting from 占用空间 removes the results, the folder copy and the environment folder on the server',
+      15_000,
+    );
+    await expect(storage.getByText('云端文件夹', { exact: true })).toBeVisible();
+    await expect(storage.getByText('剩余空间', { exact: true })).toBeVisible();
+    // The amounts are those of a measurement the server made after the delete: the cloud folder
+    // is shown with what was added to it meanwhile, and the free space is shown beside it.
+    await expect.poll(async () => shownBytes(await foldersRow.innerText()) - foldersBefore, {
+      message: 'the amounts shown after the delete come from a measurement read after it', timeout: 15_000,
+    }).toBeGreaterThanOrEqual(ADDED_FOLDER_BYTES / 2);
+    expect(shownBytes(await freeRow.innerText())).toBeGreaterThan(0);
+    await expect(storage.getByText('整理空间测试')).toHaveCount(0);
+    // The sidebar no longer shows the conversation either.
+    await closeSettings(page);
+    await expect(page.locator('[data-conversation-row]').filter({ hasText: '整理空间测试' })).toHaveCount(0);
+    await saveEvidence(page, 's13-storage-delete');
   });
 
   test('S13 Given a cloud conversation is deleted, Then its results and folder copy are removed together on the server', async () => {
@@ -238,6 +294,11 @@ test.describe('S13 云端的占用空间和同时运行的任务', () => {
     await row.hover();
     await row.getByRole('button', { name: '更多操作' }).click();
     await page.getByRole('menuitem', { name: '删除会话' }).click();
+    // A cloud conversation cannot be brought back: the delete asks first, by name.
+    const question = page.getByRole('alertdialog', { name: '删除这个对话？' });
+    await expect(question.getByText(/的结果和文件夹副本一起删除。$/)).toBeVisible({ timeout: 10_000 });
+    expect(server!.query<{ deleted_at: number | null }>('SELECT deleted_at FROM conversations WHERE id = ?', conv.id)[0]?.deleted_at).toBeNull();
+    await question.getByRole('button', { name: '删除', exact: true }).click();
 
     await eventually(
       () => server!.query<{ deleted_at: number | null }>('SELECT deleted_at FROM conversations WHERE id = ?', conv.id)[0]?.deleted_at !== null,
@@ -250,6 +311,8 @@ test.describe('S13 云端的占用空间和同时运行的任务', () => {
       'deleting the cloud conversation removes its results and folder copy on the server',
       45_000,
     );
+    // The Docker driver keeps the empty `envs/<id>` folder between runs; deleting the conversation removes it.
+    expect(fs.existsSync(path.join(server!.dataDir, 'envs', conv.id))).toBe(false);
   });
 
   test('S13 Given a cloud task finishes, Then intermediate files outside the task folder are cleaned up automatically', async () => {

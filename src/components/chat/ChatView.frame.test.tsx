@@ -6,6 +6,7 @@ import type { ComponentProps, ReactElement } from 'react';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import ChatView from './ChatView';
+import { cloudConnection } from '@/core/cloud/connection';
 import { useHandoffStore } from '@/core/cloud/handoffStore';
 import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
@@ -200,11 +201,21 @@ describe('ChatView frame', () => {
       state.conversations[id].readOnly = true;
       state.conversationIndex[id].readOnly = true;
     });
-    useCloudTaskStore.getState().link(id, 'cloud-9');
-    render(<ChatView />);
-    expect(await screen.findByTestId('chat-composer')).toBeInTheDocument();
-    expect(screen.getByTestId('cloud-task-status')).toBeInTheDocument();
-    expect(screen.queryByText(getI18n().cloudRun.localDispatchUnavailable)).toBeNull();
+    // The task is on the server this computer is paired with.
+    const paired = vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue({
+      status: 'connected', revision: 1, server: { serverId: 'server', deviceId: 'office', serverName: 'Server', serverEndpointId: 'e1' },
+    });
+    const calls = vi.spyOn(cloudConnection, 'call').mockImplementation(() => new Promise(() => {}));
+    try {
+      useCloudTaskStore.getState().link(id, 'cloud-9', 'server');
+      render(<ChatView />);
+      expect(await screen.findByTestId('chat-composer')).toBeInTheDocument();
+      expect(screen.getByTestId('cloud-task-status')).toBeInTheDocument();
+      expect(screen.queryByText(getI18n().cloudRun.localDispatchUnavailable)).toBeNull();
+    } finally {
+      calls.mockRestore();
+      paired.mockRestore();
+    }
   });
 
   it('asks where to put the files of a conversation moving back whose folder is gone', async () => {

@@ -1,11 +1,14 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { getI18n } from '@/i18n';
 import { RpcErrorCode } from '@abu/protocol';
 import { createUploadRecords } from '../../../electron/cloud/uploadRecords.cjs';
 import { testDir } from '../../../server/src/testing/fixtures';
 import type { CloudConnection, CloudSnapshot } from './connection';
 import { CloudDisconnectedError, CloudRpcError, type CloudEvent } from './client';
+import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { useToastStore } from '@/stores/toastStore';
 import type { UploadRecord } from './uploadRecords';
@@ -126,7 +129,7 @@ describe('cloud task runtime', () => {
       gate.resolve();
       await Promise.all([first, second]);
       expect(connection.call).toHaveBeenCalledTimes(1);
-      expect(useCloudTaskStore.getState().links.local).toBe('cloud-1');
+      expect(useCloudTaskStore.getState().links.local).toEqual({ cloudId: 'cloud-1', serverId: 's1' });
     });
 
     it('uploads the folder, then joins the local conversation to the task the server created', async () => {
@@ -148,7 +151,7 @@ describe('cloud task runtime', () => {
       await sendCloudTaskFromConversation(connection, 'local-1', { task: TASK, localFolderPath: '/Users/demo/reports', attachments: [], messageId: 'm1' });
 
       const state = useCloudTaskStore.getState();
-      expect(state.links).toEqual({ 'local-1': 'cloud-1' });
+      expect(state.links).toEqual({ 'local-1': { cloudId: 'cloud-1', serverId: 's1' } });
       expect(state.conversations['cloud-1']).toMatchObject({ status: 'queued', queuePosition: 2 });
       expect(state.sends['local-1']).toBeUndefined();
       expect(state.uploadRequests['local-1']).toBeUndefined();
@@ -195,7 +198,7 @@ describe('cloud task runtime', () => {
       online = true;
       await sendCloudTaskFromConversation(connection, 'local-1', failed!.request);
       expect(host.mock.calls.filter(([action]) => action === 'upload.prepare')).toHaveLength(1);
-      expect(useCloudTaskStore.getState().links['local-1']).toBe('cloud-1');
+      expect(useCloudTaskStore.getState().links['local-1']).toEqual({ cloudId: 'cloud-1', serverId: 's1' });
       expect(useCloudTaskStore.getState().conversations['cloud-1']).toMatchObject({ status: 'running' });
     });
 
@@ -269,7 +272,7 @@ describe('cloud task runtime', () => {
       });
 
       await sendCloudTaskFromConversation(connection, 'local-2', { task: TASK, localFolderPath: null, cloudFolderId: 'cf-1', attachments: [], messageId: 'm2' });
-      expect(useCloudTaskStore.getState().links['local-2']).toBe('cloud-2');
+      expect(useCloudTaskStore.getState().links['local-2']).toEqual({ cloudId: 'cloud-2', serverId: 's1' });
     });
 
     it('sends the attached images and files with the folder and names each one in the message where the task sees it', async () => {
@@ -310,7 +313,7 @@ describe('cloud task runtime', () => {
           ].join('\n'),
         },
       });
-      expect(useCloudTaskStore.getState().links['local-1']).toBe('cloud-1');
+      expect(useCloudTaskStore.getState().links['local-1']).toEqual({ cloudId: 'cloud-1', serverId: 's1' });
     });
 
     it('uploads only the attachments of a task without a folder, and asks for no write-back', async () => {
@@ -373,7 +376,7 @@ describe('cloud task runtime', () => {
         message: '整理周报\n\n[Attachment: `/workspace/.abu-attachments/m2/photo.png`]',
       });
       expect(host).toHaveBeenCalledWith('file.send', { serverId: 's1', token: 't-/Users/demo/Desktop/photo.png', header: { transferId: 't1', kind: 'upload', offset: 0 } });
-      expect(useCloudTaskStore.getState().links['local-2']).toBe('cloud-2');
+      expect(useCloudTaskStore.getState().links['local-2']).toEqual({ cloudId: 'cloud-2', serverId: 's1' });
     });
 
     it('stops with the reason when an attachment is a password or key file', async () => {
@@ -757,6 +760,104 @@ describe('cloud task runtime', () => {
   });
 
   describe('startCloudTaskWatch', () => {
+    it('deletes the read-only copies of this computer whose cloud task the server lists as deleted, and no conversation this computer writes', async () => {
+      vi.useFakeTimers({ now: 1000 });
+      installHost({ 'upload.list': () => [], 'writeBack.list': () => [] });
+      const entry = (id: string, readOnly = false) => ({ id, title: id, createdAt: 1, updatedAt: 1, messageCount: 1, ...(readOnly ? { readOnly } : {}) });
+      const task = (cloudId: string, serverId = 's1') => ({ cloudId, serverId });
+      // `shown` is the read-only copy of the cloud task `task`, deleted on the server while this
+      // computer was closed. `written` is joined to the deleted `draft` and this computer writes it.
+      // `former` showed a task of another server that had the id `task`. `gone` is a conversation
+      // of this computer whose id a deleted server conversation happens to have.
+      useChatStore.setState({ conversations: {}, conversationIndex: {
+        shown: entry('shown', true), written: entry('written'), former: entry('former', true),
+        running: entry('running', true), gone: entry('gone'), local: entry('local'),
+      } });
+      const turn = { loopId: 'turn', asideNames: {}, keptFiles: [] };
+      useCloudTaskStore.setState({
+        links: { shown: task('task'), written: task('draft'), former: task('task', 'former'), running: task('kept') },
+        writeBackTurns: { shown: [turn], written: [turn] },
+      });
+      const { connection } = fakeConnection(async (method) => {
+        if (method === 'cloudFolders.list') return { items: [] };
+        if (method !== 'conversations.list') throw new Error(method);
+        return {
+          items: [{ id: 'kept', title: 'Kept', location: 'cloud', locationCurrent: true, status: 'finished', updatedAt: 1 }],
+          deletedIds: ['task', 'draft', 'gone', 'never-here'], deletedCursor: 4,
+        };
+      });
+      const stop = startCloudTaskWatch(connection);
+      try {
+        await vi.advanceTimersByTimeAsync(0);
+        expect(Object.keys(useChatStore.getState().conversationIndex).sort()).toEqual(['former', 'gone', 'local', 'running', 'written']);
+        // The conversation this computer writes shows no cloud task any more and keeps what it wrote back.
+        expect(useCloudTaskStore.getState().links).toEqual({ former: task('task', 'former'), running: task('kept') });
+        expect(useCloudTaskStore.getState().writeBackTurns).toEqual({ written: [turn] });
+        expect(useToastStore.getState().toasts).toEqual([]);
+      } finally {
+        stop();
+        useChatStore.setState({ conversations: {}, conversationIndex: {} });
+        vi.useRealTimers();
+      }
+    });
+
+    describe('the read-only copy of a cloud task the server lists as deleted', () => {
+      const copy = { id: 'shown', title: 'shown', createdAt: 1, updatedAt: 1, messageCount: 1, readOnly: true };
+      /** The watch reads a list that names `task` deleted; `stop` is the main process's answer to the stop of the background commands. */
+      async function listedAsDeleted(stop: () => Promise<null>) {
+        vi.useFakeTimers({ now: 1000 });
+        installHost({ 'upload.list': () => [], 'writeBack.list': () => [] });
+        useChatStore.setState({ conversations: {}, conversationIndex: { shown: copy } });
+        useCloudTaskStore.setState({ links: { shown: { cloudId: 'task', serverId: 's1' } } });
+        const stops: unknown[] = [];
+        vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+          if (cmd !== 'background_command_stop_conversation') return null;
+          stops.push(args);
+          return stop();
+        });
+        const { connection } = fakeConnection(async (method) => {
+          if (method === 'cloudFolders.list') return { items: [] };
+          if (method !== 'conversations.list') throw new Error(method);
+          return { items: [], deletedIds: ['task'], deletedCursor: 1 };
+        });
+        const end = startCloudTaskWatch(connection);
+        await vi.advanceTimersByTimeAsync(0);
+        return { stops, end };
+      }
+      afterEach(() => {
+        vi.mocked(invoke).mockReset();
+        vi.restoreAllMocks();
+        useChatStore.setState({ conversations: {}, conversationIndex: {} });
+        useToastStore.setState({ toasts: [] });
+        vi.useRealTimers();
+      });
+
+      it('goes only once the background commands of the conversation here have been stopped', async () => {
+        let stopped: (value: null) => void = () => undefined;
+        const { stops, end } = await listedAsDeleted(() => new Promise((resolve) => { stopped = resolve; }));
+        try {
+          expect(stops).toEqual([{ conversationId: 'shown' }]);
+          expect(useChatStore.getState().conversationIndex.shown).toBeDefined();
+          stopped(null);
+          await vi.advanceTimersByTimeAsync(0);
+          expect(useChatStore.getState().conversationIndex.shown).toBeUndefined();
+          expect(useCloudTaskStore.getState().links).toEqual({});
+          expect(useToastStore.getState().toasts).toEqual([]);
+        } finally { end(); }
+      });
+
+      it('stays, with a notice to try again, when its background commands cannot be stopped', async () => {
+        vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+        const { stops, end } = await listedAsDeleted(async () => { throw new Error('The main process did not stop the commands'); });
+        try {
+          expect(stops).toEqual([{ conversationId: 'shown' }]);
+          expect(useChatStore.getState().conversationIndex.shown).toBeDefined();
+          expect(useCloudTaskStore.getState().links).toEqual({ shown: { cloudId: 'task', serverId: 's1' } });
+          expect(useToastStore.getState().toasts.map((toast) => [toast.type, toast.title])).toEqual([['error', getI18n().sidebar.deleteConversationFailed]]);
+        } finally { end(); }
+      });
+    });
+
     it('updates the computer and its remote control permission when rechecking a mirror', async () => {
       vi.useFakeTimers({ now: 1000 });
       installHost({ 'upload.list': () => [], 'writeBack.list': () => [] });
@@ -996,13 +1097,13 @@ describe('cloud task runtime', () => {
         for (const method of ['uploads.begin', 'tasks.create']) {
           expect(vi.mocked(connection.call).mock.calls.filter(([name]) => name === method)).toHaveLength(abandon ? 0 : 1);
         }
-        expect(useCloudTaskStore.getState().links.local).toBe(abandon ? undefined : 'cloud');
+        expect(useCloudTaskStore.getState().links.local).toEqual(abandon ? undefined : { cloudId: 'cloud', serverId: 's1' });
         expect(useCloudTaskStore.getState().sends.local).toBeUndefined();
       } finally { stop(); }
     });
 
     it('reads the server on connecting, asks for a folder when the original is gone, and follows run.state in the linked conversation', async () => {
-      useCloudTaskStore.getState().link('local-1', 'cloud-1');
+      useCloudTaskStore.getState().link('local-1', 'cloud-1', 's1');
       installHost({
         'upload.list': () => [],
         'writeBack.list': () => [],
@@ -1139,7 +1240,7 @@ describe('cloud task runtime', () => {
     });
 
     it('writes back a finished task as a turn of the local conversation', async () => {
-      useCloudTaskStore.getState().link('local-1', 'cloud-1');
+      useCloudTaskStore.getState().link('local-1', 'cloud-1', 's1');
       const saved: unknown[] = [];
       const host = installHost({
         'upload.list': () => [],
@@ -1188,8 +1289,8 @@ describe('cloud task runtime', () => {
 
     it('checks current links before requesting and applying result files during refresh', async () => {
       const store = useCloudTaskStore.getState();
-      store.link('a', 'first');
-      store.link('b', 'second');
+      store.link('a', 'first', 's1');
+      store.link('b', 'second', 's1');
       const done = Promise.withResolvers<void>();
       installHost({ 'upload.list': () => [], 'writeBack.list': () => { done.resolve(); return []; } });
       const { connection } = fakeConnection(async (method) => {
@@ -1200,8 +1301,8 @@ describe('cloud task runtime', () => {
         }
         if (method === 'cloudFolders.list') return { items: [] };
         if (method === 'results.changes') {
-          store.link('a', 'another');
-          store.link('b', 'other');
+          store.link('a', 'another', 's1');
+          store.link('b', 'other', 's1');
           return { revision: 1, changes: [] };
         }
         throw new Error(method);
@@ -1215,7 +1316,7 @@ describe('cloud task runtime', () => {
     });
 
     it('lists the result files of a finished task without a folder', async () => {
-      useCloudTaskStore.getState().link('local-3', 'cloud-3');
+      useCloudTaskStore.getState().link('local-3', 'cloud-3', 's1');
       installHost({ 'upload.list': () => [], 'writeBack.list': () => [] });
       const { connection } = fakeConnection(async (method) => {
         if (method === 'conversations.list') {
@@ -1261,7 +1362,7 @@ describe('cloud task runtime', () => {
       });
 
       const stop = startCloudTaskWatch(connection, recordingRecorder().recorder);
-      await vi.waitFor(() => expect(useCloudTaskStore.getState().links['local-1']).toBe('cloud-1'));
+      await vi.waitFor(() => expect(useCloudTaskStore.getState().links['local-1']).toEqual({ cloudId: 'cloud-1', serverId: 's1' }));
       expect(useCloudTaskStore.getState().sends['local-2']).toMatchObject({
         phase: 'noSpace', neededBytes: 9000, freeBytes: 10, request: { messageId: 'm2', localFolderPath: '/Users/demo/reports' },
       });
@@ -1320,7 +1421,7 @@ describe('cloud task runtime', () => {
       const createCall = seen.find(([method]) => method === 'tasks.create');
       expect(createCall?.[1]).toMatchObject({ message: '整理报表', goal: { objective: '整理报表' } });
       expect(seen.filter(([method]) => method === 'goals.set')).toHaveLength(0);
-      expect(useCloudTaskStore.getState().links['local-1']).toBe('cloud-1');
+      expect(useCloudTaskStore.getState().links['local-1']).toEqual({ cloudId: 'cloud-1', serverId: 's1' });
       stop();
     });
 
@@ -1425,7 +1526,7 @@ describe('cloud task runtime', () => {
       });
       await sendCloudTaskFromConversation(connection, 'local-1', useCloudTaskStore.getState().sends['local-1']!.request);
       expect(createCalls).toHaveLength(1);
-      expect(useCloudTaskStore.getState().links['local-1']).toBe('cloud-1');
+      expect(useCloudTaskStore.getState().links['local-1']).toEqual({ cloudId: 'cloud-1', serverId: 's1' });
 
       listGate.resolve([record]);
       await vi.waitFor(() => expect(host).toHaveBeenCalledWith('writeBack.list', { serverId: 's1' }));

@@ -164,12 +164,22 @@ function sessionTransport(device: Device, deps: SessionDeps) {
       read: async () => (await input.next()).value ?? null,
       write: async (bytes: Uint8Array) => { responses.write(Buffer.from(bytes).toString()); },
     };
-    const session = new Session({ acceptBi: async () => stream } as unknown as LinkConnection, device, deps);
+    // The code the server closed the connection with, which the device reads once its stream has ended.
+    let closeCode: number | null = null;
+    const connection = {
+      acceptBi: async () => stream,
+      close: (code: number) => {
+        closeCode = code;
+        requests.end();
+        responses.end();
+      },
+    };
+    const session = new Session(connection as unknown as LinkConnection, device, deps);
     deps.registry.add(session);
     serving.push(session.run().finally(() => { session.dispose(); deps.registry.delete(session); }));
     return {
       send: async (line) => { requests.write(Buffer.from(line)); },
-      read: async () => { const next = await output.next(); return next.done ? { closeCode: null } : [next.value as string]; },
+      read: async () => { const next = await output.next(); return next.done ? { closeCode } : [next.value as string]; },
       close: () => { requests.end(); responses.end(); },
     };
   } };
@@ -185,16 +195,17 @@ export interface FileSession {
   close(): Promise<void>;
 }
 
-/** Registers `device` (a desktop) and connects its CloudClient to a session with `router`. */
+/** Registers `device` (a desktop unless `type` says otherwise) and connects its CloudClient to a session with `router`. */
 export async function openFileSession(store: Store, options: {
   router?: MethodRouter;
   registry?: SessionRegistry;
   events?: EventLog;
   name?: string;
+  type?: Device['type'];
   platform?: 'darwin' | 'win32' | 'linux';
 }): Promise<FileSession> {
   const identity = createServerIdentity(store, 'Cloud');
-  const device = registerDevice(store, { type: 'desktop', publicKey: options.name ?? 'desktop', name: options.name ?? 'Desktop', appVersion: '1', protocolVersion: 1 });
+  const device = registerDevice(store, { type: options.type ?? 'desktop', publicKey: options.name ?? 'desktop', name: options.name ?? 'Desktop', appVersion: '1', protocolVersion: 1 });
   const events = options.events ?? createEventLog(store);
   const router = options.router ?? new MethodRouter();
   const deps: SessionDeps = {

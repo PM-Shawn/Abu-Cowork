@@ -226,7 +226,7 @@ describe('ChatView cloud sends', () => {
     })));
     await waitFor(() => expect(order.filter((method) => method !== 'cloudFolders.list')).toEqual(['tasks.create', 'handoff.readCopy']));
     const convId = useChatStore.getState().activeConversationId!;
-    expect(useCloudTaskStore.getState().links[convId]).toBe('cloud-9');
+    expect(useCloudTaskStore.getState().links[convId]).toEqual({ cloudId: 'cloud-9', serverId: SERVER.serverId });
     expect(useChatStore.getState().conversations[convId]!.messages.map((message) => message.content)).toEqual(['把合同整理成汇总表']);
     await waitFor(() => expect(screen.getByTestId('goal-bar').textContent).toContain('把合同整理成汇总表'));
     expect(useToastStore.getState().toasts).toEqual([expect.objectContaining({ type: 'success', title: format(g.created, { objective: '把合同整理成汇总表' }) })]);
@@ -271,7 +271,7 @@ describe('ChatView cloud sends', () => {
     const convId = useChatStore.getState().createConversation();
     const first = { id: 'm1', role: 'user' as const, content: '整理周报', timestamp: 1_796_860_800_000 };
     useChatStore.getState().addMessage(convId, first);
-    useCloudTaskStore.getState().link(convId, 'cloud-1');
+    useCloudTaskStore.getState().link(convId, 'cloud-1', SERVER.serverId);
     useCloudTaskStore.getState().setConversations([{
       id: 'cloud-1', title: '整理周报', location: 'cloud', locationCurrent: true, status: 'finished', updatedAt: 1,
       workspaceKind: 'upload', origin: { deviceId: SERVER.deviceId },
@@ -358,7 +358,7 @@ describe('ChatView cloud sends', () => {
     const convId = useChatStore.getState().createConversation();
     const first = { id: 'm1', role: 'user' as const, content: '整理周报', timestamp: 1_796_860_800_000 };
     useChatStore.getState().addMessage(convId, first);
-    useCloudTaskStore.getState().link(convId, 'cloud-1');
+    useCloudTaskStore.getState().link(convId, 'cloud-1', SERVER.serverId);
     useCloudTaskStore.getState().setConversations([{
       id: 'cloud-1', title: '整理周报', location: 'cloud', locationCurrent: true, status: 'finished', updatedAt: 1,
       workspaceKind: 'upload', origin: { deviceId: SERVER.deviceId },
@@ -430,7 +430,7 @@ describe('ChatView cloud sends', () => {
     const convId = useChatStore.getState().createConversation();
     const first = { id: 'm1', role: 'user' as const, content: '整理周报', timestamp: 1_796_860_800_000 };
     useChatStore.getState().addMessage(convId, first);
-    useCloudTaskStore.getState().link(convId, 'cloud-1');
+    useCloudTaskStore.getState().link(convId, 'cloud-1', SERVER.serverId);
     useCloudTaskStore.getState().setConversations([{
       id: 'cloud-1', title: '整理周报', location: 'cloud', locationCurrent: true, status: 'finished', updatedAt: 1,
       workspaceKind: 'upload', origin: { deviceId: SERVER.deviceId },
@@ -548,6 +548,51 @@ describe('ChatView cloud sends', () => {
         await act(() => vi.advanceTimersByTimeAsync(150));
       };
     }
+
+    /** The notices added while `change` removes the server conversation in view from the store. */
+    async function noticesWhenRemoved(change: () => void) {
+      await openRemote();
+      expect(useChatStore.getState().activeConversationId).toBe(remote.id);
+      const notices: string[] = [];
+      const unsubscribe = useToastStore.subscribe(({ toasts }, previous) => {
+        if (toasts !== previous.toasts) notices.push(...toasts.map(toast => toast.title));
+      });
+      try {
+        await act(async () => { change(); });
+        await act(() => vi.advanceTimersByTimeAsync(150));
+      } finally {
+        unsubscribe();
+      }
+      expect(useChatStore.getState().activeConversationId).toBeNull();
+      return notices;
+    }
+
+    it('leaves a server conversation this computer deleted without saying another device deleted it', async () => {
+      expect(await noticesWhenRemoved(() => useCloudTaskStore.getState().forgetConversation(remote.id, { deletedHere: true }))).toEqual([]);
+    });
+
+    it('leaves it without that notice when a list read takes it away while the answer to the delete of this computer has not come', async () => {
+      const { deleteCloudConversation } = await import('@/core/cloud/conversationDeletion');
+      // The delete was sent before the connection dropped; the list read after the reconnect comes first.
+      let answer: (value: { ok: true }) => void = () => {};
+      call.mockImplementation(async (method: string) => {
+        if (method === 'conversations.delete') return new Promise((resolve) => { answer = resolve; });
+        throw new Error(`unexpected ${method}`);
+      });
+      let outcome!: Promise<unknown>;
+      const notices = await noticesWhenRemoved(() => {
+        outcome = deleteCloudConversation(remote.id);
+        useCloudTaskStore.getState().setConversations([], cloudConnection.getSnapshot());
+      });
+      answer({ ok: true });
+      await expect(outcome).resolves.toBe('deleted');
+      expect(notices).toEqual([]);
+    });
+
+    it('says so when another device deleted the server conversation in view', async () => {
+      expect(await noticesWhenRemoved(() => useCloudTaskStore.getState().setConversations([], cloudConnection.getSnapshot())))
+        .toEqual([getI18n().cloud.conversationDeletedElsewhere]);
+    });
 
     it.each(['approval', 'question'] as const)('focuses the new composer and notifies once when a pending %s is deleted offline', async (kind) => {
       const reconnect = await openOfflineWait(kind);
@@ -829,7 +874,7 @@ describe('ChatView cloud sends', () => {
     function cloudConversation(goal?: CloudGoal, draft?: string) {
       const convId = useChatStore.getState().createConversation();
       useChatStore.getState().addMessage(convId, { id: 'm1', role: 'user', content: '整理合同', timestamp: 1_796_860_800_000 });
-      useCloudTaskStore.getState().link(convId, 'cloud-1');
+      useCloudTaskStore.getState().link(convId, 'cloud-1', SERVER.serverId);
       useCloudTaskStore.getState().setConversations([{
         id: 'cloud-1', title: '合同', location: 'cloud', locationCurrent: true, status: 'running', updatedAt: 1_796_860_800_000, ...(goal ? { goal } : {}),
       }]);

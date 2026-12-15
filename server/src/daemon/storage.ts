@@ -209,7 +209,9 @@ async function conversationBytes(data: string, row: Conversation, meter: SpaceMe
 
 export async function storageUsage(store: Store, meter: SpaceMeter) {
   const { dataDir, db } = store;
-  const rows = db.prepare('SELECT id, title, workspace_kind, workspace_id FROM conversations WHERE deleted_at IS NULL ORDER BY id').all() as (Conversation & { title: string })[];
+  // A deleted conversation is listed for as long as the server has not removed its files: they still take space.
+  const listed = db.prepare('SELECT id, title, workspace_kind, workspace_id FROM conversations WHERE deleted_at IS NULL OR files_deleted_at IS NULL ORDER BY id');
+  const rows = listed.all() as (Conversation & { title: string })[];
   async function measured(scope: string, id: string, read: () => Promise<number>): Promise<number | undefined> {
     try { return await read(); } catch (error) {
       if (!isUnreadableEntry(error) && !changedWhileRead(error)) throw error;
@@ -217,13 +219,13 @@ export async function storageUsage(store: Store, meter: SpaceMeter) {
       return last && Number(last.bytes);
     }
   }
-  const conversations: { conversationId: string; title: string; bytes: number }[] = [];
+  const measurements: { conversationId: string; title: string; bytes: number }[] = [];
   for (const row of rows) {
     const bytes = await measured('conversation', row.id, async () => {
       const size = await conversationBytes(dataDir, row, meter);
       return size.ledgerBytes + size.upperBytes + size.workspaceBytes;
     });
-    if (bytes !== undefined) conversations.push({ conversationId: row.id, title: row.title, bytes });
+    if (bytes !== undefined) measurements.push({ conversationId: row.id, title: row.title, bytes });
   }
   const folders: { id: string; bytes: number }[] = [];
   for (const id of children(dataDir, 'cloud-folders')) {
@@ -231,7 +233,13 @@ export async function storageUsage(store: Store, meter: SpaceMeter) {
     if (bytes !== undefined) folders.push({ id, bytes });
   }
   const backups = children(dataDir, 'backups').map(id => ({ id, bytes: fileBytes(join(dataDir, 'backups', id)) }));
+  let conversations = measurements;
   store.transaction(() => {
+    // The measuring waited on each folder, and a cleanup may have removed the files and the record
+    // of a deleted conversation meanwhile: the conversations are read again, and only those that
+    // still hold files are recorded and answered.
+    const holding = new Set((listed.all() as Conversation[]).map(row => row.id));
+    conversations = measurements.filter(item => holding.has(item.conversationId));
     db.exec('DELETE FROM storage_usage');
     const insert = db.prepare('INSERT INTO storage_usage(scope,scope_id,bytes,updated_at) VALUES(?,?,?,?)');
     const now = store.now();
@@ -346,6 +354,8 @@ const changedMeasurementLimit = 10;
 /** A deleted conversation that could not be cleaned is tried again after this, then twice as long each time. */
 const cleanupRetryMs = 30_000;
 const cleanupRetryLimitMs = 60 * 60_000;
+/** How long `storage.usage` waits for the cleanup of conversations deleted just before it. */
+export const CLEANUP_WAIT_MS = 30_000;
 /** Both cleanup paths share the last log time, including after a daemon restart. */
 const cleanupLogMs = 60 * 60_000;
 const cleanupLogPrefix = 'cleanup:logged:';
@@ -470,19 +480,65 @@ export function cleanupWithRetry(
   return { run, defer, forget, stop: () => { for (const id of failures.keys()) forget(id); } };
 }
 
-/** A committed tombstone prevents new runs. Cleanup can resume on the next daemon sweep. */
-export function registerStorageMethods(router: MethodRouter, store: Store, service: RunService | (() => RunService), driver: EnvDriver, meter: SpaceMeter) {
+/**
+ * A committed tombstone prevents new runs. Cleanup can resume on the next daemon sweep.
+ *
+ * `startCleanup` starts a sweep now and answers whether it did (the storage monitor's
+ * `cleanDeletedNow`). With it, a delete has its conversation cleaned as soon as the delete has
+ * committed and the conversation's run and worker have gone, and `storage.usage` measures only
+ * once the cleanups such deletes wait for have been tried, so the computer that deleted a
+ * conversation reads the space its files gave back.
+ */
+export function registerStorageMethods(
+  router: MethodRouter, store: Store, service: RunService | (() => RunService), driver: EnvDriver, meter: SpaceMeter,
+  startCleanup?: () => boolean,
+) {
   const currentService = typeof service === 'function' ? service : () => service;
-  router.register('storage.usage', (_params, context) => {
+  // Deleted conversations whose cleanup has been asked for and not tried yet.
+  const awaited = new Map<string, PromiseWithResolvers<void>>();
+  const tried = (id: string) => {
+    awaited.get(id)?.resolve();
+    awaited.delete(id);
+  };
+  const cleanSoon = (id: string, start: () => boolean) => {
+    if (!awaited.has(id)) awaited.set(id, Promise.withResolvers<void>());
+    const runs = currentService();
+    let off = () => {};
+    const check = () => {
+      if (runs.activeRun(id) || runs.hasLiveAttempt(id)) return;
+      off();
+      // A monitor that has stopped cleans nothing more: the next daemon start does.
+      if (!start()) tried(id);
+    };
+    off = runs.onChange(check);
+    check();
+  };
+  router.register('storage.usage', async (_params, context) => {
     requireDesktop(context);
+    if (awaited.size) {
+      // The wait has an end: a cleanup that has not been tried by then leaves its files in the measurement.
+      const waited = Promise.withResolvers<void>();
+      const timer = setTimeout(waited.resolve, CLEANUP_WAIT_MS);
+      try {
+        await Promise.race([Promise.all([...awaited.values()].map(cleanup => cleanup.promise)), waited.promise]);
+      } finally { clearTimeout(timer); }
+    }
     return storageUsage(store, meter);
   });
-  router.register('conversations.delete', ({ id }) => {
+  // Any paired device deletes a conversation that is in the cloud. One that is on a computer is
+  // deleted by that computer only: the server's record of it is that computer's mirror.
+  router.register('conversations.delete', ({ id }, context) => {
     rejectReservedConversationId(id);
+    const row = store.db.prepare('SELECT location, device_id, files_deleted_at FROM conversations WHERE id=?').get(id) as
+      { location: string; device_id: string | null; files_deleted_at: number | null } | undefined;
+    if (!row) throw new RpcFailure(RpcErrorCode.notFound, 'Unknown conversation');
+    if (row.location !== 'cloud' && row.device_id !== context.device.deviceId) {
+      throw new RpcFailure(RpcErrorCode.invalidParams, 'This device cannot delete that conversation');
+    }
     environmentId(id);
-    const result = store.db.prepare(`UPDATE conversations SET deleted_at=${DELETED_AT_SQL} WHERE id=?`).run(store.now(), id);
-    if (!result.changes) throw new Error('Unknown conversation');
+    store.db.prepare(`UPDATE conversations SET deleted_at=${DELETED_AT_SQL} WHERE id=?`).run(store.now(), id);
     currentService().deleteConversation(id);
+    if (startCleanup && row.files_deleted_at === null) store.afterCommit(() => cleanSoon(id, startCleanup));
     return { ok: true };
   });
   const cleaning = new Set<string>();
@@ -495,30 +551,35 @@ export function registerStorageMethods(router: MethodRouter, store: Store, servi
     deleteConversationFiles(store, id, driver);
   };
   const cleanup = cleanupWithRetry(store, 'Removing deleted conversation failed');
-  return async () => {
+  /** One sweep of the deleted conversations; resolves to how many of them it removed the files of. */
+  return async (): Promise<number> => {
     const deleted = store.db.prepare('SELECT id FROM conversations WHERE deleted_at IS NOT NULL AND files_deleted_at IS NULL ORDER BY rowid').all() as { id: string }[];
-    await Promise.all(deleted.map(async ({ id }) => {
-      if (cleaning.has(id)) return;
+    const removed = await Promise.all(deleted.map(async ({ id }) => {
+      if (cleaning.has(id)) return false;
       const runs = currentService();
       if (runs.activeRun(id)) {
         runs.stopConversation(id);
-        return;
+        return false;
       }
-      if (runs.hasLiveAttempt(id)) return;
+      if (runs.hasLiveAttempt(id)) return false;
       cleaning.add(id);
       try {
-        await cleanup.run(id, remove);
+        return await cleanup.run(id, remove);
       } finally {
         cleaning.delete(id);
+        // A try that failed waits for its next one; the measurement goes on and counts the files still there.
+        tried(id);
       }
     }));
+    return removed.filter(Boolean).length;
   };
 }
 
 export function startStorageMonitor(store: Store, events: EventLog, options: {
   meter: SpaceMeter;
   failRun(runId: string, reason: DiskFailure['reason'], stopEnvironment: boolean): Promise<void>;
-  cleanDeleted(): Promise<void>;
+  /** Resolves to how many deleted conversations it removed the files of. */
+  cleanDeleted(): Promise<number | void>;
 }) {
   let previous = new Map<string, number>();
   const pressureFailures = lowSpaceWatch(() => store.now());
@@ -530,6 +591,15 @@ export function startStorageMonitor(store: Store, events: EventLog, options: {
   const failed = (error: unknown) => {
     if (error instanceof StorageFailure) fatal(error);
     else console.error('Storage monitor check failed', error);
+  };
+  let stopped = false;
+  const startSweep = () => {
+    // Paired computers that show the storage read it again once files have gone.
+    const sweep: Promise<void> = options.cleanDeleted().then((removed) => {
+      if (removed) events.publishEvent('storage.changed', null, {});
+    }).finally(() => { sweeps.delete(sweep); });
+    sweeps.add(sweep);
+    void sweep.then(undefined, failed);
   };
   const tick = async () => {
     expireCleanupLogs(store, store.now());
@@ -584,9 +654,7 @@ export function startStorageMonitor(store: Store, events: EventLog, options: {
     }
     previous = new Map([...kept, ...samples.map(run => [run.runId, run.upperBytes + run.workspaceBytes] as const)]);
     changed = changing;
-    const sweep = options.cleanDeleted().finally(() => { sweeps.delete(sweep); });
-    sweeps.add(sweep);
-    void sweep.then(undefined, failed);
+    startSweep();
     const day = new Date(store.now()).setHours(0, 0, 0, 0);
     if (lastScan !== day) {
       await storageUsage(store, options.meter);
@@ -598,5 +666,21 @@ export function startStorageMonitor(store: Store, events: EventLog, options: {
   const timer = setInterval(scheduled, 30_000);
   timer.unref();
   scheduled();
-  return async () => { clearInterval(timer); await pending; await Promise.all(sweeps); };
+  const stop = async () => {
+    stopped = true;
+    clearInterval(timer);
+    await pending;
+    await Promise.all(sweeps);
+  };
+  return Object.assign(stop, {
+    /**
+     * Cleans the deleted conversations now, between two checks, and answers whether it started:
+     * a monitor that has stopped starts nothing. `stop` waits for the cleanup it started.
+     */
+    cleanDeletedNow: (): boolean => {
+      if (stopped) return false;
+      startSweep();
+      return true;
+    },
+  });
 }

@@ -1,5 +1,6 @@
 import { useTeamConfirmationStore } from './teamConfirmationStore';
 import { forgetSent, stopHandoffContinuation } from '@/core/cloud/handoffStore';
+import { useCloudTaskStore } from './cloudTaskStore';
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 import { immer } from 'zustand/middleware/immer';
@@ -1312,6 +1313,8 @@ export const useChatStore = create<ChatStore>()(
         useBatchProgressStore.getState().clearConversation(id);
         // A conversation deleted here is never taken back from a restored server.
         forgetSent(id);
+        // What it kept of a cloud task (its link, its write-backs) goes with it.
+        useCloudTaskStore.getState().forgetLocal(id);
         clearConversationComposerDraft(
           id,
           getComposerDraftScopeForEnterpriseMode(useEnterpriseStore.getState().mode),

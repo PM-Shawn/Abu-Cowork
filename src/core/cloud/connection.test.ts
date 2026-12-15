@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CloudHostError } from './bridge';
-import { CLOSE_REMOVED, CloudClient, type CloudLink, type PairedServer } from './client';
+import { CLOSE_REMOVED, CloudClient, CloudRequestWithdrawnError, type CloudLink, type PairedServer } from './client';
+import { scriptedConnection, scriptedServer, type ScriptedReply } from '@/test/cloudLink';
 import { useHandoffStore } from './handoffStore';
 import hello from '../../../protocol/fixtures/v1/session.hello.response.json';
 import toCloud from '../../../protocol/fixtures/v1/handoff.toCloud.request.json';
@@ -61,6 +62,41 @@ describe('CloudConnection', () => {
     }
     await receipt;
     expect(client.state).toBe('disconnected');
+  });
+
+  it('gives up a request whose caller withdraws it: the client keeps nothing of it and drops the answer that comes late', async () => {
+    const server = scriptedServer(SERVER);
+    const answers: Array<(reply: ScriptedReply) => void> = [];
+    server.answerWith(() => new Promise<ScriptedReply>((resolve) => { answers.push(resolve); }));
+    const connection = scriptedConnection(SERVER, server.transport);
+    const inFlight = () => (connection as unknown as { client: { pending: Map<number, unknown> } }).client.pending.size;
+    await connection.start();
+    try {
+      const caller = new AbortController();
+      const withdrawn = expect(connection.call('conversations.list', {}, { signal: caller.signal })).rejects.toBeInstanceOf(CloudRequestWithdrawnError);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(server.sent('conversations.list')).toHaveLength(1);
+      expect(inFlight()).toBe(1);
+
+      caller.abort();
+      await withdrawn;
+      expect(inFlight()).toBe(0);
+      answers[0]({ result: { items: [], deletedIds: [], deletedCursor: 0 } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(connection.getSnapshot().status).toBe('connected');
+
+      // A request withdrawn before it leaves is not sent.
+      await expect(connection.call('conversations.list', {}, { signal: caller.signal })).rejects.toBeInstanceOf(CloudRequestWithdrawnError);
+      expect(server.sent('conversations.list')).toHaveLength(1);
+      expect(inFlight()).toBe(0);
+
+      // A request nobody withdraws is answered as before.
+      const kept = connection.call('conversations.list', {}, { signal: new AbortController().signal });
+      await vi.advanceTimersByTimeAsync(0);
+      answers[1]({ result: { items: [], deletedIds: ['gone'], deletedCursor: 1 } });
+      await expect(kept).resolves.toEqual({ items: [], deletedIds: ['gone'], deletedCursor: 1 });
+      expect(inFlight()).toBe(0);
+    } finally { connection.stop(); }
   });
 
   it('returns stopped cloud inputs to the paused desktop queue in order', async () => {

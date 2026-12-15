@@ -81,6 +81,23 @@ export class CloudDisconnectedError extends Error {
   }
 }
 
+/** The caller gave up a request before its answer came (`CallOptions.signal`). */
+export class CloudRequestWithdrawnError extends Error {
+  constructor() {
+    super('The cloud request was withdrawn');
+    this.name = 'CloudRequestWithdrawnError';
+  }
+}
+
+export interface CallOptions {
+  /**
+   * Aborting it withdraws the request: the call rejects with `CloudRequestWithdrawnError`, the
+   * client keeps no record of it, and an answer that still comes is dropped. The server may have
+   * carried the request out all the same.
+   */
+  signal?: AbortSignal;
+}
+
 type Params<M extends RpcMethod> = z.input<(typeof methods)[M]['params']>;
 type Result<M extends RpcMethod> = z.output<(typeof methods)[M]['result']>;
 type DeviceDenial = z.output<typeof events['localStep.denied']>;
@@ -213,9 +230,9 @@ export class CloudClient {
     return this.state;
   }
 
-  call<M extends RpcMethod>(method: M, params: Params<M>): Promise<Result<M>> {
+  call<M extends RpcMethod>(method: M, params: Params<M>, options?: CallOptions): Promise<Result<M>> {
     if (this.state !== 'connected') return Promise.reject(new CloudDisconnectedError());
-    return this.request(method, params);
+    return this.request(method, params, options?.signal);
   }
 
   prepareCall<M extends RpcMethod>(method: M, params: Params<M>) {
@@ -223,7 +240,7 @@ export class CloudClient {
     return this.prepareRequest(this.link, method, params);
   }
 
-  private prepareRequest<M extends RpcMethod>(link: CloudLink, method: M, params: Params<M>) {
+  private prepareRequest<M extends RpcMethod>(link: CloudLink, method: M, params: Params<M>, signal?: AbortSignal) {
     const id = this.nextId++;
     const checked = methods[method].params.parse(params) as Record<string, never>;
     const line = encodeLine({ jsonrpc: '2.0', id, method, params: checked });
@@ -232,7 +249,7 @@ export class CloudClient {
       if (this.link !== link) throw new CloudDisconnectedError();
       if (sent) throw new Error('Cloud request already sent');
       sent = true;
-      return this.sendRequest(link, id, method, line);
+      return this.sendRequest(link, id, method, line, signal);
     } };
   }
 
@@ -288,27 +305,36 @@ export class CloudClient {
     if (this.state !== 'incompatible') this.setState('disconnected');
   }
 
-  private request<M extends RpcMethod>(method: M, params: Params<M>): Promise<Result<M>> {
+  private request<M extends RpcMethod>(method: M, params: Params<M>, signal?: AbortSignal): Promise<Result<M>> {
     const link = this.link;
     if (!link) return Promise.reject(new CloudDisconnectedError());
-    return this.prepareRequest(link, method, params).send();
+    return this.prepareRequest(link, method, params, signal).send();
   }
 
-  private sendRequest<M extends RpcMethod>(link: CloudLink, id: number, method: M, line: string): Promise<Result<M>> {
+  private sendRequest<M extends RpcMethod>(link: CloudLink, id: number, method: M, line: string, signal?: AbortSignal): Promise<Result<M>> {
+    // A request withdrawn before it leaves is not sent.
+    if (signal?.aborted) return Promise.reject(new CloudRequestWithdrawnError());
     const timeout = method === 'handoff.toCloud' ? setTimeout(() => {
       if (this.link === link) this.close();
     }, 60_000) : undefined;
+    let withdraw: (() => void) | undefined;
     return new Promise<Result<M>>((resolve, reject) => {
       this.pending.set(id, {
         resolve: (value) => resolve(methods[method].result.parse(value) as Result<M>),
         reject,
       });
+      // An answer finds no record of a withdrawn request and is dropped (`handle`).
+      withdraw = () => { if (this.pending.delete(id)) reject(new CloudRequestWithdrawnError()); };
+      signal?.addEventListener('abort', withdraw, { once: true });
       link.send(line).catch((error: Error) => {
         this.pending.delete(id);
         reject(error);
         if (method === 'handoff.toCloud' && this.link === link) this.close();
       });
-    }).finally(() => clearTimeout(timeout));
+    }).finally(() => {
+      clearTimeout(timeout);
+      if (withdraw) signal?.removeEventListener('abort', withdraw);
+    });
   }
 
   private async receive(link: CloudLink): Promise<void> {

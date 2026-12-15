@@ -381,6 +381,27 @@ describe('createConversationWriter', () => {
       expect(fs.files.get(`${ROOT}/index.json`)).not.toContain('"c1"');
     });
 
+    it('tells an index on disk that cannot be read from one that holds no conversation', async () => {
+      const damaged = createMemoryConversationFs();
+      damaged.files.set(`${ROOT}/index.json`, '{"version":1,"entr');
+      const unreadable = createConversationWriter({ fs: damaged, env: makeEnv(), capabilities: ALL });
+      expect(unreadable.indexUnreadable()).toBe(false);
+      await expect(unreadable.loadIndex()).resolves.toEqual({ version: 1, entries: {} });
+      expect(unreadable.indexUnreadable()).toBe(true);
+      // The next read serves the same index, and still cannot tell.
+      await unreadable.loadIndex();
+      expect(unreadable.indexUnreadable()).toBe(true);
+
+      const fs = createMemoryConversationFs();
+      fs.files.set(`${ROOT}/index.json`, '{"version":1,"entries":{}}');
+      const empty = createConversationWriter({ fs, env: makeEnv(), capabilities: ALL });
+      await expect(empty.loadIndex()).resolves.toEqual({ version: 1, entries: {} });
+      expect(empty.indexUnreadable()).toBe(false);
+      const none = createConversationWriter({ fs: createMemoryConversationFs(), env: makeEnv(), capabilities: ALL });
+      await none.loadIndex();
+      expect(none.indexUnreadable()).toBe(false);
+    });
+
     it('flushStreamSnapshots promotes every conversation and removes the files', async () => {
       const fs = createMemoryConversationFs();
       const writer = createConversationWriter({ fs, env: makeEnv(), capabilities: ALL });
@@ -834,6 +855,23 @@ describe('createConversationWriter', () => {
         await writer.flushWrites();
         fs.remove = async () => { throw new Error('EBUSY'); };
         await expect(writer.deleteConversationFiles('c1')).resolves.toBeUndefined();
+      });
+
+      it('a strict delete rejects when a directory cannot be removed, and removes both directories otherwise', async () => {
+        const fs = createMemoryConversationFs();
+        fs.setCanonical((path) => path);
+        const writer = createConversationWriter({ fs, env: makeEnv(), capabilities: ALL });
+        await writer.appendMessage('c1', msg('m1', 'x'));
+        await writer.flushWrites();
+        await fs.mkdir(`${APP_DATA}/sessions/c1`, { recursive: true });
+        fs.files.set(`${APP_DATA}/sessions/c1/old.json`, '{}');
+        const remove = fs.remove;
+        fs.remove = async () => { throw new Error('EBUSY'); };
+        await expect(writer.deleteConversationFiles('c1', { strict: true })).rejects.toThrow('EBUSY');
+        expect(fs.files.has(`${ROOT}/c1/messages.jsonl`)).toBe(true);
+        fs.remove = remove;
+        await writer.deleteConversationFiles('c1', { strict: true });
+        expect([...fs.files.keys()].filter((p) => p.includes('/c1/'))).toEqual([]);
       });
     });
   });

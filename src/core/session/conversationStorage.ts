@@ -147,6 +147,11 @@ export async function loadIndex(): Promise<ConversationIndex> {
   return { ...index, entries: Object.fromEntries(Object.entries(index.entries).filter(([id]) => !pending.has(id))) };
 }
 
+/** True once `index.json` was on disk and could not be read: `loadIndex` does not tell which conversations are on disk. */
+export function indexUnreadable(): boolean {
+  return writer.indexUnreadable();
+}
+
 export function getIndexEntries(): Record<string, ConversationMeta> {
   return writer.getIndexEntries();
 }
@@ -454,9 +459,10 @@ export async function loadMessages(convId: string, options?: { strictRead?: bool
 /**
  * Delete all files for a conversation (messages, outputs, results).
  * Also cleans up the legacy sessions/ path from pre-migration data.
+ * `strict`: a directory that cannot be removed rejects the call.
  */
-export async function deleteConversationFiles(convId: string): Promise<void> {
-  await writer.deleteConversationFiles(convId);
+export async function deleteConversationFiles(convId: string, options?: { strict?: boolean }): Promise<void> {
+  await writer.deleteConversationFiles(convId, options);
 }
 
 // ════════════════════════════════════════════════════════════

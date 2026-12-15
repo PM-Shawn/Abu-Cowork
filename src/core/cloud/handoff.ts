@@ -1,4 +1,3 @@
-import { invoke } from '@tauri-apps/api/core';
 import { appDataDir, join } from '@tauri-apps/api/path';
 import { events, methods, RpcErrorCode } from '@abu/protocol';
 import { z } from 'zod';
@@ -25,7 +24,7 @@ import { format, getI18n } from '@/i18n';
 import { cloudConnection } from './connection';
 import { confirmDeletionUnderWay, deleteCopyOfDeleted } from './conversationDeletion';
 import { CloudDisconnectedError, CloudRpcError, type CloudEvent } from './client';
-import { isServerStarted, leaveCloud } from './serverStartedRecord';
+import { isServerStarted } from './serverStartedRecord';
 import { base64ToUint8Array } from '@/utils/base64';
 import { invokeCloud, isConnectionLoss, showCloudDiskFull } from './bridge';
 import { redactFailureText } from '@/core/diagnostic/scrub';
@@ -236,13 +235,17 @@ function goneWhenNotFound(error: unknown): 'gone' {
  * New lines of a conversation on the server `serverId` (`conversation.lines`, `conversation.mirrorChanged`)
  * refresh this computer's copy of it, under the id this computer knows it by: the messages and
  * steps of a cloud task or of a conversation moved to the cloud show in its conversation here.
- * A copy of a conversation the server started is removed once the server no longer gives it.
+ * A copy of a conversation the server started is deleted once the server no longer gives it
+ * (`deleteCopyOfDeleted`); a copy that stays is tried again by the next showing.
  */
 export async function followConversationLines(serverId: string, event: CloudEvent): Promise<void> {
   if (!event.conversationId) return;
   const id = localConversationId(event.conversationId, serverId);
   const { server } = cloudConnection.getSnapshot();
-  if (await refreshCloudCopy(id) === 'gone' && server?.serverId === serverId && isServerStarted(server, id)) await removeServerCopy(id, serverId);
+  const dataEpoch = cloudConnection.connectionClock()?.hello.dataEpoch;
+  if (await refreshCloudCopy(id) === 'gone' && server?.serverId === serverId && isServerStarted(server, id)) {
+    await deleteCopyOfDeleted({ localId: id, cloudId: id, serverId, deviceId: server.deviceId, dataEpoch });
+  }
 }
 
 /**
@@ -252,7 +255,10 @@ export async function followConversationLines(serverId: string, event: CloudEven
 async function readCopyAfterMove(id: string): Promise<void> {
   if (!dirtyCopies.has(id)) return;
   const { server } = cloudConnection.getSnapshot();
-  if (await refreshCloudCopy(id) === 'gone' && server && isServerStarted(server, id)) await removeServerCopy(id, server.serverId);
+  const dataEpoch = cloudConnection.connectionClock()?.hello.dataEpoch;
+  if (await refreshCloudCopy(id) === 'gone' && server && isServerStarted(server, id)) {
+    await deleteCopyOfDeleted({ localId: id, cloudId: id, serverId: server.serverId, deviceId: server.deviceId, dataEpoch });
+  }
 }
 
 /**
@@ -314,8 +320,10 @@ export async function keepCloudTaskConversation(localId: string, cloudId: string
  * What became of a conversation the server started: `shown` as a copy here, `kept` because a
  * conversation of this computer has its id, `gone` because the server no longer gives its copy,
  * `moving` because a move of it to this computer is under way and its copy is not read meanwhile.
+ * `staying`: the server no longer gives its copy, and the copy here was not deleted
+ * (`deleteCopyOfDeleted`); it stays listed, and the next showing tries again.
  */
-export type ServerConversationShown = 'shown' | 'kept' | 'gone' | 'moving';
+export type ServerConversationShown = 'shown' | 'kept' | 'gone' | 'moving' | 'staying';
 
 const SERVER_COPY_ATTEMPTS = 3;
 
@@ -337,17 +345,6 @@ export function joinServerConversation(id: string, serverId: string): void {
   if (!moving(id)) state(id, 'cloud');
 }
 
-/**
- * The server no longer holds or gives a conversation it started: the copy here goes with it,
- * once the background commands this computer runs for it are stopped, as a delete from the
- * sidebar stops them.
- */
-export async function removeServerCopy(id: string, serverId: string): Promise<void> {
-  await invoke('background_command_stop_conversation', { conversationId: id });
-  leaveCloud(id, serverId);
-  useChatStore.getState().deleteConversation(id);
-}
-
 /** The connection `host` came from still holds: else a lost connection, or a change of pairing. */
 function requireConnected(host: CloudTaskDeps): void {
   if (cloudConnection.getSnapshot().status !== 'connected') throw new CloudDisconnectedError();
@@ -358,10 +355,11 @@ function requireConnected(host: CloudTaskDeps): void {
  * Shows a conversation the server started by itself (the run of a cloud scheduled task or of a
  * cloud listener) on this computer under the server's id, as a read-only copy of the server's
  * joined to its cloud task, as one sent from here is: the results of what runs in the cloud are
- * read in the sidebar. A copy in the sidebar is read again, and removed when the server no longer
- * gives it. Any other is entered once its copy is read, an index entry that never reached the
- * sidebar included. `joining` is called before the copy is joined to the server's cloud task, so the joining
- * is recorded before it happens. A copy counts as shown once its index entry is on disk, and is
+ * read in the sidebar. A copy in the sidebar is read again, and deleted when the server no longer
+ * gives it (`deleteCopyOfDeleted`). Any other is entered once its copy is read, an index entry
+ * that never reached the sidebar included. `joining` is called before the copy is joined to the
+ * server's cloud task, and before a copy to delete is deleted, so the record lists it before
+ * either happens. A copy counts as shown once its index entry is on disk, and is
  * joined only while this computer is still paired with the same server as the same device.
  * Callers run one at a time (`showServerConversations`).
  */
@@ -369,6 +367,8 @@ export async function showServerConversation(item: Pick<ListedConversation, 'id'
   const { id } = item;
   if (cloudConnection.getSnapshot().status !== 'connected') throw new CloudDisconnectedError();
   const host = deps();
+  const dataEpoch = cloudConnection.connectionClock()?.hello.dataEpoch;
+  const copy = { localId: id, cloudId: id, serverId: host.serverId, deviceId: host.deviceId, dataEpoch };
   const stored = (await loadIndex()).entries[id];
   requireConnected(host);
   const shown = useChatStore.getState().conversationIndex[id];
@@ -378,10 +378,7 @@ export async function showServerConversation(item: Pick<ListedConversation, 'id'
     joining();
     joinServerConversation(id, host.serverId);
     const refreshed = await refreshCloudCopy(id);
-    if (refreshed === 'gone') {
-      await removeServerCopy(id, host.serverId);
-      return 'gone';
-    }
+    if (refreshed === 'gone') return await deleteCopyOfDeleted(copy) ? 'gone' : 'staying';
     if (refreshed === 'moving') return 'moving';
     await flushIndex();
     requirePair(host.serverId, host.deviceId);
@@ -394,9 +391,11 @@ export async function showServerConversation(item: Pick<ListedConversation, 'id'
     files = await readServerCopy(host, id).then(undefined, goneWhenNotFound);
   }
   if (files === 'gone') {
-    // A copy written here before, whose entry never reached the sidebar, goes as well.
-    if (stored) await removeServerCopy(id, host.serverId);
-    return 'gone';
+    if (!stored) return 'gone';
+    // A copy written here before, whose entry never reached the sidebar, goes as well; it is
+    // listed first, so a delete that leaves it is made again.
+    joining();
+    return await deleteCopyOfDeleted(copy) ? 'gone' : 'staying';
   }
   requirePair(host.serverId, host.deviceId);
   joining();
@@ -894,8 +893,9 @@ const listConversations = (host: CloudTaskDeps) =>
  * leaves it to the next connection. A diskFull answer to the mirror leaves the copy as it is,
  * for a later connection. Then the conversations the restored backup shows here that this computer
  * holds no copy to write of go back to the cloud. The epoch and the deletion cursor are recorded
- * once every conversation is handled. `only` limits a pass that sends take-backs again to those
- * conversations.
+ * once every conversation is handled, unless the copy of a deleted conversation is still here
+ * (kept, or left to a delete of this computer under way): the next list then names its deletion
+ * again. `only` limits a pass that sends take-backs again to those conversations.
  */
 async function takeBackHeld(host: CloudTaskDeps, unreceived: Map<string, OutgoingMove>, only?: ReadonlySet<string>, delay = TAKE_BACK_RETRY_MS): Promise<void> {
   if (!only) {
@@ -915,17 +915,22 @@ async function takeBackHeld(host: CloudTaskDeps, unreceived: Map<string, Outgoin
     .filter(([, move]) => move.serverId === host.serverId && move.deviceId === host.deviceId).map(([id]) => id);
   const held = new Set([...Object.values(entries).filter(holdsWritableCopy).map(meta => meta.id), ...sentHere, ...unreceived.keys()]);
   const again = new Set<string>();
+  // A copy of a deleted conversation that is still here after its pass keeps the cursor where it
+  // was, so the next list names the deletion again.
+  let copyLeft = false;
   for (const id of held) {
     const { outgoing, incoming, installed } = useHandoffStore.getState();
     if ((only && !only.has(id)) || requests.has(id) || (outgoing[id] && !unreceived.has(id)) || incoming[id] || installed[id]) continue;
-    await takeBack(host, id, listed.get(id), deleted.has(id), unreceived.get(id), params.deletedSince === undefined).then(undefined, (error: unknown) => {
+    const left = await takeBack(host, id, listed.get(id), deleted.has(id), unreceived.get(id), params.deletedSince === undefined, epoch).then(undefined, (error: unknown) => {
       if (busy(error)) again.add(id);
       else logger.warn('A held conversation waits for the next connection', { conversationId: id, error: failureText(error) });
+      return false;
     });
+    if (left) copyLeft = true;
     requirePair(host.serverId, host.deviceId);
   }
   if (!only) await releaseUnheld(host, items, held);
-  if (epoch !== undefined) useHandoffStore.setState(({ epochs }) => ({ epochs: { ...epochs, [host.serverId]: { dataEpoch: epoch, deletedCursor } } }));
+  if (epoch !== undefined && !copyLeft) useHandoffStore.setState(({ epochs }) => ({ epochs: { ...epochs, [host.serverId]: { dataEpoch: epoch, deletedCursor } } }));
   if (!again.size) return;
   const { revision } = cloudConnection.getSnapshot();
   takeBackRetry = setTimeout(() => {
@@ -959,19 +964,22 @@ async function releaseUnheld(host: CloudTaskDeps, items: ListedConversation[], h
 }
 
 /** The conversation's place changed after the list the computer read: a new list decides it, once. */
-async function takeBackListedAgain(host: CloudTaskDeps, id: string, unreceived: OutgoingMove | undefined) {
+async function takeBackListedAgain(host: CloudTaskDeps, id: string, unreceived: OutgoingMove | undefined): Promise<boolean> {
+  const epoch = cloudConnection.connectionClock()?.hello.dataEpoch;
   const { items, deletedIds } = await host.call('conversations.list', {});
   requirePair(host.serverId, host.deviceId);
   const cloudId = serverConversationId(id, host.serverId);
-  await takeBack(host, id, items.find(item => item.id === cloudId), deletedIds.includes(cloudId), unreceived, true, true);
+  return takeBack(host, id, items.find(item => item.id === cloudId), deletedIds.includes(cloudId), unreceived, true, epoch, true);
 }
 
 /**
  * `complete`: the list named every deletion the server keeps, so a conversation it leaves out is
- * one the server does not hold. `listedAgain`: the list was read again after a refusal.
+ * one the server does not hold. `epoch`: the server's `dataEpoch` the list was read under.
+ * `listedAgain`: the list was read again after a refusal. Resolves whether the server deleted the
+ * conversation and its copy is still here: kept, or left to a delete of this computer under way.
  */
 async function takeBack(host: CloudTaskDeps, id: string, item: ListedConversation | undefined, deleted: boolean,
-    unreceived: OutgoingMove | undefined, complete: boolean, listedAgain = false) {
+    unreceived: OutgoingMove | undefined, complete: boolean, epoch: string | undefined, listedAgain = false): Promise<boolean> {
   const meta: ConversationEntry | undefined = (await loadIndex()).entries[id];
   const sent = useHandoffStore.getState().sent[id];
   const taken: TakenAway | undefined = unreceived && meta ? { ...unreceived, messageCount: meta.messageCount ?? 0 }
@@ -985,18 +993,19 @@ async function takeBack(host: CloudTaskDeps, id: string, item: ListedConversatio
     if (unreceived) finishUnreceived(id, unreceived, false);
   };
   if (deleted || !meta) {
-    // The server deleted a conversation this computer sent to the cloud and only shows a read-only
-    // copy of: the copy goes too. A copy this computer writes stays.
-    const copyOfDeleted = deleted && meta?.readOnly && !unreceived
-      && sent?.serverId === host.serverId && sent.deviceId === host.deviceId;
+    // The server deleted a conversation this computer sent to the cloud: its copy here goes too,
+    // by the rule of `deleteCopyOfDeleted`, which reads the copy's entry itself.
+    const copyOfDeleted = deleted && !unreceived && sent?.serverId === host.serverId && sent.deviceId === host.deviceId;
+    const cloudId = serverConversationId(id, host.serverId);
     // A delete of this computer that is under way does what is left here itself: it stops the
     // background commands of the conversation before it deletes it, and keeps what it needs for that.
-    if (deleted && confirmDeletionUnderWay(serverConversationId(id, host.serverId), host.serverId)) return;
-    // A copy whose background commands cannot be stopped stays, with its record, for the next list.
-    if (copyOfDeleted && useChatStore.getState().conversationIndex[id] && !await deleteCopyOfDeleted(id)) return;
+    if (deleted && confirmDeletionUnderWay(cloudId, host.serverId)) return true;
+    // A copy that stays (its background commands cannot be stopped) keeps its record for the next list.
+    const copy = { localId: id, cloudId, serverId: host.serverId, deviceId: host.deviceId, dataEpoch: epoch };
+    if (copyOfDeleted && !await deleteCopyOfDeleted(copy)) return true;
     setSent(id);
     if (unreceived) finishUnreceived(id, unreceived, false);
-    return;
+    return false;
   }
   if (!item) {
     // The server restored a backup taken before the conversation reached it: a conversation this
@@ -1004,22 +1013,22 @@ async function takeBack(host: CloudTaskDeps, id: string, item: ListedConversatio
     // makes it on the server again. A list without the deletions read earlier cannot tell a
     // conversation the server never held from one it deleted.
     if (taken || (complete && !meta.readOnly && mirrorAllowed(host.serverId, host.deviceId, serverConversationId(id, host.serverId)))) {
-      await continueHere(host, id, meta, taken, unreceived, listedAgain);
+      return continueHere(host, id, meta, taken, unreceived, listedAgain);
     }
-    return;
+    return false;
   }
   const here = item.location === 'device' && item.deviceId === host.deviceId;
   if (item.locationCurrent) {
     if (here) {
       // A read-only copy the server shows here: a take-back whose answer never arrived, or a
       // transfer the server never received.
-      if (meta.readOnly || unreceived) await continueHere(host, id, meta, taken, unreceived, listedAgain);
-      else setSent(id);
-      return;
+      if (meta.readOnly || unreceived) return continueHere(host, id, meta, taken, unreceived, listedAgain);
+      setSent(id);
+      return false;
     }
     await readOnly();
     if (item.location === 'device') setSent(id);
-    return;
+    return false;
   }
   // The place comes from the backup the server restored.
   const result = await host.call('handoff.reclaim', { conversationId: serverConversationId(id, host.serverId), clientRequestId: host.newRequestId() }).then(answer => answer, (error: unknown) => {
@@ -1027,9 +1036,10 @@ async function takeBack(host: CloudTaskDeps, id: string, item: ListedConversatio
     return undefined;
   });
   requirePair(host.serverId, host.deviceId);
-  if (!result) await takeBackListedAgain(host, id, unreceived);
-  else if ('state' in result) await readOnly();
-  else await continueHere(host, id, meta, taken, unreceived, listedAgain);
+  if (!result) return takeBackListedAgain(host, id, unreceived);
+  if (!('state' in result)) return continueHere(host, id, meta, taken, unreceived, listedAgain);
+  await readOnly();
+  return false;
 }
 
 /**
@@ -1096,17 +1106,14 @@ async function keepLocalCopyIfAhead(host: CloudTaskDeps, id: string, meta: Conve
  * list decides it.
  */
 async function continueHere(host: CloudTaskDeps, id: string, meta: ConversationEntry, taken: TakenAway | undefined,
-    unreceived: OutgoingMove | undefined, listedAgain: boolean) {
+    unreceived: OutgoingMove | undefined, listedAgain: boolean): Promise<boolean> {
   state(id, 'device');
   const mirrored = await mirrorReclaimedConversation(host.call, host, { ...meta, readOnly: false }).then(() => true, (error: unknown) => {
     if (listedAgain || !refused(error)) throw error;
     return false;
   });
   requirePair(host.serverId, host.deviceId);
-  if (!mirrored) {
-    await takeBackListedAgain(host, id, unreceived);
-    return;
-  }
+  if (!mirrored) return takeBackListedAgain(host, id, unreceived);
   // A copy this computer has written since holds the inputs already.
   if ((meta.readOnly || unreceived) && taken) {
     // An input the cloud received is a user message of the copy after the transfer, under the input's own id.
@@ -1122,6 +1129,7 @@ async function continueHere(host: CloudTaskDeps, id: string, meta: ConversationE
   setSent(id);
   // The conversation is written here again: it no longer shows a cloud task.
   useCloudTaskStore.getState().unlink(id);
+  return false;
 }
 
 async function recoverPending(host: CloudTaskDeps, checkingOutgoing: boolean): Promise<Map<string, OutgoingMove> | undefined> {

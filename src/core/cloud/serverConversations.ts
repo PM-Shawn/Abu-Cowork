@@ -1,6 +1,7 @@
 import { isConnectionLoss } from './bridge';
 import { cloudConnection } from './connection';
-import { isPairChange, joinServerConversation, removeServerCopy, showServerConversation } from './handoff';
+import { confirmDeletionUnderWay, deleteCopyOfDeleted } from './conversationDeletion';
+import { isPairChange, joinServerConversation, showServerConversation } from './handoff';
 import type { AutomationSession } from './scheduleLocation';
 import { forgetServerConversations, leaveCloud, readServerStarted, saveServerStarted, type ServerStartedRecord } from './serverStartedRecord';
 
@@ -21,7 +22,8 @@ let queue: Promise<unknown> = Promise.resolve();
  * differs from the one this computer read, or once the server's `dataEpoch` changed (a restored
  * backup); the new lines of a conversation that changes while this computer is connected arrive
  * with `conversation.lines`. A conversation counts as read only once its copy and its index entry
- * are in place. The copy of one the server deleted or no longer holds is removed here.
+ * are in place. The copy of one the server deleted or no longer holds is deleted here
+ * (`deleteCopyOfDeleted`); a copy that stays is tried again by the next showing.
  */
 export function showServerConversations(session: AutomationSession): Promise<void> {
   const run = queue.then(() => show(session), () => show(session));
@@ -66,7 +68,10 @@ async function show(session: AutomationSession): Promise<void> {
   const failures: unknown[] = [];
   let lost: unknown;
   for (const id of removing) {
-    const removed = await removeServerCopy(id, server.serverId).then(() => true, (error: unknown) => {
+    // A delete of this computer under way takes the copy once this list confirms it.
+    if (deleted.has(id)) confirmDeletionUnderWay(id, server.serverId);
+    const copy = { localId: id, cloudId: id, serverId: server.serverId, deviceId: server.deviceId, dataEpoch };
+    const removed = await deleteCopyOfDeleted(copy).then(undefined, (error: unknown) => {
       failures.push(error);
       return false;
     });
@@ -93,8 +98,9 @@ async function show(session: AutomationSession): Promise<void> {
     });
     // Without the connection the others cannot be read either.
     if (lost !== undefined) break;
-    // Not read while a move of it to this computer waits: the next showing reads it.
-    if (shown === undefined || shown === 'moving') continue;
+    // Not read while a move of it to this computer waits, or a copy the server no longer gives
+    // stayed here: it stays listed, and the next showing reads or deletes it.
+    if (shown === undefined || shown === 'moving' || shown === 'staying') continue;
     if (shown === 'gone') delete record.conversations[item.id];
     else record.conversations[item.id] = { revision: item.contentRevision, ...(shown === 'shown' ? {} : { hidden: true as const }) };
     saveServerStarted(server, record);

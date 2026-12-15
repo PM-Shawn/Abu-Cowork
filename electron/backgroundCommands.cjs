@@ -280,6 +280,9 @@ function createBackgroundCommands(deps) {
       exitCode: null,
       stopRequested: false,
       stop: null,
+      // Resolves once the launcher has exited: the launcher outlives every
+      // process of its group, so nothing of the command runs any more.
+      exited: null,
       settleOrder: null,
       output: createOutputBuffer(),
       stdoutDecoder: createStreamDecoder(legacyEncoding),
@@ -297,6 +300,11 @@ function createBackgroundCommands(deps) {
         throw new TypeError('background command attach: stop must be a function');
       }
       record.stop = stop;
+      record.exited = new Promise((resolve) => {
+        // A child that never started reports `close` without `exit`.
+        child.once('exit', resolve);
+        child.once('close', resolve);
+      });
       child.stdout.on('data', (chunk) => {
         if (records.has(record.id)) record.output.append(record.stdoutDecoder.write(chunk));
       });
@@ -354,7 +362,13 @@ function createBackgroundCommands(deps) {
     if (removed) changed(conversationId);
   }
 
-  function stopConversation(conversationId) {
+  /**
+   * Stops every command of the conversation and resolves once each of their
+   * processes has exited (the launcher forces its group down 2 s after the
+   * stop), so a caller that deletes the conversation afterwards leaves nothing
+   * of it running. The rows stay listed, as stopping, until then.
+   */
+  async function stopConversation(conversationId) {
     requireString(conversationId, 'conversationId');
     const rows = [...records.values()].filter((record) => record.conversationId === conversationId);
     if (rows.length === 0) return;
@@ -363,9 +377,12 @@ function createBackgroundCommands(deps) {
     for (const record of rows) {
       if (record.status === 'running' && record.stop) {
         record.stopRequested = true;
+        record.status = 'stopping';
+        changed(conversationId);
         record.stop();
       }
     }
+    await Promise.all(rows.map((record) => record.exited));
     for (const record of rows) records.delete(record.id);
     changed(conversationId);
   }

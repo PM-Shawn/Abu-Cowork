@@ -525,6 +525,7 @@ export function startCloudTaskWatch(
     if (received !== changes) return;
     received = undefined;
     if (!current(snapshot)) return;
+    const dataEpoch = connection.connectionClock()?.hello.dataEpoch;
     if (result) {
       const deleted = new Set(result.deletedIds);
       useCloudTaskStore.getState().setConversations(result.items, snapshot, changes.filter((event) => !deleted.has(event.conversationId)),
@@ -538,10 +539,12 @@ export function startCloudTaskWatch(
         if (confirmDeletionUnderWay(cloudId, deps.serverId)) continue;
         const localId = localIdForCloud(useCloudTaskStore.getState().links, cloudId, deps.serverId);
         if (localId === undefined) continue;
-        const entry = useChatStore.getState().conversationIndex[localId];
-        if (!entry) useCloudTaskStore.getState().forgetLocal(localId);
-        else if (entry.readOnly) await deleteCopyOfDeleted(localId);
-        else useCloudTaskStore.getState().unlink(localId);
+        // `deleteCopyOfDeleted` reads the copy's entry, in the sidebar or on disk, and keeps one this
+        // computer writes; a copy that stays keeps its link for the next list.
+        const copy = { localId, cloudId, serverId: deps.serverId, deviceId: deps.deviceId, dataEpoch };
+        if (!await deleteCopyOfDeleted(copy, connection)) continue;
+        if (useChatStore.getState().conversationIndex[localId]) useCloudTaskStore.getState().unlink(localId);
+        else useCloudTaskStore.getState().forgetLocal(localId);
       }
     }
     const store = useCloudTaskStore.getState();

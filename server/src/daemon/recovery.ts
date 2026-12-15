@@ -1,6 +1,7 @@
 import { join } from 'node:path';
 import type { RuntimeToolResult } from '@/core/agent/runtimeContinuation';
 import { TOOL_NAMES } from '@/core/tools/toolNames';
+import { isBrowserToolName } from '@/core/permissions/browserToolPolicy';
 import { conversationDirectory } from './runState';
 
 // The restart decision (tech plan §13). A run whose worker died with the server resumes
@@ -50,8 +51,9 @@ export interface InterruptedTurnDecision {
   uncertain: string[];
 }
 
-function interruptedResult(id: string, text: string): RuntimeToolResult {
-  return { id, result: text, error: true, duration: 0 };
+/** An interrupted browser call carries the failed status its result would have stated; no other tool states one. */
+function interruptedResult(call: { id: string; name: string }, text: string): RuntimeToolResult {
+  return { id: call.id, result: text, error: true, duration: 0, ...(isBrowserToolName(call.name) ? { metadata: { resultIsError: true } } : {}) };
 }
 
 export function decideInterruptedTurn(input: {
@@ -74,7 +76,7 @@ export function decideInterruptedTurn(input: {
     if (record?.result || input.waiting(call.id)) continue;
     const closed = input.closedBrowserPage?.(call.id);
     if (closed) {
-      records[call.id] = { ...record, result: interruptedResult(call.id, closed) };
+      records[call.id] = { ...record, result: interruptedResult(call, closed) };
       changed = true;
       continue;
     }
@@ -91,7 +93,7 @@ export function decideInterruptedTurn(input: {
         ? `${input.texts.commandInterrupted}\n${input.texts.commandOutputBefore}\n${output}`
         : `${input.texts.commandInterrupted}\n${input.texts.commandNoOutput}`;
     }
-    records[call.id] = { ...record, result: interruptedResult(call.id, text) };
+    records[call.id] = { ...record, result: interruptedResult(call, text) };
     changed = true;
   }
   if (!changed) return { state: input.state, changed, uncertain };

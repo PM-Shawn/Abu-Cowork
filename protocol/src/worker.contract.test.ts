@@ -127,6 +127,13 @@ describe('worker protocol rules', () => {
     expect(parseWorkerResult('ops.begin', { kind: 'completed', result: [{ type: 'text', text: 'done' }] }))
       .toEqual({ kind: 'completed', result: [{ type: 'text', text: 'done' }] });
     expect(() => parseWorkerResult('ops.begin', { kind: 'completed', result: 42 })).toThrow();
+    // The status a tool stated for its result is kept with the result and handed back with it.
+    const failed = { opId: 'op-1', result: 'The page changed before the action was sent.', isError: true };
+    expect(parseWorkerParams('ops.complete', failed)).toEqual(failed);
+    expect(parseWorkerResult('ops.begin', { kind: 'completed', result: 'Error: invalid field', isError: false }))
+      .toEqual({ kind: 'completed', result: 'Error: invalid field', isError: false });
+    expect(() => parseWorkerParams('ops.complete', { ...failed, isError: 'yes' })).toThrow();
+    expect(() => parseWorkerResult('ops.begin', { kind: 'completed', result: 'done', isError: 1 })).toThrow();
     expect(() => parseWorkerNotification('run.lines', { conversationId: 'c', fromLine: 0, lines: [{}] })).toThrow();
   });
 

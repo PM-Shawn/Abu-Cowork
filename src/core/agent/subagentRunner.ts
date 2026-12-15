@@ -594,7 +594,9 @@ async function handleToolInvoke(rawParams: unknown): Promise<unknown> {
     {
       ...buildTrustedSubagentToolContext(session, params.context as ToolExecutionContext | undefined),
       reportMetadata: (next) => {
-        if (next.fileReadOutcome) metadata = { fileReadOutcome: next.fileReadOutcome };
+        if (next.fileReadOutcome) metadata = { ...metadata, fileReadOutcome: next.fileReadOutcome };
+        // The tool's own verdict on its result travels with it to the sidecar's loop.
+        if (next.resultIsError !== undefined) metadata = { ...metadata, resultIsError: next.resultIsError };
       },
     },
   ));

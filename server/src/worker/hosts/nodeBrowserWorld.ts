@@ -392,7 +392,7 @@ export function createNodeBrowserWorld(options: {
       lifetime.abort(reason);
       abandoned.resolve();
       return answered;
-    } };
+    }, answered: () => answered };
   }
   /** `limitMs`: how long the action itself may run in the page. */
   /**
@@ -428,7 +428,10 @@ export function createNodeBrowserWorld(options: {
         return value;
       } finally { answered(); }
     }, limitMs + ACTION_MARGIN_MS);
-    return Object.freeze({ id, result: operation.result, async cancel(reason: unknown = new Error('Browser action cancelled before dispatch')): Promise<void> {
+    return Object.freeze({ id, result: operation.result,
+      /** Whether the page has answered the action; an answered action has only its navigation wait left. */
+      answered: operation.answered,
+      async cancel(reason: unknown = new Error('Browser action cancelled before dispatch')): Promise<void> {
       // An action the page already answered has nothing left to cancel; only its navigation wait ends.
       if (operation.abandon(reason) || !issued) return;
       const [sent] = await Promise.allSettled([evaluate(`if (globalThis.__ABU_ELECTRON_BROWSER_RUNTIME__?.referenceBase === ${options.referenceBase}) globalThis.__ABU_ELECTRON_BROWSER_RUNTIME__.cancelAction(${JSON.stringify(id)})`)]);

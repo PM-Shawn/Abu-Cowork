@@ -10,6 +10,7 @@ import CloudTaskWait from './CloudTaskWait';
 import TakeoverButton from './TakeoverButton';
 import { cloudConnection } from '@/core/cloud/connection';
 import { isTakeoverWaitingFor } from '@/core/cloud/takeover';
+import { runFailureText } from '@/core/cloud/runFailure';
 import {
   abandonCloudSend,
   cloudRunStatusLabel,
@@ -81,7 +82,14 @@ function RunState({ conversation, onArrivedWithoutFocus, composerAnswerRef }: {
   if (conversation.status === 'running' || conversation.status === 'retrying') {
     return <InlineMessage tone="success">{t.cloud.handedOff}</InlineMessage>;
   }
-  if (conversation.status === 'failed') return <InlineMessage tone="danger">{t.cloud.runFailed}</InlineMessage>;
+  if (conversation.status === 'failed') {
+    return (
+      <InlineMessage tone="danger">
+        <div>{t.cloud.runFailed}</div>
+        {conversation.reason && <div>{runFailureText(conversation.reason)}</div>}
+      </InlineMessage>
+    );
+  }
   if (conversation.status === 'finished' || conversation.status === 'stopped') {
     return <InlineMessage tone="info">{t.cloud.runEnded}</InlineMessage>;
   }

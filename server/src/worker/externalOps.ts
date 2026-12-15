@@ -14,6 +14,14 @@ export interface ExternalCall {
   input: Record<string, unknown>;
 }
 
+/** What a tool states about the result of its operation while `execute` runs. */
+export interface StatedResult {
+  /** The tool's own status for the result. */
+  isError?: boolean;
+  /** The result is one the daemon held for the call; `execute` did not run. */
+  reused?: true;
+}
+
 const USER_TEXT_LIMIT = 500;
 
 export function externalInputDigest(input: Record<string, unknown>): string {
@@ -37,23 +45,39 @@ function recordingFailure(cause: unknown): never {
  * Records the operation before it runs and its result before the loop saves
  * progress. A result the daemon already holds for this call is reused, so a
  * resumed run never repeats a completed operation.
+ *
+ * `stated` holds the status a tool states for its result while `execute` runs. It is recorded
+ * with the result, and a reused result fills it with the status recorded then.
  */
 export async function runExternalOperation(daemon: Pick<DaemonChannel, 'request'>, call: ExternalCall,
-  execute: () => Promise<ToolResult>): Promise<ToolResult> {
+  execute: () => Promise<ToolResult>, stated?: StatedResult): Promise<ToolResult> {
   const params = daemonMethods['ops.begin'].params.safeParse({
     toolUseId: call.toolUseId, toolName: call.toolName, inputDigest: externalInputDigest(call.input), userText: describeExternalCall(call),
   });
-  if (!params.success) return `Error: Invalid operation: ${params.error.issues[0].message}`;
+  if (!params.success) {
+    if (stated) stated.isError = true;
+    return `Error: Invalid operation: ${params.error.issues[0].message}`;
+  }
   const operation = await daemon.request('ops.begin', params.data).then(undefined, recordingFailure);
-  if (operation.kind === 'completed') return operation.result;
+  if (operation.kind === 'completed') {
+    if (stated) {
+      stated.reused = true;
+      if (operation.isError !== undefined) stated.isError = operation.isError;
+    }
+    return operation.result;
+  }
   const result = await execute().then(undefined, (error: unknown) => {
     if (isDaemonError(error, WORKER_ERROR_CODES.outcomeUnknown)) {
       return enterWait(daemon, 'outcome', call.toolUseId, { opId: operation.opId, userText: describeExternalCall(call) });
     }
-    if (isDaemonError(error, WORKER_ERROR_CODES.requestDenied) && error instanceof Error) return `Error: ${error.message}`;
+    if (isDaemonError(error, WORKER_ERROR_CODES.requestDenied) && error instanceof Error) {
+      if (stated) stated.isError = true;
+      return `Error: ${error.message}`;
+    }
     throw error;
   });
-  await daemon.request('ops.complete', { opId: operation.opId, result }).then(undefined, recordingFailure);
+  await daemon.request('ops.complete', { opId: operation.opId, result, ...(stated?.isError !== undefined ? { isError: stated.isError } : {}) })
+    .then(undefined, recordingFailure);
   return result;
 }
 

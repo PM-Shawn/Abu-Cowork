@@ -88,6 +88,11 @@ export type UnifiedStep = {
   // Delegate (subagent) support
   agentName?: string;
   childSteps?: UnifiedStep[];
+  /**
+   * The status is a verdict on the tool result, so the result text is not read for it again: a subagent's
+   * step carries the subagent's own verdict, a step built from a conversation record the status the call recorded.
+   */
+  statusIsVerdict?: true;
   /** Child of a run_agent_batch step: which batch task (member) produced it. */
   batchTask?: BatchTaskRef;
 };
@@ -284,6 +289,7 @@ function convertWorkflowStep(
     toolName: step.toolName,
     toolInput: step.toolInput,
     toolResult: step.toolResult,
+    ...(step.recordedStatus ? { statusIsVerdict: true as const } : {}),
   };
 }
 
@@ -311,7 +317,7 @@ export function convertExecutionStep(
     detailBlocks: step.detailBlocks,
     executionId: step.executionId,
     agentName: step.agentName,
-    childSteps: step.childSteps?.map((child) => convertExecutionStep(child, locale, backgroundCommands)),
+    childSteps: step.childSteps?.map((child) => ({ ...convertExecutionStep(child, locale, backgroundCommands), statusIsVerdict: true as const })),
     batchTask: step.batchTask,
   };
 }
@@ -641,7 +647,11 @@ export function TaskStepItem({ step, showConnector, hasLaterToolStep, locale, t,
     if (step.completionMessage) return step.completionMessage;
     if (isCompleted && step.toolName && step.toolInput && step.toolResult) {
       const executionTime = step.duration;
-      return generateCompletionMessage(step.toolName, step.toolInput, step.toolResult, locale, executionTime, { exitCode });
+      // A finished step whose status is a verdict on its result succeeded. Elsewhere the step's
+      // result block holds the recorded status: a tool that reported success keeps a result block.
+      const succeeded = step.statusIsVerdict === true
+        || step.detailBlocks?.some((block) => block.id === `${step.id}-result` && block.type !== 'error');
+      return generateCompletionMessage(step.toolName, step.toolInput, step.toolResult, locale, executionTime, { exitCode, succeeded });
     }
     return null;
   }, [step, isCompleted, locale, exitCode]);

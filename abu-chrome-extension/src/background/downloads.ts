@@ -453,6 +453,8 @@ export function downloadResultFor(record: OwnedDownload | null): Record<string, 
   }
   const done = record.state === 'complete';
   return {
+    // A download that ended without its file is a failed action; one still running is not.
+    ...(done || record.state === 'in_progress' ? {} : { success: false }),
     started: true,
     complete: done,
     download: {

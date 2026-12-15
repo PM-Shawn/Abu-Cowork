@@ -601,6 +601,68 @@ describe('wait condition parsing', () => {
   });
 });
 
+describe('result status', () => {
+  const extractText = async (response: { success: boolean; data?: unknown; error?: string }) => {
+    const { registered, transport } = collectTools();
+    (transport.send as unknown as ReturnType<typeof vi.fn>).mockResolvedValue(response);
+    return registered.find((t) => t.name === 'extract_text')!.handler({ tabId: 7 });
+  };
+
+  it('marks a refused or failed action as an error in the MCP result', async () => {
+    await expect(extractText({ success: false, error: 'The page changed before the action was sent.' })).resolves.toEqual({
+      content: [{ type: 'text', text: 'Error: The page changed before the action was sent.' }],
+      isError: true,
+    });
+  });
+
+  it('keeps page text that begins with Error: a successful result', async () => {
+    await expect(extractText({ success: true, data: 'Error: invalid field' })).resolves.toEqual({
+      content: [{ type: 'text', text: 'Error: invalid field' }],
+    });
+  });
+
+  it('marks a wait the page answered as timed out as an error', async () => {
+    const { registered, transport } = collectTools();
+    const message = 'Timed out after 100ms waiting for "appear" — no element matches.';
+    (transport.send as unknown as ReturnType<typeof vi.fn>).mockResolvedValue({
+      success: true, data: { success: false, message, timedOut: true, elapsed: 100, observed: 'no element matches' },
+    });
+    const result = await registered.find((t) => t.name === 'wait_for')!
+      .handler({ tabId: 7, condition: '{"type":"appear","locator":{"css":"#never"}}', timeout: 100 });
+    expect(result).toEqual({ content: [{ type: 'text', text: `Error: ${message}` }], isError: true });
+  });
+
+  it('keeps a script whose own value holds success: false a successful run', async () => {
+    const { registered, transport } = collectTools('built-in');
+    (transport.send as unknown as ReturnType<typeof vi.fn>).mockResolvedValue({ success: true, data: { success: false, rows: 0 } });
+    const result = await registered.find((t) => t.name === 'execute_js')!.handler({ tabId: 7, code: 'return report()' });
+    expect(result).toEqual({ content: [{ type: 'text', text: JSON.stringify({ success: false, rows: 0 }, null, 2) }] });
+  });
+
+  it('answers a script that returned no value with text an MCP result can carry', async () => {
+    const { registered, transport } = collectTools('built-in');
+    (transport.send as unknown as ReturnType<typeof vi.fn>).mockResolvedValue({ success: true, data: undefined });
+    const result = await registered.find((t) => t.name === 'execute_js')!.handler({ tabId: 7, code: 'void 0' });
+    expect(result).toEqual({ content: [{ type: 'text', text: 'The action completed and returned no value.' }] });
+  });
+
+  it('marks a tab the browser kept open for the user as an error', async () => {
+    const { registered, transport } = collectTools('built-in');
+    const message = 'The tab was not closed (requires_user_action). This page belongs to the user or is being retained. Leave it open for the user to close.';
+    (transport.send as unknown as ReturnType<typeof vi.fn>).mockResolvedValue({
+      success: true, data: { success: false, status: 'requires_user_action', message },
+    });
+    const result = await registered.find((t) => t.name === 'close_tab')!.handler({ tabId: 7 });
+    expect(result).toEqual({ content: [{ type: 'text', text: `Error: ${message}` }], isError: true });
+  });
+
+  it('marks an upload without an approved file list as an error', async () => {
+    const { registered } = collectTools();
+    const result = await registered.find((t) => t.name === 'upload_file')!.handler({ tabId: 7, target: '{"css":"input"}', files: '[{"path":"/Users/me/report.xlsx"}]' });
+    expect(result).toMatchObject({ isError: true });
+  });
+});
+
 describe('find', () => {
   const callFind = async (query: string, limit?: number) => {
     const { registered, transport } = collectTools();
@@ -729,7 +791,8 @@ describe('batch', () => {
     return { success: true, data: { windows: [{ tabs: [{ tabId: 7, url }] }] } };
   }
 
-  function collectBatch() {
+  /** `answer` gives the browser's reply to a step; a step it leaves alone succeeds. */
+  function collectBatch(answer?: (action: string, payload: Record<string, unknown>) => { success: boolean; data?: unknown; error?: string } | undefined) {
     const registered: RegisteredTool[] = [];
     const server = {
       tool(
@@ -753,7 +816,7 @@ describe('batch', () => {
       send: async (action: string, payload?: Record<string, unknown>) => {
         sent.push({ action, payload: payload ?? {} });
         if (action === 'get_tabs') return tabsOn('https://erp.example.com/form');
-        return { success: true, data: { success: true, message: 'ok' } };
+        return answer?.(action, payload ?? {}) ?? { success: true, data: { success: true, message: 'ok' } };
       },
       getConnectionError: () => 'not connected',
     } as unknown as BrowserTransport;
@@ -798,6 +861,35 @@ describe('batch', () => {
     expect(result.remainingSteps).toBe(0);
     expect(result.stopped).toBeUndefined();
     expect(result.origin).toBe('https://erp.example.com');
+  });
+
+  it('marks a run that stopped at a failed step as an error, and a complete run not', async () => {
+    const failing = collectBatch((action, payload) => action === 'fill' && payload.value === '张三'
+      ? { success: false, error: 'No element matches the locator.' } : undefined);
+    const stopped = await failing.batch.handler({ tabId: 7, steps: twoFieldsAndSubmit }, {}) as {
+      content: Array<{ text: string }>; isError?: boolean;
+    };
+    expect(JSON.parse(stopped.content[0].text)).toMatchObject({ stopped: 'step-failed', failedStep: { index: 1 }, remainingSteps: 1 });
+    expect(stopped.isError).toBe(true);
+
+    const complete = await collectBatch().batch.handler({ tabId: 7, steps: twoFieldsAndSubmit }, {}) as { isError?: boolean };
+    expect(complete.isError).toBeUndefined();
+  });
+
+  it('stops at a step the page answered with success: false', async () => {
+    const message = 'Timed out after 100ms waiting for "appear" — no element matches.';
+    const { batch, sent } = collectBatch((action) => action === 'wait_for'
+      ? { success: true, data: { success: false, message, timedOut: true, elapsed: 100 } } : undefined);
+    const steps = JSON.stringify([
+      { action: 'wait_for', condition: { type: 'appear', locator: { css: '#never' } }, timeout: 100 },
+      { action: 'click', locator: { css: '#submit' } },
+    ]);
+    const result = await batch.handler({ tabId: 7, steps }, {}) as { content: Array<{ text: string }>; isError?: boolean };
+    expect(JSON.parse(result.content[0].text)).toMatchObject({
+      stopped: 'step-failed', failedStep: { index: 0, action: 'wait_for', error: message }, remainingSteps: 1,
+    });
+    expect(result.isError).toBe(true);
+    expect(sent.map((step) => step.action)).not.toContain('click');
   });
 
   it('pins the run to the origin the GATE approved, not to wherever the tab is now', async () => {

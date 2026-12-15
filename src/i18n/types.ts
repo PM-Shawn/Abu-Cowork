@@ -4722,6 +4722,7 @@ export interface TranslationDict {
     runFailedWatchLimitReached: string;
     runFailedWatchTooLarge: string;
     runStoppedRestoredElsewhere: string;
+    runFailedEnvironmentLost: string;
     management: {
       storage: string;
       folders: string;

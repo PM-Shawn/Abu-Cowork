@@ -9,6 +9,8 @@ import { cloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
 import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore, type CloudSendState } from '@/stores/cloudTaskStore';
 import { useRunLocationStore } from '@/stores/runLocationStore';
+import { runFailureReason } from '@abu/protocol';
+import { runFailureText } from '@/core/cloud/runFailure';
 import CloudTaskStatus from './CloudTaskStatusCard';
 import ConversationLocationBadge from './ConversationLocationBadge';
 
@@ -120,7 +122,7 @@ describe('CloudTaskStatus', () => {
     setLanguage(locale);
     const store = useCloudTaskStore.getState();
     store.link(LOCAL_ID, 'cloud-1', PAIRED.server!.serverId);
-    const wait ={ conversationId: 'cloud-1', state: 'waiting', waitingFor: 'localStep' } as const;
+    const wait = { conversationId: 'cloud-1', state: 'waiting', waitingFor: 'localStep' } as const;
     store.applyRunState({ ...wait, pendingDetail: { reason: `  ${reason}  ` } });
     renderStatus();
     expect(screen.getByRole('status')).toContainElement(screen.getByText(label));
@@ -133,6 +135,30 @@ describe('CloudTaskStatus', () => {
     act(() => store.applyRunState({ ...wait, waitingFor: 'login', pendingDetail: { site: 'example.org', reason } }));
     expect(screen.getByRole('status')).toHaveTextContent('example.org');
     expect(screen.queryByText(reason)).toBeNull();
+  });
+
+  it('shows after 出错了 the reason the server named for a failed run, and 出错了 alone without one', () => {
+    useCloudTaskStore.getState().link(LOCAL_ID, 'cloud-1', PAIRED.server!.serverId);
+    useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', state: 'running' });
+    renderStatus();
+    const status = () => screen.getByTestId('cloud-task-status');
+    for (const reason of runFailureReason.options) {
+      act(() => useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', runId: 'r1', state: 'failed', reason }));
+      expect(status()).toHaveTextContent(`出错了${runFailureText(reason)}`);
+    }
+
+    act(() => useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', state: 'running' }));
+    act(() => useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', runId: 'r2', state: 'failed' }));
+    expect(status().textContent).toBe('出错了');
+  });
+
+  it('shows the reason of a failed run the conversation list reports', () => {
+    useCloudTaskStore.getState().link(LOCAL_ID, 'cloud-1', PAIRED.server!.serverId);
+    useCloudTaskStore.getState().setConversations([{
+      id: 'cloud-1', title: '整理', location: 'cloud', locationCurrent: true, status: 'failed', updatedAt: 1, reason: 'environmentLost',
+    }]);
+    renderStatus();
+    expect(screen.getByTestId('cloud-task-status')).toHaveTextContent(`出错了${runFailureText('environmentLost')}`);
   });
 
   it('offers 在云端浏览器里接管 beside a wait for a sign-in, a verification or a payment, and opens it for the cloud conversation', () => {

@@ -1017,7 +1017,7 @@ describe('writable layer removal', () => {
       expect(command).toHaveBeenLastCalledWith(['rm', '--force', 'a'.repeat(64)]);
       approve(service, runId);
       await advance(0, service);
-      expect(service.run(runId)).toMatchObject({ state: 'failed', error: expect.stringContaining('Environment parameters changed') });
+      expect(service.run(runId)).toMatchObject({ state: 'failed', environment_loss: 'changed', error: 'environmentLost' });
       status.mockRestore();
       destroy.mockRestore();
       const next = service.enqueue({ conversationId: id, source: 'user', message: 'Next', hidden: false });
@@ -1059,8 +1059,7 @@ describe('writable layer removal', () => {
       await advance(0, service);
       approve(service, runId);
       await advance(0, service);
-      expect(service.run(runId)).toMatchObject({ state: 'failed', environment_loss: loss, env_state: 'none',
-        error: expect.stringContaining(loss === 'foreign' ? 'Environment ownership changed' : 'Environment parameters changed') });
+      expect(service.run(runId)).toMatchObject({ state: 'failed', environment_loss: loss, env_state: 'none', error: 'environmentLost' });
       expect(allocation(id)).toBeUndefined();
       if (loss === 'changed') expect(destroy).toHaveBeenCalledExactlyOnceWith(id, recorded);
       else expect(destroy).not.toHaveBeenCalled();
@@ -1079,9 +1078,9 @@ describe('writable layer removal', () => {
     const log = vi.spyOn(console, 'error').mockImplementation(() => {});
     approve(f.service, runId);
     await advance();
-    expect(f.service.run(runId)).toMatchObject({ state: 'failed', env_state: 'none', environment_loss: 'foreign' });
-    expect(f.service.run(runId).error).toContain('Environment ownership changed');
-    expect(log).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(runId), id, expect.objectContaining({ message: 'Environment ownership changed' }));
+    expect(f.service.run(runId)).toMatchObject({ state: 'failed', env_state: 'none', environment_loss: 'foreign', error: 'environmentLost' });
+    expect(f.published).toContainEqual(expect.objectContaining({ type: 'run.state', conversationId: id,
+      payload: { conversationId: id, runId, state: 'failed', reason: 'environmentLost' } }));    expect(log).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(runId), id, expect.objectContaining({ message: 'Environment ownership changed' }));
     expect(allocation(id)).toBeUndefined();
     expect(destroy).not.toHaveBeenCalled();
     expect(command).not.toHaveBeenCalled();
@@ -1101,8 +1100,7 @@ describe('writable layer removal', () => {
       await advance();
 
       const recorded = { workspace: original.workspace, imageKind: original.imageKind, imageVersion: original.imageVersion };
-      expect(f.service.run(runId)).toMatchObject({ state: 'failed', env_state: 'none', environment_loss: 'changed' });
-      expect(f.service.run(runId).error).toContain('Environment parameters changed');
+      expect(f.service.run(runId)).toMatchObject({ state: 'failed', env_state: 'none', environment_loss: 'changed', error: 'environmentLost' });
       expect(destroy).toHaveBeenCalledExactlyOnceWith(id, recorded);
       expect(command).toHaveBeenCalledExactlyOnceWith(['rm', '--force', inspected.Id]);
       expect(allocation(id)).toBeUndefined();
@@ -1126,8 +1124,7 @@ describe('writable layer removal', () => {
       approve(f.service, runId);
       await advance();
 
-      expect(f.service.run(runId)).toMatchObject({ state: 'failed', env_state: 'none', environment_loss: 'foreign' });
-      expect(f.service.run(runId).error).toContain('Environment ownership changed');
+      expect(f.service.run(runId)).toMatchObject({ state: 'failed', env_state: 'none', environment_loss: 'foreign', error: 'environmentLost' });
       expect(f.store.db.prepare('SELECT * FROM run_queue').all()).toEqual([]);
       expect(allocation(id)).toBeUndefined();
       expect(destroy).not.toHaveBeenCalled();
@@ -1224,7 +1221,7 @@ it('refuses a missing layer inside recreation and allows a fresh run', async () 
   await advance();
   expect(existsSync(marker)).toBe(false);
   expect(f.service.run(runId)).toMatchObject({
-    state: 'failed', environment_loss: 'missing', env_state: 'none', error: expect.stringContaining('Environment is missing'),
+    state: 'failed', environment_loss: 'missing', env_state: 'none', error: 'environmentLost',
   });
   expect(workers).toHaveLength(1);
   const next = f.service.enqueue({ conversationId: id, source: 'user', message: 'New task', hidden: false });
@@ -1264,7 +1261,7 @@ it.each(['suspend', 'restart', 'reclaimed', 'measure', 'halt'] as const)(
       if (service.run(runId).state === 'waiting') approve(service);
       await advance(0, service);
       expect(service.run(runId)).toMatchObject({
-        state: 'failed', env_state: 'none', environment_loss: 'missing', error: expect.stringContaining('Environment is missing'),
+        state: 'failed', env_state: 'none', environment_loss: 'missing', error: 'environmentLost',
       });
       expect(workers).toHaveLength(1);
       const next = service.enqueue({ conversationId: id, source: 'user', message: 'New task', hidden: false });
@@ -3155,7 +3152,7 @@ it('keeps a missing layer distinct from a reclaimed one when another run checks 
     f.sync.ready = true;
     service.settingsSynced();
     await advance(0, service);
-    expect(service.run(runId)).toMatchObject({ state: 'failed', error: expect.stringContaining('Environment is missing') });
+    expect(service.run(runId)).toMatchObject({ state: 'failed', environment_loss: 'missing', error: 'environmentLost' });
     expect(create).not.toHaveBeenCalled();
     expect(workers).toHaveLength(1);
   });

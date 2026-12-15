@@ -169,12 +169,13 @@ function createScriptBlock(stepId: string, toolName: string, toolInput: Record<s
   return null;
 }
 
-function createResultBlock(stepId: string, result: string, toolName: string, locale: string = 'zh'): DetailBlock {
+function createResultBlock(stepId: string, result: string, toolName: string, locale: string = 'zh', reportedSuccess = false): DetailBlock {
   const isZh = locale.startsWith('zh');
   const maxLength = 1000;
   const isTruncated = result.length > maxLength;
-  // Detect real tool errors using shared utility (prefix match, not full-text search)
-  const isError = isToolResultError(result);
+  // A tool that stated its success is taken at its word; otherwise detect real tool
+  // errors using shared utility (prefix match, not full-text search)
+  const isError = !reportedSuccess && isToolResultError(result);
 
   // Check if result is structured JSON (for web_search, MCP tools, etc.)
   let parsedItems: DetailBlock['parsedItems'];
@@ -484,7 +485,7 @@ export class EventRouter {
           });
         }
       }
-      const resultBlock = createResultBlock(stepId, result, step.toolName, this.locale);
+      const resultBlock = createResultBlock(stepId, result, step.toolName, this.locale, event.reportedSuccess === true);
       this.deps.executionStore.addDetailBlock(execution.id, stepId, resultBlock);
     }
 
@@ -547,7 +548,11 @@ export class EventRouter {
         id: step.toolCallId,
         name: step.toolName,
         input: step.toolInput,
-        result: `Error: ${error}`,
+        // A failure the tool stated reaches the model marked as an error, in its "Error:" form
+        // written once. Every other failure keeps the form it always had.
+        ...(event.reportedFailure
+          ? { result: isToolResultError(error) ? error : `Error: ${error}`, isError: true }
+          : { result: `Error: ${error}` }),
       });
     }
   }

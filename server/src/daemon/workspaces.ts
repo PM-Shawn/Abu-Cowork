@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { lstatSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { methods, portablePathKey, RpcErrorCode } from '@abu/protocol';
+import { methods, portablePathKey, RpcErrorCode, runFailureReason } from '@abu/protocol';
 import type { z } from 'zod';
 import { CLOUD_ATTACHMENT_DIR, CLOUD_WORKSPACE, isAttachmentName, messageWithAttachments } from '@/core/cloud/attachments';
 import type { MethodRouter, SessionRegistry } from '../link/session';
@@ -204,6 +204,13 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
       }>;
       const positions = new Map(queuePositions(store).map((entry) => [entry.conversationId, entry.position]));
       const waitingRun = store.db.prepare("SELECT id FROM runs WHERE conversation_id = ? AND state = 'waiting'");
+      // Runs are numbered as they are created; an end time can go back with the server clock.
+      const lastRun = store.db.prepare('SELECT state, error FROM runs WHERE conversation_id = ? ORDER BY rowid DESC LIMIT 1');
+      const failureReason = (conversationId: string) => {
+        const run = lastRun.get(conversationId) as { state: string; error: string | null } | undefined;
+        const reason = runFailureReason.safeParse(run?.state === 'failed' ? run.error : undefined);
+        return reason.success ? { reason: reason.data } : {};
+      };
       return rows.map((row) => {
         const goal = row.location === 'cloud' ? readConversationGoal(store, row.id) : null;
         return {
@@ -221,6 +228,7 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
           ...(row.location === 'cloud' && row.status === 'queued' ? { queuePosition: positions.get(row.id) } : {}),
           ...(row.location === 'cloud' && row.status === 'waiting'
             ? currentWait(store, (waitingRun.get(row.id) as { id: string }).id) : {}),
+          ...(row.location === 'cloud' && row.status === 'failed' ? failureReason(row.id) : {}),
           ...(row.workspace_kind ? { workspaceKind: row.workspace_kind } : {}),
           ...(row.workspace_kind === 'cloudFolder' && row.workspace_id ? { cloudFolderId: row.workspace_id } : {}),
           ...(row.origin_device_id

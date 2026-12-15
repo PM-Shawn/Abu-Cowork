@@ -82,6 +82,7 @@ import { matchesToolName } from '../skill/toolFilter';
 import { withOfferedToolsHint } from '../tools/offeredToolsHint';
 import { createLogger } from '../logging/logger';
 import { isToolResultError } from './toolResultErrors';
+import { isBrowserToolName } from '../permissions/browserToolPolicy';
 import { scanMemoryFiles, loadMemoryIndex } from '../memdir/scan';
 import { deriveRunInteractionMode } from './runInteractionMode';
 import { createMalformedToolCallGuard, MALFORMED_TOOL_CALL_NUDGE } from './malformedToolCallGuard';
@@ -1570,11 +1571,16 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
           id: string;
           result: string;
           resultContentToken?: ActiveToolResultToken;
+          /** The verdict a browser tool stated on its result; absent for every other tool. */
+          reportedError?: boolean;
         }> => {
           if (signal?.aborted) {
             return { id: tc.id, result: getI18n().chat.subagent.cancelled };
           }
           if (continuation?.assertActive) await checkRuntimeActive(() => continuation.assertActive!(), signal!);
+          // A browser call that is refused before it runs, or breaks off, has failed: it carries
+          // the status its result would have stated.
+          const failed = isBrowserToolName(tc.name) ? { reportedError: true } : {};
           // A model may emit a tool_use it was never offered. The advertised
           // schema is not an execution boundary, so recheck the frozen roster.
           if (!offeredToolNames.has(tc.name)) {
@@ -1585,20 +1591,29 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
                 tc.name,
                 [...offeredToolNames],
               ),
+              ...failed,
             };
           }
           // Name-level roster filtering cannot express input constraints such
           // as run_command(npm run *); enforce those at dispatch time. Shared
           // with the post-hook re-check so both apply the same rules.
           const boundaryError = checkDispatchToolBoundary(agent, options.allowedTools, tc.name, tc.input, runStanding);
-          if (boundaryError) return { id: tc.id, result: boundaryError };
+          if (boundaryError) return { id: tc.id, result: boundaryError, ...failed };
           // Denylist checked at execution too, not just when the tool list
           // was assembled: the model can name a tool that was never offered.
           if (options.blockedTools?.some((pattern) => matchesToolName(tc.name, pattern))) {
-            return { id: tc.id, result: `Error: tool "${tc.name}" is blocked for this agent run` };
+            return { id: tc.id, result: `Error: tool "${tc.name}" is blocked for this agent run`, ...failed };
           }
 
+          // A browser server's verdict on its result (MCP `isError`). Only browser calls get
+          // `reportMetadata`: file tools prepare a change record whenever it is there.
+          let reportedError: boolean | undefined;
           const subagentToolContext: ToolExecutionContext = {
+            ...(isBrowserToolName(tc.name) ? {
+              reportMetadata: (metadata: ToolExecutionMetadata) => {
+                if (metadata.resultIsError !== undefined) reportedError = metadata.resultIsError;
+              },
+            } : {}),
             operationOwner: options.operationOwner,
             workspacePath,
             conversationId: options.parentConversationId,
@@ -1647,7 +1662,7 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
           } as PreToolCallEvent);
           if (preEvent?.blocked) {
             if (preEvent.blockReason) {
-              return { id: tc.id, result: `Error: ${preEvent.blockReason}` };
+              return { id: tc.id, result: `Error: ${preEvent.blockReason}`, ...failed };
             }
             return { id: tc.id, result: getI18n().chat.subagent.hookBlocked };
           }
@@ -1658,7 +1673,7 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
           // executed, otherwise a hook could turn an allowed command into an
           // out-of-bound one after the first check above.
           const postHookBoundaryError = checkDispatchToolBoundary(agent, options.allowedTools, tc.name, effectiveInput, runStanding);
-          if (postHookBoundaryError) return { id: tc.id, result: postHookBoundaryError };
+          if (postHookBoundaryError) return { id: tc.id, result: postHookBoundaryError, ...failed };
           if (continuation && !savedInput) {
             toolRecord(tc.id).input = structuredClone(effectiveInput);
             await saveProgress!();
@@ -1693,11 +1708,11 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
               toolInput: effectiveInput,
               abortSignal: signal,
               result,
-              error: false,
+              error: reportedError ?? false,
               durationMs,
               toolContext: subagentToolContext,
             });
-            return { id: tc.id, result, resultContentToken };
+            return { id: tc.id, result, resultContentToken, ...(reportedError !== undefined ? { reportedError } : {}) };
           } catch (err) {
             if (isRuntimeControlSignal(err)) throw err;
             if (toolInvoker.failureMode === 'terminate') {
@@ -1718,7 +1733,7 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
               durationMs,
               toolContext: subagentToolContext,
             });
-            return { id: tc.id, result };
+            return { id: tc.id, result, ...failed };
           }
         };
       const runToolCall = continuation ? async (tc: ToolCall) => {
@@ -1727,12 +1742,14 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
           const token = activeRichResults.admit(entry.result.resultContent);
           entry.result.resultContent = activeRichResults.get(token);
           activeRichResults.bindRelease(token, () => { if (entry.result) delete entry.result.resultContent; });
-          return { id: tc.id, result: entry.result.result, resultContentToken: token };
+          const reportedError = entry.result.metadata?.resultIsError;
+          return { id: tc.id, result: entry.result.result, resultContentToken: token, ...(reportedError !== undefined ? { reportedError } : {}) };
         }
         const started = Date.now();
         const value = await performToolCall(tc);
         entry.result = { id: tc.id, result: value.result, resultContent: activeRichResults.get(value.resultContentToken),
-          duration: Date.now() - started, error: isToolResultError(value.result) };
+          duration: Date.now() - started, error: value.reportedError ?? isToolResultError(value.result),
+          ...(value.reportedError !== undefined ? { metadata: { resultIsError: value.reportedError } } : {}) };
         activeRichResults.bindRelease(value.resultContentToken, () => { if (entry.result) delete entry.result.resultContent; });
         await saveProgress!();
         return value;
@@ -1774,9 +1791,11 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
         // strings (and tool-execution wrapper failures as `Error executing
         // tool "…":`), so this child-tool channel must keep the legacy prefix
         // contract. B3 only structures the enclosing SubagentResult terminal.
-        const isError = r.status === 'rejected' || isToolResultError(result);
+        // A browser call's own verdict comes first: page text can begin with "Error:".
+        const reportedError = r.status === 'fulfilled' ? r.value.reportedError : undefined;
+        const isError = r.status === 'rejected' || (reportedError ?? isToolResultError(result));
         onProgress?.({ type: 'tool-end', id: tc.id, toolName: tc.name, result, error: isError, resultContent });
-        return { id: tc.id, name: tc.name, input: tc.input, result, resultContent, resultContentToken };
+        return { id: tc.id, name: tc.name, input: tc.input, result, resultContent, resultContentToken, reportedError };
       }));
 
       onProgress?.({
@@ -1796,13 +1815,17 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
         const tc = assistantMsg.toolCalls?.find((t) => t.id === entry.id);
         if (tc) {
           tc.result = entry.result;
+          // Only a tool that stated its verdict sets the flag the model input reads.
+          if (entry.reportedError !== undefined) tc.isError = entry.reportedError;
           if (entry.resultContent) tc.resultContent = entry.resultContent;
         }
       }
 
       // Append tool results as context (preserve id for API tool_use/tool_result pairing)
       assistantMsg.toolCallsForContext = toolResultEntries.map(
-        ({ id, name, input, result, resultContent }) => ({ id, name, input, result, resultContent })
+        ({ id, name, input, result, resultContent, reportedError }) => ({
+          id, name, input, result, resultContent, ...(reportedError !== undefined ? { isError: reportedError } : {}),
+        })
       );
 
       // Bind the ledger to BOTH canonical in-run projections. Later admission

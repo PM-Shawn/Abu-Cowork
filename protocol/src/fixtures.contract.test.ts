@@ -153,8 +153,18 @@ describe('RPC validation', () => {
   it('accepts a failure reason on a failed run only', () => {
     const failed = { conversationId: 'c1', state: 'failed', reason: 'settingsNotSynced' };
     expect(events['run.state'].parse(failed)).toEqual(failed);
+    expect(events['run.state'].parse({ ...failed, reason: 'environmentLost' })).toEqual({ ...failed, reason: 'environmentLost' });
     expect(events['run.state'].safeParse({ ...failed, state: 'finished' }).success).toBe(false);
     expect(events['run.state'].safeParse({ ...failed, reason: 'somethingElse' }).success).toBe(false);
+  });
+
+  it('lists the failure reason of a failed cloud task only', () => {
+    const item = { id: 'c1', title: 'Report', location: 'cloud', locationCurrent: true, status: 'failed', updatedAt: 1, reason: 'environmentLost' };
+    const listed = (entry: Record<string, unknown>) => methods['conversations.list'].result.safeParse({ items: [entry], deletedIds: [], deletedCursor: 0 }).success;
+    expect(listed(item)).toBe(true);
+    expect(listed({ ...item, status: 'finished' })).toBe(false);
+    expect(listed({ ...item, location: 'device' })).toBe(false);
+    expect(listed({ ...item, reason: 'somethingElse' })).toBe(false);
   });
 
   it.each([

@@ -1230,6 +1230,26 @@ describe('subagentRunner', () => {
       d.resolve({ text: 'done', toolCallCount: 1, turnCount: 1, tokenUsage: { input: 0, output: 0 }, duration: 1 });
       await runPromise;
     });
+    it.each([true, false])('returns the result status %s a browser tool reported', async (resultIsError) => {
+      getSidecarStatus.mockReturnValue('running');
+      const d = deferred<unknown>();
+      sidecarRequestMock.mockReturnValue(d.promise);
+      getAllToolsMock.mockReturnValue([
+        { name: 'abu-browser__extract_text', description: 'reads the page', inputSchema: { type: 'object', properties: {} }, execute: async () => 'x' },
+      ]);
+      const { runSubagent } = await importFresh();
+      const runPromise = runSubagent({ agent: { ...agent, tools: ['abu-browser__extract_text'] }, task: 'read the page' });
+      executeAnyToolMock.mockImplementationOnce(async (_name, _input, _confirm, _permission, context) => {
+        context.reportMetadata({ resultIsError });
+        return 'Error: invalid field';
+      });
+      const runId = (sidecarRequestMock.mock.calls[0][1] as { runId: string }).runId;
+      const handler = onSidecarRequest.mock.calls.find((call) => call[0] === 'tool.invoke')![1] as (params: unknown) => Promise<unknown>;
+      expect(await handler({ runId, toolName: 'abu-browser__extract_text', input: { tabId: 1 }, context: {} }))
+        .toEqual({ result: 'Error: invalid field', metadata: { resultIsError } });
+      d.resolve({ text: 'done', toolCallCount: 1, turnCount: 1, tokenUsage: { input: 0, output: 0 }, duration: 1 });
+      await runPromise;
+    });
     it('threads the ORIGINAL session callbacks (commandConfirmCallback/filePermissionCallback) into executeAnyTool', async () => {
       getSidecarStatus.mockReturnValue('running');
       const d = deferred<unknown>();

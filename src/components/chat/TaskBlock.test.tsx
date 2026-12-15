@@ -8,11 +8,14 @@ import { ThinkingStatusLine } from './ThinkingStatusLine';
 import RowMountProvider from './RowMountProvider';
 import { getI18n, getLocale, format, initLanguage } from '@/i18n';
 import { snapshotExecutionSteps, snapshotToExecutionSteps } from '@/core/agent/executionSnapshot';
+import { createEventRouter } from '@/core/agent/eventRouter';
+import { createInProcessExecutionPort } from '@/core/agent/ports/executionPort';
+import { useTaskExecutionStore } from '@/stores/taskExecutionStore';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import { usePreviewStore } from '@/stores/previewStore';
 import { getToolLabel } from '@/utils/toolLabels';
 import type { DetailBlock, ExecutionStep } from '@/types/execution';
-import type { WorkflowStep } from '@/utils/workflowExtractor';
+import { extractWorkflowSteps, type WorkflowStep } from '@/utils/workflowExtractor';
 import type { FileChange } from '@/types/fileChange';
 import type { ToolViewRecord } from './toolViews/toolViewRecords';
 
@@ -406,6 +409,59 @@ describe('TaskBlock — one spinner per block', () => {
     expect(stepRow('Step failed').querySelector('svg.lucide-circle-x')).not.toBeNull();
     expect(stepRow('Step failed').querySelector('svg.text-danger')).not.toBeNull();
     expect(document.querySelector('[data-ds-spinner]')).toBeNull();
+  });
+
+  it('says a finished browser read succeeded when the page text begins with Error:', () => {
+    const result = 'Error: invalid field';
+    render(
+      <TaskBlock
+        executionSteps={[execCommandStep('s1', 'Read the page', {
+          type: 'tool', status: 'completed', toolName: 'abu-browser__extract_text', toolInput: { tabId: 1 }, toolResult: result,
+          detailBlocks: [{ id: 's1-result', stepId: 's1', type: 'result', label: 'Result', labelKey: 'result', content: result, isTruncated: false, isExpanded: false }],
+        })]}
+        isActive={false}
+      />,
+    );
+    fireEvent.click(screen.getAllByRole('button')[0]);
+    const row = screen.getByText('Result').closest('.flex.items-start') as HTMLElement;
+    expect(row.querySelector('svg.lucide-circle-check')).not.toBeNull();
+    const zh = getLocale().startsWith('zh');
+    expect(within(row).queryByText(zh ? '执行失败' : 'Failed')).toBeNull();
+    expect(within(row).getByText(zh ? '执行成功' : 'Completed successfully')).toBeInTheDocument();
+  });
+
+  it('says a recorded browser read succeeded before its step records arrive, when the page text begins with Error:', () => {
+    // A cloud conversation whose step records are not there yet shows its calls from the conversation record.
+    const steps = extractWorkflowSteps([
+      { id: 'tc1', name: 'abu-browser__extract_text', input: { tabId: 1 }, result: 'Error: invalid field', isError: false },
+    ]);
+    render(<TaskBlock steps={steps} isActive={false} />);
+    fireEvent.click(screen.getAllByRole('button')[0]);
+    const zh = getLocale().startsWith('zh');
+    expect(document.querySelector('svg.lucide-circle-check')).not.toBeNull();
+    expect(screen.queryByText(zh ? '执行失败' : 'Failed')).toBeNull();
+    expect(screen.getByText(zh ? '执行成功' : 'Completed successfully')).toBeInTheDocument();
+  });
+
+  it('says a finished browser read of a subagent succeeded when the page text begins with Error:', () => {
+    // The child step ends the way a subagent's tool-end reaches the page: through the event router into the store.
+    const child = execCommandStep('child-1', 'Read the page', {
+      type: 'tool', toolName: 'abu-browser__extract_text', toolInput: { tabId: 1 }, toolCallId: 'sub-read',
+    });
+    const parent = execCommandStep('parent-1', 'Delegate', { type: 'delegate', toolName: 'delegate_to_agent', childSteps: [child] });
+    useTaskExecutionStore.setState({ executions: { 'exec-1': {
+      id: 'exec-1', conversationId: 'conv-1', loopId: 'loop-1', status: 'running', startTime: 0, plannedSteps: [], planParsed: false, steps: [parent],
+    } }, loopIdIndex: { 'loop-1': 'exec-1' } });
+    createEventRouter({ executionStore: createInProcessExecutionPort() }, 'en-US')
+      .completeChildStep('loop-1', 'parent-1', 'child-1', 'Error: invalid field', false);
+    const steps = useTaskExecutionStore.getState().executions['exec-1'].steps;
+    expect(steps[0].childSteps?.[0]).toMatchObject({ status: 'completed', toolResult: 'Error: invalid field' });
+
+    render(<TaskBlock executionSteps={steps} isActive />);
+    const zh = getLocale().startsWith('zh');
+    expect(screen.queryByText(zh ? '执行失败' : 'Failed')).toBeNull();
+    expect(screen.getByText(zh ? '执行成功' : 'Completed successfully')).toBeInTheDocument();
+    useTaskExecutionStore.setState({ executions: {}, loopIdIndex: {} });
   });
 });
 

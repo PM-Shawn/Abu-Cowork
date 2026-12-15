@@ -280,6 +280,8 @@ export type RunFailureReason = z.output<typeof runFailureReason>;
  * error of an automation occurrence that came due before then.
  */
 export const SETTINGS_NOT_SYNCED: RunFailureReason = 'settingsNotSynced';
+/** `runs.error` of a run whose environment was lost (`environment_loss` names which way). */
+const ENVIRONMENT_LOST: RunFailureReason = 'environmentLost';
 
 /** A run that cannot start for a reason the desktop words itself, from `run.state`. */
 class RunRefusal extends Error {
@@ -1842,8 +1844,9 @@ export class RunService {
     const loss = this.run(runId).environment_loss;
     if (loss) console.error(log, conversationId, new Error(environmentLossMessage[loss], { cause: error }));
     else console.error(log, error);
-    const reason = loss ? environmentLossMessage[loss] : error instanceof Error ? error.message : String(error);
-    const message = error instanceof RunRefusal ? error.reason : `The run could not start: ${reason}${this.stderrTail(attempt)}`;
+    const reason = error instanceof Error ? error.message : String(error);
+    const message = loss ? ENVIRONMENT_LOST
+      : error instanceof RunRefusal ? error.reason : `The run could not start: ${reason}${this.stderrTail(attempt)}`;
     this.store.detached(() => this.end(runId, 'error', { error: message, endTexts: attempt.endTexts }));
   }
 
@@ -2276,7 +2279,8 @@ export class RunService {
         });
       case 'ops.complete':
         requireActiveAttempt();
-        completeOperation(this.store, { runId, opId: params.opId as string, result: params.result });
+        completeOperation(this.store, { runId, opId: params.opId as string, result: params.result,
+          ...(typeof params.isError === 'boolean' ? { isError: params.isError } : {}) });
         return { ok: true };
       case 'wait.enter': {
         requireActiveAttempt();
@@ -2692,9 +2696,9 @@ export class RunService {
       this.suspend(run.id);
       return;
     }
-    const loss = this.run(run.id).environment_loss;
-    if (loss) {
-      return invalid(new Error(environmentLossMessage[loss]));
+    if (this.run(run.id).environment_loss) {
+      this.end(run.id, 'error', { error: ENVIRONMENT_LOST });
+      return;
     }
     this.store.transaction(() => this.queueContinuation(this.run(run.id)));
   }

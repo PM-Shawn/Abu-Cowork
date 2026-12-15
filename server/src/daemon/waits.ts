@@ -250,7 +250,7 @@ export function cancelPending(store: Store, runId: string): void {
  */
 export function beginOperation(store: Store, input: {
   runId: string; conversationId: string; toolUseId: string; toolName: string; inputDigest: string; userText: string; confirmedText: string;
-}): { kind: 'execute'; opId: string } | { kind: 'completed'; result: unknown } {
+}): { kind: 'execute'; opId: string } | { kind: 'completed'; result: unknown; isError?: boolean } {
   return store.transaction(() => {
     const row = store.db.prepare('SELECT * FROM external_ops WHERE tool_use_id = ?').get(input.toolUseId) as unknown as OpRow | undefined;
     if (!row) {
@@ -262,7 +262,7 @@ export function beginOperation(store: Store, input: {
     if (row.conversation_id !== input.conversationId || row.input_digest !== input.inputDigest) {
       throw new WorkerRequestFailure(-32602, 'This tool use was recorded with another input');
     }
-    if (row.state === 'completed') return { kind: 'completed', result: JSON.parse(row.result!) as unknown };
+    if (row.state === 'completed') return { kind: 'completed', ...storedResult(JSON.parse(row.result!) as unknown) };
     if (row.state === 'resolved' && row.resolution === 'completed') return { kind: 'completed', result: input.confirmedText };
     if (row.state === 'resolved' && row.resolution === 'retry') {
       store.db.prepare(`UPDATE external_ops SET state = 'started', resolution = NULL, result = NULL, completed_at = NULL,
@@ -273,9 +273,21 @@ export function beginOperation(store: Store, input: {
   });
 }
 
-export function completeOperation(store: Store, input: { runId: string; opId: string; result: unknown }): void {
+/**
+ * A tool result is text or a list of content blocks. One whose tool stated its status is stored
+ * as `{ result, isError }`, a form no tool result has.
+ */
+function storedResult(stored: unknown): { result: unknown; isError?: boolean } {
+  if (typeof stored !== 'object' || stored === null || Array.isArray(stored)) return { result: stored };
+  const { result, isError } = stored as { result: unknown; isError: unknown };
+  if (typeof isError !== 'boolean') throw new Error('A stored operation result has no valid status');
+  return { result, isError };
+}
+
+export function completeOperation(store: Store, input: { runId: string; opId: string; result: unknown; isError?: boolean }): void {
+  const stored = input.isError === undefined ? input.result : { result: input.result, isError: input.isError };
   const changed = store.db.prepare(`UPDATE external_ops SET state = 'completed', result = ?, completed_at = ?, revision = revision + 1
-    WHERE id = ? AND run_id = ? AND state = 'started'`).run(JSON.stringify(input.result), store.now(), input.opId, input.runId);
+    WHERE id = ? AND run_id = ? AND state = 'started'`).run(JSON.stringify(stored), store.now(), input.opId, input.runId);
   if (changed.changes === 0) throw new WorkerRequestFailure(-32602, 'Operation is not waiting for its result');
 }
 

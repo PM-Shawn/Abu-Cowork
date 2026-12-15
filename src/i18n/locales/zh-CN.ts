@@ -3884,6 +3884,7 @@ const zhCN: TranslationDict = {
     runFailedWatchLimitReached: '服务器能同时监听的文件夹已经用完，已停止监听。请减少监听的文件夹，再暂停并重新开启这个触发器。',
     runFailedWatchTooLarge: '监听的文件夹里文件和子文件夹太多，已停止监听。请改为监听其中更小的文件夹。',
     runStoppedRestoredElsewhere: '服务器恢复了较早的备份，这个对话已经在电脑上继续，云端的这次运行已停止。',
+    runFailedEnvironmentLost: '云端没能从中断的地方接着做这个任务。再发一条消息就会继续，任务文件夹和对话记录都还在。',
     management: {
       storage: '占用空间',
       folders: '云端文件夹',

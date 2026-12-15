@@ -51,7 +51,7 @@ afterEach(async () => {
   fixture.dispose();
 });
 
-it('lists the queue position and the oldest pending item of a waiting cloud run', async () => {
+it('lists the queue position and the oldest pending item of a waiting cloud run, and the reason of a failed one', async () => {
   const insert = fixture.store.db.prepare(`INSERT INTO conversations (id, title, location, location_epoch, device_id, origin_device_id, origin_path,
     workspace_kind, workspace_id, status, write_back_pending, created_at, updated_at)
     VALUES (?, ?, ?, CASE WHEN ? THEN ${DATA_EPOCH_SQL} ELSE 'before-the-restore' END, ?, ?, ?, ?, ?, ?, ?, 1, ?)`);
@@ -84,8 +84,26 @@ it('lists the queue position and the oldest pending item of a waiting cloud run'
   fixture.store.db.prepare(`INSERT INTO questions (id, run_id, conversation_id, tool_use_id, prompt, revision, state, created_at)
     VALUES ('question-1', 'run-4', 'conversation-4', 'tool-2', ?, 0, 'pending', 2)`)
     .run(JSON.stringify({ payload: { questions: [{ question: 'Which folder?' }] } }));
+  fixture.store.db.prepare("INSERT INTO runs (id, conversation_id, source, state, ended_at, error) VALUES ('run-7', 'conversation-7', 'user', 'failed', 1, 'environmentLost')").run();
 
   expect(await session.client.call('conversations.list', listRequest.params)).toEqual(listed.result);
+});
+
+it('lists the reason of the last run of a failed cloud task, as its run.state named it', async () => {
+  const conversation = fixture.store.db.prepare(`INSERT INTO conversations (id, title, location, workspace_kind, status, created_at, updated_at)
+    VALUES (?, 'Report', 'cloud', 'empty', 'failed', 1, 1)`);
+  const run = fixture.store.db.prepare("INSERT INTO runs (id, conversation_id, source, state, ended_at, error) VALUES (?, ?, 'user', 'failed', ?, ?)");
+  conversation.run('lost');
+  // The later run ended at an earlier time: the server clock was set back between the two.
+  run.run('lost-1', 'lost', 2, 'lowSpace');
+  run.run('lost-2', 'lost', 1, 'environmentLost');
+  conversation.run('worded');
+  run.run('worded-1', 'worded', 1, 'The run could not start: the worker exited with code 1');
+
+  const { items } = await session.client.call('conversations.list', {});
+  expect(items.find(item => item.id === 'lost')).toMatchObject({ status: 'failed', reason: 'environmentLost' });
+  expect(items.find(item => item.id === 'worded')).toMatchObject({ status: 'failed' });
+  expect(items.find(item => item.id === 'worded')).not.toHaveProperty('reason');
 });
 
 it('lists the shared results and takes the shared receipt from the computer the task came from', async () => {

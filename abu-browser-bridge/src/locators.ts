@@ -178,6 +178,9 @@ export function approvedFileId(value: unknown): number | string | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 }
 
+/** The most files one upload attaches. */
+export const MAX_UPLOAD_FILES = 10;
+
 /**
  * Read the approved list, or `null` when it is absent / unreadable.
  *
@@ -189,7 +192,7 @@ export function approvedFileId(value: unknown): number | string | undefined {
  */
 export function parseApprovedUploadFiles(raw: unknown): ApprovedUploadFile[] | null {
   const decoded = typeof raw === 'string' ? safeJson(raw) : raw;
-  if (!Array.isArray(decoded) || decoded.length === 0 || decoded.length > 10) return null;
+  if (!Array.isArray(decoded) || decoded.length === 0 || decoded.length > MAX_UPLOAD_FILES) return null;
   const out: ApprovedUploadFile[] = [];
   let total = 0;
   for (const entry of decoded) {
@@ -251,6 +254,8 @@ export function validateUploadFilesArgument(raw: unknown): void {
   if (!Array.isArray(decoded) || decoded.length === 0) {
     throw new Error('`files` must be a non-empty JSON array like [{"path": "/abs/path/report.xlsx"}]');
   }
+  // The approved list holds as many files; a longer argument could never be sent.
+  if (decoded.length > MAX_UPLOAD_FILES) throw new Error(`\`files\` holds at most ${MAX_UPLOAD_FILES} files`);
   for (const entry of decoded) {
     const path = typeof entry === 'string'
       ? entry

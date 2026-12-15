@@ -1642,6 +1642,8 @@ export const useChatStore = create<ChatStore>()(
               tc.result = result;
               if (resultContent) tc.resultContent = resultContent;
               if (isError) tc.isError = true;
+              // A success the tool stated is kept as one: the text of its result may begin with "Error:".
+              else if (metadata?.resultIsError === false) tc.isError = false;
               if (hideScreenshot != null) tc.hideScreenshot = hideScreenshot;
               tc.isExecuting = false;
               if (metadata?.computerStep) tc.computerStep = metadata.computerStep;

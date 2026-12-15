@@ -51,7 +51,8 @@ interface Fixture {
   store: DaemonStore;
 }
 
-async function fixture(answer: (call: ModelCall, index: number) => ModelAnswer | Promise<ModelAnswer>): Promise<Fixture & { model: Awaited<ReturnType<typeof startFakeModel>> }> {
+async function fixture(answer: (call: ModelCall, index: number) => ModelAnswer | Promise<ModelAnswer>,
+  modelId = 'test-model'): Promise<Fixture & { model: Awaited<ReturnType<typeof startFakeModel>> }> {
   const model = await startFakeModel(answer);
   cleanups.push(model.close);
   const root = await fs.realpath(await fs.mkdtemp(path.join(scratch, 'run-')));
@@ -67,10 +68,10 @@ async function fixture(answer: (call: ModelCall, index: number) => ModelAnswer |
   settings.providers = [{
     id: 'test-provider', source: 'custom', name: 'Test provider', enabled: true,
     apiFormat: 'openai-compatible', baseUrl: model.baseUrl, apiKey: 'worker-secret-marker', status: 'verified', sortOrder: 0,
-    models: [{ id: 'test-model', name: 'Test model', capabilities: ['tool_use'], contextWindow: 64000 }],
+    models: [{ id: modelId, name: 'Test model', capabilities: ['tool_use'], contextWindow: 64000 }],
     declaredCapabilities: { supportsTools: true, supportsImages: false },
   }];
-  settings.activeModel = { providerId: 'test-provider', modelId: 'test-model' };
+  settings.activeModel = { providerId: 'test-provider', modelId };
   settings.agentMaxTurns = 10;
   settings.contextWindowSize = 64000;
   settings.maxOutputTokens = 2048;
@@ -83,7 +84,7 @@ async function fixture(answer: (call: ModelCall, index: number) => ModelAnswer |
   const start: WorkerStartParams = {
     runId: 'run-1', conversationId: 'conversation-1', mode: 'new',
     history: { source: 'ledger', ledgerWatermark: 0 }, message: 'Do the task.', hidden: false,
-    permissionMode: 'standard', model: { providerId: 'test-provider', modelId: 'test-model' },
+    permissionMode: 'standard', model: { providerId: 'test-provider', modelId },
     envId: 'env-1', deviceTools: [], serverTools: [],
   };
   return {
@@ -120,9 +121,20 @@ function toolResults(call: ModelCall): Record<string, string> {
     .map(message => [names.get(message.tool_call_id ?? '') ?? '', typeof message.content === 'string' ? message.content : JSON.stringify(message.content)]));
 }
 
+/** The last state of a tool call in the conversation lines the worker sent. */
+function recordedCall(attempt: WorkerAttempt, id: string): { result?: string; isError?: boolean } | undefined {
+  const lines = requestsOf(attempt, 'run.lines') as Array<{ lines: Array<{ toolCalls?: Array<{ id: string; result?: string; isError?: boolean }> }> }>;
+  return lines.flatMap(request => request.lines).flatMap(line => line.toolCalls ?? []).filter(call => call.id === id).at(-1);
+}
+
+/** A tool result as its JSON report; a failed call reaches the model with `Error: ` before the report. */
+function reportOf(result: string): Record<string, unknown> {
+  return JSON.parse(result.startsWith('Error: ') ? result.slice('Error: '.length) : result) as Record<string, unknown>;
+}
+
 /** The tab the model's create_tab opened, from any later call. */
 function openedTab(call: ModelCall): number {
-  return (JSON.parse(toolResults(call)['abu-browser__create_tab']) as { tabId: number }).tabId;
+  return reportOf(toolResults(call)['abu-browser__create_tab']).tabId as number;
 }
 
 function methods(attempt: WorkerAttempt): string[] {
@@ -340,8 +352,10 @@ async function ownedChromium(root: string, args: string[] = [], observer?: Brows
 async function chromiumWorker(answer: Parameters<typeof fixture>[0], onWait: (params: Record<string, unknown>) => void,
   /** Answers a request before the defaults; undefined leaves it to them. */
   decide?: (request: WorkerRequest) => InterceptAnswer | undefined | Promise<InterceptAnswer | undefined>,
-  chromiumArgs: string[] = [], config: BrowserPermissionConfig = createBrowserPermissionConfig(), observer?: BrowserCdpObserver) {
-  const run = await fixture(answer);
+  chromiumArgs: string[] = [], config: BrowserPermissionConfig = createBrowserPermissionConfig(), observer?: BrowserCdpObserver,
+  /** The id the run's model has; its family decides the model profile. */
+  modelId = 'test-model') {
+  const run = await fixture(answer, modelId);
   const { pipe, relay } = await ownedChromium(run.root, chromiumArgs, observer);
   let asked = false;
   const options = run.options({ start: { permissionMode: 'autonomous' }, intercept: async (request): Promise<InterceptAnswer> => {
@@ -664,7 +678,8 @@ describe('worker', () => {
     expect(waits).toEqual([expect.objectContaining({ kind: 'payment', toolUseId: expect.any(String), placedBefore: false,
       detail: expect.objectContaining({ site: 'localhost', origin: site.embedded }) })]);
     expect(toolResults(run.model.calls[2])['abu-browser__snapshot']).toContain('Place order');
-    expect(toolResults(run.model.calls[3])['abu-browser__click']).toBe('The person declined the browser step.');
+    expect(toolResults(run.model.calls[3])['abu-browser__click']).toBe('Error: The person declined the browser step.');
+    expect(recordedCall(attempt, 'place')).toMatchObject({ result: 'The person declined the browser step.', isError: true });
     expect(requested).not.toContain('/paid');
     expect(requested).not.toContain('/placed');
   }, 30_000);
@@ -703,7 +718,7 @@ describe('worker', () => {
     expect(waits).toEqual([{ params: expect.objectContaining({ kind: 'payment', detail: expect.objectContaining({ site: '127.0.0.1', origin: site.page }) }),
       paidBefore: [] }]);
     expect(toolResults(run.model.calls[2])['abu-browser__snapshot']).toContain('Place order');
-    expect(toolResults(run.model.calls[3])['abu-browser__click']).toBe('The person declined the browser step.');
+    expect(toolResults(run.model.calls[3])['abu-browser__click']).toBe('Error: The person declined the browser step.');
     expect(requested.filter(url => url.startsWith('/paid'))).toEqual([]);
   }, 30_000);
 
@@ -814,7 +829,9 @@ describe('worker', () => {
       return 'Finished.';
     }, () => {}, allowActions);
     expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
-    const opening = `The page is still opening ${site.page}/hang. Observe it again later; do not replay the action that opened it.`;
+    // The observation did not happen: the call fails, and the model reads it in the error form.
+    const opening = `Error: The page is still opening ${site.page}/hang. Observe it again later; do not replay the action that opened it.`;
+    expect(recordedCall(attempt, 'look')).toMatchObject({ isError: true });
     expect(toolResults(run.model.calls[3])['abu-browser__snapshot']).toBe(opening);
     expect(toolResults(run.model.calls[4])['abu-browser__get_tabs']).toMatch(new RegExp(`"url":\\s*"${site.page}/"`));
     expect(toolResults(run.model.calls[5])['abu-browser__extract_text']).toBe(opening);
@@ -842,7 +859,7 @@ describe('worker', () => {
     expect(JSON.parse(toolResults(run.model.calls[3])['abu-browser__click'])).toMatchObject({ success: true,
       navigation: `The action was sent and the page is still opening ${site.page}/hang. Observe it again later; do not replay the action.` });
     expect(toolResults(run.model.calls[4])['abu-browser__snapshot'])
-      .toBe(`The page is still opening ${site.page}/hang. Observe it again later; do not replay the action that opened it.`);
+      .toBe(`Error: The page is still opening ${site.page}/hang. Observe it again later; do not replay the action that opened it.`);
   }, 90_000);
 
   /** A page whose button asks to confirm a delete; the page reports the answer to the server. */
@@ -886,6 +903,412 @@ describe('worker', () => {
       + 'nothing else until it is answered. Read it with get_dialog and answer it with handle_dialog first.');
     expect(JSON.parse(toolResults(run.model.calls[4])['abu-browser__handle_dialog'])).toMatchObject({ handled: true, action: 'dismiss' });
     await expect.poll(() => requested).toContain('/answer?false');
+    expect(recordedCall(attempt, 'look')).toMatchObject({ isError: true });
+    expect(recordedCall(attempt, 'answer')?.isError).not.toBe(true);
+  }, 60_000);
+
+  it('records a page read whose text begins with Error: as a read that succeeded', async () => {
+    const site = await twoSiteServer((_url, response) => { response.end('<title>Form</title><p>Error: invalid field</p>'); });
+    const { run, attempt } = await chromiumWorker((call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/' } }] };
+      if (index === 1) return { calls: [{ id: 'read', name: 'abu-browser__extract_text', input: { tabId: openedTab(call) } }] };
+      return 'Finished.';
+    }, () => {}, allowActions);
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(toolResults(run.model.calls[2])['abu-browser__extract_text']).toBe('Error: invalid field');
+    // The conversation record keeps the success the browser tool stated, which the text alone does not carry.
+    expect(recordedCall(attempt, 'read')).toMatchObject({ result: 'Error: invalid field', isError: false });
+  }, 60_000);
+
+  it('records a click the person did not approve as failed, and the click never reaches the page', async () => {
+    const requested: string[] = [];
+    const site = await twoSiteServer((url, response) => {
+      requested.push(url);
+      if (url === '/') response.end('<title>Drafts</title><button id="del" onclick="new Image().src = \'/deleted\'">Delete</button>');
+      else response.writeHead(204).end();
+    });
+    const config = createBrowserPermissionConfig();
+    config.sites[site.page] = { ...emptyBrowserSiteRule(), browse: 'ask' };
+    const { run, attempt } = await chromiumWorker((call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/' } }] };
+      if (index === 1) return { calls: [{ id: 'del', name: 'abu-browser__click', input: { tabId: openedTab(call), locator: '{"css":"#del"}' } }] };
+      return 'Finished.';
+    }, () => {}, request => request.method === 'approvals.lookup' && String(request.params.toolUseId).includes(':')
+      ? { result: { decision: String(request.params.toolUseId).startsWith('del:') ? 'deny' : 'allow' } } : undefined, [], config);
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(toolResults(run.model.calls[2])['abu-browser__click']).toBe('Error: The person declined the browser action.');
+    expect(recordedCall(attempt, 'del')).toMatchObject({ result: 'The person declined the browser action.', isError: true });
+    expect(requested).not.toContain('/deleted');
+  }, 60_000);
+
+  it('records a batch that stopped at a failed step as failed', async () => {
+    const site = await twoSiteServer((_url, response) => { response.end('<title>Form</title><input id="name"><button id="go">Go</button>'); });
+    const { run, attempt } = await chromiumWorker((call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/' } }] };
+      if (index === 1) {
+        return { calls: [{ id: 'form', name: 'abu-browser__batch', input: { tabId: openedTab(call), steps: JSON.stringify([
+          { action: 'fill', locator: { css: '#name' }, value: 'alice' },
+          { action: 'fill', locator: { css: '#missing' }, value: 'example' },
+          { action: 'click', locator: { css: '#go' } },
+        ]) } }] };
+      }
+      return 'Finished.';
+    }, () => {}, allowActions);
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    const reply = toolResults(run.model.calls[2])['abu-browser__batch'];
+    expect(reply.startsWith('Error: ')).toBe(true);
+    expect(reportOf(reply)).toMatchObject({ stopped: 'step-failed', completedSteps: [{ index: 0, action: 'fill', ok: true }],
+      failedStep: { index: 1, action: 'fill' }, remainingSteps: 1 });
+    expect(recordedCall(attempt, 'form')).toMatchObject({ isError: true });
+  }, 60_000);
+
+  it('answers a script that returns no value, and a click whose arguments the tool does not take before anything is recorded', async () => {
+    const site = await twoSiteServer((_url, response) => { response.end('<title>Form</title><button id="go">Go</button>'); });
+    const { run, attempt } = await chromiumWorker((call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/' } }] };
+      if (index === 1) return { calls: [{ id: 'quiet', name: 'abu-browser__execute_js', input: { tabId: openedTab(call), code: 'void 0' } }] };
+      if (index === 2) return { calls: [{ id: 'bare', name: 'abu-browser__click', input: { tabId: openedTab(call) } }] };
+      if (index === 3) return { calls: [{ id: 'empty', name: 'abu-browser__click', input: { tabId: openedTab(call), locator: '{}' } }] };
+      return 'Finished.';
+    }, () => {}, allowActions);
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(toolResults(run.model.calls[2])['abu-browser__execute_js']).toBe('The action completed and returned no value.');
+    expect(recordedCall(attempt, 'quiet')?.isError).not.toBe(true);
+    expect(toolResults(run.model.calls[3])['abu-browser__click']).toMatch(/^Error: Invalid arguments for abu-browser__click: /);
+    expect(recordedCall(attempt, 'bare')).toMatchObject({ isError: true });
+    // A locator that names nothing passes the argument's type and is refused by the tool's own reading of it.
+    expect(toolResults(run.model.calls[4])['abu-browser__click']).toMatch(/^Error: Invalid arguments for abu-browser__click: /);
+    expect(recordedCall(attempt, 'empty')).toMatchObject({ isError: true });
+    const begun = requestsOf(attempt, 'ops.begin').map(params => params.toolUseId);
+    expect(begun).not.toContain('bare');
+    expect(begun).not.toContain('empty');
+  }, 60_000);
+
+  it('records a script that waits for a dialog as an answered call that did not fail', async () => {
+    const site = await twoSiteServer((_url, response) => { response.end('<title>Form</title><p>Ready</p>'); });
+    const { run, attempt } = await chromiumWorker((call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/' } }] };
+      const tabId = openedTab(call);
+      if (index === 1) return { calls: [{ id: 'js', name: 'abu-browser__execute_js', input: { tabId, code: "alert('Continue'); throw new Error('operation failed');" } }] };
+      if (index === 2) return { calls: [{ id: 'answer', name: 'abu-browser__handle_dialog', input: { tabId, action: 'accept' } }] };
+      if (index === 3) return { calls: [{ id: 'look', name: 'abu-browser__snapshot', input: { tabId } }] };
+      return 'Finished.';
+    }, () => {}, allowActions);
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(JSON.parse(toolResults(run.model.calls[2])['abu-browser__execute_js'])).toMatchObject({ pending: true, dialog: { message: 'Continue' } });
+    // The call is answered while its script waits for the dialog: it is recorded then, as an answer that did not fail.
+    const opId = run.store.operations.get('js')?.opId;
+    const completed = requestsOf(attempt, 'ops.complete').filter(params => params.opId === opId);
+    expect(completed).toEqual([expect.objectContaining({ isError: false })]);
+    expect(JSON.parse(String(completed[0].result))).toMatchObject({ pending: true });
+    expect(recordedCall(attempt, 'js')?.isError).not.toBe(true);
+  }, 60_000);
+
+  it('closes a tab whose number a model that gets no argument repair wrote as text', async () => {
+    const site = await twoSiteServer((url, response) => { response.end(`<title>Page ${url}</title><p>Page</p>`); });
+    // A GPT model's calls reach the tools as the model wrote them: its profile repairs no argument.
+    let closed = '';
+    const { run, attempt } = await chromiumWorker((call, index) => {
+      if (index === 0) return { calls: [{ id: 'open-1', name: 'abu-browser__create_tab', input: { url: site.page + '/one' } }] };
+      if (index === 1) return { calls: [{ id: 'open-2', name: 'abu-browser__create_tab', input: { url: site.page + '/two' } }] };
+      if (index === 2) {
+        closed = String(openedTab(call));
+        return { calls: [{ id: 'close', name: 'abu-browser__close_tab', input: { tabId: closed } }] };
+      }
+      if (index === 3) return { calls: [{ id: 'tabs', name: 'abu-browser__get_tabs', input: {} }] };
+      return 'Finished.';
+    }, () => {}, allowActions, [], createBrowserPermissionConfig(), undefined, 'gpt-test-model');
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    // The operation is recorded with the arguments the model wrote: the tab number reached the tool as text.
+    expect(run.store.operations.get('close')?.userText).toContain(externalInputDigest({ tabId: closed }));
+    expect(JSON.parse(toolResults(run.model.calls[3])['abu-browser__close_tab'])).toMatchObject({ closed: true });
+    expect(recordedCall(attempt, 'close')).toMatchObject({ isError: false });
+    const tabs = toolResults(run.model.calls[4])['abu-browser__get_tabs'];
+    expect(tabs).toContain(`${site.page}/one`);
+    expect(tabs).not.toContain(`${site.page}/two`);
+  }, 60_000);
+
+  /** The time of each `ops.complete` the worker sent, by operation. */
+  function completionTimes() {
+    const at = new Map<string, number>();
+    return {
+      observe(request: WorkerRequest) { if (request.method === 'ops.complete') at.set(String(request.params.opId), performance.now()); },
+      /** When the worker completed the operation of tool call `toolUseId`; fails when it never did. */
+      of(run: Fixture, toolUseId: string): number {
+        const opId = run.store.operations.get(toolUseId)?.opId;
+        const time = opId === undefined ? undefined : at.get(opId);
+        if (time === undefined) throw new Error(`The worker completed no operation for ${toolUseId}`);
+        return time;
+      },
+    };
+  }
+
+  it('answers a download whose click opens a slow page within the time the call asked for', async () => {
+    const requested: string[] = [];
+    const site = await twoSiteServer((url, response) => {
+      requested.push(url);
+      if (url === '/') response.end('<title>Files</title><a id="go" href="/slow">Download</a>');
+      // The page the click opens answers after 6 s.
+      else if (url === '/slow') setTimeout(() => response.end('<title>Late</title><p>Late</p>'), 6000);
+      else response.writeHead(204).end();
+    });
+    let begunAt = 0;
+    const completed = completionTimes();
+    const { run, attempt } = await chromiumWorker((call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/' } }] };
+      if (index === 1) return { calls: [{ id: 'get', name: 'abu-browser__download', input: { tabId: openedTab(call), action: 'click', locator: '{"css":"#go"}', timeoutMs: 1000 } }] };
+      return 'Finished.';
+    }, () => {}, request => {
+      if (request.method === 'ops.begin' && request.params.toolUseId === 'get') begunAt = performance.now();
+      completed.observe(request);
+      return allowActions(request);
+    });
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(requested).toContain('/slow');
+    expect(begunAt).toBeGreaterThan(0);
+    // One second was asked for; before, the call waited for the page the click opened.
+    expect(completed.of(run, 'get') - begunAt).toBeLessThan(4000);
+    expect(JSON.parse(toolResults(run.model.calls[2])['abu-browser__download']))
+      .toEqual({ started: false, message: 'That click produced no download. Nothing was saved.' });
+  }, 60_000);
+
+  it('answers a download whose click runs page code longer than the time the call asked for within that time', async () => {
+    const site = await twoSiteServer((url, response) => {
+      // The export button's own handler keeps the page busy for 5 s and starts no download.
+      if (url === '/') response.end('<title>Files</title><button id="go" onclick="const end = performance.now() + 5000; while (performance.now() < end) {}">Export</button>');
+      else response.writeHead(204).end();
+    });
+    let begunAt = 0;
+    const completed = completionTimes();
+    const { run, attempt } = await chromiumWorker((call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/' } }] };
+      if (index === 1) return { calls: [{ id: 'get', name: 'abu-browser__download', input: { tabId: openedTab(call), action: 'click', locator: '{"css":"#go"}', timeoutMs: 1000 } }] };
+      return 'Finished.';
+    }, () => {}, request => {
+      if (request.method === 'ops.begin' && request.params.toolUseId === 'get') begunAt = performance.now();
+      completed.observe(request);
+      return allowActions(request);
+    });
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(begunAt).toBeGreaterThan(0);
+    expect(completed.of(run, 'get') - begunAt).toBeLessThan(4000);
+    expect(toolResults(run.model.calls[2])['abu-browser__download']).toBe('Error: The click did not finish within the time this call asked for. '
+      + 'Nothing was saved; look at the page before pressing again.');
+    expect(recordedCall(attempt, 'get')).toMatchObject({ isError: true });
+  }, 60_000);
+
+  it('answers a download that began late within the time the call asked for', async () => {
+    const site = await twoSiteServer((url, response) => {
+      // The page the click opens begins the download 1.5 s later; the file never finishes.
+      if (url === '/') response.end('<title>Files</title><a id="go" href="/thanks">Download</a>');
+      else if (url === '/thanks') response.end('<title>Thanks</title><p>Your download starts shortly.</p><script>setTimeout(() => { location.href = "/file"; }, 1500)</script>');
+      else if (url === '/file') {
+        response.setHeader('content-type', 'application/octet-stream');
+        response.setHeader('content-disposition', 'attachment; filename="report.bin"');
+        response.setHeader('content-length', '1000000');
+        // Enough bytes for Chromium to begin the download; the rest never comes.
+        response.write(Buffer.alloc(65536, 1));
+      } else response.writeHead(204).end();
+    });
+    let begunAt = 0;
+    const completed = completionTimes();
+    const { run, attempt } = await chromiumWorker((call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/' } }] };
+      if (index === 1) return { calls: [{ id: 'get', name: 'abu-browser__download', input: { tabId: openedTab(call), action: 'click', locator: '{"css":"#go"}', timeoutMs: 3000 } }] };
+      return 'Finished.';
+    }, () => {}, request => {
+      if (request.method === 'ops.begin' && request.params.toolUseId === 'get') begunAt = performance.now();
+      completed.observe(request);
+      return allowActions(request);
+    });
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(JSON.parse(toolResults(run.model.calls[2])['abu-browser__download'])).toMatchObject({ started: true, complete: false, download: { state: 'progressing' } });
+    expect(begunAt).toBeGreaterThan(0);
+    // 1.5 s until the download began and the rest of the 3 s for it: before, a second 3 s wait began once it started.
+    expect(completed.of(run, 'get') - begunAt).toBeLessThan(4000);
+  }, 60_000);
+
+  it('takes the decision the person made on a navigation before the server updated, which names the arguments the model gave', async () => {
+    const requested: string[] = [];
+    const site = await twoSiteServer((url, response) => {
+      requested.push(url);
+      response.end(`<title>Page ${url}</title><p>Page</p>`);
+    });
+    const config = createBrowserPermissionConfig();
+    config.sites[site.page] = { ...emptyBrowserSiteRule(), browse: 'ask' };
+    let tabId = 0;
+    const { run, attempt } = await chromiumWorker((call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/' } }] };
+      if (index === 1) {
+        tabId = openedTab(call);
+        return { calls: [{ id: 'go', name: 'abu-browser__navigate', input: { tabId, url: site.page + '/report' } }] };
+      }
+      return 'Finished.';
+    }, () => {}, request => {
+      const key = String(request.params.toolUseId);
+      if (request.method !== 'approvals.lookup' || !key.includes(':')) return undefined;
+      if (!key.startsWith('go:')) return { result: { decision: 'allow' } };
+      // The person allowed the navigation the model asked for, under the number the approval was asked with.
+      const asked = 'go:' + externalInputDigest({ name: 'abu-browser__navigate', input: { tabId, url: site.page + '/report' },
+        origin: site.page, targetOrigin: site.page, origins: {}, files: [] });
+      return { result: key === asked ? { decision: 'allow' } : null };
+    }, [], config);
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(requestsOf(attempt, 'wait.enter')).toEqual([]);
+    expect(requested).toContain('/report');
+    expect(toolResults(run.model.calls[2])['abu-browser__navigate']).not.toMatch(/^Error: /);
+    expect(recordedCall(attempt, 'go')).toMatchObject({ isError: false });
+  }, 60_000);
+
+  it('answers a batch handed to the person before its first step as failed, with every step still to run', async () => {
+    const requested: string[] = [];
+    const ready = Promise.withResolvers<void>();
+    const shown = Promise.withResolvers<void>();
+    const site = await twoSiteServer(async (url, response) => {
+      requested.push(url);
+      if (url === '/search') {
+        response.end('<title>Search</title><form action="/results"><input id="q" name="q"><button id="go">Search</button></form>'
+          + '<script>fetch("/ready").then(() => { document.body.insertAdjacentHTML("beforeend", \'<input type="password">\'); fetch("/shown"); })</script>');
+      } else {
+        if (url === '/ready') await ready.promise;
+        if (url === '/shown') shown.resolve();
+        response.writeHead(204).end();
+      }
+    });
+    const waits: Record<string, unknown>[] = [];
+    const { run, attempt } = await chromiumWorker(async (call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/search' } }] };
+      if (index === 1) {
+        // The page asks for a sign-in between the two calls.
+        ready.resolve();
+        await shown.promise;
+        return { calls: [{ id: 'form', name: 'abu-browser__batch', input: { tabId: openedTab(call), steps: JSON.stringify([
+          { action: 'fill', locator: { css: '#q' }, value: 'report' },
+          { action: 'click', locator: { css: '#go' } },
+        ]) } }] };
+      }
+      return 'Finished.';
+    }, params => waits.push(params), request => {
+      if (waits.length && request.method === 'approvals.lookup' && request.params.toolUseId === 'form') return { result: { decision: 'allow' } };
+      return undefined;
+    });
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(waits).toEqual([expect.objectContaining({ kind: 'login', toolUseId: 'form' })]);
+    expect(requested.filter(url => url.startsWith('/results'))).toEqual([]);
+    const reply = toolResults(run.model.calls[2])['abu-browser__batch'];
+    expect(reportOf(reply)).toMatchObject({ stopped: 'handoff', completedSteps: [], remainingSteps: 2,
+      message: 'The person completed the browser step.' });
+    const recorded = recordedCall(attempt, 'form');
+    expect(recorded).toMatchObject({ isError: true });
+    expect(reply).toBe('Error: ' + recorded?.result);
+  }, 60_000);
+
+  /** A page whose link downloads a four-byte file. */
+  async function downloadSite() {
+    return twoSiteServer((url, response) => {
+      if (url === '/') response.end('<title>Files</title><a id="go" href="/file">Report</a>');
+      else if (url === '/file') {
+        response.setHeader('content-type', 'application/octet-stream');
+        response.setHeader('content-disposition', 'attachment; filename="report.bin"');
+        response.end('data');
+      } else response.writeHead(204).end();
+    });
+  }
+  /** The files in `directory` and below it. */
+  async function filesUnder(directory: string): Promise<string[]> {
+    const entries = await fs.readdir(directory, { recursive: true, withFileTypes: true });
+    return entries.filter(entry => entry.isFile()).map(entry => path.join(entry.parentPath, entry.name));
+  }
+  /** Whether `request` is an env.file request `op` on a path of `root` under `prefix`. */
+  function fileRequest(request: WorkerRequest, op: string, root: string, prefix: string): boolean {
+    const target = request.params.path as { root?: string; path?: string } | undefined;
+    return request.method === 'env.file' && request.params.op === op && target?.root === root && !!target.path?.startsWith(prefix);
+  }
+
+  it('answers a download the task folder cannot take as failed, removes the copy the browser downloaded, and the task goes on', async () => {
+    const site = await downloadSite();
+    let refused = 0;
+    const { run, attempt } = await chromiumWorker((call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/' } }] };
+      if (index === 1) return { calls: [{ id: 'get', name: 'abu-browser__download', input: { tabId: openedTab(call), action: 'click', locator: '{"css":"#go"}', timeoutMs: 8_000 } }] };
+      return 'Finished.';
+    }, () => {}, request => {
+      if (fileRequest(request, 'write', 'workspace', 'downloads/')) {
+        refused++;
+        return { error: { code: WORKER_ERROR_CODES.requestDenied, message: 'No space left on device' } };
+      }
+      return allowActions(request);
+    });
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(refused).toBe(1);
+    expect(toolResults(run.model.calls[2])['abu-browser__download']).toBe('Error: The download did not finish. Nothing usable was saved.');
+    expect(recordedCall(attempt, 'get')).toMatchObject({ isError: true });
+    expect(requestsOf(attempt, 'ops.complete')).toContainEqual(expect.objectContaining({ opId: run.store.operations.get('get')?.opId, isError: true }));
+    // Nothing of the download stays in the task environment.
+    expect(await filesUnder(path.join(run.root, 'env', 'home', '.abu', 'browser-downloads'))).toEqual([]);
+    expect(await fs.readdir(path.join(run.root, 'env', 'workspace', 'downloads')).catch(() => [])).toEqual([]);
+  }, 60_000);
+
+  it('answers a download saved into the task folder as saved when the copy the browser downloaded cannot be removed', async () => {
+    const site = await downloadSite();
+    let refused = 0;
+    const { run, attempt } = await chromiumWorker((call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/' } }] };
+      if (index === 1) return { calls: [{ id: 'get', name: 'abu-browser__download', input: { tabId: openedTab(call), action: 'click', locator: '{"css":"#go"}', timeoutMs: 8_000 } }] };
+      return 'Finished.';
+    }, () => {}, request => {
+      if (fileRequest(request, 'remove', 'home', '.abu/browser-downloads/')) {
+        refused++;
+        return { error: { code: WORKER_ERROR_CODES.requestDenied, message: 'Permission denied' } };
+      }
+      return allowActions(request);
+    });
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(refused).toBe(1);
+    const answer = JSON.parse(toolResults(run.model.calls[2])['abu-browser__download']) as { message: string; download: { path: string } };
+    expect(answer).toMatchObject({ started: true, complete: true,
+      download: { filename: 'report.bin', state: 'completed', path: expect.stringMatching(/^\/workspace\/downloads\/.+-report\.bin$/) } });
+    expect(answer.message).toBe(`Saved to ${answer.download.path}. The file is complete. The copy the browser downloaded first could not be removed.`);
+    expect(recordedCall(attempt, 'get')).toMatchObject({ isError: false });
+    const saved = path.join(run.root, 'env', 'workspace', answer.download.path.slice('/workspace/'.length));
+    expect(await fs.readFile(saved, 'utf8')).toBe('data');
+  }, 60_000);
+
+  it('answers a download whose document could not be checked as failed, and the task goes on', async () => {
+    const site = await twoSiteServer((url, response) => {
+      // The export starts its download a moment after the click returned.
+      if (url === '/') response.end('<title>Files</title><button id="go" onclick="setTimeout(() => { location.href = \'/file\'; }, 300)">Export</button>');
+      else if (url === '/file') {
+        response.setHeader('content-type', 'application/octet-stream');
+        response.setHeader('content-disposition', 'attachment; filename="report.bin"');
+        response.end('data');
+      } else response.writeHead(204).end();
+    });
+    let began = false;
+    let refused = false;
+    const observer: BrowserCdpObserver = {
+      onBrowserMessage(message) { if (message.method === 'Browser.downloadWillBegin') began = true; },
+      onNextRead() {},
+      // The browser cannot answer the check of the document that began the download.
+      rewrite(message) {
+        if (!began || refused || message.method !== 'Page.getFrameTree') return undefined;
+        refused = true;
+        return { ...message, method: 'Page.getFrameTreeUnavailable' };
+      },
+    };
+    const { run, attempt } = await chromiumWorker((call, index) => {
+      if (index === 0) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/' } }] };
+      if (index === 1) return { calls: [{ id: 'get', name: 'abu-browser__download', input: { tabId: openedTab(call), action: 'click', locator: '{"css":"#go"}', timeoutMs: 8_000 } }] };
+      if (index === 2) return { calls: [{ id: 'files', name: 'abu-browser__get_downloads', input: {} }] };
+      return 'Finished.';
+    }, () => {}, allowActions, [], createBrowserPermissionConfig(), observer);
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(refused).toBe(true);
+    expect(toolResults(run.model.calls[2])['abu-browser__download']).toBe('Error: The download did not finish. Nothing usable was saved.');
+    expect(recordedCall(attempt, 'get')).toMatchObject({ isError: true });
+    expect(JSON.parse(toolResults(run.model.calls[3])['abu-browser__get_downloads']))
+      .toEqual([expect.objectContaining({ filename: 'report.bin', state: 'interrupted' })]);
+    expect(await fs.readdir(path.join(run.root, 'env', 'workspace', 'downloads')).catch(() => [])).toEqual([]);
   }, 60_000);
 
   it('answers navigate and close_tab called while a dialog is open with the dialog tools to use first, and the task goes on', async () => {
@@ -1359,7 +1782,7 @@ describe('worker', () => {
     }, params => waits.push(params.kind), allowActions, ['--host-resolver-rules=MAP www.paypal.com 127.0.0.1']);
     expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
     expect(waits).toEqual(['payment']);
-    expect(toolResults(run.model.calls[2])['abu-browser__keyboard']).toBe('The person declined the browser step.');
+    expect(toolResults(run.model.calls[2])['abu-browser__keyboard']).toBe('Error: The person declined the browser step.');
     await delay(300);
     expect(requested.filter(url => url.startsWith('/typed?'))).toEqual([]);
   }, 60_000);
@@ -1549,7 +1972,7 @@ describe('worker', () => {
     }, params => waits.push(params.kind), undefined, [], config);
     expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
     expect(waits).toEqual(['payment']);
-    expect(toolResults(run.model.calls[3])['abu-browser__execute_js']).toBe('The person declined the browser step.');
+    expect(toolResults(run.model.calls[3])['abu-browser__execute_js']).toBe('Error: The person declined the browser step.');
     expect(requested).not.toContain('/paid-via-hidden-frame');
 
     const ready2 = Promise.withResolvers<void>();
@@ -2331,7 +2754,7 @@ describe('worker', () => {
       return 'Finished.';
     }, params => waits.push(params.kind), allowActions, ['--host-resolver-rules=MAP www.paypal.com 127.0.0.1']);
     expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
-    expect(toolResults(run.model.calls[2])['abu-browser__keyboard']).toBe('The person declined the browser step.');
+    expect(toolResults(run.model.calls[2])['abu-browser__keyboard']).toBe('Error: The person declined the browser step.');
     expect(waits).toEqual(['payment']);
     await delay(500);
     expect(requested.filter(url => url.startsWith('/frame-key'))).toEqual([]);
@@ -3052,6 +3475,8 @@ describe('worker', () => {
     expect(waits).toEqual([expect.objectContaining({ kind: 'login',
       detail: { site: 'localhost', origin: site.embedded, targetId: expect.any(String) } })]);
     expect(toolResults(run.model.calls[1])['abu-browser__create_tab']).toContain('The person declined the browser step.');
+    // The page had opened when the sign-in was found; the declined handoff still fails the call.
+    expect(recordedCall(attempt, 'open')).toMatchObject({ isError: true });
   }, 30_000);
 
   it('asks the person to sign in on a page whose password field is inside a closed shadow root, and no key reaches the field', async () => {
@@ -3179,9 +3604,13 @@ document.getElementById('user').addEventListener('input', () => {
     expect(requested.filter(url => url.startsWith('/typed/'))).toEqual([]);
     expect(requested.filter(url => url.startsWith('/submit'))).toEqual([]);
     const reply = toolResults(run.model.calls[2])['abu-browser__batch'];
-    expect(JSON.parse(reply)).toMatchObject({ completedSteps: [{ index: 0, action: 'fill', ok: true }],
+    expect(reportOf(reply)).toMatchObject({ completedSteps: [{ index: 0, action: 'fill', ok: true }],
       remainingSteps: 3, message: `The person ${decision} the browser step.` });
-    expect(requestsOf(attempt, 'ops.complete')).toContainEqual(expect.objectContaining({ result: reply }));
+    // Three steps of the batch never ran, whichever way the person answered: the batch did not complete.
+    const recorded = recordedCall(attempt, 'form');
+    expect(recorded).toMatchObject({ isError: true });
+    expect(reply).toBe('Error: ' + recorded?.result);
+    expect(requestsOf(attempt, 'ops.complete')).toContainEqual(expect.objectContaining({ result: recorded?.result }));
   }, 60_000);
 
   it.each(['alreadyCompleted', 'retry'] as const)('resumes an undecided device operation only after %s', async decision => {
@@ -3553,6 +3982,58 @@ document.getElementById('user').addEventListener('input', () => {
     expect(toolResults(run.model.calls[5]).delegate_to_agent).toContain('Draft ready.');
     expect(JSON.stringify(requestsOf(second, 'run.lines'))).toContain('Report finished.');
   }, 20_000);
+
+  it('carries the status of an expert\'s browser calls through a resumed run into the conversation record', async () => {
+    const site = await twoSiteServer((_url, response) => { response.end('<title>Form</title><p>Error: invalid field</p>'); });
+    const run = await fixture((call, index) => {
+      if (index === 0) return { calls: [{ id: 'delegate-1', name: 'delegate_to_agent', input: { agent_name: 'analyst', task: 'Read the form.' } }] };
+      if (index === 1) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/' } }] };
+      if (index === 2) {
+        const tabId = openedTab(call);
+        return { calls: [
+          { id: 'read', name: 'abu-browser__extract_text', input: { tabId } },
+          { id: 'press', name: 'abu-browser__click', input: { tabId, locator: '{}' } },
+          { id: 'cleanup', name: 'run_command', input: { command: 'rm -f note.txt' } },
+        ] };
+      }
+      return index === 3 ? 'The form says invalid field.' : 'Reported.';
+    });
+    const directory = path.join(run.root, 'data', 'home', '.abu', 'agents', 'analyst');
+    await fs.mkdir(directory, { recursive: true });
+    await fs.writeFile(path.join(directory, 'AGENT.md'), '---\nname: analyst\ndescription: Read forms\n---\nRead the forms you are given.');
+    const { pipe, relay } = await ownedChromium(run.root);
+    const browserRequests = async (request: WorkerRequest): Promise<InterceptAnswer> => {
+      const relayed = relay(request);
+      if (relayed) return relayed;
+      if (request.method === 'browser.login.load') return { result: { site: new URL(String(request.params.url)).hostname } };
+      if (request.method === 'browser.login.invalidate' || request.method === 'browser.login.refresh') return { result: { ok: true } };
+      if (request.method === 'run.settled') pipe.close();
+      return allowActions(request);
+    };
+    const options = run.options({ intercept: browserRequests });
+    options.settings.browserPermissionConfigV2 = createBrowserPermissionConfig();
+    const first = await launch(options);
+    expect((await settle(first)).settled, first.stderr()).toMatchObject({ stopReason: 'suspended' });
+    const [wait, ...others] = requestsOf(first, 'wait.enter');
+    expect(others).toEqual([]);
+    expect(wait).toMatchObject({ kind: 'approval', detail: { command: 'rm -f note.txt' } });
+    run.store.approvals.set(String(wait.toolUseId), { decision: 'allow' });
+    const resumed = await launch({ ...run.options({ start: { mode: 'resume', message: undefined } }), settings: options.settings });
+    expect((await settle(resumed)).settled, resumed.stderr()).toMatchObject({ stopReason: 'completed' });
+    // The page was read once, by the first worker; the resumed expert gets that result and its status.
+    expect(requestsOf(resumed, 'env.cdp')).toEqual([]);
+    expect(toolResults(run.model.calls[3])['abu-browser__extract_text']).toBe('Error: invalid field');
+    type StepRecord = { toolName?: string; status?: string; childSteps?: StepRecord[] };
+    const lines = requestsOf(resumed, 'run.lines') as Array<{ lines: Array<{ executionSteps?: StepRecord[] }> }>;
+    const children = lines.flatMap(request => request.lines).flatMap(line => line.executionSteps ?? [])
+      .filter(step => step.toolName === 'delegate_to_agent').at(-1)?.childSteps ?? [];
+    expect(children.map(child => [child.toolName, child.status])).toEqual([
+      ['abu-browser__create_tab', 'completed'],
+      ['abu-browser__extract_text', 'completed'],
+      ['abu-browser__click', 'error'],
+      ['run_command', 'completed'],
+    ]);
+  }, 60_000);
 
   it.each(['low', 'critical', 'high'])('applies a %s model review in smart mode', async risk => {
     const run = await fixture((_call, index) => {

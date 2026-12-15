@@ -554,7 +554,7 @@ export function daemonOptionsFrom(env: NodeJS.ProcessEnv, args: { dataDir?: stri
     webhookOrigin: env.ABU_WEBHOOK_ORIGIN,
     acmeDirectoryUrl: env.ABU_ACME_DIRECTORY_URL,
     adminSocket: args.adminSocket ?? env.ABU_ADMIN_SOCKET ?? DEFAULT_ADMIN_SOCKET,
-    adminGroup: args.adminGroup,
+    adminGroup: args.adminGroup ?? env.ABU_ADMIN_GROUP,
     port,
     versions: defaultVersions(serverVersion),
     runs: {

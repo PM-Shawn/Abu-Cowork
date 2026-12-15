@@ -22,4 +22,18 @@ describe('tool invocation result metadata', () => {
       .toThrow('Invalid tool.invoke file read outcome envelope');
     expect(reportMetadata).not.toHaveBeenCalled();
   });
+
+  it.each([true, false])('hands the run the result status %s a browser tool reported in the shell', (resultIsError) => {
+    const reportMetadata = vi.fn();
+    const wire = JSON.parse(JSON.stringify({ result: 'Error: invalid field', metadata: { resultIsError } }));
+    expect(unwrapToolInvokeResult(wire, { reportMetadata })).toBe('Error: invalid field');
+    expect(reportMetadata).toHaveBeenCalledWith({ resultIsError });
+  });
+
+  it('rejects a result status that is not a boolean', () => {
+    const reportMetadata = vi.fn();
+    expect(() => unwrapToolInvokeResult({ result: 'body', metadata: { resultIsError: 'no' } }, { reportMetadata }))
+      .toThrow('Invalid tool.invoke result status envelope');
+    expect(reportMetadata).not.toHaveBeenCalled();
+  });
 });

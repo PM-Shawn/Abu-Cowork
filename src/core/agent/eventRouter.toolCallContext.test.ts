@@ -76,4 +76,33 @@ describe('EventRouter tool-call context ids', () => {
       result: 'Error: disk unavailable',
     });
   });
+
+  it('writes the failure of a tool that stated no status as it always did', async () => {
+    const { router, appendToolCallContext } = createHarness();
+    const blocked = 'Error: tool "read_file" is blocked for this agent run';
+
+    await router.route({ type: 'step-error', loopId: 'loop-1', stepId: 'internal-step-id', error: blocked });
+
+    expect(appendToolCallContext).toHaveBeenCalledWith('loop-1', {
+      id: 'toolu-provider-id',
+      name: 'read_file',
+      input: { path: '/tmp/chart.png' },
+      result: `Error: ${blocked}`,
+    });
+  });
+
+  it('gives the model a failure the tool stated as the conversation records it, marked as an error', async () => {
+    const { router, appendToolCallContext } = createHarness();
+    const refusal = 'Error: The page changed before the action was sent. Nothing was done.';
+
+    await router.route({ type: 'step-error', loopId: 'loop-1', stepId: 'internal-step-id', error: refusal, reportedFailure: true });
+
+    expect(appendToolCallContext).toHaveBeenCalledWith('loop-1', {
+      id: 'toolu-provider-id',
+      name: 'read_file',
+      input: { path: '/tmp/chart.png' },
+      result: refusal,
+      isError: true,
+    });
+  });
 });

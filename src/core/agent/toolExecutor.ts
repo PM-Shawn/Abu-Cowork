@@ -42,6 +42,7 @@ import { matchesToolPattern, matchesToolName } from '../skill/toolFilter';
 import { groupToolCallsByConcurrency, resolveToolConcurrencySafety } from './toolConcurrency';
 import { isMacOS } from '../../utils/platform';
 import { isToolResultError } from './toolResultErrors';
+import { isBrowserToolName } from '../permissions/browserToolPolicy';
 import { TOOL_RESULT_CANCELLED_MARKER, TOOL_RESULT_HOOK_BLOCKED_MARKER } from './toolResultMarkers';
 import { batchSummaryHasNonSuccess } from './batchTerminalSummary';
 import { getExecutionPort } from './ports/executionPort';
@@ -260,8 +261,10 @@ export async function executeToolBatch(params: ToolBatchParams): Promise<ToolBat
 
   const executeTool = async (tc: typeof collectedToolCalls[number]): Promise<ToolExecResult> => {
     const boundaryError = checkToolBoundary(tc.name, tc.input);
+    // A browser call refused before it runs carries the failed status its result would have stated.
+    const refused = isBrowserToolName(tc.name) ? { metadata: { resultIsError: true } } : {};
     if (boundaryError) {
-      return { id: tc.id, result: boundaryError, resultContent: undefined, error: true, duration: 0 };
+      return { id: tc.id, result: boundaryError, resultContent: undefined, error: true, duration: 0, ...refused };
     }
 
     // Check if cancelled before executing
@@ -287,7 +290,7 @@ export async function executeToolBatch(params: ToolBatchParams): Promise<ToolBat
       // can read why and adapt (e.g. switch from write_file to edit_file).
       // Without a reason, fall back to legacy generic message (error=false).
       if (preEvent.blockReason) {
-        return { id: tc.id, result: preEvent.blockReason, resultContent: undefined, error: true, duration: 0 };
+        return { id: tc.id, result: preEvent.blockReason, resultContent: undefined, error: true, duration: 0, ...refused };
       }
       return { id: tc.id, result: TOOL_RESULT_HOOK_BLOCKED_MARKER, resultContent: undefined, error: false, duration: 0 };
     }
@@ -305,19 +308,19 @@ export async function executeToolBatch(params: ToolBatchParams): Promise<ToolBat
       requirePlanApproval: toolContext?.teamRequirePlanApproval && toolContext.interactionMode !== 'background',
     });
     if (!planGate.allow) {
-      return { id: tc.id, result: planGate.reason ?? '计划模式:已拦截写操作', resultContent: undefined, error: true, duration: 0 };
+      return { id: tc.id, result: planGate.reason ?? '计划模式:已拦截写操作', resultContent: undefined, error: true, duration: 0, ...refused };
     }
 
     const effectiveInput = preEvent.modifiedInput ?? tc.input;
     const effectiveBoundaryError = checkToolBoundary(tc.name, effectiveInput);
     if (effectiveBoundaryError) {
-      return { id: tc.id, result: effectiveBoundaryError, resultContent: undefined, error: true, duration: 0 };
+      return { id: tc.id, result: effectiveBoundaryError, resultContent: undefined, error: true, duration: 0, ...refused };
     }
 
     // Enforce allowed-tools input constraints (e.g., run_command(npm *))
     const validator = inputValidators.get(tc.name);
     if (validator && !validator(effectiveInput)) {
-      return { id: tc.id, result: `此操作被技能的 allowed-tools 限制拦截：工具 ${tc.name} 的输入不符合约束条件`, resultContent: undefined, error: true, duration: 0 };
+      return { id: tc.id, result: `此操作被技能的 allowed-tools 限制拦截：工具 ${tc.name} 的输入不符合约束条件`, resultContent: undefined, error: true, duration: 0, ...refused };
     }
 
     const startTime = Date.now();
@@ -395,12 +398,13 @@ export async function executeToolBatch(params: ToolBatchParams): Promise<ToolBat
       const structuredSubagentFailure = metadata?.subagentStopReason !== undefined
         && metadata.subagentStopReason !== 'completed';
       const batchTerminalFailure = batchSummaryHasNonSuccess(metadata?.batchTerminalSummary);
-      // Computer tools report failures as result-string envelopes rather than
-      // throwing, so their error flag must also read the result text.
+      // A browser tool states its verdict (`resultIsError`) and is taken at its word:
+      // page text can begin with "Error:". Computer tools report failures as
+      // result-string envelopes rather than throwing, so their flag reads the text.
       const isError = requiresUserRecovery
         || structuredSubagentFailure
         || batchTerminalFailure
-        || (isComputerTool(tc) && isToolResultError(resultStr));
+        || (metadata?.resultIsError ?? (isComputerTool(tc) && isToolResultError(resultStr)));
       // Emit postToolCall hook
       await emitHook({
         type: 'postToolCall',
@@ -455,7 +459,11 @@ export async function executeToolBatch(params: ToolBatchParams): Promise<ToolBat
       });
       logger.info('Tool executed', { toolName: tc.name, durationMs, error: true });
       toolSpan.end({ output: `Error: ${errorMsg}`, level: 'ERROR', statusMessage: errorMsg });
-      return { id: tc.id, result: `Error: ${errorMsg}`, resultContent: undefined, error: true, duration: durationMs / 1000 };
+      return {
+        id: tc.id, result: `Error: ${errorMsg}`, resultContent: undefined, error: true, duration: durationMs / 1000,
+        // A browser call that broke off has failed; it carries the status its result would have stated.
+        ...(isBrowserToolName(tc.name) ? { metadata: { ...metadata, resultIsError: true } } : {}),
+      };
     }
   };
 
@@ -761,9 +769,15 @@ export async function executeToolBatch(params: ToolBatchParams): Promise<ToolBat
       const stepId = toolCallToStepId.get(id);
       if (stepId) {
         if (error) {
-          eventRouter.route({ type: 'step-error', loopId, stepId, error: storedResult });
+          eventRouter.route({
+            type: 'step-error', loopId, stepId, error: storedResult,
+            ...(metadata?.resultIsError === true ? { reportedFailure: true as const } : {}),
+          });
         } else {
-          eventRouter.route({ type: 'step-end', loopId, stepId, result: storedResult, resultContent });
+          eventRouter.route({
+            type: 'step-end', loopId, stepId, result: storedResult, resultContent,
+            ...(metadata?.resultIsError === false ? { reportedSuccess: true as const } : {}),
+          });
         }
       }
     } else {

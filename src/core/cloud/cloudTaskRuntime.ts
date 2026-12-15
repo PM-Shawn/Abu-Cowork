@@ -270,7 +270,7 @@ async function runSend(deps: CloudTaskDeps, localId: string, request: CloudSendR
   try {
     const created = await createTask(deps, localId, request, prepared);
     if (!created) return;
-    joinConversation(localId, created.conversationId, deps.serverId, created.queuePosition, created.goal);
+    joinConversation(localId, created.conversationId, deps.serverId, created.queuePosition, created.goal, prepared !== undefined);
     await keepCloudTaskConversation(localId, created.conversationId, deps);
   } finally {
     activeSends.delete(localId);
@@ -326,19 +326,39 @@ async function createTask(deps: CloudTaskDeps, localId: string, request: CloudSe
   }
 }
 
-/** `queuePosition` is there while the task waits in the queue, 0 at its head. */
-function joinConversation(localId: string, cloudId: string, serverId: string, queuePosition?: number, goal?: CloudGoal): void {
+/** Conversations whose goal a `goal.changed` of the current connection has set or removed. */
+const goalChanges = new Set<string>();
+
+/**
+ * `queuePosition` is there while the task waits in the queue, 0 at its head. `resumed`: the send
+ * continues an upload begun earlier, so the reply can be the one of a creation that happened long ago.
+ */
+function joinConversation(
+  localId: string, cloudId: string, serverId: string, queuePosition: number | undefined, goal: CloudGoal | undefined, resumed: boolean,
+): void {
   const store = useCloudTaskStore.getState();
   store.link(localId, cloudId, serverId);
-  store.applyRunState(queuePosition !== undefined
-    ? { conversationId: cloudId, state: 'queued', queuePosition }
-    : { conversationId: cloudId, state: 'running' });
-  if (goal) {
-    store.applyGoal(cloudId, goal);
-    useToastStore.getState().addToast({
-      type: 'success',
-      title: format(getI18n().chat.goal.created, { objective: goal.state.objective }),
-    });
+  // The reply describes the task as it was created. The server's list or a `run.state` already
+  // read for it is newer: a resumed upload gets the reply of a creation that happened long ago.
+  const known = Boolean(store.conversations[cloudId]);
+  if (!known) {
+    store.applyRunState(queuePosition !== undefined
+      ? { conversationId: cloudId, state: 'queued', queuePosition }
+      : { conversationId: cloudId, state: 'running' });
+  }
+  // A resumed send whose conversation is already read keeps the goal the server reported for it since
+  // (paused, or none once cleared), and its creation is not announced again.
+  if (goal && !(resumed && known)) {
+    // A `goal.changed` already read for the conversation is newer than the reply: the goal stays as that
+    // event left it, and a goal the event removed is not announced as created.
+    const changed = goalChanges.has(cloudId);
+    if (!changed) store.applyGoal(cloudId, goal);
+    if (!changed || useCloudTaskStore.getState().goals[cloudId]) {
+      useToastStore.getState().addToast({
+        type: 'success',
+        title: format(getI18n().chat.goal.created, { objective: goal.state.objective }),
+      });
+    }
   }
   store.setSend(localId, null);
   store.setUploadRequest(localId, null);
@@ -611,6 +631,7 @@ export function startCloudTaskWatch(
     if (event.type === 'goal.changed') {
       const { conversationId, goal } = event.payload as { conversationId: string; goal: CloudGoal | null };
       received?.push({ conversationId, goal });
+      goalChanges.add(conversationId);
       useCloudTaskStore.getState().applyGoal(conversationId, goal);
       return;
     }
@@ -629,6 +650,7 @@ export function startCloudTaskWatch(
       pendingId: payload.pending?.id,
       pendingRevision: payload.pending?.revision,
       pendingDetail: payload.pending?.detail,
+      reason: payload.reason,
     };
     received?.push(change);
     store.applyRunState(change, serverId);
@@ -655,6 +677,7 @@ export function startCloudTaskWatch(
   void connection.start();
   return () => {
     stopped = true;
+    goalChanges.clear();
     stopWatch();
     stopEvents();
   };

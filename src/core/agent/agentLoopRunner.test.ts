@@ -2914,6 +2914,19 @@ describe('agentLoopRunner', () => {
       });
       expect(result).toEqual({ result: 'file body', metadata: { fileReadOutcome: outcome } });
     });
+    it.each([true, false])('returns the result status %s a browser tool reported without a displayed tool call', async (resultIsError) => {
+      executeAnyToolMock.mockImplementationOnce(async (_name, _input, _confirm, _permission, context) => {
+        context.reportMetadata({ resultIsError });
+        return 'Error: invalid field';
+      });
+      const { ensureHandlersRegistered, registerRunSession } = await importFresh();
+      ensureHandlersRegistered();
+      registerRunSession('run-1', makeSession());
+      const result = await handlerFor(onSidecarRequest, 'tool.invoke')({
+        runId: 'run-1', toolName: 'abu-browser__extract_text', input: { tabId: 1 }, context: {},
+      });
+      expect(result).toEqual({ result: 'Error: invalid field', metadata: { resultIsError } });
+    });
     it('executes via getToolInvoker().executeAnyTool, threading the session callbacks', async () => {
       const { ensureHandlersRegistered, registerRunSession } = await importFresh();
       ensureHandlersRegistered();

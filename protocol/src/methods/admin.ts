@@ -110,6 +110,8 @@ export const adminMethods = {
 
 export const adminEvents = {
   'storage.low': z.strictObject({ freeBytes: uint }),
+  // The server removed the files of a deleted conversation: `storage.usage` answers differently now.
+  'storage.changed': z.strictObject({}),
   // The day's last automatic backup attempt failed; the next attempt is on the following day.
   'backup.autoFailed': z.strictObject({ failedAt: timestamp }),
   'update.status': updateStatus,

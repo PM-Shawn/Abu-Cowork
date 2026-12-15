@@ -62,7 +62,7 @@ describe('cloud conversation waits', () => {
     vi.useFakeTimers();
     setLanguage('zh-CN');
     vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue(connected);
-    useCloudTaskStore.getState().link('local', 'cloud');
+    useCloudTaskStore.getState().link('local', 'cloud', 'server');
     vi.spyOn(cloudConnection, 'call').mockResolvedValue({ ok: true });
   });
   afterEach(() => {

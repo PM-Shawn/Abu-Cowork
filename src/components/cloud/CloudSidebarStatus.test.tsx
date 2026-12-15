@@ -39,18 +39,23 @@ function withLocalConversation(localId: string, cloudId: string, title: string) 
       [localId]: { id: localId, title, createdAt: 1, updatedAt: 1, messageCount: 1 },
     },
   }));
-  useCloudTaskStore.getState().link(localId, cloudId);
+  useCloudTaskStore.getState().link(localId, cloudId, PAIRED.server!.serverId);
 }
+
+/** This computer is paired with the server its cloud tasks are on. */
+const PAIRED: CloudSnapshot = { status: 'connected', server: { deviceId: 'office', serverId: 'server', serverName: '我的服务器', serverEndpointId: 'e1' }, revision: 1 };
 
 describe('Cloud sidebar waiting and queued states', () => {
   beforeEach(() => {
     setLanguage('zh-CN');
     emptyStores();
+    vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue(PAIRED);
   });
 
   afterEach(() => {
     cleanup();
     emptyStores();
+    vi.restoreAllMocks();
     setLanguage('system');
   });
 

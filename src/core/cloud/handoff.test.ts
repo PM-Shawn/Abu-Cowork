@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { invoke } from '@tauri-apps/api/core';
 import { useChatStore } from '@/stores/chatStore';
 import { useToastStore } from '@/stores/toastStore';
 import { getI18n } from '@/i18n';
@@ -12,6 +13,7 @@ import { clearInputQueue, drainQueuedInputs, enqueueUserInput, getQueuedInputs, 
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { CloudRpcError } from './client';
 import { cloudConnection } from './connection';
+import { deleteCloudConversation } from './conversationDeletion';
 import { trackLocalDispatch } from './localDispatchHandoff';
 import { pickAndWriteBackMissingFolder, sendCloudTaskFromConversation } from './cloudTaskRuntime';
 import { cancelHandoff, getHandoffDeviceConnectors, handoffToCloud, moveBackToThisComputer, receiveHandoffReady, refreshCloudCopy, resumePendingHandoffs, useHandoffStore } from './handoff';
@@ -305,7 +307,7 @@ it('keeps a new cloud task as a conversation in the cloud and moves it back to t
   });
 
   // The same record as a conversation this computer moved to the cloud.
-  expect(useCloudTaskStore.getState().links.notes).toBe(cloudId);
+  expect(useCloudTaskStore.getState().links.notes).toEqual({ cloudId, serverId: 'server' });
   expect(env.updateIndexEntry).toHaveBeenCalledWith(expect.objectContaining({ id: 'notes', readOnly: true }));
   expect(useHandoffStore.getState()).toMatchObject({
     conversations: { notes: 'cloud' },
@@ -374,6 +376,101 @@ it('takes back the conversations it can write whose places a restored server bro
   await resumePendingHandoffs();
   expect(reclaimed()).toEqual(['notes', 'local']);
   expect(env.mirrorReclaimedConversation).toHaveBeenCalledTimes(2);
+});
+
+it('deletes the read-only copy of a conversation it sent to the cloud once the server lists it as deleted, and no other conversation', async () => {
+  const sent = { serverId: 'server', deviceId: 'office', requestId: 'request', queuedInputs: [], messageCount: 1 };
+  // `moved` went to the cloud from here and was deleted there. `written` is listed as deleted too,
+  // and this computer writes it. `local` has the id of a deleted server conversation and no transfer.
+  const entries = {
+    moved: { ...env.meta, id: 'moved', readOnly: true }, written: { ...env.meta, id: 'written' }, local: { ...env.meta, id: 'local' },
+  };
+  env.loadIndex.mockResolvedValue({ version: 1, entries });
+  useChatStore.setState({ conversationIndex: entries });
+  useHandoffStore.setState({ sent: { moved: sent, written: sent }, serverConversations: { moved: { serverId: 'server', conversationId: 'moved-there' } } });
+  env.call.mockImplementation(async (method: string) => {
+    if (method === 'conversations.list') return { items: [], deletedIds: ['moved-there', 'written', 'local'], deletedCursor: 3 };
+    if (method === 'handoff.pending') return { items: [], nextAfter: null };
+    return { ok: true };
+  });
+
+  await resumePendingHandoffs();
+
+  expect(Object.keys(useChatStore.getState().conversationIndex).sort()).toEqual(['local', 'written']);
+  expect(useHandoffStore.getState().sent).toEqual({});
+  expect(useHandoffStore.getState().serverConversations).toEqual({});
+});
+
+it('keeps the read-only copy of a conversation deleted in the cloud, with a notice to try again, when its background commands here cannot be stopped', async () => {
+  vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+  const sent = { serverId: 'server', deviceId: 'office', requestId: 'request', queuedInputs: [], messageCount: 1 };
+  const entries = { moved: { ...env.meta, id: 'moved', readOnly: true } };
+  env.loadIndex.mockResolvedValue({ version: 1, entries });
+  useChatStore.setState({ conversationIndex: entries });
+  useHandoffStore.setState({ sent: { moved: sent } });
+  env.call.mockImplementation(async (method: string) => {
+    if (method === 'conversations.list') return { items: [], deletedIds: ['moved'], deletedCursor: 1 };
+    if (method === 'handoff.pending') return { items: [], nextAfter: null };
+    return { ok: true };
+  });
+  const stops: unknown[] = [];
+  let stopFails = true;
+  vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+    if (cmd !== 'background_command_stop_conversation') return null;
+    stops.push(args);
+    if (stopFails) throw new Error('The main process did not stop the commands');
+    return null;
+  });
+  useToastStore.setState({ toasts: [] });
+  try {
+    await resumePendingHandoffs();
+
+    expect(stops).toEqual([{ conversationId: 'moved' }]);
+    expect(Object.keys(useChatStore.getState().conversationIndex)).toEqual(['moved']);
+    // Its record stays, so the next list read tries again.
+    expect(useHandoffStore.getState().sent).toEqual({ moved: sent });
+    expect(useToastStore.getState().toasts.map(toast => [toast.type, toast.title])).toEqual([['error', getI18n().sidebar.deleteConversationFailed]]);
+
+    stopFails = false;
+    await resumePendingHandoffs();
+    expect(stops).toHaveLength(2);
+    expect(useChatStore.getState().conversationIndex).toEqual({});
+    expect(useHandoffStore.getState().sent).toEqual({});
+  } finally {
+    vi.mocked(invoke).mockReset();
+    useToastStore.setState({ toasts: [] });
+  }
+});
+
+it('leaves the read-only copy of a conversation the server lists as deleted to the delete of this computer that is under way', async () => {
+  const sent = { serverId: 'server', deviceId: 'office', requestId: 'request', queuedInputs: [], messageCount: 1 };
+  const entries = { moved: { ...env.meta, id: 'moved', readOnly: true } };
+  env.loadIndex.mockResolvedValue({ version: 1, entries });
+  useChatStore.setState({ conversationIndex: entries });
+  useHandoffStore.setState({ sent: { moved: sent } });
+  env.call.mockImplementation(async (method: string) => {
+    if (method === 'conversations.list') return { items: [], deletedIds: ['moved'], deletedCursor: 1 };
+    if (method === 'handoff.pending') return { items: [], nextAfter: null };
+    return { ok: true };
+  });
+  // This computer asked the server to delete it and has no answer; what it does afterwards waits.
+  const afterwards = Promise.withResolvers<void>();
+  const stopped = vi.fn(() => afterwards.promise);
+  const link = {
+    call: (() => new Promise(() => {})) as never,
+    getSnapshot: () => ({ status: 'connected' as const, server: { serverId: 'server', deviceId: 'office' } as never, revision: 1 }),
+    subscribe: () => () => {},
+  };
+  const outcome = deleteCloudConversation('moved', link, stopped);
+
+  await resumePendingHandoffs();
+
+  // The list read on the way named it deleted: the delete goes on, and the copy is its own to delete.
+  await vi.waitFor(() => expect(stopped).toHaveBeenCalledTimes(1));
+  expect(Object.keys(useChatStore.getState().conversationIndex)).toEqual(['moved']);
+  expect(useHandoffStore.getState().sent).toEqual({ moved: sent });
+  afterwards.resolve();
+  await expect(outcome).resolves.toBe('deleted');
 });
 
 it('leaves an oversized conversation writable without sending the request', async () => {

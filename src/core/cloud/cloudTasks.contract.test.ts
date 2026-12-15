@@ -217,7 +217,7 @@ describe('two desktop sessions on one server', () => {
     const { a, b, close } = await pair();
     try {
       const { id: approvalId, revision } = await connect(a);
-      task().link('c', 'c');
+      task().link('c', 'c', a.identity.serverId);
       const trace: Array<string | number> = [];
       await a.client.subscribe(null, (event) => {
         if (event.type !== 'run.state') return;

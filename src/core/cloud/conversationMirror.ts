@@ -10,7 +10,7 @@ import { CloudRpcError, type CloudClient, type PairedServer } from './client';
 import { uint8ArrayToBase64 } from '@/utils/base64';
 import { invokeCloud } from './bridge';
 import { holdsWritableCopy, listParams, serverConversationId } from './handoffStore';
-import { useCloudTaskStore } from '@/stores/cloudTaskStore';
+import { linkedCloudId, useCloudTaskStore } from '@/stores/cloudTaskStore';
 
 type Mirror = z.output<typeof methods['conversations.mirror']['params']>;
 interface MirrorData {
@@ -109,10 +109,10 @@ export async function mirrorReclaimedConversation(call: CloudClient['call'], ser
   await sendLocalConversation(call, meta, server.serverId, { connectedAt: 0, received: 0 });
 }
 
-/** A conversation that shows a cloud task, or one being sent: the task is the server's conversation. */
-function showsCloudTask(id: string): boolean {
+/** A conversation that shows a cloud task of the server `serverId`, or one being sent: the task is the server's conversation. */
+function showsCloudTask(id: string, serverId: string): boolean {
   const { links, sends, uploadRequests } = useCloudTaskStore.getState();
-  return Boolean(links[id] || sends[id] || uploadRequests[id]);
+  return Boolean(linkedCloudId(links, id, serverId) || sends[id] || uploadRequests[id]);
 }
 
 export function recordFirstConnection(server: PairedServer): number {
@@ -142,7 +142,7 @@ export async function watchConversationMirrors(client: CloudClient, server: Pair
         const known = new Map((await client.call('conversations.list', listParams(server.serverId, client.hello?.dataEpoch))).items.map(item => [item.id, item]));
         for (const meta of candidates) {
           if (signal.aborted) return;
-          if (showsCloudTask(meta.id)) continue;
+          if (showsCloudTask(meta.id, server.serverId)) continue;
           const id = serverConversationId(meta.id, server.serverId);
           const item = known.get(id);
           if (item && (item.location !== 'device' || item.deviceId !== server.deviceId)) continue;

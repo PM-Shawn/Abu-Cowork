@@ -5,7 +5,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { DesignSystemProvider } from '@/components/ds/provider';
 import { closeCloudTakeover, getCloudTakeoverState } from '@/core/cloud/takeover';
 import { setLanguage } from '@/i18n';
-import { cloudConnection } from '@/core/cloud/connection';
+import { cloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
 import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore, type CloudSendState } from '@/stores/cloudTaskStore';
 import { useRunLocationStore } from '@/stores/runLocationStore';
@@ -64,14 +64,19 @@ describe('ConversationLocationBadge', () => {
   });
 });
 
+/** This computer is paired with the server its cloud task is on. */
+const PAIRED: CloudSnapshot = { status: 'connected', revision: 1, server: { serverId: 's', deviceId: 'd', serverName: 'S', serverEndpointId: 'ep' } };
+
 describe('CloudTaskStatus', () => {
   beforeEach(() => {
     setLanguage('zh-CN');
     emptyStore();
+    vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue(PAIRED);
   });
   afterEach(() => {
     cleanup();
     emptyStore();
+    vi.restoreAllMocks();
     setLanguage('system');
   });
 
@@ -87,7 +92,7 @@ describe('CloudTaskStatus', () => {
   });
 
   it('follows the linked cloud task: queue place, hand-off, a wait for the person, its end and a failure', () => {
-    useCloudTaskStore.getState().link(LOCAL_ID, 'cloud-1');
+    useCloudTaskStore.getState().link(LOCAL_ID, 'cloud-1', PAIRED.server!.serverId);
     useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', state: 'queued', queuePosition: 3 });
     renderStatus();
     expect(screen.getByText('排队中，前面还有 3 个任务')).toBeInTheDocument();
@@ -109,7 +114,7 @@ describe('CloudTaskStatus', () => {
   });
 
   it('offers 在云端浏览器里接管 beside a wait for a sign-in, a verification or a payment, and opens it for the cloud conversation', () => {
-    useCloudTaskStore.getState().link(LOCAL_ID, 'cloud-1');
+    useCloudTaskStore.getState().link(LOCAL_ID, 'cloud-1', PAIRED.server!.serverId);
     useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', state: 'waiting', waitingFor: 'approval' });
     renderStatus();
     expect(screen.queryByRole('button', { name: '在云端浏览器里接管' })).toBeNull();
@@ -232,7 +237,7 @@ describe('CloudTaskStatus', () => {
   });
 
   it('asks where to put the results when the original folder is gone', () => {
-    useCloudTaskStore.getState().link(LOCAL_ID, 'cloud-1');
+    useCloudTaskStore.getState().link(LOCAL_ID, 'cloud-1', PAIRED.server!.serverId);
     useCloudTaskStore.getState().setNeedsFolder(LOCAL_ID, true);
     renderStatus();
     expect(screen.getByText('原文件夹已移走或改名，请选择存放位置。')).toBeInTheDocument();
@@ -240,7 +245,7 @@ describe('CloudTaskStatus', () => {
   });
 
   it('tells which files were saved beside a changed file and which were kept', () => {
-    useCloudTaskStore.getState().link(LOCAL_ID, 'cloud-1');
+    useCloudTaskStore.getState().link(LOCAL_ID, 'cloud-1', PAIRED.server!.serverId);
     useCloudTaskStore.getState().addWriteBackTurn(LOCAL_ID, {
       loopId: null,
       asideNames: { 'report.md': 'report（云端）.md' },
@@ -267,7 +272,7 @@ describe('CloudTaskStatus', () => {
   });
 
   it('lists the result files of a task without a folder with 保存到电脑', () => {
-    useCloudTaskStore.getState().link(LOCAL_ID, 'cloud-1');
+    useCloudTaskStore.getState().link(LOCAL_ID, 'cloud-1', PAIRED.server!.serverId);
     useCloudTaskStore.getState().setResultFiles(LOCAL_ID, [
       { kind: 'created', path: 'summary.md', size: 2048, executable: false, newSha256: 'a'.repeat(64) },
     ]);

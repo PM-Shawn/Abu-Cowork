@@ -106,10 +106,12 @@ export function holdsWritableCopy(meta: { readOnly?: boolean }): boolean {
   return !meta.readOnly;
 }
 
-/** Forgets the accepted transfer of a conversation deleted on this computer. */
+/** Forgets the accepted transfer of a conversation deleted on this computer, and the server's name for it. */
 export function forgetSent(id: string): void {
-  if (!useHandoffStore.getState().sent[id]) return;
-  useHandoffStore.setState(({ sent }) => ({ sent: Object.fromEntries(Object.entries(sent).filter(([key]) => key !== id)) }));
+  const { sent, serverConversations } = useHandoffStore.getState();
+  if (!sent[id] && !serverConversations[id]) return;
+  const without = <T>(record: Record<string, T>) => Object.fromEntries(Object.entries(record).filter(([key]) => key !== id));
+  useHandoffStore.setState({ sent: without(sent), serverConversations: without(serverConversations) });
 }
 
 /** Forgets the accepted transfers recorded with a server this computer is no longer paired with. */

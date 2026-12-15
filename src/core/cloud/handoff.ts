@@ -22,6 +22,7 @@ import { logMoveFailure, MoveNoSpaceError, MoveRefusedError } from './moveFailur
 import { parseNamespacedToolName } from '@/core/mcp/toolName';
 import { format, getI18n } from '@/i18n';
 import { cloudConnection } from './connection';
+import { confirmDeletionUnderWay, deleteCopyOfDeleted } from './conversationDeletion';
 import { CloudRpcError, type CloudEvent } from './client';
 import { base64ToUint8Array } from '@/utils/base64';
 import { invokeCloud, isConnectionLoss, showCloudDiskFull } from './bridge';
@@ -823,6 +824,15 @@ async function takeBack(host: CloudTaskDeps, id: string, item: ListedConversatio
     if (unreceived) finishUnreceived(id, unreceived, false);
   };
   if (deleted || !meta) {
+    // The server deleted a conversation this computer sent to the cloud and only shows a read-only
+    // copy of: the copy goes too. A copy this computer writes stays.
+    const copyOfDeleted = deleted && meta?.readOnly && !unreceived
+      && sent?.serverId === host.serverId && sent.deviceId === host.deviceId;
+    // A delete of this computer that is under way does what is left here itself: it stops the
+    // background commands of the conversation before it deletes it, and keeps what it needs for that.
+    if (deleted && confirmDeletionUnderWay(serverConversationId(id, host.serverId), host.serverId)) return;
+    // A copy whose background commands cannot be stopped stays, with its record, for the next list.
+    if (copyOfDeleted && useChatStore.getState().conversationIndex[id] && !await deleteCopyOfDeleted(id)) return;
     setSent(id);
     if (unreceived) finishUnreceived(id, unreceived, false);
     return;

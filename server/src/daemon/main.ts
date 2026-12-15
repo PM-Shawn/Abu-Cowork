@@ -288,10 +288,14 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
       return;
     }
     const service = runs;
-    const cleanDeleted = registerStorageMethods(link.router, store, service, driver, meter);
-    stopStorage = startStorageMonitor(store, link.events, {
+    // A delete has the monitor clean its conversation at once; the monitor is made from the methods' sweep.
+    let cleanDeletedNow = () => false;
+    const cleanDeleted = registerStorageMethods(link.router, store, service, driver, meter, () => cleanDeletedNow());
+    const monitor = startStorageMonitor(store, link.events, {
       cleanDeleted, failRun: (id, reason, stopEnvironment) => service.failForDisk(id, reason, stopEnvironment), meter,
     });
+    cleanDeletedNow = monitor.cleanDeletedNow;
+    stopStorage = monitor;
   };
   registerStorage();
   const settingsSynced = () => runs?.settingsSynced();

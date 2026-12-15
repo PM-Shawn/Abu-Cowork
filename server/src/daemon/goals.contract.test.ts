@@ -1997,7 +1997,7 @@ it('shares the error log time when file cleanup takes over an unfinished environ
   const log = vi.spyOn(console, 'error').mockImplementation(() => {});
   await settle(workers[0], 'completed');
   await gate.entered;
-  let cleaning: Promise<void>;
+  let cleaning: Promise<unknown>;
   try {
     await f.desk.client.call('conversations.delete', { id, clientRequestId: newRequestId() });
     cleaning = clean();

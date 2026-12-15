@@ -4727,6 +4727,9 @@ export interface TranslationDict {
       folders: string;
       backups: string;
       available: string;
+      deleteConversation: string;
+      deleteConversationTitle: string;
+      deleteConversationMessage: string;
       low: string;
       concurrency: string;
       autoUpdate: string;
@@ -4827,6 +4830,7 @@ export interface TranslationDict {
     deny: string;
     alreadyHandled: string;
     taskListFailed: string;
+    deleteConversationUnreachable: string;
     conversationDeletedElsewhere: string;
     confirmCompleted: string;
     retryStep: string;

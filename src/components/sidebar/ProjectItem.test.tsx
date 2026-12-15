@@ -773,9 +773,9 @@ describe('ProjectItem — a touch held on a task row', () => {
     ]);
 
     await user.click(screen.getByRole('menuitem', { name: '删除会话' }));
-    await act(() => vi.advanceTimersByTimeAsync(0));
+    // The delete loads the cloud connection's code first, which no timer of this test measures.
+    await act(() => vi.waitFor(() => expect(mocks.chat.deleteConversation).toHaveBeenCalledTimes(1)));
 
-    expect(mocks.chat.deleteConversation).toHaveBeenCalledTimes(1);
     expect(mocks.chat.deleteConversation).toHaveBeenCalledWith('c1');
   });
 });

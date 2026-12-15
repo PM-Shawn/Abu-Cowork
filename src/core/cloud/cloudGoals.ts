@@ -1,6 +1,7 @@
+import { useSyncExternalStore } from 'react';
 import { getI18n, format } from '@/i18n';
 import { useChatStore } from '@/stores/chatStore';
-import { useCloudTaskStore } from '@/stores/cloudTaskStore';
+import { linkedCloudId, useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { describeTransitionFailure, goalStatusMessage, type GoalCommand, type GoalCommandOutcome } from '@/core/goal/goalCommand';
 import { normalizeObjective } from '@/core/goal/goalTransitions';
 import { RpcErrorCode } from '@abu/protocol';
@@ -22,7 +23,8 @@ export interface CloudGoalOutcome extends GoalCommandOutcome {
 
 /** The server's id of a conversation of this computer while it is in the cloud. */
 export function useCloudGoalConversation(localId: string | null | undefined): string | undefined {
-  const linked = useCloudTaskStore((state) => (localId ? state.links[localId] : undefined));
+  const serverId = useSyncExternalStore(cloudConnection.subscribe, () => cloudConnection.getSnapshot().server?.serverId);
+  const linked = useCloudTaskStore((state) => (localId ? linkedCloudId(state.links, localId, serverId) : undefined));
   // A conversation handed to the cloud is read-only here and has the same id on the server.
   const handedOff = useChatStore((state) => {
     const conversation = localId ? state.conversations[localId] : undefined;

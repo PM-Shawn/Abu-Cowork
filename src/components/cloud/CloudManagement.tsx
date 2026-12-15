@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useSyncExternalStore, useTransition, type ReactNode, type RefObject } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, useTransition, type ReactNode, type RefObject } from 'react';
 import { events, methods } from '@abu/protocol';
 import type { z } from 'zod';
 import { ErrorBoundary } from '@/components/common/ErrorBoundary';
@@ -13,7 +13,17 @@ import { TextField } from '@/components/ds/text-field';
 import type { CloudConnection } from '@/core/cloud/connection';
 import { backupCopyDate, configureAutomaticBackup, onBackupCopyChange, restoreSelectedBackup, saveBackupToComputer } from '@/core/cloud/backupCopy';
 import type { PairedServer } from '@/core/cloud/client';
+import { useRowFocus } from '@/components/common/useRowFocus';
+import { NO_CONVERSATION_ROW_FOCUS } from '@/components/sidebar/conversationRowFocus';
+import { useDeleteConversation } from '@/components/sidebar/useDeleteConversation';
+import { serverConversationInCloud } from '@/core/cloud/conversationDeletion';
+import { useHandoffStore } from '@/core/cloud/handoffStore';
 import { format, useI18n } from '@/i18n';
+import { useChatStore } from '@/stores/chatStore';
+import { useCloudTaskStore } from '@/stores/cloudTaskStore';
+
+/** The attribute of a conversation's row in 占用空间, with the server's id of the conversation. */
+const STORAGE_ROW = 'data-storage-conversation';
 
 type Settings = z.output<typeof methods['settings.get']['result']>;
 type Usage = z.output<typeof methods['storage.usage']['result']>;
@@ -81,6 +91,26 @@ function ConnectedManagement({ connection, server, revision, restoreFocus, begin
   const localBackup = useSyncExternalStore(onBackupCopyChange, () => backupCopyDate(server));
   const [loading, startTransition] = useTransition();
   const busy = working || loading;
+  // Where each conversation is now: the server's list, and what this computer has done since it was read.
+  const cloudTasks = useCloudTaskStore();
+  const handoff = useHandoffStore();
+  const index = useChatStore(state => state.conversationIndex);
+  const inCloud = (conversationId: string) => serverConversationInCloud(conversationId, {
+    snapshot: { status: 'connected', server }, index, handoff, cloudTasks,
+  });
+  const inCloudNow = useRef(inCloud);
+  useEffect(() => { inCloudNow.current = inCloud; });
+  const deletion = useDeleteConversation(NO_CONVERSATION_ROW_FOCUS, false);
+  const { root: storageRoot, note: noteStorageRow } = useRowFocus(STORAGE_ROW);
+  const [deleting, setDeleting] = useState<string>();
+  const deletingRef = useRef(false);
+  const usageRef = useRef(usage);
+  const shown = useRef(true);
+  useEffect(() => { usageRef.current = usage; });
+  useEffect(() => {
+    shown.current = true;
+    return () => { shown.current = false; };
+  }, []);
   const request = async (action: (onIdentityCheck: (active: boolean) => void) => Promise<void>, kind?: 'restore') => {
     if (busy) return;
     const reportFailure = kind === 'restore' ? beginRestore() : setFailure;
@@ -120,15 +150,28 @@ function ConnectedManagement({ connection, server, revision, restoreFocus, begin
     setAnswer('');
   };
 
+  // Reads the space again. Reads can overlap (a delete, a `storage.changed` event): only the
+  // answer to the newest one is shown.
+  const usageRead = useRef(0);
+  const readUsage = useCallback(() => {
+    const read = ++usageRead.current;
+    startTransition(async () => {
+      const disk = await connection.call('storage.usage', {});
+      if (shown.current && usageRead.current === read) setUsage(disk);
+    });
+  }, [connection]);
   useEffect(() => {
     let active = true;
     let eventUpdate = false;
+    const firstRead = ++usageRead.current;
     const unsubscribe = connection.onEvent(event => {
       if (event.type === 'update.status') {
         eventUpdate = true;
         setUpdate(events['update.status'].parse(event.payload));
       }
       if (event.type === 'storage.low') setLow(true);
+      // The server removed the files of a deleted conversation: the list and the free space changed.
+      if (event.type === 'storage.changed') readUsage();
     });
     startTransition(async () => {
       const [serverSettings, disk, status] = await Promise.all([
@@ -138,11 +181,11 @@ function ConnectedManagement({ connection, server, revision, restoreFocus, begin
       if (!active) return;
       setSettings(serverSettings);
       setCapacity(String(serverSettings.concurrency));
-      setUsage(disk);
+      if (usageRead.current === firstRead) setUsage(disk);
       if (!eventUpdate) setUpdate(status);
     });
     return () => { active = false; unsubscribe(); };
-  }, [connection, revision]);
+  }, [connection, revision, readUsage]);
 
   const saveSettings = async (changes: Partial<Settings>) => {
     const value = await connection.call('settings.patch', { ...changes, clientRequestId: crypto.randomUUID() });
@@ -166,14 +209,46 @@ function ConnectedManagement({ connection, server, revision, restoreFocus, begin
     const value = await askPassword('create');
     return value !== null && savePassword(value);
   };
+  // One delete at a time. The hook asks, by the conversation's name, and the answer acts only on a
+  // conversation the list still shows and that is still in the cloud. The list and the free space
+  // are read again afterwards: the server answers once it has tried to remove the files, and lists
+  // a conversation whose files it still holds.
+  const deleteConversation = async (conversationId: string, name: string) => {
+    if (deletingRef.current) return;
+    deletingRef.current = true;
+    setDeleting(conversationId);
+    try {
+      const stillShown = () => shown.current && usageRef.current?.conversations.some(item => item.conversationId === conversationId) === true
+        && inCloudNow.current(conversationId);
+      if (!await deletion.ofCloud(conversationId, name, stillShown) || !shown.current) return;
+      noteStorageRow(conversationId);
+      setUsage(previous => previous && { ...previous, conversations: previous.conversations.filter(item => item.conversationId !== conversationId) });
+      readUsage();
+    } finally {
+      deletingRef.current = false;
+      setDeleting(undefined);
+    }
+  };
   const validCount = Number.isSafeInteger(Number(capacity)) && Number(capacity) >= 1;
   return (
     <>
       {low && <InlineMessage tone="warning">{m.low}</InlineMessage>}
+      {/* One box for the row focus: once the last delete button has gone, the focus goes on to the field below. */}
+      {(usage || settings) && <div ref={storageRoot} className="space-y-6">
       {usage && <SettingGroup title={m.storage}>
         {usage.conversations.map(item => {
           const title = item.title || item.conversationId;
-          return <SettingRow key={item.conversationId} title={title}>{displayBytes(item.bytes, locale)}</SettingRow>;
+          return <div key={item.conversationId} {...{ [STORAGE_ROW]: item.conversationId }}>
+            <SettingRow title={title}>
+              <span className="flex items-center gap-3">
+                {displayBytes(item.bytes, locale)}
+                {/* Only a conversation that is in the cloud now is deleted from here: one on a computer is that computer's. */}
+                {inCloud(item.conversationId) && <Button size="sm" variant="secondary"
+                  aria-label={format(m.deleteConversation, { name: title })} busy={deleting === item.conversationId}
+                  onClick={() => void deleteConversation(item.conversationId, title)}>{t.common.delete}</Button>}
+              </span>
+            </SettingRow>
+          </div>;
         })}
         <SettingRow title={m.folders}>{displayBytes(usage.cloudFolders, locale)}</SettingRow>
         <SettingRow title={m.backups}>{displayBytes(usage.backups, locale)}</SettingRow>
@@ -190,6 +265,7 @@ function ConnectedManagement({ connection, server, revision, restoreFocus, begin
           </form>
         </SettingRow>
       </SettingGroup>}
+      </div>}
       <SettingGroup>
         {update && (shownUpdate(update) || update.stale) && <SettingRow title={shownUpdate(update) ? m.status[update.state] : m.stale} description={[
           update.state === 'rolledBack' ? update.toVersion : update.error ? m.updateErrors[update.error] : update.toVersion,

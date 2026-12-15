@@ -140,8 +140,8 @@ describe('a conversation of this computer in the cloud', () => {
     await sendCloudTaskFromConversation(cloudConnection, 'local-report', {
       task: { message: 'TASK_REPORT', permissionMode: 'standard', model: MODEL }, localFolderPath: null, attachments: [], messageId: sent.id,
     });
-    const cloudId = useCloudTaskStore.getState().links['local-report'];
-    expect(cloudId).toBeDefined();
+    expect(useCloudTaskStore.getState().links['local-report']).toEqual({ cloudId: expect.any(String), serverId: desk.serverId });
+    const { cloudId } = useCloudTaskStore.getState().links['local-report'];
     await until(fixture, runsEnded(cloudId, 1));
     await showsInConversation('local-report', ['assistant', 'CLOUD_REPLY_MARKER']);
     expect(shown('local-report').filter(([role, content]) => role === 'user' && content === 'TASK_REPORT')).toHaveLength(1);

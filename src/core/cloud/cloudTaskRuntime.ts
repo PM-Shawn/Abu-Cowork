@@ -7,9 +7,11 @@
 import { listen } from '@tauri-apps/api/event';
 import { format, getI18n, type TranslationDict } from '@/i18n';
 import { joinPath } from '@/utils/pathUtils';
+import { useChatStore } from '@/stores/chatStore';
 import { useMCPStore } from '@/stores/mcpStore';
 import { useToastStore } from '@/stores/toastStore';
 import {
+  linkedCloudId,
   localIdForCloud,
   showWriteBackInConversation,
   useCloudTaskStore,
@@ -23,6 +25,7 @@ import {
 } from '@/stores/cloudTaskStore';
 import { CloudHostError, invokeCloud, type CloudAction } from './bridge';
 import { cloudConnection, type CloudConnection, type CloudSnapshot } from './connection';
+import { confirmDeletionUnderWay, deleteCopyOfDeleted } from './conversationDeletion';
 import { RpcErrorCode, type events } from '@abu/protocol';
 import type { z } from 'zod';
 import { CloudDisconnectedError, CloudRpcError, type CloudEvent, type PairedServer } from './client';
@@ -131,10 +134,10 @@ export function createCloudTaskDeps(connection: CloudConnection): CloudTaskDeps 
  * its own conversation id. A task with no conversation here (its record was cleared) keeps the
  * turn under the server's id.
  */
-function localTurnRecorder(recorder: WriteBackRecorder): WriteBackRecorder {
+function localTurnRecorder(recorder: WriteBackRecorder, serverId: string): WriteBackRecorder {
   return {
     ...recorder,
-    conversationOf: (cloudId) => localIdForCloud(useCloudTaskStore.getState().links, cloudId) ?? recorder.conversationOf(cloudId),
+    conversationOf: (cloudId) => localIdForCloud(useCloudTaskStore.getState().links, cloudId, serverId) ?? recorder.conversationOf(cloudId),
   };
 }
 
@@ -149,16 +152,16 @@ export async function writeBackToConversation(
   if (!base) return null;
   const deps: WriteBackDeps = {
     ...base,
-    recorder: localTurnRecorder(recorder),
+    recorder: localTurnRecorder(recorder, base.serverId),
     join: (folder, relative) => joinPath(folder, relative),
   };
   const result = await writeBack(deps, cloudId, root);
-  showWriteBackResult(result);
+  showWriteBackResult(result, base.serverId);
   return result;
 }
 
-function showWriteBackResult(result: WriteBackResult): void {
-  const localId = localIdForCloud(useCloudTaskStore.getState().links, result.conversationId);
+function showWriteBackResult(result: WriteBackResult, serverId: string): void {
+  const localId = localIdForCloud(useCloudTaskStore.getState().links, result.conversationId, serverId);
   if (localId) showWriteBackInConversation(localId, result);
 }
 
@@ -245,8 +248,9 @@ export async function sendCloudFollowUpFromConversation(
 
 const activeSends = new Set<string>();
 
-function sendInProgress(localId: string): boolean {
-  return Boolean(useCloudTaskStore.getState().links[localId]) || activeSends.has(localId);
+/** The conversation already shows a cloud task of the server `serverId`, or a send of it is under way. */
+function sendInProgress(localId: string, serverId: string): boolean {
+  return linkedCloudId(useCloudTaskStore.getState().links, localId, serverId) !== undefined || activeSends.has(localId);
 }
 
 /**
@@ -255,9 +259,9 @@ function sendInProgress(localId: string): boolean {
  * stays in the conversation with what it needs to be sent again (「重新上传」).
  */
 export async function sendCloudTaskFromConversation(connection: CloudConnection, localId: string, request: CloudSendRequest): Promise<void> {
-  if (sendInProgress(localId)) return;
   const deps = createCloudTaskDeps(connection);
   if (!deps) throw new Error('No cloud server is paired');
+  if (sendInProgress(localId, deps.serverId)) return;
   await runSend(deps, localId, request, useCloudTaskStore.getState().sends[localId]?.record);
 }
 
@@ -266,7 +270,7 @@ async function runSend(deps: CloudTaskDeps, localId: string, request: CloudSendR
   try {
     const created = await createTask(deps, localId, request, prepared);
     if (!created) return;
-    joinConversation(localId, created.conversationId, created.queuePosition, created.goal);
+    joinConversation(localId, created.conversationId, deps.serverId, created.queuePosition, created.goal);
     await keepCloudTaskConversation(localId, created.conversationId, deps);
   } finally {
     activeSends.delete(localId);
@@ -323,9 +327,9 @@ async function createTask(deps: CloudTaskDeps, localId: string, request: CloudSe
 }
 
 /** `queuePosition` is there while the task waits in the queue, 0 at its head. */
-function joinConversation(localId: string, cloudId: string, queuePosition?: number, goal?: CloudGoal): void {
+function joinConversation(localId: string, cloudId: string, serverId: string, queuePosition?: number, goal?: CloudGoal): void {
   const store = useCloudTaskStore.getState();
-  store.link(localId, cloudId);
+  store.link(localId, cloudId, serverId);
   store.applyRunState(queuePosition !== undefined
     ? { conversationId: cloudId, state: 'queued', queuePosition }
     : { conversationId: cloudId, state: 'running' });
@@ -377,7 +381,7 @@ export async function pickAndWriteBackMissingFolder(connection: CloudConnection,
     if (chosen !== null) await finishMoveBack(localId, chosen);
     return;
   }
-  const cloudId = useCloudTaskStore.getState().links[localId];
+  const cloudId = linkedCloudId(useCloudTaskStore.getState().links, localId, deps.serverId);
   if (!cloudId) throw new Error('This conversation has no cloud task');
   const picked = await chooseWriteBackFolder(deps, cloudId, title);
   if (picked === null) return;
@@ -386,10 +390,10 @@ export async function pickAndWriteBackMissingFolder(connection: CloudConnection,
 
 /** 「保存到电脑」: saves one result file of a task without a folder into a folder the person picks in a dialog titled `title`. */
 export async function pickAndSaveResultFile(connection: CloudConnection, localId: string, change: FileChange, title: string): Promise<string | null> {
-  const cloudId = useCloudTaskStore.getState().links[localId];
-  if (!cloudId) throw new Error('This conversation has no cloud task');
   const deps = createCloudTaskDeps(connection);
   if (!deps) throw new Error('No cloud server is paired');
+  const cloudId = linkedCloudId(useCloudTaskStore.getState().links, localId, deps.serverId);
+  if (!cloudId) throw new Error('This conversation has no cloud task');
   const picked = await chooseSaveFolder(deps, title);
   if (picked === null) return null;
   return saveResultFile(deps, { conversationId: cloudId, change, folder: picked });
@@ -404,10 +408,10 @@ function offersResultFiles(item: { workspaceKind?: 'upload' | 'cloudFolder' | 'e
 }
 
 async function loadResultFiles(deps: CloudTaskDeps, localId: string, cloudId: string): Promise<void> {
-  if (useCloudTaskStore.getState().links[localId] !== cloudId) return;
+  if (linkedCloudId(useCloudTaskStore.getState().links, localId, deps.serverId) !== cloudId) return;
   const { changes } = await deps.call('results.changes', { conversationId: cloudId });
   const current = useCloudTaskStore.getState();
-  if (current.links[localId] !== cloudId) return;
+  if (linkedCloudId(current.links, localId, deps.serverId) !== cloudId) return;
   current.setResultFiles(localId, changes.filter((change) =>
     change.kind !== 'deleted' && change.linkTarget === undefined && !isCloudAttachmentPath(change.path)));
 }
@@ -504,6 +508,20 @@ export function startCloudTaskWatch(
     if (result) {
       const deleted = new Set(result.deletedIds);
       useCloudTaskStore.getState().setConversations(result.items, snapshot, changes.filter((event) => !deleted.has(event.conversationId)));
+      // A cloud task the server deleted (in a session of this computer that ended before the
+      // answer came, or from another device) takes the read-only copy that shows it with it. A
+      // conversation this computer writes stays and shows no cloud task any more.
+      for (const cloudId of deleted) {
+        // A delete of this computer that is under way does what is left here itself: it stops the
+        // background commands of the conversation before it deletes it.
+        if (confirmDeletionUnderWay(cloudId, deps.serverId)) continue;
+        const localId = localIdForCloud(useCloudTaskStore.getState().links, cloudId, deps.serverId);
+        if (localId === undefined) continue;
+        const entry = useChatStore.getState().conversationIndex[localId];
+        if (!entry) useCloudTaskStore.getState().forgetLocal(localId);
+        else if (entry.readOnly) await deleteCopyOfDeleted(localId);
+        else useCloudTaskStore.getState().unlink(localId);
+      }
     }
     const store = useCloudTaskStore.getState();
     const changed = new Set(changes.map((event) => event.conversationId));
@@ -511,20 +529,21 @@ export function startCloudTaskWatch(
       if (item.status === 'waiting' || changed.has(item.id)) checkMetadata(item.id, snapshot);
     }
     if (!result) return;
-    for (const [localId, cloudId] of Object.entries(store.links)) {
-      const item = store.conversations[cloudId];
-      if (item && offersResultFiles(item) && item.status === 'finished') await loadResultFiles(deps, localId, cloudId);
+    for (const [localId, link] of Object.entries(store.links)) {
+      if (link.serverId !== deps.serverId) continue;
+      const item = store.conversations[link.cloudId];
+      if (item && offersResultFiles(item) && item.status === 'finished') await loadResultFiles(deps, localId, link.cloudId);
     }
 
     const writeDeps: WriteBackDeps = {
       ...deps,
-      recorder: localTurnRecorder(recorder),
+      recorder: localTurnRecorder(recorder, deps.serverId),
       join: (folder, relative) => joinPath(folder, relative),
     };
     // Uploads that stopped (the computer slept, the app quit, the connection dropped) go on from
     // the main process's records, each in its conversation.
     await resumeUploads(deps);
-    for (const result of await writeBackPending(writeDeps)) showWriteBackResult(result);
+    for (const result of await writeBackPending(writeDeps)) showWriteBackResult(result, deps.serverId);
   };
 
   const resumeUploads = async (deps: CloudTaskDeps) => {
@@ -556,7 +575,7 @@ export function startCloudTaskWatch(
       }
       const current = useCloudTaskStore.getState();
       const [localId, upload] = Object.entries(current.uploadRequests).find(([, entry]) => entry.clientRequestId === record.clientRequestId) ?? [];
-      if (localId && sendInProgress(localId)) continue;
+      if (localId && sendInProgress(localId, deps.serverId)) continue;
       const goalObjective = record.task.goal?.objective ?? upload?.goalObjective;
       const task = goalObjective && !record.task.goal
         ? { ...record.task, goal: { objective: goalObjective } }
@@ -598,6 +617,9 @@ export function startCloudTaskWatch(
     if (event.type !== 'run.state') return;
     const payload = event.payload as z.output<typeof events['run.state']>;
     const store = useCloudTaskStore.getState();
+    // The run of a conversation this computer had the server delete stops after the delete: it is gone here.
+    if (store.deletedHere[payload.conversationId]) return;
+    const serverId = snapshot.server?.serverId;
     const change: CloudRunEvent = {
       conversationId: payload.conversationId,
       runId: payload.runId,
@@ -609,10 +631,10 @@ export function startCloudTaskWatch(
       pendingDetail: payload.pending?.detail,
     };
     received?.push(change);
-    store.applyRunState(change, snapshot.server?.serverId);
+    store.applyRunState(change, serverId);
     if (!received && current(snapshot)) checkMetadata(payload.conversationId, snapshot);
     if (payload.state !== 'finished') return;
-    const localId = localIdForCloud(store.links, payload.conversationId);
+    const localId = localIdForCloud(store.links, payload.conversationId, serverId);
     const deps = createCloudTaskDeps(connection);
     if (!localId || !deps) return;
     void deps.call('conversations.list', {}).then(async ({ items }) => {

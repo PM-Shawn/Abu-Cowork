@@ -8,7 +8,7 @@ import type { MethodRouter, SessionRegistry } from '../link/session';
 import { RetryableRpcFailure, RpcFailure } from '../link/rpcFailure';
 import { DATA_EPOCH_SQL } from '../store/settings';
 import type { Store } from '../store/store';
-import { environmentId, isConnectorEnvironmentId, type Workspace } from '../env/driver';
+import { environmentId, isReservedEnvironmentId, type Workspace } from '../env/driver';
 import { inFolder } from './heldFolder';
 import { normalizeObjective } from '@/core/goal/goalTransitions';
 import { readConversationGoal } from './goals';
@@ -22,9 +22,9 @@ type CreateParams = z.output<(typeof methods)['tasks.create']['params']>;
 type SendParams = z.output<(typeof methods)['tasks.send']['params']>;
 type ConversationItem = z.input<(typeof methods)['conversations.list']['result']>['items'][number];
 
-/** Rejects a conversation or workspace id that collides with the connector environment prefix. */
+/** Rejects a conversation or workspace id in a namespace of environments that belong to no conversation. */
 export function rejectReservedConversationId(id: string): void {
-  if (isConnectorEnvironmentId(id)) {
+  if (isReservedEnvironmentId(id)) {
     throw new RpcFailure(RpcErrorCode.invalidParams, 'Invalid conversation id');
   }
 }

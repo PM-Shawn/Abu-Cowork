@@ -261,6 +261,7 @@ describe('server sessions', () => {
       const publishAll = (marker: string) => {
         services.events.publishEvent('update.status', null, { state: 'available', fromVersion: '1.0.0', toVersion: '1.1.0' });
         services.events.publishEvent('storage.low', null, { freeBytes: 1024 });
+        services.events.publishEvent('storage.changed', null, {});
         services.events.publishEvent('backup.autoFailed', null, { failedAt: clock() });
         services.events.publishEvent('pair.mobileRegistered', null, { deviceId: marker, name: 'Phone', model: 'iPhone' });
       };
@@ -277,7 +278,7 @@ describe('server sessions', () => {
       const desktopEvents = await seen(office), phoneEvents = await seen(phone);
       publishAll('live');
       await within(Promise.all([desktopEvents.done, phoneEvents.done]), 10_000, 'the live events');
-      const managed = ['update.status', 'storage.low', 'backup.autoFailed', 'pair.mobileRegistered'];
+      const managed = ['update.status', 'storage.low', 'storage.changed', 'backup.autoFailed', 'pair.mobileRegistered'];
       expect(desktopEvents.received.map(event => event.type)).toEqual([...managed, ...managed]);
       expect(phoneEvents.received.map(event => event.type)).toEqual(['pair.mobileRegistered', 'pair.mobileRegistered']);
     });

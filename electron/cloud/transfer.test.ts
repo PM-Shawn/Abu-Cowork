@@ -15,6 +15,8 @@ import { createWriteBackCopies } from './writeBackCopies.cjs';
 const scratch = path.join(process.cwd(), '.agent', 'cloud-transfer-tests');
 /** The module object the main process calls, so a test can act between its steps. */
 const fsModule = createRequire(import.meta.url)('node:fs/promises') as typeof fs;
+/** The registry of private folders that the main process's modules read. */
+const { protectMainDirectory } = createRequire(import.meta.url)('../fsHost.cjs') as { protectMainDirectory: (directory: string) => void };
 const SHA = 'b'.repeat(64);
 const server = { serverId: 'server-1' };
 const noWrites = { select: async () => { throw new Error('No write expected'); } };
@@ -65,6 +67,20 @@ describe('cloud transfer host checks', () => {
     await expect(host.dispatch('writeBack.inspect', { root: 'Reports', conversationId: 'c-1', paths: [] }, server)).rejects.toMatchObject({ code: 'invalid' });
     await expect(host.dispatch('writeBack.link', { root: dataDir, conversationId: 'c-1', turnConversationId: 'local-1', loopId: 'l-1', path: 'a/link', linkTarget: '../../outside', how: 'create' }, server))
       .rejects.toMatchObject({ code: 'invalid' });
+  });
+
+  it.skipIf(process.platform === 'win32')('places no link whose way to its target passes through a link in the folder', async () => {
+    const root = path.join(dataDir, 'root');
+    await fs.mkdir(path.join(root, 'a'), { recursive: true });
+    // The folder holds `a/p`, a link to the folder itself.
+    await fs.symlink('..', path.join(root, 'a', 'p'));
+    records.setFolder(server.serverId, 'c-1', root);
+    const request = { root, conversationId: 'c-1', turnConversationId: 'local-1', loopId: 'l-1', how: 'create' };
+    await expect(host.dispatch('writeBack.link', { ...request, path: 'a/q', linkTarget: 'p/..' }, server)).rejects.toMatchObject({ code: 'invalid' });
+    await expect(host.dispatch('writeBack.link', { ...request, path: 'a/q', linkTarget: 'p/../.ssh/id_ed25519' }, server))
+      .rejects.toMatchObject({ code: 'invalid' });
+    expect((await fs.readdir(path.join(root, 'a'))).sort()).toEqual(['p']);
+    expect(await host.dispatch('writeBack.link', { ...request, path: 'a/r', linkTarget: 'p' }, server)).toEqual({ placed: true, path: 'a/r' });
   });
 
   it('writes no file through a link standing where a folder is expected', async () => {
@@ -201,6 +217,39 @@ describe('cloud transfer host checks', () => {
     expect(records.folder(server.serverId, 'c-1')).toEqual({ root, device: String(info.dev), inode: String(info.ino) });
     await expect(host.dispatch('writeBack.inspect', { root, conversationId: 'c-1', paths: [] }, server))
       .resolves.toMatchObject({ rootExists: false });
+  });
+
+  it('reads and sends nothing of a private folder of the main process that the renderer names', async () => {
+    const own = path.join(dataDir, 'own');
+    await fs.mkdir(own);
+    await fs.writeFile(path.join(own, 'server.json'), '{}');
+    protectMainDirectory(own);
+    const task = { message: 'm', permissionMode: 'standard', model: { providerId: 'p', modelId: 'm' } };
+    await expect(host.dispatch('upload.scan', { root: own }, server)).rejects.toThrow(/private/);
+    await expect(host.dispatch('upload.prepare', { root: own, task }, server)).rejects.toThrow(/private/);
+    await expect(host.dispatch('upload.prepare', { root: null, task, attachments: [{ source: path.join(own, 'server.json'), name: 'server.json' }] }, server))
+      .rejects.toThrow(/private/);
+    await expect(host.dispatch('file.describe', { path: path.join(own, 'server.json') }, server)).rejects.toThrow(/private/);
+    expect(records.list('upload', server.serverId)).toEqual([]);
+  });
+
+  it('gives a write-back and its undo no folder that has become private to the main process', async () => {
+    const folder = path.join(dataDir, 'folder');
+    await fs.mkdir(folder);
+    await fs.writeFile(path.join(folder, 'a.txt'), 'a');
+    const task = { message: 'm', permissionMode: 'standard', model: { providerId: 'p', modelId: 'm' } };
+    const prepared = await host.dispatch('upload.prepare', { root: folder, task }, server);
+    const copies = copiesOf(path.join(dataDir, 'app'), records);
+    const conversationId = randomUUID();
+    const loopId = randomUUID();
+    const written = { kind: 'file', sha256: createHash('sha256').update('b').digest('hex') };
+    expect(await copies.keep({ conversationId, loopId, root: folder, absolute: path.join(folder, 'a.txt'), after: written })).toBe(true);
+    protectMainDirectory(folder);
+
+    await expect(host.dispatch('upload.created', { clientRequestId: prepared.clientRequestId, conversationId: 'c-1' }, server)).rejects.toThrow(/private/);
+    expect(records.folder(server.serverId, 'c-1')).toBeNull();
+    const recorded = path.join(folder, 'a.txt').split(path.sep).join('/');
+    await expect(copies.assess({ conversationId, loopId, direction: 'undo', paths: [recorded] })).rejects.toThrow(/private/);
   });
 
   it('adds a Keynote deck named .key to a cloud folder and refuses a key file of that name', async () => {
@@ -879,6 +928,40 @@ describe('cloud transfer host checks', () => {
       const prepared = await host.dispatch('upload.prepare', { root, task: TASK, attachments: [{ source: photo, name: 'photo.png' }] }, server);
       expect(prepared.scan).toMatchObject({ root, files: [{ path: 'a.txt' }] });
       expect(prepared.attachments.files.map((file: { path: string }) => file.path)).toEqual(['.abu-attachments/photo.png']);
+    });
+
+    it('reads a folder that changed after it was read again under a new upload, keeping the attachments it copied', async () => {
+      const root = path.join(dataDir, 'folder');
+      await fs.mkdir(root);
+      await fs.writeFile(path.join(root, 'a.txt'), 'a');
+      const photo = path.join(dataDir, 'photo.png');
+      await fs.writeFile(photo, 'png');
+      const prepared = await host.dispatch('upload.prepare', { root, task: TASK, attachments: [{ source: photo, name: 'photo.png' }] }, server);
+      await host.dispatch('upload.update', { clientRequestId: prepared.clientRequestId, patch: { uploadId: 'u-1', confirmed: [prepared.scan.files[0].sha256] } }, server);
+      await fs.writeFile(path.join(root, 'a.txt'), 'changed');
+      await fs.rm(photo);
+
+      const renewed = await host.dispatch('upload.renew', { clientRequestId: prepared.clientRequestId }, server);
+
+      expect(renewed.clientRequestId).not.toBe(prepared.clientRequestId);
+      expect(renewed).toMatchObject({
+        task: TASK, uploadId: null, confirmed: [], putRequestIds: {}, state: 'uploading',
+        scan: { root, files: [{ path: 'a.txt', size: 7, sha256: createHash('sha256').update('changed').digest('hex') }] },
+        attachments: { root: stage(renewed.clientRequestId), files: prepared.attachments.files },
+      });
+      expect(renewed.commitRequestId).not.toBe(prepared.commitRequestId);
+      expect(renewed.createRequestId).not.toBe(prepared.createRequestId);
+      expect(await fs.readFile(path.join(stage(renewed.clientRequestId), '.abu-attachments', 'photo.png'), 'utf8')).toBe('png');
+      await expect(fs.access(stage(prepared.clientRequestId))).rejects.toMatchObject({ code: 'ENOENT' });
+      expect(records.list('upload', server.serverId)).toEqual([renewed]);
+    });
+
+    it('refuses to read again an upload of attachments only', async () => {
+      const photo = path.join(dataDir, 'photo.png');
+      await fs.writeFile(photo, 'png');
+      const prepared = await host.dispatch('upload.prepare', { root: null, task: TASK, attachments: [{ source: photo, name: 'photo.png' }] }, server);
+      await expect(host.dispatch('upload.renew', { clientRequestId: prepared.clientRequestId }, server)).rejects.toMatchObject({ code: 'invalid' });
+      expect(records.list('upload', server.serverId)).toEqual([prepared]);
     });
 
     describe('upload.prepare failures', () => {

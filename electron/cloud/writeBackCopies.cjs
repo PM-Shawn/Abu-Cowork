@@ -13,6 +13,7 @@
 const { createHash, randomUUID } = require('node:crypto');
 const fs = require('node:fs/promises');
 const path = require('node:path');
+const { assertAllowed } = require('../fsHost.cjs');
 const { folderIdentity, sameFolderIdentity } = require('./folderIdentity.cjs');
 
 const FORMAT_VERSION = 1;
@@ -233,8 +234,12 @@ function createWriteBackCopies(options) {
   function rootOf(dir, value) {
     const original = path.resolve(value.root);
     const picked = selectedFolders.get(dir);
-    if (picked !== undefined && sameFolderIdentity(folderIdentity(picked), value.identity)) return picked;
-    return sameFolderIdentity(folderIdentity(original), value.identity) ? original : null;
+    const root = picked !== undefined && sameFolderIdentity(folderIdentity(picked), value.identity) ? picked
+      : sameFolderIdentity(folderIdentity(original), value.identity) ? original : null;
+    // `entries.json` sits in a folder the renderer writes: the folder it names stays within the
+    // renderer's own file access, which keeps out the main process's private folders.
+    if (root !== null) assertAllowed(root);
+    return root;
   }
 
   async function targetOf(value, root, recorded) {

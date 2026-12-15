@@ -11,7 +11,10 @@
 const { createHash, randomBytes, randomUUID } = require('node:crypto');
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { CHUNK_BYTES, OPEN_SOURCE, assertSourcePath, linkStaysInFolder, scanFolder, verifyOpenedSource } = require('./scanWorker.cjs');
+const {
+  CHUNK_BYTES, OPEN_SOURCE, assertSourcePath, linkPassesThroughLink, linkStaysInFolder, scanFolder, verifyOpenedSource,
+} = require('./scanWorker.cjs');
+const { assertAllowed } = require('../fsHost.cjs');
 const { folderIdentity, sameFolderIdentity } = require('./folderIdentity.cjs');
 const { placeCopy } = require('./writeBackCopies.cjs');
 
@@ -766,6 +769,7 @@ function createTransferHost(options) {
     const target = request.linkTarget;
     if (typeof target !== 'string' || !linkStaysInFolder(relative, target)) throw hostError('invalid', 'The link leaves the folder');
     const directory = await parentInside(root, relative, true);
+    if (await linkPassesThroughLink(directory, target)) throw hostError('invalid', 'The link leads through another link');
     const name = (await diskName(directory, path.basename(relative))) ?? path.basename(relative);
     const link = { kind: 'symlink', linkTarget: target, sha256: linkDigest(target) };
     const create = async (candidate) => {
@@ -1028,7 +1032,31 @@ function createTransferHost(options) {
     return scan(root, { platform, onProgress: (progress) => onScanProgress({ root, ...progress }) });
   }
 
+  /**
+   * The folders and files of `action` that come from the renderer: those it names, and the folder
+   * an upload it prepared registers for write-back.
+   */
+  function rendererPaths(action, request, server) {
+    switch (action) {
+      case 'upload.scan': return [request.root];
+      case 'upload.prepare': return [
+        ...(request.root === null ? [] : [request.root]),
+        ...(Array.isArray(request.attachments) ? request.attachments.map((attachment) => attachment?.source) : []),
+      ];
+      case 'file.describe': return [request.path];
+      case 'upload.created':
+      case 'upload.renew': {
+        const { scan } = uploadRecord(server, request.clientRequestId);
+        return scan === null ? [] : [scan.root];
+      }
+      default: return [];
+    }
+  }
+
   async function dispatch(action, request, server) {
+    // What the renderer names stays within its own file access, which keeps out the main
+    // process's private folders (`fsHost.assertAllowed`).
+    for (const named of rendererPaths(action, request, server)) assertAllowed(absoluteFolder(named));
     if (action.startsWith('writeBack.')) await recoverLeftovers();
     switch (action) {
       // The preview before sending: what would be sent, with nothing kept to resume.
@@ -1072,6 +1100,33 @@ function createTransferHost(options) {
           }
           throw error;
         }
+      }
+      case 'upload.renew': {
+        // A file of the folder changed after the scan: the upload starts over from a new scan under
+        // a new request the server has not seen, with the attachments it already copied.
+        const { uploadRecordSchema } = schemas();
+        const old = uploadRecord(server, request.clientRequestId);
+        if (old.scan === null) throw hostError('invalid', 'An upload without a folder has no folder to read again');
+        const scanned = await scanRoot(absoluteFolder(old.scan.root));
+        if (old.attachments) {
+          const { portablePathKey } = protocol();
+          const taken = new Set(scanned.files.map((file) => portablePathKey(file.path)));
+          if (old.attachments.files.some((file) => taken.has(portablePathKey(file.path)))) {
+            throw hostError('invalid', 'The folder already holds a file where an attachment goes');
+          }
+        }
+        const clientRequestId = randomUUID();
+        if (old.attachments) await fs.rename(attachmentRoot(old.clientRequestId), attachmentRoot(clientRequestId));
+        records.remove('upload', old.clientRequestId);
+        meters.delete(old.clientRequestId);
+        return records.put(uploadRecordSchema.parse({
+          kind: 'upload', clientRequestId, serverId: server.serverId, scan: scanned,
+          ...(old.attachments ? { attachments: { ...old.attachments, root: attachmentRoot(clientRequestId) } } : {}),
+          task: old.task,
+          ...(old.handoffConversationId !== undefined && { handoffConversationId: old.handoffConversationId }),
+          ...(old.attachmentConversationId !== undefined && { attachmentConversationId: old.attachmentConversationId }),
+          commitRequestId: randomUUID(), createRequestId: randomUUID(), putRequestIds: {}, uploadId: null, confirmed: [], state: 'uploading',
+        }));
       }
       case 'upload.list': return records.list('upload', server.serverId);
       case 'upload.update': {

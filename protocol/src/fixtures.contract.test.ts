@@ -247,6 +247,26 @@ describe('RPC validation', () => {
     expect(result.success).toBe(false);
   });
 
+  it('rejects a link reached through another link, in the results and in an upload', () => {
+    const link = (path: string, linkTarget: string) => ({
+      kind: 'created', path, size: linkTarget.length, executable: false, newSha256: 'a'.repeat(64), linkTarget,
+    });
+    const changes = (list: unknown[]) => methods['results.changes'].result.safeParse({ revision: 1, excluded: [], changes: list });
+    // `a/p` leads to the folder itself, so `a/q` leads to the folder above it.
+    expect(changes([link('a/p', '..'), link('a/q', 'p/..')]).success).toBe(false);
+    expect(changes([link('a/p', '..'), link('a/q', './p/../x.txt')]).success).toBe(false);
+    expect(changes([link('a/p', '..'), link('a/q', 'p')]).success).toBe(true);
+    expect(changes([link('a/p', '..'), link('a/q', 'p/.')]).success).toBe(true);
+    expect(changes([link('a/p', '..'), link('a/q', '../a/x.txt')]).success).toBe(true);
+
+    const file = (path: string, linkTarget: string) => ({
+      kind: 'symlink', path, size: linkTarget.length, sha256: 'a'.repeat(64), mtime: 1, executable: false, chunks: [], linkTarget,
+    });
+    const begin = (files: unknown[]) => methods['uploads.begin'].params.safeParse({ clientRequestId: '00000000-0000-4000-8000-000000000001', files });
+    expect(begin([file('p', '.'), file('q', 'p/..')]).success).toBe(false);
+    expect(begin([file('p', '.'), file('q', 'p')]).success).toBe(true);
+  });
+
   it('requires UUID v4 request IDs and nonnegative revisions', () => {
     const params = { approvalId: 'a1', revision: 0, allow: true };
     expect(methods['approvals.decide'].params.safeParse({ ...params, clientRequestId: '123' }).success).toBe(false);

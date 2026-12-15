@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { methods, portablePathKey, RpcErrorCode, UPLOAD_CHUNK_BYTES, uploadChunkSizes, uploadSpaceNeeded } from '@abu/protocol';
 import type { z } from 'zod';
 import { CLOUD_ATTACHMENT_DIR } from '@/core/cloud/attachments';
+import { isReservedEnvironmentId } from '../env/driver';
 import type { MethodRouter } from '../link/session';
 import { IDEMPOTENCY_TTL_MS } from '../link/idempotency';
 import { RetryableRpcFailure, RpcFailure } from '../link/rpcFailure';
@@ -707,6 +708,13 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
 export type Uploads = ReturnType<typeof createUploads>;
 
 export function registerUploadMethods(router: MethodRouter, uploads: Uploads): void {
+  // No upload has an id in a namespace of environments that belong to no conversation.
+  const named = (params: { uploadId: string } | { beginRequestId: string }) => {
+    if ('uploadId' in params && isReservedEnvironmentId(params.uploadId)) invalid('Invalid upload id');
+  };
+  router.guard('uploads.put', named);
+  router.guard('uploads.commit', named);
+  router.guard('uploads.abort', named);
   router.register('uploads.estimate', (params, context) => uploads.estimate(context.device.deviceId, params));
   router.registerPrepared('uploads.begin', (params, context) => uploads.prepareBegin(context.device.deviceId, params),
     (params, context) => uploads.begin(context.device.deviceId, params));

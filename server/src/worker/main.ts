@@ -19,13 +19,20 @@ import { ENV_WORKSPACE } from './hosts/envFiles';
 import { runWorkerAttempt, type WorkerOutcome } from './hosts/workerRuntimeHost';
 import { takeTaskSettings } from './taskSettings';
 import { createBrowserTakeover } from './hosts/browserTakeover';
+import { signInBrowser, signInFailureText } from './hosts/browserSignIn';
 import { RpcErrorCode } from '@abu/protocol';
 
 // One worker process runs one attempt of one run. stdout carries protocol
 // lines only; every diagnostic goes to stderr with model credentials removed.
 const redactor = createNodeSecretRedactor();
 const diagnostics = console.error.bind(console);
-const log = (...args: unknown[]): void => diagnostics(redactor.text(format(...args)));
+/** This worker runs no task: it opens a sign-in page for the person (`worker.browser.signIn`). */
+let signingIn = false;
+// A sign-in worker writes the kind of its failure and nothing else: what the browser's code writes for a task (the
+// origin of a window it closed, of a dialog or of a download) names the site the person signs in to.
+const log = (...args: unknown[]): void => {
+  if (!signingIn) diagnostics(redactor.text(format(...args)));
+};
 console.error = log;
 console.log = log;
 console.info = log;
@@ -76,7 +83,9 @@ function write(message: unknown): void {
 function terminateProtocol(error: unknown): void {
   if (terminating) return;
   terminating = true;
-  log('[worker] protocol failure', error instanceof Error ? error.message : 'Invalid worker message');
+  // A sign-in worker names the type of the failure: what a failure says can quote the address it was asked to open.
+  if (signingIn) diagnostics(`[worker] protocol failure: ${error instanceof Error ? error.name : 'invalid worker message'}`);
+  else log('[worker] protocol failure', error instanceof Error ? error.message : 'Invalid worker message');
   lifetime.abort(error);
   flushAndExit(WORKER_EXIT_CODES.protocolFailure);
 }
@@ -134,7 +143,7 @@ async function dispatch(method: string, raw: unknown): Promise<unknown> {
       applySettings(params.revision as number, params.settings as Record<string, unknown>);
       return { ok: true };
     case 'worker.start': {
-      if (start) throw new RpcError(-32602, 'This worker already accepted a run');
+      if (start || signingIn) throw new RpcError(-32602, 'This worker already accepted its work');
       if (!current) throw new RpcError(-32602, 'Settings must arrive before the run starts');
       start = params as unknown as WorkerStartParams;
       execution = execute(start).then(undefined, (error: unknown) => log('[worker] run could not settle', error));
@@ -159,6 +168,21 @@ async function dispatch(method: string, raw: unknown): Promise<unknown> {
     case 'worker.browser.input': return browserTakeover.input(parsed as Parameters<typeof browserTakeover.input>[0]);
     case 'worker.browser.snapshot': return browserTakeover.snapshot(parsed as Parameters<typeof browserTakeover.snapshot>[0]);
     case 'worker.browser.close': return browserTakeover.close(parsed as Parameters<typeof browserTakeover.close>[0]);
+    case 'worker.browser.signIn': {
+      if (start || signingIn) throw new RpcError(-32602, 'This worker already accepted its work');
+      if (!current) throw new RpcError(-32602, 'Settings must arrive before the sign-in starts');
+      signingIn = true;
+      await signInBrowser({
+        daemon, signal: lifetime.signal, takeover: browserTakeover,
+        config: () => settings.reader.getSnapshot().browserPermissionConfigV2,
+        sessionId: params.sessionId as string, url: params.url as string,
+      }).then(undefined, (error: unknown) => {
+        // Only the kind of failure is written: any other error can quote an address or a page.
+        diagnostics(`[worker] sign-in failed: ${signInFailureText(error)}`);
+        throw error;
+      });
+      return { ok: true };
+    }
     default:
       throw new RpcError(-32601, `Method not found: ${method}`);
   }
@@ -188,8 +212,10 @@ input.on('line', raw => {
             write({ jsonrpc: '2.0', id: message.id, error: { code: error.code, message: 'focusChanged' } });
             return;
           }
+          // A failed sign-in is answered with its kind (`SIGN_IN_FAILURES`), which the server writes to its log.
           write({ jsonrpc: '2.0', id: message.id, error: { code: WORKER_ERROR_CODES.requestDenied,
-            message: 'The browser handoff command could not be completed' } });
+            message: message.method === 'worker.browser.signIn' && signingIn ? signInFailureText(error)
+              : 'The browser handoff command could not be completed' } });
         }).then(undefined, terminateProtocol);
         return;
       }

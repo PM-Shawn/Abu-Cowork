@@ -121,6 +121,9 @@ export const workerMethods = {
   'worker.browser.input': { params: browserLease.extend({ input: adminMethods['browser.takeover.input'].params.shape.input }), result: ack },
   'worker.browser.snapshot': { params: browserLease, result: snapshot.extend({ visitedOrigins: z.array(id) }) },
   'worker.browser.close': { params: browserLease, result: ack },
+  // 「重新登录」: a worker that runs no task opens `url` in the browser of environment `sessionId` and hands the page
+  // to the person (`wait.enter` under one of `signInToolUseIds`). It answers once the person finished and the browser closed.
+  'worker.browser.signIn': { params: z.strictObject({ sessionId: id, url: z.url({ protocol: /^https?$/ }) }), result: ack },
   // A partial settings object merged over the worker's current settings. The first one
   // arrives before `worker.start` and carries the whole set the run needs.
   'worker.settings': { params: z.strictObject({ revision: uint, settings: jsonObject }), result: ack },
@@ -231,6 +234,31 @@ export type DeviceToolDefinition = z.output<typeof deviceTool>;
 export type ServerToolDefinition = z.output<typeof serverTool>;
 export type EnvFileParams = z.output<typeof fileParams>;
 export type WaitKind = z.output<typeof waitKind>;
+
+/** The tool that opens the page of a `worker.browser.signIn` worker. */
+export const SIGN_IN_OPEN_TOOL = 'abu-browser__create_tab';
+
+/**
+ * The two tool calls a `worker.browser.signIn` worker makes, named after its session: `open` opens the page with
+ * `SIGN_IN_OPEN_TOOL`, `page` hands over a page that showed no sign-in while it opened.
+ */
+export function signInToolUseIds(sessionId: string): { open: string; page: string } {
+  return { open: `${sessionId}/open`, page: `${sessionId}/page` };
+}
+
+/**
+ * Why a sign-in ended without the person finishing it. A worker refuses `worker.browser.signIn` with the text of
+ * one of these kinds as the message, and with `unexpected <error type>` for any other failure. The message holds
+ * nothing a page or a tool said, so the worker and the server may write it to their logs.
+ */
+export const SIGN_IN_FAILURES = {
+  blocked: 'The website permissions do not allow opening this site',
+  notOpened: 'The sign-in page did not open',
+  stopped: 'The sign-in was stopped before its page opened',
+  unfinished: 'The person did not finish signing in',
+} as const;
+
+export type SignInFailureKind = keyof typeof SIGN_IN_FAILURES;
 
 /** JSON-RPC error codes the daemon returns to a worker. */
 export const WORKER_ERROR_CODES = {

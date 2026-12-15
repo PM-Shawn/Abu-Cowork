@@ -4016,6 +4016,8 @@ const enUS: TranslationDict = {
     browserLoginSavedAt: 'Saved',
     browserLoginClear: 'Clear',
     browserLoginClearConfirmTitle: 'Clear the sign-in saved in the cloud browser?',
+    browserLoginInvalid: 'Expired, sign in again',
+    browserLoginRelogin: 'Sign in again',
   },
 
   cloudRun: {

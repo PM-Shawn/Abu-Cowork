@@ -8,8 +8,10 @@ import type { WorkerProcess } from './workerProcess';
 import * as workerProcess from './workerProcess';
 import { join } from 'node:path';
 import { createEventLog } from '../link/events';
-import { MethodRouter } from '../link/session';
+import { MethodRouter, type MethodContext } from '../link/session';
 import type { Store } from '../store/store';
+import * as storeModule from '../store/store';
+import { BrowserRelogin, registerBrowserReloginMethods, SIGN_IN_SESSION_MS } from './browserRelogin';
 import { newRequestId } from '../testing/linkFixture';
 import { removeAfterCommit } from './fileOps';
 import { registerHandoffMethods } from './handoff';
@@ -40,10 +42,13 @@ interface BrowserFixture {
   enterLogin(worker: workerProcess.WorkerHandler): Promise<unknown>;
   declineLogin(): void;
   store: ReturnType<typeof testStore>['store'];
+  /** The folder the fixture keeps its files in. */
+  root: string;
+  totalMemoryBytes: number;
 }
 
 /** A run service on a 4 GiB server whose workers start and wait until the test settles them. */
-async function waitingBrowserService(test: (fixture: BrowserFixture) => Promise<void>) {
+async function waitingBrowserService(test: (fixture: BrowserFixture) => Promise<void>, totalMemoryBytes = 4 * 2 ** 30) {
   vi.useFakeTimers();
   const fixture = testStore();
   vi.setSystemTime(fixture.clock());
@@ -74,17 +79,22 @@ async function waitingBrowserService(test: (fixture: BrowserFixture) => Promise<
           settings(structuredClone(params));
           if (browser.onSettings) await browser.onSettings();
         }
+        // A sign-in stays open until its worker is stopped.
+        if (method === 'worker.browser.signIn') {
+          await done.promise;
+          throw new Error('The worker exited before answering worker.browser.signIn');
+        }
         return { ok: true };
       } };
   });
   const start = () => RunService.start({ store, events: () => events, envDriver: driver, imageVersion: 'fixture',
-    cpus: 2, totalMemoryBytes: 4 * 2 ** 30, workerPath: '', resourceDir: fixture.dir.path,
+    cpus: 2, totalMemoryBytes, workerPath: '', resourceDir: fixture.dir.path,
     settings: () => ({ revision: 1, settings: { language: 'en-US', browserPermissionConfigV2: structuredClone(config) } }),
     connectors: () => [], connectorDriver: async () => new LocalConnectorDriver(join(fixture.dir.path, 'connector-env')),
     deviceTools: () => [], egress: () => { throw new Error('Unexpected network request'); } });
   let service = await start();
   const browser: BrowserFixture = {
-    get service() { return service; }, config, workers, store, driver, events, starts,
+    get service() { return service; }, config, workers, store, driver, events, starts, root: fixture.dir.path, totalMemoryBytes,
     async restart() { await service.halt(); service = await start(); },
     enqueue(conversationId) {
       store.db.prepare(`INSERT INTO conversations (id,title,location,status,permission_mode,model,created_at,updated_at)
@@ -449,6 +459,222 @@ it('keeps a 3 GiB environment queued while a page waiting for the person holds 1
     await vi.waitUntil(() => workers[2]);
     await workers[2].started;
     expect(service.run(c).state).toBe('running');
+  }));
+
+it('measures the waiting pages again when another task starts waiting while an environment outside the queue is admitted', () =>
+  waitingBrowserService(async ({ store, service, driver, workers, enqueue, enterLogin }) => {
+    store.db.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('concurrency', '2', 0)").run();
+    // 4 GiB: an environment of 3 GiB fits beside one waiting page of 0.3 GiB, and not beside two.
+    driver.memoryBytes = Math.floor(0.3 * 2 ** 30);
+    const a = enqueue('a');
+    await vi.waitUntil(() => workers[0]);
+    await workers[0].started;
+    void enterLogin(workers[0].handler).then(undefined, () => {});
+    enqueue('b');
+    await vi.waitUntil(() => workers[1]);
+    await workers[1].started;
+
+    // The reading of the first page is still out when the second task hands its page to the person.
+    const reading = Promise.withResolvers<void>();
+    const handle = service['attempts'].get(a)!.environment!.handle;
+    const read = handle.memoryCurrent.bind(handle);
+    handle.memoryCurrent = async () => { await reading.promise; return read(); };
+    const admitted = service.admitEnvironment(new AbortController().signal);
+    void enterLogin(workers[1].handler).then(undefined, () => {});
+    await vi.waitUntil(() => service['waitingPages']().length === 2);
+    reading.resolve();
+    expect(await admitted).toBeUndefined();
+    expect(service['extraEnvironments']).toBe(0);
+  }));
+
+const GIB = 2 ** 30;
+const signInSite = 'shop.example';
+
+/** Task `id` hands its page to the person; `memory` answers each reading of what that page holds from then on. */
+async function waitingPage(fixture: BrowserFixture, id: string, memory: () => Promise<number>) {
+  const index = fixture.workers.length;
+  const run = fixture.enqueue(id);
+  await vi.waitUntil(() => fixture.workers[index]);
+  await fixture.workers[index].started;
+  const waiting = fixture.enterLogin(fixture.workers[index].handler);
+  await vi.waitUntil(() => fixture.service['waitingPages']().some(page => page.runId === run));
+  fixture.service['attempts'].get(run)!.environment!.handle.memoryCurrent = memory;
+  return { run, waiting };
+}
+
+/** 「重新登录」 beside the run service of `fixture`, wired as the daemon wires the two. */
+function signInBrowsers({ service, store, config, root, totalMemoryBytes }: BrowserFixture) {
+  const logins = new BrowserLogins(store);
+  logins.invalidate(signInSite, logins.beginTakeover(signInSite)({ cookies: [], origins: [] }, ['https://' + signInSite])!.ref);
+  const router = new MethodRouter();
+  const environments = new LocalConnectorDriver(join(root, 'sign-in-env'));
+  const relogin = new BrowserRelogin({
+    store, logins, select: async () => environments, imageVersion: 'fixture', totalMemoryBytes, workerPath: '', resourceDir: root,
+    settings: () => ({ revision: 1, settings: { language: 'en-US', browserPermissionConfigV2: structuredClone(config) } }),
+    admit: signal => service.admitEnvironment(signal),
+  });
+  registerBrowserReloginMethods(router, relogin, new TransferRegistry(store.now));
+  let requests = 0;
+  /** `browserLogins.relogin.open` as a session runs it; the answer is `opened` or the code of the refusal. */
+  const open = async (): Promise<number | 'opened' | Error> => {
+    const params = { site: signInSite, clientRequestId: `00000000-0000-4000-8000-${String(++requests).padStart(12, '0')}` } as never;
+    const after: Array<() => void> = [];
+    const context = {
+      device: { deviceId: 'desktop', type: 'desktop' }, session: { ended: new AbortController().signal },
+      afterTransaction: (work: () => void) => { after.push(work); },
+    } as unknown as MethodContext;
+    try {
+      context.prepared = await router.preparation('browserLogins.relogin.open')!(params, context);
+      await router.get('browserLogins.relogin.open')!(params, context);
+      return 'opened';
+    } catch (error) {
+      return error instanceof RpcFailure ? error.code : error as Error;
+    } finally {
+      for (const work of after) work();
+    }
+  };
+  return { relogin, open };
+}
+
+it('keeps a waiting page where it is while an environment outside the queue is measured, and counts what the pages hold at one moment', () =>
+  waitingBrowserService(async fixture => {
+    const { service, store, driver } = fixture;
+    store.db.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('concurrency', '2', 0)").run();
+    // 9 GiB: an environment of 4 GiB fits beside pages that hold 4.5 GiB together, and beside no more.
+    driver.memoryBytes = GIB / 4;
+    let held = GIB / 4;
+    const a = await waitingPage(fixture, 'a', async () => held);
+    const slow = Promise.withResolvers<number>();
+    const readings = vi.fn<() => Promise<number>>().mockReturnValueOnce(slow.promise).mockResolvedValue(2 * GIB);
+    const b = await waitingPage(fixture, 'b', readings);
+    void b.waiting.then(undefined, () => {});
+
+    const admitted = service.admitEnvironment(new AbortController().signal);
+    await vi.waitUntil(() => readings.mock.calls.length === 1);
+    // The person finishes on the first page while the reading of the second is out. That page held 0.25 GiB when it
+    // was read; its task would go on, come back to wait and hold 3 GiB.
+    const approval = store.db.prepare("SELECT id, revision FROM approvals WHERE state = 'pending' AND run_id = ?").get(a.run)!;
+    service.decideApproval({ approvalId: String(approval.id), revision: Number(approval.revision), allow: false, deviceId: null });
+    held = 3 * GIB;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(service['waitingPages']().map(page => page.runId)).toEqual([a.run, b.run]);
+
+    slow.resolve(2 * GIB);
+    // 4 + 3 + 2 GiB is more than the 8.5 GiB there are.
+    expect(await admitted).toBeUndefined();
+    expect(service['extraEnvironments']).toBe(0);
+    // The first task goes on once the measuring is over.
+    await a.waiting;
+    expect(service.run(a.run).state).toBe('running');
+  }, 9 * GIB));
+
+it('holds no place for a sign-in browser while a waiting page is read, and none once its request has run out of time', () =>
+  waitingBrowserService(async fixture => {
+    const { service, driver } = fixture;
+    const fatal = vi.spyOn(storeModule, 'fatal').mockImplementation(() => {});
+    driver.memoryBytes = GIB / 4;
+    let reading = Promise.withResolvers<number>();
+    const page = await waitingPage(fixture, 'a', () => reading.promise);
+    void page.waiting.then(undefined, () => {});
+    const { relogin, open } = signInBrowsers(fixture);
+    try {
+      const opening = open();
+      await vi.advanceTimersByTimeAsync(SIGN_IN_SESSION_MS - 1);
+      // The reading has not come back: the request waits, and a task could still take the one place.
+      expect(service['extraEnvironments']).toBe(0);
+      expect(service['freeSlots']()).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(await opening).toBe(RpcErrorCode.requestConflict);
+      expect(service['extraEnvironments']).toBe(0);
+      expect(service['freeSlots']()).toBe(1);
+
+      // The reading fails after the request was answered: the daemon goes on, and nothing is held for the request.
+      reading.reject(new Error('Docker did not answer'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fatal).not.toHaveBeenCalled();
+      expect(service['extraEnvironments']).toBe(0);
+
+      // The next request gets a reading of its own, and its browser the place.
+      reading = Promise.withResolvers<number>();
+      reading.resolve(GIB / 4);
+      expect(await open()).toBe('opened');
+      expect(service['extraEnvironments']).toBe(1);
+      expect(service['freeSlots']()).toBe(0);
+    } finally {
+      await relogin.stop();
+      fatal.mockRestore();
+    }
+    expect(service['extraEnvironments']).toBe(0);
+  }));
+
+it('fails the sign-in request whose reading of a waiting page fails, and goes on serving', () =>
+  waitingBrowserService(async fixture => {
+    const { service, driver } = fixture;
+    const fatal = vi.spyOn(storeModule, 'fatal').mockImplementation(() => {});
+    driver.memoryBytes = GIB / 4;
+    let reading = Promise.withResolvers<number>();
+    const page = await waitingPage(fixture, 'a', () => reading.promise);
+    void page.waiting.then(undefined, () => {});
+    const { relogin, open } = signInBrowsers(fixture);
+    try {
+      const opening = open();
+      await vi.advanceTimersByTimeAsync(0);
+      reading.reject(new Error('Docker did not answer'));
+      expect(await opening).toMatchObject({ message: 'Docker did not answer' });
+      expect(fatal).not.toHaveBeenCalled();
+      expect(service['extraEnvironments']).toBe(0);
+      reading = Promise.withResolvers<number>();
+      reading.resolve(GIB / 4);
+      expect(await open()).toBe('opened');
+    } finally {
+      await relogin.stop();
+      fatal.mockRestore();
+    }
+  }));
+
+it('answers a sign-in request that waits for a reading at once when the server stops, and stops without the reading', () =>
+  waitingBrowserService(async fixture => {
+    const { service, driver } = fixture;
+    driver.memoryBytes = GIB / 4;
+    // The reading of the waiting page never comes back.
+    const page = await waitingPage(fixture, 'a', () => new Promise<number>(() => {}));
+    void page.waiting.then(undefined, () => {});
+    const { relogin, open } = signInBrowsers(fixture);
+    const opening = open();
+    await vi.advanceTimersByTimeAsync(0);
+    await relogin.stop();
+    expect(await opening).toBe(RpcErrorCode.requestConflict);
+    expect(service['extraEnvironments']).toBe(0);
+    expect(await open()).toBe(RpcErrorCode.requestConflict);
+    // The run service stops as well, with the reading still out.
+    await service.halt();
+  }));
+
+it('answers the waiting sign-in requests at once while the connection service address changes, and opens none until the change is over', () =>
+  waitingBrowserService(async fixture => {
+    const { service, driver } = fixture;
+    driver.memoryBytes = GIB / 4;
+    const reading = Promise.withResolvers<number>();
+    const page = await waitingPage(fixture, 'a', () => reading.promise);
+    void page.waiting.then(undefined, () => {});
+    const { relogin, open } = signInBrowsers(fixture);
+    try {
+      const opening = open();
+      await vi.advanceTimersByTimeAsync(0);
+      const suspended = relogin.suspend();
+      expect(await opening).toBe(RpcErrorCode.requestConflict);
+      await suspended;
+      expect(service['extraEnvironments']).toBe(0);
+      // A request of the old connection that arrives during the change opens nothing, with the memory there to be read.
+      reading.resolve(GIB / 4);
+      expect(await open()).toBe(RpcErrorCode.requestConflict);
+      expect(service['extraEnvironments']).toBe(0);
+      relogin.resume();
+      expect(await open()).toBe('opened');
+      expect(service['extraEnvironments']).toBe(1);
+    } finally {
+      await relogin.stop();
+    }
   }));
 
 function reserveHandoff(store: Store, id: string) {

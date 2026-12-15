@@ -7,6 +7,7 @@ import {
   isTakeoverWaitingFor,
   modifiersFromEvent,
   mouseButtonFromDom,
+  openCloudRelogin,
   openCloudTakeover,
   originOfUrl,
   scaleTakeoverPoint,
@@ -42,6 +43,29 @@ describe('core/cloud/takeover', () => {
 
     closeCloudTakeover();
     expect(listener).toHaveBeenCalledTimes(2);
+    unsub();
+  });
+
+  it('opens the window on a saved site for 「重新登录」, outside any conversation', () => {
+    const listener = vi.fn();
+    const unsub = subscribeCloudTakeover(listener);
+    expect(() => openCloudRelogin('')).toThrow(/site/);
+    expect(listener).not.toHaveBeenCalled();
+
+    openCloudRelogin('bank.example');
+    expect(getCloudTakeoverState()).toEqual({ open: true, conversationId: null, site: 'bank.example' });
+    const state = getCloudTakeoverState();
+    openCloudRelogin('bank.example');
+    expect(getCloudTakeoverState()).toBe(state);
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    // A conversation's takeover replaces it, and leaves no site behind.
+    openCloudTakeover('conv-1');
+    expect(getCloudTakeoverState()).toEqual({ open: true, conversationId: 'conv-1' });
+    openCloudRelogin('bank.example');
+    closeCloudTakeover();
+    expect(getCloudTakeoverState()).toEqual({ open: false, conversationId: null });
+    expect(getCloudTakeoverState().site).toBeUndefined();
     unsub();
   });
 

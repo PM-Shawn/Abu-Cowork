@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import type { FileHandle } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import * as native from '@abu/link-native';
 import type { CloudLink, CloudTransport, PairedServer } from '@/core/cloud/client';
@@ -15,6 +16,8 @@ interface LinkHost {
   read(linkId: number): Promise<string[] | { closeCode: number | null }>;
   close(linkId: number): Promise<void>;
   download(server: PairedServer, header: { transferId: string; kind: string; offset: number }): Promise<Uint8Array>;
+  upload(server: PairedServer, header: { transferId: string; kind: string; offset: number }, openFile: () => Promise<FileHandle>,
+    expectedDigest?: string): Promise<{ ok: true } | { ok: false; reason: string }>;
   closeAll(): Promise<void>;
 }
 

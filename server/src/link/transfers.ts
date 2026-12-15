@@ -159,6 +159,13 @@ export class TransferRegistry {
     return id;
   }
 
+  /** Aborts when the screencast ends, whichever way: served to its end, withdrawn, revoked or expired. */
+  screencastEnded(id: string): AbortSignal {
+    const cast = this.screencasts.get(id);
+    if (!cast) throw new Error('Unknown screencast');
+    return cast.controller.signal;
+  }
+
   /** Withdraws a screencast offered to `deviceId`. An offer that already ended needs nothing. */
   cancelScreencast(deviceId: string, id: string) {
     const cast = this.screencasts.get(id);

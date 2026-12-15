@@ -345,7 +345,10 @@ describe('CloudConnection', () => {
             pushReply(msg.id, { ok: true });
           } else if (msg.method === 'browser.takeover.open') {
             pushReply(msg.id, { transferId: 'screen-1', kind: 'screencast', offset: 0 });
-          } else if (['browser.takeover.input', 'browser.takeover.done', 'browser.takeover.cancel'].includes(msg.method)) {
+          } else if (msg.method === 'browserLogins.relogin.open') {
+            pushReply(msg.id, { transferId: 'screen-3', kind: 'screencast', offset: 0 });
+          } else if (['browser.takeover.input', 'browser.takeover.done', 'browser.takeover.cancel',
+            'browserLogins.relogin.input', 'browserLogins.relogin.done'].includes(msg.method)) {
             pushReply(msg.id, { ok: true });
           }
         },
@@ -381,6 +384,18 @@ describe('CloudConnection', () => {
         expect(methodsCalled).toContain('browser.takeover.open');
         expect(methodsCalled).toContain('browser.takeover.input');
         expect(methodsCalled).toContain('browser.takeover.done');
+
+        // 「重新登录」 names the site when it opens, and the screen it was given afterwards.
+        expect(await connection.openBrowserRelogin('bank.example')).toEqual({ transferId: 'screen-3', kind: 'screencast', offset: 0 });
+        await connection.sendBrowserReloginInput('screen-3', { kind: 'frameAck', frameId: 1 });
+        await connection.completeBrowserRelogin('screen-3');
+        const relogin = sent.filter((m) => m.method.startsWith('browserLogins.relogin.'));
+        expect(relogin.map((m) => [m.method, Object.keys(m.params).sort()])).toEqual([
+          ['browserLogins.relogin.open', ['clientRequestId', 'site']],
+          ['browserLogins.relogin.input', ['clientRequestId', 'input', 'transferId']],
+          ['browserLogins.relogin.done', ['clientRequestId', 'transferId']],
+        ]);
+        expect(relogin.map((m) => m.params.site ?? m.params.transferId)).toEqual(['bank.example', 'screen-3', 'screen-3']);
       } finally {
         connection.stop();
       }

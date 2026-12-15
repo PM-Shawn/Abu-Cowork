@@ -203,6 +203,14 @@ export function isConnectorEnvironmentId(id: string): boolean {
   return id.toLowerCase().startsWith(CONNECTOR_ENVIRONMENT_PREFIX);
 }
 
+/** The id of the environment of a sign-in browser that belongs to no task starts with it. */
+export const BROWSER_LOGIN_ENVIRONMENT_PREFIX = 'browser-login-';
+
+/** True when an id is in a namespace of environments that belong to no conversation. */
+export function isReservedEnvironmentId(id: string): boolean {
+  return isConnectorEnvironmentId(id) || id.toLowerCase().startsWith(BROWSER_LOGIN_ENVIRONMENT_PREFIX);
+}
+
 export function environmentId(value: string): string {
   if (!value.length || value.length > 128 || value.startsWith('-') || /[^a-zA-Z0-9-]/u.test(value)) throw new Error('Invalid environment identifier');
   return value;

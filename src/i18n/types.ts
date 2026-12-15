@@ -4858,6 +4858,8 @@ export interface TranslationDict {
     browserLoginSavedAt: string;
     browserLoginClear: string;
     browserLoginClearConfirmTitle: string;
+    browserLoginInvalid: string;
+    browserLoginRelogin: string;
   };
 
   // Written by the server: tool results it records for a run and the texts

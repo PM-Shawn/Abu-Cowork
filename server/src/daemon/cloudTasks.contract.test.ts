@@ -1,6 +1,7 @@
 import { linkSync, mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
+import type { JSONType } from 'zod';
 import { methods, RpcErrorCode } from '@abu/protocol';
 import listRequest from '../../../protocol/fixtures/v1/conversations.list.request.json';
 import { messageWithAttachments } from '@/core/cloud/attachments';
@@ -22,9 +23,11 @@ import sendRequest from '../../../protocol/fixtures/v1/tasks.send.request.json';
 import { createEventLog } from '../link/events';
 import { MethodRouter } from '../link/session';
 import { TransferRegistry } from '../link/transfers';
+import { registerDevice, removeDevices } from '../store/devices';
 import { DATA_EPOCH_SQL } from '../store/settings';
 import { testStore } from '../testing/fixtures';
 import { createCloudFolders, registerCloudFolderMethods } from './cloudFolders';
+import { createMigration } from './migration';
 import { createResults, registerResultMethods } from './results';
 import { LocalConnectorDriver, LocalEnvDriver } from './testing/localEnvDriver';
 import { bulkUpload, memoryBulk, openFileSession, type FileSession } from './testing/fileServer';
@@ -53,16 +56,17 @@ afterEach(async () => {
 
 it('lists the queue position and the oldest pending item of a waiting cloud run', async () => {
   const insert = fixture.store.db.prepare(`INSERT INTO conversations (id, title, location, location_epoch, device_id, origin_device_id, origin_path,
-    workspace_kind, workspace_id, status, write_back_pending, created_at, updated_at)
-    VALUES (?, ?, ?, CASE WHEN ? THEN ${DATA_EPOCH_SQL} ELSE 'before-the-restore' END, ?, ?, ?, ?, ?, ?, ?, 1, ?)`);
+    workspace_kind, workspace_id, status, write_back_pending, created_at, updated_at, content_revision)
+    VALUES (?, ?, ?, CASE WHEN ? THEN ${DATA_EPOCH_SQL} ELSE 'before-the-restore' END, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`);
   const items = listed.result.items as Array<{
     id: string; title: string; location: string; locationCurrent: boolean; deviceId?: string; status: string; updatedAt: number;
-    workspaceKind?: string; origin?: { deviceId: string; path?: string }; writeBackPending?: boolean;
+    contentRevision: number; workspaceKind?: string; origin?: { deviceId: string; path?: string }; writeBackPending?: boolean;
     goal?: { state: { id: string }; activation: { armed: boolean; disarmReason?: string } | null };
   }>;
   for (const item of items) {
     insert.run(item.id, item.title, item.location, item.locationCurrent ? 1 : 0, item.deviceId ?? null, item.origin?.deviceId ?? null,
-      item.origin?.path ?? null, item.workspaceKind ?? null, item.workspaceKind ? item.id : null, item.status, item.writeBackPending ? 1 : 0, item.updatedAt);
+      item.origin?.path ?? null, item.workspaceKind ?? null, item.workspaceKind ? item.id : null, item.status, item.writeBackPending ? 1 : 0, item.updatedAt,
+      item.contentRevision);
     if (!item.goal) continue;
     mkdirSync(join(fixture.store.dataDir, 'conversations', item.id), { recursive: true });
     writeFileSync(join(fixture.store.dataDir, 'conversations', item.id, 'goal.json'), JSON.stringify(item.goal.state));
@@ -86,6 +90,55 @@ it('lists the queue position and the oldest pending item of a waiting cloud run'
     .run(JSON.stringify({ payload: { questions: [{ question: 'Which folder?' }] } }));
 
   expect(await session.client.call('conversations.list', listRequest.params)).toEqual(listed.result);
+});
+
+it('numbers each change of a conversation, its new lines and its state, whatever the server clock says', async () => {
+  fixture.store.db.prepare("INSERT INTO conversations (id,title,location,status,created_at,updated_at) VALUES ('daily','Daily','cloud','running',1,?)")
+    .run(fixture.clock());
+  const listedItem = async () => (await session.client.call('conversations.list', {})).items.find((item) => item.id === 'daily')!;
+  const first = await listedItem();
+  session.events.publishEvent('conversation.lines', 'daily', { conversationId: 'daily', fromLine: 0, lines: [
+    { id: 'reply', role: 'assistant', content: 'Summary ready.', timestamp: 1 },
+  ] });
+  const lines = await listedItem();
+  expect(lines.contentRevision).toBeGreaterThan(first.contentRevision);
+  // The run ends after the server's clock was set back an hour: its time goes back, its number on.
+  fixture.clock.advance(-3_600_000);
+  fixture.store.db.prepare("UPDATE conversations SET status='finished',updated_at=? WHERE id='daily'").run(fixture.clock());
+  const ended = await listedItem();
+  expect(ended.updatedAt).toBeLessThan(lines.updatedAt);
+  expect(ended.contentRevision).toBeGreaterThan(lines.contentRevision);
+  // Reading changes nothing.
+  expect((await listedItem()).contentRevision).toBe(ended.contentRevision);
+});
+
+it('numbers a change of the permission mode the desktops synced in each conversation that takes it, and in no other', async () => {
+  fixture.store.db.exec(`INSERT INTO conversations (id,title,location,status,created_at,updated_at) VALUES ('given','Given back','cloud','finished',1,1);
+    INSERT INTO conversations (id,title,location,status,permission_mode,created_at,updated_at) VALUES ('own','Own','cloud','finished','standard',1,1)`);
+  const revisions = async () => Object.fromEntries((await session.client.call('conversations.list', {})).items.map((item) => [item.id, item.contentRevision]));
+  const migrate = createMigration(fixture.store, async () => ({ status: 'ready' }));
+  const office = session.device.deviceId;
+  const laptop = registerDevice(fixture.store, { name: 'Laptop', publicKey: 'laptop', type: 'desktop', appVersion: '1', protocolVersion: 1 }).deviceId;
+  const sync = (deviceId: string, counter: number, values: Record<string, JSONType>) =>
+    migrate(deviceId, { clientRequestId: crypto.randomUUID(), preferences: { hlc: { time: fixture.clock(), counter, deviceId }, values } });
+  const start = await revisions();
+  await sync(office, 0, { language: 'en-US', permissionMode: 'smart' });
+  const synced = await revisions();
+  expect(synced.given).toBeGreaterThan(start.given);
+  expect(synced.own).toBe(start.own);
+  // Another preference changes nothing a copy shows.
+  await sync(office, 1, { language: 'zh-CN', permissionMode: 'smart' });
+  expect(await revisions()).toEqual(synced);
+  // The laptop's later choice is the one new tasks take.
+  await sync(laptop, 2, { language: 'en-US', permissionMode: 'autonomous' });
+  const changed = await revisions();
+  expect(changed.given).toBeGreaterThan(synced.given);
+  expect(changed.own).toBe(start.own);
+  // Once the laptop is removed, the office's choice counts again.
+  removeDevices(fixture.store, [laptop]);
+  const removed = await revisions();
+  expect(removed.given).toBeGreaterThan(changed.given);
+  expect(removed.own).toBe(start.own);
 });
 
 it('lists the shared results and takes the shared receipt from the computer the task came from', async () => {

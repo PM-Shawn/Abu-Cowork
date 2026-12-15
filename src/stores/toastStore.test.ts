@@ -329,4 +329,20 @@ describe('toastStore', () => {
       expect(titles()).toEqual(['first', 'second']);
     });
   });
+
+  describe('a notification drawn on screen', () => {
+    it('is told once, the first time the list says it drew it', () => {
+      const onScreen: string[] = [];
+      const idOf = (title: string) => useToastStore.getState().toasts.find((toast) => toast.title === title)!.id;
+      for (const n of [1, 2]) add({ type: 'info', title: `notice ${n}`, duration: 0, onShown: () => onScreen.push(`notice ${n}`) });
+      expect(onScreen).toEqual([]);
+      useToastStore.getState().displayed([idOf('notice 2')]);
+      useToastStore.getState().displayed([idOf('notice 1'), idOf('notice 2')]);
+      expect(onScreen).toEqual(['notice 2', 'notice 1']);
+      // Said again, it is a new notice on screen.
+      add({ type: 'info', title: 'notice 1', duration: 0, onShown: () => onScreen.push('notice 1 again') });
+      useToastStore.getState().displayed([idOf('notice 1')]);
+      expect(onScreen).toEqual(['notice 2', 'notice 1', 'notice 1 again']);
+    });
+  });
 });

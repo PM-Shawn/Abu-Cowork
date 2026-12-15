@@ -198,7 +198,7 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
         FROM conversations c LEFT JOIN settings revision ON revision.key='handoff:revision:' || c.id
         LEFT JOIN devices d ON d.id=c.device_id LEFT JOIN conversation_mirrors m ON m.conversation_id=c.id AND m.device_id=c.device_id
         WHERE c.deleted_at IS NULL ORDER BY c.updated_at DESC,c.id`).all() as Array<{
-        id: string; title: string; location: 'cloud' | 'device'; device_id: string | null; status: string; updated_at: number;
+        id: string; title: string; location: 'cloud' | 'device'; device_id: string | null; status: string; updated_at: number; content_revision: number;
         workspace_kind: WorkspaceKind | null; workspace_id: string | null; origin_device_id: string | null; origin_path: string | null; write_back_pending: number;
         location_revision: string | null; device_name: string | null; received_lines: number | null; location_current: number;
       }>;
@@ -217,6 +217,7 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
           ...(row.received_lines !== null && { receivedLines: row.received_lines }),
           status: (row.status === 'stoppedForHandoff' ? 'stopped' : row.status) as ConversationItem['status'],
           updatedAt: row.updated_at,
+          contentRevision: row.content_revision,
           // The same values as the `run.state` event of the run.
           ...(row.location === 'cloud' && row.status === 'queued' ? { queuePosition: positions.get(row.id) } : {}),
           ...(row.location === 'cloud' && row.status === 'waiting'

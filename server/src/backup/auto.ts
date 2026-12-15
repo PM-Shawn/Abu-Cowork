@@ -8,6 +8,7 @@ import type { Store } from '../store/store';
 import { getSetting } from '../store/settings';
 import { backupEstimate, createBackup, listBackups, removeBackup, setBackupKey, type BackupOptions } from './create';
 import { backupBusy, diskAvailable, sha256 } from './format';
+import { markBackupChangesSeen, recordBackupChange, unseenBackupChanges } from './changes';
 import { grantTaskFolders } from '../env/taskFolders';
 
 export { autoCopyDevice, setAutoBackup };
@@ -48,6 +49,8 @@ export function registerBackupSettings(router: MethodRouter, store: Store): void
       }
     }
     setBackupKey(store, recipient, identityFile);
+    // The other computers are told once that later backups use the new password.
+    if (prior) recordBackupChange(store, 'passphrase', device);
     challenges.clear();
     return { ok: true as const };
   });
@@ -55,6 +58,11 @@ export function registerBackupSettings(router: MethodRouter, store: Store): void
     const device = requireDesktop(context);
     if (params.enabled && params.copyToDeviceId !== device) throw new RpcFailure(RpcErrorCode.invalidParams, 'Select this computer for automatic backup copies');
     setAutoBackup(store, params.enabled ? device : null);
+    return { ok: true };
+  });
+  router.register('backup.changes.list', (_params, context) => ({ items: unseenBackupChanges(store, requireDesktop(context)) }));
+  router.register('backup.changes.seen', ({ through }, context) => {
+    markBackupChangesSeen(store, requireDesktop(context), through);
     return { ok: true };
   });
   router.register('backup.list', (_params, context) => ({

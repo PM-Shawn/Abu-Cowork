@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, symlinkSync, unlinkS
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
+import { methods } from '@abu/protocol';
 import { build } from 'esbuild';
 import { expect, it } from 'vitest';
 import { setSetting } from '../store/settings';
@@ -105,8 +106,12 @@ it.each(['early exit', '120 seconds without a health report', 'power loss before
       expect(db.prepare('SELECT 1 FROM secrets WHERE id=?').get(secret)).toBeDefined();
       expect(db.prepare('SELECT removed_at FROM devices WHERE id=?').get(old.deviceId)?.removed_at).toBe(store.now());
       expect(db.prepare('SELECT removed_at FROM devices WHERE id=?').get(added.deviceId)?.removed_at).toBeNull();
-      expect(JSON.parse(String(db.prepare("SELECT payload FROM events WHERE type='update.status'").get()?.payload)))
-        .toMatchObject({ state: 'rolledBack', error: 'healthCheckFailed' });
+      const rolledBack = JSON.parse(String(db.prepare("SELECT payload FROM events WHERE type='update.status'").get()?.payload));
+      expect(rolledBack).toMatchObject({ state: 'rolledBack', error: 'healthCheckFailed' });
+      expect(methods['update.status'].result.parse(rolledBack)).toEqual(rolledBack);
+      expect(rolledBack.lastRollback).toEqual({
+        fromVersion: '1.0.0', toVersion: '1.0.1', at: db.prepare("SELECT finished_at FROM updates WHERE state='rolledBack'").get()?.finished_at, seq: 1,
+      });
     } finally { db.close(); }
     for (const name of ['abu-envctl','runsc']) expect(readFileSync(join(install, 'bin', name), 'utf8')).toBe(name);
   } finally {
@@ -114,6 +119,54 @@ it.each(['early exit', '120 seconds without a health report', 'power loss before
     dir.remove();
   }
 }, 30_000);
+
+it('numbers a rollback after the one before whatever the clock says, and keeps what a restore keeps', () => {
+  const { dir, store } = testStore();
+  const install = join(dir.path, 'opt');
+  let closed = false;
+  try {
+    mkdirSync(join(install, 'versions', '1.0.0'), { recursive: true });
+    symlinkSync('versions/1.0.0', join(install, 'current'));
+    // An earlier rollback, written while the clock was an hour ahead.
+    const earlier = { fromVersion: '0.9.0', toVersion: '0.9.1', at: Date.now() + 3_600_000, seq: 4 };
+    store.db.prepare("INSERT INTO settings(key,value,updated_at) VALUES('lastRollback',?,1)").run(JSON.stringify(earlier));
+    const office = registerDevice(store, { publicKey: 'office-key', name: 'Office', type: 'desktop', appVersion: '1', protocolVersion: 1 });
+    const home = registerDevice(store, { publicKey: 'home-key', name: 'Home', type: 'desktop', appVersion: '1', protocolVersion: 1 });
+    setSetting(store, 'autoBackup', JSON.stringify({ enabled: true, copyToDeviceId: office.deviceId }));
+    updateSnapshot(store, '1.0.0', '1.0.1');
+    // During the trial another computer changed the backup password and took the automatic backups.
+    setSetting(store, 'backupRecipient', 'age1trial');
+    setSetting(store, 'autoBackup', JSON.stringify({ enabled: true, copyToDeviceId: home.deviceId }));
+    store.db.prepare("INSERT INTO settings(key,value,updated_at) VALUES('backup:changes-seen:home','3',1)").run();
+    markPendingUpdate(store.dataDir, '1.0.0', '1.0.1');
+    store.close();
+    closed = true;
+    restoreUpdateSnapshot(install, dir.path);
+    const read = () => {
+      const db = new DatabaseSync(join(dir.path, 'abu.db'));
+      try {
+        const setting = (key: string) => db.prepare('SELECT value FROM settings WHERE key=?').get(key)?.value;
+        return {
+          lastRollback: JSON.parse(String(setting('lastRollback'))), backupRecipient: setting('backupRecipient'),
+          autoBackup: JSON.parse(String(setting('autoBackup'))), seen: setting('backup:changes-seen:home'),
+          rolledBack: db.prepare("SELECT finished_at FROM updates WHERE state='rolledBack'").all(),
+        };
+      } finally { db.close(); }
+    };
+    const restored = read();
+    expect(restored).toEqual({
+      lastRollback: { fromVersion: '1.0.0', toVersion: '1.0.1', at: expect.any(Number), seq: 5 }, backupRecipient: 'age1trial',
+      autoBackup: { enabled: true, copyToDeviceId: home.deviceId }, seen: '3', rolledBack: [{ finished_at: restored.lastRollback.at }],
+    });
+    // Power is lost before the trial's marker is removed: the restore runs again, and the same
+    // rollback keeps its number and time.
+    restoreUpdateSnapshot(install, dir.path);
+    expect(read()).toEqual(restored);
+  } finally {
+    if (!closed) store.close();
+    dir.remove();
+  }
+});
 
 it('releases conversations on a computer removed during an update trial when rolling back the snapshot', () => {
   const { dir, store } = testStore();

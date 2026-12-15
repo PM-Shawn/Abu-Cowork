@@ -4741,6 +4741,11 @@ export interface TranslationDict {
         string
       >;
       autoBackupFailed: string;
+      // Told once on each other computer: {device} is the computer the change was made on.
+      passwordChangedElsewhere: string;
+      autoBackupMovedElsewhere: string;
+      // {time} is when the change was made.
+      changedAt: string;
       password: string;
       passwordHelp: string;
       wrongPassword: string;

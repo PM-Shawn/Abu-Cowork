@@ -12,7 +12,7 @@ import { revokeAllHandoffs } from '../daemon/handoff';
 import { packKey } from '../link/keys';
 import { listDevices, removeDevices } from '../store/devices';
 import { createServerIdentity } from '../store/identity';
-import { deleteSetting, getSetting, setSetting } from '../store/settings';
+import { deleteSetting, getSetting, keepThroughRestore, setSetting } from '../store/settings';
 import { openStore, type Store } from '../store/store';
 import { createPayload } from './create';
 import { mergeSnapshotDevices } from './devices';
@@ -126,10 +126,12 @@ function preserveServer(store: Store, staged: Store): void {
   // A computer the backup shows that this server no longer pairs is removed, as unpairing it does.
   const paired = new Set(listDevices(store).map(device => device.deviceId));
   removeDevices(staged, listDevices(staged).map(device => device.deviceId).filter(id => !paired.has(id)));
-  const serverSettings = "key IN ('gateEndpointId','relayUrl','autoBackup','backupAutoAttemptDay','storageLowNotifiedAt')";
+  // The backup settings and the records of the backups are kept by `keepThroughRestore`, as an
+  // undo and an update rollback keep them.
+  const serverSettings = "key IN ('gateEndpointId','relayUrl','storageLowNotifiedAt')";
   staged.db.exec('DELETE FROM settings WHERE ' + serverSettings);
   for (const [table, condition] of [
-    ['devices', 'removed_at IS NULL'], ['gate_operations', '1'], ['backups', '1'],
+    ['devices', 'removed_at IS NULL'], ['gate_operations', '1'],
     ['settings', serverSettings], ['push_registrations', '1'],
   ]) {
     const rows = store.db.prepare(`SELECT * FROM ${table} WHERE ${condition}`).all();
@@ -164,6 +166,7 @@ export function prepareRestoreDatabase(store: Store, stagedDir: string, undo: bo
       setSetting(staged, 'dataEpoch', epoch);
       if (undo) mergeSnapshotDevices(store.db, staged.db);
       else preserveServer(store, staged);
+      keepThroughRestore(store.db, staged.db);
       staged.db.exec("UPDATE runs SET env_state='none' WHERE env_state!='none'");
       // Neither a backup nor an undo point carries the writable layers.
       staged.db.exec('DELETE FROM task_environments');

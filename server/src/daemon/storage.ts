@@ -16,6 +16,7 @@ import { grantTaskFolder } from '../env/taskFolders';
 import type { RunService } from './runs';
 import { slotCount } from './queue';
 import { undoPoint } from '../backup/undo';
+import { recordBackupChange } from '../backup/changes';
 import { rejectReservedConversationId } from './workspaces';
 
 /**
@@ -32,7 +33,10 @@ export function setAutoBackup(store: Store, copyToDeviceId: string | null): void
   if (copyToDeviceId && (!getSetting(store, 'backupRecipient') || !getSetting(store, 'backupIdentityFile'))) {
     throw new RpcFailure(RpcErrorCode.invalidParams, '请先设置备份密码');
   }
+  const previous = autoCopyDevice(store);
   setSetting(store, 'autoBackup', JSON.stringify(copyToDeviceId ? { enabled: true, copyToDeviceId } : { enabled: false }));
+  // The other computers are told once that automatic backups now go to this computer.
+  if (copyToDeviceId && previous !== copyToDeviceId) recordBackupChange(store, 'autoBackupLocation', copyToDeviceId);
 }
 
 export function autoCopyDevice(store: Store): string | undefined {

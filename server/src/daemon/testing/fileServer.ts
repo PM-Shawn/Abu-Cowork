@@ -163,8 +163,11 @@ function sessionTransport(device: Device, deps: SessionDeps) {
     const stream = {
       read: async () => (await input.next()).value ?? null,
       write: async (bytes: Uint8Array) => { responses.write(Buffer.from(bytes).toString()); },
+      // The server finishes its side once it ends the session (a removed device): the desktop reads the end.
+      finish: async () => { responses.end(); },
     };
-    const session = new Session({ acceptBi: async () => stream } as unknown as LinkConnection, device, deps);
+    const connection = { acceptBi: async () => stream, close: () => { requests.end(); responses.end(); } };
+    const session = new Session(connection as unknown as LinkConnection, device, deps);
     deps.registry.add(session);
     serving.push(session.run().finally(() => { session.dispose(); deps.registry.delete(session); }));
     return {
@@ -185,14 +188,19 @@ export interface FileSession {
   close(): Promise<void>;
 }
 
-/** Registers `device` (a desktop) and connects its CloudClient to a session with `router`. */
-export async function openFileSession(store: Store, options: {
+interface FileSessionOptions {
   router?: MethodRouter;
   registry?: SessionRegistry;
   events?: EventLog;
   name?: string;
   platform?: 'darwin' | 'win32' | 'linux';
-}): Promise<FileSession> {
+}
+
+/**
+ * Registers `device` (a desktop) and serves it: each `transport.open` is a new session with
+ * `router`, as each connection of a desktop is. `serving` holds every session served.
+ */
+export function fileTransport(store: Store, options: FileSessionOptions) {
   const identity = createServerIdentity(store, 'Cloud');
   const device = registerDevice(store, { type: 'desktop', publicKey: options.name ?? 'desktop', name: options.name ?? 'Desktop', appVersion: '1', protocolVersion: 1 });
   const events = options.events ?? createEventLog(store);
@@ -201,7 +209,12 @@ export async function openFileSession(store: Store, options: {
     store, identity, events, router, registry: options.registry ?? new SessionRegistry(), idempotency: new IdempotencyCache(store),
     versions: { serverVersion: '1', protocolVersion: 1, minClientProtocol: 1, capabilities: [] },
   };
-  const { transport, serving } = sessionTransport(device, deps);
+  return { identity, device, events, router, ...sessionTransport(device, deps) };
+}
+
+/** Registers `device` (a desktop) and connects its CloudClient to a session with `router`. */
+export async function openFileSession(store: Store, options: FileSessionOptions): Promise<FileSession> {
+  const { identity, device, events, router, transport, serving } = fileTransport(store, options);
   const client = new CloudClient({
     server: { serverId: identity.serverId, serverEndpointId: identity.endpointId, serverName: 'Cloud', deviceId: device.deviceId },
     appVersion: '1', platform: options.platform ?? 'darwin', onReset: () => {}, cursor: { load: () => null, save: () => {} },

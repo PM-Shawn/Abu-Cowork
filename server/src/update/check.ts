@@ -297,10 +297,14 @@ export class UpdateService {
     const last = this.store.db.prepare(
       'SELECT state,from_version AS fromVersion,to_version AS toVersion,error FROM updates ORDER BY rowid DESC LIMIT 1',
     ).get();
+    const rollback = getSetting(this.store, 'lastRollback');
     const issuedAt = getSetting(this.store, 'updateIssuedAt');
     const stale = issuedAt !== undefined && this.store.now() - Number(issuedAt) > staleAfterMs ? { stale: true as const } : {};
-    if (!last || last.fromVersion !== this.version || last.toVersion === this.version) return { state: 'idle', ...stale };
-    return methods['update.status'].result.parse({ ...last, error: last.error ?? undefined, ...stale });
+    const lastRollback = rollback === undefined ? {} : { lastRollback: JSON.parse(rollback) };
+    if (!last || last.fromVersion !== this.version || last.toVersion === this.version) {
+      return methods['update.status'].result.parse({ state: 'idle', ...stale, ...lastRollback });
+    }
+    return methods['update.status'].result.parse({ ...last, error: last.error ?? undefined, ...stale, ...lastRollback });
   }
 
   record(state: Status['state'], target: string, error?: UpdateErrorCode) {

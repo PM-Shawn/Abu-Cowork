@@ -33,6 +33,7 @@ function deviceItem(device: Device) {
     ...(device.model === null ? {} : { model: device.model }),
     pairedAt: device.pairedAt,
     lastSeenAt: device.lastSeenAt,
+    rollbackAtPairing: device.rollbackAtPairing,
   };
 }
 

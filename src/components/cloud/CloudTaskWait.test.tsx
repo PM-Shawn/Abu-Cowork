@@ -81,7 +81,7 @@ describe('cloud conversation waits', () => {
       return () => {};
     });
     const items = [{
-      id: 'cloud', title: 'Report', location: 'cloud', locationCurrent: true, updatedAt: 1,
+      id: 'cloud', title: 'Report', location: 'cloud', locationCurrent: true, updatedAt: 1, contentRevision: 1,
       status: 'waiting', waitingFor: 'approval', pending: { id: 'a', revision: 1, detail: { command: 'ls' } },
     } as const];
     const state = useCloudTaskStore.getState;
@@ -166,7 +166,7 @@ describe('cloud conversation waits', () => {
     act(() => {
       if (action === 'delete') store.setConversations([]);
       else if (action === 'handoff') store.setConversations([{
-        id: 'cloud', title: 'Report', location: 'device', locationCurrent: true, status: 'running', updatedAt: 2,
+        id: 'cloud', title: 'Report', location: 'device', locationCurrent: true, status: 'running', updatedAt: 2, contentRevision: 2,
       }]);
       else {
         const change = { conversationId: 'cloud', runId: 'second', state: action === 'stop' ? 'stopped' as const : 'running' as const };
@@ -178,7 +178,7 @@ describe('cloud conversation waits', () => {
 
   it.each(['offline', 'success', 'handled'])('ignores a late %s reply from a previous connection', async (reply) => {
     const items = [{
-      id: 'cloud', title: 'Report', location: 'cloud', locationCurrent: true, updatedAt: 1,
+      id: 'cloud', title: 'Report', location: 'cloud', locationCurrent: true, updatedAt: 1, contentRevision: 1,
       status: 'waiting', waitingFor: 'approval', pending: { id: 'a', revision: 1, detail: { command: 'ls' } },
     } as const];
     const state = useCloudTaskStore.getState;
@@ -245,7 +245,7 @@ describe('cloud conversation waits', () => {
 
   it('shows and submits an approval from the conversation list alone', async () => {
     useCloudTaskStore.getState().setConversations([{
-      id: 'cloud', title: '清理旧草稿', location: 'cloud', locationCurrent: true, updatedAt: 1,
+      id: 'cloud', title: '清理旧草稿', location: 'cloud', locationCurrent: true, updatedAt: 1, contentRevision: 1,
       status: 'waiting', waitingFor: 'approval',
       pending: { id: 'listed-approval', revision: 3, detail: { summary: '删除草稿', command: 'rm draft.txt' } },
     }]);

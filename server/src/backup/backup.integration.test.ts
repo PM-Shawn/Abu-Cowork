@@ -11,14 +11,15 @@ import * as tar from 'tar';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createServerIdentity } from '../store/identity';
 import { createPairingCode } from '../store/pairingCodes';
-import { deviceByPublicKey, registerDevice, removeDevices } from '../store/devices';
+import { deviceByPublicKey, getDevice, registerDevice, removeDevices, renameDevice } from '../store/devices';
 import { MethodRouter, type MethodContext } from '../link/session';
 import { getSetting } from '../store/settings';
 import { openStore } from '../store/store';
 import { manualClock, testDir } from '../testing/fixtures';
 import { createBackup, listBackups, removeManualBackup, setBackupKey } from './create';
 import { registerBackupSettings, runAutoBackup, setAutoBackup } from './auto';
-import { localSpaceMeter, storageUsage } from '../daemon/storage';
+import { markBackupChangesSeen, recordBackupChange, unseenBackupChanges } from './changes';
+import { localSpaceMeter, registerManagementSettings, storageUsage } from '../daemon/storage';
 import { checkRestoreSpace, expireUndoPoint, restoreBackup, undoRestore } from './restore';
 import { undoPoint } from './undo';
 import { verifyBackup } from './verify';
@@ -63,6 +64,11 @@ function server() {
   return { dir: dir.path, store, clock, identity };
 }
 
+/** The computer automatic backups are saved to. */
+function pc(store: ReturnType<typeof server>['store']): string {
+  return registerDevice(store, { name: 'PC', publicKey: 'pc', type: 'desktop', appVersion: '1', protocolVersion: 1 }).deviceId;
+}
+
 async function key(store: ReturnType<typeof server>['store'], password = 'backup passphrase') {
   const identity = await generateX25519Identity();
   const encrypt = new Encrypter();
@@ -78,6 +84,15 @@ it('writes the ordered age archive and hashes the final bytes, with only portabl
   const identity = await key(s.store);
   createPairingCode(s.store, 'abc', 'pair-password', null);
   s.store.db.exec("INSERT INTO events(type,payload,created_at) VALUES ('hello','{}',1)");
+  const desktop = { type: 'desktop' as const, appVersion: '1', protocolVersion: 1 };
+  const office = registerDevice(s.store, { ...desktop, name: 'Office', publicKey: 'office' });
+  const home = registerDevice(s.store, { ...desktop, name: 'Home', publicKey: 'home' });
+  s.clock.advance(1);
+  recordBackupChange(s.store, 'passphrase', office.deviceId);
+  recordBackupChange(s.store, 'passphrase', office.deviceId);
+  markBackupChangesSeen(s.store, home.deviceId, 1);
+  s.store.db.prepare("INSERT INTO settings(key,value,updated_at) VALUES('lastRollback',?,1)")
+    .run(JSON.stringify({ fromVersion: '1.0.0', toVersion: '1.0.1', at: 1, seq: 1 }));
   mkdirSync(join(s.dir, 'conversations/c'), { recursive: true });
   writeFileSync(join(s.dir, 'conversations/c/messages.jsonl'), '{"text":"保存"}\n{"part"');
   const result = await createBackup(s.store, 'manual');
@@ -98,6 +113,8 @@ it('writes the ordered age archive and hashes the final bytes, with only portabl
     }
     expect(db.prepare("SELECT id FROM secrets WHERE kind IN ('endpointKey','pairPassword')").all()).toEqual([]);
     expect(db.prepare('SELECT endpoint_id FROM server_identity').all()).toEqual([]);
+    // What the server told each computer of backup setting changes and rollbacks belongs to this server, not to the backup.
+    expect(db.prepare("SELECT key FROM settings WHERE key IN ('backupChanges','lastRollback') OR key GLOB 'backup:changes-seen:*'").all()).toEqual([]);
     expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
   } finally { db.close(); }
   expect(readFileSync(join(staging, 'conversations/c/messages.jsonl'), 'utf8')).toBe('{"text":"保存"}\n');
@@ -260,6 +277,250 @@ it('exposes the automatic list through the session router only to the desktop se
   expect(enable(second)).toEqual({ ok: true });
   expect(list(first)).toEqual({ items: [] });
   expect(list(second)).toEqual({ items: [expect.objectContaining({ createdAt: s.clock() })] });
+});
+
+it('tells every other computer once that the backup password or the automatic backup computer changed elsewhere', async () => {
+  const s = server(), router = new MethodRouter();
+  registerBackupSettings(router, s.store);
+  const context = (name: string) => ({ device: registerDevice(s.store, { name, publicKey: name, type: 'desktop', appVersion: '1', protocolVersion: 1 }) }) as MethodContext;
+  const office = context('Office'), home = context('Home');
+  const changes = (device: MethodContext) => router.get('backup.changes.list')!({}, device);
+  const seen = (device: MethodContext, through: number) =>
+    router.get('backup.changes.seen')!({ through, clientRequestId: crypto.randomUUID() }, device);
+  const encrypt = new Encrypter();
+  encrypt.setPassphrase('password');
+  encrypt.setScryptWorkFactor(10);
+  const keyRequest = async () => {
+    const identity = await generateX25519Identity();
+    return { identity, request: { recipient: await identityToRecipient(identity), identityFile: Buffer.from(await encrypt.encrypt(identity)).toString('base64'), clientRequestId: crypto.randomUUID() } };
+  };
+  const set = router.get('backup.setKey')!;
+  const first = await keyRequest();
+  // The first password is no change of one.
+  await set(first.request, office);
+  expect(changes(home)).toEqual({ items: [] });
+
+  s.clock.advance(60_000);
+  const replacement = await keyRequest();
+  const challenge = { ...replacement.request, stage: 'challenge' as const };
+  const offer = await set(challenge, { ...office, prepared: await router.preparation('backup.setKey')!(challenge as never, office) });
+  if (!('challenge' in offer)) throw new Error('Missing encrypted challenge');
+  const reader = new Decrypter();
+  reader.addIdentity(first.identity);
+  const proof = Buffer.from(await reader.decrypt(Buffer.from(offer.challenge, 'base64'))).toString('base64');
+  await set({ ...replacement.request, proof }, office);
+  const passwordChangedAt = s.clock();
+
+  s.clock.advance(60_000);
+  const enable = (device: MethodContext) => router.get('backup.autoSet')!({ enabled: true, copyToDeviceId: device.device.deviceId, clientRequestId: crypto.randomUUID() }, device);
+  enable(office);
+  const locationChangedAt = s.clock();
+  // Turning it on again on the same computer changes nothing.
+  enable(office);
+  s.clock.advance(60_000);
+  const later = context('Later');
+
+  const told = [
+    { id: 1, kind: 'passphrase', deviceId: office.device.deviceId, deviceName: 'Office', changedAt: passwordChangedAt },
+    { id: 2, kind: 'autoBackupLocation', deviceId: office.device.deviceId, deviceName: 'Office', changedAt: locationChangedAt },
+  ];
+  // The computer that made the changes and a computer paired after them are told of none.
+  expect(changes(office)).toEqual({ items: [] });
+  expect(changes(later)).toEqual({ items: [] });
+  expect(changes(home)).toEqual({ items: told });
+  // A computer renamed in the device list is named as the list names it.
+  renameDevice(s.store, office.device.deviceId, 'Office desk');
+  expect(changes(home)).toEqual({ items: told.map(change => ({ ...change, deviceName: 'Office desk' })) });
+  expect(seen(home, 2)).toEqual({ ok: true });
+  expect(changes(home)).toEqual({ items: [] });
+  // An earlier mark never takes back a later one.
+  seen(home, 1);
+  expect(changes(home)).toEqual({ items: [] });
+
+  // A removed computer keeps the name it had.
+  s.clock.advance(60_000);
+  enable(home);
+  removeDevices(s.store, [home.device.deviceId]);
+  expect(changes(office)).toEqual({ items: [
+    { id: 3, kind: 'autoBackupLocation', deviceId: home.device.deviceId, deviceName: 'Home', changedAt: s.clock() },
+  ] });
+});
+
+it('records the automatic backup computer changed from the cloud settings as well', async () => {
+  const s = server(), router = new MethodRouter();
+  await key(s.store);
+  registerManagementSettings(router, s.store, 4, 8 * 1024 ** 3);
+  const context = (name: string) => ({
+    device: registerDevice(s.store, { name, publicKey: name, type: 'desktop', appVersion: '1', protocolVersion: 1 }),
+    session: { presence: { allowRemoteControl: false } },
+  }) as unknown as MethodContext;
+  const office = context('Office'), home = context('Home');
+  s.clock.advance(1);
+  router.get('settings.patch')!({ autoBackup: true, clientRequestId: crypto.randomUUID() }, office);
+  expect(unseenBackupChanges(s.store, home.device.deviceId)).toEqual([
+    { id: 1, kind: 'autoBackupLocation', deviceId: office.device.deviceId, deviceName: 'Office', changedAt: s.clock() },
+  ]);
+  // Turning it on again on the computer it already saves to changes nothing.
+  router.get('settings.patch')!({ autoBackup: true, clientRequestId: crypto.randomUUID() }, office);
+  expect(unseenBackupChanges(s.store, home.device.deviceId).map(change => change.id)).toEqual([1]);
+});
+
+it('keeps the backup password, its changes and what each computer was told of through a restore and its undo', async () => {
+  const source = server();
+  const identity = await key(source.store);
+  const target = server();
+  await key(target.store, 'password of the target server');
+  const device = { type: 'desktop' as const, appVersion: '1', protocolVersion: 1 };
+  const elsewhere = registerDevice(source.store, { ...device, name: 'Elsewhere', publicKey: 'elsewhere' });
+  recordBackupChange(source.store, 'passphrase', elsewhere.deviceId);
+  const archive = await createBackup(source.store, 'manual');
+  const office = registerDevice(target.store, { ...device, name: 'Office', publicKey: 'office' });
+  const home = registerDevice(target.store, { ...device, name: 'Home', publicKey: 'home' });
+  target.clock.advance(60_000);
+  recordBackupChange(target.store, 'passphrase', office.deviceId);
+  recordBackupChange(target.store, 'autoBackupLocation', office.deviceId);
+  markBackupChangesSeen(target.store, home.deviceId, 1);
+  const before = unseenBackupChanges(target.store, home.deviceId);
+  expect(before.map(change => change.id)).toEqual([2]);
+  target.store.db.prepare("INSERT INTO settings(key,value,updated_at) VALUES('lastRollback',?,1)")
+    .run(JSON.stringify({ fromVersion: '1.0.0', toVersion: '1.0.1', at: 1, seq: 3 }));
+  const saveTo = (store: typeof target.store, deviceId: string) => store.db.prepare(`INSERT INTO settings(key,value,updated_at) VALUES('autoBackup',?,1)
+    ON CONFLICT(key) DO UPDATE SET value=excluded.value`).run(JSON.stringify({ enabled: true, copyToDeviceId: deviceId }));
+  saveTo(target.store, office.deviceId);
+  const kept = (store: typeof target.store) => store.db.prepare(`SELECT key,value FROM settings
+    WHERE key IN ('autoBackup','backupRecipient','backupIdentityFile','backupChanges','lastRollback') OR key GLOB 'backup:changes-seen:*' ORDER BY key`).all();
+  const beforeRestore = kept(target.store);
+  let current = target.store;
+  const lifecycle = { stopRuns: async () => {}, restart: () => {
+    current = openStore(join(target.dir, 'abu.db'), target.clock);
+    const opened = current;
+    cleanup.push(() => { if (opened.db.isOpen) opened.close(); });
+  } };
+  await restoreBackup(target.store, archive.path, identity, lifecycle);
+  // The password stays the one the notices speak of, not the backup's.
+  expect(kept(current)).toEqual(beforeRestore);
+  expect(unseenBackupChanges(current, home.deviceId)).toEqual(before);
+
+  // Changes after the restore stay when it is undone: nothing told is told again, and the
+  // automatic backups go on to the computer that took them after the restore.
+  target.clock.advance(60_000);
+  await key(current, 'password set after the restore');
+  recordBackupChange(current, 'passphrase', office.deviceId);
+  markBackupChangesSeen(current, home.deviceId, 3);
+  saveTo(current, home.deviceId);
+  const beforeUndo = kept(current);
+  await undoRestore(current, lifecycle);
+  expect(kept(current)).toEqual(beforeUndo);
+  expect(unseenBackupChanges(current, home.deviceId)).toEqual([]);
+});
+
+it('keeps the automatic backups made after a restore when it is undone, each listed and able to restore', async () => {
+  const s = server();
+  const identity = await key(s.store);
+  const office = pc(s.store);
+  setAutoBackup(s.store, office);
+  const options = { timeZone: 'UTC', onLowSpace: () => {}, onFailed: () => {} };
+  const result = join(s.dir, 'workspaces/a/result');
+  mkdirSync(join(s.dir, 'workspaces/a'), { recursive: true });
+  writeFileSync(result, 'first backup');
+  await runAutoBackup(s.store, options);
+  const [first] = listBackups(s.store);
+  let current = s.store;
+  const lifecycle = { stopRuns: async () => {}, restart: () => {
+    current = openStore(join(s.dir, 'abu.db'), s.clock);
+    const opened = current;
+    cleanup.push(() => { if (opened.db.isOpen) opened.close(); });
+  } };
+  s.clock.advance(3_600_000);
+  writeFileSync(result, 'before the restore');
+  await restoreBackup(s.store, first.path, identity, lifecycle);
+  // The next day's automatic backup saves the restored data.
+  s.clock.advance(86_400_000);
+  writeFileSync(result, 'after the restore');
+  await runAutoBackup(current, options);
+  const [second] = listBackups(current);
+  expect(second.id).not.toBe(first.id);
+
+  await undoRestore(current, lifecycle);
+  expect(readFileSync(result, 'utf8')).toBe('before the restore');
+  const router = new MethodRouter();
+  registerBackupSettings(router, current);
+  const listed = (backup: typeof first) => ({ id: backup.id, createdAt: backup.createdAt, size: backup.size, sha256: backup.sha256 });
+  expect(router.get('backup.list')!({}, { device: getDevice(current, office)! } as MethodContext)).toEqual({ items: [listed(second), listed(first)] });
+  // The day's automatic backup is made: no second one that day.
+  await runAutoBackup(current, options);
+  expect(listBackups(current).map(backup => backup.id)).toEqual([second.id, first.id]);
+  await restoreBackup(current, second.path, identity, lifecycle);
+  expect(readFileSync(result, 'utf8')).toBe('after the restore');
+});
+
+it('gives a new server with no backup password the backup\'s one, so it goes on backing up, also when the restore is undone', async () => {
+  const source = server();
+  const identity = await key(source.store);
+  const archive = await createBackup(source.store, 'manual');
+  const password = () => ({ recipient: getSetting(current, 'backupRecipient'), identityFile: getSetting(current, 'backupIdentityFile') });
+  const target = server();
+  let current = target.store;
+  const lifecycle = { stopRuns: async () => {}, restart: () => {
+    current = openStore(join(target.dir, 'abu.db'), target.clock);
+    const opened = current;
+    cleanup.push(() => { if (opened.db.isOpen) opened.close(); });
+  } };
+  const backupPassword = { recipient: getSetting(source.store, 'backupRecipient'), identityFile: getSetting(source.store, 'backupIdentityFile') };
+  expect(password()).toEqual({ recipient: undefined, identityFile: undefined });
+  await restoreBackup(target.store, archive.path, identity, lifecycle);
+  expect(password()).toEqual(backupPassword);
+  // The next backup of the new server opens with the same password.
+  const next = await createBackup(current, 'manual');
+  await expect(verifyBackup(next.path, identity, join(target.dir, 'checked'))).resolves.toBeDefined();
+  target.clock.advance(60_000);
+  await undoRestore(current, lifecycle);
+  expect(password()).toEqual(backupPassword);
+});
+
+it('tells a computer the changes and the rollbacks after it paired by their numbers, also when the server clock went back', () => {
+  const s = server();
+  const device = { type: 'desktop' as const, appVersion: '1', protocolVersion: 1 };
+  const office = registerDevice(s.store, { ...device, name: 'Office', publicKey: 'office' });
+  const home = registerDevice(s.store, { ...device, name: 'Home', publicKey: 'home' });
+  const kept = () => (JSON.parse(getSetting(s.store, 'backupChanges')!) as { changes: { id: number }[] }).changes.map(change => change.id);
+  // The server's clock is set back an hour, before the computers paired.
+  s.clock.advance(-3_600_000);
+  recordBackupChange(s.store, 'passphrase', office.deviceId);
+  expect(unseenBackupChanges(s.store, home.deviceId).map(change => change.id)).toEqual([1]);
+  expect(kept()).toEqual([1]);
+  // A computer paired after the change, with the clock set ahead again, is told nothing of it.
+  s.clock.advance(7_200_000);
+  s.store.db.prepare("INSERT INTO settings(key,value,updated_at) VALUES('lastRollback',?,1)")
+    .run(JSON.stringify({ fromVersion: '1.0.0', toVersion: '1.0.1', at: s.clock() + 86_400_000, seq: 3 }));
+  const later = registerDevice(s.store, { ...device, name: 'Later', publicKey: 'later' });
+  expect(unseenBackupChanges(s.store, later.deviceId)).toEqual([]);
+  // It lived through no rollback up to the latest when it paired, whatever time that one carries.
+  expect([office, home, later].map(paired => getDevice(s.store, paired.deviceId)!.rollbackAtPairing)).toEqual([0, 0, 3]);
+});
+
+it('keeps the 50 latest backup setting changes and first drops the ones every paired computer was told of', () => {
+  const s = server();
+  const device = { type: 'desktop' as const, appVersion: '1', protocolVersion: 1 };
+  const office = registerDevice(s.store, { ...device, name: 'Office', publicKey: 'office' });
+  const home = registerDevice(s.store, { ...device, name: 'Home', publicKey: 'home' });
+  registerDevice(s.store, { ...device, type: 'mobile', name: 'Phone', publicKey: 'phone' });
+  const ids = () => (JSON.parse(getSetting(s.store, 'backupChanges')!) as { changes: { id: number }[] }).changes.map(change => change.id);
+  s.clock.advance(1);
+  for (let i = 0; i < 3; i++) recordBackupChange(s.store, 'passphrase', office.deviceId);
+  // The computer that made them and a phone are told nothing: once Home has seen them, no paired computer needs them.
+  markBackupChangesSeen(s.store, home.deviceId, 2);
+  expect(ids()).toEqual([3]);
+  // A computer paired later needs no change made before it paired.
+  s.clock.advance(1);
+  const later = registerDevice(s.store, { ...device, name: 'Later', publicKey: 'later' });
+  markBackupChangesSeen(s.store, home.deviceId, 3);
+  expect(ids()).toEqual([]);
+  // Changes not yet seen are kept, 50 at most, the latest ones; ids go on from the dropped ones.
+  for (let i = 0; i < 60; i++) recordBackupChange(s.store, 'autoBackupLocation', home.deviceId);
+  expect(ids()).toEqual(Array.from({ length: 50 }, (_, i) => i + 14));
+  expect(unseenBackupChanges(s.store, later.deviceId).map(change => change.id)).toEqual(ids());
+  expect(unseenBackupChanges(s.store, office.deviceId)).toHaveLength(50);
 });
 
 it.each([1, 2])('identifies the conversation when workspace read %i fails during estimation or capture', async read => {
@@ -577,7 +838,7 @@ it('keeps seven automatic archives, retries space once and leaves unrelated file
   const s = server();
   await key(s.store);
   const manual = await createBackup(s.store, 'manual');
-  setAutoBackup(s.store, 'pc');
+  setAutoBackup(s.store, pc(s.store));
   const lows: number[] = [];
   const options = { timeZone: 'UTC', onLowSpace: (bytes: number) => lows.push(bytes), onFailed: () => {} };
   for (let i = 0; i < 8; i++) {
@@ -602,7 +863,7 @@ it('keeps seven automatic archives, retries space once and leaves unrelated file
 it.runIf(process.getuid?.() !== 0)('retries a failed automatic backup an hour later and records the day only once a backup is written', async () => {
   const s = server();
   await key(s.store);
-  setAutoBackup(s.store, 'pc');
+  setAutoBackup(s.store, pc(s.store));
   const locked = join(s.dir, 'workspaces/one/locked');
   mkdirSync(join(s.dir, 'workspaces/one'), { recursive: true });
   writeFileSync(locked, 'x', { mode: 0o000 });
@@ -630,7 +891,7 @@ it.runIf(process.getuid?.() !== 0)('retries a failed automatic backup an hour la
 it.runIf(process.getuid?.() !== 0)('stops after the third failed automatic backup of a day and tells the computer once', async () => {
   const s = server();
   await key(s.store);
-  setAutoBackup(s.store, 'pc');
+  setAutoBackup(s.store, pc(s.store));
   const locked = join(s.dir, 'workspaces/one/locked');
   mkdirSync(join(s.dir, 'workspaces/one'), { recursive: true });
   writeFileSync(locked, 'x', { mode: 0o000 });

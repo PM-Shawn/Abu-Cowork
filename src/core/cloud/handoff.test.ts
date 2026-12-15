@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useChatStore } from '@/stores/chatStore';
 import { useToastStore } from '@/stores/toastStore';
 import { getI18n } from '@/i18n';
@@ -10,11 +10,15 @@ import { clearGoalActivation, isGoalArmed } from '@/core/goal/goalActivation';
 import * as goals from '@/core/goal/goalDriver';
 import { clearInputQueue, drainQueuedInputs, enqueueUserInput, getQueuedInputs, removeQueuedInput } from '@/core/agent/userInputQueue';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
-import { CloudRpcError } from './client';
+import { CloudDisconnectedError, CloudRpcError } from './client';
 import { cloudConnection } from './connection';
 import { trackLocalDispatch } from './localDispatchHandoff';
 import { pickAndWriteBackMissingFolder, sendCloudTaskFromConversation } from './cloudTaskRuntime';
-import { cancelHandoff, getHandoffDeviceConnectors, handoffToCloud, moveBackToThisComputer, receiveHandoffReady, refreshCloudCopy, resumePendingHandoffs, useHandoffStore } from './handoff';
+import {
+  cancelHandoff, followConversationLines, getHandoffDeviceConnectors, handoffToCloud, moveBackToThisComputer, receiveHandoffReady, refreshCloudCopy,
+  resumePendingHandoffs, joinServerConversation, showServerConversation, useHandoffStore,
+} from './handoff';
+import { connectionChanged, forgetServerConversations, showServerConversations } from './serverConversations';
 import readyFixture from '../../../protocol/fixtures/v1/handoff.ready.event.json';
 import toCloudFixture from '../../../protocol/fixtures/v1/handoff.toCloud.request.json';
 
@@ -395,6 +399,293 @@ it('restarts an expired cloud copy at offset zero', async () => {
     { conversationId: id, offset: 0 }, { conversationId: id, offset: 3, snapshotId: 'old' }, { conversationId: id, offset: 0 },
   ]);
   expect([...env.installedFiles.values()]).toContain(packetFiles()['messages.jsonl']);
+});
+
+describe('a conversation the server started', () => {
+  const reply = JSON.stringify({ id: 'reply', role: 'assistant', content: 'Weekly report ready.', timestamp: 6 }) + '\n';
+  const copyOf = (entry: Record<string, unknown>) => ({
+    'index.json': { version: 1, entries: { weekly: { id: 'weekly', title: 'Weekly report', createdAt: 5, updatedAt: 6, lastUserMessageAt: 5, ...entry } } },
+    'messages.jsonl': reply, 'stream-snapshot.json': null, 'checkpoint.json': null,
+  });
+  const answerCopy = (copy: (() => object) | Error) => env.call.mockImplementation(async (method: string) => {
+    if (method !== 'handoff.readCopy') throw new Error('Unexpected call ' + method);
+    if (copy instanceof Error) throw copy;
+    return { data: Buffer.from(JSON.stringify(copy())).toString('base64'), nextOffset: null, snapshotId: 'copy' };
+  });
+  const weekly = { id: 'weekly', title: 'Weekly report', updatedAt: 6 };
+
+  it('shows once its copy is read, as a read-only copy under its id joined to its cloud task', async () => {
+    answerCopy(() => copyOf({ scheduledTaskId: 'report' }));
+    // The joining is recorded before the copy is joined.
+    const joining = vi.fn(() => expect(useCloudTaskStore.getState().links).toEqual({}));
+    expect(await showServerConversation(weekly, joining)).toBe('shown');
+    expect(joining).toHaveBeenCalledOnce();
+    expect(env.updateIndexEntry).toHaveBeenCalledTimes(1);
+    // The schedule's own mark stays out: the sidebar lists the conversation as a cloud task.
+    expect(useChatStore.getState().conversationIndex.weekly).toEqual({
+      id: 'weekly', title: 'Weekly report', createdAt: 5, updatedAt: 6, lastUserMessageAt: 5, messageCount: 1, readOnly: true,
+    });
+    expect([...env.installedFiles.values()]).toContain(reply);
+    expect(useCloudTaskStore.getState().links).toEqual({ weekly: 'weekly' });
+    expect(useHandoffStore.getState().conversations.weekly).toBe('cloud');
+
+    // A copy already shown is read again.
+    env.call.mockClear();
+    expect(await showServerConversation(weekly, () => {})).toBe('shown');
+    expect(env.call).toHaveBeenCalledWith('handoff.readCopy', { conversationId: 'weekly', offset: 0 });
+  });
+
+  it('takes the run settings the server gives a copy that has none of its own', async () => {
+    answerCopy(() => copyOf({ permissionMode: 'smart' }));
+    expect(await showServerConversation(weekly, () => {})).toBe('shown');
+    expect(useChatStore.getState().conversationIndex.weekly).toMatchObject({ permissionMode: 'smart', readOnly: true });
+  });
+
+  it('leaves no entry when the server no longer gives its copy', async () => {
+    answerCopy(new CloudRpcError(-32004, 'This computer has no cloud copy of the conversation'));
+    expect(await showServerConversation(weekly, () => {})).toBe('gone');
+    expect(env.updateIndexEntry).not.toHaveBeenCalled();
+    expect(useChatStore.getState().conversationIndex.weekly).toBeUndefined();
+    expect(useCloudTaskStore.getState().links).toEqual({});
+  });
+
+  it('lists nowhere the conversation of a trigger\'s run, as this computer does with its own', async () => {
+    answerCopy(() => copyOf({ triggerId: 'webhook' }));
+    expect(await showServerConversation(weekly, () => {})).toBe('hidden');
+    expect(env.updateIndexEntry).not.toHaveBeenCalled();
+    expect(env.installedFiles.size).toBe(0);
+    expect(useChatStore.getState().conversationIndex.weekly).toBeUndefined();
+  });
+
+  it('leaves a conversation of this computer under the same id alone', async () => {
+    answerCopy(() => copyOf({}));
+    expect(await showServerConversation({ id: 'notes' }, () => {})).toBe('kept');
+    expect(env.call).not.toHaveBeenCalled();
+    joinServerConversation('notes');
+    expect(useCloudTaskStore.getState().links.notes).toBeUndefined();
+    expect(useChatStore.getState().conversationIndex.notes.readOnly).toBeUndefined();
+  });
+
+  it('joins a copy shown before to its cloud task again without reading it', () => {
+    useChatStore.setState({ conversationIndex: { weekly: { id: 'weekly', title: 'Weekly report', createdAt: 5, updatedAt: 6, messageCount: 1, readOnly: true } } });
+    joinServerConversation('weekly');
+    expect(env.call).not.toHaveBeenCalled();
+    expect(useCloudTaskStore.getState().links).toEqual({ weekly: 'weekly' });
+    expect(useHandoffStore.getState().conversations.weekly).toBe('cloud');
+  });
+});
+
+describe('the conversations the server started, as each connection shows them', () => {
+  type Listed = {
+    id: string; title: string; location: 'cloud' | 'device'; locationCurrent: true; status: 'finished'; updatedAt: number; contentRevision: number;
+    origin?: { deviceId: string };
+  };
+  const started = (id: string, contentRevision = 6, location: 'cloud' | 'device' = 'cloud'): Listed => ({
+    id, title: 'Report ' + id, location, locationCurrent: true, status: 'finished', updatedAt: 6, contentRevision,
+  });
+  const reply = (id: string) => JSON.stringify({ id: 'reply-' + id, role: 'assistant', content: 'Ready: ' + id, timestamp: 6 }) + '\n';
+  let listed: Listed[];
+  /** Conversation id → what the server answers to a read of its copy instead of the copy. */
+  let refusals: Map<string, Error>;
+  const session = { serverId: 'server', call: env.call } as never;
+  const reads = () => env.call.mock.calls.filter(([method]) => method === 'handoff.readCopy').map(([, params]) => params.conversationId);
+  const index = () => useChatStore.getState().conversationIndex;
+
+  beforeEach(() => {
+    localStorage.removeItem('abu-cloud-server-conversations:' + JSON.stringify(['server', 'office']));
+    localStorage.removeItem('abu-cloud-server-conversations:' + JSON.stringify(['other', 'office']));
+    listed = [];
+    refusals = new Map();
+    env.loadIndex.mockImplementation(async () => ({ version: 1, entries: { ...useChatStore.getState().conversationIndex } }));
+    env.call.mockImplementation(async (method: string, params: { conversationId: string }) => {
+      if (method === 'conversations.list') return { items: listed, deletedIds: [], deletedCursor: 0 };
+      if (method !== 'handoff.readCopy') throw new Error('Unexpected call ' + method);
+      const refusal = refusals.get(params.conversationId);
+      if (refusal) throw refusal;
+      const id = params.conversationId;
+      const files = {
+        'index.json': { version: 1, entries: { [id]: { id, title: 'Report ' + id, createdAt: 5, updatedAt: 6 } } },
+        'messages.jsonl': reply(id), 'stream-snapshot.json': null, 'checkpoint.json': null,
+      };
+      return { data: Buffer.from(JSON.stringify(files)).toString('base64'), nextOffset: null, snapshotId: 'copy-' + id };
+    });
+  });
+
+  it('shows every conversation the server started, however many ran while this computer was closed', async () => {
+    const runs = Array.from({ length: 25 }, (_, i) => started('run-' + i));
+    listed = [...runs, { ...started('sent'), origin: { deviceId: 'home' } }, started('moved', 6, 'device')];
+    await showServerConversations(session);
+    expect(reads()).toEqual(runs.map((run) => run.id));
+    for (const run of runs) expect(index()[run.id]).toMatchObject({ readOnly: true, messageCount: 1 });
+    expect(index().sent).toBeUndefined();
+  });
+
+  it('reads a conversation again only once the server changed it or its data changed', async () => {
+    listed = [started('report')];
+    await showServerConversations(session);
+    env.call.mockClear();
+    await showServerConversations(session);
+    expect(reads()).toEqual([]);
+    expect(useCloudTaskStore.getState().links.report).toBe('report');
+
+    listed = [started('report', 7)];
+    await showServerConversations(session);
+    expect(reads()).toEqual(['report']);
+
+    // The revision says the server changed it, also when its time went back with the server's clock.
+    env.call.mockClear();
+    listed = [{ ...started('report', 8), updatedAt: 1 }];
+    await showServerConversations(session);
+    expect(reads()).toEqual(['report']);
+
+    // A restored backup gives the server new data: everything is read again.
+    env.call.mockClear();
+    env.dataEpoch = 'epoch-2';
+    await showServerConversations(session);
+    expect(reads()).toEqual(['report']);
+  });
+
+  it('removes a copy the server no longer gives, and goes on with the others', async () => {
+    listed = [started('moved-away'), started('report')];
+    await showServerConversations(session);
+    expect(index()['moved-away']).toBeDefined();
+
+    refusals.set('moved-away', new CloudRpcError(-32004, 'This computer has no cloud copy of the conversation'));
+    listed = [started('moved-away', 7), started('report', 7)];
+    await showServerConversations(session);
+    expect(index()['moved-away']).toBeUndefined();
+    expect(useCloudTaskStore.getState().links['moved-away']).toBeUndefined();
+    expect(index().report).toBeDefined();
+    expect(reads()).toEqual(['moved-away', 'report', 'moved-away', 'report']);
+
+    // The same answer to the new lines of a copy removes it as well.
+    refusals.set('report', new CloudRpcError(-32004, 'This computer has no cloud copy of the conversation'));
+    await followConversationLines('server', { seq: 9, type: 'conversation.mirrorChanged', conversationId: 'report', payload: {} });
+    expect(index().report).toBeUndefined();
+  });
+
+  it('goes on with the other conversations when one copy cannot be read, and reports that failure', async () => {
+    listed = [started('broken'), started('report')];
+    refusals.set('broken', new CloudRpcError(-32603, 'Internal error'));
+    await expect(showServerConversations(session)).rejects.toMatchObject({ code: -32603 });
+    expect(index().report).toMatchObject({ readOnly: true });
+    expect(index().broken).toBeUndefined();
+    // Not read yet: the next showing reads it again.
+    refusals.clear();
+    env.call.mockClear();
+    await showServerConversations(session);
+    expect(reads()).toEqual(['broken']);
+    expect(index().broken).toMatchObject({ readOnly: true });
+  });
+
+  it('gives up a copy that keeps expiring while it is read after three attempts', async () => {
+    listed = [started('restless')];
+    const answer = env.call.getMockImplementation()!;
+    let attempts = 0;
+    env.call.mockImplementation(async (method: string, params: { conversationId: string; offset?: number }) => {
+      if (method !== 'handoff.readCopy' || attempts >= 10) return answer(method, params);
+      // A first part, then the snapshot has expired before the rest is read.
+      if (params.offset === 0) { attempts += 1; return { data: Buffer.from('{"a').toString('base64'), nextOffset: 3, snapshotId: '00000000-0000-4000-8000-00000000000' + attempts % 10 }; }
+      throw new CloudRpcError(-32004, 'The conversation snapshot has expired');
+    });
+    await expect(showServerConversations(session)).rejects.toThrow(/kept changing/);
+    expect(attempts).toBe(3);
+    expect(index().restless).toBeUndefined();
+  });
+
+  it('gives up reading a copy shown before that keeps expiring after three attempts, and shows the others', async () => {
+    listed = [started('restless')];
+    await showServerConversations(session);
+    const answer = env.call.getMockImplementation()!;
+    let attempts = 0;
+    env.call.mockImplementation(async (method: string, params: { conversationId: string; offset?: number }) => {
+      if (method !== 'handoff.readCopy' || params.conversationId !== 'restless') return answer(method, params);
+      if (params.offset === 0) { attempts += 1; return { data: Buffer.from('{"a').toString('base64'), nextOffset: 3, snapshotId: '00000000-0000-4000-8000-00000000000' + attempts % 10 }; }
+      throw new CloudRpcError(-32004, 'The conversation snapshot has expired');
+    });
+    listed = [started('restless', 7), started('report')];
+    await expect(showServerConversations(session)).rejects.toThrow(/kept changing/);
+    expect(attempts).toBe(3);
+    expect(index().report).toMatchObject({ readOnly: true, messageCount: 1 });
+    // The next showing is not held up by it, and reads it again.
+    env.call.mockImplementation(answer);
+    env.call.mockClear();
+    await showServerConversations(session);
+    expect(reads()).toEqual(['restless']);
+  });
+
+  it('reports a failure of one conversation that came before the connection ended', async () => {
+    listed = [started('broken'), started('report'), started('later')];
+    refusals.set('broken', new CloudRpcError(-32603, 'Internal error'));
+    refusals.set('report', new CloudDisconnectedError());
+    await expect(showServerConversations(session)).rejects.toMatchObject({ code: -32603 });
+    // Without the connection the rest waits for the next one.
+    expect(reads()).toEqual(['broken', 'report']);
+  });
+
+  it('runs one showing at a time, and saves a conversation as read only once its copy is in place', async () => {
+    listed = [started('report')];
+    refusals.set('report', new CloudDisconnectedError());
+    const first = showServerConversations(session);
+    const second = showServerConversations(session);
+    await expect(first).rejects.toBeInstanceOf(CloudDisconnectedError);
+    refusals.clear();
+    await second.catch(() => undefined);
+    await showServerConversations(session);
+    expect(index().report).toMatchObject({ readOnly: true, messageCount: 1 });
+  });
+
+  it('tells a connection that ended or changed from any other failure by the error alone', async () => {
+    listed = [started('report'), started('second')];
+    const answer = env.call.getMockImplementation()!;
+    const failure = () => showServerConversations(session).then(() => { throw new Error('The showing went through'); }, (error: unknown) => error);
+    // The computer is paired with another server while a copy is read.
+    env.call.mockImplementation(async (method: string, params: { conversationId: string }) => {
+      const result = await answer(method, params);
+      if (method === 'handoff.readCopy') env.serverId = 'other';
+      return result;
+    });
+    expect(connectionChanged(await failure())).toBe(true);
+    expect(index().report).toBeUndefined();
+    // The connection ends while a copy is read.
+    env.serverId = 'server';
+    env.call.mockImplementation(answer);
+    refusals.set('report', new CloudDisconnectedError());
+    expect(connectionChanged(await failure())).toBe(true);
+    expect(connectionChanged(new CloudRpcError(-32603, 'Internal error'))).toBe(false);
+    expect(connectionChanged(new Error('Cloud copy snapshot changed'))).toBe(false);
+  });
+
+  it('still takes a copy out of the cloud on unpairing when reading it under new server data failed', async () => {
+    listed = [started('report')];
+    await showServerConversations(session);
+    env.dataEpoch = 'epoch-2';
+    refusals.set('report', new CloudRpcError(-32603, 'Internal error'));
+    await expect(showServerConversations(session)).rejects.toMatchObject({ code: -32603 });
+    expect(useCloudTaskStore.getState().links.report).toBe('report');
+    forgetServerConversations();
+    expect(useCloudTaskStore.getState().links.report).toBeUndefined();
+    expect(useHandoffStore.getState().conversations.report).toBeUndefined();
+  });
+
+  it('leaves the conversations of a server this computer no longer pairs with out of the cloud', async () => {
+    listed = [started('report')];
+    await showServerConversations(session);
+    expect(useHandoffStore.getState().conversations.report).toBe('cloud');
+    forgetServerConversations();
+    expect(useCloudTaskStore.getState().links.report).toBeUndefined();
+    expect(useHandoffStore.getState().conversations.report).toBeUndefined();
+    // The copy stays, read-only, as what the conversation was.
+    expect(index().report).toMatchObject({ readOnly: true });
+
+    // Paired with another server, the first one's conversations are no longer its cloud tasks.
+    await showServerConversations(session);
+    expect(useCloudTaskStore.getState().links.report).toBe('report');
+    env.serverId = 'other';
+    listed = [];
+    await showServerConversations({ serverId: 'other', call: env.call } as never);
+    expect(useCloudTaskStore.getState().links.report).toBeUndefined();
+  });
 });
 
 it('says a move back the server could not prepare did not happen, keeps the server text in the console, and cancels it', async () => {

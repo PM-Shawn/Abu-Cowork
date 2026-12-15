@@ -87,7 +87,7 @@ describe('protocol compatibility', () => {
 
 describe('RPC validation', () => {
   it('requires waitingFor and pending together only for waiting cloud conversations', () => {
-    const item = { id: 'notes', title: 'Notes', location: 'cloud', locationCurrent: true, status: 'waiting', updatedAt: 1 };
+    const item = { id: 'notes', title: 'Notes', location: 'cloud', locationCurrent: true, status: 'waiting', updatedAt: 1, contentRevision: 1 };
     const wait = { waitingFor: 'approval', pending: { id: 'a', revision: 0, detail: { command: 'rm draft.txt' } } };
     const accepts = (entry: object) => methods['conversations.list'].result.safeParse({
       items: [entry], deletedIds: [], deletedCursor: 0,
@@ -205,6 +205,26 @@ describe('RPC validation', () => {
     expect(methods['backup.restore'].result.parse(result)).toEqual(result);
   });
 
+  it('carries the latest rollback with any update status, whatever happened since', () => {
+    const status = methods['update.status'].result;
+    const lastRollback = { fromVersion: '0.63.0', toVersion: '0.63.1', at: 5, seq: 2 };
+    const later = { state: 'available', fromVersion: '0.63.0', toVersion: '0.63.2', lastRollback };
+    expect(status.parse(later)).toEqual(later);
+    expect(events['update.status'].parse({ state: 'idle', lastRollback })).toEqual({ state: 'idle', lastRollback });
+    expect(status.safeParse({ state: 'idle' }).success).toBe(true);
+    expect(status.safeParse({ state: 'idle', lastRollback: { fromVersion: '0.63.0', at: 5, seq: 2 } }).success).toBe(false);
+    expect(status.safeParse({ state: 'idle', lastRollback: { ...lastRollback, seq: 0 } }).success).toBe(false);
+  });
+
+  it('names the computer and the kind of each backup setting change', () => {
+    const list = methods['backup.changes.list'].result;
+    const change = { id: 1, kind: 'passphrase', deviceId: 'desktop-2', deviceName: 'Home computer', changedAt: 5 };
+    expect(list.parse({ items: [change] })).toEqual({ items: [change] });
+    expect(list.safeParse({ items: [{ ...change, kind: 'restore' }] }).success).toBe(false);
+    expect(list.safeParse({ items: [{ ...change, deviceName: '' }] }).success).toBe(false);
+    expect(methods['backup.changes.seen'].params.safeParse({ through: -1, clientRequestId: '00000000-0000-4000-8000-000000000001' }).success).toBe(false);
+  });
+
   it('rejects a write-back link that leaves its folder', () => {
     const result = methods['results.changes'].result.safeParse({
       revision: 1,
@@ -250,7 +270,7 @@ describe('RPC validation', () => {
   });
 
   it('names the cloud folder of a listed task that works in one, and of no other', () => {
-    const task = { id: 'conversation-5', title: 'Shared', location: 'cloud', locationCurrent: true, status: 'finished', updatedAt: 1_796_860_800_000, writeBackPending: false };
+    const task = { id: 'conversation-5', title: 'Shared', location: 'cloud', locationCurrent: true, status: 'finished', updatedAt: 1_796_860_800_000, contentRevision: 1, writeBackPending: false };
     const list = (item: Record<string, unknown>) => methods['conversations.list'].result.safeParse({ items: [{ ...task, ...item }], deletedIds: [], deletedCursor: 0 }).success;
     expect(list({ workspaceKind: 'cloudFolder', cloudFolderId: 'folder-1' })).toBe(true);
     expect(list({ workspaceKind: 'cloudFolder' })).toBe(false);

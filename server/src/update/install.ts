@@ -8,6 +8,10 @@ import { DatabaseSync } from 'node:sqlite';
 import gt from 'semver/functions/gt.js';
 import type { Store } from '../store/store';
 import { mergeSnapshotDevices } from '../backup/devices';
+import { keepThroughRestore } from '../store/settings';
+import { methods } from '@abu/protocol';
+
+const rollbackSchema = methods['update.status'].result.shape.lastRollback.unwrap();
 
 export function versionId(id: string): string {
   if (!/^[0-9]+\.[0-9]+\.[0-9]+(?:[.-][a-zA-Z0-9.-]+)?$/u.test(id)) throw new Error('Invalid update version');
@@ -145,19 +149,34 @@ export function restoreSnapshotData(data: string, from: string, to: string) {
       db.exec('PRAGMA synchronous=FULL');
       const now = Date.now();
       const error = 'healthCheckFailed';
-      const status = { state: 'rolledBack', fromVersion: from, toVersion: to, error };
       db.exec('BEGIN IMMEDIATE');
       // The new number comes first, so `mergeSnapshotDevices` sees snapshot places as preceding the rollback.
       db.prepare("INSERT INTO settings(key,value,updated_at) VALUES('dataEpoch',?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at")
         .run(randomUUID(), now);
+      const rollbackIn = (database: DatabaseSync) => {
+        const value = database.prepare("SELECT value FROM settings WHERE key='lastRollback'").get()?.value;
+        return value === undefined ? undefined : rollbackSchema.parse(JSON.parse(String(value)));
+      };
+      const beforeTrial = rollbackIn(db);
       const live = new DatabaseSync(join(data, 'abu.db'));
       try {
         // A retry after a power loss must still see revocations from the trial's WAL.
         if (live.prepare('PRAGMA journal_mode=DELETE').get()?.journal_mode !== 'delete') throw new Error('Could not checkpoint the trial database');
         mergeSnapshotDevices(live, db);
+        keepThroughRestore(live, db);
       } finally { live.close(); }
+      // Numbered after every rollback before it, whatever the clock says, so each computer tells it once.
+      // A live rollback numbered past the snapshot's is this one, recorded before a power loss
+      // stopped the restore: it keeps its number and time.
+      const kept = rollbackIn(db);
+      const replayed = kept !== undefined && kept.seq > (beforeTrial?.seq ?? 0);
+      if (replayed && (kept.fromVersion !== from || kept.toVersion !== to)) throw new Error('The recorded rollback belongs to another update');
+      const lastRollback = replayed ? kept : { fromVersion: from, toVersion: to, at: now, seq: (kept?.seq ?? 0) + 1 };
+      db.prepare("INSERT INTO settings(key,value,updated_at) VALUES('lastRollback',?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at")
+        .run(JSON.stringify(lastRollback), lastRollback.at);
+      const status = { state: 'rolledBack', fromVersion: from, toVersion: to, error, lastRollback };
       db.prepare('INSERT INTO updates(id,from_version,to_version,state,started_at,finished_at,error) VALUES(?,?,?,?,?,?,?)')
-        .run(randomUUID(), from, to, status.state, now, now, error);
+        .run(randomUUID(), from, to, status.state, lastRollback.at, lastRollback.at, error);
       db.prepare("INSERT INTO events(type,payload,created_at) VALUES('update.status',?,?)").run(JSON.stringify(status), now);
       db.exec('COMMIT');
     } finally { db.close(); }

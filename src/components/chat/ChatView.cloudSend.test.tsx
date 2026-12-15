@@ -273,7 +273,7 @@ describe('ChatView cloud sends', () => {
     useChatStore.getState().addMessage(convId, first);
     useCloudTaskStore.getState().link(convId, 'cloud-1');
     useCloudTaskStore.getState().setConversations([{
-      id: 'cloud-1', title: '整理周报', location: 'cloud', locationCurrent: true, status: 'finished', updatedAt: 1,
+      id: 'cloud-1', title: '整理周报', location: 'cloud', locationCurrent: true, status: 'finished', updatedAt: 1, contentRevision: 1,
       workspaceKind: 'upload', origin: { deviceId: SERVER.deviceId },
     }]);
 
@@ -360,7 +360,7 @@ describe('ChatView cloud sends', () => {
     useChatStore.getState().addMessage(convId, first);
     useCloudTaskStore.getState().link(convId, 'cloud-1');
     useCloudTaskStore.getState().setConversations([{
-      id: 'cloud-1', title: '整理周报', location: 'cloud', locationCurrent: true, status: 'finished', updatedAt: 1,
+      id: 'cloud-1', title: '整理周报', location: 'cloud', locationCurrent: true, status: 'finished', updatedAt: 1, contentRevision: 1,
       workspaceKind: 'upload', origin: { deviceId: SERVER.deviceId },
     }]);
 
@@ -432,7 +432,7 @@ describe('ChatView cloud sends', () => {
     useChatStore.getState().addMessage(convId, first);
     useCloudTaskStore.getState().link(convId, 'cloud-1');
     useCloudTaskStore.getState().setConversations([{
-      id: 'cloud-1', title: '整理周报', location: 'cloud', locationCurrent: true, status: 'finished', updatedAt: 1,
+      id: 'cloud-1', title: '整理周报', location: 'cloud', locationCurrent: true, status: 'finished', updatedAt: 1, contentRevision: 1,
       workspaceKind: 'upload', origin: { deviceId: SERVER.deviceId },
     }]);
 
@@ -503,7 +503,7 @@ describe('ChatView cloud sends', () => {
 
     const question = { header: 'Format', question: 'Format?', multiSelect: false, options: [{ label: 'PDF' }, { label: 'Word' }] };
 
-    const remote = { id: 'remote', title: 'Report', location: 'cloud', locationCurrent: true, updatedAt: 1, status: 'running' } as const;
+    const remote = { id: 'remote', title: 'Report', location: 'cloud', locationCurrent: true, updatedAt: 1, contentRevision: 1, status: 'running' } as const;
 
     type Listed = Parameters<ReturnType<typeof useCloudTaskStore.getState>['setConversations']>[0];
     const approval = { ...remote, status: 'waiting', waitingFor: 'approval',
@@ -664,7 +664,7 @@ describe('ChatView cloud sends', () => {
     it('opens a server-only wait from the sidebar and follows its next wait', async () => {
       vi.useFakeTimers();
       const state = useCloudTaskStore.getState;
-      state().setConversations([{ id: 'remote', title: 'Report', location: 'cloud', locationCurrent: true, updatedAt: 1,
+      state().setConversations([{ id: 'remote', title: 'Report', location: 'cloud', locationCurrent: true, updatedAt: 1, contentRevision: 1,
         status: 'waiting', waitingFor: 'question', pending: { id: 'q', revision: 1, detail: { payload: { questions: [question] } } } }]);
       render(<>
         <CloudNeedsActionSection activeConversationId={null} onSelect={useChatStore.getState().switchConversation} />
@@ -831,7 +831,7 @@ describe('ChatView cloud sends', () => {
       useChatStore.getState().addMessage(convId, { id: 'm1', role: 'user', content: '整理合同', timestamp: 1_796_860_800_000 });
       useCloudTaskStore.getState().link(convId, 'cloud-1');
       useCloudTaskStore.getState().setConversations([{
-        id: 'cloud-1', title: '合同', location: 'cloud', locationCurrent: true, status: 'running', updatedAt: 1_796_860_800_000, ...(goal ? { goal } : {}),
+        id: 'cloud-1', title: '合同', location: 'cloud', locationCurrent: true, status: 'running', updatedAt: 1_796_860_800_000, contentRevision: 1, ...(goal ? { goal } : {}),
       }]);
       if (draft) writeComposerDraft(getComposerDraftKey(convId), { text: draft, images: [], files: [], references: [], selectedSkill: null, selectedAgent: null });
       return convId;

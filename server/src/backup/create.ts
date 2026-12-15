@@ -147,7 +147,8 @@ function snapshotDatabase(store: Store, path: string, portable: boolean, runsDir
       DELETE FROM pairing_codes; DELETE FROM push_registrations; DELETE FROM events;
       DELETE FROM secrets WHERE id IN (SELECT id FROM excluded_secrets) OR kind IN ('endpointKey','pairPassword');
       DELETE FROM gate_operations; DELETE FROM request_results; DELETE FROM backups;
-      DELETE FROM settings WHERE key IN ('eventsPrunedThrough','autoBackup','backupAutoAttemptDay','storageLowNotifiedAt','addressRegistrationPending');
+      DELETE FROM settings WHERE key IN ('eventsPrunedThrough','autoBackup','backupAutoAttemptDay','storageLowNotifiedAt','addressRegistrationPending','backupChanges','lastRollback')
+        OR key GLOB 'backup:changes-seen:*';
       COMMIT;
       VACUUM;
     `);

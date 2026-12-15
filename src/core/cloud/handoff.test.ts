@@ -1,6 +1,11 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
+import { act, cleanup, fireEvent, renderHook, screen, within } from '@testing-library/react';
+import { createElement, type ReactNode } from 'react';
+import { DesignSystemProvider } from '@/components/ds/provider';
+import { NO_CONVERSATION_ROW_FOCUS } from '@/components/sidebar/conversationRowFocus';
+import { useDeleteConversation } from '@/components/sidebar/useDeleteConversation';
 import { useChatStore } from '@/stores/chatStore';
 import { useToastStore } from '@/stores/toastStore';
 import { getI18n } from '@/i18n';
@@ -15,12 +20,13 @@ import { CloudDisconnectedError, CloudRpcError } from './client';
 import { cloudConnection } from './connection';
 import { deleteCloudConversation } from './conversationDeletion';
 import { trackLocalDispatch } from './localDispatchHandoff';
-import { pickAndWriteBackMissingFolder, sendCloudTaskFromConversation } from './cloudTaskRuntime';
+import { pickAndWriteBackMissingFolder, sendCloudTaskFromConversation, startCloudTaskWatch } from './cloudTaskRuntime';
 import {
   cancelHandoff, followConversationLines, getHandoffDeviceConnectors, handoffToCloud, moveBackToThisComputer, receiveHandoffReady, refreshCloudCopy,
   resumePendingHandoffs, joinServerConversation, showServerConversation, useHandoffStore,
 } from './handoff';
 import { connectionChanged, forgetServerConversations, showServerConversations } from './serverConversations';
+import { readServerStarted } from './serverStartedRecord';
 import readyFixture from '../../../protocol/fixtures/v1/handoff.ready.event.json';
 import toCloudFixture from '../../../protocol/fixtures/v1/handoff.toCloud.request.json';
 
@@ -31,6 +37,7 @@ const env = vi.hoisted(() => ({
   mirrorReclaimedConversation: vi.fn(async () => {}),
   loadIndex: vi.fn(),
   loadMessages: vi.fn(),
+  deleteConversationFiles: vi.fn(async (_id: string, _options?: { strict?: boolean }) => {}),
   installedFiles: new Map<string, string>(),
   meta: { id: 'notes', title: 'Notes', createdAt: 1, updatedAt: 2, messageCount: 1 },
 }));
@@ -55,7 +62,7 @@ vi.mock('@/core/session/conversationStorage', async importOriginal => ({
   flushIndex: async () => {}, flushWrites: async () => {}, flushStreamSnapshots: async () => {},
   releaseConversationWriter: async () => {}, appendMessage: async () => {}, replaceMessageByIdStrict: async () => {},
   updateIndexEntry: env.updateIndexEntry, loadIndex: env.loadIndex,
-  loadMessages: env.loadMessages,
+  loadMessages: env.loadMessages, deleteConversationFiles: env.deleteConversationFiles,
 }));
 vi.mock('./conversationMirror', () => ({
   allowConversationMirror: vi.fn(), mirrorAllowed: () => false, readConversationFiles: env.readConversationFiles, mirrorReclaimedConversation: env.mirrorReclaimedConversation,
@@ -405,6 +412,32 @@ it('deletes the read-only copy of a conversation it sent to the cloud once the s
   expect(useHandoffStore.getState().serverConversations).toEqual({});
 });
 
+it('deletes the read-only copy of a conversation deleted in the cloud that only the index on disk lists', async () => {
+  const sent = { serverId: 'server', deviceId: 'office', requestId: 'request', queuedInputs: [], messageCount: 1 };
+  env.loadIndex.mockResolvedValue({ version: 1, entries: { moved: { ...env.meta, id: 'moved', readOnly: true } } });
+  useChatStore.setState({ conversationIndex: {} });
+  useHandoffStore.setState({ sent: { moved: sent } });
+  env.call.mockImplementation(async (method: string) => {
+    if (method === 'conversations.list') return { items: [], deletedIds: ['moved'], deletedCursor: 1 };
+    if (method === 'handoff.pending') return { items: [], nextAfter: null };
+    return { ok: true };
+  });
+  const stops: unknown[] = [];
+  vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+    if (cmd === 'background_command_stop_conversation') stops.push(args);
+    return null;
+  });
+  try {
+    await resumePendingHandoffs();
+
+    expect(stops).toEqual([{ conversationId: 'moved' }]);
+    expect(env.deleteConversationFiles).toHaveBeenCalledWith('moved', { strict: true });
+    expect(useHandoffStore.getState().sent).toEqual({});
+  } finally {
+    vi.mocked(invoke).mockReset();
+  }
+});
+
 it('keeps the read-only copy of a conversation deleted in the cloud, with a notice to try again, when its background commands here cannot be stopped', async () => {
   vi.spyOn(console, 'warn').mockImplementation(() => undefined);
   const sent = { serverId: 'server', deviceId: 'office', requestId: 'request', queuedInputs: [], messageCount: 1 };
@@ -412,8 +445,15 @@ it('keeps the read-only copy of a conversation deleted in the cloud, with a noti
   env.loadIndex.mockResolvedValue({ version: 1, entries });
   useChatStore.setState({ conversationIndex: entries });
   useHandoffStore.setState({ sent: { moved: sent } });
-  env.call.mockImplementation(async (method: string) => {
-    if (method === 'conversations.list') return { items: [], deletedIds: ['moved'], deletedCursor: 1 };
+  // The server names a deletion to a list that asks for those after a cursor (`deletedSince`) only when it came later.
+  const deletions = [{ id: 'moved', cursor: 1 }];
+  const lists: unknown[] = [];
+  env.call.mockImplementation(async (method: string, params: { deletedSince?: number }) => {
+    if (method === 'conversations.list') {
+      lists.push(params);
+      const since = params.deletedSince ?? 0;
+      return { items: [], deletedIds: deletions.filter(({ cursor }) => cursor > since).map(({ id }) => id), deletedCursor: 1 };
+    }
     if (method === 'handoff.pending') return { items: [], nextAfter: null };
     return { ok: true };
   });
@@ -431,15 +471,25 @@ it('keeps the read-only copy of a conversation deleted in the cloud, with a noti
 
     expect(stops).toEqual([{ conversationId: 'moved' }]);
     expect(Object.keys(useChatStore.getState().conversationIndex)).toEqual(['moved']);
-    // Its record stays, so the next list read tries again.
+    // Its record stays, and the deletion cursor stays where it was, so the next list names the deletion again.
     expect(useHandoffStore.getState().sent).toEqual({ moved: sent });
+    expect(useHandoffStore.getState().epochs).toEqual({});
+    expect(useHandoffStore.getState().conversations.moved).toBeUndefined();
+    expect(env.mirrorReclaimedConversation).not.toHaveBeenCalled();
     expect(useToastStore.getState().toasts.map(toast => [toast.type, toast.title])).toEqual([['error', getI18n().sidebar.deleteConversationFailed]]);
 
     stopFails = false;
+    // Each pass reads the list twice: for the pending transfers, then for the conversations held here.
     await resumePendingHandoffs();
+    expect(lists).toEqual([{}, {}, {}, {}]);
     expect(stops).toHaveLength(2);
     expect(useChatStore.getState().conversationIndex).toEqual({});
     expect(useHandoffStore.getState().sent).toEqual({});
+    expect(useHandoffStore.getState().epochs).toEqual({ server: { dataEpoch: 'epoch-1', deletedCursor: 1 } });
+    expect(env.mirrorReclaimedConversation).not.toHaveBeenCalled();
+
+    await resumePendingHandoffs();
+    expect(lists.slice(4)).toEqual([{ deletedSince: 1 }, { deletedSince: 1 }]);
   } finally {
     vi.mocked(invoke).mockReset();
     useToastStore.setState({ toasts: [] });
@@ -582,6 +632,8 @@ describe('the conversations the server started, as each connection shows them', 
   });
   const reply = (id: string) => JSON.stringify({ id: 'reply-' + id, role: 'assistant', content: 'Ready: ' + id, timestamp: 6 }) + '\n';
   let listed: Listed[];
+  /** The conversations the list names deleted. */
+  let deleted: string[];
   /** Conversation id → what the server answers to a read of its copy instead of the copy. */
   let refusals: Map<string, Error>;
   const session = { serverId: 'server', call: env.call } as never;
@@ -592,10 +644,11 @@ describe('the conversations the server started, as each connection shows them', 
     localStorage.removeItem('abu-cloud-server-conversations:' + JSON.stringify(['server', 'office']));
     localStorage.removeItem('abu-cloud-server-conversations:' + JSON.stringify(['other', 'office']));
     listed = [];
+    deleted = [];
     refusals = new Map();
     env.loadIndex.mockImplementation(async () => ({ version: 1, entries: { ...useChatStore.getState().conversationIndex } }));
     env.call.mockImplementation(async (method: string, params: { conversationId: string }) => {
-      if (method === 'conversations.list') return { items: listed, deletedIds: [], deletedCursor: 0 };
+      if (method === 'conversations.list') return { items: listed, deletedIds: deleted, deletedCursor: deleted.length };
       if (method !== 'handoff.readCopy') throw new Error('Unexpected call ' + method);
       const refusal = refusals.get(params.conversationId);
       if (refusal) throw refusal;
@@ -782,6 +835,308 @@ describe('the conversations the server started, as each connection shows them', 
     listed = [];
     await showServerConversations({ serverId: 'other', call: env.call } as never);
     expect(useCloudTaskStore.getState().links.report).toBeUndefined();
+  });
+
+  describe('the copy of one the server deleted or no longer gives', () => {
+    const computer = { serverId: 'server', deviceId: 'office' };
+    const notFound = () => new CloudRpcError(-32004, 'This computer has no cloud copy of the conversation');
+    const recorded = () => readServerStarted(computer)?.conversations ?? {};
+    const linesOf = (id: string) => followConversationLines('server', { seq: 9, type: 'conversation.mirrorChanged', conversationId: id, payload: {} });
+    const notices = () => useToastStore.getState().toasts.map(toast => [toast.type, toast.title]);
+    /** The main process stops the background commands of a conversation as `answer` says; returns the conversations it was asked to stop. */
+    function stopsAnswered(answer: () => Promise<unknown> = async () => null) {
+      const stops: string[] = [];
+      vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+        if (cmd !== 'background_command_stop_conversation') return null;
+        stops.push((args as { conversationId: string }).conversationId);
+        return answer();
+      });
+      return stops;
+    }
+    /** The server holds its answers to `conversations.delete` until `answer` settles; the rest is answered as before. */
+    function serverAnswersDeleteWith(answer: Promise<unknown>) {
+      const listing = env.call.getMockImplementation()!;
+      env.call.mockImplementation(async (method: string, params: { conversationId: string }) =>
+        method === 'conversations.delete' ? answer : listing(method, params));
+    }
+    const deletesSent = () => env.call.mock.calls.filter(([method]) => method === 'conversations.delete').map(([, params]) => params.id);
+    /**
+     * 删除会话 chosen in the sidebar's row menu for the conversation `id`, through the sidebar's own
+     * delete (`useDeleteConversation`); resolves once its question is on the page, with the answer 删除.
+     */
+    async function deleteFromSidebar(id: string) {
+      const wrapper = ({ children }: { children: ReactNode }) => createElement(DesignSystemProvider, null, children);
+      const { result } = renderHook(() => useDeleteConversation(NO_CONVERSATION_ROW_FOCUS, true), { wrapper });
+      await act(async () => {
+        result.current.fromMenu(id);
+        result.current.menuClosed();
+      });
+      const question = await screen.findByRole('alertdialog');
+      return async () => {
+        await act(async () => { fireEvent.click(within(question).getByRole('button', { name: getI18n().common.delete })); });
+      };
+    }
+
+    beforeEach(() => {
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      useToastStore.setState({ toasts: [] });
+    });
+    afterEach(() => {
+      cleanup();
+      vi.mocked(invoke).mockReset();
+      vi.restoreAllMocks();
+      useToastStore.setState({ toasts: [] });
+    });
+
+    it('is left to the sidebar\'s delete under way when its new lines find no copy on the server', async () => {
+      listed = [started('deleting-lines')];
+      await showServerConversations(session);
+      const answer = Promise.withResolvers<unknown>();
+      serverAnswersDeleteWith(answer.promise);
+      const stops = stopsAnswered();
+      await (await deleteFromSidebar('deleting-lines'))();
+      await vi.waitFor(() => expect(deletesSent()).toEqual(['deleting-lines']));
+      refusals.set('deleting-lines', notFound());
+
+      await linesOf('deleting-lines');
+
+      // The sidebar's delete does what is left here once the server has answered.
+      expect(stops).toEqual([]);
+      expect(index()['deleting-lines']).toMatchObject({ readOnly: true });
+      expect(useCloudTaskStore.getState().links['deleting-lines']).toEqual({ cloudId: 'deleting-lines', serverId: 'server' });
+      answer.resolve({ ok: true });
+      await vi.waitFor(() => expect(index()['deleting-lines']).toBeUndefined());
+      expect(stops).toEqual(['deleting-lines']);
+      // The next showing finds the copy gone and takes what is left of it out of the cloud.
+      listed = [];
+      deleted = ['deleting-lines'];
+      await showServerConversations(session);
+      expect(recorded()['deleting-lines']).toBeUndefined();
+      expect(useHandoffStore.getState().conversations['deleting-lines']).toBeUndefined();
+      expect(notices()).toEqual([]);
+    });
+
+    it('is handed to the sidebar\'s delete under way when the list names it deleted, and forgotten once that delete has taken it', async () => {
+      listed = [started('deleting-list')];
+      await showServerConversations(session);
+      // The server's answer to the delete is lost: only a list settles it.
+      serverAnswersDeleteWith(new Promise(() => {}));
+      const stops = stopsAnswered();
+      await (await deleteFromSidebar('deleting-list'))();
+      await vi.waitFor(() => expect(deletesSent()).toEqual(['deleting-list']));
+      listed = [];
+      deleted = ['deleting-list'];
+
+      await showServerConversations(session);
+
+      // Only the sidebar's delete stops the commands and deletes the copy.
+      await vi.waitFor(() => expect(index()['deleting-list']).toBeUndefined());
+      expect(stops).toEqual(['deleting-list']);
+      // Listed until the next showing finds the copy gone.
+      expect(recorded()['deleting-list']).toBeDefined();
+      await showServerConversations(session);
+      expect(recorded()['deleting-list']).toBeUndefined();
+      expect(useHandoffStore.getState().conversations['deleting-list']).toBeUndefined();
+      expect(notices()).toEqual([]);
+    });
+
+    it('is forgotten with no stop and no notice when the list names it deleted after the sidebar deleted it', async () => {
+      listed = [started('deleted-here')];
+      await showServerConversations(session);
+      serverAnswersDeleteWith(Promise.resolve({ ok: true }));
+      stopsAnswered();
+      await (await deleteFromSidebar('deleted-here'))();
+      await vi.waitFor(() => expect(index()['deleted-here']).toBeUndefined());
+      // What the sidebar's delete left: the record of the conversations the server started, the cloud place.
+      expect(recorded()['deleted-here']).toBeDefined();
+      expect(useHandoffStore.getState().conversations['deleted-here']).toBe('cloud');
+      const stops = stopsAnswered(async () => { throw new Error('The main process did not stop the commands'); });
+      listed = [];
+      deleted = ['deleted-here'];
+
+      await expect(showServerConversations(session)).resolves.toBeUndefined();
+
+      expect(stops).toEqual([]);
+      expect(notices()).toEqual([]);
+      expect(recorded()['deleted-here']).toBeUndefined();
+      expect(useHandoffStore.getState().conversations['deleted-here']).toBeUndefined();
+    });
+
+    it('is deleted once, with no notice, when the sidebar\'s delete is confirmed while a list\'s delete waits for the stop', async () => {
+      listed = [started('both')];
+      await showServerConversations(session);
+      serverAnswersDeleteWith(Promise.resolve({ ok: true }));
+      // The first stop is the list's; it answers once the sidebar's delete is done.
+      const firstStop = Promise.withResolvers<null>();
+      let stopCount = 0;
+      const stops = stopsAnswered(() => (++stopCount === 1 ? firstStop.promise : Promise.resolve(null)));
+      const confirm = await deleteFromSidebar('both');
+      // Another device deletes the conversation while the sidebar's question is open.
+      listed = [];
+      deleted = ['both'];
+      const showing = showServerConversations(session);
+      await vi.waitFor(() => expect(stops).toEqual(['both']));
+
+      await confirm();
+
+      // The sidebar stops the commands itself (a stop finds those of the first still exiting, or
+      // none left) and deletes the copy.
+      await vi.waitFor(() => expect(index().both).toBeUndefined());
+      expect(stops).toEqual(['both', 'both']);
+      expect(deletesSent()).toEqual(['both']);
+      firstStop.resolve(null);
+      await expect(showing).resolves.toBeUndefined();
+      expect(stops).toEqual(['both', 'both']);
+      expect(recorded().both).toBeUndefined();
+      expect(useHandoffStore.getState().conversations.both).toBeUndefined();
+      expect(useCloudTaskStore.getState().links.both).toBeUndefined();
+      expect(notices()).toEqual([]);
+    });
+
+    it('stays, with a notice, while its background commands cannot be stopped, and goes with the next list once they can', async () => {
+      listed = [started('busy')];
+      await showServerConversations(session);
+      let stopFails = true;
+      const stops = stopsAnswered(async () => {
+        if (stopFails) throw new Error('The main process did not stop the commands');
+        return null;
+      });
+      listed = [];
+      deleted = ['busy'];
+
+      await expect(showServerConversations(session)).resolves.toBeUndefined();
+
+      expect(stops).toEqual(['busy']);
+      expect(index().busy).toMatchObject({ readOnly: true });
+      // Still the server's cloud task, and listed, so the next list tries again.
+      expect(useCloudTaskStore.getState().links.busy).toEqual({ cloudId: 'busy', serverId: 'server' });
+      expect(useHandoffStore.getState().conversations.busy).toBe('cloud');
+      expect(recorded().busy).toBeDefined();
+      expect(notices()).toEqual([['error', getI18n().sidebar.deleteConversationFailed]]);
+
+      stopFails = false;
+      await showServerConversations(session);
+      expect(stops).toEqual(['busy', 'busy']);
+      expect(index().busy).toBeUndefined();
+      expect(useCloudTaskStore.getState().links.busy).toBeUndefined();
+      expect(useHandoffStore.getState().conversations.busy).toBeUndefined();
+      expect(recorded().busy).toBeUndefined();
+    });
+
+    it('stays, with a notice, when its new lines find no copy on the server and its background commands cannot be stopped', async () => {
+      listed = [started('busy-lines')];
+      await showServerConversations(session);
+      const stops = stopsAnswered(async () => { throw new Error('The main process did not stop the commands'); });
+      refusals.set('busy-lines', notFound());
+
+      await expect(linesOf('busy-lines')).resolves.toBeUndefined();
+
+      expect(stops).toEqual(['busy-lines']);
+      expect(index()['busy-lines']).toMatchObject({ readOnly: true });
+      expect(useCloudTaskStore.getState().links['busy-lines']).toEqual({ cloudId: 'busy-lines', serverId: 'server' });
+      expect(recorded()['busy-lines']).toBeDefined();
+      expect(notices()).toEqual([['error', getI18n().sidebar.deleteConversationFailed]]);
+    });
+
+    it('stays listed when the server no longer gives a copy read again and its background commands cannot be stopped', async () => {
+      listed = [started('busy-read')];
+      await showServerConversations(session);
+      stopsAnswered(async () => { throw new Error('The main process did not stop the commands'); });
+      // The server changed it, then deleted it before its copy was read.
+      listed = [started('busy-read', 7)];
+      refusals.set('busy-read', notFound());
+
+      await showServerConversations(session);
+
+      expect(index()['busy-read']).toMatchObject({ readOnly: true });
+      expect(recorded()['busy-read']).toBeDefined();
+      // The next list names it deleted: it goes once its commands stop.
+      stopsAnswered();
+      listed = [];
+      deleted = ['busy-read'];
+      await showServerConversations(session);
+      expect(index()['busy-read']).toBeUndefined();
+      expect(recorded()['busy-read']).toBeUndefined();
+    });
+
+    it('lists a copy written before, whose entry never reached the sidebar, before it deletes it, so a delete that leaves it is made again', async () => {
+      env.loadIndex.mockResolvedValue({ version: 1, entries: { unseen: { id: 'unseen', title: 'Report unseen', createdAt: 5, updatedAt: 6, readOnly: true } } });
+      refusals.set('unseen', notFound());
+      const joining = vi.fn();
+      let stopFails = true;
+      const stops = stopsAnswered(async () => {
+        if (stopFails) throw new Error('The main process did not stop the commands');
+        return null;
+      });
+
+      expect(await showServerConversation({ id: 'unseen' }, joining)).toBe('staying');
+      expect(joining).toHaveBeenCalledOnce();
+
+      stopFails = false;
+      expect(await showServerConversation({ id: 'unseen' }, joining)).toBe('gone');
+      expect(stops).toEqual(['unseen', 'unseen']);
+    });
+
+    it('stops the background commands of a copy once when the showing and the cloud task list delete it at the same time', async () => {
+      listed = [started('twice')];
+      await showServerConversations(session);
+      const stopped = Promise.withResolvers<null>();
+      const stops = stopsAnswered(() => stopped.promise);
+      listed = [];
+      deleted = ['twice'];
+      installHost({ 'upload.list': () => [], 'writeBack.list': () => [] });
+      // The watch's list also shows another cloud task: the list is applied, in the same turn as
+      // the watch hands the deleted copy to its delete, once that task shows.
+      const other = { id: 'other', title: 'Other', location: 'cloud', locationCurrent: true, status: 'finished', updatedAt: 6 };
+      const watched = vi.fn(async (method: string) => {
+        if (method === 'cloudFolders.list') return { items: [] };
+        if (method === 'conversations.list') return { items: [other], deletedIds: ['twice'], deletedCursor: 1 };
+        throw new Error('Unexpected call ' + method);
+      });
+      const watchConnection = {
+        subscribe: () => () => {}, onEvent: () => () => {}, start: async () => {}, connect: async () => {},
+        getSnapshot: () => ({ status: 'connected', revision: 1, server: { ...computer, serverName: 'Server', serverEndpointId: 'endpoint' } }),
+        connectionClock: () => ({ hello: { dataEpoch: env.dataEpoch }, correction: 0 }),
+        call: watched,
+      } as never;
+
+      const showing = showServerConversations(session);
+      await vi.waitFor(() => expect(stops).toEqual(['twice']));
+      const stopWatch = startCloudTaskWatch(watchConnection);
+      try {
+        // Both have handed the copy to its delete; neither has seen the copy go.
+        await vi.waitFor(() => expect(useCloudTaskStore.getState().conversations.other).toBeDefined());
+        expect(index().twice).toBeDefined();
+        stopped.resolve(null);
+        await showing;
+        await vi.waitFor(() => expect(index().twice).toBeUndefined());
+
+        expect(stops).toEqual(['twice']);
+        expect(useCloudTaskStore.getState().links.twice).toBeUndefined();
+        expect(useHandoffStore.getState().conversations.twice).toBeUndefined();
+        expect(recorded().twice).toBeUndefined();
+      } finally {
+        stopWatch();
+      }
+    });
+
+    it('stays, a conversation of this computer, when it is paired with another server while the new lines are read', async () => {
+      listed = [started('switched')];
+      await showServerConversations(session);
+      const answer = env.call.getMockImplementation()!;
+      env.call.mockImplementation(async (method: string, params: { conversationId: string }) => {
+        if (method !== 'handoff.readCopy') return answer(method, params);
+        // The answer of the server this computer was paired with arrives after the pairing changed.
+        env.serverId = 'other';
+        throw notFound();
+      });
+      const stops = stopsAnswered();
+
+      await linesOf('switched');
+
+      expect(stops).toEqual([]);
+      expect(index().switched).toMatchObject({ readOnly: true });
+    });
   });
 });
 

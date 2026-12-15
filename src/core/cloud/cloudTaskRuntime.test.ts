@@ -15,6 +15,14 @@ import type { UploadRecord } from './uploadRecords';
 import type { WriteBackRecorder } from './writeBack';
 import { useMCPStore, type MCPServerEntry } from '@/stores/mcpStore';
 import { localOnlyConnectorIds } from './migrationManifest';
+import { useHandoffStore } from './handoffStore';
+import { deleteConversationFiles, loadIndex } from '@/core/session/conversationStorage';
+
+// The disk is the boundary: a test lists a copy in the index on disk only, and the files of a deleted copy go.
+vi.mock('@/core/session/conversationStorage', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/core/session/conversationStorage')>();
+  return { ...actual, loadIndex: vi.fn(actual.loadIndex), deleteConversationFiles: vi.fn(async () => {}) };
+});
 import {
   abandonCloudSend,
   readLocalOnlyConnectors,
@@ -78,6 +86,7 @@ function fakeConnection(call: (method: string, params: Record<string, unknown>) 
       return () => eventListeners.delete(listener);
     },
     getSnapshot: () => snapshot,
+    connectionClock: () => ({ hello: { dataEpoch: 'epoch-1' }, correction: 0 }),
     start: vi.fn(async () => {}),
     connect: vi.fn(async () => {}),
     call: vi.fn(call),
@@ -854,6 +863,77 @@ describe('cloud task runtime', () => {
           expect(useChatStore.getState().conversationIndex.shown).toBeDefined();
           expect(useCloudTaskStore.getState().links).toEqual({ shown: { cloudId: 'task', serverId: 's1' } });
           expect(useToastStore.getState().toasts.map((toast) => [toast.type, toast.title])).toEqual([['error', getI18n().sidebar.deleteConversationFailed]]);
+        } finally { end(); }
+      });
+
+      /** The watch reads a list that names `deletedIds` deleted; the copies and their links are set by the caller. */
+      async function watchListing(deletedIds: string[], stop: (connection: CloudConnection) => Promise<null> = async () => null) {
+        vi.useFakeTimers({ now: 1000 });
+        installHost({ 'upload.list': () => [], 'writeBack.list': () => [] });
+        const { connection } = fakeConnection(async (method) => {
+          if (method === 'cloudFolders.list') return { items: [] };
+          if (method !== 'conversations.list') throw new Error(method);
+          return { items: [], deletedIds, deletedCursor: deletedIds.length };
+        });
+        const stops: string[] = [];
+        vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+          if (cmd !== 'background_command_stop_conversation') return null;
+          stops.push((args as { conversationId: string }).conversationId);
+          return stop(connection);
+        });
+        const end = startCloudTaskWatch(connection);
+        await vi.advanceTimersByTimeAsync(0);
+        return { stops, end };
+      }
+
+      it('goes, once its background commands have stopped, when only the index on disk lists it', async () => {
+        useChatStore.setState({ conversations: {}, conversationIndex: {} });
+        useCloudTaskStore.setState({ links: { shown: { cloudId: 'task', serverId: 's1' } } });
+        vi.mocked(loadIndex).mockResolvedValue({ version: 1, entries: { shown: copy } });
+        vi.mocked(deleteConversationFiles).mockClear();
+        const { stops, end } = await watchListing(['task']);
+        try {
+          expect(stops).toEqual(['shown']);
+          expect(deleteConversationFiles).toHaveBeenCalledWith('shown', { strict: true });
+          expect(useCloudTaskStore.getState().links).toEqual({});
+        } finally {
+          end();
+          vi.mocked(loadIndex).mockReset();
+        }
+      });
+
+      describe('of a conversation the server started', () => {
+        const weekly = { ...copy, id: 'weekly', title: 'weekly' };
+        beforeEach(() => {
+          useChatStore.setState({ conversations: {}, conversationIndex: { weekly } });
+          useCloudTaskStore.setState({ links: { weekly: { cloudId: 'weekly', serverId: 's1' } } });
+          useHandoffStore.setState({ conversations: { weekly: 'cloud' } });
+        });
+        afterEach(() => { useHandoffStore.setState({ conversations: {} }); });
+
+        it('is taken out of the cloud once the copy is deleted', async () => {
+          const { stops, end } = await watchListing(['weekly']);
+          try {
+            expect(stops).toEqual(['weekly']);
+            expect(useChatStore.getState().conversationIndex.weekly).toBeUndefined();
+            expect(useCloudTaskStore.getState().links).toEqual({});
+            expect(useHandoffStore.getState().conversations.weekly).toBeUndefined();
+          } finally { end(); }
+        });
+      });
+
+      it('stays, a conversation of this computer, when this computer is paired with another server while the copies are deleted', async () => {
+        const second = { ...copy, id: 'second', title: 'second' };
+        useChatStore.setState({ conversations: {}, conversationIndex: { shown: copy, second } });
+        useCloudTaskStore.setState({ links: { shown: { cloudId: 'task', serverId: 's1' }, second: { cloudId: 'task-2', serverId: 's1' } } });
+        const { stops, end } = await watchListing(['task', 'task-2'], async (connection) => {
+          // Paired with another server while the commands of the first copy are stopped.
+          Object.assign(connection.getSnapshot(), { server: { ...SERVER, serverId: 's2' } });
+          return null;
+        });
+        try {
+          expect(stops).toEqual(['shown']);
+          expect(Object.keys(useChatStore.getState().conversationIndex).sort()).toEqual(['second', 'shown']);
         } finally { end(); }
       });
     });

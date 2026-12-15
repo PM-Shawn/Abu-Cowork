@@ -188,6 +188,11 @@ export interface ConversationWriter {
   flushStreamSnapshots(): Promise<void>;
   isMessageWrittenToDisk(id: string): boolean;
   loadIndex(): Promise<ConversationIndex>;
+  /**
+   * True once `loadIndex` found `index.json` on disk and could not read or parse it: the index
+   * it serves (empty, then what this instance added) does not tell which conversations are on disk.
+   */
+  indexUnreadable(): boolean;
   getIndexEntries(): Record<string, ConversationMeta>;
   updateIndexEntry(meta: ConversationMeta): Promise<void>;
   removeIndexEntry(convId: string): Promise<void>;
@@ -215,7 +220,8 @@ export interface ConversationWriter {
    * waited for nor made to re-derive.
    */
   forgetConversation(convId: string): Promise<void>;
-  deleteConversationFiles(convId: string): Promise<void>;
+  /** `strict`: a directory that cannot be removed rejects the call instead of being passed over. */
+  deleteConversationFiles(convId: string, options?: { strict?: boolean }): Promise<void>;
   dailyBackup(): Promise<void>;
 }
 
@@ -1198,6 +1204,7 @@ export function createConversationWriter(deps: {
 
   let indexCache: ConversationIndex | null = null;
   let indexFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  let indexReadFailed = false;
 
   async function loadIndex(): Promise<ConversationIndex> {
     requireCapability('indexWriter');
@@ -1210,6 +1217,7 @@ export function createConversationWriter(deps: {
         indexCache = JSON.parse(raw) as ConversationIndex;
       } catch {
         indexCache = { version: 1, entries: {} };
+        indexReadFailed = true;
       }
     } else {
       indexCache = { version: 1, entries: {} };
@@ -1232,6 +1240,11 @@ export function createConversationWriter(deps: {
       if (typeof entry !== 'object' || entry === null) continue;
       index.entries[id] = withLastUserMessageAt(withAcceptedPermissionMode(entry as ConversationMeta));
     }
+  }
+
+  function indexUnreadable(): boolean {
+    requireCapability('indexWriter');
+    return indexReadFailed;
   }
 
   function getIndexEntries(): Record<string, ConversationMeta> {
@@ -1945,9 +1958,10 @@ export function createConversationWriter(deps: {
    * a directory that has become a link since this process last looked at it
    * would otherwise carry the remove out of the root. A refusal is thrown, not
    * swallowed by the "non-critical" catches below, which cover a directory that
-   * is merely gone or busy.
+   * is merely gone or busy. Under `strict` a busy directory rejects the call
+   * too: the caller keeps what it would delete with the files.
    */
-  async function deleteConversationFiles(convId: string): Promise<void> {
+  async function deleteConversationFiles(convId: string, options: { strict?: boolean } = {}): Promise<void> {
     const p = await ensureConversation(convId);
     try {
       await assertConversationContained(convId);
@@ -1967,6 +1981,12 @@ export function createConversationWriter(deps: {
     // absent conversation is what the next read would find.
     releaseConversationState(convId);
     forgotten.delete(convId);
+    if (options.strict) {
+      for (const dir of [paths!.conversationDir(convId), paths!.legacySessionDir(convId)]) {
+        if (await fs.exists(dir)) await fs.remove(dir, { recursive: true });
+      }
+      return;
+    }
     // Remove new path
     const dir = paths!.conversationDir(convId);
     try {
@@ -2083,6 +2103,7 @@ export function createConversationWriter(deps: {
     flushStreamSnapshots,
     isMessageWrittenToDisk,
     loadIndex,
+    indexUnreadable,
     getIndexEntries,
     updateIndexEntry,
     removeIndexEntry,

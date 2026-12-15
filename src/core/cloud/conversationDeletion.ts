@@ -1,7 +1,9 @@
 import { RpcErrorCode } from '@abu/protocol';
 import { invoke } from '@tauri-apps/api/core';
 import { redactFailureText } from '@/core/diagnostic/scrub';
-import type { ConversationMeta } from '@/core/session/conversationStorage';
+import {
+  deleteConversationFiles, flushIndex, indexUnreadable, loadIndex, removeIndexEntry, type ConversationMeta,
+} from '@/core/session/conversationStorage';
 import { getI18n } from '@/i18n';
 import { useChatStore } from '@/stores/chatStore';
 import { localIdForCloud, useCloudTaskStore } from '@/stores/cloudTaskStore';
@@ -11,6 +13,7 @@ import { CloudRequestWithdrawnError, CloudRpcError } from './client';
 import { cloudConnection, type CloudConnection } from './connection';
 import { cloudConversationOf, conversationPlace, type ConversationPlaceInput } from './conversationPlace';
 import { localConversationId, serverConversationId, useHandoffStore } from './handoffStore';
+import { leaveCloud } from './serverStartedRecord';
 
 /**
  * What became of the request to delete a conversation on the server. `deleted`: the server holds
@@ -151,22 +154,131 @@ export function confirmDeletionUnderWay(cloudId: string, serverId: string): bool
 }
 
 /**
- * Deletes the read-only copy `localId` of a conversation the server lists as deleted, by the rule
- * of every delete here: the background commands of the conversation are stopped first, and the
- * stop awaited. When they cannot be stopped the copy stays and a notice asks to try again
- * (`t.sidebar.deleteConversationFailed`); the caller keeps what makes the next list try again.
- * Resolves whether the copy is gone.
+ * A read-only copy here of the conversation `cloudId` of the server `serverId`, as this computer
+ * (`deviceId`) learnt it is gone: from a list read, or a read of the copy, under the server's
+ * `dataEpoch` (undefined when no connection gave one).
  */
-export async function deleteCopyOfDeleted(localId: string): Promise<boolean> {
+export interface CopyOfServerConversation {
+  localId: string;
+  cloudId: string;
+  serverId: string;
+  deviceId: string;
+  dataEpoch: string | undefined;
+}
+
+type CopyConnection = Pick<CloudConnection, 'getSnapshot' | 'connectionClock'>;
+
+/** Copy id → its delete under way. One delete per copy at a time. */
+const copiesUnderWay = new Map<string, Promise<boolean>>();
+/** Copy id → the pairing under which the notice that its delete failed was shown. */
+const failureShown = new Map<string, string>();
+
+/** A delete of this computer for the server's conversation `cloudId` is under way, and takes its copy here. */
+function takenByDeletion(cloudId: string, serverId: string): boolean {
+  return underWay.get(cloudId)?.serverId === serverId;
+}
+
+/**
+ * Deletes the read-only copy of a conversation the server deleted or no longer gives, by the rule
+ * of every delete here: the background commands of the conversation are stopped first, and the
+ * stop awaited. It is the one delete of such a copy, whichever place learnt that the server's
+ * conversation is gone (a list that names it deleted, a copy the server no longer gives).
+ *
+ * - The entry of the copy is the sidebar's, else the one in the index on disk. A conversation this
+ *   computer writes (`readOnly` false, or `importedFrom`) stays as it is, with its commands
+ *   running; the entry is read again once the commands have stopped.
+ * - When the commands cannot be stopped, or the files of the copy cannot be deleted, the copy
+ *   stays and a notice asks to try again (`t.sidebar.deleteConversationFailed`), once per copy
+ *   until it is deleted or this computer is paired anew.
+ * - A delete of this computer under way for the server's conversation (`deletionUnderWay`) does
+ *   what is left here itself, so the copy is left to it.
+ * - A copy learnt of under another pairing (server, device) or another `dataEpoch` than the
+ *   current ones stays: checked before the stop and again after it.
+ * - A copy that is no longer here (in the sidebar's index nor in the index on disk) was deleted
+ *   here already: it only leaves the cloud, with no stop and no notice. An index on disk that
+ *   cannot be read tells nothing of that, so the copy is stopped and deleted as one that is here.
+ *
+ * A deleted copy is taken out of the cloud (`leaveCloud`) only once its files are deleted and the
+ * index without it is on disk. A second call for the same copy while one is under way gets the
+ * outcome of the first and stops nothing itself. Resolves whether nothing of the copy is left to
+ * delete; on false the caller keeps what makes the next list try again.
+ */
+export function deleteCopyOfDeleted(copy: CopyOfServerConversation, connection: CopyConnection = cloudConnection): Promise<boolean> {
+  const first = copiesUnderWay.get(copy.localId);
+  if (first) return first;
+  const deletion = deleteCopy(copy, connection).finally(() => copiesUnderWay.delete(copy.localId));
+  copiesUnderWay.set(copy.localId, deletion);
+  return deletion;
+}
+
+async function deleteCopy(copy: CopyOfServerConversation, connection: CopyConnection): Promise<boolean> {
+  const { localId, cloudId, serverId, deviceId, dataEpoch } = copy;
+  const pairing = JSON.stringify([serverId, deviceId]);
+  const staysHere = () => {
+    const { server } = connection.getSnapshot();
+    return server?.serverId !== serverId || server.deviceId !== deviceId || dataEpoch === undefined
+      || connection.connectionClock()?.hello.dataEpoch !== dataEpoch || takenByDeletion(cloudId, serverId);
+  };
+  const failed = (message: string, error: unknown) => {
+    logFailure(message, error);
+    if (failureShown.get(localId) === pairing) return false;
+    failureShown.set(localId, pairing);
+    useToastStore.getState().addToast({ type: 'error', title: getI18n().sidebar.deleteConversationFailed });
+    return false;
+  };
+  if (staysHere()) return false;
+  const before = await entryHere(localId);
+  if (staysHere()) return false;
+  if (before === undefined) {
+    // Every delete here stops the background commands before the index entry goes, so a copy
+    // with no entry has none left to stop.
+    leaveCloud(localId, serverId);
+    failureShown.delete(localId);
+    return true;
+  }
+  if (writtenHere(before)) return true;
   try {
     await invoke('background_command_stop_conversation', { conversationId: localId });
   } catch (error) {
-    logFailure('The background commands of a conversation deleted in the cloud could not be stopped:', error);
-    useToastStore.getState().addToast({ type: 'error', title: getI18n().sidebar.deleteConversationFailed });
-    return false;
+    return failed('The background commands of a conversation deleted in the cloud could not be stopped:', error);
   }
-  if (useChatStore.getState().conversationIndex[localId] !== undefined) useChatStore.getState().deleteConversation(localId);
+  // The pairing and the conversation may have changed while the commands were stopped.
+  if (staysHere()) return false;
+  const after = await entryHere(localId);
+  if (staysHere()) return false;
+  if (writtenHere(after)) return true;
+  try {
+    await deleteConversationFiles(localId, { strict: true });
+  } catch (error) {
+    return failed('The files of a conversation deleted in the cloud could not be deleted:', error);
+  }
+  useChatStore.getState().deleteConversation(localId);
+  // The copy leaves the cloud once the index on disk no longer lists it: a copy whose files are
+  // gone and whose entry is still on disk would show again after a restart, with nothing to retry.
+  await removeIndexEntry(localId);
+  await flushIndex();
+  leaveCloud(localId, serverId);
+  failureShown.delete(localId);
   return true;
+}
+
+/** A conversation this computer writes: one it took back, or one it imported. */
+function writtenHere(entry: Pick<ConversationMeta, 'readOnly' | 'importedFrom'> | null | undefined): boolean {
+  return entry !== null && entry !== undefined && (!entry.readOnly || Boolean(entry.importedFrom));
+}
+
+/**
+ * The entry of the conversation `id` here: the sidebar's, else the one in the index on disk.
+ * Undefined when it is in neither; null when the sidebar lists none and the index on disk cannot
+ * be read, so the conversation may be on disk.
+ */
+async function entryHere(id: string): Promise<Pick<ConversationMeta, 'readOnly' | 'importedFrom'> | null | undefined> {
+  const shown = useChatStore.getState().conversationIndex[id];
+  if (shown !== undefined) return shown;
+  const { entries } = await loadIndex();
+  const entry = useChatStore.getState().conversationIndex[id] ?? entries[id];
+  if (entry !== undefined) return entry;
+  return indexUnreadable() ? null : undefined;
 }
 
 const NO_ANSWER = Symbol('no answer');

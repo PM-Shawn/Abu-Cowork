@@ -1,10 +1,10 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { RpcErrorCode } from '@abu/protocol';
+import { events, methods, RpcErrorCode } from '@abu/protocol';
 import { openStore, type Store } from '../store/store';
 import {
-  answerQuestion, beginOperation, completeOperation, decideApproval, enterWait, lookupAnswers, lookupApproval, markUncertain,
+  answerQuestion, beginOperation, completeOperation, currentWait, decideApproval, enterWait, lookupAnswers, lookupApproval, markUncertain,
   OP_UNDECIDED, pendingItems, resolveOutcome,
 } from './waits';
 
@@ -40,6 +40,22 @@ function execute(db: Store): string {
 }
 
 describe('waits', () => {
+  it('keeps the local step reason in both run.state and conversations.list', () => {
+    const db = setup();
+    const reason = 'Read the report outside the task folder';
+    enterWait(db, { runId: 'r1', conversationId: 'c1', kind: 'localStep', toolUseId: 'read',
+      detail: { deviceId: 'd1', tool: 'read_device_file', reason } });
+    const wait = currentWait(db, 'r1');
+    const event = events['run.state'].parse({ conversationId: 'c1', state: 'waiting', ...wait });
+    const list = methods['conversations.list'].result.parse({
+      items: [{ id: 'c1', title: 'Report', location: 'cloud', locationCurrent: true, status: 'waiting', updatedAt: 1, ...wait }],
+      deletedIds: [], deletedCursor: 0,
+    });
+    const expected = { waitingFor: 'localStep', pending: { detail: { reason } } };
+    expect(event).toMatchObject(expected);
+    expect(list.items[0]).toMatchObject(expected);
+  });
+
   it.each(['[[],["PDF"]]', '[["  "],["PDF"]]', '  '])('keeps the wait pending for a missing answer in %s', (answer) => {
     const db = setup();
     const questions = answer.trim() ? [{ question: 'Folder?' }, { question: 'Format?' }] : [{ question: 'Folder?' }];

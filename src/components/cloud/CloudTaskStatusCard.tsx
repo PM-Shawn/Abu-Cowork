@@ -66,11 +66,15 @@ function RunState({ conversation, onArrivedWithoutFocus, composerAnswerRef }: {
         />
       );
     }
-    const label = cloudRunStatusLabel(t.cloud, conversation.status, conversation.waitingFor, conversation.pendingDetail);
+    const label = cloudRunStatusLabel(t.cloud, conversation.status, waitingFor, pendingDetail);
+    const reason = waitingFor === 'localStep' && typeof pendingDetail?.reason === 'string'
+      ? pendingDetail.reason.trim()
+      : null;
     return label ? (
       <InlineMessage tone="warning"
         action={isTakeoverWaitingFor(waitingFor) ? <TakeoverButton conversationId={conversation.id} waitingFor={waitingFor} /> : undefined}>
         {label}
+        {reason && <p className="max-h-40 overflow-auto text-ui-sm whitespace-pre-wrap wrap-anywhere text-label">{reason}</p>}
       </InlineMessage>
     ) : null;
   }

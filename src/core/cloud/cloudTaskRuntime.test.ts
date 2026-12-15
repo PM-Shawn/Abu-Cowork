@@ -1042,13 +1042,15 @@ describe('cloud task runtime', () => {
 
     it('takes the queue place and the waiting reason from the list, for a computer that missed run.state', async () => {
       installHost({ 'upload.list': () => [], 'writeBack.list': () => [] });
-      const { connection } = fakeConnection(async (method) => {
+      const { connection, emit } = fakeConnection(async (method) => {
         if (method === 'conversations.list') {
           return {
             items: [
               { id: 'cloud-1', title: '周报', location: 'cloud', status: 'queued', queuePosition: 2, updatedAt: 1, workspaceKind: 'empty', origin: { deviceId: 'd1' } },
               { id: 'cloud-2', title: '订机票', location: 'cloud', status: 'waiting', waitingFor: 'login', updatedAt: 2, workspaceKind: 'empty',
                 origin: { deviceId: 'd1' }, pending: { id: 'login-1', revision: 0, detail: { site: 'example.org' } } },
+              { id: 'cloud-3', title: '资料', location: 'cloud', status: 'waiting', waitingFor: 'localStep', updatedAt: 3, workspaceKind: 'empty',
+                origin: { deviceId: 'd1' }, pending: { id: 'step-1', revision: 0, detail: { reason: 'Read the report' } } },
             ],
           };
         }
@@ -1062,6 +1064,14 @@ describe('cloud task runtime', () => {
         pendingId: 'login-1', pendingRevision: 0, pendingDetail: { site: 'example.org' },
       });
       expect(useCloudTaskStore.getState().conversations['cloud-1']).toMatchObject({ status: 'queued', queuePosition: 2 });
+      const localStep = () => useCloudTaskStore.getState().conversations['cloud-3'];
+      expect(localStep()).toMatchObject({ waitingFor: 'localStep', pendingDetail: { reason: 'Read the report' } });
+      emit({
+        seq: 1, type: 'run.state', conversationId: 'cloud-3',
+        payload: { conversationId: 'cloud-3', state: 'waiting', waitingFor: 'localStep',
+          pending: { id: 'step-2', revision: 0, detail: { reason: 'Open the spreadsheet' } } },
+      });
+      expect(localStep()).toMatchObject({ pendingId: 'step-2', pendingDetail: { reason: 'Open the spreadsheet' } });
       stop();
     });
 

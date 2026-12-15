@@ -108,6 +108,28 @@ describe('CloudTaskStatus', () => {
     expect(screen.getByTestId('cloud-task-status')).toHaveTextContent('出错了');
   });
 
+  it.each([
+    ['zh-CN', '下一步需要这台电脑', '需要读取任务文件夹以外的周报文件'],
+    ['en-US', 'Next step needs this computer', 'Read the report outside the task folder'],
+  ] as const)('shows the reason only while waiting for a local step in %s', (locale, label, reason) => {
+    setLanguage(locale);
+    const store = useCloudTaskStore.getState();
+    store.link(LOCAL_ID, 'cloud-1');
+    const wait = { conversationId: 'cloud-1', state: 'waiting', waitingFor: 'localStep' } as const;
+    store.applyRunState({ ...wait, pendingDetail: { reason: `  ${reason}  ` } });
+    renderStatus();
+    expect(screen.getByRole('status')).toContainElement(screen.getByText(label));
+    expect(screen.getByRole('status')).toContainElement(screen.getByText(reason));
+
+    for (const value of [undefined, '   ', 42]) {
+      act(() => store.applyRunState({ ...wait, pendingDetail: { reason: value, summary: 'read_device_file' } }));
+      expect(screen.getByRole('status').textContent).toBe(label);
+    }
+    act(() => store.applyRunState({ ...wait, waitingFor: 'login', pendingDetail: { site: 'example.org', reason } }));
+    expect(screen.getByRole('status')).toHaveTextContent('example.org');
+    expect(screen.queryByText(reason)).toBeNull();
+  });
+
   it('offers 在云端浏览器里接管 beside a wait for a sign-in, a verification or a payment, and opens it for the cloud conversation', () => {
     useCloudTaskStore.getState().link(LOCAL_ID, 'cloud-1');
     useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', state: 'waiting', waitingFor: 'approval' });

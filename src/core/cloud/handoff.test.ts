@@ -546,12 +546,16 @@ describe('a conversation the server started', () => {
     expect(useCloudTaskStore.getState().links).toEqual({});
   });
 
-  it('lists nowhere the conversation of a trigger\'s run, as this computer does with its own', async () => {
+  it('shows the conversation of a cloud listener\'s run in the sidebar, as one of a cloud scheduled task', async () => {
     answerCopy(() => copyOf({ triggerId: 'webhook' }));
-    expect(await showServerConversation(weekly, () => {})).toBe('hidden');
-    expect(env.updateIndexEntry).not.toHaveBeenCalled();
-    expect(env.installedFiles.size).toBe(0);
-    expect(useChatStore.getState().conversationIndex.weekly).toBeUndefined();
+    expect(await showServerConversation(weekly, () => {})).toBe('shown');
+    expect(env.updateIndexEntry).toHaveBeenCalledTimes(1);
+    expect([...env.installedFiles.values()]).toContain(reply);
+    // The listener's own mark stays out: the sidebar lists the conversation as a cloud task.
+    expect(useChatStore.getState().conversationIndex.weekly).toEqual({
+      id: 'weekly', title: 'Weekly report', createdAt: 5, updatedAt: 6, lastUserMessageAt: 5, messageCount: 1, readOnly: true,
+    });
+    expect(useCloudTaskStore.getState().links).toEqual({ weekly: { cloudId: 'weekly', serverId: 'server' } });
   });
 
   it('leaves a conversation of this computer under the same id alone', async () => {

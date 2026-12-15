@@ -30,6 +30,7 @@ const TASK = { message: '整理周报', permissionMode: 'smart' as const, model:
 function emptyStore() {
   useCloudTaskStore.setState({
     links: {}, writeBackTurns: {}, uploadRequests: {}, conversations: {}, goals: {}, sends: {}, needsFolder: {}, resultFiles: {}, cloudFolders: [],
+    listedUnder: undefined,
   });
 }
 
@@ -62,7 +63,7 @@ function installHost(answers: Record<string, (request: Record<string, unknown>) 
   const host = vi.fn(async (action: string, request: Record<string, unknown> = {}) => {
     const answer = answers[action];
     if (!answer) throw new Error(`unexpected host action ${action}`);
-    return { ok: true, value: answer(request) };
+    return { ok: true, value: await answer(request) };
   });
   (globalThis as { __ABU_SHELL__?: unknown }).__ABU_SHELL__ = { cloud: host };
   return host;
@@ -78,6 +79,7 @@ function fakeConnection(call: (method: string, params: Record<string, unknown>) 
       return () => eventListeners.delete(listener);
     },
     getSnapshot: () => snapshot,
+    connectionClock: () => ({ hello: { dataEpoch: 'epoch-1' }, correction: 0 }),
     start: vi.fn(async () => {}),
     connect: vi.fn(async () => {}),
     call: vi.fn(call),
@@ -876,6 +878,109 @@ describe('cloud task runtime', () => {
         emit({ type: 'run.state', seq: 1, conversationId: 'c', payload: { conversationId: 'c', state: 'stopped' } });
         await vi.advanceTimersByTimeAsync(0);
         expect(useCloudTaskStore.getState().conversations.c).toMatchObject(owner);
+      } finally {
+        stop();
+        vi.useRealTimers();
+      }
+    });
+
+    it('reads the list once at a time for the conversations other computers sync, and follows the title, last change and place of each', async () => {
+      vi.useFakeTimers({ now: 1000 });
+      let listsInFlight = 0;
+      let mostLists = 0;
+      let writeBacksInFlight = 0;
+      let mostWriteBacks = 0;
+      let writeGate: Promise<void> = Promise.resolve();
+      installHost({ 'upload.list': () => [], 'writeBack.list': async () => {
+        writeBacksInFlight += 1;
+        mostWriteBacks = Math.max(mostWriteBacks, writeBacksInFlight);
+        await writeGate;
+        writeBacksInFlight -= 1;
+        return [];
+      } });
+      const report = { id: 'r', title: 'Report', location: 'cloud', locationCurrent: true, status: 'finished', updatedAt: 1 };
+      const clients = { id: 'n', title: 'Clients', location: 'device', locationCurrent: true, status: 'stopped', updatedAt: 2, deviceId: 'd2', deviceName: 'Office', remoteControl: 'disabled' };
+      let items: unknown[] = [report];
+      const { connection, emit } = fakeConnection(async (method) => {
+        if (method === 'cloudFolders.list') return { items: [] };
+        if (method !== 'conversations.list') throw new Error(method);
+        listsInFlight += 1;
+        mostLists = Math.max(mostLists, listsInFlight);
+        await Promise.resolve();
+        listsInFlight -= 1;
+        return { items, deletedIds: [], deletedCursor: 0 };
+      });
+      // Each read of the lists reads the cloud folders once.
+      const reads = () => vi.mocked(connection.call).mock.calls.filter(([method]) => method === 'cloudFolders.list').length;
+      const synced = (conversationId: string, receivedLines: number) =>
+        emit({ type: 'conversation.mirrorChanged', seq: receivedLines, conversationId, payload: { conversationId, receivedLines } });
+      const stop = startCloudTaskWatch(connection);
+      try {
+        await vi.advanceTimersByTimeAsync(0);
+        const before = reads();
+        const held = Promise.withResolvers<void>();
+        writeGate = held.promise;
+        items = [report, clients];
+        synced('n', 1);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(reads()).toBe(before + 1);
+        expect(writeBacksInFlight).toBe(1);
+        // A conversation the server does not list yet (its first lines are on their way).
+        for (let line = 1; line <= 10; line += 1) synced('p', line);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(reads()).toBe(before + 1);
+        writeGate = Promise.resolve();
+        held.resolve();
+        await vi.advanceTimersByTimeAsync(0);
+        // The events that came meanwhile take one more read together.
+        expect(reads()).toBe(before + 2);
+        expect([mostLists, mostWriteBacks]).toEqual([1, 1]);
+        expect(useCloudTaskStore.getState().conversations.n).toMatchObject({ title: 'Clients', location: 'device', deviceId: 'd2', deviceName: 'Office' });
+        expect(useCloudTaskStore.getState().listedUnder).toEqual({ serverId: 's1', deviceId: 'd1', dataEpoch: 'epoch-1' });
+        // The cloud task moved back to the computer it came from, which syncs it under its new title.
+        items = [{ ...report, title: 'Report, final', location: 'device', updatedAt: 9, deviceId: 'd2', deviceName: 'Office', remoteControl: 'disabled' }, clients];
+        synced('r', 3);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(reads()).toBe(before + 3);
+        expect(useCloudTaskStore.getState().conversations.r).toMatchObject({ title: 'Report, final', location: 'device', updatedAt: 9, deviceId: 'd2' });
+      } finally {
+        stop();
+        vi.useRealTimers();
+      }
+    });
+
+    it('follows another computer starting or stopping remote control, or going offline, in each of its conversations', async () => {
+      vi.useFakeTimers({ now: 1000 });
+      installHost({ 'upload.list': () => [], 'writeBack.list': () => [] });
+      const of = (id: string, deviceId: string, remoteControl = 'disabled') => ({ id, title: id, location: 'device', locationCurrent: true, status: 'stopped', updatedAt: 1, deviceId, deviceName: deviceId, remoteControl });
+      let d3 = 'disabled';
+      let gate: Promise<void> = Promise.resolve();
+      const { connection, emit } = fakeConnection(async (method) => {
+        if (method === 'cloudFolders.list') return { items: [] };
+        if (method !== 'conversations.list') throw new Error(method);
+        const items = [of('a', 'd2'), of('b', 'd2'), of('c', 'd3', d3)];
+        await gate;
+        return { items, deletedIds: [], deletedCursor: 0 };
+      });
+      const stop = startCloudTaskWatch(connection);
+      const states = () => Object.fromEntries(Object.values(useCloudTaskStore.getState().conversations).map((item) => [item.id, item.remoteControl]));
+      try {
+        await vi.advanceTimersByTimeAsync(0);
+        emit({ type: 'device.remoteControlChanged', seq: 1, payload: { deviceId: 'd2', remoteControl: 'allowed' } });
+        expect(states()).toEqual({ a: 'allowed', b: 'allowed', c: 'disabled' });
+        emit({ type: 'device.remoteControlChanged', seq: 2, payload: { deviceId: 'd2', remoteControl: 'offline' } });
+        expect(states()).toEqual({ a: 'offline', b: 'offline', c: 'disabled' });
+        // A list read before a change brings back the earlier state: the lists are read again after it.
+        const held = Promise.withResolvers<void>();
+        gate = held.promise;
+        emit({ type: 'conversation.mirrorChanged', seq: 3, conversationId: 'a', payload: { conversationId: 'a', receivedLines: 1 } });
+        await vi.advanceTimersByTimeAsync(0);
+        d3 = 'allowed';
+        emit({ type: 'device.remoteControlChanged', seq: 4, payload: { deviceId: 'd3', remoteControl: 'allowed' } });
+        gate = Promise.resolve();
+        held.resolve();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(states()).toEqual({ a: 'disabled', b: 'disabled', c: 'allowed' });
       } finally {
         stop();
         vi.useRealTimers();

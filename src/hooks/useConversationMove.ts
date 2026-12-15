@@ -95,6 +95,39 @@ export function useCloudWaitingConversations(): string[] {
   }, [snapshot, links, listed, handoff, index]);
 }
 
+/**
+ * The conversations another computer paired with the same server runs and syncs there (S18), most
+ * recently changed first: each is listed here under the server's id and opened as that computer's
+ * copy. One this computer holds a conversation of its own for (a task it sent, a move it made) is
+ * left out. Only a list read under the current pairing (the server and this computer's device there)
+ * and under the server's current data epoch is shown: after pairing again, or once the server's data
+ * was restored from a backup, none is shown until the list is read again.
+ */
+export function useOtherComputerConversations(): CloudConversationState[] {
+  const snapshot = useSyncExternalStore(cloudConnection.subscribe, cloudConnection.getSnapshot);
+  const links = useCloudTaskStore((s) => s.links);
+  const listed = useCloudTaskStore((s) => s.conversations);
+  const listedUnder = useCloudTaskStore((s) => s.listedUnder);
+  const index = useChatStore((s) => s.conversationIndex);
+  const handoff = useHandoffStore(useShallow((s) => ({ conversations: s.conversations, sent: s.sent, serverConversations: s.serverConversations })));
+  return useMemo(() => {
+    const server = snapshot.server;
+    if (!server || listedUnder?.serverId !== server.serverId || listedUnder.deviceId !== server.deviceId) return [];
+    // Each connection brings a new snapshot; between connections the data epoch last read stands.
+    const dataEpoch = cloudConnection.connectionClock()?.hello.dataEpoch;
+    if (dataEpoch !== undefined && dataEpoch !== listedUnder.dataEpoch) return [];
+    const heldHere = new Set<string>();
+    for (const id of [...Object.keys(links), ...Object.keys(handoff.sent)]) {
+      const cloudId = cloudConversationOf(id, { snapshot, handoff, cloudTasks: { links } });
+      if (cloudId) heldHere.add(cloudId);
+    }
+    return Object.values(listed)
+      .filter((item) => item.location === 'device' && item.serverId === server.serverId
+        && !!item.deviceId && item.deviceId !== server.deviceId && !index[item.id] && !heldHere.has(item.id))
+      .sort((a, b) => b.updatedAt - a.updatedAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  }, [snapshot, links, listed, listedUnder, handoff, index]);
+}
+
 /** The server's state of the conversation `id` while it is in the cloud: its run, queue place and wait. */
 export function useCloudConversationState(id: string | null | undefined): CloudConversationState | undefined {
   const cloudId = useCloudConversationId(id);

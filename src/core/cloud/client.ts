@@ -398,7 +398,8 @@ export class CloudClient {
       }
       if (message.method !== 'event') return;
       const event = message.params as CloudEvent;
-      if (event.type === 'library.changed' || event.type === 'settings.changed') {
+      // Events the server does not keep carry the position of the last kept one.
+      if (event.type === 'library.changed' || event.type === 'settings.changed' || event.type === 'device.remoteControlChanged') {
         this.eventListener?.(event);
         return;
       }

@@ -311,14 +311,12 @@ export async function keepCloudTaskConversation(localId: string, cloudId: string
 }
 
 /**
- * What became of a conversation the server started: `shown` as a copy here, `hidden` because this
- * computer lists such a conversation nowhere (a trigger's run), `kept` because a conversation of
- * this computer has its id, `gone` because the server no longer gives its copy, `moving` because
- * a move of it to this computer is under way and its copy is not read meanwhile.
+ * What became of a conversation the server started: `shown` as a copy here, `kept` because a
+ * conversation of this computer has its id, `gone` because the server no longer gives its copy,
+ * `moving` because a move of it to this computer is under way and its copy is not read meanwhile.
  */
-export type ServerConversationShown = 'shown' | 'hidden' | 'kept' | 'gone' | 'moving';
+export type ServerConversationShown = 'shown' | 'kept' | 'gone' | 'moving';
 
-const triggerRun = z.object({ entries: z.record(z.string(), z.object({ triggerId: z.string().optional() })) });
 const SERVER_COPY_ATTEMPTS = 3;
 
 /** A move of the conversation `id` between this computer and the cloud is under way. */
@@ -357,12 +355,12 @@ function requireConnected(host: CloudTaskDeps): void {
 }
 
 /**
- * Shows a conversation the server started by itself (the run of a cloud scheduled task) on this
- * computer under the server's id, as a read-only copy of the server's joined to its cloud task,
- * as one sent from here is. A copy in the sidebar is read again, and removed when the server no
- * longer gives it. Any other is entered once its copy is read, an index entry that never reached
- * the sidebar included; a trigger's run is not entered, as this computer lists its own nowhere
- * either. `joining` is called before the copy is joined to the server's cloud task, so the joining
+ * Shows a conversation the server started by itself (the run of a cloud scheduled task or of a
+ * cloud listener) on this computer under the server's id, as a read-only copy of the server's
+ * joined to its cloud task, as one sent from here is: the results of what runs in the cloud are
+ * read in the sidebar. A copy in the sidebar is read again, and removed when the server no longer
+ * gives it. Any other is entered once its copy is read, an index entry that never reached the
+ * sidebar included. `joining` is called before the copy is joined to the server's cloud task, so the joining
  * is recorded before it happens. A copy counts as shown once its index entry is on disk, and is
  * joined only while this computer is still paired with the same server as the same device.
  * Callers run one at a time (`showServerConversations`).
@@ -400,7 +398,6 @@ export async function showServerConversation(item: Pick<ListedConversation, 'id'
     if (stored) await removeServerCopy(id, host.serverId);
     return 'gone';
   }
-  if (triggerRun.parse(files['index.json']).entries[id]?.triggerId) return 'hidden';
   requirePair(host.serverId, host.deviceId);
   joining();
   await installFiles(id, files);

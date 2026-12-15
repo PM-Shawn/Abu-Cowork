@@ -77,4 +77,8 @@ export const futurePairMethods = {
 
 export const sessionEvents = {
   'pair.mobileRegistered': z.strictObject({ deviceId: id, name, model: name }),
+  // A computer started or stopped accepting remote control (「允许远程控制这台电脑」), or went
+  // offline: the `remoteControl` that `conversations.list` gives its conversations from now on. Sent
+  // to the devices connected at that moment and not kept; its `seq` is that of the last kept event.
+  'device.remoteControlChanged': z.strictObject({ deviceId: id, remoteControl: z.enum(['allowed', 'disabled', 'offline']) }),
 };

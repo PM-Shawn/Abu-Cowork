@@ -171,6 +171,14 @@ interface CloudTaskState {
   /** Server conversation ids this computer had the server delete, until the next list is read. */
   deletedHere: Record<string, true>;
   cloudFolders: CloudFolderSummary[];
+  /** Whose list `conversations` was read as: the server, this computer's device there, and the server's data epoch. */
+  listedUnder?: CloudListOrigin;
+}
+
+export interface CloudListOrigin {
+  serverId: string;
+  deviceId: string;
+  dataEpoch: string;
 }
 
 export interface CloudRunEvent {
@@ -214,7 +222,8 @@ interface CloudTaskActions {
   /** The conversation no longer shows a cloud task: it moved back to this computer. */
   unlink: (localId: string) => void;
   setUploadRequest: (localId: string, request: CloudUploadRequest | null) => void;
-  setConversations: (items: ListedConversations, snapshot?: CloudSnapshot, events?: CloudListEvent[]) => void;
+  /** The server's list, read on the connection of `snapshot` under the server's `dataEpoch`. */
+  setConversations: (items: ListedConversations, snapshot?: CloudSnapshot, events?: CloudListEvent[], dataEpoch?: string) => void;
   /**
    * The server deleted its conversation `cloudId`: its state and its goal go. `deletedHere` says
    * this computer asked for the delete.
@@ -225,6 +234,8 @@ interface CloudTaskActions {
   applyRunState: (event: CloudRunEvent, serverId?: string) => void;
   setPendingResponse: (item: CloudConversationState, response: CloudConversationState['pendingResponse']) => boolean;
   applyGoal: (conversationId: string, goal: CloudGoal | null) => void;
+  /** The computer `deviceId` of the server `serverId` takes remote control now as `remoteControl` says, for each of its conversations. */
+  applyRemoteControl: (deviceId: string, remoteControl: NonNullable<CloudConversationState['remoteControl']>, serverId: string | undefined) => void;
   setSend: (localId: string, send: CloudSendState | null) => void;
   addWriteBackTurn: (localId: string, turn: CloudWriteBackTurn) => void;
   /** The conversation `localId` shows these write-backs: those of the deleted conversation an undo brought back as it. */
@@ -280,7 +291,7 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
         return { uploadRequests: next };
       }),
 
-      setConversations: (items, snapshot, events = []) => set((state) => {
+      setConversations: (items, snapshot, events = [], dataEpoch) => set((state) => {
         const next: Record<string, CloudConversationState> = {};
         const serverId = snapshot?.server?.serverId;
         const goals: Record<string, CloudGoal> = {};
@@ -309,7 +320,9 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
             item.pendingResponse = previous.pendingResponse;
           }
         }
-        return { conversations: next, goals, deletedHere: {} };
+        const server = snapshot?.server;
+        const listedUnder = server && dataEpoch !== undefined ? { serverId: server.serverId, deviceId: server.deviceId, dataEpoch } : undefined;
+        return { conversations: next, goals, deletedHere: {}, listedUnder };
       }),
 
       forgetConversation: (cloudId, options) => set((state) => {
@@ -338,6 +351,13 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
         if (goal) goals[conversationId] = goal;
         else delete goals[conversationId];
         return { goals };
+      }),
+
+      applyRemoteControl: (deviceId, remoteControl, serverId) => set(({ conversations }) => {
+        const changed = Object.values(conversations)
+          .filter((item) => item.deviceId === deviceId && item.serverId === serverId && item.remoteControl !== remoteControl);
+        if (!changed.length) return {};
+        return { conversations: { ...conversations, ...Object.fromEntries(changed.map((item) => [item.id, { ...item, remoteControl }])) } };
       }),
 
       applyRunState: (event, serverId) => set(({ conversations }) => ({

@@ -16,7 +16,7 @@ let queue: Promise<unknown> = Promise.resolve();
 /**
  * Shows on this computer every conversation the server started by itself and still keeps in the
  * cloud, the ones that ran while this computer was closed included: the runs of cloud scheduled
- * tasks, whether the task still exists or not. One showing runs at a time; a later request waits
+ * tasks and cloud listeners, whether the task or the listener still exists or not. One showing runs at a time; a later request waits
  * for the one under way. A conversation is read again once the server's `contentRevision` of it
  * differs from the one this computer read, or once the server's `dataEpoch` changed (a restored
  * backup); the new lines of a conversation that changes while this computer is connected arrive

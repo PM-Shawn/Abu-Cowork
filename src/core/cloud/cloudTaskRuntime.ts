@@ -527,7 +527,8 @@ export function startCloudTaskWatch(
     if (!current(snapshot)) return;
     if (result) {
       const deleted = new Set(result.deletedIds);
-      useCloudTaskStore.getState().setConversations(result.items, snapshot, changes.filter((event) => !deleted.has(event.conversationId)));
+      useCloudTaskStore.getState().setConversations(result.items, snapshot, changes.filter((event) => !deleted.has(event.conversationId)),
+        connection.connectionClock()?.hello.dataEpoch);
       // A cloud task the server deleted (in a session of this computer that ended before the
       // answer came, or from another device) takes the read-only copy that shows it with it. A
       // conversation this computer writes stays and shows no cloud task any more.
@@ -564,6 +565,26 @@ export function startCloudTaskWatch(
     // the main process's records, each in its conversation.
     await resumeUploads(deps);
     for (const result of await writeBackPending(writeDeps)) showWriteBackResult(result, deps.serverId);
+  };
+
+  // One read of the lists at a time, so no two write-backs run together: the reasons to read them
+  // that come while one is under way (a new connection, a conversation another computer syncs, a
+  // list that failed) take one more read after it, together.
+  let listsRead: Promise<void> | null = null;
+  let readListsAgain = false;
+  const readLists = (): Promise<void> => {
+    if (listsRead) {
+      readListsAgain = true;
+      return listsRead;
+    }
+    listsRead = refresh().finally(() => {
+      listsRead = null;
+      if (readListsAgain) {
+        readListsAgain = false;
+        void readLists();
+      }
+    });
+    return listsRead;
   };
 
   const resumeUploads = async (deps: CloudTaskDeps) => {
@@ -627,12 +648,26 @@ export function startCloudTaskWatch(
 
   const handleEvent = (event: CloudEvent) => {
     const snapshot = connection.getSnapshot();
-    if (retryList && current(retryList) && !received) void refresh();
+    if (retryList && current(retryList) && !received) void readLists();
     if (event.type === 'goal.changed') {
       const { conversationId, goal } = event.payload as { conversationId: string; goal: CloudGoal | null };
       received?.push({ conversationId, goal });
       goalChanges.add(conversationId);
       useCloudTaskStore.getState().applyGoal(conversationId, goal);
+      return;
+    }
+    if (event.type === 'device.remoteControlChanged') {
+      // Another computer started or stopped taking remote control, or went offline. A list read
+      // before the change would bring back the earlier state, so one under way is read again.
+      const { deviceId, remoteControl } = event.payload as z.output<typeof events['device.remoteControlChanged']>;
+      useCloudTaskStore.getState().applyRemoteControl(deviceId, remoteControl, snapshot.server?.serverId);
+      if (received && current(snapshot)) void readLists();
+      return;
+    }
+    if (event.type === 'conversation.mirrorChanged') {
+      // Another computer synced lines of a conversation: one it started syncing after the list was
+      // read, or one whose title, last change or place moved. The event names neither; the list does.
+      if (current(snapshot)) void readLists();
       return;
     }
     if (event.type !== 'run.state') return;
@@ -673,7 +708,7 @@ export function startCloudTaskWatch(
   };
 
   const stopEvents = connection.onEvent(handleEvent);
-  const stopWatch = watchCloudTasks({ connection, onPowerResume: subscribePowerResume, resume: refresh });
+  const stopWatch = watchCloudTasks({ connection, onPowerResume: subscribePowerResume, resume: readLists });
   void connection.start();
   return () => {
     stopped = true;

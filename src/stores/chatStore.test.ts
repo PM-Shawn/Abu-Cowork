@@ -3243,6 +3243,12 @@ describe('chatStore', () => {
       expect(tc?.noticeCard?.skillProposal?.skillName).toBe('weekly-digest');
     });
 
+    it('records the success a tool stated for a result whose text begins with Error:', () => {
+      const convId = seedToolCall('abu-browser__extract_text');
+      useChatStore.getState().updateToolCall(convId, 'msg-1', 'tc-1', 'Error: invalid field', undefined, false, undefined, { resultIsError: false });
+      expect(getToolCall(convId)).toMatchObject({ result: 'Error: invalid field', isError: false });
+    });
+
     it('lifts a skill-patched notice_card (Task #41 card type)', () => {
       const convId = seedToolCall();
       const result = JSON.stringify({

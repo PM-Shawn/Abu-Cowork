@@ -4,6 +4,11 @@
 // is still pending (including after the transport has stopped waiting).
 const pending = new WeakMap();
 
+/** The answer for a tab that stays open: the close did not complete, and the result says so. */
+function tabRetained(reason) {
+  return { success: false, status: 'requires_user_action', reason, message: `The tab was not closed (requires_user_action). ${reason}` };
+}
+
 function requestBrowserTabClose(contents, onClosed, { onRetained = () => {}, schedule = setTimeout, unschedule = clearTimeout } = {}) {
   if (pending.has(contents)) return pending.get(contents);
   let resolve;
@@ -29,22 +34,26 @@ function requestBrowserTabClose(contents, onClosed, { onRetained = () => {}, sch
     onRetained();
     // Electron's preventDefault here OVERRIDES the page's veto. Never call it.
     cleanup();
-    resolve({ status: 'requires_user_action', reason: 'The page prevented closing. Keep it open for the user.' });
+    resolve(tabRetained('The page prevented closing. Keep it open for the user.'));
   };
   contents.on('destroyed', destroyed);
   contents.on('will-prevent-unload', prevented);
   try {
     contents.close({ waitForBeforeUnload: true });
     if (!terminal) {
-      timer = schedule(() => resolve({ status: 'closing', reason: 'Closing is pending. Do not retry or force-close this page.' }), 5000);
+      // The tab has not closed when the call answers, and the page can still refuse: the close did not complete.
+      timer = schedule(() => resolve({
+        success: false, status: 'closing', reason: 'Closing is pending. Do not retry or force-close this page.',
+        message: 'The tab has not closed yet (closing). Closing is pending. Do not retry or force-close this page.',
+      }), 5000);
       timer?.unref?.();
     }
   } catch {
     onRetained();
     cleanup();
-    resolve({ status: 'requires_user_action', reason: 'The page could not be closed safely. Keep it open for the user.' });
+    resolve(tabRetained('The page could not be closed safely. Keep it open for the user.'));
   }
   return result;
 }
 
-module.exports = { requestBrowserTabClose, isBrowserTabClosing: (contents) => pending.has(contents) };
+module.exports = { requestBrowserTabClose, tabRetained, isBrowserTabClosing: (contents) => pending.has(contents) };

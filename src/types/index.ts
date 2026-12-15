@@ -162,6 +162,8 @@ export interface ToolExecutionMetadata {
   fileReadOutcome?: FileReadOutcome;
   /** http_fetch: the response status and where the page body sits in the result. */
   httpFetchOutcome?: HttpFetchOutcome;
+  /** The tool's own verdict on its result (MCP `isError`): true for a failure, false for a success. */
+  resultIsError?: boolean;
 }
 
 /** The command a background-command tool call acted on, kept for its tool row. */

@@ -297,7 +297,7 @@ describe.runIf(dockerServer && (process.platform === 'linux' || process.platform
     interrupted.release('Done.');
     await expectFinished(b);
     await expectEnd(fixture, a, 'failed');
-    expect(runOf(fixture, a).error).toContain('Environment is missing');
+    expect(runOf(fixture, a)).toMatchObject({ error: 'environmentLost', environment_loss: 'missing' });
     expect(container(a)).toBe('');
     await send(a);
     await expectFinished(a);
@@ -380,7 +380,7 @@ describe.runIf(dockerServer && (process.platform === 'linux' || process.platform
     expect(container(a)).toBe(before);
     expect(status(a)).toBe('exited');
     expect(logged.mock.calls.filter(([, id, error]) => id === a && error?.message === 'Environment ownership changed')).toHaveLength(1);
-    expect(runOf(fixture, a).error).toContain('Environment ownership changed');
+    expect(runOf(fixture, a)).toMatchObject({ error: 'environmentLost', environment_loss: 'foreign' });
     expect(runsOf(fixture.store, a)[0].env_state).toBe('none');
   }, 60_000);
 

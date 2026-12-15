@@ -13,12 +13,14 @@ interface DownloadRecord {
   time: number;
   size: number;
   path?: string;
+  /** Set once the file Chromium wrote could not be removed: it stays in the task environment. */
+  sourceKept?: true;
+  sourceRemoval?: Promise<void>;
   completion: Promise<void>;
   nativeCompleted: boolean;
   nativeFinished: boolean;
   finish(): void;
   cancel(): Promise<unknown>;
-  failure?: RuntimeCapabilityFailure;
 }
 interface Lease {
   invocation: NodeBrowserInvocation;
@@ -76,18 +78,31 @@ export async function createNodeBrowserDownloads(options: {
       options.notifyFailure(failure);
     });
   };
+  /** Writes the file Chromium finished into the task folder; `record.path` names it once it is written. */
   async function save(record: DownloadRecord, signal: AbortSignal): Promise<void> {
     signal.throwIfAborted();
-    const source = path.posix.join(options.directory, record.id);
-    const bytes = await options.env.read(source);
+    const bytes = await options.env.read(sourceOf(record));
     if (bytes.length !== record.size || bytes.length > options.maxBytes) throw new RuntimeCapabilityFailure('Download size changed');
     const directory = path.posix.join(options.workspace, 'downloads');
     await options.env.makeDirectories(directory);
     signal.throwIfAborted();
     const target = path.posix.join(directory, `${record.id}-${record.filename}`);
     await options.env.write(target, bytes);
-    await options.env.remove(source);
     record.path = target;
+  }
+  function sourceOf(record: DownloadRecord): string {
+    return path.posix.join(options.directory, record.id);
+  }
+  /**
+   * Removes the file Chromium wrote for `record`, once, whether or not it reached the task folder. A file that stays
+   * is reported with the download (`sourceKept`); what the download came to stands.
+   */
+  function removeSource(record: DownloadRecord): Promise<void> {
+    record.sourceRemoval ??= options.env.remove(sourceOf(record)).then(undefined, (cause: unknown) => {
+      record.sourceKept = true;
+      console.error('[browser] The browser copy of a download could not be removed', cause instanceof Error ? cause.message : String(cause));
+    });
+    return record.sourceRemoval;
   }
   const began = (event: { guid: string; frameId: string; url: string; suggestedFilename: string }) => {
     // A page the person holds is theirs: no lease of an earlier action of the model claims its downloads.
@@ -125,7 +140,7 @@ export async function createNodeBrowserDownloads(options: {
       record.state = 'cancelled';
       await record.cancel();
       await nativeEnd;
-      if (record.nativeCompleted) await options.env.remove(path.posix.join(options.directory, record.id));
+      if (record.nativeCompleted) await removeSource(record);
     };
     if (!signal) {
       // The person's page began it, and no input of the person claims it.
@@ -141,7 +156,9 @@ export async function createNodeBrowserDownloads(options: {
     const completion = (async () => {
       try {
         const origin = downloadOrigin(record.url);
-        if (!origin || !await verified) {
+        // A check of the document that could not be made leaves the download unsaved: the action gets it as its failure.
+        const owned = origin ? (await Promise.allSettled([verified]))[0] : undefined;
+        if (!owned || (owned.status === 'fulfilled' && !owned.value)) {
           // Another document of the frame or an unparseable address began it: it is no result of the action.
           console.error('[browser] Cancelled a download another document began', origin ?? 'unknown origin');
           return await discard();
@@ -152,17 +169,25 @@ export async function createNodeBrowserDownloads(options: {
           lease.claimed = record;
           lease.arrive(record);
         }
+        if (owned.status === 'rejected') throw owned.reason;
         await nativeEnd;
-        if (record.nativeCompleted) { await save(record, signal); record.state = 'completed'; }
+        if (record.nativeCompleted) {
+          await save(record, signal);
+          record.state = 'completed';
+          await removeSource(record);
+        }
       } catch (cause) {
         await record.cancel();
         await nativeEnd;
         if (signal.aborted && cause === signal.reason) record.state = 'cancelled';
         else {
+          // The file did not reach the task folder. The download ends as interrupted, which the tool that
+          // waits for it reports as its failed result; the browser and the task go on.
           record.state = 'interrupted';
-          record.failure = new RuntimeCapabilityFailure('Browser download could not be saved', { cause });
-          throw record.failure;
+          console.error('[browser] A download could not be saved', cause instanceof Error ? cause.message : String(cause));
         }
+        // What Chromium wrote leaves the task environment with the download.
+        if (record.nativeCompleted) await removeSource(record);
       } finally { signal.removeEventListener('abort', abort); }
     })();
     record.completion = completion;
@@ -202,13 +227,14 @@ export async function createNodeBrowserDownloads(options: {
     try {
       await Promise.race([record.completion, stopped]);
       if (signal.aborted) { await record.completion; signal.throwIfAborted(); }
-      if (record.failure) throw record.failure;
       const complete = record.state === 'completed' && record.path !== undefined;
-      return { started: true, complete, download: publicRecord(record),
-        message: complete ? `Saved to ${record.path}. The file is complete.`
-          : record.state === 'progressing' || record.state === 'completed'
-            ? 'Still downloading. Call download with action "wait" and this downloadId.'
-            : 'The download did not finish. Nothing usable was saved.' };
+      const running = record.state === 'progressing' || record.state === 'completed';
+      // A download that ended without its file is a failed action; one still running is not.
+      const outcome = complete ? `Saved to ${record.path}. The file is complete.`
+        : running ? 'Still downloading. Call download with action "wait" and this downloadId.'
+          : 'The download did not finish. Nothing usable was saved.';
+      return { ...(complete || running ? {} : { success: false }), started: true, complete, download: publicRecord(record),
+        message: record.sourceKept ? `${outcome} The copy the browser downloaded first could not be removed.` : outcome };
     } finally {
       if (timer) clearTimeout(timer);
       signal.removeEventListener('abort', abort);

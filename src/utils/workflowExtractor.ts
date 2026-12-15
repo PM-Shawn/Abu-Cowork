@@ -21,6 +21,8 @@ function isToolCallError(tc: ToolCall): boolean {
   ) {
     return tc.subagentStopReason !== 'completed';
   }
+  // A status the call recorded comes before the form of its result text.
+  if (typeof tc.isError === 'boolean') return tc.isError;
   return tc.result !== undefined && isToolResultError(tc.result);
 }
 
@@ -39,6 +41,8 @@ export interface WorkflowStep {
   toolName?: string;
   toolInput?: Record<string, unknown>;
   toolResult?: string;
+  /** The status is the one the call recorded (`isError`), so the result text is not read for it again. */
+  recordedStatus?: true;
 }
 
 // Tool name to step type mapping
@@ -232,6 +236,7 @@ export function extractWorkflowSteps(
       toolName: tc.name,
       toolInput: tc.input,
       toolResult: tc.result,
+      ...(tc.result !== undefined && typeof tc.isError === 'boolean' ? { recordedStatus: true as const } : {}),
     });
   }
 
@@ -247,7 +252,8 @@ export function generateCompletionMessage(
   result: string,
   locale: string = 'zh',
   _executionTime?: number,
-  outcome?: { exitCode?: number },
+  /** `succeeded`: the step's recorded result is a success, whatever its text begins with. */
+  outcome?: { exitCode?: number; succeeded?: boolean },
 ): string {
   const isZh = locale.startsWith('zh');
   const path = (input.path || input.file_path || input.filePath) as string | undefined;
@@ -260,7 +266,7 @@ export function generateCompletionMessage(
     return lines.length;
   };
 
-  const isSuccess = !isToolResultError(result);
+  const isSuccess = outcome?.succeeded === true || !isToolResultError(result);
 
   switch (toolName) {
     case TOOL_NAMES.LIST_DIRECTORY: {

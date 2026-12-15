@@ -204,7 +204,7 @@ describe('browser actions during a history lookup and dialog shutdown', () => {
           events.emit('Page.frameStartedNavigating', { frameId: frame.id, url: origin + '/pending', navigationType: 'link' });
           page.emit('request', pendingRequest);
         }
-        const authorized = await host.authorize('abu-browser__navigate', input, { toolCallId: 'tool' });
+        const authorized = await host.authorize('abu-browser__navigate', input, { toolCallId: 'tool' }, input);
         if (typeof authorized === 'string') throw new Error(authorized);
         if (mode === 'beforeSend' || mode === 'loadedBeforeSend') replaceDocument();
         approved = true;
@@ -347,7 +347,7 @@ describe('browser actions during a history lookup and dialog shutdown', () => {
         uploadBytes: new Map(), toolUseId: 'init', toolName: 'abu-browser__get_tabs',
       });
       const navInput = { tabId: 1, action: 'back' };
-      const navCall = await f.host.authorize('abu-browser__navigate', navInput, { toolCallId: 'nav-call' });
+      const navCall = await f.host.authorize('abu-browser__navigate', navInput, { toolCallId: 'nav-call' }, navInput);
       if (typeof navCall === 'string') throw new Error(navCall);
       const navOp = createNodeBrowserOperation({ identity: navCall.browserOperation, toolName: 'abu-browser__navigate', reportMetadata: navCall.report });
       const navResult = f.host.backend.send('navigate', { ...navInput, ownerId: 'conversation', runId: 'run' }, undefined, {
@@ -356,7 +356,7 @@ describe('browser actions during a history lookup and dialog shutdown', () => {
       });
       await navOp.waiting;
       const dialogInput = { tabId: 1, action: 'dismiss' };
-      const dialogCall = await f.host.authorize('abu-browser__handle_dialog', dialogInput, { toolCallId: 'dlg-call' });
+      const dialogCall = await f.host.authorize('abu-browser__handle_dialog', dialogInput, { toolCallId: 'dlg-call' }, dialogInput);
       if (typeof dialogCall === 'string') throw new Error(dialogCall);
       const dialogOp = createNodeBrowserOperation({ identity: dialogCall.browserOperation, toolName: 'abu-browser__handle_dialog', reportMetadata: dialogCall.report });
       const dialogResult = await f.host.backend.send('handle_dialog', { ...dialogInput, ownerId: 'conversation', runId: 'run' }, undefined, {
@@ -370,7 +370,7 @@ describe('browser actions during a history lookup and dialog shutdown', () => {
       expect(navSettled).toHaveBeenCalledWith({ success: false, error: 'The navigation was cancelled by the page.' });
       expect(vi.getMockedSystemTime()?.getTime()).toBe(0);
       const reloadInput = { tabId: 1, action: 'reload' };
-      const reloadCall = await f.host.authorize('abu-browser__navigate', reloadInput, { toolCallId: 'reload-call' });
+      const reloadCall = await f.host.authorize('abu-browser__navigate', reloadInput, { toolCallId: 'reload-call' }, reloadInput);
       if (typeof reloadCall === 'string') throw new Error(reloadCall);
       const reloadOp = createNodeBrowserOperation({ identity: reloadCall.browserOperation, toolName: 'abu-browser__navigate', reportMetadata: reloadCall.report });
       await expect(f.host.backend.send('navigate', { ...reloadInput, ownerId: 'conversation', runId: 'run' }, undefined, {

@@ -7,7 +7,7 @@ import { assertPluginMcpEnabled, assertPluginMcpEpoch, isPluginMcpAllowed, plugi
 // Stdio transport uses Tauri Rust backend for child process management.
 // HTTP transports (StreamableHTTP, SSE) use the MCP SDK directly.
 
-import type { ToolDefinition, ToolExecutionContext, ToolResult } from '../../types';
+import type { ToolDefinition, ToolExecutionContext, ToolExecutionMetadata, ToolResult } from '../../types';
 import type { ListToolsResult } from '@modelcontextprotocol/sdk/types.js';
 import { coerceNumericArgs, describeMcpTool, toToolResult } from './toolDefinition';
 import { invoke } from '@tauri-apps/api/core';
@@ -1228,6 +1228,8 @@ export class MCPClientManager {
         ino?: number | string;
         dev?: number | string;
       }>;
+      /** Receives the server's verdict on the result (`resultIsError`), which the text alone does not carry. */
+      reportMetadata?: (metadata: ToolExecutionMetadata) => void;
     }
   ): Promise<ToolResult> {
     assertPluginMcpEnabled(serverName);
@@ -1365,6 +1367,7 @@ export class MCPClientManager {
         stashRawAppResult(serverName, toolName, args, result as RawCallToolResult);
       }
 
+      opts?.reportMetadata?.({ resultIsError: (result as RawCallToolResult).isError === true });
       return toToolResult(result);
     } catch (err) {
       clearTimeout(timerId!);

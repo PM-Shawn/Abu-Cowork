@@ -205,6 +205,7 @@ class SupervisedCloudServer {
   readonly logFile: string;
   readonly currentDir: string;
   readonly supervisorProgram: string;
+  readonly adminGroup = execFileSync('id', ['-gn'], { encoding: 'utf8' }).trim();
   private proc: ChildProcess | undefined;
 
   constructor(
@@ -227,6 +228,9 @@ class SupervisedCloudServer {
       ABU_INSTALL_DIR: this.installDir,
       ABU_DATA_DIR: this.dataDir,
       ABU_ADMIN_SOCKET: this.adminSocket,
+      // The installer's `abu` group does not exist on this computer; the supervisor passes the
+      // daemon this group of the current user instead.
+      ABU_ADMIN_GROUP: this.adminGroup,
       ABU_PORT: String(this.port),
       ABU_ENV_IMAGE_VERSION: ENV_IMAGE_VERSION,
       ABU_TASK_RUNTIME: 'runc',

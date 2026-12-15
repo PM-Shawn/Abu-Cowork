@@ -237,6 +237,11 @@ function browserToolNameOf(namespacedName: string): string | null {
   return BROWSER_SERVER_NAMES.has(parsed.serverName) ? parsed.toolName : null;
 }
 
+/** A tool of the local or the cloud browser server (`abu-browser__*`, `abu-browser-bridge__*`). */
+export function isBrowserToolName(namespacedName: string): boolean {
+  return browserToolNameOf(namespacedName) !== null;
+}
+
 export function isScriptingBrowserTool(namespacedName: string): boolean {
   const toolName = browserToolNameOf(namespacedName);
   if (toolName === null) return false;

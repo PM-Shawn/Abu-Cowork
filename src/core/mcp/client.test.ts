@@ -84,6 +84,15 @@ describe('conversationId threading into MCP _meta', () => {
     });
   });
 
+  it('reports whether the server marked the result as an error', async () => {
+    const reportMetadata = vi.fn();
+    mockCallTool.mockResolvedValueOnce({ content: [{ type: 'text', text: 'Error: nothing was sent' }], isError: true });
+    await expect(manager.callTool('test-server', 'some_tool', {}, { reportMetadata })).resolves.toBe('Error: nothing was sent');
+    mockCallTool.mockResolvedValueOnce({ content: [{ type: 'text', text: 'Error: invalid field' }] });
+    await expect(manager.callTool('test-server', 'some_tool', {}, { reportMetadata })).resolves.toBe('Error: invalid field');
+    expect(reportMetadata.mock.calls).toEqual([[{ resultIsError: true }], [{ resultIsError: false }]]);
+  });
+
   it('omits _meta entirely when callTool() is given no opts', async () => {
     await manager.callTool('test-server', 'some_tool', { a: 1 });
 

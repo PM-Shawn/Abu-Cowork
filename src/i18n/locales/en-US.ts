@@ -3882,6 +3882,7 @@ const enUS: TranslationDict = {
     runFailedWatchLimitReached: 'The server can watch no more folders, so watching stopped. Watch fewer folders, then pause and resume the trigger.',
     runFailedWatchTooLarge: 'The watched folder holds too many files and folders, so watching stopped. Watch a smaller folder inside it.',
     runStoppedRestoredElsewhere: 'The server restored an earlier backup. This conversation continued on your computer, so the cloud run stopped.',
+    runFailedEnvironmentLost: 'The cloud could not pick this task up where it stopped. Send another message to continue; the task folder and the conversation are still there.',
     management: {
       storage: 'Storage usage',
       folders: 'Cloud folders',

@@ -213,8 +213,16 @@ export type AgentEvent =
   | { type: 'thinking-end'; loopId: string; duration: number }
   | { type: 'step-start'; loopId: string; step: StepStartPayload }
   | { type: 'step-progress'; loopId: string; stepId: string; progress: number }
-  | { type: 'step-end'; loopId: string; stepId: string; result: string; resultContent?: import('./index').ToolResultContent[] }
-  | { type: 'step-error'; loopId: string; stepId: string; error: string }
+  | {
+    type: 'step-end'; loopId: string; stepId: string; result: string; resultContent?: import('./index').ToolResultContent[];
+    /** The tool stated that its result is a success (`resultIsError: false`); the result text is then never read as an error. */
+    reportedSuccess?: true;
+  }
+  | {
+    type: 'step-error'; loopId: string; stepId: string; error: string;
+    /** The tool stated this failure (`resultIsError: true`) or a browser call broke off: the model reads it as the tool's error. */
+    reportedFailure?: true;
+  }
   | { type: 'text-delta'; loopId: string; content: string }
   | { type: 'usage'; loopId: string; usage: TokenUsage }
   | { type: 'done'; loopId: string; reason: string }
@@ -289,4 +297,6 @@ export interface ToolCallContext {
   name: string;
   input: Record<string, unknown>;
   result: string;
+  /** The step failed: the model reads the result as the tool's error. */
+  isError?: boolean;
 }

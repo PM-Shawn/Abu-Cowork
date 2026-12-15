@@ -20,6 +20,13 @@ it('words every reason the server names in both interface languages', () => {
   expect(automationErrorText('watchPermissionDenied')).toBe(english[runFailureReason.options.indexOf('watchPermissionDenied')]);
 });
 
+it('tells the person a cloud run that could not resume continues with the next message', () => {
+  setLanguage('zh-CN');
+  expect(automationErrorText('environmentLost')).toBe('云端没能从中断的地方接着做这个任务。再发一条消息就会继续，任务文件夹和对话记录都还在。');
+  setLanguage('en-US');
+  expect(runFailureText('environmentLost')).toBe('The cloud could not pick this task up where it stopped. Send another message to continue; the task folder and the conversation are still there.');
+});
+
 it('shows the start of an error the server wrote in its own words', () => {
   expect(automationErrorText('The run could not start: the worker exited with code 1')).toBe('The run could not start: the w');
 });

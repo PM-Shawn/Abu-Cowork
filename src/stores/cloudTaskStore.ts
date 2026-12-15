@@ -14,6 +14,7 @@ import type { WriteBackResult } from '@/core/cloud/writeBack';
 import type { CloudSnapshot } from '@/core/cloud/connection';
 import type { GoalActivation } from '@/core/goal/goalActivation';
 import type { GoalState } from '@/core/goal/goalTypes';
+import type { RunFailureReason } from '@/core/cloud/runFailure';
 
 type WriteBackDone = Extract<WriteBackResult, { status: 'done' }>;
 type ListedConversations = z.output<typeof methods['conversations.list']['result']>['items'];
@@ -58,6 +59,8 @@ export interface CloudConversationState {
   pendingRevision?: number;
   pendingDetail?: Record<string, unknown>;
   pendingResponse?: 'busy' | 'handled' | 'offline';
+  /** Why the last run failed, as the server named it; only on a failed conversation. */
+  reason?: RunFailureReason;
   serverId?: string;
   listRevision?: number;
 }
@@ -167,6 +170,7 @@ export interface CloudRunEvent {
   pendingId?: string;
   pendingRevision?: number;
   pendingDetail?: Record<string, unknown>;
+  reason?: RunFailureReason;
 }
 
 function sameWait(previous: CloudConversationState | undefined, item: CloudConversationState): boolean {
@@ -186,6 +190,7 @@ function applyEvent(previous: CloudConversationState | undefined, event: CloudRu
     pendingId: waiting ? event.pendingId : undefined,
     pendingRevision: waiting ? event.pendingRevision : undefined,
     pendingDetail: waiting ? event.pendingDetail : undefined,
+    reason: event.state === 'failed' ? event.reason : undefined,
   };
   if (!sameWait(previous, item)) item.pendingResponse = undefined;
   return item;

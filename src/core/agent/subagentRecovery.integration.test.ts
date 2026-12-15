@@ -10,7 +10,8 @@
  *   - the output budget escalates on the recovery turn
  */
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import type { StreamEvent } from '../../types';
+import type { Message, StreamEvent } from '../../types';
+import { normalizeMessages } from '../llm/messageNormalizer';
 import type { ProviderInstance } from '../../types/provider';
 import { LLMError } from '../llm/adapter';
 
@@ -105,7 +106,12 @@ vi.mock('../session/outputSnapshots', () => ({
   resolveFileSource: vi.fn(),
 }));
 
-import { runSubagentLoop, SubagentResult } from './subagentLoop';
+import { runSubagentLoop, SubagentResult, type SubagentProgressEvent } from './subagentLoop';
+import { unwrapToolInvokeResult } from '../../../sidecar/src/toolInvokeResult';
+import { createDelegateProgressRecorder } from './delegateProgressRecorder';
+import { createEventRouter } from './eventRouter';
+import { createInProcessExecutionPort } from './ports/executionPort';
+import { useTaskExecutionStore } from '../../stores/taskExecutionStore';
 import { clearLogs, getRecentLogs } from '../logging/logger';
 import { agentRegistry } from './registry';
 import { getI18n } from '@/i18n';
@@ -1422,6 +1428,62 @@ describe('subagent max_tokens recovery (integration)', () => {
     expect(byId.t2.resultContent).toBeUndefined();
   });
 
+  it.each([
+    [true, 'Error: The page changed before the action was sent. Nothing was done.'],
+    [false, 'Error: invalid field'],
+  ])('carries isError=%s from the browser result status to the hook, the step and the model input', async (isError, text) => {
+    mockGetAllTools.mockReturnValue([{
+      name: 'abu-browser__extract_text', description: 'read', inputSchema: { type: 'object', properties: {} }, execute: vi.fn(),
+    }]);
+    mockExecuteAnyTool.mockReset();
+    mockExecuteAnyTool.mockImplementationOnce(async (_name: string, _input: unknown, _confirm: unknown, _permission: unknown,
+      context: { reportMetadata?: (metadata: { resultIsError: boolean }) => void }) => {
+      context.reportMetadata?.({ resultIsError: isError });
+      return text;
+    });
+    mockClaudeChat
+      .mockImplementationOnce(emits([
+        { type: 'tool_use', id: 't1', name: 'abu-browser__extract_text', input: { tabId: 1 } } as StreamEvent,
+        { type: 'done', stopReason: 'tool_use' } as StreamEvent,
+      ]))
+      .mockImplementationOnce(emits([
+        { type: 'text', text: 'done' } as StreamEvent,
+        { type: 'done', stopReason: 'end_turn' } as StreamEvent,
+      ]));
+
+    const events: Array<{ type: string; error?: boolean }> = [];
+    await runSubagentLoop({ agent, task: 'read the page', onProgress: (e) => events.push(e) });
+
+    expect(mockEmitHook).toHaveBeenCalledWith(expect.objectContaining({ type: 'postToolCall', result: text, error: isError }));
+    expect(events.find((e) => e.type === 'tool-end')).toMatchObject({ error: isError });
+    type CtxMessage = { toolCalls?: Array<{ id: string; isError?: boolean }>; toolCallsForContext?: Array<{ id?: string; result: string; isError?: boolean }> };
+    const withCtx = (mockClaudeChat.mock.calls[1][0] as CtxMessage[]).find((m) => m.toolCallsForContext?.length)!;
+    expect(withCtx.toolCallsForContext).toEqual([expect.objectContaining({ id: 't1', result: text, isError })]);
+    expect(withCtx.toolCalls).toEqual([expect.objectContaining({ id: 't1', isError })]);
+  });
+
+  it('keeps a file whose text begins with Error: a successful read for the hook and the model input', async () => {
+    mockExecuteAnyTool.mockReset();
+    mockExecuteAnyTool.mockResolvedValueOnce('Error: invalid field');
+    mockClaudeChat
+      .mockImplementationOnce(emits([
+        { type: 'tool_use', id: 't1', name: 'read_file', input: { path: '/a' } } as StreamEvent,
+        { type: 'done', stopReason: 'tool_use' } as StreamEvent,
+      ]))
+      .mockImplementationOnce(emits([
+        { type: 'text', text: 'done' } as StreamEvent,
+        { type: 'done', stopReason: 'end_turn' } as StreamEvent,
+      ]));
+
+    await runSubagentLoop({ agent, task: 'read the file' });
+
+    expect(mockEmitHook).toHaveBeenCalledWith(expect.objectContaining({ type: 'postToolCall', result: 'Error: invalid field', error: false }));
+    type CtxMessage = { toolCalls?: Array<{ id: string; isError?: boolean }>; toolCallsForContext?: Array<{ id?: string; isError?: boolean }> };
+    const withCtx = (mockClaudeChat.mock.calls[1][0] as CtxMessage[]).find((m) => m.toolCallsForContext?.length)!;
+    expect(withCtx.toolCallsForContext![0].isError).toBeUndefined();
+    expect(withCtx.toolCalls![0].isError).toBeUndefined();
+  });
+
   it('attaches cumulative token usage to a completed tool turn progress event', async () => {
     mockExecuteAnyTool.mockReset();
     mockExecuteAnyTool.mockResolvedValueOnce('ok');
@@ -1947,6 +2009,70 @@ describe('subagent max_tokens recovery (integration)', () => {
       expect(snapshot?.messages.filter(message => message.role === 'user')).toHaveLength(1);
       await expect(runSubagentLoop({ ...options, continuation: storage() })).resolves.toMatchObject({ stopReason: 'completed', turnCount: 2 });
       expect(mockClaudeChat).toHaveBeenCalledTimes(2);
+    });
+
+    it('carries the status of browser calls, read, refused and broken off, through a resumed run into the model input', async () => {
+      const browserTool = (name: string) => ({ name, description: name, inputSchema: { type: 'object' as const, properties: {} }, execute: vi.fn() });
+      mockGetAllTools.mockReturnValue([browserTool('abu-browser__extract_text'), browserTool('abu-browser__click')]);
+      mockClaudeChat.mockImplementationOnce(emits([
+        { type: 'tool_use', id: 'read', name: 'abu-browser__extract_text', input: { tabId: 1 } },
+        { type: 'tool_use', id: 'stray', name: 'abu-browser__navigate', input: { tabId: 1, url: 'https://example.com' } },
+        { type: 'tool_use', id: 'press', name: 'abu-browser__click', input: { tabId: 1, locator: '{"css":"#go"}' } },
+        { type: 'done', stopReason: 'tool_use' },
+      ] as StreamEvent[])).mockImplementationOnce(done());
+      let snapshot: SubagentLoopState | undefined;
+      const readSaved = Promise.withResolvers<void>();
+      const executed: string[] = [];
+      let resumed = false;
+      // The desktop invoker: a broken connection reaches the run as a thrown error.
+      const tools: ToolInvoker = { getAllTools: () => mockGetAllTools(), toolResultToString: value => String(value),
+        executeAnyTool: async (name, _input, _confirm, _permission, context) => {
+          if (name === 'abu-browser__click') {
+            if (resumed) throw new Error('MCP connection closed');
+            await readSaved.promise;
+            throw new RuntimeSuspended('waiting');
+          }
+          executed.push(name);
+          // The shell's answer, with the status the browser server stated, crosses the JSON boundary to the sidecar's parser.
+          const wire = JSON.parse(JSON.stringify({ result: 'Error: invalid field', metadata: { resultIsError: false } }));
+          return unwrapToolInvokeResult(wire, context);
+        } };
+      const storage = (): SubagentLoopContinuation => ({ restored: snapshot && JSON.parse(JSON.stringify(snapshot)), async save(value) {
+        snapshot = structuredClone(value);
+        if (value.turn?.records.read?.result) readSaved.resolve();
+      } });
+      const events: SubagentProgressEvent[] = [];
+      const options = { agent, task: 'task', agentRunId: 'browser-child', signal: new AbortController().signal, toolInvoker: tools,
+        onProgress: (event: SubagentProgressEvent) => { events.push(event); } };
+      await expect(runSubagentLoop({ ...options, continuation: storage() })).rejects.toBeInstanceOf(RuntimeSuspended);
+      resumed = true;
+      await expect(runSubagentLoop({ ...options, continuation: storage() })).resolves.toMatchObject({ stopReason: 'completed' });
+
+      // The page was read once; the resumed run takes its result and status from the saved record.
+      expect(executed).toEqual(['abu-browser__extract_text']);
+      const ended = Object.fromEntries(events.flatMap(event => event.type === 'tool-end' ? [[event.id, event.error]] : []));
+      expect(ended).toEqual({ read: false, stray: true, press: true });
+      // The same events, as the dispatching step shows them: through the progress recorder and the event router into the step store.
+      useTaskExecutionStore.setState({ loopIdIndex: { 'loop-1': 'exec-1' }, executions: { 'exec-1': {
+        id: 'exec-1', conversationId: 'conv-1', loopId: 'loop-1', status: 'running', startTime: 0, plannedSteps: [], planParsed: false,
+        steps: [{ id: 'parent-1', executionId: 'exec-1', type: 'delegate', label: 'Delegate', status: 'running',
+          toolName: 'delegate_to_agent', toolInput: {}, source: 'agent', detailBlocks: [] }],
+      } } });
+      const recorder = createDelegateProgressRecorder({
+        loopCtx: { loopId: 'loop-1', eventRouter: createEventRouter({ executionStore: createInProcessExecutionPort() }, 'en-US') },
+        resolveParentStepId: () => 'parent-1', logLabel: 'delegate_to_agent',
+      });
+      for (const event of events) recorder.record(event);
+      const children = useTaskExecutionStore.getState().executions['exec-1'].steps[0].childSteps ?? [];
+      expect(children.map(child => [child.toolName, child.status, child.toolResult?.startsWith('Error:')])).toEqual([
+        ['abu-browser__extract_text', 'completed', true], ['abu-browser__navigate', 'error', true], ['abu-browser__click', 'error', true]]);
+      useTaskExecutionStore.setState({ executions: {}, loopIdIndex: {} });
+      const turns = normalizeMessages(mockClaudeChat.mock.calls.at(-1)![0] as Message[]);
+      const modelCalls = turns.flatMap(turn => turn.kind === 'assistant' ? turn.toolCalls : []);
+      // In the order the model made them: the read, the tool it was never offered, the click whose connection broke.
+      expect(modelCalls.map(call => [call.name, call.isError])).toEqual([
+        ['abu-browser__extract_text', false], ['abu-browser__navigate', true], ['abu-browser__click', true]]);
+      expect(modelCalls[0].result).toBe('Error: invalid field');
     });
 
     it.each([1, 2])('preserves the model phase when control pauses at check %s', async pauseAt => {

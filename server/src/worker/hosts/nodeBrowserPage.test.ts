@@ -123,7 +123,7 @@ describe('top document navigation during approval', () => {
       const input = action === 'batch'
         ? { tabId: 1, steps: JSON.stringify(['click', 'fill'].map(step => ({ action: step, ...fields(step) }))) }
         : { tabId: 1, frameId: 'f0', ...fields(action), ...(action === 'execute_js' ? {} : { locator: JSON.stringify(locator) }) };
-      const call = await host.authorize(toolName, input, { toolCallId: 'tool' });
+      const call = await host.authorize(toolName, input, { toolCallId: 'tool' }, input);
       if (typeof call === 'string' || !call.approved) throw new Error('Expected an approved browser call');
       const operation = createNodeBrowserOperation({ identity: call.browserOperation, toolName, reportMetadata: call.report });
       const invocation = { ...call, authorization: call.browserAuthorization, operation, signal, toolName, toolUseId: 'tool', input };
@@ -146,7 +146,7 @@ describe('top document navigation during approval', () => {
       const { receipt } = await click.operation.waiting;
       const toolName = 'abu-browser__handle_dialog';
       const input = { tabId: 1, action: 'accept' };
-      const call = await host.authorize(toolName, input, { toolCallId: 'tool' });
+      const call = await host.authorize(toolName, input, { toolCallId: 'tool' }, input);
       if (typeof call === 'string') throw new Error(call);
       expect(call.browserOperation.replyTo?.dialogId).toBe(receipt.dialogId);
       const operation = createNodeBrowserOperation({ identity: call.browserOperation, toolName, reportMetadata: call.report });
@@ -166,7 +166,7 @@ describe('top document navigation during approval', () => {
       await settled;
       expect(accept).not.toHaveBeenCalled();
       expect(dismiss).toHaveBeenCalledOnce();
-      await expect(host.authorize(toolName, input, { toolCallId: 'tool' }))
+      await expect(host.authorize(toolName, input, { toolCallId: 'tool' }, input))
         .resolves.toBe('Error: The page dialog was dismissed automatically.');
     } finally {
       release.resolve();
@@ -183,7 +183,7 @@ describe('top document navigation during approval', () => {
       await firstClick.operation.waiting;
       const toolName = 'abu-browser__handle_dialog';
       const input = { tabId: 1, action: 'accept' };
-      const staleCall = await host.authorize(toolName, input, { toolCallId: 'tool' });
+      const staleCall = await host.authorize(toolName, input, { toolCallId: 'tool' }, input);
       if (typeof staleCall === 'string') throw new Error(staleCall);
       const staleOperation = createNodeBrowserOperation({
         identity: staleCall.browserOperation, toolName, reportMetadata: staleCall.report,
@@ -207,7 +207,7 @@ describe('top document navigation during approval', () => {
       expect(accept).not.toHaveBeenCalled();
       expect(dismiss).toHaveBeenCalledOnce();
 
-      const freshCall = await host.authorize(toolName, input, { toolCallId: 'tool' });
+      const freshCall = await host.authorize(toolName, input, { toolCallId: 'tool' }, input);
       if (typeof freshCall === 'string') throw new Error(freshCall);
       const freshOperation = createNodeBrowserOperation({
         identity: freshCall.browserOperation, toolName, reportMetadata: freshCall.report,
@@ -217,6 +217,25 @@ describe('top document navigation during approval', () => {
         .resolves.toMatchObject({ success: true, data: { tabId: 1, handled: true, action: 'accept' } });
       await secondClick.operation.finish(await secondResult, true);
       expect(accept).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+      await host.close();
+    }
+  });
+
+  it('refuses an approved action that reaches the page while a dialog is open, without an Error: form in the reason', async () => {
+    const { host, approve } = await fixture('dialog');
+    try {
+      const firstClick = await approve('click');
+      const secondClick = await approve('click');
+      const firstResult = firstClick('click');
+      await firstClick.operation.waiting;
+      const refused = await secondClick('click');
+      expect(refused).toMatchObject({ success: false });
+      expect(refused.error).toMatch(/^A dialog of the page is open, and the page answers nothing else until it is answered\./);
+      await vi.advanceTimersByTimeAsync(35_000);
+      await firstClick.operation.finish(await firstResult, false);
+      await vi.advanceTimersByTimeAsync(25_000);
     } finally {
       vi.useRealTimers();
       await host.close();
@@ -239,7 +258,7 @@ describe('top document navigation during approval', () => {
         const firstResult = firstClick('click');
         await firstClick.operation.waiting;
         answering = true;
-        const pending = host.authorize('abu-browser__handle_dialog', { tabId: 1, action: 'accept' }, { toolCallId: 'tool' });
+        const pending = host.authorize('abu-browser__handle_dialog', { tabId: 1, action: 'accept' }, { toolCallId: 'tool' }, { tabId: 1, action: 'accept' });
         await entered.promise;
         await vi.advanceTimersByTimeAsync(35_000);
         await firstClick.operation.finish(await firstResult, false);
@@ -272,7 +291,7 @@ describe('top document navigation during approval', () => {
       await click.operation.waiting;
       const toolName = 'abu-browser__handle_dialog';
       const input = { tabId: 1, action: 'dismiss' };
-      const call = await host.authorize(toolName, input, { toolCallId: 'tool' });
+      const call = await host.authorize(toolName, input, { toolCallId: 'tool' }, input);
       if (typeof call === 'string') throw new Error(call);
       const operation = createNodeBrowserOperation({ identity: call.browserOperation, toolName, reportMetadata: call.report });
       await expect(host.backend.send('handle_dialog', { ...input, ownerId: 'conversation', runId: 'run' }, undefined,
@@ -301,7 +320,7 @@ describe('top document navigation during approval', () => {
       await click.operation.waiting;
       const toolName = 'abu-browser__handle_dialog';
       const input = { tabId: 1, action: 'dismiss' };
-      const call = await host.authorize(toolName, input, { toolCallId: 'tool' });
+      const call = await host.authorize(toolName, input, { toolCallId: 'tool' }, input);
       if (typeof call === 'string') throw new Error(call);
       const operation = createNodeBrowserOperation({ identity: call.browserOperation, toolName, reportMetadata: call.report });
       await expect(host.backend.send('handle_dialog', { ...input, ownerId: 'conversation', runId: 'run' }, undefined,
@@ -327,7 +346,7 @@ describe('top document navigation during approval', () => {
     try {
       const toolName = 'abu-browser__handle_dialog';
       const input = { tabId: 1, action: 'accept' };
-      const call = await host.authorize(toolName, input, { toolCallId: 'tool' });
+      const call = await host.authorize(toolName, input, { toolCallId: 'tool' }, input);
       if (typeof call === 'string') throw new Error(call);
       expect(call.browserOperation.replyTo).toBeUndefined();
       const click = await approve('click');
@@ -387,7 +406,7 @@ describe('top document navigation during approval', () => {
       const input = { url: 'https://shop.test/home' };
       const invoke = async (action: string, args: Record<string, unknown>) => {
         const toolName = 'abu-browser__' + action;
-        const call = await host.authorize(toolName, args, { toolCallId: 'tool' });
+        const call = await host.authorize(toolName, args, { toolCallId: 'tool' }, args);
         if (typeof call === 'string') throw new Error(call);
         const operation = createNodeBrowserOperation({ identity: call.browserOperation, toolName, reportMetadata: call.report });
         return host.backend.send(action, { ...args, ownerId: 'conversation', runId: 'run' }, undefined,
@@ -589,7 +608,7 @@ describe('top document navigation during approval', () => {
       }
 
       const input = { tabId: 1, code: 'READ_SECRET()' };
-      const authorized = await host.authorize('abu-browser__execute_js', input, { toolCallId: 'js' });
+      const authorized = await host.authorize('abu-browser__execute_js', input, { toolCallId: 'js' }, input);
 
       if (timing === 'during-frames-scan-cross-origin' || timing === 'before-approval-created') {
         expect(authorized).toBe('Error: The page changed before the action was sent; the action did not run. Take a fresh snapshot before acting.');
@@ -710,7 +729,7 @@ describe('top document navigation during approval', () => {
       const childHandle = frames.find(entry => entry.url.endsWith('/widget-a'))!.frameId;
 
       const input = { tabId: 1, frameId: childHandle, code: 'READ_CHILD_SECRET()' };
-      const authorized = await host.authorize('abu-browser__execute_js', input, { toolCallId: 'js-child' });
+      const authorized = await host.authorize('abu-browser__execute_js', input, { toolCallId: 'js-child' }, input);
       if (typeof authorized === 'string') throw new Error(`Unexpected refusal: ${authorized}`);
       const operation = createNodeBrowserOperation({ identity: authorized.browserOperation, toolName: 'abu-browser__execute_js', reportMetadata: authorized.report });
       const response = await host.backend.send('execute_js', {
@@ -2539,7 +2558,7 @@ describe('keyboard action after approval', () => {
       });
 
       const input = { tabId: 1, key: 'Enter' };
-      const authorized = await host.authorize('abu-browser__keyboard', input, { toolCallId: 'kbd' });
+      const authorized = await host.authorize('abu-browser__keyboard', input, { toolCallId: 'kbd' }, input);
       if (typeof authorized === 'string') throw new Error(authorized);
       expect(authorized.expectedTopLoaderId).toBe('loader-a');
 
@@ -2699,7 +2718,7 @@ describe('browser login refresh during host shutdown after stop', () => {
     });
 
     const navInput = { tabId: 1, url: 'https://shop.example/' };
-    const authorized = await host.authorize('abu-browser__navigate', navInput, { toolCallId: 'nav-1' });
+    const authorized = await host.authorize('abu-browser__navigate', navInput, { toolCallId: 'nav-1' }, navInput);
     if (typeof authorized === 'string') throw new Error(authorized);
     const operation = createNodeBrowserOperation({
       identity: authorized.browserOperation,
@@ -2863,7 +2882,7 @@ describe('leaving tools document identity across scan and execution', () => {
       });
 
       navigateDuringWaitScan = true;
-      await expect(host.authorize('abu-browser__close_tab', { tabId: 1 }, { toolCallId: 'close-1' })).resolves.toBe('Error: ' + NOT_SENT);
+      await expect(host.authorize('abu-browser__close_tab', { tabId: 1 }, { toolCallId: 'close-1' }, { tabId: 1 })).resolves.toBe('Error: ' + NOT_SENT);
       expect(enteredWaits).toEqual([]);
     } finally {
       await host.close();
@@ -2979,10 +2998,10 @@ describe('leaving tools document identity across scan and execution', () => {
 
       const input = { tabId: 1, action: mode };
       navigateDuringWaitScan = true;
-      await expect(host.authorize('abu-browser__navigate', input, { toolCallId: 'nav-scan-' + mode })).resolves.toBe('Error: ' + NOT_SENT);
+      await expect(host.authorize('abu-browser__navigate', input, { toolCallId: 'nav-scan-' + mode }, input)).resolves.toBe('Error: ' + NOT_SENT);
 
       // Re-scan stable siteB, authorize on siteB, then jump back to siteA before backend.send runs.
-      const authorized = await host.authorize('abu-browser__navigate', input, { toolCallId: 'nav-exec-' + mode });
+      const authorized = await host.authorize('abu-browser__navigate', input, { toolCallId: 'nav-exec-' + mode }, input);
       if (typeof authorized === 'string') throw new Error(authorized);
       expect(authorized.browserAuthorization.expectedOrigin).toBe(siteB);
 
@@ -3146,9 +3165,9 @@ describe('keyboard action without frameId when focus is in an embedded child fra
 
       const input = { tabId: 1, key: 'Enter' };
       navigateChildDuringWaitScan = true;
-      await expect(host.authorize('abu-browser__keyboard', input, { toolCallId: 'kbd-child-scan' })).resolves.toBe('Error: ' + NOT_SENT);
+      await expect(host.authorize('abu-browser__keyboard', input, { toolCallId: 'kbd-child-scan' }, input)).resolves.toBe('Error: ' + NOT_SENT);
 
-      const authorized = await host.authorize('abu-browser__keyboard', input, { toolCallId: 'kbd-child' });
+      const authorized = await host.authorize('abu-browser__keyboard', input, { toolCallId: 'kbd-child' }, input);
       if (typeof authorized === 'string') throw new Error(authorized);
       expect(authorized.expectedTargetFrame).toEqual({ nativeId: 'child', loaderId: 'loader-child-2' });
 

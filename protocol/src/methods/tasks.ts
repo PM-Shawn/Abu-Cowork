@@ -5,6 +5,21 @@ import { filePath } from './files.ts';
 export const permissionMode = z.enum(['standard', 'smart', 'autonomous']);
 export const taskOrigin = z.strictObject({ deviceId: id, path: z.string().min(1).optional() });
 export const handoffQueuedInput = z.strictObject({ id, text: z.string().min(1), timestamp: uint });
+/**
+ * Why a run failed or an automation occurrence did not start: the reason of a failed `run.state`
+ * and of a failed conversation in `conversations.list`, and the error of a refused schedule or
+ * trigger run. `restoredElsewhere` is the error a run that `handoff.reclaim` stopped records in its
+ * automation history. `environmentLost` ends a run whose task environment can no longer be
+ * resumed: it is missing, another owner replaced it, or a server update changed its parameters;
+ * the conversation's next message starts in a new environment. The desktop words each reason in
+ * its interface language (`runFailureText`).
+ */
+export const runFailureReason = z.enum([
+  'settingsNotSynced', 'noModelConfigured',
+  'writableLimit', 'lowSpace', 'workspaceUnreadable',
+  'eventTooLarge', 'eventQueueFull', 'watchPermissionDenied', 'watchLimitReached', 'watchTooLarge',
+  'restoredElsewhere', 'environmentLost',
+]);
 
 export const MIRROR_REQUEST_BYTES = 8 * 1024 ** 2;
 const uuidLength = 36;
@@ -77,6 +92,8 @@ const conversationItem = z.strictObject({
   queuePosition: uint.optional(),
   waitingFor: waitingFor.optional(),
   pending: pendingItem.optional(),
+  // A failed cloud task: the reason its last run's `run.state` carried.
+  reason: runFailureReason.optional(),
   // A cloud task: the folder it works in, the computer and folder it came from, and whether
   // that computer still has results to write back (tech plan §11.2).
   workspaceKind: z.enum(['upload', 'cloudFolder', 'empty']).optional(),
@@ -92,6 +109,8 @@ const conversationItem = z.strictObject({
   message: 'Queued cloud tasks carry a queue position and waiting cloud tasks carry a reason and a pending item',
 }).refine(({ workspaceKind, cloudFolderId }) => (workspaceKind === 'cloudFolder') === (cloudFolderId !== undefined), {
   message: 'A task in a cloud folder names that folder, and no other task does',
+}).refine(({ location, status, reason }) => reason === undefined || (location === 'cloud' && status === 'failed'), {
+  message: 'Only a failed cloud task carries a failure reason',
 });
 
 const toolCall = z.object({
@@ -207,18 +226,6 @@ export const taskMethods = {
 };
 
 export const notifyKind = z.enum(['done', 'action', 'failed', 'scheduleDone', 'retrying', 'goalStopped']);
-/**
- * Why a run failed or an automation occurrence did not start: the reason of a failed `run.state`
- * and the error of a refused schedule or trigger run. `restoredElsewhere` is the error a run that
- * `handoff.reclaim` stopped records in its automation history. The desktop words each reason in
- * its interface language (`runFailureText`).
- */
-export const runFailureReason = z.enum([
-  'settingsNotSynced', 'noModelConfigured',
-  'writableLimit', 'lowSpace', 'workspaceUnreadable',
-  'eventTooLarge', 'eventQueueFull', 'watchPermissionDenied', 'watchLimitReached', 'watchTooLarge',
-  'restoredElsewhere',
-]);
 
 export const taskEvents = {
   'run.state': z.strictObject({

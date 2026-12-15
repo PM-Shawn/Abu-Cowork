@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { connect, createServer, type Server, type Socket } from 'node:net';
@@ -18,6 +18,7 @@ import { memoryCursor, pairTestDevice } from '../testing/linkFixture';
 import { startFakeModel } from '../worker/testing/fakeModelServer';
 import { mayAdminister, prepareAdminDirectory, startAdminSocket } from './adminSocket';
 import { daemonOptionsFrom, startDaemon, type Daemon } from './main';
+import { supervise } from '../update/supervisor';
 import { RunService } from './runs';
 import { LocalConnectorDriver, LocalEnvDriver } from './testing/localEnvDriver';
 import { heldAnswer, script, waitForEnvironmentCleanup } from './testing/runFixture';
@@ -36,6 +37,14 @@ describe('admin socket', () => {
       adminSocket: resolve('run/admin.sock'),
       runs: { workerPath: resolve('bin/worker.mjs'), resourceDir: resolve('resources') },
     });
+  });
+
+  it('reads the admin group from the option, else from ABU_ADMIN_GROUP, which the supervisor passes on', () => {
+    const env = { ABU_ENV_IMAGE_VERSION: 'test-image', ABU_RESOURCE_DIR: 'resources' };
+    const args = { dataDir: 'data', adminSocket: 'run/admin.sock' };
+    expect(daemonOptionsFrom(env, args, '0.63.0', 'bin/worker.mjs').adminGroup).toBeUndefined();
+    expect(daemonOptionsFrom({ ...env, ABU_ADMIN_GROUP: 'staff' }, args, '0.63.0', 'bin/worker.mjs').adminGroup).toBe('staff');
+    expect(daemonOptionsFrom({ ...env, ABU_ADMIN_GROUP: 'staff' }, { ...args, adminGroup: 'wheel' }, '0.63.0', 'bin/worker.mjs').adminGroup).toBe('wheel');
   });
 
   it('reports health only for the release the supervisor is trying after an update', () => {
@@ -71,6 +80,32 @@ describe('admin socket', () => {
         const { stdout } = await promisify(execFile)(process.execPath, [command, 'devices', 'list', '--admin-socket', path]);
         expect(stdout.trim()).toBe('还没有配对的设备。');
       } finally { await socket.close(); dir.remove(); }
+    });
+
+    it('gives the admin socket folder the group of ABU_ADMIN_GROUP when the supervisor starts the daemon', async () => {
+      const dir = testDir();
+      try {
+        const install = join(dir.path, 'opt');
+        const version = join(install, 'versions', '1.0.0');
+        for (const folder of ['bin', 'node/bin', 'resources']) mkdirSync(join(version, folder), { recursive: true });
+        symlinkSync(process.execPath, join(version, 'node/bin/node'));
+        symlinkSync(resolve('server', JSON.parse(readFileSync('server/package.json', 'utf8')).bin.abu), join(version, 'bin/abu-server.mjs'));
+        writeFileSync(join(version, 'image.env'), 'ABU_ENV_IMAGE_VERSION=test\n');
+        symlinkSync('versions/1.0.0', join(install, 'current'));
+        // A group of this user other than the one a new folder here gets by itself.
+        const inherited = statSync(dir.path).gid;
+        const ids = execFileSync('id', ['-G'], { encoding: 'utf8' }).trim().split(/\s+/).map(Number);
+        const names = execFileSync('id', ['-Gn'], { encoding: 'utf8' }).trim().split(/\s+/);
+        const index = ids.findIndex(id => id !== inherited);
+        expect(index).toBeGreaterThanOrEqual(0);
+        const socket = join(dir.path, 'admin', 'admin.sock');
+        vi.stubEnv('ABU_ADMIN_SOCKET', socket);
+        vi.stubEnv('ABU_ADMIN_GROUP', names[index]);
+        // A file holds the place of the data folder, so the daemon stops right after it prepared the admin folder.
+        writeFileSync(join(dir.path, 'data'), '');
+        await expect(supervise(install, join(dir.path, 'data', 'abu'), false)).resolves.toBe(1);
+        expect(statSync(join(dir.path, 'admin')).gid).toBe(ids[index]);
+      } finally { vi.unstubAllEnvs(); dir.remove(); }
     });
   });
 

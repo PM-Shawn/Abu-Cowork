@@ -80,6 +80,17 @@ it('finds the v1 conversations this computer has to write back', async () => {
   expect(await pendingWriteBacks(value)).toEqual([{ conversationId: 'conversation-1', root: '/Users/me/Reports' }]);
 });
 
+it('keeps the v1 failure reason of a listed cloud task for its status', () => {
+  const result = methods['conversations.list'].result.parse(listed.result);
+  useCloudTaskStore.getState().setConversations(result.items);
+  try {
+    expect(useCloudTaskStore.getState().conversations['conversation-7']).toMatchObject({ status: 'failed', reason: 'environmentLost' });
+    expect(useCloudTaskStore.getState().conversations['conversation-1'].reason).toBeUndefined();
+  } finally {
+    useCloudTaskStore.setState({ conversations: {} });
+  }
+});
+
 it('writes the v1 results back and sends the v1 receipt naming their revision', async () => {
   const listedResults = methods['results.changes'].result.parse(changed.result);
   const offer = methods['results.get'].result.parse(gotten.result);

@@ -28,7 +28,7 @@ export interface DaemonStore {
   stopRequested: boolean;
   approvals: Map<string, { decision: 'allow' | 'deny'; reason?: string }>;
   answers: Map<string, Array<{ header: string; question: string; selected: string[] }>>;
-  operations: Map<string, { opId: string; toolName: string; userText: string; result?: Json }>;
+  operations: Map<string, { opId: string; toolName: string; userText: string; result?: Json; isError?: boolean }>;
   outcomeDecisions: Map<string, 'alreadyCompleted' | 'retry'>;
   jobRecords: Map<string, EnvJobRecord>;
   jobs?: EnvBackgroundJobs;
@@ -281,7 +281,9 @@ export async function startAttempt(options: AttemptOptions): Promise<WorkerAttem
           const decision = store.outcomeDecisions.get(toolUseId);
           store.outcomeDecisions.delete(toolUseId);
           if (decision === 'alreadyCompleted') existing.result = 'The user confirmed this operation was completed.';
-          if (existing.result !== undefined) return { kind: 'completed', result: existing.result };
+          if (existing.result !== undefined) {
+            return { kind: 'completed', result: existing.result, ...(existing.isError !== undefined ? { isError: existing.isError } : {}) };
+          }
           if (decision === 'retry') return { kind: 'execute', opId: existing.opId };
           throw new EnvFailure(WORKER_ERROR_CODES.opUndecided, 'The operation requires an outcome decision');
         }
@@ -293,6 +295,7 @@ export async function startAttempt(options: AttemptOptions): Promise<WorkerAttem
         const operation = [...store.operations.values()].find(item => item.opId === params.opId);
         if (!operation) throw new EnvFailure(-32602, 'Unknown operation');
         operation.result = params.result as Json;
+        if (typeof params.isError === 'boolean') operation.isError = params.isError;
         return { ok: true };
       }
       case 'localStep.invoke':

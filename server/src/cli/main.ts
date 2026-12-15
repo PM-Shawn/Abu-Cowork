@@ -23,7 +23,7 @@ const USAGE = [
   '  abu daemon                  运行服务器（由系统服务启动）',
   '  abu daemon --admin-group <组名>  指定管理套接字的用户组，默认使用 abu',
   '',
-  '选项：--data-dir <目录>、--admin-socket <路径>、--port <端口>；也可以用环境变量 ABU_DATA_DIR、ABU_ADMIN_SOCKET、ABU_PORT。',
+  '选项：--data-dir <目录>、--admin-socket <路径>、--admin-group <组名>、--port <端口>；也可以用环境变量 ABU_DATA_DIR、ABU_ADMIN_SOCKET、ABU_ADMIN_GROUP、ABU_PORT。',
 ].join('\n');
 
 const WAIT_LIMIT_MS = 120_000;
@@ -62,7 +62,7 @@ export async function main(argv: string[]): Promise<number> {
     options: {
       'data-dir': { type: 'string' },
       'admin-socket': { type: 'string' },
-      'admin-group': { type: 'string', default: 'abu' },
+      'admin-group': { type: 'string' },
       port: { type: 'string' },
       'print-current': { type: 'boolean' },
       wait: { type: 'boolean' },

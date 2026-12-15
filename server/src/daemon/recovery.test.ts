@@ -134,6 +134,16 @@ describe('decideInterruptedTurn', () => {
     expect(recordOf(decision, 'write')?.result).toMatchObject({ error: true, result: 'TOOL_INTERRUPTED' });
   });
 
+  it('gives an interrupted browser call the failed status the run reads, and no other tool a status', () => {
+    const decision = decide(state({ look: { input: { tabId: 1 } }, write: { input: { path: 'a.txt' } } },
+      [{ id: 'look', name: 'abu-browser__snapshot' }, { id: 'write', name: 'write_file' }]));
+    expect(recordOf(decision, 'look')?.result).toMatchObject({ error: true, result: 'TOOL_INTERRUPTED', metadata: { resultIsError: true } });
+    expect(recordOf(decision, 'write')?.result).not.toHaveProperty('metadata');
+    const closed = decideInterruptedTurn({ state: state({ press: { input: { tabId: 1 } } }, [{ id: 'press', name: 'abu-browser__click' }]),
+      operation: () => undefined, waiting: () => false, closedBrowserPage: () => texts.browserPageClosed, commandOutput: () => undefined, texts });
+    expect(recordOf(closed, 'press')?.result).toMatchObject({ error: true, metadata: { resultIsError: true } });
+  });
+
   it('writes nothing for a tool that had no input, which runs on resume as usual', () => {
     const decision = decide(state({}, [{ id: 'read', name: 'read_file' }]));
     expect(decision).toMatchObject({ changed: false, uncertain: [] });

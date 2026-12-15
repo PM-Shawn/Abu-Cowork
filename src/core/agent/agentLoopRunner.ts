@@ -1867,6 +1867,7 @@ async function handleMainLoopToolInvoke(rawParams: unknown): Promise<unknown> {
       reportMetadata: (next) => {
         if (!trustedToolCallId) {
           if (next.fileReadOutcome) metadata = { ...metadata, fileReadOutcome: next.fileReadOutcome };
+          if (next.resultIsError !== undefined) metadata = { ...metadata, resultIsError: next.resultIsError };
           return;
         }
         const normalized = normalizeTrustedToolMetadata(next, {

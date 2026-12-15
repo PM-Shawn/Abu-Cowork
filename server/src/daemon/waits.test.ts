@@ -107,6 +107,13 @@ describe('waits', () => {
       expect(beginOperation(db, op)).toEqual({ kind: 'completed', result: 'SENT' });
     });
 
+    it.each([true, false])('hands back the status %s the tool stated for its result with the stored result', (isError) => {
+      const db = setup();
+      const opId = execute(db);
+      completeOperation(db, { runId: 'r1', opId, result: 'Error: invalid field', isError });
+      expect(beginOperation(db, op)).toEqual({ kind: 'completed', result: 'Error: invalid field', isError });
+    });
+
     it('refuses an operation that started and nobody settled', () => {
       const db = setup();
       execute(db);

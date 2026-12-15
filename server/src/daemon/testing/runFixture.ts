@@ -253,8 +253,11 @@ export function stateIs(fixture: RunFixture, conversationId: string, ...states: 
 }
 
 /** Runs of a conversation, oldest first. */
-export function runsOf(store: Store, conversationId: string): Array<{ id: string; state: string; source: string; waiting_for: string | null; env_state: string; error: string | null }> {
-  return store.db.prepare('SELECT id, state, source, waiting_for, env_state, error FROM runs WHERE conversation_id = ? ORDER BY rowid').all(conversationId) as never;
+export function runsOf(store: Store, conversationId: string): Array<{
+  id: string; state: string; source: string; waiting_for: string | null; env_state: string; error: string | null; environment_loss: string | null;
+}> {
+  return store.db.prepare('SELECT id, state, source, waiting_for, env_state, error, environment_loss FROM runs WHERE conversation_id = ? ORDER BY rowid')
+    .all(conversationId) as never;
 }
 
 /** `run.state` payloads published for a conversation, in order. */

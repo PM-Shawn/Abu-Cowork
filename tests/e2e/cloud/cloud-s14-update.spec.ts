@@ -48,6 +48,10 @@ const CODE_PATTERN = /[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-TV-Z]{4}-[0-9A-HJKMNP-T
 const EVIDENCE_ROOT = path.join(REPO_ROOT, '.agent', 'e2e-evidence');
 const CURRENT_VERSION = (JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8')) as { version: string }).version;
 const run = promisify(execFile);
+// Under systemd the version switch goes through the root update helper (server/src/update/host.ts),
+// which install.sh sets up on a Linux server; the cases that switch versions run where it listens.
+const UPDATE_HELPER_SOCKET = '/run/abu-update.sock';
+const SWITCH_NEEDS_HELPER = `switching versions under systemd needs the update helper at ${UPDATE_HELPER_SOCKET}, which only a Linux server installed by install.sh has`;
 
 // RFC 8032 Ed25519 test key pair used solely for the loopback test release server.
 const RELEASE_JWK = {
@@ -387,6 +391,7 @@ test.describe('S14 更新云端', () => {
   });
 
   test('S14 Given a newer version of Abu is available on the server, Then 「云端有新版本」 shows on this computer and clicking 「更新云端」 updates the server', async () => {
+    test.skip(!fs.existsSync(UPDATE_HELPER_SOCKET), SWITCH_NEEDS_HELPER);
     const page = await prepare({ initialVersion: NEW_VERSION, systemdMode: true });
     await openCloudSettingsPanel(page);
     await expect(page.getByText('云端有新版本', { exact: true })).toBeVisible({ timeout: TASK_TIMEOUT });
@@ -408,6 +413,7 @@ test.describe('S14 更新云端', () => {
   });
 
   test('S14 Given a task is running when 「更新云端」 is clicked, Then 「等任务做完后更新」 shows and 「现在更新」 pauses the task and resumes it after the update', async () => {
+    test.skip(!fs.existsSync(UPDATE_HELPER_SOCKET), SWITCH_NEEDS_HELPER);
     const page = await prepare({ initialVersion: NEW_VERSION, systemdMode: true, withModel: true });
     await chooseRunLocation(page, '云端');
     await sendMessage(page, '更新期间的任务');

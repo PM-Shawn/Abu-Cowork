@@ -110,6 +110,8 @@ it.each(['mobile', 'web'] as const)('refuses every backup method from a paired %
       ['backup.setKey', { ...request.params, stage: 'challenge', clientRequestId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaab2' }],
       ['backup.autoSet', { enabled: false, clientRequestId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaab3' }],
       ['backup.list', {}],
+      ['backup.changes.list', {}],
+      ['backup.changes.seen', { through: 1, clientRequestId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaab7' }],
       ['backup.create', { clientRequestId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaab4' }],
       ['backup.download', { id: backup.id }],
       ['backup.restore', { stage: 'prepare', size: 1, originalSize: 1, clientRequestId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaab5' }],

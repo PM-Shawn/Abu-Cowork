@@ -8,6 +8,9 @@ const platform = z.enum(['darwin', 'win32', 'linux', 'ios', 'android', 'web']);
 const device = z.strictObject({
   deviceId: id, name, type: deviceType, model: name.optional(),
   pairedAt: timestamp, lastSeenAt: timestamp.nullable(),
+  // The `seq` of the latest update rollback (`update.status` `lastRollback`) when the device
+  // paired, 0 when there was none: the device lived through the later rollbacks only.
+  rollbackAtPairing: uint,
 });
 const versionFields = {
   protocolVersion: versionNumber, minClientProtocol: versionNumber,

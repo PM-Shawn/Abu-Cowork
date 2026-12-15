@@ -101,7 +101,10 @@ describe('a delete whose answer is lost with the connection', () => {
           freeBytes: 100_000_000 - stored.reduce((sum, item) => sum + item.bytes, 0), capacityKind: 'disk',
         } };
         case 'conversations.list': return { result: {
-          items: stored.map((item) => ({ id: item.conversationId, title: item.title, location: 'cloud', locationCurrent: true, status: 'finished', updatedAt: 1 })),
+          items: stored.map((item) => ({
+            id: item.conversationId, title: item.title, location: 'cloud', locationCurrent: true, status: 'finished', updatedAt: 1,
+            contentRevision: 1, origin: { deviceId: SERVER.deviceId },
+          })),
           deletedIds: deleted, deletedCursor: deleted.length,
         } };
         case 'conversations.delete': {

@@ -193,7 +193,7 @@ const T = 1_796_860_800_000;
 function createConnection(initialLogins: BrowserLoginItem[]) {
   let logins = initialLogins;
   const devices: DeviceItem[] = [
-    { deviceId: 'office', name: '办公室电脑', type: 'desktop', pairedAt: T, lastSeenAt: T },
+    { deviceId: 'office', name: '办公室电脑', type: 'desktop', pairedAt: T, lastSeenAt: T, rollbackAtPairing: 0 },
   ];
   const snapshot: CloudSnapshot = {
     status: 'connected',

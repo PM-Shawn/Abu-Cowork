@@ -14,12 +14,21 @@ const updateStatus = z.strictObject({
   error: z.enum(updateErrorCodes).optional(),
   // The newest release manifest the server accepted was issued more than 30 days ago.
   stale: z.literal(true).optional(),
+  // The latest update that did not start and was rolled back, whatever the state is now: the server
+  // went back to `fromVersion` from `toVersion` at `at`. `seq` grows with each rollback, whatever the
+  // clock says, and a restore keeps it: each computer tells the person once per rollback, by `seq`.
+  lastRollback: z.strictObject({ fromVersion: name, toVersion: name, at: timestamp, seq: z.int().positive() }).optional(),
 });
 const backupItem = z.strictObject({ id, createdAt: timestamp, size: uint, sha256 });
 const backupDownload = transfer.extend({ kind: z.literal('backup'), ...backupItem.shape, fileName: name });
 const restored = z.strictObject({ restored: z.literal(true), dataEpoch: id });
 const takeover = { conversationId: id, transferId: id };
 const backupKey = { recipient: z.string().startsWith('age1').min(5), identityFile: base64.max(21848) };
+// A change of the backup password, or of the computer automatic backups are saved to, made on the
+// computer `deviceId`; `deviceName` is that computer's name in the device list, kept after it is removed.
+const backupChange = z.strictObject({
+  id: uint, kind: z.enum(['passphrase', 'autoBackupLocation']), deviceId: id, deviceName: name, changedAt: timestamp,
+});
 
 // A site key is a host name exactly as the WHATWG URL parser returns it; an IPv6 address keeps its brackets.
 export const BrowserLoginSiteSchema = z.string().refine(host =>
@@ -78,6 +87,10 @@ export const adminMethods = {
     ]),
     result: ack,
   },
+  // The backup setting changes made on other computers since this computer paired that it has not marked as seen, oldest first.
+  'backup.changes.list': { params: empty, result: z.strictObject({ items: z.array(backupChange) }) },
+  // Marks every change up to the id `through` as told on this computer.
+  'backup.changes.seen': { params: mutation({ through: uint }), result: ack },
   'backup.list': { params: empty, result: z.strictObject({ items: z.array(backupItem) }) },
   'backup.download': { params: z.strictObject({ id }), result: backupDownload },
   'backup.restore': {

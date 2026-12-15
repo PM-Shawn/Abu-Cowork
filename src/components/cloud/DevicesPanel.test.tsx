@@ -34,8 +34,8 @@ function renderPanel(connection: ReturnType<typeof deviceList>) {
   );
 }
 
-const OFFICE: DeviceItem = { deviceId: 'office', name: '办公室电脑', type: 'desktop', pairedAt: T, lastSeenAt: T };
-const PHONE: DeviceItem = { deviceId: 'phone', name: '我的手机', type: 'mobile', pairedAt: T, lastSeenAt: null };
+const OFFICE: DeviceItem = { deviceId: 'office', name: '办公室电脑', type: 'desktop', pairedAt: T, lastSeenAt: T, rollbackAtPairing: 0 };
+const PHONE: DeviceItem = { deviceId: 'phone', name: '我的手机', type: 'mobile', pairedAt: T, lastSeenAt: null, rollbackAtPairing: 0 };
 
 describe('DevicesPanel', () => {
   beforeEach(() => {

@@ -1,1 +1,1 @@
-{"jsonrpc":"2.0","method":"event","params":{"seq":42,"type":"update.status","payload":{"state":"rolledBack","fromVersion":"0.63.0","toVersion":"0.63.1","error":"healthCheckFailed"}}}
+{"jsonrpc":"2.0","method":"event","params":{"seq":42,"type":"update.status","payload":{"state":"rolledBack","fromVersion":"0.63.0","toVersion":"0.63.1","error":"healthCheckFailed","lastRollback":{"fromVersion":"0.63.0","toVersion":"0.63.1","at":1796803300000,"seq":1}}}}

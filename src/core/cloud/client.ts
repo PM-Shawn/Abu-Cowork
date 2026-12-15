@@ -98,6 +98,23 @@ export interface CallOptions {
   signal?: AbortSignal;
 }
 
+/**
+ * How long a request for the conversation list or a part of a conversation's copy waits for its
+ * answer. One that gets none fails by itself; the connection stays, and a late answer is dropped.
+ */
+export const COPY_REQUEST_TIMEOUT_MS = 60_000;
+const COPY_REQUESTS: ReadonlySet<RpcMethod> = new Set(['conversations.list', 'handoff.readCopy']);
+
+export class CloudRequestTimeoutError extends Error {
+  readonly method: RpcMethod;
+
+  constructor(method: RpcMethod) {
+    super(`The cloud server did not answer ${method} in time`);
+    this.name = 'CloudRequestTimeoutError';
+    this.method = method;
+  }
+}
+
 type Params<M extends RpcMethod> = z.input<(typeof methods)[M]['params']>;
 type Result<M extends RpcMethod> = z.output<(typeof methods)[M]['result']>;
 type DeviceDenial = z.output<typeof events['localStep.denied']>;
@@ -318,6 +335,7 @@ export class CloudClient {
       if (this.link === link) this.close();
     }, 60_000) : undefined;
     let withdraw: (() => void) | undefined;
+    let unanswered: ReturnType<typeof setTimeout> | undefined;
     return new Promise<Result<M>>((resolve, reject) => {
       this.pending.set(id, {
         resolve: (value) => resolve(methods[method].result.parse(value) as Result<M>),
@@ -326,6 +344,11 @@ export class CloudClient {
       // An answer finds no record of a withdrawn request and is dropped (`handle`).
       withdraw = () => { if (this.pending.delete(id)) reject(new CloudRequestWithdrawnError()); };
       signal?.addEventListener('abort', withdraw, { once: true });
+      if (COPY_REQUESTS.has(method)) {
+        unanswered = setTimeout(() => {
+          if (this.pending.delete(id)) reject(new CloudRequestTimeoutError(method));
+        }, COPY_REQUEST_TIMEOUT_MS);
+      }
       link.send(line).catch((error: Error) => {
         this.pending.delete(id);
         reject(error);
@@ -334,6 +357,7 @@ export class CloudClient {
     }).finally(() => {
       clearTimeout(timeout);
       if (withdraw) signal?.removeEventListener('abort', withdraw);
+      clearTimeout(unanswered);
     });
   }
 

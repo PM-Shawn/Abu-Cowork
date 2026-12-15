@@ -5,12 +5,14 @@ import { events, methods, RpcErrorCode } from '@abu/protocol';
 import type { z } from 'zod';
 import ready from '../../../protocol/fixtures/v1/handoff.ready.event.json';
 import { MethodRouter } from '../link/session';
+import { removeDevices } from '../store/devices';
 import { newRequestId } from '../testing/linkFixture';
 import { registerHandoffMethods } from './handoff';
 import { conversationDirectory } from './runState';
 import { openFileSession } from './testing/fileServer';
 import { startRunFixture } from './testing/runFixture';
 import { answerQuestion, beginOperation, enterWait } from './waits';
+import { createTasks, registerTaskMethods } from './workspaces';
 import { getI18n } from '@/i18n';
 
 type PendingPage = z.output<typeof methods['handoff.pending']['result']>;
@@ -162,6 +164,97 @@ async function verifyPagedHandoff(content: string, expectedChunks: number) {
     vi.useRealTimers();
   }
 }
+
+it('gives every computer a copy of a conversation the server started, and a computer\'s cloud task only to that computer', async () => {
+  const scratch = join(process.cwd(), '.agent', 'daemon-run-tests');
+  await mkdir(scratch, { recursive: true });
+  const fixture = await startRunFixture({ scratch, workerPath: join(scratch, 'worker.mjs'), answer: () => 'Finished' });
+  const router = new MethodRouter();
+  registerHandoffMethods(router, fixture.store, () => fixture.service, fixture.events, async () => []);
+  const office = await openFileSession(fixture.store, { router, events: fixture.events });
+  const laptop = await openFileSession(fixture.store, { name: 'Laptop', router, events: fixture.events });
+  const line = JSON.stringify({ id: 'reply', role: 'assistant', timestamp: 1, content: 'Weekly report ready.' }) + '\n';
+  const copy = async (client: typeof office.client, conversationId: string) =>
+    JSON.parse(Buffer.from((await client.call('handoff.readCopy', { conversationId, offset: 0 })).data, 'base64').toString());
+  try {
+    for (const id of ['scheduled', 'sent']) {
+      fixture.createConversation(id, 'Weekly report');
+      await mkdir(conversationDirectory(fixture.store.dataDir, id), { recursive: true });
+      await writeFile(join(conversationDirectory(fixture.store.dataDir, id), 'messages.jsonl'), line);
+    }
+    fixture.store.db.prepare("UPDATE conversations SET origin_device_id=? WHERE id='sent'").run(office.device.deviceId);
+    for (const client of [office.client, laptop.client]) {
+      expect(await copy(client, 'scheduled')).toMatchObject({ 'messages.jsonl': line, 'index.json': { entries: { scheduled: { title: 'Weekly report' } } } });
+    }
+    expect(await copy(office.client, 'sent')).toMatchObject({ 'messages.jsonl': line });
+    await expect(laptop.client.call('handoff.readCopy', { conversationId: 'sent', offset: 0 })).rejects.toMatchObject({ code: RpcErrorCode.notFound });
+  } finally {
+    await office.close();
+    await laptop.close();
+    await fixture.close();
+  }
+});
+
+it('gives a copy of a removed computer\'s conversation that a restored backup gave back to the cloud, with the run settings a new task gets', async () => {
+  const scratch = join(process.cwd(), '.agent', 'daemon-run-tests');
+  await mkdir(scratch, { recursive: true });
+  // The permission mode the computers synced as the one new tasks get.
+  let synced: 'smart' | 'autonomous' = 'smart';
+  const fixture = await startRunFixture({
+    scratch, workerPath: join(scratch, 'worker.mjs'), answer: () => 'Finished',
+    settings: current => ({ ...current, settings: { ...current.settings, permissionMode: synced } }),
+  });
+  const router = new MethodRouter();
+  registerHandoffMethods(router, fixture.store, () => fixture.service, fixture.events, async () => []);
+  registerTaskMethods(router, createTasks(fixture.store, () => fixture.service));
+  const office = await openFileSession(fixture.store, { router, events: fixture.events });
+  const laptop = await openFileSession(fixture.store, { name: 'Laptop', router, events: fixture.events });
+  const line = JSON.stringify({ id: 'note', role: 'user', timestamp: 1, content: 'Draft the plan' }) + '\n';
+  /** The permission mode of the package a computer takes the conversation back with. */
+  const packaged = async () => {
+    const changed = Promise.withResolvers<void>();
+    const off = fixture.events.listen(event => { if (event.type === 'handoff.pendingChanged') changed.resolve(); });
+    const requestId = newRequestId();
+    // The place a computer read: the restore's move to the cloud counts as a change of it.
+    const { locationRevision } = (await office.client.call('conversations.list', {})).items.find(item => item.id === 'plan')!;
+    try {
+      await office.client.call('handoff.toDevice.request', { conversationId: 'plan', clientRequestId: requestId, deviceId: office.device.deviceId, locationRevision });
+      await changed.promise;
+    } finally { off(); }
+    const chunks: Buffer[] = [];
+    for (let offset: number | null = 0; offset !== null;) {
+      const chunk: PendingChunk = await office.client.call('handoff.pending.read', { conversationId: 'plan', requestId, offset });
+      chunks.push(Buffer.from(chunk.data, 'base64'));
+      offset = chunk.nextOffset;
+    }
+    await office.client.call('handoff.cancel', { conversationId: 'plan', requestId, clientRequestId: newRequestId() });
+    return events['handoff.ready'].parse(JSON.parse(Buffer.concat(chunks).toString())).package.permissionMode;
+  };
+  try {
+    // The laptop's own conversation as its mirror wrote it, placed under a backup's earlier number.
+    fixture.store.db.prepare(`INSERT INTO conversations (id,title,location,location_epoch,device_id,status,created_at,updated_at)
+      VALUES ('plan','Plan','device','before restore',?,'finished',1,1)`).run(laptop.device.deviceId);
+    await mkdir(conversationDirectory(fixture.store.dataDir, 'plan'), { recursive: true });
+    await writeFile(join(conversationDirectory(fixture.store.dataDir, 'plan'), 'messages.jsonl'), line);
+    removeDevices(fixture.store, [laptop.device.deviceId]);
+    // It keeps no run settings of its own: it takes those a new task gets when it is used.
+    expect(fixture.store.db.prepare("SELECT location,origin_device_id,permission_mode FROM conversations WHERE id='plan'").get())
+      .toEqual({ location: 'cloud', origin_device_id: null, permission_mode: null });
+    const copy = await office.client.call('handoff.readCopy', { conversationId: 'plan', offset: 0 });
+    // The copy's index entry names the run settings the conversation takes, as its package does.
+    expect(JSON.parse(Buffer.from(copy.data, 'base64').toString()))
+      .toMatchObject({ 'messages.jsonl': line, 'index.json': { entries: { plan: { permissionMode: 'smart' } } } });
+    expect(await packaged()).toBe('smart');
+    synced = 'autonomous';
+    expect(await packaged()).toBe('autonomous');
+    await office.client.call('tasks.send', { conversationId: 'plan', message: 'Go on with the plan', clientRequestId: newRequestId() });
+    expect(fixture.store.db.prepare("SELECT permission_mode FROM conversations WHERE id='plan'").get()).toEqual({ permission_mode: 'autonomous' });
+  } finally {
+    await office.close();
+    await laptop.close();
+    await fixture.close();
+  }
+});
 
 it('limits pending handoffs by computer and serves summaries in order with a bounded page', async () => {
   const scratch = join(process.cwd(), '.agent', 'daemon-run-tests');

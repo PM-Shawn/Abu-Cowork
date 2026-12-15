@@ -15,6 +15,10 @@ export interface Device {
   protocolVersion: number;
   pairedAt: number;
   lastSeenAt: number | null;
+  /** The id of the latest backup setting change when the device paired: it is told only of later ones. */
+  backupChangeAtPairing: number;
+  /** The `seq` of the latest update rollback when the device paired: it is told only of later ones. */
+  rollbackAtPairing: number;
 }
 
 interface DeviceRow {
@@ -28,6 +32,8 @@ interface DeviceRow {
   protocol_version: number;
   paired_at: number;
   last_seen_at: number | null;
+  backup_change_at_pairing: number;
+  rollback_at_pairing: number;
 }
 
 function fromRow(row: DeviceRow): Device {
@@ -42,6 +48,8 @@ function fromRow(row: DeviceRow): Device {
     protocolVersion: row.protocol_version,
     pairedAt: row.paired_at,
     lastSeenAt: row.last_seen_at,
+    backupChangeAtPairing: row.backup_change_at_pairing,
+    rollbackAtPairing: row.rollback_at_pairing,
   };
 }
 
@@ -63,9 +71,13 @@ export function registerDevice(store: Store, device: NewDevice): Device {
     if (previous && previous.removed_at === null) return getDevice(store, previous.id)!;
     if (previous) store.db.prepare('DELETE FROM devices WHERE id = ?').run(previous.id);
     const id = randomUUID();
+    // What came before the pairing is not told to the new device, by number and not by time.
     store.db.prepare(`
-      INSERT INTO devices (id, public_key, name, type, model, platform, app_version, protocol_version, paired_at, last_seen_at, removed_at)
-      VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL, NULL)
+      INSERT INTO devices (id, public_key, name, type, model, platform, app_version, protocol_version, paired_at, last_seen_at, removed_at,
+        backup_change_at_pairing, rollback_at_pairing)
+      VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, NULL, NULL,
+        COALESCE((SELECT json_extract(value, '$.lastId') FROM settings WHERE key = 'backupChanges'), 0),
+        COALESCE((SELECT json_extract(value, '$.seq') FROM settings WHERE key = 'lastRollback'), 0))
     `).run(id, device.publicKey, device.name, device.type, device.model ?? null, device.appVersion, device.protocolVersion, now);
     return getDevice(store, id)!;
   });

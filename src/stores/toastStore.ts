@@ -15,6 +15,8 @@ export interface Toast {
   message?: string;
   duration?: number;
   actions?: ToastAction[];
+  /** Called once, after the notification list first drew the toast on screen. */
+  onShown?: () => void;
 }
 
 interface ToastState {
@@ -27,6 +29,8 @@ interface ToastState {
 interface ToastActions {
   addToast: (toast: Omit<Toast, 'id'>) => void;
   removeToast: (id: string) => void;
+  /** The notification list drew the toasts `ids` on screen. */
+  displayed: (ids: string[]) => void;
   setPlaces: (places: number) => void;
 }
 
@@ -57,6 +61,8 @@ interface Clock {
   startedAt: number;
   // It has been on screen before: the next time it comes on screen it returns.
   shownBefore: boolean;
+  // The notification list drew it on screen (`displayed`).
+  told: boolean;
   timeout: ReturnType<typeof setTimeout> | null;
 }
 const clocks = new Map<string, Clock>();
@@ -115,7 +121,7 @@ export const useToastStore = create<ToastStore>()(
         // Actionable toasts get longer duration by default
         const duration = toast.duration ?? (toast.actions ? 10000 : 3000);
         stopClock(id);
-        clocks.set(id, { duration, remaining: duration, startedAt: 0, shownBefore: false, timeout: null });
+        clocks.set(id, { duration, remaining: duration, startedAt: 0, shownBefore: false, told: false, timeout: null });
         set((state) => {
           state.toasts = state.toasts.filter((t) => t.id !== id);
           state.toasts.push({ ...toast, id });
@@ -124,6 +130,15 @@ export const useToastStore = create<ToastStore>()(
       },
 
       removeToast: drop,
+
+      displayed: (ids) => {
+        for (const id of ids) {
+          const clock = clocks.get(id);
+          if (!clock || clock.told) continue;
+          clock.told = true;
+          get().toasts.find((toast) => toast.id === id)?.onShown?.();
+        }
+      },
 
       setPlaces: (places) => {
         if (places === get().places) return;

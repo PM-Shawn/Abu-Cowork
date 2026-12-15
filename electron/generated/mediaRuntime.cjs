@@ -52752,6 +52752,9 @@ var zhCN = {
         installCommandRequired: "这个新版本不能自动安装，服务器仍在使用当前版本。请使用安装命令更新服务器。"
       },
       autoBackupFailed: "今天的自动备份试了 3 次都没有完成，明天会再试。",
+      passwordChangedElsewhere: "备份密码已在「{device}」上更改。之后的备份用新密码，之前保存的备份仍然用原来的密码。",
+      autoBackupMovedElsewhere: "自动备份已改为保存到「{device}」。",
+      changedAt: "更改时间：{time}",
       password: "备份密码",
       passwordHelp: "恢复时需要这个密码，阿布无法帮你找回。修改以前的备份仍然使用原来的密码。",
       wrongPassword: "备份密码不对。",
@@ -57583,6 +57586,9 @@ The task was blocked by permissions at the "{mode}" tier: {list}. Raise the task
         installCommandRequired: "This new version cannot be installed automatically. The server is still running the current version. Run the install command to update the server."
       },
       autoBackupFailed: "Today's automatic backup failed 3 times. It will try again tomorrow.",
+      passwordChangedElsewhere: 'The backup password was changed on "{device}". Later backups use the new password; backups saved before still use the previous password.',
+      autoBackupMovedElsewhere: 'Automatic backups are now saved to "{device}".',
+      changedAt: "Changed at {time}",
       password: "Backup password",
       passwordHelp: "You need this password to restore a backup. Abu cannot recover it. Existing backups still use their original password.",
       wrongPassword: "The backup password is incorrect.",

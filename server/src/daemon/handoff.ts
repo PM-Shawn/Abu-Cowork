@@ -159,8 +159,12 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     const ledger = step?.ledger ?? currentLedger;
     const snapshot = read(dir, 'stream-snapshot.json');
     const { messages } = projectLedger({ ledgerText: ledger, snapshotText: snapshot });
+    // A conversation a computer gave back to the cloud has no run settings: it takes those a new
+    // task gets now, in its package and in the index entry of its copies alike.
+    const permissionMode = meta.permissionMode ?? service().defaultRunSettings({ permissionMode: true, model: false })?.permissionMode;
+    if (permissionMode === undefined) throw new RpcFailure(RpcErrorCode.requestConflict, 'No computer has synced the run settings yet');
     const storedIndex = jsonFile('index.json');
-    const entry = { ...(storedIndex && conversationEntry(id, storedIndex)), ...meta,
+    const entry = { ...(storedIndex && conversationEntry(id, storedIndex)), ...meta, permissionMode,
       messageCount: messages.length, lastUserMessageAt: lastUserMessageAt(messages) ?? null };
     const savedPlan = step?.plan ?? jsonFile('handoff-plan.json');
     const laterMessages = savedPlan?.ledgerChars > 0 && savedPlan.ledgerChars <= ledger.length
@@ -172,7 +176,7 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
       formatVersion: 1, files: { 'index.json': { version: 1, entries: { [id]: entry } }, 'messages.jsonl': ledger,
         'checkpoint.json': jsonFile('checkpoint.json'), 'stream-snapshot.json': snapshot && JSON.parse(snapshot) },
       goal: meta.goal ? { state: meta.goal, armed: service().goals.activations.get(id)?.armed === true } : null,
-      todos: plan.todos, plannedSteps: plan.plannedSteps, permissionMode: meta.permissionMode,
+      todos: plan.todos, plannedSteps: plan.plannedSteps, permissionMode,
       ...(queuedInputs.length ? { queuedInputs } : {}),
     });
   }
@@ -207,7 +211,9 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
   const copies = new WeakMap<Session, Map<string, Copy>>();
   router.register('handoff.readCopy', (params, { device, session }) => {
     const { conversationId: id, offset } = params;
-    const owned = store.db.prepare("SELECT id FROM conversations WHERE id=? AND location='cloud' AND origin_device_id=? AND deleted_at IS NULL").get(id, device.deviceId);
+    // A conversation the server's automations started belongs to no computer: every computer shows a copy of it.
+    const owned = store.db.prepare(`SELECT id FROM conversations WHERE id=? AND location='cloud' AND (origin_device_id=? OR origin_device_id IS NULL)
+      AND deleted_at IS NULL`).get(id, device.deviceId);
     if (!owned) throw new RpcFailure(RpcErrorCode.notFound, 'This computer has no cloud copy of the conversation');
     const active = copies.get(session) ?? new Map<string, Copy>();
     for (const [key, copy] of active) {

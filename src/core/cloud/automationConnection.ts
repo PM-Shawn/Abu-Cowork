@@ -7,8 +7,10 @@ import { isCloudAvailable } from './bridge';
 import { observeBackupConnection } from './backupCopy';
 import { CloudDisconnectedError } from './client';
 import { cloudConnection } from './connection';
+import { observeManagementNotices } from './managementNotices';
 import { runFailureText } from './runFailure';
 import { reconcileScheduleLocations } from './scheduleLocation';
+import { connectionChanged, showServerConversations } from './serverConversations';
 
 export function reportAutomationError(error: unknown): void {
   useToastStore.getState().addToast({
@@ -20,6 +22,7 @@ export function reportAutomationError(error: unknown): void {
 export function startAutomationConnection(): void {
   if (!isCloudAvailable()) return;
   observeBackupConnection(cloudConnection);
+  observeManagementNotices(cloudConnection);
   let revision = -1;
   let serverId: string | undefined;
   const refresh = () => {
@@ -27,6 +30,10 @@ export function startAutomationConnection(): void {
     if (!session) return;
     void reconcileScheduleLocations(session, session.capabilities).then(undefined, (error: unknown) => {
       if (!(error instanceof CloudDisconnectedError)) reportAutomationError(error);
+    });
+    void showServerConversations(session).then(undefined, (error: unknown) => {
+      // The connection ended or changed meanwhile: the next connection shows the rest.
+      if (!connectionChanged(error)) throw error;
     });
   };
   cloudConnection.subscribe(() => {

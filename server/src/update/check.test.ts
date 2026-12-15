@@ -185,6 +185,27 @@ it('refuses a signed manifest older than the latest accepted one and reports sta
   } finally { dispose(); }
 });
 
+it('reports the latest rollback with every later status, so a computer offline through it is still told', () => {
+  const { store, clock, dispose } = testStore();
+  try {
+    const service = new UpdateService(store, createEventLog(store), '1.0.0');
+    service.offer('1.1.0');
+    expect(service.status()).toEqual({ state: 'available', fromVersion: '1.0.0', toVersion: '1.1.0' });
+    clock.advance(60_000);
+    const at = clock();
+    store.db.prepare("INSERT INTO updates(id,from_version,to_version,state,started_at,finished_at,error) VALUES('rollback','1.0.0','1.1.0','rolledBack',?,?,'healthCheckFailed')")
+      .run(at, at);
+    const lastRollback = { fromVersion: '1.0.0', toVersion: '1.1.0', at, seq: 1 };
+    store.db.prepare("INSERT INTO settings(key,value,updated_at) VALUES('lastRollback',?,?)").run(JSON.stringify(lastRollback), at);
+    expect(service.status()).toEqual({ state: 'rolledBack', fromVersion: '1.0.0', toVersion: '1.1.0', error: 'healthCheckFailed', lastRollback });
+    // A newer release found after the rollback replaces the state, and the rollback is still reported.
+    clock.advance(60_000);
+    expect(service.offer('1.2.0')).toEqual({ state: 'available', fromVersion: '1.0.0', toVersion: '1.2.0', lastRollback });
+    expect(JSON.parse(String(store.db.prepare("SELECT payload FROM events WHERE type='update.status' ORDER BY seq DESC LIMIT 1").get()?.payload)))
+      .toEqual({ state: 'available', fromVersion: '1.0.0', toVersion: '1.2.0', lastRollback });
+  } finally { dispose(); }
+});
+
 it.each(['mobile', 'web'] as const)('refuses update methods from a paired %s device', async type => {
   const { store, dispose } = testStore();
   try {

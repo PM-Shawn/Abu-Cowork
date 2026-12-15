@@ -87,6 +87,10 @@ const conversationItem = z.strictObject({
   locationRevision: uint.optional(),
   status: runState,
   updatedAt: timestamp,
+  // Grows with each change of the conversation on the server (its lines, title, state and time),
+  // whatever the server's clock says: a computer reads its copy again when this differs from the
+  // one it read under the same `dataEpoch`.
+  contentRevision: uint,
   // A queued or waiting cloud task: its place in the queue, or what it waits for, as `run.state`
   // tells them; a computer that missed those events still shows them.
   queuePosition: uint.optional(),

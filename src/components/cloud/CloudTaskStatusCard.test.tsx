@@ -155,7 +155,7 @@ describe('CloudTaskStatus', () => {
   it('shows the reason of a failed run the conversation list reports', () => {
     useCloudTaskStore.getState().link(LOCAL_ID, 'cloud-1', PAIRED.server!.serverId);
     useCloudTaskStore.getState().setConversations([{
-      id: 'cloud-1', title: '整理', location: 'cloud', locationCurrent: true, status: 'failed', updatedAt: 1, reason: 'environmentLost',
+      id: 'cloud-1', title: '整理', location: 'cloud', locationCurrent: true, status: 'failed', updatedAt: 1, contentRevision: 1, reason: 'environmentLost',
     }]);
     renderStatus();
     expect(screen.getByTestId('cloud-task-status')).toHaveTextContent(`出错了${runFailureText('environmentLost')}`);

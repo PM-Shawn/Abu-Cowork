@@ -16,7 +16,7 @@ import { MethodRouter, type MethodContext } from '../link/session';
 import { getSetting } from '../store/settings';
 import { openStore } from '../store/store';
 import { manualClock, testDir } from '../testing/fixtures';
-import { createBackup, listBackups, removeManualBackup, setBackupKey } from './create';
+import { createBackup, listBackups, pruneManualBackups, removeManualBackup, setBackupKey } from './create';
 import { registerBackupSettings, runAutoBackup, setAutoBackup } from './auto';
 import { markBackupChangesSeen, recordBackupChange, unseenBackupChanges } from './changes';
 import { localSpaceMeter, registerManagementSettings, storageUsage } from '../daemon/storage';
@@ -857,6 +857,45 @@ it('keeps seven automatic archives, retries space once and leaves unrelated file
   expect(listBackups(s.store)[0]).toEqual(last);
   expect(readFileSync(other, 'utf8')).toBe('user');
   expect(existsSync(manual.path)).toBe(true);
+});
+
+it('removes a manual backup the computer never took once its answer can no longer be asked for again', async () => {
+  const s = server();
+  await key(s.store);
+  const manual = await createBackup(s.store, 'manual');
+  const auto = await createBackup(s.store, 'auto');
+  s.clock.advance(24 * 3_600_000 - 1);
+  pruneManualBackups(s.store);
+  expect(existsSync(manual.path)).toBe(true);
+  s.clock.advance(1);
+  pruneManualBackups(s.store);
+  expect(existsSync(manual.path)).toBe(false);
+  expect(s.store.db.prepare("SELECT id FROM backups WHERE kind='manual'").all()).toEqual([]);
+  expect(s.store.db.prepare("SELECT bytes FROM storage_usage WHERE scope='backup' AND scope_id='staging'").get()?.bytes).toBe(0);
+  expect(existsSync(auto.path)).toBe(true);
+});
+
+it('keeps the backup made after the server clock went back as the newest one, and drops the oldest', async () => {
+  const s = server();
+  await key(s.store);
+  setAutoBackup(s.store, pc(s.store));
+  const options = { timeZone: 'UTC', onLowSpace: () => {}, onFailed: () => {} };
+  for (let i = 0; i < 7; i++) {
+    await runAutoBackup(s.store, options);
+    s.clock.advance(86_400_000);
+  }
+  const before = listBackups(s.store);
+  expect(before).toHaveLength(7);
+  // The clock is set back by ten days, to the day before the first backup.
+  s.clock.advance(-10 * 86_400_000);
+  await runAutoBackup(s.store, options);
+  const after = listBackups(s.store);
+  expect(after).toHaveLength(7);
+  expect(before.map(backup => backup.id)).not.toContain(after[0].id);
+  expect(after[0].createdAt).toBeGreaterThan(before[0].createdAt);
+  expect(existsSync(after[0].path)).toBe(true);
+  expect(after.slice(1)).toEqual(before.slice(0, 6));
+  expect(existsSync(before[6].path)).toBe(false);
 });
 
 // Root reads a file of mode 0o000, so these failures need another account.

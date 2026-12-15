@@ -23,6 +23,7 @@ import {
   registerManagementSettings, registerStorageMethods, reserveSpace, startStorageMonitor, storageUsage, type EnvironmentUsage, type SpaceMeter,
 } from './storage';
 import { registerDevice } from '../store/devices';
+import { withBackupOperation } from '../backup/operation';
 
 const gib = 2 ** 30;
 const fixtures: ReturnType<typeof testStore>[] = [];
@@ -610,6 +611,56 @@ it.each(['paused', 'reclaimed'] as const)('releases a %s environment before remo
     await cleanDeleted();
     expect(driver.environments.has('one')).toBe(false);
     expect(store.db.prepare("SELECT deleted_at FROM conversations WHERE id='one'").get()?.deleted_at).toBe(store.now());
+  } finally { await runs.halt(); }
+});
+
+it('keeps the files of a deleted conversation while a backup is generated and removes them once it ended', async () => {
+  const { store } = setup();
+  const driver = new LocalEnvDriver(join(store.dataDir, 'testing-environments'));
+  const runs = await RunService.start({
+    store, events: () => createEventLog(store), envDriver: driver, imageVersion: 'test', workerPath: '', resourceDir: store.dataDir,
+    settings: () => ({ revision: 1, settings: {} }), cpus: 2, totalMemoryBytes: 4 * gib, deviceTools: () => [],
+    connectors: () => [], connectorDriver: async () => new LocalConnectorDriver(join(store.dataDir, 'connector-environments')),
+    egress: () => { throw new Error('Unexpected task execution'); },
+  });
+  try {
+    store.db.exec("INSERT INTO conversations(id,title,location,status,created_at,updated_at) VALUES ('one','','cloud','finished',0,0)");
+    const messages = join(store.dataDir, 'conversations/one/messages.jsonl');
+    mkdirSync(join(store.dataDir, 'conversations/one'), { recursive: true });
+    writeFileSync(messages, '{"id":1}\n');
+    const router = new MethodRouter();
+    const cleanDeleted = registerStorageMethods(router, store, runs, driver, localSpaceMeter(store.dataDir));
+    const context = { prepared: undefined } as Parameters<NonNullable<ReturnType<MethodRouter['get']>>>[1];
+    await router.get('conversations.delete')!({ id: 'one', clientRequestId: 'ee76320d-5171-4820-9ca5-8943cc048349' }, context);
+    const filesDeleted = () => store.db.prepare("SELECT files_deleted_at FROM conversations WHERE id='one'").get()?.files_deleted_at;
+
+    // The backup's database copy, taken before the delete, still lists the conversation.
+    const first = Promise.withResolvers<void>();
+    const generating = withBackupOperation(store, () => first.promise);
+    expect(await cleanDeleted()).toBe(0);
+    expect(readFileSync(messages, 'utf8')).toBe('{"id":1}\n');
+    expect(filesDeleted()).toBeNull();
+    first.resolve();
+    await generating;
+
+    // A backup that starts while the environment is released.
+    const second = Promise.withResolvers<void>();
+    let started: Promise<void> | undefined;
+    const destroy = runs.destroyEnvironment.bind(runs);
+    const spy = vi.spyOn(runs, 'destroyEnvironment').mockImplementation(async (...args) => {
+      started ??= withBackupOperation(store, () => second.promise);
+      await destroy(...args);
+    });
+    expect(await cleanDeleted()).toBe(0);
+    expect(readFileSync(messages, 'utf8')).toBe('{"id":1}\n');
+    expect(filesDeleted()).toBeNull();
+    second.resolve();
+    await started;
+    spy.mockRestore();
+
+    expect(await cleanDeleted()).toBe(1);
+    expect(existsSync(messages)).toBe(false);
+    expect(filesDeleted()).toBe(store.now());
   } finally { await runs.halt(); }
 });
 

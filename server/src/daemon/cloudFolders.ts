@@ -3,6 +3,7 @@ import { closeSync, constants, copyFileSync, fchmodSync, fstatSync, futimesSync,
 import { join } from 'node:path';
 import { methods, RpcErrorCode } from '@abu/protocol';
 import type { z } from 'zod';
+import { backupBusy } from '../backup/operation';
 import { environmentId } from '../env/driver';
 import type { MethodRouter } from '../link/session';
 import { RpcFailure } from '../link/rpcFailure';
@@ -84,6 +85,15 @@ export function createCloudFolders(store: Store, transfers: TransferRegistry) {
     }
   }
 
+  /** Removes the files of deleted folders that a backup in progress kept in place. */
+  function removeDeleted(): void {
+    if (backupBusy(store)) return;
+    for (const { id } of store.db.prepare('SELECT id FROM cloud_folders WHERE deleted_at IS NOT NULL').all() as Array<{ id: string }>) {
+      rmSync(workspaceDirectory(store.dataDir, 'cloudFolder', id), { recursive: true, force: true });
+    }
+  }
+
+  removeDeleted();
   const pendingPuts = `SELECT device_id, request_id, folder_id, path, temp_name FROM cloud_folder_puts WHERE state = 'publishing'`;
   for (const put of store.db.prepare(pendingPuts).all() as PublishingPut[]) recoverPut(put);
   // What a put left in staging without a record (the daemon stopped between the copy and the
@@ -123,10 +133,14 @@ export function createCloudFolders(store: Store, transfers: TransferRegistry) {
       if (busy) throw new RpcFailure(RpcErrorCode.invalidParams, 'A task is still using the folder');
       store.db.prepare('UPDATE cloud_folders SET deleted_at = ? WHERE id = ?').run(store.now(), folderId);
       store.db.prepare('DELETE FROM cloud_folder_puts WHERE folder_id = ?').run(folderId);
-      rmSync(root, { recursive: true, force: true });
+      // The database copy of a backup in progress still lists the folder: `removeDeleted` takes
+      // its files once the backup ended.
+      if (!backupBusy(store)) rmSync(root, { recursive: true, force: true });
       rmSync(stagingFolder(folderId), { recursive: true, force: true });
       return { ok: true as const };
     },
+
+    removeDeleted,
 
     async files(folderId: string, path?: string): Promise<FolderFile[]> {
       const root = folderRoot(folderId);

@@ -7,7 +7,8 @@ import { autoCopyDevice, setAutoBackup } from '../daemon/storage';
 import type { Store } from '../store/store';
 import { getSetting } from '../store/settings';
 import { backupEstimate, createBackup, listBackups, removeBackup, setBackupKey, type BackupOptions } from './create';
-import { backupBusy, diskAvailable, sha256 } from './format';
+import { diskAvailable, sha256 } from './format';
+import { backupBusy } from './operation';
 import { markBackupChangesSeen, recordBackupChange, unseenBackupChanges } from './changes';
 import { grantTaskFolders } from '../env/taskFolders';
 

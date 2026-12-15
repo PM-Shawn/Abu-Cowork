@@ -23,14 +23,17 @@ interface DownloadOffer {
   kind: BulkHeader['kind'];
   expiresAt: number;
 }
+/** A file opened read-only whose first `size` bytes are served as long as they hold `sha256`. */
+interface CheckedFile { handle: FileHandle; size: number; sha256: string }
 /**
- * What a download serves: bytes it reads when asked, a staged copy it removes when it ends, or
- * a file opened read-only when it was offered (`handle`), whose `size` bytes are served from
- * that handle as long as they still hold `sha256`, and which is closed when the offer ends.
+ * What a download serves: bytes it reads when asked, a staged copy it removes when it ends, a
+ * file opened read-only when it was offered (`handle`), closed when the offer ends, or a stored
+ * file opened each time it is asked for (`open`), whose offer ends once it was sent whole.
  */
 type Download = DownloadOffer & ({ read: () => Promise<Uint8Array> } | { stagedPath: string; readers: number }
   | { preparing: true }
-  | { handle: FileHandle; size: number; sha256: string; readers: number });
+  | CheckedFile & { readers: number }
+  | { open: () => Promise<CheckedFile>; sent: () => void; serving: number });
 type ServeFrames = (write: (bytes: Uint8Array) => Promise<void>, signal: AbortSignal) => Promise<void>;
 interface LiveFrames extends DownloadOffer { serve: ServeFrames; active: boolean; controller: AbortController }
 
@@ -143,6 +146,17 @@ export class TransferRegistry {
     this.sweep();
     const transferId = randomUUID();
     this.downloads.set(transferId, { deviceId, kind, read, expiresAt: this.now() + TRANSFER_TTL_MS });
+    return transferId;
+  }
+
+  /**
+   * Offers a file kept on disk, opened by `open` each time the device asks for it and streamed
+   * in chunks. Once one request sent it whole the offer ends and `sent` runs.
+   */
+  offerStoredDownload(deviceId: string, kind: BulkHeader['kind'], open: () => Promise<CheckedFile>, sent: () => void): string {
+    this.sweep();
+    const transferId = randomUUID();
+    this.downloads.set(transferId, { deviceId, kind, open, sent, serving: 0, expiresAt: this.now() + TRANSFER_TTL_MS });
     return transferId;
   }
 
@@ -480,6 +494,33 @@ export class TransferRegistry {
         }
         continue;
       }
+      if ('open' in download) {
+        const offered = () => this.downloads.get(header.transferId) === download;
+        let result: 'sent' | 'changed' | 'ended';
+        download.serving++;
+        try {
+          const file = await download.open();
+          try {
+            if (header.offset > file.size) throw new Error('Bulk offset is past the end of the transfer');
+            result = await this.sendChecked(file, header.offset, stream, offered);
+            if (result === 'sent') await stream.finish();
+          } finally {
+            await file.handle.close();
+          }
+        } finally {
+          download.serving--;
+        }
+        if (result === 'ended') return;
+        if (result === 'changed') {
+          connection.close(BULK_CLOSE_CHANGED.code, BULK_CLOSE_CHANGED.reason);
+          return;
+        }
+        if (offered()) {
+          this.downloads.delete(header.transferId);
+          download.sent();
+        }
+        continue;
+      }
       if ('stagedPath' in download) {
         download.readers++;
         try {
@@ -582,7 +623,7 @@ export class TransferRegistry {
    * when the file holds fewer bytes or another digest than it was offered with, 'ended' when the
    * offer ended on the way.
    */
-  private async sendChecked(download: { handle: FileHandle; size: number; sha256: string }, offset: number, stream: LinkStream,
+  private async sendChecked(download: CheckedFile, offset: number, stream: LinkStream,
     offered: () => boolean): Promise<'sent' | 'changed' | 'ended'> {
     const hash = createHash('sha256');
     const bytes = Buffer.alloc(CHUNK);
@@ -715,7 +756,7 @@ export class TransferRegistry {
     const now = this.now();
     for (const [id, cast] of this.screencasts) if (!cast.active && cast.expiresAt <= now) this.closeScreencast(id);
     for (const [id, download] of this.downloads) {
-      if (download.expiresAt > now || ('readers' in download && download.readers > 0)) continue;
+      if (download.expiresAt > now || ('readers' in download && download.readers > 0) || ('serving' in download && download.serving > 0)) continue;
       this.endDownload(id, download);
     }
     for (const [id, upload] of this.uploads) {

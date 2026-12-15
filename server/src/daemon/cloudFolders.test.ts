@@ -6,6 +6,7 @@ import { methods, RpcErrorCode } from '@abu/protocol';
 import { MethodRouter } from '../link/session';
 import { TransferRegistry, TRANSFER_TTL_MS } from '../link/transfers';
 import { testStore } from '../testing/fixtures';
+import { withBackupOperation } from '../backup/operation';
 import { createCloudFolders, registerCloudFolderMethods } from './cloudFolders';
 import { bulkDownload, bulkUpload, memoryBulk, openFileSession, type FileSession, type MemoryBulk } from './testing/fileServer';
 
@@ -70,6 +71,22 @@ describe('cloud folders', () => {
 
     await call('cloudFolders.delete', { folderId, clientRequestId: randomUUID() });
     expect((await call('cloudFolders.list', {})).items).toEqual([]);
+    expect(existsSync(root)).toBe(false);
+  });
+
+  it('keeps the files of a folder deleted while a backup is generated until the backup ended', async () => {
+    const folderId = await create('Contracts');
+    const root = join(fixture.store.dataDir, 'cloud-folders', folderId);
+    expect(await put(folderId, 'clients/acme.md', Buffer.from('signed'))).toEqual({ ok: true });
+    const backup = Promise.withResolvers<void>();
+    const generating = withBackupOperation(fixture.store, () => backup.promise);
+    await call('cloudFolders.delete', { folderId, clientRequestId: randomUUID() });
+    expect((await call('cloudFolders.list', {})).items).toEqual([]);
+    // The backup's database copy, taken before the delete, still lists the folder.
+    expect(readFileSync(join(root, 'clients/acme.md'), 'utf8')).toBe('signed');
+    backup.resolve();
+    await generating;
+    createCloudFolders(fixture.store, new TransferRegistry(fixture.clock, () => available));
     expect(existsSync(root)).toBe(false);
   });
 

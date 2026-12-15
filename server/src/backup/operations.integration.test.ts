@@ -24,7 +24,7 @@ import { getSetting } from '../store/settings';
 import { openStore, type Store } from '../store/store';
 import { testStore } from '../testing/fixtures';
 import { registerBackupOperations } from './operations';
-import { withBackupOperation } from './format';
+import { withBackupOperation } from './operation';
 import { undoPoint } from './undo';
 import { uploadUnlockedBackup } from '../../../src/core/cloud/backupCopy';
 import { createBackup, createPayload, setBackupKey } from './create';
@@ -167,6 +167,57 @@ it('creates one encrypted archive for concurrent retries and serves its verified
     expect((await link.read()).error.code).toBe(-32003);
   } finally { await link.close(); dispose(); }
 });
+
+/** Bytes gzip cannot shrink, the same in every run: a chain of SHA-256 digests. */
+function incompressible(size: number): Buffer {
+  const bytes = Buffer.alloc(size);
+  let block = createHash('sha256').update('backup').digest();
+  for (let offset = 0; offset < size; offset += block.length) {
+    block.copy(bytes, offset);
+    block = createHash('sha256').update(block).digest();
+  }
+  return bytes;
+}
+
+/** Serves one bulk stream asking for `transferId` and returns what was written to it. */
+async function download(transfers: TransferRegistry, deviceId: string, transferId: string): Promise<Buffer> {
+  const replies: Uint8Array[] = [];
+  const header = Buffer.from(JSON.stringify({ kind: 'backup', transferId, offset: 0 }) + '\n');
+  // The registry reuses its read buffer for the next chunk once a write returns.
+  const stream = { read: async () => header, write: async (bytes: Uint8Array) => { replies.push(Buffer.from(bytes)); }, finish: async () => {} };
+  const end = new Error('finished');
+  let served = false;
+  await expect(transfers.serve({ acceptBi: async () => {
+    if (served) throw end;
+    served = true;
+    return stream;
+  }, close: () => { throw new Error('unexpected close'); } }, deviceId, () => {})).rejects.toBe(end);
+  return Buffer.concat(replies);
+}
+
+it('streams a backup larger than 16 MiB to the computer and removes it from the server once it was sent', async () => {
+  const { store, dispose } = testStore();
+  const device = pair(store);
+  setBackupKey(store, request.params.recipient, request.params.identityFile);
+  mkdirSync(join(store.dataDir, 'workspaces/large'), { recursive: true });
+  writeFileSync(join(store.dataDir, 'workspaces/large/data.bin'), incompressible(17 * 1024 * 1024));
+  const link = await connected(store, device);
+  try {
+    link.send('backup.create', { clientRequestId: requestId });
+    const offer = methods['backup.create'].result.parse((await link.read()).result);
+    expect(offer.size).toBeGreaterThan(16 * 1024 * 1024);
+    const archive = join(store.dataDir, 'backups/staging', offer.id + '.abubackup');
+    expect(existsSync(archive)).toBe(true);
+    const sent = await download(link.transfers, device.deviceId, offer.transferId);
+    expect(sent.length).toBe(offer.size);
+    expect(createHash('sha256').update(sent).digest('hex')).toBe(offer.sha256);
+    expect(existsSync(archive)).toBe(false);
+    expect(store.db.prepare('SELECT COUNT(*) AS n FROM backups').get()?.n).toBe(0);
+    expect(store.db.prepare("SELECT bytes FROM storage_usage WHERE scope='backup' AND scope_id='staging'").get()?.bytes).toBe(0);
+    link.send('backup.download', { id: offer.id });
+    expect((await link.read()).error.code).toBe(-32004);
+  } finally { await link.close(); dispose(); }
+}, 30_000);
 
 it('only offers an automatic archive to the computer selected for copies', async () => {
   const { store, dispose } = testStore();

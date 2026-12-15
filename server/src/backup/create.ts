@@ -22,9 +22,11 @@ import { getSetting, setSetting } from '../store/settings';
 import { SCHEMA_VERSION, type Store } from '../store/store';
 import {
   allowedMember, backupReadFailure, checkLink, dataSize, diskAvailable, entryOverhead, hashFile, inTaskFolder, verifyResolvedLink,
-  measureBackupUsage, outerMembers, payloadRoots, requireSpace, sha256, specialType, stagingMarker, tarMember, withBackupOperation,
+  measureBackupUsage, outerMembers, payloadRoots, requireSpace, sha256, specialType, stagingMarker, tarMember,
   type Member, type Skipped,
 } from './format';
+import { backupBusy, withBackupOperation } from './operation';
+import { IDEMPOTENCY_TTL_MS } from '../link/idempotency';
 import { version } from '../../../package.json';
 
 export interface BackupOptions {
@@ -77,6 +79,40 @@ export function removeBackup(store: Store, id: string, kind: BackupKind): void {
 }
 
 export function removeManualBackup(store: Store, id: string): void { removeBackup(store, id, 'manual'); }
+
+/**
+ * Removes manual backups the computer never took within the time its `backup.create` answer is
+ * kept (`IDEMPOTENCY_TTL_MS`): after it, the computer can no longer ask for them.
+ */
+export function pruneManualBackups(store: Store): void {
+  if (backupBusy(store)) return;
+  const expired = store.db.prepare("SELECT id FROM backups WHERE kind='manual' AND created_at <= ?").all(store.now() - IDEMPOTENCY_TTL_MS);
+  for (const { id } of expired as { id: string }[]) removeManualBackup(store, id);
+}
+
+/**
+ * Called at startup, before any backup runs. An archive is renamed into place before its record
+ * is written and removed before its record is deleted, so a stop in between leaves an archive
+ * without a record or a record without an archive.
+ */
+export function reconcileBackups(store: Store): void {
+  for (const kind of ['auto', 'manual'] as const) {
+    const area = join(store.dataDir, 'backups', kind === 'auto' ? 'auto' : 'staging');
+    const rows = store.db.prepare('SELECT id, path FROM backups WHERE kind=?').all(kind) as { id: string; path: string }[];
+    for (const row of rows) {
+      if (row.path !== backupPath(store, kind, row.id)) throw new Error('Invalid backup path');
+      if (!existsSync(row.path)) store.db.prepare('DELETE FROM backups WHERE id=?').run(row.id);
+    }
+    const recorded = new Set(rows.map(row => row.path));
+    if (existsSync(area)) {
+      for (const name of readdirSync(area)) {
+        const path = join(area, name);
+        if (name.endsWith('.abubackup') && !recorded.has(path)) rmSync(path, { force: true });
+      }
+    }
+    measureBackupUsage(store, kind === 'auto' ? 'auto' : 'staging');
+  }
+}
 
 function captureRunFiles(store: Store, db: DatabaseSync, directory: string): void {
   const copy = (file: string) => {
@@ -297,7 +333,10 @@ async function writeBackup(store: Store, kind: BackupKind, options: BackupOption
   if (typeof serverId !== 'string' || !serverId) throw new Error('Missing server identity');
   await grantTaskFolders(store.dataDir);
   requireSpace((options.availableBytes ?? diskAvailable)(store.dataDir), backupEstimate(store));
-  const id = randomUUID(), createdAt = store.now();
+  // Later backups sort as newer even after the server clock was set back: the seven automatic
+  // backups kept and the one the computer copies are chosen by this time.
+  const latest = store.db.prepare('SELECT MAX(created_at) AS latest FROM backups WHERE kind=?').get(kind)?.latest;
+  const id = randomUUID(), createdAt = Math.max(store.now(), typeof latest === 'number' ? latest + 1 : 0);
   const path = backupPath(store, kind, id);
   const area = join(store.dataDir, 'backups', kind === 'auto' ? 'auto' : 'staging');
   mkdirSync(area, { recursive: true, mode: 0o700 });

@@ -10,13 +10,11 @@ import type { TransferRegistry } from '../link/transfers';
 import { getDevice } from '../store/devices';
 import type { Store } from '../store/store';
 import { autoCopyDevice } from './auto';
-import { createBackup, getBackup, type BackupRecord } from './create';
+import { createBackup, getBackup, removeManualBackup, type BackupRecord } from './create';
+import { backupBusy } from './operation';
 import { checkRestoreSpace, restoreBackup, undoRestore, type RestoreLifecycle } from './restore';
 import { BackupVerificationError } from './verify';
 import { grantTaskFolders } from '../env/taskFolders';
-
-/** The byte-array transport reads the complete offer into memory. */
-const MAX_BUFFERED_BACKUP = 16 * 1024 * 1024;
 
 /** Only fixed reasons may cross RPC. Archive entries and parser diagnostics can include private paths. */
 function verificationReason(error: Error): string | undefined {
@@ -32,25 +30,26 @@ function verificationReason(error: Error): string | undefined {
   }
 }
 
+/**
+ * Streams the archive from disk, checked against its recorded digest. A manual backup lives in
+ * staging only until the computer has it: once sent whole, it is removed from the server.
+ */
 function offerDownload(store: Store, transfers: TransferRegistry, deviceId: string, backup: BackupRecord) {
-  if (backup.size > MAX_BUFFERED_BACKUP) {
-    throw new RpcFailure(RpcErrorCode.invalidParams, 'Backups larger than 16 MiB require a streaming backup transfer');
-  }
-  const transferId = transfers.offerDownload(deviceId, 'backup', async () => {
+  const transferId = transfers.offerStoredDownload(deviceId, 'backup', async () => {
     if (backup.kind === 'auto' && autoCopyDevice(store) !== deviceId) throw new RpcFailure(RpcErrorCode.notFound, 'Unknown backup');
-    const file = await open(backup.path, constants.O_RDONLY | constants.O_NOFOLLOW);
-    try {
-      const stat = await file.stat();
-      if (!stat.isFile() || stat.size !== backup.size) throw new Error('Backup file size mismatch');
-      const bytes = Buffer.alloc(backup.size);
-      let offset = 0;
-      while (offset < bytes.length) {
-        const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, offset);
-        if (!bytesRead) throw new Error('Incomplete backup file');
-        offset += bytesRead;
-      }
-      return bytes;
-    } finally { await file.close(); }
+    const handle = await open(backup.path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.size !== backup.size) {
+      await handle.close();
+      throw new Error('Backup file size mismatch');
+    }
+    return { handle, size: backup.size, sha256: backup.sha256 };
+  }, () => {
+    // A restore or a backup in progress, or another download that already ended, leaves it to
+    // `pruneManualBackups`.
+    if (backup.kind === 'manual' && !backupBusy(store) && store.db.prepare('SELECT 1 FROM backups WHERE id=?').get(backup.id)) {
+      removeManualBackup(store, backup.id);
+    }
   });
   return { id: backup.id, createdAt: backup.createdAt, size: backup.size, sha256: backup.sha256,
     fileName: 'Abu-' + backup.id + '.abubackup', transferId, kind: 'backup' as const, offset: 0 };

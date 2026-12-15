@@ -19,9 +19,8 @@ import { mergeSnapshotDevices } from './devices';
 import { RpcErrorCode } from '@abu/protocol';
 import { RpcFailure } from '../link/rpcFailure';
 import { adoptRestoredFolders, grantTaskFolders } from '../env/taskFolders';
-import {
-  backupBusy, dataSize, diskAvailable, measureBackupUsage, payloadRoots, requireSpace, stagingMarker, withBackupOperation,
-} from './format';
+import { dataSize, diskAvailable, measureBackupUsage, payloadRoots, requireSpace, stagingMarker } from './format';
+import { backupBusy, withBackupOperation } from './operation';
 import { latestUndo, undoDirectory, undoPoint } from './undo';
 import { BackupVerificationError, unpackPayload, verifyBackup } from './verify';
 import { version } from '../../../package.json';
@@ -86,7 +85,11 @@ export function recoverRestore(dataDir: string): void {
   }
 }
 
-function switchData(dataDir: string, staged: string): () => void {
+/**
+ * Puts the staged data in place and keeps the pending marker: until `commit`, a power loss
+ * returns the data from before the restore at the next start. `recover` returns it now.
+ */
+function switchData(dataDir: string, staged: string): { commit(): void; recover(): void } {
   const previous = join(dataDir, previousName);
   const pending = join(dataDir, pendingName);
   if (existsSync(pending)) throw new Error('A previous restore requires recovery');
@@ -103,16 +106,22 @@ function switchData(dataDir: string, staged: string): () => void {
       if (old.includes(root)) move(live, join(previous, root));
       if (existsSync(next)) move(next, live);
     }
-    rmSync(pending);
-    syncDir(dataDir);
     complete = true;
   } finally {
     if (!complete) recoverPendingRestore(dataDir);
   }
-  return () => {
-    writeFileSync(marker, JSON.stringify(old), { mode: 0o600, flush: true });
-    move(marker, pending);
-    recoverPendingRestore(dataDir);
+  return {
+    commit: () => {
+      rmSync(pending);
+      syncDir(dataDir);
+    },
+    recover: () => {
+      if (!existsSync(pending)) {
+        writeFileSync(marker, JSON.stringify(old), { mode: 0o600, flush: true });
+        move(marker, pending);
+      }
+      recoverPendingRestore(dataDir);
+    },
   };
 }
 
@@ -254,14 +263,16 @@ async function restore(store: Store, lifecycle: RestoreLifecycle, archive?: { fi
         if (archive) await saveUndo(store, work);
         epoch = prepareRestoreDatabase(store, staged, !archive, lifecycle.onPrepared);
         store.close();
-        recover = switchData(dir, staged);
+        const switched = switchData(dir, staged);
         // The restored task and cloud folders were written as the server account; tasks get them
-        // back as their own. If that fails, the data from before the restore returns.
+        // back as their own. If that fails or the power goes meanwhile, the data from before the
+        // restore returns.
         try { await adoptRestoredFolders(dir); } catch (error) {
-          recover();
-          recover = undefined;
+          switched.recover();
           throw error;
         }
+        switched.commit();
+        recover = switched.recover;
       } finally {
         let restarted = false;
         try { await lifecycle.restart(); restarted = true; }

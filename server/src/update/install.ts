@@ -41,6 +41,20 @@ export function pruneOldVersions(install: string, healthyAt: number, now: number
   }
 }
 
+/**
+ * Removes the data snapshots of updates the supervisor committed. A snapshot is needed only while
+ * an update is `activating` or `pending`: until then a rollback restores it. `updateSnapshot`
+ * writes the snapshot and the marker in one synchronous step, so no snapshot in use is seen here
+ * without its marker.
+ */
+export function pruneUpdateSnapshots(data: string): void {
+  const update = join(data, 'update');
+  if (!existsSync(update) || existsSync(join(update, 'pending')) || existsSync(join(update, 'activating'))) return;
+  for (const name of readdirSync(update)) {
+    if (/^\.?snapshot-/u.test(name) || name.startsWith('.pending-')) rmSync(join(update, name), { recursive: true, force: true });
+  }
+}
+
 /** The daemon has stopped dispatching runs before taking this snapshot. */
 export function updateSnapshot(store: Store, from: string, to: string): string {
   versionId(from);

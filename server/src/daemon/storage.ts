@@ -16,6 +16,7 @@ import { grantTaskFolder } from '../env/taskFolders';
 import type { RunService } from './runs';
 import { slotCount } from './queue';
 import { undoPoint } from '../backup/undo';
+import { backupBusy } from '../backup/operation';
 import { recordBackupChange } from '../backup/changes';
 import { rejectReservedConversationId } from './workspaces';
 
@@ -546,12 +547,18 @@ export function registerStorageMethods(
     return { ok: true };
   });
   const cleaning = new Set<string>();
+  // Conversations whose files a backup that started meanwhile still reads: the next sweep removes them.
+  const deferred = new Set<string>();
   const remove = async (id: string) => {
     const runs = currentService();
     await runs.detachEnvironment(id);
     await runs.destroyEnvironment(id, driver);
     const row = store.db.prepare('SELECT id, workspace_kind, workspace_id FROM conversations WHERE id=?').get(id) as Conversation;
     if (row.workspace_kind !== 'cloudFolder') await grantTaskFolder(store.dataDir, 'workspaces', row.workspace_id ?? id);
+    if (backupBusy(store)) {
+      deferred.add(id);
+      return;
+    }
     deleteConversationFiles(store, id, driver);
   };
   const cleanup = cleanupWithRetry(store, 'Removing deleted conversation failed');
@@ -566,9 +573,11 @@ export function registerStorageMethods(
         return false;
       }
       if (runs.hasLiveAttempt(id)) return false;
+      // The database copy of a backup in progress may still list this conversation and its files.
+      if (backupBusy(store)) return false;
       cleaning.add(id);
       try {
-        return await cleanup.run(id, remove);
+        return await cleanup.run(id, remove) && !deferred.delete(id);
       } finally {
         cleaning.delete(id);
         // A try that failed waits for its next one; the measurement goes on and counts the files still there.

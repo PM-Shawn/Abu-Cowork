@@ -99,11 +99,12 @@ export interface CallOptions {
 }
 
 /**
- * How long a request for the conversation list or a part of a conversation's copy waits for its
- * answer. One that gets none fails by itself; the connection stays, and a late answer is dropped.
+ * How long a request for the conversation list, a part of a conversation's copy or a part of a
+ * conversation moving back to this computer waits for its answer. One that gets none fails by
+ * itself; the connection stays, and a late answer is dropped.
  */
 export const COPY_REQUEST_TIMEOUT_MS = 60_000;
-const COPY_REQUESTS: ReadonlySet<RpcMethod> = new Set(['conversations.list', 'handoff.readCopy']);
+const COPY_REQUESTS: ReadonlySet<RpcMethod> = new Set(['conversations.list', 'handoff.readCopy', 'handoff.pending.read']);
 
 export class CloudRequestTimeoutError extends Error {
   readonly method: RpcMethod;

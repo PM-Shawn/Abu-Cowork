@@ -994,8 +994,10 @@ async function takeBack(host: CloudTaskDeps, id: string, item: ListedConversatio
   };
   if (deleted || !meta) {
     // The server deleted a conversation this computer sent to the cloud: its copy here goes too,
-    // by the rule of `deleteCopyOfDeleted`, which reads the copy's entry itself.
-    const copyOfDeleted = deleted && !unreceived && sent?.serverId === host.serverId && sent.deviceId === host.deviceId;
+    // by the rule of `deleteCopyOfDeleted`, which reads the copy's entry itself. A move whose
+    // answer never arrived counts: only a conversation in the cloud is deleted by another device,
+    // and a delete of this computer takes the entry here with it.
+    const copyOfDeleted = deleted && (unreceived !== undefined || (sent?.serverId === host.serverId && sent.deviceId === host.deviceId));
     const cloudId = serverConversationId(id, host.serverId);
     // A delete of this computer that is under way does what is left here itself: it stops the
     // background commands of the conversation before it deletes it, and keeps what it needs for that.
@@ -1198,7 +1200,9 @@ async function recoverPending(host: CloudTaskDeps, checkingOutgoing: boolean): P
   for (const [id, move] of missing) {
     if (useHandoffStore.getState().incoming[id]?.requestId !== move.requestId) continue;
     if (useHandoffStore.getState().installed[id]?.requestId === move.requestId) continue;
-    if (move.serverId !== host.serverId || move.deviceId !== host.deviceId) continue;
+    // A move back asked for under an earlier pairing with this server never comes: the server
+    // moves a conversation only to the device that asks under the current pairing.
+    if (move.serverId !== host.serverId) continue;
     if (requests.get(id) === move.requestId) requests.delete(id);
     readyPackages.delete(id);
     localMoveBackRequests.delete(move.requestId);

@@ -344,6 +344,21 @@ it('keeps a new cloud task as a conversation in the cloud and moves it back to t
   expect(useHandoffStore.getState().serverConversations.notes).toEqual({ serverId: 'server', conversationId: cloudId });
 });
 
+it('drops a move back this computer asked for before it was paired with the same server again, so it can be asked for again', async () => {
+  useChatStore.setState({ conversationIndex: { notes: { ...env.meta, readOnly: true } } });
+  useHandoffStore.setState({ incoming: { notes: { serverId: 'server', deviceId: 'removed', requestId: 'request' } } });
+  env.call.mockImplementation(async (method: string) => {
+    if (method === 'conversations.list') return { items: [{ id: 'notes', location: 'cloud', locationCurrent: true }], deletedIds: [], deletedCursor: 0 };
+    if (method === 'handoff.pending') return { items: [], nextAfter: null };
+    return { ok: true };
+  });
+
+  await resumePendingHandoffs();
+
+  expect(useHandoffStore.getState().incoming).toEqual({});
+  expect(useHandoffStore.getState().conversations.notes).toBe('cloud');
+});
+
 it('rejects a recovered move that this computer never requested', async () => {
   const ready = { ...readyFixture.params.payload, conversationId: 'notes', deviceId: 'office', changes: [],
     package: { ...readyFixture.params.payload.package, files: packetFiles() } };
@@ -410,6 +425,35 @@ it('deletes the read-only copy of a conversation it sent to the cloud once the s
   expect(Object.keys(useChatStore.getState().conversationIndex).sort()).toEqual(['local', 'written']);
   expect(useHandoffStore.getState().sent).toEqual({});
   expect(useHandoffStore.getState().serverConversations).toEqual({});
+});
+
+it('deletes the read-only copy of a conversation whose move to the cloud got no answer here and that another computer deleted there', async () => {
+  const entries = { moved: { ...env.meta, id: 'moved', readOnly: true } };
+  env.loadIndex.mockResolvedValue({ version: 1, entries });
+  useChatStore.setState({ conversationIndex: entries });
+  useHandoffStore.setState({ outgoing: { moved: { serverId: 'server', deviceId: 'office', requestId: 'request', queuedInputs: [], locationRevision: 0 } } });
+  // The server took the move, then another computer deleted the conversation in the cloud.
+  env.call.mockImplementation(async (method: string) => {
+    if (method === 'handoff.settle') return { state: 'abandoned' };
+    if (method === 'conversations.list') return { items: [], deletedIds: ['moved'], deletedCursor: 1 };
+    if (method === 'handoff.pending') return { items: [], nextAfter: null };
+    return { ok: true };
+  });
+  const stops: unknown[] = [];
+  vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+    if (cmd === 'background_command_stop_conversation') stops.push(args);
+    return null;
+  });
+  try {
+    await resumePendingHandoffs();
+
+    expect(stops).toEqual([{ conversationId: 'moved' }]);
+    expect(env.deleteConversationFiles).toHaveBeenCalledWith('moved', { strict: true });
+    expect(useChatStore.getState().conversationIndex).toEqual({});
+    expect(useHandoffStore.getState().outgoing).toEqual({});
+  } finally {
+    vi.mocked(invoke).mockReset();
+  }
 });
 
 it('deletes the read-only copy of a conversation deleted in the cloud that only the index on disk lists', async () => {

@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CloudHostError } from './bridge';
-import { CLOSE_REMOVED, CloudClient, CloudRequestWithdrawnError, type CloudLink, type PairedServer } from './client';
+import {
+  CLOSE_REMOVED, CloudClient, CloudRequestTimeoutError, CloudRequestWithdrawnError, COPY_REQUEST_TIMEOUT_MS, type CloudLink, type PairedServer,
+} from './client';
 import { scriptedConnection, scriptedServer, type ScriptedReply } from '@/test/cloudLink';
 import { useHandoffStore } from './handoffStore';
 import hello from '../../../protocol/fixtures/v1/session.hello.response.json';
@@ -175,6 +177,30 @@ describe('CloudConnection', () => {
       await vi.waitFor(() => expect(connection.getSnapshot().status).toBe('unpaired'));
       expect(useHandoffStore.getState().sent).toEqual({ plans: { ...move, serverId: 'another-server' } });
     } finally { connection.stop(); useHandoffStore.setState({ sent: {} }); }
+  });
+
+  it('ends a read of a conversation moving back that the server never answers after its wait, and keeps the connection', async () => {
+    const helloReply = Promise.withResolvers<string[]>();
+    const closed = Promise.withResolvers<{ closeCode: null }>();
+    let greeted = false;
+    const client = new CloudClient({ server: SERVER, appVersion: '1', platform: 'darwin', onReset: () => {},
+      cursor: { load: () => null, save: () => {} }, transport: { open: async () => ({
+        send: async (line: string) => {
+          const request = JSON.parse(line);
+          if (request.method === 'session.hello') helloReply.resolve([JSON.stringify({ ...hello, id: request.id })]);
+        },
+        read: () => { if (greeted) return closed.promise; greeted = true; return helloReply.promise; },
+        close: () => closed.resolve({ closeCode: null }),
+      }) } });
+    await client.connect();
+    const read = client.call('handoff.pending.read', { conversationId: 'c1', requestId: '00000000-0000-4000-8000-000000000001', offset: 0 })
+      .then(() => undefined, (error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(COPY_REQUEST_TIMEOUT_MS - 1);
+    expect(client.state).toBe('connected');
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await read).toBeInstanceOf(CloudRequestTimeoutError);
+    expect(client.state).toBe('connected');
+    client.close();
   });
 
   it('rejects the pending caller when its reply fails schema validation', async () => {

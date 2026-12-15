@@ -13,6 +13,7 @@ import { LABS_APPS } from '@/core/labs/registry';
 import { DEFAULT_APP_CONFIG } from '@/data/defaultAppConfig';
 import { GENERAL_APP_ID, type AppDefinition } from '@/types/app';
 import { cloudConnection } from '@/core/cloud/connection';
+import { useCloudTaskStore, type CloudConversationState } from '@/stores/cloudTaskStore';
 
 // The sidebar's main navigation carries ONE entry for the Extensions view —
 // 「扩展」 / "Extensions" — which replaced the retired 工具箱 / Toolbox. This
@@ -329,6 +330,81 @@ describe('Sidebar — Recents row menu', () => {
       expect(screen.queryByRole('menu')).toBeNull();
       await waitFor(() => expect(handoff.handoffToCloud).toHaveBeenCalledExactlyOnceWith('c1'));
       expect(chat.state.switchConversation).not.toHaveBeenCalled();
+    });
+
+    describe('the conversations of another computer paired with the same server', () => {
+      const mirror = (id: string, title: string, updatedAt: number, owner: Partial<CloudConversationState> = {}): CloudConversationState => ({
+        id, title, updatedAt, location: 'device', status: 'finished', serverId: 'server', listRevision: 1,
+        deviceId: 'home', deviceName: '老张的台式机', remoteControl: 'disabled', ...owner,
+      });
+      const listedUnder = { serverId: 'server', deviceId: 'office', dataEpoch: 'epoch-1' };
+      const rowTexts = () => [...document.querySelectorAll('[data-conversation-row]')].map((row) => row.textContent);
+      beforeEach(() => {
+        vi.spyOn(cloudConnection, 'connectionClock').mockReturnValue({ hello: { dataEpoch: 'epoch-1' } as never, correction: 0 });
+      });
+      afterEach(() => useCloudTaskStore.setState({ conversations: {}, links: {}, listedUnder: undefined }));
+
+      it('lists each among the tasks by its last change, naming that computer, and opens it without a menu', async () => {
+        resetChat({ conversationIndex: { c1: { ...CONVERSATION, lastUserMessageAt: 500 } } });
+        useCloudTaskStore.setState({
+          listedUnder,
+          conversations: {
+            m1: mirror('m1', 'Client list', 900),
+            m2: mirror('m2', 'Old notes', 100),
+            // This computer's own conversation on the server, a cloud task and one of another server are no other computer's.
+            own: mirror('own', 'Synced here', 950, { deviceId: 'office', deviceName: 'Office' }),
+            task: mirror('task', 'In the cloud', 950, { location: 'cloud', deviceId: undefined, deviceName: undefined }),
+            elsewhere: mirror('elsewhere', 'Other server', 950, { serverId: 'old-server' }),
+          },
+        });
+        const user = userEvent.setup();
+        renderSidebar();
+        const rows = [...document.querySelectorAll<HTMLElement>('[data-conversation-row]')];
+        expect(rows.map((row) => row.textContent)).toEqual([
+          'Client list老张的台式机', expect.stringContaining('Quarterly summary'), 'Old notes老张的台式机',
+        ]);
+        expect(within(rows[0]).queryByRole('button', { name: '更多操作' })).toBeNull();
+        await user.click(rows[0]);
+        expect(chat.state.switchConversation).toHaveBeenCalledExactlyOnceWith('m1');
+        expect(useSettingsStore.getState().viewMode).toBe('chat');
+      });
+
+      it('leaves out one this computer holds a conversation of its own for', () => {
+        resetChat({ conversationIndex: { local: { id: 'local', title: 'Moved here', createdAt: 1, messageCount: 1 } } });
+        useCloudTaskStore.setState({
+          listedUnder,
+          conversations: {
+            m1: mirror('m1', 'Client list', 900), local: mirror('local', 'Moved here', 900), m2: mirror('m2', 'Client notes', 800),
+          },
+          links: { mine: { cloudId: 'm1', serverId: 'server' } },
+        });
+        renderSidebar();
+        expect(rowTexts()).toEqual(['Client notes老张的台式机', expect.stringContaining('Moved here')]);
+      });
+
+      it('shows none until the list is read again after this computer is paired again or the server data is restored', () => {
+        resetChat();
+        useCloudTaskStore.setState({ listedUnder, conversations: { m1: mirror('m1', 'Client list', 900) } });
+        const shown = () => {
+          const { unmount } = renderSidebar();
+          const texts = rowTexts();
+          unmount();
+          return texts;
+        };
+        expect(shown()).toEqual(['Client list老张的台式机']);
+        // Paired again, this computer is a new device of the server.
+        vi.mocked(cloudConnection.getSnapshot).mockReturnValue({
+          status: 'connected', server: { deviceId: 'office-again', serverId: 'server', serverName: '我的服务器', serverEndpointId: 'e1' }, revision: 2,
+        });
+        expect(shown()).toEqual([]);
+        useCloudTaskStore.setState({ listedUnder: { ...listedUnder, deviceId: 'office-again' } });
+        expect(shown()).toEqual(['Client list老张的台式机']);
+        // A backup restored on the server starts another data epoch.
+        vi.mocked(cloudConnection.connectionClock).mockReturnValue({ hello: { dataEpoch: 'epoch-2' } as never, correction: 0 });
+        expect(shown()).toEqual([]);
+        useCloudTaskStore.setState({ listedUnder: { ...listedUnder, deviceId: 'office-again', dataEpoch: 'epoch-2' } });
+        expect(shown()).toEqual(['Client list老张的台式机']);
+      });
     });
   });
 

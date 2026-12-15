@@ -19,6 +19,11 @@ const MAX_LINE_BYTES = 16 * 1024 * 1024;
 export const CloseCode = { normal: 0, notPaired: 4001, removed: 4002, protocol: 4003, shutdown: 4004 } as const;
 /** How long a session that ends itself waits for the device to read its last reply. */
 const ENDING_GRACE_MS = 250;
+/**
+ * A computer renews its presence every 20 s; one not renewed for this long is offline. A timer counts
+ * it, so a change of the server's clock moves nothing.
+ */
+const PRESENCE_TTL_MS = 60_000;
 
 export interface ServerVersions {
   serverVersion: string;
@@ -147,12 +152,16 @@ export class MethodRouter {
   }
 }
 
+/** Whether a computer takes remote control now (「允许远程控制这台电脑」), as other devices see it. */
+export type ControlState = 'allowed' | 'disabled' | 'offline';
+
 /** Open sessions by device, so removing a device closes its connections at once. */
 export class SessionRegistry {
   private readonly byDevice = new Map<string, Set<Session>>();
   private readonly bulk = new Map<string, Set<LinkConnection>>();
   private readonly activities = new Map<() => void, Promise<void>>();
   private readonly forwarded = new Set<LinkConnection>();
+  private readonly toldControl = new Map<string, Exclude<ControlState, 'offline'>>();
   private draining = false;
 
   private readonly trialPending?: () => boolean;
@@ -217,13 +226,35 @@ export class SessionRegistry {
     return [...this.byDevice.values()].flatMap((sessions) => [...sessions]);
   }
 
-  remoteSession(deviceId: string): Session | undefined {
-    return [...this.byDevice.get(deviceId) ?? []].findLast(session => session.acceptsRemoteControl());
+  /**
+   * The newest open connection of `deviceId`: a computer that connected again speaks through it,
+   * also while an earlier connection of it has not closed yet.
+   */
+  private newestSession(deviceId: string): Session | undefined {
+    return [...this.byDevice.get(deviceId) ?? []].findLast(session => session.open);
   }
 
-  controlState(deviceId: string): 'allowed' | 'disabled' | 'offline' {
-    if (this.remoteSession(deviceId)) return 'allowed';
-    return [...this.byDevice.get(deviceId) ?? []].some(session => session.hasCurrentPresence()) ? 'disabled' : 'offline';
+  remoteSession(deviceId: string): Session | undefined {
+    const session = this.newestSession(deviceId);
+    return session?.acceptsRemoteControl() ? session : undefined;
+  }
+
+  controlState(deviceId: string): ControlState {
+    const session = this.newestSession(deviceId);
+    if (!session?.hasCurrentPresence()) return 'offline';
+    return session.acceptsRemoteControl() ? 'allowed' : 'disabled';
+  }
+
+  /**
+   * The `controlState` of `deviceId` when it differs from the one last told for that device
+   * (offline at first), else undefined; the state returned counts as told.
+   */
+  controlChange(deviceId: string): ControlState | undefined {
+    const state = this.controlState(deviceId);
+    if (state === (this.toldControl.get(deviceId) ?? 'offline')) return undefined;
+    if (state === 'offline') this.toldControl.delete(deviceId);
+    else this.toldControl.set(deviceId, state);
+    return state;
   }
 
   connectedDeviceIds(): Set<string> {
@@ -289,7 +320,8 @@ export class Session {
   private unsubscribe: (() => void) | undefined;
   private closed = false;
   private ending = false;
-  private presenceAt: number | null = null;
+  /** Set while the last presence is current: until it is renewed or `PRESENCE_TTL_MS` passes. */
+  private presenceExpiry: NodeJS.Timeout | undefined;
   private requestSequence = 0;
   private readonly requests = new Map<string, { resolve(value: unknown): void; reject(reason: Error): void }>();
   private readonly lateReplies = new Map<string, (value: unknown) => void>();
@@ -298,13 +330,31 @@ export class Session {
   /** Aborts when this connection is over: closed by either side, ended, or its device removed. */
   get ended(): AbortSignal { return this.over.signal; }
 
+  /** Not closed, ended or being removed. */
+  get open(): boolean {
+    return !this.closed && !this.ending;
+  }
+
   acceptsRemoteControl(): boolean {
     return this.hasCurrentPresence() && this.presence.allowRemoteControl;
   }
 
   hasCurrentPresence(): boolean {
-    return this.device.type === 'desktop' && this.greeted && !this.closed && !this.ending &&
-      this.presenceAt !== null && this.deps.store.now() - this.presenceAt < 60_000;
+    return this.device.type === 'desktop' && this.greeted && this.open && this.presenceExpiry !== undefined;
+  }
+
+  /**
+   * Tells the devices connected now when this computer starts or stops taking remote control, or
+   * goes offline (`device.remoteControlChanged`), so a conversation of it open on another device
+   * shows whether it can be continued there. The event is not kept: a device that connects later
+   * reads the state from the lists. Nothing is told while the server stops or restores a backup, or
+   * has its store shut (the devices connect again after that); the next change is then told against
+   * the state told last.
+   */
+  publishControlChange(): void {
+    if (this.deps.registry.quiescing || !this.deps.store.db.isOpen) return;
+    const remoteControl = this.deps.registry.controlChange(this.device.deviceId);
+    if (remoteControl) this.deps.events.publishEvent('device.remoteControlChanged', null, { deviceId: this.device.deviceId, remoteControl });
   }
 
   async requestDevice<M extends 'localStep.run' | Extract<RpcMethod, `remote.${string}`>>(method: M, params: Params<M>,
@@ -391,8 +441,12 @@ export class Session {
     for (const request of this.requests.values()) request.reject(Object.assign(new Error('Computer disconnected before answering'), { code: WORKER_ERROR_CODES.outcomeUnknown }));
     if (this.greeted && !this.deps.registry.quiescing && this.deps.store.db.isOpen) touchDevice(this.deps.store, this.device.deviceId, true);
     this.unsubscribe?.();
+    clearTimeout(this.presenceExpiry);
+    this.presenceExpiry = undefined;
     this.closed = true;
     this.over.abort();
+    // A closed session takes no remote control: the computer may now be offline.
+    this.publishControlChange();
   }
 
   /**
@@ -446,12 +500,19 @@ export class Session {
           ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`)
           .run('computer-tool:' + this.device.deviceId, JSON.stringify(params.computerTool), this.device.deviceId, this.deps.store.now());
       }
-      this.presenceAt = this.deps.store.now();
       this.presence = {
         active: params.active,
         foregroundConversationId: params.foregroundConversationId ?? null,
         allowRemoteControl: params.allowRemoteControl ?? false,
       };
+      // A presence that is not renewed ends: the computer is then offline to the other devices.
+      clearTimeout(this.presenceExpiry);
+      this.presenceExpiry = setTimeout(() => {
+        this.presenceExpiry = undefined;
+        this.publishControlChange();
+      }, PRESENCE_TTL_MS);
+      this.presenceExpiry.unref();
+      this.publishControlChange();
       return;
     }
     if (!('id' in message) || message.method === 'event') return;
@@ -568,6 +629,10 @@ export class Session {
     const send = (event: EventRecord) => {
       if (event.type === 'library.changed' || event.type === 'settings.changed') {
         if (this.device.type === 'desktop') void this.write(eventLine(event));
+        return;
+      }
+      if (event.type === 'device.remoteControlChanged') {
+        void this.write(eventLine(event));
         return;
       }
       if (event.seq <= lastSent) return;

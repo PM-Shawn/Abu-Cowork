@@ -33,6 +33,7 @@ import beginRequest from '../../../protocol/fixtures/v1/uploads.begin.request.js
 import beginAttachmentsRequest from '../../../protocol/fixtures/v1/attachments/uploads.begin.request.json';
 import noSpace from '../../../protocol/fixtures/v1/noSpace/uploads.begin.response.json';
 import hello from '../../../protocol/fixtures/v1/session.hello.response.json';
+import remoteControlChanged from '../../../protocol/fixtures/v1/device.remoteControlChanged.event.json';
 import noModelError from '../../../protocol/fixtures/v1/failed/tasks.send.error.json';
 import sendRequest from '../../../protocol/fixtures/v1/tasks.send.request.json';
 import abortRequest from '../../../protocol/fixtures/v1/uploads.abort.request.json';
@@ -86,6 +87,22 @@ it('keeps the v1 failure reason of a listed cloud task for its status', () => {
   try {
     expect(useCloudTaskStore.getState().conversations['conversation-7']).toMatchObject({ status: 'failed', reason: 'environmentLost' });
     expect(useCloudTaskStore.getState().conversations['conversation-1'].reason).toBeUndefined();
+  } finally {
+    useCloudTaskStore.setState({ conversations: {} });
+  }
+});
+
+it('shows the v1 remote control change of another computer in each of its conversations', () => {
+  const { deviceId, remoteControl } = events['device.remoteControlChanged'].parse(remoteControlChanged.params.payload);
+  const mirror = { title: 'Notes', location: 'device' as const, status: 'finished' as const, updatedAt: 1, remoteControl: 'allowed' as const, serverId: 'server-1' };
+  useCloudTaskStore.setState({ conversations: {
+    notes: { ...mirror, id: 'notes', deviceId },
+    other: { ...mirror, id: 'other', deviceId: 'device-2' },
+  } });
+  try {
+    useCloudTaskStore.getState().applyRemoteControl(deviceId, remoteControl, 'server-1');
+    expect(useCloudTaskStore.getState().conversations.notes.remoteControl).toBe('offline');
+    expect(useCloudTaskStore.getState().conversations.other.remoteControl).toBe('allowed');
   } finally {
     useCloudTaskStore.setState({ conversations: {} });
   }

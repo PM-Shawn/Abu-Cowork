@@ -30,11 +30,13 @@ import ProfileEditModal from '@/components/common/ProfileEditModal';
 import AccountMenu from '@/components/sidebar/AccountMenu';
 import { cn } from '@/lib/utils';
 import { getPlatformShortLabel } from '@/core/im/platformLabels';
-import { compareByRecentActivity } from '@/core/session/conversationActivity';
+import { compareByRecentActivity, conversationActivityAt } from '@/core/session/conversationActivity';
+import type { ConversationMeta } from '@/core/session/conversationWriter';
 import type { ConversationStatus } from '@/types';
+import type { CloudConversationState } from '@/stores/cloudTaskStore';
 import ProjectsSection from '@/components/sidebar/ProjectsSection';
 import CloudNeedsActionSection, { CloudRunStatusText } from '@/components/cloud/CloudNeedsActionSection';
-import { useCloudWaitingConversations } from '@/hooks/useConversationMove';
+import { useCloudWaitingConversations, useOtherComputerConversations } from '@/hooks/useConversationMove';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { readTextFile } from '@tauri-apps/plugin-fs';
 import ShareExportDialog from '@/components/share/ShareExportDialog';
@@ -90,6 +92,36 @@ function IMPlatformDot({ platform }: { platform: string }) {
     </Tooltip>
   );
 }
+
+/**
+ * A row of the recent tasks for a conversation another computer runs (S18): its title and that
+ * computer's name. It opens the copy the server keeps; this computer has nothing to rename,
+ * export, move or delete for it, so it has no menu.
+ */
+function OtherComputerRow({ item, selected, onOpen }: { item: CloudConversationState; selected: boolean; onOpen: (id: string) => void }) {
+  const open = () => onOpen(item.id);
+  return (
+    <div
+      {...conversationRowProps(item.id)}
+      role="button"
+      tabIndex={0}
+      onClick={open}
+      onKeyDown={opensOnKey(open)}
+      aria-current={selected ? 'true' : undefined}
+      className={cn(
+        'flex h-sidebar-row w-full cursor-pointer items-center gap-2 rounded-control px-2 text-left text-nav text-label transition-colors duration-fast',
+        FOCUS_RING,
+        selected ? 'bg-fill-selected' : 'hover:bg-fill-hover',
+      )}
+    >
+      <span className="min-w-0 flex-1 truncate">{item.title}</span>
+      {item.deviceName && <span className="shrink-0"><Tag>{item.deviceName}</Tag></span>}
+    </div>
+  );
+}
+
+/** A row of the recent tasks: a conversation of this computer, or one another computer runs. */
+type RecentRow = { id: string; at: number } & ({ local: ConversationMeta; other?: undefined } | { other: CloudConversationState; local?: undefined });
 
 interface SidebarProps {
   windowsWorkspaceHeader?: boolean;
@@ -198,6 +230,16 @@ export default function Sidebar({ windowsWorkspaceHeader = false }: SidebarProps
     // filter only excludes project/scheduled/trigger, not imChannelId).
     .filter((c) => c.messageCount !== 0 || c.id === activeConversationId || !!c.imChannelId)
     .sort(compareByRecentActivity);
+  // The conversations of other computers paired with the same server take their places among them by their last change.
+  const otherComputers = useOtherComputerConversations();
+  const recentRows: RecentRow[] = [
+    ...sortedConvs.map((local) => ({ id: local.id, at: conversationActivityAt(local), local })),
+    ...otherComputers.map((other) => ({ id: other.id, at: other.updatedAt, other })),
+  ].sort((a, b) => b.at - a.at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const openOtherComputerConversation = (id: string) => {
+    void switchConversation(id);
+    setViewMode('chat');
+  };
 
   const handleClearCompletedStatus = useCallback((convId: string) => {
     clearCompletedStatus(convId);
@@ -499,7 +541,7 @@ export default function Sidebar({ windowsWorkspaceHeader = false }: SidebarProps
         {/* Conversation List */}
         {!recentsCollapsed && (
         <div className="px-4">
-        {sortedConvs.length === 0 ? (
+        {recentRows.length === 0 ? (
           <div className="px-4 py-3">
             <p className="text-ui text-label-tertiary">{t.sidebar.noSessionsYet}</p>
           </div>
@@ -512,7 +554,14 @@ export default function Sidebar({ windowsWorkspaceHeader = false }: SidebarProps
             onCloseAutoFocus={runAfterMenuClose}
             className="space-y-1"
           >
-            {(menus) => sortedConvs.map((conv) => {
+            {(menus) => recentRows.map((row) => {
+              if (row.other) {
+                return (
+                  <OtherComputerRow key={row.id} item={row.other} selected={row.id === activeConversationId && viewMode === 'chat'}
+                    onOpen={openOtherComputerConversation} />
+                );
+              }
+              const conv = row.local;
               // Look up runtime status from loaded conversations (ConversationMeta doesn't have status)
               const convStatus = conversations[conv.id]?.status ?? 'idle';
               const selected = conv.id === activeConversationId && viewMode === 'chat';

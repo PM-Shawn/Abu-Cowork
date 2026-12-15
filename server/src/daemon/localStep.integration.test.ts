@@ -73,6 +73,7 @@ it('defers a device step after sixty seconds without a reply', async () => {
 });
 
 it('requires current consent and routes a device tool only to its own computer', async () => {
+  vi.useFakeTimers();
   const { store, dispose, clock } = testStore();
   const registry = new SessionRegistry();
   const first = await openFileSession(store, { name: 'Office', registry });
@@ -100,7 +101,7 @@ it('requires current consent and routes a device tool only to its own computer',
       protocolVersion: 1, minServerProtocol: 1, capabilities: [] });
     expect(await invoke()).toMatchObject({ result: expect.stringContaining('Office') });
     expect(received).toEqual(['Office']);
-    clock.advance(60_001);
+    await vi.advanceTimersByTimeAsync(60_000);
     expect(await invoke()).toMatchObject({ deferred: true });
     await first.close();
     expect(await invoke()).toMatchObject({ deferred: true });
@@ -118,5 +119,6 @@ it('requires current consent and routes a device tool only to its own computer',
     await first.close();
     await second.close();
     dispose();
+    vi.useRealTimers();
   }
 });

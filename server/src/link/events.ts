@@ -65,7 +65,8 @@ export function createEventLog(store: Store): EventLog {
       const schema = events[type] as z.ZodType;
       if (!schema) throw new Error(`Unknown event type ${type}`);
       const checked = schema.parse(payload);
-      if (type === 'library.changed' || type === 'settings.changed') {
+      // Sent to the devices connected now and not kept: a device that connects later reads the lists.
+      if (type === 'library.changed' || type === 'settings.changed' || type === 'device.remoteControlChanged') {
         const seq = currentSeq();
         for (const listener of listeners) listener({ seq, type, payload: checked });
         return seq;

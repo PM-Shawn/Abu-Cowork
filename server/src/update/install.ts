@@ -6,6 +6,7 @@ import {
 import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import gt from 'semver/functions/gt.js';
+import { z } from 'zod';
 import type { Store } from '../store/store';
 import { mergeSnapshotDevices } from '../backup/devices';
 import { keepThroughRestore } from '../store/settings';
@@ -63,12 +64,27 @@ export function pruneUpdateSnapshots(data: string): void {
   }
 }
 
+/** The part of the `release.json` `updateSnapshot` writes that names the snapshot's version. */
+const snapshotRelease = z.object({ from: z.string() });
+
+/**
+ * Whether `updateSnapshot` made the directory `path`: its `release.json` names the version in
+ * its name. A file that is no JSON, or JSON of another shape, was not written by it.
+ */
 function madeSnapshot(path: string, name: string): boolean {
   const from = /^snapshot-(.+)$/u.exec(name)?.[1];
   if (from === undefined || !VERSION.test(from)) return false;
   const release = join(path, 'release.json');
   if (!lstatSync(release, { throwIfNoEntry: false })?.isFile()) return false;
-  return (JSON.parse(readFileSync(release, 'utf8')) as { from?: unknown }).from === from;
+  let content: unknown;
+  try {
+    content = JSON.parse(readFileSync(release, 'utf8'));
+  } catch (error) {
+    if (error instanceof SyntaxError) return false;
+    throw error;
+  }
+  const parsed = snapshotRelease.safeParse(content);
+  return parsed.success && parsed.data.from === from;
 }
 
 /** The daemon has stopped dispatching runs before taking this snapshot. */

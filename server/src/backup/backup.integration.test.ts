@@ -17,7 +17,7 @@ import { TransferRegistry, TRANSFER_TTL_MS } from '../link/transfers';
 import { getSetting } from '../store/settings';
 import { openStore } from '../store/store';
 import { manualClock, testDir } from '../testing/fixtures';
-import { createBackup, listBackups, pruneManualBackups, removeManualBackup, setBackupKey } from './create';
+import { createBackup, listBackups, pruneAutoBackups, pruneManualBackups, removeManualBackup, setBackupKey } from './create';
 import { registerBackupSettings, runAutoBackup, setAutoBackup } from './auto';
 import { markBackupChangesSeen, recordBackupChange, unseenBackupChanges } from './changes';
 import { localSpaceMeter, registerManagementSettings, storageUsage } from '../daemon/storage';
@@ -454,7 +454,7 @@ it('keeps the automatic backups made after a restore when it is undone, each lis
   const identity = await key(s.store);
   const office = pc(s.store);
   setAutoBackup(s.store, office);
-  const options = { timeZone: 'UTC', onLowSpace: () => {}, onFailed: () => {} };
+  const options = { timeZone: 'UTC', downloads: new TransferRegistry(s.clock), onLowSpace: () => {}, onFailed: () => {} };
   const result = join(s.dir, 'workspaces/a/result');
   mkdirSync(join(s.dir, 'workspaces/a'), { recursive: true });
   writeFileSync(result, 'first backup');
@@ -875,7 +875,7 @@ it('keeps seven automatic archives, retries space once and leaves unrelated file
   const manual = await createBackup(s.store, 'manual');
   setAutoBackup(s.store, pc(s.store));
   const lows: number[] = [];
-  const options = { timeZone: 'UTC', onLowSpace: (bytes: number) => lows.push(bytes), onFailed: () => {} };
+  const options = { timeZone: 'UTC', downloads: new TransferRegistry(s.clock), onLowSpace: (bytes: number) => lows.push(bytes), onFailed: () => {} };
   for (let i = 0; i < 8; i++) {
     await runAutoBackup(s.store, options);
     await runAutoBackup(s.store, options);
@@ -894,6 +894,43 @@ it('keeps seven automatic archives, retries space once and leaves unrelated file
   expect(existsSync(manual.path)).toBe(true);
 });
 
+it('keeps an automatic archive a download was offered for past the seventh and through low space, and removes it after the offer ended', async () => {
+  const s = server();
+  await key(s.store);
+  setAutoBackup(s.store, pc(s.store));
+  const downloads = new TransferRegistry(s.clock);
+  const lows: number[] = [];
+  const options = { timeZone: 'UTC', downloads, onLowSpace: (bytes: number) => lows.push(bytes), onFailed: () => {} };
+  for (let i = 0; i < 7; i++) {
+    await runAutoBackup(s.store, options);
+    s.clock.advance(86_400_000);
+  }
+  const oldest = listBackups(s.store)[6];
+  downloads.offerStoredDownload('pc', 'backup', oldest.id, async () => { throw new Error('not read'); });
+  // The eighth backup leaves the oldest one, whose download the computer may still open.
+  await runAutoBackup(s.store, options);
+  expect(listBackups(s.store)).toHaveLength(8);
+  expect(existsSync(oldest.path)).toBe(true);
+  pruneAutoBackups(s.store, downloads);
+  expect(existsSync(oldest.path)).toBe(true);
+  // A later round of maintenance removes it once the offer ended.
+  s.clock.advance(TRANSFER_TTL_MS);
+  pruneAutoBackups(s.store, downloads);
+  expect(existsSync(oldest.path)).toBe(false);
+  expect(listBackups(s.store)).toHaveLength(7);
+
+  // The next day, short of space, the oldest archive no download holds makes room.
+  s.clock.advance(86_400_000);
+  const held = listBackups(s.store)[6];
+  const next = listBackups(s.store)[5];
+  downloads.offerStoredDownload('pc', 'backup', held.id, async () => { throw new Error('not read'); });
+  await runAutoBackup(s.store, { ...options, availableBytes: () => 0 });
+  expect(lows).toEqual([0]);
+  expect(existsSync(held.path)).toBe(true);
+  expect(existsSync(next.path)).toBe(false);
+  expect(listBackups(s.store).map(backup => backup.id)).toContain(held.id);
+});
+
 it('removes a manual backup the computer never saved a day after its archive was finished, once no download of it is open', async () => {
   const s = server();
   await key(s.store);
@@ -903,9 +940,10 @@ it('removes a manual backup the computer never saved a day after its archive was
   // The archive took an hour to make: the day counts from when it was finished.
   s.store.db.prepare('UPDATE backups SET created_at=created_at-3600000 WHERE id=?').run(manual.id);
   s.clock.advance(24 * 3_600_000 - 1);
-  transfers.offerStoredDownload('pc', 'backup', manual.id, async () => { throw new Error('not read'); });
+  // Made more than a day ago, finished less than a day ago, and no download holds it.
   pruneManualBackups(s.store, transfers);
   expect(existsSync(manual.path)).toBe(true);
+  transfers.offerStoredDownload('pc', 'backup', manual.id, async () => { throw new Error('not read'); });
   s.clock.advance(1);
   // A download offered just before the day ended is still open.
   pruneManualBackups(s.store, transfers);
@@ -922,7 +960,7 @@ it('numbers a backup made after the clock went back and the only older one was r
   const s = server();
   await key(s.store);
   setAutoBackup(s.store, pc(s.store));
-  const options = { timeZone: 'UTC', onLowSpace: () => {}, onFailed: () => {} };
+  const options = { timeZone: 'UTC', downloads: new TransferRegistry(s.clock), onLowSpace: () => {}, onFailed: () => {} };
   await runAutoBackup(s.store, options);
   const [copied] = listBackups(s.store);
   // The clock is set back by a week; the backup needs the space of the only one there.
@@ -942,7 +980,7 @@ it('keeps the backup made after the server clock went back as the newest one, an
   const s = server();
   await key(s.store);
   setAutoBackup(s.store, pc(s.store));
-  const options = { timeZone: 'UTC', onLowSpace: () => {}, onFailed: () => {} };
+  const options = { timeZone: 'UTC', downloads: new TransferRegistry(s.clock), onLowSpace: () => {}, onFailed: () => {} };
   for (let i = 0; i < 7; i++) {
     await runAutoBackup(s.store, options);
     s.clock.advance(86_400_000);
@@ -973,7 +1011,7 @@ it.runIf(process.getuid?.() !== 0)('retries a failed automatic backup an hour la
   writeFileSync(locked, 'x', { mode: 0o000 });
   cleanup.push(() => chmodSync(locked, 0o600));
   const failed = vi.fn();
-  const options = { timeZone: 'UTC', onLowSpace: () => {}, onFailed: failed };
+  const options = { timeZone: 'UTC', downloads: new TransferRegistry(s.clock), onLowSpace: () => {}, onFailed: failed };
   await expect(runAutoBackup(s.store, options)).rejects.toThrow('任务正在修改文件夹，请稍后重试');
   s.clock.advance(1_800_000);
   await runAutoBackup(s.store, options);
@@ -1001,7 +1039,7 @@ it.runIf(process.getuid?.() !== 0)('stops after the third failed automatic backu
   writeFileSync(locked, 'x', { mode: 0o000 });
   cleanup.push(() => chmodSync(locked, 0o600));
   const failed = vi.fn();
-  const options = { timeZone: 'UTC', onLowSpace: () => {}, onFailed: failed };
+  const options = { timeZone: 'UTC', downloads: new TransferRegistry(s.clock), onLowSpace: () => {}, onFailed: failed };
   for (let attempt = 1; attempt <= 3; attempt++) {
     await expect(runAutoBackup(s.store, options)).rejects.toThrow('任务正在修改文件夹，请稍后重试');
     expect(failed).toHaveBeenCalledTimes(attempt === 3 ? 1 : 0);

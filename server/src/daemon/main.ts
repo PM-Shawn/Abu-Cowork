@@ -51,7 +51,7 @@ import {
 } from './storage';
 import { registerBackupSettings, runAutoBackup } from '../backup/auto';
 import { expireUndoPoint, recoverRestore, restoreBackup, undoRestore } from '../backup/restore';
-import { createBackup, listBackups, pruneManualBackups, reconcileBackups } from '../backup/create';
+import { createBackup, listBackups, pruneAutoBackups, pruneManualBackups, reconcileBackups } from '../backup/create';
 import { pruneUpdateSnapshots } from '../update/install';
 import { runMaintenance } from './maintenance';
 import { reportUpdateHealth } from '../update/check';
@@ -351,12 +351,13 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
       gateOperations: () => flushGateOperations(store, gate),
       addressRegistration: registerRestoredAddress,
       autoBackup: () => runAutoBackup(store, {
-        productVersion: options.versions.serverVersion, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+        productVersion: options.versions.serverVersion, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, downloads: link.transfers,
         onLowSpace: bytes => notifyLowSpace(store, link.events, bytes),
         onFailed: () => link.events.publishEvent('backup.autoFailed', null, { failedAt: store.now() }),
       }),
       undoExpiry: () => expireUndoPoint(store),
       manualBackupExpiry: () => pruneManualBackups(store, link.transfers),
+      autoBackupExpiry: () => pruneAutoBackups(store, link.transfers),
       deletedCloudFolders: () => cloudFolders?.removeDeleted(),
     }).then(error => {
       cleanupFailures = error ? cleanupFailures + 1 : 0;

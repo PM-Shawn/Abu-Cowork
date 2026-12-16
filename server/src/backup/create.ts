@@ -119,6 +119,20 @@ export function pruneManualBackups(store: Store, downloads: BackupDownloads): vo
   }
 }
 
+/** How many automatic backups are kept; the newest by `sequence`. */
+export const AUTO_BACKUPS_KEPT = 7;
+
+/**
+ * Removes the automatic backups past the newest `AUTO_BACKUPS_KEPT` once no download of them is
+ * open or reading; one still in use stays for a later round.
+ */
+export function pruneAutoBackups(store: Store, downloads: BackupDownloads): void {
+  if (backupBusy(store)) return;
+  for (const old of listBackups(store).slice(AUTO_BACKUPS_KEPT)) {
+    if (!downloads.storedInUse(old.id)) removeBackup(store, old.id, 'auto');
+  }
+}
+
 /** The name `writeBackup` gives an archive: its backup id, a random UUID. */
 const ARCHIVE_NAME = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.abubackup$/;
 

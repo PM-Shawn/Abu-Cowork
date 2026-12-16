@@ -103,8 +103,9 @@ export async function listFolder(root: string): Promise<FolderListing> {
     }
   }
   await walk([], '');
+  const linkKeys = new Set([...links].map(portablePathKey));
   for (const [path, entry] of entries) {
-    if (entry.kind === 'symlink' && throughLink(path, entry.linkTarget!, links)) {
+    if (entry.kind === 'symlink' && throughLink(path, entry.linkTarget!, linkKeys)) {
       entries.delete(path);
       excluded.push({ path, reason: 'linkOutside' });
     }
@@ -115,14 +116,15 @@ export async function listFolder(root: string): Promise<FolderListing> {
 /**
  * Whether a link's target goes through another link of the folder on its way: there it continues
  * from where that link points, which its own text does not show (`p -> .` and `q -> p/..` reach
- * the folder's parent), so such a link is held back as one out of the folder.
+ * the folder's parent), so such a link is held back as one out of the folder. Names compare by
+ * `portablePathKey`, as a computer whose disk ignores case and Unicode form finds them.
  */
-function throughLink(path: string, target: string, links: Set<string>): boolean {
-  const at = path.split('/').slice(0, -1);
+function throughLink(path: string, target: string, links: ReadonlySet<string>): boolean {
+  const at = path.split('/').slice(0, -1).map(portablePathKey);
   const parts = target.split('/').filter((part) => part !== '' && part !== '.');
   return parts.slice(0, -1).some((part) => {
     if (part === '..') at.pop();
-    else at.push(nameKey(part));
+    else at.push(portablePathKey(part));
     return part !== '..' && links.has(at.join('/'));
   });
 }

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { portablePathKey } from '../libraryFiles.mjs';
 import { ack, clientRequestId, empty, id, mutation, sha256, timestamp, transfer, uint } from './common.ts';
 
 const relativePath = z.string().min(1).refine((path) =>
@@ -24,18 +25,19 @@ function linkStaysInFolder(path: string, target: string): boolean {
  * The way from each link of `entries` to its target passes through no other link of `entries`:
  * every folder on that way is a real folder, so the target leads where `linkStaysInFolder` counts
  * it. A link reached through another link (`q -> p/..` beside `p -> .`) can lead out of the
- * folder. Names compare in NFC, as the server lists them (`listFolder` in `server/src/daemon/results.ts`).
+ * folder. Names compare as some computer holds them as one (`portablePathKey`): a disk that
+ * does not tell case apart follows `P/..` through the link `p`.
  */
 export function linksPassNoLink(entries: ReadonlyArray<{ path: string; linkTarget?: string }>): boolean {
-  const links = new Set(entries.filter((entry) => entry.linkTarget !== undefined).map((entry) => entry.path.normalize('NFC')));
+  const links = new Set(entries.filter((entry) => entry.linkTarget !== undefined).map((entry) => portablePathKey(entry.path)));
   return entries.every((entry) => {
     if (entry.linkTarget === undefined) return true;
-    const reached = entry.path.normalize('NFC').split('/').slice(0, -1);
+    const reached = entry.path.split('/').slice(0, -1);
     for (const part of entry.linkTarget.split('/').filter((step) => step !== '' && step !== '.').slice(0, -1)) {
       if (part === '..') reached.pop();
       else {
-        reached.push(part.normalize('NFC'));
-        if (links.has(reached.join('/'))) return false;
+        reached.push(part);
+        if (links.has(portablePathKey(reached.join('/')))) return false;
       }
     }
     return true;

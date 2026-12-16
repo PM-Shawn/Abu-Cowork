@@ -255,6 +255,8 @@ describe('RPC validation', () => {
     // `a/p` leads to the folder itself, so `a/q` leads to the folder above it.
     expect(changes([link('a/p', '..'), link('a/q', 'p/..')]).success).toBe(false);
     expect(changes([link('a/p', '..'), link('a/q', './p/../x.txt')]).success).toBe(false);
+    // A disk that does not tell case apart follows `P` through the link `p`.
+    expect(changes([link('a/p', '..'), link('a/q', 'P/../x.txt')]).success).toBe(false);
     expect(changes([link('a/p', '..'), link('a/q', 'p')]).success).toBe(true);
     expect(changes([link('a/p', '..'), link('a/q', 'p/.')]).success).toBe(true);
     expect(changes([link('a/p', '..'), link('a/q', '../a/x.txt')]).success).toBe(true);

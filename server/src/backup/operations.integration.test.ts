@@ -22,7 +22,7 @@ import { registerDevice, removeDevices, type Device } from '../store/devices';
 import { createServerIdentity } from '../store/identity';
 import { getSetting } from '../store/settings';
 import { openStore, type Store } from '../store/store';
-import { testStore } from '../testing/fixtures';
+import { manualClock, testStore } from '../testing/fixtures';
 import { registerBackupOperations } from './operations';
 import { withBackupOperation } from './operation';
 import { undoPoint } from './undo';
@@ -258,6 +258,37 @@ it('refuses a report of a saved backup from a computer that was not given it', a
     second.send('backup.saved', { id: offer.id });
     expect((await second.read()).error.code).toBe(-32004);
     expect(existsSync(join(store.dataDir, 'backups/staging', offer.id + '.abubackup'))).toBe(true);
+  } finally { await second.close(); await link.close(); dispose(); }
+});
+
+it('lets the computer that made a manual backup download it and report it saved after its request receipt is gone', async () => {
+  // Each reading of this clock is a millisecond later than the one before.
+  const base = manualClock();
+  const ticking = Object.assign(() => { base.advance(1); return base(); }, { advance: base.advance });
+  const { store, dispose } = testStore(ticking);
+  const device = pair(store);
+  const other = registerDevice(store, { publicKey: 'other', name: 'Other', type: 'desktop', protocolVersion: 1, appVersion: '1' });
+  setBackupKey(store, request.params.recipient, request.params.identityFile);
+  const link = await connected(store, device);
+  const second = await connected(store, other, undefined, link.transfers);
+  try {
+    link.send('backup.create', { clientRequestId: requestId });
+    const offer = methods['backup.create'].result.parse((await link.read()).result);
+    // The backup is finished at the moment its answer is recorded.
+    const receipt = store.db.prepare('SELECT created_at FROM request_results WHERE device_id=? AND request_id=?').get(device.deviceId, requestId);
+    expect(store.db.prepare('SELECT completed_at FROM backups WHERE id=?').get(offer.id)).toEqual({ completed_at: receipt?.created_at });
+    store.db.prepare('DELETE FROM request_results').run();
+    second.send('backup.download', { id: offer.id });
+    expect((await second.read()).error.code).toBe(-32004);
+    link.send('backup.download', { id: offer.id });
+    const again = methods['backup.download'].result.parse((await link.read()).result);
+    const sent = await download(link.transfers, device.deviceId, again.transferId);
+    expect(createHash('sha256').update(sent).digest('hex')).toBe(offer.sha256);
+    second.send('backup.saved', { id: offer.id });
+    expect((await second.read()).error.code).toBe(-32004);
+    link.send('backup.saved', { id: offer.id });
+    expect(await link.read()).toMatchObject({ result: { ok: true } });
+    expect(existsSync(join(store.dataDir, 'backups/staging', offer.id + '.abubackup'))).toBe(false);
   } finally { await second.close(); await link.close(); dispose(); }
 });
 

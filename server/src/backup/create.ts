@@ -33,7 +33,10 @@ import { version } from '../../../package.json';
 export interface BackupOptions {
   productVersion?: string;
   availableBytes?: (dir: string) => number;
-  onRecorded?: (backup: BackupRecord) => void;
+  /** The computer that asked for a manual backup: the one allowed to download it and report it saved. */
+  deviceId?: string;
+  /** Runs in the transaction that records the backup, finished at `completedAt`. */
+  onRecorded?: (backup: BackupRecord, completedAt: number) => void;
 }
 type BackupKind = 'auto' | 'manual';
 /** `sequence` grows with each backup (`backupSequence`): the highest is the newest, whatever the clock says. */
@@ -406,11 +409,13 @@ async function writeBackup(store: Store, kind: BackupKind, options: BackupOption
         // number, which grows across removed backups and a clock set back.
         const sequence = Number(getSetting(store, 'backupSequence') ?? 0) + 1;
         setSetting(store, 'backupSequence', String(sequence));
-        store.db.prepare(`INSERT INTO backups(id,kind,path,bytes,file_sha256,manifest_sha256,created_at,completed_at,sequence)
-          VALUES(?,?,?,?,?,?,?,?,?)`).run(id, kind, path, size, digest, info.manifestSha256, createdAt, store.now(), sequence);
+        const completedAt = store.now();
+        store.db.prepare(`INSERT INTO backups(id,kind,path,bytes,file_sha256,manifest_sha256,created_at,completed_at,sequence,device_id)
+          VALUES(?,?,?,?,?,?,?,?,?,?)`)
+          .run(id, kind, path, size, digest, info.manifestSha256, createdAt, completedAt, sequence, options.deviceId ?? null);
         measureBackupUsage(store, kind === 'auto' ? 'auto' : 'staging');
         const result = { id, kind, path, size, sha256: digest, createdAt, sequence };
-        options.onRecorded?.(result);
+        options.onRecorded?.(result, completedAt);
         recorded = result;
       });
     } finally { if (!recorded && existsSync(path)) rmSync(path); }

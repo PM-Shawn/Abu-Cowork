@@ -49,10 +49,9 @@ function offerDownload(store: Store, transfers: TransferRegistry, deviceId: stri
     fileName: 'Abu-' + backup.id + '.abubackup', transferId, kind: 'backup' as const, offset: 0 };
 }
 
-/** Whether `device` was given the manual backup `id` by its `backup.create` answer, still kept. */
+/** Whether `device` asked for the manual backup `id` (`backup.create`). */
 function receivedManual(store: Store, device: string, id: string): boolean {
-  return !!store.db.prepare(`SELECT 1 FROM request_results WHERE device_id=?
-    AND json_extract(result,'$.result.kind')='backup' AND json_extract(result,'$.result.id')=?`).get(device, id);
+  return !!store.db.prepare("SELECT 1 FROM backups WHERE id=? AND kind='manual' AND device_id=?").get(id, device);
 }
 
 export function registerBackupOperations(router: MethodRouter, store: Store, transfers: TransferRegistry,
@@ -60,7 +59,8 @@ export function registerBackupOperations(router: MethodRouter, store: Store, tra
   router.registerDurable('backup.create', async (_params, context, record) => {
     const device = requireDesktop(context);
     await createBackup(store, 'manual', {
-      onRecorded: backup => record(store, offerDownload(store, transfers, device, backup)),
+      deviceId: device,
+      onRecorded: (backup, completedAt) => record(store, offerDownload(store, transfers, device, backup), completedAt),
     });
   });
 

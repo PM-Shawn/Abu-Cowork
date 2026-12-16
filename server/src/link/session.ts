@@ -63,7 +63,7 @@ export type MethodHandler<M extends RpcMethod> = (params: Params<M>, context: Me
   Params<M> extends { clientRequestId: string } ? Result<M> : Result<M> | Promise<Result<M>>;
 type MethodPreparation = (params: never, context: MethodContext) => Promise<unknown>;
 type DurableHandler<M extends RpcMethod> = (params: Params<M>, context: MethodContext,
-  record: (target: Store, result: Result<M>) => void) => Promise<void>;
+  record: (target: Store, result: Result<M>, at?: number) => void) => Promise<void>;
 type RegisteredDurableHandler = (params: never, context: MethodContext, record: RecordResult) => Promise<void>;
 
 /** Methods a session answers after `session.hello`; later work packages register theirs here. */
@@ -567,9 +567,9 @@ export class Session {
     if (forward) return this.deps.idempotency.forward(context.device.deviceId, method, params, () => forward(params as never, context));
     if (durable) {
       return this.deps.idempotency.runDurable(context.device.deviceId, method, params, async (record: RecordResult) => {
-        await durable(params as never, context, (target, result) => {
+        await durable(params as never, context, (target, result, at) => {
           currentDevice();
-          record(target, schemas.result.parse(result));
+          record(target, schemas.result.parse(result), at);
         });
       }, finishActivity);
     }

@@ -8,6 +8,10 @@ UPDATE backups SET completed_at = created_at;
 -- removed once no download reads it.
 ALTER TABLE backups ADD COLUMN saved_at INTEGER;
 
+-- The computer that asked for a manual backup: the one that downloads it and reports it saved.
+-- Automatic backups and those made on the server's command line name none.
+ALTER TABLE backups ADD COLUMN device_id TEXT;
+
 -- Each backup takes the next number of the setting `backupSequence`, which only grows: removing
 -- backups or setting the clock back leaves it as it is, so the highest number is the newest backup.
 ALTER TABLE backups ADD COLUMN sequence INTEGER NOT NULL DEFAULT 0;

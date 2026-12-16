@@ -164,6 +164,18 @@ export interface SpaceMeter {
   workspaceBytes(root: 'workspaces' | 'cloud-folders', id: string): Promise<number>;
 }
 
+/** The free and the total bytes of the disk that holds the data directory. */
+export interface DiskSpace {
+  freeBytes: number;
+  totalBytes: number;
+}
+
+/** Reads the disk that holds `dataDir`. */
+export function localDiskSpace(dataDir: string): DiskSpace {
+  const disk = statfsSync(dataDir);
+  return { freeBytes: disk.bavail * disk.bsize, totalBytes: disk.blocks * disk.bsize };
+}
+
 /** envctl found the tree changed by a task while it read it; the next measurement reads it again. */
 const changedWhileRead = (error: unknown) => error instanceof EnvctlFailure && error.retryable;
 
@@ -602,6 +614,8 @@ export function registerStorageMethods(
 
 export function startStorageMonitor(store: Store, events: EventLog, options: {
   meter: SpaceMeter;
+  /** The disk of the data directory, read at every check (`localDiskSpace`). */
+  diskSpace(): DiskSpace;
   failRun(runId: string, reason: DiskFailure['reason'], stopEnvironment: boolean): Promise<void>;
   /** Resolves to how many deleted conversations it removed the files of. */
   cleanDeleted(): Promise<number | void>;
@@ -628,9 +642,8 @@ export function startStorageMonitor(store: Store, events: EventLog, options: {
   };
   const tick = async () => {
     expireCleanupLogs(store, store.now());
-    const disk = statfsSync(store.dataDir);
-    const freeBytes = disk.bavail * disk.bsize;
-    checkDiskSpace(store, events, freeBytes, disk.blocks * disk.bsize);
+    const { freeBytes, totalBytes } = options.diskSpace();
+    checkDiskSpace(store, events, freeBytes, totalBytes);
     // Only runs with a running environment are measured. Every driver mounts the workspace
     // folder and creates no environment without it, so a folder missing here was removed
     // after the environment was created.

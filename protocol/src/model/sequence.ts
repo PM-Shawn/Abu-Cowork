@@ -14,6 +14,7 @@ import type {
   OpState,
   Returned,
   ServerEvent,
+  ShownLabel,
   SourceKind,
   SyncKind,
   Then,
@@ -146,6 +147,9 @@ export interface DeviceView {
   returned: Returned[];
   messages: Array<{ messageId: string; mark: MessageMark }>;
   lastMessage: string | null;
+  // The conversation as the computer shows it, in order, and whether the sidebar lists it.
+  shown: Array<{ messageId: string; label: ShownLabel }>;
+  inSidebar: boolean;
   copy: {
     linked: boolean;
     detached: boolean;

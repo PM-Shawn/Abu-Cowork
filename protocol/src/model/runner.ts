@@ -1,4 +1,5 @@
 import { expect } from 'vitest';
+import { inSidebar, shownMessages } from './desktop.ts';
 import { localWithHeld } from './scenarios.ts';
 import type { Act, DeviceView, Expectation, OpView, Sequence, Start, Step, WorldView } from './sequence.ts';
 import { valueAt } from './sequence.ts';
@@ -226,6 +227,8 @@ function deviceView(dev: Device): DeviceView {
     returned: dev.returned.map((r) => ({ ...r })),
     messages: dev.messages.map((m) => ({ messageId: m.messageId, mark: m.mark })),
     lastMessage: dev.messages.length === 0 ? null : dev.messages[dev.messages.length - 1].messageId,
+    shown: shownMessages(dev),
+    inSidebar: inSidebar(dev),
     copy:
       copy === null
         ? null
@@ -244,7 +247,7 @@ function deviceView(dev: Device): DeviceView {
     listed: dev.listed === null ? null : { exists: dev.listed.exists, contentRevision: dev.listed.now.contentRevision },
     knownDeleted: dev.knownDeleted,
     execs: { ...dev.execs },
-    attachmentCopies: [...dev.attachmentCopies],
+    attachmentCopies: dev.attachmentCopies.map((x) => x.messageId),
     notices: [...dev.notices],
   };
 }

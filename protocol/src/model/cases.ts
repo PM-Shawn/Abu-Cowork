@@ -24,7 +24,7 @@ const local = (...held: string[]): Start => ({ conversation: 'localOnA', held })
 // ---- Steps ----
 
 const act = (a: Act): Step => ({ do: a });
-type EventType = 'takeSlot' | 'prepFail' | 'grant' | 'writeBegin' | 'writeFile' | 'writeCommit' | 'runEnd' | 'goalNext' | 'moveReady' | 'moveFail' | 'backup' | 'restore' | 'restart';
+type EventType = 'takeSlot' | 'prepFail' | 'grant' | 'writeBegin' | 'writeFile' | 'writeCommit' | 'runEnd' | 'goalNext' | 'moveReady' | 'moveFail' | 'backup' | 'restore' | 'undoRestore' | 'restart';
 const ev = (type: EventType): Step => act({ t: 'event', event: { type } });
 const advance = (by: number): Step => act({ t: 'event', event: { type: 'advance', by } });
 const removeDevice = (device: DeviceId): Step => act({ t: 'event', event: { type: 'removeDevice', device } });
@@ -55,7 +55,7 @@ const settle: Step = { settle: true };
 const exchangeIfOpen = (d: DeviceId, op: OpKind): Step => ({ exchangeIfOpen: d, op });
 
 const okIs = (outcome: Record<string, unknown>): Step => see({ answer: { type: 'ok', outcome } });
-const given = (...messageIds: string[]) => messageIds.map((messageId) => ({ messageId, attachments: false }));
+const given = (...messageIds: string[]) => messageIds.map((messageId) => ({ messageId, attachments: false, skipped: false }));
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -561,7 +561,7 @@ group('confirmed counterexamples C1–C35', () => {
     x('A'),
     see({ answer: { type: 'ok', now: { deleted: true } } }),
     advance(25 * HOUR),
-    raw('A', { kind: 'create', requestId: '$create', messageId: '$M', digest: '$M' }),
+    raw('A', { kind: 'create', requestId: '$create', messageId: '$M', digest: '$M', attachments: false }),
     see({ answer: { type: 'ok', replayed: true, now: { deleted: true } } }),
     sync('A', 'list'),
     // The cloud list has no task; the message stays in a conversation of this computer alone.
@@ -901,6 +901,8 @@ group('the sixteen findings of the fifth review', () => {
     branch(
       ev('takeSlot'),
       ev('grant'),
+      // One committed write, so the run resumes from a position after the start.
+      ...write,
       ev('restart'),
       see({ server: { run: { messageId: '$M', phase: 'queued' }, inputs: { $M: { state: 'started' } } } }),
       ev('takeSlot'),
@@ -1527,6 +1529,51 @@ group('counterexamples of the sixth review (R6) and of the phase A search (PA)',
   );
 
   add(
+    'UX-1: the first message of a cloud task shows from the moment it is sent, and the running conversation stays in the sidebar',
+    NONE,
+    act({ t: 'create', d: 'A' }),
+    bind('$M', 'A.lastMessage'),
+    eq('A.shown', [{ messageId: '$M', label: 'sending' }]),
+    eq('A.inSidebar', true),
+    x('A'),
+    // The copy is linked to the cloud conversation, which this computer has not read yet.
+    see({ A: { copy: { linked: true, version: null, ledger: [] } } }),
+    eq('A.shown', [{ messageId: '$M', label: 'message' }]),
+    eq('A.inSidebar', true),
+    ev('takeSlot'),
+    ev('grant'),
+    eq('A.shown', [{ messageId: '$M', label: 'message' }]),
+    eq('A.inSidebar', true),
+    // The snapshot holds the message as the input of the run, before the worker has written it.
+    look('A'),
+    see({ A: { copy: { ledger: [], run: '$M' } } }),
+    eq('A.shown', [{ messageId: '$M', label: 'message' }]),
+    ...write,
+    look('A'),
+    look('B'),
+    eq('A.shown', [{ messageId: '$M', label: 'message' }]),
+    eq('B.shown', [{ messageId: '$M', label: 'message' }]),
+    eq('B.inSidebar', true),
+  );
+
+  add(
+    'UX-2: a follow-up message shows as sending at once and stays shown until a later read of the conversation holds it',
+    NONE,
+    idle,
+    look('A'),
+    followUp('A', '$m'),
+    eq('A.shown', [{ messageId: '$M', label: 'message' }, { messageId: '$m', label: 'sending' }]),
+    x('A'),
+    eq('A.shown', [{ messageId: '$M', label: 'message' }, { messageId: '$m', label: 'message' }]),
+    ev('takeSlot'),
+    ev('grant'),
+    eq('A.shown', [{ messageId: '$M', label: 'message' }, { messageId: '$m', label: 'message' }]),
+    look('A'),
+    see({ A: { copy: { ledger: ['$M'], run: '$m' } } }),
+    eq('A.shown', [{ messageId: '$M', label: 'message' }, { messageId: '$m', label: 'message' }]),
+  );
+
+  add(
     'PA-2: a command answered while a write is registered reports the content version that write leaves',
     NONE,
     cloudTaskRunning,
@@ -1535,5 +1582,356 @@ group('counterexamples of the sixth review (R6) and of the phase A search (PA)',
     save('paused'),
     compare('paused', 'answer.now.contentRevision', 'same', 'server.contentRevision'),
     compare('paused', 'answer.now.seq', 'same', 'server.seq'),
+  );
+});
+
+group('the first round of the eighth review (R8)', () => {
+  add(
+    'R8-1: a message taken back before the computer paired again does not run in the cloud after an older backup is restored',
+    NONE,
+    createdLost,
+    ev('backup'),
+    act({ t: 'runHere', d: 'A' }),
+    x('A'),
+    okIs({ revoke: 'withdrawn' }),
+    act({ t: 'localStart', d: 'A' }),
+    act({ t: 'localFinish', d: 'A' }),
+    removeDevice('A'),
+    pair('A'),
+    ev('restore'),
+    settle,
+    // Runs are counted per data line: on the restored line the message never starts.
+    see({ server: { inputs: { $M: { state: 'withdrawn', launches: [] } } } }),
+    eq('starts.$M', 0),
+  );
+
+  add(
+    "R8-2: a conversation that was never in the cloud stays this computer's own when its handover is refused",
+    local('M1'),
+    act({ t: 'dispatchHeld', d: 'A' }),
+    act({ t: 'localStart', d: 'A' }),
+    act({ t: 'localFinish', d: 'A' }),
+    act({ t: 'mirror', d: 'A' }),
+    serve(0),
+    act({ t: 'quit', d: 'A' }),
+    removeDevice('A'),
+    pair('A'),
+    act({ t: 'toCloud', d: 'A', folder: false }),
+    x('A'),
+    okIs({ result: 'refused', reason: 'place' }),
+    see({ A: { copy: { linked: false, writable: true, ledger: ['M1'] } } }),
+    settle,
+    see({ A: { copy: { ledger: ['M1'] } } }),
+  );
+
+  add(
+    'R8-3: a message whose attachments can no longer be fetched after pairing again goes back to the user',
+    NONE,
+    idle,
+    followUp('A', '$m', true),
+    x('A'),
+    x('A'),
+    look('B'),
+    act({ t: 'moveBack', d: 'B' }),
+    x('B'),
+    ev('moveReady'),
+    x('B'),
+    x('B'),
+    eq('B.held.0.files', false),
+    removeDevice('B'),
+    pair('B'),
+    act({ t: 'resolve', d: 'B', op: 'toDevice', choice: 'abandon' }),
+    settle,
+    act({ t: 'heldToReturned', d: 'B' }),
+    eq('B.returned', [{ messageId: '$m', attachments: true, attachmentsComplete: false }]),
+  );
+
+  add(
+    'R8-4: a goal waits for the user after a stop, and after the message that set it is withdrawn or fails to start',
+    NONE,
+    cloudTaskRunning,
+    branch(
+      raw('A', { kind: 'goalSet', requestId: 'g1', messageId: 'G' }),
+      look('A'),
+      act({ t: 'stop', d: 'A' }),
+      x('A'),
+      settle,
+      see({ server: { goal: 'set', paused: true, lastInput: 'G' } }),
+    ),
+    branch(
+      raw('A', { kind: 'goalSet', requestId: 'g1', messageId: 'G' }),
+      look('A'),
+      act({ t: 'returnInput', d: 'A', messageId: 'G' }),
+      x('A'),
+      settle,
+      see({ server: { goal: 'set', paused: true, lastInput: 'G' } }),
+    ),
+    branch(
+      ...write,
+      ev('runEnd'),
+      raw('A', { kind: 'goalSet', requestId: 'g1', messageId: 'G' }),
+      ev('takeSlot'),
+      ev('prepFail'),
+      settle,
+      see({ server: { goal: 'set', paused: true, lastInput: 'G', inputs: { G: { state: 'unstarted' } } } }),
+    ),
+  );
+
+  add(
+    'R8-5: a message the cloud did not run while it ran a later one waits for the user on the computer it moves back to',
+    local('M1', 'M2'),
+    twoQueued,
+    ev('prepFail'),
+    ...runToEnd,
+    see({ server: { ledger: ['M2'], inputs: { M1: { state: 'unstarted' } } } }),
+    ...moveBack('A'),
+    eq('A.held.0.messageId', 'M1'),
+    eq('A.held.0.auto', false),
+    settle,
+    eq('starts.M1', 0),
+  );
+
+  add(
+    'R8-6: a message the cloud did not run can be taken back with its attachments after a restore is undone',
+    NONE,
+    idle,
+    ev('backup'),
+    followUp('A', '$m', true),
+    x('A'),
+    x('A'),
+    ev('takeSlot'),
+    ev('prepFail'),
+    act({ t: 'moveOriginal', d: 'A', messageId: '$m' }),
+    look('A'),
+    ev('restore'),
+    connect('A', 'home'),
+    look('A'),
+    ev('undoRestore'),
+    connect('A', 'home'),
+    settle,
+    act({ t: 'returnInput', d: 'A', messageId: '$m' }),
+    x('A'),
+    eq('A.returned', [{ messageId: '$m', attachments: true, attachmentsComplete: true }]),
+  );
+
+  add(
+    'R8-7: a revoke sent before the data line changed is sent again unless the user keeps the conversation, and what it reads is shown as it is',
+    NONE,
+    createdLost,
+    branch(
+      raw('B', { kind: 'pause', requestId: 'p1' }),
+      act({ t: 'deleteConversation', d: 'A' }),
+      drive('A'),
+      act({ t: 'loseRequest', n: 0 }),
+      connect('A', 'away'),
+      act({ t: 'resolve', d: 'A', op: 'createTask', choice: 'abandon' }),
+      see({ A: { open: { revoke: { queryOnly: false } } } }),
+      connect('A', 'home'),
+      x('A'),
+      see({ server: { inputs: { $M: { state: 'withdrawn' } } } }),
+      raw('B', { kind: 'continue', requestId: 'c1' }),
+      settle,
+      eq('starts.$M', 0),
+    ),
+    branch(
+      look('B'),
+      act({ t: 'deleteConversation', d: 'B' }),
+      x('B'),
+      connect('A', 'away'),
+      act({ t: 'resolve', d: 'A', op: 'createTask', choice: 'keep' }),
+      connect('A', 'home'),
+      settle,
+      eq('A.messages.0.mark', 'notRun'),
+      see({ A: { copy: { linked: false, writable: true } } }),
+    ),
+  );
+
+  add(
+    'R8-8: the attachments of a message handed to a computer stay on the server until that computer has them, also when the conversation is deleted',
+    NONE,
+    idle,
+    followUp('A', '$m', true),
+    x('A'),
+    x('A'),
+    look('A'),
+    act({ t: 'stop', d: 'A' }),
+    x('A'),
+    eq('A.held.0.files', false),
+    look('B'),
+    act({ t: 'deleteConversation', d: 'B' }),
+    x('B'),
+    see({ server: { writer: { at: 'deleted' } } }),
+    eq('server.uploads', [{ conversation: 'this', messageId: '$m', used: true }]),
+    settle,
+    eq('A.held.0.files', true),
+    eq('server.uploads', []),
+  );
+
+  add(
+    'R8-9: while the connection is down no record that needs the server is made',
+    NONE,
+    idle,
+    look('A'),
+    connect('A', 'off'),
+    unavailable({ t: 'followUp', d: 'A', attach: false }),
+    unavailable({ t: 'stop', d: 'A' }),
+    unavailable({ t: 'moveBack', d: 'A' }),
+    unavailable({ t: 'deleteConversation', d: 'A' }),
+  );
+
+  add(
+    'R8-10: a revoke or a repeated delete is a command whose result can be read again',
+    NONE,
+    idle,
+    raw('B', { kind: 'delete', requestId: 'd1' }),
+    raw('B', { kind: 'delete', requestId: 'd2' }),
+    okIs({ deletion: 'alreadyDeleted' }),
+    raw('B', { kind: 'result', requestId: 'd2', messageId: null }),
+    see({ answer: { type: 'result', known: true, outcome: { deletion: 'alreadyDeleted' } } }),
+    raw('B', { kind: 'revokeHandoff', requestId: 'h1', targetRequestId: 'never' }),
+    raw('B', { kind: 'result', requestId: 'h1', messageId: null }),
+    see({ answer: { type: 'result', known: true, outcome: { target: 'neverReceived' } } }),
+  );
+
+  add(
+    'R8-11: a restored backup whose conversation is on a computer removed since gives the conversation back to the cloud',
+    NONE,
+    idle,
+    ...moveBack('A'),
+    see({ server: { writer: { at: 'device', device: 'A' } } }),
+    ev('backup'),
+    removeDevice('A'),
+    ev('restore'),
+    see({ server: { writer: { at: 'cloud', fromBackup: true } } }),
+  );
+
+  add(
+    'R8-12: held messages run in the order they were sent, also when an earlier one still fetches its files',
+    NONE,
+    idle,
+    followUp('A', '$m', true),
+    x('A'),
+    x('A'),
+    raw('A', { kind: 'goalSet', requestId: 'g1', messageId: 'G' }),
+    look('B'),
+    act({ t: 'moveBack', d: 'B' }),
+    x('B'),
+    ev('moveReady'),
+    x('B'),
+    x('B'),
+    see({ B: { held: [{ messageId: '$m', files: false }, { messageId: 'G', files: true }] } }),
+    unavailable({ t: 'dispatchHeld', d: 'B' }),
+    settle,
+    eq('B.copy.ledger', ['$M', '$m', 'G']),
+  );
+
+  add(
+    'R8-13: a kept new task whose message ended unstarted in the cloud shows as not run as soon as its result is read',
+    NONE,
+    ...createdLost,
+    ev('takeSlot'),
+    ev('prepFail'),
+    see({ server: { inputs: { $M: { state: 'unstarted' } } } }),
+    connect('A', 'away'),
+    act({ t: 'resolve', d: 'A', op: 'createTask', choice: 'keep' }),
+    connect('A', 'home'),
+    // Back on the line the kept record opens a revoke that only reads the result.
+    drive('A'),
+    x('A'),
+    eq('A.messages', [{ messageId: '$M', mark: 'notRun' }]),
+    // It stays an input of the cloud conversation, which a move back may hand over: it is taken back, never run here.
+    unavailable({ t: 'runHere', d: 'A' }),
+    settle,
+  );
+
+  add(
+    'R8-14: inputs a stop handed over are fetched and confirmed when the computer is back on their line, after the user stopped waiting and the conversation was deleted',
+    NONE,
+    idle,
+    followUp('A', '$m', true),
+    x('A'),
+    x('A'),
+    look('A'),
+    act({ t: 'stop', d: 'A' }),
+    x('A'),
+    eq('A.held.0.files', false),
+    connect('A', 'away'),
+    act({ t: 'resolve', d: 'A', op: 'stopTask', choice: 'abandon' }),
+    // No snapshot gives the input again: only the held row can fetch it.
+    look('B'),
+    act({ t: 'deleteConversation', d: 'B' }),
+    x('B'),
+    connect('A', 'home'),
+    settle,
+    eq('A.held.0.files', true),
+    eq('server.uploads', []),
+  );
+
+  add(
+    'R8-15: a delete the user confirmed ends with the new task whose saved conclusion belongs to an earlier pairing',
+    NONE,
+    ...createdLost,
+    look('B'),
+    ...moveBack('B'),
+    ask('A'),
+    act({ t: 'replyQuit', n: 0 }),
+    removeDevice('A'),
+    act({ t: 'deleteConversation', d: 'A' }),
+    settle,
+    see({ A: { copy: null, messages: [], allClosed: true } }),
+  );
+
+  add(
+    'R8-16: a new task the cloud ran, whose saved conclusion belongs to an earlier pairing, shows its cloud conversation after pairing again',
+    NONE,
+    ...createdLost,
+    look('B'),
+    ...moveBack('B'),
+    ask('A'),
+    act({ t: 'replyQuit', n: 0 }),
+    removeDevice('A'),
+    act({ t: 'toCloud', d: 'B', folder: true }),
+    pair('A'),
+    settle,
+    see({ A: { copy: { linked: true }, shown: [{ messageId: '$M', label: 'message' }], inSidebar: true } }),
+  );
+});
+
+group('what the eighth review added to the model (R8M)', () => {
+  add(
+    'R8M-1: a new task with attachments uploads them first and is sent again with new files when the user changes them',
+    NONE,
+    act({ t: 'create', d: 'A', attach: true }),
+    bind('$M', 'A.lastMessage'),
+    x('A'),
+    see({ server: { uploads: [{ messageId: '$M', used: false }] } }),
+    // The files changed before the task left: its upload is released and the task is sent again.
+    act({ t: 'replaceTask', d: 'A' }),
+    x('A'),
+    okIs({ revoke: 'neverReceived' }),
+    // The revoke leaves the old id withdrawn, so the task can never be created under it.
+    see({ server: { inputs: { $M: { state: 'withdrawn' } }, uploads: [] } }),
+    bind('$N', 'A.lastMessage'),
+    // The replacement is a new task under new ids; the old message and its upload are gone from the computer.
+    eq('A.messages', [{ messageId: '$N', mark: 'sending' }]),
+    eq('A.attachmentCopies', ['$N']),
+    x('A'),
+    eq('server.uploads', [{ conversation: 'this', messageId: '$N', used: false }]),
+    // The model holds one conversation id, so the new task's own conversation is not modeled past this point.
+    settle,
+    eq('starts.$M', 0),
+  );
+
+  add(
+    'R8M-2: an answer whose conclusion was saved as the application closed is read again and applied after the restart',
+    NONE,
+    act({ t: 'create', d: 'A' }),
+    bind('$M', 'A.lastMessage'),
+    ask('A'),
+    act({ t: 'replyQuit', n: 0 }),
+    see({ A: { open: { createTask: {} } } }),
+    settle,
+    see({ A: { copy: { linked: true } }, starts: { $M: 1 } }),
+    eq('A.messages.0.mark', 'cloud'),
   );
 });

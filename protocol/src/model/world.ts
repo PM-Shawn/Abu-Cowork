@@ -1,4 +1,4 @@
-import { acknowledgement, act, copyCurrent, detach, drive, driveUpload, emptyDevice, headOp, nextId, noteUnpaired, onAnswer, onChunk, onLine, onList, queueOps, takeFiles, tookKey, wantsRead } from './desktop.ts';
+import { acknowledgement, act, copyCurrent, detach, drive, driveUpload, emptyDevice, headOp, inSidebar, nextId, noteUnpaired, onAnswer, onChunk, onLine, onList, queueOps, saveConclusion, shownMessages, takeFiles, tookKey, wantsRead } from './desktop.ts';
 import { canRun, clone, emptyServer, handle, isCommand, serverEvent } from './server.ts';
 import { DAY, DEVICES, HOUR, WEEK } from './types.ts';
 import type { Action, Answer, Conversation, Device, DeviceId, Envelope, Input, Now, Request, Server, ServerEvent, SyncKind, Truth, World } from './types.ts';
@@ -17,6 +17,8 @@ export function emptyWorld(): World {
     history: [],
     truths: { A: null, B: null },
     packages: {},
+    promised: [],
+    goalWaits: false,
   };
 }
 
@@ -72,6 +74,7 @@ function snapshotTruth(s: Server, device: DeviceId): Truth {
       .map((i) => ({ messageId: i.messageId, attachments: i.attachments, handoff: i.handoff! })),
     run: c.run?.messageId ?? null,
     goal: c.goal === 'set',
+    away: c.inputs.filter((i) => i.state === 'handed' && i.received && i.holder !== device).map((i) => i.messageId),
   };
 }
 
@@ -91,6 +94,7 @@ function packageTruth(s: Server): Truth {
     given: [],
     run: null,
     goal: c.goal === 'set',
+    away: [],
   };
 }
 
@@ -120,6 +124,15 @@ function audit(w: World, before: Server, device: DeviceId, request: Request, ans
   let stable = w.stable;
   let truths = w.truths;
   let packages = w.packages;
+  let promised = w.promised;
+  let goalWaits = w.goalWaits;
+  if (answer.type === 'ok' && !answer.replayed && answer.outcome.result === 'accepted') {
+    // A stop acts only when the run the user saw is still the active one (design §3.7).
+    const acted = request.kind === 'stop' && request.seen === (before.conv.run?.messageId ?? null);
+    if (acted && before.conv.goal === 'set') goalWaits = true;
+    // The user's own send, goal or continue ends the pause (design §3.3).
+    if (request.kind === 'goalSet' || request.kind === 'continue' || request.kind === 'send') goalWaits = false;
+  }
   if (answer.type === 'ok' || answer.type === 'result' || answer.type === 'list') {
     const truth = JSON.stringify(truthNow(after, device));
     if (JSON.stringify(answer.now) !== truth) violations.push(`I3: a ${request.kind} answer says ${JSON.stringify(answer.now)} while the conversation is ${truth}`);
@@ -127,18 +140,37 @@ function audit(w: World, before: Server, device: DeviceId, request: Request, ans
   if (answer.type === 'chunk' && request.kind === 'snapshot' && request.offset === 0) {
     truths = { ...truths, [device]: snapshotTruth(after, device) };
   }
+  if (answer.type === 'result' && request.kind === 'result') {
+    // A later read of a recorded command's result gives the outcome its first answer gave, and the input as it is.
+    const key = `recorded:${after.epoch}:${device}:${request.requestId}`;
+    if (stable[key] !== undefined && (!answer.known || JSON.stringify(answer.outcome) !== stable[key])) {
+      violations.push(`I3: the result of ${request.requestId} reads ${answer.known ? JSON.stringify(answer.outcome) : 'unknown'} after ${stable[key]}`);
+    }
+    const state = after.conv.inputs.find((i) => i.messageId === request.messageId)?.state ?? null;
+    if (answer.input !== state) violations.push(`I3: the result of ${request.requestId} says its input is ${answer.input} while it is ${state}`);
+  }
   if (answer.type === 'ok' && isCommand(request)) {
     const messageId = 'messageId' in request ? request.messageId : null;
     const state = after.conv.inputs.find((i) => i.messageId === messageId)?.state ?? null;
     if (answer.input !== state) violations.push(`I3: a ${request.kind} answer says its input is ${answer.input} while it is ${state}`);
+    const packageVersion = after.conv.move?.packageVersion ?? null;
+    if (answer.packageVersion !== packageVersion) violations.push(`I3: a ${request.kind} answer gives the package ${answer.packageVersion} while it is ${packageVersion}`);
     const final = request.kind !== 'moveBackComplete' || FINAL_MOVES.has(answer.outcome.move ?? '');
     if (final) {
       const key = `${after.epoch}:${device}:${request.requestId}`;
       const text = JSON.stringify(answer.outcome);
       if (stable[key] === undefined) stable = { ...stable, [key]: text };
       else if (stable[key] !== text) violations.push(`I3: ${request.kind} ${request.requestId} answered ${text} after ${stable[key]}`);
+      // A completion that does not finish the move is answered and not appended (design §3.8): its result reads unknown.
+      const recorded = `recorded:${key}`;
+      if (stable[recorded] === undefined && after.conv.requests.some((r) => r.device === device && r.requestId === request.requestId)) stable = { ...stable, [recorded]: text };
     }
-    if (request.kind === 'revokeInput' && before.conv.foreignSeq !== null && before.conv.writer.at !== 'deleted' && after.conv.writer.at === 'deleted') {
+    if (request.kind === 'revokeInput' && (answer.outcome.revoke === 'withdrawn' || answer.outcome.revoke === 'neverReceived') && !promised.includes(request.messageId)) {
+      promised = [...promised, request.messageId];
+    }
+    const created = before.conv.inputs.filter((i) => i.sourceKind === 'create').map((i) => i.messageId);
+    const more = before.conv.inputs.some((i) => i.sourceKind !== 'create') || before.conv.ledger.some((m) => !created.includes(m)) || before.conv.goal === 'set';
+    if (request.kind === 'revokeInput' && more && before.conv.writer.at !== 'deleted' && after.conv.writer.at === 'deleted') {
       violations.push('I4: a revoke removed a conversation that holds more than its create request');
     }
     if (request.kind === 'moveBackComplete' && answer.outcome.move === 'completed' && !answer.replayed && before.conv.move) {
@@ -168,7 +200,7 @@ function audit(w: World, before: Server, device: DeviceId, request: Request, ans
       }
     }
   }
-  return noteDeletion({ ...w, stable, violations, truths, packages });
+  return noteDeletion({ ...w, stable, violations, truths, packages, promised, goalWaits });
 }
 
 function noteDeletion(w: World): World {
@@ -193,17 +225,29 @@ function applyEvent(w: World, event: ServerEvent): World | null {
     if (input?.state === 'preparing' && before.conv.inputs.some((i) => i.state === 'queued' && i.position < input.position)) {
       next = withViolations(next, [`I7: ${input.messageId} started before an earlier input`]);
     }
+    // A launch starts a run from the beginning, or resumes the same run from every write it committed.
+    for (const was of before.conv.inputs) {
+      const now = server.conv.inputs.find((i) => i.messageId === was.messageId);
+      const added = now?.launches.slice(was.launches.length) ?? [];
+      for (const l of added) {
+        const last = was.launches.at(-1);
+        const fresh = l.mode === 'new' && last === undefined && l.at === 0;
+        const resumed = l.mode === 'resume' && last !== undefined && l.runId === last.runId && l.at === was.steps;
+        if (!fresh && !resumed) next = withViolations(next, [`I1: ${was.messageId} was launched as ${l.mode} from ${l.at} after ${was.steps} committed writes`]);
+      }
+    }
   }
   if (event.type === 'moveReady') {
     // A package goes with the backups taken while it is ready, so what it has to give is kept by its key.
     const move = server.conv.move!;
     if (move.device !== 'Z') next = { ...next, packages: { ...next.packages, [packageKey(move.device, move.requestId, move.packageVersion)]: packageTruth(server) } };
   }
+  if (event.type === 'goalNext' && w.goalWaits) next = withViolations(next, ['I7: the goal queued a turn while it waits for the user']);
   if (event.type === 'restore' || event.type === 'undoRestore') {
     // Executions are counted per data line.
     const devices = { ...next.devices };
     for (const id of DEVICES) devices[id] = { ...devices[id], execs: {}, consented: {} };
-    next = { ...next, devices };
+    next = { ...next, devices, goalWaits: false };
   }
   if (event.type === 'pair') {
     // The user pairs the computer again: it is a new device to the server, on a connection made with the new credentials.
@@ -260,6 +304,7 @@ function syncAnswer(w: World, dev: Device, request: Request, answer: Answer): { 
     case 'snapshot': {
       if (!onChunk(dev, request.offset, answer)) return { found: [], truths };
       const found = compareTruth(dev, truths[dev.id], 'snapshot');
+      dev.away = truths[dev.id]?.away ?? [];
       truths = { ...truths, [dev.id]: null };
       return { found, truths };
     }
@@ -359,6 +404,12 @@ function userAct(w: World, d: DeviceId, a: Action): World | null {
     if (m.attachments && !attached.includes(m.messageId)) attached = [...attached, m.messageId];
   }
   for (const id of had) if (!has.has(id) && !dev.gone.includes(id) && !(dev.execs[id] > 0)) dev.gone.push(id);
+  // A task the user sends again with changed files gives up the message it replaces.
+  for (const o of dev.ops) {
+    if (o.kind === 'revoke' && o.then === 'replace' && o.messageId && !before.ops.some((b) => b.id === o.id) && !dev.gone.includes(o.messageId)) dev.gone.push(o.messageId);
+  }
+  // What the user's own action takes out of the message file is given up knowingly as well.
+  for (const id of before.copy?.ledger ?? []) if (!dev.copy?.ledger.includes(id) && !dev.gone.includes(id)) dev.gone.push(id);
   if (a.t === 'resolve' && a.choice === 'abandon') {
     const messageId = dev.ops.find((o) => o.id === a.opId)?.messageId;
     if (messageId && !dev.gone.includes(messageId)) dev.gone.push(messageId);
@@ -381,6 +432,7 @@ function giveUpWritten(dev: Device): void {
 /** The deletion the user confirmed has removed the conversation on the server and here. */
 function markErased(dev: Device): void {
   dev.erased = true;
+  dev.erasedOn = { epoch: dev.epoch!, pairing: dev.pairing };
   giveUpWritten(dev);
 }
 
@@ -389,8 +441,15 @@ function erasedBy(before: Device, dev: Device, answer: Answer | null): boolean {
   for (const op of dev.ops) {
     const was = before.ops.find((o) => o.id === op.id);
     if (!was || was.closed || !op.closed) continue;
-    if (op.kind === 'revoke' && op.then === 'dropLocal' && dev.copy === null) return true;
-    if (op.kind === 'deleteConversation' && answer?.type === 'ok' && answer.outcome.deletion !== null && answer.outcome.deletion !== 'refused') return true;
+    if (op.kind === 'revoke' && op.then === 'dropLocal' && dev.copy === null) {
+      // Closed off its own line, the delete removed only what is here: the server keeps the conversation.
+      if (op.epoch === dev.epoch && op.pairing === dev.pairing) return true;
+      giveUpWritten(dev);
+      continue;
+    }
+    // After a restart the record ends with the conclusion it saved before the application closed.
+    const ended = was.conclusion?.answer ?? answer;
+    if (op.kind === 'deleteConversation' && ended?.type === 'ok' && ended.outcome.deletion !== null && ended.outcome.deletion !== 'refused') return true;
   }
   return false;
 }
@@ -422,9 +481,14 @@ function reply(w: World, n: number): World | null {
   }
   const problem = onAnswer(dev, r.opId, r.request, r.answer);
   const problems = problem ? [`I10: ${problem}`] : [];
+  // A task sent again with changed files is a message the user wrote.
+  if (current.ops.find((o) => o.id === r.opId)?.then === 'replace') {
+    for (const m of dev.messages) if (!current.messages.some((x) => x.messageId === m.messageId) && !dev.wrote.includes(m.messageId)) dev.wrote.push(m.messageId);
+  }
   if (erasedBy(current, dev, r.answer)) markErased(dev);
   const installed = dev.copy?.installedPackage ?? null;
   if (installed !== null && installed !== (current.copy?.installedPackage ?? null) && r.epoch === w.server.epoch) {
+    dev.away = [];
     const completed = w.server.conv.closedMoves.find((m) => m.device === dev.id && m.end === 'completed' && m.packageVersion === installed);
     if (!completed) problems.push(`I5: ${dev.id} installed a package that was not the completed one`);
     else problems.push(...compareTruth(dev, next.packages[packageKey(dev.id, completed.requestId, installed)] ?? null, 'package'));
@@ -434,6 +498,33 @@ function reply(w: World, n: number): World | null {
 
 /** One step of the world. Returns null when the action is not available or changes nothing. */
 export function step(w: World, a: Action): World | null {
+  const next = stepOnce(w, a);
+  return next && noteGoal(w, noteOwn(w, next));
+}
+
+/** The goal waits for the user once the message that set it will not run in the cloud. */
+function noteGoal(before: World, w: World): World {
+  if (w.server.conv.goal !== 'set' || w.goalWaits || w.server.epoch !== before.server.epoch) return w;
+  const objective = (c: World): string | null => c.server.conv.inputs.filter((i) => i.sourceKind === 'goalSet').at(-1)?.state ?? null;
+  const now = objective(w);
+  const left = now === 'withdrawn' || now === 'handed' || now === 'unstarted';
+  return left && objective(before) !== now ? { ...w, goalWaits: true } : w;
+}
+
+/** Remembers what the message file of a conversation each computer writes holds, per data line of the computer. */
+function noteOwn(before: World, w: World): World {
+  let devices = w.devices;
+  for (const id of DEVICES) {
+    const dev = devices[id];
+    const own = dev.epoch !== before.devices[id].epoch || dev.erased ? [] : dev.own;
+    const added = dev.copy?.writable ? dev.copy.ledger.filter((m) => !own.includes(m)) : [];
+    if (own === dev.own && added.length === 0) continue;
+    devices = { ...devices, [id]: { ...dev, own: [...own, ...added] } };
+  }
+  return devices === w.devices ? w : { ...w, devices };
+}
+
+function stepOnce(w: World, a: Action): World | null {
   switch (a.t) {
     case 'serve': {
       const env = w.requests[a.n];
@@ -454,7 +545,10 @@ export function step(w: World, a: Action): World | null {
     case 'replyQuit': {
       const r = w.replies[a.n];
       if (!r) return null;
-      const replied = reply(w, a.n)!;
+      const current = w.devices[r.to];
+      const reaches = current.conn === 'home' && current.epoch === r.epoch && current.session === r.session;
+      const dev = clone(current);
+      const replied = reaches && saveConclusion(dev, r.opId, r.request, r.answer) ? withDevice({ ...w, replies: without(w.replies, a.n) }, dev) : reply(w, a.n)!;
       return userAct(replied, r.to, { t: 'quit', d: r.to }) ?? replied;
     }
     case 'event':
@@ -545,6 +639,10 @@ export function check(w: World): string[] {
     const input = c.inputs.find((i) => i.messageId === r.messageId);
     if (r.revoke !== 'committed' && input && input.launches.length > 0) problems.push(`I1: ${r.messageId} ran in the cloud after the answer ${r.revoke}`);
   }
+  for (const m of w.promised) {
+    const input = c.inputs.find((i) => i.messageId === m);
+    if (input && input.launches.length > 0) problems.push(`I1: ${m} ran in the cloud after a revoke was answered that it never would`);
+  }
   for (const i of c.inputs) {
     const returnable = i.state === 'queued' || i.state === 'preparing' || i.state === 'unstarted' || i.state === 'offered';
     const kept = i.hasBody || c.ledger.includes(i.messageId);
@@ -589,6 +687,10 @@ export function check(w: World): string[] {
       const left = [...dev.held, ...dev.returned, ...dev.messages].map((x) => x.messageId);
       problems.push(`I8: ${id} deleted the conversation and still shows ${left.join(',') || 'its copy'}`);
     }
+    const on = dev.erasedOn;
+    if (on && on.epoch === s.epoch && on.pairing === dev.pairing && copy?.linked && copy.epoch === on.epoch && copy.pairing === on.pairing) {
+      problems.push(`I8: ${id} shows again the conversation it deleted on this data line`);
+    }
     for (const m of dev.messages) {
       if (m.mark === 'sending' && !dev.ops.some((o) => !o.closed && o.messageId === m.messageId)) problems.push(`I10: ${m.messageId} on ${id} shows as sending with no record`);
     }
@@ -597,17 +699,60 @@ export function check(w: World): string[] {
         if (dev.gone.includes(m) || dev.messages.some((x) => x.messageId === m) || dev.returned.some((x) => x.messageId === m)) continue;
         problems.push(`I10: the message ${m} the user wrote on ${id} is gone, and the user did not give it up`);
       }
+      if (dev.epoch === s.epoch && c.writer.at !== 'deleted') {
+        for (const m of dev.own) {
+          if (dev.gone.includes(m) || dev.copy?.ledger.includes(m) || c.ledger.includes(m)) continue;
+          problems.push(`I10: ${m} left the conversation ${id} wrote, and the user did not give it up`);
+        }
+      }
     }
     dev.returned.forEach((r, n) => {
       const lost = w.attached.includes(r.messageId) && !r.attachments;
-      if (!r.attachmentsComplete || lost) problems.push(`I2: the returned message ${r.messageId} on ${id} lost attachments`);
+      // The user took back the text of an input whose attachments the data line it came on no longer gives.
+      if ((!r.attachmentsComplete && !dev.cutOff.includes(r.messageId)) || lost) problems.push(`I2: the returned message ${r.messageId} on ${id} lost attachments`);
       if (dev.held.some((h) => h.messageId === r.messageId)) problems.push(`${r.messageId} on ${id} is both held and returned`);
       if (dev.returned.findIndex((x) => x.messageId === r.messageId) !== n) problems.push(`I10: ${r.messageId} is returned twice on ${id}`);
     });
     for (const o of dev.ops) {
       if (!o.closed && o.kind === 'revoke' && o.targetOp !== null && dev.ops.find((t) => t.id === o.targetOp)?.closed) problems.push(`I10: a revoke on ${id} outlived its target`);
     }
+    problems.push(...shownProblems(w, id));
   }
+  return problems;
+}
+
+/**
+ * I11: a message the user wrote on a computer is shown there for as long as the server keeps it in the
+ * conversation, and one still being sent shows as sending. I12: the sidebar lists a conversation that shows
+ * a message the user wrote, and a copy of a conversation that runs in the cloud.
+ */
+function shownProblems(w: World, id: DeviceId): string[] {
+  const s = w.server;
+  const c = s.conv;
+  const dev = w.devices[id];
+  const problems: string[] = [];
+  const shown = shownMessages(dev);
+  const label = (m: string): string | null => shown.find((x) => x.messageId === m)?.label ?? null;
+  for (const m of dev.messages) {
+    if (m.mark === 'sending' && label(m.messageId) !== 'sending') problems.push(`I11: ${m.messageId} on ${id} is being sent and shows as ${label(m.messageId) ?? 'nothing'}`);
+  }
+  const current = dev.epoch === s.epoch && s.paired[id] && dev.pairing === s.pairing[id] && !dev.unpaired;
+  // A copy of the cloud conversation that this data line has not given yet shows what it read until it reads again.
+  if (!current || dev.erased || (dev.copy?.linked && !copyCurrent(dev))) return problems;
+  let mustList = false;
+  for (const m of dev.wrote) {
+    if (dev.gone.includes(m) || dev.returned.some((r) => r.messageId === m)) continue;
+    // An input that another computer took, or that was withdrawn, leaves the conversation of this one (§4.9).
+    const input = c.inputs.find((i) => i.messageId === m);
+    const kept = input === undefined ? c.ledger.includes(m) : input.state !== 'withdrawn' && !(input.state === 'handed' && input.received);
+    if (!kept || c.writer.at === 'deleted') continue;
+    // The last read of the copy said the other computer took it; it shows again with the next read.
+    if (dev.copy?.linked && copyCurrent(dev) && dev.away.includes(m)) continue;
+    mustList = true;
+    if (label(m) === null) problems.push(`I11: the message ${m} the user wrote on ${id} is in the conversation on the server and ${id} does not show it`);
+  }
+  const running = c.run !== null && dev.copy !== null && dev.copy.linked && copyCurrent(dev) && !dev.knownDeleted;
+  if ((mustList || running) && !inSidebar(dev)) problems.push(`I12: the sidebar of ${id} does not list the conversation`);
   return problems;
 }
 
@@ -671,8 +816,13 @@ function atRest(w: World): string[] {
       if (!waitsForUser(w, dev)) problems.push(`I10: the ${head.kind} record of ${d} (${head.state}) neither closes nor waits for the user`);
       continue;
     }
+    // An input whose attachments were not fetched by now is one the user can still take back.
+    let taking: World | null = w;
+    while (taking && taking.devices[d].held.some((h) => h.state === 'held' && h.attachments && !h.files)) taking = step(taking, { t: 'heldToReturned', d });
+    if (!taking) problems.push(`I10: at rest ${d} holds an input whose attachments it neither fetches nor lets the user take back`);
     const copy = dev.copy;
     if (!s.paired[d] || dev.unpaired || dev.pairing !== s.pairing[d]) continue;
+    if (dev.knownDeleted && dev.epoch === s.epoch && c.writer.at !== 'deleted') problems.push(`I9: at rest ${d} takes the conversation for deleted and the server holds it`);
     if (!copy || !copy.linked || copy.writable || dev.knownDeleted || c.writer.at === 'deleted' || c.writer.at === 'none') continue;
     if (dev.held.some((h) => h.state !== 'held')) continue;
     if (!copyCurrent(dev)) problems.push(`I9: at rest the copy of ${d} is of another data line or pairing`);
@@ -683,8 +833,21 @@ function atRest(w: World): string[] {
       if (!shown || shown.state !== i.state) problems.push(`I9: at rest the copy of ${d} shows ${i.messageId} as ${shown?.state ?? 'absent'} and the server has it ${i.state}`);
     }
     if (copy.run !== (c.run?.messageId ?? null)) problems.push(`I9: at rest the copy of ${d} shows the run of ${copy.run ?? 'nothing'} and the server has ${c.run?.messageId ?? 'none'}`);
+    for (const i of copy.inputs) {
+      if (i.mine && i.state === 'unstarted' && step(w, { t: 'returnInput', d, messageId: i.messageId }) === null) {
+        problems.push(`I2: at rest ${d} cannot take back ${i.messageId}, which it sent and the cloud did not run`);
+      }
+    }
   }
   return problems;
+}
+
+/** A message in the conversation of the computer that was sent after the given input, or null. */
+function laterRan(w: World, d: DeviceId, messageId: string): string | null {
+  const inputs = w.server.conv.inputs;
+  const position = inputs.find((i) => i.messageId === messageId)?.position;
+  if (position === undefined) return null;
+  return w.devices[d].copy?.ledger.find((m) => (inputs.find((i) => i.messageId === m)?.position ?? -1) > position) ?? null;
 }
 
 /**
@@ -743,7 +906,12 @@ export function settle(start: World, memo?: Map<number, string[]>): { world: Wor
         go({ t: 'localStart', d });
         go({ t: 'localFinish', d });
       }
-      if (w.devices[d].held.find((h) => h.state === 'held')?.auto) go({ t: 'dispatchHeld', d });
+      const next = w.devices[d].held.find((h) => h.state === 'held');
+      if (next?.auto) {
+        const later = laterRan(w, d, next.messageId);
+        if (later !== null && problems.length === 0) problems.push(`I7: ${d} runs ${next.messageId} by itself after ${later}, sent after it, ran`);
+        go({ t: 'dispatchHeld', d });
+      }
     }
     after = stateHash(w);
     quiet = after === before;
@@ -780,6 +948,7 @@ export function candidates(w: World, options: ExploreOptions): Action[] {
       'create',
       'runHere',
       'returnOp',
+      'replaceTask',
       'deleteConversation',
       'cancelToCloud',
       'moveBack',
@@ -802,6 +971,7 @@ export function candidates(w: World, options: ExploreOptions): Action[] {
     ] as const) {
       list.push({ t, d });
     }
+    list.push({ t: 'create', d, attach: true });
     list.push({ t: 'followUp', d, attach: false }, { t: 'followUp', d, attach: true }, { t: 'followUp', d, attach: false, large: true });
     list.push({ t: 'toCloud', d, folder: false }, { t: 'toCloud', d, folder: true });
     for (const i of dev.copy?.inputs ?? []) if (i.mine) list.push({ t: 'returnInput', d, messageId: i.messageId });

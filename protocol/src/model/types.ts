@@ -77,6 +77,8 @@ export type MoveStage = MoveEnd | 'preparing' | 'ready' | 'refused' | 'none';
 export interface GivenInput {
   messageId: string;
   attachments: boolean;
+  // The cloud did not run it and ran a later input: the computer that takes it waits for the user.
+  skipped: boolean;
 }
 
 export interface Move {
@@ -107,7 +109,7 @@ export interface ClosedMove {
 export type RevokeMode = 'ifNotCommitted' | 'always';
 
 export type Command =
-  | { kind: 'create'; requestId: string; messageId: string; digest: string }
+  | { kind: 'create'; requestId: string; messageId: string; digest: string; attachments: boolean }
   | { kind: 'send'; requestId: string; messageId: string; digest: string; attachments: boolean; large: boolean }
   | {
       kind: 'toCloud';
@@ -407,7 +409,7 @@ export type OpKind =
   | 'releaseUpload'
   | 'localRun';
 
-export type Then = 'runHere' | 'return' | 'dropLocal' | 'none';
+export type Then = 'runHere' | 'replace' | 'return' | 'dropLocal' | 'none';
 
 export type OpState =
   | 'prepared'
@@ -439,6 +441,9 @@ export interface Held {
   attachments: boolean;
   // Whether the attachment files are in this computer's own attachment folder.
   files: boolean;
+  // The data line and pairing of the handover, on which alone its attachments can be fetched; null for a
+  // message written here.
+  line: { epoch: number; pairing: number } | null;
 }
 
 export interface Package {
@@ -511,6 +516,9 @@ export type MessageMark =
   | 'interrupted'
   | 'elsewhere';
 
+/** How the conversation shows a message: as written, or with one of the notes of design §4.9 and §6.2. */
+export type ShownLabel = 'message' | 'sending' | 'waiting' | 'notRun' | 'interrupted' | 'handed' | 'unknown' | 'notSent' | 'local' | 'elsewhere';
+
 export interface LocalMessage {
   messageId: string;
   mark: MessageMark;
@@ -536,6 +544,15 @@ export interface Copy {
   installedPackage: number | null;
   // A first mirror of this copy has been sent: the server may hold the conversation without this computer having heard so.
   mirrorSent: boolean;
+  // Messages this computer gave the cloud conversation, with the version at which the server accepted them, that
+  // the copy keeps showing until it has read a version at least as new.
+  sent: SentMessage[];
+}
+
+export interface SentMessage {
+  messageId: string;
+  at: number;
+  label: 'message' | 'waiting';
 }
 
 export interface Device {
@@ -560,8 +577,9 @@ export interface Device {
   knownDeleted: boolean;
   // The folder the conversation's files are installed into is missing on this computer.
   folderMissing: boolean;
-  // Attachment copies kept for messages that can still be returned, and originals the user moved.
-  attachmentCopies: string[];
+  // Attachment copies kept for messages that can still be returned, each with the data line the message was
+  // sent on, and originals the user moved.
+  attachmentCopies: Array<{ messageId: string; epoch: number }>;
   movedOriginals: string[];
   // Handovers whose inputs this computer has stored, as `<handoff>/<messageId>`.
   took: string[];
@@ -575,6 +593,14 @@ export interface Device {
   wrote: string[];
   gone: string[];
   erased: boolean;
+  // Ghost: the data line and pairing the user deleted the conversation on; kept when the computer visits another line.
+  erasedOn: { epoch: number; pairing: number } | null;
+  // Ghost: the inputs the last snapshot this computer installed showed taken by the other computer.
+  away: string[];
+  // Ghost: every message in the message file of a conversation this computer wrote, on its present data line.
+  own: string[];
+  // Ghost: the inputs the user took back as text after their attachments could no longer be fetched.
+  cutOff: string[];
 }
 
 export interface Envelope {
@@ -602,9 +628,11 @@ export interface Truth {
   packageVersion: number | null;
   ledger: string[];
   inputs: Array<{ messageId: string; state: InputState }>;
-  given: Array<GivenInput & { handoff: string }>;
+  given: Array<{ messageId: string; attachments: boolean; handoff: string }>;
   run: string | null;
   goal: boolean;
+  // Inputs the other computer had taken when the snapshot was made.
+  away: string[];
 }
 
 export interface World {
@@ -623,16 +651,24 @@ export interface World {
   history: Envelope[];
   truths: Record<DeviceId, Truth | null>;
   packages: Record<string, Truth>;
+  // Ghost: every message the server answered a revoke of with `withdrawn` or `neverReceived`. The answer holds
+  // across restores, so the record is kept outside the server's data.
+  promised: string[];
+  // Ghost: the goal waits for the user. Set when a stop is accepted while the goal is set, and when the message
+  // that set the goal is withdrawn, handed over or ends unstarted; cleared by an accepted send, goal or continue.
+  goalWaits: boolean;
 }
 
 export type SyncKind = 'list' | 'read' | 'mirror' | 'reclaim';
 
 export type Action =
   // user
-  | { t: 'create'; d: DeviceId }
+  | { t: 'create'; d: DeviceId; attach?: boolean }
   | { t: 'followUp'; d: DeviceId; attach: boolean; large?: boolean }
   | { t: 'runHere'; d: DeviceId }
   | { t: 'returnOp'; d: DeviceId }
+  // the user changes the attached files of a new task that has no answer yet and sends it again
+  | { t: 'replaceTask'; d: DeviceId }
   | { t: 'returnInput'; d: DeviceId; messageId: string }
   | { t: 'deleteConversation'; d: DeviceId }
   | { t: 'toCloud'; d: DeviceId; folder: boolean }

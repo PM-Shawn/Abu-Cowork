@@ -17,7 +17,7 @@ describe('the cloud conversation model, named cases', () => {
     });
   }
 
-  it('has a case for each of C1–C35, the sixteen findings, the counterexamples of the sixth review and of the phase A search', () => {
+  it('has a case for each of C1–C35, the sixteen findings, the counterexamples of the sixth and eighth reviews and of the phase A search, and the display walk-through', () => {
     const names = CASES.map((c) => c.name);
     const prefixes = [
       ...Array.from({ length: 35 }, (_, n) => `C${n + 1}:`),
@@ -25,6 +25,11 @@ describe('the cloud conversation model, named cases', () => {
       ...[1, 2, 3, 4, 5, 6, 7, 8, 11, 12].map((n) => `R6-${n}:`),
       'PA-1:',
       'PA-2:',
+      'UX-1:',
+      'UX-2:',
+      ...Array.from({ length: 16 }, (_, n) => `R8-${n + 1}:`),
+      'R8M-1:',
+      'R8M-2:',
     ];
     for (const prefix of prefixes) expect(names.some((name) => name.startsWith(prefix)), prefix).toBe(true);
   });

@@ -97,7 +97,7 @@ export function cloudTaskRunning(): World {
 export function localWithHeld(messageIds: string[]): World {
   const w = clone(emptyWorld());
   w.devices.A.copy = ownCopy();
-  w.devices.A.held = messageIds.map((messageId) => ({ messageId, state: 'held', auto: false, registered: false, finalized: false, handoff: null, attachments: false, files: true }));
+  w.devices.A.held = messageIds.map((messageId) => ({ messageId, state: 'held', auto: false, registered: false, finalized: false, handoff: null, attachments: false, files: true, line: null }));
   return w;
 }
 

@@ -760,8 +760,12 @@ test.describe('S15 备份和恢复', () => {
     await eventually(() => srv.restartCount > restarts1, 'server restarts after restore', TASK_TIMEOUT);
     await srv.waitReady();
 
-    // Server restored to point A and saved an undo point beforehand.
-    expect(fs.readdirSync(path.join(srv.dataDir, 'backups', 'undo')).some((name) => name.endsWith('.tar.gz'))).toBe(true);
+    // Server restored to point A and saved an undo point beforehand, named by the time it was taken.
+    const undoPoints = () => fs.readdirSync(path.join(srv.dataDir, 'backups', 'undo')).filter((name) => name.endsWith('.tar.gz'));
+    expect(undoPoints()).toHaveLength(1);
+    const undoPoint = undoPoints()[0];
+    const undoDate = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'long', timeStyle: 'short' })
+      .format(Number(undoPoint.slice(0, -'.tar.gz'.length)));
     expect(srv.query<{ name: string }>('SELECT name FROM cloud_folders WHERE deleted_at IS NULL')).toEqual([{ name: '恢复前就有的甲' }]);
 
     const undoButton = backupSection(page).getByRole('button', { name: '撤销恢复', exact: true });
@@ -778,7 +782,20 @@ test.describe('S15 备份和恢复', () => {
 
     expect(srv.query<{ name: string }>('SELECT name FROM cloud_folders WHERE deleted_at IS NULL ORDER BY name'))
       .toEqual([{ name: '恢复前就有的甲' }, { name: '恢复前新增的乙' }]);
-    await expect(backupSection(page).getByRole('button', { name: '撤销恢复', exact: true })).toHaveCount(0, { timeout: TASK_TIMEOUT });
+    // The undo keeps its undo point: once the computer is back, the settings it reads again still offer 「撤销恢复」 to it.
+    expect(undoPoints()).toEqual([undoPoint]);
+    await eventually(() => srv.abu('devices', 'list').includes('在线'), 'the desktop reconnects after the undo', TASK_TIMEOUT);
+    await closeSettings(page);
+    await openCloudSettingsPanel(page);
+    const undoAgain = backupSection(page).getByRole('button', { name: '撤销恢复', exact: true });
+    await expect(undoAgain).toBeVisible({ timeout: TASK_TIMEOUT });
+    await undoAgain.click();
+    const again = page.getByRole('alertdialog', { name: '撤销恢复？' });
+    await expect(again).toContainText(`服务器上的数据会回到 ${undoDate} 恢复之前的样子。`);
+    await pressWhenSettled(again.getByRole('button', { name: '取消', exact: true }));
+    await expect(again).toHaveCount(0);
+    expect(srv.query<{ name: string }>('SELECT name FROM cloud_folders WHERE deleted_at IS NULL ORDER BY name'))
+      .toEqual([{ name: '恢复前就有的甲' }, { name: '恢复前新增的乙' }]);
   });
 
   test('S15 Given he switches to a new server and restores from backup, Then other devices reconnect using the new server pairing code', async () => {

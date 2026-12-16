@@ -29,6 +29,12 @@ export function rejectReservedConversationId(id: string): void {
   }
 }
 
+/** Whether the conversation works in a cloud folder that was deleted. */
+export function cloudFolderDeleted(store: Store, conversationId: string): boolean {
+  return store.db.prepare(`SELECT 1 FROM conversations c JOIN cloud_folders f ON f.id = c.workspace_id
+    WHERE c.id = ? AND c.workspace_kind = 'cloudFolder' AND f.deleted_at IS NOT NULL`).get(conversationId) !== undefined;
+}
+
 /** The folder a task works in: what the task environment mounts at `/workspace`. */
 export function workspaceDirectory(dataDir: string, kind: WorkspaceKind, id: string): string {
   if (kind !== 'cloudFolder') rejectReservedConversationId(id);

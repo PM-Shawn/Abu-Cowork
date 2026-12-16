@@ -1,13 +1,15 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { methods, RpcErrorCode } from '@abu/protocol';
+import { environmentId } from '../env/driver';
+import { setTaskFolderGrant } from '../env/taskFolders';
 import { MethodRouter } from '../link/session';
 import { TransferRegistry, TRANSFER_TTL_MS } from '../link/transfers';
 import { testStore } from '../testing/fixtures';
 import { withBackupOperation } from '../backup/operation';
-import { createCloudFolders, registerCloudFolderMethods } from './cloudFolders';
+import { createCloudFolders, registerCloudFolderMethods, type CloudFolders } from './cloudFolders';
 import { bulkDownload, bulkUpload, memoryBulk, openFileSession, type FileSession, type MemoryBulk } from './testing/fileServer';
 
 const sha = (bytes: Uint8Array | string) => createHash('sha256').update(bytes).digest('hex');
@@ -18,13 +20,19 @@ describe('cloud folders', () => {
   let session: FileSession;
   let bulk: MemoryBulk;
   let available: number;
+  let folders: CloudFolders;
+  /** Conversations a worker of which has not exited. */
+  const live = new Set<string>();
+  const foldersOf = (transfers: TransferRegistry) => createCloudFolders(fixture.store, transfers, id => live.has(id));
 
   beforeEach(async () => {
     fixture = testStore();
     available = 64 * 1024 ** 3;
+    live.clear();
     const transfers = new TransferRegistry(fixture.clock, () => available);
     const router = new MethodRouter();
-    registerCloudFolderMethods(router, createCloudFolders(fixture.store, transfers));
+    folders = foldersOf(transfers);
+    registerCloudFolderMethods(router, folders);
     session = await openFileSession(fixture.store, { router });
     bulk = memoryBulk(transfers, session.device.deviceId);
   });
@@ -86,8 +94,77 @@ describe('cloud folders', () => {
     expect(readFileSync(join(root, 'clients/acme.md'), 'utf8')).toBe('signed');
     backup.resolve();
     await generating;
-    createCloudFolders(fixture.store, new TransferRegistry(fixture.clock, () => available));
+    await foldersOf(new TransferRegistry(fixture.clock, () => available)).removeDeleted();
     expect(existsSync(root)).toBe(false);
+  });
+
+  it('keeps the files of a deleted folder while a task of a conversation still runs in it, and removes them once it stopped', async () => {
+    const folderId = await create('Contracts');
+    const root = join(fixture.store.dataDir, 'cloud-folders', folderId);
+    expect(await put(folderId, 'clients/acme.md', Buffer.from('signed'))).toEqual({ ok: true });
+    fixture.store.db.prepare(`INSERT INTO conversations (id,title,location,workspace_kind,workspace_id,status,created_at,updated_at)
+      VALUES ('c','Contracts','cloud','cloudFolder',?,'finished',0,0)`).run(folderId);
+    const backup = Promise.withResolvers<void>();
+    const generating = withBackupOperation(fixture.store, () => backup.promise);
+    await call('cloudFolders.delete', { folderId, clientRequestId: randomUUID() });
+    backup.resolve();
+    await generating;
+    // A worker of the conversation that has not exited yet still has the folder.
+    live.add('c');
+    await folders.removeDeleted();
+    expect(readFileSync(join(root, 'clients/acme.md'), 'utf8')).toBe('signed');
+    live.delete('c');
+    fixture.store.db.prepare("UPDATE conversations SET status='running' WHERE id='c'").run();
+    await folders.removeDeleted();
+    expect(existsSync(root)).toBe(true);
+    fixture.store.db.prepare("UPDATE conversations SET status='stopped' WHERE id='c'").run();
+    await folders.removeDeleted();
+    expect(existsSync(root)).toBe(false);
+  });
+
+  it('refuses to delete a folder a worker of a finished task still has', async () => {
+    const folderId = await create('Contracts');
+    fixture.store.db.prepare(`INSERT INTO conversations (id,title,location,workspace_kind,workspace_id,status,created_at,updated_at)
+      VALUES ('c','Contracts','cloud','cloudFolder',?,'finished',0,0)`).run(folderId);
+    live.add('c');
+    await expect(call('cloudFolders.delete', { folderId, clientRequestId: randomUUID() }))
+      .rejects.toMatchObject({ code: RpcErrorCode.invalidParams, message: 'A task is still using the folder' });
+    live.delete('c');
+    await call('cloudFolders.delete', { folderId, clientRequestId: randomUUID() });
+    expect(existsSync(join(fixture.store.dataDir, 'cloud-folders', folderId))).toBe(false);
+  });
+
+  it('removes each deleted folder on its own: one that cannot be removed is logged, kept for a later sweep, and the others go', async () => {
+    const access = vi.fn<(dataDir: string, root: 'workspaces' | 'cloud-folders', id: string) => Promise<void>>(async () => undefined);
+    setTaskFolderGrant(access);
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      const closed = await create('Closed');
+      const open = await create('Open');
+      const backup = Promise.withResolvers<void>();
+      const generating = withBackupOperation(fixture.store, () => backup.promise);
+      await call('cloudFolders.delete', { folderId: closed, clientRequestId: randomUUID() });
+      await call('cloudFolders.delete', { folderId: open, clientRequestId: randomUUID() });
+      backup.resolve();
+      await generating;
+      // Only the task account may enter a folder the task closed; envctl refuses at this moment.
+      access.mockImplementation(async (_dataDir, _root, id) => {
+        if (id === environmentId(closed)) throw new Error('EACCES: the task account closed the folder');
+      });
+      await folders.removeDeleted();
+      expect(existsSync(join(fixture.store.dataDir, 'cloud-folders', closed))).toBe(true);
+      expect(existsSync(join(fixture.store.dataDir, 'cloud-folders', open))).toBe(false);
+      expect(logged).toHaveBeenCalledWith('Removing deleted cloud folder failed', closed, expect.any(Error));
+      // A later sweep, once envctl gives the access, removes it.
+      access.mockImplementation(async () => undefined);
+      fixture.clock.advance(30_000);
+      await folders.removeDeleted();
+      expect(existsSync(join(fixture.store.dataDir, 'cloud-folders', closed))).toBe(false);
+      expect(access).toHaveBeenCalledWith(fixture.store.dataDir, 'cloud-folders', environmentId(closed));
+    } finally {
+      setTaskFolderGrant(undefined);
+      logged.mockRestore();
+    }
   });
 
   it.skipIf(process.platform === 'win32')('lists nothing through a folder that a link out of the cloud folder took the place of', async () => {
@@ -145,7 +222,8 @@ describe('cloud folders', () => {
       await session.close();
       const transfers = new TransferRegistry(fixture.clock, () => available);
       const router = new MethodRouter();
-      registerCloudFolderMethods(router, createCloudFolders(fixture.store, transfers));
+      folders = foldersOf(transfers);
+      registerCloudFolderMethods(router, folders);
       session = await openFileSession(fixture.store, { router });
       bulk = memoryBulk(transfers, session.device.deviceId);
     }

@@ -5,12 +5,14 @@ import { methods, RpcErrorCode } from '@abu/protocol';
 import type { z } from 'zod';
 import { backupBusy } from '../backup/operation';
 import { environmentId } from '../env/driver';
+import { grantTaskFolder } from '../env/taskFolders';
 import type { MethodRouter } from '../link/session';
 import { RpcFailure } from '../link/rpcFailure';
 import type { TransferRegistry } from '../link/transfers';
 import type { Store } from '../store/store';
 import { inFolder } from './heldFolder';
 import { heldEntries, offerFolderFile, readInFolder } from './results';
+import { cleanupWithRetry } from './storage';
 import { nameKey, namesInside, spelledAsIs, workspaceDirectory } from './workspaces';
 
 type PutParams = z.output<(typeof methods)['cloudFolders.files.put']['params']>;
@@ -24,8 +26,14 @@ type PublishingPut = {
   temp_name: string;
 };
 
-/** Folders kept on the server for tasks to use again and again (S11). */
-export function createCloudFolders(store: Store, transfers: TransferRegistry) {
+/** The conversation statuses of a task that is queued or running. */
+const ACTIVE_STATUSES = new Set(['queued', 'running', 'waiting', 'retrying']);
+
+/**
+ * Folders kept on the server for tasks to use again and again (S11). `liveAttempt` tells whether
+ * a worker of a conversation has not exited yet.
+ */
+export function createCloudFolders(store: Store, transfers: TransferRegistry, liveAttempt: (conversationId: string) => boolean) {
   function folderRoot(folderId: string): string {
     const row = store.db.prepare('SELECT id FROM cloud_folders WHERE id = ? AND deleted_at IS NULL').get(folderId);
     if (!row) throw new RpcFailure(RpcErrorCode.notFound, 'Cloud folder not found');
@@ -85,15 +93,34 @@ export function createCloudFolders(store: Store, transfers: TransferRegistry) {
     }
   }
 
-  /** Removes the files of deleted folders that a backup in progress kept in place. */
-  function removeDeleted(): void {
+  /** Whether a task of a conversation that is not deleted is queued or running in the folder, or a worker of one still has it. */
+  function inUse(folderId: string): boolean {
+    const conversations = store.db.prepare(`SELECT id, deleted_at, status FROM conversations WHERE workspace_kind = 'cloudFolder' AND workspace_id = ?`)
+      .all(folderId) as Array<{ id: string; deleted_at: number | null; status: string }>;
+    return conversations.some(row => (row.deleted_at === null && ACTIVE_STATUSES.has(row.status)) || liveAttempt(row.id));
+  }
+
+  const cleanup = cleanupWithRetry(store, 'Removing deleted cloud folder failed');
+  async function removeFolder(folderId: string): Promise<void> {
+    await grantTaskFolder(store.dataDir, 'cloud-folders', folderId);
+    // A backup that started meanwhile may still list the files: the next sweep after it removes them.
+    if (backupBusy(store)) return;
+    rmSync(workspaceDirectory(store.dataDir, 'cloudFolder', folderId), { recursive: true, force: true });
+  }
+
+  /**
+   * Removes the files of deleted folders: once the delete is recorded, and in each maintenance
+   * sweep for those a backup in progress or a task still using them kept in place. Each folder
+   * is removed on its own; one that fails is logged and tried again by a later sweep.
+   */
+  async function removeDeleted(): Promise<void> {
     if (backupBusy(store)) return;
     for (const { id } of store.db.prepare('SELECT id FROM cloud_folders WHERE deleted_at IS NOT NULL').all() as Array<{ id: string }>) {
-      rmSync(workspaceDirectory(store.dataDir, 'cloudFolder', id), { recursive: true, force: true });
+      if (!lstatSync(workspaceDirectory(store.dataDir, 'cloudFolder', id), { throwIfNoEntry: false }) || inUse(id)) continue;
+      await cleanup.run(id, removeFolder);
     }
   }
 
-  removeDeleted();
   const pendingPuts = `SELECT device_id, request_id, folder_id, path, temp_name FROM cloud_folder_puts WHERE state = 'publishing'`;
   for (const put of store.db.prepare(pendingPuts).all() as PublishingPut[]) recoverPut(put);
   // What a put left in staging without a record (the daemon stopped between the copy and the
@@ -126,16 +153,12 @@ export function createCloudFolders(store: Store, transfers: TransferRegistry) {
       return { folderId };
     },
 
+    /** Records the folder deleted; `removeDeleted` takes its files once the delete is committed. */
     remove(folderId: string) {
-      const root = folderRoot(folderId);
-      const busy = store.db.prepare(`SELECT 1 FROM conversations WHERE workspace_kind = 'cloudFolder' AND workspace_id = ?
-        AND deleted_at IS NULL AND status IN ('queued', 'running', 'waiting', 'retrying')`).get(folderId);
-      if (busy) throw new RpcFailure(RpcErrorCode.invalidParams, 'A task is still using the folder');
+      folderRoot(folderId);
+      if (inUse(folderId)) throw new RpcFailure(RpcErrorCode.invalidParams, 'A task is still using the folder');
       store.db.prepare('UPDATE cloud_folders SET deleted_at = ? WHERE id = ?').run(store.now(), folderId);
       store.db.prepare('DELETE FROM cloud_folder_puts WHERE folder_id = ?').run(folderId);
-      // The database copy of a backup in progress still lists the folder: `removeDeleted` takes
-      // its files once the backup ended.
-      if (!backupBusy(store)) rmSync(root, { recursive: true, force: true });
       rmSync(stagingFolder(folderId), { recursive: true, force: true });
       return { ok: true as const };
     },
@@ -259,6 +282,7 @@ export function registerCloudFolderMethods(router: MethodRouter, folders: CloudF
   router.register('cloudFolders.list', () => ({ items: folders.list() }));
   router.register('cloudFolders.create', (params) => folders.create(params.name));
   router.register('cloudFolders.delete', (params) => folders.remove(params.folderId));
+  router.onCommitted('cloudFolders.delete', () => folders.removeDeleted());
   router.register('cloudFolders.files.list', async (params) => ({ items: await folders.files(params.folderId, params.path) }));
   router.registerPrepared('cloudFolders.files.put', async (params, context) => folders.recoverPendingPut(context.device.deviceId, params),
     (params, context) => folders.put(context.device.deviceId, params));

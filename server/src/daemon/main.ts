@@ -233,8 +233,9 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
     registerRemoteMethods(started.router, store, started.registry);
     const results = createResults(store, started.transfers);
     registerResultMethods(started.router, results);
-    cloudFolders = createCloudFolders(store, started.transfers);
+    cloudFolders = createCloudFolders(store, started.transfers, conversationId => runs?.hasLiveAttempt(conversationId) === true);
     registerCloudFolderMethods(started.router, cloudFolders);
+    await cloudFolders.removeDeleted();
     registerBrowserLoginMethods(started.router, browserLogins);
     if (options.runs) {
       const service = startedRunService(() => runs);

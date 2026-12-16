@@ -204,6 +204,21 @@ it('records due occurrences as failed without a conversation while no desktop sy
   await until(fixture, () => service.triggers.require(trigger.id).runs[0].status === 'completed');
 }, 60_000);
 
+it('records an occurrence in a deleted cloud folder as failed without a conversation, as a folder that cannot be read', async () => {
+  fixture = await startRunFixture({ workerPath, scratch, answer: () => 'Ready' });
+  fixture.store.db.prepare("INSERT INTO cloud_folders (id,name,created_at,deleted_at) VALUES ('gone','Reports',1,2)").run();
+  connect();
+  service.schedules.upsert({ ...task, cloudFolderId: 'gone' });
+  service.triggers.upsert({ ...trigger, action: { ...trigger.action, cloudFolderId: 'gone' }, debounce: { enabled: false, windowSeconds: 0 } });
+  service.start();
+  await vi.advanceTimersByTimeAsync(30_000);
+  service.dispatch(trigger.id, { message: 'Alarm' });
+  const refused = expect.objectContaining({ status: 'error', error: 'workspaceUnreadable', conversationId: '' });
+  expect(service.schedules.require(task.id).runs).toEqual([refused]);
+  expect(service.triggers.require(trigger.id).runs).toEqual([refused]);
+  expect(fixture.store.db.prepare('SELECT count(*) AS count FROM conversations').get()?.count).toBe(0);
+}, 60_000);
+
 it('runs on Shanghai time and coalesces three missed days into one labelled catch-up conversation', async () => {
   fixture = await startRunFixture({ workerPath, scratch, answer: () => 'Ready' });
   connect();

@@ -7,6 +7,7 @@ import type { z } from 'zod';
 import { CLOUD_ATTACHMENT_DIR } from '@/core/cloud/attachments';
 import { isReservedEnvironmentId } from '../env/driver';
 import type { MethodRouter } from '../link/session';
+import { backupBusy } from '../backup/operation';
 import { IDEMPOTENCY_TTL_MS } from '../link/idempotency';
 import { RetryableRpcFailure, RpcFailure } from '../link/rpcFailure';
 import type { TransferRegistry } from '../link/transfers';
@@ -482,7 +483,10 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
     }
   }
 
+  // Both remove files a backup in progress may still read after its copy of the database named
+  // them, so they wait for the next sweep after it.
   function sweep(): void {
+    if (backupBusy(store)) return;
     removeIdleUploads();
     removeUnsentMessages();
   }
@@ -587,7 +591,8 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
      * The computer gives up an upload it began (`uploads.abort`): an upload not committed yet, or
      * a folder committed for no task, is removed (`discardUpload`). Attachments committed into a
      * conversation and a folder a task took stay. An upload that is already gone is answered the
-     * same; one a commit of this process is assembling is answered after it.
+     * same; one a commit of this process is assembling, or one to remove while a backup or a
+     * restore runs, is answered after it.
      */
     abort(deviceId: string, uploadId: string): { ok: true } {
       let row = store.db.prepare('SELECT id, client_request_id, device_id, target_id, state, total_bytes FROM uploads WHERE id = ?')
@@ -601,6 +606,8 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
         if (!row || row.device_id !== deviceId) return { ok: true };
       }
       if (row.state === 'open' || (row.state === 'committed' && row.target_id === null)) {
+        // A backup's copy of the database may already name the folder: it stays until the backup ends.
+        if (backupBusy(store)) retryable('A backup or restore is in progress');
         discardUpload(uploadId, row.target_id);
         recordAbortedBegin(deviceId, row.client_request_id);
       }

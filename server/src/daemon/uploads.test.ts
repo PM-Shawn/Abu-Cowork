@@ -3,6 +3,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, readdirSy
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { methods, RpcErrorCode } from '@abu/protocol';
+import { withBackupOperation } from '../backup/operation';
 import { TransferRegistry } from '../link/transfers';
 import { testStore } from '../testing/fixtures';
 import { bulkUpload as send, memoryBulk, openFileSession, type FileSession, type MemoryBulk } from './testing/fileServer';
@@ -342,6 +343,32 @@ describe('uploads', () => {
     expect(existsSync(workspace(unused.uploadId))).toBe(false);
     expect(fixture.store.db.prepare('SELECT COUNT(*) AS count FROM file_manifests WHERE workspace_id = ?').get(unused.uploadId)).toEqual({ count: 0 });
     await expect(put(idle.uploadId, sha(Buffer.from('more')))).rejects.toMatchObject({ code: RpcErrorCode.notFound });
+  });
+
+  it('keeps the folders and records of uploads given up or idle while a backup runs, and removes them after it', async () => {
+    const notes = Buffer.from('notes');
+    const unused = await begin([fileEntry('notes.txt', notes)]);
+    await uploadAll(unused.uploadId, [{ bytes: notes }], unused.missing);
+    await commit(unused.uploadId);
+    const idle = await begin([fileEntry('idle.txt', notes)]);
+    const backup = Promise.withResolvers<void>();
+    const running = withBackupOperation(fixture.store, () => backup.promise);
+    try {
+      // The backup's copy of the database names the folder and its manifest: both stay.
+      await expect(abort(unused.uploadId)).rejects.toMatchObject({ message: 'A backup or restore is in progress' });
+      fixture.clock.advance(UPLOAD_IDLE_MS + 1);
+      await begin([fileEntry('later.txt', notes)]);
+      expect(uploadIds()).toEqual(expect.arrayContaining([unused.uploadId, idle.uploadId]));
+      expect(existsSync(workspace(unused.uploadId))).toBe(true);
+      expect(fixture.store.db.prepare('SELECT COUNT(*) AS count FROM file_manifests WHERE workspace_id = ?').get(unused.uploadId)).toEqual({ count: 1 });
+    } finally {
+      backup.resolve();
+      await running;
+    }
+    await begin([fileEntry('after.txt', notes)]);
+    expect(uploadIds()).not.toContain(idle.uploadId);
+    expect(uploadIds()).not.toContain(unused.uploadId);
+    expect(existsSync(workspace(unused.uploadId))).toBe(false);
   });
 
   it('gives up a folder committed for no task with its manifest, and refuses to give up an upload of another computer', async () => {
@@ -691,7 +718,7 @@ describe('uploads', () => {
       const router = new MethodRouter();
       uploads = createUploads(fixture.store, transfers, () => available);
       registerUploadMethods(router, uploads);
-      registerCloudFolderMethods(router, createCloudFolders(fixture.store, transfers));
+      registerCloudFolderMethods(router, createCloudFolders(fixture.store, transfers, () => false));
       session = await openFileSession(fixture.store, { router });
       bulk = memoryBulk(transfers, session.device.deviceId);
     }

@@ -5,6 +5,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { RpcErrorCode } from '@abu/protocol';
 import { resetGoalDriverForTest } from '@/core/goal/goalDriver';
 import { buildWorker } from '../../../scripts/build-worker.mjs';
+import { withBackupOperation } from '../backup/operation';
 import { MethodRouter } from '../link/session';
 import { TransferRegistry } from '../link/transfers';
 import { createCloudFolders, registerCloudFolderMethods } from './cloudFolders';
@@ -63,7 +64,7 @@ describe('cloud tasks', () => {
     registerUploadMethods(router, createUploads(fixture.store, transfers, () => 64 * 1024 ** 3));
     registerTaskMethods(router, createTasks(fixture.store, () => fixture.service));
     registerResultMethods(router, createResults(fixture.store, transfers));
-    registerCloudFolderMethods(router, createCloudFolders(fixture.store, transfers));
+    registerCloudFolderMethods(router, createCloudFolders(fixture.store, transfers, id => fixture.service.hasLiveAttempt(id)));
     session = await openFileSession(fixture.store, { router, events: fixture.events });
     bulk = memoryBulk(transfers, session.device.deviceId);
   }
@@ -165,6 +166,16 @@ describe('cloud tasks', () => {
       { path: 'notes.txt', kind: 'created', newSha256: sha('new'), size: 3, executable: false },
     ]);
     expect(await listed(empty.conversationId)).toMatchObject({ workspaceKind: 'empty', writeBackPending: false });
+
+    // A backup keeps the files of the folder deleted meanwhile; the conversation in it starts no run there.
+    const backup = Promise.withResolvers<void>();
+    const generating = withBackupOperation(fixture.store, () => backup.promise);
+    await session.client.call('cloudFolders.delete', { folderId, clientRequestId: randomUUID() });
+    await expect(session.client.call('tasks.send', { conversationId: inFolder.conversationId, message: 'TASK_FOLDER', clientRequestId: randomUUID() }))
+      .rejects.toMatchObject({ code: RpcErrorCode.notFound, message: 'Cloud folder not found' });
+    expect(runOf(fixture, inFolder.conversationId).state).toBe('finished');
+    backup.resolve();
+    await generating;
   }, 60_000);
 
   it('gives a task that waits in the queue its place, 0 at the head, and none to a task that starts at once', async () => {

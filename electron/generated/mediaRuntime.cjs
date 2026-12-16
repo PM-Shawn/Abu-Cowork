@@ -52752,6 +52752,7 @@ var zhCN = {
         installCommandRequired: "这个新版本不能自动安装，服务器仍在使用当前版本。请使用安装命令更新服务器。"
       },
       autoBackupFailed: "今天的自动备份试了 3 次都没有完成，明天会再试。",
+      backupSavedUnconfirmed: "备份已保存到电脑，但服务器没有接受这次保存的确认。服务器上的这份备份会在完成一天后删除。",
       passwordChangedElsewhere: "备份密码已在「{device}」上更改。之后的备份用新密码，之前保存的备份仍然用原来的密码。",
       autoBackupMovedElsewhere: "自动备份已改为保存到「{device}」。",
       changedAt: "更改时间：{time}",
@@ -57588,6 +57589,7 @@ The task was blocked by permissions at the "{mode}" tier: {list}. Raise the task
         installCommandRequired: "This new version cannot be installed automatically. The server is still running the current version. Run the install command to update the server."
       },
       autoBackupFailed: "Today's automatic backup failed 3 times. It will try again tomorrow.",
+      backupSavedUnconfirmed: "The backup is saved on this computer, but the server did not accept the confirmation. The server removes its copy a day after the backup was finished.",
       passwordChangedElsewhere: 'The backup password was changed on "{device}". Later backups use the new password; backups saved before still use the previous password.',
       autoBackupMovedElsewhere: 'Automatic backups are now saved to "{device}".',
       changedAt: "Changed at {time}",

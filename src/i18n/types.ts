@@ -4790,6 +4790,11 @@ export interface TranslationDict {
     wordsOnlyMessage: string;
     savedFileNotice: string;
     scanningFolder: string;
+    scanFailed: string;
+    scanFolderNotPicked: string;
+    scanFolderNoAccess: string;
+    scanFolderChanged: string;
+    rescanFolder: string;
     uploadSize: string;
     estimatedTime: string;
     estimatedSeconds: string;

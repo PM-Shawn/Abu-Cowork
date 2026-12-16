@@ -4,8 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import { setLanguage } from '@/i18n';
+import { cloudConnection } from '@/core/cloud/connection';
 import type { FolderScan } from '@/core/cloud/uploadRecords';
-import CloudPreSendBar from './CloudPreSendBar';
+import CloudPreSendBar, { ConnectedCloudPreSend } from './CloudPreSendBar';
 
 const SAMPLE_SCAN: FolderScan = {
   root: '/Users/demo/work',
@@ -144,5 +145,61 @@ describe('CloudPreSendBar', () => {
 
     fireEvent.click(screen.getByRole('button', { name: '改用这台电脑' }));
     expect(onUseThisComputer).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('ConnectedCloudPreSend', () => {
+  beforeEach(() => {
+    setLanguage('zh-CN');
+    vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue({
+      status: 'connected', revision: 1, server: { serverId: 's', deviceId: 'd', serverName: 'S', serverEndpointId: 'ep' },
+    });
+    vi.spyOn(cloudConnection, 'start').mockResolvedValue();
+    vi.spyOn(cloudConnection, 'call').mockResolvedValue({ freeBytes: 100 * 1024 * 1024, capacityKind: 'disk' });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    setLanguage('system');
+  });
+
+  it('ends the scanning line with the reason when the folder cannot be read, and scans again on 重新扫描', async () => {
+    const outsidePickedFolders = { ok: false, error: { code: 'outsideScope', message: 'fs: path is outside the allowed scope: /Users/Shared/work' } };
+    let scanReply: unknown = outsidePickedFolders;
+    const host = vi.fn(async (action: string) => {
+      if (action === 'upload.scan') return scanReply;
+      if (action === 'upload.speed') return { ok: true, value: 1024 * 1024 };
+      throw new Error(`Unexpected ${action}`);
+    });
+    vi.stubGlobal('__ABU_SHELL__', { cloud: host });
+    const onSpaceBlockedChange = vi.fn();
+    render(
+      <DesignSystemProvider>
+        <ConnectedCloudPreSend
+          localFolderPath="/Users/Shared/work"
+          hasCloudFolder={false}
+          permissionMode="smart"
+          canSend
+          onSpaceBlockedChange={onSpaceBlockedChange}
+          onLocalOnlyChange={vi.fn()}
+          onContinueSend={vi.fn()}
+          onUseThisComputer={vi.fn()}
+        />
+      </DesignSystemProvider>,
+    );
+
+    const failure = await screen.findByTestId('cloud-scan-failure');
+    expect(failure).toHaveTextContent('无法读取这个文件夹：这个位置需要你在选择框中选过才能读取。');
+    expect(failure).not.toHaveTextContent('allowed scope');
+    expect(screen.queryByText(/正在扫描文件夹/)).not.toBeInTheDocument();
+
+    scanReply = { ok: true, value: { ...SAMPLE_SCAN, root: '/Users/Shared/work' } };
+    fireEvent.click(screen.getByRole('button', { name: '重新扫描' }));
+    expect(await screen.findByText(/上传大小/)).toHaveTextContent('10.0 MB');
+    expect(screen.queryByTestId('cloud-scan-failure')).not.toBeInTheDocument();
+    expect(host.mock.calls.filter(([action]) => action === 'upload.scan')).toHaveLength(2);
+    expect(onSpaceBlockedChange).toHaveBeenLastCalledWith(false);
   });
 });

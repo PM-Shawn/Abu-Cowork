@@ -4,6 +4,7 @@ import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createCloudHost } from '../../../electron/cloud/linkHost.cjs';
+import { createPickedLocations } from '../../../electron/cloud/pickedLocations.cjs';
 import { createUploadRecords } from '../../../electron/cloud/uploadRecords.cjs';
 import { filePublisher, sha, startDeskApp, startDeskServer, type DeskApp, type DeskServer } from '@/test/cloudDesktop';
 import { createConversationPaths } from '@/core/session/conversationPaths';
@@ -575,6 +576,7 @@ describe('what the app left in a folder when it stopped', () => {
       native, dataDir, libraryRoot, appDataDir: path.join(server.dir, 'app'), publisher: filePublisher(),
       secrets: { get: () => Buffer.alloc(32, 1).toString('base64'), set: () => {} },
       trash: async () => { throw new Error('No undo expected'); }, chooseFolder: async () => null,
+      picked: createPickedLocations(dataDir),
     });
     try {
       expect((await fs.readdir(local)).sort()).toEqual([path.basename(hidden), path.basename(staging), 'report.txt'].sort());

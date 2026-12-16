@@ -17,9 +17,12 @@ import {
 import type { FolderScan } from '@/core/cloud/uploadRecords';
 import {
   createCloudTaskDeps,
+  folderScanFailure,
+  folderScanFailureReason,
   formatCloudBytes,
   formatCloudDuration,
   readLocalOnlyConnectors,
+  type FolderScanFailure,
   type LocalOnlyConnector,
 } from '@/core/cloud/cloudTaskRuntime';
 import { useCloudConnection } from '@/hooks/useCloudConnection';
@@ -33,6 +36,8 @@ export interface ScanProgressInfo {
 export interface CloudPreSendBarProps {
   scan: FolderScan | null;
   scanning: ScanProgressInfo | null;
+  /** Why the scan of the folder did not finish, with 「重新扫描」 as the way on. */
+  scanFailure?: { reason: string; onRescan: () => void } | null;
   freeBytes: number | null;
   bytesPerSecond: number | null;
   permissionMode: PermissionMode;
@@ -52,6 +57,7 @@ export interface CloudPreSendBarProps {
 export default function CloudPreSendBar({
   scan,
   scanning,
+  scanFailure = null,
   freeBytes,
   bytesPerSecond,
   permissionMode,
@@ -70,6 +76,7 @@ export default function CloudPreSendBar({
 
   const hasContent = Boolean(
     scanning
+    || scanFailure
     || summary
     || permissionMode === 'standard'
     || localOnlyConnectors.length > 0,
@@ -87,6 +94,21 @@ export default function CloudPreSendBar({
               size: formatCloudBytes(scanning.bytes),
             })}
           />
+        </div>
+      )}
+
+      {scanFailure && (
+        <div data-testid="cloud-scan-failure">
+          <InlineMessage
+            tone="danger"
+            action={(
+              <Button size="sm" variant="secondary" onClick={scanFailure.onRescan}>
+                {t.cloud.rescanFolder}
+              </Button>
+            )}
+          >
+            {format(t.cloud.scanFailed, { reason: scanFailure.reason })}
+          </InlineMessage>
         </div>
       )}
 
@@ -179,6 +201,10 @@ export function ConnectedCloudPreSend({
   const [scan, setScan] = useState<FolderScan | null>(null);
   const [estimate, setEstimate] = useState<UploadEstimate | null>(null);
   const [scanning, setScanning] = useState<ScanProgressInfo | null>(null);
+  const [scanFailure, setScanFailure] = useState<FolderScanFailure | null>(null);
+  /** Counts 「重新扫描」 presses: each one scans the folder again. */
+  const [scanAttempt, setScanAttempt] = useState(0);
+  const { t } = useI18n();
 
   const localOnlyConnectors = useMemo(
     () => (snapshot.server ? readLocalOnlyConnectors(snapshot.server) : []),
@@ -192,6 +218,7 @@ export function ConnectedCloudPreSend({
   const shouldScan = Boolean(localFolderPath && !hasCloudFolder && snapshot.status === 'connected' && snapshot.server);
 
   useEffect(() => {
+    setScanFailure(null);
     if (!shouldScan || !localFolderPath) {
       setScan(null);
       setEstimate(null);
@@ -222,13 +249,20 @@ export function ConnectedCloudPreSend({
       setScan(folder);
       setEstimate(upload);
       onSpaceBlockedChange(!checkSpace(folder.files, new Set(), upload.freeBytes).fits);
+    }, (error: unknown) => {
+      if (cancelled) return;
+      setScanning(null);
+      setScan(null);
+      setEstimate(null);
+      onSpaceBlockedChange(false);
+      setScanFailure(folderScanFailure(error));
     });
 
     return () => {
       cancelled = true;
       unlisten?.();
     };
-  }, [shouldScan, localFolderPath, connection, onSpaceBlockedChange]);
+  }, [shouldScan, localFolderPath, connection, onSpaceBlockedChange, scanAttempt]);
 
   if (snapshot.status !== 'connected' || !snapshot.server) return null;
 
@@ -236,6 +270,10 @@ export function ConnectedCloudPreSend({
     <CloudPreSendBar
       scan={scan}
       scanning={scanning}
+      scanFailure={scanFailure && {
+        reason: folderScanFailureReason(t, scanFailure),
+        onRescan: () => setScanAttempt((attempt) => attempt + 1),
+      }}
       freeBytes={estimate?.freeBytes ?? null}
       bytesPerSecond={estimate?.bytesPerSecond ?? null}
       permissionMode={permissionMode}

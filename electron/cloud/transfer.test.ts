@@ -1,11 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import { createRequire } from 'node:module';
+import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { isExcludedFromUpload } from '@/core/cloud/uploadExclusions';
 import { SENSITIVE_HOME_PATHS, WINDOWS_SENSITIVE_HOME_PATHS } from '@/core/tools/sensitivePaths';
+import { createPickedLocations } from './pickedLocations.cjs';
 import { CHUNK_BYTES, scan } from './scanWorker.cjs';
 import { createTemporaryNames } from './temporaryNames.cjs';
 import { asideName, createTransferHost } from './transfer.cjs';
@@ -24,6 +26,7 @@ const noWrites = { select: async () => { throw new Error('No write expected'); }
 /** What a write-back keeps for undo; these tests undo nothing. */
 const copiesOf = (appDataDir: string, records: ReturnType<typeof createUploadRecords>) => createWriteBackCopies({
   appDataDir, publisher: noWrites, temporaryNames: createTemporaryNames(records), trash: async () => { throw new Error('No undo expected'); },
+  picked: createPickedLocations(appDataDir),
 });
 
 describe('cloud transfer host checks', () => {
@@ -43,7 +46,7 @@ describe('cloud transfer host checks', () => {
       openBulk,
       pairedServerId: () => server.serverId,
       chooseFolder: async () => { throw new Error('No dialog expected'); },
-      copies: copiesOf(path.join(dataDir, 'app'), records),
+      copies: copiesOf(path.join(dataDir, 'app'), records), picked: createPickedLocations(path.join(dataDir, 'app')),
     });
   });
 
@@ -126,7 +129,7 @@ describe('cloud transfer host checks', () => {
       },
       pairedServerId: () => paired,
       chooseFolder: async () => { throw new Error('No dialog expected'); },
-      copies: copiesOf(path.join(dataDir, 'bulk'), records),
+      copies: copiesOf(path.join(dataDir, 'bulk'), records), picked: createPickedLocations(path.join(dataDir, 'bulk')),
       // Each reading of the clock is 10 seconds later, so a speed test sends one block.
       clock: () => (tick += 10_000),
     });
@@ -161,7 +164,7 @@ describe('cloud transfer host checks', () => {
     const closed = vi.fn(() => { throw new Error('Waited for the peer'); });
     const bulkHost = createTransferHost({
       dataDir, records, pairedServerId: () => server.serverId,
-      copies: copiesOf(dataDir, records),
+      copies: copiesOf(dataDir, records), picked: createPickedLocations(dataDir),
       openBulk: async () => ({ close, closed, openStream: async () => ({
         write: async () => {}, read: async () => Buffer.from('report'),
       }) }),
@@ -231,6 +234,46 @@ describe('cloud transfer host checks', () => {
       .rejects.toThrow(/private/);
     await expect(host.dispatch('file.describe', { path: path.join(own, 'server.json') }, server)).rejects.toThrow(/private/);
     expect(records.list('upload', server.serverId)).toEqual([]);
+  });
+
+  // macOS lets the open dialog pick `/Users/Shared`, which lies outside the app's own file access.
+  it.skipIf(process.platform === 'win32')('scans, sends, writes back and undoes in a folder outside the app\'s own file access once it was picked in an open dialog', async () => {
+    // With the home elsewhere, the test's folders stand where `/Users/Shared` stands.
+    const homedir = vi.spyOn(os, 'homedir').mockReturnValue(path.join(path.parse(dataDir).root, 'abu-home-elsewhere'));
+    try {
+      const shared = path.join(dataDir, 'shared');
+      await fs.mkdir(shared);
+      await fs.writeFile(path.join(shared, 'a.txt'), 'a');
+      const elsewhere = path.join(dataDir, 'elsewhere');
+      await fs.mkdir(elsewhere);
+      await fs.writeFile(path.join(elsewhere, 'notes.txt'), 'notes');
+      await fs.writeFile(path.join(elsewhere, 'other.txt'), 'other');
+      const task = { message: 'm', permissionMode: 'standard', model: { providerId: 'p', modelId: 'm' } };
+      await expect(host.dispatch('upload.scan', { root: shared }, server)).rejects.toMatchObject({ code: 'outsideScope' });
+
+      // The open dialog keeps what the person picked: a folder, and a single file of another folder.
+      createPickedLocations(path.join(dataDir, 'app')).remember([shared, path.join(elsewhere, 'notes.txt')]);
+      expect(await host.dispatch('upload.scan', { root: shared }, server)).toMatchObject({ files: [{ path: 'a.txt' }] });
+      expect(await host.dispatch('file.describe', { path: path.join(elsewhere, 'notes.txt') }, server)).toMatchObject({ name: 'notes.txt' });
+      await expect(host.dispatch('file.describe', { path: path.join(elsewhere, 'other.txt') }, server)).rejects.toMatchObject({ code: 'outsideScope' });
+      const prepared = await host.dispatch('upload.prepare', {
+        root: shared, task, attachments: [{ source: path.join(elsewhere, 'notes.txt'), name: 'notes.txt' }],
+      }, server);
+      await host.dispatch('upload.created', { clientRequestId: prepared.clientRequestId, conversationId: 'c-1' }, server);
+      await expect(host.dispatch('writeBack.inspect', { root: shared, conversationId: 'c-1', paths: [] }, server))
+        .resolves.toMatchObject({ rootExists: true });
+
+      const copies = copiesOf(path.join(dataDir, 'app'), records);
+      const conversationId = randomUUID();
+      const loopId = randomUUID();
+      const written = { kind: 'file', sha256: createHash('sha256').update('b').digest('hex') };
+      expect(await copies.keep({ conversationId, loopId, root: shared, absolute: path.join(shared, 'a.txt'), after: written })).toBe(true);
+      const recorded = path.join(shared, 'a.txt').split(path.sep).join('/');
+      expect(await copies.assess({ conversationId, loopId, direction: 'undo', paths: [recorded] }))
+        .toEqual({ [recorded]: { path: recorded, relocated: false, status: 'inPlace' } });
+    } finally {
+      homedir.mockRestore();
+    }
   });
 
   it('gives a write-back and its undo no folder that has become private to the main process', async () => {
@@ -435,7 +478,7 @@ describe('cloud transfer host checks', () => {
       }),
       pairedServerId: () => server.serverId,
       chooseFolder: async () => { throw new Error('No dialog expected'); },
-      copies: copiesOf(path.join(dataDir, 'bulk-key'), records),
+      copies: copiesOf(path.join(dataDir, 'bulk-key'), records), picked: createPickedLocations(path.join(dataDir, 'bulk-key')),
     });
 
     try {
@@ -495,7 +538,7 @@ describe('cloud transfer host checks', () => {
       }),
       pairedServerId: () => server.serverId,
       chooseFolder: async () => { throw new Error('No dialog expected'); },
-      copies: copiesOf(path.join(dataDir, 'bulk-parent'), records),
+      copies: copiesOf(path.join(dataDir, 'bulk-parent'), records), picked: createPickedLocations(path.join(dataDir, 'bulk-parent')),
     });
 
     try {
@@ -544,7 +587,7 @@ describe('cloud transfer host checks', () => {
       }),
       pairedServerId: () => server.serverId,
       chooseFolder: async () => { throw new Error('No dialog expected'); },
-      copies: copiesOf(path.join(dataDir, 'bulk-chunk'), records),
+      copies: copiesOf(path.join(dataDir, 'bulk-chunk'), records), picked: createPickedLocations(path.join(dataDir, 'bulk-chunk')),
     });
 
     try {
@@ -608,7 +651,7 @@ describe('cloud transfer host checks', () => {
       }),
       pairedServerId: () => server.serverId,
       chooseFolder: async () => { throw new Error('No dialog expected'); },
-      copies: copiesOf(path.join(dataDir, 'bulk-key-chunk'), records),
+      copies: copiesOf(path.join(dataDir, 'bulk-key-chunk'), records), picked: createPickedLocations(path.join(dataDir, 'bulk-key-chunk')),
     });
 
     try {
@@ -700,7 +743,7 @@ describe('cloud transfer host checks', () => {
       }),
       pairedServerId: () => server.serverId,
       chooseFolder: async () => { throw new Error('No dialog expected'); },
-      copies: copiesOf(path.join(dataDir, 'bulk-root-ssh'), records),
+      copies: copiesOf(path.join(dataDir, 'bulk-root-ssh'), records), picked: createPickedLocations(path.join(dataDir, 'bulk-root-ssh')),
     });
 
     try {
@@ -774,7 +817,7 @@ describe('cloud transfer host checks', () => {
       }),
       pairedServerId: () => server.serverId,
       chooseFolder: async () => { throw new Error('No dialog expected'); },
-      copies: copiesOf(path.join(dataDir, 'bulk-key-race'), records),
+      copies: copiesOf(path.join(dataDir, 'bulk-key-race'), records), picked: createPickedLocations(path.join(dataDir, 'bulk-key-race')),
     });
 
     try {
@@ -850,7 +893,7 @@ describe('cloud transfer host checks', () => {
       }),
       pairedServerId: () => server.serverId,
       chooseFolder: async () => { throw new Error('No dialog expected'); },
-      copies: copiesOf(path.join(dataDir, 'bulk-plain-digest'), records),
+      copies: copiesOf(path.join(dataDir, 'bulk-plain-digest'), records), picked: createPickedLocations(path.join(dataDir, 'bulk-plain-digest')),
     });
 
     try {

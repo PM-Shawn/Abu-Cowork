@@ -292,6 +292,7 @@ function createNativePublisher(createNativeFileSession) {
  *   pairedServerId: () => string | null,
  *   chooseFolder: (title?: string) => Promise<string | null>,
  *   copies: ReturnType<typeof import('./writeBackCopies.cjs').createWriteBackCopies>,
+ *   picked: ReturnType<typeof import('./pickedLocations.cjs').createPickedLocations>,
  *   platform?: string,
  *   scan?: typeof scanFolder,
  *   onScanProgress?: (progress: { root: string, files: number, bytes: number }) => void,
@@ -300,7 +301,7 @@ function createNativePublisher(createNativeFileSession) {
  */
 function createTransferHost(options) {
   const {
-    dataDir, records, publisher, openBulk, pairedServerId, chooseFolder, copies, platform = process.platform, scan = scanFolder,
+    dataDir, records, publisher, openBulk, pairedServerId, chooseFolder, copies, picked, platform = process.platform, scan = scanFolder,
     onScanProgress = () => {}, clock = () => performance.now(),
   } = options;
   const ABSENT = { kind: 'absent' };
@@ -1061,9 +1062,11 @@ function createTransferHost(options) {
   }
 
   async function dispatch(action, request, server) {
-    // What the renderer names stays within its own file access, which keeps out the main
-    // process's private folders (`fsHost.assertAllowed`).
-    for (const named of rendererPaths(action, request, server)) assertAllowed(absoluteFolder(named));
+    // What the renderer names stays within its own file access or what the person picked in an
+    // open dialog, which both keep out the main process's private folders (`fsHost.assertAllowed`).
+    const named = rendererPaths(action, request, server);
+    const pickedLocations = named.length === 0 ? [] : picked.list();
+    for (const item of named) assertAllowed(absoluteFolder(item), { picked: pickedLocations });
     if (action.startsWith('writeBack.')) await recoverLeftovers();
     switch (action) {
       // The preview before sending: what would be sent, with nothing kept to resume.

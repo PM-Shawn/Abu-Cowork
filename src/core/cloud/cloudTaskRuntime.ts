@@ -32,7 +32,7 @@ import { CloudDisconnectedError, CloudRpcError, type CloudEvent, type PairedServ
 import { isCloudAttachmentPath, messageWithAttachments, planCloudAttachments } from './attachments';
 import { addAttachmentsToCloudFolder, listCloudFolders } from './cloudFolders';
 import { deviceOnlyConnectors } from './migrationManifest';
-import { finishMoveBack, keepCloudTaskConversation } from './handoff';
+import { finishMoveBack, keepCloudTaskConversation, moveUsesUpload } from './handoff';
 import { localConversationId, serverConversationId, useHandoffStore } from './handoffStore';
 import { cloudConversationOf } from './conversationPlace';
 import {
@@ -205,6 +205,38 @@ export function describedFailure(error: unknown): string | undefined {
   if ((error instanceof CloudHostError && DESCRIBED_HOST_CODES.has(error.code))
     || (error instanceof CloudRpcError && DESCRIBED_RPC_CODES.has(error.code))) return error.message;
   return undefined;
+}
+
+/** Why the scan of the folder before sending did not finish. */
+export type FolderScanFailure =
+  | { kind: 'offline' }
+  | { kind: 'notPicked' }
+  | { kind: 'noAccess' }
+  | { kind: 'changed' }
+  | { kind: 'described'; message: string }
+  | { kind: 'other' };
+
+export function folderScanFailure(error: unknown): FolderScanFailure {
+  if (error instanceof CloudDisconnectedError) return { kind: 'offline' };
+  // The folder lies outside the app's own file access and was not picked in an open dialog.
+  if (error instanceof CloudHostError && error.code === 'outsideScope') return { kind: 'notPicked' };
+  if (error instanceof CloudHostError && (error.code === 'EACCES' || error.code === 'EPERM')) return { kind: 'noAccess' };
+  if (error instanceof CloudHostError && error.code === 'sourceChanged') return { kind: 'changed' };
+  const described = describedFailure(error);
+  if (described !== undefined) return { kind: 'described', message: described };
+  console.error('[cloud] scanning the folder before sending failed', error);
+  return { kind: 'other' };
+}
+
+export function folderScanFailureReason(t: TranslationDict, failure: FolderScanFailure): string {
+  switch (failure.kind) {
+    case 'offline': return t.cloud.serverOffline;
+    case 'notPicked': return t.cloud.scanFolderNotPicked;
+    case 'noAccess': return t.cloud.scanFolderNoAccess;
+    case 'changed': return t.cloud.scanFolderChanged;
+    case 'described': return failure.message;
+    case 'other': return t.cloud.failedUnexpected;
+  }
 }
 
 function sendFailure(error: unknown): CloudSendFailure {
@@ -747,14 +779,19 @@ export function startCloudTaskWatch(
   };
 
   const resumeListedUpload = async (deps: CloudTaskDeps, retired: Set<string>, record: UploadRecord) => {
-    // The folder of a conversation moving to the cloud belongs to that move (`handoffToCloud`);
-    // a task this window created is being joined to its conversation (`runSend`).
-    if (record.handoffConversationId || retired.has(record.clientRequestId) || sendingRecords.has(record.clientRequestId)) return;
-    // An upload being given up is only given up.
+    // An upload being given up is only given up: one a new scan replaced (`renewUpload`) too.
     if (record.state === 'abandoning') {
       await abortUpload(deps, record);
       return;
     }
+    // The folder of a conversation moving to the cloud belongs to that move (`handoffToCloud`) until
+    // the move is settled; a move that did not happen leaves it to be given up. A task this window
+    // created is being joined to its conversation (`runSend`).
+    if (record.handoffConversationId !== undefined) {
+      if (!moveUsesUpload(record)) await abortUpload(deps, record);
+      return;
+    }
+    if (retired.has(record.clientRequestId) || sendingRecords.has(record.clientRequestId)) return;
     if (record.attachmentConversationId !== undefined) {
       // The attachments of a message are sent with it; a window that stopped sending them left
       // this record, and the server gives up what it kept of them.

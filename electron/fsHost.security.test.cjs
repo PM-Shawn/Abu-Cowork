@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { EventEmitter } = require('node:events');
-const { fsDispatch, canonicalizeForPathPolicy } = require('./fsHost.cjs');
+const { fsDispatch, canonicalizeForPathPolicy, assertAllowed, protectMainDirectory } = require('./fsHost.cjs');
 const { fsWatchDispatch, cleanupFsWatchesForSender } = require('./fsWatchHost.cjs');
 
 const app = {};
@@ -34,6 +34,19 @@ function tempDir(t) {
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   return dir;
 }
+
+test(
+  'a picked location adds to the scope of the check that names it, and the private folders stay out of it',
+  { skip: process.platform === 'win32' },
+  () => {
+    assert.throws(() => assertAllowed('/etc/hosts'), (error) => error.code === 'outsideScope');
+    assert.equal(assertAllowed('/etc/hosts', { picked: ['/etc/hosts'] }), fs.realpathSync.native('/etc/hosts'));
+    assert.throws(() => assertAllowed('/etc/passwd', { picked: ['/etc/hosts'] }), (error) => error.code === 'outsideScope');
+    assert.throws(() => fsDispatch(app, 'plugin:fs|read_text_file', { args: { path: '/etc/hosts' } }), /outside the allowed scope/);
+    protectMainDirectory('/etc/abu-private-of-the-main-process');
+    assert.throws(() => assertAllowed('/etc/abu-private-of-the-main-process/server.json', { picked: ['/etc'] }), /private/);
+  }
+);
 
 test('normal files stay readable and stat returns the Tauri FileInfo shape', (t) => {
   const dir = tempDir(t);

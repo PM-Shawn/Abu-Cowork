@@ -996,6 +996,9 @@ function registerTauriHost(app, options = {}) {
   // safeStorage is only reliably usable once the app is ready — registerTauriHost
   // itself is only ever called from the app.whenReady() path, so this is safe here.
   initSecretStore(app);
+  // What the person picks in the open dialogs, kept in the cloud's private folder: the cloud
+  // reads and writes there for the renderer as well (electron/cloud/pickedLocations.cjs).
+  const pickedLocations = require('./cloud/pickedLocations.cjs').createPickedLocations(path.join(abuAppDataDir(app), 'cloud'));
   // Remembered per-app grants ("始终允许") and the user's denied list: identity
   // key, signer binding, timestamps — no task, no content (L2 §2.1). Only the
   // Host Gate reads and writes it.
@@ -1623,7 +1626,7 @@ function registerTauriHost(app, options = {}) {
       // relaunch/exit, deep-link. desktopDispatch may return a Promise
       // (trash/dialogs/opener are async) — fine, this handler is `async` and
       // just returns the value, so it resolves before reaching the caller.
-      const desktopResult = desktopDispatch(app, cmd, { args: a, body, headers, event: e });
+      const desktopResult = desktopDispatch(app, cmd, { args: a, body, headers, event: e, picked: pickedLocations });
       if (desktopResult !== DESKTOP_MISS) return desktopResult;
       // Plugin remote git fetch (B2-A) — `plugin_git_fetch` clones a remote
       // plugin source into the plugin-packages root, sha-pinned. Privileged
@@ -1973,6 +1976,7 @@ function registerTauriHost(app, options = {}) {
   powerMonitor.on('suspend', () => interruptions.mark(currentRuns()));
   const cloudHost = createCloudHost({
     interruptions,
+    picked: pickedLocations,
     onConversationChanged: () => emitEvent('cloud-conversation-changed', null),
     get native() { return require('../link-native/index.cjs'); },
     appVersion: app.getVersion(),

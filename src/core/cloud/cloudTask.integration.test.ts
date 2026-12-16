@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resetGoalDriverForTest } from '@/core/goal/goalDriver';
 import { buildWorker } from '../../../scripts/build-worker.mjs';
+import { createPickedLocations } from '../../../electron/cloud/pickedLocations.cjs';
 import { createTemporaryNames } from '../../../electron/cloud/temporaryNames.cjs';
 import { createTransferHost } from '../../../electron/cloud/transfer.cjs';
 import { createUploadRecords } from '../../../electron/cloud/uploadRecords.cjs';
@@ -161,12 +162,13 @@ describe('cloud tasks from this computer', () => {
     const records = createUploadRecords(path.join(home, 'app-data'));
     recordSets.push(records);
     const publisher = filePublisher(options.writes ?? []);
+    const picked = createPickedLocations(path.join(home, 'app-data'));
     const host = createTransferHost({
       dataDir: path.join(home, 'app-data'), records, publisher, platform: options.platform ?? process.platform,
-      clock: options.clock ?? stepClock(), chooseFolder: options.chooseFolder ?? (async () => null),
+      clock: options.clock ?? stepClock(), chooseFolder: options.chooseFolder ?? (async () => null), picked,
       copies: createWriteBackCopies({
         appDataDir: path.join(home, 'app-data'), publisher, temporaryNames: createTemporaryNames(records),
-        trash: async () => { throw new Error('No undo expected'); },
+        trash: async () => { throw new Error('No undo expected'); }, picked,
       }),
       openBulk: async () => {
         const bulk = memoryBulk(transfers, session.device.deviceId);

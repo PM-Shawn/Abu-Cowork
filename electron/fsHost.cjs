@@ -291,8 +291,12 @@ function backupPathFor(target) {
   return path.join(path.dirname(target), `.${path.basename(target)}.backup.${Date.now()}`);
 }
 
-/** Allowed root prefixes (macOS/Linux), mirroring capabilities/default.json. */
-function allowedRoots() {
+/**
+ * Allowed root prefixes (macOS/Linux), mirroring capabilities/default.json, and the
+ * `picked` locations a caller adds.
+ * @param {string[]} [picked]
+ */
+function allowedRoots(picked = []) {
   const declared = [
     os.homedir(), // $HOME/** (includes the app data dir under Application Support)
     os.tmpdir(), // $TEMP/**
@@ -301,6 +305,7 @@ function allowedRoots() {
     '/Volumes',
     '/Applications',
     process.resourcesPath, // $RESOURCE/** (approx)
+    ...picked,
   ]
     .filter((r) => typeof r === 'string' && r.length > 0)
     .map((r) => path.resolve(r));
@@ -470,8 +475,13 @@ async function inspectPathNameComparison(rawPath, followFinalSymlink = true) {
  * No-op on Windows for scope parity with the existing Tauri
  * windows-extras.json (`**`). Windows OS confinement is handled by the
  * subsequent sandbox-launcher roadmap item.
+ *
+ * `picked` adds the files and folders the person picked in an open dialog
+ * (`cloud/pickedLocations.cjs`) to the roots; the main process's private
+ * folders stay refused within them. A path outside every root throws an
+ * error with the code `outsideScope`.
  * @param {string} resolvedPath
- * @param {{ remove?: boolean; followFinalSymlink?: boolean }} [opts]
+ * @param {{ remove?: boolean; followFinalSymlink?: boolean; picked?: string[] }} [opts]
  * @returns {string} normalized absolute path
  */
 function assertAllowed(resolvedPath, opts) {
@@ -486,15 +496,15 @@ function assertAllowed(resolvedPath, opts) {
   }
   if (process.platform === 'win32') return norm; // windows-extras.json = ** (allow-all)
 
-  const roots = allowedRoots();
+  const roots = allowedRoots(opts?.picked);
   if (!roots.some((root) => isPathWithin(norm, root))) {
-    throw new Error(`fs: path is outside the allowed scope: ${norm}`);
+    throw Object.assign(new Error(`fs: path is outside the allowed scope: ${norm}`), { code: 'outsideScope' });
   }
 
   const canonical = canonicalizeForScope(norm, opts?.followFinalSymlink !== false);
   const canonicalRoots = roots.map((root) => canonicalizeForScope(root, true));
   if (!canonicalRoots.some((root) => isPathWithin(canonical, root))) {
-    throw new Error(`fs: path escapes the allowed scope through a symlink: ${norm}`);
+    throw Object.assign(new Error(`fs: path escapes the allowed scope through a symlink: ${norm}`), { code: 'outsideScope' });
   }
 
   // remove had an explicit deny for the `.abu` data ROOT itself (its contents

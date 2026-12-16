@@ -1257,6 +1257,133 @@ it.each(['accepted', 'rejected', 'abandoned'])('settles the original outgoing re
   expect(getQueuedInputs('notes')).toEqual(outcome === 'accepted' ? [] : sent);
 });
 
+describe('moves recorded under another pairing', () => {
+  /** A transfer to the cloud that got no answer, left with its queued inputs; returns its request id and inputs. */
+  async function unansweredTransfer() {
+    enqueueUserInput('notes', 'Check the numbers');
+    const queued = getQueuedInputs('notes').map(({ id, text, timestamp }) => ({ id, text, timestamp }));
+    env.call.mockResolvedValueOnce({ items: [] }).mockRejectedValueOnce(new Error('Transport closed'));
+    await expect(handoffToCloud('notes')).rejects.toThrow('Transport closed');
+    env.loadIndex.mockImplementation(async () => ({ version: 1, entries: useChatStore.getState().conversationIndex }));
+    return { requestId: useHandoffStore.getState().outgoing.notes.requestId, queued };
+  }
+
+  /** A move back whose package is installed here and whose completion got no answer. */
+  async function unansweredMoveBack() {
+    env.call.mockResolvedValueOnce({ items: [{ id: 'notes', location: 'cloud' }] }).mockResolvedValueOnce({ ok: true });
+    await moveBackToThisComputer('notes');
+    const [, { clientRequestId: requestId }] = env.call.mock.calls[1];
+    env.call.mockRejectedValueOnce(new CloudDisconnectedError());
+    await expect(receiveHandoffReady({ ...readyFixture.params.payload, conversationId: 'notes', requestId, deviceId: 'office', changes: [],
+      package: { ...readyFixture.params.payload.package, files: packetFiles() } })).rejects.toThrow();
+    expect(useHandoffStore.getState().installed.notes).toMatchObject({ requestId, deviceId: 'office' });
+    expect(useHandoffStore.getState().installed.notes.completed).toBeUndefined();
+    env.dispatch.mockClear();
+    env.call.mockClear();
+  }
+
+  it.each(['rejected', 'abandoned'] as const)('writes here again, with its queued inputs, a transfer of an earlier pairing that the server says did not happen (%s)', async outcome => {
+    const { requestId, queued } = await unansweredTransfer();
+    // The computer was paired with the same server again, under a new device id.
+    useHandoffStore.setState(({ outgoing }) => ({ outgoing: { notes: { ...outgoing.notes, deviceId: 'removed' } } }));
+    env.call.mockImplementation(async method => {
+      if (method === 'handoff.settle') return { state: outcome };
+      if (method === 'conversations.list') return { items: [], deletedIds: [], deletedCursor: 0 };
+      return { items: [], nextAfter: null };
+    });
+
+    await resumePendingHandoffs();
+
+    expect(env.call).toHaveBeenCalledWith('handoff.settle', { conversationId: 'notes', locationRevision: 0, requestId });
+    expect(useHandoffStore.getState().outgoing).toEqual({});
+    expect(useHandoffStore.getState().sent).toEqual({});
+    expect(useChatStore.getState().conversationIndex.notes.readOnly).toBe(false);
+    expect(useHandoffStore.getState().conversations.notes).toBe('device');
+    expect(getQueuedInputs('notes').map(({ id, text, timestamp }) => ({ id, text, timestamp }))).toEqual(queued);
+    expect(() => enqueueUserInput('notes', 'One more')).not.toThrow();
+  });
+
+  it('keeps in the cloud, under the current pairing, a transfer of an earlier pairing that the server says took place', async () => {
+    const { requestId } = await unansweredTransfer();
+    useHandoffStore.setState(({ outgoing }) => ({ outgoing: { notes: { ...outgoing.notes, deviceId: 'removed' } } }));
+    env.call.mockImplementation(async method => {
+      if (method === 'handoff.settle') return { state: 'accepted' };
+      if (method === 'conversations.list') return { items: [{ id: 'notes', location: 'cloud', locationCurrent: true }], deletedIds: [], deletedCursor: 0 };
+      return { items: [], nextAfter: null };
+    });
+
+    await resumePendingHandoffs();
+
+    expect(useHandoffStore.getState().outgoing).toEqual({});
+    expect(useHandoffStore.getState().sent.notes).toMatchObject({ serverId: 'server', deviceId: 'office', requestId });
+    expect(useChatStore.getState().conversationIndex.notes.readOnly).toBe(true);
+    expect(getQueuedInputs('notes')).toEqual([]);
+  });
+
+  it('writes here again, without asking any server, a transfer to a server this computer is no longer paired with', async () => {
+    const { queued } = await unansweredTransfer();
+    env.serverId = 'server-2';
+    env.status = 'offline';
+    env.call.mockClear();
+
+    await resumePendingHandoffs();
+
+    expect(env.call).not.toHaveBeenCalled();
+    expect(useHandoffStore.getState().outgoing).toEqual({});
+    expect(useChatStore.getState().conversationIndex.notes.readOnly).toBe(false);
+    expect(useHandoffStore.getState().conversations.notes).toBe('device');
+    expect(getQueuedInputs('notes').map(({ id, text, timestamp }) => ({ id, text, timestamp }))).toEqual(queued);
+  });
+
+  it('installs a move back of an earlier pairing that the server shows done, without asking to complete it again', async () => {
+    await unansweredMoveBack();
+    useHandoffStore.setState(({ installed }) => ({ installed: { notes: { ...installed.notes, deviceId: 'removed' } } }));
+    env.call.mockImplementation(async method => {
+      if (method === 'conversations.list') return { items: [{ id: 'notes', location: 'device', deviceId: 'removed', locationCurrent: true }], deletedIds: [], deletedCursor: 0 };
+      if (method === 'handoff.pending') return { items: [], nextAfter: null };
+      return { ok: true };
+    });
+
+    await resumePendingHandoffs();
+
+    expect(env.call).not.toHaveBeenCalledWith('handoff.toDevice.complete', expect.anything());
+    expect(useHandoffStore.getState().installed).toEqual({});
+    expect(useChatStore.getState().conversations.notes.readOnly).toBe(false);
+    expect(useHandoffStore.getState().conversations.notes).toBe('device');
+    expect(env.dispatch).toHaveBeenCalledOnce();
+  });
+
+  it('drops a move back of an earlier pairing that the server shows still in the cloud, keeping the copy read-only', async () => {
+    await unansweredMoveBack();
+    useHandoffStore.setState(({ installed }) => ({ installed: { notes: { ...installed.notes, deviceId: 'removed' } } }));
+    env.call.mockImplementation(async method => {
+      if (method === 'conversations.list') return { items: [{ id: 'notes', location: 'cloud', locationCurrent: true }], deletedIds: [], deletedCursor: 0 };
+      if (method === 'handoff.pending') return { items: [], nextAfter: null };
+      return { ok: true };
+    });
+
+    await resumePendingHandoffs();
+
+    expect(env.call).not.toHaveBeenCalledWith('handoff.toDevice.complete', expect.anything());
+    expect(useHandoffStore.getState()).toMatchObject({ installed: {}, incoming: {}, conversations: { notes: 'cloud' } });
+    expect([...env.installedFiles.keys()]).toEqual([]);
+    expect(env.dispatch).not.toHaveBeenCalled();
+  });
+
+  it('installs, without asking any server, a move back whose server this computer is no longer paired with', async () => {
+    await unansweredMoveBack();
+    env.serverId = 'server-2';
+    env.status = 'offline';
+
+    await resumePendingHandoffs();
+
+    expect(env.call).not.toHaveBeenCalled();
+    expect(useHandoffStore.getState().installed).toEqual({});
+    expect(useChatStore.getState().conversations.notes.readOnly).toBe(false);
+    expect(env.dispatch).toHaveBeenCalledOnce();
+  });
+});
+
 it.each(['cancelled', 'diskFull'])('discards the staged copy without dispatching its queue after %s', async reason => {
   const requestId = readyFixture.params.payload.requestId;
   useHandoffStore.setState({ incoming: { notes: { requestId, serverId: 'server', deviceId: 'office' } } });

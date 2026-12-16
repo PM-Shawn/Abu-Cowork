@@ -31,7 +31,8 @@ const TABLES = [
   'schedule_runs', 'triggers', 'trigger_runs', 'notifications', 'push_registrations',
   'library_entries', 'browser_logins', 'connectors', 'device_connectors', 'shares', 'storage_usage', 'updates',
   'backups', 'events', 'gate_operations', 'request_results', 'handoff_packages', 'mirror_chunks', 'handoff_receipts',
-  'handoff_file_ops', 'attachment_messages', 'aborted_uploads', 'task_environments', 'abandoned_task_creates',
+  'handoff_file_ops', 'attachment_messages', 'aborted_uploads', 'task_environments', 'task_create_requests',
+  'abandoned_task_creates',
 ];
 
 const migrationsThrough = (version: number) => [

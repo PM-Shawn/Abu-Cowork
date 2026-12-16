@@ -164,6 +164,20 @@ it('settles a missing request permanently and records a rejected transfer', asyn
   expect(await settle(requestId)).toEqual({ state: 'accepted' });
 });
 
+it('takes no folder the computer gave up into a conversation it sends to the cloud', async () => {
+  const params = methods['handoff.toCloud'].params.parse(toCloud.params);
+  const uploadId = randomUUID();
+  const beginRequestId = randomUUID();
+  // Given up while a backup ran: the folder and its record stay until the sweep after the backup.
+  f.db.prepare(`INSERT INTO uploads (id, client_request_id, device_id, purpose, state, total_bytes, created_at, committed_at, last_active_at)
+    VALUES (?, ?, ?, 'task', 'committed', 0, 1, 1, 1)`).run(uploadId, beginRequestId, f.deviceId);
+  f.db.prepare('INSERT INTO aborted_uploads (device_id, request_id, aborted_at) VALUES (?, ?, ?)').run(f.deviceId, beginRequestId, f.clock());
+  await expect(f.desk.client.call('handoff.toCloud', { ...params, uploadId, clientRequestId: newRequestId(), origin: { deviceId: f.deviceId } }))
+    .rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+  expect(f.db.prepare('SELECT target_id FROM uploads WHERE id = ?').get(uploadId)).toEqual({ target_id: null });
+  expect(f.db.prepare('SELECT id FROM conversations WHERE id = ?').get(params.conversationId)).toBeUndefined();
+});
+
 it('settles a transfer to the cloud whose receipt passed 7 days by where its conversation is', async () => {
   const client = f.desk.client;
   const params = methods['handoff.toCloud'].params.parse(toCloud.params);

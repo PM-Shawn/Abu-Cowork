@@ -135,12 +135,26 @@ function normalizeManifest(files: ManifestFile[]): ManifestFile[] {
 }
 
 /**
+ * Whether the commit of the attachment upload `uploadId` moved its message folder `group` into the
+ * conversation folder `root`. The message folder leaves `assembled` for the workspace in one
+ * rename, and `.abu-attachments` stays behind it; a message folder of another upload found in the
+ * workspace is no sign of this one.
+ */
+function attachmentsMoved(dataDir: string, uploadId: string, root: string, group: string): boolean {
+  const assembled = join(dataDir, 'uploads', uploadId, 'assembled');
+  return existsSync(join(assembled, CLOUD_ATTACHMENT_DIR)) && !existsSync(join(assembled, CLOUD_ATTACHMENT_DIR, group))
+    && inFolder(root, [CLOUD_ATTACHMENT_DIR], () => lstatSync(group, { throwIfNoEntry: false })?.isDirectory() === true,
+      { unavailable: () => false });
+}
+
+/**
  * Takes the unfinished uploads out of a backup's copy `copy` of the database, taken a moment ago
  * from `store`. Their manifests and chunks are kept in `uploads/`, which no backup holds, so a
  * restored server would find their records without their files; the computer begins them again.
  * A commit under way may move its folder into place after the copy, before the backup reads the
  * task folders: the paths of those folders, relative to the data directory, are returned for the
- * backup to leave out.
+ * backup to leave out. A message folder already in the conversation that the commit did not move
+ * there belongs to another upload, and the commit cannot move its own onto it: it stays.
  */
 export function leaveOutUnfinishedUploads(store: Store, copy: DatabaseSync): string[] {
   const unfinished = copy.prepare("SELECT id, target_id, state FROM uploads WHERE state IN ('open', 'committing')").all() as
@@ -158,7 +172,10 @@ export function leaveOutUnfinishedUploads(store: Store, copy: DatabaseSync): str
     if (!conversation) continue;
     const files = JSON.parse(readFileSync(join(store.dataDir, 'uploads', id, 'manifest.json'), 'utf8')) as ManifestFile[];
     const root = workspaceDirectory(store.dataDir, conversation.workspace_kind ?? 'empty', conversation.workspace_id ?? conversationId);
-    moving.push(memberPath(join(root, CLOUD_ATTACHMENT_DIR, attachmentGroupOf(files))));
+    const group = attachmentGroupOf(files);
+    const inPlace = inFolder(root, [CLOUD_ATTACHMENT_DIR], () => lstatSync(group, { throwIfNoEntry: false }) !== undefined,
+      { unavailable: () => false });
+    if (!inPlace || attachmentsMoved(store.dataDir, id, root, group)) moving.push(memberPath(join(root, CLOUD_ATTACHMENT_DIR, group)));
   }
   const remove = copy.prepare('DELETE FROM uploads WHERE id = ?');
   const chunks = copy.prepare('DELETE FROM upload_chunks WHERE upload_id = ?');
@@ -359,16 +376,8 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
       rmSync(assembled, { recursive: true, force: true });
       rmSync(target, { recursive: true, force: true });
     } else {
-      // The message folder leaves `assembled` for the conversation's workspace in one rename, and
-      // `.abu-attachments` stays behind it; a message folder of another upload found in the
-      // workspace is no sign of this one.
-      const group = attachmentGroupOf(manifest(uploadId));
       const workspace = cloudConversationWorkspace(store, conversationId);
-      const moved = workspace !== undefined && existsSync(join(assembled, CLOUD_ATTACHMENT_DIR))
-        && !existsSync(join(assembled, CLOUD_ATTACHMENT_DIR, group))
-        && inFolder(workspace.root, [CLOUD_ATTACHMENT_DIR], () => lstatSync(group, { throwIfNoEntry: false })?.isDirectory() === true,
-          { unavailable: () => false });
-      if (moved) {
+      if (workspace !== undefined && attachmentsMoved(store.dataDir, uploadId, workspace.root, attachmentGroupOf(manifest(uploadId)))) {
         store.transaction(() => recordCommit(uploadId));
         removeUploadDirectory(uploadId);
         return;
@@ -613,7 +622,9 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
       const free = freeBytes();
       const neededBytes = uploadSpaceNeeded(files, new Set());
       if (neededBytes > free) return { noSpace: true, neededBytes, freeBytes: free, capacityKind: 'disk' };
-      const { count } = store.db.prepare(`SELECT COUNT(*) AS count FROM uploads WHERE device_id = ? AND ${UNFINISHED}`).get(deviceId) as { count: number };
+      // An upload given up while a backup runs keeps its files until the sweep after it, and no place.
+      const { count } = store.db.prepare(`SELECT COUNT(*) AS count FROM uploads WHERE device_id = ? AND ${UNFINISHED} AND NOT ${GIVEN_UP_UPLOAD}`)
+        .get(deviceId) as { count: number };
       if (count >= MAX_UNFINISHED_UPLOADS) retryable(`A computer keeps at most ${MAX_UNFINISHED_UPLOADS} unfinished uploads`);
       const uploadId = randomUUID();
       mkdirSync(directory(uploadId), { recursive: true, mode: 0o700 });

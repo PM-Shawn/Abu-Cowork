@@ -107,3 +107,57 @@ it('answers a create request sent again after its receipt expired with the task 
   await session.client.call('tasks.abandonCreate', { createRequestId: params.clientRequestId, clientRequestId: randomUUID() });
   expect(conversation(conversationId)?.deleted_at).not.toBeNull();
 });
+
+it('compares a create request sent again after its receipt expired with the whole request, and a refused one leaves the request its answer', async () => {
+  const params = createParams(committedUpload());
+  const { conversationId } = await session.client.call('tasks.create', params);
+  fixture.clock.advance(IDEMPOTENCY_TTL_MS + 1);
+  // The same folder with another message is another request.
+  await expect(session.client.call('tasks.create', { ...params, message: 'Prepare the monthly report.' }))
+    .rejects.toMatchObject({ code: RpcErrorCode.requestConflict });
+  await expect(session.client.call('tasks.create', createParams(committedUpload(), params.clientRequestId)))
+    .rejects.toMatchObject({ code: RpcErrorCode.requestConflict });
+  expect(await session.client.call('tasks.create', params)).toEqual({ conversationId });
+  expect(fixture.store.db.prepare('SELECT COUNT(*) AS count FROM conversations').get()).toEqual({ count: 1 });
+});
+
+it('keeps a create request with the computer that sent it while its task moves through another computer and back', async () => {
+  const params = createParams(committedUpload());
+  const { conversationId } = await session.client.call('tasks.create', params);
+  const other = await openFileSession(fixture.store, { router: session.router, name: 'other' });
+  try {
+    // The other computer took the task and sent it back to the cloud with a folder of its own, as `handoff.toCloud` records it.
+    const folder = randomUUID();
+    fixture.store.db.prepare(`INSERT INTO uploads (id, client_request_id, device_id, purpose, state, target_id, total_bytes, created_at, committed_at, last_active_at)
+      VALUES (?, ?, ?, 'task', 'committed', ?, 0, 1, 1, 1)`).run(folder, randomUUID(), other.device.deviceId, conversationId);
+    fixture.store.db.prepare("UPDATE conversations SET origin_device_id = ?, workspace_kind = 'upload', workspace_id = ? WHERE id = ?")
+      .run(other.device.deviceId, folder, conversationId);
+    fixture.clock.advance(IDEMPOTENCY_TTL_MS + 1);
+    expect(await session.client.call('tasks.create', params)).toEqual({ conversationId });
+    // The same request id is the other computer's own request.
+    const otherUpload = randomUUID();
+    fixture.store.db.prepare(`INSERT INTO uploads (id, client_request_id, device_id, purpose, state, total_bytes, created_at, committed_at, last_active_at)
+      VALUES (?, ?, ?, 'task', 'committed', 0, 1, 1, 1)`).run(otherUpload, randomUUID(), other.device.deviceId);
+    const ownParams = { ...params, workspace: { kind: 'upload' as const, uploadId: otherUpload }, origin: { deviceId: other.device.deviceId } };
+    const own = await other.client.call('tasks.create', ownParams);
+    expect(own.conversationId).not.toBe(conversationId);
+    await other.client.call('tasks.abandonCreate', { createRequestId: params.clientRequestId, clientRequestId: randomUUID() });
+    expect(conversation(own.conversationId)?.deleted_at).not.toBeNull();
+    expect(conversation(conversationId)?.deleted_at).toBeNull();
+  } finally { await other.close(); }
+  await session.client.call('tasks.abandonCreate', { createRequestId: params.clientRequestId, clientRequestId: randomUUID() });
+  expect(conversation(conversationId)?.deleted_at).not.toBeNull();
+});
+
+it('leaves the receipts of other requests that reuse the id of the create request it abandons', async () => {
+  const params = createParams(committedUpload());
+  const { conversationId } = await session.client.call('tasks.create', params);
+  fixture.clock.advance(IDEMPOTENCY_TTL_MS + 1);
+  // Once the create receipt expired, the computer used the same id for a delete.
+  const remove = { id: conversationId, clientRequestId: params.clientRequestId };
+  await session.client.call('conversations.delete', remove);
+  expect(deleted).toHaveBeenCalledTimes(1);
+  await session.client.call('tasks.abandonCreate', { createRequestId: params.clientRequestId, clientRequestId: randomUUID() });
+  expect(await session.client.call('conversations.delete', remove)).toEqual({ ok: true });
+  expect(deleted).toHaveBeenCalledTimes(1);
+});

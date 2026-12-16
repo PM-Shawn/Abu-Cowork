@@ -73,7 +73,7 @@ export type Writer =
 export type MoveEnd = 'completed' | 'cancelled' | 'superseded' | 'failed';
 export type MoveStage = MoveEnd | 'preparing' | 'ready' | 'refused' | 'none';
 
-/** An input a computer is given: by a stop, by a package, or by a snapshot that shows it handed. */
+/** An input a computer is given: by a package, or by a snapshot that shows it handed. */
 export interface GivenInput {
   messageId: string;
   attachments: boolean;
@@ -141,8 +141,7 @@ export type Command =
   | { kind: 'pause'; requestId: string }
   | { kind: 'continue'; requestId: string }
   | { kind: 'reclaim'; requestId: string }
-  | { kind: 'release'; requestId: string }
-  | { kind: 'giveBack'; requestId: string; inputs: Array<{ messageId: string; handoff: string }>; beginRequestId: string | null };
+  | { kind: 'release'; requestId: string };
 
 export type CommandKind = Command['kind'];
 
@@ -164,9 +163,6 @@ export type Request = Command | PlainRequest;
 export interface Outcome {
   result: 'accepted' | 'refused';
   reason: string | null;
-  // stop: the inputs handed to the caller, and the id of that handover
-  inputs: GivenInput[];
-  handoff: string | null;
   stopped: boolean | null;
   deletion: 'deleted' | 'alreadyDeleted' | 'notHeld' | 'refused' | null;
   revoke: 'neverReceived' | 'withdrawn' | 'committed' | null;
@@ -404,7 +400,6 @@ export type OpKind =
   | 'stopTask'
   | 'revoke'
   | 'deleteConversation'
-  | 'giveBack'
   | 'backupSaved'
   | 'releaseUpload'
   | 'localRun';
@@ -424,14 +419,13 @@ export type OpState =
   | 'needsFolder'
   | 'completing'
   | 'concluded'
-  | 'acking'
   | 'saving'
   | 'permit'
   | 'running';
 
 export interface Held {
   messageId: string;
-  state: 'held' | 'dispatching' | 'returning';
+  state: 'held' | 'dispatching';
   auto: boolean;
   registered: boolean;
   // The executor saved the final state of the run and marked it as its own.
@@ -478,7 +472,7 @@ export interface Op {
   queryOnly: boolean;
   // The delete record that made this revoke.
   cause: string | null;
-  // followUp, toCloud, giveBack
+  // createTask, followUp, toCloud
   attach: boolean;
   large: boolean;
   folder: boolean;
@@ -488,7 +482,7 @@ export interface Op {
   // toDevice
   completeRequestId: string | null;
   content: PackageContent | null;
-  // stopTask, toDevice, giveBack
+  // stopTask, toDevice
   seen: string | null;
   handoff: string | null;
   ids: string[];
@@ -678,7 +672,6 @@ export type Action =
   | { t: 'chooseFolder'; d: DeviceId }
   | { t: 'loseFolder'; d: DeviceId }
   | { t: 'stop'; d: DeviceId }
-  | { t: 'giveBack'; d: DeviceId }
   | { t: 'heldToReturned'; d: DeviceId }
   | { t: 'sendReturned'; d: DeviceId }
   | { t: 'dropReturned'; d: DeviceId }

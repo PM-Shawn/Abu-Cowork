@@ -396,9 +396,10 @@ function finishRevoke(dev: Device, op: Op, result: 'neverSent' | 'neverReceived'
     }
     case 'none':
     case null: {
-      // A message the user chose to run here stays here.
-      if (notRun && target?.resolved !== 'runHere') forget(dev, messageId);
-      else if (!notRun) {
+      // A message the user chose to run here stays here under its local mark.
+      if (target?.resolved === 'runHere') return;
+      if (notRun) forget(dev, messageId);
+      else {
         mark(dev, messageId, 'cloud');
         stays();
       }
@@ -419,7 +420,7 @@ function settleResolved(dev: Device, op: Op): void {
     return;
   }
   // The inputs of a handover this computer holds are its own: back on their line it fetches their files and confirms them (§4.3).
-  if (op.handoff !== null && (op.state === 'acking' || op.state === 'concluded') && dev.held.some((h) => h.handoff === op.handoff)) {
+  if (op.handoff !== null && op.state === 'concluded' && dev.held.some((h) => h.handoff === op.handoff)) {
     op.resolved = null;
     return;
   }
@@ -579,7 +580,6 @@ export function drive(dev: Device): Driven {
       }
     }
     case 'stopTask': {
-      if (op.state === 'acking') return send(ackRequest(dev, op.handoff!, op.ids));
       op.state = 'asked';
       op.asked = true;
       return send({ kind: 'stop', requestId: op.requestId, seen: op.seen });
@@ -608,14 +608,6 @@ export function drive(dev: Device): Driven {
       op.state = 'asked';
       op.asked = true;
       return send({ kind: 'delete', requestId: op.requestId });
-    }
-    case 'giveBack': {
-      if (op.state === 'blocked') return nothing;
-      if (op.attach && !op.uploaded) return upload(null);
-      op.state = 'asked';
-      op.asked = true;
-      const inputs = dev.held.filter((h) => h.state === 'returning' && op.ids.includes(h.messageId)).map((h) => ({ messageId: h.messageId, handoff: h.handoff! }));
-      return send({ kind: 'giveBack', requestId: op.requestId, inputs, beginRequestId: op.attach ? op.beginRequestId : null });
     }
     case 'releaseUpload':
     case 'backupSaved':
@@ -755,7 +747,7 @@ export function onAnswer(dev: Device, opId: string, request: Request, answer: An
       op.closed = true;
       return null;
     }
-    if (request.kind !== 'inputsReceived' || (op.state !== 'acking' && op.state !== 'concluded') || request.handoff !== op.handoff) return null;
+    if (request.kind !== 'inputsReceived' || op.state !== 'concluded' || request.handoff !== op.handoff) return null;
     if (!answer.accepted) return `the server did not take the receipt of the handover ${request.handoff}`;
     op.closed = true;
     return null;
@@ -845,15 +837,7 @@ export function onAnswer(dev: Device, opId: string, request: Request, answer: An
     }
     case 'stopTask': {
       if (request.kind !== 'stop' || op.state !== 'asked') return null;
-      if (outcome.result === 'accepted' && outcome.inputs.length > 0) {
-        // The inputs are stored in the write that saves the answer, before they are acknowledged.
-        hold(dev, outcome.inputs, outcome.handoff!, false);
-        op.ids = outcome.inputs.map((g) => g.messageId);
-        op.handoff = outcome.handoff;
-        op.state = 'acking';
-      } else {
-        op.closed = true;
-      }
+      op.closed = true;
       return null;
     }
     case 'revoke': {
@@ -898,20 +882,6 @@ export function onAnswer(dev: Device, opId: string, request: Request, answer: An
         if (dev.copy) dev.copy = { ...dev.copy, writable: now.writer === 'caller', locationRevision: now.locationRevision };
       } else {
         erase(dev);
-      }
-      op.closed = true;
-      return null;
-    }
-    case 'giveBack': {
-      if (request.kind !== 'giveBack') return null;
-      if (outcome.result === 'accepted') {
-        // The held rows end only once the server has the inputs again.
-        dev.held = dev.held.filter((h) => !(h.state === 'returning' && op.ids.includes(h.messageId)));
-        noteSent(dev, op.ids, now.seq, 'waiting');
-      } else {
-        // A refusal is of the whole batch: every row stays here.
-        for (const h of dev.held) if (h.state === 'returning') h.state = 'held';
-        if (now.deleted) dropCopyOfDeleted(dev);
       }
       op.closed = true;
       return null;
@@ -993,12 +963,6 @@ function resolve(dev: Device, op: Op, choice: string): boolean {
       op.then = 'none';
       break;
     }
-    case 'giveBack': {
-      if (choice !== 'continueHere') return false;
-      if (op.asked) for (const id of op.ids) dev.consented[id] = (dev.consented[id] ?? 0) + 1;
-      for (const h of dev.held) if (h.state === 'returning') h.state = 'held';
-      break;
-    }
     case 'toDevice':
     case 'stopTask': {
       if (choice !== 'abandon') return false;
@@ -1043,11 +1007,7 @@ function resolve(dev: Device, op: Op, choice: string): boolean {
 
 /** An action of the user or of this computer alone. Returns false, with the device untouched, when it is not available. */
 export function act(dev: Device, action: Action, mayCreate: boolean): boolean {
-  const opened = dev.ops.length;
-  if (!actOn(dev, action, mayCreate)) return false;
-  // While the connection is down no record that needs the server is made (design §4.4 rule 7); the caller
-  // drops what the action changed.
-  return dev.conn === 'home' || dev.ops.slice(opened).every((o) => o.kind === 'localRun');
+  return actOn(dev, action, mayCreate);
 }
 
 function actOn(dev: Device, action: Action, mayCreate: boolean): boolean {
@@ -1055,6 +1015,10 @@ function actOn(dev: Device, action: Action, mayCreate: boolean): boolean {
   // The model follows one server: connected to another one, the user only decides about what is here.
   const here = ['resolve', 'quit', 'localStart', 'localClose', 'localFinish', 'dispatchHeld', 'heldToReturned', 'dropReturned', 'moveOriginal', 'chooseFolder', 'loseFolder', 'saveBackup', 'backupWritten', 'retryUpload'];
   if (dev.conn === 'away' && !here.includes(action.t)) return false;
+  // While disconnected, position changes, stops, deletes and server-side input revokes are disabled; new tasks,
+  // follow-ups on a current cloud copy, local unsent returns and informed local runs remain available (design §4.4 rule 7, §6.1).
+  const offline = [...here, 'create', 'followUp', 'sendReturned', 'runHere', 'returnOp'];
+  if (dev.conn === 'off' && !offline.includes(action.t)) return false;
   switch (action.t) {
     case 'create': {
       if (!mayCreate || dev.copy !== null || dev.ops.length > 0 || dev.messages.length > 0 || dev.epoch === null || dev.unpaired) return false;
@@ -1083,8 +1047,22 @@ function actOn(dev: Device, action: Action, mayCreate: boolean): boolean {
     case 'runHere': {
       const target = queue.find((o) => o.kind === 'createTask');
       if (target) {
-        if (revokeOf(dev, target) || target.resolved !== null || !onLine(dev, target)) return false;
-        openOp(dev, 'revoke', { targetOp: target.id, targetKind: 'input', targetRequestId: target.requestId, sourceKind: 'create', messageId: target.messageId, mode: 'ifNotCommitted', then: 'runHere', epoch: target.epoch, pairing: target.pairing, basis: target.epoch });
+        if (revokeOf(dev, target) || target.resolved !== null || !sameLine(dev, target)) return false;
+        if (dev.conn === 'home') {
+          openOp(dev, 'revoke', { targetOp: target.id, targetKind: 'input', targetRequestId: target.requestId, sourceKind: 'create', messageId: target.messageId, mode: 'ifNotCommitted', then: 'runHere', epoch: target.epoch, pairing: target.pairing, basis: target.epoch });
+          return true;
+        }
+        // Disconnected while the new task is unconfirmed (design §6.1): an unsent record closes locally, while one
+        // that already left runs here with the user's informed consent and queues a revoke for reconnect.
+        if (dev.conn !== 'off' || target.conclusion !== null || !target.messageId || dev.ops.some((o) => !o.closed && o.kind === 'localRun')) return false;
+        if (!target.asked && !target.published) target.closed = true;
+        else {
+          target.resolved = 'runHere';
+          if (target.asked) dev.consented[target.messageId] = (dev.consented[target.messageId] ?? 0) + 1;
+        }
+        dev.copy = dev.copy ?? ownCopy();
+        mark(dev, target.messageId, 'local');
+        openOp(dev, 'localRun', { messageId: target.messageId, state: 'permit', epoch: dev.epoch ?? 0, pairing: dev.pairing, basis: dev.epoch });
         return true;
       }
       // A message still in a linked cloud conversation stays there as an input the server may hand over: it is taken back with returnInput.
@@ -1104,12 +1082,13 @@ function actOn(dev: Device, action: Action, mayCreate: boolean): boolean {
     }
     case 'returnOp': {
       const target = queue.find((o) => o.kind === 'followUp' && !revokeOf(dev, o) && o.resolved === null);
-      if (!target || !target.messageId || !onLine(dev, target)) return false;
+      if (!target || !target.messageId || !sameLine(dev, target)) return false;
       if ((!target.asked && !target.published) || (target.state === 'refused' && !target.published)) {
         toReturned(dev, target.messageId);
         target.closed = true;
         return true;
       }
+      if (dev.conn !== 'home') return false;
       // Published attachments are cleared by the server, also after a refusal.
       openOp(dev, 'revoke', { targetOp: target.id, targetKind: 'input', targetRequestId: target.requestId, sourceKind: 'send', messageId: target.messageId, mode: 'ifNotCommitted', then: 'return', epoch: target.epoch, pairing: target.pairing, basis: target.epoch });
       return true;
@@ -1134,7 +1113,7 @@ function actOn(dev: Device, action: Action, mayCreate: boolean): boolean {
       if (queue.some((o) => !onLine(dev, o))) return false;
       const creating = queue.find((o) => o.kind === 'createTask');
       if (creating) {
-        if (revokeOf(dev, creating)) return false;
+        if (revokeOf(dev, creating) || creating.resolved !== null) return false;
         openOp(dev, 'revoke', { targetOp: creating.id, targetKind: 'input', targetRequestId: creating.requestId, sourceKind: 'create', messageId: creating.messageId, mode: 'always', then: 'dropLocal', epoch: creating.epoch, pairing: creating.pairing, basis: creating.epoch });
         return true;
       }
@@ -1222,15 +1201,6 @@ function actOn(dev: Device, action: Action, mayCreate: boolean): boolean {
       }
       // The stop names the run the copy shows, also when it shows none.
       openOp(dev, 'stopTask', { seen: dev.copy!.run });
-      return true;
-    }
-    case 'giveBack': {
-      const rows = dev.held.filter((h) => h.state === 'held');
-      if (rows.length === 0 || !rows.every(ready) || !inCloudCopy(dev) || queue.length > 0) return false;
-      for (const h of rows) h.state = 'returning';
-      const attach = rows.some((h) => h.attachments);
-      const op = openOp(dev, 'giveBack', { ids: rows.map((h) => h.messageId), attach });
-      if (attach) op.beginRequestId = nextId(dev, 'u');
       return true;
     }
     case 'heldToReturned': {

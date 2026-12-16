@@ -130,8 +130,8 @@ function audit(w: World, before: Server, device: DeviceId, request: Request, ans
     // A stop acts only when the run the user saw is still the active one (design §3.7).
     const acted = request.kind === 'stop' && request.seen === (before.conv.run?.messageId ?? null);
     if (acted && before.conv.goal === 'set') goalWaits = true;
-    // The user's own send, goal or continue ends the pause (design §3.3).
-    if (request.kind === 'goalSet' || request.kind === 'continue' || request.kind === 'send') goalWaits = false;
+    // The user's own send, goal, continue or handoff to the cloud ends the pause (design §3.3).
+    if (request.kind === 'goalSet' || request.kind === 'continue' || request.kind === 'send' || request.kind === 'toCloud') goalWaits = false;
   }
   if (answer.type === 'ok' || answer.type === 'result' || answer.type === 'list') {
     const truth = JSON.stringify(truthNow(after, device));
@@ -194,11 +194,6 @@ function audit(w: World, before: Server, device: DeviceId, request: Request, ans
     if (request.kind === 'stop' && !answer.replayed && answer.outcome.stopped === true && op && op.seen !== (before.conv.run?.messageId ?? null)) {
       violations.push(`I7: a stop ended the run of ${before.conv.run?.messageId}; the copy the user stopped showed ${op.seen ?? 'no run'}`);
     }
-    if (request.kind === 'giveBack' && !answer.replayed && answer.outcome.result === 'accepted') {
-      for (const x of request.inputs) {
-        if (after.conv.inputs.find((i) => i.messageId === x.messageId)?.state !== 'queued') violations.push(`I2: the server accepted ${x.messageId} back and does not hold it`);
-      }
-    }
   }
   return noteDeletion({ ...w, stable, violations, truths, packages, promised, goalWaits });
 }
@@ -244,9 +239,14 @@ function applyEvent(w: World, event: ServerEvent): World | null {
   }
   if (event.type === 'goalNext' && w.goalWaits) next = withViolations(next, ['I7: the goal queued a turn while it waits for the user']);
   if (event.type === 'restore' || event.type === 'undoRestore') {
-    // Executions are counted per data line.
+    // Executions are counted per data line. A consent whose local run has not started yet covers that run on the new line.
     const devices = { ...next.devices };
-    for (const id of DEVICES) devices[id] = { ...devices[id], execs: {}, consented: {} };
+    for (const id of DEVICES) {
+      const dev = devices[id];
+      const consented: Record<string, number> = {};
+      for (const o of dev.ops) if (!o.closed && o.kind === 'localRun' && o.state === 'permit' && o.messageId && (dev.consented[o.messageId] ?? 0) > 0) consented[o.messageId] = 1;
+      devices[id] = { ...dev, execs: {}, consented };
+    }
     next = { ...next, devices, goalWaits: false };
   }
   if (event.type === 'pair') {
@@ -933,7 +933,7 @@ export interface ExploreOptions {
 
 // Whether some record of the computer is about to publish an upload.
 function wantsUpload(dev: Device): boolean {
-  return dev.ops.some((o) => !o.closed && o.beginRequestId !== null && !o.uploaded && (o.kind === 'followUp' || o.kind === 'toCloud' || o.kind === 'giveBack'));
+  return dev.ops.some((o) => !o.closed && o.beginRequestId !== null && !o.uploaded && (o.kind === 'followUp' || o.kind === 'toCloud'));
 }
 
 /** Every action worth trying in a state. An action that is not available there is dropped by `step`. */
@@ -956,7 +956,6 @@ export function candidates(w: World, options: ExploreOptions): Action[] {
       'chooseFolder',
       'loseFolder',
       'stop',
-      'giveBack',
       'heldToReturned',
       'sendReturned',
       'dropReturned',

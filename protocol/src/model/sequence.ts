@@ -143,7 +143,7 @@ export interface DeviceView {
   first: Partial<Record<OpKind, OpView>>;
   openList: Array<{ kind: OpKind; then: Then | null }>;
   allClosed: boolean;
-  held: Array<{ messageId: string; state: 'held' | 'dispatching' | 'returning'; auto: boolean; attachments: boolean; files: boolean; handoff: string | null }>;
+  held: Array<{ messageId: string; state: 'held' | 'dispatching'; auto: boolean; attachments: boolean; files: boolean; handoff: string | null }>;
   returned: Returned[];
   messages: Array<{ messageId: string; mark: MessageMark }>;
   lastMessage: string | null;

@@ -102,8 +102,6 @@ export function emptyServer(): Server {
 const BLANK: Outcome = {
   result: 'accepted',
   reason: null,
-  inputs: [],
-  handoff: null,
   stopped: null,
   deletion: null,
   revoke: null,
@@ -212,7 +210,7 @@ function deliverable(i: Input): boolean {
   return (i.state === 'queued' || i.state === 'unstarted') && !i.hidden && (i.source === 'user' || i.source === 'handoff');
 }
 
-/** The one list of inputs a computer receives: the package manifest and the answer of a stop. */
+/** The one list of inputs a computer receives in the package manifest. */
 export function deliverableInputs(c: Conversation): Input[] {
   return c.inputs.filter(deliverable).sort((a, b) => a.position - b.position);
 }
@@ -452,7 +450,7 @@ function applyCommand(s: Server, device: DeviceId, cmd: Command): Answer {
     }
     case 'send': {
       if (c.writer.at !== 'cloud') return refuse(writerRefusal(c));
-      if (hasOpenWork(c)) return err('busy');
+      if (c.move !== null || c.run !== null || (!c.paused && hasOpenWork(c))) return err('busy');
       if (cmd.attachments) {
         const upload = s.uploads.find((u) => u.conversation === 'this' && u.messageId === cmd.messageId && u.device === device && !u.used);
         if (!upload) return err('attachmentsGone');
@@ -475,6 +473,7 @@ function applyCommand(s: Server, device: DeviceId, cmd: Command): Answer {
       }
       c.writer = { at: 'cloud', fromBackup: false };
       c.locationRevision += 1;
+      c.paused = false;
       // The package brings the message file, the waiting inputs with their attachments, and the goal.
       c.ledger = [...cmd.ledger];
       c.disk = [...cmd.ledger];
@@ -537,6 +536,7 @@ function applyCommand(s: Server, device: DeviceId, cmd: Command): Answer {
       c.run = null;
       c.writer = { at: 'device', device, valid: true, fromBackup: false };
       c.locationRevision += 1;
+      c.paused = false;
       // The goal went to the computer with the package.
       if (c.goal === 'set') c.goal = 'none';
       c.closedMoves.push({ device, requestId: move.requestId, end: 'completed', packageVersion: move.packageVersion, manifest: move.manifest });
@@ -570,16 +570,12 @@ function applyCommand(s: Server, device: DeviceId, cmd: Command): Answer {
       // Only the run the user saw is stopped: with another run, or none, the conversation stays as it is.
       const active = c.run?.messageId ?? null;
       if (cmd.seen !== active) return record(outcome({ stopped: false }), true);
-      // A preparation without a permit ends first, so its input is handed over with the rest.
+      // A preparation without a permit ends first and returns to the server queue, which waits paused for any connected device.
       endActiveRun(c);
-      const handed = deliverableInputs(c);
-      const handoff = `${device}:${cmd.requestId}`;
-      for (const i of handed) hand(i, device, handoff);
-      for (const i of c.inputs) if (i.state === 'queued') i.state = 'withdrawn';
-      // A goal stops with its run: it waits paused, as after goals.pause, until the user continues.
-      if (c.goal === 'set') c.paused = true;
+      for (const i of c.inputs) if (i.source === 'goal' && i.state === 'queued') i.state = 'withdrawn';
+      if (c.goal === 'set' || c.inputs.some((i) => i.state === 'queued')) c.paused = true;
       c.writer.fromBackup = false;
-      return record(outcome({ stopped: active !== null, inputs: handed.map(given), handoff: handed.length > 0 ? handoff : null }), true);
+      return record(outcome({ stopped: active !== null }), true);
     }
     case 'delete': {
       const w = c.writer;
@@ -635,6 +631,7 @@ function applyCommand(s: Server, device: DeviceId, cmd: Command): Answer {
       c.run = null;
       c.writer = { at: 'device', device, valid: true, fromBackup: false };
       c.locationRevision += 1;
+      c.paused = false;
       if (c.goal === 'set') c.goal = 'none';
       return record(outcome({ place: 'taken' }), false);
     }
@@ -646,24 +643,6 @@ function applyCommand(s: Server, device: DeviceId, cmd: Command): Answer {
         return record(outcome({ place: 'released' }), false);
       }
       return record(outcome({ place: 'elsewhere' }), false);
-    }
-    case 'giveBack': {
-      if (c.writer.at !== 'cloud') return refuse(writerRefusal(c));
-      if (c.move) return err('busy');
-      // Every input has to be the one this computer was handed, by the handover it names: one that is not
-      // refuses the whole request, and the computer keeps them all.
-      const inputs = cmd.inputs.map((x) => ({ input: inputOf(c, x.messageId), handoff: x.handoff }));
-      const mine = inputs.every((x) => x.input !== null && x.input.state === 'handed' && x.input.holder === device && x.input.handoff === x.handoff);
-      if (!mine) return refuse('inputs');
-      if (inputs.some((x) => x.input!.attachments)) {
-        const upload = s.uploads.find((u) => u.conversation === 'this' && u.beginRequestId === cmd.beginRequestId && u.device === device && !u.used);
-        if (!upload) return err('uploadGone');
-        upload.used = true;
-      }
-      // The request carries the content, which the server may have dropped after the acknowledgement.
-      for (const x of inputs) requeue(c, x.input!);
-      c.writer.fromBackup = false;
-      return record(outcome({}), true);
     }
   }
 }
@@ -855,7 +834,6 @@ const COMMAND_KINDS = new Set<string>([
   'continue',
   'reclaim',
   'release',
-  'giveBack',
 ]);
 
 export function isCommand(request: Request): request is Command {

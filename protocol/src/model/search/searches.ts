@@ -1,6 +1,6 @@
 import { CASES } from '../cases.ts';
 import { runSequence } from '../runner.ts';
-import { cloudTaskRunning, moveReady, twoQueued } from '../scenarios.ts';
+import { cloudTaskRunning, heldWithAttachments, moveReady, twoQueued } from '../scenarios.ts';
 import type { World } from '../types.ts';
 import type { Exploration, ExploreOptions } from '../world.ts';
 import { emptyWorld, explore } from '../world.ts';
@@ -25,8 +25,9 @@ interface Search {
 export const SEARCHES = {
   // Up to 5 steps on one data line, from an empty server and from a running task.
   sameLineFromStart: { starts: () => [emptyWorld(), cloudTaskRunning()], depth: 5, options: { maxInFlight: 2, lines: false }, shards: 3 },
-  // Up to 5 steps on one data line, from two waiting inputs.
-  sameLineFromTwoQueued: { starts: () => [twoQueued()], depth: 5, options: { maxInFlight: 2, lines: false }, shards: 4 },
+  // Up to 5 steps on one data line, from two waiting inputs in the cloud, and from two on the computer, the first
+  // with attachment files, that the computer hands to the cloud.
+  sameLineFromTwoQueued: { starts: () => [twoQueued(), heldWithAttachments()], depth: 5, options: { maxInFlight: 2, lines: false }, shards: 4 },
   // Up to 5 steps on one data line, from a ready move back.
   sameLineFromMoveReady: { starts: () => [moveReady()], depth: 5, options: { maxInFlight: 2, lines: false }, shards: 4 },
   // Up to 4 steps that may change the data line: backups, restores, removed devices, pairing and the user's choices.

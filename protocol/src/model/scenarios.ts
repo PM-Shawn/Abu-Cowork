@@ -93,12 +93,17 @@ export function cloudTaskRunning(): World {
   return play(created, ev('takeSlot'), ev('grant'));
 }
 
-/** A conversation of A with the given messages waiting to run on this computer. */
-export function localWithHeld(messageIds: string[]): World {
+/** A conversation of A with the given messages waiting to run on this computer; those in `attached` carry attachment files. */
+export function localWithHeld(messageIds: string[], attached: string[] = []): World {
   const w = clone(emptyWorld());
   w.devices.A.copy = ownCopy();
-  w.devices.A.held = messageIds.map((messageId) => ({ messageId, state: 'held', auto: false, registered: false, finalized: false, handoff: null, attachments: false, files: true, line: null }));
+  w.devices.A.held = messageIds.map((messageId) => ({ messageId, state: 'held', auto: true, registered: false, finalized: false, handoff: null, attachments: attached.includes(messageId), files: true, line: null }));
   return w;
+}
+
+/** A conversation of A with two messages waiting to run on this computer, the first with attachment files. */
+export function heldWithAttachments(): World {
+  return localWithHeld(['M1', 'M2'], ['M1']);
 }
 
 /** A handed a conversation with two waiting messages to the cloud; the first has a run and no slot. */

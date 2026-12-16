@@ -51,6 +51,9 @@ export interface Input {
   attachments: boolean;
   // Larger than one part of a snapshot can carry.
   large: boolean;
+  // The computer that handed it to the cloud held it for the user to send on: it stays unstarted until a
+  // user continues the conversation.
+  waits: boolean;
   // The committed writes of the input's run, and every launch of a worker for it on this data line.
   steps: number;
   launches: Launch[];
@@ -77,8 +80,16 @@ export type MoveStage = MoveEnd | 'preparing' | 'ready' | 'refused' | 'none';
 export interface GivenInput {
   messageId: string;
   attachments: boolean;
-  // The cloud did not run it and ran a later input: the computer that takes it waits for the user.
+  // The input waits for the user wherever it goes: the cloud did not run it and ran a later input, the
+  // conversation was paused, or the computer that hands it over held it for the user.
   skipped: boolean;
+}
+
+/** An input handed to a computer and not received yet, with the handover that gave it. */
+export interface HandedInput {
+  messageId: string;
+  attachments: boolean;
+  handoff: string;
 }
 
 export interface Move {
@@ -170,6 +181,8 @@ export interface Outcome {
   target: 'neverReceived' | 'accepted' | 'refused' | null;
   move: MoveStage | null;
   place: 'taken' | 'released' | 'elsewhere' | null;
+  // reclaim, taken: the inputs handed to the computer that holds the conversation now and not received yet.
+  handed: HandedInput[] | null;
 }
 
 export interface Now {
@@ -579,6 +592,9 @@ export interface Device {
   took: string[];
   // What the application showed the user outside the conversation.
   notices: string[];
+  // The sidebar lists the cloud conversation as one of its own, beside this computer's copy that is not linked
+  // to it (design §6.3, titled `{title}（云端）`).
+  otherConversation: boolean;
   // Ghost: how often this computer began executing each message and how often with the user's consent to
   // a possible repeat; every message the user wrote here and those the user gave up knowingly; whether
   // the user's own delete of the conversation was confirmed.
@@ -651,6 +667,11 @@ export interface World {
   // Ghost: the goal waits for the user. Set when a stop is accepted while the goal is set, and when the message
   // that set the goal is withdrawn, handed over or ends unstarted; cleared by an accepted send, goal or continue.
   goalWaits: boolean;
+  // Ghost: messages that wait for the user to send them on. `waitHeld`: held on a computer not to run by
+  // themselves, released by the user's dispatch of the message or an accepted continue. `waitPaused`: queued
+  // while the cloud conversation is paused, released by an accepted send, goal, continue or handoff to the cloud.
+  waitHeld: string[];
+  waitPaused: string[];
 }
 
 export type SyncKind = 'list' | 'read' | 'mirror' | 'reclaim';
@@ -691,6 +712,8 @@ export type Action =
   | { t: 'read'; d: DeviceId }
   | { t: 'mirror'; d: DeviceId }
   | { t: 'reclaim'; d: DeviceId }
+  // the user takes a conversation whose writer is a computer no longer valid to this computer (design Q8)
+  | { t: 'reclaimHere'; d: DeviceId }
   // driver and network
   | { t: 'drive'; d: DeviceId }
   | { t: 'driveUpload'; d: DeviceId }

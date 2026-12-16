@@ -10,7 +10,7 @@ import { check, emptyWorld, settle, step } from './world.ts';
 /** What the runner needs of a model. The proof that a case fails on earlier rules hands in the older model. */
 export interface ModelApi {
   emptyWorld: () => World;
-  localWithHeld: (messageIds: string[]) => World;
+  localWithHeld: (messageIds: string[], attached: string[]) => World;
   step: (w: World, a: Action) => World | null;
   check: (w: World) => string[];
   settle: (w: World) => { world: World; problems: string[] };
@@ -52,7 +52,7 @@ class Runner {
   }
 
   start(start: Start): World {
-    const w = start.conversation === 'none' ? this.api.emptyWorld() : this.api.localWithHeld(start.held);
+    const w = start.conversation === 'none' ? this.api.emptyWorld() : this.api.localWithHeld(start.held, start.attached ?? []);
     this.verify(w, 'the start');
     return w;
   }
@@ -249,6 +249,7 @@ function deviceView(dev: Device): DeviceView {
     execs: { ...dev.execs },
     attachmentCopies: dev.attachmentCopies.map((x) => x.messageId),
     notices: [...dev.notices],
+    otherConversation: dev.otherConversation,
   };
 }
 

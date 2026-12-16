@@ -33,8 +33,8 @@ export type Act = Exclude<Action, { t: 'resolve' }> | { t: 'resolve'; d: DeviceI
 /** What the server and the computers hold before the first step. */
 export type Start =
   | { conversation: 'none' }
-  // A conversation of A alone, with these messages waiting to run on A.
-  | { conversation: 'localOnA'; held: string[] };
+  // A conversation of A alone, with these messages waiting to run on A; those in `attached` carry attachment files.
+  | { conversation: 'localOnA'; held: string[]; attached?: string[] };
 
 export type Step =
   | { do: Act }
@@ -168,6 +168,8 @@ export interface DeviceView {
   execs: Record<string, number>;
   attachmentCopies: string[];
   notices: string[];
+  // The sidebar lists the cloud conversation beside this computer's copy, which is not linked to it.
+  otherConversation: boolean;
 }
 
 export interface WorldView {

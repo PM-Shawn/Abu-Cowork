@@ -6,6 +6,7 @@ import type {
   DeviceId,
   ErrorCode,
   GivenInput,
+  HandedInput,
   Holder,
   Input,
   InputSource,
@@ -109,6 +110,7 @@ const BLANK: Outcome = {
   target: null,
   move: null,
   place: null,
+  handed: null,
 };
 
 function outcome(part: Partial<Outcome>): Outcome {
@@ -182,6 +184,7 @@ function addInput(
     hidden?: boolean;
     attachments?: boolean;
     large?: boolean;
+    waits?: boolean;
   },
 ): void {
   c.inputs.push({
@@ -200,6 +203,7 @@ function addInput(
     hasBody: true,
     attachments: part.attachments ?? false,
     large: part.large ?? false,
+    waits: part.waits ?? false,
     steps: 0,
     launches: [],
   });
@@ -232,14 +236,39 @@ function hand(i: Input, device: DeviceId, handoff: string): void {
   i.received = false;
 }
 
-function requeue(c: Conversation, i: Input): void {
-  i.state = 'queued';
+/** The inputs handed to the computer and not received yet, in their order. */
+function handedTo(c: Conversation, device: Holder): HandedInput[] {
+  return c.inputs
+    .filter((i) => i.state === 'handed' && i.holder === device && !i.received && i.handoff !== null)
+    .sort((a, b) => a.position - b.position)
+    .map((i) => ({ messageId: i.messageId, attachments: i.attachments, handoff: i.handoff! }));
+}
+
+/** The input comes back to the server at the end of the queue; one the user has to send on stays unstarted. */
+function requeue(c: Conversation, i: Input, waits = false): void {
+  i.state = waits ? 'unstarted' : 'queued';
+  i.waits = waits;
   i.holder = null;
   i.handoff = null;
   i.received = false;
   i.hasBody = true;
   i.position = c.nextPosition;
   c.nextPosition += 1;
+}
+
+/**
+ * Inputs handed to a computer that is no longer paired, and not received yet, come back to the queue, which then
+ * waits paused for the users (design §3.3). A conversation a valid computer holds keeps them until it is handed on.
+ */
+function requeueOfRemoved(s: Server): boolean {
+  const c = s.conv;
+  if (c.writer.at === 'deleted' || (c.writer.at === 'device' && c.writer.valid)) return false;
+  const gone = c.inputs
+    .filter((i) => i.state === 'handed' && !i.received && (i.holder === 'Z' || (i.holder !== null && !s.paired[i.holder])))
+    .sort((a, b) => a.position - b.position);
+  for (const i of gone) requeue(c, i);
+  if (gone.length > 0) c.paused = true;
+  return gone.length > 0;
 }
 
 export function canRun(s: Server): boolean {
@@ -364,6 +393,7 @@ function applyRevokeInput(s: Server, device: Holder, cmd: Extract<Command, { kin
       hasBody: false,
       attachments: false,
       large: false,
+      waits: false,
       steps: 0,
       launches: [],
     });
@@ -478,17 +508,25 @@ function applyCommand(s: Server, device: DeviceId, cmd: Command): Answer {
       c.ledger = [...cmd.ledger];
       c.disk = [...cmd.ledger];
       if (cmd.goal) c.goal = 'set';
-      const queued = cmd.queued.map((q) => q.messageId);
+      const queued = new Map(cmd.queued.map((q) => [q.messageId, q]));
       for (const i of c.inputs) {
         if (i.state !== 'handed' || i.holder !== device) continue;
         // The holder gives the permit back with the conversation, or has used it.
-        if (queued.includes(i.messageId)) requeue(c, i);
+        const given = queued.get(i.messageId);
+        if (given) requeue(c, i, given.skipped);
         else if (cmd.ledger.includes(i.messageId)) i.state = 'done';
         // The holder took the message out of the conversation; the user has it on that computer.
         else if (i.received) i.state = 'withdrawn';
       }
       for (const q of cmd.queued) {
-        if (!inputOf(c, q.messageId)) addInput(c, { messageId: q.messageId, source: 'handoff', sender: device, sourceKind: 'toCloud', sourceRequestId: cmd.requestId, attachments: q.attachments });
+        // An input the computer held for the user to send on stays unstarted here, as it was there.
+        if (!inputOf(c, q.messageId)) {
+          addInput(c, { messageId: q.messageId, source: 'handoff', sender: device, sourceKind: 'toCloud', sourceRequestId: cmd.requestId, attachments: q.attachments, state: q.skipped ? 'unstarted' : 'queued', waits: q.skipped });
+        }
+        // The attachments of each input come with the package and are kept under the input's message id.
+        if (q.attachments && !hasFiles(s, q.messageId)) {
+          s.uploads.push({ beginRequestId: `${cmd.requestId}/${q.messageId}`, device, conversation: 'this', messageId: q.messageId, used: true, at: s.clock });
+        }
       }
       return record(outcome({}), true);
     }
@@ -529,7 +567,7 @@ function applyCommand(s: Server, device: DeviceId, cmd: Command): Answer {
       if (move.stage !== 'ready') return plain(outcome({ result: 'refused', move: 'preparing' }));
       if (cmd.packageVersion !== move.packageVersion) return plain(outcome({ result: 'refused', move: 'ready' }));
       for (const i of c.inputs) {
-        if (i.state === 'offered') hand(i, device, handoffOfMove(device, move.requestId));
+        if (i.state === 'offered') hand(i, device, handoffOf(device, move.requestId));
         else if (i.state === 'queued') i.state = 'withdrawn';
         else if (i.state === 'started') i.state = 'done';
       }
@@ -615,17 +653,26 @@ function applyCommand(s: Server, device: DeviceId, cmd: Command): Answer {
       if (c.writer.at !== 'cloud') return refuse(writerRefusal(c));
       c.paused = false;
       c.writer.fromBackup = false;
+      // The user sends on what a computer handed over for its user to send on: it joins the end of the queue, in
+      // the order it was sent.
+      const waiting = c.inputs.filter((i) => i.state === 'unstarted' && i.waits).sort((a, b) => a.position - b.position);
+      for (const i of waiting) requeue(c, i);
       return record(outcome({}), true);
     }
     case 'reclaim': {
       const w = c.writer;
       if (w.at === 'none' || w.at === 'deleted') return refuse(w.at);
-      if (w.at === 'device' && w.valid) return record(outcome({ place: w.device === device ? 'taken' : 'elsewhere' }), false);
+      if (w.at === 'device' && w.valid) return record(outcome(w.device === device ? { place: 'taken', handed: handedTo(c, device) } : { place: 'elsewhere' }), false);
       if (w.at === 'cloud' && !w.fromBackup) return refuse('inCloud');
       // The position came from a restored backup or from a removed device.
       closeMove(s, 'superseded');
+      // A paused queue goes to the computer that takes the conversation, to wait there for its user (design Q8).
+      const handoff = handoffOf(device, cmd.requestId);
+      const handable = (i: Input): boolean =>
+        c.paused && !i.hidden && (i.source === 'user' || i.source === 'handoff') && (i.state === 'queued' || i.state === 'preparing' || i.state === 'unstarted');
       for (const i of c.inputs) {
         if (i.state === 'started') i.state = 'done';
+        else if (handable(i)) hand(i, device, handoff);
         else if (!hasPermit(i.state)) i.state = 'withdrawn';
       }
       c.run = null;
@@ -633,7 +680,7 @@ function applyCommand(s: Server, device: DeviceId, cmd: Command): Answer {
       c.locationRevision += 1;
       c.paused = false;
       if (c.goal === 'set') c.goal = 'none';
-      return record(outcome({ place: 'taken' }), false);
+      return record(outcome({ place: 'taken', handed: handedTo(c, device) }), false);
     }
     case 'release': {
       const w = c.writer;
@@ -647,8 +694,8 @@ function applyCommand(s: Server, device: DeviceId, cmd: Command): Answer {
   }
 }
 
-function handoffOfMove(device: Holder, moveRequestId: string): string {
-  return `${device}:${moveRequestId}`;
+function handoffOf(device: Holder, requestId: string): string {
+  return `${device}:${requestId}`;
 }
 
 function moveStateFor(c: Conversation, device: DeviceId, requestId: string): MoveStage {
@@ -709,7 +756,7 @@ function packageContent(c: Conversation): PackageContent {
   const move = c.move!;
   return {
     packageVersion: move.packageVersion!,
-    handoff: handoffOfMove(move.device, move.requestId),
+    handoff: handoffOf(move.device, move.requestId),
     manifest: clone(move.manifest),
     ledger: [...move.ledger],
     inputs: clone(move.inputs),
@@ -739,8 +786,8 @@ function applyPlain(s: Server, device: DeviceId, request: PlainRequest): Answer 
       }
       // What other copies show changes with the acknowledgement.
       if (changed) c.contentRevision += 1;
-      // The attachments a deleted conversation kept for these inputs are gone with the acknowledgement.
-      if (c.writer.at === 'deleted') removeUploads(s, (u) => u.messageId !== null && request.messageIds.includes(u.messageId));
+      // The text and the attachments of these inputs are gone with the acknowledgement (design §3.3).
+      removeUploads(s, (u) => u.messageId !== null && request.messageIds.includes(u.messageId));
       return { type: 'ack', accepted: true };
     }
     case 'attachmentsGet': {
@@ -995,6 +1042,8 @@ function adopt(s: Server, data: Saved): void {
     // The server's own command: one more in the sequence, answered to no one.
     serverAppend(r);
   }
+  // Inputs the backup holds as handed to a computer removed since come back to the queue.
+  if (requeueOfRemoved(s)) serverAppend(r);
   startNextInput(s);
 }
 
@@ -1120,7 +1169,7 @@ function applyEvent(s: Server, event: ServerEvent): void {
       const move = c.move!;
       const manifest = deliverableInputs(c);
       move.unstarted = manifest.filter((i) => i.state === 'unstarted').map((i) => i.messageId);
-      const rows = manifest.map((i) => ({ ...given(i), skipped: skipped(c, i) }));
+      const rows = manifest.map((i) => ({ ...given(i), skipped: c.paused || i.waits || skipped(c, i) }));
       for (const i of manifest) i.state = 'offered';
       serverAppend(c);
       move.stage = 'ready';
@@ -1194,6 +1243,7 @@ function applyEvent(s: Server, event: ServerEvent): void {
       s.paired[event.device] = false;
       s.snapshots[event.device] = null;
       if (c.move?.device === event.device) closeMove(s, 'superseded');
+      let changed = false;
       if (c.writer.at === 'device' && c.writer.device === event.device) {
         // A position that came with a restored backup goes back to the cloud.
         if (c.writer.fromBackup) {
@@ -1202,8 +1252,10 @@ function applyEvent(s: Server, event: ServerEvent): void {
         } else {
           c.writer.valid = false;
         }
-        serverAppend(c);
+        changed = true;
       }
+      if (requeueOfRemoved(s)) changed = true;
+      if (changed) serverAppend(c);
       startNextInput(s);
       return;
     }

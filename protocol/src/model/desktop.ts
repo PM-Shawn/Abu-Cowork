@@ -1,5 +1,5 @@
 import { hasPermit } from './server.ts';
-import type { Action, Answer, Copy, Device, DeviceId, GivenInput, Held, Now, Op, OpKind, Request, SentMessage, ShownLabel, Snapshot, SnapshotInput } from './types.ts';
+import type { Action, Answer, Copy, Device, DeviceId, GivenInput, HandedInput, Held, Now, Op, OpKind, Request, SentMessage, ShownLabel, Snapshot, SnapshotInput } from './types.ts';
 
 export function emptyDevice(id: DeviceId): Device {
   return {
@@ -24,6 +24,7 @@ export function emptyDevice(id: DeviceId): Device {
     movedOriginals: [],
     took: [],
     notices: [],
+    otherConversation: false,
     execs: {},
     consented: {},
     wrote: [],
@@ -160,9 +161,13 @@ function hold(dev: Device, given: GivenInput[], handoff: string, auto: boolean):
   for (const g of given) {
     const key = tookKey(handoff, g.messageId);
     if (dev.took.includes(key)) continue;
+    dev.took.push(key);
+    // A message this computer already ran, runs or took back is not held a second time; it is confirmed all the same.
+    if (dev.copy?.ledger.includes(g.messageId) || dev.returned.some((r) => r.messageId === g.messageId) || dev.held.some((h) => h.messageId === g.messageId && h.state !== 'held')) continue;
+    // The row of an earlier handover of the message gives way: the server handed it again.
+    dev.held = dev.held.filter((h) => h.messageId !== g.messageId);
     const line = { epoch: dev.epoch!, pairing: dev.pairing };
     dev.held.push({ messageId: g.messageId, state: 'held', auto: auto && !g.skipped, registered: false, finalized: false, handoff, attachments: g.attachments, files: !g.attachments, line });
-    dev.took.push(key);
   }
 }
 
@@ -173,6 +178,14 @@ function ready(row: Held): boolean {
 /** An input whose attachments are still to be fetched, while this computer is on another data line or pairing. */
 function cutOff(dev: Device, row: Held): boolean {
   return !ready(row) && row.line !== null && (row.line.epoch !== dev.epoch || row.line.pairing !== dev.pairing || dev.unpaired);
+}
+
+/**
+ * An input a handover gave this computer under a pairing it no longer has. It does not run here: the server takes
+ * back such an input this computer had not confirmed (design §3.3), and the user takes it back as a message.
+ */
+function offPairing(dev: Device, row: Held): boolean {
+  return row.line !== null && (row.line.pairing !== dev.pairing || dev.unpaired);
 }
 
 /** The next request that acknowledges inputs of one handover: their attachment files first, then the receipt. */
@@ -194,6 +207,17 @@ export function takeFiles(dev: Device, handoff: string, messageId: string, found
 /** Ends the link between a copy and the cloud conversation; the copy stays on this computer. */
 export function detach(copy: Copy): Copy {
   return { ...copy, linked: false, detached: true, writable: true, version: null, inputs: [], run: null };
+}
+
+/** The server still holds the conversation, which the sidebar now lists beside this computer's own copy (design §6.3). */
+export function listApart(dev: Device, now: Now | null): void {
+  if (now !== null && !now.deleted && now.writer !== 'none') dev.otherConversation = true;
+}
+
+/** The user's agreement to one run here ends with that run, which never started (design §6.1). */
+function dropConsent(dev: Device, messageId: string): void {
+  const left = (dev.consented[messageId] ?? 0) - 1;
+  dev.consented = Object.fromEntries(Object.entries({ ...dev.consented, [messageId]: left }).filter(([, n]) => n > 0));
 }
 
 function giveUpUpload(dev: Device, op: Op): void {
@@ -396,8 +420,11 @@ function finishRevoke(dev: Device, op: Op, result: 'neverSent' | 'neverReceived'
     }
     case 'none':
     case null: {
-      // A message the user chose to run here stays here under its local mark.
-      if (target?.resolved === 'runHere') return;
+      // A message the user chose to run here while its outcome was unknown.
+      if (target?.resolved === 'runHere') {
+        settleRunHere(dev, messageId, notRun, now);
+        return;
+      }
       if (notRun) forget(dev, messageId);
       else {
         mark(dev, messageId, 'cloud');
@@ -405,6 +432,69 @@ function finishRevoke(dev: Device, op: Op, result: 'neverSent' | 'neverReceived'
       }
       return;
     }
+  }
+}
+
+/**
+ * The revoke of a new task the user chose to run here while the cloud's answer was unknown (design §6.1, §6.3).
+ * The cloud that never runs it leaves the message to this computer. The cloud that ran it before the run here
+ * started takes the message back to its conversation; once both ran, the user's own copy stays this computer's
+ * conversation and the cloud one is listed beside it.
+ */
+function settleRunHere(dev: Device, messageId: string, notRun: boolean, now: Now | null): void {
+  const started = (dev.execs[messageId] ?? 0) > 0;
+  if (notRun) {
+    // A run here that ended before it started may be started again: the cloud never runs the message.
+    if (dev.messages.find((m) => m.messageId === messageId)?.mark === 'unknown') mark(dev, messageId, 'notRun');
+    return;
+  }
+  if (started) {
+    dev.copy = detach(dev.copy ?? ownCopy());
+    listApart(dev, now);
+    return;
+  }
+  // The run here has not started: it never will, and the user's agreement to it ends with it.
+  for (const o of dev.ops) {
+    if (o.closed || o.kind !== 'localRun' || o.messageId !== messageId || o.state !== 'permit') continue;
+    o.closed = true;
+    dropConsent(dev, messageId);
+  }
+  if (now && !now.deleted && now.writer !== 'none') {
+    linkCloudCopy(dev, now);
+    mark(dev, messageId, now.writer === 'other' ? 'elsewhere' : 'cloud');
+    noteSent(dev, [messageId], now.seq, 'message');
+  } else {
+    dev.copy = dev.copy ?? ownCopy();
+    mark(dev, messageId, 'cloud');
+  }
+}
+
+/** The user goes on here with the package this computer saved: its files once, its inputs as messages not sent yet (design §6.3). */
+function keepPackageHere(dev: Device, op: Op): void {
+  const content = op.content!;
+  dev.copy = {
+    linked: false,
+    detached: true,
+    epoch: dev.epoch,
+    pairing: dev.pairing,
+    writable: true,
+    version: null,
+    locationRevision: 0,
+    ledger: [...content.ledger],
+    inputs: [],
+    run: null,
+    goal: content.goal,
+    installedPackage: content.packageVersion,
+    mirrorSent: false,
+    sent: [],
+  };
+  for (const g of content.manifest) {
+    const key = tookKey(content.handoff, g.messageId);
+    if (dev.took.includes(key) || dev.returned.some((r) => r.messageId === g.messageId) || dev.held.some((h) => h.messageId === g.messageId)) continue;
+    dev.took.push(key);
+    // The attachment files stay on the server of the data line the package came on.
+    dev.returned.push({ messageId: g.messageId, attachments: g.attachments, attachmentsComplete: !g.attachments });
+    if (g.attachments) dev.cutOff.push(g.messageId);
   }
 }
 
@@ -419,8 +509,8 @@ function settleResolved(dev: Device, op: Op): void {
     if (!existing) openOp(dev, 'revoke', { targetOp: op.id, targetKind: op.kind === 'toCloud' ? 'toCloud' : 'toDevice', targetRequestId: op.requestId, ...line });
     return;
   }
-  // The inputs of a handover this computer holds are its own: back on their line it fetches their files and confirms them (§4.3).
-  if (op.handoff !== null && op.state === 'concluded' && dev.held.some((h) => h.handoff === op.handoff)) {
+  // The inputs of a handover this computer holds are its own: back on their line it confirms them (§4.3).
+  if (op.handoff !== null && op.state === 'concluded') {
     op.resolved = null;
     return;
   }
@@ -448,7 +538,8 @@ function settleResolved(dev: Device, op: Op): void {
 }
 
 function heldGiven(row: Held): GivenInput {
-  return { messageId: row.messageId, attachments: row.attachments, skipped: false };
+  // A row held for the user to send on waits for the user in the cloud too.
+  return { messageId: row.messageId, attachments: row.attachments, skipped: !row.auto };
 }
 
 type Driven = { changed: boolean; opId: string | null; request: Request | null };
@@ -852,6 +943,8 @@ export function onAnswer(dev: Device, opId: string, request: Request, answer: An
           // The user went on with the copy on this computer while the record was off its data line.
           giveUpUpload(dev, target);
           target.closed = true;
+          // The cloud took the conversation as well: it is listed beside this computer's own copy.
+          if (outcome.target === 'accepted') listApart(dev, now);
         } else if (target && !target.closed) {
           if (outcome.target === 'accepted') {
             if (now.deleted) dropCopyOfDeleted(dev);
@@ -949,6 +1042,7 @@ function resolve(dev: Device, op: Op, choice: string): boolean {
       if (op.asked) for (const row of op.pkg?.rows ?? []) dev.consented[row.messageId] = (dev.consented[row.messageId] ?? 0) + 1;
       unpack(dev, op);
       if (dev.copy) dev.copy = detach(dev.copy);
+      listApart(dev, dev.listed?.exists ? dev.listed.now : null);
       break;
     }
     case 'revoke': {
@@ -963,7 +1057,16 @@ function resolve(dev: Device, op: Op, choice: string): boolean {
       op.then = 'none';
       break;
     }
-    case 'toDevice':
+    case 'toDevice': {
+      // With the package saved here, the user may go on with it on this computer (design §6.3).
+      if (choice === 'continueHere' && op.content !== null && op.state !== 'concluded') {
+        keepPackageHere(dev, op);
+        // The conversation the package came from stays on the server until a list says otherwise.
+        if (dev.listed === null) dev.otherConversation = true;
+        else listApart(dev, dev.listed.exists ? dev.listed.now : null);
+      } else if (choice !== 'abandon') return false;
+      break;
+    }
     case 'stopTask': {
       if (choice !== 'abandon') return false;
       break;
@@ -995,6 +1098,11 @@ function resolve(dev: Device, op: Op, choice: string): boolean {
       if (other.kind === 'revoke' && other.mode === 'always' && !other.asked) other.closed = true;
       // The revokes the delete made, and that never left, end with it.
       if (other.kind === 'revoke' && other.cause !== null && !other.asked && (op.kind !== 'deleteConversation' || other.cause === op.id)) other.closed = true;
+      // Those that left only read what became of their message (design §6.3).
+      if (op.kind === 'deleteConversation' && other.kind === 'revoke' && other.cause === op.id && other.asked) {
+        other.queryOnly = true;
+        other.then = 'none';
+      }
     }
   }
   // On the same server the old data line does not come back, nor does a pairing that ended: nothing is left to do for the record.
@@ -1261,7 +1369,7 @@ function actOn(dev: Device, action: Action, mayCreate: boolean): boolean {
     case 'dispatchHeld': {
       // Held messages run in the order they were sent: one still fetching its files holds back those after it.
       const row = dev.held.find((h) => h.state === 'held');
-      if (!row || !ready(row) || !dev.copy?.writable || localWorkOpen(dev) || queue.some((o) => o.kind === 'toCloud' || o.kind === 'deleteConversation')) return false;
+      if (!row || !ready(row) || offPairing(dev, row) || !dev.copy?.writable || localWorkOpen(dev) || queue.some((o) => o.kind === 'toCloud' || o.kind === 'deleteConversation')) return false;
       // The permit is written before anything runs.
       row.state = 'dispatching';
       return true;
@@ -1313,10 +1421,14 @@ function actOn(dev: Device, action: Action, mayCreate: boolean): boolean {
         if (op.kind !== 'localRun') continue;
         changed = true;
         op.closed = true;
-        // No effect happened before the run id reached the message: the user can start it again. A run
-        // whose executor saved its final state ended normally.
+        // No effect happened before the run id reached the message. The user agreed to that one run, which
+        // never started: the agreement ends, and a message whose cloud outcome is unknown is shown so until the
+        // answer comes. Without such an agreement the user can start it again. A run whose executor saved
+        // its final state ended normally.
         if (op.state === 'permit') {
-          mark(dev, op.messageId, 'notRun');
+          const agreed = op.messageId !== null && (dev.consented[op.messageId] ?? 0) > 0;
+          if (agreed) dropConsent(dev, op.messageId!);
+          mark(dev, op.messageId, agreed ? 'unknown' : 'notRun');
           interrupted = true;
         } else if (!op.finalized) {
           mark(dev, op.messageId, 'interrupted');
@@ -1345,6 +1457,13 @@ export function onList(dev: Device, exists: boolean, now: Now): void {
   if (older(dev, now)) return;
   noteNewest(dev, now);
   dev.listed = { exists, now };
+  followList(dev, now);
+  // A conversation the server holds while the copy here is not linked to it is listed as one of its own (§6.3).
+  const copy = dev.copy;
+  dev.otherConversation = exists && copy !== null && !copy.linked && now.writer !== 'caller';
+}
+
+function followList(dev: Device, now: Now): void {
   // While records are open, their answers decide what becomes of the conversation here.
   if (queueOps(dev).length > 0) return;
   if (now.deleted) {
@@ -1425,13 +1544,46 @@ function install(dev: Device, snapshot: Snapshot): void {
       hold(dev, [{ messageId: i.messageId, attachments: i.attachments, skipped: false }], i.handoff, false);
     }
   }
-  // An attachment copy is kept while its message can still be returned. Only a snapshot of the data line the
-  // message was sent on tells: on another one the message may come back with the next restore.
-  dev.attachmentCopies = dev.attachmentCopies.filter(({ messageId, epoch }) => {
-    if (epoch !== dev.epoch || dev.ops.some((o) => !o.closed && o.messageId === messageId)) return true;
+  // An attachment copy is kept while its message can still be returned. A snapshot that shows the message ran
+  // releases it; one that shows it waiting keeps it for the data line of the snapshot. A snapshot that does not
+  // show the message releases a copy of its own data line; a copy of another line stays, as the message may
+  // come back with a later restore or undo.
+  dev.attachmentCopies = dev.attachmentCopies.flatMap(({ messageId, epoch }) => {
+    if (dev.ops.some((o) => !o.closed && o.messageId === messageId)) return [{ messageId, epoch }];
+    if (snapshot.ledger.includes(messageId)) return [];
     const shown = snapshot.inputs.find((i) => i.messageId === messageId);
-    return shown !== undefined && !hasPermit(shown.state);
+    if (shown !== undefined) return hasPermit(shown.state) ? [] : [{ messageId, epoch: dev.epoch! }];
+    return epoch === dev.epoch ? [] : [{ messageId, epoch }];
   });
+}
+
+/** The server gave this computer the conversation, with the inputs handed to it and not received yet (design §3.5, Q8). */
+export function takeReclaimed(dev: Device, now: Now, handed: HandedInput[]): void {
+  dev.copy = {
+    ...dev.copy!,
+    writable: true,
+    epoch: dev.epoch,
+    pairing: dev.pairing,
+    locationRevision: now.locationRevision,
+    installedPackage: null,
+    // What it shows beside the message file: the inputs it still has to confirm.
+    inputs: handed.map((h, n) => ({
+      messageId: h.messageId,
+      state: 'handed',
+      position: n,
+      mine: false,
+      sourceKind: null,
+      sourceRequestId: null,
+      holder: dev.id,
+      handoff: h.handoff,
+      received: false,
+      content: true,
+      attachments: h.attachments,
+      large: false,
+    })),
+  };
+  // A paused queue waits here for the user, as it waited in the cloud.
+  for (const h of handed) hold(dev, [{ messageId: h.messageId, attachments: h.attachments, skipped: true }], h.handoff, false);
 }
 
 /**
@@ -1459,6 +1611,8 @@ export function shownMessages(dev: Device): Array<{ messageId: string; label: Sh
     if (m.mark === 'sending') shown.push({ messageId: m.messageId, label: 'sending' });
     else if (m.mark !== 'cloud') shown.push({ messageId: m.messageId, label: m.mark });
     else if (dev.ops.some((o) => !o.closed && o.messageId === m.messageId)) shown.push({ messageId: m.messageId, label: 'message' });
+    // A message of the cloud conversation listed beside a copy here that is not linked shows in that conversation.
+    else if (dev.otherConversation && !copy?.linked) shown.push({ messageId: m.messageId, label: 'message' });
   }
   const waiting = [...dev.held.map((h) => h.messageId), ...dev.ops.filter((o) => !o.closed).flatMap(packed)];
   for (const id of waiting) if (!has(id)) shown.push({ messageId: id, label: 'waiting' });

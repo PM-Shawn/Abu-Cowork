@@ -1,4 +1,4 @@
-import { acknowledgement, act, copyCurrent, detach, drive, driveUpload, emptyDevice, headOp, inSidebar, nextId, noteUnpaired, onAnswer, onChunk, onLine, onList, queueOps, saveConclusion, shownMessages, takeFiles, tookKey, wantsRead } from './desktop.ts';
+import { acknowledgement, act, copyCurrent, detach, drive, driveUpload, emptyDevice, headOp, inSidebar, listApart, nextId, noteUnpaired, onAnswer, onChunk, onLine, onList, queueOps, saveConclusion, shownMessages, takeFiles, takeReclaimed, tookKey, wantsRead } from './desktop.ts';
 import { canRun, clone, emptyServer, handle, isCommand, serverEvent } from './server.ts';
 import { DAY, DEVICES, HOUR, WEEK } from './types.ts';
 import type { Action, Answer, Conversation, Device, DeviceId, Envelope, Input, Now, Request, Server, ServerEvent, SyncKind, Truth, World } from './types.ts';
@@ -19,6 +19,8 @@ export function emptyWorld(): World {
     packages: {},
     promised: [],
     goalWaits: false,
+    waitHeld: [],
+    waitPaused: [],
   };
 }
 
@@ -126,12 +128,22 @@ function audit(w: World, before: Server, device: DeviceId, request: Request, ans
   let packages = w.packages;
   let promised = w.promised;
   let goalWaits = w.goalWaits;
+  let waitHeld = w.waitHeld;
+  let waitPaused = w.waitPaused;
   if (answer.type === 'ok' && !answer.replayed && answer.outcome.result === 'accepted') {
     // A stop acts only when the run the user saw is still the active one (design §3.7).
     const acted = request.kind === 'stop' && request.seen === (before.conv.run?.messageId ?? null);
     if (acted && before.conv.goal === 'set') goalWaits = true;
     // The user's own send, goal, continue or handoff to the cloud ends the pause (design §3.3).
-    if (request.kind === 'goalSet' || request.kind === 'continue' || request.kind === 'send' || request.kind === 'toCloud') goalWaits = false;
+    if (request.kind === 'goalSet' || request.kind === 'continue' || request.kind === 'send' || request.kind === 'toCloud') {
+      goalWaits = false;
+      waitPaused = [];
+    }
+    // Continuing sends on what waits unstarted for the user in the cloud (design §4.5).
+    if (request.kind === 'continue') {
+      const unstarted = before.conv.inputs.filter((i) => i.state === 'unstarted').map((i) => i.messageId);
+      waitHeld = waitHeld.filter((m) => !unstarted.includes(m));
+    }
   }
   if (answer.type === 'ok' || answer.type === 'result' || answer.type === 'list') {
     const truth = JSON.stringify(truthNow(after, device));
@@ -195,7 +207,7 @@ function audit(w: World, before: Server, device: DeviceId, request: Request, ans
       violations.push(`I7: a stop ended the run of ${before.conv.run?.messageId}; the copy the user stopped showed ${op.seen ?? 'no run'}`);
     }
   }
-  return noteDeletion({ ...w, stable, violations, truths, packages, promised, goalWaits });
+  return noteDeletion({ ...w, stable, violations, truths, packages, promised, goalWaits, waitHeld, waitPaused });
 }
 
 function noteDeletion(w: World): World {
@@ -207,6 +219,13 @@ function call(w: World, dev: Device, request: Request): { world: World; answer: 
   const before = w.server;
   const { server, answer } = handle(before, dev.id, dev.epoch ?? -1, dev.pairing, request);
   return { world: audit({ ...w, server }, before, dev.id, request, answer), answer };
+}
+
+/** The consents whose local run has not started yet: on a new data line each covers that one run. */
+function pendingConsents(dev: Device): Record<string, number> {
+  const consented: Record<string, number> = {};
+  for (const o of dev.ops) if (!o.closed && o.kind === 'localRun' && o.state === 'permit' && o.messageId && (dev.consented[o.messageId] ?? 0) > 0) consented[o.messageId] = 1;
+  return consented;
 }
 
 function applyEvent(w: World, event: ServerEvent): World | null {
@@ -229,6 +248,9 @@ function applyEvent(w: World, event: ServerEvent): World | null {
         const fresh = l.mode === 'new' && last === undefined && l.at === 0;
         const resumed = l.mode === 'resume' && last !== undefined && l.runId === last.runId && l.at === was.steps;
         if (!fresh && !resumed) next = withViolations(next, [`I1: ${was.messageId} was launched as ${l.mode} from ${l.at} after ${was.steps} committed writes`]);
+        if (l.mode === 'new' && (w.waitHeld.includes(was.messageId) || w.waitPaused.includes(was.messageId))) {
+          next = withViolations(next, [`I7: ${was.messageId} waits for the user and started in the cloud without the user sending it on`]);
+        }
       }
     }
   }
@@ -241,13 +263,9 @@ function applyEvent(w: World, event: ServerEvent): World | null {
   if (event.type === 'restore' || event.type === 'undoRestore') {
     // Executions are counted per data line. A consent whose local run has not started yet covers that run on the new line.
     const devices = { ...next.devices };
-    for (const id of DEVICES) {
-      const dev = devices[id];
-      const consented: Record<string, number> = {};
-      for (const o of dev.ops) if (!o.closed && o.kind === 'localRun' && o.state === 'permit' && o.messageId && (dev.consented[o.messageId] ?? 0) > 0) consented[o.messageId] = 1;
-      devices[id] = { ...dev, execs: {}, consented };
-    }
-    next = { ...next, devices, goalWaits: false };
+    for (const id of DEVICES) devices[id] = { ...devices[id], execs: {}, consented: pendingConsents(devices[id]) };
+    // What waits for the user is read again from the data the server now holds.
+    next = { ...next, devices, goalWaits: false, waitHeld: [], waitPaused: [] };
   }
   if (event.type === 'pair') {
     // The user pairs the computer again: it is a new device to the server, on a connection made with the new credentials.
@@ -256,6 +274,9 @@ function applyEvent(w: World, event: ServerEvent): World | null {
     dev.unpaired = false;
     dev.listed = null;
     dev.reading = null;
+    // Runs are counted per data line, and the new identity is a new one.
+    dev.execs = {};
+    dev.consented = pendingConsents(dev);
     next = withDevice(closeConnection(next, dev), dev);
   }
   return noteDeletion(next);
@@ -321,15 +342,22 @@ function syncAnswer(w: World, dev: Device, request: Request, answer: Answer): { 
     case 'mirrorFirst':
       if (answer.type !== 'ok' || !copy) return { found: [], truths };
       if (answer.outcome.result === 'accepted') dev.copy = { ...copy, linked: true, epoch: dev.epoch, pairing: dev.pairing, locationRevision: answer.now.locationRevision };
-      else dev.copy = detach(copy);
+      else {
+        dev.copy = detach(copy);
+        listApart(dev, answer.now);
+      }
       return { found: [], truths };
     case 'reclaim':
       if (answer.type !== 'ok' || !copy) return { found: [], truths };
       dev.listed = null;
-      if (answer.outcome.place === 'taken') dev.copy = { ...copy, epoch: dev.epoch, pairing: dev.pairing, locationRevision: answer.now.locationRevision, installedPackage: null };
+      if (answer.outcome.place === 'taken') takeReclaimed(dev, answer.now, answer.outcome.handed ?? []);
       else if (answer.outcome.place === 'elsewhere') dev.copy = { ...copy, writable: false, epoch: dev.epoch, pairing: dev.pairing };
-      // The conversation went on in the cloud, or is gone: what this computer has stays here.
-      else dev.copy = detach(copy);
+      // The conversation went on in the cloud, or is gone: what this computer wrote stays here. A copy that only
+      // shows the conversation stays as it is.
+      else if (copy.writable) {
+        dev.copy = detach(copy);
+        listApart(dev, answer.now);
+      }
       return { found: [], truths };
     case 'release':
       if (answer.type === 'ok') dev.listed = null;
@@ -414,6 +442,15 @@ function userAct(w: World, d: DeviceId, a: Action): World | null {
     const messageId = dev.ops.find((o) => o.id === a.opId)?.messageId;
     if (messageId && !dev.gone.includes(messageId)) dev.gone.push(messageId);
   }
+  // The user sends on a held message: it waits for the user no more.
+  let { waitHeld, waitPaused } = next;
+  if (a.t === 'dispatchHeld') {
+    const sent = dev.held.find((h) => h.state === 'dispatching' && before.held.some((b) => b.messageId === h.messageId && b.state === 'held'));
+    if (sent) {
+      waitHeld = waitHeld.filter((m) => m !== sent.messageId);
+      waitPaused = waitPaused.filter((m) => m !== sent.messageId);
+    }
+  }
   // A returned message the user drops, or sends again under a new id, is no longer held under its old id,
   // also when the message list still shows that it was sent earlier.
   if (a.t === 'dropReturned' || a.t === 'sendReturned') {
@@ -421,7 +458,7 @@ function userAct(w: World, d: DeviceId, a: Action): World | null {
   }
   // A copy the server does not share is deleted here at once; the server's conversation, if any, stays.
   if (a.t === 'deleteConversation' && before.copy !== null && dev.copy === null) giveUpWritten(dev);
-  return withDevice({ ...next, attached }, dev);
+  return withDevice({ ...next, attached, waitHeld, waitPaused }, dev);
 }
 
 /** The user deleted the conversation here, and with it every message written in it. */
@@ -499,7 +536,21 @@ function reply(w: World, n: number): World | null {
 /** One step of the world. Returns null when the action is not available or changes nothing. */
 export function step(w: World, a: Action): World | null {
   const next = stepOnce(w, a);
-  return next && noteGoal(w, noteOwn(w, next));
+  return next && noteWaits(noteGoal(w, noteOwn(w, next)));
+}
+
+/** Adds what waits for the user now: messages held on a computer not to run by themselves, and the paused queue. */
+function noteWaits(w: World): World {
+  let waitHeld = w.waitHeld;
+  let waitPaused = w.waitPaused;
+  for (const id of DEVICES) {
+    for (const h of w.devices[id].held) if (!h.auto && !waitHeld.includes(h.messageId)) waitHeld = [...waitHeld, h.messageId];
+  }
+  const c = w.server.conv;
+  if (c.paused) {
+    for (const i of c.inputs) if (i.state === 'queued' && !i.hidden && !waitPaused.includes(i.messageId)) waitPaused = [...waitPaused, i.messageId];
+  }
+  return waitHeld === w.waitHeld && waitPaused === w.waitPaused ? w : { ...w, waitHeld, waitPaused };
 }
 
 /** The goal waits for the user once the message that set it will not run in the cloud. */
@@ -589,6 +640,18 @@ function stepOnce(w: World, a: Action): World | null {
       const kept = dev.counter === before.counter && dev.copy === before.copy ? before : dev;
       return { ...withDevice(w, kept), requests: [...w.requests, env] };
     }
+    case 'reclaimHere': {
+      // The user takes a conversation the server shows on a computer that no longer holds it validly (design Q8).
+      const opId = 'sync:reclaim';
+      const before = w.devices[a.d];
+      const copy = before.copy;
+      const now = before.listed?.now;
+      if (inFlight(w, a.d, opId) || before.conn !== 'home' || before.unpaired || !copy || !copy.linked || copy.writable || !copyCurrent(before)) return null;
+      if (now?.writer !== 'stale' || queueOps(before).length > 0) return null;
+      const dev = { ...before };
+      const env: Envelope = { from: a.d, epoch: dev.epoch ?? -1, pairing: dev.pairing, session: dev.session, opId, body: { kind: 'reclaim', requestId: nextId(dev, 'q') } };
+      return { ...withDevice(w, dev), requests: [...w.requests, env] };
+    }
     case 'drive':
     case 'driveUpload': {
       const before = w.devices[a.d];
@@ -627,7 +690,8 @@ export function check(w: World): string[] {
   for (const messageId of ids) {
     const input = c.inputs.find((i) => i.messageId === messageId);
     let starts = input?.launches.filter((l) => l.mode === 'new').length ?? 0;
-    for (const id of DEVICES) starts += (w.devices[id].execs[messageId] ?? 0) - (w.devices[id].consented[messageId] ?? 0);
+    // A computer the server removed runs on a data line of its own, which the server's no longer is.
+    for (const id of DEVICES) if (s.paired[id]) starts += (w.devices[id].execs[messageId] ?? 0) - (w.devices[id].consented[messageId] ?? 0);
     if (starts > 1) problems.push(`I1: ${messageId} started ${starts} times from its original message`);
     const launches = input?.launches ?? [];
     if (launches.length > 0 && launches[0].mode !== 'new') problems.push(`I1: ${messageId} resumed a run that never started`);
@@ -753,6 +817,16 @@ function shownProblems(w: World, id: DeviceId): string[] {
   }
   const running = c.run !== null && dev.copy !== null && dev.copy.linked && copyCurrent(dev) && !dev.knownDeleted;
   if ((mustList || running) && !inSidebar(dev)) problems.push(`I12: the sidebar of ${id} does not list the conversation`);
+  // A message the user knowingly ran here that the cloud ran too: the cloud conversation is listed beside the
+  // copy here once this computer has listed it and no record of it is open (design §6.3).
+  const copy = dev.copy;
+  const held = c.writer.at !== 'none' && c.writer.at !== 'deleted';
+  if (held && !dev.otherConversation && copy !== null && !copy.linked && dev.listed?.exists && queueOps(dev).length === 0) {
+    const both = Object.keys(dev.consented).find(
+      (m) => (dev.consented[m] ?? 0) > 0 && (dev.execs[m] ?? 0) > 0 && (c.inputs.find((i) => i.messageId === m)?.launches.some((l) => l.mode === 'new') ?? false),
+    );
+    if (both !== undefined) problems.push(`I11: ${both} ran on ${id} and in the cloud, and ${id} does not list the cloud conversation`);
+  }
   return problems;
 }
 
@@ -910,6 +984,8 @@ export function settle(start: World, memo?: Map<number, string[]>): { world: Wor
       if (next?.auto) {
         const later = laterRan(w, d, next.messageId);
         if (later !== null && problems.length === 0) problems.push(`I7: ${d} runs ${next.messageId} by itself after ${later}, sent after it, ran`);
+        const waits = w.waitHeld.includes(next.messageId) || w.waitPaused.includes(next.messageId);
+        if (waits && problems.length === 0 && step(w, { t: 'dispatchHeld', d }) !== null) problems.push(`I7: ${d} runs ${next.messageId} by itself while it waits for the user`);
         go({ t: 'dispatchHeld', d });
       }
     }
@@ -975,7 +1051,7 @@ export function candidates(w: World, options: ExploreOptions): Action[] {
     list.push({ t: 'toCloud', d, folder: false }, { t: 'toCloud', d, folder: true });
     for (const i of dev.copy?.inputs ?? []) if (i.mine) list.push({ t: 'returnInput', d, messageId: i.messageId });
     for (const m of dev.messages) if (m.attachments) list.push({ t: 'moveOriginal', d, messageId: m.messageId });
-    if (room) for (const t of ['drive', 'driveUpload', 'list', 'read', 'mirror', 'reclaim'] as const) list.push({ t, d });
+    if (room) for (const t of ['drive', 'driveUpload', 'list', 'read', 'mirror', 'reclaim', 'reclaimHere'] as const) list.push({ t, d });
     list.push({ t: 'connect', d, to: 'off' }, { t: 'connect', d, to: 'home' });
     if (c.writer.at === 'cloud' && s.up) {
       const count = (kind: string): number => c.requests.filter((r) => r.device === d && r.kind === kind).length;

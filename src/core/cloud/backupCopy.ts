@@ -1,6 +1,6 @@
-import type { methods } from '@abu/protocol';
+import { RpcErrorCode, type methods } from '@abu/protocol';
 import { z } from 'zod';
-import type { CloudClient, HelloResult, PairedServer } from '@/core/cloud/client';
+import { CloudRpcError, type CloudClient, type HelloResult, type PairedServer } from '@/core/cloud/client';
 import type { CloudConnection } from '@/core/cloud/connection';
 import { invokeCloud, isConnectionLoss } from '@/core/cloud/bridge';
 import { getI18n } from '@/i18n';
@@ -37,12 +37,13 @@ function writePendingSaved(computer: Computer, ids: string[]) {
 /**
  * Reports the manual backup `id` saved, recorded as waiting for the server's answer until the
  * server gives one. Resolves false when the connection ended first, the request or its answer
- * lost: the next connection reports it again (`confirmSavedBackups`), which the server answers
- * the same. Any other failure is the server's last word on it and is thrown.
+ * lost, or when the server was in maintenance: the next connection reports it again
+ * (`confirmSavedBackups`), which the server answers the same. Any other failure is the server's
+ * last word on it and is thrown.
  */
 async function reportSaved(connection: Pick<CloudClient, 'call'>, computer: Computer, id: string): Promise<boolean> {
   const answered = await connection.call('backup.saved', { id }).then(() => true, (error: unknown) => {
-    if (isConnectionLoss(error)) return false;
+    if (isConnectionLoss(error) || (error instanceof CloudRpcError && error.code === RpcErrorCode.maintenance)) return false;
     writePendingSaved(computer, readPendingSaved(computer).filter(pending => pending !== id));
     throw error;
   });

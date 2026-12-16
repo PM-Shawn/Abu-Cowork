@@ -130,6 +130,34 @@ describe('desktop backup copies', () => {
     }
   });
 
+  it('keeps the report of a saved backup the server could not take during its maintenance, and sends it on the next connection', async () => {
+    const transfer = { ...backup, transferId: 'transfer', kind: 'backup', offset: 0, fileName: 'backup.abubackup' };
+    let maintenance = true;
+    const call = vi.fn(async (method: string) => {
+      if (method === 'backup.create') return transfer;
+      if (maintenance) throw new CloudRpcError(RpcErrorCode.maintenance, 'Server maintenance in progress');
+      return { ok: true };
+    });
+    const client = { call } as unknown as Pick<CloudClient, 'call'>;
+    useToastStore.setState({ toasts: [] });
+    vi.stubGlobal('__ABU_SHELL__', { cloud: vi.fn(savedOnDisk) });
+    try {
+      await saveBackupToComputer(client, computer, 'Save');
+      expect(JSON.parse(localStorage.getItem(pendingKey)!)).toEqual(['backup']);
+      await confirmSavedBackups(client, computer);
+      expect(JSON.parse(localStorage.getItem(pendingKey)!)).toEqual(['backup']);
+      expect(useToastStore.getState().toasts).toEqual([]);
+      maintenance = false;
+      await confirmSavedBackups(client, computer);
+      expect(localStorage.getItem(pendingKey)).toBeNull();
+      expect(call.mock.calls.filter(([method]) => method === 'backup.saved')).toHaveLength(3);
+    } finally {
+      vi.unstubAllGlobals();
+      localStorage.removeItem(pendingKey);
+      forgetBackup();
+    }
+  });
+
   it('tells the user once when the server refuses a report sent again, and stops sending it', async () => {
     setLanguage('zh-CN');
     useToastStore.setState({ toasts: [] });

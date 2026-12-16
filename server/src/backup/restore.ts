@@ -8,6 +8,7 @@ import { dirname, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
 import { z } from 'zod';
+import { deleteAbandonedTasks } from '../daemon/createRequests';
 import { revokeAllHandoffs } from '../daemon/handoff';
 import { packKey } from '../link/keys';
 import { listDevices, removeDevices } from '../store/devices';
@@ -195,15 +196,24 @@ export function prepareRestoreDatabase(store: Store, stagedDir: string, undo: bo
       // The undo point the restore puts in place is in the staged data.
       for (const bucket of ['auto', 'undo', 'staging'] as const) measureBackupUsage(staged, bucket, bucket === 'undo' ? stagedDir : store.dataDir);
       staged.db.exec('DELETE FROM request_results');
-      const saveReceipt = staged.db.prepare('INSERT INTO request_results(device_id,request_id,digest,result,created_at) VALUES(?,?,?,?,?)');
-      for (const row of store.db.prepare('SELECT device_id,request_id,digest,result,created_at FROM request_results').iterate()) {
-        saveReceipt.run(row.device_id, row.request_id, row.digest, row.result, row.created_at);
+      const saveReceipt = staged.db.prepare(`INSERT INTO request_results(device_id,request_id,digest,result,created_at,method,upload_id)
+        VALUES(?,?,?,?,?,?,?)`);
+      for (const row of store.db.prepare('SELECT device_id,request_id,digest,result,created_at,method,upload_id FROM request_results').iterate()) {
+        saveReceipt.run(row.device_id, row.request_id, row.digest, row.result, row.created_at, row.method, row.upload_id);
       }
-      // A create request its computer abandoned stays abandoned in the data that takes the place of this data.
+      // What a computer gave up stays given up in the data that takes the place of this data: a
+      // create request it abandoned deletes its task again, and an upload it abandoned is removed.
       const keepAbandoned = staged.db.prepare('INSERT OR IGNORE INTO abandoned_task_creates(device_id,request_id,abandoned_at) VALUES(?,?,?)');
       for (const row of store.db.prepare('SELECT device_id,request_id,abandoned_at FROM abandoned_task_creates').iterate()) {
         keepAbandoned.run(row.device_id, row.request_id, row.abandoned_at);
       }
+      const keepAborted = staged.db.prepare('INSERT OR IGNORE INTO aborted_uploads(device_id,request_id,aborted_at) VALUES(?,?,?)');
+      for (const row of store.db.prepare('SELECT device_id,request_id,aborted_at FROM aborted_uploads').iterate()) {
+        keepAborted.run(row.device_id, row.request_id, row.aborted_at);
+      }
+      deleteAbandonedTasks(staged);
+      // An upload the restored data does not hold is begun again under the requests of its first try.
+      staged.db.exec('DELETE FROM request_results WHERE upload_id IS NOT NULL AND upload_id NOT IN (SELECT id FROM uploads)');
       if (staged.db.prepare('PRAGMA main.foreign_key_check').get()) throw new Error('Broken database reference in backup');
       createServerIdentity(staged);
       onPrepared?.(staged, epoch);

@@ -20,7 +20,7 @@ import { INCOMING, removeAfterCommit, renameAfterCommit, requireFinishedFileOps 
 import { GOAL_FILENAME, readConversationGoal } from './goals';
 import { handoffCheckpoint, restoreHeldRun, stagedLedger } from './heldRuns';
 import { checkMirrorQuota, conversationEntry, conversationFileSize, mirrorFitsQuota, mirrorStorageSize, PENDING_MIRROR_PREFIX, recordMirrorCursor, writeConversationFile } from './mirrors';
-import { rejectReservedConversationId, workspaceDirectory } from './workspaces';
+import { rejectReservedConversationId, takeUpload, workspaceDirectory } from './workspaces';
 
 type Bundle = z.output<typeof methods['handoff.toCloud']['params']>['package'];
 type Changes = z.output<typeof methods['results.changes']['result']>['changes'];
@@ -70,6 +70,9 @@ export function revokeHandoff(store: Store, id: string, restore: () => void) {
   refuseHandoff(store, id, pending, 'cancelled', restore);
   return { conversationId: id, requestId: pending.id, deviceId: pending.deviceId };
 }
+
+/** The settings key prefix of the turns a conversation brought to the cloud and has not run yet. */
+export const HANDOFF_QUEUE_PREFIX = 'handoff:queue:';
 
 /**
  * A restored backup cancels every move back it recorded unfinished, within the caller's
@@ -254,10 +257,7 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     const ledger = packet.files['messages.jsonl'];
     if (projectLedger({ ledgerText: ledger, snapshotText: null }).corruptCount) throw new RpcFailure(RpcErrorCode.invalidParams, 'Invalid conversation ledger');
     if (uploadId) {
-      rejectReservedConversationId(uploadId);
-      const claim = store.db.prepare("UPDATE uploads SET target_id=? WHERE id=? AND device_id=? AND state='committed' AND target_id IS NULL")
-        .run(id, uploadId, device.deviceId);
-      if (!claim.changes) throw new RpcFailure(RpcErrorCode.invalidParams, 'Upload unavailable');
+      if (!takeUpload(store, device.deviceId, uploadId, id)) throw new RpcFailure(RpcErrorCode.invalidParams, 'Upload unavailable');
     } else makeDirectory(workspaceDirectory(store.dataDir, 'empty', id));
     const dir = conversationDirectory(store.dataDir, id);
     makeDirectory(dir, 0o700);

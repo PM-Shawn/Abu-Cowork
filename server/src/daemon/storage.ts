@@ -19,12 +19,8 @@ import { undoPoint } from '../backup/undo';
 import { backupBusy } from '../backup/operation';
 import { recordBackupChange } from '../backup/changes';
 import { rejectReservedConversationId } from './workspaces';
+import { abandonedTask, DELETED_AT_SQL } from './createRequests';
 
-/**
- * The deletion time of a conversation, later than every earlier deletion even within one
- * millisecond: `conversations.list` hands out the latest one as the cursor of the deletions read.
- */
-const DELETED_AT_SQL = 'COALESCE(deleted_at,MAX(?,(SELECT COALESCE(MAX(deleted_at),0)+1 FROM conversations)))';
 const gib = 2 ** 30;
 const reserveBytes = 256 * 2 ** 20;
 const reserveName = 'disk-reserve';
@@ -552,15 +548,14 @@ export function registerStorageMethods(
   });
   // The computer gave up a task it asked for: the request creates none from now on, also sent
   // again with its receipt, and a task it made is deleted as `conversations.delete` deletes one,
-  // unless the task is on another computer now.
+  // unless the task is on another computer now. A restore keeps both (`deleteAbandonedTasks`).
   router.register('tasks.abandonCreate', ({ createRequestId }, context) => {
     const deviceId = requireDesktop(context);
     store.db.prepare('INSERT OR IGNORE INTO abandoned_task_creates (device_id, request_id, abandoned_at) VALUES (?, ?, ?)')
       .run(deviceId, createRequestId, store.now());
-    store.db.prepare('DELETE FROM request_results WHERE device_id = ? AND request_id = ?').run(deviceId, createRequestId);
-    const made = store.db.prepare(`SELECT id FROM conversations WHERE origin_device_id = ? AND create_request_id = ? AND deleted_at IS NULL
-      AND (location = 'cloud' OR device_id = ?)`).get(deviceId, createRequestId, deviceId) as { id: string } | undefined;
-    if (made) deleteConversation(made.id, () => deviceId);
+    store.db.prepare("DELETE FROM request_results WHERE device_id = ? AND request_id = ? AND method = 'tasks.create'").run(deviceId, createRequestId);
+    const made = abandonedTask(store, deviceId, createRequestId);
+    if (made) deleteConversation(made, () => deviceId);
     return { ok: true };
   });
   const cleaning = new Set<string>();

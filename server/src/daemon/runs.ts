@@ -33,7 +33,7 @@ import { BrowserTakeover, TaskBrowserLogins } from './browserTakeover';
 import { readConversationGoal, ServerGoals, LEDGER_FILENAME } from './goals';
 import { JobRecords } from './jobRecords';
 import { builtinDeviceTools, invokeLocalStep, lookupDeviceApproval, publishDeviceStepDenied } from './localStep';
-import { activeHandoff as pendingHandoff, cancelStoppedHandoff, revokeHandoff } from './handoff';
+import { activeHandoff as pendingHandoff, cancelStoppedHandoff, HANDOFF_QUEUE_PREFIX, revokeHandoff } from './handoff';
 import { applyFileOps, onFileOpsFinished, requireFinishedFileOps } from './fileOps';
 import { heldRunKey, holdRun, restoreHeldRun, type HeldRun } from './heldRuns';
 import type { SessionRegistry } from '../link/session';
@@ -150,7 +150,6 @@ function readStartFile(path: string): StartFile | Error {
 
 type HandoffInput = NonNullable<z.output<typeof methods['handoff.toCloud']['params']>['package']['queuedInputs']>[number];
 interface HandoffTurn extends HandoffInput { hidden?: boolean }
-const handoffQueuePrefix = 'handoff:queue:';
 const heldStopPrefix = 'run:held-stop:';
 const pumpPrefix = 'run:pump:';
 const noticePrefix = 'goal:notice:';
@@ -553,8 +552,8 @@ export class RunService {
     for (const id of service.environmentIds()) service.checkIdleEnvironment(id);
     for (const runId of pendingWork(options.store, pumpPrefix)) options.store.afterCommit(() => service.resumeAfterEnd(runId));
     const pendingTransfers = service.store.db.prepare('SELECT key FROM settings WHERE substr(key,1,?)=?')
-      .all(handoffQueuePrefix.length, handoffQueuePrefix);
-    for (const row of pendingTransfers) service.startNextHandoffInput(String(row.key).slice(handoffQueuePrefix.length));
+      .all(HANDOFF_QUEUE_PREFIX.length, HANDOFF_QUEUE_PREFIX);
+    for (const row of pendingTransfers) service.startNextHandoffInput(String(row.key).slice(HANDOFF_QUEUE_PREFIX.length));
     service.goals.restore();
     service.reminders.scheduleAll();
     service.pump();
@@ -830,15 +829,15 @@ export class RunService {
   }
 
   private handoffQueue(id: string): HandoffTurn[] {
-    const row = this.store.db.prepare('SELECT value FROM settings WHERE key=?').get(handoffQueuePrefix + id);
+    const row = this.store.db.prepare('SELECT value FROM settings WHERE key=?').get(HANDOFF_QUEUE_PREFIX + id);
     return row ? JSON.parse(String(row.value)) as HandoffTurn[] : [];
   }
 
   private setHandoffQueue(id: string, turns: HandoffTurn[]): void {
     if (turns.length) this.store.db.prepare(`INSERT INTO settings(key,value,updated_at) VALUES(?,?,?)
       ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`)
-      .run(handoffQueuePrefix + id, JSON.stringify(turns), this.store.now());
-    else this.store.db.prepare('DELETE FROM settings WHERE key=?').run(handoffQueuePrefix + id);
+      .run(HANDOFF_QUEUE_PREFIX + id, JSON.stringify(turns), this.store.now());
+    else this.store.db.prepare('DELETE FROM settings WHERE key=?').run(HANDOFF_QUEUE_PREFIX + id);
   }
 
   pendingHandoffInputs(id: string): HandoffInput[] {

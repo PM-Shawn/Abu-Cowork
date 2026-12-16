@@ -24,6 +24,17 @@ CREATE TABLE abandoned_task_creates (
   PRIMARY KEY (device_id, request_id)
 );
 
+-- `uploads.abort`: the computer gave up the upload `upload_id` it began. Kept for as long as the
+-- server keeps its data, and carried into the data a restore or an undo puts in place: the upload
+-- is not used again, and is removed wherever it is held unless a task or a conversation took it.
+-- `aborted_uploads` keeps, for a day, the `uploads.begin` requests that begin nothing any more.
+CREATE TABLE abandoned_uploads (
+  device_id TEXT NOT NULL,
+  upload_id TEXT NOT NULL,
+  abandoned_at INTEGER NOT NULL,
+  PRIMARY KEY (device_id, upload_id)
+);
+
 -- The method a receipt answers, and the upload an `uploads.*` receipt belongs to: an abandon
 -- removes the receipt of its create request only, and a restore removes the receipts of uploads
 -- the restored data does not hold.

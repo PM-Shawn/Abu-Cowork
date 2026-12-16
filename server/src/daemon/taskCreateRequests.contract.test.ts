@@ -121,6 +121,17 @@ it('compares a create request sent again after its receipt expired with the whol
   expect(fixture.store.db.prepare('SELECT COUNT(*) AS count FROM conversations').get()).toEqual({ count: 1 });
 });
 
+it('refuses a create request with a blank goal or another sender under the id of a task it made, and answers the right request at once', async () => {
+  const params = createParams(committedUpload());
+  const { conversationId } = await session.client.call('tasks.create', params);
+  for (const wrong of [{ ...params, goal: { objective: ' ' } }, { ...params, origin: { deviceId: randomUUID() } }]) {
+    fixture.clock.advance(IDEMPOTENCY_TTL_MS + 1);
+    await expect(session.client.call('tasks.create', wrong)).rejects.toMatchObject({ code: RpcErrorCode.requestConflict });
+    expect(await session.client.call('tasks.create', params)).toEqual({ conversationId });
+  }
+  expect(fixture.store.db.prepare('SELECT COUNT(*) AS count FROM conversations').get()).toEqual({ count: 1 });
+});
+
 it('keeps a create request with the computer that sent it while its task moves through another computer and back', async () => {
   const params = createParams(committedUpload());
   const { conversationId } = await session.client.call('tasks.create', params);

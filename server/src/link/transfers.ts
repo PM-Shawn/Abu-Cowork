@@ -8,7 +8,7 @@ import {
 import type { LinkConnection, LinkStream } from '@abu/link-native';
 import type { Clock } from '../store/store';
 import { LineReader } from './lines';
-import { RpcFailure } from './rpcFailure';
+import { RetryableRpcFailure, RpcFailure } from './rpcFailure';
 
 /** Uploads expire after ten minutes without progress or a resume request. */
 export const TRANSFER_TTL_MS = 10 * 60 * 1000;
@@ -335,12 +335,12 @@ export class TransferRegistry {
 
   offerRestoreUpload(deviceId: string, directory: string, size: number, requestId: string,
     space?: { originalSize: number; check(credit: number): void }) {
-    if (this.restoresStopped) throw new RpcFailure(RpcErrorCode.requestConflict, 'Link is stopping');
+    if (this.restoresStopped) throw new RetryableRpcFailure(RpcErrorCode.maintenance, 'Link is stopping');
     this.sweep();
     if (!Number.isSafeInteger(size) || size <= 0) throw new Error('Invalid restore size');
     for (const [transferId, upload] of this.uploads) {
       if (upload.kind !== 'restore' || upload.deviceId !== deviceId) continue;
-      if (upload.committing) throw new RpcFailure(RpcErrorCode.requestConflict, '备份或恢复正在进行');
+      if (upload.committing) throw new RetryableRpcFailure(RpcErrorCode.maintenance, '备份或恢复正在进行');
       if (upload.requestId !== requestId) {
         this.cancelUpload(deviceId, transferId);
         continue;
@@ -395,7 +395,7 @@ export class TransferRegistry {
     const path = this.confirmedRestoreUpload(deviceId, transferId);
     const upload = this.uploads.get(transferId);
     if (!path || upload?.kind !== 'restore') throw new RpcFailure(RpcErrorCode.invalidParams, 'Restore upload is incomplete or unknown');
-    if (upload.committing) throw new RpcFailure(RpcErrorCode.requestConflict, '备份或恢复正在进行');
+    if (upload.committing) throw new RetryableRpcFailure(RpcErrorCode.maintenance, '备份或恢复正在进行');
     upload.committing = true;
     let restored = false;
     try {

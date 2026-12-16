@@ -47,7 +47,7 @@ import { DockerDriver } from '../env/dockerDriver';
 import { envctlAdoptRestored, envctlGrantAccess, RunscDriver } from '../env/runscDriver';
 import { dockerRestoredFolderOwner, setRestoredFolderOwner, setTaskFolderGrant } from '../env/taskFolders';
 import {
-  localSpaceMeter, notifyLowSpace, registerManagementSettings, registerStorageMethods, startStorageMonitor, storageUsage, type SpaceMeter,
+  localDiskSpace, localSpaceMeter, notifyLowSpace, registerManagementSettings, registerStorageMethods, startStorageMonitor, storageUsage, type SpaceMeter,
 } from './storage';
 import { registerBackupSettings, runAutoBackup } from '../backup/auto';
 import { expireUndoPoint, recoverRestore, restoreBackup, undoRestore } from '../backup/restore';
@@ -314,6 +314,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
     const cleanDeleted = registerStorageMethods(link.router, store, service, driver, meter, () => cleanDeletedNow());
     const monitor = startStorageMonitor(store, link.events, {
       cleanDeleted, failRun: (id, reason, stopEnvironment) => service.failForDisk(id, reason, stopEnvironment), meter,
+      diskSpace: () => localDiskSpace(store.dataDir),
     });
     cleanDeletedNow = monitor.cleanDeletedNow;
     stopStorage = monitor;

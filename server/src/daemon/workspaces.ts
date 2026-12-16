@@ -31,11 +31,13 @@ export function rejectReservedConversationId(id: string): void {
 }
 
 /**
- * An SQL condition on a row of `uploads`: the computer gave the upload up (`uploads.abort`). A
- * backup in progress keeps its files until the upload sweep after it; no request uses it meanwhile.
+ * An SQL condition on a row of `uploads`: the computer that began the upload gave it up
+ * (`uploads.abort`, recorded in `abandoned_uploads`). Its files stay while a backup in progress
+ * reads them, or until the first upload sweep of data a restore put in place; no request uses it
+ * meanwhile.
  */
-export const GIVEN_UP_UPLOAD = `EXISTS (SELECT 1 FROM aborted_uploads a
-  WHERE a.device_id = uploads.device_id AND a.request_id = uploads.client_request_id)`;
+export const GIVEN_UP_UPLOAD = `EXISTS (SELECT 1 FROM abandoned_uploads a
+  WHERE a.device_id = uploads.device_id AND a.upload_id = uploads.id)`;
 
 /**
  * Gives the folder `uploadId` that `deviceId` committed to the conversation `conversationId`, for
@@ -174,11 +176,13 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
   }
 
   return {
+    /**
+     * `tasks.create`. A request id the computer abandoned, or one that already made a task, is
+     * answered from its record first, so a different request under that id is a conflict that
+     * leaves the answer of the right request in place; the request itself is checked only when it
+     * makes a task.
+     */
     create(deviceId: string, params: CreateParams) {
-      if (params.origin.deviceId !== deviceId) throw new RpcFailure(RpcErrorCode.invalidParams, 'A task starts from the computer that sends it');
-      if (params.goal && !normalizeObjective(params.goal.objective)) {
-        throw new RpcFailure(RpcErrorCode.invalidParams, 'The goal objective cannot be empty');
-      }
       const digest = requestDigest(store, 'tasks.create', params);
       return store.transaction(() => {
         if (store.db.prepare('SELECT 1 FROM abandoned_task_creates WHERE device_id = ? AND request_id = ?').get(deviceId, params.clientRequestId)) {
@@ -186,6 +190,10 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
         }
         const made = createdBefore(deviceId, params, digest);
         if (made) return made;
+        if (params.origin.deviceId !== deviceId) throw new RpcFailure(RpcErrorCode.invalidParams, 'A task starts from the computer that sends it');
+        if (params.goal && !normalizeObjective(params.goal.objective)) {
+          throw new RpcFailure(RpcErrorCode.invalidParams, 'The goal objective cannot be empty');
+        }
         const conversationId = randomUUID();
         rejectReservedConversationId(conversationId);
         const workspace = workspaceFor(deviceId, conversationId, params.workspace);

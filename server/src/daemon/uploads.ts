@@ -479,7 +479,8 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
   /**
    * Removes an unfinished upload: the upload folder, a folder committed for no task and its
    * manifest, the records and what is kept in memory. Its place among the computer's unfinished
-   * uploads is free again.
+   * uploads is free again. The answers its requests got go with it: a `uploads.begin`, `put` or
+   * `commit` sent again finds the upload gone. The answer of `uploads.abort` stays.
    */
   function discardUpload(uploadId: string, targetId: string | null): void {
     transfers.cancelUploadsIn(join(directory(uploadId), 'staging'));
@@ -489,6 +490,8 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
       store.db.prepare('DELETE FROM upload_chunks WHERE upload_id = ?').run(uploadId);
       if (targetId === null) store.db.prepare('DELETE FROM file_manifests WHERE workspace_id = ?').run(uploadId);
       store.db.prepare('DELETE FROM uploads WHERE id = ?').run(uploadId);
+      store.db.prepare(`DELETE FROM request_results WHERE upload_id = ? AND method IN ('uploads.begin', 'uploads.put', 'uploads.commit')
+        AND json_type(result, '$.result') IS NOT NULL`).run(uploadId);
     });
   }
 
@@ -638,22 +641,26 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
 
     /**
      * The computer gives up an upload it began (`uploads.abort`): an upload not committed yet, or
-     * a folder committed for no task, is removed (`discardUpload`). Attachments committed into a
-     * conversation and a folder a task took stay. An upload that is already gone is answered the
-     * same; one a commit of this process is assembling is answered after it. While a backup or a
-     * restore runs, the upload is given up at once and its files go with the sweep after it.
+     * a folder committed for no task, is given up for good (`abandoned_uploads`) and removed
+     * (`discardUpload`). Attachments committed into a conversation and a folder a task took stay
+     * and stay usable. An upload that is not here is given up as well, so the data a restore or
+     * an undo puts in place does not bring it back; one a commit of this process is assembling is
+     * answered after it. While a backup or a restore runs, the upload is given up at once and its
+     * files go with the sweep after it.
      */
     abort(deviceId: string, uploadId: string): { ok: true } {
       let row = store.db.prepare('SELECT id, client_request_id, device_id, target_id, state, total_bytes FROM uploads WHERE id = ?')
         .get(uploadId) as (UploadRow & { client_request_id: string }) | undefined;
-      if (!row || row.device_id !== deviceId) return { ok: true };
-      if (row.state === 'committing') {
+      if (row?.state === 'committing' && row.device_id === deviceId) {
         if (committing.has(uploadId)) retryable('The upload is being committed');
         settleCommit(uploadId);
         row = store.db.prepare('SELECT id, client_request_id, device_id, target_id, state, total_bytes FROM uploads WHERE id = ?')
           .get(uploadId) as (UploadRow & { client_request_id: string }) | undefined;
-        if (!row || row.device_id !== deviceId) return { ok: true };
       }
+      if (row?.device_id === deviceId && row.state === 'committed' && row.target_id !== null) return { ok: true };
+      store.db.prepare('INSERT OR IGNORE INTO abandoned_uploads (device_id, upload_id, abandoned_at) VALUES (?, ?, ?)')
+        .run(deviceId, uploadId, store.now());
+      if (!row || row.device_id !== deviceId) return { ok: true };
       if (row.state === 'open' || (row.state === 'committed' && row.target_id === null)) {
         recordAbortedBegin(deviceId, row.client_request_id);
         transfers.cancelUploadsIn(join(directory(uploadId), 'staging'));
@@ -665,8 +672,9 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
 
     /**
      * `abort` for an upload the computer knows by the `clientRequestId` of its `uploads.begin`
-     * alone, whose answer never arrived. Always records the aborted `beginRequestId` for this
-     * device so out-of-order or replayed `uploads.begin` calls create no upload.
+     * alone, whose answer never arrived: the upload that request began, when it is here, is given
+     * up as `abort` gives it up. The aborted `beginRequestId` is kept for a day for this device so
+     * out-of-order or replayed `uploads.begin` calls create no upload.
      */
     abortBegun(deviceId: string, beginRequestId: string): { ok: true } {
       const row = store.db.prepare('SELECT id, device_id FROM uploads WHERE client_request_id = ?')

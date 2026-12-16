@@ -18,9 +18,7 @@ export function pruneRequestResults(store: Store): void {
   const requestExpired = store.now() - IDEMPOTENCY_TTL_MS;
   store.db.prepare('DELETE FROM handoff_receipts WHERE created_at <= ?').run(expired);
   store.db.prepare('DELETE FROM settings WHERE substr(key,1,?)=? AND updated_at <= ?').run(REFUSAL_PREFIX.length, REFUSAL_PREFIX, expired);
-  // An upload given up while a backup ran stays given up until the sweep after the backup removes it.
-  store.db.prepare(`DELETE FROM aborted_uploads WHERE aborted_at <= ? AND NOT EXISTS (
-    SELECT 1 FROM uploads u WHERE u.device_id = aborted_uploads.device_id AND u.client_request_id = aborted_uploads.request_id)`).run(requestExpired);
+  store.db.prepare('DELETE FROM aborted_uploads WHERE aborted_at <= ?').run(requestExpired);
   // Keep both receipts for the current restore as long as a retry could replace its undo point.
   store.db.prepare(`DELETE FROM request_results WHERE created_at <= ?
     AND NOT (json_extract(result,'$.result.stage') IS 'commit' AND json_extract(result,'$.result.dataEpoch') IS ${DATA_EPOCH_SQL})

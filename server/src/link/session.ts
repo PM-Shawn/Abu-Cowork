@@ -10,7 +10,7 @@ import type { EventLog, EventRecord } from './events';
 import { IdempotencyCache, type RecordResult } from './idempotency';
 import { WORKER_ERROR_CODES } from '@abu/protocol/worker';
 import { LineReader, LineWriter } from './lines';
-import { RpcFailure } from './rpcFailure';
+import { RetryableRpcFailure, RpcFailure } from './rpcFailure';
 import { TransferRegistry } from './transfers';
 
 /** Largest NDJSON line a session accepts (a `conversations.mirror` batch is the largest request). */
@@ -183,7 +183,7 @@ export class SessionRegistry {
   }
 
   async quiesce(context?: MethodContext): Promise<void> {
-    if (this.draining && context) throw new RpcFailure(RpcErrorCode.maintenance, 'Server maintenance in progress');
+    if (this.draining && context) throw new RetryableRpcFailure(RpcErrorCode.maintenance, 'Server maintenance in progress');
     if (!this.draining) {
       this.draining = true;
       for (const connections of this.bulk.values()) {

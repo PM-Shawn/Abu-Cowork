@@ -221,6 +221,21 @@ it('streams a backup larger than 16 MiB to the computer and removes it from the 
   } finally { await link.close(); dispose(); }
 }, 30_000);
 
+it('answers a backup asked for during another backup as maintenance, and makes it under the same request once that backup ended', async () => {
+  const { store, dispose } = testStore();
+  const device = pair(store);
+  setBackupKey(store, request.params.recipient, request.params.identityFile);
+  const link = await connected(store, device);
+  try {
+    await withBackupOperation(store, async () => {
+      link.send('backup.create', { clientRequestId: requestId });
+      expect(await link.read()).toMatchObject({ error: { code: RpcErrorCode.maintenance } });
+    });
+    link.send('backup.create', { clientRequestId: requestId });
+    expect(methods['backup.create'].result.parse((await link.read()).result)).toMatchObject({ kind: 'backup' });
+  } finally { await link.close(); dispose(); }
+});
+
 it('keeps a sent manual backup for another download until the computer reports it saved, and answers a repeated report', async () => {
   const { store, dispose } = testStore();
   const device = pair(store);
@@ -539,7 +554,7 @@ it('restores an encrypted desktop upload, replays its receipt after restart and 
     expect(undoPoint(store)).toBeUndefined();
     await withBackupOperation(store, async () => {
       link.send('backup.restore', commit);
-      expect(await link.read()).toMatchObject({ error: { code: -32003 } });
+      expect(await link.read()).toMatchObject({ error: { code: RpcErrorCode.maintenance } });
       expect(link.transfers.confirmedRestoreUpload(device.deviceId, offer.transferId)).toBe(path);
     });
     link.send('backup.restore', commit);

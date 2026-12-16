@@ -20,20 +20,26 @@ export const PAIR_ENTRY_LIMIT_PER_MINUTE = 5;
 export const PAIR_ENTRY_SOURCE_LIMIT = 65_536;
 const PAIR_ENTRY_WINDOW_MS = 60_000;
 
-/** The connections each source made to the pairing entry within the last minute. */
+/**
+ * The connections each source made to the pairing entry within the last minute, timed by a
+ * monotonic clock, so setting the system clock back or forth leaves the order of the table intact.
+ */
 export class EntryLimits {
   // Ordered by each source's latest connection, oldest first.
   private readonly sources = new Map<string, number[]>();
   private readonly capacity: number;
+  private readonly now: () => number;
 
-  constructor(capacity = PAIR_ENTRY_SOURCE_LIMIT) {
+  constructor(capacity = PAIR_ENTRY_SOURCE_LIMIT, now: () => number = () => performance.now()) {
     this.capacity = capacity;
+    this.now = now;
   }
 
   get size(): number { return this.sources.size; }
 
   /** Records a connection; false when the source made too many this minute or the table is full. */
-  admit(source: string, at: number): boolean {
+  admit(source: string): boolean {
+    const at = this.now();
     for (const [key, times] of this.sources) {
       if (at - times.at(-1)! < PAIR_ENTRY_WINDOW_MS) break;
       this.sources.delete(key);
@@ -287,11 +293,10 @@ export class PairingService {
   }
 
   /** Listens for desktops that pair through the address the user entered (tech plan §6). */
-  startEntry(port: number, host: string | undefined, now: () => number): Promise<PairEntry> {
-    const limits = new EntryLimits();
+  startEntry(port: number, host: string | undefined, limits = new EntryLimits()): Promise<PairEntry> {
     const server: Server = createServer((socket: Socket) => {
       const frames = new FrameSocket(socket);
-      if (!limits.admit(socket.remoteAddress ?? 'unknown', now())) {
+      if (!limits.admit(socket.remoteAddress ?? 'unknown')) {
         this.track(frames.writePair({ t: 'status', state: 'unavailable' }).then(() => frames.end()), frames);
         return;
       }

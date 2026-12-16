@@ -8,7 +8,7 @@ import { expect, it, vi } from 'vitest';
 import { EntryLimits, PAIR_ENTRY_LIMIT_PER_MINUTE, PairingService, runServerHandshake } from './pairing';
 import { FrameSocket } from './frameSocket';
 import { createServerIdentity } from '../store/identity';
-import { testStore } from '../testing/fixtures';
+import { manualClock, testStore } from '../testing/fixtures';
 import { endpointIdOf, generateEd25519 } from './keys';
 
 it('retries a failed channel revocation at the next cleanup', async () => {
@@ -139,35 +139,66 @@ it('keeps a gate channel open through the displayed pairing deadline', async () 
 });
 
 it('forgets each source of the pairing entry a minute after its last connection', () => {
-  const limits = new EntryLimits();
-  const t0 = 1_796_860_800_000;
-  for (let i = 0; i < 1000; i++) expect(limits.admit('2001:db8::' + i.toString(16), t0 + i)).toBe(true);
+  const clock = manualClock(0);
+  const limits = new EntryLimits(undefined, clock);
+  for (let i = 0; i < 1000; i++) {
+    expect(limits.admit('2001:db8::' + i.toString(16))).toBe(true);
+    clock.advance(1);
+  }
   expect(limits.size).toBe(1000);
-  expect(limits.admit('2001:db8::ffff', t0 + 60_500)).toBe(true);
+  clock.advance(59_500);
+  expect(limits.admit('2001:db8::ffff')).toBe(true);
   // Sources whose last connection is a minute old are gone; the newer ones stay.
   expect(limits.size).toBe(500);
-  expect(limits.admit('2001:db8::ffff', t0 + 200_000)).toBe(true);
+  clock.advance(139_500);
+  expect(limits.admit('2001:db8::ffff')).toBe(true);
   expect(limits.size).toBe(1);
 });
 
 it('refuses a sixth connection of one source within a minute, counting refused ones, and admits it once they are a minute old', () => {
-  const limits = new EntryLimits();
-  const t0 = 1_796_860_800_000;
-  for (let i = 0; i < PAIR_ENTRY_LIMIT_PER_MINUTE; i++) expect(limits.admit('198.51.100.7', t0 + i)).toBe(true);
-  expect(limits.admit('198.51.100.7', t0 + 10)).toBe(false);
-  expect(limits.admit('198.51.100.8', t0 + 10)).toBe(true);
-  expect(limits.admit('198.51.100.7', t0 + 60_000)).toBe(false);
-  expect(limits.admit('198.51.100.7', t0 + 60_011)).toBe(true);
+  const clock = manualClock(0);
+  const limits = new EntryLimits(undefined, clock);
+  for (let i = 0; i < PAIR_ENTRY_LIMIT_PER_MINUTE; i++) {
+    expect(limits.admit('198.51.100.7')).toBe(true);
+    clock.advance(1);
+  }
+  clock.advance(5);
+  expect(limits.admit('198.51.100.7')).toBe(false);
+  expect(limits.admit('198.51.100.8')).toBe(true);
+  clock.advance(59_990);
+  expect(limits.admit('198.51.100.7')).toBe(false);
+  clock.advance(11);
+  expect(limits.admit('198.51.100.7')).toBe(true);
 });
 
 it('refuses a new source while the table is full and admits it once a source expired', () => {
-  const limits = new EntryLimits(2);
-  const t0 = 1_796_860_800_000;
-  expect(limits.admit('a', t0)).toBe(true);
-  expect(limits.admit('b', t0 + 1)).toBe(true);
-  expect(limits.admit('c', t0 + 2)).toBe(false);
-  expect(limits.admit('a', t0 + 3)).toBe(true);
+  const clock = manualClock(1_796_860_800_000);
+  const limits = new EntryLimits(2, clock);
+  expect(limits.admit('a')).toBe(true);
+  clock.advance(1);
+  expect(limits.admit('b')).toBe(true);
+  clock.advance(1);
+  expect(limits.admit('c')).toBe(false);
+  clock.advance(1);
+  expect(limits.admit('a')).toBe(true);
   expect(limits.size).toBe(2);
-  expect(limits.admit('c', t0 + 60_001)).toBe(true);
-  expect(limits.admit('a', t0 + 60_001)).toBe(true);
+  clock.advance(59_998);
+  expect(limits.admit('c')).toBe(true);
+  expect(limits.admit('a')).toBe(true);
+});
+
+it('measures the minute of the pairing entry with a clock that turning the system clock back does not move', async () => {
+  vi.useFakeTimers({ toFake: ['Date', 'performance'], now: 1_796_860_920_000 });
+  try {
+    const limits = new EntryLimits(2);
+    expect(limits.admit('a')).toBe(true);
+    vi.setSystemTime(1_796_860_810_000);
+    expect(limits.admit('b')).toBe(true);
+    await vi.advanceTimersByTimeAsync(60_001);
+    // Both sources are a minute old by the monotonic clock, whatever the system clock reads.
+    expect(limits.admit('c')).toBe(true);
+    expect(limits.size).toBe(1);
+  } finally {
+    vi.useRealTimers();
+  }
 });

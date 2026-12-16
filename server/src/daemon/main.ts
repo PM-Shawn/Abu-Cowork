@@ -323,7 +323,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
   let scanLibrary = registerMigrationMethods(store, link, settingsSynced, options.runs?.imageVersion, syncBrowserPermissions);
   const librarySweep = setInterval(() => scanLibrary(), 1_000);
   librarySweep.unref();
-  const entry: PairEntry = await pairing.startEntry(options.port, undefined, store.now);
+  const entry: PairEntry = await pairing.startEntry(options.port, undefined);
   const services = (): DaemonServices => ({ store, identity, link, pairing, runs });
   await options.extend?.(services());
 

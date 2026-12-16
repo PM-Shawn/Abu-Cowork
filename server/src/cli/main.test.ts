@@ -52,14 +52,17 @@ it('tells the administrator where a new backup is and that the server removes it
     expect(method).toBe('backup.create');
     return record;
   }, process.getgid!());
-  const written: string[] = [];
-  const write = vi.spyOn(process.stdout, 'write').mockImplementation((text) => { written.push(String(text)); return true; });
+  const output: string[] = [];
+  const notes: string[] = [];
+  const write = vi.spyOn(process.stdout, 'write').mockImplementation((text) => { output.push(String(text)); return true; });
+  const note = vi.spyOn(process.stderr, 'write').mockImplementation((text) => { notes.push(String(text)); return true; });
   try {
     expect(await main(['backup', 'create', '--admin-socket', path])).toBe(0);
   } finally {
     write.mockRestore();
+    note.mockRestore();
     await socket.close();
   }
-  expect(written.join('')).toBe(`${JSON.stringify(record, null, 2)}\n`
-    + `备份文件保存在 ${archive}。服务器会在 24 小时后删除这份文件，请在那之前把它复制到别的地方。\n`);
+  expect(JSON.parse(output.join(''))).toEqual(record);
+  expect(notes.join('')).toBe(`备份文件保存在 ${archive}。服务器会在 24 小时后删除这份文件，请在那之前把它复制到别的地方。\n`);
 });

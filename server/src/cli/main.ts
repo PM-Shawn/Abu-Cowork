@@ -143,8 +143,9 @@ export async function main(argv: string[]): Promise<number> {
       process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
       if (command === 'backup' && sub === 'create') {
         // A manual backup stays on the server only as long as its answer is kept (`pruneManualBackups`).
+        // The note goes to standard error, so standard output stays one JSON document for scripts.
         const hours = IDEMPOTENCY_TTL_MS / 3_600_000;
-        process.stdout.write(`备份文件保存在 ${(result as { path: string }).path}。服务器会在 ${hours} 小时后删除这份文件，请在那之前把它复制到别的地方。\n`);
+        process.stderr.write(`备份文件保存在 ${(result as { path: string }).path}。服务器会在 ${hours} 小时后删除这份文件，请在那之前把它复制到别的地方。\n`);
       }
       return 0;
     }

@@ -178,13 +178,15 @@ function createMediaProtocol({ resolveFile, assertConversation, now = Date.now }
       const source = await openSource(grant.file);
       const abort = new AbortController();
       let offset = start;
-      let released = false;
-      const release = async () => {
-        if (released) return;
-        released = true;
-        grant.requests.delete(abort);
-        request.signal.removeEventListener('abort', cancel);
-        await source.native.release();
+      let releasing;
+      // Every caller awaits the same release, so its failure reaches whoever ends the request.
+      const release = () => {
+        releasing ??= (async () => {
+          grant.requests.delete(abort);
+          request.signal.removeEventListener('abort', cancel);
+          await source.native.release();
+        })();
+        return releasing;
       };
       const cancel = () => abort.abort();
       request.signal.addEventListener('abort', cancel, { once: true });
@@ -198,10 +200,15 @@ function createMediaProtocol({ resolveFile, assertConversation, now = Date.now }
         if (request.method === 'HEAD') return new Response(null, { status, headers });
         if (request.signal.aborted) abort.abort();
         const stream = new ReadableStream({
+          start(controller) {
+            // An abort between reads (a revocation or a cancelled request) leaves a failed release in the stream for its reader.
+            abort.signal.addEventListener('abort', () => { release().then(undefined, error => controller.error(error)); }, { once: true });
+          },
           async pull(controller) {
             let completed = false;
             try {
-              if (abort.signal.aborted) { controller.close(); return; }
+              // The stream closes only after its source is released, so a failed release errors it.
+              if (abort.signal.aborted) { await release(); controller.close(); return; }
               current(grant);
               const length = Math.min(MEDIA_CHUNK_BYTES, end - offset + 1);
               const chunk = await source.native.request('read-media-range', {
@@ -209,12 +216,12 @@ function createMediaProtocol({ resolveFile, assertConversation, now = Date.now }
                 expectedSize: size, expectedModifiedNs: grant.info.modifiedNs,
               });
               current(grant);
-              if (abort.signal.aborted) { controller.close(); return; }
+              if (abort.signal.aborted) { await release(); controller.close(); return; }
               const bytes = Buffer.from(chunk.base64, 'base64');
               if (bytes.length !== length) throw new Error('Media range was incomplete');
               controller.enqueue(bytes);
               offset += bytes.length;
-              if (offset > end) controller.close();
+              if (offset > end) { await release(); controller.close(); }
               else completed = true;
             } finally {
               if (!completed) await release();
@@ -222,7 +229,6 @@ function createMediaProtocol({ resolveFile, assertConversation, now = Date.now }
           },
           async cancel() { abort.abort(); await release(); },
         });
-        abort.signal.addEventListener('abort', () => { void release(); }, { once: true });
         initialized = true;
         return new Response(stream, { status, headers });
       } finally {

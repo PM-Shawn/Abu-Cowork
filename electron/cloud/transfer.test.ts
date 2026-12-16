@@ -968,6 +968,24 @@ describe('cloud transfer host checks', () => {
       expect(records.list('upload', server.serverId)).toEqual([marked]);
     });
 
+    it('sends and changes nothing of an upload being given up, and forgets it', async () => {
+      const root = path.join(dataDir, 'folder');
+      await fs.mkdir(root);
+      await fs.writeFile(path.join(root, 'a.txt'), 'a');
+      const prepared = await host.dispatch('upload.prepare', { root, task: TASK }, server);
+      const abandoning = await host.dispatch('upload.update', { clientRequestId: prepared.clientRequestId, patch: { state: 'abandoning' } }, server);
+      expect(abandoning).toEqual({ ...prepared, state: 'abandoning' });
+      const { clientRequestId } = prepared;
+      await expect(host.dispatch('upload.update', { clientRequestId, patch: { state: 'uploading' } }, server)).rejects.toMatchObject({ code: 'invalid' });
+      await expect(host.dispatch('upload.chunk', { clientRequestId, chunkSha256: prepared.scan.files[0].sha256, header: { transferId: 't', kind: 'upload', offset: 0 } }, server))
+        .rejects.toMatchObject({ code: 'invalid' });
+      await expect(host.dispatch('upload.renew', { clientRequestId }, server)).rejects.toMatchObject({ code: 'invalid' });
+      await expect(host.dispatch('upload.created', { clientRequestId, conversationId: 'c1' }, server)).rejects.toMatchObject({ code: 'invalid' });
+      expect(records.list('upload', server.serverId)).toEqual([abandoning]);
+      await host.dispatch('upload.forget', { clientRequestId }, server);
+      expect(records.list('upload', server.serverId)).toEqual([]);
+    });
+
     it('refuses to read again an upload of attachments only', async () => {
       const photo = path.join(dataDir, 'photo.png');
       await fs.writeFile(photo, 'png');

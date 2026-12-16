@@ -362,6 +362,13 @@ function createTransferHost(options) {
     return record;
   }
 
+  /** An upload record that may still be sent or changed: one being given up (`abandoning`) is only forgotten. */
+  function sendableUpload(server, clientRequestId) {
+    const record = uploadRecord(server, clientRequestId);
+    if (record.state === 'abandoning') throw hostError('invalid', 'The upload is being given up');
+    return record;
+  }
+
   function writeBackRecord(server, clientRequestId) {
     const record = records.get('writeBack', clientRequestId);
     if (!record || record.serverId !== server.serverId) throw hostError('invalid', 'Unknown cloud write-back');
@@ -427,7 +434,7 @@ function createTransferHost(options) {
   }
 
   async function sendChunk(server, request) {
-    const record = uploadRecord(server, request.clientRequestId);
+    const record = sendableUpload(server, request.clientRequestId);
     const digest = sha256Of(request.chunkSha256);
     const header = protocol().bulkHeaderSchema.parse(request.header);
     if (header.kind !== 'upload') throw hostError('invalid', 'Invalid upload header');
@@ -1105,7 +1112,7 @@ function createTransferHost(options) {
         // A file of the folder changed after the scan: the upload starts over from a new scan under
         // a new request the server has not seen, with the attachments it already copied.
         const { uploadRecordSchema } = schemas();
-        const old = uploadRecord(server, request.clientRequestId);
+        const old = sendableUpload(server, request.clientRequestId);
         if (old.scan === null) throw hostError('invalid', 'An upload without a folder has no folder to read again');
         // A task may exist for the committed folder: a new request would start a second one.
         if (old.creating) throw hostError('invalid', 'The task of this upload was asked for already');
@@ -1132,7 +1139,7 @@ function createTransferHost(options) {
       }
       case 'upload.list': return records.list('upload', server.serverId);
       case 'upload.update': {
-        const record = uploadRecord(server, request.clientRequestId);
+        const record = sendableUpload(server, request.clientRequestId);
         return records.put({ ...record, ...schemas().uploadPatchSchema.parse(request.patch) });
       }
       case 'upload.chunk': return overBulk(() => sendChunk(server, request));
@@ -1145,7 +1152,7 @@ function createTransferHost(options) {
       }
       case 'upload.created': {
         // The task exists: its results may come back into the folder this computer sent, if it sent one.
-        const record = uploadRecord(server, request.clientRequestId);
+        const record = sendableUpload(server, request.clientRequestId);
         const conversationId = conversationFolder(request.conversationId);
         if (record.scan !== null) records.setFolder(server.serverId, conversationId, absoluteFolder(record.scan.root), record.scan.identity);
         records.remove('upload', record.clientRequestId);

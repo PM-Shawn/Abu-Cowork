@@ -221,8 +221,17 @@ describe('CloudTaskStatus', () => {
     useChatStore.setState({ conversations: {}, conversationIndex: {}, activeConversationId: null });
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
+    const record = {
+      kind: 'upload' as const, serverId: 's', task: TASK, scan: null, state: 'uploading' as const, clientRequestId: 'r',
+      uploadId: null, confirmed: [], putRequestIds: {}, commitRequestId: 'commit', createRequestId: 'create',
+    };
+    let kept = record as { state: string };
     const host = vi.fn(async (action: string) => {
-      if (action === 'upload.list') return { ok: true, value: [] };
+      if (action === 'upload.list') return { ok: true, value: [kept] };
+      if (action === 'upload.update') {
+        kept = { ...kept, state: 'abandoning' };
+        return { ok: true, value: kept };
+      }
       await gate;
       return { ok: true, value: null };
     });
@@ -232,13 +241,7 @@ describe('CloudTaskStatus', () => {
     });
     const abort = vi.spyOn(cloudConnection, 'call').mockResolvedValue({ ok: true });
     try {
-      useCloudTaskStore.getState().setSend(LOCAL_ID, send({
-        phase: 'failed', failure: { kind: 'offline' },
-        record: {
-          kind: 'upload', serverId: 's', task: TASK, scan: null, state: 'uploading', clientRequestId: 'r',
-          uploadId: null, confirmed: [], putRequestIds: {}, commitRequestId: 'commit', createRequestId: 'create',
-        },
-      }));
+      useCloudTaskStore.getState().setSend(LOCAL_ID, send({ phase: 'failed', failure: { kind: 'offline' }, record }));
       const onRunHere = renderStatus();
       const button = screen.getByRole('button', { name: '改用这台电脑' });
       fireEvent.click(button);
@@ -246,8 +249,8 @@ describe('CloudTaskStatus', () => {
       fireEvent.click(button);
       await act(async () => { release(); });
       expect(abort).toHaveBeenCalledExactlyOnceWith('uploads.abort', { beginRequestId: 'r', clientRequestId: expect.any(String) });
-      // The first read asks whether the task of the upload was asked for; the second is the one of `abortUpload`.
-      expect(host.mock.calls.map(([action]) => action)).toEqual(['upload.list', 'upload.list', 'upload.forget']);
+      // The record notes that it is being given up before the server is asked, then goes.
+      expect(host.mock.calls.map(([action]) => action)).toEqual(['upload.list', 'upload.list', 'upload.update', 'upload.list', 'upload.forget']);
       expect(onRunHere).toHaveBeenCalledTimes(1);
     } finally {
       abort.mockRestore();

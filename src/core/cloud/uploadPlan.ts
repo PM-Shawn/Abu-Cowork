@@ -422,15 +422,28 @@ export function forgetUpload(deps: CloudTaskDeps, record: UploadRecord): Promise
  * among this computer's unfinished uploads (`uploads.abort`), then the record here is forgotten.
  * The upload is named by the `uploadId` the record of the main process notes, else by the
  * request that began it, whose answer may have been lost (`beginRequestId`, the record's
- * `clientRequestId`). A record whose upload the server did not take back stays for the next attempt.
- * After an answer of `noSpace` the server kept nothing, and is not asked.
+ * `clientRequestId`). The record notes `abandoning` before the server is asked (`markAbandoning`),
+ * so a record whose upload the server did not take back stays, to be given up at the next attempt
+ * and never sent again. After an answer of `noSpace` the server kept nothing, and is not asked.
  */
 export async function abortUpload(deps: CloudTaskDeps, record: UploadRecord): Promise<null> {
-  const current = (await unfinishedUploads(deps)).find((entry) => entry.clientRequestId === record.clientRequestId);
+  const current = await markAbandoning(deps, record);
   if (current?.state !== 'noSpace') await deps.call('uploads.abort', current?.uploadId
     ? { uploadId: current.uploadId, clientRequestId: deps.newRequestId() }
     : { beginRequestId: record.clientRequestId, clientRequestId: deps.newRequestId() });
   return forgetUpload(deps, record);
+}
+
+/**
+ * Notes in the main process that the upload of `record` is being given up: from then on the main
+ * process sends none of it and changes nothing of it, and the upload is only given up. Resolves
+ * the record as the main process holds it. A record that stopped at `noSpace` is left as it is:
+ * the server kept nothing of it, and forgetting it here gives it up.
+ */
+export async function markAbandoning(deps: CloudTaskDeps, record: UploadRecord): Promise<UploadRecord | undefined> {
+  const current = (await unfinishedUploads(deps)).find((entry) => entry.clientRequestId === record.clientRequestId);
+  if (!current || current.state === 'noSpace' || current.state === 'abandoning') return current;
+  return deps.host<UploadRecord>('upload.update', { serverId: deps.serverId, clientRequestId: record.clientRequestId, patch: { state: 'abandoning' } });
 }
 
 /** A task without a folder from this computer: a new empty folder, or a cloud folder. */

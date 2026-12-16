@@ -55,7 +55,8 @@ export const cloudTaskRequestSchema = z.strictObject({
 });
 export type CloudTaskRequest = z.infer<typeof cloudTaskRequestSchema>;
 
-export const uploadStateSchema = z.enum(['uploading', 'noSpace', 'created']);
+/** `abandoning`: the upload is being given up (`abortUpload`); it is only given up from then on, never sent. */
+export const uploadStateSchema = z.enum(['uploading', 'noSpace', 'created', 'abandoning']);
 
 export const uploadRecordSchema = z.strictObject({
   kind: z.literal('upload'),

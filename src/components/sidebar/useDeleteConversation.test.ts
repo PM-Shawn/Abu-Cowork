@@ -670,6 +670,31 @@ describe('useDeleteConversation and background commands', () => {
       expect(order).toEqual(['server delete', 'stop commands']);
     });
 
+    it('deletes on the server the cloud task a send created while the background commands of the conversation stopped', async () => {
+      const id = useChatStore.getState().createConversation();
+      let answerStop: () => void = () => undefined;
+      const answered = new Promise<void>((resolve) => { answerStop = resolve; });
+      const mainProcess = vi.mocked(invoke).getMockImplementation()!;
+      vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+        if (cmd === 'background_command_stop_conversation') await answered;
+        return mainProcess(cmd, args as never);
+      });
+      const { result } = renderDeletion();
+
+      // No cloud task yet: the conversation is deleted here, with no question.
+      await deleteFromMenu(result.current, id);
+      await waitFor(() => expect(stopCalls()).toHaveLength(1));
+      expect(screen.queryByRole('alertdialog')).toBeNull();
+      // The task the send asked for is created meanwhile and joins the conversation.
+      act(() => { useCloudTaskStore.getState().link(id, 'task', 'server'); });
+      await act(async () => { answerStop(); });
+
+      await waitFor(() => expect(useChatStore.getState().conversationIndex[id]).toBeUndefined());
+      expect(sent()).toEqual([['conversations.delete', 'task']]);
+      expect(useCloudTaskStore.getState().links[id]).toBeUndefined();
+      expect(offer()).toBeNull();
+    });
+
     it('keeps its background commands running when the server refuses', async () => {
       vi.spyOn(console, 'warn').mockImplementation(() => undefined);
       const id = cloudTask();

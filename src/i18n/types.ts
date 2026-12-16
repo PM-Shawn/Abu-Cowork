@@ -4779,6 +4779,11 @@ export interface TranslationDict {
     cloudFolderNamePlaceholder: string;
     noCloudFolders: string;
     cloudFolderEmpty: string;
+    /** `{reason}`: why the list of cloud folders could not be read. */
+    cloudFoldersReadFailed: string;
+    /** `{reason}`: why the files of a cloud folder could not be read. */
+    cloudFolderFilesReadFailed: string;
+    cloudFolderGone: string;
     uploadFiles: string;
     downloadToComputer: string;
     deleteCloudFolderTitle: string;

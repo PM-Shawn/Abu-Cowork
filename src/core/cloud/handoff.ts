@@ -32,7 +32,8 @@ import { allowConversationMirror, mirrorAllowed, mirrorReclaimedConversation, re
 import { forgetUpload, unfinishedUploads, uploadPreparedFolder, type CloudTaskDeps } from './uploadPlan';
 import type { UploadRecord } from './uploadRecords';
 import {
-  holdsWritableCopy, listParams, localConversationId, serverConversationId, stopHandoffContinuation, useHandoffStore,
+  holdsWritableCopy, listParams, localConversationId, serverConversationId, setEarlierPairing, shownUnderEarlierPairing,
+  stopHandoffContinuation, useHandoffStore,
   type IncomingMove, type HandoffState, type InstalledMove, type OutgoingMove, type SentMove,
 } from './handoffStore';
 import { turnRecorder, writeBack } from './writeBack';
@@ -509,7 +510,7 @@ export async function handoffToCloud(conversationId: string, signal?: AbortSigna
     let sent = false;
     try {
       setOutgoing(conversationId, { serverId: host.serverId, deviceId: host.deviceId, requestId: token, armed, queuedInputs: queuedInputs ?? [],
-        locationRevision: base.locationRevision });
+        locationRevision: base.locationRevision, ...(upload ? { uploadRequestId: upload.clientRequestId } : {}) });
       await setReadOnly(conversationId, true);
       signal?.throwIfAborted();
       requirePair(host.serverId, host.deviceId);
@@ -525,14 +526,15 @@ export async function handoffToCloud(conversationId: string, signal?: AbortSigna
       throw error;
     }
     moved = true;
+    // The folder this computer sent is the one the conversation's results come back to. Noted while
+    // the transfer is still recorded, so a failure here leaves it for `reconcileOutgoing`.
+    if (upload) await connection.host('upload.created', { serverId: host.serverId, clientRequestId: upload.clientRequestId, conversationId: cloudId });
     setSent(conversationId, { serverId: host.serverId, deviceId: host.deviceId, requestId: token, queuedInputs: queuedInputs ?? [], messageCount: history.messages.length });
     setQueueReadOnly(conversationId);
     for (const item of queuedInputs ?? []) removeQueuedInput(conversationId, item.id);
     state(conversationId, 'cloud');
     setOutgoing(conversationId);
     requests.delete(conversationId);
-    // The folder this computer sent is the one the conversation's results come back to.
-    if (upload) await connection.host('upload.created', { serverId: host.serverId, clientRequestId: upload.clientRequestId, conversationId: cloudId });
     await refreshCloudCopy(conversationId);
   } finally {
     signal?.removeEventListener('abort', abortBoundary);
@@ -881,12 +883,15 @@ export async function resumeCompletedHandoffs() {
  * server settles and which keep their conversation from moving again (`claim`). The server paired
  * now never held such a conversation from this computer: a transfer to the cloud ends with the
  * conversation written here again and the inputs it held still queued (`keepHere`), and a move
- * back whose package is here ends with the package installed, as one the server completed.
+ * back whose package is here ends with the package installed and the conversation written here.
+ * The server it came from may still run the conversation: its queued inputs wait in the queue for
+ * the person to send them, and nothing runs by itself, neither its goal nor a continuation
+ * (`remainingFrom` 0).
  */
 function settleOtherServers(serverId: string): Promise<void[]> {
   const { outgoing, installed } = useHandoffStore.getState();
   for (const [id, move] of Object.entries(installed)) {
-    if (move.serverId !== serverId && !move.completed) markMovedBack(id, move);
+    if (move.serverId !== serverId && !move.completed) markMovedBack(id, { ...move, remainingFrom: 0 });
   }
   return Promise.all(Object.entries(outgoing).filter(([, move]) => move.serverId !== serverId).map(([id, move]) => keepHere(id, move)));
 }
@@ -906,6 +911,9 @@ function keepHere(id: string, move: OutgoingMove): Promise<void> {
     await setReadOnly(id, false);
     if (move.armed) armGoal(id, move.armed, Date.now());
     state(id, 'device');
+    // The queue lives only while the app runs: after a restart the inputs the transfer took come
+    // back from its record, in their order, beside those still queued.
+    for (const input of missingFrom(move.queuedInputs, getQueuedInputs(id)).reverse()) restoreDequeuedUserInput(id, input);
     finishUnreceived(id, move, true);
   })().finally(() => keeping.delete(move.requestId));
   keeping.set(move.requestId, work);
@@ -929,6 +937,9 @@ async function settleEarlierInstalls(host: CloudTaskDeps): Promise<void> {
     if (useHandoffStore.getState().installed[id]?.requestId !== move.requestId) continue;
     const item = items.find(entry => entry.id === serverConversationId(id, host.serverId));
     if (item?.location === 'device' && (item.deviceId === move.deviceId || item.deviceId === host.deviceId)) {
+      // The server keeps showing the conversation on the earlier pairing: the take-back of later
+      // connections counts that place as this computer's (`takeBack`).
+      if (item.deviceId === move.deviceId) setEarlierPairing(id, host.serverId, move.deviceId);
       await resumeInstallation(id, markMovedBack(id, move));
     } else {
       await dropInstalled(id, move);
@@ -942,8 +953,18 @@ export async function resumePendingHandoffs(): Promise<void> {
   const host = deps();
   const hasOutgoing = Object.values(useHandoffStore.getState().outgoing).some(move => move.serverId === host.serverId);
   const outgoing = hasOutgoing ? reconcileOutgoing(host) : undefined;
-  return Promise.all([completed, outgoing, recoverPending(host, hasOutgoing), settleEarlierInstalls(host)])
-    .then(([, settled, settledLater]) => takeBackHeld(host, new Map([...settled ?? [], ...settledLater ?? []])));
+  // The conversations whose place was settled are taken back even when another step failed; the
+  // failures are reported after that.
+  const [done, settled, pending, earlier] = await Promise.allSettled([completed, outgoing, recoverPending(host, hasOutgoing), settleEarlierInstalls(host)]);
+  const failures = [done, settled, pending, earlier].flatMap((result) => result.status === 'rejected' ? [result.reason as unknown] : []);
+  if (pending.status === 'fulfilled') failures.push(...pending.value.failures);
+  const unreceived = new Map([
+    ...(settled.status === 'fulfilled' ? settled.value ?? [] : []),
+    ...(pending.status === 'fulfilled' ? pending.value.unreceived ?? [] : []),
+  ]);
+  await takeBackHeld(host, unreceived);
+  if (failures.length === 1) throw failures[0];
+  if (failures.length > 1) throw new AggregateError(failures, 'Resuming moves between this computer and the cloud failed');
 }
 
 type ListedConversation = z.output<typeof methods['conversations.list']['result']>['items'][number];
@@ -1001,7 +1022,13 @@ async function takeBackHeld(host: CloudTaskDeps, unreceived: Map<string, Outgoin
   for (const id of held) {
     const { outgoing, incoming, installed } = useHandoffStore.getState();
     if ((only && !only.has(id)) || requests.has(id) || (outgoing[id] && !unreceived.has(id)) || incoming[id] || installed[id]) continue;
-    const left = await takeBack(host, id, listed.get(id), deleted.has(id), unreceived.get(id), params.deletedSince === undefined, epoch).then(undefined, (error: unknown) => {
+    // A transfer of an earlier pairing that the server says did not happen is written here
+    // again, unless the conversation was deleted meanwhile (`takeBack` deletes its copy).
+    const move = unreceived.get(id);
+    const earlier = move !== undefined && move.deviceId !== host.deviceId && !deleted.has(id) ? move : undefined;
+    const step = earlier ? keepHere(id, earlier).then(() => false)
+      : takeBack(host, id, listed.get(id), deleted.has(id), move, params.deletedSince === undefined, epoch);
+    const left = await step.then(undefined, (error: unknown) => {
       if (busy(error)) again.add(id);
       else logger.warn('A held conversation waits for the next connection', { conversationId: id, error: failureText(error) });
       return false;
@@ -1099,7 +1126,10 @@ async function takeBack(host: CloudTaskDeps, id: string, item: ListedConversatio
     }
     return false;
   }
-  const here = item.location === 'device' && item.deviceId === host.deviceId;
+  // A place on an earlier pairing of this computer is this computer's; one elsewhere ends that note.
+  const earlier = item.location === 'device' && shownUnderEarlierPairing(id, host.serverId, item.deviceId);
+  if (!earlier && useHandoffStore.getState().earlierPairings[id]?.serverId === host.serverId) setEarlierPairing(id, host.serverId);
+  const here = item.location === 'device' && (item.deviceId === host.deviceId || earlier);
   if (item.locationCurrent) {
     if (here) {
       // A read-only copy the server shows here: a take-back whose answer never arrived, or a
@@ -1214,7 +1244,15 @@ async function continueHere(host: CloudTaskDeps, id: string, meta: ConversationE
   return false;
 }
 
-async function recoverPending(host: CloudTaskDeps, checkingOutgoing: boolean): Promise<Map<string, OutgoingMove> | undefined> {
+/**
+ * Reads the moves back the server holds for this computer and goes on with each. Resolves the
+ * transfers to the cloud the server never received (when `checkingOutgoing` leaves their check
+ * here) and the failures of the steps that did not end, for the caller to report once the
+ * results the others got are used.
+ */
+async function recoverPending(
+  host: CloudTaskDeps, checkingOutgoing: boolean,
+): Promise<{ unreceived: Map<string, OutgoingMove> | undefined; failures: unknown[] }> {
   const incomingAtStart = Object.entries(useHandoffStore.getState().incoming);
   const missing = new Map(incomingAtStart);
   const readyItems: { conversationId: string; requestId: string }[] = [];
@@ -1288,8 +1326,13 @@ async function recoverPending(host: CloudTaskDeps, checkingOutgoing: boolean): P
     setIncoming(id);
     state(id, 'cloud');
   }
-  const [unreceived] = await Promise.all([checkingOutgoing ? undefined : reconcileOutgoing(host), ...installs, ...readyItems.map(recoverItem)]);
-  return unreceived;
+  // Each move back and the check of the transfers to the cloud go on by themselves: one that fails
+  // (a read the server never answers ends at the request timeout) leaves the others' results.
+  const [outgoing, ...rest] = await Promise.allSettled([
+    checkingOutgoing ? undefined : reconcileOutgoing(host), ...installs, ...readyItems.map(recoverItem),
+  ]);
+  const failures = [outgoing, ...rest].flatMap((result) => result.status === 'rejected' ? [result.reason as unknown] : []);
+  return { unreceived: outgoing.status === 'fulfilled' ? outgoing.value : undefined, failures };
 }
 
 /**
@@ -1298,9 +1341,29 @@ async function recoverPending(host: CloudTaskDeps, checkingOutgoing: boolean): P
  * decide by where the server shows the conversation. A transfer sent under an earlier pairing with
  * the server is asked about under the current one: the server finds no receipt of it for this
  * pairing, and answers `accepted` only when the conversation went on past the transfer's location
- * revision away from this pairing. Any other answer means the transfer did not happen, and the
- * conversation is written here again (`keepHere`).
+ * revision away from this pairing. Any other answer means the transfer did not happen: it is
+ * returned too, and `takeBackHeld` writes the conversation here again (`keepHere`) unless the
+ * server's list names it deleted, in which case its copy goes (`deleteCopyOfDeleted`).
  */
+/** The upload of the folder the transfer `move` named, while the main process keeps it. */
+async function transferUpload(host: CloudTaskDeps, move: OutgoingMove): Promise<UploadRecord | undefined> {
+  if (move.uploadRequestId === undefined || move.serverId !== host.serverId) return undefined;
+  return (await unfinishedUploads(host)).find(record => record.clientRequestId === move.uploadRequestId);
+}
+
+/**
+ * Whether a move of this window, or a transfer to the cloud whose answer is not settled, uses the
+ * upload `record` of a conversation's folder. One that no move uses is given up
+ * (`resumeListedUpload`): its transfer was settled as not happened. A transfer an earlier build
+ * recorded names no upload, and keeps every upload of its conversation.
+ */
+export function moveUsesUpload(record: UploadRecord): boolean {
+  const id = record.handoffConversationId;
+  if (id === undefined) return false;
+  const move = useHandoffStore.getState().outgoing[id];
+  return requests.has(id) || (move !== undefined && (move.uploadRequestId === undefined || move.uploadRequestId === record.clientRequestId));
+}
+
 async function reconcileOutgoing(host: CloudTaskDeps): Promise<Map<string, OutgoingMove>> {
   const unreceived = new Map<string, OutgoingMove>();
   for (const [id, move] of Object.entries(useHandoffStore.getState().outgoing)) {
@@ -1310,15 +1373,13 @@ async function reconcileOutgoing(host: CloudTaskDeps): Promise<Map<string, Outgo
     });
     requirePair(host.serverId, host.deviceId);
     if (useHandoffStore.getState().outgoing[id]?.requestId !== move.requestId) continue;
-    const earlier = move.deviceId !== host.deviceId;
-    if (result.state !== 'accepted' && earlier) {
-      await keepHere(id, move);
-      continue;
-    }
     if (result.state !== 'accepted') {
       unreceived.set(id, move);
       continue;
     }
+    // The folder the transfer sent is the one the conversation's results come back to.
+    const upload = await transferUpload(host, move);
+    if (upload) await host.host('upload.created', { serverId: host.serverId, clientRequestId: upload.clientRequestId, conversationId: serverConversationId(id, host.serverId) });
     const { entries } = await loadIndex();
     // A transfer of an earlier pairing is held under the current one, which the server answers for.
     setSent(id, { serverId: host.serverId, deviceId: host.deviceId, requestId: move.requestId, queuedInputs: move.queuedInputs, messageCount: entries[id]?.messageCount ?? 0 });

@@ -72,16 +72,19 @@ describe('cloud transfer host checks', () => {
       .rejects.toMatchObject({ code: 'invalid' });
   });
 
-  it.skipIf(process.platform === 'win32')('places no link whose way to its target passes through a link in the folder', async () => {
+  it.skipIf(process.platform === 'win32')('leaves in the cloud a link whose way to its target passes through a link in the folder', async () => {
     const root = path.join(dataDir, 'root');
     await fs.mkdir(path.join(root, 'a'), { recursive: true });
     // The folder holds `a/p`, a link to the folder itself.
     await fs.symlink('..', path.join(root, 'a', 'p'));
     records.setFolder(server.serverId, 'c-1', root);
     const request = { root, conversationId: 'c-1', turnConversationId: 'local-1', loopId: 'l-1', how: 'create' };
-    await expect(host.dispatch('writeBack.link', { ...request, path: 'a/q', linkTarget: 'p/..' }, server)).rejects.toMatchObject({ code: 'invalid' });
-    await expect(host.dispatch('writeBack.link', { ...request, path: 'a/q', linkTarget: 'p/../.ssh/id_ed25519' }, server))
-      .rejects.toMatchObject({ code: 'invalid' });
+    for (const how of ['create', 'replace', 'aside']) {
+      for (const linkTarget of ['p/..', 'p/../.ssh/id_ed25519']) {
+        expect(await host.dispatch('writeBack.link', { ...request, how, path: 'a/q', linkTarget, expectedSha256: SHA }, server))
+          .toEqual({ placed: false, left: 'linkThroughLink' });
+      }
+    }
     expect((await fs.readdir(path.join(root, 'a'))).sort()).toEqual(['p']);
     expect(await host.dispatch('writeBack.link', { ...request, path: 'a/r', linkTarget: 'p' }, server)).toEqual({ placed: true, path: 'a/r' });
   });
@@ -358,6 +361,46 @@ describe('cloud transfer host checks', () => {
     await expect(host.dispatch('upload.chunk', { clientRequestId: prepared.clientRequestId, chunkSha256: prepared.scan.files[0].chunks[0],
       header: { transferId: 't', kind: 'upload', offset: 0 } }, server))
       .rejects.toMatchObject({ code: 'hardLink', message: expect.stringContaining('hard link') });
+  });
+
+  describe('a scanned file that is no longer where the scan found it', () => {
+    const task = { message: 'm', permissionMode: 'standard', model: { providerId: 'p', modelId: 'm' } };
+    const header = { transferId: 't', kind: 'upload', offset: 0 };
+
+    async function scanned() {
+      const root = path.join(dataDir, 'folder');
+      await fs.mkdir(path.join(root, 'docs'), { recursive: true });
+      const report = path.join(root, 'docs', 'report.docx');
+      await fs.writeFile(report, 'report');
+      const prepared = await host.dispatch('upload.prepare', { root, task }, server);
+      const send = () => host.dispatch('upload.chunk', { clientRequestId: prepared.clientRequestId, chunkSha256: prepared.scan.files[0].chunks[0], header }, server);
+      return { root, report, send };
+    }
+
+    it.each([
+      ['renamed', async ({ report }: { report: string }) => fs.rename(report, `${report}.old`)],
+      ['deleted', async ({ report }: { report: string }) => fs.rm(report)],
+      ['put under a file in place of its folder', async ({ root }: { root: string }) => {
+        await fs.rm(path.join(root, 'docs'), { recursive: true });
+        await fs.writeFile(path.join(root, 'docs'), 'a file now');
+      }],
+    ])('asks for a new scan once the file was %s', async (_case, change) => {
+      const { root, report, send } = await scanned();
+      await change({ root, report });
+
+      await expect(send()).rejects.toMatchObject({ code: 'sourceChanged' });
+      expect(openBulk).not.toHaveBeenCalled();
+    });
+
+    it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('keeps a file it may not read a denied access', async () => {
+      const { report, send } = await scanned();
+      await fs.chmod(report, 0o000);
+      try {
+        await expect(send()).rejects.toMatchObject({ code: 'EACCES' });
+      } finally {
+        await fs.chmod(report, 0o600);
+      }
+    });
   });
 
   describe.each(['upload.scan', 'upload.chunk', 'file.describe', 'file.send', 'attachment staging'])('%s source identity', (action) => {
@@ -973,14 +1016,44 @@ describe('cloud transfer host checks', () => {
       expect(prepared.attachments.files.map((file: { path: string }) => file.path)).toEqual(['.abu-attachments/photo.png']);
     });
 
+    it('keeps the request of a task that sends nothing, with the workspace it names and the conversation that sent it', async () => {
+      const prepared = await host.dispatch('upload.prepare', {
+        root: null, task: TASK, workspace: { kind: 'cloudFolder', cloudFolderId: 'cf-1' }, localConversationId: 'local-1', messageId: 'm1',
+      }, server);
+
+      expect(prepared).toMatchObject({
+        scan: null, workspace: { kind: 'cloudFolder', cloudFolderId: 'cf-1' }, localConversationId: 'local-1', messageId: 'm1', state: 'uploading',
+      });
+      expect(prepared).not.toHaveProperty('attachments');
+      expect(records.list('upload', server.serverId)).toEqual([prepared]);
+      const empty = await host.dispatch('upload.prepare', { root: null, task: TASK, workspace: { kind: 'empty' } }, server);
+      expect(empty.createRequestId).not.toBe(prepared.createRequestId);
+    });
+
+    it('refuses a task that names a workspace and sends a folder or attachments, or names an unknown workspace', async () => {
+      const root = path.join(dataDir, 'folder');
+      await fs.mkdir(root);
+      const photo = path.join(dataDir, 'photo.png');
+      await fs.writeFile(photo, 'png');
+      for (const request of [
+        { root, task: TASK, workspace: { kind: 'empty' } },
+        { root: null, task: TASK, workspace: { kind: 'empty' }, attachments: [{ source: photo, name: 'photo.png' }] },
+      ]) await expect(host.dispatch('upload.prepare', request, server)).rejects.toMatchObject({ code: 'invalid' });
+      await expect(host.dispatch('upload.prepare', { root: null, task: TASK, workspace: { kind: 'upload', uploadId: 'u' } }, server)).rejects.toThrow();
+      await expect(host.dispatch('upload.prepare', { root: null, task: TASK, workspace: { kind: 'empty' }, messageId: '' }, server)).rejects.toThrow();
+      expect(records.list('upload', server.serverId)).toEqual([]);
+    });
+
     it('reads a folder that changed after it was read again under a new upload, keeping the attachments it copied', async () => {
       const root = path.join(dataDir, 'folder');
       await fs.mkdir(root);
       await fs.writeFile(path.join(root, 'a.txt'), 'a');
       const photo = path.join(dataDir, 'photo.png');
       await fs.writeFile(photo, 'png');
-      const prepared = await host.dispatch('upload.prepare', { root, task: TASK, attachments: [{ source: photo, name: 'photo.png' }] }, server);
-      await host.dispatch('upload.update', { clientRequestId: prepared.clientRequestId, patch: { uploadId: 'u-1', confirmed: [prepared.scan.files[0].sha256] } }, server);
+      const prepared = await host.dispatch('upload.prepare', {
+        root, task: TASK, attachments: [{ source: photo, name: 'photo.png' }], localConversationId: 'local-1', messageId: 'm1',
+      }, server);
+      const begun = await host.dispatch('upload.update', { clientRequestId: prepared.clientRequestId, patch: { uploadId: 'u-1', confirmed: [prepared.scan.files[0].sha256] } }, server);
       await fs.writeFile(path.join(root, 'a.txt'), 'changed');
       await fs.rm(photo);
 
@@ -988,7 +1061,8 @@ describe('cloud transfer host checks', () => {
 
       expect(renewed.clientRequestId).not.toBe(prepared.clientRequestId);
       expect(renewed).toMatchObject({
-        task: TASK, uploadId: null, confirmed: [], putRequestIds: {}, state: 'uploading',
+        // The new upload names the conversation and the message that sent the task, as the old one did.
+        task: TASK, uploadId: null, confirmed: [], putRequestIds: {}, state: 'uploading', localConversationId: 'local-1', messageId: 'm1',
         scan: { root, files: [{ path: 'a.txt', size: 7, sha256: createHash('sha256').update('changed').digest('hex') }] },
         attachments: { root: stage(renewed.clientRequestId), files: prepared.attachments.files },
       });
@@ -996,6 +1070,13 @@ describe('cloud transfer host checks', () => {
       expect(renewed.createRequestId).not.toBe(prepared.createRequestId);
       expect(await fs.readFile(path.join(stage(renewed.clientRequestId), '.abu-attachments', 'photo.png'), 'utf8')).toBe('png');
       await expect(fs.access(stage(prepared.clientRequestId))).rejects.toMatchObject({ code: 'ENOENT' });
+      // The old upload stays, only to be given up, until the server has removed what it kept of it.
+      const kept = records.list('upload', server.serverId);
+      expect(kept).toHaveLength(2);
+      expect(kept).toEqual(expect.arrayContaining([renewed, { ...begun, state: 'abandoning' }]));
+      await expect(host.dispatch('upload.update', { clientRequestId: prepared.clientRequestId, patch: { confirmed: [] } }, server))
+        .rejects.toMatchObject({ code: 'invalid' });
+      await host.dispatch('upload.forget', { clientRequestId: prepared.clientRequestId }, server);
       expect(records.list('upload', server.serverId)).toEqual([renewed]);
     });
 

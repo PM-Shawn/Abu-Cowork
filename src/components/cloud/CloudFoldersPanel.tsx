@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from 
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { RpcErrorCode } from '@abu/protocol';
 import { format, useI18n } from '@/i18n';
+import type { TranslationDict } from '@/i18n/types';
 import { Button } from '@/components/ds/button';
 import { useConfirm } from '@/components/ds/confirm-context';
 import { Dialog } from '@/components/ds/dialog';
@@ -36,6 +37,17 @@ interface CloudFolderFileItem {
   executable: boolean;
 }
 
+type FolderRead = { state: 'reading' } | { state: 'read'; files: CloudFolderFileItem[] } | { state: 'failed'; reason: string };
+
+/** What the person reads about a failed cloud folder action; the words of the server or the main process stay in the console. */
+function describeFailure(t: TranslationDict, error: unknown): string {
+  if (error instanceof CloudDisconnectedError) return t.cloud.serverOffline;
+  const described = describedFailure(error);
+  if (described !== undefined) return described;
+  console.error('[cloud] a cloud folder action failed', error);
+  return t.cloud.failedUnexpected;
+}
+
 /**
  * 「设置 → 云端」 cloud folders management (PRD S11):
  * create a cloud folder, view its files, upload files, download files to this computer, and delete.
@@ -46,9 +58,12 @@ export default function CloudFoldersPanel({ deps, revision }: { deps: CloudTaskD
   const addToast = useToastStore((s) => s.addToast);
   const setGlobalCloudFolders = useCloudTaskStore((s) => s.setCloudFolders);
   const [folders, setFolders] = useState<CloudFolderSummary[] | null>(null);
+  // Why the list of folders could not be read, until a read succeeds.
+  const [foldersFailure, setFoldersFailure] = useState<string | null>(null);
   const [selectedFolderId, setSelectedFolderId] = useState<string | null>(null);
-  // The latest list read of each folder: a list arriving for a folder no longer in view stays with that folder.
-  const [listed, setListed] = useState<Record<string, CloudFolderFileItem[]>>({});
+  // The latest read of each folder, kept per folder: a read arriving for a folder no longer in view
+  // stays with that folder. A folder is being read, read (its files) or could not be read (why).
+  const [listed, setListed] = useState<Record<string, FolderRead>>({});
   const reads = useRef({ count: 0, latest: new Map<string, number>() });
   const [createOpen, setCreateOpen] = useState(false);
   const [newName, setNewName] = useState('');
@@ -58,41 +73,64 @@ export default function CloudFoldersPanel({ deps, revision }: { deps: CloudTaskD
   const [errorText, setErrorText] = useState<string | null>(null);
   const nameFieldId = useId();
   const deletingRef = useRef(false);
-  const failureText = (error: unknown) => {
-    if (error instanceof CloudDisconnectedError) return t.cloud.serverOffline;
-    const described = describedFailure(error);
-    if (described !== undefined) return described;
-    // The words of the server or the main process stay in the console.
-    console.error('[cloud] a cloud folder action failed', error);
-    return t.cloud.failedUnexpected;
-  };
+  const failureText = (error: unknown) => describeFailure(t, error);
 
   const reloadFolders = useCallback(async () => {
     const list = await listCloudFolders(deps);
     setFolders(list);
     setGlobalCloudFolders(list);
+    setFoldersFailure(null);
     return list;
   }, [deps, setGlobalCloudFolders]);
 
+  /** Reads the list of folders, and says in place why it could not, with 重试. Resolves the list read. */
+  const showFolders = useCallback(() => reloadFolders().then((list) => list, (error: unknown) => {
+    setFoldersFailure(describeFailure(t, error));
+    return null;
+  }), [reloadFolders, t]);
+
+  /**
+   * Reads the files of a folder. A folder the server no longer holds (deleted on another device)
+   * reads the list of folders again, which no longer shows it; any other failure says why in place
+   * of the files, with 重试.
+   */
   const reloadFiles = useCallback(async (folderId: string) => {
     const read = ++reads.current.count;
     reads.current.latest.set(folderId, read);
-    const items = await listCloudFolderFiles(deps, folderId);
-    // An earlier read that ends after a later one leaves the later list.
-    if (reads.current.latest.get(folderId) !== read) return;
-    setListed((current) => ({ ...current, [folderId]: items }));
-  }, [deps]);
+    // A list already shown stays while it is read again; a failure gives way to the loading line.
+    setListed((current) => (current[folderId]?.state === 'read' ? current : { ...current, [folderId]: { state: 'reading' } }));
+    // An earlier read that ends after a later one leaves the later outcome.
+    const latest = () => reads.current.latest.get(folderId) === read;
+    const outcome = await listCloudFolderFiles(deps, folderId).then((files) => ({ files }), (error: unknown) => ({ error }));
+    if (!latest()) return;
+    if ('files' in outcome) {
+      setListed((current) => ({ ...current, [folderId]: { state: 'read', files: outcome.files } }));
+      return;
+    }
+    const { error } = outcome;
+    if (error instanceof CloudRpcError && error.code === RpcErrorCode.notFound) {
+      const list = await showFolders();
+      if (!latest()) return;
+      if (list && !list.some((folder) => folder.id === folderId)) {
+        setListed(({ [folderId]: _gone, ...rest }) => rest);
+        setSelectedFolderId((current) => (current === folderId ? null : current));
+        setErrorText(t.cloud.cloudFolderGone);
+        return;
+      }
+    }
+    setListed((current) => ({ ...current, [folderId]: { state: 'failed', reason: describeFailure(t, error) } }));
+  }, [deps, showFolders, t]);
 
   useEffect(() => {
-    void reloadFolders();
-  }, [reloadFolders, revision]);
+    void showFolders();
+  }, [showFolders, revision]);
 
   useEffect(() => {
     if (selectedFolderId) void reloadFiles(selectedFolderId);
   }, [selectedFolderId, reloadFiles]);
 
   const selectedFolder = folders?.find((folder) => folder.id === selectedFolderId) ?? null;
-  const files = selectedFolderId ? listed[selectedFolderId] : undefined;
+  const selectedRead = selectedFolderId ? listed[selectedFolderId] : undefined;
 
   const handleCreate = async (event: FormEvent) => {
     event.preventDefault();
@@ -250,7 +288,16 @@ export default function CloudFoldersPanel({ deps, revision }: { deps: CloudTaskD
 
       {errorText && <InlineMessage tone="danger">{errorText}</InlineMessage>}
 
-      {folders === null ? (
+      {folders === null && foldersFailure !== null ? (
+        <div data-testid="cloud-folders-failure">
+          <InlineMessage
+            tone="danger"
+            action={<Button size="sm" variant="secondary" onClick={() => void showFolders()}>{t.common.retry}</Button>}
+          >
+            {format(t.cloud.cloudFoldersReadFailed, { reason: foldersFailure })}
+          </InlineMessage>
+        </div>
+      ) : folders === null ? (
         <Spinner size="sm" label={t.common.loading} />
       ) : folders.length === 0 ? (
         <EmptyState icon={AppIcons.folder} title={t.cloud.noCloudFolders} />
@@ -301,13 +348,22 @@ export default function CloudFoldersPanel({ deps, revision }: { deps: CloudTaskD
             </Button>
           </div>
 
-          {!files ? (
+          {selectedRead?.state === 'failed' ? (
+            <div data-testid="cloud-folder-files-failure">
+              <InlineMessage
+                tone="danger"
+                action={<Button size="sm" variant="secondary" onClick={() => void reloadFiles(selectedFolder.id)}>{t.common.retry}</Button>}
+              >
+                {format(t.cloud.cloudFolderFilesReadFailed, { reason: selectedRead.reason })}
+              </InlineMessage>
+            </div>
+          ) : selectedRead?.state !== 'read' ? (
             <Spinner size="sm" label={t.common.loading} />
-          ) : files.length === 0 ? (
+          ) : selectedRead.files.length === 0 ? (
             <p className="py-3 text-ui-sm text-label-secondary">{t.cloud.cloudFolderEmpty}</p>
           ) : (
             <ul className="divide-y divide-separator" aria-label={selectedFolder.name} data-testid="cloud-folder-files">
-              {files.map((file) => (
+              {selectedRead.files.map((file) => (
                 <li key={file.path} className="flex items-center gap-3 py-2 text-ui-sm text-label">
                   <span className="min-w-0 flex-1 truncate">{file.path}</span>
                   <span className="shrink-0 text-label-tertiary">{formatCloudBytes(file.size)}</span>

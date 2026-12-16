@@ -45,7 +45,6 @@ import {
   renewUpload,
   sendCloudFollowUpMessage,
   sendingFollowUp,
-  startCloudTask,
   unfinishedUploads,
   type CloudTaskDeps,
 } from './uploadPlan';
@@ -421,13 +420,17 @@ async function createTask(
       message: messageWithAttachments(request.task.message, plan.paths),
       ...(goalObjective ? { goal: { objective: goalObjective } } : {}),
     };
-    // Without an upload: a cloud folder (the attachments go into it), or a new empty folder.
+    const sender = { localConversationId: localId, messageId: request.messageId };
+    // Without an upload: a cloud folder (the attachments go into it), or a new empty folder. The
+    // main process keeps the request that creates the task all the same, so 「重新上传」 and a
+    // restart ask for the same task.
     if (!record && !request.localFolderPath && (request.cloudFolderId || plan.staged.length === 0)) {
       if (request.cloudFolderId) await addAttachmentsToCloudFolder(deps, request.cloudFolderId, plan.staged, request.messageId);
       if (!stillShown(localId, request)) return null;
-      return { created: await startCloudTask(deps, { task, cloudFolderId: request.cloudFolderId }), record: undefined };
+      const workspace = request.cloudFolderId ? { kind: 'cloudFolder' as const, cloudFolderId: request.cloudFolderId } : { kind: 'empty' as const };
+      record = await prepareCloudTask(deps, { root: null, task, workspace, ...sender });
     }
-    const sending = record ?? await prepareCloudTask(deps, { root: request.localFolderPath, task, attachments: plan.staged });
+    const sending = record ?? await prepareCloudTask(deps, { root: request.localFolderPath, task, attachments: plan.staged, ...sender });
     record = sending;
     sendsRecord(sending);
     if (stillShown(localId, request)) {
@@ -707,10 +710,15 @@ export function startCloudTaskWatch(
       if (item.status === 'waiting' || changed.has(item.id)) checkMetadata(item.id, snapshot);
     }
     if (!result) return;
+    // The results of each conversation are read by themselves: a list that cannot be read leaves
+    // the others, the uploads and the write-backs to run, and is reported with their failures.
+    const failures: unknown[] = [];
     for (const [localId, link] of Object.entries(store.links)) {
       if (link.serverId !== deps.serverId) continue;
       const item = store.conversations[link.cloudId];
-      if (item && offersResultFiles(item) && item.status === 'finished') await loadResultFiles(deps, localId, link.cloudId);
+      if (item && offersResultFiles(item) && item.status === 'finished') {
+        await loadResultFiles(deps, localId, link.cloudId).then(undefined, (error: unknown) => { failures.push(error); });
+      }
     }
 
     const writeDeps: WriteBackDeps = {
@@ -721,7 +729,7 @@ export function startCloudTaskWatch(
     // Uploads that stopped (the computer slept, the app quit, the connection dropped) go on from
     // the main process's records, each in its conversation. An upload whose step failed leaves the
     // write-backs to run; every failure is reported once both have run.
-    const failures = await resumeUploads(deps);
+    failures.push(...await resumeUploads(deps));
     const [writeBacks] = await Promise.allSettled([writeBackPending(writeDeps, (result) => showWriteBackResult(result, deps))]);
     if (writeBacks.status === 'rejected') failures.push(writeBacks.reason);
     if (failures.length === 1) throw failures[0];
@@ -766,13 +774,34 @@ export function startCloudTaskWatch(
   };
 
   /**
+   * Holds the sends this computer keeps (`uploadRequests`, which outlive the app) to the upload
+   * records of the main process. A send whose record is gone or being given up (the app quit after
+   * the main process noted it, before the window let the send go) is let go, so its conversation no
+   * longer shows a send. A record that names the send's conversation and message takes its place:
+   * one a new scan made (`renewUpload`) whose id the window had not kept when the app quit. Called
+   * as the list arrives, with no step between, so every send this window started before the main
+   * process read the list is in it; a send under way in this window is left alone.
+   */
+  const rejoinUploadRequests = (listed: UploadRecord[]) => {
+    const records = listed.filter((record) => record.state !== 'abandoning');
+    const store = useCloudTaskStore.getState();
+    for (const [localId, entry] of Object.entries(store.uploadRequests)) {
+      if (activeSends.has(localId) || records.some((record) => record.clientRequestId === entry.clientRequestId)) continue;
+      const successor = records.find((record) => record.localConversationId === localId && record.messageId === entry.messageId);
+      store.setUploadRequest(localId, successor ? { ...entry, clientRequestId: successor.clientRequestId } : null);
+    }
+  };
+
+  /**
    * Each unfinished upload of the main process, one at a time. A record whose step fails (the
    * server asks to try later, the connection drops) stays for the next list read and the others
    * go on: resolves the failures, for the caller to report once the rest of its pass has run.
    */
   const resumeListedUploads = async (deps: CloudTaskDeps, retired: Set<string>): Promise<unknown[]> => {
     const failures: unknown[] = [];
-    for (const record of await unfinishedUploads(deps)) {
+    const records = await unfinishedUploads(deps);
+    rejoinUploadRequests(records);
+    for (const record of records) {
       await resumeListedUpload(deps, retired, record).then(undefined, (error: unknown) => { failures.push(error); });
     }
     return failures;
@@ -809,6 +838,7 @@ export function startCloudTaskWatch(
     // The record already holds the attachments and the message that names them.
     const request = upload ? {
       task, localFolderPath: record.scan?.root ?? null, attachments: [], messageId: upload.messageId,
+      ...(record.workspace?.kind === 'cloudFolder' ? { cloudFolderId: record.workspace.cloudFolderId } : {}),
       ...(goalObjective ? { goalObjective } : {}),
     } : undefined;
     if (record.state === 'noSpace') {

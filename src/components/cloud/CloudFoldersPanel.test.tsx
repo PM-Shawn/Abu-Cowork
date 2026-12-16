@@ -214,6 +214,80 @@ describe('CloudFoldersPanel', () => {
     await waitFor(() => expect(screen.queryByText('data.xlsx')).toBeNull());
   });
 
+  it('says why the files of a folder could not be read, in place of a list, and reads them again on 重试', async () => {
+    const { deps, call } = fakeCloudFolderDeps();
+    const answer = call.getMockImplementation()!;
+    // The connection drops while the files are read.
+    call.mockImplementation(async (method: string, params: Record<string, unknown>) => {
+      if (method === 'cloudFolders.files.list') throw new CloudRpcError(RpcErrorCode.internalError, 'Socket hang up at 10.0.0.2');
+      return answer(method, params);
+    });
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    render(
+      <DesignSystemProvider>
+        <CloudFoldersPanel deps={deps} revision={1} />
+      </DesignSystemProvider>,
+    );
+    fireEvent.click(await screen.findByRole('button', { name: '每周资料' }));
+
+    const failure = await screen.findByTestId('cloud-folder-files-failure');
+    expect(failure).toHaveTextContent('没能读取这个文件夹里的文件');
+    expect(screen.queryByText(/Socket hang up/)).toBeNull();
+    expect(within(screen.getByTestId('cloud-folder-files-panel')).queryByText('加载中...')).toBeNull();
+
+    call.mockImplementation(answer);
+    fireEvent.click(within(failure).getByRole('button', { name: '重试' }));
+    expect(await screen.findByText('data.xlsx')).toBeInTheDocument();
+    expect(screen.queryByTestId('cloud-folder-files-failure')).toBeNull();
+  });
+
+  it('reads the list of folders again when the folder in view was deleted on another device', async () => {
+    const { deps, call } = fakeCloudFolderDeps();
+    render(
+      <DesignSystemProvider>
+        <CloudFoldersPanel deps={deps} revision={1} />
+      </DesignSystemProvider>,
+    );
+    expect(await screen.findByRole('button', { name: '每周资料' })).toBeInTheDocument();
+    // Another device deletes the whole folder before its files are read.
+    await deps.call('cloudFolders.delete', { folderId: 'f1', clientRequestId: deps.newRequestId() });
+    const answer = call.getMockImplementation()!;
+    call.mockImplementation(async (method: string, params: Record<string, unknown>) => {
+      if (method === 'cloudFolders.files.list') throw new CloudRpcError(RpcErrorCode.notFound, 'Cloud folder not found');
+      return answer(method, params);
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '每周资料' }));
+
+    expect(await screen.findByText('这个云端文件夹已经被删除了。')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '每周资料' })).toBeNull();
+    expect(screen.queryByTestId('cloud-folder-files-panel')).toBeNull();
+    expect(await screen.findByText('还没有云端文件夹')).toBeInTheDocument();
+  });
+
+  it('says why the list of folders could not be read, and reads it again on 重试', async () => {
+    const { deps, call } = fakeCloudFolderDeps();
+    const answer = call.getMockImplementation()!;
+    call.mockImplementation(async (method: string, params: Record<string, unknown>) => {
+      if (method === 'cloudFolders.list') throw new CloudRpcError(RpcErrorCode.internalError, 'database is locked');
+      return answer(method, params);
+    });
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    render(
+      <DesignSystemProvider>
+        <CloudFoldersPanel deps={deps} revision={1} />
+      </DesignSystemProvider>,
+    );
+
+    const failure = await screen.findByTestId('cloud-folders-failure');
+    expect(failure).toHaveTextContent('没能读取云端文件夹');
+    expect(screen.queryByText(/database is locked/)).toBeNull();
+    call.mockImplementation(answer);
+    fireEvent.click(within(failure).getByRole('button', { name: '重试' }));
+    expect(await screen.findByRole('button', { name: '每周资料' })).toBeInTheDocument();
+    expect(screen.queryByTestId('cloud-folders-failure')).toBeNull();
+  });
+
   it('says why a file the folder holds in another spelling was not uploaded', async () => {
     const { deps } = fakeCloudFolderDeps({
       ok: false, reason: 'refused', error: { code: RpcErrorCode.invalidParams, message: 'DATA.xlsx and data.xlsx are one name on some computers' },

@@ -7,6 +7,8 @@ export interface OutgoingMove extends IncomingMove {
   queuedInputs: { id: string; text: string; timestamp: number }[];
   /** The conversation's location revision the transfer was sent from. */
   locationRevision: number;
+  /** The upload of the conversation's folder the transfer names (the record's `clientRequestId`). */
+  uploadRequestId?: string;
 }
 export interface IncomingMove { serverId: string; deviceId: string; requestId: string }
 export interface InstalledMove extends IncomingMove {
@@ -47,18 +49,25 @@ interface HandoffStore {
    * task sent from this computer). Every other conversation has the same id on both sides.
    */
   serverConversations: Record<string, ServerConversation>;
+  /**
+   * Local conversation id → the earlier pairing of this computer with the server that the server
+   * still shows the conversation on: its move back was done under that pairing and installed
+   * under a later one (`settleEarlierInstalls`). The conversation is this computer's and stays
+   * writable here.
+   */
+  earlierPairings: Record<string, { serverId: string; deviceId: string }>;
 }
-type PersistedHandoffs = Pick<HandoffStore, 'outgoing' | 'incoming' | 'installed' | 'epochs' | 'sent' | 'serverConversations'>;
+type PersistedHandoffs = Pick<HandoffStore, 'outgoing' | 'incoming' | 'installed' | 'epochs' | 'sent' | 'serverConversations' | 'earlierPairings'>;
 export const useHandoffStore = create<HandoffStore>()(persist(() => ({
-  conversations: {}, outgoing: {}, incoming: {}, installed: {}, epochs: {}, sent: {}, serverConversations: {},
+  conversations: {}, outgoing: {}, incoming: {}, installed: {}, epochs: {}, sent: {}, serverConversations: {}, earlierPairings: {},
 }), {
-  name: 'abu-cloud-handoff', version: 7,
-  partialize: ({ outgoing, incoming, installed, epochs, sent, serverConversations }): PersistedHandoffs =>
-    ({ outgoing, incoming, installed, epochs, sent, serverConversations }),
+  name: 'abu-cloud-handoff', version: 8,
+  partialize: ({ outgoing, incoming, installed, epochs, sent, serverConversations, earlierPairings }): PersistedHandoffs =>
+    ({ outgoing, incoming, installed, epochs, sent, serverConversations, earlierPairings }),
   migrate: (persisted, version) => {
     let state = persisted as PersistedHandoffs;
     // Versions before 3 kept nothing that is still read.
-    if (version < 3) state = { outgoing: {}, incoming: {}, installed: {}, epochs: {}, sent: {}, serverConversations: {} };
+    if (version < 3) state = { outgoing: {}, incoming: {}, installed: {}, epochs: {}, sent: {}, serverConversations: {}, earlierPairings: {} };
     if (version < 4) state = { ...state, epochs: {} };
     // Versions 3 and 4 kept no location revision with a move: settled from 0, a move whose receipt
     // is gone counts as accepted while the conversation is in the cloud.
@@ -71,6 +80,7 @@ export const useHandoffStore = create<HandoffStore>()(persist(() => ({
       // Versions before 7 kept no deletion cursor with a checked number: the next connection checks each server again and reads all its deletions.
       state = { ...state, epochs: {}, serverConversations: version < 6 ? {} : state.serverConversations ?? {} };
     }
+    if (version < 8) state = { ...state, earlierPairings: {} };
     return state;
   },
 }));
@@ -108,10 +118,26 @@ export function holdsWritableCopy(meta: { readOnly?: boolean }): boolean {
 
 /** Forgets the accepted transfer of a conversation deleted on this computer, and the server's name for it. */
 export function forgetSent(id: string): void {
-  const { sent, serverConversations } = useHandoffStore.getState();
-  if (!sent[id] && !serverConversations[id]) return;
+  const { sent, serverConversations, earlierPairings } = useHandoffStore.getState();
+  if (!sent[id] && !serverConversations[id] && !earlierPairings[id]) return;
   const without = <T>(record: Record<string, T>) => Object.fromEntries(Object.entries(record).filter(([key]) => key !== id));
-  useHandoffStore.setState({ sent: without(sent), serverConversations: without(serverConversations) });
+  useHandoffStore.setState({ sent: without(sent), serverConversations: without(serverConversations), earlierPairings: without(earlierPairings) });
+}
+
+/** Whether `deviceId` is an earlier pairing of this computer that `serverId` shows the conversation `id` on. */
+export function shownUnderEarlierPairing(id: string, serverId: string, deviceId: string | undefined): boolean {
+  const earlier = useHandoffStore.getState().earlierPairings[id];
+  return earlier !== undefined && earlier.serverId === serverId && earlier.deviceId === deviceId;
+}
+
+/** Notes, or with `deviceId` undefined forgets, the earlier pairing `serverId` shows the conversation `id` on. */
+export function setEarlierPairing(id: string, serverId: string, deviceId?: string): void {
+  useHandoffStore.setState(({ earlierPairings }) => {
+    const next = { ...earlierPairings };
+    if (deviceId === undefined) delete next[id];
+    else next[id] = { serverId, deviceId };
+    return { earlierPairings: next };
+  });
 }
 
 /** Forgets the accepted transfers recorded with a server this computer is no longer paired with. */

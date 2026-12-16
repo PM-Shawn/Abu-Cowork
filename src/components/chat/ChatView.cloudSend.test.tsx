@@ -20,6 +20,7 @@ import { useWorkspaceStore } from '@/stores/workspaceStore';
 import { installDesktopGoalPorts } from '@/core/goal/desktopPorts';
 import { format, getI18n, getLanguageSetting, setLanguage } from '@/i18n';
 import { formatCloudBytes } from '@/core/cloud/cloudTaskRuntime';
+import { uploadRecordAnswers } from '@/test/uploadRecordAnswers';
 import {
   clearAllComposerDrafts,
   getComposerDraftKey,
@@ -83,11 +84,17 @@ function cloudCopy(message: string) {
   return { data: Buffer.from(JSON.stringify(files)).toString('base64'), nextOffset: null, snapshotId: 'copy' };
 }
 
-/** The main process's side of `abu:cloud`; the upload stops at prepare, which the test reads. */
+/**
+ * The main process's side of `abu:cloud`; an upload stops at prepare, which the test reads. A task
+ * that sends nothing is kept as the main process keeps it (`uploadRecordAnswers`).
+ */
 function installHost() {
-  const host = vi.fn(async (action: string, _request?: Record<string, unknown>) => {
-    if (action === 'upload.prepare') return { ok: false, error: { code: 'stopped', message: 'stopped by the test' } };
-    return { ok: true, value: action === 'upload.list' || action === 'writeBack.list' ? [] : null };
+  const records = uploadRecordAnswers();
+  const host = vi.fn(async (action: string, request: Record<string, unknown> = {}) => {
+    if (action === 'upload.prepare' && request.workspace === undefined) return { ok: false, error: { code: 'stopped', message: 'stopped by the test' } };
+    const answer = records[action];
+    if (answer) return { ok: true, value: await answer(request) };
+    return { ok: true, value: action === 'writeBack.list' ? [] : null };
   });
   (globalThis as { __ABU_SHELL__?: unknown }).__ABU_SHELL__ = { cloud: host };
   return host;

@@ -70,7 +70,8 @@ export type WriteBackResult =
 
 type ChangesResult = z.output<(typeof methods)['results.changes']['result']>;
 
-type Placed = { placed: true; path: string } | { placed: false };
+/** `left`: a link that would lead through a link of this folder, left in the cloud. */
+type Placed = { placed: true; path: string } | { placed: false; left?: 'linkThroughLink' };
 
 /** A run that ended during the write-back changed the results it was writing. */
 export class ResultsChangedError extends CloudHostError {
@@ -119,6 +120,7 @@ async function writeBackPass(deps: WriteBackDeps, conversationId: string, root: 
     record = { ...record, changes: listed.changes,
       outcomes: Object.fromEntries(Object.entries(record.outcomes).filter(([path]) => unchanged.has(path))),
       asideNames: Object.fromEntries(Object.entries(record.asideNames).filter(([path]) => unchanged.has(path))),
+      linksLeft: record.linksLeft?.filter((path) => unchanged.has(path)),
     };
   }
   if (!record) {
@@ -135,7 +137,7 @@ async function writeBackPass(deps: WriteBackDeps, conversationId: string, root: 
   }
   const { rootIdentity } = selected;
   if (record.rootIdentity?.device !== rootIdentity.device || record.rootIdentity.inode !== rootIdentity.inode) {
-    record = { ...record, root, rootIdentity, outcomes: {}, asideNames: {} };
+    record = { ...record, root, rootIdentity, outcomes: {}, asideNames: {}, linksLeft: [] };
   } else if (record.root !== root) {
     record = { ...record, root };
   }
@@ -159,6 +161,7 @@ async function writeBackPass(deps: WriteBackDeps, conversationId: string, root: 
         ...record,
         outcomes: { ...record.outcomes, [change.path]: outcome.applied },
         asideNames: outcome.asideName ? { ...record.asideNames, [change.path]: outcome.asideName } : record.asideNames,
+        linksLeft: outcome.linkLeft ? [...(record.linksLeft ?? []), change.path] : record.linksLeft,
       };
       await deps.host('writeBack.save', { serverId: deps.serverId, record });
     }
@@ -185,7 +188,7 @@ async function writeBackPass(deps: WriteBackDeps, conversationId: string, root: 
   await deps.host('writeBack.forget', { serverId: deps.serverId, clientRequestId: record.clientRequestId });
   return {
     status: 'done', conversationId, root, applied, asideNames: record.asideNames, loopId: pending.length > 0 ? loopId : null,
-    excluded: received.excluded,
+    excluded: [...received.excluded, ...(record.linksLeft ?? []).map((name) => ({ name, reason: 'linkOutside' as const }))],
   };
 }
 
@@ -195,7 +198,7 @@ async function writeBackPass(deps: WriteBackDeps, conversationId: string, root: 
  * overwritten files under for undo.
  */
 async function writeFile(deps: WriteBackDeps, record: WriteBackRecord, turn: { conversationId: string; loopId: string }, change: FileChange,
-  local: LocalFile): Promise<{ applied: AppliedFile; asideName?: string }> {
+  local: LocalFile): Promise<{ applied: AppliedFile; asideName?: string; linkLeft?: true }> {
   const { conversationId, root, rootIdentity } = record;
   const { conversationId: turnConversationId, loopId } = turn;
   const absolute = deps.join(root, change.path);
@@ -232,13 +235,16 @@ async function writeFile(deps: WriteBackDeps, record: WriteBackRecord, turn: { c
 
   // §11.2 step 2: the computer's file is as it was uploaded, or there is no file of that name
   // (a new file, or a folder the person picked in place of the one that is gone).
+  const left = { applied: { path: change.path, outcome: 'skipped' as const }, linkLeft: true as const };
   if (local.kind === 'absent' || (sameKind && localSha === base)) {
     await deps.recorder.capture(turnConversationId, loopId, absolute);
     const placed = await put(local.kind === 'absent' ? 'create' : 'replace');
     if (placed.placed) return { applied: { path: change.path, outcome: 'written', newSha256: change.newSha256 } };
+    if (placed.left) return left;
   }
   // §11.2 step 3: changed here as well; the cloud version goes beside it.
   const aside = await put('aside');
+  if (!aside.placed && aside.left) return left;
   if (!aside.placed) throw new Error('The cloud copy could not be saved');
   return { applied: { path: change.path, outcome: 'savedAside' }, asideName: aside.path };
 }

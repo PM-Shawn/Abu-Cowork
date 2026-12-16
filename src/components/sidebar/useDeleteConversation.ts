@@ -134,8 +134,8 @@ export function useDeleteConversation(rowFocus: ConversationRowFocus, offersUndo
     // What is done here for a delete: the background commands of the conversation are stopped,
     // the stop awaited, and the conversation deleted. `undo` offers to bring it back, where the
     // place of the delete offers that. Resolves whether the conversation was deleted here.
-    const removeHere = async (convId: string, undo: boolean): Promise<boolean> => {
-      if (!await stopCommands(convId)) return false;
+    const removeHere = async (convId: string, undo: boolean, stopped = false): Promise<boolean> => {
+      if (!stopped && !await stopCommands(convId)) return false;
       if (chat().conversationIndex[convId] === undefined) return false;
       const current = latest.current;
       // Null for a conversation that is not in memory: nothing to offer back.
@@ -166,11 +166,20 @@ export function useDeleteConversation(rowFocus: ConversationRowFocus, offersUndo
     // conversation is deleted on the server first, and what is done here belongs to that delete
     // (`deleteCloudConversation`), so a delete the server does not carry out stops nothing here and
     // a list read meanwhile leaves the conversation to it. The server has removed the results and
-    // the folder copy of a cloud conversation: no undo for it. Resolves whether the delete happened
-    // where it was asked for first.
-    const carryOut = async (convId: string | undefined, cloudId: string | undefined): Promise<boolean> => {
-      if (cloudId === undefined) return convId !== undefined && removeHere(convId, true);
-      const outcome = await (await cloudDeletion()).deleteCloudConversation(cloudId, undefined, async () => {
+    // the folder copy of a cloud conversation: no undo for it. A cloud task a send asked for may be
+    // created, and join the conversation, while its background commands stop: the link is read
+    // again after the stop, and that task is deleted on the server with the conversation. `claim`
+    // takes the server's conversation into the delete. Resolves whether the delete happened where it
+    // was asked for first.
+    const carryOut = async (convId: string | undefined, cloudId: string | undefined, claim: (cloudId: string) => boolean): Promise<boolean> => {
+      let target = cloudId;
+      if (target === undefined) {
+        if (convId === undefined || !await stopCommands(convId)) return false;
+        target = (await cloudDeletion()).cloudConversationShownBy(convId);
+        if (target === undefined) return removeHere(convId, true, true);
+        if (!claim(target)) return false;
+      }
+      const outcome = await (await cloudDeletion()).deleteCloudConversation(target, undefined, async () => {
         if (convId !== undefined) await removeHere(convId, false);
       });
       if (outcome === 'deleted') return true;
@@ -218,7 +227,7 @@ export function useDeleteConversation(rowFocus: ConversationRowFocus, offersUndo
         // Read again at the answer: a conversation that left the cloud meanwhile is deleted here only.
         const cloudId = cloudConversationShownBy(convId);
         if (cloudId !== undefined && !claim.also(cloudId)) return;
-        deleted = await carryOut(convId, cloudId);
+        deleted = await carryOut(convId, cloudId, (joined) => claim.also(joined));
       } finally {
         claim.release(deleted);
       }
@@ -248,7 +257,7 @@ export function useDeleteConversation(rowFocus: ConversationRowFocus, offersUndo
           if (!mounted.current || !await askAbout(name, runningCommands, false, true)) return false;
           if (!mounted.current || !stillShown()) return false;
           // Read again at the answer: the conversation of this computer may have gone meanwhile.
-          deleted = await carryOut(localConversationShowing(cloudId), cloudId);
+          deleted = await carryOut(localConversationShowing(cloudId), cloudId, (joined) => claim.also(joined));
           return deleted;
         } finally {
           claim.release(deleted);

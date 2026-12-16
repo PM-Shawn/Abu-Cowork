@@ -14,7 +14,9 @@ import * as permissions from '@/core/agent/permissionBridge';
 import { deriveRunInteractionMode } from '@/core/agent/runInteractionMode';
 import { clearGoalActivation, isGoalArmed } from '@/core/goal/goalActivation';
 import * as goals from '@/core/goal/goalDriver';
-import { clearInputQueue, drainQueuedInputs, enqueueUserInput, getQueuedInputs, removeQueuedInput } from '@/core/agent/userInputQueue';
+import {
+  clearInputQueue, drainQueuedInputs, enqueueUserInput, getQueuedInputs, isUserInputQueuePaused, removeQueuedInput, setQueueReadOnly,
+} from '@/core/agent/userInputQueue';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { CloudDisconnectedError, CloudRpcError } from './client';
 import { cloudConnection } from './connection';
@@ -27,6 +29,7 @@ import {
 } from './handoff';
 import { connectionChanged, forgetServerConversations, showServerConversations } from './serverConversations';
 import { readServerStarted } from './serverStartedRecord';
+import { uploadRecordAnswers } from '@/test/uploadRecordAnswers';
 import readyFixture from '../../../protocol/fixtures/v1/handoff.ready.event.json';
 import toCloudFixture from '../../../protocol/fixtures/v1/handoff.toCloud.request.json';
 
@@ -132,8 +135,12 @@ const NOT_BROUGHT_BACK = [{ name: 'a:b.txt', reason: 'nameConflict' as const }];
  * The main process holding `folders` as the folders on disk: a write-back writes into the folder
  * it holds for the conversation (`registered`), and 「选择存放位置」 hands out `picks` in turn.
  */
-function installWriteBackHost(folders: Set<string>, registered: { root: string | null }, picks: (string | null)[] = []) {
+function installWriteBackHost(
+  folders: Set<string>, registered: { root: string | null }, picks: (string | null)[] = [],
+  answers: Record<string, (request: Record<string, unknown>) => unknown> = {},
+) {
   return installHost({
+    ...answers,
     'writeBack.folder': () => registered.root,
     'writeBack.chooseFolder': () => {
       const picked = picks.shift() ?? null;
@@ -191,6 +198,44 @@ it('keeps the folder it sent as the one the results come back to', async () => {
   expect(env.call).toHaveBeenCalledWith('handoff.toCloud', expect.objectContaining({ uploadId: 'upload-on-server' }));
   expect(host).toHaveBeenCalledWith('upload.created', { serverId: 'server', clientRequestId: 'upload-1', conversationId: 'notes' });
   expect(host.mock.calls.map(([action]) => action)).not.toContain('upload.forget');
+});
+
+it('keeps the folder it sent as the one the results come back to when the transfer is settled as accepted after its answer was lost', async () => {
+  const meta = { ...env.meta, workspacePath: NOTES_FOLDER };
+  env.loadIndex.mockResolvedValue({ version: 1, entries: { notes: meta } });
+  useChatStore.setState({ conversationIndex: { notes: meta } });
+  const record = {
+    kind: 'upload', clientRequestId: 'upload-1', serverId: 'server', handoffConversationId: 'notes',
+    scan: { root: NOTES_FOLDER, totalBytes: 0, files: [], excluded: [] },
+    task: { message: 'Continue the conversation.', permissionMode: 'standard', model: { providerId: 'p', modelId: 'm' } },
+    commitRequestId: 'commit-1', createRequestId: 'create-1', putRequestIds: {}, uploadId: null, confirmed: [], state: 'uploading',
+  };
+  let records = [record];
+  const host = installHost({
+    'upload.list': () => records,
+    'upload.update': (request) => ({ ...record, ...(request.patch as object) }),
+    'upload.created': () => { records = []; return null; },
+  });
+  env.call.mockImplementation(async (method: string) => {
+    if (method === 'conversations.list') return { items: [], deletedIds: [], deletedCursor: 0 };
+    if (method === 'uploads.begin') return { uploadId: 'upload-on-server', missing: [] };
+    if (method === 'handoff.toCloud') throw new Error('Transport closed');
+    return { ok: true };
+  });
+  await expect(handoffToCloud('notes')).rejects.toThrow('Transport closed');
+  expect(useHandoffStore.getState().outgoing.notes).toMatchObject({ uploadRequestId: 'upload-1' });
+  expect(host).not.toHaveBeenCalledWith('upload.created', expect.anything());
+
+  env.call.mockImplementation(async (method: string) => {
+    if (method === 'handoff.settle') return { state: 'accepted' };
+    if (method === 'conversations.list') return { items: [{ id: 'notes', location: 'cloud', locationCurrent: true }], deletedIds: [], deletedCursor: 0 };
+    return { items: [], nextAfter: null };
+  });
+  await resumePendingHandoffs();
+
+  expect(host).toHaveBeenCalledWith('upload.created', { serverId: 'server', clientRequestId: 'upload-1', conversationId: 'notes' });
+  expect(useHandoffStore.getState().outgoing).toEqual({});
+  expect(useHandoffStore.getState().sent.notes).toMatchObject({ requestId: expect.any(String) });
 });
 
 it('refuses 交给云端继续 for a conversation already in the cloud or gone, and leaves where it is as it was', async () => {
@@ -302,7 +347,7 @@ it('keeps a new cloud task as a conversation in the cloud and moves it back to t
   const cloudId = 'cloud-9';
   const cloudFiles = () => ({ ...packetFiles(), 'index.json': { version: 1, entries: { [cloudId]: { ...env.meta, id: cloudId, title: 'Weekly report' } } } });
   useChatStore.setState({ conversationIndex: { notes: { ...env.meta, workspacePath: NOTES_FOLDER } } });
-  const host = installWriteBackHost(new Set([NOTES_FOLDER]), { root: NOTES_FOLDER });
+  const host = installWriteBackHost(new Set([NOTES_FOLDER]), { root: NOTES_FOLDER }, [], uploadRecordAnswers());
   env.call.mockImplementation(async (method: string, params: { conversationId?: string }) => {
     if (method === 'tasks.create') return { conversationId: cloudId };
     if (method === 'conversations.list') return { items: [{ id: cloudId, location: 'cloud', locationRevision: 1 }], deletedIds: [], deletedCursor: 0 };
@@ -1269,13 +1314,13 @@ describe('moves recorded under another pairing', () => {
   }
 
   /** A move back whose package is installed here and whose completion got no answer. */
-  async function unansweredMoveBack() {
+  async function unansweredMoveBack(queuedInputs: { id: string; text: string; timestamp: number }[] = []) {
     env.call.mockResolvedValueOnce({ items: [{ id: 'notes', location: 'cloud' }] }).mockResolvedValueOnce({ ok: true });
     await moveBackToThisComputer('notes');
     const [, { clientRequestId: requestId }] = env.call.mock.calls[1];
     env.call.mockRejectedValueOnce(new CloudDisconnectedError());
     await expect(receiveHandoffReady({ ...readyFixture.params.payload, conversationId: 'notes', requestId, deviceId: 'office', changes: [],
-      package: { ...readyFixture.params.payload.package, files: packetFiles() } })).rejects.toThrow();
+      package: { ...readyFixture.params.payload.package, files: packetFiles(), queuedInputs } })).rejects.toThrow();
     expect(useHandoffStore.getState().installed.notes).toMatchObject({ requestId, deviceId: 'office' });
     expect(useHandoffStore.getState().installed.notes.completed).toBeUndefined();
     env.dispatch.mockClear();
@@ -1284,6 +1329,9 @@ describe('moves recorded under another pairing', () => {
 
   it.each(['rejected', 'abandoned'] as const)('writes here again, with its queued inputs, a transfer of an earlier pairing that the server says did not happen (%s)', async outcome => {
     const { requestId, queued } = await unansweredTransfer();
+    // The app restarted, which empties the queue it keeps in memory.
+    clearInputQueue('notes');
+    setQueueReadOnly('notes');
     // The computer was paired with the same server again, under a new device id.
     useHandoffStore.setState(({ outgoing }) => ({ outgoing: { notes: { ...outgoing.notes, deviceId: 'removed' } } }));
     env.call.mockImplementation(async method => {
@@ -1301,6 +1349,29 @@ describe('moves recorded under another pairing', () => {
     expect(useHandoffStore.getState().conversations.notes).toBe('device');
     expect(getQueuedInputs('notes').map(({ id, text, timestamp }) => ({ id, text, timestamp }))).toEqual(queued);
     expect(() => enqueueUserInput('notes', 'One more')).not.toThrow();
+  });
+
+  it('writes here again a transfer the server says did not happen while the read of another conversation\'s move back fails', async () => {
+    // The transfer of `notes` waits for the list, which shows the conversation on this computer.
+    const { queued } = await unansweredTransfer();
+    useHandoffStore.setState({ incoming: { second: { requestId: 'second', deviceId: 'office', serverId: 'server' } } });
+    env.call.mockImplementation(async method => {
+      if (method === 'handoff.settle') return { state: 'abandoned' };
+      if (method === 'handoff.pending') return { items: [{ conversationId: 'second', requestId: 'second', state: 'ready' }], nextAfter: null };
+      // The server keeps the connection and never answers: the read ends at the request timeout.
+      if (method === 'handoff.pending.read') throw new Error('Request timed out');
+      if (method === 'conversations.list') {
+        return { items: [{ id: 'notes', location: 'device', deviceId: 'office', locationCurrent: true }], deletedIds: [], deletedCursor: 0 };
+      }
+      return { items: [], nextAfter: null };
+    });
+
+    await expect(resumePendingHandoffs()).rejects.toThrow('Request timed out');
+
+    expect(useHandoffStore.getState().outgoing).toEqual({});
+    expect(useChatStore.getState().conversationIndex.notes.readOnly).toBe(false);
+    expect(getQueuedInputs('notes').map(({ id, text, timestamp }) => ({ id, text, timestamp }))).toEqual(queued);
+    expect(useHandoffStore.getState().incoming.second).toEqual({ requestId: 'second', deviceId: 'office', serverId: 'server' });
   });
 
   it('keeps in the cloud, under the current pairing, a transfer of an earlier pairing that the server says took place', async () => {
@@ -1322,6 +1393,8 @@ describe('moves recorded under another pairing', () => {
 
   it('writes here again, without asking any server, a transfer to a server this computer is no longer paired with', async () => {
     const { queued } = await unansweredTransfer();
+    clearInputQueue('notes');
+    setQueueReadOnly('notes');
     env.serverId = 'server-2';
     env.status = 'offline';
     env.call.mockClear();
@@ -1335,12 +1408,13 @@ describe('moves recorded under another pairing', () => {
     expect(getQueuedInputs('notes').map(({ id, text, timestamp }) => ({ id, text, timestamp }))).toEqual(queued);
   });
 
-  it('installs a move back of an earlier pairing that the server shows done, without asking to complete it again', async () => {
+  it('installs a move back of an earlier pairing that the server shows done, without asking to complete it again, and keeps it writable here', async () => {
     await unansweredMoveBack();
     useHandoffStore.setState(({ installed }) => ({ installed: { notes: { ...installed.notes, deviceId: 'removed' } } }));
     env.call.mockImplementation(async method => {
       if (method === 'conversations.list') return { items: [{ id: 'notes', location: 'device', deviceId: 'removed', locationCurrent: true }], deletedIds: [], deletedCursor: 0 };
       if (method === 'handoff.pending') return { items: [], nextAfter: null };
+      if (method === 'conversations.read') return { lines: [], firstLine: 0, lastLine: -1, totalLines: 0 };
       return { ok: true };
     });
 
@@ -1351,6 +1425,37 @@ describe('moves recorded under another pairing', () => {
     expect(useChatStore.getState().conversations.notes.readOnly).toBe(false);
     expect(useHandoffStore.getState().conversations.notes).toBe('device');
     expect(env.dispatch).toHaveBeenCalledOnce();
+    // The server still shows the conversation on the earlier pairing: this computer's place, at the next connection too.
+    await resumePendingHandoffs();
+    expect(useChatStore.getState().conversationIndex.notes.readOnly).toBe(false);
+    expect(Object.keys(useChatStore.getState().conversationIndex)).toEqual(['notes']);
+  });
+
+  it('deletes the copy of a transfer of an earlier pairing that the server did not take and another device deleted', async () => {
+    await unansweredTransfer();
+    useHandoffStore.setState(({ outgoing }) => ({ outgoing: { notes: { ...outgoing.notes, deviceId: 'removed' } } }));
+    // A receipt kept under the earlier device id is unknown to the new one, and the deleted conversation has no place.
+    env.call.mockImplementation(async method => {
+      if (method === 'handoff.settle') return { state: 'abandoned' };
+      if (method === 'conversations.list') return { items: [], deletedIds: ['notes'], deletedCursor: 1 };
+      if (method === 'handoff.pending') return { items: [], nextAfter: null };
+      return { ok: true };
+    });
+    const stops: unknown[] = [];
+    vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === 'background_command_stop_conversation') stops.push(args);
+      return null;
+    });
+    try {
+      await resumePendingHandoffs();
+
+      expect(stops).toEqual([{ conversationId: 'notes' }]);
+      expect(env.deleteConversationFiles).toHaveBeenCalledWith('notes', { strict: true });
+      expect(useChatStore.getState().conversationIndex.notes).toBeUndefined();
+      expect(useHandoffStore.getState().outgoing).toEqual({});
+    } finally {
+      vi.mocked(invoke).mockReset();
+    }
   });
 
   it('drops a move back of an earlier pairing that the server shows still in the cloud, keeping the copy read-only', async () => {
@@ -1370,8 +1475,10 @@ describe('moves recorded under another pairing', () => {
     expect(env.dispatch).not.toHaveBeenCalled();
   });
 
-  it('installs, without asking any server, a move back whose server this computer is no longer paired with', async () => {
-    await unansweredMoveBack();
+  it('installs, without asking any server and without running anything, a move back whose server this computer is no longer paired with', async () => {
+    // The server it came from may still run the conversation: what the move held waits for the person.
+    const queued = [{ id: 'input-a', text: 'Check the numbers', timestamp: 1 }, { id: 'input-b', text: 'Write the report', timestamp: 2 }];
+    await unansweredMoveBack(queued);
     env.serverId = 'server-2';
     env.status = 'offline';
 
@@ -1380,7 +1487,11 @@ describe('moves recorded under another pairing', () => {
     expect(env.call).not.toHaveBeenCalled();
     expect(useHandoffStore.getState().installed).toEqual({});
     expect(useChatStore.getState().conversations.notes.readOnly).toBe(false);
-    expect(env.dispatch).toHaveBeenCalledOnce();
+    expect(useHandoffStore.getState().conversations.notes).toBe('device');
+    expect(env.dispatch).not.toHaveBeenCalled();
+    expect(getQueuedInputs('notes').map(({ id, text, timestamp }) => ({ id, text, timestamp }))).toEqual(queued);
+    expect(isUserInputQueuePaused('notes')).toBe(true);
+    expect(() => enqueueUserInput('notes', 'One more')).not.toThrow();
   });
 });
 
@@ -1596,7 +1707,7 @@ it('continues the restored queue after exiting between two desktop dispatches', 
     ] } };
   await expect(receiveHandoffReady(ready)).rejects.toThrow('Renderer exited');
   const storage = localStorage.getItem('abu-cloud-handoff')!;
-  expect(JSON.parse(storage)).toMatchObject({ version: 7, state: { installed: { [id]: { completed: true } } } });
+  expect(JSON.parse(storage)).toMatchObject({ version: 8, state: { installed: { [id]: { completed: true } } } });
   useHandoffStore.setState({ installed: {}, incoming: {} });
   localStorage.setItem('abu-cloud-handoff', storage);
   await useHandoffStore.persist.rehydrate();

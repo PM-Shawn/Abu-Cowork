@@ -119,11 +119,19 @@ export async function estimateUpload(deps: CloudTaskDeps): Promise<UploadEstimat
 
 /**
  * Scans the folder, copies the attachments in the main process and keeps the task to send with
- * them; nothing goes to the server yet. `root` is null for a task that sends only attachments.
+ * them; nothing goes to the server yet. `root` is null for a task that sends only attachments,
+ * and for a task that sends nothing, which names its `workspace` instead. `localConversationId`
+ * and `messageId` name the conversation and the message that sent the task.
  */
-export function prepareCloudTask(deps: CloudTaskDeps, input: { root: string | null; task: CloudTaskRequest; attachments?: CloudAttachment[] }): Promise<UploadRecord> {
+export function prepareCloudTask(deps: CloudTaskDeps, input: {
+  root: string | null; task: CloudTaskRequest; attachments?: CloudAttachment[]; workspace?: UploadRecord['workspace'];
+  localConversationId?: string; messageId?: string;
+}): Promise<UploadRecord> {
   return deps.host<UploadRecord>('upload.prepare', {
     serverId: deps.serverId, root: input.root, task: input.task, attachments: input.attachments ?? [],
+    ...(input.workspace ? { workspace: input.workspace } : {}),
+    ...(input.localConversationId !== undefined ? { localConversationId: input.localConversationId } : {}),
+    ...(input.messageId !== undefined ? { messageId: input.messageId } : {}),
   });
 }
 
@@ -202,6 +210,17 @@ export async function createCloudTask(
 ): Promise<SendResult> {
   // A task that may exist already is asked for again: its answer tells where it is.
   const stillWanted = record.creating ? () => true : wanted;
+  if (record.workspace) {
+    // A task that sends nothing is asked for under the request the record keeps.
+    if (!stillWanted()) {
+      await abortUpload(deps, record);
+      return { status: 'abandoned' };
+    }
+    if (!record.creating) await deps.host('upload.update', { serverId: deps.serverId, clientRequestId: record.clientRequestId, patch: { creating: true } });
+    return createdResult(await deps.call('tasks.create', {
+      ...record.task, workspace: record.workspace, origin: { deviceId: deps.deviceId }, clientRequestId: record.createRequestId,
+    }));
+  }
   const begun = await uploadPreparedFolder(deps, record, onProgress, stillWanted);
   if (begun.status === 'noSpace') return begun;
   if (begun.status === 'abandoned' || !stillWanted()) {
@@ -219,6 +238,10 @@ export async function createCloudTask(
     origin: scan ? { deviceId: deps.deviceId, path: scan.root } : { deviceId: deps.deviceId },
     clientRequestId: record.createRequestId,
   });
+  return createdResult(created);
+}
+
+function createdResult(created: z.output<(typeof methods)['tasks.create']['result']>): Extract<SendResult, { status: 'created' }> {
   return {
     status: 'created',
     conversationId: created.conversationId,
@@ -237,8 +260,8 @@ export async function recordTaskCreated(deps: CloudTaskDeps, record: UploadRecor
 
 /**
  * A file of the folder of `record` changed after the scan: the main process reads the folder
- * again under a new upload that keeps the attachments, and forgets `record`. The server gives up
- * what it kept of the old upload once no one touches it for `UPLOAD_IDLE_MS`.
+ * again under a new upload that keeps the attachments, and keeps `record` as `abandoning` until
+ * the server has removed what it kept of it: the next list read gives it up (`resumeListedUploads`).
  */
 export function renewUpload(deps: CloudTaskDeps, record: UploadRecord): Promise<UploadRecord> {
   return deps.host<UploadRecord>('upload.renew', { serverId: deps.serverId, clientRequestId: record.clientRequestId });
@@ -424,11 +447,16 @@ export function forgetUpload(deps: CloudTaskDeps, record: UploadRecord): Promise
  * request that began it, whose answer may have been lost (`beginRequestId`, the record's
  * `clientRequestId`). The record notes `abandoning` before the server is asked (`markAbandoning`),
  * so a record whose upload the server did not take back stays, to be given up at the next attempt
- * and never sent again. After an answer of `noSpace` the server kept nothing, and is not asked.
+ * and never sent again. A record that stopped at `noSpace` is given up the same way: the server
+ * answers `noSpace` also for an upload it began earlier and still keeps, whose `uploadId` may
+ * never have reached this computer, and an abort by `beginRequestId` of an upload it never began
+ * only notes the request.
  */
 export async function abortUpload(deps: CloudTaskDeps, record: UploadRecord): Promise<null> {
   const current = await markAbandoning(deps, record);
-  if (current?.state !== 'noSpace') await deps.call('uploads.abort', current?.uploadId
+  // A task that sends nothing began no upload on the server.
+  if (record.workspace) return forgetUpload(deps, record);
+  await deps.call('uploads.abort', current?.uploadId
     ? { uploadId: current.uploadId, clientRequestId: deps.newRequestId() }
     : { beginRequestId: record.clientRequestId, clientRequestId: deps.newRequestId() });
   return forgetUpload(deps, record);
@@ -437,21 +465,22 @@ export async function abortUpload(deps: CloudTaskDeps, record: UploadRecord): Pr
 /**
  * Notes in the main process that the upload of `record` is being given up: from then on the main
  * process sends none of it and changes nothing of it, and the upload is only given up. Resolves
- * the record as the main process holds it. A record that stopped at `noSpace` is left as it is:
- * the server kept nothing of it, and forgetting it here gives it up.
+ * the record as the main process holds it.
  */
 export async function markAbandoning(deps: CloudTaskDeps, record: UploadRecord): Promise<UploadRecord | undefined> {
   const current = (await unfinishedUploads(deps)).find((entry) => entry.clientRequestId === record.clientRequestId);
-  if (!current || current.state === 'noSpace' || current.state === 'abandoning') return current;
+  if (!current || current.state === 'abandoning') return current;
   return deps.host<UploadRecord>('upload.update', { serverId: deps.serverId, clientRequestId: record.clientRequestId, patch: { state: 'abandoning' } });
 }
 
-/** A task without a folder from this computer: a new empty folder, or a cloud folder. */
-export function startCloudTask(deps: CloudTaskDeps, input: { task: CloudTaskRequest; cloudFolderId?: string }) {
-  return deps.call('tasks.create', {
-    ...input.task,
-    workspace: input.cloudFolderId ? { kind: 'cloudFolder', cloudFolderId: input.cloudFolderId } : { kind: 'empty' },
-    origin: { deviceId: deps.deviceId },
-    clientRequestId: deps.newRequestId(),
-  });
+/**
+ * A task without a folder from this computer, in a new empty folder or a cloud folder, that no
+ * conversation of this computer waits to show: kept in the main process (`prepareCloudTask`)
+ * until it is created, as every task is.
+ */
+export async function startCloudTask(deps: CloudTaskDeps, input: { task: CloudTaskRequest; cloudFolderId?: string }) {
+  const workspace = input.cloudFolderId ? { kind: 'cloudFolder' as const, cloudFolderId: input.cloudFolderId } : { kind: 'empty' as const };
+  const result = await sendCloudTask(deps, await prepareCloudTask(deps, { root: null, task: input.task, workspace }));
+  if (result.status !== 'created') throw new Error('A task that sends nothing was not created');
+  return result;
 }

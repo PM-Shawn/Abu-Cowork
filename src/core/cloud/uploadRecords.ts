@@ -63,8 +63,19 @@ export const uploadRecordSchema = z.strictObject({
   /** The `uploads.begin` request; it names the record. */
   clientRequestId: requestId,
   serverId: z.string().min(1),
-  /** The folder of this computer the task works in; null for a task that has only attachments. */
+  /** The folder of this computer the task works in; null for a task that has only attachments or none. */
   scan: folderScanSchema.nullable(),
+  /**
+   * A task that sends nothing: it works in a new empty folder or in a cloud folder, and the record
+   * keeps only the request that creates it, so a send asked again creates no second task.
+   */
+  workspace: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('empty') }),
+    z.strictObject({ kind: z.literal('cloudFolder'), cloudFolderId: z.string().min(1) }),
+  ]).optional(),
+  /** The conversation of this computer that sent the task and its message: a restart joins the send to them again. */
+  localConversationId: z.string().min(1).optional(),
+  messageId: z.string().min(1).optional(),
   /** The attachments, copied under `.abu-attachments/` of a folder of the main process (`attachments.ts`). */
   attachments: folderScanSchema.optional(),
   handoffConversationId: z.string().min(1).optional(),
@@ -125,6 +136,8 @@ export const writeBackRecordSchema = z.strictObject({
   outcomes: z.record(z.string(), appliedFileSchema),
   /** Names of the files saved beside the originals, by path. */
   asideNames: z.record(z.string(), z.string()),
+  /** Links left in the cloud, by path: written here, each would lead through a link of this folder. */
+  linksLeft: z.array(z.string()).optional(),
 });
 export type WriteBackRecord = z.infer<typeof writeBackRecordSchema>;
 

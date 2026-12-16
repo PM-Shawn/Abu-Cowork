@@ -138,6 +138,30 @@ describe('folders a write-back may change', () => {
     expect(await fs.readFile(path.join(local, '资料'), 'utf8')).toBe('a file');
   });
 
+  it.skipIf(process.platform === 'win32')('leaves in the cloud a link that would lead through a link made here since the upload, and writes the other results', async () => {
+    const task = await server.task({ base: { 'docs/report.txt': 'report' }, files: { 'docs/report.txt': 'report', 'z.txt': 'cloud' } });
+    await fs.symlink('docs/report.txt', path.join(task.root, 'a-link'));
+    // Here 「docs」 became a link to another folder of the same folder.
+    await fs.mkdir(path.join(local, 'other'));
+    await fs.writeFile(path.join(local, 'other', 'report.txt'), 'report');
+    await fs.symlink('other', path.join(local, 'docs'));
+    app = startDeskApp(server, { appData: path.join(server.dir, 'app'), chooseFolder: async () => local });
+    await chooseWriteBackFolder(app.deps, task.conversationId, CHOOSE);
+
+    const result = await writeBack(app.writeBackDeps(), task.conversationId, local);
+
+    expect(result).toMatchObject({
+      status: 'done',
+      applied: expect.arrayContaining([{ path: 'a-link', outcome: 'skipped' }, { path: 'z.txt', outcome: 'written', newSha256: sha('cloud') }]),
+      excluded: [{ name: 'a-link', reason: 'linkOutside' }],
+    });
+    expect(await fs.readFile(path.join(local, 'z.txt'), 'utf8')).toBe('cloud');
+    expect(fsSync.existsSync(path.join(local, 'a-link'))).toBe(false);
+    expect(await fs.readlink(path.join(local, 'docs'))).toBe('other');
+    // The receipt was taken: the next write-back has nothing left to write.
+    expect(await writeBackPending(app.writeBackDeps())).toEqual([]);
+  });
+
   it('writes every result into a newly selected directory at the same path before sending a receipt', async () => {
     const task = await server.task({ base: {}, files: { 'a.txt': 'first', 'b.txt': 'second' } });
     app = startDeskApp(server, { appData: path.join(server.dir, 'app'), chooseFolder: async () => local });

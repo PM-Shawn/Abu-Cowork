@@ -870,6 +870,8 @@ describe('Sidebar — Recents row menu', () => {
       await settled();
       const confirmButton = within(question()!).getByRole('button', { name: '删除' });
       await user.dblClick(confirmButton);
+      // The delete reads the cloud link again once the background commands have stopped.
+      await vi.waitFor(() => expect(deleteConversation).toHaveBeenCalled());
       // The store here is a plain object: the test draws the sidebar again, as the store's change does in the app.
       act(() => view.rerender(<><Sidebar /><ToasterMount /></>));
       await menuGone();

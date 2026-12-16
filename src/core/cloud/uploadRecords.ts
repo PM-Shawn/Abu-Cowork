@@ -92,6 +92,12 @@ export const uploadRecordSchema = z.strictObject({
   state: uploadStateSchema,
   /** `tasks.create` was sent for the upload: its task may exist whether or not the answer came. */
   creating: z.literal(true).optional(),
+  /**
+   * The `tasks.abandonCreate` request that gives up the task of a `creating` record. The main
+   * process gives it with the mark `abandoning`, so a request whose answer was lost is sent again
+   * as the same one.
+   */
+  abandonRequestId: requestId.optional(),
   space: z.strictObject({ neededBytes: uint, freeBytes: uint }).optional(),
   workspaceId: z.string().min(1).optional(),
   conversationId: z.string().min(1).optional(),
@@ -111,8 +117,8 @@ export function uploadBytes(record: Pick<UploadRecord, 'scan' | 'attachments'>):
 
 /** The fields the renderer changes as an upload moves on; the rest are fixed when it starts. */
 export const uploadPatchSchema = uploadRecordSchema.pick({
-  putRequestIds: true, uploadId: true, confirmed: true, state: true, creating: true, space: true, workspaceId: true, conversationId: true,
-  queuePosition: true,
+  putRequestIds: true, uploadId: true, confirmed: true, state: true, creating: true, space: true, workspaceId: true,
+  conversationId: true, queuePosition: true, commitRequestId: true,
 }).partial().strict();
 export type UploadPatch = z.infer<typeof uploadPatchSchema>;
 

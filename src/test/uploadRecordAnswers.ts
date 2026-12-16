@@ -4,6 +4,19 @@ type Answers = Record<string, (request: Record<string, unknown>) => unknown>;
 
 const requestId = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
 
+/** The request that gives up the task of a record the fakes mark `abandoning` after `creating`. */
+export const ABANDON_REQUEST_ID = '00000000-0000-4000-8000-0000000000ab';
+
+/**
+ * `upload.update` of the main process: a record being given up takes no change, and a record whose
+ * task was asked for gets the request that gives the task up when it is marked `abandoning`.
+ */
+export function updatedUploadRecord(record: UploadRecord, patch: object): UploadRecord {
+  if (record.state === 'abandoning') throw new Error('The upload is being given up');
+  const next: UploadRecord = { ...record, ...patch };
+  return next.state === 'abandoning' && next.creating ? { ...next, abandonRequestId: ABANDON_REQUEST_ID } : next;
+}
+
 /**
  * The main process's upload records in `records`, as `electron/cloud/transfer.cjs` keeps them, for
  * a task that sends nothing: `upload.prepare` keeps one (a folder or attachments are not read
@@ -35,8 +48,7 @@ export function uploadRecordAnswers(records: UploadRecord[] = [], firstId = 100)
     'upload.list': () => records.map((entry) => ({ ...entry })),
     'upload.update': (request) => {
       const index = find(request);
-      if (records[index]!.state === 'abandoning') throw new Error('The upload is being given up');
-      records[index] = { ...records[index]!, ...(request.patch as object) };
+      records[index] = updatedUploadRecord(records[index]!, request.patch as object);
       return { ...records[index]! };
     },
     'upload.created': (request) => { records.splice(find(request), 1); return null; },

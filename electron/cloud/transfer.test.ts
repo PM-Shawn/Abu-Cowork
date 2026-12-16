@@ -1092,6 +1092,22 @@ describe('cloud transfer host checks', () => {
       expect(records.list('upload', server.serverId)).toEqual([marked]);
     });
 
+    it('keeps, with the mark that an upload whose task was asked for is given up, the request that gives the task up', async () => {
+      const root = path.join(dataDir, 'folder');
+      await fs.mkdir(root);
+      await fs.writeFile(path.join(root, 'a.txt'), 'a');
+      const prepared = await host.dispatch('upload.prepare', { root, task: TASK }, server);
+      await host.dispatch('upload.update', { clientRequestId: prepared.clientRequestId, patch: { creating: true } }, server);
+      const abandoning = await host.dispatch('upload.update', { clientRequestId: prepared.clientRequestId, patch: { state: 'abandoning' } }, server);
+      expect(abandoning).toEqual({ ...prepared, creating: true, state: 'abandoning', abandonRequestId: expect.stringMatching(/^[0-9a-f-]{36}$/) });
+      expect(abandoning.abandonRequestId).not.toBe(prepared.createRequestId);
+      expect(records.list('upload', server.serverId)).toEqual([abandoning]);
+      // The renderer cannot name the request itself.
+      const other = await host.dispatch('upload.prepare', { root, task: TASK }, server);
+      await expect(host.dispatch('upload.update', { clientRequestId: other.clientRequestId, patch: { abandonRequestId: prepared.createRequestId } }, server))
+        .rejects.toThrow();
+    });
+
     it('sends and changes nothing of an upload being given up, and forgets it', async () => {
       const root = path.join(dataDir, 'folder');
       await fs.mkdir(root);

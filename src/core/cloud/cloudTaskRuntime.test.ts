@@ -11,7 +11,7 @@ import { CloudDisconnectedError, CloudRpcError, type CloudEvent } from './client
 import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { useToastStore } from '@/stores/toastStore';
-import type { UploadRecord } from './uploadRecords';
+import type { UploadPatch, UploadRecord } from './uploadRecords';
 import type { WriteBackRecorder } from './writeBack';
 import { useMCPStore, type MCPServerEntry } from '@/stores/mcpStore';
 import { localOnlyConnectorIds } from './migrationManifest';
@@ -24,7 +24,7 @@ vi.mock('@/core/session/conversationStorage', async (importOriginal) => {
   return { ...actual, loadIndex: vi.fn(actual.loadIndex), deleteConversationFiles: vi.fn(async () => {}) };
 });
 import { abortUpload } from './uploadPlan';
-import { uploadRecordAnswers } from '@/test/uploadRecordAnswers';
+import { ABANDON_REQUEST_ID, updatedUploadRecord, uploadRecordAnswers } from '@/test/uploadRecordAnswers';
 import {
   abandonCloudSend,
   cloudSendFailureReason,
@@ -93,8 +93,7 @@ function uploadRecordHost(records: UploadRecord[], answers: Record<string, (requ
     'upload.list': () => records.map((entry) => ({ ...entry })),
     'upload.update': (request) => {
       const index = find(request);
-      if (records[index]!.state === 'abandoning') throw new Error('The upload is being given up');
-      records[index] = { ...records[index]!, ...(request.patch as object) };
+      records[index] = updatedUploadRecord(records[index]!, request.patch as object);
       return records[index];
     },
     'upload.forget': (request) => { records.splice(find(request), 1); return null; },
@@ -258,6 +257,69 @@ describe('cloud task runtime', () => {
       expect(useHandoffStore.getState().serverConversations['local-1']).toEqual({ serverId: 's1', conversationId: 'cloud-1' });
     });
 
+    it('sends an upload the server began again under another id as new chunk and commit requests, and keeps the request that creates the task', async () => {
+      const oldPut = '00000000-0000-4000-8000-0000000000a1';
+      const record = uploadRecord({ uploadId: 'u-old', putRequestIds: { [SHA('a')]: oldPut } });
+      const records: UploadRecord[] = [{ ...record }];
+      const host = uploadRecordHost(records, {
+        'upload.chunk': () => ({ ok: true }),
+        'upload.created': () => { records.splice(0, 1); return null; },
+      });
+      // The server restored a backup taken before the upload began: the upload it had is gone.
+      const { connection } = fakeConnection(async (method) => {
+        if (method === 'uploads.begin') return { uploadId: 'u-new', missing: [SHA('a')], freeBytes: 1024, capacityKind: 'disk' };
+        if (method === 'uploads.put') return { offerId: 'o1' };
+        if (method === 'uploads.commit') return { workspaceId: 'w1' };
+        if (method === 'tasks.create') return { conversationId: 'cloud-1' };
+        throw new Error(`unexpected ${method}`);
+      });
+      const request = { task: TASK, localFolderPath: SCAN.root, attachments: [], messageId: 'm1' };
+      useCloudTaskStore.getState().setSend('local-1', { phase: 'failed', sentBytes: 0, totalBytes: 3, request, record, failure: { kind: 'offline' } });
+
+      await sendCloudTaskFromConversation(connection, 'local-1', request);
+
+      // One change of the record names the new upload and its new requests.
+      const begun = host.mock.calls.find(([action, sent]) => action === 'upload.update' && (sent as { patch: UploadPatch }).patch.uploadId === 'u-new');
+      const patch = (begun![1] as { patch: UploadPatch }).patch;
+      expect(patch).toMatchObject({ uploadId: 'u-new', putRequestIds: {} });
+      expect(patch.commitRequestId).toEqual(expect.any(String));
+      expect(patch.commitRequestId).not.toBe(record.commitRequestId);
+      const calls = vi.mocked(connection.call).mock.calls;
+      const put = calls.find(([method]) => method === 'uploads.put')![1] as { uploadId: string; clientRequestId: string };
+      expect(put.uploadId).toBe('u-new');
+      expect(put.clientRequestId).not.toBe(oldPut);
+      expect(connection.call).toHaveBeenCalledWith('uploads.commit', { uploadId: 'u-new', clientRequestId: patch.commitRequestId });
+      expect(connection.call).toHaveBeenCalledWith('tasks.create', expect.objectContaining({
+        workspace: { kind: 'upload', uploadId: 'u-new' }, clientRequestId: record.createRequestId,
+      }));
+      expect(useCloudTaskStore.getState().links['local-1']).toEqual({ cloudId: 'cloud-1', serverId: 's1' });
+    });
+
+    it('keeps the requests of an upload the server answers under the same id', async () => {
+      const oldPut = '00000000-0000-4000-8000-0000000000a1';
+      const record = uploadRecord({ uploadId: 'u1', putRequestIds: { [SHA('a')]: oldPut } });
+      const records: UploadRecord[] = [{ ...record }];
+      const host = uploadRecordHost(records, {
+        'upload.chunk': () => ({ ok: true }),
+        'upload.created': () => { records.splice(0, 1); return null; },
+      });
+      const { connection } = fakeConnection(async (method) => {
+        if (method === 'uploads.begin') return { uploadId: 'u1', missing: [SHA('a')], freeBytes: 1024, capacityKind: 'disk' };
+        if (method === 'uploads.put') return { offerId: 'o1' };
+        if (method === 'uploads.commit') return { workspaceId: 'w1' };
+        if (method === 'tasks.create') return { conversationId: 'cloud-1' };
+        throw new Error(`unexpected ${method}`);
+      });
+      const request = { task: TASK, localFolderPath: SCAN.root, attachments: [], messageId: 'm1' };
+      useCloudTaskStore.getState().setSend('local-1', { phase: 'failed', sentBytes: 0, totalBytes: 3, request, record, failure: { kind: 'offline' } });
+
+      await sendCloudTaskFromConversation(connection, 'local-1', request);
+
+      expect(host).not.toHaveBeenCalledWith('upload.update', expect.objectContaining({ patch: expect.objectContaining({ commitRequestId: expect.anything() }) }));
+      expect(connection.call).toHaveBeenCalledWith('uploads.put', expect.objectContaining({ uploadId: 'u1', clientRequestId: oldPut }));
+      expect(connection.call).toHaveBeenCalledWith('uploads.commit', { uploadId: 'u1', clientRequestId: record.commitRequestId });
+    });
+
     it('gives up the upload of a conversation deleted while its folder was uploading, and asks for no task', async () => {
       const record = uploadRecord();
       const chunk = Promise.withResolvers<void>();
@@ -344,20 +406,16 @@ describe('cloud task runtime', () => {
       } finally { stop(); }
     });
 
-    it('deletes on the server the task of a conversation deleted while the task was asked for', async () => {
-      const record = uploadRecord();
+    it('gives up on the server the task of a conversation deleted while the task was asked for', async () => {
+      const records: UploadRecord[] = [];
       const created = Promise.withResolvers<{ conversationId: string }>();
       const asked = Promise.withResolvers<void>();
-      const host = installHost({
-        'upload.prepare': () => record,
-        'upload.update': (request) => ({ ...record, ...(request.patch as object) }),
-        'upload.forget': () => null,
-      });
+      const host = uploadRecordHost(records, { 'upload.prepare': () => { records.push(uploadRecord()); return uploadRecord(); } });
       const { connection } = fakeConnection(async (method) => {
         if (method === 'uploads.begin') return { uploadId: 'u1', missing: [], freeBytes: 1024, capacityKind: 'disk' };
         if (method === 'uploads.commit') return { workspaceId: 'w1' };
         if (method === 'tasks.create') { asked.resolve(); return created.promise; }
-        if (method === 'conversations.delete') return { ok: true };
+        if (method === 'tasks.abandonCreate' || method === 'uploads.abort') return { ok: true };
         throw new Error(`unexpected ${method}`);
       });
       useHandoffStore.setState({ serverConversations: {} });
@@ -365,60 +423,99 @@ describe('cloud task runtime', () => {
       const sending = sendCloudTaskFromConversation(connection, 'local-1', { task: TASK, localFolderPath: SCAN.root, attachments: [], messageId: 'm1' });
       await asked.promise;
       // The record notes that the task was asked for before the request left.
-      expect(host).toHaveBeenCalledWith('upload.update', { serverId: 's1', clientRequestId: record.clientRequestId, patch: { creating: true } });
+      expect(host).toHaveBeenCalledWith('upload.update', { serverId: 's1', clientRequestId: uploadRecord().clientRequestId, patch: { creating: true } });
       useCloudTaskStore.getState().forgetLocal('local-1');
       created.resolve({ conversationId: 'cloud-1' });
       await sending;
 
-      expect(connection.call).toHaveBeenCalledWith('conversations.delete', expect.objectContaining({ id: 'cloud-1' }), expect.anything());
-      expect(host).toHaveBeenCalledWith('upload.forget', { serverId: 's1', clientRequestId: record.clientRequestId });
+      expect(connection.call).toHaveBeenCalledWith('tasks.abandonCreate', { createRequestId: uploadRecord().createRequestId, clientRequestId: ABANDON_REQUEST_ID });
+      expect(connection.call).not.toHaveBeenCalledWith('conversations.delete', expect.anything(), expect.anything());
+      expect(records).toEqual([]);
       expect(host).not.toHaveBeenCalledWith('upload.created', expect.anything());
       expect(useCloudTaskStore.getState().links).toEqual({});
     });
 
-    it('deletes after a restart the task asked for by a conversation deleted here, once the server can be reached, and keeps its record until then', async () => {
-      let listed: UploadRecord[] = [uploadRecord({ uploadId: 'u1', creating: true })];
-      const done = Promise.withResolvers<void>();
-      let deletable = false;
-      const host = installHost({
-        'upload.list': () => listed,
-        'upload.update': (request) => ({ ...listed[0]!, ...(request.patch as object) }),
-        'upload.forget': () => { listed = []; return null; },
-        'writeBack.list': () => { done.resolve(); return []; },
+    it('gives up, once the conversation is deleted while its task is being marked, the task before asking for it', async () => {
+      const records: UploadRecord[] = [];
+      const marking = Promise.withResolvers<void>();
+      const marked = Promise.withResolvers<void>();
+      const host = uploadRecordHost(records, { 'upload.prepare': () => { records.push(uploadRecord()); return uploadRecord(); } });
+      const update = host.getMockImplementation()!;
+      host.mockImplementation(async (action: string, request: Record<string, unknown> = {}) => {
+        if (action === 'upload.update' && (request.patch as { creating?: true }).creating) {
+          const answer = await update(action, request);
+          marking.resolve();
+          await marked.promise;
+          return answer;
+        }
+        return update(action, request);
       });
       const { connection } = fakeConnection(async (method) => {
-        if (method === 'conversations.list' || method === 'cloudFolders.list') return { items: [], deletedIds: [] };
         if (method === 'uploads.begin') return { uploadId: 'u1', missing: [], freeBytes: 1024, capacityKind: 'disk' };
         if (method === 'uploads.commit') return { workspaceId: 'w1' };
-        if (method === 'tasks.create') return { conversationId: 'cloud-1' };
-        if (method === 'conversations.delete') {
-          if (!deletable) throw new CloudRpcError(RpcErrorCode.internalError, 'Database locked');
-          return { ok: true };
-        }
+        if (method === 'tasks.abandonCreate' || method === 'uploads.abort') return { ok: true };
         throw new Error(`unexpected ${method}`);
       });
+      useHandoffStore.setState({ serverConversations: {} });
+
+      const sending = sendCloudTaskFromConversation(connection, 'local-1', { task: TASK, localFolderPath: SCAN.root, attachments: [], messageId: 'm1' });
+      await marking.promise;
+      useCloudTaskStore.getState().forgetLocal('local-1');
+      marked.resolve();
+      await sending;
+
+      expect(connection.call).not.toHaveBeenCalledWith('tasks.create', expect.anything());
+      expect(connection.call).toHaveBeenCalledWith('tasks.abandonCreate', { createRequestId: uploadRecord().createRequestId, clientRequestId: ABANDON_REQUEST_ID });
+      expect(records).toEqual([]);
+    });
+
+    it('gives up after a restart the task asked for by a conversation deleted here, under the same request, and keeps its record until the server answers', async () => {
+      const records = [uploadRecord({ uploadId: 'u1', creating: true, localConversationId: 'local-1', messageId: 'm1' })];
+      const done = Promise.withResolvers<void>();
+      let reachable = false;
+      const host = uploadRecordHost(records, { 'writeBack.list': () => { done.resolve(); return []; } });
+      const locked = new CloudRpcError(RpcErrorCode.internalError, 'Database locked');
+      const { connection } = fakeConnection(async (method) => {
+        if (method === 'conversations.list' || method === 'cloudFolders.list') return { items: [], deletedIds: [] };
+        if (method === 'tasks.abandonCreate') {
+          if (!reachable) throw locked;
+          return { ok: true };
+        }
+        if (method === 'uploads.abort') return { ok: true };
+        throw new Error(`unexpected ${method}`);
+      });
+      const unhandled = Promise.withResolvers<unknown>();
+      const onUnhandled = (reason: unknown) => unhandled.resolve(reason);
+      process.on('unhandledRejection', onUnhandled);
       const stop = startCloudTaskWatch(connection, recordingRecorder().recorder);
       try {
         await done.promise;
-        expect(connection.call).toHaveBeenCalledWith('conversations.delete', expect.objectContaining({ id: 'cloud-1' }), expect.anything());
-        expect(host).not.toHaveBeenCalledWith('upload.forget', expect.anything());
-        expect(listed).toHaveLength(1);
-      } finally { stop(); }
+        expect(connection.call).toHaveBeenCalledWith('tasks.abandonCreate', { createRequestId: records[0]!.createRequestId, clientRequestId: ABANDON_REQUEST_ID });
+        expect(records).toEqual([expect.objectContaining({ state: 'abandoning', abandonRequestId: ABANDON_REQUEST_ID })]);
+        // The failure is reported once the rest of the pass has run.
+        expect(await unhandled.promise).toBe(locked);
+      } finally {
+        stop();
+        process.off('unhandledRejection', onUnhandled);
+      }
 
-      deletable = true;
+      reachable = true;
+      vi.mocked(connection.call).mockClear();
       const again = Promise.withResolvers<void>();
-      host.mockImplementation(async (action: string, request: Record<string, unknown> = {}) => {
+      host.mockImplementation(async (action: string) => {
         if (action === 'writeBack.list') { again.resolve(); return { ok: true, value: [] }; }
-        if (action === 'upload.list') return { ok: true, value: listed };
-        if (action === 'upload.update') return { ok: true, value: { ...listed[0]!, ...(request.patch as object) } };
-        if (action === 'upload.forget') { listed = []; return { ok: true, value: null }; }
+        if (action === 'upload.list') return { ok: true, value: records.map((entry) => ({ ...entry })) };
+        if (action === 'upload.forget') { records.splice(0, 1); return { ok: true, value: null }; }
         throw new Error(`unexpected host action ${action}`);
       });
       const restarted = startCloudTaskWatch(connection, recordingRecorder().recorder);
       try {
         await again.promise;
-        expect(host).toHaveBeenCalledWith('upload.forget', { serverId: 's1', clientRequestId: '00000000-0000-4000-8000-000000000011' });
-        expect(listed).toEqual([]);
+        // The request sent again is the same one, and the task is never asked for.
+        expect(connection.call).toHaveBeenCalledWith('tasks.abandonCreate', { createRequestId: '00000000-0000-4000-8000-000000000013', clientRequestId: ABANDON_REQUEST_ID });
+        expect(connection.call).toHaveBeenCalledWith('uploads.abort', expect.objectContaining({ uploadId: 'u1' }));
+        expect(connection.call).not.toHaveBeenCalledWith('tasks.create', expect.anything());
+        expect(records).toEqual([]);
         expect(host).not.toHaveBeenCalledWith('upload.created', expect.anything());
         expect(useCloudTaskStore.getState().links).toEqual({});
       } finally { restarted(); }
@@ -670,24 +767,16 @@ describe('cloud task runtime', () => {
       }
     });
 
-    it('改用这台电脑 deletes on the server the task a send asked for without hearing back, and keeps its record while offline', async () => {
+    it('改用这台电脑 gives up on the server the task a send asked for without hearing back, never asks for it again, and keeps its record while offline', async () => {
       const record = uploadRecord();
-      let kept: UploadRecord[] = [];
-      const host = installHost({
-        'upload.prepare': () => { kept = [record]; return record; },
-        'upload.update': (request) => { kept = [{ ...kept[0]!, ...(request.patch as object) }]; return kept[0]; },
-        'upload.list': () => kept,
-        'upload.forget': () => { kept = []; return null; },
-      });
-      let answered = false;
+      const kept: UploadRecord[] = [];
+      const host = uploadRecordHost(kept, { 'upload.prepare': () => { kept.push(record); return record; } });
       const { connection } = fakeConnection(async (method) => {
         if (method === 'uploads.begin') return { uploadId: 'u1', missing: [], freeBytes: 1024, capacityKind: 'disk' };
         if (method === 'uploads.commit') return { workspaceId: 'w1' };
-        if (method === 'tasks.create') {
-          if (!answered) throw new CloudDisconnectedError();
-          return { conversationId: 'cloud-1' };
-        }
-        if (method === 'conversations.delete') return { ok: true };
+        // The request is lost before it reaches the server.
+        if (method === 'tasks.create') throw new CloudDisconnectedError();
+        if (method === 'tasks.abandonCreate' || method === 'uploads.abort') return { ok: true };
         throw new Error(`unexpected ${method}`);
       });
       const request = { task: TASK, localFolderPath: SCAN.root, attachments: [], messageId: 'm1' };
@@ -697,23 +786,56 @@ describe('cloud task runtime', () => {
       expect(kept).toEqual([expect.objectContaining({ clientRequestId: record.clientRequestId, uploadId: 'u1', creating: true })]);
 
       const snapshot = vi.spyOn(connection, 'getSnapshot').mockReturnValue({ status: 'offline', revision: 2, server: SERVER });
+      vi.mocked(connection.call).mockClear();
       await abandonCloudSend(connection, 'local-1');
       expect(useCloudTaskStore.getState().sends['local-1']).toBeUndefined();
       expect(host).not.toHaveBeenCalledWith('upload.forget', expect.anything());
-      expect(connection.call).not.toHaveBeenCalledWith('uploads.abort', expect.anything());
-      expect(kept).toHaveLength(1);
+      expect(connection.call).not.toHaveBeenCalled();
+      // The intent and the request that carries it are kept before the server is asked.
+      expect(kept).toEqual([expect.objectContaining({ state: 'abandoning', creating: true, abandonRequestId: ABANDON_REQUEST_ID })]);
 
-      // The same send failed in another conversation, now given up while connected.
+      // The next list read gives the task up under the same request.
       snapshot.mockRestore();
-      answered = true;
-      useCloudTaskStore.getState().setSend('local-2', { phase: 'failed', sentBytes: 0, totalBytes: 0, request, record, failure: { kind: 'offline' } });
-      vi.mocked(connection.call).mockClear();
-      await abandonCloudSend(connection, 'local-2');
-      expect(connection.call).toHaveBeenCalledWith('tasks.create', expect.objectContaining({ clientRequestId: record.createRequestId }));
-      expect(connection.call).toHaveBeenCalledWith('conversations.delete', expect.objectContaining({ id: 'cloud-1' }), expect.anything());
-      expect(connection.call).not.toHaveBeenCalledWith('uploads.abort', expect.anything());
+      const done = Promise.withResolvers<void>();
+      host.mockImplementation(async (action: string, request: Record<string, unknown> = {}) => {
+        if (action === 'writeBack.list') { done.resolve(); return { ok: true, value: [] }; }
+        if (action === 'upload.list') return { ok: true, value: kept.map((entry) => ({ ...entry })) };
+        if (action === 'upload.forget') { kept.splice(0, 1); return { ok: true, value: null }; }
+        throw new Error(`unexpected host action ${action} ${JSON.stringify(request)}`);
+      });
+      vi.mocked(connection.call).mockImplementation(async (method: string) => {
+        if (method === 'conversations.list' || method === 'cloudFolders.list') return { items: [], deletedIds: [] };
+        if (method === 'tasks.abandonCreate' || method === 'uploads.abort') return { ok: true };
+        throw new Error(`unexpected ${method}`);
+      });
+      const stop = startCloudTaskWatch(connection, recordingRecorder().recorder);
+      try {
+        await done.promise;
+        expect(connection.call).toHaveBeenCalledWith('tasks.abandonCreate', { createRequestId: record.createRequestId, clientRequestId: ABANDON_REQUEST_ID });
+        expect(connection.call).toHaveBeenCalledWith('uploads.abort', expect.objectContaining({ uploadId: 'u1' }));
+        expect(connection.call).not.toHaveBeenCalledWith('tasks.create', expect.anything());
+        expect(kept).toEqual([]);
+      } finally { stop(); }
+    });
+
+    it('改用这台电脑 while connected gives up the task a send asked for, and the upload, without asking for the task again', async () => {
+      const record = uploadRecord({ uploadId: 'u1', creating: true });
+      const kept: UploadRecord[] = [{ ...record }];
+      const host = uploadRecordHost(kept);
+      const { connection } = fakeConnection(async (method) => {
+        if (method === 'tasks.abandonCreate' || method === 'uploads.abort') return { ok: true };
+        throw new Error(`unexpected ${method}`);
+      });
+      const request = { task: TASK, localFolderPath: SCAN.root, attachments: [], messageId: 'm1' };
+      useCloudTaskStore.getState().setSend('local-1', { phase: 'failed', sentBytes: 0, totalBytes: 0, request, record, failure: { kind: 'offline' } });
+
+      await abandonCloudSend(connection, 'local-1');
+
+      expect(vi.mocked(connection.call).mock.calls.map(([method]) => method)).toEqual(['tasks.abandonCreate', 'uploads.abort']);
+      expect(connection.call).toHaveBeenCalledWith('tasks.abandonCreate', { createRequestId: record.createRequestId, clientRequestId: ABANDON_REQUEST_ID });
       expect(host).toHaveBeenCalledWith('upload.forget', { serverId: 's1', clientRequestId: record.clientRequestId });
       expect(kept).toEqual([]);
+      expect(useCloudTaskStore.getState().sends['local-1']).toBeUndefined();
     });
 
     it('creates a task without a folder of this computer in the chosen cloud folder', async () => {
@@ -2203,23 +2325,18 @@ describe('cloud task runtime', () => {
     });
 
     it('keeps, after a restart, the conversation joined to the task whose upload the main process had not yet forgotten', async () => {
-      const stopped = uploadRecord({ creating: true });
+      const stopped = uploadRecord({ uploadId: 'u1', creating: true, localConversationId: 'local-1', messageId: 'm1' });
       // The app quit after the conversation was joined to its task and before the upload record went.
       useCloudTaskStore.getState().link('local-1', 'cloud-1', 's1');
       useHandoffStore.setState({ serverConversations: {} });
       const done = Promise.withResolvers<void>();
       const host = installHost({
         'upload.list': () => [stopped],
-        'upload.update': (request) => ({ ...stopped, ...(request.patch as object) }),
         'upload.created': () => null,
         'writeBack.list': () => { done.resolve(); return []; },
       });
       const { connection } = fakeConnection(async (method) => {
         if (method === 'conversations.list' || method === 'cloudFolders.list') return { items: [] };
-        if (method === 'uploads.begin') return { uploadId: 'u1', missing: [], freeBytes: 1024, capacityKind: 'disk' };
-        if (method === 'uploads.commit') return { workspaceId: 'w1' };
-        // The server answers the request it already carried out with its first reply.
-        if (method === 'tasks.create') return { conversationId: 'cloud-1' };
         throw new Error(`unexpected ${method}`);
       });
 

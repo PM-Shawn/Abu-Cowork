@@ -1175,7 +1175,10 @@ function createTransferHost(options) {
       case 'upload.list': return records.list('upload', server.serverId);
       case 'upload.update': {
         const record = sendableUpload(server, request.clientRequestId);
-        return records.put({ ...record, ...schemas().uploadPatchSchema.parse(request.patch) });
+        const next = { ...record, ...schemas().uploadPatchSchema.parse(request.patch) };
+        // A task asked for and now given up keeps the request that gives it up (`tasks.abandonCreate`).
+        if (next.state === 'abandoning' && next.creating) next.abandonRequestId = randomUUID();
+        return records.put(next);
       }
       case 'upload.chunk': return overBulk(() => sendChunk(server, request));
       case 'upload.forget': {

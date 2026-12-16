@@ -164,7 +164,14 @@ export async function uploadPreparedFolder(
     return { status: 'noSpace' as const, neededBytes: begun.neededBytes, freeBytes: begun.freeBytes };
   }
   const missing = new Set(begun.missing);
-  await update({ uploadId: begun.uploadId, state: 'uploading', confirmed: [...sizes.keys()].filter((digest) => !missing.has(digest)) });
+  // An upload the server no longer holds (it restored a backup taken before the upload began)
+  // begins again under another id: its chunks and its commit go as new requests, in the same
+  // change of the record, and the task keeps the request that creates it.
+  const begunAgain = record.uploadId !== null && record.uploadId !== begun.uploadId;
+  await update({
+    uploadId: begun.uploadId, state: 'uploading', confirmed: [...sizes.keys()].filter((digest) => !missing.has(digest)),
+    ...(begunAgain ? { putRequestIds: {}, commitRequestId: deps.newRequestId() } : {}),
+  });
   const sent = () => record.confirmed.reduce((sum, digest) => sum + (sizes.get(digest) ?? 0), 0);
   onProgress({ phase: 'uploading', sentBytes: sent(), totalBytes });
 
@@ -200,23 +207,32 @@ export async function uploadPreparedFolder(
 
 /**
  * Sends a prepared folder and its attachments (`uploadPreparedFolder`) and starts its task. The
- * upload record stays until `recordTaskCreated`; sending it again gets the server's first replies.
- * Once `wanted` says no one waits for the task, an upload whose task was not asked for yet is
- * given up (`abortUpload`). The record notes `creating` before `tasks.create` leaves, so a task
- * whose answer never came is known to be possible.
+ * upload record stays until `recordTaskCreated`; sending it again gets the server's first replies,
+ * also once the server has let go of the answer it kept. Once `wanted` says no one waits for the
+ * task, the upload and the task it may have are given up (`abortUpload`). The record notes
+ * `creating` before `tasks.create` leaves, so a task whose answer never came is known to be
+ * possible, and `wanted` is asked once more after the mark.
  */
 export async function createCloudTask(
   deps: CloudTaskDeps, record: UploadRecord, onProgress: (progress: UploadProgress) => void = () => {}, wanted: () => boolean = () => true,
 ): Promise<SendResult> {
   // A task that may exist already is asked for again: its answer tells where it is.
   const stillWanted = record.creating ? () => true : wanted;
+  /** Notes `creating`; false once no one waits for the task, which is then given up. */
+  const markCreating = async () => {
+    if (record.creating) return true;
+    const marked = await deps.host<UploadRecord>('upload.update', { serverId: deps.serverId, clientRequestId: record.clientRequestId, patch: { creating: true } });
+    if (wanted()) return true;
+    await abortUpload(deps, marked);
+    return false;
+  };
   if (record.workspace) {
     // A task that sends nothing is asked for under the request the record keeps.
     if (!stillWanted()) {
       await abortUpload(deps, record);
       return { status: 'abandoned' };
     }
-    if (!record.creating) await deps.host('upload.update', { serverId: deps.serverId, clientRequestId: record.clientRequestId, patch: { creating: true } });
+    if (!await markCreating()) return { status: 'abandoned' };
     return createdResult(await deps.call('tasks.create', {
       ...record.task, workspace: record.workspace, origin: { deviceId: deps.deviceId }, clientRequestId: record.createRequestId,
     }));
@@ -230,7 +246,7 @@ export async function createCloudTask(
   const { scan } = record;
   const totalBytes = uploadBytes(record);
   onProgress({ phase: 'creating', sentBytes: totalBytes, totalBytes });
-  if (!record.creating) await deps.host('upload.update', { serverId: deps.serverId, clientRequestId: record.clientRequestId, patch: { creating: true } });
+  if (!await markCreating()) return { status: 'abandoned' };
   const created = await deps.call('tasks.create', {
     ...record.task,
     workspace: { kind: 'upload', uploadId: begun.uploadId },
@@ -450,10 +466,17 @@ export function forgetUpload(deps: CloudTaskDeps, record: UploadRecord): Promise
  * and never sent again. A record that stopped at `noSpace` is given up the same way: the server
  * answers `noSpace` also for an upload it began earlier and still keeps, whose `uploadId` may
  * never have reached this computer, and an abort by `beginRequestId` of an upload it never began
- * only notes the request.
+ * only notes the request. The task of a record whose `tasks.create` was sent (`creating`) is given
+ * up first (`tasks.abandonCreate`, under the request `markAbandoning` keeps): the server deletes a
+ * task that request made and creates none from it later, so giving up never starts a task.
  */
 export async function abortUpload(deps: CloudTaskDeps, record: UploadRecord): Promise<null> {
   const current = await markAbandoning(deps, record);
+  const given = current ?? record;
+  if (given.creating) {
+    if (!given.abandonRequestId) throw new Error('A task being given up has no request that gives it up');
+    await deps.call('tasks.abandonCreate', { createRequestId: given.createRequestId, clientRequestId: given.abandonRequestId });
+  }
   // A task that sends nothing began no upload on the server.
   if (record.workspace) return forgetUpload(deps, record);
   await deps.call('uploads.abort', current?.uploadId
@@ -464,8 +487,9 @@ export async function abortUpload(deps: CloudTaskDeps, record: UploadRecord): Pr
 
 /**
  * Notes in the main process that the upload of `record` is being given up: from then on the main
- * process sends none of it and changes nothing of it, and the upload is only given up. Resolves
- * the record as the main process holds it.
+ * process sends none of it and changes nothing of it, and the upload is only given up. The main
+ * process gives a record whose task was asked for (`creating`), in the same change, the request
+ * that gives the task up (`abandonRequestId`). Resolves the record as the main process holds it.
  */
 export async function markAbandoning(deps: CloudTaskDeps, record: UploadRecord): Promise<UploadRecord | undefined> {
   const current = (await unfinishedUploads(deps)).find((entry) => entry.clientRequestId === record.clientRequestId);

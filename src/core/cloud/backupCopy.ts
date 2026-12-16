@@ -2,7 +2,7 @@ import type { methods } from '@abu/protocol';
 import { z } from 'zod';
 import type { CloudClient, HelloResult, PairedServer } from '@/core/cloud/client';
 import type { CloudConnection } from '@/core/cloud/connection';
-import { invokeCloud } from '@/core/cloud/bridge';
+import { invokeCloud, isConnectionLoss } from '@/core/cloud/bridge';
 import { getI18n } from '@/i18n';
 import { useToastStore } from '@/stores/toastStore';
 
@@ -19,16 +19,63 @@ async function receive(serverId: string, token: string, transfer: BackupTransfer
   return saved;
 }
 
+/** The manual backups saved on this computer whose report (`backup.saved`) the server has not answered. */
+const pendingSaved = z.array(z.string().min(1));
+const pendingSavedKey = ({ serverId, deviceId }: Computer) =>
+  `abu-backup-saved-pending:${encodeURIComponent(serverId)}:${encodeURIComponent(deviceId)}`;
+
+function readPendingSaved(computer: Computer): string[] {
+  const raw = localStorage.getItem(pendingSavedKey(computer));
+  return raw === null ? [] : pendingSaved.parse(JSON.parse(raw));
+}
+
+function writePendingSaved(computer: Computer, ids: string[]) {
+  if (ids.length) localStorage.setItem(pendingSavedKey(computer), JSON.stringify(ids));
+  else localStorage.removeItem(pendingSavedKey(computer));
+}
+
+/**
+ * Reports the manual backup `id` saved, recorded as waiting for the server's answer until the
+ * server gives one. Resolves false when the connection ended first, the request or its answer
+ * lost: the next connection reports it again (`confirmSavedBackups`), which the server answers
+ * the same. Any other failure is the server's last word on it and is thrown.
+ */
+async function reportSaved(connection: Pick<CloudClient, 'call'>, computer: Computer, id: string): Promise<boolean> {
+  const answered = await connection.call('backup.saved', { id }).then(() => true, (error: unknown) => {
+    if (isConnectionLoss(error)) return false;
+    writePendingSaved(computer, readPendingSaved(computer).filter(pending => pending !== id));
+    throw error;
+  });
+  if (answered) writePendingSaved(computer, readPendingSaved(computer).filter(pending => pending !== id));
+  return answered;
+}
+
 /**
  * Makes a backup and writes it where the user chooses. The server keeps the archive until it
  * hears the file is in place (`backup.saved`), so a save that fails loses nothing on the server.
  */
-export async function saveBackupToComputer(connection: Pick<CloudClient, 'call'>, serverId: string, title: string): Promise<void> {
-  const destination = await invokeCloud<Destination | null>('backup.choose', { serverId, title, mode: 'manual' });
+export async function saveBackupToComputer(connection: Pick<CloudClient, 'call'>, computer: Computer, title: string): Promise<void> {
+  const destination = await invokeCloud<Destination | null>('backup.choose', { serverId: computer.serverId, title, mode: 'manual' });
   if (!destination) return;
   const transfer = await connection.call('backup.create', { clientRequestId: crypto.randomUUID() });
-  await receive(serverId, destination.token, transfer);
-  await connection.call('backup.saved', { id: transfer.id });
+  await receive(computer.serverId, destination.token, transfer);
+  writePendingSaved(computer, [...readPendingSaved(computer).filter(pending => pending !== transfer.id), transfer.id]);
+  await reportSaved(connection, computer, transfer.id);
+}
+
+/**
+ * Reports again the saved backups whose report the server has not answered, on a new connection
+ * to `computer`'s server. A refusal ends the report and is shown as a notice.
+ */
+export async function confirmSavedBackups(connection: Pick<CloudClient, 'call'>, computer: Computer): Promise<void> {
+  for (const id of readPendingSaved(computer)) {
+    const answered = await reportSaved(connection, computer, id).then(undefined, (error: unknown) => {
+      console.error('[cloud] the server refused the report of a saved backup:', error);
+      useToastStore.getState().addToast({ type: 'error', title: getI18n().cloud.management.backupSavedUnconfirmed });
+      return true;
+    });
+    if (!answered) return;
+  }
 }
 
 type RestoreOffer = Extract<z.output<typeof methods['backup.restore']['result']>, { stage: 'prepare' }>;
@@ -259,6 +306,7 @@ export function observeBackupConnection(connection: CloudConnection) {
     const key = settingsKey(server);
     if (lastServer === key) return;
     lastServer = key;
+    void confirmSavedBackups(connection, server);
     if (getCopySettings(server)?.enabled) void synchronizeCopy(connection, server);
   };
   connection.subscribe(connected);

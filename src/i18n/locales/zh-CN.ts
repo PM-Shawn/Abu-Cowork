@@ -3913,6 +3913,7 @@ const zhCN: TranslationDict = {
         installCommandRequired: '这个新版本不能自动安装，服务器仍在使用当前版本。请使用安装命令更新服务器。',
       },
       autoBackupFailed: '今天的自动备份试了 3 次都没有完成，明天会再试。',
+      backupSavedUnconfirmed: '备份已保存到电脑，但服务器没有接受这次保存的确认。服务器上的这份备份会在完成一天后删除。',
       passwordChangedElsewhere: '备份密码已在「{device}」上更改。之后的备份用新密码，之前保存的备份仍然用原来的密码。',
       autoBackupMovedElsewhere: '自动备份已改为保存到「{device}」。',
       changedAt: '更改时间：{time}',

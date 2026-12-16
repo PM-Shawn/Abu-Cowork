@@ -3911,6 +3911,7 @@ const enUS: TranslationDict = {
         installCommandRequired: 'This new version cannot be installed automatically. The server is still running the current version. Run the install command to update the server.',
       },
       autoBackupFailed: 'Today\'s automatic backup failed 3 times. It will try again tomorrow.',
+      backupSavedUnconfirmed: 'The backup is saved on this computer, but the server did not accept the confirmation. The server removes its copy a day after the backup was finished.',
       passwordChangedElsewhere: 'The backup password was changed on "{device}". Later backups use the new password; backups saved before still use the previous password.',
       autoBackupMovedElsewhere: 'Automatic backups are now saved to "{device}".',
       changedAt: 'Changed at {time}',

@@ -4745,6 +4745,8 @@ export interface TranslationDict {
         string
       >;
       autoBackupFailed: string;
+      // The server refused the report of a manual backup this computer saved, sent again on reconnecting.
+      backupSavedUnconfirmed: string;
       // Told once on each other computer: {device} is the computer the change was made on.
       passwordChangedElsewhere: string;
       autoBackupMovedElsewhere: string;

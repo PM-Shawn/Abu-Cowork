@@ -237,13 +237,36 @@ jobs:
           node --input-type=module -e "import { recordSourceDigest } from './scripts/check-browser-artifacts.mjs'; recordSourceDigest('src-tauri/browser-extension/content.js');"
           npm run check:browser-artifacts
 
+  # The exhaustive searches of the cloud conversation model (`npm run check:cloud-model`): every state the
+  # rules reach within the search depth is checked. They are kept out of `npm test` for their time and block
+  # through the `check` facade like the other gate jobs.
+  cloud-model:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - name: Install dependencies
+        id: install
+        run: npm ci
+
+      - name: Cloud conversation model search
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: npm run check:cloud-model
+
   # Facade carrying the required check context `check`. Branch protection on
   # dev requires this exact name, so the parallel jobs above deliberately do
   # NOT use it. `if: always()` is load-bearing: without it this job is SKIPPED
   # when an upstream job fails, and a skipped required check can be treated as
   # success — silently bypassing the gate.
   check:
-    needs: [leak-guard, lint, typecheck, test, build]
+    needs: [leak-guard, lint, typecheck, test, build, cloud-model]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -258,6 +281,7 @@ jobs:
             typecheck=${{ needs['typecheck'].result }}
             test=${{ needs['test'].result }}
             build=${{ needs['build'].result }}
+            cloud-model=${{ needs['cloud-model'].result }}
         run: |
           echo "gate results: $RESULTS"
           for pair in $RESULTS; do

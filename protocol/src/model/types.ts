@@ -3,6 +3,8 @@
 
 export type DeviceId = 'A' | 'B';
 export const DEVICES: readonly DeviceId[] = ['A', 'B'];
+// What the server keeps under the identity a computer had before it was paired again.
+export type Holder = DeviceId | 'Z';
 
 export const HOUR = 3_600_000;
 export const DAY = 24 * HOUR;
@@ -23,24 +25,39 @@ export type InputState =
 export type InputSource = 'user' | 'handoff' | 'goal';
 export type SourceKind = 'create' | 'send' | 'toCloud' | 'goalSet' | 'server';
 
+export interface Launch {
+  runId: number;
+  mode: 'new' | 'resume';
+  // The number of committed writes of the input when the worker was launched.
+  at: number;
+}
+
 export interface Input {
   messageId: string;
   source: InputSource;
   hidden: boolean;
-  sender: DeviceId | null;
+  sender: Holder | null;
   sourceKind: SourceKind;
   sourceRequestId: string | null;
   position: number;
   state: InputState;
-  holder: DeviceId | null;
+  holder: Holder | null;
+  // The handover that gave the input to its holder. Every handover has an id of its own.
+  handoff: string | null;
   received: boolean;
   inLedger: boolean;
+  // The text and the attachment files of the message, as long as the server keeps them.
   hasBody: boolean;
-  // How often a worker began this input from its original message on the current data line.
-  freshStarts: number;
+  attachments: boolean;
+  // Larger than one part of a snapshot can carry.
+  large: boolean;
+  // The committed writes of the input's run, and every launch of a worker for it on this data line.
+  steps: number;
+  launches: Launch[];
 }
 
 export interface Run {
+  runId: number;
   messageId: string;
   phase: 'queued' | 'slot' | 'running' | 'held';
 }
@@ -49,28 +66,40 @@ export interface Run {
 
 export type Writer =
   | { at: 'none' }
-  | { at: 'device'; device: DeviceId; valid: boolean; fromBackup: boolean }
+  | { at: 'device'; device: Holder; valid: boolean; fromBackup: boolean }
   | { at: 'cloud'; fromBackup: boolean }
   | { at: 'deleted' };
 
 export type MoveEnd = 'completed' | 'cancelled' | 'superseded' | 'failed';
+export type MoveStage = MoveEnd | 'preparing' | 'ready' | 'refused' | 'none';
+
+/** An input a computer is given: by a stop, by a package, or by a snapshot that shows it handed. */
+export interface GivenInput {
+  messageId: string;
+  attachments: boolean;
+}
 
 export interface Move {
   requestId: string;
-  device: DeviceId;
+  device: Holder;
   stage: 'preparing' | 'ready';
   packageVersion: number | null;
-  manifest: string[];
+  manifest: GivenInput[];
+  // The inputs of the manifest that were unstarted; a move that does not complete leaves them unstarted.
+  unstarted: string[];
   ledger: string[];
+  // The inputs outside the message file that the copy keeps showing, and the goal.
+  inputs: SnapshotInput[];
+  goal: boolean;
   readyAt: number | null;
 }
 
 export interface ClosedMove {
-  device: DeviceId;
+  device: Holder;
   requestId: string;
   end: MoveEnd;
   packageVersion: number | null;
-  manifest: string[];
+  manifest: GivenInput[];
 }
 
 // ---- Commands ----
@@ -79,14 +108,15 @@ export type RevokeMode = 'ifNotCommitted' | 'always';
 
 export type Command =
   | { kind: 'create'; requestId: string; messageId: string; digest: string }
-  | { kind: 'send'; requestId: string; messageId: string; digest: string; attachments: boolean }
+  | { kind: 'send'; requestId: string; messageId: string; digest: string; attachments: boolean; large: boolean }
   | {
       kind: 'toCloud';
       requestId: string;
       locationRevision: number;
       packageDigest: string;
-      queued: string[];
+      queued: GivenInput[];
       ledger: string[];
+      goal: boolean;
       beginRequestId: string | null;
     }
   | { kind: 'mirrorFirst'; requestId: string }
@@ -102,6 +132,7 @@ export type Command =
     }
   | { kind: 'revokeHandoff'; requestId: string; targetRequestId: string }
   | { kind: 'revokeMove'; requestId: string; targetRequestId: string }
+  // `seen`: the run the copy showed when the user stopped it.
   | { kind: 'stop'; requestId: string; seen: string | null }
   | { kind: 'delete'; requestId: string }
   | { kind: 'goalSet'; requestId: string; messageId: string }
@@ -109,17 +140,19 @@ export type Command =
   | { kind: 'continue'; requestId: string }
   | { kind: 'reclaim'; requestId: string }
   | { kind: 'release'; requestId: string }
-  | { kind: 'giveBack'; requestId: string; messageIds: string[] };
+  | { kind: 'giveBack'; requestId: string; inputs: Array<{ messageId: string; handoff: string }>; beginRequestId: string | null };
 
 export type CommandKind = Command['kind'];
 
 // Requests that append no command.
 export type PlainRequest =
-  | { kind: 'inputsReceived'; messageIds: string[] }
+  | { kind: 'inputsReceived'; handoff: string; messageIds: string[] }
+  | { kind: 'attachmentsGet'; handoff: string; messageId: string }
   | { kind: 'result'; requestId: string; messageId: string | null }
   | { kind: 'pending'; moveRequestId: string }
   | { kind: 'uploadBegin'; beginRequestId: string; messageId: string | null }
   | { kind: 'uploadRelease'; beginRequestId: string }
+  | { kind: 'backupSaved'; backupId: string }
   | { kind: 'mirror'; ledger: string[] }
   | { kind: 'list' }
   | { kind: 'snapshot'; offset: number };
@@ -129,14 +162,15 @@ export type Request = Command | PlainRequest;
 export interface Outcome {
   result: 'accepted' | 'refused';
   reason: string | null;
-  // stop: the inputs handed to the caller
-  inputs: string[];
+  // stop: the inputs handed to the caller, and the id of that handover
+  inputs: GivenInput[];
+  handoff: string | null;
   stopped: boolean | null;
   deletion: 'deleted' | 'alreadyDeleted' | 'notHeld' | 'refused' | null;
   revoke: 'neverReceived' | 'withdrawn' | 'committed' | null;
   conversation: 'none' | 'removed' | 'kept' | null;
   target: 'neverReceived' | 'accepted' | 'refused' | null;
-  move: MoveEnd | 'preparing' | 'ready' | 'refused' | 'none' | null;
+  move: MoveStage | null;
   place: 'taken' | 'released' | 'elsewhere' | null;
 }
 
@@ -157,6 +191,7 @@ export type ErrorCode =
   | 'attachmentsGone'
   | 'uploadGone'
   | 'tooManyUploads'
+  | 'noSpace'
   | 'dataEpochChanged'
   | 'maintenance'
   | 'notPaired'
@@ -170,10 +205,12 @@ export interface SnapshotInput {
   mine: boolean;
   sourceKind: SourceKind | null;
   sourceRequestId: string | null;
-  holder: DeviceId | null;
+  holder: Holder | null;
+  handoff: string | null;
   received: boolean;
   content: boolean;
-  runLive: boolean;
+  attachments: boolean;
+  large: boolean;
 }
 
 export interface Snapshot {
@@ -183,10 +220,19 @@ export interface Snapshot {
   toolRevision: number;
   stream: number;
   inputs: SnapshotInput[];
+  // The input of the conversation's run, whatever the message file already holds of it.
+  run: string | null;
+  goal: boolean;
   chunks: number;
-  // Ghost fields read only by the invariants.
-  consistent: boolean;
-  complete: boolean;
+}
+
+export interface PackageContent {
+  packageVersion: number;
+  handoff: string;
+  manifest: GivenInput[];
+  ledger: string[];
+  inputs: SnapshotInput[];
+  goal: boolean;
 }
 
 export type Answer =
@@ -205,23 +251,18 @@ export type Answer =
       revoked: boolean;
       outcome: Outcome | null;
       input: InputState | null;
-      move: MoveEnd | 'preparing' | 'ready' | 'refused' | 'none';
+      move: MoveStage;
       now: Now;
     }
-  | {
-      type: 'pending';
-      stage: MoveEnd | 'preparing' | 'ready' | 'refused' | 'none';
-      packageVersion: number | null;
-      manifest: string[];
-      ledger: string[];
-    }
+  | { type: 'pending'; stage: MoveStage; content: PackageContent | null }
   | { type: 'upload'; result: 'ok' | 'alreadyHandled' | 'released' | 'taken' }
   | { type: 'ack'; accepted: boolean }
+  | { type: 'file'; found: boolean }
   | { type: 'list'; exists: boolean; now: Now }
   | { type: 'chunk'; snapshot: Snapshot; last: boolean };
 
 export interface Recorded {
-  device: DeviceId;
+  device: Holder;
   requestId: string;
   kind: CommandKind;
   digest: string;
@@ -231,7 +272,7 @@ export interface Recorded {
 }
 
 export interface RevokedInput {
-  device: DeviceId;
+  device: Holder;
   messageId: string;
   revoke: 'neverReceived' | 'withdrawn' | 'committed';
   conversation: 'none' | 'removed' | 'kept';
@@ -247,49 +288,82 @@ export interface Conversation {
   inputs: Input[];
   nextPosition: number;
   run: Run | null;
+  nextRun: number;
   requests: Recorded[];
-  tombstones: Array<{ device: DeviceId; requestId: string }>;
+  tombstones: Array<{ device: Holder; requestId: string }>;
   revokedInputs: RevokedInput[];
   closedMoves: ClosedMove[];
-  goal: 'none' | 'set';
+  // `met`: the goal's turn ran to its end.
+  goal: 'none' | 'set' | 'met';
+  goalTurns: number;
   paused: boolean;
-  // Files a worker writes: the message file, tool results and the streaming snapshot.
+  // The verified content of the files a worker writes: the message file, tool results, the streaming snapshot.
   ledger: string[];
   toolRevision: number;
   stream: number;
-  // The input whose worker has registered a write that is not committed yet.
+  // The messages the message file on disk holds, verified or not.
+  disk: string[];
+  // The input whose worker has registered a write that is not committed yet, and whether its file is written.
   writing: string | null;
+  written: boolean;
 }
 
 export interface Upload {
   beginRequestId: string;
-  device: DeviceId;
+  device: Holder;
+  // The conversation the upload belongs to; `other` shares the cloud folder and the upload quota.
+  conversation: 'this' | 'other';
   messageId: string | null;
   used: boolean;
   at: number;
 }
 
+/** A file in the shared cloud folder, with the upload that put it there. */
+export interface FolderFile {
+  conversation: 'this' | 'other';
+  put: string;
+}
+
 export interface Revocation {
-  device: DeviceId;
+  device: Holder;
   messageId: string;
   sourceKind: SourceKind;
   sourceRequestId: string;
   mode: RevokeMode;
 }
 
+/** The stored answer of a request that goes through no command, kept for a day. */
+export interface Receipt {
+  device: Holder;
+  key: string;
+  answer: Answer;
+  at: number;
+}
+
+export interface Saved {
+  conv: Conversation;
+  uploads: Upload[];
+  folder: FolderFile[];
+}
+
 export interface Server {
   epoch: number;
   up: boolean;
+  full: boolean;
   clock: number;
   paired: Record<DeviceId, boolean>;
+  // How often each computer was paired; a computer paired again is a new device to the server.
+  pairing: Record<DeviceId, number>;
   conv: Conversation;
   uploads: Upload[];
-  releasedUploads: Array<{ device: DeviceId; beginRequestId: string }>;
+  folder: FolderFile[];
+  releasedUploads: Array<{ device: Holder; beginRequestId: string }>;
   revocations: Revocation[];
+  receipts: Receipt[];
   snapshots: Record<DeviceId, Snapshot | null>;
-  backup: { conv: Conversation; uploads: Upload[] } | null;
-  // A file in a cloud folder that belongs to another conversation. No rule may touch it.
-  sharedFolderOtherFiles: number;
+  backup: Saved | null;
+  // What the server held before the last restore, for undoing it.
+  beforeRestore: Saved | null;
 }
 
 export type ServerEvent =
@@ -298,16 +372,25 @@ export type ServerEvent =
   | { type: 'prepAbort' }
   | { type: 'grant' }
   | { type: 'writeBegin' }
+  | { type: 'writeFile' }
   | { type: 'writeCommit' }
+  | { type: 'crash' }
   | { type: 'runEnd' }
   | { type: 'goalNext' }
   | { type: 'moveReady' }
   | { type: 'moveFail' }
   | { type: 'advance'; by: number }
+  | { type: 'down' }
   | { type: 'restart' }
+  | { type: 'fill' }
+  | { type: 'free' }
   | { type: 'backup' }
   | { type: 'restore' }
-  | { type: 'removeDevice'; device: DeviceId };
+  | { type: 'undoRestore' }
+  | { type: 'removeDevice'; device: DeviceId }
+  | { type: 'pair'; device: DeviceId }
+  | { type: 'otherPut'; device: DeviceId }
+  | { type: 'otherDone' };
 
 // ---- Desktop operation records ----
 
@@ -320,6 +403,7 @@ export type OpKind =
   | 'revoke'
   | 'deleteConversation'
   | 'giveBack'
+  | 'backupSaved'
   | 'releaseUpload'
   | 'localRun';
 
@@ -327,22 +411,41 @@ export type Then = 'runHere' | 'return' | 'dropLocal' | 'none';
 
 export type OpState =
   | 'prepared'
-  | 'uploaded'
+  | 'uploading'
+  | 'blocked'
+  | 'packed'
   | 'asked'
   | 'refused'
-  | 'notRun'
   | 'requested'
   | 'receiving'
   | 'received'
+  | 'needsFolder'
   | 'completing'
+  | 'concluded'
   | 'acking'
+  | 'saving'
   | 'permit'
   | 'running';
 
+export interface Held {
+  messageId: string;
+  state: 'held' | 'dispatching' | 'returning';
+  auto: boolean;
+  registered: boolean;
+  // The executor saved the final state of the run and marked it as its own.
+  finalized: boolean;
+  // The handover that gave the input to this computer, or null for a message written here.
+  handoff: string | null;
+  attachments: boolean;
+  // Whether the attachment files are in this computer's own attachment folder.
+  files: boolean;
+}
+
 export interface Package {
   digest: string;
-  queued: string[];
+  rows: Held[];
   ledger: string[];
+  goal: boolean;
   locationRevision: number;
   wasLinked: boolean;
 }
@@ -351,12 +454,15 @@ export interface Op {
   id: string;
   kind: OpKind;
   epoch: number;
+  pairing: number;
   requestId: string;
   messageId: string | null;
   state: OpState;
   asked: boolean;
   published: boolean;
   closed: boolean;
+  // The answer saved by the write that concluded the record, until the record is closed.
+  conclusion: { request: Request; answer: Answer } | null;
   // revoke
   targetOp: string | null;
   targetKind: 'input' | 'toCloud' | 'toDevice' | null;
@@ -365,28 +471,28 @@ export interface Op {
   mode: RevokeMode | null;
   then: Then | null;
   queryOnly: boolean;
-  // followUp, toCloud
+  // The delete record that made this revoke.
+  cause: string | null;
+  // followUp, toCloud, giveBack
   attach: boolean;
+  large: boolean;
   folder: boolean;
   beginRequestId: string | null;
+  uploaded: boolean;
   pkg: Package | null;
   // toDevice
   completeRequestId: string | null;
-  packageVersion: number | null;
-  manifest: string[];
-  pkgLedger: string[];
-  // stopTask, giveBack
+  content: PackageContent | null;
+  // stopTask, toDevice, giveBack
   seen: string | null;
+  handoff: string | null;
   ids: string[];
+  // localRun
+  finalized: boolean;
   // what the user chose while the record was off its data line
   resolved: string | null;
-}
-
-export interface Held {
-  messageId: string;
-  state: 'held' | 'dispatching' | 'returning';
-  auto: boolean;
-  registered: boolean;
+  // Ghost: the data line of the copy the user acted on.
+  basis: number | null;
 }
 
 export interface Returned {
@@ -409,28 +515,38 @@ export interface LocalMessage {
   messageId: string;
   mark: MessageMark;
   attachments: boolean;
+  large: boolean;
 }
 
 export interface Copy {
   linked: boolean;
   // The copy goes on as a conversation of this computer alone, under an id of its own.
   detached: boolean;
-  // The data line on which the server last confirmed what `writable` says.
+  // The data line and the pairing under which the server last confirmed what this copy says.
   epoch: number | null;
+  pairing: number;
   writable: boolean;
-  writableOn: boolean;
   version: { seq: number; contentRevision: number } | null;
   locationRevision: number;
   ledger: string[];
   inputs: SnapshotInput[];
+  // The run the cloud conversation had when the copy was read, and whether a goal is set.
+  run: string | null;
+  goal: boolean;
   installedPackage: number | null;
+  // A first mirror of this copy has been sent: the server may hold the conversation without this computer having heard so.
+  mirrorSent: boolean;
 }
 
 export interface Device {
   id: DeviceId;
   conn: 'home' | 'away' | 'off';
   epoch: number | null;
-  syncedEpoch: number | null;
+  // The pairing this computer holds, and whether the server told it that the pairing is gone.
+  pairing: number;
+  unpaired: boolean;
+  // The connection this computer is on; an answer arrives only over the connection of its request.
+  session: number;
   counter: number;
   ops: Op[];
   held: Held[];
@@ -439,20 +555,34 @@ export interface Device {
   copy: Copy | null;
   reading: { snapshot: Snapshot; received: number } | null;
   listed: { exists: boolean; now: Now } | null;
+  // The newest state of the conversation any answer on this data line has shown.
+  newest: { seq: number; contentRevision: number } | null;
   knownDeleted: boolean;
+  // The folder the conversation's files are installed into is missing on this computer.
+  folderMissing: boolean;
   // Attachment copies kept for messages that can still be returned, and originals the user moved.
   attachmentCopies: string[];
   movedOriginals: string[];
-  // Ghost: how often this computer began executing each message, how often with the user's
-  // consent to a possible repeat, and every input this computer has stored as held.
+  // Handovers whose inputs this computer has stored, as `<handoff>/<messageId>`.
+  took: string[];
+  // What the application showed the user outside the conversation.
+  notices: string[];
+  // Ghost: how often this computer began executing each message and how often with the user's consent to
+  // a possible repeat; every message the user wrote here and those the user gave up knowingly; whether
+  // the user's own delete of the conversation was confirmed.
   execs: Record<string, number>;
   consented: Record<string, number>;
-  took: string[];
+  wrote: string[];
+  gone: string[];
+  erased: boolean;
 }
 
 export interface Envelope {
   from: DeviceId;
   epoch: number;
+  // The pairing whose credentials the request carries.
+  pairing: number;
+  session: number;
   opId: string;
   body: Request;
 }
@@ -460,9 +590,21 @@ export interface Envelope {
 export interface Reply {
   to: DeviceId;
   epoch: number;
+  session: number;
   opId: string;
   request: Request;
   answer: Answer;
+}
+
+/** What a copy has to hold once it has installed a snapshot or a package, read from the server by the invariants. */
+export interface Truth {
+  version: { seq: number; contentRevision: number } | null;
+  packageVersion: number | null;
+  ledger: string[];
+  inputs: Array<{ messageId: string; state: InputState }>;
+  given: Array<GivenInput & { handoff: string }>;
+  run: string | null;
+  goal: boolean;
 }
 
 export interface World {
@@ -475,12 +617,20 @@ export interface World {
   deletedEpoch: number | null;
   violations: string[];
   lastAnswer: Answer | null;
+  // Ghost: every message written with attachments, every request a computer ever sent, what the snapshot
+  // each computer is reading has to give it, and what each package made has to give, by `${device}:${move request}:${package version}`.
+  attached: string[];
+  history: Envelope[];
+  truths: Record<DeviceId, Truth | null>;
+  packages: Record<string, Truth>;
 }
+
+export type SyncKind = 'list' | 'read' | 'mirror' | 'reclaim';
 
 export type Action =
   // user
   | { t: 'create'; d: DeviceId }
-  | { t: 'followUp'; d: DeviceId; attach: boolean }
+  | { t: 'followUp'; d: DeviceId; attach: boolean; large?: boolean }
   | { t: 'runHere'; d: DeviceId }
   | { t: 'returnOp'; d: DeviceId }
   | { t: 'returnInput'; d: DeviceId; messageId: string }
@@ -489,19 +639,25 @@ export type Action =
   | { t: 'cancelToCloud'; d: DeviceId }
   | { t: 'moveBack'; d: DeviceId }
   | { t: 'cancelMove'; d: DeviceId }
+  | { t: 'chooseFolder'; d: DeviceId }
+  | { t: 'loseFolder'; d: DeviceId }
   | { t: 'stop'; d: DeviceId }
   | { t: 'giveBack'; d: DeviceId }
   | { t: 'heldToReturned'; d: DeviceId }
   | { t: 'sendReturned'; d: DeviceId }
   | { t: 'dropReturned'; d: DeviceId }
   | { t: 'moveOriginal'; d: DeviceId; messageId: string }
+  | { t: 'retryUpload'; d: DeviceId }
+  | { t: 'saveBackup'; d: DeviceId }
+  | { t: 'backupWritten'; d: DeviceId }
   | { t: 'resolve'; d: DeviceId; opId: string; choice: string }
   | { t: 'dispatchHeld'; d: DeviceId }
   | { t: 'localStart'; d: DeviceId }
   | { t: 'localFinish'; d: DeviceId }
+  | { t: 'localClose'; d: DeviceId }
   | { t: 'quit'; d: DeviceId }
   | { t: 'connect'; d: DeviceId; to: 'home' | 'away' | 'off' }
-  // synchronous reads and syncs of a computer
+  // reads and syncs of a computer: the request is written and travels like every other
   | { t: 'list'; d: DeviceId }
   | { t: 'read'; d: DeviceId }
   | { t: 'mirror'; d: DeviceId }
@@ -512,7 +668,11 @@ export type Action =
   | { t: 'serve'; n: number }
   | { t: 'loseRequest'; n: number }
   | { t: 'reply'; n: number }
+  // the answer arrives, its conclusion is saved, and the application closes before anything else is written
+  | { t: 'replyQuit'; n: number }
   | { t: 'loseReply'; n: number }
-  // a request written straight to the server, used by the named cases
+  // a request of the past reaches the server once more
+  | { t: 'replay'; n: number }
+  // a request written straight to the server, with no record on the computer
   | { t: 'raw'; d: DeviceId; body: Request }
   | { t: 'event'; event: ServerEvent };

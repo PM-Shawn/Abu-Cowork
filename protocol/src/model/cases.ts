@@ -1,962 +1,1539 @@
-import { expect } from 'vitest';
-import { advance, ask, askLost, cloudTaskRunning, ev, localWithHeld, look, play, raw, recordInto, rpc, runToEnd, twoQueued } from './scenarios.ts';
-import { DAY, HOUR, WEEK } from './types.ts';
-import type { Action, Answer, DeviceId, Input, Op, OpKind, World } from './types.ts';
-import { check, emptyWorld, settle, step } from './world.ts';
+import type { Act, DeepPartial, DeviceId, OpKind, Sequence, Start, Step, WorldView } from './sequence.ts';
 
-// The named cases of the model: each is a sequence of steps with its own assertions. A test file runs them
-// against the model; a test of an implementation can run the same sequences against the real server.
-export interface NamedCase {
-  group: string;
-  name: string;
-  run: () => void;
-}
-
-export const CASES: NamedCase[] = [];
+// The named cases of the cloud conversation rules. Each is data alone: the starting data, the actions, the
+// answers and views expected at each point, and the branch points. `runner.ts` runs them on the model; a
+// runner on the real server and on Electron main runs the same sequences.
+export const CASES: Sequence[] = [];
 
 let currentGroup = '';
-let current: World[] = [];
 
 function group(name: string, body: () => void): void {
   currentGroup = name;
   body();
 }
 
-function add(name: string, run: () => void): void {
-  CASES.push({ group: currentGroup, name, run });
+type Steps = Array<Step | Step[]>;
+
+function add(name: string, start: Start, ...steps: Steps): void {
+  CASES.push({ group: currentGroup, name, start, steps: steps.flat() });
 }
 
-/** Runs one case and returns every state it passed through. */
-export function runCase(named: NamedCase): World[] {
-  const states: World[] = [];
-  current = states;
-  recordInto(states);
-  try {
-    named.run();
-  } finally {
-    recordInto(null);
-  }
-  return states;
-}
+const NONE: Start = { conversation: 'none' };
+const local = (...held: string[]): Start => ({ conversation: 'localOnA', held });
 
-/** Every state the named cases pass through, in order. */
-export function namedTrail(): World[] {
-  return CASES.flatMap(runCase);
-}
+// ---- Steps ----
 
-/** Checks every state of the case, then restores the connections and lets everything pending happen (I7, I10). */
-function finish(w: World): World {
-  for (const state of current) expect(check(state)).toEqual([]);
-  const settled = settle(w);
-  expect(settled.problems).toEqual([]);
-  return settled.world;
-}
+const act = (a: Act): Step => ({ do: a });
+type EventType = 'takeSlot' | 'prepFail' | 'grant' | 'writeBegin' | 'writeFile' | 'writeCommit' | 'runEnd' | 'goalNext' | 'moveReady' | 'moveFail' | 'backup' | 'restore' | 'restart';
+const ev = (type: EventType): Step => act({ t: 'event', event: { type } });
+const advance = (by: number): Step => act({ t: 'event', event: { type: 'advance', by } });
+const removeDevice = (device: DeviceId): Step => act({ t: 'event', event: { type: 'removeDevice', device } });
+const pair = (device: DeviceId): Step => act({ t: 'event', event: { type: 'pair', device } });
+const connect = (d: DeviceId, to: 'home' | 'away' | 'off'): Step => act({ t: 'connect', d, to });
+const raw = (d: DeviceId, body: Extract<Act, { t: 'raw' }>['body']): Step => act({ t: 'raw', d, body });
+const serve = (n: number): Step => act({ t: 'serve', n });
+const reply = (n: number): Step => act({ t: 'reply', n });
+const drive = (d: DeviceId): Step => act({ t: 'drive', d });
+/** A whole exchange: the computer's next request, the server's answer, and the computer's handling of it. */
+const x = (d: DeviceId): Step => ({ exchange: d, answer: 'arrives' });
+/** A request whose answer is lost. */
+const lost = (d: DeviceId): Step => ({ exchange: d, answer: 'lost' });
+/** A request the server decides; the answer stays on its way. */
+const ask = (d: DeviceId): Step => ({ exchange: d, answer: 'inFlight' });
+const upload = (d: DeviceId): Step => ({ upload: d });
+const look = (d: DeviceId): Step => ({ look: d });
+const sync = (d: DeviceId, kind: 'list' | 'read' | 'mirror' | 'reclaim'): Step => ({ sync: d, kind });
+const bind = (label: string, at: string): Step => ({ bind: label, at });
+const see = (view: DeepPartial<WorldView>): Step => ({ expect: { view } });
+const notSee = (view: DeepPartial<WorldView>): Step => ({ expect: { notView: view } });
+const eq = (at: string, equals: unknown): Step => ({ expect: { at, equals } });
+const unavailable = (a: Act): Step => ({ expect: { unavailable: a } });
+const save = (name: string): Step => ({ expect: { save: name } });
+const compare = (name: string, at: string, is: 'greater' | 'same' | 'different', savedAt?: string): Step => ({ expect: { compare: name, at, savedAt, is } });
+const branch = (...steps: Steps): Step => ({ branch: steps.flat() });
+const settle: Step = { settle: true };
+const exchangeIfOpen = (d: DeviceId, op: OpKind): Step => ({ exchangeIfOpen: d, op });
 
-function okOf(w: World): Extract<Answer, { type: 'ok' }> {
-  const answer = w.lastAnswer;
-  if (answer?.type !== 'ok') throw new Error(`the last answer is ${JSON.stringify(answer)}`);
-  return answer;
-}
+const okIs = (outcome: Record<string, unknown>): Step => see({ answer: { type: 'ok', outcome } });
+const given = (...messageIds: string[]) => messageIds.map((messageId) => ({ messageId, attachments: false }));
 
-function input(w: World, messageId: string): Input {
-  const found = w.server.conv.inputs.find((i) => i.messageId === messageId);
-  if (!found) throw new Error(`the server has no input ${messageId}`);
-  return found;
-}
+const HOUR = 3_600_000;
+const DAY = 24 * HOUR;
+const WEEK = 7 * DAY;
 
-function openOp(w: World, d: DeviceId, kind: OpKind): Op {
-  const found = w.devices[d].ops.find((o) => o.kind === kind && !o.closed);
-  if (!found) throw new Error(`${d} has no open ${kind} record`);
-  return found;
-}
+// ---- Starting sequences ----
 
-function anyOp(w: World, d: DeviceId, kind: OpKind): Op {
-  const found = w.devices[d].ops.find((o) => o.kind === kind);
-  if (!found) throw new Error(`${d} has no ${kind} record`);
-  return found;
-}
-
-function lastMessage(w: World, d: DeviceId): string {
-  const messages = w.devices[d].messages;
-  return messages[messages.length - 1].messageId;
-}
-
-/** How often the input began to run, on the server and on both computers. */
-function starts(w: World, messageId: string): number {
-  const onServer = w.server.conv.inputs.find((i) => i.messageId === messageId)?.freshStarts ?? 0;
-  return onServer + (w.devices.A.execs[messageId] ?? 0) + (w.devices.B.execs[messageId] ?? 0);
-}
-
-const M = 'Am1';
-const create = (d: DeviceId): Action => ({ t: 'create', d });
-const followUp = (d: DeviceId, attach = false): Action => ({ t: 'followUp', d, attach });
-const removeDevice = (device: DeviceId): Action => ({ t: 'event', event: { type: 'removeDevice', device } });
-const connect = (d: DeviceId, to: 'home' | 'away' | 'off'): Action => ({ t: 'connect', d, to });
-
-/** A created a cloud task; the input waits and its run has no slot. */
-const created = () => rpc(play(emptyWorld(), create('A')), 'A');
+/** The worker registers a write, writes the file and commits it. */
+const write: Step[] = [ev('writeBegin'), ev('writeFile'), ev('writeCommit')];
+/** The active input gets its slot and its permit, the worker writes, and the run ends. */
+const runToEnd: Step[] = [ev('takeSlot'), ev('grant'), ...write, ev('runEnd')];
+/** A created a cloud task; the input `$M` waits and its run has no slot. */
+const created: Step[] = [act({ t: 'create', d: 'A' }), bind('$M', 'A.lastMessage'), x('A')];
 /** The same, with the answer to the create request lost. */
-const createdLost = () => askLost(play(emptyWorld(), create('A')), 'A');
+const createdLost: Step[] = [act({ t: 'create', d: 'A' }), bind('$M', 'A.lastMessage'), lost('A')];
 /** A cloud conversation whose first run has ended. */
-const idle = () => runToEnd(created());
+const idle: Step[] = [...created, ...runToEnd];
+/** A's cloud task whose run has its permit. */
+const cloudTaskRunning: Step[] = [...created, ev('takeSlot'), ev('grant')];
+/** From `local('M1', 'M2')`: A handed the conversation to the cloud; M1 has a run and no slot. */
+const twoQueued: Step[] = [act({ t: 'toCloud', d: 'A', folder: false }), x('A')];
+/** A cloud conversation whose first run has ended, with a message `$m` of A too large for one part of a snapshot waiting. */
+const largeWaiting: Step[] = [...idle, act({ t: 'followUp', d: 'A', attach: false, large: true }), bind('$m', 'A.lastMessage'), x('A')];
+
+const followUp = (d: DeviceId, label: string, attach = false): Step[] => [act({ t: 'followUp', d, attach }), bind(label, `${d}.lastMessage`)];
+const largeFollowUp = (d: DeviceId, label: string): Step[] => [act({ t: 'followUp', d, attach: false, large: true }), bind(label, `${d}.lastMessage`)];
 
 /** The computer asks to move the conversation back and receives the package. */
-function downloadPackage(start: World, d: DeviceId): World {
-  let w = rpc(play(start, { t: 'moveBack', d }), d);
-  w = play(w, ev('moveReady'));
-  return rpc(w, d);
-}
-
+const downloadPackage = (d: DeviceId): Step[] => [act({ t: 'moveBack', d }), x(d), ev('moveReady'), x(d)];
+/** The completion of a received package, and the acknowledgement of the inputs it handed over, when it handed any. */
+const completeMove = (d: DeviceId): Step[] => [x(d), exchangeIfOpen(d, 'toDevice')];
 /** A whole move back: request, package, completion and the acknowledgement of the inputs. */
-function moveBack(start: World, d: DeviceId): World {
-  return rpc(rpc(downloadPackage(start, d), d), d);
-}
+const moveBack = (d: DeviceId): Step[] => [...downloadPackage(d), ...completeMove(d)];
 
 group('confirmed counterexamples C1–C35', () => {
-  add('C1: a revoke after the input moved to another computer is committed', () => {
-    let w = look(createdLost(), 'B');
-    w = downloadPackage(w, 'B');
-    const download = openOp(w, 'B', 'toDevice');
-    expect(download.packageVersion).toBe(w.server.conv.move?.packageVersion);
-    expect(download.manifest).toEqual([M]);
-    w = rpc(rpc(w, 'B'), 'B');
-    expect(w.devices.B.copy?.installedPackage).toBe(download.packageVersion);
-    w = rpc(play(w, { t: 'runHere', d: 'A' }), 'A');
-    expect(okOf(w).outcome.revoke).toBe('committed');
-    expect(w.devices.A.execs).toEqual({});
-    expect(w.devices.A.messages[0].mark).toBe('elsewhere');
-    const end = finish(w);
-    expect(starts(end, M)).toBe(1);
-    expect(end.devices.A.execs).toEqual({});
-  });
+  add(
+    'C1: a revoke after the input moved to another computer is committed',
+    NONE,
+    createdLost,
+    look('B'),
+    downloadPackage('B'),
+    save('package'),
+    compare('package', 'B.open.toDevice.packageVersion', 'same', 'server.move.packageVersion'),
+    eq('B.open.toDevice.manifest', given('$M')),
+    x('B'),
+    x('B'),
+    compare('package', 'B.copy.installedPackage', 'same', 'B.open.toDevice.packageVersion'),
+    act({ t: 'runHere', d: 'A' }),
+    x('A'),
+    okIs({ revoke: 'committed' }),
+    eq('A.execs', {}),
+    eq('A.messages.0.mark', 'elsewhere'),
+    settle,
+    eq('starts.$M', 1),
+    eq('A.execs', {}),
+  );
 
-  add('C2: a stop repeated after its receipt expired hands over the same inputs', () => {
-    let w = look(look(created(), 'A'), 'B');
-    w = askLost(play(w, { t: 'stop', d: 'B' }), 'B');
-    const first = okOf(w).outcome.inputs;
-    expect(first).toEqual([M]);
+  add(
+    'C2: a stop repeated after its receipt expired hands over the same inputs',
+    NONE,
+    created,
+    look('A'),
+    look('B'),
+    act({ t: 'stop', d: 'B' }),
+    lost('B'),
+    eq('answer.outcome.inputs', given('$M')),
     // The server keeps the content; the computer has stored nothing yet.
-    expect(input(w, M)).toMatchObject({ state: 'handed', holder: 'B', received: false, hasBody: true });
-    expect(w.devices.B.held).toEqual([]);
-    w = ask(play(w, advance(25 * HOUR)), 'B');
-    expect(okOf(w).replayed).toBe(true);
-    expect(okOf(w).outcome.inputs).toEqual(first);
-    w = play(w, { t: 'reply', n: 0 });
-    expect(w.devices.B.held.map((h) => h.messageId)).toEqual([M]);
-    expect(input(w, M).received).toBe(false);
-    const revision = w.server.conv.contentRevision;
-    w = rpc(w, 'B');
-    expect(input(w, M)).toMatchObject({ received: true, hasBody: false });
-    expect(w.server.conv.contentRevision).toBeGreaterThan(revision);
-    w = rpc(play(w, { t: 'returnInput', d: 'A', messageId: M }), 'A');
-    expect(okOf(w).outcome.revoke).toBe('committed');
-    expect(w.devices.A.returned).toEqual([]);
-    finish(w);
-  });
+    see({ server: { inputs: { $M: { state: 'handed', holder: 'B', received: false, hasBody: true } } } }),
+    eq('B.held', []),
+    advance(25 * HOUR),
+    ask('B'),
+    see({ answer: { type: 'ok', replayed: true } }),
+    eq('answer.outcome.inputs', given('$M')),
+    reply(0),
+    see({ B: { held: [{ messageId: '$M' }] }, server: { inputs: { $M: { received: false } } } }),
+    save('handed'),
+    x('B'),
+    see({ server: { inputs: { $M: { received: true, hasBody: false } } } }),
+    compare('handed', 'server.contentRevision', 'greater'),
+    act({ t: 'returnInput', d: 'A', messageId: '$M' }),
+    x('A'),
+    okIs({ revoke: 'committed' }),
+    eq('A.returned', []),
+  );
 
-  add('C3: a create repeated after another computer deleted the conversation does not bring it back', () => {
-    let w = look(createdLost(), 'B');
-    w = rpc(play(w, { t: 'deleteConversation', d: 'B' }), 'B');
-    w = rpc(w, 'A');
-    expect(okOf(w)).toMatchObject({ replayed: true, now: { deleted: true } });
-    expect(w.server.conv.writer.at).toBe('deleted');
-    expect(w.server.conv.inputs).toHaveLength(1);
-    expect(w.devices.A.copy?.linked).toBe(false);
-    finish(w);
-  });
+  add(
+    'C3: a create repeated after another computer deleted the conversation does not bring it back',
+    NONE,
+    createdLost,
+    look('B'),
+    act({ t: 'deleteConversation', d: 'B' }),
+    x('B'),
+    x('A'),
+    see({ answer: { type: 'ok', replayed: true, now: { deleted: true } }, server: { writer: { at: 'deleted' } }, A: { copy: { linked: false } } }),
+    eq('server.inputOrder', ['$M']),
+  );
 
-  add('C4: a send that arrives after its revoke is terminated', () => {
-    let w = play(idle(), followUp('A'), { t: 'drive', d: 'A' }, { t: 'returnOp', d: 'A' }, { t: 'drive', d: 'A' }, { t: 'serve', n: 1 });
-    expect(okOf(w).outcome.revoke).toBe('neverReceived');
-    w = play(w, { t: 'serve', n: 0 });
-    expect(w.lastAnswer).toEqual({ type: 'error', code: 'requestTerminated' });
-    w = play(w, { t: 'reply', n: 0 }, { t: 'reply', n: 0 });
-    expect(w.devices.A.returned).toHaveLength(1);
-    expect(w.server.conv.run).toBeNull();
-    const end = finish(w);
-    expect(end.server.conv.inputs.filter((i) => i.freshStarts > 0).map((i) => i.messageId)).toEqual([M]);
-  });
+  add(
+    'C4: a send that arrives after its revoke is terminated',
+    NONE,
+    idle,
+    followUp('A', '$m'),
+    drive('A'),
+    act({ t: 'returnOp', d: 'A' }),
+    drive('A'),
+    serve(1),
+    okIs({ revoke: 'neverReceived' }),
+    serve(0),
+    eq('answer', { type: 'error', code: 'requestTerminated' }),
+    reply(0),
+    reply(0),
+    see({ A: { returned: [{ messageId: '$m' }] }, server: { run: null } }),
+    settle,
+    see({ server: { inputs: { $M: { freshStarts: 1 }, $m: { freshStarts: 0 } } } }),
+  );
 
-  add('C5: revoking a create that never started keeps a conversation another computer wrote to', () => {
-    let w = play(created(), ev('takeSlot'), ev('prepFail'));
-    expect(input(w, M).state).toBe('unstarted');
-    w = rpc(play(look(w, 'B'), followUp('B')), 'B');
-    const n = lastMessage(w, 'B');
-    w = play(w, ev('takeSlot'), ev('grant'));
-    w = rpc(play(look(w, 'A'), { t: 'returnInput', d: 'A', messageId: M }), 'A');
-    expect(okOf(w).outcome).toMatchObject({ revoke: 'withdrawn', conversation: 'kept' });
-    expect(w.server.conv.run).toEqual({ messageId: n, phase: 'running' });
-    finish(w);
-  });
+  add(
+    'C5: revoking a create that never started keeps a conversation another computer wrote to',
+    NONE,
+    created,
+    ev('takeSlot'),
+    ev('prepFail'),
+    see({ server: { inputs: { $M: { state: 'unstarted' } } } }),
+    look('B'),
+    followUp('B', '$n'),
+    x('B'),
+    ev('takeSlot'),
+    ev('grant'),
+    look('A'),
+    act({ t: 'returnInput', d: 'A', messageId: '$M' }),
+    x('A'),
+    okIs({ revoke: 'withdrawn', conversation: 'kept' }),
+    see({ server: { run: { messageId: '$n', phase: 'running' } } }),
+  );
 
-  add('C6: a second revoke after a lost one repeats that the input was committed', () => {
-    let w = play(createdLost(), ev('takeSlot'), ev('grant'));
-    w = askLost(play(w, { t: 'deleteConversation', d: 'A' }), 'A');
-    expect(okOf(w).outcome).toMatchObject({ revoke: 'committed', conversation: 'removed' });
-    const source = anyOp(w, 'A', 'createTask').requestId;
-    w = play(w, raw('A', { kind: 'revokeInput', requestId: 'second', messageId: M, sourceKind: 'create', sourceRequestId: source, mode: 'ifNotCommitted' }));
-    expect(okOf(w).outcome.revoke).toBe('committed');
-    const end = finish(w);
-    expect(end.devices.A.execs).toEqual({});
-    expect(end.devices.A.copy).toBeNull();
-  });
+  add(
+    'C6: a second revoke after a lost one repeats that the input was committed',
+    NONE,
+    createdLost,
+    ev('takeSlot'),
+    ev('grant'),
+    act({ t: 'deleteConversation', d: 'A' }),
+    lost('A'),
+    okIs({ revoke: 'committed', conversation: 'removed' }),
+    bind('$create', 'A.first.createTask.requestId'),
+    raw('A', { kind: 'revokeInput', requestId: 'second', messageId: '$M', sourceKind: 'create', sourceRequestId: '$create', mode: 'ifNotCommitted' }),
+    okIs({ revoke: 'committed' }),
+    settle,
+    eq('A.execs', {}),
+    eq('A.copy', null),
+  );
 
-  add('C7: cancelling a move back whose completion was lost finds it completed and installs the package', () => {
-    let w = rpc(play(idle(), followUp('A')), 'A');
-    const m2 = lastMessage(w, 'A');
-    w = askLost(downloadPackage(w, 'A'), 'A');
-    expect(w.server.conv.writer).toMatchObject({ at: 'device', device: 'A' });
-    w = rpc(play(w, { t: 'cancelMove', d: 'A' }), 'A');
-    expect(okOf(w).outcome.move).toBe('completed');
-    const completed = w.server.conv.closedMoves.find((m) => m.end === 'completed');
-    expect(w.devices.A.copy).toMatchObject({ writable: true, installedPackage: completed?.packageVersion });
-    expect(w.devices.A.held.map((h) => h.messageId)).toEqual([m2]);
-    finish(rpc(w, 'A'));
-  });
+  add(
+    'C7: cancelling a move back whose completion was lost finds it completed and installs the package',
+    NONE,
+    idle,
+    followUp('A', '$m'),
+    x('A'),
+    downloadPackage('A'),
+    lost('A'),
+    see({ server: { writer: { at: 'device', device: 'A' } } }),
+    act({ t: 'cancelMove', d: 'A' }),
+    x('A'),
+    okIs({ move: 'completed' }),
+    see({ server: { closedMoves: [{ end: 'completed' }] }, A: { copy: { writable: true }, held: [{ messageId: '$m' }] } }),
+    save('installed'),
+    compare('installed', 'A.copy.installedPackage', 'same', 'server.closedMoves.0.packageVersion'),
+    x('A'),
+  );
 
-  add('C8: a move request that arrives after its revoke is terminated', () => {
-    let w = play(idle(), { t: 'moveBack', d: 'A' }, { t: 'drive', d: 'A' }, { t: 'cancelMove', d: 'A' }, { t: 'drive', d: 'A' }, { t: 'serve', n: 1 }, { t: 'serve', n: 0 });
-    expect(w.lastAnswer).toEqual({ type: 'error', code: 'requestTerminated' });
-    expect(w.server.conv.move).toBeNull();
-    w = play(w, { t: 'reply', n: 0 }, { t: 'reply', n: 0 });
-    expect(w.devices.A.ops.every((o) => o.closed)).toBe(true);
-    finish(w);
-  });
+  add(
+    'C8: a move request that arrives after its revoke is terminated',
+    NONE,
+    idle,
+    act({ t: 'moveBack', d: 'A' }),
+    drive('A'),
+    act({ t: 'cancelMove', d: 'A' }),
+    drive('A'),
+    serve(1),
+    serve(0),
+    eq('answer', { type: 'error', code: 'requestTerminated' }),
+    eq('server.move', null),
+    reply(0),
+    reply(0),
+    see({ A: { allClosed: true } }),
+  );
 
-  add('C9: a handoff that arrives after its revoke and a delete creates nothing', () => {
-    let w = play(localWithHeld(['M1']), { t: 'toCloud', d: 'A', folder: false }, { t: 'drive', d: 'A' }, { t: 'cancelToCloud', d: 'A' }, { t: 'deleteConversation', d: 'A' });
-    w = play(w, { t: 'drive', d: 'A' }, { t: 'serve', n: 1 }, { t: 'reply', n: 0 });
-    expect(w.devices.A.held.map((h) => h.messageId)).toEqual(['M1']);
-    w = rpc(w, 'A');
-    w = play(w, { t: 'serve', n: 0 });
-    expect(w.lastAnswer).toEqual({ type: 'error', code: 'requestTerminated' });
-    expect(w.server.conv.inputs).toEqual([]);
-    expect(w.server.conv.run).toBeNull();
-    expect(w.devices.A.copy).toBeNull();
-    finish(w);
-  });
+  add(
+    'C9: a handoff that arrives after its revoke and a delete creates nothing',
+    local('M1'),
+    act({ t: 'toCloud', d: 'A', folder: false }),
+    drive('A'),
+    act({ t: 'cancelToCloud', d: 'A' }),
+    act({ t: 'deleteConversation', d: 'A' }),
+    drive('A'),
+    serve(1),
+    reply(0),
+    see({ A: { held: [{ messageId: 'M1' }] } }),
+    x('A'),
+    serve(0),
+    eq('answer', { type: 'error', code: 'requestTerminated' }),
+    eq('server.inputOrder', []),
+    eq('server.run', null),
+    eq('A.copy', null),
+  );
 
-  add('C10: removing the computer that asked for a move back frees the conversation', () => {
-    let w = play(downloadPackage(idle(), 'A'), removeDevice('A'));
-    expect(w.server.conv.move).toBeNull();
-    expect(w.server.conv.closedMoves[0].end).toBe('superseded');
-    w = rpc(play(look(w, 'B'), followUp('B')), 'B');
-    expect(okOf(w).outcome.result).toBe('accepted');
-    w = runToEnd(w);
-    expect(input(w, lastMessage(w, 'B')).state).toBe('done');
-    finish(w);
-  });
+  add(
+    'C10: removing the computer that asked for a move back frees the conversation',
+    NONE,
+    idle,
+    downloadPackage('A'),
+    removeDevice('A'),
+    eq('server.move', null),
+    see({ server: { closedMoves: [{ end: 'superseded' }] } }),
+    look('B'),
+    followUp('B', '$n'),
+    x('B'),
+    okIs({ result: 'accepted' }),
+    runToEnd,
+    see({ server: { inputs: { $n: { state: 'done' } } } }),
+  );
 
-  add('C11: revoking an offered input ends the move back, and the input runs once, on its sender', () => {
-    let w = downloadPackage(look(createdLost(), 'B'), 'B');
-    expect(input(w, M).state).toBe('offered');
-    w = rpc(play(w, { t: 'runHere', d: 'A' }), 'A');
-    expect(okOf(w).outcome.revoke).toBe('withdrawn');
-    expect(openOp(w, 'A', 'localRun').state).toBe('permit');
-    w = play(w, { t: 'localStart', d: 'A' }, { t: 'localFinish', d: 'A' });
-    w = rpc(w, 'B');
-    expect(okOf(w).outcome.move).toBe('superseded');
-    expect(input(w, M).state).toBe('withdrawn');
-    const end = finish(w);
-    expect(starts(end, M)).toBe(1);
-    expect(end.devices.A.execs[M]).toBe(1);
-  });
+  add(
+    'C11: revoking an offered input ends the move back, and the input runs once, on its sender',
+    NONE,
+    createdLost,
+    look('B'),
+    downloadPackage('B'),
+    see({ server: { inputs: { $M: { state: 'offered' } } } }),
+    act({ t: 'runHere', d: 'A' }),
+    x('A'),
+    okIs({ revoke: 'withdrawn' }),
+    see({ A: { open: { localRun: { state: 'permit' } } } }),
+    act({ t: 'localStart', d: 'A' }),
+    act({ t: 'localFinish', d: 'A' }),
+    x('B'),
+    okIs({ move: 'superseded' }),
+    see({ server: { inputs: { $M: { state: 'withdrawn' } } } }),
+    settle,
+    eq('starts.$M', 1),
+    eq('A.execs.$M', 1),
+  );
 
-  add('C12: a withdrawn input stays withdrawn when the move back is cancelled or expires', () => {
-    const revoked = rpc(play(downloadPackage(look(createdLost(), 'B'), 'B'), { t: 'runHere', d: 'A' }), 'A');
-    const cancelled = rpc(play(revoked, { t: 'cancelMove', d: 'B' }), 'B');
-    expect(okOf(cancelled).outcome.move).toBe('superseded');
-    expect(input(cancelled, M)).toMatchObject({ state: 'withdrawn', freshStarts: 0 });
-    const expired = play(revoked, advance(DAY));
-    expect(input(expired, M)).toMatchObject({ state: 'withdrawn', freshStarts: 0 });
-    expect(input(finish(cancelled), M).freshStarts).toBe(0);
-    expect(input(finish(expired), M).freshStarts).toBe(0);
-  });
+  add(
+    'C12: a withdrawn input stays withdrawn when the move back is cancelled or expires',
+    NONE,
+    createdLost,
+    look('B'),
+    downloadPackage('B'),
+    act({ t: 'runHere', d: 'A' }),
+    x('A'),
+    branch(
+      act({ t: 'cancelMove', d: 'B' }),
+      x('B'),
+      okIs({ move: 'superseded' }),
+      see({ server: { inputs: { $M: { state: 'withdrawn', freshStarts: 0 } } } }),
+      settle,
+      see({ server: { inputs: { $M: { freshStarts: 0 } } } }),
+    ),
+    branch(advance(DAY), see({ server: { inputs: { $M: { state: 'withdrawn', freshStarts: 0 } } } }), settle, see({ server: { inputs: { $M: { freshStarts: 0 } } } })),
+  );
 
-  add('C13: revoking a create with `always` keeps a conversation in which another computer set a goal', () => {
-    let w = play(createdLost(), ev('takeSlot'), ev('grant'));
-    w = play(w, raw('B', { kind: 'goalSet', requestId: 'g1', messageId: 'G' }));
-    expect(okOf(w).outcome.result).toBe('accepted');
-    w = rpc(play(w, { t: 'deleteConversation', d: 'A' }), 'A');
-    expect(okOf(w).outcome).toMatchObject({ revoke: 'committed', conversation: 'kept' });
-    expect(w.server.conv.goal).toBe('set');
-    expect(w.server.conv.writer.at).toBe('cloud');
-    expect(w.devices.A.copy?.linked).toBe(true);
-    finish(w);
-  });
+  add(
+    'C13: revoking a create with `always` keeps a conversation in which another computer set a goal',
+    NONE,
+    createdLost,
+    ev('takeSlot'),
+    ev('grant'),
+    raw('B', { kind: 'goalSet', requestId: 'g1', messageId: 'G' }),
+    okIs({ result: 'accepted' }),
+    act({ t: 'deleteConversation', d: 'A' }),
+    x('A'),
+    okIs({ revoke: 'committed', conversation: 'kept' }),
+    see({ server: { goal: 'set', writer: { at: 'cloud' } }, A: { copy: { linked: true } } }),
+  );
 
-  add('C14: a paused queue waits for the user and then starts every input once, in order', () => {
-    let w = play(twoQueued(), raw('B', { kind: 'pause', requestId: 'p1' }));
-    expect(w.server.conv.run).toBeNull();
-    expect(step(w, ev('takeSlot'))).toBeNull();
-    expect(input(w, 'M1').state).toBe('queued');
-    expect(input(finish(w), 'M1').state).toBe('queued');
-    w = play(w, raw('B', { kind: 'continue', requestId: 'c1' }));
-    w = runToEnd(runToEnd(w));
-    expect(w.server.conv.ledger).toEqual(['M1', 'M2']);
-    expect([input(w, 'M1').freshStarts, input(w, 'M2').freshStarts]).toEqual([1, 1]);
-    finish(w);
-  });
+  add(
+    'C14: a paused queue waits for the user and then starts every input once, in order',
+    local('M1', 'M2'),
+    twoQueued,
+    raw('B', { kind: 'pause', requestId: 'p1' }),
+    eq('server.run', null),
+    unavailable({ t: 'event', event: { type: 'takeSlot' } }),
+    see({ server: { inputs: { M1: { state: 'queued' } } } }),
+    branch(settle, see({ server: { inputs: { M1: { state: 'queued' } } } })),
+    raw('B', { kind: 'continue', requestId: 'c1' }),
+    runToEnd,
+    runToEnd,
+    see({ server: { ledger: ['M1', 'M2'], inputs: { M1: { freshStarts: 1 }, M2: { freshStarts: 1 } } } }),
+  );
 
-  add('C15: revoking a send that never started leaves the run of a later message alone', () => {
-    let w = rpc(play(idle(), followUp('A')), 'A');
-    const m = lastMessage(w, 'A');
-    w = play(w, ev('takeSlot'), ev('prepFail'));
-    w = rpc(play(look(w, 'B'), followUp('B')), 'B');
-    const n = lastMessage(w, 'B');
-    w = look(play(w, ev('takeSlot'), ev('grant')), 'A');
-    expect(w.devices.A.copy?.inputs.find((i) => i.runLive)?.messageId).toBe(n);
-    w = rpc(play(w, { t: 'returnInput', d: 'A', messageId: m }), 'A');
-    expect(okOf(w).outcome.revoke).toBe('withdrawn');
-    expect(w.server.conv.run).toEqual({ messageId: n, phase: 'running' });
-    finish(w);
-  });
+  add(
+    'C15: revoking a send that never started leaves the run of a later message alone',
+    NONE,
+    idle,
+    followUp('A', '$m'),
+    x('A'),
+    ev('takeSlot'),
+    ev('prepFail'),
+    look('B'),
+    followUp('B', '$n'),
+    x('B'),
+    ev('takeSlot'),
+    ev('grant'),
+    look('A'),
+    eq('A.copy.run', '$n'),
+    act({ t: 'returnInput', d: 'A', messageId: '$m' }),
+    x('A'),
+    okIs({ revoke: 'withdrawn' }),
+    see({ server: { run: { messageId: '$n', phase: 'running' } } }),
+  );
 
-  add('C16: the second of two move requests gets a recorded refusal, also when repeated', () => {
-    let w = play(look(idle(), 'B'), { t: 'moveBack', d: 'A' }, { t: 'moveBack', d: 'B' });
-    w = askLost(rpc(w, 'A'), 'B');
-    const refusal = okOf(w).outcome;
-    expect(refusal).toMatchObject({ result: 'refused', reason: 'moving' });
-    w = rpc(w, 'B');
-    expect(okOf(w)).toMatchObject({ replayed: true, outcome: refusal });
-    expect(anyOp(w, 'B', 'toDevice').closed).toBe(true);
-    finish(w);
-  });
+  add(
+    'C16: the second of two move requests gets a recorded refusal, also when repeated',
+    NONE,
+    idle,
+    look('B'),
+    act({ t: 'moveBack', d: 'A' }),
+    act({ t: 'moveBack', d: 'B' }),
+    x('A'),
+    lost('B'),
+    okIs({ result: 'refused', reason: 'moving' }),
+    save('refusal'),
+    x('B'),
+    see({ answer: { type: 'ok', replayed: true }, B: { first: { toDevice: { closed: true } } } }),
+    compare('refusal', 'answer.outcome', 'same'),
+  );
 
-  add('C17: a move back that fails resumes the held run and stays failed', () => {
-    let w = rpc(play(cloudTaskRunning(), { t: 'moveBack', d: 'A' }), 'A');
-    expect(w.server.conv.run?.phase).toBe('held');
-    const request = openOp(w, 'A', 'toDevice').requestId;
-    w = play(rpc(play(w, ev('moveReady')), 'A'), ev('moveFail'));
-    expect(w.server.conv.run?.phase).toBe('queued');
-    w = rpc(w, 'A');
-    expect(okOf(w).outcome.move).toBe('failed');
-    w = play(w, raw('A', { kind: 'revokeMove', requestId: 'again', targetRequestId: request }));
-    expect(okOf(w).outcome.move).toBe('failed');
-    w = play(w, ev('takeSlot'), ev('grant'), ev('runEnd'));
-    expect(input(w, M)).toMatchObject({ state: 'done', freshStarts: 1 });
-    finish(w);
-  });
+  add(
+    'C17: a move back that fails resumes the held run and stays failed',
+    NONE,
+    cloudTaskRunning,
+    act({ t: 'moveBack', d: 'A' }),
+    x('A'),
+    see({ server: { run: { phase: 'held' } } }),
+    bind('$move', 'A.open.toDevice.requestId'),
+    ev('moveReady'),
+    x('A'),
+    ev('moveFail'),
+    see({ server: { run: { phase: 'queued' } } }),
+    x('A'),
+    okIs({ move: 'failed' }),
+    raw('A', { kind: 'revokeMove', requestId: 'again', targetRequestId: '$move' }),
+    okIs({ move: 'failed' }),
+    ev('takeSlot'),
+    ev('grant'),
+    ev('runEnd'),
+    see({ server: { inputs: { $M: { state: 'done', freshStarts: 1 } } } }),
+  );
 
-  add('C18: a send during a move back waits and is refused once the conversation has left the cloud', () => {
-    let w = play(look(downloadPackage(idle(), 'A'), 'B'), followUp('B'));
-    const m = lastMessage(w, 'B');
-    w = ask(w, 'B');
-    expect(w.lastAnswer).toEqual({ type: 'error', code: 'busy' });
-    w = play(w, { t: 'reply', n: 0 });
-    expect(openOp(w, 'B', 'followUp').state).toBe('asked');
-    w = rpc(rpc(w, 'A'), 'A');
-    w = rpc(w, 'B');
-    expect(okOf(w).outcome).toMatchObject({ result: 'refused', reason: 'notInCloud' });
-    expect(w.server.conv.inputs.some((i) => i.messageId === m)).toBe(false);
-    expect(openOp(w, 'B', 'followUp').state).toBe('refused');
-    finish(w);
-  });
+  add(
+    'C18: a send during a move back waits and is refused once the conversation has left the cloud',
+    NONE,
+    idle,
+    downloadPackage('A'),
+    look('B'),
+    followUp('B', '$n'),
+    ask('B'),
+    eq('answer', { type: 'error', code: 'busy' }),
+    reply(0),
+    see({ B: { open: { followUp: { state: 'asked' } } } }),
+    completeMove('A'),
+    x('B'),
+    okIs({ result: 'refused', reason: 'notInCloud' }),
+    notSee({ server: { inputs: { $n: {} } } }),
+    see({ B: { open: { followUp: { state: 'refused' } } } }),
+  );
 
-  add('C19: a stop and a move back both hand over every waiting input', () => {
-    const stopped = rpc(play(twoQueued(), { t: 'stop', d: 'A' }), 'A');
-    expect(okOf(stopped).outcome.inputs).toEqual(['M1', 'M2']);
-    expect(stopped.server.conv.inputs.map((i) => [i.state, i.holder])).toEqual([['handed', 'A'], ['handed', 'A']]);
-    const moving = downloadPackage(look(twoQueued(), 'B'), 'B');
-    expect(moving.server.conv.move?.manifest).toEqual(['M1', 'M2']);
-    expect(openOp(moving, 'B', 'toDevice').manifest).toEqual(['M1', 'M2']);
-    finish(stopped);
-    finish(moving);
-  });
+  add(
+    'C19: a stop and a move back both hand over every waiting input',
+    local('M1', 'M2'),
+    twoQueued,
+    branch(
+      look('A'),
+      act({ t: 'stop', d: 'A' }),
+      x('A'),
+      eq('answer.outcome.inputs', given('M1', 'M2')),
+      see({ server: { inputs: { M1: { state: 'handed', holder: 'A' }, M2: { state: 'handed', holder: 'A' } } } }),
+      settle,
+    ),
+    branch(look('B'), downloadPackage('B'), eq('server.move.manifest', given('M1', 'M2')), eq('B.open.toDevice.manifest', given('M1', 'M2')), settle),
+  );
 
-  add('C20: an input whose preparation failed stays readable and can be withdrawn', () => {
-    let w = rpc(play(idle(), followUp('A')), 'A');
-    const m = lastMessage(w, 'A');
-    w = look(play(w, ev('takeSlot'), ev('prepFail')), 'A');
-    expect(input(w, m).state).toBe('unstarted');
-    expect(w.devices.A.copy?.inputs.find((i) => i.messageId === m)).toMatchObject({ state: 'unstarted', content: true });
-    w = rpc(play(w, { t: 'returnInput', d: 'A', messageId: m }), 'A');
-    expect(okOf(w).outcome.revoke).toBe('withdrawn');
-    expect(w.devices.A.returned.map((r) => r.messageId)).toEqual([m]);
-    finish(w);
-  });
+  add(
+    'C20: an input whose preparation failed stays readable and can be withdrawn',
+    NONE,
+    idle,
+    followUp('A', '$m'),
+    x('A'),
+    ev('takeSlot'),
+    ev('prepFail'),
+    look('A'),
+    see({ server: { inputs: { $m: { state: 'unstarted' } } }, A: { copy: { inputs: [{ messageId: '$m', state: 'unstarted', content: true }] } } }),
+    act({ t: 'returnInput', d: 'A', messageId: '$m' }),
+    x('A'),
+    okIs({ revoke: 'withdrawn' }),
+    see({ A: { returned: [{ messageId: '$m' }] } }),
+  );
 
-  add('C21: an input revoked while it was preparing never starts', () => {
-    let w = rpc(play(idle(), followUp('A')), 'A');
-    const m = lastMessage(w, 'A');
-    w = look(play(w, ev('takeSlot')), 'A');
-    expect(input(w, m).state).toBe('preparing');
-    w = rpc(play(w, { t: 'returnInput', d: 'A', messageId: m }), 'A');
-    expect(okOf(w).outcome.revoke).toBe('withdrawn');
-    expect(step(w, ev('grant'))).toBeNull();
-    expect(input(finish(w), m).freshStarts).toBe(0);
-  });
+  add(
+    'C21: an input revoked while it was preparing never starts',
+    NONE,
+    idle,
+    followUp('A', '$m'),
+    x('A'),
+    ev('takeSlot'),
+    look('A'),
+    see({ server: { inputs: { $m: { state: 'preparing' } } } }),
+    act({ t: 'returnInput', d: 'A', messageId: '$m' }),
+    x('A'),
+    okIs({ revoke: 'withdrawn' }),
+    unavailable({ t: 'event', event: { type: 'grant' } }),
+    settle,
+    see({ server: { inputs: { $m: { freshStarts: 0 } } } }),
+  );
 
-  add('C22: a snapshot read in parts is one version, and a write in between makes the copy read again', () => {
-    let w = play(twoQueued(), { t: 'list', d: 'A' }, { t: 'read', d: 'A' });
-    expect(w.devices.A.reading?.received).toBe(1);
-    const version = w.devices.A.reading?.snapshot.version;
-    w = play(w, ev('takeSlot'), ev('grant'), ev('writeBegin'), ev('writeCommit'), { t: 'read', d: 'A' });
-    expect(w.devices.A.copy?.version).toEqual(version);
-    expect(w.devices.A.copy?.inputs.map((i) => i.messageId)).toEqual(['M1', 'M2']);
-    w = play(w, { t: 'list', d: 'A' });
-    expect(w.devices.A.listed?.now.contentRevision).toBeGreaterThan(version?.contentRevision ?? 0);
-    w = play(w, { t: 'read', d: 'A' });
-    expect(w.devices.A.copy?.ledger).toEqual(['M1']);
-    finish(w);
-  });
+  add(
+    'C22: a snapshot read in parts is one version, and a write in between makes the copy read again',
+    NONE,
+    idle,
+    largeFollowUp('A', '$m'),
+    x('A'),
+    sync('B', 'list'),
+    sync('B', 'read'),
+    see({ B: { reading: { received: 1 } } }),
+    save('reading'),
+    ev('takeSlot'),
+    ev('grant'),
+    write,
+    sync('B', 'read'),
+    compare('reading', 'B.copy.version', 'same', 'B.reading.version'),
+    see({ B: { copy: { inputs: [{ messageId: '$m' }] } } }),
+    sync('B', 'list'),
+    compare('reading', 'B.listed.contentRevision', 'greater', 'B.reading.version.contentRevision'),
+    sync('B', 'read'),
+    eq('B.copy.ledger', ['$M', '$m']),
+  );
 
-  add('C23: a tool result that changes no message count still changes the content version', () => {
-    let w = look(play(cloudTaskRunning(), ev('writeBegin'), ev('writeCommit')), 'A');
-    const version = w.devices.A.copy?.version;
-    expect(version).toEqual({ seq: w.server.conv.seq, contentRevision: w.server.conv.contentRevision });
-    w = play(w, ev('writeBegin'), ev('writeCommit'));
-    expect(w.server.conv.ledger).toEqual([M]);
-    expect(w.server.conv.contentRevision).toBeGreaterThan(version?.contentRevision ?? 0);
-    w = play(w, { t: 'list', d: 'A' }, { t: 'read', d: 'A' });
-    expect(w.devices.A.copy?.version?.contentRevision).toBe(w.server.conv.contentRevision);
-    finish(w);
-  });
+  add(
+    'C23: a tool result that changes no message count still changes the content version',
+    NONE,
+    cloudTaskRunning,
+    write,
+    look('A'),
+    save('read'),
+    compare('read', 'A.copy.version.seq', 'same', 'server.seq'),
+    compare('read', 'A.copy.version.contentRevision', 'same', 'server.contentRevision'),
+    write,
+    eq('server.ledger', ['$M']),
+    compare('read', 'server.contentRevision', 'greater', 'A.copy.version.contentRevision'),
+    sync('A', 'list'),
+    sync('A', 'read'),
+    save('again'),
+    compare('again', 'A.copy.version.contentRevision', 'same', 'server.contentRevision'),
+  );
 
-  /** A moved the conversation back together with a message that had not started. */
-  function movedBackWithMessage(): { world: World; m: string } {
-    const sent = rpc(play(idle(), followUp('A')), 'A');
-    const m = lastMessage(sent, 'A');
-    const world = moveBack(sent, 'A');
-    expect(openOpCount(world, 'A')).toBe(0);
-    expect(world.devices.A.copy?.installedPackage).toBe(world.server.conv.closedMoves[0].packageVersion);
-    expect(world.devices.A.held.map((h) => h.messageId)).toEqual([m]);
-    return { world, m };
-  }
+  /** A moved the conversation back together with a message `$m` that had not started. */
+  const movedBackWithMessage: Step[] = [
+    ...idle,
+    ...followUp('A', '$m'),
+    x('A'),
+    ...moveBack('A'),
+    see({ A: { openList: [], held: [{ messageId: '$m' }] } }),
+    save('moved'),
+    compare('moved', 'A.copy.installedPackage', 'same', 'server.closedMoves.0.packageVersion'),
+  ];
 
-  function openOpCount(w: World, d: DeviceId): number {
-    return w.devices[d].ops.filter((o) => !o.closed).length;
-  }
+  add(
+    'C24: a handed input given back with the conversation runs once, in the cloud',
+    NONE,
+    movedBackWithMessage,
+    act({ t: 'toCloud', d: 'A', folder: false }),
+    x('A'),
+    see({ server: { inputs: { $m: { state: 'queued', holder: null, hasBody: true } } } }),
+    runToEnd,
+    settle,
+    eq('starts.$m', 1),
+    eq('A.execs', {}),
+  );
 
-  add('C24: a handed input given back with the conversation runs once, in the cloud', () => {
-    const { world, m } = movedBackWithMessage();
-    let w = rpc(play(world, { t: 'toCloud', d: 'A', folder: false }), 'A');
-    expect(input(w, m)).toMatchObject({ state: 'queued', holder: null, hasBody: true });
-    w = runToEnd(w);
-    const end = finish(w);
-    expect(starts(end, m)).toBe(1);
-    expect(end.devices.A.execs).toEqual({});
-  });
+  add(
+    'C25: a handed input that ran on the computer is done when the conversation goes back',
+    NONE,
+    movedBackWithMessage,
+    act({ t: 'dispatchHeld', d: 'A' }),
+    act({ t: 'localStart', d: 'A' }),
+    act({ t: 'localFinish', d: 'A' }),
+    act({ t: 'toCloud', d: 'A', folder: false }),
+    x('A'),
+    see({ server: { inputs: { $m: { state: 'done' } } } }),
+    settle,
+    eq('starts.$m', 1),
+  );
 
-  add('C25: a handed input that ran on the computer is done when the conversation goes back', () => {
-    const { world, m } = movedBackWithMessage();
-    let w = play(world, { t: 'dispatchHeld', d: 'A' }, { t: 'localStart', d: 'A' }, { t: 'localFinish', d: 'A' });
-    w = rpc(play(w, { t: 'toCloud', d: 'A', folder: false }), 'A');
-    expect(input(w, m).state).toBe('done');
-    expect(starts(finish(w), m)).toBe(1);
-  });
-
-  add('C26: a create repeated before and after its receipt expired finds the conversation deleted', () => {
-    let w = rpc(play(look(createdLost(), 'B'), { t: 'deleteConversation', d: 'B' }), 'B');
-    const op = anyOp(w, 'A', 'createTask');
-    w = rpc(w, 'A');
-    expect(okOf(w).now.deleted).toBe(true);
-    w = play(w, advance(25 * HOUR), raw('A', { kind: 'create', requestId: op.requestId, messageId: M, digest: M }));
-    expect(okOf(w)).toMatchObject({ replayed: true, now: { deleted: true } });
-    w = play(w, { t: 'list', d: 'A' });
+  add(
+    'C26: a create repeated before and after its receipt expired finds the conversation deleted',
+    NONE,
+    createdLost,
+    look('B'),
+    act({ t: 'deleteConversation', d: 'B' }),
+    x('B'),
+    bind('$create', 'A.first.createTask.requestId'),
+    x('A'),
+    see({ answer: { type: 'ok', now: { deleted: true } } }),
+    advance(25 * HOUR),
+    raw('A', { kind: 'create', requestId: '$create', messageId: '$M', digest: '$M' }),
+    see({ answer: { type: 'ok', replayed: true, now: { deleted: true } } }),
+    sync('A', 'list'),
     // The cloud list has no task; the message stays in a conversation of this computer alone.
-    expect(w.devices.A.listed?.exists).toBe(false);
-    expect(w.devices.A.copy).toMatchObject({ linked: false, writable: true });
-    expect(w.devices.A.messages[0].mark).toBe('notRun');
-    finish(w);
-  });
+    see({ A: { listed: { exists: false }, copy: { linked: false, writable: true } } }),
+    eq('A.messages.0.mark', 'notRun'),
+  );
 
-  add('C27: a new conversation is synced, synced again and handed to the cloud', () => {
-    let w = play(localWithHeld([]), { t: 'mirror', d: 'A' });
-    expect(w.server.conv.writer).toMatchObject({ at: 'device', device: 'A', valid: true });
-    w = play(w, { t: 'mirror', d: 'A' });
-    expect(w.server.conv.writer).toMatchObject({ at: 'device', device: 'A', valid: true });
-    w = rpc(play(w, { t: 'toCloud', d: 'A', folder: false }), 'A');
-    expect(okOf(w).outcome.result).toBe('accepted');
-    expect(w.server.conv.writer).toEqual({ at: 'cloud', fromBackup: false });
-    finish(w);
-  });
+  add(
+    'C27: a new conversation is synced, synced again and handed to the cloud',
+    local(),
+    sync('A', 'mirror'),
+    see({ server: { writer: { at: 'device', device: 'A', valid: true } } }),
+    sync('A', 'mirror'),
+    see({ server: { writer: { at: 'device', device: 'A', valid: true } } }),
+    act({ t: 'toCloud', d: 'A', folder: false }),
+    x('A'),
+    okIs({ result: 'accepted' }),
+    eq('server.writer', { at: 'cloud', fromBackup: false }),
+  );
 
   /** A backup taken while the conversation was in the cloud is restored after A moved it back. */
-  function restoredAfterMoveBack(): World {
-    const w = moveBack(play(idle(), ev('backup')), 'A');
-    return play(w, ev('restore'), connect('A', 'home'), connect('B', 'home'));
-  }
+  const restoredAfterMoveBack: Step[] = [...idle, ev('backup'), ...moveBack('A'), ev('restore'), connect('A', 'home'), connect('B', 'home')];
 
-  add('C28: after a restore, a reclaim and a move back of another computer exclude each other', () => {
-    const packed = downloadPackage(look(restoredAfterMoveBack(), 'B'), 'B');
-    expect(packed.server.conv.writer).toEqual({ at: 'cloud', fromBackup: true });
+  add(
+    'C28: after a restore, a reclaim and a move back of another computer exclude each other',
+    NONE,
+    restoredAfterMoveBack,
+    look('B'),
+    downloadPackage('B'),
+    eq('server.writer', { at: 'cloud', fromBackup: true }),
+    branch(
+      sync('A', 'list'),
+      sync('A', 'reclaim'),
+      see({ server: { closedMoves: [{ device: 'B', end: 'superseded' }] } }),
+      x('B'),
+      okIs({ move: 'superseded' }),
+      see({ server: { writer: { at: 'device', device: 'A', valid: true } } }),
+      settle,
+    ),
+    branch(
+      completeMove('B'),
+      raw('A', { kind: 'reclaim', requestId: 'late' }),
+      okIs({ place: 'elsewhere' }),
+      see({ server: { writer: { at: 'device', device: 'B', valid: true } } }),
+      settle,
+    ),
+  );
 
-    let first = play(packed, { t: 'list', d: 'A' }, { t: 'reclaim', d: 'A' });
-    expect(first.server.conv.closedMoves.map((m) => m.end)).toContain('superseded');
-    first = rpc(first, 'B');
-    expect(okOf(first).outcome.move).toBe('superseded');
-    expect(first.server.conv.writer).toMatchObject({ at: 'device', device: 'A', valid: true });
-    finish(first);
+  add(
+    'C29: a create withdrawn after another computer deleted the conversation runs once, here',
+    NONE,
+    createdLost,
+    look('B'),
+    act({ t: 'deleteConversation', d: 'B' }),
+    x('B'),
+    act({ t: 'runHere', d: 'A' }),
+    x('A'),
+    see({ answer: { type: 'ok', outcome: { revoke: 'withdrawn' }, now: { deleted: true } } }),
+    act({ t: 'localStart', d: 'A' }),
+    act({ t: 'localFinish', d: 'A' }),
+    settle,
+    eq('starts.$M', 1),
+    eq('A.execs.$M', 1),
+  );
 
-    let second = rpc(rpc(packed, 'B'), 'B');
-    second = play(second, raw('A', { kind: 'reclaim', requestId: 'late' }));
-    expect(okOf(second).outcome.place).toBe('elsewhere');
-    expect(second.server.conv.writer).toMatchObject({ at: 'device', device: 'B', valid: true });
-    finish(second);
-  });
+  add(
+    'C30: a delete that arrives after another computer took the conversation is refused',
+    NONE,
+    idle,
+    look('B'),
+    downloadPackage('B'),
+    act({ t: 'deleteConversation', d: 'A' }),
+    drive('A'),
+    completeMove('B'),
+    serve(0),
+    see({ answer: { type: 'ok', outcome: { deletion: 'refused' }, now: { writer: 'other', deleted: false } } }),
+    reply(0),
+    see({ server: { writer: { at: 'device', device: 'B' } }, A: { copy: { linked: true, writable: false } } }),
+  );
 
-  add('C29: a create withdrawn after another computer deleted the conversation runs once, here', () => {
-    let w = rpc(play(look(createdLost(), 'B'), { t: 'deleteConversation', d: 'B' }), 'B');
-    w = rpc(play(w, { t: 'runHere', d: 'A' }), 'A');
-    expect(okOf(w)).toMatchObject({ outcome: { revoke: 'withdrawn' }, now: { deleted: true } });
-    w = play(w, { t: 'localStart', d: 'A' }, { t: 'localFinish', d: 'A' });
-    const end = finish(w);
-    expect(starts(end, M)).toBe(1);
-    expect(end.devices.A.execs[M]).toBe(1);
-  });
+  add(
+    'C31: removing the computer a restored backup placed the conversation on returns it to the cloud',
+    NONE,
+    idle,
+    moveBack('A'),
+    ev('backup'),
+    ev('restore'),
+    connect('A', 'home'),
+    connect('B', 'home'),
+    eq('server.writer', { at: 'device', device: 'A', valid: false, fromBackup: true }),
+    look('B'),
+    save('placed'),
+    removeDevice('A'),
+    eq('server.writer', { at: 'cloud', fromBackup: true }),
+    compare('placed', 'server.seq', 'greater'),
+    sync('B', 'list'),
+    sync('B', 'read'),
+    save('read'),
+    compare('read', 'B.copy.version.seq', 'same', 'server.seq'),
+  );
 
-  add('C30: a delete that arrives after another computer took the conversation is refused', () => {
-    let w = downloadPackage(look(idle(), 'B'), 'B');
-    w = play(w, { t: 'deleteConversation', d: 'A' }, { t: 'drive', d: 'A' });
-    w = rpc(rpc(w, 'B'), 'B');
-    w = play(w, { t: 'serve', n: 0 });
-    expect(okOf(w)).toMatchObject({ outcome: { deletion: 'refused' }, now: { writer: 'other', deleted: false } });
-    w = play(w, { t: 'reply', n: 0 });
-    expect(w.server.conv.writer).toMatchObject({ at: 'device', device: 'B' });
-    expect(w.devices.A.copy).toMatchObject({ linked: true, writable: false });
-    finish(w);
-  });
+  add(
+    'C32: a send whose request never arrived uploads its attachments again after they expired',
+    NONE,
+    idle,
+    followUp('A', '$m', true),
+    x('A'),
+    bind('$send', 'A.open.followUp.requestId'),
+    bind('$firstUpload', 'A.open.followUp.beginRequestId'),
+    drive('A'),
+    act({ t: 'loseRequest', n: 0 }),
+    advance(WEEK),
+    eq('server.uploads', []),
+    ask('A'),
+    eq('answer', { type: 'error', code: 'attachmentsGone' }),
+    reply(0),
+    see({ A: { open: { followUp: { requestId: '$send', state: 'prepared' } } } }),
+    notSee({ A: { open: { followUp: { beginRequestId: '$firstUpload' } } } }),
+    // The new upload starts once the server has answered the release of the first one.
+    unavailable({ t: 'drive', d: 'A' }),
+    upload('A'),
+    x('A'),
+    x('A'),
+    okIs({ result: 'accepted' }),
+    runToEnd,
+    settle,
+    eq('starts.$m', 1),
+  );
 
-  add('C31: removing the computer a restored backup placed the conversation on returns it to the cloud', () => {
-    let w = play(moveBack(idle(), 'A'), ev('backup'), ev('restore'), connect('A', 'home'), connect('B', 'home'));
-    expect(w.server.conv.writer).toEqual({ at: 'device', device: 'A', valid: false, fromBackup: true });
-    w = look(w, 'B');
-    const seq = w.server.conv.seq;
-    w = play(w, removeDevice('A'));
-    expect(w.server.conv.writer).toEqual({ at: 'cloud', fromBackup: true });
-    expect(w.server.conv.seq).toBeGreaterThan(seq);
-    w = play(w, { t: 'list', d: 'B' });
-    expect(step(w, { t: 'read', d: 'B' })?.devices.B.copy?.version?.seq).toBe(w.server.conv.seq);
-    finish(w);
-  });
+  add(
+    'C32: an accepted send repeats its answer after its attachments would have expired',
+    NONE,
+    idle,
+    followUp('A', '$m', true),
+    x('A'),
+    lost('A'),
+    okIs({ result: 'accepted' }),
+    advance(WEEK),
+    ask('A'),
+    see({ answer: { type: 'ok', replayed: true, outcome: { result: 'accepted' } } }),
+    eq('server.uploads', [{ conversation: 'this', messageId: '$m', used: true }]),
+  );
 
-  add('C32: a send whose request never arrived uploads its attachments again after they expired', () => {
-    let w = rpc(play(idle(), followUp('A', true)), 'A');
-    const m = lastMessage(w, 'A');
-    const request = openOp(w, 'A', 'followUp').requestId;
-    const firstUpload = openOp(w, 'A', 'followUp').beginRequestId;
-    w = play(w, { t: 'drive', d: 'A' }, { t: 'loseRequest', n: 0 }, advance(WEEK));
-    expect(w.server.uploads).toEqual([]);
-    w = ask(w, 'A');
-    expect(w.lastAnswer).toEqual({ type: 'error', code: 'attachmentsGone' });
-    w = play(w, { t: 'reply', n: 0 });
-    expect(openOp(w, 'A', 'followUp')).toMatchObject({ requestId: request, state: 'prepared' });
-    expect(openOp(w, 'A', 'followUp').beginRequestId).not.toBe(firstUpload);
-    w = rpc(rpc(w, 'A'), 'A');
-    expect(okOf(w).outcome.result).toBe('accepted');
-    const end = finish(runToEnd(w));
-    expect(starts(end, m)).toBe(1);
-  });
+  add(
+    'C33: attachments published for a message that is revoked unsent are removed, and only those',
+    NONE,
+    idle,
+    followUp('A', '$m', true),
+    drive('A'),
+    act({ t: 'returnOp', d: 'A' }),
+    x('A'),
+    okIs({ revoke: 'neverReceived' }),
+    serve(0),
+    eq('answer', { type: 'error', code: 'requestTerminated' }),
+    eq('server.uploads', []),
+    eq('server.otherFiles', ['other0']),
+    see({ A: { returned: [{ messageId: '$m', attachments: true, attachmentsComplete: true }] } }),
+  );
 
-  add('C32: an accepted send repeats its answer after its attachments would have expired', () => {
-    let w = rpc(play(idle(), followUp('A', true)), 'A');
-    w = askLost(w, 'A');
-    expect(okOf(w).outcome.result).toBe('accepted');
-    w = ask(play(w, advance(WEEK)), 'A');
-    expect(okOf(w)).toMatchObject({ replayed: true, outcome: { result: 'accepted' } });
-    expect(w.server.uploads.filter((u) => u.used)).toHaveLength(1);
-    finish(w);
-  });
+  add(
+    'C34: a revoke answered `withdrawn` is carried out again on a restored backup',
+    NONE,
+    createdLost,
+    ev('backup'),
+    act({ t: 'runHere', d: 'A' }),
+    x('A'),
+    okIs({ revoke: 'withdrawn' }),
+    act({ t: 'localStart', d: 'A' }),
+    act({ t: 'localFinish', d: 'A' }),
+    ev('restore'),
+    see({ server: { inputs: { $M: { state: 'withdrawn', freshStarts: 0 } }, run: null } }),
+    settle,
+    see({ server: { inputs: { $M: { freshStarts: 0 } } } }),
+  );
 
-  add('C33: attachments published for a message that is revoked unsent are removed, and only those', () => {
-    let w = play(idle(), followUp('A', true), { t: 'drive', d: 'A' }, { t: 'returnOp', d: 'A' });
-    w = rpc(w, 'A');
-    expect(okOf(w).outcome.revoke).toBe('neverReceived');
-    w = play(w, { t: 'serve', n: 0 });
-    expect(w.lastAnswer).toEqual({ type: 'error', code: 'requestTerminated' });
-    expect(w.server.uploads).toEqual([]);
-    expect(w.server.sharedFolderOtherFiles).toBe(1);
-    expect(w.devices.A.returned).toMatchObject([{ attachments: true, attachmentsComplete: true }]);
-    finish(w);
-  });
-
-  add('C34: a revoke answered `withdrawn` is carried out again on a restored backup', () => {
-    let w = play(createdLost(), ev('backup'));
-    w = rpc(play(w, { t: 'runHere', d: 'A' }), 'A');
-    expect(okOf(w).outcome.revoke).toBe('withdrawn');
-    w = play(w, { t: 'localStart', d: 'A' }, { t: 'localFinish', d: 'A' }, ev('restore'));
-    expect(input(w, M)).toMatchObject({ state: 'withdrawn', freshStarts: 0 });
-    expect(w.server.conv.run).toBeNull();
-    expect(input(finish(w), M).freshStarts).toBe(0);
-  });
-
-  add('C35: two large messages that never started are read whole, in several parts', () => {
-    let w = rpc(play(idle(), followUp('A')), 'A');
-    const m = lastMessage(w, 'A');
-    w = rpc(play(play(w, ev('takeSlot'), ev('prepFail')), followUp('A')), 'A');
-    const n = lastMessage(w, 'A');
-    w = play(w, ev('takeSlot'), ev('prepFail'), { t: 'list', d: 'B' }, { t: 'read', d: 'B' });
-    expect(w.devices.B.reading?.snapshot.chunks).toBe(2);
-    expect(w.devices.B.copy).toBeNull();
-    w = play(w, { t: 'read', d: 'B' });
-    expect(w.devices.B.copy?.inputs.map((i) => [i.messageId, i.state, i.content])).toEqual([[m, 'unstarted', true], [n, 'unstarted', true]]);
-    finish(w);
-  });
+  add(
+    'C35: two large messages that never started are read whole, in several parts',
+    NONE,
+    idle,
+    largeFollowUp('A', '$m'),
+    x('A'),
+    ev('takeSlot'),
+    ev('prepFail'),
+    largeFollowUp('A', '$n'),
+    x('A'),
+    ev('takeSlot'),
+    ev('prepFail'),
+    sync('B', 'list'),
+    sync('B', 'read'),
+    // Each large message travels in a part of its own, after the part with everything else.
+    see({ B: { reading: { chunks: 3 }, copy: null } }),
+    sync('B', 'read'),
+    eq('B.copy', null),
+    sync('B', 'read'),
+    see({
+      B: {
+        copy: {
+          inputs: [
+            { messageId: '$m', state: 'unstarted', content: true },
+            { messageId: '$n', state: 'unstarted', content: true },
+          ],
+        },
+      },
+    }),
+  );
 });
 
 group('counterexamples the fifth review found missing', () => {
-  add('an input that ran before another computer deleted the conversation offers no second run', () => {
-    let w = rpc(play(look(runToEnd(createdLost()), 'B'), { t: 'deleteConversation', d: 'B' }), 'B');
-    w = rpc(play(w, { t: 'runHere', d: 'A' }), 'A');
-    expect(okOf(w)).toMatchObject({ outcome: { revoke: 'committed', conversation: 'removed' }, now: { deleted: true } });
-    expect(w.devices.A.messages[0].mark).toBe('cloud');
-    expect(w.devices.A.ops.some((o) => o.kind === 'localRun')).toBe(false);
-    expect(step(w, { t: 'runHere', d: 'A' })).toBeNull();
-    expect(starts(finish(w), M)).toBe(1);
-  });
+  add(
+    'an input that ran before another computer deleted the conversation offers no second run',
+    NONE,
+    createdLost,
+    runToEnd,
+    look('B'),
+    act({ t: 'deleteConversation', d: 'B' }),
+    x('B'),
+    act({ t: 'runHere', d: 'A' }),
+    x('A'),
+    see({ answer: { type: 'ok', outcome: { revoke: 'committed', conversation: 'removed' }, now: { deleted: true } } }),
+    eq('A.messages.0.mark', 'cloud'),
+    notSee({ A: { first: { localRun: {} } } }),
+    unavailable({ t: 'runHere', d: 'A' }),
+    settle,
+    eq('starts.$M', 1),
+  );
 
-  add('a create answered while its computer was closed links the conversation another computer took', () => {
-    let w = moveBack(look(createdLost(), 'B'), 'B');
-    w = step(w, { t: 'quit', d: 'A' }) ?? w;
-    w = rpc(w, 'A');
-    expect(okOf(w)).toMatchObject({ replayed: true, now: { writer: 'other' } });
-    expect(w.devices.A.copy).toMatchObject({ linked: true, writable: false });
-    expect(w.devices.A.messages[0].mark).toBe('elsewhere');
-    expect(finish(w).devices.A.execs).toEqual({});
-  });
+  add(
+    'a create answered as the application closes links the conversation another computer took',
+    NONE,
+    createdLost,
+    look('B'),
+    moveBack('B'),
+    // The answer arrives and its conclusion is saved; the application closes before the copy is linked.
+    ask('A'),
+    act({ t: 'replyQuit', n: 0 }),
+    see({ answer: { type: 'ok', replayed: true, now: { writer: 'other' } } }),
+    settle,
+    see({ A: { copy: { linked: true, writable: false } } }),
+    eq('A.messages.0.mark', 'elsewhere'),
+    eq('A.execs', {}),
+  );
 
-  add('a handoff accepted before another computer deleted the conversation leaves no cloud copy', () => {
-    let w = askLost(play(localWithHeld(['M1']), { t: 'toCloud', d: 'A', folder: false }), 'A');
-    w = rpc(play(look(w, 'B'), { t: 'deleteConversation', d: 'B' }), 'B');
-    w = rpc(w, 'A');
-    expect(okOf(w)).toMatchObject({ replayed: true, outcome: { result: 'accepted' }, now: { deleted: true } });
-    expect(w.devices.A.copy?.linked ?? false).toBe(false);
-    expect(input(finish(w), 'M1').freshStarts).toBe(0);
-  });
+  add(
+    'a handoff accepted before another computer deleted the conversation leaves no cloud copy',
+    local('M1'),
+    act({ t: 'toCloud', d: 'A', folder: false }),
+    lost('A'),
+    look('B'),
+    act({ t: 'deleteConversation', d: 'B' }),
+    x('B'),
+    x('A'),
+    see({ answer: { type: 'ok', replayed: true, outcome: { result: 'accepted' }, now: { deleted: true } } }),
+    notSee({ A: { copy: { linked: true } } }),
+    settle,
+    see({ server: { inputs: { M1: { freshStarts: 0 } } } }),
+  );
 
-  add('a cancel repeated after its answer was lost gets the same answer', () => {
-    let w = rpc(play(idle(), { t: 'moveBack', d: 'A' }), 'A');
-    w = askLost(play(w, { t: 'cancelMove', d: 'A' }), 'A');
-    expect(okOf(w).outcome.move).toBe('cancelled');
-    w = rpc(w, 'A');
-    expect(okOf(w).outcome.move).toBe('cancelled');
-    expect(w.devices.A.ops.every((o) => o.closed)).toBe(true);
-    finish(w);
-  });
+  add(
+    'a cancel repeated after its answer was lost gets the same answer',
+    NONE,
+    idle,
+    act({ t: 'moveBack', d: 'A' }),
+    x('A'),
+    act({ t: 'cancelMove', d: 'A' }),
+    lost('A'),
+    okIs({ move: 'cancelled' }),
+    x('A'),
+    okIs({ move: 'cancelled' }),
+    see({ A: { allClosed: true } }),
+  );
 
-  add('a message sent while another runs waits and is submitted once that run has ended', () => {
-    let w = ask(play(cloudTaskRunning(), followUp('A')), 'A');
-    const m2 = lastMessage(w, 'A');
-    expect(w.lastAnswer).toEqual({ type: 'error', code: 'busy' });
-    w = play(w, { t: 'reply', n: 0 });
-    expect(w.server.conv.inputs).toHaveLength(1);
-    w = play(w, ev('runEnd'));
-    w = runToEnd(rpc(w, 'A'));
-    const end = finish(w);
-    expect(starts(end, M)).toBe(1);
-    expect(starts(end, m2)).toBe(1);
-    expect(end.server.conv.ledger).toEqual([m2]);
-  });
+  add(
+    'a message sent while another runs waits and is submitted once that run has ended',
+    NONE,
+    cloudTaskRunning,
+    followUp('A', '$m'),
+    ask('A'),
+    eq('answer', { type: 'error', code: 'busy' }),
+    reply(0),
+    eq('server.inputOrder', ['$M']),
+    ev('runEnd'),
+    x('A'),
+    runToEnd,
+    settle,
+    see({ starts: { $M: 1, $m: 1 }, server: { ledger: ['$m'] } }),
+  );
 
-  add('a snapshot that was being read when the conversation was deleted is not installed', () => {
-    let w = play(twoQueued(), { t: 'list', d: 'B' }, { t: 'read', d: 'B' });
-    expect(w.devices.B.reading?.received).toBe(1);
-    w = rpc(play(w, { t: 'deleteConversation', d: 'A' }), 'A');
-    w = play(w, { t: 'read', d: 'B' });
-    expect(w.devices.B).toMatchObject({ copy: null, reading: null, knownDeleted: true });
-    expect(step(w, { t: 'read', d: 'B' })).toBeNull();
-    finish(w);
-  });
+  add(
+    'a snapshot that was being read when the conversation was deleted is not installed',
+    NONE,
+    largeWaiting,
+    sync('B', 'list'),
+    sync('B', 'read'),
+    see({ B: { reading: { received: 1 } } }),
+    act({ t: 'deleteConversation', d: 'A' }),
+    x('A'),
+    sync('B', 'read'),
+    see({ B: { copy: null, reading: null, knownDeleted: true } }),
+    unavailable({ t: 'read', d: 'B' }),
+  );
 
-  add('messages waiting on a computer stay paused after an interruption and go on after a normal end', () => {
-    const held = moveBack(twoQueued(), 'A');
-    expect(held.devices.A.held.map((h) => [h.messageId, h.auto])).toEqual([['M1', true], ['M2', true]]);
-    const started = play(held, { t: 'dispatchHeld', d: 'A' }, { t: 'localStart', d: 'A' });
+  add(
+    'messages waiting on a computer stay paused after an interruption and go on after a normal end',
+    local('M1', 'M2'),
+    twoQueued,
+    moveBack('A'),
+    see({ A: { held: [{ messageId: 'M1', auto: true }, { messageId: 'M2', auto: true }] } }),
+    act({ t: 'dispatchHeld', d: 'A' }),
+    act({ t: 'localStart', d: 'A' }),
+    branch(act({ t: 'quit', d: 'A' }), settle, see({ A: { held: [{ messageId: 'M2', state: 'held', auto: false }] } }), eq('A.execs', { M1: 1 })),
+    branch(act({ t: 'localFinish', d: 'A' }), settle, eq('A.held', []), eq('A.execs', { M1: 1, M2: 1 })),
+  );
 
-    const interrupted = finish(play(started, { t: 'quit', d: 'A' }));
-    expect(interrupted.devices.A.held).toMatchObject([{ messageId: 'M2', state: 'held', auto: false }]);
-    expect(interrupted.devices.A.execs).toEqual({ M1: 1 });
-
-    const ended = finish(play(started, { t: 'localFinish', d: 'A' }));
-    expect(ended.devices.A.held).toEqual([]);
-    expect(ended.devices.A.execs).toEqual({ M1: 1, M2: 1 });
-  });
-
-  add('a release of an upload and nothing else is closed unsent on another data line', () => {
-    let w = play(idle(), followUp('A', true));
-    w = rpc(w, 'A');
-    w = play(w, { t: 'returnOp', d: 'A' });
-    w = rpc(w, 'A');
-    expect(openOp(w, 'A', 'releaseUpload').asked).toBe(false);
-    w = play(w, ev('backup'), ev('restore'), connect('A', 'home'), { t: 'driveUpload', d: 'A' });
-    expect(w.requests).toEqual([]);
-    expect(w.devices.A.ops.every((o) => o.closed)).toBe(true);
-    finish(w);
-  });
+  add(
+    'a release of an upload and nothing else is closed unsent on another data line',
+    NONE,
+    idle,
+    act({ t: 'followUp', d: 'A', attach: true }),
+    x('A'),
+    act({ t: 'returnOp', d: 'A' }),
+    x('A'),
+    see({ A: { open: { releaseUpload: { asked: false } } } }),
+    ev('backup'),
+    ev('restore'),
+    connect('A', 'home'),
+    act({ t: 'driveUpload', d: 'A' }),
+    eq('network.requests', []),
+    see({ A: { allClosed: true } }),
+  );
 });
 
 group('the sixteen findings of the fifth review', () => {
-  add('1: a run that had its permit resumes after a restart without a second start', () => {
-    let w = play(cloudTaskRunning(), ev('restart'));
-    expect(w.server.conv.run).toEqual({ messageId: M, phase: 'queued' });
-    expect(input(w, M).state).toBe('started');
-    w = play(w, ev('takeSlot'), ev('grant'));
-    expect(w.server.conv.run?.phase).toBe('running');
-    expect(input(w, M).freshStarts).toBe(1);
-    finish(play(w, ev('runEnd')));
+  add(
+    '1: a run that had its permit resumes after a restart without a second start',
+    NONE,
+    created,
+    branch(
+      ev('takeSlot'),
+      ev('grant'),
+      ev('restart'),
+      see({ server: { run: { messageId: '$M', phase: 'queued' }, inputs: { $M: { state: 'started' } } } }),
+      ev('takeSlot'),
+      ev('grant'),
+      see({ server: { run: { phase: 'running' }, inputs: { $M: { freshStarts: 1, launches: ['new', 'resume'] } } } }),
+      ev('runEnd'),
+      settle,
+    ),
+    branch(ev('takeSlot'), ev('grant'), ev('restart'), ev('prepFail'), see({ server: { inputs: { $M: { state: 'done', freshStarts: 1 } } } }), settle),
+    branch(ev('takeSlot'), ev('restart'), see({ server: { inputs: { $M: { state: 'queued' } } } }), ev('takeSlot'), ev('grant'), see({ server: { inputs: { $M: { freshStarts: 1 } } } })),
+  );
 
-    const lost = play(cloudTaskRunning(), ev('restart'), ev('prepFail'));
-    expect(input(lost, M)).toMatchObject({ state: 'done', freshStarts: 1 });
-    finish(lost);
+  add(
+    '2: a stop hands over the input that was preparing together with the waiting ones',
+    local('M1', 'M2'),
+    twoQueued,
+    ev('takeSlot'),
+    look('A'),
+    see({ server: { inputs: { M1: { state: 'preparing' } } } }),
+    act({ t: 'stop', d: 'A' }),
+    x('A'),
+    eq('answer.outcome.inputs', given('M1', 'M2')),
+    unavailable({ t: 'event', event: { type: 'grant' } }),
+    settle,
+    see({ A: { held: [{ messageId: 'M1' }, { messageId: 'M2' }] }, server: { inputs: { M1: { freshStarts: 0 } } } }),
+  );
 
-    const early = play(created(), ev('takeSlot'), ev('restart'));
-    expect(input(early, M).state).toBe('queued');
-    expect(input(play(early, ev('takeSlot'), ev('grant')), M).freshStarts).toBe(1);
-  });
+  add(
+    '3: each waiting message of one handoff is withdrawn by itself',
+    local('M1', 'M2'),
+    twoQueued,
+    look('A'),
+    see({ A: { copy: { inputs: [{ sourceKind: 'toCloud' }, { sourceKind: 'toCloud' }] } } }),
+    act({ t: 'returnInput', d: 'A', messageId: 'M2' }),
+    x('A'),
+    okIs({ revoke: 'withdrawn' }),
+    see({ server: { inputs: { M1: { state: 'queued' }, M2: { state: 'withdrawn' } } } }),
+    act({ t: 'returnInput', d: 'A', messageId: 'M1' }),
+    x('A'),
+    see({ A: { returned: [{ messageId: 'M2' }, { messageId: 'M1' }] }, server: { writer: { at: 'cloud' } } }),
+  );
 
-  add('2: a stop hands over the input that was preparing together with the waiting ones', () => {
-    let w = play(twoQueued(), ev('takeSlot'));
-    expect(input(w, 'M1').state).toBe('preparing');
-    w = rpc(play(w, { t: 'stop', d: 'A' }), 'A');
-    expect(okOf(w).outcome.inputs).toEqual(['M1', 'M2']);
-    expect(step(w, ev('grant'))).toBeNull();
-    const end = finish(w);
-    expect(end.devices.A.held.map((h) => h.messageId)).toEqual(['M1', 'M2']);
-    expect(input(end, 'M1').freshStarts).toBe(0);
-  });
+  add(
+    '3: a goal message is withdrawn by itself',
+    NONE,
+    cloudTaskRunning,
+    raw('B', { kind: 'goalSet', requestId: 'g1', messageId: 'G' }),
+    raw('B', { kind: 'revokeInput', requestId: 'r1', messageId: 'G', sourceKind: 'goalSet', sourceRequestId: 'g1', mode: 'ifNotCommitted' }),
+    okIs({ revoke: 'withdrawn', conversation: 'kept' }),
+    see({ server: { run: { messageId: '$M' } } }),
+  );
 
-  add('3: each waiting message of one handoff is withdrawn by itself, as is a goal message', () => {
-    let w = look(twoQueued(), 'A');
-    expect(w.devices.A.copy?.inputs.map((i) => i.sourceKind)).toEqual(['toCloud', 'toCloud']);
-    w = rpc(play(w, { t: 'returnInput', d: 'A', messageId: 'M2' }), 'A');
-    expect(okOf(w).outcome.revoke).toBe('withdrawn');
-    expect([input(w, 'M1').state, input(w, 'M2').state]).toEqual(['queued', 'withdrawn']);
-    w = rpc(play(w, { t: 'returnInput', d: 'A', messageId: 'M1' }), 'A');
-    expect(w.devices.A.returned.map((r) => r.messageId)).toEqual(['M2', 'M1']);
-    expect(w.server.conv.writer.at).toBe('cloud');
-    finish(w);
+  add(
+    '4: after the user kept the conversation on another data line, the old delete is never sent',
+    NONE,
+    createdLost,
+    act({ t: 'deleteConversation', d: 'A' }),
+    branch(
+      connect('A', 'away'),
+      act({ t: 'resolve', d: 'A', op: 'createTask', choice: 'keep' }),
+      see({ A: { first: { revoke: { closed: true } } } }),
+      connect('A', 'home'),
+      settle,
+      see({ server: { writer: { at: 'cloud' }, commands: ['create'] }, A: { copy: { linked: true } } }),
+    ),
+    branch(
+      drive('A'),
+      act({ t: 'loseRequest', n: 0 }),
+      connect('A', 'away'),
+      act({ t: 'resolve', d: 'A', op: 'createTask', choice: 'keep' }),
+      see({ A: { open: { revoke: { queryOnly: true } } } }),
+      connect('A', 'home'),
+      settle,
+      see({ server: { writer: { at: 'cloud' }, commands: ['create'] } }),
+    ),
+  );
 
-    let goal = play(cloudTaskRunning(), raw('B', { kind: 'goalSet', requestId: 'g1', messageId: 'G' }));
-    goal = play(goal, raw('B', { kind: 'revokeInput', requestId: 'r1', messageId: 'G', sourceKind: 'goalSet', sourceRequestId: 'g1', mode: 'ifNotCommitted' }));
-    expect(okOf(goal).outcome).toMatchObject({ revoke: 'withdrawn', conversation: 'kept' });
-    expect(goal.server.conv.run?.messageId).toBe(M);
-    finish(goal);
-  });
+  add(
+    '5: a message taken back after its record closed has all its attachments',
+    NONE,
+    idle,
+    followUp('A', '$m', true),
+    x('A'),
+    x('A'),
+    see({ A: { openList: [], attachmentCopies: ['$m'] } }),
+    branch(
+      act({ t: 'moveOriginal', d: 'A', messageId: '$m' }),
+      ev('takeSlot'),
+      ev('prepFail'),
+      look('A'),
+      see({ A: { attachmentCopies: ['$m'] } }),
+      act({ t: 'returnInput', d: 'A', messageId: '$m' }),
+      x('A'),
+      eq('A.returned', [{ messageId: '$m', attachments: true, attachmentsComplete: true }]),
+      settle,
+    ),
+    runToEnd,
+    look('A'),
+    eq('A.attachmentCopies', []),
+  );
 
-  add('4: after the user kept the conversation on another data line, the old delete is never sent', () => {
-    const pending = play(createdLost(), { t: 'deleteConversation', d: 'A' });
-    const target = openOp(pending, 'A', 'createTask').id;
+  add(
+    '6: a handoff with a folder uploads first, packs in one write, and uploads again when the upload is gone',
+    local('M1'),
+    act({ t: 'toCloud', d: 'A', folder: true }),
+    x('A'),
+    see({ A: { open: { toCloud: { state: 'prepared', uploaded: true, pkg: null } }, copy: { writable: true } } }),
+    branch(act({ t: 'cancelToCloud', d: 'A' }), see({ A: { held: [{ messageId: 'M1' }], copy: { writable: true } } }), settle, eq('server.uploads', [])),
+    advance(WEEK),
+    ask('A'),
+    eq('answer', { type: 'error', code: 'uploadGone' }),
+    reply(0),
+    see({ A: { open: { toCloud: { state: 'packed', uploaded: false, pkg: { rows: ['M1'] } } }, copy: { writable: false } } }),
+    eq('A.held', []),
+    save('packed'),
+    // The new upload starts once the server has answered the release of the one that is gone.
+    unavailable({ t: 'drive', d: 'A' }),
+    upload('A'),
+    x('A'),
+    x('A'),
+    okIs({ result: 'accepted' }),
+    compare('packed', 'A.first.toCloud.pkg.digest', 'same', 'A.open.toCloud.pkg.digest'),
+    see({ server: { inputs: { M1: { state: 'queued' } } } }),
+  );
 
-    let unsent = play(pending, connect('A', 'away'), { t: 'resolve', d: 'A', opId: target, choice: 'keep' });
-    expect(anyOp(unsent, 'A', 'revoke').closed).toBe(true);
-    unsent = finish(play(unsent, connect('A', 'home')));
-    expect(unsent.server.conv.writer.at).toBe('cloud');
-    expect(unsent.server.conv.requests.map((r) => r.kind)).toEqual(['create']);
-    expect(unsent.devices.A.copy?.linked).toBe(true);
+  add(
+    '7: a snapshot is taken from committed files only',
+    NONE,
+    cloudTaskRunning,
+    ev('writeBegin'),
+    branch(
+      sync('B', 'list'),
+      sync('B', 'read'),
+      see({ B: { copy: null, reading: null } }),
+      ev('writeFile'),
+      ev('writeCommit'),
+      sync('B', 'read'),
+      eq('B.copy.ledger', ['$M']),
+      settle,
+    ),
+    // A restart decides a registered write by the file on disk.
+    branch(ev('writeFile'), save('written'), ev('restart'), see({ server: { writing: null, ledger: ['$M'] } }), compare('written', 'server.contentRevision', 'greater'), settle),
+    branch(save('before'), ev('restart'), see({ server: { writing: null, ledger: [] } }), compare('before', 'server.contentRevision', 'same'), settle),
+    branch(act({ t: 'moveBack', d: 'A' }), x('A'), unavailable({ t: 'event', event: { type: 'moveReady' } }), ev('writeFile'), ev('writeCommit'), ev('moveReady'), eq('server.move.ledger', ['$M'])),
+  );
 
-    let sent = play(pending, { t: 'drive', d: 'A' }, { t: 'loseRequest', n: 0 }, connect('A', 'away'), { t: 'resolve', d: 'A', opId: target, choice: 'keep' });
-    expect(openOp(sent, 'A', 'revoke')).toMatchObject({ queryOnly: true });
-    sent = finish(play(sent, connect('A', 'home')));
-    expect(sent.server.conv.writer.at).toBe('cloud');
-    expect(sent.server.conv.requests.map((r) => r.kind)).toEqual(['create']);
-  });
+  add(
+    '8: a deletion learnt while a snapshot is read ends the read',
+    NONE,
+    largeWaiting,
+    sync('B', 'list'),
+    sync('B', 'read'),
+    act({ t: 'deleteConversation', d: 'A' }),
+    x('A'),
+    eq('server.snapshotsKept', ['B']),
+    branch(sync('B', 'list'), see({ B: { copy: null, reading: null, knownDeleted: true } }), unavailable({ t: 'read', d: 'B' }), settle),
+    branch(sync('B', 'read'), see({ B: { copy: null, reading: null, knownDeleted: true } }), settle),
+  );
 
-  add('5: a message taken back after its record closed has all its attachments', () => {
-    let w = rpc(rpc(play(idle(), followUp('A', true)), 'A'), 'A');
-    const m = lastMessage(w, 'A');
-    expect(w.devices.A.ops.filter((o) => !o.closed)).toEqual([]);
-    expect(w.devices.A.attachmentCopies).toEqual([m]);
-    w = play(w, { t: 'moveOriginal', d: 'A', messageId: m }, ev('takeSlot'), ev('prepFail'));
-    w = look(w, 'A');
-    expect(w.devices.A.attachmentCopies).toEqual([m]);
-    w = rpc(play(w, { t: 'returnInput', d: 'A', messageId: m }), 'A');
-    expect(w.devices.A.returned).toEqual([{ messageId: m, attachments: true, attachmentsComplete: true }]);
-    finish(w);
+  add(
+    '9: a run that fails before it gets a slot leaves its input returnable',
+    local('M1', 'M2'),
+    twoQueued,
+    ev('prepFail'),
+    see({ server: { inputs: { M1: { state: 'unstarted', hasBody: true } }, run: { messageId: 'M2', phase: 'queued' } } }),
+  );
 
-    let ran = runToEnd(rpc(rpc(play(idle(), followUp('A', true)), 'A'), 'A'));
-    ran = look(ran, 'A');
-    expect(ran.devices.A.attachmentCopies).toEqual([]);
-  });
+  add(
+    '9: a pause ends what the goal queued',
+    NONE,
+    idle,
+    raw('B', { kind: 'goalSet', requestId: 'g1', messageId: 'G' }),
+    runToEnd,
+    ev('goalNext'),
+    bind('$goal', 'server.lastInput'),
+    ev('takeSlot'),
+    see({ server: { inputs: { $goal: { state: 'preparing' } } } }),
+    raw('B', { kind: 'pause', requestId: 'p1' }),
+    see({ server: { inputs: { $goal: { state: 'withdrawn' } }, run: null } }),
+  );
 
-  add('6: a handoff with a folder uploads first, packs in one write, and uploads again when the upload is gone', () => {
-    let w = rpc(play(localWithHeld(['M1']), { t: 'toCloud', d: 'A', folder: true }), 'A');
-    expect(openOp(w, 'A', 'toCloud')).toMatchObject({ state: 'uploaded', pkg: null });
-    expect(w.devices.A.copy?.writable).toBe(true);
+  add(
+    '10: a goal set on a restored conversation is not cleared by the computer that had moved it back',
+    NONE,
+    idle,
+    ev('backup'),
+    moveBack('A'),
+    ev('restore'),
+    connect('A', 'home'),
+    connect('B', 'home'),
+    raw('B', { kind: 'goalSet', requestId: 'g1', messageId: 'G' }),
+    eq('server.writer', { at: 'cloud', fromBackup: false }),
+    raw('A', { kind: 'reclaim', requestId: 'q1' }),
+    okIs({ result: 'refused', reason: 'inCloud' }),
+    sync('A', 'list'),
+    see({ A: { copy: { linked: false, detached: true, writable: true } }, server: { goal: 'set' } }),
+    // The goal keeps its turn in the cloud and is met there.
+    settle,
+    see({ server: { goal: 'met', goalTurns: 1, writer: { at: 'cloud' }, inputs: { G: { state: 'done' } } } }),
+  );
 
-    const cancelled = play(w, { t: 'cancelToCloud', d: 'A' });
-    expect(cancelled.devices.A.held.map((h) => h.messageId)).toEqual(['M1']);
-    expect(cancelled.devices.A.copy?.writable).toBe(true);
-    expect(finish(cancelled).server.uploads).toEqual([]);
+  add(
+    '11: the start data of an input stays until its run has ended for good',
+    NONE,
+    cloudTaskRunning,
+    write,
+    look('B'),
+    see({ server: { inputs: { $M: { hasBody: true } } } }),
+    ev('restart'),
+    ev('takeSlot'),
+    ev('grant'),
+    see({ server: { inputs: { $M: { hasBody: true } } } }),
+    ev('runEnd'),
+    look('B'),
+    see({ server: { inputs: { $M: { hasBody: false } } } }),
+  );
 
-    w = ask(play(w, advance(WEEK)), 'A');
-    expect(w.lastAnswer).toEqual({ type: 'error', code: 'uploadGone' });
-    w = play(w, { t: 'reply', n: 0 });
-    const packed = openOp(w, 'A', 'toCloud');
-    expect(packed).toMatchObject({ state: 'prepared', pkg: { queued: ['M1'] } });
-    expect(w.devices.A.copy?.writable).toBe(false);
-    expect(w.devices.A.held).toEqual([]);
-    w = rpc(rpc(w, 'A'), 'A');
-    expect(okOf(w).outcome.result).toBe('accepted');
-    expect(anyOp(w, 'A', 'toCloud').pkg?.digest).toBe(packed.pkg?.digest);
-    expect(input(w, 'M1').state).toBe('queued');
-    finish(w);
-  });
+  add(
+    '12: messages a stop handed to a computer are given back to the read-only cloud conversation',
+    local('M1', 'M2'),
+    twoQueued,
+    look('A'),
+    act({ t: 'stop', d: 'A' }),
+    x('A'),
+    x('A'),
+    see({ A: { held: [{ messageId: 'M1' }, { messageId: 'M2' }], copy: { writable: false } }, server: { inputs: { M1: { hasBody: false } } } }),
+    branch(
+      act({ t: 'giveBack', d: 'A' }),
+      see({ A: { held: [{ state: 'returning' }, { state: 'returning' }] } }),
+      x('A'),
+      eq('A.held', []),
+      see({ server: { inputs: { M1: { state: 'queued', hasBody: true }, M2: { state: 'queued', hasBody: true } } } }),
+      settle,
+      see({ starts: { M1: 1, M2: 1 } }),
+    ),
+    branch(
+      look('B'),
+      act({ t: 'deleteConversation', d: 'B' }),
+      x('B'),
+      act({ t: 'giveBack', d: 'A' }),
+      x('A'),
+      okIs({ result: 'refused' }),
+      see({ A: { held: [{ state: 'held' }, { state: 'held' }], copy: { linked: false, writable: true } } }),
+      settle,
+    ),
+  );
 
-  add('7: a snapshot is taken from committed files only', () => {
-    let w = play(cloudTaskRunning(), ev('writeBegin'), { t: 'list', d: 'B' }, { t: 'read', d: 'B' });
-    expect(w.devices.B.copy).toBeNull();
-    expect(w.devices.B.reading).toBeNull();
-    w = play(w, ev('writeCommit'), { t: 'read', d: 'B' });
-    expect(w.devices.B.copy?.ledger).toEqual([M]);
-    finish(w);
+  add(
+    '13: cancelling a move request that was refused returns that refusal',
+    NONE,
+    idle,
+    look('B'),
+    act({ t: 'moveBack', d: 'A' }),
+    act({ t: 'moveBack', d: 'B' }),
+    x('A'),
+    lost('B'),
+    act({ t: 'cancelMove', d: 'B' }),
+    x('B'),
+    see({ answer: { type: 'ok', outcome: { move: 'refused', reason: 'moving' }, now: { writer: 'cloud' } }, B: { allClosed: true }, server: { move: { device: 'A' } } }),
+  );
 
-    const before = play(cloudTaskRunning(), ev('writeBegin'));
-    const crashed = play(before, ev('restart'));
-    expect(crashed.server.conv.writing).toBeNull();
-    expect(crashed.server.conv.ledger).toEqual([M]);
-    expect(crashed.server.conv.contentRevision).toBeGreaterThan(before.server.conv.contentRevision);
-    finish(crashed);
+  add(
+    '14: after the application closed during a local run, the other waiting messages do not start by themselves',
+    local('M1', 'M2'),
+    twoQueued,
+    moveBack('A'),
+    act({ t: 'dispatchHeld', d: 'A' }),
+    act({ t: 'quit', d: 'A' }),
+    see({ A: { held: [{ messageId: 'M1', state: 'held', auto: false }, { messageId: 'M2', state: 'held', auto: false }] } }),
+    settle,
+    eq('A.execs', {}),
+    see({ A: { held: [{}, {}] } }),
+  );
 
-    const packing = rpc(play(before, { t: 'moveBack', d: 'A' }), 'A');
-    expect(step(packing, ev('moveReady'))).toBeNull();
-    expect(play(packing, ev('writeCommit'), ev('moveReady')).server.conv.move?.ledger).toEqual([M]);
-  });
+  add(
+    '15: attachments published for a send the server refused are removed when the message is taken back',
+    NONE,
+    idle,
+    look('B'),
+    followUp('A', '$m', true),
+    x('A'),
+    moveBack('B'),
+    x('A'),
+    okIs({ result: 'refused', reason: 'notInCloud' }),
+    eq('server.uploads', [{ conversation: 'this', messageId: '$m', used: false }]),
+    act({ t: 'returnOp', d: 'A' }),
+    x('A'),
+    eq('server.uploads', []),
+    eq('server.otherFiles', ['other0']),
+    see({ A: { returned: [{ messageId: '$m' }] } }),
+  );
 
-  add('8: a deletion learnt while a snapshot is read ends the read', () => {
-    const reading = play(twoQueued(), { t: 'list', d: 'B' }, { t: 'read', d: 'B' });
-    const deleted = rpc(play(reading, { t: 'deleteConversation', d: 'A' }), 'A');
+  add(
+    '15: attachments published for a send refused because the conversation was deleted are gone, and the message comes back',
+    NONE,
+    idle,
+    look('B'),
+    followUp('A', '$m', true),
+    x('A'),
+    act({ t: 'deleteConversation', d: 'B' }),
+    x('B'),
+    // The delete removed the files the conversation's messages had published; those of the other conversation stay.
+    eq('server.uploads', []),
+    eq('server.otherFiles', ['other0']),
+    x('A'),
+    okIs({ result: 'refused', reason: 'deleted' }),
+    act({ t: 'returnOp', d: 'A' }),
+    x('A'),
+    okIs({ revoke: 'neverReceived', conversation: 'removed' }),
+    eq('server.otherFiles', ['other0']),
+    eq('A.returned', [{ messageId: '$m', attachments: true, attachmentsComplete: true }]),
+  );
 
-    const byList = play(deleted, { t: 'list', d: 'B' });
-    expect(byList.devices.B).toMatchObject({ copy: null, reading: null, knownDeleted: true });
-    expect(step(byList, { t: 'read', d: 'B' })).toBeNull();
-    finish(byList);
+  add(
+    '16: a confirmed delete first ends the message that still waits to be sent',
+    NONE,
+    cloudTaskRunning,
+    followUp('A', '$m'),
+    ask('A'),
+    reply(0),
+    act({ t: 'deleteConversation', d: 'A' }),
+    eq('A.openList', [
+      { kind: 'followUp', then: null },
+      { kind: 'revoke', then: 'return' },
+      { kind: 'deleteConversation', then: null },
+    ]),
+    ev('runEnd'),
+    x('A'),
+    okIs({ revoke: 'neverReceived' }),
+    // The message is back with the user until the delete is done.
+    see({ A: { returned: [{ messageId: '$m' }] } }),
+    x('A'),
+    okIs({ deletion: 'deleted' }),
+    eq('A.returned', []),
+    settle,
+    see({ server: { inputs: { $m: { state: 'withdrawn', freshStarts: 0 } } } }),
+    eq('A.copy', null),
+  );
 
-    const byChunk = play(deleted, { t: 'read', d: 'B' });
-    expect(deleted.server.snapshots.B).not.toBeNull();
-    expect(byChunk.devices.B).toMatchObject({ copy: null, reading: null, knownDeleted: true });
-    finish(byChunk);
-  });
+  add(
+    '16: a stop returns the message that waits to be sent, and stops only the run the user saw',
+    NONE,
+    cloudTaskRunning,
+    look('A'),
+    branch(
+      followUp('A', '$m'),
+      ask('A'),
+      reply(0),
+      act({ t: 'stop', d: 'A' }),
+      see({ A: { open: { stopTask: { seen: '$M' } } } }),
+      x('A'),
+      see({ A: { returned: [{ messageId: '$m' }] } }),
+      x('A'),
+      okIs({ stopped: true, inputs: [] }),
+      see({ server: { inputs: { $M: { state: 'done' } } } }),
+      settle,
+    ),
+    branch(
+      ev('runEnd'),
+      look('B'),
+      followUp('B', '$n'),
+      x('B'),
+      ev('takeSlot'),
+      ev('grant'),
+      act({ t: 'stop', d: 'A' }),
+      x('A'),
+      okIs({ stopped: false, inputs: [] }),
+      see({ server: { run: { messageId: '$n', phase: 'running' } } }),
+      settle,
+    ),
+  );
+});
 
-  add('9: a run that fails before it gets a slot leaves its input returnable, and a pause ends what the goal queued', () => {
-    const failed = play(twoQueued(), ev('prepFail'));
-    expect(input(failed, 'M1')).toMatchObject({ state: 'unstarted', hasBody: true });
-    expect(failed.server.conv.run).toEqual({ messageId: 'M2', phase: 'queued' });
-    finish(failed);
+group('counterexamples of the sixth review (R6) and of the phase A search (PA)', () => {
+  add(
+    'R6-1: a late acknowledgement of an earlier handover leaves the content of a later one on the server',
+    local('M1', 'M2'),
+    twoQueued,
+    look('A'),
+    act({ t: 'stop', d: 'A' }),
+    x('A'),
+    x('A'),
+    act({ t: 'giveBack', d: 'A' }),
+    x('A'),
+    // A stops again; the server hands the inputs over once more and its answer stays on its way.
+    act({ t: 'stop', d: 'A' }),
+    drive('A'),
+    serve(0),
+    // The acknowledgement of the first handover reaches the server late.
+    act({ t: 'replay', n: 2 }),
+    bind('$second', 'server.inputs.M1.handoff'),
+    eq('answer', { type: 'ack', accepted: false }),
+    see({
+      server: {
+        inputs: {
+          M1: { state: 'handed', holder: 'A', handoff: '$second', received: false, hasBody: true },
+          M2: { state: 'handed', holder: 'A', handoff: '$second', received: false, hasBody: true },
+        },
+      },
+    }),
+    act({ t: 'loseReply', n: 0 }),
+    // A takes the inputs of the second handover from its next snapshot.
+    settle,
+    see({ A: { held: [{ messageId: 'M1', handoff: '$second' }, { messageId: 'M2', handoff: '$second' }] }, server: { inputs: { M1: { received: true }, M2: { received: true } } } }),
+  );
 
-    let goal = runToEnd(play(idle(), raw('B', { kind: 'goalSet', requestId: 'g1', messageId: 'G' })));
-    goal = play(goal, ev('goalNext'), ev('takeSlot'));
-    expect(input(goal, 'goal1').state).toBe('preparing');
-    goal = play(goal, raw('B', { kind: 'pause', requestId: 'p1' }));
-    expect(input(goal, 'goal1').state).toBe('withdrawn');
-    expect(goal.server.conv.run).toBeNull();
-    finish(goal);
-  });
+  add(
+    'R6-2: a message waiting to be sent stays with the user when the delete is refused or the user keeps the conversation',
+    NONE,
+    cloudTaskRunning,
+    look('B'),
+    followUp('A', '$m'),
+    act({ t: 'deleteConversation', d: 'A' }),
+    branch(
+      connect('A', 'away'),
+      act({ t: 'resolve', d: 'A', op: 'deleteConversation', choice: 'keep' }),
+      connect('A', 'home'),
+      settle,
+      see({ starts: { $M: 1, $m: 1 }, server: { ledger: ['$M', '$m'] } }),
+    ),
+    drive('A'),
+    // The message never reached the server: it is back with the user until the delete is done.
+    see({ A: { returned: [{ messageId: '$m' }], openList: [{ kind: 'deleteConversation', then: null }] } }),
+    ev('runEnd'),
+    moveBack('B'),
+    x('A'),
+    okIs({ deletion: 'refused' }),
+    see({ A: { returned: [{ messageId: '$m' }], copy: { linked: true, writable: false } } }),
+    settle,
+    see({ A: { returned: [{ messageId: '$m' }] } }),
+  );
 
-  add('10: a goal set on a restored conversation is not cleared by the computer that had moved it back', () => {
-    let w = play(idle(), ev('backup'));
-    w = play(moveBack(w, 'A'), ev('restore'), connect('A', 'home'), connect('B', 'home'));
-    w = play(w, raw('B', { kind: 'goalSet', requestId: 'g1', messageId: 'G' }));
-    expect(w.server.conv.writer).toEqual({ at: 'cloud', fromBackup: false });
-    w = play(w, raw('A', { kind: 'reclaim', requestId: 'q1' }));
-    expect(okOf(w).outcome).toMatchObject({ result: 'refused', reason: 'inCloud' });
-    w = play(w, { t: 'list', d: 'A' });
-    expect(w.devices.A.copy).toMatchObject({ linked: false, detached: true, writable: true });
-    const end = finish(w);
-    expect(end.server.conv.goal).toBe('set');
-    expect(end.server.conv.writer.at).toBe('cloud');
-    expect(input(end, 'G').state).toBe('done');
-  });
+  add(
+    'R6-3: a message deleted with the conversation, or taken back once, cannot be taken back again',
+    local('M1', 'M2'),
+    twoQueued,
+    look('A'),
+    branch(act({ t: 'returnInput', d: 'A', messageId: 'M2' }), unavailable({ t: 'returnInput', d: 'A', messageId: 'M2' })),
+    act({ t: 'deleteConversation', d: 'A' }),
+    unavailable({ t: 'returnInput', d: 'A', messageId: 'M2' }),
+    x('A'),
+    okIs({ deletion: 'deleted' }),
+    see({ A: { copy: null, returned: [], held: [] } }),
+  );
 
-  add('11: the start data of an input stays until its run has ended for good', () => {
-    let w = look(play(cloudTaskRunning(), ev('writeBegin'), ev('writeCommit')), 'B');
-    expect(input(w, M).hasBody).toBe(true);
-    w = play(w, ev('restart'), ev('takeSlot'), ev('grant'));
-    expect(input(w, M).hasBody).toBe(true);
-    w = look(play(w, ev('runEnd')), 'B');
-    expect(input(w, M).hasBody).toBe(false);
-    finish(w);
-  });
+  add(
+    'R6-4: a move back carries the input whose preparation failed',
+    local('M1', 'M2'),
+    twoQueued,
+    act({ t: 'moveBack', d: 'A' }),
+    drive('A'),
+    ev('prepFail'),
+    serve(0),
+    ev('moveReady'),
+    eq('server.move.manifest', given('M1', 'M2')),
+    see({ server: { inputs: { M1: { state: 'offered' }, M2: { state: 'offered' } } } }),
+    settle,
+    see({ server: { writer: { at: 'device', device: 'A', valid: true } }, starts: { M1: 1, M2: 1 } }),
+  );
 
-  add('12: messages a stop handed to a computer are given back to the read-only cloud conversation', () => {
-    let w = rpc(rpc(play(twoQueued(), { t: 'stop', d: 'A' }), 'A'), 'A');
-    expect(w.devices.A.held).toHaveLength(2);
-    expect(w.devices.A.copy?.writable).toBe(false);
-    expect(input(w, 'M1').hasBody).toBe(false);
-    w = play(w, { t: 'giveBack', d: 'A' });
-    expect(w.devices.A.held.map((h) => h.state)).toEqual(['returning', 'returning']);
-    w = rpc(w, 'A');
-    expect(w.devices.A.held).toEqual([]);
-    expect(w.server.conv.inputs.map((i) => [i.state, i.hasBody])).toEqual([['queued', true], ['queued', true]]);
-    const end = finish(w);
-    expect([starts(end, 'M1'), starts(end, 'M2')]).toEqual([1, 1]);
+  add(
+    'R6-5: a late stop does not end a run that another computer started after the one the user saw',
+    NONE,
+    cloudTaskRunning,
+    write,
+    branch(
+      ev('runEnd'),
+      look('A'),
+      eq('A.copy.run', null),
+      look('B'),
+      followUp('B', '$n'),
+      x('B'),
+      ev('takeSlot'),
+      ev('grant'),
+      act({ t: 'stop', d: 'A' }),
+      x('A'),
+      okIs({ stopped: false }),
+      see({ server: { run: { messageId: '$n', phase: 'running' } }, A: { first: { stopTask: { seen: null } } } }),
+      settle,
+      see({ starts: { $M: 1, $n: 1 } }),
+    ),
+    look('A'),
+    act({ t: 'stop', d: 'A' }),
+    drive('A'),
+    ev('runEnd'),
+    look('B'),
+    followUp('B', '$n'),
+    x('B'),
+    ev('takeSlot'),
+    ev('grant'),
+    serve(0),
+    okIs({ stopped: false }),
+    see({ server: { run: { messageId: '$n', phase: 'running' } }, A: { first: { stopTask: { seen: '$M' } } } }),
+    settle,
+    see({ starts: { $M: 1, $n: 1 } }),
+  );
 
-    let refused = rpc(rpc(play(twoQueued(), { t: 'stop', d: 'A' }), 'A'), 'A');
-    refused = rpc(play(look(refused, 'B'), { t: 'deleteConversation', d: 'B' }), 'B');
-    refused = rpc(play(refused, { t: 'giveBack', d: 'A' }), 'A');
-    expect(okOf(refused).outcome.result).toBe('refused');
-    expect(refused.devices.A.held.map((h) => h.state)).toEqual(['held', 'held']);
-    expect(refused.devices.A.copy).toMatchObject({ linked: false, writable: true });
-    finish(refused);
-  });
+  add(
+    'R6-6: a computer that takes a message from the cloud takes its attachments before it acknowledges the message',
+    NONE,
+    idle,
+    followUp('A', '$m', true),
+    x('A'),
+    x('A'),
+    look('B'),
+    act({ t: 'stop', d: 'B' }),
+    x('B'),
+    unavailable({ t: 'heldToReturned', d: 'B' }),
+    see({ B: { held: [{ messageId: '$m', attachments: true, files: false }] }, network: { requests: [] } }),
+    x('B'),
+    see({ answer: { type: 'file', found: true }, B: { held: [{ messageId: '$m', files: true }] }, server: { inputs: { $m: { received: false } } } }),
+    x('B'),
+    see({ answer: { type: 'ack', accepted: true }, server: { inputs: { $m: { received: true } } } }),
+    act({ t: 'heldToReturned', d: 'B' }),
+    eq('B.returned', [{ messageId: '$m', attachments: true, attachmentsComplete: true }]),
+  );
 
-  add('13: cancelling a move request that was refused returns that refusal', () => {
-    let w = play(look(idle(), 'B'), { t: 'moveBack', d: 'A' }, { t: 'moveBack', d: 'B' });
-    w = askLost(rpc(w, 'A'), 'B');
-    w = rpc(play(w, { t: 'cancelMove', d: 'B' }), 'B');
-    expect(okOf(w)).toMatchObject({ outcome: { move: 'refused', reason: 'moving' }, now: { writer: 'cloud' } });
-    expect(w.devices.B.ops.every((o) => o.closed)).toBe(true);
-    expect(w.server.conv.move?.device).toBe('A');
-    finish(w);
-  });
+  add(
+    'R6-7: a copy of the data line before a restore cannot delete the conversation on the new one',
+    NONE,
+    cloudTaskRunning,
+    look('A'),
+    ev('backup'),
+    ev('restore'),
+    connect('A', 'home'),
+    raw('B', { kind: 'goalSet', requestId: 'g1', messageId: 'G' }),
+    unavailable({ t: 'deleteConversation', d: 'A' }),
+    settle,
+    // The goal B set on the new data line stays, and A shows it once it has read the conversation again.
+    see({ server: { goal: 'met', inputs: { G: { state: 'done' } } }, A: { copy: { linked: true } } }),
+  );
 
-  add('14: after the application closed during a local run, the other waiting messages do not start by themselves', () => {
-    const held = moveBack(twoQueued(), 'A');
-    const unregistered = play(held, { t: 'dispatchHeld', d: 'A' }, { t: 'quit', d: 'A' });
-    expect(unregistered.devices.A.held.map((h) => [h.messageId, h.state, h.auto])).toEqual([['M1', 'held', false], ['M2', 'held', false]]);
-    const end = finish(unregistered);
-    expect(end.devices.A.execs).toEqual({});
-    expect(end.devices.A.held).toHaveLength(2);
-  });
+  add(
+    'R6-7: messages held from before a restore are given back as a whole batch or not at all',
+    NONE,
+    idle,
+    ev('backup'),
+    followUp('A', '$m'),
+    x('A'),
+    look('A'),
+    act({ t: 'stop', d: 'A' }),
+    x('A'),
+    x('A'),
+    see({ A: { held: [{ messageId: '$m', state: 'held' }] } }),
+    ev('restore'),
+    connect('A', 'home'),
+    unavailable({ t: 'giveBack', d: 'A' }),
+    // Once A has read the conversation of the new data line, it can give the messages back, and the server refuses the whole batch.
+    settle,
+    see({ A: { held: [{ messageId: '$m', state: 'held' }] } }),
+    act({ t: 'giveBack', d: 'A' }),
+    x('A'),
+    okIs({ result: 'refused' }),
+    see({ A: { held: [{ messageId: '$m', state: 'held' }] } }),
+  );
 
-  add('15: attachments published for a send the server refused are removed when the message is taken back', () => {
-    let w = rpc(play(look(idle(), 'B'), followUp('A', true)), 'A');
-    const m = lastMessage(w, 'A');
-    w = moveBack(w, 'B');
-    w = rpc(w, 'A');
-    expect(okOf(w).outcome).toMatchObject({ result: 'refused', reason: 'notInCloud' });
-    expect(w.server.uploads.map((u) => [u.messageId, u.used])).toEqual([[m, false]]);
-    w = rpc(play(w, { t: 'returnOp', d: 'A' }), 'A');
-    expect(w.server.uploads).toEqual([]);
-    expect(w.server.sharedFolderOtherFiles).toBe(1);
-    expect(w.devices.A.returned.map((r) => r.messageId)).toEqual([m]);
-    finish(w);
-  });
+  add(
+    'R6-8: a record of a computer that was removed waits for its user, who can run the message here after pairing again',
+    NONE,
+    act({ t: 'create', d: 'A' }),
+    bind('$M', 'A.lastMessage'),
+    removeDevice('A'),
+    settle,
+    see({ A: { open: { createTask: {} }, messages: [{ messageId: '$M', mark: 'sending' }] } }),
+    pair('A'),
+    act({ t: 'resolve', d: 'A', op: 'createTask', choice: 'runHere' }),
+    settle,
+    see({ starts: { $M: 1 }, A: { allClosed: true, messages: [{ messageId: '$M', mark: 'local' }] } }),
+  );
 
-  add('16: a confirmed delete first ends the message that still waits to be sent', () => {
-    let w = ask(play(cloudTaskRunning(), followUp('A')), 'A');
-    const m2 = lastMessage(w, 'A');
-    w = play(w, { t: 'reply', n: 0 }, { t: 'deleteConversation', d: 'A' });
-    expect(w.devices.A.ops.filter((o) => !o.closed).map((o) => [o.kind, o.then])).toEqual([['followUp', null], ['revoke', 'none'], ['deleteConversation', null]]);
-    w = play(w, ev('runEnd'));
-    w = rpc(w, 'A');
-    expect(okOf(w).outcome.revoke).toBe('neverReceived');
-    w = rpc(w, 'A');
-    expect(okOf(w).outcome.deletion).toBe('deleted');
-    const end = finish(w);
-    expect(input(end, m2)).toMatchObject({ state: 'withdrawn', freshStarts: 0 });
-    expect(end.devices.A.copy).toBeNull();
-  });
+  add(
+    'R6-11: a list answered while a create record is open changes nothing, and the next list removes the deleted conversation',
+    NONE,
+    act({ t: 'create', d: 'A' }),
+    bind('$M', 'A.lastMessage'),
+    ask('A'),
+    look('B'),
+    act({ t: 'deleteConversation', d: 'B' }),
+    x('B'),
+    sync('A', 'list'),
+    // The create answer was made before the delete: it links the copy, and the list seen meanwhile changed nothing.
+    reply(0),
+    see({ A: { listed: { exists: false }, knownDeleted: false, openList: [], copy: { linked: true, writable: false } } }),
+    settle,
+    see({ A: { copy: null, knownDeleted: true }, server: { writer: { at: 'deleted' } } }),
+  );
 
-  add('16: a stop returns the message that waits to be sent, and stops only the run the user saw', () => {
-    let w = ask(play(look(cloudTaskRunning(), 'A'), followUp('A')), 'A');
-    const m2 = lastMessage(w, 'A');
-    w = play(w, { t: 'reply', n: 0 }, { t: 'stop', d: 'A' });
-    expect(openOp(w, 'A', 'stopTask').seen).toBe(M);
-    w = rpc(w, 'A');
-    expect(w.devices.A.returned.map((r) => r.messageId)).toEqual([m2]);
-    w = rpc(w, 'A');
-    expect(okOf(w).outcome).toMatchObject({ stopped: true, inputs: [] });
-    expect(input(w, M).state).toBe('done');
-    finish(w);
+  add(
+    'R6-12: a goal turn whose preparation failed is followed by another turn',
+    NONE,
+    idle,
+    raw('B', { kind: 'goalSet', requestId: 'g1', messageId: 'G' }),
+    runToEnd,
+    branch(
+      ev('goalNext'),
+      bind('$goal', 'server.lastInput'),
+      ev('takeSlot'),
+      ev('prepFail'),
+      settle,
+      see({ server: { goal: 'met', goalTurns: 1, inputs: { $goal: { state: 'withdrawn', freshStarts: 0 } } } }),
+    ),
+    branch(
+      ev('goalNext'),
+      ev('takeSlot'),
+      raw('B', { kind: 'pause', requestId: 'p1' }),
+      raw('B', { kind: 'continue', requestId: 'c1' }),
+      // The turn the pause ended is not run; the goal queues its next turn.
+      ev('goalNext'),
+      see({ server: { goal: 'set', paused: false, run: { phase: 'queued' } } }),
+      settle,
+      see({ server: { goal: 'met', goalTurns: 1 } }),
+    ),
+  );
 
-    let other = play(look(cloudTaskRunning(), 'A'), ev('runEnd'));
-    other = rpc(play(look(other, 'B'), followUp('B')), 'B');
-    const n = lastMessage(other, 'B');
-    other = play(other, ev('takeSlot'), ev('grant'), { t: 'stop', d: 'A' });
-    other = rpc(other, 'A');
-    expect(okOf(other).outcome).toMatchObject({ stopped: false, inputs: [] });
-    expect(other.server.conv.run).toEqual({ messageId: n, phase: 'running' });
-    finish(other);
-  });
+  add(
+    'PA-1: a restart keeps a message the worker registered and never wrote out of the message file',
+    NONE,
+    cloudTaskRunning,
+    ev('writeBegin'),
+    ev('restart'),
+    see({ server: { writing: null, ledger: [] } }),
+    settle,
+    see({ server: { ledger: ['$M'] } }),
+  );
+
+  add(
+    'PA-2: a command answered while a write is registered reports the content version that write leaves',
+    NONE,
+    cloudTaskRunning,
+    ev('writeBegin'),
+    raw('A', { kind: 'pause', requestId: 'p1' }),
+    save('paused'),
+    compare('paused', 'answer.now.contentRevision', 'same', 'server.contentRevision'),
+    compare('paused', 'answer.now.seq', 'same', 'server.seq'),
+  );
 });

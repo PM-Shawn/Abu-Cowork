@@ -5,23 +5,47 @@ import type {
   Conversation,
   DeviceId,
   ErrorCode,
+  GivenInput,
+  Holder,
   Input,
   InputSource,
   InputState,
   MoveEnd,
+  MoveStage,
   Now,
   Outcome,
+  PackageContent,
   PlainRequest,
   Request,
+  Saved,
   Server,
   ServerEvent,
   Snapshot,
   SnapshotInput,
   SourceKind,
+  Upload,
 } from './types.ts';
 
+/** A deep copy of plain data: objects, arrays, strings, numbers, booleans and null. A field holding undefined is left out, as JSON does. */
 export function clone<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T;
+  return copyValue(value) as T;
+}
+
+function copyValue(value: unknown): unknown {
+  if (typeof value !== 'object' || value === null) return value;
+  if (Array.isArray(value)) {
+    const out = new Array<unknown>(value.length);
+    for (let i = 0; i < value.length; i += 1) out[i] = copyValue(value[i]);
+    return out;
+  }
+  const out: Record<string, unknown> = {};
+  const from = value as Record<string, unknown>;
+  const keys = Object.keys(from);
+  for (let i = 0; i < keys.length; i += 1) {
+    const v = from[keys[i]];
+    if (v !== undefined) out[keys[i]] = copyValue(v);
+  }
+  return out;
 }
 
 export const UPLOAD_LIMIT = 2;
@@ -37,16 +61,20 @@ export function emptyConversation(): Conversation {
     inputs: [],
     nextPosition: 1,
     run: null,
+    nextRun: 1,
     requests: [],
     tombstones: [],
     revokedInputs: [],
     closedMoves: [],
     goal: 'none',
+    goalTurns: 0,
     paused: false,
     ledger: [],
     toolRevision: 0,
     stream: 0,
+    disk: [],
     writing: null,
+    written: false,
   };
 }
 
@@ -54,15 +82,20 @@ export function emptyServer(): Server {
   return {
     epoch: 1,
     up: true,
+    full: false,
     clock: 0,
     paired: { A: true, B: true },
+    pairing: { A: 1, B: 1 },
     conv: emptyConversation(),
     uploads: [],
+    // The cloud folder is shared with another conversation, which has a file of its own in it.
+    folder: [{ conversation: 'other', put: 'other0' }],
     releasedUploads: [],
     revocations: [],
+    receipts: [],
     snapshots: { A: null, B: null },
     backup: null,
-    sharedFolderOtherFiles: 1,
+    beforeRestore: null,
   };
 }
 
@@ -70,6 +103,7 @@ const BLANK: Outcome = {
   result: 'accepted',
   reason: null,
   inputs: [],
+  handoff: null,
   stopped: null,
   deletion: null,
   revoke: null,
@@ -140,7 +174,17 @@ function ok(c: Conversation, device: DeviceId, result: Outcome, replayed: boolea
 
 function addInput(
   c: Conversation,
-  part: { messageId: string; source: InputSource; sender: DeviceId | null; sourceKind: SourceKind; sourceRequestId: string | null; state?: InputState; hidden?: boolean },
+  part: {
+    messageId: string;
+    source: InputSource;
+    sender: DeviceId | null;
+    sourceKind: SourceKind;
+    sourceRequestId: string | null;
+    state?: InputState;
+    hidden?: boolean;
+    attachments?: boolean;
+    large?: boolean;
+  },
 ): void {
   c.inputs.push({
     messageId: part.messageId,
@@ -152,21 +196,47 @@ function addInput(
     position: c.nextPosition,
     state: part.state ?? 'queued',
     holder: null,
+    handoff: null,
     received: false,
     inLedger: false,
     hasBody: true,
-    freshStarts: 0,
+    attachments: part.attachments ?? false,
+    large: part.large ?? false,
+    steps: 0,
+    launches: [],
   });
   c.nextPosition += 1;
 }
 
 function deliverable(i: Input): boolean {
-  return i.state === 'queued' && !i.hidden && (i.source === 'user' || i.source === 'handoff');
+  return (i.state === 'queued' || i.state === 'unstarted') && !i.hidden && (i.source === 'user' || i.source === 'handoff');
 }
 
 /** The one list of inputs a computer receives: the package manifest and the answer of a stop. */
 export function deliverableInputs(c: Conversation): Input[] {
   return c.inputs.filter(deliverable).sort((a, b) => a.position - b.position);
+}
+
+function given(i: Input): GivenInput {
+  return { messageId: i.messageId, attachments: i.attachments };
+}
+
+/** One handover: the input belongs to the computer under an id no other handover has. */
+function hand(i: Input, device: DeviceId, handoff: string): void {
+  i.state = 'handed';
+  i.holder = device;
+  i.handoff = handoff;
+  i.received = false;
+}
+
+function requeue(c: Conversation, i: Input): void {
+  i.state = 'queued';
+  i.holder = null;
+  i.handoff = null;
+  i.received = false;
+  i.hasBody = true;
+  i.position = c.nextPosition;
+  c.nextPosition += 1;
 }
 
 export function canRun(s: Server): boolean {
@@ -179,7 +249,9 @@ export function startNextInput(s: Server): void {
   const c = s.conv;
   if (!canRun(s) || c.run !== null) return;
   const next = c.inputs.filter((i) => i.state === 'queued').sort((a, b) => a.position - b.position)[0];
-  if (next) c.run = { messageId: next.messageId, phase: 'queued' };
+  if (!next) return;
+  c.run = { runId: c.nextRun, messageId: next.messageId, phase: 'queued' };
+  c.nextRun += 1;
 }
 
 function serverAppend(c: Conversation): void {
@@ -207,15 +279,20 @@ export function closeMove(s: Server, end: Exclude<MoveEnd, 'completed'>): void {
   const c = s.conv;
   const move = c.move;
   if (!move) return;
-  for (const i of c.inputs) if (i.state === 'offered') i.state = 'queued';
+  for (const i of c.inputs) {
+    if (i.state === 'offered') i.state = move.unstarted.includes(i.messageId) ? 'unstarted' : 'queued';
+  }
   if (c.run?.phase === 'held') c.run.phase = 'queued';
   c.closedMoves.push({ device: move.device, requestId: move.requestId, end, packageVersion: move.packageVersion, manifest: move.manifest });
   c.move = null;
   serverAppend(c);
 }
 
-function removeUnsentUploads(s: Server, messageId: string): void {
-  s.uploads = s.uploads.filter((u) => !(u.messageId === messageId && !u.used));
+/** Removes uploads together with the files they put into the cloud folder, and with nothing else. */
+function removeUploads(s: Server, gone: (u: Upload) => boolean): void {
+  const ids = s.uploads.filter((u) => u.conversation === 'this' && gone(u)).map((u) => u.beginRequestId);
+  s.uploads = s.uploads.filter((u) => !(u.conversation === 'this' && ids.includes(u.beginRequestId)));
+  s.folder = s.folder.filter((f) => !(f.conversation === 'this' && ids.includes(f.put)));
 }
 
 function deleteConversation(s: Server): void {
@@ -227,6 +304,7 @@ function deleteConversation(s: Server): void {
   }
   c.run = null;
   c.writer = { at: 'deleted' };
+  removeUploads(s, () => true);
 }
 
 function writerRefusal(c: Conversation): string {
@@ -237,7 +315,7 @@ function hasOpenWork(c: Conversation): boolean {
   return c.move !== null || c.run !== null || c.inputs.some((i) => i.state === 'queued' || i.state === 'preparing' || i.state === 'offered');
 }
 
-function applyRevokeInput(s: Server, device: DeviceId, cmd: Extract<Command, { kind: 'revokeInput' }>): Outcome {
+function applyRevokeInput(s: Server, device: Holder, cmd: Extract<Command, { kind: 'revokeInput' }>): Outcome {
   const c = s.conv;
   const earlier = c.revokedInputs.find((r) => r.device === device && r.messageId === cmd.messageId);
   if (earlier) return outcome({ revoke: earlier.revoke, conversation: earlier.conversation });
@@ -253,7 +331,26 @@ function applyRevokeInput(s: Server, device: DeviceId, cmd: Extract<Command, { k
     if (!c.requests.some((r) => r.device === device && r.requestId === cmd.sourceRequestId)) {
       c.tombstones.push({ device, requestId: cmd.sourceRequestId });
     }
-    addInput(c, { messageId: cmd.messageId, source: 'user', sender: device, sourceKind: cmd.sourceKind, sourceRequestId: cmd.sourceRequestId, state: 'withdrawn' });
+    c.inputs.push({
+      messageId: cmd.messageId,
+      source: 'user',
+      hidden: false,
+      sender: device,
+      sourceKind: cmd.sourceKind,
+      sourceRequestId: cmd.sourceRequestId,
+      position: c.nextPosition,
+      state: 'withdrawn',
+      holder: null,
+      handoff: null,
+      received: false,
+      inLedger: false,
+      hasBody: false,
+      attachments: false,
+      large: false,
+      steps: 0,
+      launches: [],
+    });
+    c.nextPosition += 1;
     revoke = 'neverReceived';
   } else if (input.state === 'queued' || input.state === 'preparing' || input.state === 'unstarted' || input.state === 'offered') {
     if (input.state === 'offered') closeMove(s, 'superseded');
@@ -274,7 +371,8 @@ function applyRevokeInput(s: Server, device: DeviceId, cmd: Extract<Command, { k
     revoke = 'committed';
   }
   if (!appended) return outcome({ revoke, conversation: c.writer.at === 'deleted' ? 'removed' : 'kept' });
-  removeUnsentUploads(s, cmd.messageId);
+  // A message that did not run takes its published attachments with it; one that ran keeps them.
+  removeUploads(s, (u) => u.messageId === cmd.messageId && (revoke !== 'committed' || !u.used));
   serverAppend(c);
   let conversation: 'none' | 'removed' | 'kept' = 'kept';
   if (c.writer.at === 'none') conversation = 'none';
@@ -295,6 +393,7 @@ function applyCommand(s: Server, device: DeviceId, cmd: Command): Answer {
   const c = s.conv;
   const messageId = messageOf(cmd);
   const digest = digestOf(cmd);
+  // A command is answered from the record of its decision; the state of the conversation is read anew.
   const prior = c.requests.find((r) => r.device === device && r.requestId === cmd.requestId);
   if (prior) {
     if (prior.kind !== cmd.kind || prior.digest !== digest) return err('requestConflict');
@@ -302,15 +401,18 @@ function applyCommand(s: Server, device: DeviceId, cmd: Command): Answer {
   }
   if (c.tombstones.some((t) => t.device === device && t.requestId === cmd.requestId)) return err('requestTerminated');
 
+  // A write of a run the command ended is verified before the answer reads the conversation.
   const record = (result: Outcome, foreign: boolean): Answer => {
     serverAppend(c);
     c.requests.push({ device, requestId: cmd.requestId, kind: cmd.kind, digest, outcome: result, messageId, seq: c.seq });
     if (foreign && result.result === 'accepted' && c.foreignSeq === null) c.foreignSeq = c.seq;
+    settleWrite(c);
     startNextInput(s);
     return ok(c, device, result, false, messageId);
   };
   const refuse = (reason: string): Answer => record(outcome({ result: 'refused', reason }), false);
   const plain = (result: Outcome): Answer => {
+    settleWrite(c);
     startNextInput(s);
     return ok(c, device, result, false, messageId);
   };
@@ -327,13 +429,13 @@ function applyCommand(s: Server, device: DeviceId, cmd: Command): Answer {
       if (c.writer.at !== 'cloud') return refuse(writerRefusal(c));
       if (hasOpenWork(c)) return err('busy');
       if (cmd.attachments) {
-        const upload = s.uploads.find((u) => u.messageId === cmd.messageId && u.device === device && !u.used);
+        const upload = s.uploads.find((u) => u.conversation === 'this' && u.messageId === cmd.messageId && u.device === device && !u.used);
         if (!upload) return err('attachmentsGone');
         upload.used = true;
       }
       c.writer.fromBackup = false;
       c.paused = false;
-      addInput(c, { messageId: cmd.messageId, source: 'user', sender: device, sourceKind: 'send', sourceRequestId: cmd.requestId });
+      addInput(c, { messageId: cmd.messageId, source: 'user', sender: device, sourceKind: 'send', sourceRequestId: cmd.requestId, attachments: cmd.attachments, large: cmd.large });
       return record(outcome({}), true);
     }
     case 'toCloud': {
@@ -342,32 +444,27 @@ function applyCommand(s: Server, device: DeviceId, cmd: Command): Answer {
       const holder = w.at === 'device' && w.device === device && w.valid && cmd.locationRevision === c.locationRevision;
       if (!first && !holder) return refuse(w.at === 'deleted' ? 'deleted' : 'place');
       if (cmd.beginRequestId !== null) {
-        const upload = s.uploads.find((u) => u.beginRequestId === cmd.beginRequestId && u.device === device && !u.used);
+        const upload = s.uploads.find((u) => u.conversation === 'this' && u.beginRequestId === cmd.beginRequestId && u.device === device && !u.used);
         if (!upload) return err('uploadGone');
         upload.used = true;
       }
       c.writer = { at: 'cloud', fromBackup: false };
       c.locationRevision += 1;
+      // The package brings the message file, the waiting inputs with their attachments, and the goal.
       c.ledger = [...cmd.ledger];
+      c.disk = [...cmd.ledger];
+      if (cmd.goal) c.goal = 'set';
+      const queued = cmd.queued.map((q) => q.messageId);
       for (const i of c.inputs) {
         if (i.state !== 'handed' || i.holder !== device) continue;
         // The holder gives the permit back with the conversation, or has used it.
-        if (cmd.queued.includes(i.messageId)) {
-          i.state = 'queued';
-          i.holder = null;
-          i.received = false;
-          i.hasBody = true;
-          i.position = c.nextPosition;
-          c.nextPosition += 1;
-        } else if (cmd.ledger.includes(i.messageId)) {
-          i.state = 'done';
-        } else if (i.received) {
-          // The holder took the message out of the conversation; the user has it on that computer.
-          i.state = 'withdrawn';
-        }
+        if (queued.includes(i.messageId)) requeue(c, i);
+        else if (cmd.ledger.includes(i.messageId)) i.state = 'done';
+        // The holder took the message out of the conversation; the user has it on that computer.
+        else if (i.received) i.state = 'withdrawn';
       }
-      for (const id of cmd.queued) {
-        if (!inputOf(c, id)) addInput(c, { messageId: id, source: 'handoff', sender: device, sourceKind: 'toCloud', sourceRequestId: cmd.requestId });
+      for (const q of cmd.queued) {
+        if (!inputOf(c, q.messageId)) addInput(c, { messageId: q.messageId, source: 'handoff', sender: device, sourceKind: 'toCloud', sourceRequestId: cmd.requestId, attachments: q.attachments });
       }
       return record(outcome({}), true);
     }
@@ -394,7 +491,7 @@ function applyCommand(s: Server, device: DeviceId, cmd: Command): Answer {
           c.run = null;
         }
       }
-      c.move = { requestId: cmd.requestId, device, stage: 'preparing', packageVersion: null, manifest: [], ledger: [], readyAt: null };
+      c.move = { requestId: cmd.requestId, device, stage: 'preparing', packageVersion: null, manifest: [], unstarted: [], ledger: [], inputs: [], goal: false, readyAt: null };
       return record(outcome({ move: 'preparing' }), true);
     }
     case 'moveBackComplete': {
@@ -408,19 +505,15 @@ function applyCommand(s: Server, device: DeviceId, cmd: Command): Answer {
       if (move.stage !== 'ready') return plain(outcome({ result: 'refused', move: 'preparing' }));
       if (cmd.packageVersion !== move.packageVersion) return plain(outcome({ result: 'refused', move: 'ready' }));
       for (const i of c.inputs) {
-        if (i.state === 'offered') {
-          i.state = 'handed';
-          i.holder = device;
-          i.received = false;
-        } else if (i.state === 'queued') {
-          i.state = 'withdrawn';
-        } else if (i.state === 'started') {
-          i.state = 'done';
-        }
+        if (i.state === 'offered') hand(i, device, handoffOfMove(device, move.requestId));
+        else if (i.state === 'queued') i.state = 'withdrawn';
+        else if (i.state === 'started') i.state = 'done';
       }
       c.run = null;
       c.writer = { at: 'device', device, valid: true, fromBackup: false };
       c.locationRevision += 1;
+      // The goal went to the computer with the package.
+      if (c.goal === 'set') c.goal = 'none';
       c.closedMoves.push({ device, requestId: move.requestId, end: 'completed', packageVersion: move.packageVersion, manifest: move.manifest });
       c.move = null;
       return record(outcome({ move: 'completed' }), true);
@@ -455,21 +548,17 @@ function applyCommand(s: Server, device: DeviceId, cmd: Command): Answer {
     case 'stop': {
       if (c.writer.at !== 'cloud') return refuse(writerRefusal(c));
       if (c.move) return err('busy');
+      // Only the run the user saw is stopped: with another run, or none, the conversation stays as it is.
       const active = c.run?.messageId ?? null;
-      if (cmd.seen !== null && active !== null && active !== cmd.seen) {
-        return record(outcome({ stopped: false }), true);
-      }
+      if (cmd.seen !== active) return record(outcome({ stopped: false }), true);
       // A preparation without a permit ends first, so its input is handed over with the rest.
       endActiveRun(c);
       const handed = deliverableInputs(c);
-      for (const i of handed) {
-        i.state = 'handed';
-        i.holder = device;
-        i.received = false;
-      }
+      const handoff = `${device}:${cmd.requestId}`;
+      for (const i of handed) hand(i, device, handoff);
       for (const i of c.inputs) if (i.state === 'queued') i.state = 'withdrawn';
       c.writer.fromBackup = false;
-      return record(outcome({ stopped: active !== null, inputs: handed.map((i) => i.messageId) }), true);
+      return record(outcome({ stopped: active !== null, inputs: handed.map(given), handoff: handed.length > 0 ? handoff : null }), true);
     }
     case 'delete': {
       const w = c.writer;
@@ -488,6 +577,7 @@ function applyCommand(s: Server, device: DeviceId, cmd: Command): Answer {
       if (c.writer.at !== 'cloud') return refuse(writerRefusal(c));
       if (c.move) return err('busy');
       c.goal = 'set';
+      c.goalTurns = 0;
       c.writer.fromBackup = false;
       c.paused = false;
       addInput(c, { messageId: cmd.messageId, source: 'user', sender: device, sourceKind: 'goalSet', sourceRequestId: cmd.requestId });
@@ -496,7 +586,8 @@ function applyCommand(s: Server, device: DeviceId, cmd: Command): Answer {
     case 'pause': {
       if (c.writer.at !== 'cloud') return refuse(writerRefusal(c));
       if (c.move) return err('busy');
-      // The queue waits until the user continues. What the goal queued by itself ends with the pause.
+      // The queue waits until the user continues. What the goal queued by itself ends with the pause;
+      // the goal queues its next turn once the user has continued.
       c.paused = true;
       c.writer.fromBackup = false;
       endActiveRun(c);
@@ -523,6 +614,7 @@ function applyCommand(s: Server, device: DeviceId, cmd: Command): Answer {
       c.run = null;
       c.writer = { at: 'device', device, valid: true, fromBackup: false };
       c.locationRevision += 1;
+      if (c.goal === 'set') c.goal = 'none';
       return record(outcome({ place: 'taken' }), false);
     }
     case 'release': {
@@ -537,24 +629,29 @@ function applyCommand(s: Server, device: DeviceId, cmd: Command): Answer {
     case 'giveBack': {
       if (c.writer.at !== 'cloud') return refuse(writerRefusal(c));
       if (c.move) return err('busy');
-      for (const id of cmd.messageIds) {
-        const input = inputOf(c, id);
-        if (!input || input.state !== 'handed' || input.holder !== device) continue;
-        // The request carries the content, which the server may have dropped after the acknowledgement.
-        input.state = 'queued';
-        input.holder = null;
-        input.received = false;
-        input.hasBody = true;
-        input.position = c.nextPosition;
-        c.nextPosition += 1;
+      // Every input has to be the one this computer was handed, by the handover it names: one that is not
+      // refuses the whole request, and the computer keeps them all.
+      const inputs = cmd.inputs.map((x) => ({ input: inputOf(c, x.messageId), handoff: x.handoff }));
+      const mine = inputs.every((x) => x.input !== null && x.input.state === 'handed' && x.input.holder === device && x.input.handoff === x.handoff);
+      if (!mine) return refuse('inputs');
+      if (inputs.some((x) => x.input!.attachments)) {
+        const upload = s.uploads.find((u) => u.conversation === 'this' && u.beginRequestId === cmd.beginRequestId && u.device === device && !u.used);
+        if (!upload) return err('uploadGone');
+        upload.used = true;
       }
+      // The request carries the content, which the server may have dropped after the acknowledgement.
+      for (const x of inputs) requeue(c, x.input!);
       c.writer.fromBackup = false;
       return record(outcome({}), true);
     }
   }
 }
 
-function moveStateFor(c: Conversation, device: DeviceId, requestId: string): MoveEnd | 'preparing' | 'ready' | 'refused' | 'none' {
+function handoffOfMove(device: Holder, moveRequestId: string): string {
+  return `${device}:${moveRequestId}`;
+}
+
+function moveStateFor(c: Conversation, device: DeviceId, requestId: string): MoveStage {
   const closed = c.closedMoves.find((m) => m.device === device && m.requestId === requestId);
   if (closed) return closed.end;
   if (c.move && c.move.device === device && c.move.requestId === requestId) return c.move.stage;
@@ -563,17 +660,10 @@ function moveStateFor(c: Conversation, device: DeviceId, requestId: string): Mov
   return 'none';
 }
 
-/** One read of the files and of the input list, taken at one version. */
-function buildSnapshot(s: Server, device: DeviceId): Snapshot {
-  const c = s.conv;
-  for (const i of c.inputs) {
-    if (!c.ledger.includes(i.messageId)) continue;
-    i.inLedger = true;
-    // The start data stays until the run of the input has ended for good.
-    if (c.run?.messageId !== i.messageId) i.hasBody = false;
-  }
-  const inputs: SnapshotInput[] = c.inputs
-    .filter((i) => !i.inLedger && !i.hidden && i.state !== 'withdrawn' && !(i.state === 'handed' && i.received))
+/** The inputs a copy shows beside the message file: everything accepted that the file does not hold yet. */
+function shownInputs(c: Conversation, device: Holder): SnapshotInput[] {
+  return c.inputs
+    .filter((i) => !c.ledger.includes(i.messageId) && !i.hidden && i.state !== 'withdrawn' && !(i.state === 'handed' && i.received))
     .sort((a, b) => a.position - b.position)
     .map((i) => ({
       messageId: i.messageId,
@@ -583,13 +673,24 @@ function buildSnapshot(s: Server, device: DeviceId): Snapshot {
       sourceKind: i.sender === device ? i.sourceKind : null,
       sourceRequestId: i.sender === device ? i.sourceRequestId : null,
       holder: i.holder,
+      handoff: i.handoff,
       received: i.received,
       content: i.hasBody,
-      runLive: c.run?.messageId === i.messageId,
+      attachments: i.attachments,
+      large: i.large,
     }));
-  const complete = c.inputs.every(
-    (i) => i.hidden || i.state === 'withdrawn' || (i.state === 'handed' && i.received) || c.ledger.includes(i.messageId) || inputs.some((x) => x.messageId === i.messageId && x.content),
-  );
+}
+
+/** One read of the files and of the input list, taken at one version. */
+function buildSnapshot(s: Server, device: DeviceId): Snapshot {
+  const c = s.conv;
+  for (const i of c.inputs) {
+    if (!c.ledger.includes(i.messageId)) continue;
+    i.inLedger = true;
+    // The start data stays until the run of the input has ended for good.
+    if (c.run?.messageId !== i.messageId && i.state !== 'handed') i.hasBody = false;
+  }
+  const inputs = shownInputs(c, device);
   return {
     version: { seq: c.seq, contentRevision: c.contentRevision },
     now: nowFor(c, device),
@@ -597,10 +698,28 @@ function buildSnapshot(s: Server, device: DeviceId): Snapshot {
     toolRevision: c.toolRevision,
     stream: c.stream,
     inputs,
-    chunks: inputs.filter((i) => i.content).length >= 2 ? 2 : 1,
-    consistent: c.writing === null,
-    complete,
+    run: c.run?.messageId ?? null,
+    goal: c.goal === 'set',
+    // A message larger than one part travels in a part of its own.
+    chunks: 1 + inputs.filter((i) => i.content && i.large).length,
   };
+}
+
+function packageContent(c: Conversation): PackageContent {
+  const move = c.move!;
+  return {
+    packageVersion: move.packageVersion!,
+    handoff: handoffOfMove(move.device, move.requestId),
+    manifest: clone(move.manifest),
+    ledger: [...move.ledger],
+    inputs: clone(move.inputs),
+    goal: move.goal,
+  };
+}
+
+function receiptKey(request: PlainRequest): string | null {
+  if (request.kind === 'uploadBegin' || request.kind === 'uploadRelease') return `${request.kind}:${request.beginRequestId}`;
+  return null;
 }
 
 function applyPlain(s: Server, device: DeviceId, request: PlainRequest): Answer {
@@ -608,17 +727,23 @@ function applyPlain(s: Server, device: DeviceId, request: PlainRequest): Answer 
   const c = s.conv;
   switch (request.kind) {
     case 'inputsReceived': {
+      // Only the handover the request names is acknowledged; a late copy of an earlier one changes nothing.
+      const named = c.inputs.filter((i) => request.messageIds.includes(i.messageId) && i.state === 'handed' && i.holder === device && i.handoff === request.handoff);
+      if (named.length !== request.messageIds.length) return { type: 'ack', accepted: false };
       let changed = false;
-      for (const i of c.inputs) {
-        if (i.state === 'handed' && i.holder === device && request.messageIds.includes(i.messageId) && !i.received) {
-          i.received = true;
-          i.hasBody = false;
-          changed = true;
-        }
+      for (const i of named) {
+        if (i.received) continue;
+        i.received = true;
+        i.hasBody = false;
+        changed = true;
       }
       // What other copies show changes with the acknowledgement.
       if (changed) c.contentRevision += 1;
       return { type: 'ack', accepted: true };
+    }
+    case 'attachmentsGet': {
+      const input = inputOf(c, request.messageId);
+      return { type: 'file', found: input !== null && input.state === 'handed' && input.holder === device && input.handoff === request.handoff && input.hasBody };
     }
     case 'result': {
       const asked = c.requests.find((r) => r.device === device && r.requestId === request.requestId);
@@ -634,14 +759,7 @@ function applyPlain(s: Server, device: DeviceId, request: PlainRequest): Answer 
     }
     case 'pending': {
       const stage = moveStateFor(c, device, request.moveRequestId);
-      const ready = stage === 'ready' && c.move !== null;
-      return {
-        type: 'pending',
-        stage,
-        packageVersion: ready ? c.move!.packageVersion : null,
-        manifest: ready ? [...c.move!.manifest] : [],
-        ledger: ready ? [...c.move!.ledger] : [],
-      };
+      return { type: 'pending', stage, content: stage === 'ready' && c.move !== null ? packageContent(c) : null };
     }
     case 'uploadBegin': {
       if (s.releasedUploads.some((r) => r.device === device && r.beginRequestId === request.beginRequestId)) {
@@ -649,24 +767,31 @@ function applyPlain(s: Server, device: DeviceId, request: PlainRequest): Answer 
       }
       if (request.messageId !== null && inputOf(c, request.messageId)?.state === 'withdrawn') return err('requestTerminated');
       if (s.uploads.some((u) => u.device === device && u.beginRequestId === request.beginRequestId)) return { type: 'upload', result: 'ok' };
+      if (s.full) return err('noSpace');
       if (s.uploads.filter((u) => u.device === device && !u.used).length >= UPLOAD_LIMIT) return err('tooManyUploads');
-      s.uploads.push({ beginRequestId: request.beginRequestId, device, messageId: request.messageId, used: false, at: s.clock });
+      s.uploads.push({ beginRequestId: request.beginRequestId, device, conversation: 'this', messageId: request.messageId, used: false, at: s.clock });
+      s.folder.push({ conversation: 'this', put: request.beginRequestId });
       return { type: 'upload', result: 'ok' };
     }
     case 'uploadRelease': {
-      const upload = s.uploads.find((u) => u.device === device && u.beginRequestId === request.beginRequestId);
+      const upload = s.uploads.find((u) => u.conversation === 'this' && u.device === device && u.beginRequestId === request.beginRequestId);
       if (upload?.used) return { type: 'upload', result: 'taken' };
       if (!s.releasedUploads.some((r) => r.device === device && r.beginRequestId === request.beginRequestId)) {
         s.releasedUploads.push({ device, beginRequestId: request.beginRequestId });
       }
-      s.uploads = s.uploads.filter((u) => u !== upload);
+      removeUploads(s, (u) => u.device === device && u.beginRequestId === request.beginRequestId);
+      // The stored answers of this upload go with it, so a late begin finds the release.
+      s.receipts = s.receipts.filter((r) => !(r.device === device && r.key === `uploadBegin:${request.beginRequestId}`));
       return { type: 'upload', result: 'released' };
     }
+    case 'backupSaved':
+      return { type: 'ack', accepted: true };
     case 'mirror': {
       const w = c.writer;
       if (w.at !== 'device' || w.device !== device || !w.valid) return { type: 'ack', accepted: false };
       if (JSON.stringify(c.ledger) !== JSON.stringify(request.ledger)) {
         c.ledger = [...request.ledger];
+        c.disk = [...request.ledger];
         c.contentRevision += 1;
       }
       return { type: 'ack', accepted: true };
@@ -715,16 +840,31 @@ export function isCommand(request: Request): request is Command {
 
 /** Decides one request of a device. The given server is left as it is. */
 export function decide(server: Server, device: DeviceId, request: Request): { server: Server; answer: Answer } {
+  // A list only reads.
+  if (request.kind === 'list') return { server, answer: applyPlain(server, device, request) };
   const next = clone(server);
-  const answer = isCommand(request) ? applyCommand(next, device, request) : applyPlain(next, device, request);
-  settleWrite(next.conv);
+  if (isCommand(request)) {
+    const answer = applyCommand(next, device, request);
+    return { server: next, answer };
+  }
+  // A request outside the command sequence repeats its stored answer for a day.
+  const key = receiptKey(request);
+  const receipt = key === null ? undefined : next.receipts.find((r) => r.device === device && r.key === key && next.clock - r.at < DAY);
+  if (receipt) return { server, answer: receipt.answer };
+  const answer = applyPlain(next, device, request);
+  if (key !== null && answer.type !== 'error' && next.paired[device]) {
+    next.receipts = next.receipts.filter((r) => !(r.device === device && r.key === key));
+    next.receipts.push({ device, key, answer, at: next.clock });
+  }
   return { server: next, answer };
 }
 
 /** A request as a connection carries it: the data line and the service state are checked first. */
-export function handle(server: Server, device: DeviceId, epoch: number, request: Request): { server: Server; answer: Answer } {
+export function handle(server: Server, device: DeviceId, epoch: number, pairing: number, request: Request): { server: Server; answer: Answer } {
   if (epoch !== server.epoch) return { server, answer: err('dataEpochChanged') };
   if (!server.up) return { server, answer: err('maintenance') };
+  // A request made with the credentials of an earlier pairing comes from an identity the server has forgotten.
+  if (pairing !== server.pairing[device]) return { server, answer: err('notPaired') };
   return decide(server, device, request);
 }
 
@@ -743,12 +883,17 @@ export function eventEnabled(s: Server, event: ServerEvent): boolean {
       return s.up && run?.phase === 'slot';
     case 'writeBegin':
       return s.up && run?.phase === 'running' && c.writing === null;
+    case 'writeFile':
+      // A run held for a move back finishes the step it registered.
+      return s.up && (run?.phase === 'running' || run?.phase === 'held') && run.messageId === c.writing && !c.written;
     case 'writeCommit':
-      return s.up && c.writing !== null;
+      return s.up && c.writing !== null && c.written;
+    case 'crash':
+      return s.up && run?.phase === 'running';
     case 'runEnd':
       return s.up && run?.phase === 'running' && !c.writing && input !== null;
     case 'goalNext':
-      return canRun(s) && c.goal === 'set' && !hasOpenWork(c) && !c.inputs.some((i) => i.source === 'goal');
+      return canRun(s) && c.goal === 'set' && !hasOpenWork(c) && !c.inputs.some((i) => i.source === 'goal' && (i.state === 'queued' || i.state === 'preparing' || i.state === 'started'));
     case 'moveReady':
       // The package is built from committed files only.
       return s.up && c.move?.stage === 'preparing' && c.writing === null;
@@ -756,28 +901,113 @@ export function eventEnabled(s: Server, event: ServerEvent): boolean {
       return s.up && c.move !== null;
     case 'advance':
       return true;
+    case 'down':
+      return s.up;
     case 'restart':
       return true;
+    case 'fill':
+      return !s.full;
+    case 'free':
+      return s.full;
     case 'backup':
       return s.up;
     case 'restore':
       return s.backup !== null;
+    case 'undoRestore':
+      return s.beforeRestore !== null;
     case 'removeDevice':
       return s.paired[event.device];
+    case 'pair':
+      return !s.paired[event.device];
+    case 'otherPut':
+      return s.up && s.paired[event.device] && !s.uploads.some((u) => u.conversation === 'other' && !u.used) && s.uploads.filter((u) => u.device === event.device && !u.used).length < UPLOAD_LIMIT;
+    case 'otherDone':
+      return s.uploads.some((u) => u.conversation === 'other' && !u.used);
   }
 }
 
 function commitWrite(c: Conversation): void {
   if (c.writing === null) return;
+  const input = inputOf(c, c.writing);
   if (!c.ledger.includes(c.writing)) c.ledger.push(c.writing);
+  if (input) input.steps += 1;
   c.toolRevision += 1;
   c.writing = null;
+  c.written = false;
   c.contentRevision += 1;
 }
 
-// A write whose run has ended is verified on disk and gets a version in the step that ended the run.
+/** A registered write whose worker is gone: what the file on disk holds decides whether it gets a version. */
+function verifyWrite(c: Conversation): void {
+  if (c.writing === null) return;
+  if (c.written && c.disk.includes(c.writing)) {
+    commitWrite(c);
+    return;
+  }
+  c.writing = null;
+  c.written = false;
+}
+
+// A write whose run has ended is verified on disk in the step that ended the run.
 function settleWrite(c: Conversation): void {
-  if (c.writing !== null && c.run?.messageId !== c.writing) commitWrite(c);
+  if (c.writing !== null && c.run?.messageId !== c.writing) verifyWrite(c);
+}
+
+function saved(s: Server): Saved {
+  return { conv: clone(s.conv), uploads: clone(s.uploads), folder: clone(s.folder) };
+}
+
+/** Puts saved data in place of the current data. The data line changes with it. */
+function adopt(s: Server, data: Saved): void {
+  s.epoch += 1;
+  s.conv = clone(data.conv);
+  s.uploads = clone(data.uploads);
+  s.folder = clone(data.folder);
+  // Stored answers of uploads belong to the data they were given on.
+  s.receipts = [];
+  s.snapshots = { A: null, B: null };
+  const r = s.conv;
+  verifyWrite(r);
+  if (r.writer.at === 'cloud') r.writer.fromBackup = true;
+  if (r.writer.at === 'device') {
+    r.writer.valid = false;
+    r.writer.fromBackup = true;
+  }
+  closeMove(s, 'superseded');
+  if (r.run) {
+    const restored = inputOf(r, r.run.messageId);
+    r.run.phase = 'queued';
+    if (restored?.state === 'preparing') restored.state = 'queued';
+  }
+  removeUploads(s, (u) => !u.used && s.releasedUploads.some((x) => x.device === u.device && x.beginRequestId === u.beginRequestId));
+  // Every revocation is carried out again on the adopted data before it is used.
+  for (const revocation of s.revocations) {
+    r.revokedInputs = r.revokedInputs.filter((x) => !(x.device === revocation.device && x.messageId === revocation.messageId));
+    applyRevokeInput(s, revocation.device, { kind: 'revokeInput', requestId: '', ...revocation });
+  }
+  startNextInput(s);
+}
+
+function renamed(device: Holder, gone: DeviceId): Holder {
+  return device === gone ? 'Z' : device;
+}
+
+/** A computer paired again is a new device: what the server kept under its former identity stays under `Z`. */
+function forgetIdentity(s: Server, d: DeviceId): void {
+  const c = s.conv;
+  for (const i of c.inputs) {
+    if (i.sender !== null) i.sender = renamed(i.sender, d);
+    if (i.holder !== null) i.holder = renamed(i.holder, d);
+  }
+  if (c.writer.at === 'device') c.writer.device = renamed(c.writer.device, d);
+  for (const m of c.closedMoves) m.device = renamed(m.device, d);
+  for (const r of c.requests) r.device = renamed(r.device, d);
+  for (const t of c.tombstones) t.device = renamed(t.device, d);
+  for (const r of c.revokedInputs) r.device = renamed(r.device, d);
+  for (const u of s.uploads) u.device = renamed(u.device, d);
+  for (const u of s.releasedUploads) u.device = renamed(u.device, d);
+  for (const r of s.revocations) r.device = renamed(r.device, d);
+  for (const r of s.receipts) r.device = renamed(r.device, d);
 }
 
 function applyEvent(s: Server, event: ServerEvent): void {
@@ -793,7 +1023,9 @@ function applyEvent(s: Server, event: ServerEvent): void {
     }
     case 'prepFail': {
       // Without a permit the input stays returnable; a run that had one cannot be resumed and ends.
-      input!.state = input!.state === 'started' ? 'done' : 'unstarted';
+      // A turn the goal queued by itself has no one to return to: it ends, and the goal queues its next turn.
+      if (input!.state === 'started') input!.state = 'done';
+      else input!.state = input!.source === 'goal' ? 'withdrawn' : 'unstarted';
       c.run = null;
       serverAppend(c);
       startNextInput(s);
@@ -806,11 +1038,14 @@ function applyEvent(s: Server, event: ServerEvent): void {
       return;
     }
     case 'grant': {
-      // The first start grants the permit; the same run resumed keeps the one it has.
+      // The first launch starts from the original message and grants the permit. Every later launch of the
+      // same run resumes from its saved state and is given no original message.
       if (input!.state === 'preparing') {
         input!.state = 'started';
-        input!.freshStarts += 1;
-      } else if (input!.state !== 'started') {
+        input!.launches.push({ runId: run!.runId, mode: 'new', at: input!.steps });
+      } else if (input!.state === 'started') {
+        input!.launches.push({ runId: run!.runId, mode: 'resume', at: input!.steps });
+      } else {
         c.run = null;
         startNextInput(s);
         return;
@@ -822,23 +1057,40 @@ function applyEvent(s: Server, event: ServerEvent): void {
     case 'writeBegin': {
       // The worker has registered the write; the files on disk are between two versions.
       c.writing = run!.messageId;
+      c.written = false;
       c.stream += 1;
+      return;
+    }
+    case 'writeFile': {
+      if (!c.disk.includes(c.writing!)) c.disk.push(c.writing!);
+      c.written = true;
       return;
     }
     case 'writeCommit': {
       commitWrite(c);
       return;
     }
+    case 'crash': {
+      // The worker is gone after it had its permit: the run waits to be resumed.
+      verifyWrite(c);
+      run!.phase = 'queued';
+      return;
+    }
     case 'runEnd': {
       input!.state = 'done';
       c.run = null;
+      if (input!.source === 'goal') {
+        c.goalTurns += 1;
+        c.goal = 'met';
+      }
       serverAppend(c);
       startNextInput(s);
       return;
     }
     case 'goalNext': {
       // The goal queues its next turn by itself; no user sent it and no copy shows it.
-      addInput(c, { messageId: 'goal1', source: 'goal', sender: null, sourceKind: 'server', sourceRequestId: null, hidden: true });
+      const turn = c.inputs.filter((i) => i.source === 'goal').length + 1;
+      addInput(c, { messageId: `goal${turn}`, source: 'goal', sender: null, sourceKind: 'server', sourceRequestId: null, hidden: true });
       serverAppend(c);
       startNextInput(s);
       return;
@@ -846,12 +1098,18 @@ function applyEvent(s: Server, event: ServerEvent): void {
     case 'moveReady': {
       const move = c.move!;
       const manifest = deliverableInputs(c);
+      move.unstarted = manifest.filter((i) => i.state === 'unstarted').map((i) => i.messageId);
       for (const i of manifest) i.state = 'offered';
       serverAppend(c);
       move.stage = 'ready';
       move.packageVersion = c.seq;
-      move.manifest = manifest.map((i) => i.messageId);
+      move.manifest = manifest.map(given);
       move.ledger = [...c.ledger];
+      // What the copy shows beside the message file goes with the package, as it will be once the move is complete.
+      move.inputs = shownInputs(c, move.device)
+        .filter((i) => i.state !== 'offered')
+        .map((i) => (i.state === 'started' ? { ...i, state: 'done' } : i));
+      move.goal = c.goal === 'set';
       move.readyAt = s.clock;
       return;
     }
@@ -866,13 +1124,18 @@ function applyEvent(s: Server, event: ServerEvent): void {
         closeMove(s, 'superseded');
         startNextInput(s);
       }
-      s.uploads = s.uploads.filter((u) => u.used || s.clock - u.at < WEEK);
+      removeUploads(s, (u) => !u.used && s.clock - u.at >= WEEK);
+      s.receipts = s.receipts.filter((r) => s.clock - r.at < DAY);
       s.snapshots = { A: null, B: null };
       return;
     }
+    case 'down': {
+      s.up = false;
+      return;
+    }
     case 'restart': {
-      // The files of a write the worker did not finish are verified and get a version.
-      commitWrite(c);
+      // The files of a write the worker did not finish are verified before anything reads them.
+      verifyWrite(c);
       if (run && run.phase !== 'held') {
         run.phase = 'queued';
         if (input!.state === 'preparing') input!.state = 'queued';
@@ -882,39 +1145,32 @@ function applyEvent(s: Server, event: ServerEvent): void {
       startNextInput(s);
       return;
     }
+    case 'fill': {
+      s.full = true;
+      return;
+    }
+    case 'free': {
+      s.full = false;
+      return;
+    }
     case 'backup': {
-      s.backup = { conv: clone(c), uploads: clone(s.uploads) };
+      s.backup = saved(s);
       return;
     }
     case 'restore': {
-      s.epoch += 1;
-      s.conv = clone(s.backup!.conv);
-      s.uploads = clone(s.backup!.uploads);
-      s.snapshots = { A: null, B: null };
-      const r = s.conv;
-      commitWrite(r);
-      if (r.writer.at === 'cloud') r.writer.fromBackup = true;
-      if (r.writer.at === 'device') {
-        r.writer.valid = false;
-        r.writer.fromBackup = true;
-      }
-      closeMove(s, 'superseded');
-      if (r.run) {
-        const restored = inputOf(r, r.run.messageId);
-        r.run.phase = 'queued';
-        if (restored?.state === 'preparing') restored.state = 'queued';
-      }
-      s.uploads = s.uploads.filter((u) => !s.releasedUploads.some((x) => x.device === u.device && x.beginRequestId === u.beginRequestId) || u.used);
-      // Every revocation is carried out again on the restored data before it is used.
-      for (const revocation of s.revocations) {
-        r.revokedInputs = r.revokedInputs.filter((x) => !(x.device === revocation.device && x.messageId === revocation.messageId));
-        applyRevokeInput(s, revocation.device, { kind: 'revokeInput', requestId: '', ...revocation });
-      }
-      startNextInput(s);
+      s.beforeRestore = saved(s);
+      adopt(s, s.backup!);
+      return;
+    }
+    case 'undoRestore': {
+      const data = s.beforeRestore!;
+      s.beforeRestore = null;
+      adopt(s, data);
       return;
     }
     case 'removeDevice': {
       s.paired[event.device] = false;
+      s.snapshots[event.device] = null;
       if (c.move?.device === event.device) closeMove(s, 'superseded');
       if (c.writer.at === 'device' && c.writer.device === event.device) {
         // A position that came with a restored backup goes back to the cloud.
@@ -927,6 +1183,22 @@ function applyEvent(s: Server, event: ServerEvent): void {
         serverAppend(c);
       }
       startNextInput(s);
+      return;
+    }
+    case 'pair': {
+      forgetIdentity(s, event.device);
+      s.paired[event.device] = true;
+      s.pairing[event.device] += 1;
+      return;
+    }
+    case 'otherPut': {
+      const id = `other${s.folder.filter((f) => f.conversation === 'other').length}`;
+      s.uploads.push({ beginRequestId: id, device: event.device, conversation: 'other', messageId: null, used: false, at: s.clock });
+      s.folder.push({ conversation: 'other', put: id });
+      return;
+    }
+    case 'otherDone': {
+      for (const u of s.uploads) if (u.conversation === 'other') u.used = true;
       return;
     }
   }

@@ -22,7 +22,7 @@ export function play(start: World, ...actions: Action[]): World {
   return w;
 }
 
-export function ev(type: Exclude<ServerEvent['type'], 'advance' | 'removeDevice'>): Action {
+export function ev(type: Exclude<ServerEvent['type'], 'advance' | 'removeDevice' | 'pair' | 'otherPut'>): Action {
   return { t: 'event', event: { type } };
 }
 
@@ -47,22 +47,44 @@ export function rpc(w: World, d: DeviceId): World {
   return play(asked, { t: 'reply', n: asked.replies.length - 1 });
 }
 
+/** The computer releases an upload, or reports a backup, and handles the answer. */
+export function rpcUpload(w: World, d: DeviceId): World {
+  const sent = play(w, { t: 'driveUpload', d });
+  if (sent.requests.length === w.requests.length) throw new Error(`${d} had no upload request to send`);
+  const served = play(sent, { t: 'serve', n: sent.requests.length - 1 });
+  return play(served, { t: 'reply', n: served.replies.length - 1 });
+}
+
 /** A request whose answer is lost. */
 export function askLost(w: World, d: DeviceId): World {
   const asked = ask(w, d);
   return play(asked, { t: 'loseReply', n: asked.replies.length - 1 });
 }
 
+/** One read or sync of a computer as a whole exchange. The world is returned as it is when the computer has nothing to ask. */
+export function sync(w: World, d: DeviceId, t: 'list' | 'read' | 'mirror' | 'reclaim'): World {
+  const sent = step(w, { t, d });
+  if (!sent) return w;
+  recorder?.push(sent);
+  const served = play(sent, { t: 'serve', n: sent.requests.length - 1 });
+  return served.replies.length > sent.replies.length ? play(served, { t: 'reply', n: served.replies.length - 1 }) : served;
+}
+
 /** The computer lists the conversation and reads it to the end. */
 export function look(w: World, d: DeviceId): World {
-  let next = play(w, { t: 'list', d });
-  for (let i = 0; i < 3; i += 1) next = step(next, { t: 'read', d }) ?? next;
+  let next = sync(w, d, 'list');
+  for (let i = 0; i < 3; i += 1) next = sync(next, d, 'read');
   return next;
+}
+
+/** The worker registers a write, writes the file and commits it. */
+export function write(w: World): World {
+  return play(w, ev('writeBegin'), ev('writeFile'), ev('writeCommit'));
 }
 
 /** The active input gets its slot and its permit, the worker writes, and the run ends. */
 export function runToEnd(w: World): World {
-  return play(w, ev('takeSlot'), ev('grant'), ev('writeBegin'), ev('writeCommit'), ev('runEnd'));
+  return play(write(play(w, ev('takeSlot'), ev('grant'))), ev('runEnd'));
 }
 
 /** A created a cloud task whose run has its permit. */
@@ -75,8 +97,7 @@ export function cloudTaskRunning(): World {
 export function localWithHeld(messageIds: string[]): World {
   const w = clone(emptyWorld());
   w.devices.A.copy = ownCopy();
-  w.devices.A.held = messageIds.map((messageId) => ({ messageId, state: 'held', auto: false, registered: false }));
-  w.devices.A.took = [...messageIds];
+  w.devices.A.held = messageIds.map((messageId) => ({ messageId, state: 'held', auto: false, registered: false, finalized: false, handoff: null, attachments: false, files: true }));
   return w;
 }
 

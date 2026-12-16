@@ -202,10 +202,15 @@ export function prepareRestoreDatabase(store: Store, stagedDir: string, undo: bo
         saveReceipt.run(row.device_id, row.request_id, row.digest, row.result, row.created_at, row.method, row.upload_id);
       }
       // What a computer gave up stays given up in the data that takes the place of this data: a
-      // create request it abandoned deletes its task again, and an upload it abandoned is removed.
+      // create request it abandoned deletes its task again, and an unfinished upload it abandoned
+      // is removed, with the answers its requests got, by the first upload sweep of that data.
       const keepAbandoned = staged.db.prepare('INSERT OR IGNORE INTO abandoned_task_creates(device_id,request_id,abandoned_at) VALUES(?,?,?)');
       for (const row of store.db.prepare('SELECT device_id,request_id,abandoned_at FROM abandoned_task_creates').iterate()) {
         keepAbandoned.run(row.device_id, row.request_id, row.abandoned_at);
+      }
+      const keepAbandonedUpload = staged.db.prepare('INSERT OR IGNORE INTO abandoned_uploads(device_id,upload_id,abandoned_at) VALUES(?,?,?)');
+      for (const row of store.db.prepare('SELECT device_id,upload_id,abandoned_at FROM abandoned_uploads').iterate()) {
+        keepAbandonedUpload.run(row.device_id, row.upload_id, row.abandoned_at);
       }
       const keepAborted = staged.db.prepare('INSERT OR IGNORE INTO aborted_uploads(device_id,request_id,aborted_at) VALUES(?,?,?)');
       for (const row of store.db.prepare('SELECT device_id,request_id,aborted_at FROM aborted_uploads').iterate()) {
@@ -214,6 +219,11 @@ export function prepareRestoreDatabase(store: Store, stagedDir: string, undo: bo
       deleteAbandonedTasks(staged);
       // An upload the restored data does not hold is begun again under the requests of its first try.
       staged.db.exec('DELETE FROM request_results WHERE upload_id IS NOT NULL AND upload_id NOT IN (SELECT id FROM uploads)');
+      // A create request whose task the restored data does not hold creates it again.
+      staged.db.exec(`DELETE FROM request_results WHERE method = 'tasks.create' AND json_type(result, '$.result') IS NOT NULL
+        AND NOT EXISTS (SELECT 1 FROM task_create_requests t WHERE t.device_id = request_results.device_id
+          AND t.request_id = request_results.request_id AND t.digest = request_results.digest
+          AND t.conversation_id = json_extract(request_results.result, '$.result.conversationId'))`);
       if (staged.db.prepare('PRAGMA main.foreign_key_check').get()) throw new Error('Broken database reference in backup');
       createServerIdentity(staged);
       onPrepared?.(staged, epoch);

@@ -1,5 +1,5 @@
 import { RpcErrorCode } from '@abu/protocol';
-import { RpcFailure } from '../link/rpcFailure';
+import { RetryableRpcFailure } from '../link/rpcFailure';
 import type { Store } from '../store/store';
 
 const activeOperations = new Set<string>();
@@ -10,8 +10,9 @@ const activeOperations = new Set<string>();
  */
 export function backupBusy(store: Store): boolean { return activeOperations.has(store.dataDir); }
 
+/** Runs a backup or a restore; while another one runs the request is refused for now (`maintenance`). */
 export async function withBackupOperation<T>(store: Store, work: () => Promise<T>): Promise<T> {
-  if (backupBusy(store)) throw new RpcFailure(RpcErrorCode.requestConflict, '备份或恢复正在进行');
+  if (backupBusy(store)) throw new RetryableRpcFailure(RpcErrorCode.maintenance, '备份或恢复正在进行');
   activeOperations.add(store.dataDir);
   try { return await work(); }
   finally { activeOperations.delete(store.dataDir); }

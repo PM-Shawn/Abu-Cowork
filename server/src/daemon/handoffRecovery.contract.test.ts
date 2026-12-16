@@ -171,7 +171,7 @@ it('takes no folder the computer gave up into a conversation it sends to the clo
   // Given up while a backup ran: the folder and its record stay until the sweep after the backup.
   f.db.prepare(`INSERT INTO uploads (id, client_request_id, device_id, purpose, state, total_bytes, created_at, committed_at, last_active_at)
     VALUES (?, ?, ?, 'task', 'committed', 0, 1, 1, 1)`).run(uploadId, beginRequestId, f.deviceId);
-  f.db.prepare('INSERT INTO aborted_uploads (device_id, request_id, aborted_at) VALUES (?, ?, ?)').run(f.deviceId, beginRequestId, f.clock());
+  f.db.prepare('INSERT INTO abandoned_uploads (device_id, upload_id, abandoned_at) VALUES (?, ?, ?)').run(f.deviceId, uploadId, f.clock());
   await expect(f.desk.client.call('handoff.toCloud', { ...params, uploadId, clientRequestId: newRequestId(), origin: { deviceId: f.deviceId } }))
     .rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
   expect(f.db.prepare('SELECT target_id FROM uploads WHERE id = ?').get(uploadId)).toEqual({ target_id: null });

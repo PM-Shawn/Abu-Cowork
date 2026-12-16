@@ -12,6 +12,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { createServerIdentity } from '../store/identity';
 import { createPairingCode } from '../store/pairingCodes';
 import { deviceByPublicKey, getDevice, registerDevice, removeDevices, renameDevice } from '../store/devices';
+import { RetryableRpcFailure } from '../link/rpcFailure';
 import { MethodRouter, type MethodContext } from '../link/session';
 import { TransferRegistry, TRANSFER_TTL_MS } from '../link/transfers';
 import { getSetting } from '../store/settings';
@@ -606,7 +607,10 @@ it.each([1, 2])('refuses with a retryable conflict when a task folder is closed 
   fault.directory = path;
   fault.readsUntilFailure = read;
   try {
-    await expect(createBackup(s.store, 'manual')).rejects.toMatchObject({ code: RpcErrorCode.requestConflict, message: '任务正在修改文件夹，请稍后重试' });
+    const refused = createBackup(s.store, 'manual');
+    await expect(refused).rejects.toMatchObject({ code: RpcErrorCode.requestConflict, message: '任务正在修改文件夹，请稍后重试' });
+    // A request that meets it saves no answer: sent again, it makes the backup.
+    await expect(refused).rejects.toBeInstanceOf(RetryableRpcFailure);
   } finally { fault.directory = ''; }
 });
 

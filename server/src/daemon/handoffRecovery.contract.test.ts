@@ -48,8 +48,11 @@ async function open() {
   const router = new MethodRouter();
   const dir = store.dataDir;
   const driver = new LocalEnvDriver(dir);
+  // Whether a computer has synced its run settings to the server.
+  const sync = { ready: true };
   const service = await RunService.start({ store, events: () => events, cpus: 2, totalMemoryBytes: 4 * 1024 ** 3,
-    settings: () => ({ revision: 1, settings: { language: 'en-US', permissionMode: 'standard', activeModel: { providerId: 'p', modelId: 'm' } } }), deviceTools: () => [],
+    settings: () => sync.ready ? { revision: 1, settings: { language: 'en-US', permissionMode: 'standard', activeModel: { providerId: 'p', modelId: 'm' } } } : undefined,
+    deviceTools: () => [],
     connectors: () => [], connectorDriver: async () => new LocalConnectorDriver(join(dir, 'connector-environments')),
     envDriver: driver, imageVersion: 'test', resourceDir: dir, workerPath: join(dir, 'worker.mjs'),
     egress: () => { throw new Error('Unexpected worker request'); } });
@@ -110,7 +113,7 @@ async function open() {
     };
   }
   return { desk, db, deviceId, folder, service, store, clock, events, router, input, prepareQuestion, queueQuestion, requestReady, ready, backup, changes, sweep,
-    dispatch,
+    dispatch, sync,
     cancel: (requestId: string) => desk.client.call('handoff.cancel', { conversationId: 'notes', requestId, clientRequestId: newRequestId() }),
     complete: (requestId: string) => desk.client.call('handoff.toDevice.complete', { conversationId: 'notes', requestId, clientRequestId: newRequestId() }),
     close: async () => { await desk.close(); await service.halt(); dispose(); } };
@@ -629,19 +632,43 @@ it('gives back to the cloud the restored conversations shown on a computer that 
   } finally { await other.close(); }
 });
 
-it('answers a take-back that arrives before the run service started with an error the computer sends again, and takes it back once started', async () => {
+it('answers a take-back that arrives before the run service started with an error the computer sends again, and takes it back under the same request once started', async () => {
   let started = false;
   const router = new MethodRouter();
   registerHandoffMethods(router, f.store, startedRunService(() => started ? f.service : undefined), f.events, async () => []);
   const starting = await openFileSession(f.store, { router, name: 'Starting' });
+  const takeBack = { conversationId: 'notes', clientRequestId: newRequestId() };
   try {
     f.backup()();
-    await expect(reclaim(starting.client, 'notes')).rejects.toMatchObject({ code: RpcErrorCode.requestConflict });
+    await expect(starting.client.call('handoff.reclaim', takeBack)).rejects.toMatchObject({ code: RpcErrorCode.requestConflict });
     expect(place('notes')).toMatchObject({ location: 'cloud', device_id: null });
     started = true;
-    expect(await reclaim(starting.client, 'notes')).toEqual({ ok: true });
+    expect(await starting.client.call('handoff.reclaim', takeBack)).toEqual({ ok: true });
     expect(place('notes')).toMatchObject({ location: 'device', device_id: starting.device.deviceId });
   } finally { await starting.close(); }
+});
+
+it('refuses the mirror of a conversation whose cloud run is still stopping, and takes the same mirror request once the run stopped', async () => {
+  // After a restore the computer takes the conversation back, and the cloud's run of it stops.
+  f.backup()();
+  expect(await reclaim(f.desk.client, 'notes')).toEqual({ ok: true });
+  f.db.exec("INSERT INTO runs(id,conversation_id,source,state,started_at) VALUES('stopping','notes','user','running',1)");
+  const mirror = {
+    id: 'notes', index: { version: 1, entries: { notes: { id: 'notes', title: 'Notes', createdAt: 1, updatedAt: 9 } } },
+    ledgerFromLine: 0, lines: [{ id: 'desk', role: 'user' as const, content: 'Written on a computer', timestamp: 9 }], checkpoint: null,
+    clientRequestId: newRequestId(),
+  };
+  await expect(f.desk.client.call('conversations.mirror', mirror)).rejects.toMatchObject({ code: RpcErrorCode.requestConflict });
+  f.db.exec("UPDATE runs SET state='stopped' WHERE id='stopping'");
+  expect(await f.desk.client.call('conversations.mirror', mirror)).toEqual({ ok: true });
+});
+
+it('refuses a copy of a conversation with no run settings while no computer has synced them, and copies it once one has', async () => {
+  f.db.exec("UPDATE conversations SET permission_mode=NULL WHERE id='notes'");
+  f.sync.ready = false;
+  await expect(f.desk.client.call('handoff.readCopy', { conversationId: 'notes', offset: 0 })).rejects.toMatchObject({ code: RpcErrorCode.requestConflict });
+  f.sync.ready = true;
+  expect(await f.desk.client.call('handoff.readCopy', { conversationId: 'notes', offset: 0 })).toMatchObject({ snapshotId: expect.any(String) });
 });
 
 it('lets any computer take back a conversation a computer held before the restore, and answers by the place set since', async () => {

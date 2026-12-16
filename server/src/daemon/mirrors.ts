@@ -5,7 +5,7 @@ import { methods, RpcErrorCode } from '@abu/protocol';
 import { z } from 'zod';
 import { isConversationId } from '@/core/session/conversationPaths';
 import type { EventLog } from '../link/events';
-import { RpcFailure } from '../link/rpcFailure';
+import { RetryableRpcFailure, RpcFailure } from '../link/rpcFailure';
 import type { MethodRouter, MethodContext } from '../link/session';
 import { DATA_EPOCH_SQL } from '../store/settings';
 import type { Store } from '../store/store';
@@ -124,7 +124,7 @@ export function writeConversationFile(directory: string, name: string, contents:
  */
 function requireStoppedRun(store: Store, conversationId: string): void {
   if (store.db.prepare("SELECT 1 FROM runs WHERE conversation_id=? AND state='running' LIMIT 1").get(conversationId)) {
-    throw new RpcFailure(RpcErrorCode.requestConflict, 'The cloud run of the conversation did not finish stopping; send the mirror again later');
+    throw new RetryableRpcFailure(RpcErrorCode.requestConflict, 'The cloud run of the conversation did not finish stopping; send the mirror again later');
   }
 }
 

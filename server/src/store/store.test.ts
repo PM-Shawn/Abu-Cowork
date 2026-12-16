@@ -11,8 +11,14 @@ import handoffStorageSql from '../../migrations/0005_handoff_storage.sql?raw';
 import locationEpochSql from '../../migrations/0006_location_epoch.sql?raw';
 import filesDeletedSql from '../../migrations/0007_conversation_files_deleted.sql?raw';
 import attachmentMessagesSql from '../../migrations/0008_attachment_messages.sql?raw';
+import goalArmingSql from '../../migrations/0009_goal_arming.sql?raw';
+import dockerOwnershipSql from '../../migrations/0010_docker_ownership.sql?raw';
+import taskEnvironmentsSql from '../../migrations/0011_task_environments.sql?raw';
+import environmentOperationsSql from '../../migrations/0012_environment_operations.sql?raw';
+import environmentChangesSql from '../../migrations/0013_environment_changes.sql?raw';
+import revisionsSql from '../../migrations/0014_revisions.sql?raw';
 import { openStore, SCHEMA_VERSION, StorageFailure } from './store';
-import { getSetting, setSetting } from './settings';
+import { getSetting, keepThroughRestore, setSetting } from './settings';
 import { enqueueRun } from './queue';
 import { createPairingCode, finishPairingCode, PAIRING_CODE_TTL_MS } from './pairingCodes';
 import { getDevice, registerDevice, touchDevice } from './devices';
@@ -27,6 +33,12 @@ const TABLES = [
   'backups', 'events', 'gate_operations', 'request_results', 'handoff_packages', 'mirror_chunks', 'handoff_receipts',
   'handoff_file_ops', 'attachment_messages', 'aborted_uploads', 'task_environments',
 ];
+
+const migrationsThrough = (version: number) => [
+  initSql, automationsSql, remindedAtSql, cloudTransfersSql, handoffStorageSql, locationEpochSql, filesDeletedSql,
+  attachmentMessagesSql, goalArmingSql, dockerOwnershipSql, taskEnvironmentsSql, environmentOperationsSql,
+  environmentChangesSql, revisionsSql,
+].slice(0, version);
 
 describe('store', () => {
   let dirs: TestDir[] = [];
@@ -232,6 +244,44 @@ describe('store', () => {
       expect(store.db.prepare('SELECT id,location_epoch FROM conversations ORDER BY id').all())
         .toEqual([{ id: 'cloud', location_epoch: 'epoch-2' }, { id: 'desk', location_epoch: 'epoch-1' }]);
       store.close();
+    });
+
+    it('numbers the backups of a version 14 database in the order they were made, after the numbers a rollback kept', () => {
+      const dir = testDir();
+      dirs.push(dir);
+      const path = join(dir.path, 'abu.db');
+      const old = new DatabaseSync(path);
+      for (const sql of migrationsThrough(14)) old.exec(sql);
+      old.exec(`
+        PRAGMA user_version = 14;
+        INSERT INTO settings(key,value,updated_at) VALUES ('backupSequence','9',1);
+        INSERT INTO backups(id,kind,path,bytes,file_sha256,manifest_sha256,created_at)
+          VALUES ('later','auto','/b/later',1,'a','b',200), ('earlier','auto','/b/earlier',1,'a','b',100), ('kept','manual','/b/kept',1,'a','b',150);
+      `);
+      old.close();
+      const store = openStore(path, manualClock());
+      expect(store.db.prepare('SELECT id, sequence, completed_at, saved_at FROM backups ORDER BY sequence').all()).toEqual([
+        { id: 'earlier', sequence: 10, completed_at: 100, saved_at: null },
+        { id: 'kept', sequence: 11, completed_at: 150, saved_at: null },
+        { id: 'later', sequence: 12, completed_at: 200, saved_at: null },
+      ]);
+      expect(getSetting(store, 'backupSequence')).toBe('12');
+      store.close();
+    });
+
+    it('keeps the backups through a rollback into the database of a version whose table has fewer columns', () => {
+      const { store, dispose } = testStore();
+      const older = new DatabaseSync(':memory:');
+      try {
+        for (const sql of migrationsThrough(14)) older.exec(sql);
+        store.db.prepare(`INSERT INTO backups(id,kind,path,bytes,file_sha256,manifest_sha256,created_at,completed_at,sequence)
+          VALUES ('made','auto','/b/made',1,'a','b',100,120,4)`).run();
+        setSetting(store, 'backupSequence', '4');
+        keepThroughRestore(store.db, older);
+        expect(older.prepare('SELECT * FROM backups').all())
+          .toEqual([{ id: 'made', kind: 'auto', path: '/b/made', bytes: 1, file_sha256: 'a', manifest_sha256: 'b', created_at: 100 }]);
+        expect(older.prepare("SELECT value FROM settings WHERE key='backupSequence'").get()).toEqual({ value: '4' });
+      } finally { older.close(); dispose(); }
     });
 
     it('keeps version 8 cleanup records and marks only pre-upgrade environments for their original names', () => {

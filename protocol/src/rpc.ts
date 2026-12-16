@@ -49,6 +49,12 @@ export const bulkHeaderSchema: z.ZodType<BulkHeader> = transfer;
  */
 export const BULK_CLOSE_CHANGED = { code: 1, reason: 'changed' } as const;
 /**
+ * Why the server closed an `abu-bulk/1` connection in the middle of a download: the offer ended
+ * on the way (its device was removed). The stream is never finished, so the computer keeps none
+ * of what arrived.
+ */
+export const BULK_CLOSE_ENDED = { code: 1, reason: 'ended' } as const;
+/**
  * The server's one-line answer to an `abu-bulk/1` upload stream or speed test. `refused`: the
  * bytes arrived whole and the server would not keep them; `error` is that refusal as the
  * JSON-RPC error it is, and the computer handles it as it handles that error answering a request.

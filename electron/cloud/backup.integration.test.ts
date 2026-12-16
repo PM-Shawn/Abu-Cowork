@@ -29,7 +29,7 @@ it('writes a verified backup from the transfer registry and preserves edited or 
   const transfers = new TransferRegistry(manualClock());
   const bytes = Buffer.alloc(700_000, 0x41);
   const transferId = transfers.offerDownload(server.deviceId, 'backup', async () => bytes);
-  const transfer = { id: 'archive', createdAt: 1, size: bytes.length, sha256: hash(bytes), kind: 'backup', offset: 0, transferId, fileName: 'Abu.abubackup' };
+  const transfer = { id: 'archive', createdAt: 1, sequence: 1, size: bytes.length, sha256: hash(bytes), kind: 'backup', offset: 0, transferId, fileName: 'Abu.abubackup' };
   const done = new Error('Connection finished');
   const download = async (_server: unknown, header: unknown, write: (chunk: Uint8Array) => Promise<void>) => {
     let accepted = false;

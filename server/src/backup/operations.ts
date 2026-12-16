@@ -10,8 +10,7 @@ import type { TransferRegistry } from '../link/transfers';
 import { getDevice } from '../store/devices';
 import type { Store } from '../store/store';
 import { autoCopyDevice } from './auto';
-import { createBackup, getBackup, removeManualBackup, type BackupRecord } from './create';
-import { backupBusy } from './operation';
+import { createBackup, getBackup, markManualBackupSaved, type BackupRecord } from './create';
 import { checkRestoreSpace, restoreBackup, undoRestore, type RestoreLifecycle } from './restore';
 import { BackupVerificationError } from './verify';
 import { grantTaskFolders } from '../env/taskFolders';
@@ -32,10 +31,11 @@ function verificationReason(error: Error): string | undefined {
 
 /**
  * Streams the archive from disk, checked against its recorded digest. A manual backup lives in
- * staging only until the computer has it: once sent whole, it is removed from the server.
+ * staging until the computer reports it saved (`backup.saved`) or a day after it was finished
+ * (`pruneManualBackups`); until then the computer may download it again.
  */
 function offerDownload(store: Store, transfers: TransferRegistry, deviceId: string, backup: BackupRecord) {
-  const transferId = transfers.offerStoredDownload(deviceId, 'backup', async () => {
+  const transferId = transfers.offerStoredDownload(deviceId, 'backup', backup.id, async () => {
     if (backup.kind === 'auto' && autoCopyDevice(store) !== deviceId) throw new RpcFailure(RpcErrorCode.notFound, 'Unknown backup');
     const handle = await open(backup.path, constants.O_RDONLY | constants.O_NOFOLLOW);
     const stat = await handle.stat();
@@ -44,15 +44,15 @@ function offerDownload(store: Store, transfers: TransferRegistry, deviceId: stri
       throw new Error('Backup file size mismatch');
     }
     return { handle, size: backup.size, sha256: backup.sha256 };
-  }, () => {
-    // A restore or a backup in progress, or another download that already ended, leaves it to
-    // `pruneManualBackups`.
-    if (backup.kind === 'manual' && !backupBusy(store) && store.db.prepare('SELECT 1 FROM backups WHERE id=?').get(backup.id)) {
-      removeManualBackup(store, backup.id);
-    }
   });
-  return { id: backup.id, createdAt: backup.createdAt, size: backup.size, sha256: backup.sha256,
+  return { id: backup.id, createdAt: backup.createdAt, sequence: backup.sequence, size: backup.size, sha256: backup.sha256,
     fileName: 'Abu-' + backup.id + '.abubackup', transferId, kind: 'backup' as const, offset: 0 };
+}
+
+/** Whether `device` was given the manual backup `id` by its `backup.create` answer, still kept. */
+function receivedManual(store: Store, device: string, id: string): boolean {
+  return !!store.db.prepare(`SELECT 1 FROM request_results WHERE device_id=?
+    AND json_extract(result,'$.result.kind')='backup' AND json_extract(result,'$.result.id')=?`).get(device, id);
 }
 
 export function registerBackupOperations(router: MethodRouter, store: Store, transfers: TransferRegistry,
@@ -68,10 +68,20 @@ export function registerBackupOperations(router: MethodRouter, store: Store, tra
     const device = requireDesktop(context);
     const backup = getBackup(store, id);
     const allowed = backup.kind === 'auto' ? autoCopyDevice(store) === device :
-      store.db.prepare(`SELECT 1 FROM request_results WHERE device_id=?
-        AND json_extract(result,'$.result.kind')='backup' AND json_extract(result,'$.result.id')=?`).get(device, id);
+      receivedManual(store, device, id) && !store.db.prepare('SELECT 1 FROM backups WHERE id=? AND saved_at IS NOT NULL').get(id);
     if (!allowed) throw new RpcFailure(RpcErrorCode.notFound, 'Unknown backup');
     return offerDownload(store, transfers, device, backup);
+  });
+
+  // The computer wrote the manual backup where its user chose. A backup already removed, by an
+  // earlier report or by its expiry, needs nothing more.
+  router.register('backup.saved', ({ id }, context) => {
+    const device = requireDesktop(context);
+    const row = store.db.prepare('SELECT kind FROM backups WHERE id=?').get(id);
+    if (!row) return { ok: true as const };
+    if (row.kind !== 'manual' || !receivedManual(store, device, id)) throw new RpcFailure(RpcErrorCode.notFound, 'Unknown backup');
+    markManualBackupSaved(store, transfers, id);
+    return { ok: true as const };
   });
 
   const stopping = (context: MethodContext): RestoreLifecycle => {

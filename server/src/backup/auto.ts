@@ -67,7 +67,7 @@ export function registerBackupSettings(router: MethodRouter, store: Store): void
     return { ok: true };
   });
   router.register('backup.list', (_params, context) => ({
-    items: requireDesktop(context) !== autoCopyDevice(store) ? [] : listBackups(store).map(({ id, createdAt, size, sha256 }) => ({ id, createdAt, size, sha256 })),
+    items: requireDesktop(context) !== autoCopyDevice(store) ? [] : listBackups(store).map(({ id, createdAt, sequence, size, sha256 }) => ({ id, createdAt, sequence, size, sha256 })),
   }));
 }
 

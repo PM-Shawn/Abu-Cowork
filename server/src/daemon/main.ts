@@ -145,7 +145,6 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
   // File changes of handoff steps that committed before the previous daemon stopped.
   applyFileOps(store);
   reconcileBackups(store);
-  pruneManualBackups(store);
   const browserLogins = new BrowserLogins(store);
   rmSync(libraryStagingDirectory(store), { recursive: true, force: true });
   // Offers live in memory: staged downloads and unfinished folder files of a previous run are
@@ -356,7 +355,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
         onFailed: () => link.events.publishEvent('backup.autoFailed', null, { failedAt: store.now() }),
       }),
       undoExpiry: () => expireUndoPoint(store),
-      manualBackupExpiry: () => pruneManualBackups(store),
+      manualBackupExpiry: () => pruneManualBackups(store, link.transfers),
       deletedCloudFolders: () => cloudFolders?.removeDeleted(),
     }).then(error => {
       cleanupFailures = error ? cleanupFailures + 1 : 0;

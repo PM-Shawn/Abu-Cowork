@@ -19,9 +19,16 @@ async function receive(serverId: string, token: string, transfer: BackupTransfer
   return saved;
 }
 
+/**
+ * Makes a backup and writes it where the user chooses. The server keeps the archive until it
+ * hears the file is in place (`backup.saved`), so a save that fails loses nothing on the server.
+ */
 export async function saveBackupToComputer(connection: Pick<CloudClient, 'call'>, serverId: string, title: string): Promise<void> {
   const destination = await invokeCloud<Destination | null>('backup.choose', { serverId, title, mode: 'manual' });
-  if (destination) await receive(serverId, destination.token, await connection.call('backup.create', { clientRequestId: crypto.randomUUID() }));
+  if (!destination) return;
+  const transfer = await connection.call('backup.create', { clientRequestId: crypto.randomUUID() });
+  await receive(serverId, destination.token, transfer);
+  await connection.call('backup.saved', { id: transfer.id });
 }
 
 type RestoreOffer = Extract<z.output<typeof methods['backup.restore']['result']>, { stage: 'prepare' }>;
@@ -140,10 +147,11 @@ export async function restoreSelectedBackup(connection: RestoreConnection, serve
   }, requestPassword);
 }
 
-export function latestBackup(items: BackupItem[], previous?: Pick<BackupItem, 'createdAt'>) {
+/** The newest backup by the server's `sequence`, if it is newer than the copy `previous`. */
+export function latestBackup(items: BackupItem[], previous?: Pick<BackupItem, 'sequence'>) {
   let newest: BackupItem | undefined;
   for (const item of items) {
-    if (item.createdAt > (newest?.createdAt ?? previous?.createdAt ?? -1)) newest = item;
+    if (item.sequence > (newest?.sequence ?? previous?.sequence ?? 0)) newest = item;
   }
   return newest;
 }
@@ -167,7 +175,8 @@ export async function copyLatestBackup(
   const latest = latestBackup(items, previous);
   if (!latest) return;
   const transfer = await connection.call('backup.download', { id: latest.id });
-  if (transfer.id !== latest.id || transfer.size !== latest.size || transfer.sha256 !== latest.sha256 || transfer.createdAt !== latest.createdAt || transfer.offset !== 0) {
+  if (transfer.id !== latest.id || transfer.size !== latest.size || transfer.sha256 !== latest.sha256 || transfer.createdAt !== latest.createdAt
+    || transfer.sequence !== latest.sequence || transfer.offset !== 0) {
     throw new Error('Backup transfer does not match the selected backup');
   }
   const file = await save(transfer);
@@ -182,7 +191,9 @@ const fileName = z.string().regex(/^Abu-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89
 const owned = z.strictObject({ name: fileName, sha256: z.hash('sha256') });
 const copySettings = z.strictObject({
   directory: z.string().min(1), token: z.string().min(1), enabled: z.boolean(),
-  copy: owned.extend({ id: z.string().min(1), createdAt: z.int().nonnegative(), size: z.int().nonnegative(), pendingRemoval: owned.optional() }).optional(),
+  copy: owned.extend({
+    id: z.string().min(1), createdAt: z.int().nonnegative(), sequence: z.int().positive(), size: z.int().nonnegative(), pendingRemoval: owned.optional(),
+  }).optional(),
 });
 const settingsKey = ({ serverId, deviceId }: Computer) => `abu-backup-copy:${encodeURIComponent(serverId)}:${encodeURIComponent(deviceId)}`;
 const readLocal = (key: string) => localStorage.getItem(key);

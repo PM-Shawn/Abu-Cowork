@@ -13,6 +13,7 @@ import { createServerIdentity } from '../store/identity';
 import { createPairingCode } from '../store/pairingCodes';
 import { deviceByPublicKey, getDevice, registerDevice, removeDevices, renameDevice } from '../store/devices';
 import { MethodRouter, type MethodContext } from '../link/session';
+import { TransferRegistry, TRANSFER_TTL_MS } from '../link/transfers';
 import { getSetting } from '../store/settings';
 import { openStore } from '../store/store';
 import { manualClock, testDir } from '../testing/fixtures';
@@ -240,6 +241,40 @@ it('keeps the undo point until the next restore or for 30 days, and an undo make
   expect(store.db.prepare("SELECT bytes FROM storage_usage WHERE scope='backup' AND scope_id='undo'").get()?.bytes).toBe(lstatSync(undoDir).blocks * 512);
 });
 
+it('keeps the undo point of the last restore when a later restore fails before or after its data is switched', async () => {
+  const source = server();
+  const identity = await key(source.store);
+  const archive = await createBackup(source.store, 'manual');
+  const target = server();
+  let store = target.store;
+  const reopen = () => {
+    store = openStore(join(target.dir, 'abu.db'), target.clock);
+    const opened = store;
+    cleanup.push(() => { if (opened.db.isOpen) opened.close(); });
+  };
+  const undoDir = join(target.dir, 'backups/undo');
+  const firstAt = target.clock();
+  await restoreBackup(store, archive.path, identity, { stopRuns: async () => {}, restart: reopen });
+  expect(readdirSync(undoDir)).toEqual([firstAt + '.tar.gz']);
+
+  target.clock.advance(3_600_000);
+  await expect(restoreBackup(store, archive.path, identity, { stopRuns: async () => {}, restart: reopen, onPrepared: () => {
+    throw new Error('The database of the backup could not be prepared');
+  } })).rejects.toThrow('The database of the backup could not be prepared');
+  expect(readdirSync(undoDir)).toEqual([firstAt + '.tar.gz']);
+  expect(undoPoint(store)).toBe(firstAt);
+
+  target.clock.advance(3_600_000);
+  let restarts = 0;
+  await expect(restoreBackup(store, archive.path, identity, { stopRuns: async () => {}, restart: () => {
+    restarts += 1;
+    if (restarts === 1) throw new Error('The server did not start on the restored data');
+    reopen();
+  } })).rejects.toThrow('The server did not start on the restored data');
+  expect(readdirSync(undoDir)).toEqual([firstAt + '.tar.gz']);
+  expect(existsSync(join(target.dir, 'restore-pending.json'))).toBe(false);
+});
+
 it('exposes the automatic list through the session router only to the desktop selected for copies', async () => {
   const s = server(), router = new MethodRouter();
   registerBackupSettings(router, s.store);
@@ -445,7 +480,7 @@ it('keeps the automatic backups made after a restore when it is undone, each lis
   expect(readFileSync(result, 'utf8')).toBe('before the restore');
   const router = new MethodRouter();
   registerBackupSettings(router, current);
-  const listed = (backup: typeof first) => ({ id: backup.id, createdAt: backup.createdAt, size: backup.size, sha256: backup.sha256 });
+  const listed = (backup: typeof first) => ({ id: backup.id, createdAt: backup.createdAt, sequence: backup.sequence, size: backup.size, sha256: backup.sha256 });
   expect(router.get('backup.list')!({}, { device: getDevice(current, office)! } as MethodContext)).toEqual({ items: [listed(second), listed(first)] });
   // The day's automatic backup is made: no second one that day.
   await runAutoBackup(current, options);
@@ -859,20 +894,48 @@ it('keeps seven automatic archives, retries space once and leaves unrelated file
   expect(existsSync(manual.path)).toBe(true);
 });
 
-it('removes a manual backup the computer never took once its answer can no longer be asked for again', async () => {
+it('removes a manual backup the computer never saved a day after its archive was finished, once no download of it is open', async () => {
   const s = server();
   await key(s.store);
+  const transfers = new TransferRegistry(s.clock);
   const manual = await createBackup(s.store, 'manual');
   const auto = await createBackup(s.store, 'auto');
+  // The archive took an hour to make: the day counts from when it was finished.
+  s.store.db.prepare('UPDATE backups SET created_at=created_at-3600000 WHERE id=?').run(manual.id);
   s.clock.advance(24 * 3_600_000 - 1);
-  pruneManualBackups(s.store);
+  transfers.offerStoredDownload('pc', 'backup', manual.id, async () => { throw new Error('not read'); });
+  pruneManualBackups(s.store, transfers);
   expect(existsSync(manual.path)).toBe(true);
   s.clock.advance(1);
-  pruneManualBackups(s.store);
+  // A download offered just before the day ended is still open.
+  pruneManualBackups(s.store, transfers);
+  expect(existsSync(manual.path)).toBe(true);
+  s.clock.advance(TRANSFER_TTL_MS);
+  pruneManualBackups(s.store, transfers);
   expect(existsSync(manual.path)).toBe(false);
   expect(s.store.db.prepare("SELECT id FROM backups WHERE kind='manual'").all()).toEqual([]);
   expect(s.store.db.prepare("SELECT bytes FROM storage_usage WHERE scope='backup' AND scope_id='staging'").get()?.bytes).toBe(0);
   expect(existsSync(auto.path)).toBe(true);
+});
+
+it('numbers a backup made after the clock went back and the only older one was removed above that one, with the time the clock read', async () => {
+  const s = server();
+  await key(s.store);
+  setAutoBackup(s.store, pc(s.store));
+  const options = { timeZone: 'UTC', onLowSpace: () => {}, onFailed: () => {} };
+  await runAutoBackup(s.store, options);
+  const [copied] = listBackups(s.store);
+  // The clock is set back by a week; the backup needs the space of the only one there.
+  s.clock.advance(-7 * 86_400_000);
+  let removed = false;
+  await runAutoBackup(s.store, { ...options, availableBytes: () => {
+    removed ||= !existsSync(copied.path);
+    return removed ? Number.MAX_SAFE_INTEGER : 0;
+  } });
+  const [made] = listBackups(s.store);
+  expect(made.id).not.toBe(copied.id);
+  expect(made.createdAt).toBe(s.clock());
+  expect(made.sequence).toBeGreaterThan(copied.sequence);
 });
 
 it('keeps the backup made after the server clock went back as the newest one, and drops the oldest', async () => {
@@ -892,7 +955,9 @@ it('keeps the backup made after the server clock went back as the newest one, an
   const after = listBackups(s.store);
   expect(after).toHaveLength(7);
   expect(before.map(backup => backup.id)).not.toContain(after[0].id);
-  expect(after[0].createdAt).toBeGreaterThan(before[0].createdAt);
+  expect(after[0].createdAt).toBe(s.clock());
+  expect(after[0].createdAt).toBeLessThan(before[6].createdAt);
+  expect(after[0].sequence).toBeGreaterThan(before[0].sequence);
   expect(existsSync(after[0].path)).toBe(true);
   expect(after.slice(1)).toEqual(before.slice(0, 6));
   expect(existsSync(before[6].path)).toBe(false);

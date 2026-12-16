@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
-  closeSync, copyFileSync, existsSync, fsyncSync, linkSync, mkdirSync, mkdtempSync, openSync,
+  closeSync, copyFileSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync,
   readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
@@ -13,8 +13,10 @@ import { methods } from '@abu/protocol';
 
 const rollbackSchema = methods['update.status'].result.shape.lastRollback.unwrap();
 
+const VERSION = /^[0-9]+\.[0-9]+\.[0-9]+(?:[.-][a-zA-Z0-9.-]+)?$/u;
+
 export function versionId(id: string): string {
-  if (!/^[0-9]+\.[0-9]+\.[0-9]+(?:[.-][a-zA-Z0-9.-]+)?$/u.test(id)) throw new Error('Invalid update version');
+  if (!VERSION.test(id)) throw new Error('Invalid update version');
   return id;
 }
 
@@ -45,14 +47,28 @@ export function pruneOldVersions(install: string, healthyAt: number, now: number
  * Removes the data snapshots of updates the supervisor committed. A snapshot is needed only while
  * an update is `activating` or `pending`: until then a rollback restores it. `updateSnapshot`
  * writes the snapshot and the marker in one synchronous step, so no snapshot in use is seen here
- * without its marker.
+ * without its marker. Only what `updateSnapshot` and `markPendingUpdate` make is removed: a
+ * directory `snapshot-<version>` whose `release.json` names that version, and their staging
+ * directories (`mkdtemp`). Another entry named like them was put there by someone else and stays.
  */
 export function pruneUpdateSnapshots(data: string): void {
   const update = join(data, 'update');
   if (!existsSync(update) || existsSync(join(update, 'pending')) || existsSync(join(update, 'activating'))) return;
-  for (const name of readdirSync(update)) {
-    if (/^\.?snapshot-/u.test(name) || name.startsWith('.pending-')) rmSync(join(update, name), { recursive: true, force: true });
+  for (const entry of readdirSync(update, { withFileTypes: true })) {
+    if (!/^(?:\.?snapshot|\.pending)-/u.test(entry.name)) continue;
+    const path = join(update, entry.name);
+    if (entry.isDirectory() && (/^\.(?:snapshot|pending)-[A-Za-z0-9]{6}$/u.test(entry.name) || madeSnapshot(path, entry.name))) {
+      rmSync(path, { recursive: true });
+    } else console.warn(`[update] kept ${path}: the server did not make it`);
   }
+}
+
+function madeSnapshot(path: string, name: string): boolean {
+  const from = /^snapshot-(.+)$/u.exec(name)?.[1];
+  if (from === undefined || !VERSION.test(from)) return false;
+  const release = join(path, 'release.json');
+  if (!lstatSync(release, { throwIfNoEntry: false })?.isFile()) return false;
+  return (JSON.parse(readFileSync(release, 'utf8')) as { from?: unknown }).from === from;
 }
 
 /** The daemon has stopped dispatching runs before taking this snapshot. */

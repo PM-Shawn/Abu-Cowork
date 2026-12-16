@@ -307,7 +307,8 @@ it('measures retained files when deleting an old archive that has no storage_usa
     const file = join(dir, 'old-backup.abubackup');
     writeFileSync(file, 'archive');
     writeFileSync(join(dir, 'unrelated'), 'keep');
-    store.db.prepare("INSERT INTO backups VALUES('old-backup','manual',?,7,?,?,0)").run(file, 'a'.repeat(64), 'b'.repeat(64));
+    store.db.prepare(`INSERT INTO backups(id,kind,path,bytes,file_sha256,manifest_sha256,created_at,completed_at,sequence)
+      VALUES('old-backup','manual',?,7,?,?,0,0,1)`).run(file, 'a'.repeat(64), 'b'.repeat(64));
     removeManualBackup(store, 'old-backup');
     expect(existsSync(file)).toBe(false);
     const allocated = lstatSync(dir).blocks * 512 + lstatSync(join(dir, 'unrelated')).blocks * 512;

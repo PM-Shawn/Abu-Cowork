@@ -2,14 +2,14 @@ import { describe, expect, it, vi } from 'vitest';
 import { setLanguage } from '@/i18n';
 import { useToastStore } from '@/stores/toastStore';
 import {
-  backupCopyDate, copyLatestBackup, latestBackup, observeBackupConnection, restoreBackupFromComputer, uploadUnlockedBackup,
+  backupCopyDate, copyLatestBackup, latestBackup, observeBackupConnection, restoreBackupFromComputer, saveBackupToComputer, uploadUnlockedBackup,
 } from './backupCopy';
 import type { CloudClient } from './client';
 import type { CloudConnection } from './connection';
 
 const bytes = new TextEncoder().encode('abc');
 const sha256 = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
-const backup = { id: 'backup', createdAt: 2, size: 3, sha256 };
+const backup = { id: 'backup', createdAt: 2, sequence: 2, size: 3, sha256 };
 
 function server(download = backup) {
   const call = vi.fn(async (method: string) => {
@@ -28,13 +28,20 @@ describe('desktop backup copies', () => {
     expect(backupCopyDate({ serverId: 'other', deviceId: 'device' }, read)).toBeUndefined();
   });
   it('selects the newest server backup only when it is newer than the saved copy', () => {
-    const older = { ...backup, id: 'previous', createdAt: 1 };
+    const older = { ...backup, id: 'previous', createdAt: 1, sequence: 1 };
     expect(latestBackup([backup, older], older)).toEqual(backup);
     expect(latestBackup([backup, older], backup)).toBeUndefined();
   });
 
+  it('takes a backup made after the server clock was set back, by its number', () => {
+    // The copy was made on 15 December; the clock then read 8 December when the newer backup was made.
+    const saved = { ...backup, id: 'saved', createdAt: 1_797_292_800_000, sequence: 7 };
+    const made = { ...backup, id: 'made', createdAt: 1_796_688_000_000, sequence: 8 };
+    expect(latestBackup([made], saved)).toEqual(made);
+  });
+
   it('passes the previous copy and its digest to the host after receiving the newer copy', async () => {
-    const previous = { ...backup, id: 'previous', createdAt: 1, name: 'last.abubackup' };
+    const previous = { ...backup, id: 'previous', createdAt: 1, sequence: 1, name: 'last.abubackup' };
     const remove = vi.fn();
     const store = vi.fn();
     const { client, call } = server();
@@ -53,6 +60,28 @@ describe('desktop backup copies', () => {
     expect(remove).toHaveBeenCalledWith('older.abubackup', sha256);
     expect(record).toHaveBeenLastCalledWith({ ...backup, name: 'new.abubackup' });
     expect(call.mock.calls).toEqual([['backup.list', {}]]);
+  });
+
+  it('tells the server a backup is saved only once the file is in place', async () => {
+    const transfer = { ...backup, transferId: 'transfer', kind: 'backup', offset: 0, fileName: 'backup.abubackup' };
+    const call = vi.fn(async (method: string) => method === 'backup.create' ? transfer : { ok: true });
+    const client = { call } as unknown as Pick<CloudClient, 'call'>;
+    const host = vi.fn(async (action: string) => action === 'backup.choose'
+      ? { ok: true, value: { token: 'chosen', path: '/chosen/Abu.abubackup' } }
+      : { ok: false, error: { code: 'EIO', message: 'The disk refused the write' } });
+    vi.stubGlobal('__ABU_SHELL__', { cloud: host });
+    try {
+      await expect(saveBackupToComputer(client, 'server', 'Save')).rejects.toThrow('The disk refused the write');
+      expect(call.mock.calls.map(([method]) => method)).toEqual(['backup.create']);
+      host.mockImplementation(async (action: string) => ({ ok: true, value: action === 'backup.choose'
+        ? { token: 'chosen', path: '/chosen/Abu.abubackup' } : { name: 'Abu.abubackup', path: '/chosen/Abu.abubackup' } }));
+      await saveBackupToComputer(client, 'server', 'Save');
+      expect(call).toHaveBeenLastCalledWith('backup.saved', { id: 'backup' });
+    } finally {
+      vi.unstubAllGlobals();
+      localStorage.removeItem('abu-backup-id-sha256:backup');
+      localStorage.removeItem('abu-backup-sha256:/chosen/Abu.abubackup');
+    }
   });
 
   it('rejects a changed transfer before creating a local file', async () => {

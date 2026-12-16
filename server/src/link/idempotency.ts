@@ -43,14 +43,15 @@ function digestOf(store: Store, method: string, params: Record<string, unknown>)
 }
 
 type Outcome = { result: unknown } | { error: { code: RpcErrorCode; message: string } };
-export type RecordResult = (target: Store, result: unknown) => void;
+/** Records the reply in `target`; `at` is the time of the receipt, `target.now()` when omitted. */
+export type RecordResult = (target: Store, result: unknown, at?: number) => void;
 
 function conflict(): never {
   throw new RpcFailure(RpcErrorCode.requestConflict, 'This clientRequestId was already used for a different request');
 }
 
-function saveOutcome(target: Store, deviceId: string, requestId: string, digest: string, outcome: Outcome): void {
-  target.db.prepare('INSERT INTO request_results VALUES (?,?,?,?,?)').run(deviceId, requestId, digest, JSON.stringify(outcome), target.now());
+function saveOutcome(target: Store, deviceId: string, requestId: string, digest: string, outcome: Outcome, at = target.now()): void {
+  target.db.prepare('INSERT INTO request_results VALUES (?,?,?,?,?)').run(deviceId, requestId, digest, JSON.stringify(outcome), at);
 }
 
 /** A reconnect starts at prepare, even if the previous commit already installed the database. */
@@ -120,9 +121,9 @@ export class IdempotencyCache {
     }
     const reply = Promise.resolve().then(async () => {
       let response: { result: unknown } | undefined;
-      await work((target, result) => {
+      await work((target, result, at) => {
         response = { result };
-        if (!offer) saveOutcome(target, deviceId, requestId, digest, response);
+        if (!offer) saveOutcome(target, deviceId, requestId, digest, response, at);
       }).catch((error: unknown) => {
         if (!restore && error instanceof RpcFailure && !(error instanceof RetryableRpcFailure) && this.store.db.isOpen) {
           saveOutcome(this.store, deviceId, requestId, digest, { error: { code: error.code, message: error.message } });

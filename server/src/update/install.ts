@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import {
-  closeSync, copyFileSync, existsSync, fsyncSync, linkSync, mkdirSync, mkdtempSync, openSync,
+  closeSync, copyFileSync, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync,
   readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import gt from 'semver/functions/gt.js';
+import { z } from 'zod';
 import type { Store } from '../store/store';
 import { mergeSnapshotDevices } from '../backup/devices';
 import { keepThroughRestore } from '../store/settings';
@@ -13,8 +14,10 @@ import { methods } from '@abu/protocol';
 
 const rollbackSchema = methods['update.status'].result.shape.lastRollback.unwrap();
 
+const VERSION = /^[0-9]+\.[0-9]+\.[0-9]+(?:[.-][a-zA-Z0-9.-]+)?$/u;
+
 export function versionId(id: string): string {
-  if (!/^[0-9]+\.[0-9]+\.[0-9]+(?:[.-][a-zA-Z0-9.-]+)?$/u.test(id)) throw new Error('Invalid update version');
+  if (!VERSION.test(id)) throw new Error('Invalid update version');
   return id;
 }
 
@@ -39,6 +42,49 @@ export function pruneOldVersions(install: string, healthyAt: number, now: number
       rmSync(join(versions, entry.name), { recursive: true });
     }
   }
+}
+
+/**
+ * Removes the data snapshots of updates the supervisor committed. A snapshot is needed only while
+ * an update is `activating` or `pending`: until then a rollback restores it. `updateSnapshot`
+ * writes the snapshot and the marker in one synchronous step, so no snapshot in use is seen here
+ * without its marker. Only what `updateSnapshot` and `markPendingUpdate` make is removed: a
+ * directory `snapshot-<version>` whose `release.json` names that version, and their staging
+ * directories (`mkdtemp`). Another entry named like them was put there by someone else and stays.
+ */
+export function pruneUpdateSnapshots(data: string): void {
+  const update = join(data, 'update');
+  if (!existsSync(update) || existsSync(join(update, 'pending')) || existsSync(join(update, 'activating'))) return;
+  for (const entry of readdirSync(update, { withFileTypes: true })) {
+    if (!/^(?:\.?snapshot|\.pending)-/u.test(entry.name)) continue;
+    const path = join(update, entry.name);
+    if (entry.isDirectory() && (/^\.(?:snapshot|pending)-[A-Za-z0-9]{6}$/u.test(entry.name) || madeSnapshot(path, entry.name))) {
+      rmSync(path, { recursive: true });
+    } else console.warn(`[update] kept ${path}: the server did not make it`);
+  }
+}
+
+/** The part of the `release.json` `updateSnapshot` writes that names the snapshot's version. */
+const snapshotRelease = z.object({ from: z.string() });
+
+/**
+ * Whether `updateSnapshot` made the directory `path`: its `release.json` names the version in
+ * its name. A file that is no JSON, or JSON of another shape, was not written by it.
+ */
+function madeSnapshot(path: string, name: string): boolean {
+  const from = /^snapshot-(.+)$/u.exec(name)?.[1];
+  if (from === undefined || !VERSION.test(from)) return false;
+  const release = join(path, 'release.json');
+  if (!lstatSync(release, { throwIfNoEntry: false })?.isFile()) return false;
+  let content: unknown;
+  try {
+    content = JSON.parse(readFileSync(release, 'utf8'));
+  } catch (error) {
+    if (error instanceof SyntaxError) return false;
+    throw error;
+  }
+  const parsed = snapshotRelease.safeParse(content);
+  return parsed.success && parsed.data.from === from;
 }
 
 /** The daemon has stopped dispatching runs before taking this snapshot. */

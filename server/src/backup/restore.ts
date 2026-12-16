@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { FileHandle } from 'node:fs/promises';
 import {
-  closeSync, createReadStream, createWriteStream, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync,
+  closeSync, createReadStream, createWriteStream, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, mkdtempSync,
   openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -19,9 +19,8 @@ import { mergeSnapshotDevices } from './devices';
 import { RpcErrorCode } from '@abu/protocol';
 import { RpcFailure } from '../link/rpcFailure';
 import { adoptRestoredFolders, grantTaskFolders } from '../env/taskFolders';
-import {
-  backupBusy, dataSize, diskAvailable, measureBackupUsage, payloadRoots, requireSpace, stagingMarker, withBackupOperation,
-} from './format';
+import { dataSize, diskAvailable, measureBackupUsage, payloadRoots, requireSpace, stagingMarker } from './format';
+import { backupBusy, withBackupOperation } from './operation';
 import { latestUndo, undoDirectory, undoPoint } from './undo';
 import { BackupVerificationError, unpackPayload, verifyBackup } from './verify';
 import { version } from '../../../package.json';
@@ -37,7 +36,8 @@ export function checkRestoreSpace(store: Store, size: number, originalSize: numb
   requireSpace(availableBytes(store.dataDir), size + Math.max(3 * size, originalSize) + dataSize(store));
 }
 
-const switchRoots = [...payloadRoots, 'abu.db-wal', 'abu.db-shm'] as const;
+// The undo point is replaced with the data, so a restore that does not commit keeps the one before it.
+const switchRoots = [...payloadRoots, 'abu.db-wal', 'abu.db-shm', 'backups/undo'] as const;
 const pendingName = 'restore-pending.json';
 const previousName = 'restore-previous';
 
@@ -86,7 +86,11 @@ export function recoverRestore(dataDir: string): void {
   }
 }
 
-function switchData(dataDir: string, staged: string): () => void {
+/**
+ * Puts the staged data in place and keeps the pending marker: until `commit`, a power loss
+ * returns the data from before the restore at the next start. `recover` returns it now.
+ */
+function switchData(dataDir: string, staged: string): { commit(): void; recover(): void } {
   const previous = join(dataDir, previousName);
   const pending = join(dataDir, pendingName);
   if (existsSync(pending)) throw new Error('A previous restore requires recovery');
@@ -103,16 +107,22 @@ function switchData(dataDir: string, staged: string): () => void {
       if (old.includes(root)) move(live, join(previous, root));
       if (existsSync(next)) move(next, live);
     }
-    rmSync(pending);
-    syncDir(dataDir);
     complete = true;
   } finally {
     if (!complete) recoverPendingRestore(dataDir);
   }
-  return () => {
-    writeFileSync(marker, JSON.stringify(old), { mode: 0o600, flush: true });
-    move(marker, pending);
-    recoverPendingRestore(dataDir);
+  return {
+    commit: () => {
+      rmSync(pending);
+      syncDir(dataDir);
+    },
+    recover: () => {
+      if (!existsSync(pending)) {
+        writeFileSync(marker, JSON.stringify(old), { mode: 0o600, flush: true });
+        move(marker, pending);
+      }
+      recoverPendingRestore(dataDir);
+    },
   };
 }
 
@@ -182,11 +192,17 @@ export function prepareRestoreDatabase(store: Store, stagedDir: string, undo: bo
       else deleteSetting(staged, 'addressRegistrationPending');
       revokeAllHandoffs(staged);
       staged.db.prepare("DELETE FROM storage_usage WHERE scope='backup'").run();
-      for (const bucket of ['auto', 'undo', 'staging'] as const) measureBackupUsage(staged, bucket, store.dataDir);
+      // The undo point the restore puts in place is in the staged data.
+      for (const bucket of ['auto', 'undo', 'staging'] as const) measureBackupUsage(staged, bucket, bucket === 'undo' ? stagedDir : store.dataDir);
       staged.db.exec('DELETE FROM request_results');
       const saveReceipt = staged.db.prepare('INSERT INTO request_results(device_id,request_id,digest,result,created_at) VALUES(?,?,?,?,?)');
       for (const row of store.db.prepare('SELECT device_id,request_id,digest,result,created_at FROM request_results').iterate()) {
         saveReceipt.run(row.device_id, row.request_id, row.digest, row.result, row.created_at);
+      }
+      // A create request its computer abandoned stays abandoned in the data that takes the place of this data.
+      const keepAbandoned = staged.db.prepare('INSERT OR IGNORE INTO abandoned_task_creates(device_id,request_id,abandoned_at) VALUES(?,?,?)');
+      for (const row of store.db.prepare('SELECT device_id,request_id,abandoned_at FROM abandoned_task_creates').iterate()) {
+        keepAbandoned.run(row.device_id, row.request_id, row.abandoned_at);
       }
       if (staged.db.prepare('PRAGMA main.foreign_key_check').get()) throw new Error('Broken database reference in backup');
       createServerIdentity(staged);
@@ -196,28 +212,23 @@ export function prepareRestoreDatabase(store: Store, stagedDir: string, undo: bo
   } finally { staged.close(); }
 }
 
-function removeUndo(store: Store, keep?: string): void {
-  const dir = undoDirectory(store);
-  for (const name of readdirSync(dir)) {
-    if (name !== keep) rmSync(join(dir, name), { recursive: true, force: true });
-  }
-  measureBackupUsage(store, 'undo');
-}
-
 /** Deletes an undo point 30 days after it was taken. */
 export function expireUndoPoint(store: Store): void {
   if (backupBusy(store) || latestUndo(store) === undefined || undoPoint(store) !== undefined) return;
-  removeUndo(store);
+  const dir = undoDirectory(store);
+  for (const name of readdirSync(dir)) rmSync(join(dir, name), { recursive: true, force: true });
+  measureBackupUsage(store, 'undo');
 }
 
-async function saveUndo(store: Store, work: string): Promise<void> {
-  const createdAt = store.now();
-  mkdirSync(undoDirectory(store), { recursive: true, mode: 0o700 });
-  const pending = join(work, 'undo.tar.gz');
+/** The staged data's undo folder: `switchData` puts it in place of the current one. */
+const stagedUndo = (staged: string) => join(staged, 'backups/undo');
+
+/** Packs the current data as the undo point of this restore, into the staged data. */
+async function saveUndo(store: Store, work: string, staged: string): Promise<void> {
+  mkdirSync(stagedUndo(staged), { recursive: true, mode: 0o700 });
   const info = { originalSize: 0, manifestSha256: '' };
-  await pipeline(createPayload(store, work, false, version, info), createGzip(), createWriteStream(pending, { flags: 'wx', mode: 0o600, flush: true }));
-  move(pending, join(undoDirectory(store), createdAt + '.tar.gz'));
-  removeUndo(store, createdAt + '.tar.gz');
+  await pipeline(createPayload(store, work, false, version, info), createGzip(),
+    createWriteStream(join(stagedUndo(staged), store.now() + '.tar.gz'), { flags: 'wx', mode: 0o600, flush: true }));
 }
 
 async function restore(store: Store, lifecycle: RestoreLifecycle, archive?: { file: string; identity: string; handle?: FileHandle }): Promise<string> {
@@ -243,7 +254,11 @@ async function restore(store: Store, lifecycle: RestoreLifecycle, archive?: { fi
         const createdAt = undoPoint(store);
         if (createdAt === undefined) throw new RpcFailure(RpcErrorCode.notFound, 'No restore to undo');
         mkdirSync(staged, { mode: 0o700 });
-        await unpackPayload(createReadStream(join(undoDirectory(store), createdAt + '.tar.gz')), staged, diskAvailable(dir), false);
+        const undoFile = join(undoDirectory(store), createdAt + '.tar.gz');
+        await unpackPayload(createReadStream(undoFile), staged, diskAvailable(dir), false);
+        // An undo keeps the undo point.
+        mkdirSync(stagedUndo(staged), { recursive: true, mode: 0o700 });
+        linkSync(undoFile, join(stagedUndo(staged), createdAt + '.tar.gz'));
       }
       await lifecycle.stopRuns();
       let epoch: string;
@@ -251,17 +266,19 @@ async function restore(store: Store, lifecycle: RestoreLifecycle, archive?: { fi
       try {
         // Tasks may have closed folders until they stopped; the current data is packed and replaced next.
         await grantTaskFolders(dir);
-        if (archive) await saveUndo(store, work);
+        if (archive) await saveUndo(store, work, staged);
         epoch = prepareRestoreDatabase(store, staged, !archive, lifecycle.onPrepared);
         store.close();
-        recover = switchData(dir, staged);
+        const switched = switchData(dir, staged);
         // The restored task and cloud folders were written as the server account; tasks get them
-        // back as their own. If that fails, the data from before the restore returns.
+        // back as their own. If that fails or the power goes meanwhile, the data from before the
+        // restore returns.
         try { await adoptRestoredFolders(dir); } catch (error) {
-          recover();
-          recover = undefined;
+          switched.recover();
           throw error;
         }
+        switched.commit();
+        recover = switched.recover;
       } finally {
         let restarted = false;
         try { await lifecycle.restart(); restarted = true; }

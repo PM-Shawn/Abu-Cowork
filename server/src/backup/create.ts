@@ -18,23 +18,37 @@ import { environmentId } from '../env/driver';
 import { grantTaskFolders } from '../env/taskFolders';
 import { isChangedEntry, isMissing } from '../daemon/storage';
 import { handoffCheckpoint, stagedLedger, type HeldRun } from '../daemon/heldRuns';
+import { leaveOutUnfinishedUploads } from '../daemon/uploads';
 import { getSetting, setSetting } from '../store/settings';
 import { SCHEMA_VERSION, type Store } from '../store/store';
 import {
   allowedMember, backupReadFailure, checkLink, dataSize, diskAvailable, entryOverhead, hashFile, inTaskFolder, verifyResolvedLink,
-  measureBackupUsage, outerMembers, payloadRoots, requireSpace, sha256, specialType, stagingMarker, tarMember, withBackupOperation,
+  measureBackupUsage, outerMembers, payloadRoots, requireSpace, sha256, specialType, stagingMarker, tarMember,
   type Member, type Skipped,
 } from './format';
+import { backupBusy, withBackupOperation } from './operation';
+import { IDEMPOTENCY_TTL_MS } from '../link/idempotency';
 import { version } from '../../../package.json';
 
 export interface BackupOptions {
   productVersion?: string;
   availableBytes?: (dir: string) => number;
-  onRecorded?: (backup: BackupRecord) => void;
+  /** The computer that asked for a manual backup: the one allowed to download it and report it saved. */
+  deviceId?: string;
+  /** Runs in the transaction that records the backup, finished at `completedAt`. */
+  onRecorded?: (backup: BackupRecord, completedAt: number) => void;
 }
 type BackupKind = 'auto' | 'manual';
-export interface BackupRecord { id: string; kind: BackupKind; path: string; size: number; sha256: string; createdAt: number }
-const fields = 'id, kind, path, bytes AS size, file_sha256 AS sha256, created_at AS createdAt';
+/** `sequence` grows with each backup (`backupSequence`): the highest is the newest, whatever the clock says. */
+export interface BackupRecord { id: string; kind: BackupKind; path: string; size: number; sha256: string; createdAt: number; sequence: number }
+const fields = 'id, kind, path, bytes AS size, file_sha256 AS sha256, created_at AS createdAt, sequence';
+
+/** The stored downloads of the archives (`TransferRegistry.offerStoredDownload`), by backup id. */
+export interface BackupDownloads {
+  storedInUse(id: string): boolean;
+  readingStored(id: string): boolean;
+  withdrawStored(id: string): void;
+}
 
 export function setBackupKey(store: Store, recipient: string, identityFile: string): void {
   const key = bech32.decodeUnsafe(recipient);
@@ -50,7 +64,7 @@ export function setBackupKey(store: Store, recipient: string, identityFile: stri
 }
 
 export function listBackups(store: Store): BackupRecord[] {
-  return store.db.prepare(`SELECT ${fields} FROM backups WHERE kind='auto' ORDER BY created_at DESC,id DESC`).all() as unknown as BackupRecord[];
+  return store.db.prepare(`SELECT ${fields} FROM backups WHERE kind='auto' ORDER BY sequence DESC`).all() as unknown as BackupRecord[];
 }
 
 export function getBackup(store: Store, id: string): BackupRecord {
@@ -77,6 +91,77 @@ export function removeBackup(store: Store, id: string, kind: BackupKind): void {
 }
 
 export function removeManualBackup(store: Store, id: string): void { removeBackup(store, id, 'manual'); }
+
+/**
+ * A computer saved the manual backup `id` where its user chose: the archive is removed now, or
+ * by `pruneManualBackups` once no download reads it and no backup or restore runs. Saying so
+ * again changes nothing.
+ */
+export function markManualBackupSaved(store: Store, downloads: BackupDownloads, id: string): void {
+  store.db.prepare("UPDATE backups SET saved_at=? WHERE id=? AND kind='manual' AND saved_at IS NULL").run(store.now(), id);
+  downloads.withdrawStored(id);
+  if (!backupBusy(store) && !downloads.readingStored(id)) removeManualBackup(store, id);
+}
+
+/**
+ * Removes the manual backups a computer saved, once no download reads them, and those whose
+ * archive was finished as long ago as a `backup.create` answer is kept (`IDEMPOTENCY_TTL_MS`),
+ * once no offer of them is open: no computer can ask for them after it.
+ */
+export function pruneManualBackups(store: Store, downloads: BackupDownloads): void {
+  if (backupBusy(store)) return;
+  const done = store.db.prepare("SELECT id, saved_at AS savedAt FROM backups WHERE kind='manual' AND (saved_at IS NOT NULL OR completed_at <= ?)")
+    .all(store.now() - IDEMPOTENCY_TTL_MS) as { id: string; savedAt: number | null }[];
+  for (const { id, savedAt } of done) {
+    if (savedAt === null ? downloads.storedInUse(id) : downloads.readingStored(id)) continue;
+    downloads.withdrawStored(id);
+    removeManualBackup(store, id);
+  }
+}
+
+/** How many automatic backups are kept; the newest by `sequence`. */
+export const AUTO_BACKUPS_KEPT = 7;
+
+/**
+ * Removes the automatic backups past the newest `AUTO_BACKUPS_KEPT` once no download of them is
+ * open or reading; one still in use stays for a later round.
+ */
+export function pruneAutoBackups(store: Store, downloads: BackupDownloads): void {
+  if (backupBusy(store)) return;
+  for (const old of listBackups(store).slice(AUTO_BACKUPS_KEPT)) {
+    if (!downloads.storedInUse(old.id)) removeBackup(store, old.id, 'auto');
+  }
+}
+
+/** The name `writeBackup` gives an archive: its backup id, a random UUID. */
+const ARCHIVE_NAME = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\.abubackup$/;
+
+/**
+ * Called at startup, before any backup runs. An archive is renamed into place before its record
+ * is written and removed before its record is deleted, so a stop in between leaves an archive
+ * without a record or a record without an archive. Only a regular file with the name of an
+ * archive is taken for one; anything else in the folder was put there by someone else and stays.
+ */
+export function reconcileBackups(store: Store): void {
+  for (const kind of ['auto', 'manual'] as const) {
+    const area = join(store.dataDir, 'backups', kind === 'auto' ? 'auto' : 'staging');
+    const rows = store.db.prepare('SELECT id, path FROM backups WHERE kind=?').all(kind) as { id: string; path: string }[];
+    for (const row of rows) {
+      if (row.path !== backupPath(store, kind, row.id)) throw new Error('Invalid backup path');
+      if (!existsSync(row.path)) store.db.prepare('DELETE FROM backups WHERE id=?').run(row.id);
+    }
+    const recorded = new Set(rows.map(row => row.path));
+    if (existsSync(area)) {
+      for (const name of readdirSync(area)) {
+        const path = join(area, name);
+        if (recorded.has(path)) continue;
+        if (ARCHIVE_NAME.test(name) && lstatSync(path).isFile()) rmSync(path);
+        else console.warn(`[backup] kept ${path}: the server did not make it`);
+      }
+    }
+    measureBackupUsage(store, kind === 'auto' ? 'auto' : 'staging');
+  }
+}
 
 function captureRunFiles(store: Store, db: DatabaseSync, directory: string): void {
   const copy = (file: string) => {
@@ -129,12 +214,14 @@ function captureRunFiles(store: Store, db: DatabaseSync, directory: string): voi
   }
 }
 
-function snapshotDatabase(store: Store, path: string, portable: boolean, runsDir: string): void {
+/** Copies the database to `path`; returns the task folder paths the backup leaves out (`leaveOutUnfinishedUploads`). */
+function snapshotDatabase(store: Store, path: string, portable: boolean, runsDir: string): string[] {
   store.db.prepare('VACUUM INTO ?').run(path);
   const copy = new DatabaseSync(path);
   try {
     captureRunFiles(store, copy, runsDir);
-    if (!portable) return;
+    const leftOut = leaveOutUnfinishedUploads(store, copy);
+    if (!portable) return leftOut;
     copy.exec(`
       PRAGMA foreign_keys=ON;
       PRAGMA journal_mode=DELETE;
@@ -147,12 +234,13 @@ function snapshotDatabase(store: Store, path: string, portable: boolean, runsDir
       DELETE FROM pairing_codes; DELETE FROM push_registrations; DELETE FROM events;
       DELETE FROM secrets WHERE id IN (SELECT id FROM excluded_secrets) OR kind IN ('endpointKey','pairPassword');
       DELETE FROM gate_operations; DELETE FROM request_results; DELETE FROM backups;
-      DELETE FROM settings WHERE key IN ('eventsPrunedThrough','autoBackup','backupAutoAttemptDay','storageLowNotifiedAt','addressRegistrationPending','backupChanges','lastRollback')
+      DELETE FROM settings WHERE key IN ('eventsPrunedThrough','autoBackup','backupAutoAttemptDay','storageLowNotifiedAt','addressRegistrationPending','backupChanges','lastRollback','backupSequence')
         OR key GLOB 'backup:changes-seen:*';
       COMMIT;
       VACUUM;
     `);
     if (copy.prepare('PRAGMA foreign_key_check').get()) throw new Error('Broken database reference in backup');
+    return leftOut;
   } finally { copy.close(); }
 }
 
@@ -187,11 +275,12 @@ export interface PayloadInfo { originalSize: number; manifestSha256: string; ent
 export function createPayload(store: Store, scratch: string, portable: boolean, productVersion: string, info: PayloadInfo, backupId?: string): Readable {
   const database = join(scratch, 'abu.db');
   const runsDir = join(scratch, 'run-files');
-  snapshotDatabase(store, database, portable, runsDir);
+  const leftOut = new Set(snapshotDatabase(store, database, portable, runsDir));
   const members: Member[] = [];
   const skipped: Skipped[] = [];
   async function* member(path: string, absolute: string, optional = false): AsyncGenerator<Buffer> {
     if (!allowedMember(path)) throw new Error('Unsupported backup path: ' + path);
+    if (leftOut.has(path)) return;
     const pinned = join(runsDir, path);
     const runFile = /^conversations\/[^/]+\/(?:run-state\.json(?:\.[^/]+\.tmp)?$|runs(?:\/|$))/.test(path);
     if (runFile || (!existsSync(absolute) && existsSync(pinned))) absolute = pinned;
@@ -324,20 +413,26 @@ async function writeBackup(store: Store, kind: BackupKind, options: BackupOption
     await pipeline(Readable.from(createTar({ cwd: scratch, portable: true, noMtime: true, strict: true }, [...outerMembers])),
       createWriteStream(pending, { flags: 'wx', mode: 0o600, flush: true }));
     const size = statSync(pending).size, digest = await hashFile(pending);
-    const result = { id, kind, path, size, sha256: digest, createdAt };
     renameSync(pending, path);
     const dirFd = openSync(area, 'r');
     try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
-    let recorded = false;
+    let recorded: BackupRecord | undefined;
     try {
       store.transaction(() => {
-        store.db.prepare('INSERT INTO backups(id,kind,path,bytes,file_sha256,manifest_sha256,created_at) VALUES(?,?,?,?,?,?,?)')
-          .run(id, kind, path, size, digest, info.manifestSha256, createdAt);
+        // The seven automatic backups kept and the one the computer copies are chosen by this
+        // number, which grows across removed backups and a clock set back.
+        const sequence = Number(getSetting(store, 'backupSequence') ?? 0) + 1;
+        setSetting(store, 'backupSequence', String(sequence));
+        const completedAt = store.now();
+        store.db.prepare(`INSERT INTO backups(id,kind,path,bytes,file_sha256,manifest_sha256,created_at,completed_at,sequence,device_id)
+          VALUES(?,?,?,?,?,?,?,?,?,?)`)
+          .run(id, kind, path, size, digest, info.manifestSha256, createdAt, completedAt, sequence, options.deviceId ?? null);
         measureBackupUsage(store, kind === 'auto' ? 'auto' : 'staging');
-        options.onRecorded?.(result);
+        const result = { id, kind, path, size, sha256: digest, createdAt, sequence };
+        options.onRecorded?.(result, completedAt);
+        recorded = result;
       });
-      recorded = true;
     } finally { if (!recorded && existsSync(path)) rmSync(path); }
-    return result;
+    return recorded!;
   } finally { rmSync(scratch, { recursive: true, force: true }); }
 }

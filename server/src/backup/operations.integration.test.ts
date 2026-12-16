@@ -10,7 +10,7 @@ import { createGzip } from 'node:zlib';
 import { Encrypter, generateX25519Identity, identityToRecipient } from 'age-encryption';
 import * as tar from 'tar';
 import { expect, it, vi } from 'vitest';
-import { bulkUploadAckSchema, methods, type RpcMethod } from '@abu/protocol';
+import { BULK_CLOSE_ENDED, bulkUploadAckSchema, methods, type RpcMethod } from '@abu/protocol';
 import { memoryBulk, openFileSession } from '../daemon/testing/fileServer';
 import { dockerRestoredFolderOwner, setRestoredFolderOwner, setTaskFolderGrant } from '../env/taskFolders';
 import { EnvctlFailure } from '../env/runscDriver';
@@ -22,12 +22,12 @@ import { registerDevice, removeDevices, type Device } from '../store/devices';
 import { createServerIdentity } from '../store/identity';
 import { getSetting } from '../store/settings';
 import { openStore, type Store } from '../store/store';
-import { testStore } from '../testing/fixtures';
+import { manualClock, testStore } from '../testing/fixtures';
 import { registerBackupOperations } from './operations';
-import { withBackupOperation } from './format';
+import { withBackupOperation } from './operation';
 import { undoPoint } from './undo';
 import { uploadUnlockedBackup } from '../../../src/core/cloud/backupCopy';
-import { createBackup, createPayload, setBackupKey } from './create';
+import { createBackup, createPayload, pruneManualBackups, setBackupKey } from './create';
 import { autoCopyDevice, registerBackupSettings, setAutoBackup } from './auto';
 import request from '../../../protocol/fixtures/v1/backup.setKey.request.json';
 
@@ -165,6 +165,206 @@ it('creates one encrypted archive for concurrent retries and serves its verified
     expect(createHash('sha256').update(Buffer.concat(replies)).digest('hex')).toBe(offer.sha256);
     link.send('backup.restore', { clientRequestId: requestId, stage: 'prepare', size: 10, originalSize: 0 });
     expect((await link.read()).error.code).toBe(-32003);
+  } finally { await link.close(); dispose(); }
+});
+
+/** Bytes gzip cannot shrink, the same in every run: a chain of SHA-256 digests. */
+function incompressible(size: number): Buffer {
+  const bytes = Buffer.alloc(size);
+  let block = createHash('sha256').update('backup').digest();
+  for (let offset = 0; offset < size; offset += block.length) {
+    block.copy(bytes, offset);
+    block = createHash('sha256').update(block).digest();
+  }
+  return bytes;
+}
+
+/** Serves one bulk stream asking for `transferId` and returns what was written to it. */
+async function download(transfers: TransferRegistry, deviceId: string, transferId: string): Promise<Buffer> {
+  const replies: Uint8Array[] = [];
+  const header = Buffer.from(JSON.stringify({ kind: 'backup', transferId, offset: 0 }) + '\n');
+  // The registry reuses its read buffer for the next chunk once a write returns.
+  const stream = { read: async () => header, write: async (bytes: Uint8Array) => { replies.push(Buffer.from(bytes)); }, finish: async () => {} };
+  const end = new Error('finished');
+  let served = false;
+  await expect(transfers.serve({ acceptBi: async () => {
+    if (served) throw end;
+    served = true;
+    return stream;
+  }, close: () => { throw new Error('unexpected close'); } }, deviceId, () => {})).rejects.toBe(end);
+  return Buffer.concat(replies);
+}
+
+it('streams a backup larger than 16 MiB to the computer and removes it from the server once the computer saved it', async () => {
+  const { store, dispose } = testStore();
+  const device = pair(store);
+  setBackupKey(store, request.params.recipient, request.params.identityFile);
+  mkdirSync(join(store.dataDir, 'workspaces/large'), { recursive: true });
+  writeFileSync(join(store.dataDir, 'workspaces/large/data.bin'), incompressible(17 * 1024 * 1024));
+  const link = await connected(store, device);
+  try {
+    link.send('backup.create', { clientRequestId: requestId });
+    const offer = methods['backup.create'].result.parse((await link.read()).result);
+    expect(offer.size).toBeGreaterThan(16 * 1024 * 1024);
+    const archive = join(store.dataDir, 'backups/staging', offer.id + '.abubackup');
+    expect(existsSync(archive)).toBe(true);
+    const sent = await download(link.transfers, device.deviceId, offer.transferId);
+    expect(sent.length).toBe(offer.size);
+    expect(createHash('sha256').update(sent).digest('hex')).toBe(offer.sha256);
+    link.send('backup.saved', { id: offer.id });
+    expect(await link.read()).toMatchObject({ result: { ok: true } });
+    expect(existsSync(archive)).toBe(false);
+    expect(store.db.prepare('SELECT COUNT(*) AS n FROM backups').get()?.n).toBe(0);
+    expect(store.db.prepare("SELECT bytes FROM storage_usage WHERE scope='backup' AND scope_id='staging'").get()?.bytes).toBe(0);
+    link.send('backup.download', { id: offer.id });
+    expect((await link.read()).error.code).toBe(-32004);
+  } finally { await link.close(); dispose(); }
+}, 30_000);
+
+it('keeps a sent manual backup for another download until the computer reports it saved, and answers a repeated report', async () => {
+  const { store, dispose } = testStore();
+  const device = pair(store);
+  setBackupKey(store, request.params.recipient, request.params.identityFile);
+  const link = await connected(store, device);
+  try {
+    link.send('backup.create', { clientRequestId: requestId });
+    const offer = methods['backup.create'].result.parse((await link.read()).result);
+    const archive = join(store.dataDir, 'backups/staging', offer.id + '.abubackup');
+    // The computer received the file and could not write it where its user chose.
+    await download(link.transfers, device.deviceId, offer.transferId);
+    expect(existsSync(archive)).toBe(true);
+    link.send('backup.download', { id: offer.id });
+    const again = methods['backup.download'].result.parse((await link.read()).result);
+    const sent = await download(link.transfers, device.deviceId, again.transferId);
+    expect(createHash('sha256').update(sent).digest('hex')).toBe(offer.sha256);
+    link.send('backup.saved', { id: offer.id });
+    expect(await link.read()).toMatchObject({ result: { ok: true } });
+    expect(existsSync(archive)).toBe(false);
+    link.send('backup.saved', { id: offer.id });
+    expect(await link.read()).toMatchObject({ result: { ok: true } });
+  } finally { await link.close(); dispose(); }
+});
+
+it('refuses a report of a saved backup from a computer that was not given it', async () => {
+  const { store, dispose } = testStore();
+  const device = pair(store);
+  const other = registerDevice(store, { publicKey: 'other', name: 'Other', type: 'desktop', protocolVersion: 1, appVersion: '1' });
+  setBackupKey(store, request.params.recipient, request.params.identityFile);
+  const link = await connected(store, device);
+  const second = await connected(store, other, undefined, link.transfers);
+  try {
+    link.send('backup.create', { clientRequestId: requestId });
+    const offer = methods['backup.create'].result.parse((await link.read()).result);
+    second.send('backup.saved', { id: offer.id });
+    expect((await second.read()).error.code).toBe(-32004);
+    expect(existsSync(join(store.dataDir, 'backups/staging', offer.id + '.abubackup'))).toBe(true);
+  } finally { await second.close(); await link.close(); dispose(); }
+});
+
+it('lets the computer that made a manual backup download it and report it saved after its request receipt is gone', async () => {
+  // Each reading of this clock is a millisecond later than the one before.
+  const base = manualClock();
+  const ticking = Object.assign(() => { base.advance(1); return base(); }, { advance: base.advance });
+  const { store, dispose } = testStore(ticking);
+  const device = pair(store);
+  const other = registerDevice(store, { publicKey: 'other', name: 'Other', type: 'desktop', protocolVersion: 1, appVersion: '1' });
+  setBackupKey(store, request.params.recipient, request.params.identityFile);
+  const link = await connected(store, device);
+  const second = await connected(store, other, undefined, link.transfers);
+  try {
+    link.send('backup.create', { clientRequestId: requestId });
+    const offer = methods['backup.create'].result.parse((await link.read()).result);
+    // The backup is finished at the moment its answer is recorded.
+    const receipt = store.db.prepare('SELECT created_at FROM request_results WHERE device_id=? AND request_id=?').get(device.deviceId, requestId);
+    expect(store.db.prepare('SELECT completed_at FROM backups WHERE id=?').get(offer.id)).toEqual({ completed_at: receipt?.created_at });
+    store.db.prepare('DELETE FROM request_results').run();
+    second.send('backup.download', { id: offer.id });
+    expect((await second.read()).error.code).toBe(-32004);
+    link.send('backup.download', { id: offer.id });
+    const again = methods['backup.download'].result.parse((await link.read()).result);
+    const sent = await download(link.transfers, device.deviceId, again.transferId);
+    expect(createHash('sha256').update(sent).digest('hex')).toBe(offer.sha256);
+    second.send('backup.saved', { id: offer.id });
+    expect((await second.read()).error.code).toBe(-32004);
+    link.send('backup.saved', { id: offer.id });
+    expect(await link.read()).toMatchObject({ result: { ok: true } });
+    expect(existsSync(join(store.dataDir, 'backups/staging', offer.id + '.abubackup'))).toBe(false);
+  } finally { await second.close(); await link.close(); dispose(); }
+});
+
+/** A bulk stream for `transferId` whose writes wait until `release` is called. */
+function heldDownload(transfers: TransferRegistry, deviceId: string, transferId: string) {
+  const replies: Uint8Array[] = [];
+  const header = Buffer.from(JSON.stringify({ kind: 'backup', transferId, offset: 0 }) + '\n');
+  const held = Promise.withResolvers<void>();
+  const writing = Promise.withResolvers<void>();
+  const closed: [number, string][] = [];
+  let finished = false;
+  const stream = {
+    read: async () => header,
+    write: async (bytes: Uint8Array) => { replies.push(Buffer.from(bytes)); writing.resolve(); await held.promise; },
+    finish: async () => { finished = true; },
+  };
+  const end = new Error('finished');
+  let served = false;
+  const serving = transfers.serve({ acceptBi: async () => {
+    if (served) throw end;
+    served = true;
+    return stream;
+  }, close: (code: number, reason: string) => { closed.push([code, reason]); } }, deviceId, () => {})
+    .then(() => 'returned', error => { if (error !== end) throw error; return 'served'; });
+  return { writing: writing.promise, release: () => held.resolve(), serving, closed,
+    bytes: () => Buffer.concat(replies), finished: () => finished };
+}
+
+it('reads a manual backup to its end in every download when one computer reports it saved, then removes it', async () => {
+  const { store, dispose } = testStore();
+  const device = pair(store);
+  setBackupKey(store, request.params.recipient, request.params.identityFile);
+  const link = await connected(store, device);
+  try {
+    link.send('backup.create', { clientRequestId: requestId });
+    const offer = methods['backup.create'].result.parse((await link.read()).result);
+    link.send('backup.download', { id: offer.id });
+    const second = methods['backup.download'].result.parse((await link.read()).result);
+    const archive = join(store.dataDir, 'backups/staging', offer.id + '.abubackup');
+    const slow = heldDownload(link.transfers, device.deviceId, offer.transferId);
+    await slow.writing;
+    await download(link.transfers, device.deviceId, second.transferId);
+    link.send('backup.saved', { id: offer.id });
+    expect(await link.read()).toMatchObject({ result: { ok: true } });
+    // The slower download still reads the archive: it stays until that read ends.
+    expect(existsSync(archive)).toBe(true);
+    pruneManualBackups(store, link.transfers);
+    expect(existsSync(archive)).toBe(true);
+    slow.release();
+    expect(await slow.serving).toBe('served');
+    expect(slow.finished()).toBe(true);
+    expect(createHash('sha256').update(slow.bytes()).digest('hex')).toBe(offer.sha256);
+    pruneManualBackups(store, link.transfers);
+    expect(existsSync(archive)).toBe(false);
+    expect(store.db.prepare('SELECT COUNT(*) AS n FROM backups').get()?.n).toBe(0);
+  } finally { await link.close(); dispose(); }
+});
+
+it('closes the connection of a download whose device is removed while it reads', async () => {
+  const { store, dispose } = testStore();
+  const device = pair(store);
+  setBackupKey(store, request.params.recipient, request.params.identityFile);
+  // More than one chunk, so the read is stopped between two of them.
+  mkdirSync(join(store.dataDir, 'workspaces/large'), { recursive: true });
+  writeFileSync(join(store.dataDir, 'workspaces/large/data.bin'), incompressible(1024 * 1024));
+  const link = await connected(store, device);
+  try {
+    link.send('backup.create', { clientRequestId: requestId });
+    const offer = methods['backup.create'].result.parse((await link.read()).result);
+    const reading = heldDownload(link.transfers, device.deviceId, offer.transferId);
+    await reading.writing;
+    link.transfers.revoke(device.deviceId);
+    reading.release();
+    expect(await reading.serving).toBe('returned');
+    expect(reading.finished()).toBe(false);
+    expect(reading.closed).toEqual([[BULK_CLOSE_ENDED.code, BULK_CLOSE_ENDED.reason]]);
   } finally { await link.close(); dispose(); }
 });
 
@@ -497,12 +697,9 @@ it.each(['grant', 'switch', 'adopt'])('restarts after a failed %s and serves the
       expect(getSetting(current, 'dataEpoch')).toBe(epoch);
       restarted.send('backup.list', {});
       expect(await restarted.read()).toMatchObject({ result: { items: expect.any(Array) } });
-      if (step !== 'grant') {
-        expect(undoPoint(current)).toBe(clock());
-        restarted.send('backup.undoRestore', { clientRequestId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaac' });
-        expect(await restarted.read()).toMatchObject({ result: { restored: true } });
-        expect(readFileSync(document, 'utf8')).toBe('current');
-      }
+      // A restore that did not commit leaves the undo point as it was: none here.
+      expect(undoPoint(current)).toBeUndefined();
+      expect(existsSync(join(dir.path, 'backups/undo'))).toBe(false);
     } finally { await restarted.close(); if (current.db.isOpen) current.close(); }
   } finally {
     switchFault.destination = '';

@@ -5,7 +5,7 @@ import type { Store } from './store';
 export type ServerSettingKey =
   | 'dataDirectoryId' | 'dataEpoch' | 'addressGeneration' | 'gateEndpointId' | 'relayUrl' | 'concurrency'
   | 'autoUpdate' | 'autoBackup' | 'backupRecipient' | 'backupIdentityFile' | 'eventsPrunedThrough' | 'addressRegistrationPending'
-  | 'updateIssuedAt' | 'backupChanges' | 'lastRollback';
+  | 'updateIssuedAt' | 'backupChanges' | 'lastRollback' | 'backupSequence';
 
 /** The highest backup setting change the computer of the key's suffix marked as told. */
 export const BACKUP_CHANGES_SEEN_GLOB = 'backup:changes-seen:*';
@@ -14,10 +14,11 @@ export const BACKUP_CHANGES_SEEN_GLOB = 'backup:changes-seen:*';
  * Settings a backup restore, its undo and an update rollback leave as they are on this server
  * (`keepThroughRestore`):
  * the computer automatic backups are saved to and the day's attempts, the changes of the backup
- * password and of that computer with what each computer was told of them, and the latest
- * rollback. What the computers were told stays true, and nothing they were told is told again.
+ * password and of that computer with what each computer was told of them, the latest rollback
+ * and the number the next backup takes. What the computers were told stays true, nothing they
+ * were told is told again, and a backup made later still has the highest number.
  */
-const KEPT_THROUGH_RESTORE = `key IN ('autoBackup','backupAutoAttemptDay','backupChanges','lastRollback') OR key GLOB '${BACKUP_CHANGES_SEEN_GLOB}'`;
+const KEPT_THROUGH_RESTORE = `key IN ('autoBackup','backupAutoAttemptDay','backupChanges','lastRollback','backupSequence') OR key GLOB '${BACKUP_CHANGES_SEEN_GLOB}'`;
 const BACKUP_PASSWORD = "key IN ('backupRecipient','backupIdentityFile')";
 
 function replaceSettings(current: DatabaseSync, restored: DatabaseSync, condition: string): void {
@@ -28,7 +29,8 @@ function replaceSettings(current: DatabaseSync, restored: DatabaseSync, conditio
   }
 }
 
-const BACKUP_COLUMNS = 'id,kind,path,bytes,file_sha256,manifest_sha256,created_at';
+const tableColumns = (db: DatabaseSync, table: string) =>
+  (db.prepare(`SELECT name FROM pragma_table_info('${table}')`).all() as { name: string }[]).map(row => row.name);
 
 /**
  * Puts what a restore, its undo and an update rollback keep of `current` in place of that of
@@ -36,15 +38,18 @@ const BACKUP_COLUMNS = 'id,kind,path,bytes,file_sha256,manifest_sha256,created_a
  * are, so every backup on disk stays listed and can be restored, an automatic backup made after
  * a restore that is undone included. A server that has a backup password keeps it, so the
  * notices of its changes stay true; a server with none (a new one the backup of another is
- * restored onto) takes the backup's, and goes on backing up.
+ * restored onto) takes the backup's, and goes on backing up. An update rollback writes into the
+ * database of the earlier version, whose table can have fewer columns: those it has are copied.
  */
 export function keepThroughRestore(current: DatabaseSync, restored: DatabaseSync): void {
   replaceSettings(current, restored, KEPT_THROUGH_RESTORE);
   if (current.prepare("SELECT 1 FROM settings WHERE key='backupRecipient'").get()) replaceSettings(current, restored, BACKUP_PASSWORD);
   restored.exec('DELETE FROM backups');
-  const insert = restored.prepare(`INSERT INTO backups(${BACKUP_COLUMNS}) VALUES(?,?,?,?,?,?,?)`);
-  for (const row of current.prepare(`SELECT ${BACKUP_COLUMNS} FROM backups`).iterate()) {
-    insert.run(row.id, row.kind, row.path, row.bytes, row.file_sha256, row.manifest_sha256, row.created_at);
+  const kept = new Set(tableColumns(current, 'backups'));
+  const columns = tableColumns(restored, 'backups').filter(column => kept.has(column));
+  const insert = restored.prepare(`INSERT INTO backups(${columns.join(',')}) VALUES(${columns.map(() => '?').join(',')})`);
+  for (const row of current.prepare(`SELECT ${columns.join(',')} FROM backups`).iterate()) {
+    insert.run(...columns.map(column => row[column] as string | number | null));
   }
 }
 

@@ -1,19 +1,21 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statfsSync, writeFileSync } from 'node:fs';
 import { chmod, lstat, mkdir, open, readFile, rename, rm, stat, symlink, unlink, utimes } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { dirname, join, relative, sep } from 'node:path';
+import type { DatabaseSync } from 'node:sqlite';
 import { methods, portablePathKey, RpcErrorCode, UPLOAD_CHUNK_BYTES, uploadChunkSizes, uploadSpaceNeeded } from '@abu/protocol';
 import type { z } from 'zod';
 import { CLOUD_ATTACHMENT_DIR } from '@/core/cloud/attachments';
-import { isReservedEnvironmentId } from '../env/driver';
+import { isReservedEnvironmentId, type Workspace } from '../env/driver';
 import type { MethodRouter } from '../link/session';
+import { backupBusy } from '../backup/operation';
 import { IDEMPOTENCY_TTL_MS } from '../link/idempotency';
 import { RetryableRpcFailure, RpcFailure } from '../link/rpcFailure';
 import type { TransferRegistry } from '../link/transfers';
 import type { Store } from '../store/store';
 import { inFolder } from './heldFolder';
 import { digestFile } from './results';
-import { attachmentGroup, cloudConversationWorkspace, spelledAsIs, workspaceDirectory, type ConversationWorkspace } from './workspaces';
+import { attachmentGroup, cloudConversationWorkspace, GIVEN_UP_UPLOAD, spelledAsIs, workspaceDirectory, type ConversationWorkspace } from './workspaces';
 
 /** Files are sent in chunks of 4 MiB, each named by its sha256 (tech plan §11.1). */
 export const CHUNK_BYTES = UPLOAD_CHUNK_BYTES;
@@ -132,6 +134,41 @@ function normalizeManifest(files: ManifestFile[]): ManifestFile[] {
   return normalized;
 }
 
+/**
+ * Takes the unfinished uploads out of a backup's copy `copy` of the database, taken a moment ago
+ * from `store`. Their manifests and chunks are kept in `uploads/`, which no backup holds, so a
+ * restored server would find their records without their files; the computer begins them again.
+ * A commit under way may move its folder into place after the copy, before the backup reads the
+ * task folders: the paths of those folders, relative to the data directory, are returned for the
+ * backup to leave out.
+ */
+export function leaveOutUnfinishedUploads(store: Store, copy: DatabaseSync): string[] {
+  const unfinished = copy.prepare("SELECT id, target_id, state FROM uploads WHERE state IN ('open', 'committing')").all() as
+    Array<{ id: string; target_id: string | null; state: 'open' | 'committing' }>;
+  const moving: string[] = [];
+  const memberPath = (path: string) => relative(store.dataDir, path).split(sep).join('/');
+  for (const { id, target_id: conversationId } of unfinished.filter((row) => row.state === 'committing')) {
+    if (conversationId === null) {
+      moving.push(memberPath(workspaceDirectory(store.dataDir, 'upload', id)));
+      continue;
+    }
+    const conversation = copy.prepare('SELECT workspace_kind, workspace_id FROM conversations WHERE id = ?').get(conversationId) as
+      { workspace_kind: Workspace['kind'] | null; workspace_id: string | null } | undefined;
+    // The commit of an upload into a conversation that is gone moves nothing.
+    if (!conversation) continue;
+    const files = JSON.parse(readFileSync(join(store.dataDir, 'uploads', id, 'manifest.json'), 'utf8')) as ManifestFile[];
+    const root = workspaceDirectory(store.dataDir, conversation.workspace_kind ?? 'empty', conversation.workspace_id ?? conversationId);
+    moving.push(memberPath(join(root, CLOUD_ATTACHMENT_DIR, attachmentGroupOf(files))));
+  }
+  const remove = copy.prepare('DELETE FROM uploads WHERE id = ?');
+  const chunks = copy.prepare('DELETE FROM upload_chunks WHERE upload_id = ?');
+  for (const { id } of unfinished) {
+    chunks.run(id);
+    remove.run(id);
+  }
+  return moving;
+}
+
 export function createUploads(store: Store, transfers: TransferRegistry, available: AvailableBytes = statfsAvailable) {
   const root = join(store.dataDir, 'uploads');
   const directory = (uploadId: string) => join(root, uploadId);
@@ -235,8 +272,10 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
     for (const { sha256, size } of savedChunks(uploadId)) chunkIntact(uploadId, sha256, size);
   }
 
+  /** The computer's upload; one it gave up is gone for it, also while a backup keeps its files. */
   function upload(deviceId: string, uploadId: string): UploadRow {
-    const row = store.db.prepare('SELECT id, device_id, target_id, state, total_bytes FROM uploads WHERE id = ?').get(uploadId) as UploadRow | undefined;
+    const row = store.db.prepare(`SELECT id, device_id, target_id, state, total_bytes FROM uploads WHERE id = ? AND NOT ${GIVEN_UP_UPLOAD}`)
+      .get(uploadId) as UploadRow | undefined;
     if (!row || row.device_id !== deviceId) throw new RpcFailure(RpcErrorCode.notFound, 'Upload not found');
     return row;
   }
@@ -445,12 +484,12 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
   }
 
   /**
-   * Removes the unfinished uploads no one has touched for `UPLOAD_IDLE_MS`, and the unfinished
-   * uploads into a conversation that is deleted or no longer in the cloud: their files have
-   * nowhere to go.
+   * Removes the unfinished uploads no one has touched for `UPLOAD_IDLE_MS`, those the computer
+   * gave up while a backup ran, and the unfinished uploads into a conversation that is deleted or
+   * no longer in the cloud: their files have nowhere to go.
    */
   function removeIdleUploads(): void {
-    const idle = store.db.prepare(`SELECT id, target_id FROM uploads WHERE ${UNFINISHED} AND (last_active_at <= ? OR (target_id IS NOT NULL
+    const idle = store.db.prepare(`SELECT id, target_id FROM uploads WHERE ${UNFINISHED} AND (last_active_at <= ? OR ${GIVEN_UP_UPLOAD} OR (target_id IS NOT NULL
       AND NOT EXISTS (SELECT 1 FROM conversations c WHERE c.id = target_id AND c.location = 'cloud' AND c.deleted_at IS NULL)))`)
       .all(store.now() - UPLOAD_IDLE_MS) as Array<{ id: string; target_id: string | null }>;
     for (const { id, target_id } of idle) {
@@ -482,7 +521,10 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
     }
   }
 
+  // Both remove files a backup in progress may still read after its copy of the database named
+  // them, so they wait for the next sweep after it.
   function sweep(): void {
+    if (backupBusy(store)) return;
     removeIdleUploads();
     removeUnsentMessages();
   }
@@ -492,7 +534,7 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
 
   /** Moves a confirmed chunk out of staging and records it; refused once its upload is no longer open. */
   function keepChunk(uploadId: string, digest: string, size: number, stagedPath: string): void {
-    const row = store.db.prepare('SELECT state FROM uploads WHERE id = ?').get(uploadId) as Pick<UploadRow, 'state'> | undefined;
+    const row = store.db.prepare(`SELECT state FROM uploads WHERE id = ? AND NOT ${GIVEN_UP_UPLOAD}`).get(uploadId) as Pick<UploadRow, 'state'> | undefined;
     if (row?.state !== 'open') throw new RpcFailure(RpcErrorCode.notFound, 'Upload not found');
     const chunks = join(directory(uploadId), 'chunks');
     mkdirSync(chunks, { recursive: true, mode: 0o700 });
@@ -587,7 +629,8 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
      * The computer gives up an upload it began (`uploads.abort`): an upload not committed yet, or
      * a folder committed for no task, is removed (`discardUpload`). Attachments committed into a
      * conversation and a folder a task took stay. An upload that is already gone is answered the
-     * same; one a commit of this process is assembling is answered after it.
+     * same; one a commit of this process is assembling is answered after it. While a backup or a
+     * restore runs, the upload is given up at once and its files go with the sweep after it.
      */
     abort(deviceId: string, uploadId: string): { ok: true } {
       let row = store.db.prepare('SELECT id, client_request_id, device_id, target_id, state, total_bytes FROM uploads WHERE id = ?')
@@ -601,8 +644,10 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
         if (!row || row.device_id !== deviceId) return { ok: true };
       }
       if (row.state === 'open' || (row.state === 'committed' && row.target_id === null)) {
-        discardUpload(uploadId, row.target_id);
         recordAbortedBegin(deviceId, row.client_request_id);
+        transfers.cancelUploadsIn(join(directory(uploadId), 'staging'));
+        // A backup's copy of the database may already name the folder: the sweep after the backup removes it.
+        if (!backupBusy(store)) discardUpload(uploadId, row.target_id);
       }
       return { ok: true };
     },

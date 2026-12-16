@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { ack, base64, id, jsonObject, jsonValue, mutation, timestamp, transfer, uint } from './common.ts';
+import { ack, base64, clientRequestId, id, jsonObject, jsonValue, mutation, timestamp, transfer, uint } from './common.ts';
 import { filePath } from './files.ts';
 
 export const permissionMode = z.enum(['standard', 'smart', 'autonomous']);
@@ -180,6 +180,10 @@ export const taskMethods = {
     // `queuePosition` is there while the task waits in the queue: the tasks ahead of it, 0 at its head.
     result: z.strictObject({ conversationId: id, queuePosition: uint.optional(), goal: conversationGoal.optional() }),
   },
+  // The computer gives up the `tasks.create` it sent with `clientRequestId` `createRequestId`:
+  // a task that request made is deleted as `conversations.delete` deletes one, and the request,
+  // arriving or sent again later, creates none (`createAbandoned`). Saying so again changes nothing.
+  'tasks.abandonCreate': { params: mutation({ createRequestId: clientRequestId }), result: ack },
   'tasks.send': {
     // `attachments`: files already in the task's folder under `.abu-attachments/<clientRequestId>/`
     // (`uploads.begin` with `conversationId`, or `cloudFolders.files.put`). A message carries words, attachments or both.

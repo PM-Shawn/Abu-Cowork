@@ -1,15 +1,27 @@
+import { RpcErrorCode } from '@abu/protocol';
 import { describe, expect, it, vi } from 'vitest';
 import { setLanguage } from '@/i18n';
 import { useToastStore } from '@/stores/toastStore';
 import {
-  backupCopyDate, copyLatestBackup, latestBackup, observeBackupConnection, restoreBackupFromComputer, uploadUnlockedBackup,
+  backupCopyDate, confirmSavedBackups, copyLatestBackup, latestBackup, observeBackupConnection, restoreBackupFromComputer,
+  saveBackupToComputer, uploadUnlockedBackup,
 } from './backupCopy';
-import type { CloudClient } from './client';
+import { CloudHostError } from './bridge';
+import { CloudDisconnectedError, CloudRpcError, type CloudClient } from './client';
 import type { CloudConnection } from './connection';
 
 const bytes = new TextEncoder().encode('abc');
 const sha256 = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
-const backup = { id: 'backup', createdAt: 2, size: 3, sha256 };
+const backup = { id: 'backup', createdAt: 2, sequence: 2, size: 3, sha256 };
+const computer = { serverId: 'server', deviceId: 'device' };
+/** Where the reports of saved backups the server has not answered yet are kept for `computer`. */
+const pendingKey = 'abu-backup-saved-pending:server:device';
+const savedOnDisk = async (action: string) => ({ ok: true, value: action === 'backup.choose'
+  ? { token: 'chosen', path: '/chosen/Abu.abubackup' } : { name: 'Abu.abubackup', path: '/chosen/Abu.abubackup' } });
+const forgetBackup = () => {
+  localStorage.removeItem('abu-backup-id-sha256:backup');
+  localStorage.removeItem('abu-backup-sha256:/chosen/Abu.abubackup');
+};
 
 function server(download = backup) {
   const call = vi.fn(async (method: string) => {
@@ -28,13 +40,20 @@ describe('desktop backup copies', () => {
     expect(backupCopyDate({ serverId: 'other', deviceId: 'device' }, read)).toBeUndefined();
   });
   it('selects the newest server backup only when it is newer than the saved copy', () => {
-    const older = { ...backup, id: 'previous', createdAt: 1 };
+    const older = { ...backup, id: 'previous', createdAt: 1, sequence: 1 };
     expect(latestBackup([backup, older], older)).toEqual(backup);
     expect(latestBackup([backup, older], backup)).toBeUndefined();
   });
 
+  it('takes a backup made after the server clock was set back, by its number', () => {
+    // The copy was made on 15 December; the clock then read 8 December when the newer backup was made.
+    const saved = { ...backup, id: 'saved', createdAt: 1_797_292_800_000, sequence: 7 };
+    const made = { ...backup, id: 'made', createdAt: 1_796_688_000_000, sequence: 8 };
+    expect(latestBackup([made], saved)).toEqual(made);
+  });
+
   it('passes the previous copy and its digest to the host after receiving the newer copy', async () => {
-    const previous = { ...backup, id: 'previous', createdAt: 1, name: 'last.abubackup' };
+    const previous = { ...backup, id: 'previous', createdAt: 1, sequence: 1, name: 'last.abubackup' };
     const remove = vi.fn();
     const store = vi.fn();
     const { client, call } = server();
@@ -53,6 +72,78 @@ describe('desktop backup copies', () => {
     expect(remove).toHaveBeenCalledWith('older.abubackup', sha256);
     expect(record).toHaveBeenLastCalledWith({ ...backup, name: 'new.abubackup' });
     expect(call.mock.calls).toEqual([['backup.list', {}]]);
+  });
+
+  it('tells the server a backup is saved only once the file is in place', async () => {
+    const transfer = { ...backup, transferId: 'transfer', kind: 'backup', offset: 0, fileName: 'backup.abubackup' };
+    const call = vi.fn(async (method: string) => method === 'backup.create' ? transfer : { ok: true });
+    const client = { call } as unknown as Pick<CloudClient, 'call'>;
+    const host = vi.fn(async (action: string) => action === 'backup.choose'
+      ? { ok: true, value: { token: 'chosen', path: '/chosen/Abu.abubackup' } }
+      : { ok: false, error: { code: 'EIO', message: 'The disk refused the write' } });
+    vi.stubGlobal('__ABU_SHELL__', { cloud: host });
+    try {
+      await expect(saveBackupToComputer(client, computer, 'Save')).rejects.toThrow('The disk refused the write');
+      expect(call.mock.calls.map(([method]) => method)).toEqual(['backup.create']);
+      expect(localStorage.getItem(pendingKey)).toBeNull();
+      host.mockImplementation(savedOnDisk);
+      await saveBackupToComputer(client, computer, 'Save');
+      expect(call).toHaveBeenLastCalledWith('backup.saved', { id: 'backup' });
+      expect(localStorage.getItem(pendingKey)).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+      forgetBackup();
+    }
+  });
+
+  it('sends the report of a saved backup again on the next connection when the request or its answer was lost', async () => {
+    const transfer = { ...backup, transferId: 'transfer', kind: 'backup', offset: 0, fileName: 'backup.abubackup' };
+    let lost: Error | undefined = new CloudDisconnectedError();
+    const call = vi.fn(async (method: string) => {
+      if (method === 'backup.create') return transfer;
+      if (lost) throw lost;
+      return { ok: true };
+    });
+    const client = { call } as unknown as Pick<CloudClient, 'call'>;
+    vi.stubGlobal('__ABU_SHELL__', { cloud: vi.fn(savedOnDisk) });
+    try {
+      // The file is in place: a report lost with the connection is no failure of the save.
+      await saveBackupToComputer(client, computer, 'Save');
+      expect(JSON.parse(localStorage.getItem(pendingKey)!)).toEqual(['backup']);
+      // The server took the report and its answer was lost: the next connection sends it again.
+      lost = new CloudHostError('closed', 'The connection closed');
+      await confirmSavedBackups(client, computer);
+      expect(JSON.parse(localStorage.getItem(pendingKey)!)).toEqual(['backup']);
+      lost = undefined;
+      const listeners: (() => void)[] = [];
+      const connection = {
+        call, subscribe: (listener: () => void) => { listeners.push(listener); return () => {}; },
+        getSnapshot: () => ({ status: 'connected', server: { ...computer, name: 'Server' } }), onEvent: () => () => {},
+      } as unknown as CloudConnection;
+      observeBackupConnection(connection);
+      await vi.waitFor(() => expect(localStorage.getItem(pendingKey)).toBeNull());
+      expect(call.mock.calls.filter(([method]) => method === 'backup.saved')).toHaveLength(3);
+    } finally {
+      vi.unstubAllGlobals();
+      localStorage.removeItem(pendingKey);
+      forgetBackup();
+    }
+  });
+
+  it('tells the user once when the server refuses a report sent again, and stops sending it', async () => {
+    setLanguage('zh-CN');
+    useToastStore.setState({ toasts: [] });
+    localStorage.setItem(pendingKey, JSON.stringify(['backup']));
+    const call = vi.fn(async () => { throw new CloudRpcError(RpcErrorCode.notFound, 'Unknown backup'); });
+    try {
+      await confirmSavedBackups({ call } as unknown as Pick<CloudClient, 'call'>, computer);
+      expect(localStorage.getItem(pendingKey)).toBeNull();
+      expect(useToastStore.getState().toasts.map(({ type, title }) => ({ type, title })))
+        .toEqual([{ type: 'error', title: '备份已保存到电脑，但服务器没有接受这次保存的确认。服务器上的这份备份会在完成一天后删除。' }]);
+    } finally {
+      setLanguage('system');
+      localStorage.removeItem(pendingKey);
+    }
   });
 
   it('rejects a changed transfer before creating a local file', async () => {

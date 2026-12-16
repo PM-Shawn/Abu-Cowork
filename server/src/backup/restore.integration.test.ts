@@ -7,6 +7,7 @@ import { expect, it } from 'vitest';
 import { createServerIdentity } from '../store/identity';
 import { RunStateStore } from '../daemon/runState';
 import { environmentLimits } from '../env/driver';
+import { setRestoredFolderOwner } from '../env/taskFolders';
 import { createPairingCode } from '../store/pairingCodes';
 import { deviceByPublicKey, registerDevice, removeDevices } from '../store/devices';
 import { getSetting } from '../store/settings';
@@ -92,6 +93,41 @@ it('installs a verified undo payload, removes newer workspace files, and retains
       expect(reopened.db.prepare('SELECT * FROM task_environments').all()).toEqual([]);
     } finally { reopened.close(); }
   } finally { if (store.db.isOpen) store.close(); dir.remove(); }
+});
+
+it('returns the data from before the restore when the power fails while restored folders are handed to the task account', async () => {
+  const { store, dir, clock } = testStore();
+  const entered = Promise.withResolvers<void>();
+  try {
+    createServerIdentity(store);
+    const epoch = getSetting(store, 'dataEpoch');
+    const project = join(dir.path, 'workspaces/project');
+    mkdirSync(project, { recursive: true });
+    writeFileSync(join(project, 'before'), 'restored');
+    const scratch = mkdtempSync(join(dir.path, 'snapshot-'));
+    const undo = join(dir.path, 'backups/undo');
+    mkdirSync(undo, { recursive: true });
+    await pipeline(createPayload(store, scratch, false, '1', { originalSize: 0, manifestSha256: '' }),
+      createGzip(), createWriteStream(join(undo, clock() + '.tar.gz')));
+    writeFileSync(join(project, 'after'), 'newer');
+    // The power fails while the first restored folder is handed over: the process never goes on.
+    setRestoredFolderOwner(() => {
+      entered.resolve();
+      return new Promise<void>(() => {});
+    });
+    void undoRestore(store, { stopRuns: async () => {}, restart: () => {} });
+    await entered.promise;
+    recoverRestore(dir.path);
+    expect(readFileSync(join(project, 'after'), 'utf8')).toBe('newer');
+    expect(existsSync(join(dir.path, 'restore-pending.json'))).toBe(false);
+    expect(existsSync(join(dir.path, 'restore-previous'))).toBe(false);
+    const reopened = openStore(join(dir.path, 'abu.db'), clock);
+    try { expect(getSetting(reopened, 'dataEpoch')).toBe(epoch); } finally { reopened.close(); }
+  } finally {
+    setRestoredFolderOwner(undefined);
+    if (store.db.isOpen) store.close();
+    dir.remove();
+  }
 });
 
 function runningSnapshot() {
@@ -271,7 +307,8 @@ it('measures retained files when deleting an old archive that has no storage_usa
     const file = join(dir, 'old-backup.abubackup');
     writeFileSync(file, 'archive');
     writeFileSync(join(dir, 'unrelated'), 'keep');
-    store.db.prepare("INSERT INTO backups VALUES('old-backup','manual',?,7,?,?,0)").run(file, 'a'.repeat(64), 'b'.repeat(64));
+    store.db.prepare(`INSERT INTO backups(id,kind,path,bytes,file_sha256,manifest_sha256,created_at,completed_at,sequence)
+      VALUES('old-backup','manual',?,7,?,?,0,0,1)`).run(file, 'a'.repeat(64), 'b'.repeat(64));
     removeManualBackup(store, 'old-backup');
     expect(existsSync(file)).toBe(false);
     const allocated = lstatSync(dir).blocks * 512 + lstatSync(join(dir, 'unrelated')).blocks * 512;

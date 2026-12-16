@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { connect, createServer, type Server, type Socket } from 'node:net';
@@ -13,11 +13,12 @@ import { environmentLimits } from '../env/driver';
 import { createEventLog } from '../link/events';
 import { native } from '../link/native';
 import { defaultVersions } from '../link/services';
-import { testDir, testStore, type TestDir } from '../testing/fixtures';
+import { manualClock, T0, testDir, testStore, type TestDir } from '../testing/fixtures';
 import { memoryCursor, pairTestDevice } from '../testing/linkFixture';
 import { startFakeModel } from '../worker/testing/fakeModelServer';
 import { mayAdminister, prepareAdminDirectory, startAdminSocket } from './adminSocket';
 import { daemonOptionsFrom, startDaemon, type Daemon } from './main';
+import { fileBytes } from './storage';
 import { supervise } from '../update/supervisor';
 import { RunService } from './runs';
 import { LocalConnectorDriver, LocalEnvDriver } from './testing/localEnvDriver';
@@ -535,6 +536,109 @@ describe('update trial health', () => {
       await new Promise<void>((done, fail) => entry.once('error', fail).listen(port, () => done()));
       await new Promise<void>((done) => entry.close(() => done()));
     } finally {
+      dir.remove();
+    }
+  }, 60_000);
+
+  it('keeps the data snapshot of the update until the supervisor committed the trial, then removes it', async () => {
+    const dir = testDir();
+    const snapshot = join(dir.path, 'data', 'update', 'snapshot-0.62.0');
+    const pending = join(dir.path, 'data', 'update', 'pending');
+    mkdirSync(snapshot, { recursive: true });
+    writeFileSync(join(snapshot, 'abu.db'), 'database before the update');
+    writeFileSync(join(snapshot, 'release.json'), JSON.stringify({ from: '0.62.0', to: '0.63.0' }));
+    writeFileSync(pending, JSON.stringify({ from: '0.62.0', to: '0.63.0' }));
+    const { select } = probe(dir.path);
+    const send = vi.fn(async () => {
+      // A rollback until the commit restores this snapshot.
+      expect(readFileSync(join(snapshot, 'abu.db'), 'utf8')).toBe('database before the update');
+      rmSync(pending);
+    });
+    let daemon: Daemon | undefined;
+    try {
+      daemon = await startDaemon(trialOptions(dir.path, 27956, { select, send }));
+      expect(send).toHaveBeenCalledOnce();
+      expect(existsSync(snapshot)).toBe(false);
+    } finally {
+      await daemon?.stop();
+      dir.remove();
+    }
+  }, 60_000);
+});
+
+describe('daemon start after an interrupted step', () => {
+  it('removes backup records without archives, archives without records and update snapshots of committed updates, and keeps what the server did not make', async () => {
+    const dir = testDir();
+    const data = join(dir.path, 'data');
+    mkdirSync(join(data, 'backups', 'auto'), { recursive: true });
+    mkdirSync(join(data, 'backups', 'staging'), { recursive: true });
+    const seed = openStore(join(data, 'abu.db'), manualClock());
+    const record = seed.db.prepare(`INSERT INTO backups(id,kind,path,bytes,file_sha256,manifest_sha256,created_at,completed_at,sequence)
+      VALUES(?,?,?,?,?,?,?,?,?)`);
+    let sequence = 0;
+    const add = (id: string, kind: 'auto' | 'manual', file: boolean) => {
+      const path = join(data, 'backups', kind === 'auto' ? 'auto' : 'staging', id + '.abubackup');
+      if (file) writeFileSync(path, 'archive ' + id);
+      record.run(id, kind, path, file ? ('archive ' + id).length : 7, 'a'.repeat(64), 'b'.repeat(64), T0, T0, ++sequence);
+      return path;
+    };
+    const kept = add('00000000-0000-4000-8000-000000000001', 'auto', true);
+    add('00000000-0000-4000-8000-000000000002', 'auto', false);
+    const manual = add('00000000-0000-4000-8000-000000000004', 'manual', true);
+    seed.close();
+    // Archives renamed into place before their record was written.
+    const unrecordedAuto = join(data, 'backups', 'auto', '00000000-0000-4000-8000-000000000005.abubackup');
+    const unrecordedManual = join(data, 'backups', 'staging', '00000000-0000-4000-8000-000000000006.abubackup');
+    writeFileSync(unrecordedAuto, 'archive');
+    writeFileSync(unrecordedManual, 'archive');
+    // An administrator's own files: a copied backup to restore, and a folder with the name of an archive.
+    const userFile = join(data, 'backups', 'auto', 'user-file');
+    writeFileSync(userFile, 'user');
+    const copied = join(data, 'backups', 'staging', 'quarterly.abubackup');
+    writeFileSync(copied, 'quarterly');
+    const folder = join(data, 'backups', 'staging', '00000000-0000-4000-8000-000000000007.abubackup');
+    mkdirSync(folder);
+    // The snapshot of an update whose trial the supervisor committed before this start, its
+    // staging directory, and an administrator's notes named like a snapshot.
+    const snapshot = join(data, 'update', 'snapshot-0.62.0');
+    mkdirSync(snapshot, { recursive: true });
+    writeFileSync(join(snapshot, 'abu.db'), 'database before the update');
+    writeFileSync(join(snapshot, 'release.json'), JSON.stringify({ from: '0.62.0', to: '0.63.0' }));
+    const staging = join(data, 'update', '.snapshot-Ab12Cd');
+    mkdirSync(staging);
+    const notes = join(data, 'update', 'snapshot-notes');
+    mkdirSync(notes);
+    writeFileSync(join(notes, 'notes.txt'), 'notes');
+    const unconfirmed = join(data, 'update', 'snapshot-0.61.0');
+    mkdirSync(unconfirmed);
+    writeFileSync(join(unconfirmed, 'release.json'), JSON.stringify({ from: '0.60.0', to: '0.61.0' }));
+    let services: ReturnType<Daemon['services']> | undefined;
+    let daemon: Daemon | undefined;
+    try {
+      daemon = await startDaemon({
+        dataDir: data, adminSocket: join(dir.path, 'admin.sock'), adminGroup: execFileSync('id', ['-gn'], { encoding: 'utf8' }).trim(),
+        port: 27956, versions: defaultVersions('0.63.0'), extend: (started) => { services = started; },
+      });
+      const { store } = services!;
+      expect(store.db.prepare('SELECT id FROM backups ORDER BY id').all().map(row => row.id)).toEqual([
+        '00000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000004',
+      ]);
+      expect(existsSync(kept)).toBe(true);
+      expect(existsSync(manual)).toBe(true);
+      expect(existsSync(unrecordedAuto)).toBe(false);
+      expect(existsSync(unrecordedManual)).toBe(false);
+      expect(readFileSync(userFile, 'utf8')).toBe('user');
+      expect(readFileSync(copied, 'utf8')).toBe('quarterly');
+      expect(existsSync(folder)).toBe(true);
+      const usage = (bucket: string) => store.db.prepare("SELECT bytes FROM storage_usage WHERE scope='backup' AND scope_id=?").get(bucket)?.bytes;
+      expect(usage('auto')).toBe(fileBytes(join(data, 'backups', 'auto')));
+      expect(usage('staging')).toBe(fileBytes(join(data, 'backups', 'staging')));
+      expect(existsSync(snapshot)).toBe(false);
+      expect(existsSync(staging)).toBe(false);
+      expect(readFileSync(join(notes, 'notes.txt'), 'utf8')).toBe('notes');
+      expect(existsSync(unconfirmed)).toBe(true);
+    } finally {
+      await daemon?.stop();
       dir.remove();
     }
   }, 60_000);

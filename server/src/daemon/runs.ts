@@ -45,7 +45,7 @@ import { fitsTaskMemory, reclaimForStart, type PausedEnvironment } from './recla
 import { commandOutputDirectory, commandOutputPath, decideInterruptedTurn, type RecoveryTexts } from './recovery';
 import { Reminders } from './reminders';
 import { openRunConnectors, removeLeftoverConnectors, type MigratedConnector, type RunConnectors, type SelectConnectorDriver } from './runConnectors';
-import { rejectReservedConversationId } from './workspaces';
+import { cloudFolderDeleted, rejectReservedConversationId } from './workspaces';
 import { conversationDirectory, InvalidRunState, makeDirectory, parseRunState, RUN_STATE_FILENAME, RunStateStore, type SavedRunState, syncDirectory } from './runState';
 import {
   answerQuestion, beginOperation, cancelPending, completeOperation, currentWait, decideApproval, enterWait, lookupAnswers, lookupApproval,
@@ -963,6 +963,8 @@ export class RunService {
       prepare?.(runId);
       const conversation = this.store.db.prepare("SELECT id FROM conversations WHERE id = ? AND location = 'cloud' AND deleted_at IS NULL").get(request.conversationId);
       if (!conversation) throw new RpcFailure(RpcErrorCode.notFound, 'Conversation not found');
+      // A deleted cloud folder may keep its files until a backup ends; no run starts in it.
+      if (cloudFolderDeleted(this.store, request.conversationId)) throw new RpcFailure(RpcErrorCode.notFound, 'Cloud folder not found');
       if (pendingHandoff(this.store, request.conversationId)) throw new RpcFailure(RpcErrorCode.alreadyHandled, 'This conversation is moving');
       if (this.activeRun(request.conversationId)
         || (request.source !== 'handoff' && this.handoffQueue(request.conversationId).length)) {

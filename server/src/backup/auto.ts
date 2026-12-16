@@ -6,8 +6,11 @@ import { requireDesktop, type MethodRouter } from '../link/session';
 import { autoCopyDevice, setAutoBackup } from '../daemon/storage';
 import type { Store } from '../store/store';
 import { getSetting } from '../store/settings';
-import { backupEstimate, createBackup, listBackups, removeBackup, setBackupKey, type BackupOptions } from './create';
-import { backupBusy, diskAvailable, sha256 } from './format';
+import {
+  backupEstimate, createBackup, listBackups, pruneAutoBackups, removeBackup, setBackupKey, type BackupDownloads, type BackupOptions,
+} from './create';
+import { diskAvailable, sha256 } from './format';
+import { backupBusy } from './operation';
 import { markBackupChangesSeen, recordBackupChange, unseenBackupChanges } from './changes';
 import { grantTaskFolders } from '../env/taskFolders';
 
@@ -66,12 +69,14 @@ export function registerBackupSettings(router: MethodRouter, store: Store): void
     return { ok: true };
   });
   router.register('backup.list', (_params, context) => ({
-    items: requireDesktop(context) !== autoCopyDevice(store) ? [] : listBackups(store).map(({ id, createdAt, size, sha256 }) => ({ id, createdAt, size, sha256 })),
+    items: requireDesktop(context) !== autoCopyDevice(store) ? [] : listBackups(store).map(({ id, createdAt, sequence, size, sha256 }) => ({ id, createdAt, sequence, size, sha256 })),
   }));
 }
 
 export interface AutoBackupOptions extends BackupOptions {
   timeZone: string;
+  /** The downloads of stored archives: an archive one of them holds is not removed. */
+  downloads: BackupDownloads;
   onLowSpace(bytes: number): void;
   /** The day's last attempt failed; no further attempt is made that day. */
   onFailed(): void;
@@ -110,9 +115,10 @@ export async function runAutoBackup(store: Store, options: AutoBackupOptions): P
     await grantTaskFolders(store.dataDir);
     const required = backupEstimate(store);
     let free = available(store.dataDir);
-    // Only the day's first attempt makes room, so retries never remove more than one old backup.
+    // Only the day's first attempt makes room, so retries never remove more than one old backup;
+    // an archive a computer may still download is passed over.
     if (free < required && attempt.attempts === 1) {
-      const oldest = listBackups(store).at(-1);
+      const oldest = listBackups(store).reverse().find(backup => !options.downloads.storedInUse(backup.id));
       if (oldest) removeBackup(store, oldest.id, 'auto');
       free = available(store.dataDir);
     }
@@ -121,7 +127,7 @@ export async function runAutoBackup(store: Store, options: AutoBackupOptions): P
       return;
     }
     await createBackup(store, 'auto', options);
-    for (const old of listBackups(store).slice(7)) removeBackup(store, old.id, 'auto');
+    pruneAutoBackups(store, options.downloads);
     write({ ...attempt, done: true });
     written = true;
   } finally {

@@ -3,7 +3,7 @@ import { constants, lstatSync, mkdirSync, rmSync, statfsSync, writeFileSync, typ
 import { open, type FileHandle } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import {
-  BULK_CLOSE_CHANGED, bulkHeaderSchema, MAX_LIBRARY_FILE_BYTES, MAX_SPEED_TEST_BYTES, RpcErrorCode, type BulkHeader, type BulkUploadAck,
+  BULK_CLOSE_CHANGED, BULK_CLOSE_ENDED, bulkHeaderSchema, MAX_LIBRARY_FILE_BYTES, MAX_SPEED_TEST_BYTES, RpcErrorCode, type BulkHeader, type BulkUploadAck,
 } from '@abu/protocol';
 import type { LinkConnection, LinkStream } from '@abu/link-native';
 import type { Clock } from '../store/store';
@@ -23,14 +23,17 @@ interface DownloadOffer {
   kind: BulkHeader['kind'];
   expiresAt: number;
 }
+/** A file opened read-only whose first `size` bytes are served as long as they hold `sha256`. */
+interface CheckedFile { handle: FileHandle; size: number; sha256: string }
 /**
- * What a download serves: bytes it reads when asked, a staged copy it removes when it ends, or
- * a file opened read-only when it was offered (`handle`), whose `size` bytes are served from
- * that handle as long as they still hold `sha256`, and which is closed when the offer ends.
+ * What a download serves: bytes it reads when asked, a staged copy it removes when it ends, a
+ * file opened read-only when it was offered (`handle`), closed when the offer ends, or a stored
+ * file opened each time it is asked for (`open`), which `key` names among the stored files.
  */
 type Download = DownloadOffer & ({ read: () => Promise<Uint8Array> } | { stagedPath: string; readers: number }
   | { preparing: true }
-  | { handle: FileHandle; size: number; sha256: string; readers: number });
+  | CheckedFile & { readers: number }
+  | { open: () => Promise<CheckedFile>; key: string; serving: number; revoked: boolean });
 type ServeFrames = (write: (bytes: Uint8Array) => Promise<void>, signal: AbortSignal) => Promise<void>;
 interface LiveFrames extends DownloadOffer { serve: ServeFrames; active: boolean; controller: AbortController }
 
@@ -122,6 +125,8 @@ function handOver(upload: FileUpload): { code: number; message: string } | undef
  */
 export class TransferRegistry {
   private readonly downloads = new Map<string, Download>();
+  /** The requests reading each stored file (`offerStoredDownload`), by its key. */
+  private readonly storedReads = new Map<string, number>();
   private readonly screencasts = new Map<string, LiveFrames>();
   private readonly uploads = new Map<string, Upload>();
   private restoresStopped = false;
@@ -144,6 +149,36 @@ export class TransferRegistry {
     const transferId = randomUUID();
     this.downloads.set(transferId, { deviceId, kind, read, expiresAt: this.now() + TRANSFER_TTL_MS });
     return transferId;
+  }
+
+  /**
+   * Offers a file kept on disk, opened by `open` each time the device asks for it and streamed
+   * in chunks, as often as it asks until the offer expires. `key` names the file: its owner asks
+   * `storedInUse` and `readingStored` before it removes the file.
+   */
+  offerStoredDownload(deviceId: string, kind: BulkHeader['kind'], key: string, open: () => Promise<CheckedFile>): string {
+    this.sweep();
+    const transferId = randomUUID();
+    this.downloads.set(transferId, { deviceId, kind, open, key, serving: 0, revoked: false, expiresAt: this.now() + TRANSFER_TTL_MS });
+    return transferId;
+  }
+
+  /** Whether a request is reading the stored file `key`, under an offer that ended or not. */
+  readingStored(key: string): boolean {
+    return (this.storedReads.get(key) ?? 0) > 0;
+  }
+
+  /** Whether the stored file `key` is offered and the offer has not expired, or is being read. */
+  storedInUse(key: string): boolean {
+    this.sweep();
+    if (this.readingStored(key)) return true;
+    for (const download of this.downloads.values()) if ('key' in download && download.key === key) return true;
+    return false;
+  }
+
+  /** Ends the offers of the stored file `key`; a request reading it reads on to its end. */
+  withdrawStored(key: string): void {
+    for (const [id, download] of this.downloads) if ('key' in download && download.key === key) this.downloads.delete(id);
   }
 
   has(transferId: string): boolean {
@@ -462,7 +497,10 @@ export class TransferRegistry {
         try {
           if (header.offset > download.size) throw new Error('Bulk offset is past the end of the transfer');
           const sent = await this.sendChecked(download, header.offset, stream, () => this.downloads.get(header.transferId) === download);
-          if (sent === 'ended') return;
+          if (sent === 'ended') {
+            connection.close(BULK_CLOSE_ENDED.code, BULK_CLOSE_ENDED.reason);
+            return;
+          }
           if (sent === 'changed') {
             // The file was written over after it was offered: what was sent is not the file
             // listed, and the stream is never finished, so the computer keeps none of it.
@@ -480,13 +518,46 @@ export class TransferRegistry {
         }
         continue;
       }
+      if ('open' in download) {
+        let result: 'sent' | 'changed' | 'ended';
+        download.serving++;
+        this.storedReads.set(download.key, (this.storedReads.get(download.key) ?? 0) + 1);
+        try {
+          const file = await download.open();
+          try {
+            if (header.offset > file.size) throw new Error('Bulk offset is past the end of the transfer');
+            // A withdrawn offer is read on to its end; one of a removed device ends here.
+            result = await this.sendChecked(file, header.offset, stream, () => !download.revoked);
+            if (result === 'sent') await stream.finish();
+          } finally {
+            await file.handle.close();
+          }
+        } finally {
+          download.serving--;
+          const reads = this.storedReads.get(download.key)! - 1;
+          if (reads) this.storedReads.set(download.key, reads);
+          else this.storedReads.delete(download.key);
+        }
+        if (result === 'ended') {
+          connection.close(BULK_CLOSE_ENDED.code, BULK_CLOSE_ENDED.reason);
+          return;
+        }
+        if (result === 'changed') {
+          connection.close(BULK_CLOSE_CHANGED.code, BULK_CLOSE_CHANGED.reason);
+          return;
+        }
+        continue;
+      }
       if ('stagedPath' in download) {
         download.readers++;
         try {
           const file = await open(download.stagedPath, 'r');
           try {
             if (header.offset > (await file.stat()).size) throw new Error('Bulk offset is past the end of the transfer');
-            if (!await this.sendFrom(file, header.offset, stream, () => this.downloads.get(header.transferId) === download)) return;
+            if (!await this.sendFrom(file, header.offset, stream, () => this.downloads.get(header.transferId) === download)) {
+              connection.close(BULK_CLOSE_ENDED.code, BULK_CLOSE_ENDED.reason);
+              return;
+            }
           } finally {
             await file.close();
           }
@@ -497,7 +568,10 @@ export class TransferRegistry {
         continue;
       }
       const bytes = await download.read();
-      if (!this.has(header.transferId)) return;
+      if (!this.has(header.transferId)) {
+        connection.close(BULK_CLOSE_ENDED.code, BULK_CLOSE_ENDED.reason);
+        return;
+      }
       if (header.offset > bytes.length) throw new Error('Bulk offset is past the end of the transfer');
       for (let offset = header.offset; offset < bytes.length; offset += CHUNK) {
         await stream.write(bytes.subarray(offset, Math.min(offset + CHUNK, bytes.length)));
@@ -582,7 +656,7 @@ export class TransferRegistry {
    * when the file holds fewer bytes or another digest than it was offered with, 'ended' when the
    * offer ended on the way.
    */
-  private async sendChecked(download: { handle: FileHandle; size: number; sha256: string }, offset: number, stream: LinkStream,
+  private async sendChecked(download: CheckedFile, offset: number, stream: LinkStream,
     offered: () => boolean): Promise<'sent' | 'changed' | 'ended'> {
     const hash = createHash('sha256');
     const bytes = Buffer.alloc(CHUNK);
@@ -598,9 +672,10 @@ export class TransferRegistry {
     return hash.digest('hex') === download.sha256 ? 'sent' : 'changed';
   }
 
-  /** Ends a download offer: a staged copy is removed, an open file closed. */
+  /** Ends a download offer: a staged copy is removed, an open file closed, a stored file's reads stopped. */
   private endDownload(transferId: string, download: Download): void {
     this.downloads.delete(transferId);
+    if ('key' in download) download.revoked = true;
     if ('stagedPath' in download) rmSync(download.stagedPath, { force: true });
     // A handle being read is closed by its last reader (`serve`).
     if ('handle' in download && download.readers === 0) void download.handle.close();
@@ -715,7 +790,7 @@ export class TransferRegistry {
     const now = this.now();
     for (const [id, cast] of this.screencasts) if (!cast.active && cast.expiresAt <= now) this.closeScreencast(id);
     for (const [id, download] of this.downloads) {
-      if (download.expiresAt > now || ('readers' in download && download.readers > 0)) continue;
+      if (download.expiresAt > now || ('readers' in download && download.readers > 0) || ('serving' in download && download.serving > 0)) continue;
       this.endDownload(id, download);
     }
     for (const [id, upload] of this.uploads) {

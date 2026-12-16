@@ -112,6 +112,42 @@ describe('task results', () => {
       }
     });
 
+    it.skipIf(process.platform === 'win32')('holds back a link whose target goes through another link of the folder', async () => {
+      const task = taskFolder({});
+      try {
+        mkdirSync(join(task.root, 'docs'));
+        writeFileSync(join(task.root, 'docs', 'notes.md'), 'notes');
+        // Each target stays inside when read alone; `q` reaches the folder's parent through `p`.
+        symlinkSync('.', join(task.root, 'p'));
+        symlinkSync('p/..', join(task.root, 'q'));
+        symlinkSync('docs/../p/../..', join(task.root, 'r'));
+        symlinkSync('docs/notes.md', join(task.root, 'notes'));
+        symlinkSync('p', join(task.root, 'same'));
+        const listed = await task.results.changes(task.id);
+        expect(listed.excluded).toEqual([{ name: 'q', reason: 'linkOutside' }, { name: 'r', reason: 'linkOutside' }]);
+        expect(listed.changes.map((change) => change.path).sort()).toEqual(['docs/notes.md', 'notes', 'p', 'same']);
+      } finally {
+        task.dispose();
+      }
+    });
+
+    it.skipIf(process.platform === 'win32')('holds back a link whose target names another link of the folder in another case or Unicode form', async () => {
+      const task = taskFolder({});
+      try {
+        mkdirSync(join(task.root, 'café'));
+        // A computer whose disk ignores case and Unicode form takes `P` for `p` and `CAFÉ` for `café`.
+        symlinkSync('.', join(task.root, 'p'));
+        symlinkSync('P/..', join(task.root, 'q'));
+        symlinkSync('.', join(task.root, 'café', 'here'));
+        symlinkSync('CAFÉ/HERE/../..', join(task.root, 'r'));
+        const listed = await task.results.changes(task.id);
+        expect(listed.excluded).toEqual([{ name: 'q', reason: 'linkOutside' }, { name: 'r', reason: 'linkOutside' }]);
+        expect(listed.changes.map((change) => change.path).sort()).toEqual(['café/here', 'p']);
+      } finally {
+        task.dispose();
+      }
+    });
+
     it('holds back names a computer cannot hold, with what is below them, and does not list their base files as deleted', async () => {
       const task = taskFolder({ 'CON.txt': 'x', 'AUX/notes.txt': 'y', 'kept.txt': 'z' });
       try {

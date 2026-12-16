@@ -288,7 +288,7 @@ function ConnectedManagement({ connection, server, revision, restoreFocus, begin
         {failure && <InlineMessage tone="danger">{failure}</InlineMessage>}
         {restoreNotice}
         <div className="py-3"><Button size="sm" disabled={busy || !settings} onClick={() => request(async () => {
-          if (await ensureKey()) await saveBackupToComputer(connection, server.serverId, m.createBackup);
+          if (await ensureKey()) await saveBackupToComputer(connection, server, m.createBackup);
         })}>{m.createBackup}</Button></div>
         {settings && <SettingRow title={m.autoBackup} htmlFor="cloud-auto-backup">
           <Switch id="cloud-auto-backup" checked={settings.autoBackup} disabled={busy} onCheckedChange={enabled => request(async () => {

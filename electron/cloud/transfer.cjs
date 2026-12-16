@@ -1107,6 +1107,8 @@ function createTransferHost(options) {
         const { uploadRecordSchema } = schemas();
         const old = uploadRecord(server, request.clientRequestId);
         if (old.scan === null) throw hostError('invalid', 'An upload without a folder has no folder to read again');
+        // A task may exist for the committed folder: a new request would start a second one.
+        if (old.creating) throw hostError('invalid', 'The task of this upload was asked for already');
         const scanned = await scanRoot(absoluteFolder(old.scan.root));
         if (old.attachments) {
           const { portablePathKey } = protocol();

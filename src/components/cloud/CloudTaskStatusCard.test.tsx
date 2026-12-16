@@ -246,7 +246,8 @@ describe('CloudTaskStatus', () => {
       fireEvent.click(button);
       await act(async () => { release(); });
       expect(abort).toHaveBeenCalledExactlyOnceWith('uploads.abort', { beginRequestId: 'r', clientRequestId: expect.any(String) });
-      expect(host.mock.calls.map(([action]) => action)).toEqual(['upload.list', 'upload.forget']);
+      // The first read asks whether the task of the upload was asked for; the second is the one of `abortUpload`.
+      expect(host.mock.calls.map(([action]) => action)).toEqual(['upload.list', 'upload.list', 'upload.forget']);
       expect(onRunHere).toHaveBeenCalledTimes(1);
     } finally {
       abort.mockRestore();

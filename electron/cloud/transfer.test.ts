@@ -956,6 +956,18 @@ describe('cloud transfer host checks', () => {
       expect(records.list('upload', server.serverId)).toEqual([renewed]);
     });
 
+    it('keeps the mark that the task of an upload was asked for, and reads no folder again for it', async () => {
+      const root = path.join(dataDir, 'folder');
+      await fs.mkdir(root);
+      await fs.writeFile(path.join(root, 'a.txt'), 'a');
+      const prepared = await host.dispatch('upload.prepare', { root, task: TASK }, server);
+      const marked = await host.dispatch('upload.update', { clientRequestId: prepared.clientRequestId, patch: { creating: true } }, server);
+      expect(marked).toEqual({ ...prepared, creating: true });
+      await expect(host.dispatch('upload.update', { clientRequestId: prepared.clientRequestId, patch: { creating: false } }, server)).rejects.toThrow();
+      await expect(host.dispatch('upload.renew', { clientRequestId: prepared.clientRequestId }, server)).rejects.toMatchObject({ code: 'invalid' });
+      expect(records.list('upload', server.serverId)).toEqual([marked]);
+    });
+
     it('refuses to read again an upload of attachments only', async () => {
       const photo = path.join(dataDir, 'photo.png');
       await fs.writeFile(photo, 'png');

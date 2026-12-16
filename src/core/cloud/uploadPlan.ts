@@ -34,7 +34,9 @@ type CreatedGoal = NonNullable<z.output<(typeof methods)['tasks.create']['result
 export type SendResult =
   | { status: 'created'; conversationId: string; queuePosition?: number; goal?: CreatedGoal }
   /** The folder is larger than the server's free space; both numbers are shown (S3). */
-  | { status: 'noSpace'; neededBytes: number; freeBytes: number };
+  | { status: 'noSpace'; neededBytes: number; freeBytes: number }
+  /** No one waits for the task any more: the upload was given up before its task was asked for. */
+  | { status: 'abandoned' };
 
 export type FollowUpSendResult =
   | { status: 'sent' }
@@ -128,9 +130,12 @@ export function prepareCloudTask(deps: CloudTaskDeps, input: { root: string | nu
 /**
  * Sends a prepared folder and its attachments and commits the upload. Called again with the same
  * record (after a failure, a restart or the computer waking up), it asks the server what is still
- * missing and sends only that.
+ * missing and sends only that. It stops before each chunk and before the commit once `wanted`
+ * says no one waits for the upload any more.
  */
-export async function uploadPreparedFolder(deps: CloudTaskDeps, prepared: UploadRecord, onProgress: (progress: UploadProgress) => void) {
+export async function uploadPreparedFolder(
+  deps: CloudTaskDeps, prepared: UploadRecord, onProgress: (progress: UploadProgress) => void, wanted: () => boolean = () => true,
+) {
   let record = prepared;
   const update = async (patch: UploadPatch) => {
     record = await deps.host<UploadRecord>('upload.update', { serverId: deps.serverId, clientRequestId: record.clientRequestId, patch });
@@ -139,6 +144,7 @@ export async function uploadPreparedFolder(deps: CloudTaskDeps, prepared: Upload
   const files = uploadScans(record).flatMap((part) => part.files);
   const totalBytes = uploadBytes(record);
   const sizes = uploadChunkSizes(files);
+  if (!wanted()) return { status: 'abandoned' as const };
   const begun = await deps.call('uploads.begin', {
     files: files.map(({ localPath: _local, dev: _dev, ino: _ino, ...file }) => file) as never,
     ...(record.attachmentConversationId ? { conversationId: record.attachmentConversationId } : {}),
@@ -155,6 +161,7 @@ export async function uploadPreparedFolder(deps: CloudTaskDeps, prepared: Upload
   onProgress({ phase: 'uploading', sentBytes: sent(), totalBytes });
 
   for (const digest of begun.missing) {
+    if (!wanted()) return { status: 'abandoned' as const };
     let putRequestId = record.putRequestIds[digest];
     if (!putRequestId) {
       putRequestId = deps.newRequestId();
@@ -177,6 +184,7 @@ export async function uploadPreparedFolder(deps: CloudTaskDeps, prepared: Upload
     onProgress({ phase: 'uploading', sentBytes: sent(), totalBytes });
   }
 
+  if (!wanted()) return { status: 'abandoned' as const };
   onProgress({ phase: 'committing', sentBytes: totalBytes, totalBytes });
   await deps.call('uploads.commit', { uploadId: begun.uploadId, clientRequestId: record.commitRequestId });
   return { status: 'committed' as const, uploadId: begun.uploadId };
@@ -185,13 +193,25 @@ export async function uploadPreparedFolder(deps: CloudTaskDeps, prepared: Upload
 /**
  * Sends a prepared folder and its attachments (`uploadPreparedFolder`) and starts its task. The
  * upload record stays until `recordTaskCreated`; sending it again gets the server's first replies.
+ * Once `wanted` says no one waits for the task, an upload whose task was not asked for yet is
+ * given up (`abortUpload`). The record notes `creating` before `tasks.create` leaves, so a task
+ * whose answer never came is known to be possible.
  */
-export async function createCloudTask(deps: CloudTaskDeps, record: UploadRecord, onProgress: (progress: UploadProgress) => void = () => {}): Promise<SendResult> {
-  const begun = await uploadPreparedFolder(deps, record, onProgress);
+export async function createCloudTask(
+  deps: CloudTaskDeps, record: UploadRecord, onProgress: (progress: UploadProgress) => void = () => {}, wanted: () => boolean = () => true,
+): Promise<SendResult> {
+  // A task that may exist already is asked for again: its answer tells where it is.
+  const stillWanted = record.creating ? () => true : wanted;
+  const begun = await uploadPreparedFolder(deps, record, onProgress, stillWanted);
   if (begun.status === 'noSpace') return begun;
+  if (begun.status === 'abandoned' || !stillWanted()) {
+    await abortUpload(deps, record);
+    return { status: 'abandoned' };
+  }
   const { scan } = record;
   const totalBytes = uploadBytes(record);
   onProgress({ phase: 'creating', sentBytes: totalBytes, totalBytes });
+  if (!record.creating) await deps.host('upload.update', { serverId: deps.serverId, clientRequestId: record.clientRequestId, patch: { creating: true } });
   const created = await deps.call('tasks.create', {
     ...record.task,
     workspace: { kind: 'upload', uploadId: begun.uploadId },

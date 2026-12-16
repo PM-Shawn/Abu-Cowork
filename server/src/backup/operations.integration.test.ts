@@ -10,7 +10,7 @@ import { createGzip } from 'node:zlib';
 import { Encrypter, generateX25519Identity, identityToRecipient } from 'age-encryption';
 import * as tar from 'tar';
 import { expect, it, vi } from 'vitest';
-import { BULK_CLOSE_ENDED, bulkUploadAckSchema, methods, type RpcMethod } from '@abu/protocol';
+import { BULK_CLOSE_ENDED, bulkUploadAckSchema, methods, RpcErrorCode, type RpcMethod } from '@abu/protocol';
 import { memoryBulk, openFileSession } from '../daemon/testing/fileServer';
 import { dockerRestoredFolderOwner, setRestoredFolderOwner, setTaskFolderGrant } from '../env/taskFolders';
 import { EnvctlFailure } from '../env/runscDriver';
@@ -133,7 +133,7 @@ it('accepts a mutation only after the update trial is committed', async () => {
   try {
     pending = true;
     session.send('backup.undoRestore', { clientRequestId: requestId });
-    expect(await session.read()).toMatchObject({ error: { message: 'Server maintenance in progress' } });
+    expect(await session.read()).toMatchObject({ error: { code: RpcErrorCode.maintenance, message: 'Server maintenance in progress' } });
     expect(store.db.prepare('SELECT count(*) AS n FROM request_results').get()?.n).toBe(0);
     pending = false;
     session.send('backup.list', {});
@@ -725,7 +725,7 @@ it('returns the original undo receipt after switching databases and reconnecting
     const receipt = methods['backup.undoRestore'].result.parse((await link.read()).result);
     expect(store.db.isOpen).toBe(false);
     link.send('backup.undoRestore', { clientRequestId: requestId });
-    expect((await link.read()).error.code).toBe(-32003);
+    expect((await link.read()).error.code).toBe(RpcErrorCode.maintenance);
     const restored = openStore(join(dir.path, 'abu.db'), clock);
     const reconnected = await connected(restored, device);
     try {

@@ -183,7 +183,7 @@ export class SessionRegistry {
   }
 
   async quiesce(context?: MethodContext): Promise<void> {
-    if (this.draining && context) throw new RpcFailure(RpcErrorCode.requestConflict, 'Server maintenance in progress');
+    if (this.draining && context) throw new RpcFailure(RpcErrorCode.maintenance, 'Server maintenance in progress');
     if (!this.draining) {
       this.draining = true;
       for (const connections of this.bulk.values()) {
@@ -488,7 +488,7 @@ export class Session {
       return;
     }
     if (this.deps.registry.quiescing || this.deps.router.stopping?.()) {
-      if ('id' in message) await this.write(errorReply(message.id, RpcErrorCode.requestConflict, 'Server maintenance in progress'));
+      if ('id' in message) await this.write(errorReply(message.id, RpcErrorCode.maintenance, 'Server maintenance in progress'));
       return;
     }
     if (this.greeted) touchDevice(this.deps.store, this.device.deviceId);

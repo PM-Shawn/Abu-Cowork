@@ -2684,7 +2684,7 @@ describe('shutdown admission', () => {
       f.desk.client.call('conversations.delete', remove),
       f.desk.client.call('conversations.delete', remove),
     ]);
-    for (const result of results) expect(result).toMatchObject({ status: 'rejected', reason: { code: -32003 } });
+    for (const result of results) expect(result).toMatchObject({ status: 'rejected', reason: { code: RpcErrorCode.maintenance } });
     expect(f.service.run(runId).state).toBe('waiting');
     expect(f.store.db.prepare('SELECT deleted_at FROM conversations WHERE id=?').get(id)?.deleted_at).toBeNull();
   });
@@ -2792,7 +2792,7 @@ it.each(['daemon shutdown', 'backup restore'])('stops startup retries before %s 
   }).stopRuns();
   try {
     expect(link.registry.quiescing).toBe(true);
-    await expect(desk.client.call('conversations.delete', { id, clientRequestId: newRequestId() })).rejects.toMatchObject({ code: -32003 });
+    await expect(desk.client.call('conversations.delete', { id, clientRequestId: newRequestId() })).rejects.toMatchObject({ code: RpcErrorCode.maintenance });
     expect(service['freeSlots']()).toBe(0);
     await advance(30_000, service);
     expect(service.run(runId).state).toBe('queued');

@@ -32,6 +32,8 @@ export const RpcErrorCode = {
   inputFailed: -32013,
   /** A `tasks.create` whose `clientRequestId` its computer abandoned (`tasks.abandonCreate`): it creates no task. */
   createAbandoned: -32014,
+  /** The server is backing up, restoring, updating or stopping: send the request again once it is back. */
+  maintenance: -32015,
 } as const;
 export type RpcErrorCode = typeof RpcErrorCode[keyof typeof RpcErrorCode];
 

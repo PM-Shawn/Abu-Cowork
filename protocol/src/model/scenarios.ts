@@ -1,0 +1,93 @@
+import { ownCopy } from './desktop.ts';
+import { clone } from './server.ts';
+import type { Action, DeviceId, Request, ServerEvent, World } from './types.ts';
+import { emptyWorld, step } from './world.ts';
+
+let recorder: World[] | null = null;
+
+/** Every state `play` reaches from now on is added to the list; null ends the recording. */
+export function recordInto(list: World[] | null): void {
+  recorder = list;
+}
+
+/** Takes the steps in order. A step that is not available is an error of the sequence. */
+export function play(start: World, ...actions: Action[]): World {
+  let w = start;
+  actions.forEach((action, n) => {
+    const next = step(w, action);
+    if (!next) throw new Error(`step ${n + 1} is not available: ${JSON.stringify(action)}`);
+    w = next;
+    recorder?.push(w);
+  });
+  return w;
+}
+
+export function ev(type: Exclude<ServerEvent['type'], 'advance' | 'removeDevice'>): Action {
+  return { t: 'event', event: { type } };
+}
+
+export function advance(by: number): Action {
+  return { t: 'event', event: { type: 'advance', by } };
+}
+
+export function raw(d: DeviceId, body: Request): Action {
+  return { t: 'raw', d, body };
+}
+
+/** The computer writes its next request and the server receives it. The answer stays on its way. */
+export function ask(w: World, d: DeviceId): World {
+  const sent = play(w, { t: 'drive', d });
+  if (sent.requests.length === w.requests.length) throw new Error(`${d} had nothing to send`);
+  return play(sent, { t: 'serve', n: sent.requests.length - 1 });
+}
+
+/** A whole exchange: request, answer, and the computer's handling of the answer. */
+export function rpc(w: World, d: DeviceId): World {
+  const asked = ask(w, d);
+  return play(asked, { t: 'reply', n: asked.replies.length - 1 });
+}
+
+/** A request whose answer is lost. */
+export function askLost(w: World, d: DeviceId): World {
+  const asked = ask(w, d);
+  return play(asked, { t: 'loseReply', n: asked.replies.length - 1 });
+}
+
+/** The computer lists the conversation and reads it to the end. */
+export function look(w: World, d: DeviceId): World {
+  let next = play(w, { t: 'list', d });
+  for (let i = 0; i < 3; i += 1) next = step(next, { t: 'read', d }) ?? next;
+  return next;
+}
+
+/** The active input gets its slot and its permit, the worker writes, and the run ends. */
+export function runToEnd(w: World): World {
+  return play(w, ev('takeSlot'), ev('grant'), ev('writeBegin'), ev('writeCommit'), ev('runEnd'));
+}
+
+/** A created a cloud task whose run has its permit. */
+export function cloudTaskRunning(): World {
+  const created = rpc(play(emptyWorld(), { t: 'create', d: 'A' }), 'A');
+  return play(created, ev('takeSlot'), ev('grant'));
+}
+
+/** A conversation of A with the given messages waiting to run on this computer. */
+export function localWithHeld(messageIds: string[]): World {
+  const w = clone(emptyWorld());
+  w.devices.A.copy = ownCopy();
+  w.devices.A.held = messageIds.map((messageId) => ({ messageId, state: 'held', auto: false, registered: false }));
+  w.devices.A.took = [...messageIds];
+  return w;
+}
+
+/** A handed a conversation with two waiting messages to the cloud; the first has a run and no slot. */
+export function twoQueued(): World {
+  return rpc(play(localWithHeld(['M1', 'M2']), { t: 'toCloud', d: 'A', folder: false }), 'A');
+}
+
+/** A's cloud task has finished its first run; B asked to move it back and the package is ready. */
+export function moveReady(): World {
+  const done = runToEnd(rpc(play(emptyWorld(), { t: 'create', d: 'A' }), 'A'));
+  const asked = rpc(play(look(done, 'B'), { t: 'moveBack', d: 'B' }), 'B');
+  return play(asked, ev('moveReady'));
+}

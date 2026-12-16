@@ -199,6 +199,11 @@ export function prepareRestoreDatabase(store: Store, stagedDir: string, undo: bo
       for (const row of store.db.prepare('SELECT device_id,request_id,digest,result,created_at FROM request_results').iterate()) {
         saveReceipt.run(row.device_id, row.request_id, row.digest, row.result, row.created_at);
       }
+      // A create request its computer abandoned stays abandoned in the data that takes the place of this data.
+      const keepAbandoned = staged.db.prepare('INSERT OR IGNORE INTO abandoned_task_creates(device_id,request_id,abandoned_at) VALUES(?,?,?)');
+      for (const row of store.db.prepare('SELECT device_id,request_id,abandoned_at FROM abandoned_task_creates').iterate()) {
+        keepAbandoned.run(row.device_id, row.request_id, row.abandoned_at);
+      }
       if (staged.db.prepare('PRAGMA main.foreign_key_check').get()) throw new Error('Broken database reference in backup');
       createServerIdentity(staged);
       onPrepared?.(staged, epoch);

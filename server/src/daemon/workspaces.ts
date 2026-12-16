@@ -146,6 +146,25 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
     return { kind: 'empty', id: conversationId };
   }
 
+  /**
+   * The task an earlier `tasks.create` of `deviceId` with this `clientRequestId` made, deleted or
+   * not, for the request sent again after its receipt expired. The request names the same folder,
+   * else it is another request under the same id.
+   */
+  function createdBefore(deviceId: string, params: CreateParams):
+    { conversationId: string; goal?: NonNullable<ReturnType<typeof readConversationGoal>> } | undefined {
+    const row = store.db.prepare('SELECT id, workspace_kind, workspace_id FROM conversations WHERE origin_device_id = ? AND create_request_id = ?')
+      .get(deviceId, params.clientRequestId) as { id: string; workspace_kind: WorkspaceKind; workspace_id: string } | undefined;
+    if (!row) return undefined;
+    const named = params.workspace.kind === 'upload' ? params.workspace.uploadId
+      : params.workspace.kind === 'cloudFolder' ? params.workspace.cloudFolderId : row.id;
+    if (row.workspace_kind !== params.workspace.kind || row.workspace_id !== named) {
+      throw new RpcFailure(RpcErrorCode.requestConflict, 'This clientRequestId was already used for a different request');
+    }
+    const goal = params.goal ? readConversationGoal(store, row.id) ?? undefined : undefined;
+    return { conversationId: row.id, ...(goal ? { goal } : {}) };
+  }
+
   return {
     create(deviceId: string, params: CreateParams) {
       if (params.origin.deviceId !== deviceId) throw new RpcFailure(RpcErrorCode.invalidParams, 'A task starts from the computer that sends it');
@@ -153,14 +172,20 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
         throw new RpcFailure(RpcErrorCode.invalidParams, 'The goal objective cannot be empty');
       }
       return store.transaction(() => {
+        if (store.db.prepare('SELECT 1 FROM abandoned_task_creates WHERE device_id = ? AND request_id = ?').get(deviceId, params.clientRequestId)) {
+          throw new RpcFailure(RpcErrorCode.createAbandoned, 'The computer abandoned this task');
+        }
+        const made = createdBefore(deviceId, params);
+        if (made) return made;
         const conversationId = randomUUID();
         rejectReservedConversationId(conversationId);
         const workspace = workspaceFor(deviceId, conversationId, params.workspace);
         const now = store.now();
         store.db.prepare(`INSERT INTO conversations (id, title, location, location_epoch, origin_device_id, origin_path, workspace_kind, workspace_id,
-          permission_mode, model, status, created_at, updated_at) VALUES (?, ?, 'cloud', ${DATA_EPOCH_SQL}, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`)
+          permission_mode, model, status, created_at, updated_at, create_request_id)
+          VALUES (?, ?, 'cloud', ${DATA_EPOCH_SQL}, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`)
           .run(conversationId, titleOf(params.message), deviceId, params.origin.path ?? null, workspace.kind, workspace.id,
-            params.permissionMode, JSON.stringify(params.model), now, now);
+            params.permissionMode, JSON.stringify(params.model), now, now, params.clientRequestId);
         if (params.goal) {
           const set = runs().goals.setGoal(conversationId, { objective: params.goal.objective });
           if (!set.ok) throw new RpcFailure(RpcErrorCode.invalidParams, `The goal could not be set: ${set.error}`);

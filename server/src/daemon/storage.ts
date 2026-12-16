@@ -532,18 +532,35 @@ export function registerStorageMethods(
   });
   // Any paired device deletes a conversation that is in the cloud. One that is on a computer is
   // deleted by that computer only: the server's record of it is that computer's mirror.
-  router.register('conversations.delete', ({ id }, context) => {
+  /** Deletes the conversation `id` for the device `deviceId` names, read only for a conversation on a computer. */
+  const deleteConversation = (id: string, deviceId: () => string) => {
     rejectReservedConversationId(id);
     const row = store.db.prepare('SELECT location, device_id, files_deleted_at FROM conversations WHERE id=?').get(id) as
       { location: string; device_id: string | null; files_deleted_at: number | null } | undefined;
     if (!row) throw new RpcFailure(RpcErrorCode.notFound, 'Unknown conversation');
-    if (row.location !== 'cloud' && row.device_id !== context.device.deviceId) {
+    if (row.location !== 'cloud' && row.device_id !== deviceId()) {
       throw new RpcFailure(RpcErrorCode.invalidParams, 'This device cannot delete that conversation');
     }
     environmentId(id);
     store.db.prepare(`UPDATE conversations SET deleted_at=${DELETED_AT_SQL} WHERE id=?`).run(store.now(), id);
     currentService().deleteConversation(id);
     if (startCleanup && row.files_deleted_at === null) store.afterCommit(() => cleanSoon(id, startCleanup));
+  };
+  router.register('conversations.delete', ({ id }, context) => {
+    deleteConversation(id, () => context.device.deviceId);
+    return { ok: true };
+  });
+  // The computer gave up a task it asked for: the request creates none from now on, also sent
+  // again with its receipt, and a task it made is deleted as `conversations.delete` deletes one,
+  // unless the task is on another computer now.
+  router.register('tasks.abandonCreate', ({ createRequestId }, context) => {
+    const deviceId = requireDesktop(context);
+    store.db.prepare('INSERT OR IGNORE INTO abandoned_task_creates (device_id, request_id, abandoned_at) VALUES (?, ?, ?)')
+      .run(deviceId, createRequestId, store.now());
+    store.db.prepare('DELETE FROM request_results WHERE device_id = ? AND request_id = ?').run(deviceId, createRequestId);
+    const made = store.db.prepare(`SELECT id FROM conversations WHERE origin_device_id = ? AND create_request_id = ? AND deleted_at IS NULL
+      AND (location = 'cloud' OR device_id = ?)`).get(deviceId, createRequestId, deviceId) as { id: string } | undefined;
+    if (made) deleteConversation(made.id, () => deviceId);
     return { ok: true };
   });
   const cleaning = new Set<string>();

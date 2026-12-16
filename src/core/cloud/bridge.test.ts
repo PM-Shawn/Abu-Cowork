@@ -5,10 +5,13 @@ import {
   closeTakeoverStream,
   invokeCloud,
   isCloudAvailable,
+  isConnectionLoss,
   localCursorStorage,
   openTakeoverStream,
   subscribeTakeoverEvents,
 } from './bridge';
+import { RpcErrorCode } from '@abu/protocol';
+import { CloudDisconnectedError, CloudRpcError } from './client';
 import { cloudReply } from '../../../electron/cloud/linkHost.cjs';
 import { getI18n } from '@/i18n';
 import { useToastStore } from '@/stores/toastStore';
@@ -94,6 +97,16 @@ describe('invokeCloud', () => {
 
   it('throws unavailable when subscribeTakeoverEvents is called outside Electron', () => {
     expect(() => subscribeTakeoverEvents(() => {})).toThrow(/desktop app/);
+  });
+});
+
+describe('isConnectionLoss', () => {
+  it('counts a server in maintenance with a connection that ended, and no other answer of the server', () => {
+    expect(isConnectionLoss(new CloudDisconnectedError())).toBe(true);
+    expect(isConnectionLoss(new CloudHostError('closed', 'closed'))).toBe(true);
+    expect(isConnectionLoss(new CloudRpcError(RpcErrorCode.maintenance, 'Server maintenance in progress'))).toBe(true);
+    expect(isConnectionLoss(new CloudRpcError(RpcErrorCode.requestConflict, 'Busy'))).toBe(false);
+    expect(isConnectionLoss(new CloudRpcError(RpcErrorCode.invalidParams, 'Refused'))).toBe(false);
   });
 });
 

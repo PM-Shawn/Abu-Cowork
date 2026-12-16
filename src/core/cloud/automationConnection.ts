@@ -3,9 +3,8 @@ import { getI18n } from '@/i18n';
 import { useScheduleStore } from '@/stores/scheduleStore';
 import { useToastStore } from '@/stores/toastStore';
 import { useTriggerStore } from '@/stores/triggerStore';
-import { isCloudAvailable } from './bridge';
+import { isCloudAvailable, isConnectionLoss } from './bridge';
 import { observeBackupConnection } from './backupCopy';
-import { CloudDisconnectedError } from './client';
 import { cloudConnection } from './connection';
 import { observeManagementNotices } from './managementNotices';
 import { runFailureText } from './runFailure';
@@ -29,7 +28,7 @@ export function startAutomationConnection(): void {
     const session = cloudConnection.automationSession();
     if (!session) return;
     void reconcileScheduleLocations(session, session.capabilities).then(undefined, (error: unknown) => {
-      if (!(error instanceof CloudDisconnectedError)) reportAutomationError(error);
+      if (!isConnectionLoss(error)) reportAutomationError(error);
     });
     void showServerConversations(session).then(undefined, (error: unknown) => {
       // The connection ended or changed meanwhile: the next connection shows the rest.

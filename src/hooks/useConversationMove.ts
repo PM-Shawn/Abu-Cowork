@@ -4,7 +4,8 @@ import { RpcErrorCode } from '@abu/protocol';
 import { format, useI18n } from '@/i18n';
 import type { TranslationDict } from '@/i18n/types';
 import { useConfirm } from '@/components/ds/confirm-context';
-import { CloudDisconnectedError, CloudRpcError } from '@/core/cloud/client';
+import { isConnectionLoss } from '@/core/cloud/bridge';
+import { CloudRpcError } from '@/core/cloud/client';
 import { formatCloudBytes } from '@/core/cloud/cloudTaskRuntime';
 import { cloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
 import { logMoveFailure, MoveNoSpaceError, MoveRefusedError, type MoveRefusal } from '@/core/cloud/moveFailure';
@@ -161,7 +162,7 @@ function serverText(t: TranslationDict, code: number): string {
  */
 function moveFailureText(t: TranslationDict, error: unknown, connected: boolean): string {
   logMoveFailure(error);
-  if (error instanceof CloudDisconnectedError || !connected) return t.cloud.serverOffline;
+  if (isConnectionLoss(error) || !connected) return t.cloud.serverOffline;
   if (error instanceof MoveRefusedError) return refusalText(t, error.reason);
   if (error instanceof MoveNoSpaceError) {
     return format(t.cloud.moveNotEnoughSpace, { needed: formatCloudBytes(error.neededBytes), free: formatCloudBytes(error.freeBytes) });

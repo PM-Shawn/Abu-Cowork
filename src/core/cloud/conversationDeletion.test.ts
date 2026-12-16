@@ -101,6 +101,17 @@ describe('deleteCloudConversation', () => {
     expect(useCloudTaskStore.getState().conversations.task).toBeDefined();
   });
 
+  it('keeps the conversation as one the server could not be reached for while the server is in maintenance', async () => {
+    useCloudTaskStore.setState({ conversations: { task: listed('task') } });
+    const connection = fakeConnection(async () => { throw new CloudRpcError(RpcErrorCode.maintenance, 'Server maintenance in progress'); });
+
+    await expect(deleteCloudConversation('task', connection)).resolves.toBe('unreachable');
+
+    // The request had no answer: the list settles it, and the server in maintenance does not read it either.
+    expect(connection.calls().map(([method]) => method)).toEqual(['conversations.delete', 'conversations.list']);
+    expect(useCloudTaskStore.getState().conversations.task).toBeDefined();
+  });
+
   it('counts a conversation the server does not hold as deleted', async () => {
     useCloudTaskStore.setState({ conversations: { task: listed('task') } });
     const connection = fakeConnection(async () => { throw new CloudRpcError(RpcErrorCode.notFound, 'Unknown conversation'); });

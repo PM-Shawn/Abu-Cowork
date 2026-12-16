@@ -295,6 +295,56 @@ describe('cloud task runtime', () => {
       expect(useCloudTaskStore.getState().links['local-1']).toEqual({ cloudId: 'cloud-1', serverId: 's1' });
     });
 
+    it('keeps a send the server in maintenance did not take as one the connection lost, and sends it again under the same request at the next list read', async () => {
+      const record = uploadRecord();
+      const records: UploadRecord[] = [];
+      const host = uploadRecordHost(records, {
+        'upload.prepare': () => { records.push({ ...record }); return record; },
+        'upload.created': () => { records.splice(0, 1); return null; },
+        'writeBack.list': () => [],
+      });
+      let maintenance = true;
+      const { connection } = fakeConnection(async (method) => {
+        if (method === 'uploads.begin') return { uploadId: 'u1', missing: [], freeBytes: 1024, capacityKind: 'disk' };
+        if (method === 'uploads.commit') return { workspaceId: 'w1' };
+        if (method === 'tasks.create') {
+          if (maintenance) throw new CloudRpcError(RpcErrorCode.maintenance, 'Server maintenance in progress');
+          return { conversationId: 'cloud-1' };
+        }
+        if (method === 'conversations.list' || method === 'cloudFolders.list') return { items: [], deletedIds: [] };
+        throw new Error(`unexpected ${method}`);
+      });
+      const request = { task: TASK, localFolderPath: SCAN.root, attachments: [], messageId: 'm1' };
+      const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+      await sendCloudTaskFromConversation(connection, 'local-1', request);
+
+      expect(useCloudTaskStore.getState().sends['local-1']).toMatchObject({ phase: 'failed', failure: { kind: 'offline' } });
+      expect(errors).not.toHaveBeenCalled();
+      expect(records).toEqual([expect.objectContaining({ clientRequestId: record.clientRequestId, uploadId: 'u1', creating: true })]);
+      expect(useCloudTaskStore.getState().uploadRequests['local-1']).toMatchObject({ clientRequestId: record.clientRequestId });
+
+      maintenance = false;
+      vi.mocked(connection.call).mockClear();
+      const created = Promise.withResolvers<void>();
+      const answers = host.getMockImplementation()!;
+      host.mockImplementation(async (action: string, sent: Record<string, unknown> = {}) => {
+        const answer = await answers(action, sent);
+        if (action === 'upload.created') created.resolve();
+        return answer;
+      });
+      const stop = startCloudTaskWatch(connection, recordingRecorder().recorder);
+      try {
+        await created.promise;
+        expect(connection.call).toHaveBeenCalledWith('tasks.create', expect.objectContaining({ clientRequestId: record.createRequestId }));
+        expect(useCloudTaskStore.getState().links['local-1']).toEqual({ cloudId: 'cloud-1', serverId: 's1' });
+        expect(records).toEqual([]);
+      } finally {
+        stop();
+        errors.mockRestore();
+      }
+    });
+
     it('keeps the requests of an upload the server answers under the same id', async () => {
       const oldPut = '00000000-0000-4000-8000-0000000000a1';
       const record = uploadRecord({ uploadId: 'u1', putRequestIds: { [SHA('a')]: oldPut } });
@@ -1715,6 +1765,32 @@ describe('cloud task runtime', () => {
         emit({ type: 'run.state', seq: 2, conversationId: 'c', payload });
         await vi.advanceTimersByTimeAsync(0);
         expect(state().conversations.c).toMatchObject({ pendingId: 'b', title: 'Updated' });
+      } finally {
+        stop();
+        useToastStore.setState({ toasts: [] });
+        vi.useRealTimers();
+      }
+    });
+
+    it('says nothing when the server in maintenance does not read the list, and reads it at the next event', async () => {
+      vi.useFakeTimers();
+      installHost({ 'upload.list': () => [], 'writeBack.list': () => [] });
+      let reads = 0;
+      const { connection, emit } = fakeConnection(async (method) => {
+        if (method === 'cloudFolders.list') return { items: [] };
+        if (method !== 'conversations.list') throw new Error(method);
+        if (++reads === 1) throw new CloudRpcError(RpcErrorCode.maintenance, 'Server maintenance in progress');
+        return { items: [{ id: 'c', title: 'Report', location: 'cloud', status: 'running', updatedAt: 2 }] };
+      });
+      useToastStore.setState({ toasts: [] });
+      const stop = startCloudTaskWatch(connection);
+      try {
+        await vi.advanceTimersByTimeAsync(0);
+        expect(useToastStore.getState().toasts).toEqual([]);
+        emit({ type: 'run.state', seq: 1, conversationId: 'c', payload: { conversationId: 'c', state: 'running' } });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(useCloudTaskStore.getState().conversations.c).toMatchObject({ title: 'Report' });
+        expect(useToastStore.getState().toasts).toEqual([]);
       } finally {
         stop();
         useToastStore.setState({ toasts: [] });

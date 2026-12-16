@@ -23,12 +23,12 @@ import {
   type CloudSendRequest,
   type CloudWaitingFor,
 } from '@/stores/cloudTaskStore';
-import { CloudHostError, invokeCloud, type CloudAction } from './bridge';
+import { CloudHostError, invokeCloud, isConnectionLoss, type CloudAction } from './bridge';
 import { cloudConnection, type CloudConnection, type CloudSnapshot } from './connection';
 import { confirmDeletionUnderWay, deleteCopyOfDeleted } from './conversationDeletion';
 import { RpcErrorCode, type events } from '@abu/protocol';
 import type { z } from 'zod';
-import { CloudDisconnectedError, CloudRpcError, type CloudEvent, type PairedServer } from './client';
+import { CloudRpcError, type CloudEvent, type PairedServer } from './client';
 import { isCloudAttachmentPath, messageWithAttachments, planCloudAttachments } from './attachments';
 import { addAttachmentsToCloudFolder, listCloudFolders } from './cloudFolders';
 import { deviceOnlyConnectors } from './migrationManifest';
@@ -215,7 +215,7 @@ export type FolderScanFailure =
   | { kind: 'other' };
 
 export function folderScanFailure(error: unknown): FolderScanFailure {
-  if (error instanceof CloudDisconnectedError) return { kind: 'offline' };
+  if (isConnectionLoss(error)) return { kind: 'offline' };
   // The folder lies outside the app's own file access and was not picked in an open dialog.
   if (error instanceof CloudHostError && error.code === 'outsideScope') return { kind: 'notPicked' };
   if (error instanceof CloudHostError && (error.code === 'EACCES' || error.code === 'EPERM')) return { kind: 'noAccess' };
@@ -238,7 +238,8 @@ export function folderScanFailureReason(t: TranslationDict, failure: FolderScanF
 }
 
 function sendFailure(error: unknown): CloudSendFailure {
-  if (error instanceof CloudDisconnectedError) return { kind: 'offline' };
+  // The connection ended or the server is in maintenance: the next connection sends the task again.
+  if (isConnectionLoss(error)) return { kind: 'offline' };
   if (error instanceof CloudHostError && error.code === 'excluded') return { kind: 'excluded' };
   // The cloud folder refused an attachment: its name is taken there in another spelling.
   if (error instanceof CloudRpcError && error.code === RpcErrorCode.invalidParams) return { kind: 'nameConflict' };
@@ -602,10 +603,11 @@ export function startCloudTaskWatch(
       && now.server?.serverId === snapshot.server?.serverId;
   };
 
-  const listFailed = (snapshot: CloudSnapshot) => {
+  /** A list that could not be read is read again at the next event; a server in maintenance says nothing to the person. */
+  const listFailed = (snapshot: CloudSnapshot, error: unknown) => {
     if (!current(snapshot) || retryList === snapshot) return;
     retryList = snapshot;
-    useToastStore.getState().addToast({ type: 'error', title: getI18n().cloud.taskListFailed });
+    if (!isConnectionLoss(error)) useToastStore.getState().addToast({ type: 'error', title: getI18n().cloud.taskListFailed });
   };
 
   // A run can start on another computer's mirrored conversation. Only the list names its new location.
@@ -613,8 +615,8 @@ export function startCloudTaskWatch(
     if (reading.has(id)) return;
     const request = Symbol();
     reading.set(id, request);
-    const result = await connection.call('conversations.list', {}).catch(() => {
-      if (reading.get(id) === request) listFailed(snapshot);
+    const result = await connection.call('conversations.list', {}).catch((error: unknown) => {
+      if (reading.get(id) === request) listFailed(snapshot, error);
     });
     if (reading.get(id) !== request) return;
     reading.delete(id);
@@ -652,7 +654,7 @@ export function startCloudTaskWatch(
     void listCloudFolders(deps).then((folders) => {
       if (current(snapshot)) useCloudTaskStore.getState().setCloudFolders(folders);
     });
-    const result = await deps.call('conversations.list', {}).catch(() => listFailed(snapshot));
+    const result = await deps.call('conversations.list', {}).catch((error: unknown) => listFailed(snapshot, error));
     if (received !== changes) return;
     received = undefined;
     if (!current(snapshot)) return;
@@ -907,7 +909,7 @@ export function startCloudTaskWatch(
         const chosen = await deps.host<string | null>('writeBack.folder', { serverId: deps.serverId, conversationId: item.id });
         await writeBackToConversation(connection, item.id, chosen ?? item.origin.path, recorder);
       }
-    }, () => listFailed(snapshot));
+    }, (error: unknown) => listFailed(snapshot, error));
   };
 
   const stopEvents = connection.onEvent(handleEvent);

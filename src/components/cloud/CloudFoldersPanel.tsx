@@ -12,8 +12,8 @@ import { AppIcons } from '@/components/ds/icons';
 import { InlineMessage } from '@/components/ds/inline-message';
 import { Spinner } from '@/components/ds/spinner';
 import { TextField } from '@/components/ds/text-field';
-import { CloudHostError } from '@/core/cloud/bridge';
-import { CloudDisconnectedError, CloudRpcError } from '@/core/cloud/client';
+import { CloudHostError, isConnectionLoss } from '@/core/cloud/bridge';
+import { CloudRpcError } from '@/core/cloud/client';
 import {
   addFilesToCloudFolder,
   createCloudFolder,
@@ -41,7 +41,7 @@ type FolderRead = { state: 'reading' } | { state: 'read'; files: CloudFolderFile
 
 /** What the person reads about a failed cloud folder action; the words of the server or the main process stay in the console. */
 function describeFailure(t: TranslationDict, error: unknown): string {
-  if (error instanceof CloudDisconnectedError) return t.cloud.serverOffline;
+  if (isConnectionLoss(error)) return t.cloud.serverOffline;
   const described = describedFailure(error);
   if (described !== undefined) return described;
   console.error('[cloud] a cloud folder action failed', error);

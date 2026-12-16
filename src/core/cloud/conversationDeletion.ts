@@ -363,10 +363,13 @@ async function askServer(connection: Connection, cloudId: string, deletion: Pick
   const answer = await answered((signal) => connection.call('conversations.delete', { id: cloudId, clientRequestId: crypto.randomUUID() }, { signal }).then(
     () => 'deleted' as const,
     (error: unknown) => {
+      // A server in maintenance answers with no delete: the request is settled as one without an answer.
+      if (isConnectionLoss(error)) {
+        logFailure('A delete of a conversation got no answer:', error);
+        return NO_ANSWER;
+      }
       if (error instanceof CloudRpcError) return error;
-      if (!isConnectionLoss(error)) throw error;
-      logFailure('A delete of a conversation got no answer:', error);
-      return NO_ANSWER;
+      throw error;
     },
   ), asked + DELETE_ANSWER_WAIT_MS, listedDeleted);
   // A list that names the conversation deleted settles it, whatever this request was answered with.

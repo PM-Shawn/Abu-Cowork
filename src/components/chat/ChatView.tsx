@@ -104,7 +104,8 @@ import HandoffWaitingBar from '@/components/cloud/HandoffWaitingBar';
 import CloudTaskStatus from '@/components/cloud/CloudTaskStatusCard';
 import { cloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
 import { RpcErrorCode } from '@abu/protocol';
-import { CloudDisconnectedError, CloudRpcError } from '@/core/cloud/client';
+import { isConnectionLoss } from '@/core/cloud/bridge';
+import { CloudRpcError } from '@/core/cloud/client';
 import {
   cloudSendFailureReason,
   formatCloudBytes,
@@ -1060,7 +1061,7 @@ export default function ChatView({
         try {
           await cloudConnection.call(mirror ? 'remote.task.send' : 'tasks.send', { conversationId, message: taskMessage, clientRequestId: messageId });
         } catch (error) {
-          if (!(error instanceof CloudDisconnectedError)) throw error;
+          if (!isConnectionLoss(error)) throw error;
           useToastStore.getState().addToast({ type: 'error', title: t.cloud.serverOffline, message: t.cloud.serverOfflineHint });
           return false;
         }

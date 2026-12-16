@@ -111,7 +111,7 @@ function TakeoverWindow({ relogin = false, onFocusUnplaced }: {
   const fail = useCallback((session: Session, error: unknown) => {
     if (session.stopped || sessionRef.current !== session) return;
     stop(session);
-    setFailure(error instanceof CloudDisconnectedError ? 'offline' : 'failed');
+    setFailure(isConnectionLoss(error) ? 'offline' : 'failed');
   }, [stop]);
 
   const send = useCallback((session: Session, input: BrowserTakeoverInput) => {

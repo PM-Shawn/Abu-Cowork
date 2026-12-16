@@ -1,9 +1,16 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  createReadStream, createWriteStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, readdirSync, rmSync, writeFileSync,
+} from 'node:fs';
 import { join } from 'node:path';
+import { pipeline } from 'node:stream/promises';
+import { createGzip } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { methods, RpcErrorCode } from '@abu/protocol';
+import { createPayload } from '../backup/create';
 import { withBackupOperation } from '../backup/operation';
+import { unpackPayload } from '../backup/verify';
+import { openStore } from '../store/store';
 import { TransferRegistry } from '../link/transfers';
 import { testStore } from '../testing/fixtures';
 import { bulkUpload as send, memoryBulk, openFileSession, type FileSession, type MemoryBulk } from './testing/fileServer';
@@ -345,22 +352,33 @@ describe('uploads', () => {
     await expect(put(idle.uploadId, sha(Buffer.from('more')))).rejects.toMatchObject({ code: RpcErrorCode.notFound });
   });
 
-  it('keeps the folders and records of uploads given up or idle while a backup runs, and removes them after it', async () => {
+  it('gives up an upload at once while a backup runs, keeps its folder and record until the backup ended, then removes them', async () => {
     const notes = Buffer.from('notes');
-    const unused = await begin([fileEntry('notes.txt', notes)]);
+    const unusedRequest = randomUUID();
+    const unused = await begin([fileEntry('notes.txt', notes)], unusedRequest);
     await uploadAll(unused.uploadId, [{ bytes: notes }], unused.missing);
     await commit(unused.uploadId);
+    const openRequest = randomUUID();
+    const open = await begin([fileEntry('open.txt', notes)], openRequest);
     const idle = await begin([fileEntry('idle.txt', notes)]);
     const backup = Promise.withResolvers<void>();
     const running = withBackupOperation(fixture.store, () => backup.promise);
     try {
-      // The backup's copy of the database names the folder and its manifest: both stay.
-      await expect(abort(unused.uploadId)).rejects.toMatchObject({ message: 'A backup or restore is in progress' });
-      fixture.clock.advance(UPLOAD_IDLE_MS + 1);
-      await begin([fileEntry('later.txt', notes)]);
-      expect(uploadIds()).toEqual(expect.arrayContaining([unused.uploadId, idle.uploadId]));
+      // The backup's copy of the database names the folder and its manifest: both stay, and no request uses them.
+      expect(await abort(unused.uploadId)).toEqual({ ok: true });
+      expect(await abort(open.uploadId)).toEqual({ ok: true });
       expect(existsSync(workspace(unused.uploadId))).toBe(true);
       expect(fixture.store.db.prepare('SELECT COUNT(*) AS count FROM file_manifests WHERE workspace_id = ?').get(unused.uploadId)).toEqual({ count: 1 });
+      await expect(put(open.uploadId, sha(notes))).rejects.toMatchObject({ code: RpcErrorCode.notFound });
+      await expect(commit(unused.uploadId)).rejects.toMatchObject({ code: RpcErrorCode.notFound });
+      await expect(beginAnswer([fileEntry('open.txt', notes)], openRequest)).rejects.toMatchObject({ code: RpcErrorCode.alreadyHandled });
+      await expect(session.client.call('tasks.create', {
+        message: 'Use it', permissionMode: 'standard', model: { providerId: 'p', modelId: 'm' },
+        workspace: { kind: 'upload', uploadId: unused.uploadId }, origin: { deviceId: session.device.deviceId }, clientRequestId: randomUUID(),
+      })).rejects.toMatchObject({ code: RpcErrorCode.notFound });
+      fixture.clock.advance(UPLOAD_IDLE_MS + 1);
+      await begin([fileEntry('later.txt', notes)]);
+      expect(uploadIds()).toEqual(expect.arrayContaining([unused.uploadId, open.uploadId, idle.uploadId]));
     } finally {
       backup.resolve();
       await running;
@@ -368,7 +386,9 @@ describe('uploads', () => {
     await begin([fileEntry('after.txt', notes)]);
     expect(uploadIds()).not.toContain(idle.uploadId);
     expect(uploadIds()).not.toContain(unused.uploadId);
+    expect(uploadIds()).not.toContain(open.uploadId);
     expect(existsSync(workspace(unused.uploadId))).toBe(false);
+    expect(existsSync(join(fixture.store.dataDir, 'uploads', open.uploadId))).toBe(false);
   });
 
   it('gives up a folder committed for no task with its manifest, and refuses to give up an upload of another computer', async () => {
@@ -825,6 +845,44 @@ describe('uploads', () => {
       expect(fixture.store.db.prepare('SELECT COUNT(*) AS count FROM upload_chunks').get()).toEqual({ count: 0 });
       expect(existsSync(join(fixture.store.dataDir, 'uploads', started[0].uploadId))).toBe(false);
       expect(await beginInto('conv-abort', randomUUID(), bytes)).toHaveProperty('uploadId');
+    });
+
+    it('makes a backup taken while uploads are committed hold none of them, and a server restored from it starts', async () => {
+      insertConversation('conv-backup', 'empty', 'conv-backup');
+      mkdirSync(workspace('conv-backup'), { recursive: true });
+      const bytes = Buffer.from('photo');
+      const group = randomUUID();
+      const attachment = await beginInto('conv-backup', group, bytes);
+      await uploadAll(attachment.uploadId, [{ bytes }], attachment.missing);
+      const folder = await begin([fileEntry('notes.txt', bytes)]);
+      await uploadAll(folder.uploadId, [{ bytes }], folder.missing);
+      const open = await begin([fileEntry('open.txt', Buffer.from('open'))]);
+      const device = session.device.deviceId;
+
+      // The backup copies the database while both commits assemble, and reads the files after they moved into place.
+      const assemblingAttachment = uploads.assemble(device, attachment.uploadId);
+      const assemblingFolder = uploads.assemble(device, folder.uploadId);
+      const info = { originalSize: 0, manifestSha256: '' };
+      const payload = createPayload(fixture.store, mkdtempSync(join(fixture.store.dataDir, 'snapshot-')), true, '1', info);
+      uploads.commit(attachment.uploadId, await assemblingAttachment, (work) => work());
+      uploads.commit(folder.uploadId, await assemblingFolder, (work) => work());
+      const archive = join(fixture.store.dataDir, 'payload.gz');
+      await pipeline(payload, createGzip(), createWriteStream(archive));
+
+      const staged = mkdtempSync(join(fixture.store.dataDir, 'restored-'));
+      await unpackPayload(createReadStream(archive), staged, info.originalSize);
+      const restored = openStore(join(staged, 'abu.db'), fixture.clock);
+      try {
+        const started = createUploads(restored, new TransferRegistry(fixture.clock, () => available), () => available);
+        started.stop();
+        expect(restored.db.prepare('SELECT id FROM uploads').all()).toEqual([]);
+        expect(restored.db.prepare('SELECT upload_id FROM upload_chunks').all()).toEqual([]);
+        expect(restored.db.prepare('SELECT workspace_id FROM file_manifests').all()).toEqual([]);
+        expect(existsSync(join(staged, 'workspaces', folder.uploadId))).toBe(false);
+        expect(existsSync(join(staged, 'workspaces', 'conv-backup', '.abu-attachments', group))).toBe(false);
+        expect(existsSync(join(staged, 'workspaces', 'conv-backup'))).toBe(true);
+      } finally { restored.close(); }
+      expect(uploadIds().sort()).toEqual([attachment.uploadId, folder.uploadId, open.uploadId].sort());
     });
 
     it('keeps attachments already committed into a conversation when the computer gives up their upload', async () => {

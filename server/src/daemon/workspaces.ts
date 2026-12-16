@@ -29,6 +29,13 @@ export function rejectReservedConversationId(id: string): void {
   }
 }
 
+/**
+ * An SQL condition on a row of `uploads`: the computer gave the upload up (`uploads.abort`). A
+ * backup in progress keeps its files until the upload sweep after it; no request uses it meanwhile.
+ */
+export const GIVEN_UP_UPLOAD = `EXISTS (SELECT 1 FROM aborted_uploads a
+  WHERE a.device_id = uploads.device_id AND a.request_id = uploads.client_request_id)`;
+
 /** Whether the conversation works in a cloud folder that was deleted. */
 export function cloudFolderDeleted(store: Store, conversationId: string): boolean {
   return store.db.prepare(`SELECT 1 FROM conversations c JOIN cloud_folders f ON f.id = c.workspace_id
@@ -120,7 +127,7 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
   function workspaceFor(deviceId: string, conversationId: string, workspace: CreateParams['workspace']): { kind: WorkspaceKind; id: string } {
     if (workspace.kind === 'upload') {
       rejectReservedConversationId(workspace.uploadId);
-      const upload = store.db.prepare('SELECT device_id, state, target_id FROM uploads WHERE id = ?').get(workspace.uploadId) as
+      const upload = store.db.prepare(`SELECT device_id, state, target_id FROM uploads WHERE id = ? AND NOT ${GIVEN_UP_UPLOAD}`).get(workspace.uploadId) as
         { device_id: string; state: string; target_id: string | null } | undefined;
       if (!upload || upload.device_id !== deviceId) throw new RpcFailure(RpcErrorCode.notFound, 'Upload not found');
       if (upload.state !== 'committed') throw new RpcFailure(RpcErrorCode.invalidParams, 'The upload is not committed');

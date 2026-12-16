@@ -18,6 +18,7 @@ import { environmentId } from '../env/driver';
 import { grantTaskFolders } from '../env/taskFolders';
 import { isChangedEntry, isMissing } from '../daemon/storage';
 import { handoffCheckpoint, stagedLedger, type HeldRun } from '../daemon/heldRuns';
+import { leaveOutUnfinishedUploads } from '../daemon/uploads';
 import { getSetting, setSetting } from '../store/settings';
 import { SCHEMA_VERSION, type Store } from '../store/store';
 import {
@@ -196,12 +197,14 @@ function captureRunFiles(store: Store, db: DatabaseSync, directory: string): voi
   }
 }
 
-function snapshotDatabase(store: Store, path: string, portable: boolean, runsDir: string): void {
+/** Copies the database to `path`; returns the task folder paths the backup leaves out (`leaveOutUnfinishedUploads`). */
+function snapshotDatabase(store: Store, path: string, portable: boolean, runsDir: string): string[] {
   store.db.prepare('VACUUM INTO ?').run(path);
   const copy = new DatabaseSync(path);
   try {
     captureRunFiles(store, copy, runsDir);
-    if (!portable) return;
+    const leftOut = leaveOutUnfinishedUploads(store, copy);
+    if (!portable) return leftOut;
     copy.exec(`
       PRAGMA foreign_keys=ON;
       PRAGMA journal_mode=DELETE;
@@ -220,6 +223,7 @@ function snapshotDatabase(store: Store, path: string, portable: boolean, runsDir
       VACUUM;
     `);
     if (copy.prepare('PRAGMA foreign_key_check').get()) throw new Error('Broken database reference in backup');
+    return leftOut;
   } finally { copy.close(); }
 }
 
@@ -254,11 +258,12 @@ export interface PayloadInfo { originalSize: number; manifestSha256: string; ent
 export function createPayload(store: Store, scratch: string, portable: boolean, productVersion: string, info: PayloadInfo, backupId?: string): Readable {
   const database = join(scratch, 'abu.db');
   const runsDir = join(scratch, 'run-files');
-  snapshotDatabase(store, database, portable, runsDir);
+  const leftOut = new Set(snapshotDatabase(store, database, portable, runsDir));
   const members: Member[] = [];
   const skipped: Skipped[] = [];
   async function* member(path: string, absolute: string, optional = false): AsyncGenerator<Buffer> {
     if (!allowedMember(path)) throw new Error('Unsupported backup path: ' + path);
+    if (leftOut.has(path)) return;
     const pinned = join(runsDir, path);
     const runFile = /^conversations\/[^/]+\/(?:run-state\.json(?:\.[^/]+\.tmp)?$|runs(?:\/|$))/.test(path);
     if (runFile || (!existsSync(absolute) && existsSync(pinned))) absolute = pinned;

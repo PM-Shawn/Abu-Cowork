@@ -9,6 +9,7 @@ import {
   headOp,
   inSavedCopy,
   inSidebar,
+  isConfirmedDelete,
   listApart,
   nextId,
   noteUnpaired,
@@ -21,12 +22,13 @@ import {
   queueOps,
   saveConclusion,
   shownMessages,
+  spawnedOps,
   takeFiles,
   takeReclaimed,
   tookKey,
   wantsRead,
 } from './desktop.ts';
-import { canRun, clone, emptyServer, handle, isCommand, serverEvent } from './server.ts';
+import { canRun, canRunConv, clone, emptyConversation, emptyServer, handle, hasPermit, isCommand, serverEvent } from './server.ts';
 import { DAY, DEVICES, HOUR, WEEK } from './types.ts';
 import type {
   Action,
@@ -40,6 +42,7 @@ import type {
   Now,
   PreChangeContent,
   Request,
+  Saved,
   Server,
   ServerEvent,
   SyncKind,
@@ -70,6 +73,7 @@ export function emptyWorld(): World {
     lineGuards: [],
     preChange: [],
     totalExecs: { A: {}, B: {} },
+    fromSavedCopy: [],
   };
 }
 
@@ -87,9 +91,23 @@ function withViolations(w: World, found: string[]): World {
 
 const FINAL_MOVES = new Set(['completed', 'cancelled', 'superseded', 'failed']);
 
+function mapPreChange(list: PreChangeContent[], fn: (item: PreChangeContent) => PreChangeContent): PreChangeContent[] {
+  let out: PreChangeContent[] | null = null;
+  for (let i = 0; i < list.length; i += 1) {
+    const next = fn(list[i]);
+    if (next !== list[i]) {
+      if (out === null) out = list.slice(0, i);
+      out.push(next);
+    } else if (out !== null) {
+      out.push(list[i]);
+    }
+  }
+  return out ?? list;
+}
+
 /** What an answer has to say about the conversation, read from the server by this file alone. */
-function truthNow(s: Server, device: DeviceId): Now {
-  const c = s.conv;
+function truthNow(s: Server, device: DeviceId, convId = 'this'): Now {
+  const c = convId === 'this' ? s.conv : (s.spawned[convId] ?? emptyConversation());
   const w = c.writer;
   let writer: Now['writer'] = 'none';
   if (w.at === 'cloud') writer = 'cloud';
@@ -100,14 +118,15 @@ function truthNow(s: Server, device: DeviceId): Now {
     locationRevision: c.locationRevision,
     writer,
     fromBackup: (w.at === 'cloud' || w.at === 'device') && w.fromBackup,
+    paused: c.paused,
     deleted: w.at === 'deleted',
   };
 }
 
-/** The inputs a copy has to show beside the message file: every one the conversation accepted and still waits on. */
+/** The inputs a copy has to show beside the message file: every one the conversation accepted outside the message file. */
 function shownTruth(c: Conversation, leave: (i: Input) => boolean): Truth['inputs'] {
   return c.inputs
-    .filter((i) => !c.ledger.includes(i.messageId) && !i.hidden && i.state !== 'withdrawn' && !(i.state === 'handed' && i.received) && !leave(i))
+    .filter((i) => !c.ledger.includes(i.messageId) && !i.hidden && !leave(i))
     .sort((a, b) => a.position - b.position)
     .map((i) => ({ messageId: i.messageId, state: i.state }));
 }
@@ -140,8 +159,10 @@ function packageTruth(s: Server): Truth {
     version: null,
     packageVersion: c.move!.packageVersion,
     ledger: [...c.ledger],
-    // The copy shows the conversation as it is once the move is complete: the held run has ended there.
-    inputs: shownTruth(c, (i) => i.state === 'offered').map((i) => (i.state === 'started' ? { ...i, state: 'done' } : i)),
+    // The copy shows the conversation as it is once the move is complete: the held run has ended or been marked interrupted there.
+    inputs: shownTruth(c, (i) => i.state === 'offered').map((i) =>
+      i.state === 'started' ? { ...i, state: c.ledger.includes(i.messageId) ? 'done' : 'interrupted' } : i,
+    ),
     given: [],
     run: null,
     goal: c.goal === 'set',
@@ -180,6 +201,10 @@ function audit(w: World, before: Server, device: DeviceId, opId: string, request
   let waitHeld = w.waitHeld;
   let waitPaused = w.waitPaused;
   let lineGuards = w.lineGuards;
+  let preChange = w.preChange;
+  const convId = 'conversationId' in request && request.conversationId !== undefined ? request.conversationId : 'this';
+  const beforeConv = convId === 'this' ? before.conv : (before.spawned[convId] ?? emptyConversation());
+  const afterConv = convId === 'this' ? after.conv : (after.spawned[convId] ?? emptyConversation());
   if (request.kind === 'inputsReceived' && answer.type === 'ack' && answer.accepted) {
     const dev = w.devices[device];
     for (const m of request.messageIds) {
@@ -204,47 +229,155 @@ function audit(w: World, before: Server, device: DeviceId, opId: string, request
       }
     }
   }
-  if (answer.type === 'ok' && !answer.replayed && answer.outcome.result === 'accepted') {
+  if (convId === 'this' && answer.type === 'ok' && !answer.replayed && answer.outcome.result === 'accepted') {
     if (request.kind === 'toCloud' && after.conv.inputs.some((i) => i.state === 'handed' && i.holder === device && !i.received)) {
       violations.push(`I2: ${device} handed the conversation to the cloud while leaving unacknowledged handed inputs on the server`);
     }
     const markServerGuards = (match: (g: LineGuard) => boolean): void => {
       lineGuards = mapGuards(lineGuards, (g) => (g.serverEpoch === after.epoch && !g.acted && match(g) ? { ...g, acted: true } : g));
     };
-    if (request.kind === 'continue' || request.kind === 'send' || request.kind === 'goalSet' || request.kind === 'toCloud') {
-      markServerGuards((g) => g.kind === 'serverInput' || g.kind === 'serverGoal');
-      if (request.kind === 'toCloud') markServerGuards((g) => g.kind === 'serverLedger');
+    const markCloudDeletedInPreChange = (): void => {
+      preChange = mapPreChange(preChange, (item) => {
+        if (item.deletedByUser) return item;
+        return keptInCopyOrSpawned(w, item) ? item : { ...item, deletedByUser: true };
+      });
+    };
+    if (request.kind === 'send' || request.kind === 'goalSet') {
+      markServerGuards((g) => g.kind === 'serverGoal');
+    } else if (request.kind === 'resendInterrupted') {
+      markServerGuards((g) => g.kind === 'serverGoal' || (g.kind === 'serverInput' && g.messageId === request.targetMessageId));
+      preChange = mapPreChange(preChange, (item) =>
+        !item.deletedByUser && item.messageId === request.targetMessageId ? { ...item, deletedByUser: true } : item,
+      );
+    } else if (request.kind === 'dropInterrupted') {
+      markServerGuards((g) => g.kind === 'serverInput' && g.messageId === request.messageId);
+      preChange = mapPreChange(preChange, (item) =>
+        !item.deletedByUser && item.messageId === request.messageId ? { ...item, deletedByUser: true } : item,
+      );
+    } else if (request.kind === 'continue') {
+      markServerGuards((g) => {
+        if (g.kind === 'serverGoal') return true;
+        if (g.kind !== 'serverInput' || g.holderDevice !== null) return false;
+        const inp = before.conv.inputs.find((i) => i.messageId === g.messageId);
+        return inp !== undefined && ((inp.state === 'unstarted' && inp.waits) || inp.state === 'started');
+      });
+    } else if (request.kind === 'toCloud') {
+      markServerGuards((g) => {
+        if (g.kind === 'serverGoal' && request.goal) return true;
+        if (g.kind === 'desktopWritableGoal' && g.atDevice === device && request.goal) return true;
+        if (g.kind !== 'serverInput' || g.holderDevice !== device) return false;
+        if (request.ledger.includes(g.messageId!)) return true;
+        if (request.queued.some((q) => q.messageId === g.messageId && !q.skipped)) return true;
+        return false;
+      });
+      lineGuards = mapGuards(lineGuards, (g) => {
+        if (g.kind === 'serverInput' && g.serverEpoch === after.epoch && !g.acted && g.holderDevice === device) {
+          const q = request.queued.find((x) => x.messageId === g.messageId && x.skipped);
+          if (q) return { ...g, holderDevice: null, hadAttachments: q.attachments };
+        }
+        return g;
+      });
     } else if (request.kind === 'stop') {
-      const stoppedId = before.conv.run?.messageId ?? null;
       if (answer.outcome.stopped === true) {
-        markServerGuards((g) => g.kind === 'serverGoal' || (g.kind === 'serverInput' && g.messageId === stoppedId));
+        markServerGuards((g) => g.kind === 'serverGoal');
       }
     } else if (request.kind === 'pause') {
-      const activeId = before.conv.run?.messageId ?? null;
-      markServerGuards((g) => g.kind === 'serverGoal' || (g.kind === 'serverInput' && g.messageId === activeId));
-    } else if (request.kind === 'reclaim' && answer.outcome.place === 'taken' && opId === 'user:reclaim') {
-      markServerGuards((g) => g.kind === 'serverInput' || g.kind === 'serverGoal');
-    } else if (request.kind === 'moveBackComplete' && answer.outcome.move === 'completed') {
-      markServerGuards((g) => g.kind === 'serverInput' || g.kind === 'serverGoal');
+      markServerGuards((g) => g.kind === 'serverGoal');
+    } else if (
+      (request.kind === 'reclaim' && answer.outcome.place === 'taken' && opId === 'user:reclaim') ||
+      (request.kind === 'moveBackComplete' && answer.outcome.move === 'completed')
+    ) {
+      const newlyHanded = after.conv.inputs.filter((i) => i.state === 'handed' && i.holder === device && !i.received);
+      for (const i of newlyHanded) {
+        const guarded = lineGuards.some((g) => g.kind === 'serverInput' && g.serverEpoch === after.epoch && !g.acted && g.messageId === i.messageId);
+        if (!guarded) continue;
+        const baseExecs = w.totalExecs[device][i.messageId] ?? 0;
+        lineGuards = mapGuards(lineGuards, (g) =>
+          g.kind === 'serverInput' && g.serverEpoch === after.epoch && !g.acted && g.messageId === i.messageId
+            ? { ...g, holderDevice: device, execsAtChange: baseExecs }
+            : g,
+        );
+        lineGuards = upsertGuard(lineGuards, {
+          id: `desktopConsent:${device}:handoff:${after.epoch}:${after.conv.locationRevision}:${i.messageId}`,
+          kind: 'desktopConsent',
+          atDevice: device,
+          holderDevice: device,
+          changeAt: w.changeSeq,
+          serverEpoch: after.epoch,
+          locationRevision: after.conv.locationRevision,
+          copyId: null,
+          targetId: i.messageId,
+          messageId: i.messageId,
+          hadAttachments: i.attachments,
+          launchesAtChange: 0,
+          execsAtChange: baseExecs,
+          goalInputsAtChange: 0,
+          goalTurnsAtChange: 0,
+          acted: false,
+        });
+      }
+      if (
+        before.conv.goal === 'set' &&
+        lineGuards.some((g) => g.kind === 'serverGoal' && g.serverEpoch === after.epoch && !g.acted)
+      ) {
+        lineGuards = upsertGuard(lineGuards, {
+          id: `desktopWritableGoal:${device}:${after.epoch}:${after.conv.locationRevision}`,
+          kind: 'desktopWritableGoal',
+          atDevice: device,
+          holderDevice: device,
+          changeAt: w.changeSeq,
+          serverEpoch: after.epoch,
+          locationRevision: after.conv.locationRevision,
+          copyId: null,
+          targetId: 'goal',
+          messageId: null,
+          hadAttachments: false,
+          launchesAtChange: 0,
+          execsAtChange: 0,
+          goalInputsAtChange: 0,
+          goalTurnsAtChange: 0,
+          acted: false,
+        });
+      }
     } else if (request.kind === 'revokeInput') {
       markServerGuards((g) => g.kind === 'serverInput' && g.messageId === request.messageId);
+      const revokeOp = w.devices[device].ops.find((o) => o.requestId === request.requestId);
+      const closedAndDroppedOnSender = Boolean(revokeOp?.closed) && w.devices[device].gone.includes(request.messageId);
+      if (
+        (answer.outcome.revoke === 'withdrawn' || answer.outcome.revoke === 'neverReceived') &&
+        ((revokeOp?.then !== 'return' && revokeOp?.then !== 'runHere' && revokeOp?.resolved !== 'offlineRunHere') || closedAndDroppedOnSender)
+      ) {
+        preChange = mapPreChange(preChange, (item) =>
+          !item.deletedByUser && item.messageId === request.messageId && !keptInCopyOrSpawned(w, item)
+            ? { ...item, deletedByUser: true }
+            : item,
+        );
+      }
       if (answer.outcome.conversation === 'removed') {
-        markServerGuards((g) => g.kind === 'serverInput' || g.kind === 'serverGoal' || g.kind === 'serverLedger');
+        markServerGuards((g) => g.kind === 'serverInput' || g.kind === 'serverGoal' || g.kind === 'serverLedger' || g.kind === 'desktopWritableGoal');
         lineGuards = mapGuards(lineGuards, (g) =>
           g.kind === 'desktopCopyMsg' && g.copyId === null && g.serverEpoch === after.epoch ? { ...g, acted: true } : g,
         );
+        markCloudDeletedInPreChange();
       }
-    } else if (request.kind === 'delete' && answer.outcome.deletion !== 'refused') {
-      markServerGuards((g) => g.kind === 'serverInput' || g.kind === 'serverGoal' || g.kind === 'serverLedger');
+    } else if (request.kind === 'delete' && answer.outcome.deletion !== null && answer.outcome.deletion !== 'refused') {
+      markServerGuards((g) => g.kind === 'serverInput' || g.kind === 'serverGoal' || g.kind === 'serverLedger' || g.kind === 'desktopWritableGoal');
       lineGuards = mapGuards(lineGuards, (g) =>
         g.kind === 'desktopCopyMsg' && g.copyId === null && g.serverEpoch === after.epoch ? { ...g, acted: true } : g,
       );
+      markCloudDeletedInPreChange();
     }
     // A stop acts only when the run the user saw is still the active one (design §3.7).
     const acted = request.kind === 'stop' && request.seen === (before.conv.run?.messageId ?? null);
     if (acted && before.conv.goal === 'set') goalWaits = true;
-    // The user's own send, goal, continue or handoff to the cloud ends the pause (design §3.3).
-    if (request.kind === 'goalSet' || request.kind === 'continue' || request.kind === 'send' || request.kind === 'toCloud') {
+    // The user's own send, goal, continue, resend or handoff to the cloud ends the pause (design §3.3).
+    if (
+      request.kind === 'goalSet' ||
+      request.kind === 'continue' ||
+      request.kind === 'send' ||
+      request.kind === 'resendInterrupted' ||
+      request.kind === 'toCloud'
+    ) {
       goalWaits = false;
       waitPaused = [];
     }
@@ -255,7 +388,7 @@ function audit(w: World, before: Server, device: DeviceId, opId: string, request
     }
   }
   if (answer.type === 'ok' || answer.type === 'result' || answer.type === 'list') {
-    const truth = JSON.stringify(truthNow(after, device));
+    const truth = JSON.stringify(truthNow(after, device, convId));
     if (JSON.stringify(answer.now) !== truth) violations.push(`I3: a ${request.kind} answer says ${JSON.stringify(answer.now)} while the conversation is ${truth}`);
   }
   if (answer.type === 'chunk' && request.kind === 'snapshot' && request.offset === 0) {
@@ -263,60 +396,60 @@ function audit(w: World, before: Server, device: DeviceId, opId: string, request
   }
   if (answer.type === 'result' && request.kind === 'result') {
     // A later read of a recorded command's result gives the outcome its first answer gave, and the input as it is.
-    const key = `recorded:${after.epoch}:${device}:${request.requestId}`;
+    const key = `recorded:${after.epoch}:${convId}:${device}:${request.requestId}`;
     if (stable[key] !== undefined && (!answer.known || JSON.stringify(answer.outcome) !== stable[key])) {
       violations.push(`I3: the result of ${request.requestId} reads ${answer.known ? JSON.stringify(answer.outcome) : 'unknown'} after ${stable[key]}`);
     }
-    const state = after.conv.inputs.find((i) => i.messageId === request.messageId)?.state ?? null;
+    const state = afterConv.inputs.find((i) => i.messageId === request.messageId)?.state ?? null;
     if (answer.input !== state) violations.push(`I3: the result of ${request.requestId} says its input is ${answer.input} while it is ${state}`);
   }
   if (answer.type === 'ok' && isCommand(request)) {
     const messageId = 'messageId' in request ? request.messageId : null;
-    const state = after.conv.inputs.find((i) => i.messageId === messageId)?.state ?? null;
+    const state = afterConv.inputs.find((i) => i.messageId === messageId)?.state ?? null;
     if (answer.input !== state) violations.push(`I3: a ${request.kind} answer says its input is ${answer.input} while it is ${state}`);
-    const packageVersion = after.conv.move?.packageVersion ?? null;
+    const packageVersion = afterConv.move?.packageVersion ?? null;
     if (answer.packageVersion !== packageVersion) violations.push(`I3: a ${request.kind} answer gives the package ${answer.packageVersion} while it is ${packageVersion}`);
     const final = request.kind !== 'moveBackComplete' || FINAL_MOVES.has(answer.outcome.move ?? '');
     if (final) {
-      const key = `${after.epoch}:${device}:${request.requestId}`;
+      const key = `${after.epoch}:${convId}:${device}:${request.requestId}`;
       const text = JSON.stringify(answer.outcome);
       if (stable[key] === undefined) stable = { ...stable, [key]: text };
       else if (stable[key] !== text) violations.push(`I3: ${request.kind} ${request.requestId} answered ${text} after ${stable[key]}`);
       // A completion that does not finish the move is answered and not appended (design §3.8): its result reads unknown.
       const recorded = `recorded:${key}`;
-      if (stable[recorded] === undefined && after.conv.requests.some((r) => r.device === device && r.requestId === request.requestId)) stable = { ...stable, [recorded]: text };
+      if (stable[recorded] === undefined && afterConv.requests.some((r) => r.device === device && r.requestId === request.requestId)) stable = { ...stable, [recorded]: text };
     }
     if (request.kind === 'revokeInput' && (answer.outcome.revoke === 'withdrawn' || answer.outcome.revoke === 'neverReceived') && !promised.includes(request.messageId)) {
       promised = [...promised, request.messageId];
     }
-    const created = before.conv.inputs.filter((i) => i.sourceKind === 'create').map((i) => i.messageId);
-    const more = before.conv.inputs.some((i) => i.sourceKind !== 'create') || before.conv.ledger.some((m) => !created.includes(m)) || before.conv.goal === 'set';
-    if (request.kind === 'revokeInput' && more && before.conv.writer.at !== 'deleted' && after.conv.writer.at === 'deleted') {
+    const created = beforeConv.inputs.filter((i) => i.sourceKind === 'create').map((i) => i.messageId);
+    const more = beforeConv.inputs.some((i) => i.sourceKind !== 'create') || beforeConv.ledger.some((m) => !created.includes(m)) || beforeConv.goal === 'set';
+    if (request.kind === 'revokeInput' && more && beforeConv.writer.at !== 'deleted' && afterConv.writer.at === 'deleted') {
       violations.push('I4: a revoke removed a conversation that holds more than its create request');
     }
-    if (request.kind === 'moveBackComplete' && answer.outcome.move === 'completed' && !answer.replayed && before.conv.move) {
-      const move = before.conv.move;
+    if (request.kind === 'moveBackComplete' && answer.outcome.move === 'completed' && !answer.replayed && beforeConv.move) {
+      const move = beforeConv.move;
       const handoff = `${device}:${move.requestId}`;
-      const handed = after.conv.inputs
-        .filter((i) => i.state === 'handed' && before.conv.inputs.find((b) => b.messageId === i.messageId)?.state !== 'handed')
+      const handed = afterConv.inputs
+        .filter((i) => i.state === 'handed' && beforeConv.inputs.find((b) => b.messageId === i.messageId)?.state !== 'handed')
         .map((i) => i.messageId);
       const manifest = move.manifest.map((g) => g.messageId);
       if (JSON.stringify([...handed].sort()) !== JSON.stringify([...manifest].sort())) violations.push(`I6: handed ${handed.join(',')} with the manifest ${manifest.join(',')}`);
-      const given = after.conv.inputs.filter((i) => i.state === 'handed' && i.holder === device && i.handoff === handoff && !i.received);
+      const given = afterConv.inputs.filter((i) => i.state === 'handed' && i.holder === device && i.handoff === handoff && !i.received);
       const key = packageKey(device, move.requestId, move.packageVersion);
       const made = packages[key];
       if (made) packages = { ...packages, [key]: { ...made, given: given.map((i) => ({ messageId: i.messageId, attachments: i.attachments, handoff })) } };
     }
     const op = w.devices[device].ops.find((o) => o.requestId === request.requestId || o.completeRequestId === request.requestId);
-    const changed = !answer.replayed && answer.outcome.result === 'accepted' && JSON.stringify(before.conv) !== JSON.stringify(after.conv);
+    const changed = !answer.replayed && answer.outcome.result === 'accepted' && JSON.stringify(beforeConv) !== JSON.stringify(afterConv);
     if (op && changed && op.basis !== null && op.basis !== after.epoch) {
       violations.push(`I5: the server accepted a ${request.kind} the user made on a copy of data line ${op.basis}`);
     }
-    if (request.kind === 'stop' && !answer.replayed && answer.outcome.stopped === true && op && op.seen !== (before.conv.run?.messageId ?? null)) {
-      violations.push(`I7: a stop ended the run of ${before.conv.run?.messageId}; the copy the user stopped showed ${op.seen ?? 'no run'}`);
+    if (request.kind === 'stop' && !answer.replayed && answer.outcome.stopped === true && op && op.seen !== (beforeConv.run?.messageId ?? null)) {
+      violations.push(`I7: a stop ended the run of ${beforeConv.run?.messageId}; the copy the user stopped showed ${op.seen ?? 'no run'}`);
     }
   }
-  return noteDeletion({ ...w, stable, violations, truths, packages, promised, goalWaits, waitHeld, waitPaused, lineGuards });
+  return noteDeletion({ ...w, stable, violations, truths, packages, promised, goalWaits, waitHeld, waitPaused, lineGuards, preChange });
 }
 
 function noteDeletion(w: World): World {
@@ -432,14 +565,29 @@ function syncAnswer(w: World, dev: Device, request: Request, answer: Answer): { 
           if (h.handoff === request.handoff && request.messageIds.includes(h.messageId)) h.acknowledged = true;
         }
         if (copy) {
-          dev.copy = { ...copy, inputs: copy.inputs.map((i) => (request.messageIds.includes(i.messageId) && i.handoff === request.handoff ? { ...i, received: true } : i)) };
+          dev.copy = {
+            ...copy,
+            version:
+              copy.writable && answer.contentRevision !== undefined
+                ? { seq: copy.version?.seq ?? dev.newest?.seq ?? 0, contentRevision: answer.contentRevision }
+                : copy.version,
+            inputs: copy.inputs.map((i) => (request.messageIds.includes(i.messageId) && i.handoff === request.handoff ? { ...i, received: true, content: false } : i)),
+          };
         }
         if (dev.otherCopy) {
           dev.otherCopy = {
             ...dev.otherCopy,
-            inputs: dev.otherCopy.inputs.map((i) => (request.messageIds.includes(i.messageId) && i.handoff === request.handoff ? { ...i, received: true } : i)),
+            inputs: dev.otherCopy.inputs.map((i) => (request.messageIds.includes(i.messageId) && i.handoff === request.handoff ? { ...i, received: true, content: false } : i)),
           };
         }
+      }
+      return { found: [], truths };
+    case 'mirror':
+      if (answer.type === 'ack' && answer.accepted && copy && copy.writable && answer.contentRevision !== undefined) {
+        dev.copy = {
+          ...copy,
+          version: { seq: copy.version?.seq ?? dev.newest?.seq ?? 0, contentRevision: answer.contentRevision },
+        };
       }
       return { found: [], truths };
     case 'attachmentsGet': {
@@ -449,8 +597,17 @@ function syncAnswer(w: World, dev: Device, request: Request, answer: Answer): { 
     }
     case 'mirrorFirst':
       if (answer.type !== 'ok' || !copy || queueOps(dev).length > 0) return { found: [], truths };
-      if (answer.outcome.result === 'accepted') dev.copy = { ...copy, linked: true, epoch: dev.epoch, pairing: dev.pairing, locationRevision: answer.now.locationRevision };
-      else {
+      if (answer.outcome.result === 'accepted') {
+        dev.copy = {
+          ...copy,
+          linked: true,
+          epoch: dev.epoch,
+          pairing: dev.pairing,
+          version: { seq: answer.now.seq, contentRevision: answer.now.contentRevision },
+          locationRevision: answer.now.locationRevision,
+          paused: answer.now.paused,
+        };
+      } else {
         dev.copy = detach(copy);
         listApart(dev, answer.now);
       }
@@ -517,25 +674,29 @@ function idsOf(dev: Device): Set<string> {
 function userAct(w: World, d: DeviceId, a: Action): World | null {
   const before = w.devices[d];
   const dev = clone(before);
-  const createInFlight = w.requests.some((r) => r.epoch === w.server.epoch && r.body.kind === 'create');
+  const serverEpoch = w.server.epoch;
+  const inFlightForThis = w.requests.some(
+    (r) =>
+      r.epoch === serverEpoch &&
+      (r.body.kind === 'create' || r.body.kind === 'toCloud' || r.body.kind === 'mirror' || r.body.kind === 'delete') &&
+      (!('conversationId' in r.body) || r.body.conversationId === undefined || r.body.conversationId === 'this'),
+  );
+  const usedOnCurrentEpoch =
+    w.server.conv.requests.length > 0 ||
+    DEVICES.some((id) => {
+      const dv = w.devices[id];
+      return (
+        (dv.erasedOn !== null && dv.erasedOn.epoch === serverEpoch) ||
+        dv.ops.some((o) => o.conversationId === 'this' && (!o.closed || (o.epoch === serverEpoch && (o.asked || o.published))))
+      );
+    });
   const mayCreate =
-    a.t === 'sendReturned' && a.to === 'cloud'
-      ? w.server.conv.writer.at === 'none' &&
-        !createInFlight &&
-        DEVICES.every((id) => w.devices[id].copy === null && !w.devices[id].ops.some((o) => !o.closed))
-      : w.server.conv.writer.at === 'none' && DEVICES.every((id) => w.devices[id].copy === null && w.devices[id].ops.length === 0);
+    w.server.conv.writer.at === 'none' &&
+    !inFlightForThis &&
+    !usedOnCurrentEpoch &&
+    DEVICES.every((id) => w.devices[id].copy === null);
   let changed = act(dev, a, mayCreate);
   let next = w;
-  if (
-    changed &&
-    a.t === 'sendReturned' &&
-    a.to === 'cloud' &&
-    w.server.conv.writer.at === 'none' &&
-    dev.ops.some((o) => !o.closed && o.kind === 'createTask' && !before.ops.some((b) => b.id === o.id))
-  ) {
-    // A new `createTask` generates a fresh conversation id; in the single-conversation model, reclaim the empty slot from closed creates.
-    next = { ...next, history: next.history.filter((h) => h.body.kind !== 'create') };
-  }
   if (a.t === 'quit') {
     // Closing the application ends its connection and forgets what was only in memory.
     const pending = w.replies.some((r) => r.to === d) || w.requests.some((r) => r.from === d && r.session === dev.session);
@@ -559,6 +720,11 @@ function userAct(w: World, d: DeviceId, a: Action): World | null {
     dev.wrote.push(cp.running.messageId);
     if (cp.running.attachments && !attached.includes(cp.running.messageId)) attached = [...attached, cp.running.messageId];
   }
+  for (const so of spawnedOps(dev)) {
+    if (so.messageId && !before.ops.some((b) => b.id === so.id) && so.attach && !attached.includes(so.messageId)) {
+      attached = [...attached, so.messageId];
+    }
+  }
   for (const id of had) if (!has.has(id) && !dev.gone.includes(id) && !(dev.execs[id] > 0)) dev.gone.push(id);
   // A task the user sends again with changed files gives up the message it replaces.
   for (const o of dev.ops) {
@@ -575,6 +741,7 @@ function userAct(w: World, d: DeviceId, a: Action): World | null {
   }
   // A returned message the user drops, or sends again under a new id, is no longer held under its old id,
   // also when the message list still shows that it was sent earlier.
+  let fromSavedCopy = next.fromSavedCopy;
   if (a.t === 'dropReturned' || a.t === 'sendReturned') {
     for (const r of before.returned) {
       if (!dev.returned.some((x) => x.messageId === r.messageId) && !dev.gone.includes(r.messageId)) dev.gone.push(r.messageId);
@@ -582,7 +749,12 @@ function userAct(w: World, d: DeviceId, a: Action): World | null {
     for (const bcp of before.copies) {
       const acp = dev.copies.find((x) => x.id === bcp.id);
       for (const r of bcp.returned) {
-        if (!acp?.returned.some((x) => x.messageId === r.messageId) && !dev.gone.includes(r.messageId)) dev.gone.push(r.messageId);
+        if (!acp?.returned.some((x) => x.messageId === r.messageId)) {
+          if (!dev.gone.includes(r.messageId)) dev.gone.push(r.messageId);
+          if (a.t === 'sendReturned' && dev.lastMessageId !== null && dev.lastMessageId !== before.lastMessageId) {
+            fromSavedCopy = [...fromSavedCopy, { messageId: dev.lastMessageId, copyId: bcp.id, originMessageId: r.messageId }];
+          }
+        }
       }
     }
   }
@@ -599,7 +771,7 @@ function userAct(w: World, d: DeviceId, a: Action): World | null {
       if (!dev.gone.includes(id)) dev.gone.push(id);
     }
   }
-  return withDevice({ ...next, attached, waitHeld, waitPaused }, dev);
+  return withDevice({ ...next, attached, waitHeld, waitPaused, fromSavedCopy }, dev);
 }
 
 /** The user deleted the conversation here, and with it every message written in it outside saved copies. */
@@ -665,9 +837,17 @@ function reply(w: World, n: number): World | null {
   }
   const problem = onAnswer(dev, r.opId, r.request, r.answer);
   const problems = problem ? [`I10: ${problem}`] : [];
-  // A task sent again with changed files is a message the user wrote.
-  if (current.ops.find((o) => o.id === r.opId)?.then === 'replace') {
+  // A task sent again with changed files or resent from an interrupted cloud input is a message the user wrote.
+  const answeredOp = current.ops.find((o) => o.id === r.opId);
+  if (answeredOp?.then === 'replace') {
     for (const m of dev.messages) if (!current.messages.some((x) => x.messageId === m.messageId) && !dev.wrote.includes(m.messageId)) dev.wrote.push(m.messageId);
+  }
+  if (answeredOp?.kind === 'resendInterrupted' && r.answer.type === 'ok' && r.answer.outcome.result === 'accepted') {
+    for (const m of dev.messages) if (!current.messages.some((x) => x.messageId === m.messageId) && !dev.wrote.includes(m.messageId)) dev.wrote.push(m.messageId);
+    if (answeredOp.targetRequestId && !dev.gone.includes(answeredOp.targetRequestId)) dev.gone.push(answeredOp.targetRequestId);
+  }
+  if (answeredOp?.kind === 'dropInterrupted' && r.answer.type === 'ok' && r.answer.outcome.result === 'accepted') {
+    if (answeredOp.messageId && !dev.gone.includes(answeredOp.messageId)) dev.gone.push(answeredOp.messageId);
   }
   if (erasedBy(current, dev, r.answer)) markErased(dev);
   const installed = dev.copy?.installedPackage ?? null;
@@ -717,10 +897,10 @@ function mapGuards(list: LineGuard[], fn: (g: LineGuard) => LineGuard): LineGuar
 }
 
 function beforeHasAttachments(w: World, messageId: string): boolean {
-  if (w.server.uploads.some((u) => u.conversation === 'this' && u.messageId === messageId)) return true;
+  if (w.server.uploads.some((u) => u.messageId === messageId)) return true;
   for (const d of DEVICES) {
     const dev = w.devices[d];
-    const confirmedDelete = queueOps(dev).some((o) => o.kind === 'deleteConversation' || (o.kind === 'revoke' && o.then === 'dropLocal'));
+    const confirmedDelete = dev.erased || queueOps(dev).some(isConfirmedDelete);
     if (confirmedDelete) continue;
     if (dev.attachmentCopies.some((x) => x.messageId === messageId)) return true;
     if (dev.held.some((h) => h.messageId === messageId && h.files)) return true;
@@ -732,51 +912,161 @@ function beforeHasAttachments(w: World, messageId: string): boolean {
   return false;
 }
 
-function snapshotPreChange(before: World, changeAt: number, existing: PreChangeContent[]): PreChangeContent[] {
+function ancestorIdsOf(links: World['fromSavedCopy'], startId: string): string[] {
+  const out = [startId];
+  for (let i = 0; i < out.length; i += 1) {
+    const cur = out[i];
+    for (const f of links) {
+      if (f.messageId === cur && !out.includes(f.originMessageId)) out.push(f.originMessageId);
+    }
+  }
+  return out;
+}
+
+function descendantIdsOf(links: World['fromSavedCopy'], resendOps: Device['ops'], startId: string): string[] {
+  const out = [startId];
+  for (let i = 0; i < out.length; i += 1) {
+    const cur = out[i];
+    for (const f of links) {
+      if (f.originMessageId === cur && !out.includes(f.messageId)) out.push(f.messageId);
+    }
+    for (const o of resendOps) {
+      if (o.kind === 'resendInterrupted' && o.messageId === cur && o.targetRequestId !== null && !out.includes(o.targetRequestId)) {
+        out.push(o.targetRequestId);
+      }
+    }
+  }
+  return out;
+}
+
+function committedLedgerOf(c: Conversation): string[] {
+  if (c.writing !== null && c.written && c.disk.includes(c.writing) && !c.ledger.includes(c.writing)) {
+    return [...c.ledger, c.writing];
+  }
+  return c.ledger;
+}
+
+function snapshotPreChange(before: World, changeAt: number, targetEpoch: number, existing: PreChangeContent[]): PreChangeContent[] {
   let out = existing;
-  const add = (messageId: string, kind: PreChangeContent['kind'], attachments: boolean): void => {
-    const id = `${kind}:${changeAt}:${messageId}`;
+  const bc = before.server.conv;
+  const bcLedger = committedLedgerOf(bc);
+  const inCloudNow = (messageId: string): boolean =>
+    bc.writer.at !== 'none' &&
+    bc.writer.at !== 'deleted' &&
+    (bcLedger.includes(messageId) ||
+      bc.inputs.some((i) => i.messageId === messageId && i.state !== 'withdrawn' && !(i.state === 'handed' && i.received)));
+
+  const add = (
+    ownerDevice: DeviceId | null,
+    messageId: string,
+    kind: PreChangeContent['kind'],
+    attachments: boolean,
+    inCloudBefore: boolean,
+  ): void => {
+    const id = `${kind}:${changeAt}:${ownerDevice ?? 'S'}:${messageId}`;
     if (out.some((p) => p.id === id)) return;
-    out = [...out, { id, changeAt, messageId, kind, attachments }];
+    out = [...out, { id, changeAt, serverEpoch: targetEpoch, ownerDevice, messageId, kind, attachments, inCloudBefore, deletedByUser: false }];
   };
 
-  const bc = before.server.conv;
   if (bc.writer.at !== 'none' && bc.writer.at !== 'deleted') {
     for (const i of bc.inputs) {
-      if (i.hidden || i.state === 'withdrawn' || i.state === 'done' || (i.state === 'handed' && i.received) || bc.ledger.includes(i.messageId)) {
+      if (i.hidden || i.state === 'withdrawn' || i.state === 'done' || (i.state === 'handed' && i.received) || bcLedger.includes(i.messageId)) {
         continue;
       }
-      if (before.server.revocations.some((r) => r.messageId === i.messageId)) continue;
+      if (
+        before.server.revocations.some(
+          (r) => r.messageId === i.messageId && (r.mode === 'always' || !['started', 'interrupted', 'done', 'handed'].includes(i.state)),
+        )
+      ) {
+        continue;
+      }
       // A raw `goalSet` injected directly onto the server without any desktop sender never existed on any computer.
       if (i.sourceKind === 'goalSet' && DEVICES.every((d) => !before.devices[d].wrote.includes(i.messageId))) continue;
       const att = i.attachments && beforeHasAttachments(before, i.messageId);
-      add(i.messageId, 'unfinishedInput', att);
+      add(null, i.messageId, 'unfinishedInput', att, true);
     }
   }
 
   for (const d of DEVICES) {
     const dev = before.devices[d];
-    const confirmedDelete = queueOps(dev).some((o) => o.kind === 'deleteConversation' || (o.kind === 'revoke' && o.then === 'dropLocal'));
+    const confirmedDelete = dev.erased || queueOps(dev).some(isConfirmedDelete);
     if (confirmedDelete) continue;
     for (const m of dev.wrote) {
       if (dev.gone.includes(m)) continue;
+      const activelyHeldOnThisDev =
+        inSavedCopy(dev, m) ||
+        dev.held.some((h) => h.messageId === m) ||
+        dev.returned.some((r) => r.messageId === m) ||
+        Boolean(dev.copy && (!dev.copy.linked || dev.copy.writable) && dev.copy.ledger.includes(m)) ||
+        dev.ops.some((o) => !o.closed && (o.messageId === m || (o.pkg?.rows ?? []).some((r) => r.messageId === m))) ||
+        dev.messages.some(
+          (msg) => msg.messageId === m && (msg.mark === 'sending' || msg.mark === 'unknown' || msg.mark === 'notRun' || msg.mark === 'local'),
+        );
+      const devEpoch = dev.copy?.epoch ?? dev.epoch ?? before.server.epoch;
+      if (bc.writer.at === 'deleted' && before.deletedEpoch === devEpoch && !activelyHeldOnThisDev) continue;
       if (before.server.revocations.some((r) => r.messageId === m) && !inSavedCopy(dev, m) && !dev.returned.some((r) => r.messageId === m)) {
         const revokingToDrop = queueOps(dev).some((o) => o.kind === 'revoke' && o.messageId === m && (o.then === 'dropLocal' || o.then === 'none'));
-        if (revokingToDrop) continue;
+        if (revokingToDrop && !bcLedger.includes(m)) continue;
       }
-      add(m, 'writtenMessage', false);
+      const droppedOnServer = bc.inputs.some((i) => i.messageId === m && i.state === 'withdrawn') && !inSavedCopy(dev, m) && !dev.returned.some((r) => r.messageId === m) && !dev.held.some((h) => h.messageId === m);
+      if (droppedOnServer) continue;
+      const activelyHeldAnywhere = (id: string): boolean =>
+        DEVICES.some((x) => {
+          const dv = before.devices[x];
+          return (
+            dv.held.some((h) => h.messageId === id) ||
+            dv.returned.some((r) => r.messageId === id) ||
+            inSavedCopy(dv, id) ||
+            Boolean(dv.copy && (!dv.copy.linked || dv.copy.writable) && dv.copy.ledger.includes(id)) ||
+            dv.ops.some((o) => !o.closed && (o.messageId === id || (o.pkg?.rows ?? []).some((r) => r.messageId === id))) ||
+            dv.messages.some(
+              (msg) => msg.messageId === id && (msg.mark === 'sending' || msg.mark === 'unknown' || msg.mark === 'notRun' || msg.mark === 'local'),
+            )
+          );
+        });
+      const givenUpByTaker =
+        !inCloudNow(m) &&
+        DEVICES.some((od) => od !== d && before.devices[od].took.some((k) => k.endsWith(`/${m}`)) && before.devices[od].gone.includes(m)) &&
+        !activelyHeldAnywhere(m);
+      if (givenUpByTaker) continue;
+      const takenByOther = DEVICES.some(
+        (od) =>
+          od !== d &&
+          (before.devices[od].took.some((k) => k.endsWith(`/${m}`)) ||
+            inSavedCopy(before.devices[od], m) ||
+            Boolean(before.devices[od].copy?.writable && before.devices[od].copy.ledger.includes(m))),
+      );
+      add(takenByOther ? null : d, m, 'writtenMessage', false, inCloudNow(m));
     }
-    const checkInput = (messageId: string, attFlag: boolean): void => {
+    const deviceHasFilesBefore = (messageId: string): boolean => {
+      if (inCloudNow(messageId) && before.server.uploads.some((u) => u.messageId === messageId) && !dev.unpaired && before.server.paired[d] && dev.pairing === before.server.pairing[d]) {
+        return true;
+      }
+      if (dev.attachmentCopies.some((x) => x.messageId === messageId)) return true;
+      if (dev.held.some((h) => h.messageId === messageId && h.files)) return true;
+      if (dev.returned.some((r) => r.messageId === messageId && r.attachments && r.attachmentsComplete)) return true;
+      if (dev.copies.some((cp) => cp.returned.some((r) => r.messageId === messageId && r.attachments && r.attachmentsComplete))) return true;
+      if (dev.ops.some((o) => !o.closed && (o.pkg?.rows ?? []).some((r) => r.messageId === messageId && r.files))) return true;
+      if (dev.messages.some((m) => m.messageId === messageId && m.attachments) && !dev.movedOriginals.includes(messageId)) return true;
+      return false;
+    };
+    const checkInput = (messageId: string, attFlag: boolean, knownComplete?: boolean): void => {
       if (dev.gone.includes(messageId)) return;
-      if (dev.copy?.ledger.includes(messageId) || before.everInLedger.includes(messageId)) return;
+      if (dev.copy?.ledger.includes(messageId) || bcLedger.includes(messageId) || before.everInLedger.includes(messageId)) return;
       if (dev.copies.some((cp) => cp.ledger.includes(messageId))) return;
-      const att = (attFlag || before.attached.includes(messageId)) && beforeHasAttachments(before, messageId);
-      add(messageId, 'unfinishedInput', att);
+      const att = knownComplete !== undefined
+        ? attFlag && knownComplete
+        : (attFlag || before.attached.includes(messageId)) && deviceHasFilesBefore(messageId);
+      add(d, messageId, 'unfinishedInput', att, inCloudNow(messageId));
     };
     for (const h of dev.held) checkInput(h.messageId, h.attachments);
-    for (const r of dev.returned) checkInput(r.messageId, r.attachments);
+    for (const r of dev.returned) checkInput(r.messageId, r.attachments, r.attachmentsComplete);
     for (const cp of dev.copies) {
-      for (const r of cp.returned) checkInput(r.messageId, r.attachments);
+      for (const r of cp.returned) checkInput(r.messageId, r.attachments, r.attachmentsComplete);
+      if (cp.running) checkInput(cp.running.messageId, cp.running.attachments);
+    }
+    for (const so of spawnedOps(dev)) {
+      if (so.messageId !== null) checkInput(so.messageId, so.attach);
     }
     for (const o of queueOps(dev)) {
       for (const row of o.pkg?.rows ?? []) checkInput(row.messageId, row.attachments);
@@ -784,8 +1074,7 @@ function snapshotPreChange(before: World, changeAt: number, existing: PreChangeC
         if (
           o.kind === 'createTask' &&
           o.conclusion?.answer.type === 'ok' &&
-          o.conclusion.answer.input !== null &&
-          (o.conclusion.answer.input === 'started' || o.conclusion.answer.input === 'done' || o.conclusion.answer.input === 'handed')
+          (o.conclusion.answer.input === 'done' || bcLedger.includes(o.messageId) || Boolean(dev.copy?.ledger.includes(o.messageId)))
         ) {
           continue;
         }
@@ -793,12 +1082,113 @@ function snapshotPreChange(before: World, changeAt: number, existing: PreChangeC
       }
     }
     for (const m of dev.messages) {
-      if (m.mark === 'sending' || m.mark === 'unknown' || m.mark === 'notRun' || m.mark === 'local') {
+      if (m.mark === 'sending' || m.mark === 'unknown' || m.mark === 'notRun' || m.mark === 'local' || m.mark === 'interrupted') {
         checkInput(m.messageId, m.attachments);
       }
     }
   }
   return out;
+}
+
+function collectServerGuardsFromBefore(
+  source: Saved,
+  revocations: Server['revocations'],
+  targetEpoch: number,
+  at: number,
+  goalInputsNow: number,
+  existing: LineGuard[],
+): LineGuard[] {
+  let lineGuards = existing;
+  const sc = source.conv;
+  if (sc.writer.at === 'none' || sc.writer.at === 'deleted') return lineGuards;
+  const removedByCreateRevoke =
+    sc.writer.at === 'cloud' &&
+    sc.foreignSeq === null &&
+    revocations.some((r) => r.sourceKind === 'create' && sc.inputs.some((i) => i.messageId === r.messageId && i.sender === r.device && i.sourceRequestId === r.sourceRequestId));
+  if (removedByCreateRevoke) return lineGuards;
+  const ledger = committedLedgerOf(sc);
+  for (const m of ledger) {
+    lineGuards = upsertGuard(lineGuards, {
+      id: `serverLedger:${targetEpoch}:${m}`,
+      kind: 'serverLedger',
+      atDevice: null,
+      holderDevice: null,
+      changeAt: at,
+      serverEpoch: targetEpoch,
+      locationRevision: null,
+      copyId: null,
+      targetId: m,
+      messageId: m,
+      hadAttachments: false,
+      launchesAtChange: 0,
+      execsAtChange: 0,
+      goalInputsAtChange: 0,
+      goalTurnsAtChange: 0,
+      acted: false,
+    });
+  }
+  if (sc.goal === 'set') {
+    lineGuards = upsertGuard(lineGuards, {
+      id: `serverGoal:${targetEpoch}`,
+      kind: 'serverGoal',
+      atDevice: null,
+      holderDevice: null,
+      changeAt: at,
+      serverEpoch: targetEpoch,
+      locationRevision: null,
+      copyId: null,
+      targetId: 'goal',
+      messageId: null,
+      hadAttachments: false,
+      launchesAtChange: 0,
+      execsAtChange: 0,
+      goalInputsAtChange: goalInputsNow,
+      goalTurnsAtChange: sc.goalTurns,
+      acted: false,
+    });
+  }
+  for (const i of sc.inputs) {
+    if (
+      i.hidden ||
+      i.source === 'goal' ||
+      i.state === 'withdrawn' ||
+      i.state === 'done' ||
+      ledger.includes(i.messageId) ||
+      (i.state === 'handed' && i.received)
+    ) {
+      continue;
+    }
+    const revokedBefore = revocations.some(
+      (r) =>
+        r.messageId === i.messageId &&
+        i.sender === r.device &&
+        i.sourceRequestId === r.sourceRequestId &&
+        (r.mode === 'always' || (!['started', 'interrupted', 'done'].includes(i.state) && !(i.state === 'handed' && i.received))),
+    );
+    if (revokedBefore) continue;
+    const already = lineGuards.some((g) => g.kind === 'serverInput' && g.serverEpoch === targetEpoch && g.messageId === i.messageId && !g.acted);
+    if (already) continue;
+    const hadUp = i.attachments && source.uploads.some((u) => u.conversation === 'this' && u.messageId === i.messageId);
+    lineGuards = upsertGuard(lineGuards, {
+      id: `serverInput:${targetEpoch}:${i.messageId}`,
+      kind: 'serverInput',
+      atDevice: null,
+      holderDevice: null,
+      changeAt: at,
+      serverEpoch: targetEpoch,
+      locationRevision: null,
+      copyId: null,
+      targetId: i.messageId,
+      messageId: i.messageId,
+      hadAttachments: hadUp,
+      launchesAtChange: i.launches.length,
+      execsAtChange: 0,
+      goalInputsAtChange: 0,
+      goalTurnsAtChange: 0,
+      acted: false,
+    });
+  }
+  return lineGuards;
 }
 
 /**
@@ -846,6 +1236,99 @@ function trackLineChanges(before: World, after: World, a: Action): World {
     if (before.devices[d].copy?.detached && after.devices[d].copy !== null && !after.devices[d].copy!.detached) {
       violations.push(`I13: detached copy on ${d} was overwritten`);
     }
+    const closedConfirmedDelete =
+      (!before.devices[d].erased && after.devices[d].erased) ||
+      after.devices[d].ops.some((op) => {
+        const was = before.devices[d].ops.find((o) => o.id === op.id);
+        if (was === undefined || was.closed || !op.closed) return false;
+        if (isConfirmedDelete(was)) return true;
+        if (op.kind === 'revoke' && op.then === 'dropLocal' && after.devices[d].copy === null) {
+          const target = before.devices[d].ops.find((o) => o.id === op.targetOp);
+          if (target && !target.asked && !target.published) return true;
+        }
+        return false;
+      });
+    const closedPureLocalDelete =
+      a.t === 'deleteConversation' &&
+      a.d === d &&
+      before.devices[d].copy !== null &&
+      !before.devices[d].copy!.linked &&
+      after.devices[d].copy === null;
+    if (closedConfirmedDelete || closedPureLocalDelete) {
+      lineGuards = mapGuards(lineGuards, (g) =>
+        g.kind === 'desktopCopyMsg' && g.atDevice === d && g.copyId === null ? { ...g, acted: true } : g,
+      );
+      preChange = mapPreChange(preChange, (item) => {
+        if (item.deletedByUser) return item;
+        if (closedPureLocalDelete && item.ownerDevice !== d) return item;
+        return keptInCopyOrSpawned(after, item) ? item : { ...item, deletedByUser: true };
+      });
+    }
+    const repForDev = a.t === 'reply' ? before.replies[a.n] : undefined;
+    const acceptedOutcome =
+      repForDev !== undefined && repForDev.to === d
+        ? repForDev.answer.type === 'ok' && repForDev.answer.outcome.result === 'accepted'
+          ? repForDev.answer.outcome
+          : repForDev.answer.type === 'result' && repForDev.answer.known && repForDev.answer.outcome?.result === 'accepted'
+            ? repForDev.answer.outcome
+            : null
+        : null;
+    if (acceptedOutcome !== null && repForDev !== undefined && after.server.conv.writer.at === 'deleted' && after.deletedEpoch === repForDev.epoch) {
+      const answeredBeforeOp = before.devices[d].ops.find((o) => o.id === repForDev.opId && !o.closed);
+      const targetBeforeOp =
+        answeredBeforeOp?.kind === 'revoke' &&
+        answeredBeforeOp.targetOp !== null &&
+        ((answeredBeforeOp.targetKind === 'toCloud' && acceptedOutcome.target === 'accepted') ||
+          (answeredBeforeOp.targetKind === 'input' && acceptedOutcome.revoke === 'committed'))
+          ? before.devices[d].ops.find((o) => o.id === answeredBeforeOp.targetOp && !o.closed)
+          : undefined;
+      const candidateOp = targetBeforeOp ?? answeredBeforeOp;
+      const closedNow =
+        candidateOp !== undefined && Boolean(after.devices[d].ops.find((ao) => ao.id === candidateOp.id)?.closed);
+      if (closedNow && candidateOp && (candidateOp.kind === 'toCloud' || candidateOp.kind === 'followUp' || candidateOp.kind === 'createTask')) {
+        const ansInput = repForDev.answer.type === 'ok' || repForDev.answer.type === 'result' ? repForDev.answer.input : null;
+        const ranOnCreate =
+          candidateOp.kind === 'createTask' &&
+          ((ansInput !== null && hasPermit(ansInput)) || acceptedOutcome.revoke === 'committed');
+        const acceptedThenDeletedIds = new Set<string>();
+        if (candidateOp.messageId !== null && !ranOnCreate) {
+          acceptedThenDeletedIds.add(candidateOp.messageId);
+        }
+        for (const row of candidateOp.pkg?.rows ?? []) acceptedThenDeletedIds.add(row.messageId);
+        for (const id of acceptedThenDeletedIds) {
+          preChange = mapPreChange(preChange, (item) =>
+            !item.deletedByUser && item.messageId === id && !keptInCopyOrSpawned(after, item)
+              ? { ...item, deletedByUser: true }
+              : item,
+          );
+        }
+      }
+    }
+    if (acceptedOutcome !== null && repForDev !== undefined) {
+      const closedRevokeDrop = before.devices[d].ops.find(
+        (o) =>
+          o.id === repForDev.opId &&
+          !o.closed &&
+          o.kind === 'revoke' &&
+          o.then === 'dropLocal' &&
+          o.messageId !== null &&
+          Boolean(after.devices[d].ops.find((ao) => ao.id === o.id)?.closed),
+      );
+      const revOutcome =
+        repForDev.answer.type === 'ok'
+          ? repForDev.answer.outcome.revoke
+          : repForDev.answer.type === 'result' && repForDev.answer.known
+            ? (repForDev.answer.outcome?.revoke ?? null)
+            : null;
+      if (closedRevokeDrop?.messageId && (revOutcome === 'withdrawn' || revOutcome === 'neverReceived')) {
+        const dropId = closedRevokeDrop.messageId;
+        preChange = mapPreChange(preChange, (item) =>
+          !item.deletedByUser && item.messageId === dropId && !keptInCopyOrSpawned(after, item)
+            ? { ...item, deletedByUser: true }
+            : item,
+        );
+      }
+    }
     // If a stale read-only cloud copy was saved into `copies` before replacement, bind its guard to the new copy id.
     const addedCopy = after.devices[d].copies.find((cp) => !before.devices[d].copies.some((old) => old.id === cp.id));
     if (addedCopy) {
@@ -879,9 +1362,27 @@ function trackLineChanges(before: World, after: World, a: Action): World {
     }
   }
 
+  const liveCloudItemOn = (epoch: number, messageId: string): boolean =>
+    after.server.epoch === epoch &&
+    after.server.conv.writer.at !== 'none' &&
+    after.server.conv.writer.at !== 'deleted' &&
+    (after.server.conv.ledger.includes(messageId) ||
+      after.server.conv.inputs.some((i) => i.messageId === messageId && i.state !== 'withdrawn' && !(i.state === 'handed' && i.received)));
+
+  const hasLiveCopyOrSpawnedForItem = (_rootId: string, item: PreChangeContent): boolean => keptInCopyOrSpawned(after, item);
+
   // User actions on saved copies or on the current data line.
   if (a.t === 'sendReturned' || a.t === 'dropReturned') {
     const d = a.d;
+    for (const r of before.devices[d].returned) {
+      if (!after.devices[d].returned.some((x) => x.messageId === r.messageId)) {
+        preChange = mapPreChange(preChange, (item) =>
+          !item.deletedByUser && item.messageId === r.messageId && (a.t === 'sendReturned' || !hasLiveCopyOrSpawnedForItem(r.messageId, item))
+            ? { ...item, deletedByUser: true }
+            : item,
+        );
+      }
+    }
     for (const bcp of before.devices[d].copies) {
       const acp = after.devices[d].copies.find((x) => x.id === bcp.id);
       for (const r of bcp.returned) {
@@ -889,6 +1390,18 @@ function trackLineChanges(before: World, after: World, a: Action): World {
           lineGuards = mapGuards(lineGuards, (g) =>
             g.kind === 'desktopDraft' && g.atDevice === d && g.copyId === bcp.id && g.messageId === r.messageId ? { ...g, acted: true } : g,
           );
+          if (a.t === 'dropReturned') {
+            for (const id of ancestorIdsOf(after.fromSavedCopy, r.messageId)) {
+              preChange = mapPreChange(preChange, (item) =>
+                !item.deletedByUser &&
+                item.messageId === id &&
+                !hasLiveCopyOrSpawnedForItem(id, item) &&
+                !(item.inCloudBefore && liveCloudItemOn(item.serverEpoch, id))
+                  ? { ...item, deletedByUser: true }
+                  : item,
+              );
+            }
+          }
         }
       }
     }
@@ -898,6 +1411,27 @@ function trackLineChanges(before: World, after: World, a: Action): World {
       if (!after.devices[d].copies.some((x) => x.id === bcp.id)) {
         lineGuards = mapGuards(lineGuards, (g) =>
           (g.kind === 'desktopCopyMsg' || g.kind === 'desktopDraft') && g.atDevice === d && g.copyId === bcp.id ? { ...g, acted: true } : g,
+        );
+        for (const rawId of [...bcp.ledger, ...bcp.returned.map((r) => r.messageId)]) {
+          for (const id of ancestorIdsOf(after.fromSavedCopy, rawId)) {
+            preChange = mapPreChange(preChange, (item) =>
+              !item.deletedByUser &&
+              item.messageId === id &&
+              !hasLiveCopyOrSpawnedForItem(id, item) &&
+              !(item.inCloudBefore && liveCloudItemOn(item.serverEpoch, id))
+                ? { ...item, deletedByUser: true }
+                : item,
+            );
+          }
+        }
+      }
+    }
+  } else if (a.t === 'replaceTask') {
+    const d = a.d;
+    for (const o of after.devices[d].ops) {
+      if (o.kind === 'revoke' && o.then === 'replace' && o.messageId !== null && !before.devices[d].ops.some((b) => b.id === o.id)) {
+        preChange = mapPreChange(preChange, (item) =>
+          !item.deletedByUser && item.messageId === o.messageId ? { ...item, deletedByUser: true } : item,
         );
       }
     }
@@ -909,83 +1443,92 @@ function trackLineChanges(before: World, after: World, a: Action): World {
           ? after.devices[d].held.some((x) => x.messageId === h.messageId && x.state === 'dispatching' && h.state === 'held')
           : !after.devices[d].held.some((x) => x.messageId === h.messageId && x.handoff === h.handoff);
       if (changed) {
-        lineGuards = mapGuards(lineGuards, (g) =>
-          g.kind === 'desktopConsent' && g.atDevice === d && g.messageId === h.messageId ? { ...g, acted: true } : g,
-        );
+        lineGuards = mapGuards(lineGuards, (g) => {
+          if (g.kind === 'desktopConsent' && g.atDevice === d && g.messageId === h.messageId) return { ...g, acted: true };
+          if (g.kind === 'serverInput' && g.holderDevice === d && g.messageId === h.messageId) return { ...g, acted: true };
+          return g;
+        });
       }
     }
   } else if (a.t === 'deleteConversation') {
     const d = a.d;
-    lineGuards = mapGuards(lineGuards, (g) =>
-      g.kind === 'desktopCopyMsg' && g.atDevice === d && g.copyId === null ? { ...g, acted: true } : g,
-    );
+    const bCopy = before.devices[d].copy;
+    const localUnlinkedDelete =
+      bCopy !== null && !bCopy.linked && !(bCopy.mirrorSent && bCopy.writable && !bCopy.detached) && after.devices[d].copy === null;
+    if (localUnlinkedDelete) {
+      lineGuards = mapGuards(lineGuards, (g) =>
+        g.kind === 'desktopCopyMsg' && g.atDevice === d && g.copyId === null ? { ...g, acted: true } : g,
+      );
+      const localIds = new Set<string>([
+        ...bCopy.ledger,
+        ...before.devices[d].held.map((h) => h.messageId),
+        ...before.devices[d].returned.map((r) => r.messageId),
+      ]);
+      for (const id of localIds) {
+        preChange = mapPreChange(preChange, (item) =>
+          !item.deletedByUser &&
+          item.messageId === id &&
+          !hasLiveCopyOrSpawnedForItem(id, item) &&
+          !(item.inCloudBefore && liveCloudItemOn(item.serverEpoch, id))
+            ? { ...item, deletedByUser: true }
+            : item,
+        );
+      }
+    }
   }
 
-  // Server data-line and device-removal transitions.
+  // Server data-line and device-removal transitions: collect guards from the pre-change state.
   if (a.t === 'event' && (a.event.type === 'restore' || a.event.type === 'undoRestore')) {
     changeSeq += 1;
     const at = changeSeq;
-    preChange = snapshotPreChange(before, at, preChange);
-    lineGuards = lineGuards.filter((g) => g.kind !== 'serverInput' && g.kind !== 'serverLedger' && g.kind !== 'serverGoal');
-    const c = after.server.conv;
-    if (c.writer.at !== 'none' && c.writer.at !== 'deleted') {
-      for (const m of c.ledger) {
-        lineGuards = upsertGuard(lineGuards, {
-          id: `serverLedger:${after.server.epoch}:${m}`,
-          kind: 'serverLedger',
-          atDevice: null,
-          changeAt: at,
-          serverEpoch: after.server.epoch,
-          copyId: null,
-          targetId: m,
-          messageId: m,
-          hadAttachments: false,
-          launchesAtChange: 0,
-          execsAtChange: 0,
-          goalInputsAtChange: 0,
-          goalTurnsAtChange: 0,
-          acted: false,
-        });
+    const sourceSaved = a.event.type === 'restore' ? before.server.backup! : before.server.beforeRestore!;
+    preChange = snapshotPreChange(before, at, before.server.epoch, preChange);
+    preChange = mapPreChange(preChange, (item) => {
+      if (item.deletedByUser) return item;
+      const m = item.messageId;
+      const handedToHolderWhoDropped = sourceSaved.conv.inputs.some(
+        (i) =>
+          i.messageId === m &&
+          i.state === 'handed' &&
+          i.received &&
+          (i.holder === 'A' || i.holder === 'B') &&
+          before.devices[i.holder].gone.includes(m) &&
+          !keptInCopyOrSpawned(before, item, i.holder),
+      );
+      if (handedToHolderWhoDropped && !keptInCopyOrSpawned(before, item)) {
+        return { ...item, deletedByUser: true };
       }
-      if (c.goal === 'set') {
-        lineGuards = upsertGuard(lineGuards, {
-          id: `serverGoal:${after.server.epoch}`,
-          kind: 'serverGoal',
-          atDevice: null,
-          changeAt: at,
-          serverEpoch: after.server.epoch,
-          copyId: null,
-          targetId: 'goal',
-          messageId: null,
-          hadAttachments: false,
-          launchesAtChange: 0,
-          execsAtChange: 0,
-          goalInputsAtChange: c.inputs.filter((i) => i.source === 'goal').length,
-          goalTurnsAtChange: c.goalTurns,
-          acted: false,
-        });
-      }
-      for (const i of c.inputs) {
-        if (i.hidden || i.state === 'withdrawn' || i.state === 'done' || (i.state === 'handed' && i.received)) continue;
-        const hadUp = i.attachments && after.server.uploads.some((u) => u.conversation === 'this' && u.messageId === i.messageId);
-        lineGuards = upsertGuard(lineGuards, {
-          id: `serverInput:${after.server.epoch}:${i.messageId}`,
-          kind: 'serverInput',
-          atDevice: null,
-          changeAt: at,
-          serverEpoch: after.server.epoch,
-          copyId: null,
-          targetId: i.messageId,
-          messageId: i.messageId,
-          hadAttachments: hadUp,
-          launchesAtChange: i.launches.length,
-          execsAtChange: 0,
-          goalInputsAtChange: 0,
-          goalTurnsAtChange: 0,
-          acted: false,
-        });
-      }
-    }
+      const inRestoredBackup =
+        sourceSaved.conv.writer.at !== 'none' &&
+        sourceSaved.conv.writer.at !== 'deleted' &&
+        (sourceSaved.conv.ledger.includes(m) ||
+          sourceSaved.conv.inputs.some((i) => i.messageId === m && i.state !== 'withdrawn' && !(i.state === 'handed' && i.received) && i.hasBody));
+      if (inRestoredBackup) return item;
+      const userDroppedOnDesktop = DEVICES.some((d) => before.devices[d].gone.includes(m));
+      if (!userDroppedOnDesktop) return item;
+      const heldOrShownOnAnyDesktop = DEVICES.some((d) => {
+        const dv = before.devices[d];
+        return (
+          idsOf(dv).has(m) ||
+          Boolean(dv.copy?.ledger.includes(m)) ||
+          Boolean(dv.copy?.inputs.some((i) => i.messageId === m && i.state !== 'withdrawn')) ||
+          Boolean(dv.copy?.sent.some((s) => s.messageId === m)) ||
+          Boolean(dv.staleCopy?.copy.ledger.includes(m)) ||
+          Boolean(dv.staleCopy?.copy.inputs.some((i) => i.messageId === m && i.state !== 'withdrawn')) ||
+          dv.ops.some((o) => !o.closed && (o.messageId === m || Boolean(o.pkg?.ledger.includes(m))))
+        );
+      });
+      return heldOrShownOnAnyDesktop ? item : { ...item, deletedByUser: true };
+    });
+    const goalInputsNow = after.server.conv.inputs.filter((i) => i.source === 'goal').length;
+    lineGuards = collectServerGuardsFromBefore(
+      sourceSaved,
+      before.server.revocations,
+      after.server.epoch,
+      at,
+      goalInputsNow,
+      lineGuards,
+    );
   } else if (a.t === 'event' && a.event.type === 'removeDevice') {
     const gone = a.event.device;
     const bc = before.server.conv;
@@ -998,66 +1541,16 @@ function trackLineChanges(before: World, after: World, a: Action): World {
     if ((hadMove || hadWriter || hadUnreceived) && bc.writer.at !== 'none' && bc.writer.at !== 'deleted' && !heldElsewhere) {
       changeSeq += 1;
       const at = changeSeq;
-      preChange = snapshotPreChange(before, at, preChange);
-      const c = after.server.conv;
-      for (const m of c.ledger) {
-        lineGuards = upsertGuard(lineGuards, {
-          id: `serverLedger:${after.server.epoch}:${m}`,
-          kind: 'serverLedger',
-          atDevice: null,
-          changeAt: at,
-          serverEpoch: after.server.epoch,
-          copyId: null,
-          targetId: m,
-          messageId: m,
-          hadAttachments: false,
-          launchesAtChange: 0,
-          execsAtChange: 0,
-          goalInputsAtChange: 0,
-          goalTurnsAtChange: 0,
-          acted: false,
-        });
-      }
-      if (c.goal === 'set') {
-        lineGuards = upsertGuard(lineGuards, {
-          id: `serverGoal:${after.server.epoch}`,
-          kind: 'serverGoal',
-          atDevice: null,
-          changeAt: at,
-          serverEpoch: after.server.epoch,
-          copyId: null,
-          targetId: 'goal',
-          messageId: null,
-          hadAttachments: false,
-          launchesAtChange: 0,
-          execsAtChange: 0,
-          goalInputsAtChange: c.inputs.filter((i) => i.source === 'goal').length,
-          goalTurnsAtChange: c.goalTurns,
-          acted: false,
-        });
-      }
-      for (const now of c.inputs) {
-        if (now.hidden || now.state === 'withdrawn' || now.state === 'done' || (now.state === 'handed' && now.received)) continue;
-        const already = lineGuards.some((g) => g.kind === 'serverInput' && g.serverEpoch === after.server.epoch && g.messageId === now.messageId && !g.acted);
-        if (already) continue;
-        const hadUp = now.attachments && after.server.uploads.some((u) => u.conversation === 'this' && u.messageId === now.messageId);
-        lineGuards = upsertGuard(lineGuards, {
-          id: `serverInput:${after.server.epoch}:${now.messageId}`,
-          kind: 'serverInput',
-          atDevice: null,
-          changeAt: at,
-          serverEpoch: after.server.epoch,
-          copyId: null,
-          targetId: now.messageId,
-          messageId: now.messageId,
-          hadAttachments: hadUp,
-          launchesAtChange: now.launches.length,
-          execsAtChange: 0,
-          goalInputsAtChange: 0,
-          goalTurnsAtChange: 0,
-          acted: false,
-        });
-      }
+      preChange = snapshotPreChange(before, at, before.server.epoch, preChange);
+      const goalInputsNow = after.server.conv.inputs.filter((i) => i.source === 'goal').length;
+      lineGuards = collectServerGuardsFromBefore(
+        { conv: before.server.conv, spawned: before.server.spawned, uploads: before.server.uploads, folder: before.server.folder },
+        before.server.revocations,
+        after.server.epoch,
+        at,
+        goalInputsNow,
+        lineGuards,
+      );
     }
   }
 
@@ -1081,17 +1574,20 @@ function trackLineChanges(before: World, after: World, a: Action): World {
 
     changeSeq += 1;
     const at = changeSeq;
-    preChange = snapshotPreChange(before, at, preChange);
+    const refEpoch = bDev.copy?.epoch ?? bDev.epoch ?? before.server.epoch;
+    preChange = snapshotPreChange(before, at, refEpoch, preChange);
 
-    const bQueue = queueOps(bDev);
-    const confirmedDelete = bQueue.some((o) => o.kind === 'deleteConversation' || (o.kind === 'revoke' && o.then === 'dropLocal'));
+    const bQueue = [...queueOps(bDev), ...spawnedOps(bDev)];
+    const confirmedDelete = bDev.erased || queueOps(bDev).some(isConfirmedDelete);
     for (const o of bQueue) {
       lineGuards = upsertGuard(lineGuards, {
         id: `desktopOp:${d}:${o.id}`,
         kind: 'desktopOp',
         atDevice: d,
+        holderDevice: null,
         changeAt: at,
         serverEpoch: after.server.epoch,
+        locationRevision: null,
         copyId: null,
         targetId: o.id,
         messageId: o.messageId,
@@ -1103,14 +1599,94 @@ function trackLineChanges(before: World, after: World, a: Action): World {
         acted: false,
       });
     }
+    const bMainQueue = queueOps(bDev);
     const bOpenLocalRuns = bDev.ops.filter((o) => !o.closed && o.kind === 'localRun');
     const isPureLocal =
-      bQueue.length === 0 &&
+      bMainQueue.length === 0 &&
       bOpenLocalRuns.length === 0 &&
       bDev.copy !== null &&
       !bDev.copy.linked &&
       !bDev.held.some((h) => h.handoff !== null);
     if (confirmedDelete || isPureLocal) continue;
+
+    if (
+      bDev.copy !== null &&
+      bDev.copy.linked &&
+      bDev.copy.writable &&
+      bDev.copy.epoch === before.server.epoch &&
+      before.server.paired[d] &&
+      bDev.copy.pairing === before.server.pairing[d] &&
+      !bDev.unpaired
+    ) {
+      const sEpoch = before.server.epoch;
+      for (const h of bDev.held) {
+        if (h.state === 'dispatching' && h.registered) continue;
+        const sInp = before.server.conv.inputs.find((i) => i.messageId === h.messageId);
+        if (sInp && sInp.state === 'handed' && sInp.holder === d) {
+          lineGuards = upsertGuard(lineGuards, {
+            id: `serverInput:${sEpoch}:${h.messageId}`,
+            kind: 'serverInput',
+            atDevice: d,
+            holderDevice: d,
+            changeAt: at,
+            serverEpoch: sEpoch,
+            locationRevision: bDev.copy.locationRevision,
+            copyId: null,
+            targetId: h.messageId,
+            messageId: h.messageId,
+            hadAttachments: h.attachments && (h.files || before.server.uploads.some((u) => u.conversation === 'this' && u.messageId === h.messageId)),
+            launchesAtChange: sInp.launches.length,
+            execsAtChange: totalExecs[d][h.messageId] ?? 0,
+            goalInputsAtChange: 0,
+            goalTurnsAtChange: 0,
+            acted: false,
+          });
+        }
+      }
+      for (const m of bDev.copy.ledger) {
+        const sInp = before.server.conv.inputs.find((i) => i.messageId === m);
+        if (sInp && sInp.state === 'handed' && sInp.holder === d && !before.server.conv.ledger.includes(m)) {
+          lineGuards = upsertGuard(lineGuards, {
+            id: `serverInput:${sEpoch}:${m}`,
+            kind: 'serverInput',
+            atDevice: d,
+            holderDevice: d,
+            changeAt: at,
+            serverEpoch: sEpoch,
+            locationRevision: bDev.copy.locationRevision,
+            copyId: null,
+            targetId: m,
+            messageId: m,
+            hadAttachments: false,
+            launchesAtChange: sInp.launches.length,
+            execsAtChange: totalExecs[d][m] ?? 0,
+            goalInputsAtChange: 0,
+            goalTurnsAtChange: 0,
+            acted: false,
+          });
+        }
+      }
+      if (bDev.copy.goal) {
+        lineGuards = upsertGuard(lineGuards, {
+          id: `desktopWritableGoal:${d}:${sEpoch}:${bDev.copy.locationRevision}`,
+          kind: 'desktopWritableGoal',
+          atDevice: d,
+          holderDevice: d,
+          changeAt: at,
+          serverEpoch: sEpoch,
+          locationRevision: bDev.copy.locationRevision,
+          copyId: null,
+          targetId: 'goal',
+          messageId: null,
+          hadAttachments: false,
+          launchesAtChange: 0,
+          execsAtChange: 0,
+          goalInputsAtChange: 0,
+          goalTurnsAtChange: 0,
+          acted: false,
+        });
+      }
+    }
 
     const consentIds = new Set<string>();
     for (const o of bDev.ops) {
@@ -1127,8 +1703,10 @@ function trackLineChanges(before: World, after: World, a: Action): World {
         id: `desktopConsent:${d}:${at}:${m}`,
         kind: 'desktopConsent',
         atDevice: d,
+        holderDevice: d,
         changeAt: at,
         serverEpoch: after.server.epoch,
+        locationRevision: null,
         copyId: null,
         targetId: m,
         messageId: m,
@@ -1142,14 +1720,55 @@ function trackLineChanges(before: World, after: World, a: Action): World {
     }
 
     const savedCp = aDev.copies.find((cp) => !bDev.copies.some((old) => old.id === cp.id)) ?? null;
+    if (
+      savedCp !== null &&
+      !lostPairing &&
+      !pairedAgain &&
+      !aDev.unpaired &&
+      after.server.paired[d] &&
+      aDev.pairing === after.server.pairing[d] &&
+      bDev.copy !== null &&
+      bDev.copy.linked &&
+      !bDev.copy.writable
+    ) {
+      for (const r of savedCp.returned) {
+        const confirmedInReadOnlyCopy =
+          bDev.copy.ledger.includes(r.messageId) ||
+          bDev.copy.inputs.some((i) => i.messageId === r.messageId && i.state !== 'withdrawn');
+        const hasLocalUncertainty =
+          bMainQueue.some(
+            (o) =>
+              o.messageId === r.messageId ||
+              (o.pkg?.rows ?? []).some((x) => x.messageId === r.messageId) ||
+              (o.content?.manifest ?? []).some((x) => x.messageId === r.messageId),
+          ) ||
+          bDev.returned.some((x) => x.messageId === r.messageId) ||
+          bDev.held.some((x) => x.messageId === r.messageId) ||
+          bDev.copy.sent.some((x) => x.messageId === r.messageId) ||
+          bOpenLocalRuns.some((o) => o.messageId === r.messageId);
+        const stillOnServer =
+          after.server.conv.writer.at !== 'none' &&
+          after.server.conv.writer.at !== 'deleted' &&
+          (after.server.conv.ledger.includes(r.messageId) ||
+            after.server.conv.inputs.some((i) => i.messageId === r.messageId && i.state !== 'withdrawn'));
+        if (confirmedInReadOnlyCopy && !hasLocalUncertainty && stillOnServer) {
+          violations.push(
+            `I13: confirmed cloud content ${r.messageId} on ${d} was duplicated into saved copy ${savedCp.id} while still held by the cloud conversation`,
+          );
+        }
+      }
+    }
+
     if (savedCp) {
       for (const m of savedCp.ledger) {
         lineGuards = upsertGuard(lineGuards, {
           id: `desktopCopyMsg:${d}:${savedCp.id}:${m}`,
           kind: 'desktopCopyMsg',
           atDevice: d,
+          holderDevice: null,
           changeAt: at,
           serverEpoch: after.server.epoch,
+          locationRevision: null,
           copyId: savedCp.id,
           targetId: m,
           messageId: m,
@@ -1166,8 +1785,10 @@ function trackLineChanges(before: World, after: World, a: Action): World {
           id: `desktopDraft:${d}:${savedCp.id}:${r.messageId}`,
           kind: 'desktopDraft',
           atDevice: d,
+          holderDevice: null,
           changeAt: at,
           serverEpoch: after.server.epoch,
+          locationRevision: null,
           copyId: savedCp.id,
           targetId: r.messageId,
           messageId: r.messageId,
@@ -1179,15 +1800,17 @@ function trackLineChanges(before: World, after: World, a: Action): World {
           acted: false,
         });
       }
-    } else if (bDev.copy !== null && bDev.copy.linked) {
+    } else if (bDev.copy !== null && bDev.copy.linked && aDev.copy === null && aDev.staleCopy === null) {
       const copyEpoch = bDev.copy.epoch ?? after.server.epoch;
       for (const m of bDev.copy.ledger) {
         lineGuards = upsertGuard(lineGuards, {
           id: `desktopCopyMsg:${d}:linked:${at}:${m}`,
           kind: 'desktopCopyMsg',
           atDevice: d,
+          holderDevice: null,
           changeAt: at,
           serverEpoch: copyEpoch,
+          locationRevision: null,
           copyId: null,
           targetId: m,
           messageId: m,
@@ -1222,6 +1845,11 @@ function noteWaits(w: World): World {
     }
   }
   const c = w.server.conv;
+  for (const i of c.inputs) {
+    if (i.state === 'unstarted' && i.waits && !i.hidden && !waitHeld.includes(i.messageId)) {
+      waitHeld = [...waitHeld, i.messageId];
+    }
+  }
   if (c.paused) {
     for (const i of c.inputs) if (i.state === 'queued' && !i.hidden && !waitPaused.includes(i.messageId)) waitPaused = [...waitPaused, i.messageId];
   }
@@ -1233,7 +1861,7 @@ function noteGoal(before: World, w: World): World {
   if (w.server.conv.goal !== 'set' || w.goalWaits || w.server.epoch !== before.server.epoch) return w;
   const objective = (c: World): string | null => c.server.conv.inputs.filter((i) => i.sourceKind === 'goalSet').at(-1)?.state ?? null;
   const now = objective(w);
-  const left = now === 'withdrawn' || now === 'handed' || now === 'unstarted';
+  const left = now === 'withdrawn' || now === 'handed' || now === 'unstarted' || now === 'interrupted';
   return left && objective(before) !== now ? { ...w, goalWaits: true } : w;
 }
 
@@ -1243,7 +1871,8 @@ function noteOwn(before: World, w: World): World {
   for (const id of DEVICES) {
     const dev = devices[id];
     const bDev = before.devices[id];
-    const lineReset = dev.epoch !== bDev.epoch || dev.pairing !== bDev.pairing || (!bDev.unpaired && dev.unpaired) || dev.erased;
+    const keptWritable = dev.copy !== null && dev.copy.linked && dev.copy.writable && bDev.copy !== null && bDev.copy.linked && bDev.copy.writable && dev.copy.epoch === bDev.copy.epoch;
+    const lineReset = (!keptWritable && dev.epoch !== bDev.epoch) || dev.pairing !== bDev.pairing || (!bDev.unpaired && dev.unpaired) || dev.erased;
     const own = lineReset ? [] : dev.own;
     const added = dev.copy?.writable ? dev.copy.ledger.filter((m) => !own.includes(m)) : [];
     if (own === dev.own && added.length === 0) continue;
@@ -1349,7 +1978,10 @@ function stepOnce(w: World, a: Action): World | null {
     case 'driveUpload': {
       const before = w.devices[a.d];
       // A computer with no record to drive has nothing to do.
-      const idle = a.t === 'drive' ? queueOps(before).length === 0 : !before.ops.some((o) => !o.closed && (o.kind === 'releaseUpload' || (o.kind === 'backupSaved' && o.state === 'asked')));
+      const idle =
+        a.t === 'drive'
+          ? queueOps(before).length === 0 && spawnedOps(before).length === 0
+          : !before.ops.some((o) => !o.closed && (o.kind === 'releaseUpload' || (o.kind === 'backupSaved' && o.state === 'asked')));
       if (idle) return null;
       const dev = clone(before);
       const result = a.t === 'drive' ? drive(dev) : driveUpload(dev);
@@ -1378,11 +2010,13 @@ export function check(w: World): string[] {
   const problems = [...w.violations];
   const s = w.server;
   const c = s.conv;
-  const ids = new Set<string>(c.inputs.map((i) => i.messageId));
+  const spawnedConvs = Object.values(s.spawned);
+  const allConvs = [c, ...spawnedConvs];
+  const ids = new Set<string>(allConvs.flatMap((x) => x.inputs.map((i) => i.messageId)));
   for (const id of DEVICES) for (const m of Object.keys(w.devices[id].execs)) ids.add(m);
   for (const messageId of ids) {
-    const input = c.inputs.find((i) => i.messageId === messageId);
-    let starts = input?.launches.filter((l) => l.mode === 'new').length ?? 0;
+    const serverInputs = allConvs.flatMap((x) => x.inputs.filter((i) => i.messageId === messageId));
+    let starts = serverInputs.reduce((acc, inp) => acc + inp.launches.filter((l) => l.mode === 'new').length, 0);
     for (const id of DEVICES) {
       const dev = w.devices[id];
       const localNet = (dev.execs[messageId] ?? 0) - (dev.consented[messageId] ?? 0);
@@ -1392,11 +2026,20 @@ export function check(w: World): string[] {
       }
     }
     if (starts > 1) problems.push(`I1: ${messageId} started ${starts} times from its original message`);
-    const launches = input?.launches ?? [];
-    if (launches.length > 0 && launches[0].mode !== 'new') problems.push(`I1: ${messageId} resumed a run that never started`);
-    launches.forEach((l, n) => {
-      if (n > 0 && l.at < launches[n - 1].at) problems.push(`I1: ${messageId} resumed from before a write it had committed`);
-    });
+    for (const inp of serverInputs) {
+      const launches = inp.launches;
+      if (launches.length > 0 && launches[0].mode !== 'new') problems.push(`I1: ${messageId} resumed a run that never started`);
+      launches.forEach((l, n) => {
+        if (n > 0 && l.at < launches[n - 1].at) problems.push(`I1: ${messageId} resumed from before a write it had committed`);
+      });
+    }
+  }
+  for (const sent of w.fromSavedCopy) {
+    if (c.inputs.some((i) => i.messageId === sent.messageId) || c.ledger.includes(sent.messageId)) {
+      problems.push(
+        `I1: saved-copy draft ${sent.originMessageId} (${sent.messageId} from ${sent.copyId}) entered the original cloud conversation`,
+      );
+    }
   }
   for (const r of c.revokedInputs) {
     const input = c.inputs.find((i) => i.messageId === r.messageId);
@@ -1407,9 +2050,12 @@ export function check(w: World): string[] {
     if (input && input.launches.length > 0) problems.push(`I1: ${m} ran in the cloud after a revoke was answered that it never would`);
   }
   for (const i of c.inputs) {
-    const returnable = i.state === 'queued' || i.state === 'preparing' || i.state === 'unstarted' || i.state === 'offered';
+    const returnable = i.state === 'queued' || i.state === 'preparing' || i.state === 'unstarted' || i.state === 'offered' || i.state === 'interrupted';
     const kept = i.hasBody || c.ledger.includes(i.messageId);
     if ((returnable || (i.state === 'handed' && !i.received)) && !kept) problems.push(`I2: the content of ${i.messageId} (${i.state}) is gone`);
+    if (i.state === 'interrupted' && i.attachments && !c.ledger.includes(i.messageId) && c.writer.at !== 'deleted' && !s.uploads.some((u) => u.conversation === 'this' && u.messageId === i.messageId)) {
+      problems.push(`I2: the attachments of interrupted input ${i.messageId} are gone on the server`);
+    }
     if (i.state === 'handed' && !i.received && (i.holder === 'Z' || (i.holder !== null && !s.paired[i.holder])) && c.writer.at !== 'deleted') {
       problems.push(`I2: ${i.messageId} stays handed and unreceived for unpaired device ${i.holder}`);
     }
@@ -1464,15 +2110,30 @@ export function check(w: World): string[] {
     }
     if (!dev.erased) {
       for (const m of dev.wrote) {
-        const inCopyInputs = [dev.copy, dev.otherCopy].some((cp) =>
+        const inCopyInputs = [dev.copy, dev.otherCopy, dev.staleCopy?.copy ?? null].some((cp) =>
           Boolean(cp?.inputs.some((i) => i.messageId === m && i.state !== 'withdrawn' && !(i.state === 'handed' && i.received))),
         );
+        const inCopySent = [dev.copy, dev.staleCopy?.copy ?? null].some((cp) =>
+          Boolean(cp?.sent.some((e) => e.messageId === m)),
+        );
+        const inStaleLedger = Boolean(dev.staleCopy?.copy.ledger.includes(m));
+        const withdrawnOnServer = dev.epoch === s.epoch && c.inputs.some((i) => i.messageId === m && i.state === 'withdrawn');
+        const deletedOnServer =
+          dev.knownDeleted &&
+          dev.epoch === s.epoch &&
+          c.writer.at === 'deleted' &&
+          (c.ledger.includes(m) || c.inputs.some((i) => i.messageId === m));
         if (
           dev.gone.includes(m) ||
           dev.away.includes(m) ||
+          withdrawnOnServer ||
+          deletedOnServer ||
           inSavedCopy(dev, m) ||
           Boolean(dev.copy?.ledger.includes(m)) ||
+          inStaleLedger ||
+          inCopySent ||
           inCopyInputs ||
+          dev.held.some((x) => x.messageId === m) ||
           dev.messages.some((x) => x.messageId === m) ||
           dev.returned.some((x) => x.messageId === m)
         ) {
@@ -1529,10 +2190,40 @@ function checkLineGuards(w: World): string[] {
       if (inp && inp.launches.length > g.launchesAtChange) {
         problems.push(`I13: server input ${g.messageId} from before data-line change ${g.changeAt} ran without a new user action`);
       }
-      if (!inp || inp.state === 'withdrawn' || (!inp.hasBody && !c.ledger.includes(inp.messageId))) {
+      if (g.holderDevice !== null && (w.totalExecs[g.holderDevice][g.messageId!] ?? 0) > g.execsAtChange) {
+        problems.push(
+          `I13: handed input ${g.messageId} from before data-line change ${g.changeAt} ran on ${g.holderDevice} without a new user action`,
+        );
+      }
+      if (!inp || inp.state === 'withdrawn') {
+        problems.push(`I13: server input ${g.messageId} from before data-line change ${g.changeAt} was deleted without a new user action`);
+      } else if (inp.state === 'handed' && inp.received) {
+        if ((inp.holder === 'A' || inp.holder === 'B') && s.paired[inp.holder]) {
+          const holder = w.devices[inp.holder];
+          if (holder.conn === 'home' && holder.epoch === s.epoch && holder.pairing === s.pairing[inp.holder] && !holder.unpaired && holder.copy?.writable) {
+            const heldOrExecuted =
+              holder.held.some((h) => h.messageId === g.messageId && (!g.hadAttachments || h.files)) ||
+              Boolean(holder.copy.ledger.includes(g.messageId!)) ||
+              holder.ops.some((o) => !o.closed && (o.pkg?.rows ?? []).some((r) => r.messageId === g.messageId));
+            if (!heldOrExecuted) {
+              problems.push(
+                `I13: handed input ${g.messageId} from before data-line change ${g.changeAt} was dropped from writable conversation on ${inp.holder}`,
+              );
+            }
+          }
+        }
+      } else if (!inp.hasBody && !c.ledger.includes(inp.messageId)) {
         problems.push(`I13: server input ${g.messageId} from before data-line change ${g.changeAt} was deleted without a new user action`);
       } else if (g.hadAttachments && !c.ledger.includes(inp.messageId) && !s.uploads.some((u) => u.conversation === 'this' && u.messageId === inp.messageId)) {
         problems.push(`I13: server attachments of ${g.messageId} from before data-line change ${g.changeAt} were deleted without a new user action`);
+      }
+    } else if (g.kind === 'desktopWritableGoal' && g.serverEpoch === s.epoch) {
+      const d = g.atDevice!;
+      const dev = w.devices[d];
+      if (s.paired[d] && dev.pairing === s.pairing[d] && !dev.unpaired) {
+        if (dev.conn === 'home' && dev.epoch === s.epoch && dev.copy?.linked && dev.copy.writable && dev.copy.locationRevision === g.locationRevision && !dev.copy.goal) {
+          problems.push(`I13: pre-change active goal on writable conversation of ${d} was dropped on reconnect without a new user action`);
+        }
       }
     } else if (g.kind === 'serverLedger' && g.serverEpoch === s.epoch) {
       if (c.writer.at === 'deleted' || !c.ledger.includes(g.messageId!)) {
@@ -1562,7 +2253,10 @@ function checkLineGuards(w: World): string[] {
           problems.push(`I13: saved copy message ${g.messageId} in ${g.copyId} on ${g.atDevice} was deleted or overwritten without a new user action`);
         }
       } else {
-        const kept = Boolean(dev.copy?.ledger.includes(g.messageId!)) || dev.copies.some((cp) => cp.ledger.includes(g.messageId!));
+        const kept =
+          Boolean(dev.copy?.ledger.includes(g.messageId!)) ||
+          Boolean(dev.staleCopy?.copy.ledger.includes(g.messageId!)) ||
+          dev.copies.some((cp) => cp.ledger.includes(g.messageId!));
         if (!kept) {
           problems.push(`I13: pre-change message ${g.messageId} on ${g.atDevice} was overwritten or deleted without saving a copy`);
         }
@@ -1625,6 +2319,12 @@ function shownProblems(w: World, id: DeviceId): string[] {
   if ((!dev.copy || dev.copy.linked || !dev.copy.detached) && dev.otherConversation) {
     problems.push(`I11: otherConversation on ${id} is true without a detached local copy`);
   }
+  if (
+    dev.copies.some((cp) => cp.ledger.length > 0 || cp.returned.length > 0 || cp.running !== null || cp.goalPaused) &&
+    !inSidebar(dev)
+  ) {
+    problems.push(`I12: the sidebar of ${id} does not list a saved local copy`);
+  }
   const current = dev.epoch === s.epoch && s.paired[id] && dev.pairing === s.pairing[id] && !dev.unpaired;
   const otherCurrent =
     dev.otherCopy !== null && dev.otherCopy.epoch === dev.epoch && dev.otherCopy.pairing === dev.pairing && !dev.unpaired;
@@ -1677,7 +2377,7 @@ function stateHash(w: World): number {
   let cached = worldHashes.get(w);
   if (cached === undefined) {
     cached = hash(
-      `${partHash(w.server)} ${partHash(w.devices.A)} ${partHash(w.devices.B)} ${partHash(w.requests)} ${partHash(w.replies)} ${partHash(w.stable)} ${w.deletedEpoch} ${partHash(w.violations)} ${partHash(w.attached)} ${partHash(w.everInLedger)} ${partHash(w.history)} ${partHash(w.truths)} ${partHash(w.packages)} ${partHash(w.promised)} ${w.goalWaits} ${partHash(w.waitHeld)} ${partHash(w.waitPaused)} ${w.changeSeq} ${partHash(w.lineGuards)} ${partHash(w.preChange)} ${partHash(w.totalExecs)}`,
+      `${partHash(w.server)} ${partHash(w.devices.A)} ${partHash(w.devices.B)} ${partHash(w.requests)} ${partHash(w.replies)} ${partHash(w.stable)} ${w.deletedEpoch} ${partHash(w.violations)} ${partHash(w.attached)} ${partHash(w.everInLedger)} ${partHash(w.history)} ${partHash(w.truths)} ${partHash(w.packages)} ${partHash(w.promised)} ${w.goalWaits} ${partHash(w.waitHeld)} ${partHash(w.waitPaused)} ${w.changeSeq} ${partHash(w.lineGuards)} ${partHash(w.preChange)} ${partHash(w.totalExecs)} ${partHash(w.fromSavedCopy)}`,
     );
     worldHashes.set(w, cached);
   }
@@ -1720,12 +2420,18 @@ function atRest(w: World): string[] {
     problems.push('I7: an input is left without a finished run while the queue can run');
   }
   if (canRun(s) && c.goal === 'set') problems.push('I7: the goal is set, the queue can run, and the goal gets no turn');
+  for (const [convId, sc] of Object.entries(s.spawned)) {
+    if (canRunConv(s, sc) && (sc.run !== null || sc.inputs.some((i) => i.state === 'queued' || i.state === 'preparing'))) {
+      problems.push(`I7: spawned conversation ${convId} left an input without a finished run`);
+    }
+  }
   for (const d of DEVICES) {
     const dev = w.devices[d];
     if (dev.reading) problems.push(`I10: ${d} never finishes reading`);
     for (const o of dev.ops) {
       if (o.closed) continue;
       if (o.kind === 'releaseUpload' || o.kind === 'localRun' || (o.kind === 'backupSaved' && o.state !== 'saving')) problems.push(`I10: the ${o.kind} record of ${d} stays open`);
+      if (o.conversationId !== 'this' && o.state !== 'blocked') problems.push(`I10: spawned ${o.kind} record ${o.id} of ${d} stays open`);
     }
     for (const cp of dev.copies) {
       if (cp.running !== null) problems.push(`I10: saved copy ${cp.id} on ${d} still has an open local run`);
@@ -1745,12 +2451,18 @@ function atRest(w: World): string[] {
         problems.push(`I10: at rest ${m.messageId} on ${d} is stuck at unknown with no open record`);
       }
     }
+    if (dev.copy === null && queueOps(dev).length === 0 && dev.held.length === 0 && dev.returned.length === 0 && dev.messages.length > 0) {
+      problems.push(`I10: at rest ${d} retains stale local message entries ${dev.messages.map((m) => m.messageId).join(',')} with no conversation`);
+    }
     // An input whose attachments were not fetched by now is one the user can still take back.
     let taking: World | null = w;
     while (taking && taking.devices[d].held.some((h) => h.state === 'held' && h.attachments && !h.files)) taking = step(taking, { t: 'heldToReturned', d });
     if (!taking) problems.push(`I10: at rest ${d} holds an input whose attachments it neither fetches nor lets the user take back`);
     const copy = dev.copy;
     if (!s.paired[d] || dev.unpaired || dev.pairing !== s.pairing[d]) continue;
+    if (dev.conn === 'home' && dev.epoch === s.epoch && queueOps(dev).length === 0 && dev.staleCopy !== null) {
+      problems.push(`I10: at rest ${d} still holds an unreconciled staleCopy on the current data line`);
+    }
     if (dev.knownDeleted && dev.epoch === s.epoch && c.writer.at !== 'deleted') problems.push(`I9: at rest ${d} takes the conversation for deleted and the server holds it`);
     if (c.writer.at === 'none' && dev.epoch === s.epoch && copy?.linked) {
       problems.push(`I9: at rest ${d} links a copy to a nonexistent server conversation`);
@@ -1777,7 +2489,7 @@ function atRest(w: World): string[] {
     if (!copyCurrent(dev)) problems.push(`I9: at rest the copy of ${d} is of another data line or pairing`);
     if (JSON.stringify(copy.ledger) !== JSON.stringify(c.ledger)) problems.push(`I9: at rest the copy of ${d} has the messages ${copy.ledger.join(',')} and the server ${c.ledger.join(',')}`);
     for (const i of c.inputs) {
-      if (i.hidden || i.state === 'withdrawn' || (i.state === 'handed' && i.received) || c.ledger.includes(i.messageId)) continue;
+      if (i.hidden || c.ledger.includes(i.messageId)) continue;
       const shown = copy.inputs.find((x) => x.messageId === i.messageId);
       if (!shown || shown.state !== i.state) problems.push(`I9: at rest the copy of ${d} shows ${i.messageId} as ${shown?.state ?? 'absent'} and the server has it ${i.state}`);
     }
@@ -1785,8 +2497,8 @@ function atRest(w: World): string[] {
     for (const i of copy.inputs) {
       if (i.mine && i.state === 'unstarted' && step(w, { t: 'returnInput', d, messageId: i.messageId }) === null) {
         const releasedAfterEarlierRun =
+          w.changeSeq > 0 &&
           i.attachments &&
-          w.everInLedger.includes(i.messageId) &&
           !dev.attachmentCopies.some((x) => x.messageId === i.messageId) &&
           dev.movedOriginals.includes(i.messageId) &&
           s.uploads.some((u) => u.conversation === 'this' && u.messageId === i.messageId) &&
@@ -1831,6 +2543,12 @@ function hasAnyUserChoice(w: World, d: DeviceId): boolean {
     if (step(w, { t, d }) !== null) return true;
   }
   if (step(w, { t: 'sendReturned', d, to: 'cloud' }) !== null) return true;
+  for (const i of w.devices[d].copy?.inputs ?? []) {
+    if (i.state === 'interrupted') {
+      if (step(w, { t: 'resendInterrupted', d, messageId: i.messageId }) !== null) return true;
+      if (step(w, { t: 'dropInterrupted', d, messageId: i.messageId }) !== null) return true;
+    }
+  }
   if (step(w, { t: 'raw', d, body: { kind: 'continue', requestId: `chk:${d}` } }) !== null) return true;
   if (step(w, { t: 'followUp', d, attach: false }) !== null) return true;
   return false;
@@ -1839,108 +2557,156 @@ function hasAnyUserChoice(w: World, d: DeviceId): boolean {
 /**
  * I14 (§2.1.1): at rest after every data-line change, all unfinished inputs (with body and attachments) and all
  * user-written messages from before the change are present either on the server or in a computer's conversation or
- * saved copy, unless explicitly deleted or replaced by the user.
+ * saved copy, unless explicitly deleted or withdrawn by the user on the current data line.
  */
+function keptInCopyOrSpawned(state: World, item: PreChangeContent, onlyDevice?: DeviceId): boolean {
+  const allOps = DEVICES.flatMap((od) => state.devices[od].ops);
+  const family = descendantIdsOf(state.fromSavedCopy, allOps, item.messageId);
+  const devs: readonly DeviceId[] = onlyDevice ? [onlyDevice] : DEVICES;
+  const inSavedOnDevs = devs.some((od) =>
+    state.devices[od].copies.some(
+      (cp) =>
+        family.some((fid) => cp.ledger.includes(fid)) ||
+        cp.returned.some((r) => family.includes(r.messageId) && (!item.attachments || (r.attachments && r.attachmentsComplete))) ||
+        (cp.running !== null && family.includes(cp.running.messageId) && (!item.attachments || cp.running.attachments)),
+    ),
+  );
+  if (inSavedOnDevs) return true;
+  const inSpawnedOp = devs.some((od) =>
+    state.devices[od].ops.some(
+      (o) =>
+        !o.closed &&
+        o.conversationId !== 'this' &&
+        o.messageId !== null &&
+        family.includes(o.messageId) &&
+        (!item.attachments || o.attach),
+    ),
+  );
+  if (inSpawnedOp) return true;
+  if (onlyDevice) return false;
+  return Object.entries(state.server.spawned).some(
+    ([convId, sc]) =>
+      sc.writer.at !== 'none' &&
+      sc.writer.at !== 'deleted' &&
+      (family.some((fid) => sc.ledger.includes(fid)) ||
+        (sc.inputs.some((i) => family.includes(i.messageId) && i.state !== 'withdrawn' && !(i.state === 'handed' && i.received)) &&
+          (!item.attachments ||
+            state.server.uploads.some((u) => u.conversation === convId && u.messageId !== null && family.includes(u.messageId))))),
+  );
+}
+
 function atRestPreChange(w: World): string[] {
   const problems: string[] = [];
   if (w.preChange.length === 0) return problems;
   const s = w.server;
-  const c = s.conv;
+  const serverEntries: Array<[string, Conversation]> = [['this', s.conv], ...Object.entries(s.spawned)];
+  const allOps = DEVICES.flatMap((d) => w.devices[d].ops);
   for (const item of w.preChange) {
+    if (item.deletedByUser) continue;
     const m = item.messageId;
-    const onServerLedger = c.writer.at !== 'none' && c.writer.at !== 'deleted' && c.ledger.includes(m);
-    const serverInp =
-      c.writer.at !== 'none' && c.writer.at !== 'deleted'
-        ? c.inputs.find((i) => i.messageId === m && i.state !== 'withdrawn' && i.hasBody)
-        : undefined;
-    const serverHasFiles = !item.attachments || s.uploads.some((u) => u.conversation === 'this' && u.messageId === m);
+    const candidateIds = descendantIdsOf(w.fromSavedCopy, allOps, m);
+    const onServerLedger = serverEntries.some(
+      ([, conv]) => conv.writer.at !== 'none' && conv.writer.at !== 'deleted' && candidateIds.some((id) => conv.ledger.includes(id)),
+    );
+    const serverInpMatch = serverEntries.find(
+      ([, conv]) =>
+        conv.writer.at !== 'none' &&
+        conv.writer.at !== 'deleted' &&
+        conv.inputs.some(
+          (i) =>
+            candidateIds.includes(i.messageId) &&
+            i.state !== 'withdrawn' &&
+            i.state !== 'done' &&
+            !(i.state === 'handed' && i.received) &&
+            i.hasBody,
+        ),
+    );
+    const serverHasFiles =
+      !item.attachments ||
+      (serverInpMatch !== undefined &&
+        s.uploads.some((u) => u.conversation === serverInpMatch[0] && u.messageId !== null && candidateIds.includes(u.messageId)));
 
-    const onDesktopMsg = DEVICES.some((d) => {
+    const allowedDevices: readonly DeviceId[] =
+      item.ownerDevice === null
+        ? DEVICES
+        : DEVICES.filter(
+            (d) =>
+              d === item.ownerDevice ||
+              w.devices[d].took.some((k) => candidateIds.some((id) => k.endsWith(`/${id}`))) ||
+              candidateIds.some((id) => inSavedCopy(w.devices[d], id)) ||
+              Boolean(w.devices[d].copy?.writable && candidateIds.some((id) => w.devices[d].copy!.ledger.includes(id))) ||
+              w.devices[d].ops.some((o) => !o.closed && o.conversationId !== 'this' && o.messageId !== null && candidateIds.includes(o.messageId)) ||
+              (item.inCloudBefore &&
+                w.devices[d].wrote.some((id) => candidateIds.includes(id)) &&
+                w.devices[d].returned.some((r) => candidateIds.includes(r.messageId))),
+          );
+
+    const onDesktopMsg = allowedDevices.some((d) => {
       const dev = w.devices[d];
       return (
-        Boolean(dev.copy?.ledger.includes(m)) ||
-        dev.copies.some((cp) => cp.ledger.includes(m)) ||
-        dev.ops.some((o) => !o.closed && Boolean(o.pkg?.ledger.includes(m)))
+        candidateIds.some((id) => Boolean(dev.copy?.ledger.includes(id))) ||
+        dev.copies.some((cp) => candidateIds.some((id) => cp.ledger.includes(id))) ||
+        dev.ops.some((o) => !o.closed && candidateIds.some((id) => Boolean(o.pkg?.ledger.includes(id))))
       );
     });
-    const onDesktopDraft = DEVICES.some((d) => {
+    const onDesktopDraft = allowedDevices.some((d) => {
       const dev = w.devices[d];
-      const inHeld = dev.held.some((h) => h.messageId === m && (!item.attachments || h.files));
-      const inRet = dev.returned.some((r) => r.messageId === m && (!item.attachments || (r.attachments && r.attachmentsComplete)));
+      const inHeld = dev.held.some((h) => candidateIds.includes(h.messageId) && (!item.attachments || h.files));
+      const inRet = dev.returned.some((r) => candidateIds.includes(r.messageId) && (!item.attachments || (r.attachments && r.attachmentsComplete)));
       const inSaved = dev.copies.some((cp) =>
-        cp.returned.some((r) => r.messageId === m && (!item.attachments || (r.attachments && r.attachmentsComplete))),
+        cp.returned.some((r) => candidateIds.includes(r.messageId) && (!item.attachments || (r.attachments && r.attachmentsComplete))),
       );
       const inOpenOp =
-        dev.ops.some((o) => !o.closed && (o.kind === 'createTask' || o.kind === 'followUp') && o.messageId === m) &&
-        (!item.attachments || dev.attachmentCopies.some((x) => x.messageId === m) || !dev.movedOriginals.includes(m));
+        dev.ops.some(
+          (o) =>
+            !o.closed &&
+            (o.kind === 'createTask' || o.kind === 'followUp') &&
+            o.messageId !== null &&
+            candidateIds.includes(o.messageId) &&
+            (!item.attachments || dev.attachmentCopies.some((x) => x.messageId === o.messageId) || !dev.movedOriginals.includes(o.messageId)),
+        );
       const inPackedOp = dev.ops.some(
         (o) =>
           !o.closed &&
           (o.pkg?.rows ?? []).some(
-            (r) => r.messageId === m && (!item.attachments || r.files || dev.attachmentCopies.some((x) => x.messageId === m)),
+            (r) => candidateIds.includes(r.messageId) && (!item.attachments || r.files || dev.attachmentCopies.some((x) => x.messageId === r.messageId)),
           ),
       );
-      const inNotRunMsg =
-        dev.messages.some((x) => x.messageId === m && x.mark === 'notRun') &&
-        (!item.attachments || dev.attachmentCopies.some((x) => x.messageId === m) || !dev.movedOriginals.includes(m));
+      const inNotRunMsg = dev.messages.some(
+        (x) =>
+          candidateIds.includes(x.messageId) &&
+          x.mark === 'notRun' &&
+          (!item.attachments || dev.attachmentCopies.some((c) => c.messageId === x.messageId) || !dev.movedOriginals.includes(x.messageId)),
+      );
       return inHeld || inRet || inSaved || inOpenOp || inPackedOp || inNotRunMsg;
     });
 
     if (item.kind === 'unfinishedInput') {
-      const foundComplete = onServerLedger || (serverInp !== undefined && serverHasFiles) || onDesktopMsg || onDesktopDraft;
+      const foundComplete = onServerLedger || (serverInpMatch !== undefined && serverHasFiles) || onDesktopMsg || onDesktopDraft;
       if (foundComplete) continue;
+      problems.push(`I14: at rest unfinished input ${m} from before data-line change ${item.changeAt} is missing its body or attachments`);
     } else {
       const foundWritten =
         onServerLedger ||
-        serverInp !== undefined ||
+        serverInpMatch !== undefined ||
         onDesktopMsg ||
-        DEVICES.some((d) => {
+        onDesktopDraft ||
+        allowedDevices.some((d) => {
           const dev = w.devices[d];
           return (
-            dev.held.some((h) => h.messageId === m) ||
-            dev.returned.some((r) => r.messageId === m) ||
-            dev.copies.some((cp) => cp.returned.some((r) => r.messageId === m)) ||
+            dev.held.some((h) => candidateIds.includes(h.messageId)) ||
+            dev.returned.some((r) => candidateIds.includes(r.messageId)) ||
+            dev.copies.some((cp) => cp.returned.some((r) => candidateIds.includes(r.messageId))) ||
             dev.ops.some(
               (o) =>
                 !o.closed &&
-                (((o.kind === 'createTask' || o.kind === 'followUp') && o.messageId === m) ||
-                  (o.pkg?.rows ?? []).some((r) => r.messageId === m)),
+                (((o.kind === 'createTask' || o.kind === 'followUp') && o.messageId !== null && candidateIds.includes(o.messageId)) ||
+                  (o.pkg?.rows ?? []).some((r) => candidateIds.includes(r.messageId))),
             ) ||
-            dev.messages.some((x) => x.messageId === m && x.mark === 'notRun')
+            dev.messages.some((x) => candidateIds.includes(x.messageId) && x.mark === 'notRun')
           );
         });
       if (foundWritten) continue;
-    }
-
-    // Check whether the user explicitly deleted or replaced this content everywhere it lived.
-    const deviceGaveUp = (d: DeviceId): boolean =>
-      w.devices[d].gone.includes(m) || s.revocations.some((r) => r.device === d && r.messageId === m);
-    const anyDeviceGaveUp = DEVICES.some(deviceGaveUp);
-    const handedToOtherWhoGaveUp = (d: DeviceId): boolean =>
-      DEVICES.some(
-        (other) =>
-          other !== d &&
-          w.devices[other].gone.includes(m) &&
-          !inSavedCopy(w.devices[d], m) &&
-          !w.devices[d].returned.some((r) => r.messageId === m) &&
-          !w.devices[d].held.some((h) => h.messageId === m),
-      );
-    const otherDeviceStillWrote = DEVICES.some(
-      (d) => w.devices[d].wrote.includes(m) && !deviceGaveUp(d) && !w.devices[d].erased && !handedToOtherWhoGaveUp(d),
-    );
-    const serverDeletedOrRevoked =
-      c.writer.at === 'deleted' ||
-      c.writer.at === 'none' ||
-      (!c.inputs.some((i) => i.messageId === m && i.state !== 'withdrawn' && !(i.state === 'handed' && i.received)) &&
-        !c.ledger.includes(m)) ||
-      s.revocations.some((r) => r.messageId === m) ||
-      c.revokedInputs.some((r) => r.messageId === m && r.revoke !== 'committed');
-    if (anyDeviceGaveUp && !otherDeviceStillWrote && serverDeletedOrRevoked) continue;
-    if (w.deletedEpoch === s.epoch && c.writer.at === 'deleted') continue;
-
-    if (item.kind === 'unfinishedInput') {
-      problems.push(`I14: at rest unfinished input ${m} from before data-line change ${item.changeAt} is missing its body or attachments`);
-    } else {
       problems.push(`I14: at rest user-written message ${m} from before data-line change ${item.changeAt} cannot be found`);
     }
   }
@@ -2070,7 +2836,7 @@ export function candidates(w: World, options: ExploreOptions): Action[] {
       dev.held.some((h) => h.state === 'dispatching') ||
       dev.ops.some((o) => !o.closed && o.kind === 'localRun') ||
       dev.copies.some((cp) => cp.running !== null);
-    if (dev.copy === null && dev.ops.length === 0 && dev.messages.length === 0) {
+    if (dev.copy === null && !dev.ops.some((o) => !o.closed && o.conversationId === 'this') && dev.messages.length === 0) {
       list.push({ t: 'create', d }, { t: 'create', d, attach: true });
     }
     if (hasOpen) {
@@ -2100,7 +2866,12 @@ export function candidates(w: World, options: ExploreOptions): Action[] {
     }
     if (hasLocalWork) list.push({ t: 'localStart', d }, { t: 'localClose', d }, { t: 'localFinish', d });
     list.push({ t: 'quit', d });
-    for (const i of dev.copy?.inputs ?? []) if (i.mine) list.push({ t: 'returnInput', d, messageId: i.messageId });
+    for (const i of dev.copy?.inputs ?? []) {
+      if (i.mine) list.push({ t: 'returnInput', d, messageId: i.messageId });
+      if (i.state === 'interrupted') {
+        list.push({ t: 'resendInterrupted', d, messageId: i.messageId }, { t: 'dropInterrupted', d, messageId: i.messageId });
+      }
+    }
     for (const m of dev.messages) if (m.attachments) list.push({ t: 'moveOriginal', d, messageId: m.messageId });
     if (room) for (const t of ['drive', 'driveUpload', 'list', 'read', 'mirror', 'reclaimHere'] as const) list.push({ t, d });
     list.push({ t: 'connect', d, to: 'off' }, { t: 'connect', d, to: 'home' });
@@ -2242,13 +3013,13 @@ export function explore(
     const ok = checkHere ? inspect(world, h, start, []) : check(world).length === 0;
     if (ok && depth > 0) frontier.push({ world, start, path: [] });
   });
-  for (let level = 0; level < depth && kinds.size < limit; level += 1) {
+  for (let level = 0; level < depth && (level + 1 <= splitAt || kinds.size < limit); level += 1) {
     const current = frontier;
     frontier = [];
     const nextDepth = level + 1;
     const last = nextDepth === depth;
     let branch = 0;
-    for (let i = 0; i < current.length && kinds.size < limit; i += 1) {
+    for (let i = 0; i < current.length && (nextDepth <= splitAt || kinds.size < limit); i += 1) {
       // Each state is let go once its successors are made.
       const entry = current[i]!;
       current[i] = null;

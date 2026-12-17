@@ -227,13 +227,23 @@ function deviceView(dev: Device): DeviceView {
       files: h.files,
       handoff: h.handoff,
     })),
-    returned: dev.returned.map((r) => ({ messageId: r.messageId, attachments: r.attachments, attachmentsComplete: r.attachmentsComplete })),
+    returned: dev.returned.map((r) => ({
+      messageId: r.messageId,
+      attachments: r.attachments,
+      attachmentsComplete: r.attachmentsComplete,
+      mayHaveRun: r.mayHaveRun,
+    })),
     messages: dev.messages.map((m) => ({ messageId: m.messageId, mark: m.mark })),
     lastMessage: dev.lastMessageId ?? (dev.messages.length === 0 ? null : dev.messages[dev.messages.length - 1].messageId),
     copies: dev.copies.map((cp) => ({
       id: cp.id,
       ledger: [...cp.ledger],
-      returned: cp.returned.map((r) => ({ messageId: r.messageId, attachments: r.attachments, attachmentsComplete: r.attachmentsComplete })),
+      returned: cp.returned.map((r) => ({
+        messageId: r.messageId,
+        attachments: r.attachments,
+        attachmentsComplete: r.attachmentsComplete,
+        mayHaveRun: r.mayHaveRun,
+      })),
       running: cp.running ? { ...cp.running } : null,
       goalPaused: cp.goalPaused,
     })),
@@ -252,6 +262,7 @@ function deviceView(dev: Device): DeviceView {
             inputs: copy.inputs.map((i) => ({ messageId: i.messageId, state: i.state, content: i.content, sourceKind: i.sourceKind })),
             run: copy.run,
             goal: copy.goal,
+            paused: copy.paused,
             installedPackage: copy.installedPackage,
           },
     reading: reading === null ? null : { received: reading.received, chunks: reading.snapshot.chunks, version: reading.snapshot.version },
@@ -284,9 +295,29 @@ export function viewOf(w: World): WorldView {
     };
   }
   const order = [...c.inputs].sort((a, b) => a.position - b.position).map((i) => i.messageId);
+  const spawned: WorldView['server']['spawned'] = {};
+  const spawnedLedgers: string[][] = [];
+  const spawnedFreshStarts: Record<string, number> = {};
+  for (const [convId, sc] of Object.entries(s.spawned)) {
+    const scOrder = [...sc.inputs].sort((a, b) => a.position - b.position).map((i) => i.messageId);
+    spawned[convId] = { writer: sc.writer, ledger: [...sc.ledger], inputOrder: scOrder, paused: sc.paused };
+    spawnedLedgers.push([...sc.ledger]);
+    for (const i of sc.inputs) {
+      spawnedFreshStarts[i.messageId] = (spawnedFreshStarts[i.messageId] ?? 0) + i.launches.filter((l) => l.mode === 'new').length;
+    }
+  }
   const starts: Record<string, number> = {};
-  const ids = new Set([...Object.keys(inputs), ...DEVICES.flatMap((d) => Object.keys(w.devices[d].execs))]);
-  for (const id of ids) starts[id] = (inputs[id]?.freshStarts ?? 0) + DEVICES.reduce((n, d) => n + (w.devices[d].execs[id] ?? 0), 0);
+  const ids = new Set([
+    ...Object.keys(inputs),
+    ...Object.keys(spawnedFreshStarts),
+    ...DEVICES.flatMap((d) => Object.keys(w.devices[d].execs)),
+  ]);
+  for (const id of ids) {
+    starts[id] =
+      (inputs[id]?.freshStarts ?? 0) +
+      (spawnedFreshStarts[id] ?? 0) +
+      DEVICES.reduce((n, d) => n + (w.devices[d].execs[id] ?? 0), 0);
+  }
   return {
     answer: w.lastAnswer,
     network: { requests: w.requests.map((r) => ({ from: r.from, kind: r.body.kind })), replies: w.replies.map((r) => ({ to: r.to, kind: r.request.kind })) },
@@ -305,6 +336,8 @@ export function viewOf(w: World): WorldView {
       goal: c.goal,
       goalTurns: c.goalTurns,
       paused: c.paused,
+      spawned,
+      spawnedLedgers,
       commands: c.requests.map((r) => r.kind),
       uploads: s.uploads.map((u) => ({ conversation: u.conversation, messageId: u.messageId, used: u.used })),
       otherFiles: s.folder.filter((f) => f.conversation === 'other').map((f) => f.put),

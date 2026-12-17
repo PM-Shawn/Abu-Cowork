@@ -2,9 +2,9 @@ import { expect, it } from 'vitest';
 import { describeFailures } from '../world.ts';
 import { searchShard } from './searches.ts';
 
-// About 34 s alone on the development machine (2026-12-17); the timeout leaves room for parallel runs.
-it('holds the invariants after every sequence of up to 4 steps that may change the data line (part 1 of 11)', { timeout: 180_000 }, () => {
+// About 40 s alone on the development machine (2026-12-17); the timeout leaves room for parallel runs.
+it('holds the invariants after every sequence of up to 4 steps that may change the data line (part 1 of 15)', { timeout: 180_000 }, () => {
   const result = searchShard('dataLines', 1);
   expect(describeFailures(result)).toEqual([]);
-  expect(result.checked).toBeGreaterThan(91_000);
+  expect(result.checked).toBeGreaterThan(93_000);
 });

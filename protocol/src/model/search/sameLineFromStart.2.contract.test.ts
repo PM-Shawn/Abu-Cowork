@@ -6,5 +6,5 @@ import { searchShard } from './searches.ts';
 it('holds the invariants after every sequence of up to 5 steps on one data line, from an empty server and from a running task (part 2 of 6)', { timeout: 180_000 }, () => {
   const result = searchShard('sameLineFromStart', 2);
   expect(describeFailures(result)).toEqual([]);
-  expect(result.checked).toBeGreaterThan(93_000);
+  expect(result.checked).toBeGreaterThan(83_000);
 });

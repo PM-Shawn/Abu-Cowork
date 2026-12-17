@@ -16,6 +16,7 @@ export type InputState =
   | 'queued'
   | 'preparing'
   | 'started'
+  | 'interrupted'
   | 'done'
   | 'offered'
   | 'handed'
@@ -123,8 +124,10 @@ export interface ClosedMove {
 export type RevokeMode = 'ifNotCommitted' | 'always';
 
 export type Command =
-  | { kind: 'create'; requestId: string; messageId: string; digest: string; attachments: boolean }
+  | { kind: 'create'; requestId: string; conversationId?: string; messageId: string; digest: string; attachments: boolean }
   | { kind: 'send'; requestId: string; messageId: string; digest: string; attachments: boolean; large: boolean }
+  | { kind: 'resendInterrupted'; requestId: string; targetMessageId: string; messageId: string }
+  | { kind: 'dropInterrupted'; requestId: string; messageId: string }
   | {
       kind: 'toCloud';
       requestId: string;
@@ -163,10 +166,10 @@ export type CommandKind = Command['kind'];
 export type PlainRequest =
   | { kind: 'inputsReceived'; handoff: string; messageIds: string[] }
   | { kind: 'attachmentsGet'; handoff: string; messageId: string }
-  | { kind: 'result'; requestId: string; messageId: string | null }
+  | { kind: 'result'; requestId: string; conversationId?: string; messageId: string | null }
   | { kind: 'pending'; moveRequestId: string }
-  | { kind: 'uploadBegin'; beginRequestId: string; messageId: string | null }
-  | { kind: 'uploadRelease'; beginRequestId: string }
+  | { kind: 'uploadBegin'; beginRequestId: string; conversationId?: string; messageId: string | null }
+  | { kind: 'uploadRelease'; beginRequestId: string; conversationId?: string }
   | { kind: 'backupSaved'; backupId: string }
   | { kind: 'mirror'; ledger: string[] }
   | { kind: 'list' }
@@ -195,6 +198,7 @@ export interface Now {
   // `callerStale` and `stale`: the position is on a device and no longer valid there.
   writer: 'caller' | 'cloud' | 'other' | 'callerStale' | 'stale' | 'none';
   fromBackup: boolean;
+  paused: boolean;
   deleted: boolean;
 }
 
@@ -271,7 +275,7 @@ export type Answer =
     }
   | { type: 'pending'; stage: MoveStage; content: PackageContent | null }
   | { type: 'upload'; result: 'ok' | 'alreadyHandled' | 'released' | 'taken' }
-  | { type: 'ack'; accepted: boolean }
+  | { type: 'ack'; accepted: boolean; contentRevision?: number }
   | { type: 'file'; found: boolean }
   | { type: 'list'; exists: boolean; now: Now }
   | { type: 'chunk'; snapshot: Snapshot; last: boolean };
@@ -326,8 +330,8 @@ export interface Conversation {
 export interface Upload {
   beginRequestId: string;
   device: Holder;
-  // The conversation the upload belongs to; `other` shares the cloud folder and the upload quota.
-  conversation: 'this' | 'other';
+  // The conversation the upload belongs to: `this`, `other`, or a newly spawned cloud conversation id.
+  conversation: string;
   messageId: string | null;
   used: boolean;
   at: number;
@@ -335,7 +339,7 @@ export interface Upload {
 
 /** A file in the shared cloud folder, with the upload that put it there. */
 export interface FolderFile {
-  conversation: 'this' | 'other';
+  conversation: string;
   put: string;
 }
 
@@ -357,6 +361,7 @@ export interface Receipt {
 
 export interface Saved {
   conv: Conversation;
+  spawned: Record<string, Conversation>;
   uploads: Upload[];
   folder: FolderFile[];
 }
@@ -370,6 +375,8 @@ export interface Server {
   // How often each computer was paired; a computer paired again is a new device to the server.
   pairing: Record<DeviceId, number>;
   conv: Conversation;
+  // Cloud conversations created from saved local copies under distinct conversation ids (§2.1.1).
+  spawned: Record<string, Conversation>;
   uploads: Upload[];
   folder: FolderFile[];
   releasedUploads: Array<{ device: Holder; beginRequestId: string }>;
@@ -412,6 +419,8 @@ export type ServerEvent =
 export type OpKind =
   | 'createTask'
   | 'followUp'
+  | 'resendInterrupted'
+  | 'dropInterrupted'
   | 'toCloud'
   | 'toDevice'
   | 'stopTask'
@@ -471,6 +480,8 @@ export interface Package {
 export interface Op {
   id: string;
   kind: OpKind;
+  conversationId: string;
+  copyId: string | null;
   epoch: number;
   pairing: number;
   requestId: string;
@@ -516,6 +527,7 @@ export interface Returned {
   messageId: string;
   attachments: boolean;
   attachmentsComplete: boolean;
+  mayHaveRun: boolean;
 }
 
 export type MessageMark =
@@ -558,15 +570,31 @@ export interface Copy {
   locationRevision: number;
   ledger: string[];
   inputs: SnapshotInput[];
-  // The run the cloud conversation had when the copy was read, and whether a goal is set.
+  // The run the cloud conversation had when the copy was read, whether a goal is set, and whether the cloud queue is paused.
   run: string | null;
   goal: boolean;
+  paused: boolean;
   installedPackage: number | null;
   // A first mirror of this copy has been sent: the server may hold the conversation without this computer having heard so.
   mirrorSent: boolean;
   // Messages this computer gave the cloud conversation, with the version at which the server accepted them, that
   // the copy keeps showing until it has read a version at least as new.
   sent: SentMessage[];
+}
+
+export interface StaleCopy {
+  copy: Copy;
+  targetCopyId: string | null;
+}
+
+export interface RetainedWritable {
+  epoch: number;
+  pairing: number;
+  locationRevision: number;
+  version: { seq: number; contentRevision: number } | null;
+  ledger: string[];
+  held: Held[];
+  goal: boolean;
 }
 
 export interface SentMessage {
@@ -593,6 +621,9 @@ export interface Device {
   // Independent local conversations saved when a data-line or pairing change met unfinished work (§2.1.1).
   copies: SavedCopy[];
   copy: Copy | null;
+  staleCopy: StaleCopy | null;
+  retainedWritable: RetainedWritable | null;
+  retainedHanded: Held[];
   // What this computer last read of the cloud conversation listed beside an unlinked local conversation.
   otherCopy: Copy | null;
   reading: { snapshot: Snapshot; received: number } | null;
@@ -663,15 +694,26 @@ export interface Truth {
   away: string[];
 }
 
-export type GuardKind = 'serverInput' | 'serverLedger' | 'serverGoal' | 'desktopOp' | 'desktopConsent' | 'desktopCopyMsg' | 'desktopDraft';
+export type GuardKind =
+  | 'serverInput'
+  | 'serverLedger'
+  | 'serverGoal'
+  | 'desktopOp'
+  | 'desktopConsent'
+  | 'desktopCopyMsg'
+  | 'desktopDraft'
+  | 'desktopWritableGoal';
 
 export interface LineGuard {
   id: string;
   kind: GuardKind;
   // Which computer saw the data-line change, or null for a server-side change, and the step counter of the change.
   atDevice: DeviceId | null;
+  // When a guarded server input is handed to a computer, that computer continues holding the guard until the user acts on it.
+  holderDevice: DeviceId | null;
   changeAt: number;
   serverEpoch: number;
+  locationRevision: number | null;
   copyId: string | null;
   targetId: string;
   messageId: string | null;
@@ -686,9 +728,19 @@ export interface LineGuard {
 export interface PreChangeContent {
   id: string;
   changeAt: number;
+  serverEpoch: number;
+  ownerDevice: DeviceId | null;
   messageId: string;
   kind: 'unfinishedInput' | 'writtenMessage';
   attachments: boolean;
+  inCloudBefore: boolean;
+  deletedByUser: boolean;
+}
+
+export interface SavedCopySend {
+  messageId: string;
+  copyId: string;
+  originMessageId: string;
 }
 
 export interface World {
@@ -727,6 +779,7 @@ export interface World {
   lineGuards: LineGuard[];
   preChange: PreChangeContent[];
   totalExecs: Record<DeviceId, Record<string, number>>;
+  fromSavedCopy: SavedCopySend[];
 }
 
 export type SyncKind = 'list' | 'read' | 'mirror' | 'reclaim';
@@ -740,6 +793,8 @@ export type Action =
   // the user changes the attached files of a new task that has no answer yet and sends it again
   | { t: 'replaceTask'; d: DeviceId }
   | { t: 'returnInput'; d: DeviceId; messageId: string }
+  | { t: 'resendInterrupted'; d: DeviceId; messageId: string }
+  | { t: 'dropInterrupted'; d: DeviceId; messageId: string }
   | { t: 'deleteConversation'; d: DeviceId }
   | { t: 'toCloud'; d: DeviceId; folder: boolean }
   | { t: 'cancelToCloud'; d: DeviceId }

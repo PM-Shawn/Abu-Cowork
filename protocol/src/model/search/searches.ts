@@ -6,9 +6,12 @@ import {
   backedUpMovedToB,
   backedUpUnconfirmedMove,
   cloudTaskRunning,
+  emptyBackupToCloudRunning,
   heldWithAttachments,
   moveReady,
+  persistedRefusedDelete,
   twoQueued,
+  writableMovedWithHeldAndGoal,
 } from '../scenarios.ts';
 import type { World } from '../types.ts';
 import type { Exploration, ExploreOptions } from '../world.ts';
@@ -52,14 +55,17 @@ export const SEARCHES = {
       backedUpUnconfirmedMove(),
       backedUpActiveGoal(),
       backedUpAttachedQueued(),
+      emptyBackupToCloudRunning(),
+      writableMovedWithHeldAndGoal(),
+      persistedRefusedDelete(),
     ],
     depth: 4,
     options: { maxInFlight: 2, lines: true },
     splitAt: 2,
-    shards: 11,
+    shards: 15,
   },
   // Up to 2 further steps, the data line changing too, after every state the named cases pass through (split at depth 1).
-  afterNamedCases: { starts: namedTrail, depth: 2, options: { maxInFlight: 3, lines: true }, splitAt: 1, shards: 14 },
+  afterNamedCases: { starts: namedTrail, depth: 2, options: { maxInFlight: 3, lines: true }, splitAt: 1, shards: 16 },
 } satisfies Record<string, Search>;
 
 export type SearchName = keyof typeof SEARCHES;

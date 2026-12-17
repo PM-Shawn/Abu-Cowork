@@ -161,3 +161,35 @@ export function backedUpAttachedQueued(): World {
   w = rpc(rpc(w, 'A'), 'A');
   return play(w, ev('backup'));
 }
+
+/** An empty server backup followed by a handed-off cloud run that got its permit and was read by A. */
+export function emptyBackupToCloudRunning(): World {
+  let w = play(localWithHeld(['M1']), ev('backup'), { t: 'toCloud', d: 'A', folder: false });
+  w = rpc(w, 'A');
+  w = play(w, ev('takeSlot'), ev('grant'));
+  return look(w, 'A');
+}
+
+/** A cloud conversation with a queued follow-up and active goal moved back to B with receipt acknowledged. */
+export function writableMovedWithHeldAndGoal(): World {
+  let w = runToEnd(rpc(play(emptyWorld(), { t: 'create', d: 'A' }), 'A'));
+  w = look(w, 'A');
+  w = rpc(play(w, { t: 'followUp', d: 'A', attach: false }), 'A');
+  w = play(w, raw('A', { kind: 'goalSet', requestId: 'g0', messageId: 'AG0' }), raw('A', { kind: 'pause', requestId: 'p0' }));
+  w = look(w, 'B');
+  w = play(rpc(play(w, { t: 'moveBack', d: 'B' }), 'B'), ev('moveReady'));
+  w = rpc(rpc(rpc(w, 'B'), 'B'), 'B');
+  return w;
+}
+
+/** A conversation moved to B while A holds a local draft and a deleteConversation record with a persisted refused conclusion. */
+export function persistedRefusedDelete(): World {
+  let w = runToEnd(rpc(play(emptyWorld(), { t: 'create', d: 'A' }), 'A'));
+  w = look(w, 'A');
+  w = play(w, { t: 'followUp', d: 'A', attach: false }, { t: 'returnOp', d: 'A' });
+  w = look(w, 'B');
+  w = play(rpc(play(w, { t: 'moveBack', d: 'B' }), 'B'), ev('moveReady'));
+  w = rpc(rpc(w, 'B'), 'B');
+  const asked = ask(play(w, { t: 'deleteConversation', d: 'A' }), 'A');
+  return play(asked, { t: 'replyQuit', n: asked.replies.length - 1 });
+}

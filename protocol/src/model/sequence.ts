@@ -109,9 +109,12 @@ export interface ServerView {
   goal: 'none' | 'set' | 'met';
   goalTurns: number;
   paused: boolean;
+  // Cloud conversations created from saved local copies, keyed by their conversation id, and their ledgers in creation order.
+  spawned: Record<string, { writer: Writer; ledger: string[]; inputOrder: string[]; paused: boolean }>;
+  spawnedLedgers: string[][];
   // The kinds of the commands the server recorded, in order.
   commands: CommandKind[];
-  uploads: Array<{ conversation: 'this' | 'other'; messageId: string | null; used: boolean }>;
+  uploads: Array<{ conversation: string; messageId: string | null; used: boolean }>;
   // The files of another conversation in the shared cloud folder, by the upload that put each there.
   otherFiles: string[];
   // The input whose registered write is not committed yet.
@@ -161,6 +164,7 @@ export interface DeviceView {
     inputs: Array<{ messageId: string; state: InputState; content: boolean; sourceKind: SourceKind | null }>;
     run: string | null;
     goal: boolean;
+    paused: boolean;
     installedPackage: number | null;
   } | null;
   reading: { received: number; chunks: number; version: { seq: number; contentRevision: number } } | null;

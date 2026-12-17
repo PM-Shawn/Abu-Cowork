@@ -19,7 +19,7 @@ describe('the cloud conversation model, named cases', () => {
     });
   }
 
-  it('has a case for each of C1–C35, the sixteen findings, the counterexamples of the sixth and eighth reviews, the phase A search, both UX reviews, the second round of the eighth review and the freeze rule', () => {
+  it('has a case for each of C1–C35, the sixteen findings, the counterexamples of the sixth and eighth reviews, the phase A search, both UX reviews, the second round of the eighth review, the freeze cases and the copy rule', () => {
     const names = CASES.map((c) => c.name);
     const prefixes = [
       ...Array.from({ length: 35 }, (_, n) => `C${n + 1}:`),
@@ -35,6 +35,7 @@ describe('the cloud conversation model, named cases', () => {
       ...Array.from({ length: 4 }, (_, n) => `UX2-${n + 1}:`),
       ...Array.from({ length: 10 }, (_, n) => `R82-${n + 1}:`),
       ...Array.from({ length: 23 }, (_, n) => `FZ-${n + 1}:`),
+      ...Array.from({ length: 12 }, (_, n) => `CP-${n + 1}:`),
     ];
     for (const prefix of prefixes) expect(names.some((name) => name.startsWith(prefix)), prefix).toBe(true);
   });
@@ -51,14 +52,14 @@ describe('the cloud conversation model, named cases', () => {
   it('covers the exact same set of reached states across shards as an unsharded search', () => {
     const starts = [emptyWorld(), cloudTaskRunning()];
     const base = { maxInFlight: 2, lines: true, settleDepth: 2, collectReached: true };
-    const full = explore(starts, 2, base);
+    const full = explore(starts, 3, base);
     expect(full.failures).toEqual([]);
     expect(full.reached!.size).toBeGreaterThan(100);
     for (const splitAt of [1, 2] as const) {
       const union = new Set<number>();
       const count = 3;
       for (let index = 0; index < count; index += 1) {
-        const part = explore(starts, 2, { ...base, shard: { index, count, splitAt } });
+        const part = explore(starts, 3, { ...base, shard: { index, count, splitAt } });
         expect(part.failures).toEqual([]);
         for (const h of part.reached!) union.add(h);
       }

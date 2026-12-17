@@ -96,12 +96,12 @@ export function cloudTaskRunning(): World {
 /** A conversation of A with the given messages waiting to run on this computer; those in `attached` carry attachment files. */
 export function localWithHeld(messageIds: string[], attached: string[] = []): World {
   const w = clone(emptyWorld());
+  w.attached = [...attached];
   w.devices.A.copy = ownCopy();
   w.devices.A.held = messageIds.map((messageId) => ({
     messageId,
     state: 'held',
     auto: true,
-    frozen: false,
     acknowledged: true,
     registered: false,
     finalized: false,
@@ -135,4 +135,29 @@ export function backedUpMovedToB(): World {
   const done = play(runToEnd(rpc(play(emptyWorld(), { t: 'create', d: 'A' }), 'A')), ev('backup'));
   const ready = play(rpc(play(look(done, 'B'), { t: 'moveBack', d: 'B' }), 'B'), ev('moveReady'));
   return rpc(rpc(ready, 'B'), 'B');
+}
+
+/** A cloud conversation with a queued follow-up moved back to B before receipt confirmation, with a backup taken. */
+export function backedUpUnconfirmedMove(): World {
+  let w = runToEnd(rpc(play(emptyWorld(), { t: 'create', d: 'A' }), 'A'));
+  w = rpc(play(w, raw('A', { kind: 'pause', requestId: 'p0' }), { t: 'followUp', d: 'A', attach: false }), 'A');
+  w = look(w, 'B');
+  w = play(rpc(play(w, { t: 'moveBack', d: 'B' }), 'B'), ev('moveReady'));
+  w = rpc(rpc(w, 'B'), 'B');
+  return play(w, ev('backup'));
+}
+
+/** A cloud conversation with an active goal that finished its initial turn and was backed up. */
+export function backedUpActiveGoal(): World {
+  let w = runToEnd(rpc(play(emptyWorld(), { t: 'create', d: 'A' }), 'A'));
+  w = runToEnd(play(w, raw('A', { kind: 'goalSet', requestId: 'g0', messageId: 'Gm0' })));
+  return play(w, ev('backup'));
+}
+
+/** A cloud conversation with an attached queued follow-up backed up on the server. */
+export function backedUpAttachedQueued(): World {
+  let w = runToEnd(rpc(play(emptyWorld(), { t: 'create', d: 'A' }), 'A'));
+  w = play(w, raw('A', { kind: 'pause', requestId: 'p0' }), { t: 'followUp', d: 'A', attach: true });
+  w = rpc(rpc(w, 'A'), 'A');
+  return play(w, ev('backup'));
 }

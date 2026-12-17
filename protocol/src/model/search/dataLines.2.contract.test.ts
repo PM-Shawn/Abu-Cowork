@@ -3,8 +3,8 @@ import { describeFailures } from '../world.ts';
 import { searchShard } from './searches.ts';
 
 // About 35 s alone on the development machine (2026-12-17); the timeout leaves room for parallel runs.
-it('holds the invariants after every sequence of up to 4 steps that may change the data line (part 2 of 5)', { timeout: 180_000 }, () => {
+it('holds the invariants after every sequence of up to 4 steps that may change the data line (part 2 of 11)', { timeout: 180_000 }, () => {
   const result = searchShard('dataLines', 2);
   expect(describeFailures(result)).toEqual([]);
-  expect(result.checked).toBeGreaterThan(96_000);
+  expect(result.checked).toBeGreaterThan(91_000);
 });

@@ -54,8 +54,6 @@ export interface Input {
   // The computer that handed it to the cloud held it for the user to send on: it stays unstarted until a
   // user continues the conversation.
   waits: boolean;
-  // Frozen by a data-line change or device removal until a user decides on the conversation or input.
-  frozen: boolean;
   // Whether the input was unstarted before it was handed to a computer.
   wasUnstarted: boolean;
   // The committed writes of the input's run, and every launch of a worker for it on this data line.
@@ -103,9 +101,8 @@ export interface Move {
   stage: 'preparing' | 'ready';
   packageVersion: number | null;
   manifest: GivenInput[];
-  // The inputs of the manifest that were unstarted or frozen; a move that does not complete restores those flags.
+  // The inputs of the manifest that were unstarted; a move that does not complete restores that state.
   unstarted: string[];
-  frozen: string[];
   ledger: string[];
   // The inputs outside the message file that the copy keeps showing, and the goal.
   inputs: SnapshotInput[];
@@ -228,6 +225,7 @@ export interface SnapshotInput {
   content: boolean;
   attachments: boolean;
   large: boolean;
+  waits: boolean;
 }
 
 export interface Snapshot {
@@ -446,7 +444,6 @@ export interface Held {
   messageId: string;
   state: 'held' | 'dispatching';
   auto: boolean;
-  frozen: boolean;
   // Whether receipt of a handed input has been confirmed to the server; true from the start for a local message.
   acknowledged: boolean;
   registered: boolean;
@@ -484,10 +481,6 @@ export interface Op {
   closed: boolean;
   // The answer saved by the write that concluded the record, until the record is closed.
   conclusion: { request: Request; answer: Answer } | null;
-  // Frozen by a data-line or pairing change until the user decides on this record.
-  frozen: boolean;
-  // Read-only status fetched on the record's original data line while frozen.
-  knownResult: Extract<Answer, { type: 'result' }> | null;
   // revoke
   targetOp: string | null;
   targetKind: 'input' | 'toCloud' | 'toDevice' | null;
@@ -513,10 +506,8 @@ export interface Op {
   ids: string[];
   // localRun
   finalized: boolean;
-  // what the user chose while the record was off its data line
+  // What the user chose when running here while disconnected on the same data line.
   resolved: string | null;
-  // Earlier post-freeze resolution remembered if a follow-up revoke itself freezes on a second data-line change.
-  priorResolved: string | null;
   // Ghost: the data line of the copy the user acted on.
   basis: number | null;
 }
@@ -547,6 +538,14 @@ export interface LocalMessage {
   large: boolean;
 }
 
+export interface SavedCopy {
+  id: string;
+  ledger: string[];
+  returned: Returned[];
+  running: { messageId: string; attachments: boolean; state: 'permit' | 'running'; finalized: boolean } | null;
+  goalPaused: boolean;
+}
+
 export interface Copy {
   linked: boolean;
   // The copy goes on as a conversation of this computer alone, under an id of its own.
@@ -555,8 +554,6 @@ export interface Copy {
   epoch: number | null;
   pairing: number;
   writable: boolean;
-  // A writable state based on an earlier data line or pairing, frozen until the user decides.
-  frozenWritable: boolean;
   version: { seq: number; contentRevision: number } | null;
   locationRevision: number;
   ledger: string[];
@@ -578,20 +575,6 @@ export interface SentMessage {
   label: 'message' | 'waiting';
 }
 
-export interface PendingCheck {
-  requestId: string;
-  messageId: string;
-  kind: 'createTask' | 'followUp';
-  epoch: number;
-  pairing: number;
-}
-
-export interface DecisionEntry {
-  kind: 'op' | 'held' | 'returned' | 'copy' | 'server';
-  id: string;
-  choices: string[];
-}
-
 export interface Device {
   id: DeviceId;
   conn: 'home' | 'away' | 'off';
@@ -605,9 +588,10 @@ export interface Device {
   ops: Op[];
   held: Held[];
   returned: Returned[];
-  frozenReturned: string[];
-  pendingChecks: PendingCheck[];
   messages: LocalMessage[];
+  lastMessageId: string | null;
+  // Independent local conversations saved when a data-line or pairing change met unfinished work (§2.1.1).
+  copies: SavedCopy[];
   copy: Copy | null;
   // What this computer last read of the cloud conversation listed beside an unlinked local conversation.
   otherCopy: Copy | null;
@@ -679,26 +663,32 @@ export interface Truth {
   away: string[];
 }
 
-export type FrozenKind = 'op' | 'held' | 'returned' | 'consent' | 'copy' | 'serverInput' | 'serverConv';
+export type GuardKind = 'serverInput' | 'serverLedger' | 'serverGoal' | 'desktopOp' | 'desktopConsent' | 'desktopCopyMsg' | 'desktopDraft';
 
-export interface FrozenItem {
+export interface LineGuard {
   id: string;
-  kind: FrozenKind;
-  device: DeviceId | null;
+  kind: GuardKind;
+  // Which computer saw the data-line change, or null for a server-side change, and the step counter of the change.
+  atDevice: DeviceId | null;
+  changeAt: number;
+  serverEpoch: number;
+  copyId: string | null;
   targetId: string;
   messageId: string | null;
-  handoff: string | null;
-  frozenAtEpoch: number;
-  frozenAtPairing: number;
-  launchesAtFreeze: number;
-  execsAtFreeze: number;
-  ledgerAtFreeze: string[];
-  opKind: OpKind | null;
-  opEpoch: number | null;
-  opPairing: number | null;
-  opAsked: boolean;
-  decision: string | null;
-  revokedAfterDecision: boolean;
+  hadAttachments: boolean;
+  launchesAtChange: number;
+  execsAtChange: number;
+  goalInputsAtChange: number;
+  goalTurnsAtChange: number;
+  acted: boolean;
+}
+
+export interface PreChangeContent {
+  id: string;
+  changeAt: number;
+  messageId: string;
+  kind: 'unfinishedInput' | 'writtenMessage';
+  attachments: boolean;
 }
 
 export interface World {
@@ -711,25 +701,31 @@ export interface World {
   deletedEpoch: number | null;
   violations: string[];
   lastAnswer: Answer | null;
-  // Ghost: every message written with attachments, every request a computer ever sent, what the snapshot
-  // each computer is reading has to give it, and what each package made has to give, by `${device}:${move request}:${package version}`.
+  // Ghost: every message written with attachments, every message ever committed to a server message file, every
+  // request a computer ever sent, what the snapshot each computer is reading has to give it, and what each
+  // package made has to give, by `${device}:${move request}:${package version}`.
   attached: string[];
+  everInLedger: string[];
   history: Envelope[];
   truths: Record<DeviceId, Truth | null>;
   packages: Record<string, Truth>;
   // Ghost: every message the server answered a revoke of with `withdrawn` or `neverReceived`. The answer holds
   // across restores, so the record is kept outside the server's data.
   promised: string[];
-  // Ghost: the goal waits for the user. Set when a stop is accepted while the goal is set, and when the message
-  // that set the goal is withdrawn, handed over or ends unstarted; cleared by an accepted send, goal or continue.
+  // Ghost: the goal waits for the user. Set when a stop is accepted while the goal is set, when a backup with an
+  // active goal is restored, and when the message that set the goal is withdrawn, handed over or ends unstarted;
+  // cleared by an accepted send, goal or continue.
   goalWaits: boolean;
   // Ghost: messages that wait for the user to send them on. `waitHeld`: held on a computer not to run by
   // themselves, released by the user's dispatch of the message or an accepted continue. `waitPaused`: queued
   // while the cloud conversation is paused, released by an accepted send, goal, continue or handoff to the cloud.
   waitHeld: string[];
   waitPaused: string[];
-  // Ghost (I13): every item frozen by a data-line or pairing change, when it froze, and the user's decision since.
-  frozen: FrozenItem[];
+  // Ghost (I13, I14): items started before each data-line change, and unfinished inputs or written messages to
+  // account for at rest after each data-line change.
+  changeSeq: number;
+  lineGuards: LineGuard[];
+  preChange: PreChangeContent[];
   totalExecs: Record<DeviceId, Record<string, number>>;
 }
 
@@ -753,14 +749,13 @@ export type Action =
   | { t: 'loseFolder'; d: DeviceId }
   | { t: 'stop'; d: DeviceId }
   | { t: 'heldToReturned'; d: DeviceId }
-  | { t: 'sendReturned'; d: DeviceId }
+  | { t: 'sendReturned'; d: DeviceId; to?: 'local' | 'cloud' }
   | { t: 'dropReturned'; d: DeviceId }
+  | { t: 'deleteCopy'; d: DeviceId }
   | { t: 'moveOriginal'; d: DeviceId; messageId: string }
   | { t: 'retryUpload'; d: DeviceId }
   | { t: 'saveBackup'; d: DeviceId }
   | { t: 'backupWritten'; d: DeviceId }
-  | { t: 'resolve'; d: DeviceId; opId: string; choice: string }
-  | { t: 'resolveCopy'; d: DeviceId; choice: 'keepLocal' | 'useCloud' }
   | { t: 'dispatchHeld'; d: DeviceId }
   | { t: 'localStart'; d: DeviceId }
   | { t: 'localFinish'; d: DeviceId }

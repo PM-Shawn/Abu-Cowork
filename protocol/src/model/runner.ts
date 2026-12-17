@@ -1,5 +1,5 @@
 import { expect } from 'vitest';
-import { decisionsOf, inSidebar, otherShownMessages, shownMessages } from './desktop.ts';
+import { inSidebar, otherShownMessages, shownMessages } from './desktop.ts';
 import { localWithHeld } from './scenarios.ts';
 import type { Act, DeviceView, Expectation, OpView, Sequence, Start, Step, WorldView } from './sequence.ts';
 import { valueAt } from './sequence.ts';
@@ -166,18 +166,14 @@ class Runner {
   }
 }
 
-/** The action with the ids its labels stand for, and a choice off the data line given the record's id. */
+/** The action with the ids its labels stand for. */
 function resolveAct(line: Line, a: Act): Action {
-  const resolved = mapStrings(a, (s) => {
+  return mapStrings(a, (s) => {
     if (!s.startsWith('$')) return s;
     const id = line.labels.get(s);
     if (id === undefined) throw new Error(`no id is bound to ${s}`);
     return id;
   });
-  if (resolved.t !== 'resolve') return resolved;
-  const op = line.w.devices[resolved.d].ops.find((o) => !o.closed && o.kind === resolved.op && o.resolved === null);
-  if (!op) throw new Error(`${resolved.d} has no open ${resolved.op} record to resolve`);
-  return { t: 'resolve', d: resolved.d, opId: op.id, choice: resolved.choice };
 }
 
 function mapStrings<T>(value: T, f: (s: string) => string): T {
@@ -201,7 +197,6 @@ function opView(o: Op): OpView {
     requestId: o.requestId,
     beginRequestId: o.beginRequestId,
     seen: o.seen,
-    frozen: o.frozen,
     uploaded: o.uploaded,
     packageVersion: o.content === null ? null : o.content.packageVersion,
     manifest: o.content === null ? null : o.content.manifest,
@@ -227,7 +222,6 @@ function deviceView(dev: Device): DeviceView {
       messageId: h.messageId,
       state: h.state,
       auto: h.auto,
-      frozen: h.frozen,
       acknowledged: h.acknowledged,
       attachments: h.attachments,
       files: h.files,
@@ -235,10 +229,16 @@ function deviceView(dev: Device): DeviceView {
     })),
     returned: dev.returned.map((r) => ({ messageId: r.messageId, attachments: r.attachments, attachmentsComplete: r.attachmentsComplete })),
     messages: dev.messages.map((m) => ({ messageId: m.messageId, mark: m.mark })),
-    lastMessage: dev.messages.length === 0 ? null : dev.messages[dev.messages.length - 1].messageId,
+    lastMessage: dev.lastMessageId ?? (dev.messages.length === 0 ? null : dev.messages[dev.messages.length - 1].messageId),
+    copies: dev.copies.map((cp) => ({
+      id: cp.id,
+      ledger: [...cp.ledger],
+      returned: cp.returned.map((r) => ({ messageId: r.messageId, attachments: r.attachments, attachmentsComplete: r.attachmentsComplete })),
+      running: cp.running ? { ...cp.running } : null,
+      goalPaused: cp.goalPaused,
+    })),
     shown: shownMessages(dev),
     otherShown: otherShownMessages(dev),
-    decisions: decisionsOf(dev),
     inSidebar: inSidebar(dev),
     copy:
       copy === null
@@ -247,7 +247,6 @@ function deviceView(dev: Device): DeviceView {
             linked: copy.linked,
             detached: copy.detached,
             writable: copy.writable,
-            frozenWritable: copy.frozenWritable,
             version: copy.version,
             ledger: [...copy.ledger],
             inputs: copy.inputs.map((i) => ({ messageId: i.messageId, state: i.state, content: i.content, sourceKind: i.sourceKind })),
@@ -279,7 +278,6 @@ export function viewOf(w: World): WorldView {
       hasBody: i.hasBody,
       attachments: i.attachments,
       waits: i.waits,
-      frozen: i.frozen,
       sourceKind: i.sourceKind,
       launches: i.launches.map((l) => l.mode),
       freshStarts: i.launches.filter((l) => l.mode === 'new').length,

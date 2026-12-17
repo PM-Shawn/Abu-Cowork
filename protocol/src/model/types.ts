@@ -54,6 +54,10 @@ export interface Input {
   // The computer that handed it to the cloud held it for the user to send on: it stays unstarted until a
   // user continues the conversation.
   waits: boolean;
+  // Frozen by a data-line change or device removal until a user decides on the conversation or input.
+  frozen: boolean;
+  // Whether the input was unstarted before it was handed to a computer.
+  wasUnstarted: boolean;
   // The committed writes of the input's run, and every launch of a worker for it on this data line.
   steps: number;
   launches: Launch[];
@@ -85,9 +89,10 @@ export interface GivenInput {
   skipped: boolean;
 }
 
-/** An input handed to a computer and not received yet, with the handover that gave it. */
+/** An input handed to a computer and not received yet, with its body, attachment flag and handover id. */
 export interface HandedInput {
   messageId: string;
+  content: boolean;
   attachments: boolean;
   handoff: string;
 }
@@ -98,8 +103,9 @@ export interface Move {
   stage: 'preparing' | 'ready';
   packageVersion: number | null;
   manifest: GivenInput[];
-  // The inputs of the manifest that were unstarted; a move that does not complete leaves them unstarted.
+  // The inputs of the manifest that were unstarted or frozen; a move that does not complete restores those flags.
   unstarted: string[];
+  frozen: string[];
   ledger: string[];
   // The inputs outside the message file that the copy keeps showing, and the goal.
   inputs: SnapshotInput[];
@@ -151,7 +157,7 @@ export type Command =
   | { kind: 'goalSet'; requestId: string; messageId: string }
   | { kind: 'pause'; requestId: string }
   | { kind: 'continue'; requestId: string }
-  | { kind: 'reclaim'; requestId: string }
+  | { kind: 'reclaim'; requestId: string; version?: { seq: number; contentRevision: number } | null }
   | { kind: 'release'; requestId: string };
 
 export type CommandKind = Command['kind'];
@@ -440,6 +446,9 @@ export interface Held {
   messageId: string;
   state: 'held' | 'dispatching';
   auto: boolean;
+  frozen: boolean;
+  // Whether receipt of a handed input has been confirmed to the server; true from the start for a local message.
+  acknowledged: boolean;
   registered: boolean;
   // The executor saved the final state of the run and marked it as its own.
   finalized: boolean;
@@ -475,6 +484,10 @@ export interface Op {
   closed: boolean;
   // The answer saved by the write that concluded the record, until the record is closed.
   conclusion: { request: Request; answer: Answer } | null;
+  // Frozen by a data-line or pairing change until the user decides on this record.
+  frozen: boolean;
+  // Read-only status fetched on the record's original data line while frozen.
+  knownResult: Extract<Answer, { type: 'result' }> | null;
   // revoke
   targetOp: string | null;
   targetKind: 'input' | 'toCloud' | 'toDevice' | null;
@@ -482,8 +495,7 @@ export interface Op {
   sourceKind: SourceKind | null;
   mode: RevokeMode | null;
   then: Then | null;
-  queryOnly: boolean;
-  // The delete record that made this revoke.
+  // For releaseUpload: the record whose upload is being released.
   cause: string | null;
   // createTask, followUp, toCloud
   attach: boolean;
@@ -503,6 +515,8 @@ export interface Op {
   finalized: boolean;
   // what the user chose while the record was off its data line
   resolved: string | null;
+  // Earlier post-freeze resolution remembered if a follow-up revoke itself freezes on a second data-line change.
+  priorResolved: string | null;
   // Ghost: the data line of the copy the user acted on.
   basis: number | null;
 }
@@ -541,6 +555,8 @@ export interface Copy {
   epoch: number | null;
   pairing: number;
   writable: boolean;
+  // A writable state based on an earlier data line or pairing, frozen until the user decides.
+  frozenWritable: boolean;
   version: { seq: number; contentRevision: number } | null;
   locationRevision: number;
   ledger: string[];
@@ -562,6 +578,20 @@ export interface SentMessage {
   label: 'message' | 'waiting';
 }
 
+export interface PendingCheck {
+  requestId: string;
+  messageId: string;
+  kind: 'createTask' | 'followUp';
+  epoch: number;
+  pairing: number;
+}
+
+export interface DecisionEntry {
+  kind: 'op' | 'held' | 'returned' | 'copy' | 'server';
+  id: string;
+  choices: string[];
+}
+
 export interface Device {
   id: DeviceId;
   conn: 'home' | 'away' | 'off';
@@ -575,8 +605,12 @@ export interface Device {
   ops: Op[];
   held: Held[];
   returned: Returned[];
+  frozenReturned: string[];
+  pendingChecks: PendingCheck[];
   messages: LocalMessage[];
   copy: Copy | null;
+  // What this computer last read of the cloud conversation listed beside an unlinked local conversation.
+  otherCopy: Copy | null;
   reading: { snapshot: Snapshot; received: number } | null;
   listed: { exists: boolean; now: Now } | null;
   // The newest state of the conversation any answer on this data line has shown.
@@ -645,6 +679,28 @@ export interface Truth {
   away: string[];
 }
 
+export type FrozenKind = 'op' | 'held' | 'returned' | 'consent' | 'copy' | 'serverInput' | 'serverConv';
+
+export interface FrozenItem {
+  id: string;
+  kind: FrozenKind;
+  device: DeviceId | null;
+  targetId: string;
+  messageId: string | null;
+  handoff: string | null;
+  frozenAtEpoch: number;
+  frozenAtPairing: number;
+  launchesAtFreeze: number;
+  execsAtFreeze: number;
+  ledgerAtFreeze: string[];
+  opKind: OpKind | null;
+  opEpoch: number | null;
+  opPairing: number | null;
+  opAsked: boolean;
+  decision: string | null;
+  revokedAfterDecision: boolean;
+}
+
 export interface World {
   server: Server;
   devices: Record<DeviceId, Device>;
@@ -672,6 +728,9 @@ export interface World {
   // while the cloud conversation is paused, released by an accepted send, goal, continue or handoff to the cloud.
   waitHeld: string[];
   waitPaused: string[];
+  // Ghost (I13): every item frozen by a data-line or pairing change, when it froze, and the user's decision since.
+  frozen: FrozenItem[];
+  totalExecs: Record<DeviceId, Record<string, number>>;
 }
 
 export type SyncKind = 'list' | 'read' | 'mirror' | 'reclaim';
@@ -701,6 +760,7 @@ export type Action =
   | { t: 'saveBackup'; d: DeviceId }
   | { t: 'backupWritten'; d: DeviceId }
   | { t: 'resolve'; d: DeviceId; opId: string; choice: string }
+  | { t: 'resolveCopy'; d: DeviceId; choice: 'keepLocal' | 'useCloud' }
   | { t: 'dispatchHeld'; d: DeviceId }
   | { t: 'localStart'; d: DeviceId }
   | { t: 'localFinish'; d: DeviceId }

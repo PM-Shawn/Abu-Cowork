@@ -1,5 +1,5 @@
 import { expect } from 'vitest';
-import { inSidebar, shownMessages } from './desktop.ts';
+import { decisionsOf, inSidebar, otherShownMessages, shownMessages } from './desktop.ts';
 import { localWithHeld } from './scenarios.ts';
 import type { Act, DeviceView, Expectation, OpView, Sequence, Start, Step, WorldView } from './sequence.ts';
 import { valueAt } from './sequence.ts';
@@ -201,7 +201,7 @@ function opView(o: Op): OpView {
     requestId: o.requestId,
     beginRequestId: o.beginRequestId,
     seen: o.seen,
-    queryOnly: o.queryOnly,
+    frozen: o.frozen,
     uploaded: o.uploaded,
     packageVersion: o.content === null ? null : o.content.packageVersion,
     manifest: o.content === null ? null : o.content.manifest,
@@ -223,11 +223,22 @@ function deviceView(dev: Device): DeviceView {
     first: byKind(dev.ops),
     openList: dev.ops.filter((o) => !o.closed).map((o) => ({ kind: o.kind, then: o.then })),
     allClosed: dev.ops.every((o) => o.closed),
-    held: dev.held.map((h) => ({ messageId: h.messageId, state: h.state, auto: h.auto, attachments: h.attachments, files: h.files, handoff: h.handoff })),
-    returned: dev.returned.map((r) => ({ ...r })),
+    held: dev.held.map((h) => ({
+      messageId: h.messageId,
+      state: h.state,
+      auto: h.auto,
+      frozen: h.frozen,
+      acknowledged: h.acknowledged,
+      attachments: h.attachments,
+      files: h.files,
+      handoff: h.handoff,
+    })),
+    returned: dev.returned.map((r) => ({ messageId: r.messageId, attachments: r.attachments, attachmentsComplete: r.attachmentsComplete })),
     messages: dev.messages.map((m) => ({ messageId: m.messageId, mark: m.mark })),
     lastMessage: dev.messages.length === 0 ? null : dev.messages[dev.messages.length - 1].messageId,
     shown: shownMessages(dev),
+    otherShown: otherShownMessages(dev),
+    decisions: decisionsOf(dev),
     inSidebar: inSidebar(dev),
     copy:
       copy === null
@@ -236,6 +247,7 @@ function deviceView(dev: Device): DeviceView {
             linked: copy.linked,
             detached: copy.detached,
             writable: copy.writable,
+            frozenWritable: copy.frozenWritable,
             version: copy.version,
             ledger: [...copy.ledger],
             inputs: copy.inputs.map((i) => ({ messageId: i.messageId, state: i.state, content: i.content, sourceKind: i.sourceKind })),
@@ -266,6 +278,8 @@ export function viewOf(w: World): WorldView {
       received: i.received,
       hasBody: i.hasBody,
       attachments: i.attachments,
+      waits: i.waits,
+      frozen: i.frozen,
       sourceKind: i.sourceKind,
       launches: i.launches.map((l) => l.mode),
       freshStarts: i.launches.filter((l) => l.mode === 'new').length,

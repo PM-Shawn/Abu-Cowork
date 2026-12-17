@@ -74,7 +74,7 @@ The default Vitest gate continues to check the shared history and file selection
 |---|---|
 | Unit (`*.test.ts(x)`, Vitest) | 1232 |
 | Integration (`*.integration.test.ts`) | 76 |
-| Contract (`*.contract.test.ts`) | 74 |
+| Contract (`*.contract.test.ts`) | 95 |
 | Enterprise (`enterprise-tests/**`, `npm run test:enterprise`, private build only — not in the default gate) | 60 |
 | Quarantined (`src/__tests__/quarantine/`) | 0 |
 | Quarantined specs (`e2e/**/*.spec.ts`, `tests/e2e/**/*.spec.ts`) | 0 |
@@ -242,7 +242,7 @@ npm run lint && npm run typecheck && npm run check:chromium-projects && npm run 
 
 - Full quality gate: lint, type errors, Chromium project assignments, protocol fixtures, model data, generated ledger and media runtime checks, browser artifact checks, Electron host UI, quit and media tests, both default Vitest projects (§2), coverage threshold enforcement, and the exhaustive searches of the cloud conversation model.
 - `gen:ledger-reader:check` and `check:media-runtime` compare generated host bundles with their source. `check:browser-artifacts` verifies that built browser bundles are current. `test:inventory:check` verifies the generated inventory block in §2 against the files on disk; regenerate it with `npm run test:inventory`.
-- `check:cloud-model` runs `protocol/src/model/search/` with `vitest.cloud-model.config.ts`. These files search every state the cloud conversation rules reach within a fixed depth; the default Vitest run excludes them, while the named cases of the model (`protocol/src/model/model.contract.test.ts`) stay in `npm test`. Each search is split into shard files that check disjoint shares of the same states, so every file takes under a minute alone.
+- `check:cloud-model` runs `protocol/src/model/search/` with `vitest.cloud-model.config.ts`. These files search every state the cloud conversation rules reach within a fixed depth; the default Vitest run excludes them, while the named cases of the model (`protocol/src/model/model.contract.test.ts`) stay in `npm test`. Each search is split into shard files by opening branch (at depth 1 or 2), expanding and checking every state reached from its branches so the union across shards equals the full set of reached states and every file takes under a minute alone.
 - Use before marking a task complete and before opening a PR. It overlaps with the CI `check` job but is not the same set of steps — see §7.
 - Coverage below the committed thresholds causes non-zero exit and fails the gate.
 

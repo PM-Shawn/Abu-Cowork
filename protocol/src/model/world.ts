@@ -1,7 +1,36 @@
-import { acknowledgement, act, copyCurrent, detach, drive, driveUpload, emptyDevice, headOp, inSidebar, listApart, nextId, noteUnpaired, onAnswer, onChunk, onLine, onList, queueOps, saveConclusion, shownMessages, takeFiles, takeReclaimed, tookKey, wantsRead } from './desktop.ts';
+import {
+  acknowledgement,
+  act,
+  copyCurrent,
+  decisionsOf,
+  detach,
+  drive,
+  driveUpload,
+  emptyDevice,
+  freezeDevice,
+  headOp,
+  inSidebar,
+  listApart,
+  nextId,
+  noteUnpaired,
+  onAnswer,
+  onChunk,
+  onLine,
+  onList,
+  onReadResult,
+  otherShownMessages,
+  queueOps,
+  readResultRequest,
+  saveConclusion,
+  shownMessages,
+  takeFiles,
+  takeReclaimed,
+  tookKey,
+  wantsRead,
+} from './desktop.ts';
 import { canRun, clone, emptyServer, handle, isCommand, serverEvent } from './server.ts';
 import { DAY, DEVICES, HOUR, WEEK } from './types.ts';
-import type { Action, Answer, Conversation, Device, DeviceId, Envelope, Input, Now, Request, Server, ServerEvent, SyncKind, Truth, World } from './types.ts';
+import type { Action, Answer, Conversation, Device, DeviceId, Envelope, FrozenItem, Input, Now, Request, Server, ServerEvent, SyncKind, Truth, World } from './types.ts';
 
 export function emptyWorld(): World {
   return {
@@ -21,6 +50,8 @@ export function emptyWorld(): World {
     goalWaits: false,
     waitHeld: [],
     waitPaused: [],
+    frozen: [],
+    totalExecs: { A: {}, B: {} },
   };
 }
 
@@ -102,7 +133,7 @@ function packageTruth(s: Server): Truth {
 
 /** Compares what a computer installed with what the server held when the snapshot or the package was made. */
 function compareTruth(dev: Device, truth: Truth | null, what: string): string[] {
-  const copy = dev.copy;
+  const copy = what === 'snapshot' && dev.copy !== null && !dev.copy.linked ? dev.otherCopy : dev.copy;
   if (!truth) return [`I9: ${dev.id} installed a ${what} no server made for it`];
   if (!copy) return [];
   const problems: string[] = [];
@@ -120,7 +151,7 @@ function compareTruth(dev: Device, truth: Truth | null, what: string): string[] 
 }
 
 /** Checks what one answer of the server has to keep, and records what later answers are compared with. */
-function audit(w: World, before: Server, device: DeviceId, request: Request, answer: Answer): World {
+function audit(w: World, before: Server, device: DeviceId, opId: string, request: Request, answer: Answer): World {
   const after = w.server;
   const violations = [...w.violations];
   let stable = w.stable;
@@ -130,7 +161,57 @@ function audit(w: World, before: Server, device: DeviceId, request: Request, ans
   let goalWaits = w.goalWaits;
   let waitHeld = w.waitHeld;
   let waitPaused = w.waitPaused;
+  let frozen = w.frozen;
+  if (request.kind === 'inputsReceived' && answer.type === 'ack' && answer.accepted) {
+    const dev = w.devices[device];
+    for (const m of request.messageIds) {
+      const hadUpload = before.uploads.some((u) => u.conversation === 'this' && u.messageId === m);
+      const hasUpload = after.uploads.some((u) => u.conversation === 'this' && u.messageId === m);
+      const stored =
+        dev.held.some((h) => h.messageId === m && h.files) ||
+        dev.returned.some((r) => r.messageId === m && r.attachmentsComplete) ||
+        Boolean(dev.copy?.ledger.includes(m)) ||
+        (dev.execs[m] ?? 0) > 0 ||
+        dev.ops.some((o) => !o.closed && (o.pkg?.rows ?? []).some((r) => r.messageId === m && r.files)) ||
+        (dev.gone.includes(m) && !dev.cutOff.includes(m));
+      if (hadUpload && !hasUpload && !stored) {
+        violations.push(`I13: server attachments of ${m} were deleted before ${device} stored them`);
+      }
+    }
+  }
   if (answer.type === 'ok' && !answer.replayed && answer.outcome.result === 'accepted') {
+    if (request.kind === 'toCloud' && after.conv.inputs.some((i) => i.state === 'handed' && i.holder === device && !i.received)) {
+      violations.push(`I2: ${device} handed the conversation to the cloud while leaving unacknowledged handed inputs on the server`);
+    }
+    if (request.kind === 'continue') {
+      frozen = frozen.map((f) =>
+        (f.kind === 'serverInput' || f.kind === 'serverConv') && f.frozenAtEpoch === after.epoch && f.decision === null ? { ...f, decision: 'continue' } : f,
+      );
+    } else if (request.kind === 'reclaim' && answer.outcome.place === 'taken' && opId !== 'sync:reclaim') {
+      frozen = frozen.map((f) =>
+        (f.kind === 'serverInput' || f.kind === 'serverConv') && f.frozenAtEpoch === after.epoch && f.decision === null ? { ...f, decision: 'reclaim' } : f,
+      );
+    } else if (request.kind === 'moveBackComplete' && answer.outcome.move === 'completed') {
+      const handedIds = new Set((before.conv.move?.manifest ?? []).map((g) => g.messageId));
+      frozen = frozen.map((f) => {
+        if (f.frozenAtEpoch !== after.epoch || f.decision !== null) return f;
+        if (f.kind === 'serverConv') return { ...f, decision: 'moveBack' };
+        if (f.kind === 'serverInput' && f.messageId !== null && handedIds.has(f.messageId)) return { ...f, decision: 'moveBack' };
+        return f;
+      });
+    } else if (request.kind === 'revokeInput') {
+      frozen = frozen.map((f) =>
+        f.kind === 'serverInput' && f.frozenAtEpoch === after.epoch && f.messageId === request.messageId && f.decision === null ? { ...f, decision: 'revokeInput' } : f,
+      );
+    } else if (request.kind === 'delete' && answer.outcome.deletion === 'deleted') {
+      frozen = frozen.map((f) =>
+        (f.kind === 'serverInput' || f.kind === 'serverConv') && f.frozenAtEpoch === after.epoch && f.decision === null ? { ...f, decision: 'delete' } : f,
+      );
+    } else if (request.kind === 'toCloud' || request.kind === 'send') {
+      frozen = frozen.map((f) =>
+        f.kind === 'serverConv' && f.frozenAtEpoch === after.epoch && f.decision === null ? { ...f, decision: request.kind } : f,
+      );
+    }
     // A stop acts only when the run the user saw is still the active one (design §3.7).
     const acted = request.kind === 'stop' && request.seen === (before.conv.run?.messageId ?? null);
     if (acted && before.conv.goal === 'set') goalWaits = true;
@@ -139,10 +220,10 @@ function audit(w: World, before: Server, device: DeviceId, request: Request, ans
       goalWaits = false;
       waitPaused = [];
     }
-    // Continuing sends on what waits unstarted for the user in the cloud (design §4.5).
+    // Continuing sends on what waits unstarted or frozen for the user in the cloud (design §2.1.1, §4.5).
     if (request.kind === 'continue') {
-      const unstarted = before.conv.inputs.filter((i) => i.state === 'unstarted').map((i) => i.messageId);
-      waitHeld = waitHeld.filter((m) => !unstarted.includes(m));
+      const released = before.conv.inputs.filter((i) => i.state === 'unstarted' || i.frozen).map((i) => i.messageId);
+      waitHeld = waitHeld.filter((m) => !released.includes(m));
     }
   }
   if (answer.type === 'ok' || answer.type === 'result' || answer.type === 'list') {
@@ -207,7 +288,7 @@ function audit(w: World, before: Server, device: DeviceId, request: Request, ans
       violations.push(`I7: a stop ended the run of ${before.conv.run?.messageId}; the copy the user stopped showed ${op.seen ?? 'no run'}`);
     }
   }
-  return noteDeletion({ ...w, stable, violations, truths, packages, promised, goalWaits, waitHeld, waitPaused });
+  return noteDeletion({ ...w, stable, violations, truths, packages, promised, goalWaits, waitHeld, waitPaused, frozen });
 }
 
 function noteDeletion(w: World): World {
@@ -218,14 +299,7 @@ function noteDeletion(w: World): World {
 function call(w: World, dev: Device, request: Request): { world: World; answer: Answer } {
   const before = w.server;
   const { server, answer } = handle(before, dev.id, dev.epoch ?? -1, dev.pairing, request);
-  return { world: audit({ ...w, server }, before, dev.id, request, answer), answer };
-}
-
-/** The consents whose local run has not started yet: on a new data line each covers that one run. */
-function pendingConsents(dev: Device): Record<string, number> {
-  const consented: Record<string, number> = {};
-  for (const o of dev.ops) if (!o.closed && o.kind === 'localRun' && o.state === 'permit' && o.messageId && (dev.consented[o.messageId] ?? 0) > 0) consented[o.messageId] = 1;
-  return consented;
+  return { world: audit({ ...w, server }, before, dev.id, 'raw', request, answer), answer };
 }
 
 function applyEvent(w: World, event: ServerEvent): World | null {
@@ -261,22 +335,17 @@ function applyEvent(w: World, event: ServerEvent): World | null {
   }
   if (event.type === 'goalNext' && w.goalWaits) next = withViolations(next, ['I7: the goal queued a turn while it waits for the user']);
   if (event.type === 'restore' || event.type === 'undoRestore') {
-    // Executions are counted per data line. A consent whose local run has not started yet covers that run on the new line.
-    const devices = { ...next.devices };
-    for (const id of DEVICES) devices[id] = { ...devices[id], execs: {}, consented: pendingConsents(devices[id]) };
-    // What waits for the user is read again from the data the server now holds.
-    next = { ...next, devices, goalWaits: false, waitHeld: [], waitPaused: [] };
+    // What waits for the user on the server is read again from the data the server now holds.
+    next = { ...next, goalWaits: false, waitHeld: [], waitPaused: [] };
   }
   if (event.type === 'pair') {
-    // The user pairs the computer again: it is a new device to the server, on a connection made with the new credentials.
+    // The user pairs the computer again: it is a new device to the server, freezing all state of the earlier pairing.
     const dev = clone(next.devices[event.device]);
     dev.pairing = server.pairing[event.device];
     dev.unpaired = false;
     dev.listed = null;
     dev.reading = null;
-    // Runs are counted per data line, and the new identity is a new one.
-    dev.execs = {};
-    dev.consented = pendingConsents(dev);
+    freezeDevice(dev);
     next = withDevice(closeConnection(next, dev), dev);
   }
   return noteDeletion(next);
@@ -290,26 +359,21 @@ function syncRequest(dev: Device, kind: SyncKind): Request | null {
     case 'list':
       return { kind: 'list' };
     case 'read': {
+      const checkReq = readResultRequest(dev);
+      if (checkReq) return checkReq;
       if (wantsRead(dev)) return { kind: 'snapshot', offset: dev.reading?.received ?? 0 };
       return acknowledgement(dev);
     }
     case 'mirror': {
-      if (!copy || !copy.writable || copy.detached || queueOps(dev).length > 0) return null;
+      if (!copy || !copy.writable || copy.frozenWritable || copy.detached || queueOps(dev).length > 0) return null;
       if (!copy.linked) {
         dev.copy = { ...copy, mirrorSent: true };
         return { kind: 'mirrorFirst', requestId: nextId(dev, 'f') };
       }
       return { kind: 'mirror', ledger: copy.ledger };
     }
-    case 'reclaim': {
-      const now = dev.listed?.now;
-      if (!copy || !copy.linked || !now || queueOps(dev).length > 0) return null;
-      const open = now.fromBackup || now.writer === 'stale' || now.writer === 'callerStale';
-      if (copy.writable && open) return { kind: 'reclaim', requestId: nextId(dev, 'q') };
-      // This computer handed the conversation to the cloud after the backup was taken.
-      if (!copy.writable && now.writer === 'callerStale' && now.fromBackup) return { kind: 'release', requestId: nextId(dev, 'q') };
+    case 'reclaim':
       return null;
-    }
   }
 }
 
@@ -322,6 +386,9 @@ function syncAnswer(w: World, dev: Device, request: Request, answer: Answer): { 
     case 'list':
       if (answer.type === 'list') onList(dev, answer.exists, answer.now);
       return { found: [], truths };
+    case 'result':
+      if (answer.type === 'result') onReadResult(dev, request, answer);
+      return { found: [], truths };
     case 'snapshot': {
       if (!onChunk(dev, request.offset, answer)) return { found: [], truths };
       const found = compareTruth(dev, truths[dev.id], 'snapshot');
@@ -330,8 +397,19 @@ function syncAnswer(w: World, dev: Device, request: Request, answer: Answer): { 
       return { found, truths };
     }
     case 'inputsReceived':
-      if (answer.type === 'ack' && answer.accepted && copy) {
-        dev.copy = { ...copy, inputs: copy.inputs.map((i) => (request.messageIds.includes(i.messageId) && i.handoff === request.handoff ? { ...i, received: true } : i)) };
+      if (answer.type === 'ack' && answer.accepted) {
+        for (const h of dev.held) {
+          if (h.handoff === request.handoff && request.messageIds.includes(h.messageId)) h.acknowledged = true;
+        }
+        if (copy) {
+          dev.copy = { ...copy, inputs: copy.inputs.map((i) => (request.messageIds.includes(i.messageId) && i.handoff === request.handoff ? { ...i, received: true } : i)) };
+        }
+        if (dev.otherCopy) {
+          dev.otherCopy = {
+            ...dev.otherCopy,
+            inputs: dev.otherCopy.inputs.map((i) => (request.messageIds.includes(i.messageId) && i.handoff === request.handoff ? { ...i, received: true } : i)),
+          };
+        }
       }
       return { found: [], truths };
     case 'attachmentsGet': {
@@ -340,7 +418,7 @@ function syncAnswer(w: World, dev: Device, request: Request, answer: Answer): { 
       return { found: problem ? [`I2: ${problem}`] : [], truths };
     }
     case 'mirrorFirst':
-      if (answer.type !== 'ok' || !copy) return { found: [], truths };
+      if (answer.type !== 'ok' || !copy || queueOps(dev).length > 0) return { found: [], truths };
       if (answer.outcome.result === 'accepted') dev.copy = { ...copy, linked: true, epoch: dev.epoch, pairing: dev.pairing, locationRevision: answer.now.locationRevision };
       else {
         dev.copy = detach(copy);
@@ -350,17 +428,11 @@ function syncAnswer(w: World, dev: Device, request: Request, answer: Answer): { 
     case 'reclaim':
       if (answer.type !== 'ok' || !copy) return { found: [], truths };
       dev.listed = null;
-      if (answer.outcome.place === 'taken') takeReclaimed(dev, answer.now, answer.outcome.handed ?? []);
-      else if (answer.outcome.place === 'elsewhere') dev.copy = { ...copy, writable: false, epoch: dev.epoch, pairing: dev.pairing };
-      // The conversation went on in the cloud, or is gone: what this computer wrote stays here. A copy that only
-      // shows the conversation stays as it is.
-      else if (copy.writable) {
-        dev.copy = detach(copy);
-        listApart(dev, answer.now);
+      if (answer.outcome.place === 'taken') {
+        const problem = takeReclaimed(dev, answer.now, answer.outcome.handed ?? []);
+        return { found: problem ? [`I2: ${problem}`] : [], truths };
       }
-      return { found: [], truths };
-    case 'release':
-      if (answer.type === 'ok') dev.listed = null;
+      if (answer.outcome.place === 'elsewhere') dev.copy = { ...copy, writable: false, frozenWritable: false, epoch: dev.epoch, pairing: dev.pairing };
       return { found: [], truths };
     default:
       return { found: [], truths };
@@ -372,7 +444,7 @@ function inFlight(w: World, d: DeviceId, opId: string): boolean {
 }
 
 function sameEnvelope(a: Envelope, b: Envelope): boolean {
-  return a.from === b.from && a.epoch === b.epoch && a.pairing === b.pairing && JSON.stringify(a.body) === JSON.stringify(b.body);
+  return a.from === b.from && a.epoch === b.epoch && a.pairing === b.pairing && partHash(a.body) === partHash(b.body);
 }
 
 function remember(w: World, env: Envelope): World {
@@ -383,7 +455,7 @@ function remember(w: World, env: Envelope): World {
 function serve(w: World, env: Envelope): World {
   const before = w.server;
   const { server, answer } = handle(before, env.from, env.epoch, env.pairing, env.body);
-  const next = audit({ ...w, server }, before, env.from, env.body, answer);
+  const next = audit({ ...w, server }, before, env.from, env.opId, env.body, answer);
   const dev = next.devices[env.from];
   const open = dev.conn === 'home' && dev.session === env.session;
   const replies = open ? [...next.replies, { to: env.from, epoch: env.epoch, session: env.session, opId: env.opId, request: env.body, answer }] : next.replies;
@@ -456,8 +528,9 @@ function userAct(w: World, d: DeviceId, a: Action): World | null {
   if (a.t === 'dropReturned' || a.t === 'sendReturned') {
     for (const r of before.returned) if (!dev.returned.some((x) => x.messageId === r.messageId) && !dev.gone.includes(r.messageId)) dev.gone.push(r.messageId);
   }
-  // A copy the server does not share is deleted here at once; the server's conversation, if any, stays.
-  if (a.t === 'deleteConversation' && before.copy !== null && dev.copy === null) giveUpWritten(dev);
+  if ((a.t === 'deleteConversation' || (a.t === 'resolve' && a.choice === 'localOnly')) && before.copy !== null && dev.copy === null) {
+    giveUpWritten(dev);
+  }
   return withDevice({ ...next, attached, waitHeld, waitPaused }, dev);
 }
 
@@ -479,14 +552,12 @@ function erasedBy(before: Device, dev: Device, answer: Answer | null): boolean {
     const was = before.ops.find((o) => o.id === op.id);
     if (!was || was.closed || !op.closed) continue;
     if (op.kind === 'revoke' && op.then === 'dropLocal' && dev.copy === null) {
-      // Closed off its own line, the delete removed only what is here: the server keeps the conversation.
-      if (op.epoch === dev.epoch && op.pairing === dev.pairing) return true;
-      giveUpWritten(dev);
-      continue;
+      if (dev.ops.some((t) => !t.closed && t.id === op.targetOp)) continue;
+      return true;
     }
     // After a restart the record ends with the conclusion it saved before the application closed.
     const ended = was.conclusion?.answer ?? answer;
-    if (op.kind === 'deleteConversation' && ended?.type === 'ok' && ended.outcome.deletion !== null && ended.outcome.deletion !== 'refused') return true;
+    if (op.kind === 'deleteConversation' && !was.frozen && ended?.type === 'ok' && ended.outcome.deletion !== null && ended.outcome.deletion !== 'refused') return true;
   }
   return false;
 }
@@ -498,21 +569,21 @@ function reply(w: World, n: number): World | null {
   const current = w.devices[r.to];
   // An answer reaches the computer only over the connection that carried its request.
   if (current.conn !== 'home' || current.epoch !== r.epoch || current.session !== r.session) return next;
-  const lost = r.answer.type === 'error' && r.answer.code === 'dataEpochChanged';
-  if (r.opId === 'sync:list' && !lost) {
+  if (r.opId === 'sync:list' && r.answer.type === 'list') {
     // A list answer sets fields of the computer itself; one that changes none leaves the computer as it was.
     const listed = { ...current };
     syncAnswer(next, listed, r.request, r.answer);
     const fields = Object.keys(listed) as Array<keyof Device>;
     const same = fields.every((k) => listed[k] === current[k] || JSON.stringify(listed[k]) === JSON.stringify(current[k]));
-    return withDevice(next, same ? current : listed);
+    return same ? next : withDevice(next, listed);
   }
   const dev = clone(current);
   if (r.answer.type === 'error' && r.answer.code === 'dataEpochChanged') {
     dev.conn = 'off';
+    freezeDevice(dev);
     return withDevice(closeConnection(next, dev), dev);
   }
-  if (r.opId.startsWith('sync:')) {
+  if (r.opId.startsWith('sync:') || r.opId === 'user:reclaim') {
     const { found, truths } = syncAnswer(next, dev, r.request, r.answer);
     return withViolations({ ...withDevice(next, dev), truths }, found);
   }
@@ -536,15 +607,433 @@ function reply(w: World, n: number): World | null {
 /** One step of the world. Returns null when the action is not available or changes nothing. */
 export function step(w: World, a: Action): World | null {
   const next = stepOnce(w, a);
-  return next && noteWaits(noteGoal(w, noteOwn(w, next)));
+  return next && trackFreeze(w, noteWaits(noteGoal(w, noteOwn(w, next))), a);
 }
 
-/** Adds what waits for the user now: messages held on a computer not to run by themselves, and the paused queue. */
+function upsertFrozen(list: FrozenItem[], item: FrozenItem): FrozenItem[] {
+  const index = list.findIndex((f) => f.id === item.id);
+  if (index === -1) return [...list, item];
+  const copy = [...list];
+  copy[index] = item;
+  return copy;
+}
+
+function mapFrozen(list: FrozenItem[], fn: (f: FrozenItem) => FrozenItem): FrozenItem[] {
+  let out: FrozenItem[] | null = null;
+  for (let i = 0; i < list.length; i += 1) {
+    const next = fn(list[i]);
+    if (next !== list[i]) {
+      if (out === null) out = list.slice(0, i);
+      out.push(next);
+    } else if (out !== null) {
+      out.push(list[i]);
+    }
+  }
+  return out ?? list;
+}
+
+/**
+ * Ghost observer for I13 (§2.1.1): records the moment each item freezes on a data-line or pairing change and
+ * the user's decision made for it afterwards, and flags any execution or deletion that happens in between.
+ */
+function trackFreeze(before: World, after: World, a: Action): World {
+  let frozen = after.frozen;
+  let totalExecs = after.totalExecs;
+  const violations: string[] = [];
+
+  if (a.t === 'localStart') {
+    const d = a.d;
+    const ran = Object.keys(after.devices[d].execs).find((m) => (after.devices[d].execs[m] ?? 0) > (before.devices[d].execs[m] ?? 0));
+    if (ran !== undefined) {
+      totalExecs = { ...totalExecs, [d]: { ...totalExecs[d], [ran]: (totalExecs[d][ran] ?? 0) + 1 } };
+    }
+  }
+
+  if (a.t === 'heldToReturned') {
+    const d = a.d;
+    const moved = before.devices[d].held.find((h) => !after.devices[d].held.some((x) => x.messageId === h.messageId && x.handoff === h.handoff));
+    if (
+      moved &&
+      moved.handoff !== null &&
+      moved.line !== null &&
+      after.devices[d].conn === 'home' &&
+      after.devices[d].epoch === moved.line.epoch &&
+      moved.line.epoch === after.server.epoch &&
+      after.server.paired[d] &&
+      moved.line.pairing === after.server.pairing[d] &&
+      !after.devices[d].unpaired
+    ) {
+      const inp = after.server.conv.inputs.find((i) => i.messageId === moved.messageId && i.handoff === moved.handoff);
+      if (inp && !inp.received) {
+        violations.push(`I2: ${d} returned ${moved.messageId} before confirming receipt to the server`);
+      }
+    }
+  }
+
+  for (const d of DEVICES) {
+    if (before.devices[d].copy?.detached && after.devices[d].copy !== null && !after.devices[d].copy!.detached && a.t !== 'resolveCopy') {
+      violations.push(`I13: detached copy on ${d} was overwritten without the user deciding`);
+    }
+    for (const r of before.devices[d].returned) {
+      if (!after.devices[d].returned.some((x) => x.messageId === r.messageId) && after.devices[d].held.some((h) => h.messageId === r.messageId && h.frozen)) {
+        frozen = frozen.filter((f) => !(f.kind === 'returned' && f.device === d && f.messageId === r.messageId));
+        frozen = upsertFrozen(frozen, {
+          id: `held:${d}:${r.messageId}`,
+          kind: 'held',
+          device: d,
+          targetId: r.messageId,
+          messageId: r.messageId,
+          handoff: after.devices[d].held.find((h) => h.messageId === r.messageId)?.handoff ?? null,
+          frozenAtEpoch: after.devices[d].epoch ?? -1,
+          frozenAtPairing: after.devices[d].pairing,
+          launchesAtFreeze: 0,
+          execsAtFreeze: totalExecs[d][r.messageId] ?? 0,
+          ledgerAtFreeze: [],
+          opKind: null,
+          opEpoch: after.devices[d].epoch,
+          opPairing: after.devices[d].pairing,
+          opAsked: false,
+          decision: null,
+          revokedAfterDecision: false,
+        });
+      }
+    }
+  }
+
+  if (after.requests.length > before.requests.length) {
+    const env = after.requests[after.requests.length - 1];
+    const mutatesCopy = env.body.kind === 'reclaim' || env.body.kind === 'release' || env.body.kind === 'mirror' || env.body.kind === 'mirrorFirst';
+    if (mutatesCopy && env.opId !== 'user:reclaim' && frozen.some((f) => f.kind === 'copy' && f.device === env.from && f.decision === null)) {
+      violations.push(`I13: frozen writable copy on ${env.from} sent ${env.body.kind} before the user decided`);
+    }
+    if (isCommand(env.body) && frozen.some((f) => f.kind === 'op' && f.device === env.from && f.targetId === env.opId && f.decision === null)) {
+      violations.push(`I13: frozen op ${env.opId} on ${env.from} sent ${env.body.kind} before the user decided`);
+    }
+    if (env.body.kind === 'revokeInput') {
+      const msgId = env.body.messageId;
+      frozen = mapFrozen(frozen, (f) =>
+        f.kind === 'op' && f.device === env.from && f.messageId === msgId && f.opEpoch === env.epoch && f.opPairing === env.pairing && f.decision !== null
+          ? { ...f, revokedAfterDecision: true }
+          : f,
+      );
+    }
+  }
+
+  // User decisions on frozen desktop items.
+  if (a.t === 'resolve') {
+    const target = before.devices[a.d].ops.find((o) => o.id === a.opId);
+    const droppedLocal = a.choice === 'localOnly' && after.devices[a.d].copy === null;
+    const copyUnfrozen = Boolean(before.devices[a.d].copy?.frozenWritable && !after.devices[a.d].copy?.frozenWritable);
+    frozen = mapFrozen(frozen, (f) => {
+      if (f.device !== a.d) return f;
+      if (
+        f.kind === 'op' &&
+        (f.targetId === a.opId ||
+          (target?.targetOp !== null && f.targetId === target?.targetOp) ||
+          (target && before.devices[a.d].ops.some((o) => o.id === f.targetId && o.targetOp === target.id)))
+      ) {
+        return { ...f, decision: a.choice, revokedAfterDecision: false };
+      }
+      if (a.choice === 'runHere' && f.kind === 'consent' && f.messageId === target?.messageId) {
+        return { ...f, decision: 'runHere' };
+      }
+      if (droppedLocal && f.decision === null && (f.kind === 'copy' || f.kind === 'held' || f.kind === 'returned')) {
+        return { ...f, decision: 'localOnly' };
+      }
+      if (copyUnfrozen && f.decision === null && f.kind === 'copy') {
+        return { ...f, decision: a.choice };
+      }
+      return f;
+    });
+  } else if (a.t === 'quit') {
+    for (const o of after.devices[a.d].ops) {
+      if (!o.closed && o.frozen && o.resolved === null && before.devices[a.d].ops.some((b) => b.id === o.id && b.closed)) {
+        frozen = mapFrozen(frozen, (f) => (f.kind === 'op' && f.device === a.d && f.targetId === o.id ? { ...f, decision: null, revokedAfterDecision: false } : f));
+      }
+    }
+  } else if (a.t === 'resolveCopy') {
+    frozen = mapFrozen(frozen, (f) => (f.kind === 'copy' && f.device === a.d ? { ...f, decision: a.choice } : f));
+  } else if (a.t === 'dispatchHeld') {
+    const row = before.devices[a.d].held.find((h) => h.state === 'held');
+    // Automatic dispatch in settle (`row.auto === true && !row.frozen`) is not a user decision.
+    if (row && (!row.auto || row.frozen)) {
+      frozen = mapFrozen(frozen, (f) =>
+        (f.kind === 'held' || f.kind === 'consent') && f.device === a.d && f.messageId === row.messageId ? { ...f, decision: 'dispatchHeld' } : f,
+      );
+    }
+  } else if (a.t === 'heldToReturned') {
+    const moved = before.devices[a.d].held.find((h) => !after.devices[a.d].held.some((x) => x.messageId === h.messageId));
+    if (moved) {
+      frozen = mapFrozen(frozen, (f) => (f.kind === 'held' && f.device === a.d && f.messageId === moved.messageId ? { ...f, decision: 'heldToReturned' } : f));
+    }
+  } else if (a.t === 'sendReturned' || a.t === 'dropReturned') {
+    const top = before.devices[a.d].returned[0];
+    if (top) {
+      frozen = mapFrozen(frozen, (f) => (f.kind === 'returned' && f.device === a.d && f.messageId === top.messageId ? { ...f, decision: a.t } : f));
+    }
+  } else if (a.t === 'deleteConversation' && before.devices[a.d].copy !== null && after.devices[a.d].copy === null) {
+    frozen = mapFrozen(frozen, (f) => (f.device === a.d && (f.kind === 'copy' || f.kind === 'held' || f.kind === 'returned') ? { ...f, decision: 'deleteConversation' } : f));
+  }
+
+  // Server freeze events: restore, undoRestore, removeDevice.
+  if (a.t === 'event' && (a.event.type === 'restore' || a.event.type === 'undoRestore')) {
+    const savedData = a.event.type === 'restore' ? before.server.backup! : before.server.beforeRestore!;
+    frozen = frozen.filter((f) => f.kind !== 'serverInput' && f.kind !== 'serverConv');
+    const c = after.server.conv;
+    for (const i of c.inputs) {
+      const holderGone = i.state === 'handed' && !i.received && (i.holder === 'Z' || (i.holder !== null && !after.server.paired[i.holder]));
+      const unfinished = !i.hidden && (i.state === 'queued' || i.state === 'preparing' || i.state === 'unstarted' || i.state === 'offered' || holderGone);
+      const activeRun = i.state === 'started' && savedData.conv.run?.messageId === i.messageId;
+      if (!unfinished && !activeRun) continue;
+      frozen = upsertFrozen(frozen, {
+        id: `serverInput:${after.server.epoch}:${i.messageId}`,
+        kind: 'serverInput',
+        device: null,
+        targetId: i.messageId,
+        messageId: i.messageId,
+        handoff: null,
+        frozenAtEpoch: after.server.epoch,
+        frozenAtPairing: 0,
+        launchesAtFreeze: i.launches.length,
+        execsAtFreeze: 0,
+        ledgerAtFreeze: [],
+        opKind: null,
+        opEpoch: after.server.epoch,
+        opPairing: null,
+        opAsked: false,
+        decision: null,
+        revokedAfterDecision: false,
+      });
+    }
+    if (c.writer.at !== 'none' && c.writer.at !== 'deleted' && c.writer.fromBackup) {
+      frozen = upsertFrozen(frozen, {
+        id: `serverConv:${after.server.epoch}`,
+        kind: 'serverConv',
+        device: null,
+        targetId: 'conv',
+        messageId: null,
+        handoff: null,
+        frozenAtEpoch: after.server.epoch,
+        frozenAtPairing: 0,
+        launchesAtFreeze: 0,
+        execsAtFreeze: 0,
+        ledgerAtFreeze: [...c.ledger],
+        opKind: null,
+        opEpoch: after.server.epoch,
+        opPairing: null,
+        opAsked: false,
+        decision: null,
+        revokedAfterDecision: false,
+      });
+    }
+  } else if (a.t === 'event' && a.event.type === 'removeDevice') {
+    const gone = a.event.device;
+    const bc = before.server.conv;
+    const hadMove = bc.move?.device === gone;
+    const hadWriter = bc.writer.at === 'device' && bc.writer.device === gone;
+    const hadUnreceived = bc.inputs.some((i) => i.state === 'handed' && !i.received && (i.holder === 'Z' || i.holder === gone || (i.holder !== null && !after.server.paired[i.holder])));
+    const heldElsewhere = bc.writer.at === 'device' && bc.writer.valid && bc.writer.device !== gone;
+    if ((hadMove || hadWriter || hadUnreceived) && bc.writer.at !== 'none' && bc.writer.at !== 'deleted' && !heldElsewhere) {
+      for (const now of after.server.conv.inputs) {
+        if (!now.frozen || now.state === 'withdrawn') continue;
+        const already = frozen.some((f) => f.kind === 'serverInput' && f.frozenAtEpoch === after.server.epoch && f.messageId === now.messageId && f.decision === null);
+        if (already) continue;
+        frozen = upsertFrozen(frozen, {
+          id: `serverInput:${after.server.epoch}:${now.messageId}`,
+          kind: 'serverInput',
+          device: null,
+          targetId: now.messageId,
+          messageId: now.messageId,
+          handoff: null,
+          frozenAtEpoch: after.server.epoch,
+          frozenAtPairing: 0,
+          launchesAtFreeze: now.launches.length,
+          execsAtFreeze: 0,
+          ledgerAtFreeze: [],
+          opKind: null,
+          opEpoch: after.server.epoch,
+          opPairing: null,
+          opAsked: false,
+          decision: null,
+          revokedAfterDecision: false,
+        });
+      }
+    }
+  }
+
+  // Desktop freeze transitions per device.
+  for (const d of DEVICES) {
+    const bDev = before.devices[d];
+    const aDev = after.devices[d];
+    const epochChanged = a.t === 'connect' && a.d === d && bDev.epoch !== aDev.epoch && (a.to === 'home' || a.to === 'away');
+    const rep = (a.t === 'reply' || a.t === 'replyQuit') ? before.replies[a.n] : undefined;
+    const gotEpochErr =
+      rep !== undefined &&
+      rep.to === d &&
+      bDev.conn === 'home' &&
+      bDev.epoch === rep.epoch &&
+      bDev.session === rep.session &&
+      rep.answer.type === 'error' &&
+      rep.answer.code === 'dataEpochChanged';
+    const lostPairing = !bDev.unpaired && aDev.unpaired;
+    const pairedAgain = bDev.pairing !== aDev.pairing;
+    if (!epochChanged && !gotEpochErr && !lostPairing && !pairedAgain) continue;
+
+    for (const o of bDev.ops) {
+      if (o.closed || o.kind !== 'localRun' || o.state !== 'permit' || !o.messageId) continue;
+      frozen = upsertFrozen(frozen, {
+        id: `consent:${d}:${o.messageId}`,
+        kind: 'consent',
+        device: d,
+        targetId: o.messageId,
+        messageId: o.messageId,
+        handoff: null,
+        frozenAtEpoch: aDev.epoch ?? -1,
+        frozenAtPairing: aDev.pairing,
+        launchesAtFreeze: 0,
+        execsAtFreeze: totalExecs[d][o.messageId] ?? 0,
+        ledgerAtFreeze: [],
+        opKind: 'localRun',
+        opEpoch: o.epoch,
+        opPairing: o.pairing,
+        opAsked: false,
+        decision: null,
+        revokedAfterDecision: false,
+      });
+    }
+    for (const o of aDev.ops) {
+      if (o.closed || !o.frozen || o.kind === 'releaseUpload' || o.kind === 'backupSaved' || o.kind === 'localRun') continue;
+      const targetOp = o.targetOp !== null ? aDev.ops.find((t) => t.id === o.targetOp) : null;
+      const asked = o.asked || bDev.ops.some((r) => !r.closed && r.kind === 'revoke' && r.targetOp === o.id && r.asked) || Boolean(targetOp?.asked);
+      frozen = upsertFrozen(frozen, {
+        id: `op:${d}:${o.id}`,
+        kind: 'op',
+        device: d,
+        targetId: o.id,
+        messageId: o.messageId,
+        handoff: o.handoff,
+        frozenAtEpoch: aDev.epoch ?? -1,
+        frozenAtPairing: aDev.pairing,
+        launchesAtFreeze: 0,
+        execsAtFreeze: o.messageId ? (totalExecs[d][o.messageId] ?? 0) : 0,
+        ledgerAtFreeze: [],
+        opKind: o.kind,
+        opEpoch: o.epoch,
+        opPairing: o.pairing,
+        opAsked: asked,
+        decision: null,
+        revokedAfterDecision: false,
+      });
+    }
+
+    for (const h of aDev.held) {
+      if (h.state === 'dispatching' && h.registered) continue;
+      frozen = upsertFrozen(frozen, {
+        id: `held:${d}:${h.messageId}`,
+        kind: 'held',
+        device: d,
+        targetId: h.messageId,
+        messageId: h.messageId,
+        handoff: h.handoff,
+        frozenAtEpoch: aDev.epoch ?? -1,
+        frozenAtPairing: aDev.pairing,
+        launchesAtFreeze: 0,
+        execsAtFreeze: totalExecs[d][h.messageId] ?? 0,
+        ledgerAtFreeze: [],
+        opKind: null,
+        opEpoch: h.line?.epoch ?? null,
+        opPairing: h.line?.pairing ?? null,
+        opAsked: false,
+        decision: null,
+        revokedAfterDecision: false,
+      });
+    }
+
+    for (const r of aDev.returned) {
+      frozen = upsertFrozen(frozen, {
+        id: `returned:${d}:${r.messageId}`,
+        kind: 'returned',
+        device: d,
+        targetId: r.messageId,
+        messageId: r.messageId,
+        handoff: null,
+        frozenAtEpoch: aDev.epoch ?? -1,
+        frozenAtPairing: aDev.pairing,
+        launchesAtFreeze: 0,
+        execsAtFreeze: totalExecs[d][r.messageId] ?? 0,
+        ledgerAtFreeze: [],
+        opKind: null,
+        opEpoch: null,
+        opPairing: null,
+        opAsked: false,
+        decision: null,
+        revokedAfterDecision: false,
+      });
+    }
+
+    for (const m of Object.keys(bDev.consented)) {
+      if ((bDev.consented[m] ?? 0) > (bDev.execs[m] ?? 0)) {
+        frozen = upsertFrozen(frozen, {
+          id: `consent:${d}:${m}`,
+          kind: 'consent',
+          device: d,
+          targetId: m,
+          messageId: m,
+          handoff: null,
+          frozenAtEpoch: aDev.epoch ?? -1,
+          frozenAtPairing: aDev.pairing,
+          launchesAtFreeze: 0,
+          execsAtFreeze: totalExecs[d][m] ?? 0,
+          ledgerAtFreeze: [],
+          opKind: null,
+          opEpoch: bDev.epoch,
+          opPairing: bDev.pairing,
+          opAsked: false,
+          decision: null,
+          revokedAfterDecision: false,
+        });
+      }
+    }
+
+    const copy = aDev.copy;
+    if (copy && copy.linked && copy.writable && (copy.epoch !== aDev.epoch || copy.pairing !== aDev.pairing || aDev.unpaired)) {
+      frozen = upsertFrozen(frozen, {
+        id: `copy:${d}`,
+        kind: 'copy',
+        device: d,
+        targetId: 'copy',
+        messageId: null,
+        handoff: null,
+        frozenAtEpoch: aDev.epoch ?? -1,
+        frozenAtPairing: aDev.pairing,
+        launchesAtFreeze: 0,
+        execsAtFreeze: 0,
+        ledgerAtFreeze: [...copy.ledger],
+        opKind: null,
+        opEpoch: copy.epoch,
+        opPairing: copy.pairing,
+        opAsked: false,
+        decision: null,
+        revokedAfterDecision: false,
+      });
+    }
+  }
+
+  const updated = frozen === after.frozen && totalExecs === after.totalExecs ? after : { ...after, frozen, totalExecs };
+  return withViolations(updated, violations);
+}
+
+/** Adds what waits for the user now: unfrozen messages held on a computer not to run by themselves, and the paused queue. */
 function noteWaits(w: World): World {
   let waitHeld = w.waitHeld;
   let waitPaused = w.waitPaused;
   for (const id of DEVICES) {
-    for (const h of w.devices[id].held) if (!h.auto && !waitHeld.includes(h.messageId)) waitHeld = [...waitHeld, h.messageId];
+    const dev = w.devices[id];
+    if (dev.copy?.detached || dev.epoch !== w.server.epoch || !w.server.paired[id] || dev.pairing !== w.server.pairing[id] || dev.unpaired) continue;
+    for (const h of dev.held) {
+      if (h.line !== null && (h.line.epoch !== w.server.epoch || h.line.pairing !== w.server.pairing[id])) continue;
+      if (h.state === 'held' && !h.auto && !h.frozen && !waitHeld.includes(h.messageId)) waitHeld = [...waitHeld, h.messageId];
+    }
   }
   const c = w.server.conv;
   if (c.paused) {
@@ -613,8 +1102,9 @@ function stepOnce(w: World, a: Action): World | null {
       const epoch = a.to === 'home' ? w.server.epoch : a.to === 'away' ? -1 : current.epoch;
       if (current.conn === a.to && current.epoch === epoch) return null;
       const dev = clone(current);
+      const changedLine = epoch !== dev.epoch;
       dev.conn = a.to;
-      if (epoch !== dev.epoch) {
+      if (changedLine) {
         // What this computer knew about the conversation belongs to the line it was read on.
         dev.knownDeleted = false;
         dev.listed = null;
@@ -623,6 +1113,7 @@ function stepOnce(w: World, a: Action): World | null {
         dev.erased = false;
       }
       dev.epoch = epoch;
+      if (changedLine) freezeDevice(dev);
       return withDevice(closeConnection(w, dev), dev);
     }
     case 'list':
@@ -631,25 +1122,40 @@ function stepOnce(w: World, a: Action): World | null {
     case 'reclaim': {
       const opId = `sync:${a.t}`;
       if (inFlight(w, a.d, opId)) return null;
-      // Writing a read or a sync changes at most the counter of request ids and the copy, which it replaces.
       const before = w.devices[a.d];
-      const dev = { ...before };
+      const mutatesMirror =
+        a.t === 'mirror' &&
+        before.copy !== null &&
+        before.copy.writable &&
+        !before.copy.frozenWritable &&
+        !before.copy.detached &&
+        !before.copy.linked;
+      const dev = mutatesMirror ? clone(before) : before;
       const request = syncRequest(dev, a.t);
       if (!request) return null;
       const env: Envelope = { from: a.d, epoch: dev.epoch ?? -1, pairing: dev.pairing, session: dev.session, opId, body: request };
-      const kept = dev.counter === before.counter && dev.copy === before.copy ? before : dev;
-      return { ...withDevice(w, kept), requests: [...w.requests, env] };
+      return { ...(dev === before ? w : withDevice(w, dev)), requests: [...w.requests, env] };
     }
     case 'reclaimHere': {
-      // The user takes a conversation the server shows on a computer that no longer holds it validly (design Q8).
-      const opId = 'sync:reclaim';
+      // Taking a conversation from a restored backup or removed device requires the latest copy version on this line (§2.1.1).
+      const opId = 'user:reclaim';
       const before = w.devices[a.d];
       const copy = before.copy;
       const now = before.listed?.now;
-      if (inFlight(w, a.d, opId) || before.conn !== 'home' || before.unpaired || !copy || !copy.linked || copy.writable || !copyCurrent(before)) return null;
-      if (now?.writer !== 'stale' || queueOps(before).length > 0) return null;
-      const dev = { ...before };
-      const env: Envelope = { from: a.d, epoch: dev.epoch ?? -1, pairing: dev.pairing, session: dev.session, opId, body: { kind: 'reclaim', requestId: nextId(dev, 'q') } };
+      if (inFlight(w, a.d, opId) || before.conn !== 'home' || before.unpaired || !copy || !copy.linked || copy.writable || copy.frozenWritable || !copyCurrent(before)) {
+        return null;
+      }
+      if (!now || (!now.fromBackup && now.writer !== 'stale' && now.writer !== 'callerStale') || queueOps(before).length > 0) return null;
+      if (!copy.version || copy.version.seq !== now.seq || copy.version.contentRevision !== now.contentRevision) return null;
+      const dev = clone(before);
+      const env: Envelope = {
+        from: a.d,
+        epoch: dev.epoch ?? -1,
+        pairing: dev.pairing,
+        session: dev.session,
+        opId,
+        body: { kind: 'reclaim', requestId: nextId(dev, 'q'), version: copy.version },
+      };
       return { ...withDevice(w, dev), requests: [...w.requests, env] };
     }
     case 'drive':
@@ -690,8 +1196,14 @@ export function check(w: World): string[] {
   for (const messageId of ids) {
     const input = c.inputs.find((i) => i.messageId === messageId);
     let starts = input?.launches.filter((l) => l.mode === 'new').length ?? 0;
-    // A computer the server removed runs on a data line of its own, which the server's no longer is.
-    for (const id of DEVICES) if (s.paired[id]) starts += (w.devices[id].execs[messageId] ?? 0) - (w.devices[id].consented[messageId] ?? 0);
+    for (const id of DEVICES) {
+      const dev = w.devices[id];
+      const localNet = (dev.execs[messageId] ?? 0) - (dev.consented[messageId] ?? 0);
+      if (localNet > 1) problems.push(`I1: ${messageId} started ${localNet} times on ${id}`);
+      if (s.paired[id] && !dev.unpaired && dev.epoch === s.epoch && dev.pairing === s.pairing[id]) {
+        starts += localNet;
+      }
+    }
     if (starts > 1) problems.push(`I1: ${messageId} started ${starts} times from its original message`);
     const launches = input?.launches ?? [];
     if (launches.length > 0 && launches[0].mode !== 'new') problems.push(`I1: ${messageId} resumed a run that never started`);
@@ -746,7 +1258,9 @@ export function check(w: World): string[] {
       const stale = writer.at === 'device' && !writer.valid;
       if (!here && !open && !stale && writer.at !== 'deleted' && writer.at !== 'none') problems.push(`I5: ${id} writes a conversation the server has elsewhere`);
     }
-    if (dev.knownDeleted && dev.epoch === s.epoch && copy?.linked) problems.push(`I8: ${id} lists a conversation it knows is deleted`);
+    if (dev.knownDeleted && dev.epoch === s.epoch && copy?.linked && !copy.frozenWritable) {
+      problems.push(`I8: ${id} lists a conversation it knows is deleted`);
+    }
     if (dev.erased && (copy !== null || dev.held.length > 0 || dev.returned.length > 0 || dev.messages.length > 0)) {
       const left = [...dev.held, ...dev.returned, ...dev.messages].map((x) => x.messageId);
       problems.push(`I8: ${id} deleted the conversation and still shows ${left.join(',') || 'its copy'}`);
@@ -778,9 +1292,109 @@ export function check(w: World): string[] {
       if (dev.returned.findIndex((x) => x.messageId === r.messageId) !== n) problems.push(`I10: ${r.messageId} is returned twice on ${id}`);
     });
     for (const o of dev.ops) {
-      if (!o.closed && o.kind === 'revoke' && o.targetOp !== null && dev.ops.find((t) => t.id === o.targetOp)?.closed) problems.push(`I10: a revoke on ${id} outlived its target`);
+      if (!o.closed && o.kind === 'revoke' && o.resolved === null && o.priorResolved === null && o.targetOp !== null && dev.ops.find((t) => t.id === o.targetOp)?.closed) {
+        problems.push(`I10: a revoke on ${id} outlived its target`);
+      }
     }
     problems.push(...shownProblems(w, id));
+  }
+  problems.push(...checkFrozen(w));
+  return problems;
+}
+
+/** I13 (§2.1.1): no frozen item executes or is deleted before the user decides on it, and saved conclusions offer valid choices. */
+function checkFrozen(w: World): string[] {
+  const problems: string[] = [];
+  if (w.frozen.length === 0 && !w.devices.A.ops.some((o) => o.frozen) && !w.devices.B.ops.some((o) => o.frozen)) return problems;
+  const s = w.server;
+  const c = s.conv;
+  for (const f of w.frozen) {
+    if (f.kind === 'serverInput' && f.frozenAtEpoch === s.epoch && f.decision === null) {
+      const inp = c.inputs.find((i) => i.messageId === f.messageId);
+      if (inp && inp.launches.length > f.launchesAtFreeze) {
+        problems.push(`I13: frozen server input ${f.messageId} ran before the user decided`);
+      }
+      if (!inp || inp.state === 'withdrawn' || (!inp.hasBody && !c.ledger.includes(inp.messageId))) {
+        problems.push(`I13: frozen server input ${f.messageId} was deleted before the user decided`);
+      }
+    } else if (f.kind === 'serverConv' && f.frozenAtEpoch === s.epoch && f.decision === null) {
+      if (c.writer.at === 'deleted' || f.ledgerAtFreeze.some((m) => !c.ledger.includes(m))) {
+        problems.push('I13: restored server conversation lost committed messages before the user decided');
+      }
+    } else if ((f.kind === 'held' || f.kind === 'consent') && f.decision === null) {
+      const d = f.device!;
+      if ((w.totalExecs[d][f.messageId!] ?? 0) > f.execsAtFreeze) {
+        problems.push(`I13: frozen ${f.kind} ${f.messageId} on ${d} ran before the user decided`);
+      }
+      if (f.kind === 'held') {
+        const dev = w.devices[d];
+        const kept =
+          dev.held.some((h) => h.messageId === f.messageId) ||
+          dev.ops.some((o) => !o.closed && (o.pkg?.rows ?? []).some((r) => r.messageId === f.messageId)) ||
+          Boolean(dev.copy?.ledger.includes(f.messageId!));
+        if (!kept && !dev.erased) {
+          problems.push(`I13: frozen held input ${f.messageId} on ${d} was deleted before the user decided`);
+        }
+      }
+    } else if (f.kind === 'returned' && f.decision === null) {
+      const dev = w.devices[f.device!];
+      if (!dev.erased && !dev.returned.some((r) => r.messageId === f.messageId) && !dev.held.some((h) => h.messageId === f.messageId && h.frozen)) {
+        problems.push(`I13: frozen returned input ${f.messageId} on ${f.device} was deleted before the user decided`);
+      }
+    } else if (f.kind === 'copy' && f.decision === null) {
+      const dev = w.devices[f.device!];
+      if (!dev.copy || f.ledgerAtFreeze.some((m) => !dev.copy!.ledger.includes(m))) {
+        problems.push(`I13: frozen writable copy on ${f.device} was overwritten or deleted before the user decided`);
+      }
+    } else if (f.kind === 'op') {
+      const d = f.device!;
+      const dev = w.devices[d];
+      const op = dev.ops.find((o) => o.id === f.targetId);
+      if (f.decision === null) {
+        const mergedIntoOpenTarget =
+          op !== undefined && op.kind === 'revoke' && op.targetOp !== null && dev.ops.some((t) => !t.closed && t.id === op.targetOp);
+        const closedPostFreezeOffLine =
+          op !== undefined && op.kind === 'revoke' && op.resolved !== null && dev.conn === 'home' && (dev.epoch !== op.epoch || dev.pairing !== op.pairing || dev.unpaired);
+        if ((!op || op.closed) && !mergedIntoOpenTarget && !closedPostFreezeOffLine) {
+          problems.push(`I13: frozen op ${f.targetId} (${f.opKind}) on ${d} was deleted before the user decided`);
+        }
+      } else if (f.decision === 'abandon' && f.opAsked && (f.opKind === 'createTask' || f.opKind === 'followUp') && f.messageId !== null) {
+        const onTarget = dev.conn === 'home' && !dev.unpaired && dev.epoch === f.opEpoch && dev.pairing === f.opPairing;
+        const openForMsg = dev.ops.some((o) => !o.closed && (o.id === f.targetId || o.targetOp === f.targetId || o.messageId === f.messageId));
+        const serverRevoked = s.epoch === f.opEpoch && s.pairing[d] === f.opPairing && c.revokedInputs.some((r) => r.device === d && r.messageId === f.messageId);
+        const serverRefusedNoFiles =
+          s.epoch === f.opEpoch &&
+          s.pairing[d] === f.opPairing &&
+          !c.inputs.some((i) => i.messageId === f.messageId) &&
+          !s.uploads.some((u) => u.device === d && u.messageId === f.messageId) &&
+          c.requests.some((r) => r.device === d && r.outcome.result === 'refused');
+        if (onTarget && !openForMsg && !f.revokedAfterDecision && !serverRevoked && !serverRefusedNoFiles) {
+          problems.push(`I13: ${d} closed abandoned ${f.messageId} on its data line without revoking it`);
+        }
+      }
+    }
+  }
+  for (const d of DEVICES) {
+    const dev = w.devices[d];
+    for (const o of dev.ops) {
+      if (o.closed || o.resolved !== null || o.conclusion?.answer.type !== 'ok') continue;
+      const isFrozen = o.frozen || w.frozen.some((f) => f.kind === 'op' && f.device === d && f.targetId === o.id && f.decision === null);
+      if (!isFrozen) continue;
+      if (o.kind === 'toDevice') {
+        const move = o.conclusion.answer.outcome.move;
+        if (move !== 'completed' && act(clone(dev), { t: 'resolve', d, opId: o.id, choice: 'continueHere' }, false)) {
+          problems.push(`I13: ${d} offers continueHere for ${o.id} after saving move=${move}`);
+        }
+        if (move === 'completed' && act(clone(dev), { t: 'resolve', d, opId: o.id, choice: 'abandon' }, false)) {
+          problems.push(`I13: ${d} offers abandon for ${o.id} after saving move=completed`);
+        }
+      }
+      if (o.kind === 'toCloud' && o.conclusion.answer.outcome.result === 'accepted') {
+        if (!act(clone(dev), { t: 'resolve', d, opId: o.id, choice: 'keep' }, false)) {
+          problems.push(`I13: ${d} offers no keep acknowledgement for ${o.id} after saving accepted toCloud`);
+        }
+      }
+    }
   }
   return problems;
 }
@@ -796,13 +1410,55 @@ function shownProblems(w: World, id: DeviceId): string[] {
   const dev = w.devices[id];
   const problems: string[] = [];
   const shown = shownMessages(dev);
+  const otherShown = otherShownMessages(dev);
   const label = (m: string): string | null => shown.find((x) => x.messageId === m)?.label ?? null;
+  const anyLabel = (m: string): string | null => label(m) ?? otherShown.find((x) => x.messageId === m)?.label ?? null;
   for (const m of dev.messages) {
     if (m.mark === 'sending' && label(m.messageId) !== 'sending') problems.push(`I11: ${m.messageId} on ${id} is being sent and shows as ${label(m.messageId) ?? 'nothing'}`);
   }
+  if (dev.copy !== null && !dev.copy.linked) {
+    for (const item of shown) {
+      const inLocal =
+        dev.copy.ledger.includes(item.messageId) ||
+        dev.copy.inputs.some((i) => i.messageId === item.messageId) ||
+        dev.copy.sent.some((e) => e.messageId === item.messageId) ||
+        dev.held.some((h) => h.messageId === item.messageId) ||
+        dev.ops.some((o) => !o.closed && (o.messageId === item.messageId || (o.pkg?.rows ?? []).some((r) => r.messageId === item.messageId)));
+      const localMsg = dev.messages.find((m) => m.messageId === item.messageId);
+      if (!inLocal && localMsg?.mark === 'cloud') {
+        problems.push(`I11: ${id} shows cloud-marked ${item.messageId} in its unlinked local conversation`);
+      }
+    }
+    if (
+      queueOps(dev).length === 0 &&
+      dev.held.length === 0 &&
+      dev.returned.length === 0 &&
+      shown.length === 0 &&
+      !dev.otherConversation &&
+      dev.wrote.some((m) => !dev.gone.includes(m) && !dev.returned.some((r) => r.messageId === m))
+    ) {
+      problems.push(`I11: ${id} kept a local conversation for a message the user wrote, and shows nothing`);
+    }
+  }
+  if ((!dev.copy || dev.copy.linked || !dev.copy.detached) && dev.otherConversation) {
+    problems.push(`I11: otherConversation on ${id} is true without a detached local copy`);
+  }
   const current = dev.epoch === s.epoch && s.paired[id] && dev.pairing === s.pairing[id] && !dev.unpaired;
+  const otherCurrent =
+    dev.otherCopy !== null && dev.otherCopy.epoch === dev.epoch && dev.otherCopy.pairing === dev.pairing && !dev.unpaired;
   // A copy of the cloud conversation that this data line has not given yet shows what it read until it reads again.
-  if (!current || dev.erased || (dev.copy?.linked && !copyCurrent(dev))) return problems;
+  if (!current || dev.erased || (dev.copy?.linked && !copyCurrent(dev)) || (dev.copy && !dev.copy.linked && dev.otherConversation && !otherCurrent)) {
+    return problems;
+  }
+  const copy = dev.copy;
+  const heldElsewhere = c.writer.at !== 'none' && c.writer.at !== 'deleted' && !(c.writer.at === 'device' && c.writer.valid && c.writer.device === id);
+  const listedCurrent = dev.listed !== null && dev.listed.now.seq === c.seq && dev.listed.now.contentRevision === c.contentRevision;
+  if (listedCurrent && queueOps(dev).length === 0 && !copy?.frozenWritable) {
+    const expectOther = copy !== null && copy.detached && !copy.linked && heldElsewhere;
+    if (dev.otherConversation !== expectOther) {
+      problems.push(`I11: otherConversation on ${id} is ${dev.otherConversation} while expected ${expectOther}`);
+    }
+  }
   let mustList = false;
   for (const m of dev.wrote) {
     if (dev.gone.includes(m) || dev.returned.some((r) => r.messageId === m)) continue;
@@ -811,27 +1467,18 @@ function shownProblems(w: World, id: DeviceId): string[] {
     const kept = input === undefined ? c.ledger.includes(m) : input.state !== 'withdrawn' && !(input.state === 'handed' && input.received);
     if (!kept || c.writer.at === 'deleted') continue;
     // The last read of the copy said the other computer took it; it shows again with the next read.
-    if (dev.copy?.linked && copyCurrent(dev) && dev.away.includes(m)) continue;
+    if (((dev.copy?.linked && copyCurrent(dev)) || (dev.otherConversation && otherCurrent)) && dev.away.includes(m)) continue;
     mustList = true;
-    if (label(m) === null) problems.push(`I11: the message ${m} the user wrote on ${id} is in the conversation on the server and ${id} does not show it`);
+    if (anyLabel(m) === null) problems.push(`I11: the message ${m} the user wrote on ${id} is in the conversation on the server and ${id} does not show it`);
   }
   const running = c.run !== null && dev.copy !== null && dev.copy.linked && copyCurrent(dev) && !dev.knownDeleted;
   if ((mustList || running) && !inSidebar(dev)) problems.push(`I12: the sidebar of ${id} does not list the conversation`);
-  // A message the user knowingly ran here that the cloud ran too: the cloud conversation is listed beside the
-  // copy here once this computer has listed it and no record of it is open (design §6.3).
-  const copy = dev.copy;
-  const held = c.writer.at !== 'none' && c.writer.at !== 'deleted';
-  if (held && !dev.otherConversation && copy !== null && !copy.linked && dev.listed?.exists && queueOps(dev).length === 0) {
-    const both = Object.keys(dev.consented).find(
-      (m) => (dev.consented[m] ?? 0) > 0 && (dev.execs[m] ?? 0) > 0 && (c.inputs.find((i) => i.messageId === m)?.launches.some((l) => l.mode === 'new') ?? false),
-    );
-    if (both !== undefined) problems.push(`I11: ${both} ran on ${id} and in the cloud, and ${id} does not list the cloud conversation`);
-  }
   return problems;
 }
 
 // The hash of a part of a world, kept by the part: a step makes new parts and never changes one a world holds.
 const partHashes = new WeakMap<object, number>();
+const worldHashes = new WeakMap<World, number>();
 
 function partHash(part: object): number {
   let h = partHashes.get(part);
@@ -842,10 +1489,16 @@ function partHash(part: object): number {
   return h;
 }
 
-/** A 53-bit hash of the whole world but the last answer, made from the hashes of its large parts. */
+/** A 53-bit hash of the whole world except `lastAnswer`, cached per world and built from cached sub-part hashes. */
 function stateHash(w: World): number {
-  const parts = `${partHash(w.server)} ${partHash(w.devices.A)} ${partHash(w.devices.B)} ${partHash(w.history)}`;
-  return hash(`${parts} ${JSON.stringify({ ...w, server: null, devices: null, history: null, lastAnswer: null })}`);
+  let cached = worldHashes.get(w);
+  if (cached === undefined) {
+    cached = hash(
+      `${partHash(w.server)} ${partHash(w.devices.A)} ${partHash(w.devices.B)} ${partHash(w.requests)} ${partHash(w.replies)} ${partHash(w.stable)} ${w.deletedEpoch} ${partHash(w.violations)} ${partHash(w.attached)} ${partHash(w.history)} ${partHash(w.truths)} ${partHash(w.packages)} ${partHash(w.promised)} ${w.goalWaits} ${partHash(w.waitHeld)} ${partHash(w.waitPaused)} ${partHash(w.frozen)} ${partHash(w.totalExecs)}`,
+    );
+    worldHashes.set(w, cached);
+  }
+  return cached;
 }
 
 /** Whether the first record of the computer waits for something only its user can do. */
@@ -853,7 +1506,7 @@ function waitsForOwnUser(dev: Device, c: Conversation): boolean {
   const first = queueOps(dev)[0];
   const head = headOp(dev);
   if (!first || !head) return false;
-  if (!onLine(dev, first) && first.resolved === null) return true;
+  if (first.frozen || (!onLine(dev, first) && first.resolved === null)) return true;
   if (head.state === 'blocked' || head.state === 'needsFolder') return true;
   return head.kind === 'followUp' && (head.state === 'refused' || c.paused);
 }
@@ -897,7 +1550,20 @@ function atRest(w: World): string[] {
     const copy = dev.copy;
     if (!s.paired[d] || dev.unpaired || dev.pairing !== s.pairing[d]) continue;
     if (dev.knownDeleted && dev.epoch === s.epoch && c.writer.at !== 'deleted') problems.push(`I9: at rest ${d} takes the conversation for deleted and the server holds it`);
-    if (!copy || !copy.linked || copy.writable || dev.knownDeleted || c.writer.at === 'deleted' || c.writer.at === 'none') continue;
+    if (copy && !copy.linked && dev.otherConversation && !dev.held.some((h) => h.state !== 'held') && c.writer.at !== 'deleted' && c.writer.at !== 'none') {
+      const other = dev.otherCopy;
+      if (!other || other.epoch !== dev.epoch || other.pairing !== dev.pairing) {
+        problems.push(`I9: at rest otherCopy of ${d} is missing or of another data line`);
+      } else {
+        if (JSON.stringify(other.ledger) !== JSON.stringify(c.ledger)) {
+          problems.push(`I9: at rest otherCopy of ${d} has ${other.ledger.join(',')} and the server ${c.ledger.join(',')}`);
+        }
+        if (other.run !== (c.run?.messageId ?? null)) {
+          problems.push(`I9: at rest otherCopy of ${d} shows the run of ${other.run ?? 'nothing'} and the server has ${c.run?.messageId ?? 'none'}`);
+        }
+      }
+    }
+    if (!copy || !copy.linked || copy.writable || copy.frozenWritable || dev.knownDeleted || c.writer.at === 'deleted' || c.writer.at === 'none') continue;
     if (dev.held.some((h) => h.state !== 'held')) continue;
     if (!copyCurrent(dev)) problems.push(`I9: at rest the copy of ${d} is of another data line or pairing`);
     if (JSON.stringify(copy.ledger) !== JSON.stringify(c.ledger)) problems.push(`I9: at rest the copy of ${d} has the messages ${copy.ledger.join(',')} and the server ${c.ledger.join(',')}`);
@@ -910,6 +1576,139 @@ function atRest(w: World): string[] {
     for (const i of copy.inputs) {
       if (i.mine && i.state === 'unstarted' && step(w, { t: 'returnInput', d, messageId: i.messageId }) === null) {
         problems.push(`I2: at rest ${d} cannot take back ${i.messageId}, which it sent and the cloud did not run`);
+      }
+    }
+  }
+  for (const d of DEVICES) {
+    const dev = w.devices[d];
+    if (!s.paired[d] || dev.unpaired || dev.conn !== 'home' || dev.epoch !== s.epoch || dev.pairing !== s.pairing[d]) continue;
+    if (queueOps(dev).length > 0 || dev.copy?.frozenWritable || dev.held.some((h) => h.state !== 'held')) continue;
+    const heldElsewhere = c.writer.at !== 'none' && c.writer.at !== 'deleted' && !(c.writer.at === 'device' && c.writer.valid && c.writer.device === d);
+    const expectOther = dev.copy !== null && dev.copy.detached && !dev.copy.linked && heldElsewhere;
+    if (dev.otherConversation !== expectOther) {
+      problems.push(`I11: at rest otherConversation on ${d} is ${dev.otherConversation} while expected ${expectOther}`);
+    }
+  }
+  problems.push(...atRestFrozen(w));
+  return problems;
+}
+
+const RESOLVE_CHOICES = ['runHere', 'return', 'abandon', 'keep', 'localOnly', 'continueHere', 'resend'] as const;
+
+function hasAnyUserChoice(w: World, d: DeviceId): boolean {
+  const dev = w.devices[d];
+  for (const o of dev.ops) {
+    if (o.closed) continue;
+    if (RESOLVE_CHOICES.some((choice) => step(w, { t: 'resolve', d, opId: o.id, choice }) !== null)) return true;
+  }
+  for (const t of ['retryUpload', 'chooseFolder', 'runHere', 'returnOp', 'cancelToCloud', 'cancelMove', 'deleteConversation', 'dispatchHeld', 'heldToReturned', 'sendReturned', 'dropReturned', 'reclaimHere', 'moveBack'] as const) {
+    if (step(w, { t, d }) !== null) return true;
+  }
+  if ((['keepLocal', 'useCloud'] as const).some((choice) => step(w, { t: 'resolveCopy', d, choice }) !== null)) return true;
+  if (step(w, { t: 'raw', d, body: { kind: 'continue', requestId: `chk:${d}` } }) !== null) return true;
+  if (step(w, { t: 'followUp', d, attach: false }) !== null) return true;
+  return false;
+}
+
+/** I13 at rest: every undecided frozen item appears in "需要你决定" with at least one available choice, and nothing rests without a choice. */
+function atRestFrozen(w: World): string[] {
+  const problems: string[] = [];
+  const s = w.server;
+  const c = s.conv;
+  let cachedDecisions: Partial<Record<DeviceId, ReturnType<typeof decisionsOf>>> | null = null;
+  const getDecisions = (d: DeviceId): ReturnType<typeof decisionsOf> => {
+    if (!cachedDecisions) cachedDecisions = {};
+    if (!cachedDecisions[d]) cachedDecisions[d] = decisionsOf(w.devices[d]);
+    return cachedDecisions[d]!;
+  };
+  for (const f of w.frozen) {
+    if (f.decision !== null) continue;
+    if (f.kind === 'op') {
+      const d = f.device!;
+      const dev = w.devices[d];
+      const op = dev.ops.find((o) => !o.closed && o.id === f.targetId);
+      if (!op) continue;
+      if (op.kind === 'revoke' && op.targetOp !== null && dev.ops.some((t) => !t.closed && t.id === op.targetOp)) continue;
+      const listed = getDecisions(d).find((e) => e.kind === 'op' && e.id === op.id);
+      const hasChoice = Boolean(listed && listed.choices.length > 0) && listed!.choices.some((choice) => step(w, { t: 'resolve', d, opId: op.id, choice }) !== null);
+      if (!hasChoice) {
+        problems.push(`I13: at rest frozen op ${op.id} (${op.kind}) on ${d} has no available choice in decisions`);
+      }
+    } else if (f.kind === 'copy') {
+      const d = f.device!;
+      const listed = getDecisions(d).find((e) => e.kind === 'copy');
+      const hasChoice =
+        Boolean(listed && listed.choices.length > 0) &&
+        listed!.choices.some((choice) => step(w, { t: 'resolveCopy', d, choice: choice as 'keepLocal' | 'useCloud' }) !== null);
+      if (!hasChoice) {
+        problems.push(`I13: at rest frozen writable copy on ${d} has no available choice in decisions`);
+      }
+    } else if (f.kind === 'held') {
+      const d = f.device!;
+      const dev = w.devices[d];
+      if (!dev.held.some((h) => h.messageId === f.messageId)) continue;
+      const listed = getDecisions(d).find((e) => e.kind === 'held' && e.id === f.messageId);
+      const hasChoice =
+        Boolean(listed && listed.choices.length > 0) &&
+        (step(w, { t: 'dispatchHeld', d }) !== null ||
+          step(w, { t: 'heldToReturned', d }) !== null ||
+          (['keepLocal', 'useCloud'] as const).some((choice) => step(w, { t: 'resolveCopy', d, choice }) !== null));
+      if (!hasChoice) {
+        problems.push(`I13: at rest frozen held input ${f.messageId} on ${d} has no available choice in decisions`);
+      }
+    } else if (f.kind === 'returned') {
+      const d = f.device!;
+      const dev = w.devices[d];
+      if (!dev.returned.some((r) => r.messageId === f.messageId)) continue;
+      const listed = getDecisions(d).find((e) => e.kind === 'returned' && e.id === f.messageId);
+      const hasChoice = Boolean(listed && listed.choices.length > 0) && (step(w, { t: 'dropReturned', d }) !== null || step(w, { t: 'sendReturned', d }) !== null);
+      if (!hasChoice) {
+        problems.push(`I13: at rest frozen returned input ${f.messageId} on ${d} has no available choice in decisions`);
+      }
+    } else if (f.kind === 'serverInput' && f.frozenAtEpoch === s.epoch) {
+      if (!c.paused) {
+        problems.push(`I13: at rest server conversation with frozen input ${f.messageId} is not paused`);
+      }
+      for (const d of DEVICES) {
+        const dev = w.devices[d];
+        const copyFrozen = w.frozen.some((x) => x.kind === 'copy' && x.device === d && x.decision === null);
+        if (!s.paired[d] || dev.unpaired || dev.conn !== 'home' || dev.epoch !== s.epoch || queueOps(dev).length > 0 || copyFrozen) continue;
+        if (dev.copy && !dev.copy.linked) continue;
+        const canDecide =
+          step(w, { t: 'raw', d, body: { kind: 'continue', requestId: `chk:${d}` } }) !== null ||
+          step(w, { t: 'moveBack', d }) !== null ||
+          step(w, { t: 'reclaimHere', d }) !== null ||
+          step(w, { t: 'returnInput', d, messageId: f.messageId! }) !== null ||
+          step(w, { t: 'deleteConversation', d }) !== null;
+        if (!canDecide) {
+          problems.push(`I13: at rest frozen server input ${f.messageId} has no available choice on ${d}`);
+        }
+      }
+    }
+  }
+  for (const d of DEVICES) {
+    const dev = w.devices[d];
+    const head = headOp(dev);
+    if (head) {
+      const mover = c.move?.device;
+      const moverHasChoice = mover !== undefined && mover !== 'Z' && mover !== d && hasAnyUserChoice(w, mover);
+      if (!hasAnyUserChoice(w, d) && !moverHasChoice) {
+        problems.push(`I13: at rest ${head.id} (${head.kind}, ${head.state}) on ${d} stops with no available choice`);
+      }
+    }
+    for (const m of dev.messages) {
+      if (m.mark !== 'unknown') continue;
+      const hasOpen = dev.ops.some((o) => !o.closed && o.messageId === m.messageId);
+      const decidedOffTarget = w.frozen.some(
+        (f) =>
+          f.kind === 'op' &&
+          f.device === d &&
+          f.messageId === m.messageId &&
+          (f.decision === 'keep' || f.decision === 'abandon') &&
+          !(dev.conn === 'home' && !dev.unpaired && dev.epoch === f.opEpoch && dev.pairing === f.opPairing),
+      );
+      if (!hasOpen && !decidedOffTarget) {
+        problems.push(`I13: at rest ${m.messageId} on ${d} is stuck at unknown outside decisions with no available choice`);
       }
     }
   }
@@ -970,7 +1769,7 @@ export function settle(start: World, memo?: Map<number, string[]>): { world: Wor
         go({ t: 'read', d });
         flush();
       }
-      for (const t of ['reclaim', 'mirror', 'drive', 'driveUpload'] as const) {
+      for (const t of ['mirror', 'drive', 'driveUpload'] as const) {
         go({ t, d });
         flush();
       }
@@ -1009,7 +1808,7 @@ export interface ExploreOptions {
 
 // Whether some record of the computer is about to publish an upload.
 function wantsUpload(dev: Device): boolean {
-  return dev.ops.some((o) => !o.closed && o.beginRequestId !== null && !o.uploaded && (o.kind === 'followUp' || o.kind === 'toCloud'));
+  return dev.ops.some((o) => !o.closed && o.beginRequestId !== null && !o.uploaded && (o.kind === 'createTask' || o.kind === 'followUp' || o.kind === 'toCloud'));
 }
 
 /** Every action worth trying in a state. An action that is not available there is dropped by `step`. */
@@ -1020,38 +1819,36 @@ export function candidates(w: World, options: ExploreOptions): Action[] {
   const room = w.requests.length + w.replies.length < options.maxInFlight;
   for (const d of DEVICES) {
     const dev = w.devices[d];
-    for (const t of [
-      'create',
-      'runHere',
-      'returnOp',
-      'replaceTask',
-      'deleteConversation',
-      'cancelToCloud',
-      'moveBack',
-      'cancelMove',
-      'chooseFolder',
-      'loseFolder',
-      'stop',
-      'heldToReturned',
-      'sendReturned',
-      'dropReturned',
-      'retryUpload',
-      'saveBackup',
-      'backupWritten',
-      'dispatchHeld',
-      'localStart',
-      'localClose',
-      'localFinish',
-      'quit',
-    ] as const) {
-      list.push({ t, d });
+    const hasOpen = dev.ops.some((o) => !o.closed);
+    const hasLocalWork = dev.held.some((h) => h.state === 'dispatching') || dev.ops.some((o) => !o.closed && o.kind === 'localRun');
+    if (dev.copy === null && dev.ops.length === 0 && dev.messages.length === 0) {
+      list.push({ t: 'create', d }, { t: 'create', d, attach: true });
     }
-    list.push({ t: 'create', d, attach: true });
-    list.push({ t: 'followUp', d, attach: false }, { t: 'followUp', d, attach: true }, { t: 'followUp', d, attach: false, large: true });
-    list.push({ t: 'toCloud', d, folder: false }, { t: 'toCloud', d, folder: true });
+    if (hasOpen) {
+      for (const t of ['runHere', 'returnOp', 'replaceTask', 'cancelToCloud', 'cancelMove', 'loseFolder'] as const) list.push({ t, d });
+      if (dev.ops.some((o) => !o.closed && o.state === 'blocked')) list.push({ t: 'retryUpload', d });
+      if (dev.ops.some((o) => !o.closed && o.kind === 'backupSaved' && o.state === 'saving')) list.push({ t: 'backupWritten', d });
+    } else if (dev.messages.some((m) => m.mark === 'notRun')) {
+      list.push({ t: 'runHere', d });
+    }
+    if (dev.copy !== null || hasOpen) {
+      list.push({ t: 'deleteConversation', d });
+    }
+    if (dev.copy !== null) {
+      list.push({ t: 'moveBack', d }, { t: 'stop', d }, { t: 'saveBackup', d });
+      list.push({ t: 'followUp', d, attach: false }, { t: 'followUp', d, attach: true }, { t: 'followUp', d, attach: false, large: true });
+      if (dev.copy.writable && !dev.copy.detached) {
+        list.push({ t: 'toCloud', d, folder: false }, { t: 'toCloud', d, folder: true });
+      }
+    }
+    if (dev.folderMissing) list.push({ t: 'chooseFolder', d });
+    if (dev.held.length > 0) list.push({ t: 'heldToReturned', d }, { t: 'dispatchHeld', d });
+    if (dev.returned.length > 0) list.push({ t: 'sendReturned', d }, { t: 'dropReturned', d });
+    if (hasLocalWork) list.push({ t: 'localStart', d }, { t: 'localClose', d }, { t: 'localFinish', d });
+    list.push({ t: 'quit', d });
     for (const i of dev.copy?.inputs ?? []) if (i.mine) list.push({ t: 'returnInput', d, messageId: i.messageId });
     for (const m of dev.messages) if (m.attachments) list.push({ t: 'moveOriginal', d, messageId: m.messageId });
-    if (room) for (const t of ['drive', 'driveUpload', 'list', 'read', 'mirror', 'reclaim', 'reclaimHere'] as const) list.push({ t, d });
+    if (room) for (const t of ['drive', 'driveUpload', 'list', 'read', 'mirror', 'reclaimHere'] as const) list.push({ t, d });
     list.push({ t: 'connect', d, to: 'off' }, { t: 'connect', d, to: 'home' });
     if (c.writer.at === 'cloud' && s.up) {
       const count = (kind: string): number => c.requests.filter((r) => r.device === d && r.kind === kind).length;
@@ -1064,8 +1861,13 @@ export function candidates(w: World, options: ExploreOptions): Action[] {
     if (options.lines) {
       list.push({ t: 'connect', d, to: 'away' });
       for (const o of dev.ops) {
-        if (o.closed || o.resolved !== null) continue;
-        for (const choice of ['runHere', 'return', 'abandon', 'keep', 'localOnly', 'continueHere']) list.push({ t: 'resolve', d, opId: o.id, choice });
+        if (o.closed || !o.frozen || o.resolved !== null) continue;
+        for (const choice of ['runHere', 'return', 'abandon', 'keep', 'localOnly', 'continueHere', 'resend']) {
+          list.push({ t: 'resolve', d, opId: o.id, choice });
+        }
+      }
+      if (dev.copy?.frozenWritable) {
+        list.push({ t: 'resolveCopy', d, choice: 'keepLocal' }, { t: 'resolveCopy', d, choice: 'useCloud' });
       }
       list.push({ t: 'event', event: { type: 'removeDevice', device: d } }, { t: 'event', event: { type: 'pair', device: d } });
     }
@@ -1085,7 +1887,7 @@ export function candidates(w: World, options: ExploreOptions): Action[] {
   if (s.uploads.some((u) => !u.used) && s.clock < WEEK) list.push({ t: 'event', event: { type: 'advance', by: WEEK } });
   if (options.lines) {
     // A backup is taken again once the conversation has changed; a restore may follow a restore, and be undone.
-    if (s.backup === null || JSON.stringify(s.backup.conv) !== JSON.stringify(c)) list.push({ t: 'event', event: { type: 'backup' } });
+    if (s.backup === null || partHash(s.backup.conv) !== partHash(c)) list.push({ t: 'event', event: { type: 'backup' } });
     if (s.epoch < 3) list.push({ t: 'event', event: { type: 'restore' } }, { t: 'event', event: { type: 'undoRestore' } });
   }
   return list;
@@ -1125,6 +1927,8 @@ export interface Exploration {
   checked: number;
   transitions: number;
   failures: Failure[];
+  // When `collectReached` is enabled, the hashes of every state checked by this search or shard.
+  reached?: Set<number>;
 }
 
 /** The kind of a problem: its text without the names of messages, requests and computers. */
@@ -1138,13 +1942,19 @@ export function problemKind(problem: string): string {
  * there. A state with a problem is not followed further. The shortest sequence of each kind of problem is kept,
  * up to `maxFailures` kinds.
  *
- * With `shard`, the search reaches the same states and checks only those whose hash falls to the shard; the
- * shards of one search together check every state once.
+ * With `shard`, states before `splitAt` (default 1: the start states themselves) are checked by shard 0, while
+ * every valid successor at depth `splitAt` receives a global 0-based `branch` number in start and candidate order
+ * and belongs solely to `branch % count === index`, which expands it to `depth` and checks every state it reaches.
  */
 export function explore(
   starts: World[],
   depth: number,
-  options: ExploreOptions & { settleDepth: number; maxFailures?: number; shard?: { index: number; count: number } },
+  options: ExploreOptions & {
+    settleDepth: number;
+    maxFailures?: number;
+    shard?: { index: number; count: number; splitAt?: number };
+    collectReached?: boolean;
+  },
 ): Exploration {
   const seen = new Set<number>();
   // What bringing each state to rest found, by the state a round of it started in.
@@ -1153,49 +1963,68 @@ export function explore(
   const kinds = new Set<string>();
   const limit = options.maxFailures ?? 5;
   const shard = options.shard;
+  const splitAt = shard ? (shard.splitAt ?? 1) : 0;
+  const reached = options.collectReached ? new Set<number>() : undefined;
   let checked = 0;
   let transitions = 0;
-  let frontier: Array<{ world: World; start: number; path: Action[] }> = [];
-  // The states of the last level are checked and not followed, so they are not kept.
-  const visit = (world: World, start: number, path: Action[], keep = true): void => {
+  let frontier: Array<{ world: World; start: number; path: Action[] } | null> = [];
+  const inspect = (world: World, h: number, start: number, path: Action[]): boolean => {
+    checked += 1;
+    reached?.add(h);
+    let problems = check(world);
+    let atRest = false;
+    if (problems.length === 0 && path.length <= options.settleDepth) {
+      problems = settle(world, rests).problems;
+      atRest = true;
+    }
+    if (problems.length > 0) {
+      const kind = problemKind(problems[0]);
+      if (!kinds.has(kind) && kinds.size < limit) {
+        kinds.add(kind);
+        failures.push({ start, path, problems, atRest });
+      }
+      // A state that is sound in itself is followed further, so that the problems behind it are found too.
+      if (!atRest) return false;
+    }
+    return true;
+  };
+  starts.forEach((world, start) => {
     const h = stateHash(world);
     if (seen.has(h)) return;
     seen.add(h);
-    if (!shard || h % shard.count === shard.index) {
-      checked += 1;
-      let problems = check(world);
-      let atRest = false;
-      if (problems.length === 0 && path.length <= options.settleDepth) {
-        problems = settle(world, rests).problems;
-        atRest = true;
-      }
-      if (problems.length > 0) {
-        const kind = problemKind(problems[0]);
-        if (!kinds.has(kind) && kinds.size < limit) {
-          kinds.add(kind);
-          failures.push({ start, path, problems, atRest });
-        }
-        // A state that is sound in itself is followed further, so that the problems behind it are found too.
-        if (!atRest) return;
-      }
-    }
-    if (keep) frontier.push({ world, start, path });
-  };
-  starts.forEach((world, start) => visit(world, start, []));
+    const checkHere = !shard || shard.index === 0;
+    const ok = checkHere ? inspect(world, h, start, []) : check(world).length === 0;
+    if (ok && depth > 0) frontier.push({ world, start, path: [] });
+  });
   for (let level = 0; level < depth && kinds.size < limit; level += 1) {
     const current = frontier;
     frontier = [];
-    const last = level + 1 === depth;
-    while (current.length > 0) {
+    const nextDepth = level + 1;
+    const last = nextDepth === depth;
+    let branch = 0;
+    for (let i = 0; i < current.length && kinds.size < limit; i += 1) {
       // Each state is let go once its successors are made.
-      const { world, start, path } = current.pop()!;
+      const entry = current[i]!;
+      current[i] = null;
+      const { world, start, path } = entry;
       for (const action of candidates(world, options)) {
         const next = step(world, action);
         if (!next) continue;
         transitions += 1;
-        visit(next, start, [...path, action], !last);
+        const h = stateHash(next);
+        if (seen.has(h)) continue;
+        seen.add(h);
+        if (shard && nextDepth === splitAt) {
+          const b = branch;
+          branch += 1;
+          if (b % shard.count !== shard.index) continue;
+        }
+        const nextPath = [...path, action];
+        const checkHere = !shard || nextDepth >= splitAt || shard.index === 0;
+        const ok = checkHere ? inspect(next, h, start, nextPath) : check(next).length === 0;
+        if (ok && !last) frontier.push({ world: next, start, path: nextPath });
       }
     }
   }
-  return { states: seen.size, checked, transitions, failures };
+  return { states: seen.size, checked, transitions, failures, ...(reached ? { reached } : {}) };
 }

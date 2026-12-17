@@ -5,6 +5,7 @@ import type {
   Action,
   Answer,
   CommandKind,
+  DecisionEntry,
   DeviceId,
   GivenInput,
   InputState,
@@ -85,6 +86,8 @@ export interface InputView {
   received: boolean;
   hasBody: boolean;
   attachments: boolean;
+  waits: boolean;
+  frozen: boolean;
   sourceKind: SourceKind;
   // Every launch of a worker for the input on this data line, and how many began from the original message.
   launches: Array<'new' | 'resume'>;
@@ -128,7 +131,7 @@ export interface OpView {
   requestId: string;
   beginRequestId: string | null;
   seen: string | null;
-  queryOnly: boolean;
+  frozen: boolean;
   uploaded: boolean;
   // toDevice: the package the record received.
   packageVersion: number | null;
@@ -143,17 +146,20 @@ export interface DeviceView {
   first: Partial<Record<OpKind, OpView>>;
   openList: Array<{ kind: OpKind; then: Then | null }>;
   allClosed: boolean;
-  held: Array<{ messageId: string; state: 'held' | 'dispatching'; auto: boolean; attachments: boolean; files: boolean; handoff: string | null }>;
+  held: Array<{ messageId: string; state: 'held' | 'dispatching'; auto: boolean; frozen: boolean; acknowledged: boolean; attachments: boolean; files: boolean; handoff: string | null }>;
   returned: Returned[];
   messages: Array<{ messageId: string; mark: MessageMark }>;
   lastMessage: string | null;
   // The conversation as the computer shows it, in order, and whether the sidebar lists it.
   shown: Array<{ messageId: string; label: ShownLabel }>;
+  otherShown: Array<{ messageId: string; label: ShownLabel }>;
+  decisions: DecisionEntry[];
   inSidebar: boolean;
   copy: {
     linked: boolean;
     detached: boolean;
     writable: boolean;
+    frozenWritable: boolean;
     version: { seq: number; contentRevision: number } | null;
     ledger: string[];
     inputs: Array<{ messageId: string; state: InputState; content: boolean; sourceKind: SourceKind | null }>;

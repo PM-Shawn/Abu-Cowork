@@ -97,7 +97,19 @@ export function cloudTaskRunning(): World {
 export function localWithHeld(messageIds: string[], attached: string[] = []): World {
   const w = clone(emptyWorld());
   w.devices.A.copy = ownCopy();
-  w.devices.A.held = messageIds.map((messageId) => ({ messageId, state: 'held', auto: true, registered: false, finalized: false, handoff: null, attachments: attached.includes(messageId), files: true, line: null }));
+  w.devices.A.held = messageIds.map((messageId) => ({
+    messageId,
+    state: 'held',
+    auto: true,
+    frozen: false,
+    acknowledged: true,
+    registered: false,
+    finalized: false,
+    handoff: null,
+    attachments: attached.includes(messageId),
+    files: true,
+    line: null,
+  }));
   return w;
 }
 
@@ -116,4 +128,11 @@ export function moveReady(): World {
   const done = runToEnd(rpc(play(emptyWorld(), { t: 'create', d: 'A' }), 'A'));
   const asked = rpc(play(look(done, 'B'), { t: 'moveBack', d: 'B' }), 'B');
   return play(asked, ev('moveReady'));
+}
+
+/** A cloud conversation was backed up while idle in the cloud and then moved back to B. */
+export function backedUpMovedToB(): World {
+  const done = play(runToEnd(rpc(play(emptyWorld(), { t: 'create', d: 'A' }), 'A')), ev('backup'));
+  const ready = play(rpc(play(look(done, 'B'), { t: 'moveBack', d: 'B' }), 'B'), ev('moveReady'));
+  return rpc(rpc(ready, 'B'), 'B');
 }

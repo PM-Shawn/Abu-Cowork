@@ -60,6 +60,8 @@ export interface Input {
   // The committed writes of the input's run, and every launch of a worker for it on this data line.
   steps: number;
   launches: Launch[];
+  requeuedAt: number;
+  consentedLaunches: number;
 }
 
 export interface Run {
@@ -86,6 +88,7 @@ export interface GivenInput {
   // The input waits for the user wherever it goes: the cloud did not run it and ran a later input, the
   // conversation was paused, or the computer that hands it over held it for the user.
   skipped: boolean;
+  wasInterrupted?: boolean;
 }
 
 /** An input handed to a computer and not received yet, with its body, attachment flag and handover id. */
@@ -94,6 +97,7 @@ export interface HandedInput {
   content: boolean;
   attachments: boolean;
   handoff: string;
+  wasInterrupted?: boolean;
 }
 
 export interface Move {
@@ -102,8 +106,9 @@ export interface Move {
   stage: 'preparing' | 'ready';
   packageVersion: number | null;
   manifest: GivenInput[];
-  // The inputs of the manifest that were unstarted; a move that does not complete restores that state.
+  // The inputs of the manifest that were unstarted or interrupted; a move that does not complete restores those states.
   unstarted: string[];
+  interrupted: string[];
   ledger: string[];
   // The inputs outside the message file that the copy keeps showing, and the goal.
   inputs: SnapshotInput[];
@@ -144,6 +149,7 @@ export type Command =
   | {
       kind: 'revokeInput';
       requestId: string;
+      conversationId?: string;
       messageId: string;
       sourceKind: SourceKind;
       sourceRequestId: string;
@@ -153,7 +159,7 @@ export type Command =
   | { kind: 'revokeMove'; requestId: string; targetRequestId: string }
   // `seen`: the run the copy showed when the user stopped it.
   | { kind: 'stop'; requestId: string; seen: string | null }
-  | { kind: 'delete'; requestId: string }
+  | { kind: 'delete'; requestId: string; conversationId?: string }
   | { kind: 'goalSet'; requestId: string; messageId: string }
   | { kind: 'pause'; requestId: string }
   | { kind: 'continue'; requestId: string }
@@ -230,6 +236,7 @@ export interface SnapshotInput {
   attachments: boolean;
   large: boolean;
   waits: boolean;
+  wasInterrupted?: boolean;
 }
 
 export interface Snapshot {
@@ -333,6 +340,7 @@ export interface Upload {
   // The conversation the upload belongs to: `this`, `other`, or a newly spawned cloud conversation id.
   conversation: string;
   messageId: string | null;
+  refs: string[];
   used: boolean;
   at: number;
 }
@@ -345,6 +353,7 @@ export interface FolderFile {
 
 export interface Revocation {
   device: Holder;
+  conversationId?: string;
   messageId: string;
   sourceKind: SourceKind;
   sourceRequestId: string;
@@ -466,6 +475,7 @@ export interface Held {
   // The data line and pairing of the handover, on which alone its attachments can be fetched; null for a
   // message written here.
   line: { epoch: number; pairing: number } | null;
+  wasInterrupted?: boolean;
 }
 
 export interface Package {
@@ -521,6 +531,7 @@ export interface Op {
   resolved: string | null;
   // Ghost: the data line of the copy the user acted on.
   basis: number | null;
+  hadIncompleteAttachments?: boolean;
 }
 
 export interface Returned {
@@ -554,8 +565,9 @@ export interface SavedCopy {
   id: string;
   ledger: string[];
   returned: Returned[];
-  running: { messageId: string; attachments: boolean; state: 'permit' | 'running'; finalized: boolean } | null;
+  running: { messageId: string; attachments: boolean; state: 'permit' | 'running'; finalized: boolean; hadIncompleteAttachments?: boolean } | null;
   goalPaused: boolean;
+  consumedOrigins?: string[];
 }
 
 export interface Copy {
@@ -582,21 +594,6 @@ export interface Copy {
   sent: SentMessage[];
 }
 
-export interface StaleCopy {
-  copy: Copy;
-  targetCopyId: string | null;
-}
-
-export interface RetainedWritable {
-  epoch: number;
-  pairing: number;
-  locationRevision: number;
-  version: { seq: number; contentRevision: number } | null;
-  ledger: string[];
-  held: Held[];
-  goal: boolean;
-}
-
 export interface SentMessage {
   messageId: string;
   at: number;
@@ -620,10 +617,9 @@ export interface Device {
   lastMessageId: string | null;
   // Independent local conversations saved when a data-line or pairing change met unfinished work (§2.1.1).
   copies: SavedCopy[];
+  consumedDrafts: string[];
+  pendingServerInputs: Array<{ messageId: string; attachments: boolean; epoch: number | null; pairing: number; targetCopyId: string | null }>;
   copy: Copy | null;
-  staleCopy: StaleCopy | null;
-  retainedWritable: RetainedWritable | null;
-  retainedHanded: Held[];
   // What this computer last read of the cloud conversation listed beside an unlinked local conversation.
   otherCopy: Copy | null;
   reading: { snapshot: Snapshot; received: number } | null;
@@ -634,8 +630,9 @@ export interface Device {
   // The folder the conversation's files are installed into is missing on this computer.
   folderMissing: boolean;
   // Attachment copies kept for messages that can still be returned, each with the data line the message was
-  // sent on, and originals the user moved.
+  // sent on, local originals chosen on this computer, and originals the user moved.
   attachmentCopies: Array<{ messageId: string; epoch: number }>;
+  localOriginals: string[];
   movedOriginals: string[];
   // Handovers whose inputs this computer has stored, as `<handoff>/<messageId>`.
   took: string[];
@@ -731,10 +728,18 @@ export interface PreChangeContent {
   serverEpoch: number;
   ownerDevice: DeviceId | null;
   messageId: string;
-  kind: 'unfinishedInput' | 'writtenMessage';
+  kind: 'unfinishedInput' | 'writtenMessage' | 'copyMessage';
   attachments: boolean;
   inCloudBefore: boolean;
   deletedByUser: boolean;
+}
+
+export interface PreChangeOrder {
+  id: string;
+  changeAt: number;
+  device: DeviceId;
+  messages: string[];
+  pendingAfter: string[];
 }
 
 export interface SavedCopySend {
@@ -778,8 +783,11 @@ export interface World {
   changeSeq: number;
   lineGuards: LineGuard[];
   preChange: PreChangeContent[];
+  preChangeOrders: PreChangeOrder[];
   totalExecs: Record<DeviceId, Record<string, number>>;
   fromSavedCopy: SavedCopySend[];
+  originals: Record<DeviceId, string[]>;
+  deviceFiles: Record<DeviceId, string[]>;
 }
 
 export type SyncKind = 'list' | 'read' | 'mirror' | 'reclaim';

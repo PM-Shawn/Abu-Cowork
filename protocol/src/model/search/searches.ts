@@ -6,7 +6,10 @@ import {
   backedUpMovedToB,
   backedUpUnconfirmedMove,
   cloudTaskRunning,
+  committedBeforeRunEnd,
+  crossDeviceInterruptedAttachment,
   emptyBackupToCloudRunning,
+  emptyBackupWithOtherCopy,
   heldWithAttachments,
   moveReady,
   persistedRefusedDelete,
@@ -38,12 +41,12 @@ interface Search {
  */
 export const SEARCHES = {
   // Up to 5 steps on one data line, from an empty server and from a running task (split at depth 2).
-  sameLineFromStart: { starts: () => [emptyWorld(), cloudTaskRunning()], depth: 5, options: { maxInFlight: 2, lines: false }, splitAt: 2, shards: 6 },
+  sameLineFromStart: { starts: () => [emptyWorld(), cloudTaskRunning()], depth: 5, options: { maxInFlight: 2, lines: false }, splitAt: 2, shards: 8 },
   // Up to 5 steps on one data line, from two waiting inputs in the cloud, and from two on the computer, the first
   // with attachment files, that the computer hands to the cloud (split at depth 2).
-  sameLineFromTwoQueued: { starts: () => [twoQueued(), heldWithAttachments()], depth: 5, options: { maxInFlight: 2, lines: false }, splitAt: 2, shards: 8 },
+  sameLineFromTwoQueued: { starts: () => [twoQueued(), heldWithAttachments()], depth: 5, options: { maxInFlight: 2, lines: false }, splitAt: 2, shards: 13 },
   // Up to 5 steps on one data line, from a ready move back (split at depth 2).
-  sameLineFromMoveReady: { starts: () => [moveReady()], depth: 5, options: { maxInFlight: 2, lines: false }, splitAt: 2, shards: 7 },
+  sameLineFromMoveReady: { starts: () => [moveReady()], depth: 5, options: { maxInFlight: 2, lines: false }, splitAt: 2, shards: 9 },
   // Up to 4 steps that may change the data line: backups, restores, removed devices, pairing and the user's choices (split at depth 2).
   dataLines: {
     starts: () => [
@@ -58,14 +61,17 @@ export const SEARCHES = {
       emptyBackupToCloudRunning(),
       writableMovedWithHeldAndGoal(),
       persistedRefusedDelete(),
+      emptyBackupWithOtherCopy(),
+      committedBeforeRunEnd(),
+      crossDeviceInterruptedAttachment(),
     ],
     depth: 4,
     options: { maxInFlight: 2, lines: true },
     splitAt: 2,
-    shards: 15,
+    shards: 44,
   },
   // Up to 2 further steps, the data line changing too, after every state the named cases pass through (split at depth 1).
-  afterNamedCases: { starts: namedTrail, depth: 2, options: { maxInFlight: 3, lines: true }, splitAt: 1, shards: 16 },
+  afterNamedCases: { starts: namedTrail, depth: 2, options: { maxInFlight: 3, lines: true }, splitAt: 1, shards: 30 },
 } satisfies Record<string, Search>;
 
 export type SearchName = keyof typeof SEARCHES;

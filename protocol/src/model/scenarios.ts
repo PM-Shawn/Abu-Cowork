@@ -97,6 +97,9 @@ export function cloudTaskRunning(): World {
 export function localWithHeld(messageIds: string[], attached: string[] = []): World {
   const w = clone(emptyWorld());
   w.attached = [...attached];
+  w.originals.A = [...attached];
+  w.deviceFiles.A = [...attached];
+  w.devices.A.localOriginals = [...attached];
   w.devices.A.copy = ownCopy();
   w.devices.A.held = messageIds.map((messageId) => ({
     messageId,
@@ -192,4 +195,46 @@ export function persistedRefusedDelete(): World {
   w = rpc(rpc(w, 'B'), 'B');
   const asked = ask(play(w, { t: 'deleteConversation', d: 'A' }), 'A');
   return play(asked, { t: 'replyQuit', n: asked.replies.length - 1 });
+}
+
+/** An earlier empty server backup while A holds a detached local copy and a beside-listed cloud conversation (`otherCopy`). */
+export function emptyBackupWithOtherCopy(): World {
+  let w = play(emptyWorld(), ev('backup'));
+  w = askLost(play(w, { t: 'create', d: 'A' }), 'A');
+  w = runToEnd(w);
+  w = look(w, 'B');
+  w = runToEnd(rpc(play(w, { t: 'followUp', d: 'B', attach: false }), 'B'));
+  w = play(
+    w,
+    { t: 'connect', d: 'A', to: 'off' },
+    { t: 'runHere', d: 'A' },
+    { t: 'localStart', d: 'A' },
+    { t: 'localFinish', d: 'A' },
+    { t: 'connect', d: 'A', to: 'home' },
+  );
+  w = rpc(w, 'A');
+  return look(w, 'A');
+}
+
+/** A cloud run that committed its write to the message file before reaching `runEnd`. */
+export function committedBeforeRunEnd(): World {
+  return write(cloudTaskRunning());
+}
+
+/** An attached follow-up whose original file was moved on A and whose cloud run became `interrupted`, read by A and B. */
+export function crossDeviceInterruptedAttachment(): World {
+  let w = runToEnd(rpc(play(emptyWorld(), { t: 'create', d: 'A' }), 'A'));
+  w = look(w, 'A');
+  w = play(w, { t: 'followUp', d: 'A', attach: true });
+  w = rpc(rpc(w, 'A'), 'A');
+  w = play(
+    w,
+    { t: 'moveOriginal', d: 'A', messageId: 'Am4' },
+    ev('takeSlot'),
+    ev('grant'),
+    ev('crash'),
+    ev('takeSlot'),
+    ev('prepFail'),
+  );
+  return look(look(w, 'A'), 'B');
 }

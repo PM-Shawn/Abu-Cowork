@@ -53,6 +53,9 @@ describe('DevicesPanel', () => {
     const rows = within(table).getAllByRole('row');
     expect(rows[0]).toHaveTextContent(/名称.*类型.*最近在线.*配对时间/);
     expect(rows[1]).toHaveTextContent('办公室电脑');
+    expect(within(rows[1]).getByTitle('办公室电脑')).toBeVisible();
+    expect(table.compareDocumentPosition(screen.getByRole('button', { name: '移除其他全部设备' }))
+      & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(within(rows[1]).getByText('这台电脑')).toBeInTheDocument();
     expect(rows[1]).toHaveTextContent('电脑');
     expect(rows[2]).toHaveTextContent('我的手机');
@@ -85,7 +88,7 @@ describe('DevicesPanel', () => {
     await waitFor(() => expect(screen.queryByText('我的手机')).toBeNull());
     expect(connection.removeOtherDevices).toHaveBeenCalledTimes(1);
     expect(screen.getByText('办公室电脑')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '移除其他全部设备' })).toBeDisabled();
+    expect(screen.queryByRole('button', { name: '移除其他全部设备' })).toBeNull();
   });
 
   it('renames a device', async () => {

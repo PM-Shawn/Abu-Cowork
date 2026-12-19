@@ -585,7 +585,7 @@ test.describe('S15 备份和恢复', () => {
     // Change the backup password in Settings → Cloud → Backup.
     const section = backupSection(page);
     await section.getByLabel('备份密码', { exact: true }).fill(PASSWORD_TWO);
-    await section.getByRole('button', { name: '保存', exact: true }).click();
+    await section.getByRole('button', { name: '更改密码', exact: true }).click();
     const currentPrompt = page.getByRole('dialog', { name: '当前备份密码' });
     await expect(currentPrompt).toBeVisible();
     await currentPrompt.getByLabel('备份密码', { exact: true }).fill(PASSWORD_ONE);

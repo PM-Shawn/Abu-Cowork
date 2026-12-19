@@ -13,7 +13,8 @@ import { InlineMessage } from '@/components/ds/inline-message';
 import { Spinner } from '@/components/ds/spinner';
 import { TextField } from '@/components/ds/text-field';
 import { CloudHostError, isConnectionLoss } from '@/core/cloud/bridge';
-import { CloudRpcError } from '@/core/cloud/client';
+import { CloudRpcError, type PairedServer } from '@/core/cloud/client';
+import { lastReadings, rememberReadings } from './cloudSettingsReadings';
 import {
   addFilesToCloudFolder,
   createCloudFolder,
@@ -52,12 +53,15 @@ function describeFailure(t: TranslationDict, error: unknown): string {
  * 「设置 → 云端」 cloud folders management (PRD S11):
  * create a cloud folder, view its files, upload files, download files to this computer, and delete.
  */
-export default function CloudFoldersPanel({ deps, revision }: { deps: CloudTaskDeps; revision: number }) {
+export default function CloudFoldersPanel({ deps, revision, server, connected = true }: {
+  deps: CloudTaskDeps; revision: number; server?: PairedServer; connected?: boolean;
+}) {
   const { t } = useI18n();
   const confirm = useConfirm();
   const addToast = useToastStore((s) => s.addToast);
   const setGlobalCloudFolders = useCloudTaskStore((s) => s.setCloudFolders);
-  const [folders, setFolders] = useState<CloudFolderSummary[] | null>(null);
+  const [folders, setFolders] = useState<CloudFolderSummary[] | null>(() =>
+    !connected && server ? lastReadings(server)?.folders ?? null : null);
   // Why the list of folders could not be read, until a read succeeds.
   const [foldersFailure, setFoldersFailure] = useState<string | null>(null);
   const [selectedFolderId, setSelectedFolderId] = useState<string | null>(null);
@@ -72,6 +76,7 @@ export default function CloudFoldersPanel({ deps, revision }: { deps: CloudTaskD
   const [busyId, setBusyId] = useState<string | null>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
   const nameFieldId = useId();
+  const formId = useId();
   const deletingRef = useRef(false);
   const failureText = (error: unknown) => describeFailure(t, error);
 
@@ -122,8 +127,12 @@ export default function CloudFoldersPanel({ deps, revision }: { deps: CloudTaskD
   }, [deps, showFolders, t]);
 
   useEffect(() => {
-    void showFolders();
-  }, [showFolders, revision]);
+    if (connected) void showFolders();
+  }, [showFolders, revision, connected]);
+
+  useEffect(() => {
+    if (connected && server && folders) rememberReadings(server, { folders });
+  }, [connected, server, folders]);
 
   useEffect(() => {
     if (selectedFolderId) void reloadFiles(selectedFolderId);
@@ -135,7 +144,7 @@ export default function CloudFoldersPanel({ deps, revision }: { deps: CloudTaskD
   const handleCreate = async (event: FormEvent) => {
     event.preventDefault();
     const trimmed = newName.trim();
-    if (creating || !trimmed) return;
+    if (!createOpen || creating || !trimmed) return;
     setCreating(true);
     setErrorText(null);
     try {
@@ -269,12 +278,13 @@ export default function CloudFoldersPanel({ deps, revision }: { deps: CloudTaskD
   };
 
   return (
-    <section aria-labelledby="cloud-folders-title" className="space-y-3" data-testid="cloud-folders-panel">
+    <section aria-labelledby="cloud-folders-title" className="space-y-2" data-testid="cloud-folders-panel">
       <div className="flex items-center justify-between gap-3">
         <h4 id="cloud-folders-title" className="text-ui font-medium text-label">{t.cloud.cloudFolders}</h4>
         <Button
           size="sm"
-          variant="primary"
+          variant="secondary"
+          disabled={!connected}
           icon={AppIcons.newFolder}
           onClick={() => {
             setErrorText(null);
@@ -298,7 +308,7 @@ export default function CloudFoldersPanel({ deps, revision }: { deps: CloudTaskD
           </InlineMessage>
         </div>
       ) : folders === null ? (
-        <Spinner size="sm" label={t.common.loading} />
+        <Spinner bounded size="sm" label={t.common.loading} />
       ) : folders.length === 0 ? (
         <EmptyState icon={AppIcons.folder} title={t.cloud.noCloudFolders} />
       ) : (
@@ -306,20 +316,24 @@ export default function CloudFoldersPanel({ deps, revision }: { deps: CloudTaskD
           {folders.map((folder) => {
             const active = folder.id === selectedFolderId;
             return (
-              <li key={folder.id} className="flex items-center justify-between gap-2 px-3 py-2">
+              <li key={folder.id} className="flex items-center justify-between gap-2 px-4 py-2">
                 <Button
                   variant="plain"
                   size="sm"
                   icon={active ? AppIcons.folderOpen : AppIcons.folder}
+                  aria-expanded={active}
+                  disabled={!connected}
                   className={active ? 'bg-fill-selected text-label' : 'text-label'}
                   onClick={() => setSelectedFolderId(active ? null : folder.id)}
                 >
                   {folder.name}
+                  <Icon icon={active ? AppIcons.expand : AppIcons.disclose} size="sm" />
                 </Button>
                 <Button
                   size="sm"
                   variant="secondary"
                   busy={busyId === folder.id}
+                  disabled={!connected}
                   onClick={() => void handleDeleteFolder(folder)}
                 >
                   {t.common.delete}
@@ -331,7 +345,7 @@ export default function CloudFoldersPanel({ deps, revision }: { deps: CloudTaskD
       )}
 
       {selectedFolder && (
-        <div className="space-y-2 rounded-panel border border-separator bg-surface p-3" data-testid="cloud-folder-files-panel">
+        <div className="space-y-2 rounded-panel border border-separator bg-surface px-4 py-3" data-testid="cloud-folder-files-panel">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 text-ui font-medium text-label">
               <Icon icon={AppIcons.cloud} size="sm" className="text-label-secondary" />
@@ -358,9 +372,9 @@ export default function CloudFoldersPanel({ deps, revision }: { deps: CloudTaskD
               </InlineMessage>
             </div>
           ) : selectedRead?.state !== 'read' ? (
-            <Spinner size="sm" label={t.common.loading} />
+            <Spinner bounded size="sm" label={t.common.loading} />
           ) : selectedRead.files.length === 0 ? (
-            <p className="py-3 text-ui-sm text-label-secondary">{t.cloud.cloudFolderEmpty}</p>
+            <EmptyState icon={AppIcons.file} title={t.cloud.cloudFolderEmpty} />
           ) : (
             <ul className="divide-y divide-separator" aria-label={selectedFolder.name} data-testid="cloud-folder-files">
               {selectedRead.files.map((file) => (
@@ -397,8 +411,14 @@ export default function CloudFoldersPanel({ deps, revision }: { deps: CloudTaskD
         size="sm"
         dirty={newName.trim().length > 0}
         busy={creating}
+        footer={<>
+          <Button variant="secondary" onClick={() => setCreateOpen(false)}>{t.common.cancel}</Button>
+          <Button variant="primary" type="submit" form={formId} busy={creating} disabled={newName.trim().length === 0}>
+            {t.cloud.createFolderAction}
+          </Button>
+        </>}
       >
-        <form className="space-y-4" onSubmit={(event) => void handleCreate(event)}>
+        <form id={formId} onSubmit={(event) => void handleCreate(event)}>
           <div className="space-y-1.5">
             <label htmlFor={nameFieldId} className="block text-ui-sm font-medium text-label">
               {t.cloud.cloudFolderName}
@@ -410,14 +430,6 @@ export default function CloudFoldersPanel({ deps, revision }: { deps: CloudTaskD
               onChange={(event) => setNewName(event.target.value)}
               autoFocus
             />
-          </div>
-          <div className="flex justify-end gap-2">
-            <Button variant="plain" onClick={() => setCreateOpen(false)}>
-              {t.common.cancel}
-            </Button>
-            <Button variant="primary" type="submit" busy={creating} disabled={newName.trim().length === 0}>
-              {t.cloud.createFolderAction}
-            </Button>
           </div>
         </form>
       </Dialog>

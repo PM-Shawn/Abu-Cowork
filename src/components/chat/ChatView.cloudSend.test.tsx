@@ -620,10 +620,10 @@ describe('ChatView cloud sends', () => {
       }
     });
 
-    it.each(['offline', 'disabled', 'permissionMissing', 'allowed'] as const)('shows the mirror after an offline handoff with remote control %s', async (remoteControl) => {
+    it.each(['offline', 'disabled', 'unknown', 'allowed'] as const)('shows the mirror after an offline handoff with remote control %s', async (remoteControl) => {
       const reconnect = await openOfflineWait('approval');
       const device = { ...remote, location: 'device', status: 'stopped', deviceId: 'd2', deviceName: 'Office',
-        remoteControl: remoteControl === 'permissionMissing' ? undefined : remoteControl } as const;
+        ...(remoteControl === 'unknown' ? {} : { remoteControl }) } as const;
       call.mockImplementation(async (method: string) => {
         if (method === 'conversations.read') return { lines: [], firstLine: 0, lastLine: -1, totalLines: 0 };
         if (method === 'remote.task.send') return { ok: true };
@@ -651,10 +651,11 @@ describe('ChatView cloud sends', () => {
           expect(screen.queryByRole('button', { name: '更多' })).toBeNull();
           const reasons = {
             disabled: '这个对话保存在「Office」上。去那台电脑的「设置 → 云端」开启「允许远程控制这台电脑」后，才能在这里接着发消息。',
-            permissionMissing: '这个对话保存在「Office」上，需要在那台电脑上授予远程控制权限后才能接着发消息。',
+            unknown: '暂时不知道「Office」能否继续这个对话。请在那台电脑上打开阿布，检查「设置 → 云端」的「允许远程控制这台电脑」是否已开启。',
             offline: '「Office」当前没有在线，开机并连上服务器后才能在这里接着发消息。',
           };
           expect(screen.getByText(reasons[remoteControl])).toBeVisible();
+          if (remoteControl === 'unknown') expect(screen.queryByText(/权限/)).toBeNull();
         }
       }
       if (remoteControl === 'allowed') {

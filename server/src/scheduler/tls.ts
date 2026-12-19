@@ -93,7 +93,7 @@ export class WebhookTls {
     if (currentlyValid(this.load(address.host), now)) return;
     const failure = this.failures.get(address.host);
     if (failure && now - failure.at < ACME_RETRY_DELAY_MS) {
-      throw new RpcFailure(RpcErrorCode.internalError, `Webhook certificate request failed: ${failure.detail}`);
+      throw new RpcFailure(RpcErrorCode.certificateFailed, `Webhook certificate request failed: ${failure.detail}`);
     }
     try {
       await this.issue(address);
@@ -101,7 +101,7 @@ export class WebhookTls {
     } catch (error) {
       const detail = errorDetail(error);
       this.failures.set(address.host, { at: now, detail });
-      throw new RpcFailure(RpcErrorCode.internalError, `Webhook certificate request failed: ${detail}`);
+      throw new RpcFailure(RpcErrorCode.certificateFailed, `Webhook certificate request failed: ${detail}`);
     }
   }
 

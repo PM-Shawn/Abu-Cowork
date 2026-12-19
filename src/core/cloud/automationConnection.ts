@@ -23,7 +23,9 @@ export function reportAutomationError(error: unknown): void {
   const { cloud, panel } = getI18n();
   useToastStore.getState().addToast({
     type: 'error', title: panel.saveFailedTitle,
-    message: isConnectionLoss(error) ? cloud.automationRetryHint : error instanceof CloudRpcError ? cloud.automationRefusedHint : undefined,
+    message: isConnectionLoss(error) ? cloud.automationRetryHint
+      : error instanceof CloudRpcError && error.code === RpcErrorCode.certificateFailed ? cloud.certificateFailed
+      : error instanceof CloudRpcError ? cloud.automationRefusedHint : undefined,
   });
 }
 

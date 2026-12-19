@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { useToastStore } from '@/stores/toastStore';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import type { CloudConnection } from '@/core/cloud/connection';
@@ -8,9 +9,69 @@ import CloudManagement from './CloudManagement';
 import { createBackupKey } from '@/core/cloud/backupKey';
 import { base64ToUint8Array } from '@/utils/base64';
 
-afterEach(() => { cleanup(); setLanguage('system'); localStorage.clear(); vi.unstubAllGlobals(); });
+afterEach(() => { cleanup(); setLanguage('system'); localStorage.clear(); vi.unstubAllGlobals(); vi.useRealTimers(); });
 
 describe('cloud management settings', () => {
+  it('shows the local backup date offline even before the first server read', () => {
+    setLanguage('zh-CN');
+    const createdAt = 1_800_000_000_000;
+    localStorage.setItem('abu-backup-copy:s:d', JSON.stringify({ directory: '/chosen', token: 'token', enabled: true,
+      copy: { id: 'copy', name: 'Abu-00000000-0000-4000-8000-000000000001.abubackup', sha256: 'a'.repeat(64),
+        createdAt, sequence: 1, size: 1000 } }));
+    const call = vi.fn();
+    const connection = { call } as unknown as CloudConnection;
+    render(<DesignSystemProvider><CloudManagement connection={connection} server={{ serverId: 's', deviceId: 'd' }}
+      revision={1} connected={false} /></DesignSystemProvider>);
+    const date = new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'numeric' }).format(createdAt);
+    expect(screen.getByText(/这台电脑上的备份/)).toHaveTextContent(date);
+    expect(call).not.toHaveBeenCalled();
+  });
+
+  it('confirms a concurrency change for two seconds and saves a verifiable backup password', async () => {
+    vi.useFakeTimers({ now: 1_800_000_000_000 });
+    setLanguage('zh-CN');
+    const settings = { concurrency: 2, autoUpdate: false, autoBackup: false, backupKeySet: false };
+    const call = vi.fn(async (method: string) => {
+      switch (method) {
+        case 'settings.get': return settings;
+        case 'settings.patch': return { ...settings, concurrency: 3 };
+        case 'storage.usage': return { conversations: [], backups: 0, cloudFolders: 0, freeBytes: 100 };
+        case 'update.status': return { state: 'idle' };
+        case 'backup.setKey': return { ok: true };
+        default: throw new Error(method);
+      }
+    });
+    const connection = { call, onEvent: () => () => {} } as unknown as CloudConnection;
+    await act(async () => {
+      render(<DesignSystemProvider><CloudManagement connection={connection} server={{ serverId: 's', deviceId: 'd' }} revision={1} /></DesignSystemProvider>);
+    });
+    expect(screen.getByText('超过这个数量的新任务会自动排队。建议每 2 核 4 GB 内存设为 1。')).toBeVisible();
+    const count = screen.getByRole('spinbutton');
+    fireEvent.change(count, { target: { value: '3' } });
+    await act(async () => { fireEvent.submit(count.closest('form')!); });
+    expect(screen.getByText('已保存')).toBeVisible();
+    await act(() => vi.advanceTimersByTimeAsync(2000));
+    expect(screen.queryByText('已保存')).toBeNull();
+    const password = screen.getByLabelText('备份密码');
+    expect(screen.getByText(/至少 12 个字符。恢复时需要这个密码/)).toBeVisible();
+    fireEvent.change(password, { target: { value: '123456789🧭' } });
+    expect(screen.getByText('还差 2 个字符（至少 12 个字符）')).toBeVisible();
+    const save = within(password.closest('form')!).getByRole('button', { name: '保存' });
+    expect(save).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: '显示密码' }));
+    expect(password).toHaveAttribute('type', 'text');
+    fireEvent.change(password, { target: { value: '123456789🧭ab' } });
+    expect(screen.queryByText(/还差/)).toBeNull();
+    await act(async () => {
+      fireEvent.click(save);
+      await vi.waitFor(() => expect(useToastStore.getState().toasts.at(-1)?.title).toBe('备份密码已保存'), { timeout: 5000 });
+    });
+    expect(screen.getByText('已设置')).toBeVisible();
+    expect(screen.getByRole('button', { name: '更改密码' })).toBeDisabled();
+    expect(screen.getByLabelText('备份密码')).toHaveAttribute('type', 'password');
+    useToastStore.getState().removeToast(useToastStore.getState().toasts.at(-1)!.id);
+  });
+
   function renderRestore(encryptedIdentity: Uint8Array, receiptEpoch?: string, disconnectAfterReply = false) {
     const cloud = vi.fn(async (action: string) => ({ ok: true, value: action === 'backup.open' ? {
       token: 'restore-token', clientRequestId: '00000000-0000-4000-8000-000000000002', path: '/chosen.abubackup', sha256: 'a'.repeat(64), size: 1024,
@@ -106,7 +167,11 @@ describe('cloud management settings', () => {
     await waitFor(() => expect(manual).toBeEnabled());
     fireEvent.click(manual);
     const first = await screen.findByRole('dialog', { name: '备份密码' });
-    expect(first).toHaveAccessibleDescription(/恢复时需要这个密码/);
+    expect(first).toHaveAccessibleDescription(/至少 12 个字符.*恢复时需要这个密码/);
+    expect(within(first).getByRole('button', { name: '取消' })).toBeEnabled();
+    expect(within(first).getByRole('button', { name: '保存' })).toHaveAttribute('form', first.querySelector('form')!.id);
+    fireEvent.click(within(first).getByRole('button', { name: '显示密码' }));
+    expect(within(first).getByLabelText('备份密码')).toHaveAttribute('type', 'text');
     expect(cloud).not.toHaveBeenCalled();
     fireEvent.keyDown(within(first).getByLabelText('备份密码'), { key: 'Escape' });
     const restore = screen.getByRole('button', { name: '从备份恢复' });

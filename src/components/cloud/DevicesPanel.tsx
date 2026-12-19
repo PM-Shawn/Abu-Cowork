@@ -4,6 +4,10 @@ import type { TranslationDict } from '@/i18n/types';
 import { Button, IconButton } from '@/components/ds/button';
 import { useConfirm } from '@/components/ds/confirm-context';
 import { AppIcons } from '@/components/ds/icons';
+import { InlineMessage } from '@/components/ds/inline-message';
+import { Spinner } from '@/components/ds/spinner';
+import type { PairedServer } from '@/core/cloud/client';
+import { lastReadings, rememberReadings } from './cloudSettingsReadings';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ds/table';
 import { Tag } from '@/components/ds/tag';
 import { TextField } from '@/components/ds/text-field';
@@ -52,29 +56,45 @@ function RenameForm({ device, onDone, save }: { device: DeviceItem; onDone: () =
 }
 
 /** 「设置 → 云端 → 设备」 (PRD S16): the paired computers and phones, rename, 「移除」, 「移除其他全部设备」. */
-export default function DevicesPanel({ connection, thisDeviceId, revision }: { connection: CloudConnection; thisDeviceId: string; revision: number }) {
+export default function DevicesPanel({ connection, thisDeviceId, revision, server, connected = true }: {
+  connection: CloudConnection; thisDeviceId: string; revision: number; server?: PairedServer; connected?: boolean;
+}) {
   const { t } = useI18n();
   const confirm = useConfirm();
-  const [devices, setDevices] = useState<DeviceItem[] | null>(null);
+  const [devices, setDevices] = useState<DeviceItem[] | null>(() =>
+    !connected && server ? lastReadings(server)?.devices ?? null : null);
+  const [failed, setFailed] = useState(false);
+  const reading = useRef<Promise<DeviceItem[]> | null>(null);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [removing, setRemoving] = useState<string | null>(null);
   const tableRef = useRef<HTMLDivElement>(null);
-  const removeOthersRef = useRef<HTMLButtonElement>(null);
 
   const reload = useCallback(async () => {
-    setDevices(await connection.listDevices());
-  }, [connection]);
+    const mine = connection.listDevices();
+    reading.current = mine;
+    setFailed(false);
+    const [result] = await Promise.allSettled([mine]);
+    if (mine !== reading.current) return;
+    if (result.status === 'rejected') {
+      console.error('[cloud] reading the devices failed:', result.reason);
+      setFailed(true);
+      return;
+    }
+    if (server) rememberReadings(server, { devices: result.value });
+    setDevices(result.value);
+  }, [connection, server]);
 
   useEffect(() => {
-    void reload();
-  }, [reload, revision]);
+    if (connected) void reload();
+    return () => { reading.current = null; };
+  }, [reload, revision, connected]);
 
-  /** After a row leaves, the focus goes to the row now at its place, else the last row, else 「移除其他全部设备」. */
+  /** After a row leaves, focus the row now at its place, else the last row. */
   const focusAfterRemoval = (index: number) => {
     requestAnimationFrame(() => {
       if (!focusIsOnWindow()) return;
       const buttons = tableRef.current?.querySelectorAll<HTMLButtonElement>('[data-cloud-device-remove]') ?? [];
-      const target = buttons[Math.min(index, buttons.length - 1)] ?? removeOthersRef.current;
+      const target = buttons[Math.min(index, buttons.length - 1)];
       target?.focus();
     });
   };
@@ -116,26 +136,18 @@ export default function DevicesPanel({ connection, thisDeviceId, revision }: { c
       setRemoving(null);
     }
     await reload();
+    focusAfterRemoval(0);
   };
 
   const now = Date.now();
   const others = devices?.filter((device) => device.deviceId !== thisDeviceId) ?? [];
 
   return (
-    <section aria-labelledby="cloud-devices-title" className="space-y-3" data-testid="cloud-devices">
-      <div className="flex items-center justify-between gap-3">
-        <h4 id="cloud-devices-title" className="text-ui font-medium text-label">{t.cloud.devices}</h4>
-        <Button
-          ref={removeOthersRef}
-          size="sm"
-          variant="danger"
-          busy={removing === 'others'}
-          disabled={others.length === 0}
-          onClick={() => void removeOthers()}
-        >
-          {t.cloud.removeOthers}
-        </Button>
-      </div>
+    <section aria-labelledby="cloud-devices-title" className="space-y-2" data-testid="cloud-devices">
+      <h4 id="cloud-devices-title" className="text-ui font-medium text-label">{t.cloud.devices}</h4>
+      {failed ? <InlineMessage tone="danger" action={
+        <Button size="sm" variant="secondary" onClick={() => void reload()}>{t.common.retry}</Button>
+      }>{t.cloud.devicesReadFailed}</InlineMessage> : !devices && <Spinner bounded size="sm" label={t.common.loading} />}
       {devices && (
         <div ref={tableRef}>
           <Table label={t.cloud.devices}>
@@ -163,9 +175,9 @@ export default function DevicesPanel({ connection, thisDeviceId, revision }: { c
                       />
                     ) : (
                       <div className="flex items-center gap-2" data-cloud-device-row={device.deviceId}>
-                        <span className="min-w-0 truncate">{device.name}</span>
+                        <span className="min-w-0 max-w-56 truncate" title={device.name}>{device.name}</span>
                         {device.deviceId === thisDeviceId && <Tag>{t.cloud.thisComputer}</Tag>}
-                        <IconButton size="sm" icon={AppIcons.rename} label={t.cloud.rename} onClick={() => setRenaming(device.deviceId)} />
+                        <IconButton size="sm" disabled={!connected} icon={AppIcons.rename} label={t.cloud.rename} onClick={() => setRenaming(device.deviceId)} />
                       </div>
                     )}
                   </TableCell>
@@ -177,6 +189,7 @@ export default function DevicesPanel({ connection, thisDeviceId, revision }: { c
                       size="sm"
                       variant="secondary"
                       data-cloud-device-remove={device.deviceId}
+                      disabled={!connected}
                       busy={removing === device.deviceId}
                       onClick={() => void remove(device, index)}
                     >
@@ -188,6 +201,11 @@ export default function DevicesPanel({ connection, thisDeviceId, revision }: { c
             </TableBody>
           </Table>
         </div>
+      )}
+      {others.length > 0 && (
+        <Button size="sm" variant="secondary" busy={removing === 'others'} disabled={!connected} onClick={() => void removeOthers()}>
+          {t.cloud.removeOthers}
+        </Button>
       )}
     </section>
   );

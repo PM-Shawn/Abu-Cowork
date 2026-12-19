@@ -244,6 +244,7 @@ describe('CloudConnection', () => {
       const open = vi.fn(async (): Promise<CloudLink> => { throw new CloudHostError('unreachable', 'no route'); });
       const connection = new CloudConnection(deps({ transport: { open } }));
       await connection.start();
+      expect(connection.retrying).toBe(true);
       await connection.connect();
       expect(open).toHaveBeenCalledTimes(2);
       // The wait starts over from the attempt just made.

@@ -332,7 +332,7 @@ test('deleting a task whose record cannot be read asks first: 取消 keeps the r
     await expect(taskRow).toHaveCount(1);
     await expect(more).toBeFocused();
     expect(snapshot(recordDir)).toEqual(before);
-    await expect(notices.getByText('会话已删除')).toHaveCount(0);
+    await expect(notices.getByText('对话已删除')).toHaveCount(0);
 
     // From the keyboard, with the Enter that chooses 删除对话 held down: the question waits.
     await page.keyboard.press('Enter');
@@ -360,7 +360,7 @@ test('deleting a task whose record cannot be read asks first: 取消 keeps the r
     await expect(question).toHaveCount(0);
     await expect(taskRow).toHaveCount(0);
     await expect.poll(() => fs.existsSync(recordDir), { timeout: 30_000 }).toBe(false);
-    await expect(notices.getByText('会话已删除')).toHaveCount(0);
+    await expect(notices.getByText('对话已删除')).toHaveCount(0);
     await expect.poll(() => page.evaluate(() => {
       const active = document.activeElement;
       return active?.hasAttribute('data-conversation-row') || active?.getAttribute('data-sidebar-action') === 'new-task';

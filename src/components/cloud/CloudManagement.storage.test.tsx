@@ -270,10 +270,12 @@ describe('占用空间 in 设置 → 云端', () => {
   });
 
   it('offers no delete while the server is not connected', async () => {
+    const view = await open();
+    call.mockClear();
     status = 'offline';
-    render(management(false));
+    view.rerender(management(false));
     await act(async () => {});
-    expect(screen.queryByText('季度报告')).toBeNull();
+    expect(screen.getByText('季度报告')).toBeVisible();
     expect(screen.queryByRole('button', { name: /^删除/ })).toBeNull();
     expect(sent('storage.usage')).toEqual([]);
   });

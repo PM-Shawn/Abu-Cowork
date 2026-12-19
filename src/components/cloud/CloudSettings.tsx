@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, useTransition } from 'react';
 import { useI18n } from '@/i18n';
 import { Button } from '@/components/ds/button';
 import { useConfirm } from '@/components/ds/confirm-context';
@@ -7,6 +7,10 @@ import { SettingGroup, SettingRow } from '@/components/ds/setting-row';
 import { Spinner } from '@/components/ds/spinner';
 import { Switch } from '@/components/ds/switch';
 import { useRemoteControlStore } from '@/core/cloud/remoteControl';
+import { checkComputerUsePermissions } from '@/core/agent/computerUsePermission';
+import type { PairedServer } from '@/core/cloud/client';
+import { isMacOS } from '@/utils/platform';
+import { lastReadings, rememberReadings } from './cloudSettingsReadings';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ds/table';
 import { Tag } from '@/components/ds/tag';
 import SettingsSectionHeader from '@/components/settings/SettingsSectionHeader';
@@ -24,30 +28,42 @@ import CloudManagement from './CloudManagement';
 import TakeoverWindow from './TakeoverWindow';
 
 /** 「设置 → 云端 → 云端浏览器保存的登录」 (PRD S19): the sites the cloud browser keeps a sign-in for, each cleared on its own. */
-function BrowserLoginsSection({ connection, revision }: { connection: CloudConnection; revision: number }) {
+function BrowserLoginsSection({ connection, revision, server, connected }: {
+  connection: CloudConnection; revision: number; server: PairedServer; connected: boolean;
+}) {
   const { t } = useI18n();
   const confirm = useConfirm();
-  const [logins, setLogins] = useState<BrowserLoginItem[] | null>(null);
+  const [logins, setLogins] = useState<BrowserLoginItem[] | null>(() => connected ? null : lastReadings(server)?.logins ?? null);
+  const [failed, setFailed] = useState(false);
   const [clearing, setClearing] = useState<string | null>(null);
   const tableRef = useRef<HTMLDivElement>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
 
   // The newest reading of the list is the one shown: an older reading that is answered after it is dropped.
-  const reading = useRef(0);
+  const reading = useRef<Promise<BrowserLoginItem[]> | null>(null);
   /** The site whose 「重新登录」 had the focus when the list that takes the button away arrived. */
   const rowToFocus = useRef<string | null>(null);
   const reload = useCallback(async () => {
-    const mine = ++reading.current;
-    const items = await connection.listBrowserLogins();
+    const mine = connection.listBrowserLogins();
+    reading.current = mine;
+    setFailed(false);
+    const [result] = await Promise.allSettled([mine]);
     if (reading.current !== mine) return;
+    if (result.status === 'rejected') {
+      console.error('[cloud] reading the saved browser logins failed:', result.reason);
+      setFailed(true);
+      return;
+    }
     const focused = document.activeElement;
     rowToFocus.current = focused instanceof HTMLElement ? focused.dataset.cloudBrowserLoginRelogin ?? null : null;
-    setLogins(items);
-  }, [connection]);
+    rememberReadings(server, { logins: result.value });
+    setLogins(result.value);
+  }, [connection, server]);
 
   useEffect(() => {
-    void reload();
-  }, [reload, revision]);
+    if (connected) void reload();
+    return () => { reading.current = null; };
+  }, [reload, revision, connected]);
 
   /** The focus goes to the row of `site`: its 「清除」, which every row has; else to the section's heading. */
   const focusRow = useCallback((site: string) => {
@@ -70,8 +86,8 @@ function BrowserLoginsSection({ connection, revision }: { connection: CloudConne
     const ended = shownRelogin.current;
     shownRelogin.current = reloginSite;
     if (reloginSite !== undefined) lastRelogin.current = reloginSite;
-    else if (ended !== undefined) void reload();
-  }, [reloginSite, reload]);
+    else if (connected && ended !== undefined) void reload();
+  }, [reloginSite, reload, connected]);
   const focusLastReloginRow = useCallback(() => {
     if (lastRelogin.current !== null) focusRow(lastRelogin.current);
   }, [focusRow]);
@@ -112,8 +128,14 @@ function BrowserLoginsSection({ connection, revision }: { connection: CloudConne
   const now = Date.now();
 
   return (
-    <section aria-labelledby="cloud-browser-logins-title" className="space-y-3" data-testid="cloud-browser-logins">
+    <section aria-labelledby="cloud-browser-logins-title" className="space-y-2" data-testid="cloud-browser-logins">
       <h4 ref={headingRef} id="cloud-browser-logins-title" tabIndex={-1} className="text-ui font-medium text-label outline-none">{t.cloud.browserLogins}</h4>
+      {failed ? <InlineMessage tone="danger" action={
+        <Button size="sm" variant="secondary" onClick={() => void reload()}>{t.common.retry}</Button>
+      }>{t.cloud.browserLoginsReadFailed}</InlineMessage> : !logins && <Spinner bounded size="sm" label={t.common.loading} />}
+      {logins?.length === 0 && <SettingGroup>
+        <p className="py-3 text-ui-sm text-label-secondary">{t.cloud.browserLoginsEmpty}</p>
+      </SettingGroup>}
       {logins && logins.length > 0 && (
         <div ref={tableRef}>
           <Table label={t.cloud.browserLogins}>
@@ -128,7 +150,7 @@ function BrowserLoginsSection({ connection, revision }: { connection: CloudConne
               {logins.map((item, index) => (
                 <TableRow key={item.site}>
                   <TableCell>
-                    <span className="min-w-0 truncate">{item.site}</span>
+                    <span className="inline-block max-w-64 truncate align-bottom" title={item.site}>{item.site}</span>
                     {item.invalidAt !== undefined && (
                       <span className="ml-2 inline-flex items-center gap-2" data-cloud-browser-login-invalid={item.site}>
                         <Tag tone="warning">{t.cloud.browserLoginInvalid}</Tag>
@@ -144,6 +166,7 @@ function BrowserLoginsSection({ connection, revision }: { connection: CloudConne
                         variant="secondary"
                         className="mr-2"
                         data-cloud-browser-login-relogin={item.site}
+                        disabled={!connected}
                         onClick={() => openCloudRelogin(item.site)}
                       >
                         {t.cloud.browserLoginRelogin}
@@ -153,6 +176,7 @@ function BrowserLoginsSection({ connection, revision }: { connection: CloudConne
                       size="sm"
                       variant="secondary"
                       data-cloud-browser-login-clear={item.site}
+                      disabled={!connected}
                       busy={clearing === item.site}
                       onClick={() => void clearSite(item, index)}
                     >
@@ -171,6 +195,22 @@ function BrowserLoginsSection({ connection, revision }: { connection: CloudConne
   );
 }
 
+function AccessibilityNotice() {
+  const { t } = useI18n();
+  const [missing, setMissing] = useState(false);
+  useEffect(() => {
+    let active = true;
+    const check = async () => {
+      const permissions = await checkComputerUsePermissions();
+      if (active) setMissing(permissions?.uiControl === false);
+    };
+    void check();
+    window.addEventListener('focus', check);
+    return () => { active = false; window.removeEventListener('focus', check); };
+  }, []);
+  return missing ? <InlineMessage tone="warning">{t.cloud.accessibilityRequired}</InlineMessage> : null;
+}
+
 /** 「设置 → 云端」: the server this computer is connected to, its devices, and saved cloud browser logins. */
 export default function CloudSettings() {
   const { t } = useI18n();
@@ -182,20 +222,37 @@ export default function CloudSettings() {
   const [connectOpen, setConnectOpen] = useState(false);
   const restoreFocus = useRef<HTMLButtonElement>(null);
   const { status, server } = snapshot;
+  const connected = status === 'connected';
+  const [reconnecting, startReconnect] = useTransition();
+  const reconnect = () => startReconnect(async () => {
+    // A second connect during a greeting does nothing. Retry immediately if that greeting fails.
+    if (status === 'connecting') await connection.whenAttemptEnds();
+    const current = connection.getSnapshot();
+    if (current.server === server && (current.status === 'offline' || current.status === 'failed')) await connection.connect();
+  });
+  const [slow, setSlow] = useState<PairedServer | null>(null);
+  useEffect(() => {
+    if (status !== 'connecting' || !server) return;
+    const timer = setTimeout(() => setSlow(server), 3000);
+    return () => { clearTimeout(timer); setSlow(null); };
+  }, [status, server]);
+  const cached = server && lastReadings(server);
+  const unavailable = status === 'offline' || status === 'failed' ||
+    (status === 'connecting' && (connection.retrying || slow === server || !!cached));
   const folderDeps = useMemo(
-    () => (status === 'connected' && server ? createCloudTaskDeps(connection) : null),
-    [connection, status, server],
+    () => (server ? createCloudTaskDeps(connection) : null),
+    [connection, server],
   );
 
   return (
     <div className="space-y-6" data-testid="cloud-settings">
       <SettingsSectionHeader title={t.cloud.title} />
 
-      {status === 'loading' && <Spinner size="sm" label={t.common.loading} />}
+      {status === 'loading' && <Spinner bounded size="sm" label={t.common.loading} />}
 
       {status === 'unpaired' && (
         <SettingGroup>
-          <SettingRow title={t.cloud.notConnected}>
+          <SettingRow title={t.cloud.notConnected} description={t.cloud.notConnectedHint}>
             <Button variant="primary" onClick={() => setConnectOpen(true)}>{t.cloud.connectServer}</Button>
           </SettingRow>
         </SettingGroup>
@@ -205,20 +262,18 @@ export default function CloudSettings() {
         <SettingGroup>
           <SettingRow title={t.cloud.server} description={server.serverName}>
             {status === 'connected' && <Tag tone="success">{t.cloud.statusConnected}</Tag>}
-            {status === 'connecting' && <Spinner size="sm" label={t.cloud.statusConnecting} />}
-            {(status === 'offline' || status === 'failed') && (
-              <Button ref={restoreFocus} size="sm" variant="secondary" onClick={() => void connection.connect()}>{t.cloud.reconnect}</Button>
-            )}
+            {status === 'connecting' && !unavailable && <Spinner bounded size="sm" label={t.cloud.statusConnecting} />}
+            {unavailable && <div className="flex items-center gap-2">
+              <Tag tone="warning">{t.cloud.statusDisconnected}</Tag>
+              {connection.retrying && <span className="text-caption text-label-secondary">{t.cloud.autoRetrying}</span>}
+              <Button ref={restoreFocus} size="sm" variant="secondary" busy={reconnecting} onClick={reconnect}>{t.cloud.reconnect}</Button>
+            </div>}
           </SettingRow>
         </SettingGroup>
       )}
 
-      {status === 'failed' && <InlineMessage tone="danger">{snapshot.reason}</InlineMessage>}
-      {status === 'offline' && (
-        <InlineMessage tone="danger">
-          <div>{t.cloud.serverOffline}</div>
-          <div className="mt-1 text-ui-sm text-label">{t.cloud.serverOfflineHint}</div>
-        </InlineMessage>
+      {unavailable && (
+        <InlineMessage tone="warning">{cached ? t.cloud.offlineSettings : t.cloud.unreachable}</InlineMessage>
       )}
       {status === 'serverTooOld' && (
         <InlineMessage tone="warning">
@@ -238,25 +293,22 @@ export default function CloudSettings() {
       {/* Offered only for a paired server: a choice made before pairing would hold for whatever server is paired later. */}
       {server && status !== 'loading' && status !== 'unpaired' && (
         <SettingGroup>
-          <SettingRow title={t.cloud.allowRemoteControl} htmlFor="cloud-allow-remote-control">
+          <SettingRow title={t.cloud.allowRemoteControl} description={t.cloud.allowRemoteControlHelp} htmlFor="cloud-allow-remote-control">
             <Switch id="cloud-allow-remote-control" checked={allowRemoteControl} onCheckedChange={setAllowRemoteControl} />
           </SettingRow>
+          {allowRemoteControl && isMacOS() && <AccessibilityNotice />}
         </SettingGroup>
       )}
 
-      {status === 'connected' && server && (
-        <>
-          {folderDeps && <CloudFoldersPanel deps={folderDeps} revision={snapshot.revision} />}
-          <DevicesPanel connection={connection} thisDeviceId={server.deviceId} revision={snapshot.revision} />
-          <BrowserLoginsSection connection={connection} revision={snapshot.revision} />
-        </>
-      )}
+      {server && folderDeps && (connected || cached?.folders) &&
+        <CloudFoldersPanel key={`folders-${server.deviceId}-${connected}`} deps={folderDeps} revision={snapshot.revision} server={server} connected={connected} />}
+      {server && (connected || cached?.devices) &&
+        <DevicesPanel key={`devices-${server.deviceId}-${connected}`} connection={connection} thisDeviceId={server.deviceId} revision={snapshot.revision} server={server} connected={connected} />}
+      {server && (connected || cached?.logins) &&
+        <BrowserLoginsSection key={`logins-${server.deviceId}-${connected}`} connection={connection} revision={snapshot.revision} server={server} connected={connected} />}
       {server && (
         <CloudManagement key={JSON.stringify([server.serverId, server.deviceId])} connection={connection}
           server={server} revision={snapshot.revision} connected={status === 'connected'} restoreFocus={restoreFocus} />
-      )}
-      {server && status !== 'connected' && status !== 'loading' && (
-        <p className="text-ui-sm text-label-secondary">{t.cloud.devicesUnavailable}</p>
       )}
 
       <ConnectServerPage open={connectOpen} onOpenChange={setConnectOpen}

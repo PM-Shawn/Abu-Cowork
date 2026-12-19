@@ -75,7 +75,7 @@ async function deleteFromMenu(deletion: ReturnType<typeof useDeleteConversation>
   });
 }
 
-const offer = () => within(screen.getByRole('region', { name: '通知' })).queryByText('会话已删除')?.closest('li') ?? null;
+const offer = () => within(screen.getByRole('region', { name: '通知' })).queryByText('对话已删除')?.closest('li') ?? null;
 const failureNotice = () => within(screen.getByRole('region', { name: '通知' })).queryByText('没能删除这段对话，请再试一次');
 const stopCalls = () => vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === 'background_command_stop_conversation');
 
@@ -134,7 +134,7 @@ describe('useDeleteConversation and background commands', () => {
     await waitFor(() => expect(useChatStore.getState().conversations[id]).toBeUndefined());
     expect(screen.queryByRole('alertdialog')).toBeNull();
     expect(useToastStore.getState().toasts.map((toast) => [toast.title, toast.actions?.map((action) => action.label)]))
-      .toEqual([['会话已删除', ['撤销']]]);
+      .toEqual([['对话已删除', ['撤销']]]);
     expect(stopCalls()).toEqual([['background_command_stop_conversation', { conversationId: id }]]);
   });
 

@@ -502,7 +502,7 @@ export default function TriggerEditor({ onCloseAutoFocus }: {
             options={SOURCE_TYPES.map((st) => ({ value: st, label: sourceLabels[st] }))}
           />
         </div>
-        <AutomationLocationField value={location} onChange={setPreferredLocation}
+        <AutomationLocationField value={location} onChange={setPreferredLocation} connected={!!session}
           cloudDisabled={!cloudReady || localFolder || sourceType === 'im' || (sourceType === 'file' && !fileFolderId)}
           deviceDisabled={(sourceType === 'file' && !!fileFolderId) || (sourceType === 'http' && cloudReady && originalLocation !== 'device')}
           localFolder={localFolder && sourceType !== 'im'} />
@@ -802,7 +802,7 @@ export default function TriggerEditor({ onCloseAutoFocus }: {
         </div>
 
         {/* Output config */}
-        {location === 'cloud' ? <p className={HINT}>{t.cloud.automationCloudResults}</p> : <div className="border-t border-separator pt-4">
+        {location !== 'cloud' && <div className="border-t border-separator pt-4">
           <Checkbox
             checked={outputEnabled}
             onCheckedChange={(next) => set('outputEnabled', next)}

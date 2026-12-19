@@ -134,7 +134,7 @@ test.describe('S16 设备列表和移除设备', () => {
 
     await expect(table.getByRole('row')).toHaveCount(2);
     await expect(thisComputerRow(table)).toHaveCount(1);
-    await expect(removeOthers).toBeDisabled();
+    await expect(removeOthers).toHaveCount(0);
     expect(serverDevices()).toHaveLength(1);
     await openCloudSettings(other.page);
     await expectUnpaired(other.page);

@@ -109,7 +109,7 @@ test('a touch held on a task row opens the menu of that row after another row wa
 
     await expect(secondRow).toHaveCount(0);
     await expect(firstRow).toHaveCount(1);
-    await expect(page.getByRole('region', { name: '通知' }).getByText('会话已删除')).toBeVisible();
+    await expect(page.getByRole('region', { name: '通知' }).getByText('对话已删除')).toBeVisible();
   } finally {
     if (launched) await closeAbuElectron(launched.app);
     await mock.close();

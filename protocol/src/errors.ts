@@ -40,6 +40,8 @@ export const RpcErrorCode = {
   maintenance: -32015,
   /** Some computers treat the two spellings as the same name. */
   nameTakenBySpelling: -32016,
+  /** The server could not obtain an HTTPS certificate for Webhook callbacks. */
+  certificateFailed: -32017,
 } as const;
 export type RpcErrorCode = typeof RpcErrorCode[keyof typeof RpcErrorCode];
 

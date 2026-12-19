@@ -602,7 +602,7 @@ describe('Sidebar — Recents row menu', () => {
   // while a window is open and follows the list's rules.
   describe('the undo offer after a delete', () => {
     const OTHER = { id: 'c2', title: 'Travel plan', createdAt: 2, messageCount: 1 };
-    const offer = () => within(screen.getByRole('region', { name: '通知' })).queryByText('会话已删除')?.closest('li') ?? null;
+    const offer = () => within(screen.getByRole('region', { name: '通知' })).queryByText('对话已删除')?.closest('li') ?? null;
     const clearNotices = () => {
       for (const toast of useToastStore.getState().toasts) useToastStore.getState().removeToast(toast.id);
     };
@@ -632,7 +632,7 @@ describe('Sidebar — Recents row menu', () => {
       expect(chat.state.deleteConversation).toHaveBeenCalledWith('c1');
       expect(screen.queryByRole('alert')).toBeNull();
       expect(useToastStore.getState().toasts.map((toast) => [toast.type, toast.title, toast.duration, toast.actions?.map((action) => action.label)]))
-        .toEqual([['info', '会话已删除', UNDO_OFFER_MS, ['撤销']]]);
+        .toEqual([['info', '对话已删除', UNDO_OFFER_MS, ['撤销']]]);
 
       // A notification that has just appeared takes no pointer press for a moment.
       await act(() => vi.advanceTimersByTimeAsync(600));
@@ -664,7 +664,7 @@ describe('Sidebar — Recents row menu', () => {
       expect(chat.state.deleteConversation).toHaveBeenCalledTimes(1);
       expect(chat.state.deleteConversation).toHaveBeenCalledWith('c2');
       expect(chat.state.exportConversation).toHaveBeenCalledWith('c2');
-      expect(offer()).toHaveTextContent('会话已删除');
+      expect(offer()).toHaveTextContent('对话已删除');
     });
 
     async function deleteRow(user: ReturnType<typeof userEvent.setup>, title: string) {
@@ -678,7 +678,7 @@ describe('Sidebar — Recents row menu', () => {
       const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
       renderSidebar();
       await deleteRow(user, 'Quarterly summary');
-      expect(offer()).toHaveTextContent('会话已删除');
+      expect(offer()).toHaveTextContent('对话已删除');
 
       await act(() => vi.advanceTimersByTimeAsync(4000));
       expect(offer()).not.toBeNull();
@@ -854,7 +854,7 @@ describe('Sidebar — Recents row menu', () => {
     const OTHER = { id: 'c2', title: 'Travel plan', createdAt: 2, messageCount: 1 };
     const page = <><Sidebar /><ToasterMount /></>;
     const renderSidebar = () => render(page, { wrapper: DesignSystemProvider });
-    const offer = () => within(screen.getByRole('region', { name: '通知' })).queryByText('会话已删除');
+    const offer = () => within(screen.getByRole('region', { name: '通知' })).queryByText('对话已删除');
     const question = () => screen.queryByRole('alertdialog', { name: '删除这个任务？' });
     const rowOf = (title: string) => screen.getByText(title).closest<HTMLElement>('[role="button"]')!;
     const moreOf = (title: string) => within(rowOf(title)).getByRole('button', { name: '更多操作' });

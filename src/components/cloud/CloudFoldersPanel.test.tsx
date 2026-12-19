@@ -102,13 +102,17 @@ describe('CloudFoldersPanel', () => {
     // Create a new cloud folder.
     fireEvent.click(screen.getByRole('button', { name: '新建云端文件夹' }));
     const createDialog = await screen.findByRole('dialog', { name: '新建云端文件夹' });
+    expect(within(createDialog).getByRole('button', { name: '创建' })).toHaveAttribute('form', createDialog.querySelector('form')!.id);
     fireEvent.change(within(createDialog).getByLabelText('文件夹名称'), { target: { value: '月报素材' } });
     fireEvent.click(within(createDialog).getByRole('button', { name: '创建' }));
-    expect(await screen.findByRole('button', { name: '月报素材' })).toBeInTheDocument();
+    const folder = await screen.findByRole('button', { name: '月报素材' });
+    expect(folder).toHaveAttribute('aria-expanded', 'true');
+    expect((await screen.findByText('文件夹里还没有文件')).tagName).not.toBe('P');
 
     // Open existing folder and view its files.
     fireEvent.click(screen.getByRole('button', { name: '每周资料' }));
     expect(await screen.findByText('data.xlsx')).toBeInTheDocument();
+    expect(folder).toHaveAttribute('aria-expanded', 'false');
 
     // Upload a file into the opened folder.
     vi.mocked(openDialog).mockResolvedValueOnce(['/Users/demo/notes.txt']);

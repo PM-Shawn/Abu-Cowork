@@ -4660,6 +4660,8 @@ export interface TranslationDict {
     computerMustBeOn: string;
     automationNeedsCloudFolder: string;
     automationCloudResults: string;
+    automationConnect: string;
+    automationNoFolders: string;
     folder: string;
     connectServer: string;
     installTitle: string;
@@ -4705,6 +4707,11 @@ export interface TranslationDict {
     server: string;
     statusConnected: string;
     statusConnecting: string;
+    statusDisconnected: string;
+    autoRetrying: string;
+    offlineSettings: string;
+    unreachable: string;
+    notConnectedHint: string;
     reconnect: string;
     notConnected: string;
     devices: string;
@@ -4725,7 +4732,7 @@ export interface TranslationDict {
     removeOthers: string;
     removeOthersConfirmTitle: string;
     removeOthersConfirmMessage: string;
-    devicesUnavailable: string;
+    devicesReadFailed: string;
     runFailedSettingsNotSynced: string;
     writableLimit: string;
     workspaceUnreadable: string;
@@ -4748,6 +4755,8 @@ export interface TranslationDict {
       deleteConversationMessage: string;
       low: string;
       concurrency: string;
+      concurrencyHelp: string;
+      concurrencySaved: string;
       autoUpdate: string;
       startUpdate: string;
       now: string;
@@ -4769,6 +4778,12 @@ export interface TranslationDict {
       changedAt: string;
       password: string;
       passwordHelp: string;
+      passwordRemaining: string;
+      passwordSet: string;
+      changePassword: string;
+      passwordSaved: string;
+      showPassword: string;
+      hidePassword: string;
       wrongPassword: string;
       invalidBackup: string;
       backupChecksumFailed: string;
@@ -4856,6 +4871,7 @@ export interface TranslationDict {
     automationReadFailed: string;
     automationRetryHint: string;
     automationRefusedHint: string;
+    certificateFailed: string;
     /** A failed run of a conversation in the cloud; the reason is in the conversation. */
     runFailed: string;
     /** Why a move of a conversation between this computer and the cloud did not happen (`moveFailureText`). */
@@ -4923,7 +4939,7 @@ export interface TranslationDict {
     otherDeviceLocation: string;
     otherComputer: string;
     otherDeviceDisabled: string;
-    otherDevicePermissionMissing: string;
+    otherDeviceUnknown: string;
     otherDeviceOffline: string;
     changeModified: string;
     changeCreated: string;
@@ -4941,6 +4957,8 @@ export interface TranslationDict {
     waitingToMoveToCloud: string;
     waitingToMoveToDevice: string;
     allowRemoteControl: string;
+    allowRemoteControlHelp: string;
+    accessibilityRequired: string;
     takeoverAction: string;
     takeoverDone: string;
     takeoverHint: string;
@@ -4952,6 +4970,8 @@ export interface TranslationDict {
     takeoverInputLabel: string;
     takeoverFailed: string;
     browserLogins: string;
+    browserLoginsEmpty: string;
+    browserLoginsReadFailed: string;
     browserLoginSite: string;
     browserLoginSavedAt: string;
     browserLoginClear: string;

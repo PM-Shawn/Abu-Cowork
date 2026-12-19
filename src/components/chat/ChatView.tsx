@@ -295,7 +295,7 @@ function mirrorInputReason(mirror: CloudConversationState | undefined, snapshot:
   if (mirror.listRevision !== snapshot.revision) return t.cloud.connecting;
   if (mirror.remoteControl === 'allowed') return;
   const reason = mirror.remoteControl === 'offline' ? t.cloud.otherDeviceOffline
-    : mirror.remoteControl === 'disabled' ? t.cloud.otherDeviceDisabled : t.cloud.otherDevicePermissionMissing;
+    : mirror.remoteControl === 'disabled' ? t.cloud.otherDeviceDisabled : t.cloud.otherDeviceUnknown;
   return format(reason, { name: mirror.deviceName ?? t.cloud.otherComputer });
 }
 

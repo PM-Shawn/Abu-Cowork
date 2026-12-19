@@ -129,6 +129,10 @@ export class CloudConnection {
 
   getSnapshot = (): CloudSnapshot => this.snapshot;
 
+  get retrying(): boolean {
+    return this.snapshot.status === 'offline' || (this.snapshot.status === 'connecting' && this.attempts > 0);
+  }
+
   /** Receives the server's events while connected (W8 and later read conversations from them). */
   onEvent(listener: (event: CloudEvent) => void): () => void {
     this.eventListeners.add(listener);
@@ -206,6 +210,7 @@ export class CloudConnection {
       state = await client.connect();
     } catch (error) {
       if (error instanceof CloudHostError && !isConnectionLoss(error) && error.code !== 'invalid') {
+        console.error('[cloud] connecting to the server failed:', error);
         if (this.client === client) this.update({ status: 'failed', reason: error.message });
         return;
       }

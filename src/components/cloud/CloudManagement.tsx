@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore, useTransition, type ReactNode, type RefObject } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, useTransition, type ReactNode, type RefObject } from 'react';
 import { events, methods } from '@abu/protocol';
 import type { z } from 'zod';
 import { ErrorBoundary } from '@/components/common/ErrorBoundary';
@@ -9,6 +9,10 @@ import { AppIcons } from '@/components/ds/icons';
 import { InlineMessage } from '@/components/ds/inline-message';
 import { SettingGroup, SettingRow } from '@/components/ds/setting-row';
 import { Switch } from '@/components/ds/switch';
+import { Tag } from '@/components/ds/tag';
+import SecretField from '@/components/settings/SecretField';
+import { useToastStore } from '@/stores/toastStore';
+import { lastReadings, rememberReadings } from './cloudSettingsReadings';
 import { TextField } from '@/components/ds/text-field';
 import type { CloudConnection } from '@/core/cloud/connection';
 import { backupCopyDate, configureAutomaticBackup, onBackupCopyChange, restoreSelectedBackup, saveBackupToComputer } from '@/core/cloud/backupCopy';
@@ -65,32 +69,54 @@ export default function CloudManagement({ connected = true, ...props }: Manageme
       {restore.message}
     </InlineMessage>
   ) : null;
-  // Connected, the notice sits in the backup group beside 「从备份恢复」; offline, that group is gone and it stands alone.
-  return connected
-    ? <ErrorBoundary><ConnectedManagement {...props} beginRestore={beginRestore} restoreNotice={notice} /></ErrorBoundary>
-    : notice;
+  return <ErrorBoundary key={String(connected)}>
+    <ManagementSections {...props} connected={connected} beginRestore={beginRestore} restoreNotice={notice} />
+  </ErrorBoundary>;
 }
 
-function ConnectedManagement({ connection, server, revision, restoreFocus, beginRestore, restoreNotice }: ManagementProps & {
+function ManagementSections({ connection, server, connected, revision, restoreFocus, beginRestore, restoreNotice }: ManagementProps & {
+  connected: boolean;
   beginRestore: () => (message: string) => void; restoreNotice: ReactNode;
 }) {
   const { t, locale } = useI18n();
   const m = t.cloud.management;
   const confirm = useConfirm();
-  const [settings, setSettings] = useState<Settings>();
-  const [usage, setUsage] = useState<Usage>();
-  const [update, setUpdate] = useState<Update>();
-  const [capacity, setCapacity] = useState('');
+  const cached = connected ? undefined : lastReadings(server);
+  const [settings, setSettings] = useState<Settings | undefined>(cached?.settings);
+  const [usage, setUsage] = useState<Usage | undefined>(cached?.usage);
+  const [update, setUpdate] = useState<Update | undefined>(cached?.update);
+  const [capacity, setCapacity] = useState(settings ? String(settings.concurrency) : '');
+  const [saved, setSaved] = useState(false);
+  useEffect(() => {
+    if (!saved) return;
+    const timer = setTimeout(() => setSaved(false), 2000);
+    return () => clearTimeout(timer);
+  }, [saved]);
+  useEffect(() => {
+    if (!connected) return;
+    if (settings) rememberReadings(server, { settings });
+    if (usage) rememberReadings(server, { usage });
+    if (update) rememberReadings(server, { update });
+  }, [connected, server, settings, usage, update]);
   const [low, setLow] = useState(false);
   const [password, setPassword] = useState('');
   const [prompt, setPrompt] = useState<'create' | 'current' | 'restore'>();
   const [answer, setAnswer] = useState('');
+  const promptFormId = useId();
+  const promptFieldId = useId();
+  const passwordLabels = { show: m.showPassword, hide: m.hidePassword };
+  const passwordLength = Array.from(password).length;
+  const answerLength = Array.from(answer).length;
+  const validAnswer = answerLength >= (prompt === 'create' ? 12 : 1);
+  const remaining = (length: number) => length > 0 && length < 12 && (
+    <p role="status" className="mt-1 text-caption text-label-secondary">{format(m.passwordRemaining, { count: 12 - length })}</p>
+  );
   const [failure, setFailure] = useState('');
   const resolvePrompt = useRef<(value: string | null) => void>(undefined);
   const [working, setWorking] = useState(false);
   const localBackup = useSyncExternalStore(onBackupCopyChange, () => backupCopyDate(server));
   const [loading, startTransition] = useTransition();
-  const busy = working || loading;
+  const busy = !connected || working || loading;
   // Where each conversation is now: the server's list, and what this computer has done since it was read.
   const cloudTasks = useCloudTaskStore();
   const updatedAt = (id: string) => {
@@ -165,6 +191,7 @@ function ConnectedManagement({ connection, server, revision, restoreFocus, begin
     });
   }, [connection]);
   useEffect(() => {
+    if (!connected) return;
     let active = true;
     let eventUpdate = false;
     const firstRead = ++usageRead.current;
@@ -190,12 +217,13 @@ function ConnectedManagement({ connection, server, revision, restoreFocus, begin
       if (!eventUpdate) setUpdate(status);
     });
     return () => { active = false; unsubscribe(); };
-  }, [connection, revision, readUsage, server.serverId]);
+  }, [connected, connection, revision, readUsage, server.serverId]);
 
   const saveSettings = async (changes: Partial<Settings>) => {
     const value = await connection.call('settings.patch', { ...changes, clientRequestId: crypto.randomUUID() });
     setSettings(value);
     setCapacity(String(value.concurrency));
+    if (changes.concurrency !== undefined) setSaved(true);
     useCloudTaskStore.setState({ concurrency: { serverId: server.serverId, revision, limit: value.concurrency } });
   };
   const startUpdate = async (mode: 'now' | 'whenIdle') => {
@@ -206,6 +234,7 @@ function ConnectedManagement({ connection, server, revision, restoreFocus, begin
     const saved = await setComputerBackupPassword(connection, value, () => askPassword('current'));
     if (saved) {
       setPassword('');
+      useToastStore.getState().addToast({ type: 'success', title: m.passwordSaved });
       setSettings(previous => previous && { ...previous, backupKeySet: true });
     }
     return saved;
@@ -249,7 +278,7 @@ function ConnectedManagement({ connection, server, revision, restoreFocus, begin
               <span className="flex items-center gap-3">
                 {displayBytes(item.bytes, locale)}
                 {/* Only a conversation that is in the cloud now is deleted from here: one on a computer is that computer's. */}
-                {inCloud(item.conversationId) && <Button size="sm" variant="secondary"
+                {connected && inCloud(item.conversationId) && <Button size="sm" variant="secondary"
                   aria-label={format(m.deleteConversation, { name: title })} busy={deleting === item.conversationId}
                   onClick={() => void deleteConversation(item.conversationId, title)}>{t.common.delete}</Button>}
               </span>
@@ -261,34 +290,48 @@ function ConnectedManagement({ connection, server, revision, restoreFocus, begin
         <SettingRow title={m.available}>{displayBytes(usage.freeBytes, locale)}</SettingRow>
       </SettingGroup>}
       {settings && <SettingGroup>
-        <SettingRow title={m.concurrency} htmlFor="cloud-concurrency">
+        <SettingRow title={m.concurrency} description={m.concurrencyHelp} htmlFor="cloud-concurrency">
           <form className="flex items-center gap-2" onSubmit={event => {
             event.preventDefault();
             if (validCount) void request(() => saveSettings({ concurrency: Number(capacity) }));
           }}>
-            <TextField id="cloud-concurrency" type="number" min={1} step={1} value={capacity} className="w-20" onChange={event => setCapacity(event.target.value)} />
-            <Button type="submit" size="sm" disabled={busy || !validCount || Number(capacity) === settings.concurrency}>{t.common.save}</Button>
+            <TextField id="cloud-concurrency" type="number" min={1} step={1} value={capacity} disabled={busy}
+              className="w-20" onChange={event => { setCapacity(event.target.value); setSaved(false); }} />
+            <Button type="submit" size="sm" variant="secondary" icon={saved ? AppIcons.done : undefined}
+              disabled={busy || !validCount || Number(capacity) === settings.concurrency}>{saved ? m.concurrencySaved : t.common.save}</Button>
           </form>
         </SettingRow>
       </SettingGroup>}
       </div>}
-      <SettingGroup>
+      {(settings || update && (shownUpdate(update) || update.stale)) && <SettingGroup>
         {update && (shownUpdate(update) || update.stale) && <SettingRow title={shownUpdate(update) ? m.status[update.state] : m.stale} description={[
           update.state === 'rolledBack' ? update.toVersion : update.error ? m.updateErrors[update.error] : update.toVersion,
           shownUpdate(update) && update.stale ? m.stale : undefined,
         ].filter(Boolean).join(' ')}>
-          {update.state === 'available' && <Button disabled={busy} onClick={() => void request(() => startUpdate('whenIdle'))}>{m.startUpdate}</Button>}
-          {update.state === 'waitingForTasks' && <Button disabled={busy} onClick={() => void request(() => startUpdate('now'))}>{m.now}</Button>}
+          {update.state === 'available' && <Button size="sm" variant="secondary" disabled={busy} onClick={() => void request(() => startUpdate('whenIdle'))}>{m.startUpdate}</Button>}
+          {update.state === 'waitingForTasks' && <Button size="sm" variant="secondary" disabled={busy} onClick={() => void request(() => startUpdate('now'))}>{m.now}</Button>}
         </SettingRow>}
         {settings && <SettingRow title={m.autoUpdate} htmlFor="cloud-auto-update">
           <Switch id="cloud-auto-update" checked={settings.autoUpdate} disabled={busy} onCheckedChange={autoUpdate => void request(() => saveSettings({ autoUpdate }))} />
         </SettingRow>}
-      </SettingGroup>
-      <SettingGroup title={m.backups}>
-        <SettingRow title={m.password} description={m.passwordHelp} htmlFor="cloud-backup-password">
-          <form className="flex items-center gap-2" onSubmit={event => { event.preventDefault(); void request(async () => { await savePassword(password); }); }}>
-            <TextField id="cloud-backup-password" type="password" autoComplete="new-password" value={password} onChange={event => setPassword(event.target.value)} />
-            <Button type="submit" size="sm" disabled={busy || Array.from(password).length < 12}>{t.common.save}</Button>
+      </SettingGroup>}
+      {(connected || settings || localBackup !== undefined || restoreNotice) && <SettingGroup title={m.backups}>
+        <SettingRow title={<span className="inline-flex items-center gap-2">
+          <label htmlFor="cloud-backup-password">{m.password}</label>
+          {settings?.backupKeySet && <Tag tone="success">{m.passwordSet}</Tag>}
+        </span>} description={m.passwordHelp}>
+          <form onSubmit={event => {
+            event.preventDefault();
+            if (passwordLength >= 12) void request(async () => { await savePassword(password); });
+          }}>
+            <div className="flex items-center gap-2">
+              <SecretField key={String(password.length > 0 && working)} id="cloud-backup-password" autoComplete="new-password"
+                labels={passwordLabels} value={password} onChange={setPassword} disabled={busy} />
+              <Button type="submit" size="sm" variant="secondary" disabled={busy || passwordLength < 12}>
+                {settings?.backupKeySet ? m.changePassword : t.common.save}
+              </Button>
+            </div>
+            {remaining(passwordLength)}
           </form>
         </SettingRow>
         {failure && <InlineMessage tone="danger">{failure}</InlineMessage>}
@@ -307,20 +350,27 @@ function ConnectedManagement({ connection, server, revision, restoreFocus, begin
         {localBackup !== undefined && <p className="py-3 text-ui text-label">{format(m.localBackup, {
           date: new Intl.DateTimeFormat(locale, { month: 'long', day: 'numeric' }).format(localBackup),
         })}</p>}
-        <div className="flex gap-2 py-3"><Button ref={restoreFocus} size="sm" disabled={busy} onClick={() => request(async onIdentityCheck => {
+        <div className="flex gap-2 py-3"><Button ref={connected ? restoreFocus : undefined} size="sm" disabled={busy} onClick={() => request(async onIdentityCheck => {
           await restoreSelectedBackup(connection, server.serverId, () => askPassword('restore'), onIdentityCheck);
         }, 'restore')}>{m.restore}</Button>{settings?.undoRestoreAt !== undefined && <Button size="sm" disabled={busy} onClick={() => request(async () => {
           const date = new Intl.DateTimeFormat(locale, { dateStyle: 'long', timeStyle: 'short' }).format(settings.undoRestoreAt);
           if (!await confirm({ title: m.undoRestoreTitle, message: format(m.undoRestoreMessage, { date }), confirmLabel: m.undoRestore })) return;
           await connection.call('backup.undoRestore', { clientRequestId: crypto.randomUUID() });
         })}>{m.undoRestore}</Button>}</div>
-      </SettingGroup>
-      <Dialog title={prompt === 'current' ? m.currentPassword : m.password} open={prompt !== undefined}
-        description={prompt === 'create' ? m.passwordHelp : undefined} onOpenChange={value => { if (!value) finishPrompt(null); }}>
-        <form className="flex items-center gap-2" onSubmit={event => { event.preventDefault(); finishPrompt(answer); }}>
-          <TextField type="password" aria-label={m.password} autoComplete={prompt === 'create' ? 'new-password' : 'current-password'}
-            value={answer} onChange={event => setAnswer(event.target.value)} />
-          <Button type="submit" disabled={Array.from(answer).length < (prompt === 'create' ? 12 : 1)}>{prompt === 'restore' ? m.restore : t.common.save}</Button>
+      </SettingGroup>}
+      <Dialog title={prompt === 'current' ? m.currentPassword : m.password} open={prompt !== undefined} size="sm" dirty={answer.length > 0}
+        description={prompt === 'create' ? m.passwordHelp : undefined} onOpenChange={value => { if (!value) finishPrompt(null); }}
+        footer={<>
+          <Button variant="secondary" onClick={() => finishPrompt(null)}>{t.common.cancel}</Button>
+          <Button variant="primary" type="submit" form={promptFormId} disabled={!validAnswer}>
+            {prompt === 'restore' ? m.restore : t.common.save}
+          </Button>
+        </>}>
+        <form id={promptFormId} onSubmit={event => { event.preventDefault(); if (prompt && validAnswer) finishPrompt(answer); }}>
+          <label className="sr-only" htmlFor={promptFieldId}>{m.password}</label>
+          <SecretField id={promptFieldId} autoComplete={prompt === 'create' ? 'new-password' : 'current-password'}
+            labels={passwordLabels} value={answer} onChange={setAnswer} />
+          {prompt === 'create' && remaining(answerLength)}
         </form>
       </Dialog>
     </>

@@ -96,7 +96,7 @@ test('image branches retain comparison and editing after deleting their ancestor
     for (const id of [conversationId, childId]) {
       const row = page.locator(`[data-conversation-row="${id}"]`);
       await row.click({ button: 'right' });
-      await page.getByRole('menuitem', { name: '删除会话', exact: true }).click();
+      await page.getByRole('menuitem', { name: '删除对话', exact: true }).click();
       await expect(row).toHaveCount(0);
     }
     await closeAbuElectron(app);

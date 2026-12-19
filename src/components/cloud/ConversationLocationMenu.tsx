@@ -3,6 +3,7 @@ import { Menu } from '@/components/ds/menu';
 import { Pressable } from '@/components/ds/pressable';
 import { cloudConnection } from '@/core/cloud/connection';
 import { useConversationPlace } from '@/hooks/useConversationMove';
+import { useI18n } from '@/i18n';
 import ConversationLocationBadge from './ConversationLocationBadge';
 import ConversationMoveMenuItems from './ConversationMoveMenuItems';
 
@@ -15,19 +16,25 @@ import ConversationMoveMenuItems from './ConversationMoveMenuItems';
  */
 export default function ConversationLocationMenu({ conversationId }: { conversationId: string }) {
   const place = useConversationPlace(conversationId);
+  const { t } = useI18n();
   const server = useSyncExternalStore(cloudConnection.subscribe, cloudConnection.getSnapshot).server;
   // What the menu chose runs once it has gone.
   const afterClose = useRef<(() => void) | null>(null);
   const [offeredFor, setOfferedFor] = useState<string | null>(null);
   if (place?.move && offeredFor !== conversationId) setOfferedFor(conversationId);
   if (!place || (place.location !== 'cloud' && server === null)) return null;
-  const badge = <ConversationLocationBadge location={place.location === 'cloud' ? 'cloud' : 'local'} />;
+  const location = place.location === 'cloud' ? 'cloud' : 'local';
   const available = place.move !== null;
-  if (!available && offeredFor !== conversationId) return badge;
+  if (!available && offeredFor !== conversationId) return <ConversationLocationBadge location={location} />;
   return (
     <Menu
       open={available ? undefined : false}
-      trigger={<Pressable className="shrink-0 rounded-control" aria-disabled={available ? undefined : true}>{badge}</Pressable>}
+      trigger={(
+        <Pressable className="ml-2 inline-flex shrink-0 items-center rounded-control not-aria-disabled:hover:bg-fill-hover"
+          title={available ? t.cloud.switchLocation : undefined} aria-disabled={available ? undefined : true}>
+          <ConversationLocationBadge location={location} menuAvailable={available} />
+        </Pressable>
+      )}
       onOpenChange={(open) => { if (open) afterClose.current = null; }}
       onCloseAutoFocus={() => {
         const run = afterClose.current;

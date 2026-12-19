@@ -463,7 +463,7 @@ function joinConversation(
   if (!known) {
     store.applyRunState(queuePosition !== undefined
       ? { conversationId: cloudId, state: 'queued', queuePosition }
-      : { conversationId: cloudId, state: 'running' });
+      : { conversationId: cloudId, state: 'running' }, serverId);
   }
   // A resumed send whose conversation is already read keeps the goal the server reported for it since
   // (paused, or none once cleared), and its creation is not announced again.
@@ -540,20 +540,24 @@ export async function pickAndWriteBackMissingFolder(connection: CloudConnection,
   await writeBackToConversation(connection, cloudId, picked);
 }
 
-/** 「保存到电脑」: saves one result file of a task without a folder into a folder the person picks in a dialog titled `title`. */
-export async function pickAndSaveResultFile(connection: CloudConnection, localId: string, change: FileChange, title: string): Promise<string | null> {
+/** Save the selected results into one folder, checking each file through the same host operation. */
+export async function pickAndSaveResultFiles(connection: CloudConnection, localId: string, files: FileChange[], title: string): Promise<string[] | null> {
   const deps = createCloudTaskDeps(connection);
   if (!deps) throw new Error('No cloud server is paired');
   const cloudId = linkedCloudId(useCloudTaskStore.getState().links, localId, deps.serverId);
   if (!cloudId) throw new Error('This conversation has no cloud task');
   const picked = await chooseSaveFolder(deps, title);
   if (picked === null) return null;
-  return saveResultFile(deps, { conversationId: cloudId, change, folder: picked });
+  const saved: string[] = [];
+  for (const change of files) {
+    saved.push(await saveResultFile(deps, { conversationId: cloudId, change, folder: picked }));
+  }
+  return saved;
 }
 
 /**
  * A task without a folder of this computer — a new empty folder, or one that holds only the
- * attachments — offers its results to save one by one (「保存到电脑」).
+ * attachments — offers its results to save to this computer.
  */
 function offersResultFiles(item: { workspaceKind?: 'upload' | 'cloudFolder' | 'empty'; origin?: { path?: string } }): boolean {
   return item.workspaceKind === 'empty' || (item.workspaceKind === 'upload' && !item.origin?.path);

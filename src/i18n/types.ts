@@ -4658,6 +4658,16 @@ export interface TranslationDict {
     folder: string;
     connectServer: string;
     installTitle: string;
+    showRequirements: string;
+    loadingCommands: string;
+    commandsUnavailable: string;
+    pairFailed: string;
+    connectHint: string;
+    offlineLocation: string;
+    offlineServer: string;
+    migrationDescription: string;
+    migrationBusy: string;
+    migrationFailed: string;
     requirements: string;
     commandUnix: string;
     commandWindows: string;
@@ -4815,13 +4825,32 @@ export interface TranslationDict {
     notEnoughSpace: string;
     standardModeWaitHint: string;
     localOnlyConnectorsNotice: string;
-    continueSend: string;
+    switchToSmart: string;
+    excludedSensitive: string;
+    excludedOutside: string;
+    excludedSpecial: string;
+    sendScanning: string;
+    sendNoSpace: string;
+    sendEmpty: string;
+    sendUnavailable: string;
     useThisComputer: string;
     uploading: string;
     uploadingProgress: string;
     handedOff: string;
-    /** A finished or stopped run of a conversation in the cloud. */
-    runEnded: string;
+    switchLocation: string;
+    runningThinking: string;
+    runningStep: string;
+    runRetrying: string;
+    runCompleted: string;
+    runStopped: string;
+    queuedWithLimit: string;
+    changeConcurrencyAction: string;
+    resultCount: string;
+    saveAll: string;
+    savedResults: string;
+    automationReadFailed: string;
+    automationRetryHint: string;
+    automationRefusedHint: string;
     /** A failed run of a conversation in the cloud; the reason is in the conversation. */
     runFailed: string;
     /** Why a move of a conversation between this computer and the cloud did not happen (`moveFailureText`). */

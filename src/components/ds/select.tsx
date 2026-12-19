@@ -35,7 +35,8 @@ function markAndName(option: SelectOption) {
 
 // Arrow keys on a closed select only open the list; inside the list they only move the
 // highlight. A value changes on Enter, Space or a click.
-export function Select({ value, onValueChange, onReselect, options, label, placeholder, disabled, open, defaultOpen = false, onOpenChange, onCloseAutoFocus: callerCloseAutoFocus, fullWidth = false }: {
+export function Select({ value, onValueChange, onReselect, options, label, placeholder, disabled, open, defaultOpen = false, onOpenChange, onCloseAutoFocus: callerCloseAutoFocus, fullWidth = false, size = 'md' }: {
+  size?: 'sm' | 'md';
   value: string;
   onValueChange: (value: string) => void;
   // The user picked the option that is already chosen. For an option that opens something
@@ -96,7 +97,8 @@ export function Select({ value, onValueChange, onReselect, options, label, place
           if (event.repeat && (event.key === 'ArrowDown' || event.key === 'ArrowUp')) event.preventDefault();
           if (event.key.length === 1 && event.key !== ' ' && !event.ctrlKey && !event.altKey && !event.metaKey) event.preventDefault();
         }}
-        className={cn(fullWidth ? 'flex w-full' : 'inline-flex min-w-32', 'h-7 items-center justify-between gap-2 rounded-control border border-control-border bg-field px-2 text-ui text-label data-[placeholder]:text-label-placeholder', FOCUS_RING, DISABLED)}
+        className={cn(fullWidth ? 'flex w-full' : 'inline-flex min-w-32', 'items-center justify-between gap-2 rounded-control px-2 text-label data-[placeholder]:text-label-placeholder',
+          size === 'sm' ? 'h-6 bg-fill text-ui-sm font-medium' : 'h-7 border border-control-border bg-field text-ui', FOCUS_RING, DISABLED)}
       >
         <span className="min-w-0 truncate">
           {/* The closed select draws the chosen option itself, so no list exists until it opens. */}

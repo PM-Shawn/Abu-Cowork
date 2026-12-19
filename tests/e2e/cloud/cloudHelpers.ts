@@ -265,7 +265,7 @@ export async function pairWithOwnAddress(page: Page, server: CloudServer, code =
   await openCloudSettings(page);
   await page.getByRole('button', { name: '连接服务器' }).click();
   const dialog = page.getByTestId('cloud-connect-page');
-  await dialog.getByRole('switch', { name: '使用自己的地址' }).click();
+  await expect(dialog.getByRole('switch', { name: '使用自己的地址' })).toBeChecked();
   await dialog.getByLabel('地址', { exact: true }).fill(`127.0.0.1:${server.port}`);
   await dialog.getByLabel('配对码', { exact: true }).fill(code);
   await dialog.getByRole('button', { name: '连接' }).click();
@@ -396,6 +396,7 @@ export async function startNewTask(page: Page): Promise<void> {
 export async function sendMessage(page: Page, text: string): Promise<void> {
   const composer = page.getByPlaceholder(CHAT_PLACEHOLDER);
   await composer.fill(text);
+  await expect(page.getByRole('button', { name: '正在扫描文件夹，扫完就能发送' })).toHaveCount(0);
   await composer.press('Enter');
 }
 

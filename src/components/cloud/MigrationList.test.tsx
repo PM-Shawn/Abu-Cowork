@@ -29,10 +29,27 @@ describe('migration list', () => {
     expect(screen.getByText('记忆')).toBeInTheDocument();
     expect(screen.getByText('技能和专家')).toBeInTheDocument();
     expect(screen.getByText('模型服务和密钥')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^模型服务/ })).toBeNull();
     expect(screen.getByText('网站权限设置')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /^连接器/ }));
     fireEvent.click(screen.getByRole('checkbox', { name: '连接器示例' }));
     expect(screen.getByText('只能在这台电脑上用')).toBeInTheDocument();
     expect(screen.queryByText('聊天软件频道')).toBeNull();
+  });
+
+  it('expands only local-only results and exposes the full unchecked name', () => {
+    const manifest = buildMigrationManifest({
+      files: [], providers: [], sitePermissions: {},
+      connectors: [{ id: 'local', definition: { name: '连接器示例', transport: 'stdio', command: 'example' }, tools: [] }],
+    });
+    const page = (ids: string[]) => <DesignSystemProvider>
+      <MigrationList manifest={manifest} exclusions={{ providers: [], connectors: [] }} localOnly={ids}
+        busy={false} complete onChange={() => {}} />
+    </DesignSystemProvider>;
+    const view = render(page([]));
+    expect(screen.getByRole('button')).toHaveAttribute('aria-expanded', 'false');
+    view.rerender(page(['local']));
+    expect(screen.getByRole('checkbox')).not.toBeChecked();
+    expect(screen.getByTitle('连接器示例')).toBeVisible();
   });
 });

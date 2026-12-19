@@ -151,6 +151,22 @@ describe('RightPanel', () => {
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: originalInnerWidth });
   });
 
+  it('collapses the summary at 960px and allows reopening it manually', async () => {
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 960 });
+    await renderPanel();
+    expect(useSettingsStore.getState().rightPanelCollapsed).toBe(true);
+    act(() => useSettingsStore.getState().setRightPanelCollapsed(false));
+    expect(usePreviewStore.getState().tabs.map(tab => tab.kind)).toEqual(['summary']);
+    expect(useSettingsStore.getState().rightPanelCollapsed).toBe(false);
+  });
+
+  it('collapses an open summary when the window narrows', async () => {
+    await renderPanel();
+    Object.defineProperty(window, 'innerWidth', { configurable: true, value: 900 });
+    act(() => { window.dispatchEvent(new Event('resize')); });
+    expect(useSettingsStore.getState().rightPanelCollapsed).toBe(true);
+  });
+
   describe('a conversation with no message yet', () => {
     function startWithoutMessages(workspacePath: string | null) {
       useChatStore.setState({

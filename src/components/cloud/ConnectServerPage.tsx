@@ -2,6 +2,8 @@ import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { format, useI18n } from '@/i18n';
 import { Button } from '@/components/ds/button';
 import { Dialog } from '@/components/ds/dialog';
+import { Disclosure } from '@/components/ds/disclosure';
+import { Spinner } from '@/components/ds/spinner';
 import { InlineMessage } from '@/components/ds/inline-message';
 import { Switch } from '@/components/ds/switch';
 import { TextField } from '@/components/ds/text-field';
@@ -56,8 +58,8 @@ const officialRouteUnavailable = !OFFICIAL_ZONES.cn && !OFFICIAL_ZONES.global;
 function CommandBlock({ label, command }: { label: string; command: string }) {
   const { t } = useI18n();
   const [copied, setCopied] = useState(false);
-  const copy = () => {
-    void navigator.clipboard.writeText(command);
+  const copy = async () => {
+    await navigator.clipboard.writeText(command);
     setCopied(true);
   };
   useEffect(() => {
@@ -67,7 +69,7 @@ function CommandBlock({ label, command }: { label: string; command: string }) {
   }, [copied]);
   return (
     <div className="space-y-1">
-      <div className="text-ui-sm text-label-secondary">{label}</div>
+      <div className="text-ui-sm text-label">{label}</div>
       <div className="flex items-start gap-2">
         <pre className="min-w-0 flex-1 overflow-x-auto whitespace-pre rounded-control bg-code px-3 py-2 font-code text-mono text-label">{command}</pre>
         <Button size="sm" variant="secondary" icon={copied ? AppIcons.done : AppIcons.copy} onClick={copy}>
@@ -83,7 +85,7 @@ function Outcome({ outcome, serverName }: { outcome: PairOutcome; serverName: st
   const openSystemSettings = useSettingsStore((state) => state.openSystemSettings);
   switch (outcome.kind) {
     case 'failed':
-      return <InlineMessage tone="danger">{outcome.reason}</InlineMessage>;
+      return <InlineMessage tone="danger">{t.cloud.pairFailed}</InlineMessage>;
     case 'routeUnavailable':
       return officialRouteUnavailable ? null : <InlineMessage tone="warning">{t.cloud.routeUnavailable}</InlineMessage>;
     case 'paired':
@@ -92,22 +94,21 @@ function Outcome({ outcome, serverName }: { outcome: PairOutcome; serverName: st
       return (
         <InlineMessage tone="warning">
           <div>{t.cloud.codeExpired}</div>
-          <div className="mt-1 text-ui-sm text-label-secondary">{t.cloud.codeExpiredHint}</div>
-          <code className="mt-1 inline-block rounded-control bg-code px-2 py-0.5 font-code text-code-inline">{NEW_CODE_COMMAND}</code>
+          <CommandBlock label={t.cloud.codeExpiredHint} command={NEW_CODE_COMMAND} />
         </InlineMessage>
       );
     case 'offline':
       return (
         <InlineMessage tone="danger">
           <div>{t.cloud.serverOffline}</div>
-          <div className="mt-1 text-ui-sm text-label-secondary">{t.cloud.serverOfflineHint}</div>
+          <div className="mt-1 text-ui-sm text-label">{t.cloud.serverOfflineHint}</div>
         </InlineMessage>
       );
     case 'serverTooOld':
       return (
         <InlineMessage tone="warning">
           <div>{t.cloud.serverTooOld}</div>
-          <div className="mt-1 text-ui-sm text-label-secondary">{t.cloud.serverTooOldHint}</div>
+          <div className="mt-1 text-ui-sm text-label">{t.cloud.serverTooOldHint}</div>
         </InlineMessage>
       );
     case 'clientTooOld':
@@ -129,16 +130,18 @@ function Outcome({ outcome, serverName }: { outcome: PairOutcome; serverName: st
  * The 「连接服务器」 page (PRD S1): the install command and the server requirements, the route
  * note, 「使用自己的地址」, and the pairing code.
  */
-export default function ConnectServerPage({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
+export default function ConnectServerPage({ open, onOpenChange, onFocusUnplaced }: {
+  open: boolean; onOpenChange: (open: boolean) => void; onFocusUnplaced?: () => void;
+}) {
   const { t } = useI18n();
   const { connection, snapshot } = useCloudConnection();
-  const [commands, setCommands] = useState<InstallCommands | null>(null);
-  const [useOwnAddress, setUseOwnAddress] = useState(false);
+  const [commands, setCommands] = useState<InstallCommands | 'loading' | 'unavailable'>('loading');
+  const [mirrorAttempt, setMirrorAttempt] = useState(0);
+  const [useOwnAddress, setUseOwnAddress] = useState(officialRouteUnavailable);
   const [address, setAddress] = useState('');
   const [code, setCode] = useState('');
   const [busy, setBusy] = useState(false);
   const [outcome, setOutcome] = useState<PairOutcome | null>(null);
-  const [failure, setFailure] = useState('');
   const [manifest, setManifest] = useState<ReturnType<typeof buildMigrationManifest> | null>(null);
   const [choices, setChoices] = useState<Choices>(noChoices);
   const exclusions = choices.exclusions;
@@ -160,7 +163,7 @@ export default function ConnectServerPage({ open, onOpenChange }: { open: boolea
     setShownOpen(open);
     if (open) {
       setCode('');
-      setFailure('');
+      setCommands('loading');
       setOutcome(null);
       setManifest(null);
       setChoices(noChoices());
@@ -174,10 +177,10 @@ export default function ConnectServerPage({ open, onOpenChange }: { open: boolea
     if (!open) return;
     let current = true;
     void pickDownloadMirror((url, signal) => fetch(url, { signal })).then((mirror) => {
-      if (current) setCommands(mirror ? installCommands(mirror) : null);
+      if (current) setCommands(mirror ? installCommands(mirror) : 'unavailable');
     });
     return () => { current = false; };
-  }, [open]);
+  }, [open, mirrorAttempt]);
 
   const pendingMigration = open && snapshot.status === 'connected' && isCloudAvailable() && migrationRequired(connection);
   useEffect(() => {
@@ -204,11 +207,11 @@ export default function ConnectServerPage({ open, onOpenChange }: { open: boolea
     pairing.current = true;
     setBusy(true);
     setOutcome(null);
-    setFailure('');
     try {
       const [reply] = await Promise.allSettled([connection.pair(code, useOwnAddress ? address : null)]);
-      if (reply.status === 'fulfilled') setOutcome(reply.value);
-      else setFailure(reply.reason instanceof Error ? reply.reason.message : String(reply.reason));
+      const result: PairOutcome = reply.status === 'fulfilled' ? reply.value : { kind: 'failed', reason: String(reply.reason) };
+      if (result.kind === 'failed') console.error('[cloud] pairing failed:', result.reason);
+      setOutcome(result);
     } finally {
       pairing.current = false;
       setBusy(false);
@@ -234,6 +237,8 @@ export default function ConnectServerPage({ open, onOpenChange }: { open: boolea
     <Dialog
       open={open}
       onOpenChange={onOpenChange}
+      onFocusUnplaced={onFocusUnplaced}
+      description={manifest || pendingMigration ? t.cloud.migrationDescription : undefined}
       title={manifest || pendingMigration ? t.cloud.migrationTitle : t.cloud.connectServer}
       size="lg"
       closeButton
@@ -244,7 +249,7 @@ export default function ConnectServerPage({ open, onOpenChange }: { open: boolea
       contentProps={{ 'data-testid': 'cloud-connect-page' }}
       footer={manifest && localOnly === null ? (
         <Button variant="primary" busy={busy} onClick={() => void migrate().then(undefined, () => setMigrationFailed(true))}>
-          {migrationFailed ? t.cloud.migrationRetry : t.cloud.migrationConfirm}
+          {busy ? t.cloud.migrationBusy : migrationFailed ? t.cloud.migrationRetry : t.cloud.migrationConfirm}
         </Button>
       ) : (paired || localOnly !== null) && !pendingMigration ? (
         <Button variant="primary" onClick={() => onOpenChange(false)}>{t.cloud.done}</Button>
@@ -254,6 +259,11 @@ export default function ConnectServerPage({ open, onOpenChange }: { open: boolea
         </Button>
       ) : undefined}
     >
+      {(manifest || pendingMigration) && snapshot.server?.serverName && (
+        <InlineMessage tone="success">{format(t.cloud.connectedTo, { name: snapshot.server.serverName })}</InlineMessage>
+      )}
+      {pendingMigration && !manifest && readFailure === null && <Spinner size="sm" label={t.common.loading} />}
+      {migrationFailed && <InlineMessage tone="danger">{t.cloud.migrationFailed}</InlineMessage>}
       {pendingMigration && readFailure !== null && (
         <InlineMessage
           tone="danger"
@@ -269,25 +279,31 @@ export default function ConnectServerPage({ open, onOpenChange }: { open: boolea
       <div className="space-y-6">
         <section aria-labelledby={codeId + '-install'} className="space-y-3">
           <h3 id={codeId + '-install'} className="text-title text-label">{t.cloud.installTitle}</h3>
-          {commands && (
+          {commands === 'loading' ? <Spinner size="sm" label={t.cloud.loadingCommands} /> : commands === 'unavailable' ? (
+            <InlineMessage tone="warning" action={
+              <Button size="sm" variant="secondary" onClick={() => {
+                setCommands('loading');
+                setMirrorAttempt(attempt => attempt + 1);
+              }}>{t.common.retry}</Button>
+            }>{t.cloud.commandsUnavailable}</InlineMessage>
+          ) : (
             <div className="space-y-3">
               <CommandBlock label={t.cloud.commandUnix} command={commands.unix} />
               <CommandBlock label={t.cloud.commandWindows} command={commands.windows} />
               <CommandBlock label={t.cloud.dockerUsage} command={commands.docker} />
             </div>
           )}
-          <p className="text-ui-sm text-label-secondary">{t.cloud.requirements}</p>
-          <p className="text-ui text-label">
-            <span>{t.cloud.routeNote}</span>
-            {officialRouteUnavailable && <span className="block">{t.cloud.routeUnavailable}</span>}
-          </p>
+          <Disclosure title={t.cloud.showRequirements}>
+            <p className="text-ui-sm text-label-secondary">{t.cloud.requirements}</p>
+          </Disclosure>
+          {!officialRouteUnavailable && <p className="text-ui text-label">{t.cloud.routeNote}</p>}
+          {officialRouteUnavailable && !useOwnAddress && <InlineMessage tone="warning">{t.cloud.routeUnavailable}</InlineMessage>}
         </section>
 
         <form id={codeId + '-form'} onSubmit={(event) => void submit(event)} aria-labelledby={codeId + '-code'} className="space-y-3">
           <h3 id={codeId + '-code'} className="text-title text-label">{t.cloud.codeTitle}</h3>
           <div className="space-y-1">
             <Switch checked={useOwnAddress} onCheckedChange={setUseOwnAddress} label={t.cloud.ownAddress} disabled={busy || paired} />
-            <p className="text-ui-sm text-label-secondary">{t.cloud.ownAddressWindowsNote}</p>
           </div>
           {useOwnAddress && (
             <div className="space-y-1">
@@ -299,10 +315,11 @@ export default function ConnectServerPage({ open, onOpenChange }: { open: boolea
                 placeholder={t.cloud.addressPlaceholder}
                 invalid={outcome?.kind === 'invalidAddress'}
                 aria-describedby={outcome?.kind === 'invalidAddress' ? addressErrorId : undefined}
-                disabled={paired}
+                disabled={busy || paired}
                 spellCheck={false}
                 autoComplete="off"
               />
+              <p className="text-ui-sm text-label-secondary">{t.cloud.ownAddressWindowsNote}</p>
               {outcome?.kind === 'invalidAddress' && <p id={addressErrorId} className="text-ui-sm text-danger">{t.cloud.addressInvalid}</p>}
             </div>
           )}
@@ -315,14 +332,13 @@ export default function ConnectServerPage({ open, onOpenChange }: { open: boolea
               placeholder={t.cloud.codePlaceholder}
               invalid={outcome?.kind === 'invalidCode'}
               aria-describedby={outcome?.kind === 'invalidCode' ? codeErrorId : undefined}
-              disabled={paired}
+              disabled={busy || paired}
               spellCheck={false}
               autoComplete="off"
             />
             {outcome?.kind === 'invalidCode' && <p id={codeErrorId} className="text-ui-sm text-danger">{t.cloud.codeInvalid}</p>}
           </div>
           {outcome && <Outcome outcome={outcome} serverName={snapshot.server?.serverName ?? ''} />}
-          {failure && <InlineMessage tone="danger">{failure}</InlineMessage>}
         </form>
       </div>
       )}

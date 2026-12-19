@@ -243,7 +243,7 @@ test.describe('S3 在云端开始任务', () => {
     await expect(hint).toHaveCount(0);
   });
 
-  test('S3 Given a connector only for this computer, Then the composer lists it before sending with 「继续发送」 and 「改用这台电脑」', async () => {
+  test('S3 Given a local connector, Then the composer offers 「改用这台电脑」 and accepts Enter for cloud tasks', async () => {
     const page = await prepare({
       connectors: {
         [LOCAL_CONNECTOR]: {
@@ -262,10 +262,10 @@ test.describe('S3 在云端开始任务', () => {
     await expect(runLocation(page)).toHaveText(/这台电脑/);
     await expect(notice).toHaveCount(0);
 
-    // 「继续发送」 sends the task to the cloud all the same.
     await chooseRunLocation(page, '云端');
     await page.getByPlaceholder(CHAT_PLACEHOLDER).fill('写一份结果');
-    await page.getByRole('button', { name: '继续发送', exact: true }).click();
+    await expect(page.getByRole('button', { name: /^发送（/ })).toBeEnabled();
+    await page.getByPlaceholder(CHAT_PLACEHOLDER).press('Enter');
     await expect(page.getByTestId('conversation-location-badge')).toHaveText('云端', { timeout: TASK_TIMEOUT });
     await cloudTaskFinished(server!, '写一份结果');
   });
@@ -347,8 +347,7 @@ test.describe('S3 在云端开始任务', () => {
         { message: `「${title}」 either runs or shows 「排队中」`, timeout: TASK_TIMEOUT },
       ).toBe(true);
       if (runState(title) !== 'running') {
-        // The first task in the queue reads 「排队中」, a later one 「排队中，前面还有 N 个任务」.
-        await expect(queued).toBeVisible();
+        await expect(queued).toContainText('前面还有 0 个任务');
         await startNewTask(page);
         break;
       }
@@ -356,7 +355,7 @@ test.describe('S3 在云端开始任务', () => {
     }
     const ahead = server!.query<{ count: number }>(`SELECT COUNT(*) AS count FROM run_queue`)[0]!.count;
     await sendMessage(page, '排在后面');
-    await expect(cloudTaskStatus(page).getByText(`排队中，前面还有 ${ahead} 个任务`)).toBeVisible({ timeout: TASK_TIMEOUT });
+    await expect(cloudTaskStatus(page).getByText(`前面还有 ${ahead} 个任务`)).toBeVisible({ timeout: TASK_TIMEOUT });
     await saveEvidence(page, 's3-queued');
     await cloudTaskFinished(server!, '排在后面', 240_000);
     await expect(cloudTaskStatus(page).getByText(/^排队中/)).toHaveCount(0);

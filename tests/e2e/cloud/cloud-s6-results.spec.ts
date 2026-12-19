@@ -120,7 +120,7 @@ test.describe('S6 结果回到电脑', () => {
     dataRoot = undefined;
   });
 
-  test('S6 Given the task worked in a folder of this computer, When it finishes while the computer is online, Then the results go into the folder, the card marks 在云端修改、在云端新建、在云端删除, and 撤销 puts the folder back', async () => {
+  test('S6 Given the task worked in a folder of this computer, When it finishes online, Then the card marks synced cloud changes and 撤销 puts the folder back', async () => {
     const page = await prepare();
     const folder = makeFolder(dataRoot!.rootDir, '方案', { '方案.md': '方案第一版\n', '旧稿.md': '旧的稿子\n' });
     await sendWithFolder(page, folder, '改方案');
@@ -129,9 +129,9 @@ test.describe('S6 结果回到电脑', () => {
     const card = writeBackCard(page);
     await expect(card).toBeVisible({ timeout: TASK_TIMEOUT });
     await expect(card.getByRole('button', { name: /^已编辑 3 个文件/ })).toBeVisible();
-    await expect(card.getByRole('button', { name: /方案\.md\s*在云端修改/ })).toBeVisible();
-    await expect(card.getByRole('button', { name: /小结\.md\s*在云端新建/ })).toBeVisible();
-    await expect(card.getByRole('button', { name: /旧稿\.md\s*在云端删除/ })).toBeVisible();
+    await expect(card.getByRole('button', { name: /方案\.md\s*云端修改 · 已同步到电脑/ })).toBeVisible();
+    await expect(card.getByRole('button', { name: /小结\.md\s*云端新建 · 已同步到电脑/ })).toBeVisible();
+    await expect(card.getByRole('button', { name: /旧稿\.md\s*云端删除 · 已同步到电脑/ })).toBeVisible();
     expect(read(folder, '方案.md')).toBe('方案第二版\n');
     expect(read(folder, '小结.md')).toBe('这周的小结\n');
     expect(fs.existsSync(path.join(folder, '旧稿.md'))).toBe(false);

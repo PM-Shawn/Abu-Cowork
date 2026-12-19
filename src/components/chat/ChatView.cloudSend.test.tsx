@@ -842,7 +842,7 @@ describe('ChatView cloud sends', () => {
       act(() => useCloudTaskStore.getState().applyRunState({ conversationId: convId, state: 'waiting', waitingFor: 'approval' }));
       expect(status).toHaveTextContent('等你确认');
       act(() => useCloudTaskStore.getState().applyRunState({ conversationId: convId, state: 'finished' }));
-      expect(status).toHaveTextContent('已结束');
+      expect(status).toHaveTextContent('已完成');
       act(() => useCloudTaskStore.getState().applyRunState({ conversationId: convId, state: 'failed' }));
       expect(status).toHaveTextContent('出错了');
     });
@@ -850,9 +850,10 @@ describe('ChatView cloud sends', () => {
     it('runs a message on this computer again, with no cloud state, once 移回这台电脑 has finished', async () => {
       vi.mocked(runAgentLoopDispatched).mockResolvedValue({ reason: 'completed', messageTaken: true } as never);
       const convId = handedOffConversation();
+      useCloudTaskStore.getState().applyRunState({ conversationId: convId, state: 'running' });
       useCloudTaskStore.getState().applyRunState({ conversationId: convId, state: 'finished' });
       render(<ChatView />);
-      expect(screen.getByTestId('cloud-task-status')).toHaveTextContent('已结束');
+      expect(screen.getByTestId('cloud-task-status')).toHaveTextContent('已完成');
 
       act(() => movedBack(convId));
       expect(screen.queryByTestId('cloud-task-status')).toBeNull();

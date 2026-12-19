@@ -47,10 +47,11 @@ function composerLocation(page: Page): Locator {
 async function expectConnectPage(page: Page): Promise<Locator> {
   const dialog = page.getByTestId('cloud-connect-page');
   await expect(dialog.getByRole('heading', { name: '连接服务器' })).toBeVisible();
-  await expect(dialog.getByRole('heading', { name: '在服务器上运行安装命令' })).toBeVisible();
+  await expect(dialog.getByRole('heading', { name: '1. 在服务器上运行安装命令' })).toBeVisible();
+  await dialog.getByRole('button', { name: '查看服务器配置要求' }).click();
   await expect(dialog.getByText(REQUIREMENTS, { exact: true })).toBeVisible();
-  await expect(dialog.getByText(ROUTE_NOTE, { exact: true })).toBeVisible();
-  await expect(dialog.getByRole('heading', { name: '填入服务器上显示的配对码' })).toBeVisible();
+  await expect(dialog.getByText(ROUTE_NOTE, { exact: true })).toHaveCount(0);
+  await expect(dialog.getByRole('heading', { name: '2. 填入服务器上显示的配对码' })).toBeVisible();
   await expect(dialog.getByLabel('配对码', { exact: true })).toBeEditable();
   await expect(dialog.getByRole('button', { name: '连接', exact: true })).toBeVisible();
   return dialog;
@@ -71,7 +72,7 @@ test.describe('S1 安装服务器并连接', () => {
     dataRoot = undefined;
   });
 
-  test('S1 Given no server is connected, When 云端 is chosen under the message field, Then 「连接服务器」 opens with the requirements, the route note and the pairing code field', async () => {
+  test('S1 Given no server is connected, When 云端 is chosen under the message field, Then 「连接服务器」 offers requirements, an address and a pairing code field', async () => {
     const page = await open();
     await expect(composerLocation(page)).toHaveText('这台电脑');
     await composerLocation(page).click();
@@ -88,7 +89,7 @@ test.describe('S1 安装服务器并连接', () => {
     await expectConnectPage(page);
   });
 
-  test('S1 Given his own address, When 使用自己的地址 is on and the address and code are entered, Then this computer connects through it, and the Windows note stands beside the switch', async () => {
+  test('S1 Given his own address, When 使用自己的地址 is on and the address and code are entered, Then this computer connects through it, and the address field shows the Windows note', async () => {
     const page = await open();
     server = new CloudServer(dataRoot!.rootDir, { port: PORT });
     await server.start();

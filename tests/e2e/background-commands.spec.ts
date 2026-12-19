@@ -408,7 +408,7 @@ test('asks before deleting the conversation', async () => {
   await expect(row).toHaveCount(1);
   await row.hover();
   await row.getByRole('button', { name: '更多操作', exact: true }).click();
-  await page.getByRole('menuitem', { name: '删除会话', exact: true }).click();
+  await page.getByRole('menuitem', { name: '删除对话', exact: true }).click();
 
   const question = page.getByRole('alertdialog', { name: '这段对话还有 1 个后台命令在运行' });
   await expect(question).toBeVisible();

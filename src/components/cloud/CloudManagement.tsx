@@ -93,6 +93,10 @@ function ConnectedManagement({ connection, server, revision, restoreFocus, begin
   const busy = working || loading;
   // Where each conversation is now: the server's list, and what this computer has done since it was read.
   const cloudTasks = useCloudTaskStore();
+  const updatedAt = (id: string) => {
+    const conversation = cloudTasks.conversations[id];
+    return conversation?.serverId === server.serverId ? conversation.updatedAt : 0;
+  };
   const handoff = useHandoffStore();
   const index = useChatStore(state => state.conversationIndex);
   const inCloud = (conversationId: string) => serverConversationInCloud(conversationId, {
@@ -181,16 +185,18 @@ function ConnectedManagement({ connection, server, revision, restoreFocus, begin
       if (!active) return;
       setSettings(serverSettings);
       setCapacity(String(serverSettings.concurrency));
+      useCloudTaskStore.setState({ concurrency: { serverId: server.serverId, revision, limit: serverSettings.concurrency } });
       if (usageRead.current === firstRead) setUsage(disk);
       if (!eventUpdate) setUpdate(status);
     });
     return () => { active = false; unsubscribe(); };
-  }, [connection, revision, readUsage]);
+  }, [connection, revision, readUsage, server.serverId]);
 
   const saveSettings = async (changes: Partial<Settings>) => {
     const value = await connection.call('settings.patch', { ...changes, clientRequestId: crypto.randomUUID() });
     setSettings(value);
     setCapacity(String(value.concurrency));
+    useCloudTaskStore.setState({ concurrency: { serverId: server.serverId, revision, limit: value.concurrency } });
   };
   const startUpdate = async (mode: 'now' | 'whenIdle') => {
     setUpdate(await connection.call('update.start', { mode, clientRequestId: crypto.randomUUID() }));
@@ -236,7 +242,7 @@ function ConnectedManagement({ connection, server, revision, restoreFocus, begin
       {/* One box for the row focus: once the last delete button has gone, the focus goes on to the field below. */}
       {(usage || settings) && <div ref={storageRoot} className="space-y-6">
       {usage && <SettingGroup title={m.storage}>
-        {usage.conversations.map(item => {
+        {usage.conversations.slice().sort((a, b) => updatedAt(b.conversationId) - updatedAt(a.conversationId)).map(item => {
           const title = item.title || item.conversationId;
           return <div key={item.conversationId} {...{ [STORAGE_ROW]: item.conversationId }}>
             <SettingRow title={title}>

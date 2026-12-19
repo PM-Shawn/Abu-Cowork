@@ -403,7 +403,7 @@ describe('TriggerEditor', () => {
     expect(screen.getByRole('option', { name: cloud.title })).toHaveAttribute('aria-disabled', 'true');
   });
 
-  it('keeps the webhook editor open and shows the certificate failure returned by the server', async () => {
+  it('keeps the webhook editor open and says the save failed when the server cannot get a certificate', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(BASE_TIME);
     const failure = new CloudRpcError(-32603, 'Certificate authority rejected the DNS challenge');
@@ -424,7 +424,7 @@ describe('TriggerEditor', () => {
       expect(useTriggerStore.getState().showEditor).toBe(true);
       expect(useTriggerStore.getState().cloudTriggers).toEqual({});
       const toast = useToastStore.getState().toasts.at(-1)!;
-      expect(toast).toMatchObject({ type: 'error', title: getI18n().panel.saveFailedTitle, message: failure.message });
+      expect(toast).toMatchObject({ type: 'error', title: getI18n().panel.saveFailedTitle, message: getI18n().cloud.automationRefusedHint });
       useToastStore.getState().removeToast(toast.id);
     } finally {
       vi.useRealTimers();

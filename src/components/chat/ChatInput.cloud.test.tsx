@@ -9,6 +9,7 @@ import { getI18n, setLanguage } from '@/i18n';
 import type { CloudConnection, CloudSnapshot } from '@/core/cloud/connection';
 import { CloudConnectionContext } from '@/hooks/useCloudConnection';
 import { useChatStore } from '@/stores/chatStore';
+import { useMCPStore } from '@/stores/mcpStore';
 import { useWorkspaceStore } from '@/stores/workspaceStore';
 import { usePermissionStore } from '@/stores/permissionStore';
 import { useSettingsStore } from '@/stores/settingsStore';
@@ -86,6 +87,8 @@ describe('ChatInput cloud workspace bar', () => {
     renderComposer(<ChatInput variant="welcome" onSend={vi.fn()} />, connection);
 
     const runLoc = screen.getByRole('combobox', { name: '在哪里运行' });
+    expect(screen.getByRole('button', { name: '请配置模型' })).toHaveAttribute('title', '请配置模型');
+    expect(screen.getByRole('button', { name: /发送/ }).parentElement).toHaveAttribute('title', '请输入消息后再发送');
     const folderBtn = screen.getByRole('button', { name: getI18n().folder.loadFolder });
     expect(runLoc.compareDocumentPosition(folderBtn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(runLoc).toHaveTextContent('这台电脑');
@@ -98,6 +101,40 @@ describe('ChatInput cloud workspace bar', () => {
     expect(useRunLocationStore.getState().lastRunLocation).toBe('cloud');
     // Picking a cloud folder does not trigger local folder scanning/upload.
     expect(hostMock).not.toHaveBeenCalledWith('upload.prepare', expect.anything());
+  });
+
+  it('keeps the draft local on request and sends directly with Enter despite a local connector', async () => {
+    vi.stubGlobal('__ABU_SHELL__', { cloud: vi.fn() });
+    useRunLocationStore.setState({ lastRunLocation: 'cloud' });
+    useSettingsStore.setState({ permissionMode: 'standard' });
+    useMCPStore.getState().addServer({ name: 'Local', transport: 'stdio', command: 'local', enabled: true });
+    localStorage.setItem('abu-cloud-library:s1:d1', JSON.stringify({ ledger: { localOnly: ['Local'] } }));
+    try {
+      const onSend = vi.fn();
+      const connection = connectedCloud(async () => ({ items: [] }));
+      renderComposer(<ChatInput variant="welcome" onSend={onSend} />, connection);
+      const field = screen.getByRole('textbox');
+      fireEvent.change(field, { target: { value: 'draft' } });
+      const smart = screen.getByRole('button', { name: '改为替我审批' });
+      smart.focus();
+      fireEvent.click(smart);
+      expect(field).toHaveFocus();
+      expect(useChatStore.getState().pendingPermissionMode).toBe('smart');
+      expect(useSettingsStore.getState().permissionMode).toBe('standard');
+      fireEvent.click(screen.getByRole('button', { name: '改用这台电脑' }));
+      expect(onSend).not.toHaveBeenCalled();
+      expect(field).toHaveValue('draft');
+      fireEvent.click(screen.getByRole('combobox', { name: '在哪里运行' }));
+      fireEvent.click(await screen.findByRole('option', { name: '云端' }));
+      expect(await screen.findByText(/只能在这台电脑上用/)).toBeVisible();
+      expect(screen.getByRole('button', { name: /发送/ })).toBeEnabled();
+      fireEvent.keyDown(field, { key: 'Enter', code: 'Enter' });
+      await waitFor(() => expect(onSend).toHaveBeenCalledOnce());
+    } finally {
+      vi.unstubAllGlobals();
+      localStorage.removeItem('abu-cloud-library:s1:d1');
+      useMCPStore.getState().removeServer('Local');
+    }
   });
 
   it('blocks sending and shows both sizes when the chosen local folder exceeds server free space', async () => {
@@ -119,7 +156,10 @@ describe('ChatInput cloud workspace bar', () => {
       ],
       excluded: [],
     };
+    let finish = () => {};
+    const pending = new Promise<void>(resolve => { finish = resolve; });
     const hostMock = vi.fn(async (action: string) => {
+      if (action === 'upload.scan') await pending;
       if (action === 'upload.scan') return { ok: true, value: scan };
       if (action === 'upload.speed') return { ok: true, value: 4 * 1024 * 1024 };
       throw new Error(`unexpected host action ${action}`);
@@ -141,6 +181,8 @@ describe('ChatInput cloud workspace bar', () => {
     // Pick local folder.
     await user.click(screen.getByRole('button', { name: getI18n().folder.loadFolder }));
     await user.click(await screen.findByRole('menuitemradio', { name: /big-folder/ }));
+    expect(screen.getByRole('button', { name: '正在扫描文件夹，扫完就能发送' }).parentElement).toHaveAttribute('title', '正在扫描文件夹，扫完就能发送');
+    finish();
 
     // Shows both needed and free sizes. The server needs one chunk more while it puts a file of
     // several chunks together, and a little for each entry (`uploadSpaceNeeded`).
@@ -157,6 +199,7 @@ describe('ChatInput cloud workspace bar', () => {
     fireEvent.change(textbox, { target: { value: '请处理这个文件夹' } });
     const sendBtn = screen.getByRole('button', { name: /发送/ });
     expect(sendBtn).toBeDisabled();
+    expect(sendBtn).toHaveAccessibleName('服务器剩余空间不足，无法发送');
     fireEvent.click(sendBtn);
     expect(onSend).not.toHaveBeenCalled();
   });

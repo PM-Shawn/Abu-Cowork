@@ -149,16 +149,23 @@ function RightPanelImpl() {
     document.documentElement.style.pointerEvents = '';
   }, []);
 
+  const viewportWidth = useViewportWidth();
+  const narrowWindow = viewportWidth <= 960;
+
   // Restore before paint so another conversation’s tabs never flash on screen.
   useLayoutEffect(() => {
     const store = usePreviewStore.getState();
     const restored = !!(conversationId && store.panelStateByConversation[conversationId]);
     autoExpandedRef.current = restored || hasWorkspace;
     summaryInitedRef.current = restored;
-    store.closeTabsForConversationSwitch(conversationId, !hasWorkspace);
+    store.closeTabsForConversationSwitch(conversationId, !hasWorkspace || narrowWindow);
   // Workspace attachment after the switch is handled by the auto-expand effect.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [conversationId]);
+
+  useLayoutEffect(() => {
+    if (narrowWindow && getVisibleTabs().every(tab => tab.kind === 'summary')) setRightPanelCollapsed(true);
+  }, [narrowWindow, setRightPanelCollapsed]);
 
   // Default the panel to the "task summary" tab: once per conversation, when the
   // panel is visible (expanded, has messages) and no tab is open yet. Closing
@@ -183,12 +190,12 @@ function RightPanelImpl() {
   // Tool calls alone don't justify opening an empty panel
   // Only fires once per conversation — does not fight manual collapse
   useEffect(() => {
-    if (autoExpandedRef.current || !collapsed || !hasMessages) return;
+    if (narrowWindow || autoExpandedRef.current || !collapsed || !hasMessages) return;
     if (hasWorkspace) {
       autoExpandedRef.current = true;
       setRightPanelCollapsed(false);
     }
-  }, [hasMessages, hasWorkspace, collapsed, setRightPanelCollapsed]);
+  }, [hasMessages, hasWorkspace, collapsed, setRightPanelCollapsed, narrowWindow]);
 
   // Track message state for rendering logic
   useEffect(() => {
@@ -233,7 +240,6 @@ function RightPanelImpl() {
   // shrinks or the sidebar opens, and would stay shrunk after the space comes
   // back. The default is clamped too — on a small window with the sidebar open,
   // even the untouched 320 leaves the chat below its floor.
-  const viewportWidth = useViewportWidth();
   const currentWidth = clampNarrowPanelWidth(
     dragWidth ?? PANEL_WIDTH,
     viewportWidth,

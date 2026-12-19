@@ -92,7 +92,7 @@ test.describe('S7 交给云端继续', () => {
     await expect(page.getByRole('region', { name: '通知' }).getByText(HANDED_OFF)).toBeVisible({ timeout: TASK_TIMEOUT });
     await expect(page.getByTestId('conversation-location-badge')).toHaveText('云端');
     await eventually(() => serverRuns().length === 1 && serverRuns()[0].state === 'finished', 'the run that continues the conversation finishes on the server', TASK_TIMEOUT);
-    await expect(cloudTaskStatus(page).getByText('已结束')).toBeVisible({ timeout: TASK_TIMEOUT });
+    await expect(cloudTaskStatus(page).getByText('已完成')).toBeVisible({ timeout: TASK_TIMEOUT });
     await saveEvidence(page, 's7-handed-off');
 
     // Then a message sent to it runs on the server, and it and the reply show once.

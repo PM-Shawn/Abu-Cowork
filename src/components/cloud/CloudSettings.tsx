@@ -217,13 +217,13 @@ export default function CloudSettings() {
       {status === 'offline' && (
         <InlineMessage tone="danger">
           <div>{t.cloud.serverOffline}</div>
-          <div className="mt-1 text-ui-sm text-label-secondary">{t.cloud.serverOfflineHint}</div>
+          <div className="mt-1 text-ui-sm text-label">{t.cloud.serverOfflineHint}</div>
         </InlineMessage>
       )}
       {status === 'serverTooOld' && (
         <InlineMessage tone="warning">
           <div>{t.cloud.serverTooOld}</div>
-          <div className="mt-1 text-ui-sm text-label-secondary">{t.cloud.serverTooOldHint}</div>
+          <div className="mt-1 text-ui-sm text-label">{t.cloud.serverTooOldHint}</div>
         </InlineMessage>
       )}
       {status === 'clientTooOld' && (
@@ -259,7 +259,8 @@ export default function CloudSettings() {
         <p className="text-ui-sm text-label-secondary">{t.cloud.devicesUnavailable}</p>
       )}
 
-      <ConnectServerPage open={connectOpen} onOpenChange={setConnectOpen} />
+      <ConnectServerPage open={connectOpen} onOpenChange={setConnectOpen}
+        onFocusUnplaced={() => document.getElementById('cloud-allow-remote-control')?.focus()} />
     </div>
   );
 }

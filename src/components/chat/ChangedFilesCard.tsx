@@ -168,7 +168,7 @@ function ChangedFilesCard({ conversationId, loopId }: { conversationId: string; 
           onClick={() => open(0)}
           className="peer flex min-w-0 flex-1 items-center gap-3 px-3 py-2 text-left text-ui text-label transition-colors duration-fast hover:bg-fill-hover"
         >
-          <span className="min-w-0 flex-1 truncate">{title}</span>
+          <span className="min-w-0 flex-1 truncate" title={undone || undoneWithoutCopies ? undoneName : many ? undefined : entry.firstFile}>{title}</span>
           {!many && cloudWriteBack && entry.files[0] && (
             <span className="shrink-0 text-ui-sm text-label-tertiary">
               {cloudChangeStatusLabel(t, entry.files[0].status)}

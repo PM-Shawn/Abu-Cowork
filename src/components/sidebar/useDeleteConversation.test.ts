@@ -533,7 +533,7 @@ describe('useDeleteConversation and background commands', () => {
     it('stays, with a notice to try again, when the server refuses', async () => {
       vi.spyOn(console, 'warn').mockImplementation(() => undefined);
       const id = cloudTask();
-      answerDelete = async () => { throw new CloudRpcError(RpcErrorCode.requestConflict, 'The server is shutting down'); };
+      answerDelete = async () => { throw new CloudRpcError(RpcErrorCode.requestConflict, 'This clientRequestId was already used for a different request'); };
       const { result } = renderDeletion();
 
       await deleteAndConfirm(result.current, id);
@@ -699,7 +699,7 @@ describe('useDeleteConversation and background commands', () => {
       vi.spyOn(console, 'warn').mockImplementation(() => undefined);
       const id = cloudTask();
       running.set(id, 1);
-      answerDelete = async () => { throw new CloudRpcError(RpcErrorCode.requestConflict, 'The server is shutting down'); };
+      answerDelete = async () => { throw new CloudRpcError(RpcErrorCode.requestConflict, 'This clientRequestId was already used for a different request'); };
       const { result } = renderDeletion();
 
       await deleteAndConfirm(result.current, id, { title: '这段对话还有 1 个后台命令在运行', yes: '删除' });
@@ -787,7 +787,7 @@ describe('useDeleteConversation and background commands', () => {
         vi.spyOn(console, 'warn').mockImplementation(() => undefined);
         const id = cloudTask();
         running.set(id, 2);
-        answerDelete = async () => { throw new CloudRpcError(RpcErrorCode.requestConflict, 'The server is shutting down'); };
+        answerDelete = async () => { throw new CloudRpcError(RpcErrorCode.requestConflict, 'This clientRequestId was already used for a different request'); };
         const { result } = renderDeletion();
 
         await expect(deleteFromStorage(result.current, 'task', '这段对话还有 2 个后台命令在运行')).resolves.toBe(false);

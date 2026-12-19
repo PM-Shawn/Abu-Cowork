@@ -299,7 +299,7 @@ describe('Sidebar — Recents row menu', () => {
     const menu = await screen.findByRole('menu');
     expect(menu).toHaveAccessibleName('更多操作');
     expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual([
-      '重命名', '导出会话', '移入项目', '删除会话',
+      '重命名', '导出对话', '移入项目', '删除对话',
     ]);
     // An open menu hides the rest of the page from screen readers.
     expect(screen.getByRole('button', { name: '更多操作', hidden: true })).toHaveAttribute('aria-expanded', 'true');
@@ -324,7 +324,7 @@ describe('Sidebar — Recents row menu', () => {
       await user.click(screen.getByRole('button', { name: '更多操作' }));
       const menu = await screen.findByRole('menu');
       expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual([
-        '重命名', '导出会话', '移入项目', '交给云端继续', '删除会话',
+        '重命名', '导出对话', '移入项目', '交给云端继续', '删除对话',
       ]);
       await user.click(within(menu).getByRole('menuitem', { name: '交给云端继续' }));
       expect(screen.queryByRole('menu')).toBeNull();
@@ -491,7 +491,7 @@ describe('Sidebar — Recents row menu', () => {
       renderSidebar();
       const more = openRowMenu();
 
-      fireEvent.click(screen.getByRole('menuitem', { name: '导出会话' }));
+      fireEvent.click(screen.getByRole('menuitem', { name: '导出对话' }));
       expect(chat.state.loadConversation).not.toHaveBeenCalled();
       expect(screen.queryByTestId('share-export-window')).toBeNull();
 
@@ -505,7 +505,7 @@ describe('Sidebar — Recents row menu', () => {
       const fades = keepClosingLayersOnScreen();
       renderSidebar();
       const more = openRowMenu();
-      fireEvent.click(screen.getByRole('menuitem', { name: '导出会话' }));
+      fireEvent.click(screen.getByRole('menuitem', { name: '导出对话' }));
 
       // Still on the page, fading: the row button opens it again.
       fireEvent.pointerDown(more, { button: 0 });
@@ -579,7 +579,7 @@ describe('Sidebar — Recents row menu', () => {
 
       fireEvent.pointerDown(rowOf('Travel plan'), { button: 0, pointerType: 'touch' });
       await act(() => vi.advanceTimersByTimeAsync(700));
-      await user.click(screen.getByRole('menuitem', { name: '删除会话' }));
+      await user.click(screen.getByRole('menuitem', { name: '删除对话' }));
       await act(() => vi.advanceTimersByTimeAsync(0));
 
       expect(chat.state.deleteConversation).toHaveBeenCalledTimes(1);
@@ -591,7 +591,7 @@ describe('Sidebar — Recents row menu', () => {
     async function deleteRow(user: ReturnType<typeof userEvent.setup>, title: string) {
       const row = screen.getByText(title).closest<HTMLElement>('[role="button"]')!;
       await user.click(within(row).getByRole('button', { name: '更多操作' }));
-      await user.click(screen.getByRole('menuitem', { name: '删除会话' }));
+      await user.click(screen.getByRole('menuitem', { name: '删除对话' }));
       await act(() => vi.advanceTimersByTimeAsync(0));
     }
 
@@ -796,7 +796,7 @@ describe('Sidebar — Recents row menu', () => {
     const settled = () => act(() => vi.advanceTimersByTimeAsync(600));
     async function chooseDelete(user: ReturnType<typeof userEvent.setup>, title: string) {
       await user.click(moreOf(title));
-      await user.click(screen.getByRole('menuitem', { name: '删除会话' }));
+      await user.click(screen.getByRole('menuitem', { name: '删除对话' }));
       await menuGone();
     }
 
@@ -884,12 +884,12 @@ describe('Sidebar — Recents row menu', () => {
       expect(rowOf('Older notes')).toHaveFocus();
     });
 
-    it('is not answered by the repeats of the Enter that chose 删除会话: the question waits on 取消', async () => {
+    it('is not answered by the repeats of the Enter that chose 删除对话: the question waits on 取消', async () => {
       const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
       renderSidebar();
       act(() => moreOf('Quarterly summary').focus());
       await user.keyboard('{Enter}');
-      const item = await screen.findByRole('menuitem', { name: '删除会话' });
+      const item = await screen.findByRole('menuitem', { name: '删除对话' });
       act(() => item.focus());
       fireEvent.keyDown(item, { key: 'Enter', code: 'Enter' });
       await menuGone();
@@ -907,7 +907,7 @@ describe('Sidebar — Recents row menu', () => {
       expect(chat.state.deleteConversation).not.toHaveBeenCalled();
     });
 
-    it('asks one question for one task, however often 删除会话 is chosen for it', async () => {
+    it('asks one question for one task, however often 删除对话 is chosen for it', async () => {
       const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
       let read!: () => void;
       unreadable({ loadConversation: vi.fn(() => new Promise<void>((resolve) => { read = resolve; })) });
@@ -973,7 +973,7 @@ describe('Sidebar — Recents row menu', () => {
       const more = moreOf('Quarterly summary');
       act(() => more.focus());
       fireEvent.pointerDown(more, { button: 0 });
-      fireEvent.click(screen.getByRole('menuitem', { name: '删除会话' }));
+      fireEvent.click(screen.getByRole('menuitem', { name: '删除对话' }));
       // The record was read and cannot be: the question waits for the menu to go.
       await act(async () => { await Promise.resolve(); });
       expect(question()).toBeNull();
@@ -994,7 +994,7 @@ describe('Sidebar — Recents row menu', () => {
     renderSidebar();
     fireEvent.contextMenu(screen.getByText('Quarterly summary'));
     const menu = await screen.findByRole('menu');
-    expect(within(menu).getByRole('menuitem', { name: '删除会话' })).toBeInTheDocument();
+    expect(within(menu).getByRole('menuitem', { name: '删除对话' })).toBeInTheDocument();
   });
 
   it('still opens the task when the row itself is clicked', async () => {

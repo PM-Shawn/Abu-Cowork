@@ -319,7 +319,7 @@ test('deleting a task whose record cannot be read asks first: 取消 keeps the r
     // By pointer, never opened: the delete reads the record, cannot, and asks.
     await taskRow.hover();
     await more.click();
-    await page.getByRole('menuitem', { name: '删除会话', exact: true }).click();
+    await page.getByRole('menuitem', { name: '删除对话', exact: true }).click();
     await expect(question).toBeVisible();
     await expect(question).toContainText(DELETE_WARNING);
     await expect(cancel).toBeFocused();
@@ -334,11 +334,11 @@ test('deleting a task whose record cannot be read asks first: 取消 keeps the r
     expect(snapshot(recordDir)).toEqual(before);
     await expect(notices.getByText('会话已删除')).toHaveCount(0);
 
-    // From the keyboard, with the Enter that chooses 删除会话 held down: the question waits.
+    // From the keyboard, with the Enter that chooses 删除对话 held down: the question waits.
     await page.keyboard.press('Enter');
     await expect(page.getByRole('menu')).toBeVisible();
     await page.keyboard.press('End');
-    await expect(page.getByRole('menuitem', { name: '删除会话', exact: true })).toBeFocused();
+    await expect(page.getByRole('menuitem', { name: '删除对话', exact: true })).toBeFocused();
     await page.keyboard.down('Enter');
     try {
       await expect(question).toBeVisible();

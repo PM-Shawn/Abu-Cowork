@@ -64,6 +64,7 @@ describe('RunLocationSelect', () => {
 
     fireEvent.click(trigger);
     const cloudOption = await screen.findByRole('option', { name: '云端' });
+    expect(cloudOption).toHaveAccessibleDescription('我的服务器');
     fireEvent.click(cloudOption);
 
     await waitFor(() => expect(trigger).toHaveTextContent('云端'));
@@ -75,13 +76,24 @@ describe('RunLocationSelect', () => {
     expect(screen.getByRole('combobox', { name: '在哪里运行' })).toHaveTextContent('云端');
   });
 
+  it('identifies the offline server and marks the selected location', async () => {
+    useRunLocationStore.setState({ lastRunLocation: 'cloud' });
+    renderSelect(fakeConnection('offline', SERVER).connection);
+    const trigger = screen.getByRole('combobox');
+    expect(trigger).toHaveTextContent('云端 · 未连接');
+    fireEvent.click(trigger);
+    expect(await screen.findByRole('option', { name: /云端/ })).toHaveAccessibleDescription('我的服务器 · 服务器没有在线');
+  });
+
   it('opens ConnectServerPage when unpaired and returns to this computer when closed', async () => {
     const { connection } = fakeConnection('unpaired', null);
     renderSelect(connection);
 
     const trigger = screen.getByRole('combobox', { name: '在哪里运行' });
     fireEvent.click(trigger);
-    fireEvent.click(await screen.findByRole('option', { name: '云端' }));
+    const option = await screen.findByRole('option', { name: '云端' });
+    expect(option).toHaveAccessibleDescription('连接你的阿布服务器…');
+    fireEvent.click(option);
 
     const dialog = await screen.findByRole('dialog', { name: '连接服务器' });
     expect(dialog).toBeInTheDocument();

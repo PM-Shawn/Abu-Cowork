@@ -110,7 +110,7 @@ test('an exported conversation redacts a key a step printed, in the step snapsho
   if (await showSidebar.isVisible()) await showSidebar.click();
   const row = page.getByRole('button', { name: new RegExp(`^${PROMPT}`) });
   await row.click({ button: 'right' });
-  await page.getByRole('menuitem', { name: '导出会话', exact: true }).click();
+  await page.getByRole('menuitem', { name: '导出对话', exact: true }).click();
 
   const exportWindow = page.getByRole('dialog', { name: '导出对话 · 预览' });
   await expect(exportWindow).toBeVisible();

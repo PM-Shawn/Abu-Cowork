@@ -63,7 +63,7 @@ test('Given no server is connected, When a conversation of this computer is open
   await row.hover();
   await row.getByRole('button', { name: '更多操作', exact: true }).click();
   const menu = page.getByRole('menu');
-  await expect(menu.getByRole('menuitem', { name: '删除会话' })).toBeVisible();
+  await expect(menu.getByRole('menuitem', { name: '删除对话' })).toBeVisible();
   await expect(menu.getByRole('menuitem', { name: '交给云端继续' })).toHaveCount(0);
   await expect(menu.getByRole('menuitem', { name: '移回这台电脑' })).toHaveCount(0);
   await page.keyboard.press('Escape');

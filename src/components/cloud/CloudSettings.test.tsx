@@ -263,6 +263,28 @@ describe('CloudSettings saved browser logins', () => {
     setLanguage('system');
   });
 
+  it('returns focus to remote control when pairing removes the opening button', async () => {
+    const connection = createConnection([]);
+    const paired = connection.getSnapshot();
+    connection.getSnapshot.mockReturnValue({ status: 'unpaired', server: null, revision: 0 });
+    const listeners = new Set<() => void>();
+    Object.assign(connection, { subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    }, pair: async () => {
+      connection.getSnapshot.mockReturnValue(paired);
+      for (const listener of listeners) listener();
+      return { kind: 'paired' };
+    } });
+    renderSettings(connection);
+    const trigger = screen.getByRole('button', { name: '连接服务器' });
+    trigger.focus();
+    fireEvent.click(trigger);
+    fireEvent.click(screen.getByRole('button', { name: '连接' }));
+    fireEvent.click(await screen.findByRole('button', { name: '完成' }));
+    await waitFor(() => expect(screen.getByRole('switch', { name: '允许远程控制这台电脑' })).toHaveFocus());
+  });
+
   it('lists saved sites with saved time and clears a site after confirmation', async () => {
     const connection = createConnection([
       { site: 'shop.example', updatedAt: T - 300_000 },

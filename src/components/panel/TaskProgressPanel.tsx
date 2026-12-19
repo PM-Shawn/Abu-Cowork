@@ -5,6 +5,8 @@ import { Tag } from '@/components/ds/tag';
 import { useTaskExecutionStore } from '@/stores/taskExecutionStore';
 import { useChatStore } from '@/stores/chatStore';
 import { useI18n } from '@/i18n';
+import { useCloudConversationState } from '@/hooks/useConversationMove';
+import { useCloudProgress } from '@/hooks/useCloudProgress';
 import type { PlannedStep } from '@/types/execution';
 import SummarySection from './SummarySection';
 
@@ -23,11 +25,13 @@ function toStepStatus(status: string): StepStatus {
 
 /**
  * TaskProgressPanel - Displays AI-reported task plan
- * Shows high-level business steps (not tool calls)
+ * Shows the reported plan and the tool currently running in a cloud conversation.
  */
 export default function TaskProgressPanel() {
   // Get execution scoped to the current active conversation
   const activeConversationId = useChatStore((s) => s.activeConversationId);
+  const cloud = useCloudConversationState(activeConversationId);
+  const progress = useCloudProgress(cloud ? activeConversationId : null, cloud?.status === 'running');
   // Stable selector: the latest execution WITH planned steps for this
   // conversation. Binding to the plain latest execution blanked the panel as
   // soon as a follow-up turn ran without report_plan — the plan display is
@@ -78,14 +82,14 @@ export default function TaskProgressPanel() {
     }
     return EMPTY_STEPS;
   });
-  const plannedSteps = inMemoryPlannedSteps.length > 0 ? inMemoryPlannedSteps : messagePlannedSteps;
+  const plannedSteps = cloud ? progress.plan : inMemoryPlannedSteps.length > 0 ? inMemoryPlannedSteps : messagePlannedSteps;
   const hasPlannedSteps = plannedSteps.length > 0;
   // The plan is "live" only while the owning execution is actually running.
   // A stopped/completed execution lingers in the store (not evicted on abort),
   // so gate on status 'running' — not mere presence. The title row spins only
   // while live; the step in flight always carries the still "current" marker,
   // so a stopped mid-flight step reads as "in progress, paused".
-  const isLive = inMemoryPlannedSteps.length > 0 && activeStatus === 'running';
+  const isLive = cloud ? cloud.status === 'running' : inMemoryPlannedSteps.length > 0 && activeStatus === 'running';
   const { t } = useI18n();
 
   const steps: Step[] = plannedSteps.map((step) => ({
@@ -102,6 +106,8 @@ export default function TaskProgressPanel() {
     ),
   }));
 
+  if (progress.tool) steps.push({ status: 'current', title: progress.tool });
+
   // The one spinner of the progress area sits in the title row while the run is live.
   const meta = (
     <>
@@ -116,7 +122,7 @@ export default function TaskProgressPanel() {
 
   return (
     <SummarySection icon={AppIcons.plan} title={t.panel.progress} meta={meta}>
-      {hasPlannedSteps ? (
+      {steps.length > 0 ? (
         <Steps label={t.panel.progress} steps={steps} />
       ) : (
         <div className="flex flex-col items-center py-4 text-center">

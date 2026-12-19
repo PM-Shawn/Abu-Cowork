@@ -388,7 +388,7 @@ describe('cloud folders', () => {
     expect(await put(folderId, 'docs/i.txt', bytes)).toEqual({ ok: true });
     expect(await put(folderId, 'docs/Café.txt'.normalize('NFC'), bytes)).toEqual({ ok: true });
     for (const path of ['docs/I.txt', 'docs/ı.txt', 'Docs/new.txt', 'docs/Café.txt'.normalize('NFD'), 'docs/CAFÉ.txt'.normalize('NFC')]) {
-      await expect(put(folderId, path, bytes)).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+      await expect(put(folderId, path, bytes)).rejects.toMatchObject({ code: RpcErrorCode.nameTakenBySpelling });
     }
     // The same spelling is the same file: the put replaces it.
     expect(await put(folderId, 'docs/i.txt', Buffer.from('y'))).toEqual({ ok: true });
@@ -407,7 +407,7 @@ describe('cloud folders', () => {
     const second = await offer('reports/b.txt');
     expect(await bulkUpload(bulk, first, bytes)).toEqual({ ok: true });
     expect(await bulkUpload(bulk, second, bytes)).toEqual({ ok: false, reason: 'refused',
-      error: { code: RpcErrorCode.invalidParams, message: 'reports/b.txt and Reports are one name on some computers' } });
+      error: { code: RpcErrorCode.nameTakenBySpelling, message: 'reports/b.txt and Reports are one name on some computers' } });
     expect(readdirSync(root)).toEqual(['Reports']);
     expect((await call('cloudFolders.files.list', { folderId })).items.map((item: { path: string }) => item.path)).toEqual(['Reports/a.txt']);
     expect(readdirSync(join(fixture.store.dataDir, 'cloud-folder-staging', folderId))).toEqual([]);
@@ -441,7 +441,7 @@ describe('cloud folders', () => {
       const put = await offer('i.txt');
       // A task writes the other spelling while the bytes are on their way.
       writeFileSync(join(root, 'ı.txt'), 'task');
-      await refusedThenServed(await bulkUpload(bulk, put, bytes));
+      await refusedThenServed(await bulkUpload(bulk, put, bytes), RpcErrorCode.nameTakenBySpelling);
       expect(readdirSync(root).sort()).toEqual(['next.txt', 'ı.txt']);
     });
 

@@ -38,6 +38,8 @@ export const RpcErrorCode = {
   createAbandoned: -32014,
   /** The server is backing up, restoring, updating or stopping: send the request again once it is back. */
   maintenance: -32015,
+  /** Some computers treat the two spellings as the same name. */
+  nameTakenBySpelling: -32016,
 } as const;
 export type RpcErrorCode = typeof RpcErrorCode[keyof typeof RpcErrorCode];
 

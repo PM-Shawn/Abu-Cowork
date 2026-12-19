@@ -1023,7 +1023,7 @@ describe('cloud task runtime', () => {
     it('stops with the name conflict when the cloud folder refuses an attachment held there in another spelling', async () => {
       installHost({
         'file.describe': () => ({ token: 't-1', name: 'Photo.png', size: 3, sha256: SHA('e'), mtime: 1, executable: false }),
-        'file.send': () => ({ ok: false, reason: 'refused', error: { code: RpcErrorCode.invalidParams, message: '.abu-attachments/m2/Photo.png and .abu-attachments/m2/photo.png are one name on some computers' } }),
+        'file.send': () => ({ ok: false, reason: 'refused', error: { code: RpcErrorCode.nameTakenBySpelling, message: '.abu-attachments/m2/Photo.png and .abu-attachments/m2/photo.png are one name on some computers' } }),
       });
       const { connection } = fakeConnection(async (method) => {
         if (method === 'cloudFolders.files.put') return { transferId: 't1', kind: 'upload', offset: 0 };
@@ -1363,7 +1363,7 @@ describe('cloud task runtime', () => {
 
       installHost({
         'file.describe': () => ({ token: 'tok-1', name: 'Photo.png', size: 3, sha256: SHA('e'), mtime: 1, executable: false }),
-        'file.send': () => ({ ok: false, reason: 'refused', error: { code: RpcErrorCode.invalidParams, message: 'same name' } }),
+        'file.send': () => ({ ok: false, reason: 'refused', error: { code: RpcErrorCode.nameTakenBySpelling, message: 'same name' } }),
       });
       const { connection: cfConn } = fakeConnection(async (method) => {
         if (method === 'cloudFolders.files.put') return { transferId: 't-1', kind: 'upload', offset: 0 };
@@ -1372,6 +1372,17 @@ describe('cloud task runtime', () => {
       expect(await sendCloudFollowUpFromConversation(cfConn, 'local-cf', 'cloud-cf', {
         messageId: msgId, message: 'conflict', attachments: ['/Users/demo/Photo.png'], task: TASK,
       })).toEqual({ status: 'failed', failure: { kind: 'nameConflict' } });
+
+      // Any other refusal, and a code this version does not know, is told in general words.
+      for (const code of [RpcErrorCode.invalidParams, -32099]) {
+        installHost({
+          'file.describe': () => ({ token: 'tok-1', name: 'Photo.png', size: 3, sha256: SHA('e'), mtime: 1, executable: false }),
+          'file.send': () => ({ ok: false, reason: 'refused', error: { code, message: 'Refused by the server' } }),
+        });
+        expect(await sendCloudFollowUpFromConversation(cfConn, 'local-cf', 'cloud-cf', {
+          messageId: msgId, message: 'refused', attachments: ['/Users/demo/Photo.png'], task: TASK,
+        })).toEqual({ status: 'failed', failure: { kind: 'other' } });
+      }
 
       installHost({
         'file.describe': () => ({ token: 'tok-1', name: 'photo.png', size: 3, sha256: SHA('e'), mtime: 1, executable: false }),

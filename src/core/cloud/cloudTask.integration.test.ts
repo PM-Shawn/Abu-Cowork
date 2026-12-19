@@ -702,7 +702,7 @@ describe('cloud tasks from this computer', () => {
       return answer;
     };
     await expect(addFilesToCloudFolder({ ...app.deps, call }, folderId, [path.join(material, 'i.txt')]))
-      .rejects.toMatchObject({ name: 'CloudRpcError', code: RpcErrorCode.invalidParams });
+      .rejects.toMatchObject({ name: 'CloudRpcError', code: RpcErrorCode.nameTakenBySpelling });
     expect(puts).toHaveLength(1);
     expect(await fs.readdir(serverFolder)).toEqual(['ı.txt']);
   }, 20_000);

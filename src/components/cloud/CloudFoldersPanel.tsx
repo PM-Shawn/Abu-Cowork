@@ -197,7 +197,7 @@ export default function CloudFoldersPanel({ deps, revision }: { deps: CloudTaskD
     } catch (error) {
       if (error instanceof CloudHostError && error.code === 'excluded') {
         setErrorText(t.cloud.cloudFileExcluded);
-      } else if (error instanceof CloudRpcError && error.code === RpcErrorCode.invalidParams) {
+      } else if (error instanceof CloudRpcError && error.code === RpcErrorCode.nameTakenBySpelling) {
         // The cloud folder holds the name in another spelling.
         setErrorText(format(t.cloud.uploadFailed, { reason: t.cloud.excludedNameConflict }));
       } else if (error instanceof CloudRpcError && error.code === RpcErrorCode.nameTakenByFolder) {

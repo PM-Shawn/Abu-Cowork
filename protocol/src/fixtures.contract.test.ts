@@ -21,6 +21,7 @@ const checkFixturesScript = fileURLToPath(new URL('../../scripts/check-protocol-
 
 describe('v1 fixtures', () => {
   it('discovers protocol fixtures', () => {
+    expect(RpcErrorCode.nameTakenBySpelling).toBe(-32016);
     expect(Object.keys(fixtures).length).toBeGreaterThan(0);
   });
 

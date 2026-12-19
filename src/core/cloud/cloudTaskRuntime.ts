@@ -242,7 +242,7 @@ function sendFailure(error: unknown): CloudSendFailure {
   if (isConnectionLoss(error)) return { kind: 'offline' };
   if (error instanceof CloudHostError && error.code === 'excluded') return { kind: 'excluded' };
   // The cloud folder refused an attachment: its name is taken there in another spelling.
-  if (error instanceof CloudRpcError && error.code === RpcErrorCode.invalidParams) return { kind: 'nameConflict' };
+  if (error instanceof CloudRpcError && error.code === RpcErrorCode.nameTakenBySpelling) return { kind: 'nameConflict' };
   // A folder in the cloud folder holds the attachment's name.
   if (error instanceof CloudRpcError && error.code === RpcErrorCode.nameTakenByFolder) return { kind: 'nameTakenByFolder' };
   // A file in the cloud folder holds the name of a folder on the attachment's way.

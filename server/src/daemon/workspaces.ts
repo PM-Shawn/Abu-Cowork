@@ -98,7 +98,7 @@ export function namesInside(root: string, path: string): string[] {
 export function spelledAsIs(names: string[], name: string, path: string): void {
   const key = portablePathKey(name);
   const other = names.find((entry) => entry !== name && portablePathKey(entry) === key);
-  if (other !== undefined) throw new RpcFailure(RpcErrorCode.invalidParams, `${path} and ${other} are one name on some computers`);
+  if (other !== undefined) throw new RpcFailure(RpcErrorCode.nameTakenBySpelling, `${path} and ${other} are one name on some computers`);
 }
 
 /** The message folder of an attachment sent after the first message: `.abu-attachments/<group>/<name>`, else -32602. */

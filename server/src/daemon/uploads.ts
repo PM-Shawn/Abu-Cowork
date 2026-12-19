@@ -105,7 +105,7 @@ function normalizeManifest(files: ManifestFile[]): ManifestFile[] {
   for (const file of normalized) {
     const key = portablePathKey(file.path);
     const named = names.get(key);
-    if (named !== undefined) invalid(`${named} and ${file.path} are one name on some computers`);
+    if (named !== undefined) throw new RpcFailure(RpcErrorCode.nameTakenBySpelling, `${named} and ${file.path} are one name on some computers`);
     names.set(key, file.path);
     if (Buffer.byteLength(file.path) > MAX_PATH_BYTES || file.path.split('/').some((part) => Buffer.byteLength(part) > MAX_NAME_BYTES)) {
       invalid(`The name ${file.path} is too long`);
@@ -119,7 +119,7 @@ function normalizeManifest(files: ManifestFile[]): ManifestFile[] {
       const key = portablePathKey(folder);
       if (names.has(key)) invalid(`${file.path} is inside another file or link`);
       const spelled = folders.get(key) ?? folder;
-      if (spelled !== folder) invalid(`${spelled} and ${folder} are one name on some computers`);
+      if (spelled !== folder) throw new RpcFailure(RpcErrorCode.nameTakenBySpelling, `${spelled} and ${folder} are one name on some computers`);
       folders.set(key, folder);
     }
   }

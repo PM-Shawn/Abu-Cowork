@@ -290,7 +290,7 @@ describe('CloudFoldersPanel', () => {
 
   it('says why a file the folder holds in another spelling was not uploaded', async () => {
     const { deps } = fakeCloudFolderDeps({
-      ok: false, reason: 'refused', error: { code: RpcErrorCode.invalidParams, message: 'DATA.xlsx and data.xlsx are one name on some computers' },
+      ok: false, reason: 'refused', error: { code: RpcErrorCode.nameTakenBySpelling, message: 'DATA.xlsx and data.xlsx are one name on some computers' },
     });
     render(
       <DesignSystemProvider>

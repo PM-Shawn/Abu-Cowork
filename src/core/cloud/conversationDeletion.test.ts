@@ -229,7 +229,7 @@ describe('deleteCloudConversation', () => {
     it('keeps the conversation when the list read meets a refusal of the server', async () => {
       const connection = fakeConnection(async (method) => {
         if (method === 'conversations.delete') throw new CloudDisconnectedError();
-        throw new CloudRpcError(RpcErrorCode.requestConflict, 'The server is shutting down');
+        throw new CloudRpcError(RpcErrorCode.requestConflict, 'This clientRequestId was already used for a different request');
       });
 
       await expect(deleteCloudConversation('task', connection)).resolves.toBe('unreachable');

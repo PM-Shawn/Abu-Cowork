@@ -118,7 +118,7 @@ describe('uploads', () => {
     const nfc = 'caf\u00e9.txt';
     const nfd = 'cafe\u0301.txt';
     const bytes = Buffer.from('menu');
-    await expect(begin([fileEntry(nfc, bytes), fileEntry(nfd, bytes)])).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+    await expect(begin([fileEntry(nfc, bytes), fileEntry(nfd, bytes)])).rejects.toMatchObject({ code: RpcErrorCode.nameTakenBySpelling });
     const started = await begin([fileEntry(nfd, bytes)]);
     await uploadAll(started.uploadId, [{ bytes }], started.missing);
     const { workspaceId } = await commit(started.uploadId);
@@ -128,9 +128,10 @@ describe('uploads', () => {
 
   it('refuses a manifest with two names a computer holds as one file, as the results compare them', async () => {
     const bytes = Buffer.from('x');
-    for (const [left, right] of [['Straße.txt', 'Strasse.txt'], ['ı.txt', 'i.txt'], ['Docs/a.txt', 'docs/b.txt'], ['Notes', 'notes/a.txt']]) {
-      await expect(begin([fileEntry(left, bytes), fileEntry(right, bytes)])).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+    for (const [left, right] of [['Straße.txt', 'Strasse.txt'], ['ı.txt', 'i.txt'], ['Docs/a.txt', 'docs/b.txt']]) {
+      await expect(begin([fileEntry(left, bytes), fileEntry(right, bytes)])).rejects.toMatchObject({ code: RpcErrorCode.nameTakenBySpelling });
     }
+    await expect(begin([fileEntry('Notes', bytes), fileEntry('notes/a.txt', bytes)])).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
   });
 
   it('refuses a file inside a link or a file of the same manifest', async () => {

@@ -63,6 +63,21 @@ describe('cloud tasks on this computer', () => {
     expect(history().cloud).toBeUndefined();
   });
 
+  it('marks the end of a run that started before a list named the cloud as the place of its conversation', async () => {
+    const { useCloudTaskStore } = await import('./cloudTaskStore');
+    const store = useCloudTaskStore.getState();
+    const snapshot = { status: 'connected', revision: 2, server: { serverId: 'office', deviceId: 'd', serverName: 'Office', serverEndpointId: 'e' } } as const;
+    const onComputer = { ...listed, location: 'device' as const, contentRevision: 1, status: 'finished' as const, pending: undefined, waitingFor: undefined };
+    store.setConversations([onComputer], snapshot);
+    store.applyRunState({ conversationId: 'cloud', state: 'running' }, 'office');
+    expect(useCloudTaskStore.getState().runHistory.cloud.unread).toBe(false);
+    store.applyRunState({ conversationId: 'cloud', state: 'finished' }, 'office');
+    expect(useCloudTaskStore.getState().runHistory.cloud.unread).toBe(true);
+    // Back on a computer, the conversation shows no run of the cloud.
+    store.setConversations([onComputer], snapshot);
+    expect(useCloudTaskStore.getState().runHistory.cloud).toBeUndefined();
+  });
+
   describe('a record written before the links named their server', () => {
     const writeBackTurns = { 'local-1': [{ loopId: 'loop-1', asideNames: {}, keptFiles: [] }] };
     const uploadRequests = { 'local-2': { clientRequestId: 'r-1', messageId: 'm-1' } };

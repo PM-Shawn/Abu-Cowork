@@ -206,6 +206,9 @@ export default function CloudTaskStatus({ conversationId, onRunHere, onArrivedWi
   const send = useCloudTaskStore((state) => state.sends[conversationId]);
   const conversation = useCloudConversationState(conversationId);
   const needsFolder = useCloudTaskStore((state) => state.needsFolder[conversationId] === true);
+  // A task sent a moment ago is known from its events only, which carry no folder.
+  const sentFolder = useChatStore((state) => state.conversationIndex[conversationId]?.workspacePath);
+  const originalFolder = conversation?.origin?.path ?? sentFolder;
   const turns = useCloudTaskStore((state) => state.writeBackTurns[conversationId]);
   const resultFiles = useCloudTaskStore((state) => state.resultFiles[conversationId] ?? EMPTY_FILES);
   const [saving, setSaving] = useState<FileChange | 'all' | null>(null);
@@ -312,7 +315,7 @@ export default function CloudTaskStatus({ conversationId, onRunHere, onArrivedWi
             </Button>
           )}
         >
-          {conversation?.origin?.path ? format(t.cloud.missingFolderPath, { path: conversation.origin.path }) : t.cloud.missingFolderPrompt}
+          {originalFolder ? format(t.cloud.missingFolderPath, { path: originalFolder }) : t.cloud.missingFolderPrompt}
         </InlineMessage>
       )}
 

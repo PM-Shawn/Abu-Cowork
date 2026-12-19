@@ -420,6 +420,19 @@ describe('CloudTaskStatus', () => {
     expect(screen.getByText('原来的文件夹「/work/reports」不在了，请选择结果存放的位置。')).toBeVisible();
   });
 
+  it('names the folder the task was sent from before a list of the server gives it', () => {
+    const { conversationIndex } = useChatStore.getState();
+    useChatStore.setState({ conversationIndex: {
+      [LOCAL_ID]: { id: LOCAL_ID, title: '周报', createdAt: 1, updatedAt: 1, messageCount: 1, workspacePath: '/work/reports' },
+    } });
+    useCloudTaskStore.getState().link(LOCAL_ID, 'cloud-1', PAIRED.server!.serverId);
+    useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', state: 'finished' }, PAIRED.server!.serverId);
+    useCloudTaskStore.getState().setNeedsFolder(LOCAL_ID, true);
+    renderStatus();
+    expect(screen.getByText('原来的文件夹「/work/reports」不在了，请选择结果存放的位置。')).toBeVisible();
+    useChatStore.setState({ conversationIndex });
+  });
+
   it('asks where to put the results when the original folder is gone', () => {
     useCloudTaskStore.getState().link(LOCAL_ID, 'cloud-1', PAIRED.server!.serverId);
     useCloudTaskStore.getState().setNeedsFolder(LOCAL_ID, true);

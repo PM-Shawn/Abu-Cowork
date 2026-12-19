@@ -199,13 +199,17 @@ export interface CloudRunEvent {
   reason?: RunFailureReason;
 }
 
-function observeRun(history: CloudTaskState['runHistory'], item: CloudConversationState, dataEpoch?: string) {
+/**
+ * `live`: the state just arrived as an event. Its run is in the cloud, also when the last list
+ * still names a computer for the conversation (it was handed to the cloud a moment ago).
+ */
+function observeRun(history: CloudTaskState['runHistory'], item: CloudConversationState, dataEpoch?: string, live = false) {
   const { id, serverId, status } = item;
   const previous = history[id];
   const ended = status === 'finished' || status === 'stopped' || status === 'failed';
   const known = previous && previous.serverId === serverId
     && (!dataEpoch || !previous.dataEpoch || dataEpoch === previous.dataEpoch);
-  if (item.location !== 'cloud' || (ended && !known)) delete history[id];
+  if ((!live && item.location !== 'cloud') || (ended && !known)) delete history[id];
   else history[id] = { serverId, dataEpoch: dataEpoch ?? (known ? previous.dataEpoch : undefined), unread: ended };
 }
 
@@ -386,7 +390,7 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
       applyRunState: (event, serverId) => set((state) => {
         const item = applyEvent(state.conversations[event.conversationId], event, serverId);
         const runHistory = { ...state.runHistory };
-        observeRun(runHistory, item, state.listedUnder?.serverId === item.serverId ? state.listedUnder?.dataEpoch : undefined);
+        observeRun(runHistory, item, state.listedUnder?.serverId === item.serverId ? state.listedUnder?.dataEpoch : undefined, true);
         return { conversations: { ...state.conversations, [item.id]: item }, runHistory };
       }),
 

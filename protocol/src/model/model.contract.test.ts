@@ -52,7 +52,8 @@ describe('the cloud conversation model, named cases', () => {
     expect(files.sort()).toEqual(shardFiles().sort());
   });
 
-  it('covers the exact same set of reached states across shards as an unsharded search', () => {
+  // A synchronous search, all CPU time: the body took 3.4 s alone and 6.1 s under v8 coverage.
+  it('covers the exact same set of reached states across shards as an unsharded search', { timeout: 60_000 }, () => {
     const starts = [emptyWorld(), cloudTaskRunning()];
     const base = { maxInFlight: 2, lines: true, settleDepth: 2, collectReached: true };
     const full = explore(starts, 3, base);

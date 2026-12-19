@@ -27,7 +27,8 @@ describe('cloud management settings', () => {
     expect(call).not.toHaveBeenCalled();
   });
 
-  it('confirms a concurrency change for two seconds and saves a verifiable backup password', async () => {
+  // The key is derived with the real scrypt cost, all CPU time: the body took 10.5 s under v8 coverage.
+  it('confirms a concurrency change for two seconds and saves a verifiable backup password', { timeout: 60_000 }, async () => {
     vi.useFakeTimers({ now: 1_800_000_000_000 });
     setLanguage('zh-CN');
     const settings = { concurrency: 2, autoUpdate: false, autoBackup: false, backupKeySet: false };
@@ -64,7 +65,7 @@ describe('cloud management settings', () => {
     expect(screen.queryByText(/还差/)).toBeNull();
     await act(async () => {
       fireEvent.click(save);
-      await vi.waitFor(() => expect(useToastStore.getState().toasts.at(-1)?.title).toBe('备份密码已保存'), { timeout: 5000 });
+      await vi.waitFor(() => expect(useToastStore.getState().toasts.at(-1)?.title).toBe('备份密码已保存'), { timeout: 50_000 });
     });
     expect(screen.getByText('已设置')).toBeVisible();
     expect(screen.getByRole('button', { name: '更改密码' })).toBeDisabled();

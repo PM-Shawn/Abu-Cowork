@@ -110,7 +110,18 @@ export interface ServerView {
   goalTurns: number;
   paused: boolean;
   // Cloud conversations created from saved local copies, keyed by their conversation id, and their ledgers in creation order.
-  spawned: Record<string, { writer: Writer; ledger: string[]; inputOrder: string[]; paused: boolean }>;
+  spawned: Record<
+    string,
+    {
+      writer: Writer;
+      ledger: string[];
+      inputs: Record<string, InputView>;
+      inputOrder: string[];
+      run: { messageId: string; phase: 'queued' | 'slot' | 'running' | 'held' } | null;
+      goal: 'none' | 'set' | 'met';
+      paused: boolean;
+    }
+  >;
   spawnedLedgers: string[][];
   // The kinds of the commands the server recorded, in order.
   commands: CommandKind[];
@@ -176,6 +187,16 @@ export interface DeviceView {
   notices: string[];
   // The sidebar lists the cloud conversation beside this computer's copy, which is not linked to it.
   otherConversation: boolean;
+  // Additional cloud conversations (such as saved local copies handed over to the cloud), keyed by conversation id.
+  extra: Record<
+    string,
+    {
+      shown: Array<{ messageId: string; label: ShownLabel }>;
+      copy: DeviceView['copy'];
+      returned: Returned[];
+      held: DeviceView['held'];
+    }
+  >;
 }
 
 export interface WorldView {

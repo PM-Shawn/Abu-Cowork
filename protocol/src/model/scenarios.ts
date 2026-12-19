@@ -62,18 +62,26 @@ export function askLost(w: World, d: DeviceId): World {
 }
 
 /** One read or sync of a computer as a whole exchange. The world is returned as it is when the computer has nothing to ask. */
-export function sync(w: World, d: DeviceId, t: 'list' | 'read' | 'mirror' | 'reclaim'): World {
-  const sent = step(w, { t, d });
+export function sync(w: World, d: DeviceId, t: 'list' | 'read' | 'mirror' | 'reclaim', conversationId?: string): World {
+  const act: Action = conversationId !== undefined && t !== 'list' ? { t, d, conversationId } : { t, d };
+  const sent = step(w, act);
   if (!sent) return w;
   recorder?.push(sent);
   const served = play(sent, { t: 'serve', n: sent.requests.length - 1 });
   return served.replies.length > sent.replies.length ? play(served, { t: 'reply', n: served.replies.length - 1 }) : served;
 }
 
-/** The computer lists the conversation and reads it to the end. */
-export function look(w: World, d: DeviceId): World {
+/** The computer lists the conversations and reads them to the end. */
+export function look(w: World, d: DeviceId, conversationId?: string): World {
   let next = sync(w, d, 'list');
+  if (conversationId !== undefined) {
+    for (let i = 0; i < 3; i += 1) next = sync(next, d, 'read', conversationId);
+    return next;
+  }
   for (let i = 0; i < 3; i += 1) next = sync(next, d, 'read');
+  for (const cid of Object.keys(next.devices[d].extra).sort()) {
+    for (let i = 0; i < 3; i += 1) next = sync(next, d, 'read', cid);
+  }
   return next;
 }
 
@@ -100,6 +108,7 @@ export function localWithHeld(messageIds: string[], attached: string[] = []): Wo
   w.originals.A = [...attached];
   w.deviceFiles.A = [...attached];
   w.devices.A.localOriginals = [...attached];
+  w.devices.A.seenOrder = [...messageIds];
   w.devices.A.copy = ownCopy();
   w.devices.A.held = messageIds.map((messageId) => ({
     messageId,
@@ -237,4 +246,31 @@ export function crossDeviceInterruptedAttachment(): World {
     ev('prepFail'),
   );
   return look(look(w, 'A'), 'B');
+}
+
+/** A already generated a saved local copy with history and a pending draft after a backup restore. */
+export function savedCopyOnA(): World {
+  let w = runToEnd(rpc(play(emptyWorld(), { t: 'create', d: 'A' }), 'A'));
+  w = play(w, ev('backup'));
+  w = look(w, 'A');
+  w = play(w, { t: 'followUp', d: 'A', attach: false }, ev('restore'), { t: 'connect', d: 'A', to: 'home' });
+  return look(w, 'A');
+}
+
+/** A handed a saved local copy over to the cloud via normal toCloud, with the new cloud conversation active and an earlier backup on the server. */
+export function handedOverSavedCopy(): World {
+  let w = savedCopyOnA();
+  const cpId = w.devices.A.copies[0].id;
+  w = rpc(play(w, { t: 'toCloud', d: 'A', folder: false, conversationId: cpId }), 'A');
+  return look(w, 'A');
+}
+
+/** A holds a read-only cloud copy displaying a server queued input alongside a local unsent follow-up, with an earlier backup on the server. */
+export function readOnlyCopyWithServerInputAndUnsentFollowUp(): World {
+  let w = runToEnd(rpc(play(emptyWorld(), { t: 'create', d: 'A' }), 'A'));
+  w = play(w, ev('backup'), raw('B', { kind: 'pause', requestId: 'p0' }));
+  w = look(w, 'B');
+  w = rpc(play(w, { t: 'followUp', d: 'B', attach: false }), 'B');
+  w = look(w, 'A');
+  return play(w, { t: 'followUp', d: 'A', attach: false });
 }

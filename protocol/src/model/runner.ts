@@ -77,6 +77,9 @@ class Runner {
     else if ('look' in s) {
       this.sync(line, s.look, 'list', where);
       for (let i = 0; i < 3; i += 1) this.sync(line, s.look, 'read', where);
+      for (const cid of Object.keys(line.w.devices[s.look].extra ?? {}).sort()) {
+        for (let i = 0; i < 3; i += 1) this.sync(line, s.look, 'read', where, cid);
+      }
     } else if ('exchangeIfOpen' in s) {
       if (openOf(line.w.devices[s.exchangeIfOpen], s.op)) this.take(line, { exchange: s.exchangeIfOpen, answer: 'arrives' }, where);
     } else if ('bind' in s) {
@@ -114,8 +117,9 @@ class Runner {
     this.apply(line, { t: 'serve', n: line.w.requests.length - 1 }, where);
   }
 
-  private sync(line: Line, d: DeviceId, kind: 'list' | 'read' | 'mirror' | 'reclaim', where: string): void {
-    const sent = this.api.step(line.w, { t: kind, d });
+  private sync(line: Line, d: DeviceId, kind: 'list' | 'read' | 'mirror' | 'reclaim', where: string, conversationId?: string): void {
+    const act: Action = conversationId !== undefined && kind !== 'list' ? { t: kind, d, conversationId } : { t: kind, d };
+    const sent = this.api.step(line.w, act);
     if (!sent) return;
     this.advance(line, sent, where);
     const replies = line.w.replies.length;
@@ -162,7 +166,12 @@ class Runner {
   /** The view with every bound id written as its label. */
   private shownView(line: Line): WorldView {
     const labelOf = new Map([...line.labels].map(([label, id]) => [id, label]));
-    return mapStrings(this.api.view(line.w), (s) => labelOf.get(s) ?? s);
+    return mapStrings(this.api.view(line.w), (s) => {
+      if (labelOf.has(s)) return labelOf.get(s)!;
+      const idx = s.indexOf(':');
+      if (idx > 0 && labelOf.has(s.slice(idx + 1))) return `${s.slice(0, idx)}:${labelOf.get(s.slice(idx + 1))}`;
+      return s;
+    });
   }
 }
 
@@ -232,6 +241,7 @@ function deviceView(dev: Device): DeviceView {
       attachments: r.attachments,
       attachmentsComplete: r.attachmentsComplete,
       mayHaveRun: r.mayHaveRun,
+      ...(r.sourceConversationId !== undefined ? { sourceConversationId: r.sourceConversationId } : {}),
     })),
     messages: dev.messages.map((m) => ({ messageId: m.messageId, mark: m.mark })),
     lastMessage: dev.lastMessageId ?? (dev.messages.length === 0 ? null : dev.messages[dev.messages.length - 1].messageId),
@@ -243,6 +253,7 @@ function deviceView(dev: Device): DeviceView {
         attachments: r.attachments,
         attachmentsComplete: r.attachmentsComplete,
         mayHaveRun: r.mayHaveRun,
+        ...(r.sourceConversationId !== undefined ? { sourceConversationId: r.sourceConversationId } : {}),
       })),
       running: cp.running ? { ...cp.running } : null,
       goalPaused: cp.goalPaused,
@@ -272,6 +283,50 @@ function deviceView(dev: Device): DeviceView {
     attachmentCopies: dev.attachmentCopies.map((x) => x.messageId),
     notices: [...dev.notices],
     otherConversation: dev.otherConversation,
+    extra: Object.fromEntries(
+      Object.entries(dev.extra ?? {}).map(([cid, sl]) => [
+        cid,
+        {
+          shown: shownMessages(dev, cid),
+          copy:
+            sl.copy === null
+              ? null
+              : {
+                  linked: sl.copy.linked,
+                  detached: sl.copy.detached,
+                  writable: sl.copy.writable,
+                  version: sl.copy.version,
+                  ledger: [...sl.copy.ledger],
+                  inputs: sl.copy.inputs.map((i) => ({
+                    messageId: i.messageId,
+                    state: i.state,
+                    content: i.content,
+                    sourceKind: i.sourceKind,
+                  })),
+                  run: sl.copy.run,
+                  goal: sl.copy.goal,
+                  paused: sl.copy.paused,
+                  installedPackage: sl.copy.installedPackage,
+                },
+          returned: sl.returned.map((r) => ({
+            messageId: r.messageId,
+            attachments: r.attachments,
+            attachmentsComplete: r.attachmentsComplete,
+            mayHaveRun: r.mayHaveRun,
+            ...(r.sourceConversationId !== undefined ? { sourceConversationId: r.sourceConversationId } : {}),
+          })),
+          held: sl.held.map((h) => ({
+            messageId: h.messageId,
+            state: h.state,
+            auto: h.auto,
+            acknowledged: h.acknowledged,
+            attachments: h.attachments,
+            files: h.files,
+            handoff: h.handoff,
+          })),
+        },
+      ]),
+    ),
   };
 }
 
@@ -300,23 +355,53 @@ export function viewOf(w: World): WorldView {
   const spawnedFreshStarts: Record<string, number> = {};
   for (const [convId, sc] of Object.entries(s.spawned)) {
     const scOrder = [...sc.inputs].sort((a, b) => a.position - b.position).map((i) => i.messageId);
-    spawned[convId] = { writer: sc.writer, ledger: [...sc.ledger], inputOrder: scOrder, paused: sc.paused };
-    spawnedLedgers.push([...sc.ledger]);
+    const scInputs: WorldView['server']['inputs'] = {};
     for (const i of sc.inputs) {
-      spawnedFreshStarts[i.messageId] = (spawnedFreshStarts[i.messageId] ?? 0) + i.launches.filter((l) => l.mode === 'new').length;
+      scInputs[i.messageId] = {
+        state: i.state,
+        holder: i.holder,
+        handoff: i.handoff,
+        received: i.received,
+        hasBody: i.hasBody,
+        attachments: i.attachments,
+        waits: i.waits,
+        sourceKind: i.sourceKind,
+        launches: i.launches.map((l) => l.mode),
+        freshStarts: i.launches.filter((l) => l.mode === 'new').length,
+      };
+      spawnedFreshStarts[i.messageId] = (spawnedFreshStarts[i.messageId] ?? 0) + scInputs[i.messageId].freshStarts;
     }
+    spawned[convId] = {
+      writer: sc.writer,
+      ledger: [...sc.ledger],
+      inputs: scInputs,
+      inputOrder: scOrder,
+      run: sc.run === null ? null : { messageId: sc.run.messageId, phase: sc.run.phase },
+      goal: sc.goal,
+      paused: sc.paused,
+    };
+    if (sc.writer.at !== 'none') spawnedLedgers.push([...sc.ledger]);
   }
   const starts: Record<string, number> = {};
   const ids = new Set([
     ...Object.keys(inputs),
     ...Object.keys(spawnedFreshStarts),
-    ...DEVICES.flatMap((d) => Object.keys(w.devices[d].execs)),
+    ...DEVICES.flatMap((d) => [
+      ...Object.keys(w.devices[d].execs),
+      ...Object.values(w.devices[d].extra).flatMap((sl) => Object.keys(sl.execs)),
+    ]),
   ]);
   for (const id of ids) {
     starts[id] =
       (inputs[id]?.freshStarts ?? 0) +
       (spawnedFreshStarts[id] ?? 0) +
-      DEVICES.reduce((n, d) => n + (w.devices[d].execs[id] ?? 0), 0);
+      DEVICES.reduce(
+        (n, d) =>
+          n +
+          (w.devices[d].execs[id] ?? 0) +
+          Object.values(w.devices[d].extra).reduce((en, sl) => en + (sl.execs[id] ?? 0), 0),
+        0,
+      );
   }
   return {
     answer: w.lastAnswer,

@@ -130,12 +130,13 @@ export type RevokeMode = 'ifNotCommitted' | 'always';
 
 export type Command =
   | { kind: 'create'; requestId: string; conversationId?: string; messageId: string; digest: string; attachments: boolean }
-  | { kind: 'send'; requestId: string; messageId: string; digest: string; attachments: boolean; large: boolean }
-  | { kind: 'resendInterrupted'; requestId: string; targetMessageId: string; messageId: string }
-  | { kind: 'dropInterrupted'; requestId: string; messageId: string }
+  | { kind: 'send'; requestId: string; conversationId?: string; messageId: string; digest: string; attachments: boolean; large: boolean }
+  | { kind: 'resendInterrupted'; requestId: string; conversationId?: string; targetMessageId: string; messageId: string }
+  | { kind: 'dropInterrupted'; requestId: string; conversationId?: string; messageId: string }
   | {
       kind: 'toCloud';
       requestId: string;
+      conversationId?: string;
       locationRevision: number;
       packageDigest: string;
       queued: GivenInput[];
@@ -143,9 +144,9 @@ export type Command =
       goal: boolean;
       beginRequestId: string | null;
     }
-  | { kind: 'mirrorFirst'; requestId: string }
-  | { kind: 'moveBackRequest'; requestId: string; locationRevision: number }
-  | { kind: 'moveBackComplete'; requestId: string; moveRequestId: string; packageVersion: number }
+  | { kind: 'mirrorFirst'; requestId: string; conversationId?: string }
+  | { kind: 'moveBackRequest'; requestId: string; conversationId?: string; locationRevision: number }
+  | { kind: 'moveBackComplete'; requestId: string; conversationId?: string; moveRequestId: string; packageVersion: number }
   | {
       kind: 'revokeInput';
       requestId: string;
@@ -155,31 +156,31 @@ export type Command =
       sourceRequestId: string;
       mode: RevokeMode;
     }
-  | { kind: 'revokeHandoff'; requestId: string; targetRequestId: string }
-  | { kind: 'revokeMove'; requestId: string; targetRequestId: string }
+  | { kind: 'revokeHandoff'; requestId: string; conversationId?: string; targetRequestId: string }
+  | { kind: 'revokeMove'; requestId: string; conversationId?: string; targetRequestId: string }
   // `seen`: the run the copy showed when the user stopped it.
-  | { kind: 'stop'; requestId: string; seen: string | null }
+  | { kind: 'stop'; requestId: string; conversationId?: string; seen: string | null }
   | { kind: 'delete'; requestId: string; conversationId?: string }
-  | { kind: 'goalSet'; requestId: string; messageId: string }
-  | { kind: 'pause'; requestId: string }
-  | { kind: 'continue'; requestId: string }
-  | { kind: 'reclaim'; requestId: string; version?: { seq: number; contentRevision: number } | null }
-  | { kind: 'release'; requestId: string };
+  | { kind: 'goalSet'; requestId: string; conversationId?: string; messageId: string }
+  | { kind: 'pause'; requestId: string; conversationId?: string }
+  | { kind: 'continue'; requestId: string; conversationId?: string }
+  | { kind: 'reclaim'; requestId: string; conversationId?: string; version?: { seq: number; contentRevision: number } | null }
+  | { kind: 'release'; requestId: string; conversationId?: string };
 
 export type CommandKind = Command['kind'];
 
 // Requests that append no command.
 export type PlainRequest =
-  | { kind: 'inputsReceived'; handoff: string; messageIds: string[] }
-  | { kind: 'attachmentsGet'; handoff: string; messageId: string }
+  | { kind: 'inputsReceived'; conversationId?: string; handoff: string; messageIds: string[] }
+  | { kind: 'attachmentsGet'; conversationId?: string; handoff: string; messageId: string }
   | { kind: 'result'; requestId: string; conversationId?: string; messageId: string | null }
-  | { kind: 'pending'; moveRequestId: string }
+  | { kind: 'pending'; conversationId?: string; moveRequestId: string }
   | { kind: 'uploadBegin'; beginRequestId: string; conversationId?: string; messageId: string | null }
   | { kind: 'uploadRelease'; beginRequestId: string; conversationId?: string }
   | { kind: 'backupSaved'; backupId: string }
-  | { kind: 'mirror'; ledger: string[] }
-  | { kind: 'list' }
-  | { kind: 'snapshot'; offset: number };
+  | { kind: 'mirror'; conversationId?: string; ledger: string[] }
+  | { kind: 'list'; conversationId?: string }
+  | { kind: 'snapshot'; conversationId?: string; offset: number };
 
 export type Request = Command | PlainRequest;
 
@@ -249,6 +250,7 @@ export interface Snapshot {
   // The input of the conversation's run, whatever the message file already holds of it.
   run: string | null;
   goal: boolean;
+  goalMine?: boolean;
   chunks: number;
 }
 
@@ -259,6 +261,7 @@ export interface PackageContent {
   ledger: string[];
   inputs: SnapshotInput[];
   goal: boolean;
+  goalMine?: boolean;
 }
 
 export type Answer =
@@ -284,7 +287,7 @@ export type Answer =
   | { type: 'upload'; result: 'ok' | 'alreadyHandled' | 'released' | 'taken' }
   | { type: 'ack'; accepted: boolean; contentRevision?: number }
   | { type: 'file'; found: boolean }
-  | { type: 'list'; exists: boolean; now: Now }
+  | { type: 'list'; exists: boolean; now: Now; extra?: Record<string, { exists: boolean; now: Now }> }
   | { type: 'chunk'; snapshot: Snapshot; last: boolean };
 
 export interface Recorded {
@@ -321,6 +324,7 @@ export interface Conversation {
   closedMoves: ClosedMove[];
   // `met`: the goal's turn ran to its end.
   goal: 'none' | 'set' | 'met';
+  goalOwner: Holder | null;
   goalTurns: number;
   paused: boolean;
   // The verified content of the files a worker writes: the message file, tool results, the streaming snapshot.
@@ -392,6 +396,7 @@ export interface Server {
   revocations: Revocation[];
   receipts: Receipt[];
   snapshots: Record<DeviceId, Snapshot | null>;
+  extraSnapshots: Record<string, Snapshot | null>;
   backup: Saved | null;
   // What the server held before the last restore, for undoing it.
   beforeRestore: Saved | null;
@@ -532,6 +537,8 @@ export interface Op {
   // Ghost: the data line of the copy the user acted on.
   basis: number | null;
   hadIncompleteAttachments?: boolean;
+  savedDrafts?: Returned[];
+  notRunIds?: string[];
 }
 
 export interface Returned {
@@ -539,6 +546,8 @@ export interface Returned {
   attachments: boolean;
   attachmentsComplete: boolean;
   mayHaveRun: boolean;
+  // The cloud conversation where this draft may already have executed (§2.1.1); defaults to 'this' when omitted.
+  sourceConversationId?: string;
 }
 
 export type MessageMark =
@@ -585,6 +594,7 @@ export interface Copy {
   // The run the cloud conversation had when the copy was read, whether a goal is set, and whether the cloud queue is paused.
   run: string | null;
   goal: boolean;
+  goalMine?: boolean;
   paused: boolean;
   installedPackage: number | null;
   // A first mirror of this copy has been sent: the server may hold the conversation without this computer having heard so.
@@ -592,12 +602,36 @@ export interface Copy {
   // Messages this computer gave the cloud conversation, with the version at which the server accepted them, that
   // the copy keeps showing until it has read a version at least as new.
   sent: SentMessage[];
+  companionCopyId?: string | null;
+  companionBaseLedger?: string[];
+  staleAfterLineChange?: boolean;
+}
+
+export interface ConversationSlot {
+  copy: Copy | null;
+  otherCopy: Copy | null;
+  otherConversation: boolean;
+  held: Held[];
+  returned: Returned[];
+  messages: LocalMessage[];
+  reading: { snapshot: Snapshot; received: number } | null;
+  listed: { exists: boolean; now: Now } | null;
+  newest: { seq: number; contentRevision: number } | null;
+  knownDeleted: boolean;
+  erased: boolean;
+  erasedOn: { epoch: number; pairing: number } | null;
+  away: string[];
+  own: string[];
+  seenOrder: string[];
+  execs: Record<string, number>;
+  consented: Record<string, number>;
 }
 
 export interface SentMessage {
   messageId: string;
   at: number;
   label: 'message' | 'waiting';
+  attachments?: boolean;
 }
 
 export interface Device {
@@ -618,8 +652,10 @@ export interface Device {
   // Independent local conversations saved when a data-line or pairing change met unfinished work (§2.1.1).
   copies: SavedCopy[];
   consumedDrafts: string[];
-  pendingServerInputs: Array<{ messageId: string; attachments: boolean; epoch: number | null; pairing: number; targetCopyId: string | null }>;
   copy: Copy | null;
+  // Additional conversation slots keyed by conversation id (such as saved copies handed over to the cloud via toCloud).
+  extra: Record<string, ConversationSlot>;
+  seenOrder: string[];
   // What this computer last read of the cloud conversation listed beside an unlinked local conversation.
   otherCopy: Copy | null;
   reading: { snapshot: Snapshot; received: number } | null;
@@ -710,6 +746,7 @@ export interface LineGuard {
   holderDevice: DeviceId | null;
   changeAt: number;
   serverEpoch: number;
+  conversationId?: string;
   locationRevision: number | null;
   copyId: string | null;
   targetId: string;
@@ -737,9 +774,9 @@ export interface PreChangeContent {
 export interface PreChangeOrder {
   id: string;
   changeAt: number;
-  device: DeviceId;
-  messages: string[];
-  pendingAfter: string[];
+  device: DeviceId | null;
+  items: string[];
+  ledgerCount: number;
 }
 
 export interface SavedCopySend {
@@ -756,6 +793,7 @@ export interface World {
   // Ghost state read only by the invariants.
   stable: Record<string, string>;
   deletedEpoch: number | null;
+  deletedExtraEpochs: Record<string, number>;
   violations: string[];
   lastAnswer: Answer | null;
   // Ghost: every message written with attachments, every message ever committed to a server message file, every
@@ -765,6 +803,7 @@ export interface World {
   everInLedger: string[];
   history: Envelope[];
   truths: Record<DeviceId, Truth | null>;
+  extraTruths: Record<DeviceId, Record<string, Truth | null>>;
   packages: Record<string, Truth>;
   // Ghost: every message the server answered a revoke of with `withdrawn` or `neverReceived`. The answer holds
   // across restores, so the record is kept outside the server's data.
@@ -795,31 +834,31 @@ export type SyncKind = 'list' | 'read' | 'mirror' | 'reclaim';
 export type Action =
   // user
   | { t: 'create'; d: DeviceId; attach?: boolean }
-  | { t: 'followUp'; d: DeviceId; attach: boolean; large?: boolean }
-  | { t: 'runHere'; d: DeviceId }
-  | { t: 'returnOp'; d: DeviceId }
+  | { t: 'followUp'; d: DeviceId; attach: boolean; large?: boolean; conversationId?: string }
+  | { t: 'runHere'; d: DeviceId; conversationId?: string }
+  | { t: 'returnOp'; d: DeviceId; conversationId?: string }
   // the user changes the attached files of a new task that has no answer yet and sends it again
   | { t: 'replaceTask'; d: DeviceId }
-  | { t: 'returnInput'; d: DeviceId; messageId: string }
-  | { t: 'resendInterrupted'; d: DeviceId; messageId: string }
-  | { t: 'dropInterrupted'; d: DeviceId; messageId: string }
-  | { t: 'deleteConversation'; d: DeviceId }
-  | { t: 'toCloud'; d: DeviceId; folder: boolean }
-  | { t: 'cancelToCloud'; d: DeviceId }
-  | { t: 'moveBack'; d: DeviceId }
-  | { t: 'cancelMove'; d: DeviceId }
+  | { t: 'returnInput'; d: DeviceId; messageId: string; conversationId?: string }
+  | { t: 'resendInterrupted'; d: DeviceId; messageId: string; conversationId?: string }
+  | { t: 'dropInterrupted'; d: DeviceId; messageId: string; conversationId?: string }
+  | { t: 'deleteConversation'; d: DeviceId; conversationId?: string }
+  | { t: 'toCloud'; d: DeviceId; folder: boolean; conversationId?: string }
+  | { t: 'cancelToCloud'; d: DeviceId; conversationId?: string }
+  | { t: 'moveBack'; d: DeviceId; conversationId?: string }
+  | { t: 'cancelMove'; d: DeviceId; conversationId?: string }
   | { t: 'chooseFolder'; d: DeviceId }
   | { t: 'loseFolder'; d: DeviceId }
-  | { t: 'stop'; d: DeviceId }
-  | { t: 'heldToReturned'; d: DeviceId }
-  | { t: 'sendReturned'; d: DeviceId; to?: 'local' | 'cloud' }
-  | { t: 'dropReturned'; d: DeviceId }
-  | { t: 'deleteCopy'; d: DeviceId }
+  | { t: 'stop'; d: DeviceId; conversationId?: string }
+  | { t: 'heldToReturned'; d: DeviceId; conversationId?: string }
+  | { t: 'sendReturned'; d: DeviceId; to?: 'local'; conversationId?: string }
+  | { t: 'dropReturned'; d: DeviceId; conversationId?: string }
+  | { t: 'deleteCopy'; d: DeviceId; copyId?: string }
   | { t: 'moveOriginal'; d: DeviceId; messageId: string }
   | { t: 'retryUpload'; d: DeviceId }
   | { t: 'saveBackup'; d: DeviceId }
   | { t: 'backupWritten'; d: DeviceId }
-  | { t: 'dispatchHeld'; d: DeviceId }
+  | { t: 'dispatchHeld'; d: DeviceId; conversationId?: string }
   | { t: 'localStart'; d: DeviceId }
   | { t: 'localFinish'; d: DeviceId }
   | { t: 'localClose'; d: DeviceId }
@@ -827,11 +866,11 @@ export type Action =
   | { t: 'connect'; d: DeviceId; to: 'home' | 'away' | 'off' }
   // reads and syncs of a computer: the request is written and travels like every other
   | { t: 'list'; d: DeviceId }
-  | { t: 'read'; d: DeviceId }
-  | { t: 'mirror'; d: DeviceId }
-  | { t: 'reclaim'; d: DeviceId }
+  | { t: 'read'; d: DeviceId; conversationId?: string }
+  | { t: 'mirror'; d: DeviceId; conversationId?: string }
+  | { t: 'reclaim'; d: DeviceId; conversationId?: string }
   // the user takes a conversation whose writer is a computer no longer valid to this computer (design Q8)
-  | { t: 'reclaimHere'; d: DeviceId }
+  | { t: 'reclaimHere'; d: DeviceId; conversationId?: string }
   // driver and network
   | { t: 'drive'; d: DeviceId }
   | { t: 'driveUpload'; d: DeviceId }

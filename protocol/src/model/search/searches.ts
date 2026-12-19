@@ -10,9 +10,12 @@ import {
   crossDeviceInterruptedAttachment,
   emptyBackupToCloudRunning,
   emptyBackupWithOtherCopy,
+  handedOverSavedCopy,
   heldWithAttachments,
   moveReady,
   persistedRefusedDelete,
+  readOnlyCopyWithServerInputAndUnsentFollowUp,
+  savedCopyOnA,
   twoQueued,
   writableMovedWithHeldAndGoal,
 } from '../scenarios.ts';
@@ -41,12 +44,12 @@ interface Search {
  */
 export const SEARCHES = {
   // Up to 5 steps on one data line, from an empty server and from a running task (split at depth 2).
-  sameLineFromStart: { starts: () => [emptyWorld(), cloudTaskRunning()], depth: 5, options: { maxInFlight: 2, lines: false }, splitAt: 2, shards: 8 },
+  sameLineFromStart: { starts: () => [emptyWorld(), cloudTaskRunning()], depth: 5, options: { maxInFlight: 2, lines: false }, splitAt: 2, shards: 12 },
   // Up to 5 steps on one data line, from two waiting inputs in the cloud, and from two on the computer, the first
   // with attachment files, that the computer hands to the cloud (split at depth 2).
-  sameLineFromTwoQueued: { starts: () => [twoQueued(), heldWithAttachments()], depth: 5, options: { maxInFlight: 2, lines: false }, splitAt: 2, shards: 13 },
+  sameLineFromTwoQueued: { starts: () => [twoQueued(), heldWithAttachments()], depth: 5, options: { maxInFlight: 2, lines: false }, splitAt: 2, shards: 18 },
   // Up to 5 steps on one data line, from a ready move back (split at depth 2).
-  sameLineFromMoveReady: { starts: () => [moveReady()], depth: 5, options: { maxInFlight: 2, lines: false }, splitAt: 2, shards: 9 },
+  sameLineFromMoveReady: { starts: () => [moveReady()], depth: 5, options: { maxInFlight: 2, lines: false }, splitAt: 2, shards: 18 },
   // Up to 4 steps that may change the data line: backups, restores, removed devices, pairing and the user's choices (split at depth 2).
   dataLines: {
     starts: () => [
@@ -64,14 +67,17 @@ export const SEARCHES = {
       emptyBackupWithOtherCopy(),
       committedBeforeRunEnd(),
       crossDeviceInterruptedAttachment(),
+      savedCopyOnA(),
+      handedOverSavedCopy(),
+      readOnlyCopyWithServerInputAndUnsentFollowUp(),
     ],
     depth: 4,
     options: { maxInFlight: 2, lines: true },
     splitAt: 2,
-    shards: 44,
+    shards: 108,
   },
   // Up to 2 further steps, the data line changing too, after every state the named cases pass through (split at depth 1).
-  afterNamedCases: { starts: namedTrail, depth: 2, options: { maxInFlight: 3, lines: true }, splitAt: 1, shards: 30 },
+  afterNamedCases: { starts: namedTrail, depth: 2, options: { maxInFlight: 3, lines: true }, splitAt: 1, shards: 44 },
 } satisfies Record<string, Search>;
 
 export type SearchName = keyof typeof SEARCHES;

@@ -2,6 +2,7 @@ import { hasPermit } from './server.ts';
 import type {
   Action,
   Answer,
+  ConversationSlot,
   Copy,
   Device,
   DeviceId,
@@ -20,6 +21,28 @@ import type {
   SnapshotInput,
 } from './types.ts';
 
+export function emptySlot(): ConversationSlot {
+  return {
+    copy: null,
+    otherCopy: null,
+    otherConversation: false,
+    held: [],
+    returned: [],
+    messages: [],
+    reading: null,
+    listed: null,
+    newest: null,
+    knownDeleted: false,
+    erased: false,
+    erasedOn: null,
+    away: [],
+    own: [],
+    seenOrder: [],
+    execs: {},
+    consented: {},
+  };
+}
+
 export function emptyDevice(id: DeviceId): Device {
   return {
     id,
@@ -36,8 +59,9 @@ export function emptyDevice(id: DeviceId): Device {
     lastMessageId: null,
     copies: [],
     consumedDrafts: [],
-    pendingServerInputs: [],
     copy: null,
+    extra: {},
+    seenOrder: [],
     otherCopy: null,
     reading: null,
     listed: null,
@@ -75,11 +99,157 @@ export function ownCopy(): Copy {
     inputs: [],
     run: null,
     goal: false,
+    goalMine: false,
     paused: false,
     installedPackage: null,
     mirrorSent: false,
     sent: [],
   };
+}
+
+const deviceSlotState = new WeakMap<Device, { activeConvId: string; savedMainSlot: ConversationSlot | null }>();
+
+function activeConvOf(dev: Device): string {
+  return deviceSlotState.get(dev)?.activeConvId ?? 'this';
+}
+
+function savedMainSlotOf(dev: Device): ConversationSlot | null {
+  return deviceSlotState.get(dev)?.savedMainSlot ?? null;
+}
+
+function slotFromDevice(dev: Device): ConversationSlot {
+  return {
+    copy: dev.copy,
+    otherCopy: dev.otherCopy,
+    otherConversation: dev.otherConversation,
+    held: dev.held,
+    returned: dev.returned,
+    messages: dev.messages,
+    reading: dev.reading,
+    listed: dev.listed,
+    newest: dev.newest,
+    knownDeleted: dev.knownDeleted,
+    erased: dev.erased,
+    erasedOn: dev.erasedOn,
+    away: dev.away,
+    own: dev.own,
+    seenOrder: dev.seenOrder,
+    execs: dev.execs,
+    consented: dev.consented,
+  };
+}
+
+function applySlotToDevice(dev: Device, slot: ConversationSlot): void {
+  dev.copy = slot.copy;
+  dev.otherCopy = slot.otherCopy;
+  dev.otherConversation = slot.otherConversation;
+  dev.held = slot.held;
+  dev.returned = slot.returned;
+  dev.messages = slot.messages;
+  dev.reading = slot.reading;
+  dev.listed = slot.listed;
+  dev.newest = slot.newest;
+  dev.knownDeleted = slot.knownDeleted;
+  dev.erased = slot.erased;
+  dev.erasedOn = slot.erasedOn;
+  dev.away = slot.away;
+  dev.own = slot.own;
+  dev.seenOrder = slot.seenOrder;
+  dev.execs = slot.execs;
+  dev.consented = slot.consented;
+}
+
+function isSlotEmpty(slot: ConversationSlot): boolean {
+  return (
+    slot.copy === null &&
+    slot.otherCopy === null &&
+    !slot.otherConversation &&
+    slot.held.length === 0 &&
+    slot.returned.length === 0 &&
+    slot.messages.length === 0 &&
+    slot.reading === null &&
+    slot.listed === null &&
+    slot.newest === null &&
+    !slot.knownDeleted &&
+    !slot.erased &&
+    slot.erasedOn === null &&
+    slot.away.length === 0 &&
+    slot.own.length === 0 &&
+    slot.seenOrder.length === 0 &&
+    Object.keys(slot.execs).length === 0 &&
+    Object.keys(slot.consented).length === 0
+  );
+}
+
+export function withConversationSlot<R>(dev: Device, convId: string, fn: () => R): R {
+  const curActive = activeConvOf(dev);
+  if (convId === curActive) return fn();
+  let st = deviceSlotState.get(dev);
+  if (!st) {
+    st = { activeConvId: 'this', savedMainSlot: null };
+    deviceSlotState.set(dev, st);
+  }
+  const prevConvId = st.activeConvId;
+  const prevSlot = slotFromDevice(dev);
+  if (prevConvId === 'this') {
+    st.savedMainSlot = prevSlot;
+  } else {
+    dev.extra[prevConvId] = prevSlot;
+  }
+  const targetSlot = convId === 'this' ? (st.savedMainSlot ?? emptySlot()) : (dev.extra[convId] ?? emptySlot());
+  applySlotToDevice(dev, targetSlot);
+  if (convId === 'this') st.savedMainSlot = null;
+  st.activeConvId = convId;
+  try {
+    return fn();
+  } finally {
+    const updated = slotFromDevice(dev);
+    if (convId === 'this') {
+      st.savedMainSlot = updated;
+    } else if (isSlotEmpty(updated) && !dev.ops.some((o) => !o.closed && o.conversationId === convId && o.copyId === null)) {
+      delete dev.extra[convId];
+    } else {
+      dev.extra[convId] = updated;
+    }
+    const restoreSlot = prevConvId === 'this' ? st.savedMainSlot! : (dev.extra[prevConvId] ?? emptySlot());
+    applySlotToDevice(dev, restoreSlot);
+    if (prevConvId === 'this') st.savedMainSlot = null;
+    st.activeConvId = prevConvId;
+    if (st.activeConvId === 'this' && st.savedMainSlot === null) deviceSlotState.delete(dev);
+  }
+}
+
+export function extraConversationIds(dev: Device): string[] {
+  const ids = new Set<string>(Object.keys(dev.extra));
+  for (const o of dev.ops) {
+    if (!o.closed && o.conversationId !== 'this' && !dev.copies.some((cp) => cp.id === o.conversationId)) {
+      ids.add(o.conversationId);
+    }
+  }
+  return [...ids].sort();
+}
+
+function withConv<T extends Request>(convId: string, req: T): T {
+  if (convId === 'this' || req.kind === 'backupSaved') return req;
+  return { ...req, conversationId: convId };
+}
+
+function noteSeen(dev: Device, ...ids: Array<string | null | undefined>): void {
+  for (const id of ids) {
+    if (id && !dev.seenOrder.includes(id)) dev.seenOrder.push(id);
+  }
+}
+
+function sortDraftsByOrder(drafts: Returned[], order: string[]): Returned[] {
+  if (drafts.length < 2 || order.length === 0) return drafts;
+  const indexed = drafts.map((d, idx) => ({ d, idx, pos: order.indexOf(d.messageId) }));
+  indexed.sort((a, b) => {
+    if (a.pos !== -1 && b.pos !== -1) return a.pos - b.pos;
+    if (a.pos !== -1) return -1;
+    if (b.pos !== -1) return 1;
+    return a.idx - b.idx;
+  });
+  return indexed.map((x) => x.d);
 }
 
 export function nextId(dev: Device, prefix: string): string {
@@ -88,28 +258,29 @@ export function nextId(dev: Device, prefix: string): string {
 }
 
 /** Whether the server confirmed what the copy shows on the data line and under the pairing this computer is on. */
-export function copyCurrent(dev: Device): boolean {
-  const copy = dev.copy;
-  return copy !== null && copy.epoch === dev.epoch && copy.pairing === dev.pairing && !dev.unpaired;
+export function copyCurrent(dev: Device, convId = activeConvOf(dev)): boolean {
+  const copy = convId === activeConvOf(dev) ? dev.copy : (dev.extra[convId]?.copy ?? null);
+  return copy !== null && !copy.staleAfterLineChange && copy.epoch === dev.epoch && copy.pairing === dev.pairing && !dev.unpaired;
 }
 
-export function otherCurrent(dev: Device): boolean {
-  const other = dev.otherCopy;
-  return other !== null && other.epoch === dev.epoch && other.pairing === dev.pairing && !dev.unpaired;
+export function otherCurrent(dev: Device, convId = activeConvOf(dev)): boolean {
+  const other = convId === activeConvOf(dev) ? dev.otherCopy : (dev.extra[convId]?.otherCopy ?? null);
+  return other !== null && !other.staleAfterLineChange && other.epoch === dev.epoch && other.pairing === dev.pairing && !dev.unpaired;
 }
 
 function openOp(dev: Device, kind: OpKind, part: Partial<Op>): Op {
   // An action on a cloud copy belongs to the data line and the pairing the copy was confirmed on.
-  const conversationId = part.conversationId ?? 'this';
-  const linked = conversationId === 'this' && dev.copy !== null && dev.copy.linked;
-  const epoch = linked ? (dev.copy!.epoch ?? 0) : (dev.epoch ?? 0);
+  const conversationId = part.conversationId ?? activeConvOf(dev);
+  const slotCopy = conversationId === activeConvOf(dev) ? dev.copy : (dev.extra[conversationId]?.copy ?? null);
+  const linked = slotCopy !== null && slotCopy.linked && !dev.copies.some((cp) => cp.id === conversationId);
+  const epoch = linked ? (slotCopy!.epoch ?? 0) : (dev.epoch ?? 0);
   const op: Op = {
     id: nextId(dev, 'o'),
     kind,
     conversationId,
     copyId: null,
     epoch,
-    pairing: linked ? dev.copy!.pairing : dev.pairing,
+    pairing: linked ? slotCopy!.pairing : dev.pairing,
     requestId: nextId(dev, 'r'),
     messageId: null,
     state: 'prepared',
@@ -142,7 +313,8 @@ function openOp(dev: Device, kind: OpKind, part: Partial<Op>): Op {
   };
   dev.ops.push(op);
   // A read in progress ends with the user's action; the copy is read again once the record has closed.
-  if (conversationId === 'this') dev.reading = null;
+  if (conversationId === activeConvOf(dev)) dev.reading = null;
+  else if (dev.extra[conversationId]) dev.extra[conversationId].reading = null;
   return op;
 }
 
@@ -150,17 +322,15 @@ export function openOps(dev: Device): Op[] {
   return dev.ops.filter((o) => !o.closed);
 }
 
-/** The records of the conversation, in the order the user made them. Uploads, backups, local runs and spawned copy tasks are objects of their own. */
-export function queueOps(dev: Device): Op[] {
+/** The records of a conversation slot, in the order the user made them. Uploads, backups and local runs are objects of their own. */
+export function queueOps(dev: Device, convId = activeConvOf(dev)): Op[] {
   return dev.ops.filter(
-    (o) => !o.closed && o.conversationId === 'this' && o.kind !== 'releaseUpload' && o.kind !== 'localRun' && o.kind !== 'backupSaved',
+    (o) => !o.closed && o.conversationId === convId && o.kind !== 'releaseUpload' && o.kind !== 'localRun' && o.kind !== 'backupSaved',
   );
 }
 
-export function spawnedOps(dev: Device): Op[] {
-  return dev.ops.filter(
-    (o) => !o.closed && o.conversationId !== 'this' && o.kind !== 'releaseUpload' && o.kind !== 'localRun' && o.kind !== 'backupSaved',
-  );
+export function allQueueOps(dev: Device): Op[] {
+  return dev.ops.filter((o) => !o.closed && o.kind !== 'releaseUpload' && o.kind !== 'localRun' && o.kind !== 'backupSaved');
 }
 
 /** Whether a delete record already holds a server conclusion confirming the conversation was deleted (§2.1.1). */
@@ -177,8 +347,8 @@ export function isConfirmedDelete(op: Op): boolean {
 }
 
 /** The record the driver handles next: the first of the queue, or the revoke that points at it. */
-export function headOp(dev: Device): Op | null {
-  const queue = queueOps(dev);
+export function headOp(dev: Device, convId = activeConvOf(dev)): Op | null {
+  const queue = queueOps(dev, convId);
   const head = queue[0];
   if (!head) return null;
   return queue.find((o) => o.kind === 'revoke' && o.targetOp === head.id) ?? head;
@@ -258,8 +428,9 @@ function ready(row: Held): boolean {
 
 /** The next request that acknowledges inputs of one handover: their attachment files first, then the receipt. */
 function ackRequest(dev: Device, handoff: string, ids: string[]): Request {
+  const curConv = activeConvOf(dev);
   const missing = dev.held.find((h) => h.handoff === handoff && ids.includes(h.messageId) && !ready(h));
-  if (missing) return { kind: 'attachmentsGet', handoff, messageId: missing.messageId };
+  if (missing) return withConv(curConv, { kind: 'attachmentsGet', handoff, messageId: missing.messageId });
   const missingCopyDraft = ids.find((id) =>
     dev.copies.some(
       (cp) =>
@@ -267,8 +438,8 @@ function ackRequest(dev: Device, handoff: string, ids: string[]): Request {
         (Boolean(cp.consumedOrigins?.includes(id)) && cp.returned.some((r) => r.attachments && !r.attachmentsComplete)),
     ),
   );
-  if (missingCopyDraft) return { kind: 'attachmentsGet', handoff, messageId: missingCopyDraft };
-  return { kind: 'inputsReceived', handoff, messageIds: ids };
+  if (missingCopyDraft) return withConv(curConv, { kind: 'attachmentsGet', handoff, messageId: missingCopyDraft });
+  return withConv(curConv, { kind: 'inputsReceived', handoff, messageIds: ids });
 }
 
 /** The attachment files of an input are in this computer's own folder. Returns a program error, or null. */
@@ -285,6 +456,7 @@ export function takeFiles(dev: Device, handoff: string, messageId: string, found
   if (rows.length === 0 && copyDrafts.length === 0) return null;
   if (!found) return `the attachments of ${messageId} handed to ${dev.id} are gone before they were fetched`;
   for (const h of rows) h.files = true;
+  if (!hasCopy(dev, messageId)) keepCopy(dev, messageId);
   if (copyDrafts.length > 0) {
     for (const r of copyDrafts) {
       r.attachmentsComplete = true;
@@ -354,10 +526,6 @@ export function inSavedCopy(dev: Device, messageId: string): boolean {
   );
 }
 
-function keepsSavedAttachment(dev: Device, messageId: string): boolean {
-  return inSavedCopy(dev, messageId) || dev.pendingServerInputs.some((p) => p.messageId === messageId);
-}
-
 function saveToCopy(dev: Device, ledger: string[], returned: Returned[], running: SavedCopy['running'], goalPaused: boolean): string {
   const id = nextId(dev, 'cp');
   dev.copies.push({
@@ -370,50 +538,110 @@ function saveToCopy(dev: Device, ledger: string[], returned: Returned[], running
   return id;
 }
 
+function restoreSavedCopyHandoffDrafts(dev: Device, cp: SavedCopy | undefined, op: Op, markMayHaveRun: boolean): Returned[] {
+  const srcDrafts: Returned[] =
+    op.savedDrafts !== undefined
+      ? op.savedDrafts.map((r) => ({ ...r }))
+      : (op.pkg?.rows ?? []).map((row) => ({
+          messageId: row.messageId,
+          attachments: row.attachments,
+          attachmentsComplete: ready(row) || hasLocalAttachment(dev, row.messageId),
+          mayHaveRun: false,
+        }));
+  const restored: Returned[] = [];
+  for (const r of srcDrafts) {
+    const complete = !r.attachments || (r.attachmentsComplete && hasLocalAttachment(dev, r.messageId));
+    if (r.attachments && !complete && !dev.cutOff.includes(r.messageId)) dev.cutOff.push(r.messageId);
+    const mayRun = markMayHaveRun ? true : r.mayHaveRun;
+    const sourceConv = markMayHaveRun
+      ? op.conversationId
+      : r.sourceConversationId;
+    restored.push({
+      messageId: r.messageId,
+      attachments: r.attachments,
+      attachmentsComplete: complete,
+      mayHaveRun: mayRun,
+      ...(mayRun && sourceConv !== undefined && sourceConv !== 'this' ? { sourceConversationId: sourceConv } : {}),
+    });
+  }
+  if (cp) {
+    const existingIds = new Set(cp.returned.map((x) => x.messageId));
+    cp.returned = [...restored.filter((x) => !existingIds.has(x.messageId)), ...cp.returned];
+  }
+  return restored;
+}
+
 /**
- * Saves unfinished work of the conversation immediately as an independent local copy when a data-line or pairing
- * change is observed, closes every pending operation record without sending requests, and leaves pure read-only
- * cloud copies in place until their first replacement step compares and saves them (§2.1.1).
+ * Saves unfinished work of each conversation immediately as an independent local copy when a data-line or pairing
+ * change is observed, closes every pending operation record without sending requests, and leaves read-only cloud
+ * copies in place until their first replacement step compares and saves them (§2.1.1).
  */
 export function onLineChange(dev: Device): void {
-  for (const so of spawnedOps(dev)) {
-    if (so.kind === 'createTask' && so.resolved === null && so.messageId !== null) {
-      const att = so.attach || Boolean(so.hadIncompleteAttachments);
-      const complete = !att || hasLocalAttachment(dev, so.messageId);
-      if (att && !complete && !dev.cutOff.includes(so.messageId)) dev.cutOff.push(so.messageId);
-      const draft: Returned = { messageId: so.messageId, attachments: att, attachmentsComplete: complete, mayHaveRun: so.asked };
-      const cp = dev.copies.find((c) => c.id === so.copyId);
-      if (cp) cp.returned = [draft, ...cp.returned];
-      else saveToCopy(dev, [], [draft], null, false);
+  // Handle in-progress handovers of saved local copies first.
+  for (const so of allQueueOps(dev)) {
+    const cp = dev.copies.find((c) => c.id === (so.copyId ?? so.conversationId));
+    const isSavedCopyOp = cp !== undefined || so.copyId !== null;
+    if (!isSavedCopyOp) continue;
+    if (so.kind === 'toCloud' && so.resolved === null) {
+      if (so.pkg !== null || so.savedDrafts !== undefined) {
+        const restored = restoreSavedCopyHandoffDrafts(dev, cp, so, so.asked);
+        if (!cp && (restored.length > 0 || (so.pkg?.ledger.length ?? 0) > 0 || Boolean(so.pkg?.goal))) {
+          saveToCopy(dev, [...(so.pkg?.ledger ?? [])], restored, null, Boolean(so.pkg?.goal));
+        }
+      }
+    } else if (
+      so.kind === 'revoke' &&
+      so.targetKind === 'toCloud' &&
+      so.resolved === 'deleteCopyHandoff' &&
+      !(so.conclusion?.answer.type === 'ok' && so.conclusion.answer.outcome.target !== 'accepted')
+    ) {
+      const restored = restoreSavedCopyHandoffDrafts(dev, cp, so, true);
+      if (!cp && (restored.length > 0 || (so.pkg?.ledger.length ?? 0) > 0 || Boolean(so.pkg?.goal))) {
+        saveToCopy(dev, [...(so.pkg?.ledger ?? [])], restored, null, Boolean(so.pkg?.goal));
+      }
     }
     so.closed = true;
     so.conclusion = null;
   }
 
+  if (dev.unpaired) dev.consumedDrafts = [];
+
+  const slotIds = ['this', ...Object.keys(dev.extra).sort()];
+  for (const convId of slotIds) {
+    withConversationSlot(dev, convId, () => onLineChangeSlot(dev, convId));
+  }
+  pruneAttachmentCopies(dev);
+}
+
+function onLineChangeSlot(dev: Device, convId: string): void {
+  dev.execs = {};
+  dev.consented = {};
+  dev.knownDeleted = false;
+  dev.listed = null;
+  dev.reading = null;
+  dev.newest = null;
+  dev.erased = false;
   if (dev.otherCopy !== null) {
     const losingOtherPairing = dev.unpaired || dev.otherCopy.pairing !== dev.pairing;
     if (losingOtherPairing) {
       reconcileReadOnlyCopy(dev, dev.otherCopy, null);
       dev.otherCopy = null;
       dev.otherConversation = false;
+    } else {
+      dev.otherCopy = { ...dev.otherCopy, staleAfterLineChange: true };
     }
   }
 
-  const qOps = queueOps(dev);
-  const openLocalRuns = dev.ops.filter((o) => !o.closed && o.kind === 'localRun');
+  const qOps = queueOps(dev, convId);
+  const openLocalRuns = dev.ops.filter((o) => !o.closed && o.conversationId === convId && o.kind === 'localRun');
 
   if (qOps.length === 0 && openLocalRuns.length === 0 && dev.copy !== null && !dev.copy.linked && !dev.held.some((h) => h.handoff !== null)) {
-    dev.execs = {};
-    dev.consented = {};
     if (dev.copy.mirrorSent) dev.copy = { ...dev.copy, mirrorSent: false };
-    if (dev.copy.detached && (dev.conn === 'away' || dev.unpaired)) {
+    if (dev.copy.detached && dev.unpaired) {
       dev.otherConversation = false;
     }
     return;
   }
-
-  dev.execs = {};
-  dev.consented = {};
 
   const dropTook = (handoff: string | null, messageId: string): void => {
     if (handoff === null) return;
@@ -433,7 +661,7 @@ export function onLineChange(dev: Device): void {
       }
     }
     for (const o of dev.ops) {
-      if (!o.closed && (o.kind === 'localRun' || qOps.includes(o))) {
+      if (!o.closed && o.conversationId === convId && (o.kind === 'localRun' || qOps.includes(o))) {
         o.closed = true;
         o.conclusion = null;
       }
@@ -446,14 +674,43 @@ export function onLineChange(dev: Device): void {
     dev.held = [];
     dev.returned = [];
     for (const m of [...dev.wrote, ...dev.own]) {
-      if (!inSavedCopy(dev, m) && !dev.gone.includes(m)) dev.gone.push(m);
+      if (!inSavedCopy(dev, m) && !isHeldInAnySlot(dev, m) && !dev.gone.includes(m)) dev.gone.push(m);
     }
     return;
   }
 
   const losingPairing =
     dev.unpaired || (dev.copy !== null && dev.copy.linked && dev.copy.pairing !== dev.pairing);
-  if (dev.unpaired) dev.consumedDrafts = [];
+  const hasUnfinishedMessages = dev.messages.some(
+    (m) => m.mark === 'sending' || m.mark === 'unknown' || m.mark === 'notRun' || m.mark === 'local',
+  );
+  const ownActiveGoal = Boolean(dev.copy?.goal && (dev.copy.writable || dev.copy.goalMine));
+  if (
+    losingPairing &&
+    dev.copy !== null &&
+    dev.copy.linked &&
+    !dev.copy.writable &&
+    qOps.length === 0 &&
+    dev.held.length === 0 &&
+    dev.returned.length === 0 &&
+    openLocalRuns.length === 0 &&
+    !hasUnfinishedMessages &&
+    !ownActiveGoal
+  ) {
+    for (const m of dev.messages) {
+      const snapInput = dev.copy.inputs.find((i) => i.messageId === m.messageId);
+      if (m.mark === 'elsewhere' || (snapInput?.state === 'handed' && snapInput.received)) {
+        if (!dev.away.includes(m.messageId)) dev.away.push(m.messageId);
+      } else if (snapInput?.state === 'withdrawn') {
+        if (!dev.gone.includes(m.messageId)) dev.gone.push(m.messageId);
+      }
+    }
+    reconcileReadOnlyCopy(dev, dev.copy, null);
+    dev.copy = null;
+    dev.reading = null;
+    dev.messages = [];
+    return;
+  }
   const losingPairingCopy =
     dev.copy !== null &&
     dev.copy.linked &&
@@ -461,12 +718,9 @@ export function onLineChange(dev: Device): void {
     (dev.copy.ledger.length > 0 ||
       dev.copy.sent.length > 0 ||
       dev.copy.inputs.some((i) => i.content && i.state !== 'withdrawn' && !(i.state === 'handed' && i.received)));
-  const hasUnfinishedMessages = dev.messages.some(
-    (m) => m.mark === 'sending' || m.mark === 'unknown' || m.mark === 'notRun' || m.mark === 'local',
-  );
   const hasUnfinishedCopy =
     dev.copy !== null &&
-    (dev.copy.writable || dev.copy.mirrorSent || dev.copy.goal || losingPairingCopy);
+    (dev.copy.writable || dev.copy.mirrorSent || ownActiveGoal || losingPairingCopy);
 
   const hasUnfinished =
     qOps.length > 0 ||
@@ -477,8 +731,8 @@ export function onLineChange(dev: Device): void {
     hasUnfinishedCopy;
 
   if (!hasUnfinished) {
-    if (dev.pendingServerInputs.some((p) => dev.unpaired || p.pairing !== dev.pairing)) {
-      reconcilePendingServerInputs(dev, null);
+    if (dev.copy !== null && dev.copy.linked) {
+      dev.copy = { ...dev.copy, staleAfterLineChange: true };
     }
     dev.reading = null;
     return;
@@ -539,6 +793,11 @@ export function onLineChange(dev: Device): void {
     if (o.kind === 'toDevice' && o.content !== null) {
       const savedMove = o.conclusion?.answer.type === 'ok' ? o.conclusion.answer.outcome.move : null;
       if (savedMove === null || savedMove === 'completed') {
+        syncAuthoritativeOrder(dev, [
+          ...o.content.ledger,
+          ...o.content.manifest.map((g) => g.messageId),
+          ...[...o.content.inputs].sort((a, b) => a.position - b.position).map((i) => i.messageId),
+        ]);
         for (const id of o.content.ledger) pushLedger(id);
       }
     }
@@ -553,17 +812,35 @@ export function onLineChange(dev: Device): void {
   }
   if (running !== null) pushLedger(running.messageId);
 
-  const drafts: Returned[] = [];
-  const pushDraft = (messageId: string, attachments: boolean, attachmentsComplete: boolean, mayHaveRun: boolean): void => {
+  const rawDrafts: Returned[] = [];
+  const pushDraft = (
+    messageId: string,
+    attachments: boolean,
+    attachmentsComplete: boolean,
+    mayHaveRun: boolean,
+    sourceConv?: string,
+  ): void => {
     if (ledger.includes(messageId) || running?.messageId === messageId) return;
-    const existing = drafts.find((d) => d.messageId === messageId);
+    const effectiveSource = sourceConv ?? (convId !== 'this' ? convId : undefined);
+    const existing = rawDrafts.find((d) => d.messageId === messageId);
     if (existing) {
       existing.attachments = existing.attachments || attachments;
       existing.attachmentsComplete = existing.attachmentsComplete || attachmentsComplete;
       existing.mayHaveRun = existing.mayHaveRun || mayHaveRun;
+      if (existing.mayHaveRun && effectiveSource !== undefined && effectiveSource !== 'this') {
+        existing.sourceConversationId = effectiveSource;
+      }
       return;
     }
-    drafts.push({ messageId, attachments, attachmentsComplete, mayHaveRun });
+    rawDrafts.push({
+      messageId,
+      attachments,
+      attachmentsComplete,
+      mayHaveRun,
+      ...(mayHaveRun && effectiveSource !== undefined && effectiveSource !== 'this'
+        ? { sourceConversationId: effectiveSource }
+        : {}),
+    });
   };
   const localAttachInfo = (messageId: string, knownAttach?: boolean): { att: boolean; complete: boolean } => {
     const msg = dev.messages.find((m) => m.messageId === messageId);
@@ -572,14 +849,21 @@ export function onLineChange(dev: Device): void {
     return { att, complete };
   };
 
-  for (const r of dev.returned) pushDraft(r.messageId, r.attachments, r.attachmentsComplete, r.mayHaveRun);
+  for (const r of dev.returned) {
+    pushDraft(r.messageId, r.attachments, r.attachmentsComplete, r.mayHaveRun, r.sourceConversationId);
+  }
   for (const h of dev.held) {
     if (h.state === 'dispatching' && h.registered) continue;
     pushDraft(h.messageId, h.attachments, ready(h) || hasLocalAttachment(dev, h.messageId), Boolean(h.wasInterrupted));
   }
   for (const o of qOps) {
     if (o.kind === 'toCloud' && o.pkg !== null) {
-      for (const row of o.pkg.rows) pushDraft(row.messageId, row.attachments, ready(row) || hasLocalAttachment(dev, row.messageId), o.asked || Boolean(row.wasInterrupted));
+      for (const row of o.pkg.rows) {
+        const prev = o.savedDrafts?.find((sd) => sd.messageId === row.messageId);
+        const mayRun = o.asked || Boolean(row.wasInterrupted) || Boolean(prev?.mayHaveRun);
+        const srcConv = o.asked ? convId : prev?.sourceConversationId;
+        pushDraft(row.messageId, row.attachments, ready(row) || hasLocalAttachment(dev, row.messageId), mayRun, srcConv);
+      }
     }
     if (o.kind === 'toDevice' && o.content !== null && o.state !== 'concluded') {
       const savedMove = o.conclusion?.answer.type === 'ok' ? o.conclusion.answer.outcome.move : null;
@@ -621,7 +905,7 @@ export function onLineChange(dev: Device): void {
   }
   if (!isReadOnlyCloudCopy || losingPairing) {
     for (const s of dev.copy?.sent ?? []) {
-      const { att, complete } = localAttachInfo(s.messageId);
+      const { att, complete } = localAttachInfo(s.messageId, s.attachments || undefined);
       pushDraft(s.messageId, att, complete, true);
     }
     for (const i of dev.copy?.inputs ?? []) {
@@ -630,54 +914,20 @@ export function onLineChange(dev: Device): void {
       pushDraft(i.messageId, att, complete, true);
     }
   }
+  const drafts = sortDraftsByOrder(rawDrafts, dev.seenOrder);
   for (const d of drafts) {
     if (d.attachments && !d.attachmentsComplete && !dev.cutOff.includes(d.messageId)) {
       dev.cutOff.push(d.messageId);
     }
-  }
-
-  const pendingServerInputs: Array<{ messageId: string; attachments: boolean; epoch: number | null; pairing: number }> = [];
-  if (isReadOnlyCloudCopy && !losingPairing && dev.copy !== null) {
-    const srcEpoch = dev.copy.epoch;
-    const srcPairing = dev.copy.pairing;
-    for (const i of dev.copy.inputs) {
-      if (
-        !i.content ||
-        i.state === 'withdrawn' ||
-        i.state === 'done' ||
-        (i.state === 'handed' && i.received) ||
-        ledger.includes(i.messageId) ||
-        drafts.some((d) => d.messageId === i.messageId)
-      ) {
-        continue;
-      }
-      pendingServerInputs.push({ messageId: i.messageId, attachments: i.attachments, epoch: srcEpoch, pairing: srcPairing });
-    }
-    for (const s of dev.copy.sent) {
-      if (
-        ledger.includes(s.messageId) ||
-        drafts.some((d) => d.messageId === s.messageId) ||
-        pendingServerInputs.some((p) => p.messageId === s.messageId)
-      ) {
-        continue;
-      }
-      const att = hasLocalAttachment(dev, s.messageId) || dev.messages.some((m) => m.messageId === s.messageId && m.attachments);
-      pendingServerInputs.push({ messageId: s.messageId, attachments: att, epoch: srcEpoch, pairing: srcPairing });
+    if (d.attachments && d.attachmentsComplete && !hasCopy(dev, d.messageId) && hasOriginalFile(dev, d.messageId)) {
+      keepCopy(dev, d.messageId);
     }
   }
 
-  const goalPaused = Boolean(dev.copy?.goal || qOps.some((o) => Boolean(o.pkg?.goal) || Boolean(o.content?.goal)));
+  const goalPaused = Boolean(ownActiveGoal || qOps.some((o) => Boolean(o.pkg?.goal) || Boolean(o.content?.goal)));
   let savedId: string | null = null;
   if (ledger.length > 0 || drafts.length > 0 || running !== null || goalPaused) {
     savedId = saveToCopy(dev, ledger, drafts, running, goalPaused);
-  }
-  if (dev.pendingServerInputs.some((p) => dev.unpaired || p.pairing !== dev.pairing)) {
-    reconcilePendingServerInputs(dev, null);
-  }
-  for (const p of pendingServerInputs) {
-    if (!dev.pendingServerInputs.some((x) => x.messageId === p.messageId)) {
-      dev.pendingServerInputs.push({ ...p, targetCopyId: savedId });
-    }
   }
 
   for (const h of dev.held) {
@@ -708,7 +958,27 @@ export function onLineChange(dev: Device): void {
     }
   }
 
-  dev.copy = null;
+  const keepReadOnlyCopyInPlace =
+    isReadOnlyCloudCopy &&
+    !losingPairing &&
+    dev.copy !== null &&
+    (dev.copy.ledger.length > 0 ||
+      dev.copy.sent.length > 0 ||
+      dev.copy.goal ||
+      dev.copy.inputs.some((i) => i.content && i.state !== 'withdrawn' && !(i.state === 'handed' && i.received)));
+
+  if (keepReadOnlyCopyInPlace && dev.copy !== null) {
+    dev.copy = {
+      ...dev.copy,
+      goalMine: false,
+      sent: dev.copy.sent.filter((s) => !ledger.includes(s.messageId) && !drafts.some((d) => d.messageId === s.messageId)),
+      companionCopyId: savedId,
+      companionBaseLedger: [...ledger],
+      staleAfterLineChange: true,
+    };
+  } else {
+    dev.copy = null;
+  }
   dev.reading = null;
   dev.held = [];
   dev.returned = [];
@@ -748,45 +1018,113 @@ function hasOriginalFile(dev: Device, messageId: string): boolean {
 }
 
 function hasLocalAttachment(dev: Device, messageId: string): boolean {
-  return (
-    hasCopy(dev, messageId) ||
-    hasOriginalFile(dev, messageId) ||
-    dev.copies.some((cp) => cp.returned.some((r) => r.messageId === messageId && r.attachments && r.attachmentsComplete))
-  );
+  return hasCopy(dev, messageId) || hasOriginalFile(dev, messageId);
 }
 
 function keepCopy(dev: Device, messageId: string): void {
-  dev.attachmentCopies.push({ messageId, epoch: dev.epoch ?? 0 });
+  if (!hasCopy(dev, messageId)) {
+    dev.attachmentCopies.push({ messageId, epoch: dev.epoch ?? 0 });
+  }
 }
 
-function releaseAttachmentCopyIfUnused(dev: Device, messageId: string): void {
-  if (keepsSavedAttachment(dev, messageId)) return;
-  if (dev.returned.some((r) => r.messageId === messageId) || dev.held.some((h) => h.messageId === messageId)) return;
+function allSlotsOf(dev: Device): Array<[string, ConversationSlot]> {
+  const curConv = activeConvOf(dev);
+  const savedMain = savedMainSlotOf(dev);
+  const out: Array<[string, ConversationSlot]> = [];
+  out.push(['this', curConv === 'this' ? slotFromDevice(dev) : (savedMain ?? emptySlot())]);
+  for (const [k, sl] of Object.entries(dev.extra)) {
+    if (k !== curConv) out.push([k, sl]);
+  }
+  if (curConv !== 'this') {
+    out.push([curConv, slotFromDevice(dev)]);
+  }
+  return out;
+}
+
+function isHeldInAnySlot(dev: Device, messageId: string): boolean {
+  for (const [, sl] of allSlotsOf(dev)) {
+    if (
+      sl.copy?.ledger.includes(messageId) ||
+      sl.otherCopy?.ledger.includes(messageId) ||
+      sl.copy?.sent.some((s) => s.messageId === messageId) ||
+      sl.copy?.inputs.some((i) => i.messageId === messageId && i.state !== 'withdrawn') ||
+      sl.otherCopy?.inputs.some((i) => i.messageId === messageId && i.state !== 'withdrawn') ||
+      sl.held.some((h) => h.messageId === messageId) ||
+      sl.returned.some((r) => r.messageId === messageId) ||
+      sl.messages.some((m) => m.messageId === messageId)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isAttachmentReferenced(dev: Device, messageId: string, confirmedFinalInConv?: string): boolean {
+  if (
+    dev.copies.some(
+      (cp) =>
+        cp.returned.some((r) => r.messageId === messageId && r.attachments && r.attachmentsComplete) ||
+        (cp.running?.messageId === messageId && cp.running.attachments),
+    )
+  ) {
+    return true;
+  }
   if (
     dev.ops.some(
       (o) =>
         !o.closed &&
-        (o.messageId === messageId || o.targetRequestId === messageId || (o.pkg?.rows ?? []).some((r) => r.messageId === messageId)),
+        (o.messageId === messageId ||
+          o.targetRequestId === messageId ||
+          (o.pkg?.rows ?? []).some((r) => r.messageId === messageId && r.attachments) ||
+          (o.savedDrafts ?? []).some((r) => r.messageId === messageId && r.attachments && r.attachmentsComplete)),
     )
   ) {
-    return;
+    return true;
   }
-  const activeInCopy = (cp: Copy | null): boolean =>
-    cp !== null &&
-    cp.linked &&
-    !cp.ledger.includes(messageId) &&
-    (cp.inputs.some((i) => i.messageId === messageId && i.state !== 'withdrawn' && i.state !== 'done') ||
-      cp.sent.some((s) => s.messageId === messageId));
-  if (!activeInCopy(dev.copy) && !activeInCopy(dev.otherCopy)) {
+  for (const [cid, sl] of allSlotsOf(dev)) {
+    if (sl.returned.some((r) => r.messageId === messageId && r.attachments && r.attachmentsComplete)) return true;
+    if (sl.held.some((h) => h.messageId === messageId && h.attachments)) return true;
+    if (
+      sl.messages.some(
+        (m) =>
+          m.messageId === messageId &&
+          m.attachments &&
+          (m.mark === 'sending' || m.mark === 'unknown' || m.mark === 'notRun' || (m.mark === 'local' && !sl.copy?.ledger.includes(messageId))),
+      )
+    ) {
+      return true;
+    }
+    if (cid === confirmedFinalInConv) continue;
+    const activeInCopy = (cp: Copy | null): boolean =>
+      cp !== null &&
+      cp.linked &&
+      !cp.ledger.includes(messageId) &&
+      (cp.inputs.some((i) => i.messageId === messageId && i.state !== 'withdrawn' && i.state !== 'done') ||
+        cp.sent.some((s) => s.messageId === messageId));
+    if (activeInCopy(sl.copy) || activeInCopy(sl.otherCopy)) return true;
+  }
+  return false;
+}
+
+function releaseAttachmentCopyIfUnused(dev: Device, messageId: string | null, confirmedFinalInConv?: string): void {
+  if (messageId === null) return;
+  if (!isAttachmentReferenced(dev, messageId, confirmedFinalInConv)) {
     dev.attachmentCopies = dev.attachmentCopies.filter((x) => x.messageId !== messageId);
   }
+}
+
+function pruneAttachmentCopies(dev: Device, confirmedFinalInConv?: string): void {
+  dev.attachmentCopies = dev.attachmentCopies.filter((x) => isAttachmentReferenced(dev, x.messageId, confirmedFinalInConv));
 }
 
 function toReturned(dev: Device, messageId: string, attached?: boolean): void {
   const attachments =
     attached ?? dev.messages.find((m) => m.messageId === messageId)?.attachments ?? hasLocalAttachment(dev, messageId);
-  // The attachment copy, local original, or saved draft kept on this computer is the source.
+  // The attachment copy or local original kept on this computer backs the draft.
   const attachmentsComplete = !attachments || hasLocalAttachment(dev, messageId);
+  if (attachments && attachmentsComplete && !hasCopy(dev, messageId)) {
+    keepCopy(dev, messageId);
+  }
   const existing = dev.returned.find((r) => r.messageId === messageId);
   if (existing) {
     existing.attachments = existing.attachments || attachments;
@@ -794,7 +1132,6 @@ function toReturned(dev: Device, messageId: string, attached?: boolean): void {
   } else {
     dev.returned.push({ messageId, attachments, attachmentsComplete, mayHaveRun: false });
   }
-  dev.attachmentCopies = dev.attachmentCopies.filter((x) => x.messageId !== messageId);
   dev.gone = dev.gone.filter((m) => m !== messageId);
   forget(dev, messageId);
 }
@@ -816,6 +1153,7 @@ function dropCopyOfDeleted(dev: Device): void {
   if (dev.held.length === 0 && dev.returned.length === 0 && queueOps(dev).length === 0) {
     dev.messages = [];
   }
+  pruneAttachmentCopies(dev, activeConvOf(dev));
 }
 
 /** The user deleted the conversation with everything in it. */
@@ -829,13 +1167,12 @@ function erase(dev: Device): void {
   if (dev.otherCopy !== null && !otherCurrent(dev)) {
     reconcileReadOnlyCopy(dev, dev.otherCopy, null);
   }
-  reconcilePendingServerInputs(dev, null);
   dev.otherCopy = null;
   dev.otherConversation = false;
   dev.messages = [];
   dev.held = [];
   dev.returned = [];
-  dev.attachmentCopies = dev.attachmentCopies.filter((x) => keepsSavedAttachment(dev, x.messageId));
+  pruneAttachmentCopies(dev, activeConvOf(dev));
 }
 
 function linkCloudCopy(dev: Device, now: Now): void {
@@ -851,6 +1188,7 @@ function linkCloudCopy(dev: Device, now: Now): void {
     inputs: [],
     run: null,
     goal: false,
+    goalMine: false,
     paused: now.paused,
     installedPackage: dev.copy?.installedPackage ?? null,
     mirrorSent: false,
@@ -859,10 +1197,23 @@ function linkCloudCopy(dev: Device, now: Now): void {
 }
 
 /** The server accepted these messages at version `at`: the copy shows them until it has read that version. */
-function noteSent(dev: Device, messageIds: Array<string | null>, at: number, label: SentMessage['label']): void {
+function noteSent(
+  dev: Device,
+  messageIds: Array<string | null>,
+  at: number,
+  label: SentMessage['label'],
+  attachedSet?: Set<string>,
+): void {
   if (!dev.copy) return;
   const sent = dev.copy.sent.filter((e) => !messageIds.includes(e.messageId));
-  for (const messageId of messageIds) if (messageId !== null) sent.push({ messageId, at, label });
+  for (const messageId of messageIds) {
+    if (messageId === null) continue;
+    const att =
+      Boolean(attachedSet?.has(messageId)) ||
+      dev.messages.some((m) => m.messageId === messageId && m.attachments) ||
+      hasLocalAttachment(dev, messageId);
+    sent.push({ messageId, at, label, ...(att ? { attachments: true } : {}) });
+  }
   dev.copy = { ...dev.copy, sent };
 }
 
@@ -872,9 +1223,33 @@ function packed(op: Op): string[] {
 
 /** The packed inputs of a handoff that did not happen stay with this computer. */
 function unpack(dev: Device, op: Op): void {
+  if (op.copyId !== null) {
+    const cp = dev.copies.find((c) => c.id === op.copyId);
+    const restored = restoreSavedCopyHandoffDrafts(dev, cp, op, false);
+    if (!cp && (restored.length > 0 || (op.pkg?.ledger.length ?? 0) > 0 || Boolean(op.pkg?.goal))) {
+      saveToCopy(dev, [...(op.pkg?.ledger ?? [])], restored, null, Boolean(op.pkg?.goal));
+    }
+    return;
+  }
+  const notRunSet = new Set(op.notRunIds ?? []);
+  const draftMap = new Map((op.savedDrafts ?? []).map((d) => [d.messageId, d]));
   for (const row of op.pkg?.rows ?? []) {
+    if (notRunSet.has(row.messageId)) {
+      mark(dev, row.messageId, 'notRun');
+      continue;
+    }
+    const wasDraft = draftMap.get(row.messageId);
+    if (wasDraft !== undefined) {
+      if (!dev.returned.some((r) => r.messageId === row.messageId)) {
+        dev.returned.push({ ...wasDraft });
+      }
+      continue;
+    }
     if (!dev.held.some((h) => h.messageId === row.messageId && h.handoff === row.handoff)) {
       dev.held.push({ ...row, state: 'held' });
+      if (!(dev.copy?.ledger ?? []).includes(row.messageId) && dev.messages.find((m) => m.messageId === row.messageId)?.mark === 'cloud') {
+        mark(dev, row.messageId, 'local');
+      }
     }
   }
 }
@@ -882,12 +1257,20 @@ function unpack(dev: Device, op: Op): void {
 /** A handoff that never left this computer: the copy is as it was before the package was saved. */
 function undoPackage(dev: Device, op: Op): void {
   unpack(dev, op);
-  if (dev.copy && op.pkg) dev.copy = { ...dev.copy, linked: op.pkg.wasLinked, writable: true };
+  if (op.copyId === null && dev.copy && op.pkg) {
+    dev.copy = { ...dev.copy, linked: op.pkg.wasLinked, writable: true };
+  }
   giveUpUpload(dev, op);
   op.closed = true;
 }
 
 function restoreAfterToCloud(dev: Device, op: Op, now: Now): void {
+  if (op.copyId !== null) {
+    unpack(dev, op);
+    giveUpUpload(dev, op);
+    op.closed = true;
+    return;
+  }
   unpack(dev, op);
   if (dev.copy) {
     // Before its package is saved a handover leaves the copy as it was.
@@ -911,10 +1294,71 @@ function restoreAfterToCloud(dev: Device, op: Op, now: Now): void {
   op.closed = true;
 }
 
+function promoteSavedCopyToCloudSlot(dev: Device, op: Op, now: Now, addAlreadyInCloudNotice: boolean): void {
+  const convId = op.conversationId;
+  const cpIdx = dev.copies.findIndex((c) => c.id === (op.copyId ?? convId));
+  if (cpIdx !== -1) {
+    const cp = dev.copies[cpIdx];
+    const baseLedger = op.pkg?.ledger ?? [];
+    const hasNewLocalRun = cp.running !== null || cp.ledger.some((m) => !baseLedger.includes(m));
+    if (!hasNewLocalRun) {
+      dev.copies.splice(cpIdx, 1);
+    } else {
+      cp.id = nextId(dev, 'cp');
+    }
+  }
+  withConversationSlot(dev, convId, () => {
+    if (now.deleted) {
+      dropCopyOfDeleted(dev);
+      return;
+    }
+    dev.knownDeleted = false;
+    dev.erased = false;
+    dev.copy = {
+      linked: true,
+      detached: false,
+      epoch: dev.epoch,
+      pairing: dev.pairing,
+      writable: now.writer === 'caller',
+      version: null,
+      locationRevision: now.locationRevision,
+      ledger: [...(op.pkg?.ledger ?? [])],
+      inputs: [],
+      run: null,
+      goal: Boolean(op.pkg?.goal),
+      goalMine: Boolean(op.pkg?.goal),
+      paused: now.paused,
+      installedPackage: null,
+      mirrorSent: false,
+      sent: [],
+    };
+    const attachedPacked = new Set(
+      (op.pkg?.rows ?? []).filter((r) => r.attachments).map((r) => r.messageId),
+    );
+    noteSeen(dev, ...(op.pkg?.ledger ?? []), ...packed(op));
+    noteSent(dev, packed(op), now.seq, 'waiting', attachedPacked);
+  });
+  if (addAlreadyInCloudNotice && !now.deleted) {
+    dev.notices.push(`alreadyInCloud:${convId}`);
+  }
+  pruneAttachmentCopies(dev);
+}
+
+function syncAuthoritativeOrder(dev: Device, authIds: string[]): void {
+  const dedupAuth = [...new Set(authIds)];
+  const authSet = new Set(dedupAuth);
+  dev.seenOrder = [...dedupAuth, ...dev.seenOrder.filter((id) => !authSet.has(id))];
+}
+
 /** The completed package becomes the copy: its message file, what it shows beside it, the goal and the handed inputs. */
 function installPackage(dev: Device, op: Op, now: Now): void {
   const content = op.content!;
   const deleteQueued = queueOps(dev).some((o) => o.kind === 'deleteConversation');
+  syncAuthoritativeOrder(dev, [
+    ...content.ledger,
+    ...content.manifest.map((g) => g.messageId),
+    ...[...content.inputs].sort((a, b) => a.position - b.position).map((i) => i.messageId),
+  ]);
   dev.copy = {
     linked: !now.deleted,
     detached: now.deleted,
@@ -927,6 +1371,7 @@ function installPackage(dev: Device, op: Op, now: Now): void {
     inputs: content.inputs.map((i) => ({ ...i })),
     run: null,
     goal: content.goal,
+    goalMine: content.goalMine ?? content.goal,
     paused: now.paused,
     installedPackage: content.packageVersion,
     mirrorSent: false,
@@ -949,20 +1394,6 @@ function finishRevoke(dev: Device, op: Op, result: 'neverSent' | 'neverReceived'
   }
   op.closed = true;
   if (messageId === null) return;
-  if (op.conversationId !== 'this') {
-    if (op.then === 'return' && notRun) {
-      const att = Boolean(target?.attach ?? op.attach) || Boolean(target?.hadIncompleteAttachments ?? op.hadIncompleteAttachments);
-      const complete = !att || hasLocalAttachment(dev, messageId);
-      if (att && !complete && !dev.cutOff.includes(messageId)) dev.cutOff.push(messageId);
-      const draft: Returned = { messageId, attachments: att, attachmentsComplete: complete, mayHaveRun: false };
-      const cp = dev.copies.find((c) => c.id === (op.copyId ?? target?.copyId ?? null));
-      if (cp) cp.returned = [draft, ...cp.returned];
-      else saveToCopy(dev, [], [draft], null, false);
-    } else if (!inSavedCopy(dev, messageId)) {
-      dev.attachmentCopies = dev.attachmentCopies.filter((x) => x.messageId !== messageId);
-    }
-    return;
-  }
   if (notRun && dev.copy) {
     dev.copy = {
       ...dev.copy,
@@ -992,9 +1423,10 @@ function finishRevoke(dev: Device, op: Op, result: 'neverSent' | 'neverReceived'
       if (!notRun) throw new Error(`the replaced task ${messageId} was taken by the server`);
       // The task is sent again with the changed files, under ids none of the earlier one used.
       forget(dev, messageId);
-      dev.attachmentCopies = dev.attachmentCopies.filter((x) => x.messageId !== messageId);
+      releaseAttachmentCopyIfUnused(dev, messageId, activeConvOf(dev));
       const fresh = nextId(dev, 'm');
       dev.lastMessageId = fresh;
+      noteSeen(dev, fresh);
       dev.localOriginals.push(fresh);
       dev.messages.push({ messageId: fresh, mark: 'sending', attachments: true, large: false });
       const task = openOp(dev, 'createTask', { messageId: fresh, attach: true });
@@ -1019,7 +1451,7 @@ function finishRevoke(dev: Device, op: Op, result: 'neverSent' | 'neverReceived'
       } else {
         dev.copy = null;
         dev.messages = [];
-        dev.attachmentCopies = dev.attachmentCopies.filter((x) => x.messageId !== messageId);
+        releaseAttachmentCopyIfUnused(dev, messageId, activeConvOf(dev));
       }
       return;
     }
@@ -1032,7 +1464,7 @@ function finishRevoke(dev: Device, op: Op, result: 'neverSent' | 'neverReceived'
       }
       if (notRun) {
         forget(dev, messageId);
-        dev.attachmentCopies = dev.attachmentCopies.filter((x) => x.messageId !== messageId);
+        releaseAttachmentCopyIfUnused(dev, messageId, activeConvOf(dev));
       } else if (op.sourceKind === 'create') {
         if (now && !now.deleted && now.writer !== 'none') {
           linkCloudCopy(dev, now);
@@ -1095,15 +1527,16 @@ type Driven = { changed: boolean; opId: string | null; request: Request | null }
 /** Writes the next request of the head record of any conversation queue, or completes a step that needs no request. */
 export function drive(dev: Device): Driven {
   const nothing: Driven = { changed: false, opId: null, request: null };
-  const mainOp = headOp(dev);
-  const spawned = spawnedOps(dev);
-  const spawnedHeads = spawned
-    .filter((o) => o.kind !== 'revoke')
-    .map((o) => revokeOf(dev, o) ?? o);
-  const standaloneRevokes = spawned.filter((o) => o.kind === 'revoke' && o.targetOp === null);
-  const candidates = [...(mainOp ? [mainOp] : []), ...spawnedHeads, ...standaloneRevokes];
-  for (const op of candidates) {
-    const res = driveOne(dev, op);
+  const convIds: string[] = ['this'];
+  for (const o of dev.ops) {
+    if (!o.closed && o.conversationId !== 'this' && !convIds.includes(o.conversationId)) {
+      convIds.push(o.conversationId);
+    }
+  }
+  for (const cid of convIds) {
+    const op = headOp(dev, cid);
+    if (!op) continue;
+    const res = withConversationSlot(dev, cid, () => driveOne(dev, op));
     if (res.changed) return res;
   }
   return nothing;
@@ -1112,7 +1545,8 @@ export function drive(dev: Device): Driven {
 function driveOne(dev: Device, op: Op): Driven {
   const nothing: Driven = { changed: false, opId: null, request: null };
   if (!onLine(dev, op)) return nothing;
-  const send = (request: Request): Driven => ({ changed: true, opId: op.id, request });
+  const cid = op.conversationId;
+  const send = (request: Request): Driven => ({ changed: true, opId: op.id, request: withConv(cid, request) });
   const local: Driven = { changed: true, opId: op.id, request: null };
   if (op.conclusion) {
     // The conclusion was saved and the application closed before the record's own steps (D16): what the
@@ -1121,7 +1555,6 @@ function driveOne(dev: Device, op: Op): Driven {
     return send({
       kind: 'result',
       requestId: 'requestId' in saved ? saved.requestId : '',
-      ...(op.conversationId !== 'this' ? { conversationId: op.conversationId } : {}),
       messageId: 'messageId' in saved ? saved.messageId : null,
     });
   }
@@ -1132,7 +1565,6 @@ function driveOne(dev: Device, op: Op): Driven {
     return send({
       kind: 'uploadBegin',
       beginRequestId: op.beginRequestId!,
-      ...(op.conversationId !== 'this' ? { conversationId: op.conversationId } : {}),
       messageId,
     });
   };
@@ -1145,7 +1577,6 @@ function driveOne(dev: Device, op: Op): Driven {
       return send({
         kind: 'create',
         requestId: op.requestId,
-        ...(op.conversationId !== 'this' ? { conversationId: op.conversationId } : {}),
         messageId: op.messageId!,
         digest: op.messageId!,
         attachments: op.attach,
@@ -1177,22 +1608,90 @@ function driveOne(dev: Device, op: Op): Driven {
       const uploads = op.folder || op.attach;
       if (uploads && !op.uploaded) return upload(null);
       if (op.pkg === null) {
-        // One write: the package is saved, the held inputs move into the record, the copy turns read-only.
-        const rows = dev.held.filter((h) => h.state === 'held');
-        for (const h of rows) {
-          if (h.attachments && h.files && !hasCopy(dev, h.messageId)) keepCopy(dev, h.messageId);
+        if (op.copyId !== null) {
+          const cp = dev.copies.find((c) => c.id === op.copyId);
+          if (!cp) return nothing;
+          op.savedDrafts = cp.returned.map((r) => ({ ...r }));
+          const rows: Held[] = cp.returned.map((r) => {
+            const attach = r.attachments && r.attachmentsComplete && hasLocalAttachment(dev, r.messageId);
+            if (attach && !hasCopy(dev, r.messageId)) keepCopy(dev, r.messageId);
+            return {
+              messageId: r.messageId,
+              state: 'held',
+              auto: true,
+              acknowledged: true,
+              registered: false,
+              finalized: false,
+              handoff: null,
+              attachments: attach,
+              files: true,
+              line: null,
+            };
+          });
+          cp.returned = [];
+          op.pkg = {
+            digest: `pkg:${op.id}`,
+            rows,
+            ledger: [...cp.ledger],
+            goal: cp.goalPaused,
+            locationRevision: 0,
+            wasLinked: false,
+          };
+        } else {
+          // One write: the package is saved, local drafts and held inputs move into the record, the copy turns read-only.
+          const unlinked = !dev.copy?.linked;
+          const heldRows = dev.held.filter((h) => h.state === 'held');
+          const extraRows: Held[] = [];
+          if (unlinked) {
+            const notRunMsgs = dev.messages.filter((m) => m.mark === 'notRun');
+            op.notRunIds = notRunMsgs.map((m) => m.messageId);
+            for (const m of notRunMsgs) {
+              const attach = m.attachments && hasLocalAttachment(dev, m.messageId);
+              if (attach && !hasCopy(dev, m.messageId)) keepCopy(dev, m.messageId);
+              extraRows.push({
+                messageId: m.messageId,
+                state: 'held',
+                auto: true,
+                acknowledged: true,
+                registered: false,
+                finalized: false,
+                handoff: null,
+                attachments: attach,
+                files: true,
+                line: null,
+              });
+              m.mark = 'cloud';
+            }
+          }
+          for (const h of heldRows) {
+            if (h.attachments && h.files && !hasCopy(dev, h.messageId)) keepCopy(dev, h.messageId);
+            if (!(dev.copy?.ledger ?? []).includes(h.messageId) && dev.messages.find((m) => m.messageId === h.messageId)?.mark === 'local') {
+              mark(dev, h.messageId, 'cloud');
+            }
+          }
+          dev.held = dev.held.filter((h) => h.state !== 'held');
+          const combined = [...heldRows.map((h) => ({ ...h })), ...extraRows];
+          if (dev.seenOrder.length > 0 && combined.length > 1) {
+            combined.sort((a, b) => {
+              const pa = dev.seenOrder.indexOf(a.messageId);
+              const pb = dev.seenOrder.indexOf(b.messageId);
+              if (pa !== -1 && pb !== -1) return pa - pb;
+              if (pa !== -1) return -1;
+              if (pb !== -1) return 1;
+              return 0;
+            });
+          }
+          op.pkg = {
+            digest: `pkg:${op.id}`,
+            rows: combined,
+            ledger: [...(dev.copy?.ledger ?? [])],
+            goal: dev.copy?.goal ?? false,
+            locationRevision: dev.copy?.locationRevision ?? 0,
+            wasLinked: dev.copy?.linked ?? false,
+          };
+          if (dev.copy) dev.copy = { ...dev.copy, linked: true, detached: false, writable: false, epoch: op.epoch, pairing: op.pairing };
+          refreshOtherConversation(dev);
         }
-        dev.held = dev.held.filter((h) => h.state !== 'held');
-        op.pkg = {
-          digest: `pkg:${op.id}`,
-          rows: rows.map((h) => ({ ...h })),
-          ledger: [...(dev.copy?.ledger ?? [])],
-          goal: dev.copy?.goal ?? false,
-          locationRevision: dev.copy?.locationRevision ?? 0,
-          wasLinked: dev.copy?.linked ?? false,
-        };
-        if (dev.copy) dev.copy = { ...dev.copy, linked: true, detached: false, writable: false, epoch: op.epoch, pairing: op.pairing };
-        refreshOtherConversation(dev);
       }
       op.state = 'asked';
       op.asked = true;
@@ -1256,7 +1755,6 @@ function driveOne(dev: Device, op: Op): Driven {
         return send({
           kind: 'revokeInput',
           requestId: op.requestId,
-          ...(op.conversationId !== 'this' ? { conversationId: op.conversationId } : {}),
           messageId: op.messageId!,
           sourceKind: op.sourceKind!,
           sourceRequestId: op.targetRequestId!,
@@ -1323,6 +1821,10 @@ export function noteUnpaired(dev: Device): void {
   dev.unpaired = true;
   dev.reading = null;
   dev.listed = null;
+  for (const sl of Object.values(dev.extra)) {
+    sl.reading = null;
+    sl.listed = null;
+  }
   if (!wasUnpaired) onLineChange(dev);
 }
 
@@ -1334,7 +1836,7 @@ export function saveConclusion(dev: Device, opId: string, request: Request, answ
   const op = dev.ops.find((o) => o.id === opId);
   if (!op || op.closed || !onLine(dev, op) || answer.type !== 'ok' || op.conclusion) return false;
   if (op.kind !== 'revoke' && revokeOf(dev, op)) return false;
-  noteNewest(dev, answer.now);
+  withConversationSlot(dev, op.conversationId, () => noteNewest(dev, answer.now));
   op.conclusion = { request, answer };
   return true;
 }
@@ -1346,13 +1848,15 @@ export function onAnswer(dev: Device, opId: string, request: Request, answer: An
     noteUnpaired(dev);
     return null;
   }
-  const result = onAnswerInner(dev, op, opId, request, answer);
-  refreshOtherConversation(dev);
-  return result;
+  return withConversationSlot(dev, op.conversationId, () => {
+    const result = onAnswerInner(dev, op, opId, request, answer);
+    refreshOtherConversation(dev);
+    return result;
+  });
 }
 
 function onAnswerInner(dev: Device, op: Op, opId: string, request: Request, answer: Answer): string | null {
-  if (op.conversationId === 'this' && (answer.type === 'ok' || answer.type === 'result')) noteNewest(dev, answer.now);
+  if (answer.type === 'ok' || answer.type === 'result') noteNewest(dev, answer.now);
   if (answer.type === 'result' && op.conclusion) {
     // The saved conclusion is handled as its answer, with the conversation as it is now.
     const saved = op.conclusion;
@@ -1472,23 +1976,6 @@ function onAnswerInner(dev: Device, op: Op, opId: string, request: Request, answ
   switch (op.kind) {
     case 'createTask': {
       if (request.kind !== 'create' || op.state !== 'asked') return null;
-      if (op.conversationId !== 'this') {
-        if (outcome.result === 'accepted' && !now.deleted) {
-          if (op.messageId && !inSavedCopy(dev, op.messageId)) {
-            dev.attachmentCopies = dev.attachmentCopies.filter((x) => x.messageId !== op.messageId);
-          }
-        } else if (op.messageId) {
-          const att = op.attach || Boolean(op.hadIncompleteAttachments);
-          const complete = !att || hasLocalAttachment(dev, op.messageId);
-          if (att && !complete && !dev.cutOff.includes(op.messageId)) dev.cutOff.push(op.messageId);
-          const draft: Returned = { messageId: op.messageId, attachments: att, attachmentsComplete: complete, mayHaveRun: false };
-          const cp = dev.copies.find((c) => c.id === op.copyId);
-          if (cp) cp.returned = [draft, ...cp.returned];
-          else saveToCopy(dev, [], [draft], null, false);
-        }
-        op.closed = true;
-        return null;
-      }
       const ran = answer.input !== null && hasPermit(answer.input);
       if (outcome.result === 'accepted' && !now.deleted) {
         linkCloudCopy(dev, now);
@@ -1520,7 +2007,6 @@ function onAnswerInner(dev: Device, op: Op, opId: string, request: Request, answ
       if (request.kind !== 'resendInterrupted' || op.state !== 'asked') return null;
       if (outcome.result === 'accepted' && op.messageId) {
         forget(dev, op.targetRequestId);
-        dev.attachmentCopies = dev.attachmentCopies.filter((x) => x.messageId !== op.targetRequestId);
         dev.messages.push({ messageId: op.messageId, mark: 'cloud', attachments: op.attach, large: op.large });
         if (dev.copy) {
           dev.copy = {
@@ -1532,10 +2018,12 @@ function onAnswerInner(dev: Device, op: Op, opId: string, request: Request, answ
         noteSent(dev, [op.messageId], now.seq, 'message');
       }
       op.closed = true;
+      releaseAttachmentCopyIfUnused(dev, op.targetRequestId, activeConvOf(dev));
       return null;
     }
     case 'dropInterrupted': {
       if (request.kind !== 'dropInterrupted' || op.state !== 'asked') return null;
+      const shouldReleaseDrop = outcome.result === 'accepted' && op.messageId !== null && op.then !== 'return';
       if (outcome.result === 'accepted' && op.messageId) {
         if (dev.copy) {
           dev.copy = {
@@ -1548,17 +2036,22 @@ function onAnswerInner(dev: Device, op: Op, opId: string, request: Request, answ
           toReturned(dev, op.messageId, op.attach);
         } else {
           forget(dev, op.messageId);
-          dev.attachmentCopies = dev.attachmentCopies.filter((x) => x.messageId !== op.messageId);
         }
       } else if (op.then === 'return' && op.messageId) {
         forget(dev, op.messageId);
       }
       op.closed = true;
+      if (shouldReleaseDrop) releaseAttachmentCopyIfUnused(dev, op.messageId, activeConvOf(dev));
       return null;
     }
     case 'toCloud': {
       if (request.kind !== 'toCloud' || op.state !== 'asked') return null;
       if (outcome.result === 'accepted') {
+        if (op.copyId !== null) {
+          op.closed = true;
+          promoteSavedCopyToCloudSlot(dev, op, now, false);
+          return null;
+        }
         if (now.deleted) dropCopyOfDeleted(dev);
         else if (dev.copy) {
           dev.copy = {
@@ -1569,7 +2062,10 @@ function onAnswerInner(dev: Device, op: Op, opId: string, request: Request, answ
             paused: now.paused,
           };
         }
-        if (!now.deleted) noteSent(dev, packed(op), now.seq, 'waiting');
+        if (!now.deleted) {
+          const attachedPacked = new Set((op.pkg?.rows ?? []).filter((r) => r.attachments).map((r) => r.messageId));
+          noteSent(dev, packed(op), now.seq, 'waiting', attachedPacked);
+        }
         op.closed = true;
       } else {
         restoreAfterToCloud(dev, op, now);
@@ -1601,11 +2097,44 @@ function onAnswerInner(dev: Device, op: Op, opId: string, request: Request, answ
         return null;
       }
       if (request.kind === 'revokeHandoff') {
+        if (op.copyId !== null) {
+          if (outcome.target === 'accepted') {
+            const pkgSource = target ?? op;
+            if (target) target.closed = true;
+            op.closed = true;
+            promoteSavedCopyToCloudSlot(dev, pkgSource, now, true);
+          } else {
+            if (target && !target.closed) {
+              restoreAfterToCloud(dev, target, now);
+            } else if (op.resolved === 'offlineCancelToCloud') {
+              const cp = dev.copies.find((c) => c.id === op.copyId);
+              if (cp && op.savedDrafts) {
+                for (const r of cp.returned) {
+                  const orig = op.savedDrafts.find((sd) => sd.messageId === r.messageId);
+                  if (orig) {
+                    r.mayHaveRun = orig.mayHaveRun;
+                    if (orig.sourceConversationId !== undefined) r.sourceConversationId = orig.sourceConversationId;
+                    else delete r.sourceConversationId;
+                  }
+                }
+              }
+            }
+            op.closed = true;
+            pruneAttachmentCopies(dev);
+          }
+          return null;
+        }
         if (target && !target.closed) {
           if (outcome.target === 'accepted') {
             if (now.deleted) dropCopyOfDeleted(dev);
-            else if (dev.copy) dev.copy = { ...dev.copy, linked: true, writable: now.writer === 'caller', locationRevision: now.locationRevision };
-            if (!now.deleted) noteSent(dev, packed(target), now.seq, 'waiting');
+            else {
+              if (dev.copy) dev.copy = { ...dev.copy, linked: true, writable: now.writer === 'caller', locationRevision: now.locationRevision };
+              dev.notices.push(`alreadyInCloud:${op.conversationId}`);
+            }
+            if (!now.deleted) {
+              const attachedPacked = new Set((target.pkg?.rows ?? []).filter((r) => r.attachments).map((r) => r.messageId));
+              noteSent(dev, packed(target), now.seq, 'waiting', attachedPacked);
+            }
             target.closed = true;
           } else {
             restoreAfterToCloud(dev, target, now);
@@ -1654,7 +2183,7 @@ function inCloudCopy(dev: Device): boolean {
 
 function localWorkOpen(dev: Device): boolean {
   return (
-    dev.held.some((h) => h.state !== 'held') ||
+    allSlotsOf(dev).some(([, sl]) => sl.held.some((h) => h.state !== 'held')) ||
     dev.ops.some((o) => !o.closed && o.kind === 'localRun') ||
     dev.copies.some((cp) => cp.running !== null)
   );
@@ -1662,6 +2191,15 @@ function localWorkOpen(dev: Device): boolean {
 
 /** An action of the user or of this computer alone. Returns false, with the device untouched, when it is not available. */
 export function act(dev: Device, action: Action, mayCreate: boolean): boolean {
+  const convId = 'conversationId' in action && action.conversationId !== undefined ? action.conversationId : 'this';
+  const isSavedCopyAction =
+    action.t === 'toCloud' ||
+    action.t === 'cancelToCloud' ||
+    action.t === 'deleteCopy' ||
+    ((action.t === 'sendReturned' || action.t === 'dropReturned') && !(dev.extra[convId]?.returned.length));
+  if (convId !== 'this' && !(isSavedCopyAction && dev.copies.some((cp) => cp.id === convId))) {
+    return withConversationSlot(dev, convId, () => actOn(dev, action, false));
+  }
   return actOn(dev, action, mayCreate);
 }
 
@@ -1685,14 +2223,17 @@ function actOn(dev: Device, action: Action, mayCreate: boolean): boolean {
     'saveBackup',
     'backupWritten',
     'retryUpload',
+    'runHere',
+    'returnInput',
   ];
   if (dev.conn === 'away' && !here.includes(action.t)) return false;
   // While disconnected, position changes, stops, deletes and server-side input revokes are disabled; new tasks,
   // follow-ups on a current cloud copy, local unsent returns, saved-copy actions and informed local runs remain available.
-  const offline = [...here, 'create', 'followUp', 'runHere', 'returnOp'];
+  const offline = [...here, 'create', 'followUp', 'returnOp', 'cancelMove'];
   if (dev.conn === 'off' && !offline.includes(action.t)) return false;
   switch (action.t) {
     case 'create': {
+      if (activeConvOf(dev) !== 'this') return false;
       const staleReadOnly = dev.copy !== null && dev.copy.linked && !dev.copy.writable && !copyCurrent(dev);
       if (
         !mayCreate ||
@@ -1701,6 +2242,7 @@ function actOn(dev: Device, action: Action, mayCreate: boolean): boolean {
         openOps(dev).some((o) => o.conversationId === 'this') ||
         dev.messages.length > 0 ||
         dev.epoch === null ||
+        dev.epoch < 0 ||
         dev.unpaired
       ) {
         return false;
@@ -1713,12 +2255,12 @@ function actOn(dev: Device, action: Action, mayCreate: boolean): boolean {
         reconcileReadOnlyCopy(dev, dev.otherCopy, null);
         dev.otherCopy = null;
       }
-      reconcilePendingServerInputs(dev, null);
       dev.erased = false;
       dev.knownDeleted = false;
       const attach = action.attach ?? false;
       const messageId = nextId(dev, 'm');
       dev.lastMessageId = messageId;
+      noteSeen(dev, messageId);
       if (attach) dev.localOriginals.push(messageId);
       dev.messages.push({ messageId, mark: 'sending', attachments: attach, large: false });
       const op = openOp(dev, 'createTask', { messageId, attach });
@@ -1733,6 +2275,7 @@ function actOn(dev: Device, action: Action, mayCreate: boolean): boolean {
       const large = action.large ?? false;
       const messageId = nextId(dev, 'm');
       dev.lastMessageId = messageId;
+      noteSeen(dev, messageId);
       if (action.attach) dev.localOriginals.push(messageId);
       dev.messages.push({ messageId, mark: 'sending', attachments: action.attach, large });
       const op = openOp(dev, 'followUp', { messageId, attach: action.attach, large });
@@ -1743,7 +2286,7 @@ function actOn(dev: Device, action: Action, mayCreate: boolean): boolean {
       return true;
     }
     case 'runHere': {
-      const target = queue.find((o) => o.kind === 'createTask');
+      const target = queue.find((o) => o.kind === 'createTask' && !(o.resolved === 'runHere' && !o.asked));
       if (target) {
         if (revokeOf(dev, target) || target.resolved !== null || !sameLine(dev, target)) return false;
         if (dev.conn === 'home') {
@@ -1778,7 +2321,9 @@ function actOn(dev: Device, action: Action, mayCreate: boolean): boolean {
       }
       // A message still in a linked cloud conversation stays there as an input the server may hand over: it is taken back with returnInput.
       const offered = dev.messages.find((m) => m.mark === 'notRun');
-      if (!offered || dev.copy?.linked || localWorkOpen(dev)) return false;
+      if (!offered || dev.copy?.linked || localWorkOpen(dev) || queue.some((o) => o.kind === 'toCloud' || o.kind === 'deleteConversation')) {
+        return false;
+      }
       dev.copy = dev.copy ?? ownCopy();
       offered.mark = 'local';
       openOp(dev, 'localRun', { messageId: offered.messageId, state: 'permit', epoch: dev.epoch ?? 0, pairing: dev.pairing, basis: dev.epoch });
@@ -1792,9 +2337,13 @@ function actOn(dev: Device, action: Action, mayCreate: boolean): boolean {
       return true;
     }
     case 'returnOp': {
-      const target = queue.find((o) => o.kind === 'followUp' && !revokeOf(dev, o) && o.resolved === null);
+      const canReturnLocally = (o: Op): boolean => (!o.asked && !o.published) || (o.state === 'refused' && !o.published);
+      const target =
+        dev.conn === 'home'
+          ? queue.find((o) => o.kind === 'followUp' && !revokeOf(dev, o) && o.resolved === null)
+          : queue.find((o) => o.kind === 'followUp' && !revokeOf(dev, o) && o.resolved === null && canReturnLocally(o));
       if (!target || !target.messageId || !sameLine(dev, target)) return false;
-      if ((!target.asked && !target.published) || (target.state === 'refused' && !target.published)) {
+      if (canReturnLocally(target)) {
         toReturned(dev, target.messageId);
         target.closed = true;
         return true;
@@ -1805,12 +2354,24 @@ function actOn(dev: Device, action: Action, mayCreate: boolean): boolean {
       return true;
     }
     case 'returnInput': {
-      if (dev.knownDeleted || !copyCurrent(dev) || !dev.copy!.linked) return false;
-      const shown = dev.copy!.inputs.find((i) => i.messageId === action.messageId);
+      if (!dev.copy?.linked) {
+        const onlyUploadCleanupOps = queue.every(
+          (o) =>
+            (o.kind === 'createTask' && o.resolved === 'runHere' && !o.asked) ||
+            (o.kind === 'revoke' && o.resolved === 'offlineRunHere'),
+        );
+        if ((!onlyUploadCleanupOps && queue.length > 0) || localWorkOpen(dev)) return false;
+        const offered = dev.messages.find((m) => m.messageId === action.messageId && m.mark === 'notRun');
+        if (!offered || dev.returned.some((r) => r.messageId === action.messageId)) return false;
+        toReturned(dev, action.messageId, offered.attachments);
+        return true;
+      }
+      if (dev.conn !== 'home' || dev.knownDeleted || !copyCurrent(dev)) return false;
+      const shown = dev.copy.inputs.find((i) => i.messageId === action.messageId);
       if (!shown || !shown.content) return false;
       if (dev.returned.some((r) => r.messageId === action.messageId)) return false;
       if (shown.state === 'interrupted') {
-        if (!inCloudCopy(dev) || blocksSending(dev) || dev.conn !== 'home') return false;
+        if (!inCloudCopy(dev) || blocksSending(dev)) return false;
         if (queue.some((o) => o.targetRequestId === action.messageId || o.messageId === action.messageId)) return false;
         const haveLocal = !shown.attachments || hasLocalAttachment(dev, action.messageId);
         if (!dev.messages.some((m) => m.messageId === action.messageId)) {
@@ -1833,7 +2394,7 @@ function actOn(dev: Device, action: Action, mayCreate: boolean): boolean {
         dev.messages.push({ messageId: action.messageId, mark: 'cloud', attachments: shown.attachments, large: shown.large });
       }
       if (shown.wasInterrupted) {
-        if (!inCloudCopy(dev) || dev.conn !== 'home') return false;
+        if (!inCloudCopy(dev)) return false;
         openOp(dev, 'dropInterrupted', {
           messageId: action.messageId,
           then: 'return',
@@ -1863,6 +2424,7 @@ function actOn(dev: Device, action: Action, mayCreate: boolean): boolean {
       if (queue.some((o) => o.targetRequestId === action.messageId || o.messageId === action.messageId)) return false;
       const messageId = nextId(dev, 'm');
       dev.lastMessageId = messageId;
+      noteSeen(dev, messageId);
       openOp(dev, 'resendInterrupted', {
         messageId,
         targetRequestId: action.messageId,
@@ -1902,7 +2464,7 @@ function actOn(dev: Device, action: Action, mayCreate: boolean): boolean {
         dev.messages = [];
         dev.held = [];
         dev.returned = [];
-        dev.attachmentCopies = dev.attachmentCopies.filter((x) => keepsSavedAttachment(dev, x.messageId));
+        pruneAttachmentCopies(dev, activeConvOf(dev));
         return true;
       }
       if (dev.copy.linked && !copyCurrent(dev)) return false;
@@ -1919,6 +2481,41 @@ function actOn(dev: Device, action: Action, mayCreate: boolean): boolean {
       return true;
     }
     case 'toCloud': {
+      if (action.conversationId !== undefined && action.conversationId !== 'this') {
+        const cp = dev.copies.find((c) => c.id === action.conversationId);
+        if (cp) {
+          if (
+            dev.conn !== 'home' ||
+            dev.unpaired ||
+            dev.epoch === null ||
+            cp.running !== null ||
+            localWorkOpen(dev) ||
+            queueOps(dev, cp.id).length > 0 ||
+            (cp.ledger.length === 0 && cp.returned.length === 0 && !cp.goalPaused)
+          ) {
+            return false;
+          }
+          let attach = false;
+          for (const r of cp.returned) {
+            if (r.attachments && r.attachmentsComplete && hasLocalAttachment(dev, r.messageId)) {
+              attach = true;
+              if (!hasCopy(dev, r.messageId)) keepCopy(dev, r.messageId);
+            }
+          }
+          const idAlreadyUsed =
+            dev.extra[cp.id] !== undefined ||
+            dev.ops.some((o) => o.closed && o.kind === 'toCloud' && o.asked && o.conversationId === cp.id);
+          const handoffConvId = idAlreadyUsed ? nextId(dev, 'cp') : cp.id;
+          const op = openOp(dev, 'toCloud', {
+            conversationId: handoffConvId,
+            copyId: cp.id,
+            folder: action.folder,
+            attach,
+          });
+          if (action.folder || attach) op.beginRequestId = nextId(dev, 'u');
+          return true;
+        }
+      }
       // A detached copy is another conversation, which this model does not follow.
       const copy = dev.copy;
       if (!copy || !copy.writable || copy.detached || dev.knownDeleted || queue.length > 0 || localWorkOpen(dev) || dev.epoch === null || dev.unpaired) return false;
@@ -1926,88 +2523,89 @@ function actOn(dev: Device, action: Action, mayCreate: boolean): boolean {
       // Held inputs are handed to the cloud only after the server has confirmed receipt of every handover (§2.1.1).
       const rows = dev.held.filter((h) => h.state === 'held');
       if (!rows.every((h) => ready(h) && h.acknowledged) || unacknowledged(dev).length > 0) return false;
-      const attach = rows.some((h) => h.attachments);
+      if (!copy.linked) {
+        for (const m of dev.messages) {
+          if (m.mark !== 'notRun') continue;
+          const oldId = m.messageId;
+          const freshId = nextId(dev, 'm');
+          m.messageId = freshId;
+          dev.lastMessageId = freshId;
+          const seenIdx = dev.seenOrder.indexOf(oldId);
+          if (seenIdx !== -1) dev.seenOrder[seenIdx] = freshId;
+          else dev.seenOrder.push(freshId);
+          if (m.attachments && hasLocalAttachment(dev, oldId)) {
+            if (!hasCopy(dev, freshId)) keepCopy(dev, freshId);
+            releaseAttachmentCopyIfUnused(dev, oldId);
+          }
+        }
+      }
+      const notRunAttach =
+        !copy.linked && dev.messages.some((m) => m.mark === 'notRun' && m.attachments && hasLocalAttachment(dev, m.messageId));
+      const attach = rows.some((h) => h.attachments) || notRunAttach;
       const op = openOp(dev, 'toCloud', { folder: action.folder, attach });
       if (action.folder || attach) op.beginRequestId = nextId(dev, 'u');
       return true;
     }
     case 'cancelToCloud': {
-      const target = queue.find((o) => o.kind === 'toCloud');
-      if (target && !revokeOf(dev, target) && target.resolved === null && onLine(dev, target)) {
-        if (!target.asked) {
-          giveUpUpload(dev, target);
-          target.closed = true;
+      if (action.conversationId === undefined || action.conversationId === activeConvOf(dev)) {
+        const target = queue.find((o) => o.kind === 'toCloud' && o.copyId === null);
+        if (target && !revokeOf(dev, target) && target.resolved === null && (!target.asked ? sameLine(dev, target) : onLine(dev, target))) {
+          if (!target.asked) {
+            undoPackage(dev, target);
+            return true;
+          }
+          openOp(dev, 'revoke', { targetOp: target.id, targetKind: 'toCloud', targetRequestId: target.requestId, epoch: target.epoch, pairing: target.pairing, basis: target.epoch });
           return true;
         }
-        openOp(dev, 'revoke', { targetOp: target.id, targetKind: 'toCloud', targetRequestId: target.requestId, epoch: target.epoch, pairing: target.pairing, basis: target.epoch });
-        return true;
       }
-      const spawned = spawnedOps(dev).find(
-        (o) => o.kind === 'createTask' && o.resolved === null && (onLine(dev, o) ? !revokeOf(dev, o) : true),
+      const copyOp = allQueueOps(dev).find(
+        (o) =>
+          o.kind === 'toCloud' &&
+          o.copyId !== null &&
+          o.resolved === null &&
+          (action.conversationId === undefined || o.conversationId === action.conversationId) &&
+          (onLine(dev, o) ? !revokeOf(dev, o) : true),
       );
-      if (!spawned) return false;
-      if (!spawned.asked) {
-        giveUpUpload(dev, spawned);
-        if (spawned.messageId !== null) {
-          const att = spawned.attach || Boolean(spawned.hadIncompleteAttachments);
-          const complete = !att || hasLocalAttachment(dev, spawned.messageId);
-          if (att && !complete && !dev.cutOff.includes(spawned.messageId)) dev.cutOff.push(spawned.messageId);
-          const draft: Returned = { messageId: spawned.messageId, attachments: att, attachmentsComplete: complete, mayHaveRun: false };
-          const cp = dev.copies.find((c) => c.id === spawned.copyId);
-          if (cp) cp.returned = [draft, ...cp.returned];
-          else saveToCopy(dev, [], [draft], null, false);
-        }
-        spawned.closed = true;
+      if (!copyOp) return false;
+      if (!copyOp.asked) {
+        undoPackage(dev, copyOp);
         return true;
       }
-      if (onLine(dev, spawned)) {
+      if (onLine(dev, copyOp)) {
         openOp(dev, 'revoke', {
-          conversationId: spawned.conversationId,
-          copyId: spawned.copyId,
-          targetOp: spawned.id,
-          targetKind: 'input',
-          targetRequestId: spawned.requestId,
-          sourceKind: 'create',
-          messageId: spawned.messageId,
-          mode: 'ifNotCommitted',
-          then: 'return',
-          attach: spawned.attach,
-          ...(spawned.hadIncompleteAttachments ? { hadIncompleteAttachments: true } : {}),
-          uploaded: true,
-          epoch: spawned.epoch,
-          pairing: spawned.pairing,
-          basis: spawned.epoch,
+          conversationId: copyOp.conversationId,
+          copyId: copyOp.copyId,
+          targetOp: copyOp.id,
+          targetKind: 'toCloud',
+          targetRequestId: copyOp.requestId,
+          epoch: copyOp.epoch,
+          pairing: copyOp.pairing,
+          basis: copyOp.epoch,
         });
         return true;
       }
-      const existingRev = revokeOf(dev, spawned);
+      const existingRev = revokeOf(dev, copyOp);
       if (existingRev) existingRev.closed = true;
-      if (spawned.messageId !== null) {
-        const att = spawned.attach || Boolean(spawned.hadIncompleteAttachments);
-        const complete = !att || hasLocalAttachment(dev, spawned.messageId);
-        if (att && !complete && !dev.cutOff.includes(spawned.messageId)) dev.cutOff.push(spawned.messageId);
-        const draft: Returned = { messageId: spawned.messageId, attachments: att, attachmentsComplete: complete, mayHaveRun: true };
-        const cp = dev.copies.find((c) => c.id === spawned.copyId);
-        if (cp) cp.returned = [draft, ...cp.returned];
-        else saveToCopy(dev, [], [draft], null, false);
+      const cp = dev.copies.find((c) => c.id === copyOp.copyId);
+      const restored = restoreSavedCopyHandoffDrafts(dev, cp, copyOp, true);
+      if (!cp && (restored.length > 0 || (copyOp.pkg?.ledger.length ?? 0) > 0 || Boolean(copyOp.pkg?.goal))) {
+        saveToCopy(dev, [...(copyOp.pkg?.ledger ?? [])], restored, null, Boolean(copyOp.pkg?.goal));
       }
-      spawned.resolved = 'cancelled';
-      spawned.closed = true;
-      if (sameLine(dev, spawned)) {
+      copyOp.resolved = 'cancelled';
+      copyOp.closed = true;
+      if (sameLine(dev, copyOp)) {
         openOp(dev, 'revoke', {
-          conversationId: spawned.conversationId,
-          copyId: spawned.copyId,
+          conversationId: copyOp.conversationId,
+          copyId: copyOp.copyId,
           targetOp: null,
-          targetKind: 'input',
-          targetRequestId: spawned.requestId,
-          sourceKind: 'create',
-          messageId: spawned.messageId,
-          mode: 'ifNotCommitted',
-          then: 'none',
-          resolved: 'offlineCancelSpawned',
-          epoch: spawned.epoch,
-          pairing: spawned.pairing,
-          basis: spawned.epoch,
+          targetKind: 'toCloud',
+          targetRequestId: copyOp.requestId,
+          pkg: copyOp.pkg,
+          savedDrafts: copyOp.savedDrafts,
+          resolved: 'offlineCancelToCloud',
+          epoch: copyOp.epoch,
+          pairing: copyOp.pairing,
+          basis: copyOp.epoch,
         });
       }
       return true;
@@ -2019,7 +2617,7 @@ function actOn(dev: Device, action: Action, mayCreate: boolean): boolean {
     }
     case 'cancelMove': {
       const target = queue.find((o) => o.kind === 'toDevice');
-      if (!target || target.state === 'concluded' || revokeOf(dev, target) || target.resolved !== null || !onLine(dev, target)) return false;
+      if (!target || target.state === 'concluded' || revokeOf(dev, target) || target.resolved !== null || (!onLine(dev, target) && !(!target.asked && sameLine(dev, target)))) return false;
       if (!target.asked) {
         target.closed = true;
         return true;
@@ -2054,17 +2652,24 @@ function actOn(dev: Device, action: Action, mayCreate: boolean): boolean {
       // On the handover's live data line, receipt is confirmed to the server before an input is returned or dropped (§2.1.1).
       const row = dev.held.find((h) => h.state === 'held' && ready(h) && h.acknowledged);
       if (!row) return false;
+      if (row.attachments && row.files && !hasCopy(dev, row.messageId)) keepCopy(dev, row.messageId);
       dev.held = dev.held.filter((h) => h !== row);
       dev.returned.push({ messageId: row.messageId, attachments: row.attachments, attachmentsComplete: ready(row), mayHaveRun: false });
+      if (!(dev.copy?.ledger ?? []).includes(row.messageId)) {
+        forget(dev, row.messageId);
+      }
       return true;
     }
     case 'sendReturned': {
-      const row = dev.returned[0];
+      const targetSavedCopy =
+        action.conversationId !== undefined && dev.copies.some((c) => c.id === action.conversationId);
+      const row = targetSavedCopy ? undefined : dev.returned[0];
       if (row) {
         if (action.to !== 'local' && inCloudCopy(dev) && !blocksSending(dev) && dev.conn !== 'away') {
           dev.returned = dev.returned.slice(1);
           const messageId = nextId(dev, 'm');
           dev.lastMessageId = messageId;
+          noteSeen(dev, messageId);
           const attach = row.attachments && row.attachmentsComplete;
           dev.messages.push({ messageId, mark: 'sending', attachments: attach, large: false });
           const op = openOp(dev, 'followUp', { messageId, attach });
@@ -2072,11 +2677,11 @@ function actOn(dev: Device, action: Action, mayCreate: boolean): boolean {
             op.beginRequestId = nextId(dev, 'u');
             keepCopy(dev, messageId);
           }
+          releaseAttachmentCopyIfUnused(dev, row.messageId);
           return true;
         }
         const copy = dev.copy;
         if (
-          action.to !== 'cloud' &&
           copy !== null &&
           copy.writable &&
           (!copy.linked || copyCurrent(dev)) &&
@@ -2085,7 +2690,9 @@ function actOn(dev: Device, action: Action, mayCreate: boolean): boolean {
           dev.returned = dev.returned.slice(1);
           const messageId = nextId(dev, 'm');
           dev.lastMessageId = messageId;
+          noteSeen(dev, messageId);
           const attach = row.attachments && row.attachmentsComplete;
+          if (attach && !hasCopy(dev, messageId)) keepCopy(dev, messageId);
           dev.messages.push({ messageId, mark: 'local', attachments: attach, large: false });
           dev.held.push({
             messageId,
@@ -2099,39 +2706,19 @@ function actOn(dev: Device, action: Action, mayCreate: boolean): boolean {
             files: true,
             line: null,
           });
+          releaseAttachmentCopyIfUnused(dev, row.messageId);
           return true;
         }
-        if (action.to === undefined) return false;
+        if (action.to === undefined && action.conversationId === undefined) return false;
       }
 
-      if (action.to === 'cloud') {
-        // Sending a saved-copy draft to the cloud always creates a brand-new cloud conversation under a fresh conversation id (§2.1.1).
-        const cp = dev.copies.find((c) => c.returned.length > 0 && !spawnedOps(dev).some((o) => o.copyId === c.id && o.kind === 'createTask'));
-        if (!cp || dev.conn !== 'home' || dev.unpaired || dev.epoch === null) return false;
-        const draft = cp.returned[0];
-        const attach = draft.attachments && draft.attachmentsComplete;
-        const hadIncomplete = draft.attachments && !draft.attachmentsComplete;
-        cp.returned = cp.returned.slice(1);
-        cp.consumedOrigins = [...(cp.consumedOrigins ?? []), draft.messageId];
-        if (!dev.consumedDrafts.includes(draft.messageId)) dev.consumedDrafts.push(draft.messageId);
-        const conversationId = nextId(dev, 'conv');
-        const messageId = nextId(dev, 'm');
-        dev.lastMessageId = messageId;
-        const op = openOp(dev, 'createTask', {
-          conversationId,
-          copyId: cp.id,
-          messageId,
-          attach,
-          ...(hadIncomplete ? { hadIncompleteAttachments: true } : {}),
-        });
-        if (attach) {
-          op.beginRequestId = nextId(dev, 'u');
-          keepCopy(dev, messageId);
-        }
-        return true;
-      }
-
-      const cp = dev.copies.find((c) => c.returned.length > 0 && c.running === null);
+      const cp = dev.copies.find(
+        (c) =>
+          (action.conversationId === undefined || c.id === action.conversationId) &&
+          c.returned.length > 0 &&
+          c.running === null &&
+          !dev.ops.some((o) => !o.closed && o.copyId === c.id && o.kind === 'toCloud'),
+      );
       if (!cp || localWorkOpen(dev)) return false;
       const draft = cp.returned[0];
       cp.returned = cp.returned.slice(1);
@@ -2149,16 +2736,24 @@ function actOn(dev: Device, action: Action, mayCreate: boolean): boolean {
         finalized: false,
         ...(hadIncomplete ? { hadIncompleteAttachments: true } : {}),
       };
+      releaseAttachmentCopyIfUnused(dev, draft.messageId);
       return true;
     }
     case 'dropReturned': {
-      if (dev.returned.length > 0) {
+      const targetSavedCopy =
+        action.conversationId !== undefined && dev.copies.some((c) => c.id === action.conversationId);
+      if (!targetSavedCopy && dev.returned.length > 0) {
         const dropped = dev.returned[0];
         dev.returned = dev.returned.slice(1);
         releaseAttachmentCopyIfUnused(dev, dropped.messageId);
         return true;
       }
-      const cp = dev.copies.find((c) => c.returned.length > 0);
+      const cp = dev.copies.find(
+        (c) =>
+          (action.conversationId === undefined || c.id === action.conversationId) &&
+          c.returned.length > 0 &&
+          !dev.ops.some((o) => !o.closed && o.copyId === c.id && o.kind === 'toCloud'),
+      );
       if (!cp) return false;
       const dropped = cp.returned[0];
       cp.returned = cp.returned.slice(1);
@@ -2167,7 +2762,9 @@ function actOn(dev: Device, action: Action, mayCreate: boolean): boolean {
       return true;
     }
     case 'deleteCopy': {
-      const idx = dev.copies.findIndex((c) => c.running === null);
+      const idx = dev.copies.findIndex(
+        (c) => (action.copyId === undefined || c.id === action.copyId) && c.running === null,
+      );
       if (idx === -1) return false;
       const removed = dev.copies[idx];
       dev.copies.splice(idx, 1);
@@ -2176,46 +2773,45 @@ function actOn(dev: Device, action: Action, mayCreate: boolean): boolean {
       }
       for (const r of removed.returned) {
         if (!dev.consumedDrafts.includes(r.messageId)) dev.consumedDrafts.push(r.messageId);
-        releaseAttachmentCopyIfUnused(dev, r.messageId);
       }
-      for (const so of spawnedOps(dev).filter((o) => o.copyId === removed.id)) {
+      for (const so of allQueueOps(dev).filter((o) => o.copyId === removed.id)) {
         if (so.kind === 'revoke') {
-          if (so.then === 'return') so.then = 'dropLocal';
-          if (!sameLine(dev, so)) {
+          if (so.resolved === 'offlineCancelToCloud') {
+            if (sameLine(dev, so)) so.resolved = 'deleteCopyHandoff';
+            else so.closed = true;
+          } else if (!sameLine(dev, so)) {
             so.closed = true;
-            if (so.messageId) releaseAttachmentCopyIfUnused(dev, so.messageId);
           }
           continue;
         }
-        if (!so.asked) {
-          giveUpUpload(dev, so);
+        if (so.kind === 'toCloud') {
+          if (!so.asked) {
+            giveUpUpload(dev, so);
+            so.closed = true;
+            continue;
+          }
+          const existingRev = revokeOf(dev, so);
+          if (existingRev) existingRev.closed = true;
+          so.resolved = 'deletedCopy';
           so.closed = true;
-          if (so.messageId) releaseAttachmentCopyIfUnused(dev, so.messageId);
-          continue;
-        }
-        const existingRev = revokeOf(dev, so);
-        if (existingRev) existingRev.closed = true;
-        so.resolved = 'deletedCopy';
-        so.closed = true;
-        if (so.messageId) releaseAttachmentCopyIfUnused(dev, so.messageId);
-        if (sameLine(dev, so)) {
-          openOp(dev, 'revoke', {
-            conversationId: so.conversationId,
-            copyId: removed.id,
-            targetOp: null,
-            targetKind: 'input',
-            targetRequestId: so.requestId,
-            sourceKind: 'create',
-            messageId: so.messageId,
-            mode: 'always',
-            then: 'dropLocal',
-            resolved: 'deletedCopy',
-            epoch: so.epoch,
-            pairing: so.pairing,
-            basis: so.epoch,
-          });
+          if (sameLine(dev, so)) {
+            openOp(dev, 'revoke', {
+              conversationId: so.conversationId,
+              copyId: removed.id,
+              targetOp: null,
+              targetKind: 'toCloud',
+              targetRequestId: so.requestId,
+              pkg: so.pkg,
+              savedDrafts: so.savedDrafts,
+              resolved: 'deleteCopyHandoff',
+              epoch: so.epoch,
+              pairing: so.pairing,
+              basis: so.epoch,
+            });
+          }
         }
       }
+      pruneAttachmentCopies(dev);
       return true;
     }
     case 'moveOriginal': {
@@ -2262,50 +2858,91 @@ function actOn(dev: Device, action: Action, mayCreate: boolean): boolean {
     }
     case 'localStart': {
       const op = dev.ops.find((o) => !o.closed && o.kind === 'localRun' && o.state === 'permit');
-      const row = dev.held.find((h) => h.state === 'dispatching' && !h.registered);
-      const cp = op || row ? undefined : dev.copies.find((c) => c.running?.state === 'permit');
-      const messageId = op?.messageId ?? row?.messageId ?? cp?.running?.messageId;
-      if (!messageId) return false;
-      if (op) op.state = 'running';
-      else if (row) row.registered = true;
-      else if (cp && cp.running) {
+      if (op?.messageId) {
+        withConversationSlot(dev, op.conversationId, () => {
+          op.state = 'running';
+          dev.execs[op.messageId!] = (dev.execs[op.messageId!] ?? 0) + 1;
+          if (dev.copy && !dev.copy.ledger.includes(op.messageId!)) {
+            dev.copy = { ...dev.copy, ledger: [...dev.copy.ledger, op.messageId!] };
+          }
+        });
+        return true;
+      }
+      const slotIds = ['this', ...Object.keys(dev.extra).sort()];
+      for (const cid of slotIds) {
+        const startedInSlot = withConversationSlot(dev, cid, () => {
+          const row = dev.held.find((h) => h.state === 'dispatching' && !h.registered);
+          if (!row) return false;
+          row.registered = true;
+          dev.execs[row.messageId] = (dev.execs[row.messageId] ?? 0) + 1;
+          // The run writes its message into the conversation when it registers.
+          if (dev.copy && !dev.copy.ledger.includes(row.messageId)) {
+            dev.copy = { ...dev.copy, ledger: [...dev.copy.ledger, row.messageId] };
+          }
+          return true;
+        });
+        if (startedInSlot) return true;
+      }
+      const cp = dev.copies.find((c) => c.running?.state === 'permit');
+      if (cp?.running) {
+        const messageId = cp.running.messageId;
         cp.running = { ...cp.running, state: 'running' };
         if (!cp.ledger.includes(messageId)) cp.ledger = [...cp.ledger, messageId];
         dev.execs[messageId] = (dev.execs[messageId] ?? 0) + 1;
         return true;
       }
-      dev.execs[messageId] = (dev.execs[messageId] ?? 0) + 1;
-      // The run writes its message into the conversation when it registers.
-      if (dev.copy && !dev.copy.ledger.includes(messageId)) dev.copy = { ...dev.copy, ledger: [...dev.copy.ledger, messageId] };
-      return true;
+      return false;
     }
     case 'localClose': {
       // The executor saves the final state of the run and marks it as its own, before the record closes.
       const op = dev.ops.find((o) => !o.closed && o.kind === 'localRun' && o.state === 'running' && !o.finalized);
-      const row = dev.held.find((h) => h.state === 'dispatching' && h.registered && !h.finalized);
-      const cp = op || row ? undefined : dev.copies.find((c) => c.running?.state === 'running' && !c.running.finalized);
-      if (op) op.finalized = true;
-      else if (row) row.finalized = true;
-      else if (cp && cp.running) cp.running = { ...cp.running, finalized: true };
-      else return false;
-      return true;
+      if (op) {
+        op.finalized = true;
+        return true;
+      }
+      const slotIds = ['this', ...Object.keys(dev.extra).sort()];
+      for (const cid of slotIds) {
+        const closedInSlot = withConversationSlot(dev, cid, () => {
+          const row = dev.held.find((h) => h.state === 'dispatching' && h.registered && !h.finalized);
+          if (!row) return false;
+          row.finalized = true;
+          return true;
+        });
+        if (closedInSlot) return true;
+      }
+      const cp = dev.copies.find((c) => c.running?.state === 'running' && !c.running.finalized);
+      if (cp?.running) {
+        cp.running = { ...cp.running, finalized: true };
+        return true;
+      }
+      return false;
     }
     case 'localFinish': {
       const op = dev.ops.find((o) => !o.closed && o.kind === 'localRun' && o.state === 'running');
-      const row = dev.held.find((h) => h.state === 'dispatching' && h.registered);
-      const cp = op || row ? undefined : dev.copies.find((c) => c.running?.state === 'running');
       if (op) {
         op.finalized = true;
         op.closed = true;
-      } else if (row) dev.held = dev.held.filter((h) => h !== row);
-      else if (cp) cp.running = null;
-      else return false;
-      return true;
+        return true;
+      }
+      const slotIds = ['this', ...Object.keys(dev.extra).sort()];
+      for (const cid of slotIds) {
+        const finishedInSlot = withConversationSlot(dev, cid, () => {
+          const row = dev.held.find((h) => h.state === 'dispatching' && h.registered);
+          if (!row) return false;
+          dev.held = dev.held.filter((h) => h !== row);
+          return true;
+        });
+        if (finishedInSlot) return true;
+      }
+      const cp = dev.copies.find((c) => c.running?.state === 'running');
+      if (cp) {
+        cp.running = null;
+        return true;
+      }
+      return false;
     }
     case 'quit': {
-      let changed = dev.reading !== null;
-      let interrupted = false;
-      dev.reading = null;
+      let changed = false;
       for (const op of dev.ops) {
         if (op.closed) continue;
         if (op.kind === 'backupSaved' && op.state === 'saving') {
@@ -2313,36 +2950,45 @@ function actOn(dev: Device, action: Action, mayCreate: boolean): boolean {
           changed = true;
           op.closed = true;
           dev.notices.push(`backupNotSaved:${op.requestId}`);
-          continue;
-        }
-        if (op.kind !== 'localRun') continue;
-        changed = true;
-        op.closed = true;
-        // No effect happened before the run id reached the message. The user agreed to that one run, which
-        // never started: the agreement ends, and a message whose cloud outcome is unknown is shown so until the
-        // answer comes. Without such an agreement the user can start it again. A run whose executor saved
-        // its final state ended normally.
-        if (op.state === 'permit') {
-          const agreed = op.messageId !== null && (dev.consented[op.messageId] ?? 0) > 0;
-          if (agreed) dropConsent(dev, op.messageId!);
-          const lastCreate = [...dev.ops].reverse().find((o) => o.kind === 'createTask' && o.messageId === op.messageId);
-          mark(dev, op.messageId, agreed && lastCreate?.asked ? 'unknown' : agreed ? 'sending' : 'notRun');
-          interrupted = true;
-        } else if (!op.finalized) {
-          mark(dev, op.messageId, 'interrupted');
-          interrupted = true;
         }
       }
-      for (const h of dev.held) {
-        if (h.state !== 'dispatching') continue;
-        changed = true;
-        if (!h.registered) {
-          if (h.wasInterrupted && (dev.consented[h.messageId] ?? 0) > 0) dropConsent(dev, h.messageId);
-          h.state = 'held';
-        }
-        if (!h.finalized) interrupted = true;
+      const slotIds = ['this', ...Object.keys(dev.extra).sort()];
+      for (const cid of slotIds) {
+        withConversationSlot(dev, cid, () => {
+          if (dev.reading !== null) {
+            changed = true;
+            dev.reading = null;
+          }
+          let interrupted = false;
+          for (const op of dev.ops) {
+            if (op.closed || op.kind !== 'localRun' || op.conversationId !== cid) continue;
+            changed = true;
+            op.closed = true;
+            if (op.state === 'permit') {
+              const agreed = op.messageId !== null && (dev.consented[op.messageId] ?? 0) > 0;
+              if (agreed) dropConsent(dev, op.messageId!);
+              const lastCreate = [...dev.ops].reverse().find((o) => o.kind === 'createTask' && o.conversationId === cid && o.messageId === op.messageId);
+              mark(dev, op.messageId, agreed && lastCreate?.asked ? 'unknown' : agreed ? 'sending' : 'notRun');
+              interrupted = true;
+            } else if (!op.finalized) {
+              mark(dev, op.messageId, 'interrupted');
+              interrupted = true;
+            }
+          }
+          for (const h of dev.held) {
+            if (h.state !== 'dispatching') continue;
+            changed = true;
+            if (!h.registered) {
+              if (h.wasInterrupted && (dev.consented[h.messageId] ?? 0) > 0) dropConsent(dev, h.messageId);
+              h.state = 'held';
+            }
+            if (!h.finalized) interrupted = true;
+          }
+          dev.held = dev.held.filter((h) => !(h.state === 'dispatching' && h.registered));
+          // After an interruption nothing continues by itself.
+          if (interrupted) for (const h of dev.held) h.auto = false;
+        });
       }
-      dev.held = dev.held.filter((h) => !(h.state === 'dispatching' && h.registered));
       for (const cp of dev.copies) {
         if (!cp.running) continue;
         changed = true;
@@ -2356,8 +3002,6 @@ function actOn(dev: Device, action: Action, mayCreate: boolean): boolean {
         }
         cp.running = null;
       }
-      // After an interruption nothing continues by itself.
-      if (interrupted) for (const h of dev.held) h.auto = false;
       return changed;
     }
     default:
@@ -2365,8 +3009,40 @@ function actOn(dev: Device, action: Action, mayCreate: boolean): boolean {
   }
 }
 
-/** What a computer does with the list entry of the conversation. */
-export function onList(dev: Device, exists: boolean, now: Now): void {
+/** What a computer does with the list entry of each conversation. */
+export function onList(
+  dev: Device,
+  exists: boolean,
+  now: Now,
+  extra?: Record<string, { exists: boolean; now: Now }>,
+  convId = 'this',
+): void {
+  if (convId !== 'this') {
+    withConversationSlot(dev, convId, () => onListSlot(dev, exists, now));
+    return;
+  }
+  withConversationSlot(dev, 'this', () => onListSlot(dev, exists, now));
+  const extraIds = new Set<string>([...Object.keys(extra ?? {}), ...Object.keys(dev.extra)]);
+  const missingNow: Now = {
+    seq: 0,
+    contentRevision: 0,
+    locationRevision: 0,
+    writer: 'none',
+    fromBackup: false,
+    paused: false,
+    deleted: false,
+  };
+  for (const cid of [...extraIds].sort()) {
+    const entry = extra?.[cid];
+    if (entry) {
+      withConversationSlot(dev, cid, () => onListSlot(dev, entry.exists, entry.now));
+    } else {
+      withConversationSlot(dev, cid, () => onListSlot(dev, false, missingNow));
+    }
+  }
+}
+
+function onListSlot(dev: Device, exists: boolean, now: Now): void {
   // An answer older than one already seen on this data line tells nothing new.
   if (older(dev, now)) return;
   noteNewest(dev, now);
@@ -2376,37 +3052,9 @@ export function onList(dev: Device, exists: boolean, now: Now): void {
   refreshOtherConversation(dev);
 }
 
-function reconcilePendingServerInputs(dev: Device, snapshot: Pick<Snapshot, 'ledger' | 'inputs'> | null): void {
-  if (dev.pendingServerInputs.length === 0) return;
-  const items = dev.pendingServerInputs;
-  dev.pendingServerInputs = [];
-  if (snapshot !== null && items.every((p) => p.epoch === dev.epoch)) return;
-  const orphanDrafts: Returned[] = [];
-  for (const p of items) {
-    const stillOnServer =
-      snapshot !== null &&
-      (snapshot.ledger.includes(p.messageId) ||
-        snapshot.inputs.some((x) => x.messageId === p.messageId && x.state !== 'withdrawn'));
-    if (stillOnServer) continue;
-    if (inSavedCopy(dev, p.messageId)) continue;
-    const complete = !p.attachments || hasLocalAttachment(dev, p.messageId);
-    if (p.attachments && !complete && !dev.cutOff.includes(p.messageId)) dev.cutOff.push(p.messageId);
-    const draft: Returned = { messageId: p.messageId, attachments: p.attachments, attachmentsComplete: complete, mayHaveRun: true };
-    const targetCp = p.targetCopyId !== null ? dev.copies.find((c) => c.id === p.targetCopyId) : undefined;
-    if (targetCp) {
-      targetCp.returned.push(draft);
-    } else {
-      orphanDrafts.push(draft);
-    }
-  }
-  if (orphanDrafts.length > 0) {
-    saveToCopy(dev, [], orphanDrafts, null, false);
-  }
-}
-
 function reconcileReadOnlyCopy(dev: Device, roCopy: Copy | null, snapshot: Pick<Snapshot, 'ledger' | 'inputs'> | null): void {
   if (!roCopy || !roCopy.linked || roCopy.writable) return;
-  let ledgerToSave: string[] = [];
+  let ledgerChanged = false;
   if (roCopy.ledger.length > 0) {
     let orderMatches = snapshot !== null;
     if (snapshot !== null) {
@@ -2420,10 +3068,12 @@ function reconcileReadOnlyCopy(dev: Device, roCopy: Copy | null, snapshot: Pick<
         prev = idx;
       }
     }
-    if (!orderMatches) ledgerToSave = [...roCopy.ledger];
+    if (!orderMatches) ledgerChanged = true;
   }
 
-  const drafts: Returned[] = [];
+  const rawDrafts: Returned[] = [];
+  const curConv = activeConvOf(dev);
+  const sourceConvPart = curConv !== 'this' ? { sourceConversationId: curConv } : {};
   for (const i of roCopy.inputs) {
     if (
       !i.content ||
@@ -2441,29 +3091,72 @@ function reconcileReadOnlyCopy(dev: Device, roCopy: Copy | null, snapshot: Pick<
     if (stillOnServer) continue;
     const complete = !i.attachments || hasLocalAttachment(dev, i.messageId);
     if (i.attachments && !complete && !dev.cutOff.includes(i.messageId)) dev.cutOff.push(i.messageId);
-    drafts.push({ messageId: i.messageId, attachments: i.attachments, attachmentsComplete: complete, mayHaveRun: true });
+    if (i.attachments && complete && !hasCopy(dev, i.messageId) && hasOriginalFile(dev, i.messageId)) keepCopy(dev, i.messageId);
+    rawDrafts.push({
+      messageId: i.messageId,
+      attachments: i.attachments,
+      attachmentsComplete: complete,
+      mayHaveRun: true,
+      ...sourceConvPart,
+    });
   }
   for (const s of roCopy.sent) {
-    if (roCopy.ledger.includes(s.messageId) || drafts.some((d) => d.messageId === s.messageId)) continue;
+    if (roCopy.ledger.includes(s.messageId) || rawDrafts.some((d) => d.messageId === s.messageId)) continue;
     const stillOnServer =
       snapshot !== null &&
       (snapshot.ledger.includes(s.messageId) ||
         snapshot.inputs.some((x) => x.messageId === s.messageId && x.state !== 'withdrawn'));
     if (stillOnServer) continue;
-    const att = hasLocalAttachment(dev, s.messageId) || dev.messages.some((m) => m.messageId === s.messageId && m.attachments);
+    const att =
+      Boolean(s.attachments) ||
+      hasLocalAttachment(dev, s.messageId) ||
+      dev.messages.some((m) => m.messageId === s.messageId && m.attachments);
     const complete = !att || hasLocalAttachment(dev, s.messageId);
     if (att && !complete && !dev.cutOff.includes(s.messageId)) dev.cutOff.push(s.messageId);
-    drafts.push({ messageId: s.messageId, attachments: att, attachmentsComplete: complete, mayHaveRun: true });
+    if (att && complete && !hasCopy(dev, s.messageId) && hasOriginalFile(dev, s.messageId)) keepCopy(dev, s.messageId);
+    rawDrafts.push({
+      messageId: s.messageId,
+      attachments: att,
+      attachmentsComplete: complete,
+      mayHaveRun: true,
+      ...sourceConvPart,
+    });
+  }
+  const drafts = sortDraftsByOrder(rawDrafts, dev.seenOrder);
+
+  if (!ledgerChanged && drafts.length === 0) return;
+
+  const companion = roCopy.companionCopyId ? dev.copies.find((c) => c.id === roCopy.companionCopyId) : undefined;
+  const canMergeIntoCompanion =
+    companion !== undefined &&
+    companion.running === null &&
+    (companion.consumedOrigins ?? []).length === 0 &&
+    !dev.ops.some((o) => !o.closed && o.copyId === companion.id) &&
+    roCopy.companionBaseLedger !== undefined &&
+    companion.ledger.length === roCopy.companionBaseLedger.length &&
+    companion.ledger.every((m, idx) => m === roCopy.companionBaseLedger![idx]) &&
+    roCopy.ledger.every((m) => companion.ledger.includes(m));
+
+  if (canMergeIntoCompanion && companion !== undefined) {
+    const newDrafts = drafts.filter(
+      (d) =>
+        !companion.ledger.includes(d.messageId) &&
+        !companion.returned.some((r) => r.messageId === d.messageId) &&
+        !dev.consumedDrafts.includes(d.messageId),
+    );
+    if (newDrafts.length > 0) {
+      companion.returned = sortDraftsByOrder([...companion.returned, ...newDrafts], dev.seenOrder);
+    }
+    return;
   }
 
-  if (ledgerToSave.length > 0 || drafts.length > 0) {
-    saveToCopy(dev, ledgerToSave, drafts, null, false);
-  }
+  saveToCopy(dev, [...roCopy.ledger], drafts, null, false);
 }
 
 function saveWritableBeforeLoss(dev: Device, currentCopy: Copy): void {
-  if (currentCopy.ledger.length > 0 || dev.held.length > 0 || dev.returned.length > 0 || currentCopy.goal) {
-    const drafts: Returned[] = [
+  const ownGoal = Boolean(currentCopy.goal && (currentCopy.writable || currentCopy.goalMine));
+  if (currentCopy.ledger.length > 0 || dev.held.length > 0 || dev.returned.length > 0 || ownGoal) {
+    const rawDrafts: Returned[] = [
       ...dev.returned.map((r) => ({ ...r })),
       ...dev.held.map((h) => ({
         messageId: h.messageId,
@@ -2472,12 +3165,16 @@ function saveWritableBeforeLoss(dev: Device, currentCopy: Copy): void {
         mayHaveRun: false,
       })),
     ];
+    const drafts = sortDraftsByOrder(rawDrafts, dev.seenOrder);
     for (const d of drafts) {
       if (d.attachments && !d.attachmentsComplete && !dev.cutOff.includes(d.messageId)) dev.cutOff.push(d.messageId);
+      if (d.attachments && d.attachmentsComplete && !hasCopy(dev, d.messageId) && hasOriginalFile(dev, d.messageId)) keepCopy(dev, d.messageId);
     }
-    saveToCopy(dev, [...currentCopy.ledger], drafts, null, currentCopy.goal);
+    saveToCopy(dev, [...currentCopy.ledger], drafts, null, ownGoal);
+    const savedHeldIds = new Set(dev.held.map((h) => h.messageId));
     dev.held = [];
     dev.returned = [];
+    dev.messages = dev.messages.filter((m) => !(savedHeldIds.has(m.messageId) && m.mark === 'local' && !currentCopy.ledger.includes(m.messageId)));
   }
 }
 
@@ -2494,7 +3191,6 @@ function followList(dev: Device, exists: boolean, now: Now): void {
       reconcileReadOnlyCopy(dev, dev.otherCopy, null);
       dev.otherCopy = null;
     }
-    reconcilePendingServerInputs(dev, null);
     if (now.deleted) {
       dropCopyOfDeleted(dev);
     } else {
@@ -2502,6 +3198,7 @@ function followList(dev: Device, exists: boolean, now: Now): void {
       if (dev.copy === null && dev.held.length === 0 && dev.returned.length === 0) {
         dev.messages = [];
       }
+      pruneAttachmentCopies(dev, activeConvOf(dev));
     }
     return;
   }
@@ -2518,7 +3215,8 @@ function followList(dev: Device, exists: boolean, now: Now): void {
   }
 }
 
-export function wantsRead(dev: Device): boolean {
+export function wantsRead(dev: Device, convId = activeConvOf(dev)): boolean {
+  if (convId !== activeConvOf(dev)) return withConversationSlot(dev, convId, () => wantsRead(dev, convId));
   if (dev.conn !== 'home' || dev.unpaired || dev.knownDeleted || !dev.listed || !dev.listed.exists) return false;
   if (queueOps(dev).length > 0 || localWorkOpen(dev)) return false;
   const copy = dev.copy;
@@ -2526,17 +3224,18 @@ export function wantsRead(dev: Device): boolean {
     if (!dev.otherConversation) return false;
     if (dev.reading) return true;
     const other = dev.otherCopy;
-    if (!other || other.epoch !== dev.epoch || other.pairing !== dev.pairing || !other.version) return true;
+    if (!other || other.staleAfterLineChange || other.epoch !== dev.epoch || other.pairing !== dev.pairing || !other.version) return true;
     return other.version.seq !== dev.listed.now.seq || other.version.contentRevision !== dev.listed.now.contentRevision;
   }
   if (copy?.writable) return false;
   if (dev.reading) return true;
-  if (!copy || copy.epoch !== dev.epoch || copy.pairing !== dev.pairing || !copy.version) return true;
+  if (!copy || copy.staleAfterLineChange || copy.epoch !== dev.epoch || copy.pairing !== dev.pairing || !copy.version) return true;
   return copy.version.seq !== dev.listed.now.seq || copy.version.contentRevision !== dev.listed.now.contentRevision;
 }
 
 /** Handles one answer of the snapshot read of the part at `offset`. Returns whether a snapshot was installed. */
-export function onChunk(dev: Device, offset: number, answer: Answer): boolean {
+export function onChunk(dev: Device, offset: number, answer: Answer, convId = activeConvOf(dev)): boolean {
+  if (convId !== activeConvOf(dev)) return withConversationSlot(dev, convId, () => onChunk(dev, offset, answer, convId));
   const queued = queueOps(dev).length > 0;
   if (answer.type === 'error') {
     if (answer.code === 'notPaired') noteUnpaired(dev);
@@ -2549,7 +3248,6 @@ export function onChunk(dev: Device, offset: number, answer: Answer): boolean {
         reconcileReadOnlyCopy(dev, dev.otherCopy, null);
         dev.otherCopy = null;
       }
-      reconcilePendingServerInputs(dev, null);
       dropCopyOfDeleted(dev);
     }
     if (answer.code === 'snapshotExpired' || answer.code === 'deleted') dev.reading = null;
@@ -2575,7 +3273,6 @@ export function onChunk(dev: Device, offset: number, answer: Answer): boolean {
 function install(dev: Device, snapshot: Snapshot): boolean {
   const now = snapshot.now;
   const forOther = dev.copy !== null && !dev.copy.linked;
-  reconcilePendingServerInputs(dev, snapshot);
   if (forOther) {
     if (dev.otherCopy !== null && !otherCurrent(dev)) {
       reconcileReadOnlyCopy(dev, dev.otherCopy, snapshot);
@@ -2596,6 +3293,22 @@ function install(dev: Device, snapshot: Snapshot): boolean {
       saveWritableBeforeLoss(dev, dev.copy);
     }
   }
+  const orderedSnapInputs = [...snapshot.inputs]
+    .filter((i) => i.state !== 'withdrawn')
+    .sort((a, b) => a.position - b.position)
+    .map((i) => i.messageId);
+  if (!forOther) {
+    syncAuthoritativeOrder(dev, [...snapshot.ledger, ...orderedSnapInputs]);
+  } else {
+    noteSeen(dev, ...snapshot.ledger, ...orderedSnapInputs);
+  }
+  const reclaimedGoal =
+    !forOther &&
+    now.writer === 'caller' &&
+    dev.copy !== null &&
+    dev.copy.linked &&
+    !dev.copy.writable &&
+    dev.copy.goal;
   const built: Copy = {
     linked: true,
     detached: false,
@@ -2607,7 +3320,8 @@ function install(dev: Device, snapshot: Snapshot): boolean {
     ledger: [...snapshot.ledger],
     inputs: snapshot.inputs,
     run: snapshot.run,
-    goal: snapshot.goal,
+    goal: snapshot.goal || reclaimedGoal,
+    goalMine: Boolean(snapshot.goalMine) || reclaimedGoal,
     paused: now.paused,
     installedPackage: forOther ? null : (dev.copy?.installedPackage ?? null),
     mirrorSent: false,
@@ -2644,22 +3358,26 @@ function install(dev: Device, snapshot: Snapshot): boolean {
       }
     }
   }
-  // An attachment copy stays until its message is in the server's message file, confirmed withdrawn, or returned or deleted by the user (§2.1.1).
+  // An attachment copy stays until no draft, local run or active input references it and the server confirmed a final state (§2.1.1).
   dev.attachmentCopies = dev.attachmentCopies.filter(({ messageId }) => {
-    if (dev.ops.some((o) => !o.closed && o.messageId === messageId)) return true;
-    if (keepsSavedAttachment(dev, messageId)) return true;
-    if (snapshot.ledger.includes(messageId)) return false;
-    if (snapshot.inputs.some((i) => i.messageId === messageId && i.state === 'withdrawn')) return false;
+    const confirmedFinalHere =
+      snapshot.ledger.includes(messageId) ||
+      snapshot.inputs.some((i) => i.messageId === messageId && i.state === 'withdrawn');
+    if (confirmedFinalHere) {
+      return isAttachmentReferenced(dev, messageId, activeConvOf(dev));
+    }
     return true;
   });
   return true;
 }
 
 /** The server gave this computer the conversation, with the inputs handed to it and not received yet (design §3.5, Q8). */
-export function takeReclaimed(dev: Device, now: Now, handed: HandedInput[]): string | null {
+export function takeReclaimed(dev: Device, now: Now, handed: HandedInput[], convId = activeConvOf(dev)): string | null {
+  if (convId !== activeConvOf(dev)) return withConversationSlot(dev, convId, () => takeReclaimed(dev, now, handed, convId));
   for (const h of handed) {
     if (!h.content) return `reclaim handed ${h.messageId} without its body`;
   }
+  noteSeen(dev, ...handed.map((h) => h.messageId));
   const finished = (dev.copy?.inputs ?? [])
     .filter((i) => i.state === 'done' && !handed.some((h) => h.messageId === i.messageId));
   dev.copy = {
@@ -2671,7 +3389,8 @@ export function takeReclaimed(dev: Device, now: Now, handed: HandedInput[]): str
     locationRevision: now.locationRevision,
     installedPackage: null,
     run: null,
-    goal: false,
+    goal: Boolean(dev.copy?.goal),
+    goalMine: Boolean(dev.copy?.goal),
     paused: now.paused,
     // What it shows beside the message file: inputs it still has to confirm.
     inputs: [
@@ -2726,32 +3445,40 @@ function shownFromCopy(copy: Copy | null): Array<{ messageId: string; label: Sho
 /**
  * The conversation as this computer shows it (design §4.9, `mergeCopy`): the message file of the copy, the
  * inputs of the snapshot, the messages the server accepted after the version the copy read, the messages of
- * this computer's records, and the inputs waiting on this computer.
+ * this computer's records, and the inputs waiting on this computer. Local data is never hidden while offline or away (§2.1.1).
  */
-export function shownMessages(dev: Device): Array<{ messageId: string; label: ShownLabel }> {
-  const showCopy = dev.copy?.linked && (!dev.copy.writable || dev.unpaired) && (dev.conn === 'away' || dev.unpaired) ? null : dev.copy;
-  const shown = shownFromCopy(showCopy);
+export function shownMessages(dev: Device, convId = activeConvOf(dev)): Array<{ messageId: string; label: ShownLabel }> {
+  const curConv = activeConvOf(dev);
+  if (convId !== curConv) return withConversationSlot(dev, convId, () => shownMessages(dev, convId));
+  const shown = shownFromCopy(dev.copy);
   const has = (id: string): boolean => shown.some((s) => s.messageId === id);
   for (const m of dev.messages) {
     if (has(m.messageId)) continue;
     if (m.mark === 'sending') shown.push({ messageId: m.messageId, label: 'sending' });
     else if (m.mark !== 'cloud') shown.push({ messageId: m.messageId, label: m.mark });
-    else if (dev.ops.some((o) => !o.closed && o.conversationId === 'this' && o.messageId === m.messageId)) shown.push({ messageId: m.messageId, label: 'message' });
+    else if (dev.ops.some((o) => !o.closed && o.conversationId === curConv && o.messageId === m.messageId)) {
+      shown.push({ messageId: m.messageId, label: 'message' });
+    }
   }
-  const waiting = [...dev.held.map((h) => h.messageId), ...dev.ops.filter((o) => !o.closed && o.conversationId === 'this').flatMap(packed)];
+  const waiting = [
+    ...dev.held.map((h) => h.messageId),
+    ...dev.ops.filter((o) => !o.closed && o.conversationId === curConv && o.copyId === null).flatMap(packed),
+  ];
   for (const id of waiting) if (!has(id)) shown.push({ messageId: id, label: 'waiting' });
   return shown;
 }
 
 /** What the beside-listed cloud conversation (`{title}（云端）`) shows, from the snapshot this computer last read. */
-export function otherShownMessages(dev: Device): Array<{ messageId: string; label: ShownLabel }> {
-  if (!dev.otherConversation || dev.conn === 'away' || dev.unpaired) return [];
+export function otherShownMessages(dev: Device, convId = activeConvOf(dev)): Array<{ messageId: string; label: ShownLabel }> {
+  if (convId !== activeConvOf(dev)) return withConversationSlot(dev, convId, () => otherShownMessages(dev, convId));
+  if (!dev.otherConversation) return [];
   return shownFromCopy(dev.otherCopy);
 }
 
 /**
- * Whether the sidebar lists the conversation or a saved local copy: a copy linked to a connected cloud
- * conversation or a beside-listed cloud conversation, a saved local copy (including a goal-only copy), or any local conversation showing a message.
+ * Whether the sidebar lists any conversation or saved local copy: a copy linked to a cloud conversation or a
+ * beside-listed cloud conversation (never hidden while offline or away), a saved local copy (including a goal-only copy),
+ * or any local conversation showing a message.
  */
 export function inSidebar(dev: Device): boolean {
   if (
@@ -2761,24 +3488,29 @@ export function inSidebar(dev: Device): boolean {
         cp.returned.length > 0 ||
         cp.running !== null ||
         cp.goalPaused ||
-        spawnedOps(dev).some((o) => o.copyId === cp.id && o.kind === 'createTask'),
+        dev.ops.some((o) => !o.closed && o.copyId === cp.id && o.kind === 'toCloud'),
     )
   ) {
     return true;
   }
-  if (!(dev.conn === 'away' || dev.unpaired) && (dev.copy?.linked || dev.otherConversation)) return true;
-  if (!dev.unpaired && dev.copy?.writable && dev.copy.goal) return true;
-  return shownMessages(dev).length > 0;
+  for (const [cid, sl] of allSlotsOf(dev)) {
+    if (sl.copy?.linked || sl.otherConversation) return true;
+    if (sl.copy?.writable && sl.copy.goal) return true;
+    if (shownMessages(dev, cid).length > 0) return true;
+  }
+  return false;
 }
 
 /** Inputs a snapshot handed over that this computer stored and still has to acknowledge. */
-export function unacknowledged(dev: Device): SnapshotInput[] {
+export function unacknowledged(dev: Device, convId = activeConvOf(dev)): SnapshotInput[] {
+  if (convId !== activeConvOf(dev)) return withConversationSlot(dev, convId, () => unacknowledged(dev, convId));
   const shown = [...(dev.copy?.inputs ?? []), ...(dev.otherCopy?.inputs ?? [])];
   return shown.filter((i) => i.state === 'handed' && i.holder === dev.id && !i.received && i.handoff !== null && dev.took.includes(tookKey(i.handoff, i.messageId)));
 }
 
 /** The next request that acknowledges what a handover gave this computer, fetching attachments first, or null. */
-export function acknowledgement(dev: Device): Request | null {
+export function acknowledgement(dev: Device, convId = activeConvOf(dev)): Request | null {
+  if (convId !== activeConvOf(dev)) return withConversationSlot(dev, convId, () => acknowledgement(dev, convId));
   const pending = unacknowledged(dev);
   if (pending.length > 0) {
     const handoff = pending[0].handoff!;

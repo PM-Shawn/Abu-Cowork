@@ -9,6 +9,15 @@ import CloudManagement from './CloudManagement';
 import { createBackupKey } from '@/core/cloud/backupKey';
 import { base64ToUint8Array } from '@/utils/base64';
 
+// The page derives its key for real, at scrypt work factor 2^10: the shipped 2^18 takes 0.65 s, and
+// 10 s under coverage. `core/cloud/backupKey.test.ts` holds the shipped factor and runs it.
+vi.mock('age-encryption', async importOriginal => {
+  const age = await importOriginal<typeof import('age-encryption')>();
+  return { ...age, Encrypter: class extends age.Encrypter {
+    constructor() { super(); this.setScryptWorkFactor(10); }
+  } };
+});
+
 afterEach(() => { cleanup(); setLanguage('system'); localStorage.clear(); vi.unstubAllGlobals(); vi.useRealTimers(); });
 
 describe('cloud management settings', () => {
@@ -27,8 +36,7 @@ describe('cloud management settings', () => {
     expect(call).not.toHaveBeenCalled();
   });
 
-  // The key is derived with the real scrypt cost, all CPU time: the body took 10.5 s under v8 coverage.
-  it('confirms a concurrency change for two seconds and saves a verifiable backup password', { timeout: 60_000 }, async () => {
+  it('confirms a concurrency change for two seconds and saves a verifiable backup password', async () => {
     vi.useFakeTimers({ now: 1_800_000_000_000 });
     setLanguage('zh-CN');
     const settings = { concurrency: 2, autoUpdate: false, autoBackup: false, backupKeySet: false };
@@ -65,7 +73,7 @@ describe('cloud management settings', () => {
     expect(screen.queryByText(/还差/)).toBeNull();
     await act(async () => {
       fireEvent.click(save);
-      await vi.waitFor(() => expect(useToastStore.getState().toasts.at(-1)?.title).toBe('备份密码已保存'), { timeout: 50_000 });
+      await vi.waitFor(() => expect(useToastStore.getState().toasts.at(-1)?.title).toBe('备份密码已保存'), { timeout: 5000 });
     });
     expect(screen.getByText('已设置')).toBeVisible();
     expect(screen.getByRole('button', { name: '更改密码' })).toBeDisabled();

@@ -4304,6 +4304,11 @@ export interface TranslationDict {
     skippedMarker: string;
     /** Keyboard / interaction hint shown at the bottom of the dock */
     navHint: string;
+    collapseQuestion: string;
+    expandQuestion: string;
+    collapsed: string;
+    singleNavHint: string;
+    cloudSingleNavHint: string;
     cloudNavHint: string;
     /** Label prefix for the question line in the settled bubble */
     qLabel: string;
@@ -4876,7 +4881,25 @@ export interface TranslationDict {
     waitingVerificationSite: string;
     waitingPayment: string;
     waitingOutcome: string;
-    approve: string;
+    waitingQuestion: string;
+    allowOnce: string;
+    approvalOffline: string;
+    approvalCommand: string;
+    approvalPath: string;
+    approvalSite: string;
+    approvalFolder: string;
+    approvalOverwrite: string;
+    approvalDelete: string;
+    waitingOutcomeHint: string;
+    outcomeStopHint: string;
+    externalRequest: string;
+    externalAction: string;
+    viewTechDetails: string;
+    retryStepConfirmTitle: string;
+    retryStepConfirmMessage: string;
+    localStepHint: string;
+    readDeviceFile: string;
+    controlComputer: string;
     deny: string;
     alreadyHandled: string;
     taskListFailed: string;
@@ -4904,6 +4927,11 @@ export interface TranslationDict {
     allowRemoteControl: string;
     takeoverAction: string;
     takeoverDone: string;
+    takeoverHint: string;
+    takeoverLoading: string;
+    reloginLoading: string;
+    takeoverDonePending: string;
+    takeoverSwitchFocus: string;
     takeoverScreenAlt: string;
     takeoverInputLabel: string;
     takeoverFailed: string;

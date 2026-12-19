@@ -227,11 +227,11 @@ describe('two desktop sessions on one server', () => {
       render(createElement(CloudNeedsActionSection, { activeConversationId: null, onSelect: vi.fn() }));
       expect(screen.getByRole('button', { name: /Report/ })).toBeTruthy();
       show();
-      expect(screen.getByRole('alertdialog').textContent).toContain('ls');
+      expect(screen.getByRole('group', { name: '等你确认' }).textContent).toContain('ls');
       const calls = vi.spyOn(cloudConnection, 'call').mockImplementation(b.client.call.bind(b.client));
       passSettleInterval();
       await act(async () => {
-        fireEvent.click(screen.getByRole('button', { name: '批准' }), { detail: 1 });
+        fireEvent.click(screen.getByRole('button', { name: '允许这一次' }), { detail: 1 });
         await calls.mock.results[0].value;
       });
       expect(calls).toHaveBeenCalledExactlyOnceWith('approvals.decide', expect.objectContaining({ approvalId, revision, allow: true }));

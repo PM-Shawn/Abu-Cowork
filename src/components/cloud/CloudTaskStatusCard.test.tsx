@@ -245,10 +245,14 @@ describe('CloudTaskStatus', () => {
     renderStatus();
     expect(screen.getByRole('status')).toContainElement(screen.getByText(label));
     expect(screen.getByRole('status')).toContainElement(screen.getByText(reason));
+    expect(screen.getByRole('status')).toHaveTextContent(locale === 'zh-CN' ? '允许远程控制这台电脑' : 'remote control');
+    act(() => store.applyRunState({ ...wait, pendingDetail: { reason: 'Run read_device_file on the computer', toolName: 'read_device_file' } }));
+    expect(screen.getByRole('status')).toHaveTextContent(locale === 'zh-CN' ? '读取电脑上的文件' : 'Read a file on this computer');
 
     for (const value of [undefined, '   ', 42]) {
       act(() => store.applyRunState({ ...wait, pendingDetail: { reason: value, summary: 'read_device_file' } }));
-      expect(screen.getByRole('status').textContent).toBe(label);
+      expect(screen.getByRole('status')).toHaveTextContent(label);
+      expect(screen.getByRole('status')).not.toHaveTextContent(/read_device_file|42/);
     }
     act(() => store.applyRunState({ ...wait, waitingFor: 'login', pendingDetail: { site: 'example.org', reason } }));
     expect(screen.getByRole('status')).toHaveTextContent('example.org');

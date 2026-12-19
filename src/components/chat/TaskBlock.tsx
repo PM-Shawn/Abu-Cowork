@@ -14,7 +14,7 @@ import { NOT_RUN_TOOL_RESULTS, TOOL_RESULT_HOOK_BLOCKED_MARKER } from '@/core/ag
 import type { WorkflowStep, StepType } from '@/utils/workflowExtractor';
 import type { ExecutionStep, DetailBlock, StepType as ExecStepType, BatchTaskRef } from '@/types/execution';
 import { generateCompletionMessage } from '@/utils/workflowExtractor';
-import { getToolLabel, shortUrl } from '@/utils/toolLabels';
+import { deviceToolLabel, getToolLabel, shortUrl } from '@/utils/toolLabels';
 import { useTaskExecutionStore } from '@/stores/taskExecutionStore';
 import { usePreviewStore } from '@/stores/previewStore';
 import { getBaseName } from '@/utils/pathUtils';
@@ -259,6 +259,8 @@ function resolveStepLabel(
   backgroundCommand?: BackgroundCommandRef,
 ): string {
   if (!toolName) return fallback;
+  const deviceLabel = deviceToolLabel(toolName, locale);
+  if (deviceLabel) return deviceLabel;
   // A persisted snapshot carries the label but not the input it was derived
   // from (executionSnapshot.ts strips toolInput); recomputing from an empty
   // input degrades "执行 sleep 180" to the generic "执行命令". Keep the label.
@@ -362,6 +364,7 @@ interface TaskBlockProps {
   steps?: WorkflowStep[];
   executionSteps?: ExecutionStep[];
   isActive: boolean;
+  waiting?: boolean;
   isStopped?: boolean;
   onRetry?: () => void;
   /** File changes of this turn's own tool calls, by tool call id. */
@@ -386,7 +389,7 @@ const STEP_LIST_FADE_BOTTOM = 'mask-b-from-(--ds-scroll-fade-start)';
  * TaskBlock component - Cowork-style workflow display with timeline
  * Supports both legacy WorkflowStep[] and new ExecutionStep[]
  */
-export default function TaskBlock({ steps, executionSteps, isActive, isStopped = false, onRetry, fileChanges, toolResults, backgroundCommands, toolViewRecords, compactRows }: TaskBlockProps) {
+export default function TaskBlock({ steps, executionSteps, isActive, waiting, isStopped = false, onRetry, fileChanges, toolResults, backgroundCommands, toolViewRecords, compactRows }: TaskBlockProps) {
   const { t, locale } = useI18n();
 
   // Convert to unified steps
@@ -416,11 +419,11 @@ export default function TaskBlock({ steps, executionSteps, isActive, isStopped =
   }, [isActive]);
 
   const completedCount = unifiedSteps.filter((s) => s.status === 'completed').length;
-  const allCompleted = completedCount === unifiedSteps.length && unifiedSteps.length > 0 && !isActive;
+  const allCompleted = completedCount === unifiedSteps.length && unifiedSteps.length > 0 && !isActive && !waiting;
   const hasError = unifiedSteps.some((s) => s.status === 'error');
   const summary = useMemo(
-    () => generateSummary(unifiedSteps, t, locale, isActive, isStopped),
-    [unifiedSteps, t, locale, isActive, isStopped],
+    () => waiting ? t.cloud.needsActionSection : generateSummary(unifiedSteps, t, locale, isActive, isStopped),
+    [waiting, unifiedSteps, t, locale, isActive, isStopped],
   );
 
   // Determine which steps to display based on mode
@@ -459,6 +462,7 @@ export default function TaskBlock({ steps, executionSteps, isActive, isStopped =
         aria-expanded={isOpen}
         className="mb-2 flex items-center gap-2 rounded-control text-left text-ui text-label-secondary transition-colors duration-fast hover:text-label"
       >
+        {waiting && <Icon icon={AppIcons.awaitingAnswer} size="sm" className="text-warning" />}
         {isActive && <Spinner size="sm" labelHidden label={t.task.running} />}
         <span>
           {isActive ? summary.replace(/\.{3}$/, '').replace(/…$/, '') : summary}
@@ -514,7 +518,9 @@ export default function TaskBlock({ steps, executionSteps, isActive, isStopped =
                 return (
                   <Fragment key={step.id}>
                   {isOpen && compactRows?.filter((row) => row.index === index).map((row) => row.content)}
-                  <TaskStepItem
+                  {!(summary === t.userQuestion.waitingForAnswer && step.status === 'running'
+                    && step.toolName === TOOL_NAMES.ASK_USER_QUESTION && !step.detail) && <TaskStepItem
+                    waiting={waiting}
                     step={step}
                     showConnector={showConnector}
                     hasLaterToolStep={hasLaterToolStep}
@@ -524,7 +530,7 @@ export default function TaskBlock({ steps, executionSteps, isActive, isStopped =
                     toolResults={toolResults}
                     toolViewRecord={step.toolCallId ? toolViewRecords?.get(step.toolCallId) : undefined}
                     timelineOpen={isOpen}
-                  />
+                  />}
                   </Fragment>
                 );
               })}
@@ -605,9 +611,10 @@ export interface TaskStepItemProps {
   toolViewRecord?: ToolViewRecord;
   /** The timeline around the step is open; false folds the step's view. */
   timelineOpen?: boolean;
+  waiting?: boolean;
 }
 
-export function TaskStepItem({ step, showConnector, hasLaterToolStep, locale, t, fileChange, toolResults, toolViewRecord, timelineOpen }: TaskStepItemProps) {
+export function TaskStepItem({ step, showConnector, hasLaterToolStep, locale, t, fileChange, toolResults, toolViewRecord, timelineOpen, waiting }: TaskStepItemProps) {
   const stepGlyph = getStepIcon(step);
   const typeLabel = getTypeLabel(step, t);
   const isRunning = step.status === 'running';
@@ -819,7 +826,9 @@ export function TaskStepItem({ step, showConnector, hasLaterToolStep, locale, t,
       <div className="flex flex-col items-center">
         {/* Still icons only: the block header holds the one spinner. */}
         <StepIconSlot>
-          {isWaitingForAnswer ? (
+          {waiting && (isRunning || step.status === 'pending') ? (
+            <Icon icon={AppIcons.awaitingAnswer} size="sm" className="text-warning" />
+          ) : isWaitingForAnswer ? (
             <Icon icon={AppIcons.awaitingAnswer} size="sm" className="text-label-tertiary" />
           ) : isRunning ? (
             <Icon icon={AppIcons.loading} size="sm" className="text-label-tertiary" />

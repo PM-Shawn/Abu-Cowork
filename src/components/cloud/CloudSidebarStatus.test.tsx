@@ -17,7 +17,7 @@ const WAITING_CASES: Array<{
   expectedText: string;
 }> = [
   { waitingFor: 'approval', expectedText: '等你确认' },
-  { waitingFor: 'question', expectedText: '等你确认' },
+  { waitingFor: 'question', expectedText: '等你回答' },
   { waitingFor: 'localStep', expectedText: '下一步需要这台电脑' },
   { waitingFor: 'login', expectedText: '需要登录' },
   { waitingFor: 'verification', expectedText: '需要你完成验证' },
@@ -140,7 +140,7 @@ describe('Cloud sidebar waiting and queued states', () => {
       </DesignSystemProvider>,
     );
     const section = screen.getByRole('region', { name: '等你处理' });
-    expect(within(section).getByRole('button', { name: /周报/ })).toHaveTextContent('等你确认');
+    expect(within(section).getByRole('button', { name: /周报/ })).toHaveTextContent('等你回答');
 
     act(() => useHandoffStore.setState({ conversations: { notes: 'device' }, sent: {} }));
     expect(screen.queryByRole('region', { name: '等你处理' })).toBeNull();

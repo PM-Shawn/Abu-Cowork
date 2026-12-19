@@ -78,7 +78,7 @@ describe('CommandConfirmDialog', () => {
     renderDialog({ browserOrigin: 'https://example.com', allowPersistentGrant: true });
     expect(screen.getByRole('button', { name: '仅允许这次' })).toBeEnabled();
     expect(screen.getByRole('button', { name: '以后允许在此网站浏览' })).toBeEnabled();
-    expect(screen.getByRole('button', { name: '取消' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: '拒绝' })).toBeEnabled();
   });
   it.each(['browse', 'upload'] as const)('persists only the requested %s resource', async (resource) => {
     const user = userEvent.setup();
@@ -146,8 +146,8 @@ describe('CommandConfirmDialog', () => {
     renderDialog({ kind: 'command', browserOrigin: undefined, allowPersistentGrant: undefined });
 
     expect(screen.queryByRole('button', { name: /以后允许/ })).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '确认执行' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '取消' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '允许这一次' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '拒绝' })).toBeInTheDocument();
   });
 
   // "Danger level decides whether you can settle it once and for all"
@@ -255,8 +255,8 @@ describe('CommandConfirmDialog', () => {
 
       expect(screen.getByText('上传 2 个文件到 oa.example.com')).toBeInTheDocument();
       expect(screen.getByRole('button', { name: '确认上传' })).toBeInTheDocument();
-      expect(screen.getByRole('button', { name: '取消' })).toBeInTheDocument();
-      expect(screen.queryByRole('button', { name: '确认执行' })).not.toBeInTheDocument();
+      expect(screen.getByRole('button', { name: '拒绝' })).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: '允许这一次' })).not.toBeInTheDocument();
     });
 
     it('never shows the internal tool name', () => {
@@ -361,7 +361,7 @@ describe('audit-review dialog cancellation',()=>{
   const confirm=vi.fn(),cancel=vi.fn();
   render(<CommandConfirmDialog request={request} onConfirm={confirm} onCancel={cancel}/>);
   auditFire.click(screen.getByRole('button',{name:'以后允许向此网站上传'}));
-  auditFire.click(screen.getByRole('button',{name:'取消'}));
+  auditFire.click(screen.getByRole('button',{name:'拒绝'}));
   expect(guard()).toBe(false);
   await auditAct(async()=>release(false));
   expect(cancel).toHaveBeenCalledTimes(1);expect(confirm).not.toHaveBeenCalled();
@@ -453,16 +453,16 @@ describe('command approval: only a press on its own buttons answers it', () => {
     expect(onConfirm).not.toHaveBeenCalled();
   });
 
-  it('cancels from 「取消」', async () => {
+  it('cancels from 「拒绝」', async () => {
     const { onConfirm, onCancel } = open(commandRequest());
-    await userEvent.setup().click(screen.getByRole('button', { name: '取消' }));
+    await userEvent.setup().click(screen.getByRole('button', { name: '拒绝' }));
     expect(onCancel).toHaveBeenCalledTimes(1);
     expect(onConfirm).not.toHaveBeenCalled();
   });
 
-  it('confirms once from 「确认执行」', async () => {
+  it('confirms once from 「允许这一次」', async () => {
     const { onConfirm, onCancel } = open(commandRequest());
-    await userEvent.setup().click(screen.getByRole('button', { name: '确认执行' }));
+    await userEvent.setup().click(screen.getByRole('button', { name: '允许这一次' }));
     expect(onConfirm).toHaveBeenCalledTimes(1);
     expect(onCancel).not.toHaveBeenCalled();
   });
@@ -484,12 +484,12 @@ describe('command approval: only a press on its own buttons answers it', () => {
   it('has no confirming control for a blocked command', () => {
     open(commandRequest({ level: 'block' }));
     expect(screen.getByRole('heading', { name: '操作已阻止' })).toBeInTheDocument();
-    expect(buttonNames()).toEqual(['取消']);
+    expect(buttonNames()).toEqual(['拒绝']);
   });
 
   it('has no confirming control for a blocked browser action; blocking the site stays', () => {
     open(browserRequest({ level: 'block' }));
-    expect(buttonNames()).toEqual(['取消', '禁止此网站']);
+    expect(buttonNames()).toEqual(['拒绝', '禁止此网站']);
   });
 
   it('fires no second action while a standing grant is being saved', async () => {
@@ -623,10 +623,10 @@ describe('command approval as an approval layer', () => {
     ['a dangerous command', command({ level: 'danger' }), '危险操作确认'],
     ['a blocked command', command({ level: 'block' }), '操作已阻止'],
     ['a browser action with a standing grant on offer', browser(), '浏览器操作确认'],
-  ] as const)('opens with the focus on 「取消」: %s', (_name, request, title) => {
+  ] as const)('opens with the focus on 「拒绝」: %s', (_name, request, title) => {
     open(request);
     expect(approval(title)).toBeInTheDocument();
-    expect(button('取消')).toHaveFocus();
+    expect(button('拒绝')).toHaveFocus();
   });
 
   it('cancels on Enter pressed right after it opened', async () => {
@@ -673,7 +673,7 @@ describe('command approval as an approval layer', () => {
       await user.tab();
       seen.push(document.activeElement?.textContent || document.activeElement?.getAttribute('aria-label') || null);
     }
-    expect(seen).toEqual(['确认执行', '关闭', '取消', '确认执行']);
+    expect(seen).toEqual(['允许这一次', '关闭', '拒绝', '允许这一次']);
   });
 
   describe('the windows around it', () => {
@@ -729,7 +729,7 @@ describe('command approval as an approval layer', () => {
       expect(calls.onSearch.mock.calls).toEqual([[false]]);
       expect(box('Search')).toBeNull();
       expect(approval()).toHaveAttribute('data-state', 'open');
-      expect(button('取消')).toHaveFocus();
+      expect(button('拒绝')).toHaveFocus();
       unanswered(calls);
 
       view.rerender(<Page approvalShown />);
@@ -761,7 +761,7 @@ describe('command approval as an approval layer', () => {
       // The first is answered: its owner takes it off the page.
       view.rerender(<Page second />);
       expect(approval('危险操作确认')).toBeInTheDocument();
-      expect(button('取消')).toHaveFocus();
+      expect(button('拒绝')).toHaveFocus();
       unanswered(calls);
       expect(calls.secondConfirm).not.toHaveBeenCalled();
       expect(calls.secondCancel).not.toHaveBeenCalled();
@@ -825,7 +825,7 @@ describe('command approval as an approval layer', () => {
       expect(screen.queryByRole('dialog', { name: 'Add a service' })).toBeNull();
       expect(screen.queryByRole('alertdialog', { name: '放弃这些内容？' })).toBeNull();
       expect(approval()).toBeInTheDocument();
-      expect(button('取消')).toHaveFocus();
+      expect(button('拒绝')).toHaveFocus();
       expect(calls.onForm).not.toHaveBeenCalled();
       unanswered(calls);
 
@@ -920,7 +920,7 @@ describe('command approval as an approval layer', () => {
       expect(button('禁止此网站')).toHaveClass('text-danger');
     });
 
-    it('keeps its buttons focusable and inert while a site rule is being saved; 「取消」 still cancels', async () => {
+    it('keeps its buttons focusable and inert while a site rule is being saved; deny still cancels', async () => {
       const user = userEvent.setup();
       vi.spyOn(useSettingsStore.getState(), 'grantBrowserPermissionTargets').mockImplementation(() => new Promise<boolean>(() => undefined));
       const { onConfirm, onCancel } = open(browser());
@@ -930,10 +930,10 @@ describe('command approval as an approval layer', () => {
         expect(button(name)).toHaveAttribute('aria-disabled', 'true');
         expect(button(name)).not.toBeDisabled();
       }
-      expect(button('取消')).not.toHaveAttribute('aria-disabled');
+      expect(button('拒绝')).not.toHaveAttribute('aria-disabled');
       expect(button('以后允许在此网站浏览')).toHaveFocus();
 
-      await user.click(button('取消'));
+      await user.click(button('拒绝'));
       expect(onCancel).toHaveBeenCalledTimes(1);
       expect(onConfirm).not.toHaveBeenCalled();
     });

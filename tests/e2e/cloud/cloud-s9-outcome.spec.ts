@@ -75,9 +75,15 @@ test.describe('S9 不确定这一步有没有完成', () => {
         return op.opId;
       });
       await pressWhenSettled(question.getByRole('button', { name: /本周/ }));
+      await pressWhenSettled(question.getByRole('button', { name: '提交', exact: true }));
       const card = status.getByRole('group', { name: '不确定这一步有没有完成' });
+      await pressWhenSettled(card.getByRole('button', { name: '查看详细信息' }));
       await expect(card.getByText(userText)).toBeVisible();
       await pressWhenSettled(card.getByRole('button', { name: label }));
+      if (choice === 'retry') {
+        const confirm = page.getByRole('alertdialog', { name: '确定再做一次？' });
+        await pressWhenSettled(confirm.getByRole('button', { name: label }));
+      }
       await expect(card).toBeHidden();
       if (choice === 'stop') {
         await eventually(() => server.query<{ state: string }>('SELECT state FROM runs WHERE id = ?', run.id)[0].state === 'stopped',

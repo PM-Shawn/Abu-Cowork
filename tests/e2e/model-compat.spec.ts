@@ -512,7 +512,7 @@ test.describe.serial('Electron local and third-party model compatibility', () =>
     await expect(commandDialogTitle(page)).toBeVisible({ timeout: READY_TIMEOUT });
     await expect(page.getByText(command, { exact: true })).toBeVisible();
     expect(fs.existsSync(sentinel)).toBe(true);
-    await pressWhenSettled(page.getByRole('button', { name: /^(取消|Cancel)$/ }));
+    await pressWhenSettled(page.getByRole('button', { name: /^(拒绝|Deny)$/ }));
 
     await expect(page.getByText(answer, { exact: true })).toBeVisible({ timeout: READY_TIMEOUT });
     await expect(commandDialogTitle(page)).toBeHidden();

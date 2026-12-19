@@ -191,6 +191,7 @@ test.describe('a pointer press that began before a confirming control could be r
 
     // The user's own press answers once.
     await pressWhenSettled(row('英文版'));
+    await pressWhenSettled(page.getByRole('button', { name: /^(提交|Submit)$/ }));
     await expect(page.getByText(CLOSING_REPLY, { exact: true })).toBeVisible({ timeout: READY_TIMEOUT });
     expect(taskRequests(mock!)).toHaveLength(2);
     const answer = JSON.stringify(taskRequests(mock!)[1].body);

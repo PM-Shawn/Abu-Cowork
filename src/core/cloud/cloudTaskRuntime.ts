@@ -97,8 +97,9 @@ export function cloudRunStatusLabel(
     : null;
   switch (waitingFor) {
     case 'approval':
-    case 'question':
       return cloudText.waitingApproval;
+    case 'question':
+      return cloudText.waitingQuestion;
     case 'localStep':
       return cloudText.waitingLocalStep;
     case 'login':

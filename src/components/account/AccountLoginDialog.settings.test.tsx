@@ -568,7 +568,7 @@ describe('AccountLoginDialog opened from the settings window', () => {
       expect(useSettingsStore.getState().accountLoginOpen).toBe(true);
       expect(answers).toEqual([]);
 
-      await userEvent.setup().click(screen.getByRole('button', { name: '取消' }));
+      await userEvent.setup().click(screen.getByRole('button', { name: '拒绝' }));
       await act(async () => { await Promise.resolve(); });
       expect(answers).toEqual([false]);
       expect(shownLoginWindow()).not.toBeNull();
@@ -589,7 +589,7 @@ describe('AccountLoginDialog opened from the settings window', () => {
       expect(shownLoginWindow()).toBeNull();
       expect(cancel).not.toHaveBeenCalled();
 
-      await user.click(screen.getByRole('button', { name: '确认执行' }));
+      await user.click(screen.getByRole('button', { name: '允许这一次' }));
       await act(async () => { await Promise.resolve(); });
       expect(answers).toEqual([true]);
       expect(shownLoginWindow()).not.toBeNull();
@@ -611,7 +611,7 @@ describe('AccountLoginDialog opened from the settings window', () => {
       expect(cancel).not.toHaveBeenCalled();
       expect(answers).toEqual([]);
 
-      await userEvent.setup().click(screen.getByRole('button', { name: '取消' }));
+      await userEvent.setup().click(screen.getByRole('button', { name: '拒绝' }));
       await act(async () => { await Promise.resolve(); });
       expect(answers).toEqual([false]);
       expect(loginWindow()).toBeNull();
@@ -660,7 +660,7 @@ describe('AccountLoginDialog opened from the settings window', () => {
 
         const answers = askCommand();
         expect(loginWindow()).toHaveAttribute('hidden');
-        await user.click(screen.getByRole('button', { name: '取消' }));
+        await user.click(screen.getByRole('button', { name: '拒绝' }));
         await act(async () => { await Promise.resolve(); });
         expect(answers).toEqual([false]);
 

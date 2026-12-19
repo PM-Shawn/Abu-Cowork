@@ -154,6 +154,7 @@ test.describe('S8 需要这台电脑的一步', () => {
         store.db.prepare('UPDATE runs SET waiting_for = ? WHERE id = ?').run(kind, run.id);
       });
       await pressWhenSettled(question.getByRole('button', { name: /报销单/ }));
+      await pressWhenSettled(question.getByRole('button', { name: '提交', exact: true }));
       await expect(status.getByText(label, { exact: true })).toBeVisible();
       const takeover = status.getByRole('button', { name: '在云端浏览器里接管', exact: true });
       await expect(takeover).toBeVisible();

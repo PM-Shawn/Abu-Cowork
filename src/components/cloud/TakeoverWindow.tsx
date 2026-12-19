@@ -16,6 +16,8 @@ import { RpcErrorCode } from '@abu/protocol';
 import { Button } from '@/components/ds/button';
 import { Dialog } from '@/components/ds/dialog';
 import { InlineMessage } from '@/components/ds/inline-message';
+import { Spinner } from '@/components/ds/spinner';
+import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { TextArea } from '@/components/ds/text-area';
 import {
   closeTakeoverStream,
@@ -72,12 +74,20 @@ function TakeoverWindow({ relogin = false, onFocusUnplaced }: {
   /** Called once the window has gone and the control that opened it is no longer on the page (`Dialog onFocusUnplaced`). */
   onFocusUnplaced?: () => void;
 }) {
-  const { t } = useI18n();
+  const { t, format } = useI18n();
   const connection = useContext(CloudConnectionContext);
   const state = useSyncExternalStore(subscribeCloudTakeover, getCloudTakeoverState);
   const conversationId = relogin ? null : state.conversationId;
   const site = relogin ? state.site : undefined;
   const open = state.open && (conversationId !== null || site !== undefined);
+  const waitingFor = useCloudTaskStore((s) => conversationId ? s.conversations[conversationId]?.waitingFor : undefined);
+  const reason = site !== undefined ? t.cloud.browserLoginRelogin
+    : waitingFor === 'login' ? t.cloud.waitingLogin
+    : waitingFor === 'verification' ? t.cloud.waitingVerification
+    : waitingFor === 'payment' ? t.cloud.waitingPayment : null;
+  const [attempt, setAttempt] = useState(0);
+  const doneRef = useRef<HTMLButtonElement>(null);
+  const retryRef = useRef<HTMLButtonElement>(null);
 
   // The latest frame is decoded while the one before it stays on screen; input names the one on screen.
   const [received, setReceived] = useState<Frame | null>(null);
@@ -185,7 +195,13 @@ function TakeoverWindow({ relogin = false, onFocusUnplaced }: {
       if (urls.shown !== null && urls.shown !== urls.received) URL.revokeObjectURL(urls.shown);
       urlsRef.current = { received: null, shown: null };
     };
-  }, [open, conversationId, site, connection, fail, stop, withdraw]);
+  }, [open, conversationId, site, connection, fail, stop, withdraw, attempt]);
+
+  useEffect(() => {
+    if (!open) return;
+    if (failure) retryRef.current?.focus();
+    else if (attempt > 0 && !shown) doneRef.current?.closest<HTMLElement>('[role="dialog"]')?.focus();
+  }, [open, failure, attempt, shown]);
 
   // A frame is confirmed once it is on screen, and from then on input names it.
   const showFrame = (frame: Frame) => {
@@ -280,6 +296,8 @@ function TakeoverWindow({ relogin = false, onFocusUnplaced }: {
     || event.key === 'Process'
     || event.keyCode === 229
     || event.key === 'Escape'
+    || event.key === 'Tab'
+    || event.key === 'F6'
     || isPasteShortcut(event);
 
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -293,7 +311,7 @@ function TakeoverWindow({ relogin = false, onFocusUnplaced }: {
   };
 
   // A key whose press went to the page sends its release; any other release stays here.
-  const handleKeyUp = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+  const handleKeyUp = (event: KeyboardEvent<HTMLDivElement>) => {
     const current = shownRef.current;
     if (!current || !pressedKeysRef.current.delete(keyIdentity(event))) return;
     const input = buildKeyTakeoverInput(current.frameId, 'keyUp', event);
@@ -320,7 +338,16 @@ function TakeoverWindow({ relogin = false, onFocusUnplaced }: {
     sendToPage({ kind: 'text', frameId: current.frameId, text });
   };
 
+  const switchFocus = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== 'F6' || !shown || failure || composingRef.current) return;
+    event.preventDefault();
+    if (event.repeat) return;
+    const next = event.target === inputRef.current ? doneRef.current : inputRef.current;
+    next?.focus({ focusVisible: true });
+  };
+
   return (
+    <div className="contents" onKeyDown={switchFocus} onKeyUp={handleKeyUp}>
     <Dialog
       open={open}
       onOpenChange={(next) => { if (!next) closeCloudTakeover(); }}
@@ -333,10 +360,15 @@ function TakeoverWindow({ relogin = false, onFocusUnplaced }: {
       contentProps={{ 'data-testid': 'cloud-takeover-dialog' }}
       header={failure === null ? (
         <div className="flex min-h-13 items-center justify-between gap-3 border-b border-separator px-4 pr-12">
-          <div className="min-w-0 flex-1 truncate font-code text-ui-sm text-label-secondary" data-testid="takeover-origin">
-            {shown ? originOfUrl(shown.url) : ''}
+          <div className="min-w-0 flex-1 text-ui-sm">
+            {reason && <div className="text-label">{format(t.cloud.takeoverHint, { reason })}</div>}
+            <div className="truncate font-code text-label-secondary" data-testid="takeover-origin">
+              {shown ? originOfUrl(shown.url) : ''}
+            </div>
           </div>
           <Button
+            ref={doneRef}
+            title={shown ? t.cloud.takeoverSwitchFocus : t.cloud.takeoverDonePending}
             size="sm"
             variant="primary"
             disabled={!shown}
@@ -353,10 +385,16 @@ function TakeoverWindow({ relogin = false, onFocusUnplaced }: {
           <div className="w-full max-w-md">
             <InlineMessage tone="danger">{failure === 'offline' ? t.cloud.serverOffline : t.cloud.takeoverFailed}</InlineMessage>
           </div>
-          <Button variant="secondary" onClick={closeCloudTakeover}>{t.common.close}</Button>
+          <div className="flex gap-2">
+            <Button variant="secondary" onClick={closeCloudTakeover}>{t.common.close}</Button>
+            <Button ref={retryRef} variant="primary" onClick={() => setAttempt((value) => value + 1)}>{t.common.retry}</Button>
+          </div>
         </div>
       ) : (
         <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-hidden bg-desk p-4">
+          {!shown && <div className="absolute">
+            <Spinner label={site !== undefined ? t.cloud.reloginLoading : t.cloud.takeoverLoading} />
+          </div>}
           {received && (
             <>
               <img
@@ -384,7 +422,6 @@ function TakeoverWindow({ relogin = false, onFocusUnplaced }: {
                 spellCheck={false}
                 className="sr-only"
                 onKeyDown={handleKeyDown}
-                onKeyUp={handleKeyUp}
                 onCompositionStart={() => { composingRef.current = true; }}
                 onCompositionEnd={handleCompositionEnd}
                 onPaste={handlePaste}
@@ -397,6 +434,7 @@ function TakeoverWindow({ relogin = false, onFocusUnplaced }: {
         </div>
       )}
     </Dialog>
+    </div>
   );
 }
 

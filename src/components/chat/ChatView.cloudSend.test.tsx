@@ -541,7 +541,7 @@ describe('ChatView cloud sends', () => {
         ...remote, status: 'waiting', waitingFor: 'question',
         pending: { id: 'q', revision: 1, detail: { payload: { questions: [question] } } },
       });
-      if (kind === 'approval') expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+      if (kind === 'approval') expect(screen.getByRole('group', { name: '等你确认' })).toBeInTheDocument();
       else expect(screen.getByText(question.question)).toBeInTheDocument();
       await change('offline', 1);
       await act(() => vi.advanceTimersByTimeAsync(150));
@@ -634,7 +634,7 @@ describe('ChatView cloud sends', () => {
         expect(screen.getByTestId('conversation-location-badge')).toHaveTextContent(device.deviceName);
         fireEvent.doubleClick(screen.getByTitle(remote.title));
         expect(screen.queryByDisplayValue(remote.title)).toBeNull();
-        expect(screen.queryByRole('alertdialog')).toBeNull();
+        expect(screen.queryByRole('group', { name: '等你确认' })).toBeNull();
         expect(useToastStore.getState().toasts).toHaveLength(0);
         expect(call.mock.calls.filter(([method]) => method === 'conversations.read')).toHaveLength(revision);
         const composer = screen.getByRole('textbox');
@@ -754,6 +754,7 @@ describe('ChatView cloud sends', () => {
       useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-7', state: 'waiting', waitingFor: 'question',
         pendingId: 'q', pendingRevision: 3, pendingDetail: { payload: { questions: [question] } } });
       render(<ChatView />);
+      expect(screen.queryByText(getI18n().status.thinking)).toBeNull();
       fireEvent.change(document.querySelector('[data-chat-composer]')!, { target: { value: 'CSV' } });
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: /发送/ })); });
       expect(call).toHaveBeenCalledWith('questions.answer', expect.objectContaining({ answer: 'CSV' }));

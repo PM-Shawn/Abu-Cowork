@@ -31,7 +31,7 @@ async function requestApproval() {
   const { page, root } = await pairDesktop();
   await chooseRunLocation(page, '云端');
   await sendMessage(page, title);
-  const dialog = page.getByRole('alertdialog', { name: '等你确认' });
+  const dialog = page.getByRole('group', { name: '等你确认' });
   await expect(dialog).toContainText(command, { timeout: 90_000 });
   return { page, dialog, root };
 }
@@ -65,7 +65,7 @@ test.describe('S4 云端任务确认', () => {
 
   test('S4 批准后云端任务继续执行并完成', async () => {
     const { dialog } = await requestApproval();
-    await pressWhenSettled(dialog.getByRole('button', { name: '批准' }));
+    await pressWhenSettled(dialog.getByRole('button', { name: '允许这一次' }));
     await expect(dialog).toBeHidden();
     await cloudTaskFinished(server, title);
     expect(server.query('SELECT state FROM approvals')).toEqual([{ state: 'allowed' }]);
@@ -87,9 +87,9 @@ test.describe('S4 云端任务确认', () => {
     await reopened.page.getByRole('button', { name: '显示侧栏', exact: true }).click();
     const waiting = reopened.page.getByRole('region', { name: '等你处理' });
     await waiting.getByRole('button', { name: /等你确认/ }).click({ timeout: 90_000 });
-    const dialog = reopened.page.getByRole('alertdialog', { name: '等你确认' });
+    const dialog = reopened.page.getByRole('group', { name: '等你确认' });
     await expect(dialog).toContainText(command);
-    await pressWhenSettled(dialog.getByRole('button', { name: '批准' }));
+    await pressWhenSettled(dialog.getByRole('button', { name: '允许这一次' }));
     await expect(dialog).toBeHidden();
     await cloudTaskFinished(server, title);
     expect(server.query('SELECT state FROM approvals')).toEqual([{ state: 'allowed' }]);

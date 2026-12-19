@@ -2067,7 +2067,7 @@ export default function ChatView({
                 // Covers the gap before the next assistant placeholder is created.
                 // This occurs both on a normal send and when a staged queue item
                 // is consumed after earlier assistant turns already exist.
-                showTypingIndicator={shouldShowTypingIndicator(activeConv?.status, visibleMessages)}
+                showTypingIndicator={cloudState?.status !== 'waiting' && shouldShowTypingIndicator(activeConv?.status, visibleMessages)}
                 // AgentStatusStrip above the composer (always mounted for the
                 // active conversation) says 「正在重试」; the list keeps 「思考中」 so
                 // the sentence shows once.
@@ -2107,6 +2107,8 @@ export default function ChatView({
                   <GoalRoundMarker message={group[0]} />
                   {group.length > 1 && (
                     <MessageGroup
+                      cloudConversation={activeConvIsCloud}
+                      cloudWaiting={cloudState?.status === 'waiting'}
                       conversationId={activeConv.id}
                       messages={group.slice(1)}
                       isLastGroup={index === messageGroups.length - 1}
@@ -2125,6 +2127,8 @@ export default function ChatView({
                 <BrowserRunReportCard message={group[0]} />
               ) : (
                 <MessageGroup
+                  cloudConversation={activeConvIsCloud}
+                  cloudWaiting={cloudState?.status === 'waiting'}
                   conversationId={activeConv.id}
                   messages={group}
                   isLastGroup={index === messageGroups.length - 1}

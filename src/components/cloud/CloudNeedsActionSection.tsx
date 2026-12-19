@@ -15,7 +15,7 @@ export function CloudRunStatusText({ conversationId }: { conversationId: string 
   const label = cloudRunStatusLabel(t.cloud, conversation.status, conversation.waitingFor, conversation.pendingDetail);
   if (!label) return null;
   return (
-    <span className="shrink-0">
+    <span className="inline-flex shrink-0 items-center">
       <Tag tone={conversation.status === 'waiting' ? 'warning' : 'neutral'}>{label}</Tag>
     </span>
   );

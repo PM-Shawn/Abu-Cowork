@@ -9,6 +9,7 @@ import type { CloudConnection, CloudSnapshot } from '@/core/cloud/connection';
 import type { CloudTakeoverEvent, ScreencastFrameHeader } from '@/core/cloud/bridge';
 import { closeCloudTakeover, getCloudTakeoverState, openCloudRelogin, openCloudTakeover } from '@/core/cloud/takeover';
 import { setLanguage } from '@/i18n';
+import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import TakeoverButton from './TakeoverButton';
 import TakeoverWindow from './TakeoverWindow';
 
@@ -141,8 +142,11 @@ describe('TakeoverWindow', () => {
 
   it('shows the frame and its origin only, and confirms each frame once it is on screen', async () => {
     const connection = createFakeConnection();
+    useCloudTaskStore.getState().applyRunState({ conversationId: 'conv-1', state: 'waiting', waitingFor: 'login' });
     renderWindow(connection);
     act(() => openCloudTakeover('conv-1'));
+    expect(screen.getByText('需要登录 · 完成后点右侧「完成了」')).toBeInTheDocument();
+    act(() => useCloudTaskStore.setState({ conversations: {} }));
 
     await waitFor(() => expect(connection.openBrowserTakeover).toHaveBeenCalledWith('conv-1'));
     await waitFor(() => expect(cloudMock).toHaveBeenCalledWith('takeover.open', {
@@ -151,6 +155,8 @@ describe('TakeoverWindow', () => {
     }));
     // The window reads the app's connection; it starts nothing of its own.
     expect(connection.start).not.toHaveBeenCalled();
+    expect(screen.getByText('正在打开云端浏览器画面…')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '完成了' })).toHaveAttribute('title', '画面加载完成后可点击');
 
     emitFrame('transfer-1', frameHeader(1, 'https://shop.example/account/login?next=%2Forders'));
     const image = await screen.findByRole('img', { name: '云端浏览器画面' });
@@ -266,7 +272,24 @@ describe('TakeoverWindow', () => {
     ]);
   });
 
-  it('ignores focusChanged and shows only a close button on other errors', async () => {
+  it('keeps Tab in the window and switches between the toolbar and input with F6', async () => {
+    const connection = createFakeConnection();
+    await openWithFrame(connection);
+    const input = screen.getByRole('textbox');
+    input.focus();
+    for (const shiftKey of [false, true]) {
+      expect(fireEvent.keyDown(input, { key: 'Tab', code: 'Tab', shiftKey })).toBe(true);
+      fireEvent.keyUp(input, { key: 'Tab', code: 'Tab', shiftKey });
+    }
+    fireEvent.keyDown(input, { key: 'F6', code: 'F6' });
+    const done = screen.getByRole('button', { name: '完成了' });
+    expect(done).toHaveFocus();
+    fireEvent.keyDown(done, { key: 'F6', code: 'F6' });
+    expect(input).toHaveFocus();
+    expect(connection.sendBrowserTakeoverInput).not.toHaveBeenCalledWith('conv-1', 'transfer-1', expect.objectContaining({ kind: 'key' }));
+  });
+
+  it('ignores focusChanged and retries the stream after other errors', async () => {
     const sendInput = vi.fn(async (_conv: string, _tid: string, input: { kind: string }) => {
       if (input.kind === 'mouse') throw new CloudRpcError(RpcErrorCode.focusChanged, 'focusChanged');
       if (input.kind === 'key') throw new CloudRpcError(RpcErrorCode.inputFailed, 'inputFailed');
@@ -287,20 +310,23 @@ describe('TakeoverWindow', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('无法继续在云端浏览器里接管。');
     expect(screen.queryByRole('button', { name: '完成了' })).toBeNull();
     const buttons = screen.getAllByRole('button');
-    expect(buttons).toHaveLength(1);
-    expect(buttons[0]).toHaveAccessibleName('关闭');
+    expect(buttons).toHaveLength(2);
+    expect(screen.getByRole('button', { name: '关闭' })).toBeEnabled();
     expect(cloudMock).toHaveBeenCalledWith('takeover.close', { transferId: 'transfer-1' });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '重试' })); });
+    expect(connection.openBrowserTakeover).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 
   it.each([
     ['the server ends the stream', { type: 'closed', transferId: 'transfer-1' } as const],
     ['the stream fails', { type: 'error', transferId: 'transfer-1', message: 'Invalid screen frame body' } as const],
-  ])('shows the error with only 「关闭」 when %s', async (_name, event) => {
+  ])('offers close and retry when %s', async (_name, event) => {
     const connection = createFakeConnection();
     await openWithFrame(connection);
     emitEvent(event);
     expect(await screen.findByRole('alert')).toHaveTextContent('无法继续在云端浏览器里接管。');
-    expect(screen.getAllByRole('button').map((button) => button.getAttribute('aria-label') ?? button.textContent)).toEqual(['关闭']);
+    expect(screen.getAllByRole('button').map((button) => button.getAttribute('aria-label') ?? button.textContent)).toEqual(['关闭', '重试']);
     expect(connection.cancelBrowserTakeover).toHaveBeenCalledWith('transfer-1');
     fireEvent.click(screen.getByRole('button', { name: '关闭' }));
     expect(getCloudTakeoverState().open).toBe(false);
@@ -436,6 +462,8 @@ describe('TakeoverWindow', () => {
       // One window, named after what the person pressed; the window of a task's takeover stays closed.
       expect(screen.getAllByTestId('cloud-takeover-dialog')).toHaveLength(1);
       expect(screen.getByRole('dialog', { name: '重新登录' })).toBeInTheDocument();
+      expect(screen.getByText('正在打开云端浏览器…')).toBeInTheDocument();
+      expect(screen.getByText('重新登录 · 完成后点右侧「完成了」')).toBeInTheDocument();
       expect(connection.openBrowserTakeover).not.toHaveBeenCalled();
 
       emitFrame('relogin-1', frameHeader(1, 'https://www.bank.example/login'));

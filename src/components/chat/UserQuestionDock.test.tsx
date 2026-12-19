@@ -21,6 +21,9 @@ vi.mock('@/i18n', () => ({
     t: {
       userQuestion: {
         singleSelectHint: '单选',
+        collapseQuestion: '收起问题',
+        expandQuestion: '展开回答',
+        collapsed: '等你回答：{question}',
         multiSelectHint: '可多选',
         otherOptionLabel: '其他…',
         otherInputPlaceholder: '请输入自定义内容',
@@ -217,8 +220,16 @@ describe('UserQuestionDock', () => {
     const resolveSpy = vi.spyOn(bridge, 'resolveUserQuestion');
     renderDock(SINGLE_PAYLOAD, 'tc-single');
 
-    // Clicking a single-select option on the last question auto-submits.
     await user.click(screen.getByText('详细').closest('button')!);
+    expect(mockSetAnswers).not.toHaveBeenCalled();
+    expect(screen.queryByText('1 / 1')).toBeNull();
+    expect(screen.queryByLabelText('下一题')).toBeNull();
+    await user.click(screen.getByLabelText('收起问题'));
+    expect(screen.getByText('等你回答：你希望输出什么格式？')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '提交' })).toBeNull();
+    await user.click(screen.getByLabelText('展开回答'));
+    passSettleInterval();
+    await user.click(screen.getByText('提交'));
 
     expect(mockSetAnswers).toHaveBeenCalledWith(
       'conv-a',
@@ -298,9 +309,10 @@ describe('UserQuestionDock', () => {
     await user.click(screen.getByText('跳过').closest('button')!);
     expect(screen.getByText('2 / 2')).toBeInTheDocument();
 
-    // Answer question 2 (single-select, last page → auto submit).
     passSettleInterval();
     await user.click(screen.getByText('C').closest('button')!);
+    expect(mockSetAnswers).not.toHaveBeenCalled();
+    await user.click(screen.getByText('提交'));
 
     expect(resolveSpy).toHaveBeenCalledWith(
       'tc-two',
@@ -394,11 +406,15 @@ describe('UserQuestionDock', () => {
 
     afterEach(() => { vi.restoreAllMocks(); });
 
-    it('takes the focus when it appears, and the first press of Enter answers a single-choice question', () => {
+    it('takes focus and requires two distinct presses of Enter for the last single choice', () => {
       const resolveSpy = vi.spyOn(bridge, 'resolveUserQuestion');
       renderDock(SINGLE_PAYLOAD, 'tc-first-press');
       expect(dock()).toHaveFocus();
 
+      pressed('Enter');
+      repeated('Enter');
+      expect(resolveSpy).not.toHaveBeenCalled();
+      released('Enter');
       pressed('Enter');
 
       expect(resolveSpy).toHaveBeenCalledExactlyOnceWith('tc-first-press', answered(['详细']));
@@ -417,6 +433,8 @@ describe('UserQuestionDock', () => {
       released('Enter');
       pressed('Enter');
 
+      released('Enter');
+      pressed('Enter');
       expect(resolveSpy).toHaveBeenCalledExactlyOnceWith('tc-held', answered(['详细']));
     });
 
@@ -434,6 +452,8 @@ describe('UserQuestionDock', () => {
       released('Enter');
       pressed('Enter');
 
+      released('Enter');
+      pressed('Enter');
       expect(resolveSpy).toHaveBeenCalledExactlyOnceWith('tc-held-two', answered(['A'], ['C']));
     });
 
@@ -655,6 +675,7 @@ describe('UserQuestionDock', () => {
         expect(dock()).toHaveFocus();
         passSettleInterval();
         await user.click(screen.getByText('C').closest('button')!);
+        await user.keyboard('{Enter}');
         expect(resolveSpy).toHaveBeenCalledExactlyOnceWith('tc-typing', answered(['A'], ['C']));
       });
     });
@@ -670,6 +691,8 @@ describe('UserQuestionDock', () => {
       // Three steps down from the first option end on 跳过; two steps up end on the second option.
       pressed('ArrowUp');
       pressed('ArrowUp');
+      pressed('Enter');
+      released('Enter');
       pressed('Enter');
       expect(resolveSpy).toHaveBeenCalledExactlyOnceWith('tc-held-arrow', answered(['简洁']));
     });
@@ -703,12 +726,14 @@ describe('UserQuestionDock', () => {
       const resolveSpy = vi.spyOn(bridge, 'resolveUserQuestion');
       renderDockJustAsked(SINGLE_PAYLOAD, 'tc-early');
       pointerPress(row('详细'));
+      expect(named('提交')).toBeDisabled();
       expect(resolveSpy).not.toHaveBeenCalled();
       expect(mockSetAnswers).not.toHaveBeenCalled();
       expect(screen.getByText('你希望输出什么格式？')).toBeInTheDocument();
 
       passSettleInterval();
       pointerPress(row('详细'));
+      pointerPress(named('提交'));
       expect(resolveSpy).toHaveBeenCalledExactlyOnceWith('tc-early', answered(['详细']));
     });
 
@@ -730,10 +755,13 @@ describe('UserQuestionDock', () => {
       const resolveSpy = vi.spyOn(bridge, 'resolveUserQuestion');
       renderDockJustAsked(SINGLE_PAYLOAD, 'tc-key-row');
       fireEvent.click(row('简洁'), { detail: 0 });
+      fireEvent.click(named('提交'), { detail: 0 });
       expect(resolveSpy).toHaveBeenCalledExactlyOnceWith('tc-key-row', answered(['简洁']));
       cleanup();
 
       renderDockJustAsked(SINGLE_PAYLOAD, 'tc-key-dock');
+      fireEvent.keyDown(dock(), { key: 'Enter', code: 'Enter' });
+      fireEvent.keyUp(dock(), { key: 'Enter', code: 'Enter' });
       fireEvent.keyDown(dock(), { key: 'Enter', code: 'Enter' });
       expect(resolveSpy).toHaveBeenLastCalledWith('tc-key-dock', answered(['详细']));
     });
@@ -762,11 +790,13 @@ describe('UserQuestionDock', () => {
       expect(screen.getByText('2 / 2')).toBeInTheDocument();
       // The second press arrives at the same spot: the first option of the next question is there now.
       pointerPress(row('C'), 2);
+      expect(named('提交')).toBeDisabled();
       expect(resolveSpy).not.toHaveBeenCalled();
       expect(screen.getByText('第二题？')).toBeInTheDocument();
 
       passSettleInterval();
       pointerPress(row('C'));
+      pointerPress(named('提交'));
       expect(resolveSpy).toHaveBeenCalledExactlyOnceWith('tc-double', answered(['A'], ['C']));
     });
 

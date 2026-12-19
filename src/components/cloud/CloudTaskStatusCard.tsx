@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type Ref } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore, type Ref } from 'react';
+import { deviceToolLabel } from '@/utils/toolLabels';
 import { format, useI18n } from '@/i18n';
 import { Button, IconButton } from '@/components/ds/button';
 import { AppIcons } from '@/components/ds/icons';
@@ -134,17 +135,17 @@ function RunState({ localId, conversation, onArrivedWithoutFocus, composerAnswer
   conversation: CloudConversationState;
   onArrivedWithoutFocus?: (question: ArrivedQuestion | null) => void;
 }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   if (conversation.status === 'queued') {
     return <Queued count={conversation.queuePosition} />;
   }
   if (conversation.status === 'waiting') {
     const { waitingFor, pendingId, pendingRevision, pendingDetail } = conversation;
     if (pendingId && pendingRevision !== undefined && pendingDetail
-      && (waitingFor === 'question' || waitingFor === 'outcome')) {
+      && (waitingFor === 'approval' || waitingFor === 'question' || waitingFor === 'outcome')) {
       return (
         <CloudTaskWait
-          key={JSON.stringify([conversation.id, waitingFor, pendingId, pendingRevision])}
+          key={JSON.stringify([conversation.serverId, conversation.id, waitingFor, pendingId, pendingRevision])}
           conversation={conversation}
           kind={waitingFor}
           id={pendingId}
@@ -156,14 +157,22 @@ function RunState({ localId, conversation, onArrivedWithoutFocus, composerAnswer
       );
     }
     const label = cloudRunStatusLabel(t.cloud, conversation.status, waitingFor, pendingDetail);
-    const reason = waitingFor === 'localStep' && typeof pendingDetail?.reason === 'string'
-      ? pendingDetail.reason.trim()
-      : null;
+    if (waitingFor === 'localStep') {
+      const reason = typeof pendingDetail?.reason === 'string' ? pendingDetail.reason.trim() : '';
+      const generated = /^Run (.+) on the computer$/.exec(reason);
+      const description = generated ? deviceToolLabel(generated[1], locale) : deviceToolLabel(reason, locale) ?? reason;
+      return (
+        <InlineMessage tone="warning" alignFirstLine>
+          <div className="font-medium text-label">{label}</div>
+          {description && <p className="max-h-40 overflow-auto text-ui-sm whitespace-pre-wrap wrap-anywhere text-label-secondary">{description}</p>}
+          <p className="text-ui-sm text-label-secondary">{t.cloud.localStepHint}</p>
+        </InlineMessage>
+      );
+    }
     return label ? (
       <InlineMessage tone="warning"
         action={isTakeoverWaitingFor(waitingFor) ? <TakeoverButton conversationId={conversation.id} waitingFor={waitingFor} /> : undefined}>
         {label}
-        {reason && <p className="max-h-40 overflow-auto text-ui-sm whitespace-pre-wrap wrap-anywhere text-label">{reason}</p>}
       </InlineMessage>
     ) : null;
   }
@@ -196,16 +205,6 @@ export default function CloudTaskStatus({ conversationId, onRunHere, onArrivedWi
   const { t } = useI18n();
   const send = useCloudTaskStore((state) => state.sends[conversationId]);
   const conversation = useCloudConversationState(conversationId);
-  // A run event may replace the wait before the decision RPC returns. Keep the closing dialog mounted.
-  const approval = conversation?.status === 'waiting' && conversation.waitingFor === 'approval'
-    && conversation.pendingId && conversation.pendingRevision !== undefined && conversation.pendingDetail
-    ? conversation : null;
-  const [painted, setPainted] = useState(false);
-  const trackApproval = useCallback((button: HTMLButtonElement | null) => setPainted(button !== null), []);
-  const [held, setHeld] = useState(approval);
-  const sameApproval = approval && held && approval.serverId === held.serverId && approval.id === held.id
-    && approval.pendingId === held.pendingId && approval.pendingRevision === held.pendingRevision;
-  if (held !== approval && (!painted || sameApproval)) setHeld(approval);
   const needsFolder = useCloudTaskStore((state) => state.needsFolder[conversationId] === true);
   const turns = useCloudTaskStore((state) => state.writeBackTurns[conversationId]);
   const resultFiles = useCloudTaskStore((state) => state.resultFiles[conversationId] ?? EMPTY_FILES);
@@ -302,17 +301,7 @@ export default function CloudTaskStatus({ conversationId, onRunHere, onArrivedWi
         </InlineMessage>
       )}
 
-      {held && <CloudTaskWait
-        key={JSON.stringify([held.serverId, held.id, held.pendingId, held.pendingRevision])}
-        cancelRef={trackApproval}
-        active={approval === held}
-        conversation={held}
-        kind="approval"
-        id={held.pendingId!}
-        revision={held.pendingRevision!}
-        detail={held.pendingDetail!}
-      />}
-      {conversation && !approval && <RunState localId={conversationId} conversation={conversation} onArrivedWithoutFocus={onArrivedWithoutFocus} composerAnswerRef={composerAnswerRef} />}
+      {conversation && <RunState localId={conversationId} conversation={conversation} onArrivedWithoutFocus={onArrivedWithoutFocus} composerAnswerRef={composerAnswerRef} />}
 
       {needsFolder && (
         <InlineMessage

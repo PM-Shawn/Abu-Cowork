@@ -4,7 +4,7 @@ import { join, posix, relative, sep } from 'node:path';
 import { Header, ReadEntry, WriteEntryTar } from 'tar';
 import { RpcErrorCode } from '@abu/protocol';
 import { z } from 'zod';
-import { RpcFailure } from '../link/rpcFailure';
+import { RetryableRpcFailure, RpcFailure } from '../link/rpcFailure';
 import { fileBytes, isUnreadableEntry } from '../daemon/storage';
 import { taskFolderConflict } from '../env/taskFolders';
 import type { Store } from '../store/store';
@@ -64,7 +64,7 @@ export function backupReadFailure(store: Store, path: string, error: unknown): n
   // envctl opened every task folder to the server account before the backup; a task that closes
   // one again meanwhile refuses this backup alone, like a task changing a folder while it is opened.
   if (inTaskFolder(path, true) && error instanceof Error && 'code' in error && error.code === 'EACCES') {
-    throw new RpcFailure(RpcErrorCode.requestConflict, taskFolderConflict);
+    throw new RetryableRpcFailure(RpcErrorCode.requestConflict, taskFolderConflict);
   }
   const [root, id] = path.split('/');
   if (id && ['workspaces', 'cloud-folders', 'conversations'].includes(root) && isUnreadableEntry(error)) {

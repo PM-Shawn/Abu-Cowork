@@ -9,7 +9,7 @@ import { projectLedger } from '@/core/session/ledgerReader';
 import { lastUserMessageAt } from '@/core/session/conversationActivity';
 import type { RuntimeLoopState } from '@/core/agent/runtimeContinuation';
 import type { EventLog } from '../link/events';
-import { RpcFailure } from '../link/rpcFailure';
+import { RetryableRpcFailure, RpcFailure } from '../link/rpcFailure';
 import type { MethodRouter, Session } from '../link/session';
 import { releaseToCloud } from '../store/devices';
 import { DATA_EPOCH_SQL, locationRevisionKey } from '../store/settings';
@@ -165,7 +165,7 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     // A conversation a computer gave back to the cloud has no run settings: it takes those a new
     // task gets now, in its package and in the index entry of its copies alike.
     const permissionMode = meta.permissionMode ?? service().defaultRunSettings({ permissionMode: true, model: false })?.permissionMode;
-    if (permissionMode === undefined) throw new RpcFailure(RpcErrorCode.requestConflict, 'No computer has synced the run settings yet');
+    if (permissionMode === undefined) throw new RetryableRpcFailure(RpcErrorCode.requestConflict, 'No computer has synced the run settings yet');
     const storedIndex = jsonFile('index.json');
     const entry = { ...(storedIndex && conversationEntry(id, storedIndex)), ...meta, permissionMode,
       messageCount: messages.length, lastUserMessageAt: lastUserMessageAt(messages) ?? null };

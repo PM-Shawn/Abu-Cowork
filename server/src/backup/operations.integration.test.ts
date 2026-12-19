@@ -236,6 +236,23 @@ it('answers a backup asked for during another backup as maintenance, and makes i
   } finally { await link.close(); dispose(); }
 });
 
+it('refuses a backup while a task changes a folder the backup opens, and makes it under the same request once the task let go', async () => {
+  const { store, dispose } = testStore();
+  const device = pair(store);
+  setBackupKey(store, request.params.recipient, request.params.identityFile);
+  mkdirSync(join(store.dataDir, 'workspaces/folder'), { recursive: true });
+  let taskChanging = true;
+  setTaskFolderGrant(async () => { if (taskChanging) throw new EnvctlFailure('The task changed the folder while it was opened', true); });
+  const link = await connected(store, device);
+  try {
+    link.send('backup.create', { clientRequestId: requestId });
+    expect(await link.read()).toMatchObject({ error: { code: RpcErrorCode.requestConflict } });
+    taskChanging = false;
+    link.send('backup.create', { clientRequestId: requestId });
+    expect(methods['backup.create'].result.parse((await link.read()).result)).toMatchObject({ kind: 'backup' });
+  } finally { setTaskFolderGrant(undefined); await link.close(); dispose(); }
+});
+
 it('keeps a sent manual backup for another download until the computer reports it saved, and answers a repeated report', async () => {
   const { store, dispose } = testStore();
   const device = pair(store);

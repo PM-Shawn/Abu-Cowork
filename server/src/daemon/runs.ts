@@ -19,7 +19,7 @@ import { environmentBindingSchema, environmentId, environmentLimits, environment
 import type { EnvFetchRequest } from '../env/egressFetch';
 import type { EgressProxy } from '../env/egressProxy';
 import type { EventLog } from '../link/events';
-import { RpcFailure } from '../link/rpcFailure';
+import { RetryableRpcFailure, RpcFailure } from '../link/rpcFailure';
 import type { MethodRouter } from '../link/session';
 import { NotifyRouter, type NotificationRequest, type NotifyKind } from '../notify/router';
 import { getSetting } from '../store/settings';
@@ -2932,12 +2932,13 @@ export class RunService {
 
 /**
  * The run service once `RunService.start` returned. The link takes requests while it starts: a
- * method that needs the service before then answers `requestConflict`, and the computer sends it again.
+ * method that needs the service before then answers a retryable `requestConflict`, which saves no
+ * answer, and the computer sends the same request again.
  */
 export function startedRunService(get: () => RunService | undefined): () => RunService {
   return () => {
     const service = get();
-    if (!service) throw new RpcFailure(RpcErrorCode.requestConflict, 'The server is still starting; send the request again later');
+    if (!service) throw new RetryableRpcFailure(RpcErrorCode.requestConflict, 'The server is still starting; send the request again later');
     return service;
   };
 }

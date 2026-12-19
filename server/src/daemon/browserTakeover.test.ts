@@ -20,7 +20,7 @@ import { ending, queueHead, queuePositions } from './queue';
 import { registerRunMethods, RunService } from './runs';
 import { RunStateStore } from './runState';
 import { openFileSession } from './testing/fileServer';
-import { waitForEnvironmentCleanup } from './testing/runFixture';
+import { runStates, waitForEnvironmentCleanup } from './testing/runFixture';
 import { pendingItems } from './waits';
 import { createTasks, registerTaskMethods } from './workspaces';
 import { LocalConnectorDriver, LocalEnvDriver } from './testing/localEnvDriver';
@@ -231,7 +231,7 @@ it.each([false, true])('honors tasks.stop during cancelled handoff recovery with
   }));
 
 it('reads the stop saved while opening the environment before spawning a worker', () =>
-  waitingBrowserService(async ({ store, driver, enqueue, service, workers }) => {
+  waitingBrowserService(async ({ store, driver, enqueue, service, workers, events }) => {
     const create = driver.create.bind(driver);
     vi.spyOn(driver, 'create').mockImplementationOnce(async (...args) => {
       const handle = await create(...args);
@@ -239,7 +239,11 @@ it('reads the stop saved while opening the environment before spawning a worker'
       return handle;
     });
     const runId = enqueue('a');
-    await vi.waitUntil(() => workers.length || service.run(runId).state === 'stopped');
+    // The run shows as stopped before its state file is removed; the removal of the environment
+    // starts no later than the terminal event, which only follows that file work.
+    const ended = Promise.withResolvers<void>();
+    const off = events.listen(event => { if (runStates([event], 'a')[0]?.runId === runId) ended.resolve(); });
+    try { await ended.promise; } finally { off(); }
     expect(workers).toHaveLength(0);
     // The environment of a conversation with no run left is removed.
     await waitForEnvironmentCleanup(service, 'a');

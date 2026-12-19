@@ -292,6 +292,29 @@ describe('Sidebar — Recents row menu', () => {
   });
   afterEach(() => cleanup());
 
+  it('clears local completion when the user is already reading the conversation', () => {
+    resetChat({ activeConversationId: 'c1', conversationIndex: { c1: CONVERSATION }, conversations: { c1: { status: 'completed' } } });
+    renderSidebar();
+    expect(screen.queryByLabelText('已完成')).toBeNull();
+    expect(chat.state.clearCompletedStatus).toHaveBeenCalledWith('c1');
+  });
+
+  it.each(['completed', 'error'])('keeps a local %s indicator until the row is opened', (status) => {
+    vi.useFakeTimers();
+    try {
+      resetChat({ conversationIndex: { c1: CONVERSATION }, conversations: { c1: { status } } });
+      renderSidebar();
+      act(() => vi.advanceTimersByTime(11000));
+      expect(chat.state.clearCompletedStatus).not.toHaveBeenCalled();
+      if (status === 'completed') expect(screen.getByLabelText('已完成')).toHaveClass('bg-success');
+      else expect(screen.getByText('出错了')).toBeVisible();
+      fireEvent.click(screen.getByTitle('Quarterly summary'));
+      expect(chat.state.clearCompletedStatus).toHaveBeenCalledWith('c1');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('opens the row menu from 更多操作 without opening the task', async () => {
     const user = userEvent.setup();
     renderSidebar();
@@ -315,7 +338,50 @@ describe('Sidebar — Recents row menu', () => {
     });
     afterEach(() => {
       vi.restoreAllMocks();
+      useCloudTaskStore.setState({ conversations: {}, links: {}, runHistory: {} });
       handoff.handoffToCloud.mockClear();
+    });
+
+    it('asks before deleting a waiting task listed only by the server', async () => {
+      resetChat();
+      const item = {
+        id: 'remote', title: 'Weekly report', location: 'cloud', status: 'waiting', waitingFor: 'approval',
+        updatedAt: 1, serverId: 'server', listRevision: 1,
+      } as const;
+      useCloudTaskStore.setState({ conversations: { remote: item } });
+      renderSidebar();
+      fireEvent.contextMenu(screen.getByTitle('Weekly report'));
+      const remove = screen.getByRole('menuitem', { name: '删除对话' });
+      expect(remove).not.toHaveAttribute('aria-disabled', 'true');
+      fireEvent.click(remove);
+      const question = await screen.findByRole('alertdialog');
+      expect(question).toHaveTextContent('Weekly report');
+      fireEvent.keyDown(question, { key: 'Escape' });
+      expect(chat.state.deleteConversation).not.toHaveBeenCalled();
+      expect(useCloudTaskStore.getState().conversations.remote).toBe(item);
+    });
+
+    it('moves waiting rows back to recents after approval and keeps their location and menu', async () => {
+      const user = userEvent.setup();
+      const store = useCloudTaskStore.getState();
+      store.link('c1', 'remote', 'server');
+      store.applyRunState({ conversationId: 'remote', state: 'waiting', waitingFor: 'approval' });
+      renderSidebar();
+      expect(screen.queryByText('暂无会话')).toBeNull();
+      const section = screen.getByRole('region', { name: '等你处理' });
+      expect(within(section).getByTitle('Quarterly summary')).toBeVisible();
+      await user.click(within(section).getByRole('button', { name: '更多操作' }));
+      expect(screen.getByRole('menuitem', { name: '重命名' })).toBeVisible();
+      await user.keyboard('{Escape}');
+      act(() => store.applyRunState({ conversationId: 'remote', state: 'running' }));
+      expect(screen.queryByRole('region', { name: '等你处理' })).toBeNull();
+      expect(screen.getByTitle('在云端运行')).toBeVisible();
+      expect(screen.getByText('运行中')).toBeVisible();
+      act(() => store.applyRunState({ conversationId: 'remote', state: 'finished' }));
+      expect(screen.getByTitle('Quarterly summary')).toHaveClass('font-medium');
+      vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue({ ...cloudConnection.getSnapshot(), status: 'offline' });
+      act(() => store.markRunRead('remote'));
+      expect(screen.getByTitle('在云端运行 · 服务器没有在线')).toBeVisible();
     });
 
     it('offers 交给云端继续 for a task on this computer and starts it once the menu has gone', async () => {
@@ -344,8 +410,8 @@ describe('Sidebar — Recents row menu', () => {
       });
       afterEach(() => useCloudTaskStore.setState({ conversations: {}, links: {}, listedUnder: undefined }));
 
-      it('lists each among the tasks by its last change, naming that computer, and opens it without a menu', async () => {
-        resetChat({ conversationIndex: { c1: { ...CONVERSATION, lastUserMessageAt: 500 } } });
+      it('lists mirrors by last change and offers only export in their menu', async () => {
+        resetChat({ activeConversationId: 'm1', conversationIndex: { c1: { ...CONVERSATION, lastUserMessageAt: 500 } } });
         useCloudTaskStore.setState({
           listedUnder,
           conversations: {
@@ -363,10 +429,23 @@ describe('Sidebar — Recents row menu', () => {
         expect(rows.map((row) => row.textContent)).toEqual([
           'Client list老张的台式机', expect.stringContaining('Quarterly summary'), 'Old notes老张的台式机',
         ]);
-        expect(within(rows[0]).queryByRole('button', { name: '更多操作' })).toBeNull();
+        expect(within(rows[0]).getByTitle('Client list')).toBeVisible();
+        expect(within(rows[0]).getByTitle('老张的台式机').querySelector('svg')).toBeTruthy();
+        expect(within(rows[0]).getByTitle('老张的台式机').closest('.bg-surface')?.closest('[aria-current]')).toHaveClass('bg-fill-selected');
+        await user.click(within(rows[0]).getByRole('button', { name: '更多操作' }));
+        const menu = screen.getByRole('menu');
+        expect(within(menu).getAllByTitle('只能在「老张的台式机」上修改或删除')).toHaveLength(2);
+        for (const item of within(menu).getAllByRole('menuitem')) {
+          expect(item.getAttribute('aria-disabled') === 'true').toBe(item.textContent !== '导出对话');
+        }
+        await user.keyboard('{Escape}');
         await user.click(rows[0]);
         expect(chat.state.switchConversation).toHaveBeenCalledExactlyOnceWith('m1');
         expect(useSettingsStore.getState().viewMode).toBe('chat');
+        fireEvent.contextMenu(rows[0]);
+        await user.click(screen.getByRole('menuitem', { name: '导出对话' }));
+        expect(screen.getByTestId('share-export-window')).toHaveAttribute('data-conversation', 'm1');
+        expect(chat.state.loadConversation).not.toHaveBeenCalled();
       });
 
       it('leaves out one this computer holds a conversation of its own for', () => {

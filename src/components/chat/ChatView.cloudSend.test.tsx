@@ -9,6 +9,7 @@ import CloudNeedsActionSection from '@/components/cloud/CloudNeedsActionSection'
 import { runAgentLoopDispatched } from '@/core/agent/agentLoopRunner';
 import { CloudDisconnectedError } from '@/core/cloud/client';
 import { cloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
+import { transcriptForExport } from '@/core/cloud/serverTranscript';
 import { useHandoffStore } from '@/core/cloud/handoffStore';
 import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore, type CloudGoal } from '@/stores/cloudTaskStore';
@@ -619,9 +620,10 @@ describe('ChatView cloud sends', () => {
       }
     });
 
-    it.each(['offline', 'disabled', 'allowed'] as const)('shows the mirror after an offline handoff with remote control %s', async (remoteControl) => {
+    it.each(['offline', 'disabled', 'permissionMissing', 'allowed'] as const)('shows the mirror after an offline handoff with remote control %s', async (remoteControl) => {
       const reconnect = await openOfflineWait('approval');
-      const device = { ...remote, location: 'device', status: 'stopped', deviceId: 'd2', deviceName: 'Office', remoteControl } as const;
+      const device = { ...remote, location: 'device', status: 'stopped', deviceId: 'd2', deviceName: 'Office',
+        remoteControl: remoteControl === 'permissionMissing' ? undefined : remoteControl } as const;
       call.mockImplementation(async (method: string) => {
         if (method === 'conversations.read') return { lines: [], firstLine: 0, lastLine: -1, totalLines: 0 };
         if (method === 'remote.task.send') return { ok: true };
@@ -637,14 +639,22 @@ describe('ChatView cloud sends', () => {
         expect(screen.queryByRole('group', { name: '等你确认' })).toBeNull();
         expect(useToastStore.getState().toasts).toHaveLength(0);
         expect(call.mock.calls.filter(([method]) => method === 'conversations.read')).toHaveLength(revision);
-        const composer = screen.getByRole('textbox');
+        const badge = screen.getByTestId('conversation-location-badge').parentElement!;
+        fireEvent.pointerMove(badge, { pointerType: 'mouse' });
+        await act(() => vi.advanceTimersByTimeAsync(550));
+        expect(screen.getByRole('tooltip')).toHaveTextContent('保存在「Office」上');
+        fireEvent.pointerLeave(badge, { pointerType: 'mouse' });
         if (remoteControl === 'allowed') {
-          expect(composer).toBeEnabled();
+          expect(screen.getByRole('textbox')).toBeEnabled();
         } else {
-          expect(composer).toBeDisabled();
-          expect(composer.getAttribute('placeholder')).toContain(device.deviceName);
-          expect(composer.getAttribute('placeholder')).toContain(remoteControl === 'offline'
-            ? getI18n().settings.managedStatusOffline : getI18n().cloud.allowRemoteControl);
+          expect(screen.queryByRole('textbox')).toBeNull();
+          expect(screen.queryByRole('button', { name: '更多' })).toBeNull();
+          const reasons = {
+            disabled: '这个对话保存在「Office」上。去那台电脑的「设置 → 云端」开启「允许远程控制这台电脑」后，才能在这里接着发消息。',
+            permissionMissing: '这个对话保存在「Office」上，需要在那台电脑上授予远程控制权限后才能接着发消息。',
+            offline: '「Office」当前没有在线，开机并连上服务器后才能在这里接着发消息。',
+          };
+          expect(screen.getByText(reasons[remoteControl])).toBeVisible();
         }
       }
       if (remoteControl === 'allowed') {
@@ -658,15 +668,28 @@ describe('ChatView cloud sends', () => {
       expect(runAgentLoopDispatched).not.toHaveBeenCalled();
     });
 
+    it('exports the open mirror while offline without rereading it or creating a local chat', async () => {
+      const change = watchConnection();
+      const message = { id: 'reply', role: 'assistant', content: 'From the office', timestamp: 1 };
+      call.mockImplementation(async (method: string) => method === 'conversations.read'
+        ? { lines: [message], firstLine: 0, lastLine: 0, totalLines: 1 } : serveConversation(method));
+      await openRemote({ ...remote, location: 'device', status: 'stopped', deviceId: 'd2', deviceName: 'Office', remoteControl: 'offline' });
+      await change('offline', 1);
+      const item = useCloudTaskStore.getState().conversations[remote.id];
+      const before = call.mock.calls.length;
+      const conversation = await transcriptForExport(item, new AbortController().signal);
+      expect(conversation?.messages).toEqual([message]);
+      expect(call.mock.calls).toHaveLength(before);
+      expect(useChatStore.getState().conversations[remote.id]).toBeUndefined();
+    });
+
     it('shows the remote control reason over a draft and restores the draft when allowed', async () => {
       const reconnect = await openOfflineWait('approval');
       fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Continue' } });
       const device = { ...remote, location: 'device', status: 'stopped', deviceId: 'd2', deviceName: 'Office' } as const;
       await reconnect(2, [{ ...device, remoteControl: 'disabled' }]);
-      const composer = screen.getByRole('textbox');
-      expect(composer).toBeDisabled();
-      expect(composer).toHaveValue('');
-      expect(composer.getAttribute('placeholder')).toContain(getI18n().settings.capabilityStatusOff);
+      expect(screen.queryByRole('textbox')).toBeNull();
+      expect(screen.getByText(/去那台电脑的「设置 → 云端」/)).toBeVisible();
       await reconnect(3, [{ ...device, remoteControl: 'allowed' }]);
       expect(screen.getByRole('textbox')).toBeEnabled();
       expect(screen.getByRole('textbox')).toHaveValue('Continue');

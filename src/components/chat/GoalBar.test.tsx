@@ -122,13 +122,17 @@ describe('GoalBar', () => {
       expect(screen.getByTestId('goal-bar-status')).toHaveTextContent('Paused goal');
     });
 
-    it('keeps a failed run as the hover detail of a paused goal', () => {
+    it('shows a failed run beside the resume action of a paused goal', () => {
       const goal = createGoal();
       act(() => disarmGoal('c1', goal.id, 'run-error'));
       render(<GoalBar conversationId="c1" />);
       expect(screen.getByTestId('goal-bar-status')).toHaveTextContent('Paused goal');
       expect(screen.getByText('Extract every contract into summary.xlsx')).toHaveAttribute('title', 'Paused after a run failed');
-      expect(screen.getByRole('button', { name: 'Resume goal' })).toBeInTheDocument();
+      expect(screen.getByText('Paused after a run failed')).toBeVisible();
+      const resume = screen.getByRole('button', { name: 'Resume goal' });
+      expect(resume).toHaveTextContent('Resume goal');
+      fireEvent.click(resume);
+      expect(screen.getByRole('button', { name: 'Pause goal' })).toBeVisible();
     });
 
     it('says when a failed run is retried', () => {
@@ -146,13 +150,14 @@ describe('GoalBar', () => {
       }
     });
 
-    it('offers a plain resume once the automatic work limit is reached', () => {
+    it('shows the reason and a labelled resume button at the automatic work limit', () => {
       createGoal();
       setGoal({ phase: 'blocked', roundsStarted: 10, blockedReason: { code: 'round-limit', message: '' } });
       render(<GoalBar conversationId="c1" />);
       expect(screen.getByTestId('goal-bar-status')).toHaveTextContent('Blocked goal');
       expect(screen.getByText('Extract every contract into summary.xlsx')).toHaveAttribute('title', 'Worked for a long time, stopped for now');
-      expect(screen.getByRole('button', { name: 'Resume goal' })).toBeInTheDocument();
+      expect(screen.getByText('Worked for a long time, stopped for now')).toBeVisible();
+      expect(screen.getByRole('button', { name: 'Resume goal' })).toHaveTextContent('Resume goal');
     });
 
     it('gives the model\'s own reason as the hover detail of a blocked goal', () => {
@@ -160,6 +165,7 @@ describe('GoalBar', () => {
       setGoal({ phase: 'blocked', blockedReason: { code: 'model-reported', message: 'Needs the VPN password' } });
       render(<GoalBar conversationId="c1" />);
       expect(screen.getByText('Extract every contract into summary.xlsx')).toHaveAttribute('title', 'Needs the VPN password');
+      expect(screen.getByText('Needs the VPN password')).toBeVisible();
     });
 
     it('goes away once the goal is complete', () => {

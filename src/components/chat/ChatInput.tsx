@@ -2244,14 +2244,22 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
   const cloudReason = isCloudNewTask && cloudBlock
     ? (cloudBlock === 'scanning' ? t.cloud.sendScanning : t.cloud.sendNoSpace)
     : undefined;
-  const sendReason = cloudReason ?? (disabled ? disabledReason ?? t.cloud.sendUnavailable : !hasContent ? t.cloud.sendEmpty : undefined);
+  if (disabledReason) {
+    return (
+      <div role="status" className="flex items-start gap-2 rounded-panel bg-surface px-3 py-2 text-ui text-label-secondary">
+        <Icon icon={AppIcons.monitor} className="shrink-0" />
+        <span className="min-w-0 break-words">{disabledReason}</span>
+      </div>
+    );
+  }
+  const sendReason = cloudReason ?? (disabled ? t.cloud.sendUnavailable : !hasContent ? t.cloud.sendEmpty : undefined);
   const sendTooltip = enterBehavior === 'enter'
     ? t.chat.sendTooltipEnterSends
     : format(t.chat.sendTooltipModifierSends, { modifier: isMacOS() ? '⌘' : 'Ctrl' });
 
   // Determine placeholder based on selected command or scenario
   const placeholder = disabled
-    ? disabledReason ?? t.chat.inputPlaceholderBusy
+    ? t.chat.inputPlaceholderBusy
     : isRunning
       ? t.chat.inputPlaceholderMidTask
       : selectedAgent
@@ -2361,7 +2369,7 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
             <InlineSkillInput
               historyKey={editorHistoryKey}
               imeActive={isComposing}
-              skill={disabledReason ? null : selectedSkill}
+              skill={selectedSkill}
               removeLabel={t.common.close}
               ref={textareaRef}
               aria-autocomplete="list"
@@ -2372,7 +2380,7 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
                   ? suggestionOptionId(selectedIndex)
                   : undefined
               }
-              value={disabledReason ? '' : text}
+              value={text}
               onChange={(value, skill) => {
                 setText(value);
                 setSelectedSkill(skill);

@@ -50,6 +50,18 @@ describe('MessageGroup — a turn waiting for the answer to its question', () =>
     useWorkProcessFoldStore.getState().reset();
   });
 
+  it('offers only copy for messages read from another computer', () => {
+    const t = getI18n().chat;
+    const user: Message = { id: 'u', role: 'user', content: 'Send report', timestamp: 1 };
+    const reply: Message = { id: 'a', role: 'assistant', content: 'Finished', timestamp: 2 };
+    render(<><MessageGroup conversationId="mirror" messages={[user]} readOnly />
+      <MessageGroup conversationId="mirror" messages={[reply]} readOnly /></>);
+    expect(screen.getAllByRole('button', { name: t.copy })).toHaveLength(2);
+    for (const name of [t.edit, t.regenerate, t.feedbackPositive, t.feedbackNegative]) {
+      expect(screen.queryByRole('button', { name })).toBeNull();
+    }
+  });
+
   it('keeps the recorded cloud answers and completion visible when work is folded', () => {
     const t = getI18n();
     const messages: Message[] = [

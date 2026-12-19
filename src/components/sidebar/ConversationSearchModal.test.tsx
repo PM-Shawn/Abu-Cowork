@@ -6,6 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import { initLanguage } from '@/i18n';
 import { useProjectStore } from '@/stores/projectStore';
+import { cloudConnection } from '@/core/cloud/connection';
+import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import type { Project } from '@/types/project';
 import ConversationSearchModal from './ConversationSearchModal';
 
@@ -55,9 +57,30 @@ beforeEach(() => {
     setPendingSearchJump: vi.fn(),
   };
 });
-afterEach(() => cleanup());
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+  useCloudTaskStore.setState({ links: {} });
+});
 
 describe('ConversationSearchModal', () => {
+  it('filters recents and matching titles by run location', () => {
+    vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue({
+      status: 'connected', revision: 1, server: { deviceId: 'here', serverId: 'srv', serverEndpointId: 's', serverName: 'Server' },
+    });
+    useCloudTaskStore.getState().link('a', 'cloud-a', 'srv');
+    renderSearch();
+    fireEvent.click(screen.getByText('云端'));
+    expect(screen.getByText('Quarterly report')).toBeVisible();
+    expect(screen.queryByText('Report draft')).toBeNull();
+    fireEvent.change(screen.getByPlaceholderText('搜索对话...'), { target: { value: 'report' } });
+    fireEvent.click(screen.getByText('这台电脑'));
+    expect(screen.queryByRole('button', { name: 'Quarterly report' })).toBeNull();
+    expect(screen.getByRole('button', { name: 'Report draft' })).toBeVisible();
+    fireEvent.click(screen.getByText('全部'));
+    expect(screen.getByRole('button', { name: 'Quarterly report' })).toBeVisible();
+  });
+
   it('closes on Escape even before the search input receives focus', () => {
     const onClose = vi.fn();
 

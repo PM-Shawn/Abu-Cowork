@@ -1,4 +1,10 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type KeyboardEvent, type ReactNode } from 'react';
+import { useShallow } from 'zustand/react/shallow';
+import { useCloudTaskStore } from '@/stores/cloudTaskStore';
+import { cloudConnection } from '@/core/cloud/connection';
+import { useHandoffStore } from '@/core/cloud/handoffStore';
+import { conversationPlace } from '@/core/cloud/conversationPlace';
+import { SegmentedControl } from '@/components/ds/segmented-control';
 import { useChatStore } from '@/stores/chatStore';
 import { useProjectStore } from '@/stores/projectStore';
 import { useSettingsStore } from '@/stores/settingsStore';
@@ -89,7 +95,19 @@ function ResultRow({ id, title, project, passage, onPick }: {
  */
 export default function ConversationSearchModal({ open, onClose }: { open: boolean; onClose: () => void }) {
   const { t } = useI18n();
-  const conversationIndex = useChatStore((s) => s.conversationIndex);
+  const index = useChatStore((s) => s.conversationIndex);
+  const [location, setLocation] = useState('all');
+  const snapshot = useSyncExternalStore(cloudConnection.subscribe, cloudConnection.getSnapshot);
+  const filtering = open && !!snapshot.server && location !== 'all';
+  const handoff = useHandoffStore(s => filtering ? s : null);
+  const cloudTasks = useCloudTaskStore(useShallow(s => filtering ? {
+    links: s.links, conversations: s.conversations, sends: s.sends, uploadRequests: s.uploadRequests,
+  } : null));
+  const conversationIndex = useMemo(() => {
+    if (!handoff || !cloudTasks) return index;
+    return Object.fromEntries(Object.entries(index).filter(([id, entry]) =>
+      conversationPlace(id, { snapshot, entry, handoff, cloudTasks }).location === location));
+  }, [handoff, cloudTasks, index, snapshot, location]);
   const projects = useProjectStore((s) => s.projects);
   const switchConversation = useChatStore((s) => s.switchConversation);
   const clearCompletedStatus = useChatStore((s) => s.clearCompletedStatus);
@@ -109,6 +127,7 @@ export default function ConversationSearchModal({ open, onClose }: { open: boole
   // Start empty each time the dialog opens; the dialog focuses the field itself.
   useEffect(() => {
     if (open) {
+      setLocation('all');
       setQuery('');
       setHits([]);
     }
@@ -219,6 +238,16 @@ export default function ConversationSearchModal({ open, onClose }: { open: boole
             className="min-w-0 flex-1"
           />
         </div>
+
+        {snapshot.server && (
+          <div className="mt-3">
+            <SegmentedControl value={location} onValueChange={setLocation} label={t.cloud.runLocation} options={[
+              { value: 'all', label: t.cloud.allLocations },
+              { value: 'device', label: t.cloud.thisComputer },
+              { value: 'cloud', label: t.cloud.title },
+            ]} />
+          </div>
+        )}
 
         {/* Results: as tall as their content, scrolling past the maximum */}
         <div ref={listRef} className="mt-3 max-h-80 space-y-1 overflow-y-auto">

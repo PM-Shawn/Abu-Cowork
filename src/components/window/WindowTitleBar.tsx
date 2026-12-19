@@ -3,6 +3,20 @@ import { Button, IconButton } from '@/components/ds/button';
 import { AppIcons } from '@/components/ds/icons';
 import { cn } from '@/lib/utils';
 import abuAvatar from '@/assets/abu-avatar.png';
+import { useCloudWaitingConversations } from '@/hooks/useConversationMove';
+import { format, useI18n } from '@/i18n';
+
+function WaitingCount() {
+  const count = useCloudWaitingConversations().length;
+  const { t } = useI18n();
+  if (!count) return null;
+  return (
+    <span title={format(t.cloud.needsActionCount, { count })}
+      className="pointer-events-none absolute -top-1.5 left-2 inline-flex rounded-control bg-surface">
+      <span className="min-w-4 rounded-control bg-warning-soft px-0.5 text-caption text-warning">{count}</span>
+    </span>
+  );
+}
 
 type WindowMenuGroup = 'edit' | 'window' | 'help';
 
@@ -68,6 +82,7 @@ export default function WindowTitleBar({
   const mac = platform === 'macos';
   const windows = platform === 'windows';
   const sidebarLabel = sidebarCollapsed ? labels.showSidebar : labels.hideSidebar;
+  const badge = sidebarCollapsed && <WaitingCount />;
   const rightPanelLabel = rightPanelCollapsed ? labels.showPanel : labels.hidePanel;
 
   // Match the access-key hints shown in the Chinese labels. The legacy native
@@ -109,6 +124,7 @@ export default function WindowTitleBar({
             size="sm"
             icon={AppIcons.sidebar}
             label={sidebarLabel}
+            badge={badge}
             data-electron-no-drag
             data-window-control="sidebar"
             onClick={onToggleSidebar}
@@ -169,6 +185,7 @@ export default function WindowTitleBar({
         size="sm"
         icon={AppIcons.sidebar}
         label={sidebarLabel}
+        badge={badge}
         data-electron-no-drag
         data-window-control="sidebar"
         onClick={onToggleSidebar}
@@ -306,6 +323,7 @@ export default function WindowTitleBar({
                 size="sm"
                 icon={AppIcons.sidebar}
                 label={sidebarLabel}
+                badge={badge}
                 data-electron-no-drag
                 data-window-control="sidebar"
                 onClick={onToggleSidebar}
@@ -364,6 +382,7 @@ export default function WindowTitleBar({
         size="sm"
         icon={AppIcons.sidebar}
         label={sidebarLabel}
+        badge={badge}
         data-electron-no-drag
         data-window-control="sidebar"
         onClick={onToggleSidebar}

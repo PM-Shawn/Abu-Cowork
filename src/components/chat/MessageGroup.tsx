@@ -69,6 +69,7 @@ import {
 } from './batchProgressViewModel';
 
 interface MessageGroupProps {
+  readOnly?: boolean;
   cloudConversation?: boolean;
   cloudWaiting?: boolean;
   conversationId: string;
@@ -559,7 +560,7 @@ export function streamingTurnHasRenderableContent(msg: Message | undefined): boo
  * User messages render standalone, assistant messages share one avatar.
  * Renders text → merged tool steps, with consecutive tool-only turns combined.
  */
-export default function MessageGroup({ conversationId, messages, cloudConversation, cloudWaiting, isLastGroup: isLastGroupProp = false, isLastGroupOfLoop = false, highlightMessageId = null, expandedCompactIds, onToggleCompactSummary }: MessageGroupProps) {
+export default function MessageGroup({ conversationId, messages, readOnly, cloudConversation, cloudWaiting, isLastGroup: isLastGroupProp = false, isLastGroupOfLoop = false, highlightMessageId = null, expandedCompactIds, onToggleCompactSummary }: MessageGroupProps) {
   const { t } = useI18n();
   // Separate user and assistant messages
   const userMsg = messages.find((m) => m.role === 'user');
@@ -1111,7 +1112,7 @@ export default function MessageGroup({ conversationId, messages, cloudConversati
     if (seg.kind === 'user') {
       return (
         <MessageErrorBoundary key={`user-mid-${seg.message.id}`}>
-          <MessageBubble message={seg.message} />
+          <MessageBubble message={seg.message} readOnly={readOnly} />
         </MessageErrorBoundary>
       );
     }
@@ -1240,7 +1241,7 @@ export default function MessageGroup({ conversationId, messages, cloudConversati
           .filter((tc) => tc.name === TOOL_NAMES.ASK_USER_QUESTION && tc.userQuestionAnswers)
       : [];
     // The retry is a redo of the turn: like the other redo entries it waits until the conversation is at rest.
-    const onRetry = seg.isLastGroup && hasError && !isStreaming && activeConv?.status !== 'running' ? handleRetry : undefined;
+    const onRetry = !readOnly && seg.isLastGroup && hasError && !isStreaming && activeConv?.status !== 'running' ? handleRetry : undefined;
 
     return (
       <div key={`steps-${segIdx}`}>
@@ -1295,7 +1296,7 @@ export default function MessageGroup({ conversationId, messages, cloudConversati
       )}
     >
       {/* User message renders standalone */}
-      {userMsg && <MessageErrorBoundary><MessageBubble message={userMsg} /></MessageErrorBoundary>}
+      {userMsg && <MessageErrorBoundary><MessageBubble message={userMsg} readOnly={readOnly} /></MessageErrorBoundary>}
 
       {/* Multiple assistant messages grouped with single avatar */}
       {(assistantMsgs.length > 0 || isStopped || userMsg?.imageEditRequest) && (
@@ -1579,7 +1580,7 @@ export default function MessageGroup({ conversationId, messages, cloudConversati
             {/* Actions - use lastAssistantMsg for regenerate/delete */}
             {!isStreaming && (!isLastGroupProp || activeConv?.status !== 'running') && lastAssistantMsg && (
               <div className="mt-2">
-                <MessageBubble message={lastAssistantMsg} hideAvatar={true} actionsOnly={true} />
+                <MessageBubble message={lastAssistantMsg} hideAvatar={true} actionsOnly={true} readOnly={readOnly} />
               </div>
             )}
           </div>

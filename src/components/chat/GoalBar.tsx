@@ -161,6 +161,7 @@ function GoalBar({ conversationId }: { conversationId: string }) {
   const status = goalStatus(phase, goal, activation, now, g);
   const canPause = phase === 'active' && activation.armed;
   const canResume = phase === 'paused' || phase === 'blocked' || (phase === 'active' && !activation.armed);
+  const showReason = canResume && status.detail !== undefined;
 
   const startEdit = () => {
     setDraft(goal.objective);
@@ -265,7 +266,7 @@ function GoalBar({ conversationId }: { conversationId: string }) {
         ) : (
           <>
             {/* Pause and resume take turns in one button, so the focus stays on it after a press. */}
-            {(canPause || canResume) && (
+            {!showReason && (canPause || canResume) && (
               <IconButton
                 size="sm"
                 icon={canPause ? AppIcons.pause : AppIcons.continue}
@@ -278,6 +279,15 @@ function GoalBar({ conversationId }: { conversationId: string }) {
           </>
         )}
       </div>
+      {!editing && showReason && (
+        <div className="mt-1 flex items-center justify-between gap-2 text-ui-sm text-warning">
+          <span className="min-w-0 break-words">{status.detail}</span>
+          <Button size="sm" variant="secondary" icon={AppIcons.continue} onClick={() => {
+            editButtonRef.current?.focus();
+            run({ kind: 'resume' });
+          }}>{g.actionResume}</Button>
+        </div>
+      )}
       {editing && editError && (
         <div className="mt-1.5">
           <InlineMessage tone="danger">{editError}</InlineMessage>

@@ -1,79 +1,45 @@
-import { useI18n } from '@/i18n';
-import { cn } from '@/lib/utils';
-import { FOCUS_RING } from '@/components/ds/styles';
-import { Tag } from '@/components/ds/tag';
-import { opensOnKey } from '@/components/sidebar/rowKeys';
-import { cloudRunStatusLabel } from '@/core/cloud/cloudTaskRuntime';
-import { useCloudConversationState, useCloudWaitingConversations } from '@/hooks/useConversationMove';
+import { useState, type ComponentProps } from 'react';
+import { format, useI18n } from '@/i18n';
+import { Button } from '@/components/ds/button';
+import { RowMenus, type RowMenuControls } from '@/components/sidebar/RowMenus';
+import { useCloudWaitingConversations } from '@/hooks/useConversationMove';
 import { useChatStore } from '@/stores/chatStore';
+import ConversationRow from './ConversationRow';
 
-/** A sidebar row's state of its cloud task: the same words the conversation shows (S4), for a queued or waiting task. */
-export function CloudRunStatusText({ conversationId }: { conversationId: string }) {
-  const { t } = useI18n();
-  const conversation = useCloudConversationState(conversationId);
-  if (!conversation) return null;
-  const label = cloudRunStatusLabel(t.cloud, conversation.status, conversation.waitingFor, conversation.pendingDetail);
-  if (!label) return null;
-  return (
-    <span className="inline-flex shrink-0 items-center">
-      <Tag tone={conversation.status === 'waiting' ? 'warning' : 'neutral'}>{label}</Tag>
-    </span>
-  );
-}
+const VISIBLE_ROWS = 4;
 
-function WaitingRow({ conversationId, selected, onSelect }: { conversationId: string; selected: boolean; onSelect: (id: string) => void }) {
-  const localTitle = useChatStore((state) => state.conversationIndex[conversationId]?.title);
-  const title = useCloudConversationState(conversationId)?.title || localTitle;
-  const open = () => onSelect(conversationId);
-  if (title === undefined) return null;
-  return (
-    <div
-      role="button"
-      tabIndex={0}
-      onClick={open}
-      onKeyDown={opensOnKey(open)}
-      aria-current={selected ? 'true' : undefined}
-      className={cn(
-        'flex h-sidebar-row w-full cursor-pointer items-center gap-2 rounded-control px-2 text-left text-nav text-label transition-colors duration-fast',
-        FOCUS_RING,
-        selected ? 'bg-fill-selected' : 'hover:bg-fill-hover',
-      )}
-    >
-      <span className="min-w-0 flex-1 truncate">{title}</span>
-      <CloudRunStatusText conversationId={conversationId} />
-    </div>
-  );
-}
-
-/**
- * 「等你处理」 at the top of the conversation list (S4, S7, flow 2.3): every conversation in the
- * cloud whose run waits for the person. The group is gone once none waits.
- */
 export default function CloudNeedsActionSection({
-  activeConversationId,
-  onSelect,
+  activeConversationId, onSelect, menu, editingId, onFinishEdit, revealId,
 }: {
   activeConversationId: string | null;
-  onSelect: (conversationId: string) => void;
+  onSelect: (id: string) => void;
+  menu?: Pick<ComponentProps<typeof RowMenus>, 'items' | 'onOpenChange' | 'onCloseAutoFocus'>;
+  editingId?: string | null;
+  revealId?: string | null;
+  onFinishEdit?: (id: null) => void;
 }) {
   const { t } = useI18n();
   const waiting = useCloudWaitingConversations();
-  if (waiting.length === 0) return null;
+  const index = useChatStore(s => s.conversationIndex);
+  const [expanded, setExpanded] = useState(false);
+  if (!expanded && revealId && waiting.indexOf(revealId) >= VISIBLE_ROWS) setExpanded(true);
+  if (expanded && waiting.length <= VISIBLE_ROWS) setExpanded(false);
+  if (!waiting.length) return null;
+  const rows = (menus?: RowMenuControls) => (expanded ? waiting : waiting.slice(0, VISIBLE_ROWS)).map(id => (
+    <ConversationRow key={id} id={id} conv={index[id]} waiting selected={id === activeConversationId}
+      onSelect={onSelect} menus={menus} editing={id === editingId} onFinishEdit={onFinishEdit} />
+  ));
   return (
     <section aria-label={t.cloud.needsActionSection} className="px-4 pt-2 pb-1" data-testid="cloud-needs-action-section">
       <div className="flex h-7 items-center px-2 text-ui-sm font-medium text-label-tertiary">
-        {t.cloud.needsActionSection}
+        {format(t.cloud.needsActionCount, { count: waiting.length })}
       </div>
-      <div className="space-y-1">
-        {waiting.map((conversationId) => (
-          <WaitingRow
-            key={conversationId}
-            conversationId={conversationId}
-            selected={conversationId === activeConversationId}
-            onSelect={onSelect}
-          />
-        ))}
-      </div>
+      {menu ? <RowMenus {...menu} moreLabel={t.sidebar.moreActions} className="space-y-1">{rows}</RowMenus> : rows()}
+      {waiting.length > VISIBLE_ROWS && (
+        <Button variant="plain" size="sm" onClick={() => setExpanded(!expanded)}>
+          {expanded ? t.cloud.needsActionCollapse : format(t.cloud.needsActionExpandMore, { count: waiting.length - VISIBLE_ROWS })}
+        </Button>
+      )}
     </section>
   );
 }

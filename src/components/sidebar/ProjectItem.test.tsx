@@ -25,6 +25,8 @@ import type { Project } from '@/types/project';
 import type { ConversationMeta } from '@/core/session/conversationStorage';
 import { cloudConnection } from '@/core/cloud/connection';
 import { useHandoffStore } from '@/core/cloud/handoffStore';
+import { useCloudTaskStore } from '@/stores/cloudTaskStore';
+import { useCloudWaitingConversations } from '@/hooks/useConversationMove';
 
 const handoff = vi.hoisted(() => ({
   handoffToCloud: vi.fn(async (_id: string) => {}),
@@ -790,7 +792,8 @@ describe('ProjectItem — task rows', () => {
     expect(selected).toHaveClass('bg-fill-selected');
     const running = screen.getByText('对话1').closest('[role="button"]') as HTMLElement;
     expect(running).not.toHaveAttribute('aria-current');
-    expect(within(running).getByRole('status')).toHaveTextContent('执行中...');
+    expect(within(running).getByTitle('对话1')).toBeVisible();
+    expect(within(running).getByRole('status')).toHaveTextContent('运行中');
   });
 
   it('opens the row menu from 更多操作 without opening the task', async () => {
@@ -1062,7 +1065,26 @@ describe('ProjectItem — moving a task between this computer and the cloud', ()
   afterEach(() => {
     vi.restoreAllMocks();
     handoff.moveBackToThisComputer.mockClear();
+    useCloudTaskStore.setState({ links: {}, conversations: {}, runHistory: {} });
     useHandoffStore.setState({ sent: {} });
+  });
+
+  it('shows project tasks once and restores their position after a wait', () => {
+    const store = useCloudTaskStore.getState();
+    store.link('c0', 'cloud-project', 'server');
+    store.applyRunState({ conversationId: 'cloud-project', state: 'waiting', waitingFor: 'localStep' });
+    const conversations = [makeConv(0), makeConv(1)];
+    function ProjectWithWaitingList() {
+      const waiting = useCloudWaitingConversations();
+      return <ProjectItem project={project} conversations={conversations} expanded waitingIds={new Set(waiting)}
+        onNewTask={vi.fn()} onOpenSettings={vi.fn()} />;
+    }
+    render(<ProjectWithWaitingList />, { wrapper: DesignSystemProvider });
+    expect(screen.queryByTitle('对话0')).toBeNull();
+    act(() => store.applyRunState({ conversationId: 'cloud-project', state: 'queued' }));
+    const row = taskRow('对话0');
+    expect(within(row).getByTitle('在云端运行')).toBeVisible();
+    expect(within(row).getByText('排队中')).toBeVisible();
   });
 
   it('offers 移回这台电脑 for a task in the cloud and starts it once the menu has gone', async () => {

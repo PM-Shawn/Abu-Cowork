@@ -10,10 +10,13 @@ import { Button } from '@/components/ds/button';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import { APPROVAL_TITLE, approvalProbe, closingWindow, finishClosing, keepClosingLayersOnScreen, windowBox } from '@/test/dsWindows';
 import { serializeShareBundle, type ShareBundle } from '@/core/session/shareBundle';
+import * as outputSnapshots from '@/core/session/outputSnapshots';
 import { format, getI18n, initLanguage } from '@/i18n';
 import type { Conversation, Message } from '@/types';
 import ShareExportDialog from './ShareExportDialog';
 import { useChatStore } from '../../stores/chatStore';
+import { cloudConnection } from '@/core/cloud/connection';
+import { useCloudTaskStore, type CloudConversationState } from '@/stores/cloudTaskStore';
 
 const render = (ui: ReactElement) => renderBare(ui, { wrapper: DesignSystemProvider });
 const t = () => getI18n();
@@ -126,6 +129,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
+  useCloudTaskStore.setState({ conversations: {} });
   useChatStore.setState({ exportConversationForShare: realExport, conversations: {}, conversationIndex: {} });
   vi.restoreAllMocks();
 });
@@ -171,6 +175,38 @@ describe('ShareExportDialog progress + cancel (#7)', () => {
 });
 
 describe('ShareExportDialog', () => {
+  it.each([false, true])('exports every page of a mirror without local attachments or raw errors (write fails: %s)', async (fails) => {
+    holdTheClock();
+    const snapshots = vi.spyOn(outputSnapshots, 'listSnapshots');
+    const mirror: CloudConversationState = {
+      id: 'other', title: 'Tea', location: 'device', deviceId: 'home', deviceName: 'Home', updatedAt: 1,
+      serverId: 'srv', listRevision: 1, status: 'finished',
+    };
+    vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue({
+      status: 'connected', revision: 1, server: { deviceId: 'here', serverId: 'srv', serverEndpointId: 's', serverName: 'Server' },
+    });
+    useCloudTaskStore.setState({ conversations: { other: mirror } });
+    const call = vi.spyOn(cloudConnection, 'call')
+      .mockResolvedValueOnce({ lines: [{ id: 'u', role: 'user', content: FAKE_KEY, timestamp: 1 }], firstLine: 0, lastLine: 0, totalLines: 2 })
+      .mockResolvedValueOnce({ lines: [{ id: 'a', role: 'assistant', content: 'Tea notes', timestamp: 2 }], firstLine: 1, lastLine: 1, totalLines: 2 });
+    render(<ShareExportDialog convId="other" mirror={mirror} defaultFilename={FILENAME} onClose={vi.fn()} />);
+    await settle();
+    expect(screen.getByText('Tea notes')).toBeVisible();
+    expect(call).toHaveBeenCalledTimes(2);
+    expect(snapshots).not.toHaveBeenCalled();
+    if (fails) vi.mocked(writeTextFile).mockRejectedValueOnce(new Error('remote export write error'));
+    fireEvent.click(ui.exportButton());
+    await settle();
+    if (fails) {
+      expect(screen.getByRole('alert')).toHaveTextContent(t().panel.saveError);
+      expect(screen.queryByText(/remote export write error/)).toBeNull();
+    }
+    const output = vi.mocked(writeTextFile).mock.calls[0][1];
+    expect(output).not.toContain(FAKE_KEY);
+    expect(JSON.parse(output)).toMatchObject({ conversation: { title: 'Tea' }, messages: [{ id: 'u' }, { id: 'a' }], attachments: {} });
+    expect(useChatStore.getState().conversations.other).toBeUndefined();
+  });
+
   describe('the build', () => {
     it('asks for the bundle of its conversation and says it is preparing', async () => {
       const build = vi.fn((_id: string, _opts?: unknown) => new Promise<ShareBundle | null>(() => undefined));

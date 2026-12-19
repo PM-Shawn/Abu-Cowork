@@ -21,7 +21,8 @@ import { useEnterpriseStore } from '@/stores/enterpriseStore';
 import { useWorkspaceStore } from '@/stores/workspaceStore';
 import type { PermissionDuration } from '@/stores/permissionStore';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
-import { getI18n, useI18n } from '@/i18n';
+import { format, getI18n, useI18n } from '@/i18n';
+import { readTranscript, showTranscript } from '@/core/cloud/serverTranscript';
 import type { TranslationDict } from '@/i18n/types';
 import MessageGroup from './MessageGroup';
 import MessageBubble from './MessageBubble';
@@ -293,10 +294,9 @@ function mirrorInputReason(mirror: CloudConversationState | undefined, snapshot:
   if (snapshot.status !== 'connected') return t.cloud.serverOffline;
   if (mirror.listRevision !== snapshot.revision) return t.cloud.connecting;
   if (mirror.remoteControl === 'allowed') return;
-  const computer = mirror.deviceName ? `${mirror.deviceName} · ` : '';
-  if (mirror.remoteControl === 'offline') return computer + t.settings.managedStatusOffline;
-  const status = mirror.remoteControl === 'disabled' ? t.settings.capabilityStatusOff : t.settings.capabilityPermissionMissing;
-  return `${computer}${t.cloud.allowRemoteControl} · ${status}`;
+  const reason = mirror.remoteControl === 'offline' ? t.cloud.otherDeviceOffline
+    : mirror.remoteControl === 'disabled' ? t.cloud.otherDeviceDisabled : t.cloud.otherDevicePermissionMissing;
+  return format(reason, { name: mirror.deviceName ?? t.cloud.otherComputer });
 }
 
 /** The selected conversation may have no file or index entry on this computer. */
@@ -324,22 +324,16 @@ function useServerConversation(item: CloudConversationState | undefined, snapsho
     const read = async (): Promise<boolean> => {
       const request = ++generation;
       const current = () => request === generation && cloudConnection.getSnapshot() === snapshot;
-      const messages: Message[] = [];
-      let fromLine = 0;
-      for (;;) {
-        const page = await cloudConnection.call('conversations.read', { id, fromLine, limit: 1000 }).catch((error: unknown) => {
+      const messages = await readTranscript(fromLine =>
+        cloudConnection.call('conversations.read', { id, fromLine, limit: 1000 }).catch((error: unknown) => {
           if (!current()) return;
           if (error instanceof CloudRpcError && error.code === RpcErrorCode.notFound) {
             leaveDeletedConversation(id, deletedByThisComputer(id));
           } else {
             setFailure({ id, revision: snapshot.revision });
           }
-        });
-        if (!page || !current()) return false;
-        messages.push(...page.lines as Message[]);
-        if (!page.lines.length || page.lastLine + 1 >= page.totalLines) break;
-        fromLine = page.lastLine + 1;
-      }
+        }), current);
+      if (!messages || !current()) return false;
       setTranscript({ id, serverId: server.serverId, messages });
       setFailure(undefined);
       return true;
@@ -356,6 +350,9 @@ function useServerConversation(item: CloudConversationState | undefined, snapsho
     createdAt: item.updatedAt, updatedAt: item.updatedAt,
     messages: transcript?.id === item.id && transcript.serverId === snapshot.server?.serverId ? transcript.messages : [],
   } : null, [item, transcript, snapshot.server]);
+  useEffect(() => {
+    if (item && conversation && conversation.messages === transcript?.messages) return showTranscript(item, conversation);
+  }, [item, conversation, transcript]);
   return { conversation, retry: failure && failure.id === id && failure.revision === snapshot.revision ? retry : undefined };
 }
 
@@ -1919,7 +1916,7 @@ export default function ChatView({
         )}
         {activeConv.appBinding && appBindingShown(activeConv.appBinding, appsLabOn) && !isRenamingTitle && <ConversationAppBadge binding={activeConv.appBinding} />}
         {!isRenamingTitle && (mirror
-          ? mirror.deviceName && <ConversationLocationBadge location="local" deviceName={mirror.deviceName} />
+          ? <ConversationLocationBadge location="local" deviceName={mirror.deviceName ?? t.cloud.otherComputer} />
           : <ConversationLocationMenu conversationId={activeConv.id} />)}
         {titleTeamLeader && !isRenamingTitle && (
           <span
@@ -2099,7 +2096,7 @@ export default function ChatView({
               ) : group.length === 1 && isIntroductionMessage(group[0]) ? (
                 // The configured first-contact greeting: a plain bubble with
                 // the expert's identity, never a model turn with run actions.
-                <MessageBubble message={group[0]} />
+                <MessageBubble message={group[0]} readOnly={!!mirror} />
               ) : group[0].goalRound ? (
                 // Goal mode: the round's opening row is the driver's prompt,
                 // not user input — a marker, then the run as usual.
@@ -2107,6 +2104,7 @@ export default function ChatView({
                   <GoalRoundMarker message={group[0]} />
                   {group.length > 1 && (
                     <MessageGroup
+                      readOnly={!!mirror}
                       cloudConversation={activeConvIsCloud}
                       cloudWaiting={cloudState?.status === 'waiting'}
                       conversationId={activeConv.id}
@@ -2127,6 +2125,7 @@ export default function ChatView({
                 <BrowserRunReportCard message={group[0]} />
               ) : (
                 <MessageGroup
+                  readOnly={!!mirror}
                   cloudConversation={activeConvIsCloud}
                   cloudWaiting={cloudState?.status === 'waiting'}
                   conversationId={activeConv.id}

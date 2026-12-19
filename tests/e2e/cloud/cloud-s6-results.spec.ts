@@ -200,13 +200,14 @@ test.describe('S6 结果回到电脑', () => {
 
     await cloudTaskFinished(server!, '晚点交结果');
     const status = cloudTaskStatus(page);
-    await expect(status.getByText('原文件夹已移走或改名，请选择存放位置。')).toBeVisible({ timeout: TASK_TIMEOUT });
+    const prompt = status.getByText(`原来的文件夹「${folder}」不在了，请选择结果存放的位置。`);
+    await expect(prompt).toBeVisible({ timeout: TASK_TIMEOUT });
     await saveEvidence(page, 's6-missing-folder');
     await answerOpenDialog(app!, [moved]);
     await status.getByRole('button', { name: '选择存放位置', exact: true }).click();
     await eventually(() => fs.existsSync(path.join(moved, '报告.md')), 'the results go into the picked folder', TASK_TIMEOUT);
     expect(read(moved, '报告.md')).toBe('云端写的报告\n');
-    await expect(status.getByText('原文件夹已移走或改名，请选择存放位置。')).toHaveCount(0);
+    await expect(prompt).toHaveCount(0);
   });
 
   test('S6 Given the task had no folder, Then the results stay on the server and 「保存到电脑」 saves one into the folder he picks', async () => {

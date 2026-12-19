@@ -5,6 +5,25 @@ import type { ComponentProps } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import WindowTitleBar from './WindowTitleBar';
+import { cloudConnection } from '@/core/cloud/connection';
+import { useCloudTaskStore } from '@/stores/cloudTaskStore';
+
+it('counts waiting conversations on the collapsed sidebar button only', () => {
+  const snapshot = vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue({
+    status: 'connected', revision: 1, server: { deviceId: 'here', serverId: 'srv', serverEndpointId: 's', serverName: 'Server' },
+  });
+  useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud', state: 'waiting', waitingFor: 'approval' });
+  const view = renderBar(props());
+  try {
+    expect(screen.getByRole('button', { name: 'Show sidebar' }).textContent).toBe('1');
+    view.rerender(props({ sidebarCollapsed: false }));
+    expect(screen.getByRole('button', { name: 'Hide sidebar' }).textContent).toBe('');
+  } finally {
+    view.unmount();
+    snapshot.mockRestore();
+    useCloudTaskStore.setState({ conversations: {}, runHistory: {} });
+  }
+});
 
 // App.tsx mounts DesignSystemProvider at the root; the icon buttons' tooltips need it.
 function renderBar(barProps: ComponentProps<typeof WindowTitleBar>) {

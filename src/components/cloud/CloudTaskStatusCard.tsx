@@ -307,12 +307,12 @@ export default function CloudTaskStatus({ conversationId, onRunHere, onArrivedWi
         <InlineMessage
           tone="warning"
           action={(
-            <Button size="sm" variant="secondary" busy={choosing} onClick={() => { void chooseFolder(); }}>
+            <Button size="sm" variant="primary" busy={choosing} onClick={() => { void chooseFolder(); }}>
               {t.cloud.chooseSaveLocation}
             </Button>
           )}
         >
-          {t.cloud.missingFolderPrompt}
+          {conversation?.origin?.path ? format(t.cloud.missingFolderPath, { path: conversation.origin.path }) : t.cloud.missingFolderPrompt}
         </InlineMessage>
       )}
 

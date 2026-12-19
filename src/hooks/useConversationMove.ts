@@ -75,6 +75,8 @@ export function useCloudWaitingConversations(): string[] {
   const snapshot = useSyncExternalStore(cloudConnection.subscribe, cloudConnection.getSnapshot);
   const links = useCloudTaskStore((s) => s.links);
   const listed = useCloudTaskStore((s) => s.conversations);
+  const goals = useCloudTaskStore((s) => s.goals);
+  const needsFolder = useCloudTaskStore((s) => s.needsFolder);
   const index = useChatStore((s) => s.conversationIndex);
   const handoff = useHandoffStore(useShallow((s) => ({ conversations: s.conversations, sent: s.sent, serverConversations: s.serverConversations })));
   return useMemo(() => {
@@ -86,14 +88,15 @@ export function useCloudWaitingConversations(): string[] {
     return Object.values(listed)
       .filter((item) => {
         const { id, serverId } = item;
-        if (item.status !== 'waiting' || item.location !== 'cloud' || (serverId && serverId !== snapshot.server?.serverId)) return false;
+        if (item.location !== 'cloud' || (serverId && serverId !== snapshot.server?.serverId)) return false;
+        if (item.status !== 'waiting' && goals[id]?.state.phase !== 'blocked' && !needsFolder[localIds.get(id) ?? id]) return false;
         if (localIds.has(id)) return true;
         return !linkedCloudId(links, id, snapshot.server?.serverId) && !handoff.sent[id]
           && serverConversation(item, snapshot, handoff.conversations[id], !!index[id] && !index[id].readOnly);
       })
       .sort((a, b) => b.updatedAt - a.updatedAt)
       .map(({ id }) => localIds.get(id) ?? id);
-  }, [snapshot, links, listed, handoff, index]);
+  }, [snapshot, links, listed, handoff, index, goals, needsFolder]);
 }
 
 /**

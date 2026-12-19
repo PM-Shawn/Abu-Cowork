@@ -1,4 +1,5 @@
-import { useI18n } from '@/i18n';
+import { format, useI18n } from '@/i18n';
+import { Tooltip } from '@/components/ds/tooltip';
 import { Icon } from '@/components/ds/icon';
 import { AppIcons } from '@/components/ds/icons';
 import { Tag } from '@/components/ds/tag';
@@ -14,7 +15,7 @@ export default function ConversationLocationBadge({ location, deviceName, menuAv
 }) {
   const { t } = useI18n();
   const isCloud = location === 'cloud';
-  return (
+  const badge = (
     <span className={cn('inline-flex shrink-0 items-center', menuAvailable === undefined && 'ml-2')}>
       <Tag data-testid="conversation-location-badge">
         <Icon icon={isCloud ? AppIcons.cloud : AppIcons.monitor} size="sm" />
@@ -23,4 +24,7 @@ export default function ConversationLocationBadge({ location, deviceName, menuAv
       </Tag>
     </span>
   );
+  return !isCloud && deviceName && menuAvailable === undefined
+    ? <Tooltip content={format(t.cloud.otherDeviceLocation, { name: deviceName })}>{badge}</Tooltip>
+    : badge;
 }

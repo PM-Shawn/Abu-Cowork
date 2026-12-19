@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState, type KeyboardEvent, type MouseEvent, type PointerEvent, type ReactNode } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type PointerEvent, type ReactNode } from 'react';
 import { ContextMenu } from '@/components/ds/context-menu';
 import { Menu } from '@/components/ds/menu';
 import { isWorking } from '@/components/ds/styles';
@@ -87,7 +87,9 @@ export function RowMenus({ items, moreLabel, onOpenChange, onCloseAutoFocus, cla
     onOpenChange?.(open);
   };
 
-  const openMoreAt = (rowId: string, button: HTMLElement) => {
+  const onOpenRef = useRef(onOpenChange);
+  useLayoutEffect(() => { onOpenRef.current = onOpenChange; }, [onOpenChange]);
+  const openMoreAt = useCallback((rowId: string, button: HTMLElement) => {
     const frame = frameOf(button);
     const origin = frame.getBoundingClientRect();
     const box = button.getBoundingClientRect();
@@ -97,15 +99,15 @@ export function RowMenus({ items, moreLabel, onOpenChange, onCloseAutoFocus, cla
       anchor: { top: box.top - origin.top, left: box.left - origin.left, width: box.width, height: box.height },
     });
     setMoreOpen(true);
-    onOpenChange?.(true);
-  };
+    onOpenRef.current?.(true);
+  }, []);
 
   const handleMoreOpenChange = (open: boolean) => {
     setMoreOpen(open);
     onOpenChange?.(open);
   };
 
-  const controls: RowMenuControls = {
+  const controls = useMemo<RowMenuControls>(() => ({
     isMoreOpen: (rowId) => moreOpen && more?.rowId === rowId,
     onRowContextMenu,
     onRowPointerDown,
@@ -140,7 +142,7 @@ export function RowMenus({ items, moreLabel, onOpenChange, onCloseAutoFocus, cla
         openMoreAt(rowId, event.currentTarget);
       },
     }),
-  };
+  }), [moreOpen, more?.rowId, onRowContextMenu, onRowPointerDown, openMoreAt]);
 
   return (
     <div ref={frame} data-row-menus className="relative">

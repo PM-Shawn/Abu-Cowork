@@ -410,6 +410,16 @@ describe('CloudTaskStatus', () => {
     expect(screen.getByRole('button', { name: '改用这台电脑' })).toBeInTheDocument();
   });
 
+  it('names the missing workspace when its path is known', () => {
+    useCloudTaskStore.setState({ conversations: {
+      'cloud-1': { id: 'cloud-1', location: 'cloud', title: '周报', status: 'finished', origin: { deviceId: 'office', path: '/work/reports' }, updatedAt: 1 },
+    } });
+    useCloudTaskStore.getState().link(LOCAL_ID, 'cloud-1', PAIRED.server!.serverId);
+    useCloudTaskStore.getState().setNeedsFolder(LOCAL_ID, true);
+    renderStatus();
+    expect(screen.getByText('原来的文件夹「/work/reports」不在了，请选择结果存放的位置。')).toBeVisible();
+  });
+
   it('asks where to put the results when the original folder is gone', () => {
     useCloudTaskStore.getState().link(LOCAL_ID, 'cloud-1', PAIRED.server!.serverId);
     useCloudTaskStore.getState().setNeedsFolder(LOCAL_ID, true);

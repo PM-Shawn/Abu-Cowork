@@ -9,7 +9,13 @@ import { useHandoffStore } from '@/core/cloud/handoffStore';
 import { useIsCloudConversation } from '@/hooks/useConversationMove';
 import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore, type CloudConversationState } from '@/stores/cloudTaskStore';
-import CloudNeedsActionSection, { CloudRunStatusText } from './CloudNeedsActionSection';
+import CloudNeedsActionSection from './CloudNeedsActionSection';
+import ConversationRow from './ConversationRow';
+
+function StatusRow({ id }: { id: string }) {
+  const conv = useChatStore(s => s.conversationIndex[id]);
+  return <ConversationRow id={id} conv={conv} selected={false} onSelect={vi.fn()} />;
+}
 
 const WAITING_CASES: Array<{
   waitingFor: NonNullable<CloudConversationState['waitingFor']>;
@@ -27,7 +33,7 @@ const WAITING_CASES: Array<{
 
 function emptyStores() {
   useCloudTaskStore.setState({
-    links: {}, writeBackTurns: {}, uploadRequests: {}, conversations: {}, sends: {}, needsFolder: {}, resultFiles: {}, cloudFolders: [],
+    links: {}, writeBackTurns: {}, uploadRequests: {}, conversations: {}, sends: {}, needsFolder: {}, resultFiles: {}, cloudFolders: [], goals: {}, runHistory: {},
   });
   useChatStore.setState({ conversations: {}, conversationIndex: {}, activeConversationId: null });
 }
@@ -65,19 +71,79 @@ describe('Cloud sidebar waiting and queued states', () => {
       useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', state: 'waiting', waitingFor: item.waitingFor, pendingDetail: item.pendingDetail });
       render(
         <DesignSystemProvider>
-          <CloudRunStatusText conversationId="local-1" />
+          <StatusRow id="local-1" />
         </DesignSystemProvider>,
       );
       expect(screen.getByText(item.expectedText)).toBeInTheDocument();
     });
   }
 
+  it('counts blocked goals and missing folders once and expands beyond four rows', () => {
+    const store = useCloudTaskStore.getState();
+    for (let i = 1; i <= 5; i++) {
+      withLocalConversation('l' + i, 'c' + i, '周报' + i);
+      store.applyRunState({ conversationId: 'c' + i, state: i > 2 ? 'waiting' : 'finished', waitingFor: i > 2 ? 'outcome' : undefined });
+    }
+    store.applyGoal('c1', { state: {
+      id: 'goal', revision: 1, objective: '整理周报', phase: 'blocked', maxRounds: 10, roundsStarted: 10,
+      consecutiveIdleRounds: 0, elapsedMs: 100, createdAt: 1, updatedAt: 2,
+    }, activation: null });
+    store.setNeedsFolder('l2', true);
+    store.setNeedsFolder('l3', true);
+    render(<CloudNeedsActionSection activeConversationId="l1" onSelect={vi.fn()} />, { wrapper: DesignSystemProvider });
+    expect(screen.getByText('等你处理（5）')).toBeVisible();
+    expect(screen.getAllByTitle(/^周报\d$/)).toHaveLength(4);
+    fireEvent.click(screen.getByText('展开其余 1 项'));
+    expect(screen.getAllByTitle(/^周报\d$/)).toHaveLength(5);
+    expect(screen.getByTitle('周报3 · 不确定这一步有没有完成')).toBeVisible();
+    expect(screen.getByText('目标已停下，等你处理')).toBeVisible();
+    expect(screen.getByText('目标已停下，等你处理').closest('.bg-surface')?.closest('[aria-current]')).toHaveClass('bg-fill-selected');
+    expect(screen.getByText('请选择存放位置')).toBeVisible();
+    expect(screen.getAllByText('不确定这一步有没有完成')).toHaveLength(3);
+    fireEvent.click(screen.getByText('收起'));
+    expect(screen.getAllByTitle(/^周报\d$/)).toHaveLength(4);
+    act(() => store.applyGoal('c1', null));
+    expect(screen.queryByText('目标已停下，等你处理')).toBeNull();
+    expect(screen.queryByText(/展开其余/)).toBeNull();
+  });
+
+  it('reveals a search result beyond the fourth waiting conversation', () => {
+    for (let i = 1; i <= 5; i++) {
+      withLocalConversation('l' + i, 'c' + i, '报告' + i);
+      useCloudTaskStore.getState().applyRunState({ conversationId: 'c' + i, state: 'waiting', waitingFor: 'localStep' });
+    }
+    render(<CloudNeedsActionSection activeConversationId="l5" revealId="l5" onSelect={vi.fn()} />, { wrapper: DesignSystemProvider });
+    expect(screen.getByTitle('报告5 · 下一步需要这台电脑')).toHaveAttribute('aria-current', 'true');
+    expect(screen.getByText('收起')).toBeVisible();
+  });
+
+  it('shows only the highest priority state and follows the shared unread record', () => {
+    withLocalConversation('l', 'c', '周报');
+    const store = useCloudTaskStore.getState();
+    store.applyRunState({ conversationId: 'c', state: 'running' });
+    render(<StatusRow id="l" />, { wrapper: DesignSystemProvider });
+    expect(screen.getByText('运行中')).toBeVisible();
+    act(() => store.applyRunState({ conversationId: 'c', state: 'failed' }));
+    expect(screen.getByText('出错了')).toBeVisible();
+    act(() => store.setNeedsFolder('l', true));
+    expect(screen.queryByText('出错了')).toBeNull();
+    expect(screen.getByText('请选择存放位置')).toBeVisible();
+    act(() => {
+      store.setNeedsFolder('l', false);
+      store.applyRunState({ conversationId: 'c', state: 'running' });
+      store.applyRunState({ conversationId: 'c', state: 'finished' });
+    });
+    expect(screen.getByLabelText('已完成')).toHaveClass('bg-success');
+    act(() => store.markRunRead('c'));
+    expect(screen.queryByLabelText('已完成')).toBeNull();
+  });
+
   it('names the site that needs a sign-in', () => {
     withLocalConversation('local-1', 'cloud-1', '订机票');
     useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', state: 'waiting', waitingFor: 'login', pendingDetail: { site: 'example.com' } });
     render(
       <DesignSystemProvider>
-        <CloudRunStatusText conversationId="local-1" />
+        <StatusRow id="local-1" />
       </DesignSystemProvider>,
     );
     expect(screen.getByText(/example\.com/)).toBeInTheDocument();
@@ -86,14 +152,18 @@ describe('Cloud sidebar waiting and queued states', () => {
   it('shows 排队中 for a queued task and nothing for a conversation of this computer', () => {
     withLocalConversation('local-1', 'cloud-1', '生成周报');
     useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', state: 'queued', queuePosition: 2 });
+    useChatStore.setState(s => ({ conversationIndex: { ...s.conversationIndex,
+      'local-2': { id: 'local-2', title: '本机任务', createdAt: 1, updatedAt: 1, messageCount: 1 },
+    } }));
     render(
       <DesignSystemProvider>
-        <CloudRunStatusText conversationId="local-1" />
-        <span data-testid="local-row"><CloudRunStatusText conversationId="local-2" /></span>
+        <ConversationRow id="local-1" conv={useChatStore.getState().conversationIndex['local-1']} selected onSelect={vi.fn()} />
+        <StatusRow id="local-2" />
       </DesignSystemProvider>,
     );
     expect(screen.getByText('排队中')).toBeInTheDocument();
-    expect(screen.getByTestId('local-row')).toBeEmptyDOMElement();
+    expect(screen.getByText('排队中').closest('.bg-surface')?.closest('[aria-current]')).toHaveClass('bg-fill-selected');
+    expect(screen.getByRole('button', { name: '本机任务' })).toHaveTextContent(/^本机任务$/);
   });
 
   it('lists waiting conversations under 等你处理 by their own titles, and drops the group once none waits', () => {

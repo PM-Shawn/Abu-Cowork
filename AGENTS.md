@@ -389,7 +389,9 @@ On servers advertising `liveOutput`, the viewer reads saved messages and then re
 
 Only the display operations defined in `protocol/src/liveOutput.ts` enter `core/cloud/liveOutput.ts`. While reading a snapshot the viewer keeps the latest 64 events. A gap or invalid edit requests a fresh snapshot, and three consecutive rejections end live updates. Deletions and replacement snapshots remove only unsaved projections of the same run. A saved `streamEnded` message is final. Saved lines remain available on every server.
 
-A cloud stop calls `tasks.stop`. Close and quit warnings, plugin use checks, the local input queue, local cancellation and the team stall watchdog exclude read-only conversations. Closing the desktop leaves cloud runs active.
+A cloud stop calls `tasks.stop`. The desktop restores the returned messages in order to the paused in-memory queue of the local conversation identified at request time, or under the server conversation id when there is no local copy. The queue strip allows removal in the cloud and offers Resume once the conversation moves back to this computer. A newer cloud run continues on this computer while the restored messages stay paused until Resume. Close and quit warnings, plugin use checks, local dispatch, local cancellation and the team stall watchdog exclude read-only conversations. Closing the desktop leaves cloud runs active.
+
+Committing a conversation deletion or reclaiming a cloud conversation for a computer ends all live views of it. Pending watches return no output and the connection skips queued output for ended views. A desktop making an open read-only conversation writable after a server restore replaces live messages with the saved messages and clears live steps and run state. A failed read keeps the conversation read-only until a successful retry.
 
 **Layers, approvals, focus and stacking**
 

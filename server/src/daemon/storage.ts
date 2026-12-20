@@ -5,6 +5,7 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import type { EventLog } from '../link/events';
+import type { LiveViewers } from '../link/liveOutput';
 import { requireDesktop, type MethodContext, type MethodRouter } from '../link/session';
 import { RpcErrorCode } from '@abu/protocol';
 import { RpcFailure } from '../link/rpcFailure';
@@ -505,6 +506,7 @@ export function cleanupWithRetry(
 export function registerStorageMethods(
   router: MethodRouter, store: Store, service: RunService | (() => RunService), driver: EnvDriver, meter: SpaceMeter,
   startCleanup?: () => boolean,
+  viewers?: LiveViewers,
 ) {
   const currentService = typeof service === 'function' ? service : () => service;
   // Deleted conversations whose cleanup has been asked for and not tried yet.
@@ -552,6 +554,7 @@ export function registerStorageMethods(
     environmentId(id);
     store.db.prepare(`UPDATE conversations SET deleted_at=${DELETED_AT_SQL} WHERE id=?`).run(store.now(), id);
     currentService().deleteConversation(id);
+    if (viewers) store.afterCommit(() => viewers.end(id));
     if (startCleanup && row.files_deleted_at === null) store.afterCommit(() => cleanSoon(id, startCleanup));
   };
   router.register('conversations.delete', ({ id }, context) => {

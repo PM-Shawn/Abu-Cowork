@@ -8,14 +8,16 @@ import { NO_CONVERSATION_ROW_FOCUS } from '@/components/sidebar/conversationRowF
 import { useDeleteConversation } from '@/components/sidebar/useDeleteConversation';
 import { useChatStore } from '@/stores/chatStore';
 import { useToastStore } from '@/stores/toastStore';
+import type { Message } from '@/types';
 import { getI18n } from '@/i18n';
 import * as approvals from '@/core/agent/ports/approvalBridge';
 import * as permissions from '@/core/agent/permissionBridge';
 import { deriveRunInteractionMode } from '@/core/agent/runInteractionMode';
+import { projectLedger } from '@/core/session/ledgerReader';
 import { clearGoalActivation, isGoalArmed } from '@/core/goal/goalActivation';
 import * as goals from '@/core/goal/goalDriver';
 import {
-  clearInputQueue, drainQueuedInputs, enqueueUserInput, getQueuedInputs, isUserInputQueuePaused, removeQueuedInput, setQueueReadOnly,
+  clearInputQueue, drainQueuedInputs, enqueueUserInput, getQueuedInputs, isUserInputQueuePaused, removeQueuedInput, restoreDequeuedUserInput, setQueueReadOnly,
 } from '@/core/agent/userInputQueue';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { CloudDisconnectedError, CloudRpcError } from './client';
@@ -301,6 +303,59 @@ it('forgets the folder upload of a move to the cloud that stopped or that the se
   expect(useHandoffStore.getState().conversations.notes).toBe('device');
 });
 
+async function moveBackAfterCloudStop(newMessages: Message[] = [], work?: Pick<typeof toCloudFixture.params.package, 'queuedInputs' | 'goal'>) {
+  const inputs = [{ id: 'one', text: 'Check', timestamp: 1 }, { id: 'two', text: 'Write', timestamp: 2 }];
+  for (const item of [...inputs].reverse()) restoreDequeuedUserInput('notes', item);
+  const messages: Message[] = [
+    { id: 'original', role: 'user', content: 'Review notes', timestamp: 1, loopId: 'old-run', runState: 'interrupted', runEndedAt: 3 },
+    ...newMessages,
+  ];
+  const files = packetFiles();
+  files['index.json'].entries.notes = { ...env.meta, messageCount: messages.length };
+  files['messages.jsonl'] = messages.map(message => JSON.stringify(message) + '\n').join('');
+  env.loadMessages.mockImplementationOnce(async () => {
+    const ledger = [...env.installedFiles.keys()].find(path => path.endsWith('/messages.jsonl'))!;
+    return projectLedger({ ledgerText: env.installedFiles.get(ledger)! }).messages;
+  });
+  useChatStore.setState({ conversationIndex: { notes: { ...env.meta, readOnly: true, workspacePath: NOTES_FOLDER } } });
+  installWriteBackHost(new Set([NOTES_FOLDER]), { root: NOTES_FOLDER });
+  answerMoveBack('notes');
+  await moveBackToThisComputer('notes');
+  const { requestId } = useHandoffStore.getState().incoming.notes;
+  const ready = readyToMoveBack('notes', requestId, files);
+  await receiveHandoffReady({ ...ready, package: { ...ready.package, ...work } });
+  expect(useHandoffStore.getState().conversations.notes).toBe('device');
+  expect(getQueuedInputs('notes')).toEqual(inputs);
+  expect(isUserInputQueuePaused('notes')).toBe(true);
+}
+
+it('keeps stopped inputs paused without starting a run when the conversation moves back', async () => {
+  await moveBackAfterCloudStop();
+  expect(env.dispatch).not.toHaveBeenCalled();
+});
+
+it('continues a newer cloud run once when moving back and keeps the stopped inputs paused in order', async () => {
+  await moveBackAfterCloudStop([
+    { id: 'new', role: 'user', content: 'Compare versions', timestamp: 4, loopId: 'new-run', runState: 'running' },
+    { id: 'step', role: 'assistant', content: 'Reading both versions', timestamp: 5, loopId: 'new-run', isStreaming: false },
+  ]);
+  expect(env.dispatch).toHaveBeenCalledExactlyOnceWith('notes', expect.stringContaining('Continue from the last completed step'),
+    expect.objectContaining({ hiddenHandoffMessage: true, initiatedBy: 'user' }));
+});
+
+it('runs the transferred input and armed goal while earlier stopped inputs stay paused', async () => {
+  const { queuedInputs, goal } = toCloudFixture.params.package;
+  using round = vi.spyOn(goals, 'startNextRound').mockResolvedValue(undefined);
+  try {
+    await moveBackAfterCloudStop([], { queuedInputs, goal });
+    expect(env.dispatch).toHaveBeenCalledExactlyOnceWith('notes', queuedInputs[0].text, expect.objectContaining({ hiddenHandoffMessage: false }));
+    expect(isGoalArmed('notes', goal.state.id)).toBe(true);
+    expect(round).toHaveBeenCalledTimes(1);
+  } finally {
+    clearGoalActivation('notes');
+  }
+});
+
 it('writes the changed files back into the folder the conversation came from when it moves back', async () => {
   const requestId = readyFixture.params.payload.requestId;
   useChatStore.setState({ conversationIndex: { notes: { ...env.meta, readOnly: true, workspacePath: NOTES_FOLDER } } });
@@ -413,6 +468,26 @@ it('rejects a recovered move that this computer never requested', async () => {
   expect(env.call).not.toHaveBeenCalledWith('handoff.pending.read', expect.anything());
   expect(env.dispatch).not.toHaveBeenCalled();
   expect(env.call).toHaveBeenCalledWith('handoff.cancel', expect.objectContaining({ conversationId: 'notes', requestId: ready.requestId }));
+});
+
+it('keeps an open conversation read-only after a failed saved-message read and retries on reconnection', async () => {
+  const meta = { ...env.meta, readOnly: true };
+  env.loadIndex.mockResolvedValue({ version: 1, entries: { notes: meta } });
+  const saved = [JSON.parse(packetFiles()['messages.jsonl'])];
+  env.loadMessages.mockRejectedValueOnce(new Error('EIO')).mockResolvedValue(saved);
+  useChatStore.setState({ conversationIndex: { notes: meta }, conversations: {
+    notes: { ...meta, status: 'running', messages: [{ id: 'unsaved', role: 'assistant', content: 'Partial', timestamp: 5 }] },
+  } });
+  useHandoffStore.setState({ conversations: { notes: 'cloud' }, sent: {
+    notes: { serverId: 'server', deviceId: 'office', requestId: 'sent', queuedInputs: [], messageCount: 1 },
+  } });
+  await resumePendingHandoffs();
+  expect(env.loadMessages).toHaveBeenCalledWith('notes', { strictRead: true });
+  expect(useChatStore.getState().conversations.notes.readOnly).toBe(true);
+  expect(useHandoffStore.getState().sent.notes).toBeDefined();
+  await resumePendingHandoffs();
+  expect(useChatStore.getState().conversations.notes).toMatchObject({ readOnly: false, status: 'idle', messages: saved });
+  expect(useHandoffStore.getState().sent.notes).toBeUndefined();
 });
 
 it('takes back the conversations it can write whose places a restored server brought back from before the restore', async () => {
@@ -1393,6 +1468,8 @@ describe('moves recorded under another pairing', () => {
 
   it('writes here again, without asking any server, a transfer to a server this computer is no longer paired with', async () => {
     const { queued } = await unansweredTransfer();
+    useChatStore.setState({ conversations: { notes: { ...env.meta, readOnly: true, status: 'running',
+      messages: [{ id: 'unsaved', role: 'assistant', content: 'Partial', timestamp: 5 }] } } });
     clearInputQueue('notes');
     setQueueReadOnly('notes');
     env.serverId = 'server-2';
@@ -1403,6 +1480,7 @@ describe('moves recorded under another pairing', () => {
 
     expect(env.call).not.toHaveBeenCalled();
     expect(useHandoffStore.getState().outgoing).toEqual({});
+    expect(useChatStore.getState().conversations.notes).toMatchObject({ status: 'idle', messages: [JSON.parse(packetFiles()['messages.jsonl'])] });
     expect(useChatStore.getState().conversationIndex.notes.readOnly).toBe(false);
     expect(useHandoffStore.getState().conversations.notes).toBe('device');
     expect(getQueuedInputs('notes').map(({ id, text, timestamp }) => ({ id, text, timestamp }))).toEqual(queued);

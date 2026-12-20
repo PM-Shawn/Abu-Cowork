@@ -2273,7 +2273,7 @@ export default function ChatView({
           {(activeCloudGoalConversation ? activeCloudGoal : activeConv.goal) && <GoalBar key={`goal-${activeConv.id}`} conversationId={activeConv.id} />}
           {/* Staged mid-task messages — cancellable pills at the composer's
               top-right edge; they enter the transcript when the loop drains them */}
-          {!activeConvIsCloud && !mirror && <QueuedMessagesStrip conversationId={activeConv.id} locked={sendingToCloud} localReadOnly={activeConv.readOnly} />}
+          {!mirror && <QueuedMessagesStrip conversationId={activeConv.id} locked={sendingToCloud} localReadOnly={activeConvIsCloud || activeConv.readOnly} />}
           {activeConv.appBinding && appBindingShown(activeConv.appBinding, appsLabOn) && <ConversationAppNotice binding={activeConv.appBinding} />}
           <HandoffWaitingBar conversationId={activeConv.id} />
           {(activeConvIsCloud || activeConvHasCloudResults) && (

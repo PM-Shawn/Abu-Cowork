@@ -5,6 +5,7 @@ import {
 } from './client';
 import { scriptedConnection, scriptedServer, type ScriptedReply } from '@/test/cloudLink';
 import { useHandoffStore } from './handoffStore';
+import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import hello from '../../../protocol/fixtures/v1/session.hello.response.json';
 import toCloud from '../../../protocol/fixtures/v1/handoff.toCloud.request.json';
 import { methods, RpcErrorCode } from '@abu/protocol';
@@ -144,11 +145,70 @@ describe('CloudConnection', () => {
     try {
       await connected.start();
       await connected.stopViewedTask('notes');
-      expect(getQueuedInputs('notes')).toEqual([]);
-      await connected.call('tasks.stop', { conversationId: 'notes', clientRequestId: '00000000-0000-4000-8000-000000000006' });
       expect(getQueuedInputs('notes')).toEqual(replies);
       expect(isUserInputQueuePaused('notes')).toBe(true);
     } finally { clearInputQueue('notes'); connected.stop(); }
+  });
+
+  describe('stopped inputs', () => {
+    const inputs = [{ id: 'first', text: 'First', timestamp: 1 }];
+    const result = { ok: true, queuedInputs: inputs };
+    const link = { cloudId: 'remote', serverId: SERVER.serverId };
+    afterEach(() => {
+      for (const id of ['notes', 'remote', 'other']) clearInputQueue(id);
+      useCloudTaskStore.setState({ links: {} });
+      useHandoffStore.setState({ serverConversations: {} });
+    });
+
+    it.each(['links', 'serverConversations'])('returns them to the local conversation that shows the cloud task (%s)', async source => {
+      if (source === 'links') useCloudTaskStore.setState({ links: { notes: link } });
+      useHandoffStore.setState({ serverConversations: {
+        [source === 'links' ? 'other' : 'notes']: { serverId: SERVER.serverId, conversationId: link.cloudId },
+      } });
+      const server = scriptedServer(SERVER);
+      server.answerWith(() => ({ result }));
+      const connection = scriptedConnection(SERVER, server.transport);
+      try {
+        await connection.start();
+        await connection.stopViewedTask(link.cloudId);
+        expect(getQueuedInputs('notes')).toEqual(inputs);
+        expect(isUserInputQueuePaused('notes')).toBe(true);
+        expect(getQueuedInputs('remote')).toEqual([]);
+        expect(getQueuedInputs('other')).toEqual([]);
+      } finally { connection.stop(); }
+    });
+
+    it('keeps them under the server conversation when this computer has no copy', async () => {
+      const server = scriptedServer(SERVER);
+      server.answerWith(() => ({ result }));
+      const connection = scriptedConnection(SERVER, server.transport);
+      try {
+        await connection.start();
+        await connection.stopViewedTask('remote');
+        expect(getQueuedInputs('remote')).toEqual(inputs);
+        expect(isUserInputQueuePaused('remote')).toBe(true);
+      } finally { connection.stop(); }
+    });
+
+    it('uses the server the stop was sent to when the pairing changes before the answer', async () => {
+      useCloudTaskStore.setState({ links: { notes: link, other: { ...link, serverId: 's2' } } });
+      const server = scriptedServer(SERVER);
+      const answer = Promise.withResolvers<ScriptedReply>();
+      server.answerWith(() => answer.promise);
+      const connection = scriptedConnection(SERVER, server.transport);
+      try {
+        await connection.start();
+        const stopping = connection.stopViewedTask('remote');
+        await vi.advanceTimersByTimeAsync(0);
+        expect(server.sent('tasks.stop')).toHaveLength(1);
+        Object.assign(connection.getSnapshot(), { server: { ...SERVER, serverId: 's2' } });
+        answer.resolve({ result });
+        await stopping;
+        expect(getQueuedInputs('notes')).toEqual(inputs);
+        expect(getQueuedInputs('other')).toEqual([]);
+        expect(getQueuedInputs('remote')).toEqual([]);
+      } finally { connection.stop(); }
+    });
   });
 
   it.each([

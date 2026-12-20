@@ -1,4 +1,6 @@
-import { expect, it, vi } from 'vitest';
+import { expect, it, onTestFinished, vi } from 'vitest';
+import { registerStorageMethods } from '../daemon/storage';
+import type { RunService } from '../daemon/runs';
 import { LiveViewers, OutputWriter } from './liveOutput';
 import { registerDevice } from '../store/devices';
 import { createServerIdentity } from '../store/identity';
@@ -9,23 +11,30 @@ import { registerCoreMethods } from './coreMethods';
 import { MethodRouter, Session, SessionRegistry } from './session';
 import { TransferRegistry } from './transfers';
 
-it('isolates output from old sessions, event history and other conversations', async () => {
+function fixture() {
   vi.useFakeTimers();
   const { store, clock, dispose } = testStore();
+  onTestFinished(() => { dispose(); vi.useRealTimers(); });
   const events = createEventLog(store);
   const identity = createServerIdentity(store, 'Office');
   const registry = new SessionRegistry();
   const router = new MethodRouter();
   const versions = { protocolVersion: 1, minClientProtocol: 1, serverVersion: '1', capabilities: ['liveOutput'] };
   registerCoreMethods(router, { store, registry, transfers: new TransferRegistry(clock), gate: () => undefined });
+  registerStorageMethods(router, store, { deleteConversation: vi.fn() } as unknown as RunService,
+    undefined as never, undefined as never, undefined, events.viewers);
   store.db.exec("INSERT INTO conversations(id,title,location,status,created_at,updated_at) VALUES ('c','Report','cloud','running',1,1)");
-  const device = registerDevice(store, { publicKey: 'key', type: 'desktop', name: 'Computer', appVersion: '1', protocolVersion: 1 });
-  async function connect() {
+  store.db.exec("INSERT INTO conversations(id,title,location,status,created_at,updated_at) VALUES ('other','Notes','cloud','running',1,1)");
+  const devices = new Map<string, ReturnType<typeof registerDevice>>();
+  async function connect(key = 'key') {
+    if (!devices.has(key)) devices.set(key, registerDevice(store, { publicKey: key, type: 'desktop', name: 'Computer', appVersion: '1', protocolVersion: 1 }));
+    const device = devices.get(key)!;
     const lines: string[] = [];
+    let blocked: PromiseWithResolvers<void> | undefined;
     let input = Promise.withResolvers<Uint8Array | null>();
     const stream = {
       read: () => input.promise,
-      write: async (bytes: Uint8Array) => { lines.push(new TextDecoder().decode(bytes)); },
+      write: async (bytes: Uint8Array) => { lines.push(new TextDecoder().decode(bytes)); await blocked?.promise; },
     };
     const session = new Session({ acceptBi: async () => stream, close: () => input.resolve(null) } as never, device,
       { store, identity, registry, events, router, versions, idempotency: new IdempotencyCache(store) });
@@ -41,30 +50,129 @@ it('isolates output from old sessions, event history and other conversations', a
     await call('session.hello', { deviceId: device.deviceId, platform: 'darwin', protocolVersion: 1,
       minServerProtocol: 1, appVersion: '1', capabilities: [] });
     await call('events.subscribe', { since: 0 });
-    return { session, lines, call };
+    onTestFinished(() => session.close(0, 'done'));
+    return { session, lines, call, block: () => (blocked = Promise.withResolvers<void>()),
+      outputs: () => lines.filter(line => line.includes('conversation.output')) };
   }
-  try {
-    const old = await connect();
-    const viewer = await connect();
-    const before = events.currentSeq();
-    expect(await viewer.call('conversations.watch', { id: 'missing' })).toHaveProperty('error');
-    expect(await viewer.call('conversations.watch', { id: 'c' })).toMatchObject({ result: { output: null } });
-    const output = { conversationId: 'c', runId: 'r', attemptId: 'a', number: 0, frames: [] };
-    const watch = vi.fn(async (watching: boolean) => watching ? output : null);
-    events.viewers.attach('c', watch, value => events.publishEvent('conversation.output', 'c', value));
-    events.publishEvent('conversation.output', 'other', { ...output, conversationId: 'other' });
+  const output = { conversationId: 'c', runId: 'r', attemptId: 'a', number: 0, frames: [] };
+  const send = async () => {
+    events.publishEvent('conversation.output', 'c', output);
     await vi.advanceTimersByTimeAsync(0);
-    expect(old.lines.join('')).not.toContain('conversation.output');
-    expect(viewer.lines.filter(line => line.includes('conversation.output'))).toHaveLength(1);
-    expect(events.currentSeq()).toBe(before);
-    expect(events.since(before)).toEqual([]);
-    viewer.session.close(0, 'done');
-    old.session.close(0, 'done');
-    expect(watch).toHaveBeenLastCalledWith(false);
-  } finally {
-    dispose();
-    vi.useRealTimers();
+  };
+  const remove = () => store.transaction(() => {
+    router.get('conversations.delete')!({ id: 'c', clientRequestId: 'ee76320d-5171-4820-9ca5-8943cc048349' }, {} as never);
+  });
+  return { connect, events, send, remove, output, store };
+}
+
+it('sends nothing more of a conversation once it is deleted', async () => {
+  const { connect, send, remove } = fixture();
+  const viewers = [await connect(), await connect('second')];
+  for (const viewer of viewers) await viewer.call('conversations.watch', { id: 'c' });
+  await send();
+  remove();
+  await send();
+  for (const viewer of viewers) {
+    expect(viewer.outputs()).toHaveLength(1);
+    expect(await viewer.call('conversations.watch', { id: 'c' })).toHaveProperty('error');
   }
+});
+
+it('drops output that waits behind a slow write when the conversation is deleted', async () => {
+  const { connect, send, remove } = fixture();
+  const viewer = await connect();
+  await viewer.call('conversations.watch', { id: 'c' });
+  const blocked = viewer.block();
+  await send();
+  await send();
+  remove();
+  blocked.resolve();
+  expect(await viewer.call('conversations.unwatch', {})).toMatchObject({ result: { ok: true } });
+  expect(viewer.outputs()).toHaveLength(1);
+});
+
+it('answers a pending watch with no output when the conversation is deleted meanwhile', async () => {
+  const { connect, events, remove, output } = fixture();
+  const viewer = await connect();
+  const pending = Promise.withResolvers<typeof output>();
+  events.viewers.attach('c', async watching => watching ? pending.promise : null);
+  const reply = viewer.session.watch('c');
+  remove();
+  pending.resolve(output);
+  expect(await reply).toEqual({ output: null });
+});
+
+it('clears a watch reply waiting behind a slow write on deletion', async () => {
+  const { connect, events, send, remove, output } = fixture();
+  const viewer = await connect();
+  events.viewers.attach('c', async watching => watching ? output : null);
+  await viewer.session.watch('c');
+  const blocked = viewer.block();
+  await send();
+  await viewer.call('conversations.watch', { id: 'c' });
+  remove();
+  blocked.resolve();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(JSON.parse(viewer.lines.at(-1)!)).toMatchObject({ result: { output: null } });
+});
+
+it('stops queued output of the previous conversation when the viewer switches', async () => {
+  const { connect, send } = fixture();
+  const viewer = await connect();
+  await viewer.session.watch('c');
+  const blocked = viewer.block();
+  await send();
+  await send();
+  await viewer.session.watch('other');
+  blocked.resolve();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(viewer.outputs()).toHaveLength(1);
+});
+
+it('keeps viewers when the delete is rolled back', async () => {
+  const { connect, send, store, remove } = fixture();
+  const viewer = await connect();
+  await viewer.session.watch('c');
+  expect(() => store.transaction(() => { remove(); throw new Error('cancel'); })).toThrow('cancel');
+  await send();
+  expect(viewer.outputs()).toHaveLength(1);
+});
+
+it('leaves the count of another conversation unchanged after an ended viewer leaves', async () => {
+  const { events: { viewers }, remove } = fixture();
+  const watch = vi.fn(async () => null);
+  const other = vi.fn(async () => null);
+  viewers.attach('c', watch);
+  viewers.attach('other', other);
+  const one = viewers.join('c');
+  const two = viewers.join('other');
+  remove();
+  expect(watch).toHaveBeenLastCalledWith(false);
+  one.leave();
+  expect(watch).toHaveBeenCalledTimes(2);
+  expect(other).not.toHaveBeenCalledWith(false);
+  two.leave();
+  expect(other).toHaveBeenLastCalledWith(false);
+});
+
+it('isolates output from old sessions, event history and other conversations', async () => {
+  const { connect, events, output } = fixture();
+  const old = await connect();
+  const viewer = await connect();
+  const before = events.currentSeq();
+  expect(await viewer.call('conversations.watch', { id: 'missing' })).toHaveProperty('error');
+  expect(await viewer.call('conversations.watch', { id: 'c' })).toMatchObject({ result: { output: null } });
+  const watch = vi.fn(async (watching: boolean) => watching ? output : null);
+  events.viewers.attach('c', watch, value => events.publishEvent('conversation.output', 'c', value));
+  events.publishEvent('conversation.output', 'other', { ...output, conversationId: 'other' });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(old.outputs()).toHaveLength(0);
+  expect(viewer.outputs()).toHaveLength(1);
+  expect(events.currentSeq()).toBe(before);
+  expect(events.since(before)).toEqual([]);
+  viewer.session.close(0, 'done');
+  old.session.close(0, 'done');
+  expect(watch).toHaveBeenLastCalledWith(false);
 });
 
 it('starts only watched attempts and stops after the last viewer leaves', async () => {

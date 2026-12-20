@@ -10,6 +10,8 @@ import { useRightPanelVisibility } from '@/components/panel/useRightPanelVisibil
 import WindowTitleBar from '@/components/window/WindowTitleBar';
 import CloudNeedsActionSection from '@/components/cloud/CloudNeedsActionSection';
 import { runAgentLoopDispatched } from '@/core/agent/agentLoopRunner';
+import { clearInputQueue, getQueuedInputs } from '@/core/agent/userInputQueue';
+import { scriptedConnection, scriptedServer } from '@/test/cloudLink';
 import * as managed from '@/core/llm/managedProviderRefresh';
 import { CloudDisconnectedError } from '@/core/cloud/client';
 import { cloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
@@ -558,6 +560,51 @@ describe('ChatView cloud sends', () => {
       });
       expect(useChatStore.getState().conversations.remote.status).toBe('idle');
       expect(refresh).not.toHaveBeenCalled();
+    });
+
+    it.each(['local copy', 'server only'])('shows both stopped inputs without Resume (%s)', async kind => {
+      vi.useFakeTimers({ now: 1000 });
+      const server = scriptedServer(SERVER);
+      const connection = scriptedConnection(SERVER, server.transport);
+      const queuedInputs = [{ id: 'a', text: '核查数据', timestamp: 2 }, { id: 'b', text: '撰写周报', timestamp: 3 }];
+      installHost();
+      const local = kind === 'local copy';
+      const item = local ? { ...remote, id: 'cloud-9' } : remote;
+      const output = { conversationId: item.id, runId: 'r', attemptId: 'a', number: 0, frames: [] };
+      server.answerWith(async method => {
+        if (method === 'tasks.stop') return { result: { ok: true, queuedInputs } };
+        if (method === 'conversations.watch') return { result: { output } };
+        if (method === 'conversations.unwatch') return { result: { ok: true } };
+        if (method === 'handoff.readCopy') return { result: { ...cloudCopy('整理周报'), snapshotId: '00000000-0000-4000-8000-000000000001' } };
+        return { result: await serveConversation(method) };
+      });
+      await connection.start();
+      vi.spyOn(cloudConnection, 'connectionClock').mockReturnValue({ hello: { capabilities: ['liveOutput'], dataEpoch: 'e' } } as never);
+      vi.mocked(cloudConnection.call).mockImplementation(connection.call);
+      vi.spyOn(cloudConnection, 'stopViewedTask').mockImplementation(connection.stopViewedTask.bind(connection));
+      const id = local ? handedOffConversation(item.id) : item.id;
+      try {
+        if (local) {
+          useCloudTaskStore.getState().link(id, item.id, SERVER.serverId);
+          useCloudTaskStore.getState().setConversations([item], cloudConnection.getSnapshot(), [], 'e');
+          await act(async () => { render(<ChatView />); });
+        } else await openRemote(remote, 'e');
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: getI18n().chat.stop })); });
+        expect(server.sent('tasks.stop')).toMatchObject([{ conversationId: item.id }]);
+        expect(getQueuedInputs(id)).toEqual(queuedInputs);
+        for (const item of queuedInputs) expect(screen.getByText(item.text)).toBeVisible();
+        expect(screen.queryByRole('button', { name: getI18n().queueStrip.resume })).toBeNull();
+        fireEvent.click(screen.getAllByRole('button', { name: getI18n().queueStrip.cancel })[0]);
+        expect(getQueuedInputs(id)).toEqual(queuedInputs.slice(1));
+        if (local) {
+          await act(async () => { useCloudTaskStore.getState().unlink(id); movedBack(id); });
+          expect(screen.getByRole('button', { name: getI18n().queueStrip.resume })).toBeVisible();
+        }
+      } finally {
+        cleanup();
+        clearInputQueue(id);
+        connection.stop();
+      }
     });
 
     it('streams into the displayed server conversation, exports it and stops only the cloud task', async () => {

@@ -557,6 +557,7 @@ function deactivateAllSkills(conversationId: string, loopId: string): void {
 }
 
 export interface AgentLoopOptions {
+  prepareDisplay?: <T>(value: T) => T;
   handoffRequested?: () => boolean;
   hiddenHandoffMessage?: boolean;
   handoffMessageId?: string;
@@ -1001,6 +1002,7 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
 
   // Create EventRouter for this execution
   const eventRouter = createEventRouter({
+    prepareDisplay: options?.prepareDisplay,
     executionStore: executionPort,
     appendToolCallContext: (loopId, context) => {
       chatDelta.appendToolCallContext(conversationId, loopId, context);

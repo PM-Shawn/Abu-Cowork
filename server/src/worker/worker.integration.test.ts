@@ -12,6 +12,7 @@ import path from 'node:path';
 import sharp from 'sharp';
 import { chromium } from 'playwright-core';
 import { useSettingsStore } from '@/stores/settingsStore';
+import { createConversationPaths } from '@/core/session/conversationPaths';
 import { createBrowserPermissionConfig, emptyBrowserSiteRule, type BrowserPermissionConfig } from '@/core/permissions/browserPermissionConfig';
 import { WORKER_ERROR_CODES, type WorkerStartParams } from '@abu/protocol/worker';
 import { RpcErrorCode, liveEvent, watchResult } from '@abu/protocol';
@@ -498,6 +499,58 @@ describe('worker', () => {
     expect(settled).toMatchObject({ stopReason: 'completed' });
     expect(JSON.stringify(requestsOf(worker, 'run.lines'))).toContain('Finished after save.');
   }, 20_000);
+
+  it('passes unchanged long input to the tool while shortening the display label', async () => {
+    const command = 'echo long-input-for-the-worker-display-test';
+    const run = await fixture((_call, index) => index ? 'Finished.' : {
+      calls: [{ id: 'long-command', name: 'run_command', input: { command } }],
+    });
+    const worker = await launch(run.options());
+    expect((await settle(worker)).settled?.stopReason).toBe('completed');
+    expect(requestsOf(worker, 'env.exec')[0].cmd).toContain(command);
+    expect(JSON.stringify(requestsOf(worker, 'run.lines'))).toContain(command.slice(0, 20) + '...');
+  });
+
+  it.each(['main', 'expert'])('prepares %s step labels before rejecting a turn with credentials', async scope => {
+    const secret = 'worker-secret-marker';
+    const release = Promise.withResolvers<void>();
+    const expert = scope === 'expert';
+    const run = await fixture(async (_call, index) => {
+      await release.promise;
+      if (expert && index === 0) return { calls: [{ id: 'delegate', name: 'delegate_to_agent',
+        input: { agent_name: 'analyst', task: 'Inspect the report.' } }] };
+      if (index === Number(expert)) return { calls: [
+        { id: 'search', name: 'search_files', input: { pattern: secret, path: '/workspace/label-test' } },
+        { id: 'command', name: 'run_command', input: { command: 'echo ' + secret } },
+        { id: 'fetch', name: 'http_fetch', input: { url: 'https://example.org/documents/' + secret } },
+      ] };
+      return 'Finished.';
+    });
+    if (expert) {
+      const directory = path.join(run.root, 'data', 'home', '.abu', 'agents', 'analyst');
+      await fs.mkdir(directory, { recursive: true });
+      await fs.writeFile(path.join(directory, 'AGENT.md'), '---\nname: analyst\ndescription: Verify reports\n---\nVerify the report.');
+    }
+    const options = run.options();
+    await fs.mkdir(path.join(options.environment.workspace, 'label-test'));
+    const worker = await launch(options);
+    await worker.request('worker.watch', { watching: true });
+    release.resolve();
+    const { settled } = await settle(worker);
+    expect(settled?.stopReason).toBe('error');
+    expect(settled?.error === (expert ? 'Subagent progress could not be saved' : 'Progress contains model credentials')).toBe(true);
+    for (const method of ['env.exec', 'env.fetch']) expect(requestsOf(worker, method)).toHaveLength(0);
+    expect(requestsOf(worker, 'env.file').map(request => request.path)).not.toContainEqual({ root: 'workspace', path: 'label-test' });
+    const ledger = await fs.readFile(createConversationPaths(options.dataDir).messagesPath(options.start.conversationId), 'utf8');
+    for (const [source, text] of Object.entries({ output: JSON.stringify(requestsOf(worker, 'run.output')),
+      lines: JSON.stringify(requestsOf(worker, 'run.lines')), ledger })) {
+      // Main steps reach the live stream before rejection. Expert steps reach the saved parent.
+      if (expert ? source !== 'output' : source === 'output') {
+        for (const name of ['search_files', 'run_command', 'http_fetch']) expect(text.includes(name), source + ' ' + name).toBe(true);
+      }
+      expect.soft(text.includes(secret.slice(0, 9)), source + ' prefix').toBe(false);
+    }
+  }, 30_000);
 
   it('delivers redacted worker output matching the saved reply from the watch boundary', async () => {
     const release = Promise.withResolvers<string>();

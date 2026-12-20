@@ -65,7 +65,7 @@ async function open() {
   const sweep: () => Promise<unknown> = registerStorageMethods(router, store, service, driver, localSpaceMeter(dir), () => {
     void sweep();
     return true;
-  });
+  }, events.viewers);
   const registry = new SessionRegistry();
   const desk = await openFileSession(store, { router, events, registry });
   const dispatch = (method: string, params: unknown) => {
@@ -349,7 +349,9 @@ it('lets the computer that holds it take back, after a restore, a conversation a
   expect(await f.desk.client.call('handoff.toDevice.complete', { conversationId: 'daily', requestId, clientRequestId: newRequestId() })).toEqual({ ok: true });
   restore();
   expect(place('daily')).toMatchObject({ location: 'cloud', device_id: null });
+  const viewer = f.events.viewers.join('daily');
   expect(await reclaim(f.desk.client, 'daily')).toEqual({ ok: true });
+  expect(viewer.active()).toBe(false);
   expect(place('daily')).toEqual({ location: 'device', device_id: f.deviceId, location_epoch: getSetting(f.store, 'dataEpoch') });
 });
 
@@ -524,7 +526,9 @@ it('stops the run of a conversation it deletes, then removes its results and its
   mkdirSync(workspace, { recursive: true });
   writeFileSync(join(workspace, 'result.md'), 'result');
   writeFileSync(join(f.folder, 'ledger.jsonl'), '');
+  const viewer = f.events.viewers.join('notes');
   expect(await f.desk.client.call('conversations.delete', { id: 'notes', clientRequestId: newRequestId() })).toEqual({ ok: true });
+  expect(viewer.active()).toBe(false);
   expect(f.db.prepare("SELECT state FROM runs WHERE id='run'").get()).toEqual({ state: 'stopped' });
   // The measurement answers once the server has removed the files, with no check of the monitor in between.
   expect((await f.desk.client.call('storage.usage', {})).conversations).toEqual([]);
@@ -943,6 +947,14 @@ it('cancels a preparing transfer before its package can be published', async () 
     expect(await f.complete(requestId)).toEqual({ state: 'cancelled' });
     expect(await f.desk.client.call('handoff.pending', {})).toEqual({ items: [], nextAfter: null });
   } finally { scanned.resolve([]); }
+});
+
+it('returns a message whose run has not started', async () => {
+  writeFileSync(join(f.folder, 'runs', 'first.json'), JSON.stringify({ message: 'First note', hidden: false }));
+  f.db.exec("INSERT INTO runs(id,conversation_id,source,state) VALUES('first','notes','user','queued')");
+  f.db.exec("INSERT INTO run_queue(run_id,enqueued_seq,enqueued_at) VALUES('first',1,1)");
+  expect(await f.desk.client.call('tasks.stop', { conversationId: 'notes', clientRequestId: newRequestId() }))
+    .toMatchObject({ queuedInputs: [{ id: 'first', text: 'First note', timestamp: 1 }] });
 });
 
 it('returns the unstarted run before the remaining queue', async () => {

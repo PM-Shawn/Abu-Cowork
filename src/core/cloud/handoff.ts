@@ -15,7 +15,7 @@ import { rendererConversationFs as fs } from '@/core/session/conversationFsRende
 import { projectLedger } from '@/core/session/ledgerReader';
 import { ACTIVE_RUN_STATES } from '@/core/session/loadedMessageSanitizer';
 import { findHandoffRunSessions, runAgentLoopDispatched } from '@/core/agent/agentLoopRunner';
-import { getQueuedInputs, removeQueuedInput, restoreDequeuedUserInput, setQueueReadOnly } from '@/core/agent/userInputQueue';
+import { getQueuedInputs, isUserInputQueuePaused, removeQueuedInput, restoreDequeuedUserInput, setQueueReadOnly } from '@/core/agent/userInputQueue';
 import { createLogger } from '@/core/logging/logger';
 import { beginConversationHandoff, isConversationHandoffActive } from './localDispatchHandoff';
 import { logMoveFailure, MoveNoSpaceError, MoveRefusedError } from './moveFailure';
@@ -104,9 +104,20 @@ function checkedCloudRequest(params: z.input<typeof methods['handoff.toCloud']['
   return request;
 }
 
-async function setReadOnly(id: string, readOnly: boolean) {
+async function setReadOnly(id: string, readOnly: boolean, saved?: Awaited<ReturnType<typeof loadMessages>>) {
+  if (saved) useTaskExecutionStore.getState().clearConversation(id);
   useChatStore.setState(s => {
-    if (s.conversations[id]) s.conversations[id].readOnly = readOnly;
+    const copy = s.conversations[id];
+    if (copy) {
+      if (saved) {
+        copy.messages = saved;
+        copy.status = 'idle';
+        const agents = new Map(s.agentStates);
+        agents.delete(id);
+        s.agentStates = agents;
+      }
+      copy.readOnly = readOnly;
+    }
     if (s.conversationIndex[id]) s.conversationIndex[id].readOnly = readOnly;
   });
   const meta = (await loadIndex()).entries[id];
@@ -747,6 +758,12 @@ async function completeInstalled(id: string, move: InstalledMove) {
     useHandoffStore.setState(s => ({ installed: { ...s.installed, [id]: { ...s.installed[id], dispatchingIndex: index } } }));
   };
   const remainingFrom = () => useHandoffStore.getState().installed[id]?.remainingFrom;
+  // A paused desktop queue can belong to an earlier stop. The installed ledger keeps the
+  // current cloud run's user row active even when a step follows it.
+  if (remainingFrom() === undefined && isUserInputQueuePaused(id) && !details.armed && !details.queuedInputs.length) {
+    const latest = messages.slice().reverse().find(message => message.role === 'user' && message.runState !== undefined);
+    if (!ACTIVE_RUN_STATES.has(latest?.runState)) stopHandoffContinuation(id);
+  }
   async function canContinueTurn(handoffMessageId: string, index: number): Promise<boolean> {
     const prior = messages.find(message => message.id === handoffMessageId);
     const pending = prior?.runId === handoffMessageId && (prior.runState === 'pending' ||
@@ -914,7 +931,8 @@ function keepHere(id: string, move: OutgoingMove): Promise<void> {
   const existing = keeping.get(move.requestId);
   if (existing) return existing;
   const work = (async () => {
-    await setReadOnly(id, false);
+    const saved = useChatStore.getState().conversations[id]?.readOnly ? await loadMessages(id, { strictRead: true }) : undefined;
+    await setReadOnly(id, false, saved);
     if (move.armed) armGoal(id, move.armed, Date.now());
     state(id, 'device');
     // The queue lives only while the app runs: after a restart the inputs the transfer took come
@@ -1234,17 +1252,20 @@ async function continueHere(host: CloudTaskDeps, id: string, meta: ConversationE
   requirePair(host.serverId, host.deviceId);
   if (!mirrored) return takeBackListedAgain(host, id, unreceived);
   // A copy this computer has written since holds the inputs already.
-  if ((meta.readOnly || unreceived) && taken) {
+  const transferred = (meta.readOnly || unreceived) && taken;
+  const saved = transferred || (meta.readOnly && useChatStore.getState().conversations[id])
+    ? await loadMessages(id, { strictRead: true }) : undefined;
+  requirePair(host.serverId, host.deviceId);
+  if (transferred && saved) {
     // An input the cloud received is a user message of the copy after the transfer, under the input's own id.
-    const messages = (await loadMessages(id, { strictRead: true })).slice(taken.messageCount);
-    requirePair(host.serverId, host.deviceId);
-    for (const input of missingFrom(taken.queuedInputs, messages.filter(message => message.role === 'user')).reverse()) {
+    const messages = saved.slice(transferred.messageCount);
+    for (const input of missingFrom(transferred.queuedInputs, messages.filter(message => message.role === 'user')).reverse()) {
       restoreDequeuedUserInput(id, input);
     }
-    if (taken.armed) armGoal(id, taken.armed, Date.now());
+    if (transferred.armed) armGoal(id, transferred.armed, Date.now());
   }
   if (unreceived) finishUnreceived(id, unreceived, true);
-  if (meta.readOnly) await setReadOnly(id, false);
+  if (meta.readOnly) await setReadOnly(id, false, saved);
   setSent(id);
   // The conversation is written here again: it no longer shows a cloud task.
   useCloudTaskStore.getState().unlink(id);

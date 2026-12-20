@@ -313,6 +313,7 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
     return resolved;
   }
   const host: RuntimeHost = {
+    prepareDisplay: redactor.value,
     runId, conversationId, directories,
     settingsReader: options.settings.reader,
     toolInvoker: tools.invoker,

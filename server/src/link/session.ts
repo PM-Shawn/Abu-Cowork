@@ -320,7 +320,10 @@ export class Session {
   private greeted = false;
   private unsubscribe: (() => void) | undefined;
   private viewing?: ReturnType<LiveViewers['join']>;
-  private readonly output = new OutputWriter(line => this.write(line));
+  private readonly output = new OutputWriter(line => {
+    const viewer = this.viewing;
+    return this.write(() => viewer?.active() ? line : undefined);
+  });
   private closed = false;
   private ending = false;
   /** Set while the last presence is current: until it is renewed or `PRESENCE_TTL_MS` passes. */
@@ -409,7 +412,8 @@ export class Session {
     const next = this.deps.events.viewers.join(id);
     this.viewing?.leave();
     this.viewing = next;
-    return { output: await next.snapshot };
+    const output = await next.snapshot;
+    return { output: next.active() ? output : null };
   }
 
   unwatch() {
@@ -470,7 +474,7 @@ export class Session {
    * A failed write means this device's connection is gone (it dropped while a reply or an event
    * was on its way): the session closes and the daemon keeps serving every other session.
    */
-  private write(line: string): Promise<void> {
+  private write(line: Parameters<LineWriter['write']>[0]): Promise<void> {
     if (!this.writer || this.closed) return Promise.resolve();
     return this.writer.write(line).catch((error: unknown) => {
       if (this.closed) return;
@@ -536,8 +540,12 @@ export class Session {
     const { id, method } = message;
     const deferred: Array<() => void> = [];
     try {
-      const result = await this.dispatch(method, message.params ?? {}, deferred, finishActivity);
-      await this.write(encodeLine({ jsonrpc: '2.0', id, result: result as never }));
+      const pending = this.dispatch(method, message.params ?? {}, deferred, finishActivity);
+      // A watch joins synchronously, before its snapshot or the writer can wait.
+      const viewer = method === 'conversations.watch' ? this.viewing : undefined;
+      const result = await pending;
+      const reply = encodeLine({ jsonrpc: '2.0', id, result: result as never });
+      await this.write(viewer ? () => viewer.active() ? reply : encodeLine({ jsonrpc: '2.0', id, result: { output: null } }) : reply);
     } catch (cause) {
       if (cause instanceof StorageFailure) throw cause;
       // A restore that stopped writers must restart after either reply, even after recovery.
@@ -645,7 +653,7 @@ export class Session {
     let lastSent = since;
     const send = (event: EventRecord) => {
       if (event.type === 'conversation.output') {
-        if (this.viewing && this.viewing.id === event.conversationId) this.output.send(eventLine(event));
+        if (this.viewing?.active() && this.viewing.id === event.conversationId) this.output.send(eventLine(event));
         return;
       }
       if (event.type === 'library.changed' || event.type === 'settings.changed') {

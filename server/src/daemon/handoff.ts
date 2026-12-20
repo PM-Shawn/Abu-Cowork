@@ -492,6 +492,7 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     // A place the restored backup holds, in the cloud or on any computer: the first computer
     // that asks takes the conversation, and the cloud's run of it stops.
     service().reclaimConversation(id);
+    if (row.location === 'cloud') store.afterCommit(() => events.viewers.end(id));
     // The conversation keeps its time through the run's stop: the computer's index replaces the
     // restored one with its next mirror, which starts from the first line without a cursor.
     store.db.prepare(`UPDATE conversations SET location='device',location_epoch=${DATA_EPOCH_SQL},device_id=?,updated_at=? WHERE id=?`)

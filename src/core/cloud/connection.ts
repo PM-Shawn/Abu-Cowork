@@ -11,7 +11,8 @@ import { watchConversationMirrors } from './conversationMirror';
 import type { AutomationSession } from './scheduleLocation';
 import { APP_VERSION } from '@/utils/version';
 import { restoreDequeuedUserInput } from '@/core/agent/userInputQueue';
-import { forgetSentToServer } from './handoffStore';
+import { forgetSentToServer, localConversationId } from './handoffStore';
+import { localIdForCloud, useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { forgetServerConversations } from './serverStartedRecord';
 import { getPlatform } from '@/utils/platform';
 import {
@@ -335,16 +336,21 @@ export class CloudConnection {
   }
 
   call: CloudClient['call'] = async (method, params, options) => {
-    const result = await this.connected().call(method, params, options);
-    if (method === 'tasks.stop' && 'queuedInputs' in result && Array.isArray(result.queuedInputs) && params && 'conversationId' in params && typeof params.conversationId === 'string') {
-      for (const input of [...result.queuedInputs].reverse()) restoreDequeuedUserInput(params.conversationId, input);
+    const client = this.connected();
+    const serverId = this.snapshot.server!.serverId;
+    const localId = method === 'tasks.stop' && params && 'conversationId' in params && typeof params.conversationId === 'string'
+      ? localIdForCloud(useCloudTaskStore.getState().links, params.conversationId, serverId) ?? localConversationId(params.conversationId, serverId)
+      : undefined;
+    const result = await client.call(method, params, options);
+    if (localId && 'queuedInputs' in result && Array.isArray(result.queuedInputs)) {
+      for (const input of [...result.queuedInputs].reverse()) restoreDequeuedUserInput(localId, input);
     }
     return result;
   };
   prepareCall: CloudClient['prepareCall'] = (method, params) => this.connected().prepareCall(method, params);
 
   stopViewedTask(conversationId: string) {
-    return this.connected().call('tasks.stop', { conversationId, clientRequestId: this.deps.newRequestId() });
+    return this.call('tasks.stop', { conversationId, clientRequestId: this.deps.newRequestId() });
   }
 
   connectionClock() {

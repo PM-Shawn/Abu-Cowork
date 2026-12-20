@@ -1,9 +1,11 @@
-import { useMemo } from 'react';
+import { useMemo, useSyncExternalStore } from 'react';
+import { subscribeTranscript, visibleTranscriptMessages } from '@/core/cloud/serverTranscript';
 import { TOOL_NAMES } from '@/core/tools/toolNames';
 import { format, useI18n } from '@/i18n';
 import enUS from '@/i18n/locales/en-US';
 import zhCN from '@/i18n/locales/zh-CN';
 import { useChatStore } from '@/stores/chatStore';
+import { useCloudTaskStore, type CloudConversationState } from '@/stores/cloudTaskStore';
 import type { Message, ToolCall } from '@/types';
 import type { PlannedStep } from '@/types/execution';
 import { getToolLabel, isMCPTool } from '@/utils/toolLabels';
@@ -59,9 +61,21 @@ function latestPlan(messages: Message[]) {
   return [];
 }
 
-export function useCloudProgress(localId: string | null, running: boolean) {
+// The panel frame needs only the id. Updated messages belong to its progress section.
+export function useVisibleCloudTranscriptId() {
+  const id = useChatStore(state => state.activeConversationId);
+  return useSyncExternalStore(subscribeTranscript, () => {
+    const item = id && useCloudTaskStore.getState().conversations[id];
+    return item && item.location === 'cloud' && visibleTranscriptMessages(item)?.length ? id : null;
+  });
+}
+
+export function useCloudProgress(localId: string | null, item: CloudConversationState | undefined) {
   const { locale } = useI18n();
-  const messages = useChatStore(state => localId ? state.conversations[localId]?.messages : undefined);
+  const local = useChatStore(state => localId ? state.conversations[localId]?.messages : undefined);
+  const remote = useSyncExternalStore(subscribeTranscript, () => item && visibleTranscriptMessages(item));
+  const messages = local ?? remote;
+  const running = item?.status === 'running';
   return useMemo(() => ({
     tool: running && messages ? currentTool(messages, locale) : undefined,
     plan: messages ? latestPlan(messages) : [],

@@ -3,7 +3,20 @@ import { methods } from '@abu/protocol';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { useChatStore } from '@/stores/chatStore';
 import listed from '../../../protocol/fixtures/v1/conversations.list.response.json';
+import page from '../../../protocol/fixtures/v1/conversations.read.response.json';
+import { readTranscript } from './serverTranscript';
 import { showServerConversations } from './serverConversations';
+
+it('reads the optional confirmation only on the marked call', async () => {
+  const result = methods['conversations.read'].result.parse(page.result);
+  const messages = await readTranscript(async from => from ? undefined : { ...result, totalLines: 8 }, () => true);
+  const calls = messages![1].toolCalls!;
+  expect(calls[0]).not.toHaveProperty('userConfirmed');
+  expect(calls[1]).toHaveProperty('userConfirmed', true);
+  const invalid = structuredClone(page.result);
+  Object.assign(invalid.lines[1].toolCalls![1], { userConfirmed: 'true' });
+  expect(methods['conversations.read'].result.safeParse(invalid).success).toBe(false);
+});
 
 // The desktop reads the v1 conversation list the server writes: the conversations the server
 // started are the cloud ones with no origin, and a changed revision says to read one again.

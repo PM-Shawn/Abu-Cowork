@@ -55,7 +55,7 @@ function Elapsed({ startedAt }: { startedAt: number }) {
 
 function Running({ localId, conversation }: { localId: string; conversation: CloudConversationState }) {
   const { t } = useI18n();
-  const { tool } = useCloudProgress(localId, true);
+  const { tool } = useCloudProgress(localId, conversation);
   const schedules = useScheduleStore(state => state.cloudTasks);
   const triggers = useTriggerStore(state => state.cloudTriggers);
   // Only automation histories currently carry a start time. A list update is not a run start.

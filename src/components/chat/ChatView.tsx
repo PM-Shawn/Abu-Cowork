@@ -305,6 +305,7 @@ function useServerConversation(item: CloudConversationState | undefined, snapsho
   const serverId = item?.serverId;
   const listRevision = item?.listRevision;
   const [transcript, setTranscript] = useState<{ id: string; serverId: string; messages: Message[] }>();
+  if (transcript && (transcript.id !== id || transcript.serverId !== snapshot.server?.serverId)) setTranscript(undefined);
   const [failure, setFailure] = useState<{ id: string; revision: number }>();
   const readRef = useRef<() => Promise<boolean>>(null);
   const retry = useCallback(async () => readRef.current ? readRef.current() : false, []);
@@ -1048,7 +1049,7 @@ export default function ChatView({
         return false;
       }
       if (answering) {
-        if (current !== cloudState || !composerAnswerRef.current?.(text)) return false;
+        if (current !== cloudState || cloudConnection.getSnapshot() !== snapshot || !composerAnswerRef.current?.(text)) return false;
         onAccepted?.();
         return;
       }

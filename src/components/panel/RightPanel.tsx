@@ -2,6 +2,7 @@ import { memo, useEffect, useLayoutEffect, useRef, useState, useCallback } from 
 import { useSettingsStore } from '@/stores/settingsStore';
 import { getVisibleTabs, isTabVisibleFor, isWideTab, useHasTabs, usePreviewStore } from '@/stores/previewStore';
 import { useChatStore } from '@/stores/chatStore';
+import { useVisibleCloudTranscriptId } from '@/hooks/useCloudProgress';
 import { cn } from '@/lib/utils';
 import WorkspacePanel from './workspace/WorkspacePanel';
 import {
@@ -47,15 +48,17 @@ function RightPanelImpl() {
   const scopedConversationId = usePreviewStore((s) => s.currentConversationId);
   // Primitive values only: the conversation object is replaced on every streamed
   // token, and the whole panel (tab strip, every tab body) would re-render with it.
+  const remoteId = useVisibleCloudTranscriptId();
   const conversationId = useChatStore((s) => {
     const id = s.activeConversationId;
     return id && s.conversations[id] ? id : null;
-  });
+  }) ?? remoteId;
   // Check if conversation has started (has messages)
-  const hasMessages = useChatStore((s) => {
+  const hasLocalMessages = useChatStore((s) => {
     const id = s.activeConversationId;
     return ((id ? s.conversations[id]?.messages?.length : 0) ?? 0) > 0;
   });
+  const hasMessages = hasLocalMessages || !!remoteId;
   // Conversation has a workspace → panel is meaningful
   const hasWorkspace = useChatStore((s) => {
     const id = s.activeConversationId;
@@ -167,11 +170,10 @@ function RightPanelImpl() {
     if (narrowWindow && getVisibleTabs().every(tab => tab.kind === 'summary')) setRightPanelCollapsed(true);
   }, [narrowWindow, setRightPanelCollapsed]);
 
-  // Default the panel to the "task summary" tab: once per conversation, when the
-  // panel is visible (expanded, has messages) and no tab is open yet. Closing
-  // the summary tab afterwards leaves the "从这里开始" empty state (not reopened).
+  // A server-only transcript has no local messages to enable the title-bar toggle.
+  // Prepare its summary tab while collapsed so the toggle can open it.
   useEffect(() => {
-    if (useSettingsStore.getState().rightPanelCollapsed || !hasMessages || summaryInitedRef.current) return;
+    if (!hasMessages || summaryInitedRef.current || (!remoteId && useSettingsStore.getState().rightPanelCollapsed)) return;
     // "No tab" means no tab THIS conversation can see: another conversation's
     // surviving agent browser tab must not suppress this one's summary.
     if (getVisibleTabs().length === 0) {
@@ -184,7 +186,7 @@ function RightPanelImpl() {
       }
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [collapsed, hasMessages, conversationId]);
+  }, [collapsed, hasMessages, conversationId, remoteId]);
 
   // Auto-expand: only when workspace is attached (meaningful context)
   // Tool calls alone don't justify opening an empty panel

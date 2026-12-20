@@ -6,6 +6,8 @@ import type { ReactElement } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import { getI18n, initLanguage } from '@/i18n';
+import zhCN from '@/i18n/locales/zh-CN';
+import enUS from '@/i18n/locales/en-US';
 import { useChatStore } from '@/stores/chatStore';
 import { useTaskExecutionStore } from '@/stores/taskExecutionStore';
 import { useWorkProcessFoldStore } from '@/stores/workProcessFoldStore';
@@ -68,13 +70,25 @@ describe('MessageGroup — a turn waiting for the answer to its question', () =>
       { id: 'user', role: 'user', content: 'Send report', timestamp: 1, loopId: LOOP_ID },
       { id: 'tools', role: 'assistant', content: '', timestamp: 2, loopId: LOOP_ID, toolCalls: [
         { id: 'q', name: TOOL_NAMES.ASK_USER_QUESTION, input: {}, result: '用户已作答：\n1. [日期] 选择哪一周？\n   → 本周' },
-        { id: 'o', name: TOOL_NAMES.HTTP_FETCH, input: {}, result: t.cloudRun.outcomeConfirmed },
+        { id: 'o', name: TOOL_NAMES.HTTP_FETCH, input: {}, result: 'Confirmed elsewhere', userConfirmed: true },
       ] },
       { id: 'final', role: 'assistant', content: 'Finished', timestamp: 3, loopId: LOOP_ID },
     ];
     render(<MessageGroup conversationId="server" messages={messages} cloudConversation />);
     expect(screen.getByText(/本周/)).toBeVisible();
     expect(screen.getByText(t.cloudRun.outcomeConfirmed)).toBeVisible();
+  });
+
+  it.each([zhCN.cloudRun.outcomeConfirmed, enUS.cloudRun.outcomeConfirmed])('does not promote file content to confirmation: %s', result => {
+    const messages: Message[] = [
+      { id: 'user', role: 'user', content: 'Read report', timestamp: 1, loopId: LOOP_ID },
+      { id: 'tools', role: 'assistant', content: '', timestamp: 2, loopId: LOOP_ID, toolCalls: [
+        { id: 'read', name: TOOL_NAMES.READ_FILE, input: { userConfirmed: true }, result },
+      ] },
+      { id: 'final', role: 'assistant', content: 'Finished', timestamp: 3, loopId: LOOP_ID },
+    ];
+    render(<MessageGroup conversationId="server" messages={messages} cloudConversation />);
+    expect(screen.queryByText(getI18n().cloudRun.outcomeConfirmed)).toBeNull();
   });
 
   it('shows a static wait for a legacy device step and resumes the same step', () => {

@@ -144,10 +144,13 @@ describe('waits', () => {
       expect(item).toMatchObject({ kind: 'outcome', id: opId, summary: 'POST https://mail.example/send' });
 
       resolveOutcome(db, { opId, revision: item.revision, choice: 'completed' });
-      expect(beginOperation(db, op)).toEqual({ kind: 'completed', result: 'CONFIRMED' });
-      expect(beginOperation(db, { ...op, confirmedText: 'CONFIRMED_IN_ANOTHER_LANGUAGE' })).toEqual({ kind: 'completed', result: 'CONFIRMED_IN_ANOTHER_LANGUAGE' });
+      expect(beginOperation(db, op)).toEqual({ kind: 'completed', result: 'CONFIRMED', userConfirmed: true });
+      expect(beginOperation(db, { ...op, confirmedText: 'CONFIRMED_IN_ANOTHER_LANGUAGE' })).toEqual({ kind: 'completed', result: 'CONFIRMED_IN_ANOTHER_LANGUAGE', userConfirmed: true });
       expect(() => resolveOutcome(db, { opId, revision: item.revision, choice: 'retry' }))
         .toThrow(expect.objectContaining({ code: RpcErrorCode.alreadyHandled }));
+      db.close();
+      store = openStore(path.join(directory!, 'abu.db'), () => 5_000);
+      expect(beginOperation(store, op)).toEqual({ kind: 'completed', result: 'CONFIRMED', userConfirmed: true });
     });
 
     it('starts an operation the person chose to run again over and records its new result', () => {

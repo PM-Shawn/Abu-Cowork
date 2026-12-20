@@ -97,6 +97,41 @@ test.describe('S4 云端任务确认', () => {
     expect(server.query('SELECT state FROM approvals')).toEqual([{ state: 'allowed' }]);
   });
 
+  test('S4 keeps the conversation, approval actions and composer visible with ten long paths at 700px', async () => {
+    const { root } = await requestApproval();
+    await closeAbuElectron(apps.pop()!);
+    // Exercise the layout with a stored upload request, without sending files to a website.
+    const toolName = 'abu-browser__upload_file';
+    const files = Array.from({ length: 10 }, (_, i) => '/reports/' + 'weekly-reports/'.repeat(12) + i + '.pdf');
+    await withWaitStore(server, store => {
+      const detail = JSON.stringify({ kind: 'approval', toolName, site: 'https://example.org', files });
+      expect(store.db.prepare("UPDATE approvals SET detail = ?, summary = ?, revision = revision + 1 WHERE state = 'pending'")
+        .run(detail, toolName).changes).toBe(1);
+    });
+    const { app, page } = await openAbu(root);
+    apps.push(app);
+    const win = await app.browserWindow(page);
+    await win.evaluate(window => window.setContentSize(900, 700));
+    await expect.poll(() => page.evaluate(() => window.innerHeight)).toBe(700);
+    await page.getByRole('button', { name: '显示侧栏', exact: true }).click();
+    await page.getByRole('region', { name: '等你处理' }).getByRole('button', { name: /等你确认/ }).click({ timeout: 90_000 });
+    const card = page.getByRole('group', { name: '等你确认' }).filter({ has: page.getByRole('button', { name: '拒绝' }) });
+    const details = card.getByRole('group', { name: '等你确认' });
+    await expect(details).toContainText(files[9]);
+    const deny = card.getByRole('button', { name: '拒绝' });
+    await expect(deny).toBeFocused();
+    await page.keyboard.press('Shift+Tab');
+    await expect(details).toBeFocused();
+    await page.keyboard.press('End');
+    await expect(details.getByText(files[9], { exact: true })).toBeInViewport();
+    await expect(deny).toBeInViewport({ ratio: 1 });
+    await expect(card.getByRole('button', { name: '允许这一次' })).toBeInViewport({ ratio: 1 });
+    await expect(page.locator('[data-chat-composer]')).toBeInViewport({ ratio: 1 });
+    const messages = page.locator('[data-chat-scroll-content]');
+    await expect(messages).toBeInViewport();
+    await expect.poll(() => messages.evaluate(node => node.parentElement!.clientHeight)).toBeGreaterThan(0);
+  });
+
   test('S4 另一台设备已经批准时，电脑上的确认卡片显示已处理', async () => {
     await pairDesktop();
     const [other] = server.query<{ id: string }>('SELECT id FROM devices');

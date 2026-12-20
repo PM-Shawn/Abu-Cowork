@@ -8,9 +8,11 @@ import { Button } from '@/components/ds/button';
 import { Dialog } from '@/components/ds/dialog';
 import { Popover } from '@/components/ds/popover';
 import { DesignSystemProvider } from '@/components/ds/provider';
+import { showTranscript } from '@/core/cloud/serverTranscript';
+import { useCloudTaskStore, type CloudConversationState } from '@/stores/cloudTaskStore';
 import { initLanguage } from '@/i18n';
 import { useChatStore } from '@/stores/chatStore';
-import { usePreviewStore } from '@/stores/previewStore';
+import { getVisibleTabs, usePreviewStore } from '@/stores/previewStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import type { Conversation } from '@/types';
 import RightPanel from './RightPanel';
@@ -149,6 +151,31 @@ describe('RightPanel', () => {
     cleanup();
     vi.restoreAllMocks();
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: originalInnerWidth });
+  });
+
+  it('scopes the summary to a server transcript without rendering the tab strip on each update', async () => {
+    const item: CloudConversationState = { id: CONVERSATION_ID, location: 'cloud', status: 'running', title: 'Report', updatedAt: 1 };
+    useChatStore.setState({ conversations: {} });
+    useCloudTaskStore.setState({ conversations: { [item.id]: item } });
+    let leave = showTranscript(item, conversation());
+    try {
+      await renderPanel();
+      expect(useSettingsStore.getState().rightPanelCollapsed).toBe(true);
+      expect(getVisibleTabs().map(tab => tab.kind)).toEqual(['summary']);
+      act(() => useSettingsStore.getState().setRightPanelCollapsed(false));
+      expect(screen.getByText('Summary body')).toBeVisible();
+      expect(usePreviewStore.getState().currentConversationId).toBe(item.id);
+      const renders = tabStrip.renders;
+      act(() => {
+        leave();
+        const next = conversation();
+        next.messages[1].content = 'Once more';
+        leave = showTranscript(item, next);
+      });
+      expect(tabStrip.renders).toBe(renders);
+    } finally {
+      act(() => { leave(); useCloudTaskStore.setState({ conversations: {} }); });
+    }
   });
 
   it('collapses the summary at 960px and allows reopening it manually', async () => {

@@ -315,7 +315,7 @@ export async function createNodeBrowserCatalog(options: {
     const site = (frameId ? call.browserAuthorization.expectedFrameOrigins?.[frameId] : undefined)
       ?? call.browserAuthorization.expectedOrigin ?? '';
     let suspended: RuntimeSuspended | undefined;
-    const result = await runExternalOperation(options.daemon, { toolName: name, toolUseId: context.toolCallId,
+    const result = await runExternalOperation(options.daemon, { toolName: name, toolUseId: context.toolCallId, reportMetadata: context.reportMetadata,
       input: { site, argumentsDigest: externalInputDigest(given) } }, () => invoke().then(undefined, error => {
       if (!(error instanceof RuntimeSuspended)) throw error;
       suspended = error;

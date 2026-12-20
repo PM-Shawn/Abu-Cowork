@@ -31,7 +31,7 @@ export default function TaskProgressPanel() {
   // Get execution scoped to the current active conversation
   const activeConversationId = useChatStore((s) => s.activeConversationId);
   const cloud = useCloudConversationState(activeConversationId);
-  const progress = useCloudProgress(cloud ? activeConversationId : null, cloud?.status === 'running');
+  const progress = useCloudProgress(cloud ? activeConversationId : null, cloud);
   // Stable selector: the latest execution WITH planned steps for this
   // conversation. Binding to the plain latest execution blanked the panel as
   // soon as a follow-up turn ran without report_plan — the plan display is

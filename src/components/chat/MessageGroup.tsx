@@ -1407,7 +1407,7 @@ export default function MessageGroup({ conversationId, messages, readOnly, cloud
               if (!result) return null;
               const answered = call.name === TOOL_NAMES.ASK_USER_QUESTION
                 && [zhCN, enUS].some((dict) => result.startsWith(dict.toolResult.askUserQuestion.answersHeader + '\n'));
-              const completed = [zhCN, enUS].some((dict) => result === dict.cloudRun.outcomeConfirmed);
+              const completed = call.userConfirmed === true;
               if (!answered && !completed) return null;
               return <p key={call.id} className="mb-2 text-ui-sm whitespace-pre-wrap wrap-anywhere text-label-secondary">
                 {completed ? t.cloudRun.outcomeConfirmed : result}

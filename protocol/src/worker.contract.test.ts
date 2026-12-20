@@ -145,6 +145,9 @@ describe('worker protocol rules', () => {
   });
 
   it('validates completed tool results and conversation lines', () => {
+    const confirmed = { kind: 'completed', result: 'Done', userConfirmed: true };
+    expect(parseWorkerResult('ops.begin', confirmed)).toEqual(confirmed);
+    expect(() => parseWorkerResult('ops.begin', { ...confirmed, userConfirmed: 'true' })).toThrow(ProtocolError);
     expect(parseWorkerResult('ops.begin', { kind: 'completed', result: [{ type: 'text', text: 'done' }] }))
       .toEqual({ kind: 'completed', result: [{ type: 'text', text: 'done' }] });
     expect(() => parseWorkerResult('ops.begin', { kind: 'completed', result: 42 })).toThrow();

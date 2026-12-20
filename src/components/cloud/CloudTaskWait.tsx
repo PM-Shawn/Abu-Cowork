@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode, type Ref } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode, type Ref } from 'react';
 import { RpcErrorCode } from '@abu/protocol';
 import { z } from 'zod';
 import { focusComposerFromWindow } from '@/components/chat/composerFocus';
@@ -11,15 +11,17 @@ import { Spinner } from '@/components/ds/spinner';
 import { StatusIcon } from '@/components/ds/status-icon';
 import { InlineMessage } from '@/components/ds/inline-message';
 import { Settling } from '@/components/ds/settling';
+import { FOCUS_RING } from '@/components/ds/styles';
 import { isConnectionLoss } from '@/core/cloud/bridge';
 import { CloudRpcError } from '@/core/cloud/client';
-import { cloudConnection } from '@/core/cloud/connection';
+import { cloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
 import { analyzeCommand } from '@/core/tools/commandSafety';
 import { TOOL_NAMES } from '@/core/tools/toolNames';
-import { useI18n } from '@/i18n';
+import { useI18n, type TranslationDict } from '@/i18n';
+import { cn } from '@/lib/utils';
 import { useCloudTaskStore, type CloudConversationState } from '@/stores/cloudTaskStore';
 import { useToastStore } from '@/stores/toastStore';
-import { deviceToolLabel, getToolLabel } from '@/utils/toolLabels';
+import { deviceToolLabel, getToolLabel, parseMCPToolName } from '@/utils/toolLabels';
 
 const questionPayload = z.object({
   confirm: z.boolean().optional(),
@@ -38,11 +40,57 @@ function text(value: unknown): value is string {
 const requestText = /https?:\/\/|^(?:GET|POST|PUT|PATCH|DELETE)\s/i;
 const commandText = /^(?:\$ |curl |sudo |rm |bash |sh |powershell |cmd |git |npm |python3? )/i;
 
-function TechnicalText({ value }: { value: string }) {
-  return <pre className="max-h-40 overflow-auto rounded-control bg-code px-2 py-1.5 font-code text-ui-sm whitespace-pre-wrap break-all text-label"><code>{value}</code></pre>;
+function waitHint(item: CloudConversationState, snapshot: CloudSnapshot, cloud: TranslationDict['cloud']) {
+  if (snapshot.status === 'connecting' || snapshot.status === 'loading') return cloud.connecting;
+  if (snapshot.status === 'offline') return cloud.approvalOffline;
+  if (snapshot.status !== 'connected' || !snapshot.server || (item.serverId && item.serverId !== snapshot.server.serverId)) {
+    return cloud.waitUnavailable;
+  }
+  if (item.pendingResponse === 'offline' || (item.serverId && item.listRevision !== snapshot.revision)) return cloud.waitReading;
 }
 
-function WaitCard({ name, title, description, danger, offline, announce, children }: {
+function approvalAction(toolName: string, locale: string, cloud: TranslationDict['cloud']) {
+  const device = deviceToolLabel(toolName, locale);
+  if (device) return device;
+  const tool = parseMCPToolName(toolName);
+  if (tool) {
+    const labels = cloud.approvalBrowserAction;
+    if (tool.serverName === 'abu-browser' && Object.hasOwn(labels, tool.actualToolName)) {
+      return labels[tool.actualToolName as keyof typeof labels];
+    }
+    return cloud.externalAction;
+  }
+  const { label } = getToolLabel(toolName, {}, locale);
+  return label.includes(toolName) ? cloud.externalAction : label;
+}
+
+function TechnicalText({ value, scrollable }: { value: string; scrollable?: boolean }) {
+  return <pre className={cn('rounded-control bg-code px-2 py-1.5 font-code text-ui-sm whitespace-pre-wrap break-all text-label',
+    scrollable && 'max-h-40 overflow-auto')}><code>{value}</code></pre>;
+}
+
+function ApprovalDetails({ children, titleId }: { children: ReactNode; titleId: string }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [scrolls, setScrolls] = useState(false);
+  useLayoutEffect(() => {
+    const box = ref.current!;
+    const measure = () => setScrolls(box.scrollHeight > box.clientHeight);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(box);
+    observer.observe(box.firstElementChild!);
+    return () => observer.disconnect();
+  }, []);
+  return (
+    <div ref={ref} className={cn('max-h-40 overflow-y-auto', scrolls && cn('rounded-control', FOCUS_RING))}
+      {...(scrolls && { role: 'group', tabIndex: 0, 'aria-labelledby': titleId })}>
+      <div className="space-y-2.5">{children}</div>
+    </div>
+  );
+}
+
+function WaitCard({ name, title, titleId, description, danger, offline, announce, children }: {
+  titleId?: string;
   name: string; title: string; description: string; danger?: boolean; offline?: boolean;
   announce?: (question: ArrivedQuestion | null) => void; children: ReactNode;
 }) {
@@ -68,7 +116,7 @@ function WaitCard({ name, title, description, danger, offline, announce, childre
   return (
     <Settling ref={card} tabIndex={-1} role="group" aria-label={name} settleKey={offline}
       className="space-y-2.5 rounded-panel border border-warning bg-surface px-3.5 py-3 outline-none focus-visible:ring-2 focus-visible:ring-focus">
-      <div className="flex items-center gap-2 text-ui font-medium text-label">
+      <div id={titleId} className="flex items-center gap-2 text-ui font-medium text-label">
         <StatusIcon tone={danger ? 'danger' : 'warning'} size="md" />
         {title}
       </div>
@@ -98,10 +146,14 @@ export default function CloudTaskWait({ conversation, kind, id, revision, detail
 }) {
   const { t, locale } = useI18n();
   const confirm = useConfirm();
+  const titleId = useId();
   const [decision, setDecision] = useState<boolean>();
   const retryButton = useRef<HTMLButtonElement>(null);
   const snapshot = useSyncExternalStore(cloudConnection.subscribe, cloudConnection.getSnapshot);
   const busy = conversation.pendingResponse === 'busy';
+  const hint = waitHint(conversation, snapshot, t.cloud);
+  const offline = hint !== undefined;
+  const notice = offline && <p className="text-ui-sm text-label-secondary">{hint}</p>;
   const handled = conversation.pendingResponse === 'handled';
   useEffect(() => {
     if (!handled) return () => { focusComposerFromWindow(); };
@@ -124,6 +176,7 @@ export default function CloudTaskWait({ conversation, kind, id, revision, detail
   }, [conversation.id, id, kind, revision, snapshot, t.cloud.alreadyHandled]);
   const respond = async (send: (clientRequestId: string) => Promise<unknown>) => {
     const sent = cloudConnection.getSnapshot();
+    if (offline || busy || sent !== snapshot) return;
     const isCurrent = () => {
       const now = cloudConnection.getSnapshot();
       return now.revision === sent.revision && now.server?.serverId === sent.server?.serverId;
@@ -142,7 +195,7 @@ export default function CloudTaskWait({ conversation, kind, id, revision, detail
         }
         return;
       }
-      setPendingResponse(conversation, kind === 'approval' && disconnected ? 'offline' : undefined);
+      setPendingResponse(conversation, disconnected ? 'offline' : undefined);
       const { addToast } = useToastStore.getState();
       if (disconnected) {
         addToast({ type: 'error', title: t.cloud.serverOffline, message: t.cloud.serverOfflineHint });
@@ -156,11 +209,8 @@ export default function CloudTaskWait({ conversation, kind, id, revision, detail
 
   if (handled) return <InlineMessage tone="info">{t.cloud.alreadyHandled}</InlineMessage>;
   if (kind === 'approval') {
-    const online = conversation.pendingResponse !== 'offline'
-      && snapshot.status === 'connected' && !!snapshot.server
-      && (!conversation.serverId || (conversation.serverId === snapshot.server.serverId && conversation.listRevision === snapshot.revision));
     const decide = (allow: boolean) => {
-      if (!online || busy || cloudConnection.getSnapshot() !== snapshot) return;
+      if (offline || busy || cloudConnection.getSnapshot() !== snapshot) return;
       setDecision(allow);
       void respond((clientRequestId) => cloudConnection.call('approvals.decide', { approvalId: id, revision, allow, clientRequestId }));
     };
@@ -174,33 +224,34 @@ export default function CloudTaskWait({ conversation, kind, id, revision, detail
     const add = (value: unknown, label: string) => { if (text(value)) fields.set(value, label); };
     add(command, t.cloud.approvalCommand);
     add(detail.path, t.cloud.approvalPath);
-    if (Array.isArray(detail.files)) for (const path of detail.files) add(path, t.cloud.approvalPath);
-    add(detail.site, t.cloud.approvalSite);
+    add(detail.topSite, t.cloud.approvalTopSite);
+    add(detail.site, text(detail.topSite) ? t.cloud.approvalFrameSite : t.cloud.approvalSite);
     add(detail.url, t.cloud.approvalSite);
+    if (Array.isArray(detail.files)) for (const path of detail.files) add(path, t.cloud.approvalPath);
     add(detail.cwd ?? detail.workspacePath ?? detail.folder, t.cloud.approvalFolder);
     if (toolName === 'read_device_file' && summary !== toolName) add(summary, t.cloud.approvalPath);
     const action = text(summary) && summary !== toolName && summary !== 'approval' && summary !== reason && !fields.has(summary)
-      ? summary : deviceToolLabel(toolName, locale)
-        // Nobody is asked to allow a step the card does not name.
-        ?? (fields.size === 0 && text(toolName) ? getToolLabel(toolName, {}, locale).label : undefined);
+      ? summary : text(toolName) && !text(command) ? approvalAction(toolName, locale, t.cloud) : undefined;
     const warning = text(reason) && reason !== toolName && !fields.has(reason) ? reason
       : detail.overwrite === true ? t.cloud.approvalOverwrite
       : toolName === TOOL_NAMES.DELETE_FILE ? t.cloud.approvalDelete
       : danger && analysis?.reason;
     return (
-      <WaitCard name={t.cloud.waitingApproval} title={title} danger={danger} offline={!online} announce={onArrivedWithoutFocus}
+      <WaitCard name={t.cloud.waitingApproval} title={title} titleId={titleId} danger={danger} offline={offline} announce={onArrivedWithoutFocus}
         description={[action, ...fields.keys(), warning].filter(text).join('\n')}>
-        {action && <p className="text-ui-sm wrap-anywhere text-label-secondary">{action}</p>}
-        {Array.from(fields, ([value, label]) => (
-          <div key={value} className="space-y-1 text-ui-sm text-label-secondary">{label}<TechnicalText value={value} /></div>
-        ))}
-        {warning && <InlineMessage tone={danger ? 'danger' : 'warning'}>{warning}</InlineMessage>}
-        {!online && <p className="text-ui-sm text-label-secondary">{t.cloud.approvalOffline}</p>}
+        <ApprovalDetails titleId={titleId}>
+          {action && <p className="text-ui-sm wrap-anywhere text-label-secondary">{action}</p>}
+          {Array.from(fields, ([value, label]) => (
+            <div key={value} className="space-y-1 text-ui-sm text-label-secondary">{label}<TechnicalText value={value} /></div>
+          ))}
+          {warning && <InlineMessage tone={danger ? 'danger' : 'warning'}>{warning}</InlineMessage>}
+        </ApprovalDetails>
+        {notice}
         <div className="flex flex-wrap justify-end gap-2">
-          <Button data-wait-focus="" size="sm" variant="secondary" aria-label={t.cloud.deny} busy={busy} disabled={!online} onClick={() => decide(false)}>
+          <Button data-wait-focus="" size="sm" variant="secondary" aria-label={t.cloud.deny} busy={busy} disabled={offline} onClick={() => decide(false)}>
             {busy && decision === false && <DecisionProgress />}{t.cloud.deny}
           </Button>
-          <Button size="sm" variant={danger ? 'danger' : 'primary'} aria-label={t.cloud.allowOnce} busy={busy} disabled={!online} onClick={() => decide(true)}>
+          <Button size="sm" variant={danger ? 'danger' : 'primary'} aria-label={t.cloud.allowOnce} busy={busy} disabled={offline} onClick={() => decide(true)}>
             {busy && decision === true && <DecisionProgress />}{t.cloud.allowOnce}
           </Button>
         </div>
@@ -208,11 +259,12 @@ export default function CloudTaskWait({ conversation, kind, id, revision, detail
     );
   }
   if (kind === 'question') {
-    return (
+    return <>
+      {notice}
       <QuestionDock
         composerAnswerRef={composerAnswerRef}
         payload={questionPayload.parse(detail.payload)}
-        busy={busy}
+        busy={busy || offline}
         onArrivedWithoutFocus={onArrivedWithoutFocus}
         onAnswer={({ answers }) => {
           const answer = answers.length === 1
@@ -222,7 +274,7 @@ export default function CloudTaskWait({ conversation, kind, id, revision, detail
             cloudConnection.call('questions.answer', { questionId: id, revision, answer, clientRequestId }));
         }}
       />
-    );
+    </>;
   }
   const resolve = (choice: 'completed' | 'retry' | 'stop') => void respond((clientRequestId) =>
     cloudConnection.call('outcomes.resolve', { opId: id, revision, choice, clientRequestId }));
@@ -240,15 +292,16 @@ export default function CloudTaskWait({ conversation, kind, id, revision, detail
     && !requestText.test(detail.summary) && !commandText.test(detail.summary)
     ? detail.summary : !technical ? raw : request ? t.cloud.externalRequest : t.cloud.externalAction;
   return (
-    <WaitCard name={t.cloud.waitingOutcome} title={t.cloud.waitingOutcome} description={summary} announce={onArrivedWithoutFocus}>
+    <WaitCard name={t.cloud.waitingOutcome} title={t.cloud.waitingOutcome} offline={offline} description={summary} announce={onArrivedWithoutFocus}>
       <p className="text-ui-sm text-label-secondary">{t.cloud.waitingOutcomeHint}</p>
       <p className="max-h-40 overflow-auto text-ui-sm whitespace-pre-wrap wrap-anywhere text-label-secondary">{summary}</p>
-      {technical && <Disclosure title={t.cloud.viewTechDetails}><TechnicalText value={raw} /></Disclosure>}
+      {technical && <Disclosure title={t.cloud.viewTechDetails}><TechnicalText value={raw} scrollable /></Disclosure>}
       <p className="text-ui-sm text-label-secondary">{t.cloud.outcomeStopHint}</p>
+      {notice}
       <div className="flex flex-wrap items-center gap-2">
-        <Button data-wait-focus="" size="sm" variant="primary" busy={busy} onClick={() => resolve('completed')}>{t.cloud.confirmCompleted}</Button>
-        <Button ref={retryButton} size="sm" variant="secondary" busy={busy} onClick={() => void retry()}>{t.cloud.retryStep}</Button>
-        <Button className="ml-auto" size="sm" variant="plain" busy={busy} onClick={() => resolve('stop')}>{t.cloud.stopTask}</Button>
+        <Button data-wait-focus="" size="sm" variant="primary" busy={busy} disabled={offline} onClick={() => resolve('completed')}>{t.cloud.confirmCompleted}</Button>
+        <Button ref={retryButton} size="sm" variant="secondary" busy={busy} disabled={offline} onClick={() => void retry()}>{t.cloud.retryStep}</Button>
+        <Button className="ml-auto" size="sm" variant="plain" busy={busy} disabled={offline} onClick={() => resolve('stop')}>{t.cloud.stopTask}</Button>
       </div>
     </WaitCard>
   );

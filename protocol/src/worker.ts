@@ -177,7 +177,7 @@ export const daemonMethods = {
   'ops.begin': {
     params: z.strictObject({ toolUseId: id, toolName: id, inputDigest: sha256, userText: z.string().min(1) }),
     result: z.discriminatedUnion('kind', [z.strictObject({ kind: z.literal('execute'), opId: id }),
-      z.strictObject({ kind: z.literal('completed'), result: toolResult, isError: z.boolean().optional() })]),
+      z.strictObject({ kind: z.literal('completed'), result: toolResult, isError: z.boolean().optional(), userConfirmed: z.literal(true).optional() })]),
   },
   // `isError` is the status a tool stated for its result; it comes back with the stored result.
   'ops.complete': { params: z.strictObject({ opId: id, result: toolResult, isError: z.boolean().optional() }), result: ack },

@@ -250,7 +250,7 @@ export function cancelPending(store: Store, runId: string): void {
  */
 export function beginOperation(store: Store, input: {
   runId: string; conversationId: string; toolUseId: string; toolName: string; inputDigest: string; userText: string; confirmedText: string;
-}): { kind: 'execute'; opId: string } | { kind: 'completed'; result: unknown; isError?: boolean } {
+}): { kind: 'execute'; opId: string } | { kind: 'completed'; result: unknown; isError?: boolean; userConfirmed?: true } {
   return store.transaction(() => {
     const row = store.db.prepare('SELECT * FROM external_ops WHERE tool_use_id = ?').get(input.toolUseId) as unknown as OpRow | undefined;
     if (!row) {
@@ -263,7 +263,7 @@ export function beginOperation(store: Store, input: {
       throw new WorkerRequestFailure(-32602, 'This tool use was recorded with another input');
     }
     if (row.state === 'completed') return { kind: 'completed', ...storedResult(JSON.parse(row.result!) as unknown) };
-    if (row.state === 'resolved' && row.resolution === 'completed') return { kind: 'completed', result: input.confirmedText };
+    if (row.state === 'resolved' && row.resolution === 'completed') return { kind: 'completed', result: input.confirmedText, userConfirmed: true };
     if (row.state === 'resolved' && row.resolution === 'retry') {
       store.db.prepare(`UPDATE external_ops SET state = 'started', resolution = NULL, result = NULL, completed_at = NULL,
         revision = revision + 1, started_at = ? WHERE id = ?`).run(store.now(), row.id);

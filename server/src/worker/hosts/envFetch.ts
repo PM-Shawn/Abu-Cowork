@@ -32,7 +32,7 @@ export function createEnvFetchTool(daemon: Pick<DaemonChannel, 'request'>): Tool
       const request = daemonMethods['env.fetch'].params.safeParse({ toolUseId, method, headers, url: url.href,
         ...(body === undefined ? {} : { body: Buffer.from(body).toString('base64') }) });
       if (!request.success) return `Error: Invalid HTTP request: ${request.error.issues[0].message}`;
-      return runExternalOperation(daemon, { toolUseId, toolName: httpFetchTool.name, input }, async () => {
+      return runExternalOperation(daemon, { toolUseId, toolName: httpFetchTool.name, input, reportMetadata: context.reportMetadata }, async () => {
         const result = await daemon.request('env.fetch', request.data);
         return formatHttpFetchResponse({
           status: result.status, statusText: STATUS_CODES[result.status] ?? '', headers: new Headers(result.headers),

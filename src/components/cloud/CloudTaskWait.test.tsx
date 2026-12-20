@@ -22,7 +22,7 @@ const connected: CloudSnapshot = {
 
 const question = {
   header: '格式', question: '使用哪种格式？', multiSelect: false,
-  options: [{ label: 'PDF', description: '方便打印' }, { label: 'Word' }],
+  options: [{ label: 'PDF', description: '方便打印' }, { label: 'Word', description: '方便编辑' }],
 };
 const outcome = { userText: '提交订单 123' };
 const handled = new CloudRpcError(RpcErrorCode.alreadyHandled, 'alreadyHandled');
@@ -102,11 +102,16 @@ describe('cloud conversation waits', () => {
     expect(card()).toHaveTextContent('ls');
     expect(button('拒绝')).toHaveFocus();
     const reconnect = { ...connected, revision: 2 };
-    for (const snapshot of [{ ...connected, status: 'offline' as const }, reconnect]) {
+    for (const [snapshot, hint] of [
+      [{ ...connected, status: 'offline' }, '服务器没有在线，连上后可确认'],
+      [{ ...connected, status: 'connecting' }, '正在连接…'],
+      [reconnect, '正在读取请求…'],
+    ] as const) {
       vi.mocked(cloudConnection.getSnapshot).mockReturnValue(snapshot);
       act(notify);
       expect(screen.queryByRole('alertdialog')).toBeNull();
-      expect(card()).toHaveTextContent('服务器没有在线，连上后可确认');
+      expect(card()).toHaveTextContent(hint);
+      if (snapshot.status !== 'offline') expect(card()).not.toHaveTextContent('服务器没有在线');
       expect(card()).toHaveTextContent('ls');
       expect(button('拒绝')).toBeDisabled();
       expect(button('允许这一次')).toBeDisabled();
@@ -277,13 +282,114 @@ describe('cloud conversation waits', () => {
     expect(card()).not.toHaveTextContent('read_device_file');
   });
 
+  it('keeps the English device control label with a target', () => {
+    setLanguage('en-US');
+    waitForItem('approval', { toolName: 'computer', summary: 'computer', site: 'https://example.org' });
+    show();
+    expect(screen.getByText('Control this computer')).toBeVisible();
+  });
+
   it.each([
-    ['tracker__close_issue', '[tracker] close_issue'],
+    ['tracker__close_issue', '在外部服务中执行操作'],
+    ['unknown_action', '在外部服务中执行操作'],
     ['write_file', '写入文件'],
   ])('names the step of an approval that carries only the tool %s', (toolName, label) => {
     waitForItem('approval', { toolName, summary: toolName });
     show();
     expect(card()).toHaveTextContent(label);
+    expect(card()).not.toHaveTextContent(toolName);
+  });
+
+  it.each([
+    ['click', '点击网页上的内容', 'Click on the page'],
+    ['execute_js', '在网页上运行脚本', 'Run a script on the page'],
+    ['upload_file', '上传文件', 'Upload files'],
+    ['unknown', '在外部服务中执行操作', 'Perform an action in an external service'],
+  ])('names browser approval %s and identifies both sites', (name, chinese, english) => {
+    const toolName = 'abu-browser__' + name;
+    const site = 'https://frame.example';
+    const script = name === 'execute_js';
+    waitForItem('approval', { toolName, summary: toolName, site,
+      ...(script && { topSite: 'https://page.example', frameId: 'frame-123' }),
+      ...(name === 'upload_file' && { files: ['/report.pdf'] }) });
+    show();
+    expect(card()).toHaveTextContent(chinese);
+    expect(card()).not.toHaveTextContent(toolName);
+    expect(screen.getByText(site).parentElement!.parentElement).toHaveTextContent(script ? '脚本要操作的内嵌网页' : '网址');
+    if (script) {
+      expect(screen.getByText('https://page.example').parentElement!.parentElement).toHaveTextContent('当前打开的网页');
+      expect(card()).not.toHaveTextContent('frame-123');
+    }
+    if (name === 'upload_file') expect(card()).toHaveTextContent('/report.pdf');
+    act(() => setLanguage('en-US'));
+    expect(screen.getByText(english)).toBeVisible();
+  });
+
+  it('gives ten files one named keyboard scroll area separate from the decisions', () => {
+    vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(600);
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(160);
+    const files = Array.from({ length: 10 }, (_, i) => '/reports/report-' + i + '.pdf');
+    const toolName = 'abu-browser__upload_file';
+    waitForItem('approval', { toolName, summary: toolName, site: 'https://example.org', files });
+    show();
+    const area = screen.getAllByRole('group', { name: '等你确认' }).find(node => node.tabIndex === 0);
+    expect(area).toBeDefined();
+    for (const file of files) expect(area).toHaveTextContent(file);
+    expect(area).not.toContainElement(button('拒绝'));
+    expect(area).not.toContainElement(button('允许这一次'));
+  });
+
+  it.each(['question', 'outcome'] as const)('holds the %s until this connection reads the wait', async (kind) => {
+    let notify!: () => void;
+    vi.spyOn(cloudConnection, 'subscribe').mockImplementation(listener => {
+      notify = listener;
+      return () => {};
+    });
+    const detail = kind === 'question' ? { payload: { questions: [question, { ...question, multiSelect: true }] } } : outcome;
+    const items = [{ id: 'cloud', title: 'Report', location: 'cloud', locationCurrent: true, updatedAt: 1, contentRevision: 1,
+      status: 'waiting', waitingFor: kind, pending: { id: 'item', revision: 0, detail } } as const];
+    const state = useCloudTaskStore.getState;
+    state().setConversations(items, connected);
+    show();
+    const q = getI18n().userQuestion;
+    if (kind === 'question') {
+      await press(/Word/);
+      passSettleInterval();
+      await press(/PDF/);
+      await press(/其他/);
+      fireEvent.change(screen.getByPlaceholderText(q.otherInputPlaceholder), { target: { value: 'CSV' } });
+    }
+    const reconnect = { ...connected, revision: 2 };
+    for (const snapshot of [{ ...connected, status: 'offline' as const }, reconnect]) {
+      vi.mocked(cloudConnection.getSnapshot).mockReturnValue(snapshot);
+      act(notify);
+      passSettleInterval();
+      if (kind === 'question') {
+        expect(screen.getByPlaceholderText(q.otherInputPlaceholder)).toHaveAttribute('readonly');
+        for (const label of [/Word/, /其他/, /跳过/, q.submitButton, q.prevQuestion]) {
+          expect(button(label)).toHaveAttribute('aria-disabled', 'true');
+          await press(label);
+        }
+        fireEvent.keyDown(button(/Word/), { key: 'Enter' });
+      } else {
+        for (const label of ['已经完成，继续', '再做一次', '停止任务']) expect(button(label)).toBeDisabled();
+      }
+      expect(screen.getByText(snapshot.status === 'offline' ? /服务器没有在线/ : '正在读取请求…')).toBeVisible();
+      expect(cloudConnection.call).not.toHaveBeenCalled();
+    }
+    act(() => state().setConversations(items, reconnect));
+    passSettleInterval();
+    if (kind === 'question') {
+      expect(screen.getByPlaceholderText(q.otherInputPlaceholder)).toHaveValue('CSV');
+      await press(q.submitButton);
+      expect(cloudConnection.call).toHaveBeenCalledExactlyOnceWith('questions.answer', {
+        ...request, questionId: 'item', answer: JSON.stringify([['Word'], ['PDF', 'CSV']]),
+      });
+    } else {
+      expect(button('已经完成，继续')).toHaveFocus();
+      await press('已经完成，继续');
+      expect(cloudConnection.call).toHaveBeenCalledExactlyOnceWith('outcomes.resolve', { ...request, opId: 'item', choice: 'completed' });
+    }
   });
 
   it('shows and submits an approval from the conversation list alone', async () => {
@@ -447,12 +553,29 @@ describe('cloud conversation waits', () => {
     expect(useToastStore.getState().toasts.at(-1)?.title).toBe('已处理');
   });
 
-  it('reports a disconnect and lets the user try again', async () => {
+  it('reports a disconnect and waits for a fresh list before retrying', async () => {
+    let notify!: () => void;
+    vi.spyOn(cloudConnection, 'subscribe').mockImplementation(listener => {
+      notify = listener;
+      return () => {};
+    });
     vi.mocked(cloudConnection.call).mockRejectedValueOnce(new CloudDisconnectedError());
-    waitForItem('outcome', outcome);
+    const items = [{
+      id: 'cloud', title: 'Report', location: 'cloud', locationCurrent: true, updatedAt: 1, contentRevision: 1,
+      status: 'waiting', waitingFor: 'outcome', pending: { id: 'item', revision: 0, detail: outcome },
+    } as const];
+    useCloudTaskStore.getState().setConversations(items, connected);
     show();
     await press('停止任务');
     expect(useToastStore.getState().toasts.at(-1)?.title).toBe(getI18n().cloud.serverOffline);
+    expect(button('停止任务')).toBeDisabled();
+    const reconnect = { ...connected, revision: 2 };
+    vi.mocked(cloudConnection.getSnapshot).mockReturnValue(reconnect);
+    act(notify);
+    expect(screen.getByText('正在读取请求…')).toBeVisible();
+    expect(button('停止任务')).toBeDisabled();
+    act(() => useCloudTaskStore.getState().setConversations(items, reconnect));
+    passSettleInterval();
     await press('停止任务');
     expect(cloudConnection.call).toHaveBeenCalledTimes(2);
   });

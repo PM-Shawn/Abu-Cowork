@@ -119,6 +119,7 @@ const conversationItem = z.strictObject({
 
 const toolCall = z.object({
   id, name: id, input: jsonObject, result: z.string().optional(), truncated: z.literal(true).optional(),
+  userConfirmed: z.literal(true).optional(),
 }).catchall(jsonValue);
 // Preserve ledger metadata and optional message fields across app versions.
 const lines = z.array(z.object({

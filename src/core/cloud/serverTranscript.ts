@@ -23,12 +23,27 @@ export async function readTranscript(
   }
 }
 
-// Only the transcript still on screen is available for export while disconnected.
+// Progress and offline export share the transcript only while the chat displays it.
 const openTranscripts = new WeakMap<CloudConversationState, Conversation>();
+const listeners = new Set<() => void>();
+
+export function subscribeTranscript(listener: () => void) {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
+
+export function visibleTranscriptMessages(item: CloudConversationState) {
+  return openTranscripts.get(item)?.messages;
+}
 
 export function showTranscript(item: CloudConversationState, conversation: Conversation) {
   openTranscripts.set(item, conversation);
-  return () => { openTranscripts.delete(item); };
+  listeners.forEach(listener => listener());
+  return () => {
+    if (openTranscripts.get(item) !== conversation) return;
+    openTranscripts.delete(item);
+    listeners.forEach(listener => listener());
+  };
 }
 
 export async function transcriptForExport(item: CloudConversationState, signal: AbortSignal): Promise<Conversation | null> {

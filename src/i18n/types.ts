@@ -4900,9 +4900,20 @@ export interface TranslationDict {
     waitingQuestion: string;
     allowOnce: string;
     approvalOffline: string;
+    waitReading: string;
+    waitUnavailable: string;
     approvalCommand: string;
     approvalPath: string;
     approvalSite: string;
+    approvalTopSite: string;
+    approvalFrameSite: string;
+    approvalBrowserAction: Record<
+      'click' | 'fill' | 'select' | 'keyboard' | 'navigate' | 'upload_file' | 'batch' | 'execute_js'
+      | 'handle_dialog' | 'download' | 'request_user_verification' | 'retain_tab' | 'close_tab' | 'create_tab'
+      | 'list_tabs' | 'get_tabs' | 'snapshot' | 'find' | 'get_dialog' | 'wait_for' | 'extract_text' | 'extract_table'
+      | 'scroll' | 'query_js' | 'screenshot' | 'screenshot_full_page' | 'connection_status' | 'get_downloads'
+      | 'start_recording' | 'stop_recording', string
+    >;
     approvalFolder: string;
     approvalOverwrite: string;
     approvalDelete: string;

@@ -5,6 +5,7 @@ import { act, cleanup, fireEvent, render as renderBare, screen, waitFor, within 
 import type { ReactElement } from 'react';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import ChatView from './ChatView';
+import RightPanel from '@/components/panel/RightPanel';
 import CloudNeedsActionSection from '@/components/cloud/CloudNeedsActionSection';
 import { runAgentLoopDispatched } from '@/core/agent/agentLoopRunner';
 import { CloudDisconnectedError } from '@/core/cloud/client';
@@ -14,6 +15,7 @@ import { useHandoffStore } from '@/core/cloud/handoffStore';
 import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore, type CloudGoal } from '@/stores/cloudTaskStore';
 import { useEnterpriseStore } from '@/stores/enterpriseStore';
+import { usePreviewStore } from '@/stores/previewStore';
 import { DEFAULT_RUN_LOCATION, useRunLocationStore } from '@/stores/runLocationStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useToastStore } from '@/stores/toastStore';
@@ -535,6 +537,45 @@ describe('ChatView cloud sends', () => {
         await act(async () => { listeners.forEach((listener) => listener()); });
       };
     }
+
+    it('keeps the composer answer until the question is read again', async () => {
+      const change = watchConnection();
+      const item: Listed[number] = { ...remote, status: 'waiting', waitingFor: 'question',
+        pending: { id: 'q', revision: 1, detail: { payload: { questions: [question] } } } };
+      await openRemote(item);
+      const field = document.querySelector('[data-chat-composer]')!;
+      fireEvent.change(field, { target: { value: 'HTML' } });
+      const send = () => act(async () => { fireEvent.click(screen.getByRole('button', { name: /发送/ })); });
+      for (const status of ['offline', 'connected'] as const) {
+        await change(status, 2);
+        await send();
+        expect(call).not.toHaveBeenCalledWith('questions.answer', expect.anything());
+        expect(field).toHaveValue('HTML');
+      }
+      await act(async () => { useCloudTaskStore.getState().setConversations([item], cloudConnection.getSnapshot()); });
+      await send();
+      expect(call).toHaveBeenCalledWith('questions.answer', expect.objectContaining({ questionId: 'q', answer: 'HTML' }));
+    });
+
+    it('shares a single server transcript with the running step and plan only while open', async () => {
+      call.mockImplementation(async method => method === 'conversations.read' ? {
+        lines: [FIRST, { id: 'm2', role: 'assistant', content: '', timestamp: FIRST.timestamp + 1,
+          plannedSteps: [{ index: 1, description: 'Prepare report', status: 'in_progress' }],
+          toolCalls: [{ id: 'read', name: 'read_file', input: {} }] }],
+        firstLine: 0, lastLine: 1, totalLines: 2,
+      } : serveConversation(method));
+      await openRemote();
+      const panel = render(<RightPanel />);
+      act(() => useSettingsStore.getState().setRightPanelCollapsed(false));
+      expect(useChatStore.getState().conversations.remote).toBeUndefined();
+      expect.soft(screen.getByTestId('cloud-task-status')).toHaveTextContent('读取文件');
+      expect(panel.container).toHaveTextContent('Prepare report');
+      expect(usePreviewStore.getState().currentConversationId).toBe(remote.id);
+      expect(within(panel.container).getByText('Prepare report')).toBeVisible();
+      expect(call.mock.calls.filter(([method]) => method === 'conversations.read')).toHaveLength(1);
+      await act(async () => { useChatStore.setState({ activeConversationId: null }); });
+      expect(panel.container).not.toHaveTextContent('Prepare report');
+    });
 
     async function openOfflineWait(kind: 'approval' | 'question') {
       const change = watchConnection();

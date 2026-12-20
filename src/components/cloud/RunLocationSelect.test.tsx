@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 /// <reference types="@testing-library/jest-dom" />
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import { setLanguage } from '@/i18n';
@@ -52,6 +52,7 @@ describe('RunLocationSelect', () => {
 
   afterEach(() => {
     cleanup();
+    vi.useRealTimers();
     setLanguage('system');
   });
 
@@ -74,6 +75,19 @@ describe('RunLocationSelect', () => {
     first.unmount();
     renderSelect(connection);
     expect(screen.getByRole('combobox', { name: '在哪里运行' })).toHaveTextContent('云端');
+  });
+
+  it.each([
+    ['connecting', '正在连接…'],
+    ['failed', '连不上服务器，请检查服务器是否开着。'],
+    ['serverTooOld', '云端需要更新'],
+    ['clientTooOld', '服务器上的阿布比这台电脑上的新，请更新电脑应用。'],
+  ] as const)('describes the cloud location while %s', async (status, text) => {
+    vi.useFakeTimers({ now: 1_800_000_000_000 });
+    renderSelect(fakeConnection(status, SERVER).connection);
+    await act(async () => { fireEvent.keyDown(screen.getByRole('combobox'), { key: 'ArrowDown' }); });
+    expect(screen.getByRole('option', { name: /云端/ })).toHaveAccessibleDescription('我的服务器 · ' + text);
+    expect(screen.queryByText(/服务器没有在线/)).toBeNull();
   });
 
   it('identifies the offline server and marks the selected location', async () => {

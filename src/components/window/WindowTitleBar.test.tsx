@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ComponentProps } from 'react';
 import { describe, expect, it, vi } from 'vitest';
@@ -8,20 +8,41 @@ import WindowTitleBar from './WindowTitleBar';
 import { cloudConnection } from '@/core/cloud/connection';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 
-it('counts waiting conversations on the collapsed sidebar button only', () => {
+it('counts waiting conversations on the collapsed sidebar button only and announces changes once', async () => {
+  vi.useFakeTimers({ now: 1_800_000_000_000 });
   const snapshot = vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue({
     status: 'connected', revision: 1, server: { deviceId: 'here', serverId: 'srv', serverEndpointId: 's', serverName: 'Server' },
   });
   useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud', state: 'waiting', waitingFor: 'approval' });
   const view = renderBar(props());
   try {
-    expect(screen.getByRole('button', { name: 'Show sidebar' }).textContent).toBe('1');
+    const button = screen.getByRole('button', { name: /Show sidebar.*Waiting for you \(1\)/ });
+    expect(button.textContent).toBe('1');
+    fireEvent.keyDown(document, { key: 'Tab' });
+    await act(async () => { button.focus(); });
+    expect(screen.getByRole('tooltip')).toHaveTextContent('Waiting for you (1)');
+    act(() => button.blur());
+    const announcements = () => [...view.container.querySelectorAll('[aria-live="polite"]')]
+      .filter(node => node.textContent?.includes('Waiting for you'));
+    expect(announcements()).toHaveLength(1);
+    const region = announcements()[0];
+    act(() => useCloudTaskStore.getState().applyRunState({ conversationId: 'next', state: 'waiting', waitingFor: 'approval' }));
+    expect(announcements()).toEqual([region]);
+    expect(region).toHaveTextContent('Waiting for you (2)');
+    expect(button).toHaveAccessibleName(/Waiting for you \(2\)/);
+    act(() => useCloudTaskStore.setState({ conversations: {}, runHistory: {} }));
+    expect(region).toHaveTextContent('Waiting for you (0)');
+    expect(button).toHaveAccessibleName('Show sidebar');
+    expect(button.textContent).toBe('');
+    act(() => useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud', state: 'waiting', waitingFor: 'approval' }));
     view.rerender(props({ sidebarCollapsed: false }));
     expect(screen.getByRole('button', { name: 'Hide sidebar' }).textContent).toBe('');
+    expect(announcements()).toHaveLength(0);
   } finally {
     view.unmount();
     snapshot.mockRestore();
     useCloudTaskStore.setState({ conversations: {}, runHistory: {} });
+    vi.useRealTimers();
   }
 });
 

@@ -4309,6 +4309,8 @@ export interface TranslationDict {
     collapsed: string;
     singleNavHint: string;
     cloudSingleNavHint: string;
+    singleChoiceKeys: string;
+    multipleChoiceKeys: string;
     cloudNavHint: string;
     /** Label prefix for the question line in the settled bubble */
     qLabel: string;
@@ -4671,7 +4673,7 @@ export interface TranslationDict {
     pairFailed: string;
     connectHint: string;
     offlineLocation: string;
-    offlineServer: string;
+    serverStatus: string;
     migrationDescription: string;
     migrationBusy: string;
     migrationFailed: string;
@@ -4733,6 +4735,7 @@ export interface TranslationDict {
     removeOthersConfirmTitle: string;
     removeOthersConfirmMessage: string;
     devicesReadFailed: string;
+    staleList: string;
     runFailedSettingsNotSynced: string;
     writableLimit: string;
     workspaceUnreadable: string;

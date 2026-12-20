@@ -16,7 +16,9 @@ import type { Conversation, Message } from '@/types';
 import ShareExportDialog from './ShareExportDialog';
 import { useChatStore } from '../../stores/chatStore';
 import { cloudConnection } from '@/core/cloud/connection';
-import { useCloudTaskStore, type CloudConversationState } from '@/stores/cloudTaskStore';
+import { useCloudTaskStore } from '@/stores/cloudTaskStore';
+import { methods } from '@abu/protocol';
+import hello from '../../../protocol/fixtures/v1/session.hello.response.json';
 
 const render = (ui: ReactElement) => renderBare(ui, { wrapper: DesignSystemProvider });
 const t = () => getI18n();
@@ -129,7 +131,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.useRealTimers();
-  useCloudTaskStore.setState({ conversations: {} });
+  useCloudTaskStore.setState({ conversations: {}, listedUnder: undefined });
   useChatStore.setState({ exportConversationForShare: realExport, conversations: {}, conversationIndex: {} });
   vi.restoreAllMocks();
 });
@@ -175,17 +177,61 @@ describe('ShareExportDialog progress + cancel (#7)', () => {
 });
 
 describe('ShareExportDialog', () => {
+  function listedMirror() {
+    const item = {
+      id: 'other', title: 'Tea', location: 'device', deviceId: 'home', deviceName: 'Home', updatedAt: 1,
+      locationCurrent: true, contentRevision: 3, status: 'finished',
+    } as const;
+    const server = { deviceId: 'here', serverId: 'srv', serverEndpointId: 's', serverName: 'Server' };
+    const snapshot = { status: 'connected', revision: 1, server } as const;
+    const greeting = methods['session.hello'].result.parse({ ...hello.result, serverId: server.serverId });
+    const connection = vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue(snapshot);
+    const clock = vi.spyOn(cloudConnection, 'connectionClock').mockReturnValue({ hello: greeting, correction: 0 });
+    const refresh = (revision: number, otherRevision: number, epoch = greeting.dataEpoch) =>
+      useCloudTaskStore.getState().setConversations([
+        { ...item, contentRevision: revision }, { ...item, id: 'second', contentRevision: otherRevision },
+      ], snapshot, [], epoch);
+    refresh(3, 1);
+    return { mirror: useCloudTaskStore.getState().conversations.other, refresh, connection, snapshot, clock, greeting };
+  }
+
+  it.each(['other conversation', 'same list', 'target', 'device', 'server', 'epoch', 'list epoch'])(
+    'checks the mirror between pages after a change to %s', async change => {
+      holdTheClock();
+      const { mirror, refresh, connection, snapshot, clock, greeting } = listedMirror();
+      const second = { lines: [{ id: 'a', role: 'assistant' as const, content: 'Second page', timestamp: 2 }],
+        firstLine: 1, lastLine: 1, totalLines: 2 };
+      const page = held<typeof second>();
+      const call = vi.spyOn(cloudConnection, 'call')
+        .mockResolvedValueOnce({ lines: [{ id: 'u', role: 'user', content: 'First page', timestamp: 1 }], firstLine: 0, lastLine: 0, totalLines: 2 })
+        .mockReturnValueOnce(page.promise);
+      render(<ShareExportDialog convId="other" mirror={mirror} defaultFilename={FILENAME} onClose={vi.fn()} />);
+      await settle();
+      expect(call).toHaveBeenCalledTimes(2);
+      if (change === 'other conversation') refresh(3, 2);
+      if (change === 'same list') refresh(3, 1);
+      if (change === 'target') refresh(4, 1);
+      if (change === 'list epoch') refresh(3, 1, 'restored');
+      if (change === 'epoch') clock.mockReturnValue({ hello: { ...greeting, dataEpoch: 'restored' }, correction: 0 });
+      if (change === 'device' || change === 'server') {
+        connection.mockReturnValue({ ...snapshot, server: { ...snapshot.server, [change + 'Id']: 'replacement' } });
+      }
+      page.resolve(second);
+      await settle();
+      if (change === 'other conversation' || change === 'same list') {
+        expect(screen.queryByRole('alert')).toBeNull();
+        expect(screen.getByText('Second page')).toBeVisible();
+      } else {
+        expect(screen.getByRole('alert')).toHaveTextContent(t().chat.recordUnreadable);
+        expect(screen.queryByText('Second page')).toBeNull();
+      }
+    },
+  );
+
   it.each([false, true])('exports every page of a mirror without local attachments or raw errors (write fails: %s)', async (fails) => {
     holdTheClock();
     const snapshots = vi.spyOn(outputSnapshots, 'listSnapshots');
-    const mirror: CloudConversationState = {
-      id: 'other', title: 'Tea', location: 'device', deviceId: 'home', deviceName: 'Home', updatedAt: 1,
-      serverId: 'srv', listRevision: 1, status: 'finished',
-    };
-    vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue({
-      status: 'connected', revision: 1, server: { deviceId: 'here', serverId: 'srv', serverEndpointId: 's', serverName: 'Server' },
-    });
-    useCloudTaskStore.setState({ conversations: { other: mirror } });
+    const { mirror } = listedMirror();
     const call = vi.spyOn(cloudConnection, 'call')
       .mockResolvedValueOnce({ lines: [{ id: 'u', role: 'user', content: FAKE_KEY, timestamp: 1 }], firstLine: 0, lastLine: 0, totalLines: 2 })
       .mockResolvedValueOnce({ lines: [{ id: 'a', role: 'assistant', content: 'Tea notes', timestamp: 2 }], firstLine: 1, lastLine: 1, totalLines: 2 });

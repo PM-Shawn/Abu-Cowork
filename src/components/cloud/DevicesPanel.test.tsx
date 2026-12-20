@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import { setLanguage } from '@/i18n';
 import type { CloudConnection, DeviceItem } from '@/core/cloud/connection';
@@ -44,6 +44,7 @@ describe('DevicesPanel', () => {
 
   afterEach(() => {
     cleanup();
+    vi.useRealTimers();
     setLanguage('system');
   });
 
@@ -75,6 +76,30 @@ describe('DevicesPanel', () => {
     fireEvent.click(within(question).getByRole('button', { name: '移除' }));
     await waitFor(() => expect(connection.removeDevice).toHaveBeenCalledWith('phone'));
     await waitFor(() => expect(screen.queryByText('我的手机')).toBeNull());
+  });
+
+  it('keeps stale devices read-only until a successful retry after removal', async () => {
+    vi.useFakeTimers({ now: T });
+    const connection = deviceList([OFFICE, PHONE]);
+    await act(async () => { renderPanel(connection); });
+    connection.listDevices.mockRejectedValueOnce(new Error('read failed'));
+    fireEvent.click(screen.getAllByRole('button', { name: '移除' })[1]);
+    passSettleInterval();
+    await act(async () => {
+      fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: '移除' }));
+    });
+    expect(connection.removeDevice).toHaveBeenCalledWith('phone');
+    expect(screen.getByText('我的手机')).toBeVisible();
+    expect(screen.getByText(/显示的是上次读取的内容/)).toBeVisible();
+    const actions = screen.getAllByRole('button', { name: /^(修改名称|移除|移除其他全部设备)$/ });
+    expect(actions).toHaveLength(5);
+    for (const action of actions) expect(action).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: '重试' }));
+    for (const action of actions) expect(action).toBeDisabled();
+    await act(async () => {});
+    expect(screen.queryByText('我的手机')).toBeNull();
+    expect(screen.queryByText(/显示的是上次读取的内容/)).toBeNull();
+    expect(screen.getByRole('button', { name: '修改名称' })).toBeEnabled();
   });
 
   it('removes every other device and keeps this computer', async () => {

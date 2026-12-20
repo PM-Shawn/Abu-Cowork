@@ -272,6 +272,33 @@ describe('CloudSettings', () => {
     expect(screen.getByText(/连不上服务器/)).toBeVisible();
   });
 
+  it('keeps stale logins read-only until a successful retry after clearing a site', async () => {
+    vi.useFakeTimers({ now: T });
+    const connection = createConnection([{ site: 'shop.example', updatedAt: T }, { site: 'bank.example', updatedAt: T, invalidAt: T }]);
+    await act(async () => { renderSettings(connection); });
+    const section = within(screen.getByTestId('cloud-browser-logins'));
+    connection.listBrowserLogins.mockRejectedValueOnce(new Error('read failed'));
+    fireEvent.click(section.getAllByRole('button', { name: '清除' })[0]);
+    passSettleInterval();
+    await act(async () => {
+      fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: '清除' }));
+    });
+    expect(connection.deleteBrowserLogin).toHaveBeenCalledWith('shop.example');
+    expect(section.getByText('shop.example')).toBeVisible();
+    expect(section.getByText(/显示的是上次读取的内容/)).toBeVisible();
+    const actions = section.getAllByRole('button', { name: /^(清除|重新登录)$/ });
+    expect(actions).toHaveLength(3);
+    for (const action of actions) expect(action).toBeDisabled();
+    expect(screen.getByRole('button', { name: '修改名称' })).toBeEnabled();
+    fireEvent.click(section.getByRole('button', { name: '重试' }));
+    for (const action of actions) expect(action).toBeDisabled();
+    await act(async () => {});
+    expect(section.queryByText('shop.example')).toBeNull();
+    expect(section.queryByText(/显示的是上次读取的内容/)).toBeNull();
+    expect(section.getByRole('button', { name: '重新登录' })).toBeEnabled();
+    expect(section.getByRole('button', { name: '清除' })).toBeEnabled();
+  });
+
   it('shows loading, failure and independent retries for devices and logins', async () => {
     vi.useFakeTimers({ now: T });
     const connection = createConnection([]);

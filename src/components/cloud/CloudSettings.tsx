@@ -31,10 +31,11 @@ import TakeoverWindow from './TakeoverWindow';
 function BrowserLoginsSection({ connection, revision, server, connected }: {
   connection: CloudConnection; revision: number; server: PairedServer; connected: boolean;
 }) {
-  const { t } = useI18n();
+  const { t, format } = useI18n();
   const confirm = useConfirm();
   const [logins, setLogins] = useState<BrowserLoginItem[] | null>(() => connected ? null : lastReadings(server)?.logins ?? null);
-  const [failed, setFailed] = useState(false);
+  const [failure, setFailure] = useState<'failed' | 'retrying' | null>(null);
+  const readOnly = !connected || failure !== null;
   const [clearing, setClearing] = useState<string | null>(null);
   const tableRef = useRef<HTMLDivElement>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
@@ -46,17 +47,18 @@ function BrowserLoginsSection({ connection, revision, server, connected }: {
   const reload = useCallback(async () => {
     const mine = connection.listBrowserLogins();
     reading.current = mine;
-    setFailed(false);
+    setFailure(previous => previous && 'retrying');
     const [result] = await Promise.allSettled([mine]);
     if (reading.current !== mine) return;
     if (result.status === 'rejected') {
       console.error('[cloud] reading the saved browser logins failed:', result.reason);
-      setFailed(true);
+      setFailure('failed');
       return;
     }
     const focused = document.activeElement;
     rowToFocus.current = focused instanceof HTMLElement ? focused.dataset.cloudBrowserLoginRelogin ?? null : null;
     rememberReadings(server, { logins: result.value });
+    setFailure(null);
     setLogins(result.value);
   }, [connection, server]);
 
@@ -130,9 +132,10 @@ function BrowserLoginsSection({ connection, revision, server, connected }: {
   return (
     <section aria-labelledby="cloud-browser-logins-title" className="space-y-2" data-testid="cloud-browser-logins">
       <h4 ref={headingRef} id="cloud-browser-logins-title" tabIndex={-1} className="text-ui font-medium text-label outline-none">{t.cloud.browserLogins}</h4>
-      {failed ? <InlineMessage tone="danger" action={
-        <Button size="sm" variant="secondary" onClick={() => void reload()}>{t.common.retry}</Button>
-      }>{t.cloud.browserLoginsReadFailed}</InlineMessage> : !logins && <Spinner bounded size="sm" label={t.common.loading} />}
+      {failure === 'failed' || (failure && logins) ? <InlineMessage tone="danger" action={
+        <Button size="sm" variant="secondary" busy={failure === 'retrying'} onClick={() => void reload()}>{t.common.retry}</Button>
+      }>{logins ? format(t.cloud.staleList, { reason: t.cloud.browserLoginsReadFailed }) : t.cloud.browserLoginsReadFailed}</InlineMessage>
+        : !logins && <Spinner bounded size="sm" label={t.common.loading} />}
       {logins?.length === 0 && <SettingGroup>
         <p className="py-3 text-ui-sm text-label-secondary">{t.cloud.browserLoginsEmpty}</p>
       </SettingGroup>}
@@ -166,7 +169,7 @@ function BrowserLoginsSection({ connection, revision, server, connected }: {
                         variant="secondary"
                         className="mr-2"
                         data-cloud-browser-login-relogin={item.site}
-                        disabled={!connected}
+                        disabled={readOnly}
                         onClick={() => openCloudRelogin(item.site)}
                       >
                         {t.cloud.browserLoginRelogin}
@@ -176,7 +179,7 @@ function BrowserLoginsSection({ connection, revision, server, connected }: {
                       size="sm"
                       variant="secondary"
                       data-cloud-browser-login-clear={item.site}
-                      disabled={!connected}
+                      disabled={readOnly}
                       busy={clearing === item.site}
                       onClick={() => void clearSite(item, index)}
                     >

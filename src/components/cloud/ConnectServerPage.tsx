@@ -15,6 +15,7 @@ import { useSettingsStore } from '@/stores/settingsStore';
 import { buildMigrationManifest, confirmMigration, migrationRequired, readMigrationExclusions, readMigrationSources, type CloudExclusions } from '@/core/cloud/migrationManifest';
 import { CloudHostError, isCloudAvailable } from '@/core/cloud/bridge';
 import MigrationList from './MigrationList';
+import { connectionStatusText } from './connectionStatusText';
 
 /** What stays off the server, and which of those choices the user changed on this opening. */
 interface Choices {
@@ -80,7 +81,7 @@ function CommandBlock({ label, command }: { label: string; command: string }) {
   );
 }
 
-function Outcome({ outcome, serverName }: { outcome: PairOutcome; serverName: string }) {
+function Outcome({ outcome }: { outcome: PairOutcome }) {
   const { t } = useI18n();
   const openSystemSettings = useSettingsStore((state) => state.openSystemSettings);
   switch (outcome.kind) {
@@ -89,7 +90,7 @@ function Outcome({ outcome, serverName }: { outcome: PairOutcome; serverName: st
     case 'routeUnavailable':
       return officialRouteUnavailable ? null : <InlineMessage tone="warning">{t.cloud.routeUnavailable}</InlineMessage>;
     case 'paired':
-      return <InlineMessage tone="success">{format(t.cloud.connectedTo, { name: serverName })}</InlineMessage>;
+      return null;
     case 'expired':
       return (
         <InlineMessage tone="warning">
@@ -274,8 +275,12 @@ export default function ConnectServerPage({ open, onOpenChange, onFocusUnplaced 
       ) : undefined}
     >
       <div ref={body}>
-      {(manifest || pendingMigration) && snapshot.server?.serverName && (
-        <InlineMessage tone="success">{format(t.cloud.connectedTo, { name: snapshot.server.serverName })}</InlineMessage>
+      {(listStep || paired) && snapshot.server && (
+        <InlineMessage tone={snapshot.status === 'connected' ? 'success' : snapshot.status === 'connecting' ? 'info' : 'warning'}>
+          {snapshot.status === 'connected'
+            ? format(t.cloud.connectedTo, { name: snapshot.server.serverName })
+            : connectionStatusText(snapshot.status, t.cloud)}
+        </InlineMessage>
       )}
       {pendingMigration && !manifest && readFailure === null && <Spinner size="sm" label={t.common.loading} />}
       {migrationFailed && <InlineMessage tone="danger">{t.cloud.migrationFailed}</InlineMessage>}
@@ -353,7 +358,7 @@ export default function ConnectServerPage({ open, onOpenChange, onFocusUnplaced 
             />
             {outcome?.kind === 'invalidCode' && <p id={codeErrorId} className="text-ui-sm text-danger">{t.cloud.codeInvalid}</p>}
           </div>
-          {outcome && <Outcome outcome={outcome} serverName={snapshot.server?.serverName ?? ''} />}
+          {outcome && <Outcome outcome={outcome} />}
         </form>
       </div>
       )}

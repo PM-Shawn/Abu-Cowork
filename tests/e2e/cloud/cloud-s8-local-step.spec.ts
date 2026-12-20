@@ -76,7 +76,7 @@ async function requestLocalFile() {
 }
 
 async function showSidebar() {
-  const show = page.getByRole('button', { name: '显示侧栏', exact: true });
+  const show = page.getByRole('button', { name: /^显示侧栏/ });
   if (await show.isVisible()) await show.click();
 }
 

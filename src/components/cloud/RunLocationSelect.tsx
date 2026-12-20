@@ -5,6 +5,7 @@ import { Select, type SelectOption } from '@/components/ds/select';
 import { useCloudConnection } from '@/hooks/useCloudConnection';
 import { useRunLocationStore, type RunLocation } from '@/stores/runLocationStore';
 import ConnectServerPage from './ConnectServerPage';
+import { connectionStatusText } from './connectionStatusText';
 
 /**
  * 「这台电脑」「云端」 under the composer (PRD S1, S3).
@@ -34,7 +35,9 @@ export default function RunLocationSelect({ onLocationChange }: { onLocationChan
       : snapshot.status === 'connected'
         ? { value: 'cloud', label: t.cloud.title, tone: 'success', description: snapshot.server.serverName }
         : { value: 'cloud', label: t.cloud.offlineLocation, tone: 'warning',
-          description: format(t.cloud.offlineServer, { name: snapshot.server.serverName }) },
+          description: format(t.cloud.serverStatus, {
+            name: snapshot.server.serverName, status: connectionStatusText(snapshot.status, t.cloud),
+          }) },
   ], [t, snapshot.server, snapshot.status]);
 
   return (

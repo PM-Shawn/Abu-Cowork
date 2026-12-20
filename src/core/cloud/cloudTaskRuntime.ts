@@ -634,7 +634,7 @@ export function startCloudTaskWatch(
       ...conversations, [id]: {
         ...entry, title: item.title, updatedAt: item.updatedAt, location: item.location, deviceId: item.deviceId,
         deviceName: item.deviceName, remoteControl: item.remoteControl,
-        listRevision: snapshot.revision,
+        listRevision: snapshot.revision, contentRevision: item.contentRevision,
         pendingResponse: entry.listRevision === undefined || entry.listRevision === snapshot.revision ? entry.pendingResponse : undefined,
       },
     } });

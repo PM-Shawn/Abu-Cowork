@@ -3,15 +3,36 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import { getI18n, setLanguage } from '@/i18n';
+import { cloudConnection } from '@/core/cloud/connection';
 import AutomationLocationField from './AutomationLocationField';
 import AutomationFolderField from './AutomationFolderField';
 import CloudWebhookAddress from './CloudWebhookAddress';
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   vi.useRealTimers();
   setLanguage('system');
+});
+
+it.each([
+  ['offline', '服务器没有在线'],
+  ['connecting', '正在连接…'],
+  ['failed', '连不上服务器，请检查服务器是否开着。'],
+  ['serverTooOld', '云端需要更新'],
+  ['clientTooOld', '服务器上的阿布比这台电脑上的新，请更新电脑应用。'],
+] as const)('explains disabled cloud automation while %s', async (status, text) => {
+  vi.useFakeTimers({ now: 1_800_000_000_000 });
+  setLanguage('zh-CN');
+  vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue({
+    status, revision: 1, server: { deviceId: 'here', serverId: 'srv', serverEndpointId: 's', serverName: 'Server' },
+  });
+  render(<DesignSystemProvider>
+    <AutomationLocationField value="device" cloudDisabled onChange={vi.fn()} />
+  </DesignSystemProvider>);
+  await act(async () => { fireEvent.keyDown(screen.getByRole('combobox'), { key: 'ArrowDown' }); });
+  expect(screen.getByRole('option', { name: '云端' })).toHaveAccessibleDescription(text);
 });
 
 it('explains the disabled cloud option and the destination of cloud results', async () => {

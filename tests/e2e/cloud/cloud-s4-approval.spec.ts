@@ -86,7 +86,8 @@ test.describe('S4 云端任务确认', () => {
     const reopened = await openAbu(root);
     apps.push(reopened.app);
     // Sending the task collapsed the sidebar and persisted sidebarCollapsed across restart.
-    await reopened.page.getByRole('button', { name: '显示侧栏', exact: true }).click();
+    // Its name ends with the count once the waiting task is known.
+    await reopened.page.getByRole('button', { name: /^显示侧栏/ }).click();
     const waiting = reopened.page.getByRole('region', { name: '等你处理' });
     await waiting.getByRole('button', { name: /等你确认/ }).click({ timeout: 90_000 });
     const dialog = reopened.page.getByRole('group', { name: '等你确认' });
@@ -113,7 +114,7 @@ test.describe('S4 云端任务确认', () => {
     const win = await app.browserWindow(page);
     await win.evaluate(window => window.setContentSize(900, 700));
     await expect.poll(() => page.evaluate(() => window.innerHeight)).toBe(700);
-    await page.getByRole('button', { name: '显示侧栏', exact: true }).click();
+    await page.getByRole('button', { name: /^显示侧栏/ }).click();
     await page.getByRole('region', { name: '等你处理' }).getByRole('button', { name: /等你确认/ }).click({ timeout: 90_000 });
     const card = page.getByRole('group', { name: '等你确认' }).filter({ has: page.getByRole('button', { name: '拒绝' }) });
     const details = card.getByRole('group', { name: '等你确认' });

@@ -335,8 +335,11 @@ export function QuestionDock({ payload, onAnswer, onCancel, onArrivedWithoutFocu
   if (total === 0) return null;
 
   const hint = q.multiSelect ? t.userQuestion.multiSelectHint : t.userQuestion.singleSelectHint;
+  const submit = confirmMode ? t.userQuestion.confirmButton : t.userQuestion.submitButton;
   const navHint = total === 1
-    ? (composerAnswerRef ? t.userQuestion.cloudSingleNavHint : t.userQuestion.singleNavHint)
+    ? format(composerAnswerRef ? t.userQuestion.cloudSingleNavHint : t.userQuestion.singleNavHint, {
+      keys: format(q.multiSelect ? t.userQuestion.multipleChoiceKeys : t.userQuestion.singleChoiceKeys, { submit }),
+    })
     : (composerAnswerRef ? t.userQuestion.cloudNavHint : t.userQuestion.navHint);
   const optionCount = q.options.length;
 
@@ -487,7 +490,7 @@ export function QuestionDock({ payload, onAnswer, onCancel, onArrivedWithoutFocu
             disabled={!canSubmit}
             title={!canSubmit ? t.userQuestion.submitDisabledHint : undefined}
           >
-            {confirmMode ? t.userQuestion.confirmButton : t.userQuestion.submitButton}
+            {submit}
           </Button>
         ) : (
           <Button

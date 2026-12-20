@@ -233,6 +233,34 @@ describe('ConnectServerPage', () => {
       delete (globalThis as { __ABU_SHELL__?: unknown }).__ABU_SHELL__;
     });
 
+    it.each([
+      ['offline', '服务器没有在线'],
+      ['connecting', '正在连接…'],
+      ['failed', '连不上服务器，请检查服务器是否开着。'],
+      ['serverTooOld', '云端需要更新'],
+      ['clientTooOld', '服务器上的阿布比这台电脑上的新，请更新电脑应用。'],
+    ] as const)('keeps migration choices while %s', async (status, text) => {
+      vi.useFakeTimers({ now: 1_800_000_000_000 });
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response()));
+      try {
+        const { connection, move } = connectedWaitingForMigration(action => ({ ok: true, value: action === 'library.snapshot' ? [] : null }));
+        await act(async () => { renderPage(connection); });
+        fireEvent.click(screen.getByRole('button', { name: /^连接器/ }));
+        fireEvent.click(screen.getByRole('checkbox', { name: '天气服务' }));
+        await act(async () => move(status));
+        expect(screen.queryByText('已连接服务器「办公室服务器」')).toBeNull();
+        expect(screen.getByText(text)).toBeVisible();
+        expect(screen.getByRole('checkbox', { name: '天气服务' })).not.toBeChecked();
+        expect(screen.getByRole('button', { name: '带到云端' })).toBeEnabled();
+        await act(async () => move('connected'));
+        expect(screen.getByText('已连接服务器「办公室服务器」')).toBeVisible();
+        expect(screen.getByRole('checkbox', { name: '天气服务' })).not.toBeChecked();
+      } finally {
+        vi.unstubAllGlobals();
+        vi.useRealTimers();
+      }
+    });
+
     it('keeps what was unticked when the connection drops and comes back, and gives the rest the read choices', async () => {
       const { connection, cloud, move } = connectedWaitingForMigration(action => ({ ok: true, value: action === 'library.snapshot' ? [] : null }));
       renderPage(connection);

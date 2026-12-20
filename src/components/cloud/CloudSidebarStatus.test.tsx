@@ -60,6 +60,7 @@ describe('Cloud sidebar waiting and queued states', () => {
 
   afterEach(() => {
     cleanup();
+    vi.useRealTimers();
     emptyStores();
     vi.restoreAllMocks();
     setLanguage('system');
@@ -105,6 +106,24 @@ describe('Cloud sidebar waiting and queued states', () => {
     act(() => store.applyGoal('c1', null));
     expect(screen.queryByText('目标已停下，等你处理')).toBeNull();
     expect(screen.queryByText(/展开其余/)).toBeNull();
+  });
+
+  it.each(['toggle', 'row', 'window'])('preserves focus when the toggle leaves with focus on %s', focus => {
+    vi.useFakeTimers({ now: 1_800_000_000_000 });
+    const store = useCloudTaskStore.getState();
+    for (let i = 1; i <= 5; i++) {
+      withLocalConversation('l' + i, 'c' + i, '报告' + i);
+      store.applyRunState({ conversationId: 'c' + i, state: 'waiting', waitingFor: 'localStep' });
+    }
+    render(<CloudNeedsActionSection activeConversationId={null} onSelect={vi.fn()} />, { wrapper: DesignSystemProvider });
+    const toggle = screen.getByRole('button', { name: '展开其余 1 项' });
+    const first = screen.getByTitle('报告1 · 下一步需要这台电脑');
+    if (focus === 'toggle') toggle.focus();
+    if (focus === 'row') first.focus();
+    act(() => store.applyRunState({ conversationId: 'c2', state: 'finished' }));
+    expect(toggle).not.toBeInTheDocument();
+    const last = screen.getByTitle('报告5 · 下一步需要这台电脑');
+    expect(focus === 'toggle' ? last : focus === 'row' ? first : document.body).toHaveFocus();
   });
 
   it('reveals a search result beyond the fourth waiting conversation', () => {

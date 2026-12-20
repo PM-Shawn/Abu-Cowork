@@ -62,6 +62,7 @@ export interface CloudConversationState {
   reason?: RunFailureReason;
   serverId?: string;
   listRevision?: number;
+  contentRevision?: number;
 }
 
 /** A cloud conversation's goal, kept and driven by the server: the goal and its activation. */

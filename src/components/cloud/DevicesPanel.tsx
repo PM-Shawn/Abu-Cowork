@@ -23,14 +23,16 @@ function typeLabel(text: CloudText, type: DeviceItem['type']): string {
   return text.deviceTypeDesktop;
 }
 
-function RenameForm({ device, onDone, save }: { device: DeviceItem; onDone: () => void; save: (name: string) => Promise<void> }) {
+function RenameForm({ device, disabled, onDone, save }: {
+  device: DeviceItem; disabled: boolean; onDone: () => void; save: (name: string) => Promise<void>;
+}) {
   const { t } = useI18n();
   const [name, setName] = useState(device.name);
   const [busy, setBusy] = useState(false);
   const submit = async (event: FormEvent) => {
     event.preventDefault();
     const trimmed = name.trim();
-    if (busy || trimmed === '') return;
+    if (busy || disabled || trimmed === '') return;
     setBusy(true);
     try {
       await save(trimmed);
@@ -43,13 +45,14 @@ function RenameForm({ device, onDone, save }: { device: DeviceItem; onDone: () =
     <form className="flex items-center gap-2" onSubmit={(event) => void submit(event)}>
       <TextField
         aria-label={t.cloud.renameLabel}
+        disabled={disabled}
         value={name}
         onChange={(event) => setName(event.target.value)}
         onKeyDown={(event) => { if (event.key === 'Escape') { event.stopPropagation(); onDone(); } }}
         autoFocus
         className="h-7"
       />
-      <Button size="sm" variant="secondary" type="submit" busy={busy}>{t.common.save}</Button>
+      <Button size="sm" variant="secondary" type="submit" busy={busy} disabled={disabled}>{t.common.save}</Button>
       <Button size="sm" variant="plain" onClick={onDone}>{t.common.cancel}</Button>
     </form>
   );
@@ -63,7 +66,8 @@ export default function DevicesPanel({ connection, thisDeviceId, revision, serve
   const confirm = useConfirm();
   const [devices, setDevices] = useState<DeviceItem[] | null>(() =>
     !connected && server ? lastReadings(server)?.devices ?? null : null);
-  const [failed, setFailed] = useState(false);
+  const [failure, setFailure] = useState<'failed' | 'retrying' | null>(null);
+  const readOnly = !connected || failure !== null;
   const reading = useRef<Promise<DeviceItem[]> | null>(null);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [removing, setRemoving] = useState<string | null>(null);
@@ -72,15 +76,16 @@ export default function DevicesPanel({ connection, thisDeviceId, revision, serve
   const reload = useCallback(async () => {
     const mine = connection.listDevices();
     reading.current = mine;
-    setFailed(false);
+    setFailure(previous => previous && 'retrying');
     const [result] = await Promise.allSettled([mine]);
     if (mine !== reading.current) return;
     if (result.status === 'rejected') {
       console.error('[cloud] reading the devices failed:', result.reason);
-      setFailed(true);
+      setFailure('failed');
       return;
     }
     if (server) rememberReadings(server, { devices: result.value });
+    setFailure(null);
     setDevices(result.value);
   }, [connection, server]);
 
@@ -145,9 +150,10 @@ export default function DevicesPanel({ connection, thisDeviceId, revision, serve
   return (
     <section aria-labelledby="cloud-devices-title" className="space-y-2" data-testid="cloud-devices">
       <h4 id="cloud-devices-title" className="text-ui font-medium text-label">{t.cloud.devices}</h4>
-      {failed ? <InlineMessage tone="danger" action={
-        <Button size="sm" variant="secondary" onClick={() => void reload()}>{t.common.retry}</Button>
-      }>{t.cloud.devicesReadFailed}</InlineMessage> : !devices && <Spinner bounded size="sm" label={t.common.loading} />}
+      {failure === 'failed' || (failure && devices) ? <InlineMessage tone="danger" action={
+        <Button size="sm" variant="secondary" busy={failure === 'retrying'} onClick={() => void reload()}>{t.common.retry}</Button>
+      }>{devices ? format(t.cloud.staleList, { reason: t.cloud.devicesReadFailed }) : t.cloud.devicesReadFailed}</InlineMessage>
+        : !devices && <Spinner bounded size="sm" label={t.common.loading} />}
       {devices && (
         <div ref={tableRef}>
           <Table label={t.cloud.devices}>
@@ -167,6 +173,7 @@ export default function DevicesPanel({ connection, thisDeviceId, revision, serve
                     {renaming === device.deviceId ? (
                       <RenameForm
                         device={device}
+                        disabled={readOnly}
                         onDone={() => setRenaming(null)}
                         save={async (name) => {
                           await connection.renameDevice(device.deviceId, name);
@@ -177,7 +184,7 @@ export default function DevicesPanel({ connection, thisDeviceId, revision, serve
                       <div className="flex items-center gap-2" data-cloud-device-row={device.deviceId}>
                         <span className="min-w-0 max-w-56 truncate" title={device.name}>{device.name}</span>
                         {device.deviceId === thisDeviceId && <Tag>{t.cloud.thisComputer}</Tag>}
-                        <IconButton size="sm" disabled={!connected} icon={AppIcons.rename} label={t.cloud.rename} onClick={() => setRenaming(device.deviceId)} />
+                        <IconButton size="sm" disabled={readOnly} icon={AppIcons.rename} label={t.cloud.rename} onClick={() => setRenaming(device.deviceId)} />
                       </div>
                     )}
                   </TableCell>
@@ -189,7 +196,7 @@ export default function DevicesPanel({ connection, thisDeviceId, revision, serve
                       size="sm"
                       variant="secondary"
                       data-cloud-device-remove={device.deviceId}
-                      disabled={!connected}
+                      disabled={readOnly}
                       busy={removing === device.deviceId}
                       onClick={() => void remove(device, index)}
                     >
@@ -203,7 +210,7 @@ export default function DevicesPanel({ connection, thisDeviceId, revision, serve
         </div>
       )}
       {others.length > 0 && (
-        <Button size="sm" variant="secondary" busy={removing === 'others'} disabled={!connected} onClick={() => void removeOthers()}>
+        <Button size="sm" variant="secondary" busy={removing === 'others'} disabled={readOnly} onClick={() => void removeOthers()}>
           {t.cloud.removeOthers}
         </Button>
       )}

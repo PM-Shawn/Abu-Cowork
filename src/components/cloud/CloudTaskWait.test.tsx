@@ -408,6 +408,16 @@ describe('cloud conversation waits', () => {
     });
   });
 
+  it.each([
+    [false, '↑↓ 移动 · Enter 选择 · 再按 Enter 提交'],
+    [true, '↑↓ 移动 · Enter 选中或取消 · Tab 移到「提交」后按 Enter'],
+  ] as const)('explains cloud keys for multiSelect=%s', (multiSelect, keys) => {
+    waitForItem('question', { payload: { questions: [{ ...question, multiSelect }] } });
+    render(<CloudTaskStatus conversationId="local" onRunHere={vi.fn()} composerAnswerRef={{ current: null }} />,
+      { wrapper: DesignSystemProvider });
+    expect(screen.getByText(/^↑↓/)).toHaveTextContent(keys + ' · 也可直接在下方输入并发送');
+  });
+
   it('shows the question, description and options and sends one answer once', async () => {
     const result = pendingReply();
     waitForItem('question', { payload: { questions: [question] } });

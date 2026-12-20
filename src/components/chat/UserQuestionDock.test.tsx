@@ -13,36 +13,9 @@ import { COMPOSER_TYPING_MS, noteComposerDraft, noteComposerKey } from './compos
 import UserQuestionDock from './UserQuestionDock';
 import * as bridge from '@/core/agent/permissionBridge';
 import type { UserQuestionPayload } from '@/types';
+import { setLanguage } from '@/i18n';
 
 // ── Mocks ───────────────────────────────────────────────────────────────
-
-vi.mock('@/i18n', () => ({
-  useI18n: () => ({
-    t: {
-      userQuestion: {
-        singleSelectHint: '单选',
-        collapseQuestion: '收起问题',
-        expandQuestion: '展开回答',
-        collapsed: '等你回答：{question}',
-        multiSelectHint: '可多选',
-        otherOptionLabel: '其他…',
-        otherInputPlaceholder: '请输入自定义内容',
-        submitButton: '提交',
-        confirmButton: '确认执行',
-        submitDisabledHint: '请为每道题选择或填写答案',
-        pager: '{current} / {total}',
-        skip: '跳过',
-        skippedMarker: '（已跳过）',
-        navHint: '导航提示',
-        prevQuestion: '上一题',
-        nextQuestion: '下一题',
-        close: '关闭',
-      },
-    },
-    format: (tpl: string, v: Record<string, string | number>) =>
-      tpl.replace(/\{(\w+)\}/g, (_, k) => String(v[k] ?? '')),
-  }),
-}));
 
 const mockSetAnswers = vi.fn();
 vi.mock('@/stores/chatStore', () => ({
@@ -142,12 +115,27 @@ function renderDock(payload: UserQuestionPayload, toolCallId = 'tc-1') {
 
 describe('UserQuestionDock', () => {
   beforeEach(() => {
+    setLanguage('zh-CN');
     mockSetAnswers.mockClear();
   });
 
   afterEach(() => {
     cleanup();
+    setLanguage('system');
     bridge.drainUserQuestions();
+  });
+
+  it.each([
+    [false, '↑↓ 移动 · Enter 选择 · 再按 Enter 提交'],
+    [true, '↑↓ 移动 · Enter 选中或取消 · Tab 移到「提交」后按 Enter'],
+  ] as const)('explains local keys for multiSelect=%s', (multiSelect, keys) => {
+    vi.useFakeTimers({ now: 1_800_000_000_000 });
+    try {
+      renderDockJustAsked(multiSelect ? MULTI_PAYLOAD : SINGLE_PAYLOAD);
+      expect(screen.getByText(/^↑↓/)).toHaveTextContent(keys + ' · 也可直接在下方输入');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('renders header, question text, numbered options, Other and Skip', () => {

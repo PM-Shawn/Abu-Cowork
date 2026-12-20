@@ -2,6 +2,7 @@ import { useState, useMemo, useCallback, useRef, useEffect } from 'react';
 import type { BackgroundCommandRef, BatchIdentity, FileChange, Message, MessageContent, ToolCall } from '@/types';
 import { makeBatchKey } from '@/types';
 import { TOOL_NAMES, isDisplayHiddenStepBackedTool } from '@/core/tools/toolNames';
+import { isUNCPath } from '@/core/tools/pathSafety';
 import type { ExecutionStep } from '@/types/execution';
 import type { WorkflowStep } from '@/utils/workflowExtractor';
 import MessageBubble from './MessageBubble';
@@ -796,7 +797,7 @@ export default function MessageGroup({ conversationId, messages, readOnly, cloud
         }
       }
     }
-    return files;
+    return files.filter((file) => !isUNCPath(file.path));
   }, [allToolCalls, assistantMsgs, home, declaredMode]);
 
   /**

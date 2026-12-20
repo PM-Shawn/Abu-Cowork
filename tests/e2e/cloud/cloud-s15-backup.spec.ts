@@ -312,6 +312,24 @@ function createBackupOnServer(srv: RestartableCloudServer): { id: string; path: 
   return JSON.parse(srv.abu('backup', 'create')) as { id: string; path: string };
 }
 
+/** Waits for the copy of an automatic backup in `folder`; a failure says what the server offered and what this computer did. */
+async function waitForAutoCopy(srv: RestartableCloudServer, page: Page, folder: string, message: string, isDone: (copies: string[]) => boolean) {
+  const copies = () => fs.readdirSync(folder).filter((name) => name.endsWith('.abubackup'));
+  await eventually(() => isDone(copies()), message, TASK_TIMEOUT).catch(async (error: unknown) => {
+    const state = {
+      copies: copies(),
+      offered: srv.query('SELECT id, kind, sequence, created_at FROM backups'),
+      ...await page.evaluate(async () => ({
+        records: Object.fromEntries(Object.entries(localStorage).filter(([key]) => key.startsWith('abu-backup'))),
+        locks: await navigator.locks.query(),
+      })),
+      errors: (await page.pageErrors()).map(String),
+      console: (await page.consoleMessages()).map((entry) => `${entry.type()}: ${entry.text()}`).slice(-40),
+    };
+    throw new Error(`${message}: ${JSON.stringify(state, null, 1)}`, { cause: error });
+  });
+}
+
 /** Moves staged backups into `backups/auto/` with fixed timestamps while the server is stopped. */
 function promoteBackupsToAuto(
   srv: RestartableCloudServer,
@@ -682,11 +700,7 @@ test.describe('S15 备份和恢复', () => {
     const reopened1 = await openAbu(desktop.dataRoot);
     desktop.app = reopened1.app;
     desktop.page = reopened1.page;
-    await eventually(
-      () => fs.readdirSync(autoDir).filter((name) => name.endsWith('.abubackup')).length === 1,
-      'first auto backup is fetched to this computer',
-      TASK_TIMEOUT,
-    );
+    await waitForAutoCopy(srv, desktop.page, autoDir, 'first auto backup is fetched to this computer', (copies) => copies.length === 1);
     const firstCopy = fs.readdirSync(autoDir).find((name) => name.endsWith('.abubackup'))!;
     expect(fs.readFileSync(path.join(autoDir, '我的笔记.txt'), 'utf8')).toBe('不要删我\n');
     await openCloudSettingsPanel(desktop.page);
@@ -704,10 +718,8 @@ test.describe('S15 备份和恢复', () => {
     const reopened2 = await openAbu(desktop.dataRoot);
     desktop.app = reopened2.app;
     desktop.page = reopened2.page;
-    await eventually(() => {
-      const files = fs.readdirSync(autoDir).filter((name) => name.endsWith('.abubackup'));
-      return files.length === 1 && files[0] !== firstCopy;
-    }, 'newer auto backup replaces the older copy on this computer', TASK_TIMEOUT);
+    await waitForAutoCopy(srv, desktop.page, autoDir, 'newer auto backup replaces the older copy on this computer',
+      (copies) => copies.length === 1 && copies[0] !== firstCopy);
     expect(fs.readFileSync(path.join(autoDir, '我的笔记.txt'), 'utf8')).toBe('不要删我\n');
     await openCloudSettingsPanel(desktop.page);
     await expect(backupSection(desktop.page).getByText(/^这台电脑上的备份：12月11日$/)).toBeVisible({ timeout: TASK_TIMEOUT });

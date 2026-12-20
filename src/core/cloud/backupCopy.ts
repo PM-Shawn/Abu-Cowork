@@ -51,17 +51,32 @@ async function reportSaved(connection: Pick<CloudClient, 'call'>, computer: Comp
   return answered;
 }
 
+/** Throws once the connection, or unless `allowClosed` the settings window, the operation began with is gone. */
+type StepCheck = (allowClosed?: boolean) => void;
+
+interface BackupSteps {
+  check: StepCheck;
+  /** Whether this computer is still paired with the server the operation began with. */
+  paired(): boolean;
+  prepare(): Promise<boolean>;
+}
+
 /**
  * Makes a backup and writes it where the user chooses. The server keeps the archive until it
  * hears the file is in place (`backup.saved`), so a save that fails loses nothing on the server.
  */
-export async function saveBackupToComputer(connection: Pick<CloudClient, 'call'>, computer: Computer, title: string): Promise<void> {
+export async function saveBackupToComputer(connection: Pick<CloudClient, 'call'>, computer: Computer, title: string, steps?: BackupSteps) {
   const destination = await invokeCloud<Destination | null>('backup.choose', { serverId: computer.serverId, title, mode: 'manual' });
-  if (!destination) return;
+  steps?.check();
+  if (!destination || (steps && !await steps.prepare())) return false;
+  steps?.check();
   const transfer = await connection.call('backup.create', { clientRequestId: crypto.randomUUID() });
   await receive(computer.serverId, destination.token, transfer);
   writePendingSaved(computer, [...readPendingSaved(computer).filter(pending => pending !== transfer.id), transfer.id]);
-  await reportSaved(connection, computer, transfer.id);
+  // The backup is made once its file is in place. With another server paired by now, the report
+  // waits for the next connection to the server that made it.
+  if (!steps || steps.paired()) await reportSaved(connection, computer, transfer.id);
+  return true;
 }
 
 /**
@@ -116,7 +131,10 @@ export async function uploadUnlockedBackup(
   connection: RestoreConnection,
   file: Pick<OpenRestoreArchive, 'clientRequestId' | 'commitRequestId' | 'size' | 'upload'> & { originalSize: number },
   identity: string,
+  check?: StepCheck,
 ) {
+  // The password was the last thing asked: closing the settings window no longer ends the restore.
+  check?.(true);
   const offer = await connection.call('backup.restore', {
     clientRequestId: file.clientRequestId, stage: 'prepare', size: file.size, originalSize: file.originalSize,
   });
@@ -128,7 +146,9 @@ export async function uploadUnlockedBackup(
     return offer;
   }
   if (offer.offset > file.size) throw new Error('Invalid restore transfer offer');
+  check?.(true);
   await file.upload({ kind: offer.kind, transferId: offer.transferId, offset: offer.offset });
+  check?.(true);
   const result = await connection.call('backup.restore', {
     clientRequestId: file.commitRequestId, stage: 'commit', transferId: offer.transferId, identity,
   });
@@ -162,18 +182,20 @@ export async function restoreBackupFromComputer(
   connection: RestoreConnection,
   select: () => Promise<OpenRestoreArchive | null>,
   requestPassword: () => Promise<string | null>,
+  check?: StepCheck,
 ) {
   const file = await select();
   if (file === null) return null;
   let restored: boolean | null = null;
   try {
+    check?.();
     const unlocked = await unlockOpenedBackup(file, requestPassword);
     if (!unlocked) return null;
     restored = false;
     const result = await uploadUnlockedBackup(connection, {
       clientRequestId: file.clientRequestId, commitRequestId: file.commitRequestId, size: file.size,
       originalSize: unlocked.originalSize, upload: header => file.upload(header),
-    }, unlocked.identity);
+    }, unlocked.identity, check);
     restored = result.restored;
     return result;
   } finally {
@@ -182,7 +204,7 @@ export async function restoreBackupFromComputer(
 }
 
 export async function restoreSelectedBackup(connection: RestoreConnection, serverId: string,
-  requestPassword: () => Promise<string | null>, onIdentityCheck?: (active: boolean) => void) {
+  requestPassword: () => Promise<string | null>, onIdentityCheck: (active: boolean) => void, check: StepCheck) {
   return restoreBackupFromComputer(connection, async () => {
     const selected = await invokeCloud<(Omit<OpenRestoreArchive, 'upload' | 'close' | 'onIdentityCheck'> & Destination) | null>(
       'backup.open', { serverId, title: getI18n().cloud.management.restore });
@@ -192,7 +214,7 @@ export async function restoreSelectedBackup(connection: RestoreConnection, serve
       ...selected, onIdentityCheck, upload: header => invokeCloud('backup.upload', { ...request, header }),
       close: restored => invokeCloud('backup.close', { ...request, restored }),
     };
-  }, requestPassword);
+  }, requestPassword, check);
 }
 
 /** The newest backup by the server's `sequence`, if it is newer than the copy `previous`. */
@@ -277,12 +299,16 @@ async function synchronizeCopy(connection: CloudConnection, server: Computer) {
   });
 }
 
-export async function configureAutomaticBackup(connection: CloudConnection, server: Computer, enabled: boolean, title: string): Promise<boolean> {
+export async function configureAutomaticBackup(connection: CloudConnection, server: Computer, enabled: boolean, title: string, steps: BackupSteps): Promise<boolean> {
   const destination = enabled ? await invokeCloud<Destination | null>('backup.choose', { serverId: server.serverId, mode: 'auto', title }) : null;
+  steps.check();
   if (enabled && !destination) return false;
-  await navigator.locks.request(settingsKey(server), async () => {
+  const configured = await navigator.locks.request(settingsKey(server), async () => {
+    steps.check();
+    if (!await steps.prepare()) return false;
     const previous = getCopySettings(server);
     const clientRequestId = crypto.randomUUID();
+    steps.check();
     await connection.call('backup.autoSet', enabled
       ? { enabled: true, copyToDeviceId: server.deviceId, clientRequestId }
       : { enabled: false, clientRequestId });
@@ -290,9 +316,10 @@ export async function configureAutomaticBackup(connection: CloudConnection, serv
       recordSettings(server, { directory: destination.path, token: destination.token, enabled,
         ...(previous?.directory === destination.path && { copy: previous.copy }) });
     } else if (previous) recordSettings(server, { ...previous, enabled });
+    return true;
   });
-  if (enabled) await synchronizeCopy(connection, server);
-  return true;
+  if (configured && enabled) await synchronizeCopy(connection, server);
+  return configured;
 }
 
 const observed = new WeakSet<CloudConnection>();

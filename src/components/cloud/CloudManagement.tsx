@@ -15,6 +15,8 @@ import { useToastStore } from '@/stores/toastStore';
 import { lastReadings, rememberReadings } from './cloudSettingsReadings';
 import { TextField } from '@/components/ds/text-field';
 import type { CloudConnection } from '@/core/cloud/connection';
+import { CloudHostError } from '@/core/cloud/bridge';
+import { isCurrentCloudConnection } from '@/core/cloud/currentConnection';
 import { backupCopyDate, configureAutomaticBackup, onBackupCopyChange, restoreSelectedBackup, saveBackupToComputer } from '@/core/cloud/backupCopy';
 import { CloudDisconnectedError, CloudRpcError, type PairedServer } from '@/core/cloud/client';
 import { redactFailureText } from '@/core/diagnostic/scrub';
@@ -36,9 +38,11 @@ type Usage = z.output<typeof methods['storage.usage']['result']>;
 type Update = z.output<typeof methods['update.status']['result']>;
 type BackupAction = 'password' | 'manual' | 'automatic' | 'restore' | 'undo';
 type ManagementAction = BackupAction | 'settings' | 'update';
-type RequestProgress = { window: AbortSignal; password?: 'setup' | 'change'; checkingIdentity: boolean };
+type RequestProgress = { check(allowClosed?: boolean): void; paired(): boolean; password?: 'setup' | 'change'; checkingIdentity: boolean };
+class BackupWindowClosed extends Error {}
+type BackupServer = Pick<PairedServer, 'serverId' | 'deviceId' | 'serverName'>;
 
-// One operation across window and connection lifetimes. Results go to the page currently visible.
+// One operation across window and connection lifetimes. Only its pairing receives the result.
 type BackupOperation = { kind: BackupAction; serverId: string; deviceId: string };
 let backupOperation: BackupOperation | undefined;
 const backupListeners = new Set<() => void>();
@@ -50,13 +54,20 @@ function setBackupOperation(operation?: BackupOperation) {
   backupOperation = operation;
   for (const listener of backupListeners) listener();
 }
-type BackupResult = { failure: string } | { settings: Partial<Settings>; serverId: string; deviceId: string };
-const backupResults = new Set<(result: BackupResult) => void>();
-function publishBackupResult(result: BackupResult) {
-  if ('failure' in result && !backupResults.size) {
-    useToastStore.getState().addToast({ type: 'error', title: result.failure });
+type BackupResult = { failure: string; restore: boolean } | { settings: Partial<Settings> };
+const backupResults = new Set<(server: BackupServer, result: BackupResult) => boolean>();
+function publishBackupResult(server: BackupServer, result: BackupResult) {
+  let delivered = false;
+  for (const receive of backupResults) {
+    if (receive(server, result)) delivered = true;
   }
-  for (const receive of backupResults) receive(result);
+  if ('failure' in result) {
+    if (!delivered) useToastStore.getState().addToast({ type: 'error', title: result.failure, message: server.serverName });
+  } else if (result.settings.backupKeySet) {
+    useToastStore.getState().addToast({
+      type: 'success', title: getI18n().cloud.management.passwordSaved, ...(!delivered && { message: server.serverName }),
+    });
+  }
 }
 
 function failureMessage(kind: ManagementAction, progress: RequestProgress, error: unknown) {
@@ -74,6 +85,10 @@ function failureMessage(kind: ManagementAction, progress: RequestProgress, error
     if (error.code === RpcErrorCode.requestConflict) return m.passwordChangedDuringVerification;
     if (error.code === RpcErrorCode.invalidParams) return m.passwordVerificationExpired;
   }
+  if (error instanceof CloudHostError) {
+    if (error.code === 'ENOSPC') return t.diagnostic.errMap.permDiskFull;
+    if (error.code === 'EACCES' || error.code === 'EPERM') return t.diagnostic.errMap.permOSDenied;
+  }
   const reasons = new Map([
     ['Invalid backup archive', m.invalidBackup],
     ['Backup archive SHA-256 mismatch', m.backupChecksumFailed],
@@ -89,7 +104,7 @@ function failureMessage(kind: ManagementAction, progress: RequestProgress, error
   ]);
   const known = reasons.get(reason);
   if (known) return known;
-  console.warn(`[cloud] ${kind} failed:`, redactFailureText(reason));
+  console.warn(`[cloud] ${kind} failed:`, redactFailureText(error instanceof CloudHostError ? `${error.code}: ${reason}` : reason));
   if (progress.password === 'change') return m.passwordChangeFailed;
   if (progress.password === 'setup') return m.passwordSaveFailed;
   return {
@@ -111,39 +126,34 @@ function displayBytes(bytes: number, locale: string) {
 }
 
 interface ManagementProps {
-  connection: CloudConnection; server: Pick<PairedServer, 'serverId' | 'deviceId'>; revision: number;
+  connection: CloudConnection; server: BackupServer; revision: number;
   restoreFocus?: RefObject<HTMLButtonElement | null>;
 }
 
 export default function CloudManagement({ connected = true, ...props }: ManagementProps & { connected?: boolean }) {
   const { t } = useI18n();
   const [failure, setFailure] = useState('');
-  const [restore, setRestore] = useState<{ message: string }>();
-  const beginRestore = () => {
-    const attempt = { message: '' };
-    setRestore(attempt);
-    return (message: string) => setRestore(current => current === attempt ? { message } : current);
-  };
-  const notice = restore?.message ? (
+  const [restore, setRestore] = useState('');
+  const notice = restore ? (
     <InlineMessage tone="danger" action={
       <IconButton size="sm" icon={AppIcons.close} label={t.common.close} onClick={() => {
         props.restoreFocus?.current?.focus();
-        setRestore(undefined);
+        setRestore('');
       }} />
     }>
-      {restore.message}
+      {restore}
     </InlineMessage>
   ) : null;
   return <ErrorBoundary key={String(connected)}>
-    <ManagementSections {...props} connected={connected} beginRestore={beginRestore} restoreNotice={notice}
+    <ManagementSections {...props} connected={connected} setRestore={setRestore} restoreNotice={notice}
       failure={failure} setFailure={setFailure} />
   </ErrorBoundary>;
 }
 
-function ManagementSections({ connection, server, connected, revision, restoreFocus, beginRestore, restoreNotice, failure, setFailure }: ManagementProps & {
+function ManagementSections({ connection, server, connected, revision, restoreFocus, setRestore, restoreNotice, failure, setFailure }: ManagementProps & {
   connected: boolean;
   failure: string; setFailure: (message: string) => void;
-  beginRestore: () => (message: string) => void; restoreNotice: ReactNode;
+  setRestore: (message: string) => void; restoreNotice: ReactNode;
 }) {
   const { t, locale } = useI18n();
   const m = t.cloud.management;
@@ -167,6 +177,7 @@ function ManagementSections({ connection, server, connected, revision, restoreFo
   }, [connected, server, settings, usage, update]);
   const [low, setLow] = useState(false);
   const [password, setPassword] = useState('');
+  const [passwordRevision, setPasswordRevision] = useState(0);
   const [prompt, setPrompt] = useState<'create' | 'current' | 'restore'>();
   const [answer, setAnswer] = useState('');
   const promptFormId = useId();
@@ -217,12 +228,20 @@ function ManagementSections({ connection, server, connected, revision, restoreFo
     return () => { shown.current = false; };
   }, []);
   useLayoutEffect(() => {
-    const receive = (result: BackupResult) => {
-      if ('failure' in result) setFailure(result.failure);
-      else if (result.serverId === server.serverId && result.deviceId === server.deviceId) {
+    const receive = (owner: BackupServer, result: BackupResult) => {
+      if (owner.serverId !== server.serverId || owner.deviceId !== server.deviceId) return false;
+      if ('failure' in result) {
+        if (result.restore) setRestore(result.failure);
+        else setFailure(result.failure);
+      } else {
+        if (result.settings.backupKeySet) {
+          setPassword('');
+          setPasswordRevision(value => value + 1);
+        }
         Object.assign(settingsDuringRead.current, result.settings);
         setSettings(previous => previous && { ...previous, ...result.settings });
       }
+      return true;
     };
     // A window can reopen before its fade ends, with the same components still mounted.
     const enter = () => {
@@ -248,20 +267,39 @@ function ManagementSections({ connection, server, connected, revision, restoreFo
       }
     });
     return () => { unsubscribe(); leave(); };
-  }, [connection, server.serverId, server.deviceId, setFailure]);
+  }, [connection, server.serverId, server.deviceId, setFailure, setRestore]);
   const request = async (kind: ManagementAction, action: (progress: RequestProgress) => Promise<void>) => {
     if (busy || requesting.current || backupOperation || !settingsWindow.current) return;
-    const progress: RequestProgress = { window: settingsWindow.current.signal, checkingIdentity: false };
+    const window = settingsWindow.current.signal;
+    const progress: RequestProgress = {
+      checkingIdentity: false,
+      paired() {
+        const now = connection.getSnapshot().server;
+        return now?.serverId === server.serverId && now.deviceId === server.deviceId;
+      },
+      check(allowClosed = false) {
+        if (!isCurrentCloudConnection(connection.getSnapshot(), server, revision)) throw new CloudDisconnectedError();
+        if (window.aborted && !allowClosed) throw new BackupWindowClosed();
+      },
+    };
     requesting.current = true;
     const other = kind === 'settings' || kind === 'update';
     try {
-      const reportFailure = kind === 'restore' ? beginRestore() : other ? setFailure
-        : (failure: string) => publishBackupResult({ failure });
+      if (kind === 'restore') setRestore('');
       if (other) setOtherWork(true);
       else setBackupOperation({ kind, serverId: server.serverId, deviceId: server.deviceId });
       setFailure('');
       await action(progress).then(undefined, (error: unknown) => {
-        reportFailure(failureMessage(kind, progress, error));
+        if (error instanceof BackupWindowClosed) {
+          if (progress.password) useToastStore.getState().addToast({
+            type: 'info', title: progress.password === 'change' ? m.passwordChangeCancelled : m.passwordSetupCancelled,
+            message: server.serverName,
+          });
+          return;
+        }
+        const failure = failureMessage(kind, progress, error);
+        if (other) setFailure(failure);
+        else publishBackupResult(server, { failure, restore: kind === 'restore' });
       });
     } finally {
       requesting.current = false;
@@ -270,7 +308,7 @@ function ManagementSections({ connection, server, connected, revision, restoreFo
     }
   };
   const askPassword = (kind: NonNullable<typeof prompt>, progress: RequestProgress) => new Promise<string | null>(resolve => {
-    if (progress.window.aborted) { resolve(null); return; }
+    progress.check();
     resolvePrompt.current = resolve;
     setAnswer('');
     setPrompt(kind);
@@ -332,47 +370,49 @@ function ManagementSections({ connection, server, connected, revision, restoreFo
   const startUpdate = async (mode: 'now' | 'whenIdle') => {
     setUpdate(await connection.call('update.start', { mode, clientRequestId: crypto.randomUUID() }));
   };
-  const checkConnection = () => {
-    const current = connection.getSnapshot();
-    if (current.status !== 'connected' || current.revision !== revision ||
-      current.server?.serverId !== server.serverId || current.server.deviceId !== server.deviceId) {
-      throw new CloudDisconnectedError();
-    }
-  };
-  const savePassword = async (value: string, progress: RequestProgress, needsFolder: boolean) => {
+  const savePassword = async (value: string, progress: RequestProgress, direct: boolean) => {
     progress.password = settings?.backupKeySet ? 'change' : 'setup';
-    if (!needsFolder) setPassword('');
+    if (direct) setPassword('');
     const { setComputerBackupPassword } = await import('@/core/cloud/backupKey');
     const saved = await setComputerBackupPassword(connection, value, async () => {
       progress.password = 'change';
-      checkConnection();
       const old = await askPassword('current', progress);
-      checkConnection();
+      progress.check(direct && old !== null);
       return old;
     }, {
       beforeRequest(stage) {
-        checkConnection();
-        return !progress.window.aborted || (!needsFolder && (stage === 'proof' || progress.password === 'setup'));
+        progress.check(direct && (stage === 'proof' || progress.password === 'setup'));
+        return true;
       },
       onIdentityCheck(active) { progress.checkingIdentity = active; },
     });
-    if (!saved) {
-      if (progress.window.aborted) useToastStore.getState().addToast({
-        type: 'info', title: progress.password === 'change' ? m.passwordChangeCancelled : m.passwordSetupCancelled,
-      });
-      return false;
-    }
+    if (!saved) return false;
     progress.password = undefined;
-    useToastStore.getState().addToast({ type: 'success', title: m.passwordSaved });
-    publishBackupResult({ serverId: server.serverId, deviceId: server.deviceId, settings: { backupKeySet: true } });
+    publishBackupResult(server, { settings: { backupKeySet: true } });
     return true;
   };
-  const ensureKey = async (progress: RequestProgress) => {
-    if (settings?.backupKeySet) return !progress.window.aborted;
-    const value = await askPassword('create', progress);
-    if (value === null || !await savePassword(value, progress, true)) return false;
-    checkConnection();
-    return !progress.window.aborted;
+  const startBackup = async (progress: RequestProgress, mode: 'manual' | 'enable' | 'disable') => {
+    let passwordToSet: string | undefined;
+    if (mode !== 'disable' && !settings?.backupKeySet) {
+      progress.password = 'setup';
+      const value = await askPassword('create', progress);
+      progress.check();
+      if (value === null) return;
+      passwordToSet = value;
+    }
+    const steps = {
+      check: progress.check,
+      paired: progress.paired,
+      prepare: async () => passwordToSet === undefined || savePassword(passwordToSet, progress, false),
+    };
+    const enabled = mode === 'enable';
+    const completed = mode === 'manual'
+      ? await saveBackupToComputer(connection, server, m.createBackup, steps)
+      : await configureAutomaticBackup(connection, server, enabled, m.autoBackup, steps);
+    if (!completed && progress.password === 'setup') {
+      useToastStore.getState().addToast({ type: 'info', title: m.passwordSetupCancelled });
+    }
+    if (completed && mode !== 'manual') publishBackupResult(server, { settings: { autoBackup: enabled } });
   };
   // One delete at a time. The hook asks, by the conversation's name, and the answer acts only on a
   // conversation the list still shows and that is still in the cloud. The list and the free space
@@ -452,10 +492,10 @@ function ManagementSections({ connection, server, connected, revision, restoreFo
         </span>} description={m.passwordHelp}>
           <form onSubmit={event => {
             event.preventDefault();
-            if (settings && passwordLength >= 12) void request('password', async progress => { await savePassword(password, progress, false); });
+            if (settings && passwordLength >= 12) void request('password', async progress => { await savePassword(password, progress, true); });
           }}>
             <div className="flex items-center gap-2">
-              <SecretField key={String(working === 'password')} id="cloud-backup-password" autoComplete="new-password"
+              <SecretField key={`${passwordRevision}-${working === 'password'}`} id="cloud-backup-password" autoComplete="new-password"
                 labels={passwordLabels} value={password} onChange={setPassword} disabled={busy} />
               <Button type="submit" size="sm" variant="secondary" {...backupControl('password', !settings || passwordLength < 12)}>
                 {settings?.backupKeySet ? m.changePassword : t.common.save}
@@ -466,25 +506,22 @@ function ManagementSections({ connection, server, connected, revision, restoreFo
         </SettingRow>
         {failure && <InlineMessage tone="danger">{failure}</InlineMessage>}
         {restoreNotice}
-        <div className="py-3"><Button size="sm" {...backupControl('manual', !settings)} onClick={() => request('manual', async progress => {
-          if (await ensureKey(progress)) await saveBackupToComputer(connection, server, m.createBackup);
-        })}>{m.createBackup}</Button></div>
+        <div className="py-3"><Button size="sm" {...backupControl('manual', !settings)}
+          onClick={() => request('manual', progress => startBackup(progress, 'manual'))}>{m.createBackup}</Button></div>
         {settings && <SettingRow title={m.autoBackup} htmlFor="cloud-auto-backup">
-          <Switch id="cloud-auto-backup" checked={settings.autoBackup} {...backupControl('automatic')} onCheckedChange={enabled => request('automatic', async progress => {
-            if (enabled && !await ensureKey(progress)) return;
-            if (await configureAutomaticBackup(connection, server, enabled, m.autoBackup)) {
-              publishBackupResult({ serverId: server.serverId, deviceId: server.deviceId, settings: { autoBackup: enabled } });
-            }
-          })} />
+          <Switch id="cloud-auto-backup" checked={settings.autoBackup} {...backupControl('automatic')}
+            onCheckedChange={enabled => request('automatic', progress => startBackup(progress, enabled ? 'enable' : 'disable'))} />
         </SettingRow>}
         {localBackup !== undefined && <p className="py-3 text-ui text-label">{format(m.localBackup, {
           date: new Intl.DateTimeFormat(locale, { month: 'long', day: 'numeric' }).format(localBackup),
         })}</p>}
         <div className="flex gap-2 py-3"><Button ref={connected ? restoreFocus : undefined} size="sm" {...backupControl('restore')} onClick={() => request('restore', async progress => {
-          await restoreSelectedBackup(connection, server.serverId, () => askPassword('restore', progress), active => { progress.checkingIdentity = active; });
-        })}>{m.restore}</Button>{settings?.undoRestoreAt !== undefined && <Button size="sm" disabled={busy} onClick={() => request('undo', async () => {
+          await restoreSelectedBackup(connection, server.serverId, () => askPassword('restore', progress),
+            active => { progress.checkingIdentity = active; }, progress.check);
+        })}>{m.restore}</Button>{settings?.undoRestoreAt !== undefined && <Button size="sm" disabled={busy} onClick={() => request('undo', async progress => {
           const date = new Intl.DateTimeFormat(locale, { dateStyle: 'long', timeStyle: 'short' }).format(settings.undoRestoreAt);
           if (!await confirm({ title: m.undoRestoreTitle, message: format(m.undoRestoreMessage, { date }), confirmLabel: m.undoRestore })) return;
+          progress.check();
           await connection.call('backup.undoRestore', { clientRequestId: crypto.randomUUID() });
         })}>{m.undoRestore}</Button>}</div>
       </SettingGroup>}

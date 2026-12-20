@@ -27,6 +27,55 @@ installBackupKeyWorker();
 const server = { serverId: 'server', deviceId: 'desktop', serverName: 'Cloud', serverEndpointId: 'endpoint' };
 const hash = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 
+it.each(['open', 'choose', 'receive'] as const)('redacts backup paths in the %s reply and diagnostic', async action => {
+  const dir = testDir();
+  const folder = join(dir.path, 'private-user', 'client-records');
+  const path = join(folder, 'sensitive.abubackup');
+  const host = createCloudHost({
+    dataDir: dir.path,
+    dialog: {
+      showOpenDialog: async () => ({ filePaths: [action === 'choose' ? folder : path] }),
+      showSaveDialog: async () => ({ filePath: path }),
+    },
+  });
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    await writeFile(join(dir.path, 'server.json'), JSON.stringify(server));
+    const { serverId } = server;
+    const request = { serverId, mode: 'auto' };
+    if (action === 'receive') {
+      const { token } = await host.dispatch('backup.choose', { serverId, mode: 'manual' });
+      Object.assign(request, { token, transfer: {
+        id: 'archive', createdAt: 1, sequence: 1, size: 3, sha256: hash(Buffer.from('abc')),
+        kind: 'backup', offset: 0, transferId: 'transfer', fileName: 'Abu.abubackup',
+      } });
+      vi.spyOn(fs.promises, 'open').mockImplementationOnce(async stage => {
+        throw Object.assign(new Error(`Cannot write ${stage} for ${path}`), { code: 'EACCES' });
+      });
+    }
+    const reply = await cloudReply(host, { action: 'backup.' + action, request });
+    expect(reply).toMatchObject({ ok: false, error: { code: action === 'receive' ? 'EACCES' : 'ENOENT' } });
+    expect(JSON.stringify([reply, log.mock.calls, warn.mock.calls])).not.toMatch(/private-user|client-records|sensitive\.abubackup|\.partial/);
+  } finally {
+    vi.restoreAllMocks();
+    await host.dispose();
+    dir.remove();
+  }
+});
+
+it('removes both paths of a failed backup rename and keeps its error code', async () => {
+  const path = '/Users/private-user/client-records/staging.partial';
+  const dest = '/Users/other-user/archive/sensitive.abubackup';
+  const dispatch = async () => { throw Object.assign(new Error(`rename '${path}' -> '${dest}'`), { path, dest, code: 'EIO' }); };
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    const reply = await cloudReply({ dispatch }, { action: 'backup.receive' });
+    expect(reply.error.code).toBe('EIO');
+    expect(JSON.stringify([reply, log.mock.calls])).not.toMatch(/private-user|other-user|client-records|archive|staging|sensitive/);
+  } finally { log.mockRestore(); }
+});
+
 it('writes a verified backup from the transfer registry and preserves edited or unrelated copies', async () => {
   const dir = testDir();
   const transfers = new TransferRegistry(manualClock());
@@ -267,6 +316,15 @@ it.each(['marker write', 'marker rename', 'stream write'])('handles an interrupt
         });
       }
       await expect(host.dispatch('link.send', { linkId, line })).rejects.toBe(failure);
+      if (point === 'marker rename') {
+        vi.spyOn(fs, 'renameSync').mockImplementationOnce((stage, destination) => {
+          throw Object.assign(new Error(`Cannot rename ${stage} to ${destination}`), { code: 'EPERM' });
+        });
+        const reply = await cloudReply(host, { action: 'link.send', request: { linkId, line } });
+        expect(reply.error.code).toBe('EPERM');
+        expect(reply.error.message).not.toContain('backup-restore.json');
+        expect(reply.error.message).not.toContain(dir.path);
+      }
       expect(write).not.toHaveBeenCalled();
       expect(records()).toEqual(before);
       expect(staged()).toEqual([other]);

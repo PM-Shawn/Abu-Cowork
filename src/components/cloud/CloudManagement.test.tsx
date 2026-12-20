@@ -57,26 +57,39 @@ function holdWorker(kind: 'create' | 'unlock' = 'create') {
   };
 }
 
+function mockBackupLocks() {
+  const lock = vi.fn(async (_name: string, action: () => Promise<unknown>) => action());
+  const request = async (name: string, action: () => Promise<unknown>) =>
+    name.startsWith('abu-backup-copy:') ? lock(name, action) : action();
+  vi.spyOn(navigator, 'locks', 'get').mockReturnValue({ request } as unknown as LockManager);
+  return lock;
+}
+
 async function openManagement(keySet = false) {
   vi.useFakeTimers({ now: 1_800_000_000_000 });
-  const server = { serverId: 'server', deviceId: 'computer' };
+  const server = { serverId: 'server', deviceId: 'computer', serverName: 'Home' };
   const snapshot = { status: 'connected', server, revision: 1 };
   const submit = vi.fn(async (params: { stage?: string }) => {
     if (params.stage && keySet) return offer.result;
     return { ok: true };
   });
-  const call = vi.fn(async (method: string, params: { stage?: string }) => {
+  const call = vi.fn(async (method: string, params: { stage?: string }): Promise<unknown> => {
     switch (method) {
-      case 'settings.get': return { concurrency: 2, autoBackup: false, autoUpdate: false, backupKeySet: keySet };
+      case 'settings.get': return { concurrency: 2, autoBackup: false, autoUpdate: false, backupKeySet: keySet, undoRestoreAt: 1000 };
       case 'storage.usage': return { conversations: [], backups: 0, cloudFolders: 0, freeBytes: 100 };
       case 'update.status': return { state: 'available', toVersion: '1.1' };
       case 'backup.setKey': return submit(params);
+      case 'backup.create': return { id: 'manual', sha256: 'a'.repeat(64) };
+      case 'backup.saved': case 'backup.autoSet': case 'backup.undoRestore': return { ok: true };
+      case 'backup.list': return { items: [] };
       default: throw new Error('Unexpected request ' + method);
     }
   });
   const connection = { call, getSnapshot: () => snapshot, onEvent: () => () => {} } as unknown as CloudConnection;
-  const cloud = vi.fn(async (_action: string): Promise<{ ok: true; value: unknown }> => ({ ok: true, value: null }));
+  const cloud = vi.fn(async (action: string): Promise<{ ok: true; value: unknown } | { ok: false; error: { code: string; message: string } }> =>
+    ({ ok: true, value: action === 'backup.receive' ? { name: 'archive', path: '/chosen' } : null }));
   vi.stubGlobal('__ABU_SHELL__', { cloud });
+  const lock = mockBackupLocks();
   const view = render(<DesignSystemProvider>{null}</DesignSystemProvider>);
   const show = async () => {
     await act(async () => {
@@ -86,7 +99,7 @@ async function openManagement(keySet = false) {
     });
   };
   const close = () => {
-    act(() => useSettingsStore.getState().closeSystemSettings());
+    act(() => { useSettingsStore.getState().closeSystemSettings(); });
     view.rerender(<DesignSystemProvider>{null}</DesignSystemProvider>);
   };
   await show();
@@ -96,7 +109,11 @@ async function openManagement(keySet = false) {
     fireEvent.change(field, { target: { value: 'replacement password' } });
     fireEvent.submit(field.closest('form')!);
   };
-  return { submit, cloud, call, snapshot, close, show, save, m };
+  const start = (kind: 'manual' | 'automatic') => {
+    fireEvent.click(kind === 'manual' ? screen.getByRole('button', { name: m.createBackup }) : screen.getByRole('switch', { name: m.autoBackup }));
+    if (!keySet) answerPassword('replacement password');
+  };
+  return { submit, cloud, call, snapshot, close, show, save, start, lock, m };
 }
 
 function answerPassword(value: string) {
@@ -106,12 +123,131 @@ function answerPassword(value: string) {
 }
 
 describe('backup operations across settings windows', () => {
+  const choice = { ok: true, value: { path: '/chosen', token: 'destination' } } as const;
+  describe.each(['manual', 'automatic'] as const)('%s backup', kind => {
+    it('chooses the destination before calculation and clears the visible draft on success', async () => {
+      const { cloud, start, submit, call, m } = await openManagement();
+      const worker = holdWorker();
+      const field = screen.getByLabelText(m.password);
+      fireEvent.change(field, { target: { value: 'visible draft' } });
+      fireEvent.click(screen.getByRole('button', { name: m.showPassword }));
+      expect(field).toHaveAttribute('type', 'text');
+      cloud.mockResolvedValueOnce(choice);
+      start(kind);
+      await worker.wait();
+      expect.soft(cloud).toHaveBeenCalledWith('backup.choose', expect.anything());
+      expect(submit).not.toHaveBeenCalled();
+      await worker.finish();
+      expect(call.mock.calls.map(([method]) => method).filter(method => method.startsWith('backup.'))).toEqual([
+        'backup.setKey', ...(kind === 'manual' ? ['backup.create', 'backup.saved'] : ['backup.autoSet', 'backup.list']),
+      ]);
+      expect.soft(screen.getByLabelText(m.password)).toHaveValue('');
+      expect(screen.getByLabelText(m.password)).toHaveAttribute('type', 'password');
+    });
+
+    it.each([true, false])('discards a choice after closing and reopening settings (key set: %s)', async keySet => {
+      const { cloud, start, submit, close, show, call, m } = await openManagement(keySet);
+      let finish!: () => void;
+      cloud.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve(choice); }));
+      start(kind);
+      await vi.waitFor(() => expect(cloud).toHaveBeenCalledOnce());
+      close();
+      await show();
+      await act(async () => { finish(); });
+      expect.soft(submit).not.toHaveBeenCalled();
+      expect.soft(call.mock.calls.filter(([method]) => method.startsWith('backup.'))).toEqual([]);
+      expect(useToastStore.getState().toasts.map(t => t.title)).toEqual(keySet ? [] : [m.passwordSetupCancelled]);
+    });
+
+    it.each(['revision', 'device', 'server'] as const)('checks the %s when the picker returns', async change => {
+      const { cloud, start, snapshot, call, m } = await openManagement(true);
+      cloud.mockImplementationOnce(async () => {
+        if (change === 'revision') snapshot.revision++;
+        if (change === 'device') snapshot.server = { ...snapshot.server, deviceId: 'second' };
+        if (change === 'server') snapshot.server = { ...snapshot.server, serverId: 'second' };
+        return choice;
+      });
+      await act(async () => { start(kind); });
+      expect(call.mock.calls.filter(([method]) => method.startsWith('backup.'))).toEqual([]);
+      expect(screen.getByRole('alert')).toHaveTextContent(kind === 'manual' ? m.backupFailed : m.autoBackupSettingFailed);
+    });
+
+    it('reports cancellation of the location after password confirmation once', async () => {
+      const { cloud, start, submit, m } = await openManagement();
+      start(kind);
+      await vi.waitFor(() => expect(cloud).toHaveBeenCalledOnce());
+      expect.soft(submit).not.toHaveBeenCalled();
+      expect(useToastStore.getState().toasts).toMatchObject([{ title: m.passwordSetupCancelled }]);
+    });
+  });
+
+  it.each([true, false])('checks the connection inside the automatic backup lock (key set: %s)', async keySet => {
+    const { cloud, lock, snapshot, start, call } = await openManagement(keySet);
+    cloud.mockResolvedValueOnce(choice);
+    lock.mockImplementationOnce(async (_name, action) => { snapshot.revision++; return action(); });
+    start('automatic');
+    await vi.waitFor(() => expect(lock).toHaveBeenCalledWith('abu-backup-copy:server:computer', expect.any(Function)));
+    expect(call.mock.calls.filter(([method]) => method.startsWith('backup.'))).toEqual([]);
+    expect(localStorage.getItem('abu-backup-copy:server:computer')).toBeNull();
+  });
+
+  it('discards a choice when settings close while waiting for the automatic backup lock', async () => {
+    const { cloud, lock, start, close, call, m } = await openManagement();
+    cloud.mockResolvedValueOnce(choice);
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    lock.mockImplementationOnce(async (_name, action) => { await gate; return action(); });
+    start('automatic');
+    await vi.waitFor(() => expect(lock).toHaveBeenCalledOnce());
+    close();
+    await act(async () => { release(); });
+    expect.soft(call.mock.calls.filter(([method]) => method.startsWith('backup.'))).toEqual([]);
+    expect(useToastStore.getState().toasts).toMatchObject([{ title: m.passwordSetupCancelled }]);
+  });
+
+  it('rechecks the connection between key installation and backup creation', async () => {
+    const { cloud, submit, start, snapshot, call, m } = await openManagement();
+    cloud.mockResolvedValueOnce(choice);
+    submit.mockImplementationOnce(async () => { snapshot.revision++; return { ok: true }; });
+    start('manual');
+    await vi.waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(m.backupFailed));
+    expect(call).not.toHaveBeenCalledWith('backup.create', expect.anything());
+  });
+
+  it.each(['closed', 'reconnected', 'paired elsewhere'] as const)('counts a backup whose file is in place as made (%s)', async change => {
+    const { cloud, start, snapshot, close, call } = await openManagement(true);
+    cloud.mockResolvedValueOnce(choice).mockImplementationOnce(async () => {
+      if (change === 'closed') close();
+      else snapshot.revision++;
+      if (change === 'paired elsewhere') snapshot.server = { ...snapshot.server, serverId: 'second' };
+      return { ok: true, value: { name: 'archive', path: '/chosen' } };
+    });
+    await act(async () => { start('manual'); });
+    expect(cloud).toHaveBeenCalledWith('backup.receive', expect.anything());
+    // The report goes to the server that made the backup; with another one paired it waits for that server.
+    expect(call.mock.calls.filter(([method]) => method === 'backup.saved')).toHaveLength(change === 'paired elsewhere' ? 0 : 1);
+    expect(localStorage.getItem('abu-backup-saved-pending:server:computer')).toBe(change === 'paired elsewhere' ? '["manual"]' : null);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(useToastStore.getState().toasts).toEqual([]);
+  });
+
+  it('checks the connection after confirmation before undoing a restore', async () => {
+    const { call, snapshot, m } = await openManagement(true);
+    fireEvent.click(screen.getByRole('button', { name: m.undoRestore }));
+    snapshot.revision++;
+    await act(async () => {
+      fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: m.undoRestore }));
+    });
+    expect(call).not.toHaveBeenCalledWith('backup.undoRestore', expect.anything());
+    expect(screen.getByRole('alert')).toHaveTextContent(m.restoreFailed);
+  });
+
   it('ends a change on close and accepts another save if settings reopen during the fade', async () => {
     const { submit, show, save, m } = await openManagement(true);
     const worker = holdWorker();
     save();
     await worker.wait();
-    act(() => useSettingsStore.getState().closeSystemSettings());
+    act(() => { useSettingsStore.getState().closeSystemSettings(); });
     await show();
     await worker.finish();
     expect(submit).not.toHaveBeenCalled();
@@ -143,6 +279,19 @@ describe('backup operations across settings windows', () => {
     expect(restore).not.toHaveAttribute('aria-disabled');
   });
 
+  it('names the original server when a save succeeds after pairing a different device', async () => {
+    const { submit, snapshot, show, save, m } = await openManagement();
+    let finish!: () => void;
+    submit.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({ ok: true }); }));
+    save();
+    await vi.waitFor(() => expect(submit).toHaveBeenCalledOnce());
+    snapshot.server = { ...snapshot.server, deviceId: 'replacement' };
+    await show();
+    await act(async () => { finish(); });
+    expect(screen.queryByText(m.passwordSet)).toBeNull();
+    expect(useToastStore.getState().toasts).toMatchObject([{ title: m.passwordSaved, message: 'Home' }]);
+  });
+
   it('finishes one direct save across reopening and updates the new window', async () => {
     const { submit, cloud, close, show, save, m } = await openManagement();
     const worker = holdWorker();
@@ -172,6 +321,7 @@ describe('backup operations across settings windows', () => {
     const unsubscribe = useToastStore.subscribe(toast);
     if (kind === 'change') save();
     else {
+      cloud.mockResolvedValueOnce(choice);
       fireEvent.click(kind === 'manual' ? screen.getByRole('button', { name: m.createBackup }) : screen.getByRole('switch', { name: m.autoBackup }));
       answerPassword('replacement password');
     }
@@ -180,7 +330,7 @@ describe('backup operations across settings windows', () => {
     await worker.finish();
     unsubscribe();
     expect.soft(submit).not.toHaveBeenCalled();
-    expect.soft(cloud).not.toHaveBeenCalled();
+    expect.soft(cloud).toHaveBeenCalledTimes(kind === 'change' ? 0 : 1);
     expect(toast).toHaveBeenCalledOnce();
     expect(useToastStore.getState().toasts[0].title).toBe(kind === 'change'
       ? '备份密码没有更改，可以在「设置 → 云端」里重新更改。'
@@ -204,12 +354,15 @@ describe('backup operations across settings windows', () => {
     expect(useToastStore.getState().toasts[0].title).toBe('The backup password was not changed. Try again in Settings → Cloud.');
   });
 
-  it('closes before the first Save without any notification', async () => {
+  it('reports closing settings at the first password prompt and leaves explicit cancellation silent', async () => {
     const { submit, close, m } = await openManagement();
+    fireEvent.click(screen.getByRole('switch', { name: m.autoBackup }));
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: getI18n().common.cancel })); });
+    expect(useToastStore.getState().toasts).toEqual([]);
     fireEvent.click(screen.getByRole('button', { name: m.createBackup }));
     await act(async () => { close(); });
     expect(submit).not.toHaveBeenCalled();
-    expect(useToastStore.getState().toasts).toEqual([]);
+    expect(useToastStore.getState().toasts).toMatchObject([{ title: m.passwordSetupCancelled }]);
   });
 
   it.each(['offline', 'reconnected', 'paired elsewhere'] as const)('refuses a save after the connection changed during calculation (%s)', async change => {
@@ -225,11 +378,16 @@ describe('backup operations across settings windows', () => {
       snapshot.status = 'connected';
       snapshot.revision++;
     }
-    if (change === 'paired elsewhere') snapshot.server = { serverId: 'other', deviceId: 'computer' };
+    if (change === 'paired elsewhere') snapshot.server = { serverId: 'other', deviceId: 'computer', serverName: 'Office' };
     await show();
     if (change === 'reconnected') expect.soft(screen.getByRole('button', { name: m.createBackup })).toBeDisabled();
     await worker.finish();
     expect.soft(submit).not.toHaveBeenCalled();
+    if (change === 'paired elsewhere') {
+      expect.soft(screen.queryByRole('alert')).toBeNull();
+      expect(useToastStore.getState().toasts).toMatchObject([{ title: m.passwordSaveFailed, message: 'Home' }]);
+      return;
+    }
     expect(screen.queryByRole('alert')?.textContent).toBe('备份密码没有保存，请重试。');
     expect(useToastStore.getState().toasts).toEqual([]);
   });
@@ -246,12 +404,47 @@ describe('backup operations across settings windows', () => {
     await worker.finish();
     await vi.waitFor(() => expect(useToastStore.getState().toasts).toMatchObject([{
       title: reconnect ? 'The backup password could not be changed. Try again.' : m.passwordSaved,
+      message: 'Home',
     }]));
     expect(submit).toHaveBeenCalledTimes(reconnect ? 1 : 2);
   });
 });
 
 describe('backup password diagnostics', () => {
+  it('keeps the host error code and excludes both paths from the renderer diagnostic', async () => {
+    const { cloud, start, m } = await openManagement(true);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const path = '/Users/private-user/client-records/staging.partial';
+    const dest = '/Users/other-user/archive/sensitive.abubackup';
+    const dispatch = async () => { throw Object.assign(new Error(`rename '${path}' -> '${dest}'`), { path, dest, code: 'EIO' }); };
+    const { cloudReply } = await vi.importActual<{
+      cloudReply(host: { dispatch: typeof dispatch }, payload: { action: string }): ReturnType<typeof cloud>;
+    }>('../../../electron/cloud/linkHost.cjs');
+    cloud.mockResolvedValueOnce({ ok: true, value: { token: 'destination', path: dest } });
+    cloud.mockResolvedValueOnce(await cloudReply({ dispatch }, { action: 'backup.receive' }));
+    await act(async () => { start('manual'); });
+    expect(screen.getByRole('alert')).toHaveTextContent(m.backupFailed);
+    expect(warn).toHaveBeenCalledWith(expect.any(String), expect.stringContaining('EIO'));
+    expect(JSON.stringify(warn.mock.calls)).not.toMatch(/private-user|other-user|client-records|archive|staging|sensitive/);
+  });
+
+  it.each(['zh-CN', 'en-US'] as const)('distinguishes local file errors from server space in %s', async locale => {
+    setLanguage(locale);
+    const { cloud, start, m, call } = await openManagement(true);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const errors = getI18n().diagnostic.errMap;
+    for (const [code, message] of [['ENOSPC', errors.permDiskFull], ['EACCES', errors.permOSDenied], ['EPERM', errors.permOSDenied]]) {
+      cloud.mockResolvedValueOnce({ ok: false, error: { code, message: 'Host diagnostic' } });
+      await act(async () => { start('manual'); });
+      expect.soft(screen.getByRole('alert').textContent).toBe(message);
+    }
+    cloud.mockResolvedValueOnce({ ok: true, value: { token: 'destination', path: '/chosen' } });
+    call.mockRejectedValueOnce(new CloudRpcError(RpcErrorCode.invalidParams, '服务器剩余空间不足'));
+    await act(async () => { start('manual'); });
+    expect(screen.getByRole('alert')).toHaveTextContent(m.backupSpaceInsufficient);
+    expect(warn).not.toHaveBeenCalled();
+  });
+
   it.each([
     ['zh-CN', '任务正在修改文件夹，请稍后重试'],
     ['en-US', 'A task is changing the folder. Try again later.'],
@@ -334,7 +527,7 @@ describe('cloud management settings', () => {
         createdAt, sequence: 1, size: 1000 } }));
     const call = vi.fn();
     const connection = { call } as unknown as CloudConnection;
-    render(<DesignSystemProvider><CloudManagement connection={connection} server={{ serverId: 's', deviceId: 'd' }}
+    render(<DesignSystemProvider><CloudManagement connection={connection} server={{ serverId: 's', deviceId: 'd', serverName: 'Home' }}
       revision={1} connected={false} /></DesignSystemProvider>);
     const date = new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'numeric' }).format(createdAt);
     expect(screen.getByText(/这台电脑上的备份/)).toHaveTextContent(date);
@@ -359,7 +552,7 @@ describe('cloud management settings', () => {
       getSnapshot: () => ({ status: 'connected', revision: 1, server: { serverId: 's', deviceId: 'd' } }),
     } as unknown as CloudConnection;
     await act(async () => {
-      render(<DesignSystemProvider><CloudManagement connection={connection} server={{ serverId: 's', deviceId: 'd' }} revision={1} /></DesignSystemProvider>);
+      render(<DesignSystemProvider><CloudManagement connection={connection} server={{ serverId: 's', deviceId: 'd', serverName: 'Home' }} revision={1} /></DesignSystemProvider>);
     });
     expect(screen.getByText('超过这个数量的新任务会自动排队。建议每 2 核 4 GB 内存设为 1。')).toBeVisible();
     const count = screen.getByRole('spinbutton');
@@ -451,7 +644,7 @@ describe('cloud management settings', () => {
       getSnapshot: () => ({ status: 'connected', revision: 1, server: { serverId: 's', deviceId: 'd' } }),
     } as unknown as CloudConnection;
     await act(async () => {
-      render(<DesignSystemProvider><CloudManagement connection={connection} server={{ serverId: 's', deviceId: 'd' }} revision={1} /></DesignSystemProvider>);
+      render(<DesignSystemProvider><CloudManagement connection={connection} server={{ serverId: 's', deviceId: 'd', serverName: 'Home' }} revision={1} /></DesignSystemProvider>);
     });
     fireEvent.change(screen.getByLabelText(m.password), { target: { value: 'replacement password' } });
     const change = screen.getByRole('button', { name: m.changePassword });
@@ -469,6 +662,8 @@ describe('cloud management settings', () => {
   });
 
   function renderRestore(encryptedIdentity: Uint8Array, receiptEpoch?: string, disconnectAfterReply = false) {
+    const server = { serverId: 'server', deviceId: 'device', serverName: 'Home' };
+    const snapshot = { status: 'connected', revision: 1, server };
     const cloud = vi.fn(async (action: string) => ({ ok: true, value: action === 'backup.open' ? {
       token: 'restore-token', clientRequestId: '00000000-0000-4000-8000-000000000002', path: '/chosen.abubackup', sha256: 'a'.repeat(64), size: 1024,
       commitRequestId: '00000000-0000-4000-8000-000000000003',
@@ -491,11 +686,45 @@ describe('cloud management settings', () => {
       throw new Error(method);
     });
     const connection = { call, onEvent: () => () => {},
+      getSnapshot: () => snapshot,
       connectionClock: () => connected ? { hello: { dataEpoch: 'current' } } : null,
     } as unknown as CloudConnection;
-    render(<DesignSystemProvider><CloudManagement connection={connection} server={{ serverId: 'server', deviceId: 'device' }} revision={1} /></DesignSystemProvider>);
-    return { cloud, call, refuse: (message: string) => { reason = message; } };
+    render(<DesignSystemProvider><CloudManagement connection={connection} server={server} revision={1} /></DesignSystemProvider>);
+    return { cloud, call, snapshot, refuse: (message: string) => { reason = message; } };
   }
+
+  it.each(['unlock', 'upload'] as const)('stops a restore if the connection changes during %s', async stage => {
+    vi.useFakeTimers({ now: 1_800_000_000_000 });
+    const key = await createBackupKey('original password', 10);
+    const { cloud, call, snapshot } = await act(async () => renderRestore(base64ToUint8Array(key.identityFile)));
+    const m = getI18n().cloud.management;
+    const worker = holdWorker('unlock');
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: m.restore })); });
+    answerPassword('original password');
+    await worker.wait();
+    if (stage === 'unlock') snapshot.revision++;
+    else cloud.mockImplementationOnce(async () => { snapshot.revision++; return { ok: true, value: null }; });
+    await worker.finish();
+    expect(cloud).toHaveBeenCalledWith('backup.close', expect.anything());
+    expect(call.mock.calls.filter(([name]) => name === 'backup.restore').map(([, params]) => params?.stage))
+      .toEqual(stage === 'unlock' ? [] : ['prepare']);
+    expect(screen.getByRole('alert')).toHaveTextContent(m.restoreFailed);
+  });
+
+  it.each(['unlock', 'upload'] as const)('finishes a restore whose password was given when settings close during %s', async stage => {
+    vi.useFakeTimers({ now: 1_800_000_000_000 });
+    const key = await createBackupKey('original password', 10);
+    const { cloud, call } = await act(async () => renderRestore(base64ToUint8Array(key.identityFile)));
+    const worker = holdWorker('unlock');
+    const close = () => { act(() => { useSettingsStore.getState().closeSystemSettings(); }); };
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: getI18n().cloud.management.restore })); });
+    answerPassword('original password');
+    await worker.wait();
+    if (stage === 'unlock') close();
+    else cloud.mockImplementationOnce(async () => { close(); return { ok: true, value: null }; });
+    await worker.finish();
+    expect(call.mock.calls.filter(([name]) => name === 'backup.restore').map(([, params]) => params?.stage)).toEqual(['prepare', 'commit']);
+  });
 
   it.each([
     ['zh-CN', false, '云端数据已更改，无法确认这次恢复是否成功。请重新选择备份并重试。'],
@@ -619,7 +848,7 @@ describe('cloud management settings', () => {
       }
     });
     const connection = { call, onEvent: () => () => {} } as unknown as CloudConnection;
-    render(<DesignSystemProvider><CloudManagement connection={connection} server={{ serverId: 'server', deviceId: 'device' }} revision={1} /></DesignSystemProvider>);
+    render(<DesignSystemProvider><CloudManagement connection={connection} server={{ serverId: 'server', deviceId: 'device', serverName: 'Home' }} revision={1} /></DesignSystemProvider>);
     expect(await screen.findByText('整理周报')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '从备份恢复' })).toBeInTheDocument();
     const start = await screen.findByRole('button', { name: '更新云端' });
@@ -645,8 +874,9 @@ describe('cloud management settings', () => {
         default: throw new Error(method);
       }
     });
-    const connection = { call, onEvent: () => () => {} } as unknown as CloudConnection;
-    const view = render(<DesignSystemProvider><CloudManagement connection={connection} server={{ serverId: 'server', deviceId: 'device' }} revision={1} /></DesignSystemProvider>);
+    const server = { serverId: 'server', deviceId: 'device', serverName: 'Home' };
+    const connection = { call, onEvent: () => () => {}, getSnapshot: () => ({ server, revision: 1, status: 'connected' }) } as unknown as CloudConnection;
+    const view = render(<DesignSystemProvider><CloudManagement connection={connection} server={server} revision={1} /></DesignSystemProvider>);
     const undo = await screen.findByRole('button', { name: '撤销恢复' });
     await waitFor(() => expect(undo).toBeEnabled());
     fireEvent.click(undo);
@@ -662,7 +892,9 @@ describe('cloud management settings', () => {
     fireEvent.click(within(await screen.findByRole('alertdialog', { name: '撤销恢复？' })).getByRole('button', { name: '撤销恢复' }));
     await waitFor(() => expect(call).toHaveBeenCalledWith('backup.undoRestore', { clientRequestId: expect.any(String) }));
     undoable = false;
-    view.rerender(<DesignSystemProvider><CloudManagement connection={connection} server={{ serverId: 'server', deviceId: 'device' }} revision={2} /></DesignSystemProvider>);
+    await act(async () => {
+      view.rerender(<DesignSystemProvider><CloudManagement connection={connection} server={server} revision={2} /></DesignSystemProvider>);
+    });
     await waitFor(() => expect(screen.queryByRole('button', { name: '撤销恢复' })).not.toBeInTheDocument());
     expect(screen.getByRole('button', { name: '从备份恢复' })).toBeInTheDocument();
   });
@@ -679,11 +911,14 @@ describe('cloud management settings', () => {
       }
     });
     const connection = { call, onEvent: () => () => {} } as unknown as CloudConnection;
-    const view = render(<DesignSystemProvider><CloudManagement connection={connection} server={{ serverId: 'server', deviceId: 'device' }} revision={1} /></DesignSystemProvider>);
+    const server = { serverId: 'server', deviceId: 'device', serverName: 'Home' };
+    const view = render(<DesignSystemProvider><CloudManagement connection={connection} server={server} revision={1} /></DesignSystemProvider>);
     expect(await screen.findByText('云端有新版本')).toBeInTheDocument();
     expect(screen.getByText('新版本没有下载完成，请稍后再试。 无法确认是否有新版本')).toBeInTheDocument();
     update = { state: 'idle', stale: true };
-    view.rerender(<DesignSystemProvider><CloudManagement connection={connection} server={{ serverId: 'server', deviceId: 'device' }} revision={2} /></DesignSystemProvider>);
+    await act(async () => {
+      view.rerender(<DesignSystemProvider><CloudManagement connection={connection} server={server} revision={2} /></DesignSystemProvider>);
+    });
     expect(await screen.findByText('无法确认是否有新版本')).toBeInTheDocument();
     expect(screen.queryByText('云端有新版本')).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: '更新云端' })).not.toBeInTheDocument();
@@ -691,10 +926,8 @@ describe('cloud management settings', () => {
 
   it('records the chosen backup directory on this device and enables automatic backups on the server', async () => {
     setLanguage('en-US');
-    vi.stubGlobal('navigator', Object.create(navigator, {
-      locks: { value: { request: async (_name: string, action: () => Promise<void>) => action() } },
-    }));
-    const server = { serverId: 'server', deviceId: 'computer' };
+    mockBackupLocks();
+    const server = { serverId: 'server', deviceId: 'computer', serverName: 'Home' };
     const cloud = vi.fn(async (_action: string, params: { mode: string }) =>
       ({ ok: true, value: params.mode === 'auto' ? { token: 'selected', path: '/chosen' } : null }));
     vi.stubGlobal('__ABU_SHELL__', { cloud });
@@ -708,7 +941,7 @@ describe('cloud management settings', () => {
         default: throw new Error(method);
       }
     });
-    const connection = { call, onEvent: () => () => {}, getSnapshot: () => ({ server }) } as unknown as CloudConnection;
+    const connection = { call, onEvent: () => () => {}, getSnapshot: () => ({ server, status: 'connected', revision: 1 }) } as unknown as CloudConnection;
     render(<DesignSystemProvider><CloudManagement connection={connection} server={server} revision={1} /></DesignSystemProvider>);
     const automatic = await screen.findByRole('switch', { name: 'Automatic backups' });
     await waitFor(() => expect(automatic).toBeEnabled());

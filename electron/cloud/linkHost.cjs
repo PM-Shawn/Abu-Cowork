@@ -492,11 +492,11 @@ function createCloudHost(options) {
   }
 
   /** `sender` is the WebContents that asked; a takeover's screen stream belongs to it. */
-  async function dispatch(action, request = {}, sender = null) {
+  async function dispatch(action, request = {}, sender = null, privatePaths) {
     if (action.startsWith('backup.')) {
       const server = readServer();
       if (!server || request.serverId !== server.serverId) throw hostError('invalid', 'Unknown paired server');
-      return backups.dispatch(action, request, server);
+      return backups.dispatch(action, request, server, privatePaths);
     }
     switch (action) {
       case 'localStep.lookup':
@@ -541,7 +541,7 @@ function createCloudHost(options) {
           takeovers().assertInput(message.params.transferId, message.params.input);
         }
         const beforeWrite = message.method === 'backup.restore' && message.params.stage === 'prepare'
-          ? server => backups.markRestoreSent(server, message.params.clientRequestId) : undefined;
+          ? server => backups.markRestoreSent(server, message.params.clientRequestId, privatePaths) : undefined;
         return links().send(request.linkId, request.line, beforeWrite);
       }
       case 'link.read': return links().read(request.linkId);
@@ -634,30 +634,39 @@ function createCloudHost(options) {
   return { dispatch, dispose };
 }
 
+function fileFailureText(error, privatePaths) {
+  const { redactFailureText } = require('../generated/mediaRuntime.cjs');
+  let message = error instanceof Error ? error.message : String(error);
+  const paths = [error?.path, error?.dest, ...privatePaths]
+    .filter(value => typeof value === 'string' && value.length).sort((a, b) => b.length - a.length);
+  // Remove even short paths before the diagnostic length limit can cut a path in two.
+  for (const value of paths) message = message.replaceAll(value, '[REDACTED]');
+  return redactFailureText(message, paths);
+}
+
 /**
  * Runs one `abu:cloud` request. Failures cross IPC as data: Electron drops the custom fields
  * (the code) of a rejected invoke, and the renderer tells an offline server from a fault by it.
  */
 async function cloudReply(cloudHost, payload, sender = null) {
   if (!payload || typeof payload.action !== 'string') throw new Error('Invalid cloud request');
+  const privatePaths = [];
   try {
-    return { ok: true, value: await cloudHost.dispatch(payload.action, payload.request || {}, sender) };
+    return { ok: true, value: await cloudHost.dispatch(payload.action, payload.request || {}, sender, privatePaths) };
   } catch (error) {
     if (payload.action === 'backup.open' && (error instanceof SyntaxError || error?.code?.startsWith('TAR_'))) {
       return { ok: false, error: { code: 'invalid', message: 'Invalid backup archive' } };
     }
     if (['library.snapshot', 'library.apply', 'bulk.upload'].includes(payload.action)) {
-      const { redactFailureText } = require('../generated/mediaRuntime.cjs');
-      const message = error instanceof Error ? error.message : String(error);
-      const paths = [error?.path, error?.dest].filter(value => typeof value === 'string');
-      console.error('[cloud]', payload.action, redactFailureText(message, paths));
+      console.error('[cloud]', payload.action, fileFailureText(error, privatePaths));
       return { ok: false, error: { code: 'libraryFileError', message: 'libraryFileError' } };
     }
     return {
       ok: false,
       error: {
         code: error && typeof error.code === 'string' ? error.code : 'unknown',
-        message: error instanceof Error ? error.message : String(error),
+        message: payload.action.startsWith('backup.') || privatePaths.length ? fileFailureText(error, privatePaths)
+          : error instanceof Error ? error.message : String(error),
       },
     };
   }

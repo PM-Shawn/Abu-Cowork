@@ -4,6 +4,7 @@ import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createCloudHost } from '../../../electron/cloud/linkHost.cjs';
+import { createPickedLocations } from '../../../electron/cloud/pickedLocations.cjs';
 import { createUploadRecords } from '../../../electron/cloud/uploadRecords.cjs';
 import { filePublisher, sha, startDeskApp, startDeskServer, type DeskApp, type DeskServer } from '@/test/cloudDesktop';
 import { createConversationPaths } from '@/core/session/conversationPaths';
@@ -119,6 +120,46 @@ describe('folders a write-back may change', () => {
 
     expect(await writeBackPending(app.writeBackDeps())).toEqual([expect.objectContaining({ status: 'done', root: elsewhere })]);
     expect(await fs.readFile(path.join(elsewhere, 'report.txt'), 'utf8')).toBe('cloud');
+  });
+
+  it('writes back the other pending conversations, and shows each, when one cannot be written into its folder', async () => {
+    const blocked = await server.task({ base: {}, files: { '资料/report.docx': 'cloud' } });
+    const other = await server.task({ base: {}, files: { 'report.txt': 'cloud' } });
+    // The folder 「资料」 of the first conversation's folder became a file.
+    await fs.writeFile(path.join(local, '资料'), 'a file');
+    app = startDeskApp(server, { appData: path.join(server.dir, 'app'), chooseFolder: async (title) => title === blocked.conversationId ? local : elsewhere });
+    await chooseWriteBackFolder(app.deps, blocked.conversationId, blocked.conversationId);
+    await chooseWriteBackFolder(app.deps, other.conversationId, other.conversationId);
+
+    const shown: unknown[] = [];
+    await expect(writeBackPending(app.writeBackDeps(), (result) => shown.push(result))).rejects.toMatchObject({ code: 'blocked' });
+    expect(shown).toEqual([expect.objectContaining({ status: 'done', conversationId: other.conversationId, root: elsewhere })]);
+    expect(await fs.readFile(path.join(elsewhere, 'report.txt'), 'utf8')).toBe('cloud');
+    expect(await fs.readFile(path.join(local, '资料'), 'utf8')).toBe('a file');
+  });
+
+  it.skipIf(process.platform === 'win32')('leaves in the cloud a link that would lead through a link made here since the upload, and writes the other results', async () => {
+    const task = await server.task({ base: { 'docs/report.txt': 'report' }, files: { 'docs/report.txt': 'report', 'z.txt': 'cloud' } });
+    await fs.symlink('docs/report.txt', path.join(task.root, 'a-link'));
+    // Here 「docs」 became a link to another folder of the same folder.
+    await fs.mkdir(path.join(local, 'other'));
+    await fs.writeFile(path.join(local, 'other', 'report.txt'), 'report');
+    await fs.symlink('other', path.join(local, 'docs'));
+    app = startDeskApp(server, { appData: path.join(server.dir, 'app'), chooseFolder: async () => local });
+    await chooseWriteBackFolder(app.deps, task.conversationId, CHOOSE);
+
+    const result = await writeBack(app.writeBackDeps(), task.conversationId, local);
+
+    expect(result).toMatchObject({
+      status: 'done',
+      applied: expect.arrayContaining([{ path: 'a-link', outcome: 'skipped' }, { path: 'z.txt', outcome: 'written', newSha256: sha('cloud') }]),
+      excluded: [{ name: 'a-link', reason: 'linkOutside' }],
+    });
+    expect(await fs.readFile(path.join(local, 'z.txt'), 'utf8')).toBe('cloud');
+    expect(fsSync.existsSync(path.join(local, 'a-link'))).toBe(false);
+    expect(await fs.readlink(path.join(local, 'docs'))).toBe('other');
+    // The receipt was taken: the next write-back has nothing left to write.
+    expect(await writeBackPending(app.writeBackDeps())).toEqual([]);
   });
 
   it('writes every result into a newly selected directory at the same path before sending a receipt', async () => {
@@ -559,6 +600,7 @@ describe('what the app left in a folder when it stopped', () => {
       native, dataDir, libraryRoot, appDataDir: path.join(server.dir, 'app'), publisher: filePublisher(),
       secrets: { get: () => Buffer.alloc(32, 1).toString('base64'), set: () => {} },
       trash: async () => { throw new Error('No undo expected'); }, chooseFolder: async () => null,
+      picked: createPickedLocations(dataDir),
     });
     try {
       expect((await fs.readdir(local)).sort()).toEqual([path.basename(hidden), path.basename(staging), 'report.txt'].sort());

@@ -54,18 +54,20 @@ function createBackupHost(dataDir, links, dialogs) {
   });
   // Older records have no send marker and may already have a receipt on the server.
   const pendingRestores = z.array(prepareRecord.extend({ commitRequestId: z.uuid(), sent: z.boolean().optional() }));
-  function readRestores() {
+  function readRestores(privatePaths) {
+    privatePaths.push(restoreRecord);
     if (!fs.existsSync(restoreRecord)) return [];
     const saved = JSON.parse(fs.readFileSync(restoreRecord, 'utf8'));
     if (Array.isArray(saved)) return pendingRestores.parse(saved);
     // Upgrade a pending upload saved before the desktop kept both IDs.
     const entries = [{ ...prepareRecord.parse(saved), commitRequestId: randomUUID(), sent: true }];
-    saveRestores(entries);
+    saveRestores(entries, privatePaths);
     return entries;
   }
-  function saveRestores(entries) {
+  function saveRestores(entries, privatePaths) {
     if (!entries.length) return fs.rmSync(restoreRecord);
     const stage = restoreRecord + '.' + randomUUID();
+    privatePaths.push(stage);
     const fd = fs.openSync(stage, 'wx', 0o600);
     let saved = false;
     try {
@@ -79,37 +81,41 @@ function createBackupHost(dataDir, links, dialogs) {
       if (!saved) fs.rmSync(stage, { force: true });
     }
   }
-  function restoreRequest({ serverId, deviceId }, sha256) {
-    const entries = readRestores();
+  function restoreRequest({ serverId, deviceId }, sha256, privatePaths) {
+    const entries = readRestores(privatePaths);
     const previous = entries.find(entry => entry.serverId === serverId && entry.deviceId === deviceId && entry.sha256 === sha256);
     if (previous) return previous;
     const entry = { serverId, deviceId, sha256, clientRequestId: randomUUID(), commitRequestId: randomUUID(), sent: false };
-    saveRestores([...entries, entry]);
+    saveRestores([...entries, entry], privatePaths);
     return entry;
   }
-  function markRestoreSent({ serverId, deviceId }, clientRequestId) {
-    const entries = readRestores();
+  function markRestoreSent({ serverId, deviceId }, clientRequestId, privatePaths = []) {
+    const entries = readRestores(privatePaths);
     const pending = entries.find(entry => entry.serverId === serverId && entry.deviceId === deviceId && entry.clientRequestId === clientRequestId);
     if (!pending) throw new Error('Unknown restore request');
     if (pending.sent === true) return;
     pending.sent = true;
-    saveRestores(entries);
+    saveRestores(entries, privatePaths);
   }
   const dialog = () => dialogs ?? require('electron').dialog;
   const directoryRecord = (server, token) => path.join(dataDir, 'backup-directory-' + createHash('sha256')
     .update(JSON.stringify([server.serverId, server.deviceId, z.uuid().parse(token)])).digest('hex') + '.json');
   const copyRecord = (server, directory, name) => path.join(dataDir, 'backup-copy-' + createHash('sha256')
     .update(JSON.stringify([server.serverId, server.deviceId, directory, name])).digest('hex') + '.json');
-  async function directoryFor(server, token) {
-    const record = JSON.parse(await fsp.readFile(directoryRecord(server, token), 'utf8'));
-    if (record.token !== token || await fsp.realpath(record.directory) !== record.directory) throw new Error('Backup directory changed');
+  async function directoryFor(server, token, privatePaths) {
+    const recordPath = directoryRecord(server, token);
+    privatePaths.push(recordPath);
+    const record = JSON.parse(await fsp.readFile(recordPath, 'utf8'));
+    privatePaths.push(record.directory);
+    const changed = () => Object.assign(new Error('Backup directory changed'), { code: 'directoryChanged' });
+    if (record.token !== token || await fsp.realpath(record.directory) !== record.directory) throw changed();
     const stat = await fsp.stat(record.directory);
-    if (stat.dev !== record.dev || stat.ino !== record.ino) throw new Error('Backup directory changed');
+    if (stat.dev !== record.dev || stat.ino !== record.ino) throw changed();
     return record.directory;
   }
   return {
     markRestoreSent,
-    async dispatch(action, request, server) {
+    async dispatch(action, request, server, privatePaths = []) {
       const title = request.title;
       if (title !== undefined) z.string().max(200).parse(title);
       if (action === 'backup.choose') {
@@ -123,23 +129,27 @@ function createBackupHost(dataDir, links, dialogs) {
         if (request.mode !== 'auto') throw new Error('Invalid backup destination');
         const chosen = await dialog().showOpenDialog({ title, properties: ['openDirectory'] });
         if (chosen.canceled) return null;
+        privatePaths.push(chosen.filePaths[0]);
         const directory = await fsp.realpath(chosen.filePaths[0]);
+        privatePaths.push(directory);
         const { dev, ino } = await fsp.stat(directory);
         const record = directoryRecord(server, token);
         const stage = record + '.' + token;
+        privatePaths.push(stage, record);
         await fsp.writeFile(stage, JSON.stringify({ token, directory, dev, ino }), { flag: 'wx', mode: 0o600, flush: true });
         await fsp.rename(stage, record);
         return { token, path: directory };
       }
-      if (action === 'backup.receive') {
+      if (action === 'backup.receive' && request.verifyOnly !== true) {
         const transfer = require('../../protocol/src/index.ts').methods['backup.download'].result.parse(request.transfer);
         if (transfer.offset !== 0) throw new Error('Invalid backup download offset');
         const manual = destinations.get(request.token);
         if (manual && manual.serverId !== server.serverId) throw new Error('Unknown backup destination');
         destinations.delete(request.token);
-        const name = 'Abu-' + randomUUID() + '.abubackup';
-        const destination = manual?.path ?? path.join(await directoryFor(server, request.token), name);
+        const name = manual ? path.basename(manual.path) : ownedName.parse(request.name);
+        const destination = manual?.path ?? path.join(await directoryFor(server, request.token, privatePaths), name);
         const stage = path.join(path.dirname(destination), '.' + randomUUID() + '.partial');
+        privatePaths.push(destination, stage);
         const file = await fsp.open(stage, 'wx', 0o600);
         try {
           const hash = createHash('sha256');
@@ -159,17 +169,19 @@ function createBackupHost(dataDir, links, dialogs) {
           else {
             const { dev, ino } = await fsp.stat(stage);
             const receipt = copyRecord(server, path.dirname(destination), name);
+            privatePaths.push(receipt);
             await fsp.writeFile(receipt, JSON.stringify({ dev, ino, sha256: transfer.sha256.toLowerCase() }), { flag: 'wx', mode: 0o600, flush: true });
             await fsp.link(stage, destination);
           }
           return { name: path.basename(destination), path: destination };
         } finally { await fsp.rm(stage, { force: true }); }
       }
-      if (action === 'backup.remove') {
-        const directory = await directoryFor(server, request.token);
+      if (action === 'backup.remove' || action === 'backup.receive') {
+        const directory = await directoryFor(server, request.token, privatePaths);
         const name = ownedName.parse(request.name);
         const target = path.join(directory, name);
         const receipt = copyRecord(server, directory, name);
+        privatePaths.push(target, receipt);
         if (!fs.existsSync(receipt)) return;
         const saved = JSON.parse(await fsp.readFile(receipt, 'utf8'));
         const stat = fs.lstatSync(target, { throwIfNoEntry: false });
@@ -179,6 +191,7 @@ function createBackupHost(dataDir, links, dialogs) {
         const current = fs.lstatSync(target, { throwIfNoEntry: false });
         if (current?.ino === stat.ino && current.dev === stat.dev && current.ctimeMs === stat.ctimeMs &&
             hash.digest('hex') === saved.sha256) {
+          if (action === 'backup.receive') return { name, path: target };
           await fsp.unlink(target);
           await fsp.unlink(receipt);
         }
@@ -187,22 +200,24 @@ function createBackupHost(dataDir, links, dialogs) {
       if (action === 'backup.open') {
         const chosen = await dialog().showOpenDialog({ title, filters, properties: ['openFile'] });
         if (chosen.canceled) return null;
+        privatePaths.push(chosen.filePaths[0]);
         const file = await fsp.open(chosen.filePaths[0], 'r');
         const token = randomUUID();
         try {
           if (!(await file.stat()).isFile()) throw new Error('Expected a backup file');
           const metadata = await inspectArchive(file);
-          const pending = restoreRequest(server, metadata.sha256);
-          archives.set(token, { file, ...pending });
+          const pending = restoreRequest(server, metadata.sha256, privatePaths);
+          archives.set(token, { file, path: chosen.filePaths[0], ...pending });
           return { token, path: chosen.filePaths[0], clientRequestId: pending.clientRequestId, commitRequestId: pending.commitRequestId, ...metadata };
         } finally { if (!archives.has(token)) await file.close(); }
       }
       const archive = archives.get(request.token);
       if (!archive || archive.serverId !== server.serverId || archive.deviceId !== server.deviceId) throw new Error('Unknown restore file');
+      privatePaths.push(archive.path);
       if (action === 'backup.upload') {
         const header = require('../../protocol/src/index.ts').bulkHeaderSchema.parse(request.header);
         if (header.kind !== 'restore') throw new Error('Invalid restore transfer');
-        markRestoreSent(server, archive.clientRequestId);
+        markRestoreSent(server, archive.clientRequestId, privatePaths);
         const result = await links().upload(server, header, async () => archive.file, archive.sha256);
         if (!result.ok) throw new Error(result.reason === 'refused' ? result.error.message : result.reason);
         return;
@@ -212,10 +227,10 @@ function createBackupHost(dataDir, links, dialogs) {
       await archive.file.close();
       // Another selection may have sent this request while the password dialog was open.
       if (request.restored !== true && [...archives.values()].some(other => other.commitRequestId === archive.commitRequestId)) return;
-      const entries = readRestores();
+      const entries = readRestores(privatePaths);
       const remaining = entries.filter(entry => entry.commitRequestId !== archive.commitRequestId ||
         (request.restored !== true && entry.sent !== false));
-      if (remaining.length !== entries.length) saveRestores(remaining);
+      if (remaining.length !== entries.length) saveRestores(remaining, privatePaths);
     },
     async forget() {
       await this.close();

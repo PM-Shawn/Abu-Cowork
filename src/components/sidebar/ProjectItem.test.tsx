@@ -25,6 +25,8 @@ import type { Project } from '@/types/project';
 import type { ConversationMeta } from '@/core/session/conversationStorage';
 import { cloudConnection } from '@/core/cloud/connection';
 import { useHandoffStore } from '@/core/cloud/handoffStore';
+import { useCloudTaskStore } from '@/stores/cloudTaskStore';
+import { useCloudWaitingConversations } from '@/hooks/useConversationMove';
 
 const handoff = vi.hoisted(() => ({
   handoffToCloud: vi.fn(async (_id: string) => {}),
@@ -168,6 +170,7 @@ beforeEach(() => {
     loadConversation: vi.fn(() => Promise.resolve()),
     activeConversationId: null,
     conversations: {},
+    unreadResults: {},
     conversationIndex: {},
     loadFailures: {},
     setConversationProject: vi.fn(),
@@ -504,7 +507,7 @@ describe('ProjectItem — the project row\'s 更多操作', () => {
     renderItem([makeConv(0)]);
     await user.click(projectMore());
     await screen.findByRole('menu');
-    expect(screen.queryByRole('menuitem', { name: '删除会话' })).toBeNull();
+    expect(screen.queryByRole('menuitem', { name: '删除对话' })).toBeNull();
     expect(screen.getAllByRole('menu')).toHaveLength(1);
   });
 
@@ -769,10 +772,10 @@ describe('ProjectItem — a touch held on a task row', () => {
 
     expect(screen.getAllByRole('menu')).toHaveLength(1);
     expect(within(screen.getByRole('menu')).getAllByRole('menuitem').map((item) => item.textContent)).toEqual([
-      '重命名', '导出会话', '移出项目', '删除会话',
+      '重命名', '导出对话', '移出项目', '删除对话',
     ]);
 
-    await user.click(screen.getByRole('menuitem', { name: '删除会话' }));
+    await user.click(screen.getByRole('menuitem', { name: '删除对话' }));
     // The delete loads the cloud connection's code first, which no timer of this test measures.
     await act(() => vi.waitFor(() => expect(mocks.chat.deleteConversation).toHaveBeenCalledTimes(1)));
 
@@ -790,7 +793,8 @@ describe('ProjectItem — task rows', () => {
     expect(selected).toHaveClass('bg-fill-selected');
     const running = screen.getByText('对话1').closest('[role="button"]') as HTMLElement;
     expect(running).not.toHaveAttribute('aria-current');
-    expect(within(running).getByRole('status')).toHaveTextContent('执行中...');
+    expect(within(running).getByTitle('对话1')).toBeVisible();
+    expect(within(running).getByRole('status')).toHaveTextContent('运行中');
   });
 
   it('opens the row menu from 更多操作 without opening the task', async () => {
@@ -800,9 +804,9 @@ describe('ProjectItem — task rows', () => {
     const menu = await screen.findByRole('menu');
     expect(menu).toHaveAccessibleName('更多操作');
     expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual([
-      '重命名', '导出会话', '移出项目', '删除会话',
+      '重命名', '导出对话', '移出项目', '删除对话',
     ]);
-    expect(within(menu).getByRole('menuitem', { name: '删除会话' })).toHaveClass('text-danger');
+    expect(within(menu).getByRole('menuitem', { name: '删除对话' })).toHaveClass('text-danger');
     expect(mocks.chat.switchConversation).not.toHaveBeenCalled();
   });
 
@@ -823,7 +827,7 @@ describe('ProjectItem — task rows', () => {
     renderItem([makeConv(0), makeConv(1)]);
     const second = screen.getByText('对话1').closest('[role="button"]') as HTMLElement;
     await user.click(within(second).getByRole('button', { name: '更多操作' }));
-    await user.click(await screen.findByRole('menuitem', { name: '删除会话' }));
+    await user.click(await screen.findByRole('menuitem', { name: '删除对话' }));
     expect(mocks.chat.deleteConversation).toHaveBeenCalledWith('c1');
     expect(mocks.chat.switchConversation).not.toHaveBeenCalled();
   });
@@ -836,7 +840,7 @@ describe('ProjectItem — task rows', () => {
       renderItem([makeConv(0)]);
       const more = taskMore();
       await user.click(more);
-      await user.click(await screen.findByRole('menuitem', { name: '导出会话' }));
+      await user.click(await screen.findByRole('menuitem', { name: '导出对话' }));
       await act(() => vi.runOnlyPendingTimersAsync());
       expect(screen.queryByRole('menu')).toBeNull();
       expect(mocks.chat.loadConversation).toHaveBeenCalledWith('c0');
@@ -848,7 +852,7 @@ describe('ProjectItem — task rows', () => {
   });
 
   // The row leaves while its menu is still closing with the focus in it.
-  describe('after 删除会话 chosen from the keyboard', () => {
+  describe('after 删除对话 chosen from the keyboard', () => {
     beforeEach(() => { vi.useFakeTimers({ shouldAdvanceTime: true }); });
     afterEach(() => { vi.useRealTimers(); });
 
@@ -857,7 +861,7 @@ describe('ProjectItem — task rows', () => {
       const view = renderItem(convs);
       act(() => taskMore(title).focus());
       await user.keyboard('{Enter}');
-      await user.click(await screen.findByRole('menuitem', { name: '删除会话' }));
+      await user.click(await screen.findByRole('menuitem', { name: '删除对话' }));
       // The store drops the task; the list renders without its row before the menu has gone.
       view.rerender(<ProjectItem project={project} conversations={left} expanded onNewTask={vi.fn()} onOpenSettings={vi.fn()} />);
       await act(() => vi.runOnlyPendingTimersAsync());
@@ -890,7 +894,7 @@ describe('ProjectItem — task rows', () => {
   });
 
   // A record that is on disk and cannot be read: the delete asks first, as in the recent tasks.
-  describe('删除会话 for a task whose record cannot be read', () => {
+  describe('删除对话 for a task whose record cannot be read', () => {
     const question = () => screen.queryByRole('alertdialog', { name: '删除这个任务？' });
     const menuGone = () => act(() => vi.advanceTimersByTimeAsync(10));
     beforeEach(() => {
@@ -905,7 +909,7 @@ describe('ProjectItem — task rows', () => {
       const view = renderItem([makeConv(0), makeConv(1), makeConv(2)]);
       act(() => taskMore(title).focus());
       await user.keyboard('{Enter}');
-      await user.click(await screen.findByRole('menuitem', { name: '删除会话' }));
+      await user.click(await screen.findByRole('menuitem', { name: '删除对话' }));
       await menuGone();
       return { user, view };
     }
@@ -1062,7 +1066,26 @@ describe('ProjectItem — moving a task between this computer and the cloud', ()
   afterEach(() => {
     vi.restoreAllMocks();
     handoff.moveBackToThisComputer.mockClear();
+    useCloudTaskStore.setState({ links: {}, conversations: {}, runHistory: {} });
     useHandoffStore.setState({ sent: {} });
+  });
+
+  it('shows project tasks once and restores their position after a wait', () => {
+    const store = useCloudTaskStore.getState();
+    store.link('c0', 'cloud-project', 'server');
+    store.applyRunState({ conversationId: 'cloud-project', state: 'waiting', waitingFor: 'localStep' });
+    const conversations = [makeConv(0), makeConv(1)];
+    function ProjectWithWaitingList() {
+      const waiting = useCloudWaitingConversations();
+      return <ProjectItem project={project} conversations={conversations} expanded waitingIds={new Set(waiting)}
+        onNewTask={vi.fn()} onOpenSettings={vi.fn()} />;
+    }
+    render(<ProjectWithWaitingList />, { wrapper: DesignSystemProvider });
+    expect(screen.queryByTitle('对话0')).toBeNull();
+    act(() => store.applyRunState({ conversationId: 'cloud-project', state: 'queued' }));
+    const row = taskRow('对话0');
+    expect(within(row).getByTitle('在云端运行')).toBeVisible();
+    expect(within(row).getByText('排队中')).toBeVisible();
   });
 
   it('offers 移回这台电脑 for a task in the cloud and starts it once the menu has gone', async () => {
@@ -1072,7 +1095,7 @@ describe('ProjectItem — moving a task between this computer and the cloud', ()
     fireEvent.contextMenu(screen.getByText('对话0'));
     const menu = await screen.findByRole('menu');
     expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual([
-      '重命名', '导出会话', '移出项目', '移回这台电脑', '删除会话',
+      '重命名', '导出对话', '移出项目', '移回这台电脑', '删除对话',
     ]);
     await user.click(within(menu).getByRole('menuitem', { name: '移回这台电脑' }));
     await waitFor(() => expect(handoff.moveBackToThisComputer).toHaveBeenCalledExactlyOnceWith('c0'));

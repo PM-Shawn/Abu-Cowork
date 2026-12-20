@@ -60,6 +60,20 @@ describe('folder scan before a cloud task', () => {
     expect(scan.excluded).toEqual([{ path: 'docs/up.md', reason: 'linkOutside' }, { path: 'passwd', reason: 'linkOutside' }]);
   });
 
+  it.skipIf(process.platform === 'win32')('leaves out a link whose way to its target passes through another link', async () => {
+    await fs.mkdir(path.join(root, 'a'));
+    await fs.writeFile(path.join(root, 'a/notes.md'), 'notes');
+    await fs.symlink('..', path.join(root, 'a/p'));
+    // `a/p` is the folder itself, so `p/../gone.md` names a file beside the folder, not there yet.
+    await fs.symlink('p/../gone.md', path.join(root, 'a/q'));
+    await fs.symlink('p', path.join(root, 'a/r'));
+    await fs.symlink('p/.', path.join(root, 'a/s'));
+    const scan = await scanFolder(root);
+    expect(scan.files.filter((file: { kind: string }) => file.kind === 'symlink').map((file: { path: string }) => file.path))
+      .toEqual(['a/p', 'a/r', 'a/s']);
+    expect(scan.excluded).toEqual([{ path: 'a/q', reason: 'linkOutside' }]);
+  });
+
   it('leaves out the sensitive files and everything inside sensitive folders', async () => {
     await fs.mkdir(path.join(root, '.ssh'));
     await fs.writeFile(path.join(root, '.ssh/id_ed25519'), 'key');

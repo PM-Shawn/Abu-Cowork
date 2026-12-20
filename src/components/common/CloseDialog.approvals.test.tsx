@@ -120,7 +120,7 @@ const kinds: ApprovalKind[] = [
     mount: <CommandApproval />,
     arrive: () => useCommand.setState({ pending: true }),
     find: () => screen.findByRole('alertdialog', { name: '操作确认' }),
-    refuse: () => screen.getByRole('button', { name: '取消' }),
+    refuse: () => screen.getByRole('button', { name: '拒绝' }),
     answers: () => answered.filter((line) => line.startsWith('command:')),
     refused: 'command: refused',
   },

@@ -47,6 +47,17 @@ test('Chromium project checks block CI and local verify', () => {
   assert.match(requiredCheckStep('Check Chromium test projects', 'lint'), /run: npm run check:chromium-projects\s*$/);
 });
 
+test('the cloud model search blocks check and local verify', () => {
+  const command = 'npm run check:cloud-model';
+  assert.ok(packageScripts['verify:full'].split(' && ').includes(command));
+  assert.match(requiredCheckStep('Cloud conversation model search', 'cloud-model'), /^\s+run: npm run check:cloud-model$/m);
+  const job = YAML.parse(ci).jobs['cloud-model'];
+  assert.equal(job.needs, undefined, 'cloud-model must run independently');
+  assert.equal(job['continue-on-error'], undefined, 'cloud-model must remain blocking');
+  // The default Vitest run leaves the searches to this job.
+  assert.match(vitestConfig, /'protocol\/src\/model\/search\/\*\*'/);
+});
+
 test('browser host UI tests block check and local verify, including popup regressions', () => {
   assert.match(requiredCheckStep('Electron host UI tests'), /run: npm run electron:host-ui-test\s*$/);
   const stages = packageScripts['verify:full'].split(' && ');
@@ -184,7 +195,7 @@ test('CI uploads coverage and test-results artifacts even when tests fail', () =
 
 test('only the test job gets pull-requests write; every other job is contents-read only', () => {
   assert.doesNotMatch(ci, /^permissions:/m, 'permissions must be job-scoped, not workflow-level');
-  for (const job of ['test-windows', 'audit', 'leak-guard', 'lint', 'typecheck', 'build', 'check']) {
+  for (const job of ['test-windows', 'audit', 'leak-guard', 'lint', 'typecheck', 'build', 'cloud-model', 'check']) {
     const block = jobBlock(ci, job);
     assert.ok(!block.includes('pull-requests: write'), `${job} must not get pull-requests: write`);
     assert.ok(!block.includes('checks: write'), `${job} must not get checks: write`);
@@ -206,14 +217,14 @@ test('the check facade fails loud when any parallel gate job did not succeed', (
   assert.ok(Array.isArray(facade.needs), 'check must depend on the parallel jobs');
   assert.deepEqual(
     [...facade.needs].sort(),
-    ['build', 'leak-guard', 'lint', 'test', 'typecheck'],
+    ['build', 'cloud-model', 'leak-guard', 'lint', 'test', 'typecheck'],
     'the check facade must depend on every parallel gate job',
   );
   // Without `if: always()` the facade is SKIPPED when an upstream job fails,
   // and a skipped required check can read as success — a silent bypass.
   assert.equal(facade.if, 'always()', 'check facade must use `if: always()`');
   const steps = JSON.stringify(facade.steps);
-  for (const dep of ['leak-guard', 'lint', 'typecheck', 'test', 'build']) {
+  for (const dep of ['leak-guard', 'lint', 'typecheck', 'test', 'build', 'cloud-model']) {
     assert.ok(steps.includes(`needs['${dep}'].result`), `facade must inspect ${dep}.result`);
   }
   assert.match(steps, /exit 1/, 'facade must fail when an upstream job did not succeed');

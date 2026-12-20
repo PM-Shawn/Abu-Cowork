@@ -23,6 +23,7 @@ import {
   registerManagementSettings, registerStorageMethods, reserveSpace, startStorageMonitor, storageUsage, type EnvironmentUsage, type SpaceMeter,
 } from './storage';
 import { registerDevice } from '../store/devices';
+import { withBackupOperation } from '../backup/operation';
 
 const gib = 2 ** 30;
 const fixtures: ReturnType<typeof testStore>[] = [];
@@ -59,6 +60,9 @@ const allocated = (...paths: string[]) => paths.reduce((sum, path) => sum + lsta
 /** A writable layer measured without the task folder. */
 const separate = (bytes: number) => ({ bytes, includesWorkspace: false, initialWorkspaceBytes: 0, projectQuota: false });
 
+/** A disk with room to spare, whatever the disk of this machine holds. */
+const roomyDisk = () => ({ freeBytes: 100 * gib, totalBytes: 200 * gib });
+
 it('expires cleanup log timestamps on a storage tick without another error', async () => {
   const { store, clock } = setup();
   const cleanup = cleanupWithRetry(store, 'cleanup');
@@ -67,7 +71,7 @@ it('expires cleanup log timestamps on a storage tick without another error', asy
   const fail = (i: number) => cleanup.run('task', async () => { throw new Error('Busy ' + i); }, true);
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
   const stop = startStorageMonitor(store, createEventLog(store), {
-    failRun: async () => {}, meter: localSpaceMeter(store.dataDir), cleanDeleted: async () => {},
+    failRun: async () => {}, meter: localSpaceMeter(store.dataDir), diskSpace: roomyDisk, cleanDeleted: async () => {},
   });
   try {
     for (let i = 0; i < 256; i++) await fail(i);
@@ -107,7 +111,7 @@ it('skips a workspace entry that a task removes after it was listed and fails no
     const workspaceBytes = vi.fn(local.workspaceBytes);
     const environmentBytes = vi.fn(async () => separate(0));
     const stop = startStorageMonitor(store, createEventLog(store), {
-      failRun, meter: { workspaceBytes, environmentBytes }, cleanDeleted: async () => {},
+      failRun, meter: { workspaceBytes, environmentBytes }, diskSpace: roomyDisk, cleanDeleted: async () => {},
     });
     await stop();
     expect(failRun).not.toHaveBeenCalled();
@@ -118,6 +122,28 @@ it('skips a workspace entry that a task removes after it was listed and fails no
     vi.useRealTimers();
   }
 }, 30_000);
+
+it('stops a run once the disk it reads holds less than 5 GiB, and none while the disk has room', async () => {
+  const { store } = setup();
+  runningConversation(store, 'one');
+  let freeBytes = 100 * gib;
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  const failRun = vi.fn(async () => {});
+  const stop = startStorageMonitor(store, createEventLog(store), {
+    failRun, meter: { workspaceBytes: async () => 0, environmentBytes: async () => separate(0) },
+    diskSpace: () => ({ freeBytes, totalBytes: 200 * gib }), cleanDeleted: async () => {},
+  });
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(failRun).not.toHaveBeenCalled();
+    freeBytes = 4 * gib;
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(failRun.mock.calls).toEqual([['one', 'lowSpace', true]]);
+  } finally {
+    await stop();
+    vi.useRealTimers();
+  }
+});
 
 it('skips a directory a task replaces with a link to another folder after the walk saw it', () => {
   const { store } = setup();
@@ -217,7 +243,7 @@ it('fails a run whose measurement fails and keeps measuring the others', async (
       return separate(0);
     });
     const stop = startStorageMonitor(store, createEventLog(store), {
-      failRun, meter: { workspaceBytes: async () => 0, environmentBytes }, cleanDeleted: async () => {},
+      failRun, meter: { workspaceBytes: async () => 0, environmentBytes }, diskSpace: roomyDisk, cleanDeleted: async () => {},
     });
     await stop();
     expect(failRun.mock.calls).toEqual([['one', 'workspaceUnreadable', false]]);
@@ -254,7 +280,7 @@ it('measures the workspace a local test environment writes in, where the real dr
     const workspaceBytes = vi.fn(local.workspaceBytes);
     const environmentBytes = vi.fn(async () => separate(0));
     const stop = startStorageMonitor(store, createEventLog(store), {
-      failRun, meter: { workspaceBytes, environmentBytes }, cleanDeleted: async () => {},
+      failRun, meter: { workspaceBytes, environmentBytes }, diskSpace: roomyDisk, cleanDeleted: async () => {},
     });
     await stop();
     expect(failRun).not.toHaveBeenCalled();
@@ -338,7 +364,7 @@ it('charges a run its project quota once and keeps a run whose tree a task chang
       return { bytes: id === 'one' ? 21 * gib : 0, includesWorkspace: id === 'one', initialWorkspaceBytes: 0, projectQuota: id === 'one' };
     });
     const stop = startStorageMonitor(store, createEventLog(store), {
-      failRun, meter: { workspaceBytes, environmentBytes }, cleanDeleted: async () => {},
+      failRun, meter: { workspaceBytes, environmentBytes }, diskSpace: roomyDisk, cleanDeleted: async () => {},
     });
     await stop();
     expect(failRun.mock.calls).toEqual([['one', 'writableLimit', false]]);
@@ -546,7 +572,7 @@ it('leaves a run with a project quota its writable limit on top of what its task
   try {
     const failRun = vi.fn(async () => {});
     const stop = startStorageMonitor(store, createEventLog(store), {
-      failRun, cleanDeleted: async () => {}, meter: {
+      failRun, cleanDeleted: async () => {}, diskSpace: roomyDisk, meter: {
         workspaceBytes: async () => 0,
         environmentBytes: async id => ({ bytes: (id === 'grown' ? 25 : 23) * gib, includesWorkspace: true, initialWorkspaceBytes: 4 * gib, projectQuota: true }),
       },
@@ -571,7 +597,7 @@ it('stops a run after ten measurements in a row found its tree changed, and at o
       if (id === 'changing' || check() !== 5) throw new EnvctlFailure('No such file or directory (os error 2)', true);
       return separate(0);
     });
-    const stop = startStorageMonitor(store, createEventLog(store), { failRun, cleanDeleted, meter: { workspaceBytes: async () => 0, environmentBytes } });
+    const stop = startStorageMonitor(store, createEventLog(store), { failRun, cleanDeleted, diskSpace: roomyDisk, meter: { workspaceBytes: async () => 0, environmentBytes } });
     for (let tick = 1; tick <= 10; tick++) {
       if (tick > 1) await vi.advanceTimersByTimeAsync(30_000);
       await vi.waitFor(() => expect(cleanDeleted).toHaveBeenCalledTimes(tick));
@@ -613,6 +639,56 @@ it.each(['paused', 'reclaimed'] as const)('releases a %s environment before remo
   } finally { await runs.halt(); }
 });
 
+it('keeps the files of a deleted conversation while a backup is generated and removes them once it ended', async () => {
+  const { store } = setup();
+  const driver = new LocalEnvDriver(join(store.dataDir, 'testing-environments'));
+  const runs = await RunService.start({
+    store, events: () => createEventLog(store), envDriver: driver, imageVersion: 'test', workerPath: '', resourceDir: store.dataDir,
+    settings: () => ({ revision: 1, settings: {} }), cpus: 2, totalMemoryBytes: 4 * gib, deviceTools: () => [],
+    connectors: () => [], connectorDriver: async () => new LocalConnectorDriver(join(store.dataDir, 'connector-environments')),
+    egress: () => { throw new Error('Unexpected task execution'); },
+  });
+  try {
+    store.db.exec("INSERT INTO conversations(id,title,location,status,created_at,updated_at) VALUES ('one','','cloud','finished',0,0)");
+    const messages = join(store.dataDir, 'conversations/one/messages.jsonl');
+    mkdirSync(join(store.dataDir, 'conversations/one'), { recursive: true });
+    writeFileSync(messages, '{"id":1}\n');
+    const router = new MethodRouter();
+    const cleanDeleted = registerStorageMethods(router, store, runs, driver, localSpaceMeter(store.dataDir));
+    const context = { prepared: undefined } as Parameters<NonNullable<ReturnType<MethodRouter['get']>>>[1];
+    await router.get('conversations.delete')!({ id: 'one', clientRequestId: 'ee76320d-5171-4820-9ca5-8943cc048349' }, context);
+    const filesDeleted = () => store.db.prepare("SELECT files_deleted_at FROM conversations WHERE id='one'").get()?.files_deleted_at;
+
+    // The backup's database copy, taken before the delete, still lists the conversation.
+    const first = Promise.withResolvers<void>();
+    const generating = withBackupOperation(store, () => first.promise);
+    expect(await cleanDeleted()).toBe(0);
+    expect(readFileSync(messages, 'utf8')).toBe('{"id":1}\n');
+    expect(filesDeleted()).toBeNull();
+    first.resolve();
+    await generating;
+
+    // A backup that starts while the environment is released.
+    const second = Promise.withResolvers<void>();
+    let started: Promise<void> | undefined;
+    const destroy = runs.destroyEnvironment.bind(runs);
+    const spy = vi.spyOn(runs, 'destroyEnvironment').mockImplementation(async (...args) => {
+      started ??= withBackupOperation(store, () => second.promise);
+      await destroy(...args);
+    });
+    expect(await cleanDeleted()).toBe(0);
+    expect(readFileSync(messages, 'utf8')).toBe('{"id":1}\n');
+    expect(filesDeleted()).toBeNull();
+    second.resolve();
+    await started;
+    spy.mockRestore();
+
+    expect(await cleanDeleted()).toBe(1);
+    expect(existsSync(messages)).toBe(false);
+    expect(filesDeleted()).toBe(store.now());
+  } finally { await runs.halt(); }
+});
+
 /**
  * The storage methods and the storage monitor joined as the daemon joins them (`main.ts`), with
  * two finished cloud conversations, `one` and `kept`. `removed` lists the conversations whose
@@ -639,7 +715,7 @@ async function monitoredStorage(measuredBy: (meter: SpaceMeter) => SpaceMeter = 
   const meter = measuredBy(localSpaceMeter(store.dataDir));
   let startCleanup = () => false;
   const cleanDeleted = vi.fn(registerStorageMethods(router, store, runs, driver, meter, () => startCleanup()));
-  const stop = startStorageMonitor(store, events, { cleanDeleted, failRun: async () => {}, meter });
+  const stop = startStorageMonitor(store, events, { cleanDeleted, failRun: async () => {}, meter, diskSpace: roomyDisk });
   startCleanup = stop.cleanDeletedNow;
   const context = { device: { deviceId: 'desk-1', type: 'desktop' } } as Parameters<NonNullable<ReturnType<MethodRouter['get']>>>[1];
   for (const id of ['one', 'kept']) {
@@ -873,6 +949,7 @@ it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('skips a del
     const environmentBytes = vi.fn(async () => separate(0));
     const stop = startStorageMonitor(store, createEventLog(store), {
       cleanDeleted, failRun: async () => {}, meter: { workspaceBytes: localSpaceMeter(store.dataDir).workspaceBytes, environmentBytes },
+      diskSpace: roomyDisk,
     });
     await stop();
     expect(existsSync(join(store.dataDir, 'workspaces/two'))).toBe(false);
@@ -1131,7 +1208,7 @@ it.each(['worker.settings', 'worker.start', 'running', 'waiting', 'waiting with 
     const meter = localSpaceMeter(store.dataDir);
     let startCleanup = () => false;
     const cleanDeleted = vi.fn(registerStorageMethods(router, store, runs, driver, meter, () => startCleanup()));
-    stopMonitor = startStorageMonitor(store, events, { cleanDeleted, failRun: async () => {}, meter });
+    stopMonitor = startStorageMonitor(store, events, { cleanDeleted, failRun: async () => {}, meter, diskSpace: roomyDisk });
     startCleanup = stopMonitor.cleanDeletedNow;
     // The monitor's first check has swept; its next one is 30 seconds away and never comes here.
     await vi.advanceTimersByTimeAsync(0);

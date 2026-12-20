@@ -408,7 +408,7 @@ test('asks before deleting the conversation', async () => {
   await expect(row).toHaveCount(1);
   await row.hover();
   await row.getByRole('button', { name: '更多操作', exact: true }).click();
-  await page.getByRole('menuitem', { name: '删除会话', exact: true }).click();
+  await page.getByRole('menuitem', { name: '删除对话', exact: true }).click();
 
   const question = page.getByRole('alertdialog', { name: '这段对话还有 1 个后台命令在运行' });
   await expect(question).toBeVisible();
@@ -419,7 +419,7 @@ test('asks before deleting the conversation', async () => {
   await pressWhenSettled(question.getByRole('button', { name: '删除', exact: true }));
   await expect(question).toHaveCount(0);
   await expect(row).toHaveCount(0);
-  await expect(page.getByRole('region', { name: '通知' }).getByText('会话已删除')).toBeVisible();
+  await expect(page.getByRole('region', { name: '通知' }).getByText('对话已删除')).toBeVisible();
   await expect.poll(() => processesWith(marker!), { timeout: 15_000 }).toEqual([]);
   expect(await page.evaluate(() => (
     window as unknown as { __TAURI_INTERNALS__: { invoke: (cmd: string, args: unknown) => Promise<number> } }

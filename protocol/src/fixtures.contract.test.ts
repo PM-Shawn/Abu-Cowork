@@ -21,6 +21,8 @@ const checkFixturesScript = fileURLToPath(new URL('../../scripts/check-protocol-
 
 describe('v1 fixtures', () => {
   it('discovers protocol fixtures', () => {
+    expect(RpcErrorCode.nameTakenBySpelling).toBe(-32016);
+    expect(RpcErrorCode.certificateFailed).toBe(-32017);
     expect(Object.keys(fixtures).length).toBeGreaterThan(0);
   });
 
@@ -76,7 +78,8 @@ describe('protocol compatibility', () => {
 
   it('accepts mutually compatible versions', () => {
     expect(checkCompatibility(v1, { ...v1, protocolVersion: 2 })).toBe('ok');
-    expect(new Set(CAPABILITIES).size).toBe(17);
+    expect(new Set(CAPABILITIES).size).toBe(18);
+    expect(CAPABILITIES).toContain('liveOutput');
   });
 
   it('identifies which peer requires an update', () => {
@@ -245,6 +248,28 @@ describe('RPC validation', () => {
       }],
     });
     expect(result.success).toBe(false);
+  });
+
+  it('rejects a link reached through another link, in the results and in an upload', () => {
+    const link = (path: string, linkTarget: string) => ({
+      kind: 'created', path, size: linkTarget.length, executable: false, newSha256: 'a'.repeat(64), linkTarget,
+    });
+    const changes = (list: unknown[]) => methods['results.changes'].result.safeParse({ revision: 1, excluded: [], changes: list });
+    // `a/p` leads to the folder itself, so `a/q` leads to the folder above it.
+    expect(changes([link('a/p', '..'), link('a/q', 'p/..')]).success).toBe(false);
+    expect(changes([link('a/p', '..'), link('a/q', './p/../x.txt')]).success).toBe(false);
+    // A disk that does not tell case apart follows `P` through the link `p`.
+    expect(changes([link('a/p', '..'), link('a/q', 'P/../x.txt')]).success).toBe(false);
+    expect(changes([link('a/p', '..'), link('a/q', 'p')]).success).toBe(true);
+    expect(changes([link('a/p', '..'), link('a/q', 'p/.')]).success).toBe(true);
+    expect(changes([link('a/p', '..'), link('a/q', '../a/x.txt')]).success).toBe(true);
+
+    const file = (path: string, linkTarget: string) => ({
+      kind: 'symlink', path, size: linkTarget.length, sha256: 'a'.repeat(64), mtime: 1, executable: false, chunks: [], linkTarget,
+    });
+    const begin = (files: unknown[]) => methods['uploads.begin'].params.safeParse({ clientRequestId: '00000000-0000-4000-8000-000000000001', files });
+    expect(begin([file('p', '.'), file('q', 'p/..')]).success).toBe(false);
+    expect(begin([file('p', '.'), file('q', 'p')]).success).toBe(true);
   });
 
   it('requires UUID v4 request IDs and nonnegative revisions', () => {

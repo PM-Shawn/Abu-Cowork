@@ -8,6 +8,7 @@ import { cn } from '@/lib/utils';
 import { loadLocalImage, getBaseName, isLocalFilePath } from '@/utils/pathUtils';
 import { isRunByDefault } from '@/utils/runByDefault';
 import { resolveFileSource, type ResolvedSource } from '@/core/session/outputSnapshots';
+import { isUNCPath } from '@/core/tools/pathSafety';
 import { Button, IconButton } from '@/components/ds/button';
 import { Pressable } from '@/components/ds/pressable';
 import { Icon } from '@/components/ds/icon';
@@ -368,8 +369,14 @@ export default function FileAttachment({ filePath, description, declared = false
   );
 }
 
-// Small square thumbnail for images referenced in markdown text
+// Small square thumbnail for images referenced in markdown text. The page itself is a
+// file: document, so any other address would be resolved against the file system.
 export function ImageThumbnail({ src }: { src: string }) {
+  const shown = isLocalFilePath(src) ? !isUNCPath(src) : /^(https?|data|blob):/i.test(src);
+  return shown ? <ThumbnailImage src={src} /> : null;
+}
+
+function ThumbnailImage({ src }: { src: string }) {
   const openPreview = usePreviewStore((s) => s.openPreview);
   const { t } = useI18n();
   const isLocalPath = isLocalFilePath(src);

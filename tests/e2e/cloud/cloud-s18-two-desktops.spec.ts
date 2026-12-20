@@ -150,16 +150,16 @@ test.describe('S18 多台电脑连同一台服务器', () => {
     await expect(main.getByTestId('conversation-location-badge')).toHaveText(FIRST_COMPUTER);
     await expect(main.getByText(FIRST_REPLY)).toBeVisible({ timeout: TASK_TIMEOUT });
     const field = composer(second.page);
-    await expect(field).toBeDisabled();
-    await expect(field).toHaveAttribute('placeholder', `${FIRST_COMPUTER} · 允许远程控制这台电脑 · 已关闭`, { timeout: READY_TIMEOUT });
+    await expect(main.getByText(`这个对话保存在「${FIRST_COMPUTER}」上。去那台电脑的「设置 → 云端」开启「允许远程控制这台电脑」后，才能在这里接着发消息。`)).toBeVisible({ timeout: READY_TIMEOUT });
+    await expect(field).toHaveCount(0);
     await saveEvidence(second.page, 's18-remote-control-off');
 
     // The first computer goes offline.
     await closeAbuElectron(first.app);
     desktops = desktops.filter((desktop) => desktop !== first);
     removeElectronDataRoot(first.dataRoot);
-    await expect(field).toHaveAttribute('placeholder', `${FIRST_COMPUTER} · 离线`, { timeout: TASK_TIMEOUT });
-    await expect(field).toBeDisabled();
+    await expect(main.getByText(`「${FIRST_COMPUTER}」当前没有在线，开机并连上服务器后才能在这里接着发消息。`)).toBeVisible({ timeout: TASK_TIMEOUT });
+    await expect(field).toHaveCount(0);
     await saveEvidence(second.page, 's18-offline');
   });
 

@@ -39,14 +39,15 @@ export function useConversationTeam(conversationId: string): TeamRouteContext | 
 export function useTeamDispatches(conversationId: string): { team: TeamRouteContext | null; dispatches: MemberDispatch[]; members: MemberSummary[] } {
   const team = useConversationTeam(conversationId);
   const messages = useChatStore((s) => s.conversations[conversationId]?.messages);
+  const readOnly = useChatStore((s) => s.conversations[conversationId]?.readOnly);
   const executions = useTaskExecutionStore((s) => s.executions);
   const batches = useBatchProgressStore((s) => s.batches);
-  const dispatches = useMemo(
-    () => (team
-      ? collectMemberDispatches({ conversationId, executions: Object.values(executions), messages: messages ?? [], batches: Object.values(batches) })
-      : []),
-    [team, conversationId, executions, messages, batches],
-  );
+  const dispatches = useMemo(() => {
+    if (!team) return [];
+    const entries = collectMemberDispatches({ conversationId, executions: Object.values(executions), messages: messages ?? [], batches: Object.values(batches) });
+    // Only local hand-offs accept cancellation or instructions from this desktop.
+    return readOnly ? entries.map(entry => ({ ...entry, live: false })) : entries;
+  }, [team, conversationId, executions, messages, batches, readOnly]);
   const members = useMemo(() => summarizeByMember(team?.members.map((m) => m.name) ?? [], dispatches), [team, dispatches]);
   return { team, dispatches, members };
 }

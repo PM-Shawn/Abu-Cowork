@@ -4304,6 +4304,13 @@ export interface TranslationDict {
     skippedMarker: string;
     /** Keyboard / interaction hint shown at the bottom of the dock */
     navHint: string;
+    collapseQuestion: string;
+    expandQuestion: string;
+    collapsed: string;
+    singleNavHint: string;
+    cloudSingleNavHint: string;
+    singleChoiceKeys: string;
+    multipleChoiceKeys: string;
     cloudNavHint: string;
     /** Label prefix for the question line in the settled bubble */
     qLabel: string;
@@ -4655,9 +4662,21 @@ export interface TranslationDict {
     computerMustBeOn: string;
     automationNeedsCloudFolder: string;
     automationCloudResults: string;
+    automationConnect: string;
+    automationNoFolders: string;
     folder: string;
     connectServer: string;
     installTitle: string;
+    showRequirements: string;
+    loadingCommands: string;
+    commandsUnavailable: string;
+    pairFailed: string;
+    connectHint: string;
+    offlineLocation: string;
+    serverStatus: string;
+    migrationDescription: string;
+    migrationBusy: string;
+    migrationFailed: string;
     requirements: string;
     commandUnix: string;
     commandWindows: string;
@@ -4690,6 +4709,11 @@ export interface TranslationDict {
     server: string;
     statusConnected: string;
     statusConnecting: string;
+    statusDisconnected: string;
+    autoRetrying: string;
+    offlineSettings: string;
+    unreachable: string;
+    notConnectedHint: string;
     reconnect: string;
     notConnected: string;
     devices: string;
@@ -4703,6 +4727,7 @@ export interface TranslationDict {
     never: string;
     rename: string;
     renameLabel: string;
+    renameFailed: Record<'readFailed' | 'connectionChanged' | 'targetChanged', string>;
     remove: string;
     removeConfirmTitle: string;
     removeConfirmMessage: string;
@@ -4710,7 +4735,8 @@ export interface TranslationDict {
     removeOthers: string;
     removeOthersConfirmTitle: string;
     removeOthersConfirmMessage: string;
-    devicesUnavailable: string;
+    devicesReadFailed: string;
+    staleList: string;
     runFailedSettingsNotSynced: string;
     writableLimit: string;
     workspaceUnreadable: string;
@@ -4733,6 +4759,8 @@ export interface TranslationDict {
       deleteConversationMessage: string;
       low: string;
       concurrency: string;
+      concurrencyHelp: string;
+      concurrencySaved: string;
       autoUpdate: string;
       startUpdate: string;
       now: string;
@@ -4745,6 +4773,10 @@ export interface TranslationDict {
         string
       >;
       autoBackupFailed: string;
+      copyFailed: string;
+      copyRetry: Record<'space' | 'folder' | 'permission' | 'other', string>;
+      // The server refused the report of a manual backup this computer saved, sent again on reconnecting.
+      backupSavedUnconfirmed: string;
       // Told once on each other computer: {device} is the computer the change was made on.
       passwordChangedElsewhere: string;
       autoBackupMovedElsewhere: string;
@@ -4752,6 +4784,23 @@ export interface TranslationDict {
       changedAt: string;
       password: string;
       passwordHelp: string;
+      passwordRemaining: string;
+      passwordSet: string;
+      changePassword: string;
+      passwordSaved: string;
+      passwordChangeCancelled: string;
+      passwordSetupCancelled: string;
+      passwordVerificationExpired: string;
+      passwordChangedDuringVerification: string;
+      passwordSaveFailed: string;
+      passwordChangeFailed: string;
+      backupFailed: string;
+      autoBackupSettingFailed: string;
+      restoreFailed: string;
+      settingsFailed: string;
+      updateFailed: string;
+      showPassword: string;
+      hidePassword: string;
       wrongPassword: string;
       invalidBackup: string;
       backupChecksumFailed: string;
@@ -4760,6 +4809,7 @@ export interface TranslationDict {
       backupDecryptionFailed: string;
       backupSpaceInsufficient: string;
       backupBusy: string;
+      backupFolderBusy: string;
       restoreUnconfirmed: string;
       restoreReconnect: string;
       currentPassword: string;
@@ -4779,6 +4829,11 @@ export interface TranslationDict {
     cloudFolderNamePlaceholder: string;
     noCloudFolders: string;
     cloudFolderEmpty: string;
+    /** `{reason}`: why the list of cloud folders could not be read. */
+    cloudFoldersReadFailed: string;
+    /** `{reason}`: why the files of a cloud folder could not be read. */
+    cloudFolderFilesReadFailed: string;
+    cloudFolderGone: string;
     uploadFiles: string;
     downloadToComputer: string;
     deleteCloudFolderTitle: string;
@@ -4790,6 +4845,11 @@ export interface TranslationDict {
     wordsOnlyMessage: string;
     savedFileNotice: string;
     scanningFolder: string;
+    scanFailed: string;
+    scanFolderNotPicked: string;
+    scanFolderNoAccess: string;
+    scanFolderChanged: string;
+    rescanFolder: string;
     uploadSize: string;
     estimatedTime: string;
     estimatedSeconds: string;
@@ -4803,13 +4863,33 @@ export interface TranslationDict {
     notEnoughSpace: string;
     standardModeWaitHint: string;
     localOnlyConnectorsNotice: string;
-    continueSend: string;
+    switchToSmart: string;
+    excludedSensitive: string;
+    excludedOutside: string;
+    excludedSpecial: string;
+    sendScanning: string;
+    sendNoSpace: string;
+    sendEmpty: string;
+    sendUnavailable: string;
     useThisComputer: string;
     uploading: string;
     uploadingProgress: string;
     handedOff: string;
-    /** A finished or stopped run of a conversation in the cloud. */
-    runEnded: string;
+    switchLocation: string;
+    runningThinking: string;
+    runningStep: string;
+    runRetrying: string;
+    runCompleted: string;
+    runStopped: string;
+    queuedWithLimit: string;
+    changeConcurrencyAction: string;
+    resultCount: string;
+    saveAll: string;
+    savedResults: string;
+    automationReadFailed: string;
+    automationRetryHint: string;
+    automationRefusedHint: string;
+    certificateFailed: string;
     /** A failed run of a conversation in the cloud; the reason is in the conversation. */
     runFailed: string;
     /** Why a move of a conversation between this computer and the cloud did not happen (`moveFailureText`). */
@@ -4823,6 +4903,9 @@ export interface TranslationDict {
     queuedAhead: string;
     queuedShort: string;
     uploadFailed: string;
+    uploadSourceChanged: string;
+    failedUnexpected: string;
+    cloudFileGone: string;
     retryUpload: string;
     waitingApproval: string;
     waitingLocalStep: string;
@@ -4832,7 +4915,36 @@ export interface TranslationDict {
     waitingVerificationSite: string;
     waitingPayment: string;
     waitingOutcome: string;
-    approve: string;
+    waitingQuestion: string;
+    allowOnce: string;
+    approvalOffline: string;
+    waitReading: string;
+    waitUnavailable: string;
+    approvalCommand: string;
+    approvalPath: string;
+    approvalSite: string;
+    approvalTopSite: string;
+    approvalFrameSite: string;
+    approvalBrowserAction: Record<
+      'click' | 'fill' | 'select' | 'keyboard' | 'navigate' | 'upload_file' | 'batch' | 'execute_js'
+      | 'handle_dialog' | 'download' | 'request_user_verification' | 'retain_tab' | 'close_tab' | 'create_tab'
+      | 'list_tabs' | 'get_tabs' | 'snapshot' | 'find' | 'get_dialog' | 'wait_for' | 'extract_text' | 'extract_table'
+      | 'scroll' | 'query_js' | 'screenshot' | 'screenshot_full_page' | 'connection_status' | 'get_downloads'
+      | 'start_recording' | 'stop_recording', string
+    >;
+    approvalFolder: string;
+    approvalOverwrite: string;
+    approvalDelete: string;
+    waitingOutcomeHint: string;
+    outcomeStopHint: string;
+    externalRequest: string;
+    externalAction: string;
+    viewTechDetails: string;
+    retryStepConfirmTitle: string;
+    retryStepConfirmMessage: string;
+    localStepHint: string;
+    readDeviceFile: string;
+    controlComputer: string;
     deny: string;
     alreadyHandled: string;
     taskListFailed: string;
@@ -4842,6 +4954,24 @@ export interface TranslationDict {
     retryStep: string;
     stopTask: string;
     needsActionSection: string;
+    loadingConversationName: string;
+    conversationNameUnavailable: string;
+    needsActionCount: string;
+    needsActionExpandMore: string;
+    needsActionCollapse: string;
+    waitingGoalBlocked: string;
+    waitingSaveLocation: string;
+    missingFolderPath: string;
+    runningShort: string;
+    locationCloudTooltip: string;
+    locationCloudOfflineTooltip: string;
+    allLocations: string;
+    otherDeviceMenuDisabled: string;
+    otherDeviceLocation: string;
+    otherComputer: string;
+    otherDeviceDisabled: string;
+    otherDeviceUnknown: string;
+    otherDeviceOffline: string;
     changeModified: string;
     changeCreated: string;
     changeDeleted: string;
@@ -4858,12 +4988,21 @@ export interface TranslationDict {
     waitingToMoveToCloud: string;
     waitingToMoveToDevice: string;
     allowRemoteControl: string;
+    allowRemoteControlHelp: string;
+    accessibilityRequired: string;
     takeoverAction: string;
     takeoverDone: string;
+    takeoverHint: string;
+    takeoverLoading: string;
+    reloginLoading: string;
+    takeoverDonePending: string;
+    takeoverSwitchFocus: string;
     takeoverScreenAlt: string;
     takeoverInputLabel: string;
     takeoverFailed: string;
     browserLogins: string;
+    browserLoginsEmpty: string;
+    browserLoginsReadFailed: string;
     browserLoginSite: string;
     browserLoginSavedAt: string;
     browserLoginClear: string;

@@ -1,6 +1,8 @@
-import { useCallback, useRef, useState, type Ref } from 'react';
+import { useEffect, useRef, useState, useSyncExternalStore, type Ref } from 'react';
+import { deviceToolLabel } from '@/utils/toolLabels';
 import { format, useI18n } from '@/i18n';
-import { Button } from '@/components/ds/button';
+import { Button, IconButton } from '@/components/ds/button';
+import { AppIcons } from '@/components/ds/icons';
 import { Disclosure } from '@/components/ds/disclosure';
 import { InlineMessage } from '@/components/ds/inline-message';
 import { Spinner } from '@/components/ds/spinner';
@@ -16,47 +18,133 @@ import {
   cloudRunStatusLabel,
   cloudSendFailureReason,
   formatCloudBytes,
-  pickAndSaveResultFile,
+  pickAndSaveResultFiles,
   pickAndWriteBackMissingFolder,
   sendCloudTaskFromConversation,
 } from '@/core/cloud/cloudTaskRuntime';
 import type { FileChange } from '@/core/cloud/uploadRecords';
 import { useCloudConversationState } from '@/hooks/useConversationMove';
+import { useCloudProgress } from '@/hooks/useCloudProgress';
 import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore, type CloudConversationState } from '@/stores/cloudTaskStore';
 import { useRunLocationStore } from '@/stores/runLocationStore';
 import { useToastStore } from '@/stores/toastStore';
+import { useScheduleStore } from '@/stores/scheduleStore';
+import { useTriggerStore } from '@/stores/triggerStore';
+import { useSettingsStore } from '@/stores/settingsStore';
 
 const EMPTY_FILES: FileChange[] = [];
+
+function elapsedSeconds(startedAt: number) {
+  const now = Date.now() + (cloudConnection.connectionClock()?.correction ?? 0);
+  return Math.max(0, Math.floor((now - startedAt) / 1000));
+}
+
+function Elapsed({ startedAt }: { startedAt: number }) {
+  const [seconds, setSeconds] = useState(() => elapsedSeconds(startedAt));
+  useEffect(() => {
+    const timer = setInterval(() => setSeconds(elapsedSeconds(startedAt)), 1000);
+    return () => clearInterval(timer);
+  }, [startedAt]);
+  return (
+    <span className="shrink-0 font-code text-ui-sm tabular-nums text-label-secondary">
+      {String(Math.floor(seconds / 60)).padStart(2, '0')}:{String(seconds % 60).padStart(2, '0')}
+    </span>
+  );
+}
+
+function Running({ localId, conversation }: { localId: string; conversation: CloudConversationState }) {
+  const { t } = useI18n();
+  const { tool } = useCloudProgress(localId, conversation);
+  const schedules = useScheduleStore(state => state.cloudTasks);
+  const triggers = useTriggerStore(state => state.cloudTriggers);
+  // Only automation histories currently carry a start time. A list update is not a run start.
+  const run = [...Object.values(schedules), ...Object.values(triggers)]
+    .map(task => task.runs).flat()
+    .find(item => item.status === 'running' && item.conversationId === conversation.id
+      && (!conversation.runId || item.id === conversation.runId));
+  return (
+    <div className="flex items-center justify-between gap-3 rounded-panel border border-separator bg-surface px-3 py-2">
+      <div className="min-w-0">
+        <Spinner size="sm" labelSize="ui" label={tool ? format(t.cloud.runningStep, { step: tool }) : t.cloud.runningThinking} />
+        <p className="text-ui-sm text-label-tertiary">{t.cloud.handedOff}</p>
+      </div>
+      {run && <Elapsed key={run.startedAt} startedAt={run.startedAt} />}
+    </div>
+  );
+}
+
+function Queued({ count }: { count?: number }) {
+  const { t } = useI18n();
+  const snapshot = useSyncExternalStore(cloudConnection.subscribe, cloudConnection.getSnapshot);
+  const capacity = useCloudTaskStore(state => state.concurrency);
+  const limit = capacity && capacity.serverId === snapshot.server?.serverId && capacity.revision === snapshot.revision
+    ? capacity.limit : undefined;
+  return (
+    <InlineMessage tone="info" action={(
+      <Button size="sm" variant="plain" onClick={() => useSettingsStore.getState().openSystemSettings('cloud')}>
+        {t.cloud.changeConcurrencyAction}
+      </Button>
+    )}>
+      {count === undefined ? t.cloud.queuedShort : limit === undefined
+        ? format(t.cloud.queuedAhead, { count }) : format(t.cloud.queuedWithLimit, { count, limit })}
+    </InlineMessage>
+  );
+}
+
+function Ended({ conversation }: { conversation: CloudConversationState }) {
+  const { t } = useI18n();
+  const unread = useCloudTaskStore(state => state.runHistory[conversation.id]?.unread === true);
+  const [visible, setVisible] = useState(unread);
+  useEffect(() => {
+    if (!unread) return;
+    setVisible(true);
+  }, [conversation.id, unread]);
+  if (conversation.status === 'stopped') {
+    return (
+      <div role="status" className="rounded-panel border border-separator bg-fill px-3 py-2 text-ui-sm text-label-secondary">
+        {t.cloud.runStopped}
+      </div>
+    );
+  }
+  if (conversation.status === 'failed') {
+    return (
+      <InlineMessage tone="danger">
+        <div>{t.cloud.runFailed}</div>
+        {conversation.reason && <div>{runFailureText(conversation.reason)}</div>}
+      </InlineMessage>
+    );
+  }
+  return visible ? (
+    <InlineMessage tone="success" action={(
+      <IconButton size="sm" icon={AppIcons.close} label={t.common.close} onClick={() => setVisible(false)} />
+    )}>
+      {t.cloud.runCompleted}
+    </InlineMessage>
+  ) : null;
+}
 
 /**
  * The state of the conversation's run in the cloud: the queue and a wait in the words of the
  * sidebar, the hand-off line while it runs, and its end or failure.
  */
-function RunState({ conversation, onArrivedWithoutFocus, composerAnswerRef }: {
+function RunState({ localId, conversation, onArrivedWithoutFocus, composerAnswerRef }: {
+  localId: string;
   composerAnswerRef?: Ref<ComposerAnswer>;
   conversation: CloudConversationState;
   onArrivedWithoutFocus?: (question: ArrivedQuestion | null) => void;
 }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   if (conversation.status === 'queued') {
-    return (
-      <InlineMessage tone="info">
-        {/* `queuePosition` counts the tasks ahead; with none ahead the task starts next. */}
-        {conversation.queuePosition
-
-          ? format(t.cloud.queuedAhead, { count: conversation.queuePosition })
-          : t.cloud.queuedShort}
-      </InlineMessage>
-    );
+    return <Queued count={conversation.queuePosition} />;
   }
   if (conversation.status === 'waiting') {
     const { waitingFor, pendingId, pendingRevision, pendingDetail } = conversation;
     if (pendingId && pendingRevision !== undefined && pendingDetail
-      && (waitingFor === 'question' || waitingFor === 'outcome')) {
+      && (waitingFor === 'approval' || waitingFor === 'question' || waitingFor === 'outcome')) {
       return (
         <CloudTaskWait
-          key={JSON.stringify([conversation.id, waitingFor, pendingId, pendingRevision])}
+          key={JSON.stringify([conversation.serverId, conversation.id, waitingFor, pendingId, pendingRevision])}
           conversation={conversation}
           kind={waitingFor}
           id={pendingId}
@@ -68,30 +156,33 @@ function RunState({ conversation, onArrivedWithoutFocus, composerAnswerRef }: {
       );
     }
     const label = cloudRunStatusLabel(t.cloud, conversation.status, waitingFor, pendingDetail);
-    const reason = waitingFor === 'localStep' && typeof pendingDetail?.reason === 'string'
-      ? pendingDetail.reason.trim()
-      : null;
+    if (waitingFor === 'localStep') {
+      const reason = typeof pendingDetail?.reason === 'string' ? pendingDetail.reason.trim() : '';
+      const generated = /^Run (.+) on the computer$/.exec(reason);
+      const description = generated ? deviceToolLabel(generated[1], locale) : deviceToolLabel(reason, locale) ?? reason;
+      return (
+        <InlineMessage tone="warning" alignFirstLine>
+          <div className="font-medium text-label">{label}</div>
+          {description && <p className="max-h-40 overflow-auto text-ui-sm whitespace-pre-wrap wrap-anywhere text-label-secondary">{description}</p>}
+          <p className="text-ui-sm text-label-secondary">{t.cloud.localStepHint}</p>
+        </InlineMessage>
+      );
+    }
     return label ? (
       <InlineMessage tone="warning"
         action={isTakeoverWaitingFor(waitingFor) ? <TakeoverButton conversationId={conversation.id} waitingFor={waitingFor} /> : undefined}>
         {label}
-        {reason && <p className="max-h-40 overflow-auto text-ui-sm whitespace-pre-wrap wrap-anywhere text-label">{reason}</p>}
       </InlineMessage>
     ) : null;
   }
-  if (conversation.status === 'running' || conversation.status === 'retrying') {
-    return <InlineMessage tone="success">{t.cloud.handedOff}</InlineMessage>;
+  if (conversation.status === 'running') {
+    return <Running localId={localId} conversation={conversation} />;
   }
-  if (conversation.status === 'failed') {
-    return (
-      <InlineMessage tone="danger">
-        <div>{t.cloud.runFailed}</div>
-        {conversation.reason && <div>{runFailureText(conversation.reason)}</div>}
-      </InlineMessage>
-    );
+  if (conversation.status === 'retrying') {
+    return <InlineMessage tone="warning">{t.cloud.runRetrying}</InlineMessage>;
   }
-  if (conversation.status === 'finished' || conversation.status === 'stopped') {
-    return <InlineMessage tone="info">{t.cloud.runEnded}</InlineMessage>;
+  if (conversation.status === 'finished' || conversation.status === 'stopped' || conversation.status === 'failed') {
+    return <Ended key={conversation.id} conversation={conversation} />;
   }
   return null;
 }
@@ -113,20 +204,14 @@ export default function CloudTaskStatus({ conversationId, onRunHere, onArrivedWi
   const { t } = useI18n();
   const send = useCloudTaskStore((state) => state.sends[conversationId]);
   const conversation = useCloudConversationState(conversationId);
-  // A run event may replace the wait before the decision RPC returns. Keep the closing dialog mounted.
-  const approval = conversation?.status === 'waiting' && conversation.waitingFor === 'approval'
-    && conversation.pendingId && conversation.pendingRevision !== undefined && conversation.pendingDetail
-    ? conversation : null;
-  const [painted, setPainted] = useState(false);
-  const trackApproval = useCallback((button: HTMLButtonElement | null) => setPainted(button !== null), []);
-  const [held, setHeld] = useState(approval);
-  const sameApproval = approval && held && approval.serverId === held.serverId && approval.id === held.id
-    && approval.pendingId === held.pendingId && approval.pendingRevision === held.pendingRevision;
-  if (held !== approval && (!painted || sameApproval)) setHeld(approval);
   const needsFolder = useCloudTaskStore((state) => state.needsFolder[conversationId] === true);
+  // A task sent a moment ago is known from its events only, which carry no folder.
+  const sentFolder = useChatStore((state) => state.conversationIndex[conversationId]?.workspacePath);
+  const originalFolder = conversation?.origin?.path ?? sentFolder;
   const turns = useCloudTaskStore((state) => state.writeBackTurns[conversationId]);
   const resultFiles = useCloudTaskStore((state) => state.resultFiles[conversationId] ?? EMPTY_FILES);
-  const [savingPath, setSavingPath] = useState<string | null>(null);
+  const [saving, setSaving] = useState<FileChange | 'all' | null>(null);
+  const savingRef = useRef(false);
   const [choosing, setChoosing] = useState(false);
   const [runningHere, setRunningHere] = useState(false);
   const runningHereRef = useRef(false);
@@ -160,22 +245,29 @@ export default function CloudTaskStatus({ conversationId, onRunHere, onArrivedWi
     }
   };
 
-  const saveFile = async (file: FileChange) => {
-    if (savingPath) return;
-    setSavingPath(file.path);
+  const saveFiles = async (selection: FileChange | 'all') => {
+    if (savingRef.current) return;
+    savingRef.current = true;
+    setSaving(selection);
     try {
-      const saved = await pickAndSaveResultFile(cloudConnection, conversationId, file, t.cloud.saveToComputer);
-      if (saved) useToastStore.getState().addToast({ type: 'success', title: format(t.cloud.savedFileNotice, { name: saved }) });
+      const all = selection === 'all';
+      const saved = await pickAndSaveResultFiles(cloudConnection, conversationId, all ? resultFiles : [selection],
+        all ? t.cloud.saveAll : t.cloud.saveToComputer);
+      if (saved) useToastStore.getState().addToast({
+        type: 'success', title: all ? format(t.cloud.savedResults, { count: saved.length }) : format(t.cloud.savedFileNotice, { name: saved[0] }),
+      });
     } finally {
-      setSavingPath(null);
+      savingRef.current = false;
+      setSaving(null);
     }
   };
 
   return (
-    <div className="mb-2 space-y-2" data-testid="cloud-task-status">
+    <div className="mb-2 space-y-2 empty:hidden" data-testid="cloud-task-status">
       {send && (send.phase === 'preparing' || send.phase === 'uploading') && (
         <div className="flex items-center gap-2 rounded-panel border border-separator bg-surface px-3 py-2">
           <Spinner
+            labelSize="ui"
             size="sm"
             label={send.phase === 'uploading'
               ? format(t.cloud.uploadingProgress, { sent: formatCloudBytes(send.sentBytes), total: formatCloudBytes(send.totalBytes) })
@@ -211,28 +303,18 @@ export default function CloudTaskStatus({ conversationId, onRunHere, onArrivedWi
         </InlineMessage>
       )}
 
-      {held && <CloudTaskWait
-        key={JSON.stringify([held.serverId, held.id, held.pendingId, held.pendingRevision])}
-        cancelRef={trackApproval}
-        active={approval === held}
-        conversation={held}
-        kind="approval"
-        id={held.pendingId!}
-        revision={held.pendingRevision!}
-        detail={held.pendingDetail!}
-      />}
-      {conversation && !approval && <RunState conversation={conversation} onArrivedWithoutFocus={onArrivedWithoutFocus} composerAnswerRef={composerAnswerRef} />}
+      {conversation && <RunState localId={conversationId} conversation={conversation} onArrivedWithoutFocus={onArrivedWithoutFocus} composerAnswerRef={composerAnswerRef} />}
 
       {needsFolder && (
         <InlineMessage
           tone="warning"
           action={(
-            <Button size="sm" variant="secondary" busy={choosing} onClick={() => { void chooseFolder(); }}>
+            <Button size="sm" variant="primary" busy={choosing} onClick={() => { void chooseFolder(); }}>
               {t.cloud.chooseSaveLocation}
             </Button>
           )}
         >
-          {t.cloud.missingFolderPrompt}
+          {originalFolder ? format(t.cloud.missingFolderPath, { path: originalFolder }) : t.cloud.missingFolderPrompt}
         </InlineMessage>
       )}
 
@@ -255,7 +337,7 @@ export default function CloudTaskStatus({ conversationId, onRunHere, onArrivedWi
                 <ul className="space-y-1 text-ui-sm text-label-secondary">
                   {latestTurn.excluded.map((item) => (
                     <li key={item.name}>
-                      <div className="truncate font-code text-mono">{item.name}</div>
+                      <div title={item.name} className="truncate font-code text-mono">{item.name}</div>
                       {item.reason === 'nameConflict' && <div>{t.cloud.excludedNameConflict}</div>}
                     </li>
                   ))}
@@ -266,13 +348,21 @@ export default function CloudTaskStatus({ conversationId, onRunHere, onArrivedWi
         </div>
       )}
 
+      {resultFiles.length > 1 && (
+        <div className="flex items-center justify-between gap-3 text-ui text-label">
+          {format(t.cloud.resultCount, { count: resultFiles.length })}
+          <Button size="sm" variant="secondary" busy={saving === 'all'} disabled={!!saving && saving !== 'all'} onClick={() => { void saveFiles('all'); }}>
+            {t.cloud.saveAll}
+          </Button>
+        </div>
+      )}
       {resultFiles.length > 0 && (
-        <ul className="divide-y divide-separator overflow-hidden rounded-panel border border-separator bg-surface" aria-label={t.cloud.saveToComputer}>
+        <ul className="max-h-48 divide-y divide-separator overflow-y-auto rounded-panel border border-separator bg-surface" aria-label={t.cloud.saveToComputer}>
           {resultFiles.map((file) => (
             <li key={file.path} className="flex items-center gap-3 px-3 py-2 text-ui-sm text-label">
-              <span className="min-w-0 flex-1 truncate">{file.path}</span>
+              <span className="min-w-0 flex-1 truncate" title={file.path}>{file.path}</span>
               <span className="shrink-0 text-label-tertiary">{formatCloudBytes(file.size)}</span>
-              <Button size="sm" variant="secondary" busy={savingPath === file.path} onClick={() => { void saveFile(file); }}>
+              <Button size="sm" variant="secondary" busy={saving === file} disabled={!!saving && saving !== file} onClick={() => { void saveFiles(file); }}>
                 {t.cloud.saveToComputer}
               </Button>
             </li>

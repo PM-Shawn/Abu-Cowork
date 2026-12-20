@@ -16,7 +16,7 @@ import ProjectSettingsDialog from '@/components/common/ProjectSettingsDialog';
 
 // The create project window belongs to the sidebar: a created project turns the sidebar to
 // the file tree, which takes this section off the page.
-export default function ProjectsSection({ onCreateProject }: { onCreateProject: () => void }) {
+export default function ProjectsSection({ onCreateProject, waitingIds }: { onCreateProject: () => void; waitingIds?: ReadonlySet<string> }) {
   const { t } = useI18n();
   const projectsMap = useProjectStore((s) => s.projects);
   const restoreProject = useProjectStore((s) => s.restoreProject);
@@ -146,6 +146,7 @@ export default function ProjectsSection({ onCreateProject }: { onCreateProject: 
           <div className="space-y-1">
             {projects.map((project) => (
               <ProjectItem
+                waitingIds={waitingIds}
                 key={project.id}
                 project={project}
                 conversations={projectConversations[project.id] || []}

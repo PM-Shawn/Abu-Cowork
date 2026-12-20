@@ -162,6 +162,8 @@ export interface ToolExecutionMetadata {
   fileReadOutcome?: FileReadOutcome;
   /** http_fetch: the response status and where the page body sits in the result. */
   httpFetchOutcome?: HttpFetchOutcome;
+  /** The person resolved an uncertain external operation as completed. */
+  userConfirmed?: true;
   /** The tool's own verdict on its result (MCP `isError`): true for a failure, false for a success. */
   resultIsError?: boolean;
 }
@@ -370,6 +372,7 @@ export interface ToolCall {
   fileReadOutcome?: FileReadOutcome;
   /** How an http_fetch call ended (see HttpFetchOutcome). */
   httpFetchOutcome?: HttpFetchOutcome;
+  userConfirmed?: true;
   /**
    * MCP Apps interface for this step (extension `io.modelcontextprotocol/ui`).
    *

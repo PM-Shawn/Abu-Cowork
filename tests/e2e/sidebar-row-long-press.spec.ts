@@ -1,6 +1,6 @@
 /**
  * Real-Electron acceptance: a touch held on a task row of the sidebar opens the row menu of that
- * row, also after another row was right-clicked, and 删除会话 chosen there deletes that task.
+ * row, also after another row was right-clicked, and 删除对话 chosen there deletes that task.
  *
  * The touch is Chromium's own touch input (`Input.dispatchTouchEvent`): the page gets real touch
  * pointer events and waits the real 700 ms. No touch screen is involved.
@@ -71,7 +71,7 @@ async function touchAndHold(page: Page, row: Locator) {
   return () => session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
 }
 
-test('a touch held on a task row opens the menu of that row after another row was right-clicked, and 删除会话 deletes that task', async () => {
+test('a touch held on a task row opens the menu of that row after another row was right-clicked, and 删除对话 deletes that task', async () => {
   test.setTimeout(240_000);
   const dataRoot = createElectronDataRoot();
   const mock = await startMock();
@@ -105,11 +105,11 @@ test('a touch held on a task row opens the menu of that row after another row wa
     await expect(menu).toBeVisible();
     await expect(menu).toHaveCount(1);
     await release();
-    await menu.getByRole('menuitem', { name: '删除会话', exact: true }).click();
+    await menu.getByRole('menuitem', { name: '删除对话', exact: true }).click();
 
     await expect(secondRow).toHaveCount(0);
     await expect(firstRow).toHaveCount(1);
-    await expect(page.getByRole('region', { name: '通知' }).getByText('会话已删除')).toBeVisible();
+    await expect(page.getByRole('region', { name: '通知' }).getByText('对话已删除')).toBeVisible();
   } finally {
     if (launched) await closeAbuElectron(launched.app);
     await mock.close();

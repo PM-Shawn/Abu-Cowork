@@ -4,7 +4,8 @@ import { RpcErrorCode } from '@abu/protocol';
 import { format, useI18n } from '@/i18n';
 import type { TranslationDict } from '@/i18n/types';
 import { useConfirm } from '@/components/ds/confirm-context';
-import { CloudDisconnectedError, CloudRpcError } from '@/core/cloud/client';
+import { isConnectionLoss } from '@/core/cloud/bridge';
+import { CloudRpcError } from '@/core/cloud/client';
 import { formatCloudBytes } from '@/core/cloud/cloudTaskRuntime';
 import { cloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
 import { logMoveFailure, MoveNoSpaceError, MoveRefusedError, type MoveRefusal } from '@/core/cloud/moveFailure';
@@ -74,6 +75,8 @@ export function useCloudWaitingConversations(): string[] {
   const snapshot = useSyncExternalStore(cloudConnection.subscribe, cloudConnection.getSnapshot);
   const links = useCloudTaskStore((s) => s.links);
   const listed = useCloudTaskStore((s) => s.conversations);
+  const goals = useCloudTaskStore((s) => s.goals);
+  const needsFolder = useCloudTaskStore((s) => s.needsFolder);
   const index = useChatStore((s) => s.conversationIndex);
   const handoff = useHandoffStore(useShallow((s) => ({ conversations: s.conversations, sent: s.sent, serverConversations: s.serverConversations })));
   return useMemo(() => {
@@ -85,14 +88,15 @@ export function useCloudWaitingConversations(): string[] {
     return Object.values(listed)
       .filter((item) => {
         const { id, serverId } = item;
-        if (item.status !== 'waiting' || item.location !== 'cloud' || (serverId && serverId !== snapshot.server?.serverId)) return false;
+        if (item.location !== 'cloud' || (serverId && serverId !== snapshot.server?.serverId)) return false;
+        if (item.status !== 'waiting' && goals[id]?.state.phase !== 'blocked' && !needsFolder[localIds.get(id) ?? id]) return false;
         if (localIds.has(id)) return true;
         return !linkedCloudId(links, id, snapshot.server?.serverId) && !handoff.sent[id]
           && serverConversation(item, snapshot, handoff.conversations[id], !!index[id] && !index[id].readOnly);
       })
       .sort((a, b) => b.updatedAt - a.updatedAt)
       .map(({ id }) => localIds.get(id) ?? id);
-  }, [snapshot, links, listed, handoff, index]);
+  }, [snapshot, links, listed, handoff, index, goals, needsFolder]);
 }
 
 /**
@@ -161,7 +165,7 @@ function serverText(t: TranslationDict, code: number): string {
  */
 function moveFailureText(t: TranslationDict, error: unknown, connected: boolean): string {
   logMoveFailure(error);
-  if (error instanceof CloudDisconnectedError || !connected) return t.cloud.serverOffline;
+  if (isConnectionLoss(error) || !connected) return t.cloud.serverOffline;
   if (error instanceof MoveRefusedError) return refusalText(t, error.reason);
   if (error instanceof MoveNoSpaceError) {
     return format(t.cloud.moveNotEnoughSpace, { needed: formatCloudBytes(error.neededBytes), free: formatCloudBytes(error.freeBytes) });

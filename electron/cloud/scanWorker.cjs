@@ -64,6 +64,30 @@ function linkStaysInFolder(linkPath, target) {
 }
 
 /**
+ * Whether the way from `directory`, the real folder a link sits in, to the link's `target` passes
+ * through a link on this disk. A target reached through a link does not lead where
+ * `linkStaysInFolder` counts it (`q -> p/..` beside `p -> .`). The way ends at a name the disk
+ * does not hold.
+ */
+async function linkPassesThroughLink(directory, target) {
+  let current = directory;
+  for (const part of target.split('/').filter((step) => step !== '' && step !== '.').slice(0, -1)) {
+    if (part === '..') {
+      current = path.dirname(current);
+      continue;
+    }
+    current = path.join(current, part);
+    const stat = await fs.lstat(current).catch((error) => {
+      if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return null;
+      throw error;
+    });
+    if (stat === null) return false;
+    if (stat.isSymbolicLink()) return true;
+  }
+  return false;
+}
+
+/**
  * Opens a regular file once with `OPEN_SOURCE`, verifies its identity and reads every byte once
  * to decide exclusions (including `.key` header checks and hard links) and compute whole-file
  * and 4 MiB chunk digests from the same read bytes.
@@ -254,7 +278,8 @@ async function scan(root, platform, onProgress) {
           throw error;
         });
         const inside = linkStaysInFolder(relative, target)
-          && (real === null || real === realRoot || real.startsWith(realRoot + path.sep));
+          && (real === null || real === realRoot || real.startsWith(realRoot + path.sep))
+          && !(await linkPassesThroughLink(expectedPath, target));
         if (!inside) {
           excluded.push({ path: relative, reason: 'linkOutside' });
           continue;
@@ -315,4 +340,4 @@ if (!isMainThread && workerData?.root) {
     .then((result) => parentPort.postMessage({ type: 'done', scan: result }));
 }
 
-module.exports = { scan, scanFolder, linkStaysInFolder, uploadExclusion, verifyOpenedSource, assertSourcePath, CHUNK_BYTES, OPEN_SOURCE };
+module.exports = { scan, scanFolder, linkStaysInFolder, linkPassesThroughLink, uploadExclusion, verifyOpenedSource, assertSourcePath, CHUNK_BYTES, OPEN_SOURCE };

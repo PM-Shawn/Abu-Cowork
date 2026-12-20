@@ -9,7 +9,9 @@ import { expect, it } from 'vitest';
 import { setSetting } from '../store/settings';
 import { registerDevice, removeDevices } from '../store/devices';
 import { testStore } from '../testing/fixtures';
-import { activateUpdate, markPendingUpdate, pruneOldVersions, restoreUpdateSnapshot, updateSnapshot, waitingForTasks } from './install';
+import {
+  activateUpdate, markPendingUpdate, pruneOldVersions, pruneUpdateSnapshots, restoreUpdateSnapshot, updateSnapshot, waitingForTasks,
+} from './install';
 
 it('waits for running tasks and allows tasks waiting for the user to keep waiting', () => {
   const { store, dispose } = testStore();
@@ -33,6 +35,24 @@ it('keeps current and previous versions when removing older releases seven days 
     pruneOldVersions(dir.path, 10, 10 + 7 * 86_400_000);
     expect(existsSync(join(dir.path, 'versions/1.0.0'))).toBe(false);
     expect(existsSync(join(dir.path, 'previous')) && existsSync(join(dir.path, 'current'))).toBe(true);
+  } finally { dispose(); }
+});
+
+it('keeps a snapshot directory whose release.json is damaged or of another shape, and removes the snapshots it made', () => {
+  const { dir, dispose } = testStore();
+  try {
+    const update = join(dir.path, 'update');
+    const snapshot = (version: string, release: string) => {
+      const path = join(update, 'snapshot-' + version);
+      mkdirSync(path, { recursive: true });
+      writeFileSync(join(path, 'release.json'), release);
+      return path;
+    };
+    const made = snapshot('0.62.0', JSON.stringify({ from: '0.62.0', to: '0.63.0' }));
+    const kept = [snapshot('0.61.0', '{'), snapshot('0.60.0', 'null'), snapshot('0.59.0', '[]'), snapshot('0.58.0', JSON.stringify({ from: 58 }))];
+    pruneUpdateSnapshots(dir.path);
+    expect(existsSync(made)).toBe(false);
+    for (const path of kept) expect(existsSync(path)).toBe(true);
   } finally { dispose(); }
 });
 

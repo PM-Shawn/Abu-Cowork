@@ -55,7 +55,7 @@ function createLocalStepTool(daemon: Pick<DaemonChannel, 'request'>, definition:
         return enterWait(daemon, 'localStep', toolUseId, params.data);
       };
       if (definition.externalEffect === 'always' || definition.externalEffect === 'perCall') {
-        return runExternalOperation(daemon, { toolUseId, toolName: definition.name, input }, invoke);
+        return runExternalOperation(daemon, { toolUseId, toolName: definition.name, input, reportMetadata: context.reportMetadata }, invoke);
       }
       return invoke();
     },

@@ -17,9 +17,12 @@ import {
 import type { FolderScan } from '@/core/cloud/uploadRecords';
 import {
   createCloudTaskDeps,
+  folderScanFailure,
+  folderScanFailureReason,
   formatCloudBytes,
   formatCloudDuration,
   readLocalOnlyConnectors,
+  type FolderScanFailure,
   type LocalOnlyConnector,
 } from '@/core/cloud/cloudTaskRuntime';
 import { useCloudConnection } from '@/hooks/useCloudConnection';
@@ -33,12 +36,13 @@ export interface ScanProgressInfo {
 export interface CloudPreSendBarProps {
   scan: FolderScan | null;
   scanning: ScanProgressInfo | null;
+  /** Why the scan of the folder did not finish, with 「重新扫描」 as the way on. */
+  scanFailure?: { reason: string; onRescan: () => void } | null;
   freeBytes: number | null;
   bytesPerSecond: number | null;
   permissionMode: PermissionMode;
   localOnlyConnectors: LocalOnlyConnector[];
-  canSend: boolean;
-  onContinueSend: () => void;
+  onSmart: () => void;
   onUseThisComputer: () => void;
 }
 
@@ -47,21 +51,37 @@ export interface CloudPreSendBarProps {
  * - Upload size, estimated time, and non-selectable 「不上传的文件」 list when a local folder is selected
  * - Blocking space error stating both folder size and server free space when it does not fit
  * - Waiting notice when permission mode is 「请求批准」
- * - Local-only connectors warning with 「继续发送」 and 「改用这台电脑」
+ * - Local-only connectors with a choice to run on this computer
  */
 export default function CloudPreSendBar({
   scan,
   scanning,
+  scanFailure = null,
   freeBytes,
   bytesPerSecond,
   permissionMode,
   localOnlyConnectors,
-  canSend,
-  onContinueSend,
+  onSmart,
   onUseThisComputer,
 }: CloudPreSendBarProps) {
   const { t } = useI18n();
   const summary = scan ? describeScan(scan) : null;
+  const root = scanning?.root;
+  const [slow, setSlow] = useState(false);
+  useEffect(() => {
+    setSlow(false);
+    if (!root) return;
+    const timer = setTimeout(() => setSlow(true), 2000);
+    return () => clearTimeout(timer);
+  }, [root]);
+  const localAction = <Button size="sm" variant="plain" onClick={onUseThisComputer}>{t.cloud.useThisComputer}</Button>;
+  const reasons = {
+    sensitive: t.cloud.excludedSensitive,
+    linkOutside: t.cloud.excludedOutside,
+    special: t.cloud.excludedSpecial,
+    hardLink: t.cloud.uploadHardLink,
+    nameConflict: t.cloud.excludedNameConflict,
+  };
   // Nothing is on the server before sending.
   const space = scan && freeBytes !== null ? checkSpace(scan.files, new Set(), freeBytes) : { fits: true as const };
   const estimatedSeconds = summary && bytesPerSecond !== null
@@ -70,6 +90,7 @@ export default function CloudPreSendBar({
 
   const hasContent = Boolean(
     scanning
+    || scanFailure
     || summary
     || permissionMode === 'standard'
     || localOnlyConnectors.length > 0,
@@ -79,14 +100,26 @@ export default function CloudPreSendBar({
   return (
     <div className="mb-2 space-y-2" data-testid="cloud-pre-send-bar">
       {scanning && (
-        <div className="flex items-center gap-2 rounded-panel border border-separator bg-surface px-3 py-2 text-ui-sm text-label-secondary">
-          <Spinner
-            size="sm"
-            label={format(t.cloud.scanningFolder, {
-              files: scanning.files,
-              size: formatCloudBytes(scanning.bytes),
-            })}
-          />
+        <div className="flex items-center justify-between gap-2 rounded-panel border border-separator bg-surface px-3 py-2 text-ui text-label-secondary">
+          <Spinner size="sm" labelSize="ui" label={format(t.cloud.scanningFolder, {
+            files: scanning.files, size: formatCloudBytes(scanning.bytes),
+          })} />
+          {slow && localAction}
+        </div>
+      )}
+
+      {scanFailure && (
+        <div data-testid="cloud-scan-failure">
+          <InlineMessage
+            tone="danger"
+            action={(
+              <Button size="sm" variant="secondary" onClick={scanFailure.onRescan}>
+                {t.cloud.rescanFolder}
+              </Button>
+            )}
+          >
+            {format(t.cloud.scanFailed, { reason: scanFailure.reason })}
+          </InlineMessage>
         </div>
       )}
 
@@ -115,8 +148,8 @@ export default function CloudPreSendBar({
                 <ul className="space-y-1 text-ui-sm text-label-secondary">
                   {summary.excluded.map((item) => (
                     <li key={item.path}>
-                      <div className="truncate font-code text-mono">{item.path}</div>
-                      {item.reason === 'nameConflict' && <div>{t.cloud.excludedNameConflict}</div>}
+                      <div title={item.path} className="truncate font-code text-mono">{item.path}</div>
+                      <div>{reasons[item.reason]}</div>
                     </li>
                   ))}
                 </ul>
@@ -127,25 +160,15 @@ export default function CloudPreSendBar({
       )}
 
       {permissionMode === 'standard' && (
-        <InlineMessage tone="info">
+        <InlineMessage tone="info" action={
+          <Button size="sm" variant="plain" onClick={onSmart}>{t.cloud.switchToSmart}</Button>
+        }>
           {t.cloud.standardModeWaitHint}
         </InlineMessage>
       )}
 
       {localOnlyConnectors.length > 0 && (
-        <InlineMessage
-          tone="warning"
-          action={
-            <div className="flex items-center gap-2">
-              <Button size="sm" variant="secondary" disabled={!canSend || !space.fits} onClick={onContinueSend}>
-                {t.cloud.continueSend}
-              </Button>
-              <Button size="sm" variant="plain" onClick={onUseThisComputer}>
-                {t.cloud.useThisComputer}
-              </Button>
-            </div>
-          }
-        >
+        <InlineMessage tone="info" action={scanning && slow ? undefined : localAction}>
           {format(t.cloud.localOnlyConnectorsNotice, {
             names: localOnlyConnectors.map((item) => item.name).join('、'),
           })}
@@ -160,46 +183,44 @@ export function ConnectedCloudPreSend({
   localFolderPath,
   hasCloudFolder,
   permissionMode,
-  canSend,
-  onSpaceBlockedChange,
-  onLocalOnlyChange,
-  onContinueSend,
+  onBlockChange,
+  onSmart,
   onUseThisComputer,
 }: {
   localFolderPath: string | null;
   hasCloudFolder: boolean;
   permissionMode: PermissionMode;
-  canSend: boolean;
-  onSpaceBlockedChange: (blocked: boolean) => void;
-  onLocalOnlyChange: (hasLocalOnly: boolean) => void;
-  onContinueSend: () => void;
+  onBlockChange: (blocked: 'scanning' | 'space' | null) => void;
+  onSmart: () => void;
   onUseThisComputer: () => void;
 }) {
   const { connection, snapshot } = useCloudConnection();
   const [scan, setScan] = useState<FolderScan | null>(null);
   const [estimate, setEstimate] = useState<UploadEstimate | null>(null);
   const [scanning, setScanning] = useState<ScanProgressInfo | null>(null);
+  const [scanFailure, setScanFailure] = useState<FolderScanFailure | null>(null);
+  /** Counts 「重新扫描」 presses: each one scans the folder again. */
+  const [scanAttempt, setScanAttempt] = useState(0);
+  const { t } = useI18n();
 
   const localOnlyConnectors = useMemo(
     () => (snapshot.server ? readLocalOnlyConnectors(snapshot.server) : []),
     [snapshot.server],
   );
 
-  useEffect(() => {
-    onLocalOnlyChange(localOnlyConnectors.length > 0);
-  }, [localOnlyConnectors.length, onLocalOnlyChange]);
-
   const shouldScan = Boolean(localFolderPath && !hasCloudFolder && snapshot.status === 'connected' && snapshot.server);
 
   useEffect(() => {
+    setScanFailure(null);
+    setScan(null);
+    setEstimate(null);
     if (!shouldScan || !localFolderPath) {
-      setScan(null);
-      setEstimate(null);
       setScanning(null);
-      onSpaceBlockedChange(false);
+      onBlockChange(null);
       return;
     }
 
+    onBlockChange('scanning');
     let cancelled = false;
     let unlisten: (() => void) | undefined;
     setScanning({ root: localFolderPath, files: 0, bytes: 0 });
@@ -221,14 +242,21 @@ export function ConnectedCloudPreSend({
       setScanning(null);
       setScan(folder);
       setEstimate(upload);
-      onSpaceBlockedChange(!checkSpace(folder.files, new Set(), upload.freeBytes).fits);
+      onBlockChange(checkSpace(folder.files, new Set(), upload.freeBytes).fits ? null : 'space');
+    }, (error: unknown) => {
+      if (cancelled) return;
+      setScanning(null);
+      setScan(null);
+      setEstimate(null);
+      onBlockChange(null);
+      setScanFailure(folderScanFailure(error));
     });
 
     return () => {
       cancelled = true;
       unlisten?.();
     };
-  }, [shouldScan, localFolderPath, connection, onSpaceBlockedChange]);
+  }, [shouldScan, localFolderPath, connection, onBlockChange, scanAttempt]);
 
   if (snapshot.status !== 'connected' || !snapshot.server) return null;
 
@@ -236,12 +264,15 @@ export function ConnectedCloudPreSend({
     <CloudPreSendBar
       scan={scan}
       scanning={scanning}
+      scanFailure={scanFailure && {
+        reason: folderScanFailureReason(t, scanFailure),
+        onRescan: () => setScanAttempt((attempt) => attempt + 1),
+      }}
       freeBytes={estimate?.freeBytes ?? null}
       bytesPerSecond={estimate?.bytesPerSecond ?? null}
       permissionMode={permissionMode}
       localOnlyConnectors={localOnlyConnectors}
-      canSend={canSend}
-      onContinueSend={onContinueSend}
+      onSmart={onSmart}
       onUseThisComputer={onUseThisComputer}
     />
   );

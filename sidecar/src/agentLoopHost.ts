@@ -1228,6 +1228,7 @@ export async function handleAgentRun(rawParams: unknown): Promise<unknown> {
   let continuationWrites = 0;
   try {
     const options: AgentLoopOptions = {
+      prepareDisplay: host?.prepareDisplay,
       modelIdentity: host?.modelIdentity,
       delegation: host?.delegation,
       continuation: host?.continuation ? {

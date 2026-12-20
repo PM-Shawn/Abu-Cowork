@@ -1,10 +1,11 @@
 import { useMemo, useRef, useState } from 'react';
-import { useI18n } from '@/i18n';
+import { format, useI18n } from '@/i18n';
 import { AppIcons } from '@/components/ds/icons';
 import { Select, type SelectOption } from '@/components/ds/select';
 import { useCloudConnection } from '@/hooks/useCloudConnection';
 import { useRunLocationStore, type RunLocation } from '@/stores/runLocationStore';
 import ConnectServerPage from './ConnectServerPage';
+import { connectionStatusText } from './connectionStatusText';
 
 /**
  * 「这台电脑」「云端」 under the composer (PRD S1, S3).
@@ -29,12 +30,20 @@ export default function RunLocationSelect({ onLocationChange }: { onLocationChan
 
   const options = useMemo<SelectOption[]>(() => [
     { value: 'local', label: t.cloud.thisComputer, icon: AppIcons.monitor },
-    { value: 'cloud', label: t.cloud.title, icon: AppIcons.cloud },
-  ], [t]);
+    !snapshot.server
+      ? { value: 'cloud', label: t.cloud.title, icon: AppIcons.cloud, description: t.cloud.connectHint }
+      : snapshot.status === 'connected'
+        ? { value: 'cloud', label: t.cloud.title, tone: 'success', description: snapshot.server.serverName }
+        : { value: 'cloud', label: t.cloud.offlineLocation, tone: 'warning',
+          description: format(t.cloud.serverStatus, {
+            name: snapshot.server.serverName, status: connectionStatusText(snapshot.status, t.cloud),
+          }) },
+  ], [t, snapshot.server, snapshot.status]);
 
   return (
     <>
       <Select
+        size="sm"
         value={effectiveLocation}
         options={options}
         label={t.cloud.runLocation}

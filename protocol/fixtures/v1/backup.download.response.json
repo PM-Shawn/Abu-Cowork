@@ -1,1 +1,1 @@
-{"jsonrpc":"2.0","id":1,"result":{"transferId":"backup-transfer-1","kind":"backup","offset":0,"id":"backup-1","createdAt":1796785200000,"size":2097152,"sha256":"abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789","fileName":"abu-2026-12-09-auto.abubackup"}}
+{"jsonrpc":"2.0","id":1,"result":{"transferId":"backup-transfer-1","kind":"backup","offset":0,"id":"backup-1","createdAt":1796785200000,"sequence":3,"size":2097152,"sha256":"abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789","fileName":"abu-2026-12-09-auto.abubackup"}}

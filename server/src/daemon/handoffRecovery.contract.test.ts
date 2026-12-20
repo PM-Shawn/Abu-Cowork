@@ -29,6 +29,7 @@ import { createTasks, registerTaskMethods } from './workspaces';
 import { openFileSession } from './testing/fileServer';
 import { LocalConnectorDriver, LocalEnvDriver } from './testing/localEnvDriver';
 import { mirrorConversation } from '@/core/cloud/conversationMirror';
+import { projectLedger } from '@/core/session/ledgerReader';
 import { answerQuestion } from './waits';
 
 const storageFault = vi.hoisted(() => ({ renameTarget: '' }));
@@ -48,8 +49,11 @@ async function open() {
   const router = new MethodRouter();
   const dir = store.dataDir;
   const driver = new LocalEnvDriver(dir);
+  // Whether a computer has synced its run settings to the server.
+  const sync = { ready: true };
   const service = await RunService.start({ store, events: () => events, cpus: 2, totalMemoryBytes: 4 * 1024 ** 3,
-    settings: () => ({ revision: 1, settings: { language: 'en-US', permissionMode: 'standard', activeModel: { providerId: 'p', modelId: 'm' } } }), deviceTools: () => [],
+    settings: () => sync.ready ? { revision: 1, settings: { language: 'en-US', permissionMode: 'standard', activeModel: { providerId: 'p', modelId: 'm' } } } : undefined,
+    deviceTools: () => [],
     connectors: () => [], connectorDriver: async () => new LocalConnectorDriver(join(dir, 'connector-environments')),
     envDriver: driver, imageVersion: 'test', resourceDir: dir, workerPath: join(dir, 'worker.mjs'),
     egress: () => { throw new Error('Unexpected worker request'); } });
@@ -62,7 +66,7 @@ async function open() {
   const sweep: () => Promise<unknown> = registerStorageMethods(router, store, service, driver, localSpaceMeter(dir), () => {
     void sweep();
     return true;
-  });
+  }, events.viewers);
   const registry = new SessionRegistry();
   const desk = await openFileSession(store, { router, events, registry });
   const dispatch = (method: string, params: unknown) => {
@@ -110,7 +114,7 @@ async function open() {
     };
   }
   return { desk, db, deviceId, folder, service, store, clock, events, router, input, prepareQuestion, queueQuestion, requestReady, ready, backup, changes, sweep,
-    dispatch,
+    dispatch, sync,
     cancel: (requestId: string) => desk.client.call('handoff.cancel', { conversationId: 'notes', requestId, clientRequestId: newRequestId() }),
     complete: (requestId: string) => desk.client.call('handoff.toDevice.complete', { conversationId: 'notes', requestId, clientRequestId: newRequestId() }),
     close: async () => { await desk.close(); await service.halt(); dispose(); } };
@@ -162,6 +166,20 @@ it('settles a missing request permanently and records a rejected transfer', asyn
   expect(await client.call('handoff.toCloud', { ...params, uploadId: undefined, clientRequestId: requestId, origin: { deviceId: f.deviceId } }))
     .toEqual({ ok: true });
   expect(await settle(requestId)).toEqual({ state: 'accepted' });
+});
+
+it('takes no folder the computer gave up into a conversation it sends to the cloud', async () => {
+  const params = methods['handoff.toCloud'].params.parse(toCloud.params);
+  const uploadId = randomUUID();
+  const beginRequestId = randomUUID();
+  // Given up while a backup ran: the folder and its record stay until the sweep after the backup.
+  f.db.prepare(`INSERT INTO uploads (id, client_request_id, device_id, purpose, state, total_bytes, created_at, committed_at, last_active_at)
+    VALUES (?, ?, ?, 'task', 'committed', 0, 1, 1, 1)`).run(uploadId, beginRequestId, f.deviceId);
+  f.db.prepare('INSERT INTO abandoned_uploads (device_id, upload_id, abandoned_at) VALUES (?, ?, ?)').run(f.deviceId, uploadId, f.clock());
+  await expect(f.desk.client.call('handoff.toCloud', { ...params, uploadId, clientRequestId: newRequestId(), origin: { deviceId: f.deviceId } }))
+    .rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+  expect(f.db.prepare('SELECT target_id FROM uploads WHERE id = ?').get(uploadId)).toEqual({ target_id: null });
+  expect(f.db.prepare('SELECT id FROM conversations WHERE id = ?').get(params.conversationId)).toBeUndefined();
 });
 
 it('settles a transfer to the cloud whose receipt passed 7 days by where its conversation is', async () => {
@@ -332,7 +350,9 @@ it('lets the computer that holds it take back, after a restore, a conversation a
   expect(await f.desk.client.call('handoff.toDevice.complete', { conversationId: 'daily', requestId, clientRequestId: newRequestId() })).toEqual({ ok: true });
   restore();
   expect(place('daily')).toMatchObject({ location: 'cloud', device_id: null });
+  const viewer = f.events.viewers.join('daily');
   expect(await reclaim(f.desk.client, 'daily')).toEqual({ ok: true });
+  expect(viewer.active()).toBe(false);
   expect(place('daily')).toEqual({ location: 'device', device_id: f.deviceId, location_epoch: getSetting(f.store, 'dataEpoch') });
 });
 
@@ -507,7 +527,9 @@ it('stops the run of a conversation it deletes, then removes its results and its
   mkdirSync(workspace, { recursive: true });
   writeFileSync(join(workspace, 'result.md'), 'result');
   writeFileSync(join(f.folder, 'ledger.jsonl'), '');
+  const viewer = f.events.viewers.join('notes');
   expect(await f.desk.client.call('conversations.delete', { id: 'notes', clientRequestId: newRequestId() })).toEqual({ ok: true });
+  expect(viewer.active()).toBe(false);
   expect(f.db.prepare("SELECT state FROM runs WHERE id='run'").get()).toEqual({ state: 'stopped' });
   // The measurement answers once the server has removed the files, with no check of the monitor in between.
   expect((await f.desk.client.call('storage.usage', {})).conversations).toEqual([]);
@@ -615,19 +637,43 @@ it('gives back to the cloud the restored conversations shown on a computer that 
   } finally { await other.close(); }
 });
 
-it('answers a take-back that arrives before the run service started with an error the computer sends again, and takes it back once started', async () => {
+it('answers a take-back that arrives before the run service started with an error the computer sends again, and takes it back under the same request once started', async () => {
   let started = false;
   const router = new MethodRouter();
   registerHandoffMethods(router, f.store, startedRunService(() => started ? f.service : undefined), f.events, async () => []);
   const starting = await openFileSession(f.store, { router, name: 'Starting' });
+  const takeBack = { conversationId: 'notes', clientRequestId: newRequestId() };
   try {
     f.backup()();
-    await expect(reclaim(starting.client, 'notes')).rejects.toMatchObject({ code: RpcErrorCode.requestConflict });
+    await expect(starting.client.call('handoff.reclaim', takeBack)).rejects.toMatchObject({ code: RpcErrorCode.requestConflict });
     expect(place('notes')).toMatchObject({ location: 'cloud', device_id: null });
     started = true;
-    expect(await reclaim(starting.client, 'notes')).toEqual({ ok: true });
+    expect(await starting.client.call('handoff.reclaim', takeBack)).toEqual({ ok: true });
     expect(place('notes')).toMatchObject({ location: 'device', device_id: starting.device.deviceId });
   } finally { await starting.close(); }
+});
+
+it('refuses the mirror of a conversation whose cloud run is still stopping, and takes the same mirror request once the run stopped', async () => {
+  // After a restore the computer takes the conversation back, and the cloud's run of it stops.
+  f.backup()();
+  expect(await reclaim(f.desk.client, 'notes')).toEqual({ ok: true });
+  f.db.exec("INSERT INTO runs(id,conversation_id,source,state,started_at) VALUES('stopping','notes','user','running',1)");
+  const mirror = {
+    id: 'notes', index: { version: 1, entries: { notes: { id: 'notes', title: 'Notes', createdAt: 1, updatedAt: 9 } } },
+    ledgerFromLine: 0, lines: [{ id: 'desk', role: 'user' as const, content: 'Written on a computer', timestamp: 9 }], checkpoint: null,
+    clientRequestId: newRequestId(),
+  };
+  await expect(f.desk.client.call('conversations.mirror', mirror)).rejects.toMatchObject({ code: RpcErrorCode.requestConflict });
+  f.db.exec("UPDATE runs SET state='stopped' WHERE id='stopping'");
+  expect(await f.desk.client.call('conversations.mirror', mirror)).toEqual({ ok: true });
+});
+
+it('refuses a copy of a conversation with no run settings while no computer has synced them, and copies it once one has', async () => {
+  f.db.exec("UPDATE conversations SET permission_mode=NULL WHERE id='notes'");
+  f.sync.ready = false;
+  await expect(f.desk.client.call('handoff.readCopy', { conversationId: 'notes', offset: 0 })).rejects.toMatchObject({ code: RpcErrorCode.requestConflict });
+  f.sync.ready = true;
+  expect(await f.desk.client.call('handoff.readCopy', { conversationId: 'notes', offset: 0 })).toMatchObject({ snapshotId: expect.any(String) });
 });
 
 it('lets any computer take back a conversation a computer held before the restore, and answers by the place set since', async () => {
@@ -902,6 +948,48 @@ it('cancels a preparing transfer before its package can be published', async () 
     expect(await f.complete(requestId)).toEqual({ state: 'cancelled' });
     expect(await f.desk.client.call('handoff.pending', {})).toEqual({ items: [], nextAfter: null });
   } finally { scanned.resolve([]); }
+});
+
+it('returns a message whose run has not started', async () => {
+  writeFileSync(join(f.folder, 'runs', 'first.json'), JSON.stringify({ message: 'First note', hidden: false }));
+  f.db.exec("INSERT INTO runs(id,conversation_id,source,state) VALUES('first','notes','user','queued')");
+  f.db.exec("INSERT INTO run_queue(run_id,enqueued_seq,enqueued_at) VALUES('first',1,1)");
+  expect(await f.desk.client.call('tasks.stop', { conversationId: 'notes', clientRequestId: newRequestId() }))
+    .toMatchObject({ queuedInputs: [{ id: 'first', text: 'First note', timestamp: 1 }] });
+});
+
+const movedRunState = async () => {
+  await f.requestReady(newRequestId());
+  const rows = f.db.prepare("SELECT data FROM handoff_packages WHERE conversation_id='notes' ORDER BY offset").all();
+  const { package: packet } = JSON.parse(Buffer.concat(rows.map(row => row.data as Uint8Array)).toString()) as { package: { files: Record<string, string> } };
+  return projectLedger({ ledgerText: packet.files['messages.jsonl'] }).messages.map(({ id, runState }) => ({ id, runState }));
+};
+
+it.each([
+  ['approval', 'suspended'], ['question', 'suspended'], ['localStep', 'suspended'],
+  ['login', 'running'], ['verification', 'running'], ['payment', 'running'], ['retry', 'running'],
+] as const)('moves a run that waits (%s) as unfinished, and as interrupted once the user stopped it', async (wait, runState) => {
+  writeFileSync(join(f.folder, 'messages.jsonl'), [
+    { id: 'earlier', role: 'user', timestamp: 1, content: 'Plan the week', loopId: 'old', runState: 'stoppedForHandoff' },
+    { id: 'original', role: 'user', timestamp: 2, content: 'Prepare a report', loopId: 'run', runState },
+    { id: 'reply', role: 'assistant', timestamp: 3, content: 'Reading the notes', loopId: 'run' },
+  ].map(message => JSON.stringify(message) + '\n').join(''));
+  const retry = wait === 'retry';
+  f.db.prepare("INSERT INTO runs(id,conversation_id,source,state,waiting_for,started_at) VALUES('run','notes','user',?,?,1)")
+    .run(retry ? 'queued' : 'waiting', retry ? null : wait);
+  if (retry) f.db.exec("INSERT INTO run_queue(run_id,enqueued_seq,enqueued_at) VALUES('run',1,1)");
+  else if (wait === 'question') {
+    f.db.exec("INSERT INTO questions(id,run_id,conversation_id,tool_use_id,prompt,revision,state,created_at) VALUES('wait','run','notes','call','{}',0,'pending',1)");
+  } else {
+    f.db.prepare("INSERT INTO approvals(id,run_id,conversation_id,tool_use_id,summary,detail,revision,state,created_at) VALUES('wait','run','notes','call','Wait',?,0,'pending',1)")
+      .run(JSON.stringify({ kind: wait }));
+  }
+  const earlier = { id: 'earlier', runState: 'stoppedForHandoff' };
+  const reply = { id: 'reply', runState: undefined };
+  expect(await movedRunState()).toEqual([earlier, { id: 'original', runState }, reply]);
+  // Stopping takes the move back as well; the next one carries the stop.
+  await f.desk.client.call('tasks.stop', { conversationId: 'notes', clientRequestId: newRequestId() });
+  expect(await movedRunState()).toEqual([earlier, { id: 'original', runState: 'interrupted' }, reply]);
 });
 
 it('returns the unstarted run before the remaining queue', async () => {

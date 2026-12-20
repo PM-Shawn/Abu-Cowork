@@ -126,6 +126,7 @@ describe('占用空间 in 设置 → 云端', () => {
 
   it('offers to delete each conversation that is in the cloud, and none that is on a computer', async () => {
     await open();
+    expect(useCloudTaskStore.getState().concurrency).toEqual({ serverId: SERVER.serverId, revision: 1, limit: 2 });
     expect(deleteButton('季度报告')).toHaveTextContent('删除');
     expect(deleteButton('草稿')).not.toBeNull();
     expect(screen.getByText('笔记')).toBeInTheDocument();
@@ -257,7 +258,7 @@ describe('占用空间 in 设置 → 云端', () => {
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const local = localReport();
     running.set(local, 1);
-    answerDelete = async () => { throw new CloudRpcError(RpcErrorCode.requestConflict, 'The server is shutting down'); };
+    answerDelete = async () => { throw new CloudRpcError(RpcErrorCode.requestConflict, 'This clientRequestId was already used for a different request'); };
     await open();
     await confirmDelete('季度报告', '这段对话还有 1 个后台命令在运行');
 
@@ -269,10 +270,12 @@ describe('占用空间 in 设置 → 云端', () => {
   });
 
   it('offers no delete while the server is not connected', async () => {
+    const view = await open();
+    call.mockClear();
     status = 'offline';
-    render(management(false));
+    view.rerender(management(false));
     await act(async () => {});
-    expect(screen.queryByText('季度报告')).toBeNull();
+    expect(screen.getByText('季度报告')).toBeVisible();
     expect(screen.queryByRole('button', { name: /^删除/ })).toBeNull();
     expect(sent('storage.usage')).toEqual([]);
   });
@@ -298,5 +301,13 @@ describe('占用空间 in 设置 → 云端', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Delete "草稿"' }));
     const question = await screen.findByRole('alertdialog', { name: 'Delete this conversation?' });
     expect(within(question).getByText('The results and the folder copy of "草稿" are deleted with it.')).toBeInTheDocument();
+  });
+
+  it('orders measured conversations by the latest server update', async () => {
+    useCloudTaskStore.setState({ conversations: {
+      draft: { ...listed('draft', 'cloud'), updatedAt: 3 }, report: listed('report', 'cloud'),
+    } });
+    await open();
+    expect(screen.getAllByText(/^(季度报告|草稿|笔记)$/).map(row => row.textContent)).toEqual(['草稿', '季度报告', '笔记']);
   });
 });

@@ -266,7 +266,7 @@ async function pairToServer(page: Page, srv: RestartableCloudServer, code: strin
   await openCloudSettings(page);
   await page.getByRole('button', { name: '连接服务器' }).click();
   const dialog = page.getByTestId('cloud-connect-page');
-  await dialog.getByRole('switch', { name: '使用自己的地址' }).click();
+  await expect(dialog.getByRole('switch', { name: '使用自己的地址' })).toBeChecked();
   await dialog.getByLabel('地址', { exact: true }).fill(`127.0.0.1:${srv.port}`);
   await dialog.getByLabel('配对码', { exact: true }).fill(code);
   await dialog.getByRole('button', { name: '连接' }).click();
@@ -310,6 +310,24 @@ async function waitForTaskFinished(srv: RestartableCloudServer, title: string): 
 /** Creates a real backup on the running server through `abu backup create`. */
 function createBackupOnServer(srv: RestartableCloudServer): { id: string; path: string } {
   return JSON.parse(srv.abu('backup', 'create')) as { id: string; path: string };
+}
+
+/** Waits for the copy of an automatic backup in `folder`; a failure says what the server offered and what this computer did. */
+async function waitForAutoCopy(srv: RestartableCloudServer, page: Page, folder: string, message: string, isDone: (copies: string[]) => boolean) {
+  const copies = () => fs.readdirSync(folder).filter((name) => name.endsWith('.abubackup'));
+  await eventually(() => isDone(copies()), message, TASK_TIMEOUT).catch(async (error: unknown) => {
+    const state = {
+      copies: copies(),
+      offered: srv.query('SELECT id, kind, sequence, created_at FROM backups'),
+      ...await page.evaluate(async () => ({
+        records: Object.fromEntries(Object.entries(localStorage).filter(([key]) => key.startsWith('abu-backup'))),
+        locks: await navigator.locks.query(),
+      })),
+      errors: (await page.pageErrors()).map(String),
+      console: (await page.consoleMessages()).map((entry) => `${entry.type()}: ${entry.text()}`).slice(-40),
+    };
+    throw new Error(`${message}: ${JSON.stringify(state, null, 1)}`, { cause: error });
+  });
 }
 
 /** Moves staged backups into `backups/auto/` with fixed timestamps while the server is stopped. */
@@ -585,7 +603,7 @@ test.describe('S15 备份和恢复', () => {
     // Change the backup password in Settings → Cloud → Backup.
     const section = backupSection(page);
     await section.getByLabel('备份密码', { exact: true }).fill(PASSWORD_TWO);
-    await section.getByRole('button', { name: '保存', exact: true }).click();
+    await section.getByRole('button', { name: '更改密码', exact: true }).click();
     const currentPrompt = page.getByRole('dialog', { name: '当前备份密码' });
     await expect(currentPrompt).toBeVisible();
     await currentPrompt.getByLabel('备份密码', { exact: true }).fill(PASSWORD_ONE);
@@ -682,11 +700,7 @@ test.describe('S15 备份和恢复', () => {
     const reopened1 = await openAbu(desktop.dataRoot);
     desktop.app = reopened1.app;
     desktop.page = reopened1.page;
-    await eventually(
-      () => fs.readdirSync(autoDir).filter((name) => name.endsWith('.abubackup')).length === 1,
-      'first auto backup is fetched to this computer',
-      TASK_TIMEOUT,
-    );
+    await waitForAutoCopy(srv, desktop.page, autoDir, 'first auto backup is fetched to this computer', (copies) => copies.length === 1);
     const firstCopy = fs.readdirSync(autoDir).find((name) => name.endsWith('.abubackup'))!;
     expect(fs.readFileSync(path.join(autoDir, '我的笔记.txt'), 'utf8')).toBe('不要删我\n');
     await openCloudSettingsPanel(desktop.page);
@@ -704,10 +718,8 @@ test.describe('S15 备份和恢复', () => {
     const reopened2 = await openAbu(desktop.dataRoot);
     desktop.app = reopened2.app;
     desktop.page = reopened2.page;
-    await eventually(() => {
-      const files = fs.readdirSync(autoDir).filter((name) => name.endsWith('.abubackup'));
-      return files.length === 1 && files[0] !== firstCopy;
-    }, 'newer auto backup replaces the older copy on this computer', TASK_TIMEOUT);
+    await waitForAutoCopy(srv, desktop.page, autoDir, 'newer auto backup replaces the older copy on this computer',
+      (copies) => copies.length === 1 && copies[0] !== firstCopy);
     expect(fs.readFileSync(path.join(autoDir, '我的笔记.txt'), 'utf8')).toBe('不要删我\n');
     await openCloudSettingsPanel(desktop.page);
     await expect(backupSection(desktop.page).getByText(/^这台电脑上的备份：12月11日$/)).toBeVisible({ timeout: TASK_TIMEOUT });
@@ -760,8 +772,12 @@ test.describe('S15 备份和恢复', () => {
     await eventually(() => srv.restartCount > restarts1, 'server restarts after restore', TASK_TIMEOUT);
     await srv.waitReady();
 
-    // Server restored to point A and saved an undo point beforehand.
-    expect(fs.readdirSync(path.join(srv.dataDir, 'backups', 'undo')).some((name) => name.endsWith('.tar.gz'))).toBe(true);
+    // Server restored to point A and saved an undo point beforehand, named by the time it was taken.
+    const undoPoints = () => fs.readdirSync(path.join(srv.dataDir, 'backups', 'undo')).filter((name) => name.endsWith('.tar.gz'));
+    expect(undoPoints()).toHaveLength(1);
+    const undoPoint = undoPoints()[0];
+    const undoDate = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'long', timeStyle: 'short' })
+      .format(Number(undoPoint.slice(0, -'.tar.gz'.length)));
     expect(srv.query<{ name: string }>('SELECT name FROM cloud_folders WHERE deleted_at IS NULL')).toEqual([{ name: '恢复前就有的甲' }]);
 
     const undoButton = backupSection(page).getByRole('button', { name: '撤销恢复', exact: true });
@@ -778,7 +794,20 @@ test.describe('S15 备份和恢复', () => {
 
     expect(srv.query<{ name: string }>('SELECT name FROM cloud_folders WHERE deleted_at IS NULL ORDER BY name'))
       .toEqual([{ name: '恢复前就有的甲' }, { name: '恢复前新增的乙' }]);
-    await expect(backupSection(page).getByRole('button', { name: '撤销恢复', exact: true })).toHaveCount(0, { timeout: TASK_TIMEOUT });
+    // The undo keeps its undo point: once the computer is back, the settings it reads again still offer 「撤销恢复」 to it.
+    expect(undoPoints()).toEqual([undoPoint]);
+    await eventually(() => srv.abu('devices', 'list').includes('在线'), 'the desktop reconnects after the undo', TASK_TIMEOUT);
+    await closeSettings(page);
+    await openCloudSettingsPanel(page);
+    const undoAgain = backupSection(page).getByRole('button', { name: '撤销恢复', exact: true });
+    await expect(undoAgain).toBeVisible({ timeout: TASK_TIMEOUT });
+    await undoAgain.click();
+    const again = page.getByRole('alertdialog', { name: '撤销恢复？' });
+    await expect(again).toContainText(`服务器上的数据会回到 ${undoDate} 恢复之前的样子。`);
+    await pressWhenSettled(again.getByRole('button', { name: '取消', exact: true }));
+    await expect(again).toHaveCount(0);
+    expect(srv.query<{ name: string }>('SELECT name FROM cloud_folders WHERE deleted_at IS NULL ORDER BY name'))
+      .toEqual([{ name: '恢复前就有的甲' }, { name: '恢复前新增的乙' }]);
   });
 
   test('S15 Given he switches to a new server and restores from backup, Then other devices reconnect using the new server pairing code', async () => {

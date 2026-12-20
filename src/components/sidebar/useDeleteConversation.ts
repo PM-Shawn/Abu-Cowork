@@ -45,7 +45,7 @@ import { UNDO_OFFER_MS } from './undoOffer';
  */
 export interface DeleteConversation {
   /** For the menu item. */
-  fromMenu: (convId: string) => void;
+  fromMenu: (convId: string, stillShown?: (cloudId: string | undefined) => boolean) => void;
   /** For the row menus' close hook: the menu has gone. Call it before the hook does anything else. */
   menuClosed: () => void;
   /** A row menu opened: a question that waited for the menu before it is dropped, unasked. */
@@ -56,7 +56,7 @@ export interface DeleteConversation {
    * that shows it. `stillShown` is read at the answer: false ends it there. Resolves whether the
    * server deleted it.
    */
-  ofCloud: (cloudId: string, name: string, stillShown: () => boolean) => Promise<boolean>;
+  ofCloud: (cloudId: string, name: string | (() => string | undefined), stillShown: () => boolean) => Promise<boolean>;
 }
 
 // The cloud connection's code loads with the first delete: the sidebar opens with the app.
@@ -76,7 +76,7 @@ export function useDeleteConversation(rowFocus: ConversationRowFocus, offersUndo
   // The menu the delete was chosen from is still on its way out, and the conversation whose
   // question waits for it.
   const menuClosing = useRef(false);
-  const parked = useRef<string | null>(null);
+  const parked = useRef<(() => void) | null>(null);
   const mounted = useRef(true);
   useEffect(() => {
     mounted.current = true;
@@ -134,8 +134,8 @@ export function useDeleteConversation(rowFocus: ConversationRowFocus, offersUndo
     // What is done here for a delete: the background commands of the conversation are stopped,
     // the stop awaited, and the conversation deleted. `undo` offers to bring it back, where the
     // place of the delete offers that. Resolves whether the conversation was deleted here.
-    const removeHere = async (convId: string, undo: boolean): Promise<boolean> => {
-      if (!await stopCommands(convId)) return false;
+    const removeHere = async (convId: string, undo: boolean, focusAfterDelete?: () => void, stopped = false): Promise<boolean> => {
+      if (!stopped && !await stopCommands(convId)) return false;
       if (chat().conversationIndex[convId] === undefined) return false;
       const current = latest.current;
       // Null for a conversation that is not in memory: nothing to offer back.
@@ -147,8 +147,8 @@ export function useDeleteConversation(rowFocus: ConversationRowFocus, offersUndo
         const restored = chat().importConversation(json, { restoringDeleted: true });
         if (restored !== null && writeBacks) useCloudTaskStore.getState().setWriteBackTurns(restored, writeBacks);
       };
-      current.rowFocus.note(convId);
       chat().deleteConversation(convId);
+      focusAfterDelete?.();
       if (json) {
         // One offer at a time: the notification list shows equal notifications as one, the newest,
         // with its time started again. So only the last delete can be undone.
@@ -166,12 +166,23 @@ export function useDeleteConversation(rowFocus: ConversationRowFocus, offersUndo
     // conversation is deleted on the server first, and what is done here belongs to that delete
     // (`deleteCloudConversation`), so a delete the server does not carry out stops nothing here and
     // a list read meanwhile leaves the conversation to it. The server has removed the results and
-    // the folder copy of a cloud conversation: no undo for it. Resolves whether the delete happened
-    // where it was asked for first.
-    const carryOut = async (convId: string | undefined, cloudId: string | undefined): Promise<boolean> => {
-      if (cloudId === undefined) return convId !== undefined && removeHere(convId, true);
-      const outcome = await (await cloudDeletion()).deleteCloudConversation(cloudId, undefined, async () => {
-        if (convId !== undefined) await removeHere(convId, false);
+    // the folder copy of a cloud conversation: no undo for it. A cloud task a send asked for may be
+    // created, and join the conversation, while its background commands stop: the link is read
+    // again after the stop, and that task is deleted on the server with the conversation. `claim`
+    // takes the server's conversation into the delete. Resolves whether the delete happened where it
+    // was asked for first.
+    const carryOut = async (
+      convId: string | undefined, cloudId: string | undefined, claim: (cloudId: string) => boolean, focusAfterDelete?: () => void,
+    ): Promise<boolean> => {
+      let target = cloudId;
+      if (target === undefined) {
+        if (convId === undefined || !await stopCommands(convId)) return false;
+        target = (await cloudDeletion()).cloudConversationShownBy(convId);
+        if (target === undefined) return removeHere(convId, true, focusAfterDelete, true);
+        if (!claim(target)) return false;
+      }
+      const outcome = await (await cloudDeletion()).deleteCloudConversation(target, undefined, async () => {
+        if (convId !== undefined) await removeHere(convId, false, focusAfterDelete);
       });
       if (outcome === 'deleted') return true;
       const words = latest.current.t;
@@ -181,7 +192,10 @@ export function useDeleteConversation(rowFocus: ConversationRowFocus, offersUndo
       });
       return false;
     };
-    const remove = async (convId: string, menuHasGone: boolean) => {
+    const remove = async (
+      convId: string, menuHasGone: boolean, focusAfterDelete: () => void,
+      stillShown?: (cloudId: string | undefined) => boolean,
+    ) => {
       const claim = claimDelete(convId);
       if (!claim) return;
       let deleted = false;
@@ -198,6 +212,7 @@ export function useDeleteConversation(rowFocus: ConversationRowFocus, offersUndo
         const unreadable = isUnreadable(convId);
         // Nothing brings back a cloud conversation: the server removes its results and its folder copy.
         const shown = cloudConversationShownBy(convId);
+        if (stillShown && !stillShown(shown)) return;
         const inCloud = shown !== undefined;
         // Another place is deleting the server's conversation this one shows: that delete takes this one with it.
         if (shown !== undefined && !claim.also(shown)) return;
@@ -205,20 +220,22 @@ export function useDeleteConversation(rowFocus: ConversationRowFocus, offersUndo
           if (!menuHasGone && menuClosing.current) {
             // The close hook asks: a question opened now would take the focus from a menu that
             // is leaving, and give it back to nothing.
-            parked.current = convId;
+            parked.current = () => { void remove(convId, true, focusAfterDelete, stillShown); };
             return;
           }
           if (!mounted.current) return;
-          if (chat().conversationIndex[convId] === undefined) return;
+          const entry = chat().conversationIndex[convId];
+          if (!entry || (stillShown && !entry.title.trim())) return;
           // The name is taken before asking; the answer is checked against the store below.
-          const confirmed = await askAbout(chat().conversationIndex[convId].title, runningCommands, unreadable, inCloud);
+          const confirmed = await askAbout(entry.title, runningCommands, unreadable, inCloud);
           if (!confirmed || !mounted.current) return;
           if (chat().conversationIndex[convId] === undefined) return;
         }
         // Read again at the answer: a conversation that left the cloud meanwhile is deleted here only.
         const cloudId = cloudConversationShownBy(convId);
+        if (stillShown && !stillShown(cloudId)) return;
         if (cloudId !== undefined && !claim.also(cloudId)) return;
-        deleted = await carryOut(convId, cloudId);
+        deleted = await carryOut(convId, cloudId, (joined) => claim.also(joined), focusAfterDelete);
       } finally {
         claim.release(deleted);
       }
@@ -245,26 +262,27 @@ export function useDeleteConversation(rowFocus: ConversationRowFocus, offersUndo
               return false;
             }
           }
-          if (!mounted.current || !await askAbout(name, runningCommands, false, true)) return false;
+          const currentName = typeof name === 'function' ? name() : name;
+          if (!mounted.current || !currentName?.trim() || !await askAbout(currentName, runningCommands, false, true)) return false;
           if (!mounted.current || !stillShown()) return false;
           // Read again at the answer: the conversation of this computer may have gone meanwhile.
-          deleted = await carryOut(localConversationShowing(cloudId), cloudId);
+          deleted = await carryOut(localConversationShowing(cloudId), cloudId, (joined) => claim.also(joined));
           return deleted;
         } finally {
           claim.release(deleted);
         }
       },
-      fromMenu: (convId) => {
+      fromMenu: (convId, stillShown) => {
         menuClosing.current = true;
         parked.current = null;
-        void remove(convId, false);
+        void remove(convId, false, latest.current.rowFocus.capture(convId), stillShown);
       },
       menuClosed: () => {
         menuClosing.current = false;
-        const convId = parked.current;
+        const resume = parked.current;
         parked.current = null;
         // After this hook the menu hands the focus back to the row; the question opens after that.
-        if (convId !== null) queueMicrotask(() => { void remove(convId, true); });
+        if (resume) queueMicrotask(resume);
       },
       menuOpened: () => {
         menuClosing.current = false;

@@ -96,6 +96,7 @@ describe('ConversationLocationMenu', () => {
     connect('offline');
     renderInProvider(<ConversationLocationMenu conversationId={ID} />);
     expect(screen.getByTestId('conversation-location-badge')).toHaveTextContent('这台电脑');
+    expect(screen.queryByTitle('切换运行位置')).toBeNull();
     expect(screen.queryByRole('button')).toBeNull();
   });
 
@@ -111,6 +112,9 @@ describe('ConversationLocationMenu', () => {
       useHandoffStore.setState(({ conversations }) => ({ conversations: { ...conversations, [id]: 'cloud' } }));
     });
     renderInProvider(<ConversationLocationMenu conversationId={ID} />);
+    const trigger = screen.getByRole('button', { name: '这台电脑' });
+    expect(trigger).toHaveAttribute('title', '切换运行位置');
+    expect(trigger.querySelectorAll('svg')).toHaveLength(2);
     const menu = await openMenu('这台电脑');
     fireEvent.click(within(menu).getByRole('menuitem', { name: '交给云端继续' }));
     await waitFor(() => expect(handoff.handoffToCloud).toHaveBeenCalledExactlyOnceWith(ID));

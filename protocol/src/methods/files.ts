@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { portablePathKey } from '../libraryFiles.mjs';
 import { ack, clientRequestId, empty, id, mutation, sha256, timestamp, transfer, uint } from './common.ts';
 
 const relativePath = z.string().min(1).refine((path) =>
@@ -18,6 +19,29 @@ function linkStaysInFolder(path: string, target: string): boolean {
     if (depth < 0) return false;
   }
   return true;
+}
+
+/**
+ * The way from each link of `entries` to its target passes through no other link of `entries`:
+ * every folder on that way is a real folder, so the target leads where `linkStaysInFolder` counts
+ * it. A link reached through another link (`q -> p/..` beside `p -> .`) can lead out of the
+ * folder. Names compare as some computer holds them as one (`portablePathKey`): a disk that
+ * does not tell case apart follows `P/..` through the link `p`.
+ */
+export function linksPassNoLink(entries: ReadonlyArray<{ path: string; linkTarget?: string }>): boolean {
+  const links = new Set(entries.filter((entry) => entry.linkTarget !== undefined).map((entry) => portablePathKey(entry.path)));
+  return entries.every((entry) => {
+    if (entry.linkTarget === undefined) return true;
+    const reached = entry.path.split('/').slice(0, -1);
+    for (const part of entry.linkTarget.split('/').filter((step) => step !== '' && step !== '.').slice(0, -1)) {
+      if (part === '..') reached.pop();
+      else {
+        reached.push(part);
+        if (links.has(portablePathKey(reached.join('/')))) return false;
+      }
+    }
+    return true;
+  });
 }
 
 const manifestFields = {
@@ -43,7 +67,9 @@ export const fileChanges = z.array(z.discriminatedUnion('kind', [
   z.strictObject({ ...writtenFields, kind: z.literal('modified'), baseSha256: sha256 }),
   z.strictObject({ ...changeFields, kind: z.literal('deleted'), baseSha256: sha256, newSha256: z.null().optional() }),
 ]).refine((change) => !('linkTarget' in change) || change.linkTarget === undefined ||
-  linkStaysInFolder(change.path, change.linkTarget), { message: 'Expected a link target inside the folder' }));
+  linkStaysInFolder(change.path, change.linkTarget), { message: 'Expected a link target inside the folder' }))
+  .refine((changes) => linksPassNoLink(changes.map((change) => ({ path: change.path, linkTarget: 'linkTarget' in change ? change.linkTarget : undefined }))),
+    { message: 'Expected no link reached through another link' });
 /** The longest name of an excluded result, in UTF-8 bytes. */
 export const MAX_EXCLUDED_NAME_BYTES = 1024;
 const utf8 = new TextEncoder();
@@ -86,7 +112,12 @@ export const fileMethods = {
    * under one `.abu-attachments/<group>/`, and the commit puts them into the task's folder.
    */
   'uploads.begin': {
-    params: mutation({ files: z.array(uploadFile), conversationId: id.optional() }),
+    params: mutation({
+      files: z.array(uploadFile).refine((files) => linksPassNoLink(files.map((file) => ({
+        path: file.path, linkTarget: file.kind === 'symlink' ? file.linkTarget : undefined,
+      }))), { message: 'Expected no link reached through another link' }),
+      conversationId: id.optional(),
+    }),
     result: z.union([
       z.strictObject({ uploadId: id, missing: z.array(sha256), freeBytes: uint, capacityKind: z.enum(['disk', 'plan']) }),
       z.strictObject({ noSpace: z.literal(true), neededBytes: uint, freeBytes: uint, capacityKind: z.enum(['disk', 'plan']) }),

@@ -479,7 +479,7 @@ export default function ScheduleEditor({ onCloseAutoFocus }: {
             if (next) { setWorkspacePath(''); setProjectId(''); setPreferredLocation('cloud'); }
           }} />
         )}
-        <AutomationLocationField value={location} onChange={setPreferredLocation}
+        <AutomationLocationField value={location} onChange={setPreferredLocation} connected={!!session}
           cloudDisabled={!cloudReady || !!effectiveWorkspace} deviceDisabled={!!cloudFolderId} localFolder={!!effectiveWorkspace} />
 
         {/* Autonomy tier — the ceiling for this unattended run. Reuses
@@ -506,7 +506,7 @@ export default function ScheduleEditor({ onCloseAutoFocus }: {
         </div>
 
         {/* Output to IM channel */}
-        {location === 'cloud' ? <p className={HINT}>{t.cloud.automationCloudResults}</p> : <div>
+        {location !== 'cloud' && <div>
           <div className={FIELD_LABEL}>{t.schedule.outputChannel}</div>
           <Select
             fullWidth

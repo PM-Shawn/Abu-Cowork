@@ -234,6 +234,7 @@ function ThinkingBlock({ thinking }: { thinking: string }) {
 
 // Message action toolbar
 interface MessageActionsProps {
+  readOnly?: boolean;
   message: Message;
   onEdit: () => void;
   onRegenerate: () => void;
@@ -258,7 +259,7 @@ function MessageTimestamp({ timestamp, className = '' }: { timestamp: number; cl
   );
 }
 
-function MessageActions({ message, onEdit, onRegenerate, isUser, conversationId }: MessageActionsProps) {
+function MessageActions({ message, onEdit, onRegenerate, isUser, conversationId, readOnly }: MessageActionsProps) {
   const { t } = useI18n();
   const showTodosInbox = useLabsFlag(LABS_TODOS_INBOX);
   const [copied, setCopied] = useState(false);
@@ -298,17 +299,17 @@ function MessageActions({ message, onEdit, onRegenerate, isUser, conversationId 
       />
 
       {/* Edit button - only for user messages */}
-      {isUser && (
+      {!readOnly && isUser && (
         <IconButton icon={AppIcons.rename} label={t.chat.edit} size="sm" onClick={onEdit} />
       )}
 
       {/* Regenerate button - only for assistant messages */}
-      {!isUser && (
+      {!readOnly && !isUser && (
         <IconButton icon={AppIcons.retry} label={t.chat.regenerate} size="sm" onClick={onRegenerate} />
       )}
 
       {/* Feedback buttons - only for assistant messages */}
-      {!isUser && (
+      {!readOnly && !isUser && (
         <>
           <IconButton
             icon={AppIcons.thumbsUp}
@@ -336,7 +337,7 @@ function MessageActions({ message, onEdit, onRegenerate, isUser, conversationId 
       )}
 
       {/* Add to Todos button - only for assistant messages */}
-      {showTodosInbox && !isUser && (
+      {!readOnly && showTodosInbox && !isUser && (
         <IconButton
           icon={addedToTodos ? AppIcons.done : AppIcons.todos}
           label={addedToTodos ? t.todos.addedToTodos : t.todos.addToTodos}
@@ -355,7 +356,7 @@ function MessageActions({ message, onEdit, onRegenerate, isUser, conversationId 
         />
       )}
 
-      {!isUser && conversationId && branchMessageId && <ConversationBranchButton conversationId={conversationId} messageId={branchMessageId} />}
+      {!readOnly && !isUser && conversationId && branchMessageId && <ConversationBranchButton conversationId={conversationId} messageId={branchMessageId} />}
     </div>
   );
 }
@@ -409,10 +410,12 @@ function EditInput({
 
 export default function MessageBubble({
   message,
+  readOnly,
   hideAvatar = false,
   actionsOnly = false
 }: {
   message: Message;
+  readOnly?: boolean;
   hideAvatar?: boolean;
   actionsOnly?: boolean;
 }) {
@@ -610,6 +613,7 @@ export default function MessageBubble({
     return (
       <div className="flex items-center gap-2">
         <MessageActions
+          readOnly={readOnly}
           message={message}
           onEdit={() => {}}
           onRegenerate={handleRegenerate}
@@ -657,7 +661,7 @@ export default function MessageBubble({
               <span className="font-medium">{message.delegateAgent.name}</span>
             </div>
           )}
-          {isEditing ? (
+          {isEditing && !readOnly ? (
             <EditInput
               initialContent={textContent}
               delegateAgentName={message.delegateAgent?.name}
@@ -715,7 +719,7 @@ export default function MessageBubble({
                 <div className="max-w-2xl">
                   <InlineMessage
                     tone="danger"
-                    action={!isConvRunning && (isOversizeFailure ? (
+                    action={!readOnly && !isConvRunning && (isOversizeFailure ? (
                       <Button variant="secondary" size="sm" icon={AppIcons.newTaskFromMessage} onClick={handleNewConversationWithDraft}>
                         {t.chat.newConversationAction}
                       </Button>
@@ -764,7 +768,7 @@ export default function MessageBubble({
                 <div className="max-w-2xl">
                   <InlineMessage
                     tone="info"
-                    action={!isConvRunning && (activeConv?.teamId ? (
+                    action={!readOnly && !isConvRunning && (activeConv?.teamId ? (
                       <Button variant="secondary" size="sm" icon={AppIcons.continue} onClick={handleTeamResume}>
                         {t.team.resumeAfterRestartAction}
                       </Button>
@@ -782,6 +786,7 @@ export default function MessageBubble({
               <div className="flex items-center gap-2">
                 {!isConvRunning && (
                   <MessageActions
+                    readOnly={readOnly}
                     message={message}
                     onEdit={handleEdit}
                     onRegenerate={handleRegenerate}
@@ -832,6 +837,7 @@ export default function MessageBubble({
         {!message.isStreaming && !isConvRunning && (
           <div className="mt-2 flex items-center gap-2">
             <MessageActions
+              readOnly={readOnly}
               message={message}
               onEdit={() => {}}
               onRegenerate={handleRegenerate}
@@ -887,6 +893,7 @@ export default function MessageBubble({
         {!message.isStreaming && !isConvRunning && (
           <div className="mt-2 flex items-center gap-2">
             <MessageActions
+              readOnly={readOnly}
               message={message}
               onEdit={() => {}}
               onRegenerate={handleRegenerate}

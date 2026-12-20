@@ -381,7 +381,7 @@ it('accepts tasks.send with published cloud folder attachments and rejects unpub
   const available = RESERVED_BYTES + estimated.result.freeBytes;
   const router = new MethodRouter();
   const transfers = new TransferRegistry(fixture.clock, () => available);
-  registerCloudFolderMethods(router, createCloudFolders(fixture.store, transfers));
+  registerCloudFolderMethods(router, createCloudFolders(fixture.store, transfers, () => false));
   registerTaskMethods(router, createTasks(fixture.store, () => ({
     enqueue: (request: EnqueueRequest) => {
       enqueued.push(request);

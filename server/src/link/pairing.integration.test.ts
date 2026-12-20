@@ -12,7 +12,7 @@ import { testStore, type ManualClock } from '../testing/fixtures';
 import { startTestGate, type TestGate } from '../testing/testGate';
 import { endpointIdOf, generateEd25519 } from './keys';
 import { GateClient } from './gate';
-import { PairingService, type PairEntry } from './pairing';
+import { EntryLimits, PairingService, type PairEntry } from './pairing';
 import { FrameSocket } from './frameSocket';
 
 const require = createRequire(import.meta.url);
@@ -64,7 +64,7 @@ describe('pairing', () => {
   });
 
   async function startEntry(): Promise<string> {
-    entry = await service.startEntry(0, '127.0.0.1', clock);
+    entry = await service.startEntry(0, '127.0.0.1', new EntryLimits(undefined, clock));
     return `127.0.0.1:${entry.port}`;
   }
 

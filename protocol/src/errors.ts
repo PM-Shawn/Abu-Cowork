@@ -12,7 +12,11 @@ export const RpcErrorCode = {
   helloRequired: -32001,
   /** `events.subscribe` asked for events older than the 7 days the server keeps; re-read the lists. */
   eventsExpired: -32002,
-  /** A `clientRequestId` was reused with different content. */
+  /**
+   * A `clientRequestId` was reused with different content, or the server is busy with what the
+   * request acts on (it is still starting, the conversation's cloud run is stopping, a task is
+   * changing a folder, no computer has synced the run settings) and takes the same request later.
+   */
   requestConflict: -32003,
   notFound: -32004,
   /** An approval, answer or outcome choice arrived after another device already settled it. */
@@ -30,6 +34,14 @@ export const RpcErrorCode = {
   outcomeUnknown: -32011,
   focusChanged: -32012,
   inputFailed: -32013,
+  /** A `tasks.create` whose `clientRequestId` its computer abandoned (`tasks.abandonCreate`): it creates no task. */
+  createAbandoned: -32014,
+  /** The server is backing up, restoring, updating or stopping: send the request again once it is back. */
+  maintenance: -32015,
+  /** Some computers treat the two spellings as the same name. */
+  nameTakenBySpelling: -32016,
+  /** The server could not obtain an HTTPS certificate for Webhook callbacks. */
+  certificateFailed: -32017,
 } as const;
 export type RpcErrorCode = typeof RpcErrorCode[keyof typeof RpcErrorCode];
 

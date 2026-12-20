@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { resetGoalDriverForTest } from '@/core/goal/goalDriver';
 import { buildWorker } from '../../../scripts/build-worker.mjs';
+import { createPickedLocations } from '../../../electron/cloud/pickedLocations.cjs';
 import { createTemporaryNames } from '../../../electron/cloud/temporaryNames.cjs';
 import { createTransferHost } from '../../../electron/cloud/transfer.cjs';
 import { createUploadRecords } from '../../../electron/cloud/uploadRecords.cjs';
@@ -15,6 +16,7 @@ import { createResults, registerResultMethods } from '../../../server/src/daemon
 import { memoryBulk, openFileSession, type FileSession, type MemoryBulk } from '../../../server/src/daemon/testing/fileServer';
 import { runOf, script, startRunFixture, stateIs, until, type RunFixture } from '../../../server/src/daemon/testing/runFixture';
 import { pendingItems } from '../../../server/src/daemon/waits';
+import { registerStorageMethods } from '../../../server/src/daemon/storage';
 import { createUploads, registerUploadMethods } from '../../../server/src/daemon/uploads';
 import { createTasks, registerTaskMethods } from '../../../server/src/daemon/workspaces';
 import type { CloudAction } from './bridge';
@@ -22,8 +24,10 @@ import { messageWithAttachments, planCloudAttachments } from './attachments';
 import { addAttachmentsToCloudFolder, addFilesToCloudFolder, createCloudFolder, listCloudFolderFiles, saveCloudFolderFile } from './cloudFolders';
 import { RpcErrorCode, UPLOAD_ENTRY_BYTES } from '@abu/protocol';
 import {
-  checkSpace, estimateUpload, estimateUploadSeconds, prepareCloudTask, resumeCloudTasks, scanFolder, sendCloudFollowUpMessage, sendCloudTask, startCloudTask, type CloudTaskDeps,
+  abortUpload, checkSpace, estimateUpload, estimateUploadSeconds, prepareCloudTask, resumeCloudTasks, scanFolder, sendCloudFollowUpMessage, sendCloudTask, startCloudTask,
+  type CloudTaskDeps,
 } from './uploadPlan';
+import { CloudDisconnectedError } from './client';
 import {
   chooseSaveFolder, chooseWriteBackFolder, pendingWriteBacks, saveResultFile, writeBack, writeBackPending, type WriteBackDeps, type WriteBackRecorder,
 } from './writeBack';
@@ -150,6 +154,8 @@ describe('cloud tasks from this computer', () => {
     registerTaskMethods(router, createTasks(fixture.store, () => fixture.service));
     registerResultMethods(router, createResults(fixture.store, transfers));
     registerCloudFolderMethods(router, createCloudFolders(fixture.store, transfers));
+    // `tasks.abandonCreate`; no method here measures space or removes files.
+    registerStorageMethods(router, fixture.store, () => fixture.service, undefined as never, undefined as never);
     session = await openFileSession(fixture.store, { router, events: fixture.events });
   }
 
@@ -161,12 +167,13 @@ describe('cloud tasks from this computer', () => {
     const records = createUploadRecords(path.join(home, 'app-data'));
     recordSets.push(records);
     const publisher = filePublisher(options.writes ?? []);
+    const picked = createPickedLocations(path.join(home, 'app-data'));
     const host = createTransferHost({
       dataDir: path.join(home, 'app-data'), records, publisher, platform: options.platform ?? process.platform,
-      clock: options.clock ?? stepClock(), chooseFolder: options.chooseFolder ?? (async () => null),
+      clock: options.clock ?? stepClock(), chooseFolder: options.chooseFolder ?? (async () => null), picked,
       copies: createWriteBackCopies({
         appDataDir: path.join(home, 'app-data'), publisher, temporaryNames: createTemporaryNames(records),
-        trash: async () => { throw new Error('No undo expected'); },
+        trash: async () => { throw new Error('No undo expected'); }, picked,
       }),
       openBulk: async () => {
         const bulk = memoryBulk(transfers, session.device.deviceId);
@@ -397,6 +404,51 @@ describe('cloud tasks from this computer', () => {
     expect((await fs.readFile(path.join(workspace(created.conversationId), 'big.bin'))).equals(big)).toBe(true);
     expect(await again.records.list('upload', session.identity.serverId)).toEqual([]);
   }, 120_000);
+
+  /** `deps` whose `tasks.create` is lost with the connection, before the server gets it or after it answered. */
+  function losingCreate(deps: CloudTaskDeps, when: 'before' | 'after'): CloudTaskDeps {
+    const call = (async (method: string, params: unknown, options?: unknown) => {
+      if (method !== 'tasks.create') return (deps.call as (...args: unknown[]) => Promise<unknown>)(method, params, options);
+      if (when === 'after') await (deps.call as (...args: unknown[]) => Promise<unknown>)(method, params, options);
+      throw new CloudDisconnectedError();
+    }) as CloudTaskDeps['call'];
+    return { ...deps, call };
+  }
+  const conversationsOf = () => fixture.store.db.prepare('SELECT id, deleted_at FROM conversations').all() as Array<{ id: string; deleted_at: number | null }>;
+
+  it('gives up a task whose request never reached the server, and the same request sent later creates none', async () => {
+    await open(script({ TASK_GIVEN_UP: ['Done.'] }));
+    const root = await folder({ 'a.txt': 'a' });
+    const app = startApp();
+    const lost = losingCreate(app.deps, 'before');
+    const prepared = await prepareCloudTask(lost, { root, task: { message: 'TASK_GIVEN_UP', ...TASK } });
+    await expect(sendCloudTask(lost, prepared)).rejects.toBeInstanceOf(CloudDisconnectedError);
+
+    await abortUpload(app.deps, prepared);
+
+    expect(app.calls.map((call) => call.action)).toContain('upload.forget');
+    expect(await app.records.list('upload', session.identity.serverId)).toEqual([]);
+    await expect(app.deps.call('tasks.create', {
+      ...prepared.task, workspace: { kind: 'empty' }, origin: { deviceId: app.deps.deviceId }, clientRequestId: prepared.createRequestId,
+    })).rejects.toMatchObject({ code: RpcErrorCode.createAbandoned });
+    expect(conversationsOf()).toEqual([]);
+  });
+
+  it('gives up a task the server created whose answer was lost: the server deletes it', async () => {
+    await open(script({ TASK_ANSWER_LOST: ['Done.'] }));
+    const root = await folder({ 'a.txt': 'a' });
+    const app = startApp();
+    const lost = losingCreate(app.deps, 'after');
+    const prepared = await prepareCloudTask(lost, { root, task: { message: 'TASK_ANSWER_LOST', ...TASK } });
+    await expect(sendCloudTask(lost, prepared)).rejects.toBeInstanceOf(CloudDisconnectedError);
+    const [made] = conversationsOf();
+    expect(made).toMatchObject({ deleted_at: null });
+
+    await abortUpload(app.deps, prepared);
+
+    expect(conversationsOf()).toEqual([{ id: made!.id, deleted_at: expect.any(Number) }]);
+    expect(await app.records.list('upload', session.identity.serverId)).toEqual([]);
+  });
 
   it('does not send a folder larger than the server has room for, and says both numbers', async () => {
     await open(script({}), 5 * GIB + 10);
@@ -650,7 +702,7 @@ describe('cloud tasks from this computer', () => {
       return answer;
     };
     await expect(addFilesToCloudFolder({ ...app.deps, call }, folderId, [path.join(material, 'i.txt')]))
-      .rejects.toMatchObject({ name: 'CloudRpcError', code: RpcErrorCode.invalidParams });
+      .rejects.toMatchObject({ name: 'CloudRpcError', code: RpcErrorCode.nameTakenBySpelling });
     expect(puts).toHaveLength(1);
     expect(await fs.readdir(serverFolder)).toEqual(['ı.txt']);
   }, 20_000);

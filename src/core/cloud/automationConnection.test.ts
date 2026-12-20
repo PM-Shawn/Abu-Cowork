@@ -98,11 +98,28 @@ describe('startAutomationConnection', () => {
     const schedulesRead = () => call.mock.calls.filter(([method]) => method === 'schedules.list').length;
     publish({ status: 'connected', server: office, revision: 1 });
     await vi.waitFor(() => expect(useToastStore.getState().toasts).toHaveLength(1));
-    expect(useToastStore.getState().toasts[0]).toMatchObject({ type: 'error', message: 'Server is busy' });
+    expect(useToastStore.getState().toasts[0]).toMatchObject({ type: 'error', title: 'Could not load cloud automations' });
+    expect(JSON.stringify(useToastStore.getState().toasts)).not.toContain('Server is busy');
 
     refusal = new CloudDisconnectedError();
     publish({ status: 'connected', server: office, revision: 2 });
     await vi.waitFor(() => expect(schedulesRead()).toBe(2));
+    refusal = new CloudRpcError(-32601, 'schedules.list is not available on this server');
+    publish({ status: 'connected', server: office, revision: 3 });
+    await vi.waitFor(() => expect(schedulesRead()).toBe(3));
+    publish({ status: 'connected', server: office, revision: 4 });
+    publish({ status: 'connected', server: office, revision: 4 });
+    await vi.waitFor(() => expect(useScheduleStore.getState().cloudTasks).toEqual({ report }));
+    expect(schedulesRead()).toBe(4);
     expect(useToastStore.getState().toasts).toHaveLength(1);
+  });
+
+  it('keeps RPC names out of save errors', async () => {
+    const { reportAutomationError } = await import('./automationConnection');
+    reportAutomationError(new CloudRpcError(-32603, 'schedules.save failed'));
+    reportAutomationError(new CloudDisconnectedError());
+    expect(useToastStore.getState().toasts.map(({ message }) => message).sort()).toEqual([
+      'Check the server connection and try again.', 'The server did not complete this. Try again later.',
+    ]);
   });
 });

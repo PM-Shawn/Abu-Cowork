@@ -403,10 +403,10 @@ describe('TriggerEditor', () => {
     expect(screen.getByRole('option', { name: cloud.title })).toHaveAttribute('aria-disabled', 'true');
   });
 
-  it('keeps the webhook editor open and shows the certificate failure returned by the server', async () => {
+  it.each([-32017, -32999])('keeps the webhook editor open and explains server error %i', async (code) => {
     vi.useFakeTimers();
     vi.setSystemTime(BASE_TIME);
-    const failure = new CloudRpcError(-32603, 'Certificate authority rejected the DNS challenge');
+    const failure = new CloudRpcError(code, 'Certificate authority rejected the DNS challenge');
     const call = vi.fn().mockRejectedValue(failure);
     vi.spyOn(cloudConnection, 'automationSession').mockReturnValue({
       serverId: 'server', capabilities: ['triggers'], call,
@@ -424,7 +424,9 @@ describe('TriggerEditor', () => {
       expect(useTriggerStore.getState().showEditor).toBe(true);
       expect(useTriggerStore.getState().cloudTriggers).toEqual({});
       const toast = useToastStore.getState().toasts.at(-1)!;
-      expect(toast).toMatchObject({ type: 'error', title: getI18n().panel.saveFailedTitle, message: failure.message });
+      expect(toast).toMatchObject({ type: 'error', title: getI18n().panel.saveFailedTitle, message: code === -32017
+        ? '无法为 Webhook 地址申请 HTTPS 证书。请确认服务器能访问外网（出站 443 端口）并能解析域名，一小时后再保存一次。'
+        : getI18n().cloud.automationRefusedHint });
       useToastStore.getState().removeToast(toast.id);
     } finally {
       vi.useRealTimers();

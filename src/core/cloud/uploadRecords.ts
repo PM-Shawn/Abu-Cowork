@@ -55,15 +55,27 @@ export const cloudTaskRequestSchema = z.strictObject({
 });
 export type CloudTaskRequest = z.infer<typeof cloudTaskRequestSchema>;
 
-export const uploadStateSchema = z.enum(['uploading', 'noSpace', 'created']);
+/** `abandoning`: the upload is being given up (`abortUpload`); it is only given up from then on, never sent. */
+export const uploadStateSchema = z.enum(['uploading', 'noSpace', 'created', 'abandoning']);
 
 export const uploadRecordSchema = z.strictObject({
   kind: z.literal('upload'),
   /** The `uploads.begin` request; it names the record. */
   clientRequestId: requestId,
   serverId: z.string().min(1),
-  /** The folder of this computer the task works in; null for a task that has only attachments. */
+  /** The folder of this computer the task works in; null for a task that has only attachments or none. */
   scan: folderScanSchema.nullable(),
+  /**
+   * A task that sends nothing: it works in a new empty folder or in a cloud folder, and the record
+   * keeps only the request that creates it, so a send asked again creates no second task.
+   */
+  workspace: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('empty') }),
+    z.strictObject({ kind: z.literal('cloudFolder'), cloudFolderId: z.string().min(1) }),
+  ]).optional(),
+  /** The conversation of this computer that sent the task and its message: a restart joins the send to them again. */
+  localConversationId: z.string().min(1).optional(),
+  messageId: z.string().min(1).optional(),
   /** The attachments, copied under `.abu-attachments/` of a folder of the main process (`attachments.ts`). */
   attachments: folderScanSchema.optional(),
   handoffConversationId: z.string().min(1).optional(),
@@ -78,6 +90,14 @@ export const uploadRecordSchema = z.strictObject({
   /** Chunks the server confirmed. */
   confirmed: z.array(sha256),
   state: uploadStateSchema,
+  /** `tasks.create` was sent for the upload: its task may exist whether or not the answer came. */
+  creating: z.literal(true).optional(),
+  /**
+   * The `tasks.abandonCreate` request that gives up the task of a `creating` record. The main
+   * process gives it with the mark `abandoning`, so a request whose answer was lost is sent again
+   * as the same one.
+   */
+  abandonRequestId: requestId.optional(),
   space: z.strictObject({ neededBytes: uint, freeBytes: uint }).optional(),
   workspaceId: z.string().min(1).optional(),
   conversationId: z.string().min(1).optional(),
@@ -97,7 +117,8 @@ export function uploadBytes(record: Pick<UploadRecord, 'scan' | 'attachments'>):
 
 /** The fields the renderer changes as an upload moves on; the rest are fixed when it starts. */
 export const uploadPatchSchema = uploadRecordSchema.pick({
-  putRequestIds: true, uploadId: true, confirmed: true, state: true, space: true, workspaceId: true, conversationId: true, queuePosition: true,
+  putRequestIds: true, uploadId: true, confirmed: true, state: true, creating: true, space: true, workspaceId: true,
+  conversationId: true, queuePosition: true, commitRequestId: true,
 }).partial().strict();
 export type UploadPatch = z.infer<typeof uploadPatchSchema>;
 
@@ -121,6 +142,8 @@ export const writeBackRecordSchema = z.strictObject({
   outcomes: z.record(z.string(), appliedFileSchema),
   /** Names of the files saved beside the originals, by path. */
   asideNames: z.record(z.string(), z.string()),
+  /** Links left in the cloud, by path: written here, each would lead through a link of this folder. */
+  linksLeft: z.array(z.string()).optional(),
 });
 export type WriteBackRecord = z.infer<typeof writeBackRecordSchema>;
 

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { canonicalize } from 'json-canonicalize';
 import { z } from 'zod';
-import type { ToolResult } from '@/types';
+import type { ToolExecutionContext, ToolResult } from '@/types';
 import { RuntimeContinuationFailure } from '@/core/agent/runtimeContinuation';
 import { daemonMethods, WORKER_ERROR_CODES } from '@abu/protocol/worker';
 import { isDaemonError, type DaemonChannel } from './daemonChannel';
@@ -12,6 +12,7 @@ export interface ExternalCall {
   toolUseId: string;
   toolName: string;
   input: Record<string, unknown>;
+  reportMetadata?: ToolExecutionContext['reportMetadata'];
 }
 
 /** What a tool states about the result of its operation while `execute` runs. */
@@ -60,6 +61,7 @@ export async function runExternalOperation(daemon: Pick<DaemonChannel, 'request'
   }
   const operation = await daemon.request('ops.begin', params.data).then(undefined, recordingFailure);
   if (operation.kind === 'completed') {
+    if (operation.userConfirmed) call.reportMetadata?.({ userConfirmed: true });
     if (stated) {
       stated.reused = true;
       if (operation.isError !== undefined) stated.isError = operation.isError;

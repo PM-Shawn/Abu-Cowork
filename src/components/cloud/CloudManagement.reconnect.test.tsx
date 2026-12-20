@@ -186,12 +186,12 @@ describe('a delete whose answer is lost with the connection', () => {
     await answerYes('这段对话还有 1 个后台命令在运行');
     expect(order).toEqual(['server delete']);
     expect(cloudConnection.getSnapshot().status).toBe('offline');
-    // Offline, the management has left the page.
-    expect(screen.queryByText('季度报告')).toBeNull();
+    expect(screen.getByText('季度报告')).toBeVisible();
+    expect(screen.queryByRole('button', { name: '删除「季度报告」' })).toBeNull();
 
     await advance(RECONNECT_MS);
     expect(cloudConnection.getSnapshot().status).toBe('connected');
-    // The watch has read the list, which names the task deleted, and the management is back.
+    // The watch has read the list, which names the task deleted.
     expect(server.sent('conversations.list').length).toBeGreaterThan(1);
     expect(screen.getByText('远处的对话')).toBeInTheDocument();
     // The stop of the background commands has not answered: the conversation is still here.

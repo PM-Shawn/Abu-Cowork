@@ -1,11 +1,13 @@
 // @vitest-environment happy-dom
 /// <reference types="@testing-library/jest-dom" />
 
-import { cleanup, render as renderBare, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render as renderBare, screen } from '@testing-library/react';
 import type { ReactElement } from 'react';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import { getI18n, initLanguage } from '@/i18n';
+import zhCN from '@/i18n/locales/zh-CN';
+import enUS from '@/i18n/locales/en-US';
 import { useChatStore } from '@/stores/chatStore';
 import { useTaskExecutionStore } from '@/stores/taskExecutionStore';
 import { useWorkProcessFoldStore } from '@/stores/workProcessFoldStore';
@@ -38,14 +40,73 @@ function step(execId: string, id: string, toolName: string, type: ExecutionStep[
 // wording comes from the settled path: it must still say the turn waits.
 describe('MessageGroup — a turn waiting for the answer to its question', () => {
   beforeEach(() => {
+    vi.useFakeTimers();
     initLanguage('en-US');
     useTaskExecutionStore.setState({ executions: {}, activeExecutionId: null, loopIdIndex: {} });
     useWorkProcessFoldStore.getState().reset();
   });
   afterEach(() => {
     cleanup();
+    vi.useRealTimers();
     useTaskExecutionStore.setState({ executions: {}, activeExecutionId: null, loopIdIndex: {} });
     useWorkProcessFoldStore.getState().reset();
+  });
+
+  it('offers only copy for messages read from another computer', () => {
+    const t = getI18n().chat;
+    const user: Message = { id: 'u', role: 'user', content: 'Send report', timestamp: 1 };
+    const reply: Message = { id: 'a', role: 'assistant', content: 'Finished', timestamp: 2 };
+    render(<><MessageGroup conversationId="mirror" messages={[user]} readOnly />
+      <MessageGroup conversationId="mirror" messages={[reply]} readOnly /></>);
+    expect(screen.getAllByRole('button', { name: t.copy })).toHaveLength(2);
+    for (const name of [t.edit, t.regenerate, t.feedbackPositive, t.feedbackNegative]) {
+      expect(screen.queryByRole('button', { name })).toBeNull();
+    }
+  });
+
+  it('keeps the recorded cloud answers and completion visible when work is folded', () => {
+    const t = getI18n();
+    const messages: Message[] = [
+      { id: 'user', role: 'user', content: 'Send report', timestamp: 1, loopId: LOOP_ID },
+      { id: 'tools', role: 'assistant', content: '', timestamp: 2, loopId: LOOP_ID, toolCalls: [
+        { id: 'q', name: TOOL_NAMES.ASK_USER_QUESTION, input: {}, result: '用户已作答：\n1. [日期] 选择哪一周？\n   → 本周' },
+        { id: 'o', name: TOOL_NAMES.HTTP_FETCH, input: {}, result: 'Confirmed elsewhere', userConfirmed: true },
+      ] },
+      { id: 'final', role: 'assistant', content: 'Finished', timestamp: 3, loopId: LOOP_ID },
+    ];
+    render(<MessageGroup conversationId="server" messages={messages} cloudConversation />);
+    expect(screen.getByText(/本周/)).toBeVisible();
+    expect(screen.getByText(t.cloudRun.outcomeConfirmed)).toBeVisible();
+  });
+
+  it.each([zhCN.cloudRun.outcomeConfirmed, enUS.cloudRun.outcomeConfirmed])('does not promote file content to confirmation: %s', result => {
+    const messages: Message[] = [
+      { id: 'user', role: 'user', content: 'Read report', timestamp: 1, loopId: LOOP_ID },
+      { id: 'tools', role: 'assistant', content: '', timestamp: 2, loopId: LOOP_ID, toolCalls: [
+        { id: 'read', name: TOOL_NAMES.READ_FILE, input: { userConfirmed: true }, result },
+      ] },
+      { id: 'final', role: 'assistant', content: 'Finished', timestamp: 3, loopId: LOOP_ID },
+    ];
+    render(<MessageGroup conversationId="server" messages={messages} cloudConversation />);
+    expect(screen.queryByText(getI18n().cloudRun.outcomeConfirmed)).toBeNull();
+  });
+
+  it('shows a static wait for a legacy device step and resumes the same step', () => {
+    const messages: Message[] = [
+      { id: 'user', role: 'user', content: 'Read report', timestamp: 1, loopId: LOOP_ID, runState: 'running' },
+      { id: 'tools', role: 'assistant', content: '', timestamp: 2, loopId: LOOP_ID,
+        toolCalls: [{ id: 'device', name: 'read_device_file', input: {}, isExecuting: true }] },
+    ];
+    const placeholder: Message = { id: 'thinking', role: 'assistant', content: '', isStreaming: true, timestamp: 3, loopId: LOOP_ID };
+    const { container, rerender } = render(<MessageGroup conversationId="server" messages={[...messages, placeholder]} isLastGroup cloudWaiting />);
+    const header = container.querySelector('.task-block > button')!;
+    expect(header).toHaveTextContent(getI18n().cloud.needsActionSection);
+    fireEvent.click(header);
+    expect(container).toHaveTextContent('Read a file on this computer');
+    expect(container).not.toHaveTextContent('read_device_file');
+    expect(container.querySelector('[data-ds-spinner]')).toBeNull();
+    rerender(<MessageGroup conversationId="server" messages={messages} isLastGroup />);
+    expect(header).not.toHaveTextContent(getI18n().cloud.needsActionSection);
   });
 
   it('titles the block with the wait, without a spinner, over the counts of the finished reads', () => {
@@ -91,7 +152,7 @@ describe('MessageGroup — a turn waiting for the answer to its question', () =>
     store.addStep(execution.id, step(execution.id, 'read-2', TOOL_NAMES.READ_FILE, 'file-read', 'completed'));
     store.addStep(execution.id, step(execution.id, 'ask-1', TOOL_NAMES.ASK_USER_QUESTION, 'tool', 'running'));
 
-    const { container } = render(
+    const { container, rerender } = render(
       <MessageGroup conversationId={conversation.id} messages={conversation.messages} isLastGroup />,
     );
 
@@ -99,6 +160,11 @@ describe('MessageGroup — a turn waiting for the answer to its question', () =>
     expect(header).not.toBeNull();
     expect(header!.textContent).toBe(t.userQuestion.waitingForAnswer);
     expect(header!.querySelector('[data-ds-spinner]')).toBeNull();
+    fireEvent.click(header!);
+    expect(screen.getAllByText(t.userQuestion.waitingForAnswer)).toHaveLength(1);
     expect(screen.queryByText(/Read 2 files/)).toBeNull();
+    rerender(<MessageGroup conversationId={conversation.id} messages={conversation.messages} isLastGroup cloudWaiting />);
+    expect(container.querySelector('.task-block > button')).toHaveTextContent(t.cloud.needsActionSection);
+    expect(container.querySelector('.task-block [data-ds-spinner]')).toBeNull();
   });
 });

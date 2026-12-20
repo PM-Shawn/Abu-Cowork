@@ -153,6 +153,15 @@ export function registerCoreMethods(router: MethodRouter, deps: CoreMethodDeps):
     return { ok: true };
   });
 
+  router.register('conversations.watch', ({ id }, { session }) => {
+    conversationDir(deps.store, id);
+    return session.watch(id);
+  });
+  router.register('conversations.unwatch', (_params, { session }) => {
+    session.unwatch();
+    return { ok: true };
+  });
+
   router.register('conversations.read', ({ id, fromLine, beforeLine, limit }) => {
     const { messages } = readMessages(deps.store, id);
     const total = messages.length;

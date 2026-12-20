@@ -56,7 +56,7 @@ describe('ChangedFilesCard cloud write-back', () => {
     initLanguage('en-US');
   });
 
-  it('labels cloud write-back files as 在云端修改, 在云端新建, 在云端删除 and supports undo', async () => {
+  it('labels synced cloud edits, creations and deletions and supports undo', async () => {
     const files: TurnChangedFile[] = [
       { path: '/ws/a.txt', display: 'a.txt', status: 'modified', added: 2, deleted: 1, hunks: [] },
       { path: '/ws/b.txt', display: 'b.txt', status: 'created', added: 5, deleted: 0, hunks: [] },
@@ -89,9 +89,9 @@ describe('ChangedFilesCard cloud write-back', () => {
     render(<ChangedFilesCard conversationId={CONV_ID} loopId={LOOP_ID} />);
 
     const card = await screen.findByTestId('changed-files-card');
-    expect(within(card).getByText('在云端修改')).toBeInTheDocument();
-    expect(within(card).getByText('在云端新建')).toBeInTheDocument();
-    expect(within(card).getByText('在云端删除')).toBeInTheDocument();
+    expect(within(card).getByText('云端修改 · 已同步到电脑')).toBeInTheDocument();
+    expect(within(card).getByText('云端新建 · 已同步到电脑')).toBeInTheDocument();
+    expect(within(card).getByText('云端删除 · 已同步到电脑')).toBeInTheDocument();
 
     // Undo button works through the existing turn undo flow.
     fireEvent.click(within(card).getByRole('button', { name: '撤销' }));

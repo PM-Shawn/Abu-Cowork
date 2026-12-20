@@ -20,7 +20,9 @@ export function createConnectorTools(daemon: Pick<DaemonChannel, 'request'>, def
       const toolUseId = context?.toolCallId;
       if (!toolUseId) throw new Error(`${definition.name} requires its tool call identity`);
       const call = () => daemon.request('connector.call', { toolUseId, name: definition.name, input: input as DaemonParams<'connector.call'>['input'] });
-      if (definition.externalEffect === 'always') return runExternalOperation(daemon, { toolUseId, toolName: definition.name, input }, call);
+      if (definition.externalEffect === 'always') {
+        return runExternalOperation(daemon, { toolUseId, toolName: definition.name, input, reportMetadata: context.reportMetadata }, call);
+      }
       return call().then(undefined, (error: unknown) => {
         if (isDaemonError(error, WORKER_ERROR_CODES.requestDenied) && error instanceof Error) return `Error: ${error.message}`;
         throw error;

@@ -16,6 +16,7 @@ import {
   scopedAuthorizeWorkspace,
   getPermissionDirectory,
   isCatastrophicDeleteTarget,
+  isUNCPath,
 } from './pathSafety';
 import { setPlatformForTest } from '../../test/helpers';
 
@@ -23,6 +24,19 @@ vi.mock('../../utils/electronHost', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../utils/electronHost')>()),
   canonicalizeElectronPathForPolicy: vi.fn().mockResolvedValue(null),
 }));
+
+describe('isUNCPath', () => {
+  it.each([
+    ['//host/share/a.png', true],
+    ['\\\\host\\share\\a.png', true],
+    ['\\\\?\\UNC\\host\\share\\a.png', true],
+    ['//?/UNC/host/share/a.png', true],
+    ['file://host/share/a.png', false],
+    ['\\\\?\\C:\\work\\a.png', false],
+  ] as const)('classifies %s', (path, expected) => {
+    expect(isUNCPath(path)).toBe(expected);
+  });
+});
 
 describe('pathSafety', () => {
   beforeEach(() => {

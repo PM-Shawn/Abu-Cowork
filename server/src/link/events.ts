@@ -3,6 +3,7 @@ import type { z } from 'zod';
 import { getSetting, setSetting } from '../store/settings';
 import type { Store } from '../store/store';
 import { RpcFailure } from './rpcFailure';
+import { LiveViewers } from './liveOutput';
 
 /** Events are kept for 7 days; a client that missed more re-reads its lists (tech plan §8.1). */
 export const EVENT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
@@ -17,6 +18,7 @@ export interface EventRecord {
 }
 
 export interface EventLog {
+  viewers: LiveViewers;
   /** Stores the event and hands it to every listener; returns its `seq`. */
   publishEvent<T extends EventType>(type: T, conversationId: string | null, payload: z.input<(typeof events)[T]>): number;
   currentSeq(): number;
@@ -61,14 +63,16 @@ export function createEventLog(store: Store): EventLog {
   };
 
   return {
+    viewers: new LiveViewers(),
     publishEvent(type, conversationId, payload) {
       const schema = events[type] as z.ZodType;
       if (!schema) throw new Error(`Unknown event type ${type}`);
       const checked = schema.parse(payload);
       // Sent to the devices connected now and not kept: a device that connects later reads the lists.
-      if (type === 'library.changed' || type === 'settings.changed' || type === 'device.remoteControlChanged') {
+      if (type === 'conversation.output' || type === 'library.changed' || type === 'settings.changed' || type === 'device.remoteControlChanged') {
         const seq = currentSeq();
-        for (const listener of listeners) listener({ seq, type, payload: checked });
+        for (const listener of listeners) listener({ seq, type, payload: checked,
+          ...(type === 'conversation.output' && conversationId !== null ? { conversationId } : {}) });
         return seq;
       }
       return store.transaction(() => {

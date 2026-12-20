@@ -109,6 +109,7 @@ export function QuestionDock({ payload, onAnswer, onCancel, onArrivedWithoutFocu
   const confirmMode = !!payload?.confirm;
 
   const [page, setPage] = useState(0);
+  const [collapsed, setCollapsed] = useState(false);
   const [questionStates, setQuestionStates] = useState<QuestionState[]>(() =>
     initQuestionStates(total),
   );
@@ -230,17 +231,10 @@ export function QuestionDock({ payload, onAnswer, onCancel, onArrivedWithoutFocu
     submitWith(questionStates);
   }, [submitWith, questionStates]);
 
-  // Single-select: apply the choice, then advance — or submit if it's the
-  // last page. On the last page we submit with a freshly-derived snapshot so
-  // the just-applied selection is included without waiting on a re-render.
   const selectAndAdvance = useCallback((label: string) => {
-    const next = questionStates.map((s, i) =>
-      i === page ? { ...s, selected: new Set([label]), otherChecked: false, skipped: false } : s,
-    );
-    setQuestionStates(next);
-    if (isLast) submitWith(next);
-    else goNext();
-  }, [questionStates, page, isLast, submitWith, goNext]);
+    toggleOption(label, false);
+    if (!isLast) goNext();
+  }, [toggleOption, isLast, goNext]);
 
   // Skip marks the current question skipped and advances. On the last page it
   // submits, provided at least one other question carries a real answer.
@@ -271,7 +265,7 @@ export function QuestionDock({ payload, onAnswer, onCancel, onArrivedWithoutFocu
   const rowCount = (q?.options.length ?? 0) + 2; // options + Other + Skip
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (busy) return;
+    if (busy || collapsed) return;
     // Don't hijack typing inside the "Other" text field.
     if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) {
       if (e.key === 'Escape') {
@@ -317,9 +311,7 @@ export function QuestionDock({ payload, onAnswer, onCancel, onArrivedWithoutFocu
           const label = q.options[highlight].label;
           if (q.multiSelect) {
             toggleOption(label, true);
-          } else if (confirmMode) {
-            // Confirm mode: first Enter selects; a second Enter on the
-            // already-selected option submits (still an explicit two-step).
+          } else if (confirmMode || isLast) {
             if (state.selected.has(label) && canSubmit) handleSubmit();
             else toggleOption(label, false);
           } else {
@@ -343,6 +335,12 @@ export function QuestionDock({ payload, onAnswer, onCancel, onArrivedWithoutFocu
   if (total === 0) return null;
 
   const hint = q.multiSelect ? t.userQuestion.multiSelectHint : t.userQuestion.singleSelectHint;
+  const submit = confirmMode ? t.userQuestion.confirmButton : t.userQuestion.submitButton;
+  const navHint = total === 1
+    ? format(composerAnswerRef ? t.userQuestion.cloudSingleNavHint : t.userQuestion.singleNavHint, {
+      keys: format(q.multiSelect ? t.userQuestion.multipleChoiceKeys : t.userQuestion.singleChoiceKeys, { submit }),
+    })
+    : (composerAnswerRef ? t.userQuestion.cloudNavHint : t.userQuestion.navHint);
   const optionCount = q.options.length;
 
   return (
@@ -353,36 +351,39 @@ export function QuestionDock({ payload, onAnswer, onCancel, onArrivedWithoutFocu
       role="group"
       aria-labelledby={questionId}
       onKeyDown={handleKeyDown}
-      className="overflow-hidden rounded-panel border border-separator bg-surface outline-none"
+      className="overflow-hidden rounded-panel border border-separator bg-surface outline-none focus-visible:ring-2 focus-visible:ring-focus"
     >
-      {/* Header: question + pager */}
-      <div className="flex items-start gap-2 border-b border-separator px-3 py-2">
-        {!confirmMode && (
-          <span className="flex h-lh shrink-0 items-center text-ui">
-            <Icon icon={AppIcons.conversation} size="sm" className="text-label-secondary" />
-          </span>
-        )}
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <Tag>{q.header}</Tag>
-            <span className="text-caption text-label-tertiary">{hint}</span>
+      <div className={cn('px-3', !collapsed && 'border-b border-separator py-2')}>
+        <div className={cn('flex items-center justify-between gap-2', collapsed && 'h-9')}>
+          {collapsed ? (
+            <p id={questionId} className="truncate text-ui text-label">{format(t.userQuestion.collapsed, { question: q.question })}</p>
+          ) : (
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              {!confirmMode && <Icon icon={AppIcons.conversation} size="sm" className="text-label-secondary" />}
+              <Tag>{q.header}</Tag>
+              <span className="text-caption text-label-tertiary">{hint}</span>
+            </div>
+          )}
+          <div className="flex shrink-0 items-center gap-1">
+            {!collapsed && total > 1 && <>
+              <span className="mr-1 text-caption tabular-nums text-label-tertiary">
+                {format(t.userQuestion.pager, { current: page + 1, total })}
+              </span>
+              <IconButton size="sm" icon={AppIcons.previous} label={t.userQuestion.prevQuestion} onClick={goPrev} disabled={page === 0} busy={busy} />
+              <IconButton size="sm" icon={AppIcons.disclose} label={t.userQuestion.nextQuestion} onClick={goNext} disabled={isLast} busy={busy} />
+            </>}
+            {!collapsed && onCancel && <IconButton size="sm" icon={AppIcons.close} label={t.userQuestion.close} onClick={onCancel} />}
+            {!confirmMode && <IconButton size="sm" icon={collapsed ? AppIcons.expand : AppIcons.collapse}
+              label={collapsed ? t.userQuestion.expandQuestion : t.userQuestion.collapseQuestion}
+              aria-expanded={!collapsed} onClick={() => setCollapsed(!collapsed)} />}
           </div>
-          <p id={questionId} className="mt-1 text-ui text-label">{q.question}</p>
         </div>
-        {/* Pager controls */}
-        <div className="flex shrink-0 items-center gap-1">
-          <span className="mr-1 text-caption tabular-nums text-label-tertiary">
-            {format(t.userQuestion.pager, { current: page + 1, total })}
-          </span>
-          <IconButton size="sm" icon={AppIcons.previous} label={t.userQuestion.prevQuestion} onClick={goPrev} disabled={page === 0} busy={busy} />
-          <IconButton size="sm" icon={AppIcons.disclose} label={t.userQuestion.nextQuestion} onClick={goNext} disabled={isLast} busy={busy} />
-          {onCancel && <IconButton size="sm" icon={AppIcons.close} label={t.userQuestion.close} onClick={onCancel} />}
-        </div>
+        {!collapsed && <p id={questionId} className="mt-1 text-ui text-label">{q.question}</p>}
       </div>
 
       {/* A page turn puts the answers of the next question where the answers just pressed were:
           they settle again with every page. The pager above keeps its meaning and stays in use. */}
-      <Settling settleKey={page}>
+      {!collapsed && <Settling settleKey={page}>
       {/* Options for the current question */}
       <div className="space-y-1 px-3 py-2" onClickCapture={busy ? (event) => {
         event.preventDefault();
@@ -393,7 +394,13 @@ export function QuestionDock({ payload, onAnswer, onCancel, onArrivedWithoutFocu
           return (
             <Pressable
               key={oIdx}
+              aria-pressed={isChecked}
               aria-disabled={busy || undefined}
+              onKeyDown={(event) => {
+                if (event.key !== 'Enter' || confirmMode || q.multiSelect || !isLast || !isChecked || !canSubmit) return;
+                event.preventDefault();
+                handleSubmit();
+              }}
               onClick={() => {
                 if (q.multiSelect) toggleOption(opt.label, true);
                 else if (confirmMode) toggleOption(opt.label, false);
@@ -473,7 +480,7 @@ export function QuestionDock({ payload, onAnswer, onCancel, onArrivedWithoutFocu
 
       {/* Footer: hint + next/submit */}
       <div className="flex items-center justify-between gap-2 border-t border-separator px-3 py-2">
-        <p className="text-caption text-label-tertiary">{composerAnswerRef ? t.userQuestion.cloudNavHint : t.userQuestion.navHint}</p>
+        <p className="text-caption text-label-tertiary">{navHint}</p>
         {isLast ? (
           <Button
             variant="primary"
@@ -483,7 +490,7 @@ export function QuestionDock({ payload, onAnswer, onCancel, onArrivedWithoutFocu
             disabled={!canSubmit}
             title={!canSubmit ? t.userQuestion.submitDisabledHint : undefined}
           >
-            {confirmMode ? t.userQuestion.confirmButton : t.userQuestion.submitButton}
+            {submit}
           </Button>
         ) : (
           <Button
@@ -497,7 +504,7 @@ export function QuestionDock({ payload, onAnswer, onCancel, onArrivedWithoutFocu
           </Button>
         )}
       </div>
-      </Settling>
+      </Settling>}
     </Settling>
   );
 }

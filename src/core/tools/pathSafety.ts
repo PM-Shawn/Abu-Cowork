@@ -488,7 +488,7 @@ function normalizeForCompare(path: string): string {
  * rejected before normalization: stripping `\\?\` from an extended UNC path
  * would otherwise turn it into the misleading local-looking `/UNC/...`.
  */
-function isUNCPath(rawPath: string): boolean {
+export function isUNCPath(rawPath: string): boolean {
   const p = rawPath.replace(/\\/g, '/');
   if (/^\/\/\?\/[a-zA-Z]:(?:\/|$)/.test(p)) return false;
   if (p.startsWith('//?/') || p.startsWith('//./')) return true;

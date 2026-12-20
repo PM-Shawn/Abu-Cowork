@@ -183,7 +183,7 @@ it('returns the ACME refusal to the paired desktop without saving the trigger, t
   const triggers = new SqliteTriggers(store);
   registerAutomationMethods(router, { schedules: new SqliteSchedules(store), triggers,
     origin: () => 'https://' + host, ensureCertificate: () => manager.ensureCertificate(), sourcesChanged: () => {}, checkSource: async () => {} });
-  registerCloudFolderMethods(router, createCloudFolders(store, new TransferRegistry(store.now)));
+  registerCloudFolderMethods(router, createCloudFolders(store, new TransferRegistry(store.now), () => false));
   const trigger = {
     id: 'monitor', name: 'Monitor', status: 'active', location: 'cloud', timezone: 'UTC',
     source: { type: 'http' }, filter: { type: 'always' }, action: { prompt: 'Report' },

@@ -346,10 +346,11 @@ function createLinkHost(native, options) {
  * `publisher` writes results and undone files into the computer's folders (default: the native
  * helper's no-overwrite publication), each staging name it writes there recorded until it is
  * gone; `chooseFolder` shows the system folder dialog of 「选择存放位置」 under the title it is given;
+ * `picked` keeps what the person picks in the open dialogs, this host's own included;
  * `onScanProgress` hears how far a folder scan got; `appDataDir` holds the conversations, whose
  * turns keep what a write-back changed; `trash` moves a file to the system trash when such a
  * turn is undone.
- * @param {{ native: typeof import('@abu/link-native'), appVersion: string, dataDir: string, appDataDir: string, trash: (absolute: string) => Promise<void>, libraryRoot?: string, secrets: { get(key: string): string | null, set(key: string, value: string): void }, publisher?: ReturnType<typeof import('./transfer.cjs').createNativePublisher>, chooseFolder: (title?: string) => Promise<string | null>, platform?: string, onScanProgress?: (progress: { root: string, files: number, bytes: number }) => void }} options
+ * @param {{ native: typeof import('@abu/link-native'), appVersion: string, dataDir: string, appDataDir: string, trash: (absolute: string) => Promise<void>, libraryRoot?: string, secrets: { get(key: string): string | null, set(key: string, value: string): void }, publisher?: ReturnType<typeof import('./transfer.cjs').createNativePublisher>, chooseFolder: (title?: string) => Promise<string | null>, picked: ReturnType<typeof import('./pickedLocations.cjs').createPickedLocations>, platform?: string, onScanProgress?: (progress: { root: string, files: number, bytes: number }) => void }} options
  */
 function createCloudHost(options) {
   const { dataDir, secrets, libraryRoot = path.join(os.homedir(), '.abu') } = options;
@@ -378,10 +379,16 @@ function createCloudHost(options) {
     }
     return publisher;
   }
+  /** The folder the person picks in a dialog of this host, kept with the other picks. */
+  async function chooseFolder(title) {
+    const folder = await options.chooseFolder(title);
+    if (folder !== null) options.picked.remember([folder]);
+    return folder;
+  }
   function writeBackCopies() {
     return copies ??= require('./writeBackCopies.cjs').createWriteBackCopies({
       appDataDir: options.appDataDir, publisher: publication(), temporaryNames: temporaryNames(), trash: options.trash,
-      chooseFolder: options.chooseFolder,
+      picked: options.picked, chooseFolder,
     });
   }
   function transferHost() {
@@ -393,8 +400,9 @@ function createCloudHost(options) {
         publisher: publication(),
         openBulk: (server) => links().bulk(server),
         pairedServerId: () => readServer()?.serverId ?? null,
-        chooseFolder: options.chooseFolder,
+        chooseFolder,
         copies: writeBackCopies(),
+        picked: options.picked,
         platform: options.platform,
         onScanProgress: options.onScanProgress,
       });
@@ -484,11 +492,11 @@ function createCloudHost(options) {
   }
 
   /** `sender` is the WebContents that asked; a takeover's screen stream belongs to it. */
-  async function dispatch(action, request = {}, sender = null) {
+  async function dispatch(action, request = {}, sender = null, privatePaths) {
     if (action.startsWith('backup.')) {
       const server = readServer();
       if (!server || request.serverId !== server.serverId) throw hostError('invalid', 'Unknown paired server');
-      return backups.dispatch(action, request, server);
+      return backups.dispatch(action, request, server, privatePaths);
     }
     switch (action) {
       case 'localStep.lookup':
@@ -533,7 +541,7 @@ function createCloudHost(options) {
           takeovers().assertInput(message.params.transferId, message.params.input);
         }
         const beforeWrite = message.method === 'backup.restore' && message.params.stage === 'prepare'
-          ? server => backups.markRestoreSent(server, message.params.clientRequestId) : undefined;
+          ? server => backups.markRestoreSent(server, message.params.clientRequestId, privatePaths) : undefined;
         return links().send(request.linkId, request.line, beforeWrite);
       }
       case 'link.read': return links().read(request.linkId);
@@ -626,30 +634,39 @@ function createCloudHost(options) {
   return { dispatch, dispose };
 }
 
+function fileFailureText(error, privatePaths) {
+  const { redactFailureText } = require('../generated/mediaRuntime.cjs');
+  let message = error instanceof Error ? error.message : String(error);
+  const paths = [error?.path, error?.dest, ...privatePaths]
+    .filter(value => typeof value === 'string' && value.length).sort((a, b) => b.length - a.length);
+  // Remove even short paths before the diagnostic length limit can cut a path in two.
+  for (const value of paths) message = message.replaceAll(value, '[REDACTED]');
+  return redactFailureText(message, paths);
+}
+
 /**
  * Runs one `abu:cloud` request. Failures cross IPC as data: Electron drops the custom fields
  * (the code) of a rejected invoke, and the renderer tells an offline server from a fault by it.
  */
 async function cloudReply(cloudHost, payload, sender = null) {
   if (!payload || typeof payload.action !== 'string') throw new Error('Invalid cloud request');
+  const privatePaths = [];
   try {
-    return { ok: true, value: await cloudHost.dispatch(payload.action, payload.request || {}, sender) };
+    return { ok: true, value: await cloudHost.dispatch(payload.action, payload.request || {}, sender, privatePaths) };
   } catch (error) {
     if (payload.action === 'backup.open' && (error instanceof SyntaxError || error?.code?.startsWith('TAR_'))) {
       return { ok: false, error: { code: 'invalid', message: 'Invalid backup archive' } };
     }
     if (['library.snapshot', 'library.apply', 'bulk.upload'].includes(payload.action)) {
-      const { redactFailureText } = require('../generated/mediaRuntime.cjs');
-      const message = error instanceof Error ? error.message : String(error);
-      const paths = [error?.path, error?.dest].filter(value => typeof value === 'string');
-      console.error('[cloud]', payload.action, redactFailureText(message, paths));
+      console.error('[cloud]', payload.action, fileFailureText(error, privatePaths));
       return { ok: false, error: { code: 'libraryFileError', message: 'libraryFileError' } };
     }
     return {
       ok: false,
       error: {
         code: error && typeof error.code === 'string' ? error.code : 'unknown',
-        message: error instanceof Error ? error.message : String(error),
+        message: payload.action.startsWith('backup.') || privatePaths.length ? fileFailureText(error, privatePaths)
+          : error instanceof Error ? error.message : String(error),
       },
     };
   }

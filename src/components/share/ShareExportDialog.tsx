@@ -22,13 +22,16 @@ import { InlineMessage } from '@/components/ds/inline-message';
 import { Spinner } from '@/components/ds/spinner';
 import { useChatStore } from '@/stores/chatStore';
 import { useI18n, format } from '@/i18n';
-import { serializeShareBundle, type ShareBundle } from '@/core/session/shareBundle';
+import { buildShareBundle, serializeShareBundle, type ShareBundle } from '@/core/session/shareBundle';
+import type { CloudConversationState } from '@/stores/cloudTaskStore';
+import { transcriptForExport } from '@/core/cloud/serverTranscript';
 import type { Message, MessageContent, ToolCall } from '@/types';
 import MarkdownRenderer from '@/components/chat/MarkdownRenderer';
 import abuAvatar from '@/assets/abu-avatar.png';
 
 interface ShareExportDialogProps {
   convId: string;
+  mirror?: CloudConversationState;
   defaultFilename: string;
   onClose: () => void;
 }
@@ -38,7 +41,7 @@ type DialogState =
   | { phase: 'ready'; bundle: ShareBundle }
   | { phase: 'error'; message: string };
 
-export default function ShareExportDialog({ convId, defaultFilename, onClose }: ShareExportDialogProps) {
+export default function ShareExportDialog({ convId, mirror, defaultFilename, onClose }: ShareExportDialogProps) {
   const { t } = useI18n();
   const exportForShare = useChatStore((s) => s.exportConversationForShare);
   const [state, setState] = useState<DialogState>({ phase: 'loading' });
@@ -80,14 +83,18 @@ export default function ShareExportDialog({ convId, defaultFilename, onClose }: 
     if (!open) return;
     let cancelled = false;
     const controller = new AbortController();
-    exportForShare(convId, {
+    const options = {
       signal: controller.signal,
-      onProgress: (done, total) => { if (!cancelled) setProgress({ done, total }); },
-    })
+      onProgress: (done: number, total: number) => { if (!cancelled) setProgress({ done, total }); },
+    };
+    const build = mirror
+      ? transcriptForExport(mirror, controller.signal).then(conv => conv && buildShareBundle(conv, { ...options, transcriptOnly: true }))
+      : exportForShare(convId, options);
+    build
       .then((bundle) => {
         if (cancelled) return;
         if (!bundle) {
-          setState({ phase: 'error', message: 'conversation not found' });
+          setState({ phase: 'error', message: mirror ? t.chat.recordUnreadable : 'conversation not found' });
           return;
         }
         setState({ phase: 'ready', bundle });
@@ -95,13 +102,13 @@ export default function ShareExportDialog({ convId, defaultFilename, onClose }: 
       .catch((err: unknown) => {
         // Ignore the abort we triggered on close or unmount.
         if (cancelled || controller.signal.aborted) return;
-        setState({ phase: 'error', message: err instanceof Error ? err.message : String(err) });
+        setState({ phase: 'error', message: mirror ? t.chat.recordUnreadable : err instanceof Error ? err.message : String(err) });
       });
     return () => {
       cancelled = true;
       controller.abort();
     };
-  }, [convId, exportForShare, open]);
+  }, [convId, exportForShare, open, mirror, t.chat.recordUnreadable]);
 
   const cancelRef = useRef<HTMLButtonElement>(null);
 
@@ -124,7 +131,7 @@ export default function ShareExportDialog({ convId, defaultFilename, onClose }: 
       }
     } catch (err) {
       // A window that is fading out shows nothing new.
-      if (isOpen.current) setState({ phase: 'error', message: err instanceof Error ? err.message : String(err) });
+      if (isOpen.current) setState({ phase: 'error', message: mirror ? t.panel.saveError : err instanceof Error ? err.message : String(err) });
     } finally {
       exportingRef.current = false;
       // After the file is written the window leaves as it is, its button still marked.

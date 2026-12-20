@@ -14,6 +14,7 @@ import { createBrowserTakeover } from './browserTakeover';
 import { createNodeSecretRedactor } from './nodeSecretRedactor';
 import * as workerResourceFs from './workerResourceFs';
 import { runWorkerAttempt } from './workerRuntimeHost';
+import { WorkerOutput } from './liveOutput';
 
 const NOW = 1_796_860_800_000;
 
@@ -149,6 +150,7 @@ describe('workerRuntimeHost goal synchronization', () => {
 
       // Case 1: edited goal passed via start.goalState overrides stale snapshot goal.
       await runWorkerAttempt({
+        output: new WorkerOutput('conv-res', 'run-res', vi.fn()),
         start: {
           runId: 'run-res',
           conversationId: 'conv-res',
@@ -177,6 +179,7 @@ describe('workerRuntimeHost goal synchronization', () => {
 
       // Case 2: cleared goal (absent start.goalState) removes the stale goal from the resumed snapshot.
       await runWorkerAttempt({
+        output: new WorkerOutput('conv-res', 'run-res', vi.fn()),
         start: {
           runId: 'run-res',
           conversationId: 'conv-res',
@@ -253,6 +256,7 @@ describe('workerRuntimeHost goal synchronization', () => {
       };
 
       await runWorkerAttempt({
+        output: new WorkerOutput('conv-res', 'run-res', vi.fn()),
         start: {
           runId: 'run-res',
           conversationId: 'conv-res',
@@ -350,6 +354,7 @@ describe('workerRuntimeHost goal synchronization', () => {
       };
 
       await runWorkerAttempt({
+        output: new WorkerOutput('conv-bom', 'run-bom', vi.fn()),
         start: {
           runId: 'run-bom',
           conversationId: 'conv-bom',

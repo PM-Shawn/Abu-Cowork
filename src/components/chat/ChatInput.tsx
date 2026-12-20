@@ -82,7 +82,7 @@ import { ConnectedCloudPreSend } from '@/components/cloud/CloudPreSendBar';
 import { isCloudAvailable } from '@/core/cloud/bridge';
 import { useRunLocationStore } from '@/stores/runLocationStore';
 import { CloudConnectionContext } from '@/hooks/useCloudConnection';
-import { useIsCloudConversation } from '@/hooks/useConversationMove';
+import { useCloudConversationId, useIsCloudConversation } from '@/hooks/useConversationMove';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import PromoteToProjectHint from '@/components/chat/PromoteToProjectHint';
 import PermissionModeChip from '@/components/chat/PermissionModeChip';
@@ -436,7 +436,7 @@ function ModelPickerTrigger({ label, unavailable, className, ...props }: Compone
 }) {
   return (
     <Tooltip content={label}>
-      <DsButton variant="plain" size="sm" className={cn('max-w-full', unavailable && 'text-link', className)} {...props}>
+      <DsButton variant="plain" size="sm" title={label} className={cn('max-w-full', unavailable && 'text-link', className)} {...props}>
         <span className="min-w-0 truncate">{label}</span>
         <Icon icon={AppIcons.expand} size="sm" />
       </DsButton>
@@ -663,8 +663,12 @@ const ComposerChip = memo(function ComposerChip({ kind, testId, name, avatar, ar
 });
 
 // The one filled button of the composer.
-const SendButton = memo(function SendButton({ ref, label, disabled, onSend }: { ref: Ref<HTMLButtonElement>; label: string; disabled: boolean; onSend: () => void }) {
-  return <IconButton ref={ref} variant="primary" icon={AppIcons.send} label={label} disabled={disabled} onClick={onSend} />;
+const SendButton = memo(function SendButton({ ref, label, reason, onSend }: { ref: Ref<HTMLButtonElement>; label: string; reason?: string; onSend: () => void }) {
+  return (
+    <span className="inline-flex" title={reason}>
+      <IconButton ref={ref} variant="primary" icon={AppIcons.send} label={label} disabled={reason !== undefined} onClick={onSend} />
+    </span>
+  );
 });
 
 const StopButton = memo(function StopButton({ label, onStop }: { label: string; onStop: () => void }) {
@@ -905,8 +909,7 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
   // a different project's "+" while welcome is already mounted).
   const [pendingFolder, setPendingFolder] = useState<string | null>(null);
   const [selectedCloudFolder, setSelectedCloudFolder] = useState<CloudFolderOption | null>(null);
-  const [cloudSpaceBlocked, setCloudSpaceBlocked] = useState(false);
-  const [cloudHasLocalOnly, setCloudHasLocalOnly] = useState(false);
+  const [cloudBlock, setCloudBlock] = useState<'scanning' | 'space' | null>(null);
   const cloudAvailable = isCloudAvailable();
   const runLocation = useRunLocationStore((s) => s.lastRunLocation);
   const setLastRunLocation = useRunLocationStore((s) => s.setLastRunLocation);
@@ -919,6 +922,7 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
   // The run location shows 「云端」 only while a server is paired (RunLocationSelect).
   const isCloudNewTask = isWelcome && cloudAvailable && cloudSnapshot.server !== null && runLocation === 'cloud';
   const activeConvIsCloud = useIsCloudConversation(activeConv?.id);
+  const cloudId = useCloudConversationId(activeConv?.id);
   const [localWorkspace, setLocalWorkspace] = useState<string | null>(() => {
     const convId = useChatStore.getState().activeConversationId;
     const conv = convId ? useChatStore.getState().conversations[convId] : null;
@@ -977,7 +981,7 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
     () => <ModelPickerTrigger label={modelDisplay} unavailable={!hasActiveProvider} />,
     [modelDisplay, hasActiveProvider],
   );
-  useManagedProviderLiveness(effProvider, isRunning);
+  useManagedProviderLiveness(effProvider, isRunning && !activeConvIsCloud && !activeConv?.readOnly);
   // A send guard elsewhere may ask for the picker (a model the organization withdrew).
   useEffect(() => subscribeModelPickerRequest(() => setShowModelPicker(true)), []);
   const managedProviderOffline = effProvider?.source === 'managed' && effProvider.status === 'failed';
@@ -1401,11 +1405,16 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
   ]);
 
   const handleStop = useCallback(() => {
+    if (cloudId) {
+      if (cloud.getSnapshot() === cloudSnapshot && cloudSnapshot.status === 'connected') void cloud.stopViewedTask(cloudId);
+      return;
+    }
+    if (activeConvIsCloud || activeConv?.readOnly) return;
     if (activeConvId) {
       void detachImageEdits(activeConvId);
       cancelStreaming(activeConvId, { source: 'chat-input-stop-button' });
     }
-  }, [activeConvId, cancelStreaming]);
+  }, [activeConvId, cancelStreaming, cloudId, cloud, cloudSnapshot, activeConvIsCloud, activeConv?.readOnly]);
 
   // File drag & drop (always called; works for both variants)
   const handleFileDrop = useCallback(async (paths: string[]) => {
@@ -1440,14 +1449,14 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
   const handleSelectCloudFolder = (folder: CloudFolderOption) => {
     setLocalWorkspace(null);
     setSelectedCloudFolder(folder);
-    setCloudSpaceBlocked(false);
+    setCloudBlock(null);
     setLastRunLocation('cloud');
   };
 
   const handleClearWorkspace = () => {
     setLocalWorkspace(null);
     setSelectedCloudFolder(null);
-    setCloudSpaceBlocked(false);
+    setCloudBlock(null);
   };
 
   const handleAllowPermission = (duration: PermissionDuration) => {
@@ -1807,12 +1816,9 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
     focusComposerFromWindow();
   };
 
-  const handleSend = (sendMode?: 'forceLocal' | 'confirmLocalOnly') => {
+  const handleSend = () => {
     const trimmed = text.trim();
-    if (isCloudNewTask && sendMode !== 'forceLocal') {
-      if (cloudSpaceBlocked) return;
-      if (cloudHasLocalOnly && sendMode !== 'confirmLocalOnly') return;
-    }
+    if (isCloudNewTask && cloudBlock) return;
     if (imageEditEntry) {
       if (disabled || !canSendImageDraft({ ...imageEditEntry.draft, prompt: text })) return;
       if (images.length || files.length || references.length || selectedSkill || selectedAgent) {
@@ -1922,14 +1928,15 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
     // strip above the composer (cancellable) instead of starting a new loop.
     // It becomes a transcript bubble only when the loop drains it.
     const hasRuntimeAttachments = images.length > 0;
-    if (isRunning && hasRuntimeAttachments) {
+    const canQueueLocally = !activeConvIsCloud && !activeConv?.readOnly;
+    if (canQueueLocally && isRunning && hasRuntimeAttachments) {
       useToastStore.getState().addToast({
         type: 'warning',
         title: t.chat.attachmentDuringRun,
       });
       return;
     }
-    if (isRunning && activeConv?.id && message) {
+    if (canQueueLocally && isRunning && activeConv?.id && message) {
       // `@队员 …` while that member is working goes straight to it (block M);
       // anything else waits in the queue strip for the leader as before.
       const address = parseMemberAddress(message, selectedAgent?.name);
@@ -1964,7 +1971,7 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
         sendGoalCommandNow();
         return;
       }
-      if (activeConv?.id && message && !hasRuntimeAttachments) {
+      if (canQueueLocally && activeConv?.id && message && !hasRuntimeAttachments) {
         enqueueUserInput(activeConv.id, message);
         resetInput();
         return;
@@ -1989,7 +1996,7 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
     let sendResult: void | Promise<boolean | void>;
     // The message and the files of this computer it attaches, as the cloud task reads them.
     const cloudMessage = { taskMessage: compose(false), files: files.flatMap((file) => (file.path ? [file.path] : [])) };
-    const cloudSendOptions: CloudSendOptions | undefined = isCloudNewTask && sendMode !== 'forceLocal'
+    const cloudSendOptions: CloudSendOptions | undefined = isCloudNewTask
       ? {
         ...(selectedCloudFolder ? { cloudFolderId: selectedCloudFolder.id, localFolderPath: null } : { localFolderPath: localWorkspace }),
         ...cloudMessage,
@@ -2241,13 +2248,25 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
   // Send-button tooltip. With no standing hint in the composer, this is the
   // only place the shortcuts are written down, so it has to track both the
   // chosen behavior and the platform's send modifier.
+  const cloudReason = isCloudNewTask && cloudBlock
+    ? (cloudBlock === 'scanning' ? t.cloud.sendScanning : t.cloud.sendNoSpace)
+    : undefined;
+  if (disabledReason) {
+    return (
+      <div role="status" className="flex items-start gap-2 rounded-panel bg-surface px-3 py-2 text-ui text-label-secondary">
+        <Icon icon={AppIcons.monitor} className="shrink-0" />
+        <span className="min-w-0 break-words">{disabledReason}</span>
+      </div>
+    );
+  }
+  const sendReason = cloudReason ?? (disabled ? t.cloud.sendUnavailable : !hasContent ? t.cloud.sendEmpty : undefined);
   const sendTooltip = enterBehavior === 'enter'
     ? t.chat.sendTooltipEnterSends
     : format(t.chat.sendTooltipModifierSends, { modifier: isMacOS() ? '⌘' : 'Ctrl' });
 
   // Determine placeholder based on selected command or scenario
   const placeholder = disabled
-    ? disabledReason ?? t.chat.inputPlaceholderBusy
+    ? t.chat.inputPlaceholderBusy
     : isRunning
       ? t.chat.inputPlaceholderMidTask
       : selectedAgent
@@ -2309,15 +2328,16 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
             localFolderPath={localWorkspace}
             hasCloudFolder={selectedCloudFolder !== null}
             permissionMode={effectivePermissionMode}
-            canSend={hasContent && !disabled}
-            onSpaceBlockedChange={setCloudSpaceBlocked}
-            onLocalOnlyChange={setCloudHasLocalOnly}
-            onContinueSend={() => handleSend('confirmLocalOnly')}
+            onBlockChange={setCloudBlock}
+            onSmart={() => {
+              useChatStore.getState().setPendingPermissionMode('smart');
+              textareaRef.current?.focus();
+            }}
             onUseThisComputer={() => {
               setSelectedCloudFolder(null);
-              setCloudSpaceBlocked(false);
+              setCloudBlock(null);
               setLastRunLocation('local');
-              if (hasContent && !disabled) handleSend('forceLocal');
+              textareaRef.current?.focus();
             }}
           />
         )}
@@ -2356,7 +2376,7 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
             <InlineSkillInput
               historyKey={editorHistoryKey}
               imeActive={isComposing}
-              skill={disabledReason ? null : selectedSkill}
+              skill={selectedSkill}
               removeLabel={t.common.close}
               ref={textareaRef}
               aria-autocomplete="list"
@@ -2367,7 +2387,7 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
                   ? suggestionOptionId(selectedIndex)
                   : undefined
               }
-              value={disabledReason ? '' : text}
+              value={text}
               onChange={(value, skill) => {
                 setText(value);
                 setSelectedSkill(skill);
@@ -2433,7 +2453,7 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
 
                 {voiceControl}
 
-                <SendButton ref={sendButtonRef} label={sendTooltip} disabled={!hasContent || (isCloudNewTask && (cloudSpaceBlocked || cloudHasLocalOnly))} onSend={sendFromButton} />
+                <SendButton ref={sendButtonRef} label={cloudReason ?? sendTooltip} reason={sendReason} onSend={sendFromButton} />
               </div>
             </div>
           ) : (
@@ -2490,7 +2510,7 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
                 {isStreaming ? (
                   <StopButton label={t.chat.stop} onStop={handleStop} />
                 ) : (
-                  <SendButton ref={sendButtonRef} label={sendTooltip} disabled={!hasContent || !!disabled} onSend={sendFromButton} />
+                  <SendButton ref={sendButtonRef} label={sendTooltip} reason={sendReason} onSend={sendFromButton} />
                 )}
               </div>
             </div>
@@ -2518,7 +2538,7 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
                 onLocationChange={(next) => {
                   if (next === 'local') {
                     setSelectedCloudFolder(null);
-                    setCloudSpaceBlocked(false);
+                    setCloudBlock(null);
                   }
                 }}
               />

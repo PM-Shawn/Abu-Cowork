@@ -51,9 +51,12 @@ export class LineWriter {
     this.stream = stream;
   }
 
-  write(line: string): Promise<void> {
-    const bytes = new TextEncoder().encode(line.endsWith('\n') ? line : `${line}\n`);
-    const next = this.queue.then(() => this.stream.write(bytes));
+  write(line: string | (() => string | undefined)): Promise<void> {
+    const next = this.queue.then(() => {
+      const current = typeof line === 'string' ? line : line();
+      if (current === undefined) return;
+      return this.stream.write(new TextEncoder().encode(current.endsWith('\n') ? current : `${current}\n`));
+    });
     this.queue = next;
     return next;
   }

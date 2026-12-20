@@ -84,7 +84,8 @@ export const baseConfig = {
     // They were outside the gate entirely; anything shipped from them was
     // unverified. Keep them in.
     include: ['src/**/*.test.{ts,tsx}', 'src/__tests__/**/*.test.{ts,tsx}', 'scripts/**/*.test.ts', 'sidecar/**/*.test.ts', 'electron/**/*.test.ts', 'abu-chrome-extension/**/*.test.ts', 'abu-browser-bridge/**/*.test.ts', 'tests/fixtures/**/*.test.ts', 'protocol/**/*.contract.test.ts', 'server/src/**/*.test.ts'],
-    exclude: [...configDefaults.exclude, 'src/__tests__/quarantine/**'],
+    // The exhaustive searches of the cloud conversation model run apart, in `npm run check:cloud-model`.
+    exclude: [...configDefaults.exclude, 'src/__tests__/quarantine/**', 'protocol/src/model/search/**'],
     // Machine-readable outputs for CI: junit feeds the PR test report
     // (dorny/test-reporter); coverage json/lcov feed the PR coverage comment
     // (vitest-coverage-report-action) and the downloadable HTML report.

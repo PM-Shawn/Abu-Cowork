@@ -12,9 +12,12 @@ import path from 'node:path';
 import sharp from 'sharp';
 import { chromium } from 'playwright-core';
 import { useSettingsStore } from '@/stores/settingsStore';
+import { createConversationPaths } from '@/core/session/conversationPaths';
+import { projectLedger } from '@/core/session/ledgerReader';
+import { latestRunRow } from '@/core/session/loadedMessageSanitizer';
 import { createBrowserPermissionConfig, emptyBrowserSiteRule, type BrowserPermissionConfig } from '@/core/permissions/browserPermissionConfig';
 import { WORKER_ERROR_CODES, type WorkerStartParams } from '@abu/protocol/worker';
-import { RpcErrorCode } from '@abu/protocol';
+import { RpcErrorCode, liveEvent, watchResult } from '@abu/protocol';
 import { buildWorker } from '../../../scripts/build-worker.mjs';
 import { BrowserPipe } from '../daemon/browserPipe';
 import type { DaemonResult } from './daemonChannel';
@@ -477,8 +480,104 @@ describe('worker', () => {
     const lines = requestsOf(attempt, 'run.lines');
     expect(lines.length).toBeGreaterThan(0);
     expect(JSON.stringify(lines)).toContain('All done.');
+    expect(requestsOf(attempt, 'run.output')).toEqual([]);
     expect(JSON.stringify(attempt.received) + attempt.stderr()).not.toContain('worker-secret-marker');
   }, 20_000);
+
+  it('answers worker.watch before the daemon releases a pending save and then consumes the reply', async () => {
+    const run = await fixture(() => 'Finished after save.');
+    let watched = false;
+    const worker = await launch(run.options({ intercept: async (request, attempt) => {
+      if (request.method === 'state.save' && !watched) {
+        const reply = await attempt.request('worker.watch', { watching: true });
+        expect(watchResult.parse(reply.result).output?.runId).toBe('run-1');
+        watched = true;
+      }
+      return undefined;
+    } }));
+    const { code, settled } = await settle(worker);
+    expect(watched).toBe(true);
+    expect(code, worker.stderr()).toBe(0);
+    expect(settled).toMatchObject({ stopReason: 'completed' });
+    expect(JSON.stringify(requestsOf(worker, 'run.lines'))).toContain('Finished after save.');
+  }, 20_000);
+
+  it('passes unchanged long input to the tool while shortening the display label', async () => {
+    const command = 'echo long-input-for-the-worker-display-test';
+    const run = await fixture((_call, index) => index ? 'Finished.' : {
+      calls: [{ id: 'long-command', name: 'run_command', input: { command } }],
+    });
+    const worker = await launch(run.options());
+    expect((await settle(worker)).settled?.stopReason).toBe('completed');
+    expect(requestsOf(worker, 'env.exec')[0].cmd).toContain(command);
+    expect(JSON.stringify(requestsOf(worker, 'run.lines'))).toContain(command.slice(0, 20) + '...');
+  });
+
+  it.each(['main', 'expert'])('prepares %s step labels before rejecting a turn with credentials', async scope => {
+    const secret = 'worker-secret-marker';
+    const release = Promise.withResolvers<void>();
+    const expert = scope === 'expert';
+    const run = await fixture(async (_call, index) => {
+      await release.promise;
+      if (expert && index === 0) return { calls: [{ id: 'delegate', name: 'delegate_to_agent',
+        input: { agent_name: 'analyst', task: 'Inspect the report.' } }] };
+      if (index === Number(expert)) return { calls: [
+        { id: 'search', name: 'search_files', input: { pattern: secret, path: '/workspace/label-test' } },
+        { id: 'command', name: 'run_command', input: { command: 'echo ' + secret } },
+        { id: 'fetch', name: 'http_fetch', input: { url: 'https://example.org/documents/' + secret } },
+      ] };
+      return 'Finished.';
+    });
+    if (expert) {
+      const directory = path.join(run.root, 'data', 'home', '.abu', 'agents', 'analyst');
+      await fs.mkdir(directory, { recursive: true });
+      await fs.writeFile(path.join(directory, 'AGENT.md'), '---\nname: analyst\ndescription: Verify reports\n---\nVerify the report.');
+    }
+    const options = run.options();
+    await fs.mkdir(path.join(options.environment.workspace, 'label-test'));
+    const worker = await launch(options);
+    await worker.request('worker.watch', { watching: true });
+    release.resolve();
+    const { settled } = await settle(worker);
+    expect(settled?.stopReason).toBe('error');
+    expect(settled?.error === (expert ? 'Subagent progress could not be saved' : 'Progress contains model credentials')).toBe(true);
+    for (const method of ['env.exec', 'env.fetch']) expect(requestsOf(worker, method)).toHaveLength(0);
+    expect(requestsOf(worker, 'env.file').map(request => request.path)).not.toContainEqual({ root: 'workspace', path: 'label-test' });
+    const ledger = await fs.readFile(createConversationPaths(options.dataDir).messagesPath(options.start.conversationId), 'utf8');
+    for (const [source, text] of Object.entries({ output: JSON.stringify(requestsOf(worker, 'run.output')),
+      lines: JSON.stringify(requestsOf(worker, 'run.lines')), ledger })) {
+      // Main steps reach the live stream before rejection. Expert steps reach the saved parent.
+      if (expert ? source !== 'output' : source === 'output') {
+        for (const name of ['search_files', 'run_command', 'http_fetch']) expect(text.includes(name), source + ' ' + name).toBe(true);
+      }
+      expect.soft(text.includes(secret.slice(0, 9)), source + ' prefix').toBe(false);
+    }
+  }, 30_000);
+
+  it('delivers redacted worker output matching the saved reply from the watch boundary', async () => {
+    const release = Promise.withResolvers<string>();
+    const run = await fixture(() => release.promise);
+    const attempt = await launch(run.options());
+    const snapshot = watchResult.parse((await attempt.request('worker.watch', { watching: true })).result).output!;
+    release.resolve('Visible worker-secret-marker answer.');
+    expect((await settle(attempt)).code, attempt.stderr()).toBe(0);
+    const updates = requestsOf(attempt, 'run.output').map(value => liveEvent.parse(value));
+    expect(updates.length).toBeGreaterThan(0);
+    updates.forEach((value, index) => {
+      expect(value.number).toBe(snapshot.number + index + 1);
+      expect(value.attemptId).toBe(snapshot.attemptId);
+    });
+    let final = '';
+    for (const frame of [snapshot, ...updates].flatMap(output => output.frames)) {
+      if (frame.m !== 'message') continue;
+      const { at, text } = frame.a[1].content;
+      expect(at).toBeLessThanOrEqual(final.length);
+      final = final.slice(0, at) + text;
+    }
+    expect(final).toBe('Visible [REDACTED] answer.');
+    expect(JSON.stringify(requestsOf(attempt, 'run.lines'))).toContain(final);
+    expect(JSON.stringify([snapshot, updates])).not.toContain('worker-secret-marker');
+  }, 30_000);
 
   it('keeps the Chromium tab through sign-in and restores its saved state in a new worker', async () => {
     const signedIn = Promise.withResolvers<void>();
@@ -4051,6 +4150,10 @@ document.getElementById('user').addEventListener('input', () => {
     expect(settled).toMatchObject({ stopReason: risk === 'high' ? 'suspended' : 'completed' });
     if (risk === 'critical') expect(toolResults(run.model.calls[2]).run_command).toContain('Review decision marker');
     if (risk === 'high') expect(requestsOf(attempt, 'wait.enter')).toMatchObject([{ kind: 'approval', detail: { reason: 'Review decision marker' } }]);
+    // A move back reads the state of the run from the saved messages.
+    const ledger = await fs.readFile(createConversationPaths(options.dataDir).messagesPath(options.start.conversationId), 'utf8');
+    const latest = latestRunRow(projectLedger({ ledgerText: ledger }).messages);
+    expect(latest?.runState).toBe(risk === 'high' ? 'suspended' : 'completed');
   }, 20_000);
 
   it('bundles no desktop store, component or window package', async () => {

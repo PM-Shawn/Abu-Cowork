@@ -13,6 +13,7 @@
 const { createHash, randomUUID } = require('node:crypto');
 const fs = require('node:fs/promises');
 const path = require('node:path');
+const { assertAllowed } = require('../fsHost.cjs');
 const { folderIdentity, sameFolderIdentity } = require('./folderIdentity.cjs');
 
 const FORMAT_VERSION = 1;
@@ -158,11 +159,12 @@ async function copyChecked(source, target, sha256) {
 /**
  * `trash` moves a file to the system trash, as undoing the file tools does; `publisher` writes a
  * kept file back into the person's folder and `temporaryNames` keeps each temporary name an undo
- * writes there until it is gone.
- * @param {{ appDataDir: string, publisher: ReturnType<typeof import('./temporaryNames.cjs').recordStaging>, temporaryNames: ReturnType<typeof import('./temporaryNames.cjs').createTemporaryNames>, trash: (absolute: string) => Promise<void>, chooseFolder?: (title?: string) => Promise<string | null> }} options
+ * writes there until it is gone. `picked` holds the files and folders the person picked in an
+ * open dialog.
+ * @param {{ appDataDir: string, publisher: ReturnType<typeof import('./temporaryNames.cjs').recordStaging>, temporaryNames: ReturnType<typeof import('./temporaryNames.cjs').createTemporaryNames>, trash: (absolute: string) => Promise<void>, picked: ReturnType<typeof import('./pickedLocations.cjs').createPickedLocations>, chooseFolder?: (title?: string) => Promise<string | null> }} options
  */
 function createWriteBackCopies(options) {
-  const { publisher, temporaryNames } = options;
+  const { publisher, temporaryNames, picked: pickedLocations } = options;
   const conversationPaths = paths().createConversationPaths(options.appDataDir);
   /** Per turn, the tail of its entry writes: one write-back writes one file at a time. */
   const tails = new Map();
@@ -233,8 +235,13 @@ function createWriteBackCopies(options) {
   function rootOf(dir, value) {
     const original = path.resolve(value.root);
     const picked = selectedFolders.get(dir);
-    if (picked !== undefined && sameFolderIdentity(folderIdentity(picked), value.identity)) return picked;
-    return sameFolderIdentity(folderIdentity(original), value.identity) ? original : null;
+    const root = picked !== undefined && sameFolderIdentity(folderIdentity(picked), value.identity) ? picked
+      : sameFolderIdentity(folderIdentity(original), value.identity) ? original : null;
+    // `entries.json` sits in a folder the renderer writes: the folder it names stays within the
+    // renderer's own file access or what the person picked in an open dialog, which both keep
+    // out the main process's private folders.
+    if (root !== null) assertAllowed(root, { picked: pickedLocations.list() });
+    return root;
   }
 
   async function targetOf(value, root, recorded) {

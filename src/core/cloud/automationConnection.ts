@@ -1,21 +1,31 @@
-import { events } from '@abu/protocol';
+import { events, RpcErrorCode } from '@abu/protocol';
+import { redactFailureText } from '@/core/diagnostic/scrub';
 import { getI18n } from '@/i18n';
 import { useScheduleStore } from '@/stores/scheduleStore';
 import { useToastStore } from '@/stores/toastStore';
 import { useTriggerStore } from '@/stores/triggerStore';
-import { isCloudAvailable } from './bridge';
+import { isCloudAvailable, isConnectionLoss } from './bridge';
 import { observeBackupConnection } from './backupCopy';
-import { CloudDisconnectedError } from './client';
 import { cloudConnection } from './connection';
+import { CloudRpcError } from './client';
 import { observeManagementNotices } from './managementNotices';
 import { runFailureText } from './runFailure';
 import { reconcileScheduleLocations } from './scheduleLocation';
 import { connectionChanged, showServerConversations } from './serverConversations';
 
+/** The text of a failure is for the console; a notice says what did not happen in the reader's words. */
+function logFailure(error: unknown): void {
+  console.warn('[cloud] A cloud automation request failed:', redactFailureText(error instanceof Error ? error.message : String(error)));
+}
+
 export function reportAutomationError(error: unknown): void {
+  logFailure(error);
+  const { cloud, panel } = getI18n();
   useToastStore.getState().addToast({
-    type: 'error', title: getI18n().panel.saveFailedTitle,
-    message: error instanceof Error ? error.message : String(error),
+    type: 'error', title: panel.saveFailedTitle,
+    message: isConnectionLoss(error) ? cloud.automationRetryHint
+      : error instanceof CloudRpcError && error.code === RpcErrorCode.certificateFailed ? cloud.certificateFailed
+      : error instanceof CloudRpcError ? cloud.automationRefusedHint : undefined,
   });
 }
 
@@ -29,7 +39,9 @@ export function startAutomationConnection(): void {
     const session = cloudConnection.automationSession();
     if (!session) return;
     void reconcileScheduleLocations(session, session.capabilities).then(undefined, (error: unknown) => {
-      if (!(error instanceof CloudDisconnectedError)) reportAutomationError(error);
+      if (isConnectionLoss(error) || (error instanceof CloudRpcError && error.code === RpcErrorCode.methodNotFound)) return;
+      logFailure(error);
+      useToastStore.getState().addToast({ type: 'error', title: getI18n().cloud.automationReadFailed });
     });
     void showServerConversations(session).then(undefined, (error: unknown) => {
       // The connection ended or changed meanwhile: the next connection shows the rest.

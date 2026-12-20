@@ -99,11 +99,12 @@ export interface CallOptions {
 }
 
 /**
- * How long a request for the conversation list or a part of a conversation's copy waits for its
- * answer. One that gets none fails by itself; the connection stays, and a late answer is dropped.
+ * How long a request for the conversation list, a part of a conversation's copy or a part of a
+ * conversation moving back to this computer waits for its answer. One that gets none fails by
+ * itself; the connection stays, and a late answer is dropped.
  */
 export const COPY_REQUEST_TIMEOUT_MS = 60_000;
-const COPY_REQUESTS: ReadonlySet<RpcMethod> = new Set(['conversations.list', 'handoff.readCopy']);
+const COPY_REQUESTS: ReadonlySet<RpcMethod> = new Set(['conversations.list', 'conversations.watch', 'conversations.unwatch', 'handoff.readCopy', 'handoff.pending.read']);
 
 export class CloudRequestTimeoutError extends Error {
   readonly method: RpcMethod;
@@ -338,7 +339,13 @@ export class CloudClient {
     let unanswered: ReturnType<typeof setTimeout> | undefined;
     return new Promise<Result<M>>((resolve, reject) => {
       this.pending.set(id, {
-        resolve: (value) => resolve(methods[method].result.parse(value) as Result<M>),
+        resolve: (value) => {
+          if (method === 'conversations.watch' && !methods[method].result.safeParse(value).success) {
+            reject(new Error('Invalid live output'));
+            return;
+          }
+          resolve(methods[method].result.parse(value) as Result<M>);
+        },
         reject,
       });
       // An answer finds no record of a withdrawn request and is dropped (`handle`).
@@ -378,7 +385,8 @@ export class CloudClient {
   }
 
   private async handle(link: CloudLink, line: string): Promise<void> {
-    const message = decodeLine(line);
+    if (link !== this.link) return;
+    const message = decodeLine(line, true);
     if ('method' in message) {
       if ('id' in message) {
         const method = message.method as DeviceRequest;
@@ -399,7 +407,7 @@ export class CloudClient {
       if (message.method !== 'event') return;
       const event = message.params as CloudEvent;
       // Events the server does not keep carry the position of the last kept one.
-      if (event.type === 'library.changed' || event.type === 'settings.changed' || event.type === 'device.remoteControlChanged') {
+      if (event.type === 'conversation.output' || event.type === 'library.changed' || event.type === 'settings.changed' || event.type === 'device.remoteControlChanged') {
         this.eventListener?.(event);
         return;
       }

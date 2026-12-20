@@ -11,7 +11,8 @@ import { watchConversationMirrors } from './conversationMirror';
 import type { AutomationSession } from './scheduleLocation';
 import { APP_VERSION } from '@/utils/version';
 import { restoreDequeuedUserInput } from '@/core/agent/userInputQueue';
-import { forgetSentToServer } from './handoffStore';
+import { forgetSentToServer, localConversationId } from './handoffStore';
+import { localIdForCloud, useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { forgetServerConversations } from './serverStartedRecord';
 import { getPlatform } from '@/utils/platform';
 import {
@@ -110,6 +111,7 @@ export class CloudConnection {
   private readonly deps: CloudConnectionDeps;
   private readonly listeners = new Set<() => void>();
   private readonly eventListeners = new Set<(event: CloudEvent) => void>();
+  private readonly outputListeners = new Set<(event: CloudEvent) => void>();
   private client: CloudClient | null = null;
   private automations: (AutomationSession & { capabilities: readonly string[] }) | null = null;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -129,10 +131,19 @@ export class CloudConnection {
 
   getSnapshot = (): CloudSnapshot => this.snapshot;
 
+  get retrying(): boolean {
+    return this.snapshot.status === 'offline' || (this.snapshot.status === 'connecting' && this.attempts > 0);
+  }
+
   /** Receives the server's events while connected (W8 and later read conversations from them). */
   onEvent(listener: (event: CloudEvent) => void): () => void {
     this.eventListeners.add(listener);
     return () => this.eventListeners.delete(listener);
+  }
+
+  onOutput(listener: (event: CloudEvent) => void): () => void {
+    this.outputListeners.add(listener);
+    return () => this.outputListeners.delete(listener);
   }
 
   private update(patch: Partial<CloudSnapshot>): void {
@@ -206,6 +217,7 @@ export class CloudConnection {
       state = await client.connect();
     } catch (error) {
       if (error instanceof CloudHostError && !isConnectionLoss(error) && error.code !== 'invalid') {
+        console.error('[cloud] connecting to the server failed:', error);
         if (this.client === client) this.update({ status: 'failed', reason: error.message });
         return;
       }
@@ -230,6 +242,11 @@ export class CloudConnection {
     this.update({ status: 'connected', revision: this.snapshot.revision + 1 });
     try {
       await client.subscribe(null, (event) => {
+        if (this.client !== client) return;
+        if (event.type === 'conversation.output') {
+          for (const listener of this.outputListeners) listener(event);
+          return;
+        }
         if (event.type === 'handoff.ready' && this.deps.onConnected) {
           void import('./handoff').then(({ receiveHandoffReady }) => receiveHandoffReady(event.payload));
         }
@@ -319,13 +336,22 @@ export class CloudConnection {
   }
 
   call: CloudClient['call'] = async (method, params, options) => {
-    const result = await this.connected().call(method, params, options);
-    if (method === 'tasks.stop' && 'queuedInputs' in result && Array.isArray(result.queuedInputs) && params && 'conversationId' in params && typeof params.conversationId === 'string') {
-      for (const input of [...result.queuedInputs].reverse()) restoreDequeuedUserInput(params.conversationId, input);
+    const client = this.connected();
+    const serverId = this.snapshot.server!.serverId;
+    const localId = method === 'tasks.stop' && params && 'conversationId' in params && typeof params.conversationId === 'string'
+      ? localIdForCloud(useCloudTaskStore.getState().links, params.conversationId, serverId) ?? localConversationId(params.conversationId, serverId)
+      : undefined;
+    const result = await client.call(method, params, options);
+    if (localId && 'queuedInputs' in result && Array.isArray(result.queuedInputs)) {
+      for (const input of [...result.queuedInputs].reverse()) restoreDequeuedUserInput(localId, input);
     }
     return result;
   };
   prepareCall: CloudClient['prepareCall'] = (method, params) => this.connected().prepareCall(method, params);
+
+  stopViewedTask(conversationId: string) {
+    return this.call('tasks.stop', { conversationId, clientRequestId: this.deps.newRequestId() });
+  }
 
   connectionClock() {
     const client = this.client;

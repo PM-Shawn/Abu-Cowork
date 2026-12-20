@@ -3,6 +3,9 @@ import { expect, it, vi } from 'vitest';
 import offer from '../../../protocol/fixtures/v1/backup.setKey.response.json';
 import { uint8ArrayToBase64 } from '@/utils/base64';
 import { setComputerBackupPassword } from './backupKey';
+import { installBackupKeyWorker } from '@/test/backupKeyWorker';
+
+installBackupKeyWorker();
 
 it('answers the v1 server challenge with the old password and the same proposed recipient', async () => {
   const method = methods['backup.setKey'];

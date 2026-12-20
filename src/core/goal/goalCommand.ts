@@ -147,10 +147,11 @@ export function applyGoalCommand(conversationId: string | undefined, command: Ex
       result = editConversationGoal(conversationId, goalRef(goal), command.objective);
       return result.ok ? { ok: true, message: t.edited } : { ok: false, message: describeTransitionFailure(result) };
     case 'pause': {
+      const conversation = getConversationReader().getConversation(conversationId);
+      if (conversation?.readOnly) return { ok: false, message: t.notAvailable };
       result = pauseConversationGoal(conversationId, goalRef(goal));
       if (!result.ok) return { ok: false, message: describeTransitionFailure(result) };
       // A human pause stops the round in flight, like DSH's host pause.
-      const conversation = getConversationReader().getConversation(conversationId);
       if (conversation?.status === 'running') getGoalConversationPort().cancelRun(conversationId);
       return { ok: true, message: t.paused };
     }

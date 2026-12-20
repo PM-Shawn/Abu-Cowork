@@ -3,10 +3,14 @@ import { createReadStream, createWriteStream, mkdirSync, mkdtempSync, readFileSy
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from 'vitest';
 import { methods, RpcErrorCode } from '@abu/protocol';
 import { useChatStore } from '@/stores/chatStore';
-import { drainQueuedInputs, getQueuedInputs } from '@/core/agent/userInputQueue';
+import { drainQueuedInputs, getQueuedInputs, isUserInputQueuePaused } from '@/core/agent/userInputQueue';
+import { useTaskExecutionStore } from '@/stores/taskExecutionStore';
+import { useCloudTaskStore } from '@/stores/cloudTaskStore';
+import { followLiveOutput } from './liveOutput';
+import { cloudConnection } from './connection';
 import { createConversationPaths } from '@/core/session/conversationPaths';
 import { testStore } from '../../../server/src/testing/fixtures';
 import { newRequestId } from '../../../server/src/testing/linkFixture';
@@ -49,7 +53,8 @@ const host = vi.hoisted(() => ({
 }));
 vi.mock('./connection', () => ({ cloudConnection: {
   getSnapshot: () => ({ status: 'connected', server: host }),
-  connectionClock: () => ({ hello: { dataEpoch: host.dataEpoch }, correction: 0 }),
+  connectionClock: () => ({ hello: { dataEpoch: host.dataEpoch, capabilities: ['liveOutput'] }, correction: 0 }),
+  onOutput: () => () => {},
   call: host.call,
 } }));
 vi.mock('@/core/session/conversationStorage', async original => ({ ...await original(),
@@ -562,7 +567,7 @@ const computerLines = [
 const writeComputerLines = () =>
   files.set(createConversationPaths('/Users/testuser/.abu').messagesPath(id), computerLines.map(line => JSON.stringify(line) + '\n').join(''));
 
-it('takes back a conversation it sent to the cloud when the server restored a backup taken before the conversation reached it', async () => {
+it.each(['closed', 'open with live steps'])('takes back a conversation it sent to the cloud when the server restored a backup taken before the conversation reached it (%s)', async mode => {
   const { store, dispose, clock } = testStore();
   const live = await connect(store);
   try {
@@ -579,8 +584,30 @@ it('takes back a conversation it sent to the cloud when the server restored a ba
     host.entry = { ...host.entry, readOnly: true };
     useChatStore.setState({ conversationIndex: { [id]: host.entry }, conversations: {} });
     useHandoffStore.setState({ conversations: { [id]: 'cloud' }, sent: { [id]: { serverId: host.serverId, deviceId, requestId, queuedInputs: queued, messageCount: 1 } } });
-    await live.close();
     writeComputerLines();
+    const saved = await loadMessages(id, { strictRead: true });
+    if (mode !== 'closed') {
+      useChatStore.setState({ activeConversationId: id, conversations: { [id]: { ...host.entry, messages: saved, status: 'idle' } } });
+      useCloudTaskStore.setState({ conversations: { [id]: { id, serverId: host.serverId, runId: 'r', location: 'cloud',
+        title: 'Notes', updatedAt: 2, status: 'running' } } });
+      live.events.viewers.attach(id, async watching => watching ? {
+        conversationId: id, runId: 'r', attemptId: 'a', number: 0, frames: [
+          { p: 'chat', m: 'message', a: [id, { id: 'unsaved', loopId: 'r', timestamp: 3, content: { at: 0, text: 'In progress' }, isStreaming: true }] },
+          { p: 'chat', m: 'setAgentStatus', a: [id, 'streaming'] },
+          { p: 'exec', m: 'step', a: [id, 'r', { id: 's', type: 'tool', toolName: 'read', label: 'Read', source: 'agent', status: 'running' }] },
+        ],
+      } : null);
+      const leave = followLiveOutput(id, id, cloudConnection.getSnapshot());
+      onTestFinished(() => {
+        leave();
+        useCloudTaskStore.setState({ conversations: {} });
+        useChatStore.setState({ activeConversationId: null });
+      });
+      await vi.waitFor(() => expect(useChatStore.getState().conversations[id].messages.at(-1)?.id).toBe('unsaved'));
+      expect(useTaskExecutionStore.getState().getExecutionByLoopId('r')?.steps[0].status).toBe('running');
+      expect(useChatStore.getState().agentStates.get(id)?.status).toBe('streaming');
+    }
+    await live.close();
     clock.advance(60_000);
     const restored = await restore(store, earlier, clock);
     try {
@@ -591,6 +618,16 @@ it('takes back a conversation it sent to the cloud when the server restored a ba
       expect(host.entry.readOnly).toBe(false);
       expect(useHandoffStore.getState().conversations[id]).toBe('device');
       expect(getQueuedInputs(id).map(input => input.text)).toEqual(['Check the numbers.']);
+      expect(isUserInputQueuePaused(id)).toBe(true);
+      const copy = useChatStore.getState().conversations[id];
+      if (mode === 'closed') expect(copy).toBeUndefined();
+      else {
+        expect(await loadMessages(id, { strictRead: true })).toEqual(saved);
+        expect(copy.messages).toEqual(saved);
+        expect(copy).toMatchObject({ readOnly: false, status: 'idle' });
+        expect(useChatStore.getState().agentStates.has(id)).toBe(false);
+        expect(useTaskExecutionStore.getState().getExecutionByLoopId('r')).toBeFalsy();
+      }
       expect(useHandoffStore.getState().sent).toEqual({});
       // The mirror from the first line made the conversation on the server, on this computer.
       expect(await location(host.call)).toMatchObject({ location: 'device', deviceId, locationCurrent: true, receivedLines: 2 });

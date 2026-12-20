@@ -322,7 +322,7 @@ async function pairSupervised(page: Page, server: SupervisedCloudServer): Promis
   await openCloudSettings(page);
   await page.getByRole('button', { name: '连接服务器' }).click();
   const dialog = page.getByTestId('cloud-connect-page');
-  await dialog.getByRole('switch', { name: '使用自己的地址' }).click();
+  await expect(dialog.getByRole('switch', { name: '使用自己的地址' })).toBeChecked();
   await dialog.getByLabel('地址', { exact: true }).fill(`127.0.0.1:${server.port}`);
   await dialog.getByLabel('配对码', { exact: true }).fill(server.currentCode());
   await dialog.getByRole('button', { name: '连接' }).click();

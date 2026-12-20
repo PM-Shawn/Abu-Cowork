@@ -6,15 +6,18 @@ import { requireDesktop, type MethodRouter } from '../link/session';
 import { autoCopyDevice, setAutoBackup } from '../daemon/storage';
 import type { Store } from '../store/store';
 import { getSetting } from '../store/settings';
-import { backupEstimate, createBackup, listBackups, removeBackup, setBackupKey, type BackupOptions } from './create';
-import { backupBusy, diskAvailable, sha256 } from './format';
+import {
+  backupEstimate, createBackup, listBackups, pruneAutoBackups, removeBackup, setBackupKey, type BackupDownloads, type BackupOptions,
+} from './create';
+import { diskAvailable, sha256 } from './format';
+import { backupBusy } from './operation';
 import { markBackupChangesSeen, recordBackupChange, unseenBackupChanges } from './changes';
 import { grantTaskFolders } from '../env/taskFolders';
 
 export { autoCopyDevice, setAutoBackup };
 
 export function registerBackupSettings(router: MethodRouter, store: Store): void {
-  type Challenge = { prior: string; priorEnvelope: string; destination: string; nonce: Buffer; expires: number };
+  type Challenge = { prior: string; priorEnvelope: string; destination: string; nonce: Buffer; expires: number; replaced: boolean };
   const challenges = new Map<string, Challenge>();
   router.registerPrepared('backup.setKey', async (params, context) => {
     requireDesktop(context);
@@ -34,24 +37,31 @@ export function registerBackupSettings(router: MethodRouter, store: Store): void
     const prior = getSetting(store, 'backupRecipient');
     const priorEnvelope = getSetting(store, 'backupIdentityFile');
     const destination = sha256(JSON.stringify([recipient, identityFile]));
+    const now = store.now();
+    for (const [id, pending] of challenges) {
+      if (pending.expires <= now) challenges.delete(id);
+    }
     if (prior && 'stage' in params) {
       if (!prepared || prepared.prior !== prior || prepared.priorEnvelope !== priorEnvelope) throw new RpcFailure(RpcErrorCode.requestConflict, 'Backup key changed');
-      challenges.set(device, { prior, priorEnvelope, destination, nonce: prepared.nonce, expires: store.now() + 300_000 });
+      challenges.set(device, { prior, priorEnvelope, destination, nonce: prepared.nonce, expires: now + 300_000, replaced: false });
       return { challenge: prepared.challenge, identityFile: priorEnvelope };
     }
-    if (prior) {
+    if (prior || 'proof' in params) {
       const pending = challenges.get(device);
       challenges.delete(device);
       const proof = Buffer.from(('proof' in params && params.proof) || '', 'base64');
-      if (!pending || pending.prior !== prior || pending.priorEnvelope !== priorEnvelope || pending.destination !== destination ||
-        pending.expires <= store.now() || proof.length !== pending.nonce.length || !timingSafeEqual(proof, pending.nonce)) {
+      if (!pending || pending.destination !== destination || proof.length !== pending.nonce.length || !timingSafeEqual(proof, pending.nonce)) {
         throw new RpcFailure(RpcErrorCode.invalidParams, 'Current backup password proof required');
+      }
+      if (pending.replaced || pending.prior !== prior || pending.priorEnvelope !== priorEnvelope) {
+        throw new RpcFailure(RpcErrorCode.requestConflict, 'Backup key changed');
       }
     }
     setBackupKey(store, recipient, identityFile);
     // The other computers are told once that later backups use the new password.
     if (prior) recordBackupChange(store, 'passphrase', device);
-    challenges.clear();
+    // A valid outstanding proof can explain the conflict, even if the original key returns.
+    for (const pending of challenges.values()) pending.replaced = true;
     return { ok: true as const };
   });
   router.register('backup.autoSet', (params, context) => {
@@ -66,12 +76,14 @@ export function registerBackupSettings(router: MethodRouter, store: Store): void
     return { ok: true };
   });
   router.register('backup.list', (_params, context) => ({
-    items: requireDesktop(context) !== autoCopyDevice(store) ? [] : listBackups(store).map(({ id, createdAt, size, sha256 }) => ({ id, createdAt, size, sha256 })),
+    items: requireDesktop(context) !== autoCopyDevice(store) ? [] : listBackups(store).map(({ id, createdAt, sequence, size, sha256 }) => ({ id, createdAt, sequence, size, sha256 })),
   }));
 }
 
 export interface AutoBackupOptions extends BackupOptions {
   timeZone: string;
+  /** The downloads of stored archives: an archive one of them holds is not removed. */
+  downloads: BackupDownloads;
   onLowSpace(bytes: number): void;
   /** The day's last attempt failed; no further attempt is made that day. */
   onFailed(): void;
@@ -110,9 +122,10 @@ export async function runAutoBackup(store: Store, options: AutoBackupOptions): P
     await grantTaskFolders(store.dataDir);
     const required = backupEstimate(store);
     let free = available(store.dataDir);
-    // Only the day's first attempt makes room, so retries never remove more than one old backup.
+    // Only the day's first attempt makes room, so retries never remove more than one old backup;
+    // an archive a computer may still download is passed over.
     if (free < required && attempt.attempts === 1) {
-      const oldest = listBackups(store).at(-1);
+      const oldest = listBackups(store).reverse().find(backup => !options.downloads.storedInUse(backup.id));
       if (oldest) removeBackup(store, oldest.id, 'auto');
       free = available(store.dataDir);
     }
@@ -121,7 +134,7 @@ export async function runAutoBackup(store: Store, options: AutoBackupOptions): P
       return;
     }
     await createBackup(store, 'auto', options);
-    for (const old of listBackups(store).slice(7)) removeBackup(store, old.id, 'auto');
+    pruneAutoBackups(store, options.downloads);
     write({ ...attempt, done: true });
     written = true;
   } finally {

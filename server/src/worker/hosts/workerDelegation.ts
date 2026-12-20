@@ -62,6 +62,7 @@ export function createWorkerDelegate(host: RuntimeHost, continuation: Awaited<Re
     const parentStep = execution?.steps.find(step => step.toolCallId === context.toolCallId);
     if (!execution || !parentStep) throw new Error('Expert progress requires its parent execution step');
     const router = createEventRouter({ executionStore: ctx.executionPort,
+      prepareDisplay: host.prepareDisplay,
       appendMessageToolCall: (loopId, call) => ctx.chatDelta.appendMessageToolCall(host.conversationId, loopId, call) }, host.locale);
     const role = agentToolPolicyForRoute(route);
     const offered = new Set(context.offeredToolNames);

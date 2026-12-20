@@ -36,8 +36,8 @@ const PERSISTED_STORES = [
   { key: 'abu-voice-input', minVersion: 1 },
   { key: 'abu-render-memory', minVersion: 1 },
   { key: 'abu-run-location', minVersion: 1 },
-  { key: 'abu-cloud-tasks', minVersion: 3 },
-  { key: 'abu-cloud-handoff', minVersion: 7 },
+  { key: 'abu-cloud-tasks', minVersion: 4 },
+  { key: 'abu-cloud-handoff', minVersion: 8 },
 ] as const;
 
 // Import all stores to trigger persist initialization
@@ -130,7 +130,7 @@ describe('Store version compliance', () => {
       const epochs = { s: { dataEpoch: 'epoch', deletedCursor: 3 } };
       useHandoffStore.setState({ epochs });
       expect(JSON.parse(localStorage.getItem('abu-cloud-handoff')!)).toEqual({
-        version: 7, state: { outgoing, incoming: {}, installed: {}, epochs, sent: {}, serverConversations: {} },
+        version: 8, state: { outgoing, incoming: {}, installed: {}, epochs, sent: {}, serverConversations: {}, earlierPairings: {} },
       });
     } finally {
       useHandoffStore.setState({ outgoing: {}, epochs: {} });
@@ -146,7 +146,7 @@ describe('Store version compliance', () => {
       const sent = { c: { serverId: 's', deviceId: 'd', requestId: 'r', queuedInputs: [], messageCount: 3 } };
       useHandoffStore.setState({ sent });
       expect(JSON.parse(localStorage.getItem('abu-cloud-handoff')!)).toEqual({
-        version: 7, state: { outgoing: {}, incoming: {}, installed: {}, epochs: {}, sent, serverConversations: {} },
+        version: 8, state: { outgoing: {}, incoming: {}, installed: {}, epochs: {}, sent, serverConversations: {}, earlierPairings: {} },
       });
     } finally {
       useHandoffStore.setState({ epochs: {}, sent: {} });
@@ -163,7 +163,7 @@ describe('Store version compliance', () => {
       const serverConversations = { c: { serverId: 's', conversationId: 'cloud-c' } };
       useHandoffStore.setState({ serverConversations });
       expect(JSON.parse(localStorage.getItem('abu-cloud-handoff')!)).toEqual({
-        version: 7, state: { outgoing: {}, incoming: {}, installed: {}, epochs: {}, sent, serverConversations },
+        version: 8, state: { outgoing: {}, incoming: {}, installed: {}, epochs: {}, sent, serverConversations, earlierPairings: {} },
       });
     } finally {
       useHandoffStore.setState({ epochs: {}, sent: {}, serverConversations: {} });
@@ -184,10 +184,29 @@ describe('Store version compliance', () => {
       const epochs = { s: { dataEpoch: 'epoch', deletedCursor: 3 } };
       useHandoffStore.setState({ epochs });
       expect(JSON.parse(localStorage.getItem('abu-cloud-handoff')!)).toEqual({
-        version: 7, state: { outgoing: {}, incoming: {}, installed: {}, epochs, sent, serverConversations },
+        version: 8, state: { outgoing: {}, incoming: {}, installed: {}, epochs, sent, serverConversations, earlierPairings: {} },
       });
     } finally {
       useHandoffStore.setState({ epochs: {}, sent: {}, serverConversations: {} });
+    }
+  });
+
+  it('keeps every move and starts the earlier pairings that show a conversation when loading the version 7 handoff store', async () => {
+    const { useHandoffStore } = await import('@/core/cloud/handoffStore');
+    const sent = { c: { serverId: 's', deviceId: 'd', requestId: 'r', queuedInputs: [], messageCount: 3 } };
+    const epochs = { s: { dataEpoch: 'epoch', deletedCursor: 3 } };
+    const serverConversations = { c: { serverId: 's', conversationId: 'cloud-c' } };
+    try {
+      localStorage.setItem('abu-cloud-handoff', JSON.stringify({ version: 7, state: { outgoing: {}, incoming: {}, installed: {}, epochs, sent, serverConversations } }));
+      await useHandoffStore.persist.rehydrate();
+      expect(useHandoffStore.getState()).toMatchObject({ epochs, sent, serverConversations, earlierPairings: {} });
+      const earlierPairings = { c: { serverId: 's', deviceId: 'old' } };
+      useHandoffStore.setState({ earlierPairings });
+      expect(JSON.parse(localStorage.getItem('abu-cloud-handoff')!)).toEqual({
+        version: 8, state: { outgoing: {}, incoming: {}, installed: {}, epochs, sent, serverConversations, earlierPairings },
+      });
+    } finally {
+      useHandoffStore.setState({ epochs: {}, sent: {}, serverConversations: {}, earlierPairings: {} });
     }
   });
 

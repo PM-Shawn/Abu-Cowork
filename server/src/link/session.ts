@@ -9,8 +9,9 @@ import type { ServerIdentity } from '../store/identity';
 import type { EventLog, EventRecord } from './events';
 import { IdempotencyCache, type RecordResult } from './idempotency';
 import { WORKER_ERROR_CODES } from '@abu/protocol/worker';
+import { OutputWriter, type LiveViewers } from './liveOutput';
 import { LineReader, LineWriter } from './lines';
-import { RpcFailure } from './rpcFailure';
+import { RetryableRpcFailure, RpcFailure } from './rpcFailure';
 import { TransferRegistry } from './transfers';
 
 /** Largest NDJSON line a session accepts (a `conversations.mirror` batch is the largest request). */
@@ -63,7 +64,7 @@ export type MethodHandler<M extends RpcMethod> = (params: Params<M>, context: Me
   Params<M> extends { clientRequestId: string } ? Result<M> : Result<M> | Promise<Result<M>>;
 type MethodPreparation = (params: never, context: MethodContext) => Promise<unknown>;
 type DurableHandler<M extends RpcMethod> = (params: Params<M>, context: MethodContext,
-  record: (target: Store, result: Result<M>) => void) => Promise<void>;
+  record: (target: Store, result: Result<M>, at?: number) => void) => Promise<void>;
 type RegisteredDurableHandler = (params: never, context: MethodContext, record: RecordResult) => Promise<void>;
 
 /** Methods a session answers after `session.hello`; later work packages register theirs here. */
@@ -183,7 +184,7 @@ export class SessionRegistry {
   }
 
   async quiesce(context?: MethodContext): Promise<void> {
-    if (this.draining && context) throw new RpcFailure(RpcErrorCode.requestConflict, 'Server maintenance in progress');
+    if (this.draining && context) throw new RetryableRpcFailure(RpcErrorCode.maintenance, 'Server maintenance in progress');
     if (!this.draining) {
       this.draining = true;
       for (const connections of this.bulk.values()) {
@@ -318,6 +319,11 @@ export class Session {
   private writer: LineWriter | undefined;
   private greeted = false;
   private unsubscribe: (() => void) | undefined;
+  private viewing?: ReturnType<LiveViewers['join']>;
+  private readonly output = new OutputWriter(line => {
+    const viewer = this.viewing;
+    return this.write(() => viewer?.active() ? line : undefined);
+  });
   private closed = false;
   private ending = false;
   /** Set while the last presence is current: until it is renewed or `PRESENCE_TTL_MS` passes. */
@@ -398,6 +404,21 @@ export class Session {
     this.connection = connection;
     this.device = device;
     this.deps = deps;
+    this.ended.addEventListener('abort', () => this.unwatch(), { once: true });
+  }
+
+  async watch(id: string) {
+    if (!this.open) return { output: null };
+    const next = this.deps.events.viewers.join(id);
+    this.viewing?.leave();
+    this.viewing = next;
+    const output = await next.snapshot;
+    return { output: next.active() ? output : null };
+  }
+
+  unwatch() {
+    this.viewing?.leave();
+    this.viewing = undefined;
   }
 
   async run(): Promise<void> {
@@ -453,7 +474,7 @@ export class Session {
    * A failed write means this device's connection is gone (it dropped while a reply or an event
    * was on its way): the session closes and the daemon keeps serving every other session.
    */
-  private write(line: string): Promise<void> {
+  private write(line: Parameters<LineWriter['write']>[0]): Promise<void> {
     if (!this.writer || this.closed) return Promise.resolve();
     return this.writer.write(line).catch((error: unknown) => {
       if (this.closed) return;
@@ -488,7 +509,7 @@ export class Session {
       return;
     }
     if (this.deps.registry.quiescing || this.deps.router.stopping?.()) {
-      if ('id' in message) await this.write(errorReply(message.id, RpcErrorCode.requestConflict, 'Server maintenance in progress'));
+      if ('id' in message) await this.write(errorReply(message.id, RpcErrorCode.maintenance, 'Server maintenance in progress'));
       return;
     }
     if (this.greeted) touchDevice(this.deps.store, this.device.deviceId);
@@ -519,8 +540,12 @@ export class Session {
     const { id, method } = message;
     const deferred: Array<() => void> = [];
     try {
-      const result = await this.dispatch(method, message.params ?? {}, deferred, finishActivity);
-      await this.write(encodeLine({ jsonrpc: '2.0', id, result: result as never }));
+      const pending = this.dispatch(method, message.params ?? {}, deferred, finishActivity);
+      // A watch joins synchronously, before its snapshot or the writer can wait.
+      const viewer = method === 'conversations.watch' ? this.viewing : undefined;
+      const result = await pending;
+      const reply = encodeLine({ jsonrpc: '2.0', id, result: result as never });
+      await this.write(viewer ? () => viewer.active() ? reply : encodeLine({ jsonrpc: '2.0', id, result: { output: null } }) : reply);
     } catch (cause) {
       if (cause instanceof StorageFailure) throw cause;
       // A restore that stopped writers must restart after either reply, even after recovery.
@@ -567,9 +592,9 @@ export class Session {
     if (forward) return this.deps.idempotency.forward(context.device.deviceId, method, params, () => forward(params as never, context));
     if (durable) {
       return this.deps.idempotency.runDurable(context.device.deviceId, method, params, async (record: RecordResult) => {
-        await durable(params as never, context, (target, result) => {
+        await durable(params as never, context, (target, result, at) => {
           currentDevice();
-          record(target, schemas.result.parse(result));
+          record(target, schemas.result.parse(result), at);
         });
       }, finishActivity);
     }
@@ -627,6 +652,10 @@ export class Session {
     let live = false;
     let lastSent = since;
     const send = (event: EventRecord) => {
+      if (event.type === 'conversation.output') {
+        if (this.viewing?.active() && this.viewing.id === event.conversationId) this.output.send(eventLine(event));
+        return;
+      }
       if (event.type === 'library.changed' || event.type === 'settings.changed') {
         if (this.device.type === 'desktop') void this.write(eventLine(event));
         return;
@@ -642,7 +671,7 @@ export class Session {
           (event.payload as { deviceId: string }).deviceId !== this.device.deviceId) return;
       void this.write(eventLine(event));
     };
-    const stop = this.deps.events.listen((event) => (live ? send(event) : queued.push(event)));
+    const stop = this.deps.events.listen((event) => (live || event.type === 'conversation.output' ? send(event) : queued.push(event)));
     let backlog: EventRecord[];
     try {
       backlog = this.deps.events.since(since);

@@ -19,7 +19,9 @@ const updateStatus = z.strictObject({
   // clock says, and a restore keeps it: each computer tells the person once per rollback, by `seq`.
   lastRollback: z.strictObject({ fromVersion: name, toVersion: name, at: timestamp, seq: z.int().positive() }).optional(),
 });
-const backupItem = z.strictObject({ id, createdAt: timestamp, size: uint, sha256 });
+// `sequence` grows with each backup the server makes, across removed backups and a clock set
+// back: the highest is the newest. `createdAt` is when the backup was made, as the clock read.
+const backupItem = z.strictObject({ id, createdAt: timestamp, sequence: z.int().positive(), size: uint, sha256 });
 const backupDownload = transfer.extend({ kind: z.literal('backup'), ...backupItem.shape, fileName: name });
 const restored = z.strictObject({ restored: z.literal(true), dataEpoch: id });
 const takeover = { conversationId: id, transferId: id };
@@ -93,6 +95,9 @@ export const adminMethods = {
   'backup.changes.seen': { params: mutation({ through: uint }), result: ack },
   'backup.list': { params: empty, result: z.strictObject({ items: z.array(backupItem) }) },
   'backup.download': { params: z.strictObject({ id }), result: backupDownload },
+  // The computer wrote the manual backup `id` where its user chose; the server removes its archive.
+  // Until then the computer may download it again. Sending it again answers the same.
+  'backup.saved': { params: z.strictObject({ id }), result: ack },
   'backup.restore': {
     params: z.discriminatedUnion('stage', [
       mutation({ stage: z.literal('prepare'), size: uint.min(1), originalSize: uint }),

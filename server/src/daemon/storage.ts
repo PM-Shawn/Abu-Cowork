@@ -5,6 +5,7 @@ import {
 } from 'node:fs';
 import { join } from 'node:path';
 import type { EventLog } from '../link/events';
+import type { LiveViewers } from '../link/liveOutput';
 import { requireDesktop, type MethodContext, type MethodRouter } from '../link/session';
 import { RpcErrorCode } from '@abu/protocol';
 import { RpcFailure } from '../link/rpcFailure';
@@ -16,14 +17,11 @@ import { grantTaskFolder } from '../env/taskFolders';
 import type { RunService } from './runs';
 import { slotCount } from './queue';
 import { undoPoint } from '../backup/undo';
+import { backupBusy } from '../backup/operation';
 import { recordBackupChange } from '../backup/changes';
 import { rejectReservedConversationId } from './workspaces';
+import { abandonedTask, DELETED_AT_SQL } from './createRequests';
 
-/**
- * The deletion time of a conversation, later than every earlier deletion even within one
- * millisecond: `conversations.list` hands out the latest one as the cursor of the deletions read.
- */
-const DELETED_AT_SQL = 'COALESCE(deleted_at,MAX(?,(SELECT COALESCE(MAX(deleted_at),0)+1 FROM conversations)))';
 const gib = 2 ** 30;
 const reserveBytes = 256 * 2 ** 20;
 const reserveName = 'disk-reserve';
@@ -165,6 +163,18 @@ export type EnvironmentUsage = { bytes: number; includesWorkspace: boolean; init
 export interface SpaceMeter {
   environmentBytes(conversationId: string): Promise<EnvironmentUsage>;
   workspaceBytes(root: 'workspaces' | 'cloud-folders', id: string): Promise<number>;
+}
+
+/** The free and the total bytes of the disk that holds the data directory. */
+export interface DiskSpace {
+  freeBytes: number;
+  totalBytes: number;
+}
+
+/** Reads the disk that holds `dataDir`. */
+export function localDiskSpace(dataDir: string): DiskSpace {
+  const disk = statfsSync(dataDir);
+  return { freeBytes: disk.bavail * disk.bsize, totalBytes: disk.blocks * disk.bsize };
 }
 
 /** envctl found the tree changed by a task while it read it; the next measurement reads it again. */
@@ -496,6 +506,7 @@ export function cleanupWithRetry(
 export function registerStorageMethods(
   router: MethodRouter, store: Store, service: RunService | (() => RunService), driver: EnvDriver, meter: SpaceMeter,
   startCleanup?: () => boolean,
+  viewers?: LiveViewers,
 ) {
   const currentService = typeof service === 'function' ? service : () => service;
   // Deleted conversations whose cleanup has been asked for and not tried yet.
@@ -531,27 +542,50 @@ export function registerStorageMethods(
   });
   // Any paired device deletes a conversation that is in the cloud. One that is on a computer is
   // deleted by that computer only: the server's record of it is that computer's mirror.
-  router.register('conversations.delete', ({ id }, context) => {
+  /** Deletes the conversation `id` for the device `deviceId` names, read only for a conversation on a computer. */
+  const deleteConversation = (id: string, deviceId: () => string) => {
     rejectReservedConversationId(id);
     const row = store.db.prepare('SELECT location, device_id, files_deleted_at FROM conversations WHERE id=?').get(id) as
       { location: string; device_id: string | null; files_deleted_at: number | null } | undefined;
     if (!row) throw new RpcFailure(RpcErrorCode.notFound, 'Unknown conversation');
-    if (row.location !== 'cloud' && row.device_id !== context.device.deviceId) {
+    if (row.location !== 'cloud' && row.device_id !== deviceId()) {
       throw new RpcFailure(RpcErrorCode.invalidParams, 'This device cannot delete that conversation');
     }
     environmentId(id);
     store.db.prepare(`UPDATE conversations SET deleted_at=${DELETED_AT_SQL} WHERE id=?`).run(store.now(), id);
     currentService().deleteConversation(id);
+    if (viewers) store.afterCommit(() => viewers.end(id));
     if (startCleanup && row.files_deleted_at === null) store.afterCommit(() => cleanSoon(id, startCleanup));
+  };
+  router.register('conversations.delete', ({ id }, context) => {
+    deleteConversation(id, () => context.device.deviceId);
+    return { ok: true };
+  });
+  // The computer gave up a task it asked for: the request creates none from now on, also sent
+  // again with its receipt, and a task it made is deleted as `conversations.delete` deletes one,
+  // unless the task is on another computer now. A restore keeps both (`deleteAbandonedTasks`).
+  router.register('tasks.abandonCreate', ({ createRequestId }, context) => {
+    const deviceId = requireDesktop(context);
+    store.db.prepare('INSERT OR IGNORE INTO abandoned_task_creates (device_id, request_id, abandoned_at) VALUES (?, ?, ?)')
+      .run(deviceId, createRequestId, store.now());
+    store.db.prepare("DELETE FROM request_results WHERE device_id = ? AND request_id = ? AND method = 'tasks.create'").run(deviceId, createRequestId);
+    const made = abandonedTask(store, deviceId, createRequestId);
+    if (made) deleteConversation(made, () => deviceId);
     return { ok: true };
   });
   const cleaning = new Set<string>();
+  // Conversations whose files a backup that started meanwhile still reads: the next sweep removes them.
+  const deferred = new Set<string>();
   const remove = async (id: string) => {
     const runs = currentService();
     await runs.detachEnvironment(id);
     await runs.destroyEnvironment(id, driver);
     const row = store.db.prepare('SELECT id, workspace_kind, workspace_id FROM conversations WHERE id=?').get(id) as Conversation;
     if (row.workspace_kind !== 'cloudFolder') await grantTaskFolder(store.dataDir, 'workspaces', row.workspace_id ?? id);
+    if (backupBusy(store)) {
+      deferred.add(id);
+      return;
+    }
     deleteConversationFiles(store, id, driver);
   };
   const cleanup = cleanupWithRetry(store, 'Removing deleted conversation failed');
@@ -566,9 +600,11 @@ export function registerStorageMethods(
         return false;
       }
       if (runs.hasLiveAttempt(id)) return false;
+      // The database copy of a backup in progress may still list this conversation and its files.
+      if (backupBusy(store)) return false;
       cleaning.add(id);
       try {
-        return await cleanup.run(id, remove);
+        return await cleanup.run(id, remove) && !deferred.delete(id);
       } finally {
         cleaning.delete(id);
         // A try that failed waits for its next one; the measurement goes on and counts the files still there.
@@ -581,6 +617,8 @@ export function registerStorageMethods(
 
 export function startStorageMonitor(store: Store, events: EventLog, options: {
   meter: SpaceMeter;
+  /** The disk of the data directory, read at every check (`localDiskSpace`). */
+  diskSpace(): DiskSpace;
   failRun(runId: string, reason: DiskFailure['reason'], stopEnvironment: boolean): Promise<void>;
   /** Resolves to how many deleted conversations it removed the files of. */
   cleanDeleted(): Promise<number | void>;
@@ -607,9 +645,8 @@ export function startStorageMonitor(store: Store, events: EventLog, options: {
   };
   const tick = async () => {
     expireCleanupLogs(store, store.now());
-    const disk = statfsSync(store.dataDir);
-    const freeBytes = disk.bavail * disk.bsize;
-    checkDiskSpace(store, events, freeBytes, disk.blocks * disk.bsize);
+    const { freeBytes, totalBytes } = options.diskSpace();
+    checkDiskSpace(store, events, freeBytes, totalBytes);
     // Only runs with a running environment are measured. Every driver mounts the workspace
     // folder and creates no environment without it, so a folder missing here was removed
     // after the environment was created.

@@ -25,6 +25,7 @@ export interface RuntimeHostTransport {
 
 /** One trusted execution scope, installed before input preparation begins. */
 export interface RuntimeHost {
+  readonly prepareDisplay?: <T>(value: T) => T;
   readonly runId: string;
   readonly conversationId: string;
   readonly settingsReader: SettingsReader;

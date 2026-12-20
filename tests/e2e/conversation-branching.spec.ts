@@ -103,7 +103,7 @@ test('keeps saved tool images through two branches, continuation and restart', a
   for (const id of ancestors) {
     const row = page.locator(`[data-conversation-row="${id}"]`);
     await row.click({ button: 'right' });
-    await page.getByRole('menuitem', { name: '删除会话', exact: true }).click();
+    await page.getByRole('menuitem', { name: '删除对话', exact: true }).click();
     await expect(row).toHaveCount(0);
     await expect.poll(() => fs.existsSync(path.join(root, id))).toBe(false);
   }
@@ -198,7 +198,7 @@ test('branches from the last action icon, continues independently, and survives 
   expect(taskRequests(llm)).toHaveLength(1);
   const grandchildRow = page.locator('[data-conversation-row]').filter({ hasText: 'Branch source · 分支 · 分支' });
   await grandchildRow.click({ button: 'right' });
-  await page.getByRole('menuitem', { name: '删除会话', exact: true }).click();
+  await page.getByRole('menuitem', { name: '删除对话', exact: true }).click();
   await expect(grandchildRow).toHaveCount(0);
   await page.getByRole('button', { name: /^Branch source · 分支/ }).first().click();
   await expect(composer).toHaveValue('UNSENT-CHILD-DRAFT');

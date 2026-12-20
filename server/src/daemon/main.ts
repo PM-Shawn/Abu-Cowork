@@ -47,11 +47,13 @@ import { DockerDriver } from '../env/dockerDriver';
 import { envctlAdoptRestored, envctlGrantAccess, RunscDriver } from '../env/runscDriver';
 import { dockerRestoredFolderOwner, setRestoredFolderOwner, setTaskFolderGrant } from '../env/taskFolders';
 import {
-  localSpaceMeter, notifyLowSpace, registerManagementSettings, registerStorageMethods, startStorageMonitor, storageUsage, type SpaceMeter,
+  localDiskSpace, localSpaceMeter, notifyLowSpace, registerManagementSettings, registerStorageMethods, startStorageMonitor, storageUsage, type SpaceMeter,
 } from './storage';
 import { registerBackupSettings, runAutoBackup } from '../backup/auto';
 import { expireUndoPoint, recoverRestore, restoreBackup, undoRestore } from '../backup/restore';
-import { createBackup, listBackups } from '../backup/create';
+import { createBackup, listBackups, pruneAutoBackups, pruneManualBackups, reconcileBackups } from '../backup/create';
+import { pruneUpdateSnapshots } from '../update/install';
+import { runMaintenance } from './maintenance';
 import { reportUpdateHealth } from '../update/check';
 import { UpdateManager } from '../update/manager';
 import { registerBackupOperations } from '../backup/operations';
@@ -135,12 +137,14 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
   const adminGid = prepareAdminDirectory(options.adminSocket, options.adminGroup);
   mkdirSync(options.dataDir, { recursive: true, mode: 0o750 });
   recoverRestore(options.dataDir);
+  pruneUpdateSnapshots(options.dataDir);
   // Work in a task's folder returns here, a folder no task can move (`inFolder`).
   const startedIn = process.cwd();
   holdWorkingFolder(options.dataDir);
   const store = openStore(join(options.dataDir, 'abu.db'));
   // File changes of handoff steps that committed before the previous daemon stopped.
   applyFileOps(store);
+  reconcileBackups(store);
   const browserLogins = new BrowserLogins(store);
   rmSync(libraryStagingDirectory(store), { recursive: true, force: true });
   // Offers live in memory: staged downloads and unfinished folder files of a previous run are
@@ -217,6 +221,8 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
   browserLogins.onDeleted = site => relogin?.siteCleared(site);
   /** The uploads of the running link services; each start of them replaces it. */
   let uploads: Uploads | null = null;
+  /** The cloud folders of the running link services; each start of them replaces it. */
+  let cloudFolders: ReturnType<typeof createCloudFolders> | null = null;
   const startLink = async () => {
     const started = await startLinkServices({ store, identity, versions: options.versions, bindPort: options.port,
       gate: () => gate, browser: () => browser, trialPending: () => trialPending });
@@ -227,7 +233,9 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
     registerRemoteMethods(started.router, store, started.registry);
     const results = createResults(store, started.transfers);
     registerResultMethods(started.router, results);
-    registerCloudFolderMethods(started.router, createCloudFolders(store, started.transfers));
+    cloudFolders = createCloudFolders(store, started.transfers, conversationId => runs?.hasLiveAttempt(conversationId) === true);
+    registerCloudFolderMethods(started.router, cloudFolders);
+    await cloudFolders.removeDeleted();
     registerBrowserLoginMethods(started.router, browserLogins);
     if (options.runs) {
       const service = startedRunService(() => runs);
@@ -303,9 +311,10 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
     const service = runs;
     // A delete has the monitor clean its conversation at once; the monitor is made from the methods' sweep.
     let cleanDeletedNow = () => false;
-    const cleanDeleted = registerStorageMethods(link.router, store, service, driver, meter, () => cleanDeletedNow());
+    const cleanDeleted = registerStorageMethods(link.router, store, service, driver, meter, () => cleanDeletedNow(), link.events.viewers);
     const monitor = startStorageMonitor(store, link.events, {
       cleanDeleted, failRun: (id, reason, stopEnvironment) => service.failForDisk(id, reason, stopEnvironment), meter,
+      diskSpace: () => localDiskSpace(store.dataDir),
     });
     cleanDeletedNow = monitor.cleanDeletedNow;
     stopStorage = monitor;
@@ -315,7 +324,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
   let scanLibrary = registerMigrationMethods(store, link, settingsSynced, options.runs?.imageVersion, syncBrowserPermissions);
   const librarySweep = setInterval(() => scanLibrary(), 1_000);
   librarySweep.unref();
-  const entry: PairEntry = await pairing.startEntry(options.port, undefined, store.now);
+  const entry: PairEntry = await pairing.startEntry(options.port, undefined);
   const services = (): DaemonServices => ({ store, identity, link, pairing, runs });
   await options.extend?.(services());
 
@@ -338,15 +347,22 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
       }).finally(() => { renewal = undefined; });
     }
     if (cleaning) return;
-    cleaning = Promise.allSettled([pairing.sweep(), flushGateOperations(store, gate), registerRestoredAddress(), runAutoBackup(store, {
-      productVersion: options.versions.serverVersion, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-      onLowSpace: bytes => notifyLowSpace(store, link.events, bytes),
-      onFailed: () => link.events.publishEvent('backup.autoFailed', null, { failedAt: store.now() }),
-    }), Promise.resolve().then(() => expireUndoPoint(store))]).then(results => {
-      const failure = results.find(result => result.status === 'rejected');
-      cleanupFailures = failure ? cleanupFailures + 1 : 0;
-      cleanupError = failure ? String(failure.reason) : null;
-      if (failure) console.warn('[daemon] pairing cleanup failed:', failure.reason);
+    cleaning = runMaintenance({
+      pairingSweep: () => pairing.sweep(),
+      gateOperations: () => flushGateOperations(store, gate),
+      addressRegistration: registerRestoredAddress,
+      autoBackup: () => runAutoBackup(store, {
+        productVersion: options.versions.serverVersion, timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone, downloads: link.transfers,
+        onLowSpace: bytes => notifyLowSpace(store, link.events, bytes),
+        onFailed: () => link.events.publishEvent('backup.autoFailed', null, { failedAt: store.now() }),
+      }),
+      undoExpiry: () => expireUndoPoint(store),
+      manualBackupExpiry: () => pruneManualBackups(store, link.transfers),
+      autoBackupExpiry: () => pruneAutoBackups(store, link.transfers),
+      deletedCloudFolders: () => cloudFolders?.removeDeleted(),
+    }).then(error => {
+      cleanupFailures = error ? cleanupFailures + 1 : 0;
+      cleanupError = error;
     }).finally(() => { cleaning = undefined; });
     link.events.prune();
     pruneRequestResults(store);
@@ -552,6 +568,8 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
     const pending = join(options.dataDir, 'update', 'pending');
     const signal = AbortSignal.timeout(120_000);
     while (existsSync(pending)) await delay(100, undefined, { signal });
+    // Committed: no rollback restores the snapshot of this update any more.
+    pruneUpdateSnapshots(options.dataDir);
     trialPending = false;
     automation?.start();
     runs?.setUpdatePause(pauseDispatch, pauseAtBoundary);

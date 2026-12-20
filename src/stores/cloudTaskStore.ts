@@ -2,8 +2,7 @@
  * Cloud tasks on this computer. A cloud task is shown in a conversation of this computer (its
  * local id); the server names the same task by its own conversation id. `links` joins the two,
  * with the server that holds the task, and `writeBackTurns` keeps the write-backs shown in each
- * conversation: both are persisted. Everything else is the server's state as last heard
- * (`conversations.list`, `run.state`) and the state of sends in progress, and is held in memory only.
+ * conversation. These, the unfinished uploads and the markers for unread runs survive restarts.
  */
 import type { methods } from '@abu/protocol';
 import type { z } from 'zod';
@@ -63,6 +62,7 @@ export interface CloudConversationState {
   reason?: RunFailureReason;
   serverId?: string;
   listRevision?: number;
+  contentRevision?: number;
 }
 
 /** A cloud conversation's goal, kept and driven by the server: the goal and its activation. */
@@ -101,7 +101,9 @@ export interface CloudSendState {
 /**
  * Why a send stopped: the connection to the server dropped, an attachment is a sensitive file,
  * the cloud folder already holds another spelling of an attachment's name, a folder there holds
- * an attachment's name, a file there holds the name of a folder on its way, or what else went wrong.
+ * an attachment's name, a file there holds the name of a folder on its way, a file of the folder
+ * changed after it was read, a failure the app words for the person itself (`described`), or
+ * what else went wrong, which the console keeps.
  */
 export type CloudSendFailure =
   | { kind: 'offline' }
@@ -109,7 +111,9 @@ export type CloudSendFailure =
   | { kind: 'nameConflict' }
   | { kind: 'nameTakenByFolder' }
   | { kind: 'nameTakenByFile' }
-  | { kind: 'other'; message: string };
+  | { kind: 'sourceChanged' }
+  | { kind: 'described'; message: string }
+  | { kind: 'other' };
 
 export interface CloudUploadRequest {
   /** The upload record's `clientRequestId` in the main process. */
@@ -148,6 +152,9 @@ export interface CloudTaskLink {
 }
 
 interface CloudTaskState {
+  /** Server conversation id → unfinished run (false) or unread end (true). Read ends have no entry. */
+  runHistory: Record<string, { serverId?: string; dataEpoch?: string; unread: boolean }>;
+  concurrency?: { serverId: string; revision: number; limit: number };
   /** Local conversation id → the cloud task it shows. Persisted. */
   links: Record<string, CloudTaskLink>;
   /** Local conversation id → its write-backs, oldest first. Persisted. */
@@ -193,6 +200,34 @@ export interface CloudRunEvent {
   reason?: RunFailureReason;
 }
 
+/**
+ * `live`: the state just arrived as an event. Its run is in the cloud, also when the last list
+ * still names a computer for the conversation (it was handed to the cloud a moment ago).
+ */
+function observeRun(history: CloudTaskState['runHistory'], item: CloudConversationState, dataEpoch?: string, live = false) {
+  const { id, serverId, status } = item;
+  const previous = history[id];
+  const ended = status === 'finished' || status === 'stopped' || status === 'failed';
+  const known = previous && previous.serverId === serverId
+    && (!dataEpoch || !previous.dataEpoch || dataEpoch === previous.dataEpoch);
+  if ((!live && item.location !== 'cloud') || (ended && !known)) delete history[id];
+  else history[id] = { serverId, dataEpoch: dataEpoch ?? (known ? previous.dataEpoch : undefined), unread: ended };
+}
+
+function listedConversation({ goal: _goal, pending, ...item }: ListedConversations[number], snapshot?: CloudSnapshot): CloudConversationState {
+  return {
+    ...item, serverId: snapshot?.server?.serverId, listRevision: snapshot?.revision,
+    pendingId: pending?.id, pendingRevision: pending?.revision, pendingDetail: pending?.detail,
+  };
+}
+
+function preserveResponse(previous: CloudConversationState, item: CloudConversationState) {
+  if (sameWait(previous, item) && (previous.listRevision === undefined || previous.listRevision === item.listRevision)
+    && previous.pendingResponse !== 'offline') {
+    item.pendingResponse = previous.pendingResponse;
+  }
+}
+
 function sameWait(previous: CloudConversationState | undefined, item: CloudConversationState): boolean {
   return !!previous && previous.serverId === item.serverId && item.status === 'waiting'
     && previous.waitingFor === item.waitingFor && previous.pendingId === item.pendingId
@@ -224,6 +259,7 @@ interface CloudTaskActions {
   setUploadRequest: (localId: string, request: CloudUploadRequest | null) => void;
   /** The server's list, read on the connection of `snapshot` under the server's `dataEpoch`. */
   setConversations: (items: ListedConversations, snapshot?: CloudSnapshot, events?: CloudListEvent[], dataEpoch?: string) => void;
+  setConversationMetadata: (entry: ListedConversations[number], snapshot: CloudSnapshot, latest?: CloudRunEvent, dataEpoch?: string) => void;
   /**
    * The server deleted its conversation `cloudId`: its state and its goal go. `deletedHere` says
    * this computer asked for the delete.
@@ -232,6 +268,7 @@ interface CloudTaskActions {
   /** The conversation `localId` of this computer was deleted: what it kept of its cloud task goes. */
   forgetLocal: (localId: string) => void;
   applyRunState: (event: CloudRunEvent, serverId?: string) => void;
+  markRunRead: (cloudId: string) => void;
   setPendingResponse: (item: CloudConversationState, response: CloudConversationState['pendingResponse']) => boolean;
   applyGoal: (conversationId: string, goal: CloudGoal | null) => void;
   /** The computer `deviceId` of the server `serverId` takes remote control now as `remoteControl` says, for each of its conversations. */
@@ -268,6 +305,7 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
       links: {},
       writeBackTurns: {},
       uploadRequests: {},
+      runHistory: {},
       conversations: {},
       goals: {},
       sends: {},
@@ -295,14 +333,9 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
         const next: Record<string, CloudConversationState> = {};
         const serverId = snapshot?.server?.serverId;
         const goals: Record<string, CloudGoal> = {};
-        for (const { goal, pending, ...item } of items) {
-          next[item.id] = {
-            ...item, serverId, listRevision: snapshot?.revision,
-            pendingId: pending?.id,
-            pendingRevision: pending?.revision,
-            pendingDetail: pending?.detail,
-          };
-          if (goal) goals[item.id] = goal;
+        for (const item of items) {
+          next[item.id] = listedConversation(item, snapshot);
+          if (item.goal) goals[item.id] = item.goal;
         }
         // Publish only the final state so an older list cannot reopen a dialog or lose an in-flight answer.
         for (const event of events) {
@@ -313,24 +346,35 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
           }
           next[event.conversationId] = applyEvent(next[event.conversationId], event, serverId);
         }
+        const runHistory = { ...state.runHistory };
         for (const item of Object.values(next)) {
-          const previous = state.conversations[item.id];
-          if (sameWait(previous, item) && (previous.listRevision === undefined || previous.listRevision === item.listRevision)
-            && previous.pendingResponse !== 'offline') {
-            item.pendingResponse = previous.pendingResponse;
-          }
+          observeRun(runHistory, item, dataEpoch);
+          preserveResponse(state.conversations[item.id], item);
         }
         const server = snapshot?.server;
         const listedUnder = server && dataEpoch !== undefined ? { serverId: server.serverId, deviceId: server.deviceId, dataEpoch } : undefined;
-        return { conversations: next, goals, deletedHere: {}, listedUnder };
+        return { conversations: next, goals, runHistory, deletedHere: {}, listedUnder };
+      }),
+
+      setConversationMetadata: (entry, snapshot, latest, dataEpoch) => set((state) => {
+        const previous = state.conversations[entry.id];
+        if (!previous || previous.serverId !== snapshot.server?.serverId) return state;
+        const listed = listedConversation(entry, snapshot);
+        const item = latest ? applyEvent(listed, latest) : listed;
+        preserveResponse(previous, item);
+        const runHistory = { ...state.runHistory };
+        observeRun(runHistory, item, dataEpoch, !!latest);
+        return { conversations: { ...state.conversations, [entry.id]: item }, runHistory };
       }),
 
       forgetConversation: (cloudId, options) => set((state) => {
         const conversations = { ...state.conversations };
+        const runHistory = { ...state.runHistory };
+        delete runHistory[cloudId];
         const goals = { ...state.goals };
         delete conversations[cloudId];
         delete goals[cloudId];
-        return { conversations, goals, deletedHere: options?.deletedHere ? { ...state.deletedHere, [cloudId]: true } : state.deletedHere };
+        return { conversations, goals, runHistory, deletedHere: options?.deletedHere ? { ...state.deletedHere, [cloudId]: true } : state.deletedHere };
       }),
 
       forgetLocal: (localId) => set((state) => {
@@ -343,6 +387,7 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
         return {
           links: without(state.links), writeBackTurns: without(state.writeBackTurns),
           needsFolder: without(state.needsFolder), resultFiles: without(state.resultFiles),
+          sends: without(state.sends), uploadRequests: without(state.uploadRequests),
         };
       }),
 
@@ -360,12 +405,19 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
         return { conversations: { ...conversations, ...Object.fromEntries(changed.map((item) => [item.id, { ...item, remoteControl }])) } };
       }),
 
-      applyRunState: (event, serverId) => set(({ conversations }) => ({
-        conversations: {
-          ...conversations,
-          [event.conversationId]: applyEvent(conversations[event.conversationId], event, serverId),
-        },
-      })),
+      applyRunState: (event, serverId) => set((state) => {
+        const item = applyEvent(state.conversations[event.conversationId], event, serverId);
+        const runHistory = { ...state.runHistory };
+        observeRun(runHistory, item, state.listedUnder?.serverId === item.serverId ? state.listedUnder?.dataEpoch : undefined, true);
+        return { conversations: { ...state.conversations, [item.id]: item }, runHistory };
+      }),
+
+      markRunRead: (cloudId) => set((state) => {
+        if (!state.runHistory[cloudId]?.unread) return state;
+        const runHistory = { ...state.runHistory };
+        delete runHistory[cloudId];
+        return { runHistory };
+      }),
 
       // The server can publish the next wait before the reply to this one arrives.
       setPendingResponse: (item, response) => {
@@ -407,10 +459,11 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
       name: 'abu-cloud-tasks',
       // v2: an upload request may carry `goalObjective`; a v1 blob is read as it is.
       // v3: a link names the server that holds its cloud task.
-      version: 3,
+      // v4: keep unfinished runs and unread ends through a restart.
+      version: 4,
       storage: createJSONStorage(() => recordStorage),
       migrate: async (persisted, version) => {
-        let state = persisted as Pick<CloudTaskState, 'links' | 'writeBackTurns' | 'uploadRequests'>;
+        let state = persisted as Pick<CloudTaskState, 'links' | 'writeBackTurns' | 'uploadRequests' | 'runHistory'>;
         if (version < 3) {
           // Before version 3 a link named the cloud task alone: it is a task of the server this
           // computer is paired with now, and without a paired server it names a task no more. A
@@ -432,6 +485,7 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
           }
           state = { ...state, links };
         }
+        if (version < 4) state = { ...state, runHistory: state.runHistory ?? {} };
         return state as CloudTaskStore;
       },
       // A record that could not be read (the paired server its links need was not answered) is
@@ -439,7 +493,9 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
       onRehydrateStorage: () => (_state, error) => {
         if (error) console.error('[cloud] The record abu-cloud-tasks could not be read:', error);
       },
-      partialize: (state) => ({ links: state.links, writeBackTurns: state.writeBackTurns, uploadRequests: state.uploadRequests }),
+      partialize: (state) => ({
+        links: state.links, writeBackTurns: state.writeBackTurns, uploadRequests: state.uploadRequests, runHistory: state.runHistory,
+      }),
     },
   ),
 );

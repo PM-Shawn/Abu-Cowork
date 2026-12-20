@@ -7,7 +7,7 @@ export const MIN_SERVER_PROTOCOL = 1;
 export const CAPABILITIES = [
   'tasks', 'goals', 'uploads', 'writeBack', 'handoff', 'localStep',
   'schedules', 'triggers', 'library', 'cloudFolders', 'storage', 'update',
-  'backup', 'devices', 'browserTakeover', 'remoteControl', 'conversationMirror',
+  'backup', 'devices', 'browserTakeover', 'remoteControl', 'conversationMirror', 'liveOutput',
 ] as const;
 
 export type Capability = typeof CAPABILITIES[number];

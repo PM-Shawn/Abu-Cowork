@@ -68,9 +68,9 @@ test.describe('S7 交给云端继续', () => {
     dataRoot = undefined;
   });
 
-  test('S7 Given a conversation of this computer handed to the cloud, When a message is sent, Then it runs on the server and shows once, and after 移回这台电脑 the next message runs here', async () => {
+  async function pairedDesktop(plans: Parameters<typeof startOpenAiMock>[0]) {
     dataRoot = createElectronDataRoot();
-    mock = await startOpenAiMock(cloudTaskModel(SCRIPTS));
+    mock = await startOpenAiMock(plans);
     server = new CloudServer(dataRoot.rootDir, { port: PORT });
     await server.start();
     const opened = await openAbu(dataRoot);
@@ -78,6 +78,60 @@ test.describe('S7 交给云端继续', () => {
     const page = opened.page;
     await configureLocalMockProvider(page, mock.baseUrl, { supportsTools: true, permissionMode: 'autonomous' });
     await pairAndCarry(page, server);
+    return page;
+  }
+
+  test('S7 keeps the second queued message paused after stopping the first in the cloud and resumes it on this computer', async () => {
+    const boundary = Promise.withResolvers<void>();
+    const page = await pairedDesktop(cloudTaskModel(SCRIPTS).map(answer => request => {
+      const plan = answer(request);
+      if (plan.kind === 'complete' && plan.responseText === '周报的提纲列好了。') {
+        return { ...plan, chunks: 1, afterChunk: () => boundary.promise };
+      }
+      if (plan.kind === 'complete' && plan.responseText === '总结补好了。') {
+        return { kind: 'hold-open', partialText: '正在补充周报内容' };
+      }
+      return plan;
+    }));
+    const main = page.getByRole('main');
+    const queued = main.getByTitle('已排队 · 阿布会在下轮读取');
+    const resume = main.getByRole('button', { name: '继续队列', exact: true });
+    const badge = page.getByTestId('conversation-location-badge');
+    try {
+      await sendMessage(page, '整理这周的周报');
+      await expect(main.getByText('周报的提纲列好了。')).toBeVisible({ timeout: TASK_TIMEOUT });
+      const composer = main.locator('[data-chat-composer]');
+      for (const text of ['再补一段总结', '最后改一下标题']) {
+        await composer.fill(text);
+        await composer.press('Enter');
+        await expect(queued.getByText(text, { exact: true })).toBeVisible();
+      }
+      await page.getByRole('button', { name: '这台电脑', exact: true }).click();
+      await page.getByRole('menuitem', { name: '交给云端继续' }).click();
+      await expect(page.getByTestId('handoff-waiting')).toContainText('做完这一步后交给云端');
+    } finally {
+      boundary.resolve();
+    }
+    await expect(badge).toHaveText('云端', { timeout: TASK_TIMEOUT });
+    await expect(main.getByText('正在补充周报内容')).toBeVisible({ timeout: TASK_TIMEOUT });
+    await main.getByRole('button', { name: '停止', exact: true }).click();
+    await eventually(() => serverRuns()[0]?.state === 'stopped', 'the first queued message stops on the server', TASK_TIMEOUT);
+    await expect(queued).toHaveText(['最后改一下标题']);
+    await expect(resume).toHaveCount(0);
+    await page.getByRole('button', { name: '云端', exact: true }).click();
+    await page.getByRole('menuitem', { name: '移回这台电脑' }).click();
+    await expect(badge).toHaveText('这台电脑', { timeout: TASK_TIMEOUT });
+    await expect(queued).toHaveText(['最后改一下标题']);
+    await expect(shownMessages(page, '最后改一下标题')).toHaveCount(0);
+    await resume.click();
+    await expect(shownMessages(page, '标题改好了。')).toBeVisible({ timeout: TASK_TIMEOUT });
+    await expect(shownMessages(page, '最后改一下标题')).toHaveCount(1);
+    await expect(queued).toHaveCount(0);
+    expect(serverRuns()).toEqual([{ state: 'stopped' }]);
+  });
+
+  test('S7 Given a conversation of this computer handed to the cloud, When a message is sent, Then it runs on the server and shows once, and after 移回这台电脑 the next message runs here', async () => {
+    const page = await pairedDesktop(cloudTaskModel(SCRIPTS));
 
     // Given a conversation that ran on this computer.
     await sendMessage(page, '整理这周的周报');
@@ -92,7 +146,7 @@ test.describe('S7 交给云端继续', () => {
     await expect(page.getByRole('region', { name: '通知' }).getByText(HANDED_OFF)).toBeVisible({ timeout: TASK_TIMEOUT });
     await expect(page.getByTestId('conversation-location-badge')).toHaveText('云端');
     await eventually(() => serverRuns().length === 1 && serverRuns()[0].state === 'finished', 'the run that continues the conversation finishes on the server', TASK_TIMEOUT);
-    await expect(cloudTaskStatus(page).getByText('已结束')).toBeVisible({ timeout: TASK_TIMEOUT });
+    await expect(cloudTaskStatus(page).getByText('已完成')).toBeVisible({ timeout: TASK_TIMEOUT });
     await saveEvidence(page, 's7-handed-off');
 
     // Then a message sent to it runs on the server, and it and the reply show once.

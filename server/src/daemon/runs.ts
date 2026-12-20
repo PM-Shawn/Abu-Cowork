@@ -3,7 +3,7 @@ import { existsSync, linkSync, readFileSync, renameSync, rmSync, statSync, write
 import { dirname, join } from 'node:path';
 import { finished } from 'node:stream/promises';
 import { isDeepStrictEqual } from 'node:util';
-import { methods, RpcErrorCode, runFailureReason } from '@abu/protocol';
+import { methods, RpcErrorCode, runFailureReason, watchResult } from '@abu/protocol';
 import { cleanupWithRetry, type DiskFailureReason } from './storage';
 import { workerMethods, WORKER_ERROR_CODES, type DaemonMethod, type DeviceToolDefinition } from '@abu/protocol/worker';
 import { z } from 'zod';
@@ -19,7 +19,7 @@ import { environmentBindingSchema, environmentId, environmentLimits, environment
 import type { EnvFetchRequest } from '../env/egressFetch';
 import type { EgressProxy } from '../env/egressProxy';
 import type { EventLog } from '../link/events';
-import { RpcFailure } from '../link/rpcFailure';
+import { RetryableRpcFailure, RpcFailure } from '../link/rpcFailure';
 import type { MethodRouter } from '../link/session';
 import { NotifyRouter, type NotificationRequest, type NotifyKind } from '../notify/router';
 import { getSetting } from '../store/settings';
@@ -33,7 +33,7 @@ import { BrowserTakeover, TaskBrowserLogins } from './browserTakeover';
 import { readConversationGoal, ServerGoals, LEDGER_FILENAME } from './goals';
 import { JobRecords } from './jobRecords';
 import { builtinDeviceTools, invokeLocalStep, lookupDeviceApproval, publishDeviceStepDenied } from './localStep';
-import { activeHandoff as pendingHandoff, cancelStoppedHandoff, revokeHandoff } from './handoff';
+import { activeHandoff as pendingHandoff, cancelStoppedHandoff, HANDOFF_QUEUE_PREFIX, revokeHandoff } from './handoff';
 import { applyFileOps, onFileOpsFinished, requireFinishedFileOps } from './fileOps';
 import { heldRunKey, holdRun, restoreHeldRun, type HeldRun } from './heldRuns';
 import type { SessionRegistry } from '../link/session';
@@ -45,7 +45,7 @@ import { fitsTaskMemory, reclaimForStart, type PausedEnvironment } from './recla
 import { commandOutputDirectory, commandOutputPath, decideInterruptedTurn, type RecoveryTexts } from './recovery';
 import { Reminders } from './reminders';
 import { openRunConnectors, removeLeftoverConnectors, type MigratedConnector, type RunConnectors, type SelectConnectorDriver } from './runConnectors';
-import { rejectReservedConversationId } from './workspaces';
+import { cloudFolderDeleted, rejectReservedConversationId } from './workspaces';
 import { conversationDirectory, InvalidRunState, makeDirectory, parseRunState, RUN_STATE_FILENAME, RunStateStore, type SavedRunState, syncDirectory } from './runState';
 import {
   answerQuestion, beginOperation, cancelPending, completeOperation, currentWait, decideApproval, enterWait, lookupAnswers, lookupApproval,
@@ -150,7 +150,6 @@ function readStartFile(path: string): StartFile | Error {
 
 type HandoffInput = NonNullable<z.output<typeof methods['handoff.toCloud']['params']>['package']['queuedInputs']>[number];
 interface HandoffTurn extends HandoffInput { hidden?: boolean }
-const handoffQueuePrefix = 'handoff:queue:';
 const heldStopPrefix = 'run:held-stop:';
 const pumpPrefix = 'run:pump:';
 const noticePrefix = 'goal:notice:';
@@ -553,8 +552,8 @@ export class RunService {
     for (const id of service.environmentIds()) service.checkIdleEnvironment(id);
     for (const runId of pendingWork(options.store, pumpPrefix)) options.store.afterCommit(() => service.resumeAfterEnd(runId));
     const pendingTransfers = service.store.db.prepare('SELECT key FROM settings WHERE substr(key,1,?)=?')
-      .all(handoffQueuePrefix.length, handoffQueuePrefix);
-    for (const row of pendingTransfers) service.startNextHandoffInput(String(row.key).slice(handoffQueuePrefix.length));
+      .all(HANDOFF_QUEUE_PREFIX.length, HANDOFF_QUEUE_PREFIX);
+    for (const row of pendingTransfers) service.startNextHandoffInput(String(row.key).slice(HANDOFF_QUEUE_PREFIX.length));
     service.goals.restore();
     service.reminders.scheduleAll();
     service.pump();
@@ -830,15 +829,15 @@ export class RunService {
   }
 
   private handoffQueue(id: string): HandoffTurn[] {
-    const row = this.store.db.prepare('SELECT value FROM settings WHERE key=?').get(handoffQueuePrefix + id);
+    const row = this.store.db.prepare('SELECT value FROM settings WHERE key=?').get(HANDOFF_QUEUE_PREFIX + id);
     return row ? JSON.parse(String(row.value)) as HandoffTurn[] : [];
   }
 
   private setHandoffQueue(id: string, turns: HandoffTurn[]): void {
     if (turns.length) this.store.db.prepare(`INSERT INTO settings(key,value,updated_at) VALUES(?,?,?)
       ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`)
-      .run(handoffQueuePrefix + id, JSON.stringify(turns), this.store.now());
-    else this.store.db.prepare('DELETE FROM settings WHERE key=?').run(handoffQueuePrefix + id);
+      .run(HANDOFF_QUEUE_PREFIX + id, JSON.stringify(turns), this.store.now());
+    else this.store.db.prepare('DELETE FROM settings WHERE key=?').run(HANDOFF_QUEUE_PREFIX + id);
   }
 
   pendingHandoffInputs(id: string): HandoffInput[] {
@@ -963,6 +962,8 @@ export class RunService {
       prepare?.(runId);
       const conversation = this.store.db.prepare("SELECT id FROM conversations WHERE id = ? AND location = 'cloud' AND deleted_at IS NULL").get(request.conversationId);
       if (!conversation) throw new RpcFailure(RpcErrorCode.notFound, 'Conversation not found');
+      // A deleted cloud folder may keep its files until a backup ends; no run starts in it.
+      if (cloudFolderDeleted(this.store, request.conversationId)) throw new RpcFailure(RpcErrorCode.notFound, 'Cloud folder not found');
       if (pendingHandoff(this.store, request.conversationId)) throw new RpcFailure(RpcErrorCode.alreadyHandled, 'This conversation is moving');
       if (this.activeRun(request.conversationId)
         || (request.source !== 'handoff' && this.handoffQueue(request.conversationId).length)) {
@@ -1806,8 +1807,9 @@ export class RunService {
       redact: text => attempt.connectors ? attempt.connectors.redact(text) : text,
       handler: {
         request: (method, params) => this.answer(attempt, method, params),
-        notify: (_method, params) => {
-          this.options.events().publishEvent('conversation.lines', conversationId, params as never);
+        notify: (method, params) => {
+          if (method === 'run.output' && (this.attempts.get(runId) !== attempt || params.runId !== runId || params.conversationId !== conversationId)) return;
+          this.options.events().publishEvent(method === 'run.output' ? 'conversation.output' : 'conversation.lines', conversationId, params as never);
         },
       },
     });
@@ -1847,6 +1849,16 @@ export class RunService {
       serverTools,
     });
     attempt.started = true;
+    if (worker.running() && this.attempts.get(runId) === attempt) {
+      const events = this.options.events();
+      const detach = events.viewers.attach(conversationId, async watching => {
+        const [reply] = await Promise.allSettled([worker.request('worker.watch', { watching })]);
+        if (!worker.running() || this.attempts.get(runId) !== attempt) return null;
+        if (reply.status === 'rejected') throw reply.reason;
+        return watchResult.parse(reply.value).output;
+      }, output => events.publishEvent('conversation.output', conversationId, output));
+      void worker.exited.then(detach, detach);
+    }
     const latestGoal = readConversationGoal(this.store, conversationId)?.state ?? null;
     if ((latestGoal?.id ?? null) !== (goal?.id ?? null) || (latestGoal?.revision ?? null) !== (goal?.revision ?? null)) {
       worker.notify('worker.goal', { runId, goalState: latestGoal });
@@ -2931,12 +2943,13 @@ export class RunService {
 
 /**
  * The run service once `RunService.start` returned. The link takes requests while it starts: a
- * method that needs the service before then answers `requestConflict`, and the computer sends it again.
+ * method that needs the service before then answers a retryable `requestConflict`, which saves no
+ * answer, and the computer sends the same request again.
  */
 export function startedRunService(get: () => RunService | undefined): () => RunService {
   return () => {
     const service = get();
-    if (!service) throw new RpcFailure(RpcErrorCode.requestConflict, 'The server is still starting; send the request again later');
+    if (!service) throw new RetryableRpcFailure(RpcErrorCode.requestConflict, 'The server is still starting; send the request again later');
     return service;
   };
 }

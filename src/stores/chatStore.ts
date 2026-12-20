@@ -1,7 +1,7 @@
 import { useTeamConfirmationStore } from './teamConfirmationStore';
 import { forgetSent, stopHandoffContinuation } from '@/core/cloud/handoffStore';
 import { useCloudTaskStore } from './cloudTaskStore';
-import { create } from 'zustand';
+import { create, type StateCreator, type StoreMutatorIdentifier, type StoreApi } from 'zustand';
 import { persist } from 'zustand/middleware';
 import { immer } from 'zustand/middleware/immer';
 import { current, enableMapSet } from 'immer';
@@ -428,6 +428,7 @@ export async function snapshotStreamingMessagesForExit(): Promise<void> {
   flushTokenBuffer();
   const snapshots: Promise<void>[] = [];
   for (const [convId, conversation] of Object.entries(useChatStore.getState().conversations)) {
+    if (conversation.readOnly) continue;
     for (const message of conversation.messages) {
       if (message.role === 'assistant' && message.isStreaming) {
         snapshots.push(snapshotMessageRevision(convId, message));
@@ -641,6 +642,8 @@ interface ChatState {
   /** Active/loaded conversations with full messages — NOT persisted.
    *  Only contains the active conversation + LRU cache of recent ones (~5). */
   conversations: Record<string, Conversation>;
+  /** Session-only results stay visible after the full conversation is unloaded. */
+  unreadResults: Partial<Record<string, 'completed' | 'error'>>;
   /** Conversations whose record is on disk and could not be read — NOT persisted.
    *  Such a conversation is held in `conversations` under no form: an unread
    *  record is unknown, never empty. A read that succeeds removes the entry. */
@@ -934,11 +937,40 @@ let switchSeq = 0;
 /** Retry reads in flight, one per conversation: the re-entry check of `retryLoadConversation`. */
 const loadRetries = new Map<string, Promise<void>>();
 
-export const useChatStore = create<ChatStore>()(
+// persist writes even for fields excluded by partialize. Keep the original setter private.
+let setDisplay: StoreApi<ChatStore>['setState'];
+function withDisplay<M extends [StoreMutatorIdentifier, unknown][]>(initialize: StateCreator<ChatStore, [], M>): StateCreator<ChatStore, [], M> {
+  return (set, get, api) => {
+    setDisplay = set;
+    return initialize(set, get, api);
+  };
+}
+
+export function displayCloudConversation(id: string, conversation: Conversation | null, agent?: ConversationAgentState | null) {
+  setDisplay(state => {
+    const previous = state.conversations[id];
+    const entry = state.conversationIndex[id];
+    if ((previous && (!previous.readOnly || previous.importedFrom)) || (entry && (!entry.readOnly || entry.importedFrom))) return state;
+    const conversations = { ...state.conversations };
+    if (conversation) {
+      if (!conversation.readOnly || conversation.importedFrom || conversation.id !== id) return state;
+      conversations[id] = conversation;
+    } else {
+      if (entry) return state;
+      delete conversations[id];
+    }
+    const agentStates = !conversation || agent === null ? removeConversationAgentState(state.agentStates, id)
+      : agent ? upsertConversationAgentState(state.agentStates, id, agent) : state.agentStates;
+    return { conversations, agentStates };
+  });
+}
+
+export const useChatStore = create<ChatStore>()(withDisplay(
   persist(
     immer((set, get) => ({
       conversationIndex: {} as Record<string, ConversationMeta>,
       conversations: {},
+      unreadResults: {},
       loadFailures: {},
       activeConversationId: null,
       agentStates: new Map(),
@@ -1366,6 +1398,7 @@ export const useChatStore = create<ChatStore>()(
         const nextAgentStates = removeConversationAgentState(get().agentStates, id);
         set((state) => {
           delete state.conversations[id];
+          delete state.unreadResults[id];
           delete state.loadFailures[id];
           delete state.stagedExpertContacts[id];
           delete state.conversationIndex[id];
@@ -2619,8 +2652,10 @@ export const useChatStore = create<ChatStore>()(
           if (isTerminal) {
             state.agentStates = nextAgentStates;
           }
+          if (status === 'running') delete state.unreadResults[convId];
           const conv = state.conversations[convId];
           if (conv) {
+            if (isTerminal) state.unreadResults[convId] = status;
             const prevStatus = conv.status;
             // Fix #2: 'error' is also a terminal state — the user message +
             // partial assistant reply are already appended to messages.jsonl
@@ -2664,6 +2699,7 @@ export const useChatStore = create<ChatStore>()(
 
       clearCompletedStatus: (convId) => {
         set((state) => {
+          delete state.unreadResults[convId];
           const conv = state.conversations[convId];
           if (conv && (conv.status === 'completed' || conv.status === 'error')) {
             conv.status = 'idle';
@@ -3203,7 +3239,7 @@ export const useChatStore = create<ChatStore>()(
       },
     }
   )
-);
+));
 
 // Helper: get active conversation
 export function useActiveConversation() {

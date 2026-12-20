@@ -127,7 +127,7 @@ export class AutomationService {
       const first = Number(row.next_run_at);
       const caught = startup && applyCatchup([task], now)[0].catchupPending === true;
       const scheduledFor = caught ? latestDue(task, first, now) : first;
-      const start = this.runStart();
+      const start = this.runStart(task.cloudFolderId);
       if (typeof start === 'string') {
         // The occurrence is recorded as failed, which also moves the schedule to its next time.
         this.schedules.appendRun({
@@ -144,8 +144,14 @@ export class AutomationService {
     }
   }
 
-  /** The synced settings and model a run starts with, or why no run can start. */
-  private runStart(): RunStart | RunFailureReason {
+  /**
+   * The synced settings and model a run starts with, or why no run can start. A run in a cloud
+   * folder that was deleted has no folder to work in.
+   */
+  private runStart(cloudFolderId: string | undefined): RunStart | RunFailureReason {
+    if (cloudFolderId !== undefined && !this.store.db.prepare('SELECT 1 FROM cloud_folders WHERE id=? AND deleted_at IS NULL').get(cloudFolderId)) {
+      return 'workspaceUnreadable';
+    }
     const settings = this.runs.automationSettings();
     if (!settings) return SETTINGS_NOT_SYNCED;
     const model = modelSelection.safeParse(settings.activeModel);
@@ -194,14 +200,15 @@ export class AutomationService {
       this.waiting.set(id, timers);
       return;
     }
-    const start = this.runStart();
+    const action = trigger.action;
+    const cloudFolderId = action.cloudFolderId ?? (trigger.source.type === 'file' ? trigger.source.cloudFolderId : undefined);
+    const start = this.runStart(cloudFolderId);
     if (typeof start === 'string') return this.refuseTrigger(trigger, start, text.compact);
     const conversationId = randomUUID();
-    const action = trigger.action;
     const message = action.prompt.replaceAll('$EVENT_DATA', () => text.indented);
     this.enqueue(start, {
       conversationId, name: trigger.name, source: 'trigger', prompt: action.skillName ? '/' + action.skillName + ' ' + message : message,
-      cloudFolderId: action.cloudFolderId ?? (trigger.source.type === 'file' ? trigger.source.cloudFolderId : undefined),
+      cloudFolderId,
       ceiling: buildTriggerRunPermissionCeiling(action),
     }, runId => this.triggers.appendRun({ ...base, id: runId, conversationId, status: 'running' }, digest));
   }

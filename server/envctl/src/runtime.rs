@@ -278,29 +278,66 @@ fn ensure_task_root(path: &Path, uid: u32, gid: u32, require_existing: bool) -> 
 const MOUNT_POINTS: [(&str, bool); 3] = [("workspace", false), ("opt/abu-skills", false), ("usr/local/bin/envd", true)];
 const REPLACED_PREFIX: &str = ".abu-replaced-";
 
+const OPEN_DIRECTORY: rustix::fs::OFlags = rustix::fs::OFlags::RDONLY.union(rustix::fs::OFlags::DIRECTORY)
+    .union(rustix::fs::OFlags::NOFOLLOW).union(rustix::fs::OFlags::CLOEXEC);
+
 // The task owns its root file system and can leave a link or another kind of entry where a mount
 // belongs. Each step of the path becomes a real directory of that file system again, and the last
 // one the directory or file the mount covers. An entry of another kind moves to a spare name beside
-// it and stays the task's, so the cost is the same whatever the task put below it. No process of
-// the environment runs during creation, and no step follows a link, so every change stays inside
-// the mounted root.
+// it and stays the task's, so the cost is the same whatever the task put below it. Every step is
+// taken from the directory opened before it and no step follows a link, so every change stays
+// inside the mounted root, also when an account that can write there swaps an entry meanwhile.
 fn restore_mount_point(root: &Path, relative: &str, file: bool, uid: u32, gid: u32) -> io::Result<()> {
-    let mut path = root.to_owned();
+    use rustix::{fs::{AtFlags, CWD, FileType, openat, statat}, io::Errno};
+    let mut parent = openat(CWD, root, OPEN_DIRECTORY, rustix::fs::Mode::empty())?;
     let mut parts = relative.split('/').peekable();
     while let Some(part) = parts.next() {
-        path.push(part);
         let directory = parts.peek().is_some() || !file;
-        match fs::symlink_metadata(&path) {
-            Ok(found) if found.is_dir() == directory && (directory || found.is_file()) => continue,
-            Ok(_) => { set_aside(&path, path.parent().unwrap(), REPLACED_PREFIX)?; }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
-            Err(error) => return Err(error),
+        match statat(&parent, part, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(found) => {
+                let kind = FileType::from_raw_mode(found.st_mode);
+                if kind == if directory { FileType::Directory } else { FileType::RegularFile } {
+                    if directory { parent = openat(&parent, part, OPEN_DIRECTORY, rustix::fs::Mode::empty())?; }
+                    continue;
+                }
+                set_aside_at(&parent, part)?;
+            }
+            Err(Errno::NOENT) => (),
+            Err(error) => return Err(error.into()),
         }
-        if directory { fs::create_dir(&path)?; } else { File::create_new(&path)?; }
-        std::os::unix::fs::lchown(&path, Some(uid), Some(gid))?;
-        fs::set_permissions(&path, Permissions::from_mode(0o755))?;
+        let created = create_owned(&parent, part, directory, uid, gid)?;
+        if directory { parent = created; }
     }
     Ok(())
+}
+
+// Creates `name` in `parent` and gives it to the task through the opened entry: a link that takes
+// its place after it was made is refused, and nothing it points to changes.
+fn create_owned(parent: &OwnedFd, name: &str, directory: bool, uid: u32, gid: u32) -> io::Result<OwnedFd> {
+    use rustix::fs::{Gid, Mode, OFlags, Uid, fchmod, fchown, mkdirat, openat};
+    let mode = Mode::from_raw_mode(0o755);
+    let created = if directory {
+        mkdirat(parent, name, mode)?;
+        openat(parent, name, OPEN_DIRECTORY, Mode::empty())?
+    } else {
+        openat(parent, name, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC, mode)?
+    };
+    fchown(&created, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid)))?;
+    fchmod(&created, mode)?;
+    Ok(created)
+}
+
+// Moves `name` of `parent` to a spare name beside it, never over another entry.
+fn set_aside_at(parent: &OwnedFd, name: &str) -> io::Result<()> {
+    use rustix::{fs::{RenameFlags, renameat_with}, io::Errno};
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(io::Error::other)?.as_nanos();
+    for attempt in 0..16 {
+        match renameat_with(parent, name, parent, format!("{REPLACED_PREFIX}{stamp}-{attempt}"), RenameFlags::NOREPLACE) {
+            Err(Errno::EXIST) => continue,
+            result => return result.map_err(io::Error::from),
+        }
+    }
+    Err(io::Error::other(format!("No spare name beside {name}")))
 }
 
 // With redirect_dir off on every kernel, renaming a directory of the image answers EXDEV, so a task
@@ -1731,6 +1768,43 @@ mod tests {
         let empty = fixture.path().join("empty");
         fs::create_dir(&empty).unwrap();
         restore(&empty);
+    }
+
+    // The abu group can write where a mount point is made once a task folder was opened to it, and
+    // swap a new entry for a link before its owner and mode are set.
+    #[test]
+    fn a_new_mount_point_gets_its_owner_and_mode_through_the_opened_entry() {
+        use rustix::fs::{CWD, Mode, openat};
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.agent").canonicalize().unwrap();
+        let fixture = tempfile::tempdir_in(scratch).unwrap();
+        let (uid, gid) = (unsafe { libc::geteuid() }, unsafe { libc::getegid() });
+        let secret = fixture.path().join("secret");
+        fs::write(&secret, b"host").unwrap();
+        fs::set_permissions(&secret, Permissions::from_mode(0o600)).unwrap();
+        let root = fixture.path().join("root");
+        fs::create_dir(&root).unwrap();
+        let parent = openat(CWD, &root, OPEN_DIRECTORY, Mode::empty()).unwrap();
+
+        // A link that is already at the name is never followed.
+        std::os::unix::fs::symlink(&secret, root.join("envd")).unwrap();
+        assert!(create_owned(&parent, "envd", false, uid, gid).is_err());
+        assert!(create_owned(&parent, "envd", true, uid, gid).is_err());
+        assert_eq!(fs::metadata(&secret).unwrap().mode() & 0o7777, 0o600);
+
+        // An entry swapped for a link once it was made: the owner and mode went to the entry made.
+        let made = create_owned(&parent, "workspace", true, uid, gid).unwrap();
+        fs::rename(root.join("workspace"), root.join("moved")).unwrap();
+        std::os::unix::fs::symlink(&secret, root.join("workspace")).unwrap();
+        rustix::fs::fchmod(&made, Mode::from_raw_mode(0o755)).unwrap();
+        assert_eq!(fs::metadata(&secret).unwrap().mode() & 0o7777, 0o600);
+        assert_eq!(fs::metadata(root.join("moved")).unwrap().mode() & 0o7777, 0o755);
+
+        // A spare name never replaces an entry already there.
+        set_aside_at(&parent, "envd").unwrap();
+        assert!(fs::symlink_metadata(root.join("envd")).is_err());
+        assert_eq!(fs::read_dir(&root).unwrap().filter(|entry| entry.as_ref().unwrap().file_name().to_str().unwrap()
+            .starts_with(REPLACED_PREFIX)).count(), 1);
+        assert_eq!(fs::read(&secret).unwrap(), b"host");
     }
 
     #[test]

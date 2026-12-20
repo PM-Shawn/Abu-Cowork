@@ -5,7 +5,8 @@ import { linkedCloudId, useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { describeTransitionFailure, goalStatusMessage, type GoalCommand, type GoalCommandOutcome } from '@/core/goal/goalCommand';
 import { normalizeObjective } from '@/core/goal/goalTransitions';
 import { RpcErrorCode } from '@abu/protocol';
-import { CloudDisconnectedError, CloudRpcError, type CloudClient } from './client';
+import { isConnectionLoss } from './bridge';
+import { CloudRpcError, type CloudClient } from './client';
 import { cloudConnection } from './connection';
 
 /**
@@ -87,7 +88,7 @@ export async function applyCloudGoalCommand(
     return { ok: true, message: command.kind === 'pause' ? t.paused : command.kind === 'resume' ? t.resumed : t.cleared };
   } catch (error) {
     // As a message to the cloud task: without the connection the command stays in the composer.
-    if (error instanceof CloudDisconnectedError) return offline();
+    if (isConnectionLoss(error)) return offline();
     if (error instanceof CloudRpcError) {
       const text = getI18n();
       if (error.code === RpcErrorCode.alreadyHandled) return { ok: false, message: text.cloudRun.localDispatchUnavailable };

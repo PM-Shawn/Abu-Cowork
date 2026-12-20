@@ -66,18 +66,31 @@ describe('ConnectServerPage', () => {
     setLanguage('system');
   });
 
-  it('shows the route note of the first step word for word, and the Windows note beside 「使用自己的地址」', () => {
+  it('numbers the steps, folds requirements and offers another mirror check', async () => {
     renderPage(connectionAnswering({ kind: 'paired' }).connection);
-    expect(screen.getByText(ROUTE_NOTE)).toBeInTheDocument();
+    expect(screen.getByText('1. 在服务器上运行安装命令')).toBeVisible();
+    expect(screen.getByText('2. 填入服务器上显示的配对码')).toBeVisible();
+    const requirements = screen.getByRole('button', { name: '查看服务器配置要求' });
+    expect(requirements).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(requirements);
+    expect(screen.getByText(/^服务器要求/)).toBeVisible();
+    expect(screen.getByText('正在获取安装命令…')).toBeVisible();
+    fireEvent.click(await screen.findByRole('button', { name: '重试' }));
+    expect(screen.getByText('正在获取安装命令…')).toBeVisible();
+    expect(await screen.findByText(/^暂时无法获取安装命令/)).toBeVisible();
+    expect(screen.queryByText(ROUTE_NOTE)).toBeNull();
     const ownAddress = screen.getByRole('switch', { name: '使用自己的地址' });
     const note = screen.getByText(WINDOWS_NOTE);
-    expect(ownAddress.closest('div')).toBe(note.parentElement);
+    expect(screen.getByLabelText('地址').parentElement).toBe(note.parentElement);
+    fireEvent.click(ownAddress);
+    expect(screen.queryByText(WINDOWS_NOTE)).toBeNull();
     expect(screen.getByLabelText('配对码')).toBeInTheDocument();
   });
 
-  it('pairs through Abu\'s route by default and through the typed address once 「使用自己的地址」 is on', async () => {
+  it('pairs through the selected route and locks both fields during pairing', async () => {
     const { connection, pair } = connectionAnswering({ kind: 'expired' });
     renderPage(connection);
+    fireEvent.click(screen.getByRole('switch'));
     await submitCode('K7M2-9QXA-P4TB');
     await waitFor(() => expect(pair).toHaveBeenCalledWith('K7M2-9QXA-P4TB', null));
     // The switch is disabled while the pairing is in flight; the outcome shows once it ends.
@@ -87,6 +100,8 @@ describe('ConnectServerPage', () => {
     fireEvent.click(screen.getByRole('switch', { name: '使用自己的地址' }));
     fireEvent.change(screen.getByLabelText('地址'), { target: { value: '100.64.0.5' } });
     fireEvent.click(screen.getByRole('button', { name: '连接' }));
+    expect(screen.getByLabelText('地址')).toBeDisabled();
+    expect(screen.getByLabelText('配对码')).toBeDisabled();
     await waitFor(() => expect(pair).toHaveBeenLastCalledWith('K7M2-9QXA-P4TB', '100.64.0.5'));
   });
 
@@ -99,17 +114,31 @@ describe('ConnectServerPage', () => {
 
   it('explains how to connect when the official route is unavailable', async () => {
     renderPage(connectionAnswering({ kind: 'routeUnavailable' }).connection);
+    expect(screen.queryByText(/暂时无法通过/)).toBeNull();
+    fireEvent.click(screen.getByRole('switch'));
     expect(screen.getByText('暂时无法通过阿布的线路连接。请打开「使用自己的地址」。')).toBeInTheDocument();
     await submitCode('K7M2-9QXA-P4TB');
     expect(await screen.findByText('暂时无法通过阿布的线路连接。请打开「使用自己的地址」。')).toBeInTheDocument();
   });
 
-  it('shows the system keychain error reported during pairing', async () => {
+  it('gives examples for invalid addresses and safe guidance for failed pairing', async () => {
+    const { connection, pair } = connectionAnswering({ kind: 'invalidAddress' });
+    renderPage(connection);
+    await submitCode('invalid');
+    expect(await screen.findByText(/100.64.0.5 或 abu.example.com:7810/)).toBeVisible();
+    pair.mockResolvedValueOnce({ kind: 'failed', reason: 'raw failure' });
+    await submitCode('invalid');
+    expect(await screen.findByText(/连接没有成功/)).toBeVisible();
+    expect(screen.queryByText('raw failure')).toBeNull();
+  });
+
+  it('keeps keychain diagnostics out of the dialog', async () => {
     const { connection, pair } = connectionAnswering({ kind: 'offline' });
     pair.mockRejectedValueOnce(new Error('System keychain is locked'));
     renderPage(connection);
     await submitCode('K7M2-9QXA-P4TB');
-    expect(await screen.findByText('System keychain is locked')).toBeInTheDocument();
+    expect(await screen.findByText('连接没有成功，请检查地址、配对码和网络后再试。')).toBeVisible();
+    expect(screen.queryByText('System keychain is locked')).toBeNull();
   });
 
   it('asks to update the desktop app when the server is too new for it, and opens the update check', async () => {
@@ -132,7 +161,6 @@ describe('ConnectServerPage', () => {
   it('opens again on an empty code, without the last opening\'s result, and keeps the address', async () => {
     const { connection } = connectionAnswering({ kind: 'paired' });
     const view = renderPage(connection);
-    fireEvent.click(screen.getByRole('switch', { name: '使用自己的地址' }));
     fireEvent.change(screen.getByLabelText('地址'), { target: { value: '100.64.0.5' } });
     await submitCode('K7M2-9QXA-P4TB');
     expect(await screen.findByText('已连接服务器「办公室服务器」')).toBeInTheDocument();
@@ -151,6 +179,10 @@ describe('ConnectServerPage', () => {
     await submitCode('K7M2-9QXA-P4TB');
     expect(await screen.findByText('配对码已过期')).toBeInTheDocument();
     expect(screen.getByText('abu pair')).toBeInTheDocument();
+    const write = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue();
+    fireEvent.click(screen.getByRole('button', { name: '复制' }));
+    expect(write).toHaveBeenCalledWith('abu pair');
+    write.mockRestore();
   });
 
   it('says the server is not online', async () => {
@@ -201,6 +233,34 @@ describe('ConnectServerPage', () => {
       delete (globalThis as { __ABU_SHELL__?: unknown }).__ABU_SHELL__;
     });
 
+    it.each([
+      ['offline', '服务器没有在线'],
+      ['connecting', '正在连接…'],
+      ['failed', '连不上服务器，请检查服务器是否开着。'],
+      ['serverTooOld', '云端需要更新'],
+      ['clientTooOld', '服务器上的阿布比这台电脑上的新，请更新电脑应用。'],
+    ] as const)('keeps migration choices while %s', async (status, text) => {
+      vi.useFakeTimers({ now: 1_800_000_000_000 });
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response()));
+      try {
+        const { connection, move } = connectedWaitingForMigration(action => ({ ok: true, value: action === 'library.snapshot' ? [] : null }));
+        await act(async () => { renderPage(connection); });
+        fireEvent.click(screen.getByRole('button', { name: /^连接器/ }));
+        fireEvent.click(screen.getByRole('checkbox', { name: '天气服务' }));
+        await act(async () => move(status));
+        expect(screen.queryByText('已连接服务器「办公室服务器」')).toBeNull();
+        expect(screen.getByText(text)).toBeVisible();
+        expect(screen.getByRole('checkbox', { name: '天气服务' })).not.toBeChecked();
+        expect(screen.getByRole('button', { name: '带到云端' })).toBeEnabled();
+        await act(async () => move('connected'));
+        expect(screen.getByText('已连接服务器「办公室服务器」')).toBeVisible();
+        expect(screen.getByRole('checkbox', { name: '天气服务' })).not.toBeChecked();
+      } finally {
+        vi.unstubAllGlobals();
+        vi.useRealTimers();
+      }
+    });
+
     it('keeps what was unticked when the connection drops and comes back, and gives the rest the read choices', async () => {
       const { connection, cloud, move } = connectedWaitingForMigration(action => ({ ok: true, value: action === 'library.snapshot' ? [] : null }));
       renderPage(connection);
@@ -222,13 +282,18 @@ describe('ConnectServerPage', () => {
       const whenAttemptEnds = vi.fn(() => back);
       Object.assign(connection, { whenAttemptEnds });
       renderPage(connection);
+      expect(screen.getByText('加载中...')).toBeVisible();
+      expect(screen.getByText('已连接服务器「办公室服务器」')).toBeVisible();
+      expect(screen.getByText(/云端运行任务时会用到这些设置/)).toBeVisible();
       await screen.findByRole('button', { name: /^连接器/ });
       fireEvent.click(screen.getByRole('button', { name: '带到云端' }));
       expect(whenAttemptEnds).toHaveBeenCalledOnce();
+      expect(screen.getByText('正在带到云端…')).toBeVisible();
       await act(async () => {});
       expect(cloud.mock.calls.filter(([action]) => action === 'migration.read')).toHaveLength(1);
       await act(async () => connectionBack());
       await waitFor(() => expect(cloud.mock.calls.filter(([action]) => action === 'migration.read')).toHaveLength(2));
+      expect(await screen.findByText('没能把设置带到云端，请检查服务器连接后点「重新上传」。')).toBeVisible();
     });
 
     it.each([

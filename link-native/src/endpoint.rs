@@ -12,7 +12,7 @@ use napi::{
     bindgen_prelude::{PromiseRaw, Uint8Array},
 };
 use napi_derive::napi;
-use tokio::{sync::{Mutex, mpsc}, task::JoinSet};
+use tokio::{sync::{Mutex, mpsc}, task::{JoinHandle, JoinSet}};
 
 use crate::{error, stream::{ConnectionSlot, LinkConnection}};
 
@@ -45,6 +45,8 @@ pub struct LinkEndpoint {
     id: String,
     relay_urls: Vec<RelayUrl>,
     connections: Mutex<Option<mpsc::Receiver<Connection>>>,
+    /// The task that accepts connections holds a handle as well; `close` waits for it to end.
+    accepting: Mutex<Option<JoinHandle<()>>>,
     /// Every connection handed to JavaScript; each holds the sockets too, so `close` releases them.
     handed_out: std::sync::Mutex<Vec<Weak<ConnectionSlot>>>,
 }
@@ -69,6 +71,8 @@ async fn accept_connections(endpoint: Endpoint, connections: mpsc::Sender<Connec
             }
         }
     }
+    // A handshake under way holds the endpoint until its task is gone.
+    handshakes.shutdown().await;
 }
 
 #[napi]
@@ -79,38 +83,43 @@ impl LinkEndpoint {
             .map(SecretKey::from_bytes)
             .map_err(|_| error("Expected a 32-byte Ed25519 secret key"));
         env.spawn_future(async move {
-            let mut builder = Endpoint::builder(presets::Minimal)
-                .secret_key(key?)
-                .alpns(opts.alpns.into_iter().map(String::into_bytes).collect());
-            let mut relay_urls = Vec::new();
-            if !opts.disable_relay.unwrap_or(false) && !opts.relay_urls.is_empty() {
-                relay_urls = opts.relay_urls.iter()
-                    .map(|url| url.parse())
-                    .collect::<std::result::Result<Vec<RelayUrl>, _>>()
-                    .map_err(error)?;
-                builder = builder.relay_mode(RelayMode::custom(relay_urls.iter().cloned()));
-            }
-            if let Some(port) = opts.bind_port {
-                builder = builder.clear_ip_transports()
-                    .bind_addr(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))
-                    .map_err(error)?
-                    .bind_addr_with_opts(
-                        SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)),
-                        BindOpts::default().set_is_required(false),
-                    )
-                    .map_err(error)?;
-            }
-            let endpoint = builder.bind().await.map_err(error)?;
-            let (sender, receiver) = mpsc::channel(ACCEPT_CAPACITY);
-            tokio::spawn(accept_connections(endpoint.clone(), sender));
-            let id = endpoint.id().to_z32();
-            Ok(Self {
-                endpoint: std::sync::RwLock::new(Some(endpoint)),
-                id,
-                relay_urls,
-                connections: Mutex::new(Some(receiver)),
-                handed_out: std::sync::Mutex::new(Vec::new()),
-            })
+            Self::open(key?, opts.relay_urls, opts.alpns, opts.bind_port, opts.disable_relay.unwrap_or(false)).await
+        })
+    }
+
+    async fn open(key: SecretKey, relay_urls: Vec<String>, alpns: Vec<String>, bind_port: Option<u16>, disable_relay: bool) -> Result<Self> {
+        let mut builder = Endpoint::builder(presets::Minimal)
+            .secret_key(key)
+            .alpns(alpns.into_iter().map(String::into_bytes).collect());
+        let mut relays = Vec::new();
+        if !disable_relay && !relay_urls.is_empty() {
+            relays = relay_urls.iter()
+                .map(|url| url.parse())
+                .collect::<std::result::Result<Vec<RelayUrl>, _>>()
+                .map_err(error)?;
+            builder = builder.relay_mode(RelayMode::custom(relays.iter().cloned()));
+        }
+        if let Some(port) = bind_port {
+            builder = builder.clear_ip_transports()
+                .bind_addr(SocketAddr::from((Ipv4Addr::UNSPECIFIED, port)))
+                .map_err(error)?
+                .bind_addr_with_opts(
+                    SocketAddr::from((Ipv6Addr::UNSPECIFIED, port)),
+                    BindOpts::default().set_is_required(false),
+                )
+                .map_err(error)?;
+        }
+        let endpoint = builder.bind().await.map_err(error)?;
+        let (sender, receiver) = mpsc::channel(ACCEPT_CAPACITY);
+        let accepting = tokio::spawn(accept_connections(endpoint.clone(), sender));
+        let id = endpoint.id().to_z32();
+        Ok(Self {
+            endpoint: std::sync::RwLock::new(Some(endpoint)),
+            id,
+            relay_urls: relays,
+            connections: Mutex::new(Some(receiver)),
+            accepting: Mutex::new(Some(accepting)),
+            handed_out: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -163,17 +172,63 @@ impl LinkEndpoint {
             .ok_or_else(|| error("EndpointClosed"))
     }
 
+    /// Closes the endpoint and returns once its UDP sockets are closed, so its port is free for the next bind.
     #[napi]
     pub async fn close(&self) {
         let endpoint = self.endpoint.write().expect("endpoint lock poisoned").take();
-        if let Some(endpoint) = endpoint {
+        if let Some(endpoint) = &endpoint {
             endpoint.close().await;
         }
         self.connections.lock().await.take();
+        // The accept task stops once the endpoint closes, and drops its handle with it.
+        let accepting = self.accepting.lock().await.take();
+        if let Some(accepting) = accepting {
+            accepting.await.expect("accept task panicked");
+        }
         let handed_out: Vec<Arc<ConnectionSlot>> = self.handed_out.lock().expect("connection list poisoned")
             .drain(..).filter_map(|slot| slot.upgrade()).collect();
         for slot in handed_out {
             slot.release().await;
+        }
+        if let Some(endpoint) = endpoint {
+            release_sockets(endpoint).await;
+        }
+    }
+}
+
+/// Drops the last handle of a closed endpoint and returns once its sockets are closed. Inside a tokio runtime
+/// the socket's drop hands `close(2)` to the blocking pool and returns before the port is free; on a thread
+/// outside any runtime it closes the socket before the drop returns.
+async fn release_sockets(endpoint: Endpoint) {
+    let (released, done) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        drop(endpoint);
+        released.send(()).expect("close is waiting");
+    });
+    done.await.expect("socket release thread panicked");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::UdpSocket;
+
+    /// A UDP port no socket on this machine holds.
+    fn free_port() -> u16 {
+        UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap().local_addr().unwrap().port()
+    }
+
+    // The server binds its port again after `close` when the connection service address changes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn close_frees_the_port_for_the_next_bind() {
+        let port = free_port();
+        for attempt in 0..200 {
+            let endpoint = LinkEndpoint::open(SecretKey::generate(), Vec::new(), vec!["abu/test".into()], Some(port), true)
+                .await.unwrap();
+            endpoint.close().await;
+            if let Err(error) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, port)) {
+                panic!("attempt {attempt}: the port is still bound after close: {error}");
+            }
         }
     }
 }

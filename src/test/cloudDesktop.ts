@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
+import { createPickedLocations } from '../../electron/cloud/pickedLocations.cjs';
 import { createTemporaryNames, recordStaging } from '../../electron/cloud/temporaryNames.cjs';
 import { createTransferHost } from '../../electron/cloud/transfer.cjs';
 import { createUploadRecords } from '../../electron/cloud/uploadRecords.cjs';
@@ -160,10 +161,12 @@ export function startDeskApp(server: DeskServer, options: {
   const trashDir = path.join(options.appData, 'trash');
   const temporaryNames = createTemporaryNames(records);
   const publisher = recordStaging(filePublisher(options.writes, options.publishing), temporaryNames);
+  const picked = createPickedLocations(options.appData);
   const copies = createWriteBackCopies({
     appDataDir: options.appData,
     temporaryNames,
     publisher,
+    picked,
     chooseFolder: options.chooseFolder,
     trash: async (absolute) => {
       await fs.mkdir(trashDir, { recursive: true });
@@ -171,7 +174,7 @@ export function startDeskApp(server: DeskServer, options: {
     },
   });
   const host = createTransferHost({
-    dataDir: options.appData, records, copies, publisher, platform: options.platform ?? process.platform,
+    dataDir: options.appData, records, copies, picked, publisher, platform: options.platform ?? process.platform,
     clock: () => 0, chooseFolder: options.chooseFolder ?? (async () => null),
     openBulk: async () => {
       const bulk = memoryBulk(server.transfers, server.session.device.deviceId);

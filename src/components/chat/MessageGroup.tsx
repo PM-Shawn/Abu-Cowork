@@ -2,6 +2,7 @@ import { useState, useMemo, useCallback, useRef, useEffect } from 'react';
 import type { BackgroundCommandRef, BatchIdentity, FileChange, Message, MessageContent, ToolCall } from '@/types';
 import { makeBatchKey } from '@/types';
 import { TOOL_NAMES, isDisplayHiddenStepBackedTool } from '@/core/tools/toolNames';
+import { isUNCPath } from '@/core/tools/pathSafety';
 import type { ExecutionStep } from '@/types/execution';
 import type { WorkflowStep } from '@/utils/workflowExtractor';
 import MessageBubble from './MessageBubble';
@@ -30,6 +31,8 @@ import { usePreviewStore } from '@/stores/previewStore';
 import { useAppDraftStore } from '@/stores/appDraftStore';
 import { useMCPStore } from '@/stores/mcpStore';
 import { useI18n, format } from '@/i18n';
+import zhCN from '@/i18n/locales/zh-CN';
+import enUS from '@/i18n/locales/en-US';
 import { MessageErrorBoundary } from '@/components/common/ErrorBoundary';
 import { useRedoTurn } from './redoTurn';
 import { retryTurn } from './retryTurn';
@@ -67,6 +70,9 @@ import {
 } from './batchProgressViewModel';
 
 interface MessageGroupProps {
+  readOnly?: boolean;
+  cloudConversation?: boolean;
+  cloudWaiting?: boolean;
   conversationId: string;
   messages: Message[];
   isLastGroup?: boolean;
@@ -483,6 +489,13 @@ export function buildRenderSegments(
         addPendingStepsMessage();
       }
     }
+    // A live step can precede the tool call in the saved message.
+    toolExecSteps.forEach((step, index) => {
+      if (step.messageId !== msg.id || claimedExecStepIndices.has(index) || isDisplayHiddenStepBackedTool(step.toolName)) return;
+      claimedExecStepIndices.add(index);
+      pendingExecSteps.push(step);
+      addPendingStepsMessage();
+    });
   }
 
   flushSteps();
@@ -555,7 +568,7 @@ export function streamingTurnHasRenderableContent(msg: Message | undefined): boo
  * User messages render standalone, assistant messages share one avatar.
  * Renders text → merged tool steps, with consecutive tool-only turns combined.
  */
-export default function MessageGroup({ conversationId, messages, isLastGroup: isLastGroupProp = false, isLastGroupOfLoop = false, highlightMessageId = null, expandedCompactIds, onToggleCompactSummary }: MessageGroupProps) {
+export default function MessageGroup({ conversationId, messages, readOnly, cloudConversation, cloudWaiting, isLastGroup: isLastGroupProp = false, isLastGroupOfLoop = false, highlightMessageId = null, expandedCompactIds, onToggleCompactSummary }: MessageGroupProps) {
   const { t } = useI18n();
   // Separate user and assistant messages
   const userMsg = messages.find((m) => m.role === 'user');
@@ -596,7 +609,8 @@ export default function MessageGroup({ conversationId, messages, isLastGroup: is
   // Try to get execution from TaskExecutionStore (new architecture)
   const execution = useTaskExecutionStore((s) => {
     if (!loopId) return undefined;
-    return s.getExecutionByLoopId(loopId);
+    const value = s.getExecutionByLoopId(loopId);
+    return value?.conversationId === conversationId ? value : undefined;
   });
   const executionSteps = execution?.steps;
 
@@ -783,7 +797,7 @@ export default function MessageGroup({ conversationId, messages, isLastGroup: is
         }
       }
     }
-    return files;
+    return files.filter((file) => !isUNCPath(file.path));
   }, [allToolCalls, assistantMsgs, home, declaredMode]);
 
   /**
@@ -839,7 +853,7 @@ export default function MessageGroup({ conversationId, messages, isLastGroup: is
   // agree while the group is on screen; the prop is the one that stays correct
   // if it ever renders outside the active conversation.
   useEffect(() => {
-    if (!conversationId) return;
+    if (!conversationId || useChatStore.getState().conversations[conversationId]?.readOnly) return;
     for (const step of mcpAppSteps) {
       if (step.toolCall.ui) continue;
       useChatStore.getState().setToolCallAppUi(
@@ -862,7 +876,8 @@ export default function MessageGroup({ conversationId, messages, isLastGroup: is
   const isAgentDone = !isStreaming && !isThisExecutionActive && activeConv?.status !== 'running';
   // File card display: previous groups are already done — only the last group needs the
   // global conversation status check to filter intermediate temp files during execution.
-  const isGroupDone = !isStreaming && !isThisExecutionActive &&
+  const waitingForPerson = cloudWaiting && isLastGroupProp;
+  const isGroupDone = !waitingForPerson && !isStreaming && !isThisExecutionActive &&
     (!isLastGroupProp || activeConv?.status !== 'running');
   const prevAgentDoneRef = useRef(isAgentDone);
   useEffect(() => {
@@ -870,6 +885,7 @@ export default function MessageGroup({ conversationId, messages, isLastGroup: is
     prevAgentDoneRef.current = isAgentDone;
     // Only trigger on false→true transition for the LAST group (prevent old groups from re-triggering)
     if (!isLastGroupProp || wasDone || !isAgentDone || fileOutputs.length === 0) return;
+    if (useChatStore.getState().conversations[conversationId]?.readOnly) return;
     const nonImageFiles = fileOutputs.filter((f) => !isImageFile(f.path));
     const previewableFile = nonImageFiles[nonImageFiles.length - 1] || fileOutputs[fileOutputs.length - 1];
     if (previewableFile) {
@@ -881,7 +897,7 @@ export default function MessageGroup({ conversationId, messages, isLastGroup: is
           // Resolution can outlive this conversation's UI. Never open A's
           // output in B or revive the preview of a deleted conversation.
           const chat = useChatStore.getState();
-          if (r.status === 'available' && ownerId && chat.conversations[ownerId]
+          if (r.status === 'available' && ownerId && chat.conversations[ownerId] && !chat.conversations[ownerId].readOnly
             && chat.activeConversationId === ownerId
             && usePreviewStore.getState().currentConversationId === ownerId) {
             if (r.isFromSnapshot) openPreview(r.path, { keptCopyOf: previewableFile.path });
@@ -926,7 +942,7 @@ export default function MessageGroup({ conversationId, messages, isLastGroup: is
   const sawRunInProgressRef = useRef(false);
   const declaredPreviewDecidedRef = useRef(false);
   useEffect(() => {
-    if (!declaredMode || !isLastGroupProp) return;
+    if (!declaredMode || !isLastGroupProp || useChatStore.getState().conversations[conversationId]?.readOnly) return;
     if (!isAgentDone) {
       sawRunInProgressRef.current = true;
       return;
@@ -1062,7 +1078,7 @@ export default function MessageGroup({ conversationId, messages, isLastGroup: is
   // slot ("已处理 Ns" → "用时 Ns" as a 1:1 row swap, no layout change).
   const hasProcessSegments = segments.some(
     (seg) => seg.kind === 'steps' || seg.kind === 'plan' || seg.kind === 'batch');
-  const showRunStatusLine = !isGroupDone && !isStopped && hasProcessSegments;
+  const showRunStatusLine = !waitingForPerson && !isGroupDone && !isStopped && hasProcessSegments;
   const runElapsedMs = useRunElapsedMs(workStart, showRunStatusLine);
   // Sub-second elapsed shows the plain "处理中" (Codex: "Working") so the very
   // first paint never reads "已处理 0s".
@@ -1106,7 +1122,7 @@ export default function MessageGroup({ conversationId, messages, isLastGroup: is
     if (seg.kind === 'user') {
       return (
         <MessageErrorBoundary key={`user-mid-${seg.message.id}`}>
-          <MessageBubble message={seg.message} />
+          <MessageBubble message={seg.message} readOnly={readOnly} />
         </MessageErrorBoundary>
       );
     }
@@ -1201,7 +1217,8 @@ export default function MessageGroup({ conversationId, messages, isLastGroup: is
     // stale on older groups (this was the original "执行中..." stuck bug).
     const execActive = isLastGroupProp && isThisExecutionActive;
     const toolActive = isLastGroupProp && isAnyExecuting;
-    const groupActive = seg.isLastGroup && (execActive || toolActive || isStreaming);
+    const waiting = waitingForPerson && seg.isLastGroup;
+    const groupActive = !waiting && seg.isLastGroup && (execActive || toolActive || isStreaming);
 
     // Auto-collapse rule for *non-trailing* steps segments (e.g. the
     // thinking block when body text is already streaming after it):
@@ -1217,21 +1234,15 @@ export default function MessageGroup({ conversationId, messages, isLastGroup: is
     const hasLaterSegment = segIdx < segments.length - 1;
     // Exclude ask_user_question from "running" check — that step is
     // waiting for user input, not processing, so we don't pulse while blocked.
-    const execStepsRunning = seg.executionSteps.some(
+    const currentSteps = hasExecSteps ? seg.executionSteps : seg.legacySteps;
+    const stepsRunning = currentSteps.some(
       (s) => (s.status === 'running' || s.status === 'pending') && s.toolName !== TOOL_NAMES.ASK_USER_QUESTION,
-    );
-    const legacyStepsRunning = seg.legacySteps.some(
-      (s) => s.status === 'running' || s.status === 'pending',
     );
     // For the trailing segment, only suppress pulsing if the sole running
     // step is ask_user_question (otherwise keep pulsing to show loop is alive).
     const onlyAskUserQuestionRunning =
-      seg.executionSteps.some((s) => s.status === 'running' && s.toolName === TOOL_NAMES.ASK_USER_QUESTION) &&
-      !execStepsRunning;
-    const execIsActive = hasLaterSegment
-      ? (groupActive && execStepsRunning)
-      : (groupActive && !onlyAskUserQuestionRunning);
-    const legacyIsActive = hasLaterSegment ? (groupActive && legacyStepsRunning) : groupActive;
+      !stepsRunning && currentSteps.some((s) => (s.status === 'running' || s.status === 'pending') && s.toolName === TOOL_NAMES.ASK_USER_QUESTION);
+    const stepsActive = groupActive && (hasLaterSegment ? stepsRunning : !onlyAskUserQuestionRunning);
 
     // Settled ask_user_question answers that belong to this steps segment
     const segSettledUQCards = activeConv?.id
@@ -1240,7 +1251,7 @@ export default function MessageGroup({ conversationId, messages, isLastGroup: is
           .filter((tc) => tc.name === TOOL_NAMES.ASK_USER_QUESTION && tc.userQuestionAnswers)
       : [];
     // The retry is a redo of the turn: like the other redo entries it waits until the conversation is at rest.
-    const onRetry = seg.isLastGroup && hasError && !isStreaming && activeConv?.status !== 'running' ? handleRetry : undefined;
+    const onRetry = !readOnly && seg.isLastGroup && hasError && !isStreaming && activeConv?.status !== 'running' ? handleRetry : undefined;
 
     return (
       <div key={`steps-${segIdx}`}>
@@ -1248,7 +1259,8 @@ export default function MessageGroup({ conversationId, messages, isLastGroup: is
           <TaskBlock
             executionSteps={seg.executionSteps}
             steps={seg.legacySteps}
-            isActive={execIsActive}
+            isActive={stepsActive}
+            waiting={waiting}
             isStopped={isStopped}
             onRetry={onRetry}
             fileChanges={fileChanges}
@@ -1260,7 +1272,8 @@ export default function MessageGroup({ conversationId, messages, isLastGroup: is
         ) : hasLegacySteps && (
           <TaskBlock
             steps={seg.legacySteps}
-            isActive={legacyIsActive}
+            isActive={stepsActive}
+            waiting={waiting}
             isStopped={isStopped}
             onRetry={onRetry}
             fileChanges={fileChanges}
@@ -1293,7 +1306,7 @@ export default function MessageGroup({ conversationId, messages, isLastGroup: is
       )}
     >
       {/* User message renders standalone */}
-      {userMsg && <MessageErrorBoundary><MessageBubble message={userMsg} /></MessageErrorBoundary>}
+      {userMsg && <MessageErrorBoundary><MessageBubble message={userMsg} readOnly={readOnly} /></MessageErrorBoundary>}
 
       {/* Multiple assistant messages grouped with single avatar */}
       {(assistantMsgs.length > 0 || isStopped || userMsg?.imageEditRequest) && (
@@ -1338,7 +1351,7 @@ export default function MessageGroup({ conversationId, messages, isLastGroup: is
                 yet emitted any renderable content. Tracks the streaming message
                 itself, so a plan card from an earlier turn in the same group does
                 not suppress the dots for the fresh empty turn that follows. */}
-            {isStreaming && !streamingHasContent && (
+            {!waitingForPerson && isStreaming && !streamingHasContent && (
               /* mb-2 matches the TaskBlock header / "用时 Xs" fold header
                  buttons that replace this row in later states; the label
                  geometry itself lives in the shared ThinkingStatusLine. */
@@ -1397,6 +1410,19 @@ export default function MessageGroup({ conversationId, messages, isLastGroup: is
                 seg.kind === 'steps' ? (seg.compactRows ?? []).map((row) => renderCompact(row.message)) : [],
               )}
             </div>
+            {/* The worker records answers in the run's language. Keep them visible across devices and folds. */}
+            {cloudConversation && allToolCalls.map((call) => {
+              if (call.isError || call.userQuestionAnswers) return null;
+              const result = toolResults.get(call.id) ?? call.result;
+              if (!result) return null;
+              const answered = call.name === TOOL_NAMES.ASK_USER_QUESTION
+                && [zhCN, enUS].some((dict) => result.startsWith(dict.toolResult.askUserQuestion.answersHeader + '\n'));
+              const completed = call.userConfirmed === true;
+              if (!answered && !completed) return null;
+              return <p key={call.id} className="mb-2 text-ui-sm whitespace-pre-wrap wrap-anywhere text-label-secondary">
+                {completed ? t.cloudRun.outcomeConfirmed : result}
+              </p>;
+            })}
             {workFoldEnd != null && segments.slice(workFoldEnd).map((seg, i) => renderSegment(seg, workFoldEnd + i))}
             </SmoothHeight>
 
@@ -1564,7 +1590,7 @@ export default function MessageGroup({ conversationId, messages, isLastGroup: is
             {/* Actions - use lastAssistantMsg for regenerate/delete */}
             {!isStreaming && (!isLastGroupProp || activeConv?.status !== 'running') && lastAssistantMsg && (
               <div className="mt-2">
-                <MessageBubble message={lastAssistantMsg} hideAvatar={true} actionsOnly={true} />
+                <MessageBubble message={lastAssistantMsg} hideAvatar={true} actionsOnly={true} readOnly={readOnly} />
               </div>
             )}
           </div>

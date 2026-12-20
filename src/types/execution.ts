@@ -109,6 +109,8 @@ export interface DetailBlock {
 export interface ExecutionStep {
   id: string;
   executionId: string;
+  /** The assistant message displaying a step before the saved tool call arrives. */
+  messageId?: string;
 
   /**
    * The LLM tool_use id this step was created for, when the step is backed by a

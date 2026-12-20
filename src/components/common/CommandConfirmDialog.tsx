@@ -228,7 +228,7 @@ export default function CommandConfirmDialog({
       )}
       footer={(
         <div className="flex w-full flex-col gap-2">
-          <div className="flex gap-2">
+          <div className="flex justify-end gap-2">
             <Button variant="secondary" data-approval-cancel="" onClick={onCancel}>
               {t.commandConfirm.cancel}
             </Button>

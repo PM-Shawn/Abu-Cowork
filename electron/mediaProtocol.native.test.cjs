@@ -9,7 +9,23 @@ const { createHash } = require('node:crypto');
 const { createMediaProtocol } = require('./mediaProtocol.cjs');
 const { killNativeHelper } = require('./nativeHelperManager.cjs');
 
+// The test runner does not fail a file for a rejection nobody handled, so the file collects them.
+const unhandled = [];
+process.on('unhandledRejection', error => unhandled.push(error));
+test.after(() => assert.deepEqual(unhandled, []));
 test.after(() => killNativeHelper('media-protocol-tests-finished'));
+
+const HELPER_STOPPED = /native-helper was stopped \(media-protocol-test\)/;
+
+async function largeStream(t) {
+  const { protocol, sender, file } = await fixture(t);
+  const handle = await fs.open(file, 'r+');
+  try { await handle.truncate(201 * 1024 * 1024); } finally { await handle.close(); }
+  const large = await protocol.grant(sender, 'conversation-1', { originalPath: file });
+  const reader = (await protocol.handle(new Request(large.url))).body.getReader();
+  assert.equal((await reader.read()).value.byteLength, 1024 * 1024);
+  return { protocol, reader };
+}
 
 async function fixture(t, options = {}) {
   const parent = path.resolve(__dirname, '../.agent');
@@ -112,4 +128,27 @@ test('conversation revocation ends a partially consumed large stream', async t =
   assert.equal((await reader.read()).value.byteLength, 1024 * 1024);
   protocol.revokeConversation('conversation-1');
   assert.equal((await reader.read()).done, true);
+});
+
+// Each case stops the helper while the stream's native release is still waiting for it.
+test('a reader that cancels a stream receives the release failure of a stopped helper', async t => {
+  const { reader } = await largeStream(t);
+  const cancelled = reader.cancel();
+  killNativeHelper('media-protocol-test');
+  await assert.rejects(cancelled, HELPER_STOPPED);
+});
+
+test('a revoked stream gives its reader the release failure of a stopped helper', async t => {
+  const { protocol, reader } = await largeStream(t);
+  protocol.revokeConversation('conversation-1');
+  killNativeHelper('media-protocol-test');
+  await assert.rejects(reader.read(), HELPER_STOPPED);
+});
+
+test('a stream whose last release fails ends with that failure instead of closing', async t => {
+  const { protocol, grant } = await fixture(t);
+  const reader = (await protocol.handle(new Request(grant.url))).body.getReader();
+  assert.equal(Buffer.from((await reader.read()).value).toString(), '0123456789');
+  killNativeHelper('media-protocol-test');
+  await assert.rejects(reader.read(), HELPER_STOPPED);
 });

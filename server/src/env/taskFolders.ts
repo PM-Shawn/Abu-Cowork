@@ -1,7 +1,7 @@
 import { closeSync, constants, existsSync, fchmodSync, fchownSync, fstatSync, lstatSync, openSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { RpcErrorCode } from '@abu/protocol';
-import { RpcFailure } from '../link/rpcFailure';
+import { RetryableRpcFailure } from '../link/rpcFailure';
 import { environmentId } from './driver';
 import { EnvctlFailure } from './runscDriver';
 
@@ -27,7 +27,7 @@ export function hasTaskFolderGrant(): boolean { return grant !== undefined; }
 
 async function granted(dataDir: string, root: Root, id: string): Promise<void> {
   try { await grant!(dataDir, root, environmentId(id)); } catch (error) {
-    if (error instanceof EnvctlFailure && error.retryable) throw new RpcFailure(RpcErrorCode.requestConflict, taskFolderConflict);
+    if (error instanceof EnvctlFailure && error.retryable) throw new RetryableRpcFailure(RpcErrorCode.requestConflict, taskFolderConflict);
     throw error;
   }
 }

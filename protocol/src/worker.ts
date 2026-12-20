@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { watchResult } from './liveOutput.ts';
 import { ack, base64, empty, id, jsonObject, jsonValue, sha256, uint } from './methods/common.ts';
 import { goalState, permissionMode, taskEvents } from './methods/tasks.ts';
 import { adminMethods } from './methods/admin.ts';
@@ -112,6 +113,7 @@ const snapshot = z.strictObject({ state: storageState });
 
 /** Requests the daemon sends to a worker. */
 export const workerMethods = {
+  'worker.watch': { params: z.strictObject({ watching: z.boolean() }), result: watchResult },
   'worker.start': { params: startParams, result: ack },
   'worker.stopAtStepBoundary': { params: z.strictObject({ runId: id }), result: ack },
   'worker.cancelStopAtStepBoundary': { params: z.strictObject({ runId: id }), result: ack },
@@ -177,7 +179,7 @@ export const daemonMethods = {
   'ops.begin': {
     params: z.strictObject({ toolUseId: id, toolName: id, inputDigest: sha256, userText: z.string().min(1) }),
     result: z.discriminatedUnion('kind', [z.strictObject({ kind: z.literal('execute'), opId: id }),
-      z.strictObject({ kind: z.literal('completed'), result: toolResult, isError: z.boolean().optional() })]),
+      z.strictObject({ kind: z.literal('completed'), result: toolResult, isError: z.boolean().optional(), userConfirmed: z.literal(true).optional() })]),
   },
   // `isError` is the status a tool stated for its result; it comes back with the stored result.
   'ops.complete': { params: z.strictObject({ opId: id, result: toolResult, isError: z.boolean().optional() }), result: ack },
@@ -209,6 +211,7 @@ export const daemonMethods = {
 
 /** Notifications a worker sends to the daemon. */
 export const workerNotifications = {
+  'run.output': taskEvents['conversation.output'],
   // Raw `messages.jsonl` lines appended since `fromLine` (zero-based line index).
   'run.lines': taskEvents['conversation.lines'].extend({ lines: taskEvents['conversation.lines'].shape.lines.min(1) }),
 };

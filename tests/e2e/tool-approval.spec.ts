@@ -207,11 +207,11 @@ function dialogTitle(page: Page) {
 }
 
 function confirmButton(page: Page) {
-  return page.getByRole('button', { name: /^(确认执行|Confirm)$/ });
+  return page.getByRole('button', { name: /^(允许这一次|Allow once)$/ });
 }
 
 function cancelButton(page: Page) {
-  return page.getByRole('button', { name: /^(取消|Cancel)$/ });
+  return page.getByRole('button', { name: /^(拒绝|Deny)$/ });
 }
 
 async function nativeBrowserViewStates(
@@ -423,7 +423,7 @@ test.describe.serial('Electron run_command approval E2E', () => {
     await expect(approval).not.toHaveAttribute('data-ds-settling', '', { timeout: READY_TIMEOUT });
     // Settled: the same point is the button again.
     expect((await underPointer()).approvalBox).toBe(false);
-    expect((await underPointer()).button).toMatch(/^(确认执行|Confirm)$/);
+    expect((await underPointer()).button).toMatch(/^(允许这一次|Allow once)$/);
     await pressWhenSettled(confirmButton(page));
 
     await expect.poll(() => mock!.requests.length, { timeout: READY_TIMEOUT }).toBe(2);

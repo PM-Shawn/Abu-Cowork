@@ -1,8 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CloudHostError } from './bridge';
-import { CLOSE_REMOVED, CloudClient, CloudRequestWithdrawnError, type CloudLink, type PairedServer } from './client';
+import {
+  CLOSE_REMOVED, CloudClient, CloudRequestTimeoutError, CloudRequestWithdrawnError, COPY_REQUEST_TIMEOUT_MS, type CloudLink, type PairedServer,
+} from './client';
 import { scriptedConnection, scriptedServer, type ScriptedReply } from '@/test/cloudLink';
 import { useHandoffStore } from './handoffStore';
+import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import hello from '../../../protocol/fixtures/v1/session.hello.response.json';
 import toCloud from '../../../protocol/fixtures/v1/handoff.toCloud.request.json';
 import { methods, RpcErrorCode } from '@abu/protocol';
@@ -35,6 +38,32 @@ describe('CloudConnection', () => {
 
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  it('delivers live output without moving the saved event cursor and isolates malformed frames', async () => {
+    const server = scriptedServer(SERVER);
+    const save = vi.fn();
+    const connection = scriptedConnection(SERVER, server.transport, { cursor: () => ({ load: () => null, save }) });
+    const receive = vi.fn();
+    const unsubscribe = connection.onOutput(receive);
+    const ordinary = vi.fn();
+    const stop = connection.onEvent(ordinary);
+    try {
+      await connection.start();
+      save.mockClear();
+      const payload = { conversationId: 'c', runId: 'r', attemptId: 'a', number: 1, frames: [] };
+      server.emit('conversation.output', payload, 'c');
+      server.emit('conversation.output', { ...payload, frames: [{ p: 'session' }] }, 'c');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(receive.mock.calls.map(([event]) => event.payload)).toEqual([payload, null]);
+      expect(ordinary).not.toHaveBeenCalled();
+      expect(save).not.toHaveBeenCalled();
+      expect(connection.getSnapshot().status).toBe('connected');
+    } finally {
+      unsubscribe();
+      stop();
+      connection.stop();
+    }
   });
 
   it.each(['receipt timeout', 'send error'])('sends the measured request and closes the link after a handoff %s', async failure => {
@@ -115,10 +144,71 @@ describe('CloudConnection', () => {
     const connected = new CloudConnection(deps({ transport }));
     try {
       await connected.start();
-      await connected.call('tasks.stop', { conversationId: 'notes', clientRequestId: '00000000-0000-4000-8000-000000000006' });
+      await connected.stopViewedTask('notes');
       expect(getQueuedInputs('notes')).toEqual(replies);
       expect(isUserInputQueuePaused('notes')).toBe(true);
     } finally { clearInputQueue('notes'); connected.stop(); }
+  });
+
+  describe('stopped inputs', () => {
+    const inputs = [{ id: 'first', text: 'First', timestamp: 1 }];
+    const result = { ok: true, queuedInputs: inputs };
+    const link = { cloudId: 'remote', serverId: SERVER.serverId };
+    afterEach(() => {
+      for (const id of ['notes', 'remote', 'other']) clearInputQueue(id);
+      useCloudTaskStore.setState({ links: {} });
+      useHandoffStore.setState({ serverConversations: {} });
+    });
+
+    it.each(['links', 'serverConversations'])('returns them to the local conversation that shows the cloud task (%s)', async source => {
+      if (source === 'links') useCloudTaskStore.setState({ links: { notes: link } });
+      useHandoffStore.setState({ serverConversations: {
+        [source === 'links' ? 'other' : 'notes']: { serverId: SERVER.serverId, conversationId: link.cloudId },
+      } });
+      const server = scriptedServer(SERVER);
+      server.answerWith(() => ({ result }));
+      const connection = scriptedConnection(SERVER, server.transport);
+      try {
+        await connection.start();
+        await connection.stopViewedTask(link.cloudId);
+        expect(getQueuedInputs('notes')).toEqual(inputs);
+        expect(isUserInputQueuePaused('notes')).toBe(true);
+        expect(getQueuedInputs('remote')).toEqual([]);
+        expect(getQueuedInputs('other')).toEqual([]);
+      } finally { connection.stop(); }
+    });
+
+    it('keeps them under the server conversation when this computer has no copy', async () => {
+      const server = scriptedServer(SERVER);
+      server.answerWith(() => ({ result }));
+      const connection = scriptedConnection(SERVER, server.transport);
+      try {
+        await connection.start();
+        await connection.stopViewedTask('remote');
+        expect(getQueuedInputs('remote')).toEqual(inputs);
+        expect(isUserInputQueuePaused('remote')).toBe(true);
+      } finally { connection.stop(); }
+    });
+
+    it('uses the server the stop was sent to when the pairing changes before the answer', async () => {
+      useCloudTaskStore.setState({ links: { notes: link, other: { ...link, serverId: 's2' } } });
+      const server = scriptedServer(SERVER);
+      const answer = Promise.withResolvers<ScriptedReply>();
+      server.answerWith(() => answer.promise);
+      const connection = scriptedConnection(SERVER, server.transport);
+      try {
+        await connection.start();
+        const stopping = connection.stopViewedTask('remote');
+        await vi.advanceTimersByTimeAsync(0);
+        expect(server.sent('tasks.stop')).toHaveLength(1);
+        Object.assign(connection.getSnapshot(), { server: { ...SERVER, serverId: 's2' } });
+        answer.resolve({ result });
+        await stopping;
+        expect(getQueuedInputs('notes')).toEqual(inputs);
+        expect(getQueuedInputs('other')).toEqual([]);
+        expect(getQueuedInputs('remote')).toEqual([]);
+      } finally { connection.stop(); }
+    });
   });
 
   it.each([
@@ -177,6 +267,30 @@ describe('CloudConnection', () => {
     } finally { connection.stop(); useHandoffStore.setState({ sent: {} }); }
   });
 
+  it('ends a read of a conversation moving back that the server never answers after its wait, and keeps the connection', async () => {
+    const helloReply = Promise.withResolvers<string[]>();
+    const closed = Promise.withResolvers<{ closeCode: null }>();
+    let greeted = false;
+    const client = new CloudClient({ server: SERVER, appVersion: '1', platform: 'darwin', onReset: () => {},
+      cursor: { load: () => null, save: () => {} }, transport: { open: async () => ({
+        send: async (line: string) => {
+          const request = JSON.parse(line);
+          if (request.method === 'session.hello') helloReply.resolve([JSON.stringify({ ...hello, id: request.id })]);
+        },
+        read: () => { if (greeted) return closed.promise; greeted = true; return helloReply.promise; },
+        close: () => closed.resolve({ closeCode: null }),
+      }) } });
+    await client.connect();
+    const read = client.call('handoff.pending.read', { conversationId: 'c1', requestId: '00000000-0000-4000-8000-000000000001', offset: 0 })
+      .then(() => undefined, (error: unknown) => error);
+    await vi.advanceTimersByTimeAsync(COPY_REQUEST_TIMEOUT_MS - 1);
+    expect(client.state).toBe('connected');
+    await vi.advanceTimersByTimeAsync(1);
+    expect(await read).toBeInstanceOf(CloudRequestTimeoutError);
+    expect(client.state).toBe('connected');
+    client.close();
+  });
+
   it('rejects the pending caller when its reply fails schema validation', async () => {
     let next = Promise.withResolvers<string[]>();
     const transport = { open: async () => ({
@@ -218,6 +332,7 @@ describe('CloudConnection', () => {
       const open = vi.fn(async (): Promise<CloudLink> => { throw new CloudHostError('unreachable', 'no route'); });
       const connection = new CloudConnection(deps({ transport: { open } }));
       await connection.start();
+      expect(connection.retrying).toBe(true);
       await connection.connect();
       expect(open).toHaveBeenCalledTimes(2);
       // The wait starts over from the attempt just made.

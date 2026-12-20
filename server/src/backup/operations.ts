@@ -10,13 +10,10 @@ import type { TransferRegistry } from '../link/transfers';
 import { getDevice } from '../store/devices';
 import type { Store } from '../store/store';
 import { autoCopyDevice } from './auto';
-import { createBackup, getBackup, type BackupRecord } from './create';
+import { createBackup, getBackup, markManualBackupSaved, type BackupRecord } from './create';
 import { checkRestoreSpace, restoreBackup, undoRestore, type RestoreLifecycle } from './restore';
 import { BackupVerificationError } from './verify';
 import { grantTaskFolders } from '../env/taskFolders';
-
-/** The byte-array transport reads the complete offer into memory. */
-const MAX_BUFFERED_BACKUP = 16 * 1024 * 1024;
 
 /** Only fixed reasons may cross RPC. Archive entries and parser diagnostics can include private paths. */
 function verificationReason(error: Error): string | undefined {
@@ -32,28 +29,29 @@ function verificationReason(error: Error): string | undefined {
   }
 }
 
+/**
+ * Streams the archive from disk, checked against its recorded digest. A manual backup lives in
+ * staging until the computer reports it saved (`backup.saved`) or a day after it was finished
+ * (`pruneManualBackups`); until then the computer may download it again.
+ */
 function offerDownload(store: Store, transfers: TransferRegistry, deviceId: string, backup: BackupRecord) {
-  if (backup.size > MAX_BUFFERED_BACKUP) {
-    throw new RpcFailure(RpcErrorCode.invalidParams, 'Backups larger than 16 MiB require a streaming backup transfer');
-  }
-  const transferId = transfers.offerDownload(deviceId, 'backup', async () => {
+  const transferId = transfers.offerStoredDownload(deviceId, 'backup', backup.id, async () => {
     if (backup.kind === 'auto' && autoCopyDevice(store) !== deviceId) throw new RpcFailure(RpcErrorCode.notFound, 'Unknown backup');
-    const file = await open(backup.path, constants.O_RDONLY | constants.O_NOFOLLOW);
-    try {
-      const stat = await file.stat();
-      if (!stat.isFile() || stat.size !== backup.size) throw new Error('Backup file size mismatch');
-      const bytes = Buffer.alloc(backup.size);
-      let offset = 0;
-      while (offset < bytes.length) {
-        const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, offset);
-        if (!bytesRead) throw new Error('Incomplete backup file');
-        offset += bytesRead;
-      }
-      return bytes;
-    } finally { await file.close(); }
+    const handle = await open(backup.path, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.size !== backup.size) {
+      await handle.close();
+      throw new Error('Backup file size mismatch');
+    }
+    return { handle, size: backup.size, sha256: backup.sha256 };
   });
-  return { id: backup.id, createdAt: backup.createdAt, size: backup.size, sha256: backup.sha256,
+  return { id: backup.id, createdAt: backup.createdAt, sequence: backup.sequence, size: backup.size, sha256: backup.sha256,
     fileName: 'Abu-' + backup.id + '.abubackup', transferId, kind: 'backup' as const, offset: 0 };
+}
+
+/** Whether `device` asked for the manual backup `id` (`backup.create`). */
+function receivedManual(store: Store, device: string, id: string): boolean {
+  return !!store.db.prepare("SELECT 1 FROM backups WHERE id=? AND kind='manual' AND device_id=?").get(id, device);
 }
 
 export function registerBackupOperations(router: MethodRouter, store: Store, transfers: TransferRegistry,
@@ -61,7 +59,8 @@ export function registerBackupOperations(router: MethodRouter, store: Store, tra
   router.registerDurable('backup.create', async (_params, context, record) => {
     const device = requireDesktop(context);
     await createBackup(store, 'manual', {
-      onRecorded: backup => record(store, offerDownload(store, transfers, device, backup)),
+      deviceId: device,
+      onRecorded: (backup, completedAt) => record(store, offerDownload(store, transfers, device, backup), completedAt),
     });
   });
 
@@ -69,10 +68,20 @@ export function registerBackupOperations(router: MethodRouter, store: Store, tra
     const device = requireDesktop(context);
     const backup = getBackup(store, id);
     const allowed = backup.kind === 'auto' ? autoCopyDevice(store) === device :
-      store.db.prepare(`SELECT 1 FROM request_results WHERE device_id=?
-        AND json_extract(result,'$.result.kind')='backup' AND json_extract(result,'$.result.id')=?`).get(device, id);
+      receivedManual(store, device, id) && !store.db.prepare('SELECT 1 FROM backups WHERE id=? AND saved_at IS NOT NULL').get(id);
     if (!allowed) throw new RpcFailure(RpcErrorCode.notFound, 'Unknown backup');
     return offerDownload(store, transfers, device, backup);
+  });
+
+  // The computer wrote the manual backup where its user chose. A backup already removed, by an
+  // earlier report or by its expiry, needs nothing more.
+  router.register('backup.saved', ({ id }, context) => {
+    const device = requireDesktop(context);
+    const row = store.db.prepare('SELECT kind FROM backups WHERE id=?').get(id);
+    if (!row) return { ok: true as const };
+    if (row.kind !== 'manual' || !receivedManual(store, device, id)) throw new RpcFailure(RpcErrorCode.notFound, 'Unknown backup');
+    markManualBackupSaved(store, transfers, id);
+    return { ok: true as const };
   });
 
   const stopping = (context: MethodContext): RestoreLifecycle => {

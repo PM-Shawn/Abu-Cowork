@@ -1345,6 +1345,36 @@ describe('recovery after the connector configuration missed the disk', () => {
 });
 
 describe('the marker written before a managed operation', () => {
+  it('blocks an update only when a writable conversation uses the plugin', async () => {
+    const { useChatStore } = await import('./chatStore');
+    const { skillLoader } = await import('@/core/skill/loader');
+    const { pluginInstallDir } = await import('@/core/plugin/paths');
+    const skillDir = `${pluginInstallDir(HOME, weather.marketplace, weather.name, weather.version)}/skills/forecast`;
+    const skill = vi.spyOn(skillLoader, 'getSkill').mockReturnValue({
+      name: 'forecast', description: '', content: '', filePath: `${skillDir}/SKILL.md`, skillDir, source: 'plugin',
+    });
+    const original = shell().__ABU_SHELL__;
+    const conversations = useChatStore.getState().conversations;
+    try {
+      vi.mocked(readInstalled).mockResolvedValue([weather]);
+      vi.mocked(prepareInstallRecord).mockResolvedValue(weather);
+      useMCPStore.setState({ servers: {} });
+      await usePluginStore.getState().refreshInstalled(HOME);
+      shell().__ABU_SHELL__ = { pluginOperation: vi.fn(async () => { throw new Error('reached journal'); }) };
+      for (const readOnly of [false, true]) {
+        useChatStore.setState({ conversations: { c: { id: 'c', title: '', createdAt: 1, updatedAt: 1,
+          status: 'running', messages: [], readOnly, activeSkills: ['forecast'] } } });
+        await expect(usePluginStore.getState().update({ home: HOME, key: weather.key, preparedToken: 'approved',
+          marketplaceName: 'official', marketplaceDir: '/m', entry: { name: 'weather', source: { kind: 'relative', path: './weather' } },
+        })).rejects.toThrow(readOnly ? 'reached journal' : getI18n().toolbox.pluginsBusy);
+      }
+    } finally {
+      skill.mockRestore();
+      shell().__ABU_SHELL__ = original;
+      useChatStore.setState({ conversations });
+    }
+  });
+
   const plugin: InstalledPlugin = { ...weather, contributed: { skills: ['today'], mcpServers: ['forecast'], agents: [] } };
   const forecast = { name: 'forecast', command: 'forecast-server', enabled: true };
 

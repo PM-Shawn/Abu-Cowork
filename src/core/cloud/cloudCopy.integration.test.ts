@@ -7,6 +7,7 @@ import type { ConversationMeta } from '@/core/session/conversationStorage';
 import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import type { Message } from '@/types';
+import { uploadRecordAnswers } from '@/test/uploadRecordAnswers';
 import { buildWorker } from '../../../scripts/build-worker.mjs';
 import { MethodRouter } from '../../../server/src/link/session';
 import { registerHandoffMethods } from '../../../server/src/daemon/handoff';
@@ -83,6 +84,7 @@ describe('a conversation of this computer in the cloud', () => {
     await session?.close();
     await fixture?.close();
     vi.useRealTimers();
+    vi.unstubAllGlobals();
   });
 
   async function open(answers: Parameters<typeof script>[0]) {
@@ -136,6 +138,9 @@ describe('a conversation of this computer in the cloud', () => {
     await open({ TASK_REPORT: ['CLOUD_REPLY_MARKER'] });
     const sent: Message = { id: 'sent', role: 'user', content: 'TASK_REPORT', timestamp: NOW };
     await conversation('local-report', [sent]);
+    // The main process keeps the request of the task until it is created.
+    const records = uploadRecordAnswers();
+    vi.stubGlobal('__ABU_SHELL__', { cloud: async (action: string, request: Record<string, unknown>) => ({ ok: true, value: await records[action]!(request) }) });
 
     await sendCloudTaskFromConversation(cloudConnection, 'local-report', {
       task: { message: 'TASK_REPORT', permissionMode: 'standard', model: MODEL }, localFolderPath: null, attachments: [], messageId: sent.id,

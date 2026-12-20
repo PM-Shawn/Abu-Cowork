@@ -6,10 +6,11 @@ import { handoffPayload, methods, RpcErrorCode } from '@abu/protocol';
 import { z } from 'zod';
 import { sanitizeGoalState } from '@/core/goal/goalTypes';
 import { projectLedger } from '@/core/session/ledgerReader';
+import { latestRunRow, UNFINISHED_RUN_STATES } from '@/core/session/loadedMessageSanitizer';
 import { lastUserMessageAt } from '@/core/session/conversationActivity';
 import type { RuntimeLoopState } from '@/core/agent/runtimeContinuation';
 import type { EventLog } from '../link/events';
-import { RpcFailure } from '../link/rpcFailure';
+import { RetryableRpcFailure, RpcFailure } from '../link/rpcFailure';
 import type { MethodRouter, Session } from '../link/session';
 import { releaseToCloud } from '../store/devices';
 import { DATA_EPOCH_SQL, locationRevisionKey } from '../store/settings';
@@ -18,9 +19,9 @@ import type { RunService } from './runs';
 import { conversationDirectory, makeDirectory, RUN_STATE_FILENAME } from './runState';
 import { INCOMING, removeAfterCommit, renameAfterCommit, requireFinishedFileOps } from './fileOps';
 import { GOAL_FILENAME, readConversationGoal } from './goals';
-import { handoffCheckpoint, restoreHeldRun, stagedLedger } from './heldRuns';
+import { handoffCheckpoint, heldRunKey, restoreHeldRun, stagedLedger } from './heldRuns';
 import { checkMirrorQuota, conversationEntry, conversationFileSize, mirrorFitsQuota, mirrorStorageSize, PENDING_MIRROR_PREFIX, recordMirrorCursor, writeConversationFile } from './mirrors';
-import { rejectReservedConversationId, workspaceDirectory } from './workspaces';
+import { rejectReservedConversationId, takeUpload, workspaceDirectory } from './workspaces';
 
 type Bundle = z.output<typeof methods['handoff.toCloud']['params']>['package'];
 type Changes = z.output<typeof methods['results.changes']['result']>['changes'];
@@ -70,6 +71,9 @@ export function revokeHandoff(store: Store, id: string, restore: () => void) {
   refuseHandoff(store, id, pending, 'cancelled', restore);
   return { conversationId: id, requestId: pending.id, deviceId: pending.deviceId };
 }
+
+/** The settings key prefix of the turns a conversation brought to the cloud and has not run yet. */
+export const HANDOFF_QUEUE_PREFIX = 'handoff:queue:';
 
 /**
  * A restored backup cancels every move back it recorded unfinished, within the caller's
@@ -141,6 +145,13 @@ function portableStep(store: Store, id: string, ledger: string) {
   return { ledger, plan: { todos: plannedSteps, plannedSteps, ledgerChars: ledger.length } };
 }
 
+/** A run that ended with no worker left, as one stopped while it waited, is interrupted in the moved ledger. */
+function endedLedger(store: Store, ledger: string): string {
+  const latest = latestRunRow(projectLedger({ ledgerText: ledger }).messages);
+  if (!latest || !UNFINISHED_RUN_STATES.has(latest.runState)) return ledger;
+  return ledger + JSON.stringify({ ...latest, runState: 'interrupted', runEndedAt: store.now() }) + '\n';
+}
+
 export function registerHandoffMethods(router: MethodRouter, store: Store, service: () => RunService, events: EventLog,
   changes: (id: string) => Promise<Changes>) {
   const finished = ({ conversationId }: { conversationId: string }) => {
@@ -155,14 +166,16 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     if (!meta) throw new RpcFailure(RpcErrorCode.notFound, 'Conversation not found');
     const jsonFile = (name: string) => JSON.parse(read(dir, name) ?? 'null');
     const currentLedger = read(dir, 'messages.jsonl') ?? '';
-    const step = preparing && service().activeRun(id) ? portableStep(store, id, currentLedger) : undefined;
-    const ledger = step?.ledger ?? currentLedger;
+    const active = service().activeRun(id);
+    const step = preparing && active ? portableStep(store, id, currentLedger) : undefined;
+    const held = store.db.prepare('SELECT 1 FROM settings WHERE key=?').get(heldRunKey(id));
+    const ledger = step?.ledger ?? (preparing && !active && !held ? endedLedger(store, currentLedger) : currentLedger);
     const snapshot = read(dir, 'stream-snapshot.json');
     const { messages } = projectLedger({ ledgerText: ledger, snapshotText: snapshot });
     // A conversation a computer gave back to the cloud has no run settings: it takes those a new
     // task gets now, in its package and in the index entry of its copies alike.
     const permissionMode = meta.permissionMode ?? service().defaultRunSettings({ permissionMode: true, model: false })?.permissionMode;
-    if (permissionMode === undefined) throw new RpcFailure(RpcErrorCode.requestConflict, 'No computer has synced the run settings yet');
+    if (permissionMode === undefined) throw new RetryableRpcFailure(RpcErrorCode.requestConflict, 'No computer has synced the run settings yet');
     const storedIndex = jsonFile('index.json');
     const entry = { ...(storedIndex && conversationEntry(id, storedIndex)), ...meta, permissionMode,
       messageCount: messages.length, lastUserMessageAt: lastUserMessageAt(messages) ?? null };
@@ -254,10 +267,7 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     const ledger = packet.files['messages.jsonl'];
     if (projectLedger({ ledgerText: ledger, snapshotText: null }).corruptCount) throw new RpcFailure(RpcErrorCode.invalidParams, 'Invalid conversation ledger');
     if (uploadId) {
-      rejectReservedConversationId(uploadId);
-      const claim = store.db.prepare("UPDATE uploads SET target_id=? WHERE id=? AND device_id=? AND state='committed' AND target_id IS NULL")
-        .run(id, uploadId, device.deviceId);
-      if (!claim.changes) throw new RpcFailure(RpcErrorCode.invalidParams, 'Upload unavailable');
+      if (!takeUpload(store, device.deviceId, uploadId, id)) throw new RpcFailure(RpcErrorCode.invalidParams, 'Upload unavailable');
     } else makeDirectory(workspaceDirectory(store.dataDir, 'empty', id));
     const dir = conversationDirectory(store.dataDir, id);
     makeDirectory(dir, 0o700);
@@ -492,6 +502,7 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     // A place the restored backup holds, in the cloud or on any computer: the first computer
     // that asks takes the conversation, and the cloud's run of it stops.
     service().reclaimConversation(id);
+    if (row.location === 'cloud') store.afterCommit(() => events.viewers.end(id));
     // The conversation keeps its time through the run's stop: the computer's index replaces the
     // restored one with its next mirror, which starts from the first line without a cursor.
     store.db.prepare(`UPDATE conversations SET location='device',location_epoch=${DATA_EPOCH_SQL},device_id=?,updated_at=? WHERE id=?`)

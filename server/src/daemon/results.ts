@@ -64,6 +64,7 @@ const byPath = (left: { path: string }, right: { path: string }) => (left.path <
 export async function listFolder(root: string): Promise<FolderListing> {
   const entries = new Map<string, FolderEntry>();
   const excluded: HeldBack[] = [];
+  const links = new Set<string>();
   async function walk(folders: string[], prefix: string): Promise<void> {
     const listed = new Map(heldEntries(root, folders).map((entry) => [entry.name, entry]));
     const spellings = new Map<string, string[]>();
@@ -85,6 +86,7 @@ export async function listFolder(root: string): Promise<FolderListing> {
       const { name, stat, target } = listed.get(names[0])!;
       if (stat.isDirectory()) await walk([...folders, name], path);
       else if (stat.isSymbolicLink() && target !== undefined) {
+        links.add(path);
         const size = Buffer.byteLength(target);
         const sha256 = createHash('sha256').update(target).digest('hex');
         const link = { path, kind: 'created', size, newSha256: sha256, executable: false, linkTarget: target };
@@ -101,7 +103,30 @@ export async function listFolder(root: string): Promise<FolderListing> {
     }
   }
   await walk([], '');
+  const linkKeys = new Set([...links].map(portablePathKey));
+  for (const [path, entry] of entries) {
+    if (entry.kind === 'symlink' && throughLink(path, entry.linkTarget!, linkKeys)) {
+      entries.delete(path);
+      excluded.push({ path, reason: 'linkOutside' });
+    }
+  }
   return { entries, excluded: excluded.sort(byPath) };
+}
+
+/**
+ * Whether a link's target goes through another link of the folder on its way: there it continues
+ * from where that link points, which its own text does not show (`p -> .` and `q -> p/..` reach
+ * the folder's parent), so such a link is held back as one out of the folder. Names compare by
+ * `portablePathKey`, as a computer whose disk ignores case and Unicode form finds them.
+ */
+function throughLink(path: string, target: string, links: ReadonlySet<string>): boolean {
+  const at = path.split('/').slice(0, -1).map(portablePathKey);
+  const parts = target.split('/').filter((part) => part !== '' && part !== '.');
+  return parts.slice(0, -1).some((part) => {
+    if (part === '..') at.pop();
+    else at.push(portablePathKey(part));
+    return part !== '..' && links.has(at.join('/'));
+  });
 }
 
 /** An entry of a folder as it stood when it was listed: its name on disk, what it is and, for a link, its target. */

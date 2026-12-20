@@ -11,7 +11,10 @@
 const { createHash, randomBytes, randomUUID } = require('node:crypto');
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { CHUNK_BYTES, OPEN_SOURCE, assertSourcePath, linkStaysInFolder, scanFolder, verifyOpenedSource } = require('./scanWorker.cjs');
+const {
+  CHUNK_BYTES, OPEN_SOURCE, assertSourcePath, linkPassesThroughLink, linkStaysInFolder, scanFolder, verifyOpenedSource,
+} = require('./scanWorker.cjs');
+const { assertAllowed } = require('../fsHost.cjs');
 const { folderIdentity, sameFolderIdentity } = require('./folderIdentity.cjs');
 const { placeCopy } = require('./writeBackCopies.cjs');
 
@@ -289,6 +292,7 @@ function createNativePublisher(createNativeFileSession) {
  *   pairedServerId: () => string | null,
  *   chooseFolder: (title?: string) => Promise<string | null>,
  *   copies: ReturnType<typeof import('./writeBackCopies.cjs').createWriteBackCopies>,
+ *   picked: ReturnType<typeof import('./pickedLocations.cjs').createPickedLocations>,
  *   platform?: string,
  *   scan?: typeof scanFolder,
  *   onScanProgress?: (progress: { root: string, files: number, bytes: number }) => void,
@@ -297,7 +301,7 @@ function createNativePublisher(createNativeFileSession) {
  */
 function createTransferHost(options) {
   const {
-    dataDir, records, publisher, openBulk, pairedServerId, chooseFolder, copies, platform = process.platform, scan = scanFolder,
+    dataDir, records, publisher, openBulk, pairedServerId, chooseFolder, copies, picked, platform = process.platform, scan = scanFolder,
     onScanProgress = () => {}, clock = () => performance.now(),
   } = options;
   const ABSENT = { kind: 'absent' };
@@ -359,6 +363,13 @@ function createTransferHost(options) {
     return record;
   }
 
+  /** An upload record that may still be sent or changed: one being given up (`abandoning`) is only forgotten. */
+  function sendableUpload(server, clientRequestId) {
+    const record = uploadRecord(server, clientRequestId);
+    if (record.state === 'abandoning') throw hostError('invalid', 'The upload is being given up');
+    return record;
+  }
+
   function writeBackRecord(server, clientRequestId) {
     const record = records.get('writeBack', clientRequestId);
     if (!record || record.serverId !== server.serverId) throw hostError('invalid', 'Unknown cloud write-back');
@@ -366,6 +377,21 @@ function createTransferHost(options) {
   }
 
   /** The bytes of one chunk of the scanned folder or attachments, checked against the digest it had. */
+  /**
+   * Runs a step on a scanned file of `file`'s folder. A file that is gone, was renamed or became
+   * another kind of entry since the scan (`ENOENT`, `ENOTDIR`, `ELOOP` of a link opened without
+   * following it) asks for a new scan (`sourceChanged`); any other failure, a denied access
+   * included, stays as it is.
+   */
+  async function scannedSource(file, step) {
+    try {
+      return await step();
+    } catch (error) {
+      if (['ENOENT', 'ENOTDIR', 'ELOOP'].includes(error?.code)) throw hostError('sourceChanged', `${file.path} changed after it was read`);
+      throw error;
+    }
+  }
+
   async function readChunk(record, digest) {
     const { KEY_HEAD_BYTES, needsKeyHead } = exclusions();
     const located = schemas().uploadScans(record).flatMap((scan) => scan.files.map((file) => ({ scan, file })));
@@ -375,7 +401,7 @@ function createTransferHost(options) {
       if (file.kind !== 'file' || file.dev === undefined || file.ino === undefined) {
         throw hostError('sourceChanged', `${file.path} changed after it was read`);
       }
-      const realRoot = await fs.realpath(scan.root);
+      const realRoot = await scannedSource(file, () => fs.realpath(scan.root));
       if (!sameFolderIdentity(folderIdentity(realRoot), scan.identity)) {
         throw hostError('sourceChanged', `${file.path} changed after it was read`);
       }
@@ -385,10 +411,10 @@ function createTransferHost(options) {
       const offset = index * CHUNK_BYTES;
       const length = Math.min(CHUNK_BYTES, file.size - offset);
       const bytes = Buffer.alloc(length);
-      assertUploadLinkCount(await fs.lstat(target));
-      const handle = await fs.open(target, OPEN_SOURCE);
+      assertUploadLinkCount(await scannedSource(file, () => fs.lstat(target)));
+      const handle = await scannedSource(file, () => fs.open(target, OPEN_SOURCE));
       try {
-        const stat = await verifyOpenedSource(target, handle, file);
+        const stat = await scannedSource(file, () => verifyOpenedSource(target, handle, file));
         if (!keyFile) {
           assertSourceAllowed(relative, file.path, stat);
         } else if (index > 0) {
@@ -424,7 +450,7 @@ function createTransferHost(options) {
   }
 
   async function sendChunk(server, request) {
-    const record = uploadRecord(server, request.clientRequestId);
+    const record = sendableUpload(server, request.clientRequestId);
     const digest = sha256Of(request.chunkSha256);
     const header = protocol().bulkHeaderSchema.parse(request.header);
     if (header.kind !== 'upload') throw hostError('invalid', 'Invalid upload header');
@@ -760,12 +786,17 @@ function createTransferHost(options) {
     throw hostError('blocked', 'No free name for the cloud copy');
   }
 
-  /** The link counterpart of `place`; a link never overwrites a name either. */
+  /**
+   * The link counterpart of `place`; a link never overwrites a name either. A link that would
+   * lead through a link of this folder (one made here since the upload) is left in the cloud:
+   * `{ placed: false, left: 'linkThroughLink' }`, and the other results are still written.
+   */
   async function placeLink(root, request, turn) {
     const relative = relativePath(request.path);
     const target = request.linkTarget;
     if (typeof target !== 'string' || !linkStaysInFolder(relative, target)) throw hostError('invalid', 'The link leaves the folder');
     const directory = await parentInside(root, relative, true);
+    if (await linkPassesThroughLink(directory, target)) return { placed: false, left: 'linkThroughLink' };
     const name = (await diskName(directory, path.basename(relative))) ?? path.basename(relative);
     const link = { kind: 'symlink', linkTarget: target, sha256: linkDigest(target) };
     const create = async (candidate) => {
@@ -1028,7 +1059,33 @@ function createTransferHost(options) {
     return scan(root, { platform, onProgress: (progress) => onScanProgress({ root, ...progress }) });
   }
 
+  /**
+   * The folders and files of `action` that come from the renderer: those it names, and the folder
+   * an upload it prepared registers for write-back.
+   */
+  function rendererPaths(action, request, server) {
+    switch (action) {
+      case 'upload.scan': return [request.root];
+      case 'upload.prepare': return [
+        ...(request.root === null ? [] : [request.root]),
+        ...(Array.isArray(request.attachments) ? request.attachments.map((attachment) => attachment?.source) : []),
+      ];
+      case 'file.describe': return [request.path];
+      case 'upload.created':
+      case 'upload.renew': {
+        const { scan } = uploadRecord(server, request.clientRequestId);
+        return scan === null ? [] : [scan.root];
+      }
+      default: return [];
+    }
+  }
+
   async function dispatch(action, request, server) {
+    // What the renderer names stays within its own file access or what the person picked in an
+    // open dialog, which both keep out the main process's private folders (`fsHost.assertAllowed`).
+    const named = rendererPaths(action, request, server);
+    const pickedLocations = named.length === 0 ? [] : picked.list();
+    for (const item of named) assertAllowed(absoluteFolder(item), { picked: pickedLocations });
     if (action.startsWith('writeBack.')) await recoverLeftovers();
     switch (action) {
       // The preview before sending: what would be sent, with nothing kept to resume.
@@ -1041,7 +1098,13 @@ function createTransferHost(options) {
         const task = cloudTaskRequestSchema.parse(request.task);
         const attachments = request.attachments ?? [];
         if (!Array.isArray(attachments)) throw hostError('invalid', 'Invalid attachments');
-        if (root === null && attachments.length === 0) throw hostError('invalid', 'An upload needs a folder or attachments');
+        // A task that sends nothing names its workspace, and holds neither a folder nor attachments.
+        const workspace = request.workspace === undefined ? undefined : uploadRecordSchema.shape.workspace.parse(request.workspace);
+        if (workspace !== undefined && (root !== null || attachments.length > 0 || request.handoffConversationId !== undefined
+          || request.attachmentConversationId !== undefined)) throw hostError('invalid', 'A task without an upload sends nothing');
+        if (workspace === undefined && root === null && attachments.length === 0) throw hostError('invalid', 'An upload needs a folder or attachments');
+        const sender = uploadRecordSchema.pick({ localConversationId: true, messageId: true })
+          .parse({ localConversationId: request.localConversationId, messageId: request.messageId });
         const attachmentGroup = request.attachmentGroup;
         const attachmentConversationId = request.attachmentConversationId;
         if (attachmentConversationId !== undefined) conversationFolder(attachmentConversationId);
@@ -1060,6 +1123,9 @@ function createTransferHost(options) {
           }
           return records.put(uploadRecordSchema.parse({
             kind: 'upload', clientRequestId, serverId: server.serverId, scan: scanned, ...(staged ? { attachments: staged } : {}), task,
+            ...(workspace !== undefined && { workspace }),
+            ...(sender.localConversationId !== undefined && { localConversationId: sender.localConversationId }),
+            ...(sender.messageId !== undefined && { messageId: sender.messageId }),
             ...(request.handoffConversationId !== undefined && { handoffConversationId: request.handoffConversationId }),
             ...(attachmentConversationId !== undefined && { attachmentConversationId }),
             commitRequestId: randomUUID(), createRequestId: randomUUID(), putRequestIds: {}, uploadId: null, confirmed: [], state: 'uploading',
@@ -1073,10 +1139,46 @@ function createTransferHost(options) {
           throw error;
         }
       }
+      case 'upload.renew': {
+        // A file of the folder changed after the scan: the upload starts over from a new scan under
+        // a new request the server has not seen, with the attachments it already copied.
+        const { uploadRecordSchema } = schemas();
+        const old = sendableUpload(server, request.clientRequestId);
+        if (old.scan === null) throw hostError('invalid', 'An upload without a folder has no folder to read again');
+        // A task may exist for the committed folder: a new request would start a second one.
+        if (old.creating) throw hostError('invalid', 'The task of this upload was asked for already');
+        const scanned = await scanRoot(absoluteFolder(old.scan.root));
+        if (old.attachments) {
+          const { portablePathKey } = protocol();
+          const taken = new Set(scanned.files.map((file) => portablePathKey(file.path)));
+          if (old.attachments.files.some((file) => taken.has(portablePathKey(file.path)))) {
+            throw hostError('invalid', 'The folder already holds a file where an attachment goes');
+          }
+        }
+        const clientRequestId = randomUUID();
+        if (old.attachments) await fs.rename(attachmentRoot(old.clientRequestId), attachmentRoot(clientRequestId));
+        // The old upload stays, only to be given up, until the server has removed what it kept of
+        // it (`abortUpload`): it holds one of this computer's places for unfinished uploads there.
+        records.put({ ...old, state: 'abandoning' });
+        meters.delete(old.clientRequestId);
+        return records.put(uploadRecordSchema.parse({
+          kind: 'upload', clientRequestId, serverId: server.serverId, scan: scanned,
+          ...(old.attachments ? { attachments: { ...old.attachments, root: attachmentRoot(clientRequestId) } } : {}),
+          task: old.task,
+          ...(old.localConversationId !== undefined && { localConversationId: old.localConversationId }),
+          ...(old.messageId !== undefined && { messageId: old.messageId }),
+          ...(old.handoffConversationId !== undefined && { handoffConversationId: old.handoffConversationId }),
+          ...(old.attachmentConversationId !== undefined && { attachmentConversationId: old.attachmentConversationId }),
+          commitRequestId: randomUUID(), createRequestId: randomUUID(), putRequestIds: {}, uploadId: null, confirmed: [], state: 'uploading',
+        }));
+      }
       case 'upload.list': return records.list('upload', server.serverId);
       case 'upload.update': {
-        const record = uploadRecord(server, request.clientRequestId);
-        return records.put({ ...record, ...schemas().uploadPatchSchema.parse(request.patch) });
+        const record = sendableUpload(server, request.clientRequestId);
+        const next = { ...record, ...schemas().uploadPatchSchema.parse(request.patch) };
+        // A task asked for and now given up keeps the request that gives it up (`tasks.abandonCreate`).
+        if (next.state === 'abandoning' && next.creating) next.abandonRequestId = randomUUID();
+        return records.put(next);
       }
       case 'upload.chunk': return overBulk(() => sendChunk(server, request));
       case 'upload.forget': {
@@ -1088,7 +1190,7 @@ function createTransferHost(options) {
       }
       case 'upload.created': {
         // The task exists: its results may come back into the folder this computer sent, if it sent one.
-        const record = uploadRecord(server, request.clientRequestId);
+        const record = sendableUpload(server, request.clientRequestId);
         const conversationId = conversationFolder(request.conversationId);
         if (record.scan !== null) records.setFolder(server.serverId, conversationId, absoluteFolder(record.scan.root), record.scan.identity);
         records.remove('upload', record.clientRequestId);

@@ -3,6 +3,7 @@ import { parseArgs } from 'node:util';
 import { resolve } from 'node:path';
 import QRCode from 'qrcode';
 import { DEFAULT_ADMIN_SOCKET, WORKER_FILENAME, daemonOptionsFrom, startDaemon } from '../daemon/main';
+import { IDEMPOTENCY_TTL_MS } from '../link/idempotency';
 import { adminCall, AdminUnavailableError } from './adminClient';
 
 declare const __ABU_SERVER_VERSION__: string;
@@ -140,6 +141,12 @@ export async function main(argv: string[]): Promise<number> {
         result = await adminCall(socket, 'backup.restore', { file: resolve(argument), identity: input.trim() });
       } else break;
       process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+      if (command === 'backup' && sub === 'create') {
+        // A manual backup stays on the server only as long as its answer is kept (`pruneManualBackups`).
+        // The note goes to standard error, so standard output stays one JSON document for scripts.
+        const hours = IDEMPOTENCY_TTL_MS / 3_600_000;
+        process.stderr.write(`备份文件保存在 ${(result as { path: string }).path}。服务器会在 ${hours} 小时后删除这份文件，请在那之前把它复制到别的地方。\n`);
+      }
       return 0;
     }
     case 'config': {

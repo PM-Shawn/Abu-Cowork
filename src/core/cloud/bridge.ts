@@ -4,8 +4,8 @@
  * live in the main process; this module adapts them to the interfaces of `client.ts` and
  * `pairing.ts`.
  */
-import { CloudDisconnectedError, type CloudLink, type CloudTransport, type CursorStorage, type PairedServer } from './client';
-import type { BulkHeader, CompatibilityResult, ScreencastFrameHeaderSchema } from '@abu/protocol';
+import { CloudDisconnectedError, CloudRpcError, type CloudLink, type CloudTransport, type CursorStorage, type PairedServer } from './client';
+import { RpcErrorCode, type BulkHeader, type CompatibilityResult, type ScreencastFrameHeaderSchema } from '@abu/protocol';
 import type { z } from 'zod';
 import { getI18n } from '@/i18n';
 import { useToastStore } from '@/stores/toastStore';
@@ -26,7 +26,7 @@ export type CloudAction =
   | 'takeover.open' | 'takeover.close'
   | 'library.snapshot' | 'library.apply' | 'migration.read' | 'migration.save'
   | 'upload.scan' | 'upload.speed' | 'upload.speedTest'
-  | 'upload.prepare' | 'upload.list' | 'upload.update' | 'upload.chunk' | 'upload.forget' | 'upload.created'
+  | 'upload.prepare' | 'upload.renew' | 'upload.list' | 'upload.update' | 'upload.chunk' | 'upload.forget' | 'upload.created'
   | 'writeBack.folder' | 'writeBack.list' | 'writeBack.save' | 'writeBack.forget' | 'writeBack.chooseFolder' | 'writeBack.inspect' | 'writeBack.download'
   | 'writeBack.cached' | 'writeBack.releaseDownload'
   | 'writeBack.place' | 'writeBack.link' | 'writeBack.remove' | 'file.describe' | 'file.send' | 'file.chooseFolder' | 'file.save'
@@ -62,9 +62,15 @@ export class CloudHostError extends Error {
   }
 }
 
-/** The connection could not be made or ended (`electron/cloud/linkHost.cjs` codes). */
+/**
+ * The connection could not be made or ended (`electron/cloud/linkHost.cjs` codes), or the server
+ * answered `maintenance`: it is backing up, restoring, updating or stopping, carried out nothing of
+ * the request and ends the connection once it is done. Either way what this computer keeps for the
+ * request stays, and the next connection sends it again.
+ */
 export function isConnectionLoss(error: unknown): boolean {
   if (error instanceof CloudDisconnectedError) return true;
+  if (error instanceof CloudRpcError && error.code === RpcErrorCode.maintenance) return true;
   return error instanceof CloudHostError && (error.code === 'unreachable' || error.code === 'closed');
 }
 

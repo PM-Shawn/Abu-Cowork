@@ -1,16 +1,18 @@
 // @vitest-environment happy-dom
 /// <reference types="@testing-library/jest-dom" />
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { RpcErrorCode } from '@abu/protocol';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { events, methods, RpcErrorCode } from '@abu/protocol';
 import { DesignSystemProvider } from '@/components/ds/provider';
+import { noteComposerDraft } from '@/components/chat/composerActivity';
 import { CloudDisconnectedError, CloudRpcError } from '@/core/cloud/client';
 import { cloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
 import { TextField } from '@/components/ds/text-field';
 import { getI18n, setLanguage } from '@/i18n';
 import { useCloudTaskStore, type CloudWaitingFor } from '@/stores/cloudTaskStore';
 import { useToastStore } from '@/stores/toastStore';
-import { keepClosingLayersOnScreen, passSettleInterval } from '@/test/dsWindows';
+import { passSettleInterval } from '@/test/dsWindows';
 import CloudTaskStatus from './CloudTaskStatusCard';
 import CloudNeedsActionSection from './CloudNeedsActionSection';
 
@@ -21,9 +23,9 @@ const connected: CloudSnapshot = {
 
 const question = {
   header: '格式', question: '使用哪种格式？', multiSelect: false,
-  options: [{ label: 'PDF', description: '方便打印' }, { label: 'Word' }],
+  options: [{ label: 'PDF', description: '方便打印' }, { label: 'Word', description: '方便编辑' }],
 };
-const outcome = { userText: '提交订单 123' };
+const outcome = { toolName: 'submit_order', userText: '提交订单 123', summary: '提交订单 123' };
 const handled = new CloudRpcError(RpcErrorCode.alreadyHandled, 'alreadyHandled');
 const request = { clientRequestId: expect.any(String), revision: 0 };
 
@@ -39,8 +41,11 @@ function pendingReply() {
 }
 
 function waitForItem(waitingFor: CloudWaitingFor, pendingDetail: Record<string, unknown>, pendingRevision = 0) {
+  const event = events['run.state'].parse({ conversationId: 'cloud', state: 'waiting', waitingFor,
+    pending: { id: 'item', revision: pendingRevision, detail: pendingDetail } });
   act(() => useCloudTaskStore.getState().applyRunState({
-    conversationId: 'cloud', state: 'waiting', waitingFor, pendingId: 'item', pendingRevision, pendingDetail,
+    conversationId: event.conversationId, state: event.state, waitingFor: event.waitingFor,
+    pendingId: event.pending?.id, pendingRevision: event.pending?.revision, pendingDetail: event.pending?.detail,
   }));
 }
 
@@ -53,6 +58,13 @@ function show() {
 }
 
 const button = (name: string | RegExp) => screen.getByRole('button', { name });
+const card = () => screen.getByRole('group', { name: '等你确认' });
+async function confirmRetry() {
+  const dialog = screen.getByRole('alertdialog', { name: '确定再做一次？' });
+  expect(dialog).toHaveTextContent('重复');
+  passSettleInterval();
+  await act(async () => { fireEvent.click(within(dialog).getByRole('button', { name: '再做一次' }), { detail: 1 }); });
+}
 async function press(name: string | RegExp) {
   await act(async () => { fireEvent.click(button(name), { detail: 1 }); });
 }
@@ -66,6 +78,7 @@ describe('cloud conversation waits', () => {
     vi.spyOn(cloudConnection, 'call').mockResolvedValue({ ok: true });
   });
   afterEach(() => {
+    noteComposerDraft(screen, false);
     cleanup();
     vi.restoreAllMocks();
     vi.useRealTimers();
@@ -74,7 +87,7 @@ describe('cloud conversation waits', () => {
     setLanguage('system');
   });
 
-  it('closes on disconnect without answering and waits for the new list before reopening', async () => {
+  it('keeps the command offline and waits for the new list before accepting a decision', async () => {
     let notify!: () => void;
     vi.spyOn(cloudConnection, 'subscribe').mockImplementation((listener) => {
       notify = listener;
@@ -90,20 +103,34 @@ describe('cloud conversation waits', () => {
       <CloudNeedsActionSection activeConversationId="local" onSelect={vi.fn()} />
       <CloudTaskStatus conversationId="local" onRunHere={vi.fn()} />
     </DesignSystemProvider>);
-    expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+    expect(card()).toHaveTextContent('ls');
+    expect(button('拒绝')).toHaveFocus();
     const reconnect = { ...connected, revision: 2 };
-    for (const snapshot of [{ ...connected, status: 'offline' as const }, reconnect]) {
+    for (const [snapshot, hint] of [
+      [{ ...connected, status: 'offline' }, '服务器没有在线，连上后可确认'],
+      [{ ...connected, status: 'connecting' }, '正在连接…'],
+      [reconnect, '正在读取请求…'],
+    ] as const) {
       vi.mocked(cloudConnection.getSnapshot).mockReturnValue(snapshot);
       act(notify);
       expect(screen.queryByRole('alertdialog')).toBeNull();
-      expect(screen.getByTestId('cloud-task-status')).toHaveTextContent('等你确认');
+      expect(card()).toHaveTextContent(hint);
+      if (snapshot.status !== 'offline') expect(card()).not.toHaveTextContent('服务器没有在线');
+      expect(card()).toHaveTextContent('ls');
+      expect(button('拒绝')).toBeDisabled();
+      expect(button('允许这一次')).toBeDisabled();
+      expect(card()).toHaveFocus();
       expect(screen.getByTestId('cloud-needs-action-section')).toHaveTextContent('Report');
     }
     expect(cloudConnection.call).not.toHaveBeenCalled();
     act(() => state().setConversations(items, reconnect));
-    expect(screen.getByRole('alertdialog')).toBeInTheDocument();
+    expect(button('拒绝')).toBeEnabled();
+    expect(button('拒绝')).toHaveFocus();
     fireEvent.keyDown(button('拒绝'), { key: 'Escape', code: 'Escape' });
     await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(cloudConnection.call).not.toHaveBeenCalled();
+    passSettleInterval();
+    await press('拒绝');
     expect(cloudConnection.call).toHaveBeenCalledExactlyOnceWith('approvals.decide', expect.objectContaining({ allow: false }));
   });
 
@@ -118,34 +145,25 @@ describe('cloud conversation waits', () => {
     expect(useToastStore.getState().toasts.at(-1)?.title).toBe(getI18n().cloud.serverOffline);
   });
 
-  it('finishes the first approval fade before settling the next approval', async () => {
-    keepClosingLayersOnScreen();
+  it('settles a replacement approval independently and ignores the retired controls', async () => {
     waitForItem('approval', { command: 'ls' });
     show();
-    const old = screen.getByRole('alertdialog');
-    const approve = button('批准');
+    const old = card();
+    const approve = button('允许这一次');
     act(() => useCloudTaskStore.getState().applyRunState({
       conversationId: 'cloud', state: 'waiting', waitingFor: 'approval',
       pendingId: 'next', pendingRevision: 0, pendingDetail: { command: 'pwd' },
     }));
-    expect(old).toBeInTheDocument();
-    expect(old).toHaveAttribute('data-state', 'closed');
-    expect(old).toHaveTextContent('ls');
-    expect(screen.queryByText('pwd')).toBeNull();
     fireEvent.click(approve);
     expect(cloudConnection.call).not.toHaveBeenCalled();
-    const ended = new Event('animationend', { bubbles: true });
-    Object.defineProperty(ended, 'animationName', { value: 'exit' });
-    act(() => { old.dispatchEvent(ended); });
-    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
     expect(old).not.toBeInTheDocument();
-    expect(screen.getByRole('alertdialog')).toHaveTextContent('pwd');
-    expect(screen.getByRole('alertdialog')).toHaveAttribute('data-ds-settling');
+    expect(card()).toHaveTextContent('pwd');
+    expect(card()).toHaveAttribute('data-ds-settling');
     expect(button('拒绝')).toHaveFocus();
-    await press('批准');
+    await press('允许这一次');
     expect(cloudConnection.call).not.toHaveBeenCalled();
     passSettleInterval();
-    await press('批准');
+    await press('允许这一次');
     expect(cloudConnection.call).toHaveBeenCalledExactlyOnceWith('approvals.decide', expect.objectContaining({ approvalId: 'next' }));
   });
 
@@ -192,34 +210,38 @@ describe('cloud conversation waits', () => {
     expect(state().conversations.cloud.pendingResponse).toBeUndefined();
     const current = pendingReply();
     passSettleInterval();
-    await press('批准');
+    await press('允许这一次');
     await act(async () => {
       if (reply === 'success') old.resolve({ ok: true });
       else old.reject(reply === 'handled' ? handled : new CloudDisconnectedError());
     });
     expect(state().conversations.cloud.pendingResponse).toBe('busy');
-    expect(screen.getByRole('alertdialog')).toHaveAttribute('data-state', 'open');
+    expect(card()).toHaveTextContent('ls');
     expect(useToastStore.getState().toasts).toHaveLength(0);
     await act(async () => current.resolve({ ok: true }));
     expect(state().conversations.cloud.pendingResponse).toBe('handled');
   });
 
-  it.each(['reply', 'event'])('keeps the busy close control and fades the approval on %s', async (completion) => {
-    keepClosingLayersOnScreen();
+  it.each(['reply', 'event'])('indicates only the delayed decision and returns focus on %s', async (completion) => {
     const response = pendingReply();
     waitForItem('approval', { command: 'ls' });
     show();
-    const close = button(getI18n().common.close);
-    const approve = button('批准');
-    close.focus();
-    await press(getI18n().common.close);
-    expect(close).toHaveFocus();
-    expect(close).toHaveAttribute('aria-disabled', 'true');
+    expect(screen.queryByRole('button', { name: getI18n().common.close })).toBeNull();
+    const deny = button('拒绝');
+    const approve = button('允许这一次');
+    await press('拒绝');
+    expect(deny).toHaveFocus();
+    expect(deny).toHaveAttribute('aria-disabled', 'true');
+    act(() => vi.advanceTimersByTime(299));
+    expect(card().querySelector('[data-ds-spinner]')).toBeNull();
+    act(() => vi.advanceTimersByTime(1));
+    expect(deny.querySelector('[data-ds-spinner]')).toBeInTheDocument();
+    expect(approve.querySelector('[data-ds-spinner]')).toBeNull();
     if (completion === 'event') act(() => useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud', state: 'running' }));
     await act(async () => response.resolve({ ok: true }));
-    expect(document.querySelector('[role="alertdialog"][data-state="closed"]')).toHaveTextContent('ls');
+    expect(screen.getByRole('textbox')).toHaveFocus();
     fireEvent.click(approve);
-    fireEvent.click(close);
+    fireEvent.click(deny);
     expect(cloudConnection.call).toHaveBeenCalledExactlyOnceWith('approvals.decide', expect.objectContaining({ allow: false }));
   });
 
@@ -229,18 +251,187 @@ describe('cloud conversation waits', () => {
     const name = kind === 'question' ? /PDF/ : '停止任务';
     button(name).focus();
     await press(name);
+    if (kind === 'question') await press(getI18n().userQuestion.submitButton);
     expect(screen.getByRole('textbox')).toHaveFocus();
   });
 
-  it.each([['批准', true], ['拒绝', false]] as const)('shows the action and target and sends %s', async (name, allow) => {
-    waitForItem('approval', { summary: '删除草稿', command: 'rm draft.txt', reason: '清理目录' });
+  it.each([['允许这一次', true], ['拒绝', false]] as const)('shows the action and target and sends %s', async (name, allow) => {
+    waitForItem('approval', { summary: '删除草稿', command: 'rm -f draft.txt', cwd: '/work', reason: '清理目录' });
     show();
-    const dialog = screen.getByRole('alertdialog', { name: '等你确认' });
+    const dialog = card();
+    expect(dialog).toHaveTextContent('危险操作确认');
+    expect(dialog).toHaveTextContent('清理目录');
+    expect(dialog).toHaveTextContent('/work');
     expect(dialog).toHaveTextContent('删除草稿');
-    expect(dialog).toHaveTextContent('rm draft.txt');
+    expect(dialog.querySelector('pre code')).toHaveTextContent('rm -f draft.txt');
     expect(button('拒绝')).toHaveFocus();
     await press(name);
     expect(cloudConnection.call).toHaveBeenCalledWith('approvals.decide', { ...request, approvalId: 'item', allow });
+  });
+
+  it('describes the risk of overwriting a file even without a command', () => {
+    waitForItem('approval', { toolName: 'write_file', path: '/report', overwrite: true });
+    show();
+    expect(card()).toHaveTextContent('危险操作确认');
+    expect(screen.getByRole('alert')).toHaveTextContent('覆盖');
+    expect(card()).not.toHaveTextContent('write_file');
+    expect(card().querySelector('pre code')).toHaveTextContent('/report');
+  });
+
+  it('keeps a device file path separate from the localized action', () => {
+    waitForItem('approval', { toolName: 'read_device_file', summary: '/notes' });
+    show();
+    expect(card()).toHaveTextContent('读取电脑上的文件');
+    expect(card().querySelector('pre code')).toHaveTextContent('/notes');
+    expect(card()).not.toHaveTextContent('read_device_file');
+  });
+
+  it('keeps the English device control label with a target', () => {
+    setLanguage('en-US');
+    waitForItem('approval', { toolName: 'computer', summary: 'computer', site: 'https://example.org' });
+    show();
+    expect(screen.getByText('Control this computer')).toBeVisible();
+  });
+
+  it.each([
+    ['tracker__close_issue', '在外部服务中执行操作'],
+    ['unknown_action', '在外部服务中执行操作'],
+    ['write_file', '写入文件'],
+  ])('names the step of an approval that carries only the tool %s', (toolName, label) => {
+    waitForItem('approval', { toolName, summary: toolName });
+    show();
+    expect(card()).toHaveTextContent(label);
+    expect(card()).not.toHaveTextContent(toolName);
+  });
+
+  it.each([
+    ['click', '点击网页上的内容', 'Click on the page'],
+    ['execute_js', '在网页上运行脚本', 'Run a script on the page'],
+    ['upload_file', '上传文件', 'Upload files'],
+    ['unknown', '在外部服务中执行操作', 'Perform an action in an external service'],
+  ])('names browser approval %s and identifies both sites', (name, chinese, english) => {
+    const toolName = 'abu-browser__' + name;
+    const site = 'https://frame.example';
+    const script = name === 'execute_js';
+    waitForItem('approval', { toolName, summary: toolName, site,
+      ...(script && { topSite: 'https://page.example', frameId: 'frame-123' }),
+      ...(name === 'upload_file' && { files: ['/report.pdf'] }) });
+    show();
+    expect(card()).toHaveTextContent(chinese);
+    expect(card()).not.toHaveTextContent(toolName);
+    expect(screen.getByText(site).parentElement!.parentElement).toHaveTextContent(script ? '脚本要操作的内嵌网页' : '网址');
+    if (script) {
+      expect(screen.getByText('https://page.example').parentElement!.parentElement).toHaveTextContent('当前打开的网页');
+      expect(card()).not.toHaveTextContent('frame-123');
+    }
+    if (name === 'upload_file') expect(card()).toHaveTextContent('/report.pdf');
+    act(() => setLanguage('en-US'));
+    expect(screen.getByText(english)).toBeVisible();
+  });
+
+  it('gives ten files one named keyboard scroll area separate from the decisions', () => {
+    vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(600);
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(160);
+    const files = Array.from({ length: 10 }, (_, i) => '/reports/report-' + i + '.pdf');
+    const toolName = 'abu-browser__upload_file';
+    waitForItem('approval', { toolName, summary: toolName, site: 'https://example.org', files });
+    show();
+    const area = screen.getAllByRole('group', { name: '等你确认' }).find(node => node.tabIndex === 0);
+    expect(area).toBeDefined();
+    for (const file of files) expect(area).toHaveTextContent(file);
+    expect(area).not.toContainElement(button('拒绝'));
+    expect(area).not.toContainElement(button('允许这一次'));
+  });
+
+  it.each(['outcome', 'approval'] as const)('keeps keyboard focus in %s details across reconnect', async waitingFor => {
+    const user = userEvent.setup({ delay: null });
+    vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(600);
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(160);
+    const userText = 'POST https://example.org/reports';
+    const detail = waitingFor === 'outcome' ? { toolName: 'http_fetch', userText, summary: userText }
+      : { toolName: 'run_command', command: 'ls', summary: 'ls' };
+    const { items } = methods['conversations.list'].result.parse({
+      items: [{ id: 'cloud', title: 'Report', location: 'cloud', locationCurrent: true, updatedAt: 1, contentRevision: 1,
+        status: 'waiting', waitingFor, pending: { id: 'item', revision: 0, detail } }],
+      deletedIds: [], deletedCursor: 0,
+    });
+    const state = useCloudTaskStore.getState;
+    state().setConversations(items, connected);
+    vi.mocked(cloudConnection.getSnapshot).mockReturnValue({ ...connected, status: 'offline' });
+    show();
+    const target = waitingFor === 'outcome' ? button('查看详细信息')
+      : screen.getAllByRole('group', { name: '等你确认' }).find(node => node.tabIndex === 0)!;
+    target.focus();
+    const reconnect = { ...connected, revision: 2 };
+    vi.mocked(cloudConnection.getSnapshot).mockReturnValue(reconnect);
+    act(() => state().setConversations(items, reconnect));
+    passSettleInterval();
+    expect.soft(target).toHaveFocus();
+    if (waitingFor === 'outcome') {
+      const enter = user.keyboard('{Enter}');
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      await enter;
+      expect.soft(screen.queryByText(userText)).toBeInTheDocument();
+    }
+    expect(cloudConnection.call).not.toHaveBeenCalled();
+    vi.mocked(cloudConnection.getSnapshot).mockReturnValue({ ...reconnect, status: 'offline' });
+    act(() => state().setConversations(items, reconnect));
+    expect(target).toHaveFocus();
+  });
+
+  it.each(['question', 'outcome'] as const)('holds the %s until this connection reads the wait', async (kind) => {
+    let notify!: () => void;
+    vi.spyOn(cloudConnection, 'subscribe').mockImplementation(listener => {
+      notify = listener;
+      return () => {};
+    });
+    const detail = kind === 'question' ? { payload: { questions: [question, { ...question, multiSelect: true }] } } : outcome;
+    const items = [{ id: 'cloud', title: 'Report', location: 'cloud', locationCurrent: true, updatedAt: 1, contentRevision: 1,
+      status: 'waiting', waitingFor: kind, pending: { id: 'item', revision: 0, detail } } as const];
+    const state = useCloudTaskStore.getState;
+    state().setConversations(items, connected);
+    show();
+    const q = getI18n().userQuestion;
+    if (kind === 'question') {
+      await press(/Word/);
+      passSettleInterval();
+      await press(/PDF/);
+      await press(/其他/);
+      fireEvent.change(screen.getByPlaceholderText(q.otherInputPlaceholder), { target: { value: 'CSV' } });
+      screen.getByPlaceholderText(q.otherInputPlaceholder).focus();
+    }
+    const reconnect = { ...connected, revision: 2 };
+    for (const snapshot of [{ ...connected, status: 'offline' as const }, reconnect]) {
+      vi.mocked(cloudConnection.getSnapshot).mockReturnValue(snapshot);
+      act(notify);
+      passSettleInterval();
+      if (kind === 'question') {
+        expect(screen.getByPlaceholderText(q.otherInputPlaceholder)).toHaveAttribute('readonly');
+        for (const label of [/Word/, /其他/, /跳过/, q.submitButton, q.prevQuestion]) {
+          expect(button(label)).toHaveAttribute('aria-disabled', 'true');
+          await press(label);
+        }
+        fireEvent.keyDown(button(/Word/), { key: 'Enter' });
+      } else {
+        for (const label of ['已经完成，继续', '再做一次', '停止任务']) expect(button(label)).toBeDisabled();
+      }
+      expect(screen.getByText(snapshot.status === 'offline' ? /服务器没有在线/ : '正在读取请求…')).toBeVisible();
+      expect(cloudConnection.call).not.toHaveBeenCalled();
+    }
+    act(() => state().setConversations(items, reconnect));
+    passSettleInterval();
+    if (kind === 'question') {
+      expect(screen.getByPlaceholderText(q.otherInputPlaceholder)).toHaveValue('CSV');
+      expect(screen.getByPlaceholderText(q.otherInputPlaceholder)).toHaveFocus();
+      await press(q.submitButton);
+      expect(cloudConnection.call).toHaveBeenCalledExactlyOnceWith('questions.answer', {
+        ...request, questionId: 'item', answer: JSON.stringify([['Word'], ['PDF', 'CSV']]),
+      });
+    } else {
+      expect(button('已经完成，继续')).toHaveFocus();
+      await press('已经完成，继续');
+      expect(cloudConnection.call).toHaveBeenCalledExactlyOnceWith('outcomes.resolve', { ...request, opId: 'item', choice: 'completed' });
+    }
   });
 
   it('shows and submits an approval from the conversation list alone', async () => {
@@ -250,13 +441,23 @@ describe('cloud conversation waits', () => {
       pending: { id: 'listed-approval', revision: 3, detail: { summary: '删除草稿', command: 'rm draft.txt' } },
     }]);
     show();
-    const dialog = screen.getByRole('alertdialog', { name: '等你确认' });
+    const dialog = card();
     expect(dialog).toHaveTextContent('删除草稿');
     expect(dialog).toHaveTextContent('rm draft.txt');
-    await press('批准');
+    await press('允许这一次');
     expect(cloudConnection.call).toHaveBeenCalledExactlyOnceWith('approvals.decide', {
       ...request, approvalId: 'listed-approval', revision: 3, allow: true,
     });
+  });
+
+  it.each([
+    [false, '↑↓ 移动 · Enter 选择 · 再按 Enter 提交'],
+    [true, '↑↓ 移动 · Enter 选中或取消 · Tab 移到「提交」后按 Enter'],
+  ] as const)('explains cloud keys for multiSelect=%s', (multiSelect, keys) => {
+    waitForItem('question', { payload: { questions: [{ ...question, multiSelect }] } });
+    render(<CloudTaskStatus conversationId="local" onRunHere={vi.fn()} composerAnswerRef={{ current: null }} />,
+      { wrapper: DesignSystemProvider });
+    expect(screen.getByText(/^↑↓/)).toHaveTextContent(keys + ' · 也可直接在下方输入并发送');
   });
 
   it('shows the question, description and options and sends one answer once', async () => {
@@ -265,6 +466,8 @@ describe('cloud conversation waits', () => {
     show();
     expect(screen.getByRole('group', { name: question.question })).toHaveTextContent('方便打印');
     await press(/PDF/);
+    expect(cloudConnection.call).not.toHaveBeenCalled();
+    await press(getI18n().userQuestion.submitButton);
     expect(button(/Word/)).toHaveAttribute('aria-disabled', 'true');
     await press(/Word/);
     expect(cloudConnection.call).toHaveBeenCalledExactlyOnceWith('questions.answer', { ...request, questionId: 'item', answer: 'PDF' });
@@ -300,17 +503,67 @@ describe('cloud conversation waits', () => {
     show();
     expect(screen.getByText('不确定这一步有没有完成')).toBeInTheDocument();
     expect(screen.getByText(outcome.userText)).toBeInTheDocument();
+    expect(screen.getByText(/已经做好的文件会保留/)).toBeInTheDocument();
+    expect(button('已经完成，继续')).toHaveFocus();
     await press(name);
+    if (choice === 'retry') {
+      expect(cloudConnection.call).not.toHaveBeenCalled();
+      await confirmRetry();
+    }
     expect(cloudConnection.call).toHaveBeenCalledExactlyOnceWith('outcomes.resolve', { ...request, opId: 'item', choice });
+  });
+
+  it('keeps a server request out of the summary and sends nothing on cancel', async () => {
+    const userText = 'POST https://example.org/reports';
+    waitForItem('outcome', { userText, toolName: 'http_fetch', summary: 'https://example.org/reports' });
+    show();
+    expect(screen.getByText('向外部网站提交数据')).toBeInTheDocument();
+    expect(screen.queryByText(/example.org/)).toBeNull();
+    await press('再做一次');
+    passSettleInterval();
+    await press('取消');
+    expect(button('再做一次')).toBeEnabled();
+    expect(cloudConnection.call).not.toHaveBeenCalled();
+  });
+
+  it('hides technical details and discards a retry for a replaced wait', async () => {
+    const userText = 'POST https://example.org/reports';
+    waitForItem('outcome', { toolName: 'http_fetch', userText, summary: '提交周报' });
+    show();
+    expect(screen.getByText('提交周报')).toBeInTheDocument();
+    expect(screen.getByText(/服务器刚才重启或中断/)).toBeInTheDocument();
+    expect(screen.queryByText(userText)).toBeNull();
+    await press('查看详细信息');
+    expect(screen.getByText(userText)).toBeInTheDocument();
+    await press('再做一次');
+    waitForItem('outcome', outcome, 1);
+    await confirmRetry();
+    expect(cloudConnection.call).not.toHaveBeenCalled();
+  });
+
+  it.each(['approval', 'outcome'] as const)('announces %s without taking focus from a draft', (kind) => {
+    const announce = vi.fn();
+    render(<DesignSystemProvider>
+      <TextField data-chat-composer="" defaultValue="draft" />
+      <CloudTaskStatus conversationId="local" onRunHere={vi.fn()} onArrivedWithoutFocus={announce} />
+    </DesignSystemProvider>);
+    const field = screen.getByRole('textbox');
+    noteComposerDraft(screen, true);
+    field.focus();
+    waitForItem(kind, kind === 'approval' ? { path: '/notes' } : outcome);
+    expect(field).toHaveFocus();
+    expect(announce).toHaveBeenCalledWith(expect.objectContaining({ question: expect.stringContaining(kind === 'approval' ? '/notes' : outcome.userText) }));
+    act(() => useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud', state: 'running' }));
+    expect(announce).toHaveBeenLastCalledWith(null);
   });
 
   it('blocks duplicate decisions and retires the handled card until a new revision', async () => {
     const result = pendingReply();
     waitForItem('approval', { summary: '访问网站', site: 'example.org' });
     show();
-    expect(screen.getByRole('alertdialog')).toHaveTextContent('example.org');
-    await press('批准');
-    expect(button('批准')).toHaveAttribute('aria-disabled', 'true');
+    expect(card()).toHaveTextContent('example.org');
+    await press('允许这一次');
+    expect(button('允许这一次')).toHaveAttribute('aria-disabled', 'true');
     await press('拒绝');
     expect(cloudConnection.call).toHaveBeenCalledTimes(1);
     await act(async () => result.reject(handled));
@@ -344,6 +597,7 @@ describe('cloud conversation waits', () => {
     waitForItem('outcome', outcome);
     show();
     await press('再做一次');
+    await confirmRetry();
     waitForItem('question', { payload: { questions: [question] } });
     await act(async () => result.reject(handled));
     expect(screen.getByText(question.question)).toBeInTheDocument();
@@ -351,12 +605,29 @@ describe('cloud conversation waits', () => {
     expect(useToastStore.getState().toasts.at(-1)?.title).toBe('已处理');
   });
 
-  it('reports a disconnect and lets the user try again', async () => {
+  it('reports a disconnect and waits for a fresh list before retrying', async () => {
+    let notify!: () => void;
+    vi.spyOn(cloudConnection, 'subscribe').mockImplementation(listener => {
+      notify = listener;
+      return () => {};
+    });
     vi.mocked(cloudConnection.call).mockRejectedValueOnce(new CloudDisconnectedError());
-    waitForItem('outcome', outcome);
+    const items = [{
+      id: 'cloud', title: 'Report', location: 'cloud', locationCurrent: true, updatedAt: 1, contentRevision: 1,
+      status: 'waiting', waitingFor: 'outcome', pending: { id: 'item', revision: 0, detail: outcome },
+    } as const];
+    useCloudTaskStore.getState().setConversations(items, connected);
     show();
     await press('停止任务');
     expect(useToastStore.getState().toasts.at(-1)?.title).toBe(getI18n().cloud.serverOffline);
+    expect(button('停止任务')).toBeDisabled();
+    const reconnect = { ...connected, revision: 2 };
+    vi.mocked(cloudConnection.getSnapshot).mockReturnValue(reconnect);
+    act(notify);
+    expect(screen.getByText('正在读取请求…')).toBeVisible();
+    expect(button('停止任务')).toBeDisabled();
+    act(() => useCloudTaskStore.getState().setConversations(items, reconnect));
+    passSettleInterval();
     await press('停止任务');
     expect(cloudConnection.call).toHaveBeenCalledTimes(2);
   });

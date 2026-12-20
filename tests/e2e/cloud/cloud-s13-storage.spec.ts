@@ -293,7 +293,7 @@ test.describe('S13 云端的占用空间和同时运行的任务', () => {
     await expect(row).toBeVisible({ timeout: TASK_TIMEOUT });
     await row.hover();
     await row.getByRole('button', { name: '更多操作' }).click();
-    await page.getByRole('menuitem', { name: '删除会话' }).click();
+    await page.getByRole('menuitem', { name: '删除对话' }).click();
     // A cloud conversation cannot be brought back: the delete asks first, by name.
     const question = page.getByRole('alertdialog', { name: '删除这个对话？' });
     await expect(question.getByText(/的结果和文件夹副本一起删除。$/)).toBeVisible({ timeout: 10_000 });

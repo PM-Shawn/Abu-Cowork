@@ -24,7 +24,7 @@ export interface MockRequest {
 
 export type MockReplyPlan =
   /** `chunks`: how many streamed deltas carry the text (default 2). */
-  | { kind: 'complete'; responseText: string; chunks?: number }
+  | { kind: 'complete'; responseText: string; chunks?: number; afterChunk?: (index: number) => Promise<void> }
   | {
       arguments: Record<string, unknown>;
       kind: 'tool-call';
@@ -216,7 +216,8 @@ export async function startOpenAiMock(
     // frame; preserve that ordering across the renderer's RAF token buffer.
     for (let start = 0; start < responseText.length; start += chunkLength) {
       res.write(sseChunk(responseText.slice(start, start + chunkLength), null));
-      await new Promise<void>((resolve) => setTimeout(resolve, 50));
+      if (replyPlan.afterChunk) await replyPlan.afterChunk(start / chunkLength);
+      else await new Promise<void>((resolve) => setTimeout(resolve, 50));
     }
     res.write(sseChunk('', 'stop'));
     res.end('data: [DONE]\n\n');

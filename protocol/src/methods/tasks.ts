@@ -1,5 +1,6 @@
 import { z } from 'zod';
-import { ack, base64, id, jsonObject, jsonValue, mutation, timestamp, transfer, uint } from './common.ts';
+import { liveEvent, watchResult } from '../liveOutput.ts';
+import { ack, base64, clientRequestId, id, jsonObject, jsonValue, mutation, timestamp, transfer, uint } from './common.ts';
 import { filePath } from './files.ts';
 
 export const permissionMode = z.enum(['standard', 'smart', 'autonomous']);
@@ -119,6 +120,7 @@ const conversationItem = z.strictObject({
 
 const toolCall = z.object({
   id, name: id, input: jsonObject, result: z.string().optional(), truncated: z.literal(true).optional(),
+  userConfirmed: z.literal(true).optional(),
 }).catchall(jsonValue);
 // Preserve ledger metadata and optional message fields across app versions.
 const lines = z.array(z.object({
@@ -142,6 +144,8 @@ const workspace = z.discriminatedUnion('kind', [
 const conversationMutation = mutation({ conversationId: id });
 
 export const taskMethods = {
+  'conversations.watch': { params: z.strictObject({ id }), result: watchResult },
+  'conversations.unwatch': { params: z.strictObject({}), result: ack },
   'conversations.list': {
     // `deletedSince`: the `deletedCursor` of an earlier answer under the same `dataEpoch`.
     params: z.strictObject({ deletedSince: uint.optional() }),
@@ -180,6 +184,10 @@ export const taskMethods = {
     // `queuePosition` is there while the task waits in the queue: the tasks ahead of it, 0 at its head.
     result: z.strictObject({ conversationId: id, queuePosition: uint.optional(), goal: conversationGoal.optional() }),
   },
+  // The computer gives up the `tasks.create` it sent with `clientRequestId` `createRequestId`:
+  // a task that request made is deleted as `conversations.delete` deletes one, and the request,
+  // arriving or sent again later, creates none (`createAbandoned`). Saying so again changes nothing.
+  'tasks.abandonCreate': { params: mutation({ createRequestId: clientRequestId }), result: ack },
   'tasks.send': {
     // `attachments`: files already in the task's folder under `.abu-attachments/<clientRequestId>/`
     // (`uploads.begin` with `conversationId`, or `cloudFolders.files.put`). A message carries words, attachments or both.
@@ -232,6 +240,7 @@ export const taskMethods = {
 export const notifyKind = z.enum(['done', 'action', 'failed', 'scheduleDone', 'retrying', 'goalStopped']);
 
 export const taskEvents = {
+  'conversation.output': liveEvent,
   'run.state': z.strictObject({
     conversationId: id,
     runId: id.optional(),

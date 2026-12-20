@@ -29,6 +29,7 @@ import { createTasks, registerTaskMethods } from './workspaces';
 import { openFileSession } from './testing/fileServer';
 import { LocalConnectorDriver, LocalEnvDriver } from './testing/localEnvDriver';
 import { mirrorConversation } from '@/core/cloud/conversationMirror';
+import { projectLedger } from '@/core/session/ledgerReader';
 import { answerQuestion } from './waits';
 
 const storageFault = vi.hoisted(() => ({ renameTarget: '' }));
@@ -955,6 +956,40 @@ it('returns a message whose run has not started', async () => {
   f.db.exec("INSERT INTO run_queue(run_id,enqueued_seq,enqueued_at) VALUES('first',1,1)");
   expect(await f.desk.client.call('tasks.stop', { conversationId: 'notes', clientRequestId: newRequestId() }))
     .toMatchObject({ queuedInputs: [{ id: 'first', text: 'First note', timestamp: 1 }] });
+});
+
+const movedRunState = async () => {
+  await f.requestReady(newRequestId());
+  const rows = f.db.prepare("SELECT data FROM handoff_packages WHERE conversation_id='notes' ORDER BY offset").all();
+  const { package: packet } = JSON.parse(Buffer.concat(rows.map(row => row.data as Uint8Array)).toString()) as { package: { files: Record<string, string> } };
+  return projectLedger({ ledgerText: packet.files['messages.jsonl'] }).messages.map(({ id, runState }) => ({ id, runState }));
+};
+
+it.each([
+  ['approval', 'suspended'], ['question', 'suspended'], ['localStep', 'suspended'],
+  ['login', 'running'], ['verification', 'running'], ['payment', 'running'], ['retry', 'running'],
+] as const)('moves a run that waits (%s) as unfinished, and as interrupted once the user stopped it', async (wait, runState) => {
+  writeFileSync(join(f.folder, 'messages.jsonl'), [
+    { id: 'earlier', role: 'user', timestamp: 1, content: 'Plan the week', loopId: 'old', runState: 'stoppedForHandoff' },
+    { id: 'original', role: 'user', timestamp: 2, content: 'Prepare a report', loopId: 'run', runState },
+    { id: 'reply', role: 'assistant', timestamp: 3, content: 'Reading the notes', loopId: 'run' },
+  ].map(message => JSON.stringify(message) + '\n').join(''));
+  const retry = wait === 'retry';
+  f.db.prepare("INSERT INTO runs(id,conversation_id,source,state,waiting_for,started_at) VALUES('run','notes','user',?,?,1)")
+    .run(retry ? 'queued' : 'waiting', retry ? null : wait);
+  if (retry) f.db.exec("INSERT INTO run_queue(run_id,enqueued_seq,enqueued_at) VALUES('run',1,1)");
+  else if (wait === 'question') {
+    f.db.exec("INSERT INTO questions(id,run_id,conversation_id,tool_use_id,prompt,revision,state,created_at) VALUES('wait','run','notes','call','{}',0,'pending',1)");
+  } else {
+    f.db.prepare("INSERT INTO approvals(id,run_id,conversation_id,tool_use_id,summary,detail,revision,state,created_at) VALUES('wait','run','notes','call','Wait',?,0,'pending',1)")
+      .run(JSON.stringify({ kind: wait }));
+  }
+  const earlier = { id: 'earlier', runState: 'stoppedForHandoff' };
+  const reply = { id: 'reply', runState: undefined };
+  expect(await movedRunState()).toEqual([earlier, { id: 'original', runState }, reply]);
+  // Stopping takes the move back as well; the next one carries the stop.
+  await f.desk.client.call('tasks.stop', { conversationId: 'notes', clientRequestId: newRequestId() });
+  expect(await movedRunState()).toEqual([earlier, { id: 'original', runState: 'interrupted' }, reply]);
 });
 
 it('returns the unstarted run before the remaining queue', async () => {

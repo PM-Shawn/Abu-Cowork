@@ -13,7 +13,7 @@ import { flushIndex, flushStreamSnapshots, flushWrites, loadIndex, loadMessages,
 import { createConversationPaths } from '@/core/session/conversationPaths';
 import { rendererConversationFs as fs } from '@/core/session/conversationFsRenderer';
 import { projectLedger } from '@/core/session/ledgerReader';
-import { ACTIVE_RUN_STATES } from '@/core/session/loadedMessageSanitizer';
+import { ACTIVE_RUN_STATES, latestRunRow, UNFINISHED_RUN_STATES } from '@/core/session/loadedMessageSanitizer';
 import { findHandoffRunSessions, runAgentLoopDispatched } from '@/core/agent/agentLoopRunner';
 import { getQueuedInputs, isUserInputQueuePaused, removeQueuedInput, restoreDequeuedUserInput, setQueueReadOnly } from '@/core/agent/userInputQueue';
 import { createLogger } from '@/core/logging/logger';
@@ -759,11 +759,9 @@ async function completeInstalled(id: string, move: InstalledMove) {
   };
   const remainingFrom = () => useHandoffStore.getState().installed[id]?.remainingFrom;
   // A paused desktop queue can belong to an earlier stop. The installed ledger keeps the
-  // current cloud run's user row active even when a step follows it.
-  if (remainingFrom() === undefined && isUserInputQueuePaused(id) && !details.armed && !details.queuedInputs.length) {
-    const latest = messages.slice().reverse().find(message => message.role === 'user' && message.runState !== undefined);
-    if (!ACTIVE_RUN_STATES.has(latest?.runState)) stopHandoffContinuation(id);
-  }
+  // current cloud run's user row unfinished even when a step follows it.
+  if (remainingFrom() === undefined && isUserInputQueuePaused(id) && !details.armed && !details.queuedInputs.length
+    && !UNFINISHED_RUN_STATES.has(latestRunRow(messages)?.runState)) stopHandoffContinuation(id);
   async function canContinueTurn(handoffMessageId: string, index: number): Promise<boolean> {
     const prior = messages.find(message => message.id === handoffMessageId);
     const pending = prior?.runId === handoffMessageId && (prior.runState === 'pending' ||

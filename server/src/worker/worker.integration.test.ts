@@ -13,6 +13,8 @@ import sharp from 'sharp';
 import { chromium } from 'playwright-core';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { createConversationPaths } from '@/core/session/conversationPaths';
+import { projectLedger } from '@/core/session/ledgerReader';
+import { latestRunRow } from '@/core/session/loadedMessageSanitizer';
 import { createBrowserPermissionConfig, emptyBrowserSiteRule, type BrowserPermissionConfig } from '@/core/permissions/browserPermissionConfig';
 import { WORKER_ERROR_CODES, type WorkerStartParams } from '@abu/protocol/worker';
 import { RpcErrorCode, liveEvent, watchResult } from '@abu/protocol';
@@ -4148,6 +4150,10 @@ document.getElementById('user').addEventListener('input', () => {
     expect(settled).toMatchObject({ stopReason: risk === 'high' ? 'suspended' : 'completed' });
     if (risk === 'critical') expect(toolResults(run.model.calls[2]).run_command).toContain('Review decision marker');
     if (risk === 'high') expect(requestsOf(attempt, 'wait.enter')).toMatchObject([{ kind: 'approval', detail: { reason: 'Review decision marker' } }]);
+    // A move back reads the state of the run from the saved messages.
+    const ledger = await fs.readFile(createConversationPaths(options.dataDir).messagesPath(options.start.conversationId), 'utf8');
+    const latest = latestRunRow(projectLedger({ ledgerText: ledger }).messages);
+    expect(latest?.runState).toBe(risk === 'high' ? 'suspended' : 'completed');
   }, 20_000);
 
   it('bundles no desktop store, component or window package', async () => {

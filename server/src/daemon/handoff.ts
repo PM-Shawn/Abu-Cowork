@@ -6,6 +6,7 @@ import { handoffPayload, methods, RpcErrorCode } from '@abu/protocol';
 import { z } from 'zod';
 import { sanitizeGoalState } from '@/core/goal/goalTypes';
 import { projectLedger } from '@/core/session/ledgerReader';
+import { latestRunRow, UNFINISHED_RUN_STATES } from '@/core/session/loadedMessageSanitizer';
 import { lastUserMessageAt } from '@/core/session/conversationActivity';
 import type { RuntimeLoopState } from '@/core/agent/runtimeContinuation';
 import type { EventLog } from '../link/events';
@@ -18,7 +19,7 @@ import type { RunService } from './runs';
 import { conversationDirectory, makeDirectory, RUN_STATE_FILENAME } from './runState';
 import { INCOMING, removeAfterCommit, renameAfterCommit, requireFinishedFileOps } from './fileOps';
 import { GOAL_FILENAME, readConversationGoal } from './goals';
-import { handoffCheckpoint, restoreHeldRun, stagedLedger } from './heldRuns';
+import { handoffCheckpoint, heldRunKey, restoreHeldRun, stagedLedger } from './heldRuns';
 import { checkMirrorQuota, conversationEntry, conversationFileSize, mirrorFitsQuota, mirrorStorageSize, PENDING_MIRROR_PREFIX, recordMirrorCursor, writeConversationFile } from './mirrors';
 import { rejectReservedConversationId, takeUpload, workspaceDirectory } from './workspaces';
 
@@ -144,6 +145,13 @@ function portableStep(store: Store, id: string, ledger: string) {
   return { ledger, plan: { todos: plannedSteps, plannedSteps, ledgerChars: ledger.length } };
 }
 
+/** A run that ended with no worker left, as one stopped while it waited, is interrupted in the moved ledger. */
+function endedLedger(store: Store, ledger: string): string {
+  const latest = latestRunRow(projectLedger({ ledgerText: ledger }).messages);
+  if (!latest || !UNFINISHED_RUN_STATES.has(latest.runState)) return ledger;
+  return ledger + JSON.stringify({ ...latest, runState: 'interrupted', runEndedAt: store.now() }) + '\n';
+}
+
 export function registerHandoffMethods(router: MethodRouter, store: Store, service: () => RunService, events: EventLog,
   changes: (id: string) => Promise<Changes>) {
   const finished = ({ conversationId }: { conversationId: string }) => {
@@ -158,8 +166,10 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     if (!meta) throw new RpcFailure(RpcErrorCode.notFound, 'Conversation not found');
     const jsonFile = (name: string) => JSON.parse(read(dir, name) ?? 'null');
     const currentLedger = read(dir, 'messages.jsonl') ?? '';
-    const step = preparing && service().activeRun(id) ? portableStep(store, id, currentLedger) : undefined;
-    const ledger = step?.ledger ?? currentLedger;
+    const active = service().activeRun(id);
+    const step = preparing && active ? portableStep(store, id, currentLedger) : undefined;
+    const held = store.db.prepare('SELECT 1 FROM settings WHERE key=?').get(heldRunKey(id));
+    const ledger = step?.ledger ?? (preparing && !active && !held ? endedLedger(store, currentLedger) : currentLedger);
     const snapshot = read(dir, 'stream-snapshot.json');
     const { messages } = projectLedger({ ledgerText: ledger, snapshotText: snapshot });
     // A conversation a computer gave back to the cloud has no run settings: it takes those a new

@@ -334,14 +334,25 @@ it('keeps stopped inputs paused without starting a run when the conversation mov
   expect(env.dispatch).not.toHaveBeenCalled();
 });
 
-it('continues a newer cloud run once when moving back and keeps the stopped inputs paused in order', async () => {
-  await moveBackAfterCloudStop([
-    { id: 'new', role: 'user', content: 'Compare versions', timestamp: 4, loopId: 'new-run', runState: 'running' },
-    { id: 'step', role: 'assistant', content: 'Reading both versions', timestamp: 5, loopId: 'new-run', isStreaming: false },
-  ]);
-  expect(env.dispatch).toHaveBeenCalledExactlyOnceWith('notes', expect.stringContaining('Continue from the last completed step'),
-    expect.objectContaining({ hiddenHandoffMessage: true, initiatedBy: 'user' }));
-});
+const newerRun = (runState: Message['runState']): Message[] => [
+  { id: 'new', role: 'user', content: 'Compare versions', timestamp: 4, loopId: 'new-run', runState },
+  { id: 'step', role: 'assistant', content: 'Reading both versions', timestamp: 5, loopId: 'new-run', isStreaming: false },
+];
+
+// A run that waits for an approval, an answer or a step of a computer is `suspended`; one that waits
+// for a retry or on a page the person works in keeps the state it had, as does one between two steps.
+it.each(['pending', 'accepted', 'running', 'recovering', 'suspended', 'stoppedForHandoff'] as const)(
+  'continues a newer cloud run once when moving back and keeps the stopped inputs paused in order (%s)', async runState => {
+    await moveBackAfterCloudStop(newerRun(runState));
+    expect(env.dispatch).toHaveBeenCalledExactlyOnceWith('notes', expect.stringContaining('Continue from the last completed step'),
+      expect.objectContaining({ hiddenHandoffMessage: true, initiatedBy: 'user' }));
+  });
+
+it.each(['completed', 'failed', 'connection-failed', 'interrupted'] as const)(
+  'starts no run for a newer cloud run that has ended when stopped inputs wait here (%s)', async runState => {
+    await moveBackAfterCloudStop(newerRun(runState));
+    expect(env.dispatch).not.toHaveBeenCalled();
+  });
 
 it('runs the transferred input and armed goal while earlier stopped inputs stay paused', async () => {
   const { queuedInputs, goal } = toCloudFixture.params.package;

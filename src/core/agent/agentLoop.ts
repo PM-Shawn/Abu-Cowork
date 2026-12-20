@@ -67,6 +67,7 @@ import {
   RETAINED_TAIL_RATIO,
   compactHistory,
   readFileThroughTool,
+  type CompactionRetain,
 } from '../context/compaction';
 import { measureInputTokens, usageContext, type UsageAnchor } from '../context/contextMeasure';
 import { getUsagePercent, getDisplayPercent } from '../context/autoCompact';
@@ -2461,7 +2462,7 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
         ),
         { ...toolContext, abortSignal: abortController.signal },
       );
-      // Summarize everything before the newest `retainShare` of the room left for the conversation. The
+      // Summarize everything before the newest steps `retain` keeps (see `CompactionRetain`). The
       // summary request is held to `budgetWindowSize` and uses the output and
       // reasoning budgets of the request it makes room for; it fails loudly,
       // and a failed attempt leaves a failed divider behind (unless the user
@@ -2469,11 +2470,11 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
       const compactBeforeRequest = async (
         budgetWindowSize: number,
         requestOptions: ReasoningRequestParams,
-        retainShare: number,
+        retain: CompactionRetain,
       ): Promise<boolean> => {
         const { maxTokens, enableThinking, thinkingBudget, reasoningEffort } = requestOptions;
         if (continuation) {
-          compaction ??= { budgetWindowSize, retainShare, maxTokens, enableThinking, thinkingBudget, reasoningEffort, reads: [] };
+          compaction ??= { budgetWindowSize, ...retain, maxTokens, enableThinking, thinkingBudget, reasoningEffort, reads: [] };
         }
         const reserveForOutput = maxTokens;
         const budget = computeInputBudget(budgetWindowSize, reserveForOutput).inputBudget;
@@ -2488,7 +2489,7 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
             history: historyMessages,
             inputBudget: budget,
             fixedTokens: fixedPartOf(requestEstimate),
-            retainShare,
+            ...retain,
             source: 'auto',
             loopId,
             summary: {
@@ -2548,12 +2549,13 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
       const fixedPartOf = (estimate: ReturnType<typeof estimateRequest>) => estimate.total - estimate.weights.conversation;
       let requestEstimate = measureView();
       if (compaction) {
-        await compactBeforeRequest(compaction.budgetWindowSize, compaction, compaction.retainShare);
+        await compactBeforeRequest(compaction.budgetWindowSize, compaction,
+          'retainTokens' in compaction ? { retainTokens: compaction.retainTokens } : { retainShare: compaction.retainShare });
         requestEstimate = measureView();
       } else if (
         fixedPartOf(requestEstimate) < inputBudget
         && measureInputTokens(requestEstimate.total, measurementContext(), usageAnchor) >= inputBudget * COMPACTION_TRIGGER_RATIO
-        && await compactBeforeRequest(contextWindowSize, baseChatOptions, RETAINED_TAIL_RATIO)
+        && await compactBeforeRequest(contextWindowSize, baseChatOptions, { retainShare: RETAINED_TAIL_RATIO })
       ) {
         requestEstimate = measureView();
       }
@@ -2969,7 +2971,7 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
           const recoveryBudget = computeInputBudget(recoveryContextWindowSize, recoveryMaxOutputTokens).inputBudget;
           if (
             fixedPartOf(requestEstimate) < recoveryBudget
-            && await compactBeforeRequest(recoveryContextWindowSize, recoveryRequestOptions, 0)
+            && await compactBeforeRequest(recoveryContextWindowSize, recoveryRequestOptions, { retainShare: 0 })
           ) {
             logger.info('Context recovered via compaction');
           }

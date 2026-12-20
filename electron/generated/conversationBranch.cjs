@@ -21082,6 +21082,11 @@ var ACTIVE_RUN_STATES2 = /* @__PURE__ */ new Set([
   "running",
   "recovering"
 ]);
+var UNFINISHED_RUN_STATES = /* @__PURE__ */ new Set([
+  ...ACTIVE_RUN_STATES2,
+  "suspended",
+  "stoppedForHandoff"
+]);
 var RUN_FAILURE_STATES = /* @__PURE__ */ new Set([
   "failed",
   "connection-failed"

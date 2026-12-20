@@ -4,6 +4,7 @@ import type { ConfirmationInfo } from '@/core/tools/commandSafety';
 import { useChatStore } from '@/stores/chatStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { resetCalibration } from '@/core/context/tokenEstimator';
+import { RETAINED_TAIL_RATIO } from '@/core/context/compaction';
 import * as adapters from '@/core/llm/selectChatAdapter';
 import * as notifications from '@/utils/notifications';
 import * as entry from './entryOrchestration';
@@ -412,6 +413,39 @@ describe('agent loop continuation', () => {
       expect(waiting.conversation.messages.some(m => m.compactBoundary)).toBe(false);
       await expect(run('compact', continuation(waiting))).resolves.toMatchObject({ reason: 'completed' });
       expect(fileReads).toEqual(['/work/b', '/work/a', '/work/a']);
+      expect(chat).toHaveBeenCalledTimes(2);
+    } finally {
+      useSettingsStore.setState({ contextWindowSize, maxOutputTokens });
+    }
+  });
+
+  it('resumes a compaction saved under a token count with the newest steps that count keeps', async () => {
+    const { contextWindowSize, maxOutputTokens } = settings;
+    let reads = 0;
+    try {
+      useSettingsStore.setState({ contextWindowSize: 40000, maxOutputTokens: 2048 });
+      for (const [index, name] of ['a', 'b', 'tail'].entries()) {
+        useChatStore.getState().addMessage(conversationId, {
+          id: 'history-' + name, role: 'assistant', content: 'Historical information. '.repeat(4000), timestamp: index,
+          ...(name === 'tail' ? {} : { toolCalls: [{ id: 'read-' + name, name: 'read_file', input: { path: '/work/' + name }, result: 'previous text' }] }),
+        });
+      }
+      setToolInvoker({ ...getToolInvoker(), executeAnyTool: async (_name, _input, _confirm, _permission, context) => {
+        reads += 1;
+        if (reads === 1) throw new RuntimeSuspended('approval');
+        context?.reportMetadata?.({ fileReadOutcome: { kind: 'text', startLine: 1, lineCount: 1, totalLines: 1, bodyStart: 0 } });
+        return 'restored file';
+      } });
+      chat.mockImplementation(finalText);
+      expect(await run('compact-tokens', continuation())).toEqual({ reason: 'suspended' });
+      const waiting = saves.at(-1)!;
+      const saved = waiting.turn!.compaction!;
+      expect(saved).toMatchObject({ retainShare: RETAINED_TAIL_RATIO, summary: expect.any(String) });
+      const { retainShare: _share, ...rest } = saved as typeof saved & { retainShare: number };
+      const older = { ...waiting, turn: { ...waiting.turn!, compaction: { ...rest, retainTokens: 30_000 } } };
+      await expect(run('compact-tokens', continuation(older))).resolves.toMatchObject({ reason: 'completed' });
+      const marker = saves.at(-1)!.conversation.messages.find(message => message.compactBoundary)!;
+      expect(marker.compactBoundary!.summarizedToId).toBe('history-a');
       expect(chat).toHaveBeenCalledTimes(2);
     } finally {
       useSettingsStore.setState({ contextWindowSize, maxOutputTokens });

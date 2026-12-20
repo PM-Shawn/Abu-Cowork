@@ -9,6 +9,7 @@ import type { AgentLoopResult } from './agentLoop';
 import type { BrowserDenialStreak } from './browserDenialTracker';
 import type { RuntimeDelegateState } from './runtimeDelegation';
 import type { ReasoningRequestParams } from '../llm/modelCapabilities';
+import type { CompactionRetain } from '../context/compaction';
 
 export interface RuntimeToolResult {
   id: string;
@@ -36,9 +37,8 @@ export interface RuntimeTurnState {
   stopReason: string;
   malformedToolCallSeen: boolean;
   continueLoop: boolean;
-  compaction?: ReasoningRequestParams & {
+  compaction?: ReasoningRequestParams & CompactionRetain & {
     budgetWindowSize: number;
-    retainShare: number;
     summary?: string;
     reads: Array<{ path: string; content: string | null }>;
   };

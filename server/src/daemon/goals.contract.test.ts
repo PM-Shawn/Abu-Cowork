@@ -1723,6 +1723,7 @@ it('stops the background command process group when a task releases its environm
   await settle(workers[0], 'completed');
   await advance();
   expect(kill).toHaveBeenCalledWith(-child.pid!, 'SIGKILL');
+  expect(() => process.kill(-child.pid!, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }));
   expect(processes.size).toBe(0);
   expect(f.local.environments.has(id)).toBe(false);
 });

@@ -6,6 +6,7 @@ import type { Socket } from 'node:net';
 import path from 'node:path';
 import { PassThrough, type Duplex } from 'node:stream';
 import { text } from 'node:stream/consumers';
+import { scheduler } from 'node:timers/promises';
 import { refreshSkills, verifySkills } from '../../env/skills';
 import type { DirEntry, EnvDriver, EnvHandle, EnvPath, ExecSession, Limits, RuntimeEnvDriver, Workspace } from '../../env/driver';
 import { environmentId, isConnectorEnvironmentId, MissingEnvironmentLayer, removeProbeDirectory, withProbeDirectory } from '../../env/driver';
@@ -34,10 +35,34 @@ function notFound(error: NodeJS.ErrnoException): never {
   throw error;
 }
 
-function signalGroup(child: ChildProcess, signal: NodeJS.Signals) {
-  if (child.exitCode !== null || child.signalCode !== null || child.pid === undefined) return;
-  // ESRCH: every process of the group has already exited.
-  try { process.kill(-child.pid, signal); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error; }
+function signalGroup(child: ChildProcess, signal: 'SIGTERM' | 'SIGKILL' | 0) {
+  if (child.pid === undefined) return 'gone';
+  try {
+    process.kill(-child.pid, signal);
+    return 'sent';
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ESRCH') return 'gone';
+    // XNU skips zombies in killpg. Probe until the group disappears after SIGKILL.
+    if (process.platform === 'darwin' && code === 'EPERM' && child.signalCode === 'SIGKILL' && signal !== 'SIGTERM') return 'exiting';
+    throw error;
+  }
+}
+
+async function drainTaskGroup(child: ChildProcess) {
+  // A fork during the first signal can keep the output pipes open past leader exit.
+  for (;;) {
+    const present = signalGroup(child, 0);
+    if (present === 'gone') return;
+    if (present === 'sent' && signalGroup(child, 'SIGKILL') === 'gone') return;
+    await scheduler.yield();
+  }
+}
+
+function stopTaskGroup(child: ChildProcess) {
+  if (child.exitCode !== null || child.signalCode !== null) return drainTaskGroup(child);
+  if (signalGroup(child, 'SIGKILL') === 'gone') return;
+  return once(child, 'exit').then(() => drainTaskGroup(child));
 }
 
 // Keep the detached group leader alive until disposal, even when the command left
@@ -74,6 +99,7 @@ export class LocalEnvDriver implements RuntimeEnvDriver {
   memoryBytes: number;
   private readonly onExec: () => void;
   private readonly dataDir: string | undefined;
+  private readonly stopping = new WeakMap<ChildProcess, Promise<void>>();
 
   /**
    * `onExec` runs after each command starts. With `dataDir`, `/workspace` is the folder the
@@ -139,14 +165,24 @@ export class LocalEnvDriver implements RuntimeEnvDriver {
     return mounted;
   }
 
+  private stopTask(environment: LocalEnvironment, child: ChildProcess) {
+    const pending = this.stopping.get(child);
+    if (pending) return pending;
+    const stopped = Promise.all([stopTaskGroup(child), once(child, 'close')]).then(() => {
+      environment.processes.delete(child);
+    });
+    this.stopping.set(child, stopped);
+    return stopped;
+  }
+
   async destroy(envId: string): Promise<void> {
     environmentId(envId);
     const connector = isConnectorEnvironmentId(envId);
-    await Promise.all([...(this.environments.get(envId)?.processes ?? [])].map((child) => {
+    const environment = this.environments.get(envId);
+    if (environment) await Promise.all([...environment.processes].map((child) => {
+      if (!connector) return this.stopTask(environment, child);
       const closed = once(child, 'close');
-      // Connector shutdown already signals its group. Task shells can still have live descendants.
-      if (connector) child.kill('SIGKILL');
-      else signalGroup(child, 'SIGKILL');
+      child.kill('SIGKILL');
       return closed;
     }));
     const root = path.join(this.root, envId);
@@ -198,7 +234,7 @@ export class LocalEnvDriver implements RuntimeEnvDriver {
         let exited = false;
         const exit = new Promise<number>((resolve, reject) => {
           child.once('close', (code, signal) => {
-            environment.processes.delete(child);
+            if (!this.stopping.has(child)) environment.processes.delete(child);
             if (exited) return;
             exited = true;
             if (signal === 'SIGKILL' && environment.state === 'reclaimed') reject(new Error('Environment disconnected'));
@@ -260,7 +296,7 @@ export class LocalEnvDriver implements RuntimeEnvDriver {
         environment.state = 'reclaimed';
         for (const child of environment.processes) {
           if (isConnectorEnvironmentId(envId)) child.kill('SIGKILL');
-          else signalGroup(child, 'SIGKILL');
+          else void this.stopTask(environment, child);
         }
         this.log.push(`reclaim:${envId}`);
       },

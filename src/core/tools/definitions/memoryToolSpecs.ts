@@ -6,6 +6,8 @@ import { requestUserQuestion } from '../../agent/permissionBridge';
 import { getWorkspaceReader } from '../../agent/ports/workspaceReader';
 import { appendTaskLog, type TaskCategory } from '../../agent/taskLog';
 import type { MemoryType } from '../../memdir/types';
+import { PRIVATE_MEMORY_NAME } from '@/core/memdir/types';
+import { findMemory } from '@/core/memdir/findMemory';
 import { getI18n, format } from '../../../i18n';
 
 // ── Plan-mode approval (B1) ─────────────────────────────────────────────────
@@ -336,9 +338,9 @@ Keep ordinary user preferences/work habits non-private; description can be more 
         type: 'string',
         description: 'Memory filename (required for edit and delete). The [filename](filename) part from a <memory-index> index line.',
       },
-      name: { type: 'string', description: 'Memory name (required for append, optional for edit)' },
+      name: { type: 'string', description: 'Optional topic name. For private memories omit sensitive values.' },
       content: { type: 'string', description: 'Memory content (required for append and edit)' },
-      description: { type: 'string', description: 'One-sentence description (optional for append and edit; defaults to first 80 chars of content)' },
+      description: { type: 'string', description: 'Optional one-sentence topic. Private edits retain the previous topic when omitted.' },
       type: {
         type: 'string',
         description: 'Category: user (user preferences/role/knowledge level) / feedback (behavior corrections or confirmations, including reason and applicable scenarios) / project (project progress/decisions) / reference (external system pointers)',
@@ -368,7 +370,9 @@ Keep ordinary user preferences/work habits non-private; description can be more 
         const filename = (input.filename as string)?.trim();
         if (!filename) return t.errDeleteNeedsFilename;
         const { deleteMemory } = await import('../../memdir/write');
-        await deleteMemory(filename, workspacePath);
+        const found = await findMemory(filename, workspacePath);
+        if (!found) return format(t.errFilenameNotFound, { filename });
+        await deleteMemory(filename, found.workspacePath);
         return format(t.memoryDeleted, { filename });
       }
 
@@ -380,53 +384,45 @@ Keep ordinary user preferences/work habits non-private; description can be more 
 
         // Edit: read existing header to preserve type/created if not overridden,
         // then writeMemory with override filename to overwrite the .md file.
-        const { scanMemoryFiles, readMemoryFile } = await import('../../memdir/scan');
+        const { readMemoryFile } = await import('../../memdir/scan');
         const { writeMemory } = await import('../../memdir/write');
         const { ContentSafetyError } = await import('../../safety/contentGuard');
 
-        // Find the existing memory across both global and workspace dirs
-        const [globalHeaders, wsHeaders] = await Promise.all([
-          scanMemoryFiles(null),
-          workspacePath ? scanMemoryFiles(workspacePath) : Promise.resolve([]),
-        ]);
-        const existing = [...globalHeaders, ...wsHeaders].find((h) => h.filename === filename);
-        if (!existing) {
-          return format(t.errFilenameNotFound, { filename });
-        }
-        const existingFile = await readMemoryFile(existing.filePath);
-
-        const name = (input.name as string) || existing.name;
-        const description = (input.description as string) || '';
+        const found = await findMemory(filename, workspacePath);
+        const existingFile = found && await readMemoryFile(found.header.filePath);
+        if (!found || !existingFile) return format(t.errFilenameNotFound, { filename });
+        const existing = existingFile.header;
         const type = ((input.type as string) || existing.type) as MemoryType;
         // private: explicit override > existing value
         const isPrivate = typeof input.private === 'boolean' ? (input.private as boolean) : existing.private;
-        // Determine which workspace this memory lives in (preserve, don't relocate)
-        const liveWorkspace = wsHeaders.some((h) => h.filename === filename) ? workspacePath : null;
+        // Legacy defaults were prefixes of the body in single-line frontmatter.
+        const oldDefault = (value: string, length: number) =>
+          value === existingFile.content.slice(0, length).split(/\r?\n/, 1)[0].trim();
+        const name = (input.name as string) || (isPrivate && oldDefault(existing.name, 40) ? PRIVATE_MEMORY_NAME : existing.name);
+        const description = (input.description as string)?.trim() ||
+          (isPrivate && !oldDefault(existing.description, 80) ? existing.description : '');
 
         try {
           // Pre-sanitize so the tool result can tell the model a secret was
           // scrubbed (writeMemory sanitizes again at the funnel — idempotent).
-          // An omitted description defaults to a slice of the SANITIZED
-          // content — slicing raw content can truncate a credential below
-          // the redaction patterns' length thresholds (fragment escapes into
-          // the always-injected index).
           const { sanitizeMemoryFields } = await import('../../memdir/sanitize');
           const sanitized = sanitizeMemoryFields({ name, description, content });
           await writeMemory({
             name: sanitized.name,
-            description: sanitized.description || sanitized.content.slice(0, 80),
+            description: sanitized.description,
             type,
             content: sanitized.content,
-            source: existingFile?.header.source ?? 'agent_explicit',
-            workspacePath: liveWorkspace,
+            source: existing.source,
+            workspacePath: found.workspacePath,
             filename, // override → overwrites the existing .md
             private: isPrivate,
             // An edit updates `updated` (default now) but must not reset the
             // memory's creation time or recall count.
-            created: existingFile?.header.created,
-            accessCount: existingFile?.header.accessCount,
+            created: existing.created,
+            accessCount: existing.accessCount,
           });
-          const base = format(t.memoryUpdated, { type, name: sanitized.name, filename, lock: isPrivate ? ' 🔒' : '' });
+          const displayName = isPrivate && sanitized.name === PRIVATE_MEMORY_NAME ? t.privateMemoryName : sanitized.name;
+          const base = format(t.memoryUpdated, { type, name: displayName, filename, lock: isPrivate ? ' 🔒' : '' });
           return sanitized.redactions.length > 0
             ? `${base}\n${format(t.memoryRedactionNote, { labels: sanitized.redactions.join(', ') })}`
             : base;
@@ -434,7 +430,7 @@ Keep ordinary user preferences/work habits non-private; description can be more 
           if (err instanceof ContentSafetyError) {
             const patterns = err.scan.findings
               .filter((f) => f.severity === 'critical' || f.severity === 'high')
-              .map((f) => `[${f.patternId}] ${f.description} (line ${f.line}: "${f.match}")`)
+              .map((f) => isPrivate ? f.patternId : `[${f.patternId}] ${f.description} (line ${f.line}: "${f.match}")`)
               .join('\n  ');
             return format(t.memoryBlocked, { patterns });
           }
@@ -454,19 +450,16 @@ Keep ordinary user preferences/work habits non-private; description can be more 
       try {
         // Pre-sanitize so the tool result can tell the model a secret was
         // scrubbed (writeMemory sanitizes again at the funnel — idempotent).
-        // Omitted name/description default to slices of the SANITIZED content
-        // — slicing raw content can truncate a credential below the redaction
-        // patterns' length thresholds (fragment escapes into the index).
         const { sanitizeMemoryFields } = await import('../../memdir/sanitize');
         const sanitized = sanitizeMemoryFields({
           name: (input.name as string) || '',
           description: (input.description as string) || '',
           content,
         });
-        const displayName = sanitized.name || sanitized.content.slice(0, 40);
+        const displayName = sanitized.name.trim() || (isPrivate ? t.privateMemoryName : sanitized.content.slice(0, 40));
         const filename = await writeMemory({
-          name: displayName,
-          description: sanitized.description || sanitized.content.slice(0, 80),
+          name: sanitized.name,
+          description: sanitized.description,
           type,
           content: sanitized.content,
           source: 'agent_explicit',
@@ -481,7 +474,7 @@ Keep ordinary user preferences/work habits non-private; description can be more 
         if (err instanceof ContentSafetyError) {
           const patterns = err.scan.findings
             .filter((f) => f.severity === 'critical' || f.severity === 'high')
-            .map((f) => `[${f.patternId}] ${f.description} (line ${f.line}: "${f.match}")`)
+            .map((f) => isPrivate ? f.patternId : `[${f.patternId}] ${f.description} (line ${f.line}: "${f.match}")`)
             .join('\n  ');
           return format(t.memoryBlocked, { patterns });
         }

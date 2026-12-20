@@ -22,6 +22,9 @@ import {
   MEMORY_INDEX_FILENAME,
   MAX_INDEX_LINES,
   MAX_MEMORY_FILES,
+  PRIVATE_MEMORY_NAME,
+  PRIVATE_MEMORY_DESCRIPTION,
+  generateMemoryId,
   formatIndexLine,
   formatMemoryIndex,
   toMemoryFilename,
@@ -196,6 +199,17 @@ export interface WriteMemoryOptions {
   accessCount?: number;
 }
 
+async function checkMemoryFields(...fields: string[]): Promise<void> {
+  const { getSettingsReader } = await import('../agent/ports/settingsReader');
+  const safety = getSettingsReader().getSnapshot().safety;
+  if (!safety.enableContentGuard) return;
+  const bypass = new Set(safety.bypass);
+  for (const field of fields) {
+    const scan = scanContent(field, { bypass });
+    if (evaluate(scan, 'memory') === 'block') throw new ContentSafetyError(scan, 'memory');
+  }
+}
+
 /**
  * Write a new memory file and update the index.
  * Returns the filename of the created file.
@@ -223,43 +237,36 @@ export async function writeMemory(options: WriteMemoryOptions): Promise<string> 
     content: options.content,
   });
   const { content, redactions } = sanitized;
-  // Empty name/description default to slices of the SANITIZED content — never
-  // slice the raw input: a credential straddling the cut point gets truncated
-  // below the redaction patterns' length thresholds and the fragment would
-  // ride the always-injected MEMORY.md index verbatim.
-  const name = sanitized.name || content.slice(0, 40);
-  const description = sanitized.description || content.slice(0, 80);
+  const unnamedPrivate = isPrivate && !sanitized.name.trim();
+  const name = unnamedPrivate ? PRIVATE_MEMORY_NAME : sanitized.name || content.slice(0, 40);
+  const description = sanitized.description.trim() ? sanitized.description
+    : isPrivate ? PRIVATE_MEMORY_DESCRIPTION : content.slice(0, 80);
   if (redactions.length > 0) {
     logger.info('Memory write redacted credential-shaped content', { redactions });
   }
 
-  // Safety scan before any disk I/O. Memory content is injected into the
-  // system prompt — a blocked injection pattern here is as bad as a prompt
-  // injection attack, so we fail fast.
-  //
-  // Scanner can be disabled entirely via `settings.safety.enableContentGuard`
-  // (kill switch — no UI, JSON only), and individual pattern IDs can be
-  // allow-listed via `settings.safety.bypass`. Lazy-import the settings port
-  // to avoid a module cycle on cold start (memdir is used during settingsStore
-  // rehydration in some edge cases) — dynamic import() defers the whole
-  // settingsReader→settingsStore subgraph to call time, same as importing
-  // settingsStore directly did, so the cycle-avoidance property is preserved.
-  if (!bypassScan) {
-    const { getSettingsReader } = await import('../agent/ports/settingsReader');
-    const safety = getSettingsReader().getSnapshot().safety;
-    if (safety.enableContentGuard) {
-      const scan = scanContent(content, { bypass: new Set(safety.bypass) });
-      if (evaluate(scan, 'memory') === 'block') {
-        throw new ContentSafetyError(scan, 'memory');
-      }
-    }
-  }
+  if (!bypassScan) await checkMemoryFields(content, name, description);
 
   const dir = await getMemoryDir(workspacePath);
 
   return withWriteLock(dir, async () => {
-    // Evict if at capacity
     const existing = await scanMemoryFiles(workspacePath);
+    let filename = overrideFilename;
+    if (!filename) {
+      // Compare the whole record because the scan only reads single-line fields.
+      const title = name.split('\n', 1)[0].trim();
+      for (const header of existing) {
+        if (header.name !== title || header.type !== type || header.private !== isPrivate || header.source !== source) continue;
+        const record = buildFileContent(name, description, type, source, content,
+          header.created, header.updated, header.accessCount, isPrivate);
+        if (await readTextFile(header.filePath) === record) return header.filename;
+      }
+      const stem = unnamedPrivate ? generateMemoryId() : name;
+      filename = toMemoryFilename(type, stem);
+      for (let i = 2; await exists(joinPath(dir, filename)); i++) {
+        filename = toMemoryFilename(type, stem, '_' + i);
+      }
+    }
     if (existing.length >= MAX_MEMORY_FILES && !overrideFilename) {
       // Evict the least-recently-updated file. accessCount is no longer
       // factored in: under the pull-based recall model it only counts real
@@ -274,7 +281,6 @@ export async function writeMemory(options: WriteMemoryOptions): Promise<string> 
       }
     }
 
-    const filename = overrideFilename || toMemoryFilename(type, name);
     const filePath = joinPath(dir, filename);
     await ensureParentDir(filePath);
 

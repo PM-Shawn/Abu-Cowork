@@ -1,6 +1,7 @@
 import { recallLimits } from '@abu/protocol/tool-limits';
 import type { ToolDefinition } from '../../../types';
 import { getWorkspaceReader } from '../../agent/ports/workspaceReader';
+import { findMemory } from '@/core/memdir/findMemory';
 import { matchesQuery, type RecallRow } from './recallRows';
 import { TOOL_NAMES } from '../toolNames';
 import { getI18n, format } from '../../../i18n';
@@ -239,7 +240,7 @@ Memories are snapshots from a point in the past and may be outdated. Before givi
  * the pull-based recall model; it replaces the previous push-of-top-5
  * behavior in orchestrator.
  *
- * Search order: requested workspace > current workspace > global. accessCount
+ * An explicit workspace limits the search to that directory. accessCount
  * is bumped on a successful read because this represents a real recall (the
  * agent decided this file was worth loading), in contrast to passive
  * system-prompt injection which no longer touches accessCount at all.
@@ -266,39 +267,16 @@ export const readMemoryTool: ToolDefinition = {
     const filename = ((input.filename as string) || '').trim();
     if (!filename) return t.errFilenameEmpty;
 
-    const requestedWs = (input.workspace as string | undefined)?.trim() || undefined;
     const currentWs = context?.workspacePath ?? getWorkspaceReader().getCurrentPath();
 
-    const { scanMemoryFiles, readMemoryFile } = await import('../../memdir/scan');
+    const { readMemoryFile } = await import('../../memdir/scan');
     const { touchMemory } = await import('../../memdir/write');
-
-    // Build search order: requested workspace > current workspace > global.
-    const searchPaths: Array<string | null> = [];
-    if (requestedWs) {
-      searchPaths.push(requestedWs);
-    } else {
-      if (currentWs) searchPaths.push(currentWs);
-      searchPaths.push(null);
-    }
-
-    for (const path of searchPaths) {
-      try {
-        const headers = await scanMemoryFiles(path);
-        const match = headers.find((h) => h.filename === filename);
-        if (match) {
-          const file = await readMemoryFile(match.filePath);
-          if (file) {
-            await touchMemory(match.filePath).catch(() => {});
-            return formatMemoryContent(
-              file.header.type,
-              file.header.name,
-              file.content,
-              file.header.private,
-            );
-          }
-        }
-      } catch {
-        // Skip inaccessible directories
+    const found = await findMemory(filename, currentWs, input.workspace as string | undefined);
+    if (found) {
+      const file = await readMemoryFile(found.header.filePath);
+      if (file) {
+        await touchMemory(found.header.filePath).catch(() => {});
+        return formatMemoryContent(file.header.type, file.header.name, file.content, file.header.private);
       }
     }
 

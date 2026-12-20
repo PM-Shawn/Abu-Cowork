@@ -4,6 +4,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { act, render, screen, waitFor, cleanup } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import SkillProposalCard from './SkillProposalCard';
+import { scanMemoryFiles } from '@/core/memdir/scan';
 import type { InteractiveNoticeCard } from '@/types';
 
 // ── Mocks ───────────────────────────────────────────────────────────────
@@ -80,6 +81,7 @@ vi.mock('@/stores/settingsStore', () => {
 vi.mock('@/core/memdir/write', () => ({
   writeMemory: (...args: unknown[]) => mockWriteMemory(...args),
 }));
+vi.mock('@/core/memdir/scan', () => ({ scanMemoryFiles: vi.fn().mockResolvedValue([]) }));
 
 // MarkdownRenderer is non-trivial — stub to a simple div so we can assert
 // the expand-preview renders the full SKILL.md content without pulling in
@@ -249,6 +251,16 @@ describe('SkillProposalCard · reject', () => {
 });
 
 describe('SkillProposalCard · reject-category (writes feedback memory)', () => {
+  it('reuses the exact feedback file for a repeated rejection', async () => {
+    vi.mocked(scanMemoryFiles).mockResolvedValueOnce([{
+      filename: 'feedback_specific_2.md', filePath: '/mock/feedback_specific_2.md',
+      name: '不要主动为类似 "weekly-digest" 的任务建议 skill', description: 'topic',
+      source: 'agent_explicit', type: 'feedback', private: false, created: 1, updated: 1, accessCount: 0,
+    }]);
+    renderCard();
+    await userEvent.setup().click(screen.getByRole('button', { name: /Don't propose this kind/ }));
+    expect(mockWriteMemory).toHaveBeenCalledWith(expect.objectContaining({ filename: 'feedback_specific_2.md' }));
+  });
   it('rejects the draft AND writes a feedback memory so future proposals skip this category', async () => {
     const user = userEvent.setup();
     renderCard();

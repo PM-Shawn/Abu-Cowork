@@ -29,6 +29,7 @@ import { useSettingsStore } from '@/stores/settingsStore';
 import { useSkillDraftsStore } from '@/stores/skillDraftsStore';
 import { useToastStore } from '@/stores/toastStore';
 import { writeMemory } from '@/core/memdir/write';
+import { publicMemoryFilename } from '@/core/memdir/findMemory';
 import { cn } from '@/lib/utils';
 import MarkdownRenderer from './MarkdownRenderer';
 import type { InteractiveNoticeCard, NoticeCardAction } from '@/types';
@@ -185,8 +186,10 @@ export default function SkillProposalCard({
       return;
     }
     try {
+      const name = `不要主动为类似 "${proposal.skillName}" 的任务建议 skill`;
       await writeMemory({
-        name: `不要主动为类似 "${proposal.skillName}" 的任务建议 skill`,
+        name,
+        filename: await publicMemoryFilename(cardWorkspace, name, 'feedback', 'agent_explicit'),
         description: `用户拒绝了 skill 提议 "${proposal.skillName}"，并选择「这类别再提议」。`,
         type: 'feedback',
         content: [

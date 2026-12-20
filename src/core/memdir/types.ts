@@ -83,6 +83,8 @@ export const MAX_INDEX_LINES = 200;
 export const MAX_INDEX_BYTES = 25_000;
 export const MAX_MEMORY_FILES = 200;
 export const MAX_MEMORY_FILE_BYTES = 4_000;
+export const PRIVATE_MEMORY_NAME = 'Private memory';
+export const PRIVATE_MEMORY_DESCRIPTION = 'Private details available on explicit request.';
 
 export function formatIndexLine(filename: string, description: string, isPrivate: boolean): string {
   const lock = isPrivate ? ' 🔒' : '';
@@ -127,11 +129,11 @@ export function generateMemoryId(): string {
  * Generate a filesystem-safe filename from type + name.
  * Example: "feedback", "no force delete" → "feedback_no_force_delete.md"
  */
-export function toMemoryFilename(type: MemoryType, name: string): string {
+export function toMemoryFilename(type: MemoryType, name: string, suffix = ''): string {
   const safe = name
     .toLowerCase()
     .replace(/[^a-z0-9\u4e00-\u9fff]+/g, '_')  // allow CJK chars
     .replace(/^_|_$/g, '')
-    .slice(0, 60);
-  return `${type}_${safe || generateMemoryId()}.md`;
+    .slice(0, 60 - suffix.length);
+  return `${type}_${safe || generateMemoryId()}${suffix}.md`;
 }

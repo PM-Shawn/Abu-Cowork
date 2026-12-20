@@ -35,6 +35,8 @@ import type { LLMAdapter } from '../llm/adapter';
 import type { StreamEvent } from '../../types';
 import type { Message } from '../../types';
 import type { MemoryType } from '../memdir/types';
+import { publicMemoryFilename } from './findMemory';
+import { memoryField } from './promptText';
 
 interface ExtractedMemory {
   name: string;
@@ -232,13 +234,13 @@ export async function extractMemoriesFromConversation(
         scanMemoryFiles(null),
         workspacePath ? scanMemoryFiles(workspacePath) : Promise.resolve([]),
       ]);
-      const allHeaders = [...globalHeaders, ...wsHeaders];
+      const allHeaders = [...globalHeaders, ...wsHeaders].filter(h => !h.private);
       if (allHeaders.length > 0) {
         // Include filename so the extractor can reference it in _replaces
         // when emitting a conflict-resolving update.
         const lines = allHeaders
           .slice(0, MAX_MANIFEST_LINES)
-          .map(h => `- ${h.filename} [${h.type}]: ${h.description}`)
+          .map(h => `- ${memoryField(h.filename)} [${h.type}]: ${memoryField(h.description)}`)
           .join('\n');
         manifestSection = `## 已有记忆索引（用于去重 + 引用 _replaces）\n${lines}\n\n`;
       }
@@ -325,6 +327,7 @@ export async function extractMemoriesFromConversation(
       try {
         await writeMemory({
           name: mem.name,
+          filename: await publicMemoryFilename(workspacePath, mem.name, mem.type, 'auto_flush'),
           // Empty description → writeMemory derives it from the SANITIZED
           // content. Slicing mem.content here would run before redaction and
           // could truncate a credential below the patterns' length thresholds.

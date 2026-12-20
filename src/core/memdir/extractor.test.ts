@@ -28,7 +28,8 @@ vi.mock('../session/conversationStorage', () => ({
   })),
 }));
 
-vi.mock('./scan', () => ({ scanMemoryFiles: async () => [] }));
+import { memoryFiles, resetMemoryFiles } from '@/test/memoryFiles';
+import { scanMemoryFiles, readMemoryFile } from './scan';
 
 import { extractMemoriesFromConversation } from './extractor';
 
@@ -82,6 +83,22 @@ describe('extractMemoriesFromConversation', () => {
   });
 
   describe('usable model', () => {
+    it('updates the same extracted topic across conversations', async () => {
+      seed([makeProvider()]);
+      mocks.settings.safety = { enableContentGuard: true, bypass: [] };
+      memoryFiles();
+      try {
+        for (const content of ['first', 'second']) {
+          mocks.chat.mockImplementationOnce(async (_messages, _options, onEvent) => {
+            onEvent({ type: 'text', text: JSON.stringify([{ name: 'plan', type: 'project', content }]) });
+          });
+          await extractMemoriesFromConversation(content, null);
+        }
+        const headers = await scanMemoryFiles(null);
+        expect(headers).toHaveLength(1);
+        expect((await readMemoryFile(headers[0].filePath))?.content).toBe('second');
+      } finally { resetMemoryFiles(); }
+    });
     it('extracts with the provider it resolved', async () => {
       seed([makeProvider()]);
       await extractMemoriesFromConversation('conv-1', null);

@@ -8,6 +8,9 @@ import { getI18n, setLanguage } from '@/i18n';
 import CloudManagement from './CloudManagement';
 import { createBackupKey } from '@/core/cloud/backupKey';
 import { base64ToUint8Array } from '@/utils/base64';
+import { BackupKeyWorker, installBackupKeyWorker } from '@/test/backupKeyWorker';
+
+installBackupKeyWorker();
 
 // The page derives its key for real, at scrypt work factor 2^10: the shipped 2^18 takes 0.65 s, and
 // 10 s under coverage. `core/cloud/backupKey.test.ts` holds the shipped factor and runs it.
@@ -71,14 +74,88 @@ describe('cloud management settings', () => {
     expect(password).toHaveAttribute('type', 'text');
     fireEvent.change(password, { target: { value: '123456789🧭ab' } });
     expect(screen.queryByText(/还差/)).toBeNull();
+    let release!: () => void;
+    const waiting = new Promise<void>(resolve => { release = resolve; });
+    const started = vi.fn();
+    vi.stubGlobal('Worker', class extends BackupKeyWorker {
+      override async postMessage(task: Parameters<BackupKeyWorker['postMessage']>[0]) {
+        started();
+        await waiting;
+        await super.postMessage(task);
+      }
+    });
+    save.focus();
+    fireEvent.click(save);
+    await vi.waitFor(() => expect(started).toHaveBeenCalledOnce());
+    expect(save).toHaveAttribute('aria-disabled', 'true');
+    expect(save).toBeEnabled();
+    expect(save).toHaveFocus();
+    expect(screen.getByLabelText('备份密码')).toBeDisabled();
+    expect(screen.getByRole('button', { name: '立即备份' })).toBeDisabled();
+    expect(screen.getByRole('switch', { name: '自动备份' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: '从备份恢复' })).toBeDisabled();
+    fireEvent.click(save);
+    fireEvent.submit(save.closest('form')!);
     await act(async () => {
-      fireEvent.click(save);
+      release();
       await vi.waitFor(() => expect(useToastStore.getState().toasts.at(-1)?.title).toBe('备份密码已保存'), { timeout: 5000 });
     });
+    expect(started).toHaveBeenCalledOnce();
+    expect(call.mock.calls.filter(([method]) => method === 'backup.setKey')).toHaveLength(1);
+    expect(save).not.toHaveAttribute('aria-disabled');
+    expect(screen.getByLabelText('备份密码')).toBeEnabled();
+    expect(screen.getByRole('button', { name: '立即备份' })).toBeEnabled();
     expect(screen.getByText('已设置')).toBeVisible();
     expect(screen.getByRole('button', { name: '更改密码' })).toBeDisabled();
     expect(screen.getByLabelText('备份密码')).toHaveAttribute('type', 'password');
     useToastStore.getState().removeToast(useToastStore.getState().toasts.at(-1)!.id);
+  });
+
+  it('releases Save and hides worker loading diagnostics', async () => {
+    vi.useFakeTimers();
+    const t = getI18n();
+    vi.stubGlobal('Worker', class {
+      constructor() { throw new DOMException('Worker script URL blocked', 'SecurityError'); }
+    });
+    await act(async () => { renderRestore(new Uint8Array()); });
+    const password = screen.getByLabelText(t.cloud.management.password);
+    fireEvent.change(password, { target: { value: 'replacement password' } });
+    const save = within(password.closest('form')!).getByRole('button', { name: t.common.save });
+    await act(async () => { fireEvent.click(save); });
+    await vi.waitFor(() => expect(screen.getByRole('alert').textContent).toBe(t.errorBoundary.appError));
+    expect(save).toBeEnabled();
+    expect(save).not.toHaveAttribute('aria-disabled');
+  });
+
+  it('keeps the change button busy and explains a wrong current password', async () => {
+    vi.useFakeTimers();
+    const m = getI18n().cloud.management;
+    const key = await createBackupKey('original password', 10);
+    const call = vi.fn(async (method: string) => {
+      switch (method) {
+        case 'settings.get': return { concurrency: 2, autoUpdate: false, autoBackup: false, backupKeySet: true };
+        case 'storage.usage': return { conversations: [], backups: 0, cloudFolders: 0, freeBytes: 100 };
+        case 'update.status': return { state: 'idle' };
+        case 'backup.setKey': return { identityFile: key.identityFile };
+        default: throw new Error(method);
+      }
+    });
+    const connection = { call, onEvent: () => () => {} } as unknown as CloudConnection;
+    await act(async () => {
+      render(<DesignSystemProvider><CloudManagement connection={connection} server={{ serverId: 's', deviceId: 'd' }} revision={1} /></DesignSystemProvider>);
+    });
+    fireEvent.change(screen.getByLabelText(m.password), { target: { value: 'replacement password' } });
+    const change = screen.getByRole('button', { name: m.changePassword });
+    fireEvent.click(change);
+    expect(change).toHaveAttribute('aria-disabled', 'true');
+    expect(change).toBeEnabled();
+    await vi.waitFor(() => expect(screen.getByRole('dialog', { name: m.currentPassword })).toBeVisible());
+    const dialog = screen.getByRole('dialog', { name: m.currentPassword });
+    fireEvent.change(within(dialog).getByLabelText(m.password), { target: { value: 'wrong password' } });
+    fireEvent.submit(dialog.querySelector('form')!);
+    await vi.waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(m.wrongPassword));
+    expect(change).not.toHaveAttribute('aria-disabled');
+    expect(call.mock.calls.filter(([method]) => method === 'backup.setKey')).toHaveLength(1);
   });
 
   function renderRestore(encryptedIdentity: Uint8Array, receiptEpoch?: string, disconnectAfterReply = false) {
@@ -175,6 +252,8 @@ describe('cloud management settings', () => {
     const manual = screen.getByRole('button', { name: '立即备份' });
     await waitFor(() => expect(manual).toBeEnabled());
     fireEvent.click(manual);
+    expect(manual).toHaveAttribute('aria-disabled', 'true');
+    expect(manual).toBeEnabled();
     const first = await screen.findByRole('dialog', { name: '备份密码' });
     expect(first).toHaveAccessibleDescription(/至少 12 个字符.*恢复时需要这个密码/);
     expect(within(first).getByRole('button', { name: '取消' })).toBeEnabled();
@@ -183,9 +262,18 @@ describe('cloud management settings', () => {
     expect(within(first).getByLabelText('备份密码')).toHaveAttribute('type', 'text');
     expect(cloud).not.toHaveBeenCalled();
     fireEvent.keyDown(within(first).getByLabelText('备份密码'), { key: 'Escape' });
+    const automatic = screen.getByRole('switch', { name: '自动备份' });
+    await waitFor(() => expect(automatic).toBeEnabled());
+    fireEvent.click(automatic);
+    expect(automatic).toHaveAttribute('aria-disabled', 'true');
+    expect(automatic).toBeEnabled();
+    const setup = await screen.findByRole('dialog', { name: '备份密码' });
+    fireEvent.click(within(setup).getByRole('button', { name: '取消' }));
     const restore = screen.getByRole('button', { name: '从备份恢复' });
     await waitFor(() => expect(restore).toBeEnabled());
     fireEvent.click(restore);
+    expect(restore).toHaveAttribute('aria-disabled', 'true');
+    expect(restore).toBeEnabled();
     const prompt = await screen.findByRole('dialog', { name: '备份密码' });
     fireEvent.change(within(prompt).getByLabelText('备份密码'), { target: { value: 'wrong password' } });
     fireEvent.click(within(prompt).getByRole('button', { name: '从备份恢复' }));

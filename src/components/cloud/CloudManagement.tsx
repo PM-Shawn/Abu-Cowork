@@ -32,6 +32,7 @@ const STORAGE_ROW = 'data-storage-conversation';
 type Settings = z.output<typeof methods['settings.get']['result']>;
 type Usage = z.output<typeof methods['storage.usage']['result']>;
 type Update = z.output<typeof methods['update.status']['result']>;
+type BackupAction = 'password' | 'manual' | 'automatic' | 'restore';
 
 function shownUpdate(update: Update): update is Update & { state: 'available' | 'waitingForTasks' | 'rolledBack' } {
   return update.state === 'available' || update.state === 'waitingForTasks' || update.state === 'rolledBack';
@@ -113,10 +114,15 @@ function ManagementSections({ connection, server, connected, revision, restoreFo
   );
   const [failure, setFailure] = useState('');
   const resolvePrompt = useRef<(value: string | null) => void>(undefined);
-  const [working, setWorking] = useState(false);
+  const requesting = useRef(false);
+  const [working, setWorking] = useState<BackupAction | 'other'>();
   const localBackup = useSyncExternalStore(onBackupCopyChange, () => backupCopyDate(server));
   const [loading, startTransition] = useTransition();
-  const busy = !connected || working || loading;
+  const busy = !connected || working !== undefined || loading;
+  const backupControl = (kind: BackupAction, unavailable = false) => ({
+    busy: working === kind,
+    disabled: working !== kind && (busy || unavailable),
+  });
   // Where each conversation is now: the server's list, and what this computer has done since it was read.
   const cloudTasks = useCloudTaskStore();
   const updatedAt = (id: string) => {
@@ -141,14 +147,19 @@ function ManagementSections({ connection, server, connected, revision, restoreFo
     shown.current = true;
     return () => { shown.current = false; };
   }, []);
-  const request = async (action: (onIdentityCheck: (active: boolean) => void) => Promise<void>, kind?: 'restore') => {
-    if (busy) return;
-    const reportFailure = kind === 'restore' ? beginRestore() : setFailure;
-    setWorking(true);
-    setFailure('');
-    let checkingIdentity = false;
+  const request = async (action: (onIdentityCheck: (active: boolean) => void) => Promise<void>, kind: BackupAction | 'other' = 'other') => {
+    if (busy || requesting.current) return;
+    requesting.current = true;
     try {
+      const reportFailure = kind === 'restore' ? beginRestore() : setFailure;
+      setWorking(kind);
+      setFailure('');
+      let checkingIdentity = false;
       await action(active => { checkingIdentity = active; }).then(undefined, (error: Error) => {
+        if (kind !== 'other' && (error instanceof DOMException || error.message === 'Backup key worker failed')) {
+          reportFailure(t.errorBoundary.appError);
+          return;
+        }
         // age and its stream reader can include fragments of identity.age in their diagnostics.
         const wrongPassword = "no identity matched any of the file's recipients";
         const reason = checkingIdentity && error.message !== wrongPassword ? 'Backup decryption failed' : error.message;
@@ -165,7 +176,10 @@ function ManagementSections({ connection, server, connected, revision, restoreFo
         ]);
         reportFailure(reasons.get(reason) ?? reason);
       });
-    } finally { setWorking(false); }
+    } finally {
+      requesting.current = false;
+      setWorking(undefined);
+    }
   };
   useEffect(() => () => resolvePrompt.current?.(null), [connection, server.serverId]);
   const askPassword = (kind: NonNullable<typeof prompt>) => new Promise<string | null>(resolve => {
@@ -322,12 +336,12 @@ function ManagementSections({ connection, server, connected, revision, restoreFo
         </span>} description={m.passwordHelp}>
           <form onSubmit={event => {
             event.preventDefault();
-            if (passwordLength >= 12) void request(async () => { await savePassword(password); });
+            if (passwordLength >= 12) void request(async () => { await savePassword(password); }, 'password');
           }}>
             <div className="flex items-center gap-2">
-              <SecretField key={String(password.length > 0 && working)} id="cloud-backup-password" autoComplete="new-password"
+              <SecretField key={String(password.length > 0 && working !== undefined)} id="cloud-backup-password" autoComplete="new-password"
                 labels={passwordLabels} value={password} onChange={setPassword} disabled={busy} />
-              <Button type="submit" size="sm" variant="secondary" disabled={busy || passwordLength < 12}>
+              <Button type="submit" size="sm" variant="secondary" {...backupControl('password', passwordLength < 12)}>
                 {settings?.backupKeySet ? m.changePassword : t.common.save}
               </Button>
             </div>
@@ -336,21 +350,21 @@ function ManagementSections({ connection, server, connected, revision, restoreFo
         </SettingRow>
         {failure && <InlineMessage tone="danger">{failure}</InlineMessage>}
         {restoreNotice}
-        <div className="py-3"><Button size="sm" disabled={busy || !settings} onClick={() => request(async () => {
+        <div className="py-3"><Button size="sm" {...backupControl('manual', !settings)} onClick={() => request(async () => {
           if (await ensureKey()) await saveBackupToComputer(connection, server, m.createBackup);
-        })}>{m.createBackup}</Button></div>
+        }, 'manual')}>{m.createBackup}</Button></div>
         {settings && <SettingRow title={m.autoBackup} htmlFor="cloud-auto-backup">
-          <Switch id="cloud-auto-backup" checked={settings.autoBackup} disabled={busy} onCheckedChange={enabled => request(async () => {
+          <Switch id="cloud-auto-backup" checked={settings.autoBackup} {...backupControl('automatic')} onCheckedChange={enabled => request(async () => {
             if (enabled && !await ensureKey()) return;
             if (await configureAutomaticBackup(connection, server, enabled, m.autoBackup)) {
               setSettings(previous => previous && { ...previous, autoBackup: enabled });
             }
-          })} />
+          }, 'automatic')} />
         </SettingRow>}
         {localBackup !== undefined && <p className="py-3 text-ui text-label">{format(m.localBackup, {
           date: new Intl.DateTimeFormat(locale, { month: 'long', day: 'numeric' }).format(localBackup),
         })}</p>}
-        <div className="flex gap-2 py-3"><Button ref={connected ? restoreFocus : undefined} size="sm" disabled={busy} onClick={() => request(async onIdentityCheck => {
+        <div className="flex gap-2 py-3"><Button ref={connected ? restoreFocus : undefined} size="sm" {...backupControl('restore')} onClick={() => request(async onIdentityCheck => {
           await restoreSelectedBackup(connection, server.serverId, () => askPassword('restore'), onIdentityCheck);
         }, 'restore')}>{m.restore}</Button>{settings?.undoRestoreAt !== undefined && <Button size="sm" disabled={busy} onClick={() => request(async () => {
           const date = new Intl.DateTimeFormat(locale, { dateStyle: 'long', timeStyle: 'short' }).format(settings.undoRestoreAt);

@@ -18,6 +18,9 @@ import hello from '../../../protocol/fixtures/v1/session.hello.response.json';
 import storage from '../../../protocol/fixtures/v1/storage.usage.response.json';
 import settings from '../../../protocol/fixtures/v1/settings.get.response.json';
 import CloudSettings from './CloudSettings';
+import { installBackupKeyWorker } from '@/test/backupKeyWorker';
+
+installBackupKeyWorker();
 
 const SERVER = { deviceId: 'office', serverId: 'server', serverName: '我的服务器', serverEndpointId: 'e1' };
 

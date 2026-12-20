@@ -20,6 +20,9 @@ import { openStore } from '../../server/src/store/store';
 import { testDir, manualClock, T0 } from '../../server/src/testing/fixtures';
 import { createBackupHost } from './backup.cjs';
 import { cloudReply, createCloudHost, createLinkHost } from './linkHost.cjs';
+import { installBackupKeyWorker } from '@/test/backupKeyWorker';
+
+installBackupKeyWorker();
 
 const server = { serverId: 'server', deviceId: 'desktop', serverName: 'Cloud', serverEndpointId: 'endpoint' };
 const hash = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');

@@ -1,26 +1,28 @@
-import { Decrypter, Encrypter, generateX25519Identity, identityToRecipient } from 'age-encryption';
+import { Decrypter } from 'age-encryption';
 import { base64ToUint8Array, uint8ArrayToBase64 } from '@/utils/base64';
+import type { BackupKey, BackupKeyReply, BackupKeyTask } from './backupKeyTask';
 import type { CloudClient } from './client';
 
-export async function createBackupKey(password: string, scryptWorkFactor?: number) {
-  if (Array.from(password).length < 12) throw new Error('A backup password requires at least 12 characters');
-  const identity = await generateX25519Identity();
-  const encrypter = new Encrypter();
-  encrypter.setPassphrase(password);
-  if (scryptWorkFactor !== undefined) encrypter.setScryptWorkFactor(scryptWorkFactor);
-  return {
-    recipient: await identityToRecipient(identity),
-    identityFile: uint8ArrayToBase64(await encrypter.encrypt(identity)),
-  };
+function runTask(task: Extract<BackupKeyTask, { kind: 'create' }>): Promise<BackupKey>;
+function runTask(task: Extract<BackupKeyTask, { kind: 'unlock' }>): Promise<string>;
+async function runTask(task: BackupKeyTask): Promise<BackupKey | string> {
+  const worker = new Worker(new URL('./backupKey.worker.ts', import.meta.url), { type: 'module' });
+  return new Promise<BackupKey | string>((resolve, reject) => {
+    worker.onmessage = ({ data }: MessageEvent<BackupKeyReply>) => {
+      if ('error' in data) reject(new Error(data.error));
+      else resolve(data.result);
+    };
+    worker.onerror = worker.onmessageerror = () => reject(new Error('Backup key worker failed'));
+    worker.postMessage(task);
+  }).finally(() => worker.terminate());
 }
 
-export async function unlockBackupIdentity(encryptedIdentity: Uint8Array, password: string): Promise<string> {
-  const decrypter = new Decrypter();
-  decrypter.addPassphrase(password);
-  const identity = await decrypter.decrypt(encryptedIdentity, 'text');
-  if (!identity.startsWith('AGE-SECRET-KEY-1')) throw new Error('Expected an age X25519 identity');
-  await identityToRecipient(identity);
-  return identity;
+export function createBackupKey(password: string, scryptWorkFactor?: number) {
+  return runTask({ kind: 'create', password, scryptWorkFactor });
+}
+
+export function unlockBackupIdentity(encryptedIdentity: Uint8Array, password: string) {
+  return runTask({ kind: 'unlock', encryptedIdentity, password });
 }
 
 export async function setComputerBackupPassword(

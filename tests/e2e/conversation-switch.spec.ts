@@ -92,7 +92,10 @@ function chartReply(): string {
   return [...Array.from({ length: 12 }, (_, index) => paragraph(index)), chart, 'CHART_DONE'].join('\n\n');
 }
 
-async function startSwitchMock(): Promise<{ baseUrl: string; close: () => Promise<void> }> {
+async function startSwitchMock(background?: {
+  completed: Promise<void>;
+  error: Promise<void>;
+}): Promise<{ baseUrl: string; close: () => Promise<void> }> {
   const activeResponses = new Set<ServerResponse>();
   const server = createServer(async (req, res) => {
     activeResponses.add(res);
@@ -104,12 +107,19 @@ async function startSwitchMock(): Promise<{ baseUrl: string; close: () => Promis
       res.end(JSON.stringify({ error: 'unexpected route' }));
       return;
     }
+    const text = lastUserText(body);
+    if (background && text.includes('BACKGROUND_COMPLETED')) await background.completed;
+    if (background && text.includes('BACKGROUND_ERROR')) {
+      await background.error;
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { type: 'invalid_request_error', message: 'Request rejected' } }));
+      return;
+    }
     res.writeHead(200, {
       'cache-control': 'no-cache',
       connection: 'keep-alive',
       'content-type': 'text/event-stream; charset=utf-8',
     });
-    const text = lastUserText(body);
     if (text.includes(RUNNING)) {
       // Thinking that never ends: the turn stays running with its step list open.
       res.write(sseDelta({ reasoning_content: '正在比较几种做法，先看第一种的取舍。' }));
@@ -292,6 +302,54 @@ test.afterEach(async () => {
   dataRoot = undefined;
   if (mock) await mock.close();
   mock = undefined;
+});
+
+test('local background results survive six newer conversations until opened', async () => {
+  test.setTimeout(300_000);
+  let finish!: () => void;
+  let fail!: () => void;
+  const completed = new Promise<void>(resolve => { finish = resolve; });
+  const error = new Promise<void>(resolve => { fail = resolve; });
+  mock = await startSwitchMock({ completed, error });
+  dataRoot = createElectronDataRoot();
+  app = (await launchAbuElectron(dataRoot)).app;
+  const page = await app.firstWindow({ timeout: READY_TIMEOUT });
+  await page.waitForLoadState('domcontentloaded');
+  await expect(page.getByPlaceholder(CHAT_PLACEHOLDER).first()).toBeVisible({ timeout: READY_TIMEOUT });
+  await configureLocalMockProvider(page, mock.baseUrl, { modelId: 'abu-conversation-switch-e2e' });
+  const row = (id: string) => page.locator(`[data-conversation-row="${id}"]`);
+  const newer = async (text: string) => {
+    await startNewTask(page, `${SHORT} ${text}`);
+    await expect(page.getByText('SHORT_DONE', { exact: true })).toBeVisible({ timeout: READY_TIMEOUT });
+    await showSidebar(page);
+    const current = row(await activeConversationId(page));
+    await expect(current.getByRole('status')).toHaveCount(0, { timeout: READY_TIMEOUT });
+    return current;
+  };
+  const other = await newer('READING');
+  for (const result of ['completed', 'error'] as const) {
+    await startNewTask(page, `${SHORT} BACKGROUND_${result.toUpperCase()}`);
+    await showSidebar(page);
+    await expect(other).not.toHaveAttribute('aria-current', 'true');
+    const task = row(await activeConversationId(page));
+    await expect(task.getByRole('status')).toBeVisible({ timeout: READY_TIMEOUT });
+    await other.click();
+    await expect(other).toHaveAttribute('aria-current', 'true');
+    if (result === 'completed') finish();
+    else fail();
+    const mark = result === 'completed' ? task.getByRole('img', { name: '已完成' }) : task.getByText('出错了');
+    await expect(mark).toBeVisible({ timeout: READY_TIMEOUT });
+    for (let i = 1; i <= 6; i++) await newer(`${result} ${i}`);
+    await other.click();
+    await expect(other).toHaveAttribute('aria-current', 'true');
+    await expect(mark).toBeVisible();
+    await task.click();
+    await expect(task).toHaveAttribute('aria-current', 'true');
+    await expect(mark).toHaveCount(0);
+    await other.click();
+    await expect(other).toHaveAttribute('aria-current', 'true');
+    await expect(mark).toHaveCount(0);
+  }
 });
 
 test('switching conversations paints no empty message area and no jump; a running turn and a search hit land as they are', async () => {

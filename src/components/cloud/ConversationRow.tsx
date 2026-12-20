@@ -29,7 +29,8 @@ function useRowStatus(id: string, cloudId: string | undefined, selected: boolean
   const blocked = useCloudTaskStore(s => cloudId && s.goals[cloudId]?.state.phase === 'blocked');
   const folder = useCloudTaskStore(s => cloudId && s.needsFolder[id]);
   const unread = useCloudTaskStore(s => cloudId && s.runHistory[cloudId]?.unread);
-  const local = useChatStore(s => s.conversations[id]?.status);
+  const running = useChatStore(s => s.conversations[id]?.status === 'running');
+  const local = useChatStore(s => s.unreadResults[id]);
   if (task?.status === 'waiting') {
     const label = cloudRunStatusLabel(cloud, task.status, task.waitingFor, task.pendingDetail);
     if (label) return { tone: 'warning', label } as const;
@@ -37,7 +38,7 @@ function useRowStatus(id: string, cloudId: string | undefined, selected: boolean
   if (blocked) return { tone: 'warning', label: cloud.waitingGoalBlocked } as const;
   if (folder) return { tone: 'warning', label: cloud.waitingSaveLocation } as const;
   if (task?.status === 'queued') return { tone: 'neutral', label: cloud.queuedShort } as const;
-  if (local === 'running' || task?.status === 'running' || task?.status === 'retrying') return { tone: 'running', label: cloud.runningShort } as const;
+  if (running || task?.status === 'running' || task?.status === 'retrying') return { tone: 'running', label: cloud.runningShort } as const;
   if (selected) return null;
   if (local === 'error' || (unread && task?.status === 'failed')) return { tone: 'danger', label: cloud.runFailed } as const;
   if (local === 'completed' || (unread && task?.status === 'finished')) return { tone: 'done', label: cloud.runCompleted } as const;
@@ -82,19 +83,19 @@ export default memo(function ConversationRow({
   const serverTitle = useCloudTaskStore(s => waiting && cloudId ? s.conversations[cloudId]?.title : undefined);
   const rawTitle = conv?.title ?? other?.title ?? serverTitle;
   if (rawTitle === undefined) return null;
-  const title = rawTitle.replace(/\[Attachment:\s*`[^`]*`\]\s*/g, '').trim() || rawTitle;
+  const title = waiting && !rawTitle.trim() ? t.cloud.loadingConversationName
+    : rawTitle.replace(/\[Attachment:\s*`[^`]*`\]\s*/g, '').trim() || rawTitle;
   const device = other && (other.deviceName ?? t.cloud.otherComputer);
   const open = () => {
     if (conv) {
       const local = useChatStore.getState();
-      const state = local.conversations[id]?.status;
-      if (state === 'completed' || state === 'error') local.clearCompletedStatus(id);
+      if (local.unreadResults[id]) local.clearCompletedStatus(id);
     }
     onSelect(id);
   };
   return (
     <div
-      {...conversationRowProps(id)}
+      {...conversationRowProps(id, waiting ? 'waiting' : project ? `project:${conv?.projectId}` : 'recent')}
       role="button"
       tabIndex={0}
       onClick={open}

@@ -641,6 +641,8 @@ interface ChatState {
   /** Active/loaded conversations with full messages — NOT persisted.
    *  Only contains the active conversation + LRU cache of recent ones (~5). */
   conversations: Record<string, Conversation>;
+  /** Session-only results stay visible after the full conversation is unloaded. */
+  unreadResults: Partial<Record<string, 'completed' | 'error'>>;
   /** Conversations whose record is on disk and could not be read — NOT persisted.
    *  Such a conversation is held in `conversations` under no form: an unread
    *  record is unknown, never empty. A read that succeeds removes the entry. */
@@ -939,6 +941,7 @@ export const useChatStore = create<ChatStore>()(
     immer((set, get) => ({
       conversationIndex: {} as Record<string, ConversationMeta>,
       conversations: {},
+      unreadResults: {},
       loadFailures: {},
       activeConversationId: null,
       agentStates: new Map(),
@@ -1082,6 +1085,7 @@ export const useChatStore = create<ChatStore>()(
         // Discard if user already clicked another conversation while loading
         if (seq !== switchSeq) return;
 
+        if (get().unreadResults[id]) get().clearCompletedStatus(id);
         set((state) => {
           state.activeConversationId = id;
           state.pendingExpertContact = null;
@@ -1366,6 +1370,7 @@ export const useChatStore = create<ChatStore>()(
         const nextAgentStates = removeConversationAgentState(get().agentStates, id);
         set((state) => {
           delete state.conversations[id];
+          delete state.unreadResults[id];
           delete state.loadFailures[id];
           delete state.stagedExpertContacts[id];
           delete state.conversationIndex[id];
@@ -2619,8 +2624,10 @@ export const useChatStore = create<ChatStore>()(
           if (isTerminal) {
             state.agentStates = nextAgentStates;
           }
+          if (status === 'running') delete state.unreadResults[convId];
           const conv = state.conversations[convId];
           if (conv) {
+            if (isTerminal) state.unreadResults[convId] = status;
             const prevStatus = conv.status;
             // Fix #2: 'error' is also a terminal state — the user message +
             // partial assistant reply are already appended to messages.jsonl
@@ -2664,6 +2671,7 @@ export const useChatStore = create<ChatStore>()(
 
       clearCompletedStatus: (convId) => {
         set((state) => {
+          delete state.unreadResults[convId];
           const conv = state.conversations[convId];
           if (conv && (conv.status === 'completed' || conv.status === 'error')) {
             conv.status = 'idle';

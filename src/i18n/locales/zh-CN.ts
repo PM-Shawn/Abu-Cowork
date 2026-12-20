@@ -4131,6 +4131,8 @@ const zhCN: TranslationDict = {
     retryStep: '再做一次',
     stopTask: '停止任务',
     needsActionSection: '等你处理',
+    loadingConversationName: '正在读取对话名称…',
+    conversationNameUnavailable: '尚未读到对话名称，请稍后再试。',
     needsActionCount: '等你处理（{count}）',
     needsActionExpandMore: '展开其余 {count} 项',
     needsActionCollapse: '收起',

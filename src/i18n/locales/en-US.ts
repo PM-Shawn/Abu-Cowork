@@ -4129,6 +4129,8 @@ const enUS: TranslationDict = {
     retryStep: 'Try again',
     stopTask: 'Stop task',
     needsActionSection: 'Waiting for you',
+    loadingConversationName: 'Loading conversation name…',
+    conversationNameUnavailable: 'The conversation name is not available yet. Try again shortly.',
     needsActionCount: 'Waiting for you ({count})',
     needsActionExpandMore: 'Show {count} more',
     needsActionCollapse: 'Show less',

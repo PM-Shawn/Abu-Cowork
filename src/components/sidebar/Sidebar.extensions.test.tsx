@@ -93,6 +93,7 @@ function resetChat(overrides: Record<string, unknown> = {}) {
   chat.state = {
     conversationIndex: {},
     conversations: {},
+    unreadResults: {},
     loadFailures: {},
     activeConversationId: null,
     startNewConversation: vi.fn(),
@@ -293,7 +294,7 @@ describe('Sidebar — Recents row menu', () => {
   afterEach(() => cleanup());
 
   it('clears local completion when the user is already reading the conversation', () => {
-    resetChat({ activeConversationId: 'c1', conversationIndex: { c1: CONVERSATION }, conversations: { c1: { status: 'completed' } } });
+    resetChat({ activeConversationId: 'c1', conversationIndex: { c1: CONVERSATION }, unreadResults: { c1: 'completed' } });
     renderSidebar();
     expect(screen.queryByLabelText('已完成')).toBeNull();
     expect(chat.state.clearCompletedStatus).toHaveBeenCalledWith('c1');
@@ -302,7 +303,7 @@ describe('Sidebar — Recents row menu', () => {
   it.each(['completed', 'error'])('keeps a local %s indicator until the row is opened', (status) => {
     vi.useFakeTimers();
     try {
-      resetChat({ conversationIndex: { c1: CONVERSATION }, conversations: { c1: { status } } });
+      resetChat({ conversationIndex: { c1: CONVERSATION }, unreadResults: { c1: status } });
       renderSidebar();
       act(() => vi.advanceTimersByTime(11000));
       expect(chat.state.clearCompletedStatus).not.toHaveBeenCalled();

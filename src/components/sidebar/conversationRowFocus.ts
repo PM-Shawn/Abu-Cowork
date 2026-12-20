@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef } from 'react';
+import { useLayoutEffect, useMemo, useReducer, useRef } from 'react';
 import { lastInputWasPointer } from '@/components/ds/input-modality';
 import { focusIsOnWindow } from '@/components/toolbox/cardFocus';
 
@@ -9,43 +9,41 @@ import { focusIsOnWindow } from '@/components/toolbox/cardFocus';
  * home (a project's own row), else the entry that starts a conversation, so it never ends up on
  * the window. The notice that offers to undo the delete is not given the focus.
  *
- * A list is the frame of one `RowMenus`: the recent tasks, and the tasks of each expanded project.
- *
- * The project helper (`projectRowFocus.ts`) acts in the render after the row has gone. A
- * conversation is deleted straight from its menu, with no question in between, so the row can
- * be gone while the menu is still closing with the focus in it: the move then waits for the
- * menu's close hook.
+ * Capture the list and position at selection. During confirmation or IPC the conversation
+ * can move between the waiting list, recent tasks and projects. Only a successful delete
+ * schedules a focus change, even if the original row has already left the page.
  */
 
 const ROW = 'data-conversation-row';
-const LIST = '[data-row-menus]';
+const GROUP = 'data-conversation-group';
 const NEW_TASK = '[data-sidebar-action="new-task"]';
 
 /** Spread on the element that is a conversation's row; `id` is how the row is found again. */
-export function conversationRowProps(id: string): Record<string, string> {
-  return { [ROW]: id };
+export function conversationRowProps(id: string, group: string): Record<string, string> {
+  return { [ROW]: id, [GROUP]: group };
 }
 
 /** The conversation's row on the page, or null. */
 export function conversationRowElement(id: string): HTMLElement | null {
-  return rowsIn(document).find((row) => row.getAttribute(ROW) === id) ?? null;
+  return allRows().find((row) => row.getAttribute(ROW) === id) ?? null;
 }
 
 /** Where a row sat when it was noted. */
 interface ConversationRowPlace {
   id: string;
-  /** The list the row was in, or null for a row outside every list. */
-  list: HTMLElement | null;
+  group: string | null;
+  menu: Element | null;
   /** Its place among the rows of that list, or -1. */
   index: number;
 }
 
-const rowsIn = (list: ParentNode) => Array.from(list.querySelectorAll<HTMLElement>(`[${ROW}]`));
-const isOnPage = (id: string) => rowsIn(document).some((row) => row.getAttribute(ROW) === id);
+const allRows = () => Array.from(document.querySelectorAll<HTMLElement>(`[${ROW}]`));
+const rowsIn = (group: string | null) => allRows().filter(row => row.getAttribute(GROUP) === group);
 
 /** False when the page shows neither a row of the list, nor its home, nor the entry that starts a conversation. */
 function focusAfter(place: ConversationRowPlace, home: HTMLElement | null): boolean {
-  const left = place.list === null ? rowsIn(document) : place.list.isConnected ? rowsIn(place.list) : [];
+  // A group can briefly have no rows, unmount, then return before deletion finishes.
+  const left = rowsIn(place.group);
   const target = (place.index >= 0 ? left[Math.min(place.index, left.length - 1)] : undefined)
     ?? (home?.isConnected ? home : null)
     ?? document.querySelector<HTMLElement>(NEW_TASK);
@@ -54,8 +52,8 @@ function focusAfter(place: ConversationRowPlace, home: HTMLElement | null): bool
 }
 
 export interface ConversationRowFocus {
-  /** Call right before a row's conversation is deleted. */
-  note: (id: string) => void;
+  /** Call the returned function only when the delete succeeds. */
+  capture: (id: string) => () => void;
   /** A row menu opened: a row noted for a menu that never finished closing is dropped. */
   forget: () => void;
   /**
@@ -70,7 +68,7 @@ export interface ConversationRowFocus {
  * over the page and its owner places it, so the sidebar's rows move none.
  */
 export const NO_CONVERSATION_ROW_FOCUS: ConversationRowFocus = {
-  note: () => undefined,
+  capture: () => () => undefined,
   forget: () => undefined,
   afterMenuClose: () => undefined,
 };
@@ -82,29 +80,35 @@ export const NO_CONVERSATION_ROW_FOCUS: ConversationRowFocus = {
  */
 export function useConversationRowFocus(home?: () => HTMLElement | null): ConversationRowFocus {
   const leaving = useRef<ConversationRowPlace | null>(null);
+  const [, scheduleFocus] = useReducer((revision: number) => revision + 1, 0);
   const homeOf = useRef(home);
   useLayoutEffect(() => { homeOf.current = home; });
-  // After every render: the row noted in a handler is gone by the render that follows the store change.
   useLayoutEffect(() => {
     const place = leaving.current;
-    if (!place || isOnPage(place.id)) return;
+    if (!place || conversationRowElement(place.id)) return;
     // The menu the delete was chosen from is still closing with the focus in it: its close
     // hook moves on from here.
-    if (document.activeElement?.closest('[role="menu"]')) return;
+    if (place.menu?.contains(document.activeElement)) return;
     leaving.current = null;
     if (focusIsOnWindow()) focusAfter(place, homeOf.current?.() ?? null);
   });
   return useMemo(() => ({
-    note: (id) => {
-      const row = rowsIn(document).find((candidate) => candidate.getAttribute(ROW) === id);
-      const list = row?.closest<HTMLElement>(LIST) ?? null;
-      leaving.current = { id, list, index: row ? rowsIn(list ?? document).indexOf(row) : -1 };
+    capture: (id) => {
+      const row = conversationRowElement(id);
+      const group = row?.getAttribute(GROUP) ?? null;
+      const menu = document.activeElement?.closest('[role="menu"]') ?? null;
+      const index = row ? rowsIn(group).indexOf(row) : -1;
+      return () => {
+        leaving.current = { id, group, menu, index };
+        scheduleFocus();
+      };
     },
     forget: () => { leaving.current = null; },
     afterMenuClose: (event) => {
       const place = leaving.current;
-      if (!place || isOnPage(place.id)) return;
+      if (!place || conversationRowElement(place.id)) return;
       leaving.current = null;
+      if (!focusIsOnWindow() && !place.menu?.contains(document.activeElement)) return;
       if (focusAfter(place, homeOf.current?.() ?? null)) event.preventDefault();
     },
   }), []);

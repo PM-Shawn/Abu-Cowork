@@ -27,6 +27,9 @@ import AccountMenu from '@/components/sidebar/AccountMenu';
 import { compareByRecentActivity, conversationActivityAt } from '@/core/session/conversationActivity';
 import type { ConversationMeta } from '@/core/session/conversationWriter';
 import { useCloudTaskStore, type CloudConversationState } from '@/stores/cloudTaskStore';
+import { cloudConnection } from '@/core/cloud/connection';
+import { cloudConversationOf } from '@/core/cloud/conversationPlace';
+import { useHandoffStore } from '@/core/cloud/handoffStore';
 import ProjectsSection from '@/components/sidebar/ProjectsSection';
 import CloudNeedsActionSection from '@/components/cloud/CloudNeedsActionSection';
 import ConversationRow from '@/components/cloud/ConversationRow';
@@ -65,9 +68,9 @@ export default function Sidebar({ windowsWorkspaceHeader = false }: SidebarProps
   const openTeam = useSettingsStore((s) => s.openTeam);
   const openAutomation = useSettingsStore((s) => s.openAutomation);
   const viewMode = useSettingsStore((s) => s.viewMode);
-  const activeStatus = useChatStore(s => activeConversationId ? s.conversations[activeConversationId]?.status : undefined);
+  const activeStatus = useChatStore(s => activeConversationId ? s.unreadResults[activeConversationId] : undefined);
   useEffect(() => {
-    if (viewMode === 'chat' && activeConversationId && (activeStatus === 'completed' || activeStatus === 'error')) {
+    if (viewMode === 'chat' && activeConversationId && activeStatus) {
       useChatStore.getState().clearCompletedStatus(activeConversationId);
     }
   }, [activeConversationId, activeStatus, viewMode]);
@@ -98,8 +101,8 @@ export default function Sidebar({ windowsWorkspaceHeader = false }: SidebarProps
   const [editingId, setEditingId] = useState<string | null>(null);
   const renameAfterClose = useRef<string | null>(null);
   // The conversation whose export window opens once the row menu has gone.
-  const exportAfterClose = useRef<{ id: string; mirror?: CloudConversationState } | null>(null);
-  const serverDeleteAfterClose = useRef<CloudConversationState | null>(null);
+  const exportAfterClose = useRef<(() => void) | null>(null);
+  const serverDeleteAfterClose = useRef<(() => void) | null>(null);
   // 交给云端继续, 移回这台电脑 or the cancel of a waiting move, started once the row menu has gone.
   const moveAfterClose = useRef<(() => void) | null>(null);
   // After a conversation is deleted the focus goes on to a row, never to the window.
@@ -184,22 +187,22 @@ export default function Sidebar({ windowsWorkspaceHeader = false }: SidebarProps
     useProjectStore.getState().clearRevealConversation();
   }, [revealsRecent, revealConversationId, recentsCollapsed]);
 
-  const handleExport = async (convId: string) => {
+  const handleExport = async (convId: string, waiting: boolean) => {
     // Ensure the conversation is loaded before the dialog reads from it;
     // the dialog itself will call exportConversationForShare which also
     // guards with loadConversation, but awaiting here means the dialog
     // opens straight into the "ready" state when possible.
     await loadConversation(convId);
+    if (waiting && !useChatStore.getState().conversationIndex[convId]?.title.trim()) return;
     setShare({ id: convId });
   };
 
   const activeProjects = Object.values(projectsMap).filter((p) => !p.archived);
 
-  const askServerDelete = async (item: CloudConversationState) => {
+  const askServerDelete = async (id: string, current: () => CloudConversationState | undefined, focusAfterDelete: () => void) => {
     const { serverConversationInCloud } = await import('@/core/cloud/conversationDeletion');
-    const stillShown = () => useCloudTaskStore.getState().conversations[item.id]?.serverId === item.serverId
-      && serverConversationInCloud(item.id);
-    if (stillShown()) await deletion.ofCloud(item.id, item.title, stillShown);
+    const currentTask = () => serverConversationInCloud(id) ? current() : undefined;
+    if (await deletion.ofCloud(id, () => currentTask()?.title, () => !!currentTask())) focusAfterDelete();
   };
 
   // 重命名 and 导出会话 only mark the row; what they open comes once the menu has gone, from
@@ -221,10 +224,9 @@ export default function Sidebar({ windowsWorkspaceHeader = false }: SidebarProps
       event.preventDefault();
       setEditingId(renameId);
     } else if (target) {
-      if (target.mirror) setShare(target);
-      else void handleExport(target.id);
+      target();
     } else if (serverDelete) {
-      void askServerDelete(serverDelete);
+      serverDelete();
     } else if (move) {
       move();
     } else {
@@ -248,24 +250,42 @@ export default function Sidebar({ windowsWorkspaceHeader = false }: SidebarProps
   const conversationMenuItems = (convId: string, waiting = false) => {
     const convMeta = Object.hasOwn(conversationIndex, convId) ? conversationIndex[convId] : undefined;
     const tasks = useCloudTaskStore.getState();
+    const snapshot = cloudConnection.getSnapshot();
+    const serverId = snapshot.server?.serverId;
+    const cloudId = cloudConversationOf(convId, {
+      snapshot, handoff: useHandoffStore.getState(), cloudTasks: tasks,
+    }) ?? convId;
     const mirror = convMeta ? undefined : waiting
-      ? tasks.conversations[tasks.links[convId]?.cloudId ?? convId]
+      ? tasks.conversations[cloudId]
       : otherComputers.find(item => item.id === convId);
     if (!convMeta && !mirror) return null;
+    const currentMirror = () => {
+      if (!mirror || cloudConnection.getSnapshot().server?.serverId !== serverId) return;
+      const item = useCloudTaskStore.getState().conversations[mirror.id];
+      if (item?.id === mirror.id && (!item.serverId || item.serverId === serverId)) return item;
+    };
+    const unavailable = waiting && !(convMeta?.title ?? mirror?.title)?.trim() ? t.cloud.conversationNameUnavailable : undefined;
     const reason = mirror && mirror.location === 'device'
-      ? format(t.cloud.otherDeviceMenuDisabled, { device: mirror.deviceName ?? t.cloud.otherComputer }) : undefined;
+      ? format(t.cloud.otherDeviceMenuDisabled, { device: mirror.deviceName ?? t.cloud.otherComputer }) : unavailable;
     return (
       <>
         {/* Rename and export start from the menu's close-focus hook; see runAfterMenuClose. */}
-        {(convMeta || reason) && (
-          <MenuItem icon={AppIcons.rename} disabled={!convMeta} title={reason} onSelect={() => { renameAfterClose.current = convId; }}>
+        {(convMeta || mirror?.location === 'device') && (
+          <MenuItem icon={AppIcons.rename} disabled={!!reason} title={reason} onSelect={() => { renameAfterClose.current = convId; }}>
             {t.sidebar.renameConversation}
           </MenuItem>
         )}
-        <MenuItem icon={AppIcons.download} onSelect={() => { exportAfterClose.current = { id: mirror?.id ?? convId, mirror }; }}>
+        <MenuItem icon={AppIcons.download} disabled={!!unavailable} title={unavailable} onSelect={() => {
+          exportAfterClose.current = () => {
+            if (!mirror) return void handleExport(convId, waiting);
+            if (!waiting) return setShare({ id: mirror.id, mirror });
+            const item = currentMirror();
+            if (item?.title.trim()) setShare({ id: item.id, mirror: item });
+          };
+        }}>
           {t.sidebar.exportConversation}
         </MenuItem>
-        {!waiting && convMeta && activeProjects.length > 0 && (
+        {convMeta && activeProjects.length > 0 && (
           <MenuSub icon={AppIcons.import} label={t.project.moveToProject}>
             {/* A long project list scrolls inside the submenu instead of running off the window. */}
             <div className="max-h-60 overflow-y-auto">
@@ -279,7 +299,7 @@ export default function Sidebar({ windowsWorkspaceHeader = false }: SidebarProps
                 </MenuItem>
               ))}
             </div>
-            {convMeta?.projectId && (
+            {!waiting && convMeta.projectId && (
               <>
                 <MenuSeparator />
                 <MenuItem
@@ -292,11 +312,20 @@ export default function Sidebar({ windowsWorkspaceHeader = false }: SidebarProps
             )}
           </MenuSub>
         )}
+        {waiting && convMeta?.projectId && (
+          <MenuItem icon={AppIcons.remove} onSelect={() => useChatStore.getState().setConversationProject(convId, undefined)}>
+            {t.project.removeFromProject}
+          </MenuItem>
+        )}
         {!waiting && convMeta && <ConversationMoveMenuItems conversationId={convId} onChoose={(run) => { moveAfterClose.current = run; }} />}
         <MenuSeparator />
-        <MenuItem icon={AppIcons.delete} tone="danger" disabled={mirror?.location === 'device'} title={reason} onSelect={() => {
-          if (convMeta) deletion.fromMenu(convId);
-          else if (mirror?.location === 'cloud') serverDeleteAfterClose.current = mirror;
+        <MenuItem icon={AppIcons.delete} tone="danger" disabled={!!reason} title={reason} onSelect={() => {
+          if (convMeta) {
+            deletion.fromMenu(convId, waiting ? id => id === cloudId && cloudConnection.getSnapshot().server?.serverId === serverId : undefined);
+          } else if (mirror?.location === 'cloud') {
+            const focusAfterDelete = rowFocus.capture(convId);
+            serverDeleteAfterClose.current = () => { void askServerDelete(mirror.id, currentMirror, focusAfterDelete); };
+          }
         }}>
           {t.sidebar.deleteConversation}
         </MenuItem>

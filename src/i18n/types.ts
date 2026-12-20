@@ -4948,6 +4948,8 @@ export interface TranslationDict {
     retryStep: string;
     stopTask: string;
     needsActionSection: string;
+    loadingConversationName: string;
+    conversationNameUnavailable: string;
     needsActionCount: string;
     needsActionExpandMore: string;
     needsActionCollapse: string;

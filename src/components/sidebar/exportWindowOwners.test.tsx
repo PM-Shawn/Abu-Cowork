@@ -112,6 +112,7 @@ beforeEach(() => {
   chat.state = {
     conversationIndex: { c1: FIRST, c2: SECOND },
     conversations: {},
+    unreadResults: {},
     activeConversationId: null,
     startNewConversation: vi.fn(),
     switchConversation: vi.fn(),

@@ -170,6 +170,7 @@ beforeEach(() => {
     loadConversation: vi.fn(() => Promise.resolve()),
     activeConversationId: null,
     conversations: {},
+    unreadResults: {},
     conversationIndex: {},
     loadFailures: {},
     setConversationProject: vi.fn(),

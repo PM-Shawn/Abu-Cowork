@@ -7,16 +7,18 @@ import { analyzeCommand } from '@/core/tools/commandSafety';
 import { decideCommandUnderRunPermissionCeiling, decideFileUnderRunPermissionCeiling, decideToolUnderRunPermissionCeiling,
   getReadOnlyRunToolAllowlist, getSafeRunToolAllowlist } from '@/core/permissions/runPermissionCeiling';
 import { matchesToolName } from '@/core/skill/toolFilter';
-import type { WorkerStartParams } from '@abu/protocol/worker';
+import { daemonMethods, type WorkerStartParams } from '@abu/protocol/worker';
+import { resultCount, searchLimits } from '@abu/protocol/tool-limits';
 import { reviewAction } from '@/core/safety/reviewer';
 import { delegateDefinition } from './workerDelegation';
 import { toolResultToString } from '@/core/tools/toolResultToString';
-import { getI18n } from '@/i18n';
+import { format, getI18n } from '@/i18n';
 import {
   readFileTool, writeFileTool, editFileTool, listDirectoryTool, searchFilesTool, findFilesTool,
 } from '@/core/tools/definitions/fileTools';
 import { runCommandTool } from '@/core/tools/definitions/commandTools';
 import { createEnvFetchTool } from './envFetch';
+import { createWebSearchTool, DEFAULT_SEARCH_MARKET } from '@/core/tools/definitions/webTools';
 import { commandInput, createEnvJobTools, runEnvCommand, startEnvJob } from './envJobs';
 import { askUserQuestionTool } from '@/core/tools/definitions/askUserQuestionTool';
 import type { DeviceToolDefinition, ServerToolDefinition } from '@abu/protocol/worker';
@@ -28,12 +30,15 @@ import { createLocalStepTools } from '../localStepTools';
 import { createConnectorTools } from '../connectorTools';
 import { ENV_WORKSPACE, type EnvFiles } from './envFiles';
 import { createEnvFileAccess } from './envFileAccess';
+import { workerMemoryTools } from './workerMemory';
+import { createSkillTools, type SkillHost } from '@/core/tools/definitions/skillTools';
 
 const FILE_TOOLS: readonly ToolDefinition[] = [readFileTool, writeFileTool, editFileTool, listDirectoryTool, searchFilesTool, findFilesTool];
 
 type Gate = { decision: 'allow' } | { decision: 'deny'; reason: string } | { decision: 'confirm'; detail: WaitDetail };
 
 export interface WorkerToolInvokerOptions {
+  skills: () => SkillHost;
   ceiling?: WorkerStartParams['runPermissionCeiling'];
   daemon: Pick<DaemonChannel, 'request'>;
   env: EnvFiles;
@@ -63,6 +68,25 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
     : ceiling && 'allowedTools' in ceiling ? ceiling.allowedTools : undefined;
   const owned = new WeakSet<ToolFileAccess>();
   const catalog = new Map<string, ToolDefinition>();
+  const search = createWebSearchTool((query, params, context) => {
+    if (!context?.toolCallId) throw new Error('Search requires a tool identity');
+    return options.daemon.request('web.search', { toolUseId: context.toolCallId, query, ...params });
+  });
+  catalog.set(search.name, {
+    ...search, location: 'server', externalEffect: 'none',
+    async execute(input, context) {
+      const parsed = daemonMethods['web.search'].params.safeParse({
+        toolUseId: context?.toolCallId, query: input.query, count: resultCount(input.count, searchLimits),
+        market: input.market === undefined ? DEFAULT_SEARCH_MARKET : input.market, freshness: input.freshness,
+      });
+      if (!parsed.success || !parsed.data.query.trim()) return format(getI18n().toolResult.web.invalidSearch, searchLimits);
+      return search.execute(parsed.data, context);
+    },
+  });
+  for (const tool of workerMemoryTools(options.daemon)) catalog.set(tool.name, tool);
+  for (const tool of Object.values(createSkillTools(options.skills))) {
+    catalog.set(tool.name, { ...tool, externalEffect: 'none', location: 'server' });
+  }
   catalog.set(delegateDefinition.name, { ...delegateDefinition, execute: options.delegate });
   for (const tool of FILE_TOOLS) catalog.set(tool.name, { ...tool, externalEffect: 'none', location: 'server' });
   catalog.set(runCommandTool.name, {
@@ -166,7 +190,9 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
     }
   }
 
+  let memoryRevision = 0;
   const invoker: ToolInvoker = {
+    get memoryRevision() { return memoryRevision; },
     failureMode: 'terminate',
     getAllTools: () => [...catalog.values()].filter(tool => !roster || roster.some(pattern => matchesToolName(tool.name, pattern))).map(tool => ({
       ...tool,
@@ -187,7 +213,9 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
           return approval.reason ? `${cancelled}: ${approval.reason}` : cancelled;
         }
       }
-      return execute(tool, input, context);
+      const result = await execute(tool, input, context);
+      if (name === 'update_memory') memoryRevision++;
+      return result;
     },
     toolResultToString,
   };

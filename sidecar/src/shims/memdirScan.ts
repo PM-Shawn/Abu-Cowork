@@ -53,14 +53,22 @@
  * verbatim logic ported from the real `scan.ts`.
  */
 import * as fs from 'node:fs/promises';
+import * as path from 'node:path';
+import { currentRuntimeHost } from '../runtimeHostContext';
 import type { MemoryHeader, MemoryType, MemorySource } from '@/core/memdir/types';
 import { MEMORY_INDEX_FILENAME, MAX_MEMORY_FILES, parseBoolField, parseFrontmatter } from '@/core/memdir/types';
 import { getMemoryDir, joinPath } from './memdirPaths';
+import type { ShimThrowKind } from './shimThrowKind';
+
+/** `scanMemoryFilesAt` refuses a cloud task's memory folder that resolves elsewhere through a link. */
+export const SHIM_THROW_KIND: ShimThrowKind = 'input-check';
 
 const VALID_TYPES: ReadonlySet<string> = new Set(['user', 'feedback', 'project', 'reference']);
 const VALID_SOURCES: ReadonlySet<string> = new Set(['agent_explicit', 'auto_flush', 'user_manual']);
 
 export async function scanMemoryFiles(workspacePath?: string | null): Promise<MemoryHeader[]> {
+  // Callers combine a global scan and a project scan.
+  if (workspacePath && currentRuntimeHost()?.memoryProjectKey === null) return [];
   return scanMemoryFilesAt(await getMemoryDir(workspacePath));
 }
 
@@ -73,8 +81,17 @@ export async function scanMemoryFilesAt(dir: string): Promise<MemoryHeader[]> {
     return []; // Directory doesn't exist yet
   }
 
+  const host = currentRuntimeHost();
+  const worker = host?.memoryProjectKey !== undefined;
+  if (worker) {
+    const { homeDir } = host.directories;
+    if (await fs.realpath(dir) !== path.join(await fs.realpath(homeDir), path.relative(homeDir, dir))) {
+      throw new Error('Invalid memory directory');
+    }
+  }
   const mdFiles = dirEntries.filter(
-    (e) => e.name.endsWith('.md') && e.name !== MEMORY_INDEX_FILENAME && !e.isDirectory(),
+    (e) => e.name.endsWith('.md') && e.name !== MEMORY_INDEX_FILENAME
+      && (worker ? e.isFile() && !e.name.startsWith('.') : !e.isDirectory()),
   );
 
   const headers: MemoryHeader[] = [];
@@ -123,6 +140,7 @@ export async function scanMemoryFilesAt(dir: string): Promise<MemoryHeader[]> {
 }
 
 export async function loadMemoryIndex(workspacePath?: string | null): Promise<string> {
+  if (workspacePath && currentRuntimeHost()?.memoryProjectKey === null) return '';
   const dir = await getMemoryDir(workspacePath);
   const indexPath = joinPath(dir, MEMORY_INDEX_FILENAME);
   try {
@@ -138,7 +156,7 @@ const SCAN_TTL_MS = 5 * 60 * 1000;
 const scanCache = new Map<string, { headers: MemoryHeader[]; expiresAt: number }>();
 
 function cacheKey(workspacePath: string | null | undefined): string {
-  return workspacePath ?? '__global__';
+  return workspacePath || '__global__';
 }
 
 /** Verbatim-ported cached variant of scanMemoryFiles — same TTL-cache logic as the real scan.ts. */

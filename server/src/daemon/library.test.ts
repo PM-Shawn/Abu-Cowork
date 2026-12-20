@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, truncateSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createEventLog } from '../link/events';
@@ -23,6 +23,22 @@ describe('server library', () => {
     mkdirSync(root, { recursive: true });
     writeFileSync(join(root, name), 'A memory written by the cloud worker.');
   }
+
+  it('syncs creation, revision and deletion of worker notes without staging files', () => {
+    const dir = join(fixture.store.dataDir, 'home', '.abu', 'projects', 'cloud_folder_42', 'memory');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, '.abu-sync-note'), 'pending');
+    const note = join(dir, 'note.md');
+    for (const content of ['first', 'second revision', null]) {
+      fixture.clock.advance(10);
+      if (content === null) unlinkSync(note);
+      else writeFileSync(note, content);
+      library.scan();
+      expect(library.pull('desktop-a', null).changes).toMatchObject([
+        { path: 'projects/cloud_folder_42/memory/note.md', deleted: content === null },
+      ]);
+    }
+  });
 
   it('keeps offline library changes available through pull without replaying notifications', () => {
     const since = events.currentSeq();

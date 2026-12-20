@@ -3697,6 +3697,91 @@ document.getElementById('user').addEventListener('input', () => {
     expect(run.model.calls).toEqual([]);
   }, 20_000);
 
+  it('uses the daemon search result as a read-only tool under read_tools', async () => {
+    const results = [{ title: 'Office', url: 'https://example.org/', snippet: 'Notes', source: 'example.org' }];
+    const run = await fixture((_call, index) => index ? 'Done.' : { calls: [
+      { id: 'search', name: 'web_search', input: { query: 'notes', count: 80 } },
+    ] });
+    const attempt = await launch(run.options({
+      start: { runPermissionCeiling: { version: 1, source: 'trigger', capability: 'read_tools' } },
+      intercept: async ({ method }) => method === 'web.search' ? { result: { results } } : undefined,
+    }));
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(requestsOf(attempt, 'web.search')).toEqual([{ toolUseId: 'search', query: 'notes', count: 20, market: 'zh-CN' }]);
+    expect(requestsOf(attempt, 'ops.begin')).toEqual([]);
+    expect(toolResults(run.model.calls[1]).web_search).toContain(`<!--SEARCH_JSON:${JSON.stringify(results)}-->`);
+  }, 20_000);
+
+  it('keeps both memories and refreshes the prompt when two tasks write to one project', async () => {
+    const projectKey = 'demo';
+    const make = (name: string) => fixture((_call, index) => {
+      if (index === 0) return { calls: [{ id: 'save', name: 'update_memory', input: { name, content: name + ' preference' } }] };
+      if (index === 1) return { calls: [{ id: 'recall', name: 'recall', input: { query: name } }] };
+      return 'Done.';
+    });
+    const alpha = await make('alpha');
+    const beta = await make('beta');
+    const dataDir = alpha.options().dataDir;
+    await Promise.all(([['alpha', alpha], ['beta', beta]] as const).map(async ([name, run]) => {
+      const attempt = await launch(run.options({
+        dataDir, start: { projectKey, conversationId: name, runId: 'run-' + name, message: 'Remember this ' + name },
+        intercept: async ({ method }) => method === 'memory.conversations' ? { result: [] } : undefined,
+      }));
+      expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+      const system = run.model.calls[1].messages.filter(m => m.role === 'system').map(m => m.content).join('\n');
+      expect(system, toolResults(run.model.calls[1]).update_memory).toContain('project_' + name + '.md');
+      expect(toolResults(run.model.calls[2]).recall).toContain(name + ' preference');
+    }));
+    const dir = path.join(dataDir, 'home/.abu/projects', projectKey, 'memory');
+    const index = await fs.readFile(path.join(dir, 'MEMORY.md'), 'utf8');
+    for (const name of ['alpha', 'beta']) {
+      const file = 'project_' + name + '.md';
+      expect(index).toContain(file);
+      expect(await fs.readFile(path.join(dir, file), 'utf8')).toContain('accessCount: 1');
+    }
+  }, 20_000);
+
+  it('restores skill arguments and keeps unrelated tools available across worker replacement', async () => {
+    const run = await fixture((_call, index) => {
+      if (index === 0) return { calls: [{ id: 'load', name: 'use_skill', input: { skill_name: 'summary', context: 'notes' } }] };
+      if (index === 1) return { calls: [{ id: 'remove', name: 'run_command', input: { command: 'rm -f note.txt' } }] };
+      return 'Done.';
+    });
+    const options = run.options();
+    const skill = path.join(options.dataDir, 'home/.abu/skills/summary');
+    await fs.mkdir(skill, { recursive: true });
+    await fs.writeFile(path.join(skill, 'SKILL.md'),
+      '---\nname: summary\ndescription: Summarize notes\nblocked-tools: [computer, write_file]\n---\nSummarize $ARGUMENTS.');
+    await refreshSkills(options.environment.skills, options);
+    const first = await launch(options);
+    expect((await settle(first)).settled, first.stderr()).toMatchObject({ stopReason: 'suspended' });
+    expect(run.store.saved?.state.loop).toMatchObject({
+      conversation: { activeSkills: ['summary'], activeSkillArgs: { summary: 'notes' } },
+    });
+    run.store.approvals.set('remove', { decision: 'deny', reason: 'Keep the note' });
+    const second = await launch(run.options({ start: { mode: 'resume', message: undefined } }));
+    expect(await settle(second), second.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    // The loop deactivates skills at completion.
+    expect(requestsOf(second, 'state.save').map(save => save.state)).toContainEqual(expect.objectContaining({
+      status: 'running',
+      loop: expect.objectContaining({ conversation: expect.objectContaining({
+        activeSkills: ['summary'], activeSkillArgs: { summary: 'notes' },
+      }) }),
+    }));
+    expect(requestsOf(second, 'state.save').at(-1)?.state).toMatchObject({
+      loop: { conversation: { activeSkills: [] } },
+    });
+    expect(run.model.calls).toHaveLength(3);
+    for (const call of run.model.calls.slice(1)) {
+      const system = call.messages.filter(message => message.role === 'system').map(message => message.content).join('\n');
+      expect(system).toContain('Summarize notes');
+      // Mid-run activation carries only the channel restrictions defined by skillBlockedTools.
+      expect(call.tools?.map(tool => tool.function.name)).toContain('write_file');
+      expect(call.tools?.map(tool => tool.function.name)).not.toContain('computer');
+      expect(toolResults(call).use_skill).toContain('Summarize notes.');
+    }
+  }, 20_000);
+
   it('discovers task folder skills and checks their requests against the run permission mode', async () => {
     const run = await fixture(() => ({ calls: [{ id: 'skill-command', name: 'run_command', input: { command: 'rm -f note.txt' } }] }));
     const skill = path.join(run.root, 'env/workspace/.abu/skills/task-review');

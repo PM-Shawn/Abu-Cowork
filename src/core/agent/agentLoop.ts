@@ -43,6 +43,7 @@ import type { RouteResult, IMContext } from './orchestrator';
 import type { PromptSection } from '../llm/promptSections';
 import { sectionsToString, mergeSections } from '../llm/promptSections';
 import { composeRequestPromptSections } from './requestPrompt';
+import { memoryIndexSection } from './prompts/memoryIndex';
 import { resolveRequestBudget } from '../llm/requestBudget';
 import { joinPath } from '../../utils/pathUtils';
 import { matchesToolName, parseToolPatterns } from '../skill/toolFilter';
@@ -1877,12 +1878,11 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
   // *this* user message, surfaced as a dynamic system-prompt section. The
   // agent no longer needs to call read_memory for basic recall.
   //
-  // Computed ONCE per agent-loop run (per user message) — the user query
-  // doesn't change across iterations of the inner while loop, so the
-  // selection is stable. Cost: scan is cached, then ≤5 fs reads.
+  // A worker may update the memory files between requests or resume in a new process.
+  let memoryRevision = restored ? undefined : toolInvoker.memoryRevision;
+  let promptSections = systemPromptSections;
   let relevantMemoriesSection = restored?.relevantMemoriesSection ?? '';
-  try {
-    if (!restored) {
+  async function refreshRelevantMemories() {
     const { findRelevantMemories, formatRelevantMemoriesSection, extractQueryText } =
       await import('../memdir/relevance');
     const queryText = extractQueryText(route.cleanInput);
@@ -1891,7 +1891,9 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
       const relevant = await findRelevantMemories(queryText, ws ?? null);
       relevantMemoriesSection = formatRelevantMemoriesSection(relevant);
     }
-    }
+  }
+  try {
+    if (!restored) await refreshRelevantMemories();
   } catch (err) {
     // Non-critical: log and continue without Phase 2 injection
     logger.warn('Phase 2 relevant-memory injection failed', { err });
@@ -2253,7 +2255,16 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
       // end (recency). Kept UNMERGED here so section identity (pinToEnd)
       // survives the compression-hint append below; merging happens once at
       // the send boundary.
-      const allSections = composeRequestPromptSections(systemPromptSections, tools, deferredToolsSummary);
+      if (memoryRevision !== toolInvoker.memoryRevision) {
+        memoryRevision = toolInvoker.memoryRevision;
+        const { loadMemoryIndex } = await import('../memdir/scan');
+        const indexes = await Promise.all([loadMemoryIndex(null), loadMemoryIndex(toolContext.workspacePath)]);
+        const content = indexes.filter(Boolean).join('\n');
+        promptSections = systemPromptSections.filter(section => section.name !== 'memory-index');
+        if (content.trim()) promptSections.push(memoryIndexSection(content, tools.some(tool => tool.name === 'recall')));
+        await refreshRelevantMemories();
+      }
+      const allSections = composeRequestPromptSections(promptSections, tools, deferredToolsSummary);
       // String form for token estimation and context management
       const effectiveSystemPrompt = sectionsToString(allSections);
 

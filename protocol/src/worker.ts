@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { recallLimits, searchLimits } from './toolLimits.ts';
 import { ack, base64, empty, id, jsonObject, jsonValue, sha256, uint } from './methods/common.ts';
 import { goalState, permissionMode, taskEvents } from './methods/tasks.ts';
 import { adminMethods } from './methods/admin.ts';
@@ -73,7 +74,7 @@ const startParams = z.strictObject({
   goal: z.strictObject({ goalId: id, revision: uint, round: uint }).optional(),
   // The conversation's goal as the run starts, for the goal block of each model request.
   goalState: goalState.optional(),
-  projectKey: id.optional(),
+  projectKey: z.string().regex(/^[a-zA-Z0-9_-]{1,255}$/).optional(),
   envId: id,
   deviceTools: z.array(deviceTool),
   serverTools: z.array(serverTool),
@@ -131,6 +132,25 @@ export const workerMethods = {
 
 /** Requests a worker sends to the daemon. */
 export const daemonMethods = {
+  'web.search': {
+    params: z.strictObject({
+      toolUseId: id.max(512), query: z.string().min(1).max(searchLimits.query), count: z.int().min(1).max(searchLimits.maxResults),
+      market: z.string().min(1).max(searchLimits.market), freshness: z.string().max(searchLimits.freshness).optional(),
+    }),
+    result: z.union([
+      z.strictObject({ missing: z.enum(['key', 'url']) }),
+      z.strictObject({ results: z.array(z.strictObject({
+        title: z.string(), url: z.string(), snippet: z.string(), source: z.string().optional(), publishedDate: z.string().optional(),
+      })).max(searchLimits.maxResults) }),
+    ]),
+  },
+  'memory.conversations': {
+    params: z.strictObject({
+      tokens: z.array(z.string().max(recallLimits.tokenLength)).max(recallLimits.tokens),
+      limit: z.int().min(1).max(recallLimits.maxResults),
+    }),
+    result: z.array(z.strictObject({ title: z.string(), updatedAt: uint, messageCount: uint })).max(recallLimits.maxResults),
+  },
   'browser.login.load': { params: z.strictObject({ url: id }), result: z.strictObject({ site: id, state: storageState.optional() }) },
   'browser.login.invalidate': { params: z.strictObject({ site: id }), result: ack },
   'browser.login.refresh': { params: snapshot.extend({ sites: z.array(id) }), result: ack },

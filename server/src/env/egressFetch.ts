@@ -6,6 +6,7 @@ import { connect as connectTls } from 'node:tls';
 import { FETCH_BODY_BYTES, WORKER_ERROR_CODES } from '@abu/protocol/worker';
 
 export interface EnvFetchRequest {
+  rejectCrossOrigin?: boolean;
   toolUseId: string;
   method: string;
   url: string;
@@ -89,6 +90,7 @@ export async function fetchThroughEgress(input: EnvFetchRequest, dial: (target: 
           if (redirects >= MAX_REDIRECTS) throw new Error('Too many redirects');
           const next = new URL(res.headers.location, url);
           if (next.origin !== url.origin) {
+            if (input.rejectCrossOrigin) throw new Error('Cross-origin search redirect denied');
             // Only carry representation headers across origins.
             headers = Object.fromEntries(Object.entries(headers).filter(([name]) => ['accept', 'accept-language', 'content-type'].includes(name)));
           }

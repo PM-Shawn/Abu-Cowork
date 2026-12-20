@@ -604,6 +604,7 @@ describe('conversationRunMirror', () => {
 
       mirror.applyConvPatch({
         activeSkills: ['docx', 'Abu-Browser'],
+        activeSkillArgs: { docx: 'notes' },
         activeSkillInfo: [{ name: 'docx', blockedTools: ['computer'] }, { name: 'Abu-Browser' }],
       });
       expect(mirror.reader.getActiveSkills('conv-1')).toEqual([
@@ -612,6 +613,7 @@ describe('conversationRunMirror', () => {
       ]);
 
       mirror.applyConvPatch({ title: 'unrelated' });
+      expect(mirror.reader.getConversation('conv-1')?.activeSkillArgs).toEqual({ docx: 'notes' });
       expect(mirror.reader.getActiveSkills('conv-1')).toHaveLength(2);
     });
 

@@ -13,9 +13,9 @@ import {
 } from '../../agent/delegateProgressRecorder';
 import { getExecutionPort } from '../../agent/ports/executionPort';
 import { snapshotExecutionSteps } from '../../agent/executionSnapshot';
-import type { ToolDefinition, Conversation, Skill, SubagentDefinition, SkillSource, SubagentStopReason } from '../../../types';
+import type { ToolDefinition, Conversation, SubagentDefinition, SkillSource, SubagentStopReason } from '../../../types';
 import { skillLoader, parseSkillFile } from '../../skill/loader';
-import { renderSkillInstructions } from '../../skill/activeSkillInstructions';
+import { createSkillTools, recordSkill } from './skillTools';
 import { agentRegistry, parseAgentFile, getBuiltinAgentNames } from '../../agent/registry';
 import { parseAvatarValue } from '@/core/team/avatarPresets';
 import { resolveSubagentToolNames } from '../../agent/subagentToolRoster';
@@ -73,85 +73,23 @@ export function clearSkillHooksByLoop(loopId: string): void {
   clearSkillHooksWhere((entry) => entry.loopId === loopId);
 }
 
-/**
- * use_skill tool - allows Claude to load and use a skill when it determines it's relevant
- * This mimics Claude Code's behavior where Claude decides when to use skills
- */
-export const useSkillTool: ToolDefinition = {
-  name: TOOL_NAMES.USE_SKILL,
-  description: 'Load a skill to assist with the current task. Returns the skill\'s instructions; follow them for the rest of this task. Use when the user request matches a skill\'s TRIGGER condition.',
-  inputSchema: {
-    type: 'object',
-    properties: {
-      skill_name: {
-        type: 'string',
-        description: 'The name of the skill to use (e.g., "explain-code", "write-tests")'
-      },
-      context: {
-        type: 'string',
-        description: 'Additional context or arguments to pass to the skill'
-      },
-    },
-    required: ['skill_name'],
-  },
-  execute: async (input, toolExecContext) => {
-    const skillName = (input.skill_name as string).replace(/^\/+/, '');
-    const context = input.context as string | undefined;
-
-    const skill = skillLoader.getSkill(skillName);
-    if (!skill) {
-      // Not "not found": the model may have seen the SKILL.md on disk, and a
-      // plain miss invites it to hunt the skill down some other way.
-      if (skillLoader.isBlockedByPolicy(skillName)) {
-        return format(getI18n().toolResult.agent.skillBlockedByPolicy, { skillName });
-      }
-      const available = skillLoader.getAvailableSkills().map(s => s.name).join(', ');
-      return `Error: Skill "${skillName}" not found. Available skills: ${available}`;
-    }
-
-    // Auto-enable skill if disabled — only after resolving through the plugin gate
-    const { disabledSkills, toggleSkillEnabled } = useSettingsStore.getState();
-    if (disabledSkills?.includes(skillName)) {
-      toggleSkillEnabled(skillName);
-    }
-
-    const state = useChatStore.getState();
-    // Tool execution context owns the activation. A scheduled/IM/sidecar run
-    // may execute while an unrelated desktop tab is active; borrowing the
-    // global activeConversationId would attach its skill state and hooks to the
-    // wrong conversation. Keep the fallback only for legacy callers that pass
-    // no context at all.
-    const contextConversationId = toolExecContext?.conversationId;
-    const activeId = contextConversationId && state.conversations[contextConversationId]
-      ? contextConversationId
-      : (toolExecContext === undefined ? state.activeConversationId : undefined);
-    // A repeated call returns the instructions again (the model may have lost
-    // them to context compaction) without activating the skill's hooks twice.
-    const alreadyActive = activeId
-      ? state.conversations[activeId]?.activeSkills?.includes(skillName) === true
-      : false;
-
-    // Record the activation: the loop reads it for tool exposure, and the
-    // arguments are substituted into the instructions returned below.
-    if (activeId) {
+export const { useSkillTool, readSkillFileTool } = createSkillTools(toolExecContext => {
+  const state = useChatStore.getState();
+  const id = toolExecContext?.conversationId;
+  const activeId = id && state.conversations[id] ? id : toolExecContext === undefined ? state.activeConversationId : undefined;
+  const active = activeId ? [...state.conversations[activeId]?.activeSkills ?? []] : [];
+  const { disabledSkills, toggleSkillEnabled } = useSettingsStore.getState();
+  return {
+    source: skillLoader, conversationId: activeId ?? undefined, disabledSkills, enable: toggleSkillEnabled,
+    activate(skillName, context) {
+      if (!activeId) return;
       useChatStore.setState((draft: { conversations: Record<string, Conversation> }) => {
         const conv = draft.conversations[activeId];
-        if (conv) {
-          if (!conv.activeSkills) conv.activeSkills = [];
-          if (!conv.activeSkills.includes(skillName)) {
-            conv.activeSkills.push(skillName);
-          }
-          // Store arguments for variable substitution
-          if (context) {
-            if (!conv.activeSkillArgs) conv.activeSkillArgs = {};
-            conv.activeSkillArgs[skillName] = context;
-          }
-        }
+        if (conv) recordSkill(conv, skillName, context);
       });
-    }
-
-    // Activate skill-scoped hooks
-    if (skill.hooks && !alreadyActive) {
+    },
+    async hooks(skill) {
+      if (active.includes(skill.name)) return;
       const { activateSkillHooks } = await import('../../skill/skillHooks');
       const cleanup = activateSkillHooks(skill, toolExecContext);
       skillHookCleanups.add({
@@ -159,45 +97,9 @@ export const useSkillTool: ToolDefinition = {
         conversationId: activeId ?? undefined,
         loopId: toolExecContext?.loopId,
       });
-    }
-
-    // Also load chain skills if defined
-    const chainedSkills: Skill[] = [];
-    if (skill.chain) {
-      for (const chainedName of skill.chain) {
-        const chainedSkill = skillLoader.getSkill(chainedName);
-        if (chainedSkill) chainedSkills.push(chainedSkill);
-        if (chainedSkill && activeId) {
-          useChatStore.setState((draft: { conversations: Record<string, Conversation> }) => {
-            const conv = draft.conversations[activeId];
-            if (conv) {
-              if (!conv.activeSkills) conv.activeSkills = [];
-              if (!conv.activeSkills.includes(chainedName)) {
-                conv.activeSkills.push(chainedName);
-              }
-            }
-          });
-        }
-      }
-    }
-
-    const t = getI18n().toolResult.agent;
-    let result = format(t.skillLoaded, { name: skill.name, description: skill.description });
-    if (context) {
-      result += format(t.skillContextLine, { context });
-    }
-    result += t.skillInstructionsFollow;
-    const instructionConversationId = activeId ?? '';
-    const instructions = [
-      await renderSkillInstructions(skill, context ?? '', instructionConversationId),
-    ];
-    for (const chainedSkill of chainedSkills) {
-      instructions.push(await renderSkillInstructions(chainedSkill, '', instructionConversationId));
-    }
-    return `${result}\n\n${instructions.join('\n\n')}`;
-  },
-  isConcurrencySafe: false,
-};
+    },
+  };
+});
 
 /**
  * Trailing-edge window for persisting a delegated member's step snapshot.
@@ -494,44 +396,6 @@ export const delegateToAgentTool: ToolDefinition = {
   // serialize multi-agent fan-out, a flagship-path product behavior change
   // this batch never intended to make.
   isConcurrencySafe: true,
-};
-
-/**
- * read_skill_file tool — reads supporting files from a skill's directory
- */
-export const readSkillFileTool: ToolDefinition = {
-  name: TOOL_NAMES.READ_SKILL_FILE,
-  description: 'Read supporting files (reference documents, templates, examples, etc.) from an activated skill\'s directory. Use when the skill\'s SKILL.md references supporting files.',
-  inputSchema: {
-    type: 'object',
-    properties: {
-      skill_name: { type: 'string', description: 'Name of the skill' },
-      path: { type: 'string', description: 'Relative path within the skill directory, e.g. "reference.md" or "examples/api.md"' },
-    },
-    required: ['skill_name', 'path'],
-  },
-  execute: async (input) => {
-    const skillName = input.skill_name as string;
-    const relativePath = input.path as string;
-
-    // Security: reject path traversal
-    if (relativePath.includes('..')) {
-      return 'Error: Path must not contain ".." (path traversal not allowed).';
-    }
-
-    const content = await skillLoader.loadSupportingFile(skillName, relativePath);
-    if (content === null) {
-      // Try listing available files to help
-      const files = await skillLoader.listSupportingFiles(skillName);
-      if (files.length > 0) {
-        return `Error: File "${relativePath}" not found in skill "${skillName}".\nAvailable files:\n${files.map(f => `- ${f}`).join('\n')}`;
-      }
-      return `Error: File "${relativePath}" not found in skill "${skillName}", or skill does not exist.`;
-    }
-
-    return content;
-  },
-  isConcurrencySafe: false,
 };
 
 // --- save_skill / save_agent: bypass pathSafety for ~/.abu/ writes ---

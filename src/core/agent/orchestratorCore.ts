@@ -9,6 +9,7 @@ import {
   type PreloadedSkillsInjection,
 } from './prompts/preloadedSkills';
 import { getDefaultSoul } from './prompts/defaultSoul';
+import { memoryIndexSection } from './prompts/memoryIndex';
 import { buildAppContextSection } from './prompts/appContext';
 import { substituteVariables, executeInlineCommands } from '../skill/preprocessor';
 import { getSkillsGuidance } from './prompts/skillsGuidance';
@@ -667,11 +668,7 @@ Use the python3 command — the system will automatically use the built-in Pytho
 
       // Always inject MEMORY.md index if it has content
       if (indexContent.trim()) {
-        sections.push({ name: 'memory-index', text: `\n## Your Long-term Memory Index
-The following is your cross-session memory index. Entries marked [feedback] are behavioral guidance from the user and should be followed.${provides('recall') ? " If an index entry's description is not enough to make a judgment, call the recall tool to fetch the full content by keyword." : ''}
-<memory-index>
-${indexContent.trim()}
-</memory-index>`, cacheable: true });
+        sections.push(memoryIndexSection(indexContent, provides('recall')));
       }
 
       // Memory orientation — slim version (v0.18.6).

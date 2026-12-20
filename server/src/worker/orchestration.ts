@@ -6,6 +6,8 @@ import type { RuntimeModelIdentity } from '@/core/agent/runtimeModelIdentity';
 import type { OrchestrationResources } from '@/core/agent/orchestrationResources';
 import type { SupportedLocale } from '@/i18n/types';
 import { SkillLoader } from '@/core/skill/loader';
+import { cloudToolPlacement } from '@/core/tools/cloudToolPlacement';
+import type { SkillSourcePort } from '@/core/tools/definitions/skillTools';
 import { AgentRegistry } from '@/core/agent/registry';
 import { loadAllRules, type ProjectRulesSource } from '@/core/agent/projectRules';
 import { createOrchestrator } from '@/core/agent/orchestratorCore';
@@ -136,7 +138,7 @@ async function skillDiscoveryFiles(host: RuntimeHost, env: EnvFiles, projectKey?
 }
 
 /** Build the worker's routing and prompt resources for this task environment. */
-export async function createWorkerOrchestrationResources(input: WorkerOrchestrationInput): Promise<OrchestrationResources> {
+export async function createWorkerOrchestrationResources(input: WorkerOrchestrationInput): Promise<OrchestrationResources & { skills: SkillSourcePort }> {
   const { host, conversation, env, locale, projectKey } = input;
   const { homeDir } = host.directories;
   const skills = new SkillLoader();
@@ -159,6 +161,8 @@ export async function createWorkerOrchestrationResources(input: WorkerOrchestrat
     skills: {
       fileReferenceRoot: ENV_SKILLS_DIR,
       getSkill: name => skills.getSkill(name),
+      isBlockedByPolicy: name => skills.isBlockedByPolicy(name),
+      loadSupportingFile: (name, file) => runtimeHostContext.run(skillHost, () => skills.loadSupportingFile(name, file)),
       getAvailableSkills: () => skills.getAvailableSkills(),
       refreshSkill: name => runtimeHostContext.run(skillHost, () => skills.refreshSkill(name)),
       loadSkill: name => runtimeHostContext.run(skillHost, () => skills.loadSkill(name)),
@@ -222,8 +226,18 @@ export async function orchestrateEntry(resources: OrchestrationResources, reques
   const toolContext: ToolExecutionContext = {
     conversationId: request.conversationId, workspacePath: ENV_WORKSPACE, authorizationScopeId: request.runId,
   };
-  return createEntryOrchestration(resources, createOrchestrator(resources))(
+  const entry = await createEntryOrchestration(resources, createOrchestrator(resources))(
     request.conversationId, request.userMessage, undefined,
     { settingsForModel: request.settings, modelIdentity: request.modelIdentity }, request.signal, toolContext,
   );
+  entry.systemPromptSections.push({
+    name: 'computer-only-tools', cacheable: false,
+    text: [
+      "The following capabilities are available only on the user's computer.",
+      'When a step requires one of them, tell the user directly that this step must be performed on that computer. Never claim it has been completed.',
+      ...Object.entries(cloudToolPlacement).flatMap(([name, placement]) =>
+        placement === 'cloud' ? [] : [`- ${name}: ${placement.reason}`]),
+    ].join('\n'),
+  });
+  return entry;
 }

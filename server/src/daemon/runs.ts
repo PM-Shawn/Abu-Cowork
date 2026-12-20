@@ -24,6 +24,8 @@ import type { MethodRouter } from '../link/session';
 import { NotifyRouter, type NotificationRequest, type NotifyKind } from '../notify/router';
 import { getSetting } from '../store/settings';
 import { workerProject } from './projectKey';
+import { recallConversations } from './recall';
+import { searchWeb } from './webSearch';
 import { fatal, finishWork, pendingWork, recordWork, StorageFailure, storageOperation, type Store } from '../store/store';
 import { CommandLog, readCommandLog } from './commandLog';
 import { connectorEnvironmentCount, reserveConnectorEnvironment } from './connectors';
@@ -2383,6 +2385,12 @@ export class RunService {
         const pipe = attempt.browserPipe ??= new BrowserPipe(environment.handle.cdp());
         return params.op === 'read' ? pipe.read() : pipe.write(params.data as string);
       }
+      case 'web.search':
+        requireActiveAttempt();
+        return searchWeb(this.store, this.options.egress(conversationId), params as Parameters<typeof searchWeb>[2]);
+      case 'memory.conversations':
+        requireActiveAttempt();
+        return recallConversations(this.store, params.tokens as string[], params.limit as number);
       case 'env.fetch':
         requireActiveAttempt();
         return this.options.egress(conversationId).fetch(params as unknown as EnvFetchRequest);

@@ -94,7 +94,7 @@ const daemon = createDaemonChannel({ write, fatal: terminateProtocol });
 const browserTakeover = createBrowserTakeover(daemon, lifetime.signal);
 
 function applySettings(revision: number, partial: Record<string, unknown>): void {
-  const merged = { ...(current ?? {}), ...takeTaskSettings(partial) } as SettingsState;
+  const merged = { safety: { enableContentGuard: true, bypass: [] }, ...(current ?? {}), ...takeTaskSettings(partial) } as SettingsState;
   // The task environment is the isolation boundary; desktop isolation and
   // computer control do not apply inside a worker.
   const next: SettingsState = {

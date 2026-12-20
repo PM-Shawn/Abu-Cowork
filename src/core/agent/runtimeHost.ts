@@ -25,6 +25,8 @@ export interface RuntimeHostTransport {
 
 /** One trusted execution scope, installed before input preparation begins. */
 export interface RuntimeHost {
+  /** A null key means this task uses global memory only. */
+  readonly memoryProjectKey?: string | null;
   readonly runId: string;
   readonly conversationId: string;
   readonly settingsReader: SettingsReader;

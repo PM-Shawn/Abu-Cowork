@@ -39,6 +39,7 @@ export interface ConversationPatch {
   workspacePath?: string | null;
   title?: string;
   activeSkills?: string[];
+  activeSkillArgs?: Conversation['activeSkillArgs'];
   /** Travels with every `activeSkills` change: the same names, shell-resolved. */
   activeSkillInfo?: ActiveSkillInfo[];
   model?: { providerId: string; modelId: string };
@@ -359,6 +360,7 @@ export function createConversationRunMirror(
     }
     if (Object.prototype.hasOwnProperty.call(patch, 'activeSkills')) {
       conversation.activeSkills = patch.activeSkills;
+      if (patch.activeSkillArgs) conversation.activeSkillArgs = patch.activeSkillArgs;
     }
     if (Object.prototype.hasOwnProperty.call(patch, 'activeSkillInfo')) {
       activeSkillInfo = patch.activeSkillInfo ?? [];

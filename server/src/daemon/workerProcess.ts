@@ -104,7 +104,10 @@ export function spawnWorker(launch: WorkerLaunch): WorkerProcess {
       (error: unknown) => {
         if (error instanceof StorageFailure) throw error;
         const code = error instanceof Error && 'code' in error && typeof error.code === 'number' ? error.code : -32603;
-        send({ jsonrpc: '2.0', id, error: { code, message: error instanceof Error ? error.message : String(error) } });
+        // Parser and transport errors can include excerpts of a provider response.
+        const message = method === 'web.search' && !(error instanceof WorkerRequestFailure)
+          ? 'Search request failed' : error instanceof Error ? error.message : String(error);
+        send({ jsonrpc: '2.0', id, error: { code, message } });
       },
     );
   }

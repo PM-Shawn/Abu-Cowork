@@ -1,10 +1,19 @@
-import { mkdirSync, readFileSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, symlinkSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
+import { readTextFile } from '@tauri-apps/plugin-fs';
+import type { RuntimeHost } from '@/core/agent/runtimeHost';
+import { runtimeHostContext } from '../../../sidecar/src/runtimeHostContext';
+import { workerMemoryTools, withMemoryLock } from '../worker/hosts/workerMemory';
+import type { DaemonParams } from '../worker/daemonChannel';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createEventLog } from '../link/events';
 import { TransferRegistry } from '../link/transfers';
 import { testStore } from '../testing/fixtures';
 import { createLibrary } from './library';
+
+vi.mock('@/core/memdir/paths', () => import('../../../sidecar/src/shims/memdirPaths'));
+vi.mock('@/core/memdir/scan', () => import('../../../sidecar/src/shims/memdirScan'));
 
 describe('server library', () => {
   let fixture: ReturnType<typeof testStore>;
@@ -17,6 +26,117 @@ describe('server library', () => {
     library = createLibrary(fixture.store, new TransferRegistry(fixture.clock), (...args) => events.publishEvent(...args));
   });
   afterEach(() => fixture.dispose());
+
+  it.each(['edit', 'delete'])('keeps a desktop %s arriving between a memory read and its access update', async change => {
+    vi.useFakeTimers({ toFake: ['Date'], now: fixture.clock() });
+    const { store } = fixture;
+    const home = join(store.dataDir, 'home');
+    const path = 'memory/note.md';
+    const target = join(home, '.abu', path);
+    const note = '---\nname: note\ncreated: 1\nupdated: 1\naccessCount: 0\n---\n';
+    writeMemory('note.md');
+    writeFileSync(target, note + 'old');
+    const transfers = new TransferRegistry(fixture.clock);
+    library = createLibrary(store, transfers, events.publishEvent);
+    library.scan();
+    const staged = join(store.dataDir, 'incoming');
+    const content = note + 'new';
+    writeFileSync(staged, content);
+    vi.spyOn(transfers, 'confirmedUpload').mockReturnValue(staged);
+    const deviceId = 'desktop';
+    const hlc = { deviceId, time: fixture.clock() + 1, counter: 0 };
+    const apply = () => library.apply(deviceId, change === 'delete' ? { path, hlc, deleted: true } : {
+      path, hlc, deleted: false, transferId: 'incoming', size: Buffer.byteLength(content),
+      sha256: createHash('sha256').update(content).digest('hex'),
+    });
+    let applied: ReturnType<typeof apply> | undefined;
+    vi.mocked(readTextFile).mockImplementation(async file => {
+      const raw = readFileSync(file, 'utf8');
+      applied ??= apply();
+      return raw;
+    });
+    const host = { memoryProjectKey: null, directories: { homeDir: home, appDataDir: store.dataDir } } as unknown as RuntimeHost;
+    const tools = workerMemoryTools({ request: async (method: string, params: unknown) => {
+      if (method !== 'memory.commit') throw new Error('Unexpected request');
+      return library.commitMemory(null, params as DaemonParams<'memory.commit'>) as never;
+    } });
+    try {
+      const read = tools.find(tool => tool.name === 'read_memory')!;
+      const result = await runtimeHostContext.run(host, () => read.execute({ filename: 'note.md' }));
+      expect(applied).toEqual({ status: 'applied' });
+      if (change === 'delete') expect(existsSync(target)).toBe(false);
+      else {
+        expect(readFileSync(target, 'utf8')).toContain('new');
+        expect(readFileSync(target, 'utf8')).toContain('accessCount: 1');
+        expect(result).toContain('new');
+      }
+    } finally {
+      vi.mocked(readTextFile).mockReset();
+      vi.useRealTimers();
+    }
+  });
+
+  it('returns a memory whose access count keeps conflicting', async () => {
+    const home = join(fixture.store.dataDir, 'home');
+    writeMemory('note.md');
+    writeFileSync(join(home, '.abu/memory/note.md'), '---\nname: note\naccessCount: 0\n---\nBODY_MARKER');
+    vi.mocked(readTextFile).mockImplementation(async file => readFileSync(file, 'utf8'));
+    let commits = 0;
+    const tools = workerMemoryTools({ request: async () => { commits++; return { committed: false } as never; } });
+    const host = { memoryProjectKey: null, directories: { homeDir: home, appDataDir: fixture.store.dataDir } } as unknown as RuntimeHost;
+    try {
+      const read = tools.find(tool => tool.name === 'read_memory')!;
+      expect(await runtimeHostContext.run(host, () => read.execute({ filename: 'note.md' }))).toContain('BODY_MARKER');
+      expect(commits).toBe(3);
+    } finally { vi.mocked(readTextFile).mockReset(); }
+  });
+
+  it('commits while the worker holds its lock and registers edits made since the scan', async () => {
+    const path = 'memory/note.md';
+    const content = '---\nname: note\n---\nbody';
+    const folder = join(fixture.store.dataDir, 'home/.abu/memory');
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, '.abu-sync-temp.md'), content);
+    library.scan();
+    const commit = (sha256: string | null) => library.commitMemory(null, { changes: [{ path, content, sha256 }] });
+    await withMemoryLock(fixture.store.dataDir, async () => {
+      expect(commit(null)).toEqual({ committed: true });
+    });
+    const sha = createHash('sha256').update(content).digest('hex');
+    expect(readFileSync(join(folder, 'MEMORY.md'), 'utf8')).toContain('note.md');
+    expect(readFileSync(join(folder, 'MEMORY.md'), 'utf8')).not.toContain('.abu-sync-');
+    expect(library.pull('desk', null).changes).toMatchObject([{ path, sha256: sha }]);
+    writeFileSync(join(folder, 'note.md'), 'external');
+    expect(commit(sha)).toEqual({ committed: false });
+    expect(library.pull('desk', null).changes).toMatchObject([{ path, sha256: createHash('sha256').update('external').digest('hex') }]);
+    unlinkSync(join(folder, 'note.md'));
+    expect(commit(sha)).toEqual({ committed: false });
+    expect(library.pull('desk', null).changes).toMatchObject([{ path, deleted: true }]);
+    for (const invalid of ['projects/other/memory/note.md', 'memory/MEMORY.md', 'memory/../memory/note.md']) {
+      expect(() => library.commitMemory('demo', { changes: [{ path: invalid, content, sha256: null }] })).toThrow();
+    }
+    symlinkSync(join(folder, 'MEMORY.md'), join(folder, 'note.md'));
+    expect(() => commit(null)).toThrow();
+  });
+
+  it('refuses linked parents, linked indexes and oversized existing memory files', () => {
+    const root = join(fixture.store.dataDir, 'home/.abu');
+    const path = 'projects/demo/memory/note.md';
+    const commit = () => library.commitMemory('demo', { changes: [{ path, content: 'new', sha256: null }] });
+    mkdirSync(join(root, 'projects'));
+    symlinkSync(root, join(root, 'projects/demo'));
+    expect(commit).toThrow('Invalid memory path');
+    unlinkSync(join(root, 'projects/demo'));
+    const folder = join(root, 'projects/demo/memory');
+    mkdirSync(folder, { recursive: true });
+    symlinkSync(join(root, 'missing'), join(folder, 'MEMORY.md'));
+    expect(commit).toThrow('Invalid memory path');
+    expect(existsSync(join(root, path))).toBe(false);
+    unlinkSync(join(folder, 'MEMORY.md'));
+    writeFileSync(join(root, path), '');
+    truncateSync(join(root, path), 512 * 1024 ** 2 + 1);
+    expect(commit).toThrow('Memory file is too large');
+  });
 
   function writeMemory(name: string) {
     const root = join(fixture.store.dataDir, 'home', '.abu', 'memory');

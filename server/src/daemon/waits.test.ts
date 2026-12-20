@@ -43,6 +43,22 @@ describe('waits', () => {
   const command = { toolName: 'run_command', inputDigest: 'a'.repeat(64) };
   const question = { toolName: 'ask_user_question', inputDigest: 'b'.repeat(64) };
 
+  it.each(['allowed', 'denied', 'pending'])('requires confirmation for a legacy %s command', state => {
+    const db = setup();
+    const wait = { runId: 'r1', conversationId: 'c1', kind: 'approval' as const, toolUseId: 'cmd' };
+    const detail = { toolName: command.toolName, command: 'rm -f note.txt' };
+    enterWait(db, { ...wait, detail });
+    const first = pendingItems(db, 'r1')[0];
+    if (state !== 'pending') decideApproval(db, { approvalId: first.id, revision: 0, allow: state === 'allowed', deviceId: 'pc' });
+    expect(lookupApproval(db, 'r1', 'cmd', command)).toEqual({ decision: 'confirm' });
+    enterWait(db, { ...wait, detail: { ...detail, ...command } });
+    expect(pendingItems(db, 'r1')[0].id).not.toBe(first.id);
+    expect(lookupApproval(db, 'r1', 'cmd', command)).toEqual({ decision: 'confirm' });
+    expect(lookupApproval(db, 'r1', 'cmd', { ...command, inputDigest: question.inputDigest })).toBeNull();
+    db.db.prepare("UPDATE approvals SET state='cancelled' WHERE state='pending'").run();
+    expect(lookupApproval(db, 'r1', 'cmd', command)).toBeNull();
+  });
+
   it('recognizes the pending browser action by the saved call during recovery', () => {
     const db = setup();
     const inputDigest = 'c'.repeat(64);
@@ -75,6 +91,15 @@ describe('waits', () => {
     enterWait(db, { ...wait, detail: { ...question, ...detail } });
     answerQuestion(db, { questionId: pendingItems(db, 'r1')[0].id, revision: 0, answer: 'B', deviceId: 'pc' });
     expect(lookupAnswers(db, 'r1', 'ask', question)).toMatchObject({ answers: [{ selected: ['B'] }] });
+  });
+
+  it('shows the directory on a pending command whose display lacked it', () => {
+    const db = setup();
+    const wait = { runId: 'r1', conversationId: 'c1', kind: 'approval' as const, toolUseId: 'cmd' };
+    const detail = { ...command, command: 'rm -f note.txt' };
+    enterWait(db, { ...wait, detail });
+    enterWait(db, { ...wait, detail: { ...detail, cwd: '/workspace/sub' } });
+    expect(pendingItems(db, 'r1')).toMatchObject([{ detail: { cwd: '/workspace/sub' } }]);
   });
 
   it('replaces a conflicting pending command and binds only the latest decision to its input', () => {

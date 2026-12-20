@@ -5226,6 +5226,7 @@ export interface TranslationDict {
       invalidMemoryType: string;
       memoryBlocked: string;
       memoryUpdateError: string;
+      memoryConflict: string;
       /** Memory updated. {type}, {name}, {filename}, optional {lock} */
       memoryUpdated: string;
       /** Error: append content cannot be empty. */

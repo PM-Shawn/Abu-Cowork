@@ -24,6 +24,7 @@ import type { MethodRouter } from '../link/session';
 import { NotifyRouter, type NotificationRequest, type NotifyKind } from '../notify/router';
 import { getSetting } from '../store/settings';
 import { workerProject } from './projectKey';
+import type { Library } from './library';
 import { recallConversations } from './recall';
 import { searchWeb } from './webSearch';
 import { fatal, finishWork, pendingWork, recordWork, StorageFailure, storageOperation, type Store } from '../store/store';
@@ -74,6 +75,7 @@ export interface WorkerSettings {
 
 export interface RunServiceOptions {
   store: Store;
+  library?: () => Library;
   browserLogins?: BrowserLogins;
   events: () => EventLog;
   envDriver: EnvDriver;
@@ -1742,6 +1744,11 @@ export class RunService {
     }
   }
 
+  private memoryProject(conversationId: string) {
+    return workerProject(this.store.db.prepare('SELECT workspace_kind, workspace_id, origin_path FROM conversations WHERE id = ?')
+      .get(conversationId) as Parameters<typeof workerProject>[0]);
+  }
+
   private async launchAttempt(
     attempt: Attempt, start: StartFile, settings: WorkerSettings, selectedConnectors: MigratedConnector[],
     reservations: ReadonlyMap<string, ReturnType<typeof reserveConnectorEnvironment>>, residentBytes: number,
@@ -1758,8 +1765,7 @@ export class RunService {
     });
     if (this.halted || this.attempts.get(runId) !== attempt) return;
     if (reclaimed.length) this.store.detached(() => this.changed());
-    const project = workerProject(this.store.db.prepare('SELECT workspace_kind, workspace_id, origin_path FROM conversations WHERE id = ?')
-      .get(conversationId) as Parameters<typeof workerProject>[0]);
+    const project = this.memoryProject(conversationId);
     const environment = await this.environment(attempt, project.projectKey);
     attempt.acquiringEnvironment = false;
     if (!environment) return 'abort';
@@ -2388,6 +2394,11 @@ export class RunService {
       case 'web.search':
         requireActiveAttempt();
         return searchWeb(this.store, this.options.egress(conversationId), params as Parameters<typeof searchWeb>[2]);
+      case 'memory.commit':
+        requireActiveAttempt();
+        if (!this.options.library) throw new Error('Memory storage is unavailable');
+        return this.options.library().commitMemory(this.memoryProject(conversationId).projectKey ?? null,
+          params as Parameters<Library['commitMemory']>[1]);
       case 'memory.conversations':
         requireActiveAttempt();
         return recallConversations(this.store, params.tokens as string[], params.limit as number);
@@ -2864,6 +2875,7 @@ export class RunService {
         state: saved.state,
         operation: (toolUseId) => operationState(this.store, run.id, toolUseId),
         waiting: (toolUseId) => waitsForPerson(this.store, run.id, toolUseId),
+        answered: (toolUseId, call) => lookupAnswers(this.store, run.id, toolUseId, call) !== null,
         closedBrowserPage: toolUseId => closedCalls.has(toolUseId) ? texts.browserPageClosed : undefined,
         commandOutput: (toolUseId) => readCommandLog(commandOutputPath(this.store.dataDir, run.conversation_id, toolUseId)),
         texts,

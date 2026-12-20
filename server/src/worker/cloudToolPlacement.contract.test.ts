@@ -71,7 +71,7 @@ it.each([
   const { fatal, write, execute } = toolChannel();
   const dir = testDir();
   try {
-    const host = { directories: { appDataDir: dir.path }, memoryProjectKey: null } as RuntimeHost;
+    const host = { directories: { homeDir: dir.path, appDataDir: dir.path }, memoryProjectKey: null } as RuntimeHost;
     const [result] = await runtimeHostContext.run(host, () => Promise.allSettled([execute(name, { query: 'notes', [key]: value })]));
     expect(fatal).not.toHaveBeenCalled();
     expect(result.status).toBe('fulfilled');

@@ -30,6 +30,14 @@ it.each([
   expect(browser.waiting).toBe(false);
 });
 
+it('keeps waiting on the same page when confirmation is needed again', async () => {
+  const decisions = ['confirm', 'allow'];
+  const request = vi.fn(async (method: string) => method === 'wait.enter' ? { ok: true } : { decision: decisions.shift() });
+  const browser = createBrowserTakeover({ request: request as DaemonChannel['request'] }, new AbortController().signal);
+  await expect(browser.wait(pageFixture().page, 'login', 'tool', detail, context)).resolves.toBe(true);
+  expect(request).toHaveBeenNthCalledWith(3, 'wait.enter', { kind: 'login', toolUseId: 'tool', detail });
+});
+
 it('releases the page wait when the worker aborts', async () => {
   const done = Promise.withResolvers<{ ok: true }>();
   const request = vi.fn(() => done.promise);

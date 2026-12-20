@@ -144,6 +144,21 @@ const RM = { id: 'call-rm', name: 'run_command', input: { command: 'rm -f note.t
 const WRITE = (content: string, file = 'note.txt') => ({ id: `call-write-${content}`, name: 'write_file', input: { path: file, content } });
 
 describe('RunService', () => {
+  it('records a worker memory in the synced library and publishes its change', async () => {
+    const fixture = await open({ answer: script({ TASK_A: [
+      { calls: [{ id: 'save', name: 'update_memory', input: { name: 'report', content: 'Group by month' } }] }, 'Done.',
+    ] }) });
+    fixture.createConversation('a');
+    fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+    await until(fixture, stateIs(fixture, 'a', 'finished', 'failed'));
+    expect(runOf(fixture, 'a').state).toBe('finished');
+    expect(fixture.store.db.prepare('SELECT path, deleted FROM library_entries').all()).toEqual([
+      { path: 'memory/project_report.md', deleted: 0 },
+    ]);
+    expect(fixture.published.some(event => event.type === 'library.changed')).toBe(true);
+    expect(await fs.readFile(path.join(fixture.store.dataDir, 'home/.abu/memory/MEMORY.md'), 'utf8')).toContain('project_report.md');
+  });
+
   it('keeps the preloaded skill and command files together until the next run', async () => {
     const read = (id: string) => ({ calls: [
       { id: id + '-file', name: 'read_file', input: { path: '/opt/abu-skills/report/data.txt' } },
@@ -1198,7 +1213,7 @@ describe('RunService', () => {
       expect(existsSync(fixture.runState('a'))).toBe(false);
     }, 60_000);
 
-    it('gives the answer to a question to the resumed run', async () => {
+    it.each([false, true])('gives the answer to the resumed run (restart after answer: %s)', async restart => {
       const question = { questions: [{ header: 'Scope', question: 'Which folder?', multiSelect: false, options: [{ label: 'reports' }, { label: 'drafts' }] }] };
       const fixture = await open({ answer: script({ TASK_A: [{ calls: [{ id: 'call-ask', name: 'ask_user_question', input: question }] }, 'Answered.'] }) });
       fixture.createConversation('a');
@@ -1207,8 +1222,13 @@ describe('RunService', () => {
       const [item] = pendingItems(fixture.store, runOf(fixture, 'a').id);
       expect(item).toMatchObject({ kind: 'question', summary: 'Which folder?' });
       fixture.service.answerQuestion({ questionId: item.id, revision: 0, answer: 'reports', deviceId: 'laptop' });
+      if (restart) {
+        await until(fixture, stateIs(fixture, 'a', 'running'));
+        await fixture.restart();
+      }
       await until(fixture, stateIs(fixture, 'a', 'finished'));
       expect(toolResults(fixture.model.calls[1]).ask_user_question).toContain('reports');
+      expect(fixture.store.db.prepare('SELECT state FROM questions').all()).toEqual([{ state: 'answered' }]);
     }, 60_000);
 
     it('ends a waiting run that the person stops, removes its continuation state and keeps the files it made', async () => {
@@ -2460,6 +2480,7 @@ describe('RunService', () => {
           ['env.fetch', { url: 'https://shop.example/api', method: 'POST', headers: [] }],
           ['env.job.start', { toolUseId: 'job-2', cmd: ['/bin/sh', '-c', 'echo after-stop'], cwd: '/workspace', maxOutputBytes: 4096 }],
           ['env.job.stop', { jobId: job.jobId }],
+          ['memory.commit', { changes: [{ path: 'memory/after-stop.md', sha256: null, content: 'note' }] }],
           ['ops.begin', { toolUseId: 'op-2', toolName: 'abu-browser__click', inputDigest: 'digest-2', userText: 'Click' }],
           ['ops.complete', { opId: op.opId, result: { ok: true } }],
           ['wait.enter', { kind: 'question', toolUseId: 'q-1', detail: { questions: [] } }],

@@ -53,7 +53,8 @@
  * verbatim logic ported from the real `scan.ts`.
  */
 import * as fs from 'node:fs/promises';
-import * as path from 'node:path';
+import { createHash } from 'node:crypto';
+import { memoryTarget, validMemoryFilename } from '../memoryTarget';
 import { currentRuntimeHost } from '../runtimeHostContext';
 import type { MemoryHeader, MemoryType, MemorySource } from '@/core/memdir/types';
 import { MEMORY_INDEX_FILENAME, MAX_MEMORY_FILES, parseBoolField, parseFrontmatter } from '@/core/memdir/types';
@@ -66,6 +67,12 @@ export const SHIM_THROW_KIND: ShimThrowKind = 'input-check';
 const VALID_TYPES: ReadonlySet<string> = new Set(['user', 'feedback', 'project', 'reference']);
 const VALID_SOURCES: ReadonlySet<string> = new Set(['agent_explicit', 'auto_flush', 'user_manual']);
 
+async function readNote(file: string, worker: boolean) {
+  if (!worker) return { raw: await fs.readFile(file, 'utf-8') };
+  const bytes = await fs.readFile(file);
+  return { raw: bytes.toString('utf8'), sha256: createHash('sha256').update(bytes).digest('hex') };
+}
+
 export async function scanMemoryFiles(workspacePath?: string | null): Promise<MemoryHeader[]> {
   // Callers combine a global scan and a project scan.
   if (workspacePath && currentRuntimeHost()?.memoryProjectKey === null) return [];
@@ -74,6 +81,11 @@ export async function scanMemoryFiles(workspacePath?: string | null): Promise<Me
 
 /** `memdir/write.ts` regenerates an index for a directory it already resolved. */
 export async function scanMemoryFilesAt(dir: string): Promise<MemoryHeader[]> {
+  const host = currentRuntimeHost();
+  const worker = host?.memoryProjectKey !== undefined;
+  if (worker && !memoryTarget(host.directories.homeDir, host.memoryProjectKey, dir, true)) {
+    throw new Error(`Invalid memory directory: ${dir}`);
+  }
   let dirEntries;
   try {
     dirEntries = await fs.readdir(dir, { withFileTypes: true });
@@ -81,17 +93,9 @@ export async function scanMemoryFilesAt(dir: string): Promise<MemoryHeader[]> {
     return []; // Directory doesn't exist yet
   }
 
-  const host = currentRuntimeHost();
-  const worker = host?.memoryProjectKey !== undefined;
-  if (worker) {
-    const { homeDir } = host.directories;
-    if (await fs.realpath(dir) !== path.join(await fs.realpath(homeDir), path.relative(homeDir, dir))) {
-      throw new Error('Invalid memory directory');
-    }
-  }
   const mdFiles = dirEntries.filter(
     (e) => e.name.endsWith('.md') && e.name !== MEMORY_INDEX_FILENAME
-      && (worker ? e.isFile() && !e.name.startsWith('.') : !e.isDirectory()),
+      && (worker ? e.isFile() && validMemoryFilename(e.name) : !e.isDirectory()),
   );
 
   const headers: MemoryHeader[] = [];
@@ -99,8 +103,7 @@ export async function scanMemoryFilesAt(dir: string): Promise<MemoryHeader[]> {
   for (const file of mdFiles.slice(0, MAX_MEMORY_FILES)) {
     const filePath = joinPath(dir, file.name);
     try {
-      // Read only the first ~1KB for frontmatter (avoid loading full content)
-      const raw = await fs.readFile(filePath, 'utf-8');
+      const { raw, sha256 } = await readNote(filePath, worker);
       const preview = raw.slice(0, 1024);
       const fm = parseFrontmatter(preview);
 
@@ -118,6 +121,7 @@ export async function scanMemoryFilesAt(dir: string): Promise<MemoryHeader[]> {
       }
 
       headers.push({
+        ...(sha256 && { sha256 }),
         filename: file.name,
         filePath,
         name: fm.name,
@@ -143,6 +147,10 @@ export async function loadMemoryIndex(workspacePath?: string | null): Promise<st
   if (workspacePath && currentRuntimeHost()?.memoryProjectKey === null) return '';
   const dir = await getMemoryDir(workspacePath);
   const indexPath = joinPath(dir, MEMORY_INDEX_FILENAME);
+  const host = currentRuntimeHost();
+  if (host?.memoryProjectKey !== undefined && !memoryTarget(host.directories.homeDir, host.memoryProjectKey, indexPath)) {
+    throw new Error(`Invalid memory index: ${indexPath}`);
+  }
   try {
     return await fs.readFile(indexPath, 'utf-8');
   } catch {
@@ -187,8 +195,12 @@ export function _resetScanCache(): void {
 
 /** Verbatim-ported readMemoryFile — reads a single memory file's header + body. */
 export async function readMemoryFile(filePath: string): Promise<{ header: MemoryHeader; content: string } | null> {
+  const host = currentRuntimeHost();
+  if (host?.memoryProjectKey !== undefined && !memoryTarget(host.directories.homeDir, host.memoryProjectKey, filePath)) {
+    throw new Error(`Invalid memory file: ${filePath}`);
+  }
   try {
-    const raw = await fs.readFile(filePath, 'utf-8');
+    const { raw, sha256 } = await readNote(filePath, host?.memoryProjectKey !== undefined);
     const fm = parseFrontmatter(raw);
     if (!fm.name) return null;
 
@@ -208,6 +220,7 @@ export async function readMemoryFile(filePath: string): Promise<{ header: Memory
 
     return {
       header: {
+        ...(sha256 && { sha256 }),
         filename,
         filePath,
         name: fm.name,

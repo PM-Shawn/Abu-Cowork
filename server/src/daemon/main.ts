@@ -26,7 +26,7 @@ import { readMigratedConnectors, registerMigrationMethods } from './migration';
 import { BrowserLogins, registerBrowserLoginMethods } from './browserLogins';
 import { registerBrowserTakeoverMethods } from './browserTakeover';
 import { BrowserRelogin, registerBrowserReloginMethods, removeLeftoverSignInBrowsers } from './browserRelogin';
-import { libraryStagingDirectory } from './library';
+import { createLibrary, libraryStagingDirectory } from './library';
 import { createCloudFolders, registerCloudFolderMethods } from './cloudFolders';
 import { holdWorkingFolder } from './heldFolder';
 import { createResults, registerResultMethods } from './results';
@@ -268,12 +268,13 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
       runs?.setUpdatePause(paused, atBoundary);
     } });
   updates.register(link.router);
+  let library = createLibrary(store, link.transfers, link.events.publishEvent);
   const localWebhook = options.runs && options.webhookOrigin ? createWebhookServer(webhooks) : undefined;
   if (options.runs && driver) {
     // A sign-in browser belongs to one sign-in; none survives a daemon stop.
     await removeLeftoverSignInBrowsers(options.dataDir, options.runs.connectorDriver, line => console.warn(line));
     runs = await RunService.start({
-      store, browserLogins, events: () => link.events, envDriver: driver, imageVersion: options.runs.imageVersion,
+      store, browserLogins, library: () => library, events: () => link.events, envDriver: driver, imageVersion: options.runs.imageVersion,
       // Environments, the parallel runs and reclaiming fit the memory the runtime has.
       cpus: availableParallelism(), totalMemoryBytes: driver.totalMemoryBytes,
       workerPath: options.runs.workerPath, resourceDir: options.runs.resourceDir,
@@ -321,7 +322,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
   };
   registerStorage();
   const settingsSynced = () => runs?.settingsSynced();
-  let scanLibrary = registerMigrationMethods(store, link, settingsSynced, options.runs?.imageVersion, syncBrowserPermissions);
+  let scanLibrary = registerMigrationMethods(store, link, settingsSynced, options.runs?.imageVersion, syncBrowserPermissions, library);
   const librarySweep = setInterval(() => scanLibrary(), 1_000);
   librarySweep.unref();
   const entry: PairEntry = await pairing.startEntry(options.port, undefined);
@@ -500,7 +501,8 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
         updates.register(link.router);
         registerBackups();
         registerStorage();
-        scanLibrary = registerMigrationMethods(store, link, settingsSynced, options.runs?.imageVersion, syncBrowserPermissions);
+        library = createLibrary(store, link.transfers, link.events.publishEvent);
+        scanLibrary = registerMigrationMethods(store, link, settingsSynced, options.runs?.imageVersion, syncBrowserPermissions, library);
         await options.extend?.(services());
         return { relay: config.relayUrl };
       }

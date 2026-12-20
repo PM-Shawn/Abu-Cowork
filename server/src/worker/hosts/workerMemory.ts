@@ -1,34 +1,19 @@
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { isPortableName } from '@abu/protocol/library-files';
+import { createHash } from 'node:crypto';
+import type { StageMemoryChange } from '@/core/memdir/write';
 import type { ToolDefinition } from '@/types';
 import { format, getI18n } from '@/i18n';
 import { daemonMethods } from '@abu/protocol/worker';
 import { recallLimits, resultCount } from '@abu/protocol/tool-limits';
 import { updateMemoryTool } from '@/core/tools/definitions/memoryToolSpecs';
 import { createRecallTool, readMemoryTool, recallTokens } from '@/core/tools/definitions/recallSpecs';
-import { createNodeConversationFs } from '../../../../sidecar/src/conversationFsNode';
+import { validMemoryFilename } from '../../../../sidecar/src/memoryTarget';
 import { currentRuntimeHost } from '../../../../sidecar/src/runtimeHostContext';
+import { _resetScanCache } from '../../../../sidecar/src/shims/memdirScan';
 import type { DaemonChannel } from '../daemonChannel';
 
-const files = createNodeConversationFs();
-
-export function validMemoryFilename(name: string): boolean {
-  return isPortableName(name) && !name.startsWith('.') && name.endsWith('.md')
-    && !['MEMORY.MD', 'SOUL.MD'].includes(name.toUpperCase());
-}
-
-export async function memoryTarget(home: string, key: string | null, target: string, directory = false) {
-  const absolute = path.resolve(target);
-  const parent = directory ? absolute : path.dirname(absolute);
-  const root = path.join(home, '.abu');
-  if (parent !== path.join(root, 'memory') && (!key || parent !== path.join(root, 'projects', key, 'memory'))) return false;
-  const name = path.basename(absolute);
-  if (!directory && name !== 'MEMORY.md' && !validMemoryFilename(name)) return false;
-  // The data folder itself may be a link to another disk. Nothing below it may be one.
-  const realHome = await files.canonicalPath(home);
-  return realHome !== null && await files.canonicalPath(absolute) === path.join(realHome, path.relative(home, absolute));
-}
+export { memoryTarget, validMemoryFilename } from '../../../../sidecar/src/memoryTarget';
 
 // Queue calls in this process before taking the cross-process SQLite lock.
 let next = Promise.resolve();
@@ -68,9 +53,34 @@ export function workerMemoryTools(daemon: Pick<DaemonChannel, 'request'>): ToolD
       const host = currentRuntimeHost();
       if (!host) throw new Error('Missing memory host');
       const workspacePath = host.memoryProjectKey ? host.directories.workspaceDir : '';
-      return withMemoryLock(host.directories.appDataDir, () => tool.execute(
-        { ...input, workspace: undefined }, { ...context, workspacePath },
-      ));
+      return withMemoryLock(host.directories.appDataDir, async () => {
+        const root = path.join(host.directories.homeDir, '.abu');
+        const t = getI18n().toolResult.memory;
+        let target: string | undefined;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const staged: Parameters<StageMemoryChange>[] = [];
+          const result = await tool.execute({ ...input, workspace: undefined }, {
+            ...context, workspacePath, stageMemoryChange: (...change) => staged.push(change),
+          });
+          if (!staged.length) return result;
+          const changes = staged.map(([file, content, previous]) => {
+            const sha256 = typeof previous === 'string' ? createHash('sha256').update(previous).digest('hex')
+              : previous === null ? null : previous.sha256;
+            if (sha256 === undefined) throw new Error('Missing memory digest');
+            return { path: path.relative(root, file).split(path.sep).join('/'), content, sha256 };
+          });
+          if (tool === updateMemoryTool && (input.action === 'edit' || input.action === 'delete')) {
+            target ??= changes[0].path;
+            if (target !== changes[0].path) return format(t.errFilenameNotFound, { filename: String(input.filename) });
+          }
+          const { committed } = await daemon.request('memory.commit', { changes });
+          // A parallel scan can cache the files as they were before the commit.
+          _resetScanCache();
+          // For a read, the change is only the access count.
+          if (committed || (tool !== updateMemoryTool && attempt === 2)) return result;
+        }
+        return format(t.memoryUpdateError, { error: t.memoryConflict });
+      });
     },
   }));
 }

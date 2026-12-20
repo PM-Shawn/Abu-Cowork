@@ -179,7 +179,7 @@ Memories are snapshots from a point in the past and may be outdated. Before givi
           const file = await readMemoryFile(h.filePath);
           const contentPreview = file ? file.content.slice(0, 150) : '';
           lines.push(`- [${h.type}]${lock} ${h.name}${contentPreview ? ': ' + contentPreview : ''} (${formatTime(h.updated)})`);
-          await touchMemory(h.filePath).catch(() => {});
+          await touchMemory(h.filePath, context?.stageMemoryChange).catch(() => {});
         }
         sections.push(`${format(t.sectionMemories, { count: top.length })}\n${lines.join('\n')}`);
       }
@@ -275,7 +275,7 @@ export const readMemoryTool: ToolDefinition = {
     if (found) {
       const file = await readMemoryFile(found.header.filePath);
       if (file) {
-        await touchMemory(found.header.filePath).catch(() => {});
+        await touchMemory(found.header.filePath, context?.stageMemoryChange).catch(() => {});
         return formatMemoryContent(file.header.type, file.header.name, file.content, file.header.private);
       }
     }

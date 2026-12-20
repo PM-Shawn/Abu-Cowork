@@ -11,6 +11,7 @@ import { enterWait } from './waits';
 import { environmentLimits } from '../env/driver';
 import { decideInterruptedTurn, type OperationState, type RecoveryTexts } from './recovery';
 import { scopedId, workerToolUseId } from '../worker/toolUseId';
+import { externalInputDigest } from '../worker/externalOps';
 
 const texts: RecoveryTexts = {
   commandInterrupted: 'COMMAND_INTERRUPTED',
@@ -148,6 +149,22 @@ describe('RunService restart', () => {
 });
 
 describe('decideInterruptedTurn', () => {
+  it.each(['loop', 'subagent', 'dispatched', 'legacy'])('preserves a matching answer in %s only for the prepared input', location => {
+    const name = 'ask_user_question';
+    const input = { questions: [{ question: 'Source?' }] };
+    const loop = state({ ask: { input } }, [{ id: 'ask', name, input: { questions: [] } }]).loop;
+    const id = location === 'legacy' ? scopedId('expert', 'a1', 'ask') : 'ask';
+    const saved = location === 'dispatched' || location === 'legacy'
+      ? { dispatched: { delegate: { ...loop, agentRunId: 'expert', messages: [{ id: 'a1', cloudToolIds: location !== 'legacy' }] } } }
+      : { [location]: loop };
+    const recover = (digest: string) => decideInterruptedTurn({
+      state: saved, texts, operation: () => undefined, waiting: () => false, commandOutput: () => undefined,
+      answered: (key, call) => key === id && call.toolName === name && call.inputDigest === digest,
+    });
+    expect(recover(externalInputDigest(input)).changed).toBe(false);
+    expect(recover(externalInputDigest({ questions: [] })).changed).toBe(true);
+  });
+
   it('leaves an external operation recorded as completed without a result, so ops.begin hands back the stored one', () => {
     const decision = decide(state({ send: { input: { to: 'a@b.c' } } }, [{ id: 'send', name: 'send_mail' }]), { send: 'completed' });
     expect(decision).toMatchObject({ changed: false, uncertain: [] });

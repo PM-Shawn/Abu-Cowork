@@ -32,6 +32,9 @@ import {
 
 const logger = createLogger('memdir-write');
 
+/** Collect one tool's changes for a conditional commit by the daemon. */
+export type StageMemoryChange = (file: string, content: string | null, previous: MemoryHeader | string | null) => void;
+
 // ── Write mutex: serialize all writes per directory ──
 
 const writeLocks = new Map<string, Promise<void>>();
@@ -214,7 +217,7 @@ async function checkMemoryFields(...fields: string[]): Promise<void> {
  * Write a new memory file and update the index.
  * Returns the filename of the created file.
  */
-export async function writeMemory(options: WriteMemoryOptions): Promise<string> {
+export async function writeMemory(options: WriteMemoryOptions, stage?: StageMemoryChange, previous?: MemoryHeader): Promise<string> {
   const {
     type,
     source = 'agent_explicit',
@@ -275,21 +278,26 @@ export async function writeMemory(options: WriteMemoryOptions): Promise<string> 
       // brand-new accessCount=0 memories before stale high-count ones).
       const sorted = [...existing].sort((a, b) => a.updated - b.updated);
       const evictTarget = sorted[0];
-      if (evictTarget) {
+      if (evictTarget && stage) {
+        stage(evictTarget.filePath, null, evictTarget);
+      } else if (evictTarget) {
         await remove(evictTarget.filePath).catch(() => {});
         await removeFromIndex(dir, evictTarget.filename);
       }
     }
 
     const filePath = joinPath(dir, filename);
-    await ensureParentDir(filePath);
+    if (!stage) await ensureParentDir(filePath);
 
     const fileContent = buildFileContent(
       name, description, type, source, content,
       options.created, options.updated, options.accessCount, isPrivate,
     );
-    await atomicWrite(filePath, fileContent);
-    await addToIndex(dir, filename, description, isPrivate);
+    if (stage) stage(filePath, fileContent, previous ?? null);
+    else {
+      await atomicWrite(filePath, fileContent);
+      await addToIndex(dir, filename, description, isPrivate);
+    }
 
     // Invalidate scan cache so the next per-turn injection sees fresh state.
     invalidateScanCache(workspacePath);
@@ -390,7 +398,7 @@ export async function setMemoryPrivate(
 /**
  * Update an existing memory file's frontmatter (e.g. bump accessCount or updated time).
  */
-export async function touchMemory(filePath: string): Promise<void> {
+export async function touchMemory(filePath: string, stage?: StageMemoryChange): Promise<void> {
   const dir = filePath.substring(0, filePath.lastIndexOf('/'));
 
   return withWriteLock(dir, async () => {
@@ -404,7 +412,8 @@ export async function touchMemory(filePath: string): Promise<void> {
         /^(updated:\s*)(\d+)/m,
         () => `updated: ${Date.now()}`,
       );
-      await atomicWrite(filePath, updated);
+      if (stage) stage(filePath, updated, raw);
+      else await atomicWrite(filePath, updated);
       // touchMemory mutates `updated`, which affects scan-result ordering.
       // We don't know from the path alone whether this lives in global or a
       // workspace dir, so blow the whole cache. Cheap: tiny key set.
@@ -421,15 +430,17 @@ export async function touchMemory(filePath: string): Promise<void> {
 export async function deleteMemory(
   filename: string,
   workspacePath?: string | null,
+  change?: { stage: StageMemoryChange; previous: MemoryHeader },
 ): Promise<void> {
   const dir = await getMemoryDir(workspacePath);
 
   return withWriteLock(dir, async () => {
     const filePath = joinPath(dir, filename);
-    if (await exists(filePath)) {
-      await remove(filePath);
+    if (change) change.stage(filePath, null, change.previous);
+    else {
+      if (await exists(filePath)) await remove(filePath);
+      await removeFromIndex(dir, filename);
     }
-    await removeFromIndex(dir, filename);
     invalidateScanCache(workspacePath);
   });
 }
@@ -437,11 +448,16 @@ export async function deleteMemory(
 /**
  * Clear all memory files and the index in a directory.
  */
-export async function clearAllMemories(workspacePath?: string | null): Promise<number> {
+export async function clearAllMemories(workspacePath?: string | null, stage?: StageMemoryChange): Promise<number> {
   const dir = await getMemoryDir(workspacePath);
 
   return withWriteLock(dir, async () => {
     const headers = await scanMemoryFiles(workspacePath);
+    if (stage) {
+      for (const header of headers) stage(header.filePath, null, header);
+      invalidateScanCache(workspacePath);
+      return headers.length;
+    }
     let count = 0;
     for (const h of headers) {
       try {

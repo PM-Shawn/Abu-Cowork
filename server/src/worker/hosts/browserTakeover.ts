@@ -194,14 +194,16 @@ export function createBrowserTakeover(daemon: Pick<DaemonChannel, 'request'>, si
       browser.once('disconnected', disconnected);
       signal.addEventListener('abort', abort, { once: true });
       try {
-        await Promise.race([daemon.request('wait.enter', { kind, toolUseId, detail }), stopped.promise]);
-        signal.throwIfAborted();
-        if (handoff.transfer) throw new Error('The browser transfer must close before the task resumes');
-        const decision = await daemon.request('approvals.lookup', { toolUseId });
-        signal.throwIfAborted();
-        if (page.isClosed() || !browser.isConnected()) throw new Error('The browser page became unavailable during the handoff');
-        if (!decision) throw new Error('The browser handoff has no decision');
-        return decision.decision === 'allow';
+        for (;;) {
+          await Promise.race([daemon.request('wait.enter', { kind, toolUseId, detail }), stopped.promise]);
+          signal.throwIfAborted();
+          if (handoff.transfer) throw new Error('The browser transfer must close before the task resumes');
+          const decision = await daemon.request('approvals.lookup', { toolUseId });
+          signal.throwIfAborted();
+          if (page.isClosed() || !browser.isConnected()) throw new Error('The browser page became unavailable during the handoff');
+          if (!decision) throw new Error('The browser handoff has no decision');
+          if (decision.decision !== 'confirm') return decision.decision === 'allow';
+        }
       } finally {
         signal.removeEventListener('abort', abort);
         page.off('close', pageClosed);

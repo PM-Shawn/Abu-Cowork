@@ -8,6 +8,8 @@ import { formatMemoryIndex, MAX_MEMORY_FILES, MEMORY_INDEX_FILENAME, parseBoolFi
 import type { EventLog } from '../link/events';
 import type { TransferRegistry } from '../link/transfers';
 import type { Store } from '../store/store';
+import type { DaemonParams } from '../worker/daemonChannel';
+import { memoryTarget, validMemoryFilename } from '../../../sidecar/src/memoryTarget';
 import { clockAheadReason } from './clockAhead';
 
 type FileOffer = Pick<z.output<typeof methods['library.files.put']['params']>, 'path' | 'sha256' | 'size'>;
@@ -104,7 +106,7 @@ export function createLibrary(store: Store, transfers: TransferRegistry, publish
     const folder = localPath(directory);
     if (!lstatSync(folder, { throwIfNoEntry: false })?.isDirectory()) return;
     const files = readdirSync(folder, { withFileTypes: true })
-      .filter(entry => entry.isFile() && entry.name.endsWith('.md') && entry.name !== MEMORY_INDEX_FILENAME)
+      .filter(entry => entry.isFile() && !entry.name.startsWith('.abu-sync-') && entry.name.endsWith('.md') && entry.name !== MEMORY_INDEX_FILENAME)
       .slice(0, MAX_MEMORY_FILES);
     const headers = files.flatMap(({ name: filename }) => {
       const file = localPath(`${directory}/${filename}`);
@@ -177,8 +179,66 @@ export function createLibrary(store: Store, transfers: TransferRegistry, publish
     if (changed) notify();
   }
 
+  function commitMemory(key: string | null, { changes }: DaemonParams<'memory.commit'>) {
+    const home = dirname(root);
+    const paths = new Set<string>();
+    const batch = changes.map(({ path, content, sha256 }) => {
+      const file = join(root, path);
+      const index = join(dirname(file), MEMORY_INDEX_FILENAME);
+      if ((content === null && sha256 === null) || paths.has(path) || !validMemoryFilename(posix.basename(path)) || libraryCategory(path) !== 'memory'
+        || posix.normalize(path) !== path || !memoryTarget(home, key, file) || !memoryTarget(home, key, index)) {
+        throw new Error('Invalid memory path');
+      }
+      paths.add(path);
+      const size = content === null ? 0 : Buffer.byteLength(content);
+      const stat = lstatSync(file, { throwIfNoEntry: false });
+      if (size > MAX_LIBRARY_FILE_BYTES || (stat && stat.size > MAX_LIBRARY_FILE_BYTES)) throw new Error('Memory file is too large');
+      const current = stat ? digestFile(file) : null;
+      if (current === undefined) throw new Error('Memory file is too large');
+      return { path, file, content, size, sha256, current };
+    });
+    const modified = new Map<string, string>();
+    const register = (path: string, hash: string | null, size: number) => {
+      record(path, hash, size, localClock.tick(), null);
+      hashes.delete(path);
+      modified.set(posix.dirname(path), path);
+    };
+    for (const { path, current } of batch) {
+      const prior = get.get(path) as unknown as Entry | undefined;
+      if ((prior?.sha256 ?? null) !== (current?.hash ?? null)) {
+        register(path, current?.hash ?? null, current?.size ?? 0);
+      }
+    }
+    // Compare every file before changing any of them, including evictions and clears.
+    const committed = batch.every(({ sha256, current }) => sha256 === (current?.hash ?? null));
+    if (committed) {
+      for (const { path, file, content, size } of batch) {
+        if (content === null) continue;
+        const folder = dirname(file);
+        mkdirSync(folder, { recursive: true, mode: 0o700 });
+        transfers.requireSpace(folder, size);
+        const temporary = join(folder, `.abu-sync-${randomUUID()}`);
+        try {
+          writeFileSync(temporary, content, { flag: 'wx', mode: 0o600 });
+          renameSync(temporary, file);
+        } finally {
+          rmSync(temporary, { force: true });
+        }
+        register(path, createHash('sha256').update(content).digest('hex'), size);
+      }
+      for (const { path, file, content } of batch) {
+        if (content !== null) continue;
+        rmSync(file);
+        register(path, null, 0);
+      }
+    }
+    for (const path of modified.values()) rebuildMemoryIndex(path);
+    if (modified.size) notify();
+    return { committed };
+  }
+
   return {
-    scan,
+    scan, commitMemory,
     offer(deviceId: string, file: FileOffer & { clientRequestId?: string }) {
       if (!libraryCategory(file.path)) throw new Error('Path is outside the synced library');
       const transferId = transfers.offerUpload(deviceId, staging, file, file.clientRequestId);

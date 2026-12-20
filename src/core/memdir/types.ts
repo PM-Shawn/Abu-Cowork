@@ -52,6 +52,8 @@ export interface MemoryFrontmatter {
  * Used for index listing, relevance scoring, and manifest display.
  */
 export interface MemoryHeader {
+  /** Digest of the bytes read for a conditional write on the server. */
+  sha256?: string;
   /** Filename relative to memory directory (e.g. "feedback_no_delete.md") */
   filename: string;
   /** Absolute path on disk */

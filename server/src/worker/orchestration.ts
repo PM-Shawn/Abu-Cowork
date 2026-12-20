@@ -13,6 +13,7 @@ import { loadAllRules, type ProjectRulesSource } from '@/core/agent/projectRules
 import { createOrchestrator } from '@/core/agent/orchestratorCore';
 import { createEntryOrchestration } from '@/core/agent/entryOrchestrationCore';
 import { runtimeHostContext } from '../../../sidecar/src/runtimeHostContext';
+import { memoryTarget } from '../../../sidecar/src/memoryTarget';
 import { LEGACY_BUILTIN_MARKER, SKILL_SOURCE_MARKER, decodeSkillFile, SKILL_MANIFESTS } from './skillMount';
 import { ENV_SKILLS_DIR, ENV_WORKSPACE, EnvPathNotFound, isEnvPath, withEnvSkillFiles, type EnvFiles } from './hosts/envFiles';
 
@@ -186,9 +187,11 @@ export async function createWorkerOrchestrationResources(input: WorkerOrchestrat
     loadSoul: async () => (await readOptional(path.join(homeDir, '.abu', 'SOUL.md'))).trim(),
     loadAllRules: workspace => loadAllRules(workspace, rules),
     loadMemoryIndex: async workspace => {
-      if (!workspace) return readOptional(path.join(homeDir, '.abu', 'memory', 'MEMORY.md'));
-      if (!projectKey) return '';
-      return readOptional(path.join(homeDir, '.abu', 'projects', projectKey, 'memory', 'MEMORY.md'));
+      if (workspace && !projectKey) return '';
+      const project = workspace && projectKey ? ['projects', projectKey] : [];
+      const index = path.join(homeDir, '.abu', ...project, 'memory', 'MEMORY.md');
+      if (!memoryTarget(homeDir, projectKey ?? null, index)) throw new Error(`Invalid memory index: ${index}`);
+      return readOptional(index);
     },
     getSessionOutputDir: async () => ENV_WORKSPACE,
     prepareSuggestedWorkspace: async () => ENV_WORKSPACE,

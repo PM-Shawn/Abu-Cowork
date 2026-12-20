@@ -6,7 +6,7 @@ import { testDir } from '../../testing/fixtures';
 import { getI18n } from '@/i18n';
 import type { RuntimeHost } from '@/core/agent/runtimeHost';
 import { runtimeHostContext } from '../../../../sidecar/src/runtimeHostContext';
-import { scanMemoryFilesAt } from '../../../../sidecar/src/shims/memdirScan';
+import { loadMemoryIndex, scanMemoryFilesAt } from '../../../../sidecar/src/shims/memdirScan';
 import { memoryTarget, validMemoryFilename, withMemoryLock, workerMemoryTools } from './workerMemory';
 
 it('excludes a second SQLite writer through the asynchronous work and releases it afterwards', async () => {
@@ -59,12 +59,13 @@ it('follows a link to the server data folder and refuses a linked memory folder'
   const dir = testDir();
   try {
     const data = join(dir.path, 'data');
-    const memory = join(data, '.abu', 'memory');
+    const memory = join(data, 'home', '.abu', 'memory');
     mkdirSync(memory, { recursive: true });
     writeFileSync(join(memory, 'note.md'), '---\nname: note\n---\nNote');
-    const home = join(dir.path, 'linked');
-    symlinkSync(data, home);
-    const projects = join(data, '.abu', 'projects', 'project');
+    writeFileSync(join(memory, '.abu-sync-temp.md'), '---\nname: hidden\n---\nIncomplete note');
+    const home = join(dir.path, 'linked', 'home');
+    symlinkSync(data, join(dir.path, 'linked'));
+    const projects = join(data, 'home', '.abu', 'projects', 'project');
     mkdirSync(projects, { recursive: true });
     symlinkSync(memory, join(projects, 'memory'));
     const linked = join(home, '.abu', 'projects', 'project', 'memory');
@@ -76,6 +77,11 @@ it('follows a link to the server data folder and refuses a linked memory folder'
     await runtimeHostContext.run(host, async () => {
       expect(await scanMemoryFilesAt(join(home, '.abu', 'memory'))).toMatchObject([{ filename: 'note.md' }]);
       await expect(scanMemoryFilesAt(linked)).rejects.toThrow('Invalid memory directory');
+      expect(await loadMemoryIndex()).toBe('');
+      symlinkSync(join(memory, 'note.md'), join(memory, 'MEMORY.md'));
+      await expect(loadMemoryIndex()).rejects.toThrow('MEMORY.md');
     });
+    symlinkSync(home, join(data, 'other'));
+    expect(await memoryTarget(join(data, 'other'), null, join(data, 'other/.abu/memory/note.md'))).toBe(false);
   } finally { dir.remove(); }
 });

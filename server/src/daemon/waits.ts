@@ -81,7 +81,7 @@ function keepPending(store: Store, table: 'approvals' | 'questions', runId: stri
     .get(runId, toolUseId) as { id: string; content: string } | undefined;
   if (!row) return false;
   const saved = JSON.parse(row.content) as Record<string, unknown>;
-  if (saved.kind === detail.kind && saved.command === detail.command
+  if (saved.kind === detail.kind && saved.command === detail.command && saved.cwd === detail.cwd
     && (matchesCall(toolUseId, saved, detail) || isDeepStrictEqual(saved, detail))) return true;
   store.db.prepare(`UPDATE ${table} SET state = 'cancelled', revision = revision + 1 WHERE id = ?`).run(row.id);
   return false;
@@ -120,14 +120,18 @@ export function enterWait(store: Store, input: { runId: string; conversationId: 
   });
 }
 
-export function lookupApproval(store: Store, runId: string, toolUseId: string, call?: Record<string, unknown>): { decision: 'allow' | 'deny' } | null {
+export function lookupApproval(store: Store, runId: string, toolUseId: string, call?: Record<string, unknown>): { decision: 'allow' | 'deny' | 'confirm' } | null {
   const row = store.db.prepare(`SELECT state, detail FROM approvals WHERE run_id = ? AND tool_use_id = ?
     ORDER BY rowid DESC LIMIT 1`).get(runId, toolUseId) as { state: string; detail: string } | undefined;
-  if (!row || (row.state !== 'allowed' && row.state !== 'denied')) return null;
+  if (!row || row.state === 'cancelled') return null;
   const detail = JSON.parse(row.detail) as Record<string, unknown>;
   if (detail.kind === 'approval') {
-    if (!call || !matchesCall(toolUseId, detail, call)) return null;
+    if (!call || typeof call.toolName !== 'string' || detail.toolName !== call.toolName) return null;
+    if (detail.inputDigest == null && !isBrowserToolName(call.toolName)) return { decision: 'confirm' };
+    if (!matchesCall(toolUseId, detail, call)) return null;
+    if (row.state === 'pending') return { decision: 'confirm' };
   } else if (!['login', 'verification', 'payment'].includes(String(detail.kind)) || call?.toolName !== undefined) return null;
+  if (row.state !== 'allowed' && row.state !== 'denied') return null;
   return { decision: row.state === 'allowed' ? 'allow' : 'deny' };
 }
 

@@ -4,6 +4,7 @@ import { TOOL_NAMES } from '@/core/tools/toolNames';
 import { isBrowserToolName } from '@/core/permissions/browserToolPolicy';
 import { conversationDirectory } from './runState';
 import { legacyExpertTurn, scopedId } from '../worker/toolUseId';
+import { externalInputDigest } from '../worker/externalOps';
 
 // The restart decision (tech plan §13). A run whose worker died with the server resumes
 // from its continuation state. For each tool of the interrupted step that has no
@@ -13,6 +14,7 @@ import { legacyExpertTurn, scopedId } from '../worker/toolUseId';
 //   - an external operation that only started waits for the person (`waiting(outcome)`);
 //   - a command that had its input gets "the server restarted, the command was
 //     interrupted" with the output received so far;
+//   - a question with an answer for its saved input resumes with that answer;
 //   - any other tool that had its input gets "interrupted";
 //   - a tool without input runs on resume as usual.
 // Tools of the step that already have results, and tools waiting for the person, stay as
@@ -64,6 +66,7 @@ interface RecoveryInput {
   operation(toolUseId: string): OperationState | undefined;
   /** Whether the tool use waits for an approval, an answer or another step of the person. */
   waiting(toolUseId: string): boolean;
+  answered?(toolUseId: string, call: { toolName: string; inputDigest: string }): boolean;
   closedBrowserPage?(toolUseId: string): string | undefined;
   commandOutput(toolUseId: string): string | undefined;
   texts: RecoveryTexts;
@@ -121,6 +124,10 @@ function recoverTurn(input: RecoveryInput, turn: TurnShape, uncertain: string[],
       continue;
     }
     if (!record?.input) continue;
+    // The saved input includes hook changes and is the input replayed on resume.
+    if (call.name === TOOL_NAMES.ASK_USER_QUESTION && input.answered?.(id, {
+      toolName: call.name, inputDigest: externalInputDigest(record.input),
+    })) continue;
     let text = input.texts.toolInterrupted;
     if (call.name === TOOL_NAMES.RUN_COMMAND) {
       const output = input.commandOutput(id);

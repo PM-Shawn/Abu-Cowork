@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { RuntimeSuspended } from '@/core/agent/runtimeContinuation';
 import type { DaemonChannel } from './daemonChannel';
 import { answerQuestion, decideApproval, enterWait } from './waits';
+import { createLocalStepTools } from './localStepTools';
 
 interface Recorded { method: string; params: unknown }
 
@@ -30,6 +31,15 @@ describe('waits', () => {
     await expect(enterWait(failing, 'approval', 'tool-1', {})).rejects.toThrow('daemon gone');
   });
 
+  it('waits before sending a device step that needs another confirmation', async () => {
+    const log: Recorded[] = [];
+    const [tool] = createLocalStepTools(daemon({ 'approvals.lookup': { decision: 'confirm' }, 'wait.enter': { ok: true } }, log), [{
+      name: 'open_local_file', description: 'Open file', deviceId: 'pc', location: 'device', inputSchema: { type: 'object' },
+    }]);
+    await expect(tool.execute({}, { toolCallId: 'call' })).rejects.toBeInstanceOf(RuntimeSuspended);
+    expect(log.map(item => item.method)).toEqual(['approvals.lookup', 'wait.enter']);
+  });
+
   describe('decideApproval', () => {
     it('returns a decision the person already made', async () => {
       const log: Recorded[] = [];
@@ -38,9 +48,9 @@ describe('waits', () => {
       expect(log).toEqual([{ method: 'approvals.lookup', params: { toolUseId: 'tool-1', ...call } }]);
     });
 
-    it('waits for the person when no decision exists', async () => {
+    it.each([null, { decision: 'confirm' as const }])('waits for the person on lookup result %j', async answer => {
       const log: Recorded[] = [];
-      await expect(decideApproval(daemon({ 'approvals.lookup': null, 'wait.enter': { ok: true } }, log), 'tool-1', { ...call, command: 'rm a' }))
+      await expect(decideApproval(daemon({ 'approvals.lookup': answer, 'wait.enter': { ok: true } }, log), 'tool-1', { ...call, command: 'rm a' }))
         .rejects.toBeInstanceOf(RuntimeSuspended);
       expect(log.at(-1)).toEqual({ method: 'wait.enter', params: { kind: 'approval', toolUseId: 'tool-1', detail: { ...call, command: 'rm a' } } });
     });

@@ -14,7 +14,7 @@ import { createNodeBrowserTemporary } from './nodeBrowserTemporary';
 import { ENV_WORKSPACE, type EnvFiles } from './envFiles';
 import type { DaemonChannel } from '../daemonChannel';
 import { externalInputDigest } from '../externalOps';
-import { decideApproval, type BrowserHandoffKind } from '../waits';
+import { decideApproval, enterWait, type BrowserHandoffKind } from '../waits';
 import { browserWaitChecks, inspectBrowserWait, screenContext } from './browserWait';
 import { createBrowserLoginHistory, createBrowserLoginState } from './browserLoginState';
 import { BrowserHandoffRequired, closingTakeoverWindows, type BrowserTakeover } from './browserTakeover';
@@ -657,6 +657,9 @@ export async function createNodeBrowserHost(options: {
       ceiling: options.ceiling, name, input, topUrl, frames: relevant, paymentFrames });
     if (gate?.outcome === 'deny') return 'Error: ' + gate.denialReason;
     const handled = await options.daemon.request('approvals.lookup', { toolUseId });
+    if (handled?.decision === 'confirm') return enterWait(options.daemon, 'approval', toolUseId, {
+      toolName: name, inputDigest: externalInputDigest(given), site: normalizeBrowserOrigin(topUrl),
+    });
     if (handled) {
       return handled.decision === 'allow' ? { success: true, message: 'The person completed the browser step.' }
         : { success: false, message: 'The person declined the browser step.' };

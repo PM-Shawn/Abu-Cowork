@@ -50,7 +50,6 @@ import type { createNodeSecretRedactor } from './nodeSecretRedactor';
 import { createEnvFiles, ENV_WORKSPACE } from './envFiles';
 import { createWorkerToolInvoker } from './workerToolInvoker';
 import { createWorkerDelegate } from './workerDelegation';
-import { memoryTarget } from './workerMemory';
 
 declare const __APP_VERSION__: string;
 
@@ -255,8 +254,7 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
           if (typeof args.path !== 'string' || typeof args.content !== 'string') throw new Error('Invalid atomic write request');
           const target = await canonical(args.path);
           const canvas = path.join(directories.homeDir, '.abu', 'canvas-history');
-          if (!(pathIsWithin(path.resolve(args.path), canvas) && pathIsWithin(target, canvas))
-            && !await memoryTarget(directories.homeDir, start.projectKey ?? null, args.path)) throw new Error('Internal write is outside this task');
+          if (!pathIsWithin(path.resolve(args.path), canvas) || !pathIsWithin(target, canvas)) throw new Error('Internal write is outside this task');
           await nodeFs.atomicWriteText(target, args.content);
           return null;
         }

@@ -1,5 +1,6 @@
 import { duplexPair } from 'node:stream';
 import { expect, it, vi } from 'vitest';
+import { daemonMethods } from '@abu/protocol/worker';
 import { registerDevice } from '../store/devices';
 import { testStore } from '../testing/fixtures';
 import { EgressProxy } from '../env/egressProxy';
@@ -9,6 +10,37 @@ import { searchWeb } from './webSearch';
 
 const request = { toolUseId: 'call', query: 'hello', count: 3, market: 'en-US', freshness: 'Day' };
 const secret = 'synthetic-secret-test';
+
+it.each(['bing', 'brave', 'tavily', 'searxng'])('returns only safe errors and valid %s results', async provider => {
+  const fixture = testStore();
+  try {
+    const { store } = fixture;
+    const { deviceId } = registerDevice(store, {
+      type: 'desktop', appVersion: '1', protocolVersion: 1, name: 'desktop', publicKey: 'public',
+    });
+    const key = 'secret/part';
+    await createMigration(store, async () => ({ status: 'ready' }))(deviceId, {
+      clientRequestId: '00000000-0000-4000-8000-000000000001',
+      providers: [{ id: 'aux:webSearch', hlc: { deviceId, time: fixture.clock(), counter: 1 },
+        config: { provider, baseUrl: 'https://search.example' }, secrets: { apiKey: key } }],
+    });
+    const run = (status: number, body: string) => searchWeb(store, { fetch: async input => ({
+      status, headers: {}, finalUrl: input.url, truncated: false, body: Buffer.from(body).toString('base64'),
+    }) }, { ...request, count: 5 });
+    await expect.soft(run(401, '{"error":"secret\\/part private"}')).rejects.toThrow(/^Search HTTP 401$/);
+    await expect.soft(run(200, 'private response body')).rejects.toThrow(/^Search HTTP 200$/);
+    await expect.soft(run(200, '{"results":"private","web":{"results":"private"},"webPages":{"value":"private"}}'))
+      .rejects.toThrow(/^Search HTTP 200$/);
+    const item = { title: 'Result', name: 'Result', url: 'https://example.org' };
+    const results = [item, { ...item, title: key, name: key, content: key, description: key, snippet: key,
+      publishedDate: null, published_date: null, datePublished: null, page_age: null }, { url: item.url }, { name: 'missing', title: 'missing' }, null];
+    const reply = await run(200, JSON.stringify({ results, web: { results }, webPages: { value: results } }).replaceAll('/', '\\/'));
+    expect(daemonMethods['web.search'].result.parse(reply)).toEqual({ results: [
+      { title: 'Result', url: item.url, source: 'example.org', snippet: '' },
+      { title: '[REDACTED]', url: item.url, source: 'example.org', snippet: '[REDACTED]' },
+    ] });
+  } finally { fixture.dispose(); }
+});
 
 it('reads current provider credentials and only returns normalized, redacted results', async () => {
   const fixture = testStore();

@@ -43,7 +43,7 @@ describe('worker protocol fixtures', () => {
     }));
     const expected = [
       ...['worker.start', 'worker.stopAtStepBoundary', 'worker.cancelStopAtStepBoundary', 'worker.abort', 'worker.settings', 'state.load', 'state.save',
-        'approvals.lookup', 'questions.lookup', 'env.exec', 'env.file', 'env.cdp', 'env.fetch', 'env.job.start', 'web.search', 'memory.conversations',
+        'approvals.lookup', 'questions.lookup', 'env.exec', 'env.file', 'env.cdp', 'env.fetch', 'env.job.start', 'web.search', 'memory.conversations', 'memory.commit',
         'env.job.read', 'env.job.stop', 'ops.begin', 'ops.complete', 'wait.enter', 'localStep.invoke', 'connector.call', 'run.settled',
         'worker.browser.open', 'worker.browser.serve', 'worker.browser.input', 'worker.browser.snapshot', 'worker.browser.close', 'worker.browser.signIn',
         'browser.login.load', 'browser.login.refresh', 'browser.login.invalidate', 'browser.frame']

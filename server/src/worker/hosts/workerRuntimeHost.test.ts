@@ -16,6 +16,10 @@ import type { AgentRunParams } from '../../../../sidecar/src/agentLoopHost';
 import * as agentLoopHost from '../../../../sidecar/src/agentLoopHost';
 import * as tauriPathRun from '../../../../sidecar/src/shims/tauriPathRun';
 import { testStore } from '../../testing/fixtures';
+import { createLibrary } from '../../daemon/library';
+import { createEventLog } from '../../link/events';
+import { TransferRegistry } from '../../link/transfers';
+import { daemonMethods } from '@abu/protocol/worker';
 import { createBrowserTakeover } from './browserTakeover';
 import { createNodeSecretRedactor } from './nodeSecretRedactor';
 import * as workerResourceFs from './workerResourceFs';
@@ -427,8 +431,10 @@ describe('workerRuntimeHost goal synchronization', () => {
       });
 
       let revision = 0;
+      const library = createLibrary(store, new TransferRegistry(store.now), createEventLog(store).publishEvent);
       const daemon = {
         request: async (method: string, params: { op: string; path: { root: string; path: string } }) => {
+          if (method === 'memory.commit') return library.commitMemory('demo', daemonMethods['memory.commit'].params.parse(params));
           if (method === 'state.load') return null;
           if (method === 'memory.conversations') return [];
           if (method === 'env.file' && params.path.root === 'skills') {

@@ -4370,6 +4370,7 @@ const enUS: TranslationDict = {
       invalidMemoryType: 'Error: Choose user, feedback, project or reference as the memory type.',
       memoryBlocked: 'Error: memory content was blocked by the safety scanner.\nMatched patterns:\n  {patterns}\nRewrite the memory without these patterns and retry.',
       memoryUpdateError: 'Error updating memory: {error}',
+      memoryConflict: 'The memory changed during each attempt. Please try again.',
       errFilenameNotFound: 'Error: filename="{filename}" does not exist. Check the spelling (see <memory-index>), or use action=append to create a new entry.',
       memoryUpdated: 'Memory updated [{type}]: {name} ({filename}){lock}',
       errAppendContentEmpty: 'Error: content cannot be empty when action=append.',

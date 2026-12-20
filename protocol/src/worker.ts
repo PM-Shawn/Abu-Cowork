@@ -144,6 +144,12 @@ export const daemonMethods = {
       })).max(searchLimits.maxResults) }),
     ]),
   },
+  'memory.commit': {
+    params: z.strictObject({
+      changes: z.array(z.strictObject({ path: id, sha256: sha256.nullable(), content: z.string().nullable() })).min(1),
+    }),
+    result: z.strictObject({ committed: z.boolean() }),
+  },
   'memory.conversations': {
     params: z.strictObject({
       tokens: z.array(z.string().max(recallLimits.tokenLength)).max(recallLimits.tokens),
@@ -166,7 +172,7 @@ export const daemonMethods = {
       z.strictObject({ toolUseId: id, device: z.strictObject({ deviceId: id, tool: id, argsSha256: sha256 }) }),
       z.strictObject({ toolUseId: id }), // Browser handoff on the displayed page.
     ]),
-    result: z.strictObject({ decision: z.enum(['allow', 'deny']), reason: z.string().optional() }).nullable(),
+    result: z.strictObject({ decision: z.enum(['allow', 'deny', 'confirm']), reason: z.string().optional() }).nullable(),
   },
   'questions.lookup': {
     params: z.strictObject({ toolUseId: id, toolName: id, inputDigest: sha256 }),

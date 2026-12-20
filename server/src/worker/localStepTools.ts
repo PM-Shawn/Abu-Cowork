@@ -46,6 +46,9 @@ function createLocalStepTool(daemon: Pick<DaemonChannel, 'request'>, definition:
       const invoke = async () => {
         const { deviceId, tool, argsSha256 } = params.data;
         const answer = await daemon.request('approvals.lookup', { toolUseId, device: { deviceId, tool, argsSha256 } });
+        if (answer?.decision === 'confirm') return enterWait(daemon, 'approval', toolUseId, {
+          deviceId, toolName: tool, argsSha256, reason: params.data.reason,
+        });
         const reply = await daemon.request('localStep.invoke', { ...params.data,
           ...(answer?.decision === 'allow' && { approved: { toolUseId, argsSha256 } }) });
         if ('result' in reply) return asToolResult(reply.result);

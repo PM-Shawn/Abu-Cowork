@@ -17,7 +17,13 @@ import { WORKER_ERROR_CODES, type WorkerStartParams } from '@abu/protocol/worker
 import { RpcErrorCode } from '@abu/protocol';
 import { buildWorker } from '../../../scripts/build-worker.mjs';
 import { BrowserPipe } from '../daemon/browserPipe';
-import type { DaemonResult } from './daemonChannel';
+import type { DaemonParams, DaemonResult } from './daemonChannel';
+import { createLibrary } from '../daemon/library';
+import { createEventLog } from '../link/events';
+import { MAX_MEMORY_FILES } from '@/core/memdir/types';
+import { TransferRegistry } from '../link/transfers';
+import { openStore } from '../store/store';
+import { manualClock } from '../testing/fixtures';
 import { externalInputDigest } from './externalOps';
 import { workerToolUseId } from './toolUseId';
 import { createNodeContinuation } from './hosts/nodeContinuation';
@@ -3731,6 +3737,44 @@ document.getElementById('user').addEventListener('input', () => {
     expect(toolResults(run.model.calls[1]).web_search).toContain(`<!--SEARCH_JSON:${JSON.stringify(results)}-->`);
   }, 20_000);
 
+  it.each(['append', 'clear', 'limit'])('rechecks the entire memory change on a conflict during %s', async action => {
+    const run = await fixture((_call, index) => index ? 'Done.' : { calls: [{
+      id: 'save', name: 'update_memory', input: { action: action === 'clear' ? 'clear' : 'append', name: 'fresh', content: 'new note' },
+    }] });
+    const dataDir = run.options().dataDir;
+    const clock = manualClock();
+    const store = openStore(path.join(dataDir, 'abu.db'), clock);
+    cleanups.push(async () => store.close());
+    const library = createLibrary(store, new TransferRegistry(clock), createEventLog(store).publishEvent);
+    const folder = path.join(dataDir, 'home/.abu/memory');
+    await fs.mkdir(folder, { recursive: true });
+    const note = (updated: number) => `---\nname: note\nupdated: ${updated}\ncreated: 1\n---\ntext`;
+    for (let i = 1; i <= (action === 'limit' ? 0 : MAX_MEMORY_FILES); i++) {
+      await fs.writeFile(path.join(folder, i + '.md'), note(i));
+    }
+    let commits = 0;
+    const attempt = await launch(run.options({ intercept: async ({ method, params }) => {
+      if (method !== 'memory.commit') return;
+      const batch = params as DaemonParams<'memory.commit'>;
+      if (++commits === 1 || action === 'limit') {
+        const file = action === 'limit' ? path.basename(batch.changes[0].path) : '1.md';
+        await fs.writeFile(path.join(folder, file), note(MAX_MEMORY_FILES + commits));
+      }
+      return { result: library.commitMemory(null, batch) };
+    } }));
+    expect((await settle(attempt)).settled, attempt.stderr()).toMatchObject({ stopReason: 'completed' });
+    const names = (await fs.readdir(folder)).filter(name => name !== 'MEMORY.md');
+    expect(commits).toBe(action === 'limit' ? 3 : 2);
+    if (action === 'clear') expect(names).toEqual([]);
+    if (action === 'limit') expect(toolResults(run.model.calls[1]).update_memory).toContain('Error updating memory');
+    if (action === 'append') {
+      expect(names).toHaveLength(MAX_MEMORY_FILES);
+      expect(names).toContain('1.md');
+      expect(names).not.toContain('2.md');
+      expect(names.filter(name => name.includes('fresh'))).toEqual(['project_fresh.md']);
+    }
+  }, 20_000);
+
   it('keeps both memories and refreshes the prompt when two tasks write to one project', async () => {
     const projectKey = 'demo';
     const make = (name: string) => fixture((_call, index) => {
@@ -3740,11 +3784,19 @@ document.getElementById('user').addEventListener('input', () => {
     });
     const alpha = await make('alpha');
     const beta = await make('beta');
-    const dataDir = alpha.options().dataDir;
+    const dataDir = path.join(alpha.root, 'linked-data');
+    await fs.symlink(alpha.options().dataDir, dataDir);
+    const clock = manualClock();
+    const store = openStore(path.join(dataDir, 'abu.db'), clock);
+    cleanups.push(async () => store.close());
+    const library = createLibrary(store, new TransferRegistry(clock), createEventLog(store).publishEvent);
     await Promise.all(([['alpha', alpha], ['beta', beta]] as const).map(async ([name, run]) => {
       const attempt = await launch(run.options({
         dataDir, start: { projectKey, conversationId: name, runId: 'run-' + name, message: 'Remember this ' + name },
-        intercept: async ({ method }) => method === 'memory.conversations' ? { result: [] } : undefined,
+        intercept: async ({ method, params }) => {
+          if (method === 'memory.commit') return { result: library.commitMemory(projectKey, params as DaemonParams<'memory.commit'>) };
+          if (method === 'memory.conversations') return { result: [] };
+        },
       }));
       expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
       const system = run.model.calls[1].messages.filter(m => m.role === 'system').map(m => m.content).join('\n');
@@ -3950,6 +4002,20 @@ document.getElementById('user').addEventListener('input', () => {
     expect(run.model.calls).toHaveLength(0);
   });
 
+  it.each(['memory', 'projects/demo/memory'])('rejects a linked %s index before sending the prompt', async folder => {
+    const run = await fixture(() => 'Unexpected.');
+    const options = run.options({ start: { projectKey: 'demo' } });
+    const directory = path.join(options.dataDir, 'home/.abu', folder);
+    await fs.mkdir(directory, { recursive: true });
+    const target = path.join(run.root, 'outside.md');
+    await fs.writeFile(target, 'PRIVATE_TARGET');
+    await fs.symlink(target, path.join(directory, 'MEMORY.md'));
+    const attempt = await launch(options);
+    const { settled } = await settle(attempt);
+    expect(run.model.calls).toHaveLength(0);
+    expect(settled, attempt.stderr()).toMatchObject({ stopReason: 'error', error: expect.stringContaining('MEMORY.md') });
+  });
+
   it('builds routing and the system prompt in the worker from the server skills and experts', async () => {
     const run = await fixture(() => 'Routed.');
     const abu = path.join(run.root, 'data', 'home', '.abu');
@@ -4140,6 +4206,39 @@ document.getElementById('user').addEventListener('input', () => {
     ]);
   }, 60_000);
 
+  it.each(['standard', 'smart', 'autonomous'] as const)('waits for a fresh decision in %s mode on an unbound command', async permissionMode => {
+    const run = await fixture((_call, index) => index === 0
+      ? { calls: [{ id: 'cmd', name: 'run_command', input: { command: 'rm -f note.txt' } }] }
+      : JSON.stringify({ risk: 'low', reason: 'Low risk' }));
+    const attempt = await launch(run.options({
+      start: { permissionMode },
+      intercept: async ({ method }) => method === 'approvals.lookup' ? { result: { decision: 'confirm' } } : undefined,
+    }));
+    expect((await settle(attempt)).settled, attempt.stderr()).toMatchObject({ stopReason: 'suspended' });
+    expect(requestsOf(attempt, 'env.exec')).toHaveLength(0);
+    expect(requestsOf(attempt, 'wait.enter')).toHaveLength(1);
+    expect(run.model.calls).toHaveLength(1);
+  });
+
+  it('shows the execution directory in both the command review and the approval', async () => {
+    const input = { command: 'rm -f note.txt', cwd: 'sub' };
+    const run = await fixture((_call, index) => {
+      if (index === 0) return { calls: [{ id: 'cmd', name: 'run_command', input }] };
+      if (index === 1) return JSON.stringify({ risk: 'high', reason: 'Check this directory' });
+      return 'Done.';
+    });
+    await fs.mkdir(path.join(run.root, 'env/workspace/sub'));
+    const first = await launch(run.options({ start: { permissionMode: 'smart' } }));
+    expect((await settle(first)).settled).toMatchObject({ stopReason: 'suspended' });
+    const [wait] = requestsOf(first, 'wait.enter');
+    expect.soft(wait.detail).toMatchObject({ ...input, cwd: '/workspace/sub', inputDigest: externalInputDigest(input) });
+    expect.soft(run.model.calls[1].messages.at(-1)?.content).toContain('/workspace/sub');
+    run.store.approvals.set(String(wait.toolUseId), { decision: 'allow' });
+    const second = await launch(run.options({ start: { permissionMode: 'smart', mode: 'resume', message: undefined } }));
+    expect((await settle(second)).settled).toMatchObject({ stopReason: 'completed' });
+    expect(requestsOf(second, 'env.exec')).toMatchObject([{ cwd: '/workspace/sub' }]);
+  });
+
   it.each(['low', 'critical', 'high'])('applies a %s model review in smart mode', async risk => {
     const run = await fixture((_call, index) => {
       if (index === 0) return { calls: [{ id: 'review-command', name: 'run_command', input: { command: 'rm -f note.txt' } }] };
@@ -4156,6 +4255,7 @@ document.getElementById('user').addEventListener('input', () => {
     expect(settled).toMatchObject({ stopReason: risk === 'high' ? 'suspended' : 'completed' });
     if (risk === 'critical') expect(toolResults(run.model.calls[2]).run_command).toContain('Review decision marker');
     if (risk === 'high') expect(requestsOf(attempt, 'wait.enter')).toMatchObject([{ kind: 'approval', detail: { reason: 'Review decision marker' } }]);
+    if (risk === 'high') expect(requestsOf(attempt, 'wait.enter')[0].detail).not.toHaveProperty('cwd');
   }, 20_000);
 
   it('bundles no desktop store, component or window package', async () => {
@@ -4313,7 +4413,7 @@ document.getElementById('user').addEventListener('input', () => {
     expect(results.run_command).toBeDefined();
   }, 30_000);
 
-  it('writes a refusal as the tool result when the approval is denied', async () => {
+  it.each(['standard', 'smart', 'autonomous'] as const)('honors a standard mode refusal after resuming in %s mode', async permissionMode => {
     const run = await fixture((_call, index) => index === 0
       ? { calls: [{ id: 'call-rm', name: 'run_command', input: { command: 'rm -f note.txt' } }] }
       : 'Kept.');
@@ -4322,8 +4422,9 @@ document.getElementById('user').addEventListener('input', () => {
     const first = await launch(run.options());
     expect((await settle(first)).settled, first.stderr()).toMatchObject({ stopReason: 'suspended' });
     run.store.approvals.set(toolId(first, 'call-rm'), { decision: 'deny', reason: 'Keep the note' });
-    const second = await launch(run.options({ start: { mode: 'resume', message: undefined } }));
+    const second = await launch(run.options({ start: { mode: 'resume', message: undefined, permissionMode } }));
     expect((await settle(second)).settled, second.stderr()).toMatchObject({ stopReason: 'completed' });
+    expect(requestsOf(second, 'env.exec')).toHaveLength(0);
     expect(await fs.readFile(path.join(workspace, 'note.txt'), 'utf8')).toBe('NOTE_MARKER');
     expect(toolResults(run.model.calls[1]).run_command).toContain('Keep the note');
   }, 30_000);

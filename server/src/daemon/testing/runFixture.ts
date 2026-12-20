@@ -16,6 +16,8 @@ import { readWorkerSettings } from '../workerSettings';
 import { LocalConnectorDriver, LocalEnvDriver } from './localEnvDriver';
 import { listDeviceTools } from '../connectors';
 import { readMigratedConnectors } from '../migration';
+import { createLibrary } from '../library';
+import { TransferRegistry } from '../../link/transfers';
 import type { SessionRegistry } from '../../link/session';
 
 // One server for daemon tests: a SQLite store and data directory, the real RunService
@@ -121,6 +123,7 @@ export async function startRunFixture(options: RunFixtureOptions): Promise<RunFi
   await fs.mkdir(dataDir, { recursive: true });
   let store = openStore(path.join(dataDir, 'abu.db'), () => Date.now());
   let events = createEventLog(store);
+  let library = createLibrary(store, new TransferRegistry(store.now), events.publishEvent);
   const published: EventRecord[] = [];
   // A published event is activity too: `until` checks again after it.
   const record = (event: EventRecord) => { published.push(event); poke(); };
@@ -145,7 +148,7 @@ export async function startRunFixture(options: RunFixtureOptions): Promise<RunFi
 
   const envDriver = options.driver ? observed(options.driver.envDriver, poke) : env;
   const start = () => RunService.start({
-    store, events: () => events, envDriver, imageVersion: options.driver?.imageVersion ?? 'test-image',
+    store, events: () => events, library: () => library, envDriver, imageVersion: options.driver?.imageVersion ?? 'test-image',
     cpus: options.cpus ?? 2, totalMemoryBytes: options.totalMemoryBytes ?? 4 * GIB,
     workerPath: options.workerPath, resourceDir,
     settings: options.synced ? () => readWorkerSettings(store) : () => (options.settings ?? (synced => synced))({ revision: 1, settings }),
@@ -191,6 +194,7 @@ export async function startRunFixture(options: RunFixtureOptions): Promise<RunFi
     async reopen() {
       fixture.store = store = openStore(path.join(dataDir, 'abu.db'), () => Date.now());
       fixture.events = events = createEventLog(store);
+      library = createLibrary(store, new TransferRegistry(store.now), events.publishEvent);
       events.listen(record);
       fixture.service = watch(await start());
       return fixture.service;

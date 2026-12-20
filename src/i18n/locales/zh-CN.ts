@@ -4372,6 +4372,7 @@ const zhCN: TranslationDict = {
       invalidMemoryType: '请选择记忆类型 user、feedback、project 或 reference。',
       memoryBlocked: '安全检查阻止了这次记忆写入。\n检测到以下内容。\n  {patterns}\n请移除这些内容后重试。',
       memoryUpdateError: '更新记忆失败。{error}',
+      memoryConflict: '每次尝试时记忆内容都有变化，请重试。',
       errFilenameNotFound: 'Error: filename="{filename}" 不存在。请确认拼写（参考 <memory-index>），或改用 action=append 新写一条。',
       memoryUpdated: '已更新记忆 [{type}]: {name} ({filename}){lock}',
       errAppendContentEmpty: '错误：append 时 content 不能为空。',

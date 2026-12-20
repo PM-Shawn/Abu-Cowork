@@ -362,7 +362,8 @@ Keep ordinary user preferences/work habits non-private; description can be more 
 
       if (action === 'clear') {
         const { clearAllMemories } = await import('../../memdir/write');
-        const count = await clearAllMemories(workspacePath);
+        const count = context?.stageMemoryChange
+          ? await clearAllMemories(workspacePath, context.stageMemoryChange) : await clearAllMemories(workspacePath);
         return format(t.memoryClearedCount, { count });
       }
 
@@ -372,7 +373,9 @@ Keep ordinary user preferences/work habits non-private; description can be more 
         const { deleteMemory } = await import('../../memdir/write');
         const found = await findMemory(filename, workspacePath);
         if (!found) return format(t.errFilenameNotFound, { filename });
-        await deleteMemory(filename, found.workspacePath);
+        if (context?.stageMemoryChange) {
+          await deleteMemory(filename, found.workspacePath, { stage: context.stageMemoryChange, previous: found.header });
+        } else await deleteMemory(filename, found.workspacePath);
         return format(t.memoryDeleted, { filename });
       }
 
@@ -420,7 +423,7 @@ Keep ordinary user preferences/work habits non-private; description can be more 
             // memory's creation time or recall count.
             created: existing.created,
             accessCount: existing.accessCount,
-          });
+          }, context?.stageMemoryChange, existing);
           const displayName = isPrivate && sanitized.name === PRIVATE_MEMORY_NAME ? t.privateMemoryName : sanitized.name;
           const base = format(t.memoryUpdated, { type, name: displayName, filename, lock: isPrivate ? ' 🔒' : '' });
           return sanitized.redactions.length > 0
@@ -465,7 +468,7 @@ Keep ordinary user preferences/work habits non-private; description can be more 
           source: 'agent_explicit',
           workspacePath,
           private: isPrivate,
-        });
+        }, context?.stageMemoryChange);
         const base = format(t.memorySaved, { type, name: displayName, filename, lock: isPrivate ? ' 🔒' : '' });
         return sanitized.redactions.length > 0
           ? `${base}\n${format(t.memoryRedactionNote, { labels: sanitized.redactions.join(', ') })}`

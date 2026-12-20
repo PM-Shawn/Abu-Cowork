@@ -26,7 +26,7 @@ import type { DeviceToolDefinition, ServerToolDefinition } from '@abu/protocol/w
 import { manageGoalSpec } from '@/core/goal/manageGoalSpec';
 import type { GoalState } from '@/core/goal/goalTypes';
 import type { DaemonChannel } from '../daemonChannel';
-import { decideApproval, type WaitDetail } from '../waits';
+import { enterWait, type WaitDetail } from '../waits';
 import { externalInputDigest } from '../externalOps';
 import { createLocalStepTools } from '../localStepTools';
 import { createConnectorTools } from '../connectorTools';
@@ -160,27 +160,33 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
     if (name !== runCommandTool.name) return { decision: 'allow' };
     const parsed = commandInput.safeParse(input);
     if (!parsed.success) return { decision: 'deny', reason: `Error: Invalid command arguments: ${parsed.error.issues[0].message}` };
-    const { command } = parsed.data;
+    const { command, cwd } = parsed.data;
     const analysis = analyzeCommand(command);
     const commandDecision = decideCommandUnderRunPermissionCeiling(ceiling, { command, level: analysis.level, reason: analysis.reason }, analysis.readOnly, 'inside');
     if (commandDecision.decision === 'deny') return { decision: 'deny', reason: commandDecision.reason! };
     const t = getI18n();
     if (analysis.level === 'block') return { decision: 'deny', reason: `Error: ${t.commandConfirm.blocked}: ${analysis.reason}` };
+    const identity = { toolName: name, inputDigest: externalInputDigest(input) };
+    const recorded = await options.daemon.request('approvals.lookup', { toolUseId, ...identity });
+    if (recorded?.decision === 'deny') {
+      return { decision: 'deny', reason: [t.commandConfirm.userCancelled, recorded.reason].filter(Boolean).join(': ') };
+    }
+    if (recorded?.decision === 'allow') return { decision: 'allow' };
+    const detail = { ...identity, command, level: analysis.level, reason: analysis.reason, ...(cwd !== ENV_WORKSPACE && { cwd }) };
+    if (recorded?.decision === 'confirm') return { decision: 'confirm', detail };
     // The task environment is the isolation boundary: no command writes outside it.
     const decision = strategy.decideCommand({ command, level: analysis.level, reason: analysis.reason }, analysis.readOnly, 'inside');
     if (decision === 'allow') return { decision: 'allow' };
     if (decision === 'review') {
-      const recorded = await options.daemon.request('approvals.lookup', { toolUseId, toolName: name, inputDigest: externalInputDigest(input) });
-      if (recorded) return recorded.decision === 'allow' ? { decision: 'allow' } :
-        { decision: 'deny', reason: [t.commandConfirm.userCancelled, recorded.reason].filter(Boolean).join(': ') };
       const verdict = await reviewAction({
-        kind: 'command', detail: command, staticReason: analysis.reason, conversationId: options.conversationId,
+        kind: 'command', detail: cwd === ENV_WORKSPACE ? command : JSON.stringify({ command, cwd }),
+        staticReason: analysis.reason, conversationId: options.conversationId,
       }, options.signal);
       if (verdict.decision === 'deny') return { decision: 'deny', reason: `${t.commandConfirm.aiDenied}: ${verdict.reason}` };
       if (verdict.decision === 'allow') return { decision: 'allow' };
-      return { decision: 'confirm', detail: { toolName: name, command, level: analysis.level, reason: verdict.reason || analysis.reason } };
+      return { decision: 'confirm', detail: { ...detail, reason: verdict.reason || analysis.reason } };
     }
-    return { decision: 'confirm', detail: { toolName: name, command, level: analysis.level, reason: analysis.reason } };
+    return { decision: 'confirm', detail };
   }
 
   async function execute(tool: ToolDefinition, input: Record<string, unknown>, context: ToolExecutionContext | undefined): Promise<ToolResult> {
@@ -215,15 +221,7 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
       if (!toolUseId) throw new Error(`Tool call identity is required: ${name}`);
       const decided = await gate(name, input, toolUseId);
       if (decided.decision === 'deny') return decided.reason;
-      if (decided.decision === 'confirm') {
-        const approval = await decideApproval(options.daemon, toolUseId, {
-          ...decided.detail, toolName: name, inputDigest: externalInputDigest(input),
-        });
-        if (approval.decision === 'deny') {
-          const cancelled = getI18n().commandConfirm.userCancelled;
-          return approval.reason ? `${cancelled}: ${approval.reason}` : cancelled;
-        }
-      }
+      if (decided.decision === 'confirm') return enterWait(options.daemon, 'approval', toolUseId, decided.detail);
       const result = await invocation.run({ toolUseId, toolName: name, input }, execute, tool, input, context);
       if (name === 'update_memory') memoryRevision++;
       return result;

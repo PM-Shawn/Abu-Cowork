@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { hasRunningLocalConversation } from './closeRequest';
 import { format, getI18n, getLanguageSetting, initLanguage, type LanguageSetting } from '@/i18n';
 import { answerQuitRequest, noteQuitConfirmedByUser, quitQuestion, type QuitAnswerDeps, type QuitReason } from './quitFlush';
 
@@ -14,6 +15,16 @@ function fixture(running = false, approved = true) {
 }
 
 describe('quit confirmation', () => {
+  it('quits without asking for cloud and already aborted local runs', async () => {
+    const f = fixture();
+    f.deps.hasRunningConversation = () => hasRunningLocalConversation({
+      cloud: { id: 'cloud', status: 'running', readOnly: true },
+      aborted: { id: 'aborted', status: 'running' },
+    }, id => id === 'aborted');
+    await answerQuitRequest({ requestId: 1, sessionEnding: false, backgroundCommandCount: 0 }, f.deps);
+    expect(f.events).toEqual(['1:ready']);
+  });
+
   it('allows an idle quit without asking', async () => {
     const f = fixture();
     await answerQuitRequest({ requestId: 1, sessionEnding: false, backgroundCommandCount: 0 }, f.deps);

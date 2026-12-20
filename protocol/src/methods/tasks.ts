@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { liveEvent, watchResult } from '../liveOutput.ts';
 import { ack, base64, clientRequestId, id, jsonObject, jsonValue, mutation, timestamp, transfer, uint } from './common.ts';
 import { filePath } from './files.ts';
 
@@ -143,6 +144,8 @@ const workspace = z.discriminatedUnion('kind', [
 const conversationMutation = mutation({ conversationId: id });
 
 export const taskMethods = {
+  'conversations.watch': { params: z.strictObject({ id }), result: watchResult },
+  'conversations.unwatch': { params: z.strictObject({}), result: ack },
   'conversations.list': {
     // `deletedSince`: the `deletedCursor` of an earlier answer under the same `dataEpoch`.
     params: z.strictObject({ deletedSince: uint.optional() }),
@@ -237,6 +240,7 @@ export const taskMethods = {
 export const notifyKind = z.enum(['done', 'action', 'failed', 'scheduleDone', 'retrying', 'goalStopped']);
 
 export const taskEvents = {
+  'conversation.output': liveEvent,
   'run.state': z.strictObject({
     conversationId: id,
     runId: id.optional(),

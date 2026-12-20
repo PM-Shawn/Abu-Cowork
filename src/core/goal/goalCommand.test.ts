@@ -155,6 +155,13 @@ describe('goalCommand', () => {
       expect(applyGoalCommand('c1', { kind: 'status' }).message).toContain('整理合同');
     });
 
+    it('never pauses a read-only round through local cancellation', () => {
+      createGoalFromCommand('c1', 'o');
+      seed({ goal: getGoal('c1'), status: 'running', readOnly: true });
+      expect(applyGoalCommand('c1', { kind: 'pause' }).ok).toBe(false);
+      expect(cancelStreaming).not.toHaveBeenCalled();
+    });
+
     it('pausing stops the round in flight', () => {
       createGoalFromCommand('c1', 'o');
       seed({ goal: getGoal('c1'), status: 'running' });

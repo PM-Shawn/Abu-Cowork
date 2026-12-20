@@ -44,6 +44,7 @@ import { decodeSkillFile } from '../skillMount';
 import { createNodeContinuation } from './nodeContinuation';
 import { createNodeConversationPersistence } from './nodeConversationPersistence';
 import { createNodeEventRedactor } from './nodeEventRedactor';
+import type { WorkerOutput } from './liveOutput';
 import type { createNodeSecretRedactor } from './nodeSecretRedactor';
 import { createEnvFiles, ENV_WORKSPACE } from './envFiles';
 import { createWorkerToolInvoker } from './workerToolInvoker';
@@ -75,6 +76,7 @@ export interface WorkerOutcome {
 }
 
 export interface WorkerRunOptions {
+  output: WorkerOutput;
   start: WorkerStartParams;
   settings: SettingsMirror;
   locale: SupportedLocale;
@@ -215,6 +217,7 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
       const target = persistence;
       enqueue(async () => {
         await target.apply(frames);
+        options.output.apply(frames);
         await writer.flushWrites();
         await publishLines();
       });
@@ -226,6 +229,8 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
       const terminal = redactor.value(params);
       enqueue(async () => {
         if (remaining.length) await target.apply(remaining);
+        options.output.apply(remaining);
+        options.output.flush();
         await target.terminal(terminal);
         await publishLines();
       });
@@ -378,6 +383,11 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
     }
     persistence = createNodeConversationPersistence(conversation, writer, redactor.value);
     eventRedactor = createNodeEventRedactor(redactor, conversation);
+    if (restored) {
+      const incomplete = new Set(restored.turn && !restored.turn.modelCompleted ? restored.turn.stepIds.map(([, id]) => id) : []);
+      const steps = restored.execution.steps.filter(step => !incomplete.has(step.id));
+      options.output.apply(eventRedactor.frames(steps.map(step => ({ p: 'exec', m: 'addStep', a: [runId, step] }))));
+    }
 
     let agentStarted = false;
     const pendingGoalUpdate: { next?: { value: GoalState | null } } = {};

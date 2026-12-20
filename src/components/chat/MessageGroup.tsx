@@ -488,6 +488,13 @@ export function buildRenderSegments(
         addPendingStepsMessage();
       }
     }
+    // A live step can precede the tool call in the saved message.
+    toolExecSteps.forEach((step, index) => {
+      if (step.messageId !== msg.id || claimedExecStepIndices.has(index) || isDisplayHiddenStepBackedTool(step.toolName)) return;
+      claimedExecStepIndices.add(index);
+      pendingExecSteps.push(step);
+      addPendingStepsMessage();
+    });
   }
 
   flushSteps();
@@ -601,7 +608,8 @@ export default function MessageGroup({ conversationId, messages, readOnly, cloud
   // Try to get execution from TaskExecutionStore (new architecture)
   const execution = useTaskExecutionStore((s) => {
     if (!loopId) return undefined;
-    return s.getExecutionByLoopId(loopId);
+    const value = s.getExecutionByLoopId(loopId);
+    return value?.conversationId === conversationId ? value : undefined;
   });
   const executionSteps = execution?.steps;
 
@@ -844,7 +852,7 @@ export default function MessageGroup({ conversationId, messages, readOnly, cloud
   // agree while the group is on screen; the prop is the one that stays correct
   // if it ever renders outside the active conversation.
   useEffect(() => {
-    if (!conversationId) return;
+    if (!conversationId || useChatStore.getState().conversations[conversationId]?.readOnly) return;
     for (const step of mcpAppSteps) {
       if (step.toolCall.ui) continue;
       useChatStore.getState().setToolCallAppUi(
@@ -876,6 +884,7 @@ export default function MessageGroup({ conversationId, messages, readOnly, cloud
     prevAgentDoneRef.current = isAgentDone;
     // Only trigger on false→true transition for the LAST group (prevent old groups from re-triggering)
     if (!isLastGroupProp || wasDone || !isAgentDone || fileOutputs.length === 0) return;
+    if (useChatStore.getState().conversations[conversationId]?.readOnly) return;
     const nonImageFiles = fileOutputs.filter((f) => !isImageFile(f.path));
     const previewableFile = nonImageFiles[nonImageFiles.length - 1] || fileOutputs[fileOutputs.length - 1];
     if (previewableFile) {
@@ -887,7 +896,7 @@ export default function MessageGroup({ conversationId, messages, readOnly, cloud
           // Resolution can outlive this conversation's UI. Never open A's
           // output in B or revive the preview of a deleted conversation.
           const chat = useChatStore.getState();
-          if (r.status === 'available' && ownerId && chat.conversations[ownerId]
+          if (r.status === 'available' && ownerId && chat.conversations[ownerId] && !chat.conversations[ownerId].readOnly
             && chat.activeConversationId === ownerId
             && usePreviewStore.getState().currentConversationId === ownerId) {
             if (r.isFromSnapshot) openPreview(r.path, { keptCopyOf: previewableFile.path });
@@ -932,7 +941,7 @@ export default function MessageGroup({ conversationId, messages, readOnly, cloud
   const sawRunInProgressRef = useRef(false);
   const declaredPreviewDecidedRef = useRef(false);
   useEffect(() => {
-    if (!declaredMode || !isLastGroupProp) return;
+    if (!declaredMode || !isLastGroupProp || useChatStore.getState().conversations[conversationId]?.readOnly) return;
     if (!isAgentDone) {
       sawRunInProgressRef.current = true;
       return;

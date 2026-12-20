@@ -8,7 +8,7 @@ import { Button } from '@/components/ds/button';
 import { Dialog } from '@/components/ds/dialog';
 import { Popover } from '@/components/ds/popover';
 import { DesignSystemProvider } from '@/components/ds/provider';
-import { showTranscript } from '@/core/cloud/serverTranscript';
+import { displayCloudConversation } from '@/stores/chatStore';
 import { useCloudTaskStore, type CloudConversationState } from '@/stores/cloudTaskStore';
 import { initLanguage } from '@/i18n';
 import { useChatStore } from '@/stores/chatStore';
@@ -155,9 +155,9 @@ describe('RightPanel', () => {
 
   it('scopes the summary to a server transcript without rendering the tab strip on each update', async () => {
     const item: CloudConversationState = { id: CONVERSATION_ID, location: 'cloud', status: 'running', title: 'Report', updatedAt: 1 };
-    useChatStore.setState({ conversations: {} });
+    useChatStore.setState({ conversations: {}, conversationIndex: {} });
     useCloudTaskStore.setState({ conversations: { [item.id]: item } });
-    let leave = showTranscript(item, conversation());
+    displayCloudConversation(item.id, { ...conversation(), workspacePath: undefined, readOnly: true });
     try {
       await renderPanel();
       expect(useSettingsStore.getState().rightPanelCollapsed).toBe(true);
@@ -167,14 +167,13 @@ describe('RightPanel', () => {
       expect(usePreviewStore.getState().currentConversationId).toBe(item.id);
       const renders = tabStrip.renders;
       act(() => {
-        leave();
         const next = conversation();
         next.messages[1].content = 'Once more';
-        leave = showTranscript(item, next);
+        displayCloudConversation(item.id, { ...next, workspacePath: undefined, readOnly: true });
       });
       expect(tabStrip.renders).toBe(renders);
     } finally {
-      act(() => { leave(); useCloudTaskStore.setState({ conversations: {} }); });
+      act(() => { displayCloudConversation(item.id, null); useCloudTaskStore.setState({ conversations: {} }); });
     }
   });
 

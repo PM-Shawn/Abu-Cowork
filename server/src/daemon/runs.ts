@@ -3,7 +3,7 @@ import { existsSync, linkSync, readFileSync, renameSync, rmSync, statSync, write
 import { dirname, join } from 'node:path';
 import { finished } from 'node:stream/promises';
 import { isDeepStrictEqual } from 'node:util';
-import { methods, RpcErrorCode, runFailureReason } from '@abu/protocol';
+import { methods, RpcErrorCode, runFailureReason, watchResult } from '@abu/protocol';
 import { cleanupWithRetry, type DiskFailureReason } from './storage';
 import { workerMethods, WORKER_ERROR_CODES, type DaemonMethod, type DeviceToolDefinition } from '@abu/protocol/worker';
 import { z } from 'zod';
@@ -1807,8 +1807,9 @@ export class RunService {
       redact: text => attempt.connectors ? attempt.connectors.redact(text) : text,
       handler: {
         request: (method, params) => this.answer(attempt, method, params),
-        notify: (_method, params) => {
-          this.options.events().publishEvent('conversation.lines', conversationId, params as never);
+        notify: (method, params) => {
+          if (method === 'run.output' && (this.attempts.get(runId) !== attempt || params.runId !== runId || params.conversationId !== conversationId)) return;
+          this.options.events().publishEvent(method === 'run.output' ? 'conversation.output' : 'conversation.lines', conversationId, params as never);
         },
       },
     });
@@ -1848,6 +1849,16 @@ export class RunService {
       serverTools,
     });
     attempt.started = true;
+    if (worker.running() && this.attempts.get(runId) === attempt) {
+      const events = this.options.events();
+      const detach = events.viewers.attach(conversationId, async watching => {
+        const [reply] = await Promise.allSettled([worker.request('worker.watch', { watching })]);
+        if (!worker.running() || this.attempts.get(runId) !== attempt) return null;
+        if (reply.status === 'rejected') throw reply.reason;
+        return watchResult.parse(reply.value).output;
+      }, output => events.publishEvent('conversation.output', conversationId, output));
+      void worker.exited.then(detach, detach);
+    }
     const latestGoal = readConversationGoal(this.store, conversationId)?.state ?? null;
     if ((latestGoal?.id ?? null) !== (goal?.id ?? null) || (latestGoal?.revision ?? null) !== (goal?.revision ?? null)) {
       worker.notify('worker.goal', { runId, goalState: latestGoal });

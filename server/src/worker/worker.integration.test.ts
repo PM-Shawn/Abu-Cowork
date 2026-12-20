@@ -14,7 +14,7 @@ import { chromium } from 'playwright-core';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { createBrowserPermissionConfig, emptyBrowserSiteRule, type BrowserPermissionConfig } from '@/core/permissions/browserPermissionConfig';
 import { WORKER_ERROR_CODES, type WorkerStartParams } from '@abu/protocol/worker';
-import { RpcErrorCode } from '@abu/protocol';
+import { RpcErrorCode, liveEvent, watchResult } from '@abu/protocol';
 import { buildWorker } from '../../../scripts/build-worker.mjs';
 import { BrowserPipe } from '../daemon/browserPipe';
 import type { DaemonResult } from './daemonChannel';
@@ -477,8 +477,52 @@ describe('worker', () => {
     const lines = requestsOf(attempt, 'run.lines');
     expect(lines.length).toBeGreaterThan(0);
     expect(JSON.stringify(lines)).toContain('All done.');
+    expect(requestsOf(attempt, 'run.output')).toEqual([]);
     expect(JSON.stringify(attempt.received) + attempt.stderr()).not.toContain('worker-secret-marker');
   }, 20_000);
+
+  it('answers worker.watch before the daemon releases a pending save and then consumes the reply', async () => {
+    const run = await fixture(() => 'Finished after save.');
+    let watched = false;
+    const worker = await launch(run.options({ intercept: async (request, attempt) => {
+      if (request.method === 'state.save' && !watched) {
+        const reply = await attempt.request('worker.watch', { watching: true });
+        expect(watchResult.parse(reply.result).output?.runId).toBe('run-1');
+        watched = true;
+      }
+      return undefined;
+    } }));
+    const { code, settled } = await settle(worker);
+    expect(watched).toBe(true);
+    expect(code, worker.stderr()).toBe(0);
+    expect(settled).toMatchObject({ stopReason: 'completed' });
+    expect(JSON.stringify(requestsOf(worker, 'run.lines'))).toContain('Finished after save.');
+  }, 20_000);
+
+  it('delivers redacted worker output matching the saved reply from the watch boundary', async () => {
+    const release = Promise.withResolvers<string>();
+    const run = await fixture(() => release.promise);
+    const attempt = await launch(run.options());
+    const snapshot = watchResult.parse((await attempt.request('worker.watch', { watching: true })).result).output!;
+    release.resolve('Visible worker-secret-marker answer.');
+    expect((await settle(attempt)).code, attempt.stderr()).toBe(0);
+    const updates = requestsOf(attempt, 'run.output').map(value => liveEvent.parse(value));
+    expect(updates.length).toBeGreaterThan(0);
+    updates.forEach((value, index) => {
+      expect(value.number).toBe(snapshot.number + index + 1);
+      expect(value.attemptId).toBe(snapshot.attemptId);
+    });
+    let final = '';
+    for (const frame of [snapshot, ...updates].flatMap(output => output.frames)) {
+      if (frame.m !== 'message') continue;
+      const { at, text } = frame.a[1].content;
+      expect(at).toBeLessThanOrEqual(final.length);
+      final = final.slice(0, at) + text;
+    }
+    expect(final).toBe('Visible [REDACTED] answer.');
+    expect(JSON.stringify(requestsOf(attempt, 'run.lines'))).toContain(final);
+    expect(JSON.stringify([snapshot, updates])).not.toContain('worker-secret-marker');
+  }, 30_000);
 
   it('keeps the Chromium tab through sign-in and restores its saved state in a new worker', async () => {
     const signedIn = Promise.withResolvers<void>();

@@ -165,6 +165,7 @@ export async function launchAbuElectron(
   fs.mkdirSync(dataRoot.userDataDir, { recursive: true });
   fs.mkdirSync(dataRoot.appDataDir, { recursive: true });
   const temporaryDirectory = options.temporaryDirectory ?? dataRoot.rootDir;
+  const environment = withoutLiveEvalCredential(buildLaunchEnv(dataRoot, options.extraEnv, temporaryDirectory));
   const app = await electron.launch({
     args: [
       // `-r` modules are required BEFORE the entry point, so a recorder
@@ -179,7 +180,7 @@ export async function launchAbuElectron(
     cwd: REPO_ROOT,
     // buildLaunchEnv isolates the profile and strips proxies; the live-eval
     // credential must never reach a launched shell either.
-    env: withoutLiveEvalCredential(buildLaunchEnv(dataRoot, options.extraEnv, temporaryDirectory)),
+    env: Object.fromEntries(Object.entries(environment).filter((pair): pair is [string, string] => pair[1] !== undefined)),
     timeout: 60_000,
   });
   await app.evaluate(({ app }, temporaryRoot) => {

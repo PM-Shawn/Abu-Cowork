@@ -1364,12 +1364,28 @@ describe('RunService', () => {
   describe('restart', () => {
     it('sends the model request that a restart cut off again', async () => {
       const held = heldAnswer();
-      const fixture = await open({ answer: script({ TASK_A: [{ calls: [WRITE('BEFORE_RESTART')] }, () => held.promise, 'Done after restart.'] }) });
+      const resumed = heldAnswer();
+      const fixture = await open({ answer: script({ TASK_A: [{ calls: [WRITE('BEFORE_RESTART')] }, () => held.promise, () => resumed.promise] }) });
       fixture.createConversation('a');
       fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
-      await until(fixture, () => fixture.model.calls.length === 2);
+      await until(fixture, () => fixture.model.calls.length === 2 || stateIs(fixture, 'a', 'failed', 'waiting')());
+      expect(runOf(fixture, 'a')).toMatchObject({ state: 'running', error: null });
+      const before = fixture.events.viewers.join('a');
+      const first = await before.snapshot;
+      expect(first?.runId).toBe(runOf(fixture, 'a').id);
+      before.leave();
       await fixture.restart();
-      await until(fixture, stateIs(fixture, 'a', 'finished'));
+      await until(fixture, () => fixture.model.calls.length === 3 || stateIs(fixture, 'a', 'failed', 'waiting')());
+      expect(runOf(fixture, 'a')).toMatchObject({ state: 'running' });
+      const after = fixture.events.viewers.join('a');
+      const next = await after.snapshot;
+      expect(next?.runId).toBe(first?.runId);
+      expect(next?.attemptId).not.toBe(first?.attemptId);
+      expect(next?.number).toBe(0);
+      after.leave();
+      resumed.release('Done after restart.');
+      await until(fixture, stateIs(fixture, 'a', 'finished', 'failed'));
+      expect(runOf(fixture, 'a')).toMatchObject({ state: 'finished' });
       expect(fixture.model.calls).toHaveLength(3);
       expect(toolResults(fixture.model.calls[2]).write_file).toBeDefined();
       expect(runsOf(fixture.store, 'a')).toHaveLength(1);

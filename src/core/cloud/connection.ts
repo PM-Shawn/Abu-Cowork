@@ -110,6 +110,7 @@ export class CloudConnection {
   private readonly deps: CloudConnectionDeps;
   private readonly listeners = new Set<() => void>();
   private readonly eventListeners = new Set<(event: CloudEvent) => void>();
+  private readonly outputListeners = new Set<(event: CloudEvent) => void>();
   private client: CloudClient | null = null;
   private automations: (AutomationSession & { capabilities: readonly string[] }) | null = null;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -137,6 +138,11 @@ export class CloudConnection {
   onEvent(listener: (event: CloudEvent) => void): () => void {
     this.eventListeners.add(listener);
     return () => this.eventListeners.delete(listener);
+  }
+
+  onOutput(listener: (event: CloudEvent) => void): () => void {
+    this.outputListeners.add(listener);
+    return () => this.outputListeners.delete(listener);
   }
 
   private update(patch: Partial<CloudSnapshot>): void {
@@ -235,6 +241,11 @@ export class CloudConnection {
     this.update({ status: 'connected', revision: this.snapshot.revision + 1 });
     try {
       await client.subscribe(null, (event) => {
+        if (this.client !== client) return;
+        if (event.type === 'conversation.output') {
+          for (const listener of this.outputListeners) listener(event);
+          return;
+        }
         if (event.type === 'handoff.ready' && this.deps.onConnected) {
           void import('./handoff').then(({ receiveHandoffReady }) => receiveHandoffReady(event.payload));
         }
@@ -331,6 +342,10 @@ export class CloudConnection {
     return result;
   };
   prepareCall: CloudClient['prepareCall'] = (method, params) => this.connected().prepareCall(method, params);
+
+  stopViewedTask(conversationId: string) {
+    return this.connected().call('tasks.stop', { conversationId, clientRequestId: this.deps.newRequestId() });
+  }
 
   connectionClock() {
     const client = this.client;

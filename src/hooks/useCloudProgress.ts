@@ -1,11 +1,10 @@
-import { useMemo, useSyncExternalStore } from 'react';
-import { subscribeTranscript, visibleTranscriptMessages } from '@/core/cloud/serverTranscript';
+import { useMemo } from 'react';
 import { TOOL_NAMES } from '@/core/tools/toolNames';
 import { format, useI18n } from '@/i18n';
 import enUS from '@/i18n/locales/en-US';
 import zhCN from '@/i18n/locales/zh-CN';
 import { useChatStore } from '@/stores/chatStore';
-import { useCloudTaskStore, type CloudConversationState } from '@/stores/cloudTaskStore';
+import type { CloudConversationState } from '@/stores/cloudTaskStore';
 import type { Message, ToolCall } from '@/types';
 import type { PlannedStep } from '@/types/execution';
 import { getToolLabel, isMCPTool } from '@/utils/toolLabels';
@@ -49,35 +48,26 @@ function reportedPlan(call: ToolCall): PlannedStep[] {
 }
 
 function latestPlan(messages: Message[]) {
+  let snapshot: Message | undefined;
   for (let i = messages.length - 1; i >= 0; i--) {
     const { plannedSteps, toolCalls } = messages[i];
-    if (plannedSteps?.length) return plannedSteps;
+    if (plannedSteps?.length) snapshot ??= messages[i];
     if (!toolCalls || messages[i].role !== 'assistant') continue;
     for (let j = toolCalls.length - 1; j >= 0; j--) {
       const steps = reportedPlan(toolCalls[j]);
-      if (steps.length) return steps;
+      if (steps.length) return { reported: steps, loopId: messages[i].loopId };
     }
   }
-  return [];
-}
-
-// The panel frame needs only the id. Updated messages belong to its progress section.
-export function useVisibleCloudTranscriptId() {
-  const id = useChatStore(state => state.activeConversationId);
-  return useSyncExternalStore(subscribeTranscript, () => {
-    const item = id && useCloudTaskStore.getState().conversations[id];
-    return item && item.location === 'cloud' && visibleTranscriptMessages(item)?.length ? id : null;
-  });
+  return { snapshot: snapshot?.plannedSteps, loopId: snapshot?.loopId };
 }
 
 export function useCloudProgress(localId: string | null, item: CloudConversationState | undefined) {
   const { locale } = useI18n();
-  const local = useChatStore(state => localId ? state.conversations[localId]?.messages : undefined);
-  const remote = useSyncExternalStore(subscribeTranscript, () => item && visibleTranscriptMessages(item));
-  const messages = local ?? remote;
+  const id = localId ?? item?.id;
+  const messages = useChatStore(state => id ? state.conversations[id]?.messages : undefined);
   const running = item?.status === 'running';
   return useMemo(() => ({
     tool: running && messages ? currentTool(messages, locale) : undefined,
-    plan: messages ? latestPlan(messages) : [],
+    ...latestPlan(messages ?? []),
   }), [messages, running, locale]);
 }

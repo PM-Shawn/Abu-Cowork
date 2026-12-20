@@ -1,7 +1,7 @@
 import { useTeamConfirmationStore } from './teamConfirmationStore';
 import { forgetSent, stopHandoffContinuation } from '@/core/cloud/handoffStore';
 import { useCloudTaskStore } from './cloudTaskStore';
-import { create } from 'zustand';
+import { create, type StateCreator, type StoreMutatorIdentifier, type StoreApi } from 'zustand';
 import { persist } from 'zustand/middleware';
 import { immer } from 'zustand/middleware/immer';
 import { current, enableMapSet } from 'immer';
@@ -428,6 +428,7 @@ export async function snapshotStreamingMessagesForExit(): Promise<void> {
   flushTokenBuffer();
   const snapshots: Promise<void>[] = [];
   for (const [convId, conversation] of Object.entries(useChatStore.getState().conversations)) {
+    if (conversation.readOnly) continue;
     for (const message of conversation.messages) {
       if (message.role === 'assistant' && message.isStreaming) {
         snapshots.push(snapshotMessageRevision(convId, message));
@@ -936,7 +937,35 @@ let switchSeq = 0;
 /** Retry reads in flight, one per conversation: the re-entry check of `retryLoadConversation`. */
 const loadRetries = new Map<string, Promise<void>>();
 
-export const useChatStore = create<ChatStore>()(
+// persist writes even for fields excluded by partialize. Keep the original setter private.
+let setDisplay: StoreApi<ChatStore>['setState'];
+function withDisplay<M extends [StoreMutatorIdentifier, unknown][]>(initialize: StateCreator<ChatStore, [], M>): StateCreator<ChatStore, [], M> {
+  return (set, get, api) => {
+    setDisplay = set;
+    return initialize(set, get, api);
+  };
+}
+
+export function displayCloudConversation(id: string, conversation: Conversation | null, agent?: ConversationAgentState | null) {
+  setDisplay(state => {
+    const previous = state.conversations[id];
+    const entry = state.conversationIndex[id];
+    if ((previous && (!previous.readOnly || previous.importedFrom)) || (entry && (!entry.readOnly || entry.importedFrom))) return state;
+    const conversations = { ...state.conversations };
+    if (conversation) {
+      if (!conversation.readOnly || conversation.importedFrom || conversation.id !== id) return state;
+      conversations[id] = conversation;
+    } else {
+      if (entry) return state;
+      delete conversations[id];
+    }
+    const agentStates = !conversation || agent === null ? removeConversationAgentState(state.agentStates, id)
+      : agent ? upsertConversationAgentState(state.agentStates, id, agent) : state.agentStates;
+    return { conversations, agentStates };
+  });
+}
+
+export const useChatStore = create<ChatStore>()(withDisplay(
   persist(
     immer((set, get) => ({
       conversationIndex: {} as Record<string, ConversationMeta>,
@@ -3210,7 +3239,7 @@ export const useChatStore = create<ChatStore>()(
       },
     }
   )
-);
+));
 
 // Helper: get active conversation
 export function useActiveConversation() {

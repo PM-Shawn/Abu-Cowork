@@ -39,6 +39,32 @@ describe('CloudConnection', () => {
     vi.useRealTimers();
   });
 
+  it('delivers live output without moving the saved event cursor and isolates malformed frames', async () => {
+    const server = scriptedServer(SERVER);
+    const save = vi.fn();
+    const connection = scriptedConnection(SERVER, server.transport, { cursor: () => ({ load: () => null, save }) });
+    const receive = vi.fn();
+    const unsubscribe = connection.onOutput(receive);
+    const ordinary = vi.fn();
+    const stop = connection.onEvent(ordinary);
+    try {
+      await connection.start();
+      save.mockClear();
+      const payload = { conversationId: 'c', runId: 'r', attemptId: 'a', number: 1, frames: [] };
+      server.emit('conversation.output', payload, 'c');
+      server.emit('conversation.output', { ...payload, frames: [{ p: 'session' }] }, 'c');
+      await vi.advanceTimersByTimeAsync(0);
+      expect(receive.mock.calls.map(([event]) => event.payload)).toEqual([payload, null]);
+      expect(ordinary).not.toHaveBeenCalled();
+      expect(save).not.toHaveBeenCalled();
+      expect(connection.getSnapshot().status).toBe('connected');
+    } finally {
+      unsubscribe();
+      stop();
+      connection.stop();
+    }
+  });
+
   it.each(['receipt timeout', 'send error'])('sends the measured request and closes the link after a handoff %s', async failure => {
     const helloReply = Promise.withResolvers<string[]>();
     const closed = Promise.withResolvers<{ closeCode: null }>();
@@ -117,6 +143,8 @@ describe('CloudConnection', () => {
     const connected = new CloudConnection(deps({ transport }));
     try {
       await connected.start();
+      await connected.stopViewedTask('notes');
+      expect(getQueuedInputs('notes')).toEqual([]);
       await connected.call('tasks.stop', { conversationId: 'notes', clientRequestId: '00000000-0000-4000-8000-000000000006' });
       expect(getQueuedInputs('notes')).toEqual(replies);
       expect(isUserInputQueuePaused('notes')).toBe(true);

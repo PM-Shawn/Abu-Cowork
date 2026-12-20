@@ -48,7 +48,7 @@ describe('worker protocol fixtures', () => {
         'worker.browser.open', 'worker.browser.serve', 'worker.browser.input', 'worker.browser.snapshot', 'worker.browser.close', 'worker.browser.signIn',
         'browser.login.load', 'browser.login.refresh', 'browser.login.invalidate', 'browser.frame']
         .flatMap(name => [`${name}.request`, `${name}.response`]),
-      'run.lines.notification',
+      'worker.watch.request', 'worker.watch.response', 'run.output.notification', 'run.lines.notification',
       'worker.goal.notification',
     ];
     expect(names).toEqual(new Set(expected));

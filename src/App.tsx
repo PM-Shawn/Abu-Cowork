@@ -41,7 +41,7 @@ import { resolveChatWidth, useViewportWidth } from '@/components/panel/panelWidt
 import ToasterMount from '@/components/common/ToasterMount';
 import QuitRequestListener from '@/components/common/QuitRequestListener';
 import { noteQuitConfirmedByUser } from '@/core/session/quitFlush';
-import { answerCloseRequest, type CloseRequest } from '@/core/session/closeRequest';
+import { answerCloseRequest, hasRunningLocalConversation, type CloseRequest } from '@/core/session/closeRequest';
 import { isConversationRunningInSidecar } from '@/core/agent/sidecarRunPredicate';
 import { setToastPlacesForDecision } from '@/stores/toastStore';
 import { startBackgroundCommandSync } from '@/stores/backgroundCommandStore';
@@ -305,9 +305,7 @@ function App() {
     return startCloudTaskWatch();
   }, []);
   const [cloudAvailable] = useState(isCloudAvailable);
-  const hasRunningAgent = useChatStore((s) =>
-    Object.values(s.conversations).some((c) => c.status === 'running')
-  );
+  const hasRunningAgent = useChatStore(s => hasRunningLocalConversation(s.conversations));
 
   // Background commands of every conversation running when the close dialog was opened.
   const [closeDialogCommandCount, setCloseDialogCommandCount] = useState(0);

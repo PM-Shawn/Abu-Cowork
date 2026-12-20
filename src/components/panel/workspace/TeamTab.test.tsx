@@ -165,6 +165,13 @@ describe('TeamTab', () => {
     expect(within(writer).getByText('待命').querySelector('.rounded-full')).not.toBeNull();
   });
 
+  it('does not offer local cancellation for a read-only hand-off', () => {
+    useChatStore.setState(s => { s.conversations.c1.readOnly = true; });
+    startLiveHandOffs(['zz取数员']);
+    render(<TeamTab conversationId="c1" />);
+    expect(screen.queryByRole('button', { name: '停止 zz取数员 这次的活' })).toBeNull();
+  });
+
   it('stops one running hand-off from its own Stop button', () => {
     startLiveHandOffs(['zz取数员']);
     render(<TeamTab conversationId="c1" />);

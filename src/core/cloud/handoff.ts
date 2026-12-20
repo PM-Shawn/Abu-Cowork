@@ -22,6 +22,7 @@ import { logMoveFailure, MoveNoSpaceError, MoveRefusedError } from './moveFailur
 import { parseNamespacedToolName } from '@/core/mcp/toolName';
 import { format, getI18n } from '@/i18n';
 import { cloudConnection } from './connection';
+import { mergeCloudMessages } from './liveOutput';
 import { confirmDeletionUnderWay, deleteCopyOfDeleted } from './conversationDeletion';
 import { CloudDisconnectedError, CloudRpcError, type CloudEvent } from './client';
 import { isServerStarted } from './serverStartedRecord';
@@ -192,6 +193,7 @@ export function refreshCloudCopy(id: string): Promise<'gone' | 'moving' | undefi
       dirtyCopies.delete(id);
       const host = deps();
       const cloudId = serverConversationId(id, host.serverId);
+      const terminal = !!useCloudTaskStore.getState().runHistory[cloudId]?.unread;
       const files = await readServerCopy(host, cloudId).then(undefined, goneWhenNotFound);
       if (files === 'gone') return 'gone' as const;
       const current = cloudConnection.getSnapshot();
@@ -215,9 +217,13 @@ export function refreshCloudCopy(id: string): Promise<'gone' | 'moving' | undefi
       const meta = zEntry(files['index.json'], cloudId);
       const entry = { ...old, ...meta, id, messageCount: messages.length };
       await updateIndexEntry(entry);
+      const displayed = useChatStore.getState().conversations[id];
+      const installed = displayed && mergeCloudMessages(displayed.messages, messages, terminal);
       useChatStore.setState(s => {
         s.conversationIndex[id] = entry;
-        if (s.conversations[id]) Object.assign(s.conversations[id], entry, { messages });
+        if (displayed && installed && s.conversations[id]?.readOnly && !s.conversations[id].importedFrom) {
+          Object.assign(s.conversations[id], entry, { messages: installed, status: displayed.status });
+        }
       });
     }
     return undefined;

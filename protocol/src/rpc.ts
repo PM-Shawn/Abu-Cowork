@@ -97,7 +97,7 @@ export function encodeLine(message: RpcMessage): string {
   return JSON.stringify(message) + '\n';
 }
 
-export function decodeLine(line: string): RpcMessage {
+export function decodeLine(line: string, isolateInvalidOutput = false): RpcMessage {
   const content = line.replace(/\r?\n$/, '');
   if (/[\r\n]/.test(content)) throw new ProtocolError('Expected one NDJSON message');
 
@@ -122,6 +122,9 @@ export function decodeLine(line: string): RpcMessage {
     const schema = eventSchemas.get(message.params.type);
     if (!schema) throw new ProtocolError(`Unknown event type: ${message.params.type}`);
     const payload = schema.safeParse(message.params.payload);
+    if (!payload.success && isolateInvalidOutput && message.params.type === 'conversation.output') {
+      return { ...message, params: { ...message.params, payload: null } };
+    }
     if (!payload.success) throw new ProtocolError(`Invalid payload for ${message.params.type}`, { cause: payload.error });
   }
   // Keep wire key order and optional fields. Handlers can apply method defaults at dispatch.

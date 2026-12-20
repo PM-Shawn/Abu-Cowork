@@ -3,6 +3,15 @@
  * sent by `wireWindowEvents` in `electron/tauriHost.cjs`).
  */
 
+import type { Conversation } from '@/types';
+
+export function hasRunningLocalConversation(
+  conversations: Record<string, Pick<Conversation, 'id' | 'status' | 'readOnly'>>,
+  aborted?: (id: string) => boolean,
+): boolean {
+  return Object.values(conversations).some(c => !c.readOnly && c.status === 'running' && !aborted?.(c.id));
+}
+
 export interface CloseRequest {
   /** Background commands of every conversation still running, counted by the main process. */
   backgroundCommandCount: number;

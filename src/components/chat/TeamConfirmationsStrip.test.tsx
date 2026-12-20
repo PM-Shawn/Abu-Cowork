@@ -95,6 +95,13 @@ describe('TeamConfirmationsStrip', () => {
     expect(screen.queryByTestId('team-confirmations-strip')).toBeNull();
   });
 
+  it('keeps local retry actions out of a read-only team conversation', () => {
+    useChatStore.setState({ conversations: { c1: { ...conversation('running'), readOnly: true } } });
+    useTeamConfirmationStore.getState().add({ identity, conversationId: 'c1', kind: 'command', detail: 'build' });
+    render(<TeamConfirmationsStrip conversationId="c1" />);
+    expect(screen.queryByTestId('team-confirmations-strip')).toBeNull();
+  });
+
   it('approving file access never grants process-wide permission; while the leader runs, retry and rejection are queued', () => {
     useChatStore.setState({ conversations: { c1: conversation('running') } });
     useTeamConfirmationStore.getState().add({ identity, conversationId: 'c1', kind: 'file', detail: '/tmp/report', path: '/tmp/report', capability: 'write', member: 'zz撰写员' });

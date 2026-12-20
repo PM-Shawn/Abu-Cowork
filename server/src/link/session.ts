@@ -9,6 +9,7 @@ import type { ServerIdentity } from '../store/identity';
 import type { EventLog, EventRecord } from './events';
 import { IdempotencyCache, type RecordResult } from './idempotency';
 import { WORKER_ERROR_CODES } from '@abu/protocol/worker';
+import { OutputWriter, type LiveViewers } from './liveOutput';
 import { LineReader, LineWriter } from './lines';
 import { RetryableRpcFailure, RpcFailure } from './rpcFailure';
 import { TransferRegistry } from './transfers';
@@ -318,6 +319,8 @@ export class Session {
   private writer: LineWriter | undefined;
   private greeted = false;
   private unsubscribe: (() => void) | undefined;
+  private viewing?: ReturnType<LiveViewers['join']>;
+  private readonly output = new OutputWriter(line => this.write(line));
   private closed = false;
   private ending = false;
   /** Set while the last presence is current: until it is renewed or `PRESENCE_TTL_MS` passes. */
@@ -398,6 +401,20 @@ export class Session {
     this.connection = connection;
     this.device = device;
     this.deps = deps;
+    this.ended.addEventListener('abort', () => this.unwatch(), { once: true });
+  }
+
+  async watch(id: string) {
+    if (!this.open) return { output: null };
+    const next = this.deps.events.viewers.join(id);
+    this.viewing?.leave();
+    this.viewing = next;
+    return { output: await next.snapshot };
+  }
+
+  unwatch() {
+    this.viewing?.leave();
+    this.viewing = undefined;
   }
 
   async run(): Promise<void> {
@@ -627,6 +644,10 @@ export class Session {
     let live = false;
     let lastSent = since;
     const send = (event: EventRecord) => {
+      if (event.type === 'conversation.output') {
+        if (this.viewing && this.viewing.id === event.conversationId) this.output.send(eventLine(event));
+        return;
+      }
       if (event.type === 'library.changed' || event.type === 'settings.changed') {
         if (this.device.type === 'desktop') void this.write(eventLine(event));
         return;
@@ -642,7 +663,7 @@ export class Session {
           (event.payload as { deviceId: string }).deviceId !== this.device.deviceId) return;
       void this.write(eventLine(event));
     };
-    const stop = this.deps.events.listen((event) => (live ? send(event) : queued.push(event)));
+    const stop = this.deps.events.listen((event) => (live || event.type === 'conversation.output' ? send(event) : queued.push(event)));
     let backlog: EventRecord[];
     try {
       backlog = this.deps.events.since(since);

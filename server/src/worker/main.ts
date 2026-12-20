@@ -15,6 +15,7 @@ import { decodeRpcLine, flushAndExit, writeLine, RpcError } from '../../../sidec
 import { createSettingsMirror } from '../../../sidecar/src/settingsMirrorInstance';
 import { createDaemonChannel } from './daemonChannel';
 import { createNodeSecretRedactor } from './hosts/nodeSecretRedactor';
+import { WorkerOutput } from './hosts/liveOutput';
 import { ENV_WORKSPACE } from './hosts/envFiles';
 import { runWorkerAttempt, type WorkerOutcome } from './hosts/workerRuntimeHost';
 import { takeTaskSettings } from './taskSettings';
@@ -66,6 +67,7 @@ let latestGoalUpdate: { goalState: GoalState | null } | undefined;
 let current: SettingsState | undefined;
 let locale: SupportedLocale | undefined;
 let start: WorkerStartParams | undefined;
+let output: WorkerOutput | undefined;
 let settled = false;
 let terminating = false;
 let handoffRequested = false;
@@ -118,10 +120,10 @@ async function settle(outcome: WorkerOutcome): Promise<void> {
   await daemon.idle();
 }
 
-async function execute(params: WorkerStartParams): Promise<void> {
+async function execute(params: WorkerStartParams, output: WorkerOutput): Promise<void> {
   await fs.mkdir(directories.tempDir, { recursive: true });
   const outcome = await runWorkerAttempt({
-    start: params, settings, locale: locale!, directories, daemon, redactor, signal: lifetime.signal, log,
+    start: params, output, settings, locale: locale!, directories, daemon, redactor, signal: lifetime.signal, log,
     handoffRequested: () => handoffRequested, browserTakeover,
     onGoalUpdate: (listener) => {
       goalListeners.add(listener);
@@ -132,6 +134,7 @@ async function execute(params: WorkerStartParams): Promise<void> {
     log('[worker] run failed', error);
     return { stopReason: 'error', roundsUsed: 0, error: error instanceof Error ? error.message : String(error) };
   });
+  output.flush();
   await settle(outcome);
 }
 
@@ -146,12 +149,16 @@ async function dispatch(method: string, raw: unknown): Promise<unknown> {
       if (start || signingIn) throw new RpcError(-32602, 'This worker already accepted its work');
       if (!current) throw new RpcError(-32602, 'Settings must arrive before the run starts');
       start = params as unknown as WorkerStartParams;
-      execution = execute(start).then(undefined, (error: unknown) => log('[worker] run could not settle', error));
+      output = new WorkerOutput(start.conversationId, start.runId, event => daemon.notify('run.output', event));
+      execution = execute(start, output).then(undefined, (error: unknown) => log('[worker] run could not settle', error));
       void execution.then(() => {
         if (!terminating) flushAndExit(settled ? WORKER_EXIT_CODES.settled : WORKER_EXIT_CODES.failed);
       });
       return { ok: true };
     }
+    case 'worker.watch':
+      if (!output) throw new RpcError(-32602, 'No active attempt');
+      return { output: output.watch(params.watching as boolean) };
     case 'worker.stopAtStepBoundary':
     case 'worker.cancelStopAtStepBoundary':
       if (!start || params.runId !== start.runId) throw new RpcError(-32602, 'Request belongs to another run');

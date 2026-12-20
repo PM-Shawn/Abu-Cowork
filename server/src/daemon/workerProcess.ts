@@ -24,7 +24,7 @@ export class WorkerRequestFailure extends Error {
 
 export interface WorkerHandler {
   request(method: DaemonMethod, params: Record<string, unknown>): Promise<unknown>;
-  notify(method: 'run.lines', params: Record<string, unknown>): void;
+  notify(method: 'run.lines' | 'run.output', params: Record<string, unknown>): void;
 }
 
 export interface WorkerLaunch {
@@ -113,7 +113,8 @@ export function spawnWorker(launch: WorkerLaunch): WorkerProcess {
     const message = JSON.parse(line) as { id?: string | number; method?: string; params?: unknown; result?: unknown; error?: { code: number; message: string } };
     if (typeof message.method === 'string') {
       if (message.id === undefined) {
-        launch.handler.notify('run.lines', parseWorkerNotification(message.method, message.params) as Record<string, unknown>);
+        const params = parseWorkerNotification(message.method, message.params) as Record<string, unknown>;
+        launch.handler.notify(message.method as 'run.lines' | 'run.output', params);
         return;
       }
       answer(String(message.id), message.method, message.params).then(undefined, error => {

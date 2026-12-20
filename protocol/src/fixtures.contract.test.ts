@@ -78,7 +78,8 @@ describe('protocol compatibility', () => {
 
   it('accepts mutually compatible versions', () => {
     expect(checkCompatibility(v1, { ...v1, protocolVersion: 2 })).toBe('ok');
-    expect(new Set(CAPABILITIES).size).toBe(17);
+    expect(new Set(CAPABILITIES).size).toBe(18);
+    expect(CAPABILITIES).toContain('liveOutput');
   });
 
   it('identifies which peer requires an update', () => {

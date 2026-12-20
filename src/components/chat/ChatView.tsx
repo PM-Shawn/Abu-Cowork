@@ -1,5 +1,5 @@
 import { useState, useCallback, useEffect, useLayoutEffect, useRef, useSyncExternalStore, useMemo } from 'react';
-import { getConversationAgentState, useChatStore, useActiveConversation } from '@/stores/chatStore';
+import { displayCloudConversation, getConversationAgentState, useChatStore, useActiveConversation } from '@/stores/chatStore';
 import type { Conversation, Message, MessageContent, ImageAttachment } from '@/types';
 import type { CloudTaskRequest } from '@/core/cloud/uploadRecords';
 import {
@@ -22,7 +22,8 @@ import { useWorkspaceStore } from '@/stores/workspaceStore';
 import type { PermissionDuration } from '@/stores/permissionStore';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { format, getI18n, useI18n } from '@/i18n';
-import { readTranscript, showTranscript } from '@/core/cloud/serverTranscript';
+import { readTranscript } from '@/core/cloud/serverTranscript';
+import { followLiveOutput, mergeCloudMessages, supportsLiveOutput } from '@/core/cloud/liveOutput';
 import type { TranslationDict } from '@/i18n/types';
 import MessageGroup from './MessageGroup';
 import MessageBubble from './MessageBubble';
@@ -284,7 +285,8 @@ function cloudTaskRequest(message: string, conversation: Conversation | undefine
 /** `deletedHere`: this computer had the server delete it (`deletedByThisComputer`), so nobody needs telling. */
 function leaveDeletedConversation(id: string, deletedHere: boolean) {
   const chat = useChatStore.getState();
-  if (chat.activeConversationId !== id || chat.conversationIndex[id] || chat.conversations[id]) return;
+  const copy = chat.conversations[id];
+  if (chat.activeConversationId !== id || chat.conversationIndex[id] || (copy && (!copy.readOnly || copy.importedFrom))) return;
   chat.startNewConversation();
   focusComposerAfterPageChange();
   if (!deletedHere) useToastStore.getState().addToast({ type: 'info', title: getI18n().cloud.conversationDeletedElsewhere });
@@ -305,10 +307,21 @@ function useServerConversation(item: CloudConversationState | undefined, snapsho
   const id = item?.id;
   const serverId = item?.serverId;
   const listRevision = item?.listRevision;
+  const running = item?.location === 'cloud' && (item.status === 'running' || item.status === 'waiting' || item.status === 'retrying');
+  const runId = item?.runId;
+  const deviceId = snapshot.server?.deviceId;
+  useLayoutEffect(() => {
+    if (!id || localId || (serverId && serverId !== snapshot.server?.serverId) || !deviceId) return;
+    const row = useCloudTaskStore.getState().conversations[id];
+    if (!row || useChatStore.getState().conversationIndex[id]) return;
+    displayCloudConversation(id, { id, title: row.title, status: 'idle', readOnly: true,
+      createdAt: row.updatedAt, updatedAt: row.updatedAt, messages: [] });
+    return () => displayCloudConversation(id, null);
+  }, [id, localId, serverId, deviceId, snapshot.server?.serverId]);
   const unread = useCloudTaskStore(s => id && s.runHistory[id]?.unread ? s.runHistory[id] : undefined);
   const startedFor = useRef<typeof unread>(undefined);
   const [transcript, setTranscript] = useState<{
-    id: string; serverId: string; messages: Message[]; revision: number; run: typeof unread; localId?: string;
+    id: string; serverId: string; revision: number; run: typeof unread; localId?: string;
   }>();
   if (transcript && (transcript.id !== id || transcript.localId !== localId || transcript.serverId !== snapshot.server?.serverId)) setTranscript(undefined);
   const [failure, setFailure] = useState<{ id: string; revision: number }>();
@@ -343,7 +356,7 @@ function useServerConversation(item: CloudConversationState | undefined, snapsho
           return false;
         }
         if (result.value || !local?.readOnly || local.importedFrom) return false;
-        setTranscript({ id, serverId: server.serverId, revision: snapshot.revision, run, localId, messages: local.messages });
+        setTranscript({ id, serverId: server.serverId, revision: snapshot.revision, run, localId });
         return true;
       }
       const messages = await readTranscript(fromLine =>
@@ -356,7 +369,13 @@ function useServerConversation(item: CloudConversationState | undefined, snapsho
           }
         }), current);
       if (!messages || !current()) return false;
-      setTranscript({ id, serverId: server.serverId, messages, revision: snapshot.revision, run });
+      const chat = useChatStore.getState();
+      const copy = chat.conversations[id];
+      const row = useCloudTaskStore.getState().conversations[id];
+      if (!copy?.readOnly || !row || chat.activeConversationId !== id || chat.conversationIndex[id]) return false;
+      displayCloudConversation(id, { ...copy, title: row.title, updatedAt: row.updatedAt,
+        messages: mergeCloudMessages(copy.messages, messages, !!run?.unread) });
+      setTranscript({ id, serverId: server.serverId, revision: snapshot.revision, run });
       setFailure(undefined);
       return true;
     };
@@ -364,24 +383,20 @@ function useServerConversation(item: CloudConversationState | undefined, snapsho
       if (event.conversationId === id && (event.type === 'conversation.lines' || event.type === 'conversation.mirrorChanged')) void read();
     });
     readRef.current = read;
-    if (!localId || useCloudTaskStore.getState().runHistory[id]?.unread) void read();
+    if (!localId || useCloudTaskStore.getState().runHistory[id]?.unread || supportsLiveOutput()) void read();
     return () => { generation++; readRef.current = null; if (stop) stop(); };
   }, [id, serverId, listRevision, snapshot, localId]);
   // A final run.state can arrive without another conversation.lines event.
   useEffect(() => {
     if (unread && startedFor.current !== unread) void readRef.current?.();
   }, [unread]);
-  const conversation = useMemo<Conversation | null>(() => item && !localId ? {
-    id: item.id, title: item.title, readOnly: true, status: 'idle',
-    createdAt: item.updatedAt, updatedAt: item.updatedAt,
-    messages: transcript?.id === item.id && transcript.serverId === snapshot.server?.serverId ? transcript.messages : [],
-  } : null, [item, transcript, snapshot.server, localId]);
+  const ready = transcript?.revision === snapshot.revision && transcript.id === id && transcript.localId === localId;
   useEffect(() => {
-    if (item && conversation && conversation.messages === transcript?.messages) return showTranscript(item, conversation);
-  }, [item, conversation, transcript]);
+    if (ready && running && id && snapshot.status === 'connected') return followLiveOutput(localId ?? id, id, snapshot);
+  }, [ready, running, runId, id, localId, snapshot]);
   const completed = transcript?.revision === snapshot.revision && transcript.run === unread && snapshot.status === 'connected'
     ? transcript : undefined;
-  return { conversation, completed, retry: failure && failure.id === id && failure.revision === snapshot.revision ? retry : undefined };
+  return { completed, retry: failure && failure.id === id && failure.revision === snapshot.revision ? retry : undefined };
 }
 
 interface ChatViewProps {
@@ -398,7 +413,7 @@ export default function ChatView({
   const cloudId = useCloudConversationId(activeConvId);
   const cloudState = useCloudTaskStore((s) => cloudId ? s.conversations[cloudId] : undefined);
   const indexed = useChatStore((s) => !!activeConvId && !!s.conversationIndex[activeConvId]);
-  const serverOnly = !indexed && !localConv;
+  const serverOnly = !indexed && (!localConv || (localConv.readOnly && !localConv.importedFrom));
   const snapshot = useSyncExternalStore(cloudConnection.subscribe, cloudConnection.getSnapshot);
   const mirror = useCloudTaskStore((s) => {
     if (!activeConvId || !serverOnly || cloudId || !snapshot.server) return undefined;
@@ -406,11 +421,12 @@ export default function ChatView({
     return item?.location === 'device' && item.serverId === snapshot.server.serverId
       && item.deviceId && item.deviceId !== snapshot.server.deviceId ? item : undefined;
   });
-  const copyId = localConv?.readOnly && !localConv.importedFrom ? localConv.id : undefined;
-  const { conversation: remoteConv, completed, retry: retryServer } = useServerConversation(
+  const copyId = indexed && localConv?.readOnly && !localConv.importedFrom ? localConv.id : undefined;
+  const { completed, retry: retryServer } = useServerConversation(
     serverOnly ? cloudState ?? mirror : copyId ? cloudState : undefined, snapshot, copyId,
   );
-  const activeConv = localConv ?? remoteConv;
+  const activeConv = localConv;
+  const remoteConv = serverOnly && (cloudState || mirror);
   const composerAnswerRef = useRef<ComposerAnswer>(null);
   const activeConvIsCloud = useIsCloudConversation(activeConvId);
   // Results written back on moving to this computer, or the choice of a folder for them.
@@ -428,7 +444,7 @@ export default function ChatView({
     if (loadFailed || retryServer || !activeConvId || useChatStore.getState().activeConversationId !== activeConvId) return;
     if (localConv && localUnread) useChatStore.getState().clearCompletedStatus(activeConvId);
     // The copy on this computer shows its newest messages, those read after `completed` included.
-    const shown = completed && (completed.localId ? completed.localId === localConv?.id : completed.messages === activeConv?.messages);
+    const shown = completed && (completed.localId ?? completed.id) === activeConv?.id;
     if (cloudId && shown && completed.run?.unread && completed.id === cloudId
       && cloudConnection.getSnapshot() === snapshot && useCloudTaskStore.getState().runHistory[cloudId] === completed.run) {
       useCloudTaskStore.getState().markRunRead(cloudId);
@@ -1102,7 +1118,7 @@ export default function ChatView({
           useToastStore.getState().addToast({ type: 'error', title: t.cloud.serverOffline, message: t.cloud.serverOfflineHint });
           return false;
         }
-        if (localConv) useChatStore.getState().addMessage(activeConv.id, { id: messageId, role: 'user', content: text, timestamp: Date.now() });
+        if (indexed) useChatStore.getState().addMessage(activeConv.id, { id: messageId, role: 'user', content: text, timestamp: Date.now() });
         onAccepted?.();
         return;
       }
@@ -1134,7 +1150,7 @@ export default function ChatView({
         }
         return false;
       }
-      if (localConv) useChatStore.getState().addMessage(activeConv.id, { id: messageId, role: 'user', content, timestamp: Date.now() });
+      if (indexed) useChatStore.getState().addMessage(activeConv.id, { id: messageId, role: 'user', content, timestamp: Date.now() });
       onAccepted?.();
       return;
     }
@@ -2257,7 +2273,7 @@ export default function ChatView({
           {(activeCloudGoalConversation ? activeCloudGoal : activeConv.goal) && <GoalBar key={`goal-${activeConv.id}`} conversationId={activeConv.id} />}
           {/* Staged mid-task messages — cancellable pills at the composer's
               top-right edge; they enter the transcript when the loop drains them */}
-          <QueuedMessagesStrip conversationId={activeConv.id} locked={sendingToCloud} localReadOnly={activeConv.readOnly} />
+          {!activeConvIsCloud && !mirror && <QueuedMessagesStrip conversationId={activeConv.id} locked={sendingToCloud} localReadOnly={activeConv.readOnly} />}
           {activeConv.appBinding && appBindingShown(activeConv.appBinding, appsLabOn) && <ConversationAppNotice binding={activeConv.appBinding} />}
           <HandoffWaitingBar conversationId={activeConv.id} />
           {(activeConvIsCloud || activeConvHasCloudResults) && (

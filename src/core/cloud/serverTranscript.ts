@@ -1,4 +1,5 @@
 import { cloudConnection } from '@/core/cloud/connection';
+import { useChatStore } from '@/stores/chatStore';
 import type { Conversation, Message } from '@/types';
 import { useCloudTaskStore, type CloudConversationState } from '@/stores/cloudTaskStore';
 
@@ -23,29 +24,6 @@ export async function readTranscript(
   }
 }
 
-// Progress and offline export share the transcript only while the chat displays it.
-const openTranscripts = new WeakMap<CloudConversationState, Conversation>();
-const listeners = new Set<() => void>();
-
-export function subscribeTranscript(listener: () => void) {
-  listeners.add(listener);
-  return () => { listeners.delete(listener); };
-}
-
-export function visibleTranscriptMessages(item: CloudConversationState) {
-  return openTranscripts.get(item)?.messages;
-}
-
-export function showTranscript(item: CloudConversationState, conversation: Conversation) {
-  openTranscripts.set(item, conversation);
-  listeners.forEach(listener => listener());
-  return () => {
-    if (openTranscripts.get(item) !== conversation) return;
-    openTranscripts.delete(item);
-    listeners.forEach(listener => listener());
-  };
-}
-
 export async function transcriptForExport(item: CloudConversationState, signal: AbortSignal): Promise<Conversation | null> {
   const { server } = cloudConnection.getSnapshot();
   const { id } = item;
@@ -65,7 +43,10 @@ export async function transcriptForExport(item: CloudConversationState, signal: 
   };
   const latest = currentItem();
   if (!latest) return null;
-  if (cloudConnection.getSnapshot().status !== 'connected') return openTranscripts.get(latest) ?? null;
+  const chat = useChatStore.getState();
+  const open = chat.activeConversationId === id && chat.conversations[id];
+  if (open && open.readOnly && !open.importedFrom && !chat.conversationIndex[id]) return open;
+  if (cloudConnection.getSnapshot().status !== 'connected') return null;
   if (dataEpoch === undefined) return null;
   const current = () => cloudConnection.getSnapshot().status === 'connected' && !!currentItem();
   const readTarget = async () => {

@@ -82,7 +82,7 @@ import { ConnectedCloudPreSend } from '@/components/cloud/CloudPreSendBar';
 import { isCloudAvailable } from '@/core/cloud/bridge';
 import { useRunLocationStore } from '@/stores/runLocationStore';
 import { CloudConnectionContext } from '@/hooks/useCloudConnection';
-import { useIsCloudConversation } from '@/hooks/useConversationMove';
+import { useCloudConversationId, useIsCloudConversation } from '@/hooks/useConversationMove';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import PromoteToProjectHint from '@/components/chat/PromoteToProjectHint';
 import PermissionModeChip from '@/components/chat/PermissionModeChip';
@@ -922,6 +922,7 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
   // The run location shows 「云端」 only while a server is paired (RunLocationSelect).
   const isCloudNewTask = isWelcome && cloudAvailable && cloudSnapshot.server !== null && runLocation === 'cloud';
   const activeConvIsCloud = useIsCloudConversation(activeConv?.id);
+  const cloudId = useCloudConversationId(activeConv?.id);
   const [localWorkspace, setLocalWorkspace] = useState<string | null>(() => {
     const convId = useChatStore.getState().activeConversationId;
     const conv = convId ? useChatStore.getState().conversations[convId] : null;
@@ -980,7 +981,7 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
     () => <ModelPickerTrigger label={modelDisplay} unavailable={!hasActiveProvider} />,
     [modelDisplay, hasActiveProvider],
   );
-  useManagedProviderLiveness(effProvider, isRunning);
+  useManagedProviderLiveness(effProvider, isRunning && !activeConvIsCloud && !activeConv?.readOnly);
   // A send guard elsewhere may ask for the picker (a model the organization withdrew).
   useEffect(() => subscribeModelPickerRequest(() => setShowModelPicker(true)), []);
   const managedProviderOffline = effProvider?.source === 'managed' && effProvider.status === 'failed';
@@ -1404,11 +1405,16 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
   ]);
 
   const handleStop = useCallback(() => {
+    if (cloudId) {
+      if (cloud.getSnapshot() === cloudSnapshot && cloudSnapshot.status === 'connected') void cloud.stopViewedTask(cloudId);
+      return;
+    }
+    if (activeConvIsCloud || activeConv?.readOnly) return;
     if (activeConvId) {
       void detachImageEdits(activeConvId);
       cancelStreaming(activeConvId, { source: 'chat-input-stop-button' });
     }
-  }, [activeConvId, cancelStreaming]);
+  }, [activeConvId, cancelStreaming, cloudId, cloud, cloudSnapshot, activeConvIsCloud, activeConv?.readOnly]);
 
   // File drag & drop (always called; works for both variants)
   const handleFileDrop = useCallback(async (paths: string[]) => {
@@ -1922,14 +1928,15 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
     // strip above the composer (cancellable) instead of starting a new loop.
     // It becomes a transcript bubble only when the loop drains it.
     const hasRuntimeAttachments = images.length > 0;
-    if (isRunning && hasRuntimeAttachments) {
+    const canQueueLocally = !activeConvIsCloud && !activeConv?.readOnly;
+    if (canQueueLocally && isRunning && hasRuntimeAttachments) {
       useToastStore.getState().addToast({
         type: 'warning',
         title: t.chat.attachmentDuringRun,
       });
       return;
     }
-    if (isRunning && activeConv?.id && message) {
+    if (canQueueLocally && isRunning && activeConv?.id && message) {
       // `@队员 …` while that member is working goes straight to it (block M);
       // anything else waits in the queue strip for the leader as before.
       const address = parseMemberAddress(message, selectedAgent?.name);
@@ -1964,7 +1971,7 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
         sendGoalCommandNow();
         return;
       }
-      if (activeConv?.id && message && !hasRuntimeAttachments) {
+      if (canQueueLocally && activeConv?.id && message && !hasRuntimeAttachments) {
         enqueueUserInput(activeConv.id, message);
         resetInput();
         return;

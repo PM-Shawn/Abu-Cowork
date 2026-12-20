@@ -35,7 +35,7 @@ export function findStalledDispatches(now: number): StalledDispatch[] {
   const stalled: StalledDispatch[] = [];
   for (const conversationId of runningConversations) {
     const conversation = chat.conversations[conversationId];
-    if (!conversation?.teamId) continue;
+    if (!conversation?.teamId || conversation.readOnly) continue;
     for (const dispatch of collectMemberDispatches({ conversationId, executions, messages: conversation.messages })) {
       if (!dispatch.live || dispatch.status !== 'running' || dispatch.lastActivityAt === undefined) continue;
       const minutes = Math.floor((now - dispatch.lastActivityAt) / 60_000);

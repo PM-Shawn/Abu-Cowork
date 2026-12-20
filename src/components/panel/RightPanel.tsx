@@ -23,7 +23,7 @@ const MIN_PANEL_WIDTH = 260;      // Lower bound when dragging the narrow panel
 const MAX_PANEL_WIDTH = 560;      // Upper bound for the narrow panel
 
 function RightPanelImpl() {
-  const { collapsed, hasMessages, hasWorkspace, remoteId, rightPanelBeside } = useRightPanelVisibility();
+  const { collapsed, hasMessages, hasWorkspace, rightPanelBeside } = useRightPanelVisibility();
   const setRightPanelCollapsed = useSettingsStore((s) => s.setRightPanelCollapsed);
   // "Wide" content (preview/browser/terminal) flex-fills; the summary tab, the
   // file list and the empty state stay at the narrow fixed width.
@@ -42,7 +42,8 @@ function RightPanelImpl() {
   const conversationId = useChatStore((s) => {
     const id = s.activeConversationId;
     return id && s.conversations[id] ? id : null;
-  }) ?? remoteId;
+  });
+  const unindexed = useChatStore(s => !!conversationId && !s.conversationIndex[conversationId]);
   const teamId = useChatStore((s) => {
     const id = s.activeConversationId;
     return (id ? s.conversations[id]?.teamId : undefined) ?? null;
@@ -151,7 +152,7 @@ function RightPanelImpl() {
 
   // Prepare a server-only conversation's summary as soon as its transcript arrives.
   useEffect(() => {
-    if (!hasMessages || summaryInitedRef.current || (!remoteId && useSettingsStore.getState().rightPanelCollapsed)) return;
+    if (!hasMessages || summaryInitedRef.current || (!unindexed && useSettingsStore.getState().rightPanelCollapsed)) return;
     // "No tab" means no tab THIS conversation can see: another conversation's
     // surviving agent browser tab must not suppress this one's summary.
     if (getVisibleTabs().length === 0) {
@@ -164,7 +165,7 @@ function RightPanelImpl() {
       }
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [collapsed, hasMessages, conversationId, remoteId]);
+  }, [collapsed, hasMessages, conversationId, unindexed]);
 
   // Auto-expand: only when workspace is attached (meaningful context)
   // Tool calls alone don't justify opening an empty panel

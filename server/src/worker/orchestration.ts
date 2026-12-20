@@ -163,6 +163,7 @@ export async function createWorkerOrchestrationResources(input: WorkerOrchestrat
   return {
     skills: {
       fileReferenceRoot: ENV_SKILLS_DIR,
+      ready: options => skills.ready(options),
       getSkill: name => skills.getSkill(name),
       isBlockedByPolicy: name => skills.isBlockedByPolicy(name),
       loadSupportingFile: (name, file) => runtimeHostContext.run(skillHost, () => skills.loadSupportingFile(name, file)),
@@ -178,12 +179,6 @@ export async function createWorkerOrchestrationResources(input: WorkerOrchestrat
     settingsReader: host.settingsReader,
     conversationReader: { getConversation: id => id === conversation.id ? conversation : undefined },
     workspaceReader: { getCurrentPath: () => ENV_WORKSPACE },
-    chatDelta: {
-      setPendingProposalSignal: (id, value) => {
-        if (id !== conversation.id) throw new Error('Conversation is outside this execution');
-        conversation.pendingProposalSignal = value;
-      },
-    },
     getConversations: async () => [conversation],
     setSoulInitialized: () => { throw new Error('A worker does not edit the personality settings'); },
     loadSoul: async () => (await readOptional(path.join(homeDir, '.abu', 'SOUL.md'))).trim(),

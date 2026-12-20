@@ -529,13 +529,14 @@ describe('worker', () => {
 
   it('passes unchanged long input to the tool while shortening the display label', async () => {
     const command = 'echo long-input-for-the-worker-display-test';
+    const purpose = 'Print one long line so that the title of this step is shortened for the display test';
     const run = await fixture((_call, index) => index ? 'Finished.' : {
-      calls: [{ id: 'long-command', name: 'run_command', input: { command } }],
+      calls: [{ id: 'long-command', name: 'run_command', input: { command, purpose } }],
     });
     const worker = await launch(run.options());
     expect((await settle(worker)).settled?.stopReason).toBe('completed');
     expect(requestsOf(worker, 'env.exec')[0].cmd).toContain(command);
-    expect(JSON.stringify(requestsOf(worker, 'run.lines'))).toContain(command.slice(0, 20) + '...');
+    expect(JSON.stringify(requestsOf(worker, 'run.lines'))).toContain(purpose.slice(0, 59) + '…');
   });
 
   it.each(['main', 'expert'])('prepares %s step labels before rejecting a turn with credentials', async scope => {

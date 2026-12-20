@@ -12,6 +12,9 @@
  * state and execution snapshots share their message rules with the desktop.
  * View-only state remains in the receiving client. A persistence receiver
  * uses its own cloned seed and cloned frames so it owns its message objects.
+ * `pendingProposalSignal` is read once, at run start, from the seed
+ * (`takePendingProposalNote`); the signal this run stores at its end is for
+ * the next run.
  */
 import type { ChatDelta } from '@/core/agent/ports/chatDelta';
 import type { ConversationReader } from '@/core/agent/ports/conversationReader';

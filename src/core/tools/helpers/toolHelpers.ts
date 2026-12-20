@@ -2,12 +2,11 @@ import { readFile as readBinFile, writeFile as writeBinFile } from '@tauri-apps/
 import { homeDir, desktopDir, documentDir, downloadDir, tempDir } from '@tauri-apps/api/path';
 import { platform } from '@tauri-apps/plugin-os';
 import { invoke } from '@tauri-apps/api/core';
-import type { ToolExecutionContext } from '../../../types';
 import { initPlatform, isWindows } from '../../../utils/platform';
 import { extractUsername } from '../../../utils/pathUtils';
 import { invokeTaskCommand, isTaskCommandAbortedError } from './scopedCommand';
 import { FileOperationDenied } from '@/core/tools/fileOperation';
-import type { ReadFileAccess } from '@/core/tools/fileOperationHost';
+import type { ReadFileAccess, ReadFileContext } from '@/core/tools/fileOperationHost';
 
 export interface CommandOutput {
   stdout: string;
@@ -57,7 +56,7 @@ export const IMAGE_MAX_BYTES = 2 * 1024 * 1024;
  * Resize an image to fit within maxWidth using system tools.
  * Returns base64 string of the resized image, or null on failure.
  */
-export async function resizeImageIfNeeded(bytes: Uint8Array, maxWidth: number, context?: ToolExecutionContext): Promise<{ data: string; resized: boolean }> {
+export async function resizeImageIfNeeded(bytes: Uint8Array, maxWidth: number, context?: ReadFileContext): Promise<{ data: string; resized: boolean }> {
   const base64 = uint8ArrayToBase64(bytes);
 
   if (bytes.length <= IMAGE_MAX_BYTES) {
@@ -126,7 +125,8 @@ export const ARCHIVE_EXTENSIONS = new Set(['.zip', '.tar', '.tar.gz', '.tgz', '.
  * - .docx: Extracts XML text from the docx zip structure (no Python needed)
  * - .pptx: Falls back to Python python-pptx
  */
-export async function extractOfficeText(filePath: string, ext: string, context?: ToolExecutionContext, files: ReadFileAccess | undefined = context?.files): Promise<string> {
+export async function extractOfficeText(filePath: string, ext: string, context?: ReadFileContext): Promise<string> {
+  const files = context?.files;
   if (ext === '.xlsx' || ext === '.xls') {
     return extractXlsxText(filePath, files);
   }
@@ -134,7 +134,7 @@ export async function extractOfficeText(filePath: string, ext: string, context?:
     return extractDocxText(filePath, files);
   }
   if (ext === '.pptx') {
-    return extractPptxViaPython(filePath, context, files);
+    return extractPptxViaPython(filePath, context);
   }
   return `Error: Unsupported Office format: ${ext}`;
 }
@@ -222,12 +222,12 @@ for i, slide in enumerate(prs.slides, 1):
             print(shape.text)`;
 
 /** Extract PowerPoint text via Python (python-pptx) — no JS alternative */
-async function extractPptxViaPython(filePath: string, context?: ToolExecutionContext, files?: ReadFileAccess): Promise<string> {
+async function extractPptxViaPython(filePath: string, context?: ReadFileContext): Promise<string> {
   const pyBin = isWindows() ? 'python' : 'python3';
 
   try {
-    const output = files
-      ? await files.runProcessor(filePath, pyBin, ['-c', PPTX_SCRIPT, null])
+    const output = context?.files
+      ? await context.files.runProcessor(filePath, pyBin, ['-c', PPTX_SCRIPT, null])
       : await invokeTaskCommand<CommandOutput>('run_argv_command', {
       program: pyBin,
       args: ['-c', PPTX_SCRIPT, filePath],
@@ -250,7 +250,8 @@ async function extractPptxViaPython(filePath: string, context?: ToolExecutionCon
 /**
  * List contents of an archive file using system commands.
  */
-export async function listArchiveContents(filePath: string, ext: string, context?: ToolExecutionContext, files: ReadFileAccess | undefined = context?.files): Promise<string> {
+export async function listArchiveContents(filePath: string, ext: string, context?: ReadFileContext): Promise<string> {
+  const files = context?.files;
   if (files) {
     if (ext === '.gz') {
       const output = await files.runProcessor(filePath, 'file', [null]);

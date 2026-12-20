@@ -5,7 +5,6 @@ import type { AgentRegistry } from './registry';
 import type { SettingsReader } from './ports/settingsReaderTypes';
 import type { ConversationReader } from './ports/conversationReader';
 import type { WorkspaceReader } from './ports/workspaceReader';
-import type { ChatDelta } from './ports/chatDelta';
 import type { TeamRouteContext } from '../team/leaderRoute';
 
 export interface OrchestrationCapabilities {
@@ -16,12 +15,11 @@ export interface OrchestrationCapabilities {
 }
 
 export interface OrchestrationResources {
-  skills: Pick<SkillLoader, 'getSkill' | 'getAvailableSkills' | 'refreshSkill' | 'loadSkill' | 'listSupportingFiles'> & { fileReferenceRoot?: string };
+  skills: Pick<SkillLoader, 'ready' | 'getSkill' | 'getAvailableSkills' | 'refreshSkill' | 'loadSkill' | 'listSupportingFiles'> & { fileReferenceRoot?: string };
   agents: Pick<AgentRegistry, 'getAgent' | 'getAvailableAgents'>;
   settingsReader: SettingsReader;
   conversationReader: Pick<ConversationReader, 'getConversation'>;
   workspaceReader: WorkspaceReader;
-  chatDelta: Pick<ChatDelta, 'setPendingProposalSignal'>;
   getConversations(): Promise<readonly Readonly<Conversation>[]>;
   setSoulInitialized(value: boolean): void | Promise<void>;
   loadSoul(): Promise<string>;

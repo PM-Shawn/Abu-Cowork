@@ -38,7 +38,7 @@ export interface RuntimeTurnState {
   continueLoop: boolean;
   compaction?: ReasoningRequestParams & {
     budgetWindowSize: number;
-    retainTokens: number;
+    retainShare: number;
     summary?: string;
     reads: Array<{ path: string; content: string | null }>;
   };

@@ -99,6 +99,21 @@ describe('runPermissionCeiling', () => {
     expect(decideStateChangingToolUnderRunPermissionCeiling(ceiling, 'self-extension').decision).toBe('deny');
   });
 
+  it('marks a trigger ceiling as started by a chat message only for an IM source', () => {
+    const im = buildTriggerRunPermissionCeiling({ prompt: 'x', capability: 'safe_tools' }, 'im');
+    expect(im).toEqual({ version: 1, source: 'trigger', capability: 'safe_tools', eventSource: 'im' });
+    expect(isRunPermissionCeiling(JSON.parse(JSON.stringify(im)))).toBe(true);
+    // The mark changes no tool decision of the tier.
+    expect(decideToolUnderRunPermissionCeiling(im, 'recall', {}).decision).toBe('allow');
+
+    for (const sourceType of ['http', 'file', 'cron', undefined] as const) {
+      expect(buildTriggerRunPermissionCeiling({ prompt: 'x', capability: 'safe_tools' }, sourceType)).not.toHaveProperty('eventSource');
+    }
+    // The mark belongs to a trigger ceiling and has one value.
+    expect(isRunPermissionCeiling({ ...buildIMRunPermissionCeiling('safe_tools'), eventSource: 'im' })).toBe(false);
+    expect(isRunPermissionCeiling({ ...im, eventSource: 'http' })).toBe(false);
+  });
+
   it('freezes builder output and nested arrays', () => {
     const ceiling = buildTriggerRunPermissionCeiling({
       prompt: 'x',

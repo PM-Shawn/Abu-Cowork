@@ -15,8 +15,9 @@ import { delegateDefinition } from './workerDelegation';
 import { toolResultToString } from '@/core/tools/toolResultToString';
 import { format, getI18n } from '@/i18n';
 import {
-  readFileTool, writeFileTool, editFileTool, listDirectoryTool, searchFilesTool, findFilesTool,
+  baseReadFileTool, writeFileTool, editFileTool, listDirectoryTool, searchFilesTool, findFilesTool,
 } from '@/core/tools/definitions/fileTools';
+import { documentParametersOf } from '@/core/tools/fileRead';
 import { runCommandTool } from '@/core/tools/definitions/commandTools';
 import { createEnvFetchTool } from './envFetch';
 import { createWebSearchTool, DEFAULT_SEARCH_MARKET } from '@/core/tools/definitions/webTools';
@@ -35,7 +36,21 @@ import { createEnvFileAccess } from './envFileAccess';
 import { workerMemoryTools } from './workerMemory';
 import { createSkillTools, type SkillHost } from '@/core/tools/definitions/skillTools';
 
-const FILE_TOOLS: readonly ToolDefinition[] = [readFileTool, writeFileTool, editFileTool, listDirectoryTool, searchFilesTool, findFilesTool];
+/**
+ * read_file of a cloud task: documents come as text. A call that asks for pages or
+ * pictures of one is answered with an error, so the model does not take the plain
+ * text for the view it asked for.
+ */
+const envReadFileTool: ToolDefinition = {
+  ...baseReadFileTool,
+  async execute(input, context) {
+    const asked = documentParametersOf(input);
+    if (asked.length) return format(getI18n().toolResult.fileRead.cloudTextOnly, { parameters: asked.join(', ') });
+    return baseReadFileTool.execute(input, context);
+  },
+};
+
+const FILE_TOOLS: readonly ToolDefinition[] = [envReadFileTool,writeFileTool, editFileTool, listDirectoryTool, searchFilesTool, findFilesTool];
 
 type Gate = { decision: 'allow' } | { decision: 'deny'; reason: string } | { decision: 'confirm'; detail: WaitDetail };
 

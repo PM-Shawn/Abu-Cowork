@@ -5,6 +5,7 @@ import { formatHttpFetchResponse, httpFetchTool } from '@/core/tools/definitions
 import type { ToolDefinition } from '@/types';
 import type { DaemonChannel } from '../daemonChannel';
 import { runExternalOperation } from '../externalOps';
+import { boundFetchBody } from './outputBounds';
 
 const fetchInput = z.strictObject({
   url: z.string(),
@@ -37,7 +38,7 @@ export function createEnvFetchTool(daemon: Pick<DaemonChannel, 'request'>): Tool
         return formatHttpFetchResponse({
           status: result.status, statusText: STATUS_CODES[result.status] ?? '', headers: new Headers(result.headers),
           truncated: result.truncated, text: async () => new TextDecoder().decode(Buffer.from(result.body, 'base64')),
-        }, result.finalUrl, extract, context);
+        }, result.finalUrl, extract, context, boundFetchBody);
       });
     },
   };

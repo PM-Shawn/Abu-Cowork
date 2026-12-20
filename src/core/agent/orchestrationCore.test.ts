@@ -13,6 +13,7 @@ vi.mock('./registry', () => ({
 
 vi.mock('../skill/loader', () => ({
   skillLoader: {
+    ready: vi.fn().mockResolvedValue(undefined),
     getSkill: vi.fn(),
     loadSkill: vi.fn().mockResolvedValue(null),
     refreshSkill: vi.fn().mockResolvedValue(undefined),

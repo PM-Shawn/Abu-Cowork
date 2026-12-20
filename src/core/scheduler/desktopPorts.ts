@@ -3,7 +3,6 @@ import { useScheduleStore } from '@/stores/scheduleStore';
 import { getVisibleTeamById } from '@/stores/teamStore';
 import { useToastStore } from '@/stores/toastStore';
 import { notifyScheduledTaskError, notifyScheduledTeamRunUnconfirmed } from '@/utils/notifications';
-import { getSettingsReader } from '@/core/agent/ports/settingsReader';
 import { getToolInvoker } from '@/core/agent/ports/toolInvoker';
 import { waitForBuiltinBrowserTools } from '@/core/browser/builtinBrowserRuntime';
 import { isImOutputChannelEnabled, resolveUnattendedImTarget } from '@/core/im/approvalTarget';
@@ -45,7 +44,6 @@ export function installSchedulerDesktopPorts(): void {
       store.renameConversation(conversationId, title);
       return conversationId;
     },
-    getPermissionMode: () => getSettingsReader().getSnapshot().permissionMode,
     createAuthorizationScope,
     disposeAuthorizationScope,
     authorizeWorkspace: scopedAuthorizeWorkspace,

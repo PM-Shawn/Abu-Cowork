@@ -25,7 +25,7 @@ import {
   removeElectronDataRoot,
   type ElectronDataRoot,
 } from './electronHelpers';
-import { CHAT_PLACEHOLDER, READY_TIMEOUT, classifyMockRequestPurpose } from './openAiMock';
+import { CHAT_PLACEHOLDER, READY_TIMEOUT, answerTitleRequest, classifyMockRequestPurpose } from './openAiMock';
 
 const LONG = 'SWITCH_LONG';
 const SHORT = 'SWITCH_SHORT';
@@ -107,6 +107,8 @@ async function startSwitchMock(background?: {
       res.end(JSON.stringify({ error: 'unexpected route' }));
       return;
     }
+    // The title call that follows a first reply is not a task turn (src/core/session/titleGen.ts).
+    if (answerTitleRequest(JSON.parse(body), res)) return;
     const text = lastUserText(body);
     if (background && text.includes('BACKGROUND_COMPLETED')) await background.completed;
     if (background && text.includes('BACKGROUND_ERROR')) {

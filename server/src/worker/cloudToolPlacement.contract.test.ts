@@ -6,6 +6,7 @@ import { createDaemonChannel } from './daemonChannel';
 import { registerBuiltinTools } from '@/core/tools/builtins';
 import { toolRegistry } from '@/core/tools/registry';
 import { cloudToolPlacement } from '@/core/tools/cloudToolPlacement';
+import { format, getI18n } from '@/i18n';
 import { decideToolUnderRunPermissionCeiling } from '@/core/permissions/runPermissionCeiling';
 import { createEnvFiles } from './hosts/envFiles';
 import { createWorkerToolInvoker, type WorkerToolInvokerOptions } from './hosts/workerToolInvoker';
@@ -114,6 +115,37 @@ it.each(['use_skill', 'read_skill_file', 'skill_view', 'read_memory', 'recall', 
     }
   },
 );
+
+it('offers read_file without the document parameters and refuses each of them before the file is read', async () => {
+  const { fatal, write, execute } = toolChannel();
+  const readFile = worker().getAllTools().find(tool => tool.name === 'read_file')!;
+  expect(Object.keys(readFile.inputSchema.properties)).toEqual(['path', 'offset', 'limit']);
+  for (const [name, value] of Object.entries({ pages: '2', text_offset: 5, region: [0, 0, 0.5, 0.5], rotate: 90, image_index: 1 })) {
+    expect(readFile.description).not.toContain(name);
+    expect(await execute('read_file', { path: '/workspace/report.pdf', [name]: value }))
+      .toBe(format(getI18n().toolResult.fileRead.cloudTextOnly, { parameters: name }));
+  }
+  expect(write).not.toHaveBeenCalled();
+  expect(fatal).not.toHaveBeenCalled();
+});
+
+it('runs a command that carries a purpose and sends only the command to the environment', async () => {
+  const request = vi.fn(async (method: string) => method === 'env.exec'
+    ? { stdout: 'notes.txt\n', stderr: '', exitCode: 0, timedOut: false, truncated: false } : null);
+  const invoker = worker(undefined, { request } as unknown as WorkerToolInvokerOptions['daemon']);
+  const result = await invoker.executeAnyTool('run_command', { command: 'ls', purpose: 'List the files' }, undefined, undefined, { toolCallId: 'call' });
+  expect(result).toContain('notes.txt');
+  const sent = request.mock.calls.filter(([method]) => method === 'env.exec');
+  expect(sent).toHaveLength(1);
+  expect(JSON.stringify(sent[0])).not.toContain('List the files');
+});
+
+it('offers recall with titles only', () => {
+  const recall = worker().getAllTools().find(tool => tool.name === 'recall')!;
+  expect(recall.inputSchema.properties).not.toHaveProperty('conversation_id');
+  expect(recall.inputSchema.properties).not.toHaveProperty('offset');
+  expect(recall.description).not.toContain('conversation_id');
+});
 
 it('refuses unknown tools', async () => {
   expect(await worker().executeAnyTool('unknown', {})).toContain('Unknown tool');

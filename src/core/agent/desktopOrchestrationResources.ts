@@ -3,7 +3,6 @@ import { agentRegistry } from './registry';
 import { getSettingsReader } from './ports/settingsReader';
 import { getConversationReader } from './ports/conversationReader';
 import { getWorkspaceReader } from './ports/workspaceReader';
-import { getChatDelta } from './ports/chatDelta';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { loadSoul } from './soulConfig';
 import { loadAllRules } from './projectRules';
@@ -20,6 +19,7 @@ import type { OrchestrationResources } from './orchestrationResources';
 
 export const desktopOrchestrationResources: OrchestrationResources = {
   skills: {
+    ready: options => skillLoader.ready(options),
     getSkill: name => skillLoader.getSkill(name),
     getAvailableSkills: () => skillLoader.getAvailableSkills(),
     refreshSkill: name => skillLoader.refreshSkill(name),
@@ -33,7 +33,6 @@ export const desktopOrchestrationResources: OrchestrationResources = {
   settingsReader: { getSnapshot: () => getSettingsReader().getSnapshot() },
   conversationReader: { getConversation: id => getConversationReader().getConversation(id) },
   workspaceReader: { getCurrentPath: () => getWorkspaceReader().getCurrentPath() },
-  chatDelta: { setPendingProposalSignal: (id, signal) => getChatDelta().setPendingProposalSignal(id, signal) },
   getConversations: async () => {
     const { useChatStore } = await import('@/stores/chatStore');
     return Object.values(useChatStore.getState().conversations);

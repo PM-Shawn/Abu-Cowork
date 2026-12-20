@@ -768,7 +768,7 @@ interface ChatActions {
   setToolCallUserQuestionAnswers: (convId: string, messageId: string, toolCallId: string, answers: UserQuestionResult) => void;
   /**
    * Stash a post-loop proposal signal on the conversation so the next
-   * turn's orchestrator can surface a one-shot <consider_sinking> nudge.
+   * run can carry a one-shot nudge in its volatile context tail.
    * Ephemeral — not persisted. See `proposalSignal.ts`.
    */
   setPendingProposalSignal: (convId: string, signal: import('../core/agent/proposalSignal').ProposalSignal | undefined) => void;
@@ -964,6 +964,11 @@ export function displayCloudConversation(id: string, conversation: Conversation 
     return { conversations, agentStates };
   });
 }
+
+/** First user messages whose model-written title waits for the first reply to end (never persisted). */
+const titlePending = new Map<string, { message: Message; autoTitle: string }>();
+/** Conversations whose title call went out; their next run asks it to step aside. */
+const titleSent = new Set<string>();
 
 export const useChatStore = create<ChatStore>()(withDisplay(
   persist(
@@ -1289,6 +1294,8 @@ export const useChatStore = create<ChatStore>()(withDisplay(
 
       deleteConversation: (id) => {
         conversationPersistenceRevisions.delete(id);
+        titlePending.delete(id);
+        titleSent.delete(id);
         // P1-3c-2 (design doc §3 change 3 / P1-3C-SCOUT-REPORT.md §5
         // "secondary finding"): this abort MUST run before the `conversations`/
         // `conversationIndex` deletion below — verified still true, not just
@@ -1550,6 +1557,12 @@ export const useChatStore = create<ChatStore>()(withDisplay(
             }
           }
         });
+        // A model-written title replaces the slice once the first reply is done (see setConversationStatus).
+        const autoTitle = get().conversations[convId]?.title;
+        if (message.role === 'user' && !message.isSystem && autoTitle
+          && (newTitle || autoTitle === getDefaultConvTitle())) {
+          titlePending.set(convId, { message, autoTitle });
+        }
         // Async write to disk (non-blocking for rendering, tracked so a
         // sidecar run can establish a durability barrier before it settles).
         trackConversationPersistence(
@@ -2644,6 +2657,7 @@ export const useChatStore = create<ChatStore>()(withDisplay(
 
       setConversationStatus: (convId, status) => {
         let shouldReindex = false;
+        let runEnded = false;
         const isTerminal = status === 'completed' || status === 'error';
         const nextAgentStates = isTerminal
           ? removeConversationAgentState(get().agentStates, convId)
@@ -2673,6 +2687,7 @@ export const useChatStore = create<ChatStore>()(withDisplay(
             // every transition that re-indexed before still does.
             shouldReindex = prevStatus !== status && (isTerminal || prevStatus === 'running');
             conv.status = status;
+            runEnded = prevStatus === 'running' && status !== 'running';
             if (status === 'completed') {
               conv.completedAt = Date.now();
             } else {
@@ -2680,6 +2695,26 @@ export const useChatStore = create<ChatStore>()(withDisplay(
             }
           }
         });
+        // A title call still out must not make the next run wait (one-slot local server, one-request key).
+        if (status === 'running' && titleSent.delete(convId)) {
+          void import('../core/session/titleGen').then(({ abortConversationTitle }) => abortConversationTitle(convId));
+        }
+        // The first reply is over (finished, failed or stopped): now the title side call may go out.
+        const pendingTitle = runEnded ? titlePending.get(convId) : undefined;
+        if (pendingTitle) {
+          titlePending.delete(convId);
+          titleSent.add(convId);
+          // Not awaited: the run's end does not wait for the title. A provider error or an abort comes
+          // back as an outcome; anything this chain rejects with is a bug and stays unhandled.
+          void import('../core/session/titleGen')
+            .then(({ requestConversationTitle }) => requestConversationTitle(convId, pendingTitle.message, pendingTitle.autoTitle))
+            .then((outcome) => {
+              // No title came back: ask again when the next run ends (titleGen bounds the attempts),
+              // unless the conversation went away or a newer first message is already waiting.
+              const stillThere = get().conversations[convId] ?? get().conversationIndex[convId];
+              if (outcome === 'retry' && stillThere && !titlePending.has(convId)) titlePending.set(convId, pendingTitle);
+            });
+        }
         // Live-freshness write-through (message-storage hybrid P2): turn-end
         // is the moment a conversation's messages are settled for this round,
         // so re-index its catalog row + FTS body now instead of waiting for

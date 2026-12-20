@@ -58,7 +58,7 @@ declare const __APP_VERSION__: string;
 /**
  * Desktop notifications whose purpose has no counterpart in a worker: the
  * model capability cache, the desktop approval queues, the composer's queued
- * inputs, desktop task notifications, the sandbox notice, the workspace
+ * inputs and the run that reads them at its steps, desktop task notifications, the sandbox notice, the workspace
  * binding, the window state of computer control around a tool batch and the
  * desktop usage ledger (model usage of a server is metered by its model
  * proxy; message rows keep their token counts). The daemon learns the
@@ -66,7 +66,7 @@ declare const __APP_VERSION__: string;
  */
 const DESKTOP_ONLY_NOTIFICATIONS = new Set([
   'caps.record', 'approval.drain', 'input.consumed', 'shell.notifyTask', 'shell.sandboxBlocked', 'workspace.bindFromWrite',
-  'cu.setState', 'usage.record',
+  'cu.setState', 'usage.record', 'input.steeringEnded',
 ]);
 
 export type WorkerStopReason = AgentLoopResult['reason'];
@@ -306,6 +306,10 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
         if (params.conversationId !== conversationId) throw new Error('Question belongs to another conversation');
         return answerQuestion(daemon, params.toolCallId, { ...tools.questionIdentity(params.toolCallId), payload: params.payload as never });
       }
+      // A message sent to a cloud conversation waits in the daemon's queue for the next run,
+      // so a run never takes one at a step boundary.
+      case 'input.takeSteering':
+        return { items: [] };
       default:
         throw new Error(`Runtime service is unavailable in a worker: ${method}`);
     }

@@ -227,6 +227,22 @@ describe('RunService', () => {
     expect(fixture.model.calls).toHaveLength(1);
   }, 60_000);
 
+  it('takes no message into a running run at its steps: the next message is refused until the run ends, then runs on its own', async () => {
+    const held = heldAnswer();
+    const fixture = await open({ answer: script({ LATER: ['Later done.'], TASK_A: [() => held.promise, 'Done.'] }) });
+    fixture.createConversation('a');
+    fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+    await until(fixture, () => fixture.model.calls.length === 1);
+    expect(() => fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'LATER', hidden: false }))
+      .toThrow('The conversation already has a run');
+    held.release({ calls: [WRITE('FIRST')] });
+    await until(fixture, stateIs(fixture, 'a', 'finished', 'failed'));
+    fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'LATER', hidden: false });
+    await until(fixture, () => runsOf(fixture.store, 'a').length === 2 && stateIs(fixture, 'a', 'finished', 'failed')());
+    expect(runsOf(fixture.store, 'a').map(run => run.state)).toEqual(['finished', 'finished']);
+    expect(fixture.model.calls.map(call => JSON.stringify(call.messages).includes('LATER'))).toEqual([false, false, true]);
+  }, 60_000);
+
   it('ends a run with unreadable task files at its step boundary and allows queued work to proceed', async () => {
     const held = heldAnswer();
     const fixture = await open({ answer: script({ TASK_A: [() => held.promise], TASK_B: ['Finished.'] }) });

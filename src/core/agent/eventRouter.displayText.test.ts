@@ -6,7 +6,7 @@ import { createNodeSecretRedactor } from '../../../server/src/worker/hosts/nodeS
 const secret = 'FAKEKEY-for-display-only-0123456789abcdef';
 const loopId = 'display-loop';
 
-async function display(prepareDisplay?: EventRouterDeps['prepareDisplay'], input = { command: 'echo ' + secret }) {
+async function display(prepareDisplay?: EventRouterDeps['prepareDisplay'], input: Record<string, unknown> = { command: 'echo ' + secret, purpose: 'Print the key ' + secret }) {
   vi.useFakeTimers();
   const executionStore = createInProcessExecutionPort();
   const router = createEventRouter({ executionStore, prepareDisplay }, 'en-US');

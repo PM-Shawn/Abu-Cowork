@@ -6,7 +6,6 @@ import { getTauriFetch } from '../../llm/tauriFetch';
 import { getSettingsReader } from '../../agent/ports/settingsReader';
 import { TOOL_NAMES } from '../toolNames';
 import { getI18n, format } from '../../../i18n';
-import { HTTP_FETCH_RULE, truncateText } from '../../context/truncation';
 
 /**
  * Extract article content from raw HTML using Mozilla Readability.
@@ -149,12 +148,24 @@ export function createWebSearchTool(
 
 type HttpFetchResponse = Pick<Response, 'status' | 'statusText' | 'headers' | 'text'> & { truncated?: boolean };
 
-export async function formatHttpFetchResponse(response: HttpFetchResponse, url: string, extract: string, context?: ToolExecutionContext): Promise<string> {
+/** Pretty-print JSON only up to this size. The cap protects memory; it does not cut the body. */
+const JSON_PRETTY_PRINT_MAX_CHARS = 100_000;
+
+/**
+ * The result text of a response. On this computer the body is not cut here: the
+ * result is bounded once, by `boundToolResult`, which saves the whole text to a
+ * file. A host whose saved results the model cannot read passes `boundBody`,
+ * which gets the body and its start in the result.
+ */
+export async function formatHttpFetchResponse(
+  response: HttpFetchResponse, url: string, extract: string, context?: ToolExecutionContext,
+  boundBody: (body: string, start: number) => string = body => body,
+): Promise<string> {
   let page = await response.text();
   const contentType = response.headers.get('content-type') || '';
   if (extract === 'article' && contentType.includes('text/html')) {
     page = await extractArticle(page, url) ?? page;
-  } else if (contentType.includes('application/json') && page.length <= 100_000) {
+  } else if (contentType.includes('application/json') && page.length <= JSON_PRETTY_PRINT_MAX_CHARS) {
     try { page = JSON.stringify(JSON.parse(page), null, 2); }
     catch { /* Keep the original body if the server sent malformed JSON. */ }
   }
@@ -163,7 +174,7 @@ export async function formatHttpFetchResponse(response: HttpFetchResponse, url: 
     ? `${status}\nThe remote server processed the request. The response body was truncated to 10 MiB.`
     : status;
   const start = heading.length + 2;
-  const body = truncateText(page, { ...HTTP_FETCH_RULE, maxChars: HTTP_FETCH_RULE.maxChars - start });
+  const body = boundBody(page, start);
   context?.reportMetadata?.({ httpFetchOutcome: { status: response.status, statusText: response.statusText,
     body: [start, start + body.length], truncated: response.truncated === true || body !== page } });
   return `${heading}\n\n${body}`;
@@ -237,7 +248,7 @@ export const httpFetchTool: ToolDefinition = {
       const response = await fetchFn(url, options);
 
       // Pre-flight body size check via Content-Length. Servers that omit this
-      // header fall through to the post-download char-limit truncation below.
+      // header are read whole; the general result bound spills a long one to a file.
       const contentLength = response.headers.get('content-length');
       if (contentLength) {
         const size = Number(contentLength);

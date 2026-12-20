@@ -7,6 +7,7 @@ import { getTeamReader } from './teamReaderPort';
 import { getI18n, format } from '../../i18n';
 import type { ScheduledTask } from '../../types/schedule';
 import type { PermissionMode } from '../permissions/permissionMode';
+import { effectivePermissionMode } from '../permissions/effectivePermissionMode';
 import type { ConfirmationInfo, FilePermissionCallback } from '../tools/registry';
 import { TOOL_NAMES } from '../tools/toolNames';
 import type { AbuMessage, MessageColor, OutputContext } from '../im/adapters/types';
@@ -25,13 +26,6 @@ import {
 
 /** How many distinct denials to quote back; beyond this the list is summarized. */
 const MAX_REPORTED_DENIALS = 5;
-
-/** task.permissionMode, falling back to the global settings mode — the same
- *  fallback registry.ts applies for a conversation carrying no mode of its
- *  own. `undefined` on the task means "follow settings", not "strictest". */
-function resolveEffectivePermissionMode(task: ScheduledTask): PermissionMode {
-  return task.permissionMode ?? getSchedulerHost().getPermissionMode();
-}
 
 /** Same wording chat's PermissionModeChip uses — no scheduler-only vocabulary. */
 function permissionModeLabel(mode: PermissionMode): string {
@@ -330,7 +324,7 @@ class SchedulerEngine {
     }
 
     const authorizationScopeId = host.createAuthorizationScope(
-      resolveEffectivePermissionMode(task) === 'autonomous'
+      effectivePermissionMode(task.permissionMode) === 'autonomous'
         ? { shell: 'full' }
         : undefined,
     );
@@ -507,7 +501,7 @@ class SchedulerEngine {
         // carries the fix instead of the user having to guess.
         const errorMsg = baseError + describeDenials(
           permissions.getDenials(),
-          resolveEffectivePermissionMode(task),
+          effectivePermissionMode(task.permissionMode),
         );
         scheduleStore.updateRun(run.id, { status: 'error', completedAt: Date.now(), error: errorMsg });
         /**

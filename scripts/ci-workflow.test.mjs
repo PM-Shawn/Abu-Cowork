@@ -102,6 +102,19 @@ test('E2E required-check job names are stable, blocking, and run on PRs to dev',
   );
 });
 
+test('the macOS Electron job runs the bundled-Python chart check, and cannot skip it', () => {
+  const steps = YAML.parse(e2e).jobs?.['e2e-electron-shard']?.steps ?? [];
+  const index = steps.findIndex((step) => step.name === 'Bundled Python draws Chinese text in a chart');
+  assert.ok(index >= 0, 'chart check step missing');
+  const step = steps[index];
+  // the runtime is prepared before the test, and the test file is the one that draws the chart
+  assert.match(step.run, /npm run setup:electron-runtimes\n\s*node --test electron\/runtimeResolver\.test\.cjs/);
+  // without this variable the test skips when the runtime is missing
+  assert.match(step.env?.OFFICE_SKILLS_PYTHON ?? '', /electron\/\.runtime\/python-runtime\/bin\/python3$/);
+  assert.equal(step['continue-on-error'], undefined);
+  assert.ok(index < steps.findIndex((candidate) => candidate.name === 'Run Electron E2E tests'));
+});
+
 test('e2e-electron fans out across shards behind a facade job that fails loud', () => {
   const workflow = YAML.parse(e2e);
   const shard = workflow.jobs?.['e2e-electron-shard'];
@@ -126,6 +139,22 @@ test('e2e-electron fans out across shards behind a facade job that fails loud', 
     'facade must inspect the shard job result explicitly',
   );
   assert.match(facadeRun, /exit 1/, 'facade must fail when a shard did not succeed');
+});
+
+test("the macOS Electron job runs read_file's Python programs on the bundled Python, and cannot skip them", () => {
+  const steps = YAML.parse(e2e).jobs?.['e2e-electron-shard']?.steps ?? [];
+  const index = steps.findIndex((step) => step.name === "read_file's document programs run on the bundled Python");
+  assert.ok(index >= 0, 'document program step missing');
+  const step = steps[index];
+  // the runtime is prepared first, and every test file that starts the real program is named
+  assert.match(step.run, /^npm run setup:electron-runtimes\nnpx vitest run /);
+  assert.deepEqual(step.run.trim().split('\n')[1].split(/\s+/).slice(3), [
+    'src/core/tools/fileRead/documentProbe.integration.test.ts',
+  ]);
+  // without this variable the tests skip where Python has no pypdfium2 or Pillow
+  assert.match(step.env?.OFFICE_SKILLS_PYTHON ?? '', /electron\/\.runtime\/python-runtime\/bin\/python3$/);
+  assert.equal(step['continue-on-error'], undefined);
+  assert.ok(index < steps.findIndex((candidate) => candidate.name === 'Run Electron E2E tests'));
 });
 
 test('release CI explicitly skips the local-only branch-protection read', () => {
@@ -414,4 +443,15 @@ test('CI and Electron Build cancel superseded pull request runs without serialis
       `${label} must only cancel in-progress runs on pull requests`,
     );
   }
+});
+
+test('the macOS Electron job runs the office skill Python tests with the bundled Python, and cannot skip them', () => {
+  const steps = YAML.parse(e2e).jobs?.['e2e-electron-shard']?.steps ?? [];
+  const step = steps.find((candidate) => candidate.name === 'Office skill scripts with the bundled Python');
+  assert.ok(step, 'office skill scripts step missing');
+  // the runtime is prepared before the tests run
+  assert.match(step.run, /npm run setup:electron-runtimes\n\s*npx vitest run scripts\/officeSkills\.test\.ts/);
+  // with this variable set, officeSkills.test.ts fails instead of skipping when the Python is not usable
+  assert.match(step.env?.OFFICE_SKILLS_PYTHON ?? '', /electron\/\.runtime\/python-runtime\/bin\/python3$/);
+  assert.equal(step['continue-on-error'], undefined);
 });

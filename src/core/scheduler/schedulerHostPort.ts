@@ -1,5 +1,4 @@
 import type { ScheduledTask } from '@/types/schedule';
-import type { PermissionMode } from '@/core/permissions/permissionMode';
 import type { createUnattendedConfirmation } from '@/core/permissions/unattendedConfirmation';
 import type { createAuthorizationScope, disposeAuthorizationScope, scopedAuthorizeWorkspace } from '@/core/tools/pathSafety';
 import type { isImOutputChannelEnabled, resolveUnattendedImTarget } from '@/core/im/approvalTarget';
@@ -10,7 +9,6 @@ import type { appendBrowserRunReportMessage, buildUnattendedBrowserReport } from
 
 export interface SchedulerHost {
   createConversation(task: ScheduledTask, title: string): string;
-  getPermissionMode(): PermissionMode;
   createAuthorizationScope: typeof createAuthorizationScope;
   disposeAuthorizationScope: typeof disposeAuthorizationScope;
   authorizeWorkspace: typeof scopedAuthorizeWorkspace;

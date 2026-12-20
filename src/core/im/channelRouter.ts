@@ -137,7 +137,7 @@ class IMChannelRouter {
   /** Per-session active flag — ensures same-session messages are processed sequentially */
   private activeSessions = new Set<string>();
   /** Per-session message queue — messages waiting for the active turn to finish */
-  private sessionQueues = new Map<string, { message: NormalizedIMMessage; channel: IMChannel; capability: IMCapabilityLevel }[]>();
+  private sessionQueues = new Map<string, { message: NormalizedIMMessage; channel: IMChannel; capability: IMCapabilityLevel; senderInAllowlist: boolean }[]>();
   /** Per-chat image-only message awaiting the caption that usually follows it. */
   private pendingMedia = new Map<string, { message: NormalizedIMMessage; timer: ReturnType<typeof setTimeout> }>();
   /** Serialize typing operations per user so one turn's cancel cannot overtake
@@ -259,7 +259,7 @@ class IMChannelRouter {
     // Per-session queue: ensure same-session messages are processed sequentially
     const sessionKey = sessionMapper.peekSessionKey(message);
     if (this.activeSessions.has(sessionKey)) {
-      this.enqueueSessionMessage(sessionKey, message, channel, authResult.capability);
+      this.enqueueSessionMessage(sessionKey, message, channel, authResult.capability, authResult.senderInAllowlist);
       return;
     }
 
@@ -285,7 +285,7 @@ class IMChannelRouter {
       return;
     }
 
-    this.startMessageRun(message, channel, authResult.capability, sessionKey);
+    this.startMessageRun(message, channel, authResult.capability, authResult.senderInAllowlist, sessionKey);
   }
 
   private notifyQueueFull(message: NormalizedIMMessage): void {
@@ -307,6 +307,7 @@ class IMChannelRouter {
     message: NormalizedIMMessage,
     channel: IMChannel,
     capability: IMCapabilityLevel,
+    senderInAllowlist: boolean,
   ): void {
     const queue = this.sessionQueues.get(sessionKey) ?? [];
     if (this.sessionQueuedCount(sessionKey) >= MAX_SESSION_QUEUE) {
@@ -314,7 +315,7 @@ class IMChannelRouter {
       this.notifyQueueFull(message);
       return;
     }
-    queue.push({ message, channel, capability });
+    queue.push({ message, channel, capability, senderInAllowlist });
     this.sessionQueues.set(sessionKey, queue);
   }
 
@@ -323,10 +324,11 @@ class IMChannelRouter {
     message: NormalizedIMMessage,
     channel: IMChannel,
     capability: IMCapabilityLevel,
+    senderInAllowlist: boolean,
     sessionKey = sessionMapper.peekSessionKey(message),
   ): void {
     this.activeSessions.add(sessionKey);
-    void this.processMessage(message, channel, capability);
+    void this.processMessage(message, channel, capability, senderInAllowlist);
   }
 
   /** Queue a typing request behind earlier requests for the same user. */
@@ -418,6 +420,8 @@ class IMChannelRouter {
     message: NormalizedIMMessage,
     channel: IMChannel,
     capability: IMCapabilityLevel,
+    // From the same `resolveCapability` answer as `capability`.
+    senderInAllowlist: boolean,
     reuseGlobalSlot = false,
   ) {
     const lifecycleGeneration = this.typingLifecycleGeneration;
@@ -609,6 +613,9 @@ class IMChannelRouter {
             platform: message.platform,
             workspacePath,
             capability,
+            // Only a sender in a non-empty allowlist has past conversations
+            // opened by `recall` (full-text search, read by id).
+            senderInAllowlist,
             // Reply target for outbound tools (send_file). The chatId is the
             // same one sendFinal replies to.
             replyChatId: message.replyContext.chatId,
@@ -716,7 +723,7 @@ class IMChannelRouter {
       if (queue.length === 0) this.sessionQueues.delete(sessionKey);
       // The session remains owned and the replacement turn reuses the exact
       // same global concurrency slot.
-      void this.processMessage(next.message, next.channel, next.capability, true);
+      void this.processMessage(next.message, next.channel, next.capability, next.senderInAllowlist, true);
     } else {
       this.activeSessions.delete(sessionKey);
       this.runningCount--;
@@ -804,11 +811,11 @@ class IMChannelRouter {
 
       const sessionKey = next.sessionKey;
       if (this.activeSessions.has(sessionKey)) {
-        this.enqueueSessionMessage(sessionKey, next.message, channel, authResult.capability);
+        this.enqueueSessionMessage(sessionKey, next.message, channel, authResult.capability, authResult.senderInAllowlist);
         continue;
       }
 
-      this.startMessageRun(next.message, channel, authResult.capability, sessionKey);
+      this.startMessageRun(next.message, channel, authResult.capability, authResult.senderInAllowlist, sessionKey);
       return;
     }
   }

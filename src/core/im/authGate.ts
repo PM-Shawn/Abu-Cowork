@@ -5,6 +5,10 @@
  * 1. config.allowedUsers is non-empty AND user not in list → denied
  * 2. config.capability === 'full' AND user not in allowedUsers → downgrade to safe_tools
  * 3. Otherwise → use config.capability
+ *
+ * The same check also says whether the sender is in a non-empty allowedUsers
+ * list. That is the channel's mark of a trusted sender: an empty list lets
+ * everyone in, so it marks nobody.
  */
 
 import type { IMChannel, IMCapabilityLevel } from '../../types/imChannel';
@@ -19,7 +23,17 @@ import { getReadOnlyRunToolAllowlist, getSafeRunToolAllowlist } from '../permiss
 import { TOOL_NAMES } from '../tools/toolNames';
 
 export type AuthResult =
-  | { allowed: true; capability: IMCapabilityLevel }
+  | {
+      allowed: true;
+      capability: IMCapabilityLevel;
+      /**
+       * True only when `allowedUsers` is non-empty and names the sender. With
+       * an empty list anyone may use the channel, so nobody is marked. Gates
+       * what only the machine owner's trusted contacts may reach: `full`
+       * capability, and the text of past conversations (`recall`).
+       */
+      senderInAllowlist: boolean;
+    }
   | { allowed: false; reason: string };
 
 /**
@@ -29,18 +43,20 @@ export function resolveCapability(
   userId: string,
   channel: IMChannel,
 ): AuthResult {
+  const senderInAllowlist = channel.allowedUsers.includes(userId);
+
   // 1. Whitelist check (if configured)
-  if (channel.allowedUsers.length > 0 && !channel.allowedUsers.includes(userId)) {
+  if (channel.allowedUsers.length > 0 && !senderInAllowlist) {
     return { allowed: false, reason: 'User not in whitelist' };
   }
 
   // 2. Full capability requires explicit whitelist
-  if (channel.capability === 'full' && !channel.allowedUsers.includes(userId)) {
-    return { allowed: true, capability: 'safe_tools' };
+  if (channel.capability === 'full' && !senderInAllowlist) {
+    return { allowed: true, capability: 'safe_tools', senderInAllowlist };
   }
 
   // 3. Use configured capability
-  return { allowed: true, capability: channel.capability };
+  return { allowed: true, capability: channel.capability, senderInAllowlist };
 }
 
 /**

@@ -7,6 +7,7 @@ import { formatCommandResult } from '@/core/tools/definitions/commandTools';
 import type { ToolDefinition, ToolExecutionContext } from '@/types';
 import type { DaemonChannel, DaemonResult } from '../daemonChannel';
 import { ENV_WORKSPACE, isEnvPath, type EnvFiles } from './envFiles';
+import { boundCommandOutput } from './outputBounds';
 
 type Daemon = Pick<DaemonChannel, 'request'>;
 
@@ -16,6 +17,8 @@ export const commandInput = z.strictObject({
     .refine(value => isEnvPath(value) && !value.includes('\0'), 'Invalid command directory'),
   timeout: z.number().default(30),
   background: z.boolean().optional(),
+  /** The step title a person reads; it stays in the recorded call and the command never sees it. */
+  purpose: z.string().optional(),
 });
 
 function commandOptions(input: Record<string, unknown>, toolUseId: string) {
@@ -29,7 +32,8 @@ export async function runEnvCommand(env: EnvFiles, input: Record<string, unknown
   const result = await env.exec(options.cmd, options);
   const stderr = [result.stderr, result.timedOut ? `Command timed out after ${options.timeoutMs / 1000} seconds` : '',
     result.truncated ? 'Output was truncated' : ''].filter(Boolean).join('\n');
-  return formatCommandResult({ stdout: result.stdout, stderr, code: result.exitCode ?? -1 }, context);
+  const bounded = boundCommandOutput(result.stdout.trim(), stderr.trim());
+  return formatCommandResult({ ...bounded, code: result.exitCode ?? -1 }, context);
 }
 
 export async function startEnvJob(daemon: Daemon, input: Record<string, unknown>, toolUseId: string) {

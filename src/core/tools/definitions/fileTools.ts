@@ -1,7 +1,7 @@
 import { readTextFile, readFile as readBinFile, writeTextFile, readDir, exists, stat } from '../fsBridge';
 import { invoke } from '@tauri-apps/api/core';
-import type { ToolDefinition, ToolExecutionContext, ToolResult, ToolResultContent } from '../../../types';
-import { withDeviceReadAccess, type ReadFileAccess } from '@/core/tools/fileOperationHost';
+import type { ToolDefinition, ToolResult, ToolResultContent } from '../../../types';
+import { DEVICE_READ_MAX_BYTES, type ReadFileContext } from '@/core/tools/fileOperationHost';
 import { isWindows } from '../../../utils/platform';
 import { ensureParentDir, normalizeSeparators } from '../../../utils/pathUtils';
 import { isSandboxEnabled, isNetworkIsolationEnabled } from '../../sandbox/config';
@@ -19,7 +19,8 @@ import {
   similarityScore,
   type CommandOutput,
 } from '../helpers/toolHelpers';
-import { invokeTaskCommand, isTaskCommandAbortedError } from '../helpers/scopedCommand';
+import { invokeTaskCommand } from '../helpers/scopedCommand';
+import { withDocumentReading, type BaseReadFileTool } from '../fileRead';
 import { TOOL_NAMES } from '../toolNames';
 import { getI18n, format } from '../../../i18n';
 import { bindWorkspaceFromWrite } from '../../agent/defaultWorkspace';
@@ -94,15 +95,13 @@ const MAX_TEXT_READ_SIZE = 256 * 1024; // 256 KB
 /** Default number of lines to read when file exceeds size limit. */
 const DEFAULT_LINE_LIMIT = 2000;
 
-// Python source read by pdfplumber strategy. The file path is passed as
-// argv[1] — never via string interpolation — so any characters in the path
-// (quotes, $(...), backticks) cannot be parsed as Python or shell code.
-const PDFPLUMBER_SCRIPT = `import sys, pdfplumber
-pdf = pdfplumber.open(sys.argv[1])
-print(chr(10).join((p.extract_text() or '') for p in pdf.pages))
-pdf.close()`;
-
-export const readFileTool: ToolDefinition = {
+/**
+ * read_file's own code. On the computer `fileRead/` wraps it: it reads the kinds of
+ * file it knows (its index.ts lists them), sets the description and adds its own
+ * parameters. A cloud task uses this definition as it is: its environment extracts
+ * the text of a document, and its description says only what a cloud task can read.
+ */
+export const baseReadFileTool: BaseReadFileTool = {
   name: TOOL_NAMES.READ_FILE,
   description: 'Read file contents. Supports text files, images (png/jpg/gif/webp — returns visual content), PDFs (text extraction), Office documents (.docx/.xlsx/.pptx — text extraction), and archives (.zip/.tar.gz — lists contents). Text files support offset (start line) and limit (line count) parameters for paginated reading.',
   inputSchema: {
@@ -114,13 +113,14 @@ export const readFileTool: ToolDefinition = {
     },
     required: ['path'],
   },
-  execute: (input, context) => context?.remoteDeviceRead && !context.files
-    ? withDeviceReadAccess(input.path as string, context.abortSignal, files => readFileContent(input, context, files))
-    : readFileContent(input, context, context?.files),
+  execute: readFileContent,
   isConcurrencySafe: true,
 };
 
-async function readFileContent(input: Record<string, unknown>, context?: ToolExecutionContext, files?: ReadFileAccess): Promise<ToolResult> {
+export const readFileTool: ToolDefinition = withDocumentReading(baseReadFileTool);
+
+async function readFileContent(input: Record<string, unknown>, context?: ReadFileContext): Promise<ToolResult> {
+    const files = context?.files;
     const io = files ?? { readFile: readBinFile, readTextFile, stat, exists };
     const filePath = input.path as string;
     const ext = getFileExtension(filePath);
@@ -152,7 +152,7 @@ async function readFileContent(input: Record<string, unknown>, context?: ToolExe
         return `Error reading file: File not found: ${filePath}`;
       }
 
-      if (context?.remoteDeviceRead && (await io.stat(filePath)).size > 50 * 1024 * 1024) {
+      if (context?.remoteDeviceRead && (await io.stat(filePath)).size > DEVICE_READ_MAX_BYTES) {
         return `Error: ${getI18n().cloudRun.deviceFileTooLarge}`;
       }
 
@@ -186,65 +186,21 @@ async function readFileContent(input: Record<string, unknown>, context?: ToolExe
 
       versionBefore = await fileVersionOf(filePath, io);
 
-      // --- PDF files: extract text ---
-      if (ext === '.pdf') {
-        if (files) {
-          const output = await files.runProcessor(filePath, isWindows() ? 'python' : 'python3',
-            ['-c', PDFPLUMBER_SCRIPT, null]);
-          return await documentText(output.code === 0 ? output.stdout : `Error reading PDF file: ${output.stderr}`);
-        }
-        // Strategy 1: pdftotext (macOS/Linux — fast, native)
-        if (!isWindows()) {
-          let extracted: string | undefined;
-          try {
-            const output = await invokeTaskCommand<CommandOutput>('run_argv_command', {
-              program: 'pdftotext',
-              args: [filePath, '-'],
-              timeout: 30,
-            }, context, { commandIdPrefix: 'read-pdf' });
-            if (output.code === 0 && output.stdout.trim()) {
-              extracted = output.stdout;
-            }
-          } catch (err) {
-            if (isTaskCommandAbortedError(err)) return 'Error reading file: PDF extraction was aborted.';
-            /* fall through to Python */
-          }
-          if (extracted !== undefined) return await documentText(extracted);
-        }
-
-        // Strategy 2: Python pdfplumber (cross-platform)
-        let extracted: string | undefined;
-        try {
-          const pyBin = isWindows() ? 'python' : 'python3';
-          const output = await invokeTaskCommand<CommandOutput>('run_argv_command', {
-            program: pyBin,
-            args: ['-c', PDFPLUMBER_SCRIPT, filePath],
-            timeout: 30,
-          }, context, { commandIdPrefix: 'read-pdf' });
-          if (output.code === 0 && output.stdout.trim()) {
-            extracted = output.stdout;
-          }
-        } catch (err) {
-          if (isTaskCommandAbortedError(err)) return 'Error reading file: PDF extraction was aborted.';
-          /* fall through to hint */
-        }
-        if (extracted !== undefined) return await documentText(extracted);
-
-        // Strategy 3: User hint
-        return isWindows()
-          ? 'Error: Cannot read PDF as text. Please install Python and run: pip install pdfplumber'
-          : 'Error: Cannot read PDF as text. Install pdftotext (brew install poppler) or: pip3 install pdfplumber';
+      // --- PDF files in a cloud task: the environment extracts the text ---
+      if (ext === '.pdf' && files) {
+        const output = await files.runProcessor(filePath, 'pdftotext', [null, '-']);
+        return await documentText(output.code === 0 ? output.stdout : `Error reading PDF file: ${output.stderr}`);
       }
 
       // --- Office documents: extract text via Python ---
       if (OFFICE_EXTENSIONS.has(ext)) {
-        return await documentText(await extractOfficeText(filePath, ext, context, files));
+        return await documentText(await extractOfficeText(filePath, ext, context));
       }
 
       // --- Archives: list contents ---
       if (ARCHIVE_EXTENSIONS.has(ext) || filePath.endsWith('.tar.gz')) {
         const archiveExt = filePath.endsWith('.tar.gz') ? '.tar.gz' : ext;
-        return await documentText(await listArchiveContents(filePath, archiveExt, context, files));
+        return await documentText(await listArchiveContents(filePath, archiveExt, context));
       }
 
       // --- Text files: read as UTF-8 with size gating and pagination ---
@@ -431,7 +387,7 @@ export function fileBusyMessage(error: unknown, path: string): string | null {
 
 export const editFileTool: ToolDefinition = {
   name: TOOL_NAMES.EDIT_FILE,
-  description: 'Edit a file via exact-match replacement. Use for partial file edits; safer than write_file. old_content must exactly match the text in the file, including whitespace and indentation.',
+  description: 'Edit a file via exact-match replacement. Use for partial file edits; safer than write_file. Read the file first (unless you created or edited it earlier in this session), then copy old_content from it verbatim: it must exactly match the text in the file, including whitespace and indentation.',
   descriptionByFamily: {
     gpt: 'Replace one block of text in an existing file. Read the file first, then copy old_content from it verbatim: the same lines, the same indentation, the same blank lines. Include enough surrounding lines for old_content to occur once in the file; a block that occurs twice is rejected. new_content is inserted in its place exactly as given. For a file that does not exist yet use write_file; for more than one change to a file make one call per change.',
   },

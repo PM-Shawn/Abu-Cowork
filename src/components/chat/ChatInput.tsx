@@ -38,7 +38,7 @@ import { canSendImageDraft } from '@/core/media/imageDraft';
 import type { ImageEditDraft } from '@/types/media';
 import { isImeComposing, resolveEnterAction } from '@/components/chat/composerKeys';
 import { isMacOS } from '@/utils/platform';
-import { enqueueUserInput } from '@/core/agent/userInputQueue';
+import { sendWhileRunning } from '@/components/chat/sendWhileRunning';
 import { parseGoalCommand } from '@/core/goal/goalCommand';
 import { requestDispatchInput } from '@/core/agent/dispatchCancel';
 import { useTaskExecutionStore } from '@/stores/taskExecutionStore';
@@ -1926,7 +1926,8 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
 
     // Mid-task input: if agent is running, stage the message in the queue
     // strip above the composer (cancellable) instead of starting a new loop.
-    // It becomes a transcript bubble only when the loop drains it.
+    // Plain text steers the running task: it becomes a transcript bubble at
+    // the step the task reads it (sendWhileRunning.ts).
     const hasRuntimeAttachments = images.length > 0;
     const canQueueLocally = !activeConvIsCloud && !activeConv?.readOnly;
     if (canQueueLocally && isRunning && hasRuntimeAttachments) {
@@ -1951,7 +1952,7 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
         resetInput();
         return;
       }
-      enqueueUserInput(activeConv.id, message);
+      sendWhileRunning(activeConv.id, message);
       resetInput();
       return;
     }
@@ -1972,7 +1973,7 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
         return;
       }
       if (canQueueLocally && activeConv?.id && message && !hasRuntimeAttachments) {
-        enqueueUserInput(activeConv.id, message);
+        sendWhileRunning(activeConv.id, message);
         resetInput();
         return;
       }

@@ -3,6 +3,7 @@ import { desktopOrchestrationResources } from './desktopOrchestrationResources';
 import { routeInput, buildSystemPromptSections } from './orchestrator';
 
 export type { PrecomputedOrchestration } from './entryOrchestrationCore';
+export { SKILL_SCAN_WAIT_MS } from './entryOrchestrationCore';
 
 type PrecomputeOrchestration = ReturnType<typeof createEntryOrchestration>;
 

@@ -50,7 +50,7 @@ function waitHint(item: CloudConversationState, snapshot: CloudSnapshot, cloud: 
   if (item.pendingResponse === 'offline' || (item.serverId && item.listRevision !== snapshot.revision)) return cloud.waitReading;
 }
 
-function approvalAction(toolName: string, locale: string, cloud: TranslationDict['cloud']) {
+function approvalAction(toolName: string, locale: string, { cloud, task }: Pick<TranslationDict, 'cloud' | 'task'>) {
   const device = deviceToolLabel(toolName, locale);
   if (device) return device;
   const tool = parseMCPToolName(toolName);
@@ -62,7 +62,8 @@ function approvalAction(toolName: string, locale: string, cloud: TranslationDict
     return cloud.externalAction;
   }
   const { label } = getToolLabel(toolName, {}, locale);
-  return label.includes(toolName) ? cloud.externalAction : label;
+  // A tool with no name of its own is a step of some outside service.
+  return label === task.toolFallback ? cloud.externalAction : label;
 }
 
 function TechnicalText({ value, scrollable }: { value: string; scrollable?: boolean }) {
@@ -231,7 +232,7 @@ export default function CloudTaskWait({ conversation, kind, id, revision, detail
     add(detail.cwd ?? detail.workspacePath ?? detail.folder, t.cloud.approvalFolder);
     if (toolName === 'read_device_file' && summary !== toolName) add(summary, t.cloud.approvalPath);
     const action = text(summary) && summary !== toolName && summary !== 'approval' && summary !== reason && !fields.has(summary)
-      ? summary : text(toolName) && !text(command) ? approvalAction(toolName, locale, t.cloud) : undefined;
+      ? summary : text(toolName) && !text(command) ? approvalAction(toolName, locale, t) : undefined;
     const warning = text(reason) && reason !== toolName && !fields.has(reason) ? reason
       : detail.overwrite === true ? t.cloud.approvalOverwrite
       : toolName === TOOL_NAMES.DELETE_FILE ? t.cloud.approvalDelete

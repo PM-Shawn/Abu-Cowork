@@ -36,13 +36,13 @@ describe('resolveCapability', () => {
   it('empty whitelist → allow everyone at configured level', () => {
     const channel = makeChannel({ capability: 'read_tools', allowedUsers: [] });
     const result = resolveCapability('any_user', channel);
-    expect(result).toEqual({ allowed: true, capability: 'read_tools' });
+    expect(result).toEqual({ allowed: true, capability: 'read_tools', senderInAllowlist: false });
   });
 
   it('user in whitelist → allowed', () => {
     const channel = makeChannel({ allowedUsers: ['u1', 'u2'] });
     const result = resolveCapability('u1', channel);
-    expect(result.allowed).toBe(true);
+    expect(result).toEqual({ allowed: true, capability: 'safe_tools', senderInAllowlist: true });
   });
 
   it('user NOT in whitelist → denied', () => {
@@ -54,19 +54,31 @@ describe('resolveCapability', () => {
   it('full capability + user not in whitelist → downgrade to safe_tools', () => {
     const channel = makeChannel({ capability: 'full', allowedUsers: [] });
     const result = resolveCapability('any_user', channel);
-    expect(result).toEqual({ allowed: true, capability: 'safe_tools' });
+    expect(result).toEqual({ allowed: true, capability: 'safe_tools', senderInAllowlist: false });
   });
 
   it('full capability + user in whitelist → full', () => {
     const channel = makeChannel({ capability: 'full', allowedUsers: ['trusted_user'] });
     const result = resolveCapability('trusted_user', channel);
-    expect(result).toEqual({ allowed: true, capability: 'full' });
+    expect(result).toEqual({ allowed: true, capability: 'full', senderInAllowlist: true });
   });
 
   it('chat_only → allowed with chat_only', () => {
     const channel = makeChannel({ capability: 'chat_only' });
     const result = resolveCapability('user1', channel);
-    expect(result).toEqual({ allowed: true, capability: 'chat_only' });
+    expect(result).toEqual({ allowed: true, capability: 'chat_only', senderInAllowlist: false });
+  });
+
+  // An empty allowlist lets everyone use the channel, so it marks nobody as trusted:
+  // the default channel (safe_tools, empty allowlist) must not open past conversations.
+  it.each(['chat_only', 'read_tools', 'safe_tools', 'full'] as const)('empty whitelist marks no sender as in the allowlist at %s', (capability) => {
+    const result = resolveCapability('any_user', makeChannel({ capability, allowedUsers: [] }));
+    expect(result).toMatchObject({ allowed: true, senderInAllowlist: false });
+  });
+
+  it.each(['chat_only', 'read_tools', 'safe_tools', 'full'] as const)('a sender named in a non-empty whitelist is marked at %s', (capability) => {
+    const result = resolveCapability('u1', makeChannel({ capability, allowedUsers: ['u1', 'u2'] }));
+    expect(result).toEqual({ allowed: true, capability, senderInAllowlist: true });
   });
 });
 

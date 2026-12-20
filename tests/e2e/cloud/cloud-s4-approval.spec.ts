@@ -33,6 +33,8 @@ async function requestApproval() {
   await sendMessage(page, title);
   const dialog = page.getByRole('group', { name: '等你确认' });
   await expect(dialog).toContainText(command, { timeout: 90_000 });
+  // The card arrives before the server's list has named its task, with its buttons disabled.
+  await expect(dialog.getByRole('button', { name: '拒绝' })).toBeFocused();
   return { page, dialog, root };
 }
 

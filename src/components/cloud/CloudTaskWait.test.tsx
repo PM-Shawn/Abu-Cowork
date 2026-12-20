@@ -100,6 +100,7 @@ describe('cloud conversation waits', () => {
       <CloudTaskStatus conversationId="local" onRunHere={vi.fn()} />
     </DesignSystemProvider>);
     expect(card()).toHaveTextContent('ls');
+    expect(button('拒绝')).toHaveFocus();
     const reconnect = { ...connected, revision: 2 };
     for (const snapshot of [{ ...connected, status: 'offline' as const }, reconnect]) {
       vi.mocked(cloudConnection.getSnapshot).mockReturnValue(snapshot);
@@ -109,11 +110,13 @@ describe('cloud conversation waits', () => {
       expect(card()).toHaveTextContent('ls');
       expect(button('拒绝')).toBeDisabled();
       expect(button('允许这一次')).toBeDisabled();
+      expect(card()).toHaveFocus();
       expect(screen.getByTestId('cloud-needs-action-section')).toHaveTextContent('Report');
     }
     expect(cloudConnection.call).not.toHaveBeenCalled();
     act(() => state().setConversations(items, reconnect));
     expect(button('拒绝')).toBeEnabled();
+    expect(button('拒绝')).toHaveFocus();
     fireEvent.keyDown(button('拒绝'), { key: 'Escape', code: 'Escape' });
     await act(async () => { await vi.advanceTimersByTimeAsync(0); });
     expect(cloudConnection.call).not.toHaveBeenCalled();

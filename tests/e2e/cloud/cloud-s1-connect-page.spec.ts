@@ -104,6 +104,8 @@ test.describe('S1 安装服务器并连接', () => {
     // The page asks nothing but the address and the code: no server password.
     await pairWithOwnAddress(page, server);
     await expect(dialog.getByRole('heading', { name: '要带到云端的东西' })).toBeVisible({ timeout: READY_TIMEOUT });
+    // 「连接」 has left with its step: the focus stays in this window, not in the settings window behind it.
+    await expect(dialog).toBeFocused();
     await expect(dialog.getByRole('textbox')).toHaveCount(0);
     const devices = server.abu('devices', 'list').trim().split('\n');
     expect(devices).toHaveLength(1);

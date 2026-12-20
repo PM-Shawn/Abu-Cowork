@@ -218,6 +218,20 @@ export default function ConnectServerPage({ open, onOpenChange, onFocusUnplaced 
     }
   };
 
+  // The button that connected leaves with its step. The window keeps the focus then, on its own
+  // box: Tab goes on to its first control.
+  const body = useRef<HTMLDivElement>(null);
+  const pairingStep = useRef(false);
+  const listStep = manifest !== null || pendingMigration;
+  useEffect(() => {
+    const left = pairingStep.current && open && listStep;
+    pairingStep.current = open && !listStep;
+    // A window that waits for an approval is not on the page.
+    if (!left || !body.current) return;
+    const box = body.current.closest<HTMLElement>('[role="dialog"]')!;
+    if (!box.contains(document.activeElement)) box.focus();
+  }, [open, listStep]);
+
   const paired = outcome?.kind === 'paired';
   const dirty = !paired && (code.trim() !== '' || address.trim() !== '');
   const migrate = async () => {
@@ -259,6 +273,7 @@ export default function ConnectServerPage({ open, onOpenChange, onFocusUnplaced 
         </Button>
       ) : undefined}
     >
+      <div ref={body}>
       {(manifest || pendingMigration) && snapshot.server?.serverName && (
         <InlineMessage tone="success">{format(t.cloud.connectedTo, { name: snapshot.server.serverName })}</InlineMessage>
       )}
@@ -342,6 +357,7 @@ export default function ConnectServerPage({ open, onOpenChange, onFocusUnplaced 
         </form>
       </div>
       )}
+      </div>
     </Dialog>
   );
 }

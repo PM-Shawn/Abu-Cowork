@@ -58,6 +58,13 @@ function WaitCard({ name, title, description, danger, offline, announce, childre
     const button = node.querySelector<HTMLButtonElement>('[data-wait-focus]')!;
     (button.disabled ? node : button).focus({ focusVisible: true });
   }, []);
+  // Its buttons wait for the server's list: the card keeps the focus for them meanwhile.
+  useEffect(() => {
+    const node = card.current!;
+    if (!node.contains(document.activeElement)) return;
+    const button = node.querySelector<HTMLButtonElement>('[data-wait-focus]')!;
+    (button.disabled ? node : button).focus({ focusVisible: true });
+  }, [offline]);
   return (
     <Settling ref={card} tabIndex={-1} role="group" aria-label={name} settleKey={offline}
       className="space-y-2.5 rounded-panel border border-warning bg-surface px-3.5 py-3 outline-none focus-visible:ring-2 focus-visible:ring-focus">

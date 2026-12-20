@@ -17,7 +17,7 @@ import { grantTaskFolders } from '../env/taskFolders';
 export { autoCopyDevice, setAutoBackup };
 
 export function registerBackupSettings(router: MethodRouter, store: Store): void {
-  type Challenge = { prior: string; priorEnvelope: string; destination: string; nonce: Buffer; expires: number };
+  type Challenge = { prior: string; priorEnvelope: string; destination: string; nonce: Buffer; expires: number; replaced: boolean };
   const challenges = new Map<string, Challenge>();
   router.registerPrepared('backup.setKey', async (params, context) => {
     requireDesktop(context);
@@ -37,24 +37,31 @@ export function registerBackupSettings(router: MethodRouter, store: Store): void
     const prior = getSetting(store, 'backupRecipient');
     const priorEnvelope = getSetting(store, 'backupIdentityFile');
     const destination = sha256(JSON.stringify([recipient, identityFile]));
+    const now = store.now();
+    for (const [id, pending] of challenges) {
+      if (pending.expires <= now) challenges.delete(id);
+    }
     if (prior && 'stage' in params) {
       if (!prepared || prepared.prior !== prior || prepared.priorEnvelope !== priorEnvelope) throw new RpcFailure(RpcErrorCode.requestConflict, 'Backup key changed');
-      challenges.set(device, { prior, priorEnvelope, destination, nonce: prepared.nonce, expires: store.now() + 300_000 });
+      challenges.set(device, { prior, priorEnvelope, destination, nonce: prepared.nonce, expires: now + 300_000, replaced: false });
       return { challenge: prepared.challenge, identityFile: priorEnvelope };
     }
-    if (prior) {
+    if (prior || 'proof' in params) {
       const pending = challenges.get(device);
       challenges.delete(device);
       const proof = Buffer.from(('proof' in params && params.proof) || '', 'base64');
-      if (!pending || pending.prior !== prior || pending.priorEnvelope !== priorEnvelope || pending.destination !== destination ||
-        pending.expires <= store.now() || proof.length !== pending.nonce.length || !timingSafeEqual(proof, pending.nonce)) {
+      if (!pending || pending.destination !== destination || proof.length !== pending.nonce.length || !timingSafeEqual(proof, pending.nonce)) {
         throw new RpcFailure(RpcErrorCode.invalidParams, 'Current backup password proof required');
+      }
+      if (pending.replaced || pending.prior !== prior || pending.priorEnvelope !== priorEnvelope) {
+        throw new RpcFailure(RpcErrorCode.requestConflict, 'Backup key changed');
       }
     }
     setBackupKey(store, recipient, identityFile);
     // The other computers are told once that later backups use the new password.
     if (prior) recordBackupChange(store, 'passphrase', device);
-    challenges.clear();
+    // A valid outstanding proof can explain the conflict, even if the original key returns.
+    for (const pending of challenges.values()) pending.replaced = true;
     return { ok: true as const };
   });
   router.register('backup.autoSet', (params, context) => {

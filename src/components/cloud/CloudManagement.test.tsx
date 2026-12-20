@@ -1,7 +1,11 @@
 // @vitest-environment happy-dom
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { useToastStore } from '@/stores/toastStore';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { useSettingsStore } from '@/stores/settingsStore';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { RpcErrorCode } from '@abu/protocol';
+import { CloudRpcError } from '@/core/cloud/client';
+import offer from '../../../protocol/fixtures/v1/backup.setKey.response.json';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import type { CloudConnection } from '@/core/cloud/connection';
 import { getI18n, setLanguage } from '@/i18n';
@@ -21,7 +25,305 @@ vi.mock('age-encryption', async importOriginal => {
   } };
 });
 
-afterEach(() => { cleanup(); setLanguage('system'); localStorage.clear(); vi.unstubAllGlobals(); vi.useRealTimers(); });
+beforeEach(() => { useSettingsStore.getState().openSystemSettings('cloud'); });
+afterEach(() => {
+  cleanup();
+  useSettingsStore.getState().closeSystemSettings();
+  for (const toast of useToastStore.getState().toasts) useToastStore.getState().removeToast(toast.id);
+  setLanguage('system');
+  localStorage.clear();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+function holdWorker(kind: 'create' | 'unlock' = 'create') {
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const started = vi.fn();
+  let taskDone: Promise<void>;
+  vi.stubGlobal('Worker', class extends BackupKeyWorker {
+    override async postMessage(task: Parameters<BackupKeyWorker['postMessage']>[0]) {
+      if (task.kind !== kind) return super.postMessage(task);
+      started();
+      taskDone = gate.then(() => super.postMessage(task));
+      await taskDone;
+    }
+  });
+  return {
+    started,
+    wait: () => vi.waitFor(() => expect(started).toHaveBeenCalledOnce()),
+    finish: () => act(async () => { release(); await taskDone; }),
+  };
+}
+
+async function openManagement(keySet = false) {
+  vi.useFakeTimers({ now: 1_800_000_000_000 });
+  const server = { serverId: 'server', deviceId: 'computer' };
+  const snapshot = { status: 'connected', server, revision: 1 };
+  const submit = vi.fn(async (params: { stage?: string }) => {
+    if (params.stage && keySet) return offer.result;
+    return { ok: true };
+  });
+  const call = vi.fn(async (method: string, params: { stage?: string }) => {
+    switch (method) {
+      case 'settings.get': return { concurrency: 2, autoBackup: false, autoUpdate: false, backupKeySet: keySet };
+      case 'storage.usage': return { conversations: [], backups: 0, cloudFolders: 0, freeBytes: 100 };
+      case 'update.status': return { state: 'available', toVersion: '1.1' };
+      case 'backup.setKey': return submit(params);
+      default: throw new Error('Unexpected request ' + method);
+    }
+  });
+  const connection = { call, getSnapshot: () => snapshot, onEvent: () => () => {} } as unknown as CloudConnection;
+  const cloud = vi.fn(async (_action: string): Promise<{ ok: true; value: unknown }> => ({ ok: true, value: null }));
+  vi.stubGlobal('__ABU_SHELL__', { cloud });
+  const view = render(<DesignSystemProvider>{null}</DesignSystemProvider>);
+  const show = async () => {
+    await act(async () => {
+      useSettingsStore.getState().openSystemSettings('cloud');
+      view.rerender(<DesignSystemProvider><CloudManagement connection={connection} server={snapshot.server}
+        connected={snapshot.status === 'connected'} revision={snapshot.revision} /></DesignSystemProvider>);
+    });
+  };
+  const close = () => {
+    act(() => useSettingsStore.getState().closeSystemSettings());
+    view.rerender(<DesignSystemProvider>{null}</DesignSystemProvider>);
+  };
+  await show();
+  const m = getI18n().cloud.management;
+  const save = () => {
+    const field = screen.getByLabelText(m.password);
+    fireEvent.change(field, { target: { value: 'replacement password' } });
+    fireEvent.submit(field.closest('form')!);
+  };
+  return { submit, cloud, call, snapshot, close, show, save, m };
+}
+
+function answerPassword(value: string) {
+  const dialog = screen.getByRole('dialog');
+  fireEvent.change(within(dialog).getByLabelText(getI18n().cloud.management.password), { target: { value } });
+  fireEvent.submit(dialog.querySelector('form')!);
+}
+
+describe('backup operations across settings windows', () => {
+  it('ends a change on close and accepts another save if settings reopen during the fade', async () => {
+    const { submit, show, save, m } = await openManagement(true);
+    const worker = holdWorker();
+    save();
+    await worker.wait();
+    act(() => useSettingsStore.getState().closeSystemSettings());
+    await show();
+    await worker.finish();
+    expect(submit).not.toHaveBeenCalled();
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(useToastStore.getState().toasts).toMatchObject([{ title: m.passwordChangeCancelled }]);
+    vi.stubGlobal('Worker', BackupKeyWorker);
+    save();
+    await vi.waitFor(() => expect(screen.getByRole('dialog', { name: m.currentPassword })).toBeVisible());
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: getI18n().common.cancel })); });
+    expect(submit).toHaveBeenCalledOnce();
+  });
+
+  it('keeps Restore busy across windows and blocks a second backup operation', async () => {
+    const { cloud, submit, close, show, save, m } = await openManagement();
+    let finish!: () => void;
+    cloud.mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({ ok: true, value: null }); }));
+    fireEvent.click(screen.getByRole('button', { name: m.restore }));
+    await vi.waitFor(() => expect(cloud).toHaveBeenCalledOnce());
+    close();
+    await show();
+    const restore = screen.getByRole('button', { name: m.restore });
+    expect(restore).toHaveAttribute('aria-disabled', 'true');
+    fireEvent.click(restore);
+    expect(screen.getByLabelText(m.password)).toBeDisabled();
+    save();
+    await act(async () => { finish(); });
+    expect(cloud).toHaveBeenCalledOnce();
+    expect(submit).not.toHaveBeenCalled();
+    expect(restore).not.toHaveAttribute('aria-disabled');
+  });
+
+  it('finishes one direct save across reopening and updates the new window', async () => {
+    const { submit, cloud, close, show, save, m } = await openManagement();
+    const worker = holdWorker();
+    save();
+    await worker.wait();
+    close();
+    await show();
+    const form = screen.getByLabelText(m.password).closest('form')!;
+    const button = within(form).getByRole('button', { name: getI18n().common.save });
+    expect.soft(button).toHaveAttribute('aria-disabled', 'true');
+    expect.soft(screen.getByRole('button', { name: m.restore })).toBeDisabled();
+    save();
+    fireEvent.click(screen.getByRole('button', { name: m.restore }));
+    await worker.finish();
+    expect(cloud).not.toHaveBeenCalled();
+    expect(worker.started).toHaveBeenCalledOnce();
+    expect(submit).toHaveBeenCalledOnce();
+    expect(screen.getByText(m.passwordSet)).toBeVisible();
+    expect(useToastStore.getState().toasts).toMatchObject([{ title: m.passwordSaved }]);
+  });
+
+  it.each(['change', 'manual', 'automatic'] as const)('stops %s before the first request when settings close during calculation', async kind => {
+    setLanguage('zh-CN');
+    const { submit, cloud, close, m, save } = await openManagement(kind === 'change');
+    const worker = holdWorker();
+    const toast = vi.fn();
+    const unsubscribe = useToastStore.subscribe(toast);
+    if (kind === 'change') save();
+    else {
+      fireEvent.click(kind === 'manual' ? screen.getByRole('button', { name: m.createBackup }) : screen.getByRole('switch', { name: m.autoBackup }));
+      answerPassword('replacement password');
+    }
+    await worker.wait();
+    close();
+    await worker.finish();
+    unsubscribe();
+    expect.soft(submit).not.toHaveBeenCalled();
+    expect.soft(cloud).not.toHaveBeenCalled();
+    expect(toast).toHaveBeenCalledOnce();
+    expect(useToastStore.getState().toasts[0].title).toBe(kind === 'change'
+      ? '备份密码没有更改，可以在「设置 → 云端」里重新更改。'
+      : '备份密码没有设置，可以在「设置 → 云端」里重新设置。');
+  });
+
+  it('reports closing at the current password prompt once and leaves cancellation silent', async () => {
+    const { submit, close, save, m } = await openManagement(true);
+    const toast = vi.fn();
+    const unsubscribe = useToastStore.subscribe(toast);
+    save();
+    await vi.waitFor(() => expect(screen.getByRole('dialog', { name: m.currentPassword })).toBeVisible());
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: getI18n().common.cancel })); });
+    expect(toast).not.toHaveBeenCalled();
+    save();
+    await vi.waitFor(() => expect(screen.getByRole('dialog', { name: m.currentPassword })).toBeVisible());
+    await act(async () => { close(); });
+    unsubscribe();
+    expect(submit).toHaveBeenCalledTimes(2);
+    expect(toast).toHaveBeenCalledOnce();
+    expect(useToastStore.getState().toasts[0].title).toBe('The backup password was not changed. Try again in Settings → Cloud.');
+  });
+
+  it('closes before the first Save without any notification', async () => {
+    const { submit, close, m } = await openManagement();
+    fireEvent.click(screen.getByRole('button', { name: m.createBackup }));
+    await act(async () => { close(); });
+    expect(submit).not.toHaveBeenCalled();
+    expect(useToastStore.getState().toasts).toEqual([]);
+  });
+
+  it.each(['offline', 'reconnected', 'paired elsewhere'] as const)('refuses a save after the connection changed during calculation (%s)', async change => {
+    setLanguage('zh-CN');
+    const { submit, snapshot, save, show, m } = await openManagement();
+    const worker = holdWorker();
+    save();
+    await worker.wait();
+    if (change === 'offline') snapshot.status = 'offline';
+    if (change === 'reconnected') {
+      snapshot.status = 'offline';
+      await show();
+      snapshot.status = 'connected';
+      snapshot.revision++;
+    }
+    if (change === 'paired elsewhere') snapshot.server = { serverId: 'other', deviceId: 'computer' };
+    await show();
+    if (change === 'reconnected') expect.soft(screen.getByRole('button', { name: m.createBackup })).toBeDisabled();
+    await worker.finish();
+    expect.soft(submit).not.toHaveBeenCalled();
+    expect(screen.queryByRole('alert')?.textContent).toBe('备份密码没有保存，请重试。');
+    expect(useToastStore.getState().toasts).toEqual([]);
+  });
+
+  it.each([false, true])('checks the connection before sending proof after closing settings (reconnected: %s)', async reconnect => {
+    const { submit, close, snapshot, save, m } = await openManagement(true);
+    const worker = holdWorker('unlock');
+    save();
+    await vi.waitFor(() => expect(screen.getByRole('dialog')).toBeVisible());
+    answerPassword('old fixture password');
+    await worker.wait();
+    close();
+    if (reconnect) snapshot.revision++;
+    await worker.finish();
+    await vi.waitFor(() => expect(useToastStore.getState().toasts).toMatchObject([{
+      title: reconnect ? 'The backup password could not be changed. Try again.' : m.passwordSaved,
+    }]));
+    expect(submit).toHaveBeenCalledTimes(reconnect ? 1 : 2);
+  });
+});
+
+describe('backup password diagnostics', () => {
+  it.each([
+    ['zh-CN', '任务正在修改文件夹，请稍后重试'],
+    ['en-US', 'A task is changing the folder. Try again later.'],
+  ] as const)('preserves the folder conflict explanation for manual backup in %s', async (locale, message) => {
+    setLanguage(locale);
+    const { cloud, call, m } = await openManagement(true);
+    cloud.mockResolvedValueOnce({ ok: true, value: { path: '/backup', token: 'folder' } });
+    call.mockRejectedValueOnce(new CloudRpcError(RpcErrorCode.requestConflict, '任务正在修改文件夹，请稍后重试'));
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: m.createBackup })); });
+    expect(screen.getByRole('alert').textContent).toBe(message);
+  });
+
+  it.each([
+    ['zh-CN', RpcErrorCode.invalidParams, '验证已经过期，请重新更改备份密码。'],
+    ['en-US', RpcErrorCode.invalidParams, 'Verification expired. Try changing the backup password again.'],
+    ['zh-CN', RpcErrorCode.requestConflict, '备份密码刚刚在另一台设备上更改过。请重新更改，并输入最新的备份密码。'],
+    ['en-US', RpcErrorCode.requestConflict, 'Another device just changed the backup password. Try again using the latest backup password.'],
+  ] as const)('explains a late password proof in %s by code %s', async (locale, code, message) => {
+    setLanguage(locale);
+    const { submit, save } = await openManagement(true);
+    submit.mockResolvedValueOnce(offer.result).mockRejectedValueOnce(new CloudRpcError(code, 'Internal proof diagnostic'));
+    save();
+    await vi.waitFor(() => expect(screen.getByRole('dialog')).toBeVisible());
+    if (code === RpcErrorCode.invalidParams) await act(() => vi.advanceTimersByTimeAsync(300_001));
+    answerPassword('old fixture password');
+    await vi.waitFor(() => expect(screen.getByRole('alert')).toBeVisible());
+    expect(screen.getByRole('alert').textContent).toBe(message);
+    expect(submit).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps a damaged current identity out of the page and console', async () => {
+    const { submit, save, m } = await openManagement(true);
+    const warn = vi.spyOn(console, 'warn');
+    const error = vi.spyOn(console, 'error');
+    submit.mockResolvedValueOnce({ ...offer.result, identityFile: btoa('private identity fragment\n') });
+    save();
+    await vi.waitFor(() => expect(screen.getByRole('dialog')).toBeVisible());
+    answerPassword('old fixture password');
+    await vi.waitFor(() => expect(screen.getByRole('alert')).toBeVisible());
+    expect(screen.getByRole('alert')).toHaveTextContent(m.backupDecryptionFailed);
+    expect(warn).not.toHaveBeenCalled();
+    expect(error).not.toHaveBeenCalled();
+    expect(submit).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ['settings', '云端设置没有保存，请重试。'], ['update', '云端更新失败，请重试。'],
+    ['password', '备份密码没有更改，请重试。'], ['manual', '备份失败，请重试。'],
+    ['automatic', '自动备份设置失败，请重试。'], ['restore', '恢复备份失败，请重试。'],
+  ] as const)('names the failed %s operation and redacts the diagnostic', async (kind, message) => {
+    setLanguage('zh-CN');
+    const { cloud, call, save, m } = await openManagement(true);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const failure = new Error('Internal failure https://example.test/?token=private-value');
+    if (kind === 'settings' || kind === 'update' || kind === 'password') call.mockRejectedValueOnce(failure);
+    else cloud.mockRejectedValueOnce(failure);
+    if (kind === 'password') save();
+    if (kind === 'settings') {
+      const count = screen.getByRole('spinbutton');
+      fireEvent.change(count, { target: { value: '3' } });
+      fireEvent.submit(count.closest('form')!);
+    }
+    if (kind === 'update') fireEvent.click(screen.getByRole('button', { name: m.startUpdate }));
+    if (kind === 'automatic') fireEvent.click(screen.getByRole('switch', { name: m.autoBackup }));
+    if (kind === 'manual') fireEvent.click(screen.getByRole('button', { name: m.createBackup }));
+    if (kind === 'restore') fireEvent.click(screen.getByRole('button', { name: m.restore }));
+    await vi.waitFor(() => expect(screen.getByRole('alert')).toBeVisible());
+    expect(screen.getByRole('alert').textContent).toBe(message);
+    expect(warn).toHaveBeenCalledWith(expect.any(String), expect.stringContaining('Internal failure'));
+    expect(JSON.stringify(warn.mock.calls)).not.toContain('private-value');
+  });
+});
 
 describe('cloud management settings', () => {
   it('shows the local backup date offline even before the first server read', () => {
@@ -53,7 +355,9 @@ describe('cloud management settings', () => {
         default: throw new Error(method);
       }
     });
-    const connection = { call, onEvent: () => () => {} } as unknown as CloudConnection;
+    const connection = { call, onEvent: () => () => {},
+      getSnapshot: () => ({ status: 'connected', revision: 1, server: { serverId: 's', deviceId: 'd' } }),
+    } as unknown as CloudConnection;
     await act(async () => {
       render(<DesignSystemProvider><CloudManagement connection={connection} server={{ serverId: 's', deviceId: 'd' }} revision={1} /></DesignSystemProvider>);
     });
@@ -123,8 +427,11 @@ describe('cloud management settings', () => {
     const save = within(password.closest('form')!).getByRole('button', { name: t.common.save });
     await act(async () => { fireEvent.click(save); });
     await vi.waitFor(() => expect(screen.getByRole('alert').textContent).toBe(t.errorBoundary.appError));
-    expect(save).toBeEnabled();
     expect(save).not.toHaveAttribute('aria-disabled');
+    const cleared = screen.getByLabelText(t.cloud.management.password);
+    expect(cleared).toHaveValue('');
+    fireEvent.change(cleared, { target: { value: 'replacement password' } });
+    expect(save).toBeEnabled();
   });
 
   it('keeps the change button busy and explains a wrong current password', async () => {
@@ -140,7 +447,9 @@ describe('cloud management settings', () => {
         default: throw new Error(method);
       }
     });
-    const connection = { call, onEvent: () => () => {} } as unknown as CloudConnection;
+    const connection = { call, onEvent: () => () => {},
+      getSnapshot: () => ({ status: 'connected', revision: 1, server: { serverId: 's', deviceId: 'd' } }),
+    } as unknown as CloudConnection;
     await act(async () => {
       render(<DesignSystemProvider><CloudManagement connection={connection} server={{ serverId: 's', deviceId: 'd' }} revision={1} /></DesignSystemProvider>);
     });
@@ -155,6 +464,7 @@ describe('cloud management settings', () => {
     fireEvent.submit(dialog.querySelector('form')!);
     await vi.waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(m.wrongPassword));
     expect(change).not.toHaveAttribute('aria-disabled');
+    expect(screen.getByLabelText(m.password)).toHaveValue('');
     expect(call.mock.calls.filter(([method]) => method === 'backup.setKey')).toHaveLength(1);
   });
 

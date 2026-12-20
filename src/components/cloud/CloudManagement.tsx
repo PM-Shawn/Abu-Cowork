@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, useTransition, type ReactNode, type RefObject } from 'react';
-import { events, methods } from '@abu/protocol';
+import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, useTransition, type ReactNode, type RefObject } from 'react';
+import { events, methods, RpcErrorCode } from '@abu/protocol';
 import type { z } from 'zod';
 import { ErrorBoundary } from '@/components/common/ErrorBoundary';
 import { Button, IconButton } from '@/components/ds/button';
@@ -16,15 +16,17 @@ import { lastReadings, rememberReadings } from './cloudSettingsReadings';
 import { TextField } from '@/components/ds/text-field';
 import type { CloudConnection } from '@/core/cloud/connection';
 import { backupCopyDate, configureAutomaticBackup, onBackupCopyChange, restoreSelectedBackup, saveBackupToComputer } from '@/core/cloud/backupCopy';
-import type { PairedServer } from '@/core/cloud/client';
+import { CloudDisconnectedError, CloudRpcError, type PairedServer } from '@/core/cloud/client';
+import { redactFailureText } from '@/core/diagnostic/scrub';
 import { useRowFocus } from '@/components/common/useRowFocus';
 import { NO_CONVERSATION_ROW_FOCUS } from '@/components/sidebar/conversationRowFocus';
 import { useDeleteConversation } from '@/components/sidebar/useDeleteConversation';
 import { serverConversationInCloud } from '@/core/cloud/conversationDeletion';
 import { useHandoffStore } from '@/core/cloud/handoffStore';
-import { format, useI18n } from '@/i18n';
+import { format, getI18n, useI18n } from '@/i18n';
 import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
+import { useSettingsStore } from '@/stores/settingsStore';
 
 /** The attribute of a conversation's row in 占用空间, with the server's id of the conversation. */
 const STORAGE_ROW = 'data-storage-conversation';
@@ -32,7 +34,69 @@ const STORAGE_ROW = 'data-storage-conversation';
 type Settings = z.output<typeof methods['settings.get']['result']>;
 type Usage = z.output<typeof methods['storage.usage']['result']>;
 type Update = z.output<typeof methods['update.status']['result']>;
-type BackupAction = 'password' | 'manual' | 'automatic' | 'restore';
+type BackupAction = 'password' | 'manual' | 'automatic' | 'restore' | 'undo';
+type ManagementAction = BackupAction | 'settings' | 'update';
+type RequestProgress = { window: AbortSignal; password?: 'setup' | 'change'; checkingIdentity: boolean };
+
+// One operation across window and connection lifetimes. Results go to the page currently visible.
+type BackupOperation = { kind: BackupAction; serverId: string; deviceId: string };
+let backupOperation: BackupOperation | undefined;
+const backupListeners = new Set<() => void>();
+function subscribeBackup(listener: () => void) {
+  backupListeners.add(listener);
+  return () => backupListeners.delete(listener);
+}
+function setBackupOperation(operation?: BackupOperation) {
+  backupOperation = operation;
+  for (const listener of backupListeners) listener();
+}
+type BackupResult = { failure: string } | { settings: Partial<Settings>; serverId: string; deviceId: string };
+const backupResults = new Set<(result: BackupResult) => void>();
+function publishBackupResult(result: BackupResult) {
+  if ('failure' in result && !backupResults.size) {
+    useToastStore.getState().addToast({ type: 'error', title: result.failure });
+  }
+  for (const receive of backupResults) receive(result);
+}
+
+function failureMessage(kind: ManagementAction, progress: RequestProgress, error: unknown) {
+  const t = getI18n();
+  const m = t.cloud.management;
+  const reason = error instanceof Error ? error.message : String(error);
+  if ((kind === 'restore' || progress.password) && (error instanceof DOMException || reason === 'Backup key worker failed')) {
+    return t.errorBoundary.appError;
+  }
+  // age and its stream reader can include fragments of identity.age in their diagnostics.
+  if (progress.checkingIdentity) {
+    return reason === "no identity matched any of the file's recipients" ? m.wrongPassword : m.backupDecryptionFailed;
+  }
+  if (progress.password && error instanceof CloudRpcError) {
+    if (error.code === RpcErrorCode.requestConflict) return m.passwordChangedDuringVerification;
+    if (error.code === RpcErrorCode.invalidParams) return m.passwordVerificationExpired;
+  }
+  const reasons = new Map([
+    ['Invalid backup archive', m.invalidBackup],
+    ['Backup archive SHA-256 mismatch', m.backupChecksumFailed],
+    ['digestMismatch', m.backupChecksumFailed],
+    ['Unsupported database schema version', m.backupDatabaseTooNew],
+    ['Database integrity_check failed', m.backupDatabaseInvalid],
+    ['Backup decryption failed', m.backupDecryptionFailed],
+    ['服务器剩余空间不足', m.backupSpaceInsufficient],
+    ['备份或恢复正在进行', m.backupBusy],
+    ['任务正在修改文件夹，请稍后重试', m.backupFolderBusy],
+    [m.restoreReconnect, m.restoreReconnect],
+    [m.restoreUnconfirmed, m.restoreUnconfirmed],
+  ]);
+  const known = reasons.get(reason);
+  if (known) return known;
+  console.warn(`[cloud] ${kind} failed:`, redactFailureText(reason));
+  if (progress.password === 'change') return m.passwordChangeFailed;
+  if (progress.password === 'setup') return m.passwordSaveFailed;
+  return {
+    password: m.passwordSaveFailed, manual: m.backupFailed, automatic: m.autoBackupSettingFailed,
+    restore: m.restoreFailed, undo: m.restoreFailed, settings: m.settingsFailed, update: m.updateFailed,
+  }[kind];
+}
 
 function shownUpdate(update: Update): update is Update & { state: 'available' | 'waitingForTasks' | 'rolledBack' } {
   return update.state === 'available' || update.state === 'waitingForTasks' || update.state === 'rolledBack';
@@ -53,8 +117,8 @@ interface ManagementProps {
 
 export default function CloudManagement({ connected = true, ...props }: ManagementProps & { connected?: boolean }) {
   const { t } = useI18n();
+  const [failure, setFailure] = useState('');
   const [restore, setRestore] = useState<{ message: string }>();
-  // The file may finish closing after a reconnect and the start of another restore.
   const beginRestore = () => {
     const attempt = { message: '' };
     setRestore(attempt);
@@ -71,12 +135,14 @@ export default function CloudManagement({ connected = true, ...props }: Manageme
     </InlineMessage>
   ) : null;
   return <ErrorBoundary key={String(connected)}>
-    <ManagementSections {...props} connected={connected} beginRestore={beginRestore} restoreNotice={notice} />
+    <ManagementSections {...props} connected={connected} beginRestore={beginRestore} restoreNotice={notice}
+      failure={failure} setFailure={setFailure} />
   </ErrorBoundary>;
 }
 
-function ManagementSections({ connection, server, connected, revision, restoreFocus, beginRestore, restoreNotice }: ManagementProps & {
+function ManagementSections({ connection, server, connected, revision, restoreFocus, beginRestore, restoreNotice, failure, setFailure }: ManagementProps & {
   connected: boolean;
+  failure: string; setFailure: (message: string) => void;
   beginRestore: () => (message: string) => void; restoreNotice: ReactNode;
 }) {
   const { t, locale } = useI18n();
@@ -112,13 +178,14 @@ function ManagementSections({ connection, server, connected, revision, restoreFo
   const remaining = (length: number) => length > 0 && length < 12 && (
     <p role="status" className="mt-1 text-caption text-label-secondary">{format(m.passwordRemaining, { count: 12 - length })}</p>
   );
-  const [failure, setFailure] = useState('');
   const resolvePrompt = useRef<(value: string | null) => void>(undefined);
   const requesting = useRef(false);
-  const [working, setWorking] = useState<BackupAction | 'other'>();
+  const [otherWork, setOtherWork] = useState(false);
+  const operation = useSyncExternalStore(subscribeBackup, () => backupOperation);
+  const working = operation?.serverId === server.serverId && operation.deviceId === server.deviceId ? operation.kind : undefined;
   const localBackup = useSyncExternalStore(onBackupCopyChange, () => backupCopyDate(server));
   const [loading, startTransition] = useTransition();
-  const busy = !connected || working !== undefined || loading;
+  const busy = !connected || !!operation || otherWork || loading;
   const backupControl = (kind: BackupAction, unavailable = false) => ({
     busy: working === kind,
     disabled: working !== kind && (busy || unavailable),
@@ -142,47 +209,68 @@ function ManagementSections({ connection, server, connected, revision, restoreFo
   const deletingRef = useRef(false);
   const usageRef = useRef(usage);
   const shown = useRef(true);
+  const settingsWindow = useRef<AbortController>(undefined);
+  const settingsDuringRead = useRef<Partial<Settings>>({});
   useEffect(() => { usageRef.current = usage; });
   useEffect(() => {
     shown.current = true;
     return () => { shown.current = false; };
   }, []);
-  const request = async (action: (onIdentityCheck: (active: boolean) => void) => Promise<void>, kind: BackupAction | 'other' = 'other') => {
-    if (busy || requesting.current) return;
+  useLayoutEffect(() => {
+    const receive = (result: BackupResult) => {
+      if ('failure' in result) setFailure(result.failure);
+      else if (result.serverId === server.serverId && result.deviceId === server.deviceId) {
+        Object.assign(settingsDuringRead.current, result.settings);
+        setSettings(previous => previous && { ...previous, ...result.settings });
+      }
+    };
+    // A window can reopen before its fade ends, with the same components still mounted.
+    const enter = () => {
+      settingsWindow.current = new AbortController();
+      backupResults.add(receive);
+    };
+    const leave = () => {
+      settingsWindow.current?.abort();
+      settingsWindow.current = undefined;
+      backupResults.delete(receive);
+      resolvePrompt.current?.(null);
+      resolvePrompt.current = undefined;
+    };
+    enter();
+    const unsubscribe = useSettingsStore.subscribe((state, previous) => {
+      if (state.systemSettingsOpen === previous.systemSettingsOpen) return;
+      if (state.systemSettingsOpen) enter();
+      else {
+        leave();
+        setPrompt(undefined);
+        setAnswer('');
+        setPassword('');
+      }
+    });
+    return () => { unsubscribe(); leave(); };
+  }, [connection, server.serverId, server.deviceId, setFailure]);
+  const request = async (kind: ManagementAction, action: (progress: RequestProgress) => Promise<void>) => {
+    if (busy || requesting.current || backupOperation || !settingsWindow.current) return;
+    const progress: RequestProgress = { window: settingsWindow.current.signal, checkingIdentity: false };
     requesting.current = true;
+    const other = kind === 'settings' || kind === 'update';
     try {
-      const reportFailure = kind === 'restore' ? beginRestore() : setFailure;
-      setWorking(kind);
+      const reportFailure = kind === 'restore' ? beginRestore() : other ? setFailure
+        : (failure: string) => publishBackupResult({ failure });
+      if (other) setOtherWork(true);
+      else setBackupOperation({ kind, serverId: server.serverId, deviceId: server.deviceId });
       setFailure('');
-      let checkingIdentity = false;
-      await action(active => { checkingIdentity = active; }).then(undefined, (error: Error) => {
-        if (kind !== 'other' && (error instanceof DOMException || error.message === 'Backup key worker failed')) {
-          reportFailure(t.errorBoundary.appError);
-          return;
-        }
-        // age and its stream reader can include fragments of identity.age in their diagnostics.
-        const wrongPassword = "no identity matched any of the file's recipients";
-        const reason = checkingIdentity && error.message !== wrongPassword ? 'Backup decryption failed' : error.message;
-        const reasons = new Map([
-          [wrongPassword, m.wrongPassword],
-          ['Invalid backup archive', m.invalidBackup],
-          ['Backup archive SHA-256 mismatch', m.backupChecksumFailed],
-          ['digestMismatch', m.backupChecksumFailed],
-          ['Unsupported database schema version', m.backupDatabaseTooNew],
-          ['Database integrity_check failed', m.backupDatabaseInvalid],
-          ['Backup decryption failed', m.backupDecryptionFailed],
-          ['服务器剩余空间不足', m.backupSpaceInsufficient],
-          ['备份或恢复正在进行', m.backupBusy],
-        ]);
-        reportFailure(reasons.get(reason) ?? reason);
+      await action(progress).then(undefined, (error: unknown) => {
+        reportFailure(failureMessage(kind, progress, error));
       });
     } finally {
       requesting.current = false;
-      setWorking(undefined);
+      if (other) setOtherWork(false);
+      else setBackupOperation(undefined);
     }
   };
-  useEffect(() => () => resolvePrompt.current?.(null), [connection, server.serverId]);
-  const askPassword = (kind: NonNullable<typeof prompt>) => new Promise<string | null>(resolve => {
+  const askPassword = (kind: NonNullable<typeof prompt>, progress: RequestProgress) => new Promise<string | null>(resolve => {
+    if (progress.window.aborted) { resolve(null); return; }
     resolvePrompt.current = resolve;
     setAnswer('');
     setPrompt(kind);
@@ -208,6 +296,7 @@ function ManagementSections({ connection, server, connected, revision, restoreFo
     if (!connected) return;
     let active = true;
     let eventUpdate = false;
+    settingsDuringRead.current = {};
     const firstRead = ++usageRead.current;
     const unsubscribe = connection.onEvent(event => {
       if (event.type === 'update.status') {
@@ -224,7 +313,7 @@ function ManagementSections({ connection, server, connected, revision, restoreFo
         connection.call('update.status', {}),
       ]);
       if (!active) return;
-      setSettings(serverSettings);
+      setSettings({ ...serverSettings, ...settingsDuringRead.current });
       setCapacity(String(serverSettings.concurrency));
       useCloudTaskStore.setState({ concurrency: { serverId: server.serverId, revision, limit: serverSettings.concurrency } });
       if (usageRead.current === firstRead) setUsage(disk);
@@ -243,20 +332,47 @@ function ManagementSections({ connection, server, connected, revision, restoreFo
   const startUpdate = async (mode: 'now' | 'whenIdle') => {
     setUpdate(await connection.call('update.start', { mode, clientRequestId: crypto.randomUUID() }));
   };
-  const savePassword = async (value: string) => {
-    const { setComputerBackupPassword } = await import('@/core/cloud/backupKey');
-    const saved = await setComputerBackupPassword(connection, value, () => askPassword('current'));
-    if (saved) {
-      setPassword('');
-      useToastStore.getState().addToast({ type: 'success', title: m.passwordSaved });
-      setSettings(previous => previous && { ...previous, backupKeySet: true });
+  const checkConnection = () => {
+    const current = connection.getSnapshot();
+    if (current.status !== 'connected' || current.revision !== revision ||
+      current.server?.serverId !== server.serverId || current.server.deviceId !== server.deviceId) {
+      throw new CloudDisconnectedError();
     }
-    return saved;
   };
-  const ensureKey = async () => {
-    if (settings?.backupKeySet) return true;
-    const value = await askPassword('create');
-    return value !== null && savePassword(value);
+  const savePassword = async (value: string, progress: RequestProgress, needsFolder: boolean) => {
+    progress.password = settings?.backupKeySet ? 'change' : 'setup';
+    if (!needsFolder) setPassword('');
+    const { setComputerBackupPassword } = await import('@/core/cloud/backupKey');
+    const saved = await setComputerBackupPassword(connection, value, async () => {
+      progress.password = 'change';
+      checkConnection();
+      const old = await askPassword('current', progress);
+      checkConnection();
+      return old;
+    }, {
+      beforeRequest(stage) {
+        checkConnection();
+        return !progress.window.aborted || (!needsFolder && (stage === 'proof' || progress.password === 'setup'));
+      },
+      onIdentityCheck(active) { progress.checkingIdentity = active; },
+    });
+    if (!saved) {
+      if (progress.window.aborted) useToastStore.getState().addToast({
+        type: 'info', title: progress.password === 'change' ? m.passwordChangeCancelled : m.passwordSetupCancelled,
+      });
+      return false;
+    }
+    progress.password = undefined;
+    useToastStore.getState().addToast({ type: 'success', title: m.passwordSaved });
+    publishBackupResult({ serverId: server.serverId, deviceId: server.deviceId, settings: { backupKeySet: true } });
+    return true;
+  };
+  const ensureKey = async (progress: RequestProgress) => {
+    if (settings?.backupKeySet) return !progress.window.aborted;
+    const value = await askPassword('create', progress);
+    if (value === null || !await savePassword(value, progress, true)) return false;
+    checkConnection();
+    return !progress.window.aborted;
   };
   // One delete at a time. The hook asks, by the conversation's name, and the answer acts only on a
   // conversation the list still shows and that is still in the cloud. The list and the free space
@@ -307,7 +423,7 @@ function ManagementSections({ connection, server, connected, revision, restoreFo
         <SettingRow title={m.concurrency} description={m.concurrencyHelp} htmlFor="cloud-concurrency">
           <form className="flex items-center gap-2" onSubmit={event => {
             event.preventDefault();
-            if (validCount) void request(() => saveSettings({ concurrency: Number(capacity) }));
+            if (validCount) void request('settings', () => saveSettings({ concurrency: Number(capacity) }));
           }}>
             <TextField id="cloud-concurrency" type="number" min={1} step={1} value={capacity} disabled={busy}
               className="w-20" onChange={event => { setCapacity(event.target.value); setSaved(false); }} />
@@ -322,26 +438,26 @@ function ManagementSections({ connection, server, connected, revision, restoreFo
           update.state === 'rolledBack' ? update.toVersion : update.error ? m.updateErrors[update.error] : update.toVersion,
           shownUpdate(update) && update.stale ? m.stale : undefined,
         ].filter(Boolean).join(' ')}>
-          {update.state === 'available' && <Button size="sm" variant="secondary" disabled={busy} onClick={() => void request(() => startUpdate('whenIdle'))}>{m.startUpdate}</Button>}
-          {update.state === 'waitingForTasks' && <Button size="sm" variant="secondary" disabled={busy} onClick={() => void request(() => startUpdate('now'))}>{m.now}</Button>}
+          {update.state === 'available' && <Button size="sm" variant="secondary" disabled={busy} onClick={() => void request('update', () => startUpdate('whenIdle'))}>{m.startUpdate}</Button>}
+          {update.state === 'waitingForTasks' && <Button size="sm" variant="secondary" disabled={busy} onClick={() => void request('update', () => startUpdate('now'))}>{m.now}</Button>}
         </SettingRow>}
         {settings && <SettingRow title={m.autoUpdate} htmlFor="cloud-auto-update">
-          <Switch id="cloud-auto-update" checked={settings.autoUpdate} disabled={busy} onCheckedChange={autoUpdate => void request(() => saveSettings({ autoUpdate }))} />
+          <Switch id="cloud-auto-update" checked={settings.autoUpdate} disabled={busy} onCheckedChange={autoUpdate => void request('settings', () => saveSettings({ autoUpdate }))} />
         </SettingRow>}
       </SettingGroup>}
-      {(connected || settings || localBackup !== undefined || restoreNotice) && <SettingGroup title={m.backups}>
+      {(connected || settings || localBackup !== undefined || restoreNotice || failure) && <SettingGroup title={m.backups}>
         <SettingRow title={<span className="inline-flex items-center gap-2">
           <label htmlFor="cloud-backup-password">{m.password}</label>
           {settings?.backupKeySet && <Tag tone="success">{m.passwordSet}</Tag>}
         </span>} description={m.passwordHelp}>
           <form onSubmit={event => {
             event.preventDefault();
-            if (passwordLength >= 12) void request(async () => { await savePassword(password); }, 'password');
+            if (settings && passwordLength >= 12) void request('password', async progress => { await savePassword(password, progress, false); });
           }}>
             <div className="flex items-center gap-2">
-              <SecretField key={String(password.length > 0 && working !== undefined)} id="cloud-backup-password" autoComplete="new-password"
+              <SecretField key={String(working === 'password')} id="cloud-backup-password" autoComplete="new-password"
                 labels={passwordLabels} value={password} onChange={setPassword} disabled={busy} />
-              <Button type="submit" size="sm" variant="secondary" {...backupControl('password', passwordLength < 12)}>
+              <Button type="submit" size="sm" variant="secondary" {...backupControl('password', !settings || passwordLength < 12)}>
                 {settings?.backupKeySet ? m.changePassword : t.common.save}
               </Button>
             </div>
@@ -350,23 +466,23 @@ function ManagementSections({ connection, server, connected, revision, restoreFo
         </SettingRow>
         {failure && <InlineMessage tone="danger">{failure}</InlineMessage>}
         {restoreNotice}
-        <div className="py-3"><Button size="sm" {...backupControl('manual', !settings)} onClick={() => request(async () => {
-          if (await ensureKey()) await saveBackupToComputer(connection, server, m.createBackup);
-        }, 'manual')}>{m.createBackup}</Button></div>
+        <div className="py-3"><Button size="sm" {...backupControl('manual', !settings)} onClick={() => request('manual', async progress => {
+          if (await ensureKey(progress)) await saveBackupToComputer(connection, server, m.createBackup);
+        })}>{m.createBackup}</Button></div>
         {settings && <SettingRow title={m.autoBackup} htmlFor="cloud-auto-backup">
-          <Switch id="cloud-auto-backup" checked={settings.autoBackup} {...backupControl('automatic')} onCheckedChange={enabled => request(async () => {
-            if (enabled && !await ensureKey()) return;
+          <Switch id="cloud-auto-backup" checked={settings.autoBackup} {...backupControl('automatic')} onCheckedChange={enabled => request('automatic', async progress => {
+            if (enabled && !await ensureKey(progress)) return;
             if (await configureAutomaticBackup(connection, server, enabled, m.autoBackup)) {
-              setSettings(previous => previous && { ...previous, autoBackup: enabled });
+              publishBackupResult({ serverId: server.serverId, deviceId: server.deviceId, settings: { autoBackup: enabled } });
             }
-          }, 'automatic')} />
+          })} />
         </SettingRow>}
         {localBackup !== undefined && <p className="py-3 text-ui text-label">{format(m.localBackup, {
           date: new Intl.DateTimeFormat(locale, { month: 'long', day: 'numeric' }).format(localBackup),
         })}</p>}
-        <div className="flex gap-2 py-3"><Button ref={connected ? restoreFocus : undefined} size="sm" {...backupControl('restore')} onClick={() => request(async onIdentityCheck => {
-          await restoreSelectedBackup(connection, server.serverId, () => askPassword('restore'), onIdentityCheck);
-        }, 'restore')}>{m.restore}</Button>{settings?.undoRestoreAt !== undefined && <Button size="sm" disabled={busy} onClick={() => request(async () => {
+        <div className="flex gap-2 py-3"><Button ref={connected ? restoreFocus : undefined} size="sm" {...backupControl('restore')} onClick={() => request('restore', async progress => {
+          await restoreSelectedBackup(connection, server.serverId, () => askPassword('restore', progress), active => { progress.checkingIdentity = active; });
+        })}>{m.restore}</Button>{settings?.undoRestoreAt !== undefined && <Button size="sm" disabled={busy} onClick={() => request('undo', async () => {
           const date = new Intl.DateTimeFormat(locale, { dateStyle: 'long', timeStyle: 'short' }).format(settings.undoRestoreAt);
           if (!await confirm({ title: m.undoRestoreTitle, message: format(m.undoRestoreMessage, { date }), confirmLabel: m.undoRestore })) return;
           await connection.call('backup.undoRestore', { clientRequestId: crypto.randomUUID() });

@@ -4782,6 +4782,17 @@ export interface TranslationDict {
       passwordSet: string;
       changePassword: string;
       passwordSaved: string;
+      passwordChangeCancelled: string;
+      passwordSetupCancelled: string;
+      passwordVerificationExpired: string;
+      passwordChangedDuringVerification: string;
+      passwordSaveFailed: string;
+      passwordChangeFailed: string;
+      backupFailed: string;
+      autoBackupSettingFailed: string;
+      restoreFailed: string;
+      settingsFailed: string;
+      updateFailed: string;
       showPassword: string;
       hidePassword: string;
       wrongPassword: string;
@@ -4792,6 +4803,7 @@ export interface TranslationDict {
       backupDecryptionFailed: string;
       backupSpaceInsufficient: string;
       backupBusy: string;
+      backupFolderBusy: string;
       restoreUnconfirmed: string;
       restoreReconnect: string;
       currentPassword: string;

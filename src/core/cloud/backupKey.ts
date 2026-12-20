@@ -27,17 +27,26 @@ export function unlockBackupIdentity(encryptedIdentity: Uint8Array, password: st
 
 export async function setComputerBackupPassword(
   connection: Pick<CloudClient, 'call'>, password: string, requestOldPassword: () => Promise<string | null>,
+  steps?: {
+    beforeRequest(stage: 'challenge' | 'proof'): boolean;
+    onIdentityCheck(active: boolean): void;
+  },
 ): Promise<boolean> {
   const key = await createBackupKey(password);
+  // The first request installs the key when the server has none.
+  if (steps && !steps.beforeRequest('challenge')) return false;
   const offer = await connection.call('backup.setKey', { ...key, stage: 'challenge', clientRequestId: crypto.randomUUID() });
   if ('ok' in offer) return true;
   const old = await requestOldPassword();
   if (old === null) return false;
+  steps?.onIdentityCheck(true);
   const identity = await unlockBackupIdentity(base64ToUint8Array(offer.identityFile), old);
   const decrypt = new Decrypter();
   decrypt.addIdentity(identity);
   const nonce = await decrypt.decrypt(base64ToUint8Array(offer.challenge));
   if (nonce.length !== 32) throw new Error('Invalid backup key challenge');
+  steps?.onIdentityCheck(false);
+  if (steps && !steps.beforeRequest('proof')) return false;
   const result = await connection.call('backup.setKey', { ...key, proof: uint8ArrayToBase64(nonce), clientRequestId: crypto.randomUUID() });
   if (!('ok' in result)) throw new Error('Missing backup key confirmation');
   return true;

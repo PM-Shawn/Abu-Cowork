@@ -13,8 +13,7 @@ import { readMemoryTool } from './recallSpecs';
 const mockWriteMemory = vi.fn();
 const mockDeleteMemory = vi.fn();
 const mockClearAllMemories = vi.fn();
-const mockScanMemoryFiles = vi.fn();
-const mockReadMemoryFile = vi.fn();
+const mockReadMemory = vi.fn();
 
 vi.mock('../../memdir/write', async importOriginal => ({
   ...await importOriginal<typeof import('../../memdir/write')>(),
@@ -25,8 +24,7 @@ vi.mock('../../memdir/write', async importOriginal => ({
 
 vi.mock('../../memdir/scan', async importOriginal => ({
   ...await importOriginal<typeof import('../../memdir/scan')>(),
-  scanMemoryFiles: (...args: unknown[]) => mockScanMemoryFiles(...args),
-  readMemoryFile: (...args: unknown[]) => mockReadMemoryFile(...args),
+  readMemory: (...args: unknown[]) => mockReadMemory(...args),
 }));
 
 vi.mock('../../../stores/workspaceStore', () => ({
@@ -53,10 +51,9 @@ beforeEach(() => {
   vi.clearAllMocks();
   mockGetPlanMode.mockReturnValue('off');
   mockWriteMemory.mockResolvedValue('newfile.md');
-  mockDeleteMemory.mockResolvedValue(undefined);
+  mockDeleteMemory.mockResolvedValue(true);
   mockClearAllMemories.mockResolvedValue(0);
-  mockScanMemoryFiles.mockResolvedValue([]);
-  mockReadMemoryFile.mockResolvedValue(null);
+  mockReadMemory.mockResolvedValue({ status: 'missing' });
 });
 
 describe('memory files across scopes', () => {
@@ -70,8 +67,7 @@ describe('memory files across scopes', () => {
     const scan = await vi.importActual<typeof import('../../memdir/scan')>('../../memdir/scan');
     mockWriteMemory.mockImplementation(writer.writeMemory);
     mockDeleteMemory.mockImplementation(writer.deleteMemory);
-    mockScanMemoryFiles.mockImplementation(scan.scanMemoryFiles);
-    mockReadMemoryFile.mockImplementation(scan.readMemoryFile);
+    mockReadMemory.mockImplementation(scan.readMemory);
     files = memoryFiles();
     project = await getMemoryDir(context.workspacePath);
     global = await getMemoryDir(null);
@@ -191,7 +187,7 @@ describe('updateMemoryTool — append (default)', () => {
 
 describe('updateMemoryTool — delete', () => {
   it('deletes the named memory', async () => {
-    mockScanMemoryFiles.mockResolvedValue([{ filename: 'user_obsolete.md' }]);
+    mockReadMemory.mockResolvedValue({ status: 'found', header: { filename: 'user_obsolete.md' }, content: 'old' });
     const result = await updateMemoryTool.execute({
       action: 'delete',
       filename: 'user_obsolete.md',
@@ -211,22 +207,8 @@ describe('updateMemoryTool — delete', () => {
 
 describe('updateMemoryTool — edit', () => {
   it('overwrites an existing memory and preserves source/scope', async () => {
-    // Existing memory lives in workspace dir
-    mockScanMemoryFiles
-      .mockResolvedValueOnce([    // workspace scan: has the target
-        {
-          filename: 'user_name.md',
-          filePath: '/test/workspace/.abu/memory/user_name.md',
-          name: '用户名为小包',
-          description: '用户名为小包',
-          type: 'user',
-          source: 'agent_explicit',
-          created: 1000,
-          updated: 2000,
-          accessCount: 0,
-        },
-      ]);
-    mockReadMemoryFile.mockResolvedValueOnce({
+    mockReadMemory.mockResolvedValueOnce({
+      status: 'found',
       header: {
         filename: 'user_name.md',
         filePath: '/test/workspace/.abu/memory/user_name.md',
@@ -259,8 +241,6 @@ describe('updateMemoryTool — edit', () => {
   });
 
   it('returns directive error when filename does not exist', async () => {
-    mockScanMemoryFiles.mockResolvedValue([]); // nothing exists
-
     const result = await updateMemoryTool.execute({
       action: 'edit',
       filename: 'user_ghost.md',
@@ -283,13 +263,6 @@ describe('updateMemoryTool — edit', () => {
   });
 
   it('rejects edit without content', async () => {
-    mockScanMemoryFiles.mockResolvedValue([
-      {
-        filename: 'user_x.md', filePath: '/g/user_x.md', name: 'x', description: 'x',
-        type: 'user', source: 'agent_explicit', created: 0, updated: 0, accessCount: 0,
-      },
-    ]);
-
     const result = await updateMemoryTool.execute({
       action: 'edit',
       filename: 'user_x.md',
@@ -299,18 +272,9 @@ describe('updateMemoryTool — edit', () => {
   });
 
   it('preserves global scope when memory lives in global dir', async () => {
-    // Existing memory lives in global dir (not workspace)
-    mockScanMemoryFiles
-      .mockResolvedValueOnce([]) // workspace scan: empty
-      .mockResolvedValueOnce([    // global scan
-        {
-          filename: 'user_name.md',
-          filePath: '/Users/me/.abu/memory/user_name.md',
-          name: 'old', description: 'old', type: 'user',
-          source: 'auto_flush', created: 1000, updated: 2000, accessCount: 0,
-        },
-      ]);
-    mockReadMemoryFile.mockResolvedValueOnce({
+    mockReadMemory.mockResolvedValueOnce({ status: 'missing' });
+    mockReadMemory.mockResolvedValueOnce({
+      status: 'found',
       header: {
         filename: 'user_name.md', filePath: '/Users/me/.abu/memory/user_name.md',
         name: 'old', description: 'old', type: 'user',

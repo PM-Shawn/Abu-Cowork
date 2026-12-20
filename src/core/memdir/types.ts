@@ -98,23 +98,60 @@ export function formatMemoryIndex(headers: Pick<MemoryHeader, 'filename' | 'desc
   return ['# Memory Index', '', ...lines, ''].join('\n');
 }
 
-/** The persisted memdir format uses flat frontmatter fields. */
-export function parseFrontmatter(text: string): Record<string, string> {
-  const lines = text.split('\n');
-  if (lines[0]?.trim() !== '---') return {};
+export function memoryLine(value: string): string {
+  return value.replace(/[\r\n\u2028\u2029]+/gu, ' ');
+}
 
-  const result: Record<string, string> = {};
-  for (let i = 1; i < Math.min(lines.length, 30); i++) {
+// A separator in a legacy name or description can precede the writer's fixed suffix.
+const writerSuffix = /^type: .*\r?\nsource: .*\r?\ncreated: .*\r?\nupdated: .*\r?\naccessCount: .*\r?\nprivate: .*\r?\n---\r?$/mu;
+
+/** The persisted memdir format uses flat fields. headerEnd points at the closing separator. */
+export function parseMemoryFile(raw: string) {
+  const lines = raw.split('\n');
+  if (lines[0].trim() !== '---') return null;
+  const fields: Record<string, string> = Object.create(null);
+  let headerEnd = lines[0].length + 1;
+  let legacyEnd: number | undefined;
+  for (let i = 1; i < lines.length; i++) {
     const line = lines[i];
-    if (line.trim() === '---') break;
+    if (line.trim() === '---') {
+      if (legacyEnd === undefined && fields.type === undefined && fields.private === undefined) {
+        const tail = writerSuffix.exec(raw.slice(headerEnd));
+        if (tail) legacyEnd = headerEnd + tail.index + tail[0].lastIndexOf('---');
+      }
+      if (legacyEnd === undefined || headerEnd === legacyEnd) {
+        if (!fields.name) return null;
+        return { fields, headerEnd, content: raw.slice(headerEnd + line.length + 1).trim() };
+      }
+    }
     const colonIdx = line.indexOf(':');
     if (colonIdx > 0) {
       const key = line.slice(0, colonIdx).trim();
       const value = line.slice(colonIdx + 1).trim();
-      result[key] = value;
+      if (key === 'private' && !/^(true|yes|1|false|no|0)$/iu.test(value)) return null;
+      fields[key] = value;
     }
+    headerEnd += line.length + 1;
   }
-  return result;
+  return null;
+}
+
+export type ParsedMemory = NonNullable<ReturnType<typeof parseMemoryFile>>;
+
+export function updateMemoryHeader(raw: string, parsed: ParsedMemory,
+  changes: Partial<Pick<MemoryFrontmatter, 'private' | 'description' | 'updated' | 'accessCount'>>) {
+  let header = raw.slice(0, parsed.headerEnd);
+  const newline = header.startsWith('---\r\n') ? '\r\n' : '\n';
+  for (const [key, value] of Object.entries(changes)) {
+    const line = key + ': ' + value;
+    if (parsed.fields[key] === undefined) header = header.replace(/^[^\n]*\n/u, opening => opening + line + newline);
+    else header = header.replace(new RegExp('^[ \\t]*' + key + '[ \\t]*:[^\\r\\n]*', 'gm'), () => line);
+  }
+  return header + raw.slice(parsed.headerEnd);
+}
+
+export function recordMemoryAccess(raw: string, parsed: ParsedMemory, updated: number) {
+  return updateMemoryHeader(raw, parsed, { accessCount: (Number(parsed.fields.accessCount) || 0) + 1, updated });
 }
 
 export function parseBoolField(value: string | undefined): boolean {

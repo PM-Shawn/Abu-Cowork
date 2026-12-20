@@ -99,7 +99,7 @@ describe('findRelevantMemories', () => {
   });
 
   it('excludes private memories from injection', async () => {
-    mockReadDir.mockResolvedValueOnce([
+    mockReadDir.mockResolvedValue([
       { name: 'public.md', isFile: true, isDirectory: false, isSymlink: false },
       { name: 'private.md', isFile: true, isDirectory: false, isSymlink: false },
     ] as Awaited<ReturnType<typeof readDir>>);
@@ -115,7 +115,7 @@ describe('findRelevantMemories', () => {
   });
 
   it('scores name matches higher than description matches', async () => {
-    mockReadDir.mockResolvedValueOnce([
+    mockReadDir.mockResolvedValue([
       { name: 'a.md', isFile: true, isDirectory: false, isSymlink: false },
       { name: 'b.md', isFile: true, isDirectory: false, isSymlink: false },
     ] as Awaited<ReturnType<typeof readDir>>);
@@ -137,7 +137,7 @@ describe('findRelevantMemories', () => {
     // Regression: previously this returned 3 recent memories regardless of
     // query relevance — that fallback fill was injecting 3-5k tokens of
     // unrelated context into every turn. Now gated by hasRecallIntent.
-    mockReadDir.mockResolvedValueOnce([
+    mockReadDir.mockResolvedValue([
       { name: 'old.md', isFile: true, isDirectory: false, isSymlink: false },
       { name: 'new.md', isFile: true, isDirectory: false, isSymlink: false },
     ] as Awaited<ReturnType<typeof readDir>>);
@@ -151,7 +151,7 @@ describe('findRelevantMemories', () => {
   });
 
   it('falls back to recency when no keyword matches but query has recall intent', async () => {
-    mockReadDir.mockResolvedValueOnce([
+    mockReadDir.mockResolvedValue([
       { name: 'old.md', isFile: true, isDirectory: false, isSymlink: false },
       { name: 'new.md', isFile: true, isDirectory: false, isSymlink: false },
     ] as Awaited<ReturnType<typeof readDir>>);
@@ -170,7 +170,7 @@ describe('findRelevantMemories', () => {
 
   it('truncates oversized memory bodies', async () => {
     const big = 'X'.repeat(MAX_PER_MEMORY_BYTES * 2);
-    mockReadDir.mockResolvedValueOnce([
+    mockReadDir.mockResolvedValue([
       { name: 'big.md', isFile: true, isDirectory: false, isSymlink: false },
     ] as Awaited<ReturnType<typeof readDir>>);
     mockReadTextFile
@@ -192,7 +192,7 @@ describe('findRelevantMemories', () => {
       isDirectory: false,
       isSymlink: false,
     }));
-    mockReadDir.mockResolvedValueOnce(entries as Awaited<ReturnType<typeof readDir>>);
+    mockReadDir.mockResolvedValue(entries as Awaited<ReturnType<typeof readDir>>);
     const body = 'Y'.repeat(3000);
     // Once for each scan-time read (header parse), once for each readMemoryFile
     for (let i = 0; i < 10; i++) {

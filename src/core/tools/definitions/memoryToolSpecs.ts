@@ -6,8 +6,9 @@ import { requestUserQuestion } from '../../agent/permissionBridge';
 import { getWorkspaceReader } from '../../agent/ports/workspaceReader';
 import { appendTaskLog, type TaskCategory } from '../../agent/taskLog';
 import type { MemoryType } from '../../memdir/types';
-import { PRIVATE_MEMORY_NAME } from '@/core/memdir/types';
+import { memoryLine, PRIVATE_MEMORY_NAME } from '@/core/memdir/types';
 import { findMemory } from '@/core/memdir/findMemory';
+import { MemoryReadError } from '@/core/memdir/reader';
 import { getI18n, format } from '../../../i18n';
 
 // ── Plan-mode approval (B1) ─────────────────────────────────────────────────
@@ -372,10 +373,11 @@ Keep ordinary user preferences/work habits non-private; description can be more 
         if (!filename) return t.errDeleteNeedsFilename;
         const { deleteMemory } = await import('../../memdir/write');
         const found = await findMemory(filename, workspacePath);
-        if (!found) return format(t.errFilenameNotFound, { filename });
+        if (found.status === 'missing') return format(t.errFilenameNotFound, { filename });
+        if (found.status !== 'found') return t[found.status];
         if (context?.stageMemoryChange) {
           await deleteMemory(filename, found.workspacePath, { stage: context.stageMemoryChange, previous: found.header });
-        } else await deleteMemory(filename, found.workspacePath);
+        } else if (!await deleteMemory(filename, found.workspacePath)) return format(t.errFilenameNotFound, { filename });
         return format(t.memoryDeleted, { filename });
       }
 
@@ -387,20 +389,20 @@ Keep ordinary user preferences/work habits non-private; description can be more 
 
         // Edit: read existing header to preserve type/created if not overridden,
         // then writeMemory with override filename to overwrite the .md file.
-        const { readMemoryFile } = await import('../../memdir/scan');
         const { writeMemory } = await import('../../memdir/write');
         const { ContentSafetyError } = await import('../../safety/contentGuard');
 
         const found = await findMemory(filename, workspacePath);
-        const existingFile = found && await readMemoryFile(found.header.filePath);
-        if (!found || !existingFile) return format(t.errFilenameNotFound, { filename });
-        const existing = existingFile.header;
+        if (found.status === 'missing') return format(t.errFilenameNotFound, { filename });
+        if (found.status !== 'found') return t[found.status];
+        const existing = found.header;
         const type = ((input.type as string) || existing.type) as MemoryType;
         // private: explicit override > existing value
         const isPrivate = typeof input.private === 'boolean' ? (input.private as boolean) : existing.private;
-        // Legacy defaults were prefixes of the body in single-line frontmatter.
-        const oldDefault = (value: string, length: number) =>
-          value === existingFile.content.slice(0, length).split(/\r?\n/, 1)[0].trim();
+        const oldDefault = (value: string, length: number) => {
+          const prefix = found.content.slice(0, length);
+          return value === prefix.split(/[\r\n\u2028\u2029]/u, 1)[0].trim() || value === memoryLine(prefix).trim();
+        };
         const name = (input.name as string) || (isPrivate && oldDefault(existing.name, 40) ? PRIVATE_MEMORY_NAME : existing.name);
         const description = (input.description as string)?.trim() ||
           (isPrivate && !oldDefault(existing.description, 80) ? existing.description : '');
@@ -484,6 +486,7 @@ Keep ordinary user preferences/work habits non-private; description can be more 
         throw err;
       }
     } catch (err) {
+      if (err instanceof MemoryReadError) return t.unreadable;
       return format(t.memoryUpdateError, { error: err instanceof Error ? err.message : String(err) });
     }
   },

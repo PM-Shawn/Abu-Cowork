@@ -4372,6 +4372,8 @@ const enUS: TranslationDict = {
       memoryUpdateError: 'Error updating memory: {error}',
       memoryConflict: 'The memory changed during each attempt. Please try again.',
       errFilenameNotFound: 'Error: filename="{filename}" does not exist. Check the spelling (see <memory-index>), or use action=append to create a new entry.',
+      unreadable: 'Error: Could not read the memory. No changes were made.',
+      invalid: 'Error: The memory file has an invalid format. No changes were made.',
       memoryUpdated: 'Memory updated [{type}]: {name} ({filename}){lock}',
       errAppendContentEmpty: 'Error: content cannot be empty when action=append.',
       memorySaved: 'Memory saved [{type}]: {name} → {filename}{lock}',

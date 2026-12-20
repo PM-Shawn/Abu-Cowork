@@ -150,6 +150,10 @@ export const daemonMethods = {
     }),
     result: z.strictObject({ committed: z.boolean() }),
   },
+  'memory.touch': {
+    params: z.strictObject({ paths: z.array(id).min(1).max(recallLimits.maxResults) }),
+    result: ack,
+  },
   'memory.conversations': {
     params: z.strictObject({
       tokens: z.array(z.string().max(recallLimits.tokenLength)).max(recallLimits.tokens),
@@ -318,7 +322,11 @@ export function parseWorkerParams(method: string, params: unknown): unknown {
   const schemas = methodSchemas.get(method);
   if (!schemas) throw new ProtocolError(`Unknown worker method: ${method}`);
   const parsed = schemas.params.safeParse(params ?? {});
-  if (!parsed.success) throw new ProtocolError(`Invalid params for ${method}`, { cause: parsed.error });
+  if (!parsed.success) {
+    // Validation details can contain literal file data or paths.
+    const storage = method === 'memory.commit' || method === 'memory.touch';
+    throw new ProtocolError(`Invalid params for ${method}`, storage ? undefined : { cause: parsed.error });
+  }
   return parsed.data;
 }
 

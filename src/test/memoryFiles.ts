@@ -13,7 +13,7 @@ export function memoryFiles() {
     .map(path => ({ name: getBaseName(path), isDirectory: false, isFile: true, isSymlink: false })));
   vi.mocked(readTextFile).mockImplementation(async path => {
     const raw = files.get(String(path));
-    if (raw === undefined) throw new Error('Missing file');
+    if (raw === undefined) throw Object.assign(new Error('ENOENT: no such file or directory'), { code: 'ENOENT' });
     return raw;
   });
   vi.mocked(remove).mockImplementation(async path => { files.delete(String(path)); });

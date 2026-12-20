@@ -4374,6 +4374,8 @@ const zhCN: TranslationDict = {
       memoryUpdateError: '更新记忆失败。{error}',
       memoryConflict: '每次尝试时记忆内容都有变化，请重试。',
       errFilenameNotFound: 'Error: filename="{filename}" 不存在。请确认拼写（参考 <memory-index>），或改用 action=append 新写一条。',
+      unreadable: 'Error: 无法读取记忆，没有修改任何内容。',
+      invalid: 'Error: 记忆文件格式无效，没有修改任何内容。',
       memoryUpdated: '已更新记忆 [{type}]: {name} ({filename}){lock}',
       errAppendContentEmpty: '错误：append 时 content 不能为空。',
       memorySaved: '已保存记忆 [{type}]: {name} → {filename}{lock}',

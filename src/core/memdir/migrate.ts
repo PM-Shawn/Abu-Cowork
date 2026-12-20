@@ -23,7 +23,8 @@ import { readTextFile } from '@tauri-apps/plugin-fs';
 import { homeDir } from '@tauri-apps/api/path';
 import { joinPath } from '../../utils/pathUtils';
 import { writeMemory } from './write';
-import { scanMemoryFiles } from './scan';
+import { scanMemory } from './scan';
+import { readableHeaders } from './reader';
 import type { MemoryType, MemorySource } from './types';
 
 let migrated = false;
@@ -158,8 +159,8 @@ export async function migrateMemdirIfNeeded(): Promise<void> {
 
   try {
     // Check if new memdir already has files (skip if so)
-    const existing = await scanMemoryFiles(null);
-    if (existing.length > 0) return;
+    const existing = await scanMemory(null);
+    if (existing.status === 'unreadable' || existing.headers.length || existing.withheld.length) return;
 
     const home = await homeDir();
     let totalMigrated = 0;
@@ -195,8 +196,8 @@ export async function migrateMemdirIfNeeded(): Promise<void> {
 export async function migrateWorkspaceIfNeeded(workspacePath: string): Promise<void> {
   try {
     // Check if already migrated for this workspace
-    const existing = await scanMemoryFiles(workspacePath);
-    if (existing.length > 0) return;
+    const existing = await scanMemory(workspacePath);
+    if (existing.status === 'unreadable' || existing.headers.length || existing.withheld.length) return;
 
     let totalMigrated = 0;
 
@@ -227,10 +228,5 @@ export async function migrateWorkspaceIfNeeded(workspacePath: string): Promise<v
  * Used to determine if migration is needed.
  */
 export async function hasMemdirFiles(workspacePath?: string | null): Promise<boolean> {
-  try {
-    const headers = await scanMemoryFiles(workspacePath);
-    return headers.length > 0;
-  } catch {
-    return false;
-  }
+  return readableHeaders(await scanMemory(workspacePath)).length > 0;
 }

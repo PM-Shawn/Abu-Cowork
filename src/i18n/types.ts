@@ -5222,6 +5222,8 @@ export interface TranslationDict {
       errEditNeedsContent: string;
       /** Error: filename not found. {filename} */
       errFilenameNotFound: string;
+      unreadable: string;
+      invalid: string;
       invalidFilename: string;
       invalidMemoryType: string;
       memoryBlocked: string;

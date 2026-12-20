@@ -1,6 +1,10 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, symlinkSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
-import { readTextFile } from '@tauri-apps/plugin-fs';
+import { createNodeSecretRedactor } from '../worker/hosts/nodeSecretRedactor';
+import { workerOutput } from '../worker/workerOutput';
+import { createDaemonChannel } from '../worker/daemonChannel';
+import { loadMemoryIndex, readMemory } from '../../../sidecar/src/shims/memdirScan';
+import { daemonMethods } from '@abu/protocol/worker';
 import type { RuntimeHost } from '@/core/agent/runtimeHost';
 import { runtimeHostContext } from '../../../sidecar/src/runtimeHostContext';
 import { workerMemoryTools, withMemoryLock } from '../worker/hosts/workerMemory';
@@ -27,6 +31,32 @@ describe('server library', () => {
   });
   afterEach(() => fixture.dispose());
 
+  it('refuses direct reads of linked files and removes withheld targets from the worker index', async () => {
+    const home = join(fixture.store.dataDir, 'home');
+    const folder = join(home, '.abu/memory');
+    writeMemory('bad.md');
+    symlinkSync(join(folder, 'bad.md'), join(folder, 'link.md'));
+    writeFileSync(join(folder, 'MEMORY.md'), 'keep\n- [label](bad.md) private\n- [label](link.md) private');
+    const host = { memoryProjectKey: null, directories: { homeDir: home } } as unknown as RuntimeHost;
+    await runtimeHostContext.run(host, async () => {
+      await expect.soft(readMemory(folder, 'link.md')).rejects.toThrow('Invalid memory file');
+      expect(await loadMemoryIndex(null)).toBe('keep');
+    });
+  });
+
+  it('keeps invalid memory parameters out of worker diagnostics and the rejected error', async () => {
+    const fatal = vi.fn();
+    const write = vi.fn();
+    const channel = createDaemonChannel({ write, fatal });
+    const marker = 'BODY_MARKER ollama';
+    const change = { path: 'memory/ollama.md', content: marker, sha256: null, [marker]: marker };
+    const request = channel.request('memory.commit', { changes: [change] });
+    await expect(request).rejects.toThrow('Invalid params for memory.commit');
+    expect(write).not.toHaveBeenCalled();
+    expect(fatal).toHaveBeenCalledOnce();
+    expect(fatal.mock.calls[0][0].cause).toBeUndefined();
+  });
+
   it.each(['edit', 'delete'])('keeps a desktop %s arriving between a memory read and its access update', async change => {
     vi.useFakeTimers({ toFake: ['Date'], now: fixture.clock() });
     const { store } = fixture;
@@ -50,15 +80,12 @@ describe('server library', () => {
       sha256: createHash('sha256').update(content).digest('hex'),
     });
     let applied: ReturnType<typeof apply> | undefined;
-    vi.mocked(readTextFile).mockImplementation(async file => {
-      const raw = readFileSync(file, 'utf8');
-      applied ??= apply();
-      return raw;
-    });
     const host = { memoryProjectKey: null, directories: { homeDir: home, appDataDir: store.dataDir } } as unknown as RuntimeHost;
     const tools = workerMemoryTools({ request: async (method: string, params: unknown) => {
-      if (method !== 'memory.commit') throw new Error('Unexpected request');
-      return library.commitMemory(null, params as DaemonParams<'memory.commit'>) as never;
+      expect(method).toBe('memory.touch');
+      expect(params).toEqual({ paths: [path] });
+      applied = apply();
+      return library.touchMemory(null, params as DaemonParams<'memory.touch'>) as never;
     } });
     try {
       const read = tools.find(tool => tool.name === 'read_memory')!;
@@ -68,27 +95,70 @@ describe('server library', () => {
       else {
         expect(readFileSync(target, 'utf8')).toContain('new');
         expect(readFileSync(target, 'utf8')).toContain('accessCount: 1');
-        expect(result).toContain('new');
+        expect(result).toContain('old');
       }
     } finally {
-      vi.mocked(readTextFile).mockReset();
       vi.useRealTimers();
     }
   });
 
-  it('returns a memory whose access count keeps conflicting', async () => {
+  it('preserves file data across the worker output boundary and filters other messages', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: fixture.clock() });
     const home = join(fixture.store.dataDir, 'home');
-    writeMemory('note.md');
-    writeFileSync(join(home, '.abu/memory/note.md'), '---\nname: note\naccessCount: 0\n---\nBODY_MARKER');
-    vi.mocked(readTextFile).mockImplementation(async file => readFileSync(file, 'utf8'));
-    let commits = 0;
-    const tools = workerMemoryTools({ request: async () => { commits++; return { committed: false } as never; } });
+    const redactor = createNodeSecretRedactor();
+    redactor.add(['ollama']);
+    const calls: unknown[] = [];
+    const tools = workerMemoryTools({ request: async (method: string, params: unknown) => {
+      const output = workerOutput({ jsonrpc: '2.0', id: 'sq-1', method, params }, redactor);
+      calls.push(output);
+      if (method === 'memory.touch') return library.touchMemory(null, daemonMethods[method].params.parse(output.params)) as never;
+      if (method === 'memory.commit') return library.commitMemory(null, daemonMethods[method].params.parse(output.params)) as never;
+      if (method === 'memory.conversations') return [] as never;
+      throw new Error('Unexpected request');
+    } });
     const host = { memoryProjectKey: null, directories: { homeDir: home, appDataDir: fixture.store.dataDir } } as unknown as RuntimeHost;
+    const call = (name: string, input: Record<string, unknown>) =>
+      runtimeHostContext.run(host, () => tools.find(t => t.name === name)!.execute(input));
     try {
-      const read = tools.find(tool => tool.name === 'read_memory')!;
-      expect(await runtimeHostContext.run(host, () => read.execute({ filename: 'note.md' }))).toContain('BODY_MARKER');
-      expect(commits).toBe(3);
-    } finally { vi.mocked(readTextFile).mockReset(); }
+      const filename = 'project_ollama.md';
+      const file = join(home, '.abu/memory', filename);
+      const body = 'Run the local ollama model\nupdated: 34\naccessCount: 91';
+      await call('update_memory', { name: 'ollama', content: body });
+      expect(readFileSync(file, 'utf8')).toContain(body);
+      const result = await call('read_memory', { filename });
+      expect(result).toContain(body);
+      expect(readFileSync(file, 'utf8')).toContain(body);
+      await call('update_memory', { action: 'edit', filename, content: body + ' edited' });
+      expect(await call('recall', { query: 'local' })).toContain('edited');
+      expect(readFileSync(file, 'utf8')).toContain(body + ' edited');
+      expect(readFileSync(file, 'utf8')).toContain('accessCount: 2');
+      expect(calls).toHaveLength(5);
+      for (const i of [1, 4]) expect(calls[i]).toMatchObject({ method: 'memory.touch', params: { paths: ['memory/' + filename] } });
+      for (const message of [{ method: 'state.save', params: { toolResult: result, model: 'ollama' } },
+        { method: 'run.settled', params: { error: 'ollama' } }, { error: { message: 'ollama' } }]) {
+        const text = JSON.stringify(workerOutput(message, redactor));
+        expect(text).not.toContain('ollama');
+        expect(text).toContain('[REDACTED]');
+      }
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('checks a whole touch batch before writing and skips missing and malformed notes', () => {
+    const folder = join(fixture.store.dataDir, 'home/.abu/memory');
+    writeMemory('bad.md');
+    const raw = '---\nname: note\ndescription: ' + 'a'.repeat(1300) + '\nprivate: YES\n---\naccessCount: 77\n';
+    writeFileSync(join(folder, 'note.md'), raw);
+    const touch = (...paths: string[]) => library.touchMemory(null, { paths });
+    for (const invalid of ['memory/MEMORY.md', 'memory/../memory/note.md', 'projects/other/memory/a.md', 'memory/note.md']) {
+      expect(() => touch('memory/note.md', invalid)).toThrow('Invalid memory path');
+      expect(readFileSync(join(folder, 'note.md'), 'utf8')).toBe(raw);
+    }
+    expect(touch('memory/bad.md', 'memory/missing.md', 'memory/note.md')).toEqual({ ok: true });
+    expect(existsSync(join(folder, 'missing.md'))).toBe(false);
+    expect(readFileSync(join(folder, 'bad.md'), 'utf8')).toBe('A memory written by the cloud worker.');
+    expect(readFileSync(join(folder, 'note.md'), 'utf8')).toContain('accessCount: 1');
+    expect(readFileSync(join(folder, 'MEMORY.md'), 'utf8')).toContain('](note.md) 🔒');
+    expect(library.pull('desk', null).changes).toEqual([expect.objectContaining({ path: 'memory/note.md' })]);
   });
 
   it('commits while the worker holds its lock and registers edits made since the scan', async () => {

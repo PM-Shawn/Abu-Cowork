@@ -2481,6 +2481,7 @@ describe('RunService', () => {
           ['env.job.start', { toolUseId: 'job-2', cmd: ['/bin/sh', '-c', 'echo after-stop'], cwd: '/workspace', maxOutputBytes: 4096 }],
           ['env.job.stop', { jobId: job.jobId }],
           ['memory.commit', { changes: [{ path: 'memory/after-stop.md', sha256: null, content: 'note' }] }],
+          ['memory.touch', { paths: ['memory/after-stop.md'] }],
           ['ops.begin', { toolUseId: 'op-2', toolName: 'abu-browser__click', inputDigest: 'digest-2', userText: 'Click' }],
           ['ops.complete', { opId: op.opId, result: { ok: true } }],
           ['wait.enter', { kind: 'question', toolUseId: 'q-1', detail: { questions: [] } }],

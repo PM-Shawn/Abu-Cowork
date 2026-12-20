@@ -14,6 +14,8 @@ import { createOrchestrator } from '@/core/agent/orchestratorCore';
 import { createEntryOrchestration } from '@/core/agent/entryOrchestrationCore';
 import { runtimeHostContext } from '../../../sidecar/src/runtimeHostContext';
 import { memoryTarget } from '../../../sidecar/src/memoryTarget';
+import { scanMemoryAt } from '../../../sidecar/src/shims/memdirScan';
+import { filterMemoryIndex } from '@/core/memdir/reader';
 import { LEGACY_BUILTIN_MARKER, SKILL_SOURCE_MARKER, decodeSkillFile, SKILL_MANIFESTS } from './skillMount';
 import { ENV_SKILLS_DIR, ENV_WORKSPACE, EnvPathNotFound, isEnvPath, withEnvSkillFiles, type EnvFiles } from './hosts/envFiles';
 
@@ -191,7 +193,8 @@ export async function createWorkerOrchestrationResources(input: WorkerOrchestrat
       const project = workspace && projectKey ? ['projects', projectKey] : [];
       const index = path.join(homeDir, '.abu', ...project, 'memory', 'MEMORY.md');
       if (!memoryTarget(homeDir, projectKey ?? null, index)) throw new Error(`Invalid memory index: ${index}`);
-      return readOptional(index);
+      const content = await readOptional(index);
+      return content && filterMemoryIndex(content, await scanMemoryAt(path.dirname(index)));
     },
     getSessionOutputDir: async () => ENV_WORKSPACE,
     prepareSuggestedWorkspace: async () => ENV_WORKSPACE,

@@ -28,6 +28,26 @@ describe('spawnWorker reply validation', () => {
     await fs.rm(root, { recursive: true, force: true });
   });
 
+  it.each([true, false])('keeps failed memory commits out of errors and logs (invalid params: %s)', async invalid => {
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const marker = 'BODY_MARKER ollama';
+    const params = { changes: [{ path: 'memory/ollama.md', sha256: invalid ? marker : null, content: marker }] };
+    await fs.writeFile(workerPath, `
+      process.stdin.once('data', reply => {
+        process.stderr.write(reply);
+        process.stdin.destroy();
+      });
+      process.stdout.write(JSON.stringify(${JSON.stringify({ jsonrpc: '2.0', id: 'req', method: 'memory.commit', params })}) + '\\n');
+    `);
+    const worker = spawnWorker({
+      workerPath, dataDir: root, resourceDir: root,
+      handler: { async request() { throw new Error(marker); }, notify() {} },
+    });
+    expect(await worker.exited).toBe(0);
+    expect(worker.stderr()).toContain(invalid ? '-32602' : '-32603');
+    expect(worker.stderr() + JSON.stringify(log.mock.calls)).not.toMatch(/BODY_MARKER|ollama/);
+  });
+
   it('fails the worker attempt and logs one redacted line without crashing the daemon when a reply fails schema validation', async () => {
     const unhandled: unknown[] = [];
     const sawUnhandled = Promise.withResolvers<'unhandled'>();

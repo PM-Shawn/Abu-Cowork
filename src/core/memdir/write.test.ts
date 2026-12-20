@@ -31,7 +31,7 @@ beforeEach(() => {
   _resetCachedHome();
   // Default: directory exists but is empty, no existing index
   mockReadDir.mockResolvedValue([]);
-  mockReadTextFile.mockRejectedValue(new Error('not found'));
+  mockReadTextFile.mockRejectedValue(new Error('ENOENT: no such file'));
   mockExists.mockResolvedValue(false);
   // atomic_write_text returns void on success
   mockInvoke.mockResolvedValue(undefined);
@@ -215,6 +215,10 @@ describe('writeMemory', () => {
   });
 });
 
+function listNote(name: string) {
+  mockReadDir.mockResolvedValueOnce([{ name, isDirectory: false, isFile: true, isSymlink: false }]);
+}
+
 describe('touchMemory', () => {
   it('increments accessCount and updates timestamp', async () => {
     const original = `---
@@ -226,6 +230,7 @@ updated: 1000
 Content`;
     mockReadTextFile.mockResolvedValueOnce(original);
 
+    listNote('test.md');
     await touchMemory('/mock/test.md');
 
     const writes = atomicWriteCalls();
@@ -236,14 +241,14 @@ Content`;
   });
 
   it('silently handles missing files', async () => {
-    mockReadTextFile.mockRejectedValueOnce(new Error('not found'));
     await expect(touchMemory('/mock/missing.md')).resolves.toBeUndefined();
   });
 });
 
 describe('deleteMemory', () => {
   it('removes file and updates index', async () => {
-    mockExists.mockResolvedValueOnce(true);
+    listNote('test.md');
+    mockReadTextFile.mockResolvedValueOnce('---\nname: test\n---\ntext');
     mockReadTextFile.mockResolvedValueOnce('# Memory Index\n- [test.md](test.md) — desc\n- [other.md](other.md) — other');
 
     await deleteMemory('test.md', null);
@@ -257,9 +262,8 @@ describe('deleteMemory', () => {
   });
 
   it('handles already-deleted file gracefully', async () => {
-    mockExists.mockResolvedValueOnce(false);
-    mockReadTextFile.mockRejectedValueOnce(new Error('not found'));
-    await expect(deleteMemory('missing.md', null)).resolves.toBeUndefined();
+    await expect(deleteMemory('missing.md', null)).resolves.toBe(false);
+    expect(mockRemove).not.toHaveBeenCalled();
   });
 });
 
@@ -335,6 +339,7 @@ content`;
       .mockResolvedValueOnce(original)
       .mockResolvedValueOnce('# Memory Index\n- [test.md](test.md) — existing\n');
 
+    listNote('test.md');
     await setMemoryPrivate('test.md', true, null);
 
     const writes = atomicWriteCalls();
@@ -356,6 +361,7 @@ content`;
       .mockResolvedValueOnce(original)
       .mockResolvedValueOnce('# Memory Index\n- [legacy.md](legacy.md) — old\n');
 
+    listNote('legacy.md');
     await setMemoryPrivate('legacy.md', true, null);
 
     const writes = atomicWriteCalls();
@@ -378,6 +384,7 @@ content`;
       .mockResolvedValueOnce(original)
       .mockResolvedValueOnce('# Memory Index\n- [pub.md](pub.md) 🔒 — now public\n');
 
+    listNote('pub.md');
     await setMemoryPrivate('pub.md', false, null);
 
     const writes = atomicWriteCalls();
@@ -485,7 +492,7 @@ describe('writeMemory · secret sanitization', () => {
       if (String(p).endsWith('MEMORY.md')) {
         return '# Memory Index\n\n- [模型配置旧档](user_old.md) — 自定义端点,API Key:tp-fak3key0fak3key1xyz\n';
       }
-      throw new Error('not found');
+      throw new Error('ENOENT: no such file');
     });
     await writeMemory({
       name: '模型配置旧档',

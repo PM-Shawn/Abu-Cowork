@@ -304,29 +304,14 @@ export async function extractMemoriesFromConversation(
     for (const mem of extracted.slice(0, 5)) { // max 5 entries per extraction
       if (!mem.name || !mem.content || !mem.type) continue;
 
-      // Handle _replaces: delete the conflicting old entry before writing
-      // the new one. If delete fails (e.g. already gone) we still write the
-      // new entry — best-effort. Skipping the new write would leave the user
-      // worse off than before.
-      if (mem._replaces && typeof mem._replaces === 'string') {
-        try {
-          await deleteMemory(mem._replaces, workspacePath);
-          replaced++;
-          // Log the replaced filename only — mem.name is model-generated and
-          // pre-sanitization, so echoing it here would bypass the redaction
-          // funnel for anything credential-shaped the extractor put in it.
-          console.log(`[Memory] Replaced ${mem._replaces} with a new entry`);
-        } catch (err) {
-          console.warn(`[Memory] Failed to delete ${mem._replaces} (proceeding with new entry):`, err);
-        }
-      }
-
       // Each write is independent: if one entry trips the scanner, skip it
       // and continue with the rest. Auto-extraction is best-effort — we
       // never abort the whole flush on a single bad entry.
       try {
-        await writeMemory({
+        const replaces = typeof mem._replaces === 'string' ? mem._replaces : undefined;
+        const filename = await writeMemory({
           name: mem.name,
+          replaces,
           filename: await publicMemoryFilename(workspacePath, mem.name, mem.type, 'auto_flush'),
           // Empty description → writeMemory derives it from the SANITIZED
           // content. Slicing mem.content here would run before redaction and
@@ -338,6 +323,9 @@ export async function extractMemoriesFromConversation(
           workspacePath,
         });
         written++;
+        if (replaces && replaces !== filename && await deleteMemory(replaces, workspacePath, { publicOnly: true })) {
+          replaced++;
+        }
       } catch (err) {
         if (err instanceof ContentSafetyError) {
           safetyBlocked++;

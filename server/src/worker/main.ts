@@ -14,6 +14,7 @@ import {
 import { decodeRpcLine, flushAndExit, writeLine, RpcError } from '../../../sidecar/src/protocol';
 import { createSettingsMirror } from '../../../sidecar/src/settingsMirrorInstance';
 import { createDaemonChannel } from './daemonChannel';
+import { workerOutput } from './workerOutput';
 import { createNodeSecretRedactor } from './hosts/nodeSecretRedactor';
 import { ENV_WORKSPACE } from './hosts/envFiles';
 import { runWorkerAttempt, type WorkerOutcome } from './hosts/workerRuntimeHost';
@@ -74,10 +75,7 @@ let inbound = Promise.resolve();
 
 function write(message: unknown): void {
   if (terminating) return;
-  if (message && typeof message === 'object' && 'method' in message
-    && (message.method === 'env.cdp' || message.method === 'browser.frame' || message.method === 'browser.login.refresh')) {
-    writeLine(message);
-  } else writeLine(redactor.value(message));
+  writeLine(workerOutput(message, redactor));
 }
 
 function terminateProtocol(error: unknown): void {

@@ -804,6 +804,7 @@ export interface ToolParameter {
 /** Runtime context passed to tool execute(), e.g. the effective workspace for this conversation */
 export interface ToolExecutionContext {
   stageMemoryChange?: import('@/core/memdir/write').StageMemoryChange;
+  stageMemoryTouch?: (filePath: string) => void;
   /** A read requested by a cloud task has a 50 MiB source file limit. */
   remoteDeviceRead?: boolean;
   /** Trusted host-only access for this invocation; never accepted from the wire. */

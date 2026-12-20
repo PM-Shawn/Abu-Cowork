@@ -435,6 +435,7 @@ describe('workerRuntimeHost goal synchronization', () => {
       const daemon = {
         request: async (method: string, params: { op: string; path: { root: string; path: string } }) => {
           if (method === 'memory.commit') return library.commitMemory('demo', daemonMethods['memory.commit'].params.parse(params));
+          if (method === 'memory.touch') return library.touchMemory('demo', daemonMethods['memory.touch'].params.parse(params));
           if (method === 'state.load') return null;
           if (method === 'memory.conversations') return [];
           if (method === 'env.file' && params.path.root === 'skills') {

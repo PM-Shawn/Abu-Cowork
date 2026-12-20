@@ -1,6 +1,5 @@
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { createHash } from 'node:crypto';
 import type { StageMemoryChange } from '@/core/memdir/write';
 import type { ToolDefinition } from '@/types';
 import { format, getI18n } from '@/i18n';
@@ -55,6 +54,18 @@ export function workerMemoryTools(daemon: Pick<DaemonChannel, 'request'>): ToolD
       const workspacePath = host.memoryProjectKey ? host.directories.workspaceDir : '';
       return withMemoryLock(host.directories.appDataDir, async () => {
         const root = path.join(host.directories.homeDir, '.abu');
+        const relative = (file: string) => path.relative(root, file).split(path.sep).join('/');
+        if (tool !== updateMemoryTool) {
+          const paths: string[] = [];
+          const result = await tool.execute({ ...input, workspace: undefined }, {
+            ...context, workspacePath, stageMemoryTouch: file => paths.push(relative(file)),
+          });
+          if (paths.length) {
+            await daemon.request('memory.touch', { paths });
+            _resetScanCache();
+          }
+          return result;
+        }
         const t = getI18n().toolResult.memory;
         let target: string | undefined;
         for (let attempt = 0; attempt < 3; attempt++) {
@@ -64,20 +75,18 @@ export function workerMemoryTools(daemon: Pick<DaemonChannel, 'request'>): ToolD
           });
           if (!staged.length) return result;
           const changes = staged.map(([file, content, previous]) => {
-            const sha256 = typeof previous === 'string' ? createHash('sha256').update(previous).digest('hex')
-              : previous === null ? null : previous.sha256;
+            const sha256 = previous === null ? null : previous.sha256;
             if (sha256 === undefined) throw new Error('Missing memory digest');
-            return { path: path.relative(root, file).split(path.sep).join('/'), content, sha256 };
+            return { path: relative(file), content, sha256 };
           });
-          if (tool === updateMemoryTool && (input.action === 'edit' || input.action === 'delete')) {
+          if (input.action === 'edit' || input.action === 'delete') {
             target ??= changes[0].path;
             if (target !== changes[0].path) return format(t.errFilenameNotFound, { filename: String(input.filename) });
           }
           const { committed } = await daemon.request('memory.commit', { changes });
           // A parallel scan can cache the files as they were before the commit.
           _resetScanCache();
-          // For a read, the change is only the access count.
-          if (committed || (tool !== updateMemoryTool && attempt === 2)) return result;
+          if (committed) return result;
         }
         return format(t.memoryUpdateError, { error: t.memoryConflict });
       });

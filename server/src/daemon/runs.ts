@@ -2394,9 +2394,12 @@ export class RunService {
       case 'web.search':
         requireActiveAttempt();
         return searchWeb(this.store, this.options.egress(conversationId), params as Parameters<typeof searchWeb>[2]);
+      case 'memory.touch':
       case 'memory.commit':
         requireActiveAttempt();
         if (!this.options.library) throw new Error('Memory storage is unavailable');
+        if (method === 'memory.touch') return this.options.library().touchMemory(this.memoryProject(conversationId).projectKey ?? null,
+          params as Parameters<Library['touchMemory']>[1]);
         return this.options.library().commitMemory(this.memoryProject(conversationId).projectKey ?? null,
           params as Parameters<Library['commitMemory']>[1]);
       case 'memory.conversations':

@@ -11,12 +11,13 @@
 import { readTextFile, remove } from '@tauri-apps/plugin-fs';
 import { exists } from '@tauri-apps/plugin-fs';
 import { atomicWrite } from '../../utils/atomicFs';
-import { ensureParentDir, joinPath } from '../../utils/pathUtils';
+import { ensureParentDir, getBaseName, getParentDir, joinPath } from '../../utils/pathUtils';
 import { scanContent, evaluate, ContentSafetyError } from '../safety/contentGuard';
 import { sanitizeMemoryFields } from './sanitize';
 import { createLogger } from '../logging/logger';
 import { getMemoryDir } from './paths';
-import { scanMemoryFiles, scanMemoryFilesAt, invalidateScanCache, _resetScanCache } from './scan';
+import { readMemoryRecord, scanMemoryAt, invalidateScanCache, _resetScanCache } from './scan';
+import { MemoryReadError, readableHeaders } from './reader';
 import type { MemoryType, MemorySource, MemoryHeader } from './types';
 import {
   MEMORY_INDEX_FILENAME,
@@ -27,13 +28,16 @@ import {
   generateMemoryId,
   formatIndexLine,
   formatMemoryIndex,
+  memoryLine,
+  recordMemoryAccess,
   toMemoryFilename,
+  updateMemoryHeader,
 } from './types';
 
 const logger = createLogger('memdir-write');
 
 /** Collect one tool's changes for a conditional commit by the daemon. */
-export type StageMemoryChange = (file: string, content: string | null, previous: MemoryHeader | string | null) => void;
+export type StageMemoryChange = (file: string, content: string | null, previous: MemoryHeader | null) => void;
 
 // ── Write mutex: serialize all writes per directory ──
 
@@ -96,7 +100,7 @@ export async function rebuildMemoryIndexAt(relative: string): Promise<void> {
   const project = /^projects\/([^/]+)\/memory$/u.exec(relative)?.[1];
   if (relative !== 'memory' && !project) throw new Error('Invalid memory directory');
   const dir = await getMemoryDir(null, project);
-  await withWriteLock(dir, async () => rebuildIndex(dir, await scanMemoryFilesAt(dir)));
+  await withWriteLock(dir, async () => rebuildIndex(dir, readableHeaders(await scanMemoryAt(dir))));
   _resetScanCache();
 }
 
@@ -141,7 +145,7 @@ async function addToIndex(
   const nonEmpty = lines.filter(l => l.trim().length > 0);
   if (nonEmpty.length > MAX_INDEX_LINES) {
     // Rebuild from disk scan to drop stale entries
-    const headers = await scanMemoryFiles(); // will be called within lock context
+    const headers = readableHeaders(await scanMemoryAt(dir));
     await rebuildIndex(dir, headers);
     return;
   }
@@ -176,6 +180,8 @@ export interface WriteMemoryOptions {
   workspacePath?: string | null;
   /** Override filename (for updates) */
   filename?: string;
+  /** Public file removed by extraction after a successful save. */
+  replaces?: string;
   /**
    * Mark as private: excluded from per-turn relevant-memories injection.
    * Defaults to false. See MemoryFrontmatter.private for semantics.
@@ -241,9 +247,9 @@ export async function writeMemory(options: WriteMemoryOptions, stage?: StageMemo
   });
   const { content, redactions } = sanitized;
   const unnamedPrivate = isPrivate && !sanitized.name.trim();
-  const name = unnamedPrivate ? PRIVATE_MEMORY_NAME : sanitized.name || content.slice(0, 40);
-  const description = sanitized.description.trim() ? sanitized.description
-    : isPrivate ? PRIVATE_MEMORY_DESCRIPTION : content.slice(0, 80);
+  const name = memoryLine(unnamedPrivate ? PRIVATE_MEMORY_NAME : sanitized.name.trim() ? sanitized.name : content.slice(0, 40));
+  const description = memoryLine(sanitized.description.trim() ? sanitized.description
+    : isPrivate ? PRIVATE_MEMORY_DESCRIPTION : content.slice(0, 80));
   if (redactions.length > 0) {
     logger.info('Memory write redacted credential-shaped content', { redactions });
   }
@@ -253,16 +259,18 @@ export async function writeMemory(options: WriteMemoryOptions, stage?: StageMemo
   const dir = await getMemoryDir(workspacePath);
 
   return withWriteLock(dir, async () => {
-    const existing = await scanMemoryFiles(workspacePath);
+    const scan = await scanMemoryAt(dir);
+    const existing = readableHeaders(scan);
+    if (overrideFilename && scan.withheld.includes(overrideFilename)) throw new MemoryReadError('Cannot read memory file');
     let filename = overrideFilename;
     if (!filename) {
-      // Compare the whole record because the scan only reads single-line fields.
-      const title = name.split('\n', 1)[0].trim();
+      const title = name.trim();
       for (const header of existing) {
         if (header.name !== title || header.type !== type || header.private !== isPrivate || header.source !== source) continue;
         const record = buildFileContent(name, description, type, source, content,
           header.created, header.updated, header.accessCount, isPrivate);
-        if (await readTextFile(header.filePath) === record) return header.filename;
+        const current = await readMemoryRecord(dir, header.filename);
+        if (current.status === 'found' && current.raw === record) return header.filename;
       }
       const stem = unnamedPrivate ? generateMemoryId() : name;
       filename = toMemoryFilename(type, stem);
@@ -270,13 +278,14 @@ export async function writeMemory(options: WriteMemoryOptions, stage?: StageMemo
         filename = toMemoryFilename(type, stem, '_' + i);
       }
     }
-    if (existing.length >= MAX_MEMORY_FILES && !overrideFilename) {
+    const retained = existing.filter(h => h.private || h.filename !== options.replaces);
+    if (retained.length >= MAX_MEMORY_FILES && !overrideFilename) {
       // Evict the least-recently-updated file. accessCount is no longer
       // factored in: under the pull-based recall model it only counts real
       // recall-tool hits, so it is too sparse to be a reliable signal at
       // eviction time and historically produced the wrong outcome (delete
       // brand-new accessCount=0 memories before stale high-count ones).
-      const sorted = [...existing].sort((a, b) => a.updated - b.updated);
+      const sorted = [...retained].sort((a, b) => a.updated - b.updated);
       const evictTarget = sorted[0];
       if (evictTarget && stage) {
         stage(evictTarget.filePath, null, evictTarget);
@@ -306,10 +315,17 @@ export async function writeMemory(options: WriteMemoryOptions, stage?: StageMemo
   });
 }
 
+/** The record to change, or null once the file has gone. */
+async function changeableRecord(dir: string, filename: string) {
+  const file = await readMemoryRecord(dir, filename);
+  if (file.status === 'missing') return null;
+  if (file.status !== 'found') throw new MemoryReadError('Cannot read memory file');
+  return file;
+}
+
 /**
  * Update the `description` field on an existing memory file in-place, plus
- * the corresponding MEMORY.md index line. Body content is untouched, so we
- * skip the contentGuard re-scan.
+ * the corresponding MEMORY.md index line.
  *
  * Used by the UI flow that nudges users to simplify a private memory's
  * description so it doesn't leak the value through the always-injected
@@ -324,24 +340,11 @@ export async function setMemoryDescription(
   const filePath = joinPath(dir, filename);
 
   return withWriteLock(dir, async () => {
-    let raw: string;
-    try {
-      raw = await readTextFile(filePath);
-    } catch {
-      return;
-    }
-
-    // Replace the description line in frontmatter. Tolerates "description: x"
-    // with any single-line value; multi-line YAML descriptions aren't supported
-    // (we never write them).
-    const updated = raw.replace(/^description:\s*.+$/m, `description: ${newDescription}`);
-    await atomicWrite(filePath, updated);
-
-    // Update the index line — read the file's current `private` state so we
-    // preserve the 🔒 marker through the description rewrite.
-    const isPrivateMatch = updated.match(/^private:\s*(\S+)/m);
-    const isPrivate = !!isPrivateMatch && isPrivateMatch[1].trim().toLowerCase() === 'true';
-    await addToIndex(dir, filename, newDescription, isPrivate);
+    const file = await changeableRecord(dir, filename);
+    if (!file) return;
+    const description = memoryLine(newDescription);
+    await atomicWrite(filePath, updateMemoryHeader(file.raw, file.parsed, { description }));
+    await addToIndex(dir, filename, description, file.header.private);
 
     invalidateScanCache(workspacePath);
   });
@@ -361,35 +364,10 @@ export async function setMemoryPrivate(
   const filePath = joinPath(dir, filename);
 
   return withWriteLock(dir, async () => {
-    let raw: string;
-    try {
-      raw = await readTextFile(filePath);
-    } catch {
-      return; // File missing — nothing to update
-    }
-
-    let updated: string;
-    if (/^private:\s*\S+/m.test(raw)) {
-      updated = raw.replace(/^private:\s*\S+/m, `private: ${isPrivate ? 'true' : 'false'}`);
-    } else {
-      // Inject the field before the closing `---` of frontmatter. The opening
-      // `---` is at offset 0 and gets left alone; the second is the close.
-      let firstSeen = false;
-      updated = raw.replace(/^---\s*$/gm, (match) => {
-        if (!firstSeen) {
-          firstSeen = true;
-          return match;
-        }
-        return `private: ${isPrivate ? 'true' : 'false'}\n${match}`;
-      });
-    }
-    await atomicWrite(filePath, updated);
-
-    // Re-render the index entry so the 🔒 marker matches the new state.
-    // Read description from the (just-written) frontmatter so we don't drift.
-    const descMatch = updated.match(/^description:\s*(.+)$/m);
-    const description = descMatch ? descMatch[1].trim() : filename;
-    await addToIndex(dir, filename, description, isPrivate);
+    const file = await changeableRecord(dir, filename);
+    if (!file) return;
+    await atomicWrite(filePath, updateMemoryHeader(file.raw, file.parsed, { private: isPrivate }));
+    await addToIndex(dir, filename, file.parsed.fields.description || filename, isPrivate);
 
     invalidateScanCache(workspacePath);
   });
@@ -398,50 +376,41 @@ export async function setMemoryPrivate(
 /**
  * Update an existing memory file's frontmatter (e.g. bump accessCount or updated time).
  */
-export async function touchMemory(filePath: string, stage?: StageMemoryChange): Promise<void> {
-  const dir = filePath.substring(0, filePath.lastIndexOf('/'));
+export async function touchMemory(filePath: string): Promise<void> {
+  const dir = getParentDir(filePath);
 
   return withWriteLock(dir, async () => {
-    try {
-      const raw = await readTextFile(filePath);
-      // Parse and bump accessCount + updated
-      const updated = raw.replace(
-        /^(accessCount:\s*)(\d+)/m,
-        (_, prefix, count) => `${prefix}${Number(count) + 1}`,
-      ).replace(
-        /^(updated:\s*)(\d+)/m,
-        () => `updated: ${Date.now()}`,
-      );
-      if (stage) stage(filePath, updated, raw);
-      else await atomicWrite(filePath, updated);
-      // touchMemory mutates `updated`, which affects scan-result ordering.
-      // We don't know from the path alone whether this lives in global or a
-      // workspace dir, so blow the whole cache. Cheap: tiny key set.
-      _resetScanCache();
-    } catch {
-      // File may have been deleted
-    }
+    const file = await readMemoryRecord(dir, getBaseName(filePath));
+    if (file.status !== 'found') return;
+    await atomicWrite(filePath, recordMemoryAccess(file.raw, file.parsed, Date.now()));
+    _resetScanCache();
   });
 }
 
 /**
- * Delete a memory file and remove it from the index.
+ * Delete a memory file and remove it from the index. False when there was no
+ * such file. `publicOnly` also answers false for a private or unreadable one.
  */
 export async function deleteMemory(
   filename: string,
   workspacePath?: string | null,
-  change?: { stage: StageMemoryChange; previous: MemoryHeader },
-): Promise<void> {
+  change?: { stage: StageMemoryChange; previous: MemoryHeader } | { publicOnly: true },
+): Promise<boolean> {
   const dir = await getMemoryDir(workspacePath);
 
   return withWriteLock(dir, async () => {
     const filePath = joinPath(dir, filename);
-    if (change) change.stage(filePath, null, change.previous);
+    if (change && 'stage' in change) change.stage(filePath, null, change.previous);
     else {
-      if (await exists(filePath)) await remove(filePath);
+      if (change?.publicOnly) {
+        const file = await readMemoryRecord(dir, filename);
+        if (file.status !== 'found' || file.header.private) return false;
+      } else if (!await changeableRecord(dir, filename)) return false;
+      await remove(filePath);
       await removeFromIndex(dir, filename);
     }
     invalidateScanCache(workspacePath);
+    return true;
   });
 }
 
@@ -452,7 +421,7 @@ export async function clearAllMemories(workspacePath?: string | null, stage?: St
   const dir = await getMemoryDir(workspacePath);
 
   return withWriteLock(dir, async () => {
-    const headers = await scanMemoryFiles(workspacePath);
+    const headers = readableHeaders(await scanMemoryAt(dir));
     if (stage) {
       for (const header of headers) stage(header.filePath, null, header);
       invalidateScanCache(workspacePath);

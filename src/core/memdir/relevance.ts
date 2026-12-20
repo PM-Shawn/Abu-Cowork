@@ -258,7 +258,7 @@ export async function findRelevantMemories(
   for (const { header } of selected) {
     if (totalBytes >= MAX_TURN_BYTES) break;
     const file = await readMemoryFile(header.filePath);
-    if (!file) continue;
+    if (!file || file.header.private) continue;
     const { content, truncated } = truncateBody(file.content);
     if (totalBytes + content.length > MAX_TURN_BYTES) {
       // Skip this memory — over budget. Don't try to fit a smaller one

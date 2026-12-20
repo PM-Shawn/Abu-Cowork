@@ -44,7 +44,7 @@ describe('worker protocol fixtures', () => {
     const expected = [
       ...['worker.start', 'worker.stopAtStepBoundary', 'worker.cancelStopAtStepBoundary', 'worker.abort', 'worker.settings', 'state.load', 'state.save',
         'approvals.lookup', 'questions.lookup', 'env.exec', 'env.file', 'env.cdp', 'env.fetch', 'env.job.start', 'web.search', 'memory.conversations', 'memory.commit',
-        'env.job.read', 'env.job.stop', 'ops.begin', 'ops.complete', 'wait.enter', 'localStep.invoke', 'connector.call', 'run.settled',
+        'memory.touch', 'env.job.read', 'env.job.stop', 'ops.begin', 'ops.complete', 'wait.enter', 'localStep.invoke', 'connector.call', 'run.settled',
         'worker.browser.open', 'worker.browser.serve', 'worker.browser.input', 'worker.browser.snapshot', 'worker.browser.close', 'worker.browser.signIn',
         'browser.login.load', 'browser.login.refresh', 'browser.login.invalidate', 'browser.frame']
         .flatMap(name => [`${name}.request`, `${name}.response`]),
@@ -56,6 +56,13 @@ describe('worker protocol fixtures', () => {
 });
 
 describe('worker protocol rules', () => {
+  it('accepts only a nonempty path list for memory touches', () => {
+    const paths = ['memory/note.md'];
+    expect(parseWorkerParams('memory.touch', { paths })).toEqual({ paths });
+    expect(() => parseWorkerParams('memory.touch', { paths, content: 'body' })).toThrow();
+    expect(() => parseWorkerParams('memory.touch', { paths: [] })).toThrow();
+    expect(() => parseWorkerResult('memory.touch', { committed: true })).toThrow();
+  });
   const start = {
     runId: 'run-1', conversationId: 'conv-1', history: { source: 'ledger', ledgerWatermark: 0 },
     permissionMode: 'standard', model: { providerId: 'p', modelId: 'm' }, envId: 'env-1', deviceTools: [], serverTools: [],

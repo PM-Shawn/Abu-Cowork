@@ -66,6 +66,13 @@ it('reads current provider credentials and only returns normalized, redacted res
     }));
     const run = () => searchWeb(store, { fetch }, request);
     expect(await run()).toEqual({ missing: 'key' });
+    await set('searxng', 'secret/part');
+    item.url = 'https://example.org/?key=secret%2fpart&other=%2f%2F';
+    expect(await run()).toMatchObject({ results: [{ url: 'https://example.org/?key=[REDACTED]&other=%2f%2F' }] });
+    await set('searxng', 'secret/part+more');
+    item.url = 'https://example.org/?a=secret%2fpart%2Bmore&b=secret%2Fpart%2bmore&c=Secret%2fpart%2bmore';
+    expect(await run()).toMatchObject({ results: [{ url: 'https://example.org/?a=[REDACTED]&b=[REDACTED]&c=Secret%2fpart%2bmore' }] });
+    item.url = 'https://example.org';
     for (const provider of ['bing', 'brave', 'tavily', 'searxng']) {
       await set(provider, secret);
       const result = await run();

@@ -5,6 +5,12 @@ import { findMemory } from '@/core/memdir/findMemory';
 import { matchesQuery, type RecallRow } from './recallRows';
 import { TOOL_NAMES } from '../toolNames';
 import { getI18n, format } from '../../../i18n';
+import { touchMemory } from '@/core/memdir/write';
+
+async function recordAccess(path: string, stage?: (filePath: string) => void) {
+  if (stage) stage(path);
+  else await touchMemory(path).catch(() => {});
+}
 
 /**
  * Light TTL cache for the catalog's authoritative message_count, keyed by
@@ -140,7 +146,6 @@ Memories are snapshots from a point in the past and may be outdated. Before givi
     // --- 1. Memdir memories (global + workspace) ---
     try {
       const { scanMemoryFiles, readMemoryFile } = await import('../../memdir/scan');
-      const { touchMemory } = await import('../../memdir/write');
 
       // Scan both global and workspace memories
       const [globalHeaders, wsHeaders] = await Promise.all([
@@ -177,11 +182,12 @@ Memories are snapshots from a point in the past and may be outdated. Before givi
             continue;
           }
           const file = await readMemoryFile(h.filePath);
-          const contentPreview = file ? file.content.slice(0, 150) : '';
+          if (!file || file.header.private) continue;
+          const contentPreview = file.content.slice(0, 150);
           lines.push(`- [${h.type}]${lock} ${h.name}${contentPreview ? ': ' + contentPreview : ''} (${formatTime(h.updated)})`);
-          await touchMemory(h.filePath, context?.stageMemoryChange).catch(() => {});
+          await recordAccess(h.filePath, context?.stageMemoryTouch);
         }
-        sections.push(`${format(t.sectionMemories, { count: top.length })}\n${lines.join('\n')}`);
+        if (lines.length) sections.push(`${format(t.sectionMemories, { count: lines.length })}\n${lines.join('\n')}`);
       }
     } catch {
       // Non-critical
@@ -269,18 +275,11 @@ export const readMemoryTool: ToolDefinition = {
 
     const currentWs = context?.workspacePath ?? getWorkspaceReader().getCurrentPath();
 
-    const { readMemoryFile } = await import('../../memdir/scan');
-    const { touchMemory } = await import('../../memdir/write');
     const found = await findMemory(filename, currentWs, input.workspace as string | undefined);
-    if (found) {
-      const file = await readMemoryFile(found.header.filePath);
-      if (file) {
-        await touchMemory(found.header.filePath, context?.stageMemoryChange).catch(() => {});
-        return formatMemoryContent(file.header.type, file.header.name, file.content, file.header.private);
-      }
-    }
-
-    return format(t.notFound, { filename });
+    if (found.status === 'missing') return format(t.notFound, { filename });
+    if (found.status !== 'found') return getI18n().toolResult.memory[found.status];
+    await recordAccess(found.header.filePath, context?.stageMemoryTouch);
+    return formatMemoryContent(found.header.type, found.header.name, found.content, found.header.private);
   },
   isConcurrencySafe: true,
 };

@@ -3795,6 +3795,7 @@ document.getElementById('user').addEventListener('input', () => {
         dataDir, start: { projectKey, conversationId: name, runId: 'run-' + name, message: 'Remember this ' + name },
         intercept: async ({ method, params }) => {
           if (method === 'memory.commit') return { result: library.commitMemory(projectKey, params as DaemonParams<'memory.commit'>) };
+          if (method === 'memory.touch') return { result: library.touchMemory(projectKey, params as DaemonParams<'memory.touch'>) };
           if (method === 'memory.conversations') return { result: [] };
         },
       }));

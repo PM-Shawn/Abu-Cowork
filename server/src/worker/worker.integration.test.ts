@@ -3892,7 +3892,7 @@ document.getElementById('user').addEventListener('input', () => {
     await fs.writeFile(path.join(abu, 'projects', 'demo', 'memory', 'MEMORY.md'), '\uFEFFBOM_MEMORY_MARKER');
 
     const options = run.options({ start: { projectKey: 'demo', message: '/summary Summarize the notes.' } });
-    await refreshSkills(options.environment.skills, options);
+    await refreshSkills(options.environment.skills, { ...options, projectKey: options.start.projectKey });
     const attempt = await launch(options);
     const { code, settled } = await settle(attempt);
     expect(settled, attempt.stderr()).toMatchObject({ stopReason: 'completed' });

@@ -608,7 +608,7 @@ it('refreshes the mounted inode from installed skills and repairs an interrupted
   const report = join(root, 'report/scripts/report');
   expect(readdirSync(root)).toEqual(['report']);
   expect(readFileSync(report, 'utf8')).toBe('user');
-  expect(existsSync(join(root, 'report/.abu-sync-builtin'))).toBe(false);
+  expect(readFileSync(join(root, 'report/.abu-sync-source'), 'utf8')).toBe('user');
   expect(statSync(report).mode & 0o777).toBe(0o555);
   writeFileSync(join(user, 'scripts/report'), 'updated');
   const other = add('home/.abu/skills/new', 'new', 'new');
@@ -630,7 +630,7 @@ it('refreshes the mounted inode from installed skills and repairs an interrupted
   await env.refreshSkills(sources);
   expect(statSync(root).ino).toBe(inode);
   expect(readFileSync(report, 'utf8')).toBe('builtin');
-  expect(existsSync(join(root, 'report/.abu-sync-builtin'))).toBe(true);
+  expect(readFileSync(join(root, 'report/.abu-sync-source'), 'utf8')).toBe('builtin');
   expect(readdirSync(root)).toEqual(['report']);
   symlinkSync(join(f.dataDir, 'builtin-skills'), join(f.dataDir, 'home/.abu/skills'));
   await expect(env.refreshSkills(sources)).rejects.toThrow();

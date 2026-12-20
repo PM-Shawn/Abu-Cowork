@@ -11,7 +11,7 @@ import { loadAllRules, type ProjectRulesSource } from '@/core/agent/projectRules
 import { createOrchestrator } from '@/core/agent/orchestratorCore';
 import { createEntryOrchestration } from '@/core/agent/entryOrchestrationCore';
 import { runtimeHostContext } from '../../../sidecar/src/runtimeHostContext';
-import { BUILTIN_SKILL_MARKER, decodeSkillFile, SKILL_MANIFESTS } from './skillMount';
+import { LEGACY_BUILTIN_MARKER, SKILL_SOURCE_MARKER, decodeSkillFile, SKILL_MANIFESTS } from './skillMount';
 import { ENV_SKILLS_DIR, ENV_WORKSPACE, EnvPathNotFound, isEnvPath, withEnvSkillFiles, type EnvFiles } from './hosts/envFiles';
 
 function isMissing(error: unknown): boolean {
@@ -76,24 +76,38 @@ export interface WorkerOrchestrationInput {
   projectKey?: string;
 }
 
-// Present the merged mount as SkillLoader's two global roots. Read the manifests
+// Present the merged mount as SkillLoader's source directories. Read the manifests
 // before its optional directory scans so a failed env.file request stops startup.
-async function skillDiscoveryFiles(host: RuntimeHost, env: EnvFiles): Promise<RuntimeHost['resourceFiles']> {
+async function skillDiscoveryFiles(host: RuntimeHost, env: EnvFiles, projectKey?: string): Promise<RuntimeHost['resourceFiles']> {
   const files = host.resourceFiles;
   const user = path.join(host.directories.homeDir, '.abu', 'skills');
   const builtin = path.join(host.directories.resourceDir, 'builtin-skills');
-  const roots = new Map<string, string[]>([[user, []], [builtin, []]]);
+  const sources = new Map([['user', user], ['builtin', builtin]]);
+  if (projectKey) {
+    const project = path.join(host.directories.homeDir, '.abu', 'projects', projectKey, 'skills');
+    sources.set('workspace-auto', project);
+    sources.set('draft', path.join(project, 'drafts'));
+  }
+  const roots = new Map<string, string[]>();
+  for (const root of sources.values()) roots.set(root, []);
+  roots.set(path.join(host.directories.homeDir, '.agents', 'skills'), []);
   const manifests = new Map<string, Uint8Array>();
   for (const entry of await env.list(ENV_SKILLS_DIR)) {
     if (entry.kind !== 'directory') continue;
     const directory = path.posix.join(ENV_SKILLS_DIR, entry.name);
     const contents = await env.list(directory);
-    const root = contents.some(item => item.name === BUILTIN_SKILL_MARKER && item.kind === 'file') ? builtin : user;
-    roots.get(root)!.push(entry.name);
+    const has = (name: string) => contents.some(item => item.name === name && item.kind === 'file');
+    const copies = new Map<string, Uint8Array>();
     for (const filename of SKILL_MANIFESTS) {
-      if (!contents.some(item => item.name === filename && item.kind === 'file')) continue;
-      manifests.set(path.join(root, entry.name, filename), await env.read(path.posix.join(directory, filename)));
+      if (has(filename)) copies.set(filename, await env.read(path.posix.join(directory, filename)));
     }
+    const source = has(SKILL_SOURCE_MARKER)
+      ? decodeSkillFile(await env.read(path.posix.join(directory, SKILL_SOURCE_MARKER)))
+      : has(LEGACY_BUILTIN_MARKER) ? 'builtin' : 'user';
+    const root = sources.get(source);
+    if (!root) throw new Error('Invalid mounted skill source');
+    roots.get(root)!.push(entry.name);
+    for (const [filename, bytes] of copies) manifests.set(path.join(root, entry.name, filename), bytes);
   }
   function manifest(target: string) {
     if (!roots.has(path.dirname(path.dirname(target)))) return;
@@ -128,11 +142,11 @@ export async function createWorkerOrchestrationResources(input: WorkerOrchestrat
   const skills = new SkillLoader();
   const agents = new AgentRegistry();
   const skillHost = { ...host, resourceFiles: withEnvSkillFiles(host.resourceFiles, env) };
-  const discoveryHost = { ...skillHost, resourceFiles: await skillDiscoveryFiles(skillHost, env) };
+  const discoveryHost = { ...skillHost, resourceFiles: await skillDiscoveryFiles(skillHost, env, projectKey) };
   await runtimeHostContext.run(discoveryHost, async () => {
-    const discovered = await skills.discoverWorkspaceSkills(ENV_WORKSPACE, projectKey);
+    await skills.discoverWorkspaceSkills(ENV_WORKSPACE, projectKey);
     // Refresh and supporting-file lookups use the loader's own records.
-    for (const { name } of discovered) {
+    for (const { name } of skills.getAvailableSkills({ includeDrafts: true })) {
       const skill = skills.getSkill(name);
       if (!skill || skill.source === 'project' || skill.source === 'project-standard') continue;
       skill.skillDir = path.posix.join(ENV_SKILLS_DIR, name);

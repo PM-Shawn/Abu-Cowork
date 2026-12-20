@@ -2,9 +2,11 @@ import { constants, lstatSync, readFileSync, type BigIntStats } from 'node:fs';
 import { mkdir, open, readdir, rm, writeFile, type FileHandle } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseSkillFile } from '@/core/skill/loader';
-import { BUILTIN_SKILL_MARKER, decodeSkillFile, SKILL_MANIFESTS } from '../worker/skillMount';
+import { resolveProjectKey } from '@/core/memdir/projectKey';
+import { SKILL_SOURCE_MARKER, decodeSkillFile, SKILL_MANIFESTS, type MountedSkillSource } from '../worker/skillMount';
 
 export interface SkillSources {
+  projectKey?: string;
   dataDir: string;
   resourceDir: string;
   runId?: string;
@@ -60,7 +62,7 @@ async function skillName(directory: string) {
   }
 }
 
-async function copyDirectory(source: string, target: string, skill?: { name: string; builtin: boolean }) {
+async function copyDirectory(source: string, target: string, skill?: { name: string; origin: MountedSkillSource }) {
   await mkdir(target);
   await using output = await open(target, directoryFlags);
   await output.chmod(0o755);
@@ -86,13 +88,12 @@ async function copyDirectory(source: string, target: string, skill?: { name: str
   if (await skillName(destination) !== skill.name) {
     throw new Error(`Skill name changed while copying ${skill.name}`);
   }
-  if (skill.builtin) {
-    await writeFile(join(destination, BUILTIN_SKILL_MARKER), '', { flag: 'wx', mode: 0o444 });
-  }
+  await writeFile(join(destination, SKILL_SOURCE_MARKER), skill.origin, { flag: 'wx', mode: 0o444 });
 }
 
 /** The mount stays in place across pauses. A failed refresh starts over on the next attempt. */
 export async function refreshSkills(target: string, sources: SkillSources, ownerPath?: string) {
+  const projectKey = resolveProjectKey(null, sources.projectKey);
   const expected = lstatSync(target, { bigint: true });
   await using mount = await open(target, directoryFlags);
   const actual = await mount.stat({ bigint: true });
@@ -103,13 +104,13 @@ export async function refreshSkills(target: string, sources: SkillSources, owner
 
   // Match SkillLoader's first claim on a manifest name, even when the folder has another name.
   const claimed = new Set<string>();
-  async function install(base: string, parts: string[], builtin: boolean) {
+  async function install(base: string, parts: string[], origin: MountedSkillSource) {
     const [part, ...rest] = parts;
     const path = join(base, part);
     if (!lstatSync(path, { throwIfNoEntry: false })) return;
     await using directory = await open(path, directoryFlags);
     const parent = directoryPath(directory, path);
-    if (rest.length) return await install(parent, rest, builtin);
+    if (rest.length) return await install(parent, rest, origin);
     for (const entry of await readdir(parent, { withFileTypes: true })) {
       if (!entry.isDirectory() || entry.name.startsWith('.abu-sync-')) continue;
       const folder = join(parent, entry.name);
@@ -117,12 +118,17 @@ export async function refreshSkills(target: string, sources: SkillSources, owner
       const source = directoryPath(child, folder);
       const name = await skillName(source);
       if (!name || claimed.has(name)) continue;
-      await copyDirectory(source, join(root, name), { name, builtin });
+      await copyDirectory(source, join(root, name), { name, origin });
       claimed.add(name);
     }
   }
-  await install(sources.dataDir, ['home', '.abu', 'skills'], false);
-  await install(sources.resourceDir, ['builtin-skills'], true);
+  if (projectKey) {
+    const project = ['home', '.abu', 'projects', projectKey, 'skills'];
+    await install(sources.dataDir, project, 'workspace-auto');
+    await install(sources.dataDir, [...project, 'drafts'], 'draft');
+  }
+  await install(sources.dataDir, ['home', '.abu', 'skills'], 'user');
+  await install(sources.resourceDir, ['builtin-skills'], 'builtin');
   if (owner !== undefined) {
     await writeFile(join(root, runMarker), owner, { flag: 'wx', mode: 0o600 });
   }

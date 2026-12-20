@@ -5,6 +5,7 @@ export function decodeSkillFile(bytes: Uint8Array): string {
   return new TextDecoder().decode(bytes);
 }
 
-// The copier excludes .abu-sync-* entries from both sources. Only it can set
-// this marker, which preserves SkillLoader's source order on the merged mount.
-export const BUILTIN_SKILL_MARKER = '.abu-sync-builtin';
+// Only the copier writes .abu-sync-* files. Older mounts marked builtins alone.
+export const SKILL_SOURCE_MARKER = '.abu-sync-source';
+export const LEGACY_BUILTIN_MARKER = '.abu-sync-builtin';
+export type MountedSkillSource = 'workspace-auto' | 'draft' | 'user' | 'builtin';

@@ -23,6 +23,7 @@ import { RetryableRpcFailure, RpcFailure } from '../link/rpcFailure';
 import type { MethodRouter } from '../link/session';
 import { NotifyRouter, type NotificationRequest, type NotifyKind } from '../notify/router';
 import { getSetting } from '../store/settings';
+import { workerProject } from './projectKey';
 import { fatal, finishWork, pendingWork, recordWork, StorageFailure, storageOperation, type Store } from '../store/store';
 import { CommandLog, readCommandLog } from './commandLog';
 import { connectorEnvironmentCount, reserveConnectorEnvironment } from './connectors';
@@ -1521,7 +1522,7 @@ export class RunService {
   }
 
   /** The conversation's environment, running, and recorded on this run. */
-  private async environment(attempt: Attempt): Promise<AttemptEnvironment | { discard: EnvHandle } | undefined> {
+  private async environment(attempt: Attempt, projectKey?: string): Promise<AttemptEnvironment | { discard: EnvHandle } | undefined> {
     const { conversationId, runId } = attempt;
     rejectReservedConversationId(conversationId);
     const { db } = this.store;
@@ -1534,7 +1535,7 @@ export class RunService {
     const refresh = async (handle: EnvHandle) => {
       if (attempt.mode === 'resume') return;
       attempt.acquiringEnvironment = false;
-      await handle.refreshSkills({ dataDir: this.store.dataDir, resourceDir: this.options.resourceDir, runId });
+      await handle.refreshSkills({ dataDir: this.store.dataDir, resourceDir: this.options.resourceDir, runId, projectKey });
       refreshed = true;
       attempt.acquiringEnvironment = true;
     };
@@ -1755,7 +1756,9 @@ export class RunService {
     });
     if (this.halted || this.attempts.get(runId) !== attempt) return;
     if (reclaimed.length) this.store.detached(() => this.changed());
-    const environment = await this.environment(attempt);
+    const project = workerProject(this.store.db.prepare('SELECT workspace_kind, workspace_id, origin_path FROM conversations WHERE id = ?')
+      .get(conversationId) as Parameters<typeof workerProject>[0]);
+    const environment = await this.environment(attempt, project.projectKey);
     attempt.acquiringEnvironment = false;
     if (!environment) return 'abort';
     if ('discard' in environment) return environment;
@@ -1834,6 +1837,7 @@ export class RunService {
     attempt.startSent = true;
     await worker.request('worker.start', {
       runId, conversationId,
+      ...project,
       mode: attempt.mode,
       history: { source: 'ledger', ledgerWatermark: this.ledgerBytes(conversationId) },
       ...(resume ? {} : { message: start.message, ...(start.queuedInput ? { clientMessageId: start.queuedInput.id } : {}) }),

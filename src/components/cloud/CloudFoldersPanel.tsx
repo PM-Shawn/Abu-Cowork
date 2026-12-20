@@ -13,7 +13,7 @@ import { InlineMessage } from '@/components/ds/inline-message';
 import { Spinner } from '@/components/ds/spinner';
 import { TextField } from '@/components/ds/text-field';
 import { CloudHostError, isConnectionLoss } from '@/core/cloud/bridge';
-import { CloudRpcError, type PairedServer } from '@/core/cloud/client';
+import { CloudDisconnectedError, CloudRpcError, type PairedServer } from '@/core/cloud/client';
 import { lastReadings, rememberReadings } from './cloudSettingsReadings';
 import { CloudConnectionContext } from '@/hooks/useCloudConnection';
 import { useCloudActionGuard } from './useCloudSettingsList';
@@ -85,22 +85,27 @@ export default function CloudFoldersPanel({ deps, revision, server, connected = 
   const [deleting, setDeleting] = useState(false);
   const failureText = (error: unknown) => describeFailure(t, error);
 
-  const reloadFolders = useCallback(async () => {
+  const checkTransfer = () => {
+    if (!currentConnection()) throw new CloudDisconnectedError();
+  };
+  const [retrying, setRetrying] = useState(false);
+  const showFolders = useCallback(async () => {
+    setRetrying(true);
     const request = listCloudFolders(deps);
     folderRead.current = request;
-    const list = await request;
+    const [result] = await Promise.allSettled([request]);
     if (folderRead.current !== request || !currentConnection(false)) return null;
+    setRetrying(false);
+    if (result.status === 'rejected') {
+      setFoldersFailure(describeFailure(t, result.reason));
+      return null;
+    }
+    const list = result.value;
     setFolders(list);
     setGlobalCloudFolders(list);
     setFoldersFailure(null);
     return list;
-  }, [deps, setGlobalCloudFolders, currentConnection]);
-
-  /** Reads the list of folders, and says in place why it could not, with 重试. Resolves the list read. */
-  const showFolders = useCallback(() => reloadFolders().then((list) => list, (error: unknown) => {
-    setFoldersFailure(describeFailure(t, error));
-    return null;
-  }), [reloadFolders, t]);
+  }, [deps, setGlobalCloudFolders, currentConnection, t]);
 
   /**
    * Reads the files of a folder. A folder the server no longer holds (deleted on another device)
@@ -142,11 +147,11 @@ export default function CloudFoldersPanel({ deps, revision, server, connected = 
     if (connected && server && folders) rememberReadings(server, { folders });
   }, [connected, server, folders]);
 
-  useEffect(() => {
-    if (connected && selectedFolderId) void reloadFiles(selectedFolderId);
-  }, [connected, selectedFolderId, reloadFiles]);
-
   const selectedFolder = folders?.find((folder) => folder.id === selectedFolderId) ?? null;
+  const visibleId = selectedFolder?.id;
+  useEffect(() => {
+    if (connected && visibleId) void reloadFiles(visibleId);
+  }, [connected, visibleId, reloadFiles]);
   const selectedRead = selectedFolderId ? listed[selectedFolderId] : undefined;
 
   const handleCreate = async (event: FormEvent) => {
@@ -157,10 +162,10 @@ export default function CloudFoldersPanel({ deps, revision, server, connected = 
     setErrorText(null);
     try {
       const folderId = await createCloudFolder(deps, trimmed);
-      if (!await showFolders()) return;
       setSelectedFolderId(folderId);
       setNewName('');
       setCreateOpen(false);
+      if (currentConnection(false)) await showFolders();
     } catch (error) {
       setErrorText(failureText(error));
     } finally {
@@ -213,8 +218,8 @@ export default function CloudFoldersPanel({ deps, revision, server, connected = 
     setUploading(true);
     setErrorText(null);
     try {
-      await addFilesToCloudFolder(deps, selectedFolderId, paths);
-      await reloadFiles(selectedFolderId);
+      await addFilesToCloudFolder(deps, selectedFolderId, paths, undefined, checkTransfer);
+      if (currentConnection(false)) await reloadFiles(selectedFolderId);
     } catch (error) {
       if (error instanceof CloudHostError && error.code === 'excluded') {
         setErrorText(t.cloud.cloudFileExcluded);
@@ -237,7 +242,7 @@ export default function CloudFoldersPanel({ deps, revision, server, connected = 
   const fileFailure = (folderId: string, error: unknown) => {
     if (error instanceof CloudRpcError && error.code === RpcErrorCode.notFound) {
       setErrorText(t.cloud.cloudFileGone);
-      void reloadFiles(folderId);
+      if (currentConnection(false)) void reloadFiles(folderId);
       return;
     }
     setErrorText(failureText(error));
@@ -247,7 +252,7 @@ export default function CloudFoldersPanel({ deps, revision, server, connected = 
   const handleDownloadFile = async (folderId: string, file: CloudFolderFileItem) => {
     if (busyId) return;
     const folder = await chooseSaveFolder(deps, t.cloud.downloadToComputer);
-    if (folder === null) return;
+    if (folder === null || !currentConnection()) return;
     setBusyId(`download:${file.path}`);
     setErrorText(null);
     try {
@@ -257,7 +262,7 @@ export default function CloudFoldersPanel({ deps, revision, server, connected = 
         sha256: file.sha256,
         executable: file.executable,
         folder,
-      });
+      }, checkTransfer);
       addToast({ type: 'success', title: format(t.cloud.savedFileNotice, { name: savedName }) });
     } catch (error) {
       fileFailure(folderId, error);
@@ -315,17 +320,19 @@ export default function CloudFoldersPanel({ deps, revision, server, connected = 
 
       {errorText && <InlineMessage tone="danger">{errorText}</InlineMessage>}
 
-      {folders === null && foldersFailure !== null ? (
+      {foldersFailure !== null && (
         <div data-testid="cloud-folders-failure">
           <InlineMessage
             tone="danger"
-            action={<Button size="sm" variant="secondary" onClick={() => void showFolders()}>{t.common.retry}</Button>}
+            action={<Button size="sm" variant="secondary" busy={retrying} onClick={() => void showFolders()}>{t.common.retry}</Button>}
           >
-            {format(t.cloud.cloudFoldersReadFailed, { reason: foldersFailure })}
+            {folders ? format(t.cloud.staleList, { reason: format(t.cloud.cloudFoldersReadFailed, { reason: foldersFailure }) })
+              : format(t.cloud.cloudFoldersReadFailed, { reason: foldersFailure })}
           </InlineMessage>
         </div>
-      ) : folders === null ? (
-        <Spinner bounded size="sm" label={t.common.loading} />
+      )}
+      {folders === null ? (
+        !foldersFailure && <Spinner bounded size="sm" label={t.common.loading} />
       ) : folders.length === 0 ? (
         <EmptyState icon={AppIcons.folder} title={t.cloud.noCloudFolders} />
       ) : (
@@ -350,7 +357,7 @@ export default function CloudFoldersPanel({ deps, revision, server, connected = 
                   size="sm"
                   variant="secondary"
                   busy={busyId === folder.id}
-                  disabled={!connected || (deleting && busyId !== folder.id)}
+                  disabled={!connected || !!foldersFailure || (deleting && busyId !== folder.id)}
                   onClick={() => void handleDeleteFolder(folder)}
                 >
                   {t.common.delete}

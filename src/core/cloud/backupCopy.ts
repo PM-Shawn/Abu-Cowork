@@ -1,8 +1,9 @@
 import { RpcErrorCode, type methods } from '@abu/protocol';
 import { z } from 'zod';
-import { CloudRpcError, type CloudClient, type HelloResult, type PairedServer } from '@/core/cloud/client';
+import { CloudDisconnectedError, CloudRpcError, type CloudClient, type HelloResult, type PairedServer } from '@/core/cloud/client';
 import type { CloudConnection } from '@/core/cloud/connection';
-import { invokeCloud, isConnectionLoss } from '@/core/cloud/bridge';
+import { CloudHostError, invokeCloud, isConnectionLoss } from '@/core/cloud/bridge';
+import { isCurrentCloudConnection } from '@/core/cloud/currentConnection';
 import { getI18n } from '@/i18n';
 import { useToastStore } from '@/stores/toastStore';
 
@@ -12,10 +13,23 @@ export type SavedBackupCopy = BackupItem & { name: string; pendingRemoval?: { na
 type Computer = Pick<PairedServer, 'serverId' | 'deviceId'>;
 
 type Destination = { token: string; path: string };
-async function receive(serverId: string, token: string, transfer: BackupTransfer) {
-  const saved = await invokeCloud<{ name: string; path: string }>('backup.receive', { serverId, token, transfer });
-  localStorage.setItem('abu-backup-id-sha256:' + transfer.id, transfer.sha256);
-  localStorage.setItem('abu-backup-sha256:' + saved.path, transfer.sha256);
+function rememberSaved(key: string, value: string | null) {
+  try {
+    if (value === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, value);
+  } catch (error) {
+    console.error('[cloud] Could not record the saved backup', error instanceof Error ? error.name : 'Error');
+  }
+}
+
+function rememberDigest(backup: BackupItem, path: string) {
+  rememberSaved('abu-backup-id-sha256:' + backup.id, backup.sha256);
+  rememberSaved('abu-backup-sha256:' + path, backup.sha256);
+}
+
+async function receive(serverId: string, token: string, transfer: BackupTransfer, name?: string) {
+  const saved = await invokeCloud<{ name: string; path: string }>('backup.receive', { serverId, token, transfer, ...(name && { name }) });
+  rememberDigest(transfer, saved.path);
   return saved;
 }
 
@@ -30,8 +44,7 @@ function readPendingSaved(computer: Computer): string[] {
 }
 
 function writePendingSaved(computer: Computer, ids: string[]) {
-  if (ids.length) localStorage.setItem(pendingSavedKey(computer), JSON.stringify(ids));
-  else localStorage.removeItem(pendingSavedKey(computer));
+  rememberSaved(pendingSavedKey(computer), ids.length ? JSON.stringify(ids) : null);
 }
 
 /**
@@ -71,6 +84,7 @@ export async function saveBackupToComputer(connection: Pick<CloudClient, 'call'>
   if (!destination || (steps && !await steps.prepare())) return false;
   steps?.check();
   const transfer = await connection.call('backup.create', { clientRequestId: crypto.randomUUID() });
+  steps?.check(true);
   await receive(computer.serverId, destination.token, transfer);
   writePendingSaved(computer, [...readPendingSaved(computer).filter(pending => pending !== transfer.id), transfer.id]);
   // The backup is made once its file is in place. With another server paired by now, the report
@@ -83,10 +97,11 @@ export async function saveBackupToComputer(connection: Pick<CloudClient, 'call'>
  * Reports again the saved backups whose report the server has not answered, on a new connection
  * to `computer`'s server. A refusal ends the report and is shown as a notice.
  */
-export async function confirmSavedBackups(connection: Pick<CloudClient, 'call'>, computer: Computer): Promise<void> {
+export async function confirmSavedBackups(connection: Pick<CloudClient, 'call'>, computer: Computer, current?: () => boolean): Promise<void> {
   for (const id of readPendingSaved(computer)) {
+    if (current && !current()) return;
     const answered = await reportSaved(connection, computer, id).then(undefined, (error: unknown) => {
-      console.error('[cloud] the server refused the report of a saved backup:', error);
+      console.error('[cloud] the server refused the report of a saved backup:', error instanceof Error ? error.name : 'Error');
       useToastStore.getState().addToast({ type: 'error', title: getI18n().cloud.management.backupSavedUnconfirmed });
       return true;
     });
@@ -232,6 +247,7 @@ export async function copyLatestBackup(
   removeIfUnchanged: (name: string, sha256: string) => Promise<void>,
   previous: SavedBackupCopy | undefined,
   record: (file: SavedBackupCopy) => void,
+  recovery?: { check(): void; recover(item: BackupItem): Promise<{ name: string } | undefined> },
 ): Promise<void> {
   const finishRemoval = async ({ pendingRemoval, ...current }: SavedBackupCopy) => {
     if (!pendingRemoval) return;
@@ -241,15 +257,23 @@ export async function copyLatestBackup(
     record(current);
   };
   if (previous?.pendingRemoval) await finishRemoval(previous);
+  recovery?.check();
   const { items } = await connection.call('backup.list', {});
+  recovery?.check();
   const latest = latestBackup(items, previous);
   if (!latest) return;
-  const transfer = await connection.call('backup.download', { id: latest.id });
-  if (transfer.id !== latest.id || transfer.size !== latest.size || transfer.sha256 !== latest.sha256 || transfer.createdAt !== latest.createdAt
-    || transfer.sequence !== latest.sequence || transfer.offset !== 0) {
-    throw new Error('Backup transfer does not match the selected backup');
+  let file = await recovery?.recover(latest);
+  if (!file) {
+    recovery?.check();
+    const transfer = await connection.call('backup.download', { id: latest.id });
+    if (transfer.id !== latest.id || transfer.size !== latest.size || transfer.sha256 !== latest.sha256 || transfer.createdAt !== latest.createdAt
+      || transfer.sequence !== latest.sequence || transfer.offset !== 0) {
+      throw new Error('Backup transfer does not match the selected backup');
+    }
+    recovery?.check();
+    file = await save(transfer);
   }
-  const file = await save(transfer);
+  recovery?.check();
   const current = { ...latest, name: file.name, ...(previous && {
     pendingRemoval: { name: previous.name, sha256: previous.sha256 },
   }) };
@@ -261,6 +285,8 @@ const fileName = z.string().regex(/^Abu-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89
 const owned = z.strictObject({ name: fileName, sha256: z.hash('sha256') });
 const copySettings = z.strictObject({
   directory: z.string().min(1), token: z.string().min(1), enabled: z.boolean(),
+  incoming: owned.optional(),
+  retained: z.array(owned).optional(),
   copy: owned.extend({
     id: z.string().min(1), createdAt: z.int().nonnegative(), sequence: z.int().positive(), size: z.int().nonnegative(), pendingRemoval: owned.optional(),
   }).optional(),
@@ -288,15 +314,117 @@ function recordSettings(computer: Computer, settings: z.output<typeof copySettin
   changed.dispatchEvent(new Event('change'));
 }
 
-async function synchronizeCopy(connection: CloudConnection, server: Computer) {
+async function synchronizeCopy(connection: CloudConnection, server: Computer, check: () => void) {
   await navigator.locks.request(settingsKey(server), async () => {
+    check();
     const settings = getCopySettings(server);
-    const current = connection.getSnapshot().server;
-    if (!settings?.enabled || !current || settingsKey(current) !== settingsKey(server)) return;
-    await copyLatestBackup(connection, transfer => receive(server.serverId, settings.token, transfer),
-      (name, sha256) => invokeCloud('backup.remove', { serverId: server.serverId, token: settings.token, name, sha256 }),
-      settings.copy, copy => recordSettings(server, { ...settings, copy }));
+    if (!settings?.enabled) return;
+    const { token } = settings;
+    const { serverId } = server;
+    const remove = (name: string, sha256: string) => {
+      check();
+      return invokeCloud<void>('backup.remove', { serverId, token, name, sha256 });
+    };
+    const recover = async (latest: BackupItem) => {
+      const incoming = settings.incoming;
+      if (!incoming) return;
+      const verified = await invokeCloud<{ name: string; path: string } | undefined>('backup.receive',
+        { serverId, token, ...incoming, verifyOnly: true });
+      check();
+      if (!verified) return;
+      if (incoming.sha256 === latest.sha256) {
+        rememberDigest(latest, verified.path);
+        return verified;
+      }
+      // Keep every verified predecessor until a complete replacement is recorded.
+      settings.retained = [...settings.retained ?? [], incoming];
+    };
+    await copyLatestBackup(connection, transfer => {
+      const name = 'Abu-' + crypto.randomUUID() + '.abubackup';
+      settings.incoming = { name, sha256: transfer.sha256 };
+      recordSettings(server, settings);
+      check();
+      return receive(serverId, token, transfer, name);
+    }, remove, settings.copy, copy => {
+      settings.copy = copy;
+      delete settings.incoming;
+      recordSettings(server, settings);
+    }, { check, recover });
+    while (settings.copy && !settings.incoming && settings.retained?.length) {
+      const [old] = settings.retained;
+      if (old.name !== settings.copy.name) await remove(old.name, old.sha256);
+      settings.retained.shift();
+      if (!settings.retained.length) delete settings.retained;
+      recordSettings(server, settings);
+    }
   });
+}
+
+type CopyFailure = 'space' | 'folder' | 'permission' | 'other';
+interface CopySchedule {
+  timer?: ReturnType<typeof setTimeout>;
+  run?: () => Promise<void>;
+  running: boolean;
+  failures: Map<string, CopyFailure>;
+  notified: Set<string>;
+}
+
+const schedules = new WeakMap<CloudConnection, CopySchedule>();
+const retryMinutes = [1, 5, 15];
+
+export function backupCopyFailure(connection: CloudConnection, server: Computer) {
+  return schedules.get(connection)?.failures.get(settingsKey(server));
+}
+
+function copyFailure(error: unknown): CopyFailure {
+  if (error instanceof CloudHostError) {
+    if (error.code === 'ENOSPC') return 'space';
+    if (['ENOENT', 'ENOTDIR', 'directoryChanged'].includes(error.code)) return 'folder';
+    if (['EACCES', 'EPERM', 'EROFS'].includes(error.code)) return 'permission';
+  }
+  return 'other';
+}
+
+function restartCopies(connection: CloudConnection) {
+  const schedule: CopySchedule = schedules.get(connection) ?? { running: false, failures: new Map(), notified: new Set() };
+  schedules.set(connection, schedule);
+  clearTimeout(schedule.timer);
+  schedule.run = undefined;
+  const { server, revision, status } = connection.getSnapshot();
+  if (status !== 'connected' || !server || !getCopySettings(server)?.enabled) return;
+  const key = settingsKey(server);
+  let failures = 0;
+  const current = () => schedule.run === run && isCurrentCloudConnection(connection.getSnapshot(), server, revision);
+  const check = () => {
+    if (!current()) throw new CloudDisconnectedError();
+  };
+  const run = async (): Promise<void> => {
+    if (!current() || schedule.running) return;
+    schedule.running = true;
+    const [result] = await Promise.allSettled([synchronizeCopy(connection, server, check)]);
+    schedule.running = false;
+    // A new connection can arrive while the old download is finishing.
+    if (schedule.run !== run) return schedule.run?.();
+    if (!current()) return;
+    if (result.status === 'rejected') {
+      failures++;
+      const error: unknown = result.reason;
+      console.error('[cloud] Automatic backup copy failed', error instanceof Error ? error.name : 'Error');
+      schedule.failures.set(key, copyFailure(error));
+      if (failures > retryMinutes.length && !schedule.notified.has(key)) {
+        schedule.notified.add(key);
+        useToastStore.getState().addToast({ type: 'error', title: getI18n().cloud.management.copyFailed });
+      }
+    } else {
+      failures = 0;
+      schedule.failures.delete(key);
+      schedule.notified.delete(key);
+    }
+    changed.dispatchEvent(new Event('change'));
+    if (current()) schedule.timer = setTimeout(run, (retryMinutes[failures - 1] ?? 60) * 60_000);
+  };
+  schedule.run = run;
+  void run();
 }
 
 export async function configureAutomaticBackup(connection: CloudConnection, server: Computer, enabled: boolean, title: string, steps: BackupSteps): Promise<boolean> {
@@ -313,12 +441,18 @@ export async function configureAutomaticBackup(connection: CloudConnection, serv
       ? { enabled: true, copyToDeviceId: server.deviceId, clientRequestId }
       : { enabled: false, clientRequestId });
     if (destination) {
-      recordSettings(server, { directory: destination.path, token: destination.token, enabled,
-        ...(previous?.directory === destination.path && { copy: previous.copy }) });
+      recordSettings(server, { ...(previous?.directory === destination.path && previous),
+        directory: destination.path, token: destination.token, enabled });
     } else if (previous) recordSettings(server, { ...previous, enabled });
     return true;
   });
-  if (configured && enabled) await synchronizeCopy(connection, server);
+  if (configured) {
+    if (!enabled) {
+      schedules.get(connection)?.failures.delete(settingsKey(server));
+      changed.dispatchEvent(new Event('change'));
+    }
+    if (steps.paired()) restartCopies(connection);
+  }
   return configured;
 }
 
@@ -328,14 +462,20 @@ export function observeBackupConnection(connection: CloudConnection) {
   if (observed.has(connection)) return;
   observed.add(connection);
   let lastServer: string | undefined;
+  let lastRevision: number | undefined;
   const connected = () => {
-    const { server, status } = connection.getSnapshot();
-    if (!server || status !== 'connected') { lastServer = undefined; return; }
+    const { server, status, revision } = connection.getSnapshot();
+    if (!server || status !== 'connected') {
+      lastServer = undefined;
+      restartCopies(connection);
+      return;
+    }
     const key = settingsKey(server);
-    if (lastServer === key) return;
+    if (lastServer === key && lastRevision === revision) return;
     lastServer = key;
-    void confirmSavedBackups(connection, server);
-    if (getCopySettings(server)?.enabled) void synchronizeCopy(connection, server);
+    lastRevision = revision;
+    void confirmSavedBackups(connection, server, () => isCurrentCloudConnection(connection.getSnapshot(), server, revision));
+    restartCopies(connection);
   };
   connection.subscribe(connected);
   connection.onEvent(event => {

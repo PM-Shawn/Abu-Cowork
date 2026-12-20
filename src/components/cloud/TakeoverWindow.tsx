@@ -27,6 +27,7 @@ import {
   type ScreencastFrameHeader,
 } from '@/core/cloud/bridge';
 import { CloudDisconnectedError, CloudRpcError } from '@/core/cloud/client';
+import { isCurrentCloudConnection } from '@/core/cloud/currentConnection';
 import type { BrowserTakeoverInput } from '@/core/cloud/connection';
 import {
   buildKeyTakeoverInput,
@@ -55,6 +56,7 @@ type Target = { conversationId: string } | { site: string };
 /** One opening of the window: its page, its screen stream and how far it got. */
 interface Session {
   target: Target;
+  current(): boolean;
   transferId: string | null;
   stopped: boolean;
   completing: boolean;
@@ -115,7 +117,7 @@ function TakeoverWindow({ relogin = false, onFocusUnplaced }: {
     session.stopped = true;
     if (session.transferId === null) return;
     void closeTakeoverStream(session.transferId);
-    if (!session.completing) withdraw(session.transferId);
+    if (!session.completing && session.current()) withdraw(session.transferId);
   }, [withdraw]);
 
   const fail = useCallback((session: Session, error: unknown) => {
@@ -127,6 +129,7 @@ function TakeoverWindow({ relogin = false, onFocusUnplaced }: {
   const send = useCallback((session: Session, input: BrowserTakeoverInput) => {
     const { transferId } = session;
     if (session.stopped || session.completing || transferId === null) return;
+    if (!session.current()) return fail(session, new CloudDisconnectedError());
     const sent = 'site' in session.target
       ? connection.sendBrowserReloginInput(transferId, input)
       : connection.sendBrowserTakeoverInput(session.target.conversationId, transferId, input);
@@ -141,7 +144,11 @@ function TakeoverWindow({ relogin = false, onFocusUnplaced }: {
   useEffect(() => {
     const target: Target | null = conversationId !== null ? { conversationId } : site !== undefined ? { site } : null;
     if (!open || target === null) return;
-    const session: Session = { target, transferId: null, stopped: false, completing: false };
+    const { server, revision } = connection.getSnapshot();
+    const session: Session = {
+      target, transferId: null, stopped: false, completing: false,
+      current: () => !relogin || isCurrentCloudConnection(connection.getSnapshot(), server, revision),
+    };
     sessionRef.current = session;
     shownRef.current = null;
     composingRef.current = false;
@@ -161,11 +168,12 @@ function TakeoverWindow({ relogin = false, onFocusUnplaced }: {
     };
 
     const start = async () => {
-      const serverId = connection.getSnapshot().server?.serverId;
-      if (!serverId) throw new CloudDisconnectedError();
+      const serverId = server?.serverId;
+      if (!serverId || !session.current()) throw new CloudDisconnectedError();
       const offer = 'site' in target
         ? await connection.openBrowserRelogin(target.site)
         : await connection.openBrowserTakeover(target.conversationId);
+      if (!session.current()) throw new CloudDisconnectedError();
       if (session.stopped) {
         withdraw(offer.transferId);
         return;
@@ -195,7 +203,7 @@ function TakeoverWindow({ relogin = false, onFocusUnplaced }: {
       if (urls.shown !== null && urls.shown !== urls.received) URL.revokeObjectURL(urls.shown);
       urlsRef.current = { received: null, shown: null };
     };
-  }, [open, conversationId, site, connection, fail, stop, withdraw, attempt]);
+  }, [open, conversationId, site, connection, fail, stop, withdraw, attempt, relogin]);
 
   useEffect(() => {
     if (!open) return;
@@ -218,6 +226,7 @@ function TakeoverWindow({ relogin = false, onFocusUnplaced }: {
   const handleDone = async () => {
     const session = sessionRef.current;
     if (!session || session.stopped || session.completing || session.transferId === null || !shownRef.current) return;
+    if (!session.current()) return fail(session, new CloudDisconnectedError());
     session.completing = true;
     setCompleting(true);
     try {

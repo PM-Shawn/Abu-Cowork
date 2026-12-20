@@ -94,6 +94,75 @@ describe('CloudFoldersPanel', () => {
     setLanguage('system');
   });
 
+  it.each(['create', 'delete'])('allows retry after a failed refresh during %s', async kind => {
+    vi.useFakeTimers({ now: T });
+    const { deps, call } = fakeCloudFolderDeps();
+    await act(async () => { render(<CloudFoldersPanel deps={deps} revision={1} />, { wrapper: DesignSystemProvider }); });
+    await act(async () => { fireEvent.click(screen.getByText('每周资料')); });
+    if (kind === 'create') {
+      fireEvent.click(screen.getByText('新建云端文件夹'));
+      fireEvent.change(screen.getByLabelText('文件夹名称'), { target: { value: '新文件夹' } });
+      call.mockImplementationOnce(call.getMockImplementation()!).mockRejectedValueOnce(new Error('refresh'));
+      await act(async () => { fireEvent.click(screen.getByText('创建')); });
+      expect(screen.queryByRole('dialog')).toBeNull();
+    } else {
+      fireEvent.click(screen.getAllByText('删除')[0]);
+      passSettleInterval();
+      call.mockRejectedValueOnce(new Error('refresh'));
+      await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByText('删除')); });
+      expect(screen.getByText('上传文件').closest('button')).toBeDisabled();
+    }
+    expect(screen.getByText(/显示的是上次读取/)).toBeVisible();
+    await act(async () => { fireEvent.click(screen.getByText('重试')); });
+    expect(screen.queryByText(/显示的是上次读取/)).toBeNull();
+    expect(screen.getByText('上传文件').closest('button')).toBeEnabled();
+    expect(screen.getAllByText('删除')[0].closest('button')).toBeEnabled();
+    if (kind === 'create') expect(screen.getByRole('button', { name: '新文件夹' })).toHaveAttribute('aria-expanded', 'true');
+  });
+
+  it('ignores an earlier failure after a fresh folder list', async () => {
+    vi.useFakeTimers({ now: T });
+    const { deps, call } = fakeCloudFolderDeps();
+    let fail!: (error: Error) => void;
+    call.mockReturnValueOnce(new Promise<never>((_, reject) => { fail = reject; }));
+    const view = render(<CloudFoldersPanel deps={deps} revision={1} />, { wrapper: DesignSystemProvider });
+    await act(async () => { view.rerender(<CloudFoldersPanel deps={{ ...deps }} revision={1} />); });
+    await act(async () => { fail(new Error('old')); });
+    await act(async () => { fireEvent.click(screen.getByText('每周资料')); });
+    expect(screen.getByText('上传文件').closest('button')).toBeEnabled();
+  });
+
+  it.each(['revision', 'server', 'offer', 'second', 'picker', 'download'])('stops a transfer at %s when the connection changes', async stage => {
+    vi.useFakeTimers({ now: T });
+    const { deps, call, host } = fakeCloudFolderDeps();
+    await act(async () => { render(<CloudFoldersPanel deps={deps} revision={1} />, { wrapper: DesignSystemProvider }); });
+    await act(async () => { fireEvent.click(screen.getByText('每周资料')); });
+    const snapshot = cloudConnection.getSnapshot();
+    const change = () => vi.mocked(cloudConnection.getSnapshot).mockReturnValue(stage === 'server'
+      ? { ...snapshot, server: { ...snapshot.server!, serverId: 'other' } }
+      : { ...snapshot, revision: 2 });
+    const local = host.getMockImplementation()!;
+    const remote = call.getMockImplementation()!;
+    host.mockImplementation(async (action, req) => {
+      const result = await local(action, req);
+      if (action === 'file.describe' && ['revision', 'server'].includes(stage)
+        || action === 'file.send' && stage === 'second' || action === 'file.chooseFolder' && stage === 'picker') change();
+      return result;
+    });
+    call.mockImplementation(async (method, params) => {
+      const result = await remote(method, params);
+      if (stage === 'offer' || stage === 'download') change();
+      return result;
+    });
+    const downloading = stage === 'picker' || stage === 'download';
+    vi.mocked(openDialog).mockResolvedValueOnce(['/one', '/two']);
+    await act(async () => { fireEvent.click(screen.getByText(downloading ? '下载到电脑' : '上传文件')); });
+    expect(call.mock.calls.filter(([m]) => m.endsWith('.put'))).toHaveLength(['offer', 'second'].includes(stage) ? 1 : 0);
+    expect(call.mock.calls.filter(([m]) => m.endsWith('.get'))).toHaveLength(stage === 'download' ? 1 : 0);
+    expect(host.mock.calls.filter(([m]) => m === 'file.save' || m === 'file.send')).toHaveLength(stage === 'second' ? 1 : 0);
+    expect(host.mock.calls.filter(([m]) => m === 'file.describe')).toHaveLength(downloading ? 0 : 1);
+  });
+
   it.each(['folder', 'file', 'connection'])('checks the %s again before deleting from cloud storage', async change => {
     vi.useFakeTimers({ now: T });
     const { deps, call } = fakeCloudFolderDeps();

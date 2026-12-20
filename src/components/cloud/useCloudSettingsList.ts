@@ -18,6 +18,8 @@ export function useCloudActionGuard(connection: CloudConnection, server: Pick<Pa
   }, [connection, server, revision]);
 }
 
+export type ChangeResult = 'readFailed' | 'connectionChanged' | 'targetChanged' | 'submitted' | 'refreshFailed';
+
 export function useCloudSettingsList<T>(
   connection: CloudConnection, server: PairedServer, revision: number, connected: boolean,
   initial: () => T[] | null, read: () => Promise<T[]>, remember: (items: T[]) => void,
@@ -60,16 +62,20 @@ export function useCloudSettingsList<T>(
   const canAct = (matches: (rows: T[]) => boolean) =>
     current() && !changing.current && latest.current !== null && matches(latest.current);
   // A different device can replace the target without sending this page an event.
-  const change = async (matches: (rows: T[]) => boolean, send: () => Promise<void>, leavesServer = false) => {
-    if (!canAct(matches)) return false;
+  const change = async (matches: (rows: T[]) => boolean, send: () => Promise<void>, leavesServer = false): Promise<ChangeResult> => {
+    if (!current()) return 'connectionChanged';
+    if (changing.current || !latest.current) return 'readFailed';
+    if (!matches(latest.current)) return 'targetChanged';
     changing.current = true;
     setBusy(true);
     try {
       const rows = await reload();
-      if (!current() || !rows || latest.current !== rows || !matches(rows)) return false;
+      if (!current()) return 'connectionChanged';
+      if (!rows || latest.current !== rows) return 'readFailed';
+      if (!matches(rows)) return 'targetChanged';
       await send();
-      if (leavesServer || !current(false)) return false;
-      return !!await reload();
+      if (leavesServer) return 'submitted';
+      return current(false) && await reload() ? 'submitted' : 'refreshFailed';
     } finally {
       changing.current = false;
       setBusy(false);

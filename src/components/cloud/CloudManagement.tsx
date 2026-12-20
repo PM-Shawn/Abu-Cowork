@@ -17,7 +17,7 @@ import { TextField } from '@/components/ds/text-field';
 import type { CloudConnection } from '@/core/cloud/connection';
 import { CloudHostError } from '@/core/cloud/bridge';
 import { isCurrentCloudConnection } from '@/core/cloud/currentConnection';
-import { backupCopyDate, configureAutomaticBackup, onBackupCopyChange, restoreSelectedBackup, saveBackupToComputer } from '@/core/cloud/backupCopy';
+import { backupCopyDate, backupCopyFailure, configureAutomaticBackup, onBackupCopyChange, restoreSelectedBackup, saveBackupToComputer } from '@/core/cloud/backupCopy';
 import { CloudDisconnectedError, CloudRpcError, type PairedServer } from '@/core/cloud/client';
 import { redactFailureText } from '@/core/diagnostic/scrub';
 import { useRowFocus } from '@/components/common/useRowFocus';
@@ -195,6 +195,7 @@ function ManagementSections({ connection, server, connected, revision, restoreFo
   const operation = useSyncExternalStore(subscribeBackup, () => backupOperation);
   const working = operation?.serverId === server.serverId && operation.deviceId === server.deviceId ? operation.kind : undefined;
   const localBackup = useSyncExternalStore(onBackupCopyChange, () => backupCopyDate(server));
+  const copyFailure = useSyncExternalStore(onBackupCopyChange, () => backupCopyFailure(connection, server));
   const [loading, startTransition] = useTransition();
   const busy = !connected || !!operation || otherWork || loading;
   const backupControl = (kind: BackupAction, unavailable = false) => ({
@@ -485,7 +486,7 @@ function ManagementSections({ connection, server, connected, revision, restoreFo
           <Switch id="cloud-auto-update" checked={settings.autoUpdate} disabled={busy} onCheckedChange={autoUpdate => void request('settings', () => saveSettings({ autoUpdate }))} />
         </SettingRow>}
       </SettingGroup>}
-      {(connected || settings || localBackup !== undefined || restoreNotice || failure) && <SettingGroup title={m.backups}>
+      {(connected || settings || localBackup !== undefined || copyFailure || restoreNotice || failure) && <SettingGroup title={m.backups}>
         <SettingRow title={<span className="inline-flex items-center gap-2">
           <label htmlFor="cloud-backup-password">{m.password}</label>
           {settings?.backupKeySet && <Tag tone="success">{m.passwordSet}</Tag>}
@@ -515,6 +516,7 @@ function ManagementSections({ connection, server, connected, revision, restoreFo
         {localBackup !== undefined && <p className="py-3 text-ui text-label">{format(m.localBackup, {
           date: new Intl.DateTimeFormat(locale, { month: 'long', day: 'numeric' }).format(localBackup),
         })}</p>}
+        {copyFailure && <InlineMessage tone="warning">{m.copyRetry[copyFailure]}</InlineMessage>}
         <div className="flex gap-2 py-3"><Button ref={connected ? restoreFocus : undefined} size="sm" {...backupControl('restore')} onClick={() => request('restore', async progress => {
           await restoreSelectedBackup(connection, server.serverId, () => askPassword('restore', progress),
             active => { progress.checkingIdentity = active; }, progress.check);

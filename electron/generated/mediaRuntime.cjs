@@ -52726,6 +52726,11 @@ var zhCN = {
     never: "还没有在线过",
     rename: "修改名称",
     renameLabel: "设备名称",
+    renameFailed: {
+      readFailed: "无法读取设备列表。请重试，列表更新后再保存名称。",
+      connectionChanged: "连接已改变。请等设备列表更新后再保存名称。",
+      targetChanged: "设备信息已更改。请确认后重新保存名称。"
+    },
     remove: "移除",
     removeConfirmTitle: "移除这台设备？",
     removeConfirmMessage: "「{name}」会立刻断开，要重新配对才能连接。它发起、还没开始的任务会取消，已经开始的照常做完；它创建的定时任务不取消。",
@@ -52779,6 +52784,13 @@ var zhCN = {
         installCommandRequired: "这个新版本不能自动安装，服务器仍在使用当前版本。请使用安装命令更新服务器。"
       },
       autoBackupFailed: "今天的自动备份试了 3 次都没有完成，明天会再试。",
+      copyFailed: "自动备份未能保存到这台电脑，Abu 会自动再试。",
+      copyRetry: {
+        space: "这台电脑的磁盘空间不足，未能取回新备份。请腾出空间，Abu 会自动再试。",
+        folder: "备份文件夹找不到或已更换，未能取回新备份。请关闭再打开「自动备份」，重新选择文件夹。",
+        permission: "没有写入备份文件夹的权限，未能取回新备份。请允许 Abu 写入该文件夹，Abu 会自动再试。",
+        other: "这台电脑未能取回新备份，Abu 会自动再试。"
+      },
       backupSavedUnconfirmed: "备份已保存到电脑，但服务器没有接受这次保存的确认。服务器上的这份备份会在完成一天后删除。",
       passwordChangedElsewhere: "备份密码已在「{device}」上更改。之后的备份用新密码，之前保存的备份仍然用原来的密码。",
       autoBackupMovedElsewhere: "自动备份已改为保存到「{device}」。",
@@ -57721,6 +57733,11 @@ The task was blocked by permissions at the "{mode}" tier: {list}. Raise the task
     never: "Not online yet",
     rename: "Rename",
     renameLabel: "Device name",
+    renameFailed: {
+      readFailed: "Could not load the devices. Retry loading the list, then save the name again.",
+      connectionChanged: "The connection changed. Save the name again after the list updates.",
+      targetChanged: "The device details changed. Check the device and save the name again."
+    },
     remove: "Remove",
     removeConfirmTitle: "Remove this device?",
     removeConfirmMessage: '"{name}" is disconnected at once and has to pair again to connect. Tasks it started that have not begun are cancelled; tasks already running finish. Scheduled tasks it created stay.',
@@ -57774,6 +57791,13 @@ The task was blocked by permissions at the "{mode}" tier: {list}. Raise the task
         installCommandRequired: "This new version cannot be installed automatically. The server is still running the current version. Run the install command to update the server."
       },
       autoBackupFailed: "Today's automatic backup failed 3 times. It will try again tomorrow.",
+      copyFailed: "The automatic backup could not be saved to this computer. Abu will retry automatically.",
+      copyRetry: {
+        space: "There was not enough disk space to save the latest backup. Free up space on this computer. Abu will retry automatically.",
+        folder: 'The latest backup was not saved because the backup folder is missing or has changed. Turn "Automatic backups" off and on again to choose a folder.',
+        permission: "Abu could not save the latest backup. Allow Abu to write to the backup folder. Abu will retry automatically.",
+        other: "This computer could not download the latest backup. Abu will retry automatically."
+      },
       backupSavedUnconfirmed: "The backup is saved on this computer, but the server did not accept the confirmation. The server removes its copy a day after the backup was finished.",
       passwordChangedElsewhere: 'The backup password was changed on "{device}". Later backups use the new password; backups saved before still use the previous password.',
       autoBackupMovedElsewhere: 'Automatic backups are now saved to "{device}".',

@@ -124,7 +124,35 @@ describe('DevicesPanel', () => {
     expect(connection.removeOtherDevices).not.toHaveBeenCalled();
   });
 
-  it('holds a rename to the connection on which editing began', async () => {
+  it.each(['read', 'target', 'connection', 'refresh'])('keeps only an unsubmitted rename after %s changes', async cause => {
+    vi.useFakeTimers({ now: T });
+    const connection = deviceList([OFFICE, PHONE]);
+    await act(async () => { renderPanel(connection); });
+    fireEvent.click(screen.getAllByRole('button', { name: '修改名称' })[1]);
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: '新名称' } });
+    if (cause === 'refresh') connection.listDevices.mockResolvedValueOnce([OFFICE, PHONE]);
+    if (cause === 'refresh' || cause === 'read') connection.listDevices.mockRejectedValueOnce(new Error('read'));
+    if (cause === 'target') connection.listDevices.mockResolvedValueOnce([OFFICE, { ...PHONE, name: '另一个名称' }]);
+    if (cause === 'connection') connection.getSnapshot.mockReturnValue({ ...connection.getSnapshot(), revision: 2 });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '保存' })); });
+    if (cause === 'refresh') {
+      expect(connection.renameDevice).toHaveBeenCalledOnce();
+      expect(screen.queryByRole('textbox')).toBeNull();
+      expect(screen.getByText(/显示的是上次读取/)).toBeVisible();
+      return;
+    }
+    expect(connection.renameDevice).not.toHaveBeenCalled();
+    expect(screen.getByRole('textbox')).toHaveValue('新名称');
+    expect(screen.getByRole('textbox').closest('form')).toHaveTextContent(
+      cause === 'read' ? /无法读取设备列表/ : cause === 'target' ? /设备信息已更改/ : /连接已改变/);
+    if (cause === 'connection') return;
+    if (cause === 'read') await act(async () => { fireEvent.click(screen.getByRole('button', { name: '重试' })); });
+    if (cause === 'target') connection.listDevices.mockResolvedValueOnce([OFFICE, { ...PHONE, name: '另一个名称' }]);
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '保存' })); });
+    expect(connection.renameDevice).toHaveBeenCalledWith('phone', '新名称');
+  });
+
+  it('checks a rename on the new connection after reconnecting', async () => {
     vi.useFakeTimers({ now: T });
     const connection = deviceList([OFFICE, PHONE]);
     const view = renderPanel(connection);
@@ -136,8 +164,7 @@ describe('DevicesPanel', () => {
       <DevicesPanel connection={connection as unknown as CloudConnection} thisDeviceId="office" server={server} revision={2} />
     </DesignSystemProvider>); });
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: '保存' })); });
-    expect(connection.renameDevice).not.toHaveBeenCalled();
-    expect(useToastStore.getState().toasts.at(-1)?.type).toBe('error');
+    expect(connection.renameDevice).toHaveBeenCalledWith('phone', '新名称');
   });
 
   it.each(['missing', 'replaced', 'others', 'failed', 'revision', 'device', 'server', 'rename'])(

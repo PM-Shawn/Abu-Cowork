@@ -243,6 +243,22 @@ describe('CloudSettings', () => {
     }
   });
 
+  it('preserves the device draft across an offline interval', async () => {
+    vi.useFakeTimers({ now: T });
+    const connection = createConnection([]);
+    await act(async () => { renderSettings(connection); });
+    fireEvent.click(screen.getByRole('button', { name: '修改名称' }));
+    fireEvent.change(screen.getByRole('textbox', { name: '设备名称' }), { target: { value: '新名称' } });
+    const paired = connection.getSnapshot();
+    for (const status of ['offline', 'connected'] as const) {
+      connection.getSnapshot.mockReturnValue({ ...paired, revision: 2, status });
+      await act(async () => { for (const [listener] of connection.subscribe.mock.calls) listener(); });
+      expect(screen.getByRole('textbox', { name: '设备名称' })).toHaveValue('新名称');
+    }
+    await act(async () => { fireEvent.click(within(screen.getByTestId('cloud-devices')).getByRole('button', { name: '保存' })); });
+    expect(connection.renameDevice).toHaveBeenCalledOnce();
+  });
+
   it('keeps successful reads read-only across reopening offline and isolates pairings', async () => {
     vi.useFakeTimers({ now: T });
     const connection = createConnection([{ site: 'shop.example', updatedAt: T }]);
@@ -527,6 +543,42 @@ describe('CloudSettings saved browser logins', () => {
       fireEvent.load(await within(window).findByRole('img', { name: '云端浏览器画面' }));
       return { table, window };
     }
+
+    it('stops relogin completion when the paired device changes', async () => {
+      vi.useFakeTimers({ now: T });
+      const connection = createConnection([{ site: 'bank.example', updatedAt: T - 1, invalidAt: T }]);
+      await act(async () => { renderSettings(connection); });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: '重新登录' })); });
+      const frame = (frameId: number) => {
+        act(() => {
+          for (const listener of listeners) listener({ type: 'frame', transferId: 'relogin-1', jpeg: new Uint8Array([1]),
+            header: { frameId, size: 1, width: 800, height: 600, url: 'https://bank.example/', focusOrigin: null } });
+        });
+        fireEvent.load(screen.getByRole('img', { name: '云端浏览器画面' }));
+      };
+      frame(1);
+      const snapshot = connection.getSnapshot();
+      connection.getSnapshot.mockReturnValue({ ...snapshot, server: { ...snapshot.server!, deviceId: 'other' } });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: '完成了' })); });
+      expect(connection.completeBrowserRelogin).not.toHaveBeenCalled();
+      expect(connection.cancelBrowserTakeover).not.toHaveBeenCalled();
+    });
+
+    it('drops a relogin offer that arrives on another connection', async () => {
+      vi.useFakeTimers({ now: T });
+      const connection = createConnection([{ site: 'bank.example', updatedAt: T - 1, invalidAt: T }]);
+      await act(async () => { renderSettings(connection); });
+      let release!: () => void;
+      const pending = new Promise<void>(resolve => { release = resolve; });
+      const open = connection.openBrowserRelogin.getMockImplementation()!;
+      connection.openBrowserRelogin.mockImplementationOnce(async () => { await pending; return open(); });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: '重新登录' })); });
+      expect(connection.openBrowserRelogin).toHaveBeenCalledOnce();
+      connection.getSnapshot.mockReturnValue({ ...connection.getSnapshot(), revision: 2 });
+      await act(async () => { release(); });
+      expect(cloud).not.toHaveBeenCalledWith('takeover.open', expect.anything());
+      expect(connection.cancelBrowserTakeover).not.toHaveBeenCalled();
+    });
 
     it('opens the cloud browser on the site, and after 「完成了」 the row is a saved sign-in again', async () => {
       const connection = createConnection([

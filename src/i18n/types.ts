@@ -4727,6 +4727,7 @@ export interface TranslationDict {
     never: string;
     rename: string;
     renameLabel: string;
+    renameFailed: Record<'readFailed' | 'connectionChanged' | 'targetChanged', string>;
     remove: string;
     removeConfirmTitle: string;
     removeConfirmMessage: string;
@@ -4772,6 +4773,8 @@ export interface TranslationDict {
         string
       >;
       autoBackupFailed: string;
+      copyFailed: string;
+      copyRetry: Record<'space' | 'folder' | 'permission' | 'other', string>;
       // The server refused the report of a manual backup this computer saved, sent again on reconnecting.
       backupSavedUnconfirmed: string;
       // Told once on each other computer: {device} is the computer the change was made on.

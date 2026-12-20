@@ -12,7 +12,8 @@ import CloudNeedsActionSection from '@/components/cloud/CloudNeedsActionSection'
 import { runAgentLoopDispatched } from '@/core/agent/agentLoopRunner';
 import { CloudDisconnectedError } from '@/core/cloud/client';
 import { cloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
-import { transcriptForExport } from '@/core/cloud/serverTranscript';
+import { transcriptForExport, visibleTranscriptMessages } from '@/core/cloud/serverTranscript';
+import * as handoff from '@/core/cloud/handoff';
 import { useHandoffStore } from '@/core/cloud/handoffStore';
 import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore, type CloudGoal } from '@/stores/cloudTaskStore';
@@ -133,7 +134,7 @@ describe('ChatView cloud sends', () => {
     }));
     useEnterpriseStore.setState({ mode: { kind: 'personal' }, initialized: true });
     useToastStore.setState(useToastStore.getInitialState(), true);
-    useCloudTaskStore.setState({ links: {}, conversations: {}, goals: {}, sends: {}, uploadRequests: {}, cloudFolders: [] });
+    useCloudTaskStore.setState({ links: {}, conversations: {}, goals: {}, sends: {}, uploadRequests: {}, cloudFolders: [], runHistory: {} });
     useRunLocationStore.setState({ lastRunLocation: 'cloud' });
     const snapshot: CloudSnapshot = { status: 'connected', server: SERVER, revision: 1 };
     vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue(snapshot);
@@ -148,6 +149,7 @@ describe('ChatView cloud sends', () => {
 
   afterEach(() => {
     cleanup();
+    for (const toast of useToastStore.getState().toasts) useToastStore.getState().removeToast(toast.id);
     vi.useRealTimers();
     useCloudTaskStore.setState({ conversations: {} });
     vi.restoreAllMocks();
@@ -567,6 +569,112 @@ describe('ChatView cloud sends', () => {
       await act(async () => { useCloudTaskStore.getState().setConversations([item], cloudConnection.getSnapshot()); });
       await send();
       expect(call).toHaveBeenCalledWith('questions.answer', expect.objectContaining({ questionId: 'q', answer: 'HTML' }));
+    });
+
+    it('refreshes a newly linked copy when the run finishes before its first listing', async () => {
+      vi.useFakeTimers({ now: 1000 });
+      installHost();
+      const localId = handedOffConversation('cloud-9');
+      const state = useCloudTaskStore.getState;
+      state().link(localId, 'cloud-9', SERVER.serverId);
+      state().applyRunState({ conversationId: 'cloud-9', state: 'running' }, SERVER.serverId);
+      call.mockImplementation(async method => method === 'handoff.readCopy' ? cloudCopy('完成报告') : serveConversation(method));
+      await act(async () => { render(<ChatView />); });
+      await act(async () => { state().applyRunState({ conversationId: 'cloud-9', state: 'finished' }, SERVER.serverId); });
+      expect(useChatStore.getState().conversations[localId].messages[0].content).toBe('完成报告');
+      expect(state().runHistory['cloud-9']).toBeUndefined();
+    });
+
+    it.each(['read failed', 'moving'])('keeps the copy on this computer in view and unread when its refresh ends with %s', async (outcome) => {
+      vi.useFakeTimers({ now: 1000 });
+      installHost();
+      const localId = handedOffConversation('cloud-9');
+      const state = useCloudTaskStore.getState;
+      state().link(localId, 'cloud-9', SERVER.serverId);
+      state().applyRunState({ conversationId: 'cloud-9', state: 'running' }, SERVER.serverId);
+      const refresh = vi.spyOn(handoff, 'refreshCloudCopy');
+      if (outcome === 'moving') refresh.mockResolvedValue('moving');
+      else refresh.mockRejectedValue(new Error('Unreadable copy'));
+      await act(async () => { render(<ChatView />); });
+      await act(async () => { state().applyRunState({ conversationId: 'cloud-9', state: 'finished' }, SERVER.serverId); });
+      expect(refresh).toHaveBeenCalledWith(localId);
+      expect(screen.queryByText(getI18n().chat.recordUnreadable)).toBeNull();
+      expect(document.querySelector('[data-chat-composer]')).not.toBeNull();
+      expect(state().runHistory['cloud-9']?.unread).toBe(true);
+      refresh.mockRestore();
+    });
+
+    it('marks a run read when newer lines arrive with the refresh of the copy', async () => {
+      vi.useFakeTimers({ now: 1000 });
+      installHost();
+      const localId = handedOffConversation('cloud-9');
+      const state = useCloudTaskStore.getState;
+      state().link(localId, 'cloud-9', SERVER.serverId);
+      state().applyRunState({ conversationId: 'cloud-9', state: 'running' }, SERVER.serverId);
+      const refresh = vi.spyOn(handoff, 'refreshCloudCopy').mockImplementation(async (id) => {
+        queueMicrotask(() => queueMicrotask(() => queueMicrotask(() => useChatStore.setState((s) => {
+          s.conversations[id].messages = [{ ...FIRST, content: '更新的内容' }];
+        }))));
+        return undefined;
+      });
+      await act(async () => { render(<ChatView />); });
+      await act(async () => { state().applyRunState({ conversationId: 'cloud-9', state: 'finished' }, SERVER.serverId); });
+      expect(useChatStore.getState().conversations[localId].messages[0].content).toBe('更新的内容');
+      expect(state().runHistory['cloud-9']).toBeUndefined();
+      refresh.mockRestore();
+    });
+
+    it.each(['switch', 'retry', 'online', 'local'])('waits for the post-run messages before marking read on %s', async mode => {
+      vi.useFakeTimers({ now: 1000 });
+      const change = watchConnection();
+      const state = useCloudTaskStore.getState;
+      const local = mode === 'local';
+      const item = local ? { ...remote, id: 'cloud-9' } : remote;
+      if (local) {
+        installHost();
+        const id = handedOffConversation(item.id);
+        state().link(id, item.id, SERVER.serverId);
+        state().setConversations([item], cloudConnection.getSnapshot());
+        await act(async () => { render(<ChatView />); });
+      } else await openRemote();
+      if (mode !== 'online') {
+        await change('offline', 2);
+        if (!local) expect(visibleTranscriptMessages(state().conversations[item.id])?.[0].content).toBe(FIRST.content);
+        await change('connected', 3);
+      }
+      let finish!: () => void;
+      let fail!: (error: Error) => void;
+      const pending = new Promise<void>((resolve, reject) => { finish = resolve; fail = reject; });
+      const read = local ? 'handoff.readCopy' : 'conversations.read';
+      call.mockClear();
+      call.mockImplementation(async method => {
+        if (method === read) {
+          await pending;
+          if (local) return cloudCopy('完成报告');
+          return { lines: [{ ...FIRST, content: '完成报告' }], firstLine: 0, lastLine: 0, totalLines: 1 };
+        }
+        return serveConversation(method);
+      });
+      await act(async () => {
+        if (mode === 'online') state().applyRunState({ conversationId: item.id, state: 'finished' }, SERVER.serverId);
+        else state().setConversations([{ ...item, status: mode === 'retry' ? 'failed' : 'finished' }], cloudConnection.getSnapshot());
+      });
+      expect(state().runHistory[item.id]?.unread).toBe(true);
+      expect(call.mock.calls.map(([method]) => method)).toContain(read);
+      if (mode === 'switch') await act(async () => { useChatStore.getState().createConversation(); });
+      if (mode === 'retry') {
+        await act(async () => { fail(new CloudDisconnectedError()); });
+        expect(state().runHistory[item.id]?.unread).toBe(true);
+        call.mockImplementation(serveConversation);
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: getI18n().common.retry })); });
+      } else await act(async () => { finish(); });
+      if (mode === 'switch') expect(state().runHistory[item.id]?.unread).toBe(true);
+      else {
+        const chat = useChatStore.getState();
+        const messages = local ? chat.conversations[chat.activeConversationId!].messages : visibleTranscriptMessages(state().conversations[item.id]);
+        expect(messages?.[0].content).toBe(mode === 'retry' ? FIRST.content : '完成报告');
+        expect(state().runHistory[item.id]).toBeUndefined();
+      }
     });
 
     it('keeps cloud completion unread through a pending read and failure until retry succeeds', async () => {

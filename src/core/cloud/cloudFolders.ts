@@ -38,10 +38,11 @@ export const listCloudFolderFiles = async (deps: CloudTaskDeps, folderId: string
  * holds another spelling of its name) is the `CloudRpcError` of that refusal, and is not sent again.
  */
 export async function addFilesToCloudFolder(deps: CloudTaskDeps, folderId: string, paths: string[],
-  onFile: (file: PickedFile) => void = () => {}): Promise<PickedFile[]> {
+  onFile: (file: PickedFile) => void = () => {}, check?: () => void): Promise<PickedFile[]> {
   const added: PickedFile[] = [];
   for (const path of paths) {
-    const file = await putFile(deps, folderId, path, (name) => name);
+    check?.();
+    const file = await putFile(deps, folderId, path, (name) => name, check);
     added.push(file);
     onFile(file);
   }
@@ -49,12 +50,14 @@ export async function addFilesToCloudFolder(deps: CloudTaskDeps, folderId: strin
 }
 
 /** Sends one file of this computer to `target(its name)` in a cloud folder. */
-async function putFile(deps: CloudTaskDeps, folderId: string, source: string, target: (name: string) => string): Promise<PickedFile> {
+async function putFile(deps: CloudTaskDeps, folderId: string, source: string, target: (name: string) => string, check?: () => void): Promise<PickedFile> {
   const file = await deps.host<PickedFile>('file.describe', { serverId: deps.serverId, path: source });
+  check?.();
   const offer = await deps.call('cloudFolders.files.put', {
     folderId, path: target(file.name), size: file.size, sha256: file.sha256, mtime: file.mtime, executable: file.executable,
     clientRequestId: deps.newRequestId(),
   });
+  check?.();
   requireUploaded(await deps.host<BulkUploadAck>('file.send', { serverId: deps.serverId, token: file.token, header: offer }));
   return file;
 }
@@ -69,8 +72,9 @@ export async function addAttachmentsToCloudFolder(deps: CloudTaskDeps, folderId:
 }
 
 /** Saves a file of a cloud folder into a folder the person picked (`chooseSaveFolder`); returns the name it got. */
-export async function saveCloudFolderFile(deps: CloudTaskDeps, input: { folderId: string; path: string; sha256: string; executable: boolean; folder: string }) {
+export async function saveCloudFolderFile(deps: CloudTaskDeps, input: { folderId: string; path: string; sha256: string; executable: boolean; folder: string }, check?: () => void) {
   const offer = await deps.call('cloudFolders.files.get', { folderId: input.folderId, path: input.path });
+  check?.();
   const placed = await deps.host<{ placed: true; path: string }>('file.save', {
     serverId: deps.serverId, group: input.folderId, sha256: input.sha256, header: offer,
     folder: input.folder, name: input.path.split('/').pop()!, executable: input.executable,

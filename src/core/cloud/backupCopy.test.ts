@@ -1,9 +1,9 @@
 import { RpcErrorCode } from '@abu/protocol';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setLanguage } from '@/i18n';
 import { useToastStore } from '@/stores/toastStore';
 import {
-  backupCopyDate, confirmSavedBackups, copyLatestBackup, latestBackup, observeBackupConnection, restoreBackupFromComputer,
+  backupCopyDate, configureAutomaticBackup, confirmSavedBackups, copyLatestBackup, latestBackup, observeBackupConnection, restoreBackupFromComputer,
   saveBackupToComputer, uploadUnlockedBackup,
 } from './backupCopy';
 import { CloudHostError } from './bridge';
@@ -31,6 +31,175 @@ function server(download = backup) {
   });
   return { client: { call } as unknown as Pick<CloudClient, 'call'>, call };
 }
+
+describe('automatic copies on this computer', () => {
+  const advance = (minutes: number) => vi.advanceTimersByTimeAsync(minutes * 60_000);
+  const steps = { prepare: async () => true, paired: () => true, check: () => {} };
+  beforeEach(() => {
+    vi.useFakeTimers({ now: 1000 });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.stubGlobal('navigator', { locks: { request: async (_key: string, run: () => Promise<unknown>) => run() } });
+    localStorage.setItem('abu-backup-copy:server:device', JSON.stringify({ directory: '/chosen', token: 'auto', enabled: true }));
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    useToastStore.setState({ toasts: [] });
+  });
+
+  function automatic() {
+    const snapshot = { status: 'connected', revision: 1, server: { ...computer } };
+    const listeners = new Set<() => void>();
+    const list = vi.fn(async () => ({ items: [] as (typeof backup)[] }));
+    const host = vi.fn(async (_action: string, request: { name?: string }) => ({ ok: true, value: {
+      path: '/chosen', token: 'auto', name: request.name ?? 'Abu-00000000-0000-4000-8000-000000000001.abubackup',
+    } }));
+    vi.stubGlobal('__ABU_SHELL__', { cloud: host });
+    const call = vi.fn(async (method: string) => {
+      if (method === 'backup.list') return list();
+      if (method === 'backup.autoSet') return { ok: true };
+      return server().call(method);
+    });
+    const connection = { call, getSnapshot: () => snapshot, onEvent: () => () => {},
+      subscribe: (listener: () => void) => listeners.add(listener) } as unknown as CloudConnection;
+    const signal = () => { listeners.forEach(listener => listener()); };
+    const start = async () => {
+      observeBackupConnection(connection);
+      observeBackupConnection(connection);
+      expect(listeners.size).toBe(1);
+      await advance(0);
+    };
+    return { snapshot, list, host, call, start, signal, connection };
+  }
+
+  it('checks hourly without overlapping and completes despite a failed second digest write', async () => {
+    const { list, start, host } = automatic();
+    const pending = Promise.withResolvers<{ items: (typeof backup)[] }>();
+    list.mockReturnValueOnce(pending.promise);
+    await start();
+    await advance(120);
+    expect(list).toHaveBeenCalledOnce();
+    pending.resolve({ items: [] });
+    await advance(0);
+    list.mockResolvedValueOnce({ items: [backup] });
+    const write = localStorage.setItem.bind(localStorage);
+    let writes = 0;
+    vi.spyOn(localStorage, 'setItem').mockImplementation((key, value) => {
+      if (key.startsWith('abu-backup-') && key.includes('sha256:') && ++writes === 2) {
+        throw new DOMException('/private/client/secret.abubackup', 'QuotaExceededError');
+      }
+      write(key, value);
+    });
+    await advance(60);
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(host).toHaveBeenCalledOnce();
+    expect(backupCopyDate(computer)).toBe(2);
+    const log = JSON.stringify(vi.mocked(console.error).mock.calls);
+    expect(log).toContain('QuotaExceededError');
+    expect(log).not.toMatch(/private|secret|client|chosen|abu-backup/);
+  });
+
+  it('finishes an immediate copy even if its second digest write fails', async () => {
+    const { list, start } = automatic();
+    list.mockResolvedValueOnce({ items: [backup] });
+    const write = localStorage.setItem.bind(localStorage);
+    vi.spyOn(localStorage, 'setItem').mockImplementation((key, value) => {
+      if (key.startsWith('abu-backup-sha256:')) throw new DOMException('/private/client/secret.abubackup', 'QuotaExceededError');
+      write(key, value);
+    });
+    await start();
+    expect(backupCopyDate(computer)).toBe(2);
+    expect(JSON.stringify(vi.mocked(console.error).mock.calls)).not.toMatch(/private|client|secret|chosen|abu-backup/);
+  });
+
+  it('retries at 1, 5 and 15 minutes, then returns to hourly after success', async () => {
+    const { list, start } = automatic();
+    for (const code of ['unreachable', 'closed', 'ENOSPC']) list.mockRejectedValueOnce(new CloudHostError(code, '/secret'));
+    await start();
+    let calls = 1;
+    for (const minutes of [1, 5, 15, 60]) {
+      await vi.advanceTimersByTimeAsync(minutes * 60_000 - 1);
+      expect(list).toHaveBeenCalledTimes(calls);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(list).toHaveBeenCalledTimes(++calls);
+    }
+    expect(useToastStore.getState().toasts).toHaveLength(0);
+    expect(JSON.stringify(vi.mocked(console.error).mock.calls)).not.toContain('/secret');
+  });
+
+  it('notifies once through hourly failures and reconnects until a success', async () => {
+    const { list, snapshot, start, signal } = automatic();
+    const notify = vi.spyOn(useToastStore.getState(), 'addToast');
+    list.mockRejectedValue(new CloudHostError('closed', 'secret'));
+    await start();
+    await advance(21);
+    expect(notify).toHaveBeenCalledOnce();
+    await advance(120);
+    expect(list).toHaveBeenCalledTimes(6);
+    snapshot.revision++;
+    signal();
+    await advance(21);
+    expect(list).toHaveBeenCalledTimes(10);
+    expect(notify).toHaveBeenCalledOnce();
+    list.mockResolvedValueOnce({ items: [] });
+    await advance(141);
+    expect(notify).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['offline', 'server', 'device', 'disable'])('cancels waiting after %s', async kind => {
+    const { list, snapshot, start, signal, connection } = automatic();
+    await start();
+    expect(vi.getTimerCount()).toBe(1);
+    if (kind === 'offline') snapshot.status = 'offline';
+    if (kind === 'device') snapshot.server.deviceId = 'different';
+    if (kind === 'server') snapshot.server.serverId = 'different';
+    if (kind === 'disable') await configureAutomaticBackup(connection, computer, false, '', steps);
+    signal();
+    expect(vi.getTimerCount()).toBe(0);
+    await advance(120);
+    expect(list).toHaveBeenCalledOnce();
+    snapshot.server = { ...computer };
+    snapshot.status = 'connected';
+    if (kind === 'disable') await configureAutomaticBackup(connection, computer, true, '', steps);
+    else signal();
+    await advance(0);
+    expect(list).toHaveBeenCalledTimes(2);
+  });
+
+  it('rechecks the active connection after waiting for the directory lock', async () => {
+    const { list, snapshot, start } = automatic();
+    const locked = Promise.withResolvers<void>();
+    vi.stubGlobal('navigator', { locks: { request: async (_key: string, run: () => Promise<unknown>) => {
+      await locked.promise;
+      return run();
+    } } });
+    await start();
+    snapshot.server = { ...computer, deviceId: 'new' };
+    locked.resolve();
+    await advance(0);
+    expect(list).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('stops replaying saved reports after the connection changes', async () => {
+    const { snapshot, start, call } = automatic();
+    localStorage.removeItem('abu-backup-copy:server:device');
+    localStorage.setItem(pendingKey, JSON.stringify(['first', 'second']));
+    call.mockImplementation(async () => { snapshot.revision++; return { ok: true }; });
+    await start();
+    expect(call).toHaveBeenCalledOnce();
+    expect(JSON.parse(localStorage.getItem(pendingKey)!)).toEqual(['second']);
+  });
+
+  it('checks the revision when a list finishes', async () => {
+    const { list, start, snapshot, call } = automatic();
+    list.mockImplementationOnce(async () => { snapshot.revision++; return { items: [backup] }; });
+    await start();
+    expect(call).not.toHaveBeenCalledWith('backup.download', expect.anything());
+    expect(vi.getTimerCount()).toBe(0);
+  });
+});
 
 describe('desktop backup copies', () => {
   it('displays a date only for the selected server and device', () => {

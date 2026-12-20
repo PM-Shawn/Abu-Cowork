@@ -8,7 +8,7 @@ import { InlineMessage } from '@/components/ds/inline-message';
 import { Spinner } from '@/components/ds/spinner';
 import type { PairedServer } from '@/core/cloud/client';
 import { lastReadings, rememberReadings } from './cloudSettingsReadings';
-import { useCloudSettingsList } from './useCloudSettingsList';
+import { useCloudSettingsList, type ChangeResult } from './useCloudSettingsList';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ds/table';
 import { Tag } from '@/components/ds/tag';
 import { TextField } from '@/components/ds/text-field';
@@ -30,12 +30,11 @@ function sameDevice(device: DeviceItem, target: DeviceItem) {
 }
 
 function RenameForm({ device, disabled, onDone, save }: {
-  device: DeviceItem; disabled: boolean; onDone: () => void; save: (name: string) => Promise<void>;
+  device: DeviceItem; disabled: boolean; onDone: () => void; save: (name: string) => Promise<ChangeResult>;
 }) {
   const { t } = useI18n();
   const [name, setName] = useState(device.name);
-  // The edit belongs to the device and connection that supplied the initial name.
-  const [saveName] = useState(() => save);
+  const [failure, setFailure] = useState<keyof CloudText['renameFailed'] | null>(null);
   const [busy, setBusy] = useState(false);
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -43,14 +42,15 @@ function RenameForm({ device, disabled, onDone, save }: {
     if (busy || disabled || trimmed === '') return;
     setBusy(true);
     try {
-      await saveName(trimmed);
+      const result = await save(trimmed);
+      if (result === 'submitted' || result === 'refreshFailed') onDone();
+      else setFailure(result);
     } finally {
       setBusy(false);
     }
-    onDone();
   };
   return (
-    <form className="flex items-center gap-2" onSubmit={(event) => void submit(event)}>
+    <form className="flex flex-wrap items-center gap-2" onSubmit={(event) => void submit(event)}>
       <TextField
         aria-label={t.cloud.renameLabel}
         disabled={disabled}
@@ -62,6 +62,7 @@ function RenameForm({ device, disabled, onDone, save }: {
       />
       <Button size="sm" variant="secondary" type="submit" busy={busy} disabled={disabled && !busy}>{t.common.save}</Button>
       <Button size="sm" variant="plain" onClick={onDone}>{t.common.cancel}</Button>
+      {failure && <InlineMessage tone="danger">{t.cloud.renameFailed[failure]}</InlineMessage>}
     </form>
   );
 }
@@ -77,7 +78,9 @@ export default function DevicesPanel({ connection, thisDeviceId, revision, serve
   const { items: devices, failure, readOnly, reload, change } = useCloudSettingsList(
     connection, server, revision, connected, () => connected ? null : lastReadings(server)?.devices ?? null, read, remember,
   );
-  const [renaming, setRenaming] = useState<DeviceItem | null>(null);
+  const [renaming, setRenaming] = useState<Pick<DeviceItem, 'deviceId' | 'pairedAt'> | null>(null);
+  const editing = devices?.find(row => row.deviceId === renaming?.deviceId && row.pairedAt === renaming.pairedAt);
+  if (renaming && !editing) setRenaming(null);
   const [removing, setRemoving] = useState<string | null>(null);
   const tableRef = useRef<HTMLDivElement>(null);
 
@@ -103,7 +106,8 @@ export default function DevicesPanel({ connection, thisDeviceId, revision, serve
     if (!yes) return;
     setRemoving(device.deviceId);
     try {
-      if (await change(rows => rows.some(row => sameDevice(row, device)), () => connection.removeDevice(device.deviceId), self)) {
+      const result = await change(rows => rows.some(row => sameDevice(row, device)), () => connection.removeDevice(device.deviceId), self);
+      if (!self && result === 'submitted') {
         focusAfterRemoval(index);
       }
     } finally {
@@ -126,7 +130,7 @@ export default function DevicesPanel({ connection, thisDeviceId, revision, serve
         const targets = rows.filter(row => row.deviceId !== thisDeviceId);
         return targets.length === others.length && others.every(device => targets.some(row => sameDevice(row, device)));
       };
-      if (await change(unchanged, () => connection.removeOtherDevices())) focusAfterRemoval(0);
+      if (await change(unchanged, () => connection.removeOtherDevices()) === 'submitted') focusAfterRemoval(0);
     } finally {
       setRemoving(null);
     }
@@ -158,20 +162,19 @@ export default function DevicesPanel({ connection, thisDeviceId, revision, serve
               {devices.map((device, index) => (
                 <TableRow key={device.deviceId}>
                   <TableCell>
-                    {renaming && sameDevice(device, renaming) ? (
+                    {device === editing ? (
                       <RenameForm
                         device={device}
                         disabled={readOnly}
                         onDone={() => setRenaming(null)}
-                        save={async (name) => {
-                          await change(rows => rows.some(row => sameDevice(row, renaming)), () => connection.renameDevice(renaming.deviceId, name));
-                        }}
+                        save={name => change(rows => rows.some(row => sameDevice(row, device)), () => connection.renameDevice(device.deviceId, name))}
                       />
                     ) : (
                       <div className="flex items-center gap-2" data-cloud-device-row={device.deviceId}>
                         <span className="min-w-0 max-w-56 truncate" title={device.name}>{device.name}</span>
                         {device.deviceId === thisDeviceId && <Tag>{t.cloud.thisComputer}</Tag>}
-                        <IconButton size="sm" disabled={readOnly} icon={AppIcons.rename} label={t.cloud.rename} onClick={() => setRenaming(device)} />
+                        <IconButton size="sm" disabled={readOnly} icon={AppIcons.rename} label={t.cloud.rename}
+                          onClick={() => setRenaming({ deviceId: device.deviceId, pairedAt: device.pairedAt })} />
                       </div>
                     )}
                   </TableCell>

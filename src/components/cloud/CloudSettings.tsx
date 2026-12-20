@@ -108,7 +108,7 @@ function BrowserLoginsSection({ connection, revision, server, connected }: {
     if (!yes) return;
     setClearing(item.site);
     try {
-      if (await change(hasLogin(item), () => connection.deleteBrowserLogin(item.site))) focusAfterRemoval(index);
+      if (await change(hasLogin(item), () => connection.deleteBrowserLogin(item.site)) === 'submitted') focusAfterRemoval(index);
     } finally {
       setClearing(null);
     }
@@ -294,7 +294,7 @@ export default function CloudSettings() {
       {server && folderDeps && (connected || cached?.folders) &&
         <CloudFoldersPanel key={`folders-${server.deviceId}-${connected}`} deps={folderDeps} revision={snapshot.revision} server={server} connected={connected} />}
       {server && (connected || cached?.devices) &&
-        <DevicesPanel key={`devices-${server.deviceId}-${connected}`} connection={connection} thisDeviceId={server.deviceId} revision={snapshot.revision} server={server} connected={connected} />}
+        <DevicesPanel key={JSON.stringify(['devices', server.serverId, server.deviceId])} connection={connection} thisDeviceId={server.deviceId} revision={snapshot.revision} server={server} connected={connected} />}
       {server && (connected || cached?.logins) &&
         <BrowserLoginsSection key={`logins-${server.deviceId}-${connected}`} connection={connection} revision={snapshot.revision} server={server} connected={connected} />}
       {server && (

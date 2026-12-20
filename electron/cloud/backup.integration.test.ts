@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto';
 import fs, { existsSync, readFileSync, statSync } from 'node:fs';
-import { mkdir, open, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir, open, readFile, readdir, rename, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { create as createTar } from 'tar';
 import { expect, it, vi } from 'vitest';
-import { restoreBackupFromComputer } from '@/core/cloud/backupCopy';
+import { observeBackupConnection, restoreBackupFromComputer } from '@/core/cloud/backupCopy';
+import type { CloudConnection } from '@/core/cloud/connection';
 import { createBackupKey } from '@/core/cloud/backupKey';
 import { CloudDisconnectedError } from '@/core/cloud/client';
 import { createBackup, setBackupKey } from '../../server/src/backup/create';
@@ -76,6 +77,111 @@ it('removes both paths of a failed backup rename and keeps its error code', asyn
   } finally { log.mockRestore(); }
 });
 
+it.each(['first', 'replacement', 'newer', 'failed', 'edited', 'missing', 'replaced'])(
+  'recovers an interrupted desktop copy with real files (%s)', async scenario => {
+    vi.useFakeTimers({ now: T0, toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    const dir = testDir();
+    const folder = join(dir.path, 'copies');
+    const key = 'abu-backup-copy:server:desktop';
+    const files = async () => (await readdir(folder)).filter(name => name !== 'personal.abubackup');
+    let sequence = 1;
+    const bytes = () => Buffer.from('archive ' + sequence);
+    const item = () => ({ id: 'archive' + sequence, sequence, createdAt: sequence, size: bytes().length, sha256: hash(bytes()) });
+    let fail = false;
+    const download = vi.fn(async (_server: unknown, _header: unknown, write: (data: Buffer) => Promise<void>) => {
+      if (fail) throw new Error('interrupted download');
+      await write(bytes());
+    });
+    const host = createBackupHost(dir.path, () => ({ download }), { showOpenDialog: async () => ({ filePaths: [folder] }) });
+    let beforeRecord = '';
+    let placed: string[] = [];
+    const cloud = async (action: string, request: Record<string, unknown>) => {
+      const value = await host.dispatch(action, request, server);
+      if (action === 'backup.receive' && request.transfer) {
+        beforeRecord = localStorage.getItem(key)!;
+        placed = await files();
+      }
+      return { ok: true, value };
+    };
+    const call = vi.fn(async (method: string) => {
+      if (method === 'backup.list') return { items: [item()] };
+      if (method === 'backup.download') return { ...item(), transferId: 'transfer', kind: 'backup', offset: 0, fileName: 'Abu.abubackup' };
+      throw new Error(method);
+    });
+    const load = async () => {
+      const finished = Promise.withResolvers<void>();
+      vi.stubGlobal('navigator', { locks: { request: async (_key: string, run: () => Promise<void>) => {
+        try { await run(); } finally { finished.resolve(); }
+      } } });
+      const snapshot = { server, revision: 1, status: 'connected' };
+      observeBackupConnection({ call, getSnapshot: () => snapshot, subscribe: vi.fn(), onEvent: vi.fn() } as unknown as CloudConnection);
+      await finished.promise;
+      await vi.advanceTimersByTimeAsync(0);
+    };
+    try {
+      await mkdir(folder);
+      await writeFile(join(folder, 'personal.abubackup'), 'mine');
+      const { token } = await host.dispatch('backup.choose', { mode: 'auto' }, server);
+      localStorage.setItem(key, JSON.stringify({ token, directory: folder, enabled: true }));
+      vi.stubGlobal('__ABU_SHELL__', { cloud });
+      if (scenario === 'replacement' || scenario === 'newer') {
+        await load();
+        sequence++;
+      }
+      // Stop the renderer at the host reply so its recording and cleanup never run.
+      const stopped = Promise.withResolvers<void>();
+      vi.stubGlobal('__ABU_SHELL__', { cloud: async (action: string, request: Record<string, unknown>) => {
+        const answer = await cloud(action, request);
+        if (action !== 'backup.receive' || !request.transfer) return answer;
+        stopped.resolve();
+        return new Promise<never>(() => {});
+      } });
+      void load();
+      await stopped.promise;
+      expect(placed).toHaveLength(sequence);
+      const interrupted = JSON.parse(beforeRecord).incoming;
+      expect(interrupted).toEqual({ name: expect.stringMatching(/^Abu-.*\.abubackup$/), sha256: item().sha256 });
+      const target = join(folder, interrupted.name);
+      expect(await readFile(target)).toEqual(bytes());
+      const original = bytes();
+      if (scenario === 'edited') await writeFile(target, 'edited');
+      if (scenario === 'missing' || scenario === 'replaced') await rename(target, join(dir.path, 'moved'));
+      if (scenario === 'replaced') await writeFile(target, original);
+      if (scenario === 'newer' || scenario === 'failed') sequence++;
+      vi.stubGlobal('__ABU_SHELL__', { cloud });
+      download.mockClear();
+      if (scenario === 'failed') {
+        fail = true;
+        await load();
+        const failed = localStorage.getItem(key)!;
+        await load();
+        expect(localStorage.getItem(key)!.length).toBe(failed.length);
+        expect(await readFile(target)).toEqual(original);
+        fail = false;
+      }
+      await load();
+      const recorded = JSON.parse(localStorage.getItem(key)!);
+      expect(recorded.incoming).toBeUndefined();
+      expect(await readFile(join(folder, recorded.copy.name))).toEqual(bytes());
+      if (scenario === 'newer') expect(placed).toHaveLength(3);
+      if (scenario === 'first' || scenario === 'replacement') {
+        expect(download).not.toHaveBeenCalled();
+        expect(recorded.copy.name).toBe(interrupted.name);
+      }
+      if (scenario === 'edited' || scenario === 'replaced') {
+        expect(recorded.copy.name).not.toBe(interrupted.name);
+        expect(await readFile(target)).toEqual(scenario === 'edited' ? Buffer.from('edited') : original);
+        expect(await files()).toHaveLength(2);
+      } else expect(await files()).toEqual([recorded.copy.name]);
+      expect(await readFile(join(folder, 'personal.abubackup'), 'utf8')).toBe('mine');
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+      await host.close();
+      dir.remove();
+    }
+  });
+
 it('writes a verified backup from the transfer registry and preserves edited or unrelated copies', async () => {
   const dir = testDir();
   const transfers = new TransferRegistry(manualClock());
@@ -101,7 +207,9 @@ it('writes a verified backup from the transfer registry and preserves edited or 
   const call = (action: string, params: Record<string, unknown>) => host.dispatch('backup.' + action, params, server);
   try {
     const { token } = await call('choose', { mode: 'auto' });
-    const saved = await call('receive', { token, transfer });
+    const name = 'Abu-00000000-0000-4000-8000-000000000002.abubackup';
+    const saved = await call('receive', { token, transfer, name });
+    expect(saved.name).toBe(name);
     expect(hash(await readFile(saved.path))).toBe(transfer.sha256);
     const unrelated = 'Abu-00000000-0000-4000-8000-000000000001.abubackup';
     await writeFile(join(dir.path, unrelated), bytes);

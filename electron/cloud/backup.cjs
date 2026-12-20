@@ -107,9 +107,10 @@ function createBackupHost(dataDir, links, dialogs) {
     privatePaths.push(recordPath);
     const record = JSON.parse(await fsp.readFile(recordPath, 'utf8'));
     privatePaths.push(record.directory);
-    if (record.token !== token || await fsp.realpath(record.directory) !== record.directory) throw new Error('Backup directory changed');
+    const changed = () => Object.assign(new Error('Backup directory changed'), { code: 'directoryChanged' });
+    if (record.token !== token || await fsp.realpath(record.directory) !== record.directory) throw changed();
     const stat = await fsp.stat(record.directory);
-    if (stat.dev !== record.dev || stat.ino !== record.ino) throw new Error('Backup directory changed');
+    if (stat.dev !== record.dev || stat.ino !== record.ino) throw changed();
     return record.directory;
   }
   return {
@@ -139,13 +140,13 @@ function createBackupHost(dataDir, links, dialogs) {
         await fsp.rename(stage, record);
         return { token, path: directory };
       }
-      if (action === 'backup.receive') {
+      if (action === 'backup.receive' && request.verifyOnly !== true) {
         const transfer = require('../../protocol/src/index.ts').methods['backup.download'].result.parse(request.transfer);
         if (transfer.offset !== 0) throw new Error('Invalid backup download offset');
         const manual = destinations.get(request.token);
         if (manual && manual.serverId !== server.serverId) throw new Error('Unknown backup destination');
         destinations.delete(request.token);
-        const name = 'Abu-' + randomUUID() + '.abubackup';
+        const name = manual ? path.basename(manual.path) : ownedName.parse(request.name);
         const destination = manual?.path ?? path.join(await directoryFor(server, request.token, privatePaths), name);
         const stage = path.join(path.dirname(destination), '.' + randomUUID() + '.partial');
         privatePaths.push(destination, stage);
@@ -175,7 +176,7 @@ function createBackupHost(dataDir, links, dialogs) {
           return { name: path.basename(destination), path: destination };
         } finally { await fsp.rm(stage, { force: true }); }
       }
-      if (action === 'backup.remove') {
+      if (action === 'backup.remove' || action === 'backup.receive') {
         const directory = await directoryFor(server, request.token, privatePaths);
         const name = ownedName.parse(request.name);
         const target = path.join(directory, name);
@@ -190,6 +191,7 @@ function createBackupHost(dataDir, links, dialogs) {
         const current = fs.lstatSync(target, { throwIfNoEntry: false });
         if (current?.ino === stat.ino && current.dev === stat.dev && current.ctimeMs === stat.ctimeMs &&
             hash.digest('hex') === saved.sha256) {
+          if (action === 'backup.receive') return { name, path: target };
           await fsp.unlink(target);
           await fsp.unlink(receipt);
         }

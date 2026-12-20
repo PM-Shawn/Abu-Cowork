@@ -5,6 +5,7 @@ import { useSettingsStore } from '@/stores/settingsStore';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RpcErrorCode } from '@abu/protocol';
 import { CloudRpcError } from '@/core/cloud/client';
+import { CloudHostError } from '@/core/cloud/bridge';
 import offer from '../../../protocol/fixtures/v1/backup.setKey.response.json';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import type { CloudConnection } from '@/core/cloud/connection';
@@ -124,6 +125,59 @@ function answerPassword(value: string) {
 
 describe('backup operations across settings windows', () => {
   const choice = { ok: true, value: { path: '/chosen', token: 'destination' } } as const;
+  it.each([2, 3])('finishes a manual backup when local write %i fails', async position => {
+    const { cloud, start, call } = await openManagement(true);
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const write = localStorage.setItem.bind(localStorage);
+    let index = 0;
+    cloud.mockResolvedValueOnce(choice).mockImplementationOnce(async () => {
+      vi.spyOn(localStorage, 'setItem').mockImplementation((key, value) => {
+        if (++index === position) throw new DOMException('/private/client/secret.abubackup', 'QuotaExceededError');
+        write(key, value);
+      });
+      return { ok: true, value: { name: 'secret.abubackup', path: '/private/client/secret.abubackup' } };
+    });
+    await act(async () => { start('manual'); });
+    expect(call).toHaveBeenCalledWith('backup.saved', { id: 'manual' });
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(JSON.stringify(log.mock.calls)).toContain('QuotaExceededError');
+    expect(JSON.stringify(log.mock.calls)).not.toMatch(/private|client|secret|abu-backup/);
+  });
+
+  it('checks the connection after creating the manual archive', async () => {
+    const { call, cloud, start, snapshot } = await openManagement(true);
+    cloud.mockResolvedValueOnce(choice);
+    call.mockImplementationOnce(async () => { snapshot.revision++; return { id: 'manual', sha256: 'a'.repeat(64) }; });
+    await act(async () => { start('manual'); });
+    expect(cloud).not.toHaveBeenCalledWith('backup.receive', expect.anything());
+    expect(screen.getByRole('alert')).toBeVisible();
+  });
+
+  it.each([
+    ['ENOSPC', '空间不足'], ['ENOENT', '关闭再打开「自动备份」'],['EACCES', '权限'], ['closed', '自动再试'],
+  ])('keeps the automatic setting and explains a failed local copy offline for %s', async (code, reason) => {
+    setLanguage('zh-CN');
+    const { call, cloud, start, m, close, show, snapshot } = await openManagement(true);
+    if (code === 'ENOSPC') localStorage.setItem('abu-backup-copy:server:computer', JSON.stringify({
+      directory: '/chosen', token: 'old', enabled: false, copy: { id: 'old', sequence: 1, createdAt: 1, size: 3,
+        name: 'Abu-00000000-0000-4000-8000-000000000001.abubackup', sha256: 'a'.repeat(64) },
+    }));
+    cloud.mockResolvedValueOnce(choice);
+    call.mockResolvedValueOnce({ ok: true }).mockRejectedValueOnce(new CloudHostError(code, '/private/secret'));
+    await act(async () => { start('automatic'); });
+    expect(screen.getByRole('switch', { name: m.autoBackup })).toBeChecked();
+    expect(screen.queryByText(m.autoBackupSettingFailed)).toBeNull();
+    expect(screen.getByText(/未能取回新备份/)).toHaveTextContent(reason);
+    if (code === 'ENOSPC') expect(screen.getByText(/这台电脑上的备份/)).toBeVisible();
+    close();
+    snapshot.status = 'offline';
+    await show();
+    expect(screen.getByText(/未能取回新备份/)).toHaveTextContent(reason);
+    expect(document.body.textContent).not.toContain('secret');
+    snapshot.status = 'connected';
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000); });
+    expect(screen.queryByText(/未能取回新备份/)).toBeNull();
+  });
   describe.each(['manual', 'automatic'] as const)('%s backup', kind => {
     it('chooses the destination before calculation and clears the visible draft on success', async () => {
       const { cloud, start, submit, call, m } = await openManagement();

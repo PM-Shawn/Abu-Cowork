@@ -35,6 +35,8 @@ import type { LLMAdapter } from '../llm/adapter';
 import type { StreamEvent } from '../../types';
 import type { Message } from '../../types';
 import type { MemoryType } from '../memdir/types';
+import { publicMemoryFilename } from './findMemory';
+import { memoryField } from './promptText';
 
 interface ExtractedMemory {
   name: string;
@@ -232,13 +234,13 @@ export async function extractMemoriesFromConversation(
         scanMemoryFiles(null),
         workspacePath ? scanMemoryFiles(workspacePath) : Promise.resolve([]),
       ]);
-      const allHeaders = [...globalHeaders, ...wsHeaders];
+      const allHeaders = [...globalHeaders, ...wsHeaders].filter(h => !h.private);
       if (allHeaders.length > 0) {
         // Include filename so the extractor can reference it in _replaces
         // when emitting a conflict-resolving update.
         const lines = allHeaders
           .slice(0, MAX_MANIFEST_LINES)
-          .map(h => `- ${h.filename} [${h.type}]: ${h.description}`)
+          .map(h => `- ${memoryField(h.filename)} [${h.type}]: ${memoryField(h.description)}`)
           .join('\n');
         manifestSection = `## 已有记忆索引（用于去重 + 引用 _replaces）\n${lines}\n\n`;
       }
@@ -302,29 +304,15 @@ export async function extractMemoriesFromConversation(
     for (const mem of extracted.slice(0, 5)) { // max 5 entries per extraction
       if (!mem.name || !mem.content || !mem.type) continue;
 
-      // Handle _replaces: delete the conflicting old entry before writing
-      // the new one. If delete fails (e.g. already gone) we still write the
-      // new entry — best-effort. Skipping the new write would leave the user
-      // worse off than before.
-      if (mem._replaces && typeof mem._replaces === 'string') {
-        try {
-          await deleteMemory(mem._replaces, workspacePath);
-          replaced++;
-          // Log the replaced filename only — mem.name is model-generated and
-          // pre-sanitization, so echoing it here would bypass the redaction
-          // funnel for anything credential-shaped the extractor put in it.
-          console.log(`[Memory] Replaced ${mem._replaces} with a new entry`);
-        } catch (err) {
-          console.warn(`[Memory] Failed to delete ${mem._replaces} (proceeding with new entry):`, err);
-        }
-      }
-
       // Each write is independent: if one entry trips the scanner, skip it
       // and continue with the rest. Auto-extraction is best-effort — we
       // never abort the whole flush on a single bad entry.
       try {
-        await writeMemory({
+        const replaces = typeof mem._replaces === 'string' ? mem._replaces : undefined;
+        const filename = await writeMemory({
           name: mem.name,
+          replaces,
+          filename: await publicMemoryFilename(workspacePath, mem.name, mem.type, 'auto_flush'),
           // Empty description → writeMemory derives it from the SANITIZED
           // content. Slicing mem.content here would run before redaction and
           // could truncate a credential below the patterns' length thresholds.
@@ -335,6 +323,9 @@ export async function extractMemoriesFromConversation(
           workspacePath,
         });
         written++;
+        if (replaces && replaces !== filename && await deleteMemory(replaces, workspacePath, { publicOnly: true })) {
+          replaced++;
+        }
       } catch (err) {
         if (err instanceof ContentSafetyError) {
           safetyBlocked++;

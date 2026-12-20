@@ -6,12 +6,17 @@ import type { RuntimeModelIdentity } from '@/core/agent/runtimeModelIdentity';
 import type { OrchestrationResources } from '@/core/agent/orchestrationResources';
 import type { SupportedLocale } from '@/i18n/types';
 import { SkillLoader } from '@/core/skill/loader';
+import { cloudToolPlacement } from '@/core/tools/cloudToolPlacement';
+import type { SkillSourcePort } from '@/core/tools/definitions/skillTools';
 import { AgentRegistry } from '@/core/agent/registry';
 import { loadAllRules, type ProjectRulesSource } from '@/core/agent/projectRules';
 import { createOrchestrator } from '@/core/agent/orchestratorCore';
 import { createEntryOrchestration } from '@/core/agent/entryOrchestrationCore';
 import { runtimeHostContext } from '../../../sidecar/src/runtimeHostContext';
-import { BUILTIN_SKILL_MARKER, decodeSkillFile, SKILL_MANIFESTS } from './skillMount';
+import { memoryTarget } from '../../../sidecar/src/memoryTarget';
+import { scanMemoryAt } from '../../../sidecar/src/shims/memdirScan';
+import { filterMemoryIndex } from '@/core/memdir/reader';
+import { LEGACY_BUILTIN_MARKER, SKILL_SOURCE_MARKER, decodeSkillFile, SKILL_MANIFESTS } from './skillMount';
 import { ENV_SKILLS_DIR, ENV_WORKSPACE, EnvPathNotFound, isEnvPath, withEnvSkillFiles, type EnvFiles } from './hosts/envFiles';
 
 function isMissing(error: unknown): boolean {
@@ -76,24 +81,38 @@ export interface WorkerOrchestrationInput {
   projectKey?: string;
 }
 
-// Present the merged mount as SkillLoader's two global roots. Read the manifests
+// Present the merged mount as SkillLoader's source directories. Read the manifests
 // before its optional directory scans so a failed env.file request stops startup.
-async function skillDiscoveryFiles(host: RuntimeHost, env: EnvFiles): Promise<RuntimeHost['resourceFiles']> {
+async function skillDiscoveryFiles(host: RuntimeHost, env: EnvFiles, projectKey?: string): Promise<RuntimeHost['resourceFiles']> {
   const files = host.resourceFiles;
   const user = path.join(host.directories.homeDir, '.abu', 'skills');
   const builtin = path.join(host.directories.resourceDir, 'builtin-skills');
-  const roots = new Map<string, string[]>([[user, []], [builtin, []]]);
+  const sources = new Map([['user', user], ['builtin', builtin]]);
+  if (projectKey) {
+    const project = path.join(host.directories.homeDir, '.abu', 'projects', projectKey, 'skills');
+    sources.set('workspace-auto', project);
+    sources.set('draft', path.join(project, 'drafts'));
+  }
+  const roots = new Map<string, string[]>();
+  for (const root of sources.values()) roots.set(root, []);
+  roots.set(path.join(host.directories.homeDir, '.agents', 'skills'), []);
   const manifests = new Map<string, Uint8Array>();
   for (const entry of await env.list(ENV_SKILLS_DIR)) {
     if (entry.kind !== 'directory') continue;
     const directory = path.posix.join(ENV_SKILLS_DIR, entry.name);
     const contents = await env.list(directory);
-    const root = contents.some(item => item.name === BUILTIN_SKILL_MARKER && item.kind === 'file') ? builtin : user;
-    roots.get(root)!.push(entry.name);
+    const has = (name: string) => contents.some(item => item.name === name && item.kind === 'file');
+    const copies = new Map<string, Uint8Array>();
     for (const filename of SKILL_MANIFESTS) {
-      if (!contents.some(item => item.name === filename && item.kind === 'file')) continue;
-      manifests.set(path.join(root, entry.name, filename), await env.read(path.posix.join(directory, filename)));
+      if (has(filename)) copies.set(filename, await env.read(path.posix.join(directory, filename)));
     }
+    const source = has(SKILL_SOURCE_MARKER)
+      ? decodeSkillFile(await env.read(path.posix.join(directory, SKILL_SOURCE_MARKER)))
+      : has(LEGACY_BUILTIN_MARKER) ? 'builtin' : 'user';
+    const root = sources.get(source);
+    if (!root) throw new Error('Invalid mounted skill source');
+    roots.get(root)!.push(entry.name);
+    for (const [filename, bytes] of copies) manifests.set(path.join(root, entry.name, filename), bytes);
   }
   function manifest(target: string) {
     if (!roots.has(path.dirname(path.dirname(target)))) return;
@@ -122,17 +141,17 @@ async function skillDiscoveryFiles(host: RuntimeHost, env: EnvFiles): Promise<Ru
 }
 
 /** Build the worker's routing and prompt resources for this task environment. */
-export async function createWorkerOrchestrationResources(input: WorkerOrchestrationInput): Promise<OrchestrationResources> {
+export async function createWorkerOrchestrationResources(input: WorkerOrchestrationInput): Promise<OrchestrationResources & { skills: SkillSourcePort }> {
   const { host, conversation, env, locale, projectKey } = input;
   const { homeDir } = host.directories;
   const skills = new SkillLoader();
   const agents = new AgentRegistry();
   const skillHost = { ...host, resourceFiles: withEnvSkillFiles(host.resourceFiles, env) };
-  const discoveryHost = { ...skillHost, resourceFiles: await skillDiscoveryFiles(skillHost, env) };
+  const discoveryHost = { ...skillHost, resourceFiles: await skillDiscoveryFiles(skillHost, env, projectKey) };
   await runtimeHostContext.run(discoveryHost, async () => {
-    const discovered = await skills.discoverWorkspaceSkills(ENV_WORKSPACE, projectKey);
+    await skills.discoverWorkspaceSkills(ENV_WORKSPACE, projectKey);
     // Refresh and supporting-file lookups use the loader's own records.
-    for (const { name } of discovered) {
+    for (const { name } of skills.getAvailableSkills({ includeDrafts: true })) {
       const skill = skills.getSkill(name);
       if (!skill || skill.source === 'project' || skill.source === 'project-standard') continue;
       skill.skillDir = path.posix.join(ENV_SKILLS_DIR, name);
@@ -145,6 +164,8 @@ export async function createWorkerOrchestrationResources(input: WorkerOrchestrat
     skills: {
       fileReferenceRoot: ENV_SKILLS_DIR,
       getSkill: name => skills.getSkill(name),
+      isBlockedByPolicy: name => skills.isBlockedByPolicy(name),
+      loadSupportingFile: (name, file) => runtimeHostContext.run(skillHost, () => skills.loadSupportingFile(name, file)),
       getAvailableSkills: () => skills.getAvailableSkills(),
       refreshSkill: name => runtimeHostContext.run(skillHost, () => skills.refreshSkill(name)),
       loadSkill: name => runtimeHostContext.run(skillHost, () => skills.loadSkill(name)),
@@ -168,9 +189,12 @@ export async function createWorkerOrchestrationResources(input: WorkerOrchestrat
     loadSoul: async () => (await readOptional(path.join(homeDir, '.abu', 'SOUL.md'))).trim(),
     loadAllRules: workspace => loadAllRules(workspace, rules),
     loadMemoryIndex: async workspace => {
-      if (!workspace) return readOptional(path.join(homeDir, '.abu', 'memory', 'MEMORY.md'));
-      if (!projectKey) return '';
-      return readOptional(path.join(homeDir, '.abu', 'projects', projectKey, 'memory', 'MEMORY.md'));
+      if (workspace && !projectKey) return '';
+      const project = workspace && projectKey ? ['projects', projectKey] : [];
+      const index = path.join(homeDir, '.abu', ...project, 'memory', 'MEMORY.md');
+      if (!memoryTarget(homeDir, projectKey ?? null, index)) throw new Error(`Invalid memory index: ${index}`);
+      const content = await readOptional(index);
+      return content && filterMemoryIndex(content, await scanMemoryAt(path.dirname(index)));
     },
     getSessionOutputDir: async () => ENV_WORKSPACE,
     prepareSuggestedWorkspace: async () => ENV_WORKSPACE,
@@ -208,8 +232,18 @@ export async function orchestrateEntry(resources: OrchestrationResources, reques
   const toolContext: ToolExecutionContext = {
     conversationId: request.conversationId, workspacePath: ENV_WORKSPACE, authorizationScopeId: request.runId,
   };
-  return createEntryOrchestration(resources, createOrchestrator(resources))(
+  const entry = await createEntryOrchestration(resources, createOrchestrator(resources))(
     request.conversationId, request.userMessage, undefined,
     { settingsForModel: request.settings, modelIdentity: request.modelIdentity }, request.signal, toolContext,
   );
+  entry.systemPromptSections.push({
+    name: 'computer-only-tools', cacheable: false,
+    text: [
+      "The following capabilities are available only on the user's computer.",
+      'When a step requires one of them, tell the user directly that this step must be performed on that computer. Never claim it has been completed.',
+      ...Object.entries(cloudToolPlacement).flatMap(([name, placement]) =>
+        placement === 'cloud' ? [] : [`- ${name}: ${placement.reason}`]),
+    ].join('\n'),
+  });
+  return entry;
 }

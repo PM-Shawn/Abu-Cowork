@@ -25,7 +25,7 @@ const sidecarModules = new Set([
   'conversationFsNode', 'conversationWriterNode', // Read and publish the conversation ledger and its snapshots.
   'localTools/index', // Register tool definitions consumed by the shared loop.
   'enterpriseEntitlementMirror', 'localPathBoundTools', 'portFrameCoalescer', 'portFrameSenders',
-  'protocol', 'rpcClient', 'runtimeHostContext', 'runtimeTrace', 'settingsMirror', 'settingsMirrorInstance',
+  'memoryTarget', 'protocol', 'rpcClient', 'runtimeHostContext', 'runtimeTrace', 'settingsMirror', 'settingsMirrorInstance',
   'subagentRunContext', 'toolInvokeResult', 'usageFrame',
   // sidecar/src/shims: bind shared runtime ports, including ledger reads, memory scans and delegated media storage.
   ...['abortRegistryRun', 'aiEditSnapshotsRun', 'authorizedFileOperationRun', 'authorizedPathsReaderRun', 'builtinsRun',

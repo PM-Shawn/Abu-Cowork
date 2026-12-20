@@ -23,6 +23,7 @@ import {
 import { describeManagedModelRevoked, describeManagedProviderUnreachable, describeModelUnavailable } from '../../utils/modelUnavailableCopy';
 import { resolveEntryModel } from './resolveEntryModel';
 import type { RuntimeModelIdentity } from './runtimeModelIdentity';
+import type { RuntimeHost } from './runtimeHost';
 import { getSettingsReader, type SettingsReader } from './ports/settingsReader';
 import { getChatDelta } from './ports/chatDelta';
 import { getConversationReader } from './ports/conversationReader';
@@ -43,6 +44,7 @@ import type { RouteResult, IMContext } from './orchestrator';
 import type { PromptSection } from '../llm/promptSections';
 import { sectionsToString, mergeSections } from '../llm/promptSections';
 import { composeRequestPromptSections } from './requestPrompt';
+import { memoryIndexSection } from './prompts/memoryIndex';
 import { resolveRequestBudget } from '../llm/requestBudget';
 import { joinPath } from '../../utils/pathUtils';
 import { matchesToolName, parseToolPatterns } from '../skill/toolFilter';
@@ -566,6 +568,7 @@ export interface AgentLoopOptions {
   onHandoffDispatchReady?: () => void;
   imageEditRequest?: import('@/types/media').ImageEditRequest;
   modelIdentity?: RuntimeModelIdentity;
+  toolUseId?: RuntimeHost['toolUseId'];
   /** Trusted persistent host; never supplied through ordinary run JSON. */
   continuation?: RuntimeLoopContinuation;
   delegation?: RuntimeDelegatePort;
@@ -1879,12 +1882,11 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
   // *this* user message, surfaced as a dynamic system-prompt section. The
   // agent no longer needs to call read_memory for basic recall.
   //
-  // Computed ONCE per agent-loop run (per user message) — the user query
-  // doesn't change across iterations of the inner while loop, so the
-  // selection is stable. Cost: scan is cached, then ≤5 fs reads.
+  // A worker may update the memory files between requests or resume in a new process.
+  let memoryRevision = restored ? undefined : toolInvoker.memoryRevision;
+  let promptSections = systemPromptSections;
   let relevantMemoriesSection = restored?.relevantMemoriesSection ?? '';
-  try {
-    if (!restored) {
+  async function refreshRelevantMemories() {
     const { findRelevantMemories, formatRelevantMemoriesSection, extractQueryText } =
       await import('../memdir/relevance');
     const queryText = extractQueryText(route.cleanInput);
@@ -1893,7 +1895,9 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
       const relevant = await findRelevantMemories(queryText, ws ?? null);
       relevantMemoriesSection = formatRelevantMemoriesSection(relevant);
     }
-    }
+  }
+  try {
+    if (!restored) await refreshRelevantMemories();
   } catch (err) {
     // Non-critical: log and continue without Phase 2 injection
     logger.warn('Phase 2 relevant-memory injection failed', { err });
@@ -2056,6 +2060,7 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
       timestamp: Date.now(),
       isStreaming: true,
       toolCalls: [],
+      ...(options?.toolUseId && { cloudToolIds: true as const }),
       loopId,
     });
     if (resumedTurn && !resumedTurn.modelCompleted) {
@@ -2255,7 +2260,16 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
       // end (recency). Kept UNMERGED here so section identity (pinToEnd)
       // survives the compression-hint append below; merging happens once at
       // the send boundary.
-      const allSections = composeRequestPromptSections(systemPromptSections, tools, deferredToolsSummary);
+      if (memoryRevision !== toolInvoker.memoryRevision) {
+        memoryRevision = toolInvoker.memoryRevision;
+        const { loadMemoryIndex } = await import('../memdir/scan');
+        const indexes = await Promise.all([loadMemoryIndex(null), loadMemoryIndex(toolContext.workspacePath)]);
+        const content = indexes.filter(Boolean).join('\n');
+        promptSections = systemPromptSections.filter(section => section.name !== 'memory-index');
+        if (content.trim()) promptSections.push(memoryIndexSection(content, tools.some(tool => tool.name === 'recall')));
+        await refreshRelevantMemories();
+      }
+      const allSections = composeRequestPromptSections(promptSections, tools, deferredToolsSummary);
       // String form for token estimation and context management
       const effectiveSystemPrompt = sectionsToString(allSections);
 
@@ -2650,6 +2664,7 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
               break;
 
             case 'tool_use': {
+              const id = options?.toolUseId ? options.toolUseId(assistantMsgId, collectedToolCalls.length, event.id) : event.id;
               // Flush any buffered streaming tokens before processing tool calls
               chatDelta.flushTokens(conversationId);
               // Record thinking end time when we transition from thinking to tool-calling
@@ -2671,7 +2686,7 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
               if (event.name === TOOL_NAMES.REPORT_PLAN) {
                 // Add to tool calls but mark as hidden
                 collectedToolCalls.push({
-                  id: event.id,
+                  id,
                   name: event.name,
                   input: event.input,
                   isExecuting: true,
@@ -2687,16 +2702,16 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
               const stepId = eventRouter.createStepForToolUse(loopId, {
                 toolName: event.name,
                 toolInput: event.input,
-                toolCallId: event.id,
+                toolCallId: id,
               });
 
               // Store the mapping for later result update
               if (stepId) {
-                toolCallToStepId.set(event.id, stepId);
+                toolCallToStepId.set(id, stepId);
               }
 
               collectedToolCalls.push({
-                id: event.id,
+                id,
                 name: event.name,
                 input: event.input,
                 isExecuting: true,

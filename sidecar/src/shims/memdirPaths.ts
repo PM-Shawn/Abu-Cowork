@@ -33,6 +33,7 @@
  * speculatively duplicated.
  */
 import { resolveHomeDir } from '../bootstrap';
+import { currentRuntimeHost } from '../runtimeHostContext';
 import { resolveProjectKey } from '@/core/memdir/projectKey';
 
 export { sanitizePath } from '@/core/memdir/projectKey';
@@ -57,7 +58,9 @@ export function joinPath(...segments: string[]): string {
 }
 
 export async function getMemoryDir(workspacePath?: string | null, projectKey?: string): Promise<string> {
-  const key = resolveProjectKey(workspacePath, projectKey);
+  const taskKey = currentRuntimeHost()?.memoryProjectKey;
+  const key = taskKey === undefined ? resolveProjectKey(workspacePath, projectKey)
+    : resolveProjectKey(null, workspacePath ? taskKey ?? undefined : undefined);
   const home = resolveHomeDir();
   if (key !== undefined) {
     return joinPath(home, '.abu', 'projects', key, 'memory');

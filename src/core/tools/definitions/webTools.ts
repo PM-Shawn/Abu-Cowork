@@ -1,4 +1,7 @@
 import type { ToolDefinition, ToolExecutionContext } from '../../../types';
+import { searchLimits } from '@abu/protocol/tool-limits';
+import type { SearchOptions } from '../../search/providers';
+import type { SearchOutcome } from '../../search/configured';
 import { getTauriFetch } from '../../llm/tauriFetch';
 import { getSettingsReader } from '../../agent/ports/settingsReader';
 import { TOOL_NAMES } from '../toolNames';
@@ -88,45 +91,40 @@ function htmlToSimpleMarkdown(html: string): string {
     .trim();
 }
 
-export const webSearchTool: ToolDefinition = {
+export const webSearchTool = createWebSearchTool(async (query, options) => {
+  const { searchConfigured } = await import('../../search/configured');
+  return searchConfigured(getSettingsReader().getSnapshot().auxiliaryServices.webSearch, query, options);
+});
+
+export const DEFAULT_SEARCH_MARKET = 'zh-CN';
+
+export function createWebSearchTool(
+  search: (query: string, options: SearchOptions, context?: ToolExecutionContext) => Promise<SearchOutcome>,
+): ToolDefinition {
+  return {
   name: TOOL_NAMES.WEB_SEARCH,
   description: 'Search the web for information. Returns search results with titles, URLs, and snippets. Use this when: (1) you encounter unfamiliar terms, proper nouns, or product names, (2) the user asks to research/investigate a topic, (3) you need current information. IMPORTANT: Keep proper nouns in original form (e.g. "OpenClaw" not "开放爪子"), prefer searching over guessing.',
   inputSchema: {
     type: 'object',
     properties: {
       query: { type: 'string', description: 'The search query' },
-      count: { type: 'number', description: 'Number of results to return (default 8, max 20)' },
+      count: { type: 'number', description: `Number of results to return (default ${searchLimits.defaultResults}, max ${searchLimits.maxResults})` },
       market: { type: 'string', description: 'Market/locale for results (default: zh-CN)' },
       freshness: { type: 'string', description: 'Freshness filter: Day, Week, Month (optional)' },
     },
     required: ['query'],
   },
-  execute: async (input) => {
+  execute: async (input, context) => {
     const query = input.query as string;
-    const count = Math.min(Math.max(1, Number(input.count) || 8), 20);
-    const market = (input.market as string) || 'zh-CN';
+    const count = Math.min(Math.max(1, Number(input.count) || searchLimits.defaultResults), searchLimits.maxResults);
+    const market = (input.market as string) || DEFAULT_SEARCH_MARKET;
     const freshness = input.freshness as string | undefined;
 
     try {
       const tw = getI18n().toolResult.web;
 
-      const state = getSettingsReader().getSnapshot();
-
-      const providerType = state.auxiliaryServices.webSearch?.provider ?? 'brave';
-      const apiKey = state.auxiliaryServices.webSearch?.apiKey ?? '';
-      const baseUrl = state.auxiliaryServices.webSearch?.baseUrl ?? '';
-
-      // SearXNG doesn't need API key
-      if (providerType !== 'searxng' && !apiKey) {
-        return tw.errNoApiKey;
-      }
-      if (providerType === 'searxng' && !baseUrl) {
-        return tw.errNoSearxngUrl;
-      }
-
-      const { createSearchProvider } = await import('../../search/providers');
-      const provider = createSearchProvider(providerType, apiKey, baseUrl);
-      const response = await provider.search(query, { count, market, freshness });
+      const response = await search(query, { count, market, freshness }, context);
+      if ('missing' in response) return response.missing === 'key' ? tw.errNoApiKey : tw.errNoSearxngUrl;
 
       if (response.results.length === 0) {
         return format(tw.noResults, { query });
@@ -146,7 +144,8 @@ export const webSearchTool: ToolDefinition = {
     }
   },
   isConcurrencySafe: true,
-};
+  };
+}
 
 type HttpFetchResponse = Pick<Response, 'status' | 'statusText' | 'headers' | 'text'> & { truncated?: boolean };
 

@@ -4,7 +4,7 @@ import type { WorkerSettings } from './runs';
 
 // The settings a run starts with, read from what the paired desktops synced at the moment
 // the run starts: the preferences of the desktop that changed them last, and the model
-// services. Web search and image generation keys stay on the server: no worker tool uses them.
+// services. The daemon reads search credentials per request. Auxiliary keys stay out of worker settings.
 
 /** Ids `migration.apply` gives the services that are no model providers. */
 function isModelProvider(id: string): boolean {

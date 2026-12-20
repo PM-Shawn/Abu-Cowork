@@ -14,6 +14,7 @@ import {
 import { decodeRpcLine, flushAndExit, writeLine, RpcError } from '../../../sidecar/src/protocol';
 import { createSettingsMirror } from '../../../sidecar/src/settingsMirrorInstance';
 import { createDaemonChannel } from './daemonChannel';
+import { workerOutput } from './workerOutput';
 import { createNodeSecretRedactor } from './hosts/nodeSecretRedactor';
 import { WorkerOutput } from './hosts/liveOutput';
 import { ENV_WORKSPACE } from './hosts/envFiles';
@@ -76,10 +77,7 @@ let inbound = Promise.resolve();
 
 function write(message: unknown): void {
   if (terminating) return;
-  if (message && typeof message === 'object' && 'method' in message
-    && (message.method === 'env.cdp' || message.method === 'browser.frame' || message.method === 'browser.login.refresh')) {
-    writeLine(message);
-  } else writeLine(redactor.value(message));
+  writeLine(workerOutput(message, redactor));
 }
 
 function terminateProtocol(error: unknown): void {
@@ -96,7 +94,7 @@ const daemon = createDaemonChannel({ write, fatal: terminateProtocol });
 const browserTakeover = createBrowserTakeover(daemon, lifetime.signal);
 
 function applySettings(revision: number, partial: Record<string, unknown>): void {
-  const merged = { ...(current ?? {}), ...takeTaskSettings(partial) } as SettingsState;
+  const merged = { safety: { enableContentGuard: true, bypass: [] }, ...(current ?? {}), ...takeTaskSettings(partial) } as SettingsState;
   // The task environment is the isolation boundary; desktop isolation and
   // computer control do not apply inside a worker.
   const next: SettingsState = {

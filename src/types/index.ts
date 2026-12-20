@@ -562,6 +562,8 @@ export interface Message {
   };
   // Tool call context for LLM history (simplified, read-only)
   toolCallsForContext?: ToolCallForContext[];
+  /** The worker assigned provider-safe ids to the tool calls of this turn. */
+  cloudToolIds?: true;
   // Persisted execution steps snapshot (for post-restart rich display)
   executionSteps?: import('./execution').ExecutionStepSnapshot[];
   // Persisted planned steps snapshot (for post-restart plan display in TaskProgressPanel)
@@ -801,6 +803,8 @@ export interface ToolParameter {
 
 /** Runtime context passed to tool execute(), e.g. the effective workspace for this conversation */
 export interface ToolExecutionContext {
+  stageMemoryChange?: import('@/core/memdir/write').StageMemoryChange;
+  stageMemoryTouch?: (filePath: string) => void;
   /** A read requested by a cloud task has a 50 MiB source file limit. */
   remoteDeviceRead?: boolean;
   /** Trusted host-only access for this invocation; never accepted from the wire. */

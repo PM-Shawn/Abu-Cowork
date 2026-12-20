@@ -14,7 +14,7 @@ import { createNodeBrowserTemporary } from './nodeBrowserTemporary';
 import { ENV_WORKSPACE, type EnvFiles } from './envFiles';
 import type { DaemonChannel } from '../daemonChannel';
 import { externalInputDigest } from '../externalOps';
-import { decideApproval, type BrowserHandoffKind } from '../waits';
+import { decideApproval, enterWait, type BrowserHandoffKind } from '../waits';
 import { browserWaitChecks, inspectBrowserWait, screenContext } from './browserWait';
 import { createBrowserLoginHistory, createBrowserLoginState } from './browserLoginState';
 import { BrowserHandoffRequired, closingTakeoverWindows, type BrowserTakeover } from './browserTakeover';
@@ -657,6 +657,9 @@ export async function createNodeBrowserHost(options: {
       ceiling: options.ceiling, name, input, topUrl, frames: relevant, paymentFrames });
     if (gate?.outcome === 'deny') return 'Error: ' + gate.denialReason;
     const handled = await options.daemon.request('approvals.lookup', { toolUseId });
+    if (handled?.decision === 'confirm') return enterWait(options.daemon, 'approval', toolUseId, {
+      toolName: name, inputDigest: externalInputDigest(given), site: normalizeBrowserOrigin(topUrl),
+    });
     if (handled) {
       return handled.decision === 'allow' ? { success: true, message: 'The person completed the browser step.' }
         : { success: false, message: 'The person declined the browser step.' };
@@ -699,7 +702,7 @@ export async function createNodeBrowserHost(options: {
     if (gate?.ask) {
       const digest = externalInputDigest({ name, input: given, origin, targetOrigin, origins, files: files.map(file => file.digest) });
       const approval = await decideApproval(options.daemon, toolUseId + ':' + digest, {
-        toolName: name,
+        toolName: name, inputDigest: digest,
         site: targetOrigin,
         ...(name === 'abu-browser__execute_js' && explicit ? { frameId: explicit } : {}),
         ...(targetOrigin && origin && targetOrigin !== origin ? { topSite: origin } : {}),
@@ -744,7 +747,7 @@ export async function createNodeBrowserHost(options: {
     if (gate.outcome === 'deny') return 'Error: ' + gate.denialReason;
     if (gate.ask) {
       const digest = externalInputDigest({ name, input, origin: url.origin });
-      const approval = await decideApproval(options.daemon, context.toolCallId + ':' + digest, { toolName: name, site: url.origin });
+      const approval = await decideApproval(options.daemon, context.toolCallId + ':' + digest, { toolName: name, inputDigest: digest, site: url.origin });
       if (approval.decision === 'deny') return 'The person declined the browser step.';
     }
     if (tab.resource.page.url() !== url.href) return 'Error: The displayed page changed';

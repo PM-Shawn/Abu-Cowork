@@ -10,6 +10,8 @@ import { LocalConnectorDriver, LocalEnvDriver } from './testing/localEnvDriver';
 import { enterWait } from './waits';
 import { environmentLimits } from '../env/driver';
 import { decideInterruptedTurn, type OperationState, type RecoveryTexts } from './recovery';
+import { scopedId, workerToolUseId } from '../worker/toolUseId';
+import { externalInputDigest } from '../worker/externalOps';
 
 const texts: RecoveryTexts = {
   commandInterrupted: 'COMMAND_INTERRUPTED',
@@ -41,6 +43,43 @@ function recordOf(result: ReturnType<typeof decide>, id: string): { result?: { r
 }
 
 describe('RunService restart', () => {
+  it('looks up a legacy delegated operation even if its provider id resembles a cloud id', () => {
+    const id = 'abu_' + 'a'.repeat(36);
+    const child = state({ [id]: { input: {} } }, [{ id, name: 'http_fetch' }]).loop;
+    const registered = scopedId('expert', 'a1', id);
+    const result = decideInterruptedTurn({
+      state: { dispatched: { delegate: { ...child, agentRunId: 'expert', messages: [{ id: 'a1' }] } } },
+      operation: key => key === registered ? 'completed' : undefined,
+      waiting: () => false, commandOutput: () => undefined, texts,
+    });
+    expect(result.changed).toBe(false);
+  });
+
+  it('uses the saved expert ids for operations, waits, closed pages and command output', () => {
+    const parent = state({ delegate: { input: {} } }, [{ id: 'delegate', name: 'delegate_to_agent' }]);
+    const identify = workerToolUseId('c', 'r1');
+    const calls = ['http_fetch', 'ask_user_question', 'abu-browser__click', 'run_command']
+      .map((name, index) => ({ id: identify('a1', index, 'call_0', 'expert'), name }));
+    const [op, ask, page, cmd] = calls.map(call => call.id);
+    const records = Object.fromEntries(calls.map(call => [call.id, { input: {} }]));
+    const expert = { ...state(records, calls).loop, agentRunId: 'expert', messages: [{ id: 'a1', cloudToolIds: true }] };
+    const recover = (saved: Record<string, unknown>) => decideInterruptedTurn({
+      state: saved, texts,
+      operation: id => id === op ? 'started' : undefined, waiting: id => id === ask,
+      closedBrowserPage: id => id === page ? texts.browserPageClosed : undefined,
+      commandOutput: id => id === cmd ? 'partial' : undefined,
+    });
+    const result = recover({ ...parent, dispatched: { delegate: expert } });
+    expect(result.uncertain).toEqual([op]);
+    expect(recordOf(result, 'delegate')?.result).toBeUndefined();
+    expect(result.state.dispatched).toMatchObject({ delegate: { turn: { records: {
+      [ask]: expect.not.objectContaining({ result: expect.anything() }),
+      [page]: { result: { id: page, result: texts.browserPageClosed } },
+      [cmd]: { result: { id: cmd, result: expect.stringContaining('partial') } },
+    } } } });
+    expect(recover({ subagent: expert }).uncertain).toEqual([op]);
+  });
+
   // `running`: the previous server committed `wait.enter` and stopped before the run became `waiting`.
   it.each([['running', true], ['waiting', true], ['waiting', false]] as const)(
     'cancels a browser wait whose page the restart closed and continues the %s run (settings synced: %s)', async (status, initiallySynced) => {
@@ -110,6 +149,22 @@ describe('RunService restart', () => {
 });
 
 describe('decideInterruptedTurn', () => {
+  it.each(['loop', 'subagent', 'dispatched', 'legacy'])('preserves a matching answer in %s only for the prepared input', location => {
+    const name = 'ask_user_question';
+    const input = { questions: [{ question: 'Source?' }] };
+    const loop = state({ ask: { input } }, [{ id: 'ask', name, input: { questions: [] } }]).loop;
+    const id = location === 'legacy' ? scopedId('expert', 'a1', 'ask') : 'ask';
+    const saved = location === 'dispatched' || location === 'legacy'
+      ? { dispatched: { delegate: { ...loop, agentRunId: 'expert', messages: [{ id: 'a1', cloudToolIds: location !== 'legacy' }] } } }
+      : { [location]: loop };
+    const recover = (digest: string) => decideInterruptedTurn({
+      state: saved, texts, operation: () => undefined, waiting: () => false, commandOutput: () => undefined,
+      answered: (key, call) => key === id && call.toolName === name && call.inputDigest === digest,
+    });
+    expect(recover(externalInputDigest(input)).changed).toBe(false);
+    expect(recover(externalInputDigest({ questions: [] })).changed).toBe(true);
+  });
+
   it('leaves an external operation recorded as completed without a result, so ops.begin hands back the stored one', () => {
     const decision = decide(state({ send: { input: { to: 'a@b.c' } } }, [{ id: 'send', name: 'send_mail' }]), { send: 'completed' });
     expect(decision).toMatchObject({ changed: false, uncertain: [] });

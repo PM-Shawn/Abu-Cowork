@@ -1,4 +1,10 @@
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { refreshSkills, verifySkills } from '../../env/skills';
+import { invoke } from '@tauri-apps/api/core';
+import { currentRuntimeHost, runtimeHostContext } from '../../../../sidecar/src/runtimeHostContext';
+import { invoke as nativeInvoke } from '../../../../sidecar/src/shims/tauriCoreInvokeRun';
+import { loadMemoryIndex, scanMemoryFiles } from '../../../../sidecar/src/shims/memdirScan';
+import { getMemoryDir } from '../../../../sidecar/src/shims/memdirPaths';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as tauriPath from '@tauri-apps/api/path';
@@ -10,6 +16,10 @@ import type { AgentRunParams } from '../../../../sidecar/src/agentLoopHost';
 import * as agentLoopHost from '../../../../sidecar/src/agentLoopHost';
 import * as tauriPathRun from '../../../../sidecar/src/shims/tauriPathRun';
 import { testStore } from '../../testing/fixtures';
+import { createLibrary } from '../../daemon/library';
+import { createEventLog } from '../../link/events';
+import { TransferRegistry } from '../../link/transfers';
+import { daemonMethods } from '@abu/protocol/worker';
 import { createBrowserTakeover } from './browserTakeover';
 import { createNodeSecretRedactor } from './nodeSecretRedactor';
 import * as workerResourceFs from './workerResourceFs';
@@ -17,6 +27,8 @@ import { runWorkerAttempt } from './workerRuntimeHost';
 import { WorkerOutput } from './liveOutput';
 
 const NOW = 1_796_860_800_000;
+vi.mock('@/core/memdir/paths', () => import('../../../../sidecar/src/shims/memdirPaths'));
+vi.mock('@/core/memdir/scan', () => import('../../../../sidecar/src/shims/memdirScan'));
 
 function makeGoal(overrides: Partial<GoalState> = {}): GoalState {
   return {
@@ -294,7 +306,7 @@ describe('workerRuntimeHost goal synchronization', () => {
     }
   });
 
-  it('strips a leading UTF-8 BOM when reading project skills and server text resources', async () => {
+  it('uses project skills and live memories in the worker and strips a leading UTF-8 BOM', async () => {
     const { store, dispose } = testStore();
     try {
       const directories = {
@@ -318,12 +330,42 @@ describe('workerRuntimeHost goal synchronization', () => {
       vi.mocked(pluginFs.readTextFile).mockImplementation(workerResourceFs.readTextFile as never);
       vi.mocked(pluginFs.stat).mockImplementation(workerResourceFs.stat as never);
       vi.mocked(pluginFs.lstat).mockImplementation(workerResourceFs.lstat as never);
+      vi.mocked(pluginFs.mkdir).mockImplementation(workerResourceFs.mkdir as never);
+      vi.mocked(pluginFs.remove).mockImplementation(workerResourceFs.remove as never);
+      vi.mocked(invoke).mockImplementation(nativeInvoke as never);
       const abu = join(directories.homeDir, '.abu');
       const localSkill = join(abu, 'projects', 'demo', 'skills', 'local');
       mkdirSync(localSkill, { recursive: true });
       mkdirSync(directories.tempDir, { recursive: true });
       writeFileSync(join(localSkill, 'SKILL.md'),
-        '\uFEFF---\nname: summary\ndescription: Summarize project notes\n---\nPROJECT_BOM_SKILL_MARKER');
+        '\uFEFF---\nname: summary\ndescription: Summarize project notes\nblocked-tools: [run_command]\nchain: [outline]\n---\nPROJECT_BOM_SKILL_MARKER');
+      writeFileSync(join(localSkill, 'reference.md'), 'REFERENCE_MARKER');
+      writeFileSync(join(localSkill, '.abu-sync-source'), 'builtin');
+      const draft = join(abu, 'projects', 'demo', 'skills', 'drafts', 'pending');
+      mkdirSync(draft, { recursive: true });
+      writeFileSync(join(draft, 'SKILL.md'), '---\nname: pending\ndescription: Draft notes\n---\nDRAFT_MARKER');
+      for (const name of ['summary', 'pending']) {
+        const user = join(abu, 'skills', name);
+        mkdirSync(user, { recursive: true });
+        writeFileSync(join(user, 'SKILL.md'), `---\nname: ${name}\n---\nUSER_MARKER`);
+        writeFileSync(join(user, 'reference.md'), 'USER_REFERENCE');
+      }
+      const outline = join(abu, 'projects', 'demo', 'skills', 'outline');
+      mkdirSync(outline, { recursive: true });
+      writeFileSync(join(outline, 'SKILL.md'), '---\nname: outline\ndescription: Outline notes\n---\nCHAIN_MARKER');
+      const mount = join(store.dataDir, 'mount');
+      mkdirSync(mount);
+      const sources = { dataDir: store.dataDir, resourceDir: store.dataDir, projectKey: 'demo', runId: 'run-bom' };
+      await refreshSkills(mount, sources);
+      for (const name of ['legacy-user', 'legacy-builtin']) {
+        mkdirSync(join(mount, name));
+        writeFileSync(join(mount, name, 'SKILL.md'), `---\nname: ${name}\n---\nLegacy skill`);
+      }
+      writeFileSync(join(mount, 'legacy-builtin', '.abu-sync-builtin'), '');
+      verifySkills(mount, sources.runId);
+      writeFileSync(join(localSkill, 'SKILL.md'), '---\nname: summary\n---\nNEW_MARKER');
+      writeFileSync(join(localSkill, 'reference.md'), 'NEW_REFERENCE');
+      writeFileSync(join(abu, 'task-log.json'), JSON.stringify([{ category: 'writing', timestamp: NOW, success: true, summary: 'alpha task' }]));
       const agentDir = join(abu, 'agents', 'reviewer');
       mkdirSync(agentDir, { recursive: true });
       writeFileSync(join(agentDir, 'AGENT.md'),
@@ -337,12 +379,77 @@ describe('workerRuntimeHost goal synchronization', () => {
         const params = rawParams as AgentRunParams;
         return { version: 1, runId: params.runId, clientMessageId: params.clientMessageId!, acceptedAt: NOW, state: 'accepted', replay: false };
       });
-      vi.spyOn(agentLoopHost, 'handleAgentRun').mockImplementation(async () => ({ reason: 'completed' }));
+      const patch = vi.spyOn(agentLoopHost, 'handleStateConvPatch').mockImplementation(() => {});
+      vi.spyOn(agentLoopHost, 'handleAgentRun').mockImplementation(async () => {
+        const host = currentRuntimeHost()!;
+        const tools = host.toolInvoker;
+        const call = (name: string, input: Record<string, unknown>) =>
+          tools.executeAnyTool(name, input, undefined, undefined, { toolCallId: 'call-' + name });
+        const loaded = await call('use_skill', { skill_name: 'summary', context: 'notes' });
+        expect(JSON.parse(String(await call('skill_view', { name: 'summary' })))).toMatchObject({
+          source: 'workspace-auto', content: 'PROJECT_BOM_SKILL_MARKER', supporting_files: ['reference.md'],
+        });
+        expect(JSON.parse(String(await call('skill_view', { name: 'pending' })))).toMatchObject({
+          source: 'draft', content: 'DRAFT_MARKER',
+        });
+        expect(loaded).toContain('PROJECT_BOM_SKILL_MARKER');
+        expect(loaded).toContain('CHAIN_MARKER');
+        for (const source of ['user', 'builtin']) {
+          expect(JSON.parse(String(await call('skill_view', { name: 'legacy-' + source })))).toMatchObject({ source });
+        }
+        expect(loaded).toContain('ARGUMENTS: notes');
+        expect(await call('read_skill_file', { skill_name: 'summary', path: 'reference.md' })).toBe('REFERENCE_MARKER');
+        expect(await call('skill_view', { name: 'summary', file_path: 'reference.md' })).toBe('REFERENCE_MARKER');
+        expect(await call('skill_view', { name: 'summary', file_path: '../outline/SKILL.md' })).not.toContain('CHAIN_MARKER');
+        expect(patch).toHaveBeenCalledWith(expect.objectContaining({
+          patch: expect.objectContaining({ activeSkills: ['summary', 'outline'], activeSkillArgs: { summary: 'notes' },
+            activeSkillInfo: [{ name: 'summary', blockedTools: ['run_command'] }, { name: 'outline' }] }),
+        }));
+        const names = ['alpha', 'beta'];
+        const saved = await Promise.all(names.map(name => call('update_memory', { name, content: name + ' preference' })));
+        const entries = await scanMemoryFiles('/workspace');
+        expect(tools.memoryRevision).toBe(2);
+        expect(entries.map(e => e.name).sort(), JSON.stringify(saved)).toEqual(names);
+        const index = () => readFileSync(join(abu, 'projects', 'demo', 'memory', 'MEMORY.md'), 'utf8');
+        for (const { filename } of entries) expect(index()).toContain(filename);
+        const recalled = await call('recall', { query: 'alpha' });
+        expect(recalled).toContain('alpha preference');
+        expect(recalled).toContain('alpha task');
+        expect((await scanMemoryFiles('/workspace')).find(e => e.name === 'alpha')?.accessCount).toBe(1);
+        expect(await loadMemoryIndex('/workspace')).toContain('alpha');
+        const { filename } = entries[0];
+        await call('update_memory', { action: 'edit', filename, content: 'revised note' });
+        expect(await call('read_memory', { filename })).toContain('revised note');
+        expect((await scanMemoryFiles('/workspace')).find(e => e.filename === filename)?.accessCount).toBeGreaterThan(0);
+        await call('update_memory', { action: 'delete', filename });
+        expect(index()).not.toContain(filename);
+        expect(await scanMemoryFiles('/workspace')).toHaveLength(1);
+        await runtimeHostContext.run({ ...host, memoryProjectKey: null }, async () => {
+          expect(await getMemoryDir('/workspace')).toBe(directories.memoryDir);
+          await call('update_memory', { name: 'global', content: 'global note' });
+          expect(await loadMemoryIndex(null)).toContain('global');
+          expect(await scanMemoryFiles('/workspace')).toEqual([]);
+          expect(await scanMemoryFiles(null)).toHaveLength(1);
+        });
+        return { reason: 'completed' };
+      });
 
       let revision = 0;
+      const library = createLibrary(store, new TransferRegistry(store.now), createEventLog(store).publishEvent);
       const daemon = {
-        request: async (method: string) => {
+        request: async (method: string, params: { op: string; path: { root: string; path: string } }) => {
+          if (method === 'memory.commit') return library.commitMemory('demo', daemonMethods['memory.commit'].params.parse(params));
+          if (method === 'memory.touch') return library.touchMemory('demo', daemonMethods['memory.touch'].params.parse(params));
           if (method === 'state.load') return null;
+          if (method === 'memory.conversations') return [];
+          if (method === 'env.file' && params.path.root === 'skills') {
+            const target = join(mount, params.path.path);
+            if (params.op === 'read') return { data: readFileSync(target).toString('base64') };
+            if (params.op !== 'list') throw new Error('Unexpected skill write');
+            return { entries: readdirSync(target, { withFileTypes: true }).map(e => ({
+              name: e.name, kind: e.isDirectory() ? 'directory' : 'file',
+            })) };
+          }
           if (method === 'env.file') return { entries: [] };
           if (method === 'state.save') return { revision: ++revision, stopRequested: false };
           throw new Error(`unexpected ${method}`);
@@ -388,6 +495,13 @@ describe('workerRuntimeHost goal synchronization', () => {
         skillContent: 'PROJECT_BOM_SKILL_MARKER',
       });
       expect(system).toContain('PROJECT_BOM_SKILL_MARKER');
+      const skills = params.orchestration.systemPromptSections.find(section => section.name === 'available-skills');
+      expect(skills?.text).toContain('summary');
+      expect(skills?.text).toContain('Summarize project notes');
+      expect(skills?.text).not.toContain('pending');
+      expect(system).toContain('clipboard_read');
+      expect(system).toContain('Never claim');
+      expect(system).toContain('Chat channels are connected on the computer.');
       expect(system).toContain('reviewer');
       expect(system).toContain('BOM_RULE_MARKER');
       expect(system).toContain('BOM_SOUL_MARKER');

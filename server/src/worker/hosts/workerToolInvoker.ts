@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { ToolDefinition, ToolExecutionContext, ToolResult } from '@/types';
 import type { ToolInvoker } from '@/core/agent/ports/toolInvoker';
 import type { ToolFileAccess } from '@/core/tools/fileOperation';
@@ -7,33 +8,39 @@ import { analyzeCommand } from '@/core/tools/commandSafety';
 import { decideCommandUnderRunPermissionCeiling, decideFileUnderRunPermissionCeiling, decideToolUnderRunPermissionCeiling,
   getReadOnlyRunToolAllowlist, getSafeRunToolAllowlist } from '@/core/permissions/runPermissionCeiling';
 import { matchesToolName } from '@/core/skill/toolFilter';
-import type { WorkerStartParams } from '@abu/protocol/worker';
+import { daemonMethods, type WorkerStartParams } from '@abu/protocol/worker';
+import { resultCount, searchLimits } from '@abu/protocol/tool-limits';
 import { reviewAction } from '@/core/safety/reviewer';
 import { delegateDefinition } from './workerDelegation';
 import { toolResultToString } from '@/core/tools/toolResultToString';
-import { getI18n } from '@/i18n';
+import { format, getI18n } from '@/i18n';
 import {
   readFileTool, writeFileTool, editFileTool, listDirectoryTool, searchFilesTool, findFilesTool,
 } from '@/core/tools/definitions/fileTools';
 import { runCommandTool } from '@/core/tools/definitions/commandTools';
 import { createEnvFetchTool } from './envFetch';
+import { createWebSearchTool, DEFAULT_SEARCH_MARKET } from '@/core/tools/definitions/webTools';
 import { commandInput, createEnvJobTools, runEnvCommand, startEnvJob } from './envJobs';
 import { askUserQuestionTool } from '@/core/tools/definitions/askUserQuestionTool';
 import type { DeviceToolDefinition, ServerToolDefinition } from '@abu/protocol/worker';
 import { manageGoalSpec } from '@/core/goal/manageGoalSpec';
 import type { GoalState } from '@/core/goal/goalTypes';
 import type { DaemonChannel } from '../daemonChannel';
-import { decideApproval, type WaitDetail } from '../waits';
+import { enterWait, type WaitDetail } from '../waits';
+import { externalInputDigest } from '../externalOps';
 import { createLocalStepTools } from '../localStepTools';
 import { createConnectorTools } from '../connectorTools';
 import { ENV_WORKSPACE, type EnvFiles } from './envFiles';
 import { createEnvFileAccess } from './envFileAccess';
+import { workerMemoryTools } from './workerMemory';
+import { createSkillTools, type SkillHost } from '@/core/tools/definitions/skillTools';
 
 const FILE_TOOLS: readonly ToolDefinition[] = [readFileTool, writeFileTool, editFileTool, listDirectoryTool, searchFilesTool, findFilesTool];
 
 type Gate = { decision: 'allow' } | { decision: 'deny'; reason: string } | { decision: 'confirm'; detail: WaitDetail };
 
 export interface WorkerToolInvokerOptions {
+  skills: () => SkillHost;
   ceiling?: WorkerStartParams['runPermissionCeiling'];
   daemon: Pick<DaemonChannel, 'request'>;
   env: EnvFiles;
@@ -62,7 +69,33 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
     : ceiling?.capability === 'safe_tools' ? getSafeRunToolAllowlist()
     : ceiling && 'allowedTools' in ceiling ? ceiling.allowedTools : undefined;
   const owned = new WeakSet<ToolFileAccess>();
+  const invocation = new AsyncLocalStorage<{ toolUseId: string; toolName: string; input: Record<string, unknown> }>();
+
+  function questionIdentity(toolUseId: string) {
+    const call = invocation.getStore();
+    if (call?.toolUseId !== toolUseId) throw new Error('Question requires its invoking tool');
+    return { toolName: call.toolName, inputDigest: externalInputDigest(call.input) };
+  }
   const catalog = new Map<string, ToolDefinition>();
+  const search = createWebSearchTool((query, params, context) => {
+    if (!context?.toolCallId) throw new Error('Search requires a tool identity');
+    return options.daemon.request('web.search', { toolUseId: context.toolCallId, query, ...params });
+  });
+  catalog.set(search.name, {
+    ...search, location: 'server', externalEffect: 'none',
+    async execute(input, context) {
+      const parsed = daemonMethods['web.search'].params.safeParse({
+        toolUseId: context?.toolCallId, query: input.query, count: resultCount(input.count, searchLimits),
+        market: input.market === undefined ? DEFAULT_SEARCH_MARKET : input.market, freshness: input.freshness,
+      });
+      if (!parsed.success || !parsed.data.query.trim()) return format(getI18n().toolResult.web.invalidSearch, searchLimits);
+      return search.execute(parsed.data, context);
+    },
+  });
+  for (const tool of workerMemoryTools(options.daemon)) catalog.set(tool.name, tool);
+  for (const tool of Object.values(createSkillTools(options.skills))) {
+    catalog.set(tool.name, { ...tool, externalEffect: 'none', location: 'server' });
+  }
   catalog.set(delegateDefinition.name, { ...delegateDefinition, execute: options.delegate });
   for (const tool of FILE_TOOLS) catalog.set(tool.name, { ...tool, externalEffect: 'none', location: 'server' });
   catalog.set(runCommandTool.name, {
@@ -127,27 +160,33 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
     if (name !== runCommandTool.name) return { decision: 'allow' };
     const parsed = commandInput.safeParse(input);
     if (!parsed.success) return { decision: 'deny', reason: `Error: Invalid command arguments: ${parsed.error.issues[0].message}` };
-    const { command } = parsed.data;
+    const { command, cwd } = parsed.data;
     const analysis = analyzeCommand(command);
     const commandDecision = decideCommandUnderRunPermissionCeiling(ceiling, { command, level: analysis.level, reason: analysis.reason }, analysis.readOnly, 'inside');
     if (commandDecision.decision === 'deny') return { decision: 'deny', reason: commandDecision.reason! };
     const t = getI18n();
     if (analysis.level === 'block') return { decision: 'deny', reason: `Error: ${t.commandConfirm.blocked}: ${analysis.reason}` };
+    const identity = { toolName: name, inputDigest: externalInputDigest(input) };
+    const recorded = await options.daemon.request('approvals.lookup', { toolUseId, ...identity });
+    if (recorded?.decision === 'deny') {
+      return { decision: 'deny', reason: [t.commandConfirm.userCancelled, recorded.reason].filter(Boolean).join(': ') };
+    }
+    if (recorded?.decision === 'allow') return { decision: 'allow' };
+    const detail = { ...identity, command, level: analysis.level, reason: analysis.reason, ...(cwd !== ENV_WORKSPACE && { cwd }) };
+    if (recorded?.decision === 'confirm') return { decision: 'confirm', detail };
     // The task environment is the isolation boundary: no command writes outside it.
     const decision = strategy.decideCommand({ command, level: analysis.level, reason: analysis.reason }, analysis.readOnly, 'inside');
     if (decision === 'allow') return { decision: 'allow' };
     if (decision === 'review') {
-      const recorded = await options.daemon.request('approvals.lookup', { toolUseId });
-      if (recorded) return recorded.decision === 'allow' ? { decision: 'allow' } :
-        { decision: 'deny', reason: [t.commandConfirm.userCancelled, recorded.reason].filter(Boolean).join(': ') };
       const verdict = await reviewAction({
-        kind: 'command', detail: command, staticReason: analysis.reason, conversationId: options.conversationId,
+        kind: 'command', detail: cwd === ENV_WORKSPACE ? command : JSON.stringify({ command, cwd }),
+        staticReason: analysis.reason, conversationId: options.conversationId,
       }, options.signal);
       if (verdict.decision === 'deny') return { decision: 'deny', reason: `${t.commandConfirm.aiDenied}: ${verdict.reason}` };
       if (verdict.decision === 'allow') return { decision: 'allow' };
-      return { decision: 'confirm', detail: { toolName: name, command, level: analysis.level, reason: verdict.reason || analysis.reason } };
+      return { decision: 'confirm', detail: { ...detail, reason: verdict.reason || analysis.reason } };
     }
-    return { decision: 'confirm', detail: { toolName: name, command, level: analysis.level, reason: analysis.reason } };
+    return { decision: 'confirm', detail };
   }
 
   async function execute(tool: ToolDefinition, input: Record<string, unknown>, context: ToolExecutionContext | undefined): Promise<ToolResult> {
@@ -166,7 +205,9 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
     }
   }
 
+  let memoryRevision = 0;
   const invoker: ToolInvoker = {
+    get memoryRevision() { return memoryRevision; },
     failureMode: 'terminate',
     getAllTools: () => [...catalog.values()].filter(tool => !roster || roster.some(pattern => matchesToolName(tool.name, pattern))).map(tool => ({
       ...tool,
@@ -180,16 +221,12 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
       if (!toolUseId) throw new Error(`Tool call identity is required: ${name}`);
       const decided = await gate(name, input, toolUseId);
       if (decided.decision === 'deny') return decided.reason;
-      if (decided.decision === 'confirm') {
-        const approval = await decideApproval(options.daemon, toolUseId, decided.detail);
-        if (approval.decision === 'deny') {
-          const cancelled = getI18n().commandConfirm.userCancelled;
-          return approval.reason ? `${cancelled}: ${approval.reason}` : cancelled;
-        }
-      }
-      return execute(tool, input, context);
+      if (decided.decision === 'confirm') return enterWait(options.daemon, 'approval', toolUseId, decided.detail);
+      const result = await invocation.run({ toolUseId, toolName: name, input }, execute, tool, input, context);
+      if (name === 'update_memory') memoryRevision++;
+      return result;
     },
     toolResultToString,
   };
-  return { invoker, openFileOperation, owns: (files: ToolFileAccess) => owned.has(files) };
+  return { invoker, questionIdentity, openFileOperation, owns: (files: ToolFileAccess) => owned.has(files) };
 }

@@ -9,6 +9,7 @@
     "./library-files": "./src/libraryFiles.mjs",
     "./pairing": "./src/pairing.ts",
     "./rpc": "./src/rpc.ts",
+    "./tool-limits": "./src/toolLimits.ts",
     "./version": "./src/version.ts",
     "./worker": "./src/worker.ts"
   },

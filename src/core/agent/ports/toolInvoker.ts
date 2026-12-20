@@ -46,6 +46,8 @@ export type FilePermissionCallback = (request: {
  * (e.g. a newly connected MCP server) is observed by the very next call.
  */
 export interface ToolInvoker {
+  /** Hosts that write memory in the running process signal a prompt refresh. */
+  readonly memoryRevision?: number;
   /** Remote authority and transport failures terminate persistent executions. */
   readonly failureMode?: 'terminate';
   /** Mirrors registry.ts's `getAllTools`. */

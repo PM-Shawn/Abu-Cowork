@@ -32,7 +32,7 @@ Content here.`;
 
 describe('scanMemoryFiles', () => {
   it('returns empty array when directory does not exist', async () => {
-    mockReadDir.mockRejectedValueOnce(new Error('not found'));
+    mockReadDir.mockRejectedValueOnce(new Error('ENOENT: no such directory'));
     const result = await scanMemoryFiles(null);
     expect(result).toEqual([]);
   });
@@ -104,6 +104,10 @@ describe('scanMemoryFiles', () => {
 });
 
 describe('readMemoryFile', () => {
+  beforeEach(() => {
+    mockReadDir.mockResolvedValueOnce(['feedback_test.md', 'bad.md', 'missing.md'].map(name =>
+      ({ name, isDirectory: false, isFile: true, isSymlink: false })));
+  });
   it('returns header and body content', async () => {
     mockReadTextFile.mockResolvedValueOnce(VALID_FRONTMATTER);
     const result = await readMemoryFile('/mock/feedback_test.md');
@@ -119,7 +123,7 @@ describe('readMemoryFile', () => {
   });
 
   it('returns null when file is unreadable', async () => {
-    mockReadTextFile.mockRejectedValueOnce(new Error('not found'));
+    mockReadTextFile.mockRejectedValueOnce(new Error('EACCES: permission denied'));
     const result = await readMemoryFile('/mock/missing.md');
     expect(result).toBeNull();
   });
@@ -133,7 +137,7 @@ describe('loadMemoryIndex', () => {
   });
 
   it('returns empty string when file does not exist', async () => {
-    mockReadTextFile.mockRejectedValueOnce(new Error('not found'));
+    mockReadTextFile.mockRejectedValueOnce(new Error('ENOENT: no such file'));
     const result = await loadMemoryIndex(null);
     expect(result).toBe('');
   });

@@ -23,6 +23,10 @@ import { RetryableRpcFailure, RpcFailure } from '../link/rpcFailure';
 import type { MethodRouter } from '../link/session';
 import { NotifyRouter, type NotificationRequest, type NotifyKind } from '../notify/router';
 import { getSetting } from '../store/settings';
+import { workerProject } from './projectKey';
+import type { Library } from './library';
+import { recallConversations } from './recall';
+import { searchWeb } from './webSearch';
 import { fatal, finishWork, pendingWork, recordWork, StorageFailure, storageOperation, type Store } from '../store/store';
 import { CommandLog, readCommandLog } from './commandLog';
 import { connectorEnvironmentCount, reserveConnectorEnvironment } from './connectors';
@@ -71,6 +75,7 @@ export interface WorkerSettings {
 
 export interface RunServiceOptions {
   store: Store;
+  library?: () => Library;
   browserLogins?: BrowserLogins;
   events: () => EventLog;
   envDriver: EnvDriver;
@@ -1521,7 +1526,7 @@ export class RunService {
   }
 
   /** The conversation's environment, running, and recorded on this run. */
-  private async environment(attempt: Attempt): Promise<AttemptEnvironment | { discard: EnvHandle } | undefined> {
+  private async environment(attempt: Attempt, projectKey?: string): Promise<AttemptEnvironment | { discard: EnvHandle } | undefined> {
     const { conversationId, runId } = attempt;
     rejectReservedConversationId(conversationId);
     const { db } = this.store;
@@ -1534,7 +1539,7 @@ export class RunService {
     const refresh = async (handle: EnvHandle) => {
       if (attempt.mode === 'resume') return;
       attempt.acquiringEnvironment = false;
-      await handle.refreshSkills({ dataDir: this.store.dataDir, resourceDir: this.options.resourceDir, runId });
+      await handle.refreshSkills({ dataDir: this.store.dataDir, resourceDir: this.options.resourceDir, runId, projectKey });
       refreshed = true;
       attempt.acquiringEnvironment = true;
     };
@@ -1739,6 +1744,11 @@ export class RunService {
     }
   }
 
+  private memoryProject(conversationId: string) {
+    return workerProject(this.store.db.prepare('SELECT workspace_kind, workspace_id, origin_path FROM conversations WHERE id = ?')
+      .get(conversationId) as Parameters<typeof workerProject>[0]);
+  }
+
   private async launchAttempt(
     attempt: Attempt, start: StartFile, settings: WorkerSettings, selectedConnectors: MigratedConnector[],
     reservations: ReadonlyMap<string, ReturnType<typeof reserveConnectorEnvironment>>, residentBytes: number,
@@ -1755,7 +1765,8 @@ export class RunService {
     });
     if (this.halted || this.attempts.get(runId) !== attempt) return;
     if (reclaimed.length) this.store.detached(() => this.changed());
-    const environment = await this.environment(attempt);
+    const project = this.memoryProject(conversationId);
+    const environment = await this.environment(attempt, project.projectKey);
     attempt.acquiringEnvironment = false;
     if (!environment) return 'abort';
     if ('discard' in environment) return environment;
@@ -1835,6 +1846,7 @@ export class RunService {
     attempt.startSent = true;
     await worker.request('worker.start', {
       runId, conversationId,
+      ...project,
       mode: attempt.mode,
       history: { source: 'ledger', ledgerWatermark: this.ledgerBytes(conversationId) },
       ...(resume ? {} : { message: start.message, ...(start.queuedInput ? { clientMessageId: start.queuedInput.id } : {}) }),
@@ -2376,9 +2388,9 @@ export class RunService {
       }
       case 'approvals.lookup':
         if (params.device) return lookupDeviceApproval(this.store, runId, params.toolUseId as string, params.device as Parameters<typeof lookupDeviceApproval>[3]);
-        return lookupApproval(this.store, conversationId, params.toolUseId as string);
+        return lookupApproval(this.store, runId, params.toolUseId as string, params);
       case 'questions.lookup':
-        return lookupAnswers(this.store, conversationId, params.toolUseId as string);
+        return lookupAnswers(this.store, runId, params.toolUseId as string, params);
       case 'env.exec':
         requireActiveAttempt();
         return this.exec(attempt, environment.handle, params);
@@ -2390,6 +2402,20 @@ export class RunService {
         const pipe = attempt.browserPipe ??= new BrowserPipe(environment.handle.cdp());
         return params.op === 'read' ? pipe.read() : pipe.write(params.data as string);
       }
+      case 'web.search':
+        requireActiveAttempt();
+        return searchWeb(this.store, this.options.egress(conversationId), params as Parameters<typeof searchWeb>[2]);
+      case 'memory.touch':
+      case 'memory.commit':
+        requireActiveAttempt();
+        if (!this.options.library) throw new Error('Memory storage is unavailable');
+        if (method === 'memory.touch') return this.options.library().touchMemory(this.memoryProject(conversationId).projectKey ?? null,
+          params as Parameters<Library['touchMemory']>[1]);
+        return this.options.library().commitMemory(this.memoryProject(conversationId).projectKey ?? null,
+          params as Parameters<Library['commitMemory']>[1]);
+      case 'memory.conversations':
+        requireActiveAttempt();
+        return recallConversations(this.store, params.tokens as string[], params.limit as number);
       case 'env.fetch':
         requireActiveAttempt();
         return this.options.egress(conversationId).fetch(params as unknown as EnvFetchRequest);
@@ -2416,7 +2442,7 @@ export class RunService {
         requireActiveAttempt();
         const detail = params.detail as Record<string, unknown>;
         if (params.kind === 'outcome' && attempt.lateDeviceOutcome
-          && ['completed', 'resolved'].includes(operationState(this.store, String(params.toolUseId)) ?? '')) return { ok: true };
+          && ['completed', 'resolved'].includes(operationState(this.store, runId, String(params.toolUseId)) ?? '')) return { ok: true };
         if (params.kind === 'localStep') {
           const device = this.store.db.prepare('SELECT name FROM devices WHERE id=?').get(String(detail.deviceId));
           if (device) detail.deviceName = device.name;
@@ -2559,7 +2585,7 @@ export class RunService {
     const { runId } = decideApproval(this.store, input);
     if (!input.allow) publishDeviceStepDenied(this.store, this.options.events(), input.approvalId);
     const wait = this.attempts.get(runId)?.browserWait;
-    if (wait && lookupApproval(this.store, this.run(runId).conversation_id, wait.toolUseId)?.decision === 'deny') {
+    if (wait && lookupApproval(this.store, runId, wait.toolUseId)?.decision === 'deny') {
       wait.closeDisplay();
     }
     this.afterAnswer(runId);
@@ -2861,8 +2887,9 @@ export class RunService {
       const texts = this.startedRecoveryTexts(run);
       const decision = decideInterruptedTurn({
         state: saved.state,
-        operation: (toolUseId) => operationState(this.store, toolUseId),
+        operation: (toolUseId) => operationState(this.store, run.id, toolUseId),
         waiting: (toolUseId) => waitsForPerson(this.store, run.id, toolUseId),
+        answered: (toolUseId, call) => lookupAnswers(this.store, run.id, toolUseId, call) !== null,
         closedBrowserPage: toolUseId => closedCalls.has(toolUseId) ? texts.browserPageClosed : undefined,
         commandOutput: (toolUseId) => readCommandLog(commandOutputPath(this.store.dataDir, run.conversation_id, toolUseId)),
         texts,

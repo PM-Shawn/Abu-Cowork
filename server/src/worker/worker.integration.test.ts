@@ -20,8 +20,15 @@ import { WORKER_ERROR_CODES, type WorkerStartParams } from '@abu/protocol/worker
 import { RpcErrorCode, liveEvent, watchResult } from '@abu/protocol';
 import { buildWorker } from '../../../scripts/build-worker.mjs';
 import { BrowserPipe } from '../daemon/browserPipe';
-import type { DaemonResult } from './daemonChannel';
+import type { DaemonParams, DaemonResult } from './daemonChannel';
+import { createLibrary } from '../daemon/library';
+import { createEventLog } from '../link/events';
+import { MAX_MEMORY_FILES } from '@/core/memdir/types';
+import { TransferRegistry } from '../link/transfers';
+import { openStore } from '../store/store';
+import { manualClock } from '../testing/fixtures';
 import { externalInputDigest } from './externalOps';
+import { workerToolUseId } from './toolUseId';
 import { createNodeContinuation } from './hosts/nodeContinuation';
 import { createDaemonStore, requestsOf, startAttempt, type AttemptOptions, type DaemonStore, type WorkerAttempt,
   type WorkerRequest } from './testing/testDaemon';
@@ -110,11 +117,28 @@ async function settle(attempt: WorkerAttempt): Promise<{ code: number; settled: 
   return { code, settled: requestsOf(attempt, 'run.settled').at(-1) };
 }
 
-/**
- * The tool results the model received in one call, by tool name. The adapter
- * renames tool call ids when it sends history, so results are matched to the
- * assistant's calls of the same request.
- */
+/** Locate a scripted provider call in the worker's saved turns, including a live browser request. */
+function findToolId(attempt: WorkerAttempt, providerId: string): string | undefined {
+  type Loop = { agentRunId?: string; turn?: { assistantMessageId: string; calls: { id: string }[] } };
+  const identify = workerToolUseId('conversation-1', 'run-1');
+  for (const save of requestsOf(attempt, 'state.save').reverse()) {
+    const state = save.state as { loop?: Loop; subagent?: Loop; dispatched?: Record<string, Loop> };
+    for (const loop of [state.loop, state.subagent, ...Object.values(state.dispatched ?? {})]) {
+      const turn = loop?.turn;
+      if (!turn) continue;
+      const call = turn.calls.find((item, index) => item.id === identify(turn.assistantMessageId, index, providerId, loop.agentRunId));
+      if (call) return call.id;
+    }
+  }
+}
+
+function toolId(attempt: WorkerAttempt, providerId: string): string {
+  const id = findToolId(attempt, providerId);
+  if (!id) throw new Error('No saved call for ' + providerId);
+  return id;
+}
+
+/** The tool results the model received in one call, by tool name. */
 function toolResults(call: ModelCall): Record<string, string> {
   const names = new Map<string, string>();
   for (const message of call.messages) {
@@ -125,7 +149,8 @@ function toolResults(call: ModelCall): Record<string, string> {
 }
 
 /** The last state of a tool call in the conversation lines the worker sent. */
-function recordedCall(attempt: WorkerAttempt, id: string): { result?: string; isError?: boolean } | undefined {
+function recordedCall(attempt: WorkerAttempt, providerId: string): { result?: string; isError?: boolean } | undefined {
+  const id = toolId(attempt, providerId);
   const lines = requestsOf(attempt, 'run.lines') as Array<{ lines: Array<{ toolCalls?: Array<{ id: string; result?: string; isError?: boolean }> }> }>;
   return lines.flatMap(request => request.lines).flatMap(line => line.toolCalls ?? []).filter(call => call.id === id).at(-1);
 }
@@ -1033,7 +1058,7 @@ describe('worker', () => {
       if (index === 1) return { calls: [{ id: 'del', name: 'abu-browser__click', input: { tabId: openedTab(call), locator: '{"css":"#del"}' } }] };
       return 'Finished.';
     }, () => {}, request => request.method === 'approvals.lookup' && String(request.params.toolUseId).includes(':')
-      ? { result: { decision: String(request.params.toolUseId).startsWith('del:') ? 'deny' : 'allow' } } : undefined, [], config);
+      ? { result: { decision: String(request.params.toolUseId).startsWith(findToolId(attempt, 'del') + ':') ? 'deny' : 'allow' } } : undefined, [], config);
     expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
     expect(toolResults(run.model.calls[2])['abu-browser__click']).toBe('Error: The person declined the browser action.');
     expect(recordedCall(attempt, 'del')).toMatchObject({ result: 'The person declined the browser action.', isError: true });
@@ -1079,8 +1104,8 @@ describe('worker', () => {
     expect(toolResults(run.model.calls[4])['abu-browser__click']).toMatch(/^Error: Invalid arguments for abu-browser__click: /);
     expect(recordedCall(attempt, 'empty')).toMatchObject({ isError: true });
     const begun = requestsOf(attempt, 'ops.begin').map(params => params.toolUseId);
-    expect(begun).not.toContain('bare');
-    expect(begun).not.toContain('empty');
+    expect(begun).not.toContain(toolId(attempt, 'bare'));
+    expect(begun).not.toContain(toolId(attempt, 'empty'));
   }, 60_000);
 
   it('records a script that waits for a dialog as an answered call that did not fail', async () => {
@@ -1096,7 +1121,7 @@ describe('worker', () => {
     expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
     expect(JSON.parse(toolResults(run.model.calls[2])['abu-browser__execute_js'])).toMatchObject({ pending: true, dialog: { message: 'Continue' } });
     // The call is answered while its script waits for the dialog: it is recorded then, as an answer that did not fail.
-    const opId = run.store.operations.get('js')?.opId;
+    const opId = run.store.operations.get(toolId(attempt, 'js'))?.opId;
     const completed = requestsOf(attempt, 'ops.complete').filter(params => params.opId === opId);
     expect(completed).toEqual([expect.objectContaining({ isError: false })]);
     expect(JSON.parse(String(completed[0].result))).toMatchObject({ pending: true });
@@ -1119,7 +1144,7 @@ describe('worker', () => {
     }, () => {}, allowActions, [], createBrowserPermissionConfig(), undefined, 'gpt-test-model');
     expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
     // The operation is recorded with the arguments the model wrote: the tab number reached the tool as text.
-    expect(run.store.operations.get('close')?.userText).toContain(externalInputDigest({ tabId: closed }));
+    expect(run.store.operations.get(toolId(attempt, 'close'))?.userText).toContain(externalInputDigest({ tabId: closed }));
     expect(JSON.parse(toolResults(run.model.calls[3])['abu-browser__close_tab'])).toMatchObject({ closed: true });
     expect(recordedCall(attempt, 'close')).toMatchObject({ isError: false });
     const tabs = toolResults(run.model.calls[4])['abu-browser__get_tabs'];
@@ -1158,7 +1183,7 @@ describe('worker', () => {
       if (index === 1) return { calls: [{ id: 'get', name: 'abu-browser__download', input: { tabId: openedTab(call), action: 'click', locator: '{"css":"#go"}', timeoutMs: 1000 } }] };
       return 'Finished.';
     }, () => {}, request => {
-      if (request.method === 'ops.begin' && request.params.toolUseId === 'get') begunAt = performance.now();
+      if (request.method === 'ops.begin' && request.params.toolName === 'abu-browser__download') begunAt = performance.now();
       completed.observe(request);
       return allowActions(request);
     });
@@ -1166,7 +1191,7 @@ describe('worker', () => {
     expect(requested).toContain('/slow');
     expect(begunAt).toBeGreaterThan(0);
     // One second was asked for; before, the call waited for the page the click opened.
-    expect(completed.of(run, 'get') - begunAt).toBeLessThan(4000);
+    expect(completed.of(run, toolId(attempt, 'get')) - begunAt).toBeLessThan(4000);
     expect(JSON.parse(toolResults(run.model.calls[2])['abu-browser__download']))
       .toEqual({ started: false, message: 'That click produced no download. Nothing was saved.' });
   }, 60_000);
@@ -1184,13 +1209,13 @@ describe('worker', () => {
       if (index === 1) return { calls: [{ id: 'get', name: 'abu-browser__download', input: { tabId: openedTab(call), action: 'click', locator: '{"css":"#go"}', timeoutMs: 1000 } }] };
       return 'Finished.';
     }, () => {}, request => {
-      if (request.method === 'ops.begin' && request.params.toolUseId === 'get') begunAt = performance.now();
+      if (request.method === 'ops.begin' && request.params.toolName === 'abu-browser__download') begunAt = performance.now();
       completed.observe(request);
       return allowActions(request);
     });
     expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
     expect(begunAt).toBeGreaterThan(0);
-    expect(completed.of(run, 'get') - begunAt).toBeLessThan(4000);
+    expect(completed.of(run, toolId(attempt, 'get')) - begunAt).toBeLessThan(4000);
     expect(toolResults(run.model.calls[2])['abu-browser__download']).toBe('Error: The click did not finish within the time this call asked for. '
       + 'Nothing was saved; look at the page before pressing again.');
     expect(recordedCall(attempt, 'get')).toMatchObject({ isError: true });
@@ -1216,7 +1241,7 @@ describe('worker', () => {
       if (index === 1) return { calls: [{ id: 'get', name: 'abu-browser__download', input: { tabId: openedTab(call), action: 'click', locator: '{"css":"#go"}', timeoutMs: 3000 } }] };
       return 'Finished.';
     }, () => {}, request => {
-      if (request.method === 'ops.begin' && request.params.toolUseId === 'get') begunAt = performance.now();
+      if (request.method === 'ops.begin' && request.params.toolName === 'abu-browser__download') begunAt = performance.now();
       completed.observe(request);
       return allowActions(request);
     });
@@ -1224,7 +1249,7 @@ describe('worker', () => {
     expect(JSON.parse(toolResults(run.model.calls[2])['abu-browser__download'])).toMatchObject({ started: true, complete: false, download: { state: 'progressing' } });
     expect(begunAt).toBeGreaterThan(0);
     // 1.5 s until the download began and the rest of the 3 s for it: before, a second 3 s wait began once it started.
-    expect(completed.of(run, 'get') - begunAt).toBeLessThan(4000);
+    expect(completed.of(run, toolId(attempt, 'get')) - begunAt).toBeLessThan(4000);
   }, 60_000);
 
   it('takes the decision the person made on a navigation before the server updated, which names the arguments the model gave', async () => {
@@ -1246,9 +1271,9 @@ describe('worker', () => {
     }, () => {}, request => {
       const key = String(request.params.toolUseId);
       if (request.method !== 'approvals.lookup' || !key.includes(':')) return undefined;
-      if (!key.startsWith('go:')) return { result: { decision: 'allow' } };
+      if (!key.startsWith(findToolId(attempt, 'go') + ':')) return { result: { decision: 'allow' } };
       // The person allowed the navigation the model asked for, under the number the approval was asked with.
-      const asked = 'go:' + externalInputDigest({ name: 'abu-browser__navigate', input: { tabId, url: site.page + '/report' },
+      const asked = toolId(attempt, 'go') + ':' + externalInputDigest({ name: 'abu-browser__navigate', input: { tabId, url: site.page + '/report' },
         origin: site.page, targetOrigin: site.page, origins: {}, files: [] });
       return { result: key === asked ? { decision: 'allow' } : null };
     }, [], config);
@@ -1288,11 +1313,11 @@ describe('worker', () => {
       }
       return 'Finished.';
     }, params => waits.push(params), request => {
-      if (waits.length && request.method === 'approvals.lookup' && request.params.toolUseId === 'form') return { result: { decision: 'allow' } };
+      if (waits.length && request.method === 'approvals.lookup' && request.params.toolUseId === toolId(attempt, 'form')) return { result: { decision: 'allow' } };
       return undefined;
     });
     expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
-    expect(waits).toEqual([expect.objectContaining({ kind: 'login', toolUseId: 'form' })]);
+    expect(waits).toEqual([expect.objectContaining({ kind: 'login', toolUseId: toolId(attempt, 'form') })]);
     expect(requested.filter(url => url.startsWith('/results'))).toEqual([]);
     const reply = toolResults(run.model.calls[2])['abu-browser__batch'];
     expect(reportOf(reply)).toMatchObject({ stopped: 'handoff', completedSteps: [], remainingSteps: 2,
@@ -1342,7 +1367,7 @@ describe('worker', () => {
     expect(refused).toBe(1);
     expect(toolResults(run.model.calls[2])['abu-browser__download']).toBe('Error: The download did not finish. Nothing usable was saved.');
     expect(recordedCall(attempt, 'get')).toMatchObject({ isError: true });
-    expect(requestsOf(attempt, 'ops.complete')).toContainEqual(expect.objectContaining({ opId: run.store.operations.get('get')?.opId, isError: true }));
+    expect(requestsOf(attempt, 'ops.complete')).toContainEqual(expect.objectContaining({ opId: run.store.operations.get(toolId(attempt, 'get'))?.opId, isError: true }));
     // Nothing of the download stays in the task environment.
     expect(await filesUnder(path.join(run.root, 'env', 'home', '.abu', 'browser-downloads'))).toEqual([]);
     expect(await fs.readdir(path.join(run.root, 'env', 'workspace', 'downloads')).catch(() => [])).toEqual([]);
@@ -1977,7 +2002,7 @@ describe('worker', () => {
       return 'Finished.';
     }, () => {}, undefined, [], config2);
     expect(await settle(runAttempt), runAttempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
-    expect(run2.store.operations.get('js')?.userText).toContain(`"site":"${site2.embedded}"`);
+    expect(run2.store.operations.get(toolId(runAttempt, 'js'))?.userText).toContain(`"site":"${site2.embedded}"`);
   }, 60_000);
 
   it('refuses execute_js in backend.send when a script:ask iframe loads after authorization without a config change', async () => {
@@ -2016,7 +2041,7 @@ describe('worker', () => {
       return 'Finished.';
     }, () => {}, async request => {
       // The authorization looks up a recorded decision after it judged the page's frames.
-      if (request.method === 'approvals.lookup' && request.params.toolUseId === 'js-no-frame') {
+      if (request.method === 'approvals.lookup' && request.params.toolUseId === findToolId(attempt, 'js-no-frame')) {
         authorized.resolve();
         await frameRan.promise;
         return { result: null };
@@ -2212,16 +2237,16 @@ describe('worker', () => {
       }
       return 'Finished.';
     }, params => waits.push(params), async request => {
-      if (request.method === 'approvals.lookup' && request.params.toolUseId === 'js') {
+      if (request.method === 'approvals.lookup' && request.params.toolUseId === findToolId(attempt, 'js')) {
         if (timing === 'before-approval-created') {
           releaseNav.resolve();
           await navigated.promise;
         }
         return { result: null };
       }
-      if (request.method === 'approvals.lookup' && String(request.params.toolUseId).startsWith('js:')) {
+      if (request.method === 'approvals.lookup' && String(request.params.toolUseId).startsWith(findToolId(attempt, 'js') + ':')) {
         if (suspendForApproval) return { result: null };
-        const digestFor = (candidate: string) => 'js:' + externalInputDigest({
+        const digestFor = (candidate: string) => toolId(attempt, 'js') + ':' + externalInputDigest({
           name: 'abu-browser__execute_js',
           input: { tabId: tabIdForDigest, code },
           origin: candidate,
@@ -2486,7 +2511,7 @@ describe('worker', () => {
       if (index === 1) return { calls: [{ id: 'reload', name: 'abu-browser__navigate', input: { tabId: openedTab(call), action: 'reload', url } }] };
       return 'Finished.';
     }, () => {}, async request => {
-      if (request.method === 'approvals.lookup' && String(request.params.toolUseId).startsWith('reload:')) {
+      if (request.method === 'approvals.lookup' && String(request.params.toolUseId).startsWith(findToolId(attempt, 'reload') + ':')) {
         // Allow the page's own reload while the tool is waiting, then restore its approval policy.
         await setBrowseApproval(attempt, 2);
         release.resolve();
@@ -2630,14 +2655,14 @@ describe('worker', () => {
     }, params => waits.push(params), async request => {
       if (request.method === 'approvals.lookup') {
         const id = String(request.params.toolUseId);
-        if (id === 'close-scan') {
+        if (id === findToolId(attempt, 'close-scan')) {
           releaseScanNav.resolve();
           // A CDP read queues events. The new document's request also waits for the worker to handle Fetch.
           await Promise.all([nextDelivered.promise, nextReady.promise]);
           return { result: null };
         }
-        if (id === 'reload-approve') return { result: null };
-        if (id.startsWith('reload-approve:')) {
+        if (id === findToolId(attempt, 'reload-approve')) return { result: null };
+        if (id.startsWith(findToolId(attempt, 'reload-approve') + ':')) {
           releaseApproveNav.resolve();
           await Promise.all([afterDelivered.promise, afterReady.promise]);
           return { result: { decision: 'allow' } };
@@ -2649,8 +2674,8 @@ describe('worker', () => {
     expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
     expect(waits).toEqual([]);
     const lookups = requestsOf(attempt, 'approvals.lookup').map(request => String(request.toolUseId));
-    expect(lookups.filter(id => id.startsWith('close-scan:'))).toHaveLength(0);
-    expect(lookups.filter(id => id.startsWith('reload-approve:'))).toHaveLength(1);
+    expect(lookups.filter(id => id.startsWith(toolId(attempt, 'close-scan') + ':'))).toHaveLength(0);
+    expect(lookups.filter(id => id.startsWith(toolId(attempt, 'reload-approve') + ':'))).toHaveLength(1);
     expect(sawNext && sawAfter).toBe(true);
     expect(toolResults(run.model.calls[2])['abu-browser__close_tab'])
       .toContain('The page changed before the action was sent; the action did not run.');
@@ -2719,8 +2744,8 @@ describe('worker', () => {
     }, () => {}, async request => {
       if (request.method === 'approvals.lookup') {
         const id = String(request.params.toolUseId);
-        if (id === 'kbd-child') return { result: null };
-        if (id.startsWith('kbd-child:')) {
+        if (id === findToolId(attempt, 'kbd-child')) return { result: null };
+        if (id.startsWith(findToolId(attempt, 'kbd-child') + ':')) {
           // Permit the child to navigate on its own, then restore the keyboard action's original policy.
           await setBrowseApproval(attempt, 3);
           releaseChildNav.resolve();
@@ -3644,14 +3669,14 @@ customElements.define('x-password', class extends HTMLElement {
         input: { tabId: openedTab(call), action: 'click', locator: '{"css":"#export"}', timeoutMs: 1000 } }] };
       return 'Finished.';
     }, params => waits.push(params), async request => {
-      if (stage === 'before' && request.method === 'ops.begin' && request.params.toolUseId === 'export') {
+      if (stage === 'before' && request.method === 'ops.begin' && request.params.toolUseId === findToolId(attempt, 'export')) {
         authorized.resolve();
         await shown.promise;
       }
       return undefined;
     });
     expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
-    expect(waits).toEqual([expect.objectContaining({ kind: 'login', toolUseId: 'export' })]);
+    expect(waits).toEqual([expect.objectContaining({ kind: 'login', toolUseId: toolId(attempt, 'export') })]);
     expect(requested.filter(url => url === '/clicked')).toHaveLength(stage === 'after' ? 1 : 0);
     expect(toolResults(run.model.calls[2])['abu-browser__download']).toContain('The person declined the browser step.');
   }, 60_000);
@@ -3693,12 +3718,12 @@ document.getElementById('user').addEventListener('input', () => {
       }
       return 'Finished.';
     }, params => waits.push(params), request => {
-      if (decision === 'completed' && waits.length && request.method === 'approvals.lookup' && request.params.toolUseId === 'form') {
+      if (decision === 'completed' && waits.length && request.method === 'approvals.lookup' && request.params.toolUseId === toolId(attempt, 'form')) {
         return { result: { decision: 'allow' } };
       }
     });
     expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
-    expect(waits).toEqual([expect.objectContaining({ kind, toolUseId: 'form',
+    expect(waits).toEqual([expect.objectContaining({ kind, toolUseId: toolId(attempt, 'form'),
       detail: { site: '127.0.0.1', origin: site.page, targetId: expect.any(String) } })]);
     expect(requested.filter(url => url.startsWith('/typed/'))).toEqual([]);
     expect(requested.filter(url => url.startsWith('/submit'))).toEqual([]);
@@ -3730,7 +3755,7 @@ document.getElementById('user').addEventListener('input', () => {
     expect(await settle(second)).toEqual({ code: 2, settled: undefined });
     expect(second.stderr()).toContain('outcome decision');
     expect(requestsOf(second, 'localStep.invoke')).toEqual([]);
-    run.store.outcomeDecisions.set('use-1', decision);
+    run.store.outcomeDecisions.set(toolId(first, 'use-1'), decision);
     const third = await launch(resume);
     expect((await settle(third)).settled, third.stderr()).toMatchObject({ stopReason: 'completed' });
     expect(calls).toBe(decision === 'retry' ? 2 : 1);
@@ -3746,7 +3771,7 @@ document.getElementById('user').addEventListener('input', () => {
     }));
     expect((await settle(worker)).settled, worker.stderr()).toMatchObject({ stopReason: 'suspended' });
     expect(requestsOf(worker, 'ops.complete')).toEqual([]);
-    expect(requestsOf(worker, 'wait.enter')).toMatchObject([{ kind: 'outcome', toolUseId: 'use-1' }]);
+    expect(requestsOf(worker, 'wait.enter')).toMatchObject([{ kind: 'outcome', toolUseId: toolId(worker, 'use-1') }]);
     expect(run.store.saved?.state.status).toBe('suspended');
   }, 20_000);
 
@@ -3796,6 +3821,138 @@ document.getElementById('user').addEventListener('input', () => {
     expect(run.model.calls).toEqual([]);
   }, 20_000);
 
+  it('uses the daemon search result as a read-only tool under read_tools', async () => {
+    const results = [{ title: 'Office', url: 'https://example.org/', snippet: 'Notes', source: 'example.org' }];
+    const run = await fixture((_call, index) => index ? 'Done.' : { calls: [
+      { id: 'search', name: 'web_search', input: { query: 'notes', count: 80 } },
+    ] });
+    const attempt = await launch(run.options({
+      start: { runPermissionCeiling: { version: 1, source: 'trigger', capability: 'read_tools' } },
+      intercept: async ({ method }) => method === 'web.search' ? { result: { results } } : undefined,
+    }));
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(requestsOf(attempt, 'web.search')).toEqual([{ toolUseId: toolId(attempt, 'search'), query: 'notes', count: 20, market: 'zh-CN' }]);
+    expect(requestsOf(attempt, 'ops.begin')).toEqual([]);
+    expect(toolResults(run.model.calls[1]).web_search).toContain(`<!--SEARCH_JSON:${JSON.stringify(results)}-->`);
+  }, 20_000);
+
+  it.each(['append', 'clear', 'limit'])('rechecks the entire memory change on a conflict during %s', async action => {
+    const run = await fixture((_call, index) => index ? 'Done.' : { calls: [{
+      id: 'save', name: 'update_memory', input: { action: action === 'clear' ? 'clear' : 'append', name: 'fresh', content: 'new note' },
+    }] });
+    const dataDir = run.options().dataDir;
+    const clock = manualClock();
+    const store = openStore(path.join(dataDir, 'abu.db'), clock);
+    cleanups.push(async () => store.close());
+    const library = createLibrary(store, new TransferRegistry(clock), createEventLog(store).publishEvent);
+    const folder = path.join(dataDir, 'home/.abu/memory');
+    await fs.mkdir(folder, { recursive: true });
+    const note = (updated: number) => `---\nname: note\nupdated: ${updated}\ncreated: 1\n---\ntext`;
+    for (let i = 1; i <= (action === 'limit' ? 0 : MAX_MEMORY_FILES); i++) {
+      await fs.writeFile(path.join(folder, i + '.md'), note(i));
+    }
+    let commits = 0;
+    const attempt = await launch(run.options({ intercept: async ({ method, params }) => {
+      if (method !== 'memory.commit') return;
+      const batch = params as DaemonParams<'memory.commit'>;
+      if (++commits === 1 || action === 'limit') {
+        const file = action === 'limit' ? path.basename(batch.changes[0].path) : '1.md';
+        await fs.writeFile(path.join(folder, file), note(MAX_MEMORY_FILES + commits));
+      }
+      return { result: library.commitMemory(null, batch) };
+    } }));
+    expect((await settle(attempt)).settled, attempt.stderr()).toMatchObject({ stopReason: 'completed' });
+    const names = (await fs.readdir(folder)).filter(name => name !== 'MEMORY.md');
+    expect(commits).toBe(action === 'limit' ? 3 : 2);
+    if (action === 'clear') expect(names).toEqual([]);
+    if (action === 'limit') expect(toolResults(run.model.calls[1]).update_memory).toContain('Error updating memory');
+    if (action === 'append') {
+      expect(names).toHaveLength(MAX_MEMORY_FILES);
+      expect(names).toContain('1.md');
+      expect(names).not.toContain('2.md');
+      expect(names.filter(name => name.includes('fresh'))).toEqual(['project_fresh.md']);
+    }
+  }, 20_000);
+
+  it('keeps both memories and refreshes the prompt when two tasks write to one project', async () => {
+    const projectKey = 'demo';
+    const make = (name: string) => fixture((_call, index) => {
+      if (index === 0) return { calls: [{ id: 'save', name: 'update_memory', input: { name, content: name + ' preference' } }] };
+      if (index === 1) return { calls: [{ id: 'recall', name: 'recall', input: { query: name } }] };
+      return 'Done.';
+    });
+    const alpha = await make('alpha');
+    const beta = await make('beta');
+    const dataDir = path.join(alpha.root, 'linked-data');
+    await fs.symlink(alpha.options().dataDir, dataDir);
+    const clock = manualClock();
+    const store = openStore(path.join(dataDir, 'abu.db'), clock);
+    cleanups.push(async () => store.close());
+    const library = createLibrary(store, new TransferRegistry(clock), createEventLog(store).publishEvent);
+    await Promise.all(([['alpha', alpha], ['beta', beta]] as const).map(async ([name, run]) => {
+      const attempt = await launch(run.options({
+        dataDir, start: { projectKey, conversationId: name, runId: 'run-' + name, message: 'Remember this ' + name },
+        intercept: async ({ method, params }) => {
+          if (method === 'memory.commit') return { result: library.commitMemory(projectKey, params as DaemonParams<'memory.commit'>) };
+          if (method === 'memory.touch') return { result: library.touchMemory(projectKey, params as DaemonParams<'memory.touch'>) };
+          if (method === 'memory.conversations') return { result: [] };
+        },
+      }));
+      expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+      const system = run.model.calls[1].messages.filter(m => m.role === 'system').map(m => m.content).join('\n');
+      expect(system, toolResults(run.model.calls[1]).update_memory).toContain('project_' + name + '.md');
+      expect(toolResults(run.model.calls[2]).recall).toContain(name + ' preference');
+    }));
+    const dir = path.join(dataDir, 'home/.abu/projects', projectKey, 'memory');
+    const index = await fs.readFile(path.join(dir, 'MEMORY.md'), 'utf8');
+    for (const name of ['alpha', 'beta']) {
+      const file = 'project_' + name + '.md';
+      expect(index).toContain(file);
+      expect(await fs.readFile(path.join(dir, file), 'utf8')).toContain('accessCount: 1');
+    }
+  }, 20_000);
+
+  it('restores skill arguments and keeps unrelated tools available across worker replacement', async () => {
+    const run = await fixture((_call, index) => {
+      if (index === 0) return { calls: [{ id: 'load', name: 'use_skill', input: { skill_name: 'summary', context: 'notes' } }] };
+      if (index === 1) return { calls: [{ id: 'remove', name: 'run_command', input: { command: 'rm -f note.txt' } }] };
+      return 'Done.';
+    });
+    const options = run.options();
+    const skill = path.join(options.dataDir, 'home/.abu/skills/summary');
+    await fs.mkdir(skill, { recursive: true });
+    await fs.writeFile(path.join(skill, 'SKILL.md'),
+      '---\nname: summary\ndescription: Summarize notes\nblocked-tools: [computer, write_file]\n---\nSummarize $ARGUMENTS.');
+    await refreshSkills(options.environment.skills, options);
+    const first = await launch(options);
+    expect((await settle(first)).settled, first.stderr()).toMatchObject({ stopReason: 'suspended' });
+    expect(run.store.saved?.state.loop).toMatchObject({
+      conversation: { activeSkills: ['summary'], activeSkillArgs: { summary: 'notes' } },
+    });
+    run.store.approvals.set(toolId(first, 'remove'), { decision: 'deny', reason: 'Keep the note' });
+    const second = await launch(run.options({ start: { mode: 'resume', message: undefined } }));
+    expect(await settle(second), second.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    // The loop deactivates skills at completion.
+    expect(requestsOf(second, 'state.save').map(save => save.state)).toContainEqual(expect.objectContaining({
+      status: 'running',
+      loop: expect.objectContaining({ conversation: expect.objectContaining({
+        activeSkills: ['summary'], activeSkillArgs: { summary: 'notes' },
+      }) }),
+    }));
+    expect(requestsOf(second, 'state.save').at(-1)?.state).toMatchObject({
+      loop: { conversation: { activeSkills: [] } },
+    });
+    expect(run.model.calls).toHaveLength(3);
+    for (const call of run.model.calls.slice(1)) {
+      const system = call.messages.filter(message => message.role === 'system').map(message => message.content).join('\n');
+      expect(system).toContain('Summarize notes');
+      // Mid-run activation carries only the channel restrictions defined by skillBlockedTools.
+      expect(call.tools?.map(tool => tool.function.name)).toContain('write_file');
+      expect(call.tools?.map(tool => tool.function.name)).not.toContain('computer');
+      expect(toolResults(call).use_skill).toContain('Summarize notes.');
+    }
+  }, 20_000);
+
   it('discovers task folder skills and checks their requests against the run permission mode', async () => {
     const run = await fixture(() => ({ calls: [{ id: 'skill-command', name: 'run_command', input: { command: 'rm -f note.txt' } }] }));
     const skill = path.join(run.root, 'env/workspace/.abu/skills/task-review');
@@ -3808,7 +3965,7 @@ document.getElementById('user').addEventListener('input', () => {
     expect(system).toContain('Review files at /workspace/.abu/skills/task-review');
     expect(system).toContain('Agent resources: /opt/abu-skills');
     expect(run.model.calls[0].tools?.map(tool => tool.function.name)).not.toContain('invented_tool');
-    expect(requestsOf(attempt, 'wait.enter')).toEqual([expect.objectContaining({ kind: 'approval', toolUseId: 'skill-command' })]);
+    expect(requestsOf(attempt, 'wait.enter')).toEqual([expect.objectContaining({ kind: 'approval', toolUseId: toolId(attempt, 'skill-command') })]);
     expect(requestsOf(attempt, 'env.exec')).toEqual([]);
   }, 20_000);
 
@@ -3945,6 +4102,20 @@ document.getElementById('user').addEventListener('input', () => {
     expect(run.model.calls).toHaveLength(0);
   });
 
+  it.each(['memory', 'projects/demo/memory'])('rejects a linked %s index before sending the prompt', async folder => {
+    const run = await fixture(() => 'Unexpected.');
+    const options = run.options({ start: { projectKey: 'demo' } });
+    const directory = path.join(options.dataDir, 'home/.abu', folder);
+    await fs.mkdir(directory, { recursive: true });
+    const target = path.join(run.root, 'outside.md');
+    await fs.writeFile(target, 'PRIVATE_TARGET');
+    await fs.symlink(target, path.join(directory, 'MEMORY.md'));
+    const attempt = await launch(options);
+    const { settled } = await settle(attempt);
+    expect(run.model.calls).toHaveLength(0);
+    expect(settled, attempt.stderr()).toMatchObject({ stopReason: 'error', error: expect.stringContaining('MEMORY.md') });
+  });
+
   it('builds routing and the system prompt in the worker from the server skills and experts', async () => {
     const run = await fixture(() => 'Routed.');
     const abu = path.join(run.root, 'data', 'home', '.abu');
@@ -3991,7 +4162,7 @@ document.getElementById('user').addEventListener('input', () => {
     await fs.writeFile(path.join(abu, 'projects', 'demo', 'memory', 'MEMORY.md'), '\uFEFFBOM_MEMORY_MARKER');
 
     const options = run.options({ start: { projectKey: 'demo', message: '/summary Summarize the notes.' } });
-    await refreshSkills(options.environment.skills, options);
+    await refreshSkills(options.environment.skills, { ...options, projectKey: options.start.projectKey });
     const attempt = await launch(options);
     const { code, settled } = await settle(attempt);
     expect(settled, attempt.stderr()).toMatchObject({ stopReason: 'completed' });
@@ -4019,10 +4190,11 @@ document.getElementById('user').addEventListener('input', () => {
     const attempt = await launch(run.options({ start: { message: '@analyst Check the totals.', deviceTools } }));
     expect((await settle(attempt)).settled, attempt.stderr()).toMatchObject({ stopReason: 'suspended' });
     expect(JSON.stringify(run.model.calls[0].messages)).toContain('Analyse numbers.');
-    expect(requestsOf(attempt, 'wait.enter')).toMatchObject([{ kind: 'approval', toolUseId: 'expert-command' }]);
+    const commandId = toolId(attempt, 'expert-command');
+    expect(requestsOf(attempt, 'wait.enter')).toMatchObject([{ kind: 'approval', toolUseId: commandId }]);
     const saved = requestsOf(attempt, 'state.save').at(-1);
     expect(saved?.state).toMatchObject({ loop: { delegate: { input: { agent: { name: 'analyst' } } } },
-      subagent: { turn: { modelCompleted: true, calls: [{ id: 'expert-command' }] } } });
+      subagent: { turn: { modelCompleted: true, calls: [{ id: commandId }] } } });
     const state = saved!.state as Record<string, unknown>;
     const writes: Record<string, unknown>[] = [];
     const progress = await createNodeContinuation({
@@ -4036,7 +4208,7 @@ document.getElementById('user').addEventListener('input', () => {
       child.save({ ...child.restored!, resultBuffer: 'expert update' }),
     ]);
     expect(writes.at(-1)).toMatchObject({ loop: { relevantMemoriesSection: 'parent update' }, subagent: { resultBuffer: 'expert update' } });
-    run.store.approvals.set('expert-command', { decision: 'allow' });
+    run.store.approvals.set(commandId, { decision: 'allow' });
     const resumed = await launch(run.options({ start: { mode: 'resume', message: undefined, deviceTools },
       localStep: () => ({ result: 'Expert totals recorded.' }) }));
     const { code, settled } = await settle(resumed);
@@ -4046,7 +4218,7 @@ document.getElementById('user').addEventListener('input', () => {
     expect(run.model.calls).toHaveLength(3);
     expect(toolResults(run.model.calls[1]).run_command).toBeDefined();
     expect(toolResults(run.model.calls[2]).record_totals).toBe('Expert totals recorded.');
-    expect(requestsOf(resumed, 'ops.begin')).toMatchObject([{ toolUseId: 'expert-record' }]);
+    expect(requestsOf(resumed, 'ops.begin')).toMatchObject([{ toolUseId: toolId(resumed, 'expert-record') }]);
     expect(requestsOf(resumed, 'ops.complete')).toMatchObject([{ result: 'Expert totals recorded.' }]);
     expect(JSON.stringify(requestsOf(resumed, 'run.lines'))).toContain('The totals match.');
   }, 20_000);
@@ -4134,6 +4306,39 @@ document.getElementById('user').addEventListener('input', () => {
     ]);
   }, 60_000);
 
+  it.each(['standard', 'smart', 'autonomous'] as const)('waits for a fresh decision in %s mode on an unbound command', async permissionMode => {
+    const run = await fixture((_call, index) => index === 0
+      ? { calls: [{ id: 'cmd', name: 'run_command', input: { command: 'rm -f note.txt' } }] }
+      : JSON.stringify({ risk: 'low', reason: 'Low risk' }));
+    const attempt = await launch(run.options({
+      start: { permissionMode },
+      intercept: async ({ method }) => method === 'approvals.lookup' ? { result: { decision: 'confirm' } } : undefined,
+    }));
+    expect((await settle(attempt)).settled, attempt.stderr()).toMatchObject({ stopReason: 'suspended' });
+    expect(requestsOf(attempt, 'env.exec')).toHaveLength(0);
+    expect(requestsOf(attempt, 'wait.enter')).toHaveLength(1);
+    expect(run.model.calls).toHaveLength(1);
+  });
+
+  it('shows the execution directory in both the command review and the approval', async () => {
+    const input = { command: 'rm -f note.txt', cwd: 'sub' };
+    const run = await fixture((_call, index) => {
+      if (index === 0) return { calls: [{ id: 'cmd', name: 'run_command', input }] };
+      if (index === 1) return JSON.stringify({ risk: 'high', reason: 'Check this directory' });
+      return 'Done.';
+    });
+    await fs.mkdir(path.join(run.root, 'env/workspace/sub'));
+    const first = await launch(run.options({ start: { permissionMode: 'smart' } }));
+    expect((await settle(first)).settled).toMatchObject({ stopReason: 'suspended' });
+    const [wait] = requestsOf(first, 'wait.enter');
+    expect.soft(wait.detail).toMatchObject({ ...input, cwd: '/workspace/sub', inputDigest: externalInputDigest(input) });
+    expect.soft(run.model.calls[1].messages.at(-1)?.content).toContain('/workspace/sub');
+    run.store.approvals.set(String(wait.toolUseId), { decision: 'allow' });
+    const second = await launch(run.options({ start: { permissionMode: 'smart', mode: 'resume', message: undefined } }));
+    expect((await settle(second)).settled).toMatchObject({ stopReason: 'completed' });
+    expect(requestsOf(second, 'env.exec')).toMatchObject([{ cwd: '/workspace/sub' }]);
+  });
+
   it.each(['low', 'critical', 'high'])('applies a %s model review in smart mode', async risk => {
     const run = await fixture((_call, index) => {
       if (index === 0) return { calls: [{ id: 'review-command', name: 'run_command', input: { command: 'rm -f note.txt' } }] };
@@ -4150,6 +4355,7 @@ document.getElementById('user').addEventListener('input', () => {
     expect(settled).toMatchObject({ stopReason: risk === 'high' ? 'suspended' : 'completed' });
     if (risk === 'critical') expect(toolResults(run.model.calls[2]).run_command).toContain('Review decision marker');
     if (risk === 'high') expect(requestsOf(attempt, 'wait.enter')).toMatchObject([{ kind: 'approval', detail: { reason: 'Review decision marker' } }]);
+    if (risk === 'high') expect(requestsOf(attempt, 'wait.enter')[0].detail).not.toHaveProperty('cwd');
     // A move back reads the state of the run from the saved messages.
     const ledger = await fs.readFile(createConversationPaths(options.dataDir).messagesPath(options.start.conversationId), 'utf8');
     const latest = latestRunRow(projectLedger({ ledgerText: ledger }).messages);
@@ -4179,11 +4385,12 @@ document.getElementById('user').addEventListener('input', () => {
     expect(code).toBe(0);
     expect(pagesAtBegin).toBe(0);
     expect(run.model.pages).toEqual([]);
-    expect(requestsOf(attempt, 'env.fetch')[0]).toMatchObject({ toolUseId: 'call-fetch', method: 'GET' });
+    const fetchId = toolId(attempt, 'call-fetch');
+    expect(requestsOf(attempt, 'env.fetch')[0]).toMatchObject({ toolUseId: fetchId, method: 'GET' });
     const order = methods(attempt);
     const begin = order.indexOf('ops.begin');
     const complete = order.indexOf('ops.complete');
-    expect(requestsOf(attempt, 'ops.begin')[0]).toMatchObject({ toolUseId: 'call-fetch', toolName: 'http_fetch', userText: `GET ${run.model.pageUrl}/orders` });
+    expect(requestsOf(attempt, 'ops.begin')[0]).toMatchObject({ toolUseId: fetchId, toolName: 'http_fetch', userText: `GET ${run.model.pageUrl}/orders` });
     expect(begin).toBeGreaterThanOrEqual(0);
     expect(complete).toBeGreaterThan(begin);
     const saveAfterBegin = order.findIndex((method, index) => index > begin && method === 'state.save');
@@ -4266,7 +4473,7 @@ document.getElementById('user').addEventListener('input', () => {
       return undefined;
     } }));
     await first.exited;
-    run.store.commands.set('command-1', { stdout: 'previous output', stderr: '', finished: false, exitCode: null, timedOut: false, truncated: false });
+    run.store.commands.set(toolId(first, 'command-1'), { stdout: 'previous output', stderr: '', finished: false, exitCode: null, timedOut: false, truncated: false });
     const resumed = await launch(run.options({ start: { mode: 'resume', message: undefined } }));
     expect((await settle(resumed)).settled, resumed.stderr()).toMatchObject({ stopReason: 'completed' });
     const result = toolResults(run.model.calls[1]).run_command;
@@ -4288,13 +4495,16 @@ document.getElementById('user').addEventListener('input', () => {
     const suspended = await settle(first);
     expect(suspended.settled, first.stderr()).toMatchObject({ stopReason: 'suspended' });
     expect(suspended.code).toBe(0);
-    expect(requestsOf(first, 'wait.enter')).toEqual([{ kind: 'approval', toolUseId: 'call-rm', detail: expect.objectContaining({ toolName: 'run_command', command: 'rm -f note.txt' }) }]);
+    const removeId = toolId(first, 'call-rm');
+    expect(requestsOf(first, 'wait.enter')).toEqual([{ kind: 'approval', toolUseId: removeId, detail: expect.objectContaining({
+      toolName: 'run_command', command: 'rm -f note.txt', inputDigest: externalInputDigest({ command: 'rm -f note.txt' }),
+    }) }]);
     const order = methods(first);
     expect(lastIndex(order, 'state.save')).toBeGreaterThan(order.indexOf('wait.enter'));
     expect(JSON.stringify(run.store.saved?.state)).toContain('NOTE_MARKER');
     expect(requestsOf(first, 'env.exec').filter(params => (params.cmd as string[]).includes('rm -f note.txt'))).toEqual([]);
 
-    run.store.approvals.set('call-rm', { decision: 'allow' });
+    run.store.approvals.set(removeId, { decision: 'allow' });
     const second = await launch(run.options({ start: { mode: 'resume', message: undefined } }));
     const resumed = await settle(second);
     expect(resumed.settled, second.stderr()).toMatchObject({ stopReason: 'completed' });
@@ -4307,7 +4517,7 @@ document.getElementById('user').addEventListener('input', () => {
     expect(results.run_command).toBeDefined();
   }, 30_000);
 
-  it('writes a refusal as the tool result when the approval is denied', async () => {
+  it.each(['standard', 'smart', 'autonomous'] as const)('honors a standard mode refusal after resuming in %s mode', async permissionMode => {
     const run = await fixture((_call, index) => index === 0
       ? { calls: [{ id: 'call-rm', name: 'run_command', input: { command: 'rm -f note.txt' } }] }
       : 'Kept.');
@@ -4315,9 +4525,10 @@ document.getElementById('user').addEventListener('input', () => {
     await fs.writeFile(path.join(workspace, 'note.txt'), 'NOTE_MARKER');
     const first = await launch(run.options());
     expect((await settle(first)).settled, first.stderr()).toMatchObject({ stopReason: 'suspended' });
-    run.store.approvals.set('call-rm', { decision: 'deny', reason: 'Keep the note' });
-    const second = await launch(run.options({ start: { mode: 'resume', message: undefined } }));
+    run.store.approvals.set(toolId(first, 'call-rm'), { decision: 'deny', reason: 'Keep the note' });
+    const second = await launch(run.options({ start: { mode: 'resume', message: undefined, permissionMode } }));
     expect((await settle(second)).settled, second.stderr()).toMatchObject({ stopReason: 'completed' });
+    expect(requestsOf(second, 'env.exec')).toHaveLength(0);
     expect(await fs.readFile(path.join(workspace, 'note.txt'), 'utf8')).toBe('NOTE_MARKER');
     expect(toolResults(run.model.calls[1]).run_command).toContain('Keep the note');
   }, 30_000);
@@ -4330,8 +4541,11 @@ document.getElementById('user').addEventListener('input', () => {
     const suspended = await settle(first);
     expect(suspended.settled, first.stderr()).toMatchObject({ stopReason: 'suspended' });
     expect(suspended.code).toBe(0);
-    expect(requestsOf(first, 'wait.enter')).toEqual([{ kind: 'question', toolUseId: 'call-ask', detail: { payload: expect.objectContaining({ questions: expect.any(Array) }) } }]);
-    run.store.answers.set('call-ask', [{ header: 'Scope', question: 'Which folder?', selected: ['reports'] }]);
+    const askId = toolId(first, 'call-ask');
+    expect(requestsOf(first, 'wait.enter')).toEqual([{ kind: 'question', toolUseId: askId, detail: {
+      toolName: 'ask_user_question', inputDigest: externalInputDigest(question), payload: expect.objectContaining({ questions: expect.any(Array) }),
+    } }]);
+    run.store.answers.set(askId, [{ header: 'Scope', question: 'Which folder?', selected: ['reports'] }]);
     const second = await launch(run.options({ start: { mode: 'resume', message: undefined } }));
     expect((await settle(second)).settled, second.stderr()).toMatchObject({ stopReason: 'completed' });
     expect(toolResults(run.model.calls[1]).ask_user_question).toContain('reports');
@@ -4350,7 +4564,7 @@ document.getElementById('user').addEventListener('input', () => {
     expect(settled, attempt.stderr()).toMatchObject({ stopReason: 'completed' });
     expect(code).toBe(0);
     expect(requestsOf(attempt, 'localStep.invoke')).toEqual([{
-      toolUseId: 'call-local', argsSha256: '032e060f87ceeb134d10c997ea05f9a911ea76645d96c955fb6f0924561c3b69',
+      toolUseId: toolId(attempt, 'call-local'), argsSha256: '032e060f87ceeb134d10c997ea05f9a911ea76645d96c955fb6f0924561c3b69',
       deviceId: 'device-1', tool: 'open_local_file', input: { path: '/Users/me/report.xlsx', reason: 'Open the report' }, reason: 'Open the report',
     }]);
     expect(toolResults(run.model.calls[1]).open_local_file).toBe('LOCAL_RESULT_MARKER');
@@ -4368,23 +4582,24 @@ document.getElementById('user').addEventListener('input', () => {
     const { code, settled } = await settle(attempt);
     expect(settled, attempt.stderr()).toMatchObject({ stopReason: 'suspended' });
     expect(code).toBe(0);
+    const toolUseId = toolId(attempt, 'call-local');
     expect(requestsOf(attempt, 'wait.enter')).toEqual([{
-      kind: 'localStep', toolUseId: 'call-local',
+      kind: 'localStep', toolUseId,
       detail: { deviceId: 'device-1', tool: 'open_local_file', input: { path: '/Users/me/report.xlsx' }, reason: 'Run open_local_file on the computer',
-        toolUseId: 'call-local', argsSha256: 'b7e8c42ebb5c0e4f4fb59a6344d9ab04de13169122de186bf60117986832589e' },
+        toolUseId, argsSha256: 'b7e8c42ebb5c0e4f4fb59a6344d9ab04de13169122de186bf60117986832589e' },
     }]);
-    expect(requestsOf(attempt, 'ops.begin')).toMatchObject([{ toolUseId: 'call-local' }]);
+    expect(requestsOf(attempt, 'ops.begin')).toMatchObject([{ toolUseId }]);
     expect(requestsOf(attempt, 'ops.complete')).toEqual([]);
-    expect(run.store.operations.has('call-local')).toBe(false);
+    expect(run.store.operations.has(toolUseId)).toBe(false);
     const beginReplies: unknown[] = [];
     const resumed = await launch(run.options({ start: { deviceTools, mode: 'resume', message: undefined },
       observeReply: (method, result) => { if (method === 'ops.begin') beginReplies.push(result); },
       localStep: () => ({ result: 'Opened on device' }) }));
     expect(await settle(resumed), resumed.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
-    expect(requestsOf(resumed, 'ops.begin')).toMatchObject([{ toolUseId: 'call-local' }]);
-    expect(beginReplies).toEqual([{ kind: 'execute', opId: run.store.operations.get('call-local')?.opId }]);
+    expect(requestsOf(resumed, 'ops.begin')).toMatchObject([{ toolUseId }]);
+    expect(beginReplies).toEqual([{ kind: 'execute', opId: run.store.operations.get(toolUseId)?.opId }]);
     expect(requestsOf(resumed, 'localStep.invoke')).toHaveLength(1);
-    expect(requestsOf(resumed, 'ops.complete')).toEqual([{ opId: run.store.operations.get('call-local')?.opId, result: 'Opened on device' }]);
+    expect(requestsOf(resumed, 'ops.complete')).toEqual([{ opId: run.store.operations.get(toolUseId)?.opId, result: 'Opened on device' }]);
     expect(toolResults(run.model.calls[1]).open_local_file).toBe('Opened on device');
   }, 20_000);
 
@@ -4401,7 +4616,7 @@ document.getElementById('user').addEventListener('input', () => {
     });
     const worker = await launch(run.options({ start: { permissionMode: 'autonomous' } }));
     expect((await settle(worker)).settled, worker.stderr()).toMatchObject({ stopReason: 'completed' });
-    expect(requestsOf(worker, 'env.job.start')).toMatchObject([{ background: true, toolUseId: 'start' }]);
+    expect(requestsOf(worker, 'env.job.start')).toMatchObject([{ background: true, toolUseId: toolId(worker, 'start') }]);
     expect(requestsOf(worker, 'env.job.read')).toEqual([{ jobId, offset: 0 }, { jobId, offset: 0 }]);
     expect(requestsOf(worker, 'env.job.stop')).toEqual([{ jobId }]);
     expect(run.model.calls[1].tools?.map(tool => tool.function.name))

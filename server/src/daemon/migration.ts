@@ -409,8 +409,7 @@ export function createMigration(store: Store, probe: ConnectorProbe, library?: L
  * version of the daemon's environment images, undefined for a daemon started without task environments.
  */
 export function registerMigrationMethods(store: Store, link: LinkServices, preferencesApplied: () => void, imageVersion: string | undefined,
-  syncBrowserPermissions?: () => Promise<void>): () => void {
-  const library = createLibrary(store, link.transfers, link.events.publishEvent);
+  syncBrowserPermissions?: () => Promise<void>, library = createLibrary(store, link.transfers, link.events.publishEvent)): () => void {
   const probe = serverConnectorProbe(store, imageVersion);
   const migrate = createMigration(store, probe, library, cursor => link.events.publishEvent('settings.changed', null, { cursor }));
   const desktop = ({ device }: MethodContext) => {

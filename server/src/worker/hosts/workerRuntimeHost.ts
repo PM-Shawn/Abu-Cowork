@@ -17,6 +17,7 @@ import { recordFileVersion, recordedFileVersion } from '@/core/tools/fileReadRec
 import type { ToolFileAccess } from '@/core/tools/fileOperation';
 import { snapshotVersion } from '@/utils/canvasVersions';
 import { resolveActiveSkillInfo } from '@/core/skill/activeSkillInstructions';
+import { recordSkill, type SkillHost } from '@/core/tools/definitions/skillTools';
 import { resolveEntryModel } from '@/core/agent/resolveEntryModel';
 import { resolveRuntimeModelIdentity } from '@/core/agent/runtimeModelIdentity';
 import { getActiveProvider, getActiveApiKey, getModelUnavailableReason, providerRequiresApiKey } from '@/utils/settingsSelectors';
@@ -38,6 +39,7 @@ import type { PortFrame } from '../../../../sidecar/src/portFrameCoalescer';
 import { loadMessages } from '../../../../sidecar/src/shims/conversationStorageRun';
 import type { DaemonChannel } from '../daemonChannel';
 import { answerQuestion } from '../waits';
+import { workerToolUseId } from '../toolUseId';
 import type { BrowserTakeover } from './browserTakeover';
 import { createWorkerOrchestrationResources, orchestrateEntry } from '../orchestration';
 import { decodeSkillFile } from '../skillMount';
@@ -153,7 +155,9 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
     signal, stopped: () => progress.stopped || !progress.confirmed || options.handoffRequested(),
     takeover: options.browserTakeover, notifyFailure: error => options.log(error.message) });
   let delegate: ToolDefinition['execute'];
+  let skills: SkillHost;
   const tools = createWorkerToolInvoker({
+    skills: () => skills,
     ceiling: start.runPermissionCeiling, browserTools: browser?.tools,
     delegate: (input, context) => delegate(input, context),
     daemon, env, conversationId, runId, signal, permissionMode: start.permissionMode as PermissionMode, deviceTools: start.deviceTools,
@@ -254,7 +258,8 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
         if (params.cmd === 'atomic_write_text') {
           if (typeof args.path !== 'string' || typeof args.content !== 'string') throw new Error('Invalid atomic write request');
           const target = await canonical(args.path);
-          if (!pathIsWithin(target, path.join(directories.homeDir, '.abu', 'canvas-history'))) throw new Error('Internal write is outside the version history');
+          const canvas = path.join(directories.homeDir, '.abu', 'canvas-history');
+          if (!pathIsWithin(path.resolve(args.path), canvas) || !pathIsWithin(target, canvas)) throw new Error('Internal write is outside this task');
           await nodeFs.atomicWriteText(target, args.content);
           return null;
         }
@@ -299,7 +304,7 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
       case 'question.ask': {
         if (typeof params.toolCallId !== 'string' || !params.toolCallId) throw new Error('A question needs its tool call identity');
         if (params.conversationId !== conversationId) throw new Error('Question belongs to another conversation');
-        return answerQuestion(daemon, params.toolCallId, { payload: params.payload as never });
+        return answerQuestion(daemon, params.toolCallId, { ...tools.questionIdentity(params.toolCallId), payload: params.payload as never });
       }
       default:
         throw new Error(`Runtime service is unavailable in a worker: ${method}`);
@@ -314,6 +319,8 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
   }
   const host: RuntimeHost = {
     prepareDisplay: redactor.value,
+    toolUseId: workerToolUseId(conversationId, runId),
+    memoryProjectKey: start.projectKey ?? null,
     runId, conversationId, directories,
     settingsReader: options.settings.reader,
     toolInvoker: tools.invoker,
@@ -346,6 +353,7 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
         const ctx = getCurrentAgentRunContext();
         const expertModel = resolveRuntimeModelIdentity(entrySettings, baseModel, input.agent.model);
         const result = await runSubagentLoop({
+          toolUseId: host.toolUseId,
           ...input, agentRunId, parentConversationId: conversationId, authorizationScopeId: runId, signal,
           modelIdentity: expertModel, settingsReader: { getSnapshot: () => entrySettings }, liveSettingsReader: options.settings.reader,
           capsPort: ctx.capsPort, workspaceReader: ctx.workspaceReader, toolInvoker: tools.invoker, continuation: child,
@@ -409,6 +417,19 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
       }
       const userMessage = entry?.userMessage ?? start.message!;
       const resources = await createWorkerOrchestrationResources({ host, conversation, env, locale: options.locale, projectKey: start.projectKey });
+      const disabled = new Set(entrySettings.disabledSkills);
+      skills = {
+        source: resources.skills, conversationId,
+        get disabledSkills() { return [...disabled]; },
+        enable: name => disabled.delete(name),
+        activate(name, args) {
+          recordSkill(conversation, name, args);
+          const { activeSkills, activeSkillArgs } = conversation;
+          handleStateConvPatch({ runId, patch: structuredClone({
+            activeSkills, activeSkillArgs, activeSkillInfo: resolveActiveSkillInfo(activeSkills, resources.skills),
+          }) });
+        },
+      };
       const orchestration = entry?.orchestration as AgentRunParams['orchestration'] | undefined ?? await orchestrateEntry(resources, {
         conversationId, userMessage, settings: entrySettings, modelIdentity, signal, runId,
       });
@@ -431,8 +452,7 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
           allowedTools: toolList.map(tool => tool.name) },
         orchestration,
         conversationSnapshot: structuredClone(conversation),
-        activeSkillInfoSnapshot: (entry?.activeSkillInfoSnapshot as AgentRunParams['activeSkillInfoSnapshot'] | undefined)
-          ?? resolveActiveSkillInfo(conversation.activeSkills, resources.skills),
+        activeSkillInfoSnapshot: resolveActiveSkillInfo(conversation.activeSkills, resources.skills),
         settingsSnapshot: entrySettings,
         resolvedCreds: { apiKey: getActiveApiKey(entrySettings), baseUrl: provider.baseUrl || undefined, forceOpenAiCompatible: false },
         toolList,

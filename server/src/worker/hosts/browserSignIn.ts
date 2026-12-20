@@ -56,7 +56,14 @@ export async function signInBrowser(options: {
   try {
     // Whether the person finished is what the daemon recorded for the call the page waited under, never the wording of
     // a tool's answer.
-    const finished = async (toolUseId: string) => (await daemon.request('approvals.lookup', { toolUseId }))?.decision === 'allow';
+    const finished = async (toolUseId: string) => {
+      for (;;) {
+        const answer = await daemon.request('approvals.lookup', { toolUseId });
+        if (answer?.decision !== 'confirm') return answer?.decision === 'allow';
+        signal.throwIfAborted();
+        await daemon.request('wait.enter', { kind: 'login', toolUseId, detail: { origin: new URL(options.url).origin } });
+      }
+    };
     // A failure is reported by its kind. What a page or a tool said (an address, a title, an error text that quotes
     // the page) is never written to the log.
     const refused = resolveBrowserPermissionConfig(options.config(), 'browse', [{ origin: normalizeBrowserOrigin(options.url), embeddedIn: null }]);

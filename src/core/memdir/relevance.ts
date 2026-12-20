@@ -26,6 +26,7 @@
 
 import type { MemoryHeader } from './types';
 import { scanMemoryFilesCached, readMemoryFile } from './scan';
+import { memoryField, memoryText } from './promptText';
 import { memoryFreshnessText } from './age';
 
 export const MAX_PER_MEMORY_BYTES = 4096;
@@ -257,7 +258,7 @@ export async function findRelevantMemories(
   for (const { header } of selected) {
     if (totalBytes >= MAX_TURN_BYTES) break;
     const file = await readMemoryFile(header.filePath);
-    if (!file) continue;
+    if (!file || file.header.private) continue;
     const { content, truncated } = truncateBody(file.content);
     if (totalBytes + content.length > MAX_TURN_BYTES) {
       // Skip this memory — over budget. Don't try to fit a smaller one
@@ -295,8 +296,8 @@ export function formatRelevantMemoriesSection(memories: readonly RelevantMemory[
     const stale = memoryFreshnessText(m.updated);
     const preamble = stale ? `[${stale}]\n\n` : '';
     return (
-      `<memory filename="${m.filename}" type="${m.type}" updated="${new Date(m.updated).toISOString().split('T')[0]}">\n` +
-      `${preamble}${m.content}\n` +
+      `<memory filename="${memoryField(m.filename).replaceAll('"', '&quot;')}" type="${m.type}" updated="${new Date(m.updated).toISOString().split('T')[0]}">\n` +
+      `${preamble}${memoryText(m.content)}\n` +
       `</memory>`
     );
   });

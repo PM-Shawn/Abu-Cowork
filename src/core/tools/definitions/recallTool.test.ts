@@ -1,6 +1,9 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
-import { recallTool } from './recallTool';
+import { readDir, readTextFile } from '@tauri-apps/plugin-fs';
+import * as memoryWriter from '@/core/memdir/write';
+import { createRecallTool } from './recallSpecs';
+import { recallTool, readMemoryTool } from './recallTool';
 import { useChatStore } from '../../../stores/chatStore';
 import type { ConversationMeta } from '../../session/conversationStorage';
 
@@ -25,6 +28,37 @@ function meta(overrides: Partial<ConversationMeta> & { id: string }): Conversati
     ...overrides,
   };
 }
+
+describe('independent recall sources', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(1700000000000);
+    vi.mocked(readDir).mockResolvedValue([{ name: 'note.md', isFile: true, isDirectory: false, isSymlink: false }]);
+    vi.mocked(readTextFile).mockImplementation(async path => String(path).endsWith('task-log.json')
+      ? JSON.stringify([{ category: 'writing', summary: 'task marker', timestamp: 1, success: true }])
+      : '---\nname: note\ntype: user\ncreated: 1\nupdated: 1\n---\nmemory marker');
+    return () => {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+      vi.mocked(readDir).mockReset();
+      vi.mocked(readTextFile).mockReset();
+    };
+  });
+
+  it('retains both memory results when the access count cannot be written', async () => {
+    const touch = vi.spyOn(memoryWriter, 'touchMemory').mockRejectedValue(new Error('write failed'));
+    expect(await recallTool.execute({}, { workspacePath: '' })).toContain('memory marker');
+    expect(await readMemoryTool.execute({ filename: 'note.md' }, { workspacePath: '' })).toContain('memory marker');
+    expect(touch).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps memories and task records when the conversation directory is unavailable', async () => {
+    const tool = createRecallTool(async () => { throw new Error('list failed'); });
+    const result = await tool.execute({}, { workspacePath: '' });
+    expect(result).toContain('memory marker');
+    expect(result).toContain('task marker');
+  });
+});
 
 describe('recallTool — conversation count display (P1 step 3)', () => {
   beforeEach(() => {

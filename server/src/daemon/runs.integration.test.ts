@@ -33,6 +33,7 @@ import { setSetting } from '../store/settings';
 import { newRequestId } from '../testing/linkFixture';
 import cloudPackage from '../../../protocol/fixtures/v1/handoff.toCloud.request.json';
 import { RECOVERED_OUTPUT_BYTES } from './commandLog';
+import { commandOutputPath } from './recovery';
 import { REMINDER_DELAY_MS } from './reminders';
 import { registerRunMethods } from './runs';
 import { createTasks, registerTaskMethods } from './workspaces';
@@ -143,6 +144,21 @@ const RM = { id: 'call-rm', name: 'run_command', input: { command: 'rm -f note.t
 const WRITE = (content: string, file = 'note.txt') => ({ id: `call-write-${content}`, name: 'write_file', input: { path: file, content } });
 
 describe('RunService', () => {
+  it('records a worker memory in the synced library and publishes its change', async () => {
+    const fixture = await open({ answer: script({ TASK_A: [
+      { calls: [{ id: 'save', name: 'update_memory', input: { name: 'report', content: 'Group by month' } }] }, 'Done.',
+    ] }) });
+    fixture.createConversation('a');
+    fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+    await until(fixture, stateIs(fixture, 'a', 'finished', 'failed'));
+    expect(runOf(fixture, 'a').state).toBe('finished');
+    expect(fixture.store.db.prepare('SELECT path, deleted FROM library_entries').all()).toEqual([
+      { path: 'memory/project_report.md', deleted: 0 },
+    ]);
+    expect(fixture.published.some(event => event.type === 'library.changed')).toBe(true);
+    expect(await fs.readFile(path.join(fixture.store.dataDir, 'home/.abu/memory/MEMORY.md'), 'utf8')).toContain('project_report.md');
+  });
+
   it('keeps the preloaded skill and command files together until the next run', async () => {
     const read = (id: string) => ({ calls: [
       { id: id + '-file', name: 'read_file', input: { path: '/opt/abu-skills/report/data.txt' } },
@@ -264,7 +280,7 @@ describe('RunService', () => {
     expect(runOf(fixture, 'a')).toMatchObject({ state: 'failed', error: reason });
     const records = (fixture.store.db.prepare("SELECT record FROM background_jobs WHERE conversation_id = 'a'").all() as Array<{ record: string }>)
       .map(row => JSON.parse(row.record) as Record<string, unknown>);
-    expect(records).toEqual([expect.objectContaining({ toolUseId: 'call-bg', status: 'interrupted', interrupted: true, done: true, output: 'BG_MARKER\n' })]);
+    expect(records).toEqual([expect.objectContaining({ toolUseId: expect.stringMatching(/^abu_[a-f0-9]{36}$/), status: 'interrupted', interrupted: true, done: true, output: 'BG_MARKER\n' })]);
     await expectEnvironmentRemoved(fixture, 'a');
     expect(execFileSync('ps', ['-axo', 'command'], { encoding: 'utf8' }).split('\n').map(line => line.trim())).not.toContain('sleep 6029');
   }, 60_000);
@@ -322,7 +338,9 @@ describe('RunService', () => {
       } else {
         const part = await desk.client.call('handoff.pending.read', { conversationId, requestId, offset: 0 });
         const returned = handoffPayload.parse(JSON.parse(Buffer.from(part.data, 'base64').toString()));
-        expect(returned.package.files['messages.jsonl']).toContain('call-write-complete');
+        const { messages } = projectLedger({ ledgerText: returned.package.files['messages.jsonl'] });
+        const call = { ...WRITE('complete'), id: expect.stringMatching(/^abu_[a-f0-9]{36}$/) };
+        expect(messages.at(-1)).toMatchObject({ toolCalls: [call], toolCallsForContext: [call] });
         expect(runOf(fixture, conversationId).state).toBe('stoppedForHandoff');
         expect(fixture.model.calls).toHaveLength(1);
       }
@@ -518,7 +536,7 @@ describe('RunService', () => {
       expect(runOf(fixture, 'notes').state).toBe('finished');
       expect(await ended.promise).toBe(runOf(fixture, 'notes').id);
       expect(denials).toEqual(allow ? [] : ['Office']);
-      expect(closed).toEqual(['call-office']);
+      expect(closed).toEqual([expect.stringMatching(/^abu_[a-f0-9]{36}$/)]);
       expect(writes).toEqual(allow ? ['Review'] : []);
       expect(toolResults(fixture.model.calls[1])[toolName]).toContain(allow ? 'Office' : 'cancelled');
     } finally {
@@ -548,6 +566,10 @@ describe('RunService', () => {
       const chunk = await first.client.call('handoff.pending.read', { conversationId: 'a', requestId, offset: 0 });
       const payload = JSON.parse(Buffer.from(chunk.data, 'base64').toString());
       expect(JSON.stringify(payload.package)).toContain(getI18n().cloudRun.stepNotExecuted);
+      const id = fixture.store.db.prepare('SELECT tool_use_id FROM approvals WHERE run_id=?').get(runOf(fixture, 'a').id)!.tool_use_id;
+      const call = { id, result: getI18n().cloudRun.stepNotExecuted };
+      expect(projectLedger({ ledgerText: payload.package.files['messages.jsonl'] }).messages.at(-1))
+        .toMatchObject({ toolCalls: [call], toolCallsForContext: [call] });
       expect(pendingItems(fixture.store, runOf(fixture, 'a').id)).toEqual([]);
       await expect(second.client.call('handoff.toDevice.complete', { conversationId: 'a', requestId, clientRequestId: newRequestId() }))
         .rejects.toMatchObject({ code: RpcErrorCode.alreadyHandled });
@@ -1052,6 +1074,122 @@ describe('RunService', () => {
   });
 
   describe('waits', () => {
+    it('resumes a legacy wait with its stored ids, rechecks the command and keeps the registered result', async () => {
+      const fixture = await open({ answer: script({ TASK_A: [{ calls: [
+        { id: 'fetch', name: 'http_fetch', input: { url: PAGE_URL, extract: 'raw' } }, RM,
+      ] }, 'Done.'] }), page: () => 'LEGACY_RESULT' });
+      fixture.createConversation('a');
+      fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+      const original = await nextWait(fixture);
+      const db = fixture.store.db;
+      const fetchId = String(db.prepare('SELECT tool_use_id FROM external_ops').get()!.tool_use_id);
+      const commandId = String(db.prepare('SELECT tool_use_id FROM approvals').get()!.tool_use_id);
+      const file = fixture.runState('a');
+      const saved = JSON.parse(await fs.readFile(file, 'utf8'), (_key, value: unknown) =>
+        value === commandId ? RM.id : value === fetchId ? 'fetch' : value);
+      const records = saved.state.loop.turn.records;
+      records[RM.id] = records[commandId];
+      records.fetch = { input: records[fetchId].input };
+      delete records[commandId];
+      delete records[fetchId];
+      await fs.writeFile(file, JSON.stringify(saved));
+      db.prepare("UPDATE approvals SET tool_use_id = ?, detail = json_remove(detail, '$.inputDigest')").run(RM.id);
+      db.prepare("UPDATE external_ops SET tool_use_id = 'fetch'").run();
+      await fixture.restart();
+      fixture.service.decideApproval({ approvalId: original.id, revision: original.revision, allow: true, deviceId: 'pc' });
+      const renewed = await nextWait(fixture);
+      expect(renewed.id).not.toBe(original.id);
+      expect(renewed.detail.command).toBe(RM.input.command);
+      expect(db.prepare('SELECT tool_use_id FROM approvals WHERE id = ?').get(renewed.id)).toEqual({ tool_use_id: RM.id });
+      fixture.service.decideApproval({ approvalId: renewed.id, revision: renewed.revision, allow: true, deviceId: 'pc' });
+      await until(fixture, stateIs(fixture, 'a', 'finished'));
+      expect(toolResults(fixture.model.calls[1]).http_fetch).toContain('LEGACY_RESULT');
+      expect(fixture.model.pages).toHaveLength(1);
+    }, 60_000);
+
+    const command = (value: string) => ({ id: 'call_0', name: 'run_command',
+      input: { command: `rm -f ${value}.txt && echo ${value} | tee -a executed` } });
+    const nextWait = async (fixture: RunFixture) => {
+      await until(fixture, stateIs(fixture, 'a', 'waiting', 'failed', 'finished'));
+      const run = runOf(fixture, 'a');
+      expect(run.state, run.error ?? '').toBe('waiting');
+      return pendingItems(fixture.store, run.id)[0];
+    };
+
+    it.each(['separate turns', 'one message', 'one expert message'])('separates repeated provider ids in %s', async scenario => {
+      const first = command('first');
+      const second = command('second');
+      const expert = scenario === 'one expert message';
+      const fixture = await open({ answer: script({ TASK_A: [
+        ...(expert ? [{ calls: [{ id: 'call_0', name: 'delegate_to_agent', input: { type: 'executor', task: 'Clean up.' } }] }] : []),
+        ...(scenario === 'separate turns' ? [{ calls: [first] }, { calls: [second] }] : [{ calls: [first, second] }]),
+        'Done.', 'Finished.',
+      ] }) });
+      fixture.createConversation('a');
+      fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+      const output = path.join(workspaceOf(fixture, 'a'), 'executed');
+      for (const call of [first, second]) {
+        const item = await nextWait(fixture);
+        expect(item.detail.command).toBe(call.input.command);
+        expect(item.detail).not.toHaveProperty('inputDigest');
+        const printed = existsSync(output) ? readFileSync(output, 'utf8') : '';
+        expect(printed).not.toContain(call === first ? 'first' : 'second');
+        if (!expert && call === second) expect(printed).toBe('first\n');
+        fixture.service.decideApproval({ approvalId: item.id, revision: item.revision, allow: true, deviceId: 'laptop' });
+      }
+      await until(fixture, stateIs(fixture, 'a', 'finished', 'waiting', 'failed'));
+      expect(runOf(fixture, 'a').state).toBe('finished');
+      expect(readFileSync(output, 'utf8').trim().split('\n').sort()).toEqual(['first', 'second']);
+      const history = fixture.model.calls.at(expert ? -2 : -1)!.messages;
+      const ids = history.flatMap(m => m.tool_calls ?? []).map(call => call.id);
+      expect(new Set(ids).size).toBe(2);
+      expect(ids).toEqual(fixture.store.db.prepare("SELECT tool_use_id FROM approvals ORDER BY json_extract(detail, '$.command')").all().map(r => r.tool_use_id));
+      for (const id of ids) expect(id).toMatch(/^[A-Za-z0-9_-]{1,40}$/);
+      expect(history.filter(m => m.role === 'tool')).toMatchObject([
+        { tool_call_id: ids[0], content: expect.stringContaining('first') },
+        { tool_call_id: ids[1], content: expect.stringContaining('second') },
+      ]);
+    }, 60_000);
+
+    it('asks both questions with a repeated provider id', async () => {
+      const ask = (question: string) => ({ calls: [{ id: 'call_0', name: 'ask_user_question',
+        input: { questions: [{ header: 'Scope', question, multiSelect: false, options: [{ label: 'reports' }, { label: 'drafts' }] }] } }] });
+      const fixture = await open({ answer: script({ TASK_A: [ask('Source?'), ask('Destination?'), 'Done.'] }) });
+      fixture.createConversation('a');
+      fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+      for (const [question, answer] of [['Source?', 'reports'], ['Destination?', 'drafts']]) {
+        const item = await nextWait(fixture);
+        expect(item.summary).toBe(question);
+        fixture.service.answerQuestion({ questionId: item.id, revision: item.revision, answer, deviceId: 'laptop' });
+      }
+      await until(fixture, stateIs(fixture, 'a', 'finished'));
+      expect(fixture.model.calls[2].messages.filter(m => m.role === 'tool').map(m => m.content))
+        .toEqual([expect.stringContaining('reports'), expect.stringContaining('drafts')]);
+    }, 60_000);
+
+    it('recovers independent external operations with a repeated provider id across conversations', async () => {
+      const fetch = (name: string) => ({ calls: [{ id: 'call_0', name: 'http_fetch', input: { url: PAGE_URL + '/' + name, extract: 'raw' } }] });
+      const held = heldAnswer();
+      const fixture = await open({ answer: script({ TASK_A: [fetch('a'), 'Done.'], TASK_B: [fetch('b'), 'Done.'] }),
+        page: url => url.endsWith('/a') ? 'RESULT_A' : held.promise.then(String) });
+      for (const id of ['a', 'b']) {
+        fixture.createConversation(id);
+        fixture.service.enqueue({ conversationId: id, source: 'user', message: 'TASK_' + id.toUpperCase(), hidden: false });
+        await until(fixture, () => stateIs(fixture, id, 'finished', 'failed')() || fixture.model.pages.length === 2);
+      }
+      await fixture.service.halt();
+      held.release('RESULT_B');
+      const ops = fixture.store.db.prepare('SELECT * FROM external_ops ORDER BY rowid').all();
+      expect(ops).toMatchObject([{ conversation_id: 'a', state: 'completed' }, { conversation_id: 'b', state: 'started' }]);
+      expect(ops[0].tool_use_id).not.toBe(ops[1].tool_use_id);
+      completeOperation(fixture.store, { runId: String(ops[1].run_id), opId: String(ops[1].id), result: 'RESULT_B' });
+      await fixture.restart();
+      await until(fixture, stateIs(fixture, 'b', 'finished'));
+      expect(toolResults(fixture.model.calls[1]).http_fetch).toContain('RESULT_A');
+      expect(toolResults(fixture.model.calls[3]).http_fetch).toContain('RESULT_B');
+      expect(fixture.model.pages).toHaveLength(2);
+    }, 60_000);
+
     it('resumes an approved run in resume mode and runs the command once; a second device deciding the same approval is told it was handled', async () => {
       const fixture = await open({ answer: script({ TASK_A: [{ calls: [WRITE('NOTE_MARKER')] }, { calls: [RM] }, 'Removed.'] }) });
       fixture.createConversation('a');
@@ -1075,7 +1213,7 @@ describe('RunService', () => {
       expect(existsSync(fixture.runState('a'))).toBe(false);
     }, 60_000);
 
-    it('gives the answer to a question to the resumed run', async () => {
+    it.each([false, true])('gives the answer to the resumed run (restart after answer: %s)', async restart => {
       const question = { questions: [{ header: 'Scope', question: 'Which folder?', multiSelect: false, options: [{ label: 'reports' }, { label: 'drafts' }] }] };
       const fixture = await open({ answer: script({ TASK_A: [{ calls: [{ id: 'call-ask', name: 'ask_user_question', input: question }] }, 'Answered.'] }) });
       fixture.createConversation('a');
@@ -1084,8 +1222,13 @@ describe('RunService', () => {
       const [item] = pendingItems(fixture.store, runOf(fixture, 'a').id);
       expect(item).toMatchObject({ kind: 'question', summary: 'Which folder?' });
       fixture.service.answerQuestion({ questionId: item.id, revision: 0, answer: 'reports', deviceId: 'laptop' });
+      if (restart) {
+        await until(fixture, stateIs(fixture, 'a', 'running'));
+        await fixture.restart();
+      }
       await until(fixture, stateIs(fixture, 'a', 'finished'));
       expect(toolResults(fixture.model.calls[1]).ask_user_question).toContain('reports');
+      expect(fixture.store.db.prepare('SELECT state FROM questions').all()).toEqual([{ state: 'answered' }]);
     }, 60_000);
 
     it('ends a waiting run that the person stops, removes its continuation state and keeps the files it made', async () => {
@@ -1569,7 +1712,7 @@ describe('RunService', () => {
         const { fixture, pageBody } = await heldFetch();
         await fixture.service.halt();
         // The daemon recorded the completion and stopped before the worker saved the step.
-        const op = fixture.store.db.prepare("SELECT id, run_id FROM external_ops WHERE tool_use_id = 'call-fetch'").get() as { id: string; run_id: string };
+        const op = fixture.store.db.prepare("SELECT id, run_id FROM external_ops WHERE run_id = ?").get(runOf(fixture, 'a').id) as { id: string; run_id: string };
         completeOperation(fixture.store, { runId: op.run_id, opId: op.id, result: 'STORED_RESULT_MARKER' });
         pageBody.release('PAGE_BODY_MARKER');
         await fixture.restart();
@@ -2089,7 +2232,7 @@ describe('RunService', () => {
       await until(fixture, stateIs(fixture, 'a', 'waiting', 'failed'));
       const run = runOf(fixture, 'a');
       expect(run).toMatchObject({ state: 'waiting', waiting_for: 'outcome', error: null });
-      expect(fixture.store.db.prepare("SELECT state FROM external_ops WHERE tool_use_id = 'call-fetch'").get()).toEqual({ state: 'uncertain' });
+      expect(fixture.store.db.prepare("SELECT state FROM external_ops WHERE run_id = ?").get(runOf(fixture, 'a').id)).toEqual({ state: 'uncertain' });
       expect(existsSync(fixture.runState('a'))).toBe(true);
       pageBody.release('PAGE_BODY_MARKER');
 
@@ -2148,7 +2291,8 @@ describe('RunService', () => {
       fixture.createConversation('a');
       fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
       await until(fixture, () => fixture.model.calls.length === 2);
-      const log = path.join(fixture.root, 'data', 'conversations', 'a', 'command-output', 'call-big.log');
+      const id = fixture.model.calls[1].messages.find(message => message.role === 'tool')!.tool_call_id!;
+      const log = commandOutputPath(fixture.store.dataDir, 'a', id);
       // run_command asks for 1 MiB of output (server/src/worker/hosts/envJobs.ts).
       expect(statSync(log).size).toBe(1024 * 1024);
       expect((await fs.readFile(log, 'utf8')).endsWith('aaaEND_MARKER')).toBe(true);
@@ -2163,7 +2307,8 @@ describe('RunService', () => {
       await until(fixture, () => fixture.env.environments.get('a')?.processes.size === 1);
       await fixture.service.halt();
       // A log three times what the restart reads back (as left by a daemon of another limit).
-      const log = path.join(fixture.root, 'data', 'conversations', 'a', 'command-output', 'call-long.log');
+      const saved = JSON.parse(await fs.readFile(fixture.runState('a'), 'utf8'));
+      const log = commandOutputPath(fixture.store.dataDir, 'a', saved.state.loop.turn.calls[0].id);
       writeFileSync(log, `START_MARKER${'b'.repeat(3 * RECOVERED_OUTPUT_BYTES)}TAIL_MARKER`);
       await fixture.restart();
       await until(fixture, stateIs(fixture, 'a', 'finished'));
@@ -2351,6 +2496,8 @@ describe('RunService', () => {
           ['env.fetch', { url: 'https://shop.example/api', method: 'POST', headers: [] }],
           ['env.job.start', { toolUseId: 'job-2', cmd: ['/bin/sh', '-c', 'echo after-stop'], cwd: '/workspace', maxOutputBytes: 4096 }],
           ['env.job.stop', { jobId: job.jobId }],
+          ['memory.commit', { changes: [{ path: 'memory/after-stop.md', sha256: null, content: 'note' }] }],
+          ['memory.touch', { paths: ['memory/after-stop.md'] }],
           ['ops.begin', { toolUseId: 'op-2', toolName: 'abu-browser__click', inputDigest: 'digest-2', userText: 'Click' }],
           ['ops.complete', { opId: op.opId, result: { ok: true } }],
           ['wait.enter', { kind: 'question', toolUseId: 'q-1', detail: { questions: [] } }],
@@ -2373,7 +2520,7 @@ describe('RunService', () => {
         });
         await expect(worker.handler.request('state.load', {})).resolves.toBeNull();
         await expect(worker.handler.request('approvals.lookup', { toolUseId: 'a-1' })).resolves.toBeNull();
-        await expect(worker.handler.request('questions.lookup', { toolUseId: 'q-1' })).resolves.toBeNull();
+        await expect(worker.handler.request('questions.lookup', { toolUseId: 'q-1', toolName: 'ask_user_question', inputDigest: 'a'.repeat(64) })).resolves.toBeNull();
         await expect(worker.handler.request('env.file', { op: 'read', path: { root: 'workspace', path: 'existing.txt' } })).resolves.toMatchObject({
           data: Buffer.from('before-stop').toString('base64'),
         });

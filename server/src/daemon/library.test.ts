@@ -1,10 +1,23 @@
-import { mkdirSync, readFileSync, truncateSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, symlinkSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
+import { createNodeSecretRedactor } from '../worker/hosts/nodeSecretRedactor';
+import { workerOutput } from '../worker/workerOutput';
+import { createDaemonChannel } from '../worker/daemonChannel';
+import { loadMemoryIndex, readMemory } from '../../../sidecar/src/shims/memdirScan';
+import { daemonMethods } from '@abu/protocol/worker';
+import type { RuntimeHost } from '@/core/agent/runtimeHost';
+import { runtimeHostContext } from '../../../sidecar/src/runtimeHostContext';
+import { workerMemoryTools, withMemoryLock } from '../worker/hosts/workerMemory';
+import type { DaemonParams } from '../worker/daemonChannel';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createEventLog } from '../link/events';
 import { TransferRegistry } from '../link/transfers';
 import { testStore } from '../testing/fixtures';
 import { createLibrary } from './library';
+
+vi.mock('@/core/memdir/paths', () => import('../../../sidecar/src/shims/memdirPaths'));
+vi.mock('@/core/memdir/scan', () => import('../../../sidecar/src/shims/memdirScan'));
 
 describe('server library', () => {
   let fixture: ReturnType<typeof testStore>;
@@ -18,11 +31,204 @@ describe('server library', () => {
   });
   afterEach(() => fixture.dispose());
 
+  it('refuses direct reads of linked files and removes withheld targets from the worker index', async () => {
+    const home = join(fixture.store.dataDir, 'home');
+    const folder = join(home, '.abu/memory');
+    writeMemory('bad.md');
+    symlinkSync(join(folder, 'bad.md'), join(folder, 'link.md'));
+    writeFileSync(join(folder, 'MEMORY.md'), 'keep\n- [label](bad.md) private\n- [label](link.md) private');
+    const host = { memoryProjectKey: null, directories: { homeDir: home } } as unknown as RuntimeHost;
+    await runtimeHostContext.run(host, async () => {
+      await expect.soft(readMemory(folder, 'link.md')).rejects.toThrow('Invalid memory file');
+      expect(await loadMemoryIndex(null)).toBe('keep');
+    });
+  });
+
+  it('keeps invalid memory parameters out of worker diagnostics and the rejected error', async () => {
+    const fatal = vi.fn();
+    const write = vi.fn();
+    const channel = createDaemonChannel({ write, fatal });
+    const marker = 'BODY_MARKER ollama';
+    const change = { path: 'memory/ollama.md', content: marker, sha256: null, [marker]: marker };
+    const request = channel.request('memory.commit', { changes: [change] });
+    await expect(request).rejects.toThrow('Invalid params for memory.commit');
+    expect(write).not.toHaveBeenCalled();
+    expect(fatal).toHaveBeenCalledOnce();
+    expect(fatal.mock.calls[0][0].cause).toBeUndefined();
+  });
+
+  it.each(['edit', 'delete'])('keeps a desktop %s arriving between a memory read and its access update', async change => {
+    vi.useFakeTimers({ toFake: ['Date'], now: fixture.clock() });
+    const { store } = fixture;
+    const home = join(store.dataDir, 'home');
+    const path = 'memory/note.md';
+    const target = join(home, '.abu', path);
+    const note = '---\nname: note\ncreated: 1\nupdated: 1\naccessCount: 0\n---\n';
+    writeMemory('note.md');
+    writeFileSync(target, note + 'old');
+    const transfers = new TransferRegistry(fixture.clock);
+    library = createLibrary(store, transfers, events.publishEvent);
+    library.scan();
+    const staged = join(store.dataDir, 'incoming');
+    const content = note + 'new';
+    writeFileSync(staged, content);
+    vi.spyOn(transfers, 'confirmedUpload').mockReturnValue(staged);
+    const deviceId = 'desktop';
+    const hlc = { deviceId, time: fixture.clock() + 1, counter: 0 };
+    const apply = () => library.apply(deviceId, change === 'delete' ? { path, hlc, deleted: true } : {
+      path, hlc, deleted: false, transferId: 'incoming', size: Buffer.byteLength(content),
+      sha256: createHash('sha256').update(content).digest('hex'),
+    });
+    let applied: ReturnType<typeof apply> | undefined;
+    const host = { memoryProjectKey: null, directories: { homeDir: home, appDataDir: store.dataDir } } as unknown as RuntimeHost;
+    const tools = workerMemoryTools({ request: async (method: string, params: unknown) => {
+      expect(method).toBe('memory.touch');
+      expect(params).toEqual({ paths: [path] });
+      applied = apply();
+      return library.touchMemory(null, params as DaemonParams<'memory.touch'>) as never;
+    } });
+    try {
+      const read = tools.find(tool => tool.name === 'read_memory')!;
+      const result = await runtimeHostContext.run(host, () => read.execute({ filename: 'note.md' }));
+      expect(applied).toEqual({ status: 'applied' });
+      if (change === 'delete') expect(existsSync(target)).toBe(false);
+      else {
+        expect(readFileSync(target, 'utf8')).toContain('new');
+        expect(readFileSync(target, 'utf8')).toContain('accessCount: 1');
+        expect(result).toContain('old');
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('preserves file data across the worker output boundary and filters other messages', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: fixture.clock() });
+    const home = join(fixture.store.dataDir, 'home');
+    const redactor = createNodeSecretRedactor();
+    redactor.add(['ollama']);
+    const calls: unknown[] = [];
+    const tools = workerMemoryTools({ request: async (method: string, params: unknown) => {
+      const output = workerOutput({ jsonrpc: '2.0', id: 'sq-1', method, params }, redactor);
+      calls.push(output);
+      if (method === 'memory.touch') return library.touchMemory(null, daemonMethods[method].params.parse(output.params)) as never;
+      if (method === 'memory.commit') return library.commitMemory(null, daemonMethods[method].params.parse(output.params)) as never;
+      if (method === 'memory.conversations') return [] as never;
+      throw new Error('Unexpected request');
+    } });
+    const host = { memoryProjectKey: null, directories: { homeDir: home, appDataDir: fixture.store.dataDir } } as unknown as RuntimeHost;
+    const call = (name: string, input: Record<string, unknown>) =>
+      runtimeHostContext.run(host, () => tools.find(t => t.name === name)!.execute(input));
+    try {
+      const filename = 'project_ollama.md';
+      const file = join(home, '.abu/memory', filename);
+      const body = 'Run the local ollama model\nupdated: 34\naccessCount: 91';
+      await call('update_memory', { name: 'ollama', content: body });
+      expect(readFileSync(file, 'utf8')).toContain(body);
+      const result = await call('read_memory', { filename });
+      expect(result).toContain(body);
+      expect(readFileSync(file, 'utf8')).toContain(body);
+      await call('update_memory', { action: 'edit', filename, content: body + ' edited' });
+      expect(await call('recall', { query: 'local' })).toContain('edited');
+      expect(readFileSync(file, 'utf8')).toContain(body + ' edited');
+      expect(readFileSync(file, 'utf8')).toContain('accessCount: 2');
+      expect(calls).toHaveLength(5);
+      for (const i of [1, 4]) expect(calls[i]).toMatchObject({ method: 'memory.touch', params: { paths: ['memory/' + filename] } });
+      for (const message of [{ method: 'state.save', params: { toolResult: result, model: 'ollama' } },
+        { method: 'run.settled', params: { error: 'ollama' } }, { error: { message: 'ollama' } }]) {
+        const text = JSON.stringify(workerOutput(message, redactor));
+        expect(text).not.toContain('ollama');
+        expect(text).toContain('[REDACTED]');
+      }
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('checks a whole touch batch before writing and skips missing and malformed notes', () => {
+    const folder = join(fixture.store.dataDir, 'home/.abu/memory');
+    writeMemory('bad.md');
+    const raw = '---\nname: note\ndescription: ' + 'a'.repeat(1300) + '\nprivate: YES\n---\naccessCount: 77\n';
+    writeFileSync(join(folder, 'note.md'), raw);
+    const touch = (...paths: string[]) => library.touchMemory(null, { paths });
+    for (const invalid of ['memory/MEMORY.md', 'memory/../memory/note.md', 'projects/other/memory/a.md', 'memory/note.md']) {
+      expect(() => touch('memory/note.md', invalid)).toThrow('Invalid memory path');
+      expect(readFileSync(join(folder, 'note.md'), 'utf8')).toBe(raw);
+    }
+    expect(touch('memory/bad.md', 'memory/missing.md', 'memory/note.md')).toEqual({ ok: true });
+    expect(existsSync(join(folder, 'missing.md'))).toBe(false);
+    expect(readFileSync(join(folder, 'bad.md'), 'utf8')).toBe('A memory written by the cloud worker.');
+    expect(readFileSync(join(folder, 'note.md'), 'utf8')).toContain('accessCount: 1');
+    expect(readFileSync(join(folder, 'MEMORY.md'), 'utf8')).toContain('](note.md) 🔒');
+    expect(library.pull('desk', null).changes).toEqual([expect.objectContaining({ path: 'memory/note.md' })]);
+  });
+
+  it('commits while the worker holds its lock and registers edits made since the scan', async () => {
+    const path = 'memory/note.md';
+    const content = '---\nname: note\n---\nbody';
+    const folder = join(fixture.store.dataDir, 'home/.abu/memory');
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, '.abu-sync-temp.md'), content);
+    library.scan();
+    const commit = (sha256: string | null) => library.commitMemory(null, { changes: [{ path, content, sha256 }] });
+    await withMemoryLock(fixture.store.dataDir, async () => {
+      expect(commit(null)).toEqual({ committed: true });
+    });
+    const sha = createHash('sha256').update(content).digest('hex');
+    expect(readFileSync(join(folder, 'MEMORY.md'), 'utf8')).toContain('note.md');
+    expect(readFileSync(join(folder, 'MEMORY.md'), 'utf8')).not.toContain('.abu-sync-');
+    expect(library.pull('desk', null).changes).toMatchObject([{ path, sha256: sha }]);
+    writeFileSync(join(folder, 'note.md'), 'external');
+    expect(commit(sha)).toEqual({ committed: false });
+    expect(library.pull('desk', null).changes).toMatchObject([{ path, sha256: createHash('sha256').update('external').digest('hex') }]);
+    unlinkSync(join(folder, 'note.md'));
+    expect(commit(sha)).toEqual({ committed: false });
+    expect(library.pull('desk', null).changes).toMatchObject([{ path, deleted: true }]);
+    for (const invalid of ['projects/other/memory/note.md', 'memory/MEMORY.md', 'memory/../memory/note.md']) {
+      expect(() => library.commitMemory('demo', { changes: [{ path: invalid, content, sha256: null }] })).toThrow();
+    }
+    symlinkSync(join(folder, 'MEMORY.md'), join(folder, 'note.md'));
+    expect(() => commit(null)).toThrow();
+  });
+
+  it('refuses linked parents, linked indexes and oversized existing memory files', () => {
+    const root = join(fixture.store.dataDir, 'home/.abu');
+    const path = 'projects/demo/memory/note.md';
+    const commit = () => library.commitMemory('demo', { changes: [{ path, content: 'new', sha256: null }] });
+    mkdirSync(join(root, 'projects'));
+    symlinkSync(root, join(root, 'projects/demo'));
+    expect(commit).toThrow('Invalid memory path');
+    unlinkSync(join(root, 'projects/demo'));
+    const folder = join(root, 'projects/demo/memory');
+    mkdirSync(folder, { recursive: true });
+    symlinkSync(join(root, 'missing'), join(folder, 'MEMORY.md'));
+    expect(commit).toThrow('Invalid memory path');
+    expect(existsSync(join(root, path))).toBe(false);
+    unlinkSync(join(folder, 'MEMORY.md'));
+    writeFileSync(join(root, path), '');
+    truncateSync(join(root, path), 512 * 1024 ** 2 + 1);
+    expect(commit).toThrow('Memory file is too large');
+  });
+
   function writeMemory(name: string) {
     const root = join(fixture.store.dataDir, 'home', '.abu', 'memory');
     mkdirSync(root, { recursive: true });
     writeFileSync(join(root, name), 'A memory written by the cloud worker.');
   }
+
+  it('syncs creation, revision and deletion of worker notes without staging files', () => {
+    const dir = join(fixture.store.dataDir, 'home', '.abu', 'projects', 'cloud_folder_42', 'memory');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, '.abu-sync-note'), 'pending');
+    const note = join(dir, 'note.md');
+    for (const content of ['first', 'second revision', null]) {
+      fixture.clock.advance(10);
+      if (content === null) unlinkSync(note);
+      else writeFileSync(note, content);
+      library.scan();
+      expect(library.pull('desktop-a', null).changes).toMatchObject([
+        { path: 'projects/cloud_folder_42/memory/note.md', deleted: content === null },
+      ]);
+    }
+  });
 
   it('keeps offline library changes available through pull without replaying notifications', () => {
     const since = events.currentSeq();

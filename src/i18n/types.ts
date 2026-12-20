@@ -5222,12 +5222,20 @@ export interface TranslationDict {
       errEditNeedsContent: string;
       /** Error: filename not found. {filename} */
       errFilenameNotFound: string;
+      unreadable: string;
+      invalid: string;
+      invalidFilename: string;
+      invalidMemoryType: string;
+      memoryBlocked: string;
+      memoryUpdateError: string;
+      memoryConflict: string;
       /** Memory updated. {type}, {name}, {filename}, optional {lock} */
       memoryUpdated: string;
       /** Error: append content cannot be empty. */
       errAppendContentEmpty: string;
       /** Memory saved. {type}, {name}, {filename}, optional {lock} */
       memorySaved: string;
+      privateMemoryName: string;
       /** Security note appended when credential-shaped content was redacted before saving. {labels} */
       memoryRedactionNote: string;
       // todoWriteTool
@@ -5393,6 +5401,15 @@ export interface TranslationDict {
       // use_skill
       /** use_skill / skill_view: the organization's skill blacklist names this skill, so it cannot be used. {skillName} */
       skillBlockedByPolicy: string;
+      skillMissing: string;
+      skillUnavailable: string;
+      skillSample: string;
+      skillInvalidPath: string;
+      skillInvalidViewPath: string;
+      skillFileMissing: string;
+      skillFileUnknown: string;
+      skillViewEmpty: string;
+      skillViewMissing: string;
       /** Skill loaded. {name}, {description} */
       skillLoaded: string;
       /** Context line appended after skillLoaded. {context} */
@@ -5520,6 +5537,7 @@ export interface TranslationDict {
       /** Suffix on a private-memory recall line. */
       privateMemorySuffix: string;
       /** {count} */
+      invalidQuery: string;
       sectionMemories: string;
       /** {count} */
       sectionTasks: string;
@@ -5692,6 +5710,7 @@ export interface TranslationDict {
     // web_search / http_fetch
     web: {
       /** No API key configured (non-SearXNG). */
+      invalidSearch: string;
       errNoApiKey: string;
       /** No SearXNG URL configured. */
       errNoSearxngUrl: string;

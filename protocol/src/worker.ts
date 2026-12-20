@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { watchResult } from './liveOutput.ts';
+import { recallLimits, searchLimits } from './toolLimits.ts';
 import { ack, base64, empty, id, jsonObject, jsonValue, sha256, uint } from './methods/common.ts';
 import { goalState, permissionMode, taskEvents } from './methods/tasks.ts';
 import { adminMethods } from './methods/admin.ts';
@@ -74,7 +75,7 @@ const startParams = z.strictObject({
   goal: z.strictObject({ goalId: id, revision: uint, round: uint }).optional(),
   // The conversation's goal as the run starts, for the goal block of each model request.
   goalState: goalState.optional(),
-  projectKey: id.optional(),
+  projectKey: z.string().regex(/^[a-zA-Z0-9_-]{1,255}$/).optional(),
   envId: id,
   deviceTools: z.array(deviceTool),
   serverTools: z.array(serverTool),
@@ -133,6 +134,35 @@ export const workerMethods = {
 
 /** Requests a worker sends to the daemon. */
 export const daemonMethods = {
+  'web.search': {
+    params: z.strictObject({
+      toolUseId: id.max(512), query: z.string().min(1).max(searchLimits.query), count: z.int().min(1).max(searchLimits.maxResults),
+      market: z.string().min(1).max(searchLimits.market), freshness: z.string().max(searchLimits.freshness).optional(),
+    }),
+    result: z.union([
+      z.strictObject({ missing: z.enum(['key', 'url']) }),
+      z.strictObject({ results: z.array(z.strictObject({
+        title: z.string(), url: z.string(), snippet: z.string(), source: z.string().optional(), publishedDate: z.string().optional(),
+      })).max(searchLimits.maxResults) }),
+    ]),
+  },
+  'memory.commit': {
+    params: z.strictObject({
+      changes: z.array(z.strictObject({ path: id, sha256: sha256.nullable(), content: z.string().nullable() })).min(1),
+    }),
+    result: z.strictObject({ committed: z.boolean() }),
+  },
+  'memory.touch': {
+    params: z.strictObject({ paths: z.array(id).min(1).max(recallLimits.maxResults) }),
+    result: ack,
+  },
+  'memory.conversations': {
+    params: z.strictObject({
+      tokens: z.array(z.string().max(recallLimits.tokenLength)).max(recallLimits.tokens),
+      limit: z.int().min(1).max(recallLimits.maxResults),
+    }),
+    result: z.array(z.strictObject({ title: z.string(), updatedAt: uint, messageCount: uint })).max(recallLimits.maxResults),
+  },
   'browser.login.load': { params: z.strictObject({ url: id }), result: z.strictObject({ site: id, state: storageState.optional() }) },
   'browser.login.invalidate': { params: z.strictObject({ site: id }), result: ack },
   'browser.login.refresh': { params: snapshot.extend({ sites: z.array(id) }), result: ack },
@@ -143,11 +173,15 @@ export const daemonMethods = {
     result: z.strictObject({ revision: uint, stopRequested: z.boolean() }),
   },
   'approvals.lookup': {
-    params: z.strictObject({ toolUseId: id, device: z.strictObject({ deviceId: id, tool: id, argsSha256: sha256 }).optional() }),
-    result: z.strictObject({ decision: z.enum(['allow', 'deny']), reason: z.string().optional() }).nullable(),
+    params: z.union([
+      z.strictObject({ toolUseId: id, toolName: id, inputDigest: sha256 }),
+      z.strictObject({ toolUseId: id, device: z.strictObject({ deviceId: id, tool: id, argsSha256: sha256 }) }),
+      z.strictObject({ toolUseId: id }), // Browser handoff on the displayed page.
+    ]),
+    result: z.strictObject({ decision: z.enum(['allow', 'deny', 'confirm']), reason: z.string().optional() }).nullable(),
   },
   'questions.lookup': {
-    params: z.strictObject({ toolUseId: id }),
+    params: z.strictObject({ toolUseId: id, toolName: id, inputDigest: sha256 }),
     result: z.strictObject({ answers: z.array(questionAnswer) }).nullable(),
   },
   'env.exec': {
@@ -291,7 +325,11 @@ export function parseWorkerParams(method: string, params: unknown): unknown {
   const schemas = methodSchemas.get(method);
   if (!schemas) throw new ProtocolError(`Unknown worker method: ${method}`);
   const parsed = schemas.params.safeParse(params ?? {});
-  if (!parsed.success) throw new ProtocolError(`Invalid params for ${method}`, { cause: parsed.error });
+  if (!parsed.success) {
+    // Validation details can contain literal file data or paths.
+    const storage = method === 'memory.commit' || method === 'memory.touch';
+    throw new ProtocolError(`Invalid params for ${method}`, storage ? undefined : { cause: parsed.error });
+  }
   return parsed.data;
 }
 

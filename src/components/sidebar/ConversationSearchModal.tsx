@@ -110,7 +110,6 @@ export default function ConversationSearchModal({ open, onClose }: { open: boole
   }, [handoff, cloudTasks, index, snapshot, location]);
   const projects = useProjectStore((s) => s.projects);
   const switchConversation = useChatStore((s) => s.switchConversation);
-  const clearCompletedStatus = useChatStore((s) => s.clearCompletedStatus);
   const setViewMode = useSettingsStore((s) => s.setViewMode);
   const clearBadge = useNoticeBadgeStore((s) => s.clear);
   const [query, setQuery] = useState('');
@@ -190,7 +189,6 @@ export default function ConversationSearchModal({ open, onClose }: { open: boole
     switchConversation(id);
     setViewMode('chat');
     clearBadge(id);
-    clearCompletedStatus(id);
     useProjectStore.getState().revealConversation(id, conversationIndex[id]?.projectId);
     // Body-content hits carry the query so ChatView can scroll to + highlight
     // the matching message. Title/recents picks pass nothing (no in-body target).

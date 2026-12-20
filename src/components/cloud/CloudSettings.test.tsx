@@ -272,12 +272,50 @@ describe('CloudSettings', () => {
     expect(screen.getByText(/连不上服务器/)).toBeVisible();
   });
 
+  it.each(['changed', 'missing', 'failed', 'refresh', 'reconnected', 'pending'])('checks the saved login on confirmation: %s', async change => {
+    vi.useFakeTimers({ now: T });
+    const items = [{ site: 'shop.example', updatedAt: T }, { site: 'bank.example', updatedAt: T, invalidAt: T }];
+    const connection = createConnection(items);
+    await act(async () => { renderSettings(connection); });
+    const section = within(screen.getByTestId('cloud-browser-logins'));
+    fireEvent.click(section.getAllByRole('button', { name: '清除' })[0]);
+    passSettleInterval();
+    if (change === 'missing') connection.listBrowserLogins.mockResolvedValueOnce([]);
+    if (change === 'changed') connection.listBrowserLogins.mockResolvedValueOnce([{ ...items[0], updatedAt: T + 1 }]);
+    if (change === 'failed' || change === 'refresh') connection.listBrowserLogins.mockRejectedValueOnce(new Error('read failed'));
+    if (change === 'refresh') {
+      const snapshot = connection.getSnapshot();
+      connection.getSnapshot.mockReturnValue({ ...snapshot, server: { ...snapshot.server! } });
+      await act(async () => { for (const [listener] of connection.subscribe.mock.calls) listener(); });
+      expect(section.getByText(/无法读取云端浏览器保存的登录/)).toBeInTheDocument();
+    }
+    if (change === 'reconnected') connection.getSnapshot.mockReturnValue({ ...connection.getSnapshot(), revision: 2 });
+    let finish!: (items: BrowserLoginItem[]) => void;
+    if (change === 'pending') connection.listBrowserLogins.mockResolvedValueOnce(items)
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: '清除' })); });
+    if (change === 'pending') {
+      expect(connection.deleteBrowserLogin).toHaveBeenCalledOnce();
+      for (const button of section.getAllByRole('button', { name: /^(清除|重新登录)$/ })) {
+        if (button.hasAttribute('aria-disabled')) expect(button).toHaveAttribute('aria-disabled', 'true');
+        else expect(button).toBeDisabled();
+      }
+      await act(async () => { finish(items.slice(1)); });
+      expect(section.getByRole('button', { name: '清除' })).toBeEnabled();
+    } else {
+      expect(connection.deleteBrowserLogin).not.toHaveBeenCalled();
+      if (change === 'missing') expect(section.queryByText('shop.example')).toBeNull();
+      if (change === 'failed') expect(section.getByText(/无法读取云端浏览器保存的登录/)).toBeVisible();
+    }
+  });
+
   it('keeps stale logins read-only until a successful retry after clearing a site', async () => {
     vi.useFakeTimers({ now: T });
     const connection = createConnection([{ site: 'shop.example', updatedAt: T }, { site: 'bank.example', updatedAt: T, invalidAt: T }]);
     await act(async () => { renderSettings(connection); });
     const section = within(screen.getByTestId('cloud-browser-logins'));
-    connection.listBrowserLogins.mockRejectedValueOnce(new Error('read failed'));
+    connection.listBrowserLogins.mockResolvedValueOnce([{ site: 'shop.example', updatedAt: T }, { site: 'bank.example', updatedAt: T, invalidAt: T }])
+      .mockRejectedValueOnce(new Error('read failed'));
     fireEvent.click(section.getAllByRole('button', { name: '清除' })[0]);
     passSettleInterval();
     await act(async () => {
@@ -334,7 +372,7 @@ function createConnection(initialLogins: BrowserLoginItem[]) {
     revision: 1,
   };
   return {
-    subscribe: vi.fn(() => () => {}),
+    subscribe: vi.fn((_listener: () => void) => () => {}),
     getSnapshot: vi.fn(() => snapshot),
     start: vi.fn(async () => {}),
     connect: vi.fn(async () => {}),
@@ -528,6 +566,10 @@ describe('CloudSettings saved browser logins', () => {
       act(() => closeCloudTakeover());
       await waitFor(() => expect(connection.listBrowserLogins).toHaveBeenCalledTimes(2));
 
+      expect(within(table).getByRole('button', { name: '重新登录' })).toHaveAttribute('aria-disabled', 'true');
+      connection.getSnapshot.mockReturnValue({ ...connection.getSnapshot(), revision: 2 });
+      await act(async () => { for (const [listener] of connection.subscribe.mock.calls) listener(); });
+      expect(within(table).getByRole('button', { name: '重新登录' })).toBeEnabled();
       fireEvent.click(within(table).getByRole('button', { name: '重新登录' }));
       const window = await screen.findByRole('dialog', { name: '重新登录' });
       await waitFor(() => expect(connection.openBrowserRelogin).toHaveBeenCalledTimes(2));
@@ -540,7 +582,7 @@ describe('CloudSettings saved browser logins', () => {
       });
       fireEvent.load(await within(window).findByRole('img', { name: '云端浏览器画面' }));
       fireEvent.click(within(window).getByRole('button', { name: '完成了' }));
-      await waitFor(() => expect(connection.listBrowserLogins).toHaveBeenCalledTimes(3));
+      await waitFor(() => expect(connection.listBrowserLogins).toHaveBeenCalledTimes(4));
       await waitFor(() => expect(within(table).queryByText('已失效，需要重新登录')).toBeNull());
 
       await act(async () => { answerOlder(); });

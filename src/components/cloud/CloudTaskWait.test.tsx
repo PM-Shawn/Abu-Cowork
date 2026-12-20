@@ -2,7 +2,8 @@
 /// <reference types="@testing-library/jest-dom" />
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
-import { RpcErrorCode } from '@abu/protocol';
+import userEvent from '@testing-library/user-event';
+import { events, methods, RpcErrorCode } from '@abu/protocol';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import { noteComposerDraft } from '@/components/chat/composerActivity';
 import { CloudDisconnectedError, CloudRpcError } from '@/core/cloud/client';
@@ -24,7 +25,7 @@ const question = {
   header: '格式', question: '使用哪种格式？', multiSelect: false,
   options: [{ label: 'PDF', description: '方便打印' }, { label: 'Word', description: '方便编辑' }],
 };
-const outcome = { userText: '提交订单 123' };
+const outcome = { toolName: 'submit_order', userText: '提交订单 123', summary: '提交订单 123' };
 const handled = new CloudRpcError(RpcErrorCode.alreadyHandled, 'alreadyHandled');
 const request = { clientRequestId: expect.any(String), revision: 0 };
 
@@ -40,8 +41,11 @@ function pendingReply() {
 }
 
 function waitForItem(waitingFor: CloudWaitingFor, pendingDetail: Record<string, unknown>, pendingRevision = 0) {
+  const event = events['run.state'].parse({ conversationId: 'cloud', state: 'waiting', waitingFor,
+    pending: { id: 'item', revision: pendingRevision, detail: pendingDetail } });
   act(() => useCloudTaskStore.getState().applyRunState({
-    conversationId: 'cloud', state: 'waiting', waitingFor, pendingId: 'item', pendingRevision, pendingDetail,
+    conversationId: event.conversationId, state: event.state, waitingFor: event.waitingFor,
+    pendingId: event.pending?.id, pendingRevision: event.pending?.revision, pendingDetail: event.pending?.detail,
   }));
 }
 
@@ -339,6 +343,42 @@ describe('cloud conversation waits', () => {
     expect(area).not.toContainElement(button('允许这一次'));
   });
 
+  it.each(['outcome', 'approval'] as const)('keeps keyboard focus in %s details across reconnect', async waitingFor => {
+    const user = userEvent.setup({ delay: null });
+    vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(600);
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(160);
+    const userText = 'POST https://example.org/reports';
+    const detail = waitingFor === 'outcome' ? { toolName: 'http_fetch', userText, summary: userText }
+      : { toolName: 'run_command', command: 'ls', summary: 'ls' };
+    const { items } = methods['conversations.list'].result.parse({
+      items: [{ id: 'cloud', title: 'Report', location: 'cloud', locationCurrent: true, updatedAt: 1, contentRevision: 1,
+        status: 'waiting', waitingFor, pending: { id: 'item', revision: 0, detail } }],
+      deletedIds: [], deletedCursor: 0,
+    });
+    const state = useCloudTaskStore.getState;
+    state().setConversations(items, connected);
+    vi.mocked(cloudConnection.getSnapshot).mockReturnValue({ ...connected, status: 'offline' });
+    show();
+    const target = waitingFor === 'outcome' ? button('查看详细信息')
+      : screen.getAllByRole('group', { name: '等你确认' }).find(node => node.tabIndex === 0)!;
+    target.focus();
+    const reconnect = { ...connected, revision: 2 };
+    vi.mocked(cloudConnection.getSnapshot).mockReturnValue(reconnect);
+    act(() => state().setConversations(items, reconnect));
+    passSettleInterval();
+    expect.soft(target).toHaveFocus();
+    if (waitingFor === 'outcome') {
+      const enter = user.keyboard('{Enter}');
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      await enter;
+      expect.soft(screen.queryByText(userText)).toBeInTheDocument();
+    }
+    expect(cloudConnection.call).not.toHaveBeenCalled();
+    vi.mocked(cloudConnection.getSnapshot).mockReturnValue({ ...reconnect, status: 'offline' });
+    act(() => state().setConversations(items, reconnect));
+    expect(target).toHaveFocus();
+  });
+
   it.each(['question', 'outcome'] as const)('holds the %s until this connection reads the wait', async (kind) => {
     let notify!: () => void;
     vi.spyOn(cloudConnection, 'subscribe').mockImplementation(listener => {
@@ -358,6 +398,7 @@ describe('cloud conversation waits', () => {
       await press(/PDF/);
       await press(/其他/);
       fireEvent.change(screen.getByPlaceholderText(q.otherInputPlaceholder), { target: { value: 'CSV' } });
+      screen.getByPlaceholderText(q.otherInputPlaceholder).focus();
     }
     const reconnect = { ...connected, revision: 2 };
     for (const snapshot of [{ ...connected, status: 'offline' as const }, reconnect]) {
@@ -381,6 +422,7 @@ describe('cloud conversation waits', () => {
     passSettleInterval();
     if (kind === 'question') {
       expect(screen.getByPlaceholderText(q.otherInputPlaceholder)).toHaveValue('CSV');
+      expect(screen.getByPlaceholderText(q.otherInputPlaceholder)).toHaveFocus();
       await press(q.submitButton);
       expect(cloudConnection.call).toHaveBeenCalledExactlyOnceWith('questions.answer', {
         ...request, questionId: 'item', answer: JSON.stringify([['Word'], ['PDF', 'CSV']]),
@@ -486,7 +528,7 @@ describe('cloud conversation waits', () => {
 
   it('hides technical details and discards a retry for a replaced wait', async () => {
     const userText = 'POST https://example.org/reports';
-    waitForItem('outcome', { userText, summary: '提交周报' });
+    waitForItem('outcome', { toolName: 'http_fetch', userText, summary: '提交周报' });
     show();
     expect(screen.getByText('提交周报')).toBeInTheDocument();
     expect(screen.getByText(/服务器刚才重启或中断/)).toBeInTheDocument();

@@ -109,6 +109,7 @@ describe('ConversationSearchModal', () => {
     renderSearch(onClose);
     await user.type(screen.getByPlaceholderText('搜索对话...'), 'report{Enter}');
     expect(mocks.chat.switchConversation).toHaveBeenCalledWith('a');
+    expect(mocks.chat.clearCompletedStatus).not.toHaveBeenCalled();
     expect(onClose).toHaveBeenCalledOnce();
   });
 

@@ -354,7 +354,8 @@ function useServerConversation(item: CloudConversationState | undefined, snapsho
   useEffect(() => {
     if (item && conversation && conversation.messages === transcript?.messages) return showTranscript(item, conversation);
   }, [item, conversation, transcript]);
-  return { conversation, retry: failure && failure.id === id && failure.revision === snapshot.revision ? retry : undefined };
+  const loaded = !!conversation && conversation.messages === transcript?.messages;
+  return { conversation, loaded, retry: failure && failure.id === id && failure.revision === snapshot.revision ? retry : undefined };
 }
 
 interface ChatViewProps {
@@ -379,7 +380,7 @@ export default function ChatView({
     return item?.location === 'device' && item.serverId === snapshot.server.serverId
       && item.deviceId && item.deviceId !== snapshot.server.deviceId ? item : undefined;
   });
-  const { conversation: remoteConv, retry: retryServer } = useServerConversation(
+  const { conversation: remoteConv, loaded: remoteLoaded, retry: retryServer } = useServerConversation(
     serverOnly ? cloudState ?? mirror : undefined, snapshot,
   );
   const activeConv = localConv ?? remoteConv;
@@ -395,6 +396,14 @@ export default function ChatView({
     if (activeConvId && imageRequestIds) void refreshMediaJobs(activeConvId);
   }, [activeConvId, imageRequestIds]);
   const loadFailed = useChatStore((s) => (s.activeConversationId ? s.loadFailures[s.activeConversationId] === true : false));
+  const localUnread = useChatStore(s => activeConvId && s.unreadResults[activeConvId]);
+  const cloudUnread = useCloudTaskStore(s => cloudId && s.runHistory[cloudId]?.unread);
+  const displayed = !loadFailed && !retryServer && (!!localConv || remoteLoaded);
+  useEffect(() => {
+    if (!displayed || !activeConvId || useChatStore.getState().activeConversationId !== activeConvId) return;
+    if (localUnread) useChatStore.getState().clearCompletedStatus(activeConvId);
+    if (cloudId && cloudUnread) useCloudTaskStore.getState().markRunRead(cloudId);
+  }, [displayed, activeConvId, localUnread, cloudId, cloudUnread]);
   const pendingSearchJump = useChatStore((s) => s.pendingSearchJump);
   const sidebarCollapsed = useSettingsStore((s) => s.sidebarCollapsed);
   const renameConversation = useChatStore((s) => s.renameConversation);

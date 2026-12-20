@@ -1,12 +1,13 @@
 // @vitest-environment happy-dom
 /// <reference types="@testing-library/jest-dom" />
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { RpcErrorCode } from '@abu/protocol';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import { setLanguage } from '@/i18n';
 import { CloudRpcError } from '@/core/cloud/client';
+import { cloudConnection } from '@/core/cloud/connection';
 import type { CloudTaskDeps } from '@/core/cloud/uploadPlan';
 import { passSettleInterval } from '@/test/dsWindows';
 import CloudFoldersPanel from './CloudFoldersPanel';
@@ -80,13 +81,35 @@ function fakeCloudFolderDeps(sendAnswer: Record<string, unknown> = { ok: true })
 
 describe('CloudFoldersPanel', () => {
   beforeEach(() => {
+    vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue({ status: 'connected', revision: 1,
+      server: { serverId: 's1', deviceId: 'd1', serverName: 'Server', serverEndpointId: 'e' } });
     setLanguage('zh-CN');
     vi.mocked(openDialog).mockReset();
   });
 
   afterEach(() => {
     cleanup();
+    vi.restoreAllMocks();
+    vi.useRealTimers();
     setLanguage('system');
+  });
+
+  it.each(['folder', 'file', 'connection'])('checks the %s again before deleting from cloud storage', async change => {
+    vi.useFakeTimers({ now: T });
+    const { deps, call } = fakeCloudFolderDeps();
+    await act(async () => { render(<CloudFoldersPanel deps={deps} revision={1} />, { wrapper: DesignSystemProvider }); });
+    if (change === 'file') await act(async () => { fireEvent.click(screen.getByRole('button', { name: '每周资料' })); });
+    fireEvent.click(screen.getAllByRole('button', { name: '删除' }).at(-1)!);
+    passSettleInterval();
+    if (change === 'file') await deps.call('cloudFolders.files.put', {
+      folderId: 'f1', path: 'data.xlsx', size: 4096, sha256: 'c'.repeat(64), mtime: T, executable: false, clientRequestId: deps.newRequestId(),
+    });
+    if (change === 'folder') await deps.call('cloudFolders.delete', { folderId: 'f1', clientRequestId: deps.newRequestId() });
+    if (change === 'connection') vi.mocked(cloudConnection.getSnapshot).mockReturnValue({ ...cloudConnection.getSnapshot(), revision: 2 });
+    call.mockClear();
+    await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: '删除' })); });
+    expect(call.mock.calls.map(([method]) => method)).not.toContain(change === 'file' ? 'cloudFolders.files.delete' : 'cloudFolders.delete');
+    if (change === 'folder') expect(screen.queryByText('每周资料')).toBeNull();
   });
 
   it('creates a folder, views files, uploads, downloads to computer, and deletes file and folder', async () => {
@@ -200,11 +223,13 @@ describe('CloudFoldersPanel', () => {
     fireEvent.click(await screen.findByRole('button', { name: '每周资料' }));
     const files = await screen.findByRole('list', { name: '每周资料' });
     expect(within(files).getByText('data.xlsx')).toBeInTheDocument();
-    // Another computer deletes the file.
-    await deps.call('cloudFolders.files.delete', { folderId: 'f1', path: 'data.xlsx', clientRequestId: deps.newRequestId() });
+    // Another computer deletes the file between the final read and the delete.
     const answer = call.getMockImplementation()!;
     call.mockImplementation(async (method: string, params: Record<string, unknown>) => {
-      if (method === 'cloudFolders.files.delete') throw new CloudRpcError(RpcErrorCode.notFound, 'File not found');
+      if (method === 'cloudFolders.files.delete') {
+        await answer(method, params);
+        throw new CloudRpcError(RpcErrorCode.notFound, 'File not found');
+      }
       return answer(method, params);
     });
 

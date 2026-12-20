@@ -1,13 +1,49 @@
 import { appendFileSync, readFileSync, statSync, truncateSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
-import { RpcErrorCode } from '@abu/protocol';
+import { methods, RpcErrorCode } from '@abu/protocol';
+import { createLedgerEvent } from '@/core/session/messageLedger';
+import { registerCoreMethods } from '../link/coreMethods';
+import { SessionRegistry } from '../link/session';
+import { TransferRegistry } from '../link/transfers';
+import { createTasks, registerTaskMethods } from './workspaces';
 import { testStore } from '../testing/fixtures';
 import { newRequestId } from '../testing/linkFixture';
 import { registerMirrorMethods } from './mirrors';
 import { conversationDirectory } from './runState';
 import { openFileSession } from './testing/fileServer';
 import { mirrorConversation } from '@/core/cloud/conversationMirror';
+
+it('publishes the shorter mirror and its new contentRevision together on msg.truncate', async () => {
+  const { store, clock, dispose } = testStore();
+  const registry = new SessionRegistry();
+  const desktop = await openFileSession(store, { registry });
+  const { router, events, client } = desktop;
+  try {
+    registerCoreMethods(router, { store, registry, transfers: new TransferRegistry(clock), gate: () => undefined });
+    registerTaskMethods(router, createTasks(store, () => { throw new Error('Unexpected run'); }));
+    registerMirrorMethods(router, store, events);
+    const id = 'notes';
+    const createdAt = clock() + 1;
+    const index = { version: 1, entries: { notes: { id, title: 'Notes', createdAt, updatedAt: createdAt + 1 } } };
+    const revision = async () => (await client.call('conversations.list', {})).items.find(item => item.id === id)!.contentRevision;
+    const read = () => client.call('conversations.read', { id, fromLine: 0, limit: 1000 });
+    const lines = ['keep', 'remove'].map(content => ({ id: content, content, role: 'user' as const, timestamp: createdAt }));
+    await client.call('conversations.mirror', { id, index, ledgerFromLine: 0, lines, checkpoint: null, clientRequestId: newRequestId() });
+    const before = await revision();
+    expect((await read()).lines).toEqual(lines);
+    // Older metadata leaves only the appended ledger event to advance the revision.
+    index.entries.notes.updatedAt = createdAt;
+    const truncate = createLedgerEvent('msg.truncate', { id: 'cut', from: 'remove', timestamp: createdAt });
+    await client.call('conversations.mirror', methods['conversations.mirror'].params.parse({
+      id, index, ledgerFromLine: 2, lines: [truncate], checkpoint: null, clientRequestId: newRequestId(),
+    }));
+    const after = await revision();
+    expect(after).toBeGreaterThan(before);
+    expect((await read()).lines).toEqual([lines[0]]);
+    expect(await revision()).toBe(after);
+  } finally { await desktop.close(); dispose(); }
+});
 
 it('transfers oversized UTF-8 ledger lines in bounded requests and commits complete lines', async () => {
   const { store, clock, dispose } = testStore();

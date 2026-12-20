@@ -293,14 +293,14 @@ describe('Sidebar — Recents row menu', () => {
   });
   afterEach(() => cleanup());
 
-  it('clears local completion when the user is already reading the conversation', () => {
+  it('keeps local completion when only the index is loaded', () => {
     resetChat({ activeConversationId: 'c1', conversationIndex: { c1: CONVERSATION }, unreadResults: { c1: 'completed' } });
     renderSidebar();
-    expect(screen.queryByLabelText('已完成')).toBeNull();
-    expect(chat.state.clearCompletedStatus).toHaveBeenCalledWith('c1');
+    expect(screen.getByLabelText('已完成')).toBeVisible();
+    expect(chat.state.clearCompletedStatus).not.toHaveBeenCalled();
   });
 
-  it.each(['completed', 'error'])('keeps a local %s indicator until the row is opened', (status) => {
+  it.each(['completed', 'error'])('keeps a local %s indicator on row click', (status) => {
     vi.useFakeTimers();
     try {
       resetChat({ conversationIndex: { c1: CONVERSATION }, unreadResults: { c1: status } });
@@ -310,7 +310,7 @@ describe('Sidebar — Recents row menu', () => {
       if (status === 'completed') expect(screen.getByLabelText('已完成')).toHaveClass('bg-success');
       else expect(screen.getByText('出错了')).toBeVisible();
       fireEvent.click(screen.getByTitle('Quarterly summary'));
-      expect(chat.state.clearCompletedStatus).toHaveBeenCalledWith('c1');
+      expect(chat.state.clearCompletedStatus).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
     }

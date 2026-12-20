@@ -1085,7 +1085,6 @@ export const useChatStore = create<ChatStore>()(
         // Discard if user already clicked another conversation while loading
         if (seq !== switchSeq) return;
 
-        if (get().unreadResults[id]) get().clearCompletedStatus(id);
         set((state) => {
           state.activeConversationId = id;
           state.pendingExpertContact = null;

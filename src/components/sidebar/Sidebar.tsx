@@ -68,12 +68,6 @@ export default function Sidebar({ windowsWorkspaceHeader = false }: SidebarProps
   const openTeam = useSettingsStore((s) => s.openTeam);
   const openAutomation = useSettingsStore((s) => s.openAutomation);
   const viewMode = useSettingsStore((s) => s.viewMode);
-  const activeStatus = useChatStore(s => activeConversationId ? s.unreadResults[activeConversationId] : undefined);
-  useEffect(() => {
-    if (viewMode === 'chat' && activeConversationId && activeStatus) {
-      useChatStore.getState().clearCompletedStatus(activeConversationId);
-    }
-  }, [activeConversationId, activeStatus, viewMode]);
   const setViewMode = useSettingsStore((s) => s.setViewMode);
   const selectedApp = useSelectedApp();
   const appsLabOn = useAppsLabOn();

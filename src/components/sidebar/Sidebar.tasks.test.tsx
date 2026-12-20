@@ -3,8 +3,11 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { invoke } from '@tauri-apps/api/core';
+import { events, methods } from '@abu/protocol';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import { cloudConnection } from '@/core/cloud/connection';
+import * as storage from '@/core/session/conversationStorage';
+import ChatView from '@/components/chat/ChatView';
 import { getLanguageSetting, initLanguage } from '@/i18n';
 import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
@@ -89,7 +92,10 @@ describe('Waiting conversation names', () => {
     ['en-US', 'Loading conversation name…', 'The conversation name is not available yet. Try again shortly.', 'Delete conversation', 'Export conversation'],
   ] as const)('updates the open %s menu when the name arrives', async (locale, title, reason, remove, share) => {
     initLanguage(locale);
-    tasks().applyRunState({ conversationId: 'remote', state: 'waiting', waitingFor: 'approval' }, 'server');
+    const event = events['run.state'].parse({ conversationId: 'remote', state: 'waiting', waitingFor: 'approval',
+      pending: { id: 'a', revision: 2, detail: { toolName: 'run_command', command: 'ls', summary: 'ls' } } });
+    tasks().applyRunState({ conversationId: event.conversationId, state: event.state, waitingFor: event.waitingFor,
+      pendingId: event.pending?.id, pendingRevision: event.pending?.revision, pendingDetail: event.pending?.detail }, 'server');
     show();
     expect(within(row('remote')).getByTitle(title)).toBeVisible();
     expect(tasks().conversations.remote.title).toBe('');
@@ -99,7 +105,12 @@ describe('Waiting conversation names', () => {
       expect(item).toHaveAttribute('aria-disabled', 'true');
       expect(item).toHaveAttribute('title', reason);
     }
-    act(() => waiting('remote', 'April'));
+    const { items } = methods['conversations.list'].result.parse({
+      items: [{ id: 'remote', title: 'April', location: 'cloud', locationCurrent: true, updatedAt: 1, contentRevision: 1,
+        status: 'waiting', waitingFor: event.waitingFor, pending: event.pending }], deletedIds: [], deletedCursor: 0,
+    });
+    act(() => tasks().setConversations(items, cloudConnection.getSnapshot()));
+    expect(tasks().conversations.remote).toMatchObject({ pendingId: 'a', pendingRevision: 2, listRevision: 1 });
     expect(within(row('remote')).getByTitle('April')).toBeVisible();
     for (const name of [remove, share]) {
       expect(screen.getByRole('menuitem', { name })).not.toHaveAttribute('aria-disabled', 'true');
@@ -195,11 +206,37 @@ describe('Waiting projects', () => {
 });
 
 describe('Background results', () => {
+  it.each(['completed', 'error'] as const)('keeps %s when a second click supersedes a pending read', async status => {
+    local('a', 1);
+    local('b', 2);
+    let finish!: (messages: never[]) => void;
+    let start!: () => void;
+    const pending = new Promise<never[]>(resolve => { finish = resolve; });
+    const started = new Promise<void>(resolve => { start = resolve; });
+    vi.spyOn(storage, 'loadMessages').mockImplementationOnce(() => {
+      start();
+      return pending;
+    });
+    useChatStore.setState(state => {
+      delete state.conversations.a;
+      state.unreadResults.a = status;
+    });
+    show();
+    fireEvent.click(row('a'));
+    await started;
+    expect.soft(chat().unreadResults.a).toBe(status);
+    fireEvent.click(row('b'));
+    await act(async () => { finish([]); });
+    expect(chat().activeConversationId).toBe('b');
+    expect(chat().conversations.a).toBeDefined();
+    expect(chat().unreadResults.a).toBe(status);
+  });
+
   it.each(['completed', 'error'] as const)('shows %s in recents and projects after eviction until opened', async status => {
     local('a', 1);
     local('b', 2, 'p');
     for (let i = 3; i <= 9; i++) local(String(i), i);
-    show();
+    render(<><Sidebar /><ChatView /></>, { wrapper: DesignSystemProvider });
     await act(async () => {
       for (const id of ['a', 'b']) chat().setConversationStatus(id, status);
       await chat().switchConversation('9');

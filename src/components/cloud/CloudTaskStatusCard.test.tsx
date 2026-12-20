@@ -208,7 +208,7 @@ describe('CloudTaskStatus', () => {
     expect(screen.getByText('整理数据')).toBeInTheDocument();
   });
 
-  it('clears unread on opening, keeps results after dismissal and hides completion on return', () => {
+  it('keeps unread until display, keeps results after dismissal and hides completion on return', () => {
     const store = useCloudTaskStore.getState();
     store.link(LOCAL_ID, 'task', 's');
     const finish = () => {
@@ -219,7 +219,8 @@ describe('CloudTaskStatus', () => {
     store.setNeedsFolder(LOCAL_ID, true);
     renderStatus();
     expect(screen.getByText('已完成')).toBeInTheDocument();
-    expect(useCloudTaskStore.getState().runHistory.task).toBeUndefined();
+    expect(useCloudTaskStore.getState().runHistory.task?.unread).toBe(true);
+    act(() => store.markRunRead('task'));
     fireEvent.click(screen.getByRole('button', { name: '关闭' }));
     expect(screen.queryByText('已完成')).toBeNull();
     expect(screen.getByText('选择存放位置')).toBeInTheDocument();
@@ -227,6 +228,7 @@ describe('CloudTaskStatus', () => {
     finish();
     renderStatus();
     expect(screen.getByText('已完成')).toBeInTheDocument();
+    act(() => store.markRunRead('task'));
     cleanup();
     renderStatus();
     expect(screen.queryByText('已完成')).toBeNull();

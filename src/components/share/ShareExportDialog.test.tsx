@@ -192,22 +192,73 @@ describe('ShareExportDialog', () => {
         { ...item, contentRevision: revision }, { ...item, id: 'second', contentRevision: otherRevision },
       ], snapshot, [], epoch);
     refresh(3, 1);
-    return { mirror: useCloudTaskStore.getState().conversations.other, refresh, connection, snapshot, clock, greeting };
+    const list = (contentRevision: number, otherRevision = 1) => methods['conversations.list'].result.parse({
+      items: [{ ...item, contentRevision }, { ...item, id: 'second', contentRevision: otherRevision }],
+      deletedIds: [], deletedCursor: 0,
+    });
+    return { mirror: useCloudTaskStore.getState().conversations.other, refresh, connection, snapshot, clock, greeting, list };
   }
+
+  it.each(['shortened', 'changing', 'gone'])('checks the server after an empty last page with a stale local list: %s', async change => {
+    holdTheClock();
+    const { mirror, list } = listedMirror();
+    const first = { lines: [message('u', 'user', 'Old page')], firstLine: 0, lastLine: 0, totalLines: 2 };
+    const empty = { lines: [], firstLine: 1, lastLine: 0, totalLines: 1 };
+    const fresh = { lines: [message('f', 'user', 'Fresh page')], firstLine: 0, lastLine: 0, totalLines: 1 };
+    const lists = [list(3), change === 'gone' ? { ...list(4), items: [] } : list(4), list(change === 'changing' ? 5 : 4), list(6)];
+    const pages = [first, empty, fresh, fresh].map(page => methods['conversations.read'].result.parse(page));
+    const call = vi.spyOn(cloudConnection, 'call').mockImplementation(async method => {
+      if (method === 'conversations.list') return lists.shift()!;
+      if (method === 'conversations.read') return pages.shift()!;
+      throw new Error(method);
+    });
+    render(<ShareExportDialog convId="other" mirror={mirror} defaultFilename={FILENAME} onClose={vi.fn()} />);
+    await settle();
+    expect(call.mock.calls.filter(([method]) => method === 'conversations.read').map(([, params]) =>
+      params && 'fromLine' in params && params.fromLine)).toEqual(change === 'gone' ? [0, 1] : change === 'changing' ? [0, 1, 0, 0] : [0, 1, 0]);
+    expect(screen.queryByText('Old page')).toBeNull();
+    if (change === 'shortened') expect(screen.getByText('Fresh page')).toBeVisible();
+    else expect(screen.getByRole('alert')).toHaveTextContent(t().chat.recordUnreadable);
+    expect(useCloudTaskStore.getState().conversations.other).toBe(mirror);
+  });
+
+  it.each(['before', 'after'])('cancels the list read %s the pages', async when => {
+    holdTheClock();
+    const { mirror, list } = listedMirror();
+    const call = vi.spyOn(cloudConnection, 'call');
+    if (when === 'after') call.mockResolvedValueOnce(list(3)).mockResolvedValueOnce({
+      lines: [], firstLine: 0, lastLine: 0, totalLines: 0,
+    });
+    const pending = held<ReturnType<typeof list>>();
+    call.mockReturnValueOnce(pending.promise);
+    const view = render(<ShareExportDialog convId="other" mirror={mirror} defaultFilename={FILENAME} onClose={vi.fn()} />);
+    await settle();
+    const last = call.mock.calls.at(-1)!;
+    expect(last[0]).toBe('conversations.list');
+    view.unmount();
+    expect(last[2]?.signal?.aborted).toBe(true);
+    pending.resolve(list(4));
+    await settle();
+    expect(call).toHaveBeenCalledTimes(when === 'before' ? 1 : 3);
+  });
 
   it.each(['other conversation', 'same list', 'target', 'device', 'server', 'epoch', 'list epoch'])(
     'checks the mirror between pages after a change to %s', async change => {
       holdTheClock();
-      const { mirror, refresh, connection, snapshot, clock, greeting } = listedMirror();
+      const { mirror, refresh, connection, snapshot, clock, greeting, list } = listedMirror();
       const second = { lines: [{ id: 'a', role: 'assistant' as const, content: 'Second page', timestamp: 2 }],
         firstLine: 1, lastLine: 1, totalLines: 2 };
       const page = held<typeof second>();
       const call = vi.spyOn(cloudConnection, 'call')
+        .mockResolvedValueOnce(list(3))
         .mockResolvedValueOnce({ lines: [{ id: 'u', role: 'user', content: 'First page', timestamp: 1 }], firstLine: 0, lastLine: 0, totalLines: 2 })
-        .mockReturnValueOnce(page.promise);
+        .mockReturnValueOnce(page.promise)
+        .mockResolvedValueOnce(list(change === 'target' ? 4 : 3, change === 'other conversation' ? 2 : 1))
+        .mockResolvedValueOnce({ ...second, firstLine: 0, lastLine: 0, totalLines: 1 })
+        .mockResolvedValueOnce(list(4));
       render(<ShareExportDialog convId="other" mirror={mirror} defaultFilename={FILENAME} onClose={vi.fn()} />);
       await settle();
-      expect(call).toHaveBeenCalledTimes(2);
+      expect(call).toHaveBeenCalledTimes(3);
       if (change === 'other conversation') refresh(3, 2);
       if (change === 'same list') refresh(3, 1);
       if (change === 'target') refresh(4, 1);
@@ -218,7 +269,8 @@ describe('ShareExportDialog', () => {
       }
       page.resolve(second);
       await settle();
-      if (change === 'other conversation' || change === 'same list') {
+      if (change === 'other conversation' || change === 'same list' || change === 'target') {
+        expect(call).toHaveBeenCalledTimes(change === 'target' ? 6 : 4);
         expect(screen.queryByRole('alert')).toBeNull();
         expect(screen.getByText('Second page')).toBeVisible();
       } else {
@@ -231,14 +283,16 @@ describe('ShareExportDialog', () => {
   it.each([false, true])('exports every page of a mirror without local attachments or raw errors (write fails: %s)', async (fails) => {
     holdTheClock();
     const snapshots = vi.spyOn(outputSnapshots, 'listSnapshots');
-    const { mirror } = listedMirror();
+    const { mirror, list } = listedMirror();
     const call = vi.spyOn(cloudConnection, 'call')
+      .mockResolvedValueOnce(list(3))
       .mockResolvedValueOnce({ lines: [{ id: 'u', role: 'user', content: FAKE_KEY, timestamp: 1 }], firstLine: 0, lastLine: 0, totalLines: 2 })
-      .mockResolvedValueOnce({ lines: [{ id: 'a', role: 'assistant', content: 'Tea notes', timestamp: 2 }], firstLine: 1, lastLine: 1, totalLines: 2 });
+      .mockResolvedValueOnce({ lines: [{ id: 'a', role: 'assistant', content: 'Tea notes', timestamp: 2 }], firstLine: 1, lastLine: 1, totalLines: 2 })
+      .mockResolvedValueOnce(list(3));
     render(<ShareExportDialog convId="other" mirror={mirror} defaultFilename={FILENAME} onClose={vi.fn()} />);
     await settle();
     expect(screen.getByText('Tea notes')).toBeVisible();
-    expect(call).toHaveBeenCalledTimes(2);
+    expect(call).toHaveBeenCalledTimes(4);
     expect(snapshots).not.toHaveBeenCalled();
     if (fails) vi.mocked(writeTextFile).mockRejectedValueOnce(new Error('remote export write error'));
     fireEvent.click(ui.exportButton());

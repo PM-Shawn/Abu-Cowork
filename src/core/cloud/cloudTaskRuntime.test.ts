@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getI18n } from '@/i18n';
-import { RpcErrorCode } from '@abu/protocol';
+import { events, methods, RpcErrorCode } from '@abu/protocol';
 import { createUploadRecords } from '../../../electron/cloud/uploadRecords.cjs';
 import { testDir } from '../../../server/src/testing/fixtures';
 import type { CloudConnection, CloudSnapshot } from './connection';
@@ -1752,6 +1752,57 @@ describe('cloud task runtime', () => {
       }
     });
 
+    describe.each(['approval', 'question', 'outcome'] as const)('recovering a %s after a failed list', waitingFor => {
+      it.each(['running', 'replacement', 'same'])('uses the current request for %s', async result => {
+        vi.useFakeTimers();
+        installHost({ 'upload.list': () => [], 'writeBack.list': () => [] });
+        const state = useCloudTaskStore.getState;
+        const list = (id: string, revision: number, running = false) => {
+          const userText = 'POST https://example.org/' + id;
+          const detail = {
+            outcome: { toolName: 'http_fetch', userText, summary: userText },
+            approval: { toolName: 'run_command', command: 'ls ' + id, summary: 'ls ' + id },
+            question: { payload: { questions: [{ header: 'Format', question: id, multiSelect: false, options: [{ label: 'PDF' }] }] }, summary: id },
+          }[waitingFor];
+          return methods['conversations.list'].result.parse({
+            items: [{ id: 'c', title: 'Report', location: 'cloud', locationCurrent: true, updatedAt: 2, contentRevision: 2,
+              ...(running ? { status: 'running' } : { status: 'waiting', waitingFor, pending: { id, revision, detail } }) }],
+            deletedIds: [], deletedCursor: 0,
+          });
+        };
+        state().setConversations(list('a', 1).items, { status: 'connected', revision: 0, server: SERVER });
+        const old = state().conversations.c;
+        let reads = 0;
+        const { connection } = fakeConnection(async method => {
+          if (method === 'cloudFolders.list') return { items: [] };
+          if (method !== 'conversations.list') throw new Error(method);
+          if (++reads === 1) throw new Error('List unavailable');
+          return result === 'same' ? list('a', 1) : list('b', 2, result === 'running');
+        });
+        const stop = startCloudTaskWatch(connection);
+        try {
+          await vi.advanceTimersByTimeAsync(0);
+          const current = state().conversations.c;
+          expect(reads).toBe(2);
+          expect(current.listRevision).toBe(1);
+          expect(state().setPendingResponse(old, 'busy')).toBe(false);
+          if (result === 'running') {
+            expect(current.status).toBe('running');
+            expect(current.pendingId).toBeUndefined();
+          } else {
+            const id = result === 'same' ? 'a' : 'b';
+            expect(current).toMatchObject({ status: 'waiting', waitingFor, pendingId: id, pendingRevision: id === 'a' ? 1 : 2,
+              pendingDetail: list(id, 1).items[0].pending!.detail });
+            expect(state().setPendingResponse(current, 'busy')).toBe(true);
+          }
+        } finally {
+          stop();
+          useToastStore.setState({ toasts: [] });
+          vi.useRealTimers();
+        }
+      });
+    });
+
     it('recovers wait titles after a failed list and refreshes on the next event', async () => {
       vi.useFakeTimers();
       installHost({ 'upload.list': () => [], 'writeBack.list': () => [] });
@@ -1767,7 +1818,7 @@ describe('cloud task runtime', () => {
       const stop = startCloudTaskWatch(connection);
       try {
         const state = useCloudTaskStore.getState;
-        const payload = { conversationId: 'c', state: 'waiting', waitingFor: 'approval', pending: { id: 'b', revision: 1, detail: {} } };
+        const payload = events['run.state'].parse({ conversationId: 'c', state: 'waiting', waitingFor: 'approval', pending: { id: 'b', revision: 1, detail: {} } });
         emit({ type: 'run.state', seq: 1, conversationId: 'c', payload });
         first.reject(new Error('List unavailable'));
         await vi.advanceTimersByTimeAsync(0);
@@ -1816,7 +1867,8 @@ describe('cloud task runtime', () => {
       const { connection, emit } = fakeConnection(async (method) => {
         if (method === 'cloudFolders.list') return { items: [] };
         if (method !== 'conversations.list') throw new Error(method);
-        return { items: created ? [{ id: 'remote', title: 'Report', location: 'cloud', status: 'running', updatedAt: 2 }] : [] };
+        return { items: created ? [{ id: 'remote', title: 'Report', location: 'cloud', status: 'waiting', updatedAt: 2,
+          waitingFor: 'approval', pending: { id: 'a', revision: 2, detail: {} } }] : [] };
       });
       const stop = startCloudTaskWatch(connection);
       try {

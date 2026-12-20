@@ -99,7 +99,6 @@ function Ended({ conversation }: { conversation: CloudConversationState }) {
   useEffect(() => {
     if (!unread) return;
     setVisible(true);
-    useCloudTaskStore.getState().markRunRead(conversation.id);
   }, [conversation.id, unread]);
   if (conversation.status === 'stopped') {
     return (

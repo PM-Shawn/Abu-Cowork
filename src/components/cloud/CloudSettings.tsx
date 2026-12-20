@@ -11,6 +11,7 @@ import { checkComputerUsePermissions } from '@/core/agent/computerUsePermission'
 import type { PairedServer } from '@/core/cloud/client';
 import { isMacOS } from '@/utils/platform';
 import { lastReadings, rememberReadings } from './cloudSettingsReadings';
+import { useCloudSettingsList } from './useCloudSettingsList';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ds/table';
 import { Tag } from '@/components/ds/tag';
 import SettingsSectionHeader from '@/components/settings/SettingsSectionHeader';
@@ -27,45 +28,33 @@ import DevicesPanel from './DevicesPanel';
 import CloudManagement from './CloudManagement';
 import TakeoverWindow from './TakeoverWindow';
 
+function hasLogin(item: BrowserLoginItem) {
+  return (rows: BrowserLoginItem[]) => rows.some(row => row.site === item.site
+    && row.updatedAt === item.updatedAt && row.invalidAt === item.invalidAt);
+}
+
 /** 「设置 → 云端 → 云端浏览器保存的登录」 (PRD S19): the sites the cloud browser keeps a sign-in for, each cleared on its own. */
 function BrowserLoginsSection({ connection, revision, server, connected }: {
   connection: CloudConnection; revision: number; server: PairedServer; connected: boolean;
 }) {
   const { t, format } = useI18n();
   const confirm = useConfirm();
-  const [logins, setLogins] = useState<BrowserLoginItem[] | null>(() => connected ? null : lastReadings(server)?.logins ?? null);
-  const [failure, setFailure] = useState<'failed' | 'retrying' | null>(null);
-  const readOnly = !connected || failure !== null;
   const [clearing, setClearing] = useState<string | null>(null);
   const tableRef = useRef<HTMLDivElement>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
 
-  // The newest reading of the list is the one shown: an older reading that is answered after it is dropped.
-  const reading = useRef<Promise<BrowserLoginItem[]> | null>(null);
   /** The site whose 「重新登录」 had the focus when the list that takes the button away arrived. */
   const rowToFocus = useRef<string | null>(null);
-  const reload = useCallback(async () => {
-    const mine = connection.listBrowserLogins();
-    reading.current = mine;
-    setFailure(previous => previous && 'retrying');
-    const [result] = await Promise.allSettled([mine]);
-    if (reading.current !== mine) return;
-    if (result.status === 'rejected') {
-      console.error('[cloud] reading the saved browser logins failed:', result.reason);
-      setFailure('failed');
-      return;
-    }
+  const read = useCallback(() => connection.listBrowserLogins(), [connection]);
+  const remember = useCallback((logins: BrowserLoginItem[]) => {
     const focused = document.activeElement;
     rowToFocus.current = focused instanceof HTMLElement ? focused.dataset.cloudBrowserLoginRelogin ?? null : null;
-    rememberReadings(server, { logins: result.value });
-    setFailure(null);
-    setLogins(result.value);
-  }, [connection, server]);
-
-  useEffect(() => {
-    if (connected) void reload();
-    return () => { reading.current = null; };
-  }, [reload, revision, connected]);
+    rememberReadings(server, { logins });
+  }, [server]);
+  const { items: logins, failure, readOnly, reload, change, canAct } = useCloudSettingsList(
+    connection, server, revision, connected, () => connected ? null : lastReadings(server)?.logins ?? null, read, remember,
+  );
+  const refreshingLogin = connected && readOnly && !failure && !clearing;
 
   /** The focus goes to the row of `site`: its 「清除」, which every row has; else to the section's heading. */
   const focusRow = useCallback((site: string) => {
@@ -119,12 +108,10 @@ function BrowserLoginsSection({ connection, revision, server, connected }: {
     if (!yes) return;
     setClearing(item.site);
     try {
-      await connection.deleteBrowserLogin(item.site);
+      if (await change(hasLogin(item), () => connection.deleteBrowserLogin(item.site))) focusAfterRemoval(index);
     } finally {
       setClearing(null);
     }
-    await reload();
-    focusAfterRemoval(index);
   };
 
   const now = Date.now();
@@ -169,8 +156,9 @@ function BrowserLoginsSection({ connection, revision, server, connected }: {
                         variant="secondary"
                         className="mr-2"
                         data-cloud-browser-login-relogin={item.site}
-                        disabled={readOnly}
-                        onClick={() => openCloudRelogin(item.site)}
+                        busy={refreshingLogin}
+                        disabled={readOnly && !refreshingLogin}
+                        onClick={() => { if (canAct(hasLogin(item))) openCloudRelogin(item.site); }}
                       >
                         {t.cloud.browserLoginRelogin}
                       </Button>
@@ -179,7 +167,7 @@ function BrowserLoginsSection({ connection, revision, server, connected }: {
                       size="sm"
                       variant="secondary"
                       data-cloud-browser-login-clear={item.site}
-                      disabled={readOnly}
+                      disabled={readOnly && clearing !== item.site}
                       busy={clearing === item.site}
                       onClick={() => void clearSite(item, index)}
                     >

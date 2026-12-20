@@ -6,6 +6,8 @@ import type { ReactElement } from 'react';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import ChatView from './ChatView';
 import RightPanel from '@/components/panel/RightPanel';
+import { useRightPanelVisibility } from '@/components/panel/useRightPanelVisibility';
+import WindowTitleBar from '@/components/window/WindowTitleBar';
 import CloudNeedsActionSection from '@/components/cloud/CloudNeedsActionSection';
 import { runAgentLoopDispatched } from '@/core/agent/agentLoopRunner';
 import { CloudDisconnectedError } from '@/core/cloud/client';
@@ -33,6 +35,16 @@ import {
 } from '@/stores/composerDraftStore';
 
 const render = (ui: ReactElement) => renderBare(ui, { wrapper: DesignSystemProvider });
+
+function PanelTitleBar() {
+  const { rightPanelBeside, showRightPanelToggle, openRightPanel } = useRightPanelVisibility();
+  const { panel } = getI18n();
+  return <WindowTitleBar platform="macos" windowsTitleBarOverlay={false} sidebarCollapsed={false}
+    showSearch={false} showNewTask={false} showRightPanelToggle={showRightPanelToggle} rightPanelCollapsed={!rightPanelBeside}
+    onToggleRightPanel={openRightPanel} onToggleSidebar={vi.fn()} onOpenSearch={vi.fn()} onNewTask={vi.fn()} onOpenWindowMenu={vi.fn()}
+    labels={{ appName: 'Abu', editMenu: 'Edit', windowMenu: 'Window', helpMenu: 'Help', showSidebar: 'Show', hideSidebar: 'Hide',
+      search: 'Search', newTask: 'New', showPanel: panel.showPanel, hidePanel: panel.hidePanel }} />;
+}
 
 vi.mock('@/core/agent/agentLoopRunner', () => ({
   runAgentLoopDispatched: vi.fn(),
@@ -557,6 +569,33 @@ describe('ChatView cloud sends', () => {
       expect(call).toHaveBeenCalledWith('questions.answer', expect.objectContaining({ questionId: 'q', answer: 'HTML' }));
     });
 
+    it('keeps cloud completion unread through a pending read and failure until retry succeeds', async () => {
+      let fail!: (error: Error) => void;
+      const pending = new Promise<void>((_, reject) => { fail = reject; });
+      let first = true;
+      call.mockImplementation(async method => {
+        if (method === 'conversations.read' && first) {
+          first = false;
+          await pending;
+        }
+        return serveConversation(method);
+      });
+      const state = useCloudTaskStore.getState;
+      state().setConversations([remote], cloudConnection.getSnapshot());
+      await openRemote({ ...remote, status: 'finished' });
+      expect.soft(state().runHistory.remote?.unread).toBe(true);
+      await act(async () => { fail(new CloudDisconnectedError()); });
+      expect.soft(state().runHistory.remote?.unread).toBe(true);
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: getI18n().common.retry })); });
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(state().runHistory.remote).toBeUndefined();
+      await act(async () => {
+        state().setConversations([remote], cloudConnection.getSnapshot());
+        state().setConversations([{ ...remote, status: 'finished' }], cloudConnection.getSnapshot());
+      });
+      expect(state().runHistory.remote).toBeUndefined();
+    });
+
     it('shares a single server transcript with the running step and plan only while open', async () => {
       call.mockImplementation(async method => method === 'conversations.read' ? {
         lines: [FIRST, { id: 'm2', role: 'assistant', content: '', timestamp: FIRST.timestamp + 1,
@@ -565,16 +604,29 @@ describe('ChatView cloud sends', () => {
         firstLine: 0, lastLine: 1, totalLines: 2,
       } : serveConversation(method));
       await openRemote();
-      const panel = render(<RightPanel />);
-      act(() => useSettingsStore.getState().setRightPanelCollapsed(false));
+      const panel = render(<><PanelTitleBar /><RightPanel /></>);
+      const press = (name: string | RegExp) => fireEvent.click(screen.getByRole('button', { name }));
+      press('显示面板');
       expect(useChatStore.getState().conversations.remote).toBeUndefined();
       expect.soft(screen.getByTestId('cloud-task-status')).toHaveTextContent('读取文件');
       expect(panel.container).toHaveTextContent('Prepare report');
       expect(usePreviewStore.getState().currentConversationId).toBe(remote.id);
       expect(within(panel.container).getByText('Prepare report')).toBeVisible();
       expect(call.mock.calls.filter(([method]) => method === 'conversations.read')).toHaveLength(1);
-      await act(async () => { useChatStore.setState({ activeConversationId: null }); });
+      press('关闭 任务摘要');
+      expect(usePreviewStore.getState().tabs).toHaveLength(0);
+      press('隐藏面板');
+      press('显示面板');
+      expect(screen.getByRole('button', { name: '隐藏面板' })).toBeVisible();
+      press('隐藏面板');
+      await act(async () => { useChatStore.getState().createConversation(); });
       expect(panel.container).not.toHaveTextContent('Prepare report');
+      expect(screen.queryByRole('button', { name: '显示面板' })).toBeNull();
+      await act(async () => { await useChatStore.getState().switchConversation(remote.id); });
+      press('显示面板');
+      expect(screen.getByRole('button', { name: '隐藏面板' })).toBeVisible();
+      press(/任务摘要/);
+      expect(within(panel.container).getByText('Prepare report')).toBeVisible();
     });
 
     async function openOfflineWait(kind: 'approval' | 'question') {

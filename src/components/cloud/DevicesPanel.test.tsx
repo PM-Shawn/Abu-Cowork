@@ -3,15 +3,18 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import { setLanguage } from '@/i18n';
+import { useToastStore } from '@/stores/toastStore';
 import type { CloudConnection, DeviceItem } from '@/core/cloud/connection';
 import { passSettleInterval } from '@/test/dsWindows';
 import DevicesPanel from './DevicesPanel';
 
 const T = 1_796_860_800_000;
+const server = { deviceId: 'office', serverId: 's', serverName: 'Server', serverEndpointId: 'e' };
 
 function deviceList(initial: DeviceItem[]) {
   let devices = initial;
   const connection = {
+    getSnapshot: vi.fn(() => ({ status: 'connected' as const, server, revision: 1 })),
     listDevices: vi.fn(async () => devices),
     renameDevice: vi.fn(async (deviceId: string, name: string) => {
       devices = devices.map((device) => (device.deviceId === deviceId ? { ...device, name } : device));
@@ -29,7 +32,7 @@ function deviceList(initial: DeviceItem[]) {
 function renderPanel(connection: ReturnType<typeof deviceList>) {
   return render(
     <DesignSystemProvider>
-      <DevicesPanel connection={connection as unknown as CloudConnection} thisDeviceId="office" revision={1} />
+      <DevicesPanel connection={connection as unknown as CloudConnection} thisDeviceId="office" server={server} revision={1} />
     </DesignSystemProvider>,
   );
 }
@@ -44,6 +47,7 @@ describe('DevicesPanel', () => {
 
   afterEach(() => {
     cleanup();
+    useToastStore.setState({ toasts: [] });
     vi.useRealTimers();
     setLanguage('system');
   });
@@ -78,11 +82,103 @@ describe('DevicesPanel', () => {
     await waitFor(() => expect(screen.queryByText('我的手机')).toBeNull());
   });
 
+  it.each(['remove', 'others', 'rename'])('locks the old list while refreshing after %s', async kind => {
+    vi.useFakeTimers({ now: T });
+    const devices = [OFFICE, PHONE];
+    const connection = deviceList(devices);
+    await act(async () => { renderPanel(connection); });
+    let finish!: (items: DeviceItem[]) => void;
+    connection.listDevices.mockResolvedValueOnce(devices).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    if (kind === 'rename') {
+      fireEvent.click(screen.getAllByRole('button', { name: '修改名称' })[1]);
+      fireEvent.change(screen.getByRole('textbox'), { target: { value: '新名称' } });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: '保存' })); });
+    } else {
+      const name = kind === 'remove' ? '移除' : '移除其他全部设备';
+      fireEvent.click(screen.getAllByRole('button', { name }).at(-1)!);
+      passSettleInterval();
+      await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name })); });
+    }
+    for (const action of screen.getAllByRole('button', { name: /^(修改名称|保存|移除|移除其他全部设备)$/ })) {
+      if (action.hasAttribute('aria-disabled')) expect(action).toHaveAttribute('aria-disabled', 'true');
+      else expect(action).toBeDisabled();
+    }
+    await act(async () => { finish([OFFICE]); });
+    expect(screen.getByRole('button', { name: '移除' })).toBeEnabled();
+  });
+
+  it.each(['移除', '移除其他全部设备'])('does not send %s after a refresh fails with the question open', async name => {
+    vi.useFakeTimers({ now: T });
+    const connection = deviceList([OFFICE, PHONE]);
+    const view = renderPanel(connection);
+    await act(async () => {});
+    fireEvent.click(screen.getAllByRole('button', { name }).at(-1)!);
+    passSettleInterval();
+    connection.listDevices.mockRejectedValueOnce(new Error('read failed'));
+    await act(async () => { view.rerender(<DesignSystemProvider>
+      <DevicesPanel connection={connection as unknown as CloudConnection} thisDeviceId="office" server={{ ...server }} revision={1} />
+    </DesignSystemProvider>); });
+    expect(screen.getByText(/无法读取设备列表/)).toBeInTheDocument();
+    await act(async () => { fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name })); });
+    expect(connection.removeDevice).not.toHaveBeenCalled();
+    expect(connection.removeOtherDevices).not.toHaveBeenCalled();
+  });
+
+  it('holds a rename to the connection on which editing began', async () => {
+    vi.useFakeTimers({ now: T });
+    const connection = deviceList([OFFICE, PHONE]);
+    const view = renderPanel(connection);
+    await act(async () => {});
+    fireEvent.click(screen.getAllByRole('button', { name: '修改名称' })[1]);
+    fireEvent.change(screen.getByRole('textbox'), { target: { value: '新名称' } });
+    connection.getSnapshot.mockReturnValue({ ...connection.getSnapshot(), revision: 2 });
+    await act(async () => { view.rerender(<DesignSystemProvider>
+      <DevicesPanel connection={connection as unknown as CloudConnection} thisDeviceId="office" server={server} revision={2} />
+    </DesignSystemProvider>); });
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: '保存' })); });
+    expect(connection.renameDevice).not.toHaveBeenCalled();
+    expect(useToastStore.getState().toasts.at(-1)?.type).toBe('error');
+  });
+
+  it.each(['missing', 'replaced', 'others', 'failed', 'revision', 'device', 'server', 'rename'])(
+    'rejects a stale device action after %s', async change => {
+      vi.useFakeTimers({ now: T });
+      const connection = deviceList([OFFICE, PHONE]);
+      await act(async () => { renderPanel(connection); });
+      const name = change === 'others' ? '移除其他全部设备' : '移除';
+      if (change === 'rename') {
+        fireEvent.click(screen.getAllByRole('button', { name: '修改名称' })[1]);
+        fireEvent.change(screen.getByRole('textbox'), { target: { value: '新名称' } });
+      } else {
+        fireEvent.click(screen.getAllByRole('button', { name }).at(-1)!);
+        passSettleInterval();
+      }
+      const snapshot = connection.getSnapshot();
+      if (change === 'revision') connection.getSnapshot.mockReturnValue({ ...snapshot, revision: 2 });
+      if (change === 'device' || change === 'server') {
+        connection.getSnapshot.mockReturnValue({ ...snapshot, server: { ...server, [change + 'Id']: 'other' } });
+      }
+      if (change === 'failed') connection.listDevices.mockRejectedValueOnce(new Error('read failed'));
+      if (change === 'missing') connection.listDevices.mockResolvedValueOnce([OFFICE]);
+      if (change === 'replaced' || change === 'rename') connection.listDevices.mockResolvedValueOnce([OFFICE, { ...PHONE, pairedAt: T + 1 }]);
+      if (change === 'others') connection.listDevices.mockResolvedValueOnce([OFFICE, { ...PHONE, deviceId: 'third' }]);
+      await act(async () => {
+        fireEvent.click(change === 'rename' ? screen.getByRole('button', { name: '保存' })
+          : within(screen.getByRole('alertdialog')).getByRole('button', { name }));
+      });
+      expect(connection.removeDevice).not.toHaveBeenCalled();
+      expect(connection.removeOtherDevices).not.toHaveBeenCalled();
+      expect(connection.renameDevice).not.toHaveBeenCalled();
+      if (change === 'failed') expect(screen.getByText(/无法读取设备列表/)).toBeVisible();
+      if (change === 'missing') expect(screen.queryByText('我的手机')).toBeNull();
+      if (['revision', 'device', 'server'].includes(change)) expect(useToastStore.getState().toasts.at(-1)?.type).toBe('error');
+    });
+
   it('keeps stale devices read-only until a successful retry after removal', async () => {
     vi.useFakeTimers({ now: T });
     const connection = deviceList([OFFICE, PHONE]);
     await act(async () => { renderPanel(connection); });
-    connection.listDevices.mockRejectedValueOnce(new Error('read failed'));
+    connection.listDevices.mockResolvedValueOnce([OFFICE, PHONE]).mockRejectedValueOnce(new Error('read failed'));
     fireEvent.click(screen.getAllByRole('button', { name: '移除' })[1]);
     passSettleInterval();
     await act(async () => {

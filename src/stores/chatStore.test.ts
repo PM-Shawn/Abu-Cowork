@@ -2363,13 +2363,13 @@ describe('chatStore', () => {
       });
       afterEach(() => { vi.useRealTimers(); });
 
-      it('survives eviction until opened and stays out of storage', async () => {
+      it('survives eviction and switching before display and stays out of storage', async () => {
         chat().unloadOldConversations();
         expect(chat().conversations['0']).toBeUndefined();
         expect(chat().unreadResults['0']).toBe(status);
         expect(useChatStore.persist.getOptions().partialize!(chat())).not.toHaveProperty('unreadResults');
         await chat().switchConversation('0');
-        expect(chat().unreadResults['0']).toBeUndefined();
+        expect(chat().unreadResults['0']).toBe(status);
       });
 
       it('clears an unloaded result when marked read', () => {

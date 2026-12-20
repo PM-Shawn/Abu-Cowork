@@ -23,7 +23,7 @@ import { appBindingShown } from '@/stores/appStore';
 import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore, type CloudConversationState } from '@/stores/cloudTaskStore';
 
-function useRowStatus(id: string, cloudId: string | undefined, selected: boolean) {
+function useRowStatus(id: string, cloudId: string | undefined) {
   const { t: { cloud } } = useI18n();
   const task = useCloudTaskStore(s => cloudId ? s.conversations[cloudId] : undefined);
   const blocked = useCloudTaskStore(s => cloudId && s.goals[cloudId]?.state.phase === 'blocked');
@@ -39,7 +39,6 @@ function useRowStatus(id: string, cloudId: string | undefined, selected: boolean
   if (folder) return { tone: 'warning', label: cloud.waitingSaveLocation } as const;
   if (task?.status === 'queued') return { tone: 'neutral', label: cloud.queuedShort } as const;
   if (running || task?.status === 'running' || task?.status === 'retrying') return { tone: 'running', label: cloud.runningShort } as const;
-  if (selected) return null;
   if (local === 'error' || (unread && task?.status === 'failed')) return { tone: 'danger', label: cloud.runFailed } as const;
   if (local === 'completed' || (unread && task?.status === 'finished')) return { tone: 'done', label: cloud.runCompleted } as const;
   return null;
@@ -79,20 +78,14 @@ export default memo(function ConversationRow({
   const place = useConversationPlace(id);
   const online = snapshot.status === 'connected';
   const cloudId = useCloudConversationId(id);
-  const status = useRowStatus(id, cloudId, selected);
+  const status = useRowStatus(id, cloudId);
   const serverTitle = useCloudTaskStore(s => waiting && cloudId ? s.conversations[cloudId]?.title : undefined);
   const rawTitle = conv?.title ?? other?.title ?? serverTitle;
   if (rawTitle === undefined) return null;
   const title = waiting && !rawTitle.trim() ? t.cloud.loadingConversationName
     : rawTitle.replace(/\[Attachment:\s*`[^`]*`\]\s*/g, '').trim() || rawTitle;
   const device = other && (other.deviceName ?? t.cloud.otherComputer);
-  const open = () => {
-    if (conv) {
-      const local = useChatStore.getState();
-      if (local.unreadResults[id]) local.clearCompletedStatus(id);
-    }
-    onSelect(id);
-  };
+  const open = () => onSelect(id);
   return (
     <div
       {...conversationRowProps(id, waiting ? 'waiting' : project ? `project:${conv?.projectId}` : 'recent')}

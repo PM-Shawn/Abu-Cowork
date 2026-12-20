@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useContext, useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { RpcErrorCode } from '@abu/protocol';
 import { format, useI18n } from '@/i18n';
@@ -15,6 +15,8 @@ import { TextField } from '@/components/ds/text-field';
 import { CloudHostError, isConnectionLoss } from '@/core/cloud/bridge';
 import { CloudRpcError, type PairedServer } from '@/core/cloud/client';
 import { lastReadings, rememberReadings } from './cloudSettingsReadings';
+import { CloudConnectionContext } from '@/hooks/useCloudConnection';
+import { useCloudActionGuard } from './useCloudSettingsList';
 import {
   addFilesToCloudFolder,
   createCloudFolder,
@@ -58,6 +60,7 @@ export default function CloudFoldersPanel({ deps, revision, server, connected = 
 }) {
   const { t } = useI18n();
   const confirm = useConfirm();
+  const currentConnection = useCloudActionGuard(useContext(CloudConnectionContext), deps, revision);
   const addToast = useToastStore((s) => s.addToast);
   const setGlobalCloudFolders = useCloudTaskStore((s) => s.setCloudFolders);
   const [folders, setFolders] = useState<CloudFolderSummary[] | null>(() =>
@@ -78,15 +81,20 @@ export default function CloudFoldersPanel({ deps, revision, server, connected = 
   const nameFieldId = useId();
   const formId = useId();
   const deletingRef = useRef(false);
+  const folderRead = useRef<Promise<CloudFolderSummary[]> | null>(null);
+  const [deleting, setDeleting] = useState(false);
   const failureText = (error: unknown) => describeFailure(t, error);
 
   const reloadFolders = useCallback(async () => {
-    const list = await listCloudFolders(deps);
+    const request = listCloudFolders(deps);
+    folderRead.current = request;
+    const list = await request;
+    if (folderRead.current !== request || !currentConnection(false)) return null;
     setFolders(list);
     setGlobalCloudFolders(list);
     setFoldersFailure(null);
     return list;
-  }, [deps, setGlobalCloudFolders]);
+  }, [deps, setGlobalCloudFolders, currentConnection]);
 
   /** Reads the list of folders, and says in place why it could not, with 重试. Resolves the list read. */
   const showFolders = useCallback(() => reloadFolders().then((list) => list, (error: unknown) => {
@@ -107,10 +115,10 @@ export default function CloudFoldersPanel({ deps, revision, server, connected = 
     // An earlier read that ends after a later one leaves the later outcome.
     const latest = () => reads.current.latest.get(folderId) === read;
     const outcome = await listCloudFolderFiles(deps, folderId).then((files) => ({ files }), (error: unknown) => ({ error }));
-    if (!latest()) return;
+    if (!latest() || !currentConnection(false)) return;
     if ('files' in outcome) {
       setListed((current) => ({ ...current, [folderId]: { state: 'read', files: outcome.files } }));
-      return;
+      return outcome.files;
     }
     const { error } = outcome;
     if (error instanceof CloudRpcError && error.code === RpcErrorCode.notFound) {
@@ -124,7 +132,7 @@ export default function CloudFoldersPanel({ deps, revision, server, connected = 
       }
     }
     setListed((current) => ({ ...current, [folderId]: { state: 'failed', reason: describeFailure(t, error) } }));
-  }, [deps, showFolders, t]);
+  }, [deps, showFolders, t, currentConnection]);
 
   useEffect(() => {
     if (connected) void showFolders();
@@ -135,8 +143,8 @@ export default function CloudFoldersPanel({ deps, revision, server, connected = 
   }, [connected, server, folders]);
 
   useEffect(() => {
-    if (selectedFolderId) void reloadFiles(selectedFolderId);
-  }, [selectedFolderId, reloadFiles]);
+    if (connected && selectedFolderId) void reloadFiles(selectedFolderId);
+  }, [connected, selectedFolderId, reloadFiles]);
 
   const selectedFolder = folders?.find((folder) => folder.id === selectedFolderId) ?? null;
   const selectedRead = selectedFolderId ? listed[selectedFolderId] : undefined;
@@ -144,12 +152,12 @@ export default function CloudFoldersPanel({ deps, revision, server, connected = 
   const handleCreate = async (event: FormEvent) => {
     event.preventDefault();
     const trimmed = newName.trim();
-    if (!createOpen || creating || !trimmed) return;
+    if (!createOpen || creating || !trimmed || !currentConnection()) return;
     setCreating(true);
     setErrorText(null);
     try {
       const folderId = await createCloudFolder(deps, trimmed);
-      await reloadFolders();
+      if (!await showFolders()) return;
       setSelectedFolderId(folderId);
       setNewName('');
       setCreateOpen(false);
@@ -168,14 +176,17 @@ export default function CloudFoldersPanel({ deps, revision, server, connected = 
       confirmLabel: t.common.delete,
       tone: 'danger',
     });
-    if (!yes) return;
+    if (!yes || deletingRef.current || !currentConnection()) return;
     deletingRef.current = true;
+    setDeleting(true);
     setBusyId(folder.id);
     setErrorText(null);
     try {
+      const list = await showFolders();
+      if (!currentConnection() || !list?.some(row => row.id === folder.id && row.createdAt === folder.createdAt && row.name === folder.name)) return;
       await deleteCloudFolder(deps, folder.id);
       if (selectedFolderId === folder.id) setSelectedFolderId(null);
-      await reloadFolders();
+      if (currentConnection(false)) await showFolders();
     } catch (error) {
       if (error instanceof CloudRpcError && error.code === RpcErrorCode.invalidParams) {
         setErrorText(t.cloud.cloudFolderInUse);
@@ -184,6 +195,7 @@ export default function CloudFoldersPanel({ deps, revision, server, connected = 
       }
     } finally {
       deletingRef.current = false;
+      setDeleting(false);
       setBusyId(null);
     }
   };
@@ -197,7 +209,7 @@ export default function CloudFoldersPanel({ deps, revision, server, connected = 
     });
     if (!picked) return;
     const paths = Array.isArray(picked) ? picked : [picked];
-    if (paths.length === 0) return;
+    if (paths.length === 0 || !currentConnection()) return;
     setUploading(true);
     setErrorText(null);
     try {
@@ -262,17 +274,22 @@ export default function CloudFoldersPanel({ deps, revision, server, connected = 
       confirmLabel: t.common.delete,
       tone: 'danger',
     });
-    if (!yes) return;
+    if (!yes || deletingRef.current || !currentConnection()) return;
     deletingRef.current = true;
+    setDeleting(true);
     setBusyId(`delete:${file.path}`);
     setErrorText(null);
     try {
+      const files = await reloadFiles(folderId);
+      if (!currentConnection() || !files?.some(row => row.path === file.path && row.sha256 === file.sha256
+        && row.mtime === file.mtime && row.size === file.size && row.executable === file.executable)) return;
       await deleteCloudFolderFile(deps, folderId, file.path);
-      await reloadFiles(folderId);
+      if (currentConnection(false)) await reloadFiles(folderId);
     } catch (error) {
       fileFailure(folderId, error);
     } finally {
       deletingRef.current = false;
+      setDeleting(false);
       setBusyId(null);
     }
   };
@@ -284,7 +301,7 @@ export default function CloudFoldersPanel({ deps, revision, server, connected = 
         <Button
           size="sm"
           variant="secondary"
-          disabled={!connected}
+          disabled={!connected || deleting}
           icon={AppIcons.newFolder}
           onClick={() => {
             setErrorText(null);
@@ -333,7 +350,7 @@ export default function CloudFoldersPanel({ deps, revision, server, connected = 
                   size="sm"
                   variant="secondary"
                   busy={busyId === folder.id}
-                  disabled={!connected}
+                  disabled={!connected || (deleting && busyId !== folder.id)}
                   onClick={() => void handleDeleteFolder(folder)}
                 >
                   {t.common.delete}
@@ -356,6 +373,7 @@ export default function CloudFoldersPanel({ deps, revision, server, connected = 
               variant="secondary"
               icon={AppIcons.upload}
               busy={uploading}
+              disabled={!connected || deleting || !!foldersFailure}
               onClick={() => void handleUploadFiles()}
             >
               {t.cloud.uploadFiles}
@@ -393,6 +411,7 @@ export default function CloudFoldersPanel({ deps, revision, server, connected = 
                     size="sm"
                     variant="secondary"
                     busy={busyId === `delete:${file.path}`}
+                    disabled={!connected || !!foldersFailure || (deleting && busyId !== `delete:${file.path}`)}
                     onClick={() => void handleDeleteFile(selectedFolder.id, file)}
                   >
                     {t.common.delete}

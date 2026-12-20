@@ -15,6 +15,7 @@ import { FOCUS_RING } from '@/components/ds/styles';
 import { isConnectionLoss } from '@/core/cloud/bridge';
 import { CloudRpcError } from '@/core/cloud/client';
 import { cloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
+import { isCurrentCloudConnection } from '@/core/cloud/currentConnection';
 import { analyzeCommand } from '@/core/tools/commandSafety';
 import { TOOL_NAMES } from '@/core/tools/toolNames';
 import { useI18n, type TranslationDict } from '@/i18n';
@@ -107,11 +108,14 @@ function WaitCard({ name, title, titleId, description, danger, offline, announce
     (button.disabled ? node : button).focus({ focusVisible: true });
   }, []);
   // Its buttons wait for the server's list: the card keeps the focus for them meanwhile.
-  useEffect(() => {
+  useLayoutEffect(() => {
     const node = card.current!;
-    if (!node.contains(document.activeElement)) return;
-    const button = node.querySelector<HTMLButtonElement>('[data-wait-focus]')!;
-    (button.disabled ? node : button).focus({ focusVisible: true });
+    const active = document.activeElement;
+    if (offline && node.contains(active) && active?.matches('button:disabled')) {
+      node.focus({ focusVisible: true });
+    } else if (!offline && active === node) {
+      node.querySelector<HTMLButtonElement>('[data-wait-focus]')!.focus({ focusVisible: true });
+    }
   }, [offline]);
   return (
     <Settling ref={card} tabIndex={-1} role="group" aria-label={name} settleKey={offline}
@@ -175,12 +179,8 @@ export default function CloudTaskWait({ conversation, kind, id, revision, detail
     });
   }, [conversation.id, id, kind, revision, snapshot, t.cloud.alreadyHandled]);
   const respond = async (send: (clientRequestId: string) => Promise<unknown>) => {
-    const sent = cloudConnection.getSnapshot();
-    if (offline || busy || sent !== snapshot) return;
-    const isCurrent = () => {
-      const now = cloudConnection.getSnapshot();
-      return now.revision === sent.revision && now.server?.serverId === sent.server?.serverId;
-    };
+    const isCurrent = () => isCurrentCloudConnection(cloudConnection.getSnapshot(), snapshot.server, snapshot.revision);
+    if (offline || busy || !isCurrent()) return;
     const { setPendingResponse } = useCloudTaskStore.getState();
     if (!setPendingResponse(conversation, 'busy')) return;
     try {

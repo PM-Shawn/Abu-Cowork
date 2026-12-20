@@ -214,6 +214,20 @@ function observeRun(history: CloudTaskState['runHistory'], item: CloudConversati
   else history[id] = { serverId, dataEpoch: dataEpoch ?? (known ? previous.dataEpoch : undefined), unread: ended };
 }
 
+function listedConversation({ goal: _goal, pending, ...item }: ListedConversations[number], snapshot?: CloudSnapshot): CloudConversationState {
+  return {
+    ...item, serverId: snapshot?.server?.serverId, listRevision: snapshot?.revision,
+    pendingId: pending?.id, pendingRevision: pending?.revision, pendingDetail: pending?.detail,
+  };
+}
+
+function preserveResponse(previous: CloudConversationState, item: CloudConversationState) {
+  if (sameWait(previous, item) && (previous.listRevision === undefined || previous.listRevision === item.listRevision)
+    && previous.pendingResponse !== 'offline') {
+    item.pendingResponse = previous.pendingResponse;
+  }
+}
+
 function sameWait(previous: CloudConversationState | undefined, item: CloudConversationState): boolean {
   return !!previous && previous.serverId === item.serverId && item.status === 'waiting'
     && previous.waitingFor === item.waitingFor && previous.pendingId === item.pendingId
@@ -245,6 +259,7 @@ interface CloudTaskActions {
   setUploadRequest: (localId: string, request: CloudUploadRequest | null) => void;
   /** The server's list, read on the connection of `snapshot` under the server's `dataEpoch`. */
   setConversations: (items: ListedConversations, snapshot?: CloudSnapshot, events?: CloudListEvent[], dataEpoch?: string) => void;
+  setConversationMetadata: (entry: ListedConversations[number], snapshot: CloudSnapshot, latest?: CloudRunEvent, dataEpoch?: string) => void;
   /**
    * The server deleted its conversation `cloudId`: its state and its goal go. `deletedHere` says
    * this computer asked for the delete.
@@ -318,14 +333,9 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
         const next: Record<string, CloudConversationState> = {};
         const serverId = snapshot?.server?.serverId;
         const goals: Record<string, CloudGoal> = {};
-        for (const { goal, pending, ...item } of items) {
-          next[item.id] = {
-            ...item, serverId, listRevision: snapshot?.revision,
-            pendingId: pending?.id,
-            pendingRevision: pending?.revision,
-            pendingDetail: pending?.detail,
-          };
-          if (goal) goals[item.id] = goal;
+        for (const item of items) {
+          next[item.id] = listedConversation(item, snapshot);
+          if (item.goal) goals[item.id] = item.goal;
         }
         // Publish only the final state so an older list cannot reopen a dialog or lose an in-flight answer.
         for (const event of events) {
@@ -339,15 +349,22 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
         const runHistory = { ...state.runHistory };
         for (const item of Object.values(next)) {
           observeRun(runHistory, item, dataEpoch);
-          const previous = state.conversations[item.id];
-          if (sameWait(previous, item) && (previous.listRevision === undefined || previous.listRevision === item.listRevision)
-            && previous.pendingResponse !== 'offline') {
-            item.pendingResponse = previous.pendingResponse;
-          }
+          preserveResponse(state.conversations[item.id], item);
         }
         const server = snapshot?.server;
         const listedUnder = server && dataEpoch !== undefined ? { serverId: server.serverId, deviceId: server.deviceId, dataEpoch } : undefined;
         return { conversations: next, goals, runHistory, deletedHere: {}, listedUnder };
+      }),
+
+      setConversationMetadata: (entry, snapshot, latest, dataEpoch) => set((state) => {
+        const previous = state.conversations[entry.id];
+        if (!previous || previous.serverId !== snapshot.server?.serverId) return state;
+        const listed = listedConversation(entry, snapshot);
+        const item = latest ? applyEvent(listed, latest) : listed;
+        preserveResponse(previous, item);
+        const runHistory = { ...state.runHistory };
+        observeRun(runHistory, item, dataEpoch, !!latest);
+        return { conversations: { ...state.conversations, [entry.id]: item }, runHistory };
       }),
 
       forgetConversation: (cloudId, options) => set((state) => {

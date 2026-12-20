@@ -25,6 +25,7 @@ import {
 } from '@/stores/cloudTaskStore';
 import { CloudHostError, invokeCloud, isConnectionLoss, type CloudAction } from './bridge';
 import { cloudConnection, type CloudConnection, type CloudSnapshot } from './connection';
+import { isCurrentCloudConnection } from './currentConnection';
 import { confirmDeletionUnderWay, deleteCopyOfDeleted } from './conversationDeletion';
 import { RpcErrorCode, type events } from '@abu/protocol';
 import type { z } from 'zod';
@@ -601,12 +602,9 @@ export function startCloudTaskWatch(
   let stopped = false;
   let received: CloudListEvent[] | undefined;
   let retryList: CloudSnapshot | undefined;
-  const reading = new Map<string, symbol>();
-  const current = (snapshot: CloudSnapshot) => {
-    const now = connection.getSnapshot();
-    return !stopped && now.status === 'connected' && now.revision === snapshot.revision
-      && now.server?.serverId === snapshot.server?.serverId;
-  };
+  const reading = new Map<string, { latest?: CloudRunEvent }>();
+  const current = (snapshot: CloudSnapshot) =>
+    !stopped && isCurrentCloudConnection(connection.getSnapshot(), snapshot.server, snapshot.revision);
 
   /** A list that could not be read is read again at the next event; a server in maintenance says nothing to the person. */
   const listFailed = (snapshot: CloudSnapshot, error: unknown) => {
@@ -618,7 +616,7 @@ export function startCloudTaskWatch(
   // A run can start on another computer's mirrored conversation. Only the list names its new location.
   const readMetadata = async (id: string, snapshot: CloudSnapshot) => {
     if (reading.has(id)) return;
-    const request = Symbol();
+    const request: { latest?: CloudRunEvent } = {};
     reading.set(id, request);
     const result = await connection.call('conversations.list', {}).catch((error: unknown) => {
       if (reading.get(id) === request) listFailed(snapshot, error);
@@ -627,17 +625,7 @@ export function startCloudTaskWatch(
     reading.delete(id);
     if (!result || !current(snapshot)) return;
     const item = result.items.find((entry) => entry.id === id);
-    const { conversations } = useCloudTaskStore.getState();
-    const entry = conversations[id];
-    if (!item || !entry || entry.serverId !== snapshot.server?.serverId) return;
-    useCloudTaskStore.setState({ conversations: {
-      ...conversations, [id]: {
-        ...entry, title: item.title, updatedAt: item.updatedAt, location: item.location, deviceId: item.deviceId,
-        deviceName: item.deviceName, remoteControl: item.remoteControl,
-        listRevision: snapshot.revision, contentRevision: item.contentRevision,
-        pendingResponse: entry.listRevision === undefined || entry.listRevision === snapshot.revision ? entry.pendingResponse : undefined,
-      },
-    } });
+    if (item) useCloudTaskStore.getState().setConversationMetadata(item, snapshot, request.latest, connection.connectionClock()?.hello.dataEpoch);
   };
 
   const checkMetadata = (id: string, snapshot: CloudSnapshot) => {
@@ -895,6 +883,8 @@ export function startCloudTaskWatch(
       reason: payload.reason,
     };
     received?.push(change);
+    const metadata = reading.get(change.conversationId);
+    if (metadata) metadata.latest = change;
     store.applyRunState(change, serverId);
     if (!received && current(snapshot)) checkMetadata(payload.conversationId, snapshot);
     if (payload.state !== 'finished') return;

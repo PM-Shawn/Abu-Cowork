@@ -1,8 +1,8 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState, useCallback } from 'react';
 import { useSettingsStore } from '@/stores/settingsStore';
-import { getVisibleTabs, isTabVisibleFor, isWideTab, useHasTabs, usePreviewStore } from '@/stores/previewStore';
+import { getVisibleTabs, isTabVisibleFor, isWideTab, usePreviewStore } from '@/stores/previewStore';
 import { useChatStore } from '@/stores/chatStore';
-import { useVisibleCloudTranscriptId } from '@/hooks/useCloudProgress';
+import { useRightPanelVisibility } from './useRightPanelVisibility';
 import { cn } from '@/lib/utils';
 import WorkspacePanel from './workspace/WorkspacePanel';
 import {
@@ -23,21 +23,12 @@ const MIN_PANEL_WIDTH = 260;      // Lower bound when dragging the narrow panel
 const MAX_PANEL_WIDTH = 560;      // Upper bound for the narrow panel
 
 function RightPanelImpl() {
-  const collapsed = useSettingsStore((s) => s.rightPanelCollapsed);
+  const { collapsed, hasMessages, hasWorkspace, remoteId, rightPanelBeside } = useRightPanelVisibility();
   const setRightPanelCollapsed = useSettingsStore((s) => s.setRightPanelCollapsed);
-  const viewMode = useSettingsStore((s) => s.viewMode);
-  // `visibleTabs`, not `tabs`: a browser tab adopted for ANOTHER conversation
-  // stays in the store (its native view is alive) but is not this
-  // conversation's content and must not size or open this conversation's panel.
-  const hasAnyTab = useHasTabs();
   // "Wide" content (preview/browser/terminal) flex-fills; the summary tab, the
   // file list and the empty state stay at the narrow fixed width.
   const hasWideContent = usePreviewStore(
     (s) => s.tabs.some((t) => isWideTab(t) && isTabVisibleFor(t, s.currentConversationId)),
-  );
-  // The user opened this conversation's panel before it had a message or a tab.
-  const emptyPanelShown = usePreviewStore(
-    (s) => s.currentConversationId !== null && s.emptyPanelShown[s.currentConversationId] === true,
   );
   // The conversation the tab set is currently scoped to. Read from the STORE
   // (not `conversationId` below, which is the chat's active conversation and
@@ -48,22 +39,10 @@ function RightPanelImpl() {
   const scopedConversationId = usePreviewStore((s) => s.currentConversationId);
   // Primitive values only: the conversation object is replaced on every streamed
   // token, and the whole panel (tab strip, every tab body) would re-render with it.
-  const remoteId = useVisibleCloudTranscriptId();
   const conversationId = useChatStore((s) => {
     const id = s.activeConversationId;
     return id && s.conversations[id] ? id : null;
   }) ?? remoteId;
-  // Check if conversation has started (has messages)
-  const hasLocalMessages = useChatStore((s) => {
-    const id = s.activeConversationId;
-    return ((id ? s.conversations[id]?.messages?.length : 0) ?? 0) > 0;
-  });
-  const hasMessages = hasLocalMessages || !!remoteId;
-  // Conversation has a workspace → panel is meaningful
-  const hasWorkspace = useChatStore((s) => {
-    const id = s.activeConversationId;
-    return !!(id && s.conversations[id]?.workspacePath);
-  });
   const teamId = useChatStore((s) => {
     const id = s.activeConversationId;
     return (id ? s.conversations[id]?.teamId : undefined) ?? null;
@@ -170,8 +149,7 @@ function RightPanelImpl() {
     if (narrowWindow && getVisibleTabs().every(tab => tab.kind === 'summary')) setRightPanelCollapsed(true);
   }, [narrowWindow, setRightPanelCollapsed]);
 
-  // A server-only transcript has no local messages to enable the title-bar toggle.
-  // Prepare its summary tab while collapsed so the toggle can open it.
+  // Prepare a server-only conversation's summary as soon as its transcript arrives.
   useEffect(() => {
     if (!hasMessages || summaryInitedRef.current || (!remoteId && useSettingsStore.getState().rightPanelCollapsed)) return;
     // "No tab" means no tab THIS conversation can see: another conversation's
@@ -259,8 +237,7 @@ function RightPanelImpl() {
   // keep-alive contract WorkspacePanel already applies to its inactive tabs —
   // the hidden placeholder yields a zero rect, which is exactly the signal
   // BrowserTab uses to hide its native layer.
-  const hasContent = hasMessages || hasAnyTab || (hasWorkspace && emptyPanelShown);
-  const panelHidden = viewMode !== 'chat' || !hasContent || collapsed;
+  const panelHidden = !rightPanelBeside;
 
   // When expanded, render the tabbed workspace.
   // Wide content: flex-fill the space the chat column leaves (chat owns width).

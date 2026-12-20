@@ -48,7 +48,7 @@ export function showTranscript(item: CloudConversationState, conversation: Conve
 
 export async function transcriptForExport(item: CloudConversationState, signal: AbortSignal): Promise<Conversation | null> {
   const { server } = cloudConnection.getSnapshot();
-  const { id, contentRevision } = item;
+  const { id } = item;
   if (!server || server.serverId !== item.serverId) return null;
   const dataEpoch = useCloudTaskStore.getState().listedUnder?.dataEpoch;
 
@@ -61,16 +61,29 @@ export async function transcriptForExport(item: CloudConversationState, signal: 
     if (listedUnder?.dataEpoch !== dataEpoch || (listedUnder &&
       (listedUnder.serverId !== server.serverId || listedUnder.deviceId !== server.deviceId))) return;
     if (snapshot.status === 'connected' && cloudConnection.connectionClock()?.hello.dataEpoch !== dataEpoch) return;
-    if (entry?.id === id && entry.serverId === server.serverId && entry.contentRevision === contentRevision) return entry;
+    if (entry?.id === id && entry.serverId === server.serverId) return entry;
   };
   const latest = currentItem();
   if (!latest) return null;
-  const visible = openTranscripts.get(latest);
-  if (visible) return visible;
-  if (dataEpoch === undefined || contentRevision === undefined || cloudConnection.getSnapshot().status !== 'connected') return null;
-  const messages = await readTranscript(fromLine =>
-    cloudConnection.call('conversations.read', { id, fromLine, limit: 1000 }, { signal }),
-    () => cloudConnection.getSnapshot().status === 'connected' && !!currentItem());
-  if (!messages) return null;
-  return { id, title: item.title, status: 'idle', readOnly: true, createdAt: item.updatedAt, updatedAt: item.updatedAt, messages };
+  if (cloudConnection.getSnapshot().status !== 'connected') return openTranscripts.get(latest) ?? null;
+  if (dataEpoch === undefined) return null;
+  const current = () => cloudConnection.getSnapshot().status === 'connected' && !!currentItem();
+  const readTarget = async () => {
+    const { items } = await cloudConnection.call('conversations.list', {}, { signal });
+    return items.find(entry => entry.id === id);
+  };
+  // The server projects the ledger anew for each page, including an empty last page.
+  let target = await readTarget();
+  for (let attempt = 0; attempt < 3 && target && current(); attempt++) {
+    const messages = await readTranscript(fromLine =>
+      cloudConnection.call('conversations.read', { id, fromLine, limit: 1000 }, { signal }), current);
+    if (!messages || !current()) return null;
+    const end = await readTarget();
+    if (!current() || !end) return null;
+    if (end.contentRevision === target.contentRevision) {
+      return { id, title: end.title, status: 'idle', readOnly: true, createdAt: item.updatedAt, updatedAt: end.updatedAt, messages };
+    }
+    target = end;
+  }
+  return null;
 }

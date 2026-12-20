@@ -699,7 +699,7 @@ export async function createNodeBrowserHost(options: {
     if (gate?.ask) {
       const digest = externalInputDigest({ name, input: given, origin, targetOrigin, origins, files: files.map(file => file.digest) });
       const approval = await decideApproval(options.daemon, toolUseId + ':' + digest, {
-        toolName: name,
+        toolName: name, inputDigest: digest,
         site: targetOrigin,
         ...(name === 'abu-browser__execute_js' && explicit ? { frameId: explicit } : {}),
         ...(targetOrigin && origin && targetOrigin !== origin ? { topSite: origin } : {}),
@@ -744,7 +744,7 @@ export async function createNodeBrowserHost(options: {
     if (gate.outcome === 'deny') return 'Error: ' + gate.denialReason;
     if (gate.ask) {
       const digest = externalInputDigest({ name, input, origin: url.origin });
-      const approval = await decideApproval(options.daemon, context.toolCallId + ':' + digest, { toolName: name, site: url.origin });
+      const approval = await decideApproval(options.daemon, context.toolCallId + ':' + digest, { toolName: name, inputDigest: digest, site: url.origin });
       if (approval.decision === 'deny') return 'The person declined the browser step.';
     }
     if (tab.resource.page.url() !== url.href) return 'Error: The displayed page changed';

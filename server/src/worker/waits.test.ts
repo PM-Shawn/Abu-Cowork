@@ -16,6 +16,8 @@ function daemon(answers: Record<string, unknown>, log: Recorded[]) {
 }
 
 describe('waits', () => {
+  const call = { toolName: 'run_command', inputDigest: 'a'.repeat(64) };
+  const question = { toolName: 'ask_user_question', inputDigest: 'b'.repeat(64) };
   it.each(['approval', 'question', 'localStep'] as const)('records a %s wait and then suspends', async kind => {
     const log: Recorded[] = [];
     const error = await enterWait(daemon({ 'wait.enter': { ok: true } }, log), kind, 'tool-1', { note: 'x' }).then(() => null, (caught: unknown) => caught);
@@ -31,29 +33,30 @@ describe('waits', () => {
   describe('decideApproval', () => {
     it('returns a decision the person already made', async () => {
       const log: Recorded[] = [];
-      await expect(decideApproval(daemon({ 'approvals.lookup': { decision: 'deny', reason: 'Not now' } }, log), 'tool-1', {}))
+      await expect(decideApproval(daemon({ 'approvals.lookup': { decision: 'deny', reason: 'Not now' } }, log), 'tool-1', call))
         .resolves.toEqual({ decision: 'deny', reason: 'Not now' });
-      expect(log.map(entry => entry.method)).toEqual(['approvals.lookup']);
+      expect(log).toEqual([{ method: 'approvals.lookup', params: { toolUseId: 'tool-1', ...call } }]);
     });
 
     it('waits for the person when no decision exists', async () => {
       const log: Recorded[] = [];
-      await expect(decideApproval(daemon({ 'approvals.lookup': null, 'wait.enter': { ok: true } }, log), 'tool-1', { command: 'rm a' }))
+      await expect(decideApproval(daemon({ 'approvals.lookup': null, 'wait.enter': { ok: true } }, log), 'tool-1', { ...call, command: 'rm a' }))
         .rejects.toBeInstanceOf(RuntimeSuspended);
-      expect(log.at(-1)).toEqual({ method: 'wait.enter', params: { kind: 'approval', toolUseId: 'tool-1', detail: { command: 'rm a' } } });
+      expect(log.at(-1)).toEqual({ method: 'wait.enter', params: { kind: 'approval', toolUseId: 'tool-1', detail: { ...call, command: 'rm a' } } });
     });
   });
 
   describe('answerQuestion', () => {
     it('returns answers the person already gave', async () => {
       const answers = [{ header: 'Scope', question: 'Which folder?', selected: ['reports'] }];
-      await expect(answerQuestion(daemon({ 'questions.lookup': { answers } }, []), 'tool-1', {})).resolves.toEqual({ answers });
+      await expect(answerQuestion(daemon({ 'questions.lookup': { answers } }, []), 'tool-1', question)).resolves.toEqual({ answers });
     });
 
     it('waits for the person when no answer exists', async () => {
       const log: Recorded[] = [];
-      await expect(answerQuestion(daemon({ 'questions.lookup': null, 'wait.enter': { ok: true } }, log), 'tool-1', {}))
+      await expect(answerQuestion(daemon({ 'questions.lookup': null, 'wait.enter': { ok: true } }, log), 'tool-1', question))
         .rejects.toBeInstanceOf(RuntimeSuspended);
+      expect(log[0]).toEqual({ method: 'questions.lookup', params: { toolUseId: 'tool-1', ...question } });
       expect(log.at(-1)).toMatchObject({ method: 'wait.enter', params: { kind: 'question' } });
     });
   });

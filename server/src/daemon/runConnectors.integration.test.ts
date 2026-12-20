@@ -988,7 +988,7 @@ describe('connectors in cloud runs', () => {
     expect(toolResults(fixture.model.calls[1])['mail__send_mail']).toBe('sent');
     expect(await fs.readFile(probeLog, 'utf8')).toBe('sent boss@example.com\n');
     expect(fixture.store.db.prepare('SELECT tool_use_id, state FROM external_ops WHERE run_id = ? ORDER BY tool_use_id').all(runOf(fixture, 'mail').id))
-      .toEqual([{ tool_use_id: 'call-1', state: 'completed' }]);
+      .toEqual([{ tool_use_id: fixture.model.calls[1].messages.find(message => message.role === 'tool')!.tool_call_id, state: 'completed' }]);
   }, 60_000);
 
   it('finishes the run and removes a connector folder containing subdirectories and files, and cleans a leftover one on restart', async () => {

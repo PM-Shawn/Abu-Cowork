@@ -562,6 +562,8 @@ export interface Message {
   };
   // Tool call context for LLM history (simplified, read-only)
   toolCallsForContext?: ToolCallForContext[];
+  /** The worker assigned provider-safe ids to the tool calls of this turn. */
+  cloudToolIds?: true;
   // Persisted execution steps snapshot (for post-restart rich display)
   executionSteps?: import('./execution').ExecutionStepSnapshot[];
   // Persisted planned steps snapshot (for post-restart plan display in TaskProgressPanel)

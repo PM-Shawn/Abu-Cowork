@@ -1229,6 +1229,7 @@ export async function handleAgentRun(rawParams: unknown): Promise<unknown> {
   try {
     const options: AgentLoopOptions = {
       modelIdentity: host?.modelIdentity,
+      toolUseId: host?.toolUseId,
       delegation: host?.delegation,
       continuation: host?.continuation ? {
         restored: host.continuation.restored,

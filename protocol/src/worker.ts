@@ -161,11 +161,15 @@ export const daemonMethods = {
     result: z.strictObject({ revision: uint, stopRequested: z.boolean() }),
   },
   'approvals.lookup': {
-    params: z.strictObject({ toolUseId: id, device: z.strictObject({ deviceId: id, tool: id, argsSha256: sha256 }).optional() }),
+    params: z.union([
+      z.strictObject({ toolUseId: id, toolName: id, inputDigest: sha256 }),
+      z.strictObject({ toolUseId: id, device: z.strictObject({ deviceId: id, tool: id, argsSha256: sha256 }) }),
+      z.strictObject({ toolUseId: id }), // Browser handoff on the displayed page.
+    ]),
     result: z.strictObject({ decision: z.enum(['allow', 'deny']), reason: z.string().optional() }).nullable(),
   },
   'questions.lookup': {
-    params: z.strictObject({ toolUseId: id }),
+    params: z.strictObject({ toolUseId: id, toolName: id, inputDigest: sha256 }),
     result: z.strictObject({ answers: z.array(questionAnswer) }).nullable(),
   },
   'env.exec': {

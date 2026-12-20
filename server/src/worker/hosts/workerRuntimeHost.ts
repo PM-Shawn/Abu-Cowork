@@ -39,6 +39,7 @@ import type { PortFrame } from '../../../../sidecar/src/portFrameCoalescer';
 import { loadMessages } from '../../../../sidecar/src/shims/conversationStorageRun';
 import type { DaemonChannel } from '../daemonChannel';
 import { answerQuestion } from '../waits';
+import { workerToolUseId } from '../toolUseId';
 import type { BrowserTakeover } from './browserTakeover';
 import { createWorkerOrchestrationResources, orchestrateEntry } from '../orchestration';
 import { decodeSkillFile } from '../skillMount';
@@ -300,7 +301,7 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
       case 'question.ask': {
         if (typeof params.toolCallId !== 'string' || !params.toolCallId) throw new Error('A question needs its tool call identity');
         if (params.conversationId !== conversationId) throw new Error('Question belongs to another conversation');
-        return answerQuestion(daemon, params.toolCallId, { payload: params.payload as never });
+        return answerQuestion(daemon, params.toolCallId, { ...tools.questionIdentity(params.toolCallId), payload: params.payload as never });
       }
       default:
         throw new Error(`Runtime service is unavailable in a worker: ${method}`);
@@ -314,6 +315,7 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
     return resolved;
   }
   const host: RuntimeHost = {
+    toolUseId: workerToolUseId(conversationId, runId),
     memoryProjectKey: start.projectKey ?? null,
     runId, conversationId, directories,
     settingsReader: options.settings.reader,
@@ -347,6 +349,7 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
         const ctx = getCurrentAgentRunContext();
         const expertModel = resolveRuntimeModelIdentity(entrySettings, baseModel, input.agent.model);
         const result = await runSubagentLoop({
+          toolUseId: host.toolUseId,
           ...input, agentRunId, parentConversationId: conversationId, authorizationScopeId: runId, signal,
           modelIdentity: expertModel, settingsReader: { getSnapshot: () => entrySettings }, liveSettingsReader: options.settings.reader,
           capsPort: ctx.capsPort, workspaceReader: ctx.workspaceReader, toolInvoker: tools.invoker, continuation: child,

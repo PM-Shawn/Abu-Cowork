@@ -23,6 +23,7 @@ import {
 import { describeManagedModelRevoked, describeManagedProviderUnreachable, describeModelUnavailable } from '../../utils/modelUnavailableCopy';
 import { resolveEntryModel } from './resolveEntryModel';
 import type { RuntimeModelIdentity } from './runtimeModelIdentity';
+import type { RuntimeHost } from './runtimeHost';
 import { getSettingsReader, type SettingsReader } from './ports/settingsReader';
 import { getChatDelta } from './ports/chatDelta';
 import { getConversationReader } from './ports/conversationReader';
@@ -566,6 +567,7 @@ export interface AgentLoopOptions {
   onHandoffDispatchReady?: () => void;
   imageEditRequest?: import('@/types/media').ImageEditRequest;
   modelIdentity?: RuntimeModelIdentity;
+  toolUseId?: RuntimeHost['toolUseId'];
   /** Trusted persistent host; never supplied through ordinary run JSON. */
   continuation?: RuntimeLoopContinuation;
   delegation?: RuntimeDelegatePort;
@@ -2056,6 +2058,7 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
       timestamp: Date.now(),
       isStreaming: true,
       toolCalls: [],
+      ...(options?.toolUseId && { cloudToolIds: true as const }),
       loopId,
     });
     if (resumedTurn && !resumedTurn.modelCompleted) {
@@ -2659,6 +2662,7 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
               break;
 
             case 'tool_use': {
+              const id = options?.toolUseId ? options.toolUseId(assistantMsgId, collectedToolCalls.length, event.id) : event.id;
               // Flush any buffered streaming tokens before processing tool calls
               chatDelta.flushTokens(conversationId);
               // Record thinking end time when we transition from thinking to tool-calling
@@ -2680,7 +2684,7 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
               if (event.name === TOOL_NAMES.REPORT_PLAN) {
                 // Add to tool calls but mark as hidden
                 collectedToolCalls.push({
-                  id: event.id,
+                  id,
                   name: event.name,
                   input: event.input,
                   isExecuting: true,
@@ -2696,16 +2700,16 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
               const stepId = eventRouter.createStepForToolUse(loopId, {
                 toolName: event.name,
                 toolInput: event.input,
-                toolCallId: event.id,
+                toolCallId: id,
               });
 
               // Store the mapping for later result update
               if (stepId) {
-                toolCallToStepId.set(event.id, stepId);
+                toolCallToStepId.set(id, stepId);
               }
 
               collectedToolCalls.push({
-                id: event.id,
+                id,
                 name: event.name,
                 input: event.input,
                 isExecuting: true,

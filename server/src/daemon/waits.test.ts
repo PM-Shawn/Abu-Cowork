@@ -5,7 +5,7 @@ import { events, methods, RpcErrorCode } from '@abu/protocol';
 import { openStore, type Store } from '../store/store';
 import {
   answerQuestion, beginOperation, completeOperation, currentWait, decideApproval, enterWait, lookupAnswers, lookupApproval, markUncertain,
-  OP_UNDECIDED, pendingItems, resolveOutcome,
+  OP_UNDECIDED, pendingItems, resolveOutcome, waitsForPerson,
 } from './waits';
 
 const scratch = path.join(process.cwd(), '.agent');
@@ -40,6 +40,76 @@ function execute(db: Store): string {
 }
 
 describe('waits', () => {
+  const command = { toolName: 'run_command', inputDigest: 'a'.repeat(64) };
+  const question = { toolName: 'ask_user_question', inputDigest: 'b'.repeat(64) };
+
+  it('recognizes the pending browser action by the saved call during recovery', () => {
+    const db = setup();
+    const inputDigest = 'c'.repeat(64);
+    enterWait(db, { runId: 'r1', conversationId: 'c1', kind: 'approval', toolUseId: 'browser:' + inputDigest,
+      detail: { toolName: 'abu-browser__click', inputDigest } });
+    expect(waitsForPerson(db, 'r1', 'browser')).toBe(true);
+    expect(waitsForPerson(db, 'r1', 'browse')).toBe(false);
+  });
+
+  it('keeps a browser decision bound to the action digest already in its id', () => {
+    const db = setup();
+    const toolName = 'abu-browser__click';
+    const inputDigest = 'd'.repeat(64);
+    const toolUseId = 'browser:' + inputDigest;
+    enterWait(db, { runId: 'r1', conversationId: 'c1', kind: 'approval', toolUseId, detail: { toolName, site: 'example.com' } });
+    expect(waitsForPerson(db, 'r1', 'browser')).toBe(true);
+    decideApproval(db, { approvalId: pendingItems(db, 'r1')[0].id, revision: 0, allow: true, deviceId: 'pc' });
+    expect(lookupApproval(db, 'r1', toolUseId, { toolName, inputDigest })).toEqual({ decision: 'allow' });
+    expect(lookupApproval(db, 'r1', toolUseId, { toolName, inputDigest: 'e'.repeat(64) })).toBeNull();
+    expect(lookupApproval(db, 'r1', toolUseId, { ...command, inputDigest })).toBeNull();
+  });
+
+  it('asks again for an answer saved without a digest and uses the new answer', () => {
+    const db = setup();
+    const detail = { payload: { questions: [{ question: 'Scope?' }] } };
+    const wait = { runId: 'r1', conversationId: 'c1', kind: 'question' as const, toolUseId: 'ask' };
+    enterWait(db, { ...wait, detail });
+    answerQuestion(db, { questionId: pendingItems(db, 'r1')[0].id, revision: 0, answer: 'A', deviceId: 'pc' });
+    expect(lookupAnswers(db, 'r1', 'ask', question)).toBeNull();
+    enterWait(db, { ...wait, detail: { ...question, ...detail } });
+    answerQuestion(db, { questionId: pendingItems(db, 'r1')[0].id, revision: 0, answer: 'B', deviceId: 'pc' });
+    expect(lookupAnswers(db, 'r1', 'ask', question)).toMatchObject({ answers: [{ selected: ['B'] }] });
+  });
+
+  it('replaces a conflicting pending command and binds only the latest decision to its input', () => {
+    const db = setup();
+    const wait = { runId: 'r1', conversationId: 'c1', kind: 'approval' as const, toolUseId: 'call_0' };
+    enterWait(db, { ...wait, detail: { ...command, command: 'rm first' } });
+    const [first] = pendingItems(db, 'r1');
+    const other = { ...command, inputDigest: 'c'.repeat(64) };
+    enterWait(db, { ...wait, detail: { ...other, command: 'rm second' } });
+    expect(pendingItems(db, 'r1')).toMatchObject([{ summary: 'rm second' }]);
+    expect(() => decideApproval(db, { approvalId: first.id, revision: 0, allow: true, deviceId: 'pc' })).toThrow();
+    decideApproval(db, { approvalId: pendingItems(db, 'r1')[0].id, revision: 0, allow: true, deviceId: 'pc' });
+    expect(lookupApproval(db, 'r1', 'call_0', command)).toBeNull();
+    expect(lookupApproval(db, 'r1', 'call_0', { ...other, toolName: 'write_file' })).toBeNull();
+    expect(lookupApproval(db, 'r1', 'call_0', other)).toEqual({ decision: 'allow' });
+  });
+
+  it('replaces a different question but accepts a changed display language for the same arguments', () => {
+    const db = setup();
+    const ask = (inputDigest: string, text: string) => enterWait(db, { runId: 'r1', conversationId: 'c1', kind: 'question',
+      toolUseId: 'ask', detail: { ...question, inputDigest, payload: { questions: [{ question: text }] } } });
+    ask('a'.repeat(64), 'Source?');
+    const [first] = pendingItems(db, 'r1');
+    ask(question.inputDigest, 'Destination?');
+    const [second] = pendingItems(db, 'r1');
+    expect(second.id).not.toBe(first.id);
+    ask(question.inputDigest, 'Destination du fichier ?');
+    expect(pendingItems(db, 'r1')).toEqual([second]);
+    expect(() => answerQuestion(db, { questionId: first.id, revision: 0, answer: 'A', deviceId: 'pc' })).toThrow();
+    answerQuestion(db, { questionId: second.id, revision: 0, answer: 'B', deviceId: 'pc' });
+    expect(lookupAnswers(db, 'r1', 'ask', question)).toMatchObject({ answers: [{ selected: ['B'] }] });
+    expect(lookupAnswers(db, 'r1', 'ask', { ...question, toolName: 'update_memory' })).toBeNull();
+    expect(lookupAnswers(db, 'r1', 'ask', { ...question, inputDigest: 'a'.repeat(64) })).toBeNull();
+  });
+
   it('keeps the local step reason in both run.state and conversations.list', () => {
     const db = setup();
     const reason = 'Read the report outside the task folder';
@@ -64,20 +134,21 @@ describe('waits', () => {
     const input = { questionId: pending[0].id, revision: pending[0].revision, deviceId: 'laptop' };
     expect(() => answerQuestion(db, { ...input, answer })).toThrow(expect.objectContaining({ code: RpcErrorCode.invalidParams }));
     expect(pendingItems(db, 'r1')).toEqual(pending);
-    expect(lookupAnswers(db, 'c1', 'ask')).toBeNull();
+    expect(lookupAnswers(db, 'r1', 'ask', question)).toBeNull();
     answerQuestion(db, { ...input, answer: questions.length === 1 ? 'Inbox' : '[["(skipped)"],["PDF"]]' });
     expect(pendingItems(db, 'r1')).toEqual([]);
   });
 
   it('lets only the first of two devices deciding the same approval revision take effect; the other is told it was handled', () => {
     const db = setup();
-    enterWait(db, { runId: 'r1', conversationId: 'c1', kind: 'approval', toolUseId: 'call-rm', detail: { toolName: 'run_command', command: 'rm -r build' } });
+    enterWait(db, { runId: 'r1', conversationId: 'c1', kind: 'approval', toolUseId: 'call-rm', detail: { ...command, command: 'rm -r build' } });
     const [item] = pendingItems(db, 'r1');
     expect(item).toMatchObject({ kind: 'approval', revision: 0, summary: 'rm -r build' });
     expect(decideApproval(db, { approvalId: item.id, revision: 0, allow: true, deviceId: 'laptop' })).toEqual({ runId: 'r1', conversationId: 'c1' });
     expect(() => decideApproval(db, { approvalId: item.id, revision: 0, allow: false, deviceId: 'desktop' }))
       .toThrow(expect.objectContaining({ code: RpcErrorCode.alreadyHandled }));
-    expect(lookupApproval(db, 'c1', 'call-rm')).toEqual({ decision: 'allow' });
+    expect(lookupApproval(db, 'r1', 'call-rm', command)).toEqual({ decision: 'allow' });
+    expect(lookupApproval(db, 'r1', 'call-rm')).toBeNull();
     expect(() => decideApproval(db, { approvalId: 'missing', revision: 0, allow: true, deviceId: 'laptop' }))
       .toThrow(expect.objectContaining({ code: RpcErrorCode.notFound }));
   });
@@ -85,13 +156,14 @@ describe('waits', () => {
   it('turns an answer into the choices of the question the worker asked', () => {
     const db = setup();
     enterWait(db, { runId: 'r1', conversationId: 'c1', kind: 'question', toolUseId: 'call-ask', detail: {
+      ...question,
       payload: { questions: [{ header: 'Scope', question: 'Which folder?', multiSelect: false, options: [{ label: 'reports' }, { label: 'drafts' }] }] },
     } });
     const [item] = pendingItems(db, 'r1');
     expect(item).toMatchObject({ kind: 'question', summary: 'Which folder?' });
-    expect(lookupAnswers(db, 'c1', 'call-ask')).toBeNull();
+    expect(lookupAnswers(db, 'r1', 'call-ask', question)).toBeNull();
     answerQuestion(db, { questionId: item.id, revision: 0, answer: 'reports', deviceId: 'laptop' });
-    expect(lookupAnswers(db, 'c1', 'call-ask')).toEqual({ answers: [{ header: 'Scope', question: 'Which folder?', selected: ['reports'] }] });
+    expect(lookupAnswers(db, 'r1', 'call-ask', question)).toEqual({ answers: [{ header: 'Scope', question: 'Which folder?', selected: ['reports'] }] });
     expect(() => answerQuestion(db, { questionId: item.id, revision: 0, answer: 'drafts', deviceId: 'desktop' }))
       .toThrow(expect.objectContaining({ code: RpcErrorCode.alreadyHandled }));
     expect(pendingItems(db, 'r1')).toEqual([]);
@@ -104,7 +176,7 @@ describe('waits', () => {
     const [item] = pendingItems(db, 'r1');
     expect(() => decideApproval(db, { approvalId: item.id, revision: 0, allow: true, deviceId: 'desktop' }))
       .toThrow(expect.objectContaining({ code: RpcErrorCode.invalidRequest }));
-    expect(lookupApproval(db, 'c1', 'step')).toBeNull();
+    expect(lookupApproval(db, 'r1', 'step')).toBeNull();
   });
 
   it('keeps one record when the same wait is entered twice', () => {

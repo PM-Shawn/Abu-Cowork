@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { ToolDefinition, ToolExecutionContext, ToolResult } from '@/types';
 import type { ToolInvoker } from '@/core/agent/ports/toolInvoker';
 import type { ToolFileAccess } from '@/core/tools/fileOperation';
@@ -26,6 +27,7 @@ import { manageGoalSpec } from '@/core/goal/manageGoalSpec';
 import type { GoalState } from '@/core/goal/goalTypes';
 import type { DaemonChannel } from '../daemonChannel';
 import { decideApproval, type WaitDetail } from '../waits';
+import { externalInputDigest } from '../externalOps';
 import { createLocalStepTools } from '../localStepTools';
 import { createConnectorTools } from '../connectorTools';
 import { ENV_WORKSPACE, type EnvFiles } from './envFiles';
@@ -67,6 +69,13 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
     : ceiling?.capability === 'safe_tools' ? getSafeRunToolAllowlist()
     : ceiling && 'allowedTools' in ceiling ? ceiling.allowedTools : undefined;
   const owned = new WeakSet<ToolFileAccess>();
+  const invocation = new AsyncLocalStorage<{ toolUseId: string; toolName: string; input: Record<string, unknown> }>();
+
+  function questionIdentity(toolUseId: string) {
+    const call = invocation.getStore();
+    if (call?.toolUseId !== toolUseId) throw new Error('Question requires its invoking tool');
+    return { toolName: call.toolName, inputDigest: externalInputDigest(call.input) };
+  }
   const catalog = new Map<string, ToolDefinition>();
   const search = createWebSearchTool((query, params, context) => {
     if (!context?.toolCallId) throw new Error('Search requires a tool identity');
@@ -161,7 +170,7 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
     const decision = strategy.decideCommand({ command, level: analysis.level, reason: analysis.reason }, analysis.readOnly, 'inside');
     if (decision === 'allow') return { decision: 'allow' };
     if (decision === 'review') {
-      const recorded = await options.daemon.request('approvals.lookup', { toolUseId });
+      const recorded = await options.daemon.request('approvals.lookup', { toolUseId, toolName: name, inputDigest: externalInputDigest(input) });
       if (recorded) return recorded.decision === 'allow' ? { decision: 'allow' } :
         { decision: 'deny', reason: [t.commandConfirm.userCancelled, recorded.reason].filter(Boolean).join(': ') };
       const verdict = await reviewAction({
@@ -207,17 +216,19 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
       const decided = await gate(name, input, toolUseId);
       if (decided.decision === 'deny') return decided.reason;
       if (decided.decision === 'confirm') {
-        const approval = await decideApproval(options.daemon, toolUseId, decided.detail);
+        const approval = await decideApproval(options.daemon, toolUseId, {
+          ...decided.detail, toolName: name, inputDigest: externalInputDigest(input),
+        });
         if (approval.decision === 'deny') {
           const cancelled = getI18n().commandConfirm.userCancelled;
           return approval.reason ? `${cancelled}: ${approval.reason}` : cancelled;
         }
       }
-      const result = await execute(tool, input, context);
+      const result = await invocation.run({ toolUseId, toolName: name, input }, execute, tool, input, context);
       if (name === 'update_memory') memoryRevision++;
       return result;
     },
     toolResultToString,
   };
-  return { invoker, openFileOperation, owns: (files: ToolFileAccess) => owned.has(files) };
+  return { invoker, questionIdentity, openFileOperation, owns: (files: ToolFileAccess) => owned.has(files) };
 }

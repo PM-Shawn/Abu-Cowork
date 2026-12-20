@@ -217,7 +217,8 @@ it.each(['completed', 'retry'] as const)(
       fixture.service.enqueue({ conversationId, source: 'user', message: 'Sign in', hidden: false });
       await until(fixture, stateIs(fixture, conversationId, 'waiting', 'failed', 'finished'));
       expect(runOf(fixture, conversationId), runOf(fixture, conversationId).error ?? undefined).toMatchObject({ state: 'waiting', waiting_for: 'login' });
-      expect(fixture.store.db.prepare("SELECT state FROM external_ops WHERE tool_use_id = 'sign-in'").get()).toEqual({ state: 'started' });
+      expect(fixture.store.db.prepare(`SELECT o.state FROM external_ops o JOIN approvals a USING (run_id, tool_use_id)
+        WHERE o.run_id = ? AND a.state = 'pending'`).all(runOf(fixture, conversationId).id)).toEqual([{ state: 'started' }]);
       await fixture.restart();
       await until(fixture, stateIs(fixture, conversationId, 'waiting', 'failed', 'finished'));
       const runId = runOf(fixture, conversationId).id;

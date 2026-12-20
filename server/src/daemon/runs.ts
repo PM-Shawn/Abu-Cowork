@@ -2371,9 +2371,9 @@ export class RunService {
       }
       case 'approvals.lookup':
         if (params.device) return lookupDeviceApproval(this.store, runId, params.toolUseId as string, params.device as Parameters<typeof lookupDeviceApproval>[3]);
-        return lookupApproval(this.store, conversationId, params.toolUseId as string);
+        return lookupApproval(this.store, runId, params.toolUseId as string, params);
       case 'questions.lookup':
-        return lookupAnswers(this.store, conversationId, params.toolUseId as string);
+        return lookupAnswers(this.store, runId, params.toolUseId as string, params);
       case 'env.exec':
         requireActiveAttempt();
         return this.exec(attempt, environment.handle, params);
@@ -2417,7 +2417,7 @@ export class RunService {
         requireActiveAttempt();
         const detail = params.detail as Record<string, unknown>;
         if (params.kind === 'outcome' && attempt.lateDeviceOutcome
-          && ['completed', 'resolved'].includes(operationState(this.store, String(params.toolUseId)) ?? '')) return { ok: true };
+          && ['completed', 'resolved'].includes(operationState(this.store, runId, String(params.toolUseId)) ?? '')) return { ok: true };
         if (params.kind === 'localStep') {
           const device = this.store.db.prepare('SELECT name FROM devices WHERE id=?').get(String(detail.deviceId));
           if (device) detail.deviceName = device.name;
@@ -2560,7 +2560,7 @@ export class RunService {
     const { runId } = decideApproval(this.store, input);
     if (!input.allow) publishDeviceStepDenied(this.store, this.options.events(), input.approvalId);
     const wait = this.attempts.get(runId)?.browserWait;
-    if (wait && lookupApproval(this.store, this.run(runId).conversation_id, wait.toolUseId)?.decision === 'deny') {
+    if (wait && lookupApproval(this.store, runId, wait.toolUseId)?.decision === 'deny') {
       wait.closeDisplay();
     }
     this.afterAnswer(runId);
@@ -2862,7 +2862,7 @@ export class RunService {
       const texts = this.startedRecoveryTexts(run);
       const decision = decideInterruptedTurn({
         state: saved.state,
-        operation: (toolUseId) => operationState(this.store, toolUseId),
+        operation: (toolUseId) => operationState(this.store, run.id, toolUseId),
         waiting: (toolUseId) => waitsForPerson(this.store, run.id, toolUseId),
         closedBrowserPage: toolUseId => closedCalls.has(toolUseId) ? texts.browserPageClosed : undefined,
         commandOutput: (toolUseId) => readCommandLog(commandOutputPath(this.store.dataDir, run.conversation_id, toolUseId)),

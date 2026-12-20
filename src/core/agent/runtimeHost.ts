@@ -23,6 +23,10 @@ export interface RuntimeHostTransport {
   drain(): Promise<void>;
 }
 
+export function isCloudToolUseId(id: unknown): id is string {
+  return typeof id === 'string' && /^abu_[a-f0-9]{36}$/.test(id);
+}
+
 /** One trusted execution scope, installed before input preparation begins. */
 export interface RuntimeHost {
   /** A null key means this task uses global memory only. */
@@ -39,6 +43,7 @@ export interface RuntimeHost {
   readonly continuation?: RuntimeLoopContinuation;
   readonly delegation?: RuntimeDelegatePort;
   readonly modelIdentity?: RuntimeModelIdentity;
+  readonly toolUseId?: (assistantMessageId: string, index: number, providerId: string, agentRunId?: string) => string;
   readonly commandExecution?: { readonly commandIds: true };
   openFileOperation(toolName: string, input: Record<string, unknown>, context?: ToolExecutionContext): Promise<ToolFileAccess>;
 }

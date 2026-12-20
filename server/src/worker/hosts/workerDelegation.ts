@@ -1,8 +1,8 @@
-import { createHash } from 'node:crypto';
+import { legacyExpertTurn, scopedId } from '../toolUseId';
 import type { SettingsState } from '@/stores/settingsStore';
 import type { ToolDefinition, ToolExecutionContext } from '@/types';
 import { z } from 'zod';
-import type { RuntimeHost } from '@/core/agent/runtimeHost';
+import { isCloudToolUseId, type RuntimeHost } from '@/core/agent/runtimeHost';
 import type { OrchestrationResources } from '@/core/agent/orchestrationResources';
 import type { RouteResult } from '@/core/agent/orchestratorCore';
 import { agentToolPolicyForRoute, checkAgentToolCall } from '@/core/agent/agentToolPolicy';
@@ -34,9 +34,6 @@ export const delegateDefinition: Omit<ToolDefinition, 'execute'> = {
   externalEffect: 'none', location: 'server', isConcurrencySafe: false,
 };
 
-/** Provider tool ids are local to a model turn. The daemon needs an id scoped to the whole run. */
-function scopedId(...parts: string[]) { return createHash('sha256').update(JSON.stringify(parts)).digest('hex'); }
-
 export function createWorkerDelegate(host: RuntimeHost, continuation: Awaited<ReturnType<typeof createNodeContinuation>>,
   resources: OrchestrationResources, route: RouteResult, settings: SettingsState, env: EnvFiles): ToolDefinition['execute'] {
   return async (input, context?: ToolExecutionContext) => {
@@ -56,6 +53,7 @@ export function createWorkerDelegate(host: RuntimeHost, continuation: Awaited<Re
     if (!parent) throw new Error('Expert delegation requires the current conversation');
     const agentRunId = scopedId(host.runId, context.assistantMessageId, context.toolCallId);
     const child = continuation.subagent(agentRunId, context.toolCallId);
+    const legacy = legacyExpertTurn(child.restored);
     const signal = context.abortSignal ?? host.signal;
     const userTurn = await materializeDelegatedUserTurn({ conversationId: host.conversationId, loopId: host.runId, signal });
     const execution = ctx.executionPort.getExecutionByLoopId(host.runId);
@@ -66,6 +64,7 @@ export function createWorkerDelegate(host: RuntimeHost, continuation: Awaited<Re
     const role = agentToolPolicyForRoute(route);
     const offered = new Set(context.offeredToolNames);
     const result = await runSubagentLoop({
+      toolUseId: host.toolUseId,
       agent, task, context: parsed.data.context, agentRunId, signal, authorizationScopeId: host.runId,
       parentConversationId: host.conversationId, parentLoopId: host.runId, parentUserMessageId: userTurn.origin.messageId,
       delegatedUserTurn: userTurn, parentConversationSummary: extractParentConversationSummary(parent.messages),
@@ -79,12 +78,15 @@ export function createWorkerDelegate(host: RuntimeHost, continuation: Awaited<Re
         if (!childContext?.toolCallId || !childContext.assistantMessageId) throw new Error('Expert tool identity is unavailable');
         const blocked = role && checkAgentToolCall(role, name, input);
         if (blocked) return Promise.resolve(blocked);
-        return host.toolInvoker.executeAnyTool(name, input, confirm, permission,
-          { ...childContext, toolCallId: scopedId(agentRunId, childContext.assistantMessageId, childContext.toolCallId) });
+        const id = childContext.toolCallId;
+        const scoped = legacy?.assistantMessageId === childContext.assistantMessageId || !isCloudToolUseId(id);
+        return host.toolInvoker.executeAnyTool(name, input, confirm, permission, scoped
+          ? { ...childContext, toolCallId: scopedId(agentRunId, childContext.assistantMessageId, id) } : childContext);
       } },
       onProgress(event) {
         if (event.type !== 'tool-start' && event.type !== 'tool-end') return;
-        const id = scopedId(agentRunId, event.id);
+        const scoped = legacy?.calls.some(call => call.id === event.id) || !isCloudToolUseId(event.id);
+        const id = scoped ? scopedId(agentRunId, event.id) : event.id;
         if (event.type === 'tool-start') router.addChildStepToDelegate(host.runId, parentStep.id,
           { toolCallId: id, toolName: event.toolName, toolInput: event.toolInput }, id);
         else router.completeChildStep(host.runId, parentStep.id, id, event.result, event.error, event.resultContent);

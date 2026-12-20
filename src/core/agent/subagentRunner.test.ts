@@ -446,6 +446,7 @@ describe('subagentRunner', () => {
       ]);
       expect(SUBAGENT_LOOP_OPTIONS_INTENTIONALLY_LOCAL_FIELDS).toEqual([
         'modelIdentity',
+        'toolUseId',
         'continuation',
         'operationOwner',
         'signal',

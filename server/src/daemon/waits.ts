@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { isBrowserToolName } from '@/core/permissions/browserToolPolicy';
 import { RpcErrorCode } from '@abu/protocol';
 import { WORKER_ERROR_CODES, type WaitKind } from '@abu/protocol/worker';
 import type { JSONType } from 'zod';
@@ -66,8 +68,27 @@ interface OpRow {
   resolution: 'completed' | 'retry' | 'stop' | null; revision: number; started_at: number; reminded_at: number | null;
 }
 
+function matchesCall(toolUseId: string, detail: Record<string, unknown>, call: Record<string, unknown>): boolean {
+  if (typeof call.inputDigest !== 'string' || typeof call.toolName !== 'string' || detail.toolName !== call.toolName) return false;
+  // Browser approvals include the frame, origins and uploaded files in the id itself.
+  if (isBrowserToolName(call.toolName)) return toolUseId.endsWith(':' + call.inputDigest);
+  return detail.inputDigest === call.inputDigest;
+}
+
+function keepPending(store: Store, table: 'approvals' | 'questions', runId: string, toolUseId: string, detail: Record<string, unknown>) {
+  const column = table === 'approvals' ? 'detail' : 'prompt';
+  const row = store.db.prepare(`SELECT id, ${column} AS content FROM ${table} WHERE run_id = ? AND tool_use_id = ? AND state = 'pending'`)
+    .get(runId, toolUseId) as { id: string; content: string } | undefined;
+  if (!row) return false;
+  const saved = JSON.parse(row.content) as Record<string, unknown>;
+  if (saved.kind === detail.kind && saved.command === detail.command
+    && (matchesCall(toolUseId, saved, detail) || isDeepStrictEqual(saved, detail))) return true;
+  store.db.prepare(`UPDATE ${table} SET state = 'cancelled', revision = revision + 1 WHERE id = ?`).run(row.id);
+  return false;
+}
+
 /**
- * Records the wait a worker entered; entering the same wait again keeps the first record.
+ * A changed request gets a new id so a reply to the old display cannot settle it.
  * An outcome wait turns the tool use's started operation into an uncertain one. A step
  * on a computer removes its started operation: the request never reached the computer,
  * so it runs once the computer can take it.
@@ -80,8 +101,7 @@ export function enterWait(store: Store, input: { runId: string; conversationId: 
         WHERE run_id = ? AND tool_use_id = ? AND state IN ('started', 'uncertain')`).run(input.runId, input.toolUseId);
       if (changed.changes === 0) throw new WorkerRequestFailure(-32602, 'No started operation for this outcome');
     } else if (input.kind === 'question') {
-      const existing = store.db.prepare("SELECT id FROM questions WHERE run_id = ? AND tool_use_id = ? AND state = 'pending'").get(input.runId, input.toolUseId);
-      if (!existing) {
+      if (!keepPending(store, 'questions', input.runId, input.toolUseId, input.detail)) {
         store.db.prepare(`INSERT INTO questions (id, run_id, conversation_id, tool_use_id, prompt, revision, state, created_at)
           VALUES (?, ?, ?, ?, ?, 0, 'pending', ?)`).run(randomUUID(), input.runId, input.conversationId, input.toolUseId, JSON.stringify(input.detail), now);
       }
@@ -89,9 +109,8 @@ export function enterWait(store: Store, input: { runId: string; conversationId: 
       if (input.kind === 'localStep' || (input.kind === 'approval' && input.detail.deviceId && input.detail.argsSha256)) {
         store.db.prepare("DELETE FROM external_ops WHERE run_id = ? AND tool_use_id = ? AND state = 'started'").run(input.runId, input.toolUseId);
       }
-      const existing = store.db.prepare("SELECT id FROM approvals WHERE run_id = ? AND tool_use_id = ? AND state = 'pending'").get(input.runId, input.toolUseId);
-      if (!existing) {
-        const detail = { ...input.detail, kind: input.kind };
+      const detail = { ...input.detail, kind: input.kind };
+      if (!keepPending(store, 'approvals', input.runId, input.toolUseId, detail)) {
         store.db.prepare(`INSERT INTO approvals (id, run_id, conversation_id, tool_use_id, summary, detail, revision, state, created_at)
           VALUES (?, ?, ?, ?, ?, ?, 0, 'pending', ?)`).run(randomUUID(), input.runId, input.conversationId, input.toolUseId,
           waitSummary(input.kind, input.detail), JSON.stringify(detail), now);
@@ -101,16 +120,22 @@ export function enterWait(store: Store, input: { runId: string; conversationId: 
   });
 }
 
-export function lookupApproval(store: Store, conversationId: string, toolUseId: string): { decision: 'allow' | 'deny' } | null {
-  const row = store.db.prepare(`SELECT state FROM approvals WHERE conversation_id = ? AND tool_use_id = ? AND state IN ('allowed', 'denied')
-    ORDER BY created_at DESC LIMIT 1`).get(conversationId, toolUseId) as { state: 'allowed' | 'denied' } | undefined;
-  return row ? { decision: row.state === 'allowed' ? 'allow' : 'deny' } : null;
+export function lookupApproval(store: Store, runId: string, toolUseId: string, call?: Record<string, unknown>): { decision: 'allow' | 'deny' } | null {
+  const row = store.db.prepare(`SELECT state, detail FROM approvals WHERE run_id = ? AND tool_use_id = ?
+    ORDER BY rowid DESC LIMIT 1`).get(runId, toolUseId) as { state: string; detail: string } | undefined;
+  if (!row || (row.state !== 'allowed' && row.state !== 'denied')) return null;
+  const detail = JSON.parse(row.detail) as Record<string, unknown>;
+  if (detail.kind === 'approval') {
+    if (!call || !matchesCall(toolUseId, detail, call)) return null;
+  } else if (!['login', 'verification', 'payment'].includes(String(detail.kind)) || call?.toolName !== undefined) return null;
+  return { decision: row.state === 'allowed' ? 'allow' : 'deny' };
 }
 
-export function lookupAnswers(store: Store, conversationId: string, toolUseId: string): { answers: unknown[] } | null {
-  const row = store.db.prepare(`SELECT answer FROM questions WHERE conversation_id = ? AND tool_use_id = ? AND state = 'answered'
-    ORDER BY created_at DESC LIMIT 1`).get(conversationId, toolUseId) as { answer: string } | undefined;
-  return row ? { answers: JSON.parse(row.answer) as unknown[] } : null;
+export function lookupAnswers(store: Store, runId: string, toolUseId: string, call: Record<string, unknown>): { answers: unknown[] } | null {
+  const row = store.db.prepare(`SELECT state, prompt, answer FROM questions WHERE run_id = ? AND tool_use_id = ?
+    ORDER BY rowid DESC LIMIT 1`).get(runId, toolUseId) as { state: string; prompt: string; answer: string } | undefined;
+  if (row?.state !== 'answered' || !matchesCall(toolUseId, JSON.parse(row.prompt), call)) return null;
+  return { answers: JSON.parse(row.answer) as unknown[] };
 }
 
 /** Everything the run waits on, oldest first. */
@@ -118,6 +143,7 @@ export function pendingItems(store: Store, runId: string): PendingItem[] {
   const approvals = (store.db.prepare("SELECT * FROM approvals WHERE run_id = ? AND state = 'pending'").all(runId) as unknown as ApprovalRow[])
     .map((row): PendingItem => {
       const detail = JSON.parse(row.detail) as PendingItem['detail'];
+      delete detail.inputDigest;
       return {
         kind: detail.kind as WaitKind, id: row.id, runId: row.run_id, conversationId: row.conversation_id, revision: row.revision,
         detail, summary: row.summary, createdAt: row.created_at, remindedAt: row.reminded_at, rereminded: row.rereminded_at !== null,
@@ -126,6 +152,7 @@ export function pendingItems(store: Store, runId: string): PendingItem[] {
   const questions = (store.db.prepare("SELECT * FROM questions WHERE run_id = ? AND state = 'pending'").all(runId) as unknown as QuestionRow[])
     .map((row): PendingItem => {
       const detail = JSON.parse(row.prompt) as PendingItem['detail'];
+      delete detail.inputDigest;
       return {
         kind: 'question', id: row.id, runId: row.run_id, conversationId: row.conversation_id, revision: row.revision,
         detail, summary: waitSummary('question', detail), createdAt: row.created_at, remindedAt: row.reminded_at, rereminded: row.rereminded_at !== null,
@@ -153,8 +180,10 @@ export function currentWait(store: Store, runId: string) {
 
 /** Whether the tool use has an approval, a question or another step of the person still open. */
 export function waitsForPerson(store: Store, runId: string, toolUseId: string): boolean {
-  return ['approvals', 'questions'].some((table) => store.db.prepare(`SELECT 1 FROM ${table} WHERE run_id = ? AND tool_use_id = ? AND state = 'pending'`)
-    .get(runId, toolUseId) !== undefined);
+  return store.db.prepare(`SELECT 1 FROM approvals WHERE run_id = ? AND state = 'pending'
+    AND (tool_use_id = ? OR (json_extract(detail, '$.kind') = 'approval' AND tool_use_id = ? || ':' || substr(tool_use_id, -64)
+      AND substr(tool_use_id, -64) NOT GLOB '*[^0-9a-f]*'))`).get(runId, toolUseId, toolUseId) !== undefined
+    || store.db.prepare("SELECT 1 FROM questions WHERE run_id = ? AND tool_use_id = ? AND state = 'pending'").get(runId, toolUseId) !== undefined;
 }
 
 /** Pending approvals and questions of every waiting run that still need their second notice. */
@@ -259,7 +288,7 @@ export function beginOperation(store: Store, input: {
         VALUES (?, ?, ?, ?, ?, ?, ?, 'started', 0, ?)`).run(opId, input.runId, input.conversationId, input.toolUseId, input.toolName, input.inputDigest, input.userText, store.now());
       return { kind: 'execute', opId };
     }
-    if (row.conversation_id !== input.conversationId || row.input_digest !== input.inputDigest) {
+    if (row.run_id !== input.runId || row.conversation_id !== input.conversationId || row.tool_name !== input.toolName || row.input_digest !== input.inputDigest) {
       throw new WorkerRequestFailure(-32602, 'This tool use was recorded with another input');
     }
     if (row.state === 'completed') return { kind: 'completed', ...storedResult(JSON.parse(row.result!) as unknown) };
@@ -297,8 +326,8 @@ export function startedOperations(store: Store, runId: string): Array<{ id: stri
     .map((row) => ({ id: row.id, toolUseId: row.tool_use_id }));
 }
 
-export function operationState(store: Store, toolUseId: string): OpRow['state'] | undefined {
-  const row = store.db.prepare('SELECT state FROM external_ops WHERE tool_use_id = ?').get(toolUseId) as { state: OpRow['state'] } | undefined;
+export function operationState(store: Store, runId: string, toolUseId: string): OpRow['state'] | undefined {
+  const row = store.db.prepare('SELECT state FROM external_ops WHERE run_id = ? AND tool_use_id = ?').get(runId, toolUseId) as { state: OpRow['state'] } | undefined;
   return row?.state;
 }
 

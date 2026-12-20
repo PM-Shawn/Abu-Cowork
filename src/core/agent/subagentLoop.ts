@@ -43,6 +43,7 @@ import { probeContextWindow } from '../llm/contextWindowProbe';
 import { localServerKind } from '../llm/localProvider';
 import { adapterKindFor, usageProtocolFor } from '../llm/adapterKind';
 import { assertRuntimeModelIdentity, type RuntimeModelIdentity } from './runtimeModelIdentity';
+import type { RuntimeHost } from './runtimeHost';
 import { promptTokensOf } from '../llm/usageAccounting';
 import { applyDeclaredCapabilities } from '../llm/applyDeclaredCapabilities';
 import { resolveModelProfile } from '../llm/modelProfile';
@@ -522,6 +523,7 @@ export function buildSubagentMcpPreflightFailure(
 
 export interface SubagentLoopOptions {
   modelIdentity?: RuntimeModelIdentity;
+  toolUseId?: RuntimeHost['toolUseId'];
   continuation?: SubagentLoopContinuation;
   operationOwner?: import('../tools/operationAuthorization').ToolOperationOwner;
   teamApprovalDispatch?: { id: string; fingerprint: string };
@@ -1312,14 +1314,17 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
           case 'thinking':
             sawThinking = true;
             break;
-          case 'tool_use':
+          case 'tool_use': {
+            const id = options.toolUseId
+              ? options.toolUseId(assistantMessageId, collectedToolCalls.length, event.id, options.agentRunId) : event.id;
             collectedToolCalls.push({
-              id: event.id,
+              id,
               name: event.name,
               input: event.input,
             });
-            onProgress?.({ type: 'tool-start', id: event.id, toolName: event.name, toolInput: event.input });
+            onProgress?.({ type: 'tool-start', id, toolName: event.name, toolInput: event.input });
             break;
+          }
           case 'malformed_tool_call':
             malformedToolCallSeen = true;
             break;
@@ -1548,6 +1553,7 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
         role: 'assistant',
         content: turnText,
         timestamp: Date.now(),
+        ...(options.toolUseId && { cloudToolIds: true as const }),
         toolCalls: collectedToolCalls.map((tc) => ({
           id: tc.id,
           name: tc.name,

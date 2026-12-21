@@ -271,7 +271,7 @@ describe('WorkspaceFileTree file operations', () => {
       await chooseFromRowMenu(user, NOTES, copy.delete);
 
       expect(await screen.findByText(copy.confirmDelete)).toBeInTheDocument();
-      expect(invoke).not.toHaveBeenCalled();
+      expect(invoke).not.toHaveBeenCalledWith('move_to_trash', expect.anything());
 
       // The question takes no pointer press for a moment after it appears: it has been read. The
       // same goes for every press on its buttons in this file.
@@ -279,7 +279,7 @@ describe('WorkspaceFileTree file operations', () => {
       await user.click(screen.getByRole('button', { name: 'Cancel' }));
 
       await waitFor(() => expect(screen.queryByText(copy.confirmDelete)).not.toBeInTheDocument());
-      expect(invoke).not.toHaveBeenCalled();
+      expect(invoke).not.toHaveBeenCalledWith('move_to_trash', expect.anything());
       expect(closePreviewTabsForPath).not.toHaveBeenCalled();
       expect(row(NOTES)).toBeInTheDocument();
     });

@@ -67,7 +67,7 @@ export function workerMemoryTools(daemon: Pick<DaemonChannel, 'request'>): ToolD
           return result;
         }
         const t = getI18n().toolResult.memory;
-        let target: string | undefined;
+        const action = input.action === 'edit' || input.action === 'delete' || input.action === 'clear' ? input.action : 'add';
         for (let attempt = 0; attempt < 3; attempt++) {
           const staged: Parameters<StageMemoryChange>[] = [];
           const result = await tool.execute({ ...input, workspace: undefined }, {
@@ -75,18 +75,20 @@ export function workerMemoryTools(daemon: Pick<DaemonChannel, 'request'>): ToolD
           });
           if (!staged.length) return result;
           const changes = staged.map(([file, content, previous]) => {
-            const sha256 = previous === null ? null : previous.sha256;
-            if (sha256 === undefined) throw new Error('Missing memory digest');
-            return { path: relative(file), content, sha256 };
+            const path = relative(file);
+            if (previous === null) {
+              if (content === null) throw new Error('Missing memory confirmation');
+              return { path, content, sha256: null };
+            }
+            const { sha256, identity } = previous;
+            if (!sha256 || !identity) throw new Error('Missing memory confirmation');
+            return { path, content, sha256, identity };
           });
-          if (input.action === 'edit' || input.action === 'delete') {
-            target ??= changes[0].path;
-            if (target !== changes[0].path) return format(t.errFilenameNotFound, { filename: String(input.filename) });
-          }
-          const { committed } = await daemon.request('memory.commit', { changes });
+          const { committed } = await daemon.request('memory.commit', { changes, action });
           // A parallel scan can cache the files as they were before the commit.
           _resetScanCache();
           if (committed) return result;
+          if (action !== 'add') break;
         }
         return format(t.memoryUpdateError, { error: t.memoryConflict });
       });

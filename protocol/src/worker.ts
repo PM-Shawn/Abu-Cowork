@@ -112,6 +112,28 @@ const storageState = z.strictObject({
 });
 const snapshot = z.strictObject({ state: storageState });
 
+const memoryChange = z.union([
+  z.strictObject({ path: id, sha256: z.null(), content: z.string() }),
+  z.strictObject({ path: id, sha256, identity: sha256, content: z.string().nullable() }),
+]);
+const memoryCommit = z.strictObject({
+  action: z.enum(['delete', 'clear', 'edit', 'add']),
+  changes: z.array(memoryChange).min(1),
+}).refine(({ action, changes }) => {
+  const [first, second] = changes;
+  if (!first) return false;
+  const directory = (path: string) => path.slice(0, path.lastIndexOf('/') + 1);
+  const scope = directory(first.path);
+  if (changes.some(change => directory(change.path) !== scope)
+    || new Set(changes.map(change => change.path)).size !== changes.length) return false;
+  if (action === 'delete') return changes.length === 1 && first.content === null;
+  if (action === 'clear') return changes.every(change => change.content === null);
+  // A write can remove one file for a capacity eviction or a private rename.
+  if (changes.length > 2 || first.content === null || (second && second.content !== null)) return false;
+  if (action === 'add') return first.sha256 === null;
+  return first.sha256 !== null || changes.length === 2;
+});
+
 /** Requests the daemon sends to a worker. */
 export const workerMethods = {
   'worker.watch': { params: z.strictObject({ watching: z.boolean() }), result: watchResult },
@@ -146,10 +168,9 @@ export const daemonMethods = {
       })).max(searchLimits.maxResults) }),
     ]),
   },
+  'memory.epoch': { params: z.strictObject({}), result: z.string() },
   'memory.commit': {
-    params: z.strictObject({
-      changes: z.array(z.strictObject({ path: id, sha256: sha256.nullable(), content: z.string().nullable() })).min(1),
-    }),
+    params: memoryCommit,
     result: z.strictObject({ committed: z.boolean() }),
   },
   'memory.touch': {

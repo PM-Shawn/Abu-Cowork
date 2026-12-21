@@ -1,32 +1,56 @@
 import { vi } from 'vitest';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { dirname, join, resolve } from 'node:path';
+import { homeDir } from '@tauri-apps/api/path';
 import { invoke } from '@tauri-apps/api/core';
-import { exists, readDir, readTextFile, remove } from '@tauri-apps/plugin-fs';
-import { getParentDir, getBaseName } from '@/utils/pathUtils';
+import { exists, readDir, readTextFile } from '@tauri-apps/plugin-fs';
+import { _resetCachedHome } from '@/core/memdir/paths';
 
-export function memoryFiles() {
-  const files = new Map<string, string>();
-  vi.useFakeTimers({ now: 1700000000000 });
-  vi.spyOn(Math, 'random').mockReturnValue(0.5);
-  vi.mocked(exists).mockImplementation(async path => files.has(String(path)));
-  vi.mocked(readDir).mockImplementation(async dir => [...files.keys()]
-    .filter(path => getParentDir(path) === dir)
-    .map(path => ({ name: getBaseName(path), isDirectory: false, isFile: true, isSymlink: false })));
-  vi.mocked(readTextFile).mockImplementation(async path => {
-    const raw = files.get(String(path));
-    if (raw === undefined) throw Object.assign(new Error('ENOENT: no such file or directory'), { code: 'ENOENT' });
-    return raw;
-  });
-  vi.mocked(remove).mockImplementation(async path => { files.delete(String(path)); });
-  vi.mocked(invoke).mockImplementation(async (command, args) => {
-    if (command !== 'atomic_write_text') throw new Error(command);
-    const { path, content } = args as { path: string; content: string };
-    files.set(path, content);
-  });
-  return files;
-}
+const { createProjectHost } = createRequire(import.meta.url)('../../electron/projectHost.cjs');
 
-export function resetMemoryFiles() {
-  vi.useRealTimers();
-  vi.restoreAllMocks();
-  for (const operation of [exists, readDir, readTextFile, remove, invoke]) vi.mocked(operation).mockReset();
+/** Use a separate desktop home and the actual privileged memory handlers for each test. */
+export async function memoryFiles() {
+  const originalInvoke = vi.mocked(invoke).getMockImplementation()!;
+  const originalHome = vi.mocked(homeDir).getMockImplementation()!;
+  vi.useFakeTimers({ now: 1700000000000, toFake: ['Date'] });
+  mkdirSync(resolve('.agent'), { recursive: true });
+  const home = mkdtempSync(resolve('.agent/memory-files-'));
+  vi.mocked(homeDir).mockResolvedValue(home);
+  _resetCachedHome();
+  const host = createProjectHost({ home, appDataDir: home });
+  await host.start([]);
+  vi.mocked(exists).mockImplementation(async path => existsSync(path));
+  vi.mocked(readDir).mockImplementation(async dir => readdirSync(dir, { withFileTypes: true }).map(entry => ({
+    name: entry.name, isDirectory: entry.isDirectory(), isFile: entry.isFile(), isSymlink: entry.isSymbolicLink(),
+  })));
+  vi.mocked(readTextFile).mockImplementation(async path => readFileSync(path, 'utf8'));
+  vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+    if (cmd === 'project_prepare') return host.prepare((args as { workspacePath: string }).workspacePath, args);
+    if (cmd === 'project_delete') return host.delete(args);
+    if (cmd === 'project_private') return host.makePrivate(args);
+    return host.memory(cmd, args);
+  });
+  function keys() {
+    return readdirSync(home, { recursive: true, encoding: 'utf8' }).filter(name => /\.md$/i.test(name))
+      .map(name => join(home, name).replaceAll('\\', '/')).sort();
+  }
+  return {
+    keys,
+    has: existsSync,
+    get: (path: string) => readFileSync(path, 'utf8'),
+    set(path: string, text: string) {
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, text);
+    },
+    snapshot: () => keys().map(path => [path, readFileSync(path, 'utf8')]),
+    dispose() {
+      vi.useRealTimers();
+      vi.mocked(invoke).mockImplementation(originalInvoke);
+      vi.mocked(homeDir).mockImplementation(originalHome);
+      for (const operation of [exists, readDir, readTextFile]) vi.mocked(operation).mockReset();
+      _resetCachedHome();
+      rmSync(home, { recursive: true, force: true });
+    },
+  };
 }

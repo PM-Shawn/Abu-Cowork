@@ -7,6 +7,7 @@ import { APPROVAL_TITLE, approvalProbe, closingWindow, keepClosingLayersOnScreen
 import { DesignSystemProvider } from '@/components/ds/provider';
 import type { MemoryHeader, MemoryType } from '@/core/memdir/types';
 import { format, getI18n, initLanguage } from '@/i18n';
+import { useToastStore } from '@/stores/toastStore';
 import MemoryViewModal from './MemoryViewModal';
 
 // Every call the window makes to the memory files, in the order it makes it.
@@ -14,12 +15,16 @@ const h = vi.hoisted(() => ({
   log: [] as string[],
   scanMemoryFiles: vi.fn(),
   readMemoryFile: vi.fn(),
+  confirmMemory: vi.fn(),
   deleteMemory: vi.fn(),
   clearAllMemories: vi.fn(),
 }));
 
 vi.mock('@/core/memdir/scan', () => ({ scanMemoryFiles: h.scanMemoryFiles, readMemoryFile: h.readMemoryFile }));
-vi.mock('@/core/memdir/write', () => ({ deleteMemory: h.deleteMemory, clearAllMemories: h.clearAllMemories }));
+vi.mock('@/core/memdir/write', () => ({
+  confirmMemory: h.confirmMemory,
+  deleteMemory: h.deleteMemory, clearAllMemories: h.clearAllMemories, snapshotMemories: h.scanMemoryFiles,
+}));
 
 const render = (ui: ReactElement) => renderBare(ui, { wrapper: DesignSystemProvider });
 const t = () => getI18n();
@@ -83,6 +88,7 @@ const ui = {
   closeButton: () => screen.getAllByRole('button', { name: t().common.close })[0],
   question: () => screen.queryByRole('alertdialog'),
   answer: async (name: string) => {
+    await settle();
     fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name }));
     await settle();
   },
@@ -131,6 +137,7 @@ beforeEach(() => {
     h.log.push(`read ${filePath}`);
     return { header: stored.find((header) => header.filePath === filePath), content: `Body of ${filePath}` };
   });
+  h.confirmMemory.mockReset().mockImplementation(async (filename: string) => ({ filename, identity: 'first', digest: 'before' }));
   h.deleteMemory.mockReset().mockImplementation(async (filename: string, workspacePath: string | null) => {
     h.log.push(`delete ${filename} ${String(workspacePath)}`);
     stored = stored.filter((header) => header.filename !== filename);
@@ -194,11 +201,15 @@ describe('MemoryViewModal', () => {
       expect(ui.clearButton()).not.toBeInTheDocument();
     });
 
-    it('shows the empty list when the scan fails', async () => {
+    it('reports a scan failure without presenting an empty folder', async () => {
+      const notify = vi.spyOn(useToastStore.getState(), 'addToast').mockImplementation(() => {});
       h.scanMemoryFiles.mockRejectedValue(new Error('fake scan failure'));
       await open();
 
-      expect(screen.getByText(t().panel.memoryEmpty)).toBeInTheDocument();
+      expect(screen.queryByText(t().panel.memoryEmpty)).toBeNull();
+      expect(ui.clearButton()).toBeNull();
+      expect(notify).toHaveBeenCalledExactlyOnceWith({ type: 'error', title: t().toolResult.recall.memoryReadFailed });
+      notify.mockRestore();
     });
 
     it('scans again each time it opens', async () => {
@@ -260,6 +271,7 @@ describe('MemoryViewModal', () => {
       h.log.length = 0;
 
       fireEvent.click(ui.deleteButton());
+      await settle();
       const question = ui.question()!;
       expect(question).toHaveTextContent(t().memory.deleteTitle);
       expect(question).toHaveTextContent(PNPM.name);
@@ -290,19 +302,62 @@ describe('MemoryViewModal', () => {
       fireEvent.click(ui.deleteButton());
       await ui.answer(t().common.delete);
 
-      expect(h.deleteMemory).toHaveBeenCalledWith(TEA.filename, null);
+      expect(h.deleteMemory).toHaveBeenCalledWith(TEA.filename, null, false, {
+        filename: TEA.filename, identity: 'first', digest: 'before',
+      });
       expect(h.scanMemoryFiles).toHaveBeenLastCalledWith(null);
     });
 
+    it('retains the identity and digest from before the question when a file is replaced', async () => {
+      const notify = vi.spyOn(useToastStore.getState(), 'addToast').mockImplementation(() => {});
+      await open();
+      await ui.expand(PNPM);
+      fireEvent.click(ui.deleteButton());
+      await settle();
+      expect(ui.question()).toHaveTextContent(PNPM.name);
+      expect(h.confirmMemory).toHaveBeenCalledExactlyOnceWith(PNPM.filename, FOLDER);
+      stored = [{ ...PNPM, description: 'Replacement' }];
+      h.deleteMemory.mockRejectedValueOnce(new Error('File replaced'));
+      await ui.answer(t().common.delete);
+      expect(h.confirmMemory).toHaveBeenCalledTimes(1);
+      expect(h.deleteMemory).toHaveBeenCalledExactlyOnceWith(PNPM.filename, FOLDER, false, {
+        filename: PNPM.filename, identity: 'first', digest: 'before',
+      });
+      expect(notify).toHaveBeenCalledExactlyOnceWith({ type: 'error', title: t().memory.deleteFailed });
+      expect(ui.names()).toEqual([PNPM.name]);
+    });
+
+    it('does not ask after the window closes during the identity check', async () => {
+      const { close } = await open();
+      const read = held<void>();
+      h.confirmMemory.mockImplementationOnce(async () => {
+        await read.promise;
+        return { filename: PNPM.filename, identity: 'first', digest: 'before' };
+      });
+      await ui.expand(PNPM);
+      fireEvent.click(ui.deleteButton());
+      expect(ui.question()).not.toBeInTheDocument();
+      close();
+      read.resolve();
+      await settle();
+      expect(ui.question()).not.toBeInTheDocument();
+      expect(h.deleteMemory).not.toHaveBeenCalled();
+    });
+
     it('keeps the list when the delete fails', async () => {
+      const notify = vi.spyOn(useToastStore.getState(), 'addToast').mockImplementation(() => {});
       h.deleteMemory.mockRejectedValue(new Error('fake delete failure'));
       await open();
       await ui.expand(PNPM);
 
       fireEvent.click(ui.deleteButton());
+      stored = [PNPM];
       await ui.answer(t().common.delete);
 
-      expect(ui.names()).toHaveLength(4);
+      expect(notify).toHaveBeenCalledExactlyOnceWith({ type: 'error', title: t().memory.deleteFailed });
+      expect(JSON.stringify(notify.mock.calls)).not.toMatch(/fake|pnpm/i);
+      expect(ui.names()).toEqual([PNPM.name]);
+      notify.mockRestore();
     });
   });
 
@@ -319,7 +374,7 @@ describe('MemoryViewModal', () => {
 
       await ui.answer(t().panel.memoryClearConfirm);
 
-      expect(h.log).toEqual([`scan ${FOLDER}`, `clear ${FOLDER}`]);
+      expect(h.log).toEqual([`scan ${FOLDER}`, `clear ${FOLDER}`, `scan ${FOLDER}`]);
       expect(screen.getByText(t().panel.memoryEmpty)).toBeInTheDocument();
       expect(ui.clearButton()).not.toBeInTheDocument();
       expect(ui.question()).not.toBeInTheDocument();
@@ -342,17 +397,22 @@ describe('MemoryViewModal', () => {
       expect(ui.question()).toHaveTextContent(t().sidebar.personalMemoryClearMessage);
       await ui.answer(t().panel.memoryClearConfirm);
 
-      expect(h.clearAllMemories).toHaveBeenCalledWith(null);
+      expect(h.clearAllMemories).toHaveBeenCalledWith(null, expect.arrayContaining([TEA]));
     });
 
     it('keeps the list when clearing fails', async () => {
+      const notify = vi.spyOn(useToastStore.getState(), 'addToast').mockImplementation(() => {});
       h.clearAllMemories.mockRejectedValue(new Error('fake clear failure'));
       await open();
 
       await ui.pressClear();
+      stored = [TEA];
       await ui.answer(t().panel.memoryClearConfirm);
 
-      expect(ui.names()).toHaveLength(4);
+      expect(notify).toHaveBeenCalledExactlyOnceWith({ type: 'error', title: format(t().memory.clearFailed, { count: 1 }) });
+      expect(JSON.stringify(notify.mock.calls)).not.toMatch(/fake|tea/i);
+      expect(ui.names()).toEqual([TEA.name]);
+      notify.mockRestore();
     });
   });
 
@@ -458,6 +518,7 @@ describe('MemoryViewModal', () => {
         await ui.expand(PNPM);
 
         fireEvent.click(ui.deleteButton());
+        await settle();
         const cancel = within(ui.question()!).getByRole('button', { name: t().common.cancel });
         expect(cancel).toHaveFocus();
         fireEvent.click(cancel);
@@ -517,6 +578,7 @@ describe('MemoryViewModal', () => {
         const { onClose } = await open();
         await ui.expand(PNPM);
         fireEvent.click(ui.deleteButton());
+        await settle();
 
         ui.escape();
         await settle();
@@ -550,17 +612,16 @@ describe('MemoryViewModal', () => {
         expect(ui.names()).toHaveLength(6);
       });
 
-      it('asks without a number when the scan before the question fails', async () => {
+      it('reports a failed scan without asking to delete an unknown list', async () => {
+        const notify = vi.spyOn(useToastStore.getState(), 'addToast').mockImplementation(() => {});
         await open();
         h.scanMemoryFiles.mockRejectedValueOnce(new Error('fake scan failure'));
 
         await ui.pressClear();
 
-        const question = ui.question()!;
-        expect(question).toHaveTextContent(t().panel.memoryClearMessage);
-        expect(question.textContent).not.toMatch(/\d/);
-        await ui.answer(t().panel.memoryClearConfirm);
-        expect(h.clearAllMemories).toHaveBeenCalledWith(FOLDER);
+        expect(ui.question()).not.toBeInTheDocument();
+        expect(h.clearAllMemories).not.toHaveBeenCalled();
+        expect(notify).toHaveBeenCalledExactlyOnceWith({ type: 'error', title: format(t().memory.clearFailed, { count: 4 }) });
       });
 
       it('asks nothing when the scan finds no memory left, and shows the empty list', async () => {
@@ -616,6 +677,7 @@ describe('MemoryViewModal', () => {
         await open();
         await ui.expand(TEA);
         fireEvent.click(ui.deleteButton());
+        await settle();
         expect(ui.question()).toHaveTextContent(TEA.name);
         const scans = h.scanMemoryFiles.mock.calls.length;
 
@@ -677,6 +739,7 @@ describe('MemoryViewModal', () => {
         await ui.answer(t().common.delete);
         await ui.expand(TEA);
         fireEvent.click(ui.deleteButton());
+        await settle();
         expect(ui.question()).toHaveTextContent(TEA.name);
 
         await act(async () => { deleting.resolve(); });
@@ -684,7 +747,9 @@ describe('MemoryViewModal', () => {
         await ui.answer(t().common.delete);
 
         expect(h.deleteMemory).toHaveBeenCalledTimes(1);
-        expect(h.deleteMemory).toHaveBeenCalledWith(PNPM.filename, FOLDER);
+        expect(h.deleteMemory).toHaveBeenCalledWith(PNPM.filename, FOLDER, false, {
+          filename: PNPM.filename, identity: 'first', digest: 'before',
+        });
       });
 
       it('clears nothing when the list has emptied by the time of the answer', async () => {
@@ -804,6 +869,7 @@ describe('MemoryViewModal', () => {
         if (kind === 'delete') {
           await ui.expand(PNPM);
           fireEvent.click(ui.deleteButton());
+          await settle();
         } else {
           await ui.pressClear();
         }

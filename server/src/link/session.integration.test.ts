@@ -68,7 +68,7 @@ describe('server sessions', () => {
     const desktop = pair();
     const session = await connected(desktop);
     expect(session.hello).toMatchObject({
-      serverId: identity.serverId, serverVersion: '0.63.0', protocolVersion: 1, minClientProtocol: 1, serverTime: clock(),
+      serverId: identity.serverId, serverVersion: '0.63.0', protocolVersion: 2, minClientProtocol: 2, serverTime: clock(),
     });
     expect(session.hello?.dataEpoch).toMatch(/^[0-9a-f-]{36}$/);
     expect(listDevices(store)[0]).toMatchObject({ platform: 'darwin', lastSeenAt: clock() });

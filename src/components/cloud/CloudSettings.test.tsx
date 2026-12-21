@@ -14,7 +14,7 @@ import { closeCloudTakeover } from '@/core/cloud/takeover';
 import { CloudConnectionContext } from '@/hooks/useCloudConnection';
 import { passSettleInterval } from '@/test/dsWindows';
 import { base64ToUint8Array } from '@/utils/base64';
-import hello from '../../../protocol/fixtures/v1/session.hello.response.json';
+import hello from '../../../protocol/fixtures/v2/session.hello.response.json';
 import storage from '../../../protocol/fixtures/v1/storage.usage.response.json';
 import settings from '../../../protocol/fixtures/v1/settings.get.response.json';
 import CloudSettings from './CloudSettings';

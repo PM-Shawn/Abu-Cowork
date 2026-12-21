@@ -37,7 +37,7 @@ export interface TestDevice {
 export function pairTestDevice(store: Store, identity: ServerIdentity, port: number, name = 'Office computer'): TestDevice {
   const key = generateEd25519();
   const device = registerDevice(store, {
-    publicKey: endpointIdOf(key.publicKey), name, type: 'desktop', appVersion: '0.63.0', protocolVersion: 1,
+    publicKey: endpointIdOf(key.publicKey), name, type: 'desktop', appVersion: '0.63.0', protocolVersion: 2,
   });
   return deviceWithKey(device, key.seed, identity, port);
 }

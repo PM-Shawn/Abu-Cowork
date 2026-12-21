@@ -48,6 +48,8 @@ vi.mock('@/core/skill/history', async (importOriginal) => ({
 
 import { Button } from '@/components/ds/button';
 import { readHistory } from '@/core/skill/history';
+import { invoke } from '@tauri-apps/api/core';
+import { projectKey } from '@/core/memdir/projectKey';
 import { remove, writeFile } from '@tauri-apps/plugin-fs';
 import { save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { packSkill } from '@/core/skill/packager';
@@ -337,6 +339,21 @@ describe('SkillsSection · files on disk', () => {
   const deleteButton = () => within(screen.getByRole('dialog')).getByRole('button', { name: tb().deleteItem });
   const question = () => screen.getByRole('alertdialog');
   const answerDelete = () => fireEvent.click(within(question()).getByRole('button', { name: getI18n().common.delete }));
+
+  it('removes a workspace skill through the project host', async () => {
+    const workspacePath = '/work/合同';
+    const skillDir = `/test/.abu/projects/${projectKey(workspacePath)}/skills/auto-thing`;
+    const skill = { ...full(meta('auto-thing', 'workspace-auto')), skillDir, filePath: skillDir + '/SKILL.md' };
+    vi.spyOn(skillLoader, 'getCurrentWorkspace').mockReturnValue(workspacePath);
+    vi.mocked(skillLoader.getSkill).mockImplementation(name => name === skill.name ? skill : undefined);
+    await openDetail(skill.name);
+    fireEvent.click(deleteButton());
+    await screen.findByRole('alertdialog');
+    answerDelete();
+    await waitFor(() => expect(refresh).toHaveBeenCalledOnce());
+    expect(invoke).toHaveBeenCalledWith('project_delete', { workspacePath, target: 'skills/auto-thing' });
+    expect(remove).not.toHaveBeenCalled();
+  });
 
   it('asks first, naming the skill, and removes nothing until the answer', async () => {
     await openDetail('my-notes');

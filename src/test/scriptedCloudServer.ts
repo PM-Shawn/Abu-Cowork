@@ -5,7 +5,7 @@
  */
 import { CloudRpcError, type CloudTransport } from '@/core/cloud/client';
 import { CloudConnection } from '@/core/cloud/connection';
-import hello from '../../protocol/fixtures/v1/session.hello.response.json';
+import hello from '../../protocol/fixtures/v2/session.hello.response.json';
 
 export type ScriptedAnswer = (params: Record<string, unknown>) => unknown;
 

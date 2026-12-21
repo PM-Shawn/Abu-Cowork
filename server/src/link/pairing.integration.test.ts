@@ -20,7 +20,7 @@ const { createPairingHost } = require('../../../electron/cloud/pairing.cjs') as 
   createPairingHost(nativeModule: typeof native): PairingSocketHost & { disposeAll(): void };
 };
 
-const VERSIONS = { serverVersion: '0.63.0', protocolVersion: 1, minClientProtocol: 1 };
+const VERSIONS = { serverVersion: '0.63.0', protocolVersion: 2, minClientProtocol: 2 };
 
 function device(): { devicePublicKey: string; name: string; appVersion: string; clientRequestId: string } {
   return { devicePublicKey: endpointIdOf(generateEd25519().publicKey), name: 'Office computer', appVersion: '0.63.0', clientRequestId: randomUUID() };
@@ -81,7 +81,7 @@ describe('pairing', () => {
       expect(result.kind).toBe('paired');
       if (result.kind !== 'paired') return;
       expect(result.compatibility).toBe('ok');
-      expect(result.registration).toMatchObject({ serverName: 'Office server', serverVersion: '0.63.0', protocolVersion: 1 });
+      expect(result.registration).toMatchObject({ serverName: 'Office server', serverVersion: '0.63.0', protocolVersion: 2 });
       expect(result.registration.primaryRelay).toBeUndefined();
       expect(listDevices(store).map((d) => d.publicKey)).toEqual([desktop.devicePublicKey]);
       await service.settled();

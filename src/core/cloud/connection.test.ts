@@ -6,7 +6,7 @@ import {
 import { scriptedConnection, scriptedServer, type ScriptedReply } from '@/test/cloudLink';
 import { useHandoffStore } from './handoffStore';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
-import hello from '../../../protocol/fixtures/v1/session.hello.response.json';
+import hello from '../../../protocol/fixtures/v2/session.hello.response.json';
 import toCloud from '../../../protocol/fixtures/v1/handoff.toCloud.request.json';
 import { methods, RpcErrorCode } from '@abu/protocol';
 import { clearInputQueue, getQueuedInputs, isUserInputQueuePaused } from '@/core/agent/userInputQueue';
@@ -39,6 +39,37 @@ describe('CloudConnection', () => {
   afterEach(() => {
     vi.useRealTimers();
   });
+
+  it.each([[1, 'serverTooOld'], [3, 'clientTooOld']] as const)(
+    'stops at hello and displays the update direction for protocol %i', async (version, expected) => {
+      const reply = Promise.withResolvers<string[]>();
+      const closed = Promise.withResolvers<{ closeCode: null }>();
+      const sent: string[] = [];
+      let greeting = true;
+      const connection = new CloudConnection(deps({ transport: { open: async () => ({
+        async send(line) {
+          const { id, method, params } = JSON.parse(line);
+          sent.push(method);
+          expect(params).toMatchObject({ protocolVersion: 2, minServerProtocol: 2 });
+          reply.resolve([JSON.stringify({ ...hello, id, result: {
+            ...hello.result, serverId: SERVER.serverId, protocolVersion: version, minClientProtocol: version,
+          } })]);
+        },
+        read() {
+          if (!greeting) return closed.promise;
+          greeting = false;
+          return reply.promise;
+        },
+        close: () => closed.resolve({ closeCode: null }),
+      }) } }));
+      try {
+        await connection.start();
+        expect(connection.getSnapshot().status).toBe(expected);
+        expect(sent).toEqual(['session.hello']);
+      } finally {
+        connection.stop();
+      }
+    });
 
   it('delivers live output without moving the saved event cursor and isolates malformed frames', async () => {
     const server = scriptedServer(SERVER);
@@ -485,7 +516,7 @@ describe('CloudConnection', () => {
           if (msg.method === 'session.hello') {
             pushReply(msg.id, {
               serverId: 's1', serverVersion: '0.63.0',
-              protocolVersion: 1, minClientProtocol: 1, dataEpoch: 'e1', serverTime: 1_796_860_800_000,
+              protocolVersion: 2, minClientProtocol: 2, dataEpoch: 'e1', serverTime: 1_796_860_800_000,
               capabilities: ['browserTakeover'],
             });
           } else if (msg.method === 'events.subscribe') {

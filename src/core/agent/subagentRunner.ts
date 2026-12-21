@@ -420,6 +420,10 @@ interface RunSession {
 
 const sessions = new Map<string, RunSession>();
 
+export function getSubagentMemoryWorkspace(runId: string): string | null | undefined {
+  return sessions.get(runId)?.options.workspaceReader?.getCurrentPath();
+}
+
 function buildTrustedSubagentToolContext(
   session: RunSession,
   incoming?: ToolExecutionContext,
@@ -601,6 +605,7 @@ async function handleToolInvoke(rawParams: unknown): Promise<unknown> {
     {
       ...buildTrustedSubagentToolContext(session, params.context as ToolExecutionContext | undefined),
       reportMetadata: (next) => {
+        if (next.readConversationText) metadata = { ...metadata, readConversationText: true };
         if (next.fileReadOutcome) metadata = { ...metadata, fileReadOutcome: next.fileReadOutcome };
         // The tool's own verdict on its result travels with it to the sidecar's loop.
         if (next.resultIsError !== undefined) metadata = { ...metadata, resultIsError: next.resultIsError };

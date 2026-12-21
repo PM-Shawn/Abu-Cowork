@@ -579,7 +579,16 @@ function createCloudHost(options) {
       case 'turnCopies.chooseFolder':
       case 'turnCopies.assess':
       case 'turnCopies.restore': return require('./writeBackCopies.cjs').dispatchTurnCopies(writeBackCopies(), action, request);
-      case 'library.snapshot': return library.snapshot();
+      case 'library.snapshot': {
+        const migration = options.libraryMigration;
+        if (!migration) return library.snapshot();
+        return migration.projectHost.withLibrary(async projectAssignments => {
+          const files = library.snapshot();
+          const projects = await projectAssignments();
+          return request.offset === undefined ? { files: migration.transfers.initial(files), projects }
+            : { files, projects, transfers: migration.transfers.since(request.offset) };
+        });
+      }
       case 'mirror.watch': {
         if (readServer()?.serverId !== request.serverId) throw hostError('invalid', 'Unknown paired server');
         if (!mirrorWatcher) {
@@ -591,7 +600,21 @@ function createCloudHost(options) {
         }
         return null;
       }
-      case 'library.apply': return library.apply(request.path, request.bytes, request.sha256, request.expectedSha256);
+      case 'library.apply': {
+        if (request.versions !== undefined) {
+          const server = readServer();
+          if (server?.deviceId !== request.deviceId || server?.serverId !== request.serverId) throw hostError('invalid', 'Unknown paired server');
+          const migration = options.libraryMigration;
+          return migration.projectHost.withLibrary(() => migration.transfers.remember(request.versions));
+        }
+        if (request.projects !== undefined) {
+          const server = pairedTarget(request, ['deviceId', 'projects', 'folders']);
+          if (server.deviceId !== request.deviceId) throw hostError('invalid', 'Unknown paired device');
+          return options.libraryMigration.projectHost.acceptAssignments(request.projects, request.folders, server.serverId);
+        }
+        const apply = () => library.apply(request.path, request.bytes, request.sha256, request.expectedSha256);
+        return options.libraryMigration ? options.libraryMigration.projectHost.withLibrary(apply, request.path) : apply();
+      }
       case 'interruptions.list': return options.interruptions.list();
       case 'interruptions.dismiss': options.interruptions.dismiss(request.conversationId); return null;
       case 'migration.read':

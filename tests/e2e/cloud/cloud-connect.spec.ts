@@ -21,7 +21,7 @@ import { buildCloudServer, CloudServer, requireDocker } from './cloudHelpers';
 
 const READY_TIMEOUT = 45_000;
 // The same server built to speak protocol 2 and to accept only protocol 2 clients.
-const NEWER_SERVER = path.join(REPO_ROOT, 'server', 'dist', 'abu-protocol-2.mjs');
+const NEWER_SERVER = path.join(REPO_ROOT, 'server', 'dist', 'abu-protocol-3.mjs');
 const PORT = 27880;
 const ROUTE_NOTE = '服务器装好后会通过阿布的线路和你的电脑连接，不需要设置网络。对话和文件经过加密，阿布看不到。想让这台电脑只通过自己的线路连接服务器，打开「使用自己的地址」。';
 
@@ -54,7 +54,7 @@ test.describe('S1 安装服务器并连接', () => {
   test.beforeAll(() => {
     requireDocker();
     buildCloudServer();
-    execFileSync(process.execPath, ['scripts/build-server.mjs', '--protocol-version', '2'], { cwd: REPO_ROOT, stdio: 'ignore' });
+    execFileSync(process.execPath, ['scripts/build-server.mjs', '--protocol-version', '3'], { cwd: REPO_ROOT, stdio: 'ignore' });
   });
 
   test.afterEach(async () => {

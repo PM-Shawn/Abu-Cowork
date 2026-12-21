@@ -2405,14 +2405,20 @@ export class RunService {
       case 'web.search':
         requireActiveAttempt();
         return searchWeb(this.store, this.options.egress(conversationId), params as Parameters<typeof searchWeb>[2]);
+      case 'memory.epoch':
       case 'memory.touch':
-      case 'memory.commit':
+      case 'memory.commit': {
         requireActiveAttempt();
         if (!this.options.library) throw new Error('Memory storage is unavailable');
-        if (method === 'memory.touch') return this.options.library().touchMemory(this.memoryProject(conversationId).projectKey ?? null,
-          params as Parameters<Library['touchMemory']>[1]);
-        return this.options.library().commitMemory(this.memoryProject(conversationId).projectKey ?? null,
-          params as Parameters<Library['commitMemory']>[1]);
+        const library = this.options.library();
+        return library.exclusive(async () => {
+          requireActiveAttempt();
+          if (method === 'memory.epoch') return library.epoch();
+          const key = this.memoryProject(conversationId).projectKey ?? null;
+          if (method === 'memory.touch') return library.touchMemory(key, params as Parameters<Library['touchMemory']>[1]);
+          return library.commitMemory(key, params as Parameters<Library['commitMemory']>[1]);
+        });
+      }
       case 'memory.conversations':
         requireActiveAttempt();
         return recallConversations(this.store, params.tokens as string[], params.limit as number);

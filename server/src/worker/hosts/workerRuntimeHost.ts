@@ -255,6 +255,7 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
     switch (method) {
       case 'native.invoke': {
         const args = record(params.args);
+        if (params.cmd === 'memory_epoch' && args.forModel === true) return daemon.request('memory.epoch', {});
         if (params.cmd === 'atomic_write_text') {
           if (typeof args.path !== 'string' || typeof args.content !== 'string') throw new Error('Invalid atomic write request');
           const target = await canonical(args.path);

@@ -1,18 +1,17 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { exists, readTextFile } from '@tauri-apps/plugin-fs';
 import { invoke } from '@tauri-apps/api/core';
+import { getRecentLogs } from '@/core/logging/logger';
 
 const mocks = vi.hoisted(() => ({
   scanMemoryFiles: vi.fn(),
   readMemoryFile: vi.fn(),
-  invalidateScanCache: vi.fn(),
   writeMemory: vi.fn().mockResolvedValue('x.md'),
 }));
 
 vi.mock('./scan', () => ({
   scanMemoryFiles: mocks.scanMemoryFiles,
   readMemoryFile: mocks.readMemoryFile,
-  invalidateScanCache: mocks.invalidateScanCache,
 }));
 vi.mock('./write', () => ({
   writeMemory: mocks.writeMemory,
@@ -44,12 +43,25 @@ beforeEach(() => {
   vi.clearAllMocks();
   _resetCachedHome();
   mockExists.mockResolvedValue(false); // marker absent by default
-  mockInvoke.mockResolvedValue(undefined);
-  mockReadTextFile.mockRejectedValue(new Error('not found')); // no index by default
+  mockInvoke.mockReset();
+  mockReadTextFile.mockRejectedValue(new Error('ENOENT'));
   mocks.writeMemory.mockResolvedValue('x.md');
 });
 
 describe('sweepMemorySecrets', () => {
+  it('keeps a renamed private filename out of the sweep result and logs', async () => {
+    const old = 'user_salary_73000.md';
+    const saved = 'private_0123456789abcdef0123456789abcdef.md';
+    const item = { ...header(old, 'private'), private: true };
+    mocks.scanMemoryFiles.mockResolvedValue([item]);
+    mocks.readMemoryFile.mockResolvedValue({ header: item, content: 'API Key:tp-fak3key0fak3key1xyz' });
+    mocks.writeMemory.mockResolvedValue(saved);
+    expect.soft((await sweepMemorySecrets(null))?.redactedFiles).toEqual([saved]);
+    mockReadTextFile.mockRejectedValueOnce(new Error('Permission denied for ' + old));
+    await sweepMemorySecrets(null);
+    expect(JSON.stringify(getRecentLogs({ module: 'memdir-sweep' }))).not.toContain(old);
+  });
+
   it('is a no-op when the marker exists', async () => {
     mockExists.mockResolvedValue(true);
     const result = await sweepMemorySecrets(null);
@@ -94,7 +106,6 @@ describe('sweepMemorySecrets', () => {
       ([cmd, args]) => cmd === 'atomic_write_text' && (args as { path: string }).path.includes('.secret-sweep-v1'),
     );
     expect(marker).toBeDefined();
-    expect(mocks.invalidateScanCache).toHaveBeenCalled();
   });
 
   it('sanitizes credential-shaped bytes left in the index itself (orphan / foreign-format lines)', async () => {
@@ -121,7 +132,14 @@ describe('sweepMemorySecrets', () => {
     expect(written).not.toContain('tp-fak3key0fak3key1xyz');
   });
 
-  it('survives a single unreadable file and still finishes the sweep', async () => {
+  it('retries an unreadable index', async () => {
+    mocks.scanMemoryFiles.mockResolvedValue([]);
+    mockReadTextFile.mockRejectedValue(new Error('EACCES'));
+    expect(await sweepMemorySecrets(null)).toBeNull();
+    expect(mockInvoke).not.toHaveBeenCalledWith('atomic_write_text', expect.anything());
+  });
+
+  it('processes the remaining files and retries a single unreadable file', async () => {
     mocks.scanMemoryFiles.mockResolvedValue([
       header('broken.md', 'x'),
       header('user_key.md', 'token=abc123def456ghi'),
@@ -132,6 +150,8 @@ describe('sweepMemorySecrets', () => {
     });
 
     const result = await sweepMemorySecrets(null);
-    expect(result?.redactedFiles).toEqual(['user_key.md']);
+    expect(mocks.writeMemory).toHaveBeenCalledOnce();
+    expect(result).toBeNull();
+    expect(mockInvoke).not.toHaveBeenCalledWith('atomic_write_text', expect.anything());
   });
 });

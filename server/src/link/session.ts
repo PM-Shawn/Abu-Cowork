@@ -1,4 +1,4 @@
-import { ALPN, decodeLine, encodeLine, methods, MIRROR_REQUEST_BYTES, ProtocolError, RpcErrorCode, type RpcMethod } from '@abu/protocol';
+import { ALPN, checkCompatibility, decodeLine, encodeLine, methods, MIRROR_REQUEST_BYTES, ProtocolError, RpcErrorCode, type RpcMethod } from '@abu/protocol';
 import { visit } from 'jsonc-parser';
 import type { LinkConnection, LinkEndpoint } from '@abu/link-native';
 import type { z } from 'zod';
@@ -622,8 +622,8 @@ export class Session {
     if (params.deviceId !== this.device.deviceId) {
       throw new RpcFailure(RpcErrorCode.invalidParams, 'deviceId does not belong to this connection');
     }
-    recordDeviceSeen(this.deps.store, this.device.deviceId, params.platform, params.appVersion, params.protocolVersion);
-    this.greeted = true;
+    this.greeted = checkCompatibility(params, this.deps.versions) === 'ok';
+    if (this.greeted) recordDeviceSeen(this.deps.store, this.device.deviceId, params.platform, params.appVersion, params.protocolVersion);
     const dataEpoch = getSetting(this.deps.store, 'dataEpoch');
     if (dataEpoch === undefined) throw new Error('Server identity has no dataEpoch');
     return methods['session.hello'].result.parse({

@@ -85,6 +85,7 @@ import { isToolResultError } from './toolResultErrors';
 import { isBrowserToolName } from '../permissions/browserToolPolicy';
 import { scanMemoryFiles } from '../memdir/scan';
 import { memoryField } from '@/core/memdir/promptText';
+import { memoryRequestAdapter, type MemoryRequest } from '../memdir/requestMemory';
 import { deriveRunInteractionMode } from './runInteractionMode';
 import { createMalformedToolCallGuard, MALFORMED_TOOL_CALL_NUDGE } from './malformedToolCallGuard';
 import { resolveSubagentToolRoster, checkDispatchToolBoundary, type SubagentRunStanding } from './subagentToolRoster';
@@ -843,27 +844,6 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
       systemPrompt += `\n\n## Parent Conversation Context\n${parentConversationSummary}`;
     }
 
-    // Load and inject persistent memory from memdir
-    try {
-      const wsPath = workspacePath;
-
-      const [globalHeaders, wsHeaders] = await Promise.all([
-        scanMemoryFiles(null),
-        wsPath ? scanMemoryFiles(wsPath) : Promise.resolve([]),
-      ]);
-      const allHeaders = [...globalHeaders, ...wsHeaders].filter(h => !h.private);
-
-      if (allHeaders.length > 0) {
-        const top = allHeaders
-          .sort((a, b) => b.updated - a.updated)
-          .slice(0, 10);
-        const memText = top.map(e => `- [${e.type}] ${memoryField(e.name)}: ${memoryField(e.description)}`).join('\n');
-        systemPrompt += `\n\n## Your Memory\n<memory-index>\n${memText}\n</memory-index>`;
-      }
-    } catch {
-      // Non-critical: proceed without memory
-    }
-
     // Skills this agent's definition declares for preloading. Resolved
     // shell-side (see prompts/preloadedSkills.ts — the skill loader's index is
     // shell-only), so it lands here already rendered. Placed after the agent's
@@ -960,14 +940,33 @@ ${options.ownsUserTurn === true ? `${USER_FACING_RULES}\n\n${ASK_BEFORE_GUESSING
     if (offeredToolNames.has(TOOL_NAMES.PRESENT_FILES)) {
       systemPrompt += `\n\n## Handing Files to the User\nYour result is shown to the user as the reply. ${PRESENT_FILES_RULE}`;
     }
-    if (restored) systemPrompt = restored.systemPrompt;
+    if (restored) systemPrompt = restored.systemPrompt.replace(/\n\n## Your Memory\n<memory-index>\n[\s\S]*?\n<\/memory-index>/g, '');
+    const memoryPrompt = async () => {
+      try {
+        const [globalHeaders, wsHeaders] = await Promise.all([
+          scanMemoryFiles(null),
+          workspacePath ? scanMemoryFiles(workspacePath) : Promise.resolve([]),
+        ]);
+        const top = [...globalHeaders, ...wsHeaders].filter(h => !h.private)
+          .sort((a, b) => b.updated - a.updated).slice(0, 10);
+        if (!top.length) return systemPrompt;
+        const memText = top.map(e => `- [${e.type}] ${memoryField(e.name)}: ${memoryField(e.description)}`).join('\n');
+        const memory = `\n\n## Your Memory\n<memory-index>\n${memText}\n</memory-index>`;
+        const safety = systemPrompt.lastIndexOf('\n\n## Safety Rules');
+        return safety < 0 ? systemPrompt + memory : systemPrompt.slice(0, safety) + memory + systemPrompt.slice(safety);
+      } catch {
+        // Non-critical: proceed without memory.
+        return systemPrompt;
+      }
+    };
 
     // 4. Create LLM adapter
     // Enterprise mode always uses OpenAI-compatible adapter (LiteLLM exposes that interface).
     // selectChatAdapter routes through the sidecar transport when it's healthy
     // ('running'), else falls back to the local in-process adapter — the
     // kind-choosing condition itself is unchanged (P1-1).
-    const adapter: LLMAdapter = selectChatAdapter(adapterKind);
+    const baseAdapter: LLMAdapter = selectChatAdapter(adapterKind);
+    const memoryCalls = new Map<string, MemoryRequest>();
 
     // 5. Initialize local messages
     const userContent = restored ? undefined : await buildInitialSubagentUserContent({
@@ -1095,6 +1094,8 @@ ${options.ownsUserTurn === true ? `${USER_FACING_RULES}\n\n${ASK_BEFORE_GUESSING
       const compactionReads: SubagentTurnState['compactionReads'] = resumedTurn?.compactionReads ?? {};
       let compactionSummary = resumedTurn?.compactionSummary;
       const assistantMessageId = resumedTurn?.assistantMessageId ?? `sub-asst-${turn}`;
+      const adapter = memoryRequestAdapter(baseAdapter, workspacePath ?? null, memoryPrompt,
+        { responseId: () => assistantMessageId, issued: memoryCalls });
       const captureTurn = (modelCompleted: boolean): SubagentTurnState => ({ index: turn, assistantMessageId, modelCompleted,
         calls: collectedToolCalls, records, compactionReads, compactionSummary, instructions: turnInstructions, text: turnText, shouldContinue,
         stopReason: lastStopReason, sawThinking, malformedToolCallSeen });
@@ -1595,12 +1596,14 @@ ${options.ownsUserTurn === true ? `${USER_FACING_RULES}\n\n${ASK_BEFORE_GUESSING
             return { id: tc.id, result: `Error: tool "${tc.name}" is blocked for this agent run`, ...failed };
           }
 
-          // A browser server's verdict on its result (MCP `isError`). Only browser calls get
-          // `reportMetadata`: file tools prepare a change record whenever it is there.
+          // File tools prepare a change record whenever reportMetadata is present.
           let reportedError: boolean | undefined;
           const subagentToolContext: ToolExecutionContext = {
-            ...(isBrowserToolName(tc.name) ? {
+            ...(isBrowserToolName(tc.name) || tc.name === TOOL_NAMES.RECALL ? {
               reportMetadata: (metadata: ToolExecutionMetadata) => {
+                if (tc.name === TOOL_NAMES.RECALL && metadata.readConversationText) {
+                  memoryCalls.get(assistantMessageId)?.conversationReads.add(tc.id);
+                }
                 if (metadata.resultIsError !== undefined) reportedError = metadata.resultIsError;
               },
             } : {}),

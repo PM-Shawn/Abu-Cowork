@@ -1,9 +1,25 @@
 import { describe, expect, it } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { isPortableName, portablePathKey } from './libraryFiles.mjs';
+import { isPortableName, libraryCategory, portablePathKey } from './libraryFiles.mjs';
+import { methods } from './index.ts';
+import request from '../fixtures/v2/library.push.request.json' with { type: 'json' };
 
 describe('names every computer can hold', () => {
+  it('requires the observed version and digest on each pushed deletion', () => {
+    const change = request.params.changes[0];
+    const schema = methods['library.push'].params;
+    for (const expected of [undefined, { sha256: 'a'.repeat(64) }, { hlc: change.hlc }]) {
+      expect(schema.safeParse({ ...request.params, changes: [{ ...change, expected }] }).success).toBe(false);
+    }
+    expect(schema.safeParse({ ...request.params, changes: [{ ...change, path: 'memory/a.md', expected: {
+      hlc: change.hlc, sha256: 'a'.repeat(64),
+    } }] }).success).toBe(true);
+  });
+  it('synchronizes only published projects', () => {
+    expect(libraryCategory('projects/.migrating-p2_x/memory/secret.md')).toBeUndefined();
+    expect(libraryCategory('projects/cloud_folder_42/skills/dev/SKILL.md')).toBe('skills');
+  });
   // The default macOS volume resolves all four spellings through the same directory entry.
   it.runIf(process.platform === 'darwin').each([
     ['σ.txt', 'ς.txt'], ['ß', 'ss'], ['İ', 'i\u0307'], ['Café', 'Cafe\u0301'],

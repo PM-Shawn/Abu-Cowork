@@ -1044,7 +1044,7 @@ describe('settingsStore labs flags', () => {
       expect(getMigrate()({ theme: 'light' }, 55).theme).toBe('light');
     });
 
-    it('changes nothing else in a store at version 53', () => {
+    it('preserves other V53 settings and initializes the pending memory audit', () => {
       const stored = {
         theme: 'light', language: 'zh-CN', permissionMode: 'smart', sandboxEnabled: false,
         closeAction: 'minimize', composerEnterBehavior: 'modEnter', userNickname: 'e2e', guideShown: true,
@@ -1055,7 +1055,7 @@ describe('settingsStore labs flags', () => {
       const { theme: _before, ...rest } = structuredClone(stored);
       const { theme: _after, ...migratedRest } = getMigrate()(structuredClone(stored), 53);
       void _before; void _after;
-      expect(migratedRest).toEqual(rest);
+      expect(migratedRest).toEqual({ ...rest, pendingMemoryAudit: [] });
     });
   });
 

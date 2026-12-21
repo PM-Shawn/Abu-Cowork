@@ -4,17 +4,15 @@
  * Resolution (aligned with Claude Code):
  *   With project:    ~/.abu/projects/<project-key>/memory/
  *   Without:         ~/.abu/memory/                    (global fallback)
- *
- * sanitizePath replaces non-alphanumeric chars with hyphens, truncates + hashes
- * if the result exceeds filesystem limits (255 bytes).
  */
 
 import { homeDir } from '@tauri-apps/api/path';
+import { invoke } from '@tauri-apps/api/core';
 import { joinPath, normalizeSeparators } from '../../utils/pathUtils';
 import { MEMORY_INDEX_FILENAME } from './types';
 import { resolveProjectKey } from './projectKey';
 
-export { sanitizePath } from './projectKey';
+import { inspectProject, prepareProject, waitForProjectStartup } from './projectAccess';
 
 // ── Cached home dir (avoid repeated IPC) ──
 
@@ -30,12 +28,15 @@ async function getCachedHome(): Promise<string> {
 /**
  * Get the memory directory for the project key, workspace or global scope.
  */
-export async function getMemoryDir(workspacePath?: string | null, projectKey?: string): Promise<string> {
-  const key = resolveProjectKey(workspacePath, projectKey);
+export async function getMemoryDir(workspacePath?: string | null, projectKey?: string | boolean): Promise<string> {
+  await waitForProjectStartup();
   const home = await getCachedHome();
-  if (key !== undefined) {
+  if (typeof projectKey === 'string' || workspacePath) {
+    const key = typeof projectKey === 'string' ? resolveProjectKey(null, projectKey)!
+      : await (projectKey ? inspectProject : prepareProject)(workspacePath!);
     return joinPath(home, '.abu', 'projects', key, 'memory');
   }
+  await invoke('memory_check', {});
   return joinPath(home, '.abu', 'memory');
 }
 
@@ -65,7 +66,7 @@ export async function isMemoryPath(absolutePath: string): Promise<boolean> {
   const projectsPrefix = joinPath(home, '.abu', 'projects');
   if (normalized.startsWith(projectsPrefix + '/')) {
     const rest = normalized.slice(projectsPrefix.length + 1);
-    // rest looks like "<sanitized-key>/memory/..." or "<sanitized-key>/memory"
+    // The first segment identifies the project.
     const parts = rest.split('/');
     if (parts.length >= 2 && parts[1] === 'memory') {
       return true;

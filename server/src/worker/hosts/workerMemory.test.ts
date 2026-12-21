@@ -1,13 +1,74 @@
 import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { expect, it } from 'vitest';
-import { testDir } from '../../testing/fixtures';
+import { expect, it, vi } from 'vitest';
+import { invoke } from '@tauri-apps/api/core';
+import { daemonMethods } from '@abu/protocol/worker';
+import { testDir, testStore } from '../../testing/fixtures';
+import { createLibrary } from '../../daemon/library';
+import { createEventLog } from '../../link/events';
+import { TransferRegistry } from '../../link/transfers';
 import { getI18n } from '@/i18n';
 import type { RuntimeHost } from '@/core/agent/runtimeHost';
+import type { LLMAdapter } from '@/core/llm/adapter';
+import { memoryRequestAdapter } from '@/core/memdir/requestMemory';
 import { runtimeHostContext } from '../../../../sidecar/src/runtimeHostContext';
 import { loadMemoryIndex, scanMemoryFilesAt } from '../../../../sidecar/src/shims/memdirScan';
 import { memoryTarget, validMemoryFilename, withMemoryLock, workerMemoryTools } from './workerMemory';
+
+vi.mock('@/core/memdir/paths', () => import('../../../../sidecar/src/shims/memdirPaths'));
+vi.mock('@/core/memdir/scan', () => import('../../../../sidecar/src/shims/memdirScan'));
+
+it('rechecks cloud recall previews including saved calls with conversation_id after a private edit', async () => {
+  const { store, dispose } = testStore();
+  const originalInvoke = vi.mocked(invoke).getMockImplementation()!;
+  vi.useFakeTimers({ toFake: ['Date'], now: store.now() });
+  try {
+    const homeDir = join(store.dataDir, 'home');
+    const dir = join(homeDir, '.abu', 'memory');
+    const host = { memoryProjectKey: null, directories: { homeDir, appDataDir: store.dataDir } } as RuntimeHost;
+    const library = createLibrary(store, new TransferRegistry(store.now), createEventLog(store).publishEvent);
+    const filename = 'note.md';
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, filename), '---\nname: topic\ndescription: topic\nprivate: no\ncreated: 1\nupdated: 2\n---\n73000');
+    await library.start();
+    const tools = workerMemoryTools({ request: async (method: string, params: unknown) => {
+      if (method === 'memory.touch') return library.touchMemory(null, daemonMethods['memory.touch'].params.parse(params)) as never;
+      if (method === 'memory.commit') return library.commitMemory(null, daemonMethods['memory.commit'].params.parse(params)) as never;
+      if (method === 'memory.conversations') return [] as never;
+      throw new Error('Unexpected request');
+    } });
+    vi.mocked(invoke).mockImplementation(async cmd => {
+      if (cmd === 'memory_epoch') return library.epoch();
+      throw new Error('Unexpected request');
+    });
+    await runtimeHostContext.run(host, async () => {
+      const chat = vi.fn<LLMAdapter['chat']>().mockResolvedValue(undefined);
+      const adapter = memoryRequestAdapter({ chat }, null, [{ name: 'memory-index', text: 'topic', cacheable: true }],
+        { responseId: () => 'reply-' + chat.mock.calls.length, issued: new Map() });
+      const options = { model: 'test', apiKey: '', tools };
+      await adapter.chat([], options, () => {});
+      const input = { query: 'topic' };
+      const result = String(await tools.find(t => t.name === 'recall')!.execute(input));
+      expect(result).toContain('73000');
+      const call = { name: 'recall', id: 'call', input, result };
+      const message = { role: 'assistant' as const, content: '', id: 'reply-0', timestamp: store.now(), toolCalls: [call] };
+      await adapter.chat([message], options, () => {});
+      expect(chat.mock.calls[1][0][0].toolCalls?.[0].result).toContain('73000');
+      await tools.find(t => t.name === 'update_memory')!.execute({ action: 'edit', filename, content: '73000', private: true });
+      expect(await scanMemoryFilesAt(dir)).toMatchObject([{ private: true }]);
+      const legacy = { ...call, id: 'earlier-call', input: { ...input, conversation_id: 'past' } };
+      const saved = { ...message, id: 'earlier', toolCalls: [legacy], toolCallsForContext: [legacy] };
+      await adapter.chat([saved, message], options, () => {});
+      expect(JSON.stringify(chat.mock.calls[2].slice(0, 2))).not.toContain('73000');
+      expect(saved.toolCallsForContext[0].result).toContain('73000');
+    });
+  } finally {
+    vi.mocked(invoke).mockImplementation(originalInvoke);
+    vi.useRealTimers();
+    dispose();
+  }
+});
 
 it('excludes a second SQLite writer through the asynchronous work and releases it afterwards', async () => {
   const dir = testDir();
@@ -77,9 +138,9 @@ it('follows a link to the server data folder and refuses a linked memory folder'
     await runtimeHostContext.run(host, async () => {
       expect(await scanMemoryFilesAt(join(home, '.abu', 'memory'))).toMatchObject([{ filename: 'note.md' }]);
       await expect(scanMemoryFilesAt(linked)).rejects.toThrow('Invalid memory directory');
-      expect(await loadMemoryIndex()).toBe('');
+      expect(await loadMemoryIndex()).toContain('note.md');
       symlinkSync(join(memory, 'note.md'), join(memory, 'MEMORY.md'));
-      await expect(loadMemoryIndex()).rejects.toThrow('MEMORY.md');
+      expect(await loadMemoryIndex()).toContain('note.md');
     });
     symlinkSync(home, join(data, 'other'));
     expect(await memoryTarget(join(data, 'other'), null, join(data, 'other/.abu/memory/note.md'))).toBe(false);

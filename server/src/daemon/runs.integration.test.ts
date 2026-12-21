@@ -474,7 +474,7 @@ describe('RunService', () => {
         type: 'object', properties: { action: { type: 'string' } }, required: ['action'],
       } });
       await office.client.call('session.hello', { deviceId: office.device.deviceId, appVersion: '1', platform: 'darwin',
-        protocolVersion: 1, minServerProtocol: 1, capabilities: [] });
+        protocolVersion: 2, minServerProtocol: 2, capabilities: [] });
       expect(sessions.remoteSession(office.device.deviceId)).toBeDefined();
       const conversationId = 'inspect-windows';
       fixture.createConversation(conversationId);
@@ -540,7 +540,7 @@ describe('RunService', () => {
       await office.client.subscribe(null, () => {});
       await laptop.client.subscribe(null, () => {});
       await office.client.sendPresence(true);
-      await office.client.call('session.hello', { deviceId: office.device.deviceId, appVersion: '1', platform: 'darwin', protocolVersion: 1, minServerProtocol: 1, capabilities: [] });
+      await office.client.call('session.hello', { deviceId: office.device.deviceId, appVersion: '1', platform: 'darwin', protocolVersion: 2, minServerProtocol: 2, capabilities: [] });
       fixture.createConversation('notes');
       fixture.service.enqueue({ conversationId: 'notes', source: 'user', message: 'Write the note', hidden: false });
       await until(fixture, stateIs(fixture, 'notes', 'waiting', 'failed'));
@@ -2512,7 +2512,7 @@ describe('RunService', () => {
           ['env.fetch', { url: 'https://shop.example/api', method: 'POST', headers: [] }],
           ['env.job.start', { toolUseId: 'job-2', cmd: ['/bin/sh', '-c', 'echo after-stop'], cwd: '/workspace', maxOutputBytes: 4096 }],
           ['env.job.stop', { jobId: job.jobId }],
-          ['memory.commit', { changes: [{ path: 'memory/after-stop.md', sha256: null, content: 'note' }] }],
+          ['memory.commit', { action: 'add', changes: [{ path: 'memory/after-stop.md', sha256: null, content: '---\nname: note\n---\nbody' }] }],
           ['memory.touch', { paths: ['memory/after-stop.md'] }],
           ['ops.begin', { toolUseId: 'op-2', toolName: 'abu-browser__click', inputDigest: 'digest-2', userText: 'Click' }],
           ['ops.complete', { opId: op.opId, result: { ok: true } }],

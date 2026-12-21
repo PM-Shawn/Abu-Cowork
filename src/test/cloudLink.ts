@@ -1,7 +1,7 @@
 import { CloudHostError } from '@/core/cloud/bridge';
 import type { CloudLink, CloudTransport, PairedServer } from '@/core/cloud/client';
 import { CloudConnection, type CloudConnectionDeps } from '@/core/cloud/connection';
-import hello from '../../protocol/fixtures/v1/session.hello.response.json';
+import hello from '../../protocol/fixtures/v2/session.hello.response.json';
 
 /** What the server sends back for a request; undefined leaves the request without an answer. */
 export type ScriptedReply = { result: unknown } | { error: { code: number; message: string } } | undefined;

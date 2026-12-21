@@ -30,8 +30,8 @@ import {
   rename,
 } from '@tauri-apps/plugin-fs';
 import { homeDir } from '@tauri-apps/api/path';
-import { joinPath, normalizeSeparators } from '../../utils/pathUtils';
-import { sanitizePath } from '../memdir/paths';
+import { joinPath } from '../../utils/pathUtils';
+import { prepareProject, deleteProjectEntry } from '@/core/memdir/projectAccess';
 import { atomicWrite } from '../../utils/atomicFs';
 import { assertSkillNameAllowed } from './skillPolicy';
 import type { ProactivityLevel } from '../agent/prompts/skillsGuidance';
@@ -98,7 +98,7 @@ interface DraftSidecar {
 
 async function getProjectSkillsDir(workspacePath: string): Promise<string> {
   const home = await homeDir();
-  const key = sanitizePath(normalizeSeparators(workspacePath));
+  const key = await prepareProject(workspacePath);
   return joinPath(home, '.abu/projects', key, 'skills');
 }
 
@@ -351,6 +351,7 @@ export async function rejectDraft(
   skillName: string,
   workspacePath: string,
   _reason?: string,
+  automatic = false,
 ): Promise<{ trashDir: string }> {
   void _reason;
   const draftsRoot = await getDraftsRoot(workspacePath);
@@ -359,10 +360,15 @@ export async function rejectDraft(
     throw new Error(`Draft "${skillName}" not found at ${sourceDir}`);
   }
 
-  const trashRoot = await getTrashRoot(workspacePath);
-  await mkdir(trashRoot, { recursive: true });
-  const trashDir = joinPath(trashRoot, `${skillName}-${Date.now()}`);
-  await rename(sourceDir, trashDir);
+  const trashRoot = joinPath(draftsRoot, TRASH_DIRNAME);
+  const trash = `${skillName}-${Date.now()}`;
+  const trashDir = joinPath(trashRoot, trash);
+  if (automatic) {
+    await mkdir(trashRoot, { recursive: true });
+    await rename(sourceDir, trashDir);
+  } else {
+    await deleteProjectEntry(workspacePath, 'skills/drafts/' + skillName, trash);
+  }
   return { trashDir };
 }
 
@@ -376,7 +382,7 @@ export async function cleanExpiredDrafts(workspacePath: string): Promise<number>
   let swept = 0;
   for (const draft of drafts) {
     if (draft.expiresAt <= now) {
-      await rejectDraft(draft.skillName, workspacePath).catch(() => {
+      await rejectDraft(draft.skillName, workspacePath, undefined, true).catch(() => {
         /* swallow — a single bad draft shouldn't halt the sweep */
       });
       swept++;

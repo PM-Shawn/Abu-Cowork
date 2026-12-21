@@ -9,20 +9,22 @@ import { CHAT_PLACEHOLDER, READY_TIMEOUT, startOpenAiMock, taskRequests, waitFor
 async function quit(app: ElectronApplication, closeWindow = false): Promise<void> {
   const page = await app.firstWindow();
   const closed = app.waitForEvent('close', { timeout: READY_TIMEOUT });
-  if (closeWindow) {
-    await app.evaluate(({ BrowserWindow }) => {
+  // With nothing to confirm the process can exit before the evaluate reply arrives; `closed` proves the exit.
+  const requested = (closeWindow
+    ? app.evaluate(({ BrowserWindow }) => {
       const main = BrowserWindow.getAllWindows().find(window => window.webContents.getURL().includes('dist-electron-spike/index.html'));
       if (!main) throw new Error('Main window unavailable');
       main.close();
-    });
-  } else {
-    await app.evaluate(({ app: electronApp }) => electronApp.quit());
-  }
+    })
+    : app.evaluate(({ app: electronApp }) => electronApp.quit()))
+    .catch(error => { if (!/Execution context was destroyed/.test(String(error))) throw error; });
+  await Promise.race([closed, requested]);
   const confirmation = page.getByRole('alertdialog').filter({ hasText: '阿布还在处理任务，现在退出会中断它。' });
   const answering = confirmation.getByRole('button', { name: '退出', exact: true }).click({ timeout: READY_TIMEOUT })
     .catch(error => { if (!page.isClosed()) throw error; });
   await Promise.race([closed, answering]);
   await closed;
+  await requested;
 }
 
 async function openHistory(app: ElectronApplication, title: string): Promise<Page> {
@@ -77,6 +79,8 @@ for (const ending of ['stop', 'stop-close', 'stop-settled', 'complete'] as const
       await expect(page.getByText(reply, { exact: true })).toBeVisible({ timeout: READY_TIMEOUT });
       await expect(page.getByText('发送失败', { exact: true })).toHaveCount(0);
       if (stopped) await expect(page.getByText(/^(?:你在 .* 后停止了|You stopped after .*)$/)).toBeVisible();
+      // The reopened task is settled: nothing is shown as still running.
+      await expect(page.getByRole('button', { name: /^(停止|Stop)$/, exact: true })).toHaveCount(0);
       await page.getByPlaceholder(CHAT_PLACEHOLDER).fill('continue task');
       await page.getByPlaceholder(CHAT_PLACEHOLDER).press('Enter');
       await expect(page.getByText(continuation, { exact: true })).toBeVisible({ timeout: READY_TIMEOUT });
@@ -88,6 +92,8 @@ for (const ending of ['stop', 'stop-close', 'stop-settled', 'complete'] as const
       page = await openHistory(app, prompt);
       await expect(page.getByText(reply, { exact: true })).toBeVisible({ timeout: READY_TIMEOUT });
       await expect(page.getByText(continuation, { exact: true })).toBeVisible({ timeout: READY_TIMEOUT });
+      if (stopped) await expect(page.getByText(/^(?:你在 .* 后停止了|You stopped after .*)$/)).toBeVisible();
+      await expect(page.getByRole('button', { name: /^(停止|Stop)$/, exact: true })).toHaveCount(0);
       await testInfo.attach('durability-result', { body: JSON.stringify({ ending, root: root.rootDir, requests: taskRequests(mock).length, passed: true }), contentType: 'application/json' });
     } finally {
       if (app) await closeAbuElectron(app);

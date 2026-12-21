@@ -124,6 +124,7 @@ export async function startRunFixture(options: RunFixtureOptions): Promise<RunFi
   let store = openStore(path.join(dataDir, 'abu.db'), () => Date.now());
   let events = createEventLog(store);
   let library = createLibrary(store, new TransferRegistry(store.now), events.publishEvent);
+  await library.start();
   const published: EventRecord[] = [];
   // A published event is activity too: `until` checks again after it.
   const record = (event: EventRecord) => { published.push(event); poke(); };
@@ -188,6 +189,8 @@ export async function startRunFixture(options: RunFixtureOptions): Promise<RunFi
     },
     async restart() {
       await fixture.service.halt();
+      library = createLibrary(store, new TransferRegistry(store.now), events.publishEvent);
+      await library.start();
       fixture.service = watch(await start());
       return fixture.service;
     },
@@ -195,6 +198,7 @@ export async function startRunFixture(options: RunFixtureOptions): Promise<RunFi
       fixture.store = store = openStore(path.join(dataDir, 'abu.db'), () => Date.now());
       fixture.events = events = createEventLog(store);
       library = createLibrary(store, new TransferRegistry(store.now), events.publishEvent);
+      await library.start();
       events.listen(record);
       fixture.service = watch(await start());
       return fixture.service;

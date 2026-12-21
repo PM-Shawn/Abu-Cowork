@@ -289,7 +289,7 @@ class TriggerEngine {
       hour: '2-digit',
       minute: '2-digit',
     });
-    const conversationId = host.createConversation(trigger, workspacePath, `[Trigger] ${trigger.name} - ${timeStr}`);
+    const conversationId = await host.createConversation(trigger, workspacePath, `[Trigger] ${trigger.name} - ${timeStr}`);
 
     // Event summary for run history (truncate to 200 chars)
     const eventSummary = JSON.stringify(payload.data).slice(0, 200);

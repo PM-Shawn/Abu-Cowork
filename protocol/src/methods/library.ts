@@ -7,11 +7,27 @@ import { MAX_LIBRARY_FILE_BYTES } from '../libraryFiles.mjs';
 
 export const hlc = z.strictObject({ time: timestamp, counter: uint, deviceId: id });
 const syncEntry = { id, hlc };
+const projectAssignments = z.array(z.strictObject({
+  key: z.string().regex(/^p2_[a-zA-Z0-9-]{0,32}_[a-f0-9]{64}$/),
+  folder: z.string().regex(/^[a-zA-Z0-9-]{1,220}$/), owns: z.boolean(),
+}));
+const copySource = z.strictObject({
+  folder: z.string().regex(/^[a-zA-Z0-9-]{1,220}$/), filenameHash: sha256, sha256,
+});
+const origin = copySource.optional();
+const claims = z.array(z.strictObject({ path: filePath, origin: copySource }));
+const version = z.strictObject({ sha256, hlc });
+const versions = z.array(version.extend({ path: filePath, syncHash: sha256.optional() })).optional();
+const liveFile = z.strictObject({ path: filePath, hlc, deleted: z.literal(false), sha256, size: uint, transferId: id, origin });
 const libraryChange = z.discriminatedUnion('deleted', [
-  z.strictObject({ path: filePath, hlc, deleted: z.literal(false), sha256, size: uint, transferId: id }),
+  liveFile.extend({ syncHash: sha256.optional() }),
   z.strictObject({ path: filePath, hlc, deleted: z.literal(true), sha256: sha256.optional() }),
 ]);
-const migrationFile = z.strictObject({ path: filePath, sha256, size: uint, transferId: id });
+const pushChange = z.discriminatedUnion('deleted', [
+  liveFile.extend({ former: version.optional() }),
+  z.strictObject({ path: filePath, hlc, deleted: z.literal(true), expected: version }),
+]);
+const migrationFile = z.strictObject({ path: filePath, sha256, size: uint, transferId: id, hlc: hlc.optional(), origin, former: version.optional() });
 const deviceConnector = z.strictObject({
   connectorId: id, name, reason: z.enum(['localOnly', 'userExcluded']),
   tools: z.array(z.strictObject({ name, description: z.string(), inputSchema: jsonObject })),
@@ -83,6 +99,7 @@ export const TASK_PREFERENCE_KEYS = Object.keys(taskPreferences.shape) as Array<
 export const libraryMethods = {
   'migration.apply': {
     params: mutation({
+      projects: projectAssignments.optional(),
       selection: z.strictObject({
         migrationId: z.uuidv4(), revision: z.int().positive(), providers: z.array(id), connectors: z.array(id), sitePermissions: z.array(id),
       }).optional(),
@@ -94,7 +111,7 @@ export const libraryMethods = {
       // The server checks `values` against `taskPreferences` and fails this item alone.
       preferences: z.strictObject({ hlc, values: jsonObject }).optional(),
     }),
-    result: z.strictObject({ items: z.array(migrationOutcome) }),
+    result: z.strictObject({ items: z.array(migrationOutcome), projects: projectAssignments.optional(), versions }),
   },
   'connectors.probe': { params: mutation({ connector }), result: connectorOutcome },
   'library.files.put': {
@@ -103,11 +120,13 @@ export const libraryMethods = {
   },
   'library.pull': {
     params: z.strictObject({ since: hlc.nullable() }),
-    result: z.strictObject({ changes: z.array(libraryChange), cursor: hlc.nullable(), transfers: z.array(transfer) }),
+    result: z.strictObject({ changes: z.array(libraryChange), cursor: hlc.nullable(), transfers: z.array(transfer),
+      projects: projectAssignments.optional() }),
   },
   'library.push': {
-    params: mutation({ changes: z.array(libraryChange) }),
+    params: mutation({ changes: z.array(pushChange), projects: projectAssignments.optional(), origins: claims.optional() }),
     result: ack.extend({
+      projects: projectAssignments.optional(), confirmed: claims.optional(), versions,
       failed: z.array(z.strictObject({ path: filePath, status: z.literal('failed'), reason: id })).optional(),
     }),
   },

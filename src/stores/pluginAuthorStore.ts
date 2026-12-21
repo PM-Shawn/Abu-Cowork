@@ -3,6 +3,7 @@ import { homeDir } from '@tauri-apps/api/path';
 import { deletePluginAuthor, bindPluginAuthor, validatePluginAuthor, createPluginAuthor, listPluginAuthors, preparePluginAuthor, type PluginAuthor } from '@/core/plugin/authorBridge';
 import { planPreparedInstall, releasePreparedInstall, type InstallDisclosure } from '@/core/plugin/installer';
 import { createGeneralShellConversation } from '@/core/app/generalShellConversation';
+import { registerProject } from '@/core/memdir/projectAccess';
 import { useChatStore } from './chatStore';
 import { useSettingsStore } from './settingsStore';
 import { getI18n, format } from '@/i18n';
@@ -25,6 +26,7 @@ async function openAuthor(author: PluginAuthor, shell: AuthorShell) {
   if (author.conversationId && (chat.conversations[author.conversationId] || chat.conversationIndex[author.conversationId])) {
     await chat.switchConversation(author.conversationId);
   } else {
+    await registerProject(author.sourceDir);
     const conversationId = createGeneralShellConversation(author.sourceDir, shell);
     await bindPluginAuthor(author.id, conversationId, author.conversationId);
     chat.renameConversation(conversationId, format(getI18n().toolbox.pluginsAuthorConversation, { name: author.name ?? getI18n().toolbox.pluginsDraft }));

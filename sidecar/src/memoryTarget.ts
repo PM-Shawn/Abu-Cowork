@@ -1,11 +1,8 @@
 import { lstatSync } from 'node:fs';
 import path from 'node:path';
-import { isPortableName } from '@abu/protocol/library-files';
+import { validMemoryFilename } from '@abu/protocol/library-files';
 
-export function validMemoryFilename(name: string): boolean {
-  return isPortableName(name) && !name.startsWith('.') && name.endsWith('.md')
-    && !['MEMORY.MD', 'SOUL.MD'].includes(name.toUpperCase());
-}
+export { validMemoryFilename };
 
 export function memoryTarget(home: string, key: string | null, target: string, directory = false): boolean {
   const absolute = path.resolve(target);

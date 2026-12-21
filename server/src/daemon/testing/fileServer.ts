@@ -212,12 +212,12 @@ interface FileSessionOptions {
  */
 export function fileTransport(store: Store, options: FileSessionOptions) {
   const identity = createServerIdentity(store, 'Cloud');
-  const device = registerDevice(store, { type: options.type ?? 'desktop', publicKey: options.name ?? 'desktop', name: options.name ?? 'Desktop', appVersion: '1', protocolVersion: 1 });
+  const device = registerDevice(store, { type: options.type ?? 'desktop', publicKey: options.name ?? 'desktop', name: options.name ?? 'Desktop', appVersion: '1', protocolVersion: 2 });
   const events = options.events ?? createEventLog(store);
   const router = options.router ?? new MethodRouter();
   const deps: SessionDeps = {
     store, identity, events, router, registry: options.registry ?? new SessionRegistry(), idempotency: new IdempotencyCache(store),
-    versions: { serverVersion: '1', protocolVersion: 1, minClientProtocol: 1, capabilities: [] },
+    versions: { serverVersion: '1', protocolVersion: 2, minClientProtocol: 2, capabilities: [] },
   };
   return { identity, device, events, router, ...sessionTransport(device, deps) };
 }

@@ -268,7 +268,8 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
       runs?.setUpdatePause(paused, atBoundary);
     } });
   updates.register(link.router);
-  let library = createLibrary(store, link.transfers, link.events.publishEvent);
+  const library = createLibrary(store, link.transfers, link.events.publishEvent);
+  await library.start();
   const localWebhook = options.runs && options.webhookOrigin ? createWebhookServer(webhooks) : undefined;
   if (options.runs && driver) {
     // A sign-in browser belongs to one sign-in; none survives a daemon stop.
@@ -501,7 +502,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
         updates.register(link.router);
         registerBackups();
         registerStorage();
-        library = createLibrary(store, link.transfers, link.events.publishEvent);
+        library.reconnect(link.transfers, link.events.publishEvent);
         scanLibrary = registerMigrationMethods(store, link, settingsSynced, options.runs?.imageVersion, syncBrowserPermissions, library);
         await options.extend?.(services());
         return { relay: config.relayUrl };

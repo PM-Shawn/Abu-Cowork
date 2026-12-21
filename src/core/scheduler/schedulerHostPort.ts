@@ -8,7 +8,7 @@ import type { getBrowserSignalCursor } from '@/core/observability/browserSignals
 import type { appendBrowserRunReportMessage, buildUnattendedBrowserReport } from '@/core/observability/browserRunReportEmitter';
 
 export interface SchedulerHost {
-  createConversation(task: ScheduledTask, title: string): string;
+  createConversation(task: ScheduledTask, title: string): string | Promise<string>;
   createAuthorizationScope: typeof createAuthorizationScope;
   disposeAuthorizationScope: typeof disposeAuthorizationScope;
   authorizeWorkspace: typeof scopedAuthorizeWorkspace;

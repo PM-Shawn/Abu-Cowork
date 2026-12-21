@@ -109,6 +109,7 @@ export interface ToolBatchParams {
   confirmCb: (info: ConfirmationInfo) => Promise<boolean>;
   filePermCb: FilePermissionCallback;
   toolContext: ToolExecutionContext;
+  conversationReads?: Set<string>;
   /** ToolInvoker port instance, resolved once by the caller (agentLoop.ts)
    *  and threaded in — same discipline as the other resolve-once locals. */
   toolInvoker: ToolInvoker;
@@ -391,6 +392,7 @@ export async function executeToolBatch(params: ToolBatchParams): Promise<ToolBat
       }
       // Extract string for display/hooks; keep rich content for LLM
       const resultStr = toolInvoker.toolResultToString(rawResult);
+      if (tc.name === TOOL_NAMES.RECALL && metadata?.readConversationText) params.conversationReads?.add(tc.id);
       const resultContent: ToolResultContent[] | undefined =
         typeof rawResult !== 'string' ? rawResult : undefined;
       const requiresUserRecovery = Boolean(

@@ -27,7 +27,7 @@ it.each(['result', 'deferred', 'error'])('keeps the delivered operation and reco
     beginOperation(store, { conversationId, runId, toolUseId, toolName: tool, inputDigest: digest, userText: 'Save notes', confirmedText: 'Confirmed' });
     await desktop.client.sendPresence(true);
     await desktop.client.call('session.hello', { deviceId: desktop.device.deviceId, appVersion: '1', platform: 'darwin',
-      protocolVersion: 1, minServerProtocol: 1, capabilities: [] });
+      protocolVersion: 2, minServerProtocol: 2, capabilities: [] });
     const pending = invokeLocalStep(store, registry, conversationId, { deviceId: desktop.device.deviceId, tool,
       input, reason: 'Save notes', toolUseId, argsSha256: digest }, runId);
     await delivered.promise;
@@ -57,7 +57,7 @@ it('defers a device step after sixty seconds without a reply', async () => {
   try {
     await desktop.client.sendPresence(true);
     await desktop.client.call('session.hello', { deviceId: desktop.device.deviceId, appVersion: '1', platform: 'darwin',
-      protocolVersion: 1, minServerProtocol: 1, capabilities: [] });
+      protocolVersion: 2, minServerProtocol: 2, capabilities: [] });
     const input = { path: '/Documents/notes' };
     const pending = invokeLocalStep(store, registry, 'conversation-1', { deviceId: desktop.device.deviceId,
       tool: 'read_device_file', input, reason: 'Read notes', toolUseId: 'read-1', argsSha256: externalInputDigest(input) });
@@ -94,11 +94,11 @@ it('requires current consent and routes a device tool only to its own computer',
     expect(builtinDeviceTools(store, 'conversation-1', registry)).toContainEqual(expect.objectContaining({ name: 'read_device_file', deviceId: first.device.deviceId }));
     await second.client.sendPresence(true);
     await second.client.call('session.hello', { deviceId: second.device.deviceId, appVersion: '1', platform: 'darwin',
-      protocolVersion: 1, minServerProtocol: 1, capabilities: [] });
+      protocolVersion: 2, minServerProtocol: 2, capabilities: [] });
     expect(await invoke()).toMatchObject({ deferred: true });
     await first.client.sendPresence(true);
     await first.client.call('session.hello', { deviceId: first.device.deviceId, appVersion: '1', platform: 'darwin',
-      protocolVersion: 1, minServerProtocol: 1, capabilities: [] });
+      protocolVersion: 2, minServerProtocol: 2, capabilities: [] });
     expect(await invoke()).toMatchObject({ result: expect.stringContaining('Office') });
     expect(received).toEqual(['Office']);
     await vi.advanceTimersByTimeAsync(60_000);
@@ -109,7 +109,7 @@ it('requires current consent and routes a device tool only to its own computer',
     store.db.prepare('UPDATE devices SET removed_at=? WHERE id=?').run(clock(), first.device.deviceId);
     await second.client.sendPresence(true);
     await second.client.call('session.hello', { deviceId: second.device.deviceId, appVersion: '1', platform: 'darwin',
-      protocolVersion: 1, minServerProtocol: 1, capabilities: [] });
+      protocolVersion: 2, minServerProtocol: 2, capabilities: [] });
     expect(builtinDeviceTools(store, 'conversation-1', registry).find(tool => tool.name === 'read_device_file')?.deviceId)
       .toBe(first.device.deviceId);
     await second.close();

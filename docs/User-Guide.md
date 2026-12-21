@@ -143,7 +143,7 @@ If a task already has a workspace but no project, Abu may also offer to promote 
 
 View personal and project memory under **Settings → Memory**. User rules live at `~/.abu/ABU.md`; project rules live at `{workspace}/.abu/ABU.md`, with optional modules under `{workspace}/.abu/rules/*.md`.
 
-Project memory is stored under `~/.abu/projects/<workspace-key>/memory/` and is not written to your Git repository by default. For identity, account, financial, medical, or confidential business data, mark the memory private and keep its index description limited to the topic rather than the sensitive value.
+Each folder has its own `~/.abu/projects/p2_<folder-label>_<sha256>/` directory. The label uses up to 32 characters of the folder name. The SHA-256 digest covers the full normalized path. Project memories live in `memory/`, generated skills in `skills/`, and drafts in `skills/drafts/`. These files stay outside your Git repository by default. For identity, account, financial, medical, or confidential business data, mark the memory private and keep its index description limited to the topic.
 
 ## Web browsing
 

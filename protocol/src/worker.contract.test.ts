@@ -15,6 +15,51 @@ function split(file: string): { name: string; direction: string } {
 }
 
 describe('worker protocol fixtures', () => {
+  describe('memory.commit', () => {
+    const removed = { path: 'memory/a.md', content: null, sha256: 'a'.repeat(64), identity: 'b'.repeat(64) };
+    const another = { ...removed, path: 'memory/b.md' };
+    const added = { path: 'memory/new.md', content: 'note', sha256: null };
+    const edited = { ...removed, content: 'changed' };
+    const renamed = { ...added, path: 'memory/private_' + 'c'.repeat(32) + '.md' };
+
+    it.each([
+      { action: 'delete', changes: [removed] },
+      { action: 'clear', changes: [removed, another] },
+      { action: 'add', changes: [added] },
+      { action: 'add', changes: [added, removed] },
+      { action: 'edit', changes: [edited] },
+      { action: 'edit', changes: [renamed, removed] },
+      { action: 'edit', changes: [{ ...edited, path: renamed.path }, removed] },
+    ])('accepts a confirmed $action batch %#', params => {
+      expect(parseWorkerParams('memory.commit', params)).toEqual(params);
+    });
+
+    it.each([
+      { changes: [removed] },
+      { action: 'delete', changes: [{ ...removed, identity: undefined }] },
+      { action: 'delete', changes: [{ ...removed, sha256: null }] },
+      { action: 'delete', changes: [removed, another] },
+      { action: 'delete', changes: [edited] },
+      { action: 'clear', changes: [removed, { ...another, identity: undefined }] },
+      { action: 'clear', changes: [removed, { ...another, path: 'projects/demo/memory/b.md' }] },
+      { action: 'clear', changes: [removed, removed] },
+      { action: 'clear', changes: [edited] },
+      { action: 'add', changes: [removed] },
+      { action: 'add', changes: [edited] },
+      { action: 'add', changes: [{ ...added, identity: removed.identity }] },
+      { action: 'add', changes: [added, { ...removed, identity: undefined }] },
+      { action: 'add', changes: [added, removed, another] },
+      { action: 'add', changes: [added, edited] },
+      { action: 'edit', changes: [added] },
+      { action: 'edit', changes: [removed] },
+      { action: 'edit', changes: [{ ...edited, identity: undefined }] },
+      { action: 'edit', changes: [renamed, { ...removed, identity: undefined }] },
+      { action: 'edit', changes: [renamed, removed, another] },
+      { action: 'edit', changes: [removed, renamed] },
+    ])('rejects a malformed memory batch %#', params => {
+      expect(() => parseWorkerParams('memory.commit', params)).toThrow(ProtocolError);
+    });
+  });
   it.each(Object.entries(fixtures))('validates %s', (file, source) => {
     const { name, direction } = split(file);
     const message = JSON.parse(source) as { jsonrpc: string; method?: string; params?: unknown; result?: unknown };
@@ -43,7 +88,7 @@ describe('worker protocol fixtures', () => {
     }));
     const expected = [
       ...['worker.start', 'worker.stopAtStepBoundary', 'worker.cancelStopAtStepBoundary', 'worker.abort', 'worker.settings', 'state.load', 'state.save',
-        'approvals.lookup', 'questions.lookup', 'env.exec', 'env.file', 'env.cdp', 'env.fetch', 'env.job.start', 'web.search', 'memory.conversations', 'memory.commit',
+        'approvals.lookup', 'questions.lookup', 'env.exec', 'env.file', 'env.cdp', 'env.fetch', 'env.job.start', 'web.search', 'memory.conversations', 'memory.commit', 'memory.epoch',
         'memory.touch', 'env.job.read', 'env.job.stop', 'ops.begin', 'ops.complete', 'wait.enter', 'localStep.invoke', 'connector.call', 'run.settled',
         'worker.browser.open', 'worker.browser.serve', 'worker.browser.input', 'worker.browser.snapshot', 'worker.browser.close', 'worker.browser.signIn',
         'browser.login.load', 'browser.login.refresh', 'browser.login.invalidate', 'browser.frame']

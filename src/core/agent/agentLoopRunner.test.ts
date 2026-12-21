@@ -336,6 +336,7 @@ vi.mock('./userInputQueue', () => ({
 }));
 
 vi.mock('./subagentRunner', () => ({
+  getSubagentMemoryWorkspace: (id: string) => id === 'sub-memory' ? '/child' : undefined,
   toSerializableTool: (t: { name: string; description: string; inputSchema: unknown }) => ({
     name: t.name,
     description: t.description,
@@ -1575,6 +1576,52 @@ describe('agentLoopRunner', () => {
   // ── native.invoke ──────────────────────────────────────────────────────
 
   describe('native.invoke handler (allowlist)', () => {
+    it('binds memory reads to the child task workspace even with a forged scope', async () => {
+      const { ensureHandlersRegistered } = await importFresh();
+      const { createRunResourceSettlement, registerRunResourceSettlement, unregisterRunResourceSettlement } =
+        await import('./runResourceSettlement');
+      ensureHandlersRegistered();
+      const runId = 'sub-memory';
+      const owner = createRunResourceSettlement();
+      registerRunResourceSettlement(runId, owner);
+      const handler = handlerFor(onSidecarRequest, 'native.invoke');
+      try {
+        await handler({ runId, cmd: 'memory_read', args: { filePath: 'note.md', restrictTo: '/other' } });
+        expect(tauriInvokeMock).toHaveBeenCalledWith('memory_read', { filePath: 'note.md', restrictTo: '/child' });
+        await handler({ runId, cmd: 'memory_epoch', args: { workspacePath: '/other' } });
+        expect(tauriInvokeMock).toHaveBeenCalledWith('memory_epoch', { forModel: true });
+      } finally {
+        unregisterRunResourceSettlement(runId, owner);
+      }
+    });
+
+    it('accepts extraction only for a foreground session and refuses later writes', async () => {
+      const { ensureHandlersRegistered, registerRunSession, unregisterRunSession } = await importFresh();
+      ensureHandlersRegistered();
+      registerRunSession('run-memory', makeSession({ workspacePathSnapshot: '/work' }));
+      registerRunSession('run-timer', makeSession({ scheduledTaskId: 'daily' }));
+      const handler = handlerFor(onSidecarRequest, 'native.invoke') as (p: unknown) => Promise<unknown>;
+      const request = { runId: 'run-memory', cmd: 'memory_extract' };
+      await expect(handler({ ...request, runId: 'run-timer' })).rejects.toThrow();
+      await expect(handler({ ...request, args: { workspacePath: '/other' } })).rejects.toThrow();
+      await expect(handler(request)).resolves.toBeUndefined();
+      await expect(handler({ ...request, cmd: 'memory_save', args: { filename: 'note.md' } })).rejects.toThrow();
+      unregisterRunSession(request.runId);
+      await expect(handler(request)).rejects.toThrow();
+    });
+
+    it('allows project preparation without inspection or deletion from the sidecar', async () => {
+      const { ensureHandlersRegistered, registerRunSession } = await importFresh();
+      ensureHandlersRegistered();
+      registerRunSession('run-native', makeSession());
+      const handler = handlerFor(onSidecarRequest, 'native.invoke') as (p: unknown) => Promise<unknown>;
+      const request = { runId: 'run-native', cmd: 'project_prepare', args: { workspacePath: '/work' } };
+      await handler(request);
+      expect(tauriInvokeMock).toHaveBeenCalledWith(request.cmd, request.args);
+      await expect(handler({ ...request, args: { ...request.args, inspect: true } })).rejects.toThrow();
+      await expect(handler({ ...request, cmd: 'project_delete' })).rejects.toThrow();
+    });
+
     it.each([
       'show_screen_border',
       'get_active_window',
@@ -6376,6 +6423,116 @@ describe('agentLoopRunner', () => {
         { p: 'chat', m: 'finishStreaming', a: ['conv-1', 'a1'] },
         { p: 'chat', m: 'setConversationStatus', a: ['conv-1', status] },
       ];
+
+      it.each([
+        ['a workspace selected mid-run', { workspacePath: '/selected' }, '/selected'],
+        ['confirmed global memory', { workspacePath: null }, null],
+        ['an unconfirmed workspace', {}, undefined],
+        ['a blank workspace', { workspacePath: ' ' }, undefined],
+        ['a missing conversation', undefined, undefined],
+      ] as const)('handles extraction for %s using the session conversation', async (_, current, expected) => {
+        const { runAgentLoopDispatched } = await importFresh();
+        const extraction = vi.spyOn(await import('../memdir/extractor'), 'extractMemoriesFromConversation');
+        pendingRun();
+        getConversationMock.mockReturnValue({ id: 'conv-1', workspacePath: null, messages: [], status: 'idle' });
+        const running = runAgentLoopDispatched('conv-1', 'hello');
+        await waitForCall(sidecarRequestMock);
+        const { runId } = sidecarRequestMock.mock.calls[0][1];
+        getConversationMock.mockImplementation((id: string) => current && id === 'conv-1'
+          ? { id, ...current, messages: [], status: 'running' } : undefined);
+        try {
+          await handlerFor(onSidecarRequest, 'native.invoke')({ runId, cmd: 'memory_extract' });
+          handlerFor(onSidecarNotification, 'agent.terminal')({
+            version: 1, runId, state: 'completed', result: { reason: 'completed' },
+          });
+          await running;
+          if (expected === undefined) expect(extraction).not.toHaveBeenCalled();
+          else expect(extraction).toHaveBeenCalledExactlyOnceWith('conv-1', expected);
+        } finally {
+          await extraction.mock.results[0]?.value;
+          extraction.mockRestore();
+        }
+      });
+
+      it('skips pending extraction when exit begins during the last message write', async () => {
+        const { runAgentLoopDispatched, closeRunningRunsForExit, acquireAgentDispatchBarrier } = await importFresh();
+        const extraction = vi.spyOn(await import('../memdir/extractor'), 'extractMemoriesFromConversation');
+        pendingRun();
+        getConversationMock.mockReturnValue({ id: 'conv-1', workspacePath: null, messages: [], status: 'idle' });
+        const running = runAgentLoopDispatched('conv-1', 'hello');
+        await waitForCall(sidecarRequestMock);
+        const { runId } = sidecarRequestMock.mock.calls[0][1];
+        const writing = deferred<void>();
+        const saved = deferred<void>();
+        waitForConversationPersistenceMock.mockImplementationOnce(async () => {
+          writing.resolve();
+          await saved.promise;
+        });
+        handlerFor(onSidecarNotification, 'agent.delta')({ runId, frames: endedFrames('completed') });
+        await handlerFor(onSidecarRequest, 'native.invoke')({ runId, cmd: 'memory_extract' });
+        handlerFor(onSidecarNotification, 'agent.terminal')({
+          version: 1, runId, state: 'completed', result: { reason: 'completed' },
+        });
+        await writing.promise;
+        closeRunningRunsForExit();
+        const barrier = acquireAgentDispatchBarrier();
+        try {
+          saved.resolve();
+          await barrier.wait();
+          await running;
+          expect(extraction).not.toHaveBeenCalled();
+        } finally {
+          extraction.mockRestore();
+          barrier.release();
+        }
+      });
+
+      it('reads the last assistant message only after the final frame and its write complete', async () => {
+        const { runAgentLoopDispatched } = await importFresh();
+        const saved: string[] = [];
+        const reads: string[][] = [];
+        const load = vi.spyOn(await import('../session/conversationStorage'), 'loadMessages')
+          .mockImplementation(async () => {
+            reads.push([...saved]);
+            return saved.map(content => ({ id: 'a1', role: 'assistant', timestamp: 1, content }));
+          });
+        const extraction = vi.spyOn(await import('../memdir/extractor'), 'extractMemoriesFromConversation');
+        pendingRun();
+        getConversationMock.mockReturnValue({ id: 'conv-1', workspacePath: null, messages: [], status: 'idle' });
+        const running = runAgentLoopDispatched('conv-1', 'hello');
+        await waitForCall(sidecarRequestMock);
+        const { runId } = sidecarRequestMock.mock.calls[0][1];
+        const frame = deferred<void>();
+        const write = deferred<void>();
+        const order: string[] = [];
+        applyDeltaFramesMock.mockImplementationOnce(async () => { await frame.promise; order.push('frame'); });
+        waitForConversationPersistenceMock.mockImplementationOnce(async () => {
+          order.push('write');
+          await write.promise;
+          saved.push('last assistant message');
+        });
+        handlerFor(onSidecarNotification, 'agent.delta')({ runId, frames: endedFrames('completed') });
+        try {
+          await handlerFor(onSidecarRequest, 'native.invoke')({ runId, cmd: 'memory_extract' });
+          handlerFor(onSidecarNotification, 'agent.terminal')({
+            version: 1, runId, state: 'completed', result: { reason: 'completed' },
+          });
+          frame.resolve();
+          await vi.waitFor(() => expect(order).toContain('write'));
+          expect(order).toEqual(['frame', 'write']);
+          expect.soft(reads).toEqual([]);
+          write.resolve();
+          await running;
+          await extraction.mock.results[0]?.value;
+          expect(reads).toEqual([['last assistant message']]);
+        } finally {
+          frame.resolve();
+          write.resolve();
+          await running;
+          extraction.mockRestore();
+          load.mockRestore();
+        }
+      });
 
       it('reaches the conversation only after the completed run state is saved', async () => {
         const { runAgentLoopDispatched } = await importFresh();

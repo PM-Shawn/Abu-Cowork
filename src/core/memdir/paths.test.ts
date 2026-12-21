@@ -1,5 +1,37 @@
-import { describe, it, expect, beforeEach } from 'vitest';
-import { sanitizePath, getMemoryDir, getMemoryEntrypoint, isMemoryPath, _resetCachedHome } from './paths';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { getMemoryDir, getMemoryEntrypoint, isMemoryPath, _resetCachedHome } from './paths';
+import { sanitizePath } from './legacyProjectKey';
+import { projectKey } from './projectKey';
+import { getMemoryDir as sidecarMemoryDir } from '../../../sidecar/src/shims/memdirPaths';
+import { invoke } from '@tauri-apps/api/core';
+
+describe('projectKey', () => {
+  afterEach(() => vi.unstubAllEnvs());
+  it('separates folders with the same legacy name', () => {
+    expect(projectKey('/work/合同')).not.toBe(projectKey('/work/工资'));
+    expect(projectKey('/work/a-b')).not.toBe(projectKey('/work/a_b'));
+    expect(projectKey('/work/A')).not.toBe(projectKey('/work/a'));
+    expect(projectKey('/work/' + 'a'.repeat(40))).toMatch(/^p2_a{32}_[a-f0-9]{64}$/);
+  });
+
+  it('normalizes separators, NFC, drive letters and UNC paths', () => {
+    expect(projectKey('/a//é/')).toBe(projectKey('/a/e\u0301'));
+    expect(projectKey('C:\\Work\\A')).toBe(projectKey('c:/work/a/'));
+    expect(projectKey('\\\\Server\\Share')).toBe(projectKey('//server/share/'));
+    expect(projectKey('//server/share')).not.toBe(projectKey('/server/share'));
+    expect(projectKey('C:/')).toBe(projectKey('c:\\'));
+    expect(projectKey('/')).not.toBe(projectKey(''));
+  });
+
+  it('prepares the same project in both processes', async () => {
+    vi.stubEnv('ABU_HOME_DIR', '/Users/testuser');
+    const ws = '/work/合同';
+    for (const resolve of [getMemoryDir, sidecarMemoryDir]) {
+      expect(await resolve(ws)).toContain(`/projects/${projectKey(ws)}/memory`);
+      expect(invoke).toHaveBeenLastCalledWith('project_prepare', { workspacePath: ws });
+    }
+  });
+});
 
 beforeEach(() => {
   _resetCachedHome();

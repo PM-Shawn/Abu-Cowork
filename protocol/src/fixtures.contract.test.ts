@@ -3,14 +3,14 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import type { ZodType } from 'zod';
 import {
-  CAPABILITIES, ProtocolError, RpcErrorCode, channelGroup, checkCompatibility, decodeLine,
+  CAPABILITIES, MIN_CLIENT_PROTOCOL, MIN_SERVER_PROTOCOL, PROTOCOL_VERSION, ProtocolError, RpcErrorCode, channelGroup, checkCompatibility, decodeLine,
   decodePairFrames, encodeLine, encodePairFrame, events, futureHttp, futureMethods, methods,
 } from './index.ts';
 import type { PairFrame } from './index.ts';
 import completedWithoutConversation from '../fixtures/invalid/triggers.list.response.json' with { type: 'json' };
 
 // `worker/` holds the worker protocol, which `worker.contract.test.ts` checks.
-const fixtures = import.meta.glob<string>(['../fixtures/v1/**/*.json', '!../fixtures/v1/worker/**'], {
+const fixtures = import.meta.glob<string>(['../fixtures/v1/**/*.json', '!../fixtures/v1/worker/**', '../fixtures/v2/*.json'], {
   eager: true, query: '?raw', import: 'default',
 });
 type MethodSchemas = { params: ZodType; result: ZodType };
@@ -19,7 +19,23 @@ const rpcEvents = new Map<string, ZodType>(Object.entries(events));
 const httpEndpoints = new Map<string, MethodSchemas>(Object.entries(futureHttp));
 const checkFixturesScript = fileURLToPath(new URL('../../scripts/check-protocol-fixtures.mjs', import.meta.url));
 
-describe('v1 fixtures', () => {
+it('requires project migration support at both ends and identifies the older peer', () => {
+  const current = { protocolVersion: PROTOCOL_VERSION, minClientProtocol: MIN_CLIENT_PROTOCOL, minServerProtocol: MIN_SERVER_PROTOCOL };
+  expect(checkCompatibility(current, { protocolVersion: 1, minClientProtocol: 1 })).toBe('serverTooOld');
+  expect(checkCompatibility({ protocolVersion: 1, minServerProtocol: 1 }, current)).toBe('clientTooOld');
+  expect(checkCompatibility(current, current)).toBe('ok');
+  expect(PROTOCOL_VERSION).toBe(2);
+});
+
+it('carries the original clock of an initial project copy', () => {
+  const params = { clientRequestId: '00000000-0000-4000-8000-000000000001', memory: [{
+    path: 'memory/a.md', sha256: 'a'.repeat(64), size: 1, transferId: 'transfer',
+    hlc: { time: 0, counter: 0, deviceId: 'desktop' },
+  }] };
+  expect(methods['migration.apply'].params.parse(params)).toEqual(params);
+});
+
+describe('protocol fixtures', () => {
   it('discovers protocol fixtures', () => {
     expect(RpcErrorCode.nameTakenBySpelling).toBe(-32016);
     expect(RpcErrorCode.certificateFailed).toBe(-32017);
@@ -37,6 +53,10 @@ describe('v1 fixtures', () => {
       return;
     }
 
+    if (file === '../fixtures/v1/library.push.request.json') {
+      expect(() => decodeLine(source)).toThrow('Invalid params for library.push');
+      return;
+    }
     const message = decodeLine(source);
     expect(encodeLine(message)).toBe(source.replace(/\r\n$/, '\n'));
     if (direction === 'event' && 'method' in message && message.method === 'event' && !('id' in message)) {
@@ -61,6 +81,13 @@ describe('v1 fixtures', () => {
     const result = spawnSync(process.execPath, [checkFixturesScript], { encoding: 'utf8' });
     expect(result.stderr).toBe('');
     expect(result.status).toBe(0);
+  });
+
+  it('requires versioned library and project decision examples for both sides of pairing', () => {
+    for (const rpc of ['library.push.request', 'library.push.response', 'library.pull.response',
+      'migration.apply.request', 'migration.apply.response']) {
+      expect.soft(fixtures['../fixtures/v2/' + rpc + '.json']).toBeDefined();
+    }
   });
 
   it('reports missing request, response, and event fixtures with exit code 1', () => {

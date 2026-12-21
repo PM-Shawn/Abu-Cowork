@@ -23,6 +23,7 @@ import { useI18n } from '@/i18n';
 import { useDiscoveryStore } from '@/stores/discoveryStore';
 import { useIMChannelStore } from '@/stores/imChannelStore';
 import { useProjectStore } from '@/stores/projectStore';
+import { registerProject } from '@/core/memdir/projectAccess';
 import { useTriggerStore } from '@/stores/triggerStore';
 import type { EditorTemplateDefaults } from '@/stores/triggerStore';
 import type { Trigger, TriggerCapability, TriggerFilterType, TriggerSourceType, OutputPlatform, OutputExtractMode } from '@/types/trigger';
@@ -298,7 +299,7 @@ export default function TriggerEditor({ onCloseAutoFocus }: {
     && !isDuplicateName && !saving && !(editingTriggerId && pendingAdoptions[editingTriggerId])
     && (!needsCloud || cloudReady) && !(location === 'cloud' && localFolder);
 
-  const handleSave = () => {
+  const handleSave = async () => {
     // The window stays on the page while it fades out; a key press there saves nothing.
     if (!showEditor) return;
     if (!canSave) return;
@@ -384,6 +385,12 @@ export default function TriggerEditor({ onCloseAutoFocus }: {
       return;
     }
 
+    const workspace = effectiveWorkspace || (source.type === 'file' && source.path);
+    if (workspace) {
+      await registerProject(workspace);
+      const editor = useTriggerStore.getState();
+      if (!editor.showEditor || editor.editingTriggerId !== editingTriggerId) return;
+    }
     if (editingTriggerId) {
       updateTrigger(editingTriggerId, {
         name: name.trim(),

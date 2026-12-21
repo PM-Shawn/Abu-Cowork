@@ -9,6 +9,7 @@ import { promptTokensOf } from '../llm/usageAccounting';
 import { LLMError, LOG_TOOL_ARG_PREVIEW, formatLlmDisplayError, formatLlmTerminalError } from '../llm/adapter';
 import { recordProviderCallOutcome, isConfigFailureCode } from '../llm/providerCallHealth';
 import { selectChatAdapter } from '../llm/selectChatAdapter';
+import { memoryRequestAdapter, type MemoryRequest } from '../memdir/requestMemory';
 import { getToolInvoker, type ToolInvoker, type FilePermissionCallback } from './ports/toolInvoker';
 import type { ConfirmationInfo } from '../tools/commandSafety';
 import type { ToolDefinition } from '../../types';
@@ -47,7 +48,6 @@ import type { RouteResult, IMContext } from './orchestrator';
 import type { PromptSection } from '../llm/promptSections';
 import { sectionsToString, mergeSections } from '../llm/promptSections';
 import { composeRequestPromptSections } from './requestPrompt';
-import { memoryIndexSection } from './prompts/memoryIndex';
 import { resolveRequestBudget } from '../llm/requestBudget';
 import { joinPath } from '../../utils/pathUtils';
 import { matchesToolName, parseToolPatterns } from '../skill/toolFilter';
@@ -1436,7 +1436,8 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
   // ('running'), else falls back to the local in-process adapter — the
   // kind-choosing condition itself is unchanged (P1-1).
   const adapterKind: AdapterKind = options?.modelIdentity?.adapterKind ?? adapterKindFor(getActiveProvider(settingsForModel), isEnterpriseGatewayMode);
-  const adapter: LLMAdapter = selectChatAdapter(adapterKind);
+  const baseAdapter: LLMAdapter = selectChatAdapter(adapterKind);
+  const memoryCalls = new Map<string, MemoryRequest>();
 
   // Validate required tools are available (blocking check — one-time at start)
   if (route.type === 'skill' && route.skill?.requiredTools) {
@@ -1949,22 +1950,24 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
   // *this* user message, surfaced as a dynamic system-prompt section. The
   // agent no longer needs to call read_memory for basic recall.
   //
-  // A worker may update the memory files between requests or resume in a new process.
-  let memoryRevision = restored ? undefined : toolInvoker.memoryRevision;
-  let promptSections = systemPromptSections;
-  let relevantMemoriesSection = restored?.relevantMemoriesSection ?? '';
-  async function refreshRelevantMemories() {
-    const { findRelevantMemories, formatRelevantMemoriesSection, extractQueryText } =
+  // Select from live files even when resuming a saved turn.
+  let relevantMemoriesSection = '';
+  let recheckMemories: (() => Promise<void>) | undefined;
+  try {
+    const { findRelevantMemories, formatRelevantMemoriesSection, extractQueryText, recheckRelevantMemories } =
       await import('../memdir/relevance');
     const queryText = extractQueryText(route.cleanInput);
     if (queryText) {
       const ws = toolContext.workspacePath;
-      const relevant = await findRelevantMemories(queryText, ws ?? null);
+      let relevant = await findRelevantMemories(queryText, ws ?? null);
       relevantMemoriesSection = formatRelevantMemoriesSection(relevant);
+      if (relevant.length) {
+        recheckMemories = async () => {
+          relevant = await recheckRelevantMemories(relevant);
+          relevantMemoriesSection = formatRelevantMemoriesSection(relevant);
+        };
+      }
     }
-  }
-  try {
-    if (!restored) await refreshRelevantMemories();
   } catch (err) {
     // Non-critical: log and continue without Phase 2 injection
     logger.warn('Phase 2 relevant-memory injection failed', { err });
@@ -1985,7 +1988,7 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
       usageAnchor, maxOutputTokensRecoveryCount, malformedToolCallRetried: malformedToolCallGuard.retried,
       textOnlyEndTurnNudge: textOnlyEndTurnNudge.snapshot(), planMode: getPlanMode(conversationId),
       browserDenials: { ...browserDenialStreak, tripped: browserDenials.tripped },
-      teamBounds: getRunBounds(options?.teamTaskId ?? loopId), relevantMemoriesSection, runProbedContextWindow,
+      teamBounds: getRunBounds(options?.teamTaskId ?? loopId), relevantMemoriesSection: '', runProbedContextWindow,
       ...(turn ? { turn: structuredClone(turn) } : {}),
       ...(searchedTools.size ? { searchedTools: [...searchedTools] } : {}),
       ...(result ? { result: structuredClone(result) } : {}),
@@ -2358,16 +2361,9 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
       // end (recency). Kept UNMERGED here so section identity (pinToEnd)
       // survives the compression-hint append below; merging happens once at
       // the send boundary.
-      if (memoryRevision !== toolInvoker.memoryRevision) {
-        memoryRevision = toolInvoker.memoryRevision;
-        const { loadMemoryIndex } = await import('../memdir/scan');
-        const indexes = await Promise.all([loadMemoryIndex(null), loadMemoryIndex(toolContext.workspacePath)]);
-        const content = indexes.filter(Boolean).join('\n');
-        promptSections = systemPromptSections.filter(section => section.name !== 'memory-index');
-        if (content.trim()) promptSections.push(memoryIndexSection(content, tools.some(tool => tool.name === 'recall')));
-        await refreshRelevantMemories();
-      }
-      const allSections = composeRequestPromptSections(promptSections, tools, deferredToolsSummary);
+      const allSections = composeRequestPromptSections(systemPromptSections, tools, deferredToolsSummary);
+      const adapter = memoryRequestAdapter(baseAdapter, toolContext.workspacePath ?? null, allSections,
+        { responseId: () => assistantMsgId, issued: memoryCalls });
       // String form for token estimation and context management
       const effectiveSystemPrompt = sectionsToString(allSections);
 
@@ -2560,7 +2556,6 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
         requestEstimate = measureView();
       }
       const measuredTokens = measureInputTokens(requestEstimate.total, measurementContext(), usageAnchor);
-      const volatileContextTail = volatileTailFor(boundaryView);
 
       // Step 2: Trim old screenshots dynamically based on context usage
       const usagePercent = getUsagePercent(measuredTokens, inputBudget);
@@ -2650,9 +2645,13 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
         return budgetResult;
       };
 
+      const refreshVolatileContextTail = async () => {
+        await recheckMemories?.();
+        return volatileTailFor(boundaryView);
+      };
       const chatOptions = {
         ...baseChatOptions,
-        volatileContextTail,
+        refreshVolatileContextTail,
         metadata: { conversationId },
         // 记账身份随请求一起进 adapter：页面按 source 分组，用户才能自己解释
         // 「我发了 10 条消息为什么是 23 次请求尝试」（任务书 U02）。
@@ -2995,7 +2994,6 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
           const recoveryChatOptions = {
             ...chatOptions,
             ...recoveryRequestOptions,
-            volatileContextTail: volatileTailFor(boundaryView),
           };
           try {
             await adapter.chat(preparedMessages, recoveryChatOptions, eventHandler);
@@ -3115,6 +3113,7 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
         await saveProgress(turnProgress(true));
         const batchResult = await executeToolBatch({
           collectedToolCalls: dispatchToolCalls,
+          conversationReads: memoryCalls.get(assistantMsgId)?.conversationReads,
           toolCallToStepId,
           conversationId,
           assistantMsgId,
@@ -3480,10 +3479,11 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
 
         // Auto-extract memories from desktop conversations (non-blocking).
         // IM conversations have their own extraction in channelRouter.ts.
-        if (interactiveDesktop && !taskContinuesElsewhere) {
-          const wsPath = convRecord?.workspacePath ?? getWorkspaceReader().getCurrentPath();
-          import('../memdir/extractor').then(({ extractMemoriesFromConversation }) =>
-            extractMemoriesFromConversation(conversationId, wsPath)
+        const extractionPath = convRecord?.workspacePath;
+        if (interactiveDesktop && !taskContinuesElsewhere &&
+          (extractionPath === null || (typeof extractionPath === 'string' && extractionPath.trim()))) {
+          await import('../memdir/extractor').then(({ scheduleMemoryExtraction }) =>
+            scheduleMemoryExtraction(conversationId, extractionPath)
           ).catch(() => {});
         }
 

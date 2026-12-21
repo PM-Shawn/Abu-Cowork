@@ -1,4 +1,6 @@
 import { setMigratedBrowserSettings } from '@/test/migratedBrowserSettings';
+import { invoke } from '@tauri-apps/api/core';
+import { failures, withProjectFailure } from '@/test/projectMigration';
 /**
  * Scheduler output-delivery tests (review finding [2]).
  *
@@ -286,6 +288,14 @@ describe('SchedulerEngine output delivery by exit reason', () => {
 
   afterEach(() => {
     useIMChannelStore.setState({ channels: {} });
+  });
+
+  it('releases the running task when project registration rejects', async () => {
+    const task = makeTask({ id: 'registration-error', workspacePath: '/work' });
+    vi.mocked(invoke).mockRejectedValueOnce(new Error('Registration unavailable'));
+    useScheduleStore.setState({ tasks: { [task.id]: task } });
+    await expect(schedulerEngine.runNow(task.id)).rejects.toThrow('Registration unavailable');
+    expect(schedulerEngine.isTaskRunning(task.id)).toBe(false);
   });
 
   it('delivers output when the run hit the turn cap (max_turns)', async () => {
@@ -1093,6 +1103,21 @@ describe('SchedulerEngine permission tier', () => {
   function latestRunError(taskId: string): string | undefined {
     return latestRun(taskId)?.error;
   }
+
+  it.each(failures)('runs scheduled tasks in both folders after a %s failure', async failure => {
+    await withProjectFailure(failure, '/work/blocked', async () => {
+      runWithProbe(async () => {}, 'completed');
+      for (const workspacePath of ['/work/blocked', '/unrelated']) {
+        const task = makeTask({ workspacePath });
+        useScheduleStore.setState({ tasks: { [task.id]: task } });
+        await schedulerEngine.runNow(task.id);
+        const run = latestRun(task.id);
+        expect(run?.error).toBeUndefined();
+        expect(useChatStore.getState().conversations[run!.conversationId].workspacePath).toBe(workspacePath);
+      }
+      expect(runAgentLoop).toHaveBeenCalledTimes(2);
+    });
+  });
 
   it('sets the run conversation permissionMode to the task\'s explicit mode', async () => {
     const task = makeTask({ id: 'task-explicit', permissionMode: 'autonomous' });

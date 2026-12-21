@@ -23,6 +23,7 @@ export function libraryCategory(path) {
   if (!parts.every(isPlainPathSegment) || parts.at(-1).startsWith('.')) return undefined;
   const project = parts[0] === 'projects';
   if (parts.length < (project ? 4 : 2)) return undefined;
+  if (project && parts[1].startsWith('.migrating-')) return undefined;
   const scope = parts[project ? 2 : 0];
   if (scope === 'memory' && parts.at(-1).toUpperCase() !== 'MEMORY.MD') return scope;
   if (scope === 'skills' || (!project && scope === 'agents')) return scope;
@@ -36,6 +37,11 @@ const utf8 = new TextEncoder();
 /** A name every computer can hold: plain on Windows and at most 255 bytes in UTF-8. */
 export function isPortableName(name) {
   return isPlainPathSegment(name) && utf8.encode(name).length <= MAX_NAME_BYTES;
+}
+
+export function validMemoryFilename(name) {
+  return isPortableName(name) && !name.startsWith('.') && name.toLowerCase().endsWith('.md')
+    && !['MEMORY.MD', 'SOUL.MD'].includes(name.toUpperCase());
 }
 
 /**

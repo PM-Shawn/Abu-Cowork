@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, symlinkSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, renameSync, symlinkSync, truncateSync, unlinkSync, writeFileSync } from 'node:fs';
+import { memoryIdentity } from '@/core/memdir/privateMemory';
 import { createNodeSecretRedactor } from '../worker/hosts/nodeSecretRedactor';
 import { workerOutput } from '../worker/workerOutput';
 import { createDaemonChannel } from '../worker/daemonChannel';
@@ -36,12 +37,77 @@ describe('server library', () => {
     const folder = join(home, '.abu/memory');
     writeMemory('bad.md');
     symlinkSync(join(folder, 'bad.md'), join(folder, 'link.md'));
-    writeFileSync(join(folder, 'MEMORY.md'), 'keep\n- [label](bad.md) private\n- [label](link.md) private');
+    writeFileSync(join(folder, 'MEMORY.md'), '- [label](bad.md) private\nsensitive continuation\n- [label](link.md) private');
     const host = { memoryProjectKey: null, directories: { homeDir: home } } as unknown as RuntimeHost;
     await runtimeHostContext.run(host, async () => {
-      await expect.soft(readMemory(folder, 'link.md')).rejects.toThrow('Invalid memory file');
-      expect(await loadMemoryIndex(null)).toBe('keep');
+      expect(await readMemory(folder, 'link.md')).toEqual({ status: 'unreadable' });
+      expect(await loadMemoryIndex(null)).toBe('');
     });
+  });
+
+  it.each(['clear', 'delete', 'edit'])('refuses a same-content replacement during worker %s', async action => {
+    const home = join(fixture.store.dataDir, 'home');
+    const folder = join(home, '.abu/memory');
+    const filename = 'note.md';
+    const file = join(folder, filename);
+    const content = '---\nname: note\ncreated: 1\nupdated: 1\n---\nbody';
+    writeMemory(filename);
+    writeFileSync(file, content);
+    let calls = 0;
+    const tools = workerMemoryTools({ request: async (method: string, params: unknown) => {
+      expect(method).toBe('memory.commit');
+      const batch = daemonMethods['memory.commit'].params.parse(params);
+      if (++calls === 1) {
+        renameSync(file, join(folder, 'previous'));
+        writeFileSync(file, content);
+        writeFileSync(join(folder, 'another.md'), content);
+      }
+      return library.commitMemory(null, batch) as never;
+    } });
+    const host = { memoryProjectKey: null, directories: { homeDir: home, appDataDir: fixture.store.dataDir } } as unknown as RuntimeHost;
+    const update = tools.find(t => t.name === 'update_memory')!;
+    vi.useFakeTimers({ toFake: ['Date'], now: fixture.clock() });
+    try {
+      const result = await runtimeHostContext.run(host, () => update.execute({ action, filename, content: 'edited' }));
+      expect(result).toContain('Error updating memory');
+    } finally { vi.useRealTimers(); }
+    expect(readFileSync(file, 'utf8')).toBe(content);
+    expect(readFileSync(join(folder, 'another.md'), 'utf8')).toBe(content);
+    expect(calls).toBe(1);
+  });
+
+  it('sends a private edit as one conditional batch and only exposes the replacement name', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: fixture.clock() });
+    const home = join(fixture.store.dataDir, 'home');
+    const filename = 'project_salary_73000.md';
+    const file = join(home, '.abu/memory', filename);
+    writeMemory(filename);
+    writeFileSync(file, '---\nname: salary 73000\ncreated: 42\ndescription: salary 73000\nprivate: no\n---\n\nsalary 73000\n');
+    const calls: DaemonParams<'memory.commit'>[] = [];
+    const tools = workerMemoryTools({ request: async (method: string, params: unknown) => {
+      expect(method).toBe('memory.commit');
+      const batch = daemonMethods['memory.commit'].params.parse(params);
+      calls.push(batch);
+      return library.commitMemory(null, batch) as never;
+    } });
+    const host = { memoryProjectKey: null, directories: { homeDir: home, appDataDir: fixture.store.dataDir } } as unknown as RuntimeHost;
+    const edit = tools.find(t => t.name === 'update_memory')!;
+    try {
+      const result = await runtimeHostContext.run(host, () => edit.execute({ action: 'edit', filename, private: true, content: 'new note' }));
+      expect(calls).toHaveLength(1);
+      expect(calls[0]).toMatchObject({ action: 'edit', changes: [
+        { content: expect.stringContaining('new note'), path: expect.stringMatching(/^memory\/private_[a-f0-9]{32}\.md$/) },
+        { content: null, path: 'memory/' + filename },
+      ] });
+      expect(existsSync(file)).toBe(false);
+      const path = calls[0].changes[0].path;
+      expect(readFileSync(join(home, '.abu', path), 'utf8')).toContain('private: true');
+      expect(result).not.toContain('73000');
+      expect(await runtimeHostContext.run(host, () => edit.execute({ action: 'delete', filename }))).not.toContain('73000');
+      await runtimeHostContext.run(host, () => edit.execute({ action: 'delete', filename: path.slice('memory/'.length) }));
+      expect(calls[1]).toMatchObject({ action: 'delete' });
+      expect(existsSync(join(home, '.abu', path))).toBe(false);
+    } finally { vi.useRealTimers(); }
   });
 
   it('keeps invalid memory parameters out of worker diagnostics and the rejected error', async () => {
@@ -50,7 +116,7 @@ describe('server library', () => {
     const channel = createDaemonChannel({ write, fatal });
     const marker = 'BODY_MARKER ollama';
     const change = { path: 'memory/ollama.md', content: marker, sha256: null, [marker]: marker };
-    const request = channel.request('memory.commit', { changes: [change] });
+    const request = channel.request('memory.commit', { action: 'add', changes: [change] });
     await expect(request).rejects.toThrow('Invalid params for memory.commit');
     expect(write).not.toHaveBeenCalled();
     expect(fatal).toHaveBeenCalledOnce();
@@ -75,7 +141,9 @@ describe('server library', () => {
     vi.spyOn(transfers, 'confirmedUpload').mockReturnValue(staged);
     const deviceId = 'desktop';
     const hlc = { deviceId, time: fixture.clock() + 1, counter: 0 };
-    const apply = () => library.apply(deviceId, change === 'delete' ? { path, hlc, deleted: true } : {
+    const prior = library.pull(deviceId, null).changes[0];
+    const expected = { hlc: prior.hlc, sha256: createHash('sha256').update(note + 'old').digest('hex') };
+    const apply = () => library.apply(deviceId, change === 'delete' ? { path, hlc, deleted: true, expected } : {
       path, hlc, deleted: false, transferId: 'incoming', size: Buffer.byteLength(content),
       sha256: createHash('sha256').update(content).digest('hex'),
     });
@@ -157,7 +225,7 @@ describe('server library', () => {
     expect(existsSync(join(folder, 'missing.md'))).toBe(false);
     expect(readFileSync(join(folder, 'bad.md'), 'utf8')).toBe('A memory written by the cloud worker.');
     expect(readFileSync(join(folder, 'note.md'), 'utf8')).toContain('accessCount: 1');
-    expect(readFileSync(join(folder, 'MEMORY.md'), 'utf8')).toContain('](note.md) 🔒');
+    expect(readFileSync(join(folder, 'MEMORY.md'), 'utf8')).not.toContain('note.md');
     expect(library.pull('desk', null).changes).toEqual([expect.objectContaining({ path: 'memory/note.md' })]);
   });
 
@@ -168,44 +236,46 @@ describe('server library', () => {
     mkdirSync(folder, { recursive: true });
     writeFileSync(join(folder, '.abu-sync-temp.md'), content);
     library.scan();
-    const commit = (sha256: string | null) => library.commitMemory(null, { changes: [{ path, content, sha256 }] });
+    const add = () => library.commitMemory(null, { action: 'add', changes: [{ path, content, sha256: null }] });
     await withMemoryLock(fixture.store.dataDir, async () => {
-      expect(commit(null)).toEqual({ committed: true });
+      expect(await add()).toEqual({ committed: true });
     });
     const sha = createHash('sha256').update(content).digest('hex');
+    const identity = memoryIdentity(lstatSync(join(folder, 'note.md'), { bigint: true }));
+    const edit = () => library.commitMemory(null, { action: 'edit', changes: [{ path, content, sha256: sha, identity }] });
     expect(readFileSync(join(folder, 'MEMORY.md'), 'utf8')).toContain('note.md');
     expect(readFileSync(join(folder, 'MEMORY.md'), 'utf8')).not.toContain('.abu-sync-');
     expect(library.pull('desk', null).changes).toMatchObject([{ path, sha256: sha }]);
     writeFileSync(join(folder, 'note.md'), 'external');
-    expect(commit(sha)).toEqual({ committed: false });
+    expect(await edit()).toEqual({ committed: false });
     expect(library.pull('desk', null).changes).toMatchObject([{ path, sha256: createHash('sha256').update('external').digest('hex') }]);
     unlinkSync(join(folder, 'note.md'));
-    expect(commit(sha)).toEqual({ committed: false });
+    expect(await edit()).toEqual({ committed: false });
     expect(library.pull('desk', null).changes).toMatchObject([{ path, deleted: true }]);
     for (const invalid of ['projects/other/memory/note.md', 'memory/MEMORY.md', 'memory/../memory/note.md']) {
-      expect(() => library.commitMemory('demo', { changes: [{ path: invalid, content, sha256: null }] })).toThrow();
+      await expect(library.commitMemory('demo', { action: 'add', changes: [{ path: invalid, content, sha256: null }] })).rejects.toThrow();
     }
     symlinkSync(join(folder, 'MEMORY.md'), join(folder, 'note.md'));
-    expect(() => commit(null)).toThrow();
+    await expect(add()).rejects.toThrow();
   });
 
-  it('refuses linked parents, linked indexes and oversized existing memory files', () => {
+  it('refuses linked parents, linked indexes and oversized existing memory files', async () => {
     const root = join(fixture.store.dataDir, 'home/.abu');
     const path = 'projects/demo/memory/note.md';
-    const commit = () => library.commitMemory('demo', { changes: [{ path, content: 'new', sha256: null }] });
+    const commit = () => library.commitMemory('demo', { action: 'add', changes: [{ path, content: 'new', sha256: null }] });
     mkdirSync(join(root, 'projects'));
     symlinkSync(root, join(root, 'projects/demo'));
-    expect(commit).toThrow('Invalid memory path');
+    await expect(commit()).rejects.toThrow('Invalid memory path');
     unlinkSync(join(root, 'projects/demo'));
     const folder = join(root, 'projects/demo/memory');
     mkdirSync(folder, { recursive: true });
     symlinkSync(join(root, 'missing'), join(folder, 'MEMORY.md'));
-    expect(commit).toThrow('Invalid memory path');
+    await expect(commit()).rejects.toThrow('Invalid memory path');
     expect(existsSync(join(root, path))).toBe(false);
     unlinkSync(join(folder, 'MEMORY.md'));
     writeFileSync(join(root, path), '');
     truncateSync(join(root, path), 512 * 1024 ** 2 + 1);
-    expect(commit).toThrow('Memory file is too large');
+    await expect(commit()).rejects.toThrow('Memory file is too large');
   });
 
   function writeMemory(name: string) {
@@ -305,12 +375,13 @@ describe('server library', () => {
     library.scan();
     const before = library.pull('desktop-a', null);
     const latest = before.changes[0].hlc;
+    const expected = { hlc: latest, sha256: before.changes[0].sha256! };
     const path = 'memory/preferences.md';
-    expect(library.apply('desktop-a', { path, deleted: true, hlc: { ...latest, deviceId: 'desktop-a', time: latest.time - 1 } })).toEqual({
+    expect(library.apply('desktop-a', { path, deleted: true, expected, hlc: { ...latest, deviceId: 'desktop-a', time: latest.time - 1 } })).toEqual({
       status: 'unchanged',
     });
     expect(readFileSync(join(fixture.store.dataDir, 'home', '.abu', path), 'utf8')).toContain('cloud worker');
-    expect(library.apply('desktop-a', { path, deleted: true, hlc: { ...latest, deviceId: 'desktop-a', counter: latest.counter + 1 } })).toEqual({
+    expect(library.apply('desktop-a', { path, deleted: true, expected, hlc: { ...latest, deviceId: 'desktop-a', counter: latest.counter + 1 } })).toEqual({
       status: 'applied',
     });
     expect(library.pull('desktop-b', before.cursor).changes).toMatchObject([{ path, deleted: true }]);
@@ -321,10 +392,12 @@ describe('server library', () => {
     library.scan();
     const path = 'memory/preferences.md';
     const now = fixture.clock();
-    const result = library.apply('desktop-a', { path, deleted: true, hlc: { time: now + 60 * 60 * 1000 + 1, counter: 0, deviceId: 'desktop-a' } });
+    const prior = library.pull('desktop-a', null).changes[0];
+    const expected = { hlc: prior.hlc, sha256: prior.sha256! };
+    const result = library.apply('desktop-a', { path, deleted: true, expected, hlc: { time: now + 60 * 60 * 1000 + 1, counter: 0, deviceId: 'desktop-a' } });
     expect(result).toEqual({ status: 'failed', reason: expect.stringMatching(/^clockAhead: /) });
     expect(readFileSync(join(fixture.store.dataDir, 'home', '.abu', path), 'utf8')).toContain('cloud worker');
-    expect(library.apply('desktop-a', { path, deleted: true, hlc: { time: now + 60 * 60 * 1000, counter: 0, deviceId: 'desktop-a' } }))
+    expect(library.apply('desktop-a', { path, deleted: true, expected, hlc: { time: now + 60 * 60 * 1000, counter: 0, deviceId: 'desktop-a' } }))
       .toEqual({ status: 'applied' });
   });
 });

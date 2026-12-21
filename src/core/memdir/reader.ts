@@ -1,33 +1,29 @@
 import { isMissingPathError } from '@/utils/fsErrors';
 import { getBaseName, getParentDir, joinPath } from '@/utils/pathUtils';
-import {
-  MAX_MEMORY_FILES, MEMORY_INDEX_FILENAME, parseBoolField, parseMemoryFile,
-  type MemoryHeader, type MemorySource, type MemoryType,
-} from './types';
-
-const VALID_TYPES: ReadonlySet<string> = new Set(['user', 'feedback', 'project', 'reference']);
-const VALID_SOURCES: ReadonlySet<string> = new Set(['agent_explicit', 'auto_flush', 'user_manual']);
+import { memoryHeader, readMemoryEntry } from './memoryEntry';
+import { memoryContentHash, memoryHash, promptMemoryIndex } from './privateMemory';
+import { assertMemoryFilename, isMemoryFilename, MAX_MEMORY_FILES, type MemoryHeader } from './types';
 
 interface MemorySourceFiles {
-  directory(workspacePath?: string | null): Promise<string>;
+  directory(workspacePath?: string | null, inspect?: boolean): Promise<string>;
   list(dir: string): Promise<{ name: string; withheld?: boolean }[]>;
-  read(path: string): Promise<{ raw: string; sha256?: string }>;
-  modified(path: string): Promise<number | undefined>;
+  read(path: string): Promise<{ raw: string; identity?: string; sha256?: string; mtime?: number }>;
   check?(path: string, directory: boolean): void;
+  verifyPath?(filePath: string): Promise<void>;
+  verifyMissing?(workspacePath: string, filename: string): Promise<void>;
+  hasProject?(): boolean;
 }
 
-type MemoryRead = { status: 'found'; header: MemoryHeader; content: string }
-  | { status: 'missing' | 'invalid' | 'unreadable' };
+interface SearchOptions {
+  strict?: boolean;
+  exclude?: ReadonlySet<string>;
+  onReadError?: () => void;
+}
+
 export interface MemoryScan {
   status: 'found' | 'missing' | 'unreadable';
   headers: MemoryHeader[];
   withheld: string[];
-}
-
-export function filterMemoryIndex(index: string, { status, withheld }: MemoryScan) {
-  if (status === 'unreadable') return '';
-  if (!withheld.length) return index;
-  return index.split('\n').filter(line => !withheld.some(name => line.includes(`](${name})`))).join('\n');
 }
 
 export class MemoryReadError extends Error {}
@@ -37,105 +33,146 @@ export function readableHeaders(scan: MemoryScan) {
   return scan.headers;
 }
 
+const folded = (name: string) => name.normalize().toLowerCase();
+
 export function createMemoryReader(files: MemorySourceFiles) {
   async function list(dir: string) {
     files.check?.(dir, true);
-    let entries;
-    try {
-      entries = await files.list(dir);
-    } catch (error) {
-      return { status: isMissingPathError(error) ? 'missing' as const : 'unreadable' as const };
+    const [listing] = await Promise.allSettled([files.list(dir)]);
+    if (listing.status === 'rejected') {
+      return { status: isMissingPathError(listing.reason) ? 'missing' as const : 'unreadable' as const };
     }
-    const notes = entries.filter(({ name }) => name.endsWith('.md') && name !== MEMORY_INDEX_FILENAME && !/[\\/]/u.test(name));
+    const notes = listing.value.filter(({ name }) => isMemoryFilename(name));
     return { status: 'found' as const, notes };
   }
 
-  async function readListed(dir: string, filename: string) {
+  async function readListed(dir: string, filename: string, listed = true) {
+    assertMemoryFilename(filename);
     const filePath = joinPath(dir, filename);
     files.check?.(filePath, false);
-    let data;
-    try {
+    let data: Awaited<ReturnType<MemorySourceFiles['read']>> | undefined;
+    const parsed = await readMemoryEntry(async () => {
       data = await files.read(filePath);
-    } catch {
-      return { status: 'unreadable' as const };
-    }
-    const parsed = parseMemoryFile(data.raw);
-    if (!parsed) return { status: 'invalid' as const };
-    const fm = parsed.fields;
-    let modified: number | undefined;
-    if (!Number(fm.created) || !Number(fm.updated)) {
-      try {
-        modified = await files.modified(filePath);
-      } catch { /* Older notes can lack both timestamps and file metadata. */ }
-    }
+      return data.raw;
+    });
+    if (parsed.status === 'invalid') return { status: 'invalid' as const };
+    if (!listed && parsed.status === 'missing') return { status: 'missing' as const };
+    // Disappearance after listing must never redirect the lookup to another scope.
+    if (parsed.status !== 'present' || !data) return { status: 'unreadable' as const };
+    const digest = data.sha256 ?? memoryHash(parsed.raw);
     const header: MemoryHeader = {
-      ...(data.sha256 && { sha256: data.sha256 }), filename, filePath,
-      name: fm.name, description: fm.description || fm.name,
-      type: VALID_TYPES.has(fm.type) ? fm.type as MemoryType : 'project',
-      source: VALID_SOURCES.has(fm.source) ? fm.source as MemorySource : 'user_manual',
-      created: Number(fm.created) || modified || Date.now(),
-      updated: Number(fm.updated) || modified || Date.now(),
-      accessCount: Number(fm.accessCount) || 0, private: parseBoolField(fm.private),
+      ...memoryHeader(filePath, parsed, Number(parsed.fields.created) || data.mtime, Number(parsed.fields.updated) || data.mtime),
+      digest, contentHash: memoryContentHash(parsed), ...(data.sha256 && { sha256: data.sha256, identity: data.identity }),
     };
-    return { status: 'found' as const, header, parsed, raw: data.raw };
+    return { status: 'found' as const, header, parsed, raw: parsed.raw, digest, identity: data.identity };
   }
 
-  async function readMemoryRecord(dir: string, filename: string) {
+  async function readMemoryRecord(dir: string, filename: string, mode?: 'strict' | 'checked') {
+    if (mode === 'checked') return readListed(dir, filename, false);
     const listing = await list(dir);
     if (listing.status !== 'found') return { status: listing.status };
-    if (!listing.notes.some(entry => entry.name === filename)) return { status: 'missing' as const };
+    const { notes } = listing;
+    if (mode === 'strict' && (notes.length > MAX_MEMORY_FILES || notes.some(e => e.name !== filename && folded(e.name) === folded(filename)))) {
+      return { status: 'unreadable' as const };
+    }
+    const match = notes.find(entry => entry.name === filename);
+    if (!match) return { status: 'missing' as const };
+    if (match.withheld) return { status: 'unreadable' as const };
     return readListed(dir, filename);
   }
 
-  async function readMemory(dir: string, filename: string): Promise<MemoryRead> {
-    const record = await readMemoryRecord(dir, filename);
+  async function readMemory(dir: string, filename: string, scope?: { workspacePath: string | null }) {
+    const record = await readMemoryRecord(dir, filename, scope ? 'strict' : undefined);
+    if (record.status === 'missing' && scope?.workspacePath) {
+      await files.verifyMissing?.(scope.workspacePath, filename);
+    }
     if (record.status !== 'found') return record;
-    return { status: 'found', header: record.header, content: record.parsed.content };
+    return { status: 'found' as const, header: record.header, content: record.parsed.content,
+      originalDescription: record.parsed.fields.description,
+      identity: record.identity, digest: record.digest };
   }
 
   async function readMemoryFile(filePath: string) {
-    const file = await readMemory(getParentDir(filePath), getBaseName(filePath));
-    return file.status === 'found' ? { header: file.header, content: file.content } : null;
+    await files.verifyPath?.(filePath);
+    const file = await readListed(getParentDir(filePath), getBaseName(filePath));
+    if (file.status !== 'found') return null;
+    return { header: file.header, content: file.parsed.content, digest: file.digest, identity: file.identity };
   }
 
-  async function scanMemoryAt(dir: string): Promise<MemoryScan> {
+  async function scanMemoryAt(dir: string, countFiles?: (count: number) => void, search?: SearchOptions): Promise<MemoryScan> {
     const listing = await list(dir);
     const scan: MemoryScan = { status: listing.status, headers: [], withheld: [] };
     if (listing.status !== 'found') return scan;
-    for (const { name, withheld } of listing.notes) {
-      if (withheld) {
+    if (search?.strict && listing.notes.length > MAX_MEMORY_FILES) throw new MemoryReadError('Memory file limit exceeded');
+    const excluded = new Set(Array.from(search?.exclude ?? [], folded));
+    const targets = listing.notes.filter(({ name }) => {
+      if (search?.exclude?.has(name)) return false;
+      if (excluded.has(folded(name))) throw new MemoryReadError('Ambiguous memory filename');
+      return true;
+    });
+    countFiles?.(targets.length);
+    for (const { name, withheld } of targets) {
+      const record = withheld ? { status: 'unreadable' as const } : await readListed(dir, name);
+      if (record.status === 'found') scan.headers.push(record.header);
+      else {
+        if (search?.strict) throw new MemoryReadError('Cannot read memory file');
+        if (record.status === 'unreadable') search?.onReadError?.();
         scan.withheld.push(name);
-        continue;
       }
-      const record = await readListed(dir, name);
-      if (record.status !== 'found') scan.withheld.push(name);
-      else if (scan.headers.length < MAX_MEMORY_FILES) scan.headers.push(record.header);
     }
     scan.headers.sort((a, b) => b.updated - a.updated);
     return scan;
   }
 
-  async function scanMemory(workspacePath?: string | null) {
-    return scanMemoryAt(await files.directory(workspacePath));
+  async function scanMemory(workspacePath?: string | null, inspect = false, countFiles?: (count: number) => void,
+    search?: SearchOptions): Promise<MemoryScan> {
+    if (workspacePath && files.hasProject?.() === false) return { status: 'missing', headers: [], withheld: [] };
+    return scanMemoryAt(await files.directory(workspacePath, inspect), countFiles, search);
   }
 
-  async function scanMemoryFiles(workspacePath?: string | null) {
-    return (await scanMemory(workspacePath)).headers;
+  async function scanMemoryFiles(workspacePath?: string | null, inspect = false, countFiles?: (count: number) => void,
+    search?: SearchOptions) {
+    return readableHeaders(await scanMemory(workspacePath, inspect, countFiles, search));
   }
 
-  const cache = new Map<string, { headers: MemoryHeader[]; expiresAt: number }>();
+  async function scanScopedMemories(workspacePath: string | null) {
+    const project = workspacePath ? await scanMemoryFiles(workspacePath, false, undefined, { strict: true }) : [];
+    const names = new Set(project.map(h => h.filename));
+    const global = await scanMemoryFiles(null, false, undefined, { strict: true, exclude: names });
+    return [
+      ...project.map(h => ({ ...h, workspacePath })),
+      ...global.map(h => ({ ...h, workspacePath: null })),
+    ];
+  }
+
+  async function loadMemoryIndex(workspacePath?: string | null) {
+    return promptMemoryIndex(await scanMemoryFiles(workspacePath));
+  }
+
+  const cache = new Map<string, { dir: string; headers: Promise<MemoryHeader[]>; expiresAt: number }>();
   async function scanMemoryFilesCached(workspacePath?: string | null) {
+    if (workspacePath && files.hasProject?.() === false) return [];
+    // Different worker projects may use exactly the same workspace mount.
+    const dir = await files.directory(workspacePath);
     const key = workspacePath || '__global__';
     const cached = cache.get(key);
-    if (cached && cached.expiresAt > Date.now()) return cached.headers;
-    const headers = await scanMemoryFiles(workspacePath);
-    cache.set(key, { headers, expiresAt: Date.now() + 5 * 60 * 1000 });
+    if (cached?.dir === dir && cached.expiresAt > Date.now()) {
+      files.check?.(dir, true);
+      return cached.headers;
+    }
+    // Invalidate the pending scan along with completed scans when a write finishes.
+    const headers = scanMemoryAt(dir).then(readableHeaders);
+    cache.set(key, { dir, headers, expiresAt: Date.now() + 5 * 60 * 1000 });
+    headers.catch(() => {
+      if (cache.get(key)?.headers === headers) cache.delete(key);
+    });
     return headers;
   }
 
   return {
     readMemory, readMemoryFile, readMemoryRecord, scanMemory, scanMemoryAt, scanMemoryFiles, scanMemoryFilesCached,
-    scanMemoryFilesAt: async (dir: string) => (await scanMemoryAt(dir)).headers,
+    scanScopedMemories, loadMemoryIndex,
+    scanMemoryFilesAt: async (dir: string) => readableHeaders(await scanMemoryAt(dir)),
     invalidateScanCache: (workspacePath?: string | null) => { cache.delete(workspacePath || '__global__'); },
     _resetScanCache: () => cache.clear(),
   };

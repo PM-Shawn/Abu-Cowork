@@ -61,6 +61,7 @@ const { waitForMediaFullscreen } = require('./mediaFullscreen.cjs');
 const { MEDIA_SCHEME } = require('./mediaProtocol.cjs');
 const { createMediaStorageBudget } = require('./mediaStorageBudget.cjs');
 const { CHANNEL: CONVERSATION_BRANCH_CHANNEL, createConversationBranchHost } = require('./conversationBranchHost.cjs');
+const { createProjectHost } = require('./projectHost.cjs');
 const { pluginGitDispatch, PLUGIN_GIT_MISS } = require('./pluginGitHost.cjs');
 const { createMarketSourceHost, marketSourceDispatch, MARKET_SOURCE_MISS } = require('./marketSourceHost.cjs');
 const { PLUGIN_SNAPSHOT_CHANNEL, createPluginSnapshotHost } = require('./pluginSnapshotHost.cjs');
@@ -1588,11 +1589,28 @@ function registerTauriHost(app, options = {}) {
   // needed for tray creation.
   initGuiHost(app);
 
+  const libraryRoot = path.join(app.getPath('home'), '.abu');
+  const transfers = require('./cloud/libraryWatcher.cjs').createLibraryTransfers(libraryRoot);
+  const projectHost = createProjectHost({ home: app.getPath('home'), appDataDir: abuAppDataDir(app),
+    onTransfer: item => transfers.record([item]), onCopies: transfers.record });
   ipcMain.handle('tauri:invoke', async (e, payload) => {
     try {
       const senderRecord = assertTrustedIpcSender(e);
       const { cmd, args, body, headers } = validateInvokePayload(senderRecord, payload);
       const a = args;
+      if (['memory_check', 'memory_read', 'memory_epoch', 'memory_save', 'memory_snapshot', 'memory_import', 'memory_reindex'].includes(cmd)) {
+        assertTrustedMainIpcSender(e);
+        return projectHost.memory(cmd, a);
+      }
+      if (['project_start', 'project_prepare', 'project_delete', 'project_private', 'project_audit'].includes(cmd)) {
+        assertTrustedMainIpcSender(e);
+        if (cmd === 'project_start') return projectHost.start(a.paths);
+        if (cmd === 'project_prepare') return projectHost.prepare(a.workspacePath, a);
+        if (cmd === 'project_private') return projectHost.makePrivate(a);
+        if (cmd === 'project_audit') return projectHost.audit(a);
+        if (a.target?.startsWith('memory/') && !Array.isArray(a.confirmed)) throw new Error('Missing memory confirmation');
+        return projectHost.delete(a);
+      }
       // Secret commands (slice C) — secretDispatch owns the 7-command list;
       // it returns `undefined` for anything that isn't a secret command, so we
       // fall through. (Avoids duplicating the command list here.)
@@ -1983,7 +2001,8 @@ function registerTauriHost(app, options = {}) {
     dataDir: path.join(abuAppDataDir(app), 'cloud'),
     appDataDir: abuAppDataDir(app),
     trash: (absolute) => require('electron').shell.trashItem(absolute),
-    libraryRoot: path.join(app.getPath('home'), '.abu'),
+    libraryRoot,
+    libraryMigration: { transfers, projectHost },
     secrets: deviceSecrets,
     // 「选择存放位置」: the main process keeps the folder the person picks as one results may go into.
     // macOS shows `message` in the panel; the other systems show `title`.

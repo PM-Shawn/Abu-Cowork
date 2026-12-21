@@ -147,6 +147,17 @@ it('offers recall with titles only', () => {
   expect(recall.description).not.toContain('conversation_id');
 });
 
+it.each(['past', '', null])('rejects a conversation_id in cloud recall before reading memories or titles %#', async conversation_id => {
+  const { write, execute } = toolChannel();
+  const dir = testDir();
+  try {
+    const host = { directories: { homeDir: dir.path, appDataDir: dir.path }, memoryProjectKey: null } as RuntimeHost;
+    const result = await runtimeHostContext.run(host, () => execute('recall', { query: 'note', conversation_id }));
+    expect.soft(result).toContain('conversation_id');
+    expect(write).not.toHaveBeenCalled();
+  } finally { dir.remove(); }
+});
+
 it('refuses unknown tools', async () => {
   expect(await worker().executeAnyTool('unknown', {})).toContain('Unknown tool');
 });

@@ -279,8 +279,13 @@ export function createMigration(store: Store, probe: ConnectorProbe, library?: L
   }
 
   /** Applies the migration from the probe outcomes, synchronously, inside the caller's transaction. */
-  function commit(deviceId: string, params: MigrationParams, connectors: ProbedConnector[]): { items: Item[] } {
+  function commit(deviceId: string, params: MigrationParams, connectors: ProbedConnector[]) {
     const items: Item[] = [];
+    let projects: MigrationParams['projects'];
+    if (params.projects) {
+      if (!library) throw new Error('Library is required for project assignments');
+      projects = library.exchange(params.projects, []).projects;
+    }
     for (const category of ['memory', 'skills', 'agents'] as const satisfies readonly FileCategory[]) {
       for (const file of params[category] ?? []) {
         if (!library) throw new Error('Library is required for file migration');
@@ -395,10 +400,11 @@ export function createMigration(store: Store, probe: ConnectorProbe, library?: L
       if (changed !== undefined) putSetting.run(cursorKey, String(changed), store.now(), deviceId);
     });
     if (changed !== undefined) publish?.(changed);
-    return { items };
+    const files = [...params.memory ?? [], ...params.skills ?? [], ...params.agents ?? []];
+    return { items, ...(projects && { projects }), ...(files.length && library ? { versions: library.versions(files) } : {}) };
   }
 
-  const migrate = async (deviceId: string, params: MigrationParams): Promise<{ items: Item[] }> =>
+  const migrate = async (deviceId: string, params: MigrationParams) =>
     commit(deviceId, params, await prepare(params));
   return Object.assign(migrate, { prepare, commit });
 }
@@ -420,9 +426,11 @@ export function registerMigrationMethods(store: Store, link: LinkServices, prefe
     desktop(context);
     return probe(params.connector);
   }, (_params, _context, outcome) => outcome);
-  link.router.registerPrepared('migration.apply', (params, context) => {
+  link.router.registerPrepared('migration.apply', async (params, context) => {
     desktop(context);
-    return migrate.prepare(params);
+    const probed = await migrate.prepare(params);
+    if (params.memory?.length || params.skills?.length || params.agents?.length) context.afterTransaction?.(await library.acquire());
+    return probed;
   }, (params, context, probed) => {
     const deviceId = desktop(context);
     if (params.memory?.length || params.skills?.length || params.agents?.length) library.scan();
@@ -441,17 +449,24 @@ export function registerMigrationMethods(store: Store, link: LinkServices, prefe
   link.router.register('library.files.put', (params, context) => library.offer(desktop(context), params));
   link.router.register('library.pull', (params, context) => {
     const deviceId = desktop(context);
-    library.scan();
-    return library.pull(deviceId, params.since);
+    return library.exclusive(() => {
+      library.scan();
+      return library.pull(deviceId, params.since);
+    });
   });
-  link.router.register('library.push', (params, context) => {
+  link.router.registerPrepared('library.push', async (_params, context) => {
+    desktop(context);
+    context.afterTransaction?.(await library.acquire());
+  }, (params, context) => {
     const deviceId = desktop(context);
     library.scan();
     const failed = params.changes.flatMap(change => {
       const outcome = library.apply(deviceId, change);
       return outcome.status === 'failed' ? [{ path: change.path, status: outcome.status, reason: outcome.reason }] : [];
     });
-    return failed.length ? { ok: true, failed } : { ok: true };
+    const assignments = params.projects || params.origins ? library.exchange(params.projects ?? [], params.origins ?? []) : {};
+    const versions = library.versions(params.changes);
+    return { ok: true, ...assignments, ...(params.changes.some(change => !change.deleted) && { versions }), ...(failed.length && { failed }) };
   });
-  return library.scan;
+  return library.scanWhenIdle;
 }

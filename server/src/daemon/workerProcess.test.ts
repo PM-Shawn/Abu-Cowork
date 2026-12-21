@@ -31,7 +31,7 @@ describe('spawnWorker reply validation', () => {
   it.each([true, false])('keeps failed memory commits out of errors and logs (invalid params: %s)', async invalid => {
     const log = vi.spyOn(console, 'error').mockImplementation(() => {});
     const marker = 'BODY_MARKER ollama';
-    const params = { changes: [{ path: 'memory/ollama.md', sha256: invalid ? marker : null, content: marker }] };
+    const params = { action: 'add', changes: [{ path: 'memory/ollama.md', sha256: invalid ? marker : null, content: marker }] };
     await fs.writeFile(workerPath, `
       process.stdin.once('data', reply => {
         process.stderr.write(reply);

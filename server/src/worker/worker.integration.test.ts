@@ -22,6 +22,9 @@ import { buildWorker } from '../../../scripts/build-worker.mjs';
 import { BrowserPipe } from '../daemon/browserPipe';
 import type { DaemonParams, DaemonResult } from './daemonChannel';
 import { createLibrary } from '../daemon/library';
+import { workerProject } from '../daemon/projectKey';
+import { sanitizePath } from '@/core/memdir/legacyProjectKey';
+import { privateFilename } from '@/core/memdir/privateMemory';
 import { createEventLog } from '../link/events';
 import { MAX_MEMORY_FILES } from '@/core/memdir/types';
 import { TransferRegistry } from '../link/transfers';
@@ -3854,18 +3857,22 @@ document.getElementById('user').addEventListener('input', () => {
     }
     let commits = 0;
     const attempt = await launch(run.options({ intercept: async ({ method, params }) => {
+      if (method === 'memory.epoch') return { result: library.epoch() };
       if (method !== 'memory.commit') return;
       const batch = params as DaemonParams<'memory.commit'>;
       if (++commits === 1 || action === 'limit') {
         const file = action === 'limit' ? path.basename(batch.changes[0].path) : '1.md';
         await fs.writeFile(path.join(folder, file), note(MAX_MEMORY_FILES + commits));
       }
-      return { result: library.commitMemory(null, batch) };
+      return { result: await library.commitMemory(null, batch) };
     } }));
     expect((await settle(attempt)).settled, attempt.stderr()).toMatchObject({ stopReason: 'completed' });
     const names = (await fs.readdir(folder)).filter(name => name !== 'MEMORY.md');
-    expect(commits).toBe(action === 'limit' ? 3 : 2);
-    if (action === 'clear') expect(names).toEqual([]);
+    expect(commits).toBe(action === 'clear' ? 1 : action === 'limit' ? 3 : 2);
+    if (action === 'clear') {
+      expect(names).toHaveLength(MAX_MEMORY_FILES);
+      expect(toolResults(run.model.calls[1]).update_memory).toContain('Error updating memory');
+    }
     if (action === 'limit') expect(toolResults(run.model.calls[1]).update_memory).toContain('Error updating memory');
     if (action === 'append') {
       expect(names).toHaveLength(MAX_MEMORY_FILES);
@@ -3894,7 +3901,8 @@ document.getElementById('user').addEventListener('input', () => {
       const attempt = await launch(run.options({
         dataDir, start: { projectKey, conversationId: name, runId: 'run-' + name, message: 'Remember this ' + name },
         intercept: async ({ method, params }) => {
-          if (method === 'memory.commit') return { result: library.commitMemory(projectKey, params as DaemonParams<'memory.commit'>) };
+          if (method === 'memory.epoch') return { result: library.epoch() };
+          if (method === 'memory.commit') return { result: await library.commitMemory(projectKey, params as DaemonParams<'memory.commit'>) };
           if (method === 'memory.touch') return { result: library.touchMemory(projectKey, params as DaemonParams<'memory.touch'>) };
           if (method === 'memory.conversations') return { result: [] };
         },
@@ -3911,6 +3919,41 @@ document.getElementById('user').addEventListener('input', () => {
       expect(index).toContain(file);
       expect(await fs.readFile(path.join(dir, file), 'utf8')).toContain('accessCount: 1');
     }
+  }, 20_000);
+
+  it('rebuilds the actual request after an upgrade while waiting for a decision', async () => {
+    const run = await fixture((_call, index) => index ? 'Done.' : {
+      calls: [{ id: 'remove', name: 'run_command', input: { command: 'rm -f note.txt' } }],
+    });
+    const workspace = '/work/合同';
+    const legacy = sanitizePath(workspace);
+    const options = run.options({ start: { projectKey: legacy } });
+    const folder = path.join(options.dataDir, 'home/.abu/projects', legacy, 'memory');
+    const name = 'user_salary_73000.md';
+    const body = '---\nname: 73000\ndescription: 73000\ncreated: 12\nprivate: false\n---\n\n73000\n';
+    await fs.mkdir(folder, { recursive: true });
+    await fs.writeFile(path.join(folder, name), body);
+    const first = await launch(options);
+    expect((await settle(first)).settled, first.stderr()).toMatchObject({ stopReason: 'suspended' });
+    expect(JSON.stringify(run.model.calls[0].messages)).toContain(name);
+
+    await fs.writeFile(path.join(folder, name), body.replace('false', 'true'));
+    const clock = manualClock();
+    const store = openStore(path.join(options.dataDir, 'abu.db'), clock);
+    cleanups.push(async () => store.close());
+    store.db.prepare(`INSERT INTO conversations
+      (id, title, location, status, workspace_kind, origin_path, created_at, updated_at)
+      VALUES ('conversation-1', 'Report', 'cloud', 'idle', 'upload', ?, 1, 1)`).run(workspace);
+    const library = createLibrary(store, new TransferRegistry(clock), createEventLog(store).publishEvent);
+    await library.start();
+    run.store.approvals.set(toolId(first, 'remove'), { decision: 'deny', reason: 'Keep the note' });
+    const project = workerProject({ workspace_kind: 'upload', workspace_id: null, origin_path: workspace });
+    const second = await launch(run.options({ start: { ...project, mode: 'resume', message: undefined } }));
+    expect((await settle(second)).settled, second.stderr()).toMatchObject({ stopReason: 'completed' });
+    expect(run.model.calls).toHaveLength(2);
+    const request = JSON.stringify(run.model.calls[1].messages);
+    expect(request).toContain(privateFilename(name, '12'));
+    expect(request).not.toContain('73000');
   }, 20_000);
 
   it('restores skill arguments and keeps unrelated tools available across worker replacement', async () => {
@@ -4103,8 +4146,8 @@ document.getElementById('user').addEventListener('input', () => {
     expect(run.model.calls).toHaveLength(0);
   });
 
-  it.each(['memory', 'projects/demo/memory'])('rejects a linked %s index before sending the prompt', async folder => {
-    const run = await fixture(() => 'Unexpected.');
+  it.each(['memory', 'projects/demo/memory'])('ignores a linked %s index when sending the prompt', async folder => {
+    const run = await fixture(() => 'Done.');
     const options = run.options({ start: { projectKey: 'demo' } });
     const directory = path.join(options.dataDir, 'home/.abu', folder);
     await fs.mkdir(directory, { recursive: true });
@@ -4113,8 +4156,9 @@ document.getElementById('user').addEventListener('input', () => {
     await fs.symlink(target, path.join(directory, 'MEMORY.md'));
     const attempt = await launch(options);
     const { settled } = await settle(attempt);
-    expect(run.model.calls).toHaveLength(0);
-    expect(settled, attempt.stderr()).toMatchObject({ stopReason: 'error', error: expect.stringContaining('MEMORY.md') });
+    expect(run.model.calls).toHaveLength(1);
+    expect(JSON.stringify(run.model.calls[0].messages)).not.toContain('PRIVATE_TARGET');
+    expect(settled, attempt.stderr()).toMatchObject({ stopReason: 'completed' });
   });
 
   it('builds routing and the system prompt in the worker from the server skills and experts', async () => {
@@ -4125,7 +4169,7 @@ document.getElementById('user').addEventListener('input', () => {
       '---\nname: quarterly-report\ndescription: Write the quarterly report\n---\nSKILL_BODY_MARKER: follow the report template.');
     await fs.writeFile(path.join(abu, 'ABU.md'), 'USER_RULE_MARKER');
     await fs.mkdir(path.join(abu, 'memory'), { recursive: true });
-    await fs.writeFile(path.join(abu, 'memory', 'MEMORY.md'), 'MEMORY_INDEX_MARKER');
+    await fs.writeFile(path.join(abu, 'memory', 'readable.md'), '---\nname: report\ndescription: MEMORY_INDEX_MARKER\n---\n\nbody\n');
     const options = run.options({ start: { message: '/quarterly-report Write it.' } });
     await refreshSkills(options.environment.skills, options);
     await fs.writeFile(path.join(abu, 'skills', 'quarterly-report', 'SKILL.md'),
@@ -4160,7 +4204,7 @@ document.getElementById('user').addEventListener('input', () => {
     await fs.writeFile(path.join(abu, 'ABU.md'), '\uFEFFBOM_RULE_MARKER');
     await fs.writeFile(path.join(abu, 'SOUL.md'), '\uFEFFBOM_SOUL_MARKER');
     await fs.mkdir(path.join(abu, 'projects', 'demo', 'memory'), { recursive: true });
-    await fs.writeFile(path.join(abu, 'projects', 'demo', 'memory', 'MEMORY.md'), '\uFEFFBOM_MEMORY_MARKER');
+    await fs.writeFile(path.join(abu, 'projects', 'demo', 'memory', 'readable.md'), '\uFEFF---\nname: valid\ndescription: BOM_MEMORY_MARKER\n---\n\nbody\n');
 
     const options = run.options({ start: { projectKey: 'demo', message: '/summary Summarize the notes.' } });
     await refreshSkills(options.environment.skills, { ...options, projectKey: options.start.projectKey });

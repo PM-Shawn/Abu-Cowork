@@ -8,8 +8,32 @@
  * MEMORY.md in each directory is the index (always injected into system prompt).
  */
 
+import { sha256 } from '@noble/hashes/sha256';
+import { bytesToHex } from '@noble/hashes/utils';
+
 /** Memory type taxonomy (4 types, aligned with CC) */
 export type MemoryType = 'user' | 'feedback' | 'project' | 'reference';
+
+export function isMemoryType(value: unknown): value is MemoryType {
+  return value === 'user' || value === 'feedback' || value === 'project' || value === 'reference';
+}
+
+export function isMemoryFilename(filename: string): boolean {
+  return /^[^/]+\.md$/i.test(filename) && filename.toLowerCase() !== MEMORY_INDEX_FILENAME.toLowerCase();
+}
+
+export function assertMemoryFilename(filename: string): void {
+  if (typeof filename !== 'string' || !isMemoryFilename(filename) || /[\\:\p{Cc}]/u.test(filename)
+    || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])\./i.test(filename)) {
+    throw new Error('Invalid memory filename');
+  }
+}
+
+export interface MemoryConfirmation {
+  filename: string;
+  identity: string;
+  digest: string;
+}
 
 /** How this memory was created */
 export type MemorySource = 'agent_explicit' | 'auto_flush' | 'user_manual';
@@ -54,6 +78,10 @@ export interface MemoryFrontmatter {
 export interface MemoryHeader {
   /** Digest of the bytes read for a conditional write on the server. */
   sha256?: string;
+  identity?: string;
+  /** Digest at scan time for conditional writes. */
+  digest?: string;
+  contentHash?: string;
   /** Filename relative to memory directory (e.g. "feedback_no_delete.md") */
   filename: string;
   /** Absolute path on disk */
@@ -81,12 +109,33 @@ export interface MemoryFile extends MemoryHeader {
 
 /** Constraints */
 export const MEMORY_INDEX_FILENAME = 'MEMORY.md';
+export const PRIVATE_MEMORY_NAME = 'Private memory';
+export const PRIVATE_MEMORY_DESCRIPTION = 'Private details available on explicit request.';
+
+export function memoryLine(value: string): string {
+  return value.replace(/[\r\n\u2028\u2029]+/gu, ' ');
+}
+
+export function memoryPrefix(text: string, length: number): string {
+  return Array.from(text).slice(0, length).join('');
+}
+
+export function oldDefault(value: string, body: string, length: number): boolean {
+  // Older descriptions counted UTF-16 units, including partial characters encoded as U+FFFD.
+  const legacy = body.slice(0, length).replace(/[\uD800-\uDBFF]$/u, '\uFFFD');
+  return [memoryPrefix(body, length), legacy].some(prefix =>
+    value === prefix.split(/[\r\n\u2028\u2029]/u, 1)[0].trim() || value === memoryLine(prefix).trim());
+}
+
+export interface PendingMemoryAudit {
+  workspacePath: string | null;
+  filenameHash: string;
+  beforeMigration: boolean;
+}
 export const MAX_INDEX_LINES = 200;
 export const MAX_INDEX_BYTES = 25_000;
 export const MAX_MEMORY_FILES = 200;
 export const MAX_MEMORY_FILE_BYTES = 4_000;
-export const PRIVATE_MEMORY_NAME = 'Private memory';
-export const PRIVATE_MEMORY_DESCRIPTION = 'Private details available on explicit request.';
 
 export function formatIndexLine(filename: string, description: string, isPrivate: boolean): string {
   const lock = isPrivate ? ' 🔒' : '';
@@ -98,40 +147,44 @@ export function formatMemoryIndex(headers: Pick<MemoryHeader, 'filename' | 'desc
   return ['# Memory Index', '', ...lines, ''].join('\n');
 }
 
-export function memoryLine(value: string): string {
-  return value.replace(/[\r\n\u2028\u2029]+/gu, ' ');
-}
-
 // A separator in a legacy name or description can precede the writer's fixed suffix.
-const writerSuffix = /^type: .*\r?\nsource: .*\r?\ncreated: .*\r?\nupdated: .*\r?\naccessCount: .*\r?\nprivate: .*\r?\n---\r?$/mu;
+const writerSuffix = /^type: .*\r?\nsource: .*\r?\ncreated: .*\r?\nupdated: .*\r?\naccessCount: .*\r?\nprivate: (.*)\r?\n---\r?$/gmu;
 
-/** The persisted memdir format uses flat fields. headerEnd points at the closing separator. */
+/** Abu stores literal, unquoted fields. The last occurrence supplies both the value and its line. */
 export function parseMemoryFile(raw: string) {
   const lines = raw.split('\n');
   if (lines[0].trim() !== '---') return null;
   const fields: Record<string, string> = Object.create(null);
-  let headerEnd = lines[0].length + 1;
-  let legacyEnd: number | undefined;
+  const positions: Record<string, number> = Object.create(null);
+  const suffixes = raw.matchAll(writerSuffix);
+  const suffix = suffixes.next().value;
+  // A complete example can occur in either the description or the body.
+  // Leave the file untouched if any of several possible endings marks it private.
+  if (suffix) {
+    for (const candidate of suffixes) {
+      if (parseBoolField(suffix[1]) || parseBoolField(candidate[1])) return null;
+    }
+  }
+  const legacyEnd = suffix ? raw.slice(0, suffix.index).split('\n').length - 1 + 6 : 0;
   for (let i = 1; i < lines.length; i++) {
     const line = lines[i];
     if (line.trim() === '---') {
-      if (legacyEnd === undefined && fields.type === undefined && fields.private === undefined) {
-        const tail = writerSuffix.exec(raw.slice(headerEnd));
-        if (tail) legacyEnd = headerEnd + tail.index + tail[0].lastIndexOf('---');
-      }
-      if (legacyEnd === undefined || headerEnd === legacyEnd) {
-        if (!fields.name) return null;
-        return { fields, headerEnd, content: raw.slice(headerEnd + line.length + 1).trim() };
-      }
+      // A quoted public example in the body cannot override a private header.
+      const bodyBoundary = parseBoolField(fields.private)
+        || (lines[i + 1]?.trim() === '' && /^(false|no|0)$/iu.test(suffix?.[1].trim() ?? ''));
+      if (i < legacyEnd && !bodyBoundary) continue;
+      if (!fields.name || (fields.private !== undefined && !/^(true|yes|1|false|no|0)$/iu.test(fields.private))) return null;
+      // The writer adds one framing newline on each side. Leading spaces count in old defaults.
+      const content = lines.slice(i + 1).join('\n').replace(/^\r?\n/, '').replace(/\r?\n$/, '');
+      return { fields, positions, headerEnd: i, content };
     }
     const colonIdx = line.indexOf(':');
     if (colonIdx > 0) {
       const key = line.slice(0, colonIdx).trim();
       const value = line.slice(colonIdx + 1).trim();
-      if (key === 'private' && !/^(true|yes|1|false|no|0)$/iu.test(value)) return null;
       fields[key] = value;
+      positions[key] = i;
     }
-    headerEnd += line.length + 1;
   }
   return null;
 }
@@ -139,15 +192,18 @@ export function parseMemoryFile(raw: string) {
 export type ParsedMemory = NonNullable<ReturnType<typeof parseMemoryFile>>;
 
 export function updateMemoryHeader(raw: string, parsed: ParsedMemory,
-  changes: Partial<Pick<MemoryFrontmatter, 'private' | 'description' | 'updated' | 'accessCount'>>) {
-  let header = raw.slice(0, parsed.headerEnd);
-  const newline = header.startsWith('---\r\n') ? '\r\n' : '\n';
+  changes: Partial<MemoryFrontmatter> | Record<string, string>) {
+  const lines = raw.split('\n');
+  const additions: string[] = [];
   for (const [key, value] of Object.entries(changes)) {
-    const line = key + ': ' + value;
-    if (parsed.fields[key] === undefined) header = header.replace(/^[^\n]*\n/u, opening => opening + line + newline);
-    else header = header.replace(new RegExp('^[ \\t]*' + key + '[ \\t]*:[^\\r\\n]*', 'gm'), () => line);
+    const position = parsed.positions[key];
+    const line = key + ': ' + value + (lines[position ?? 0].endsWith('\r') ? '\r' : '');
+    if (position === undefined) additions.push(line);
+    else lines[position] = line;
   }
-  return header + raw.slice(parsed.headerEnd);
+  const legacy = lines.slice(1, parsed.headerEnd).some(line => line.trim() === '---');
+  lines.splice(legacy ? parsed.headerEnd - 6 : parsed.headerEnd, 0, ...additions);
+  return lines.join('\n');
 }
 
 export function recordMemoryAccess(raw: string, parsed: ParsedMemory, updated: number) {
@@ -168,11 +224,13 @@ export function generateMemoryId(): string {
  * Generate a filesystem-safe filename from type + name.
  * Example: "feedback", "no force delete" → "feedback_no_force_delete.md"
  */
-export function toMemoryFilename(type: MemoryType, name: string, suffix = ''): string {
+export function toMemoryFilename(type: MemoryType, name: string, content = ''): string {
+  if (!isMemoryType(type)) throw new Error('Invalid memory type');
   const safe = name
     .toLowerCase()
     .replace(/[^a-z0-9\u4e00-\u9fff]+/g, '_')  // allow CJK chars
     .replace(/^_|_$/g, '')
-    .slice(0, 60 - suffix.length);
-  return `${type}_${safe || generateMemoryId()}${suffix}.md`;
+    .slice(0, 60);
+  const key = safe || bytesToHex(sha256(JSON.stringify([type, content]))).slice(0, 32);
+  return `${type}_${key}.md`;
 }

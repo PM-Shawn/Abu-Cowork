@@ -304,7 +304,7 @@ class SchedulerEngine {
       hour: '2-digit',
       minute: '2-digit',
     });
-    const conversationId = host.createConversation(task, `[定时] ${taskLabel} - ${timeStr}`);
+    const conversationId = await host.createConversation(task, `[定时] ${taskLabel} - ${timeStr}`);
 
     // Start run tracking
     const run: ScheduleRunRecord = {
@@ -373,7 +373,7 @@ class SchedulerEngine {
     try {
       // Everything after scope creation belongs inside this lifecycle owner.
       // Tool discovery and permission initialization can throw synchronously;
-      // the finally below must still dispose the scope and release runningTasks.
+      // the finally below must still dispose the scope.
       const permissions = resolveScheduledRunPermissions(task, authorizationScopeId, conversationId);
       /**
        * #389 — take the roster snapshot AFTER the host has settled, not during.

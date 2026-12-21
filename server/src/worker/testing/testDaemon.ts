@@ -248,6 +248,8 @@ export async function startAttempt(options: AttemptOptions): Promise<WorkerAttem
 
   async function answer(method: string, params: Params): Promise<Json> {
     switch (method) {
+      case 'memory.epoch':
+        return '0';
       case 'state.load':
         return store.saved && { revision: store.saved.revision, state: store.saved.state as Json };
       case 'state.save': {

@@ -22,6 +22,7 @@ import {
   getModelUnavailableReason,
   providerRequiresApiKey,
 } from '../../utils/settingsSelectors';
+import { invoke } from '@tauri-apps/api/core';
 import { getSettingsReader } from '../agent/ports/settingsReader';
 import { settingsForConversation } from '../agent/conversationSettings';
 // P1-3d-2: route the LLM call through `selectChatAdapter` (already sidecar-ized,
@@ -35,21 +36,10 @@ import { internalCallOptions } from '../llm/internalCall';
 import type { LLMAdapter } from '../llm/adapter';
 import type { StreamEvent } from '../../types';
 import type { Message } from '../../types';
-import type { MemoryType } from '../memdir/types';
-import { publicMemoryFilename } from './findMemory';
 import { memoryField } from './promptText';
-
-interface ExtractedMemory {
-  name: string;
-  content: string;
-  type: MemoryType;
-  /**
-   * Optional. When set, the writer will delete the referenced filename before
-   * writing the new entry — used to atomically replace an outdated/conflicting
-   * memory rather than producing a near-duplicate alongside it.
-   */
-  _replaces?: string;
-}
+import { isMemoryType } from './types';
+import { scanMemoryFiles } from './scan';
+import { usesMemory } from './requestMemory';
 
 const EXTRACTION_SYSTEM_PROMPT = `你是一个记忆提取助手。分析给定的对话，提取值得长期记忆的信息。
 
@@ -150,6 +140,7 @@ type 可选值: user, feedback, project, reference`;
 function summarizeToolCalls(message: Message): string {
   if (!message.toolCalls || message.toolCalls.length === 0) return '';
   return message.toolCalls
+    .filter(tc => !usesMemory(tc.name))
     .map(tc => {
       if (tc.isError) {
         const snippet = (tc.result ?? '').slice(0, 100);
@@ -160,23 +151,17 @@ function summarizeToolCalls(message: Message): string {
     .join('\n');
 }
 
-/**
- * Extract memories from a conversation.
- * Best-effort: failures are silently ignored.
- */
+export function scheduleMemoryExtraction(conversationId: string, workspacePath?: string | null): void | Promise<void> {
+  void extractMemoriesFromConversation(conversationId, workspacePath);
+}
+
 export async function extractMemoriesFromConversation(
   conversationId: string,
   workspacePath?: string | null,
 ): Promise<void> {
   try {
-    // P1-3d-2: always read via the persisted-storage port (`loadMessages`,
-    // already sidecar-shimmed as `conversationStorageRun.ts`) rather than the
-    // in-memory `useChatStore` — that store is a webview-only module (forbidden
-    // from the sidecar bundle graph). This isn't a freshness downgrade: both
-    // call sites (agentLoop.ts, after `setConversationStatus(..., 'completed')`;
-    // channelRouter.ts, on an already-archived session) fire only after the
-    // turn has fully finished, by which point messages are guaranteed flushed
-    // to disk — the in-memory read was never buying anything here.
+    const currentEpoch = () => invoke<string>('memory_epoch', { workspacePath: workspacePath ?? null });
+    const extractionEpoch = await currentEpoch();
     const { loadMessages } = await import('../session/conversationStorage');
     const messages = await loadMessages(conversationId);
     if (messages.length < 4) return; // too short to extract
@@ -224,29 +209,24 @@ export async function extractMemoriesFromConversation(
 
     const adapter: LLMAdapter = selectChatAdapter(adapterKindFor(getActiveProvider(settings), false));
 
-    // Inject existing memory manifest so the extractor can deduplicate against
-    // what's already stored. Best-effort: failures fall through to extraction
-    // without a manifest (worse dedup, but extraction still happens).
+    // Only public entries shown from the destination directory are eligible
+    // for replacement. The writer rechecks visibility when saving.
     const MAX_MANIFEST_LINES = 50;
+    const [globalHeaders, wsHeaders] = await Promise.all([
+      scanMemoryFiles(null),
+      workspacePath ? scanMemoryFiles(workspacePath) : Promise.resolve([]),
+    ]);
+    const destination = new Set(workspacePath ? wsHeaders : globalHeaders);
+    const visible = [...globalHeaders, ...wsHeaders]
+      .filter(h => h.private === false)
+      .slice(0, MAX_MANIFEST_LINES);
+    const replaceable = new Map(visible.filter(h => destination.has(h)).map(h => [h.filename, h.contentHash]));
     let manifestSection = '';
-    try {
-      const { scanMemoryFiles } = await import('./scan');
-      const [globalHeaders, wsHeaders] = await Promise.all([
-        scanMemoryFiles(null),
-        workspacePath ? scanMemoryFiles(workspacePath) : Promise.resolve([]),
-      ]);
-      const allHeaders = [...globalHeaders, ...wsHeaders].filter(h => !h.private);
-      if (allHeaders.length > 0) {
-        // Include filename so the extractor can reference it in _replaces
-        // when emitting a conflict-resolving update.
-        const lines = allHeaders
-          .slice(0, MAX_MANIFEST_LINES)
-          .map(h => `- ${memoryField(h.filename)} [${h.type}]: ${memoryField(h.description)}`)
-          .join('\n');
-        manifestSection = `## 已有记忆索引（用于去重 + 引用 _replaces）\n${lines}\n\n`;
-      }
-    } catch {
-      // Manifest is best-effort; skip if scan fails
+    if (visible.length > 0) {
+      const lines = visible
+        .map(h => `- ${memoryField(h.filename)} [${h.type}]: ${memoryField(h.description)}`)
+        .join('\n');
+      manifestSection = `## 已有记忆索引（用于去重 + 引用 _replaces）\n${lines}\n\n`;
     }
 
     // Make extraction call
@@ -258,6 +238,7 @@ export async function extractMemoriesFromConversation(
     };
 
     let responseText = '';
+    if (await currentEpoch() !== extractionEpoch) return;
     await adapter.chat(
       [extractionMessage],
       {
@@ -292,7 +273,7 @@ export async function extractMemoriesFromConversation(
     const jsonMatch = responseText.match(/\[[\s\S]*\]/);
     if (!jsonMatch) return;
 
-    let extracted: ExtractedMemory[];
+    let extracted: unknown;
     try {
       extracted = JSON.parse(jsonMatch[0]);
     } catch {
@@ -302,23 +283,29 @@ export async function extractMemoriesFromConversation(
     if (!Array.isArray(extracted) || extracted.length === 0) return;
 
     // Write to memdir as .md files
-    const { writeMemory, deleteMemory } = await import('../memdir/write');
+    const { writeMemory } = await import('../memdir/write');
     const { ContentSafetyError } = await import('../safety/contentGuard');
     let written = 0;
     let safetyBlocked = 0;
-    let replaced = 0;
-    for (const mem of extracted.slice(0, 5)) { // max 5 entries per extraction
-      if (!mem.name || !mem.content || !mem.type) continue;
+    const seen = new Set<string>();
+    for (const item of extracted.slice(0, 5)) {
+      if (!item || typeof item !== 'object') continue;
+      const mem = item as Record<string, unknown>;
+      if (typeof mem.name !== 'string' || !mem.name.trim() ||
+          typeof mem.content !== 'string' || !mem.content.trim() || !isMemoryType(mem.type)) continue;
+      const replaces = mem._replaces ?? visible.find(h => destination.has(h) && h.source === 'auto_flush'
+        && h.name === mem.name && h.type === mem.type)?.filename;
+      if (replaces !== undefined && (typeof replaces !== 'string' || !replaceable.get(replaces))) continue;
+      const key = JSON.stringify([mem.type, mem.name, mem.content]);
+      if (seen.has(key)) continue;
+      seen.add(key);
 
       // Each write is independent: if one entry trips the scanner, skip it
       // and continue with the rest. Auto-extraction is best-effort — we
       // never abort the whole flush on a single bad entry.
       try {
-        const replaces = typeof mem._replaces === 'string' ? mem._replaces : undefined;
-        const filename = await writeMemory({
+        const saved = await writeMemory({
           name: mem.name,
-          replaces,
-          filename: await publicMemoryFilename(workspacePath, mem.name, mem.type, 'auto_flush'),
           // Empty description → writeMemory derives it from the SANITIZED
           // content. Slicing mem.content here would run before redaction and
           // could truncate a credential below the patterns' length thresholds.
@@ -326,12 +313,12 @@ export async function extractMemoriesFromConversation(
           type: mem.type,
           content: mem.content,
           source: 'auto_flush',
+          extractionEpoch,
           workspacePath,
+          replaces,
+          replacesHash: replaces && replaceable.get(replaces),
         });
-        written++;
-        if (replaces && replaces !== filename && await deleteMemory(replaces, workspacePath, { publicOnly: true })) {
-          replaced++;
-        }
+        if (saved) written++;
       } catch (err) {
         if (err instanceof ContentSafetyError) {
           safetyBlocked++;
@@ -348,16 +335,13 @@ export async function extractMemoriesFromConversation(
     }
 
     if (written > 0) {
-      const parts = [];
-      if (replaced > 0) parts.push(`${replaced} replaced`);
-      if (safetyBlocked > 0) parts.push(`${safetyBlocked} blocked by safety scan`);
-      const suffix = parts.length > 0 ? ` (${parts.join(', ')})` : '';
+      const suffix = safetyBlocked ? ` (${safetyBlocked} blocked by safety scan)` : '';
       console.log(`[Memory] Extracted ${written} memories from conversation ${conversationId}${suffix}`);
     } else if (safetyBlocked > 0) {
       console.log(`[Memory] All ${safetyBlocked} extracted entries blocked by safety scan for ${conversationId}`);
     }
-  } catch (err) {
-    // Best-effort — never block session flow
-    console.warn('[Memory] Extraction failed (non-critical):', err);
+  } catch {
+    // Filesystem errors can include model-supplied filenames.
+    console.warn('[Memory] Extraction failed (non-critical)');
   }
 }

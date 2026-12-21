@@ -5,6 +5,7 @@ import { homeDir, appDataDir, resolve, resolveResource } from '@tauri-apps/api/p
 import type { Skill, SkillMetadata, SkillHookEntry, SkillSource } from '../../types';
 import { joinPath, getParentDir, normalizeSeparators } from '../../utils/pathUtils';
 import { resolveProjectKey } from '../memdir/projectKey';
+import { prepareProject } from '@/core/memdir/projectAccess';
 import { pluginSkillLocations } from '../plugin/skillRoots';
 import { scanPluginPackage } from '../plugin/fsOps';
 import { isEnterpriseModuleActive } from '../enterprise/entitlement';
@@ -228,14 +229,23 @@ export class SkillLoader {
    *     8. <resource>/builtin-skills/            (bundled)
    */
   async discoverSkills(workspacePath?: string | null, projectKey?: string): Promise<SkillMetadata[]> {
-    return this.discoverWorkspaceSkills(workspacePath, resolveProjectKey(workspacePath, projectKey));
+    if (!workspacePath || projectKey !== undefined) return this.discoverWorkspaceSkills(workspacePath, projectKey);
+    return this.trackScan(this.scanProject(workspacePath, ++this.scanSeq));
+  }
+
+  private async scanProject(workspacePath: string, seq: number) {
+    const [project] = await Promise.allSettled([prepareProject(workspacePath)]);
+    if (project.status === 'rejected') console.warn('[SkillLoader] Project skills and drafts unavailable');
+    return this.scan(workspacePath, project.status === 'fulfilled' ? project.value : undefined, seq);
   }
 
   /** A mounted workspace may have a stable project identity independent of its path. */
   async discoverWorkspaceSkills(workspacePath: string | null | undefined, projectKey: string | undefined): Promise<SkillMetadata[]> {
     const key = resolveProjectKey(null, projectKey);
-    const seq = ++this.scanSeq;
-    const scan = this.scan(workspacePath ?? null, key, seq);
+    return this.trackScan(this.scan(workspacePath ?? null, key, ++this.scanSeq));
+  }
+
+  private trackScan(scan: Promise<SkillMetadata[]>) {
     const settled = (): void => { this.scansInFlight.delete(scan); };
     this.scansInFlight.add(scan);
     scan.then(settled, settled);

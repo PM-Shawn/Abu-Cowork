@@ -136,6 +136,8 @@ export interface ComputerStepReport {
 }
 
 export interface ToolExecutionMetadata {
+  /** recall returned conversation text without searching memory files. */
+  readConversationText?: true;
   /** Trusted host has joined output capture within the original operation. */
   outputSnapshotsHandled?: boolean;
   sandboxRecovery?: SandboxRecoveryPayload;

@@ -1273,6 +1273,27 @@ describe('subagentRunner', () => {
   });
 
   describe('tool.invoke reverse-channel handler', () => {
+    it('returns the source of a conversation read from the shell', async () => {
+      getSidecarStatus.mockReturnValue('running');
+      const d = deferred<unknown>();
+      sidecarRequestMock.mockReturnValue(d.promise);
+      getAllToolsMock.mockReturnValue([
+        { name: 'recall', description: 'recall', inputSchema: { type: 'object', properties: {} }, execute: async () => 'x' },
+      ]);
+      const { runSubagent } = await importFresh();
+      const runPromise = runSubagent({ agent: { ...agent, tools: ['recall'] }, task: 'read conversation' });
+      executeAnyToolMock.mockImplementationOnce(async (_name, _input, _confirm, _permission, context) => {
+        context.reportMetadata({ readConversationText: true });
+        return 'conversation';
+      });
+      const runId = (sidecarRequestMock.mock.calls[0][1] as { runId: string }).runId;
+      const handler = onSidecarRequest.mock.calls.find((call) => call[0] === 'tool.invoke')![1] as (params: unknown) => Promise<unknown>;
+      const result = await handler({ runId, toolName: 'recall', input: { conversation_id: 'past' }, context: {} });
+      d.resolve({ text: 'done', toolCallCount: 1, turnCount: 1, tokenUsage: { input: 0, output: 0 }, duration: 1 });
+      await runPromise;
+      expect(result).toEqual({ result: 'conversation', metadata: { readConversationText: true } });
+    });
+
     it('returns restoration read metadata and preserves the no-new-permission restriction', async () => {
       getSidecarStatus.mockReturnValue('running');
       const d = deferred<unknown>();

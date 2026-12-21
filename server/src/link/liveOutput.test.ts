@@ -1,4 +1,5 @@
 import { expect, it, onTestFinished, vi } from 'vitest';
+import { RpcErrorCode } from '@abu/protocol';
 import { registerStorageMethods } from '../daemon/storage';
 import type { RunService } from '../daemon/runs';
 import { LiveViewers, OutputWriter } from './liveOutput';
@@ -19,15 +20,15 @@ function fixture() {
   const identity = createServerIdentity(store, 'Office');
   const registry = new SessionRegistry();
   const router = new MethodRouter();
-  const versions = { protocolVersion: 1, minClientProtocol: 1, serverVersion: '1', capabilities: ['liveOutput'] };
+  const versions = { protocolVersion: 2, minClientProtocol: 2, serverVersion: '1', capabilities: ['liveOutput'] };
   registerCoreMethods(router, { store, registry, transfers: new TransferRegistry(clock), gate: () => undefined });
   registerStorageMethods(router, store, { deleteConversation: vi.fn() } as unknown as RunService,
     undefined as never, undefined as never, undefined, events.viewers);
   store.db.exec("INSERT INTO conversations(id,title,location,status,created_at,updated_at) VALUES ('c','Report','cloud','running',1,1)");
   store.db.exec("INSERT INTO conversations(id,title,location,status,created_at,updated_at) VALUES ('other','Notes','cloud','running',1,1)");
   const devices = new Map<string, ReturnType<typeof registerDevice>>();
-  async function connect(key = 'key') {
-    if (!devices.has(key)) devices.set(key, registerDevice(store, { publicKey: key, type: 'desktop', name: 'Computer', appVersion: '1', protocolVersion: 1 }));
+  async function connect(key = 'key', protocolVersion = 2, minServerProtocol = 2) {
+    if (!devices.has(key)) devices.set(key, registerDevice(store, { publicKey: key, type: 'desktop', name: 'Computer', appVersion: '1', protocolVersion }));
     const device = devices.get(key)!;
     const lines: string[] = [];
     let blocked: PromiseWithResolvers<void> | undefined;
@@ -47,11 +48,11 @@ function fixture() {
       await vi.advanceTimersByTimeAsync(0);
       return JSON.parse(lines.at(-1)!);
     };
-    await call('session.hello', { deviceId: device.deviceId, platform: 'darwin', protocolVersion: 1,
-      minServerProtocol: 1, appVersion: '1', capabilities: [] });
-    await call('events.subscribe', { since: 0 });
+    const hello = await call('session.hello', { deviceId: device.deviceId, platform: 'darwin', protocolVersion,
+      minServerProtocol, appVersion: '1', capabilities: [] });
+    const subscription = await call('events.subscribe', { since: 0 });
     onTestFinished(() => session.close(0, 'done'));
-    return { session, lines, call, block: () => (blocked = Promise.withResolvers<void>()),
+    return { hello, subscription, session, lines, call, block: () => (blocked = Promise.withResolvers<void>()),
       outputs: () => lines.filter(line => line.includes('conversation.output')) };
   }
   const output = { conversationId: 'c', runId: 'r', attemptId: 'a', number: 0, frames: [] };
@@ -64,6 +65,13 @@ function fixture() {
   });
   return { connect, events, send, remove, output, store };
 }
+
+it.each([1, 3])('reports the required update and refuses events to an incompatible protocol %i', async protocol => {
+  const { connect } = fixture();
+  const viewer = await connect('old', protocol, protocol);
+  expect(viewer.hello.result).toMatchObject({ protocolVersion: 2, minClientProtocol: 2 });
+  expect(viewer.subscription.error).toMatchObject({ code: RpcErrorCode.helloRequired });
+});
 
 it('sends nothing more of a conversation once it is deleted', async () => {
   const { connect, send, remove } = fixture();

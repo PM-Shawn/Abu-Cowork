@@ -1,9 +1,11 @@
 // @vitest-environment happy-dom
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { lstatSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
+import { memoryIdentity } from '@/core/memdir/privateMemory';
 import type { LinkConnection } from '@abu/link-native';
 import { CloudClient, type CloudEvent, type CloudTransport } from '@/core/cloud/client';
 import { CloudConnection } from '@/core/cloud/connection';
@@ -19,6 +21,8 @@ import { TransferRegistry } from '../link/transfers';
 import { registerDevice, type Device } from '../store/devices';
 import { createServerIdentity } from '../store/identity';
 import { testStore } from '../testing/fixtures';
+import { createLibrary } from './library';
+import { openFileSession } from './testing/fileServer';
 import {
   readMigratedConnectors, readMigratedPreferences, readMigratedProviders, readMigratedSitePermissions, registerMigrationMethods,
 } from './migration';
@@ -47,13 +51,55 @@ function sessionTransport(device: Device, deps: SessionDeps) {
   return { transport, serving, disconnect: () => disconnect() };
 }
 
+it('keeps the initial copy clock and serializes pushes with a cloud memory change', async () => {
+  const fixture = testStore();
+  const { store, clock } = fixture;
+  vi.useFakeTimers({ toFake: ['Date'], now: clock() });
+  const registry = new SessionRegistry();
+  const session = await openFileSession(store, { registry });
+  const { device, identity, events, router, client } = session;
+  const transfers = new TransferRegistry(clock);
+  const library = createLibrary(store, transfers, events.publishEvent);
+  try {
+    await library.start();
+    registerMigrationMethods(store, { endpointId: identity.endpointId, events, router, registry, transfers, stop: async () => {} },
+      () => {}, undefined, undefined, library);
+    const path = 'memory/offline.md';
+    const transferId = 'pending';
+    const content = '---\nname: notes\n---\n\npending\n';
+    const hlc = { deviceId: device.deviceId, time: 0, counter: 0 };
+    const file = { path, transferId, hlc, size: Buffer.byteLength(content), sha256: createHash('sha256').update(content).digest('hex') };
+    writeFileSync(join(store.dataDir, transferId), content);
+    transfers.offerFinishedUpload(device.deviceId, transferId, store.dataDir, file);
+    const applied = await client.call('migration.apply', { clientRequestId: 'a6f6639b-2a72-4477-af5f-f01cf0c72745', memory: [file] });
+    expect(applied.items).toEqual([{ category: 'memory', item: { path }, status: 'applied' }]);
+    const first = await client.call('library.pull', { since: null });
+    expect(first.changes).toMatchObject([{ path, hlc }]);
+    const release = await library.acquire();
+    const push = client.call('library.push', { clientRequestId: 'a6f6639b-2a72-4477-af5f-f01cf0c72746',
+      changes: [{ path, deleted: true, expected: { hlc, sha256: file.sha256 }, hlc: { ...hlc, time: 10 } }] });
+    try {
+      const identity = memoryIdentity(lstatSync(join(store.dataDir, 'home', '.abu', path), { bigint: true }));
+      expect(await library.commitMemory(null, { action: 'edit', changes: [{ path, sha256: file.sha256, identity, content: content + 'cloud' }] }))
+        .toEqual({ committed: true });
+    } finally { release(); }
+    expect(await push).toEqual({ ok: true });
+    expect((await client.call('library.pull', { since: first.cursor })).changes)
+      .toMatchObject([{ path, deleted: false, hlc: { deviceId: 'server' } }]);
+  } finally {
+    await session.close();
+    fixture.dispose();
+    vi.useRealTimers();
+  }
+});
+
 it('subscribes without offline library notifications and pulls the missed file', async () => {
   const fixture = testStore();
   const { store, clock } = fixture;
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(clock());
   const identity = createServerIdentity(store, 'Cloud');
-  const device = registerDevice(store, { type: 'desktop', publicKey: 'desktop', name: 'Desktop', appVersion: '1', protocolVersion: 1 });
+  const device = registerDevice(store, { type: 'desktop', publicKey: 'desktop', name: 'Desktop', appVersion: '1', protocolVersion: 2 });
   const events = createEventLog(store);
   const router = new MethodRouter();
   const registry = new SessionRegistry();
@@ -61,7 +107,7 @@ it('subscribes without offline library notifications and pulls the missed file',
   const scan = registerMigrationMethods(store, { endpointId: identity.endpointId, events, router, registry, transfers, stop: async () => {} }, () => {}, undefined);
   const { transport, serving } = sessionTransport(device, {
     store, identity, events, router, registry, idempotency: new IdempotencyCache(store),
-    versions: { serverVersion: '1', protocolVersion: 1, minClientProtocol: 1, capabilities: ['library'] },
+    versions: { serverVersion: '1', protocolVersion: 2, minClientProtocol: 2, capabilities: ['library'] },
   });
   const client = new CloudClient({
     server: { serverId: identity.serverId, serverEndpointId: identity.endpointId, serverName: 'Cloud', deviceId: device.deviceId },
@@ -101,13 +147,13 @@ it.each(['online', 'after reconnect'] as const)('applies shared setting deletion
   const events = createEventLog(store);
   const deps = { store, identity, events, router: new MethodRouter(), registry: new SessionRegistry(),
     idempotency: new IdempotencyCache(store),
-    versions: { serverVersion: '1', protocolVersion: 1, minClientProtocol: 1, capabilities: ['library'] } };
+    versions: { serverVersion: '1', protocolVersion: 2, minClientProtocol: 2, capabilities: ['library'] } };
   let preferencesApplied = 0;
   let permissionsSent = 0;
   registerMigrationMethods(store, { ...deps, endpointId: identity.endpointId, transfers: new TransferRegistry(clock), stop: async () => {} },
     () => { preferencesApplied++; }, undefined, async () => { permissionsSent++; });
   const desktop = (name: string) => {
-    const device = registerDevice(store, { type: 'desktop', name, publicKey: name, appVersion: '1', protocolVersion: 1 });
+    const device = registerDevice(store, { type: 'desktop', name, publicKey: name, appVersion: '1', protocolVersion: 2 });
     const server = { serverId: identity.serverId, serverEndpointId: identity.endpointId, serverName: 'Cloud', deviceId: device.deviceId };
     const link = sessionTransport(device, deps);
     const connection = new CloudConnection({

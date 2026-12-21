@@ -3,6 +3,20 @@ import { readFileThroughTool } from '@/core/context/compaction';
 import { unwrapToolInvokeResult } from './toolInvokeResult';
 
 describe('tool invocation result metadata', () => {
+  it('returns the source of a conversation read to the calling loop', () => {
+    const reportMetadata = vi.fn();
+    const wire = JSON.parse(JSON.stringify({ result: 'conversation', metadata: { readConversationText: true } }));
+    expect(unwrapToolInvokeResult(wire, { reportMetadata })).toBe('conversation');
+    expect(reportMetadata).toHaveBeenCalledWith({ readConversationText: true });
+  });
+
+  it('rejects a malformed conversation read marker', () => {
+    const reportMetadata = vi.fn();
+    expect(() => unwrapToolInvokeResult({ result: 'body', metadata: { readConversationText: 'true' } }, { reportMetadata }))
+      .toThrow('Invalid tool.invoke conversation read');
+    expect(reportMetadata).not.toHaveBeenCalled();
+  });
+
   it('restores text after the shell result crosses the JSON boundary', async () => {
     const read = readFileThroughTool(async (_input, context) => {
       const wire = JSON.parse(JSON.stringify({

@@ -1,3 +1,4 @@
+import { registerProject } from '@/core/memdir/projectAccess';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { watch } from '@tauri-apps/plugin-fs';
@@ -118,7 +119,8 @@ export function installDesktopTriggerPorts(): void {
         onChange(desktopTriggers(state), desktopTriggers(previous));
       }
     }),
-    createConversation: (trigger, workspacePath, title) => {
+    createConversation: async (trigger, workspacePath, title) => {
+      if (workspacePath) await registerProject(workspacePath);
       const chat = useChatStore.getState();
       const id = chat.createConversation(workspacePath, {
         triggerId: trigger.id,

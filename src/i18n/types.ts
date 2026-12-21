@@ -89,6 +89,12 @@ export interface TranslationDict {
     privateDescSkip: string;
     /** Onboarding audit dialog */
     auditTitle: string;
+    deleteFailed: string;
+    bulkDeleteFailed: string;
+    clearFailed: string;
+    privacyFailed: string;
+    descriptionFailed: string;
+    auditFailed: string;
     auditIntro: string;
     auditMarkAll: string;
     auditCancel: string;
@@ -5257,13 +5263,13 @@ export interface TranslationDict {
       memoryClearedCount: string;
       /** Error: delete requires filename. */
       errDeleteNeedsFilename: string;
-      /** Memory deleted. {filename} */
       memoryDeleted: string;
+      updateFailed: string;
       /** Error: edit requires filename. */
       errEditNeedsFilename: string;
       /** Error: edit requires content. */
       errEditNeedsContent: string;
-      /** Error: filename not found. {filename} */
+      /** Error: memory not found. */
       errFilenameNotFound: string;
       unreadable: string;
       invalid: string;
@@ -5575,11 +5581,13 @@ export interface TranslationDict {
     };
     // recall / read_memory
     recall: {
+      memoryReadFailed: string;
       /** Restraint note appended to private memory content. */
       privateMemoryNote: string;
       /** Suffix on a private-memory recall line. */
       privateMemorySuffix: string;
       /** {count} */
+      convReadUnsupported: string;
       invalidQuery: string;
       sectionMemories: string;
       /** {count} */
@@ -5624,7 +5632,6 @@ export interface TranslationDict {
       noResultsQuery: string;
       noResultsEmpty: string;
       errFilenameEmpty: string;
-      /** {filename} */
       notFound: string;
     };
     // test_skill_trigger / improve_skill_description (eval tools)

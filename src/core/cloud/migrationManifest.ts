@@ -9,7 +9,8 @@ import { resolvePluginConfiguration } from '@/core/plugin/configuration';
 import { deleteSecret, getSecret, SECRET_KEYS } from '@/utils/secretStore';
 import { CloudHostError, invokeCloud } from './bridge';
 import { createHlc, type Hlc } from './hlc';
-import { createLibrarySync, newLibraryState, type LibraryFile } from './librarySync';
+import { createLibrarySync, newLibraryState, projectFilter, type LibraryFile, type LibrarySnapshot } from './librarySync';
+import { waitForProjectStartup } from '@/core/memdir/projectAccess';
 import type { CloudConnection } from './connection';
 import type { HelloResult, PairedServer } from './client';
 import { rebuildMemoryIndexAt } from '@/core/memdir/write';
@@ -30,7 +31,8 @@ type Preferences = NonNullable<Options['preferences']>['values'];
 const PREFERENCES_ID = 'values';
 
 export interface MigrationSources {
-  files: LibraryFile[];
+  projects?: MigrationParams['projects'];
+  files: (LibraryFile & { migrated?: boolean; edited?: boolean; editedAt?: number })[];
   providers: (Omit<Provider, 'hlc' | 'deleted'> & { name: string })[];
   connectors: { id: string; definition: Connector; tools: DeviceConnector['tools'] }[];
   sitePermissions: Readonly<Record<string, 'allowed' | 'denied'>>;
@@ -126,8 +128,11 @@ async function readMigrationSettings(settings: SettingsState, editedCredentials?
 }
 
 export async function readMigrationSources(settings: SettingsState = useSettingsStore.getState()): Promise<MigrationSources> {
-  const [files, sources] = await Promise.all([invokeCloud<LibraryFile[]>('library.snapshot'), readMigrationSettings(settings)]);
-  return { files, ...sources };
+  await waitForProjectStartup();
+  const [snapshot, sources] = await Promise.all([
+    invokeCloud<LibraryFile[] | Pick<MigrationSources, 'files' | 'projects'>>('library.snapshot'), readMigrationSettings(settings),
+  ]);
+  return { ...(Array.isArray(snapshot) ? { files: snapshot } : snapshot), ...sources };
 }
 
 async function fingerprint(value: unknown): Promise<string> {
@@ -248,10 +253,25 @@ export async function confirmMigration(connection: CloudConnection, sources: Mig
     for (const id of ids) progress.items.push({ category, id, status: selection[category].includes(id) ? 'pending' : 'excluded' });
   }
   progress.items.push({ category: 'preferences', id: PREFERENCES_ID, status: 'pending' });
-  for (const file of sources.files) {
+  let assignments: MigrationParams['projects'];
+  if (sources.projects?.length) {
+    const { projects } = await port.send({ projects: sources.projects });
+    if (!projects) throw new Error('Missing project decisions');
+    assignments = projects;
+    await invokeCloud('library.apply', { projects, folders: [], ...pairing });
+  }
+  const allowed = projectFilter(sources.projects ?? [], assignments ?? []);
+  const files = sources.files.filter(file => allowed(file.path));
+  if (sources.projects?.some(item => !allowed('projects/' + item.key + '/'))) {
+    const snapshot = await invokeCloud<Pick<MigrationSources, 'files' | 'projects'>>('library.snapshot');
+    const current = projectFilter(snapshot.projects ?? [], assignments ?? []);
+    files.push(...snapshot.files.filter(file => !allowed(file.path) && current(file.path)));
+  }
+  for (const file of files) {
     const previous = saved?.epoch === hello.dataEpoch && saved.items.find(item => item.id === file.path
       && item.category === fileCategory(file.path) && item.sha256 === file.sha256);
     progress.items.push({ category: fileCategory(file.path), id: file.path, sha256: file.sha256,
+      hlc: previous ? previous.hlc : undefined,
       status: previous && ['applied', 'unchanged'].includes(previous.status) ? previous.status : 'pending' });
   }
   await save();
@@ -291,19 +311,32 @@ export async function confirmMigration(connection: CloudConnection, sources: Mig
   }
   await save();
   if (settings.items.some(item => item.status === 'failed')) throw new Error('Migration settings were rejected');
-  for (const file of sources.files) {
+  // Confirm the original before its copy, even when the filesystem lists the target first.
+  for (const file of [...files].sort((a, b) => Number(!!a.origin) - Number(!!b.origin))) {
     const item = progress.items.find(row => row.category === fileCategory(file.path) && row.id === file.path)!;
     if (item.status !== 'pending') continue;
-    const result = await port.send({ [fileCategory(file.path)]: [{ ...file, transferId: await uploadLibraryFile(connection, file) }] });
+    const { migrated, edited, editedAt, syncHash: _syncHash, ...source } = file;
+    const hlc = migrated ? { time: 0, counter: 0, deviceId: server.deviceId }
+      : editedAt !== undefined ? { time: Math.max(0, editedAt + correction), counter: 0, deviceId: server.deviceId }
+      : edited ? clock.tick() : undefined;
+    const result = await port.send({ [fileCategory(file.path)]: [{ ...source, hlc, transferId: await uploadLibraryFile(connection, file) }] });
     const outcome = result.items.find(row => 'path' in row.item && row.item.path === file.path);
     if (!outcome) throw new Error('Missing library file acknowledgement');
+    item.hlc = result.versions?.find(row => row.path === file.path && row.sha256 === file.sha256)?.hlc;
     item.status = outcome.status;
     await save();
     if (outcome.status === 'failed') throw new Error('Library file was rejected');
     localStorage.removeItem(uploadKey(server, file.path));
   }
+  const synced = files.flatMap(({ path, sha256, syncHash }) => {
+    const hlc = progress.items.find(row => row.category === fileCategory(path) && row.id === path)?.hlc;
+    return hlc ? [[path, { sha256, hlc, syncHash }] as [string, { sha256: string; hlc: Hlc; syncHash?: string }]] : [];
+  });
+  if (synced.length) await invokeCloud('library.apply', { versions: synced, ...pairing });
   const state: MigrationState = {
-    cloudExclusions, ledger, library: { ...newLibraryState(sources.files), correction, dataEpoch: hello.dataEpoch },
+    cloudExclusions, ledger, library: { ...newLibraryState(files.map(({ path, size, sha256, origin, syncHash }) => ({ path, size, sha256, origin, syncHash }))),
+      origins: files.flatMap(({ path, origin }) => origin ? [{ path, origin }] : []),
+      synced, assignments, correction, dataEpoch: hello.dataEpoch },
     settingsClock: clock.latest(), epoch: hello.dataEpoch,
   };
   localStorage.setItem(stateKey(server), JSON.stringify(state));
@@ -444,6 +477,7 @@ export function installDesktopLibrarySync(connection: CloudConnection): () => Pr
   }
 
   async function drain() {
+    await waitForProjectStartup();
     while (queued) {
       queued = false;
       const { server, status } = connection.getSnapshot();
@@ -451,15 +485,29 @@ export function installDesktopLibrarySync(connection: CloudConnection): () => Pr
       const stored = localState(server);
       if (!stored) continue;
       const save = () => localStorage.setItem(stateKey(server), JSON.stringify(stored));
+      const download = async (change: LibraryFile, header?: z.output<typeof methods['library.pull']['result']>['transfers'][number]) => {
+        if (!header || header.kind !== 'download') throw new Error('Library download was not offered');
+        const bytes = await invokeCloud<Uint8Array>('bulk.download', { serverId: server.serverId, header });
+        if (bytes.length !== change.size) throw new Error('Library download size does not match');
+        return bytes;
+      };
       const library = createLibrarySync(server.deviceId, Date.now, {
-        snapshot: () => invokeCloud('library.snapshot'),
-        async apply(change, header, expectedSha256) {
+        snapshot: offset => invokeCloud<LibrarySnapshot>('library.snapshot', { offset }),
+        async exchange(projects, origins) {
+          const result = await connection.call('library.push', { changes: [], projects, origins, clientRequestId: requestId() });
+          if (!result.projects || !result.confirmed) throw new Error('Missing project decisions');
+          return { projects: result.projects, confirmed: result.confirmed };
+        },
+        assignments: (projects, folders) => invokeCloud<void>('library.apply', {
+          projects, folders, serverId: server.serverId, deviceId: server.deviceId,
+        }),
+        remember: versions => invokeCloud<void>('library.apply', { versions, serverId: server.serverId, deviceId: server.deviceId }),
+        download,
+        async apply(change, header, expectedSha256, content) {
           if (change.deleted) {
             return invokeCloud<boolean>('library.apply', { path: change.path, bytes: null, expectedSha256 });
           }
-          if (!header || header.kind !== 'download') throw new Error('Library download was not offered');
-          const bytes = await invokeCloud<Uint8Array>('bulk.download', { serverId: server.serverId, header });
-          if (bytes.length !== change.size) throw new Error('Library download size does not match');
+          const bytes = content ?? await download(change, header);
           return invokeCloud<boolean>('library.apply', { path: change.path, bytes, sha256: change.sha256, expectedSha256 });
         },
         rebuildMemoryIndex: rebuildMemoryIndexAt,

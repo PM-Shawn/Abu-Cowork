@@ -28,10 +28,10 @@ it('writes the v1 remote control change of a computer that goes offline to the o
     await client.subscribe(null, () => {});
     await office.client.sendPresence(true);
     await office.client.call('session.hello', { deviceId: office.device.deviceId, appVersion: '1', platform: 'darwin',
-      protocolVersion: 1, minServerProtocol: 1, capabilities: [] });
+      protocolVersion: 2, minServerProtocol: 2, capabilities: [] });
     await office.close();
     await client.call('session.hello', { deviceId: laptop.device.deviceId, appVersion: '1', platform: 'darwin',
-      protocolVersion: 1, minServerProtocol: 1, capabilities: [] });
+      protocolVersion: 2, minServerProtocol: 2, capabilities: [] });
     const told = lines.map((line) => JSON.parse(line)).filter((message) => message.params?.type === 'device.remoteControlChanged');
     expect(told.at(-1)).toEqual({
       ...fixture,

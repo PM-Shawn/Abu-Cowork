@@ -22,7 +22,7 @@ export interface TriggerHost {
   watchTriggerChanges(
     onChange: (current: Record<string, Trigger>, previous: Record<string, Trigger>) => void,
   ): () => void;
-  createConversation(trigger: Trigger, workspacePath: string | null, title: string): string;
+  createConversation(trigger: Trigger, workspacePath: string | null, title: string): string | Promise<string>;
   readConversation: ConversationReader['getConversation'];
   createAuthorizationScope: typeof createAuthorizationScope;
   disposeAuthorizationScope: typeof disposeAuthorizationScope;

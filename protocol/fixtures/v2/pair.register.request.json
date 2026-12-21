@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":1,"method":"pair.register","params":{"devicePublicKey":"desktop-public-key","name":"Office computer","type":"desktop","appVersion":"0.63.0","protocolVersion":2,"clientRequestId":"00000000-0000-4000-8000-000000000001"}}

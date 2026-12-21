@@ -32,7 +32,7 @@ import estimated from '../../../protocol/fixtures/v1/uploads.estimate.response.j
 import beginRequest from '../../../protocol/fixtures/v1/uploads.begin.request.json';
 import beginAttachmentsRequest from '../../../protocol/fixtures/v1/attachments/uploads.begin.request.json';
 import noSpace from '../../../protocol/fixtures/v1/noSpace/uploads.begin.response.json';
-import hello from '../../../protocol/fixtures/v1/session.hello.response.json';
+import hello from '../../../protocol/fixtures/v2/session.hello.response.json';
 import remoteControlChanged from '../../../protocol/fixtures/v1/device.remoteControlChanged.event.json';
 import noModelError from '../../../protocol/fixtures/v1/failed/tasks.send.error.json';
 import sendRequest from '../../../protocol/fixtures/v1/tasks.send.request.json';

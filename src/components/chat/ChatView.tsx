@@ -19,6 +19,7 @@ import { discardPreparedImageEdit, refreshMediaJobs } from '@/core/media/mediaJo
 import { providerHasCredentials } from '@/utils/settingsSelectors';
 import { useEnterpriseStore } from '@/stores/enterpriseStore';
 import { useWorkspaceStore } from '@/stores/workspaceStore';
+import { registerProject } from '@/core/memdir/projectAccess';
 import type { PermissionDuration } from '@/stores/permissionStore';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { format, getI18n, useI18n } from '@/i18n';
@@ -586,6 +587,7 @@ export default function ChatView({
         defaultPath: request.suggestedPath || undefined,
       });
       if (selected && typeof selected === 'string') {
+        await registerProject(selected);
         // The system picker can stay open past the request it was opened for
         // (60s timeout, abort, or a newer request taking its place). A folder
         // picked for a request that is gone answers nothing and grants nothing.
@@ -605,8 +607,10 @@ export default function ChatView({
   };
 
   // Directly authorize the suggested path without opening file picker
-  const handleWorkspaceAuthorize = () => {
+  const handleWorkspaceAuthorize = async () => {
     if (workspaceRequest?.suggestedPath) {
+      await registerProject(workspaceRequest.suggestedPath);
+      if (getPendingWorkspaceRequest()?.id !== workspaceRequest.id) return;
       useWorkspaceStore.getState().setWorkspace(workspaceRequest.suggestedPath);
       if (activeConv?.id) {
         useChatStore.getState().setConversationWorkspace(activeConv.id, workspaceRequest.suggestedPath);
@@ -1328,6 +1332,8 @@ export default function ChatView({
 
     // Capture the selected identity before any asynchronous identity setup.
     const pendingBeforeSend = useChatStore.getState();
+    // The new conversation is saved with this folder.
+    if (!activeConv && workspacePath) await registerProject(workspacePath);
     let contact: ExpertContact | undefined;
     if (!activeConv?.messages.some((m) => m.role === 'user' && !m.isSystem)) {
       const addressedName = !teamMention ? /^@([^\s]+)/.exec(text)?.[1] : undefined;

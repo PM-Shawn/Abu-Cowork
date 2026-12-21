@@ -29,7 +29,7 @@ it('forwards once to the computer holding the conversation and checks its consen
     await expect(send(newRequestId())).rejects.toThrow();
     useRemoteControlStore.getState().setAllowRemoteControl(true);
     await office.client.call('session.hello', { deviceId: office.device.deviceId, appVersion: '1', platform: 'darwin',
-      protocolVersion: 1, minServerProtocol: 1, capabilities: [] });
+      protocolVersion: 2, minServerProtocol: 2, capabilities: [] });
     const token = newRequestId();
     expect(await Promise.all([send(token), send(token)])).toEqual([{ ok: true }, { ok: true }]);
     expect(await send(token)).toEqual({ ok: true });
@@ -76,7 +76,7 @@ it('forwards once to the computer holding the conversation and checks its consen
 // The server reads the lines of a session in order: the answer to session.hello follows the presence before it.
 async function presence(client: CloudClient, deviceId: string, allowed: boolean): Promise<void> {
   await client.sendPresence(allowed);
-  await client.call('session.hello', { deviceId, appVersion: '1', platform: 'darwin', protocolVersion: 1, minServerProtocol: 1, capabilities: [] });
+  await client.call('session.hello', { deviceId, appVersion: '1', platform: 'darwin', protocolVersion: 2, minServerProtocol: 2, capabilities: [] });
 }
 
 it('tells the devices connected at that moment each time a computer starts or stops taking remote control, or goes offline, and keeps none of it', async () => {

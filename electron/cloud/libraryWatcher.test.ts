@@ -5,9 +5,56 @@ import { createHash } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { libraryCategory } from '../../protocol/src/libraryFiles.mjs';
 import { testDir } from '../../server/src/testing/fixtures';
-import { createLibraryWatcher } from './libraryWatcher.cjs';
+import { createLibraryWatcher, createLibraryTransfers } from './libraryWatcher.cjs';
 
 describe('desktop library files', () => {
+  it('pins the confirmed version to a rename and a deletion before any later scan', async () => {
+    const dir = testDir();
+    try {
+      const from = 'memory/user_topic.md';
+      const path = 'memory/private_' + '1'.repeat(32) + '.md';
+      const expected = { sha256: 'a'.repeat(64), hlc: { time: 20, counter: 1, deviceId: 'one' } };
+      const next = { sha256: 'b'.repeat(64), hlc: { time: 30, counter: 0, deviceId: 'one' } };
+      const journal = createLibraryTransfers(dir.path);
+      await journal.remember([[from, expected]]);
+      await journal.record([{ from, path, rename: true, fromSha256: expected.sha256, sha256: next.sha256 }]);
+      await journal.remember([[path, next]]);
+      await createLibraryTransfers(dir.path).record([{ path, deleted: true, at: 50, sha256: next.sha256 }]);
+      expect(createLibraryTransfers(dir.path).since(0)).toMatchObject([{ from, expected }, { path, expected: next }]);
+    } finally { dir.remove(); }
+  });
+  it('retains clocks on both sides of a copy and only sends provenance for project notes', async () => {
+    const dir = testDir();
+    try {
+      const sha256 = '1'.repeat(64);
+      const originals = ['note.MD', 'media.png', 'SOUL.md'].map(name => ({ path: 'projects/old/memory/' + name, sha256, size: 4 }));
+      const copies = originals.map(item => ({ ...item, path: item.path.replace('/old/', '/p2_--_' + 'a'.repeat(64) + '/') }));
+      await createLibraryTransfers(dir.path).record(copies.map((item, i) => ({ ...item, from: originals[i].path, rename: false })));
+      const reopened = createLibraryTransfers(dir.path);
+      const files = reopened.initial([...originals, ...copies]);
+      for (const file of files) expect(file.migrated).toBe(true);
+      expect(files[3].origin).toEqual({ folder: 'old', sha256, filenameHash: createHash('sha256').update('note.MD').digest('hex') });
+      expect(files[4].origin).toBeUndefined();
+      expect(files[5].origin).toBeUndefined();
+      expect(reopened.since(0)[1].origin).toBeUndefined();
+      expect(reopened.initial([{ ...originals[0], sha256: '2'.repeat(64) }])[0].migrated).toBeUndefined();
+    } finally {
+      dir.remove();
+    }
+  });
+  it('keeps verified copy origins across restarts without counting a repeat twice', async () => {
+    const dir = testDir();
+    try {
+      const copy = { from: 'projects/old/memory/a.md', path: 'projects/new/memory/a.md', sha256: 'a'.repeat(64), rename: false };
+      await createLibraryTransfers(dir.path).record([copy]);
+      await createLibraryTransfers(dir.path).record([copy]);
+      const reopened = createLibraryTransfers(dir.path);
+      expect(reopened.since(0)).toEqual([copy]);
+      expect(reopened.since(1)).toEqual([]);
+    } finally {
+      dir.remove();
+    }
+  });
   it.each(['CON', 'con.txt', 'COM1', 'LPT9.md', 'name ', 'name.', 'COM¹.txt', 'conin$', 'COM1 .log'])(
     'rejects the Windows filename %s on desktop and server', name => {
       const dir = testDir();

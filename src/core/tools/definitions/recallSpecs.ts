@@ -2,14 +2,17 @@ import { recallLimits } from '@abu/protocol/tool-limits';
 import type { ToolDefinition, ToolExecutionContext } from '../../../types';
 import { getWorkspaceReader } from '../../agent/ports/workspaceReader';
 import { findMemory } from '@/core/memdir/findMemory';
+import { readMemoryFile, scanScopedMemories } from '@/core/memdir/scan';
+import { memoryHash } from '@/core/memdir/privateMemory';
+import { recheckRelevantMemories } from '@/core/memdir/relevance';
 import { matchesQuery, type RecallRow } from './recallRows';
 import { TOOL_NAMES } from '../toolNames';
 import { getI18n, format } from '../../../i18n';
 import { touchMemory } from '@/core/memdir/write';
 
-async function recordAccess(path: string, stage?: (filePath: string) => void) {
+async function recordAccess(path: string, workspacePath: string | null, stage?: (filePath: string) => void) {
   if (stage) stage(path);
-  else await touchMemory(path).catch(() => {});
+  else await touchMemory(path, workspacePath).catch(() => {});
 }
 
 /**
@@ -180,13 +183,14 @@ Memories are snapshots from a point in the past and may be outdated. Before givi
     required: [],
   },
   execute: async (input, context) => {
+    const t = getI18n().toolResult.recall;
+    if (!text && Object.hasOwn(input, 'conversation_id')) return t.convReadUnsupported;
     const query = ((input.query as string) || '').trim();
     const limit = (input.limit as number) || recallLimits.defaultResults;
     const queryTokens = recallTokens(query);
 
     const workspacePath = context?.workspacePath ?? getWorkspaceReader().getCurrentPath();
     const sections: string[] = [];
-    const t = getI18n().toolResult.recall;
     const openConversations = text?.mayOpen(context) === true;
 
     // --- Read mode: one past conversation, a page at a time ---
@@ -197,19 +201,15 @@ Memories are snapshots from a point in the past and may be outdated. Before givi
         // its explanation does not send the sender to the whitelist.
         return context?.runPermissionCeiling?.eventSource === 'im' ? t.convReadNotAllowedImTrigger : t.convReadNotAllowed;
       }
-      return text.read(requestedId, typeof input.offset === 'number' ? input.offset : Number(input.offset ?? 0));
+      const result = await text.read(requestedId, typeof input.offset === 'number' ? input.offset : Number(input.offset ?? 0));
+      context?.reportMetadata?.({ readConversationText: true });
+      return result;
     }
 
     // --- 1. Memdir memories (global + workspace) ---
+    const previews: { filePath: string; bodyHash: string; line: string }[] = [];
     try {
-      const { scanMemoryFiles, readMemoryFile } = await import('../../memdir/scan');
-
-      // Scan both global and workspace memories
-      const [globalHeaders, wsHeaders] = await Promise.all([
-        scanMemoryFiles(null),
-        workspacePath ? scanMemoryFiles(workspacePath) : Promise.resolve([]),
-      ]);
-      let allHeaders = [...globalHeaders, ...wsHeaders];
+      let allHeaders = (await scanScopedMemories(workspacePath || null)).filter(header => !header.private);
 
       // Filter by query if provided
       if (queryTokens.length > 0) {
@@ -227,27 +227,20 @@ Memories are snapshots from a point in the past and may be outdated. Before givi
       allHeaders.sort((a, b) => b.updated - a.updated || b.accessCount - a.accessCount);
       const top = allHeaders.slice(0, limit);
 
-      if (top.length > 0) {
-        const lines: string[] = [];
-        for (const h of top) {
-          // For private memories: surface that they exist (so the agent can
-          // tell the user to ask explicitly) but do NOT preview content.
-          const lock = h.private ? ' 🔒' : '';
-          if (h.private) {
-            lines.push(`- [${h.type}]${lock} ${h.name} (${formatTime(h.updated)})${t.privateMemorySuffix}`);
-            // Don't bump accessCount for private — surfacing in recall isn't a real read.
-            continue;
-          }
-          const file = await readMemoryFile(h.filePath);
-          if (!file || file.header.private) continue;
-          const contentPreview = file.content.slice(0, 150);
-          lines.push(`- [${h.type}]${lock} ${h.name}${contentPreview ? ': ' + contentPreview : ''} (${formatTime(h.updated)})`);
-          await recordAccess(h.filePath, context?.stageMemoryTouch);
-        }
-        if (lines.length) sections.push(`${format(t.sectionMemories, { count: lines.length })}\n${lines.join('\n')}`);
+      for (const h of top) {
+        const file = await readMemoryFile(h.filePath);
+        if (!file) return t.memoryReadFailed;
+        const { header, content } = file;
+        if (header.private !== false) continue;
+        const preview = content.slice(0, 150);
+        previews.push({
+          filePath: h.filePath, bodyHash: memoryHash(content),
+          line: `- [${header.type}] ${header.name}${preview ? ': ' + preview : ''} (${formatTime(header.updated)})`,
+        });
+        await recordAccess(h.filePath, h.workspacePath, context?.stageMemoryTouch);
       }
     } catch {
-      // Non-critical
+      return t.memoryReadFailed;
     }
 
     // --- 2. Task log ---
@@ -295,6 +288,11 @@ Memories are snapshots from a point in the past and may be outdated. Before givi
         sections.push(`${format(t.sectionConversations, { count: matched.length })}\n${lines.join('\n')}`);
       }
     } catch { /* Memories and tasks remain available without the conversation index. */ }
+
+    const current = await recheckRelevantMemories(previews);
+    if (current.length) {
+      sections.unshift(`${format(t.sectionMemories, { count: current.length })}\n${current.map(item => item.line).join('\n')}`);
+    }
 
     // A search that left the text of past conversations out, or could not search it, says so,
     // so the answer is not taken for "nothing was ever said about this".
@@ -348,16 +346,20 @@ export const readMemoryTool: ToolDefinition = {
   },
   execute: async (input, context) => {
     const t = getI18n().toolResult.recall;
-    const filename = ((input.filename as string) || '').trim();
-    if (!filename) return t.errFilenameEmpty;
+    const filename = input.filename;
+    if (typeof filename !== 'string' || !filename.trim()) return t.errFilenameEmpty;
 
     const currentWs = context?.workspacePath ?? getWorkspaceReader().getCurrentPath();
 
-    const found = await findMemory(filename, currentWs, input.workspace as string | undefined);
-    if (found.status === 'missing') return format(t.notFound, { filename });
-    if (found.status !== 'found') return getI18n().toolResult.memory[found.status];
-    await recordAccess(found.header.filePath, context?.stageMemoryTouch);
-    return formatMemoryContent(found.header.type, found.header.name, found.content, found.header.private);
+    try {
+      const found = await findMemory(filename, currentWs, input.workspace as string | undefined);
+      if (found.status === 'missing') return t.notFound;
+      if (found.status !== 'found') return context?.stageMemoryTouch ? getI18n().toolResult.memory[found.status] : t.memoryReadFailed;
+      await recordAccess(found.header.filePath, found.workspacePath, context?.stageMemoryTouch);
+      return formatMemoryContent(found.header.type, found.header.name, found.content, found.header.private);
+    } catch {
+      return t.memoryReadFailed;
+    }
   },
   isConcurrencySafe: true,
 };

@@ -1,3 +1,4 @@
+import { registerProject } from '@/core/memdir/projectAccess';
 import { useChatStore } from '@/stores/chatStore';
 import { useScheduleStore } from '@/stores/scheduleStore';
 import { getVisibleTeamById } from '@/stores/teamStore';
@@ -32,7 +33,8 @@ export function installSchedulerDesktopPorts(): void {
   });
   installTeamReader({ get: getVisibleTeamById });
   installSchedulerHost({
-    createConversation(task, title) {
+    async createConversation(task, title) {
+      if (task.workspacePath) await registerProject(task.workspacePath);
       const store = useChatStore.getState();
       const conversationId = store.createConversation(task.workspacePath ?? null, {
         scheduledTaskId: task.id,

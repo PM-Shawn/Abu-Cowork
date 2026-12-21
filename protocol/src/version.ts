@@ -1,8 +1,8 @@
 import { ProtocolError } from './errors.ts';
 
-export const PROTOCOL_VERSION = 1;
-export const MIN_CLIENT_PROTOCOL = 1;
-export const MIN_SERVER_PROTOCOL = 1;
+export const PROTOCOL_VERSION = 2;
+export const MIN_CLIENT_PROTOCOL = 2;
+export const MIN_SERVER_PROTOCOL = 2;
 
 export const CAPABILITIES = [
   'tasks', 'goals', 'uploads', 'writeBack', 'handoff', 'localStep',

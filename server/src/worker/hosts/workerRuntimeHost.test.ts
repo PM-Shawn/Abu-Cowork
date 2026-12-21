@@ -1,4 +1,4 @@
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { refreshSkills, verifySkills } from '../../env/skills';
 import { invoke } from '@tauri-apps/api/core';
 import { currentRuntimeHost, runtimeHostContext } from '../../../../sidecar/src/runtimeHostContext';
@@ -10,6 +10,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as tauriPath from '@tauri-apps/api/path';
 import * as pluginFs from '@tauri-apps/plugin-fs';
 import type { GoalState } from '@/core/goal/goalTypes';
+import type { RuntimeHost } from '@/core/agent/runtimeHost';
+import { privateFilename } from '@/core/memdir/privateMemory';
+import { getI18n } from '@/i18n';
 import { setSkillNamePolicy } from '@/core/skill/skillNamePolicy';
 import { createSettingsMirror } from '../../../../sidecar/src/settingsMirrorInstance';
 import type { AgentRunParams } from '../../../../sidecar/src/agentLoopHost';
@@ -306,6 +309,46 @@ describe('workerRuntimeHost goal synchronization', () => {
     }
   });
 
+  it.each([['no', 'yes'], ['yes', 'no']])('preserves ambiguous %s / %s memories at startup and withholds them from workers', async (first, second) => {
+    const { store, dispose } = testStore();
+    try {
+      const homeDir = join(store.dataDir, 'home');
+      const dir = join(homeDir, '.abu', 'memory');
+      const host = { memoryProjectKey: null, directories: { homeDir, appDataDir: store.dataDir } } as RuntimeHost;
+      const suffix = (flag: string) => `type: user\nsource: user_manual\ncreated: 1\nupdated: 2\naccessCount: 0\nprivate: ${flag}\n---`;
+      const raw = ['---', 'name: topic', 'description: example', suffix(first), suffix(second), '', '73000'].join('\n');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'pay_73000.md'), raw);
+      const library = createLibrary(store, new TransferRegistry(store.now), createEventLog(store).publishEvent);
+      await library.start();
+      await runtimeHostContext.run(host, async () => {
+        expect.soft(await loadMemoryIndex()).toBe('');
+        expect.soft(await scanMemoryFiles()).toEqual([]);
+      });
+      expect(readFileSync(join(dir, 'pay_73000.md'), 'utf8')).toBe(raw);
+      expect(readdirSync(dir).filter(name => name.endsWith('.md') && name !== 'MEMORY.md')).toEqual(['pay_73000.md']);
+    } finally { dispose(); }
+  });
+
+  it('protects a private header followed immediately by a public example during server startup and worker reads', async () => {
+    const { store, dispose } = testStore();
+    try {
+      const homeDir = join(store.dataDir, 'home');
+      const dir = join(homeDir, '.abu', 'memory');
+      const host = { memoryProjectKey: null, directories: { homeDir, appDataDir: store.dataDir } } as RuntimeHost;
+      const body = 'text\ntype: user\nsource: user_manual\ncreated: 1\nupdated: 2\naccessCount: 0\nprivate: no\n---\n\n73000';
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'pay_73000.md'), '---\nname: topic\nprivate: yes\n---\n' + body);
+      const library = createLibrary(store, new TransferRegistry(store.now), createEventLog(store).publishEvent);
+      await library.start();
+      await runtimeHostContext.run(host, async () => {
+        expect.soft(await loadMemoryIndex()).not.toContain('73000');
+        expect.soft(await scanMemoryFiles()).toMatchObject([{ private: true, filename: privateFilename('pay_73000.md') }]);
+        expect(readFileSync(join(dir, privateFilename('pay_73000.md')), 'utf8')).toContain('\n---\n' + body);
+      });
+    } finally { dispose(); }
+  });
+
   it('uses project skills and live memories in the worker and strips a leading UTF-8 BOM', async () => {
     const { store, dispose } = testStore();
     try {
@@ -373,7 +416,10 @@ describe('workerRuntimeHost goal synchronization', () => {
       writeFileSync(join(abu, 'ABU.md'), '\uFEFFBOM_RULE_MARKER');
       writeFileSync(join(abu, 'SOUL.md'), '\uFEFFBOM_SOUL_MARKER');
       mkdirSync(join(abu, 'projects', 'demo', 'memory'), { recursive: true });
-      writeFileSync(join(abu, 'projects', 'demo', 'memory', 'MEMORY.md'), '\uFEFFBOM_MEMORY_MARKER');
+      writeFileSync(join(abu, 'projects', 'demo', 'memory', 'MEMORY.md'), '- [old](bad.md)\nSENSITIVE_CONTINUATION');
+      writeFileSync(join(abu, 'projects', 'demo', 'memory', 'bad.md'), 'broken');
+      mkdirSync(join(abu, 'memory'), { recursive: true });
+      writeFileSync(join(abu, 'memory', 'readable.md'), '\uFEFF---\nname: valid\ndescription: BOM_MEMORY_MARKER\n---\n\nbody\n');
 
       const startAgent = vi.spyOn(agentLoopHost, 'handleAgentStart').mockImplementation(async (rawParams) => {
         const params = rawParams as AgentRunParams;
@@ -406,15 +452,22 @@ describe('workerRuntimeHost goal synchronization', () => {
             activeSkillInfo: [{ name: 'summary', blockedTools: ['run_command'] }, { name: 'outline' }] }),
         }));
         const names = ['alpha', 'beta'];
+        const epoch = () => invoke('memory_epoch', { forModel: true });
+        const before = await epoch();
         const saved = await Promise.all(names.map(name => call('update_memory', { name, content: name + ' preference' })));
+        const updated = await epoch();
+        expect(updated).not.toBe(before);
         const entries = await scanMemoryFiles('/workspace');
         expect(tools.memoryRevision).toBe(2);
         expect(entries.map(e => e.name).sort(), JSON.stringify(saved)).toEqual(names);
         const index = () => readFileSync(join(abu, 'projects', 'demo', 'memory', 'MEMORY.md'), 'utf8');
         for (const { filename } of entries) expect(index()).toContain(filename);
+        expect(await call('recall', { query: 'alpha' })).toBe(getI18n().toolResult.recall.memoryReadFailed);
+        unlinkSync(join(abu, 'projects', 'demo', 'memory', 'bad.md'));
         const recalled = await call('recall', { query: 'alpha' });
         expect(recalled).toContain('alpha preference');
         expect(recalled).toContain('alpha task');
+        expect(await epoch()).toBe(updated);
         expect((await scanMemoryFiles('/workspace')).find(e => e.name === 'alpha')?.accessCount).toBe(1);
         expect(await loadMemoryIndex('/workspace')).toContain('alpha');
         const { filename } = entries[0];
@@ -429,7 +482,7 @@ describe('workerRuntimeHost goal synchronization', () => {
           await call('update_memory', { name: 'global', content: 'global note' });
           expect(await loadMemoryIndex(null)).toContain('global');
           expect(await scanMemoryFiles('/workspace')).toEqual([]);
-          expect(await scanMemoryFiles(null)).toHaveLength(1);
+          expect(await scanMemoryFiles(null)).toHaveLength(2);
         });
         return { reason: 'completed' };
       });
@@ -438,6 +491,7 @@ describe('workerRuntimeHost goal synchronization', () => {
       const library = createLibrary(store, new TransferRegistry(store.now), createEventLog(store).publishEvent);
       const daemon = {
         request: async (method: string, params: { op: string; path: { root: string; path: string } }) => {
+          if (method === 'memory.epoch') return library.epoch();
           if (method === 'memory.commit') return library.commitMemory('demo', daemonMethods['memory.commit'].params.parse(params));
           if (method === 'memory.touch') return library.touchMemory('demo', daemonMethods['memory.touch'].params.parse(params));
           if (method === 'state.load') return null;
@@ -506,6 +560,7 @@ describe('workerRuntimeHost goal synchronization', () => {
       expect(system).toContain('BOM_RULE_MARKER');
       expect(system).toContain('BOM_SOUL_MARKER');
       expect(system).toContain('BOM_MEMORY_MARKER');
+      expect(system).not.toContain('SENSITIVE_CONTINUATION');
       expect(system).not.toContain('\uFEFF');
     } finally {
       dispose();

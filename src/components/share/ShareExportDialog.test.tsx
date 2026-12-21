@@ -18,7 +18,7 @@ import { useChatStore } from '../../stores/chatStore';
 import { cloudConnection } from '@/core/cloud/connection';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { methods } from '@abu/protocol';
-import hello from '../../../protocol/fixtures/v1/session.hello.response.json';
+import hello from '../../../protocol/fixtures/v2/session.hello.response.json';
 
 const render = (ui: ReactElement) => renderBare(ui, { wrapper: DesignSystemProvider });
 const t = () => getI18n();

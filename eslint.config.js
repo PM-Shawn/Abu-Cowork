@@ -242,6 +242,8 @@ export default defineConfig([
     // bundles src/core/session/ledgerReader.ts for the main process). Generated,
     // tracked, never hand-edited — same treatment as the bundle above.
     'electron/generated',
+    // Runtimes that `npm run setup:electron-dev` downloads (Python and its packages).
+    'electron/.runtime/',
     'abu-browser-bridge/dist',
     'electron/browser-runtime/dist',
     'electron/chrome-bridge-runtime/dist',

@@ -165,8 +165,10 @@ export async function startOpenAiMock(
     res.once('close', () => activeResponses.delete(res));
 
     const requestUrl = new URL(req.url ?? '/', 'http://127.0.0.1');
+    // A character split across two chunks decodes whole only when the stream decodes it.
+    req.setEncoding('utf8');
     let rawBody = '';
-    for await (const chunk of req) rawBody += String(chunk);
+    for await (const chunk of req) rawBody += chunk;
 
     let body: unknown = rawBody;
     try {

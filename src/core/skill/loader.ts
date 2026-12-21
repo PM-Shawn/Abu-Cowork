@@ -4,7 +4,7 @@ import { readTextFile, readDir, exists, lstat } from '@tauri-apps/plugin-fs';
 import { homeDir, appDataDir, resolve, resolveResource } from '@tauri-apps/api/path';
 import type { Skill, SkillMetadata, SkillHookEntry, SkillSource } from '../../types';
 import { joinPath, getParentDir, normalizeSeparators } from '../../utils/pathUtils';
-import { sanitizePath } from '../memdir/paths';
+import { prepareProject } from '@/core/memdir/projectAccess';
 import { pluginSkillLocations } from '../plugin/skillRoots';
 import { scanPluginPackage } from '../plugin/fsOps';
 import { isEnterpriseModuleActive } from '../enterprise/entitlement';
@@ -277,20 +277,16 @@ export class SkillLoader {
         { path: joinPath(workspacePath, '.abu/skills'), source: 'project' },
         { path: joinPath(workspacePath, '.agents/skills'), source: 'project-standard' },
       );
-      // Agent auto-write + drafts land under ~/.abu/projects/<sanitized>/, aligned
-      // with the memdir key-sanitization convention so memory + skills share the
-      // same per-workspace namespace on disk.
-      //
-      // NOTE: drafts dir is "drafts" (visible), not ".drafts" (hidden). Tauri's
-      // fs plugin glob scopes ($HOME/**) follow Unix glob rules where **
-      // does not traverse dot-prefixed directories — a hidden drafts/ dir
-      // would be read-blocked at the capability layer. The visible name lets
-      // $HOME/.abu/** cover it without per-path capability entries.
-      const key = sanitizePath(normalizeSeparators(workspacePath));
-      dirs.push(
-        { path: joinPath(home, '.abu/projects', key, 'skills'), source: 'workspace-auto' },
-        { path: joinPath(home, '.abu/projects', key, 'skills/drafts'), source: 'draft' },
-      );
+      const [project] = await Promise.allSettled([prepareProject(workspacePath)]);
+      if (project.status === 'fulfilled') {
+        const skills = joinPath(home, '.abu/projects', project.value, 'skills');
+        dirs.push(
+          { path: skills, source: 'workspace-auto' },
+          { path: joinPath(skills, 'drafts'), source: 'draft' },
+        );
+      } else {
+        console.warn('[SkillLoader] Project skills and drafts unavailable:', project.reason);
+      }
     }
 
     // Global + cross-client + bundled, always scanned.

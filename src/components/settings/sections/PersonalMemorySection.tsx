@@ -6,6 +6,7 @@ import { memoryAge, isStale } from '@/core/memdir/age';
 import type { MemoryHeader, MemoryType } from '@/core/memdir/types';
 import { useWorkspaceStore } from '@/stores/workspaceStore';
 import { useSettingsStore } from '@/stores/settingsStore';
+import { useToastStore } from '@/stores/toastStore';
 import { Button, IconButton } from '@/components/ds/button';
 import { Checkbox } from '@/components/ds/checkbox';
 import { useConfirm } from '@/components/ds/confirm-context';
@@ -295,6 +296,8 @@ export default function PersonalMemorySection() {
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const recentPaths = useWorkspaceStore((s) => s.recentPaths);
   const hasRunAudit = useSettingsStore((s) => s.hasRunSensitiveAudit_v015);
+  const auditItems = useSettingsStore(s => s.pendingMemoryAudit);
+  const addToast = useToastStore(s => s.addToast);
   const setShouldRunMemoryAudit = useSettingsStore((s) => s.setShouldRunMemoryAudit);
 
   // Trigger the one-shot sensitive-memory audit when the user first opens
@@ -366,7 +369,7 @@ export default function PersonalMemorySection() {
 
       for (const wsPath of recentPaths) {
         try {
-          const wsItems = await scanMemoryFiles(wsPath);
+          const wsItems = await scanMemoryFiles(wsPath, true);
           if (wsItems.length > 0) {
             const folderName = wsPath.split('/').filter(Boolean).pop() || wsPath;
             result.push({
@@ -380,6 +383,7 @@ export default function PersonalMemorySection() {
       }
 
       setGroups(result);
+      return result;
     } catch {
       setGroups([]);
     } finally {
@@ -387,7 +391,7 @@ export default function PersonalMemorySection() {
     }
   }, [recentPaths, t.memory]);
 
-  useEffect(() => { loadEntries(); }, [loadEntries]);
+  useEffect(() => { loadEntries(); }, [loadEntries, auditItems]);
 
   const exitBulkMode = useCallback(() => {
     setBulkMode(false);
@@ -412,7 +416,7 @@ export default function PersonalMemorySection() {
   };
 
   const handleExpand = async (header: MemoryHeader) => {
-    const id = header.filename;
+    const id = header.filePath;
     if (expandedId === id) {
       setExpandedId(null);
       return;
@@ -445,10 +449,10 @@ export default function PersonalMemorySection() {
     if (!target || target.header.name !== header.name) return;
     try {
       await deleteMemory(target.header.filename, target.workspacePath);
-      await loadEntries();
-    } catch (err) {
-      console.error('Failed to delete memory:', err);
+    } catch {
+      addToast({ type: 'error', title: t.memory.deleteFailed });
     }
+    await loadEntries();
   };
 
   const handleTogglePrivate = async (
@@ -457,24 +461,31 @@ export default function PersonalMemorySection() {
     next: boolean,
   ) => {
     try {
-      await setMemoryPrivate(header.filename, next, workspacePath);
-      await loadEntries();
+      const filename = await setMemoryPrivate(header.filename, next, workspacePath);
+      const groups = await loadEntries();
+      const current = groups?.find(group => group.workspacePath === workspacePath)?.headers.find(h => h.filename === filename);
+      if (!current) return;
+      if (current.filePath !== header.filePath) {
+        setExpandedId(id => id === header.filePath ? current.filePath : id);
+        setExpandedContent(previous => ({ ...previous, [current.filePath]: previous[header.filePath] }));
+      }
       // After flipping ON, surface the description-leak hint when the
       // existing description looks like a value rather than a topic.
       // Flipping OFF clears the hint regardless. Pre-fill `draft` with
       // a derived topic so the user just clicks save (or tweaks).
-      const key = entryKey(workspacePath, header.filename);
-      if (next && descriptionLooksRevealing(header.description)) {
+      const key = entryKey(workspacePath, current.filename);
+      if (next && descriptionLooksRevealing(current.description)) {
         setDescHint({
           key,
-          pristineDescription: header.description,
-          draft: deriveTopicDescription(header, t),
+          pristineDescription: current.description,
+          draft: deriveTopicDescription(current, t),
         });
       } else if (descHint?.key === key) {
         setDescHint(null);
       }
-    } catch (err) {
-      console.error('Failed to toggle memory private flag:', err);
+    } catch {
+      addToast({ type: 'error', title: t.memory.privacyFailed });
+      await loadEntries();
     }
   };
 
@@ -488,10 +499,10 @@ export default function PersonalMemorySection() {
     try {
       await setMemoryDescription(header.filename, draft, workspacePath);
       setDescHint(null);
-      await loadEntries();
-    } catch (err) {
-      console.error('Failed to update memory description:', err);
+    } catch {
+      addToast({ type: 'error', title: t.memory.descriptionFailed });
     }
+    await loadEntries();
   };
 
   const requestBulkDelete = async () => {
@@ -505,13 +516,15 @@ export default function PersonalMemorySection() {
     // Only the ticked memories that are still in the list.
     const now = current.current;
     const targets = now.allEntries.filter((e) => now.selectedKeys.has(e.key));
+    let failed = 0;
     for (const target of targets) {
       try {
         await deleteMemory(target.header.filename, target.workspacePath);
-      } catch (err) {
-        console.error(`Failed to delete ${target.header.filename}:`, err);
+      } catch {
+        failed++;
       }
     }
+    if (failed) addToast({ type: 'error', title: format(t.memory.bulkDeleteFailed, { count: failed }) });
     exitBulkMode();
     await loadEntries();
   };
@@ -623,7 +636,7 @@ export default function PersonalMemorySection() {
                 {/* Group entries — hidden when collapsed */}
                 {!isCollapsed && group.headers.map((header) => {
                   const key = entryKey(group.workspacePath, header.filename);
-                  const expanded = expandedId === header.filename;
+                  const expanded = expandedId === header.filePath;
                   return (
                     <MemoryRow
                       key={key}
@@ -632,7 +645,7 @@ export default function PersonalMemorySection() {
                       bulkMode={bulkMode}
                       selected={selectedKeys.has(key)}
                       expanded={expanded}
-                      content={expanded ? expandedContent[header.filename] : undefined}
+                      content={expanded ? expandedContent[header.filePath] : undefined}
                       hint={descHint?.key === key ? descHint : null}
                       actions={rowActions}
                     />

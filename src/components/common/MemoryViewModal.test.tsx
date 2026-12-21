@@ -7,6 +7,7 @@ import { APPROVAL_TITLE, approvalProbe, closingWindow, keepClosingLayersOnScreen
 import { DesignSystemProvider } from '@/components/ds/provider';
 import type { MemoryHeader, MemoryType } from '@/core/memdir/types';
 import { format, getI18n, initLanguage } from '@/i18n';
+import { useToastStore } from '@/stores/toastStore';
 import MemoryViewModal from './MemoryViewModal';
 
 // Every call the window makes to the memory files, in the order it makes it.
@@ -295,14 +296,19 @@ describe('MemoryViewModal', () => {
     });
 
     it('keeps the list when the delete fails', async () => {
+      const notify = vi.spyOn(useToastStore.getState(), 'addToast').mockImplementation(() => {});
       h.deleteMemory.mockRejectedValue(new Error('fake delete failure'));
       await open();
       await ui.expand(PNPM);
 
       fireEvent.click(ui.deleteButton());
+      stored = [PNPM];
       await ui.answer(t().common.delete);
 
-      expect(ui.names()).toHaveLength(4);
+      expect(notify).toHaveBeenCalledExactlyOnceWith({ type: 'error', title: t().memory.deleteFailed });
+      expect(JSON.stringify(notify.mock.calls)).not.toMatch(/fake|pnpm/i);
+      expect(ui.names()).toEqual([PNPM.name]);
+      notify.mockRestore();
     });
   });
 
@@ -346,13 +352,18 @@ describe('MemoryViewModal', () => {
     });
 
     it('keeps the list when clearing fails', async () => {
+      const notify = vi.spyOn(useToastStore.getState(), 'addToast').mockImplementation(() => {});
       h.clearAllMemories.mockRejectedValue(new Error('fake clear failure'));
       await open();
 
       await ui.pressClear();
+      stored = [TEA];
       await ui.answer(t().panel.memoryClearConfirm);
 
-      expect(ui.names()).toHaveLength(4);
+      expect(notify).toHaveBeenCalledExactlyOnceWith({ type: 'error', title: format(t().memory.clearFailed, { count: 1 }) });
+      expect(JSON.stringify(notify.mock.calls)).not.toMatch(/fake|tea/i);
+      expect(ui.names()).toEqual([TEA.name]);
+      notify.mockRestore();
     });
   });
 

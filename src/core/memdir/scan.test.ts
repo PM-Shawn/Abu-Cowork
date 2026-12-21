@@ -1,4 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import * as sidecar from '../../../sidecar/src/shims/memdirScan';
 import { readTextFile, readDir } from '@tauri-apps/plugin-fs';
 import { scanMemoryFiles, readMemoryFile, loadMemoryIndex, formatMemoryManifest } from './scan';
 import { _resetCachedHome } from './paths';
@@ -31,6 +34,51 @@ type: user
 Content here.`;
 
 describe('scanMemoryFiles', () => {
+  it.each([
+    VALID_FRONTMATTER.replace('accessCount: 3', 'extra: value\n'.repeat(32) + 'private: YES'),
+    VALID_FRONTMATTER.replace('type: feedback', '---\ncontinued\ntype: feedback')
+      .replace('accessCount: 3', 'accessCount: 3\nprivate: yes'),
+    ...['type: project', 'private: no'].map(field => VALID_FRONTMATTER
+      .replace('type: feedback', field + '\n---\nmore\ntype: feedback')
+      .replace('accessCount: 3', 'accessCount: 3\nprivate: yes')),
+  ])('uses the same full header in the renderer and the sidecar for scans and single reads %#', async raw => {
+    const parent = resolve('.agent');
+    mkdirSync(parent, { recursive: true });
+    const home = mkdtempSync(join(parent, 'memory-flags-'));
+    vi.stubEnv('ABU_HOME_DIR', home);
+    try {
+      const folder = join(home, '.abu', 'memory');
+      mkdirSync(folder, { recursive: true });
+      writeFileSync(join(folder, 'note.md'), raw);
+      writeFileSync(join(folder, 'MEMORY.md'), '[note.md](note.md)');
+      expect.soft(await sidecar.loadMemoryIndex(null)).not.toContain('note.md');
+      mockReadDir.mockResolvedValueOnce([{ name: 'note.md', isFile: true, isDirectory: false, isSymlink: false }]);
+      mockReadTextFile.mockResolvedValue(raw);
+      for (const reader of [{ scanMemoryFiles, readMemoryFile }, sidecar]) {
+        const count = vi.fn();
+        const headers = await reader.scanMemoryFiles(null, false, count);
+        expect(count).toHaveBeenCalledExactlyOnceWith(1);
+        expect(headers).toHaveLength(1);
+        expect.soft(headers[0].private).toBe(true);
+        expect.soft((await reader.readMemoryFile(headers[0].filePath))?.header.private).toBe(true);
+      }
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('skips linked files during inspection and rejects invalid private fields on every read', async () => {
+    mockReadDir.mockResolvedValueOnce([
+      { name: 'linked.md', isDirectory: false, isFile: false, isSymlink: true },
+      { name: 'invalid.md', isDirectory: false, isFile: true, isSymlink: false },
+    ]);
+    mockReadTextFile.mockResolvedValue('---\nname: Invalid\nprivate: maybe\n---\ntext');
+    expect(await scanMemoryFiles('/work', true)).toEqual([]);
+    expect(mockReadTextFile).toHaveBeenCalledTimes(1);
+    expect(await readMemoryFile('/invalid.md')).toBeNull();
+  });
+
   it('returns empty array when directory does not exist', async () => {
     mockReadDir.mockRejectedValueOnce(new Error('not found'));
     const result = await scanMemoryFiles(null);
@@ -126,14 +174,23 @@ describe('readMemoryFile', () => {
 });
 
 describe('loadMemoryIndex', () => {
-  it('returns MEMORY.md content', async () => {
-    mockReadTextFile.mockResolvedValueOnce('# Memory Index\n- test.md');
+  it('uses only readable current entries even when the index has a stale private filename', async () => {
+    mockReadDir.mockResolvedValueOnce(['test.md', 'salary_73000.md', 'bad.md'].map(name => ({
+      name, isFile: true, isDirectory: false, isSymlink: false,
+    })));
+    mockReadTextFile.mockImplementation(async path => {
+      if (String(path).endsWith('MEMORY.md')) return '# Memory Index\n- salary_73000.md';
+      if (String(path).endsWith('test.md')) return VALID_FRONTMATTER;
+      if (String(path).endsWith('bad.md')) return '---\nname: Missing';
+      return VALID_FRONTMATTER.replace('accessCount: 3', 'private: true');
+    });
     const result = await loadMemoryIndex(null);
-    expect(result).toBe('# Memory Index\n- test.md');
+    expect(result).toContain('test.md');
+    expect(result).not.toMatch(/73000|bad.md/);
   });
 
   it('returns empty string when file does not exist', async () => {
-    mockReadTextFile.mockRejectedValueOnce(new Error('not found'));
+    mockReadDir.mockResolvedValueOnce([]);
     const result = await loadMemoryIndex(null);
     expect(result).toBe('');
   });

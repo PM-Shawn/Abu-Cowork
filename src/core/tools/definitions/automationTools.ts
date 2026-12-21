@@ -1,5 +1,6 @@
 import type { ToolDefinition } from '../../../types';
 import { useScheduleStore } from '../../../stores/scheduleStore';
+import { registerProject } from '@/core/memdir/projectAccess';
 import type { ScheduleConfig, ScheduleFrequency } from '../../../types/schedule';
 import { useTriggerStore } from '../../../stores/triggerStore';
 import { triggerEngine } from '../../trigger/triggerEngine';
@@ -96,6 +97,7 @@ export const manageScheduledTaskTool: ToolDefinition = {
           schedule.dayOfWeek = dayOfWeek ?? 1; // default Monday
         }
 
+        if (input.workspace_path) await registerProject(input.workspace_path as string);
         const taskId = store.createTask({
           name,
           description: input.description as string | undefined,
@@ -178,6 +180,7 @@ export const manageScheduledTaskTool: ToolDefinition = {
           updateData.schedule = newSchedule;
         }
 
+        if (input.workspace_path) await registerProject(input.workspace_path as string);
         store.updateTask(taskId, updateData as Parameters<typeof store.updateTask>[1]);
 
         return format(t.taskUpdated, { name: (input.name as string) || existing.name, id: taskId });
@@ -359,6 +362,8 @@ export const manageTriggerTool: ToolDefinition = {
           source = { type: 'http' };
         }
 
+        const workspace = triggerAction.workspacePath || (source.type === 'file' && source.path);
+        if (workspace) await registerProject(workspace);
         const triggerId = store.createTrigger({
           name,
           description: input.description as string | undefined,
@@ -498,6 +503,10 @@ export const manageTriggerTool: ToolDefinition = {
           };
         }
 
+        if (input.workspace_path !== undefined) {
+          const workspace = input.workspace_path || (existing.source.type === 'file' && existing.source.path);
+          if (workspace) await registerProject(workspace as string);
+        }
         store.updateTrigger(triggerId, updateData as Parameters<typeof store.updateTrigger>[1]);
         return [
           format(t.triggerUpdated, { name: (input.name as string) || existing.name, id: triggerId }),

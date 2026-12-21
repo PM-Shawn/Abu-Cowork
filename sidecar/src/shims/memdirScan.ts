@@ -1,10 +1,6 @@
 /**
  * Sidecar-local replacement for `src/core/memdir/scan.ts`.
  *
- * See `memdirPaths.ts`'s module doc for why this shim exists (a dynamic
- * `import('../memdir/scan')` inside `subagentLoop.ts`'s memory-injection
- * step, not caught by the P1-3a-pre static-import inventory).
- *
  * `scanMemoryFiles` and `loadMemoryIndex` (subagent path) plus
  * `scanMemoryFilesCached`/`readMemoryFile` (P1-3B-3B addition below) are
  * implemented — the complete set of names any sidecar-reachable caller
@@ -19,14 +15,7 @@
  * `import { scanMemoryFilesCached, readMemoryFile } from './scan'`
  * resolves through this SAME shim redirect (the `src/core/memdir/scan.ts`
  * → `memdirScan.ts` `SHIM_TARGETS` entry applies to EVERY importer, not
- * just `subagentLoop.ts`'s dynamic one). Ported verbatim from the real
- * `scan.ts` (same TTL-cache logic, same frontmatter-parsing helpers already
- * duplicated below). `invalidateScanCache`/`formatMemoryManifest`/
- * `_resetScanCache` are NOT reachable from either path (verified: neither
- * `relevance.ts` nor `subagentLoop.ts`/`agentLoop.ts` imports them) and
- * remain intentionally omitted — esbuild doesn't structurally type-check a
- * shim redirect against the real module's full export surface, so this
- * shim only needs to satisfy what's actually imported at runtime.
+ * just `subagentLoop.ts`'s dynamic one).
  *
  * `@tauri-apps/plugin-fs`'s `readDir`/`readTextFile`/`stat` are replaced
  * with `node:fs/promises` equivalents — same semantic mapping already
@@ -35,10 +24,7 @@
  * `readFile(path, 'utf-8')` for `readTextFile`, `stat(path)` for `stat`
  * (both follow symlinks, matching plugin-fs's `stat()`).
  *
- * Parsing logic (`parseFrontmatter`/`parseBoolField`/`VALID_TYPES`/
- * `VALID_SOURCES`) is copied verbatim from the real `scan.ts` — pure string
- * logic, zero fs dependency, so there was never a reason to reimplement it
- * differently.
+ * Both processes read headers through readMemoryEntry.
  *
  * P1-3d-2 addition: `invalidateScanCache`/`_resetScanCache`. `memdir/write.ts`
  * (reached once `memdirExtractorRun.ts` stopped stubbing out `extractor.ts`)
@@ -56,61 +42,50 @@ import * as fs from 'node:fs/promises';
 import type { MemoryHeader, MemoryType, MemorySource } from '@/core/memdir/types';
 import { MEMORY_INDEX_FILENAME, MAX_MEMORY_FILES } from '@/core/memdir/types';
 import { getMemoryDir, joinPath } from './memdirPaths';
+import { readMemoryEntry } from '@/core/memdir/memoryEntry';
+import { promptMemoryIndex } from '@/core/memdir/privateMemory';
+import { isMissingPathError } from '@/utils/fsErrors';
+import { projectKey } from '@/core/memdir/projectKey';
+import type { ShimThrowKind } from './shimThrowKind';
+
+/**
+ * `scanMemoryFiles` rethrows a directory read error other than a missing
+ * directory when the caller counts the files, so a clear that could not list
+ * the folder reports the failure.
+ */
+export const SHIM_THROW_KIND: ShimThrowKind = 'input-check';
 
 const VALID_TYPES: ReadonlySet<string> = new Set(['user', 'feedback', 'project', 'reference']);
 const VALID_SOURCES: ReadonlySet<string> = new Set(['agent_explicit', 'auto_flush', 'user_manual']);
 
-/** Verbatim copy of scan.ts's parseBoolField. */
-function parseBoolField(v: string | undefined): boolean {
-  if (!v) return false;
-  const t = v.trim().toLowerCase();
-  return t === 'true' || t === 'yes' || t === '1';
-}
-
-/** Verbatim copy of scan.ts's parseFrontmatter. */
-function parseFrontmatter(text: string): Record<string, string> {
-  const lines = text.split('\n');
-  if (lines[0]?.trim() !== '---') return {};
-
-  const result: Record<string, string> = {};
-  for (let i = 1; i < Math.min(lines.length, 30); i++) {
-    const line = lines[i];
-    if (line.trim() === '---') break;
-    const colonIdx = line.indexOf(':');
-    if (colonIdx > 0) {
-      const key = line.slice(0, colonIdx).trim();
-      const value = line.slice(colonIdx + 1).trim();
-      result[key] = value;
-    }
-  }
-  return result;
-}
-
-export async function scanMemoryFiles(workspacePath?: string | null): Promise<MemoryHeader[]> {
-  const dir = await getMemoryDir(workspacePath);
+export async function scanMemoryFiles(
+  workspacePath?: string | null,
+  inspect = false,
+  countFiles?: (count: number) => void,
+): Promise<MemoryHeader[]> {
+  const dir = await getMemoryDir(workspacePath, inspect);
 
   let dirEntries;
   try {
     dirEntries = await fs.readdir(dir, { withFileTypes: true });
-  } catch {
+  } catch (error) {
+    if (countFiles && !isMissingPathError(error)) throw error;
     return []; // Directory doesn't exist yet
   }
 
   const mdFiles = dirEntries.filter(
-    (e) => e.name.endsWith('.md') && e.name !== MEMORY_INDEX_FILENAME && !e.isDirectory(),
+    (e) => e.name.endsWith('.md') && e.name !== MEMORY_INDEX_FILENAME && e.isFile(),
   );
+  countFiles?.(mdFiles.length);
 
   const headers: MemoryHeader[] = [];
 
   for (const file of mdFiles.slice(0, MAX_MEMORY_FILES)) {
     const filePath = joinPath(dir, file.name);
     try {
-      // Read only the first ~1KB for frontmatter (avoid loading full content)
-      const raw = await fs.readFile(filePath, 'utf-8');
-      const preview = raw.slice(0, 1024);
-      const fm = parseFrontmatter(preview);
-
-      if (!fm.name) continue; // Skip files without valid frontmatter
+      const entry = await readMemoryEntry(() => fs.readFile(filePath, 'utf-8'));
+      if (entry.status !== 'present') continue;
+      const fm = entry.fields;
 
       // Fallback: use file stat for timestamps if frontmatter missing them
       let created = Number(fm.created) || 0;
@@ -133,7 +108,7 @@ export async function scanMemoryFiles(workspacePath?: string | null): Promise<Me
         created: created || Date.now(),
         updated: updated || Date.now(),
         accessCount: Number(fm.accessCount) || 0,
-        private: parseBoolField(fm.private),
+        private: entry.isPrivate,
       });
     } catch {
       // Skip unreadable files
@@ -146,13 +121,7 @@ export async function scanMemoryFiles(workspacePath?: string | null): Promise<Me
 }
 
 export async function loadMemoryIndex(workspacePath?: string | null): Promise<string> {
-  const dir = await getMemoryDir(workspacePath);
-  const indexPath = joinPath(dir, MEMORY_INDEX_FILENAME);
-  try {
-    return await fs.readFile(indexPath, 'utf-8');
-  } catch {
-    return '';
-  }
+  return promptMemoryIndex(await scanMemoryFiles(workspacePath));
 }
 
 // ── Added for P1-3B-3B's memdir/relevance.ts consumer (see module doc) ──
@@ -161,7 +130,7 @@ const SCAN_TTL_MS = 5 * 60 * 1000;
 const scanCache = new Map<string, { headers: MemoryHeader[]; expiresAt: number }>();
 
 function cacheKey(workspacePath: string | null | undefined): string {
-  return workspacePath ?? '__global__';
+  return workspacePath ? projectKey(workspacePath) : '__global__';
 }
 
 /** Verbatim-ported cached variant of scanMemoryFiles — same TTL-cache logic as the real scan.ts. */
@@ -193,21 +162,9 @@ export function _resetScanCache(): void {
 /** Verbatim-ported readMemoryFile — reads a single memory file's header + body. */
 export async function readMemoryFile(filePath: string): Promise<{ header: MemoryHeader; content: string } | null> {
   try {
-    const raw = await fs.readFile(filePath, 'utf-8');
-    const fm = parseFrontmatter(raw);
-    if (!fm.name) return null;
-
-    const lines = raw.split('\n');
-    let bodyStart = 0;
-    if (lines[0]?.trim() === '---') {
-      for (let i = 1; i < lines.length; i++) {
-        if (lines[i].trim() === '---') {
-          bodyStart = i + 1;
-          break;
-        }
-      }
-    }
-    const content = lines.slice(bodyStart).join('\n').trim();
+    const entry = await readMemoryEntry(() => fs.readFile(filePath, 'utf-8'));
+    if (entry.status !== 'present') return null;
+    const { fields: fm, content } = entry;
 
     const filename = filePath.split('/').pop() || '';
 
@@ -222,7 +179,7 @@ export async function readMemoryFile(filePath: string): Promise<{ header: Memory
         created: Number(fm.created) || Date.now(),
         updated: Number(fm.updated) || Date.now(),
         accessCount: Number(fm.accessCount) || 0,
-        private: parseBoolField(fm.private),
+        private: entry.isPrivate,
       },
       content,
     };

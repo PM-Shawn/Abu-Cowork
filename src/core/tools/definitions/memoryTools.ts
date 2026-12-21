@@ -6,7 +6,7 @@ import { requestUserQuestion } from '../../agent/permissionBridge';
 import { useWorkspaceStore } from '../../../stores/workspaceStore';
 import { appendTaskLog, type TaskCategory } from '../../agent/taskLog';
 import { TOOL_NAMES } from '../toolNames';
-import type { MemoryType } from '../../memdir/types';
+import { oldDefault, PRIVATE_MEMORY_NAME, PRIVATE_MEMORY_DESCRIPTION, type MemoryType } from '../../memdir/types';
 import { getI18n, format } from '../../../i18n';
 
 // ── Plan-mode approval (B1) ─────────────────────────────────────────────────
@@ -364,7 +364,7 @@ Keep ordinary user preferences/work habits non-private; description can be more 
         if (!filename) return t.errDeleteNeedsFilename;
         const { deleteMemory } = await import('../../memdir/write');
         await deleteMemory(filename, workspacePath);
-        return format(t.memoryDeleted, { filename });
+        return t.memoryDeleted;
       }
 
       if (action === 'edit') {
@@ -384,17 +384,20 @@ Keep ordinary user preferences/work habits non-private; description can be more 
           scanMemoryFiles(null),
           workspacePath ? scanMemoryFiles(workspacePath) : Promise.resolve([]),
         ]);
-        const existing = [...globalHeaders, ...wsHeaders].find((h) => h.filename === filename);
+        const existing = [...wsHeaders, ...globalHeaders].find((h) => h.filename === filename);
         if (!existing) {
-          return format(t.errFilenameNotFound, { filename });
+          return t.errFilenameNotFound;
         }
         const existingFile = await readMemoryFile(existing.filePath);
 
-        const name = (input.name as string) || existing.name;
-        const description = (input.description as string) || '';
+        if (!existingFile) return t.errFilenameNotFound;
         const type = ((input.type as string) || existing.type) as MemoryType;
         // private: explicit override > existing value
         const isPrivate = typeof input.private === 'boolean' ? (input.private as boolean) : existing.private;
+        const name = (input.name as string) || (isPrivate && oldDefault(existing.name, existingFile.content, 40)
+          ? PRIVATE_MEMORY_NAME : existing.name);
+        const description = (input.description as string) || (isPrivate && !oldDefault(existing.description, existingFile.content, 80)
+          ? existing.description : '');
         // Determine which workspace this memory lives in (preserve, don't relocate)
         const liveWorkspace = wsHeaders.some((h) => h.filename === filename) ? workspacePath : null;
 
@@ -407,21 +410,24 @@ Keep ordinary user preferences/work habits non-private; description can be more 
           // the always-injected index).
           const { sanitizeMemoryFields } = await import('../../memdir/sanitize');
           const sanitized = sanitizeMemoryFields({ name, description, content });
-          await writeMemory({
+          const saved = await writeMemory({
             name: sanitized.name,
-            description: sanitized.description || sanitized.content.slice(0, 80),
+            description: sanitized.description || (isPrivate ? PRIVATE_MEMORY_DESCRIPTION : sanitized.content.slice(0, 80)),
             type,
             content: sanitized.content,
-            source: existingFile?.header.source ?? 'agent_explicit',
+            source: existingFile.header.source,
             workspacePath: liveWorkspace,
             filename, // override → overwrites the existing .md
             private: isPrivate,
             // An edit updates `updated` (default now) but must not reset the
             // memory's creation time or recall count.
-            created: existingFile?.header.created,
-            accessCount: existingFile?.header.accessCount,
+            created: existingFile.header.created,
+            accessCount: existingFile.header.accessCount,
           });
-          const base = format(t.memoryUpdated, { type, name: sanitized.name, filename, lock: isPrivate ? ' 🔒' : '' });
+          if (!saved) return t.errFilenameNotFound;
+          const displayName = isPrivate && (sanitized.name === PRIVATE_MEMORY_NAME || oldDefault(sanitized.name, sanitized.content, 40))
+            ? t.privateMemoryName : sanitized.name;
+          const base = format(t.memoryUpdated, { type, name: displayName, filename: saved, lock: isPrivate ? ' 🔒' : '' });
           return sanitized.redactions.length > 0
             ? `${base}\n${format(t.memoryRedactionNote, { labels: sanitized.redactions.join(', ') })}`
             : base;
@@ -462,17 +468,19 @@ Keep ordinary user preferences/work habits non-private; description can be more 
           description: (input.description as string) || '',
           content,
         });
-        const displayName = sanitized.name || sanitized.content.slice(0, 40);
+        const displayName = isPrivate && (!sanitized.name || oldDefault(sanitized.name, sanitized.content, 40))
+          ? PRIVATE_MEMORY_NAME : sanitized.name || sanitized.content.slice(0, 40);
         const filename = await writeMemory({
           name: displayName,
-          description: sanitized.description || sanitized.content.slice(0, 80),
+          description: sanitized.description || (isPrivate ? PRIVATE_MEMORY_DESCRIPTION : sanitized.content.slice(0, 80)),
           type,
           content: sanitized.content,
           source: 'agent_explicit',
           workspacePath,
           private: isPrivate,
         });
-        const base = format(t.memorySaved, { type, name: displayName, filename, lock: isPrivate ? ' 🔒' : '' });
+        const base = format(t.memorySaved, { type, name: isPrivate && displayName === PRIVATE_MEMORY_NAME
+          ? t.privateMemoryName : displayName, filename, lock: isPrivate ? ' 🔒' : '' });
         return sanitized.redactions.length > 0
           ? `${base}\n${format(t.memoryRedactionNote, { labels: sanitized.redactions.join(', ') })}`
           : base;
@@ -490,8 +498,8 @@ Keep ordinary user preferences/work habits non-private; description can be more 
         }
         throw err;
       }
-    } catch (err) {
-      return `Error updating memory: ${err instanceof Error ? err.message : String(err)}`;
+    } catch {
+      return t.updateFailed;
     }
   },
   isConcurrencySafe: false,

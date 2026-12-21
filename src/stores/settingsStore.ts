@@ -1,6 +1,7 @@
 import { grantBrowserPermissionTargets, type BrowserPermissionTarget, createBrowserPermissionConfig, migrateBrowserPermissionConfig, emptyBrowserSiteRule, isBrowserDefaultDecision, isExactBrowserPermissionOrigin, parseBrowserPermissionConfig, type BrowserPermissionConfig, type BrowserSiteRule } from '@/core/permissions/browserPermissionConfig';
 import type { BrowserDefaultDecision, BrowserPermissionResource, BrowserSiteOverride } from '@/core/permissions/browserPermissionDefaults';
 import type { ComposerEnterBehavior } from '@/components/chat/composerKeys';
+import type { PendingMemoryAudit } from '@/core/memdir/types';
 import type { ExtensionSource } from '@/components/toolbox/extensionSource';
 import { create } from 'zustand';
 import { persist, createJSONStorage, type StateStorage } from 'zustand/middleware';
@@ -447,13 +448,9 @@ export interface SettingsState {
    */
   secretWriteFailedKeys: string[];
 
-  /**
-   * One-shot flag for the v0.15 sensitive-memory audit. Set to true after the
-   * onboarding dialog runs once (whether the user marked memories private,
-   * skipped, or had no flagged memories). Persisted so the dialog never shows
-   * again. New v0.15+ users start with `true` (no legacy data to audit).
-   */
+  /** Complete only after all selected memories have been handled. */
   hasRunSensitiveAudit_v015: boolean;
+  pendingMemoryAudit: PendingMemoryAudit[];
   /** Ephemeral — not persisted. Set by the memory settings panel to kick off the audit.
    *  Do NOT add to partialize. */
   shouldRunMemoryAudit: boolean;
@@ -627,7 +624,7 @@ interface SettingsActions {
   setSoulInitialized: (initialized: boolean) => void;
   setProactivity: (level: 'shy' | 'companion' | 'butler') => void;
   setDraftsOnboardingShown: (shown: boolean) => void;
-  setHasRunSensitiveAudit_v015: (done: boolean) => void;
+  saveMemoryAudit: (pending: PendingMemoryAudit[]) => void;
   setShouldRunMemoryAudit: (run: boolean) => void;
   setHasAcknowledgedDisclaimer: (v: boolean) => void;
   setDefaultAgentAutonomy: (mode: 'suggest' | 'plan_confirm' | 'execute_review' | 'autonomous') => void;
@@ -1371,6 +1368,7 @@ export const useSettingsStore = create<SettingsStore>()(
       // The migration below sets `false` explicitly for upgraders; new installs
       // start with this default (also false).
       hasRunSensitiveAudit_v015: false,
+      pendingMemoryAudit: [],
       shouldRunMemoryAudit: false,
       hasAcknowledgedDisclaimer: false,
       defaultAgentAutonomy: 'execute_review',
@@ -1954,7 +1952,7 @@ export const useSettingsStore = create<SettingsStore>()(
         set((s) => ({ soul: { ...s.soul, proactivity: level } })),
       setDraftsOnboardingShown: (shown) =>
         set((s) => ({ soul: { ...s.soul, draftsOnboardingShown: shown } })),
-      setHasRunSensitiveAudit_v015: (done) => set({ hasRunSensitiveAudit_v015: done }),
+      saveMemoryAudit: pending => set({ pendingMemoryAudit: pending, hasRunSensitiveAudit_v015: pending.length === 0 }),
       setShouldRunMemoryAudit: (run) => set({ shouldRunMemoryAudit: run }),
       setHasAcknowledgedDisclaimer: (v) => set({ hasAcknowledgedDisclaimer: v }),
       setContentGuardEnabled: (enabled) =>
@@ -2009,7 +2007,7 @@ export const useSettingsStore = create<SettingsStore>()(
       // in this source file, so that a seeded localStorage entry can never
       // drift from the app's own version. A constant here would break it.
       name: 'abu-settings',
-      version: 56,
+      version: 57,
       // The default is `createJSONStorage(() => localStorage)`; this is the
       // same thing with a per-field merge and a read-back confirmation for the
       // browser authorization fields (S18). See `settingsStateStorage`.
@@ -2968,6 +2966,7 @@ export const useSettingsStore = create<SettingsStore>()(
           const ig = state.imageGeneration as { watermark?: boolean } | undefined;
           if (ig && typeof ig === 'object' && ig.watermark === undefined) ig.watermark = true;
         }
+        if (version < 57 && !Array.isArray(state.pendingMemoryAudit)) state.pendingMemoryAudit = [];
         return state;
       },
       partialize: (state) => ({
@@ -3039,6 +3038,7 @@ export const useSettingsStore = create<SettingsStore>()(
         soul: state.soul,
         safety: state.safety,
         hasRunSensitiveAudit_v015: state.hasRunSensitiveAudit_v015,
+        pendingMemoryAudit: state.pendingMemoryAudit,
         hasAcknowledgedDisclaimer: state.hasAcknowledgedDisclaimer,
         defaultAgentAutonomy: state.defaultAgentAutonomy,
         petPosition: state.petPosition,

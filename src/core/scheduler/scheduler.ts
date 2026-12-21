@@ -1,5 +1,6 @@
 import { useScheduleStore } from '../../stores/scheduleStore';
 import { useChatStore } from '../../stores/chatStore';
+import { registerProject } from '@/core/memdir/projectAccess';
 import { useToastStore } from '../../stores/toastStore';
 import { isIncompleteReason } from '../agent/agentLoop';
 import { BROWSER_DENIAL_ABORT_CAUSE } from '../agent/browserDenialTracker';
@@ -290,6 +291,15 @@ class SchedulerEngine {
   }
 
   private async executeTask(task: ScheduledTask) {
+    try {
+      if (task.workspacePath) await registerProject(task.workspacePath);
+      await this.runTask(task);
+    } finally {
+      this.runningTasks.delete(task.id);
+    }
+  }
+
+  private async runTask(task: ScheduledTask) {
     console.log(`[Scheduler] Executing task: ${task.name} (${task.id})`);
 
     // F1.4 (batch 1, observation only): planned-vs-actual trigger drift.
@@ -393,7 +403,7 @@ class SchedulerEngine {
     try {
       // Everything after scope creation belongs inside this lifecycle owner.
       // Tool discovery and permission initialization can throw synchronously;
-      // the finally below must still dispose the scope and release runningTasks.
+      // the finally below must still dispose the scope.
       const permissions = resolveScheduledRunPermissions(task, authorizationScopeId, conversationId);
       /**
        * #389 — take the roster snapshot AFTER the host has settled, not during.
@@ -601,7 +611,6 @@ class SchedulerEngine {
        */
       appendBrowserRunReportMessage({ conversationId, report: report ?? null });
       disposeAuthorizationScope(authorizationScopeId);
-      this.runningTasks.delete(task.id);
     }
   }
 

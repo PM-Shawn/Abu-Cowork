@@ -92,6 +92,18 @@ describe('hasRecallIntent', () => {
 });
 
 describe('findRelevantMemories', () => {
+  it.each(['true', 'YES', '1'])('excludes a late private: %s field from model input', async value => {
+    mockReadDir.mockResolvedValueOnce([
+      { name: 'saved.md', isFile: true, isDirectory: false, isSymlink: false },
+    ]);
+    const raw = makeFile({ name: 'meeting notes', description: 'meeting notes', body: 'secret body' })
+      .replace('private: false', 'extra: value\n'.repeat(31) + 'private: ' + value);
+    mockReadTextFile.mockResolvedValue(raw);
+    const result = await findRelevantMemories('meeting notes', null);
+    expect(formatRelevantMemoriesSection(result)).toBe('');
+    expect(mockReadTextFile).toHaveBeenCalledOnce();
+  });
+
   it('returns empty when no memories exist', async () => {
     mockReadDir.mockResolvedValueOnce([]);
     const result = await findRelevantMemories('test', null);

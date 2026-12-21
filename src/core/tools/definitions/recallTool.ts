@@ -413,7 +413,7 @@ export const readMemoryTool: ToolDefinition = {
       }
     }
 
-    return format(t.notFound, { filename });
+    return t.notFound;
   },
   isConcurrencySafe: true,
 };

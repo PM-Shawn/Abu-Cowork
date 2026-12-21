@@ -1570,6 +1570,18 @@ describe('agentLoopRunner', () => {
   // ── native.invoke ──────────────────────────────────────────────────────
 
   describe('native.invoke handler (allowlist)', () => {
+    it('allows project preparation without inspection or deletion from the sidecar', async () => {
+      const { ensureHandlersRegistered, registerRunSession } = await importFresh();
+      ensureHandlersRegistered();
+      registerRunSession('run-native', makeSession());
+      const handler = handlerFor(onSidecarRequest, 'native.invoke') as (p: unknown) => Promise<unknown>;
+      const request = { runId: 'run-native', cmd: 'project_prepare', args: { workspacePath: '/work' } };
+      await handler(request);
+      expect(tauriInvokeMock).toHaveBeenCalledWith(request.cmd, request.args);
+      await expect(handler({ ...request, args: { ...request.args, inspect: true } })).rejects.toThrow();
+      await expect(handler({ ...request, cmd: 'project_delete' })).rejects.toThrow();
+    });
+
     it.each([
       'show_screen_border',
       'get_active_window',

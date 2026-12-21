@@ -109,11 +109,7 @@ export const SHIM_TARGETS = [
   { real: path.resolve(srcDir, 'core/llm/selectChatAdapter.ts'), shim: path.resolve(__dirname, '../sidecar/src/shims/selectChatAdapterRun.ts') },
   { real: path.resolve(srcDir, 'core/agent/lifecycleHooks.ts'), shim: path.resolve(__dirname, '../sidecar/src/shims/lifecycleHooksRun.ts') },
   { real: path.resolve(srcDir, 'core/observability/langfuse.ts'), shim: path.resolve(__dirname, '../sidecar/src/shims/langfuseRun.ts') },
-  // memdir/paths.ts is NOT separately shimmed — nothing in subagentLoop.ts's
-  // dependency graph imports it directly once memdir/scan.ts (below) is
-  // redirected; memdirScan.ts imports its own sibling `./memdirPaths` helper
-  // instead of the real `memdir/paths.ts`, so the real file is simply never
-  // reached. See memdirPaths.ts's module doc.
+  // Memory scans use the sidecar's filesystem and the shell's project preparation.
   { real: path.resolve(srcDir, 'core/memdir/scan.ts'), shim: path.resolve(__dirname, '../sidecar/src/shims/memdirScan.ts') },
   // Port bundle-graph shims (found via the fail-fast guard below, NOT
   // anticipated in the original inventory): subagentLoop.ts's
@@ -164,19 +160,7 @@ export const SHIM_TARGETS = [
   // reasoning (memdir/extractor.ts is a design doc §6 explicit exclusion;
   // computerTools.ts's closeAxSession is a new finding, flagged in the report).
   { real: path.resolve(srcDir, 'core/memdir/extractor.ts'), shim: path.resolve(__dirname, '../sidecar/src/shims/memdirExtractorRun.ts') },
-  // P1-3B-3A finding: P1-3a's assumption ("nothing imports memdir/paths.ts
-  // directly once memdir/scan.ts is redirected — memdirScan.ts uses its own
-  // sibling memdirPaths.ts helper instead") no longer holds now that
-  // the loop's real graph includes `skill/loader.ts` (through
-  // subagentLoop.ts → prompts/preloadedSkills.ts), which imports
-  // `sanitizePath` from `core/memdir/paths.ts` DIRECTLY (bypassing scan.ts
-  // entirely). Reuses the EXISTING `memdirPaths.ts` sidecar-local helper
-  // (already real, fs-backed, byte-identical `sanitizePath` logic — see its
-  // own doc) as a first-class shim target, not just scan.ts's private
-  // sibling. `getMemoryEntrypoint`/`isMemoryPath`/`_resetCachedHome` are NOT
-  // covered (not consumed by skill/loader.ts or any other sidecar-reachable
-  // caller, verified by grep) — real module's export surface is a superset,
-  // this shim intentionally covers only what's used.
+  // The sidecar resolves the home directory supplied by Electron.
   { real: path.resolve(srcDir, 'core/memdir/paths.ts'), shim: path.resolve(__dirname, '../sidecar/src/shims/memdirPaths.ts') },
   // 真转发：用量快照在 sidecar 里编成 stdout 帧直接交给主进程，不经过 renderer。
   // 见 usageSinkRun.ts。

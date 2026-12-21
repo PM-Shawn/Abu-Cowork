@@ -314,7 +314,7 @@ export async function extractMemoriesFromConversation(
       // worse off than before.
       if (mem._replaces && typeof mem._replaces === 'string') {
         try {
-          await deleteMemory(mem._replaces, workspacePath);
+          await deleteMemory(mem._replaces, workspacePath, true);
           replaced++;
           // Log the replaced filename only — mem.name is model-generated and
           // pre-sanitization, so echoing it here would bypass the redaction

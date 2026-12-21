@@ -13,6 +13,7 @@ import { useI18n } from '@/i18n';
 import { useDiscoveryStore } from '@/stores/discoveryStore';
 import { useIMChannelStore } from '@/stores/imChannelStore';
 import { useProjectStore } from '@/stores/projectStore';
+import { registerProject } from '@/core/memdir/projectAccess';
 import { useScheduleStore } from '@/stores/scheduleStore';
 import type {
   ScheduleFrequency,
@@ -200,7 +201,7 @@ export default function ScheduleEditor({ onCloseAutoFocus }: {
   };
   const dirty = showEditor && opened !== null && (Object.keys(opened) as (keyof Fields)[]).some((key) => current[key] !== opened[key]);
 
-  const handleSave = () => {
+  const handleSave = async () => {
     // The window stays on the page while it fades out; a key press there saves nothing.
     if (!showEditor) return;
     if (!name.trim()) return;
@@ -217,6 +218,11 @@ export default function ScheduleEditor({ onCloseAutoFocus }: {
       ? useProjectStore.getState().projects[projectId]?.workspacePath || workspacePath
       : workspacePath;
 
+    if (effectiveWorkspace) {
+      await registerProject(effectiveWorkspace);
+      const editor = useScheduleStore.getState();
+      if (!editor.showEditor || editor.editingTaskId !== editingTaskId) return;
+    }
     if (editingTaskId) {
       // The form holds every field, so an empty optional field is removed (null).
       updateTask(editingTaskId, {

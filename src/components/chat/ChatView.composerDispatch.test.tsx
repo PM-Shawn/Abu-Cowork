@@ -6,6 +6,8 @@ import type { ReactElement } from 'react';
 import { Button } from '@/components/ds/button';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import ChatView from './ChatView';
+import ProjectsSection from '@/components/sidebar/ProjectsSection';
+import { useProjectStore } from '@/stores/projectStore';
 import { PROMPT_GRID_CLASS, PROMPT_ITEM_CLASS } from './promptGrid';
 import { useChatStore } from '@/stores/chatStore';
 import { useSettingsStore } from '@/stores/settingsStore';
@@ -115,6 +117,36 @@ describe('ChatView welcome composer dispatch ownership', () => {
     cleanup();
     clearAllComposerDrafts();
     useToastStore.setState(useToastStore.getInitialState(), true);
+  });
+
+  it('dispatches an immediate send to the conversation created by the project new task button', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(1_700_000_000_000);
+    const previous = useProjectStore.getState();
+    const previousWorkspace = useWorkspaceStore.getState();
+    const project = { id: 'p1', name: 'Contracts', workspacePath: '/work/contracts', pinned: false,
+      archived: false, createdAt: 1, updatedAt: 1, lastActiveAt: 1 };
+    try {
+      configureApiKey();
+      useProjectStore.setState({ projects: { p1: project }, expandedProjectIds: [] });
+      dispatchMock.mockResolvedValueOnce({ reason: 'completed' });
+      render(<><ProjectsSection onCreateProject={() => undefined} /><ChatView /></>);
+      const row = screen.getByRole('group', { name: project.name });
+      fireEvent.click(within(row).getByRole('button', { name: getI18n().project.newTask }));
+      const id = useChatStore.getState().activeConversationId!;
+      const input = screen.getByRole('textbox');
+      fireEvent.change(input, { target: { value: 'Review the contract' } });
+      fireEvent.keyDown(input, { key: 'Enter', code: 'Enter' });
+      await waitFor(() => expect(dispatchMock).toHaveBeenCalledTimes(1));
+      expect(dispatchMock.mock.calls[0].slice(0, 2)).toEqual([id, 'Review the contract']);
+      expect(useChatStore.getState().conversations[id]).toMatchObject({ projectId: project.id, workspacePath: project.workspacePath });
+      expect(Object.keys(useChatStore.getState().conversations)).toEqual([id]);
+    } finally {
+      cleanup();
+      useProjectStore.setState(previous, true);
+      useWorkspaceStore.setState(previousWorkspace, true);
+      vi.useRealTimers();
+    }
   });
 
   it('pins a new conversation to the team named by a typed @团队 and dispatches the plain text', async () => {

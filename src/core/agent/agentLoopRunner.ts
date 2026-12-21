@@ -1,4 +1,5 @@
 import { acquirePluginUse } from '../plugin/runtimeLease';
+import { prepareProject } from '@/core/memdir/projectAccess';
 import { invoke } from '@tauri-apps/api/core';
 import { assertPluginEnabled, assertPluginAgentEnabled, pluginOwnerForAgent } from '../plugin/activationPolicy';
 import { agentToolPolicyForRoute, checkAgentToolCall, type AgentToolPolicy } from './agentToolPolicy';
@@ -1546,6 +1547,7 @@ const NATIVE_INVOKE_ALLOWLIST: ReadonlySet<string> = new Set([
   'run_shell_command',
   'abort_command',
   'atomic_write_text',
+  'project_prepare',
   'ax_close_session',
   'computer_use_end_task',
   'computer_use_stop_turn',
@@ -1579,6 +1581,11 @@ async function handleNativeInvoke(rawParams: unknown): Promise<unknown> {
   if (!NATIVE_INVOKE_ALLOWLIST.has(params.cmd) && !isSidecarDocumentProbe(params.cmd, params.args)) {
     throw new SidecarRequestError(-32601, `native.invoke: "${params.cmd}" is not allowlisted`);
   }
+  if (params.cmd === 'project_prepare' && (!params.args || typeof params.args !== 'object'
+    || !('workspacePath' in params.args) || typeof params.args.workspacePath !== 'string'
+    || Object.keys(params.args).length !== 1)) {
+    throw new SidecarRequestError(-32602, 'Invalid project preparation request');
+  }
   const owner = getRunResourceSettlement(params.runId);
   if (!owner) {
     throw new SidecarRequestError(-32000, `Unknown runId for native.invoke: ${params.runId}`);
@@ -1598,6 +1605,10 @@ async function handleNativeInvoke(rawParams: unknown): Promise<unknown> {
     // Fence immediately before the native side effect — there is no await
     // between this check and invoke(), so Stop cannot win in between.
     assertMayStart();
+    if (params.cmd === 'project_prepare') {
+      await prepareProject((params.args as { workspacePath: string }).workspacePath);
+      return;
+    }
     return invoke(params.cmd as string, params.args as Record<string, unknown> | undefined);
   });
 }

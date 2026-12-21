@@ -61,6 +61,7 @@ const { waitForMediaFullscreen } = require('./mediaFullscreen.cjs');
 const { MEDIA_SCHEME } = require('./mediaProtocol.cjs');
 const { createMediaStorageBudget } = require('./mediaStorageBudget.cjs');
 const { CHANNEL: CONVERSATION_BRANCH_CHANNEL, createConversationBranchHost } = require('./conversationBranchHost.cjs');
+const { createProjectHost } = require('./projectHost.cjs');
 const { pluginGitDispatch, PLUGIN_GIT_MISS } = require('./pluginGitHost.cjs');
 const { createMarketSourceHost, marketSourceDispatch, MARKET_SOURCE_MISS } = require('./marketSourceHost.cjs');
 const { PLUGIN_SNAPSHOT_CHANNEL, createPluginSnapshotHost } = require('./pluginSnapshotHost.cjs');
@@ -1581,11 +1582,20 @@ function registerTauriHost(app, options = {}) {
   // needed for tray creation.
   initGuiHost(app);
 
+  const projectHost = createProjectHost({ home: app.getPath('home'), appDataDir: abuAppDataDir(app) });
   ipcMain.handle('tauri:invoke', async (e, payload) => {
     try {
       const senderRecord = assertTrustedIpcSender(e);
       const { cmd, args, body, headers } = validateInvokePayload(senderRecord, payload);
       const a = args;
+      if (['project_start', 'project_prepare', 'project_delete', 'project_private', 'project_audit'].includes(cmd)) {
+        assertTrustedMainIpcSender(e);
+        if (cmd === 'project_start') return projectHost.start(a.paths);
+        if (cmd === 'project_prepare') return projectHost.prepare(a.workspacePath, a);
+        if (cmd === 'project_private') return projectHost.makePrivate(a);
+        if (cmd === 'project_audit') return projectHost.audit(a);
+        return projectHost.delete(a);
+      }
       // Secret commands (slice C) — secretDispatch owns the 7-command list;
       // it returns `undefined` for anything that isn't a secret command, so we
       // fall through. (Avoids duplicating the command list here.)

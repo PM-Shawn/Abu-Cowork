@@ -12,6 +12,7 @@ import { focusIsOnWindow } from '@/components/toolbox/cardFocus';
 import { scanMemoryFiles, readMemoryFile } from '@/core/memdir/scan';
 import { deleteMemory, clearAllMemories } from '@/core/memdir/write';
 import type { MemoryHeader, MemoryType } from '@/core/memdir/types';
+import { useToastStore } from '@/stores/toastStore';
 import { useI18n, format } from '@/i18n';
 
 interface ProjectMemoryProps {
@@ -54,6 +55,7 @@ function formatAge(timestamp: number, t: ReturnType<typeof useI18n>['t']): strin
 const newestFirst = (items: MemoryHeader[]) => items.sort((a, b) => b.updated - a.updated);
 
 export default function MemoryViewModal(props: MemoryViewModalProps) {
+  const addToast = useToastStore(s => s.addToast);
   const { open, onClose, scope } = props;
   const { t } = useI18n();
   const confirm = useConfirm();
@@ -177,8 +179,10 @@ export default function MemoryViewModal(props: MemoryViewModalProps) {
       if (folderRef.current !== wsPath) return;
       removedAt.current = index;
       setHeaders(items);
-    } catch (err) {
-      console.error('Failed to delete memory:', err);
+    } catch {
+      addToast({ type: 'error', title: t.memory.deleteFailed });
+      const items = newestFirst(await scanMemoryFiles(wsPath));
+      if (folderRef.current === wsPath) setHeaders(items);
     } finally {
       deleting.current.delete(header.filePath);
     }
@@ -231,8 +235,12 @@ export default function MemoryViewModal(props: MemoryViewModalProps) {
       if (folderRef.current !== wsPath) return;
       removedAt.current = 0;
       setHeaders([]);
-    } catch (err) {
-      console.error('Failed to clear memory:', err);
+    } catch {
+      let remaining: number | undefined;
+      const [scan] = await Promise.allSettled([scanMemoryFiles(wsPath, false, count => { remaining = count; })]);
+      const count = remaining ?? (scan.status === 'fulfilled' ? scan.value.length : headersRef.current.length);
+      addToast({ type: 'error', title: format(t.memory.clearFailed, { count }) });
+      if (scan.status === 'fulfilled' && folderRef.current === wsPath) setHeaders(newestFirst(scan.value));
     } finally {
       clearing.current = false;
     }

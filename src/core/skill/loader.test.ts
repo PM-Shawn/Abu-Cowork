@@ -16,8 +16,9 @@ import { join } from 'node:path';
 import { readTextFile, readDir, exists, lstat } from '@tauri-apps/plugin-fs';
 import { homeDir, resolve } from '@tauri-apps/api/path';
 import { SkillLoader } from './loader';
+import { failures, withProjectFailure } from '@/test/projectMigration';
 import { setSkillNamePolicy } from './skillNamePolicy';
-import { sanitizePath } from '../memdir/paths';
+import { projectKey } from '@/core/memdir/projectKey';
 import { publishPluginActivation } from '../plugin/activationPolicy';
 import { useEnterpriseStore } from '@/stores/enterpriseStore';
 import type { EnterpriseBinding, EnterpriseConfigSnapshot } from '@/core/enterprise/types';
@@ -254,10 +255,29 @@ describe('SkillLoader.discoverSkills · workspace awareness', () => {
     expect(loader.getCurrentWorkspace()).toBe(workspace);
   });
 
+  it.each(failures)('loads global and workspace-local skills after a %s failure', async failure => {
+    const workspace = '/work/blocked';
+    const global = '/Users/testuser/.abu/skills';
+    const local = workspace + '/.abu/skills';
+    const auto = '/Users/testuser/.abu/projects/' + projectKey(workspace) + '/skills';
+    stubFs({ [global]: ['global'], [local]: ['local'], [auto]: ['hidden'] }, {
+      [global + '/global/SKILL.md']: SKILL_TEMPLATE('global'),
+      [local + '/local/SKILL.md']: SKILL_TEMPLATE('local'),
+      [auto + '/hidden/SKILL.md']: SKILL_TEMPLATE('hidden'),
+    });
+    await withProjectFailure(failure, workspace, async () => {
+      const loader = new SkillLoader();
+      await loader.discoverSkills(workspace);
+      expect(loader.getSkill('global')?.source).toBe('user');
+      expect(loader.getSkill('local')?.source).toBe('project');
+      expect(loader.getSkill('hidden')).toBeUndefined();
+      expect(mockReadDir.mock.calls.some(([path]) => String(path).startsWith(auto))).toBe(false);
+    });
+  });
+
   it('workspace-auto skills are discovered under ~/.abu/projects/<key>/skills', async () => {
     const workspace = '/Users/testuser/projects/myapp';
-    // sanitizePath('/Users/testuser/projects/myapp') → '-Users-testuser-projects-myapp'
-    const autoDir = '/Users/testuser/.abu/projects/-Users-testuser-projects-myapp/skills';
+    const autoDir = `/Users/testuser/.abu/projects/${projectKey(workspace)}/skills`;
     stubFs(
       {
         [autoDir]: ['auto-skill'],
@@ -278,7 +298,7 @@ describe('SkillLoader.discoverSkills · workspace awareness', () => {
 
   it('drafts are NOT in getAvailableSkills() by default (excluded from L0 index)', async () => {
     const workspace = '/Users/testuser/projects/myapp';
-    const draftDir = '/Users/testuser/.abu/projects/-Users-testuser-projects-myapp/skills/drafts';
+    const draftDir = `/Users/testuser/.abu/projects/${projectKey(workspace)}/skills/drafts`;
     stubFs(
       {
         [draftDir]: ['pending-skill'],
@@ -333,7 +353,7 @@ describe('SkillLoader.discoverSkills · workspace awareness', () => {
 
   it('getNameClaims keeps every scanned skill, the ones first-win shadowed included', async () => {
     const workspace = '/Users/testuser/projects/myapp';
-    const draftDir = '/Users/testuser/.abu/projects/-Users-testuser-projects-myapp/skills/drafts';
+    const draftDir = `/Users/testuser/.abu/projects/${projectKey(workspace)}/skills/drafts`;
     stubFs(
       {
         [draftDir]: ['shared-name'],
@@ -597,7 +617,7 @@ describe('SkillLoader over a real tree with real symlinks', () => {
 describe('SkillLoader · organization skill blacklist', () => {
   const ws = '/Users/testuser/proj';
   const projectStandard = `${ws}/.agents/skills`;
-  const draftsDir = `/Users/testuser/.abu/projects/${sanitizePath(ws)}/skills/drafts`;
+  const draftsDir = `/Users/testuser/.abu/projects/${projectKey(ws)}/skills/drafts`;
   const userDir = '/Users/testuser/.abu/skills';
 
   beforeEach(() => {

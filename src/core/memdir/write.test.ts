@@ -1,7 +1,10 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { readTextFile, exists, remove, readDir } from '@tauri-apps/plugin-fs';
 import { invoke } from '@tauri-apps/api/core';
-import { writeMemory, deleteMemory, clearAllMemories, touchMemory, setMemoryPrivate } from './write';
+import { writeMemory, deleteMemory, clearAllMemories, touchMemory, setMemoryPrivate, setMemoryDescription } from './write';
+import { failures, withProjectFailure } from '@/test/projectMigration';
+import { updateMemoryTool } from '@/core/tools/definitions/memoryTools';
+import { projectKey } from './projectKey';
 import { _resetCachedHome } from './paths';
 import { ContentSafetyError } from '../safety/contentGuard';
 
@@ -30,13 +33,37 @@ beforeEach(() => {
   _resetCachedHome();
   // Default: directory exists but is empty, no existing index
   mockReadDir.mockResolvedValue([]);
-  mockReadTextFile.mockRejectedValue(new Error('not found'));
+  mockReadTextFile.mockRejectedValue(new Error('ENOENT'));
   mockExists.mockResolvedValue(false);
   // atomic_write_text returns void on success
   mockInvoke.mockResolvedValue(undefined);
 });
 
 describe('writeMemory', () => {
+  it.each(failures)('reports a %s failure only for the affected project', async failure => {
+    await withProjectFailure(failure, '/work/blocked', async () => {
+      const save = (workspacePath: string) => updateMemoryTool.execute(
+        { name: 'Note', content: 'Save this note', type: 'project' }, { workspacePath },
+      );
+      expect(await save('/work/blocked')).toContain('Error updating memory');
+      expect(atomicWriteCalls()).toEqual([]);
+      expect(await save('/unrelated')).toContain('Memory saved');
+      expect(atomicWriteCalls()[0][0]).toContain('/projects/' + projectKey('/unrelated') + '/memory/');
+    });
+  });
+
+  it('keeps the legacy private marker when updating the description', async () => {
+    mockReadTextFile.mockResolvedValueOnce('---\nname: Note\ndescription: Old\nprivate: YES\n---\nbody');
+    await setMemoryDescription('note.md', 'New');
+    expect(atomicWriteCalls().find(([path]) => path.endsWith('MEMORY.md'))?.[1]).toContain('🔒');
+  });
+
+  it('keeps the next private field when the old description is empty', async () => {
+    mockReadTextFile.mockResolvedValueOnce('---\nname: Note\ndescription:\nprivate: 1\n---\nbody');
+    await setMemoryDescription('note.md', 'New');
+    expect(atomicWriteCalls()[0][1]).toContain('description: New\nprivate: 1\n');
+  });
+
   it('writes a .md file with frontmatter and updates index', async () => {
     const filename = await writeMemory({
       name: 'Test memory',
@@ -209,14 +236,31 @@ Content`;
   });
 
   it('silently handles missing files', async () => {
-    mockReadTextFile.mockRejectedValueOnce(new Error('not found'));
+    mockReadTextFile.mockRejectedValueOnce(new Error('ENOENT'));
     await expect(touchMemory('/mock/missing.md')).resolves.toBeUndefined();
   });
 });
 
 describe('deleteMemory', () => {
+  it('routes user removal and clearing through the project host', async () => {
+    await deleteMemory('note.md', '/work');
+    expect(mockInvoke).toHaveBeenCalledWith('project_delete', { workspacePath: '/work', target: 'memory/note.md' });
+    await clearAllMemories('/work');
+    expect(mockInvoke).toHaveBeenCalledWith('project_delete', { workspacePath: '/work', target: 'memory' });
+    expect(mockRemove).not.toHaveBeenCalled();
+  });
+
+  it('leaves legacy copies alone during automatic eviction', async () => {
+    mockReadDir.mockResolvedValue(Array.from({ length: 200 }, (_, i) => ({
+      name: `note_${i}.md`, isDirectory: false, isFile: true, isSymlink: false,
+    })));
+    mockReadTextFile.mockRejectedValueOnce(new Error('ENOENT')).mockResolvedValue('---\nname: Note\ncreated: 1\nupdated: 2\n---\ntext');
+    await writeMemory({ name: 'added', description: 'added', content: 'added', type: 'project', workspacePath: '/work' });
+    expect(mockRemove).toHaveBeenCalledOnce();
+    expect(mockInvoke.mock.calls.some(([cmd]) => cmd === 'project_delete')).toBe(false);
+  });
   it('removes file and updates index', async () => {
-    mockExists.mockResolvedValueOnce(true);
+    mockReadTextFile.mockResolvedValueOnce('---\nname: Test\n---\ntext');
     mockReadTextFile.mockResolvedValueOnce('# Memory Index\n- [test.md](test.md) — desc\n- [other.md](other.md) — other');
 
     await deleteMemory('test.md', null);
@@ -230,13 +274,49 @@ describe('deleteMemory', () => {
   });
 
   it('handles already-deleted file gracefully', async () => {
-    mockExists.mockResolvedValueOnce(false);
-    mockReadTextFile.mockRejectedValueOnce(new Error('not found'));
+    mockReadTextFile.mockRejectedValueOnce(new Error('ENOENT'));
     await expect(deleteMemory('missing.md', null)).resolves.toBeUndefined();
   });
 });
 
 describe('private memory', () => {
+  it('uses an opaque unique filename even for two memories with the same name', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(1234567890000);
+    try {
+      const save = () => writeMemory({ name: 'Payroll', description: '', type: 'user', content: 'salary $73000', private: true });
+      const filename = await save();
+      expect(filename).toMatch(/^private_[a-f0-9]{32}\.md$/);
+      expect(await save()).not.toBe(filename);
+      expect(atomicWriteCalls()[0][1]).toContain('name: Payroll');
+      expect(atomicWriteCalls()[1][1]).not.toMatch(/Payroll|73000/);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(['invalid', 'unreadable', 'missing'])('handles an %s file consistently on mutation', async status => {
+    if (status === 'invalid') mockReadTextFile.mockResolvedValue('---\nname: damaged');
+    else mockReadTextFile.mockRejectedValue(new Error(status === 'missing' ? 'ENOENT' : 'EACCES'));
+    for (const change of [() => setMemoryPrivate('note.md', true), () => setMemoryDescription('note.md', 'New'),
+      () => deleteMemory('note.md'), () => touchMemory('/mock/note.md')]) {
+      if (status === 'missing') await expect(change()).resolves.toBeUndefined();
+      else await expect(change()).rejects.toThrow();
+    }
+    expect(mockRemove).not.toHaveBeenCalled();
+  });
+
+  it('does not clear an invalid memory', async () => {
+    mockReadDir.mockResolvedValue([{ name: 'note.md', isFile: true, isSymlink: false, isDirectory: false }]);
+    mockReadTextFile.mockResolvedValue('---\nname: damaged');
+    await expect(clearAllMemories()).rejects.toThrow();
+    expect(mockRemove).not.toHaveBeenCalled();
+  });
+  it('refuses to overwrite a malformed existing memory with a generated public filename', async () => {
+    mockReadTextFile.mockResolvedValue('---\nname: damaged');
+    await expect(writeMemory({ name: 'Note', description: 'Topic', type: 'user', content: 'new' })).rejects.toThrow();
+    expect(atomicWriteCalls()).toEqual([]);
+  });
   it('writes private: true to frontmatter when option set', async () => {
     await writeMemory({
       name: 'Secret',
@@ -247,7 +327,7 @@ describe('private memory', () => {
     });
 
     const writes = atomicWriteCalls();
-    const fileCall = writes.find(([p]) => p.includes('reference_secret'));
+    const fileCall = writes.find(([p]) => p.includes('private_'));
     expect(fileCall![1]).toContain('private: true');
   });
 
@@ -276,7 +356,7 @@ describe('private memory', () => {
     const writes = atomicWriteCalls();
     const indexCall = writes.find(([p]) => p.includes('MEMORY.md'));
     expect(indexCall![1]).toContain('🔒');
-    expect(indexCall![1]).toContain('reference_secret.md');
+    expect(indexCall![1]).toMatch(/private_[a-f0-9]{32}\.md/);
   });
 
   it('does not render 🔒 for non-private memories', async () => {
@@ -294,50 +374,6 @@ describe('private memory', () => {
 });
 
 describe('setMemoryPrivate', () => {
-  it('flips private: false → true', async () => {
-    const original = `---
-name: Test
-description: existing
-type: user
-private: false
----
-
-content`;
-    // First read: scan for setMemoryPrivate; second read: index
-    mockReadTextFile
-      .mockResolvedValueOnce(original)
-      .mockResolvedValueOnce('# Memory Index\n- [test.md](test.md) — existing\n');
-
-    await setMemoryPrivate('test.md', true, null);
-
-    const writes = atomicWriteCalls();
-    const fileWrite = writes.find(([p]) => p.endsWith('test.md'));
-    expect(fileWrite![1]).toContain('private: true');
-    const indexWrite = writes.find(([p]) => p.includes('MEMORY.md'));
-    expect(indexWrite![1]).toContain('🔒');
-  });
-
-  it('inserts private field if missing', async () => {
-    const original = `---
-name: Legacy
-description: old
-type: user
----
-
-content`;
-    mockReadTextFile
-      .mockResolvedValueOnce(original)
-      .mockResolvedValueOnce('# Memory Index\n- [legacy.md](legacy.md) — old\n');
-
-    await setMemoryPrivate('legacy.md', true, null);
-
-    const writes = atomicWriteCalls();
-    const fileWrite = writes.find(([p]) => p.endsWith('legacy.md'));
-    expect(fileWrite![1]).toContain('private: true');
-    // Should still have valid frontmatter (closed by ---)
-    expect(fileWrite![1].split('---').length).toBeGreaterThanOrEqual(3);
-  });
-
   it('removes 🔒 when toggled false', async () => {
     const original = `---
 name: WasPrivate
@@ -458,7 +494,7 @@ describe('writeMemory · secret sanitization', () => {
       if (String(p).endsWith('MEMORY.md')) {
         return '# Memory Index\n\n- [模型配置旧档](user_old.md) — 自定义端点,API Key:tp-fak3key0fak3key1xyz\n';
       }
-      throw new Error('not found');
+      return '---\nname: Old\n---\nbody';
     });
     await writeMemory({
       name: '模型配置旧档',
@@ -475,6 +511,7 @@ describe('writeMemory · secret sanitization', () => {
   });
 
   it('preserves created/updated/accessCount when the caller passes them (sweep rewrites)', async () => {
+    mockReadTextFile.mockResolvedValueOnce('---\nname: Old\ncreated: 1111\n---\nbody');
     await writeMemory({
       name: 'old memory',
       description: 'kept metadata',

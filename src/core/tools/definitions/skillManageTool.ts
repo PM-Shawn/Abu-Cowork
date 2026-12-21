@@ -63,9 +63,10 @@ import { skillPolicyDenial, SkillPolicyDeniedError } from '../../skill/skillPoli
 import { fuzzyFindAndReplace } from '../../skill/fuzzyPatch';
 import { writeDraft, writeSkillDirect, rejectDraft } from '../../skill/drafts';
 import { appendHistoryEntry, writeTombstone, newTurnId } from '../../skill/history';
-import { joinPath, normalizeSeparators } from '../../../utils/pathUtils';
+import { getBaseName, joinPath } from '../../../utils/pathUtils';
 import { isItemNameTaken } from '../../../utils/validation';
-import { sanitizePath } from '../../memdir/paths';
+import { prepareProject, deleteProjectEntry } from '@/core/memdir/projectAccess';
+import { projectKey } from '@/core/memdir/projectKey';
 import { useWorkspaceStore } from '../../../stores/workspaceStore';
 import { getSettingsReader } from '../../agent/ports/settingsReader';
 
@@ -88,7 +89,7 @@ type SkillScope = 'workspace-auto' | 'user';
 
 async function getWorkspaceAutoSkillsDir(workspacePath: string): Promise<string> {
   const home = await homeDir();
-  const key = sanitizePath(normalizeSeparators(workspacePath));
+  const key = await prepareProject(workspacePath);
   return joinPath(home, '.abu/projects', key, 'skills');
 }
 
@@ -692,7 +693,7 @@ async function createAction(input: Record<string, unknown>, context?: ToolExecut
   // (workspace-auto already owns the name). rejectDraft moves it to trash
   // for a 7-day recovery window.
   if (existing && existing.source === 'draft') {
-    await rejectDraft(name, workspacePath).catch(() => {
+    await rejectDraft(name, workspacePath, undefined, true).catch(() => {
       /* best-effort sweep — if trash rename fails we still proceed with direct write */
     });
   }
@@ -1138,15 +1139,14 @@ async function deleteAction(input: Record<string, unknown>, context?: ToolExecut
   try {
     if (existing.source === 'draft') {
       // Reuse the drafts trash flow — 7-day recovery window.
-      const { trashDir } = await rejectDraft(name, workspacePath);
+      const { trashDir } = await rejectDraft(getBaseName(existing.skillDir), workspacePath);
       finalPath = trashDir;
       rescuable = true;
     } else {
       // Permanent delete for workspace-auto. We intentionally skip any
       // trash/backup because workspace-auto is agent-created scratch —
       // a restore path would just let mistakes accumulate as clutter.
-      const { remove } = await import('@tauri-apps/plugin-fs');
-      await remove(existing.skillDir, { recursive: true });
+      await deleteProjectEntry(workspacePath, 'skills/' + getBaseName(existing.skillDir));
       finalPath = existing.skillDir;
       rescuable = false;
     }
@@ -1230,8 +1230,8 @@ async function removeFileAction(input: Record<string, unknown>, context?: ToolEx
   const tombstonePath = await writeTombstone(targetDir, filePath, ts).catch(() => null);
 
   try {
-    const { remove } = await import('@tauri-apps/plugin-fs');
-    await remove(targetPath);
+    const prefix = existing.source === 'draft' ? 'skills/drafts' : 'skills';
+    await deleteProjectEntry(workspacePath, joinPath(prefix, getBaseName(targetDir), filePath));
   } catch (e) {
     return { success: false, error: `remove failed: ${e instanceof Error ? e.message : String(e)}` };
   }
@@ -1373,6 +1373,13 @@ export const skillManageTool: ToolDefinition = {
     const action = input.action as SkillAction;
     let result: ActionResult;
     try {
+      if (['edit', 'patch', 'write_file', 'remove_file', 'delete'].includes(action)) {
+        const workspace = requireWorkspace(context);
+        // remove_file writes a history snapshot before it requests deletion.
+        const key = await prepareProject(workspace, action === 'remove_file');
+        const loaded = skillLoader.getCurrentWorkspace();
+        if (loaded && projectKey(loaded) !== key) throw new Error('Workspace changed');
+      }
       switch (action) {
         case 'install':
           result = await installAction(input);

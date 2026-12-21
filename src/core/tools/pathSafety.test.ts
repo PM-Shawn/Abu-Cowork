@@ -1046,6 +1046,10 @@ describe('pathSafety', () => {
     }
 
     it('still allows writes to the memory directories the agent maintains', async () => {
+      const { projectKey } = await import('@/core/memdir/projectKey');
+      const project = `/Users/testuser/.abu/projects/${projectKey('/ws/合同')}`;
+      expect((await checkWritePath(`${project}/memory/notes.md`)).allowed).toBe(true);
+      expect((await checkWritePath(`${project}/.abu-project.json`)).allowed).toBe(false);
       expect((await checkWritePath('/Users/testuser/.abu/memory/user_name.md')).allowed).toBe(true);
       expect(
         (await checkWritePath('/Users/testuser/.abu/projects/-ws-app/memory/notes.md')).allowed,

@@ -102,7 +102,7 @@ describe('updateMemoryTool — delete', () => {
 
     expect(mockDeleteMemory).toHaveBeenCalledWith('user_obsolete.md', '/test/workspace');
     expect(result).toContain('Memory deleted');
-    expect(result).toContain('user_obsolete.md');
+    expect(result).not.toContain('user_obsolete.md');
   });
 
   it('rejects delete without filename', async () => {
@@ -171,7 +171,7 @@ describe('updateMemoryTool — edit', () => {
       content: 'whatever',
     });
 
-    expect(result).toContain('user_ghost.md');
+    expect(result).not.toContain('user_ghost.md');
     expect(result).toContain('does not exist');
     expect(result).toContain('append'); // hint to switch action
     expect(mockWriteMemory).not.toHaveBeenCalled();

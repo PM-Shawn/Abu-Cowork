@@ -79,6 +79,23 @@ export interface MemoryFile extends MemoryHeader {
 
 /** Constraints */
 export const MEMORY_INDEX_FILENAME = 'MEMORY.md';
+export const PRIVATE_MEMORY_NAME = 'Private memory';
+export const PRIVATE_MEMORY_DESCRIPTION = 'Private details available on explicit request.';
+
+export function memoryLine(value: string): string {
+  return value.replace(/[\r\n\u2028\u2029]+/gu, ' ');
+}
+
+export function oldDefault(value: string, body: string, length: number): boolean {
+  const prefix = body.slice(0, length);
+  return value === prefix.split(/[\r\n\u2028\u2029]/u, 1)[0].trim() || value === memoryLine(prefix).trim();
+}
+
+export interface PendingMemoryAudit {
+  workspacePath: string | null;
+  filenameHash: string;
+  beforeMigration: boolean;
+}
 export const MAX_INDEX_LINES = 200;
 export const MAX_INDEX_BYTES = 25_000;
 export const MAX_MEMORY_FILES = 200;

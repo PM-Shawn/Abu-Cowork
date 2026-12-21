@@ -1,5 +1,6 @@
 import { useTriggerStore } from '../../stores/triggerStore';
 import { useChatStore } from '../../stores/chatStore';
+import { registerProject } from '@/core/memdir/projectAccess';
 import { useToastStore } from '../../stores/toastStore';
 import { useSettingsStore } from '../../stores/settingsStore';
 import { runAgentLoopDispatched } from '../agent/agentLoopRunner';
@@ -341,6 +342,7 @@ class TriggerEngine {
     }
 
     // Create a hidden conversation (same pattern as scheduler.ts)
+    if (workspacePath) await registerProject(workspacePath);
     const conversationId = chatStore.createConversation(
       workspacePath,
       { triggerId: trigger.id, projectId: trigger.projectId, skipActivate: true }

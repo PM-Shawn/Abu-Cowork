@@ -44,7 +44,13 @@ vi.mock('@tauri-apps/api/path', () => ({
 }));
 
 vi.mock('@tauri-apps/api/core', () => ({
-  invoke: vi.fn(),
+  invoke: vi.fn((cmd: string, args?: { filePath: string }) => {
+    if (cmd === 'memory_read' && args) {
+      return import('@tauri-apps/plugin-fs').then(async fs => ({
+        raw: await fs.readTextFile(args.filePath), identity: 'test-file',
+      }));
+    }
+  }),
   transformCallback: vi.fn(),
 }));
 

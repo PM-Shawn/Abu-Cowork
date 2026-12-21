@@ -12,6 +12,10 @@ import {
 import { TOOL_NAMES } from '../toolNames';
 import { getI18n, format } from '../../../i18n';
 import { mayOpenPastConversations } from '../../permissions/imSenderTrust';
+import { lookupMemory, readMemoryFile, scanScopedMemories } from '@/core/memdir/scan';
+import { touchMemory } from '@/core/memdir/write';
+import { memoryHash } from '@/core/memdir/privateMemory';
+import { recheckRelevantMemories } from '@/core/memdir/relevance';
 
 /**
  * Light TTL cache for the catalog's authoritative message_count, keyed by
@@ -185,16 +189,9 @@ Memories are snapshots from a point in the past and may be outdated. Before givi
     }
 
     // --- 1. Memdir memories (global + workspace) ---
+    const previews: { filePath: string; bodyHash: string; line: string }[] = [];
     try {
-      const { scanMemoryFiles, readMemoryFile } = await import('../../memdir/scan');
-      const { touchMemory } = await import('../../memdir/write');
-
-      // Scan both global and workspace memories
-      const [globalHeaders, wsHeaders] = await Promise.all([
-        scanMemoryFiles(null),
-        workspacePath ? scanMemoryFiles(workspacePath) : Promise.resolve([]),
-      ]);
-      let allHeaders = [...globalHeaders, ...wsHeaders];
+      let allHeaders = (await scanScopedMemories(workspacePath)).filter(header => !header.private);
 
       // Filter by query if provided
       if (queryTokens.length > 0) {
@@ -212,27 +209,20 @@ Memories are snapshots from a point in the past and may be outdated. Before givi
       allHeaders.sort((a, b) => b.updated - a.updated || b.accessCount - a.accessCount);
       const top = allHeaders.slice(0, limit);
 
-      if (top.length > 0) {
-        const lines: string[] = [];
-        for (const h of top) {
-          // For private memories: surface that they exist (so the agent can
-          // tell the user to ask explicitly) but do NOT preview content.
-          const lock = h.private ? ' 🔒' : '';
-          if (h.private) {
-            lines.push(`- [${h.type}]${lock} ${h.name} (${formatTime(h.updated)})${t.privateMemorySuffix}`);
-            // Don't bump accessCount for private — surfacing in recall isn't a real read.
-            continue;
-          }
-          const file = await readMemoryFile(h.filePath);
-          const contentPreview = file ? file.content.slice(0, 150) : '';
-          lines.push(`- [${h.type}]${lock} ${h.name}${contentPreview ? ': ' + contentPreview : ''} (${formatTime(h.updated)})`);
-          // Touch accessed memories (fire-and-forget)
-          touchMemory(h.filePath).catch(() => {});
-        }
-        sections.push(`${format(t.sectionMemories, { count: top.length })}\n${lines.join('\n')}`);
+      for (const h of top) {
+        const file = await readMemoryFile(h.filePath);
+        if (!file) return t.memoryReadFailed;
+        const { header, content } = file;
+        if (header.private !== false) continue;
+        const preview = content.slice(0, 150);
+        previews.push({
+          filePath: h.filePath, bodyHash: memoryHash(content),
+          line: `- [${header.type}] ${header.name}${preview ? ': ' + preview : ''} (${formatTime(header.updated)})`,
+        });
+        await touchMemory(h.filePath, h.workspacePath);
       }
     } catch {
-      // Non-critical
+      return t.memoryReadFailed;
     }
 
     // --- 2. Task log ---
@@ -322,6 +312,11 @@ Memories are snapshots from a point in the past and may be outdated. Before givi
       // Non-critical
     }
 
+    const current = await recheckRelevantMemories(previews);
+    if (current.length) {
+      sections.unshift(`${format(t.sectionMemories, { count: current.length })}\n${current.map(item => item.line).join('\n')}`);
+    }
+
     // A search that left the text of past conversations out, or could not search it, says so,
     // so the answer is not taken for "nothing was ever said about this".
     const textNote = queryTokens.length > 0 && !openConversations
@@ -349,7 +344,8 @@ Memories are snapshots from a point in the past and may be outdated. Before givi
  * the pull-based recall model; it replaces the previous push-of-top-5
  * behavior in orchestrator.
  *
- * Search order: requested workspace > current workspace > global. accessCount
+ * A specified workspace is exclusive. Otherwise the current workspace
+ * takes precedence over global memory. accessCount
  * is bumped on a successful read because this represents a real recall (the
  * agent decided this file was worth loading), in contrast to passive
  * system-prompt injection which no longer touches accessCount at all.
@@ -373,47 +369,20 @@ export const readMemoryTool: ToolDefinition = {
   },
   execute: async (input, context) => {
     const t = getI18n().toolResult.recall;
-    const filename = ((input.filename as string) || '').trim();
-    if (!filename) return t.errFilenameEmpty;
+    const filename = input.filename;
+    if (typeof filename !== 'string' || !filename.trim()) return t.errFilenameEmpty;
 
     const requestedWs = (input.workspace as string | undefined)?.trim() || undefined;
     const currentWs = context?.workspacePath ?? useWorkspaceStore.getState().currentPath;
 
-    const { scanMemoryFiles, readMemoryFile } = await import('../../memdir/scan');
-    const { touchMemory } = await import('../../memdir/write');
-
-    // Build search order: requested workspace > current workspace > global.
-    const searchPaths: Array<string | null> = [];
-    if (requestedWs) {
-      searchPaths.push(requestedWs);
-    } else {
-      if (currentWs) searchPaths.push(currentWs);
-      searchPaths.push(null);
+    try {
+      const file = await lookupMemory(filename, requestedWs ?? currentWs, !requestedWs);
+      if (!file) return t.notFound;
+      await touchMemory(file.header.filePath, file.workspacePath);
+      return formatMemoryContent(file.header.type, file.header.name, file.content, file.header.private);
+    } catch {
+      return t.memoryReadFailed;
     }
-
-    for (const path of searchPaths) {
-      try {
-        const headers = await scanMemoryFiles(path);
-        const match = headers.find((h) => h.filename === filename);
-        if (match) {
-          const file = await readMemoryFile(match.filePath);
-          if (file) {
-            // Real active recall — bump accessCount (fire-and-forget).
-            touchMemory(match.filePath).catch(() => {});
-            return formatMemoryContent(
-              file.header.type,
-              file.header.name,
-              file.content,
-              file.header.private,
-            );
-          }
-        }
-      } catch {
-        // Skip inaccessible directories
-      }
-    }
-
-    return t.notFound;
   },
   isConcurrencySafe: true,
 };

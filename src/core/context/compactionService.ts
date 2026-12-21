@@ -26,6 +26,7 @@ import { getConversationReader } from '@/core/agent/ports/conversationReader';
 import { precomputeOrchestration } from '@/core/agent/entryOrchestration';
 import { composeRequestPromptSections } from '@/core/agent/requestPrompt';
 import { mergeSections, sectionsToString } from '@/core/llm/promptSections';
+import { memoryRequestAdapter } from '@/core/memdir/requestMemory';
 import { selectToolsForProfile } from '@/core/tools/toolSelection';
 import { buildDeferredToolsSummary } from '@/core/tools/toolSearch';
 import { adaptComputerToolForTier } from '@/core/tools/definitions/computerToolText';
@@ -120,7 +121,7 @@ async function resolveSummaryRequest(convId: string): Promise<{
     fixedTokens: estimateTokens(systemPrompt) + toolTokens,
     fitSummaryInput: (messages) => enforceContextBudget(messages, systemPrompt, budget.contextWindowSize, budget.reasoningParams.maxTokens, toolTokens).messages,
     request: {
-      adapter,
+      adapter: memoryRequestAdapter(adapter, toolContext.workspacePath, sections),
       chatOptions: {
         model,
         apiKey: creds.apiKey,

@@ -417,6 +417,10 @@ interface RunSession {
 
 const sessions = new Map<string, RunSession>();
 
+export function getSubagentMemoryWorkspace(runId: string): string | null | undefined {
+  return sessions.get(runId)?.options.workspaceReader?.getCurrentPath();
+}
+
 function buildTrustedSubagentToolContext(
   session: RunSession,
   incoming?: ToolExecutionContext,

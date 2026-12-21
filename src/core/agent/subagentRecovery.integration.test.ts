@@ -720,6 +720,8 @@ describe('subagent max_tokens recovery (integration)', () => {
   });
 
   it('compacts a long run mid-task: the task stays verbatim, earlier steps become the summary', async () => {
+    const { loadMemoryIndex } = await import('../memdir/scan');
+    vi.mocked(loadMemoryIndex).mockResolvedValue('secret preview (old-file.md)');
     // A 40 000-token window: a few long tool results pass 90 % of the input budget.
     mockGetActiveProvider.mockReturnValue({
       id: 'p1',
@@ -737,6 +739,7 @@ describe('subagent max_tokens recovery (integration)', () => {
         return;
       }
       workRequests += 1;
+      vi.mocked(loadMemoryIndex).mockResolvedValue('');
       if (workRequests <= 8) {
         onEvent({ type: 'tool_use', id: `tool-${workRequests}`, name: 'noop', input: {} } as StreamEvent);
         onEvent({ type: 'done', stopReason: 'tool_use' } as StreamEvent);
@@ -755,6 +758,10 @@ describe('subagent max_tokens recovery (integration)', () => {
       return typeof last.content === 'string' && last.content.startsWith('Stop working on the task');
     });
     expect(summaryIndex).toBeGreaterThan(0);
+    expect(mockClaudeChat.mock.calls[0][1].systemPrompt).toContain('secret preview');
+    for (const call of mockClaudeChat.mock.calls.slice(1)) {
+      expect(JSON.stringify(call.slice(0, 2))).not.toMatch(/secret preview|old-file\.md/);
+    }
     // The request after the summary: the task verbatim, then the summary, then the newest steps.
     const afterSummary = calls[summaryIndex + 1];
     expect(JSON.stringify(afterSummary[0].content)).toContain('List the folder eight times.');

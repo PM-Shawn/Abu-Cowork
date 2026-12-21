@@ -74,6 +74,8 @@ async function mainProcess(cmd: string, args?: Record<string, unknown>): Promise
     processes.set(registration.id, child);
     return { stdout: '服务已在后台启动', stderr: '', code: 0, backgroundCommandId: registration.id, running: true };
   }
+  // 记忆没有变化：每次模型请求前的记忆检查得到同一个编号
+  if (cmd === 'memory_epoch') return '0';
   const result = await commandHost.commandDispatch(app, cmd, a);
   if (result === commandHost.COMMAND_MISS) throw new Error(`unexpected command: ${cmd}`);
   return result;

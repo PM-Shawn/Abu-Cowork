@@ -9,7 +9,6 @@ import {
   MAX_TURN_BYTES,
 } from './relevance';
 import { _resetCachedHome } from './paths';
-import { _resetScanCache } from './scan';
 
 const mockReadTextFile = vi.mocked(readTextFile);
 const mockReadDir = vi.mocked(readDir);
@@ -43,8 +42,9 @@ beforeEach(() => {
   vi.useFakeTimers();
   vi.setSystemTime(new Date(NOW));
   vi.clearAllMocks();
+  mockReadDir.mockReset();
+  mockReadTextFile.mockReset();
   _resetCachedHome();
-  _resetScanCache();
 });
 
 afterEach(() => {
@@ -92,6 +92,34 @@ describe('hasRecallIntent', () => {
 });
 
 describe('findRelevantMemories', () => {
+  it('checks privacy on the body read even when the scan saw a public file', async () => {
+    mockReadDir.mockResolvedValueOnce([
+      { name: 'private_topic.md', isFile: true, isDirectory: false, isSymlink: false },
+    ]);
+    const info = { name: 'meeting notes', description: 'meeting topic' };
+    mockReadTextFile.mockResolvedValueOnce(makeFile(info))
+      .mockResolvedValueOnce(makeFile({ ...info, isPrivate: true, body: 'private meeting' }));
+    expect(await findRelevantMemories('meeting notes', null)).toEqual([]);
+    expect(mockReadTextFile).toHaveBeenCalledTimes(2);
+  });
+
+  it('refreshes names and privacy between turns without waiting for a timer', async () => {
+    const item = { name: 'private_topic.md', isFile: true, isDirectory: false, isSymlink: false };
+    const info = { name: 'meeting notes', description: 'meeting topic' };
+    mockReadDir.mockResolvedValueOnce([item]).mockResolvedValueOnce([item])
+      .mockResolvedValueOnce([{ ...item, name: 'renamed.md' }]).mockResolvedValueOnce([]);
+    mockReadTextFile.mockResolvedValue(makeFile(info));
+    const query = () => findRelevantMemories('meeting notes', null);
+    expect(await query()).toMatchObject([{ filename: item.name }]);
+    mockReadTextFile.mockResolvedValue(makeFile({ ...info, isPrivate: true }));
+    expect(await query()).toEqual([]);
+    expect(mockReadTextFile).toHaveBeenCalledTimes(3);
+    mockReadTextFile.mockResolvedValue(makeFile(info));
+    expect(await query()).toMatchObject([{ filename: 'renamed.md' }]);
+    expect(await query()).toEqual([]);
+    expect(mockReadDir).toHaveBeenCalledTimes(4);
+  });
+
   it.each(['true', 'YES', '1'])('excludes a late private: %s field from model input', async value => {
     mockReadDir.mockResolvedValueOnce([
       { name: 'saved.md', isFile: true, isDirectory: false, isSymlink: false },

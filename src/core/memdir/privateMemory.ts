@@ -1,10 +1,13 @@
 import { sha256 } from '@noble/hashes/sha256';
 import { bytesToHex } from '@noble/hashes/utils';
 import { memoryIndex, updateFields, type MemoryEntry } from './memoryEntry';
-import { oldDefault, PRIVATE_MEMORY_DESCRIPTION, PRIVATE_MEMORY_NAME, type MemoryHeader } from './types';
+import { isMemoryFilename, oldDefault, PRIVATE_MEMORY_DESCRIPTION, PRIVATE_MEMORY_NAME, type MemoryHeader } from './types';
 
 export const memoryHash = (text: string) => bytesToHex(sha256(text));
-export const isPrivateFilename = (filename: string) => /^private_[a-f0-9]{32}\.md$/.test(filename);
+export const memoryContentHash = (entry: MemoryEntry) =>
+  memoryHash(JSON.stringify([entry.fields.name, entry.fields.description, entry.content]));
+export const isPrivateFilename = (filename: string) =>
+  isMemoryFilename(filename) && /^private_[a-f0-9]{32}$/.test(filename.slice(0, -3));
 
 export function promptMemoryIndex(headers: MemoryHeader[]): string {
   const visible = headers.filter(h => !h.private || isPrivateFilename(h.filename));

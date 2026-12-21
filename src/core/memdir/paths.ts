@@ -7,6 +7,7 @@
  */
 
 import { homeDir } from '@tauri-apps/api/path';
+import { invoke } from '@tauri-apps/api/core';
 import { joinPath, normalizeSeparators } from '../../utils/pathUtils';
 import { MEMORY_INDEX_FILENAME } from './types';
 
@@ -34,6 +35,7 @@ export async function getMemoryDir(workspacePath?: string | null, inspect = fals
     const key = await (inspect ? inspectProject : prepareProject)(workspacePath);
     return joinPath(home, '.abu', 'projects', key, 'memory');
   }
+  await invoke('memory_check', {});
   return joinPath(home, '.abu', 'memory');
 }
 

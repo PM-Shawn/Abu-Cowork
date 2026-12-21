@@ -4120,6 +4120,7 @@ const zhCN: TranslationDict = {
       errMissingFields: '缺少必填字段: {fields}',
     },
     recall: {
+      memoryReadFailed: '无法读取记忆，请检查记忆文件后重试。',
       privateMemoryNote: '[这是用户的私密记忆。回复时**只引用回答当前问题所需的最少部分**，不要完整复述到对话历史中。例如用户问"我证件号是多少"可以直接答数字，但不要主动展开关联信息，也不要在后续无关消息里再次引用。]',
       privateMemorySuffix: ' — 私密记忆，需用户明确询问后调 read_memory 拉取',
       sectionMemories: '## 记忆 ({count}条)',

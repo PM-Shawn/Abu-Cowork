@@ -5,14 +5,12 @@ import { invoke } from '@tauri-apps/api/core';
 const mocks = vi.hoisted(() => ({
   scanMemoryFiles: vi.fn(),
   readMemoryFile: vi.fn(),
-  invalidateScanCache: vi.fn(),
   writeMemory: vi.fn().mockResolvedValue('x.md'),
 }));
 
 vi.mock('./scan', () => ({
   scanMemoryFiles: mocks.scanMemoryFiles,
   readMemoryFile: mocks.readMemoryFile,
-  invalidateScanCache: mocks.invalidateScanCache,
 }));
 vi.mock('./write', () => ({
   writeMemory: mocks.writeMemory,
@@ -44,8 +42,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   _resetCachedHome();
   mockExists.mockResolvedValue(false); // marker absent by default
-  mockInvoke.mockResolvedValue(undefined);
-  mockReadTextFile.mockRejectedValue(new Error('not found')); // no index by default
+  mockInvoke.mockReset();
+  mockReadTextFile.mockRejectedValue(new Error('ENOENT'));
   mocks.writeMemory.mockResolvedValue('x.md');
 });
 
@@ -94,7 +92,6 @@ describe('sweepMemorySecrets', () => {
       ([cmd, args]) => cmd === 'atomic_write_text' && (args as { path: string }).path.includes('.secret-sweep-v1'),
     );
     expect(marker).toBeDefined();
-    expect(mocks.invalidateScanCache).toHaveBeenCalled();
   });
 
   it('sanitizes credential-shaped bytes left in the index itself (orphan / foreign-format lines)', async () => {
@@ -121,7 +118,14 @@ describe('sweepMemorySecrets', () => {
     expect(written).not.toContain('tp-fak3key0fak3key1xyz');
   });
 
-  it('survives a single unreadable file and still finishes the sweep', async () => {
+  it('retries an unreadable index', async () => {
+    mocks.scanMemoryFiles.mockResolvedValue([]);
+    mockReadTextFile.mockRejectedValue(new Error('EACCES'));
+    expect(await sweepMemorySecrets(null)).toBeNull();
+    expect(mockInvoke).not.toHaveBeenCalledWith('atomic_write_text', expect.anything());
+  });
+
+  it('processes the remaining files and retries a single unreadable file', async () => {
     mocks.scanMemoryFiles.mockResolvedValue([
       header('broken.md', 'x'),
       header('user_key.md', 'token=abc123def456ghi'),
@@ -132,6 +136,8 @@ describe('sweepMemorySecrets', () => {
     });
 
     const result = await sweepMemorySecrets(null);
-    expect(result?.redactedFiles).toEqual(['user_key.md']);
+    expect(mocks.writeMemory).toHaveBeenCalledOnce();
+    expect(result).toBeNull();
+    expect(mockInvoke).not.toHaveBeenCalledWith('atomic_write_text', expect.anything());
   });
 });

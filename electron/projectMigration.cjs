@@ -1,6 +1,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
+const { verifyConfirmation, identity, markImported } = require('./memoryFiles.cjs');
 const { privateFilename, isPrivateFilename, memoryHash } = require('./generated/projectRuntime.cjs');
 const { RECORD, SKILL_IMPORT, checked, stat, writeAtomic, inventory, copyVerified, isMemory, readEntry,
   memoryContentHash, withAccessHistory, rebuildIndex } = require('./projectFiles.cjs');
@@ -236,7 +237,11 @@ async function deleteProjectFiles(projects, root, record, request, checkpoint) {
     const { target, trash } = request;
     checked(root, target);
     const kind = validateDeletion(target, trash);
-    const targets = target === 'memory' ? [...local.files.keys()].filter(isMemory) : [target];
+    const confirmed = target === 'memory' || isMemory(target) ? request.confirmed : undefined;
+    if (target === 'memory' || confirmed) await verifyConfirmation(root, confirmed);
+    const targets = target === 'memory'
+      ? confirmed.map(item => 'memory/' + item.filename)
+      : [target];
     for (const relative of targets) {
       if (isMemory(relative)) {
         const entry = await readEntry(root, relative);
@@ -247,12 +252,14 @@ async function deleteProjectFiles(projects, root, record, request, checkpoint) {
       if (!present) throw new Error('Missing or invalid project entry');
     }
     if (trash && stat(checked(root, 'skills/drafts/.trash/' + trash))) throw new Error('Trash entry exists');
-    record.deleting = { targets, trash, digests: targets.map(target => targetDigest(local, target)) };
+    if (target === 'memory') await markImported(root);
+    record.deleting = { targets, trash, digests: targets.map(target => targetDigest(local, target)),
+      identities: confirmed?.map(item => item.identity) };
     await save(root, record);
     checkpoint('deleting', root);
   }
 
-  const { targets, trash, digests } = record.deleting;
+  const { targets, trash, digests, identities } = record.deleting;
   const hasOriginal = record.files.some(file => targets.some(target => under(file.path, target)));
   const old = hasOriginal && legacyRoot(projects, record.source);
   const legacy = old ? await inventory(old, true) : null;
@@ -266,6 +273,11 @@ async function deleteProjectFiles(projects, root, record, request, checkpoint) {
       throw new Error('Project entry type changed');
     }
     const prior = record.files.filter(file => under(file.path, target));
+    if (isMemory(target)) checkpoint('memoryDelete', dest);
+    if (identities && current && identity(dest) !== identities[i]) {
+      if (request) throw new Error('Memory changed during clear');
+      continue;
+    }
     if (legacy && prior.length) {
       if (isMemory(target)) {
         const file = legacy.files.get(original(prior[0]));
@@ -283,7 +295,8 @@ async function deleteProjectFiles(projects, root, record, request, checkpoint) {
       }
     }
     checkpoint('legacyDeleted', root);
-    if (stat(dest) && digests[i] === targetDigest(await inventory(root, false, target), target)) {
+    if (stat(dest) && digests[i] === targetDigest(await inventory(root, false, target), target)
+      && (!identities || identity(dest) === identities[i])) {
       if (trash) {
         const moved = checked(root, 'skills/drafts/.trash/' + trash);
         await fs.promises.mkdir(path.dirname(moved), { recursive: true });
@@ -293,10 +306,11 @@ async function deleteProjectFiles(projects, root, record, request, checkpoint) {
       } else {
         await fs.promises.rm(dest, { recursive: true });
       }
-    }
+    } else if (identities && request) throw new Error('Memory changed during clear');
     record.files = record.files.filter(file => !prior.includes(file) || file.skipped);
   }
   if (targets.some(isMemory)) {
+    checkpoint('memoryIndex', root);
     await rebuildIndex(root);
     if (updateLegacyIndex && !legacy.links.includes('memory')) await rebuildIndex(old, true);
   }

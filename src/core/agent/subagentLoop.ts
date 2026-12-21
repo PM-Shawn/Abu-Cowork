@@ -79,6 +79,7 @@ import { withOfferedToolsHint } from '../tools/offeredToolsHint';
 import { createLogger } from '../logging/logger';
 import { isToolResultError } from './toolResultErrors';
 import { scanMemoryFiles, loadMemoryIndex } from '../memdir/scan';
+import { memoryRequestAdapter } from '../memdir/requestMemory';
 import { deriveRunInteractionMode } from './runInteractionMode';
 import { createMalformedToolCallGuard, MALFORMED_TOOL_CALL_NUDGE } from './malformedToolCallGuard';
 import { resolveSubagentToolRoster, checkDispatchToolBoundary, type SubagentRunStanding } from './subagentToolRoster';
@@ -778,35 +779,28 @@ export async function runSubagentLoop(options: SubagentLoopOptions): Promise<Sub
       systemPrompt += `\n\n## Parent Conversation Context\n${parentConversationSummary}`;
     }
 
-    // Load and inject persistent memory from memdir
-    try {
-      const wsPath = workspacePath;
-
-      const [globalHeaders, wsHeaders, globalIndex] = await Promise.all([
-        scanMemoryFiles(null),
-        wsPath ? scanMemoryFiles(wsPath) : Promise.resolve([]),
-        loadMemoryIndex(null),
-      ]);
-      // G5 fix: EXCLUDE private memories from auto-injection — same rule the
-      // main loop enforces (memdir/relevance.ts:172's `.filter(h => !h.private)`
-      // and orchestrator's documented "🔒 private memories will not be
-      // auto-injected; fetch with read_memory only when explicitly asked").
-      // Without this, a subagent leaked private memory names + descriptions
-      // straight into its system prompt.
-      const allHeaders = [...globalHeaders, ...wsHeaders].filter(h => !h.private);
-
-      if (allHeaders.length > 0) {
-        const top = allHeaders
-          .sort((a, b) => b.updated - a.updated)
-          .slice(0, 10);
-        const memText = top.map(e => `- [${e.type}] ${e.name}: ${e.description}`).join('\n');
-        systemPrompt += `\n\n## Your Memory\nThe following are memories accumulated across sessions; you may use them for reference:\n${memText}`;
-      } else if (globalIndex.trim()) {
-        systemPrompt += `\n\n## Your Memory\n${globalIndex}`;
+    const memoryPrompt = async () => {
+      try {
+        const [globalHeaders, wsHeaders] = await Promise.all([
+          scanMemoryFiles(null),
+          workspacePath ? scanMemoryFiles(workspacePath) : Promise.resolve([]),
+        ]);
+        const top = [...globalHeaders, ...wsHeaders].filter(h => !h.private)
+          .sort((a, b) => b.updated - a.updated).slice(0, 10);
+        if (top.length) {
+          const memText = top.map(e => `- [${e.type}] ${e.name}: ${e.description}`).join('\n');
+          return `\n\n## Your Memory\nThe following are memories accumulated across sessions; you may use them for reference:\n${memText}`;
+        }
+        const index = await loadMemoryIndex(null);
+        return index.trim() ? `\n\n## Your Memory\n${index}` : '';
+      } catch {
+        // Non-critical: proceed without memory.
+        return '';
       }
-    } catch {
-      // Non-critical: proceed without memory
-    }
+    };
+    const prefix = systemPrompt;
+    const initialMemory = await memoryPrompt();
+    systemPrompt += initialMemory;
 
     // Skills this agent's definition declares for preloading. Resolved
     // shell-side (see prompts/preloadedSkills.ts — the skill loader's index is
@@ -903,7 +897,9 @@ ${options.ownsUserTurn === true ? `${USER_FACING_RULES}\n\n${ASK_BEFORE_GUESSING
     // selectChatAdapter routes through the sidecar transport when it's healthy
     // ('running'), else falls back to the local in-process adapter — the
     // kind-choosing condition itself is unchanged (P1-1).
-    const adapter: LLMAdapter = selectChatAdapter(adapterKind);
+    const suffix = systemPrompt.slice(prefix.length + initialMemory.length);
+    const baseAdapter: LLMAdapter = selectChatAdapter(adapterKind);
+    const memoryCalls = new Map<string, string>();
 
     // 5. Initialize local messages
     const userContent = await buildInitialSubagentUserContent({
@@ -950,6 +946,9 @@ ${options.ownsUserTurn === true ? `${USER_FACING_RULES}\n\n${ASK_BEFORE_GUESSING
     let resumingFromTruncation = false;
 
     for (let turn = 0; turn < maxTurns; turn++) {
+      const responseId = `sub-asst-${turn}`;
+      const adapter = memoryRequestAdapter(baseAdapter, workspacePath ?? null, async () => prefix + await memoryPrompt() + suffix,
+        { responseId: () => responseId, issued: memoryCalls });
       if (signal?.aborted) {
         const abortResult = new SubagentResult({
           text: abortedResultText(resultBuffer, signal),
@@ -1370,7 +1369,7 @@ ${options.ownsUserTurn === true ? `${USER_FACING_RULES}\n\n${ASK_BEFORE_GUESSING
 
       // Append assistant message with tool calls to local history
       const assistantMsg: Message = {
-        id: `sub-asst-${turn}`,
+        id: responseId,
         role: 'assistant',
         content: turnText,
         timestamp: Date.now(),

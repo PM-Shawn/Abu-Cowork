@@ -1588,12 +1588,17 @@ function registerTauriHost(app, options = {}) {
       const senderRecord = assertTrustedIpcSender(e);
       const { cmd, args, body, headers } = validateInvokePayload(senderRecord, payload);
       const a = args;
+      if (['memory_check', 'memory_read', 'memory_epoch', 'memory_save', 'memory_snapshot', 'memory_import'].includes(cmd)) {
+        assertTrustedMainIpcSender(e);
+        return projectHost.memory(cmd, a);
+      }
       if (['project_start', 'project_prepare', 'project_delete', 'project_private', 'project_audit'].includes(cmd)) {
         assertTrustedMainIpcSender(e);
         if (cmd === 'project_start') return projectHost.start(a.paths);
         if (cmd === 'project_prepare') return projectHost.prepare(a.workspacePath, a);
         if (cmd === 'project_private') return projectHost.makePrivate(a);
         if (cmd === 'project_audit') return projectHost.audit(a);
+        if (a.target?.startsWith('memory/') && !Array.isArray(a.confirmed)) throw new Error('Missing memory confirmation');
         return projectHost.delete(a);
       }
       // Secret commands (slice C) — secretDispatch owns the 7-command list;

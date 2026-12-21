@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
-import { readDir, readTextFile } from '@tauri-apps/plugin-fs';
+import { readDir } from '@tauri-apps/plugin-fs';
+import { readMemoryBytes } from './lookup';
 import { joinPath } from '@/utils/pathUtils';
 import { isMissingPathError } from '@/utils/fsErrors';
 import { getMemoryDir } from './paths';
@@ -8,7 +9,7 @@ import { memoryHash } from './privateMemory';
 import { memoryHeader } from './scan';
 import { scanText, type SensitiveAuditResult } from './sensitiveScan';
 import { readMemoryEntry } from './memoryEntry';
-import type { PendingMemoryAudit } from './types';
+import { isMemoryFilename, type PendingMemoryAudit } from './types';
 
 export interface AuditEntry {
   result: SensitiveAuditResult;
@@ -40,8 +41,8 @@ export async function failedAuditEntries(failed: AuditEntry[], answered: AuditEn
 async function listFolder(workspacePath: string | null) {
   const dir = await getMemoryDir(workspacePath);
   const files = await readDir(dir);
-  return new Map(files.filter(file => !file.isDirectory && !file.isSymlink && file.name.endsWith('.md')
-    && file.name !== 'MEMORY.md').map(file => [memoryHash(file.name), joinPath(dir, file.name)]));
+  return new Map(files.filter(file => !file.isDirectory && !file.isSymlink && isMemoryFilename(file.name))
+    .map(file => [memoryHash(file.name), joinPath(dir, file.name)]));
 }
 
 export async function retryMemoryAudit(entries: PendingMemoryAudit[]) {
@@ -61,7 +62,7 @@ export async function retryMemoryAudit(entries: PendingMemoryAudit[]) {
       if (files.status === 'fulfilled') {
         const path = files.value.get(filenameHash);
         if (!path) continue;
-        const entry = await readMemoryEntry(() => readTextFile(path));
+        const entry = await readMemoryEntry(async () => (await readMemoryBytes(path)).raw);
         if (entry.status === 'missing') continue;
         if (entry.status === 'present') {
           if (entry.isPrivate) continue;

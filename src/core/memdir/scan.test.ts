@@ -1,6 +1,8 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { createRequire } from 'node:module';
+import { invoke } from '@tauri-apps/api/core';
 import * as sidecar from '../../../sidecar/src/shims/memdirScan';
 import { readTextFile, readDir } from '@tauri-apps/plugin-fs';
 import { scanMemoryFiles, readMemoryFile, loadMemoryIndex, formatMemoryManifest } from './scan';
@@ -8,9 +10,22 @@ import { _resetCachedHome } from './paths';
 
 const mockReadTextFile = vi.mocked(readTextFile);
 const mockReadDir = vi.mocked(readDir);
+const { createProjectHost } = createRequire(import.meta.url)('../../../electron/projectHost.cjs');
+
+function routeSidecarReads(home: string) {
+  const host = createProjectHost({ home, appDataDir: home });
+  const other = vi.mocked(invoke).getMockImplementation()!;
+  vi.mocked(invoke).mockImplementation(async <T>(cmd: string, args?: Record<string, unknown>) => {
+    if (cmd === 'memory_read' && String(args?.filePath).startsWith(home.replaceAll('\\', '/'))) {
+      return host.memory(cmd, args);
+    }
+    return other(cmd, args) as Promise<T>;
+  });
+}
 
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.mocked(invoke).mockReset();
   _resetCachedHome();
 });
 
@@ -34,6 +49,31 @@ type: user
 Content here.`;
 
 describe('scanMemoryFiles', () => {
+  it('rejects a file replaced by a symlink while the sidecar is scanning', async () => {
+    const home = mkdtempSync(resolve('.agent/scan-'));
+    vi.stubEnv('ABU_HOME_DIR', home);
+    routeSidecarReads(home);
+    try {
+      const dir = join(home, '.abu/memory');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'note.md'), VALID_FRONTMATTER);
+      writeFileSync(join(home, 'outside.md'), VALID_FRONTMATTER);
+      const headers = await sidecar.scanMemoryFiles(null, false, () => {
+        rmSync(join(dir, 'note.md'));
+        symlinkSync(join(home, 'outside.md'), join(dir, 'note.md'));
+      });
+      expect(headers).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+  it('never joins a backslash-containing directory entry to the memory path', async () => {
+    mockReadDir.mockResolvedValueOnce([{ name: '..\\outside.md', isFile: true, isDirectory: false, isSymlink: false }]);
+    mockReadTextFile.mockResolvedValue(VALID_FRONTMATTER);
+    await expect(scanMemoryFiles()).rejects.toThrow();
+    expect(mockReadTextFile).not.toHaveBeenCalled();
+  });
   it.each([
     VALID_FRONTMATTER.replace('accessCount: 3', 'extra: value\n'.repeat(32) + 'private: YES'),
     VALID_FRONTMATTER.replace('type: feedback', '---\ncontinued\ntype: feedback')
@@ -46,6 +86,7 @@ describe('scanMemoryFiles', () => {
     mkdirSync(parent, { recursive: true });
     const home = mkdtempSync(join(parent, 'memory-flags-'));
     vi.stubEnv('ABU_HOME_DIR', home);
+    routeSidecarReads(home);
     try {
       const folder = join(home, '.abu', 'memory');
       mkdirSync(folder, { recursive: true });
@@ -80,9 +121,14 @@ describe('scanMemoryFiles', () => {
   });
 
   it('returns empty array when directory does not exist', async () => {
-    mockReadDir.mockRejectedValueOnce(new Error('not found'));
+    mockReadDir.mockRejectedValueOnce(new Error('ENOENT'));
     const result = await scanMemoryFiles(null);
     expect(result).toEqual([]);
+  });
+
+  it('reports a denied directory even on the first scan', async () => {
+    mockReadDir.mockRejectedValueOnce(new Error('EACCES'));
+    await expect(scanMemoryFiles(null)).rejects.toThrow('EACCES');
   });
 
   it('skips MEMORY.md and non-md files', async () => {

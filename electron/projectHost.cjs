@@ -1,10 +1,12 @@
 const fs = require('node:fs');
 const path = require('node:path');
-const { projectKey, sanitizePath, createConversationPaths, memoryHash, readMemoryEntry, isPrivateFilename } = require('./generated/projectRuntime.cjs');
+const { projectKey, sanitizePath, createConversationPaths, memoryHash, readMemoryEntry, isPrivateFilename,
+  isMemoryFilename, isMemoryType, MEMORY_INDEX_FILENAME } = require('./generated/projectRuntime.cjs');
 const { RECORD, SKILL_IMPORT, checked, stat, validateRelative, writeAtomic, isMemory, readEntry,
-  memoryContentHash, withAccessHistory, rebuildIndex } = require('./projectFiles.cjs');
+  memoryContentHash, withAccessHistory, rebuildIndex, readRegular } = require('./projectFiles.cjs');
 const { migrate, deleteProjectFiles, legacyRoot, save } = require('./projectMigration.cjs');
 const { makePrivate, preparePrivateNames } = require('./privateMemory.cjs');
+const { beginImport, checkMemory, snapshot, confirmOne, markImported, removeLocal, clearLocal, saveMemory, withIndexRepair } = require('./memoryFiles.cjs');
 
 const KEY = /^p2_[a-zA-Z0-9-]{0,32}_[a-f0-9]{64}$/;
 
@@ -24,7 +26,11 @@ async function readRecord(projects, key, name = RECORD) {
     throw new Error('Project record does not match its folder');
   }
   if (record.deleting !== undefined) {
-    const { targets, digests } = record.deleting;
+    const { targets, digests, identities } = record.deleting;
+    if (identities !== undefined && (!Array.isArray(identities) || identities.length !== targets.length
+      || identities.some(id => typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id)))) {
+      throw new Error('Invalid memory identities');
+    }
     if (!Array.isArray(targets) || !Array.isArray(digests) || digests.length !== targets.length
       || digests.some(hash => typeof hash !== 'string' || !/^[0-9a-f]{64}$/.test(hash))) {
       throw new Error('Incomplete deletion record');
@@ -55,7 +61,15 @@ async function diskWorkspaces(appDataDir) {
 
 function createProjectHost({ home, appDataDir, preparePrivateNames: renamePrivate = preparePrivateNames,
   checkpoint = () => {} }) {
-  const projects = path.join(home, '.abu', 'projects');
+  const globalRoot = path.join(home, '.abu');
+  const projects = path.join(globalRoot, 'projects');
+  const epochs = new Map();
+  const epoch = root => (epochs.get(globalRoot) ?? 0) + ':' + (epochs.get(root) ?? 0);
+  let modelEpoch = 0;
+  function invalidate(root) {
+    epochs.set(root, (epochs.get(root) ?? 0) + 1);
+    modelEpoch++;
+  }
   const known = new Map();
   const pending = new Map();
   const ready = new Set();
@@ -409,9 +423,21 @@ function createProjectHost({ home, appDataDir, preparePrivateNames: renamePrivat
     await ensure(ws);
     const key = projectKey(ws);
     const record = await loadRecord(key);
-    if (!record || record.deleting) throw new Error('Project deletion unavailable');
+    if (!record) throw new Error('Project deletion unavailable');
     await finishSiblings(record.source);
-    return { root: checked(projects, key), record };
+    const root = checked(projects, key);
+    const resumed = record.deleting?.targets;
+    if (resumed) {
+      await withIndexRepair(root, () => deleteProjectFiles(projects, root, record, null, checkpoint),
+        legacyRoot(projects, record.source));
+    }
+    return { root, record, resumed };
+  }
+
+  async function memoryRoot(ws) {
+    if (ws === null) return checked(home, '.abu');
+    await ensure(ws);
+    return checked(projects, projectKey(ws));
   }
 
   return {
@@ -436,14 +462,64 @@ function createProjectHost({ home, appDataDir, preparePrivateNames: renamePrivat
         await prepareDeletion(ws);
         return;
       }
-      return ensure(ws, options.inspect === true);
+      const source = await ensure(ws, options.inspect === true);
+      await checkMemory(checked(projects, source ?? projectKey(ws)));
+      return source;
+    }),
+    memory: (command, request) => enqueue(async () => {
+      if (command === 'memory_read' || (command === 'memory_check' && request.filePath !== undefined)) {
+        const relative = path.relative(home, request.filePath).split(path.sep).join('/');
+        const filename = /^\.abu\/(?:projects\/[^/]+\/)?memory\/([^/]+)$/.exec(relative)?.[1];
+        if (!filename || (filename !== MEMORY_INDEX_FILENAME && !isMemoryFilename(filename))) throw new Error('Invalid memory path');
+        if (command === 'memory_read' && request.restrictTo !== undefined && relative.startsWith('.abu/projects/')) {
+          if (!request.restrictTo || !relative.startsWith('.abu/projects/' + projectKey(request.restrictTo) + '/')) {
+            throw new Error('Invalid project memory scope');
+          }
+        }
+        const file = checked(home, relative);
+        const info = stat(file);
+        if (info && !info.isFile()) throw new Error('Invalid memory file');
+        if (command === 'memory_read') return readRegular(file);
+        return;
+      }
+      const ws = request.workspacePath === undefined && command === 'memory_check' ? null : request.workspacePath;
+      // A read_memory result can come from an explicitly named workspace.
+      if (command === 'memory_epoch' && request.forModel === true) return String(modelEpoch);
+      const root = await memoryRoot(ws);
+      if (command === 'memory_epoch') return epoch(root);
+      await checkMemory(root, command === 'memory_check' ? request.filename : undefined, request.requireMissing);
+      if (command === 'memory_check') {
+        if (request.sweep) {
+          checked(root, 'memory/MEMORY.md');
+          checked(root, 'memory/.secret-sweep-v1');
+        }
+        return;
+      }
+      if (command === 'memory_snapshot') return request.filename === undefined ? snapshot(root) : confirmOne(root, request.filename);
+      if (command === 'memory_save') {
+        if (request.extractionEpoch !== undefined && request.extractionEpoch !== epoch(root)) return;
+        return saveMemory(root, request, { checkpoint, globalRoot: checked(home, '.abu'), invalidate });
+      }
+      if (command === 'memory_import') {
+        if (request.complete === true) return markImported(root);
+        if (request.source === undefined) return beginImport(root);
+        if (!['entries', 'markdown'].includes(request.source) || !path.isAbsolute(ws ?? home)) {
+          throw new Error('Invalid import source');
+        }
+        const relative = request.source === 'entries' ? '.abu/memory/entries.json'
+          : ws === null ? '.abu/agents/abu/memory.md' : '.abu/MEMORY.md';
+        const file = checked(ws ?? home, relative);
+        if (stat(file)) return (await readRegular(file)).raw;
+        return;
+      }
+      throw new Error('Invalid memory command');
     }),
     audit: request => enqueue(() => updateAudit(request)),
     makePrivate: request => enqueue(async () => {
       const { workspacePath, filename, replacement, originalHash } = request;
       if (typeof filename !== 'string' || !isMemory('memory/' + filename)) throw new Error('Invalid memory filename');
-      if (workspacePath !== null) await ensure(workspacePath);
-      const root = workspacePath ? checked(projects, projectKey(workspacePath)) : checked(home, '.abu');
+      const root = await memoryRoot(workspacePath);
+      await checkMemory(root, filename);
       const entry = await readEntry(root, 'memory/' + filename);
       if (entry.status === 'missing') return;
       if (entry.status !== 'present' || memoryHash(entry.raw) !== originalHash) throw new Error('Invalid or changed memory');
@@ -451,14 +527,43 @@ function createProjectHost({ home, appDataDir, preparePrivateNames: renamePrivat
       if (replacement !== undefined) {
         if (typeof replacement !== 'string') throw new Error('Invalid memory content');
         updated = await readMemoryEntry(async () => replacement);
-        if (!updated.isPrivate) throw new Error('Expected private memory');
+        if (!updated.isPrivate || (updated.fields.type !== undefined && !isMemoryType(updated.fields.type))) {
+          throw new Error('Invalid private memory');
+        }
       }
-      const name = await makePrivate(root, filename, entry, checkpoint, (from, to) => trackRename(root, from, to), updated);
-      await rebuildIndex(root);
-      return name;
+      invalidate(root);
+      return withIndexRepair(root, () => makePrivate(root, filename, entry, checkpoint,
+        (from, to) => trackRename(root, from, to), updated, true));
     }),
     delete: request => enqueue(async () => {
-      const { root, record } = await prepareDeletion(request.workspacePath);
+      const { target, workspacePath, confirmed } = request;
+      if (isMemory(target) && confirmed !== undefined &&
+        (!Array.isArray(confirmed) || confirmed.length !== 1 || 'memory/' + confirmed[0].filename !== target)) {
+        throw new Error('Invalid memory confirmation');
+      }
+      if (workspacePath === null || request.automatic === true) {
+        const root = await memoryRoot(workspacePath);
+        if (target === 'memory' || isMemory(target)) invalidate(root);
+        if (target === 'memory' && workspacePath === null && !request.automatic) {
+          return clearLocal(root, confirmed, checkpoint);
+        }
+        if (!isMemory(target)) throw new Error('Invalid memory target');
+        const count = await removeLocal(root, target.slice('memory/'.length), checkpoint, request.automatic === true, confirmed?.[0]);
+        if (count) await rebuildIndex(root);
+        return count;
+      }
+      const { root, record, resumed } = await prepareDeletion(request.workspacePath);
+      if (target === 'memory' || isMemory(target)) invalidate(root);
+      if (resumed && confirmed) {
+        const remaining = confirmed.filter(item => !resumed.includes('memory/' + item.filename)
+          || stat(checked(root, 'memory/' + item.filename)));
+        if (!remaining.length && isMemory(target)) return 1;
+        request = { ...request, confirmed: remaining };
+      }
+      if (target === 'memory') {
+        return withIndexRepair(root, () => deleteProjectFiles(projects, root, record, request, checkpoint),
+          legacyRoot(projects, record.source));
+      }
       return deleteProjectFiles(projects, root, record, request, checkpoint);
     }),
   };

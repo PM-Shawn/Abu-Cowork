@@ -5,10 +5,11 @@ import { render, screen, cleanup, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { Button } from '@/components/ds/button';
 import SkillCategoryBlocksPanel from './SkillCategoryBlocksPanel';
-import type { MemoryHeader } from '@/core/memdir/types';
+import type { MemoryConfirmation, MemoryHeader } from '@/core/memdir/types';
 
 const mockScanMemoryFiles = vi.fn<(ws: string | null) => Promise<MemoryHeader[]>>();
-const mockDeleteMemory = vi.fn<(filename: string, ws: string | null) => Promise<void>>();
+const mockConfirmMemory = vi.fn<(filename: string, ws: string | null) => Promise<MemoryConfirmation>>();
+const mockDeleteMemory = vi.fn<typeof import('@/core/memdir/write').deleteMemory>();
 const mockAddToast = vi.fn();
 
 vi.mock('@/core/memdir/scan', () => ({
@@ -16,7 +17,8 @@ vi.mock('@/core/memdir/scan', () => ({
 }));
 
 vi.mock('@/core/memdir/write', () => ({
-  deleteMemory: (fn: string, ws: string | null) => mockDeleteMemory(fn, ws),
+  confirmMemory: (fn: string, ws: string | null) => mockConfirmMemory(fn, ws),
+  deleteMemory: (...args: Parameters<typeof mockDeleteMemory>) => mockDeleteMemory(...args),
 }));
 
 vi.mock('@/stores/workspaceStore', () => ({
@@ -47,6 +49,7 @@ function makeHeader(name: string, filename: string, overrides: Partial<MemoryHea
 
 beforeEach(() => {
   mockScanMemoryFiles.mockReset();
+  mockConfirmMemory.mockReset().mockImplementation(async filename => ({ filename, identity: 'file', digest: 'initial' }));
   mockDeleteMemory.mockReset().mockResolvedValue(undefined);
   mockAddToast.mockReset();
 });
@@ -113,7 +116,10 @@ describe('SkillCategoryBlocksPanel', () => {
     await user.click(unblockButtons[0]);
 
     await waitFor(() => {
-      expect(mockDeleteMemory).toHaveBeenCalledWith('feedback_wd.md', '/ws');
+      expect(mockConfirmMemory).toHaveBeenCalledExactlyOnceWith('feedback_wd.md', '/ws');
+      expect(mockDeleteMemory).toHaveBeenCalledWith('feedback_wd.md', '/ws', false, {
+        filename: 'feedback_wd.md', identity: 'file', digest: 'initial',
+      });
     });
     // Optimistic removal — row vanishes without re-scanning.
     await waitFor(() => {
@@ -121,6 +127,18 @@ describe('SkillCategoryBlocksPanel', () => {
     });
     // Sibling row stays.
     expect(screen.getByText('daily-report')).toBeInTheDocument();
+  });
+
+  it('does not unblock a file changed since the list was displayed', async () => {
+    mockScanMemoryFiles.mockResolvedValueOnce([
+      makeHeader('不要主动为类似 "weekly-digest" 的任务建议 skill', 'feedback_wd.md', { digest: 'previous' }),
+    ]);
+    const user = userEvent.setup();
+    render(<SkillCategoryBlocksPanel />);
+    await user.click(await screen.findByRole('button', { name: /Unblock/ }));
+    expect(mockDeleteMemory).not.toHaveBeenCalled();
+    expect(mockAddToast).toHaveBeenCalledExactlyOnceWith({ type: 'error', title: 'Unblock failed' });
+    expect(screen.getByText('weekly-digest')).toBeInTheDocument();
   });
 
   it('surfaces a toast and keeps the row when deleteMemory throws', async () => {
@@ -135,9 +153,7 @@ describe('SkillCategoryBlocksPanel', () => {
     await user.click(await screen.findByRole('button', { name: /Unblock/ }));
 
     await waitFor(() => {
-      expect(mockAddToast).toHaveBeenCalledWith(
-        expect.objectContaining({ type: 'error', message: 'disk full' }),
-      );
+      expect(mockAddToast).toHaveBeenCalledExactlyOnceWith({ type: 'error', title: 'Unblock failed' });
     });
     // Failed delete → row still visible so user can retry.
     expect(screen.getByText('weekly-digest')).toBeInTheDocument();

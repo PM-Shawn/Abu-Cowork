@@ -4118,6 +4118,7 @@ const enUS: TranslationDict = {
       errMissingFields: 'Missing required fields: {fields}',
     },
     recall: {
+      memoryReadFailed: 'Error reading memory. Check the memory files and try again.',
       privateMemoryNote: '[This is the user\'s private memory. When replying, **quote only the minimum needed to answer the current question**; do not restate it in full into the conversation history. For example, if the user asks "what is my ID number" you may answer the number directly, but do not volunteer related information or reference it again in later unrelated messages.]',
       privateMemorySuffix: ' — private memory; ask explicitly, then call read_memory to load it',
       sectionMemories: '## Memories ({count})',

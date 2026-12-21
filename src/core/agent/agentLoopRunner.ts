@@ -74,7 +74,7 @@ import { getToolInvoker } from './ports/toolInvoker';
 import { getSettingsReader, type SettingsReader } from './ports/settingsReader';
 import { effectivePermissionMode } from '../permissions/effectivePermissionMode';
 import { getWorkspaceReader } from './ports/workspaceReader';
-import { toSerializableTool } from './subagentRunner';
+import { getSubagentMemoryWorkspace, toSerializableTool } from './subagentRunner';
 import { registerToolInvokeSource, ensureToolInvokeRouterRegistered } from './toolInvokeRouter';
 import { ensureHookBridgeRegistered, registerHookSignalSource } from './hookBridge';
 import { createEventRouter, type EventRouter } from './eventRouter';
@@ -455,6 +455,7 @@ export interface RunSession {
    * race each other and the final response can resolve before disk frames.
    */
   frameApplyTail?: Promise<void>;
+  memoryExtractionRequested?: boolean;
   /**
    * The status the sidecar's loop gave the conversation when it ended, held
    * back until this run's terminal state is in the ledger. The conversation
@@ -1101,9 +1102,19 @@ async function preservedMultimodalContent(params: {
 }
 
 async function settleRunPersistence(session: RunSession): Promise<void> {
+  const extract = session.memoryExtractionRequested;
+  session.memoryExtractionRequested = false;
   await (session.frameApplyTail ?? Promise.resolve());
   closeRunSteering(session);
   await waitForConversationPersistence(session.conversationId);
+  if (extract && !session.abortRequested) {
+    const { extractMemoriesFromConversation } = await import('../memdir/extractor');
+    const current = getConversationReader().getConversation(session.conversationId);
+    if (session.shellAbortController.signal.aborted || !current) return;
+    const { workspacePath } = current;
+    if (workspacePath !== null && (typeof workspacePath !== 'string' || !workspacePath.trim())) return;
+    void extractMemoriesFromConversation(session.conversationId, workspacePath);
+  }
 }
 
 /**
@@ -1525,14 +1536,8 @@ function handleCuSetState(rawParams: unknown): void {
  * (`src/core/skill/preprocessor.ts`'s inline-command execution — the ONE
  * `invoke` call that file makes, verified by reading it; `abort_command`
  * (task-scoped cancellation for sidecar-local commands); see
- * P1-3B-2-REPORT.md's inventory) + `atomic_write_text` (P1-3d-2 — `utils/
- * atomicFs.ts`'s `atomicWrite()`, the write primitive `memdir/write.ts`
- * uses for every memory file/index write, reached once `memdirExtractorRun.ts`
- * stopped stubbing out `extractor.ts`; routes through this SAME
- * `@tauri-apps/api/core` `invoke` bare-specifier shim as the other 5 commands
- * — reusing the shell's real Rust `atomic_write_text` command, rather than
- * reimplementing tempfile+fsync+rename in Node, keeps atomicity semantics
- * identical regardless of which process performs the write) + the two
+ * P1-3B-2-REPORT.md's inventory), project preparation, memory path checks,
+ * the foreground extraction request and the two
  * cleanup-only Computer Use commands used when a sidecar-owned agent loop
  * terminates. The model cannot call `native.invoke`; these entries only let
  * trusted bundled lifecycle code release its own AX session and task lease.
@@ -1548,6 +1553,10 @@ const NATIVE_INVOKE_ALLOWLIST: ReadonlySet<string> = new Set([
   'abort_command',
   'atomic_write_text',
   'project_prepare',
+  'memory_check',
+  'memory_epoch',
+  'memory_read',
+  'memory_extract',
   'ax_close_session',
   'computer_use_end_task',
   'computer_use_stop_turn',
@@ -1586,7 +1595,8 @@ async function handleNativeInvoke(rawParams: unknown): Promise<unknown> {
     || Object.keys(params.args).length !== 1)) {
     throw new SidecarRequestError(-32602, 'Invalid project preparation request');
   }
-  const owner = getRunResourceSettlement(params.runId);
+  const runId = params.runId;
+  const owner = getRunResourceSettlement(runId);
   if (!owner) {
     throw new SidecarRequestError(-32000, `Unknown runId for native.invoke: ${params.runId}`);
   }
@@ -1605,6 +1615,29 @@ async function handleNativeInvoke(rawParams: unknown): Promise<unknown> {
     // Fence immediately before the native side effect — there is no await
     // between this check and invoke(), so Stop cannot win in between.
     assertMayStart();
+    if (params.cmd === 'memory_epoch') return invoke('memory_epoch', { forModel: true });
+    if (params.cmd === 'memory_read') {
+      const session = getRunSession(runId);
+      if (!params.args || typeof params.args !== 'object' || !('filePath' in params.args)
+        || typeof params.args.filePath !== 'string') {
+        throw new SidecarRequestError(-32602, 'Invalid memory read');
+      }
+      const current = session && getConversationReader().getConversation(session.conversationId);
+      const restrictTo = session
+        ? (current ? current.workspacePath : session.options.workspacePathSnapshot)
+        : getSubagentMemoryWorkspace(runId);
+      if (!session && restrictTo === undefined) throw new SidecarRequestError(-32602, 'Unknown memory owner');
+      return invoke('memory_read', { filePath: params.args.filePath, restrictTo: restrictTo ?? null });
+    }
+    if (params.cmd === 'memory_extract') {
+      const session = getRunSession(runId);
+      if (session?.interactionMode !== 'foreground' || params.args !== undefined) {
+        throw new SidecarRequestError(-32602, 'Invalid memory extraction request');
+      }
+      // The final assistant frame and its ledger write must settle before extraction.
+      session.memoryExtractionRequested = true;
+      return;
+    }
     if (params.cmd === 'project_prepare') {
       await prepareProject((params.args as { workspacePath: string }).workspacePath);
       return;

@@ -8,8 +8,32 @@
  * MEMORY.md in each directory is the index (always injected into system prompt).
  */
 
+import { sha256 } from '@noble/hashes/sha256';
+import { bytesToHex } from '@noble/hashes/utils';
+
 /** Memory type taxonomy (4 types, aligned with CC) */
 export type MemoryType = 'user' | 'feedback' | 'project' | 'reference';
+
+export function isMemoryType(value: unknown): value is MemoryType {
+  return value === 'user' || value === 'feedback' || value === 'project' || value === 'reference';
+}
+
+export function isMemoryFilename(filename: string): boolean {
+  return /^[^/]+\.md$/i.test(filename) && filename.toLowerCase() !== MEMORY_INDEX_FILENAME.toLowerCase();
+}
+
+export function assertMemoryFilename(filename: string): void {
+  if (typeof filename !== 'string' || !isMemoryFilename(filename) || /[\\:\p{Cc}]/u.test(filename)
+    || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])\./i.test(filename)) {
+    throw new Error('Invalid memory filename');
+  }
+}
+
+export interface MemoryConfirmation {
+  filename: string;
+  identity: string;
+  digest: string;
+}
 
 /** How this memory was created */
 export type MemorySource = 'agent_explicit' | 'auto_flush' | 'user_manual';
@@ -52,6 +76,9 @@ export interface MemoryFrontmatter {
  * Used for index listing, relevance scoring, and manifest display.
  */
 export interface MemoryHeader {
+  /** Digest at scan time for conditional writes. */
+  digest?: string;
+  contentHash?: string;
   /** Filename relative to memory directory (e.g. "feedback_no_delete.md") */
   filename: string;
   /** Absolute path on disk */
@@ -86,9 +113,15 @@ export function memoryLine(value: string): string {
   return value.replace(/[\r\n\u2028\u2029]+/gu, ' ');
 }
 
+export function memoryPrefix(text: string, length: number): string {
+  return Array.from(text).slice(0, length).join('');
+}
+
 export function oldDefault(value: string, body: string, length: number): boolean {
-  const prefix = body.slice(0, length);
-  return value === prefix.split(/[\r\n\u2028\u2029]/u, 1)[0].trim() || value === memoryLine(prefix).trim();
+  // Older descriptions counted UTF-16 units, including partial characters encoded as U+FFFD.
+  const legacy = body.slice(0, length).replace(/[\uD800-\uDBFF]$/u, '\uFFFD');
+  return [memoryPrefix(body, length), legacy].some(prefix =>
+    value === prefix.split(/[\r\n\u2028\u2029]/u, 1)[0].trim() || value === memoryLine(prefix).trim());
 }
 
 export interface PendingMemoryAudit {
@@ -110,11 +143,13 @@ export function generateMemoryId(): string {
  * Generate a filesystem-safe filename from type + name.
  * Example: "feedback", "no force delete" → "feedback_no_force_delete.md"
  */
-export function toMemoryFilename(type: MemoryType, name: string): string {
+export function toMemoryFilename(type: MemoryType, name: string, content = ''): string {
+  if (!isMemoryType(type)) throw new Error('Invalid memory type');
   const safe = name
     .toLowerCase()
     .replace(/[^a-z0-9\u4e00-\u9fff]+/g, '_')  // allow CJK chars
     .replace(/^_|_$/g, '')
     .slice(0, 60);
-  return `${type}_${safe || generateMemoryId()}.md`;
+  const key = safe || bytesToHex(sha256(JSON.stringify([type, content]))).slice(0, 32);
+  return `${type}_${key}.md`;
 }

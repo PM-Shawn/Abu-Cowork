@@ -554,6 +554,12 @@ export class OpenAICompatibleAdapter implements LLMAdapter {
           limit: retryLimit,
         });
         body.max_tokens = retryLimit;
+        if (options.refreshVolatileContextTail) {
+          const tail = await options.refreshVolatileContextTail();
+          if (options.volatileContextTail) convertedMessages.pop();
+          if (tail) convertedMessages.push({ role: 'user', content: tail });
+        }
+        effectiveSignal.throwIfAborted();
         // The first attempt's timer was already cleared, so arm a fresh one —
         // otherwise a server that stalls on this retry before returning
         // headers would wait unbounded (only a user abort could cancel it).

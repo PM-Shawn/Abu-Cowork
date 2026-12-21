@@ -1,5 +1,5 @@
 import { isMissingPathError } from '@/utils/fsErrors';
-import { MAX_INDEX_LINES } from './types';
+import { isMemoryType, MAX_INDEX_LINES, type MemoryHeader, type MemorySource } from './types';
 
 // The legacy writer allowed separators in names and descriptions before these six fields.
 const writerSuffix = /^type: .*\r?\nsource: .*\r?\ncreated: .*\r?\nupdated: .*\r?\naccessCount: .*\r?\nprivate: (.*)\r?\n---\r?$/mu;
@@ -63,6 +63,25 @@ export async function readMemoryEntry(read: () => Promise<string>) {
 }
 
 export type MemoryEntry = Extract<Awaited<ReturnType<typeof readMemoryEntry>>, { status: 'present' }>;
+
+export function memoryHeader(filePath: string, entry: MemoryEntry,
+  created = Number(entry.fields.created), updated = Number(entry.fields.updated)): MemoryHeader {
+  const fm = entry.fields;
+  const source: MemorySource = fm.source === 'agent_explicit' || fm.source === 'auto_flush'
+    ? fm.source : 'user_manual';
+  return {
+    filename: filePath.slice(filePath.lastIndexOf('/') + 1),
+    filePath,
+    name: fm.name,
+    description: fm.description || fm.name,
+    type: isMemoryType(fm.type) ? fm.type : 'project',
+    source,
+    created: created || Date.now(),
+    updated: updated || Date.now(),
+    accessCount: Number(fm.accessCount) || 0,
+    private: entry.isPrivate,
+  };
+}
 
 /** Replace only header fields, keeping the body and all other lines byte-for-byte. */
 export function updateFields(entry: MemoryEntry, changes: Record<string, string>): string {

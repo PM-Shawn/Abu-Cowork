@@ -9,6 +9,7 @@ const { createProjectHost } = createRequire(import.meta.url)('../../electron/pro
   createProjectHost: (options: { home: string; appDataDir: string; checkpoint: (stage: string) => void }) => {
     start: (paths: string[] | null) => Promise<void>;
     prepare: (workspace: string, options: Record<string, unknown>) => Promise<string | undefined>;
+    memory: (command: string, args: unknown) => Promise<unknown>;
   };
 };
 
@@ -16,7 +17,7 @@ export const failures = ['copy', 'sources'] as const;
 
 /** Run the real host, replacing only IPC and the external filesystem root. */
 export async function withProjectFailure(
-  failure: typeof failures[number], workspace: string, run: () => Promise<void>,
+  failure: typeof failures[number], workspace: string, run: (home: string) => Promise<void>,
 ) {
   const parent = resolve('.agent');
   mkdirSync(parent, { recursive: true });
@@ -38,9 +39,10 @@ export async function withProjectFailure(
         const options = args as { workspacePath: string };
         return await host.prepare(options.workspacePath, options) as T;
       }
+      if (cmd.startsWith('memory_')) return await host.memory(cmd, args) as T;
       return undefined as T;
     });
-    await run();
+    await run(home);
   } finally {
     vi.useRealTimers();
     ipc.mockReset();

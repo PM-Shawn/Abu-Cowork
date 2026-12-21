@@ -4,9 +4,11 @@ import { useTaskExecutionStore } from '../../../stores/taskExecutionStore';
 import { getPlanMode, setPlanMode } from '../../agent/planMode';
 import { requestUserQuestion } from '../../agent/permissionBridge';
 import { useWorkspaceStore } from '../../../stores/workspaceStore';
+import { useToastStore } from '@/stores/toastStore';
 import { appendTaskLog, type TaskCategory } from '../../agent/taskLog';
 import { TOOL_NAMES } from '../toolNames';
-import { oldDefault, PRIVATE_MEMORY_NAME, PRIVATE_MEMORY_DESCRIPTION, type MemoryType } from '../../memdir/types';
+import { isMemoryType, memoryPrefix, oldDefault, PRIVATE_MEMORY_NAME, PRIVATE_MEMORY_DESCRIPTION } from '../../memdir/types';
+import { lookupMemory } from '@/core/memdir/scan';
 import { getI18n, format } from '../../../i18n';
 
 // ── Plan-mode approval (B1) ─────────────────────────────────────────────────
@@ -308,11 +310,11 @@ Even if the user explicitly says "remember this list", ask first: which parts ar
 ## Check before writing (avoid duplicates / handle conflicts)
 Scan <memory-index> first and handle based on the relationship between existing memory and new information:
 - **New topic** (no similar entry in index) → append
-- **Conflicting information** (same fact with different value, e.g. "user is Xiao Bao" → "user is Xiao Bai") → edit to overwrite the old entry, or delete then append. **Never leave two contradictory memories coexisting**.
+- **Conflicting information** (same fact with different value, e.g. "user is Xiao Bao" → "user is Xiao Bai") → edit the existing entry in place.
 - **Supplementary information** (original entry lacks Why/How, new conversation fills it in) → edit to complete the old entry, do not write a parallel new one.
 - **Complete duplicate** → skip.
 
-Three questions to judge: ①Conflict or supplement? ②Will coexistence confuse a future agent? ③Is the user's latest message changing a previous preference? Any "yes" → use edit/delete, not append.
+Three questions to judge: ①Conflict or supplement? ②Will coexistence confuse a future agent? ③Is the user's latest message changing a previous preference? Any "yes" → use edit with the existing filename.
 
 ## private flag + description writing (important)
 Pass \`private: true\` when saving sensitive information such as ID numbers/bank cards/phone numbers/salary/medical/undisclosed business data. **For private memories, description must only state the "topic", not the "specific value"** — because description appears in the MEMORY.md index which is injected into every conversation's system prompt.
@@ -360,46 +362,39 @@ Keep ordinary user preferences/work habits non-private; description can be more 
       }
 
       if (action === 'delete') {
-        const filename = (input.filename as string)?.trim();
-        if (!filename) return t.errDeleteNeedsFilename;
+        const filename = input.filename;
+        if (typeof filename !== 'string' || !filename.trim()) return t.errDeleteNeedsFilename;
+        const existing = await lookupMemory(filename, workspacePath);
+        if (!existing) return t.errFilenameNotFound;
         const { deleteMemory } = await import('../../memdir/write');
-        await deleteMemory(filename, workspacePath);
+        await deleteMemory(filename, existing.workspacePath, false, {
+          filename, digest: existing.digest, identity: existing.identity,
+        });
         return t.memoryDeleted;
       }
 
       if (action === 'edit') {
-        const filename = (input.filename as string)?.trim();
-        if (!filename) return t.errEditNeedsFilename;
+        const filename = input.filename;
+        if (typeof filename !== 'string' || !filename.trim()) return t.errEditNeedsFilename;
         const content = (input.content as string) || '';
         if (!content) return t.errEditNeedsContent;
 
         // Edit: read existing header to preserve type/created if not overridden,
         // then writeMemory with override filename to overwrite the .md file.
-        const { scanMemoryFiles, readMemoryFile } = await import('../../memdir/scan');
         const { writeMemory } = await import('../../memdir/write');
         const { ContentSafetyError } = await import('../../safety/contentGuard');
 
-        // Find the existing memory across both global and workspace dirs
-        const [globalHeaders, wsHeaders] = await Promise.all([
-          scanMemoryFiles(null),
-          workspacePath ? scanMemoryFiles(workspacePath) : Promise.resolve([]),
-        ]);
-        const existing = [...wsHeaders, ...globalHeaders].find((h) => h.filename === filename);
-        if (!existing) {
-          return t.errFilenameNotFound;
-        }
-        const existingFile = await readMemoryFile(existing.filePath);
-
+        const existingFile = await lookupMemory(filename, workspacePath);
         if (!existingFile) return t.errFilenameNotFound;
-        const type = ((input.type as string) || existing.type) as MemoryType;
+        const existing = existingFile.header;
+        const type = input.type === undefined ? existing.type : input.type;
+        if (!isMemoryType(type)) return t.updateFailed;
         // private: explicit override > existing value
         const isPrivate = typeof input.private === 'boolean' ? (input.private as boolean) : existing.private;
         const name = (input.name as string) || (isPrivate && oldDefault(existing.name, existingFile.content, 40)
           ? PRIVATE_MEMORY_NAME : existing.name);
         const description = (input.description as string) || (isPrivate && !oldDefault(existing.description, existingFile.content, 80)
           ? existing.description : '');
-        // Determine which workspace this memory lives in (preserve, don't relocate)
-        const liveWorkspace = wsHeaders.some((h) => h.filename === filename) ? workspacePath : null;
 
         try {
           // Pre-sanitize so the tool result can tell the model a secret was
@@ -412,17 +407,18 @@ Keep ordinary user preferences/work habits non-private; description can be more 
           const sanitized = sanitizeMemoryFields({ name, description, content });
           const saved = await writeMemory({
             name: sanitized.name,
-            description: sanitized.description || (isPrivate ? PRIVATE_MEMORY_DESCRIPTION : sanitized.content.slice(0, 80)),
+            description: sanitized.description || (isPrivate ? PRIVATE_MEMORY_DESCRIPTION : memoryPrefix(sanitized.content, 80)),
             type,
             content: sanitized.content,
-            source: existingFile.header.source,
-            workspacePath: liveWorkspace,
+            source: existing.source,
+            workspacePath: existingFile.workspacePath,
+            originalHash: existingFile.digest,
             filename, // override → overwrites the existing .md
             private: isPrivate,
             // An edit updates `updated` (default now) but must not reset the
             // memory's creation time or recall count.
-            created: existingFile.header.created,
-            accessCount: existingFile.header.accessCount,
+            created: existing.created,
+            accessCount: existing.accessCount,
           });
           if (!saved) return t.errFilenameNotFound;
           const displayName = isPrivate && (sanitized.name === PRIVATE_MEMORY_NAME || oldDefault(sanitized.name, sanitized.content, 40))
@@ -449,7 +445,8 @@ Keep ordinary user preferences/work habits non-private; description can be more 
 
       // action === 'append' (default): write a new .md memory file
       const content = (input.content as string) || '';
-      const type = ((input.type as string) || 'project') as MemoryType;
+      const type = input.type === undefined ? 'project' : input.type;
+      if (!isMemoryType(type)) return t.updateFailed;
       const isPrivate = (input.private as boolean) === true;
 
       if (!content) return t.errAppendContentEmpty;
@@ -469,10 +466,10 @@ Keep ordinary user preferences/work habits non-private; description can be more 
           content,
         });
         const displayName = isPrivate && (!sanitized.name || oldDefault(sanitized.name, sanitized.content, 40))
-          ? PRIVATE_MEMORY_NAME : sanitized.name || sanitized.content.slice(0, 40);
+          ? PRIVATE_MEMORY_NAME : sanitized.name || memoryPrefix(sanitized.content, 40);
         const filename = await writeMemory({
           name: displayName,
-          description: sanitized.description || (isPrivate ? PRIVATE_MEMORY_DESCRIPTION : sanitized.content.slice(0, 80)),
+          description: sanitized.description || (isPrivate ? PRIVATE_MEMORY_DESCRIPTION : memoryPrefix(sanitized.content, 80)),
           type,
           content: sanitized.content,
           source: 'agent_explicit',
@@ -499,6 +496,7 @@ Keep ordinary user preferences/work habits non-private; description can be more 
         throw err;
       }
     } catch {
+      if (action === 'delete') useToastStore.getState().addToast({ type: 'error', title: getI18n().memory.deleteFailed });
       return t.updateFailed;
     }
   },

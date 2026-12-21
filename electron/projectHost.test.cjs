@@ -49,6 +49,226 @@ function fixture(t) {
 }
 
 const digest = text => createHash('sha256').update(text).digest('hex');
+
+test('retries a staged import after publication fails without overwriting an existing filename', async t => {
+  const { host, home } = fixture(t);
+  const root = path.join(home, '.abu');
+  const h = host();
+  await h.start([]);
+  const workspacePath = null;
+  const importHash = digest('legacy');
+  assert.deepEqual(await h.memory('memory_import', { workspacePath }), []);
+  put(root, note, memory('keep'));
+  const link = t.mock.method(fs.promises, 'link', async () => { throw new Error('ENOSPC'); });
+  const content = memory('import').replace('private:', 'type: user\nprivate:');
+  await assert.rejects(h.memory('memory_save', { workspacePath, filename: 'note.md', content, importHash }), /ENOSPC/);
+  link.mock.restore();
+  assert.equal(has(root, 'memory/note_2.md'), false);
+  const next = host();
+  await next.start([]);
+  assert.deepEqual(await next.memory('memory_import', { workspacePath }), [importHash]);
+  assert.equal(read(root, note), memory('keep'));
+  assert.equal(read(root, 'memory/note_2.md'), content);
+  assert.equal(fs.readdirSync(path.join(root, 'memory')).some(name => name.startsWith('.abu-write-')), false);
+});
+
+test('refuses a symlink substituted between the path check and the open call', async t => {
+  const { host, home, dir } = fixture(t);
+  const h = host();
+  await h.start([a]);
+  const filePath = path.join(dir(a), note);
+  put(home, 'outside.md', memory('outside'));
+  const open = fs.promises.open;
+  const operation = t.mock.method(fs.promises, 'open', async (file, flags) => {
+    if (file === filePath) {
+      fs.unlinkSync(file);
+      fs.symlinkSync(path.join(home, 'outside.md'), file);
+    }
+    return open(file, flags);
+  });
+  await assert.rejects(h.memory('memory_read', { filePath, restrictTo: b }), /scope/);
+  assert.equal(operation.mock.callCount(), 0);
+  await assert.rejects(h.memory('memory_read', { filePath, restrictTo: a }));
+  assert.equal(operation.mock.callCount(), 1);
+});
+
+for (const failure of ['encoding', 'index']) {
+  test('preserves the original on private edit failure: ' + failure, async t => {
+    const { host, dir } = fixture(t);
+    const h = host();
+    await h.start([a]);
+    if (failure === 'index') {
+      fs.unlinkSync(path.join(dir(a), index));
+      fs.mkdirSync(path.join(dir(a), index));
+    }
+    const replacement = memory(failure === 'encoding' ? 'invalid\ud83d' : 'changed').replace('false', 'true');
+    await assert.rejects(h.makePrivate({ workspacePath: a, filename: 'note.md', replacement, originalHash: digest(memory('saved')) }));
+    assert.equal(read(dir(a), note), memory('saved'));
+    assert.deepEqual(fs.readdirSync(path.join(dir(a), 'memory')).sort(), ['MEMORY.md', 'note.md']);
+  });
+
+  test('preserves the original on edit failure: ' + failure, async t => {
+    const { host, dir } = fixture(t);
+    const h = host();
+    await h.start([a]);
+    if (failure === 'index') {
+      fs.unlinkSync(path.join(dir(a), index));
+      fs.mkdirSync(path.join(dir(a), index));
+    }
+    await assert.rejects(h.memory('memory_save', { workspacePath: a, filename: 'note.md',
+      content: memory(failure === 'encoding' ? 'invalid\ud83d' : 'changed'), originalHash: digest(memory('saved')) }));
+    assert.equal(read(dir(a), note), memory('saved'));
+  });
+}
+
+test('continues an interrupted clear on a new delete in the same session', async t => {
+  const { host, dir, old } = fixture(t);
+  put(old, 'memory/second.md', memory('second'));
+  let interrupt = true;
+  const h = host({ checkpoint(stage, file) {
+    if (interrupt && stage === 'memoryDelete' && file.endsWith('second.md')) throw new Error('EACCES');
+  } });
+  await h.start([a]);
+  const confirmed = await h.memory('memory_snapshot', { workspacePath: a });
+  await assert.rejects(h.delete({ workspacePath: a, target: 'memory', confirmed }), /EACCES/);
+  interrupt = false;
+  const remaining = await h.memory('memory_snapshot', { workspacePath: a });
+  await h.delete({ workspacePath: a, target: 'memory/second.md', confirmed: remaining });
+  for (const root of [dir(a), old]) assert.equal(has(root, 'memory/second.md'), false);
+  assert.equal(JSON.parse(read(dir(a), manifest)).deleting, undefined);
+});
+
+for (const workspacePath of [null, a]) {
+  test('enforces the original confirmation on a single delete in ' + workspacePath, async t => {
+    const { host, dir, home, old } = fixture(t);
+    const root = workspacePath ? dir(a) : path.join(home, '.abu');
+    const h = host();
+    await h.start([a]);
+    put(root, note, memory('saved'));
+    const confirmed = await h.memory('memory_snapshot', { workspacePath });
+    put(root, note, memory('different'));
+    await assert.rejects(h.delete({ workspacePath, target: note, confirmed }));
+    assert.equal(read(root, note), memory('different'));
+    assert.equal(read(old, note), memory('saved'));
+  });
+}
+
+test('renames a mixed-case private source before copying it and indexes other mixed-case memories', async t => {
+  const { host, dir, old } = fixture(t);
+  put(old, 'memory/private_pay.MD', memory('pay').replace('false', 'true'));
+  put(old, 'memory/example.mD', memory('example'));
+  const h = host();
+  await h.start([a]);
+  for (const root of [old, dir(a)]) {
+    assert.equal(has(root, 'memory/private_pay.MD'), false);
+    assert.match(read(root, index), /private_[a-f0-9]{32}\.md/);
+    assert.match(read(root, index), /example\.mD/);
+  }
+  const filename = 'example.mD';
+  const filePath = path.join(dir(a), 'memory', filename);
+  assert.equal((await h.memory('memory_read', { filePath, restrictTo: a })).raw, memory('example'));
+  const confirmed = [await h.memory('memory_snapshot', { workspacePath: a, filename })];
+  await h.delete({ workspacePath: a, target: 'memory/' + filename, confirmed });
+  for (const root of [old, dir(a)]) assert.equal(has(root, 'memory/' + filename), false);
+});
+
+test('accepts mixed-case Markdown extensions only under the original memory path', async t => {
+  const { host, dir } = fixture(t);
+  const h = host();
+  await h.start([a]);
+  put(dir(a), 'memory/example.Md', memory('example'));
+  const filePath = path.join(dir(a), 'memory/example.Md');
+  await assert.rejects(h.memory('memory_read', { filePath: filePath.replace('.abu', '.ABU'), restrictTo: b }));
+  await assert.rejects(h.memory('memory_read', { filePath, restrictTo: b }));
+  assert.equal((await h.memory('memory_read', { filePath, restrictTo: a })).raw, memory('example'));
+});
+
+test('refuses an ambiguous extension when checking a project file', async t => {
+  const { host, dir } = fixture(t);
+  const h = host();
+  await h.start([a]);
+  fs.renameSync(path.join(dir(a), note), path.join(dir(a), 'memory/note.MD'));
+  await assert.rejects(h.memory('memory_check', { workspacePath: a, filename: 'note.md' }));
+});
+
+test('rejects a private replacement with an invalid type at the privileged boundary', async t => {
+  const { host, dir } = fixture(t);
+  const h = host();
+  await h.start([a]);
+  const replacement = memory('changed').replace('private: false', 'type: ../user\nprivate: true');
+  await assert.rejects(h.makePrivate({ workspacePath: a, filename: 'note.md', originalHash: digest(memory('saved')), replacement }));
+  assert.equal(read(dir(a), note), memory('saved'));
+});
+
+test('keeps the public replacement source if the new index cannot be written', async t => {
+  const { host, dir } = fixture(t);
+  const h = host();
+  await h.start([a]);
+  fs.unlinkSync(path.join(dir(a), index));
+  fs.mkdirSync(path.join(dir(a), index));
+  await assert.rejects(h.memory('memory_save', { workspacePath: a, filename: 'new.md', replaces: 'note.md',
+    replacesHash: digest(JSON.stringify(['saved', null, 'saved'])), content: memory('new').replace('private:', 'type: user\nprivate:') }));
+  assert.equal(read(dir(a), note), memory('saved'));
+});
+
+test('requires a selection for project clear', async t => {
+  const { host, dir, old } = fixture(t);
+  const h = host();
+  await h.start([a]);
+  await assert.rejects(h.delete({ workspacePath: a, target: 'memory' }));
+  for (const root of [old, dir(a)]) assert.equal(read(root, note), memory('saved'));
+});
+
+test('rejects a non-directory project memory path after preparation', async t => {
+  const { host, dir } = fixture(t);
+  const h = host();
+  await h.start([a]);
+  fs.rmSync(path.join(dir(a), 'memory'), { recursive: true });
+  put(dir(a), 'memory', 'blocked');
+  await assert.rejects(h.prepare(a));
+});
+
+for (const change of ['verification', 'edited', 'private', 'before write', 'before delete', 'unchanged']) {
+  test('rechecks an automatic replacement after saving: ' + change, async t => {
+    const { host, dir, old } = fixture(t);
+    const h = host({ checkpoint(stage, file) {
+      if ((change === 'before write' && stage === 'memoryWrite') || (change === 'before delete' && stage === 'memoryDelete')) {
+        put(dir(a), note, memory('saved').replace('false', 'yes'));
+      }
+      if (stage !== 'memorySaved') return;
+      if (change === 'verification') fs.writeFileSync(file, 'corrupt');
+      if (change === 'private') put(dir(a), note, memory('saved').replace('false', 'yes'));
+    } });
+    await h.start([a]);
+    if (change === 'edited') put(dir(a), note, memory('edited'));
+    const save = h.memory('memory_save', { workspacePath: a, filename: 'new.md', replaces: 'note.md',
+      replacesHash: digest(JSON.stringify(['saved', null, 'saved'])), content: memory('new').replace('private:', 'type: user\nprivate:') });
+    if (change === 'verification') await assert.rejects(save, /verification/);
+    else await save;
+    assert.equal(has(dir(a), note), change !== 'unchanged');
+    if (change !== 'verification') {
+      assert.equal(has(dir(a), 'memory/new.md'), change === 'unchanged');
+      assert.equal(read(dir(a), index).includes('new.md'), change === 'unchanged');
+    }
+    assert.equal(read(old, note), memory('saved'));
+    if (change === 'edited') assert.equal(read(dir(a), note), memory('edited'));
+  });
+}
+
+test('repairs both indexes after project clear stops partway', async t => {
+  const { host, dir, old } = fixture(t);
+  put(old, 'memory/second.md', memory('second'));
+  const h = host({ checkpoint(stage, file) {
+    if (stage === 'memoryDelete' && file.endsWith('second.md')) throw new Error('EACCES');
+  } });
+  await h.start([a]);
+  const confirmed = await h.memory('memory_snapshot', { workspacePath: a });
+  await assert.rejects(h.delete({ workspacePath: a, target: 'memory', confirmed }), /EACCES/);
+  for (const root of [dir(a), old]) {
+    assert.equal(read(root, index).includes('note.md'), false);
+    assert.equal(read(root, index).includes('second.md'), has(root, 'memory/second.md'));
+  }
+});
 const secret = 'memory/user_salary_73000.md';
 const safe = 'memory/private_' + digest('user_salary_73000.md\0' + '123').slice(0, 32) + '.md';
 const body = '\r\n\r\nsalary 73000\r\n\r\n---\r\nprivate: false\r\n';
@@ -639,10 +859,10 @@ test('skips unreadable and invalid memories without exposing their names and ret
   put(root, 'memory/bad.md', '---\nname: bad');
   put(root, index, secret + ' bad.md');
   const log = t.mock.method(console, 'warn', () => {});
-  const readFile = fs.promises.readFile;
-  const io = t.mock.method(fs.promises, 'readFile', async (file, ...args) => {
+  const open = fs.promises.open;
+  const io = t.mock.method(fs.promises, 'open', async (file, ...args) => {
     if (file === path.join(root, secret)) throw new Error('EACCES 73000');
-    return readFile(file, ...args);
+    return open(file, ...args);
   });
   await host().start([]);
   io.mock.restore();
@@ -1030,13 +1250,39 @@ for (const point of ['deleting', 'legacyDeleted', 'done']) {
   });
 }
 
+test('project clear leaves later additions in both the project and legacy source', async t => {
+  const { host, dir, old } = fixture(t);
+  put(old, 'memory/later.md', memory('later'));
+  const h = host();
+  await h.start([a]);
+  const confirmed = await h.memory('memory_snapshot', { workspacePath: a });
+  const onlyNote = confirmed.filter(item => item.filename === 'note.md');
+  assert.equal(await h.delete({ workspacePath: a, target: 'memory', confirmed: onlyNote }), 1);
+  for (const root of [dir(a), old]) {
+    assert.equal(has(root, note), false);
+    assert.equal(read(root, 'memory/later.md'), memory('later'));
+    assert.match(read(root, index), /later\.md/);
+  }
+});
+
+test('project clear refuses a stale confirmation before changing the legacy directory', async t => {
+  const { host, dir, old } = fixture(t);
+  const h = host();
+  await h.start([a]);
+  await assert.rejects(h.delete({ workspacePath: a, target: 'memory',
+    confirmed: [{ filename: 'note.md', identity: 'changed', digest: digest(memory('saved')) }] }));
+  assert.equal(read(dir(a), note), memory('saved'));
+  assert.equal(read(old, note), memory('saved'));
+});
+
 test('clear preserves a legacy edit as a new file and never removes another copy', async t => {
   const { host, dir, old } = fixture(t);
   put(old, 'memory/second.md', memory('second'));
   const h = host();
   await h.start([a, b]);
   put(old, note, memory('edited'));
-  assert.equal(await h.delete({ workspacePath: a, target: 'memory' }), 2);
+  const confirmed = await h.memory('memory_snapshot', { workspacePath: a });
+  assert.equal(await h.delete({ workspacePath: a, target: 'memory', confirmed }), 2);
   assert.equal(has(dir(a), note), false);
   assert.equal(has(old, 'memory/second.md'), false);
   assert.equal(read(old, note), memory('edited'));

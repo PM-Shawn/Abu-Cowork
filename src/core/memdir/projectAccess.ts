@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { projectKey } from './projectKey';
+import type { MemoryConfirmation } from './types';
 
 let startup = Promise.resolve();
 let afterPrepare: ((workspacePath: string) => Promise<void>) | undefined;
@@ -41,6 +42,7 @@ export async function inspectProject(workspacePath: string): Promise<string> {
   return source ?? projectKey(workspacePath);
 }
 
-export function deleteProjectEntry(workspacePath: string, target: string, trash?: string): Promise<number> {
-  return invoke('project_delete', { workspacePath, target, ...(trash ? { trash } : {}) });
+export function deleteProjectEntry(workspacePath: string | null, target: string, trash?: string,
+  options?: { automatic?: boolean; confirmed?: MemoryConfirmation[] }): Promise<number> {
+  return invoke('project_delete', { workspacePath, target, ...(trash ? { trash } : {}), ...options });
 }

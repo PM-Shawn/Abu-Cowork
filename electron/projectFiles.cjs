@@ -1,11 +1,12 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
-const { readMemoryEntry, memoryIndex, isPrivateFilename, memoryHash, updateFields } = require('./generated/projectRuntime.cjs');
+const { readMemoryEntry, memoryIndex, isPrivateFilename, isMemoryFilename, memoryHash, memoryContentHash,
+  updateFields, MEMORY_INDEX_FILENAME } = require('./generated/projectRuntime.cjs');
 
 const RECORD = '.abu-project.json';
 const SKILL_IMPORT = '.abu-skill-import.json';
-const INDEX = 'memory/MEMORY.md';
+const INDEX = 'memory/' + MEMORY_INDEX_FILENAME;
 
 function validateRelative(relative) {
   if (typeof relative !== 'string' || relative.split('/').some(part =>
@@ -30,13 +31,20 @@ function checked(root, relative) {
   return file;
 }
 
-async function writeAtomic(file, text) {
+async function writeAtomic(file, text, exclusive = false, verify) {
   const temp = path.join(path.dirname(file), '.abu-write-' + randomUUID());
+  let retained = false;
   try {
     await fs.promises.writeFile(temp, text, { flag: 'wx', mode: 0o600, flush: true });
-    await fs.promises.rename(temp, file);
+    const action = await verify?.(temp);
+    if (action === 'cancel') return false;
+    retained = action === 'retain';
+    if (exclusive) await fs.promises.link(temp, file);
+    else await fs.promises.rename(temp, file);
+    retained = false;
+    return true;
   } finally {
-    await fs.promises.rm(temp, { force: true });
+    if (!retained) await fs.promises.rm(temp, { force: true });
   }
 }
 
@@ -66,7 +74,7 @@ async function inventory(root, legacy = false, target) {
       for (const child of (await fs.promises.readdir(file)).sort()) await visit(relative + '/' + child);
     } else if (!info.isFile()) {
       throw new Error('Unsupported project entry');
-    } else if (relative !== INDEX) {
+    } else if (relative.toLowerCase() !== INDEX.toLowerCase()) {
       files.set(relative, { path: relative, sha256: await digest(file), info });
     }
   }
@@ -100,18 +108,50 @@ async function copyVerified(source, target, entry, relative, checkpoint) {
 }
 
 function isMemory(relative) {
-  return /^memory\/[^/]+\.md$/.test(relative) && relative.toLowerCase() !== INDEX.toLowerCase();
+  return relative.startsWith('memory/') && isMemoryFilename(relative.slice('memory/'.length));
+}
+
+function fileIdentity(info) {
+  if (!info.isFile()) throw new Error('Invalid memory file');
+  return memoryHash([info.dev, info.ino, info.birthtimeNs, info.ctimeNs].join(':'));
+}
+
+function identity(file) {
+  return fileIdentity(fs.lstatSync(file, { bigint: true }));
+}
+
+async function readRegular(file) {
+  const parent = path.dirname(file);
+  const directory = identityOfDirectory(parent);
+  const id = identity(file);
+  const handle = await fs.promises.open(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    if (fileIdentity(await handle.stat({ bigint: true })) !== id) throw new Error('Memory file replaced');
+    const raw = await handle.readFile('utf8');
+    if (directory !== identityOfDirectory(parent) || identity(file) !== id) throw new Error('Memory changed during read');
+    return { raw, identity: id };
+  } finally {
+    await handle.close();
+  }
+}
+
+function identityOfDirectory(dir) {
+  const info = fs.lstatSync(dir, { bigint: true });
+  if (!info.isDirectory()) throw new Error('Invalid memory directory');
+  return info.dev + ':' + info.ino;
 }
 
 async function readEntry(root, relative) {
-  const file = checked(root, relative);
-  const entry = await readMemoryEntry(() => fs.promises.readFile(file, 'utf8'));
+  const entry = await readMemoryEntry(async () => (await readRegular(checked(root, relative))).raw);
   if (entry.status === 'unreadable') throw entry.error;
   return entry;
 }
 
-function memoryContentHash(entry) {
-  return memoryHash(JSON.stringify([entry.fields.name, entry.fields.description, entry.content]));
+async function verifyStagedMemory(temp, content) {
+  const staged = await readRegular(temp);
+  const parsed = await readMemoryEntry(async () => staged.raw);
+  if (staged.raw !== content || parsed.status !== 'present') throw new Error('Memory verification failed');
+  return { entry: parsed, identity: staged.identity };
 }
 
 function withAccessHistory(replacement, local) {
@@ -122,14 +162,17 @@ function withAccessHistory(replacement, local) {
   return updateFields(replacement, history);
 }
 
-async function rebuildIndex(root, legacy = false, skipped = new Set()) {
+async function rebuildIndex(root, legacy = false, skipped = new Set(), edit) {
   const dir = checked(root, 'memory');
   if (!stat(dir)) return;
   const headers = [];
-  for (const filename of (await fs.promises.readdir(dir)).sort()) {
+  const names = new Set(await fs.promises.readdir(dir));
+  if (edit) names.add(edit.filename);
+  for (const filename of [...names].sort()) {
     const relative = 'memory/' + filename;
-    if (skipped.has(filename) || !isMemory(relative) || !stat(path.join(dir, filename))?.isFile()) continue;
-    const entry = await readEntry(root, relative);
+    if (skipped.has(filename) || !isMemory(relative) ||
+      (edit?.filename !== filename && !stat(path.join(dir, filename))?.isFile())) continue;
+    const entry = edit?.filename === filename ? edit.entry : await readEntry(root, relative);
     if (entry.status !== 'present' || (entry.isPrivate && !isPrivateFilename(filename))) continue;
     const { fields } = entry;
     headers.push({ filename, description: fields.description || fields.name,
@@ -137,11 +180,11 @@ async function rebuildIndex(root, legacy = false, skipped = new Set()) {
   }
   const file = path.join(root, INDEX);
   const info = stat(file);
-  if (legacy && info?.isSymbolicLink()) return;
+  if (legacy && (info?.isSymbolicLink() || (!info && !headers.length))) return;
   checked(root, INDEX);
   const text = memoryIndex(headers.sort((a, b) => b.updated - a.updated));
-  if (!info || await fs.promises.readFile(file, 'utf8') !== text) await writeAtomic(file, text);
+  if (!info || (await readRegular(file)).raw !== text) await writeAtomic(file, text);
 }
 
 module.exports = { RECORD, SKILL_IMPORT, validateRelative, checked, stat, writeAtomic, inventory,
-  copyVerified, isMemory, readEntry, memoryContentHash, withAccessHistory, rebuildIndex };
+  copyVerified, isMemory, readEntry, readRegular, identity, verifyStagedMemory, memoryContentHash, withAccessHistory, rebuildIndex };

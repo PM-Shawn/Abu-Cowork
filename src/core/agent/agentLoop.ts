@@ -7,6 +7,7 @@ import { promptTokensOf } from '../llm/usageAccounting';
 import { LLMError, LOG_TOOL_ARG_PREVIEW, formatLlmDisplayError, formatLlmTerminalError } from '../llm/adapter';
 import { recordProviderCallOutcome, isConfigFailureCode } from '../llm/providerCallHealth';
 import { selectChatAdapter } from '../llm/selectChatAdapter';
+import { memoryRequestAdapter } from '../memdir/requestMemory';
 import { getToolInvoker, type ToolInvoker, type FilePermissionCallback } from './ports/toolInvoker';
 import type { ConfirmationInfo } from '../tools/commandSafety';
 import type { ToolDefinition } from '../../types';
@@ -1343,7 +1344,8 @@ export async function runAgentLoop(conversationId: string, userMessage: string, 
   // ('running'), else falls back to the local in-process adapter — the
   // kind-choosing condition itself is unchanged (P1-1).
   const adapterKind: AdapterKind = adapterKindFor(getActiveProvider(settingsForModel), isEnterpriseGatewayMode);
-  const adapter: LLMAdapter = selectChatAdapter(adapterKind);
+  const baseAdapter: LLMAdapter = selectChatAdapter(adapterKind);
+  const memoryCalls = new Map<string, string>();
 
   // Validate required tools are available (blocking check — one-time at start)
   if (route.type === 'skill' && route.skill?.requiredTools) {
@@ -1771,16 +1773,23 @@ export async function runAgentLoop(conversationId: string, userMessage: string, 
   //
   // Computed ONCE per agent-loop run (per user message) — the user query
   // doesn't change across iterations of the inner while loop, so the
-  // selection is stable. Cost: scan is cached, then ≤5 fs reads.
+  // selection is stable. Selected files are re-read before injection.
   let relevantMemoriesSection = '';
+  let recheckMemories: (() => Promise<void>) | undefined;
   try {
-    const { findRelevantMemories, formatRelevantMemoriesSection, extractQueryText } =
+    const { findRelevantMemories, formatRelevantMemoriesSection, extractQueryText, recheckRelevantMemories } =
       await import('../memdir/relevance');
     const queryText = extractQueryText(route.cleanInput);
     if (queryText) {
       const ws = toolContext.workspacePath;
-      const relevant = await findRelevantMemories(queryText, ws ?? null);
+      let relevant = await findRelevantMemories(queryText, ws ?? null);
       relevantMemoriesSection = formatRelevantMemoriesSection(relevant);
+      if (relevant.length) {
+        recheckMemories = async () => {
+          relevant = await recheckRelevantMemories(relevant);
+          relevantMemoriesSection = formatRelevantMemoriesSection(relevant);
+        };
+      }
     }
   } catch (err) {
     // Non-critical: log and continue without Phase 2 injection
@@ -2122,6 +2131,8 @@ export async function runAgentLoop(conversationId: string, userMessage: string, 
       // survives the compression-hint append below; merging happens once at
       // the send boundary.
       const allSections = composeRequestPromptSections(systemPromptSections, tools, deferredToolsSummary);
+      const adapter = memoryRequestAdapter(baseAdapter, toolContext.workspacePath ?? null, allSections,
+        { responseId: () => assistantMsgId, issued: memoryCalls });
       // String form for token estimation and context management
       const effectiveSystemPrompt = sectionsToString(allSections);
 
@@ -2291,7 +2302,6 @@ export async function runAgentLoop(conversationId: string, userMessage: string, 
         requestEstimate = measureView();
       }
       const measuredTokens = measureInputTokens(requestEstimate.total, measurementContext(), usageAnchor);
-      const volatileContextTail = volatileTailFor(boundaryView);
 
       // Step 2: Trim old screenshots dynamically based on context usage
       const usagePercent = getUsagePercent(measuredTokens, inputBudget);
@@ -2381,9 +2391,13 @@ export async function runAgentLoop(conversationId: string, userMessage: string, 
         return budgetResult;
       };
 
+      const refreshVolatileContextTail = async () => {
+        await recheckMemories?.();
+        return volatileTailFor(boundaryView);
+      };
       const chatOptions = {
         ...baseChatOptions,
-        volatileContextTail,
+        refreshVolatileContextTail,
         metadata: { conversationId },
         // 记账身份随请求一起进 adapter：页面按 source 分组，用户才能自己解释
         // 「我发了 10 条消息为什么是 23 次请求尝试」（任务书 U02）。
@@ -2724,7 +2738,6 @@ export async function runAgentLoop(conversationId: string, userMessage: string, 
           const recoveryChatOptions = {
             ...chatOptions,
             ...recoveryRequestOptions,
-            volatileContextTail: volatileTailFor(boundaryView),
           };
           try {
             await adapter.chat(preparedMessages, recoveryChatOptions, eventHandler);
@@ -3188,10 +3201,11 @@ export async function runAgentLoop(conversationId: string, userMessage: string, 
 
         // Auto-extract memories from desktop conversations (non-blocking).
         // IM conversations have their own extraction in channelRouter.ts.
-        if (interactiveDesktop && !awaitingUserRecovery) {
-          const wsPath = convRecord?.workspacePath ?? getWorkspaceReader().getCurrentPath();
-          import('../memdir/extractor').then(({ extractMemoriesFromConversation }) =>
-            extractMemoriesFromConversation(conversationId, wsPath)
+        const extractionPath = convRecord?.workspacePath;
+        if (interactiveDesktop && !awaitingUserRecovery &&
+          (extractionPath === null || (typeof extractionPath === 'string' && extractionPath.trim()))) {
+          await import('../memdir/extractor').then(({ scheduleMemoryExtraction }) =>
+            scheduleMemoryExtraction(conversationId, extractionPath)
           ).catch(() => {});
         }
 

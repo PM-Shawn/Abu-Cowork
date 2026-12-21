@@ -10,8 +10,8 @@ import { Spinner } from '@/components/ds/spinner';
 import { Tag } from '@/components/ds/tag';
 import { focusIsOnWindow } from '@/components/toolbox/cardFocus';
 import { scanMemoryFiles, readMemoryFile } from '@/core/memdir/scan';
-import { deleteMemory, clearAllMemories } from '@/core/memdir/write';
-import type { MemoryHeader, MemoryType } from '@/core/memdir/types';
+import { confirmMemory, deleteMemory, clearAllMemories, snapshotMemories } from '@/core/memdir/write';
+import type { MemoryConfirmation, MemoryHeader, MemoryType } from '@/core/memdir/types';
 import { useToastStore } from '@/stores/toastStore';
 import { useI18n, format } from '@/i18n';
 
@@ -52,7 +52,7 @@ function formatAge(timestamp: number, t: ReturnType<typeof useI18n>['t']): strin
   return format(t.memory.monthsAgo, { n: String(Math.floor(days / 30)) });
 }
 
-const newestFirst = (items: MemoryHeader[]) => items.sort((a, b) => b.updated - a.updated);
+const newestFirst = <T extends MemoryHeader>(items: T[]) => items.sort((a, b) => b.updated - a.updated);
 
 export default function MemoryViewModal(props: MemoryViewModalProps) {
   const addToast = useToastStore(s => s.addToast);
@@ -63,6 +63,7 @@ export default function MemoryViewModal(props: MemoryViewModalProps) {
   // The content of the memories that were opened, by file.
   const [expandedContent, setExpandedContent] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [expandedId, setExpandedId] = useState<string | null>(null);
 
   const isPersonal = scope === 'personal';
@@ -76,6 +77,7 @@ export default function MemoryViewModal(props: MemoryViewModalProps) {
     setListedFor(shownFor);
     if (shownFor !== undefined) {
       setLoading(true);
+      setLoadFailed(false);
       setExpandedId(null);
       setExpandedContent({});
     }
@@ -101,7 +103,12 @@ export default function MemoryViewModal(props: MemoryViewModalProps) {
       try {
         items = newestFirst(await scanMemoryFiles(wsPath));
       } catch {
-        items = [];
+        if (cancelled) return;
+        addToast({ type: 'error', title: t.toolResult.recall.memoryReadFailed });
+        setHeaders([]);
+        setLoadFailed(true);
+        setLoading(false);
+        return;
       }
       // A scan of an earlier opening, or of the folder shown before, is dropped.
       if (cancelled) return;
@@ -110,7 +117,7 @@ export default function MemoryViewModal(props: MemoryViewModalProps) {
     }
     void load();
     return () => { cancelled = true; };
-  }, [open, wsPath]);
+  }, [open, wsPath, addToast, t.toolResult.recall.memoryReadFailed]);
 
   // A removed row takes the focus with it: the browser puts it on the page, and the dialog then
   // on its own box. `removedAt` is the place the memory had in the list; the focus goes to the
@@ -138,10 +145,13 @@ export default function MemoryViewModal(props: MemoryViewModalProps) {
     }
     setExpandedId(id);
     if (!expandedContent[header.filePath]) {
-      const file = await readMemoryFile(header.filePath);
-      if (file) {
-        setExpandedContent((prev) => ({ ...prev, [header.filePath]: file.content }));
+      const [result] = await Promise.allSettled([readMemoryFile(header.filePath)]);
+      if (result.status === 'rejected' || !result.value) {
+        addToast({ type: 'error', title: t.toolResult.recall.memoryReadFailed });
+        return;
       }
+      const { content } = result.value;
+      setExpandedContent((prev) => ({ ...prev, [header.filePath]: content }));
     }
   };
 
@@ -156,33 +166,43 @@ export default function MemoryViewModal(props: MemoryViewModalProps) {
     if (!open || asking.current || deleting.current.has(header.filePath)) return;
     deleting.current.add(header.filePath);
     try {
-      // Asked inside the click handler, so the question ends with the window, answered with cancel.
       asking.current = true;
-      let confirmed: boolean;
+      let confirmation: MemoryConfirmation | undefined;
       try {
-        confirmed = await confirm({
+        confirmation = await confirmMemory(header.filename, wsPath);
+        if (!isOpen.current || folderRef.current !== wsPath) return;
+        if (confirmation && !await confirm({
           title: t.memory.deleteTitle,
           message: header.name,
           confirmLabel: t.common.delete,
           tone: 'danger',
-        });
+        })) return;
       } finally {
         asking.current = false;
       }
-      if (!confirmed) return;
+      if (!isOpen.current || folderRef.current !== wsPath) return;
       // The list may have changed while the question was open: only a memory still listed is deleted.
       const index = headersRef.current.findIndex((item) => item.filePath === header.filePath);
       if (index === -1) return;
-      await deleteMemory(header.filename, wsPath);
+      if (confirmation) {
+        if (header.digest !== undefined && header.digest !== confirmation.digest) throw new Error('Memory changed');
+        await deleteMemory(header.filename, wsPath, false, confirmation);
+      }
       const items = newestFirst(await scanMemoryFiles(wsPath));
       // The scan belongs to the folder the delete was made in.
       if (folderRef.current !== wsPath) return;
       removedAt.current = index;
+      setExpandedContent({});
+      setExpandedId(null);
       setHeaders(items);
     } catch {
       addToast({ type: 'error', title: t.memory.deleteFailed });
-      const items = newestFirst(await scanMemoryFiles(wsPath));
-      if (folderRef.current === wsPath) setHeaders(items);
+      const [scan] = await Promise.allSettled([scanMemoryFiles(wsPath)]);
+      if (scan.status === 'fulfilled' && folderRef.current === wsPath) {
+        setExpandedContent({});
+        setExpandedId(null);
+        setHeaders(newestFirst(scan.value));
+      }
     } finally {
       deleting.current.delete(header.filePath);
     }
@@ -194,47 +214,34 @@ export default function MemoryViewModal(props: MemoryViewModalProps) {
     if (!open || asking.current || clearing.current) return;
     clearing.current = true;
     try {
-      // The scan and the question after it; true when the user chose to clear.
-      const ask = async () => {
-        // The question says how many memories will go, so the folder is scanned now: a task may
-        // have written memories since the window opened. Clearing removes what a scan lists.
-        let found: MemoryHeader[] | null;
-        try {
-          found = newestFirst(await scanMemoryFiles(wsPath));
-        } catch {
-          found = null;
-        }
-        // The scan took a moment: the window may have closed or moved to another folder meanwhile.
-        if (!isOpen.current || folderRef.current !== wsPath) return false;
-        if (found) {
-          setHeaders(found);
-          if (found.length === 0) {
-            removedAt.current = 0;
-            return false;
-          }
+      asking.current = true;
+      let found: Awaited<ReturnType<typeof snapshotMemories>>;
+      try {
+        found = newestFirst(await snapshotMemories(wsPath));
+        if (!isOpen.current || folderRef.current !== wsPath) return;
+        setHeaders(found);
+        if (found.length === 0) {
+          removedAt.current = 0;
+          return;
         }
         const sentence = isPersonal ? t.sidebar.personalMemoryClearMessage : t.panel.memoryClearMessage;
-        return confirm({
+        const confirmed = await confirm({
           title: t.panel.memoryClearTitle,
-          // The second line is the count of that scan; without a scan the question has no number.
-          message: found ? `${sentence}\n${format(t.memory.entryCount, { count: String(found.length) })}` : sentence,
+          message: `${sentence}\n${format(t.memory.entryCount, { count: String(found.length) })}`,
           confirmLabel: t.panel.memoryClearConfirm,
           tone: 'danger',
         });
-      };
-      asking.current = true;
-      let confirmed: boolean;
-      try {
-        confirmed = await ask();
+        if (!confirmed || !isOpen.current || folderRef.current !== wsPath || !headersRef.current.length) return;
       } finally {
         asking.current = false;
       }
-      // Nothing is cleared once the list has emptied.
-      if (!confirmed || headersRef.current.length === 0) return;
-      await clearAllMemories(wsPath);
+      await clearAllMemories(wsPath, found);
+      const remaining = newestFirst(await scanMemoryFiles(wsPath));
       if (folderRef.current !== wsPath) return;
       removedAt.current = 0;
-      setHeaders([]);
+      setExpandedContent({});
+      setExpandedId(null);
+      setHeaders(remaining);
     } catch {
       let remaining: number | undefined;
       const [scan] = await Promise.allSettled([scanMemoryFiles(wsPath, false, count => { remaining = count; })]);
@@ -309,7 +316,7 @@ export default function MemoryViewModal(props: MemoryViewModalProps) {
           ))}
         </div>
       ) : (
-        <EmptyState title={t.panel.memoryEmpty} />
+        <EmptyState title={loadFailed ? t.toolResult.recall.memoryReadFailed : t.panel.memoryEmpty} />
       )}
     </Dialog>
   );

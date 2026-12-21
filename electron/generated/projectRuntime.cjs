@@ -20,9 +20,16 @@ var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: tru
 // src/core/memdir/projectRuntime.ts
 var projectRuntime_exports = {};
 __export(projectRuntime_exports, {
+  MAX_MEMORY_FILES: () => MAX_MEMORY_FILES,
+  MEMORY_INDEX_FILENAME: () => MEMORY_INDEX_FILENAME,
+  assertMemoryFilename: () => assertMemoryFilename,
   createConversationPaths: () => createConversationPaths,
+  isMemoryFilename: () => isMemoryFilename,
+  isMemoryType: () => isMemoryType,
   isPrivateFilename: () => isPrivateFilename,
+  memoryContentHash: () => memoryContentHash,
   memoryHash: () => memoryHash,
+  memoryHeader: () => memoryHeader,
   memoryIndex: () => memoryIndex,
   privateContent: () => privateContent,
   privateFilename: () => privateFilename,
@@ -406,16 +413,32 @@ function isMissingPathError(error) {
 }
 
 // src/core/memdir/types.ts
+function isMemoryType(value) {
+  return value === "user" || value === "feedback" || value === "project" || value === "reference";
+}
+function isMemoryFilename(filename) {
+  return /^[^/]+\.md$/i.test(filename) && filename.toLowerCase() !== MEMORY_INDEX_FILENAME.toLowerCase();
+}
+function assertMemoryFilename(filename) {
+  if (typeof filename !== "string" || !isMemoryFilename(filename) || /[\\:\p{Cc}]/u.test(filename) || /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])\./i.test(filename)) {
+    throw new Error("Invalid memory filename");
+  }
+}
+var MEMORY_INDEX_FILENAME = "MEMORY.md";
 var PRIVATE_MEMORY_NAME = "Private memory";
 var PRIVATE_MEMORY_DESCRIPTION = "Private details available on explicit request.";
 function memoryLine(value) {
   return value.replace(/[\r\n\u2028\u2029]+/gu, " ");
 }
+function memoryPrefix(text, length) {
+  return Array.from(text).slice(0, length).join("");
+}
 function oldDefault(value, body, length) {
-  const prefix = body.slice(0, length);
-  return value === prefix.split(/[\r\n\u2028\u2029]/u, 1)[0].trim() || value === memoryLine(prefix).trim();
+  const legacy = body.slice(0, length).replace(/[\uD800-\uDBFF]$/u, "�");
+  return [memoryPrefix(body, length), legacy].some((prefix) => value === prefix.split(/[\r\n\u2028\u2029]/u, 1)[0].trim() || value === memoryLine(prefix).trim());
 }
 var MAX_INDEX_LINES = 200;
+var MAX_MEMORY_FILES = 200;
 
 // src/core/memdir/memoryEntry.ts
 var writerSuffix = /^type: .*\r?\nsource: .*\r?\ncreated: .*\r?\nupdated: .*\r?\naccessCount: .*\r?\nprivate: (.*)\r?\n---\r?$/mu;
@@ -469,6 +492,22 @@ async function readMemoryEntry(read) {
   }
   return { status: "present", ...parsed, isPrivate, raw: result.value };
 }
+function memoryHeader(filePath, entry, created = Number(entry.fields.created), updated = Number(entry.fields.updated)) {
+  const fm = entry.fields;
+  const source = fm.source === "agent_explicit" || fm.source === "auto_flush" ? fm.source : "user_manual";
+  return {
+    filename: filePath.slice(filePath.lastIndexOf("/") + 1),
+    filePath,
+    name: fm.name,
+    description: fm.description || fm.name,
+    type: isMemoryType(fm.type) ? fm.type : "project",
+    source,
+    created: created || Date.now(),
+    updated: updated || Date.now(),
+    accessCount: Number(fm.accessCount) || 0,
+    private: entry.isPrivate
+  };
+}
 function updateFields(entry, changes) {
   const lines = entry.raw.split("\n");
   const end = lines[0].endsWith("\r") ? "\r" : "";
@@ -502,7 +541,8 @@ function memoryIndex(headers) {
 
 // src/core/memdir/privateMemory.ts
 var memoryHash = (text) => bytesToHex(sha2562(text));
-var isPrivateFilename = (filename) => /^private_[a-f0-9]{32}\.md$/.test(filename);
+var memoryContentHash = (entry) => memoryHash(JSON.stringify([entry.fields.name, entry.fields.description, entry.content]));
+var isPrivateFilename = (filename) => isMemoryFilename(filename) && /^private_[a-f0-9]{32}$/.test(filename.slice(0, -3));
 function privateFilename(original, created, conflictHash) {
   if (!conflictHash && isPrivateFilename(original)) return original;
   const valid = /^\d+$/.test(String(created)) && Number.isSafeInteger(Number(created)) && Number(created) > 0;
@@ -589,9 +629,16 @@ function createConversationPaths(appDataDir) {
 }
 // Annotate the CommonJS export names for ESM import in node:
 0 && (module.exports = {
+  MAX_MEMORY_FILES,
+  MEMORY_INDEX_FILENAME,
+  assertMemoryFilename,
   createConversationPaths,
+  isMemoryFilename,
+  isMemoryType,
   isPrivateFilename,
+  memoryContentHash,
   memoryHash,
+  memoryHeader,
   memoryIndex,
   privateContent,
   privateFilename,

@@ -1,42 +1,54 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { memoryHash, privateFilename, privateContent, readMemoryEntry } = require('./generated/projectRuntime.cjs');
-const { checked, stat, writeAtomic, isMemory, memoryContentHash, rebuildIndex } = require('./projectFiles.cjs');
+const { checked, stat, writeAtomic, isMemory, memoryContentHash, rebuildIndex, readRegular, verifyStagedMemory } = require('./projectFiles.cjs');
 
 // A public source has no private flag for startup to recognize after interruption.
 const intentName = (filename, raw) => '.abu-privatizing-' + memoryHash(filename + '\0' + raw);
 
 async function finishRename(original, raw, target, expectedHash, track) {
-  const saved = await readMemoryEntry(() => fs.promises.readFile(target, 'utf8'));
+  const saved = await readMemoryEntry(async () => (await readRegular(target)).raw);
   if (saved.status !== 'present' || !saved.isPrivate || memoryHash(saved.raw) !== expectedHash) {
     throw new Error('Private memory verification failed');
   }
-  if (await fs.promises.readFile(original, 'utf8') !== raw) throw new Error('Memory changed during rename');
+  if ((await readRegular(original)).raw !== raw) throw new Error('Memory changed during rename');
   await track(path.basename(original), path.basename(target));
   await fs.promises.unlink(original);
 }
 
-async function makePrivate(root, filename, entry, checkpoint, track, replacement) {
+async function makePrivate(root, filename, entry, checkpoint, track, replacement, edit = false) {
   const original = checked(root, 'memory/' + filename);
   const data = privateContent(replacement ?? entry);
   let name = privateFilename(filename, entry.fields.created);
+  const prepare = async temp => {
+    const staged = await verifyStagedMemory(temp, data);
+    if (!staged.entry.isPrivate) throw new Error('Invalid private memory');
+    if (edit) {
+      checkpoint('memoryIndex', root);
+      await rebuildIndex(root, false, new Set(name === filename ? [] : [filename]), { filename: name, entry: staged.entry });
+      if ((await readRegular(original)).raw !== entry.raw) throw new Error('Changed memory');
+    }
+  };
   if (name === filename) {
-    if (data !== entry.raw) await writeAtomic(original, data);
+    if (data !== entry.raw) await writeAtomic(original, data, false, prepare);
     return name;
   }
   let target = checked(root, 'memory/' + name);
-  if (stat(target) && await fs.promises.readFile(target, 'utf8') !== data) {
+  if (stat(target) && (await readRegular(target)).raw !== data) {
     name = privateFilename(filename, entry.fields.created, memoryHash(entry.raw));
     target = checked(root, 'memory/' + name);
   }
   const intent = entry.isPrivate ? null : checked(root, intentName(filename, entry.raw));
   const expectedHash = memoryHash(data);
-  if (intent) await writeAtomic(intent, JSON.stringify({ name, expectedHash }));
+  const prepareRename = async temp => {
+    await prepare(temp);
+    if (intent) await writeAtomic(intent, JSON.stringify({ name, expectedHash }));
+  };
   if (!stat(target)) {
     const info = stat(original);
-    await writeAtomic(target, data);
+    await writeAtomic(target, data, true, prepareRename);
     await fs.promises.utimes(target, info.atimeMs / 1000, info.mtimeMs / 1000);
-  }
+  } else await prepareRename(target);
   checkpoint('privateWritten', target);
   await finishRename(original, entry.raw, target, expectedHash, track);
   if (intent) await fs.promises.unlink(intent);
@@ -61,7 +73,7 @@ async function preparePrivateNames(home, checkpoint, track, renamed, blocked, sk
       .filter(file => file.isFile() && /^\.abu-privatizing-[a-f0-9]{64}$/.test(file.name)).map(file => file.name));
     for (const file of await fs.promises.readdir(dir, { withFileTypes: true })) {
       if (!file.isFile() || !isMemory('memory/' + file.name)) continue;
-      const entry = await readMemoryEntry(() => fs.promises.readFile(path.join(dir, file.name), 'utf8'));
+      const entry = await readMemoryEntry(async () => (await readRegular(path.join(dir, file.name))).raw);
       if (entry.status !== 'present') {
         skipped.add(file.name);
         if (entry.status !== 'missing') console.warn('[memory] Skipped memory', entry.status);

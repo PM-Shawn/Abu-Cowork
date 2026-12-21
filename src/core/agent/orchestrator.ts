@@ -1,6 +1,6 @@
 import { splitInputCommand } from '@/utils/inputCommand';
 import type { SubagentDefinition, Skill, ToolExecutionContext } from '../../types';
-import { loadMemoryIndex } from '../memdir/scan';
+import { memoryIndexSection } from '../memdir/requestMemory';
 import { agentRegistry } from './registry';
 import { skillLoader } from '../skill/loader';
 import {
@@ -684,46 +684,14 @@ Use the python3 command — the system will automatically use the built-in Pytho
   // accessCount feedback loop that previously locked the same N memories
   // into top slots regardless of relevance to the current query.
   if (!isForkContext) {
-    try {
-      const [globalIndex, wsIndex] = await Promise.all([
-        loadMemoryIndex(null),
-        workspacePath ? loadMemoryIndex(workspacePath) : Promise.resolve(''),
-      ]);
-
-      const indexContent = [globalIndex, wsIndex].filter(Boolean).join('\n');
-
-      // Always inject MEMORY.md index if it has content
-      if (indexContent.trim()) {
-        sections.push({ name: 'memory-index', text: `\n## Your Long-term Memory Index
-The following is your cross-session memory index. Entries marked [feedback] are behavioral guidance from the user and should be followed. If an index entry's description is not enough to make a judgment, call the recall tool to fetch the full content by keyword.
-<memory-index>
-${indexContent.trim()}
-</memory-index>`, cacheable: true });
-      }
-
-      // Memory orientation — slim version (v0.18.6).
-      //
-      // Detailed instructions on the 4 memory types, recall vs read_memory
-      // decision rules, private-memory write conventions, and conflict
-      // resolution all live in the tool descriptions of update_memory /
-      // recall / read_memory. Those descriptions only ship when the tools
-      // are actually registered (deferred + keyword-prefetched), so we
-      // don't pay the ~3k token cost on every turn — only when the user
-      // genuinely asks Abu to remember or recall something.
-      //
-      // What stays here: the two facts the model needs to read every turn
-      // to make sense of the system prompt (where the index lives, where
-      // the relevant content lives, what 🔒 means).
-      sections.push({ name: 'memory-mgmt', text: `\n## Memory System (overview)
+    const index = await memoryIndexSection(workspacePath);
+    if (index) sections.push(index);
+    sections.push({ name: 'memory-mgmt', text: `\n## Memory System (overview)
 
 - Your long-term memory index is in the <memory-index> section above; full content of relevant memories auto-injected each turn is in <relevant-memories> (later in this prompt). If you can answer from those two sections, do so directly without calling any tools.
 - Index entries ending with 🔒 are private memories and will not be auto-injected. Fetch them with read_memory only when the user explicitly asks; only quote the necessary parts in your reply — do not repeat them in unrelated messages later.
 - If the user says "remember this", save it immediately; if they say "forget it / stop remembering", find the entry and delete it. For how to write memories, when to use recall vs read_memory, and how to handle conflicts → see each memory tool's description.
 - Use report_plan for progress within the current conversation — do not store it in memory. Project rules (.abu/ABU.md) are maintained by the user; do not modify them with update_memory.`, cacheable: true });
-    } catch (err) {
-      console.warn('Failed to load memories:', err);
-    }
-
     // Computer use guidance — only inject when the user has the feature
     // enabled. Saves ~1k tokens for the vast majority of turns where the
     // user isn't doing GUI automation. When the feature *is* enabled, the

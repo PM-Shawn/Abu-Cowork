@@ -5151,6 +5151,7 @@ export interface TranslationDict {
     };
     // recall / read_memory
     recall: {
+      memoryReadFailed: string;
       /** Restraint note appended to private memory content. */
       privateMemoryNote: string;
       /** Suffix on a private-memory recall line. */

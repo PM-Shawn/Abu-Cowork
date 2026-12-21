@@ -4,7 +4,8 @@
  * The bundled `abu` program (`scripts/build-server.mjs` → `server/dist/abu.mjs`, with its worker
  * `server/dist/abu-worker.mjs`) runs as a daemon on loopback with no connection service. Task
  * environments use Docker with the runc runtime (Docker Desktop on macOS) and the image
- * `abu-task:e2e` (tests/e2e/cloud/task-image.Dockerfile), and the desktop pairs through
+ * `abu-task:e2e` (tests/e2e/cloud/task-image.Dockerfile), stdio connectors run in
+ * `abu-connector:e2e` (tests/e2e/cloud/connector-image.Dockerfile), and the desktop pairs through
  * 「使用自己的地址」. The worker runs on this computer, so it reaches the loopback model of a spec.
  *
  * The daemon reads these variables (server/src/daemon/main.ts, server/src/env/select.ts):
@@ -32,6 +33,7 @@ const CHAT_PLACEHOLDER = '想让阿布帮你做点什么？';
 /** The environment image the daemon creates task environments from: `abu-task:e2e`. */
 const ENV_IMAGE_VERSION = 'e2e';
 const TASK_IMAGE_DOCKERFILE = path.join('tests', 'e2e', 'cloud', 'task-image.Dockerfile');
+const CONNECTOR_IMAGE_DOCKERFILE = path.join('tests', 'e2e', 'cloud', 'connector-image.Dockerfile');
 const run = promisify(execFile);
 
 /** Use the daemon's own wait transactions at a boundary between two published events. */
@@ -67,6 +69,25 @@ export function buildTaskImage(): void {
   execFileSync('docker', ['build', '--quiet', '-f', TASK_IMAGE_DOCKERFILE, '-t', `abu-task:${ENV_IMAGE_VERSION}`, '.'], {
     cwd: REPO_ROOT, stdio: 'ignore', timeout: 600_000,
   });
+}
+
+/**
+ * Builds the connector image the server starts stdio connectors in, with the spec connector
+ * report-connector.ts bundled to `/opt/abu-test/report-connector.mjs`.
+ */
+export async function buildConnectorImage(): Promise<void> {
+  const { build } = await import('esbuild');
+  const bundle = path.join(REPO_ROOT, '.agent', 'e2e-connector');
+  fs.rmSync(bundle, { recursive: true, force: true });
+  await build({
+    entryPoints: [path.join(REPO_ROOT, 'tests', 'e2e', 'cloud', 'report-connector.ts')],
+    outfile: path.join(bundle, 'report-connector.mjs'),
+    bundle: true, platform: 'node', format: 'esm', target: 'node24', logLevel: 'silent',
+  });
+  execFileSync('docker', [
+    'build', '--quiet', '-f', CONNECTOR_IMAGE_DOCKERFILE, '--build-context', `connector=${bundle}`,
+    '-t', `abu-connector:${ENV_IMAGE_VERSION}`, '.',
+  ], { cwd: REPO_ROOT, stdio: 'ignore', timeout: 600_000 });
 }
 
 /** Docker must answer before the daemon starts: the daemon selects its environment driver at startup. */

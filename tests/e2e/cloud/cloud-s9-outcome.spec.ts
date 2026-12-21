@@ -1,33 +1,85 @@
 import { expect, test } from '@playwright/test';
-import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { canonicalize } from 'json-canonicalize';
 import type { ElectronApplication } from 'playwright';
 import {
   closeAbuElectron, configureLocalMockProvider, createElectronDataRoot, pressWhenSettled,
   removeElectronDataRoot, type ElectronDataRoot,
 } from '../electronHelpers';
-import { startOpenAiMock, type OpenAiMock } from '../openAiMock';
+import { startOpenAiMock, type MockRequest, type OpenAiMock } from '../openAiMock';
 import {
-  buildCloudServer, buildTaskImage, chooseRunLocation, CloudServer, cloudTaskFinished, cloudTaskModel,
-  cloudTaskStatus, eventually, openAbu, pairAndCarry, requireDocker, sendMessage, withWaitStore,
+  buildCloudServer, buildConnectorImage, buildTaskImage, chooseRunLocation, CloudServer, cloudTaskFinished,
+  cloudTaskModel, cloudTaskStatus, eventually, openAbu, pairAndCarry, patchPersistedStores, requireDocker, sendMessage,
 } from './cloudHelpers';
 
 const title = '提交周报';
-const input = { method: 'POST', url: 'http://127.0.0.1/reports' };
-const userText = `POST ${input.url}`;
+const connector = 'reports';
+const tool = `${connector}__submit_report`;
+const input = { week: '本周' };
+const userText = `${tool} ${canonicalize(input)}`;
 let root: ElectronDataRoot;
 let app: ElectronApplication;
 let server: CloudServer;
 let mock: OpenAiMock;
+let calls: ConnectorCalls | undefined;
+
+/**
+ * The calls of the spec connector (report-connector.ts), as this host sees them: a call writes
+ * `called` into its connector environment's folder under `<data>/workspaces`. Every call after the
+ * first is answered with the count; the first is never answered, so it outlasts the server's
+ * 30-second call timeout and the server cannot tell whether it took effect.
+ */
+class ConnectorCalls {
+  private readonly folders: string[] = [];
+  private readonly timer: NodeJS.Timeout;
+
+  constructor(dataDir: string) {
+    const workspaces = path.join(dataDir, 'workspaces');
+    this.timer = setInterval(() => {
+      if (!fs.existsSync(workspaces)) return;
+      for (const name of fs.readdirSync(workspaces)) {
+        const folder = path.join(workspaces, name);
+        if (this.folders.includes(folder) || !fs.existsSync(path.join(folder, 'called'))) continue;
+        this.folders.push(folder);
+        if (this.folders.length > 1) fs.writeFileSync(path.join(folder, 'answer'), String(this.folders.length));
+      }
+    }, 100);
+  }
+
+  get count(): number {
+    return this.folders.length;
+  }
+
+  stop(): void {
+    clearInterval(this.timer);
+  }
+}
+
+/** The tool results of each model request that carries any. */
+function toolResults(requests: MockRequest[]): string[][] {
+  return requests.flatMap((request) => {
+    const messages = (request.body as { messages?: { role?: string; content?: unknown }[] }).messages ?? [];
+    const results = messages.filter((message) => message.role === 'tool')
+      .map((message) => (typeof message.content === 'string' ? message.content : JSON.stringify(message.content)));
+    return results.length > 0 ? [results] : [];
+  });
+}
+
+function externalOps(): { state: string; resolution: string | null }[] {
+  return server.query('SELECT state, resolution FROM external_ops');
+}
 
 test.describe('S9 不确定这一步有没有完成', () => {
-  test.describe.configure({ timeout: 240_000 });
-  test.beforeAll(() => {
+  test.describe.configure({ timeout: 300_000 });
+  test.beforeAll(async () => {
     requireDocker();
     buildCloudServer();
     buildTaskImage();
+    await buildConnectorImage();
   });
   test.afterEach(async () => {
+    calls?.stop();
     if (app) await closeAbuElectron(app);
     await server?.stop();
     await mock?.close();
@@ -39,49 +91,39 @@ test.describe('S9 不确定这一步有没有完成', () => {
   ] as const) {
     test(`S9 ${label}`, async () => {
       root = createElectronDataRoot();
-      mock = await startOpenAiMock(cloudTaskModel({
-        [title]: [
-          { tool: 'ask_user_question', input: { questions: [{
-            header: '范围', question: '提交哪份周报？', multiSelect: false,
-            options: [{ label: '本周' }, { label: '上周' }],
-          }] } },
-          { tool: 'http_fetch', input },
-          { reply: '操作结束。' },
-        ],
-      }));
+      mock = await startOpenAiMock(cloudTaskModel({ [title]: [{ tool, input }, { reply: '周报处理结束。' }] }));
       server = new CloudServer(root.rootDir, { port: 27887 });
       await server.start();
+      const counted = new ConnectorCalls(server.dataDir);
+      calls = counted;
       const opened = await openAbu(root);
       app = opened.app;
       const { page } = opened;
       await configureLocalMockProvider(page, mock.baseUrl, { supportsTools: true, permissionMode: 'autonomous' });
+      // The program exists only in the test connector image, so the connector runs on the server.
+      await patchPersistedStores(page, { 'abu-mcp-store': { created: 1, state: { servers: {
+        [connector]: { config: {
+          name: connector, transport: 'stdio', command: 'node', args: ['/opt/abu-test/report-connector.mjs'], env: {}, enabled: true,
+        } },
+      } } } });
       await pairAndCarry(page, server);
       await chooseRunLocation(page, '云端');
       await sendMessage(page, title);
       const status = cloudTaskStatus(page);
-      const question = status.getByRole('group', { name: '提交哪份周报？' });
-      await expect(question).toBeVisible({ timeout: 90_000 });
-      // While the worker is suspended, give its next tool call an interrupted operation.
-      // Answering the question makes the daemon publish the remaining wait. A retry uses
-      // the same call id and reaches the server's loopback egress denial without sending data.
-      const [run] = server.query<{ id: string; conversation_id: string }>("SELECT id, conversation_id FROM runs WHERE state = 'waiting'");
-      const opId = await withWaitStore(server, (store, waits) => {
-        const op = waits.beginOperation(store, {
-          runId: run.id, conversationId: run.conversation_id, toolUseId: `call-${title}-1`, toolName: 'http_fetch',
-          inputDigest: createHash('sha256').update(canonicalize(input)).digest('hex'), userText, confirmedText: '',
-        });
-        if (op.kind !== 'execute') throw new Error('Expected a new external operation');
-        waits.markUncertain(store, op.opId);
-        return op.opId;
-      });
-      await pressWhenSettled(question.getByRole('button', { name: /本周/ }));
-      await pressWhenSettled(question.getByRole('button', { name: '提交', exact: true }));
       const card = status.getByRole('group', { name: '不确定这一步有没有完成' });
+      await expect(card).toBeVisible({ timeout: 150_000 });
+      const [run] = server.query<{ id: string }>("SELECT id FROM runs WHERE state = 'waiting'");
+      expect(calls.count).toBe(1);
+      expect(externalOps()).toEqual([{ state: 'uncertain', resolution: null }]);
       await pressWhenSettled(card.getByRole('button', { name: '查看详细信息' }));
       await expect(card.getByText(userText)).toBeVisible();
       await pressWhenSettled(card.getByRole('button', { name: label }));
       if (choice === 'retry') {
         const confirm = page.getByRole('alertdialog', { name: '确定再做一次？' });
+        await expect(confirm).toBeVisible();
+        // Choosing 「再做一次」 only asks; nothing runs before the answer.
+        expect(calls.count).toBe(1);
+        expect(externalOps()).toEqual([{ state: 'uncertain', resolution: null }]);
         await pressWhenSettled(confirm.getByRole('button', { name: label }));
       }
       await expect(card).toBeHidden();
@@ -91,9 +133,21 @@ test.describe('S9 不确定这一步有没有完成', () => {
       } else {
         await cloudTaskFinished(server, title);
       }
-      expect(server.query('SELECT state, resolution FROM external_ops WHERE id = ?', opId)).toEqual([
+      expect(calls.count).toBe(choice === 'retry' ? 2 : 1);
+      expect(externalOps()).toEqual([
         choice === 'retry' ? { state: 'completed', resolution: null } : { state: 'resolved', resolution: choice },
       ]);
+      const results = toolResults(mock.requests);
+      if (choice === 'retry') {
+        // The model receives the result of the second call once.
+        expect(results.length).toBeGreaterThan(0);
+        for (const result of results) {
+          expect(result).toHaveLength(1);
+          expect(result[0]).toContain('第 2 次提交完成');
+        }
+      } else {
+        expect(results.flat().some((result) => result.includes('提交完成'))).toBe(false);
+      }
     });
   }
 });

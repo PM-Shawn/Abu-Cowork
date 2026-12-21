@@ -477,13 +477,27 @@ test.describe('S14 更新云端', () => {
     expect(duringRun.state).toBe('available');
     expect(fs.existsSync(path.join(server!.dataDir, 'update', `snapshot-${CURRENT_VERSION}`))).toBe(false);
 
-    // Once the running task finishes, automatic update proceeds without user intervention.
+    // Once the running task finishes, automatic update proceeds without user intervention. This
+    // computer has no update helper, so the switch fails and the server restores the pre-update
+    // snapshot at once; the update's records stay in the restored database.
     await waitForTaskFinished(server!, '自动更新等待的任务', TASK_TIMEOUT);
     await eventually(
-      () => fs.existsSync(path.join(server!.dataDir, 'update', `snapshot-${CURRENT_VERSION}`, 'abu.db')),
-      'automatic update starts once no task is running and takes the pre-update snapshot',
+      () => server!.query<{ state: string }>('SELECT state FROM updates ORDER BY rowid DESC LIMIT 1')[0]?.state === 'rolledBack',
+      'automatic update starts once no task is running and ends restored from its snapshot',
       TASK_TIMEOUT,
     );
+    const steps = server!.query<{ state: string; started_at: number }>(
+      'SELECT state, started_at FROM updates WHERE to_version = ? ORDER BY rowid', NEW_VERSION,
+    );
+    expect(steps.map((step) => step.state)).toEqual(['available', 'downloading', 'installing', 'rolledBack']);
+    const [ended] = server!.query<{ ended_at: number }>(
+      `SELECT r.ended_at FROM runs r JOIN conversations c ON c.id = r.conversation_id
+       WHERE c.title LIKE ? ORDER BY r.rowid DESC LIMIT 1`, '自动更新等待的任务%',
+    );
+    expect(steps[1].started_at).toBeGreaterThanOrEqual(ended.ended_at);
+    // Only the restore of `snapshot-<from>/abu.db` writes the rollback record, into the copy it restores.
+    const [rollback] = server!.query<{ value: string }>("SELECT value FROM settings WHERE key = 'lastRollback'");
+    expect(JSON.parse(rollback.value)).toMatchObject({ fromVersion: CURRENT_VERSION, toVersion: NEW_VERSION });
   });
 
   test('S14 Given a data snapshot is saved before updating, When the new version fails to start, Then the server automatically restores the previous version and reminds this computer', async () => {

@@ -40,11 +40,13 @@ export async function withWaitStore<T>(server: CloudServer, work: (
   waits: typeof import('../../../server/src/daemon/waits'),
 ) => T): Promise<T> {
   const { runnerImport } = await import('vite');
+  // The server source imports shared code through `@/`, as the server bundle resolves it.
+  const config = { configFile: false as const, resolve: { alias: [{ find: /^@\//, replacement: `${path.join(REPO_ROOT, 'src')}/` }] } };
   const { module: { openStore } } = await runnerImport<typeof import('../../../server/src/store/store')>(
-    path.join(REPO_ROOT, 'server/src/store/store.ts'), { configFile: false },
+    path.join(REPO_ROOT, 'server/src/store/store.ts'), config,
   );
   const { module: waits } = await runnerImport<typeof import('../../../server/src/daemon/waits')>(
-    path.join(REPO_ROOT, 'server/src/daemon/waits.ts'), { configFile: false },
+    path.join(REPO_ROOT, 'server/src/daemon/waits.ts'), config,
   );
   const store = openStore(path.join(server.dataDir, 'abu.db'));
   try {

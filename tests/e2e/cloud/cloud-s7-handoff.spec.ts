@@ -94,7 +94,8 @@ test.describe('S7 交给云端继续', () => {
       return plan;
     }));
     const main = page.getByRole('main');
-    const queued = main.getByTitle('已排队 · 阿布会在下轮读取');
+    // A message sent while the task runs here joins its next step, unless the conversation moves first.
+    const queued = main.locator('[data-delivery]');
     const resume = main.getByRole('button', { name: '继续队列', exact: true });
     const badge = page.getByTestId('conversation-location-badge');
     try {
@@ -106,6 +107,7 @@ test.describe('S7 交给云端继续', () => {
         await composer.press('Enter');
         await expect(queued.getByText(text, { exact: true })).toBeVisible();
       }
+      await expect(queued).toHaveText(['下一步加入再补一段总结', '下一步加入最后改一下标题']);
       await page.getByRole('button', { name: '这台电脑', exact: true }).click();
       await page.getByRole('menuitem', { name: '交给云端继续' }).click();
       await expect(page.getByTestId('handoff-waiting')).toContainText('做完这一步后交给云端');
@@ -116,12 +118,12 @@ test.describe('S7 交给云端继续', () => {
     await expect(main.getByText('正在补充周报内容')).toBeVisible({ timeout: TASK_TIMEOUT });
     await main.getByRole('button', { name: '停止', exact: true }).click();
     await eventually(() => serverRuns()[0]?.state === 'stopped', 'the first queued message stops on the server', TASK_TIMEOUT);
-    await expect(queued).toHaveText(['最后改一下标题']);
+    await expect(queued).toHaveText(['已暂停最后改一下标题']);
     await expect(resume).toHaveCount(0);
     await page.getByRole('button', { name: '云端', exact: true }).click();
     await page.getByRole('menuitem', { name: '移回这台电脑' }).click();
     await expect(badge).toHaveText('这台电脑', { timeout: TASK_TIMEOUT });
-    await expect(queued).toHaveText(['最后改一下标题']);
+    await expect(queued).toHaveText(['已暂停最后改一下标题']);
     await expect(shownMessages(page, '最后改一下标题')).toHaveCount(0);
     await resume.click();
     await expect(shownMessages(page, '标题改好了。')).toBeVisible({ timeout: TASK_TIMEOUT });

@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { afterEach, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createProjectHost } from '../../../electron/projectHost.cjs';
 import { createLibraryTransfers, createLibraryWatcher } from '../../../electron/cloud/libraryWatcher.cjs';
@@ -66,13 +66,24 @@ it.each(['upgrade', 'known-empty', 'late', 'edited', 'private'] as const)('keeps
       const root = join(store.dataDir, label, '.abu');
       mkdirSync(dirname(join(root, source)), { recursive: true });
       writeFileSync(join(root, source), content);
+      const lastCopies = ['memory/last-' + label + '.md', 'skills/last-' + label + '/SKILL.md'];
+      const legacy = join(root, 'projects', sanitizePath(workspace));
+      if (when === 'known-empty') {
+        for (const path of lastCopies) {
+          mkdirSync(dirname(join(legacy, path)), { recursive: true });
+          writeFileSync(join(legacy, path), content + label);
+        }
+      }
       const journal = createLibraryTransfers(root);
       const host = createProjectHost({ home: dirname(root), onCopies: journal.record, now: clock,
         onTransfer: (item: LibraryTransfer) => journal.record([item]) });
       await host.start(when === 'upgrade' ? [workspace] : []);
       await host.prepare(workspace);
       const personal = 'projects/' + key + '/memory/' + label + '.md';
-      if (when === 'known-empty') writeFileSync(join(root, personal), content + label);
+      if (when === 'known-empty') {
+        for (const path of lastCopies) rmSync(join(legacy, path));
+        writeFileSync(join(root, personal), content + label);
+      }
       if (label === 'second' && (when === 'upgrade' || when === 'late')) {
         const raw = readFileSync(join(root, copy), 'utf8');
         const entry = parseMemoryEntry(raw);
@@ -117,6 +128,12 @@ it.each(['upgrade', 'known-empty', 'late', 'edited', 'private'] as const)('keeps
         expect(readFileSync(join(remote, personal), 'utf8')).toBe(content + label);
         expect(readFileSync(join(remote, source), 'utf8')).toBe(content);
         expect(existsSync(join(remote, copy))).toBe(false);
+        for (const path of lastCopies) {
+          for (const base of [root, remote]) {
+            expect(readFileSync(join(base, 'projects', key, path), 'utf8')).toBe(content + label);
+          }
+        }
+        expect(library.pull(deviceId, null).changes.some(change => change.deleted)).toBe(false);
         return;
       }
       if (edit || label === 'second') {

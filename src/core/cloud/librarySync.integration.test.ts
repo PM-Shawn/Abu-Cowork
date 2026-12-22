@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { expect, it } from 'vitest';
 import { createLibraryTransfers, createLibraryWatcher } from '../../../electron/cloud/libraryWatcher.cjs';
@@ -11,6 +11,112 @@ import { sanitizePath } from '../memdir/legacyProjectKey';
 import { memoryIdentity, memoryHash, privateFilename } from '../memdir/privateMemory';
 import { createLibrarySync, newLibraryState } from './librarySync';
 import type { LibraryTransfer } from './librarySync';
+
+it.each(['missing originals', 'missing folder', 'edited originals', 'same server files', 'different server files'] as const)(
+  'synchronizes a released project twice with %s', async scenario => {
+    const fixture = testStore();
+    try {
+      const { store, clock } = fixture;
+      const transfers = new TransferRegistry(clock);
+      const library = createLibrary(store, transfers, () => 0);
+      await library.start();
+      const workspace = '/work/工资';
+      const folder = sanitizePath(workspace);
+      const key = projectKey(workspace);
+      const source = 'projects/' + folder + '/';
+      const project = 'projects/' + key + '/';
+      library.exchange([{ key: projectKey('/work/合同'), folder, owns: true }, { key, folder, owns: false }], []);
+      const root = join(store.dataDir, 'second/.abu');
+      const remote = join(store.dataDir, 'home/.abu');
+      const entries = [
+        ['memory/note.md', '---\nname: note\n---\n\nsaved'],
+        ['skills/sample/SKILL.md', 'sample'],
+        ['skills/sample/scripts/run', 'script'],
+      ] as const;
+      const serverFiles = scenario === 'same server files' || scenario === 'different server files';
+      const suffix = scenario === 'different server files' ? ' server edit' : '';
+      for (const [path, value] of entries) {
+        mkdirSync(dirname(join(root, source + path)), { recursive: true });
+        writeFileSync(join(root, source + path), value);
+        if (serverFiles) {
+          mkdirSync(dirname(join(remote, project + path)), { recursive: true });
+          writeFileSync(join(remote, project + path), value + suffix);
+        }
+      }
+      const watcher = createLibraryWatcher(root);
+      const journal = createLibraryTransfers(root);
+      const host = createProjectHost({ home: dirname(root), onCopies: journal.record, now: clock });
+      await host.start([workspace]);
+      if (scenario === 'missing originals') {
+        rmSync(join(root, source + entries[0][0]));
+        rmSync(join(root, source + 'skills/sample'), { recursive: true });
+      } else if (scenario === 'missing folder') {
+        rmSync(join(root, source), { recursive: true });
+      } else if (scenario === 'edited originals') {
+        for (const [path, value] of entries) writeFileSync(join(root, source + path), value + ' legacy edit');
+      }
+      const state = newLibraryState([]);
+      if (serverFiles) {
+        library.scan();
+        state.cursor = library.pull('second', null).cursor;
+        expect(state.cursor).not.toBeNull();
+        // The previous scan already consumed the copy events. Only detaching can reset this cursor.
+        state.files = watcher.snapshot();
+        state.transferred = journal.since(0).length;
+      }
+      let serial = 0;
+      const applied: string[] = [];
+      const sent: string[] = [];
+      const sync = createLibrarySync('second', clock, {
+        snapshot: async offset => ({ files: watcher.snapshot(), transfers: journal.since(offset), projects: await host.projectAssignments() }),
+        exchange: async (projects, origins) => library.exchange(projects, origins),
+        assignments: (projects, folders) => host.acceptAssignments(projects, folders),
+        apply: async (change, _header, expected) => {
+          if (change.deleted) throw new Error('Unexpected remote deletion');
+          applied.push(change.path);
+          return watcher.apply(change.path, readFileSync(join(remote, change.path)), change.sha256, expected);
+        },
+        upload: async file => {
+          const id = 'file-' + ++serial;
+          writeFileSync(join(store.dataDir, id), readFileSync(join(root, file.path)));
+          transfers.offerFinishedUpload('second', id, store.dataDir, file);
+          return id;
+        },
+        pull: async since => {
+          if (serverFiles && !applied.length) {
+            expect(since).toBeNull();
+            for (const [path] of entries) expect(existsSync(join(root, project + path))).toBe(false);
+          }
+          return library.pull('second', since);
+        },
+        push: async changes => {
+          for (const change of changes) {
+            expect(change.deleted).toBe(false);
+            sent.push(change.path);
+            expect(library.apply('second', change).status).not.toBe('failed');
+          }
+          return { ok: true, versions: library.versions(changes) };
+        },
+        save: next => Object.assign(state, next),
+      }, state);
+      const paths = entries.map(([path]) => project + path).sort();
+      for (let i = 0; i < 2; i++) {
+        await sync.synchronize();
+        await host.prepare(workspace);
+        for (const base of [root, remote]) {
+          for (const [path, value] of entries) expect(readFileSync(join(base, project + path), 'utf8')).toBe(value + suffix);
+        }
+        expect(applied.slice().sort()).toEqual(serverFiles ? paths : []);
+        expect(sent.filter(path => path.startsWith(project)).sort()).toEqual(serverFiles ? [] : paths);
+        expect(journal.since(0).some((item: LibraryTransfer) => item.deleted)).toBe(false);
+        expect(state.origins).toEqual([]);
+        expect(library.pull('second', null).changes.some(change => change.deleted)).toBe(false);
+      }
+    } finally {
+      fixture.dispose();
+    }
+  },
+);
 
 it('reconciles opposite offline assignments in one sync without publishing removals or stale origins', async () => {
   const fixture = testStore();

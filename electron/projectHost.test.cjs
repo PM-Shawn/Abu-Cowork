@@ -68,6 +68,153 @@ test('waits for a shared decision before assigning a downloaded legacy directory
 const assignments = owns => [{ key: projectKey(a), folder: sanitizePath(a), owns: true },
   { key: projectKey(b), folder: sanitizePath(b), owns }];
 
+for (const scenario of ['missing originals', 'missing folder', 'edited originals', 'linked folder',
+  'linked originals', 'unreadable originals', 'replaced during release', 'interrupted release']) {
+  test('keeps the last memory and entire skill on reassignment: ' + scenario, async t => {
+    const { host, old, dir, home } = fixture(t);
+    const root = dir(b);
+    const transfers = [];
+    const options = { now: () => 500, onCopies: batch => transfers.push(...batch) };
+    let h = host({ ...options, checkpoint(stage, target) {
+      if (scenario === 'replaced during release' && stage === 'assignmentChecked') {
+        if (target === path.join(root, note)) fs.unlinkSync(path.join(old, note));
+        if (target === path.join(root, skill)) put(old, script, 'replacement');
+      }
+      if (scenario === 'interrupted release' && stage === 'assignmentRemoved' && target === path.join(root, draft)) {
+        throw new Error('stop');
+      }
+    } });
+    await h.start([b]);
+    if (scenario === 'missing originals' || scenario === 'interrupted release') {
+      fs.unlinkSync(path.join(old, note));
+      fs.rmSync(path.join(old, skill), { recursive: true });
+    } else if (scenario === 'missing folder') {
+      fs.rmSync(old, { recursive: true });
+    } else if (scenario === 'edited originals') {
+      put(old, note, memory('legacy edit'));
+      put(old, script, 'legacy script');
+    } else if (scenario === 'linked folder') {
+      const outside = path.join(home, 'outside');
+      fs.renameSync(old, outside);
+      fs.symlinkSync(outside, old, 'junction');
+    } else if (scenario === 'linked originals') {
+      for (const file of [note, script]) {
+        const outside = path.join(home, path.basename(file));
+        fs.renameSync(path.join(old, file), outside);
+        fs.symlinkSync(outside, path.join(old, file));
+      }
+    } else if (scenario === 'unreadable originals') {
+      const lstat = fs.lstatSync;
+      t.mock.method(fs, 'lstatSync', (file, ...args) => {
+        if (file === path.join(old, note) || file === path.join(old, script)) {
+          throw Object.assign(new Error('Permission denied'), { code: 'EACCES' });
+        }
+        return lstat(file, ...args);
+      });
+    }
+    const originalState = () => {
+      if (!fs.existsSync(old)) return null;
+      return fs.lstatSync(old).isSymbolicLink() ? fs.readlinkSync(old) : hashes(old);
+    };
+    const before = originalState();
+    const apply = () => h.acceptAssignments(assignments(false), []);
+    if (scenario === 'interrupted release') {
+      await assert.rejects(apply(), /stop/);
+      assert.deepEqual(originalState(), before);
+      h = host(options);
+      await h.start([]);
+    } else {
+      await apply();
+      if (scenario !== 'replaced during release') assert.deepEqual(originalState(), before);
+    }
+    t.mock.restoreAll();
+    await h.prepare(b);
+    assert.deepEqual([has(root, note), has(root, skill)], [true, true]);
+    assert.equal(read(root, note), memory('saved'));
+    assert.equal(read(root, script), 'run');
+    assert.equal(read(root, skill + '/SKILL.md'), 'skill');
+    assert.ok(read(root, index).includes('note.md'));
+    assert.deepEqual(JSON.parse(read(root, manifest)), { workspacePath: b, source: null, files: [] });
+    assert.ok(!transfers.some(item => item.deleted));
+    const state = hashes(root);
+    h = host(options);
+    await h.start([b]);
+    const original = originalState();
+    await apply();
+    await h.requireReady();
+    assert.deepEqual(hashes(root), state);
+    assert.ok(!transfers.some(item => item.deleted));
+    const confirmed = [await h.memory('memory_snapshot', { workspacePath: b, filename: 'note.md' })];
+    await h.memory('memory_save', { workspacePath: b, filename: 'new.md', content: '---\nname: new\ntype: project\n---\nnew' });
+    assert.ok(has(root, 'memory/new.md'));
+    await h.delete({ workspacePath: b, target: note, confirmed });
+    await h.delete({ workspacePath: b, target: skill });
+    assert.deepEqual(originalState(), original);
+  });
+}
+
+test('compares live originals by their recorded paths and ignores access updates on either side', async t => {
+  const { host, old, dir } = fixture(t);
+  put(dir(b), note, memory('mine'));
+  const h = host();
+  await h.start([b]);
+  const copy = JSON.parse(read(dir(b), manifest)).files.find(file => file.sourcePath === note);
+  const accessed = count => memory('saved').replace('private: false', 'private: false\naccessCount: ' + count + '\nupdated: 123');
+  put(old, note, accessed(1));
+  put(dir(b), copy.path, accessed(2));
+  await h.acceptAssignments(assignments(false), []);
+  assert.equal(has(dir(b), copy.path), false);
+  assert.equal(read(dir(b), note), memory('mine'));
+  assert.equal(read(old, note), accessed(1));
+});
+
+test('keeps a local memory with unreadable text without blocking reassignment', async t => {
+  const { host, old, dir } = fixture(t);
+  const h = host();
+  await h.start([b]);
+  const bytes = Buffer.from([0xff, 0xfe]);
+  put(dir(b), note, bytes);
+  await h.acceptAssignments(assignments(false), []);
+  await h.prepare(b);
+  assert.deepEqual(fs.readFileSync(path.join(dir(b), note)), bytes);
+  assert.equal(read(old, note), memory('saved'));
+});
+
+for (const changed of ['original', 'copy']) {
+  test('preserves a multiline description when only its continuation differs in the ' + changed, async t => {
+    const { host, old, dir } = fixture(t);
+    const h = host();
+    const raw = '---\nname: note\ndescription: line1\nline2\n---\ntext';
+    const edited = raw.replace('line2', 'line3');
+    put(old, note, raw);
+    await h.start([b]);
+    put(changed === 'copy' ? dir(b) : old, note, edited);
+    await h.acceptAssignments(assignments(false), []);
+    await h.prepare(b);
+    assert.equal(read(dir(b), note), changed === 'copy' ? edited : raw);
+    assert.equal(read(old, note), changed === 'original' ? edited : raw);
+  });
+}
+
+test('keeps imported skill and memory names when their actual originals change', async t => {
+  const { host, old, dir } = fixture(t);
+  const h = host();
+  await h.start([a]);
+  await h.prepare(b);
+  put(dir(b), note, memory('mine'));
+  put(dir(b), skill + '/SKILL.md', 'mine');
+  await h.acceptAssignments(assignments(true), [], 'first');
+  const files = JSON.parse(read(dir(b), manifest)).files;
+  const imported = files.find(file => file.sourcePath === script).path;
+  const saved = files.find(file => file.sourcePath === note).path;
+  put(old, note, memory('new'));
+  fs.mkdirSync(path.join(old, skill, 'added'));
+  await h.acceptAssignments(assignments(false), [], 'second');
+  assert.deepEqual([has(dir(b), saved), has(dir(b), imported)], [true, true]);
+  assert.equal(read(dir(b), saved), memory('saved'));
+  assert.equal(read(dir(b), imported), 'run');
+});
+
 for (const interrupt of [null, 'memory', 'skills']) {
   test('releases only intact copies and detaches edits after an assignment change, interrupt=' + interrupt, async t => {
     const { host, old, dir } = fixture(t);

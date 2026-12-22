@@ -2,8 +2,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { verifyConfirmation, identity, markImported } = require('./memoryFiles.cjs');
-const { privateFilename, isPrivateFilename, memoryHash, memorySyncHash } = require('./generated/projectRuntime.cjs');
-const { RECORD, SKILL_IMPORT, checked, stat, writeAtomic, inventory, digest, copyVerified, isMemory, readEntry,
+const { privateFilename, isPrivateFilename, memoryHash, memorySyncHash, parseMemoryEntry } = require('./generated/projectRuntime.cjs');
+const { RECORD, SKILL_IMPORT, checked, stat, writeAtomic, inventory, digest, copyVerified, isMemory, readEntry, readRegular,
   memoryContentHash, withAccessHistory, rebuildIndex } = require('./projectFiles.cjs');
 
 const under = (file, dir) => file === dir || file.startsWith(dir + '/');
@@ -54,10 +54,59 @@ function matches(files, previous, unit) {
     !file.skipped && files.get(file.path)?.sha256 === file.sha256);
 }
 
+function sameTree(root, tree) {
+  return [...tree.directories, ...tree.files.values()].every(({ path: relative, info }) => {
+    const latest = stat(checked(root, relative));
+    return latest && latest.dev === info.dev && latest.ino === info.ino && latest.ctimeMs === info.ctimeMs;
+  });
+}
+
+// An unavailable original cannot justify removing a copy.
+async function readOriginal(projects, source, relative) {
+  try {
+    const root = checked(projects, source);
+    if (!stat(root)?.isDirectory()) return null;
+    const target = checked(root, relative);
+    if (isMemory(relative)) return stat(target)?.isFile() ? await readRegular(target) : null;
+    return stat(target)?.isDirectory() ? await inventory(root, true, relative) : null;
+  } catch (error) {
+    console.warn('[projects] Keeping a project copy: its legacy original cannot be read', error?.name, error?.code);
+    return null;
+  }
+}
+
+function originalUnchanged(projects, source, relative, before) {
+  try {
+    const root = checked(projects, source);
+    return isMemory(relative) ? identity(checked(root, relative)) === before.identity : sameTree(root, before);
+  } catch (error) {
+    console.warn('[projects] Keeping a project copy: its legacy original cannot be checked again', error?.name, error?.code);
+    return false;
+  }
+}
+
+// Keep literal continuation lines in legacy descriptions when comparing access-only changes.
+function withoutAccess(entry) {
+  const { accessCount, updated } = entry.positions;
+  return entry.raw.split('\n').filter((_, line) => line !== accessCount && line !== updated).join('\n');
+}
+
+async function sameMemory(root, file, source) {
+  const localHash = await digest(checked(root, file.path));
+  const sourceHash = memoryHash(source.raw);
+  if (localHash === file.sha256 && sourceHash === file.sha256) return true;
+  const local = await readEntry(root, file.path);
+  const legacy = parseMemoryEntry(source.raw);
+  if (local.status !== 'present' || legacy.status !== 'present') return false;
+  const hash = memorySyncHash(local);
+  // For older manifests one exact match must still establish the copied version.
+  return hash === memorySyncHash(legacy) && withoutAccess(local) === withoutAccess(legacy) &&
+    (localHash === file.sha256 || sourceHash === file.sha256 || hash === file.syncHash);
+}
+
 async function releaseCopies(projects, key, record, checkpoint) {
   const root = checked(projects, key);
   if (record.skillUpdate) await finishSkillUpdate(root, record, checkpoint, RECORD);
-  const old = legacyRoot(projects, record.source);
   const skills = new Map();
   for (const file of record.files) {
     if (file.path.startsWith('skills/')) {
@@ -69,19 +118,14 @@ async function releaseCopies(projects, key, record, checkpoint) {
     if (!isMemory(file.path) || file.skipped) continue;
     const target = checked(root, file.path);
     if (!stat(target)?.isFile()) continue;
+    const relative = original(file);
+    const source = await readOriginal(projects, record.source, relative);
+    if (!source) continue;
     const id = identity(target);
-    if (await digest(target) !== file.sha256) {
-      let expected = file.syncHash;
-      // Older manifests only stored the exact digest of the source.
-      if (!expected && old) {
-        const source = await readEntry(old, original(file));
-        if (source.status === 'present' && memoryHash(source.raw) === file.sha256) expected = memorySyncHash(source);
-      }
-      const current = await readEntry(root, file.path);
-      if (current.status !== 'present' || memorySyncHash(current) !== expected) continue;
-    }
+    if (!await sameMemory(root, file, source)) continue;
     checkpoint('assignmentChecked', target);
-    if (!stat(checked(root, file.path))?.isFile() || id !== identity(target)) continue;
+    if (!originalUnchanged(projects, record.source, relative, source)
+      || !stat(checked(root, file.path))?.isFile() || id !== identity(target)) continue;
     console.warn('[projects] Removing an unchanged memory copy after project assignment');
     fs.unlinkSync(target);
     checkpoint('assignmentRemoved', target);
@@ -94,17 +138,18 @@ async function releaseCopies(projects, key, record, checkpoint) {
     if (!stat(target)?.isDirectory() || files.some(file => file.path === unit || file.skipped)) continue;
     const dest = checked(stage, unit);
     await fs.promises.mkdir(path.dirname(dest), { recursive: true });
-    checkpoint('assignmentChecked', target);
     const current = await inventory(root, true, unit);
     if (current.links.length || !matches(current.files, files, unit)) continue;
-    const entries = [...current.directories, ...current.files.values()];
+    const hash = targetDigest(current, unit);
     const tree = files.find(file => file.skillHash)?.skillHash;
-    if (tree ? targetDigest(current, unit) !== tree
+    if (tree ? hash !== tree
       : current.directories.some(dir => !files.some(file => under(file.path, dir.path)))) continue;
-    if (!entries.every(({ path: relative, info }) => {
-      const latest = stat(checked(root, relative));
-      return latest && latest.dev === info.dev && latest.ino === info.ino && latest.ctimeMs === info.ctimeMs;
-    })) continue;
+    const relative = skillRoot(original(files[0]));
+    if (files.some(file => skillRoot(original(file)) !== relative)) continue;
+    const source = await readOriginal(projects, record.source, relative);
+    if (!source || source.links.length || targetDigest(source, relative) !== hash) continue;
+    checkpoint('assignmentChecked', target);
+    if (!originalUnchanged(projects, record.source, relative, source) || !sameTree(root, current)) continue;
     console.warn('[projects] Removing an unchanged skill copy after project assignment');
     fs.renameSync(target, dest);
     checkpoint('assignmentRemoved', target);

@@ -174,7 +174,7 @@ export function startDeskApp(server: DeskServer, options: {
     },
   });
   const host = createTransferHost({
-    dataDir: options.appData, records, copies, picked, publisher, platform: options.platform ?? process.platform,
+    dataDir: options.appData, appDataDir: options.appData, records, copies, picked, publisher, platform: options.platform ?? process.platform,
     clock: () => 0, chooseFolder: options.chooseFolder ?? (async () => null),
     openBulk: async () => {
       const bulk = memoryBulk(server.transfers, server.session.device.deviceId);

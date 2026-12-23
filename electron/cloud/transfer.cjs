@@ -286,6 +286,7 @@ function createNativePublisher(createNativeFileSession) {
 /**
  * @param {{
  *   dataDir: string,
+ *   appDataDir: string,
  *   records: ReturnType<typeof import('./uploadRecords.cjs').createUploadRecords>,
  *   publisher: ReturnType<typeof import('./temporaryNames.cjs').recordStaging>,
  *   openBulk: (server: object) => Promise<{ openStream(): Promise<{ write(b: Uint8Array): Promise<void>, finish(): Promise<void>, read(n: number): Promise<Uint8Array | null> }>, closed(): Promise<{ code: number, reason: string } | null>, close(): Promise<void> }>,
@@ -301,7 +302,7 @@ function createNativePublisher(createNativeFileSession) {
  */
 function createTransferHost(options) {
   const {
-    dataDir, records, publisher, openBulk, pairedServerId, chooseFolder, copies, picked, platform = process.platform, scan = scanFolder,
+    dataDir, appDataDir, records, publisher, openBulk, pairedServerId, chooseFolder, copies, picked, platform = process.platform, scan = scanFolder,
     onScanProgress = () => {}, clock = () => performance.now(),
   } = options;
   const ABSENT = { kind: 'absent' };
@@ -567,6 +568,35 @@ function createTransferHost(options) {
     }
     await fs.rename(partial, final);
     return null;
+  }
+
+  /** Copies on their way into a conversation's folder, by their path. */
+  const keeping = new Map();
+
+  /**
+   * The path of a result file's copy in the folder of the conversation `localConversationId` of
+   * this computer, which goes when the conversation is deleted. Without a `header` only a copy
+   * already there is answered, else null; with one it is downloaded. Two requests for one copy
+   * share one download.
+   */
+  async function keepFile(server, request) {
+    const digest = sha256Of(request.sha256);
+    if (typeof request.name !== 'string' || request.name.includes('/')) throw hostError('invalid', 'Invalid file name');
+    const kept = path.join(appDataDir, 'conversations', conversationFolder(request.localConversationId), 'outputs', 'cloud', digest,
+      relativePath(request.name));
+    const underWay = keeping.get(kept);
+    if (underWay) await underWay;
+    else if (request.header === undefined) return (await checkedCopy(kept, digest)) ? kept : null;
+    else {
+      const work = overBulk(() => download(server, request.header, kept, digest));
+      keeping.set(kept, work);
+      try {
+        await work;
+      } finally {
+        keeping.delete(kept);
+      }
+    }
+    return kept;
   }
 
   /** Files the person picked to add to a cloud folder, by the token `cloudFolder.describe` gave. */
@@ -1249,6 +1279,7 @@ function createTransferHost(options) {
         return place(writeBackRoot(server, request), request, stagedPath(request.conversationId, request.sha256), turnOf(request));
       case 'writeBack.link': return placeLink(writeBackRoot(server, request), request, turnOf(request));
       case 'writeBack.remove': return withRemovals(() => remove(writeBackRoot(server, request), request, turnOf(request)));
+      case 'file.keep': return keepFile(server, request);
       case 'file.describe': return describeFile(request);
       case 'file.send': return overBulk(() => sendFile(server, request));
       case 'file.chooseFolder': {

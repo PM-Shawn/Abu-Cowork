@@ -49,7 +49,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
 const { abuAppDataDir } = require('./appEnv.cjs');
-const { projectLedger } = require('./generated/ledgerReader.cjs');
+const {
+  firstMessageText, likePattern, matchPhrase, projectLedger, searchableText, TRIGRAM_MIN_CHARS,
+} = require('./generated/ledgerReader.cjs');
 
 /** Sentinel returned when `cmd` isn't a catalog command. */
 const CATALOG_MISS = Symbol('catalog-dispatch-miss');
@@ -268,21 +270,6 @@ function ftsUpsertCore(db, convId, title, body, mayExist) {
 
 // ── Search (mirrors search_core / search_like_core) ────────────────────────
 
-function sanitizeMatchQuery(query) {
-  return `"${query.replace(/"/g, '""')}"`;
-}
-
-function escapeLikePattern(query) {
-  let out = '';
-  for (const c of query) {
-    if (c === '\\') out += '\\\\';
-    else if (c === '%') out += '\\%';
-    else if (c === '_') out += '\\_';
-    else out += c;
-  }
-  return out;
-}
-
 /** ASCII-only lowercasing, matching Rust's `to_ascii_lowercase()`. */
 function asciiLower(c) {
   return c.length === 1 && c >= 'A' && c <= 'Z' ? c.toLowerCase() : c;
@@ -334,7 +321,7 @@ function buildLikeSnippet(body, query) {
 }
 
 function searchLikeCore(db, query, limit) {
-  const pattern = `%${escapeLikePattern(query)}%`;
+  const pattern = likePattern(query);
   const rows = db
     .prepare(
       `SELECT f.conv_id, c.title, f.body
@@ -357,9 +344,9 @@ function searchCore(db, query, limit) {
   const trimmed = query.trim();
   const charCount = Array.from(trimmed).length;
   if (charCount === 0) return [];
-  if (charCount < 3) return searchLikeCore(db, trimmed, limit);
+  if (charCount < TRIGRAM_MIN_CHARS) return searchLikeCore(db, trimmed, limit);
 
-  const matchQuery = sanitizeMatchQuery(trimmed);
+  const matchQuery = matchPhrase(trimmed);
   const rows = db
     .prepare(
       `SELECT f.conv_id, c.title,
@@ -376,17 +363,6 @@ function searchCore(db, query, limit) {
 }
 
 // ── JSONL scan (mirrors scan_conversation_file) ────────────────────────────
-
-function extractTextFromContent(content) {
-  if (typeof content === 'string') return content;
-  if (Array.isArray(content)) {
-    for (const item of content) {
-      if (item && item.type === 'text' && typeof item.text === 'string') return item.text;
-    }
-    return '';
-  }
-  return '';
-}
 
 function stripAttachmentMarkers(input) {
   let result = '';
@@ -453,7 +429,7 @@ function scanConversationFile(jsonlPath) {
   let title = '';
   for (const v of deduped) {
     if (v.role === 'user') {
-      const text = extractTextFromContent(v.content);
+      const text = firstMessageText(v.content);
       if (text) {
         const derived = deriveTitle(text);
         if (derived) {
@@ -464,15 +440,7 @@ function scanConversationFile(jsonlPath) {
     }
   }
 
-  const bodyLines = [];
-  for (const v of deduped) {
-    if (v.isSystem === true) continue;
-    if (typeof v.id === 'string' && v.id.startsWith('compact-boundary-')) continue;
-    const role = typeof v.role === 'string' ? v.role : '';
-    const text = extractTextFromContent(v.content);
-    bodyLines.push(`${role}: ${text}`);
-  }
-  const body = bodyLines.join('\n');
+  const body = searchableText(deduped);
 
   return {
     title,

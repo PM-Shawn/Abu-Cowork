@@ -35,6 +35,8 @@ interface BaseHookEvent {
 /** Pre-tool call event — can block or modify */
 export interface PreToolCallEvent extends BaseHookEvent {
   type: 'preToolCall';
+  /** Identity of the call: a resumed run emits the same one for the same call. */
+  toolCallId?: string;
   toolName: string;
   toolInput: Record<string, unknown>;
   /** Live task signal for in-process hooks; reverse-RPC bridges reattach it by runId. */
@@ -57,6 +59,7 @@ export interface PreToolCallEvent extends BaseHookEvent {
 /** Post-tool call event — read-only inspection */
 export interface PostToolCallEvent extends BaseHookEvent {
   type: 'postToolCall';
+  toolCallId?: string;
   toolName: string;
   toolInput: Record<string, unknown>;
   /** Live task signal for in-process hooks; reverse-RPC bridges reattach it by runId. */

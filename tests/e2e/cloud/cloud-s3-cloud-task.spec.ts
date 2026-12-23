@@ -181,9 +181,10 @@ test.describe('S3 在云端开始任务', () => {
     expect(toolResultsOf('整理周报')).toContain('本周.md');
     // The write-back card and its undo action remain without a completion notice.
     const card = writeBackCard(page);
-    await expect(card.getByRole('button', { name: /^已编辑 周报\.md 云端新建 · 已同步到电脑/ })).toBeVisible({ timeout: TASK_TIMEOUT });
+    await expect(card.getByRole('button', { name: /^已编辑 周报\.md/ })).toBeVisible({ timeout: TASK_TIMEOUT });
+    await expect(card).not.toContainText('云端');
     await expect(card.getByRole('button', { name: '撤销', exact: true })).toBeVisible();
-    expect(await cloudTaskStatus(page).ariaSnapshot()).toBe(await card.ariaSnapshot());
+    await expect(cloudTaskStatus(page)).toBeEmpty();
   });
 
   test('S3 Given the task finished in the cloud, Then the conversation on this computer shows what Abu replied', async () => {

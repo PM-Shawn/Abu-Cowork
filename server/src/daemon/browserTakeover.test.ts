@@ -14,7 +14,7 @@ import * as storeModule from '../store/store';
 import { BrowserRelogin, registerBrowserReloginMethods, SIGN_IN_SESSION_MS } from './browserRelogin';
 import { newRequestId } from '../testing/linkFixture';
 import { removeAfterCommit } from './fileOps';
-import { registerHandoffMethods } from './handoff';
+import { pendingHandoff, registerHandoffMethods } from './handoff';
 import { PENDING_MIRROR_PREFIX } from './mirrors';
 import { ending, queueHead, queuePositions } from './queue';
 import { registerRunMethods, RunService } from './runs';
@@ -438,6 +438,70 @@ it('keeps the saved permissions when the worker holding a page for the person re
     expect(service.run(a)).toMatchObject({ state: 'running', error: null });
     expect(store.db.prepare("SELECT state, json_extract(detail,'$.reason') AS reason FROM approvals").all())
       .toEqual([{ state: 'cancelled', reason: 'pageClosed' }]);
+  }));
+
+it('answers the other experts of a run while its page waits for the person and for a slot, and nothing once the run is stopped', () =>
+  withBrowserHandoff(async ({ service, workers, enqueue, enterLogin, declineLogin }, _move, stop) => {
+    const a = enqueue('a');
+    await vi.waitUntil(() => workers[0]);
+    await workers[0].started;
+    const { handler } = workers[0];
+    const begin = (toolUseId: string) => handler.request('ops.begin',
+      { toolUseId, toolName: 'http_fetch', inputDigest: 'a'.repeat(64), userText: 'GET https://example.com' });
+    const waiting = Promise.allSettled([enterLogin(handler)]);
+    expect(service.run(a).state).toBe('waiting');
+    expect(await begin('while-waiting')).toMatchObject({ kind: 'execute' });
+    service.setUpdatePause(true);
+    declineLogin();
+    expect(service.run(a).state).toBe('queued');
+    expect(await begin('while-queued')).toMatchObject({ kind: 'execute' });
+    await stop('a');
+    await expect(begin('after-stop')).rejects.toThrow('The run has stopped');
+    await waiting;
+  }));
+
+it('goes on with an expert whose approval was answered while the page of another expert waited', () =>
+  waitingBrowserService(async ({ store, service, workers, enqueue, enterLogin, declineLogin }) => {
+    const a = enqueue('a');
+    await vi.waitUntil(() => workers[0]);
+    await workers[0].started;
+    const { handler } = workers[0];
+    const page = enterLogin(handler);
+    await handler.request('wait.enter', { kind: 'approval', toolUseId: 'cleanup', detail: { command: 'rm -f note.txt' } });
+    const approval = store.db.prepare("SELECT id,revision FROM approvals WHERE tool_use_id='cleanup'").get()!;
+    service.decideApproval({ approvalId: String(approval.id), revision: Number(approval.revision), allow: true, deviceId: null });
+    expect(service.run(a).state).toBe('waiting');
+    declineLogin();
+    await page;
+    expect(service.run(a).state).toBe('running');
+    await handler.request('run.settled', { stopReason: 'suspended', roundsUsed: 1 });
+    workers[0].exit();
+    await vi.waitUntil(() => workers[1]);
+    await workers[1].started;
+    expect(service.run(a).state).toBe('running');
+  }));
+
+it('moves a conversation whose page waits for the person once the other experts are at rest', () =>
+  withBrowserHandoff(async ({ store, service, workers, enqueue, enterLogin }, move) => {
+    const a = enqueue('a');
+    await vi.waitUntil(() => workers[0]);
+    await workers[0].started;
+    const { handler } = workers[0];
+    handler.notify('run.experts', { working: true });
+    const waiting = Promise.allSettled([enterLogin(handler)]);
+    const moved = move('a');
+    await vi.waitUntil(() => pendingHandoff(store, 'a'));
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(service.run(a).state).toBe('waiting');
+    expect(await handler.request('ops.begin', { toolUseId: 'while-moving', toolName: 'http_fetch', inputDigest: 'a'.repeat(64),
+      userText: 'GET https://example.com' })).toMatchObject({ kind: 'execute' });
+    handler.notify('run.experts', { working: false });
+    const cancel = await moved;
+    expect(service.run(a).state).toBe('stoppedForHandoff');
+    await cancel();
+    expect(service.run(a).state).toBe('waiting');
+    await service.halt();
+    await waiting;
   }));
 
 it('keeps a 3 GiB environment queued while a page waiting for the person holds 1 GiB, then starts the queue in order', () =>

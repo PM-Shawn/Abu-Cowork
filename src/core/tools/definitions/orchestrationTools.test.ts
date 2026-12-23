@@ -22,9 +22,9 @@ import {
   aggregateStructuredResults,
   aggregateSubagentTextResults,
   resolveBatchStopReason,
-  runAgentBatchTool,
   SUBAGENT_WALLCLOCK_TIMEOUT_MS,
-} from './orchestrationTools';
+} from '../../agent/agentBatch';
+import { runAgentBatchTool } from './orchestrationTools';
 import { SubagentResult } from '../../agent/subagentLoop';
 import { getLanguageSetting, setLanguage } from '@/i18n';
 import * as subagentRunner from '../../agent/subagentRunner';

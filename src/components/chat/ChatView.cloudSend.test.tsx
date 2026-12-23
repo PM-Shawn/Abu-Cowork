@@ -5,6 +5,7 @@ import { act, cleanup, fireEvent, render as renderBare, screen, waitFor, within 
 import type { ReactElement } from 'react';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import ChatView from './ChatView';
+import MessageGroup from './MessageGroup';
 import RightPanel from '@/components/panel/RightPanel';
 import { useRightPanelVisibility } from '@/components/panel/useRightPanelVisibility';
 import WindowTitleBar from '@/components/window/WindowTitleBar';
@@ -674,6 +675,23 @@ describe('ChatView cloud sends', () => {
       const exported = await transcriptForExport(useCloudTaskStore.getState().conversations.remote, new AbortController().signal);
       expect(exported?.messages).toBe(useChatStore.getState().conversations.remote.messages);
       fireEvent.click(screen.getByRole('button', { name: getI18n().chat.stop }));
+      expect(stop).toHaveBeenCalledWith(remote.id, expect.any(String));
+      expect(cancel).not.toHaveBeenCalled();
+    });
+
+    it('shows the experts of a batch at work on the server and stops the cloud task from its card', async () => {
+      const stop = vi.spyOn(cloudConnection, 'stopViewedTask').mockResolvedValue({ ok: true });
+      const cancel = vi.spyOn(useChatStore.getState(), 'cancelStreaming');
+      const batch = { id: 'batch', name: 'run_agent_batch', input: { concurrency: 1, tasks: [{ task: 'Check the north' }, { task: 'Check the south' }] } };
+      useCloudTaskStore.getState().setConversations([remote], cloudConnection.getSnapshot(), []);
+      // The transcript is virtualized and has no height here, so the turn is rendered by itself.
+      render(<MessageGroup conversationId={remote.id} cloudConversation cloudRunning isLastGroup
+        messages={[{ id: 'a', role: 'assistant', content: '', loopId: 'r', timestamp: 2, toolCalls: [batch] }]} />);
+      const t = getI18n();
+      const row = (label: string, status: string) => screen.getByRole('button', { name: format(t.batch.openTaskLabel, { label, status }) });
+      expect(row('Check the north', t.workspace.agentStatusRunning)).toBeVisible();
+      expect(row('Check the south', t.workspace.agentStatusQueued)).toBeVisible();
+      fireEvent.click(screen.getByRole('button', { name: t.batch.stopButton }));
       expect(stop).toHaveBeenCalledWith(remote.id, expect.any(String));
       expect(cancel).not.toHaveBeenCalled();
     });

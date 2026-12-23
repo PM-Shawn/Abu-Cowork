@@ -3,34 +3,29 @@ import { sendNotification, isPermissionGranted, requestPermission } from '@tauri
 import type { ToolDefinition } from '../../../types';
 import { searchMCPRegistry, installMCPServer, getRegistryEntry, ensureMCPServer, addCustomMCPServer, getEntryDescription, getEnvHint, getArgLabel } from '../../agent/mcpDiscovery';
 import { getSystemInfoData } from '../helpers/toolHelpers';
+import { formatSystemInfo, systemInfoSpec } from './runtimeInfoSpecs';
 import { TOOL_NAMES } from '../toolNames';
 import { getI18n, format } from '../../../i18n';
 import { useSettingsStore } from '../../../stores/settingsStore';
 import { requestCapabilitySetup } from '../../capabilityPlugins/setupBridge';
 
 export const getSystemInfoTool: ToolDefinition = {
-  name: TOOL_NAMES.GET_SYSTEM_INFO,
-  description: 'Get system environment information (home directory, desktop, documents, downloads, and other paths). Use when you first need to locate files. Returns the platform type and absolute paths to common directories.',
-  inputSchema: {
-    type: 'object',
-    properties: {},
-    required: [],
-  },
+  ...systemInfoSpec,
   execute: async () => {
     try {
       const info = await getSystemInfoData();
-      return `System Information:
-- Platform: ${info.platform}
-- Username: ${info.username}
-- Home Directory: ${info.home}
-- Desktop: ${info.desktop}
-- Documents: ${info.documents}
-- Downloads: ${info.downloads}`;
+      return formatSystemInfo([
+        ['Platform', info.platform],
+        ['Username', info.username],
+        ['Home Directory', info.home],
+        ['Desktop', info.desktop],
+        ['Documents', info.documents],
+        ['Downloads', info.downloads],
+      ]);
     } catch (err) {
       return `Error getting system info: ${err instanceof Error ? err.message : String(err)}`;
     }
   },
-  isConcurrencySafe: true,
 };
 
 // ============================================================

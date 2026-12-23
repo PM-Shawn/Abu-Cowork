@@ -18,6 +18,7 @@ import { decideApproval, enterWait, type BrowserHandoffKind } from '../waits';
 import { browserWaitChecks, inspectBrowserWait, screenContext } from './browserWait';
 import { createBrowserLoginHistory, createBrowserLoginState } from './browserLoginState';
 import { BrowserHandoffRequired, closingTakeoverWindows, type BrowserTakeover } from './browserTakeover';
+import type { ExpertWork } from './expertWork';
 import { actsOnPage, evaluateCloudBrowserAction } from './browserPolicy';
 import { confirmDialogSource, createNodeBrowserPage, targetClosed, type ConfirmedDialogSource, type FrameRow, type NodeBrowserPage, type NodeBrowserDialogOpening } from './nodeBrowserPage';
 import { isHighRiskUrl } from '../../../../abu-browser-shared/highRiskSites.mjs';
@@ -125,6 +126,8 @@ export async function createNodeBrowserHost(options: {
   env: EnvFiles;
   daemon: Pick<DaemonChannel, 'request'>;
   takeover: BrowserTakeover;
+  /** A worker that only signs a site in runs no experts. */
+  expertWork?: ExpertWork;
   config(): unknown;
   mode: PermissionMode;
   ceiling: RunPermissionCeiling | null;
@@ -562,10 +565,10 @@ export async function createNodeBrowserHost(options: {
     if ((await target.world.currentFrame()).url !== url || tab.resource.page.url() !== topUrl) {
       throw new RuntimeCapabilityFailure('The browser navigation changed');
     }
+    const wait = () => options.takeover.wait(tab.resource.page, kind, toolUseId,
+      { site, origin, targetId: target.nativeId }, { read: () => screenContext(tab.resource), navigating: () => tab.resource.navigating() });
     // Windows the takeover opened that have no tab yet close with it, as the ones it shows do.
-    const allowed = await closingTakeoverWindows(options.takeover.wait(tab.resource.page, kind, toolUseId,
-      { site, origin, targetId: target.nativeId }, { read: () => screenContext(tab.resource), navigating: () => tab.resource.navigating() }),
-    async () => {
+    const allowed = await closingTakeoverWindows(options.expertWork ? options.expertWork.withPerson(wait) : wait(), async () => {
       if (!options.signal.aborted && !tab.resource.page.isClosed()) await network.closeTakeoverWindows(tab.network.nativeId);
     }, tab.network.nativeId);
     if (!allowed) return { success: false, message: 'The person declined the browser step.' };

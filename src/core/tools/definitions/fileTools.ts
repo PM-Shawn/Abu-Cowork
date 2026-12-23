@@ -96,14 +96,13 @@ const MAX_TEXT_READ_SIZE = 256 * 1024; // 256 KB
 const DEFAULT_LINE_LIMIT = 2000;
 
 /**
- * read_file's own code. On the computer `fileRead/` wraps it: it reads the kinds of
- * file it knows (its index.ts lists them), sets the description and adds its own
- * parameters. A cloud task uses this definition as it is: its environment extracts
- * the text of a document, and its description says only what a cloud task can read.
+ * read_file's own code: text files, whole pictures and archives. `fileRead/` wraps it: it
+ * reads the kinds of file it knows (its index.ts lists them), sets the description the
+ * model gets and adds its own parameters.
  */
-export const baseReadFileTool: BaseReadFileTool = {
+const baseReadFileTool: BaseReadFileTool = {
   name: TOOL_NAMES.READ_FILE,
-  description: 'Read file contents. Supports text files, images (png/jpg/gif/webp — returns visual content), PDFs (text extraction), Office documents (.docx/.xlsx/.pptx — text extraction), and archives (.zip/.tar.gz — lists contents). Text files support offset (start line) and limit (line count) parameters for paginated reading.',
+  description: 'Read file contents. Supports text files, images (png/jpg/gif/webp — returns visual content), and archives (.zip/.tar.gz — lists contents). Text files support offset (start line) and limit (line count) parameters for paginated reading.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -185,12 +184,6 @@ async function readFileContent(input: Record<string, unknown>, context?: ReadFil
       }
 
       versionBefore = await fileVersionOf(filePath, io);
-
-      // --- PDF files in a cloud task: the environment extracts the text ---
-      if (ext === '.pdf' && files) {
-        const output = await files.runProcessor(filePath, 'pdftotext', [null, '-']);
-        return await documentText(output.code === 0 ? output.stdout : `Error reading PDF file: ${output.stderr}`);
-      }
 
       // --- Office documents: extract text via Python ---
       if (OFFICE_EXTENSIONS.has(ext)) {

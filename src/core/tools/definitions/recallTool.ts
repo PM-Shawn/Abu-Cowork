@@ -3,7 +3,7 @@ import { getI18n, format } from '@/i18n';
 import { catalogGetCount, catalogSearch, loadMessages, type SearchHit } from '../../session/conversationStorage';
 import { mayOpenPastConversations } from '../../permissions/imSenderTrust';
 import { createRecallTool, resolveDisplayCount, type ConversationText } from './recallSpecs';
-import { cleanSnippet, findConversation, keepIndexedHits, renderConversationPage, searchConversationHits } from './recallConversations';
+import { cleanSnippet, findConversation, keepIndexedHits, renderConversationPage, searchConversationHits, searchPhrases } from './recallConversations';
 import { matchConversations } from './recallRows';
 
 export { readMemoryTool } from './recallSpecs';
@@ -25,7 +25,6 @@ const conversationText: ConversationText = {
 
   async search(query, tokens, limit, askingConversationId) {
     const conversationIndex = useChatStore.getState().conversationIndex;
-    const phrases = [query, ...(tokens.length > 1 ? tokens.slice(0, 4) : [])];
     let failed = false;
     const strictSearch = async (q: string, l: number): Promise<SearchHit[]> => {
       try {
@@ -37,7 +36,7 @@ const conversationText: ConversationText = {
       }
     };
     const results = await Promise.all(
-      phrases.map((p) => searchConversationHits(p, conversationIndex, limit, askingConversationId, strictSearch)),
+      searchPhrases(query, tokens).map((p) => searchConversationHits(p, conversationIndex, limit, askingConversationId, strictSearch)),
     );
     const hits = keepIndexedHits(results.flat().map((r) => r.hit), conversationIndex, limit);
     return {

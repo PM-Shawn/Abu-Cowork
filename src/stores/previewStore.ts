@@ -85,7 +85,8 @@ export type WorkspaceTab = (
   // `lineRequest` counts the requests that named a line, so the same line asked for
   // again is a new request.
   // `keptCopyOf` is set when `filePath` is the copy Abu kept of a file that is no longer at
-  // its own path, and names that path; the preview of such a tab is read-only.
+  // its own path, or of a file a cloud task made, and names that path; the preview of such a
+  // tab is read-only.
   | { id: string; kind: 'preview'; filePath: string; line?: number; lineRequest?: number; keptCopyOf?: string; mediaRef?: MediaFileRef }
   // Agent views carry main's ownerKey; user-created tabs inherit the current conversation.
   | { id: string; kind: 'browser'; url: string }

@@ -2403,7 +2403,7 @@ describe('cloud task runtime', () => {
         }
         if (method === 'cloudFolders.list') return { items: [] };
         if (method === 'results.changes') {
-          return { revision: 1, changes: [{ kind: 'created', path: 'out.txt', size: 3, executable: false, newSha256: SHA('b') }], excluded: [] };
+          return { revision: 1, runId: 'run-1', changes: [{ kind: 'created', path: 'out.txt', size: 3, executable: false, newSha256: SHA('b') }], excluded: [] };
         }
         if (method === 'results.get') return { revision: 1, sha256: SHA('b'), size: 3, transferId: 't1', kind: 'writeBack', offset: 0 };
         if (method === 'results.applied') return { ok: true };
@@ -2419,7 +2419,9 @@ describe('cloud task runtime', () => {
       await vi.waitFor(() => expect(useCloudTaskStore.getState().writeBackTurns['local-1']).toHaveLength(1));
       expect(begun).toHaveLength(1);
       expect(begun[0]).toMatchObject({ conversationId: 'local-1', root: '/Users/demo/reports' });
-      expect(useCloudTaskStore.getState().writeBackTurns['local-1']![0]).toEqual({ loopId: begun[0]!.loopId, asideNames: {}, keptFiles: [], excluded: [] });
+      expect(useCloudTaskStore.getState().writeBackTurns['local-1']![0]).toEqual({
+        loopId: begun[0]!.loopId, runId: 'run-1', root: '/Users/demo/reports', asideNames: {}, keptFiles: [], excluded: [],
+      });
       // The main process keeps the overwritten files under the local conversation, for undo.
       expect(host.mock.calls.find(([action]) => action === 'writeBack.place')![1]).toMatchObject({
         conversationId: 'cloud-1', turnConversationId: 'local-1', loopId: begun[0]!.loopId,

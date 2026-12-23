@@ -17,6 +17,7 @@ import {
   localIdForCloud,
   showWriteBackInConversation,
   useCloudTaskStore,
+  type CloudConversationState,
   type CloudListEvent,
   type CloudRunEvent,
   type CloudGoal,
@@ -32,8 +33,9 @@ import { confirmDeletionUnderWay, deleteCopyOfDeleted } from './conversationDele
 import { RpcErrorCode, events } from '@abu/protocol';
 import type { z } from 'zod';
 import { CloudDisconnectedError, CloudRpcError, type CloudEvent, type PairedServer } from './client';
-import { isCloudAttachmentPath, messageWithAttachments, planCloudAttachments } from './attachments';
-import { addAttachmentsToCloudFolder, listCloudFolders } from './cloudFolders';
+import { messageWithAttachments, planCloudAttachments } from './attachments';
+import { addAttachmentsToCloudFolder, listCloudFolderFiles, listCloudFolders } from './cloudFolders';
+import { keepResultFile, resultFilesOf, saveCloudFile, type CloudResultFile } from './resultFiles';
 import { deviceOnlyConnectors } from './migrationManifest';
 import { finishMoveBack, keepCloudTaskConversation, moveUsesUpload } from './handoff';
 import { localConversationId, serverConversationId, useHandoffStore } from './handoffStore';
@@ -50,11 +52,10 @@ import {
   unfinishedUploads,
   type CloudTaskDeps,
 } from './uploadPlan';
-import { uploadBytes, type CloudTaskRequest, type FileChange, type UploadRecord } from './uploadRecords';
+import { uploadBytes, type CloudTaskRequest, type UploadRecord } from './uploadRecords';
 import {
   chooseSaveFolder,
   chooseWriteBackFolder,
-  saveResultFile,
   turnRecorder,
   watchCloudTasks,
   writeBack,
@@ -582,7 +583,7 @@ export async function pickAndWriteBackMissingFolder(connection: CloudConnection,
 }
 
 /** Save the selected results into one folder, checking each file through the same host operation. */
-export async function pickAndSaveResultFiles(connection: CloudConnection, localId: string, files: FileChange[], title: string): Promise<string[] | null> {
+export async function pickAndSaveResultFiles(connection: CloudConnection, localId: string, files: readonly CloudResultFile[], title: string): Promise<string[] | null> {
   const deps = createCloudTaskDeps(connection);
   if (!deps) throw new Error('No cloud server is paired');
   const cloudId = linkedCloudId(useCloudTaskStore.getState().links, localId, deps.serverId);
@@ -590,27 +591,39 @@ export async function pickAndSaveResultFiles(connection: CloudConnection, localI
   const picked = await chooseSaveFolder(deps, title);
   if (picked === null) return null;
   const saved: string[] = [];
-  for (const change of files) {
-    saved.push(await saveResultFile(deps, { conversationId: cloudId, change, folder: picked }));
-  }
+  for (const file of files) saved.push(await saveCloudFile(deps, cloudId, file, picked));
   return saved;
 }
 
 /**
- * A task without a folder of this computer — a new empty folder, or one that holds only the
- * attachments — offers its results to save to this computer.
+ * The path of the copy of a result file kept with the conversation `localId` for its preview.
+ * Null for one not kept yet while the server cannot be reached.
  */
-function offersResultFiles(item: { workspaceKind?: 'upload' | 'cloudFolder' | 'empty'; origin?: { path?: string } }): boolean {
-  return item.workspaceKind === 'empty' || (item.workspaceKind === 'upload' && !item.origin?.path);
+export async function keepCloudResultFile(connection: CloudConnection, localId: string, file: CloudResultFile): Promise<string | null> {
+  const deps = createCloudTaskDeps(connection);
+  if (!deps) throw new Error('No cloud server is paired');
+  const cloudId = linkedCloudId(useCloudTaskStore.getState().links, localId, deps.serverId);
+  if (!cloudId) throw new Error('This conversation has no cloud task');
+  return keepResultFile(deps, cloudId, localId, file, () => connection.getSnapshot().status === 'connected');
 }
 
-async function loadResultFiles(deps: CloudTaskDeps, localId: string, cloudId: string): Promise<void> {
-  if (linkedCloudId(useCloudTaskStore.getState().links, localId, deps.serverId) !== cloudId) return;
-  const { changes } = await deps.call('results.changes', { conversationId: cloudId });
+/**
+ * A task without a folder of this computer — a new empty folder, one that holds only the
+ * attachments, or a cloud folder — shows its files in its replies from the server.
+ */
+function offersResultFiles(item: Pick<CloudConversationState, 'workspaceKind' | 'origin'>): boolean {
+  return item.workspaceKind === 'empty' || item.workspaceKind === 'cloudFolder' || (item.workspaceKind === 'upload' && !item.origin?.path);
+}
+
+async function loadResultFiles(deps: CloudTaskDeps, localId: string, item: Pick<CloudConversationState, 'id' | 'workspaceKind' | 'cloudFolderId'>): Promise<void> {
+  if (linkedCloudId(useCloudTaskStore.getState().links, localId, deps.serverId) !== item.id) return;
+  const folderId = item.workspaceKind === 'cloudFolder' ? item.cloudFolderId : undefined;
+  const files = folderId === undefined
+    ? resultFilesOf((await deps.call('results.changes', { conversationId: item.id })).changes)
+    : (await listCloudFolderFiles(deps, folderId)).map(({ path, size, sha256, executable }) => ({ path, size, sha256, executable, folderId }));
   const current = useCloudTaskStore.getState();
-  if (linkedCloudId(current.links, localId, deps.serverId) !== cloudId) return;
-  current.setResultFiles(localId, changes.filter((change) =>
-    change.kind !== 'deleted' && change.linkTarget === undefined && !isCloudAttachmentPath(change.path)));
+  if (linkedCloudId(current.links, localId, deps.serverId) !== item.id) return;
+  current.setResultFiles(localId, files);
 }
 
 function subscribePowerResume(listener: () => void): () => void {
@@ -729,7 +742,7 @@ export function startCloudTaskWatch(
       if (link.serverId !== deps.serverId) continue;
       const item = store.conversations[link.cloudId];
       if (item && offersResultFiles(item) && item.status === 'finished') {
-        await loadResultFiles(deps, localId, link.cloudId).then(undefined, (error: unknown) => { failures.push(error); });
+        await loadResultFiles(deps, localId, item).then(undefined, (error: unknown) => { failures.push(error); });
       }
     }
 
@@ -956,7 +969,7 @@ export function startCloudTaskWatch(
       if (!current(snapshot)) return;
       const item = items.find((entry) => entry.id === payload.conversationId);
       if (!item) return;
-      if (offersResultFiles(item)) await loadResultFiles(deps, localId, item.id);
+      if (offersResultFiles(item)) await loadResultFiles(deps, localId, item);
       else if (item.origin?.deviceId === deps.deviceId && item.origin.path) {
         // A folder the person chose for the task (「选择存放位置」) takes the place of the one it was sent from.
         const chosen = await deps.host<string | null>('writeBack.folder', { serverId: deps.serverId, conversationId: item.id });

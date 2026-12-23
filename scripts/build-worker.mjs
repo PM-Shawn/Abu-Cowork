@@ -50,13 +50,15 @@ const packages = new Set([
   // Extract article text from HTML, including DOM, selector and CSS dependencies.
   '@mozilla/readability', 'linkedom', 'htmlparser2', 'dom-serializer', 'domelementtype', 'domhandler', 'domutils',
   'entities', 'css-select', 'css-what', 'cssom', 'boolbase', 'nth-check', 'uhyphen',
-  // Read documents and archives supplied as task-environment bytes.
-  'fflate', 'geometry-interfaces', 'pdfjs-dist', 'tar', 'xlsx',
+  // Read the parts and the sheets of Office files supplied as task-environment bytes.
+  'fflate', 'xlsx',
   // Detect image file headers before passing bytes to sharp.
   'file-type', '@tokenizer/inflate', '@tokenizer/token', 'strtok3', 'token-types', 'uint8array-extras',
   '@borewit/text-codec', 'ieee754', 'debug', 'ms', 'supports-color', 'has-flag',
   // Parse resource metadata, match paths, compare text and format command output.
   'yaml', 'semver', 'minimatch', 'balanced-match', 'brace-expansion', 'diff', 'ansi-regex', 'strip-ansi',
+  // Parse and apply the patches of apply_patch.
+  '@galaxysj/v4a',
 ]);
 const sourceRoots = [
   'abu-browser-bridge/src/', // Browser MCP definitions and query evaluation.

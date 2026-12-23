@@ -1,3 +1,5 @@
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { beforeAll, expect, it, vi } from 'vitest';
 import type { RuntimeHost } from '@/core/agent/runtimeHost';
 import { runtimeHostContext } from '../../../sidecar/src/runtimeHostContext';
@@ -6,21 +8,21 @@ import { createDaemonChannel } from './daemonChannel';
 import { registerBuiltinTools } from '@/core/tools/builtins';
 import { toolRegistry } from '@/core/tools/registry';
 import { cloudToolPlacement } from '@/core/tools/cloudToolPlacement';
-import { format, getI18n } from '@/i18n';
 import { decideToolUnderRunPermissionCeiling } from '@/core/permissions/runPermissionCeiling';
 import { createEnvFiles } from './hosts/envFiles';
+import { createSavedResults } from './hosts/savedResults';
 import { createWorkerToolInvoker, type WorkerToolInvokerOptions } from './hosts/workerToolInvoker';
 
 beforeAll(registerBuiltinTools);
 
 function worker(ceiling?: WorkerToolInvokerOptions['ceiling'], daemon: WorkerToolInvokerOptions['daemon'] = {
   request: async (): Promise<never> => { throw new Error('Unexpected request'); },
-}) {
+}, savedResults = '/data/conversations/c/results') {
   return createWorkerToolInvoker({
-    daemon, ceiling, env: createEnvFiles(daemon), conversationId: 'c', runId: 'r',
+    daemon, ceiling, env: createEnvFiles(daemon), savedResults: createSavedResults(savedResults), conversationId: 'c', runId: 'r',
     skills: () => { throw new Error('Unexpected activation'); },
     signal: new AbortController().signal, permissionMode: 'standard',
-    delegate: async () => '', deviceTools: [], serverTools: [], goalChanged: () => {},
+    experts: () => { throw new Error('Unexpected delegation'); }, deviceTools: [], serverTools: [], goalChanged: () => {},
   }).invoker;
 }
 
@@ -91,8 +93,7 @@ it('offers every cloud builtin and no computer builtin', () => {
   const pending = [
     'report_plan', 'generate_image', 'edit_image', 'process_image', 'manage_scheduled_task', 'manage_trigger',
     'save_agent', 'save_team', 'skill_manage', 'test_skill_trigger', 'improve_skill_description', 'update_soul',
-    'create_todo', 'manage_mcp_server', 'log_task_completion', 'present_files', 'show_widget', 'read_me',
-    'apply_patch', 'delete_file', 'tool_search', 'capability_snapshot', 'get_system_info', 'run_agent_batch',
+    'create_todo', 'manage_mcp_server', 'log_task_completion',
   ];
   expect(cloud.filter(name => !names.includes(name)).sort()).toEqual(pending.sort());
 });
@@ -116,17 +117,11 @@ it.each(['use_skill', 'read_skill_file', 'skill_view', 'read_memory', 'recall', 
   },
 );
 
-it('offers read_file without the document parameters and refuses each of them before the file is read', async () => {
-  const { fatal, write, execute } = toolChannel();
-  const readFile = worker().getAllTools().find(tool => tool.name === 'read_file')!;
-  expect(Object.keys(readFile.inputSchema.properties)).toEqual(['path', 'offset', 'limit']);
-  for (const [name, value] of Object.entries({ pages: '2', text_offset: 5, region: [0, 0, 0.5, 0.5], rotate: 90, image_index: 1 })) {
-    expect(readFile.description).not.toContain(name);
-    expect(await execute('read_file', { path: '/workspace/report.pdf', [name]: value }))
-      .toBe(format(getI18n().toolResult.fileRead.cloudTextOnly, { parameters: name }));
-  }
-  expect(write).not.toHaveBeenCalled();
-  expect(fatal).not.toHaveBeenCalled();
+it('offers read_file as the computer does', () => {
+  const offered = worker().getAllTools().find(tool => tool.name === 'read_file')!;
+  const local = toolRegistry.get('read_file')!;
+  expect(offered.description).toBe(local.description);
+  expect(offered.inputSchema).toEqual(local.inputSchema);
 });
 
 it('runs a command that carries a purpose and sends only the command to the environment', async () => {
@@ -140,22 +135,28 @@ it('runs a command that carries a purpose and sends only the command to the envi
   expect(JSON.stringify(sent[0])).not.toContain('List the files');
 });
 
-it('offers recall with titles only', () => {
-  const recall = worker().getAllTools().find(tool => tool.name === 'recall')!;
-  expect(recall.inputSchema.properties).not.toHaveProperty('conversation_id');
-  expect(recall.inputSchema.properties).not.toHaveProperty('offset');
-  expect(recall.description).not.toContain('conversation_id');
-});
+it.each([undefined, { version: 1, source: 'trigger', capability: 'read_tools' }] satisfies WorkerToolInvokerOptions['ceiling'][])(
+  'reads a saved result with the file tools and refuses to change it (ceiling %#)', async ceiling => {
+    const dir = testDir();
+    try {
+      const file = join(dir.path, 'long.txt');
+      writeFileSync(file, 'first\nsecond match\n');
+      const invoker = worker(ceiling, undefined, dir.path);
+      const call = (name: string, input: Record<string, unknown>) => invoker.executeAnyTool(name, input, undefined, undefined, { toolCallId: 'call' });
+      expect(await call('read_file', { path: file, offset: 1, limit: 1 })).toContain('second match');
+      expect(await call('search_files', { path: file, pattern: 'second' })).toContain('second match');
+      expect(await call('write_file', { path: file, content: 'edit' })).toMatch(/^Error/);
+      expect(await call('read_file', { path: join(dir.path, '..', 'messages.jsonl') })).toMatch(/^Error/);
+      expect(readFileSync(file, 'utf8')).toBe('first\nsecond match\n');
+    } finally { dir.remove(); }
+  },
+);
 
-it.each(['past', '', null])('rejects a conversation_id in cloud recall before reading memories or titles %#', async conversation_id => {
-  const { write, execute } = toolChannel();
-  const dir = testDir();
-  try {
-    const host = { directories: { homeDir: dir.path, appDataDir: dir.path }, memoryProjectKey: null } as RuntimeHost;
-    const result = await runtimeHostContext.run(host, () => execute('recall', { query: 'note', conversation_id }));
-    expect.soft(result).toContain('conversation_id');
-    expect(write).not.toHaveBeenCalled();
-  } finally { dir.remove(); }
+it('offers recall as the computer does', () => {
+  const offered = worker().getAllTools().find(tool => tool.name === 'recall')!;
+  const local = toolRegistry.get('recall')!;
+  expect(offered.description).toBe(local.description);
+  expect(offered.inputSchema).toEqual(local.inputSchema);
 });
 
 it('refuses unknown tools', async () => {

@@ -183,6 +183,65 @@ describe('cloud transfer host checks', () => {
     }
   });
 
+  describe('file.keep', () => {
+    const bytes = Buffer.from('report');
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    const header = { transferId: 'report', kind: 'download', offset: 0 };
+    const request = { localConversationId: 'local-1', name: 'report.md', sha256 };
+    let sent: Buffer;
+    let streams: number;
+    let keepHost: ReturnType<typeof createTransferHost>;
+
+    beforeEach(() => {
+      sent = bytes;
+      streams = 0;
+      keepHost = createTransferHost({
+        dataDir: path.join(dataDir, 'transfers'), appDataDir: dataDir, records, pairedServerId: () => server.serverId,
+        publisher: noWrites, copies: copiesOf(dataDir, records), picked: createPickedLocations(dataDir),
+        chooseFolder: async () => { throw new Error('No dialog expected'); },
+        openBulk: async () => ({ close: async () => {}, closed: async () => null, openStream: async () => {
+          streams += 1;
+          const parts: (Buffer | null)[] = [sent, null];
+          return { write: async () => {}, read: async () => parts.shift() ?? null };
+        } }),
+      });
+    });
+
+    afterEach(() => keepHost.dispose());
+
+    it('answers null without a copy, downloads one into the conversation, and reads it from there afterwards', async () => {
+      const kept = path.join(dataDir, 'conversations', 'local-1', 'outputs', 'cloud', sha256, 'report.md');
+      expect(await keepHost.dispatch('file.keep', request, server)).toBeNull();
+      expect(streams).toBe(0);
+      expect(await keepHost.dispatch('file.keep', { ...request, header }, server)).toBe(kept);
+      expect(await fs.readFile(kept)).toEqual(bytes);
+      expect(await keepHost.dispatch('file.keep', request, server)).toBe(kept);
+      expect(streams).toBe(1);
+    });
+
+    it('downloads once for two requests of one copy', async () => {
+      const [first, second] = await Promise.all([
+        keepHost.dispatch('file.keep', { ...request, header }, server),
+        keepHost.dispatch('file.keep', { ...request, header }, server),
+      ]);
+      expect(second).toBe(first);
+      expect(streams).toBe(1);
+    });
+
+    it('keeps nothing whose bytes are not the ones of the digest', async () => {
+      sent = Buffer.from('forged');
+      await expect(keepHost.dispatch('file.keep', { ...request, header }, server)).rejects.toMatchObject({ code: 'digestMismatch' });
+      expect(await keepHost.dispatch('file.keep', request, server)).toBeNull();
+    });
+
+    it.each([
+      { name: '../report.md' }, { name: '..' }, { name: 'a\\b.md' }, { localConversationId: '../other' }, { localConversationId: '' }, { sha256: '../x' },
+    ])('refuses a request that names a place outside the conversation: %o', async (patch) => {
+      await expect(keepHost.dispatch('file.keep', { ...request, header, ...patch }, server)).rejects.toMatchObject({ code: 'invalid' });
+      expect(streams).toBe(0);
+    });
+  });
+
   it('sends only chunks of an upload this computer prepared for the same server', async () => {
     await expect(host.dispatch('upload.chunk', { clientRequestId: randomUUID(), chunkSha256: SHA, header: { transferId: 't', kind: 'upload', offset: 0 } }, server))
       .rejects.toMatchObject({ code: 'invalid' });

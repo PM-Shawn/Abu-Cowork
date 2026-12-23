@@ -11,18 +11,23 @@ import { matchesToolName } from '@/core/skill/toolFilter';
 import { daemonMethods, type WorkerStartParams } from '@abu/protocol/worker';
 import { resultCount, searchLimits } from '@abu/protocol/tool-limits';
 import { reviewAction } from '@/core/safety/reviewer';
-import { delegateDefinition } from './workerDelegation';
+import { batchDefinition, delegateDefinition, type createWorkerExperts } from './workerDelegation';
 import { toolResultToString } from '@/core/tools/toolResultToString';
 import { format, getI18n } from '@/i18n';
 import {
-  baseReadFileTool, writeFileTool, editFileTool, listDirectoryTool, searchFilesTool, findFilesTool,
+  readFileTool, writeFileTool, editFileTool, deleteFileTool, listDirectoryTool, searchFilesTool, findFilesTool,
 } from '@/core/tools/definitions/fileTools';
-import { documentParametersOf } from '@/core/tools/fileRead';
+import { applyPatchTool, parsePatchOperations, resolvePatchPath } from '@/core/tools/definitions/patchTools';
+import { createPresentFilesTool, parsePresentedFilesInput } from '@/core/tools/definitions/presentTools';
+import { readMeTool, showWidgetInputError, showWidgetTool } from '@/core/tools/definitions/widgetTools';
+import { createCapabilitySnapshotTool, createToolSearchTool, formatSystemInfo, systemInfoSpec } from '@/core/tools/definitions/runtimeInfoSpecs';
+import { classifyConcurrencySafety } from '@/core/tools/toolInventory';
+import { TOOL_NAMES } from '@/core/tools/toolNames';
 import { runCommandTool } from '@/core/tools/definitions/commandTools';
 import { createEnvFetchTool } from './envFetch';
 import { createWebSearchTool, DEFAULT_SEARCH_MARKET } from '@/core/tools/definitions/webTools';
 import { commandInput, createEnvJobTools, runEnvCommand, startEnvJob } from './envJobs';
-import { askUserQuestionTool } from '@/core/tools/definitions/askUserQuestionTool';
+import { askUserQuestionInputError, askUserQuestionTool } from '@/core/tools/definitions/askUserQuestionTool';
 import type { DeviceToolDefinition, ServerToolDefinition } from '@abu/protocol/worker';
 import { manageGoalSpec } from '@/core/goal/manageGoalSpec';
 import type { GoalState } from '@/core/goal/goalTypes';
@@ -31,39 +36,65 @@ import { enterWait, type WaitDetail } from '../waits';
 import { externalInputDigest } from '../externalOps';
 import { createLocalStepTools } from '../localStepTools';
 import { createConnectorTools } from '../connectorTools';
-import { ENV_WORKSPACE, type EnvFiles } from './envFiles';
+import { ENV_HOME, ENV_WORKSPACE, isEnvPath, type EnvFiles } from './envFiles';
 import { createEnvFileAccess } from './envFileAccess';
+import type { SavedResults } from './savedResults';
 import { workerMemoryTools } from './workerMemory';
+import type { SkillCheckOptions } from './workerSkillChecks';
 import { createSkillTools, type SkillHost } from '@/core/tools/definitions/skillTools';
 
+/** How long a command a skill runs around a tool call may take, the same as on the computer. */
+const SKILL_COMMAND_TIMEOUT_MS = 10_000;
+
+/** Tools that act on the one entry their `path` names. */
+const FILE_TOOLS: readonly ToolDefinition[] = [
+  readFileTool,writeFileTool, editFileTool, deleteFileTool, listDirectoryTool, searchFilesTool, findFilesTool,
+];
+const WRITING_FILE_TOOLS: ReadonlySet<string> = new Set([writeFileTool, editFileTool, deleteFileTool].map(tool => tool.name));
+/** Tools that name their files in arguments of their own and resolve them themselves. */
+const MULTI_FILE_TOOLS: readonly ToolDefinition[] = [
+  applyPatchTool,
+  createPresentFilesTool(() => ({ allows: async target => isEnvPath(target), release: () => {} })),
+];
+
+/** The entries a file tool acts on, for the run's permission ceiling. A patch that cannot be parsed names none; the tool reports it. */
+function fileTargets(name: string, input: Record<string, unknown>): Array<{ path: string; capability: 'read' | 'write' }> {
+  const resolve = (target: unknown) => path.posix.resolve(ENV_WORKSPACE, typeof target === 'string' ? target : '.');
+  if (FILE_TOOLS.some(tool => tool.name === name)) {
+    return [{ path: resolve(input.path), capability: WRITING_FILE_TOOLS.has(name) ? 'write' : 'read' }];
+  }
+  if (name === applyPatchTool.name) {
+    const parsed = parsePatchOperations(typeof input.input === 'string' ? input.input : '');
+    if ('error' in parsed) return [];
+    return parsed.operations.flatMap(op => [op.path, ...(op.type === 'update' && op.moveTo ? [op.moveTo] : [])])
+      .map(target => ({ path: resolvePatchPath(target, ENV_WORKSPACE), capability: 'write' }));
+  }
+  if (name === TOOL_NAMES.PRESENT_FILES) return parsePresentedFilesInput(input.files).map(file => ({ path: resolve(file.path), capability: 'read' }));
+  return [];
+}
+
 /**
- * read_file of a cloud task: documents come as text. A call that asks for pages or
- * pictures of one is answered with an error, so the model does not take the plain
- * text for the view it asked for.
+ * Tools that throw on input they cannot use. A throw ends the run here, because it may hide an unknown
+ * outcome, so their input is checked first and the model gets the answer the computer gives it.
  */
-const envReadFileTool: ToolDefinition = {
-  ...baseReadFileTool,
-  async execute(input, context) {
-    const asked = documentParametersOf(input);
-    if (asked.length) return format(getI18n().toolResult.fileRead.cloudTextOnly, { parameters: asked.join(', ') });
-    return baseReadFileTool.execute(input, context);
-  },
+const INPUT_ERRORS: Readonly<Record<string, ((input: Record<string, unknown>) => string | undefined) | undefined>> = {
+  [TOOL_NAMES.SHOW_WIDGET]: showWidgetInputError,
+  [TOOL_NAMES.ASK_USER_QUESTION]: askUserQuestionInputError,
 };
 
-const FILE_TOOLS: readonly ToolDefinition[] = [envReadFileTool,writeFileTool, editFileTool, listDirectoryTool, searchFilesTool, findFilesTool];
-
-type Gate = { decision: 'allow' } | { decision: 'deny'; reason: string } | { decision: 'confirm'; detail: WaitDetail };
+type Gate ={ decision: 'allow' } | { decision: 'deny'; reason: string } | { decision: 'confirm'; detail: WaitDetail };
 
 export interface WorkerToolInvokerOptions {
   skills: () => SkillHost;
   ceiling?: WorkerStartParams['runPermissionCeiling'];
   daemon: Pick<DaemonChannel, 'request'>;
   env: EnvFiles;
+  savedResults: SavedResults;
   conversationId: string;
   runId: string;
   signal: AbortSignal;
   permissionMode: PermissionMode;
-  delegate: ToolDefinition['execute'];
+  experts: () => ReturnType<typeof createWorkerExperts>;
   deviceTools: readonly DeviceToolDefinition[];
   serverTools: readonly ServerToolDefinition[];
   /** The conversation's goal changed through `manage_goal`: the run's own view of it follows. */
@@ -111,8 +142,28 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
   for (const tool of Object.values(createSkillTools(options.skills))) {
     catalog.set(tool.name, { ...tool, externalEffect: 'none', location: 'server' });
   }
-  catalog.set(delegateDefinition.name, { ...delegateDefinition, execute: options.delegate });
-  for (const tool of FILE_TOOLS) catalog.set(tool.name, { ...tool, externalEffect: 'none', location: 'server' });
+  catalog.set(delegateDefinition.name, { ...delegateDefinition, execute: (input, context) => options.experts().delegate(input, context) });
+  catalog.set(batchDefinition.name, { ...batchDefinition, execute: (input, context) => options.experts().batch(input, context) });
+  for (const tool of [
+    ...FILE_TOOLS, ...MULTI_FILE_TOOLS, showWidgetTool, readMeTool,
+    createToolSearchTool(() => invoker.getAllTools()),
+    createCapabilitySnapshotTool(() => ({
+      permissionMode: options.permissionMode,
+      computerUseEnabled: false,
+      entries: invoker.getAllTools().map(offered => {
+        const separator = offered.name.indexOf('__');
+        return {
+          name: offered.name,
+          source: separator > 0 ? { kind: 'mcp', server: offered.name.slice(0, separator) } : { kind: 'builtin' },
+          unavailableReasons: [], concurrencySafety: classifyConcurrencySafety(offered), policy: { decision: 'allow' },
+        };
+      }),
+    })),
+    { ...systemInfoSpec, execute: async () => formatSystemInfo([
+      ['Platform', 'linux (the task environment on the server)'], ['Username', path.posix.basename(ENV_HOME)],
+      ['Home Directory', ENV_HOME], ['Task Folder', ENV_WORKSPACE],
+    ]) } satisfies ToolDefinition,
+  ]) catalog.set(tool.name, { ...tool, externalEffect: 'none', location: 'server' });
   catalog.set(runCommandTool.name, {
     ...runCommandTool,
     description: `${runCommandTool.description}\nCommands run with /bin/sh in a Linux task environment; the task folder is ${ENV_WORKSPACE}.`,
@@ -156,7 +207,7 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
   function openFileOperation(_toolName: string, input: Record<string, unknown>, context?: ToolExecutionContext): Promise<ToolFileAccess> {
     if (context?.conversationId && context.conversationId !== options.conversationId) throw new Error('Conversation is outside this execution');
     const signal = context?.abortSignal ? AbortSignal.any([options.signal, context.abortSignal]) : options.signal;
-    const files = createEnvFileAccess(options.env, input, signal);
+    const files = createEnvFileAccess(options.env, options.savedResults, input, signal, context?.toolCallId);
     const dispose = files.dispose;
     files.dispose = async () => { owned.delete(files); await dispose(); };
     owned.add(files);
@@ -166,10 +217,10 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
   async function gate(name: string, input: Record<string, unknown>, toolUseId: string): Promise<Gate> {
     const toolDecision = decideToolUnderRunPermissionCeiling(ceiling, name, input);
     if (toolDecision.decision === 'deny') return { decision: 'deny', reason: toolDecision.reason! };
-    if (ceiling && FILE_TOOLS.some(tool => tool.name === name)) {
-      const target = path.posix.resolve(ENV_WORKSPACE, typeof input.path === 'string' ? input.path : '.');
-      const write = name === writeFileTool.name || name === editFileTool.name;
-      const decision = decideFileUnderRunPermissionCeiling(ceiling, write ? 'write' : 'read', target === ENV_WORKSPACE || target.startsWith(ENV_WORKSPACE + '/'));
+    for (const target of ceiling ? fileTargets(name, input) : []) {
+      const inRunScope = target.path === ENV_WORKSPACE || target.path.startsWith(ENV_WORKSPACE + '/')
+        || (target.capability === 'read' && options.savedResults.holds(target.path));
+      const decision = decideFileUnderRunPermissionCeiling(ceiling, target.capability, inRunScope);
       if (decision.decision === 'deny') return { decision: 'deny', reason: decision.reason! };
     }
     if (name !== runCommandTool.name) return { decision: 'allow' };
@@ -209,9 +260,13 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
     const base: ToolExecutionContext = {
       ...context, conversationId: options.conversationId, workspacePath: ENV_WORKSPACE, abortSignal: signal,
     };
-    if (!FILE_TOOLS.some(fileTool => fileTool.name === tool.name)) return tool.execute(input, base);
-    const target = typeof input.path === 'string' && input.path ? path.posix.resolve(ENV_WORKSPACE, input.path) : ENV_WORKSPACE;
-    const resolved = { ...input, path: target };
+    let resolved = input;
+    if (FILE_TOOLS.some(fileTool => fileTool.name === tool.name)) {
+      const target = typeof input.path === 'string' && input.path ? path.posix.resolve(ENV_WORKSPACE, input.path) : ENV_WORKSPACE;
+      resolved = { ...input, path: target };
+    } else if (!MULTI_FILE_TOOLS.some(fileTool => fileTool.name === tool.name)) {
+      return tool.execute(input, base);
+    }
     const files = await openFileOperation(tool.name, resolved, base);
     try {
       return await tool.execute(resolved, { ...base, files });
@@ -219,6 +274,21 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
       await files.dispose();
     }
   }
+
+  /** A command a skill runs around a tool call, decided on and executed as `run_command` is. */
+  const skillCommands: Pick<SkillCheckOptions, 'permit' | 'run'> = {
+    async permit({ id, command, skillDir }, ask) {
+      const decided = await gate(runCommandTool.name, { command, cwd: skillDir }, id);
+      if (decided.decision === 'confirm' && ask) return enterWait(options.daemon, 'approval', id, decided.detail);
+      return decided.decision === 'allow';
+    },
+    async run({ id, command, skillDir }) {
+      const result = await options.env.exec(['/bin/sh', '-c', command], {
+        toolUseId: id, cwd: skillDir, timeoutMs: SKILL_COMMAND_TIMEOUT_MS, maxOutputBytes: 64 * 1024,
+      });
+      return result.exitCode === 0;
+    },
+  };
 
   let memoryRevision = 0;
   const invoker: ToolInvoker = {
@@ -234,6 +304,8 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
       if (!tool) return `Error: Unknown tool "${name}"`;
       const toolUseId = context?.toolCallId;
       if (!toolUseId) throw new Error(`Tool call identity is required: ${name}`);
+      const inputError = INPUT_ERRORS[name]?.(input);
+      if (inputError) return `Error executing tool "${name}": ${inputError}`;
       const decided = await gate(name, input, toolUseId);
       if (decided.decision === 'deny') return decided.reason;
       if (decided.decision === 'confirm') return enterWait(options.daemon, 'approval', toolUseId, decided.detail);
@@ -243,5 +315,5 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
     },
     toolResultToString,
   };
-  return { invoker, questionIdentity, openFileOperation, owns: (files: ToolFileAccess) => owned.has(files) };
+  return { invoker, questionIdentity, skillCommands, openFileOperation, owns: (files: ToolFileAccess) => owned.has(files) };
 }

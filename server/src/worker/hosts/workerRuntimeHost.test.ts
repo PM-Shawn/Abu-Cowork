@@ -1,4 +1,4 @@
-import { mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { refreshSkills, verifySkills } from '../../env/skills';
 import { invoke } from '@tauri-apps/api/core';
 import { currentRuntimeHost, runtimeHostContext } from '../../../../sidecar/src/runtimeHostContext';
@@ -451,6 +451,16 @@ describe('workerRuntimeHost goal synchronization', () => {
           patch: expect.objectContaining({ activeSkills: ['summary', 'outline'], activeSkillArgs: { summary: 'notes' },
             activeSkillInfo: [{ name: 'summary', blockedTools: ['run_command'] }, { name: 'outline' }] }),
         }));
+        // The version history of a canvas file, with the home folder reached through a link.
+        const history = join('.abu', 'canvas-history', 'page', 'index.json');
+        symlinkSync(directories.homeDir, join(store.dataDir, 'home-link'));
+        const { homeDir } = directories;
+        directories.homeDir = join(store.dataDir, 'home-link');
+        await invoke('atomic_write_text', { path: join(directories.homeDir, history), content: '{"seq":1}' });
+        expect(readFileSync(join(homeDir, history), 'utf8')).toBe('{"seq":1}');
+        await expect(invoke('atomic_write_text', { path: join(directories.homeDir, '.abu', 'ABU.md'), content: 'edit' }))
+          .rejects.toThrow('outside this task');
+        directories.homeDir = homeDir;
         const names = ['alpha', 'beta'];
         const epoch = () => invoke('memory_epoch', { forModel: true });
         const before = await epoch();
@@ -495,7 +505,7 @@ describe('workerRuntimeHost goal synchronization', () => {
           if (method === 'memory.commit') return library.commitMemory('demo', daemonMethods['memory.commit'].params.parse(params));
           if (method === 'memory.touch') return library.touchMemory('demo', daemonMethods['memory.touch'].params.parse(params));
           if (method === 'state.load') return null;
-          if (method === 'memory.conversations') return [];
+          if (method === 'memory.conversations' || method === 'memory.conversations.search') return [];
           if (method === 'env.file' && params.path.root === 'skills') {
             const target = join(mount, params.path.path);
             if (params.op === 'read') return { data: readFileSync(target).toString('base64') };

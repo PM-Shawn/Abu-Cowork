@@ -51562,6 +51562,7 @@ var zhCN = {
     passwordProtectedFile: "此文件受密码保护，无法预览",
     fileNotFound: "文件不存在",
     keptCopyNotice: "原文件已经不在，这是阿布保留的副本",
+    cloudFileNotice: "这是云端任务做好的文件，保存到电脑后可以修改",
     saveFailedTitle: "保存失败",
     externalChangeTitle: "文件已被外部修改",
     externalChangeMessage: "磁盘上的内容已更新，你的未保存修改已保留",
@@ -52912,7 +52913,6 @@ var zhCN = {
     switchLocation: "切换运行位置",
     runRetrying: "模型响应慢，正在重试…",
     runCompleted: "已完成",
-    resultCount: "产出 {count} 个文件",
     saveAll: "全部保存到电脑",
     savedResults: "已保存 {count} 个文件到电脑",
     automationReadFailed: "无法读取云端定时任务和触发器",
@@ -53022,9 +53022,6 @@ var zhCN = {
     otherDeviceDisabled: "这个对话保存在「{name}」上。去那台电脑的「设置 → 云端」开启「允许远程控制这台电脑」后，才能在这里接着发消息。",
     otherDeviceUnknown: "暂时不知道「{name}」能否继续这个对话。请在那台电脑上打开阿布，检查「设置 → 云端」的「允许远程控制这台电脑」是否已开启。",
     otherDeviceOffline: "「{name}」当前没有在线，开机并连上服务器后才能在这里接着发消息。",
-    changeModified: "云端修改 · 已同步到电脑",
-    changeCreated: "云端新建 · 已同步到电脑",
-    changeDeleted: "云端删除 · 已同步到电脑",
     savedAsideNotice: "{name} 在电脑上也改过，云端版本另存为 {aside}",
     keptFileNotice: "云端删除了 {name}，它在电脑上改过，已保留",
     missingFolderPrompt: "原文件夹已移走或改名，请选择存放位置。",
@@ -53399,12 +53396,10 @@ var zhCN = {
       memoryReadFailed: "无法读取记忆，请检查记忆文件后重试。",
       privateMemoryNote: '[这是用户的私密记忆。回复时**只引用回答当前问题所需的最少部分**，不要完整复述到对话历史中。例如用户问"我证件号是多少"可以直接答数字，但不要主动展开关联信息，也不要在后续无关消息里再次引用。]',
       privateMemorySuffix: " — 私密记忆，需用户明确询问后调 read_memory 拉取",
-      convReadUnsupported: "云端的 recall 不支持 conversation_id。请使用 query 按关键词搜索。",
       invalidQuery: "错误：query 必须是文本，最多包含 {tokens} 个词，每个词最多 {tokenLength} 个字符。",
       sectionMemories: "## 记忆 ({count}条)",
       sectionTasks: "## 任务记录 ({count}条)",
       convLine: '- "{title}" [id: {id}] ({count}条消息, {time})',
-      convTitleLine: '- "{title}" ({count}条消息, {time})',
       untitled: "无标题",
       sectionConversations: "## 历史会话 ({count}条)",
       sectionConversationHits: "## 正文匹配的历史会话 ({count}条)",
@@ -53642,8 +53637,7 @@ var zhCN = {
       officeDamaged: "Error: 这份文件无法作为 Office 文档打开（{detail}），可能已损坏、设有密码，或者是改了扩展名的旧版 .doc/.xls/.ppt 文件。",
       officePasswordProtected: "Error: 这份文件设有密码，读不了。要读它，需要一份没有密码的版本。",
       officeTooLarge: "Error: 这份文件太大，无法在这里读取：{detail}。可以用脚本读取其中一部分（Python：openpyxl 只读模式、python-docx、python-pptx）。",
-      officeOldFormat: "Error: 这份文件的扩展名是 {ext}，里面却是旧版的 {format} 文件，read_file 读不了。在 Office 或 WPS 里另存为 {ext} 后就能读。",
-      cloudTextOnly: "Error: 云端任务不能使用 {parameters}：在云端，read_file 只读取 PDF、Word、Excel、PowerPoint 的文字，图片则整张读取。这次没有读取任何内容。请去掉这个参数再调用 read_file，或者用 run_command 运行 Python 脚本处理这份文件。"
+      officeOldFormat: "Error: 这份文件的扩展名是 {ext}，里面却是旧版的 {format} 文件，read_file 读不了。在 Office 或 WPS 里另存为 {ext} 后就能读。"
     },
     file: {
       imageSkipNoVision: "[图片文件 {path}（{mediaType}）：当前模型无视觉能力，未读取图像内容。如需分析图片，请切换到支持视觉的模型（如 Claude / GPT-4o）。]",
@@ -53667,7 +53661,8 @@ var zhCN = {
       errWriteNeedsRead: "Error: 没有写入 {path}。这份文件已经存在，你还没有读取过它，或者读取之后它又被改过。先用 read_file 读取它的当前内容，再用 write_file 写入。",
       movedToTrash: "已移入废纸篓（一般可恢复）：{path}",
       trashFailed: "Error: 移入废纸篓失败：{error}（未删除，也未永久删除）",
-      deleteRefusedCatastrophic: "Error: 拒绝将 {path} 移入废纸篓 —— 不允许删除文件系统根目录或用户主目录。"
+      deleteRefusedCatastrophic: "Error: 拒绝将 {path} 移入废纸篓 —— 不允许删除文件系统根目录或用户主目录。",
+      deleteEnvRoot: "{path} 是任务运行所在的文件夹，不能删除"
     },
     patch: {
       applied: "补丁已应用：",
@@ -56651,6 +56646,7 @@ var enUS = {
     passwordProtectedFile: "This file is password-protected and cannot be previewed",
     fileNotFound: "File not found",
     keptCopyNotice: "The original file is gone. This is the copy Abu kept.",
+    cloudFileNotice: "A cloud task made this file. Save it to your computer to edit it.",
     saveFailedTitle: "Save failed",
     externalChangeTitle: "File changed externally",
     externalChangeMessage: "The file on disk was updated; your unsaved edits were kept",
@@ -58003,7 +57999,6 @@ The task was blocked by permissions at the "{mode}" tier: {list}. Raise the task
     switchLocation: "Change run location",
     runRetrying: "Model slow to respond — retrying…",
     runCompleted: "Completed",
-    resultCount: "{count} files created",
     saveAll: "Save all to computer",
     savedResults: "Saved {count} files to your computer",
     automationReadFailed: "Could not load cloud automations",
@@ -58113,9 +58108,6 @@ The task was blocked by permissions at the "{mode}" tier: {list}. Raise the task
     otherDeviceDisabled: "This conversation is saved on “{name}”. On that computer, open Settings → Cloud and turn on “Allow remote control of this computer” to continue messaging here.",
     otherDeviceUnknown: "It is unclear whether “{name}” can continue this conversation. Open Abu on that computer and check that “Allow remote control of this computer” is on in Settings → Cloud.",
     otherDeviceOffline: "“{name}” is offline. Turn it on and connect it to the server to continue messaging here.",
-    changeModified: "Modified in the cloud · Synced to computer",
-    changeCreated: "Created in the cloud · Synced to computer",
-    changeDeleted: "Deleted in the cloud · Synced to computer",
     savedAsideNotice: "{name} was also changed on this computer; the cloud version is saved as {aside}",
     keptFileNotice: "The cloud task deleted {name}, which was changed on this computer, so it is kept",
     missingFolderPrompt: "The original folder was moved or renamed. Choose where to save the results.",
@@ -58490,12 +58482,10 @@ The task was blocked by permissions at the "{mode}" tier: {list}. Raise the task
       memoryReadFailed: "Error reading memory. Check the memory files and try again.",
       privateMemoryNote: `[This is the user's private memory. When replying, **quote only the minimum needed to answer the current question**; do not restate it in full into the conversation history. For example, if the user asks "what is my ID number" you may answer the number directly, but do not volunteer related information or reference it again in later unrelated messages.]`,
       privateMemorySuffix: " — private memory; ask explicitly, then call read_memory to load it",
-      convReadUnsupported: "Cloud recall does not support conversation_id. Search by keyword using query.",
       invalidQuery: "Error: query must be text with at most {tokens} words of up to {tokenLength} characters each.",
       sectionMemories: "## Memories ({count})",
       sectionTasks: "## Task records ({count})",
       convLine: '- "{title}" [id: {id}] ({count} messages, {time})',
-      convTitleLine: '- "{title}" ({count} messages, {time})',
       untitled: "Untitled",
       sectionConversations: "## Past conversations ({count})",
       sectionConversationHits: "## Past conversations whose text matches ({count})",
@@ -58733,8 +58723,7 @@ The task was blocked by permissions at the "{mode}" tier: {list}. Raise the task
       officeDamaged: "Error: The file could not be opened as an Office document ({detail}). It may be damaged, password-protected, or an older .doc/.xls/.ppt file renamed.",
       officePasswordProtected: "Error: This file is password-protected, so it cannot be read. Reading it needs a copy without the password.",
       officeTooLarge: "Error: This file is too large to read here: {detail}. Part of it can be read with a script (Python: openpyxl in read-only mode, python-docx, python-pptx).",
-      officeOldFormat: "Error: This file is named {ext} but holds an older {format} file, which read_file cannot read. Saved again as {ext} (Save As in Office or WPS), it can be read.",
-      cloudTextOnly: "Error: {parameters} cannot be used in a cloud task: read_file reads PDF, Word, Excel and PowerPoint files as text there, and a picture whole. Nothing was read. Call read_file again without it, or work on the file with a Python script in run_command."
+      officeOldFormat: "Error: This file is named {ext} but holds an older {format} file, which read_file cannot read. Saved again as {ext} (Save As in Office or WPS), it can be read."
     },
     file: {
       imageSkipNoVision: "[Image file {path} ({mediaType}): the current model has no vision capability; image content was not read. To analyse images, switch to a vision-capable model (e.g. Claude / GPT-4o).]",
@@ -58758,7 +58747,8 @@ The task was blocked by permissions at the "{mode}" tier: {list}. Raise the task
       errWriteNeedsRead: "Error: {path} was not written. The file already exists, and you have not read it yet or it changed after you read it. Read its current content with read_file, then write it with write_file.",
       movedToTrash: "Moved to Trash (usually recoverable): {path}",
       trashFailed: "Error: could not move to Trash: {error} (nothing was deleted)",
-      deleteRefusedCatastrophic: "Error: refused to move {path} to Trash — deleting the filesystem root or home directory is not allowed."
+      deleteRefusedCatastrophic: "Error: refused to move {path} to Trash — deleting the filesystem root or home directory is not allowed.",
+      deleteEnvRoot: "{path} is a folder the task runs in and cannot be deleted"
     },
     patch: {
       applied: "Patch applied:",

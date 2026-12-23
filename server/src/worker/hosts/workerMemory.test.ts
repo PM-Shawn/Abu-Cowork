@@ -8,7 +8,7 @@ import { testDir, testStore } from '../../testing/fixtures';
 import { createLibrary } from '../../daemon/library';
 import { createEventLog } from '../../link/events';
 import { TransferRegistry } from '../../link/transfers';
-import { getI18n } from '@/i18n';
+import { format, getI18n } from '@/i18n';
 import type { RuntimeHost } from '@/core/agent/runtimeHost';
 import type { LLMAdapter } from '@/core/llm/adapter';
 import { memoryRequestAdapter } from '@/core/memdir/requestMemory';
@@ -35,7 +35,7 @@ it('rechecks cloud recall previews including saved calls with conversation_id af
     const tools = workerMemoryTools({ request: async (method: string, params: unknown) => {
       if (method === 'memory.touch') return library.touchMemory(null, daemonMethods['memory.touch'].params.parse(params)) as never;
       if (method === 'memory.commit') return library.commitMemory(null, daemonMethods['memory.commit'].params.parse(params)) as never;
-      if (method === 'memory.conversations') return [] as never;
+      if (method === 'memory.conversations' || method === 'memory.conversations.search') return [] as never;
       throw new Error('Unexpected request');
     } });
     vi.mocked(invoke).mockImplementation(async cmd => {
@@ -68,6 +68,52 @@ it('rechecks cloud recall previews including saved calls with conversation_id af
     vi.useRealTimers();
     dispose();
   }
+});
+
+it('searches the text of past conversations and reads one a page at a time', async () => {
+  const dir = testDir();
+  try {
+    const host = { memoryProjectKey: null, directories: { homeDir: dir.path, appDataDir: dir.path } } as RuntimeHost;
+    const request = vi.fn(async (method: string, _params: unknown): Promise<unknown> => {
+      if (method === 'memory.conversations') return ['found', 'titled', 'later'].map(id => ({ id, title: id, updatedAt: 1, messageCount: 2 }));
+      if (method === 'memory.conversations.search') return [{ id: 'found', title: '', updatedAt: 1, snippet: 'the \u0002rent\u0003  is due' }];
+      if (method === 'memory.conversation.read') {
+        const { id, offset } = daemonMethods['memory.conversation.read'].params.parse(_params);
+        if (id !== 'found') return null;
+        return { title: 'Rent', total: 5, segments: [{ role: 'assistant', text: 'Due on Friday.', part: 0, rest: 0 }].slice(offset - 2) };
+      }
+      throw new Error('Unexpected request ' + method);
+    });
+    const recall = workerMemoryTools({ request: request as never }).find(tool => tool.name === 'recall')!;
+    const reportMetadata = vi.fn();
+    const run = (input: Record<string, unknown>, context: Record<string, unknown> = {}) =>
+      runtimeHostContext.run(host, async () => String(await recall.execute(input, { reportMetadata, ...context })));
+    const t = getI18n().toolResult.recall;
+
+    const found = await run({ query: 'rent due', limit: 1 });
+    expect(request).toHaveBeenCalledWith('memory.conversations.search', { phrases: ['rent due', 'rent', 'due'], limit: 1 });
+    expect(request).toHaveBeenCalledWith('memory.conversations', { tokens: ['rent', 'due'], limit: 2 });
+    expect(found).toContain('the rent is due');
+    expect(found.match(/\[id: \w+\]/g)).toEqual(['[id: found]', '[id: titled]']);
+    expect(reportMetadata).not.toHaveBeenCalled();
+
+    const page = await run({ conversation_id: ' found ', offset: 2, query: 7 });
+    expect(request).toHaveBeenLastCalledWith('memory.conversation.read', { id: 'found', offset: 2 });
+    expect(page).toContain('Due on Friday.');
+    expect(page).toContain(format(t.convReadNext, { id: 'found', offset: 3 }));
+    expect(reportMetadata).toHaveBeenCalledWith({ readConversationText: true });
+    await run({ conversation_id: 'found', offset: 'many' });
+    expect(request).toHaveBeenLastCalledWith('memory.conversation.read', { id: 'found', offset: 0 });
+    expect(await run({ conversation_id: 'other' })).toBe(format(t.convReadNotFound, { id: 'other' }));
+
+    request.mockClear();
+    expect(await run({ conversation_id: 'found' }, { imSenderInAllowlist: false })).toBe(t.convReadNotAllowed);
+    expect(await run({ query: 'rent' }, { imSenderInAllowlist: false })).toContain(t.convSearchTitlesOnly);
+    expect(request.mock.calls.map(([method]) => method)).toEqual(['memory.conversations']);
+
+    request.mockRejectedValueOnce(new Error('index failed'));
+    expect(await run({ query: 'rent' })).toContain(t.convSearchFailed);
+  } finally { dir.remove(); }
 });
 
 it('excludes a second SQLite writer through the asynchronous work and releases it afterwards', async () => {

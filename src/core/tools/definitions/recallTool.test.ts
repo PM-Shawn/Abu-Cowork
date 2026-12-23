@@ -182,10 +182,14 @@ describe('independent recall sources', () => {
   });
 
   it('keeps memories and task records when the conversation directory is unavailable', async () => {
-    const tool = createRecallTool(async () => { throw new Error('list failed'); });
+    const tool = createRecallTool(async () => { throw new Error('list failed'); }, {
+      mayOpen: () => true, read: async () => '', search: async () => { throw new Error('search failed'); },
+    });
     const result = await tool.execute({}, { workspacePath: '' });
     expect(result).toContain('memory marker');
     expect(result).toContain('task marker');
+    expect(result).not.toContain(getI18n().toolResult.recall.convSearchFailed);
+    expect(await tool.execute({ query: 'marker' }, { workspacePath: '' })).toContain(getI18n().toolResult.recall.convSearchFailed);
   });
 });
 

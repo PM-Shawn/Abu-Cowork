@@ -23,7 +23,7 @@ describe('cloud tasks on this computer', () => {
     store.applyRunState({ conversationId: 'cloud-1', state: 'waiting', waitingFor: 'approval' });
 
     const written = JSON.parse(localStorage.getItem('abu-cloud-tasks')!);
-    expect(written.version).toBe(5);
+    expect(written.version).toBe(6);
     expect(Object.keys(written.state).sort()).toEqual(['followUps', 'links', 'runHistory', 'uploadRequests', 'writeBackTurns']);
 
     vi.resetModules();
@@ -126,7 +126,7 @@ describe('cloud tasks on this computer', () => {
       expect(useCloudTaskStore.getState().writeBackTurns).toEqual(writeBackTurns);
       expect(useCloudTaskStore.getState().uploadRequests).toEqual(uploadRequests);
       expect(JSON.parse(localStorage.getItem('abu-cloud-tasks')!)).toEqual({
-        version: 5,
+        version: 6,
         state: { links: { 'local-1': { cloudId: 'cloud-1', serverId: 'server-1' }, 'local-3': { cloudId: 'cloud-3', serverId: 'server-1' } }, writeBackTurns, uploadRequests, runHistory: {}, followUps: {} },
       });
     });
@@ -139,7 +139,7 @@ describe('cloud tasks on this computer', () => {
 
       expect(useCloudTaskStore.getState().links).toEqual({});
       expect(useCloudTaskStore.getState().writeBackTurns).toEqual(writeBackTurns);
-      expect(JSON.parse(localStorage.getItem('abu-cloud-tasks')!)).toEqual({ version: 5, state: { links: {}, writeBackTurns, uploadRequests, runHistory: {}, followUps: {} } });
+      expect(JSON.parse(localStorage.getItem('abu-cloud-tasks')!)).toEqual({ version: 6, state: { links: {}, writeBackTurns, uploadRequests, runHistory: {}, followUps: {} } });
     });
 
     it('leaves the links that name their server as they are in a record an older build wrote back as version 2', async () => {
@@ -155,7 +155,7 @@ describe('cloud tasks on this computer', () => {
 
       const links = { 'local-1': kept, 'local-3': { cloudId: 'cloud-3', serverId: 'server-1' } };
       expect(useCloudTaskStore.getState().links).toEqual(links);
-      expect(JSON.parse(localStorage.getItem('abu-cloud-tasks')!)).toEqual({ version: 5, state: { links, writeBackTurns, uploadRequests, runHistory: {}, followUps: {} } });
+      expect(JSON.parse(localStorage.getItem('abu-cloud-tasks')!)).toEqual({ version: 6, state: { links,writeBackTurns, uploadRequests, runHistory: {}, followUps: {} } });
     });
 
     it('keeps such a record whole without a paired server, and asks for none when every link names its server', async () => {

@@ -9,7 +9,8 @@ import type { ImageAttachment, Message } from '@/types';
 import type { z } from 'zod';
 import { create } from 'zustand';
 import { createJSONStorage, persist, type StateStorage } from 'zustand/middleware';
-import type { FileChange, UploadRecord, CloudTaskRequest } from '@/core/cloud/uploadRecords';
+import type { UploadRecord, CloudTaskRequest } from '@/core/cloud/uploadRecords';
+import type { CloudResultFile } from '@/core/cloud/resultFiles';
 import type { WriteBackResult } from '@/core/cloud/writeBack';
 import type { CloudSnapshot } from '@/core/cloud/connection';
 import type { GoalActivation } from '@/core/goal/goalActivation';
@@ -150,6 +151,10 @@ export interface CloudWriteBackTurn {
   keptFiles: string[];
   /** Files the write-back left in the cloud (no computer can write them as they are), with why. */
   excluded?: WriteBackDone['excluded'];
+  /** The run whose reply shows it, the `loopId` of that reply's messages; without one the last reply does. */
+  runId?: string;
+  /** The folder the results were written into. */
+  root?: string;
 }
 
 export interface CloudFolderSummary {
@@ -191,8 +196,8 @@ interface CloudTaskState {
   followUps: Record<string, Record<string, CloudSendState>>;
   /** Local conversation ids whose original folder is gone. */
   needsFolder: Record<string, true>;
-  /** Local conversation id → the result files of a task without a folder. */
-  resultFiles: Record<string, FileChange[]>;
+  /** Local conversation id → the files of a task without a folder of this computer. */
+  resultFiles: Record<string, CloudResultFile[]>;
   /** Server conversation ids this computer had the server delete, until the next list is read. */
   deletedHere: Record<string, true>;
   cloudFolders: CloudFolderSummary[];
@@ -305,7 +310,7 @@ interface CloudTaskActions {
   /** The conversation `localId` shows these write-backs: those of the deleted conversation an undo brought back as it. */
   setWriteBackTurns: (localId: string, turns: CloudWriteBackTurn[]) => void;
   setNeedsFolder: (localId: string, needsFolder: boolean) => void;
-  setResultFiles: (localId: string, files: FileChange[]) => void;
+  setResultFiles: (localId: string, files: CloudResultFile[]) => void;
   setCloudFolders: (folders: CloudFolderSummary[]) => void;
 }
 
@@ -501,7 +506,8 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
       // v3: a link names the server that holds its cloud task.
       // v4: keep unfinished runs and unread ends through a restart.
       // v5: keep each unfinished follow-up with its original message and request id.
-      version: 5,
+      // v6: a write-back may name its run and its folder; a v5 record is read as it is.
+      version: 6,
       storage: createJSONStorage(() => recordStorage),
       migrate: async (persisted, version) => {
         let state = persisted as Pick<CloudTaskState, 'links' | 'writeBackTurns' | 'uploadRequests' | 'runHistory' | 'followUps'>;
@@ -574,6 +580,9 @@ export function showWriteBackInConversation(localId: string, result: WriteBackRe
   store.setNeedsFolder(localId, false);
   const keptFiles = result.applied.filter((entry) => entry.outcome === 'skipped').map((entry) => entry.path);
   if (result.loopId !== null || keptFiles.length > 0 || Object.keys(result.asideNames).length > 0 || result.excluded.length > 0) {
-    store.addWriteBackTurn(localId, { loopId: result.loopId, asideNames: result.asideNames, keptFiles, excluded: result.excluded });
+    store.addWriteBackTurn(localId, {
+      loopId: result.loopId, asideNames: result.asideNames, keptFiles, excluded: result.excluded, root: result.root,
+      ...(result.runId !== undefined && { runId: result.runId }),
+    });
   }
 }

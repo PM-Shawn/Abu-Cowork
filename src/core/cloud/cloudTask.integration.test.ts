@@ -169,7 +169,7 @@ describe('cloud tasks from this computer', () => {
     const publisher = filePublisher(options.writes ?? []);
     const picked = createPickedLocations(path.join(home, 'app-data'));
     const host = createTransferHost({
-      dataDir: path.join(home, 'app-data'), records, publisher, platform: options.platform ?? process.platform,
+      dataDir: path.join(home, 'app-data'), appDataDir: path.join(home, 'app-data'), records, publisher, platform: options.platform ?? process.platform,
       clock: options.clock ?? stepClock(), chooseFolder: options.chooseFolder ?? (async () => null), picked,
       copies: createWriteBackCopies({
         appDataDir: path.join(home, 'app-data'), publisher, temporaryNames: createTemporaryNames(records),
@@ -293,7 +293,7 @@ describe('cloud tasks from this computer', () => {
     const undo = undoRecorder();
     const [result] = await writeBackPending(writeBackDeps(app.deps, undo.recorder));
     expect(result).toEqual({
-      status: 'done', conversationId, root,
+      status: 'done', conversationId, root, runId: fixture.store.db.prepare('SELECT id FROM runs WHERE conversation_id = ?').get(conversationId)!.id,
       applied: [
         { path: 'a.txt', outcome: 'savedAside' },
         { path: 'b.txt', outcome: 'savedAside' },
@@ -538,7 +538,7 @@ describe('cloud tasks from this computer', () => {
     const last = startApp({ writes });
     const result = await writeBack(writeBackDeps(last.deps, undoRecorder().recorder), sent.conversationId, root);
     // Every file was already written: this pass changes nothing and records no turn.
-    expect(result).toEqual({ status: 'done', conversationId: sent.conversationId, root, asideNames: {}, loopId: null, excluded: [], applied: [
+    expect(result).toEqual({ status: 'done', conversationId: sent.conversationId, root, runId: expect.any(String), asideNames: {}, loopId: null, excluded: [], applied: [
       { path: 'x.txt', outcome: 'written', newSha256: sha('X') }, { path: 'y.txt', outcome: 'written', newSha256: sha('Y') },
       { path: 'z.txt', outcome: 'written', newSha256: sha('Z') },
     ] });

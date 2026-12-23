@@ -5,6 +5,7 @@ import { findMemory } from '@/core/memdir/findMemory';
 import { readMemoryFile, scanScopedMemories } from '@/core/memdir/scan';
 import { memoryHash } from '@/core/memdir/privateMemory';
 import { recheckRelevantMemories } from '@/core/memdir/relevance';
+import { pageOffset } from './recallConversations';
 import { matchesQuery, type RecallRow } from './recallRows';
 import { TOOL_NAMES } from '../toolNames';
 import { getI18n, format } from '../../../i18n';
@@ -106,7 +107,7 @@ export function recallTokens(query: string) {
   return query.toLowerCase().split(/\s+/).filter(t => t.length > 0);
 }
 
-/** Search and reading of the text of past conversations, where the host holds that text for the model. */
+/** Search and reading of the text of past conversations, from where the host keeps them. */
 export interface ConversationText {
   /** Whether this run may search and read the text. */
   mayOpen(context: ToolExecutionContext | undefined): boolean;
@@ -119,14 +120,7 @@ export interface ConversationText {
   }>;
 }
 
-const TITLE_GUIDE = `Recall past memories, task records, and conversation history. Use when the user asks questions that require looking back at history, such as "previously", "last time", "what have we done recently", "do you remember", or "what have we talked about".
-
-## Priority (in order)
-1. **Check <relevant-memories> first** (at the end of the system prompt): relevant non-private memories are auto-injected in full each turn — answer from there directly without calling any tool if possible.
-2. **recall (keyword search)**: use when <relevant-memories> does not cover the topic, or when you are unsure whether a relevant memory exists.
-3. **read_memory (precise pull by filename)**: when you see a specific filename in <memory-index> and its description looks relevant (including 🔒 private memories the user explicitly asks about), call read_memory(filename) directly — more accurate than recall and uses fewer tokens.`;
-
-const TEXT_GUIDE = `Recall past memories, task records, and past conversations. Use when the user refers to something from before, such as "previously", "last time", "the quote we agreed on", "do you remember", "what did we decide", or "what have we talked about", and the answer is not already in the current conversation.
+const GUIDE = `Recall past memories, task records, and past conversations. Use when the user refers to something from before, such as "previously", "last time", "the quote we agreed on", "do you remember", "what did we decide", or "what have we talked about", and the answer is not already in the current conversation.
 
 ## Priority (in order)
 1. **Check <relevant-memories> first** (at the end of the system prompt): relevant non-private memories are auto-injected in full each turn — answer from there directly without calling any tool if possible.
@@ -136,18 +130,14 @@ const TEXT_GUIDE = `Recall past memories, task records, and past conversations. 
 
 When you rely on a past conversation, tell the user which conversation it came from (its title).`;
 
-/**
- * `list` gives the conversations whose titles match, without the ids already listed.
- * `text` adds full-text search and `conversation_id` reading; a host that passes none
- * offers titles only, and the model is told of nothing else.
- */
+/** `list` gives the conversations whose titles match, without the ids already listed. */
 export function createRecallTool(
   list: (tokens: string[], limit: number, listed: ReadonlySet<string>) => Promise<RecallRow[]>,
-  text?: ConversationText,
+  text: ConversationText,
 ): ToolDefinition {
 return {
   name: TOOL_NAMES.RECALL,
-  description: `${text ? TEXT_GUIDE : TITLE_GUIDE}
+  description: `${GUIDE}
 
 ## Sanity-check when using memories
 Memories are snapshots from a point in the past and may be outdated. Before giving advice based on memory:
@@ -161,20 +151,16 @@ Memories are snapshots from a point in the past and may be outdated. Before givi
     properties: {
       query: {
         type: 'string',
-        description: text
-          ? 'Search keywords (matched against memories, task summaries, and the titles and full text of past conversations)'
-          : 'Search keywords (matched against memory content, task summaries, and conversation titles)',
+        description: 'Search keywords (matched against memories, task summaries, and the titles and full text of past conversations)',
       },
-      ...(text && {
-        conversation_id: {
-          type: 'string',
-          description: 'Id of a past conversation from the search results ([id: ...]). When set, the conversation is read instead of searching (query is ignored).',
-        },
-        offset: {
-          type: 'number',
-          description: 'Only with conversation_id: number of segments to skip, default 0 (a long message is split into several segments). Use the offset the previous page gave to continue.',
-        },
-      }),
+      conversation_id: {
+        type: 'string',
+        description: 'Id of a past conversation from the search results ([id: ...]). When set, the conversation is read instead of searching (query is ignored).',
+      },
+      offset: {
+        type: 'number',
+        description: 'Only with conversation_id: number of segments to skip, default 0 (a long message is split into several segments). Use the offset the previous page gave to continue.',
+      },
       limit: {
         type: 'number',
         description: `Maximum number of results to return per data source, default ${recallLimits.defaultResults}`,
@@ -184,24 +170,23 @@ Memories are snapshots from a point in the past and may be outdated. Before givi
   },
   execute: async (input, context) => {
     const t = getI18n().toolResult.recall;
-    if (!text && Object.hasOwn(input, 'conversation_id')) return t.convReadUnsupported;
     const query = ((input.query as string) || '').trim();
     const limit = (input.limit as number) || recallLimits.defaultResults;
     const queryTokens = recallTokens(query);
 
     const workspacePath = context?.workspacePath ?? getWorkspaceReader().getCurrentPath();
     const sections: string[] = [];
-    const openConversations = text?.mayOpen(context) === true;
+    const openConversations = text.mayOpen(context);
 
     // --- Read mode: one past conversation, a page at a time ---
-    const requestedId = text && typeof input.conversation_id === 'string' ? input.conversation_id.trim() : '';
-    if (text && requestedId) {
+    const requestedId = typeof input.conversation_id === 'string' ? input.conversation_id.trim() : '';
+    if (requestedId) {
       if (!openConversations) {
         // A trigger run with an IM source is refused whoever sent the message, so
         // its explanation does not send the sender to the whitelist.
         return context?.runPermissionCeiling?.eventSource === 'im' ? t.convReadNotAllowedImTrigger : t.convReadNotAllowed;
       }
-      const result = await text.read(requestedId, typeof input.offset === 'number' ? input.offset : Number(input.offset ?? 0));
+      const result = await text.read(requestedId, pageOffset(input.offset));
       context?.reportMetadata?.({ readConversationText: true });
       return result;
     }
@@ -264,11 +249,13 @@ Memories are snapshots from a point in the past and may be outdated. Before givi
       // Non-critical
     }
 
-    // --- 3. Past conversations: full text where the host offers it, then titles ---
-    let textSearchFailed = false;
+    // --- 3. Past conversations: full text, then titles ---
+    const searchesText = openConversations && queryTokens.length > 0;
+    // Until the text has been searched, the answer says that it was not.
+    let textSearchFailed = searchesText;
     try {
       const listed = new Set<string>();
-      if (text && openConversations && queryTokens.length > 0) {
+      if (searchesText) {
         const found = await text.search(query, queryTokens, limit, context?.conversationId);
         textSearchFailed = found.failed;
         if (found.hits.length > 0) {
@@ -281,10 +268,9 @@ Memories are snapshots from a point in the past and may be outdated. Before givi
       }
       const matched = await list(queryTokens, limit, listed);
       if (matched.length > 0) {
-        const lines = matched.map(c => {
-          const row = { title: c.title || t.untitled, count: c.messageCount, time: formatTime(c.updatedAt) };
-          return c.id === undefined ? format(t.convTitleLine, row) : format(t.convLine, { ...row, id: c.id });
-        });
+        const lines = matched.map(c => format(t.convLine, {
+          title: c.title || t.untitled, id: c.id, count: c.messageCount, time: formatTime(c.updatedAt),
+        }));
         sections.push(`${format(t.sectionConversations, { count: matched.length })}\n${lines.join('\n')}`);
       }
     } catch { /* Memories and tasks remain available without the conversation index. */ }
@@ -296,7 +282,7 @@ Memories are snapshots from a point in the past and may be outdated. Before givi
 
     // A search that left the text of past conversations out, or could not search it, says so,
     // so the answer is not taken for "nothing was ever said about this".
-    const textNote = text && queryTokens.length > 0 && !openConversations
+    const textNote = queryTokens.length > 0 && !openConversations
       ? `\n\n${t.convSearchTitlesOnly}`
       : textSearchFailed ? `\n\n${t.convSearchFailed}` : '';
 

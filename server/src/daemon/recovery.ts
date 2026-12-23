@@ -3,7 +3,7 @@ import type { RuntimeToolResult } from '@/core/agent/runtimeContinuation';
 import { TOOL_NAMES } from '@/core/tools/toolNames';
 import { isBrowserToolName } from '@/core/permissions/browserToolPolicy';
 import { conversationDirectory } from './runState';
-import { legacyExpertTurn, scopedId } from '../worker/toolUseId';
+import { legacyExpertTurn, scopedId, startedExpert } from '../worker/toolUseId';
 import { externalInputDigest } from '../worker/externalOps';
 
 // The restart decision (tech plan §13). A run whose worker died with the server resumes
@@ -109,7 +109,8 @@ function recoverTurn(input: RecoveryInput, turn: TurnShape, uncertain: string[],
   let changed = false;
   for (const call of turn.dispatchCalls ?? turn.calls) {
     const record = records[call.id];
-    if (record?.result || (children && Object.hasOwn(children, call.id))) continue;
+    // An expert with saved progress goes on from it, so the call that started it runs again.
+    if (record?.result || (children && Object.keys(children).some(key => startedExpert(call, key)))) continue;
     const id = legacyAgentRunId ? scopedId(legacyAgentRunId, turn.assistantMessageId, call.id) : call.id;
     if (input.waiting(id)) continue;
     const closed = input.closedBrowserPage?.(id);

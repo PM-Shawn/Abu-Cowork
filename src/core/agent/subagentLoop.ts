@@ -272,10 +272,6 @@ export type SubagentProgressEvent =
 
 export type { SubagentStopReason };
 
-export function isSubagentResultError(result: { stopReason: SubagentStopReason }): boolean {
-  return result.stopReason !== 'completed';
-}
-
 /**
  * Structured result from subagent execution.
  * Provides metrics alongside the text result.
@@ -1651,6 +1647,7 @@ ${options.ownsUserTurn === true ? `${USER_FACING_RULES}\n\n${ASK_BEFORE_GUESSING
           const preEvent = savedInput ? undefined : await emitHook({
             type: 'preToolCall' as const,
             timestamp: Date.now(),
+            toolCallId: tc.id,
             toolName: tc.name,
             toolInput: tc.input,
             abortSignal: signal,
@@ -1700,6 +1697,7 @@ ${options.ownsUserTurn === true ? `${USER_FACING_RULES}\n\n${ASK_BEFORE_GUESSING
             await emitHook({
               type: 'postToolCall' as const,
               timestamp: Date.now(),
+              toolCallId: tc.id,
               toolName: tc.name,
               toolInput: effectiveInput,
               abortSignal: signal,
@@ -1721,6 +1719,7 @@ ${options.ownsUserTurn === true ? `${USER_FACING_RULES}\n\n${ASK_BEFORE_GUESSING
             await emitHook({
               type: 'postToolCall' as const,
               timestamp: Date.now(),
+              toolCallId: tc.id,
               toolName: tc.name,
               toolInput: effectiveInput,
               abortSignal: signal,
@@ -1750,12 +1749,14 @@ ${options.ownsUserTurn === true ? `${USER_FACING_RULES}\n\n${ASK_BEFORE_GUESSING
         await saveProgress!();
         return value;
       } : performToolCall;
+      const dispatchToolCall = continuation?.duringToolCall
+        ? (tc: ToolCall) => continuation.duringToolCall!(() => runToolCall(tc)) : runToolCall;
       // 按工具的 inputSchema 修复写错形状的参数（档案打开该护栏时）；修不好的
       // 原样交给工具，由工具把错误返回给模型
       const dispatchToolCalls = repairToolCallsForProfile(collectedToolCalls, tools, startupProfile, logger);
       const toolResults = startupProfile.capabilities.parallelToolCalls
-        ? await Promise.allSettled(dispatchToolCalls.map(runToolCall))
-        : await settleSequentially(dispatchToolCalls, runToolCall);
+        ? await Promise.allSettled(dispatchToolCalls.map(dispatchToolCall))
+        : await settleSequentially(dispatchToolCalls, dispatchToolCall);
       const interruptions = toolResults.filter((result): result is PromiseRejectedResult => result.status === 'rejected' && isRuntimeControlSignal(result.reason));
       const failed = interruptions.find(result => result.reason instanceof RuntimeContinuationFailure);
       if (failed) throw failed.reason;

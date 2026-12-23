@@ -425,14 +425,19 @@ export async function sendMessage(page: Page, text: string): Promise<void> {
   await composer.press('Enter');
 }
 
-/** What a cloud task's conversation shows above the composer: upload, state and results. */
+/** What a cloud task's conversation shows above the composer: its state, and the question where its results go. */
 export function cloudTaskStatus(page: Page): Locator {
   return page.getByTestId('cloud-task-status');
 }
 
-/** The card of the files a write-back changed in this conversation. */
+/** The card, in the reply, of the files a write-back changed. */
 export function writeBackCard(page: Page): Locator {
-  return page.getByTestId('cloud-write-back').getByTestId('changed-files-card');
+  return page.getByRole('main').getByTestId('changed-files-card');
+}
+
+/** The files a reply of a task without a folder offers. */
+export function cloudReplyFiles(page: Page): Locator {
+  return page.getByRole('main').getByTestId('cloud-reply-files');
 }
 
 /** Makes a folder of this computer for a cloud task, with the files given. */

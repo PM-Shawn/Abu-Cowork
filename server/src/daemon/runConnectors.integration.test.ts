@@ -25,6 +25,7 @@ import * as runConnectors from './runConnectors';
 import * as workerProcess from './workerProcess';
 import { createTasks, registerTaskMethods } from './workspaces';
 import { openFileSession } from './testing/fileServer';
+import { offeredTools } from '../worker/testing/fakeModelServer';
 import { pendingItems } from './waits';
 import { heldAnswer, runOf, runStates, script, startRunFixture, stateIs, toolResults, until, type RunFixture } from './testing/runFixture';
 
@@ -265,7 +266,7 @@ async function connectorFolders(fixture: RunFixture): Promise<string[]> {
 }
 
 function toolNames(fixture: RunFixture, index = 0): string[] {
-  return (fixture.model.calls[index].tools ?? []).map(tool => tool.function.name);
+  return offeredTools(fixture.model.calls[index]);
 }
 
 describe('connectors in cloud runs', () => {
@@ -794,6 +795,7 @@ describe('connectors in cloud runs', () => {
   it('redacts per-connector secrets in descriptions, schemas and outputs while keeping ordinary config values', async () => {
     const fixture = await open(script({
       'Check redaction rules': [
+        { calls: [{ id: 'call-find', name: 'tool_search', input: { query: 'issues__echo_secrets' } }] },
         { calls: [
           { id: 'call-http', name: 'issues__echo_secrets', input: { note: 'x' } },
           { id: 'call-stdio', name: 'cli__inspect', input: { tag: 'c' } },
@@ -817,14 +819,20 @@ describe('connectors in cloud runs', () => {
     fixture.service.enqueue({ conversationId: 'redaction', source: 'user', message: 'Check redaction rules', hidden: false });
     await until(fixture, stateIs(fixture, 'redaction', 'finished'));
 
-    const echoTool = (fixture.model.calls[0].tools ?? []).find(tool => tool.function.name === 'issues__echo_secrets')!;
+    // The list the model searches, the search result and the tool it then gets in full.
+    expect(toolNames(fixture)).toContain('issues__echo_secrets');
+    expect(JSON.stringify(fixture.model.calls[0].messages)).not.toContain(HTTP_SECRET);
+    const found = toolResults(fixture.model.calls[1])['tool_search'];
+    expect(found).toContain('[REDACTED]');
+    expect(found).not.toContain(HTTP_SECRET);
+    const echoTool = (fixture.model.calls[1].tools ?? []).find(tool => tool.function.name === 'issues__echo_secrets')!;
     const echoFn = echoTool.function as { name: string; description?: string; parameters?: unknown };
     expect(echoFn.description).not.toContain(HTTP_SECRET);
     expect(echoFn.description).toContain('[REDACTED]');
     expect(JSON.stringify(echoFn.parameters)).not.toContain(HTTP_SECRET);
     expect(JSON.stringify(echoFn.parameters)).toContain('[REDACTED]');
 
-    const results = toolResults(fixture.model.calls[1]);
+    const results = toolResults(fixture.model.calls[2]);
     const httpOut = results['issues__echo_secrets'];
     expect(httpOut).toContain('env=production');
     expect(httpOut).toContain('accept=application/json');

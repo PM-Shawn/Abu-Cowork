@@ -1,7 +1,7 @@
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import type { Conversation, Message, ToolDefinition } from '@/types';
+import type { Conversation, Message } from '@/types';
 import type { GoalState } from '@/core/goal/goalTypes';
 import type { SettingsState } from '@/stores/settingsStore';
 import type { RuntimeDirectories, RuntimeHost } from '@/core/agent/runtimeHost';
@@ -11,7 +11,6 @@ import { requestStopAtStepBoundary } from '@/core/agent/agentLoop';
 import { runSubagentLoop } from '@/core/agent/subagentLoop';
 import { getCurrentAgentRunContext } from '../../../../sidecar/src/agentRunContext';
 import type { HookEvent } from '@/core/agent/lifecycleHooksCore';
-import { emitHook, clearAllHooks } from '@/core/agent/lifecycleHooksCore';
 import { isAgentRunTerminal } from '@/core/agent/agentRunTerminal';
 import { recordFileVersion, recordedFileVersion } from '@/core/tools/fileReadRecordsCore';
 import type { ToolFileAccess } from '@/core/tools/fileOperation';
@@ -45,6 +44,7 @@ import type { DaemonChannel } from '../daemonChannel';
 import { answerQuestion } from '../waits';
 import { workerToolUseId } from '../toolUseId';
 import type { BrowserTakeover } from './browserTakeover';
+import { createExpertWork } from './expertWork';
 import { createWorkerOrchestrationResources, orchestrateEntry } from '../orchestration';
 import { decodeSkillFile } from '../skillMount';
 import { createNodeContinuation } from './nodeContinuation';
@@ -53,8 +53,10 @@ import { createNodeEventRedactor } from './nodeEventRedactor';
 import type { WorkerOutput } from './liveOutput';
 import type { createNodeSecretRedactor } from './nodeSecretRedactor';
 import { createEnvFiles, ENV_WORKSPACE } from './envFiles';
+import { createSavedResults } from './savedResults';
 import { createWorkerToolInvoker } from './workerToolInvoker';
-import { createWorkerDelegate } from './workerDelegation';
+import { createSkillChecks } from './workerSkillChecks';
+import { createWorkerExperts } from './workerDelegation';
 
 declare const __APP_VERSION__: string;
 
@@ -63,14 +65,15 @@ declare const __APP_VERSION__: string;
  * Desktop notifications whose purpose has no counterpart in a worker: the
  * model capability cache, the desktop approval queues, the composer's queued
  * inputs and the run that reads them at its steps, desktop task notifications, the sandbox notice, the workspace
- * binding, the window state of computer control around a tool batch and the
+ * binding, the window state of computer control around a tool batch, the end of a
+ * run's skill checks (they live in the worker of that run alone) and the
  * desktop usage ledger (model usage of a server is metered by its model
  * proxy; message rows keep their token counts). The daemon learns the
  * outcome from `run.settled`.
  */
 const DESKTOP_ONLY_NOTIFICATIONS = new Set([
   'caps.record', 'approval.drain', 'input.consumed', 'shell.notifyTask', 'shell.sandboxBlocked', 'workspace.bindFromWrite',
-  'cu.setState', 'usage.record', 'input.steeringEnded',
+  'cu.setState', 'usage.record', 'input.steeringEnded', 'skillHooks.clearAll',
 ]);
 
 export type WorkerStopReason = AgentLoopResult['reason'];
@@ -158,18 +161,20 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
   if (start.mode === 'new' && continuation.entry) throw new Error('A new run found saved progress');
 
   const env = createEnvFiles(daemon);
-  const browser = entrySettings.browserPermissionConfigV2 && await (await import('./cloudBrowserTools')).createCloudBrowserTools({
+  const expertWork = createExpertWork(working => daemon.notify('run.experts', { working }), () => drain());
+  const browser =entrySettings.browserPermissionConfigV2 && await (await import('./cloudBrowserTools')).createCloudBrowserTools({
     daemon, env, runId, conversationId, environmentId: start.envId,
     config: () => options.settings.reader.getSnapshot().browserPermissionConfigV2,
     mode: start.permissionMode, ceiling: start.runPermissionCeiling as RunPermissionCeiling ?? null,
     signal, stopped: () => progress.stopped || !progress.confirmed || options.handoffRequested(),
-    takeover: options.browserTakeover, notifyFailure: error => options.log(error.message) });
-  let delegate: ToolDefinition['execute'];
+    takeover: options.browserTakeover, expertWork, notifyFailure: error => options.log(error.message) });
+  let experts: ReturnType<typeof createWorkerExperts>;
   let skills: SkillHost;
   const tools = createWorkerToolInvoker({
     skills: () => skills,
     ceiling: start.runPermissionCeiling, browserTools: browser?.tools,
-    delegate: (input, context) => delegate(input, context),
+    experts: () => experts,
+    savedResults: createSavedResults(createConversationPaths(directories.appDataDir).resultsDir(conversationId)),
     daemon, env, conversationId, runId, signal, permissionMode: start.permissionMode as PermissionMode, deviceTools: start.deviceTools,
     serverTools: start.serverTools,
     goalChanged: (goal) => handleStateConvPatch({ runId, patch: { goal } }),
@@ -221,7 +226,13 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
       await publishLines();
     });
     await queue;
+    await skillChecks.settled();
   }
+  /** Names of the skills the run has loaded; the loop's saved conversation carries them to the next worker. */
+  let activeSkills = (): readonly string[] => [];
+  const skillChecks = createSkillChecks({
+    active: () => activeSkills(), getSkill: name => skills.source.getSkill(name), signal, ...tools.skillCommands,
+  });
   function notify(method: string, params: unknown): void {
     if (queueFailure) throw queueFailure;
     if (method === 'agent.delta') {
@@ -249,10 +260,8 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
         await publishLines();
       });
     } else if (method === 'hook.notify') {
-      const event = record(record(params).event);
-      enqueue(async () => { await emitHook({ ...event, conversationId } as unknown as HookEvent); });
-    } else if (method === 'skillHooks.clearAll') {
-      clearAllHooks();
+      const event = record(record(params).event) as unknown as HookEvent;
+      if (event.type === 'postToolCall') skillChecks.after(event);
     } else if (!DESKTOP_ONLY_NOTIFICATIONS.has(method)) {
       throw new Error(`Runtime notification is unavailable in a worker: ${method}`);
     }
@@ -270,7 +279,8 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
           if (typeof args.path !== 'string' || typeof args.content !== 'string') throw new Error('Invalid atomic write request');
           const target = await canonical(args.path);
           const canvas = path.join(directories.homeDir, '.abu', 'canvas-history');
-          if (!pathIsWithin(path.resolve(args.path), canvas) || !pathIsWithin(target, canvas)) throw new Error('Internal write is outside this task');
+          // The data directory may itself be reached through a link, so each path is compared with its own form of the folder.
+          if (!pathIsWithin(path.resolve(args.path), canvas) || !pathIsWithin(target, await canonical(canvas))) throw new Error('Internal write is outside this task');
           await nodeFs.atomicWriteText(target, args.content);
           return null;
         }
@@ -279,13 +289,9 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
       case 'tool.list':
         return tools.invoker.getAllTools().map(({ execute, ...definition }) => { void execute; return definition; });
       case 'hook.emit': {
-        const event = record(params.event);
+        const event = record(params.event) as unknown as HookEvent;
         if (event.type !== 'preToolCall') throw new Error('Unknown synchronous lifecycle event');
-        const result = await emitHook({ ...event, conversationId, abortSignal: signal } as unknown as HookEvent);
-        const output = { ...result } as unknown as Record<string, unknown>;
-        delete output.abortSignal;
-        delete output.toolContext;
-        return output;
+        return await skillChecks.before(event) ? event : { ...event, blocked: true };
       }
       case 'fileReads.record':
       case 'fileReads.get': {
@@ -301,6 +307,8 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
       }
       case 'snapshot.beforeAiEdit': {
         if (typeof params.path !== 'string') throw new Error('Snapshot path is required');
+        // The computer keeps a deleted file when the results are written back; the trash of the task holds it until then.
+        if (record(params.opts).captureOnly === true) return null;
         const files = record(params.opts).files as ToolFileAccess | undefined;
         if (!files || !tools.owns(files)) throw new Error('Snapshot requires an active file operation');
         if (seenSnapshots.has(params.path)) return null;
@@ -447,11 +455,13 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
           }) });
         },
       };
+      activeSkills = () => conversation.activeSkills ?? [];
       const orchestration = entry?.orchestration as AgentRunParams['orchestration'] | undefined ?? await orchestrateEntry(resources, {
         conversationId, userMessage, settings: entrySettings, modelIdentity, signal, runId,
       });
       if (orchestration.route.team) throw new Error('A worker does not run teams');
-      delegate = createWorkerDelegate(host, continuation, resources, orchestration.route, entrySettings, env);
+      experts = createWorkerExperts({ host, continuation, resources, route: orchestration.route, settings: entrySettings, env,
+        withPerson: () => options.browserTakeover.waiting, expertWork });
       resolveEntryModel(orchestration.route, entrySettings, modelIdentity);
       const provider = getActiveProvider(entrySettings)!;
       const userEntry: Message = {
@@ -466,7 +476,9 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
         runId, clientMessageId: userMessageId, conversationId, userMessage,
         options: { workspacePathSnapshot: ENV_WORKSPACE, authorizationScopeId: runId, prePersistedUserMessageId: userMessageId,
           runPermissionCeiling: start.runPermissionCeiling,
-          allowedTools: toolList.map(tool => tool.name) },
+          // The invoker offers and runs only the tools of this run. A scheduled run hands its exact list to the
+          // loop as well; any other list would take away the loading of rarer tools through tool_search.
+          ...(start.runPermissionCeiling?.source === 'scheduler' && { allowedTools: toolList.map(tool => tool.name) }) },
         orchestration,
         conversationSnapshot: structuredClone(conversation),
         activeSkillInfoSnapshot: resolveActiveSkillInfo(conversation.activeSkills, resources.skills),

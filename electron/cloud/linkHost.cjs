@@ -396,6 +396,7 @@ function createCloudHost(options) {
       const { createTransferHost } = require('./transfer.cjs');
       transfers = createTransferHost({
         dataDir,
+        appDataDir: options.appDataDir,
         records: uploadRecords(),
         publisher: publication(),
         openBulk: (server) => links().bulk(server),

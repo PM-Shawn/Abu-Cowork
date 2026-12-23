@@ -30,6 +30,32 @@ it.each([
   expect(browser.waiting).toBe(false);
 });
 
+it('gives the person one page at a time when several need them', async () => {
+  const answers = new Map(['first', 'second', 'third'].map(id => [id, Promise.withResolvers<{ ok: true }>()]));
+  const request = vi.fn((method: string, params: { toolUseId: string }) =>
+    method === 'wait.enter' ? answers.get(params.toolUseId)!.promise : Promise.resolve({ decision: 'allow' }));
+  const browser = createBrowserTakeover({ request: request as unknown as DaemonChannel['request'] }, new AbortController().signal);
+  const asked = () => request.mock.calls.filter(([method]) => method === 'wait.enter').map(([, params]) => params.toolUseId);
+  const waits = ['first', 'second', 'third'].map(id => browser.wait(pageFixture().page, 'login', id, detail, context));
+  for (const [index, id] of ['first', 'second', 'third'].entries()) {
+    await vi.waitFor(() => expect(asked()).toHaveLength(index + 1));
+    expect(asked().at(-1)).toBe(id);
+    answers.get(id)!.resolve({ ok: true });
+    await expect(waits[index]).resolves.toBe(true);
+  }
+  expect(browser.waiting).toBe(false);
+});
+
+it('ends a page that waits for its turn when the worker aborts', async () => {
+  const request = vi.fn(() => new Promise<never>(() => {}));
+  const controller = new AbortController();
+  const browser = createBrowserTakeover({ request: request as DaemonChannel['request'] }, controller.signal);
+  const waits = ['first', 'second'].map(id => browser.wait(pageFixture().page, 'login', id, detail, context));
+  controller.abort(new Error('Worker stopped'));
+  for (const wait of await Promise.allSettled(waits)) expect(wait).toMatchObject({ status: 'rejected', reason: { message: 'Worker stopped' } });
+  expect(request).toHaveBeenCalledTimes(1);
+});
+
 it('keeps waiting on the same page when confirmation is needed again', async () => {
   const decisions = ['confirm', 'allow'];
   const request = vi.fn(async (method: string) => method === 'wait.enter' ? { ok: true } : { decision: decisions.shift() });

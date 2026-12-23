@@ -439,8 +439,8 @@ export default function ChatView({
   const remoteConv = serverOnly && (cloudState || mirror);
   const composerAnswerRef = useRef<ComposerAnswer>(null);
   const activeConvIsCloud = useIsCloudConversation(activeConvId);
-  // Results written back on moving to this computer, or the choice of a folder for them.
-  const activeConvHasCloudResults = useCloudTaskStore((s) => Boolean(activeConvId && (s.needsFolder[activeConvId] || s.writeBackTurns[activeConvId])));
+  // The choice of a folder for results on their way to this computer, also of a conversation moving here.
+  const activeConvNeedsFolder = useCloudTaskStore((s) => Boolean(activeConvId && s.needsFolder[activeConvId]));
   const activeCloudGoalConversation = useCloudGoalConversation(activeConvId);
   const activeCloudGoal = useCloudTaskStore((s) => (activeCloudGoalConversation ? s.goals[activeCloudGoalConversation] : undefined));
   const sendingToCloud = useHandoffStore(s => Boolean(activeConvId && s.outgoing[activeConvId]));
@@ -2459,7 +2459,7 @@ export default function ChatView({
           />}
           {activeConv.appBinding && appBindingShown(activeConv.appBinding, appsLabOn) && <ConversationAppNotice binding={activeConv.appBinding} />}
           <HandoffWaitingBar conversationId={activeConv.id} />
-          {(activeConvIsCloud || activeConvHasCloudResults) && (
+          {(activeConvIsCloud || activeConvNeedsFolder) && (
             <CloudTaskStatus
               key={activeConv.id}
               composerAnswerRef={composerAnswerRef}

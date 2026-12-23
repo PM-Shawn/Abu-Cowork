@@ -60,5 +60,7 @@ export interface SubagentLoopState {
 export interface SubagentLoopContinuation {
   readonly restored: SubagentLoopState | undefined;
   assertActive?(): Promise<void>;
+  /** Runs one tool call together with its hooks and the save of its result. The calls of a step can overlap. */
+  duringToolCall?<T>(call: () => Promise<T>): Promise<T>;
   save(state: SubagentLoopState): Promise<void>;
 }

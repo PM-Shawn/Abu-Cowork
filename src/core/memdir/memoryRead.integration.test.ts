@@ -27,6 +27,12 @@ vi.mock('../agent/ports/settingsReader', () => ({
   getSettingsReader: () => ({ getSnapshot: () => ({ safety: { enableContentGuard: true, bypass: [] } }) }),
 }));
 
+/** `recall` where there is no past conversation. */
+const recallMemories = createRecallTool(async () => [], {
+  mayOpen: () => true,
+  read: async () => { throw new Error('Unexpected read'); },
+  search: async () => ({ hits: [], failed: false }),
+});
 const context = { workspacePath: '/work/demo' };
 const filename = 'note.md';
 const note = '---\nname: topic\ncreated: 1\nupdated: 1\n---\nGLOBAL_BODY';
@@ -53,7 +59,7 @@ describe('memory read states', () => {
     const journal = createLibraryTransfers(root);
     const before = watcher.snapshot();
     await journal.record([{ from, path, sha256: memoryHash(note), rename: false }]);
-    const result = tool === 'recall' ? await createRecallTool(async () => []).execute({ query: 'topic' }, context)
+    const result = tool === 'recall' ? await recallMemories.execute({ query: 'topic' }, context)
       : await readMemoryTool.execute({ filename }, context);
     expect(result).toContain('GLOBAL_BODY');
     expect(files.get(project + '/' + filename)).toContain('accessCount: 1');
@@ -270,7 +276,7 @@ describe('memory read states', () => {
       if (command === 'memory_read') files.set(global + '/note.md', note.replace('created:', 'private: YES\ncreated:'));
       return result;
     });
-    const result = mode === 'recall' ? await createRecallTool(async () => []).execute({ query: 'topic' }, { workspacePath: '' })
+    const result = mode === 'recall' ? await recallMemories.execute({ query: 'topic' }, { workspacePath: '' })
       : await findRelevantMemories('topic', null);
     expect(JSON.stringify(result)).not.toContain('GLOBAL_BODY');
   });
@@ -305,7 +311,7 @@ describe('memory field boundaries', () => {
     }
     expect.soft(await loadMemoryIndex()).toBe('');
     await expect.soft(findRelevantMemories('topic', null)).rejects.toThrow('Cannot read memory file');
-    const result = await createRecallTool(async () => []).execute({ query: 'topic' }, { workspacePath: '' });
+    const result = await recallMemories.execute({ query: 'topic' }, { workspacePath: '' });
     expect.soft(result).toBe(getI18n().toolResult.recall.memoryReadFailed);
     expect(files.snapshot()).toEqual(before);
   });
@@ -317,7 +323,7 @@ describe('memory field boundaries', () => {
     expect.soft(await snapshotMemories()).toMatchObject([{ filename, private: true }]);
     expect.soft(await loadMemoryIndex()).toBe('');
     expect.soft(await findRelevantMemories('topic', null)).toEqual([]);
-    const result = await createRecallTool(async () => []).execute({ query: 'topic' }, { workspacePath: '' });
+    const result = await recallMemories.execute({ query: 'topic' }, { workspacePath: '' });
     expect.soft(result).not.toContain('73000');
     expect(files.get(global + '/note.md')).toBe(raw);
   });

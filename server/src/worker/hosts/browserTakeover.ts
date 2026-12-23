@@ -54,6 +54,8 @@ interface Handoff {
   shown: Window;
   transfer?: Transfer;
   opening?: Promise<void>;
+  /** Settles once the person's part has ended and another page may wait. */
+  released: PromiseWithResolvers<void>;
 }
 
 export class BrowserHandoffRequired extends Error {
@@ -179,11 +181,14 @@ export function createBrowserTakeover(daemon: Pick<DaemonChannel, 'request'>, si
     get waiting() { return waiting !== undefined; },
     async wait(page: Page, kind: BrowserHandoffKind, toolUseId: string, detail: WaitDetail, screen: ScreenReader): Promise<boolean> {
       signal.throwIfAborted();
-      if (waiting) throw new Error('Another browser page already needs the person');
+      // Experts working side by side can each reach a page that needs the person; the person gets one page at a time.
+      while (waiting) await waiting.released.promise;
+      signal.throwIfAborted();
       const browser = page.context().browser();
       if (!browser?.isConnected() || page.isClosed()) throw new Error('The browser page is unavailable for handoff');
       const original = createWindow(page, undefined, screen);
-      const handoff: Handoff = { toolUseId, page, origins: new Set([new URL(String(detail.origin)).origin]), windows: [original], shown: original };
+      const handoff: Handoff = { toolUseId, page, origins: new Set([new URL(String(detail.origin)).origin]), windows: [original], shown: original,
+        released: Promise.withResolvers<void>() };
       watch(handoff, original);
       waiting = handoff;
       const stopped = Promise.withResolvers<never>();
@@ -213,6 +218,7 @@ export function createBrowserTakeover(daemon: Pick<DaemonChannel, 'request'>, si
           if (handoff.transfer) await closeTransfer(handoff, handoff.transfer);
         } finally {
           waiting = undefined;
+          handoff.released.resolve();
           // The step goes on in the page that waited; the windows opened during the takeover close with it.
           const windows = handoff.windows;
           handoff.windows = [];

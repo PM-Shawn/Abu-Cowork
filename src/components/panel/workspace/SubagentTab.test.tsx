@@ -9,7 +9,9 @@ import {
   BATCH_PROGRESS_MAX_RICH_CONTENT_BYTES,
   useBatchProgressStore,
 } from '@/stores/batchProgressStore';
+import { cloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
 import { useChatStore } from '@/stores/chatStore';
+import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { useTaskExecutionStore } from '@/stores/taskExecutionStore';
 import { makeBatchKey, type BatchIdentity } from '@/types';
 import { collectMemberDispatches } from '@/components/team/teamDispatches';
@@ -98,6 +100,33 @@ describe('SubagentTab', () => {
       'src',
       'data:image/png;base64,aW1hZ2U=',
     );
+  });
+
+  it('shows whether an expert of a cloud batch works or waits, and offers no stop of its own', () => {
+    const snapshot = { status: 'connected', revision: 1, server: { deviceId: 'd', serverId: 's', serverName: 'Server', serverEndpointId: 'e' } } as CloudSnapshot;
+    const connected = vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue(snapshot);
+    const cloudIdentity: BatchIdentity = { conversationId: 'cloud-batch', assistantMessageId: 'a', batchToolCallId: 'batch' };
+    useCloudTaskStore.getState().setConversations([
+      { id: 'cloud-batch', title: 'Report', location: 'cloud', locationCurrent: true, updatedAt: 1, contentRevision: 1, status: 'running' },
+    ], snapshot, []);
+    useChatStore.setState((state) => {
+      state.conversations['cloud-batch'] = { id: 'cloud-batch', title: 'Report', createdAt: 1, updatedAt: 1, status: 'running', readOnly: true, messages: [
+        { id: 'a', role: 'assistant', content: '', loopId: 'r', timestamp: 1, toolCalls: [
+          { id: 'batch', name: 'run_agent_batch', input: { concurrency: 1, tasks: [{ task: 'North' }, { task: 'South' }] } },
+        ] },
+      ] };
+    });
+    try {
+      const working = render(<SubagentTab identity={cloudIdentity} taskIndex={0} title="North" />);
+      expect(headerOf(working.container)).toHaveTextContent('Running');
+      expect(within(headerOf(working.container)).queryByRole('button')).toBeNull();
+      working.unmount();
+      const waiting = render(<SubagentTab identity={cloudIdentity} taskIndex={1} title="South" />);
+      expect(headerOf(waiting.container)).toHaveTextContent('Queued');
+    } finally {
+      connected.mockRestore();
+      useCloudTaskStore.getState().setConversations([], snapshot, []);
+    }
   });
 
   it('replays a member process from the message snapshot when the live batch is gone', () => {

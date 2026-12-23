@@ -39,10 +39,10 @@ export interface PresentFilesOnDisk {
  * A list checked before shows its last answer at once while this mount checks
  * it again; a list never checked shows `null` until its check answers. While
  * `enabled` is false the files are an empty list and nothing is read from
- * disk. The list is checked when it changes and each time the window regains
- * focus.
+ * disk. The list is checked when it changes, each time the window regains
+ * focus and when `revision` changes: the caller knows that files arrived.
  */
-export function usePresentFilesOnDisk(files: readonly PresentedFile[], enabled: boolean): PresentFilesOnDisk {
+export function usePresentFilesOnDisk(files: readonly PresentedFile[], enabled: boolean, revision = 0): PresentFilesOnDisk {
   // Callers pass a fresh array per render; the serialized list is the identity.
   const serialized = JSON.stringify(files);
   const key = listKey(files);
@@ -71,7 +71,7 @@ export function usePresentFilesOnDisk(files: readonly PresentedFile[], enabled: 
       cancelled = true;
       window.removeEventListener('focus', onFocus);
     };
-  }, [serialized, key, active]);
+  }, [serialized, key, active, revision]);
 
   if (!active) return { files: NO_FILES, checked: true };
   if (check !== null && check.key === serialized) return { files: check.files, checked: true };

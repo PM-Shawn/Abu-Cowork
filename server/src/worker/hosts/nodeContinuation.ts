@@ -5,7 +5,11 @@ import type { RuntimeContinuationPort, RuntimeLoopState } from '@/core/agent/run
 import { RuntimeContinuationFailure } from '@/core/agent/runtimeContinuation';
 import type { SubagentLoopState } from '@/core/agent/subagentContinuation';
 import { snapshotConversationFileReads, restoreConversationFileReads, inspectConversationFileReads } from '@/core/tools/fileReadRecordsCore';
+import { TOOL_NAMES } from '@/core/tools/toolNames';
 import { canonicalize } from 'json-canonicalize';
+import { startedExpert } from '../toolUseId';
+
+const EXPERT_CALLS: ReadonlySet<string> = new Set([TOOL_NAMES.DELEGATE_TO_AGENT, TOOL_NAMES.RUN_AGENT_BATCH]);
 
 const id = z.string().min(1).max(1024);
 const count = z.number().int().nonnegative();
@@ -181,8 +185,8 @@ export async function createNodeContinuation(
         dispatched: patch.dispatched ? { ...snapshot?.dispatched, ...patch.dispatched } : snapshot?.dispatched });
       if (patch.loop && state.dispatched) {
         const turn = patch.loop.turn;
-        for (const id of Object.keys(state.dispatched)) {
-          if (!turn?.calls.some(call => call.id === id) || turn.records[id]?.result) delete state.dispatched[id];
+        for (const key of Object.keys(state.dispatched)) {
+          if (!turn?.calls.some(call => startedExpert(call, key) && !turn.records[call.id]?.result)) delete state.dispatched[key];
         }
         if (!Object.keys(state.dispatched).length) delete state.dispatched;
       }
@@ -201,17 +205,20 @@ export async function createNodeContinuation(
     entry: snapshot?.entry as unknown as NodeContinuationEntry | undefined,
     /** Rounds of the latest saved progress. */
     roundsUsed: (): number => (snapshot?.loop?.turnCount ?? restored?.turnCount ?? 0) + (snapshot?.subagent?.completedTurns ?? 0),
-    subagent(runId: string, callId?: string) {
-      const prepared = callId ? snapshot?.loop?.turn?.calls.some(call => call.id === callId && call.name === 'delegate_to_agent')
+    /** The progress of one expert: of the run itself, or of a call (`key`, see `expertKey`) of the current step. */
+    subagent(runId: string, key?: string) {
+      const prepared = key ? snapshot?.loop?.turn?.calls.some(call => EXPERT_CALLS.has(call.name) && startedExpert(call, key))
         : snapshot?.loop?.delegate?.runId === runId;
       if (!prepared) throw new RuntimeContinuationFailure('Expert progress requires its saved delegation');
       return {
-        get restored() { return (callId ? snapshot?.dispatched?.[callId] : snapshot?.subagent) as unknown as SubagentLoopState | undefined; },
+        get restored() { return (key ? snapshot?.dispatched?.[key] : snapshot?.subagent) as unknown as SubagentLoopState | undefined; },
         assertActive: port.assertActive,
         async save(state: SubagentLoopState) {
           if (!snapshot || state.agentRunId !== runId) throw new RuntimeContinuationFailure('Expert identity changed');
-          const subagent = state as unknown as z.infer<typeof subagentSchema>;
-          await save({ status: 'running', ...(callId ? { dispatched: { [callId]: subagent } } : { subagent }),
+          // Up to sixteen experts of a batch are saved together. One that has its result needs nothing else to go on.
+          const kept = key && state.result ? { ...state, systemPrompt: '', tools: [], messages: [], turn: undefined } : state;
+          const subagent = kept as unknown as z.infer<typeof subagentSchema>;
+          await save({ status: 'running', ...(key ? { dispatched: { [key]: subagent } } : { subagent }),
             fileReads: snapshotConversationFileReads(identity.conversationId) });
         },
       };

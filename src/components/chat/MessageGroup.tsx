@@ -25,6 +25,11 @@ import BatchProgress from './BatchProgress';
 import MarkdownRenderer from './MarkdownRenderer';
 import FileAttachment, { ImagePreviewCard, ImageThumbnail, isImageFile } from './FileAttachment';
 import ChangedFilesCard from './ChangedFilesCard';
+import { MAX_FILE_CARDS_SHOWN } from './fileCardLimit';
+import CloudReplyFiles from '@/components/cloud/CloudReplyFiles';
+import CloudWriteBacks from '@/components/cloud/CloudWriteBacks';
+import { CLOUD_WORKSPACE } from '@/core/cloud/attachments';
+import { useCloudReply } from '@/hooks/useCloudReply';
 import SourcesSection from './SourcesSection';
 import { getConversationAgentState, useChatStore, useActiveConversation } from '@/stores/chatStore';
 import { usePreviewStore } from '@/stores/previewStore';
@@ -61,10 +66,12 @@ import { GROUP_CONTENT_GAP } from './chatSpacing';
 import {
   rollupBatchRows,
   compactBatchRollupSummary,
+  rowsFromCloudBatch,
   rowsFromLiveBatch,
   rowsFromLegacyResult,
   rowsFromPersistedSummary,
   rowsFromUnknown,
+  savedMemberSteps,
   shouldRenderBatchProgressCard,
   type BatchRowsRollup,
 } from './batchProgressViewModel';
@@ -237,9 +244,6 @@ function extractMarkdownImages(text: string): string[] {
 function stripMarkdownImages(text: string): string {
   return text.replace(/!\[[^\]]*\]\([^)]+\)\n?/g, '').trim();
 }
-
-// File cards a declared-mode group shows before its "all files" button is pressed.
-const MAX_FILE_CARDS_SHOWN = 4;
 
 const LEGACY_STOP_MARKER = /\s*\*\[已停止\]\*\s*$/;
 
@@ -916,27 +920,46 @@ export default function MessageGroup({ conversationId, messages, failure, readOn
 
   // Declared mode: the cards are the presented files that are on disk. The
   // check starts once the group is done, so no card shows before it answers.
+  // A cloud reply's files are where its results are written back, or on the
+  // server for a task without a folder of this computer (`CloudReplyFiles`).
   const workspacePath = useChatStore((s) => s.conversations[conversationId]?.workspacePath ?? null);
-  const declaredFiles = useMemo(
+  const cloudTurnActive = !!cloudRunning && isLastGroupProp;
+  const presentedFiles = useMemo(
     () => (declaredMode ? collectPresentedFiles(allToolCalls) : []),
     [declaredMode, allToolCalls],
   );
-  const { files: onDiskFiles, checked: onDiskChecked } = usePresentFilesOnDisk(declaredFiles, declaredMode && isGroupDone);
+  const { turns: writeBackTurns, files: cloudFiles, writeBacks, onThisComputer } = useCloudReply({
+    conversationId, loopId, presented: presentedFiles, cloudConversation: !!cloudConversation, isLastGroup: isLastGroupProp, isLastGroupOfLoop,
+  });
+  const declaredFiles = useMemo(
+    () => presentedFiles.flatMap((file) => {
+      const path = onThisComputer(file.path);
+      return path === null ? [] : [{ ...file, path }];
+    }),
+    [presentedFiles, onThisComputer],
+  );
+  const filesSettled = isGroupDone && !cloudTurnActive;
+  const { files: onDiskFiles, checked: onDiskChecked } = usePresentFilesOnDisk(declaredFiles, declaredMode && filesSettled, writeBacks);
   const [allFilesShown, setAllFilesShown] = useState(false);
 
   // Declared mode: file names and paths in the reply text that name a file this
   // turn wrote or presented open it in the side preview. The serialized list
   // keeps the resolver stable across renders, which MarkdownRenderer requires.
   const turnFilePathsKey = useMemo(
-    () => JSON.stringify(declaredMode ? collectTurnFilePaths(allToolCalls, workspacePath) : []),
-    [declaredMode, allToolCalls, workspacePath],
+    // The files of a cloud turn reach this computer once it has ended.
+    () => JSON.stringify(declaredMode && !cloudTurnActive ? collectTurnFilePaths(allToolCalls, cloudConversation ? CLOUD_WORKSPACE : workspacePath) : []),
+    [declaredMode, allToolCalls, cloudConversation, cloudTurnActive, workspacePath],
   );
   const resolveTurnFileMention = useMemo(() => {
     const turnFilePaths = JSON.parse(turnFilePathsKey) as string[];
     return turnFilePaths.length > 0
-      ? (text: string) => resolveFileMention(text, turnFilePaths)
+      ? (text: string) => {
+        const mention = resolveFileMention(text, turnFilePaths);
+        const path = mention && onThisComputer(mention.path);
+        return path ? { ...mention, path } : null;
+      }
       : undefined;
-  }, [turnFilePathsKey]);
+  }, [turnFilePathsKey, onThisComputer]);
 
   // Declared-mode auto-preview: decided once per mount, for the last group, by
   // the first answer of this mount's disk check after a run this mount watched
@@ -982,6 +1005,8 @@ export default function MessageGroup({ conversationId, messages, failure, readOn
   }, [executionSteps, persistedExecutionSteps]);
 
   const liveBatches = useBatchProgressStore((s) => s.batches);
+  // A call of the turn the server works on has no result until it ends.
+  const cloudBatchRuns = useCallback((toolCall: ToolCall) => cloudTurnActive && toolCall.result === undefined, [cloudTurnActive]);
 
   // Build render segments: text and merged step groups
   const segments = useMemo(
@@ -1002,10 +1027,11 @@ export default function MessageGroup({ conversationId, messages, failure, readOn
         batchToolCallId: toolCall.id,
       };
       return liveBatches[makeBatchKey(identity)] !== undefined
+        || cloudBatchRuns(toolCall)
         || shouldRenderBatchProgressCard(toolCall, identity);
       });
     },
-    [messages, activeExecSteps, workflowSteps, conversationId, liveBatches, compressingAtMessageCount, loopId]
+    [messages, activeExecSteps, workflowSteps, conversationId, liveBatches, compressingAtMessageCount, loopId, cloudBatchRuns]
   );
   const batchSegments = useMemo(
     () => segments.filter((seg): seg is Extract<RenderSegment, { kind: 'batch' }> => seg.kind === 'batch'),
@@ -1021,13 +1047,14 @@ export default function MessageGroup({ conversationId, messages, failure, readOn
       const liveBatch = liveBatches[makeBatchKey(identity)];
       const rows = liveBatch
         ? rowsFromLiveBatch(liveBatch, Date.now())
+        : cloudBatchRuns(segment.toolCall) ? rowsFromCloudBatch(identity, segment.toolCall, [], t)
         : rowsFromPersistedSummary(identity, segment.toolCall, t)
           ?? rowsFromLegacyResult(segment.toolCall, t)
           ?? (segment.toolCall.isExecuting ? rowsFromUnknown(segment.toolCall, t) : undefined);
       if (!rows) return rollup;
       return addBatchRollup(rollup, rollupBatchRows(rows));
     }, emptyBatchRollup());
-  }, [batchSegments, conversationId, liveBatches, t]);
+  }, [batchSegments, conversationId, liveBatches, cloudBatchRuns, t]);
 
   // Typing-dots gate: track the message that is actually streaming, NOT the
   // whole group. agentLoop spawns a fresh empty assistant message per turn, so a
@@ -1206,6 +1233,7 @@ export default function MessageGroup({ conversationId, messages, failure, readOn
           <BatchProgress
             identity={identity}
             toolCall={seg.toolCall}
+            cloudSteps={cloudBatchRuns(seg.toolCall) ? savedMemberSteps(messages, seg.toolCall.id) : undefined}
           />
         </MessageErrorBoundary>
       );
@@ -1582,10 +1610,13 @@ export default function MessageGroup({ conversationId, messages, failure, readOn
               </>
             )}
 
+            {filesSettled && cloudFiles.length > 0 && <CloudReplyFiles conversationId={conversationId} files={cloudFiles} />}
+
             {/* What the turn changed on disk, once per loop and once the run has ended. */}
             {isLastGroupOfLoop && isGroupDone && loopId && (
               <ChangedFilesCard conversationId={conversationId} loopId={loopId} />
             )}
+            {filesSettled && writeBackTurns.length > 0 && <CloudWriteBacks conversationId={conversationId} turns={writeBackTurns} />}
 
             {/* Sources section - below file attachments */}
             {searchResults.length > 0 && !isStreaming && (

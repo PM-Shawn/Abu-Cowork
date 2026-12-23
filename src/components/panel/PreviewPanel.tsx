@@ -296,6 +296,7 @@ export default function PreviewPanel({
   line,
   lineRequest,
   keptCopy = false,
+  cloudFile = false,
 }: {
   filePath?: string;
   tabId?: string;
@@ -310,6 +311,8 @@ export default function PreviewPanel({
    * of it is recorded.
    */
   keptCopy?: boolean;
+  /** The kept copy is of a file a cloud task made, which the server holds. */
+  cloudFile?: boolean;
 } = {}) {
   // Back-compat: without a `filePath` prop (older call sites, before
   // workspace tabs existed), fall back to the store's single previewFilePath.
@@ -976,7 +979,7 @@ export default function PreviewPanel({
 
       {keptCopy && (
         <div className="shrink-0 px-3 pt-2">
-          <InlineMessage tone="info">{t.panel.keptCopyNotice}</InlineMessage>
+          <InlineMessage tone="info">{cloudFile ? t.panel.cloudFileNotice : t.panel.keptCopyNotice}</InlineMessage>
         </div>
       )}
 

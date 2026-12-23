@@ -5,7 +5,7 @@ import { createInterface } from 'node:readline';
 import { fatal, StorageFailure } from '../store/store';
 import {
   parseDaemonNotification, parseWorkerNotification, parseWorkerParams, parseWorkerResult,
-  type DaemonMethod, type DaemonNotification, type WorkerMethod,
+  type DaemonMethod, type DaemonNotification, type WorkerMethod, type WorkerNotification,
 } from '@abu/protocol/worker';
 
 // The daemon's end of one worker process (task brief §6.4): NDJSON JSON-RPC 2.0
@@ -24,7 +24,7 @@ export class WorkerRequestFailure extends Error {
 
 export interface WorkerHandler {
   request(method: DaemonMethod, params: Record<string, unknown>): Promise<unknown>;
-  notify(method: 'run.lines' | 'run.output', params: Record<string, unknown>): void;
+  notify(method: WorkerNotification, params: Record<string, unknown>): void;
 }
 
 export interface WorkerLaunch {
@@ -118,7 +118,7 @@ export function spawnWorker(launch: WorkerLaunch): WorkerProcess {
     if (typeof message.method === 'string') {
       if (message.id === undefined) {
         const params = parseWorkerNotification(message.method, message.params) as Record<string, unknown>;
-        launch.handler.notify(message.method as 'run.lines' | 'run.output', params);
+        launch.handler.notify(message.method as WorkerNotification, params);
         return;
       }
       answer(String(message.id), message.method, message.params).then(undefined, error => {

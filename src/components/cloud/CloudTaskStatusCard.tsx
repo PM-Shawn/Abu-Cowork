@@ -4,9 +4,7 @@ import { format, useI18n } from '@/i18n';
 import { Button } from '@/components/ds/button';
 import { useConfirm } from '@/components/ds/confirm-context';
 import { AppIcons } from '@/components/ds/icons';
-import { Disclosure } from '@/components/ds/disclosure';
 import { InlineMessage } from '@/components/ds/inline-message';
-import ChangedFilesCard from '@/components/chat/ChangedFilesCard';
 import RunErrorDetails from '@/components/chat/RunErrorDetails';
 import type { ArrivedQuestion, ComposerAnswer } from '@/components/chat/UserQuestionDock';
 import CloudTaskWait from './CloudTaskWait';
@@ -19,19 +17,14 @@ import {
   cloudRunStatusLabel,
   cloudSendFailureReason,
   formatCloudBytes,
-  pickAndSaveResultFiles,
   pickAndWriteBackMissingFolder,
   sendCloudTaskFromConversation,
 } from '@/core/cloud/cloudTaskRuntime';
-import type { FileChange } from '@/core/cloud/uploadRecords';
 import { useCloudConversationState } from '@/hooks/useConversationMove';
 import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore, type CloudConversationState } from '@/stores/cloudTaskStore';
 import { useRunLocationStore } from '@/stores/runLocationStore';
-import { useToastStore } from '@/stores/toastStore';
 import type { UpstreamErrorDetails } from '@/types';
-
-const EMPTY_FILES: FileChange[] = [];
 
 function RunState({ conversation, onArrivedWithoutFocus, composerAnswerRef }: {
   composerAnswerRef?: Ref<ComposerAnswer>;
@@ -176,12 +169,7 @@ export default function CloudTaskStatus({ conversationId, onArrivedWithoutFocus,
   const needsFolder = useCloudTaskStore((state) => state.needsFolder[conversationId] === true);
   const sentFolder = useChatStore((state) => state.conversationIndex[conversationId]?.workspacePath);
   const originalFolder = conversation?.origin?.path ?? sentFolder;
-  const turns = useCloudTaskStore((state) => state.writeBackTurns[conversationId]);
-  const resultFiles = useCloudTaskStore((state) => state.resultFiles[conversationId] ?? EMPTY_FILES);
-  const [saving, setSaving] = useState<FileChange | 'all' | null>(null);
-  const savingRef = useRef(false);
   const [choosing, setChoosing] = useState(false);
-  const latestTurn = turns?.at(-1);
   const chooseFolder = async () => {
     if (choosing) return;
     setChoosing(true);
@@ -189,23 +177,6 @@ export default function CloudTaskStatus({ conversationId, onArrivedWithoutFocus,
       await pickAndWriteBackMissingFolder(cloudConnection, conversationId, t.cloud.chooseSaveLocation);
     } finally {
       setChoosing(false);
-    }
-  };
-
-  const saveFiles = async (selection: FileChange | 'all') => {
-    if (savingRef.current) return;
-    savingRef.current = true;
-    setSaving(selection);
-    try {
-      const all = selection === 'all';
-      const saved = await pickAndSaveResultFiles(cloudConnection, conversationId, all ? resultFiles : [selection],
-        all ? t.cloud.saveAll : t.cloud.saveToComputer);
-      if (saved) useToastStore.getState().addToast({
-        type: 'success', title: all ? format(t.cloud.savedResults, { count: saved.length }) : format(t.cloud.savedFileNotice, { name: saved[0] }),
-      });
-    } finally {
-      savingRef.current = false;
-      setSaving(null);
     }
   };
 
@@ -224,58 +195,6 @@ export default function CloudTaskStatus({ conversationId, onArrivedWithoutFocus,
         >
           {originalFolder ? format(t.cloud.missingFolderPath, { path: originalFolder }) : t.cloud.missingFolderPrompt}
         </InlineMessage>
-      )}
-
-      {latestTurn && (
-        <div className="space-y-2" data-testid="cloud-write-back">
-          {latestTurn.loopId && <ChangedFilesCard conversationId={conversationId} loopId={latestTurn.loopId} />}
-          {Object.entries(latestTurn.asideNames).map(([path, asideName]) => (
-            <InlineMessage key={`aside:${path}`} tone="info">
-              {format(t.cloud.savedAsideNotice, { name: path, aside: asideName })}
-            </InlineMessage>
-          ))}
-          {latestTurn.keptFiles.map((path) => (
-            <InlineMessage key={`kept:${path}`} tone="info">
-              {format(t.cloud.keptFileNotice, { name: path })}
-            </InlineMessage>
-          ))}
-          {latestTurn.excluded && latestTurn.excluded.length > 0 && (
-            <div className="rounded-panel border border-separator bg-surface px-3 py-2">
-              <Disclosure title={format(t.cloud.notWrittenBackCount, { count: latestTurn.excluded.length })}>
-                <ul className="space-y-1 text-ui-sm text-label-secondary">
-                  {latestTurn.excluded.map((item) => (
-                    <li key={item.name}>
-                      <div title={item.name} className="truncate font-code text-mono">{item.name}</div>
-                      {item.reason === 'nameConflict' && <div>{t.cloud.excludedNameConflict}</div>}
-                    </li>
-                  ))}
-                </ul>
-              </Disclosure>
-            </div>
-          )}
-        </div>
-      )}
-
-      {resultFiles.length > 1 && (
-        <div className="flex items-center justify-between gap-3 text-ui text-label">
-          {format(t.cloud.resultCount, { count: resultFiles.length })}
-          <Button size="sm" variant="secondary" busy={saving === 'all'} disabled={!!saving && saving !== 'all'} onClick={() => { void saveFiles('all'); }}>
-            {t.cloud.saveAll}
-          </Button>
-        </div>
-      )}
-      {resultFiles.length > 0 && (
-        <ul className="max-h-48 divide-y divide-separator overflow-y-auto rounded-panel border border-separator bg-surface" aria-label={t.cloud.saveToComputer}>
-          {resultFiles.map((file) => (
-            <li key={file.path} className="flex items-center gap-3 px-3 py-2 text-ui-sm text-label">
-              <span className="min-w-0 flex-1 truncate" title={file.path}>{file.path}</span>
-              <span className="shrink-0 text-label-tertiary">{formatCloudBytes(file.size)}</span>
-              <Button size="sm" variant="secondary" busy={saving === file} disabled={!!saving && saving !== file} onClick={() => { void saveFiles(file); }}>
-                {t.cloud.saveToComputer}
-              </Button>
-            </li>
-          ))}
-        </ul>
       )}
     </div>
   );

@@ -29,7 +29,7 @@ const OFFICE_EXTENSIONS = new Set(['.docx', '.xlsx', '.pptx']);
 const DOCUMENT_PARAMETERS = ['pages', 'text_offset', 'region', 'rotate', 'image_index'] as const;
 
 /** The document parameters a read_file call carries. */
-export function documentParametersOf(input: Record<string, unknown>): string[] {
+function documentParametersOf(input: Record<string, unknown>): string[] {
   return DOCUMENT_PARAMETERS.filter((name) => given(input[name]));
 }
 

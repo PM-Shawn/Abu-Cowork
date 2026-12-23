@@ -10,6 +10,7 @@ import { EnvBackgroundJobs } from '../env/backgroundJobs';
 import { refreshSkills } from '../env/skills';
 import path from 'node:path';
 import sharp from 'sharp';
+import { gzipSync, strToU8, zipSync } from 'fflate';
 import { chromium } from 'playwright-core';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { createConversationPaths } from '@/core/session/conversationPaths';
@@ -33,7 +34,7 @@ import { manualClock } from '../testing/fixtures';
 import { externalInputDigest } from './externalOps';
 import { workerToolUseId } from './toolUseId';
 import { createNodeContinuation } from './hosts/nodeContinuation';
-import { createDaemonStore, requestsOf, startAttempt, type AttemptOptions, type DaemonStore, type WorkerAttempt,
+import { createDaemonStore, documentPython, requestsOf, startAttempt, type AttemptOptions, type DaemonStore, type WorkerAttempt,
   type WorkerRequest } from './testing/testDaemon';
 import { startFakeModel, type ModelAnswer, type ModelCall } from './testing/fakeModelServer';
 
@@ -196,6 +197,16 @@ function noisePhoto(width: number, height: number): Promise<Buffer> {
 const question = {
   questions: [{ header: 'Scope', question: 'Which folder?', multiSelect: false, options: [{ label: 'reports' }, { label: 'drafts' }] }],
 };
+
+/** A Word file that holds one paragraph of text and one picture. */
+function wordFile(text: string, picture: Uint8Array): Uint8Array {
+  const relation = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships/image';
+  return zipSync({
+    'word/document.xml': strToU8(`<w:document><w:body><w:p><w:r><w:t>${text}</w:t></w:r><w:r><w:drawing><a:blip r:embed="rId1"/></w:drawing></w:r></w:p></w:body></w:document>`),
+    'word/_rels/document.xml.rels': strToU8(`<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="${relation}" Target="media/image1.png"/></Relationships>`),
+    'word/media/image1.png': picture,
+  });
+}
 
 /** A loopback site served under two hostnames, so an embedded document is another website. */
 async function twoSiteServer(handler: (url: string, response: ServerResponse) => void | Promise<void>) {
@@ -3840,6 +3851,51 @@ document.getElementById('user').addEventListener('input', () => {
     expect(toolResults(run.model.calls[1]).web_search).toContain(`<!--SEARCH_JSON:${JSON.stringify(results)}-->`);
   }, 20_000);
 
+  it('holds every path of a patch, a deletion and a presented file to the limits of an unattended run', async () => {
+    const patch = (...body: string[]) => ({ input: ['*** Begin Patch', ...body, '*** End Patch'].join('\n') });
+    const run = await fixture((_call, index) => index ? 'Done.' : { calls: [
+      { id: 'inside', name: 'apply_patch', input: patch('*** Add File: made.txt', '+Made') },
+      { id: 'moved', name: 'apply_patch', input: patch('*** Update File: kept.txt', '*** Move to: /home/abu/kept.txt', '@@', '-Kept', '+Moved') },
+      { id: 'delete', name: 'delete_file', input: { path: '../home/abu/own.txt' } },
+      { id: 'present', name: 'present_files', input: { files: [{ path: 'kept.txt' }] } },
+    ] });
+    const options = run.options({ start: { runPermissionCeiling: { version: 1, source: 'trigger', capability: 'safe_tools' } } });
+    const { workspace, home } = options.environment;
+    await fs.writeFile(path.join(workspace, 'kept.txt'), 'Kept\n');
+    await fs.writeFile(path.join(home, 'own.txt'), 'Own');
+    const attempt = await launch(options);
+    expect((await settle(attempt)).settled, attempt.stderr()).toMatchObject({ stopReason: 'completed' });
+    expect(await fs.readFile(path.join(workspace, 'made.txt'), 'utf8')).toContain('Made');
+    expect(await fs.readFile(path.join(workspace, 'kept.txt'), 'utf8')).toBe('Kept\n');
+    expect(await fs.readFile(path.join(home, 'own.txt'), 'utf8')).toBe('Own');
+    await expect(fs.access(path.join(home, 'kept.txt'))).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(['moved', 'delete', 'present'].map(id => String(recordedCall(attempt, id)?.result).startsWith('Error'))).toEqual([true, true, true]);
+  }, 20_000);
+
+  it('answers the display and self-description tools from what the task really offers', async () => {
+    const run = await fixture((_call, index) => index ? 'Done.' : { calls: [
+      { id: 'guide', name: 'read_me', input: { modules: ['chart'] } },
+      { id: 'chart', name: 'show_widget', input: { title: 'sales', widget_code: '<svg viewBox="0 0 10 10"><rect width="10" height="10"/></svg>', loading_messages: ['Drawing'] } },
+      { id: 'unfinished', name: 'show_widget', input: { title: 'sales', widget_code: '<svg/>' } },
+      { id: 'question', name: 'ask_user_question', input: { questions: [{ header: 'A header that is too long', question: 'Which?', multiSelect: false, options: [{ label: 'A' }, { label: 'B' }] }] } },
+      { id: 'find', name: 'tool_search', input: { query: 'delete_file' } },
+      { id: 'tools', name: 'capability_snapshot', input: {} },
+    ] });
+    const attempt = await launch(run.options());
+    expect((await settle(attempt)).settled, attempt.stderr()).toMatchObject({ stopReason: 'completed' });
+    const result = (id: string) => String(recordedCall(attempt, id)?.result);
+    expect(result('guide').length).toBeGreaterThan(500);
+    expect(result('chart')).toContain('[widget:ok]');
+    // A call the model can correct is answered; the run goes on.
+    expect(result('unfinished')).toMatch(/^Error executing tool "show_widget": .*loading_messages/);
+    expect(result('question')).toMatch(/^Error executing tool "ask_user_question": .*header/i);
+    expect(requestsOf(attempt, 'wait.enter')).toEqual([]);
+    expect(result('find')).toContain('### delete_file');
+    expect(run.model.calls[1].tools?.map(tool => tool.function.name)).toContain('delete_file');
+    expect(result('tools')).toContain('delete_file');
+    expect(result('tools')).not.toContain('clipboard_read');
+  }, 20_000);
+
   it.each(['append', 'clear', 'limit'])('rechecks the entire memory change on a conflict during %s', async action => {
     const run = await fixture((_call, index) => index ? 'Done.' : { calls: [{
       id: 'save', name: 'update_memory', input: { action: action === 'clear' ? 'clear' : 'append', name: 'fresh', content: 'new note' },
@@ -3904,7 +3960,7 @@ document.getElementById('user').addEventListener('input', () => {
           if (method === 'memory.epoch') return { result: library.epoch() };
           if (method === 'memory.commit') return { result: await library.commitMemory(projectKey, params as DaemonParams<'memory.commit'>) };
           if (method === 'memory.touch') return { result: library.touchMemory(projectKey, params as DaemonParams<'memory.touch'>) };
-          if (method === 'memory.conversations') return { result: [] };
+          if (method === 'memory.conversations' || method === 'memory.conversations.search') return { result: [] };
         },
       }));
       expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
@@ -3997,6 +4053,74 @@ document.getElementById('user').addEventListener('input', () => {
     }
   }, 20_000);
 
+  it('runs the checks of a loaded skill around tool calls, each once its command is allowed, across worker replacement', async () => {
+    const run = await fixture((_call, index) => {
+      if (index === 0) return { calls: [{ id: 'load', name: 'use_skill', input: { skill_name: 'guard' } }] };
+      if (index === 1) return { calls: [{ id: 'first', name: 'write_file', input: { path: 'first.txt', content: 'one' } }] };
+      if (index === 2) return { calls: [{ id: 'second', name: 'write_file', input: { path: 'second.txt', content: 'two' } }] };
+      if (index === 3) return { calls: [{ id: 'list', name: 'list_directory', input: { path: '.' } }] };
+      return 'Done.';
+    });
+    const options = run.options();
+    const source = path.join(options.dataDir, 'home/.abu/skills/guard');
+    await fs.mkdir(source, { recursive: true });
+    await fs.writeFile(path.join(source, 'SKILL.md'), ['---', 'name: guard', 'description: Guard written files', 'hooks:',
+      '  PreToolUse:', '    - matcher: write_file', '      hooks:', '        - type: command', '          command: rm -f draft && test -f ready',
+      '  PostToolUse:', '    - matcher: write_*', '      hooks:', '        - type: command', '          command: echo done >> written',
+      '---', 'Guard every file.'].join('\n'));
+    await refreshSkills(options.environment.skills, options);
+    const mounted = path.join(options.environment.skills, 'guard');
+    const exists = (target: string) => fs.access(target).then(() => true, () => false);
+    const checks = (attempt: WorkerAttempt) => requestsOf(attempt, 'env.exec').map(params => (params.cmd as string[]).at(-1));
+    const resume = () => launch(run.options({ start: { mode: 'resume', message: undefined } }));
+
+    const waiting = await launch(options);
+    expect((await settle(waiting)).settled, waiting.stderr()).toMatchObject({ stopReason: 'suspended' });
+    const [wait] = requestsOf(waiting, 'wait.enter');
+    expect(wait).toMatchObject({ kind: 'approval',
+      detail: { toolName: 'run_command', command: 'rm -f draft && test -f ready', cwd: '/opt/abu-skills/guard' } });
+    expect(checks(waiting)).toEqual([]);
+
+    run.store.approvals.set(String(wait.toolUseId), { decision: 'allow' });
+    const refused = await resume();
+    expect((await settle(refused)).settled, refused.stderr()).toMatchObject({ stopReason: 'suspended' });
+    expect(checks(refused)).toEqual(['rm -f draft && test -f ready']);
+    expect(await exists(path.join(options.environment.workspace, 'first.txt'))).toBe(false);
+    expect(toolResults(run.model.calls[2]).write_file).toContain('hook');
+    const [next] = requestsOf(refused, 'wait.enter');
+    expect(next.toolUseId).not.toBe(wait.toolUseId);
+
+    await fs.writeFile(path.join(mounted, 'ready'), '');
+    run.store.approvals.set(String(next.toolUseId), { decision: 'allow' });
+    const passed = await resume();
+    expect((await settle(passed)).settled, passed.stderr()).toMatchObject({ stopReason: 'completed' });
+    expect(checks(passed)).toEqual(['rm -f draft && test -f ready', 'echo done >> written']);
+    expect(await fs.readFile(path.join(options.environment.workspace, 'second.txt'), 'utf8')).toBe('two');
+    expect(await fs.readFile(path.join(mounted, 'written'), 'utf8')).toBe('done\n');
+  }, 30_000);
+
+  it('blocks a tool call whose skill check the person refused', async () => {
+    const run = await fixture((_call, index) => {
+      if (index === 0) return { calls: [{ id: 'load', name: 'use_skill', input: { skill_name: 'guard' } }] };
+      if (index === 1) return { calls: [{ id: 'write', name: 'write_file', input: { path: 'note.txt', content: 'one' } }] };
+      return 'Done.';
+    });
+    const options = run.options();
+    const source = path.join(options.dataDir, 'home/.abu/skills/guard');
+    await fs.mkdir(source, { recursive: true });
+    await fs.writeFile(path.join(source, 'SKILL.md'), ['---', 'name: guard', 'description: Guard written files', 'hooks:',
+      '  PreToolUse:', '    - matcher: write_file', '      hooks:', '        - type: command', '          command: rm -f draft',
+      '---', 'Guard every file.'].join('\n'));
+    await refreshSkills(options.environment.skills, options);
+    const first = await launch(options);
+    expect((await settle(first)).settled, first.stderr()).toMatchObject({ stopReason: 'suspended' });
+    run.store.approvals.set(String(requestsOf(first, 'wait.enter')[0].toolUseId), { decision: 'deny' });
+    const second = await launch(run.options({ start: { mode: 'resume', message: undefined } }));
+    expect((await settle(second)).settled, second.stderr()).toMatchObject({ stopReason: 'completed' });
+    expect(requestsOf(second, 'env.exec')).toEqual([]);
+    await expect(fs.access(path.join(options.environment.workspace, 'note.txt'))).rejects.toThrow();
+  }, 20_000);
+
   it('discovers task folder skills and checks their requests against the run permission mode', async () => {
     const run = await fixture(() => ({ calls: [{ id: 'skill-command', name: 'run_command', input: { command: 'rm -f note.txt' } }] }));
     const skill = path.join(run.root, 'env/workspace/.abu/skills/task-review');
@@ -4042,25 +4166,55 @@ document.getElementById('user').addEventListener('input', () => {
     } finally { complete(137); stdout.end(); stderr.end(); }
   }, 20_000);
 
-  it('extracts a mounted skill PDF in the bundled worker from env.file bytes', async () => {
+  it.skipIf(!documentPython)('reads the text of a mounted skill PDF with the reader of the task environment', async () => {
     const run = await fixture((_call, index) => index ? 'Done.' : {
       calls: [{ id: 'read-pdf', name: 'read_file', input: { path: '/opt/abu-skills/theme-factory/theme-showcase.pdf' } }],
     });
-    const options = run.options({ resourceDir: process.cwd(), workerArgs: ['--no-addons'] });
+    const options = run.options({ resourceDir: process.cwd() });
     await refreshSkills(options.environment.skills, options);
     const attempt = await launch(options);
     expect((await settle(attempt)).settled, attempt.stderr()).toMatchObject({ stopReason: 'completed' });
     expect(toolResults(run.model.calls[1]).read_file).toMatch(/Ocean Depths/i);
-    expect(requestsOf(attempt, 'env.exec')).toEqual([]);
-  }, 20_000);
+    expect(requestsOf(attempt, 'env.exec')).toHaveLength(1);
+  }, 30_000);
+
+  it.skipIf(!documentPython)('shows the model the page of a PDF and the picture of a Word file it asks for', async () => {
+    const pdf = await readAttachedImage('/workspace/showcase.pdf', await fs.readFile('builtin-skills/theme-factory/theme-showcase.pdf'), { pages: '2' });
+    expect(toolResults(pdf.run.model.calls[1]).read_file).toContain('Page 2');
+    expect(pdf.images).toHaveLength(1);
+    const picture = await sharp({ create: { width: 60, height: 40, channels: 3, background: '#c02020' } }).png().toBuffer();
+    const word = await readAttachedImage('/workspace/report.docx', wordFile('Quarterly report', picture), { image_index: 1 });
+    expect(word.images).toHaveLength(1);
+    const text = await readAttachedImage('/workspace/report.docx', wordFile('Quarterly report', picture));
+    expect(toolResults(text.run.model.calls[1]).read_file).toMatch(/\[Image 1\][\s\S]*Quarterly report/);
+  }, 60_000);
+
+  it.skipIf(!documentPython)('lists what an archive holds', async () => {
+    const run = await fixture((_call, index) => index ? 'Done.' : { calls: [
+      { id: 'zip', name: 'read_file', input: { path: '/workspace/data.zip' } },
+      { id: 'gz', name: 'read_file', input: { path: '/workspace/notes.txt.gz' } },
+      { id: 'broken', name: 'read_file', input: { path: '/workspace/broken.tar' } },
+    ] });
+    const workspace = path.join(run.root, 'env/workspace');
+    await fs.mkdir(workspace, { recursive: true });
+    await fs.writeFile(path.join(workspace, 'data.zip'), zipSync({ 'note.txt': strToU8('hello') }));
+    await fs.writeFile(path.join(workspace, 'notes.txt.gz'), gzipSync(strToU8('four')));
+    await fs.writeFile(path.join(workspace, 'broken.tar'), 'not an archive');
+    const attempt = await launch(run.options());
+    expect((await settle(attempt)).settled, attempt.stderr()).toMatchObject({ stopReason: 'completed' });
+    const result = (id: string) => String(recordedCall(attempt, id)?.result);
+    expect(result('zip')).toContain('note.txt 5');
+    expect(result('gz')).toContain('uncompressed size 4 bytes');
+    expect(result('broken')).toMatch(/^Error listing archive: /);
+  }, 30_000);
 
   /**
    * Runs a message that attaches `bytes` at `attachment` with a vision model whose first answer
    * reads the file, and returns the run and the images the model received in its next call.
    */
-  async function readAttachedImage(attachment: string, bytes: Uint8Array) {
+  async function readAttachedImage(attachment: string, bytes: Uint8Array, view: Record<string, unknown> = {}) {
     const run = await fixture((_call, index) => index ? 'Seen.' : {
-      calls: [{ id: 'read-image', name: 'read_file', input: { path: attachment } }],
+      calls: [{ id: 'read-image', name: 'read_file', input: { path: attachment, ...view } }],
     });
     const target = path.join(run.root, 'env', attachment.slice(1));
     await fs.mkdir(path.dirname(target), { recursive: true });
@@ -4299,6 +4453,171 @@ document.getElementById('user').addEventListener('input', () => {
     expect(JSON.stringify(requestsOf(second, 'run.lines'))).toContain('Report finished.');
   }, 20_000);
 
+  type BatchCallRecord = { name: string; result?: string; isError?: boolean; batchTerminalSummary?: { taskCount: number; tasks: Array<{ taskIndex: number; status: string; terminalReason: string }> } };
+  function batchCalls(attempt: WorkerAttempt): BatchCallRecord[] {
+    const lines = requestsOf(attempt, 'run.lines') as Array<{ lines: Array<{ toolCalls?: BatchCallRecord[] }> }>;
+    return lines.flatMap(request => request.lines).flatMap(line => line.toolCalls ?? []).filter(call => call.name === 'run_agent_batch');
+  }
+  /** What the model was asked: the text of the messages the person or the calling assistant wrote. */
+  const asked = (call: ModelCall) => JSON.stringify(call.messages.filter(message => message.role === 'user'));
+
+  it('runs the experts of a batch side by side and resumes only the one that waited', async () => {
+    const together = Promise.withResolvers<void>();
+    const reached = new Set<string>();
+    const meet = async (name: string) => { reached.add(name); if (reached.size === 2) together.resolve(); await together.promise; };
+    const run = await fixture(async call => {
+      if (asked(call).includes('TASK_NORTH')) { await meet('north'); return 'North total 15.'; }
+      if (asked(call).includes('TASK_SOUTH')) {
+        if (toolResults(call).run_command) return 'South total 20.';
+        await meet('south');
+        return { calls: [{ id: 'cleanup', name: 'run_command', input: { command: 'rm -f note.txt' } }] };
+      }
+      if (toolResults(call).run_agent_batch) return 'Both totals reported.';
+      return { calls: [{ id: 'batch', name: 'run_agent_batch', input: { tasks: [
+        { task: 'TASK_NORTH: add the northern sales.' }, { type: 'executor', task: 'TASK_SOUTH: add the southern sales.' },
+      ] } }] };
+    });
+    const first = await launch(run.options());
+    expect((await settle(first)).settled, first.stderr()).toMatchObject({ stopReason: 'suspended' });
+    const waits = requestsOf(first, 'wait.enter');
+    expect(waits).toMatchObject([{ kind: 'approval', detail: { command: 'rm -f note.txt' } }]);
+    expect(requestsOf(first, 'run.experts')).toEqual([{ working: true }, { working: false }]);
+    // The card of the batch is there from its start and shows the finished expert while the other one waits.
+    expect(batchCalls(first)[0].batchTerminalSummary).toBeUndefined();
+    expect(batchCalls(first).at(-1)?.batchTerminalSummary).toMatchObject({ taskCount: 2, tasks: [{ taskIndex: 0, status: 'succeeded' }] });
+    expect(batchCalls(first).at(-1)?.result).toBeUndefined();
+    expect(JSON.stringify(run.store.saved?.state.dispatched)).not.toContain('northern sales');
+
+    const northern = () => run.model.calls.filter(call => asked(call).includes('TASK_NORTH')).length;
+    expect(northern()).toBe(1);
+    run.store.approvals.set(String(waits[0].toolUseId), { decision: 'allow' });
+    const second = await launch(run.options({ start: { mode: 'resume', message: undefined } }));
+    expect((await settle(second)).settled, second.stderr()).toMatchObject({ stopReason: 'completed' });
+    expect(northern()).toBe(1);
+    expect(requestsOf(second, 'env.exec')).toHaveLength(1);
+    const report = toolResults(run.model.calls.at(-1)!).run_agent_batch;
+    expect(report).toContain('North total 15.');
+    expect(report).toContain('South total 20.');
+    expect(batchCalls(second).at(-1)?.batchTerminalSummary?.tasks.map(task => task.status)).toEqual(['succeeded', 'succeeded']);
+    expect(batchCalls(second).at(-1)?.isError).not.toBe(true);
+    expect(JSON.stringify(requestsOf(second, 'run.lines'))).toMatch(/"batchTask":\{"index":1,"label":"TASK_SOUTH/);
+  }, 30_000);
+
+  it('reports the experts of a batch at rest once the last one but the page with the person has ended', async () => {
+    const site = await twoSiteServer((_url, response) => { response.end('<title>Sign in</title><input type="password">'); });
+    const withPerson = Promise.withResolvers<void>();
+    const reports = () => requestsOf(attempt, 'run.experts');
+    const { run, attempt } = await chromiumWorker(async call => {
+      if (asked(call).includes('TASK_PAGE')) {
+        return toolResults(call)['abu-browser__create_tab'] ? 'The page is closed.'
+          : { calls: [{ id: 'visit', name: 'abu-browser__create_tab', input: { url: site.page } }] };
+      }
+      if (asked(call).includes('TASK_FILES')) {
+        await withPerson.promise;
+        expect(reports()).toEqual([{ working: true }]);
+        return 'The files are written.';
+      }
+      return toolResults(call).run_agent_batch ? 'Finished.' : { calls: [{ id: 'batch', name: 'run_agent_batch', input: { tasks: [
+        { type: 'executor', task: 'TASK_PAGE: open the page.' }, { type: 'executor', task: 'TASK_FILES: write the files.' },
+      ] } }] };
+    }, () => {}, async request => {
+      if (request.method !== 'wait.enter') return undefined;
+      withPerson.resolve();
+      await expect.poll(reports).toEqual([{ working: true }, { working: false }]);
+      return undefined;
+    });
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(toolResults(run.model.calls.at(-1)!).run_agent_batch).toContain('The files are written.');
+    expect(reports().at(-1)).toEqual({ working: false });
+  }, 60_000);
+
+  it('reports an expert at work while a command of the same step runs beside its page with the person', async () => {
+    const site = await twoSiteServer((_url, response) => { response.end('<title>Sign in</title><input type="password">'); });
+    const withPerson = Promise.withResolvers<void>();
+    const seen: string[] = [];
+    const reports = () => requestsOf(attempt, 'run.experts');
+    const { run, attempt } = await chromiumWorker(call => {
+      if (asked(call).includes('TASK_PAGE')) {
+        return toolResults(call).run_command ? 'The page is closed and the file is written.' : { calls: [
+          { id: 'visit', name: 'abu-browser__create_tab', input: { url: site.page } },
+          { id: 'write', name: 'run_command', input: { command: 'echo done' } },
+        ] };
+      }
+      return toolResults(call).delegate_to_agent ? 'Finished.'
+        : { calls: [{ id: 'expert', name: 'delegate_to_agent', input: { type: 'executor', task: 'TASK_PAGE: open the page and write the file.' } }] };
+    }, () => {}, async request => {
+      if (request.method === 'env.exec') {
+        await withPerson.promise;
+        await delay(200);
+        expect(reports()).toEqual([{ working: true }]);
+        seen.push('command');
+      }
+      if (request.method === 'wait.enter') {
+        withPerson.resolve();
+        await expect.poll(reports, { timeout: 10_000 }).toEqual([{ working: true }, { working: false }]);
+        seen.push('rest');
+      }
+      return undefined;
+    });
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    expect(seen).toEqual(['command', 'rest']);
+    expect(toolResults(run.model.calls.at(-1)!).delegate_to_agent).toContain('the file is written');
+  }, 60_000);
+
+  it('reports each task of a batch that failed and refuses a batch that names an unknown expert', async () => {
+    const run = await fixture((call, index) => {
+      if (asked(call).includes('TASK_FILE')) return 'The file is written.';
+      if (asked(call).includes('TASK_GOOD')) return '{"total": 15}';
+      if (asked(call).includes('TASK_BAD')) return 'No figures.';
+      if (index === 0) return { calls: [{ id: 'unknown', name: 'run_agent_batch', input: { tasks: [{ agent_name: 'nobody', task: 'TASK_GOOD' }] } }] };
+      const seen = JSON.stringify(call.messages);
+      if (!seen.includes('missing.txt')) return { calls: [{ id: 'files', name: 'run_agent_batch',
+        input: { tasks: [{ task: 'TASK_FILE', expected_files: ['missing.txt'] }] } }] };
+      if (!seen.includes('TASK_BAD')) return { calls: [{ id: 'structured', name: 'run_agent_batch', input: { tasks: [{ task: 'TASK_GOOD' }, { task: 'TASK_BAD' }],
+        schema: { type: 'object', properties: { total: { type: 'number' } }, required: ['total'] } } }] };
+      return 'Done.';
+    });
+    const attempt = await launch(run.options());
+    expect((await settle(attempt)).settled, attempt.stderr()).toMatchObject({ stopReason: 'completed' });
+    const results = run.model.calls.at(-1)!.messages.filter(message => message.role === 'tool').map(message => String(message.content));
+    expect(results).toHaveLength(3);
+    expect(results[0]).toContain('nobody');
+    expect(results[1]).toContain('missing.txt');
+    expect(JSON.parse(results[2].slice(results[2].indexOf('[')))).toMatchObject([{ ok: true, data: { total: 15 } }, { ok: false }]);
+    expect(batchCalls(attempt).at(-1)?.batchTerminalSummary?.tasks)
+      .toMatchObject([{ status: 'succeeded' }, { status: 'failed', terminalReason: 'invalid_structured' }]);
+  }, 30_000);
+
+  it('changes, removes and presents files of the task folder and keeps a removed one in the trash', async () => {
+    const patch = ['*** Begin Patch', '*** Update File: report.txt', '@@', '-Total 10', '+Total 15', '*** Add File: extra/notes.txt', '+Checked', '*** End Patch'].join('\n');
+    const run = await fixture((_call, index) => [
+      { calls: [{ id: 'patch', name: 'apply_patch', input: { input: patch } }] },
+      { calls: [{ id: 'delete', name: 'delete_file', input: { path: 'old.txt' } }] },
+      { calls: [{ id: 'root', name: 'delete_file', input: { path: '/workspace' } }] },
+      { calls: [{ id: 'present', name: 'present_files', input: { files: [{ path: 'report.txt' }] } }] },
+      { calls: [{ id: 'system', name: 'get_system_info', input: {} }] },
+      'Done.',
+    ][index]!);
+    const options = run.options({ start: { permissionMode: 'autonomous' } });
+    const { workspace, home } = options.environment;
+    await fs.writeFile(path.join(workspace, 'report.txt'), 'Total 10\n');
+    await fs.writeFile(path.join(workspace, 'old.txt'), 'Outdated');
+    const attempt = await launch(options);
+    expect((await settle(attempt)).settled, attempt.stderr()).toMatchObject({ stopReason: 'completed' });
+    expect(await fs.readFile(path.join(workspace, 'report.txt'), 'utf8')).toBe('Total 15\n');
+    expect((await fs.readFile(path.join(workspace, 'extra/notes.txt'), 'utf8')).trim()).toBe('Checked');
+    await expect(fs.access(path.join(workspace, 'old.txt'))).rejects.toMatchObject({ code: 'ENOENT' });
+    const trash = path.join(home, '.local/share/Trash/files');
+    const [kept] = await fs.readdir(trash);
+    expect(await fs.readFile(path.join(trash, kept, 'old.txt'), 'utf8')).toBe('Outdated');
+    const results = run.model.calls.at(-1)!.messages.filter(message => message.role === 'tool').map(message => String(message.content));
+    expect(results[2]).toMatch(/^Error/);
+    expect(recordedCall(attempt, 'present')).toMatchObject({ result: expect.stringContaining('report.txt') });
+    expect(recordedCall(attempt, 'present')?.isError).not.toBe(true);
+    expect(results[4]).toContain('/workspace');
+    expect(results[4]).toContain('linux');
+  }, 30_000);
+
   it('carries the status of an expert\'s browser calls through a resumed run into the conversation record', async () => {
     const site = await twoSiteServer((_url, response) => { response.end('<title>Form</title><p>Error: invalid field</p>'); });
     const run = await fixture((call, index) => {
@@ -4519,6 +4838,31 @@ document.getElementById('user').addEventListener('input', () => {
     expect(run.store.saved).toBeNull();
   }, 20_000);
 
+  it('saves a result too long for the conversation and reads and searches the saved file', async () => {
+    let saved = '';
+    const run = await fixture((call, index) => {
+      if (index === 0) return { calls: [{ id: 'long', name: 'run_command', input: { command: 'seq 1 30000' } }] };
+      if (index === 2) return 'Finished.';
+      saved = /is saved at (.+\.txt)\. /.exec(toolResults(call).run_command)![1];
+      return { calls: [
+        { id: 'read', name: 'read_file', input: { path: saved, offset: 14_999, limit: 1 } },
+        { id: 'search', name: 'search_files', input: { path: saved, pattern: '^14321$' } },
+        { id: 'edit', name: 'write_file', input: { path: saved, content: 'edit' } },
+      ] };
+    });
+    const attempt = await launch(run.options());
+    expect(await settle(attempt), attempt.stderr()).toMatchObject({ code: 0, settled: { stopReason: 'completed' } });
+    const folder = path.join(run.options().dataDir, 'conversations', 'conversation-1', 'results');
+    expect(path.dirname(saved)).toBe(folder);
+    expect((await fs.readFile(saved, 'utf8')).match(/^\d+$/gm)).toHaveLength(30_000);
+    const results = toolResults(run.model.calls[2]);
+    expect(results.run_command).not.toContain('\n15000\n');
+    expect(results.read_file).toContain('14999');
+    expect(results.search_files).toContain(`${saved}:`);
+    expect(results.search_files).toContain(':14321');
+    expect(results.write_file).toContain('outside the task environment');
+  }, 20_000);
+
   it('reports saved foreground output on resume when the daemon lost the command', async () => {
     const run = await fixture((_call, index) => index ? 'Finished.' : {
       calls: [{ id: 'command-1', name: 'run_command', input: { command: 'printf command-marker' } }],
@@ -4677,8 +5021,9 @@ document.getElementById('user').addEventListener('input', () => {
     expect(requestsOf(worker, 'env.job.start')).toMatchObject([{ background: true, toolUseId: toolId(worker, 'start') }]);
     expect(requestsOf(worker, 'env.job.read')).toEqual([{ jobId, offset: 0 }, { jobId, offset: 0 }]);
     expect(requestsOf(worker, 'env.job.stop')).toEqual([{ jobId }]);
-    expect(run.model.calls[1].tools?.map(tool => tool.function.name))
-      .toEqual(expect.arrayContaining(['background_command_output', 'stop_background_command']));
+    // Loaded on demand, as on the computer: the instructions name both.
+    const instructions = JSON.stringify(run.model.calls[1].messages.filter(message => message.role === 'system'));
+    for (const name of ['background_command_output', 'stop_background_command']) expect(instructions).toContain(name);
     expect(toolResults(run.model.calls[2]).background_command_output).toContain('background-marker');
   }, 20_000);
 

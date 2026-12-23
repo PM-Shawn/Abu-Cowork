@@ -6,12 +6,11 @@ import type { ReactElement } from 'react';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import { initLanguage } from '@/i18n';
 import { useChatStore } from '@/stores/chatStore';
-import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { __testing as turnChangesCache } from '@/hooks/useTurnChanges';
 import type { TurnChangedFile, TurnChanges, TurnIndex } from '@/core/session/turnChanges';
 import type { TurnUndoEntry, TurnUndoRecord } from '@/core/session/turnUndoRecord';
 import { passSettleInterval } from '@/test/dsWindows';
-import ChangedFilesCard from './ChangedFilesCard';
+import CloudWriteBacks from '@/components/cloud/CloudWriteBacks';
 
 const mocks = vi.hoisted(() => ({
   readTurnIndex: vi.fn(),
@@ -45,18 +44,16 @@ describe('ChangedFilesCard cloud write-back', () => {
   beforeEach(() => {
     initLanguage('zh-CN');
     turnChangesCache.reset();
-    useCloudTaskStore.setState({ writeBackTurns: {} });
     useChatStore.setState({ conversations: {}, conversationIndex: {}, activeConversationId: null });
     vi.clearAllMocks();
   });
 
   afterEach(() => {
     cleanup();
-    useCloudTaskStore.setState({ writeBackTurns: {} });
     initLanguage('en-US');
   });
 
-  it('labels synced cloud edits, creations and deletions and supports undo', async () => {
+  it('shows the card of a local turn, with its undo and the files saved aside', async () => {
     const files: TurnChangedFile[] = [
       { path: '/ws/a.txt', display: 'a.txt', status: 'modified', added: 2, deleted: 1, hunks: [] },
       { path: '/ws/b.txt', display: 'b.txt', status: 'created', added: 5, deleted: 0, hunks: [] },
@@ -84,14 +81,14 @@ describe('ChangedFilesCard cloud write-back', () => {
     });
     mocks.undoTurn.mockResolvedValue({ done: 1, notDone: [] });
 
-    useCloudTaskStore.getState().addWriteBackTurn(CONV_ID, { loopId: LOOP_ID, asideNames: {}, keptFiles: [] });
-
-    render(<ChangedFilesCard conversationId={CONV_ID} loopId={LOOP_ID} />);
+    render(<CloudWriteBacks conversationId={CONV_ID} turns={[{ loopId: LOOP_ID, asideNames: { 'd.txt': 'd（云端）.txt' }, keptFiles: [] }]} />);
 
     const card = await screen.findByTestId('changed-files-card');
-    expect(within(card).getByText('云端修改 · 已同步到电脑')).toBeInTheDocument();
-    expect(within(card).getByText('云端新建 · 已同步到电脑')).toBeInTheDocument();
-    expect(within(card).getByText('云端删除 · 已同步到电脑')).toBeInTheDocument();
+    expect(within(card).getByRole('button', { name: /^已编辑 3 个文件/ })).toBeInTheDocument();
+    expect(within(card).getByRole('button', { name: /^a\.txt/ })).not.toHaveTextContent('云端');
+
+    expect(within(card).getByText('d.txt 在电脑上也改过，云端版本另存为 d（云端）.txt')).toBeInTheDocument();
+    expect(screen.queryByTestId('write-back-notes')).toBeNull();
 
     // Undo button works through the existing turn undo flow.
     fireEvent.click(within(card).getByRole('button', { name: '撤销' }));
@@ -99,5 +96,19 @@ describe('ChangedFilesCard cloud write-back', () => {
     passSettleInterval();
     fireEvent.click(within(dialog).getByRole('button', { name: '撤销' }));
     await waitFor(() => expect(mocks.undoTurn).toHaveBeenCalledWith(CONV_ID, LOOP_ID, expect.anything()));
+  });
+
+  it('tells what a write-back that changed no file kept or left in the cloud in a card of its own', () => {
+    render(<CloudWriteBacks conversationId={CONV_ID} turns={[{
+      loopId: null, asideNames: {}, keptFiles: ['notes.txt'],
+      excluded: [{ name: 'Report.md', reason: 'nameConflict' }, { name: 'pipe', reason: 'special' }],
+    }]} />);
+    const notes = screen.getByTestId('write-back-notes');
+    expect(within(notes).getByText('云端删除了 notes.txt，它在电脑上改过，已保留')).toBeInTheDocument();
+    fireEvent.click(within(notes).getByRole('button', { name: '没有写回的文件（2）' }));
+    expect(within(notes).getByText('Report.md')).toHaveAttribute('title', 'Report.md');
+    expect(within(notes).getByText('pipe')).toBeInTheDocument();
+    expect(within(notes).getAllByText('和另一个文件只差大小写或写法，在有些电脑上会被当成同一个文件')).toHaveLength(1);
+    expect(screen.queryByTestId('changed-files-card')).toBeNull();
   });
 });

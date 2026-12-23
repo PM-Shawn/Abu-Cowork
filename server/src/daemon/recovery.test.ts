@@ -55,6 +55,16 @@ describe('RunService restart', () => {
     expect(result.changed).toBe(false);
   });
 
+  it('runs a batch again when one of its experts has saved progress and ends one that has none', () => {
+    const calls = [{ id: 'batch', name: 'run_agent_batch' }, { id: 'batch:late', name: 'run_agent_batch' }];
+    const parent = state({ batch: { input: {} }, 'batch:late': { input: {} } }, calls);
+    const expert = { ...state({}, []).loop, agentRunId: 'expert', messages: [{ id: 'a1', cloudToolIds: true }] };
+    const result = decideInterruptedTurn({ state: { ...parent, dispatched: { 'batch:1': expert } }, texts,
+      operation: () => undefined, waiting: () => false, commandOutput: () => undefined });
+    expect(recordOf(result, 'batch')?.result).toBeUndefined();
+    expect(recordOf(result, 'batch:late')?.result).toMatchObject({ result: texts.toolInterrupted });
+  });
+
   it('uses the saved expert ids for operations, waits, closed pages and command output', () => {
     const parent = state({ delegate: { input: {} } }, [{ id: 'delegate', name: 'delegate_to_agent' }]);
     const identify = workerToolUseId('c', 'r1');

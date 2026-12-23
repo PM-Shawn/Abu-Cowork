@@ -1,7 +1,5 @@
 export interface RecallRow {
-  /** Present where the conversation can be read through its id. */
-  id?: string;
-  title: string; updatedAt: number; messageCount: number;
+  id: string; title: string; updatedAt: number; messageCount: number;
 }
 
 export function matchesQuery(text: string, tokens: string[]): boolean {

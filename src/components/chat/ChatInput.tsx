@@ -82,6 +82,7 @@ import { ConnectedCloudPreSend } from '@/components/cloud/CloudPreSendBar';
 import { isCloudAvailable } from '@/core/cloud/bridge';
 import { useRunLocationStore } from '@/stores/runLocationStore';
 import { CloudConnectionContext } from '@/hooks/useCloudConnection';
+import { useCloudStop } from '@/hooks/useCloudRun';
 import { useCloudConversationId, useIsCloudConversation } from '@/hooks/useConversationMove';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { abandonCloudSend } from '@/core/cloud/cloudTaskRuntime';
@@ -674,41 +675,10 @@ const SendButton = memo(function SendButton({ ref, label, reason, onSend }: { re
 
 const StopButton = memo(function StopButton({ label, onStop, cloudId }: { label: string; onStop: () => void; cloudId?: string }) {
   const { t } = useI18n();
-  const cloud = useContext(CloudConnectionContext);
-  const snapshot = useSyncExternalStore(cloud.subscribe, cloud.getSnapshot);
-  const listed = useCloudTaskStore(s => cloudId ? s.conversations[cloudId] : undefined);
-  const origin = listed?.listOrigin;
-  const offline = !!cloudId && (snapshot.status !== 'connected' || listed?.listRevision !== snapshot.revision
-    || !snapshot.server || listed.serverId !== snapshot.server.serverId
-    || (origin && (origin.deviceId !== snapshot.server.deviceId || (snapshot.dataEpoch && origin.dataEpoch !== snapshot.dataEpoch))));
-  const request = useRef<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [retry, setRetry] = useState(false);
-  useEffect(() => {
-    if (!busy) return;
-    const timer = setTimeout(() => { setRetry(true); setBusy(false); }, 8000);
-    return () => clearTimeout(timer);
-  }, [busy]);
-  const stop = async () => {
-    if (!cloudId) return onStop();
-    if ((request.current && !retry) || offline || cloud.getSnapshot() !== snapshot
-      || useCloudTaskStore.getState().conversations[cloudId] !== listed) return;
-    const id = request.current ?? crypto.randomUUID();
-    request.current = id;
-    setRetry(false);
-    setBusy(true);
-    try {
-      await cloud.stopViewedTask(cloudId, id);
-    } finally {
-      if (request.current === id) {
-        request.current = null;
-        setBusy(false);
-        setRetry(false);
-      }
-    }
-  };
-  return <IconButton variant="secondary" icon={AppIcons.stop} busy={busy || !!offline}
-    label={busy ? t.cloud.stoppingTask : retry && !offline ? t.cloud.resendStop : label} onClick={() => void stop()} />;
+  const { stop, busy, retry, offline } = useCloudStop(cloudId);
+  return <IconButton variant="secondary" icon={AppIcons.stop} busy={busy || offline}
+    label={busy ? t.cloud.stoppingTask : retry && !offline ? t.cloud.resendStop : label}
+    onClick={() => { if (cloudId) void stop(); else onStop(); }} />;
 });
 
 const AttachmentStrip = memo(function AttachmentStrip({ images, files, references, isWelcome, conversationId, workspacePath, onRemoveImage, onRemoveFile, onRemoveReference }: {

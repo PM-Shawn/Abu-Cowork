@@ -181,7 +181,7 @@ describe('server library', () => {
       calls.push(output);
       if (method === 'memory.touch') return library.touchMemory(null, daemonMethods[method].params.parse(output.params)) as never;
       if (method === 'memory.commit') return library.commitMemory(null, daemonMethods[method].params.parse(output.params)) as never;
-      if (method === 'memory.conversations') return [] as never;
+      if (method === 'memory.conversations' || method === 'memory.conversations.search') return [] as never;
       throw new Error('Unexpected request');
     } });
     const host = { memoryProjectKey: null, directories: { homeDir: home, appDataDir: fixture.store.dataDir } } as unknown as RuntimeHost;
@@ -200,8 +200,8 @@ describe('server library', () => {
       expect(await call('recall', { query: 'local' })).toContain('edited');
       expect(readFileSync(file, 'utf8')).toContain(body + ' edited');
       expect(readFileSync(file, 'utf8')).toContain('accessCount: 2');
-      expect(calls).toHaveLength(5);
-      for (const i of [1, 4]) expect(calls[i]).toMatchObject({ method: 'memory.touch', params: { paths: ['memory/' + filename] } });
+      expect(calls).toHaveLength(6);
+      for (const i of [1, 5]) expect(calls[i]).toMatchObject({ method: 'memory.touch', params: { paths: ['memory/' + filename] } });
       for (const message of [{ method: 'state.save', params: { toolResult: result, model: 'ollama' } },
         { method: 'run.settled', params: { error: 'ollama' } }, { error: { message: 'ollama' } }]) {
         const text = JSON.stringify(workerOutput(message, redactor));

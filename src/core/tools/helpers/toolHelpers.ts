@@ -253,14 +253,12 @@ async function extractPptxViaPython(filePath: string, context?: ReadFileContext)
 export async function listArchiveContents(filePath: string, ext: string, context?: ReadFileContext): Promise<string> {
   const files = context?.files;
   if (files) {
-    if (ext === '.gz') {
-      const output = await files.runProcessor(filePath, 'file', [null]);
-      return output.code === 0 ? output.stdout : `Error listing archive: ${output.stderr}`;
-    }
     const script = ext === '.zip'
       ? "import sys,zipfile\nwith zipfile.ZipFile(sys.argv[1]) as archive:\n for entry in archive.infolist(): print(entry.filename, entry.file_size)"
-      : "import sys,tarfile\nwith tarfile.open(sys.argv[1]) as archive:\n for entry in archive: print(entry.name, entry.size)";
-    if (!['.zip', '.tar', '.tar.gz', '.tgz'].includes(ext)) {
+      : ext === '.gz'
+        ? "import sys,gzip\nsize = 0\nwith gzip.open(sys.argv[1]) as archive:\n while chunk := archive.read(1048576): size += len(chunk)\nprint('gzip compressed data, uncompressed size', size, 'bytes')"
+        : "import sys,tarfile\nwith tarfile.open(sys.argv[1]) as archive:\n for entry in archive: print(entry.name, entry.size)";
+    if (!['.zip', '.tar', '.tar.gz', '.tgz', '.gz'].includes(ext)) {
       return `Archive listing not supported for ${ext}. Use run_command to extract.`;
     }
     const output = await files.runProcessor(filePath, isWindows() ? 'python' : 'python3', ['-c', script, null]);

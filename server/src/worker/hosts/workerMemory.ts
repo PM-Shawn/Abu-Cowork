@@ -5,7 +5,9 @@ import type { ToolDefinition } from '@/types';
 import { format, getI18n } from '@/i18n';
 import { daemonMethods } from '@abu/protocol/worker';
 import { recallLimits, resultCount } from '@abu/protocol/tool-limits';
+import { mayOpenPastConversations } from '@/core/permissions/imSenderTrust';
 import { updateMemoryTool } from '@/core/tools/definitions/memoryToolSpecs';
+import { cleanSnippet, renderSegments, searchPhrases } from '@/core/tools/definitions/recallConversations';
 import { createRecallTool, readMemoryTool, recallTokens } from '@/core/tools/definitions/recallSpecs';
 import { validMemoryFilename } from '../../../../sidecar/src/memoryTarget';
 import { currentRuntimeHost } from '../../../../sidecar/src/runtimeHostContext';
@@ -31,17 +33,34 @@ export async function withMemoryLock<T>(dataDir: string, work: () => Promise<T>)
 }
 
 export function workerMemoryTools(daemon: Pick<DaemonChannel, 'request'>): ToolDefinition[] {
-  const recall = createRecallTool((tokens, limit) => daemon.request('memory.conversations', { tokens, limit }));
+  const recall = createRecallTool(async (tokens, limit, listed) => {
+    // The listed conversations can be among the first titles too, so as many more are asked for.
+    const rows = await daemon.request('memory.conversations', { tokens, limit: Math.min(recallLimits.maxResults, limit + listed.size) });
+    return rows.filter(row => !listed.has(row.id)).slice(0, limit);
+  }, {
+    mayOpen: mayOpenPastConversations,
+    async read(id, offset) {
+      const t = getI18n().toolResult.recall;
+      const page = await daemon.request('memory.conversation.read', { id, offset });
+      return page ? renderSegments({ ...page, id, title: page.title || t.untitled, offset }, t).text : format(t.convReadNotFound, { id });
+    },
+    async search(query, tokens, limit) {
+      const hits = await daemon.request('memory.conversations.search', { phrases: searchPhrases(query, tokens), limit });
+      return { hits: hits.map(hit => ({ ...hit, snippet: cleanSnippet(hit.snippet) })), failed: false };
+    },
+  });
   return [recall, readMemoryTool, updateMemoryTool].map(tool => ({
     ...tool, location: 'server', externalEffect: 'none',
     async execute(input, context) {
       if (tool === recall) {
-        const query = input.query === undefined ? '' : input.query;
+        // A read takes no query.
+        const reads = typeof input.conversation_id === 'string' && input.conversation_id.trim() !== '';
+        const query = reads || input.query === undefined ? '' : input.query;
         const limit = resultCount(input.limit, recallLimits);
-        if (typeof query !== 'string' || !daemonMethods['memory.conversations'].params.safeParse({ tokens: recallTokens(query), limit }).success) {
+        if (typeof query !== 'string' || query.length > recallLimits.queryLength || !daemonMethods['memory.conversations'].params.safeParse({ tokens: recallTokens(query), limit }).success) {
           return format(getI18n().toolResult.recall.invalidQuery, recallLimits);
         }
-        input = { ...input, limit };
+        input = { ...input, query, limit };
       }
       if (input.filename !== undefined && (typeof input.filename !== 'string' || !validMemoryFilename(input.filename.trim()))) {
         return getI18n().toolResult.memory.invalidFilename;

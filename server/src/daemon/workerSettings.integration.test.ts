@@ -7,7 +7,7 @@ import { createConversationGoal } from '@/core/goal/goalService';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { buildWorker } from '../../../scripts/build-worker.mjs';
 import { registerDevice, removeDevices } from '../store/devices';
-import type { ModelCall } from '../worker/testing/fakeModelServer';
+import { offeredTools, type ModelCall } from '../worker/testing/fakeModelServer';
 import { listDeviceTools } from './connectors';
 import { createMigration } from './migration';
 import { REMINDER_DELAY_MS } from './reminders';
@@ -97,10 +97,6 @@ function maxTokens(call: ModelCall): unknown {
   return (call as ModelCall & { max_tokens?: number }).max_tokens;
 }
 
-function toolNames(call: ModelCall): string[] {
-  return (call.tools ?? []).map((tool) => tool.function.name);
-}
-
 function systemText(call: ModelCall): string {
   return JSON.stringify(call.messages.filter((message) => message.role === 'system'));
 }
@@ -149,7 +145,7 @@ describe('worker settings from the desktops', () => {
     expect(systemText(call)).toContain(CHINESE_REPLIES);
     const [tool] = listDeviceTools(fixture.store);
     expect(tool.deviceId).toBe(computer.deviceId);
-    expect(toolNames(call)).toContain(tool.name);
+    expect(offeredTools(call)).toContain(tool.name);
     expect((readWorkerSettings(fixture.store)!.settings.providers as Array<{ id: string }>).map((provider) => provider.id)).toEqual(['test-provider']);
   }, 60_000);
 
@@ -189,10 +185,10 @@ describe('worker settings from the desktops', () => {
     await runTask(fixture, 'b', 'TASK_B');
 
     const [first, second] = fixture.model.calls;
-    expect(toolNames(first)).toContain(officeTool.name);
+    expect(offeredTools(first)).toContain(officeTool.name);
     expect(maxTokens(first)).toBe(4096);
     expect(listDeviceTools(fixture.store)).toEqual([]);
-    expect(toolNames(second)).not.toContain(officeTool.name);
+    expect(offeredTools(second)).not.toContain(officeTool.name);
     expect(maxTokens(second)).toBe(2048);
   }, 60_000);
 

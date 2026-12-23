@@ -11,6 +11,32 @@ import { TOOL_NAMES } from '../toolNames';
 import { requestUserQuestion } from '../../agent/permissionBridge';
 import { getI18n, format } from '../../../i18n';
 
+/** What is wrong with the questions a model asks, in words it can correct them by. */
+export function askUserQuestionInputError(input: Record<string, unknown>): string | undefined {
+  const t = getI18n().toolResult.askUserQuestion;
+  const { questions } = input;
+  if (!Array.isArray(questions) || questions.length < 1 || questions.length > 4) {
+    return format(t.errQuestionsLength, { received: Array.isArray(questions) ? String(questions.length) : typeof questions });
+  }
+  for (const [i, question] of questions.entries()) {
+    const q = (question ?? {}) as Record<string, unknown>;
+    const idx = String(i + 1);
+    if (typeof q.header !== 'string' || q.header.trim() === '') return format(t.errHeaderEmpty, { idx });
+    if (q.header.length > 12) return format(t.errHeaderTooLong, { idx, header: q.header, len: String(q.header.length) });
+    if (typeof q.question !== 'string' || q.question.trim() === '') return format(t.errQuestionEmpty, { idx });
+    if (typeof q.multiSelect !== 'boolean') return format(t.errMultiSelectType, { idx, received: typeof q.multiSelect });
+    const opts = q.options;
+    if (!Array.isArray(opts) || opts.length < 2 || opts.length > 4) {
+      return format(t.errOptionsLength, { idx, received: Array.isArray(opts) ? String(opts.length) : typeof opts });
+    }
+    for (const [j, option] of opts.entries()) {
+      const label = (option as Record<string, unknown> | null)?.label;
+      if (typeof label !== 'string' || label.trim() === '') return format(t.errOptionLabelEmpty, { idx, j: String(j) });
+    }
+  }
+  return undefined;
+}
+
 export const askUserQuestionTool: ToolDefinition = {
   name: TOOL_NAMES.ASK_USER_QUESTION,
   description:
@@ -70,57 +96,9 @@ export const askUserQuestionTool: ToolDefinition = {
   },
   execute: async (input, context) => {
     const t = getI18n().toolResult.askUserQuestion;
+    const inputError = askUserQuestionInputError(input);
+    if (inputError) throw new Error(inputError);
     const questions = input.questions as unknown[];
-
-    // ── Validate input ──────────────────────────────────────────────────
-    if (!Array.isArray(questions) || questions.length < 1 || questions.length > 4) {
-      throw new Error(
-        format(t.errQuestionsLength, {
-          received: Array.isArray(questions) ? String(questions.length) : typeof questions,
-        }),
-      );
-    }
-
-    for (let i = 0; i < questions.length; i++) {
-      const q = questions[i] as Record<string, unknown>;
-      const idx = i + 1;
-
-      if (typeof q.header !== 'string' || q.header.trim() === '') {
-        throw new Error(format(t.errHeaderEmpty, { idx: String(idx) }));
-      }
-      if (q.header.length > 12) {
-        throw new Error(
-          format(t.errHeaderTooLong, {
-            idx: String(idx),
-            header: q.header,
-            len: String(q.header.length),
-          }),
-        );
-      }
-      if (typeof q.question !== 'string' || q.question.trim() === '') {
-        throw new Error(format(t.errQuestionEmpty, { idx: String(idx) }));
-      }
-      if (typeof q.multiSelect !== 'boolean') {
-        throw new Error(
-          format(t.errMultiSelectType, { idx: String(idx), received: typeof q.multiSelect }),
-        );
-      }
-      const opts = q.options as unknown[];
-      if (!Array.isArray(opts) || opts.length < 2 || opts.length > 4) {
-        throw new Error(
-          format(t.errOptionsLength, {
-            idx: String(idx),
-            received: Array.isArray(opts) ? String(opts.length) : typeof opts,
-          }),
-        );
-      }
-      for (let j = 0; j < opts.length; j++) {
-        const opt = opts[j] as Record<string, unknown>;
-        if (typeof opt.label !== 'string' || opt.label.trim() === '') {
-          throw new Error(format(t.errOptionLabelEmpty, { idx: String(idx), j: String(j) }));
-        }
-      }
-    }
 
     // ── Suspend until user answers ───────────────────────────────────────
     const toolCallId = context?.toolCallId;

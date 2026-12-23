@@ -16,6 +16,7 @@ import { createEventLog } from '../link/events';
 import { MethodRouter } from '../link/session';
 import { LocalConnectorDriver, LocalEnvDriver } from './testing/localEnvDriver';
 import { waitForEnvironmentCleanup } from './testing/runFixture';
+import { searchConversations } from './conversationSearch';
 import { RunService } from './runs';
 import { testStore } from '../testing/fixtures';
 import {
@@ -388,7 +389,7 @@ it('accounts for file growth and replacement in the same SQLite transaction as t
   expect(store.db.prepare('SELECT bytes FROM storage_usage').get()?.bytes).toBe(7);
 });
 
-it('deletes conversation files, a private workspace and mirror records and preserves shared folders', () => {
+it('deletes conversation files, their search text, a private workspace and mirror records and preserves shared folders', async () => {
   const { store } = setup();
   store.db.exec("INSERT INTO conversations(id,title,location,status,created_at,updated_at) VALUES ('one','','cloud','finished',0,0)");
   const { deviceId } = registerDevice(store, { publicKey: 'desktop', type: 'desktop', name: 'Office', appVersion: '1', protocolVersion: 1 });
@@ -402,9 +403,14 @@ it('deletes conversation files, a private workspace and mirror records and prese
     mkdirSync(join(store.dataDir, dir), { recursive: true });
     writeFileSync(join(store.dataDir, dir, 'file'), 'abc');
   }
+  writeFileSync(join(store.dataDir, 'conversations/one/messages.jsonl'), '{"id":"u","role":"user","content":"zebracrossing","timestamp":1}\n');
+  expect(await searchConversations(store, ['zebracrossing'], 10, 'asking')).toMatchObject([{ id: 'one' }]);
+  const searchIndex = () => readFileSync(join(store.dataDir, 'conversation-search.db')).includes('zebracrossing');
+  expect(searchIndex()).toBe(true);
   const driver = new DockerDriver('runc', 4 * gib, false, { hostDirectory: store.dataDir }, '/var/run/docker.sock', store.dataDir);
   mkdirSync(join(store.dataDir, 'envs/one'), { recursive: true });
   deleteConversationFiles(store, 'one', driver);
+  expect(searchIndex()).toBe(false);
   expect(existsSync(join(store.dataDir, 'envs/one'))).toBe(false);
   expect(existsSync(join(store.dataDir, 'conversations/one'))).toBe(false);
   expect(existsSync(join(store.dataDir, 'workspaces/one'))).toBe(false);

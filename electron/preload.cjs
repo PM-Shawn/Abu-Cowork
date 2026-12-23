@@ -606,7 +606,7 @@ const CLOUD_ACTIONS = new Set([
   'upload.scan', 'upload.speed', 'upload.speedTest', 'upload.prepare', 'upload.renew', 'upload.list', 'upload.update', 'upload.chunk', 'upload.forget',
   'upload.created', 'writeBack.folder', 'writeBack.list', 'writeBack.save', 'writeBack.forget', 'writeBack.chooseFolder', 'writeBack.inspect', 'writeBack.download',
   'writeBack.cached', 'writeBack.releaseDownload',
-  'writeBack.place', 'writeBack.link', 'writeBack.remove', 'file.describe', 'file.send', 'file.chooseFolder', 'file.save',
+  'writeBack.place', 'writeBack.link', 'writeBack.remove', 'file.describe', 'file.send', 'file.chooseFolder', 'file.save', 'file.keep',
   'turnCopies.chooseFolder', 'turnCopies.assess', 'turnCopies.restore',
 ]);
 const cloudTakeoverEventCallbacks = new Set();

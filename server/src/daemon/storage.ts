@@ -14,6 +14,7 @@ import { getSetting, setSetting } from '../store/settings';
 import { environmentId, type EnvDriver } from '../env/driver';
 import { EnvctlFailure } from '../env/runscDriver';
 import { grantTaskFolder } from '../env/taskFolders';
+import { removeFromSearch } from './conversationSearch';
 import type { RunService } from './runs';
 import { slotCount } from './queue';
 import { undoPoint } from '../backup/undo';
@@ -298,6 +299,7 @@ export function deleteConversationFiles(store: Store, id: string, driver: EnvDri
   driver.removeConversationDirectory?.(row.id);
   // Keep the share paths in SQLite until all file removals have succeeded.
   for (const [scope, name] of paths) rmSync(join(dataDir, scope, name), { recursive: true, force: true });
+  removeFromSearch(dataDir, id);
   store.transaction(() => {
     db.prepare('UPDATE conversations SET files_deleted_at=? WHERE id=?').run(store.now(), id);
     db.prepare('DELETE FROM shares WHERE conversation_id=?').run(id);

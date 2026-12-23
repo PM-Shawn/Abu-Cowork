@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
@@ -9,6 +10,7 @@ import { EgressProxy } from '../../env/egressProxy';
 import { EnvBackgroundJobs, type EnvJobRecord } from '../../env/backgroundJobs';
 import type { EnvHandle } from '../../env/driver';
 import type { DaemonParams, DaemonResult } from '../daemonChannel';
+import { ENV_PYTHON } from '../hosts/envProgram';
 
 // A daemon for worker tests: it spawns the real worker bundle and answers its
 // requests the way section 6.4 describes. The task environment is a pair of
@@ -97,10 +99,16 @@ function envPath(environment: TestEnvironment, value: unknown): string {
   return path.join(environment[target.root], ...segments);
 }
 
+const bundledPython = path.resolve('electron/.runtime/python-runtime/bin/python3');
+/** This computer's interpreter with the document libraries of the task image; a test that needs it is skipped without one. */
+export const documentPython = process.env.OFFICE_SKILLS_PYTHON ?? (existsSync(bundledPython) ? bundledPython : undefined);
+
 /** Maps an absolute env path argument onto the test directories. */
 function hostPath(environment: TestEnvironment, value: string): string {
+  if (value === ENV_PYTHON && documentPython) return documentPython;
   if (value === '/workspace' || value.startsWith('/workspace/')) return path.join(environment.workspace, value.slice('/workspace'.length));
   if (value === '/home/abu' || value.startsWith('/home/abu/')) return path.join(environment.home, value.slice('/home/abu'.length));
+  if (value === '/opt/abu-skills' || value.startsWith('/opt/abu-skills/')) return path.join(environment.skills, value.slice('/opt/abu-skills'.length));
   return value;
 }
 

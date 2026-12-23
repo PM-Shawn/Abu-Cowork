@@ -3,7 +3,10 @@ import { canonicalize } from 'json-canonicalize';
 import { z } from 'zod';
 import type { ToolExecutionContext, ToolResult } from '@/types';
 import { RuntimeContinuationFailure } from '@/core/agent/runtimeContinuation';
+import { boundToolResult } from '@/core/context/toolResultSpill';
+import { writeToolResultFile } from '@/core/session/sessionMemory';
 import { daemonMethods, WORKER_ERROR_CODES } from '@abu/protocol/worker';
+import { currentRuntimeHost } from '../../../sidecar/src/runtimeHostContext';
 import { isDaemonError, type DaemonChannel } from './daemonChannel';
 import { enterWait } from './waits';
 
@@ -43,6 +46,19 @@ function recordingFailure(cause: unknown): never {
 }
 
 /**
+ * What the daemon keeps of a result: the same as the conversation does, so a long text is saved
+ * as a file and the daemon's database holds its beginning and end.
+ */
+async function recordedResult({ toolUseId, toolName, input }: ExternalCall, result: ToolResult): Promise<ToolResult> {
+  if (typeof result !== 'string') return result;
+  return boundToolResult({ toolCallId: toolUseId, toolName, input, result, writeFile: (id, text) => {
+    const host = currentRuntimeHost();
+    if (!host) throw new Error('A long result needs the conversation to be saved in');
+    return writeToolResultFile(host.conversationId, id, text);
+  } });
+}
+
+/**
  * Records the operation before it runs and its result before the loop saves
  * progress. A result the daemon already holds for this call is reused, so a
  * resumed run never repeats a completed operation.
@@ -78,7 +94,7 @@ export async function runExternalOperation(daemon: Pick<DaemonChannel, 'request'
     }
     throw error;
   });
-  await daemon.request('ops.complete', { opId: operation.opId, result, ...(stated?.isError !== undefined ? { isError: stated.isError } : {}) })
+  await daemon.request('ops.complete', { opId: operation.opId, result: await recordedResult(call, result).then(undefined, recordingFailure), ...(stated?.isError !== undefined ? { isError: stated.isError } : {}) })
     .then(undefined, recordingFailure);
   return result;
 }

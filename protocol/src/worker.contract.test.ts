@@ -88,12 +88,12 @@ describe('worker protocol fixtures', () => {
     }));
     const expected = [
       ...['worker.start', 'worker.stopAtStepBoundary', 'worker.cancelStopAtStepBoundary', 'worker.abort', 'worker.settings', 'input.takeSteering', 'input.acceptSteering', 'state.load', 'state.save',
-        'approvals.lookup', 'questions.lookup', 'env.exec', 'env.file', 'env.cdp', 'env.fetch', 'env.job.start', 'web.search', 'memory.conversations', 'memory.commit', 'memory.epoch',
+        'approvals.lookup', 'questions.lookup', 'env.exec', 'env.file', 'env.cdp', 'env.fetch', 'env.job.start', 'web.search', 'memory.conversations', 'memory.conversations.search', 'memory.conversation.read', 'memory.commit', 'memory.epoch',
         'memory.touch', 'env.job.read', 'env.job.stop', 'ops.begin', 'ops.complete', 'wait.enter', 'localStep.invoke', 'connector.call', 'run.settled',
         'worker.browser.open', 'worker.browser.serve', 'worker.browser.input', 'worker.browser.snapshot', 'worker.browser.close', 'worker.browser.signIn',
         'browser.login.load', 'browser.login.refresh', 'browser.login.invalidate', 'browser.frame']
         .flatMap(name => [`${name}.request`, `${name}.response`]),
-      'worker.watch.request', 'worker.watch.response', 'run.output.notification', 'run.lines.notification',
+      'worker.watch.request', 'worker.watch.response', 'run.output.notification', 'run.lines.notification', 'run.experts.notification',
       'worker.goal.notification',
     ];
     expect(names).toEqual(new Set(expected));

@@ -152,21 +152,18 @@ type HttpFetchResponse = Pick<Response, 'status' | 'statusText' | 'headers' | 't
 const JSON_PRETTY_PRINT_MAX_CHARS = 100_000;
 
 /**
- * The result text of a response. On this computer the body is not cut here: the
- * result is bounded once, by `boundToolResult`, which saves the whole text to a
- * file. A host whose saved results the model cannot read passes `boundBody`,
- * which gets the body and its start in the result.
+ * The result text of a response. The body is not cut here: the result is
+ * bounded once, by `boundToolResult`, which saves the whole text to a file.
  */
 export async function formatHttpFetchResponse(
   response: HttpFetchResponse, url: string, extract: string, context?: ToolExecutionContext,
-  boundBody: (body: string, start: number) => string = body => body,
 ): Promise<string> {
-  let page = await response.text();
+  let body = await response.text();
   const contentType = response.headers.get('content-type') || '';
   if (extract === 'article' && contentType.includes('text/html')) {
-    page = await extractArticle(page, url) ?? page;
-  } else if (contentType.includes('application/json') && page.length <= JSON_PRETTY_PRINT_MAX_CHARS) {
-    try { page = JSON.stringify(JSON.parse(page), null, 2); }
+    body = await extractArticle(body, url) ?? body;
+  } else if (contentType.includes('application/json') && body.length <= JSON_PRETTY_PRINT_MAX_CHARS) {
+    try { body = JSON.stringify(JSON.parse(body), null, 2); }
     catch { /* Keep the original body if the server sent malformed JSON. */ }
   }
   const status = `HTTP ${response.status} ${response.statusText}`;
@@ -174,9 +171,8 @@ export async function formatHttpFetchResponse(
     ? `${status}\nThe remote server processed the request. The response body was truncated to 10 MiB.`
     : status;
   const start = heading.length + 2;
-  const body = boundBody(page, start);
   context?.reportMetadata?.({ httpFetchOutcome: { status: response.status, statusText: response.statusText,
-    body: [start, start + body.length], truncated: response.truncated === true || body !== page } });
+    body: [start, start + body.length], truncated: response.truncated === true } });
   return `${heading}\n\n${body}`;
 }
 

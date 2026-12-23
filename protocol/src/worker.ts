@@ -8,7 +8,7 @@ import { ProtocolError } from './errors.ts';
 import { localStepFields, localStepResult } from './methods/handoff.ts';
 
 // The daemon and one worker talk over the worker's stdio with NDJSON JSON-RPC 2.0.
-// Requests flow both ways; `run.lines` and `worker.goal` are notifications.
+// Requests flow both ways; `workerNotifications` and `daemonNotifications` have no answer.
 
 const waitKind = z.enum(['approval', 'question', 'localStep', 'login', 'verification', 'payment', 'outcome']);
 const stopReason = z.enum([
@@ -184,7 +184,24 @@ export const daemonMethods = {
       tokens: z.array(z.string().max(recallLimits.tokenLength)).max(recallLimits.tokens),
       limit: z.int().min(1).max(recallLimits.maxResults),
     }),
-    result: z.array(z.strictObject({ title: z.string(), updatedAt: uint, messageCount: uint })).max(recallLimits.maxResults),
+    result: z.array(z.strictObject({ id, title: z.string(), updatedAt: uint, messageCount: uint })).max(recallLimits.maxResults),
+  },
+  // Full text of the server's conversations, without the one that asks.
+  'memory.conversations.search': {
+    params: z.strictObject({
+      phrases: z.array(z.string().min(1).max(recallLimits.queryLength)).min(1).max(recallLimits.phrases),
+      limit: z.int().min(1).max(recallLimits.maxResults),
+    }),
+    result: z.array(z.strictObject({ id, title: z.string(), updatedAt: uint, snippet: z.string() })).max(recallLimits.maxResults),
+  },
+  // Null: no such conversation, or one that was deleted.
+  'memory.conversation.read': {
+    params: z.strictObject({ id, offset: uint }),
+    result: z.strictObject({
+      title: z.string(),
+      total: uint,
+      segments: z.array(z.strictObject({ role: z.enum(['user', 'assistant']), text: z.string(), part: uint, rest: uint })),
+    }).nullable(),
   },
   'browser.login.load': { params: z.strictObject({ url: id }), result: z.strictObject({ site: id, state: storageState.optional() }) },
   'browser.login.invalidate': { params: z.strictObject({ site: id }), result: ack },
@@ -274,6 +291,8 @@ export const workerNotifications = {
   'run.output': taskEvents['conversation.output'],
   // Raw `messages.jsonl` lines appended since `fromLine` (zero-based line index).
   'run.lines': taskEvents['conversation.lines'].extend({ lines: taskEvents['conversation.lines'].shape.lines.min(1) }),
+  // Whether an expert is at work. One that only waits for the person at a page is not.
+  'run.experts': z.strictObject({ working: z.boolean() }),
 };
 
 /** Notifications the daemon sends to a worker. */
@@ -292,6 +311,7 @@ export const workerInboundMessage = z.union([
 
 export type WorkerMethod = keyof typeof workerMethods;
 export type DaemonMethod = keyof typeof daemonMethods;
+export type WorkerNotification = keyof typeof workerNotifications;
 export type DaemonNotification = keyof typeof daemonNotifications;
 export type WorkerStartParams = z.output<typeof startParams>;
 export type DeviceToolDefinition = z.output<typeof deviceTool>;

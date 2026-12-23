@@ -24,10 +24,15 @@ var ledgerReader_exports = {};
 __export(ledgerReader_exports, {
   LedgerWatermarkError: () => LedgerWatermarkError,
   STREAM_SNAPSHOT_FILENAME: () => STREAM_SNAPSHOT_FILENAME,
+  TRIGRAM_MIN_CHARS: () => TRIGRAM_MIN_CHARS,
   createLedgerFold: () => createLedgerFold,
   decodeLedgerPrefix: () => decodeLedgerPrefix,
+  firstMessageText: () => firstMessageText,
   foldMessageLog: () => foldMessageLog,
-  projectLedger: () => projectLedger
+  likePattern: () => likePattern,
+  matchPhrase: () => matchPhrase,
+  projectLedger: () => projectLedger,
+  searchableText: () => searchableText
 });
 module.exports = __toCommonJS(ledgerReader_exports);
 
@@ -19994,6 +19999,26 @@ function foldMessageLog(lines) {
   return fold.result();
 }
 
+// src/core/session/conversationSearchText.ts
+var TRIGRAM_MIN_CHARS = 3;
+function firstMessageText(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  for (const item of content) {
+    if (item && typeof item === "object" && "type" in item && item.type === "text" && "text" in item && typeof item.text === "string") return item.text;
+  }
+  return "";
+}
+function searchableText(messages) {
+  return messages.filter((message) => message.isSystem !== true && !(typeof message.id === "string" && message.id.startsWith("compact-boundary-"))).map((message) => `${typeof message.role === "string" ? message.role : ""}: ${firstMessageText(message.content)}`).join("\n");
+}
+function matchPhrase(query) {
+  return `"${query.replace(/"/g, '""')}"`;
+}
+function likePattern(query) {
+  return `%${query.replace(/[\\%_]/g, "\\$&")}%`;
+}
+
 // src/core/session/ledgerReader.ts
 var STREAM_SNAPSHOT_FILENAME = "stream-snapshot.json";
 function isMessageEntry(message) {
@@ -20100,8 +20125,13 @@ function decodeLedgerPrefix(bytes, uptoBytes) {
 0 && (module.exports = {
   LedgerWatermarkError,
   STREAM_SNAPSHOT_FILENAME,
+  TRIGRAM_MIN_CHARS,
   createLedgerFold,
   decodeLedgerPrefix,
+  firstMessageText,
   foldMessageLog,
-  projectLedger
+  likePattern,
+  matchPhrase,
+  projectLedger,
+  searchableText
 });

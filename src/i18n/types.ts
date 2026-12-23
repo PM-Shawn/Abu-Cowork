@@ -3317,6 +3317,7 @@ export interface TranslationDict {
     passwordProtectedFile: string;
     fileNotFound: string;
     keptCopyNotice: string;
+    cloudFileNotice: string;
     // Editable preview (P2): autosave + external-change conflict notices
     saveFailedTitle: string;
     externalChangeTitle: string;
@@ -4922,7 +4923,6 @@ export interface TranslationDict {
     switchLocation: string;
     runRetrying: string;
     runCompleted: string;
-    resultCount: string;
     saveAll: string;
     savedResults: string;
     automationReadFailed: string;
@@ -5009,9 +5009,6 @@ export interface TranslationDict {
     otherDeviceDisabled: string;
     otherDeviceUnknown: string;
     otherDeviceOffline: string;
-    changeModified: string;
-    changeCreated: string;
-    changeDeleted: string;
     savedAsideNotice: string;
     keptFileNotice: string;
     missingFolderPrompt: string;
@@ -5575,7 +5572,6 @@ export interface TranslationDict {
       /** Suffix on a private-memory recall line. */
       privateMemorySuffix: string;
       /** {count} */
-      convReadUnsupported: string;
       invalidQuery: string;
       sectionMemories: string;
       /** {count} */
@@ -5583,7 +5579,6 @@ export interface TranslationDict {
       /** {title}, {id}, {count}, {time} */
       convLine: string;
       /** {title}, {count}, {time} */
-      convTitleLine: string;
       untitled: string;
       /** {count} */
       sectionConversations: string;
@@ -5941,8 +5936,6 @@ export interface TranslationDict {
       officeTooLarge: string;
       /** A .docx/.pptx that holds an older binary Office file. {ext}, {format} */
       officeOldFormat: string;
-      /** Document parameters passed in a cloud task, which reads documents as text. {parameters} */
-      cloudTextOnly: string;
     };
     // read_file / write_file / edit_file
     file: {
@@ -5969,6 +5962,8 @@ export interface TranslationDict {
       trashFailed: string;
       /** delete_file hard-refused a catastrophic target (filesystem root / home dir) — fail-closed, nothing was deleted. {path} */
       deleteRefusedCatastrophic: string;
+      /** Why a delete in a cloud task was refused: the path is a folder the task itself runs in. {path} */
+      deleteEnvRoot: string;
     };
     // apply_patch
     patch: {

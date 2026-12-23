@@ -64,6 +64,8 @@ export type WriteBackResult =
     status: 'done'; conversationId: string; root: string; applied: AppliedFile[]; asideNames: Record<string, string>;
     /** The turn of changes this pass recorded for undo; null when every file was written before. */
     loopId: string | null;
+    /** The run whose results these are; absent when the server names none. */
+    runId?: string;
     /** Paths the task's folder holds that the results leave out (`results.changes`), with why. */
     excluded: ChangesResult['excluded'];
   };
@@ -188,6 +190,7 @@ async function writeBackPass(deps: WriteBackDeps, conversationId: string, root: 
   await deps.host('writeBack.forget', { serverId: deps.serverId, clientRequestId: record.clientRequestId });
   return {
     status: 'done', conversationId, root, applied, asideNames: record.asideNames, loopId: pending.length > 0 ? loopId : null,
+    ...(received.runId !== undefined && { runId: received.runId }),
     excluded: [...received.excluded, ...(record.linksLeft ?? []).map((name) => ({ name, reason: 'linkOutside' as const }))],
   };
 }

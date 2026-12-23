@@ -9,7 +9,10 @@ import { useI18n, format, type TranslationDict } from '@/i18n';
 import { useBatchProgress, type BatchTaskProgress } from '@/stores/batchProgressStore';
 import { TaskStepItem, convertExecutionStep, type UnifiedStep } from '@/components/chat/TaskBlock';
 import { toUnifiedBatchStep } from '@/components/chat/batchTaskStepAdapter';
-import { batchRowStatusLabel, rowsFromPersistedSummary, type BatchTaskRow } from '@/components/chat/batchProgressViewModel';
+import { batchRowStatusLabel, rowsFromCloudBatch, rowsFromPersistedSummary, type BatchTaskRow } from '@/components/chat/batchProgressViewModel';
+import { TOOL_NAMES } from '@/core/tools/toolNames';
+import { useIsCloudTurnActive } from '@/hooks/useCloudRun';
+import { useCloudConversationId } from '@/hooks/useConversationMove';
 import { snapshotToExecutionSteps } from '@/core/agent/executionSnapshot';
 import { useTaskExecutionStore } from '@/stores/taskExecutionStore';
 import type { ExecutionStep, TaskExecution } from '@/types/execution';
@@ -213,7 +216,7 @@ function PersistedTaskView({ title, persisted, locale, t, dispatchKey }: { title
   // Persisted rows are terminal; a stale live status maps to the warning icon.
   const iconStatus: BatchTaskProgress['status'] | null = !rowStatus
     ? null
-    : rowStatus === 'queued' ? 'incomplete' : rowStatus;
+    : rowStatus === 'queued' && !row?.isLive ? 'incomplete' : rowStatus;
   return (
     <div className="h-full overflow-auto p-5">
       <div className="mx-auto max-w-4xl">
@@ -269,17 +272,24 @@ export default function SubagentTab({ identity, taskIndex, title }: SubagentTabP
   );
   const persistedMessages = useChatStore((s) => s.conversations[identity.conversationId]?.messages);
   const liveExecutions = useTaskExecutionStore((s) => s.executions);
+  const cloudId = useCloudConversationId(identity.conversationId);
+  const dispatchMessage = persistedMessages?.find((m) => identity.assistantMessageId ? m.id === identity.assistantMessageId : ownsCall(m, identity.batchToolCallId));
+  const cloudTurnActive = useIsCloudTurnActive(cloudId, dispatchMessage?.loopId);
   const persisted = useMemo(
     () => {
       if (batch && task) return null;
-      return preferRicherDispatch(
+      const found = preferRicherDispatch(
         findLiveDispatch(liveExecutions, persistedMessages, identity, taskIndex, locale, t),
         findPersistedBatchTask(persistedMessages, identity, taskIndex, locale, t),
       );
+      const call = cloudTurnActive ? dispatchMessage?.toolCalls?.find((candidate) => candidate.id === identity.batchToolCallId) : undefined;
+      if (call?.name !== TOOL_NAMES.RUN_AGENT_BATCH || call.result !== undefined) return found;
+      return { ...(found ?? { steps: [] }), row: rowsFromCloudBatch(identity, call, [], t)[taskIndex] };
     },
-    [batch, task, liveExecutions, persistedMessages, identity, taskIndex, locale, t],
+    [batch, task, liveExecutions, persistedMessages, identity, taskIndex, locale, t, cloudTurnActive, dispatchMessage],
   );
-  const dispatchKey = `${identity.batchToolCallId}:${taskIndex}`;
+  // One member of a cloud run cannot be stopped alone: the run's own Stop ends them together.
+  const dispatchKey = cloudId ? undefined : `${identity.batchToolCallId}:${taskIndex}`;
 
   if (persisted) {
     return <PersistedTaskView title={title} persisted={persisted} locale={locale} t={t} dispatchKey={dispatchKey} />;
@@ -327,7 +337,7 @@ export default function SubagentTab({ identity, taskIndex, title }: SubagentTabP
             {tokens !== null && <span>{format(t.workspace.agentTokens, { count: tokens })}</span>}
             {elapsed !== null && <span>{formatElapsed(elapsed)}</span>}
             {task.activity && <span>{task.activity}</span>}
-            {task.status === 'running' && <StopDispatchButton dispatchKey={dispatchKey} member={title || task.label} t={t} />}
+            {task.status === 'running' && dispatchKey && <StopDispatchButton dispatchKey={dispatchKey} member={title || task.label} t={t} />}
           </div>
         </header>
 

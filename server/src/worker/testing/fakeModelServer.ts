@@ -13,6 +13,14 @@ export interface ModelCall {
   tools?: Array<{ function: { name: string; description?: string } }>;
 }
 
+/** Every tool a request offers: those it carries in full, and those its system prompt names for tool_search. */
+export function offeredTools(call: ModelCall): string[] {
+  const system = call.messages.filter(message => message.role === 'system').map(({ content }) => (typeof content === 'string'
+    ? content : (content as Array<{ text?: string }>).map(part => part.text ?? '').join('\n'))).join('\n');
+  const listed = /## 延迟加载工具\n.*\n((?:- \S+ — .*(?:\n|$))+)/u.exec(system)?.[1] ?? '';
+  return [...(call.tools ?? []).map(tool => tool.function.name), ...[...listed.matchAll(/^- (\S+) — /gmu)].map(match => match[1])];
+}
+
 /** Text, tool calls, or an HTTP error status the provider answers with. */
 export type ModelAnswer = string | { calls: Array<{ id: string; name: string; input: unknown }> } | { status: number; message?: string };
 

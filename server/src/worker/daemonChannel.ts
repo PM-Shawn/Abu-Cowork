@@ -1,7 +1,7 @@
 import type { z } from 'zod';
 import {
   daemonMethods, parseWorkerParams, parseWorkerResult, parseWorkerNotification, WORKER_ERROR_CODES,
-  type DaemonMethod,
+  type DaemonMethod, type WorkerNotification,
 } from '@abu/protocol/worker';
 
 export type DaemonParams<M extends DaemonMethod> = z.input<(typeof daemonMethods)[M]['params']>;
@@ -32,7 +32,7 @@ export interface DaemonChannel {
   /** An aborted write returns undefined before it enters the pipe or the pending map. */
   request(method: 'env.cdp', params: Params<'env.cdp'>, signal: AbortSignal): Promise<Result<'env.cdp'> | undefined>;
   request<M extends DaemonMethod>(method: M, params: Params<M>): Promise<Result<M>>;
-  notify(method: 'run.lines' | 'run.output', params: unknown): void;
+  notify(method: WorkerNotification, params: unknown): void;
   /** Routes one response line from the daemon. */
   receive(message: { id: string; result?: unknown; error?: { code: number; message: string; data?: unknown } }): void;
   close(): void;

@@ -23,6 +23,7 @@ import {
   buildTaskImage,
   chooseComposerFolder,
   chooseRunLocation,
+  cloudReplyFiles,
   CloudServer,
   cloudTaskFinished,
   cloudTaskModel,
@@ -125,7 +126,7 @@ test.describe('S6 结果回到电脑', () => {
     dataRoot = undefined;
   });
 
-  test('S6 Given the task worked in a folder of this computer, When it finishes online, Then the card marks synced cloud changes and 撤销 puts the folder back', async () => {
+  test('S6 Given the task worked in a folder of this computer, When it finishes online, Then the reply shows the card of a local turn and 撤销 puts the folder back', async () => {
     const page = await prepare();
     const folder = makeFolder(dataRoot!.rootDir, '方案', { '方案.md': '方案第一版\n', '旧稿.md': '旧的稿子\n' });
     await sendWithFolder(page, folder, '改方案');
@@ -134,9 +135,8 @@ test.describe('S6 结果回到电脑', () => {
     const card = writeBackCard(page);
     await expect(card).toBeVisible({ timeout: TASK_TIMEOUT });
     await expect(card.getByRole('button', { name: /^已编辑 3 个文件/ })).toBeVisible();
-    await expect(card.getByRole('button', { name: /方案\.md\s*云端修改 · 已同步到电脑/ })).toBeVisible();
-    await expect(card.getByRole('button', { name: /小结\.md\s*云端新建 · 已同步到电脑/ })).toBeVisible();
-    await expect(card.getByRole('button', { name: /旧稿\.md\s*云端删除 · 已同步到电脑/ })).toBeVisible();
+    for (const name of [/^方案\.md/, /^小结\.md/, /^旧稿\.md/]) await expect(card.getByRole('button', { name })).toBeVisible();
+    await expect(card).not.toContainText('云端');
     expect(read(folder, '方案.md')).toBe('方案第二版\n');
     expect(read(folder, '小结.md')).toBe('这周的小结\n');
     expect(fs.existsSync(path.join(folder, '旧稿.md'))).toBe(false);
@@ -164,10 +164,10 @@ test.describe('S6 结果回到电脑', () => {
     fs.writeFileSync(path.join(folder, '丙.md'), '电脑上改的丙\n');
 
     await cloudTaskFinished(server!, '等一下再改');
-    const status = cloudTaskStatus(page);
-    await expect(status.getByText('甲.md 在电脑上也改过，云端版本另存为 甲（云端）.md')).toBeVisible({ timeout: TASK_TIMEOUT });
-    await expect(status.getByText('乙.md 在电脑上也改过，云端版本另存为 乙（云端 2）.md')).toBeVisible();
-    await expect(status.getByText('云端删除了 丙.md，它在电脑上改过，已保留')).toBeVisible();
+    const card = writeBackCard(page);
+    await expect(card.getByText('甲.md 在电脑上也改过，云端版本另存为 甲（云端）.md')).toBeVisible({ timeout: TASK_TIMEOUT });
+    await expect(card.getByText('乙.md 在电脑上也改过，云端版本另存为 乙（云端 2）.md')).toBeVisible();
+    await expect(card.getByText('云端删除了 丙.md，它在电脑上改过，已保留')).toBeVisible();
     await saveEvidence(page, 's6-saved-aside');
 
     expect(read(folder, '甲.md')).toBe('电脑上改的甲\n');
@@ -215,14 +215,18 @@ test.describe('S6 结果回到电脑', () => {
     await expect(prompt).toHaveCount(0);
   });
 
-  test('S6 Given the task had no folder, Then the results stay on the server and 「保存到电脑」 saves one into the folder he picks', async () => {
+  test('S6 Given the task had no folder, Then the reply shows the result as a file card that opens in the preview, and 「保存到电脑」 saves one into the folder he picks', async () => {
     const page = await prepare();
     await chooseRunLocation(page, '云端');
     await sendMessage(page, '写一份结果');
     await cloudTaskFinished(server!, '写一份结果');
 
-    const results = page.getByRole('list', { name: '保存到电脑' });
-    await expect(results.getByText('result.md', { exact: true })).toBeVisible({ timeout: TASK_TIMEOUT });
+    const results = cloudReplyFiles(page);
+    await expect(results.getByTitle('result.md', { exact: true })).toBeVisible({ timeout: TASK_TIMEOUT });
+    await results.getByTitle('点击预览', { exact: true }).click();
+    await expect(page.getByText('这是云端任务做好的文件，保存到电脑后可以修改')).toBeVisible();
+    await expect(page.getByText('云端的结果').last()).toBeVisible();
+    await saveEvidence(page, 's6-reply-files');
     const target = makeFolder(dataRoot!.rootDir, '下载', {});
     await answerOpenDialog(app!, [target]);
     await results.getByRole('button', { name: '保存到电脑', exact: true }).click();

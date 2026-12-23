@@ -12,7 +12,7 @@ import type { GoalTransitionResult } from '@/core/goal/goalTransitions';
 import type { GoalRef } from '@/core/goal/goalTypes';
 import { projectLedger } from '@/core/session/ledgerReader';
 import { buildScheduledRunPermissionCeiling, isRunPermissionCeiling, type RunPermissionCeiling } from '@/core/permissions/runPermissionCeiling';
-import { TOOL_NAMES as tools } from '@/core/tools/toolNames';
+import { cloudToolPlacement } from '@/core/tools/cloudToolPlacement';
 import { format, getI18n, setLanguage } from '@/i18n';
 import type { LanguageSetting } from '@/i18n/types';
 import { EnvBackgroundJobs } from '../env/backgroundJobs';
@@ -26,7 +26,8 @@ import { NotifyRouter, type NotificationRequest, type NotifyKind } from '../noti
 import { getSetting } from '../store/settings';
 import { workerProject } from './projectKey';
 import type { Library } from './library';
-import { recallConversations } from './recall';
+import { searchConversations } from './conversationSearch';
+import { readConversation, recallConversations } from './recall';
 import { searchWeb } from './webSearch';
 import { fatal, finishWork, pendingWork, recordWork, StorageFailure, storageOperation, type Store } from '../store/store';
 import { CommandLog, readCommandLog } from './commandLog';
@@ -239,6 +240,10 @@ interface Attempt {
   browserWait?: BrowserTakeover;
   /** The worker holds a page for the person and takes no slot. */
   parked?: boolean;
+  /** An expert is at work (`run.experts`), also while a page of it or of another expert is with the person. */
+  expertsWorking?: boolean;
+  /** The person answered a wait while the worker was there: an expert that waited for it goes on in the next attempt. */
+  answered?: boolean;
   /** Called once the worker of a page whose run has ended has exited and its environment is set aside. */
   released?: () => void;
   logins: TaskBrowserLogins;
@@ -729,9 +734,10 @@ export class RunService {
     // turn and stops at its first step boundary, so the package carries what it set out to do.
     const working = () => {
       const run = this.activeRun(id);
-      // A page waiting for the person is held with its run and keeps its worker.
+      // A page waiting for the person is held with its run and keeps its worker, once every expert is at rest.
       const attempt = run && this.attempts.get(run.id);
-      return run?.state === 'running' || (run?.state === 'queued' && attempt !== undefined && !attempt.parked)
+      return run?.state === 'running' || (attempt?.parked === true && attempt.expertsWorking === true)
+        || (run?.state === 'queued' && attempt !== undefined && !attempt.parked)
         || (run?.state === 'queued' && run.started_at === null && (run.source === 'schedule' || run.source === 'trigger'));
     };
     if (working()) {
@@ -1129,9 +1135,8 @@ export class RunService {
 
   scheduledPermissionCeiling() {
     return buildScheduledRunPermissionCeiling([
-      tools.READ_FILE, tools.WRITE_FILE, tools.EDIT_FILE, tools.LIST_DIRECTORY, tools.SEARCH_FILES, tools.FIND_FILES,
-      tools.RUN_COMMAND, tools.HTTP_FETCH, tools.BACKGROUND_COMMAND_OUTPUT, tools.STOP_BACKGROUND_COMMAND,
-      tools.ASK_USER_QUESTION, tools.DELEGATE_TO_AGENT, ...this.options.deviceTools().map(tool => tool.name),
+      ...Object.entries(cloudToolPlacement).flatMap(([name, place]) => place === 'cloud' ? [name] : []),
+      ...this.options.deviceTools().map(tool => tool.name),
     ]);
   }
 
@@ -1922,6 +1927,11 @@ export class RunService {
       handler: {
         request: (method, params) => this.answer(attempt, method, params),
         notify: (method, params) => {
+          if (method === 'run.experts') {
+            attempt.expertsWorking = params.working as boolean;
+            this.changed();
+            return;
+          }
           if (method === 'run.output' && (this.attempts.get(runId) !== attempt || params.runId !== runId || params.conversationId !== conversationId)) return;
           this.options.events().publishEvent(method === 'run.output' ? 'conversation.output' : 'conversation.lines', conversationId, params as never);
         },
@@ -2157,7 +2167,7 @@ export class RunService {
     if (!run.stop_at_step_boundary && (settled?.stopReason === 'suspended' || uncertain)) {
       this.store.detached(() => this.store.transaction(() => {
         this.goals.workerEnded(conversationId);
-        if ((attempt.lateDeviceOutcome || lostPage) && !pendingItems(this.store, runId).length) this.queueContinuation(this.run(runId));
+        if ((attempt.answered || lostPage) && !pendingItems(this.store, runId).length) this.queueContinuation(this.run(runId));
         else this.suspend(runId);
         this.pump();
         this.changed();
@@ -2450,18 +2460,15 @@ export class RunService {
         || !this.readyEnvironment(conversationId))) {
       throw new WorkerRequestFailure(WORKER_ERROR_CODES.requestDenied, 'The task environment is no longer available');
     }
-    // A worker that holds a page while its run waits for the person, for a slot or for a
-    // move changes nothing of the run until the run is running again.
+    // A run changes only while it runs. A worker that holds a page for the person, or for a slot once the
+    // person is done, goes on with the other experts of its batch meanwhile.
     const requireActiveAttempt = () => {
       const { state } = this.run(runId);
-      // A resident page keeps its transport while awaiting a slot or a reversible handoff.
-      if (method === 'env.cdp' && attempt.parked && attempt.browserPipe) {
-        if (state === 'queued') return;
-        if (state === 'stoppedForHandoff' && this.store.db
-          .prepare("SELECT 1 FROM settings WHERE key=? AND json_extract(value,'$.runId')=?")
-          .get(heldRunKey(conversationId), runId)) return;
-      }
-      if (state !== 'running' && !(state === 'waiting' && attempt.parked)) {
+      // A resident page keeps its transport during a reversible handoff.
+      if (method === 'env.cdp' && attempt.parked && attempt.browserPipe && state === 'stoppedForHandoff' && this.store.db
+        .prepare("SELECT 1 FROM settings WHERE key=? AND json_extract(value,'$.runId')=?")
+        .get(heldRunKey(conversationId), runId)) return;
+      if (state !== 'running' && !((state === 'waiting' || state === 'queued') && attempt.parked)) {
         throw new WorkerRequestFailure(WORKER_ERROR_CODES.requestDenied, 'The run has stopped');
       }
     };
@@ -2573,6 +2580,12 @@ export class RunService {
       case 'memory.conversations':
         requireActiveAttempt();
         return recallConversations(this.store, params.tokens as string[], params.limit as number);
+      case 'memory.conversations.search':
+        requireActiveAttempt();
+        return searchConversations(this.store, params.phrases as string[], params.limit as number, conversationId);
+      case 'memory.conversation.read':
+        requireActiveAttempt();
+        return readConversation(this.store, params.id as string, params.offset as number);
       case 'env.fetch':
         requireActiveAttempt();
         return this.options.egress(conversationId).fetch(params as unknown as EnvFetchRequest);
@@ -2765,6 +2778,8 @@ export class RunService {
   }
 
   private afterAnswer(runId: string): void {
+    const attempt = this.attempts.get(runId);
+    if (attempt) attempt.answered = true;
     const run = this.run(runId);
     if (run.state !== 'waiting') return;
     if (pendingItems(this.store, runId).length > 0) this.stageState(runId);

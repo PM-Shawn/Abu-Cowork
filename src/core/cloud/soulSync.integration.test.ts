@@ -1,8 +1,12 @@
 // @vitest-environment happy-dom
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { homeDir } from '@tauri-apps/api/path';
+import { exists, lstat, readDir, readTextFile } from '@tauri-apps/plugin-fs';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { methods } from '@abu/protocol';
+import { agentRegistry } from '@/core/agent/registry';
+import { usePluginStore } from '@/stores/pluginStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { createLibraryTransfers, createLibraryWatcher } from '../../../electron/cloud/libraryWatcher.cjs';
 import { createCloudHost, cloudReply } from '../../../electron/cloud/linkHost.cjs';
@@ -141,6 +145,40 @@ it('introduces the personality of the server to a computer that has none', async
   editOnServer('Be kind.\n');
   await vi.waitFor(() => expect(text(local)).toBe('Be kind.\n'), 5_000);
   await vi.waitFor(() => expect(useSettingsStore.getState().soulInitialized).toBe(true));
+});
+
+it('disables the experts of a plugin on the server while the plugin is switched off here', async () => {
+  const file = join(fixture.dir.path, '.abu/agents/reviewer/AGENT.md');
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, '---\nname: reviewer\ndescription: Reviews\n---\nReview the text.\n');
+  const kind = (entry: { isFile(): boolean; isDirectory(): boolean; isSymbolicLink(): boolean }) =>
+    ({ isFile: entry.isFile(), isDirectory: entry.isDirectory(), isSymlink: entry.isSymbolicLink() });
+  vi.mocked(homeDir).mockResolvedValue(fixture.dir.path);
+  vi.mocked(exists).mockImplementation(async path => existsSync(String(path)));
+  vi.mocked(readTextFile).mockImplementation(async path => readFileSync(String(path), 'utf8'));
+  vi.mocked(lstat).mockImplementation(async path => kind(lstatSync(String(path))) as Awaited<ReturnType<typeof lstat>>);
+  vi.mocked(readDir).mockImplementation(async path => readdirSync(String(path), { withFileTypes: true })
+    .map(entry => ({ name: entry.name, ...kind(entry) })));
+  await agentRegistry.discoverAgents();
+  const before = usePluginStore.getState();
+  const plugin = (enabled: boolean) => usePluginStore.setState({ activationReady: true, activationByKey: {
+    'office@market': { enabled, root: join(fixture.dir.path, 'office'), skillDirs: [], legacySkills: false, agentFiles: [file], mcpServers: [] },
+  } });
+  plugin(true);
+  const { call } = await pair([]);
+  const disabled = () => call.mock.calls.flatMap(([method, params]) => {
+    if (method !== 'migration.apply') return [];
+    const { preferences } = methods['migration.apply'].params.parse(params);
+    return preferences ? [preferences.values.disabledAgents] : [];
+  }).at(-1);
+  try {
+    expect(disabled()).not.toContain('reviewer');
+    plugin(false);
+    await vi.waitFor(() => expect(disabled()).toContain('reviewer'), 5_000);
+    plugin(true);
+    await vi.waitFor(() => expect(disabled()).not.toContain('reviewer'), 5_000);
+    expect(useSettingsStore.getState().disabledAgents).not.toContain('reviewer');
+  } finally { usePluginStore.setState(before); }
 });
 
 it('sends no personality to a server that does not keep it', async () => {

@@ -108,6 +108,14 @@ const compatibilityStatus: Record<Exclude<CompatibilityResult, 'ok'>, CloudStatu
   clientTooOld: 'clientTooOld',
 };
 
+const RUN_STARTS: ReadonlySet<string> = new Set(['tasks.create', 'tasks.send', 'goals.set', 'goals.resume']);
+
+function canStartRun(method: string, params: unknown): boolean {
+  if (method !== 'tasks.queue') return RUN_STARTS.has(method);
+  const { action } = (params as z.input<(typeof methods)['tasks.queue']['params']>).change;
+  return action === 'resume' || action === 'restore';
+}
+
 export class CloudConnection {
   private snapshot: CloudSnapshot = { status: 'loading', server: null, revision: 0 };
   private readonly deps: CloudConnectionDeps;
@@ -338,9 +346,22 @@ export class CloudConnection {
   }
 
   private readonly restoredStops = new Set<string>();
+  private prepareRun: (() => Promise<void>) | null = null;
+
+  /** `prepare` runs before each request of this computer that can start a run, so the run finds what it sent. */
+  beforeRuns(prepare: () => Promise<void>): () => void {
+    this.prepareRun = prepare;
+    return () => { if (this.prepareRun === prepare) this.prepareRun = null; };
+  }
 
   call: CloudClient['call'] = async (method, params, options) => {
     const client = this.connected();
+    if (this.prepareRun && canStartRun(method, params)) {
+      const { hello } = client;
+      await this.prepareRun();
+      // The caller checked what it asks for against the connection of that moment.
+      if (this.connected() !== client || client.hello !== hello) throw new CloudDisconnectedError();
+    }
     const { serverId, deviceId } = this.snapshot.server!;
     const origin = (method === 'tasks.stop' || method === 'goals.pause') && params && 'conversationId' in params && typeof params.conversationId === 'string'
       ? { serverId, deviceId, dataEpoch: client.hello!.dataEpoch, conversationId: params.conversationId }

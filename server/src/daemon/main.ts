@@ -27,6 +27,7 @@ import { BrowserLogins, registerBrowserLoginMethods } from './browserLogins';
 import { registerBrowserTakeoverMethods } from './browserTakeover';
 import { BrowserRelogin, registerBrowserReloginMethods, removeLeftoverSignInBrowsers } from './browserRelogin';
 import { createLibrary, libraryStagingDirectory } from './library';
+import { computerOfRun, createDeviceSkills, registerDeviceSkillMethods } from './deviceSkills';
 import { createCloudFolders, registerCloudFolderMethods } from './cloudFolders';
 import { holdWorkingFolder } from './heldFolder';
 import { createResults, registerResultMethods } from './results';
@@ -149,6 +150,8 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
   applyFileOps(store);
   reconcileBackups(store);
   const browserLogins = new BrowserLogins(store);
+  const deviceSkills = createDeviceSkills(store);
+  deviceSkills.start();
   rmSync(libraryStagingDirectory(store), { recursive: true, force: true });
   // Offers live in memory: staged downloads and unfinished folder files of a previous run are
   // no longer anyone's. Upload chunks stay; their uploads resume.
@@ -249,8 +252,12 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
       registerTaskMethods(started.router, createTasks(store, service, started.registry));
       registerTodoMethods(started.router, store);
       for (const method of ['devices.remove', 'devices.removeOthers', 'devices.signOut'] as const) {
-        started.router.onCommitted(method, syncBrowserPermissions);
+        started.router.onCommitted(method, async () => {
+          await syncBrowserPermissions();
+          deviceSkills.devicesRemoved();
+        });
       }
+      registerDeviceSkillMethods(started.router, deviceSkills, started.transfers);
       registerBrowserTakeoverMethods(started.router, service, started.transfers);
     }
     if (relogin) registerBrowserReloginMethods(started.router, relogin, started.transfers);
@@ -281,7 +288,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
     // A sign-in browser belongs to one sign-in; none survives a daemon stop.
     await removeLeftoverSignInBrowsers(options.dataDir, options.runs.connectorDriver, line => console.warn(line));
     runs = await RunService.start({
-      store, browserLogins, library: () => library, automations: () => conversationAutomations!, events: () => link.events, envDriver: driver, imageVersion: options.runs.imageVersion,
+      store, browserLogins, library: () => library, automations: () => conversationAutomations!, deviceSkills, events: () => link.events, envDriver: driver, imageVersion: options.runs.imageVersion,
       // Environments, the parallel runs and reclaiming fit the memory the runtime has.
       cpus: availableParallelism(), totalMemoryBytes: driver.totalMemoryBytes,
       workerPath: options.runs.workerPath, resourceDir: options.runs.resourceDir,
@@ -297,7 +304,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
     const automationParts = automationServices(automation);
     conversationAutomations = createConversationAutomations({
       ...automationParts, checks: createAutomationChecks(store, automationParts),
-      timezone: () => readTimezone(store), changed: kind => link.events.publishEvent('automations.changed', null, { kind }),
+      timezone: () => readTimezone(store), computer: runId => computerOfRun(store, runId), changed: kind => link.events.publishEvent('automations.changed', null, { kind }),
     });
     registerAutomations(link, automation);
     if (!trialPending) automation.start();

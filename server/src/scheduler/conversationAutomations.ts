@@ -17,6 +17,8 @@ export interface ConversationAutomationOptions {
   sourcesChanged(): void;
   /** The person's time zone. */
   timezone(): string;
+  /** The computer a run belongs to, which an automation made in it belongs to as well. */
+  computer(runId: string): string | undefined;
   changed(kind: AutomationKind): void;
 }
 
@@ -59,21 +61,21 @@ export function createConversationAutomations(options: ConversationAutomationOpt
     return typeof row?.workspace_id === 'string' ? row.workspace_id : undefined;
   }
 
-  async function saveSchedule(task: ScheduledTask): Promise<WorkerScheduleItem> {
+  async function saveSchedule(task: ScheduledTask, computer?: string): Promise<WorkerScheduleItem> {
     const { schedule } = methods['schedules.upsert'].params.shape;
     const parsed = schedule.parse(task);
     checks.schedule(parsed);
-    schedules.upsert(parsed);
+    schedules.upsert(parsed, computer);
     options.changed('schedule');
     return scheduleItem(schedules.require(task.id));
   }
 
-  async function saveTrigger(value: Trigger): Promise<WorkerTriggerItem> {
+  async function saveTrigger(value: Trigger, computer?: string): Promise<WorkerTriggerItem> {
     const { trigger } = methods['triggers.upsert'].params.shape;
     const parsed = trigger.parse(value);
     await checks.prepareTrigger(parsed);
     checks.trigger(parsed);
-    triggers.upsert(parsed);
+    triggers.upsert(parsed, computer);
     options.sourcesChanged();
     options.changed('trigger');
     return triggerItem(triggers.require(value.id));
@@ -97,7 +99,7 @@ export function createConversationAutomations(options: ConversationAutomationOpt
       const saved = schedules.get(id);
       if (saved) return scheduleItem(saved);
       const cloudFolderId = cloudFolder(owner.conversationId);
-      return saveSchedule({ ...draft, ...created(), id, ...(cloudFolderId && { cloudFolderId }) });
+      return saveSchedule({ ...draft, ...created(), id, ...(cloudFolderId && { cloudFolderId }) }, options.computer(owner.runId));
     }),
     createTrigger: (owner: AutomationOwner, { toolUseId, draft }: { toolUseId: string; draft: WorkerTriggerDraft }) => refusable(async () => {
       const id = idFor(owner, toolUseId);
@@ -109,7 +111,7 @@ export function createConversationAutomations(options: ConversationAutomationOpt
         ...draft, ...created(), id,
         source: source.type === 'file' ? { ...source, ...(cloudFolderId && { cloudFolderId }) } : source,
         action: { ...draft.action, ...(cloudFolderId && { cloudFolderId }) },
-      });
+      }, options.computer(owner.runId));
     }),
     updateSchedule: ({ id, changes }: { id: string; changes: Partial<WorkerScheduleDraft> }) => refusable(async () =>
       saveSchedule({ ...schedules.require(id), ...changes })),

@@ -243,7 +243,7 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
       const message = messageWithAttachments(params.message, attachments.filter((path) => !edit?.files.has(path)).map((path) => `${CLOUD_WORKSPACE}/${path}`));
       if (edit) recordImageEdit(store, edit.request);
       const queued = activeConversationRun(store, params.conversationId) && runs().queueFollowUp(params.conversationId, {
-        id: params.clientRequestId, text: message, timestamp: store.now(),
+        id: params.clientRequestId, text: message, timestamp: store.now(), deviceId,
       }, !attachments.length && isSteerableText(message));
       if (!queued) runs().enqueue({ conversationId: params.conversationId, source: 'user', message, hidden: false, createdByDeviceId: deviceId,
         queuedInput: { id: params.clientRequestId, timestamp: store.now() } }, () => {

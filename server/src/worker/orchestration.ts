@@ -18,6 +18,7 @@ import { promptMemoryIndex } from '@/core/memdir/privateMemory';
 import { resolveProjectKey } from '@/core/memdir/projectKey';
 import { LEGACY_BUILTIN_MARKER, SKILL_SOURCE_MARKER, decodeSkillFile, SKILL_MANIFESTS } from './skillMount';
 import type { WorkerLibrary } from './hosts/workerLibraryTools';
+import { pluginSkillsRoot } from './hosts/workerPluginSkills';
 import { ENV_SKILLS_DIR, ENV_WORKSPACE, EnvPathNotFound, isEnvPath, withEnvSkillFiles, type EnvFiles } from './hosts/envFiles';
 
 function isMissing(error: unknown): boolean {
@@ -84,22 +85,10 @@ export interface WorkerOrchestrationInput {
   introduceSoul(): Promise<void>;
 }
 
-// Present the merged mount as SkillLoader's source directories. Read the manifests
-// before its optional directory scans so a failed env.file request stops startup.
-async function skillDiscoveryFiles(host: RuntimeHost, env: EnvFiles, projectKey?: string): Promise<RuntimeHost['resourceFiles']> {
-  const files = host.resourceFiles;
-  const user = path.join(host.directories.homeDir, '.abu', 'skills');
-  const builtin = path.join(host.directories.resourceDir, 'builtin-skills');
-  const sources = new Map([['user', user], ['builtin', builtin]]);
-  if (projectKey) {
-    const project = path.join(host.directories.homeDir, '.abu', 'projects', projectKey, 'skills');
-    sources.set('workspace-auto', project);
-    sources.set('draft', path.join(project, 'drafts'));
-  }
-  const roots = new Map<string, string[]>();
-  for (const root of sources.values()) roots.set(root, []);
-  roots.set(path.join(host.directories.homeDir, '.agents', 'skills'), []);
-  const manifests = new Map<string, Uint8Array>();
+interface MountedSkill { name: string; source: string; manifests: Map<string, Uint8Array> }
+
+async function readMountedSkills(env: EnvFiles): Promise<MountedSkill[]> {
+  const skills: MountedSkill[] = [];
   for (const entry of await env.list(ENV_SKILLS_DIR)) {
     if (entry.kind !== 'directory') continue;
     const directory = path.posix.join(ENV_SKILLS_DIR, entry.name);
@@ -112,10 +101,38 @@ async function skillDiscoveryFiles(host: RuntimeHost, env: EnvFiles, projectKey?
     const source = has(SKILL_SOURCE_MARKER)
       ? decodeSkillFile(await env.read(path.posix.join(directory, SKILL_SOURCE_MARKER)))
       : has(LEGACY_BUILTIN_MARKER) ? 'builtin' : 'user';
-    const root = sources.get(source);
+    skills.push({ name: entry.name, source, manifests: copies });
+  }
+  return skills;
+}
+
+type SkillRoots = ReadonlyMap<string, string>;
+
+/** The skills of the computer a run belongs to. The server's library does not hold them. */
+function deviceSkillRoots({ homeDir }: RuntimeHost['directories']): SkillRoots {
+  return new Map([['standard', path.join(homeDir, '.agents', 'skills')], ['plugin', pluginSkillsRoot(homeDir)]]);
+}
+
+function skillRoots(directories: RuntimeHost['directories'], projectKey?: string): SkillRoots {
+  const library = path.join(directories.homeDir, '.abu');
+  const project = projectKey && path.join(library, 'projects', projectKey, 'skills');
+  return new Map([
+    ...deviceSkillRoots(directories),
+    ['user', path.join(library, 'skills')], ['builtin', path.join(directories.resourceDir, 'builtin-skills')],
+    ...(project ? [['workspace-auto', project], ['draft', path.join(project, 'drafts')]] as const : []),
+  ]);
+}
+
+/** Presents mounted skills as SkillLoader's source directories. */
+function withMountedSkills(files: RuntimeHost['resourceFiles'], sources: SkillRoots, skills: readonly MountedSkill[]): RuntimeHost['resourceFiles'] {
+  const roots = new Map<string, string[]>();
+  for (const root of sources.values()) roots.set(root, []);
+  const manifests = new Map<string, Uint8Array>();
+  for (const skill of skills) {
+    const root = sources.get(skill.source);
     if (!root) throw new Error('Invalid mounted skill source');
-    roots.get(root)!.push(entry.name);
-    for (const [filename, bytes] of copies) manifests.set(path.join(root, entry.name, filename), bytes);
+    roots.get(root)!.push(skill.name);
+    for (const [filename, bytes] of skill.manifests) manifests.set(path.join(root, skill.name, filename), bytes);
   }
   function manifest(target: string) {
     if (!roots.has(path.dirname(path.dirname(target)))) return;
@@ -151,7 +168,13 @@ export async function createWorkerOrchestrationResources(input: WorkerOrchestrat
   const skills = new SkillLoader();
   const agents = new AgentRegistry();
   const skillHost = { ...host, resourceFiles: withEnvSkillFiles(host.resourceFiles, env) };
-  const discoveryHost = { ...skillHost, resourceFiles: await skillDiscoveryFiles(skillHost, env, projectKey) };
+  // Read before the loader's optional directory scans, so a failed env.file request stops startup.
+  const mounted = await readMountedSkills(env);
+  const discoveryHost = { ...skillHost, resourceFiles: withMountedSkills(skillHost.resourceFiles, skillRoots(host.directories, projectKey), mounted) };
+  // The tools that write skills read the library on the server, and the skills of the computer as they are mounted.
+  const deviceRoots = deviceSkillRoots(host.directories);
+  const libraryHost = { ...skillHost,
+    resourceFiles: withMountedSkills(skillHost.resourceFiles, deviceRoots, mounted.filter(skill => deviceRoots.has(skill.source))) };
   await runtimeHostContext.run(discoveryHost, async () => {
     await skills.discoverWorkspaceSkills(ENV_WORKSPACE, projectKey);
     // Refresh and supporting-file lookups use the loader's own records.
@@ -166,7 +189,7 @@ export async function createWorkerOrchestrationResources(input: WorkerOrchestrat
   await reloadExperts();
   const rules = createRuleSource(homeDir, env);
   return {
-    library: { host: skillHost, reloadExperts: async () => { await reloadExperts(); } },
+    library: { host: libraryHost, reloadExperts: async () => { await reloadExperts(); } },
     skills: {
       fileReferenceRoot: ENV_SKILLS_DIR,
       ready: options => skills.ready(options),

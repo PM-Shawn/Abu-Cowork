@@ -351,8 +351,8 @@ function createLinkHost(native, options) {
  * `picked` keeps what the person picks in the open dialogs, this host's own included;
  * `onScanProgress` hears how far a folder scan got; `appDataDir` holds the conversations, whose
  * turns keep what a write-back changed; `trash` moves a file to the system trash when such a
- * turn is undone.
- * @param {{ native: typeof import('@abu/link-native'), appVersion: string, dataDir: string, appDataDir: string, trash: (absolute: string) => Promise<void>, libraryRoot?: string, secrets: { get(key: string): string | null, set(key: string, value: string): void }, publisher?: ReturnType<typeof import('./transfer.cjs').createNativePublisher>, chooseFolder: (title?: string) => Promise<string | null>, picked: ReturnType<typeof import('./pickedLocations.cjs').createPickedLocations>, platform?: string, onScanProgress?: (progress: { root: string, files: number, bytes: number }) => void }} options
+ * turn is undone; `deviceSkills` reads the skills of plugins and of `~/.agents/skills`.
+ * @param {{ native: typeof import('@abu/link-native'), appVersion: string, dataDir: string, appDataDir: string, trash: (absolute: string) => Promise<void>, libraryRoot?: string, deviceSkills: ReturnType<typeof import('./deviceSkills.cjs').createDeviceSkills>, secrets: { get(key: string): string | null, set(key: string, value: string): void }, publisher?: ReturnType<typeof import('./transfer.cjs').createNativePublisher>, chooseFolder: (title?: string) => Promise<string | null>, picked: ReturnType<typeof import('./pickedLocations.cjs').createPickedLocations>, platform?: string, onScanProgress?: (progress: { root: string, files: number, bytes: number }) => void }} options
  */
 function createCloudHost(options) {
   const { dataDir, secrets, libraryRoot = path.join(os.homedir(), '.abu') } = options;
@@ -578,6 +578,16 @@ function createCloudHost(options) {
         if (Buffer.byteLength(header.transferId) > 1024) throw hostError('invalid', 'Invalid transfer id');
         if (header.kind !== 'upload') throw hostError('invalid', 'Expected library upload');
         return links().upload(server, header, () => library.openForUpload(request.path));
+      }
+      case 'deviceSkills.list': {
+        pairedTarget(request, ['skills']);
+        return options.deviceSkills.list(request.skills);
+      }
+      case 'deviceSkills.upload': {
+        const server = pairedTarget(request, ['header', 'sha256']);
+        const header = require('../../protocol/src/index.ts').bulkHeaderSchema.parse(request.header);
+        if (header.kind !== 'upload' || Buffer.byteLength(header.transferId) > 1024) throw hostError('invalid', 'Invalid skill upload');
+        return links().upload(server, header, () => options.deviceSkills.openForUpload(request.sha256));
       }
       case 'turnCopies.chooseFolder':
       case 'turnCopies.assess':

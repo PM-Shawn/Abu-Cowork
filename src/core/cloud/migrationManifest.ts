@@ -1,6 +1,10 @@
 import { CAPABILITIES, type methods } from '@abu/protocol';
 import type { z } from 'zod';
 import { isFirstPartyMCPServer } from '@/core/agent/mcpDiscovery';
+import { agentRegistry } from '@/core/agent/registry';
+import { pluginActivationRecordsReady } from '@/core/plugin/activationPolicy';
+import { useDiscoveryStore } from '@/stores/discoveryStore';
+import { usePluginStore } from '@/stores/pluginStore';
 import { mcpManager } from '@/core/mcp/client';
 import { useMCPStore } from '@/stores/mcpStore';
 import { useSettingsStore, type SettingsState } from '@/stores/settingsStore';
@@ -52,12 +56,19 @@ export interface MigrationLedger {
   preferences?: string;
 }
 
+/** The experts of plugins that are switched off. Their files stay in the library, which the server has as well. */
+function expertsSwitchedOff(): string[] {
+  if (!pluginActivationRecordsReady()) return [];
+  return agentRegistry.getAvailableAgents({ includeDisabledPlugins: true }).map(({ name }) => name).filter(name => !agentRegistry.has(name));
+}
+
 /**
  * The settings that shape how a task runs, as this desktop runs with them: the language
- * resolved, values left unset absent. Interface state, the window, appearance, shortcuts,
- * this computer's paths and the tools a server task cannot use (sandbox, computer
- * control) stay on the desktop. A server refuses preferences it does not know, so those that
- * came with a capability go only to servers with it.
+ * resolved, the experts of a plugin that is off among the disabled ones, values left
+ * unset absent. Interface state, the window, appearance, shortcuts, this computer's paths
+ * and the tools a server task cannot use (sandbox, computer control) stay on the desktop.
+ * A server refuses preferences it does not know, so those that came with a capability go
+ * only to servers with it.
  */
 export function readTaskPreferences(settings: SettingsState, capabilities: readonly string[] = CAPABILITIES): Preferences {
   const { defaultId, watermark } = settings.imageGeneration;
@@ -69,7 +80,7 @@ export function readTaskPreferences(settings: SettingsState, capabilities: reado
     agentMaxTurns: settings.agentMaxTurns,
     language: getResolvedLocale(settings.language),
     disabledSkills: settings.disabledSkills,
-    disabledAgents: settings.disabledAgents,
+    disabledAgents: [...new Set([...settings.disabledAgents, ...expertsSwitchedOff()])],
     labs: settings.labs,
     permissionMode: settings.permissionMode,
     soul: { proactivity: settings.soul.proactivity },
@@ -632,6 +643,18 @@ export function installDesktopLibrarySync(connection: CloudConnection): () => Pr
     settingsChanged = true;
     schedule();
   });
+  let switchedOff: string | undefined;
+  const readSwitchedOff = () => {
+    if (!pluginActivationRecordsReady()) return;
+    const previous = switchedOff;
+    switchedOff = JSON.stringify(expertsSwitchedOff());
+    if (previous === switchedOff) return;
+    if (previous !== undefined) recordEdits('preferences', [PREFERENCES_ID]);
+    settingsChanged = true;
+    schedule();
+  };
+  const stopPlugins = [usePluginStore.subscribe(readSwitchedOff), useDiscoveryStore.subscribe(readSwitchedOff)];
+  readSwitchedOff();
   const timer = setInterval(schedule, 1_000);
   const stop = async () => {
     clearInterval(timer);
@@ -639,6 +662,7 @@ export function installDesktopLibrarySync(connection: CloudConnection): () => Pr
     stopEvents();
     stopSettings();
     stopConnectors();
+    for (const stopPlugin of stopPlugins) stopPlugin();
     queued = false;
     await running;
     desktopSync.delete(connection);

@@ -90,6 +90,7 @@ const hostModules = new Map([
   [path.join(root, 'src/core/tools/fsBridge'), workerHost('workerEnvBridge')],
   [path.join(root, 'src/core/skill/skillFolder'), workerHost('workerSkillFolder')],
   [path.join(root, 'src/core/skill/organizationSkillPolicy'), workerHost('workerSkillPolicy')],
+  [path.join(root, 'src/core/plugin/skillRoots'), workerHost('workerPluginSkills')],
   [path.join(root, 'src/core/tools/helpers/libraryHost'), workerHost('workerLibraryHost')],
 ]);
 const workerBindings = {
@@ -101,7 +102,7 @@ const workerBindings = {
     // Downloads of a skill go through the daemon, which checks every address.
     builder.onResolve({ filter: /^@tauri-apps\/plugin-http$/ }, args =>
       args.importer.startsWith(path.join(root, 'src/core/skill') + path.sep) ? { path: workerHost('workerHttp') } : null);
-    builder.onResolve({ filter: /(?:^|\/)(?:fsBridge|skillFolder|organizationSkillPolicy|libraryHost)(?:\.ts)?$/ }, args => {
+    builder.onResolve({ filter: /(?:^|\/)(?:fsBridge|skillFolder|organizationSkillPolicy|skillRoots|libraryHost)(?:\.ts)?$/ }, args => {
       const target = args.path.startsWith('@/') ? path.resolve(root, 'src', args.path.slice(2)) : path.resolve(args.resolveDir, args.path);
       const replacement = hostModules.get(target.replace(/\.ts$/, ''));
       return replacement ? { path: replacement } : null;

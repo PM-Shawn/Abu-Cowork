@@ -2,6 +2,7 @@ import { RpcErrorCode } from '@abu/protocol';
 import { workerAutomationMethods } from '@abu/protocol/worker-automations';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { RpcFailure } from '../link/rpcFailure';
+import { registerDevice } from '../store/devices';
 import { testStore } from '../testing/fixtures';
 import { createConversationAutomations, type ConversationAutomations } from './conversationAutomations';
 import { createAutomationChecks } from './schedules';
@@ -19,6 +20,7 @@ let fixture: ReturnType<typeof testStore>;
 let schedules: SqliteSchedules;
 let triggers: SqliteTriggers;
 let automations: ConversationAutomations;
+let computers: Record<string, string>;
 const checkSource = vi.fn(async () => {});
 const changed = vi.fn();
 const sourcesChanged = vi.fn();
@@ -30,13 +32,14 @@ function conversation(id: string, folder?: string) {
 
 beforeEach(() => {
   fixture = testStore();
+  computers = {};
   schedules = new SqliteSchedules(fixture.store);
   triggers = new SqliteTriggers(fixture.store);
   fixture.store.db.prepare("INSERT INTO cloud_folders (id, name, created_at) VALUES ('folder', 'Reports', 1)").run();
   conversation('c1');
   conversation('c2', 'folder');
   automations = createConversationAutomations({
-    schedules, triggers, sourcesChanged, changed, timezone: () => 'Asia/Shanghai',
+    schedules, triggers, sourcesChanged, changed, timezone: () => 'Asia/Shanghai', computer: runId => computers[runId],
     checks: createAutomationChecks(fixture.store, { checkSource, ensureCertificate: async () => {} }),
   });
 });
@@ -54,6 +57,22 @@ it('makes a scheduled task in the time zone of the person, once for a step that 
   expect(automations.listSchedules(owner, {})).toEqual([made]);
   expect(await automations.createSchedule(owner, { ...params, toolUseId: 'use-2' })).not.toEqual(made);
   expect(schedules.list()).toHaveLength(2);
+});
+
+it('gives an automation the computer of the run that made it, which a change from another run keeps', async () => {
+  const devices = ['Office', 'Home'].map(name => registerDevice(fixture.store, {
+    publicKey: name, name, type: 'desktop', appVersion: '0.63.0', protocolVersion: 2,
+  }).deviceId);
+  computers = { r1: devices[0], r2: devices[1] };
+  const computerOf = (table: 'schedules' | 'triggers') =>
+    fixture.store.db.prepare(`SELECT created_by_device_id AS computer FROM ${table}`).all().map(row => row.computer);
+  await automations.createSchedule(owner, { toolUseId: 'use-1', draft: daily });
+  await automations.createTrigger(owner, { toolUseId: 'use-2', draft: web });
+  await automations.updateSchedule({ id: schedules.list()[0].id, changes: { name: 'New' } });
+  await automations.updateTrigger({ id: triggers.list()[0].id, changes: { name: 'New' } });
+  expect(schedules.list()[0].name).toBe('New');
+  expect(computerOf('schedules')).toEqual([devices[0]]);
+  expect(computerOf('triggers')).toEqual([devices[0]]);
 });
 
 it('uses the cloud folder of the conversation for its automations', async () => {

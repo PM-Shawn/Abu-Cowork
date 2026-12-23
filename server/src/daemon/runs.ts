@@ -33,6 +33,7 @@ import { appendTaskLog } from './taskLog';
 import { proposeTodo } from './todoProposals';
 import { workerProject } from './projectKey';
 import type { Library } from './library';
+import { computerOfRun, type DeviceSkills } from './deviceSkills';
 import { searchConversations } from './conversationSearch';
 import { readConversation, recallConversations } from './recall';
 import { searchWeb } from './webSearch';
@@ -90,6 +91,8 @@ export interface RunServiceOptions {
   library?: () => Library;
   /** The scheduled tasks and triggers a conversation makes and changes. */
   automations?: () => ConversationAutomations;
+  /** The skills the paired computers have from their plugins and from `~/.agents/skills`. */
+  deviceSkills?: DeviceSkills;
   browserLogins?: BrowserLogins;
   events: () => EventLog;
   envDriver: EnvDriver;
@@ -150,6 +153,8 @@ const environmentLossMessage = {
 type HandoffInput = NonNullable<z.output<typeof methods['handoff.toCloud']['params']>['package']['queuedInputs']>[number];
 export interface HandoffTurn extends HandoffInput {
   hidden?: boolean;
+  /** The device that sent it while a run was going on. */
+  deviceId?: string;
   steerRun?: string;
   claim?: { runId: string; messageId: string; granted: boolean };
   ranIn?: string;
@@ -910,7 +915,7 @@ export class RunService {
     return queuedInputsFor(this.store, id);
   }
 
-  queueFollowUp(id: string, input: HandoffInput, steer: boolean): boolean {
+  queueFollowUp(id: string, input: HandoffInput & Pick<HandoffTurn, 'deviceId'>, steer: boolean): boolean {
     return this.store.transaction(() => {
       this.requireCloudConversation(id);
       const run = this.activeRun(id);
@@ -961,7 +966,7 @@ export class RunService {
         throw new RpcFailure(RpcErrorCode.invalidParams, 'Cannot resume this queue');
       }
       this.setHandoffQueue(id, (restoring ? request : queue).map((turn: HandoffTurn) => ({
-        id: turn.mayHaveRun ? randomUUID() : turn.id, text: turn.text, timestamp: turn.timestamp, hidden: turn.hidden,
+        id: turn.mayHaveRun ? randomUUID() : turn.id, text: turn.text, timestamp: turn.timestamp, hidden: turn.hidden, deviceId: turn.deviceId,
       })));
       this.startNextHandoffInput(id);
     });
@@ -990,7 +995,7 @@ export class RunService {
       if (!row) return false;
       const runId = this.enqueue({ conversationId: id, source: 'handoff', message: turn.text, hidden: Boolean(turn.hidden),
         queuedInput: turn.hidden ? undefined : { id: turn.id, timestamp: turn.timestamp },
-        createdByDeviceId: typeof row?.origin_device_id === 'string' ? row.origin_device_id : null });
+        createdByDeviceId: turn.deviceId ?? (typeof row.origin_device_id === 'string' ? row.origin_device_id : null) });
       if (!turn.hidden) {
         delete turn.steerRun;
         remaining.unshift({ ...turn, claim: { runId, messageId: turn.id, granted: false } });
@@ -1702,7 +1707,11 @@ export class RunService {
     const refresh = async (handle: EnvHandle) => {
       if (attempt.mode === 'resume') return;
       attempt.acquiringEnvironment = false;
-      await handle.refreshSkills({ dataDir: this.store.dataDir, resourceDir: this.options.resourceDir, runId, projectKey });
+      const copy = (deviceSkills?: string[]) => handle.refreshSkills({
+        dataDir: this.store.dataDir, resourceDir: this.options.resourceDir, runId, projectKey, deviceSkills,
+      });
+      const { deviceSkills } = this.options;
+      await (deviceSkills ? deviceSkills.reading(computerOfRun(this.store, runId), copy) : copy());
       refreshed = true;
       attempt.acquiringEnvironment = true;
     };

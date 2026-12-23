@@ -58,7 +58,7 @@ beforeEach(() => {
       VALUES (?, 'Chat', 'cloud', ?, ?, 'running', 1, 1)`).run(id, kind, folder);
   }
   automations = createConversationAutomations({
-    schedules, triggers, sourcesChanged: () => {}, changed: () => {}, timezone: () => 'Asia/Shanghai',
+    schedules, triggers, sourcesChanged: () => {}, changed: () => {}, timezone: () => 'Asia/Shanghai', computer: () => undefined,
     checks: createAutomationChecks(fixture.store, { checkSource, ensureCertificate: async () => {} }),
   });
 });

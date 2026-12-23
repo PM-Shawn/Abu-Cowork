@@ -8,4 +8,4 @@ export function decodeSkillFile(bytes: Uint8Array): string {
 // Only the copier writes .abu-sync-* files. Older mounts marked builtins alone.
 export const SKILL_SOURCE_MARKER = '.abu-sync-source';
 export const LEGACY_BUILTIN_MARKER = '.abu-sync-builtin';
-export type MountedSkillSource = 'workspace-auto' | 'draft' | 'user' | 'builtin';
+export type MountedSkillSource = 'workspace-auto' | 'draft' | 'user' | 'standard' | 'plugin' | 'builtin';

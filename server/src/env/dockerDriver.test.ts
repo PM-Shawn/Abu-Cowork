@@ -3,7 +3,7 @@ import { link, mkdir, open, readdir, rename, rm, symlink, unlink, writeFile } fr
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
-import { afterEach, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { resetGoalDriverForTest } from '@/core/goal/goalDriver';
 import handoffToCloudFixture from '../../../protocol/fixtures/v1/handoff.toCloud.request.json';
 import { registerHandoffMethods } from '../daemon/handoff';
@@ -641,6 +641,69 @@ it('refreshes the mounted inode from installed skills and repairs an interrupted
   await expect(env.refreshSkills(sources)).rejects.toThrow(/ownership/i);
   expect(readFileSync(join(root, 'keep'), 'utf8')).toBe('foreign');
   await env.destroy();
+});
+
+describe('the skills of a computer', () => {
+  async function computerSkills(id: string) {
+    const f = fixture();
+    const env = await f.driver.create(id, f.opts);
+    const deviceSkills = ['home', '.abu', 'device-skills', 'office', 'version'];
+    const add = (folder: string, name: string, text: string) => {
+      const dir = join(f.dataDir, folder);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'SKILL.md'), `---\nname: ${name}\n---\n${text}`);
+      return dir;
+    };
+    const root = join(f.dataDir, 'envs', id, 'skills');
+    return {
+      env, root,
+      own: (name: string, text: string) => add(`home/.abu/skills/${name}`, name, text),
+      builtin: (name: string, text: string) => add(`builtin-skills/${name}`, name, text),
+      ofComputer: (source: 'standard' | 'plugin', name: string, text: string) => add([...deviceSkills, source, name].join('/'), name, text),
+      refresh: () => env.refreshSkills({ dataDir: f.dataDir, resourceDir: f.dataDir, deviceSkills }),
+      sourceOf: (name: string) => readFileSync(join(root, name, '.abu-sync-source'), 'utf8'),
+    };
+  }
+
+  it('come after the person\'s own and before the built-in ones, and leave with the list', async () => {
+    const { env, root, own, builtin, ofComputer, refresh, sourceOf } = await computerSkills('order');
+    own('notes', 'own');
+    for (const name of ['notes', 'draw', 'chart']) ofComputer('standard', name, 'standard');
+    for (const name of ['draw', 'report']) ofComputer('plugin', name, 'plugin');
+    for (const name of ['report', 'chart', 'word']) builtin(name, 'builtin');
+    await refresh();
+    expect(Object.fromEntries(readdirSync(root).map(name => [name, sourceOf(name)]))).toEqual({
+      notes: 'user', draw: 'standard', chart: 'standard', report: 'plugin', word: 'builtin',
+    });
+    await env.refreshSkills({ dataDir: join(root, '../../..'), resourceDir: join(root, '../../..') });
+    expect(readdirSync(root).sort()).toEqual(['chart', 'notes', 'report', 'word']);
+    expect(sourceOf('report')).toBe('builtin');
+    await env.destroy();
+  });
+
+  it('leave the run its other skills when one of them is damaged', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { env, root, builtin, ofComputer, refresh, sourceOf } = await computerSkills('damaged');
+    builtin('draw', 'builtin');
+    symlinkSync(root, join(ofComputer('standard', 'draw', 'standard'), 'z-link'));
+    await link(join(ofComputer('plugin', 'report', 'plugin'), 'SKILL.md'), join(ofComputer('plugin', 'chart', 'plugin'), 'hardlink'));
+    ofComputer('plugin', 'word', 'plugin');
+    await refresh();
+    expect(readdirSync(root).sort()).toEqual(['draw', 'word']);
+    // Nothing of the damaged one is left in the skill that takes its name.
+    expect(sourceOf('draw')).toBe('builtin');
+    expect(warn).toHaveBeenCalledTimes(3);
+    warn.mockRestore();
+    await env.destroy();
+  });
+
+  it('stop the run when the disk is full', async () => {
+    const { env, ofComputer, refresh } = await computerSkills('full');
+    ofComputer('standard', 'draw', 'standard');
+    vi.mocked(mkdir).mockRejectedValueOnce(Object.assign(new Error('no space'), { code: 'ENOSPC' }));
+    await expect(refresh()).rejects.toThrow('no space');
+    await env.destroy();
+  });
 });
 
 it('retries only skills cleanup on the same handle after Docker removed the container', async () => {

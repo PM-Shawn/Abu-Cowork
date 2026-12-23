@@ -2003,6 +2003,10 @@ function registerTauriHost(app, options = {}) {
     trash: (absolute) => require('electron').shell.trashItem(absolute),
     libraryRoot,
     libraryMigration: { transfers, projectHost },
+    deviceSkills: require('./cloud/deviceSkills.cjs').createDeviceSkills({
+      home: app.getPath('home'),
+      readInstalled: () => pluginRegistry.dispatch('read', { home: app.getPath('home') }),
+    }),
     secrets: deviceSecrets,
     // 「选择存放位置」: the main process keeps the folder the person picks as one results may go into.
     // macOS shows `message` in the panel; the other systems show `title`.

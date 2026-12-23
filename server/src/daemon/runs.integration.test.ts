@@ -365,6 +365,30 @@ describe('RunService', () => {
     expect(fixture.service.stopConversation('a')).toEqual([]);
   }, 60_000);
 
+  it('gives the turn of a queued message the device that sent it, also after the queue was paused', async () => {
+    const held = heldAnswer();
+    const fixture = await open({ answer: script({ TASK_A: [() => held.promise, 'Next done.', 'Last done.'] }) });
+    fixture.createConversation('a');
+    fixture.store.db.prepare("UPDATE conversations SET origin_device_id='office' WHERE id='a'").run();
+    fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false, createdByDeviceId: 'office' });
+    await until(fixture, () => fixture.model.calls.length === 1);
+    // The next turn cannot be prepared, which pauses the queue.
+    const source = path.join(fixture.store.dataDir, 'home/.abu/skills/report');
+    await fs.mkdir(source, { recursive: true });
+    await fs.writeFile(path.join(source, 'SKILL.md'), '---\nname: report\n---\nReport');
+    await fs.symlink(fixture.store.dataDir, path.join(source, 'link'));
+    const inputs = ['NEXT', 'LAST'].map((text, timestamp) => ({ id: newRequestId(), text, timestamp }));
+    fixture.service.queueFollowUp('a', { ...inputs[0], deviceId: 'home' }, false);
+    fixture.service.queueFollowUp('a', inputs[1], false);
+    held.release('Done.');
+    await until(fixture, () => endPublished(fixture, 'a', 'failed'));
+    await fs.unlink(path.join(source, 'link'));
+    fixture.service.resumeInputs('a', { inputIds: inputs.map(input => input.id) });
+    await until(fixture, () => runsOf(fixture.store, 'a').length === 4 && stateIs(fixture, 'a', 'finished')());
+    expect(fixture.store.db.prepare("SELECT created_by_device_id AS device FROM runs WHERE conversation_id='a' ORDER BY rowid").all().map(row => row.device))
+      .toEqual(['office', 'home', 'home', 'office']);
+  }, 60_000);
+
   it('recovers the committed queue head without a startup file', async () => {
     const fixture = await open({ answer: () => 'Done.' });
     fixture.createConversation('a');

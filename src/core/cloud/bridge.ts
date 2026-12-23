@@ -23,6 +23,7 @@ export type CloudAction =
   | 'interruptions.list' | 'interruptions.dismiss' | 'mirror.watch'
   | 'device.describe' | 'server.get' | 'server.forget' | 'pair.register'
   | 'link.open' | 'link.send' | 'link.read' | 'link.close' | 'bulk.download' | 'bulk.upload'
+  | 'deviceSkills.list' | 'deviceSkills.upload'
   | 'backup.choose' | 'backup.receive' | 'backup.remove' | 'backup.open' | 'backup.upload' | 'backup.close'
   | 'takeover.open' | 'takeover.close'
   | 'library.snapshot' | 'library.apply' | 'migration.read' | 'migration.save'

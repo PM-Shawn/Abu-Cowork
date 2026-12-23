@@ -126,7 +126,8 @@ describe('pictures in a cloud task', () => {
     const names = (await fs.readdir(folder)).filter(name => name.endsWith('.png'));
     return Promise.all(names.map(async name => ({ name, bytes: await fs.readFile(path.join(folder, name)) })));
   };
-  const paidRequests = (count: number) => vi.waitFor(() => expect(paid).toHaveLength(count));
+  /** The worker is a process of its own, which can take seconds to start on a busy computer. */
+  const paidRequests = (count: number) => vi.waitFor(() => expect(paid).toHaveLength(count), { timeout: 30_000, interval: 50 });
 
   const GENERATE = { calls: [{ id: 'call-draw', name: 'generate_image', input: { prompt: 'a cup of coffee' } }] };
 

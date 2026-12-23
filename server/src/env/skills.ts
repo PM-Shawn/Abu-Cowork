@@ -10,6 +10,8 @@ export interface SkillSources {
   dataDir: string;
   resourceDir: string;
   runId?: string;
+  /** The folder with the skills of the computer the run belongs to, as path parts below `dataDir`. */
+  deviceSkills?: string[];
 }
 
 const runMarker = '.abu-sync-run';
@@ -91,6 +93,11 @@ async function copyDirectory(source: string, target: string, skill?: { name: str
   await writeFile(join(destination, SKILL_SOURCE_MARKER), skill.origin, { flag: 'wx', mode: 0o444 });
 }
 
+/** A full disk concerns the whole run, and every other failure the one skill. */
+function isDiskFull(error: unknown): boolean {
+  return error instanceof Error && 'code' in error && (error.code === 'ENOSPC' || error.code === 'EDQUOT');
+}
+
 /** The mount stays in place across pauses. A failed refresh starts over on the next attempt. */
 export async function refreshSkills(target: string, sources: SkillSources, ownerPath?: string) {
   const projectKey = resolveProjectKey(null, sources.projectKey);
@@ -104,6 +111,22 @@ export async function refreshSkills(target: string, sources: SkillSources, owner
 
   // Match SkillLoader's first claim on a manifest name, even when the folder has another name.
   const claimed = new Set<string>();
+  async function installSkill(folder: string, origin: MountedSkillSource) {
+    await using child = await open(folder, directoryFlags);
+    const source = directoryPath(child, folder);
+    const name = await skillName(source);
+    if (!name || claimed.has(name)) return;
+    const copied = join(root, name);
+    // Two names can be one folder where letter case does not count.
+    if (lstatSync(copied, { throwIfNoEntry: false })) throw new Error(`Another skill is in the folder of ${name}`);
+    try {
+      await copyDirectory(source, copied, { name, origin });
+    } catch (error) {
+      await rm(copied, { recursive: true, force: true });
+      throw error;
+    }
+    claimed.add(name);
+  }
   async function install(base: string, parts: string[], origin: MountedSkillSource) {
     const [part, ...rest] = parts;
     const path = join(base, part);
@@ -113,13 +136,13 @@ export async function refreshSkills(target: string, sources: SkillSources, owner
     if (rest.length) return await install(parent, rest, origin);
     for (const entry of await readdir(parent, { withFileTypes: true })) {
       if (!entry.isDirectory() || entry.name.startsWith('.abu-sync-')) continue;
-      const folder = join(parent, entry.name);
-      await using child = await open(folder, directoryFlags);
-      const source = directoryPath(child, folder);
-      const name = await skillName(source);
-      if (!name || claimed.has(name)) continue;
-      await copyDirectory(source, join(root, name), { name, origin });
-      claimed.add(name);
+      const copied = installSkill(join(parent, entry.name), origin);
+      if (origin !== 'standard' && origin !== 'plugin') await copied;
+      // One damaged skill of a computer leaves the run its other skills.
+      else await copied.then(undefined, (error: unknown) => {
+        if (isDiskFull(error)) throw error;
+        console.warn(`[skills] the skill in ${JSON.stringify(entry.name)} (${origin}) is left out of the run`, error);
+      });
     }
   }
   if (projectKey) {
@@ -128,6 +151,9 @@ export async function refreshSkills(target: string, sources: SkillSources, owner
     await install(sources.dataDir, [...project, 'drafts'], 'draft');
   }
   await install(sources.dataDir, ['home', '.abu', 'skills'], 'user');
+  if (sources.deviceSkills) {
+    for (const origin of ['standard', 'plugin'] as const) await install(sources.dataDir, [...sources.deviceSkills, origin], origin);
+  }
   await install(sources.resourceDir, ['builtin-skills'], 'builtin');
   if (owner !== undefined) {
     await writeFile(join(root, runMarker), owner, { flag: 'wx', mode: 0o600 });

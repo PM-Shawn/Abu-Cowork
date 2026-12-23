@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CloudHostError } from './bridge';
 import { pendingDatabase } from '@/test/pendingDatabase';
 import {
-  CLOSE_REMOVED, CloudClient, CloudRequestTimeoutError, CloudRequestWithdrawnError, COPY_REQUEST_TIMEOUT_MS, type CloudLink, type PairedServer,
+  CLOSE_REMOVED, CloudClient, CloudDisconnectedError, CloudRequestTimeoutError, CloudRequestWithdrawnError, COPY_REQUEST_TIMEOUT_MS, type CloudLink, type PairedServer,
 } from './client';
 import { scriptedConnection, scriptedServer, type ScriptedReply } from '@/test/cloudLink';
 import { useHandoffStore } from './handoffStore';
@@ -162,6 +162,66 @@ describe('CloudConnection', () => {
       await expect(kept).resolves.toEqual({ items: [], deletedIds: ['gone'], deletedCursor: 1 });
       expect(inFlight()).toBe(0);
     } finally { connection.stop(); }
+  });
+
+  describe('beforeRuns', () => {
+    const ID = '00000000-0000-4000-8000-000000000104';
+    const send = (connection: CloudConnection) => connection.call('tasks.send', { conversationId: 'c1', message: 'Go on.', clientRequestId: ID });
+    async function open() {
+      const server = scriptedServer(SERVER);
+      server.answerWith(() => ({ result: { ok: true } }));
+      const connection = scriptedConnection(SERVER, server.transport);
+      const prepared = Promise.withResolvers<void>();
+      const prepare = vi.fn(() => prepared.promise);
+      const stopPreparing = connection.beforeRuns(prepare);
+      await connection.start();
+      return { server, connection, prepared, prepare, stopPreparing };
+    }
+
+    it('holds a message until the preparation has ended', async () => {
+      const { server, connection, prepared, stopPreparing } = await open();
+      try {
+        const sending = send(connection);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(server.sent('tasks.send')).toHaveLength(0);
+        prepared.resolve();
+        await expect(sending).resolves.toEqual({ ok: true });
+        expect(server.sent('tasks.send')).toHaveLength(1);
+
+        stopPreparing();
+        await expect(send(connection)).resolves.toEqual({ ok: true });
+      } finally { connection.stop(); }
+    });
+
+    it('prepares for a queue that goes on, and for no other change of the queue', async () => {
+      const { connection, prepared, prepare } = await open();
+      prepared.resolve();
+      const change = (action: 'cancel' | 'defer' | 'resume') => connection.call('tasks.queue', {
+        conversationId: 'c1', dataEpoch: 'line-1', clientRequestId: ID,
+        change: action === 'resume' ? { action, inputIds: [ID] } : { action, inputId: ID },
+      });
+      try {
+        await change('cancel');
+        await change('defer');
+        expect(prepare).not.toHaveBeenCalled();
+        await change('resume');
+        expect(prepare).toHaveBeenCalledOnce();
+      } finally { connection.stop(); }
+    });
+
+    it('sends nothing over a connection the caller has not seen', async () => {
+      const { server, connection, prepared } = await open();
+      try {
+        const sending = expect(send(connection)).rejects.toBeInstanceOf(CloudDisconnectedError);
+        await vi.advanceTimersByTimeAsync(0);
+        server.drop();
+        await vi.advanceTimersByTimeAsync(RECONNECT_DELAYS_MS[0]);
+        expect(connection.getSnapshot().status).toBe('connected');
+        prepared.resolve();
+        await sending;
+        expect(server.sent('tasks.send')).toHaveLength(0);
+      } finally { connection.stop(); }
+    });
   });
 
   it('returns stopped cloud inputs to the paused desktop queue in order', async () => {

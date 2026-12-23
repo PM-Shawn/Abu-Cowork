@@ -222,13 +222,14 @@ export async function orchestrateEntry(resources: OrchestrationResources, reques
   modelIdentity: RuntimeModelIdentity;
   signal: AbortSignal;
   runId: string;
+  purpose?: 'compaction';
 }) {
   const toolContext: ToolExecutionContext = {
     conversationId: request.conversationId, workspacePath: ENV_WORKSPACE, authorizationScopeId: request.runId,
   };
   const entry = await createEntryOrchestration(resources, createOrchestrator(resources))(
     request.conversationId, request.userMessage, undefined,
-    { settingsForModel: request.settings, modelIdentity: request.modelIdentity }, request.signal, toolContext,
+    { settingsForModel: request.settings, modelIdentity: request.modelIdentity, purpose: request.purpose }, request.signal, toolContext,
   );
   entry.systemPromptSections.push({
     name: 'computer-only-tools', cacheable: false,

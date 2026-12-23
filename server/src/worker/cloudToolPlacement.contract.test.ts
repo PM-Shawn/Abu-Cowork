@@ -21,7 +21,7 @@ function worker(ceiling?: WorkerToolInvokerOptions['ceiling'], daemon: WorkerToo
   return createWorkerToolInvoker({
     daemon, ceiling, env: createEnvFiles(daemon), savedResults: createSavedResults(savedResults), conversationId: 'c', runId: 'r',
     skills: () => { throw new Error('Unexpected activation'); },
-    signal: new AbortController().signal, permissionMode: 'standard',
+    signal: new AbortController().signal, permissionMode: () => 'standard',
     experts: () => { throw new Error('Unexpected delegation'); }, deviceTools: [], serverTools: [], goalChanged: () => {},
     plan: () => { throw new Error('Unexpected plan'); },
   }).invoker;

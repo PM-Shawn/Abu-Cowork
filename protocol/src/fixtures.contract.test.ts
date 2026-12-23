@@ -299,6 +299,23 @@ describe('RPC validation', () => {
     expect(begin([file('p', '.'), file('q', 'p')]).success).toBe(true);
   });
 
+  it('takes a change of a cloud conversation that names a model, a permission mode or both, and none that names neither', () => {
+    const { params } = methods['tasks.configure'];
+    const change = { conversationId: 'c1', dataEpoch: 'epoch-1', clientRequestId: '00000000-0000-4000-8000-000000000001' };
+    expect(params.safeParse({ ...change, model: { providerId: 'p', modelId: 'm' } }).success).toBe(true);
+    expect(params.safeParse({ ...change, permissionMode: 'smart' }).success).toBe(true);
+    expect(params.safeParse(change).success).toBe(false);
+    expect(params.safeParse({ ...change, permissionMode: 'unlimited' }).success).toBe(false);
+  });
+
+  it('tells how a compaction stands in its run state', () => {
+    const compaction = { conversationId: 'c1', runId: 'run-1', state: 'finished' };
+    for (const outcome of ['running', 'done', 'tooFew', 'failed', 'stopped']) {
+      expect(events['run.state'].safeParse({ ...compaction, compaction: outcome }).success, outcome).toBe(true);
+    }
+    expect(events['run.state'].safeParse({ ...compaction, compaction: 'ended' }).success).toBe(false);
+  });
+
   it('requires UUID v4 request IDs and nonnegative revisions', () => {
     const params = { approvalId: 'a1', revision: 0, allow: true };
     expect(methods['approvals.decide'].params.safeParse({ ...params, clientRequestId: '123' }).success).toBe(false);

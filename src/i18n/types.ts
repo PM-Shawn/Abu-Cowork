@@ -4794,6 +4794,8 @@ export interface TranslationDict {
     workspaceUnreadable: string;
     runFailedNoModelConfigured: string;
     noModelConfiguredToSend: string;
+    modelNotInCloud: string;
+    settingsAfterSend: string;
     runFailedEventTooLarge: string;
     runFailedEventQueueFull: string;
     runFailedWatchPermissionDenied: string;

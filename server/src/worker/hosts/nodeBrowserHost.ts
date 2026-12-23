@@ -129,7 +129,8 @@ export async function createNodeBrowserHost(options: {
   /** A worker that only signs a site in runs no experts. */
   expertWork?: ExpertWork;
   config(): unknown;
-  mode: PermissionMode;
+  /** Read for every action, as `config` is. */
+  mode(): PermissionMode;
   ceiling: RunPermissionCeiling | null;
   signal: AbortSignal;
   stopped?(): boolean;
@@ -557,7 +558,7 @@ export async function createNodeBrowserHost(options: {
     const site = (target.frameId === 'f0' ? await tab.loginHistory.site(topUrl) : undefined)
       ?? (await options.daemon.request('browser.login.load', { url: origin })).site;
     const gate = (top: string, frames: { url: string; origin?: string | null }[]) => evaluateCloudBrowserAction({ config: options.config(),
-      mode: options.mode, ceiling: options.ceiling, name, input, topUrl: top, frames, paymentFrames: [] });
+      mode: options.mode(), ceiling: options.ceiling, name, input, topUrl: top, frames, paymentFrames: [] });
     const original = [{ url, origin }];
     const initial = gate(topUrl, original);
     if (initial.outcome === 'deny') return { success: false, message: 'Error: ' + initial.denialReason };
@@ -656,7 +657,7 @@ export async function createNodeBrowserHost(options: {
     const paymentFrames = tab && !navigation && actsOnPage(name, input)
       ? await paymentFramesOf(tab, frames, acted, readPage, name === 'abu-browser__execute_js') : [];
     const approvedConfig = options.config();
-    const gate = listing ? undefined : evaluateCloudBrowserAction({ config: approvedConfig, mode: options.mode,
+    const gate = listing ? undefined : evaluateCloudBrowserAction({ config: approvedConfig, mode: options.mode(),
       ceiling: options.ceiling, name, input, topUrl, frames: relevant, paymentFrames });
     if (gate?.outcome === 'deny') return 'Error: ' + gate.denialReason;
     const handled = await options.daemon.request('approvals.lookup', { toolUseId });
@@ -745,7 +746,7 @@ export async function createNodeBrowserHost(options: {
     const url = new URL(tab.resource.page.url());
     if (input.site !== url.hostname && input.site !== url.origin) return 'Error: The requested site differs from the current page';
     const name = 'abu-browser__request_user_verification';
-    const gate = evaluateCloudBrowserAction({ config: options.config(), mode: options.mode, ceiling: options.ceiling,
+    const gate = evaluateCloudBrowserAction({ config: options.config(), mode: options.mode(), ceiling: options.ceiling,
       name, input, topUrl: url.href, frames: [], paymentFrames: [] });
     if (gate.outcome === 'deny') return 'Error: ' + gate.denialReason;
     if (gate.ask) {
@@ -963,7 +964,7 @@ export async function createNodeBrowserHost(options: {
           const source = tab.dialog && tab.resource.dialogSource(tab.dialog.confirmed);
           if (!source) return { success: false, error: 'The browser dialog is unavailable.' };
           const chain = frameAncestry(tab.resource.observed(), source.frameId);
-          const facts = { mode: options.mode, ceiling: options.ceiling, name: invocation.toolName, input: invocation.input,
+          const facts = { mode: options.mode(), ceiling: options.ceiling, name: invocation.toolName, input: invocation.input,
             topUrl: tab.resource.page.url(), frames: chain, paymentFrames: chain };
           const gate = evaluateCloudBrowserAction({ ...facts, config: options.config() });
           if (gate.outcome === 'pauseForPayment' && tab.dialog && !tab.dialog.responding) {
@@ -1043,7 +1044,7 @@ export async function createNodeBrowserHost(options: {
           const actedFrame = reached ?? 'f0';
           const paymentFrames = !navigating && actsOnPage(invocation.toolName, invocation.input)
             ? await paymentFramesOf(tab, frames, actedFrame, readPage, invocation.toolName === 'abu-browser__execute_js') : [];
-          const facts = { mode: options.mode, ceiling: options.ceiling, name: invocation.toolName, input: invocation.input,
+          const facts = { mode: options.mode(), ceiling: options.ceiling, name: invocation.toolName, input: invocation.input,
             topUrl, frames: relevant, paymentFrames };
           const latestConfig = options.config();
           const decision = evaluateCloudBrowserAction({ ...facts, config: latestConfig });

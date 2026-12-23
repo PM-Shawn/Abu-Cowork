@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","method":"event","params":{"seq":14,"type":"conversation.settings","conversationId":"conversation-1","payload":{"conversationId":"conversation-1","model":{"providerId":"provider-1","modelId":"model-1"},"permissionMode":"smart"}}}

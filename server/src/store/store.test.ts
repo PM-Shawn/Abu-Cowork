@@ -340,6 +340,25 @@ describe('store', () => {
       } finally { store.close(); }
     });
 
+    it('gives each run that has started the model of its conversation, and none to a run that has not', () => {
+      const dir = testDir();
+      dirs.push(dir);
+      const path = join(dir.path, 'abu.db');
+      const old = new DatabaseSync(path);
+      old.exec(initSql);
+      const model = JSON.stringify({ providerId: 'p', modelId: 'm' });
+      old.prepare(`INSERT INTO conversations(id,title,location,status,model,created_at,updated_at)
+        VALUES('task','','cloud','waiting',?,1,1)`).run(model);
+      old.exec(`PRAGMA user_version=1;
+        INSERT INTO runs(id,conversation_id,source,state,started_at) VALUES('waiting','task','user','waiting',5);
+        INSERT INTO runs(id,conversation_id,source,state) VALUES('queued','task','user','queued')`);
+      old.close();
+      const store = openStore(path, manualClock());
+      try {
+        expect(store.db.prepare('SELECT id, model FROM runs ORDER BY id').all()).toEqual([{ id: 'queued', model: null }, { id: 'waiting', model }]);
+      } finally { store.close(); }
+    });
+
     it('uses WAL with full synchronous writes and reopens without migrating again', () => {
       const dir = testDir();
       dirs.push(dir);

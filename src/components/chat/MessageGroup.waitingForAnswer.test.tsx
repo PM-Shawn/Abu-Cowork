@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 /// <reference types="@testing-library/jest-dom" />
 
-import { cleanup, fireEvent, render as renderBare, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render as renderBare, screen } from '@testing-library/react';
 import type { ReactElement } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DesignSystemProvider } from '@/components/ds/provider';
@@ -91,6 +91,24 @@ describe('MessageGroup — a turn waiting for the answer to its question', () =>
     expect(screen.queryByText(getI18n().cloudRun.outcomeConfirmed)).toBeNull();
   });
 
+  it('drops the thinking line once a step of the message shows, before the message holds the call', () => {
+    const messages: Message[] = [
+      { id: 'user', role: 'user', content: 'Tidy the drafts', timestamp: 1, loopId: LOOP_ID, runState: 'running' },
+      { id: 'reply', role: 'assistant', content: '', isStreaming: true, timestamp: 2, loopId: LOOP_ID },
+    ];
+    const conversation: Conversation = { id: 'server', title: 'Drafts', messages, createdAt: 1, updatedAt: 2, status: 'running' };
+    useChatStore.setState({ activeConversationId: conversation.id, conversations: { [conversation.id]: conversation }, agentStates: new Map() });
+    const execution = useTaskExecutionStore.getState().createExecution(conversation.id, LOOP_ID);
+    const { container } = render(<MessageGroup conversationId="server" messages={messages} isLastGroup cloudConversation cloudRunning />);
+    const thinking = getI18n().status.thinking;
+    expect(screen.getByText(thinking)).toBeInTheDocument();
+    act(() => useTaskExecutionStore.getState().addStep(execution.id, {
+      ...step(execution.id, 'run', TOOL_NAMES.RUN_COMMAND, 'command', 'running'), messageId: 'reply',
+    }));
+    expect(container.querySelector('.task-block > button')).not.toBeNull();
+    expect(screen.queryByText(thinking)).toBeNull();
+  });
+
   it('shows a static wait for a legacy device step and resumes the same step', () => {
     const messages: Message[] = [
       { id: 'user', role: 'user', content: 'Read report', timestamp: 1, loopId: LOOP_ID, runState: 'running' },
@@ -105,8 +123,14 @@ describe('MessageGroup — a turn waiting for the answer to its question', () =>
     expect(container).toHaveTextContent('Read a file on this computer');
     expect(container).not.toHaveTextContent('read_device_file');
     expect(container.querySelector('[data-ds-spinner]')).toBeNull();
+    const activity = getI18n().cloud.reconnectingReply;
+    rerender(<MessageGroup conversationId="server" messages={messages} isLastGroup cloudActivity={activity} />);
+    expect(header).not.toHaveTextContent(getI18n().cloud.needsActionSection);
+    expect(screen.getByText(activity)).toBeInTheDocument();
+    expect(container.querySelectorAll('[data-ds-spinner]')).toHaveLength(1);
     rerender(<MessageGroup conversationId="server" messages={messages} isLastGroup />);
     expect(header).not.toHaveTextContent(getI18n().cloud.needsActionSection);
+    expect(screen.queryByText(activity)).toBeNull();
   });
 
   it('titles the block with the wait, without a spinner, over the counts of the finished reads', () => {

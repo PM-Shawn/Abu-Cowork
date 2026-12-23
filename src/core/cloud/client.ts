@@ -13,6 +13,7 @@ import {
   MIN_SERVER_PROTOCOL,
   PROTOCOL_VERSION,
   RpcErrorCode,
+  unkeptEvents,
   type CompatibilityResult,
   type RpcMethod,
 } from '@abu/protocol';
@@ -406,8 +407,7 @@ export class CloudClient {
       }
       if (message.method !== 'event') return;
       const event = message.params as CloudEvent;
-      // Events the server does not keep carry the position of the last kept one.
-      if (event.type === 'conversation.output' || event.type === 'library.changed' || event.type === 'settings.changed' || event.type === 'device.remoteControlChanged') {
+      if (unkeptEvents.has(event.type)) {
         this.eventListener?.(event);
         return;
       }

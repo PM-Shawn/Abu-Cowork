@@ -88,13 +88,18 @@ export async function applyCloudGoalCommand(
     return { ok: true, message: command.kind === 'pause' ? t.paused : command.kind === 'resume' ? t.resumed : t.cleared };
   } catch (error) {
     // As a message to the cloud task: without the connection the command stays in the composer.
-    if (isConnectionLoss(error)) return offline();
-    if (error instanceof CloudRpcError) {
-      const text = getI18n();
-      if (error.code === RpcErrorCode.alreadyHandled) return { ok: false, message: text.cloudRun.localDispatchUnavailable };
-      if (error.code === RpcErrorCode.notFound) return { ok: false, message: text.chat.recordUnreadable };
-      return { ok: false, message: text.errorBoundary.appError };
-    }
-    throw error;
+    return cloudCommandFailure(error);
   }
+}
+
+/** What the person reads when a change of a cloud conversation did not reach the server or was refused. */
+export function cloudCommandFailure(error: unknown): CloudGoalOutcome {
+  if (isConnectionLoss(error)) return offline();
+  if (error instanceof CloudRpcError) {
+    const text = getI18n();
+    if (error.code === RpcErrorCode.alreadyHandled) return { ok: false, message: text.cloudRun.localDispatchUnavailable };
+    if (error.code === RpcErrorCode.notFound) return { ok: false, message: text.chat.recordUnreadable };
+    return { ok: false, message: text.errorBoundary.appError };
+  }
+  throw error;
 }

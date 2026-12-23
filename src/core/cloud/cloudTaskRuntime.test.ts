@@ -2344,6 +2344,56 @@ describe('cloud task runtime', () => {
       stop();
     });
 
+    it('takes the model and permission mode from the list and follows conversation.settings, also while the list is in flight', async () => {
+      installHost({ 'upload.list': () => [], 'writeBack.list': () => [] });
+      const listed = Promise.withResolvers<void>();
+      const model = { providerId: 'p', modelId: 'm' };
+      const { connection, emit } = fakeConnection(async method => {
+        if (method === 'cloudFolders.list') return { items: [] };
+        if (method !== 'conversations.list') throw new Error(method);
+        await listed.promise;
+        const item = { title: 'Reports', location: 'cloud', status: 'running', updatedAt: 1, model, permissionMode: 'standard' };
+        return { items: [{ ...item, id: 'a' }, { ...item, id: 'b' }] };
+      });
+      const change = (seq: number, conversationId: string, permissionMode: string) => emit({
+        seq, type: 'conversation.settings', conversationId, payload: { conversationId, model, permissionMode },
+      });
+      const stop = startCloudTaskWatch(connection, recordingRecorder().recorder);
+      change(1, 'a', 'autonomous');
+      listed.resolve();
+      const settings = () => useCloudTaskStore.getState().settings;
+      await vi.waitFor(() => expect(settings().b).toEqual({ model, permissionMode: 'standard' }));
+      expect(settings().a).toEqual({ model, permissionMode: 'autonomous' });
+      change(2, 'b', 'smart');
+      expect(settings().b).toEqual({ model, permissionMode: 'smart' });
+      stop();
+    });
+
+    it('takes the context use from the list and follows conversation.usage, also while the list is in flight', async () => {
+      installHost({ 'upload.list': () => [], 'writeBack.list': () => [] });
+      const listed = Promise.withResolvers<void>();
+      const usage = (tokensUsed: number) => ({
+        percent: 1, tokensUsed, tokensMax: 200_000, messageCountAtPublish: 1,
+        breakdown: { version: 1 as const, systemPrompt: tokensUsed, tools: 0, mcp: 0, skills: 0, conversation: 0 },
+      });
+      const { connection, emit } = fakeConnection(async method => {
+        if (method === 'cloudFolders.list') return { items: [] };
+        if (method !== 'conversations.list') throw new Error(method);
+        await listed.promise;
+        const item = { title: 'Reports', location: 'cloud', status: 'running', updatedAt: 1, contextUsage: usage(100) };
+        return { items: [{ ...item, id: 'a' }, { ...item, id: 'b' }] };
+      });
+      const stop = startCloudTaskWatch(connection, recordingRecorder().recorder);
+      emit({ seq: 1, type: 'conversation.usage', conversationId: 'a', payload: { conversationId: 'a', usage: usage(200) } });
+      listed.resolve();
+      const known = () => useCloudTaskStore.getState().contextUsage;
+      await vi.waitFor(() => expect(known().b).toEqual(usage(100)));
+      expect(known().a).toEqual(usage(200));
+      emit({ seq: 1, type: 'conversation.usage', conversationId: 'b', payload: { conversationId: 'b', usage: usage(300) } });
+      expect(known().b).toEqual(usage(300));
+      stop();
+    });
+
     it('keeps both a goal change and a pending question received while the list was in flight', async () => {
       vi.useFakeTimers({ now: 1000 });
       installHost({ 'upload.list': () => [], 'writeBack.list': () => [] });
@@ -2413,8 +2463,13 @@ describe('cloud task runtime', () => {
 
       const stop = startCloudTaskWatch(connection, recorder);
       await vi.waitFor(() => expect(useCloudTaskStore.getState().conversations['cloud-1']?.status).toBe('running'));
+      const lists = () => vi.mocked(connection.call).mock.calls.filter(([method]) => method === 'conversations.list').length;
+      const listed = lists();
+      emit({ seq: 2, type: 'run.state', conversationId: 'cloud-1', payload: { conversationId: 'cloud-1', runId: 'compact-1', state: 'finished', compaction: 'done' } });
+      expect(useCloudTaskStore.getState().conversations['cloud-1']!.compaction).toEqual({ runId: 'compact-1', state: 'done' });
+      expect(lists()).toBe(listed);
       finished = true;
-      emit({ seq: 2, type: 'run.state', conversationId: 'cloud-1', payload: { conversationId: 'cloud-1', state: 'finished' } });
+      emit({ seq: 3, type: 'run.state', conversationId: 'cloud-1', payload: { conversationId: 'cloud-1', state: 'finished' } });
 
       await vi.waitFor(() => expect(useCloudTaskStore.getState().writeBackTurns['local-1']).toHaveLength(1));
       expect(begun).toHaveLength(1);

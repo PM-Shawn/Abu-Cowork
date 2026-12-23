@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { OUTPUT_BYTES, OUTPUT_MESSAGE_BYTES, OUTPUT_SNAPSHOT_BYTES, liveFrame, type LiveFrame, type LiveOutput } from '@abu/protocol';
 import type { Message } from '@/types';
 import type { ExecutionStep } from '@/types/execution';
+import { commandPurpose } from '@/utils/commandPurpose';
 import type { PortFrame } from '../../../../sidecar/src/portFrameCoalescer';
 
 type MessageFrame = Extract<LiveFrame, { m: 'message' }>;
@@ -126,11 +127,12 @@ export class WorkerOutput {
     for (const { p, m, a } of frames) {
       if (p === 'exec' && a[0] === runId) {
         if (m === 'addStep') {
-          const { id, toolCallId, type, label, detail, toolName, status, source, startTime } = a[1] as ExecutionStep;
+          const { id, toolCallId, type, label, detail, toolName, toolInput, status, source, startTime } = a[1] as ExecutionStep;
           const messageId = this.messages.at(-1);
           if (messageId) this.stepOwners.set('step:' + id, messageId);
           this.record('step:' + id, { p, m: 'step', a: [cid, runId, {
             id, messageId, toolCallId, type, label, detail, toolName, status, source, startTime,
+            purpose: commandPurpose(toolInput), ...(toolInput?.background === true && { background: true }),
           }] });
         } else if (m === 'setStepResult' || m === 'setStepError') {
           const key = 'step:' + a[1];

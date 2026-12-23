@@ -17,14 +17,17 @@ import environmentChangesSql from '../../migrations/0013_environment_changes.sql
 import revisionsSql from '../../migrations/0014_revisions.sql?raw';
 import backupLifecycleSql from '../../migrations/0015_backup_lifecycle.sql?raw';
 import taskCreateRequestsSql from '../../migrations/0016_task_create_requests.sql?raw';
+import runModelSql from '../../migrations/0017_run_model.sql?raw';
+import contextUsageSql from '../../migrations/0018_context_usage.sql?raw';
+import runCompactionSql from '../../migrations/0019_run_compaction.sql?raw';
 import { createSecretBox, type SecretBox } from './secrets';
 
-export const SCHEMA_VERSION = 16;
+export const SCHEMA_VERSION = 19;
 const MIGRATIONS: readonly string[] = [
   initSql, automationsSql, externalOpsRemindedAtSql, cloudTransfersSql, handoffStorageSql,
   locationEpochSql, conversationFilesDeletedSql, attachmentMessagesSql, goalArmingSql, dockerOwnershipSql,
   taskEnvironmentsSql, environmentOperationsSql, environmentChangesSql, revisionsSql, backupLifecycleSql,
-  taskCreateRequestsSql,
+  taskCreateRequestsSql, runModelSql, contextUsageSql, runCompactionSql,
 ];
 /** The version whose migration adds `conversations.location_epoch`. */
 const LOCATION_EPOCH_VERSION = MIGRATIONS.indexOf(locationEpochSql) + 1;

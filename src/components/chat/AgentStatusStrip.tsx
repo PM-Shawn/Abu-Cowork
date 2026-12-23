@@ -9,9 +9,16 @@ import { getConversationAgentState, useChatStore } from '@/stores/chatStore';
  *
  * Renders nothing when neither is active.
  */
-export default function AgentStatusStrip({ conversationId, retrying = false }: { conversationId: string; retrying?: boolean }) {
+export default function AgentStatusStrip({ conversationId, retrying = false, compacting = false }: {
+  conversationId: string;
+  /** The server retries a model request of the conversation. */
+  retrying?: boolean;
+  /** The server compacts the conversation. */
+  compacting?: boolean;
+}) {
   const { t, format } = useI18n();
-  const isCompressing = useChatStore((s) => s.conversations[conversationId]?.isCompressing ?? false);
+  const compressingHere = useChatStore((s) => s.conversations[conversationId]?.isCompressing ?? false);
+  const isCompressing = compressingHere || compacting;
   const retryInfo = useChatStore((s) => getConversationAgentState(s.agentStates, conversationId).retryInfo);
 
   if (!isCompressing && !retryInfo && !retrying) return null;

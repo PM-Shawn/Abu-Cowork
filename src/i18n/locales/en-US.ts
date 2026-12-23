@@ -3939,6 +3939,8 @@ const enUS: TranslationDict = {
     workspaceUnreadable: 'Some files in the task folder could not be read.',
     runFailedNoModelConfigured: 'The cloud has no model to run with, so this did not run. Choose a model on your computer; the setting goes to the cloud by itself.',
     noModelConfiguredToSend: 'No model is selected on your computer. Select a model on your computer before sending.',
+    modelNotInCloud: 'This model is not available in the cloud yet. Pick another model, or try again later.',
+    settingsAfterSend: 'You can change this once the task has been sent to the cloud',
     runFailedEventTooLarge: 'The event carried too much data and did not run. Have the sender send only what the task needs.',
     runFailedEventQueueFull: 'Too many events were waiting for the previous run to finish, so this one did not run.',
     runFailedWatchPermissionDenied: 'The server may not read this folder, so watching stopped. Check the folder\'s permissions on the server, then pause and resume the trigger.',

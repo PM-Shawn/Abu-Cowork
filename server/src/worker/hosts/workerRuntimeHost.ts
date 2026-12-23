@@ -25,6 +25,8 @@ import { generateTitle } from '@/core/session/titleModel';
 import { callResolvedModel } from '@/core/llm/llmCall';
 import { computeProposalSignal } from '@/core/agent/proposalSignal';
 import { getMessageText } from '@/core/context/contextUtils';
+import { createFailedCompactBoundaryMarker } from '@/core/context/compactBoundary';
+import { compactConversation } from '@/core/context/conversationCompaction';
 import { sanitizeLoadedLedgerMessages } from '@/core/session/loadedMessageSanitizer';
 import type { PermissionMode } from '@/core/permissions/permissionMode';
 import type { RunPermissionCeiling } from '@/core/permissions/runPermissionCeiling';
@@ -50,6 +52,7 @@ import { decodeSkillFile } from '../skillMount';
 import { createNodeContinuation } from './nodeContinuation';
 import { createNodeConversationPersistence } from './nodeConversationPersistence';
 import { createNodeEventRedactor } from './nodeEventRedactor';
+import { contextUsage, type CompactionOutcome } from '@abu/protocol';
 import type { WorkerOutput } from './liveOutput';
 import type { createNodeSecretRedactor } from './nodeSecretRedactor';
 import { createEnvFiles, ENV_WORKSPACE } from './envFiles';
@@ -84,11 +87,14 @@ export interface WorkerOutcome {
   stopReason: WorkerStopReason;
   roundsUsed: number;
   error?: string;
+  compaction?: CompactionOutcome;
 }
 
 export interface WorkerRunOptions {
   output: WorkerOutput;
   start: WorkerStartParams;
+  /** The conversation's permission mode now; the person can change it while the run works. */
+  permissionMode(): PermissionMode;
   settings: SettingsMirror;
   locale: SupportedLocale;
   directories: RuntimeDirectories;
@@ -165,7 +171,7 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
   const browser =entrySettings.browserPermissionConfigV2 && await (await import('./cloudBrowserTools')).createCloudBrowserTools({
     daemon, env, runId, conversationId, environmentId: start.envId,
     config: () => options.settings.reader.getSnapshot().browserPermissionConfigV2,
-    mode: start.permissionMode, ceiling: start.runPermissionCeiling as RunPermissionCeiling ?? null,
+    mode: options.permissionMode, ceiling: start.runPermissionCeiling as RunPermissionCeiling ?? null,
     signal, stopped: () => progress.stopped || !progress.confirmed || options.handoffRequested(),
     takeover: options.browserTakeover, expertWork, notifyFailure: error => options.log(error.message) });
   let experts: ReturnType<typeof createWorkerExperts>;
@@ -175,7 +181,7 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
     ceiling: start.runPermissionCeiling, browserTools: browser?.tools,
     experts: () => experts,
     savedResults: createSavedResults(createConversationPaths(directories.appDataDir).resultsDir(conversationId)),
-    daemon, env, conversationId, runId, signal, permissionMode: start.permissionMode as PermissionMode, deviceTools: start.deviceTools,
+    daemon, env, conversationId, runId, signal, permissionMode: options.permissionMode, deviceTools: start.deviceTools,
     serverTools: start.serverTools,
     goalChanged: (goal) => handleStateConvPatch({ runId, patch: { goal } }),
     plan: () => ({
@@ -215,6 +221,12 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
     daemon.notify('run.lines', { conversationId, fromLine, lines: lines.slice(fromLine).map(line => JSON.parse(line) as Record<string, unknown>) });
   }
 
+  function publishUsage(frames: readonly PortFrame[]): void {
+    const last = frames.findLast(({ p, m, a }) => p === 'chat' && m === 'setContextUsage' && a[0] === conversationId);
+    const usage = contextUsage.safeParse(last?.a[1]);
+    if (usage.success) daemon.notify('run.usage', { usage: usage.data });
+  }
+
   let persistence: ReturnType<typeof createNodeConversationPersistence> | undefined;
   let eventRedactor: ReturnType<typeof createNodeEventRedactor> | undefined;
   let queue: Promise<void> = Promise.resolve();
@@ -235,7 +247,7 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
   /** Names of the skills the run has loaded; the loop's saved conversation carries them to the next worker. */
   let activeSkills = (): readonly string[] => [];
   const skillChecks = createSkillChecks({
-    active: () => activeSkills(), getSkill: name => skills.source.getSkill(name), signal, ...tools.skillCommands,
+    active: () => activeSkills(), getSkill: name => skills.source.getSkill(name), permissionMode: options.permissionMode, signal, ...tools.skillCommands,
   });
   function notify(method: string, params: unknown): void {
     if (queueFailure) throw queueFailure;
@@ -249,6 +261,7 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
         options.output.apply(frames);
         await writer.flushWrites();
         await publishLines();
+        publishUsage(frames);
       });
     } else if (method === 'agent.terminal') {
       if (!eventRedactor || !persistence) throw new Error('The run ended before the conversation was ready');
@@ -262,6 +275,7 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
         options.output.flush();
         await target.terminal(terminal);
         await publishLines();
+        publishUsage(remaining);
       });
     } else if (method === 'hook.notify') {
       const event = record(record(params).event) as unknown as HookEvent;
@@ -395,7 +409,37 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
     openFileOperation: tools.openFileOperation,
   };
 
-  return runtimeHostContext.run(host, async () => {
+  /** `/compact`: adds the divider with the summary, or the divider of a failed one, as a computer does. */
+  async function compactOnRequest(conversation: Conversation): Promise<CompactionOutcome> {
+    const addMessage = (marker: Message) => notify('agent.delta', { runId, frames: [{ p: 'chat', m: 'addMessage', a: [conversationId, marker] }] });
+    try {
+      const resources = await createWorkerOrchestrationResources({ host, conversation, env, locale: options.locale, projectKey: start.projectKey });
+      const result = await compactConversation({
+        conversation, settings: entrySettings,
+        credentials: { apiKey: getActiveApiKey(entrySettings), baseUrl: getActiveProvider(entrySettings)?.baseUrl || undefined, forceOpenAiCompatible: false },
+        orchestrate: userMessage => orchestrateEntry(resources, {
+          conversationId, userMessage, settings: entrySettings, modelIdentity, signal, runId, purpose: 'compaction',
+        }),
+        toolInvoker: tools.invoker,
+        activeSkills: resolveActiveSkillInfo(conversation.activeSkills, resources.skills),
+        readCallId: () => `compaction-${randomUUID()}`,
+        signal,
+      });
+      signal.throwIfAborted();
+      if (result.reason === 'ok') {
+        addMessage(result.marker);
+        return 'done';
+      }
+      return result.reason === 'too-few' ? 'tooFew' : 'failed';
+    } catch (error) {
+      if (signal.aborted) return 'stopped';
+      options.log(`[worker] compaction failed: ${error instanceof Error ? error.stack ?? error.message : String(error)}`);
+      addMessage(createFailedCompactBoundaryMarker({ source: 'manual', timestamp: Date.now() }));
+      return 'failed';
+    }
+  }
+
+  return runtimeHostContext.run(host, async (): Promise<WorkerOutcome> => {
     await writer.ensureReady();
     const restored = continuation.loop.restored;
     const entry = continuation.entry;
@@ -408,7 +452,7 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
       const messages = sanitizeLoadedLedgerMessages(loaded, { text: { errorEmptyBody: getI18n().chat.errorEmptyBody } });
       const now = Date.now();
       conversation = {
-        id: conversationId, title: start.message!.slice(0, 80), createdAt: now, updatedAt: now, status: 'running',
+        id: conversationId, title: (start.message ?? '').slice(0, 80), createdAt: now, updatedAt: now, status: 'running',
         messages, workspacePath: ENV_WORKSPACE, model: baseModel,
       };
     }
@@ -421,6 +465,12 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
     }
     persistence = createNodeConversationPersistence(conversation, writer, redactor.value);
     eventRedactor = createNodeEventRedactor(redactor, conversation);
+    if (start.compaction) {
+      const compaction = await compactOnRequest(conversation);
+      await drain();
+      await writer.shutdown();
+      return { stopReason: compaction === 'stopped' ? 'aborted' : 'completed', roundsUsed: 0, compaction };
+    }
     if (restored) {
       const incomplete = new Set(restored.turn && !restored.turn.modelCompleted ? restored.turn.stepIds.map(([, id]) => id) : []);
       const steps = restored.execution.steps.filter(step => !incomplete.has(step.id));

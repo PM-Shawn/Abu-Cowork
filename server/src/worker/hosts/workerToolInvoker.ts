@@ -95,7 +95,8 @@ export interface WorkerToolInvokerOptions {
   conversationId: string;
   runId: string;
   signal: AbortSignal;
-  permissionMode: PermissionMode;
+  /** Read for every call: the person can change the mode while the run works. */
+  permissionMode(): PermissionMode;
   experts: () => ReturnType<typeof createWorkerExperts>;
   deviceTools: readonly DeviceToolDefinition[];
   serverTools: readonly ServerToolDefinition[];
@@ -113,7 +114,6 @@ export interface WorkerToolInvokerOptions {
  * needs the person's decision waits for it.
  */
 export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
-  const strategy = getPermissionStrategy(options.permissionMode);
   const ceiling = options.ceiling ?? null;
   const roster = ceiling?.capability === 'read_tools' ? getReadOnlyRunToolAllowlist()
     : ceiling?.capability === 'safe_tools' ? getSafeRunToolAllowlist()
@@ -152,7 +152,7 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
     ...FILE_TOOLS, ...MULTI_FILE_TOOLS, showWidgetTool, readMeTool, createReportPlanTool(options.plan),
     createToolSearchTool(() => invoker.getAllTools()),
     createCapabilitySnapshotTool(() => ({
-      permissionMode: options.permissionMode,
+      permissionMode: options.permissionMode(),
       computerUseEnabled: false,
       entries: invoker.getAllTools().map(offered => {
         const separator = offered.name.indexOf('__');
@@ -247,7 +247,9 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
       ...(purpose !== undefined && { purpose }), ...(cwd !== ENV_WORKSPACE && { cwd }) };
     if (recorded?.decision === 'confirm') return { decision: 'confirm', detail };
     // The task environment is the isolation boundary: no command writes outside it.
-    const decision = strategy.decideCommand({ command, level: analysis.level, reason: analysis.reason }, analysis.readOnly, 'inside');
+    const decide = () => getPermissionStrategy(options.permissionMode())
+      .decideCommand({ command, level: analysis.level, reason: analysis.reason }, analysis.readOnly, 'inside');
+    const decision = decide();
     if (decision === 'allow') return { decision: 'allow' };
     if (decision === 'review') {
       const verdict = await reviewAction({
@@ -255,7 +257,10 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
         staticReason: analysis.reason, conversationId: options.conversationId,
       }, options.signal);
       if (verdict.decision === 'deny') return { decision: 'deny', reason: `${t.commandConfirm.aiDenied}: ${verdict.reason}` };
-      if (verdict.decision === 'allow') return { decision: 'allow' };
+      if (verdict.decision === 'allow') {
+        // The person may have asked to approve commands themselves while the review ran.
+        return decide() === 'confirm' ? { decision: 'confirm', detail } : { decision: 'allow' };
+      }
       return { decision: 'confirm', detail: { ...detail, reason: verdict.reason || analysis.reason } };
     }
     return { decision: 'confirm', detail };

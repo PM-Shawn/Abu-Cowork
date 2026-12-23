@@ -47,6 +47,7 @@ import { useChatStore, useActiveConversation } from '@/stores/chatStore';
 import ContextIndicator from '@/components/chat/ContextIndicator';
 import { useDiscoveryStore } from '@/stores/discoveryStore';
 import { useSettingsStore } from '@/stores/settingsStore';
+import { useChangeCloudTaskSettings } from '@/hooks/useCloudTaskSettings';
 import { useConversationModel } from '@/hooks/useConversationModel';
 import { useEnterpriseStore } from '@/stores/enterpriseStore';
 import { useWorkspaceStore } from '@/stores/workspaceStore';
@@ -432,13 +433,16 @@ async function imageFromToken(attachment: ElectronUserAttachmentToken): Promise<
 // The model picker's button. The Popover hands its props (open state, click, ref) to this
 // component; spreading them onto the button lets the Tooltip wrap it. The hover text is
 // the full name, since the button truncates it.
-function ModelPickerTrigger({ label, unavailable, className, ...props }: ComponentProps<'button'> & {
+function ModelPickerTrigger({ label, unavailable, conversationId, className, ...props }: ComponentProps<'button'> & {
   label: string | undefined;
   unavailable: boolean;
+  conversationId: string | null;
 }) {
+  const { blocked, busy } = useChangeCloudTaskSettings(conversationId);
+  const hint = blocked ?? label;
   return (
-    <Tooltip content={label}>
-      <DsButton variant="plain" size="sm" title={label} className={cn('max-w-full', unavailable && 'text-link', className)} {...props}>
+    <Tooltip content={hint}>
+      <DsButton variant="plain" size="sm" title={hint} busy={busy || blocked !== undefined}className={cn('max-w-full', unavailable && 'text-link', className)} {...props}>
         <span className="min-w-0 truncate">{label}</span>
         <Icon icon={AppIcons.expand} size="sm" />
       </DsButton>
@@ -985,8 +989,8 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
   const [showModelPicker, setShowModelPicker] = useState(false);
   // Built once per name: the composer re-renders on every streamed token, the picker must not.
   const modelPickerTrigger = useMemo(
-    () => <ModelPickerTrigger label={modelDisplay} unavailable={!hasActiveProvider} />,
-    [modelDisplay, hasActiveProvider],
+    () => <ModelPickerTrigger label={modelDisplay} unavailable={!hasActiveProvider} conversationId={activeConvId} />,
+    [modelDisplay, hasActiveProvider, activeConvId],
   );
   useManagedProviderLiveness(effProvider, isRunning && !activeConvIsCloud && !activeConv?.readOnly);
   // A send guard elsewhere may ask for the picker (a model the organization withdrew).

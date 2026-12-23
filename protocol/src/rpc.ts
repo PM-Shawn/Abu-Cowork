@@ -72,6 +72,13 @@ export type BulkUploadAck = z.infer<typeof bulkUploadAckSchema>;
 const rpcMethods = new Map<string, MethodSchemas>(Object.entries({ ...methods, ...futureMethods }));
 const eventSchemas = new Map<string, z.ZodType>(Object.entries(events));
 export const notificationMethods: ReadonlySet<string> = new Set<RpcMethod>(['session.presence']);
+/**
+ * Events the server sends to the devices connected now and does not keep: a device that connects
+ * later reads the lists. Each carries the `seq` of the last kept event, which it does not advance.
+ */
+export const unkeptEvents: ReadonlySet<string> = new Set<keyof typeof events>([
+  'conversation.output', 'conversation.usage', 'library.changed', 'settings.changed', 'device.remoteControlChanged',
+]);
 
 const jsonrpc = z.literal('2.0');
 const requestId = z.union([z.string(), z.int(), z.null()]);

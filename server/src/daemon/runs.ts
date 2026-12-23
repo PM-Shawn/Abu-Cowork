@@ -3,7 +3,7 @@ import { existsSync, linkSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { finished } from 'node:stream/promises';
 import { isDeepStrictEqual } from 'node:util';
-import { methods, RpcErrorCode, runFailureReason, watchResult } from '@abu/protocol';
+import { methods, RpcErrorCode, runFailureReason, watchResult, type CompactionOutcome } from '@abu/protocol';
 import { cleanupWithRetry, type DiskFailureReason } from './storage';
 import { WORKER_ERROR_CODES, type DaemonMethod, type DeviceToolDefinition, type WorkerStartParams } from '@abu/protocol/worker';
 import { z } from 'zod';
@@ -15,6 +15,9 @@ import { buildScheduledRunPermissionCeiling, isRunPermissionCeiling, type RunPer
 import { cloudToolPlacement } from '@/core/tools/cloudToolPlacement';
 import { format, getI18n, setLanguage } from '@/i18n';
 import type { LanguageSetting } from '@/i18n/types';
+import type { PermissionMode } from '@/core/permissions/permissionMode';
+import type { SettingsState } from '@/stores/settingsStore';
+import { getModelUnavailableReason, type ModelRef } from '@/utils/settingsSelectors';
 import { EnvBackgroundJobs } from '../env/backgroundJobs';
 import { environmentBindingSchema, environmentId, environmentLimits, environmentParameters, MissingEnvironmentLayer, type EnvDriver, type EnvHandle, type EnvironmentOptions, type EnvironmentStatus, type ExecSession, type Workspace } from '../env/driver';
 import type { EnvFetchRequest } from '../env/egressFetch';
@@ -119,6 +122,8 @@ export interface EnqueueRequest {
   createdByDeviceId?: string | null;
   runPermissionCeiling?: RunPermissionCeiling;
   catchup?: boolean;
+  /** The run compacts the conversation: its worker takes no message. */
+  compaction?: true;
 }
 
 /** The texts of a schedule or trigger run's end notice, in the language of the settings its attempt started with. */
@@ -185,10 +190,14 @@ export interface RunRow {
   started_at: number | null; ended_at: number | null; error: string | null;
   /** JSON `EndTexts` and `RecoveryTexts` of the run's last attempt. */
   end_texts: string | null; recovery_texts: string | null;
+  /** JSON of the model the run first started with; null before that. */
+  model: string | null;
   /** The conversation's goal when the run was queued; null when it had none. */
-  goal_id: string | null; goal_revision: number | null;
+  goal_id:string | null; goal_revision: number | null;
   /** Automatic goal round baseline recorded at enqueue time; null for non-goal runs. */
   goal_round_tool_calls: number | null;
+  /** A compaction of the conversation: `running` until it ends, then its outcome; null for every other run. */
+  compaction: 'running' | CompactionOutcome | null;
 }
 
 /** The goal a run started under, for the goal driver when the run settles. */
@@ -216,6 +225,7 @@ interface Settled {
   stopReason: string;
   roundsUsed: number;
   error?: string;
+  compaction?: CompactionOutcome;
 }
 
 /** A driver connection may survive a pause. Each attempt acquires its own checked binding. */
@@ -251,8 +261,10 @@ interface Attempt {
   startSent?: boolean;
   settingsRevision?: number;
   browserPermissions?: unknown;
+  /** The permission mode the worker works under. */
+  permissionMode?: string;
   settingsUpdate?: Promise<unknown>;
-  /** The worker was stopped because it did not take changed website permissions. */
+  /** The worker was stopped because it did not take changed permissions. */
   permissionsRefused?: boolean;
   /** The worker answered `worker.start`; before that a stop waits for it. */
   started: boolean;
@@ -759,7 +771,9 @@ export class RunService {
       return false;
     }
     const run = this.activeRun(id);
-    if (run) {
+    // A compaction that has not started has nothing to take along.
+    if (run?.compaction && run.state === 'queued') this.end(run.id, 'aborted');
+    else if (run) {
       if (run.state === 'running') throw new Error('The worker passed its handoff boundary');
       this.holdHandoffRun(run);
     }
@@ -896,7 +910,7 @@ export class RunService {
       if (cloudFolderDeleted(this.store, id)) throw new RpcFailure(RpcErrorCode.notFound, 'Cloud folder not found');
       const queue = this.handoffQueue(id);
       if (queue.some(turn => turn.id === input.id)) throw new RpcFailure(RpcErrorCode.invalidParams, 'Duplicate input');
-      const steerRun = steer && run.state !== 'queued' && (run.source === 'user' || run.source === 'handoff') ? run.id : undefined;
+      const steerRun = steer && run.state !== 'queued' && !run.compaction && (run.source === 'user' || run.source === 'handoff') ? run.id : undefined;
       this.setHandoffQueue(id, [...queue, { ...input, steerRun }]);
       this.stageState(run.id);
       return true;
@@ -1015,7 +1029,7 @@ export class RunService {
   private publishRunState(run: RunRow): void {
     const runId = run.id;
     const queuedInputs = this.queuedInputs(run.conversation_id);
-    const queue = queuedInputs.length ? { queuedInputs } : {};
+    const queue = { ...(queuedInputs.length && { queuedInputs }), ...(run.compaction && { compaction: run.compaction }) };
     const state = run.state === 'stoppedForHandoff' ? 'stopped' : run.state;
     if (state === 'waiting') {
       this.options.events().publishEvent('run.state', run.conversation_id, {
@@ -1031,7 +1045,7 @@ export class RunService {
       this.options.events().publishEvent('run.state', run.conversation_id, {
         conversationId: run.conversation_id, runId, state, ...queue,
         ...(inputId && { inputId }),
-        ...(state === 'finished' && this.completedTurns.get(run.conversation_id)),
+        ...(state === 'finished' && !run.compaction && this.completedTurns.get(run.conversation_id)),
         ...(state === 'failed' && reason.success ? { reason: reason.data } : {}),
       });
     }
@@ -1050,8 +1064,9 @@ export class RunService {
         || this.store.db.prepare('SELECT 1 FROM settings WHERE key=?').get(publishPrefix + entry.runId)) continue;
       this.queuedPositions.set(entry.runId, entry.position);
       const queuedInputs = this.queuedInputs(entry.conversationId);
+      const { compaction } = this.run(entry.runId);
       this.options.events().publishEvent('run.state', entry.conversationId, { conversationId: entry.conversationId, runId: entry.runId, state: 'queued',
-        ...(queuedInputs.length && { queuedInputs }), queuePosition: entry.position });
+        ...(queuedInputs.length && { queuedInputs }), ...(compaction && { compaction }), queuePosition: entry.position });
     }
     this.changed();
   }
@@ -1081,14 +1096,15 @@ export class RunService {
         throw new RpcFailure(RpcErrorCode.invalidParams, 'The conversation already has a run');
       }
       const start: StartFile = { message: request.message, hidden: request.hidden, queuedInput: request.queuedInput, ...(request.goal ? { goal: request.goal } : {}),
+        ...(request.compaction && { compaction: request.compaction }),
         deviceTools: this.toolsForConversation(request.conversationId) };
       const goal = readConversationGoal(this.store, request.conversationId)?.state;
       this.store.db.prepare(`INSERT INTO runs (id, conversation_id, source, state, env_state, created_by_device_id, run_permission_ceiling, catchup,
-        goal_id, goal_revision, goal_round_tool_calls) VALUES (?, ?, ?, 'queued', 'none', ?, ?, ?, ?, ?, ?)`).run(
+        goal_id, goal_revision, goal_round_tool_calls, compaction) VALUES (?, ?, ?, 'queued', 'none', ?, ?, ?, ?, ?, ?, ?)`).run(
           runId, request.conversationId, request.source,
           request.createdByDeviceId ?? null, request.runPermissionCeiling ? JSON.stringify(request.runPermissionCeiling) : null,
           Number(request.catchup === true), goal?.id ?? null, goal?.revision ?? null,
-          request.goalRoundBaseline?.toolCalls ?? null);
+          request.goalRoundBaseline?.toolCalls ?? null, request.compaction ? 'running' : null);
       enqueue(this.store, runId);
       if (!request.hidden) recordWork(this.store, 'input:run:' + runId, request.queuedInput?.id ?? runId);
       this.setConversationStatus(request.conversationId, 'queued');
@@ -1114,22 +1130,55 @@ export class RunService {
   }
 
   async syncBrowserPermissions(): Promise<void> {
+    await Promise.all([...this.attempts.values()].map(attempt => this.deliverPermissions(attempt)));
+  }
+
+  /** Saves the model or the permission mode the person picked in a cloud conversation (`tasks.configure`). */
+  configure({ conversationId, model, permissionMode }: { conversationId: string; model?: ModelRef; permissionMode?: PermissionMode }): void {
+    this.store.transaction(() => {
+      this.requireCloudConversation(conversationId);
+      const settings = this.options.settings()?.settings;
+      if (model && (!settings || getModelUnavailableReason(settings as unknown as SettingsState, model))) {
+        throw new RpcFailure(RpcErrorCode.noModelConfigured, 'The server has no such model');
+      }
+      const saved = this.store.db.prepare(`UPDATE conversations SET model = COALESCE(?, model), permission_mode = COALESCE(?, permission_mode)
+        WHERE id = ? RETURNING model, permission_mode`).get(model ? JSON.stringify(model) : null, permissionMode ?? null, conversationId)!;
+      this.options.events().publishEvent('conversation.settings', conversationId, { conversationId,
+        ...(saved.model !== null && { model: JSON.parse(String(saved.model)) as ModelRef }),
+        ...(saved.permission_mode !== null && { permissionMode: saved.permission_mode as PermissionMode }) });
+    });
+  }
+
+  /** Tells the worker of the conversation its permission mode; resolves once the worker works under it or has stopped. */
+  async syncPermissionMode(conversationId: string): Promise<void> {
+    await Promise.all([...this.attempts.values()].filter(attempt => attempt.conversationId === conversationId)
+      .map(attempt => this.deliverPermissions(attempt)));
+  }
+
+  private permissionModeOf(conversationId: string): string | null {
+    return this.store.db.prepare('SELECT permission_mode FROM conversations WHERE id = ?').get(conversationId)!.permission_mode as string | null;
+  }
+
+  private async deliverPermissions(attempt: Attempt): Promise<void> {
+    if (!attempt.worker?.running() || attempt.settled || attempt.settingsRevision === undefined) return;
     const config = this.options.settings()?.settings.browserPermissionConfigV2 ?? null;
-    await Promise.all([...this.attempts.values()].map(async attempt => {
-      if (!attempt.worker?.running() || attempt.settled || attempt.settingsRevision === undefined) return;
-      if (!isDeepStrictEqual(config, attempt.browserPermissions)) {
-        attempt.browserPermissions = config;
-        attempt.settingsUpdate = attempt.worker.request('worker.settings', { revision: ++attempt.settingsRevision,
-          settings: { browserPermissionConfigV2: config } });
-      }
-      // The settings are saved whatever a worker answers. A worker that did not take the new
-      // permissions is stopped, and its run continues on a new worker from its saved state.
-      const [delivered] = await Promise.allSettled([attempt.settingsUpdate]);
-      if (delivered.status === 'rejected' && attempt.worker.running()) {
-        attempt.permissionsRefused = true;
-        await attempt.worker.kill();
-      }
-    }));
+    const mode = this.permissionModeOf(attempt.conversationId)!;
+    const changes = {
+      ...(!isDeepStrictEqual(config, attempt.browserPermissions) && { browserPermissionConfigV2: config }),
+      ...(mode !== attempt.permissionMode && { permissionMode: mode }),
+    };
+    if (Object.keys(changes).length) {
+      attempt.browserPermissions = config;
+      attempt.permissionMode = mode;
+      attempt.settingsUpdate = attempt.worker.request('worker.settings', { revision: ++attempt.settingsRevision, settings: changes });
+    }
+    // The settings are saved whatever a worker answers. A worker that did not take the new
+    // permissions is stopped, and its run continues on a new worker from its saved state.
+    const [delivered] = await Promise.allSettled([attempt.settingsUpdate]);
+    if (delivered.status === 'rejected' && attempt.worker.running()) {
+      attempt.permissionsRefused = true;
+      await attempt.worker.kill();
+    }
   }
 
   scheduledPermissionCeiling() {
@@ -1768,7 +1817,9 @@ export class RunService {
   /** Publish the start and the positions of the remaining runs in the same transaction. */
   private startQueuedRun(runId: string, conversationId: string): void {
     dequeue(this.store, runId);
-    this.store.db.prepare("UPDATE runs SET state = 'running', waiting_for = NULL, started_at = COALESCE(started_at, ?), ended_at = NULL WHERE id = ?").run(this.store.now(), runId);
+    // A run keeps the model it first starts with: its saved state belongs to that model.
+    this.store.db.prepare(`UPDATE runs SET state = 'running', waiting_for = NULL, started_at = COALESCE(started_at, ?), ended_at = NULL,
+      model = COALESCE(model, (SELECT model FROM conversations WHERE id = runs.conversation_id)) WHERE id = ?`).run(this.store.now(), runId);
     this.setConversationStatus(conversationId, 'running');
     this.stageState(runId, true);
   }
@@ -1884,9 +1935,10 @@ export class RunService {
     if (this.run(runId).state === 'queued') this.store.detached(() => this.store.transaction(() => this.startQueuedRun(runId, conversationId)));
 
     if (attempt.diskFailure) throw new RunRefusal(attempt.diskFailure);
-    const conversation = this.store.db.prepare('SELECT title, permission_mode, model FROM conversations WHERE id = ?').get(conversationId) as { title: string; permission_mode: string | null; model: string | null };
+    const conversation = this.store.db.prepare('SELECT title, permission_mode FROM conversations WHERE id = ?').get(conversationId) as { title: string; permission_mode: string | null };
     if (attempt.personInitiated || attempt.source === 'handoff') attempt.initialTitle = conversation.title;
-    if (!conversation.permission_mode || !conversation.model) throw new Error(`Conversation ${conversationId} has no permission mode or model`);
+    const { model } = this.run(runId);
+    if (!conversation.permission_mode || !model) throw new Error(`Conversation ${conversationId} has no permission mode or model`);
     const resume = attempt.mode === 'resume';
     attempt.deviceTools = start.deviceTools ?? this.toolsForConversation(conversationId);
     const persisted = this.run(runId).run_permission_ceiling;
@@ -1931,6 +1983,13 @@ export class RunService {
             this.changed();
             return;
           }
+          if (method === 'run.usage') {
+            if (this.attempts.get(runId) !== attempt) return;
+            this.store.db.prepare("UPDATE conversations SET context_usage = ? WHERE id = ? AND location = 'cloud' AND deleted_at IS NULL")
+              .run(JSON.stringify(params.usage), conversationId);
+            this.options.events().publishEvent('conversation.usage', conversationId, { conversationId, usage: params.usage as never });
+            return;
+          }
           if (method === 'run.output' && (this.attempts.get(runId) !== attempt || params.runId !== runId || params.conversationId !== conversationId)) return;
           this.options.events().publishEvent(method === 'run.output' ? 'conversation.output' : 'conversation.lines', conversationId, params as never);
         },
@@ -1944,6 +2003,7 @@ export class RunService {
     );
     attempt.settingsRevision = settings.revision;
     attempt.browserPermissions = this.options.settings()?.settings.browserPermissionConfigV2 ?? null;
+    attempt.permissionMode = this.permissionModeOf(conversationId)!;
     await worker.request('worker.settings', { revision: settings.revision,
       settings: { ...settings.settings, browserPermissionConfigV2: attempt.browserPermissions } });
     if (this.halted || this.attempts.get(runId) !== attempt || !worker.running()) return;
@@ -1955,13 +2015,16 @@ export class RunService {
         head.claim.granted = true;
         this.setHandoffQueue(conversationId, turns);
       }
-      this.goals.workerStarted(conversationId);
+      // The time of a compaction belongs to no goal.
+      if (!start.compaction) this.goals.workerStarted(conversationId);
       return true;
     }));
     if (this.attempts.get(runId) !== attempt) return;
     if (!ready) return 'abort';
     const goal = readConversationGoal(this.store, conversationId)?.state;
     attempt.startSent = true;
+    // The start names the mode saved now: a change made since the settings were sent is in it.
+    attempt.permissionMode = this.permissionModeOf(conversationId)!;
     await worker.request('worker.start', {
       ...(attempt.initialTitle !== undefined && { initialTitle: attempt.initialTitle }),
       ...(!resume && attempt.personInitiated && { proposal: this.completedTurns.get(conversationId)?.proposal }),
@@ -1969,11 +2032,11 @@ export class RunService {
       ...project,
       mode: attempt.mode,
       history: { source: 'ledger', ledgerWatermark: this.ledgerBytes(conversationId) },
-      ...(resume ? {} : { message: start.message, ...(!start.hidden && { clientMessageId: start.queuedInput?.id ?? runId }) }),
+      ...(resume ? {} : start.compaction ? { compaction: start.compaction } : { message: start.message,...(!start.hidden && { clientMessageId: start.queuedInput?.id ?? runId }) }),
       hidden: resume ? false : start.hidden,
-      permissionMode: conversation.permission_mode,
+      permissionMode: attempt.permissionMode,
       ...(ceiling === undefined ? {} : { runPermissionCeiling: ceiling }),
-      model: JSON.parse(conversation.model) as { providerId: string; modelId: string },
+      model: JSON.parse(model) as { providerId: string; modelId: string },
       ...(start.goal ? { goal: start.goal } : {}),
       ...(goal ? { goalState: goal } : {}),
       envId: conversationId,
@@ -1981,7 +2044,8 @@ export class RunService {
       serverTools,
     });
     attempt.started = true;
-    this.completedTurns.delete(conversationId);
+    // The turn after a compaction still takes the proposal of the turn before it.
+    if (!start.compaction) this.completedTurns.delete(conversationId);
     if (worker.running() && this.attempts.get(runId) === attempt) {
       const events = this.options.events();
       const detach = events.viewers.attach(conversationId, async watching => {
@@ -2133,7 +2197,7 @@ export class RunService {
     // The worker held a page for the person, or was stopped for refusing changed website
     // permissions: the page is closed and the run continues from its saved step. The person's
     // prompt goes before the environment is set aside.
-    const lostPage = !left.stop_at_step_boundary && !attempt.pausedForUpdate
+    const lostPage = !left.stop_at_step_boundary && !attempt.pausedForUpdate && !left.compaction
       && ((attempt.parked === true && (left.state === 'waiting' || left.state === 'queued'))
         || (attempt.permissionsRefused === true && !settled && left.state === 'running'));
     if (lostPage) this.store.detached(() => this.closeLostPage(left, 'pageClosed'));
@@ -2174,7 +2238,7 @@ export class RunService {
       return;
     }
     this.store.detached(() => this.end(runId, settled?.stopReason ?? 'error', {
-      initialTitle: attempt.initialTitle, generatedTitle: settled?.generatedTitle, proposal: settled?.proposal,
+      initialTitle: attempt.initialTitle, generatedTitle: settled?.generatedTitle, proposal: settled?.proposal, compaction: settled?.compaction,
       error: settled ? settled.error : `The worker exited with code ${code}${this.stderrTail(attempt)}`,
       endTexts: attempt.endTexts, retryableLLMError: settled?.stopReason === 'error' && attempt.retryableLLMError === true,
     }));
@@ -2225,7 +2289,7 @@ export class RunService {
   /** The terminal record, elapsed time and retry decision share the caller's outer transaction. */
   private end(runId: string, reason: string, options: {
     initialTitle?: string; generatedTitle?: string; proposal?: Settled['proposal'];
-    error?: string; endTexts?: EndTexts; retryableLLMError?: boolean;
+    error?: string; endTexts?: EndTexts; retryableLLMError?: boolean; compaction?: CompactionOutcome;
     relinquishing?: boolean; afterReply?: (work: () => void) => void;
   } = {}): void {
     this.store.transaction(() => {
@@ -2234,8 +2298,14 @@ export class RunService {
       const relinquishing = options.relinquishing || (run.error === 'restoredElsewhere' && this.leftCloud(id));
       const diskFailure = run.stop_at_step_boundary && (run.error === 'writableLimit' || run.error === 'lowSpace' || run.error === 'workspaceUnreadable');
       const outcome = diskFailure ? 'error' : run.stop_at_step_boundary ? 'aborted' : reason;
-      const state = TERMINAL_BY_REASON[outcome] ?? 'finished';
-      const error = diskFailure ? run.error! : outcome === 'aborted' ? undefined : options.error;
+      // A compaction that failed is no failed turn: its outcome says so.
+      const compaction = run.compaction && (outcome === 'aborted' ? 'stopped' : options.compaction ?? 'failed');
+      if (compaction) {
+        if (options.error) console.warn(`[runs] Compaction ${runId} failed: ${options.error}`);
+        this.store.db.prepare('UPDATE runs SET compaction = ? WHERE id = ?').run(compaction, runId);
+      }
+      const state = compaction && compaction !== 'stopped' ? 'finished' : TERMINAL_BY_REASON[outcome] ?? 'finished';
+      const error = compaction && !relinquishing ? undefined : diskFailure ? run.error! : outcome === 'aborted' ? undefined : options.error;
       this.goals.workerEnded(id);
       if (state === 'stoppedForHandoff' && !options.afterReply && pendingHandoff(this.store, id)) {
         this.holdHandoffRun(run);
@@ -2254,8 +2324,9 @@ export class RunService {
       if (state !== 'failed') finishWork(this.store, 'input:run:' + runId);
       const notice = this.recordEnd(run, state, error, options.endTexts);
       finishWork(this.store, publishPrefix + runId);
-      let nextRound = false;
-      if (state !== 'stoppedForHandoff' && !relinquishing) {
+      // An armed goal waited for the compaction to end; it counts as no round.
+      let nextRound = Boolean(compaction && compaction !== 'stopped');
+      if (state !== 'stoppedForHandoff' && !relinquishing && !compaction) {
         this.goals.onRunSettled(id, outcome, startedUnder(run), roundBaseline(run), options.retryableLLMError, () => { nextRound = true; });
       }
       const pending = this.pendingEnds(id);
@@ -2311,6 +2382,8 @@ export class RunService {
     this.runStates.clearRevision(runId);
     cancelPending(this.store, runId);
     this.setConversationStatus(conversationId, state);
+    // A compaction changes no file and its end is no news: the computer that asked shows it.
+    if (run.compaction) return;
     this.options.onRunEnded?.(conversationId, state);
     const history = run.source === 'schedule' ? 'schedule_runs' : run.source === 'trigger' ? 'trigger_runs' : undefined;
     if (history) {
@@ -2996,6 +3069,11 @@ export class RunService {
       this.end(run.id, 'aborted', { relinquishing: run.error === 'restoredElsewhere' });
       return;
     }
+    if (run.compaction) {
+      // It saves no step to continue from, and the person can ask again.
+      this.end(run.id, 'error', { error: 'The server restarted' });
+      return;
+    }
     if (run.end_texts === null) {
       // An attempt an earlier daemon started without synced settings recorded no texts: the
       // run ends the way such a run is refused.
@@ -3175,6 +3253,7 @@ export function registerRunMethods(router: MethodRouter, get: () => RunService |
   };
   router.guard('tasks.send', ({ conversationId }) => finished(conversationId));
   router.guard('uploads.begin', ({ conversationId }) => { if (conversationId) finished(conversationId); });
+  router.guard('tasks.compact', ({ conversationId }) => finished(conversationId));
   router.guard('tasks.stop', ({ conversationId }) => finished(conversationId));
   router.guard('tasks.queue', ({ conversationId }) => finished(conversationId));
   router.register('tasks.queue', ({ conversationId, change, dataEpoch }) => {
@@ -3184,6 +3263,13 @@ export function registerRunMethods(router: MethodRouter, get: () => RunService |
     else runs().changeInput(conversationId, change.inputId, change.action);
     return { ok: true };
   });
+  router.guard('tasks.configure', ({ conversationId }) => finished(conversationId));
+  router.register('tasks.configure', ({ dataEpoch, ...change }) => {
+    if (dataEpoch !== getSetting(runs().store, 'dataEpoch')) throw new RpcFailure(RpcErrorCode.invalidParams, 'Settings data epoch changed');
+    runs().configure(change);
+    return { ok: true };
+  });
+  router.onCommitted('tasks.configure', ({ conversationId }) => runs().syncPermissionMode(conversationId));
   router.guard('goals.continue', ({ conversationId }) => finished(conversationId));
   router.guard('goals.set', ({ conversationId }) => finished(conversationId));
   router.guard('goals.edit', ({ conversationId }) => finished(conversationId));

@@ -56,17 +56,18 @@ afterEach(async () => {
 
 it('lists the queue position and the oldest pending item of a waiting cloud run, and the reason of a failed one', async () => {
   const insert = fixture.store.db.prepare(`INSERT INTO conversations (id, title, location, location_epoch, device_id, origin_device_id, origin_path,
-    workspace_kind, workspace_id, status, write_back_pending, created_at, updated_at, content_revision)
-    VALUES (?, ?, ?, CASE WHEN ? THEN ${DATA_EPOCH_SQL} ELSE 'before-the-restore' END, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`);
+    workspace_kind, workspace_id, status, write_back_pending, created_at, updated_at, content_revision, model, permission_mode)
+    VALUES (?, ?, ?, CASE WHEN ? THEN ${DATA_EPOCH_SQL} ELSE 'before-the-restore' END, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)`);
   const items = listed.result.items as Array<{
     id: string; title: string; location: string; locationCurrent: boolean; deviceId?: string; status: string; updatedAt: number;
     contentRevision: number; workspaceKind?: string; origin?: { deviceId: string; path?: string }; writeBackPending?: boolean;
     goal?: { state: { id: string }; activation: { armed: boolean; disarmReason?: string } | null };
+    model?: { providerId: string; modelId: string }; permissionMode?: string;
   }>;
   for (const item of items) {
     insert.run(item.id, item.title, item.location, item.locationCurrent ? 1 : 0, item.deviceId ?? null, item.origin?.deviceId ?? null,
       item.origin?.path ?? null, item.workspaceKind ?? null, item.workspaceKind ? item.id : null, item.status, item.writeBackPending ? 1 : 0, item.updatedAt,
-      item.contentRevision);
+      item.contentRevision, item.model ? JSON.stringify(item.model) : null, item.permissionMode ?? null);
     if (!item.goal) continue;
     mkdirSync(join(fixture.store.dataDir, 'conversations', item.id), { recursive: true });
     writeFileSync(join(fixture.store.dataDir, 'conversations', item.id, 'goal.json'), JSON.stringify(item.goal.state));

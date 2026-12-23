@@ -284,11 +284,15 @@ test.describe('S3 在云端开始任务', () => {
     // has finished connecting on its side. A retry in that moment fails with the same reason,
     // and the person presses it again.
     const created = () => server!.query<{ count: number }>(`SELECT COUNT(*) AS count FROM conversations WHERE title LIKE '写一份结果%'`)[0]!.count > 0;
+    const retry = status.getByRole('button', { name: '重试', exact: true });
     for (let pressed = 1; !created(); pressed++) {
       if (pressed > 3) throw new Error('Retry did not send the task after 3 presses');
-      await status.getByRole('button', { name: '重试', exact: true }).click();
+      await retry.click();
       const deadline = Date.now() + 10_000;
       while (!created() && Date.now() < deadline) await page.waitForTimeout(250);
+      // A send under way keeps the button busy, and takes it away once the task is on the server.
+      await expect.poll(async () => created() || await retry.and(page.locator(':not([aria-disabled="true"])')).count() > 0,
+        { timeout: TASK_TIMEOUT }).toBe(true);
     }
     await cloudTaskFinished(server!, '写一份结果');
     await expect(status.getByText('发送失败')).toHaveCount(0);

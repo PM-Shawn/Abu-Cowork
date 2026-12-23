@@ -1,4 +1,4 @@
-import { events, RpcErrorCode } from '@abu/protocol';
+import { events, RpcErrorCode, unkeptEvents } from '@abu/protocol';
 import type { z } from 'zod';
 import { getSetting, setSetting } from '../store/settings';
 import type { Store } from '../store/store';
@@ -68,11 +68,9 @@ export function createEventLog(store: Store): EventLog {
       const schema = events[type] as z.ZodType;
       if (!schema) throw new Error(`Unknown event type ${type}`);
       const checked = schema.parse(payload);
-      // Sent to the devices connected now and not kept: a device that connects later reads the lists.
-      if (type === 'conversation.output' || type === 'library.changed' || type === 'settings.changed' || type === 'device.remoteControlChanged') {
+      if (unkeptEvents.has(type)) {
         const seq = currentSeq();
-        for (const listener of listeners) listener({ seq, type, payload: checked,
-          ...(type === 'conversation.output' && conversationId !== null ? { conversationId } : {}) });
+        for (const listener of listeners) listener({ seq, type, payload: checked, ...(conversationId !== null ? { conversationId } : {}) });
         return seq;
       }
       return store.transaction(() => {

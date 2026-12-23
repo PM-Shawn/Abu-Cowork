@@ -302,7 +302,7 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
       VALUES (?,?,'cloud',${DATA_EPOCH_SQL},?,?,?,?,?,?,'queued',?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,location='cloud',
       location_epoch=excluded.location_epoch,device_id=NULL,
       origin_device_id=excluded.origin_device_id,origin_path=excluded.origin_path,workspace_kind=excluded.workspace_kind,workspace_id=excluded.workspace_id,
-      permission_mode=excluded.permission_mode,model=excluded.model,updated_at=excluded.updated_at`)
+      permission_mode=excluded.permission_mode,model=excluded.model,context_usage=NULL,updated_at=excluded.updated_at`)
       .run(id, meta.title, device.deviceId, origin.path ?? null, uploadId ? 'upload' : 'empty', uploadId ?? id, packet.permissionMode, JSON.stringify(model), meta.createdAt, store.now());
     store.db.prepare('DELETE FROM conversation_mirrors WHERE conversation_id=?').run(id);
     increaseRevision(store, id, device.deviceId);

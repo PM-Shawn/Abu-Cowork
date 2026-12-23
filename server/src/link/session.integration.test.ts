@@ -250,6 +250,30 @@ describe('server sessions', () => {
       expect(received.map((event) => (event.payload as { deviceId: string }).deviceId)).toEqual(['m2', 'm3']);
     });
 
+    it('hands over the events the server does not keep, between kept ones', async () => {
+      const received: CloudEvent[] = [];
+      const done = Promise.withResolvers<void>();
+      const phone = (deviceId: string) => services.events.publishEvent('pair.mobileRegistered', null, { deviceId, name: 'Phone', model: 'iPhone' });
+      await (await connected(pair())).subscribe(null, (event) => {
+        received.push(event);
+        if ((event.payload as { deviceId?: string }).deviceId === 'last') done.resolve();
+      });
+      phone('first');
+      for (const tokensUsed of [10, 20]) {
+        services.events.publishEvent('conversation.usage', 'c1', { conversationId: 'c1', usage: {
+          percent: 1, tokensUsed, tokensMax: 1000, messageCountAtPublish: 1,
+          breakdown: { version: 1, systemPrompt: tokensUsed, tools: 0, mcp: 0, skills: 0, conversation: 0 },
+        } });
+      }
+      services.events.publishEvent('settings.changed', null, { cursor: 4 });
+      services.events.publishEvent('device.remoteControlChanged', null, { deviceId: 'd2', remoteControl: 'offline' });
+      phone('last');
+      await within(done.promise, 10_000, 'the last event');
+      expect(received.map(event => event.type)).toEqual([
+        'pair.mobileRegistered', 'conversation.usage', 'conversation.usage', 'settings.changed', 'device.remoteControlChanged', 'pair.mobileRegistered',
+      ]);
+    });
+
     it('sends update, low storage and failed automatic backup events to desktops only, kept and live', async () => {
       const office = pair();
       const key = generateEd25519();

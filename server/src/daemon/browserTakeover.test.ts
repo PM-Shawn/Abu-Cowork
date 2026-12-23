@@ -9,6 +9,7 @@ import * as workerProcess from './workerProcess';
 import { join } from 'node:path';
 import { createEventLog } from '../link/events';
 import { MethodRouter, type MethodContext } from '../link/session';
+import { setSetting } from '../store/settings';
 import type { Store } from '../store/store';
 import * as storeModule from '../store/store';
 import { BrowserRelogin, registerBrowserReloginMethods, SIGN_IN_SESSION_MS } from './browserRelogin';
@@ -98,7 +99,7 @@ async function waitingBrowserService(test: (fixture: BrowserFixture) => Promise<
     async restart() { await service.halt(); service = await start(); },
     enqueue(conversationId) {
       store.db.prepare(`INSERT INTO conversations (id,title,location,status,permission_mode,model,created_at,updated_at)
-        VALUES (?,?,'cloud','idle','standard','{}',0,0)`).run(conversationId, conversationId);
+        VALUES (?,?,'cloud','idle','standard',?,0,0)`).run(conversationId, conversationId, JSON.stringify({ providerId: 'service', modelId: 'model' }));
       return service.enqueue({ conversationId, source: 'user', message: conversationId, hidden: false });
     },
     enterLogin: worker => worker.request('wait.enter', { kind: 'login', toolUseId: 'signin',
@@ -402,6 +403,34 @@ it('sends changed website permissions to the running worker and to the worker wa
     expect(workers[0].settings).toHaveBeenCalledTimes(3);
     declineLogin();
     await waiting;
+  }));
+
+it('sends a changed permission mode to the worker of its conversation once, and to no other', () =>
+  waitingBrowserService(async ({ store, service, workers, enqueue }) => {
+    setSetting(store, 'concurrency', '2');
+    enqueue('a');
+    enqueue('b');
+    await vi.waitUntil(() => workers[1]);
+    await Promise.all(workers.map(worker => worker.started));
+    service.configure({ conversationId: 'a', permissionMode: 'autonomous' });
+    await service.syncPermissionMode('a');
+    await service.syncPermissionMode('a');
+    expect(workers[0].settings.mock.calls.slice(1)).toEqual([[{ revision: 2, settings: { permissionMode: 'autonomous' } }]]);
+    expect(workers[1].settings).toHaveBeenCalledTimes(1);
+  }, 16 * 2 ** 30));
+
+it('stops a running worker that refuses a changed permission mode, and continues the task on a new worker', () =>
+  waitingBrowserService(async ({ service, workers, enqueue }) => {
+    const a = enqueue('a');
+    await vi.waitUntil(() => workers[0]);
+    await workers[0].started;
+    workers[0].refuseSettings = true;
+    service.configure({ conversationId: 'a', permissionMode: 'smart' });
+    await service.syncPermissionMode('a');
+    expect(workers[0].alive).toBe(false);
+    await vi.waitUntil(() => workers[1]);
+    await workers[1].started;
+    expect(service.run(a)).toMatchObject({ state: 'running', error: null });
   }));
 
 it('keeps the saved permissions when a running worker refuses them, and continues the task on a new worker', () =>

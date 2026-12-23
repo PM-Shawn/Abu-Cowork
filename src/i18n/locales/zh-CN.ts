@@ -3941,6 +3941,8 @@ const zhCN: TranslationDict = {
     workspaceUnreadable: '任务文件夹里有无法读取的内容。',
     runFailedNoModelConfigured: '云端还没有可用的模型，这次没有运行。请在电脑上选择一个模型，设置会自动带到云端。',
     noModelConfiguredToSend: '电脑上还没有选择模型，先在电脑上选好模型再发送',
+    modelNotInCloud: '云端还不能使用这个模型。请换一个模型，或稍后再选。',
+    settingsAfterSend: '任务发送到云端以后才能更换',
     runFailedEventTooLarge: '这次事件带来的数据太多，没有运行。请让发送方只发送任务需要的内容。',
     runFailedEventQueueFull: '等待上一次运行结束的事件太多，这次事件没有运行。',
     runFailedWatchPermissionDenied: '服务器没有读取这个文件夹的权限，已停止监听。请在服务器上检查文件夹权限，再暂停并重新开启这个触发器。',

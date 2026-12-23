@@ -1,4 +1,4 @@
-import { ALPN, checkCompatibility, decodeLine, encodeLine, methods, MIRROR_REQUEST_BYTES, ProtocolError, RpcErrorCode, type RpcMethod } from '@abu/protocol';
+import { ALPN, checkCompatibility, decodeLine, encodeLine, methods, MIRROR_REQUEST_BYTES, ProtocolError, RpcErrorCode, unkeptEvents, type RpcMethod } from '@abu/protocol';
 import { visit } from 'jsonc-parser';
 import type { LinkConnection, LinkEndpoint } from '@abu/link-native';
 import type { z } from 'zod';
@@ -656,11 +656,8 @@ export class Session {
         if (this.viewing?.active() && this.viewing.id === event.conversationId) this.output.send(eventLine(event));
         return;
       }
-      if (event.type === 'library.changed' || event.type === 'settings.changed') {
-        if (this.device.type === 'desktop') void this.write(eventLine(event));
-        return;
-      }
-      if (event.type === 'device.remoteControlChanged') {
+      if ((event.type === 'library.changed' || event.type === 'settings.changed') && this.device.type !== 'desktop') return;
+      if (unkeptEvents.has(event.type)) {
         void this.write(eventLine(event));
         return;
       }

@@ -185,7 +185,7 @@ describe('browser actions during a history lookup and dialog shutdown', () => {
     const config = createBrowserPermissionConfig();
     config.defaults.browse = 'allow';
     const options = { environmentId: 'env', conversationId: 'conversation', runId: 'run', signal, daemon, notifyFailure(error: unknown) { throw error; } };
-    const host = await createNodeBrowserHost({ ...options, mode: 'standard', ceiling: null, config: () => config,
+    const host = await createNodeBrowserHost({ ...options, mode: () => 'standard', ceiling: null, config: () => config,
       env: createEnvFiles(daemon), takeover: createBrowserTakeover(daemon, signal) });
     async function execute(action: string, withUrl = false) {
       try {
@@ -551,7 +551,7 @@ describe('cloud browser input in Chromium', () => {
     const config = createBrowserPermissionConfig();
     const signal = new AbortController().signal;
     const host = await createNodeBrowserHost({ environmentId: 'env', conversationId: 'conversation', runId: 'run',
-      mode: 'standard', ceiling: null, signal, config: () => config, daemon, env: createEnvFiles(daemon),
+      mode: () => 'standard', ceiling: null, signal, config: () => config, daemon, env: createEnvFiles(daemon),
       takeover: createBrowserTakeover(daemon, signal), notifyFailure(error) { throw error; } });
     try {
       const toolName = 'abu-browser__' + action;

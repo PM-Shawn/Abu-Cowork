@@ -6,6 +6,7 @@ import type { SettingsState } from '@/stores/settingsStore';
 import { cancelStopAtStepBoundary, requestStopAtStepBoundary } from '@/core/agent/agentLoop';
 import { setSkillNamePolicy } from '@/core/skill/skillNamePolicy';
 import type { GoalState } from '@/core/goal/goalTypes';
+import type { PermissionMode } from '@/core/permissions/permissionMode';
 import type { SupportedLocale } from '@/i18n/types';
 import {
   parseDaemonNotification, parseWorkerParams, parseWorkerResult, workerInboundMessage, WORKER_ERROR_CODES, WORKER_EXIT_CODES,
@@ -19,7 +20,7 @@ import { createNodeSecretRedactor } from './hosts/nodeSecretRedactor';
 import { WorkerOutput } from './hosts/liveOutput';
 import { ENV_WORKSPACE } from './hosts/envFiles';
 import { runWorkerAttempt, type WorkerOutcome } from './hosts/workerRuntimeHost';
-import { takeTaskSettings } from './taskSettings';
+import { takePermissionMode, takeTaskSettings } from './taskSettings';
 import { createBrowserTakeover } from './hosts/browserTakeover';
 import { signInBrowser, signInFailureText } from './hosts/browserSignIn';
 import { RpcErrorCode } from '@abu/protocol';
@@ -68,6 +69,7 @@ let latestGoalUpdate: { goalState: GoalState | null } | undefined;
 let current: SettingsState | undefined;
 let locale: SupportedLocale | undefined;
 let start: WorkerStartParams | undefined;
+let permissionMode: PermissionMode | undefined;
 let output: WorkerOutput | undefined;
 let settled = false;
 let terminating = false;
@@ -114,6 +116,7 @@ async function settle(outcome: WorkerOutcome): Promise<void> {
   await daemon.request('run.settled', {
     ...(outcome.generatedTitle && { generatedTitle: outcome.generatedTitle }),
     ...(outcome.proposal && { proposal: outcome.proposal }),
+    ...(outcome.compaction && { compaction: outcome.compaction }),
     stopReason: outcome.stopReason, roundsUsed: outcome.roundsUsed, ...(outcome.error ? { error: redactor.text(outcome.error) } : {}),
   });
   settled = true;
@@ -124,7 +127,7 @@ async function execute(params: WorkerStartParams, output: WorkerOutput): Promise
   await fs.mkdir(directories.tempDir, { recursive: true });
   const outcome = await runWorkerAttempt({
     start: params, output, settings, locale: locale!, directories, daemon, redactor, signal: lifetime.signal, log,
-    handoffRequested: () => handoffRequested, browserTakeover,
+    handoffRequested: () => handoffRequested, permissionMode: () => permissionMode!, browserTakeover,
     onGoalUpdate: (listener) => {
       goalListeners.add(listener);
       if (latestGoalUpdate) listener(latestGoalUpdate.goalState);
@@ -144,11 +147,14 @@ async function dispatch(method: string, raw: unknown): Promise<unknown> {
   switch (method) {
     case 'worker.settings':
       applySettings(params.revision as number, params.settings as Record<string, unknown>);
+      // `worker.start` names the conversation's permission mode; settings that come after it can change that mode.
+      if (start) permissionMode = takePermissionMode(params.settings as Record<string, unknown>) ?? permissionMode;
       return { ok: true };
     case 'worker.start': {
       if (start || signingIn) throw new RpcError(-32602, 'This worker already accepted its work');
       if (!current) throw new RpcError(-32602, 'Settings must arrive before the run starts');
       start = params as unknown as WorkerStartParams;
+      permissionMode = start.permissionMode;
       output = new WorkerOutput(start.conversationId, start.runId, event => daemon.notify('run.output', event));
       execution = execute(start, output).then(undefined, (error: unknown) => log('[worker] run could not settle', error));
       void execution.then(() => {

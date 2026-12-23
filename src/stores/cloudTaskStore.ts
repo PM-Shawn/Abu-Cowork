@@ -65,6 +65,8 @@ export interface CloudConversationState {
   pendingResponse?: 'busy' | 'handled' | 'offline';
   /** Why the last run failed, as the server named it; only on a failed conversation. */
   reason?: RunFailureReason;
+  /** The last run is a `/compact`, and how it stands. */
+  compaction?: ListedConversations[number]['compaction'];
   serverId?: string;
   listRevision?: number;
   listOrigin?: CloudListOrigin;
@@ -77,7 +79,14 @@ export interface CloudGoal {
   activation: GoalActivation | null;
 }
 
-export type CloudListEvent = CloudRunEvent | { conversationId: string; goal: CloudGoal | null };
+/** The model the next run of a cloud conversation takes and the permission mode it works under now, as the server holds them. */
+export type CloudTaskSettings = Pick<ListedConversations[number], 'model' | 'permissionMode'>;
+
+/** What the last model request of a cloud conversation took of the context window. */
+export type CloudContextUsage = NonNullable<ListedConversations[number]['contextUsage']>;
+
+export type CloudListEvent = CloudRunEvent | { conversationId: string; goal: CloudGoal | null }
+  | { conversationId: string; settings: CloudTaskSettings } | { conversationId: string; usage: CloudContextUsage };
 
 /** What a cloud task needs to be sent again after a failed attempt. */
 export interface CloudSendRequest {
@@ -191,6 +200,12 @@ interface CloudTaskState {
   conversations: Record<string, CloudConversationState>;
   /** Server conversation id → its goal (`conversations.list`, `goal.changed`). */
   goals: Record<string, CloudGoal>;
+  /** Server conversation id → its model and permission mode (`conversations.list`, `conversation.settings`). */
+  settings: Record<string, CloudTaskSettings>;
+  /** Server conversation id → its context use (`conversations.list`, `conversation.usage`). */
+  contextUsage: Record<string, CloudContextUsage>;
+  /** Server conversation ids whose changed model or permission mode this computer is sending. */
+  savingSettings: Record<string, true>;
   /** Local conversation id → its send in progress. */
   sends: Record<string, CloudSendState>;
   followUps: Record<string, Record<string, CloudSendState>>;
@@ -225,6 +240,7 @@ export interface CloudRunEvent {
   pendingRevision?: number;
   pendingDetail?: Record<string, unknown>;
   reason?: RunFailureReason;
+  compaction?: CloudConversationState['compaction'];
 }
 
 /**
@@ -237,11 +253,17 @@ function observeRun(history: CloudTaskState['runHistory'], item: CloudConversati
   const ended = status === 'finished' || status === 'stopped' || status === 'failed';
   const known = previous && previous.serverId === serverId
     && (!dataEpoch || !previous.dataEpoch || dataEpoch === previous.dataEpoch);
-  if ((!live && item.location !== 'cloud') || (ended && !known)) delete history[id];
+  // A compaction is no turn: its end is nothing to read, and an end that was not read yet stays so.
+  if (item.compaction && known && previous.unread) return;
+  if ((!live && item.location !== 'cloud') || (ended && (!known || item.compaction))) delete history[id];
   else history[id] = { serverId, dataEpoch: dataEpoch ?? (known ? previous.dataEpoch : undefined), unread: ended };
 }
 
-function listedConversation({ goal: _goal, pending, ...item }: ListedConversations[number], snapshot?: CloudSnapshot, dataEpoch = snapshot?.dataEpoch): CloudConversationState {
+function listedSettings({ model, permissionMode }: ListedConversations[number]): CloudTaskSettings | undefined {
+  return model || permissionMode ? { model, permissionMode } : undefined;
+}
+
+function listedConversation({ goal: _goal, model: _model, permissionMode: _permissionMode, contextUsage: _usage, pending, ...item }: ListedConversations[number],snapshot?: CloudSnapshot, dataEpoch = snapshot?.dataEpoch): CloudConversationState {
   return {
     ...item, serverId: snapshot?.server?.serverId, listRevision: snapshot?.revision,
     listOrigin: snapshot?.server && dataEpoch ? { serverId: snapshot.server.serverId, deviceId: snapshot.server.deviceId, dataEpoch } : undefined,
@@ -277,6 +299,7 @@ function applyEvent(previous: CloudConversationState | undefined, event: CloudRu
     pendingRevision: waiting ? event.pendingRevision : undefined,
     pendingDetail: waiting ? event.pendingDetail : undefined,
     reason: event.state === 'failed' ? event.reason : undefined,
+    compaction: event.compaction,
   };
   if (!sameWait(previous, item)) item.pendingResponse = undefined;
   return item;
@@ -302,6 +325,9 @@ interface CloudTaskActions {
   markRunRead: (cloudId: string) => void;
   setPendingResponse: (item: CloudConversationState, response: CloudConversationState['pendingResponse']) => boolean;
   applyGoal: (conversationId: string, goal: CloudGoal | null) => void;
+  applySettings: (conversationId: string, settings: CloudTaskSettings) => void;
+  setSavingSettings: (conversationId: string, saving: boolean) => void;
+  applyContextUsage: (conversationId: string, usage: CloudContextUsage) => void;
   /** The computer `deviceId` of the server `serverId` takes remote control now as `remoteControl` says, for each of its conversations. */
   applyRemoteControl: (deviceId: string, remoteControl: NonNullable<CloudConversationState['remoteControl']>, serverId: string | undefined) => void;
   setSend: (localId: string, send: CloudSendState | null) => void;
@@ -340,6 +366,9 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
       runHistory: {},
       conversations: {},
       goals: {},
+      settings: {},
+      savingSettings: {},
+      contextUsage: {},
       sends: {},
       followUps: {},
       needsFolder: {},
@@ -366,15 +395,28 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
         const next: Record<string, CloudConversationState> = {};
         const serverId = snapshot?.server?.serverId;
         const goals: Record<string, CloudGoal> = {};
+        const settings: Record<string, CloudTaskSettings> = {};
+        const contextUsage: Record<string, CloudContextUsage> = {};
         for (const item of items) {
           next[item.id] = listedConversation(item, snapshot, dataEpoch);
           if (item.goal) goals[item.id] = item.goal;
+          const listed = listedSettings(item);
+          if (listed) settings[item.id] = listed;
+          if (item.contextUsage) contextUsage[item.id] = item.contextUsage;
         }
         // Publish only the final state so an older list cannot reopen a dialog or lose an in-flight answer.
         for (const event of events) {
           if ('goal' in event) {
             if (event.goal) goals[event.conversationId] = event.goal;
             else delete goals[event.conversationId];
+            continue;
+          }
+          if ('settings' in event) {
+            settings[event.conversationId] = event.settings;
+            continue;
+          }
+          if ('usage' in event) {
+            contextUsage[event.conversationId] = event.usage;
             continue;
           }
           next[event.conversationId] = applyEvent(next[event.conversationId], event, serverId);
@@ -386,7 +428,7 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
         }
         const server = snapshot?.server;
         const listedUnder = server && dataEpoch !== undefined ? { serverId: server.serverId, deviceId: server.deviceId, dataEpoch } : undefined;
-        return { conversations: next, goals, runHistory, deletedHere: {}, listedUnder };
+        return { conversations: next, goals, settings, contextUsage, runHistory, deletedHere: {}, listedUnder };
       }),
 
       setConversationMetadata: (entry, snapshot, latest, dataEpoch) => set((state) => {
@@ -397,7 +439,14 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
         preserveResponse(previous, item);
         const runHistory = { ...state.runHistory };
         observeRun(runHistory, item, dataEpoch, !!latest);
-        return { conversations: { ...state.conversations, [entry.id]: item }, runHistory };
+        // What is known already is as new as this list, or newer: each change comes as an event.
+        const settings = state.settings[entry.id] ?? listedSettings(entry);
+        const contextUsage = state.contextUsage[entry.id] ?? entry.contextUsage;
+        return {
+          conversations: { ...state.conversations, [entry.id]: item }, runHistory,
+          ...(contextUsage && { contextUsage: { ...state.contextUsage, [entry.id]: contextUsage } }),
+          ...(settings && { settings: { ...state.settings, [entry.id]: settings } }),
+        };
       }),
 
       forgetConversation: (cloudId, options) => set((state) => {
@@ -407,7 +456,11 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
         const goals = { ...state.goals };
         delete conversations[cloudId];
         delete goals[cloudId];
-        return { conversations, goals, runHistory, deletedHere: options?.deletedHere ? { ...state.deletedHere, [cloudId]: true } : state.deletedHere };
+        const settings = { ...state.settings };
+        delete settings[cloudId];
+        const contextUsage = { ...state.contextUsage };
+        delete contextUsage[cloudId];
+        return { conversations, goals, settings, contextUsage, runHistory, deletedHere: options?.deletedHere ? { ...state.deletedHere, [cloudId]: true } : state.deletedHere };
       }),
 
       forgetLocal: (localId) => set((state) => {
@@ -429,6 +482,17 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
         if (goal) goals[conversationId] = goal;
         else delete goals[conversationId];
         return { goals };
+      }),
+
+      applySettings: (conversationId, settings) => set((state) => ({ settings: { ...state.settings, [conversationId]: settings } })),
+
+      applyContextUsage: (conversationId, usage) => set((state) => ({ contextUsage: { ...state.contextUsage, [conversationId]: usage } })),
+
+      setSavingSettings: (conversationId, saving) => set((state) => {
+        const savingSettings = { ...state.savingSettings };
+        if (saving) savingSettings[conversationId] = true;
+        else delete savingSettings[conversationId];
+        return { savingSettings };
       }),
 
       applyRemoteControl: (deviceId, remoteControl, serverId) => set(({ conversations }) => {

@@ -7,7 +7,7 @@ import { CLOUD_ATTACHMENT_DIR, CLOUD_WORKSPACE, isAttachmentName, messageWithAtt
 import { requestDigest } from '../link/idempotency';
 import type { MethodRouter, SessionRegistry } from '../link/session';
 import { RetryableRpcFailure, RpcFailure } from '../link/rpcFailure';
-import { DATA_EPOCH_SQL } from '../store/settings';
+import { DATA_EPOCH_SQL, getSetting } from '../store/settings';
 import type { Store } from '../store/store';
 import { environmentId, isReservedEnvironmentId, type Workspace } from '../env/driver';
 import { inFolder } from './heldFolder';
@@ -22,6 +22,7 @@ import { makeDirectory } from './runState';
 type WorkspaceKind = Workspace['kind'];
 type CreateParams = z.output<(typeof methods)['tasks.create']['params']>;
 type SendParams = z.output<(typeof methods)['tasks.send']['params']>;
+type CompactParams = z.output<(typeof methods)['tasks.compact']['params']>;
 type ConversationItem = z.input<(typeof methods)['conversations.list']['result']>['items'][number];
 
 /** Rejects a conversation or workspace id in a namespace of environments that belong to no conversation. */
@@ -254,6 +255,21 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
       return { ok: true as const };
     },
 
+    /** `/compact`: a run of the conversation that summarizes it. Refused while the conversation has a run or queued messages. */
+    compact(deviceId: string, { conversationId, dataEpoch }: CompactParams): { runId: string } {
+      if (dataEpoch !== getSetting(store, 'dataEpoch')) throw new RpcFailure(RpcErrorCode.invalidParams, 'Compaction data epoch changed');
+      return { runId: runs().enqueue({ conversationId, source: 'user', message: '/compact', hidden: true, compaction: true, createdByDeviceId: deviceId }, () => {
+        const row = store.db.prepare("SELECT permission_mode, model FROM conversations WHERE id = ? AND location = 'cloud' AND deleted_at IS NULL")
+          .get(conversationId) as { permission_mode: string | null; model: string | null } | undefined;
+        // A conversation a computer gave back to the cloud has no run settings: it takes those a new task gets.
+        const needs = { permissionMode: !row?.permission_mode, model: !row?.model };
+        if (!row || !(needs.permissionMode || needs.model)) return;
+        const defaults = runs().defaultRunSettings(needs);
+        store.db.prepare('UPDATE conversations SET permission_mode=COALESCE(permission_mode,?),model=COALESCE(model,?) WHERE id=?')
+          .run(defaults?.permissionMode ?? null, defaults?.model ?? null, conversationId);
+      }) };
+    },
+
     list(): ConversationItem[] {
       const rows = store.db.prepare(`SELECT c.*,revision.value AS location_revision,d.name AS device_name,m.received_lines,
         c.location_epoch IS ${DATA_EPOCH_SQL} AS location_current
@@ -263,16 +279,21 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
         id: string; title: string; location: 'cloud' | 'device'; device_id: string | null; status: string; updated_at: number; content_revision: number;
         workspace_kind: WorkspaceKind | null; workspace_id: string | null; origin_device_id: string | null; origin_path: string | null; write_back_pending: number;
         location_revision: string | null; device_name: string | null; received_lines: number | null; location_current: number;
+        model: string | null; permission_mode: string | null; context_usage: string | null;
       }>;
       const positions = new Map(queuePositions(store).map((entry) => [entry.conversationId, entry.position]));
       const waitingRun = store.db.prepare("SELECT id FROM runs WHERE conversation_id = ? AND state = 'waiting'");
       // Runs are numbered as they are created; an end time can go back with the server clock.
-      const lastRun = store.db.prepare('SELECT id, state, error FROM runs WHERE conversation_id = ? ORDER BY rowid DESC LIMIT 1');
+      const lastRun = store.db.prepare('SELECT id, state, error, compaction FROM runs WHERE conversation_id = ? ORDER BY rowid DESC LIMIT 1');
       const activeRun = store.db.prepare(`SELECT id FROM runs WHERE conversation_id = ? AND state IN ('queued', 'running', 'waiting', 'retrying')
         ORDER BY rowid DESC LIMIT 1`);
       const activeRunId = (conversationId: string) => {
         const run = activeRun.get(conversationId) as { id: string } | undefined;
         return run && { runId: run.id };
+      };
+      const compaction = (conversationId: string): Pick<ConversationItem, 'compaction'> => {
+        const run = lastRun.get(conversationId) as { id: string; compaction: NonNullable<ConversationItem['compaction']>['state'] | null } | undefined;
+        return run?.compaction ? { compaction: { runId: run.id, state: run.compaction } } : {};
       };
       const failureReason = (conversationId: string) => {
         const run = lastRun.get(conversationId) as { id: string; state: string; error: string | null } | undefined;
@@ -297,7 +318,7 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
           updatedAt: row.updated_at,
           contentRevision: row.content_revision,
           // The same values as the `run.state` event of the run.
-          ...(row.location === 'cloud' ? activeRunId(row.id) : {}),
+          ...(row.location === 'cloud' ? { ...activeRunId(row.id), ...compaction(row.id) } : {}),
           ...(row.location === 'cloud' && row.status === 'queued' ? { queuePosition: positions.get(row.id) } : {}),
           ...(row.location === 'cloud' && row.status === 'waiting'
             ? currentWait(store, (waitingRun.get(row.id) as { id: string }).id) : {}),
@@ -309,6 +330,9 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
           ...(row.location === 'cloud' ? { writeBackPending: row.write_back_pending === 1 } : {}),
           // The same goal as the last `goal.changed` of the conversation.
           ...(goal ? { goal } : {}),
+          ...(row.location === 'cloud' && row.model ? { model: JSON.parse(row.model) as ConversationItem['model'] } : {}),
+          ...(row.location === 'cloud' && row.permission_mode ? { permissionMode: row.permission_mode as ConversationItem['permissionMode'] } : {}),
+          ...(row.location === 'cloud' && row.context_usage ? { contextUsage: JSON.parse(row.context_usage) as ConversationItem['contextUsage'] } : {}),
         };
       });
     },
@@ -331,6 +355,7 @@ export type Tasks = ReturnType<typeof createTasks>;
 export function registerTaskMethods(router: MethodRouter, tasks: Tasks): void {
   router.register('tasks.create', (params, context) => tasks.create(context.device.deviceId, params));
   router.register('tasks.send', (params, context) => tasks.send(context.device.deviceId, params));
+  router.register('tasks.compact', (params, context) => tasks.compact(context.device.deviceId, params));
   router.register('conversations.list', ({ deletedSince }) => ({ items: tasks.list(), ...tasks.deleted(deletedSince) }));
 }
 

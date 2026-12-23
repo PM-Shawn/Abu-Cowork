@@ -1,6 +1,7 @@
 import { useContext, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { CloudConnectionContext } from '@/hooks/useCloudConnection';
-import { useCloudTaskStore } from '@/stores/cloudTaskStore';
+import type { CloudSnapshot } from '@/core/cloud/connection';
+import { useCloudTaskStore, type CloudConversationState } from '@/stores/cloudTaskStore';
 
 const STOP_RESEND_MS = 8000;
 
@@ -13,15 +14,20 @@ export function useIsCloudTurnActive(cloudId: string | undefined, loopId: string
   });
 }
 
+/** Whether the current connection has read the conversation, which a change of it on the server needs. */
+export function readOnConnection(listed: CloudConversationState | undefined, snapshot: CloudSnapshot): boolean {
+  const { server } = snapshot;
+  const origin = listed?.listOrigin;
+  return snapshot.status === 'connected' && !!server && listed?.listRevision === snapshot.revision && listed.serverId === server.serverId
+    && (!origin || (origin.deviceId === server.deviceId && (!snapshot.dataEpoch || origin.dataEpoch === snapshot.dataEpoch)));
+}
+
 /** Stopping the run of a cloud conversation: one request at a time, sent again on demand when no answer came. */
 export function useCloudStop(cloudId: string | undefined) {
   const cloud = useContext(CloudConnectionContext);
   const snapshot = useSyncExternalStore(cloud.subscribe, cloud.getSnapshot);
   const listed = useCloudTaskStore((s) => cloudId ? s.conversations[cloudId] : undefined);
-  const origin = listed?.listOrigin;
-  const offline = !!cloudId && (snapshot.status !== 'connected' || listed?.listRevision !== snapshot.revision
-    || !snapshot.server || listed.serverId !== snapshot.server.serverId
-    || !!(origin && (origin.deviceId !== snapshot.server.deviceId || (snapshot.dataEpoch && origin.dataEpoch !== snapshot.dataEpoch))));
+  const offline = !!cloudId && !readOnConnection(listed, snapshot);
   const request = useRef<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [retry, setRetry] = useState(false);

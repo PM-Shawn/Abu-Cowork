@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { watchResult } from './liveOutput.ts';
 import { recallLimits, searchLimits } from './toolLimits.ts';
 import { ack, base64, empty, id, jsonObject, jsonValue, sha256, uint } from './methods/common.ts';
-import { generatedTitle, goalState, handoffQueuedInput, permissionMode, proposalSignal, taskEvents } from './methods/tasks.ts';
+import { compactionOutcome, contextUsage, generatedTitle, goalState, handoffQueuedInput, permissionMode, proposalSignal, taskEvents } from './methods/tasks.ts';
 import { adminMethods } from './methods/admin.ts';
 import { ProtocolError } from './errors.ts';
 import { localStepFields, localStepResult } from './methods/handoff.ts';
@@ -64,6 +64,8 @@ const startParams = z.strictObject({
   mode: z.enum(['new', 'resume']),
   history: z.strictObject({ source: z.literal('ledger'), ledgerWatermark: uint }),
   message: z.string().min(1).optional(),
+  /** The run compacts the conversation and takes no message. */
+  compaction: z.literal(true).optional(),
   /** The id of the opening user message: a transferred queued input keeps the id the computer gave it. */
   clientMessageId: id.optional(),
   hidden: z.boolean().default(false),
@@ -81,8 +83,8 @@ const startParams = z.strictObject({
   envId: id,
   deviceTools: z.array(deviceTool),
   serverTools: z.array(serverTool),
-}).refine(({ mode, message }) => mode === 'resume' || message !== undefined, {
-  message: 'A new run carries its opening message',
+}).refine(({ mode, message, compaction }) => mode === 'resume' ? !compaction : (message !== undefined) !== Boolean(compaction), {
+  message: 'A new run carries its opening message, and a compaction is a new run without one',
 });
 
 const fileParams = z.discriminatedUnion('op', [
@@ -275,7 +277,7 @@ export const daemonMethods = {
   },
   'run.settled': {
     params: z.strictObject({ stopReason, roundsUsed: uint, error: z.string().optional(),
-      generatedTitle: generatedTitle.optional(), proposal: proposalSignal.optional() }),
+      generatedTitle: generatedTitle.optional(), proposal: proposalSignal.optional(), compaction: compactionOutcome.optional() }),
     result: ack,
   },
   // A `manage_goal` call of the run's model. The daemon owns the goal: it applies the call
@@ -293,6 +295,8 @@ export const workerNotifications = {
   'run.lines': taskEvents['conversation.lines'].extend({ lines: taskEvents['conversation.lines'].shape.lines.min(1) }),
   // Whether an expert is at work. One that only waits for the person at a page is not.
   'run.experts': z.strictObject({ working: z.boolean() }),
+  // What the request the run is making takes of the model's context window.
+  'run.usage': z.strictObject({ usage: contextUsage }),
 };
 
 /** Notifications the daemon sends to a worker. */

@@ -41,7 +41,7 @@ export async function signInBrowser(options: {
   const { daemon, sessionId, signal } = options;
   const browser = await (await import('./cloudBrowserTools')).createCloudBrowserTools({
     daemon, env: createEnvFiles(daemon), runId: sessionId, conversationId: sessionId, environmentId: sessionId,
-    config: options.config, mode: 'standard', ceiling: null, signal, takeover: options.takeover,
+    config: options.config, mode: () => 'standard', ceiling: null, signal, takeover: options.takeover,
     // A failure of the browser ends the calls below with it; what it says is not written anywhere.
     notifyFailure: () => {},
   });

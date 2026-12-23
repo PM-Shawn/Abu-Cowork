@@ -20,6 +20,7 @@ const startFile = z.strictObject({
   hidden: z.boolean(),
   queuedInput: methods['tasks.stop'].result.shape.queuedInputs.unwrap().element.pick({ id: true, timestamp: true }).optional(),
   goal: startFields.goal,
+  compaction: startFields.compaction,
 });
 export type StartFile = z.output<typeof startFile>;
 

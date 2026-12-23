@@ -460,7 +460,7 @@ export class ServerGoals {
       || current.retry?.at !== expected.retry?.at || current.retry?.attempt !== expected.retry?.attempt
       || !this.inCloud(id) || this.host.isMoving(id) || this.host.hasActiveRun(id)) return;
     const last = this.store.db.prepare(`SELECT goal_id,goal_revision,stop_at_step_boundary FROM runs
-      WHERE conversation_id=? ORDER BY rowid DESC LIMIT 1`).get(id);
+      WHERE conversation_id=? AND compaction IS NULL ORDER BY rowid DESC LIMIT 1`).get(id);
     const stopped = Boolean(last?.stop_at_step_boundary && last.goal_id === current.goalId
       && (current.armedRevision === undefined || Number(last.goal_revision) >= current.armedRevision));
     const goal = readGoal(this.store, id);

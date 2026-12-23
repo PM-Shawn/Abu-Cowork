@@ -183,6 +183,10 @@ describe('Cloud sidebar waiting and queued states', () => {
     expect(screen.getByText('排队中')).toBeInTheDocument();
     expect(screen.getByText('排队中').closest('.bg-surface')?.closest('[aria-current]')).toHaveClass('bg-fill-selected');
     expect(screen.getByRole('button', { name: '本机任务' })).toHaveTextContent(/^本机任务$/);
+    for (const state of ['queued', 'running'] as const) {
+      act(() => useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', runId: 'c', state, compaction: { runId: 'c', state: 'running' } }));
+      expect(screen.getByRole('button', { name: '生成周报' })).toHaveTextContent(/^生成周报$/);
+    }
   });
 
   it('lists waiting conversations under 等你处理 by their own titles, and drops the group once none waits', () => {

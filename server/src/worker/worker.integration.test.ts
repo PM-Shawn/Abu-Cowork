@@ -523,6 +523,66 @@ describe('worker', () => {
     expect(JSON.stringify(attempt.received) + attempt.stderr()).not.toContain('worker-secret-marker');
   }, 20_000);
 
+  it('summarizes earlier steps when the context fills up, reads their files again and finishes the run', async () => {
+    const run = await fixture((call, index) => {
+      if (JSON.stringify(call.messages.at(-1)?.content).includes('Do not call any tools')) return 'SUMMARY_MARKER';
+      if (index > 1) return 'All done.';
+      return { calls: [{ id: `read-${index}`, name: 'read_file', input: { path: index ? 'second.txt' : 'first.txt' } }], inputTokens: index ? 58_000 : 20_000 };
+    });
+    const workspace = path.join(run.root, 'env', 'workspace');
+    const text = (marker: string) => Array.from({ length: 400 }, (_, line) => `${marker} line ${line} ${'words of the report '.repeat(5)}`).join('\n');
+    await fs.writeFile(path.join(workspace, 'first.txt'), text('FIRST_FILE'));
+    await fs.writeFile(path.join(workspace, 'second.txt'), text('SECOND_FILE'));
+    const attempt = await launch(run.options());
+    expect((await settle(attempt)).settled, attempt.stderr()).toMatchObject({ stopReason: 'completed' });
+    expect(run.model.calls).toHaveLength(4);
+    const lines = (requestsOf(attempt, 'run.lines') as Array<{ lines: Array<{ compactBoundary?: { status: string; restoredFiles?: Array<{ path: string; content: string }> } }> }>)
+      .flatMap(request => request.lines);
+    const marker = lines.find(line => line.compactBoundary)?.compactBoundary;
+    expect(marker?.status).toBe('done');
+    expect(marker?.restoredFiles?.map(file => file.path)).toContain('first.txt');
+    expect(JSON.stringify(run.model.calls[3].messages)).toContain('SUMMARY_MARKER');
+  }, 30_000);
+
+  it.each([
+    ['off', { type: 'disabled' }, undefined], ['low', { type: 'enabled' }, 'low'],
+    ['high', { type: 'enabled' }, 'high'], ['max', { type: 'enabled' }, 'max'],
+  ] as const)('sends the thinking strength %s the person set for the model', async (thinkingEffort, thinking, effort) => {
+    const run = await fixture(() => 'All done.', 'deepseek-flash');
+    const options = run.options();
+    const [provider] = options.settings.providers as Array<{ models: Array<Record<string, unknown>> }>;
+    provider.models[0].declaredCapabilities = { supportsTools: true, supportsReasoning: true, thinkingEffort };
+    expect((await settle(await launch(options))).settled).toMatchObject({ stopReason: 'completed' });
+    const request = run.model.calls[0] as unknown as Record<string, unknown>;
+    expect(request.thinking).toEqual(thinking);
+    expect(request.reasoning_effort).toBe(effort);
+  });
+
+  it('compacts a conversation on request with its own model, instructions and tools, and reads its files again', async () => {
+    const run = await fixture((call, index) => {
+      if (JSON.stringify(call.messages.at(-1)?.content).includes('Do not call any tools')) return 'SUMMARY_MARKER';
+      return index ? 'All done.' : { calls: [{ id: 'read-1', name: 'read_file', input: { path: 'report.txt' } }] };
+    });
+    await fs.writeFile(path.join(run.root, 'env', 'workspace', 'report.txt'), 'REPORT_CONTENT');
+    const first = run.options();
+    expect((await settle(await launch(first))).settled).toMatchObject({ stopReason: 'completed' });
+    run.store.saved = null;
+    const ledger = createConversationPaths(first.dataDir).messagesPath('conversation-1');
+    const attempt = await launch(run.options({ start: {
+      runId: 'run-2', message: undefined, hidden: true, compaction: true, history: { source: 'ledger', ledgerWatermark: (await fs.stat(ledger)).size },
+    } }));
+    expect((await settle(attempt)).settled, attempt.stderr()).toEqual({ stopReason: 'completed', roundsUsed: 0, compaction: 'done' });
+    expect(requestsOf(attempt, 'state.save')).toEqual([]);
+    const lines = (requestsOf(attempt, 'run.lines') as Array<{ lines: Array<{ compactBoundary?: { status: string; restoredFiles?: Array<{ path: string; content: string }> } }> }>)
+      .flatMap(request => request.lines);
+    expect(lines).toHaveLength(1);
+    expect(lines[0].compactBoundary).toMatchObject({ status: 'done', restoredFiles: [{ path: 'report.txt', content: expect.stringContaining('REPORT_CONTENT') }] });
+    const [question, , summary] = run.model.calls;
+    expect(summary.model).toBe(question.model);
+    expect(summary.tools).toEqual(question.tools);
+    expect(summary.messages[0]).toEqual(question.messages[0]);
+  }, 30_000);
+
   it('answers worker.watch before the daemon releases a pending save and then consumes the reply', async () => {
     const run = await fixture(() => 'Finished after save.');
     let watched = false;

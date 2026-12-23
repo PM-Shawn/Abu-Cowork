@@ -166,8 +166,9 @@ export function followLiveOutput(localId: string, id: string, snapshot: CloudSna
         }
         for (const [key, step] of steps) if (step.messageId && removed.has(step.messageId)) steps.delete(key);
       } else if (frame.m === 'step') {
-        const step = frame.a[2];
-        steps.set(step.id, { ...step, executionId: runId, toolInput: {}, detailBlocks: [] });
+        const { purpose, background, ...step } = frame.a[2];
+        steps.set(step.id, { ...step, executionId: runId, detailBlocks: [],
+          toolInput: { ...(purpose && { purpose }), ...(background && { background }) } });
       } else if (frame.m === 'setAgentStatus') {
         agent = { ...IDLE_AGENT_STATE, status: frame.a[1], retryInfo: frame.a[1] === 'rate-limited' ? agent?.retryInfo ?? null : null };
       } else if (frame.m === 'setRetryInfo') {

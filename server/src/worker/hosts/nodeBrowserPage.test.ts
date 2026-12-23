@@ -113,7 +113,7 @@ describe('top document navigation during approval', () => {
     const config = createBrowserPermissionConfig();
     config.defaults.browse = 'ask';
     const host = await createNodeBrowserHost({ environmentId: 'env', conversationId: 'conversation', runId: 'run',
-      mode: 'standard', ceiling: null, signal, config: () => config, daemon, env: createEnvFiles(daemon),
+      mode: () => 'standard', ceiling: null, signal, config: () => config, daemon, env: createEnvFiles(daemon),
       takeover: createBrowserTakeover(daemon, signal), notifyFailure(error) { throw error; } });
     async function approve(action: string) {
       const toolName = 'abu-browser__' + action;
@@ -590,7 +590,7 @@ describe('top document navigation during approval', () => {
     config.defaults.script = 'ask';
     const host = await createNodeBrowserHost({
       environmentId: 'env', conversationId: 'conversation', runId: 'run',
-      mode: 'standard', ceiling: null, signal, config: () => config, daemon, env: createEnvFiles(daemon),
+      mode: () => 'standard', ceiling: null, signal, config: () => config, daemon, env: createEnvFiles(daemon),
       takeover: createBrowserTakeover(daemon, signal), notifyFailure(error) { throw error; },
     });
     try {
@@ -714,7 +714,7 @@ describe('top document navigation during approval', () => {
     config.defaults.script = 'ask';
     const host = await createNodeBrowserHost({
       environmentId: 'env', conversationId: 'conversation', runId: 'run',
-      mode: 'standard', ceiling: null, signal, config: () => config, daemon, env: createEnvFiles(daemon),
+      mode: () => 'standard', ceiling: null, signal, config: () => config, daemon, env: createEnvFiles(daemon),
       takeover: createBrowserTakeover(daemon, signal), notifyFailure(error) { throw error; },
     });
     try {
@@ -2534,7 +2534,7 @@ describe('keyboard action after approval', () => {
       environmentId: 'env',
       conversationId: 'conversation',
       runId: 'run',
-      mode: 'standard',
+      mode: () => 'standard',
       ceiling: null,
       signal,
       config: () => config,
@@ -2706,7 +2706,7 @@ describe('browser login refresh during host shutdown after stop', () => {
       environmentId: 'env',
       conversationId: 'conversation',
       runId: 'run',
-      mode: 'standard',
+      mode: () => 'standard',
       ceiling: null,
       signal: controller.signal,
       stopped: () => stepStopped,
@@ -2858,7 +2858,7 @@ describe('leaving tools document identity across scan and execution', () => {
       environmentId: 'env',
       conversationId: 'conversation',
       runId: 'run',
-      mode: 'standard',
+      mode: () => 'standard',
       ceiling: null,
       signal,
       config: () => config,
@@ -2973,7 +2973,7 @@ describe('leaving tools document identity across scan and execution', () => {
       environmentId: 'env',
       conversationId: 'conversation',
       runId: 'run',
-      mode: 'standard',
+      mode: () => 'standard',
       ceiling: null,
       signal,
       config: () => config,
@@ -3140,7 +3140,7 @@ describe('keyboard action without frameId when focus is in an embedded child fra
       environmentId: 'env',
       conversationId: 'conversation',
       runId: 'run',
-      mode: 'standard',
+      mode: () => 'standard',
       ceiling: null,
       signal,
       config: () => config,
@@ -3254,7 +3254,7 @@ describe('dialog dismissal and stubborn page close when targets close concurrent
       environmentId: 'env',
       conversationId: 'conversation',
       runId: 'run',
-      mode: 'standard',
+      mode: () => 'standard',
       ceiling: null,
       signal,
       config: () => config,

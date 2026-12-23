@@ -907,6 +907,18 @@ export function startCloudTaskWatch(
       useCloudTaskStore.getState().applyGoal(conversationId, goal);
       return;
     }
+    if (event.type === 'conversation.settings') {
+      const { conversationId, ...settings } = event.payload as z.output<typeof events['conversation.settings']>;
+      received?.push({ conversationId, settings });
+      useCloudTaskStore.getState().applySettings(conversationId, settings);
+      return;
+    }
+    if (event.type === 'conversation.usage') {
+      const { conversationId, usage } = event.payload as z.output<typeof events['conversation.usage']>;
+      received?.push({ conversationId, usage });
+      useCloudTaskStore.getState().applyContextUsage(conversationId, usage);
+      return;
+    }
     if (event.type === 'device.remoteControlChanged') {
       // Another computer started or stopped taking remote control, or went offline. A list read
       // before the change would bring back the earlier state, so one under way is read again.
@@ -945,13 +957,15 @@ export function startCloudTaskWatch(
       pendingRevision: payload.pending?.revision,
       pendingDetail: payload.pending?.detail,
       reason: payload.reason,
+      ...(payload.compaction && payload.runId && { compaction: { runId: payload.runId, state: payload.compaction } }),
     };
     received?.push(change);
     const metadata = reading.get(change.conversationId);
     if (metadata) metadata.latest = change;
     store.applyRunState(change, serverId);
     if (!received && current(snapshot)) checkMetadata(payload.conversationId, snapshot);
-    if (payload.state !== 'finished') return;
+    // A compaction changes no file: it has no results to bring back.
+    if (payload.state !== 'finished' || payload.compaction) return;
     const deps = createCloudTaskDeps(connection);
     const localId = deps && conversationShowing(payload.conversationId, deps);
     if (!localId || !deps) return;

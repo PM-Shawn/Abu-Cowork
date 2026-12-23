@@ -93,7 +93,7 @@ describe('worker protocol fixtures', () => {
         'worker.browser.open', 'worker.browser.serve', 'worker.browser.input', 'worker.browser.snapshot', 'worker.browser.close', 'worker.browser.signIn',
         'browser.login.load', 'browser.login.refresh', 'browser.login.invalidate', 'browser.frame']
         .flatMap(name => [`${name}.request`, `${name}.response`]),
-      'worker.watch.request', 'worker.watch.response', 'run.output.notification', 'run.lines.notification', 'run.experts.notification',
+      'worker.watch.request', 'worker.watch.response', 'run.output.notification', 'run.lines.notification', 'run.experts.notification', 'run.usage.notification',
       'worker.goal.notification',
     ];
     expect(names).toEqual(new Set(expected));
@@ -131,6 +131,12 @@ describe('worker protocol rules', () => {
       stopped: 'The sign-in was stopped before its page opened',
       unfinished: 'The person did not finish signing in',
     });
+  });
+
+  it('starts a compaction as a new run without a message', () => {
+    expect(parseWorkerParams('worker.start', { ...start, mode: 'new', compaction: true })).toMatchObject({ compaction: true });
+    expect(() => parseWorkerParams('worker.start', { ...start, mode: 'new', compaction: true, message: 'Hello' })).toThrow(ProtocolError);
+    expect(() => parseWorkerParams('worker.start', { ...start, mode: 'resume', compaction: true })).toThrow(ProtocolError);
   });
 
   it('requires the opening message for a new run and not for a resumed one', () => {

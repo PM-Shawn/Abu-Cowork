@@ -74,14 +74,26 @@ async function conversationText(page: Page, exception?: '正在准备文件' | '
     expect(input).toContain('button "停止" [disabled]');
     input = input.replace('button "停止" [disabled]', 'button "停止"');
   }
-  // Only a run on this computer publishes the breakdown that turns the usage ring into a button.
-  input = input.replace(/- button "\d+% 已用 · [^"]*":\n +- img/, '- img');
+  if (exception === '正在重新连接' || exception === '正在准备文件') {
+    // The server holds the permission mode and the model: they change once it has the task and is connected.
+    for (const control of ['完全自主', 'Abu E2E deterministic model']) {
+      expect(input).toContain(`button "${control}" [disabled]`);
+      input = input.replace(`button "${control}" [disabled]`, `button "${control}"`);
+    }
+  }
+  // The tools offered on this computer and in the cloud differ, so the amounts of the usage ring do.
+  input = input.replace(/"\d+% 已用 · [^"]*"/, '"#% 已用"');
   // How long a run lasted before Stop depends on the clock.
   text = text.replace(/你在 \d+s 后停止了/g, '你在 #s 后停止了');
   return { text, input };
 }
 
 type ConversationText = Awaited<ReturnType<typeof conversationText>>;
+
+/** The usage ring opens its breakdown once a request has been sent to the model: until then it is a picture. */
+function beforeFirstRequest(state: ConversationText): ConversationText {
+  return { ...state, input: state.input.replace(/- button "#% 已用":\n +- img/, '- img') };
+}
 
 /** Edit and regenerate need this computer to write the conversation: a cloud conversation hides both. */
 function withoutRedo(state: ConversationText): ConversationText {
@@ -129,12 +141,14 @@ test('U2 compares the reply, queue, stop, resume, failure and reconnect with thi
         for (const label of ['正在准备文件', '等待开始'] as const) {
           await expect(transcript.getByText(label)).toBeVisible({ timeout });
           // Stop works once this connection has read the new task from the server's list.
-          await expect(async () => expect(await conversationText(page, label)).toEqual(baseline)).toPass({ timeout: 10_000 });
+          await expect(async () => expect(await conversationText(page, label)).toEqual(beforeFirstRequest(baseline))).toPass({ timeout: 10_000 });
         }
         gate.resolve();
       }
       await expect(transcript.getByRole('status').filter({ hasText: '思考中' })).toBeVisible({ timeout });
       await expect(stop).toBeVisible();
+      // The first request is on its way to the model, in both places.
+      await expect(page.locator('[data-chat-input-area]').getByRole('button', { name: /已用/ })).toBeVisible({ timeout });
       const running = await conversationText(page);
       if (baseline) {
         await page.evaluate(() => {

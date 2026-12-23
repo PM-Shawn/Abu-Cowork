@@ -81,6 +81,23 @@ describe('cloud tasks on this computer', () => {
     expect(history().cloud).toBeUndefined();
   });
 
+  it('marks nothing unread for a compaction and keeps the mark of the run before it', async () => {
+    const { useCloudTaskStore } = await import('./cloudTaskStore');
+    const { applyRunState } = useCloudTaskStore.getState();
+    const compact = (state: 'running' | 'finished') => applyRunState({ conversationId: 'cloud', runId: 'c', state,
+      compaction: { runId: 'c', state: state === 'running' ? 'running' : 'done' } }, 'office');
+    const mark = () => useCloudTaskStore.getState().runHistory.cloud?.unread;
+    compact('running');
+    compact('finished');
+    expect(mark()).toBeUndefined();
+    applyRunState({ conversationId: 'cloud', state: 'running' }, 'office');
+    expect(useCloudTaskStore.getState().conversations.cloud.compaction).toBeUndefined();
+    applyRunState({ conversationId: 'cloud', state: 'finished' }, 'office');
+    compact('running');
+    compact('finished');
+    expect(mark()).toBe(true);
+  });
+
   it('marks the end of a run that started before a list named the cloud as the place of its conversation', async () => {
     const { useCloudTaskStore } = await import('./cloudTaskStore');
     const store = useCloudTaskStore.getState();

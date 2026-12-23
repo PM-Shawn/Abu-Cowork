@@ -599,6 +599,18 @@ describe('ChatView cloud sends', () => {
       expect(refresh).not.toHaveBeenCalled();
     });
 
+    it('leaves the turns of a conversation ended while the server compacts it', async () => {
+      vi.spyOn(cloudConnection, 'connectionClock').mockReturnValue({ hello: { capabilities: ['liveOutput'], dataEpoch: 'e' } } as never);
+      const output = { conversationId: remote.id, runId: 'r', attemptId: 'a', number: 0, frames: [] };
+      call.mockImplementation(async method => method === 'conversations.watch' ? { output }
+        : method === 'conversations.unwatch' ? { ok: true } : serveConversation(method));
+      await openRemote({ ...remote, runId: 'r', compaction: { runId: 'r', state: 'running' } }, 'e');
+      expect(screen.getAllByText(getI18n().chat.compressingContext).length).toBeGreaterThan(0);
+      expect(call).toHaveBeenCalledWith('conversations.read', expect.anything());
+      expect(call).not.toHaveBeenCalledWith('conversations.watch', expect.anything());
+      expect(useChatStore.getState().conversations.remote.status).toBe('idle');
+    });
+
     it.each(['local copy', 'server only'])('resumes only the remaining stopped inputs (%s)', async kind => {
       vi.useFakeTimers({ now: 1000 });
       const server = scriptedServer(SERVER);
@@ -731,6 +743,38 @@ describe('ChatView cloud sends', () => {
         await act(async () => { listeners.forEach((listener) => listener()); });
       };
     }
+
+    it.each([
+      ['running', '', 1], ['running', '写好了一半', 1], ['finished', '写好了', 0],
+    ] as const)('shows reconnecting in the one row of a reply under way: %s, 「%s」', async (status, content, lines) => {
+      const change = watchConnection();
+      sizeTranscript();
+      vi.mocked(cloudConnection.getSnapshot).mockReturnValue({ status: 'connected', server: SERVER, revision: 1 });
+      const messages = [{ ...FIRST, loopId: 'r' },
+        { id: 'a', role: 'assistant' as const, content, timestamp: FIRST.timestamp + 1, loopId: 'r', isStreaming: status === 'running' }];
+      call.mockImplementation(async method => method === 'conversations.read'
+        ? { lines: messages, firstLine: 0, lastLine: 1, totalLines: 2 } : serveConversation(method));
+      await openRemote({ ...remote, status, runId: 'r' });
+      expect(screen.getAllByRole('img', { name: 'Abu' })).toHaveLength(1);
+      await change('offline', 2);
+      expect(screen.queryAllByText('正在重新连接')).toHaveLength(lines);
+      expect(screen.getAllByRole('img', { name: 'Abu' })).toHaveLength(1);
+      expect(screen.queryByText('思考中')).toBeNull();
+    });
+
+    it.each([
+      ['running', '', false, 1], ['running', '写到一半', false, 0], ['running', '', true, 0], ['finished', '', false, 0],
+    ] as const)('shows thinking for a saved reply that has just begun, before its live output: %s, 「%s」, ended %s', async (status, content, ended, lines) => {
+      sizeTranscript();
+      vi.mocked(cloudConnection.getSnapshot).mockReturnValue({ status: 'connected', server: SERVER, revision: 1 });
+      const messages = [{ ...FIRST, loopId: 'r' },
+        { id: 'a', role: 'assistant' as const, content, timestamp: FIRST.timestamp + 1, loopId: 'r', isStreaming: false, ...(ended && { streamEnded: true as const }) }];
+      call.mockImplementation(async method => method === 'conversations.read'
+        ? { lines: messages, firstLine: 0, lastLine: 1, totalLines: 2 } : serveConversation(method));
+      await openRemote({ ...remote, status, runId: 'r' });
+      expect(screen.getAllByRole('img', { name: 'Abu' })).toHaveLength(1);
+      expect(screen.queryAllByText('思考中')).toHaveLength(lines);
+    });
 
     it('keeps the composer answer until the question is read again', async () => {
       const change = watchConnection();
@@ -1564,6 +1608,90 @@ describe('ChatView cloud sends', () => {
 
       await waitFor(() => expect(vi.mocked(runAgentLoopDispatched)).toHaveBeenCalledWith(convId, '再改一下标题', expect.anything()));
       expect(call).not.toHaveBeenCalledWith('tasks.send', expect.anything());
+    });
+  });
+
+  describe('/compact in a cloud conversation', () => {
+    const texts = () => getI18n().chat.compactCommand;
+    const toasts = () => useToastStore.getState().toasts.map(({ type, title }) => ({ type, title }));
+    const compaction = (state: 'running' | 'done' | 'tooFew' | 'failed' | 'stopped', runId = 'compact-1') => act(() =>
+      useCloudTaskStore.getState().applyRunState({
+        conversationId: 'cloud-1', runId, compaction: { runId, state },
+        state: state === 'running' ? 'running' : state === 'stopped' ? 'stopped' : 'finished',
+      }, SERVER.serverId));
+
+    function restingConversation(text = '/compact', status: 'finished' | 'running' = 'finished') {
+      sizeTranscript();
+      const snapshot: CloudSnapshot = { status: 'connected', server: SERVER, revision: 1, dataEpoch: 'epoch-1' };
+      vi.mocked(cloudConnection.getSnapshot).mockReturnValue(snapshot);
+      const convId = useChatStore.getState().createConversation();
+      useChatStore.getState().addMessage(convId, { id: 'm1', role: 'user', content: '整理合同', timestamp: 1_796_860_800_000 });
+      useCloudTaskStore.getState().link(convId, 'cloud-1', SERVER.serverId);
+      useCloudTaskStore.getState().setConversations([{
+        id: 'cloud-1', title: '合同', location: 'cloud', locationCurrent: true, status, updatedAt: 1_796_860_800_000, contentRevision: 1,
+      }], snapshot, [], 'epoch-1');
+      writeComposerDraft(getComposerDraftKey(convId), { text, images: [], files: [], references: [], selectedSkill: null, selectedAgent: null });
+      return convId;
+    }
+    const pressSend = () => fireEvent.click(screen.getByRole('button', { name: /发送/ }));
+
+    it.each([
+      ['done', 'success', 'done'], ['tooFew', 'info', 'tooFew'], ['failed', 'error', 'failed'],
+    ] as const)('asks the server, shows the compaction while it runs and tells how it ended: %s', async (state, type, text) => {
+      const convId = restingConversation();
+      call.mockImplementation(async (method: string) => {
+        if (method === 'tasks.compact') return { runId: 'compact-1' };
+        throw new Error(`unexpected ${method}`);
+      });
+      render(<ChatView />);
+      pressSend();
+      await waitFor(() => expect(call).toHaveBeenCalledWith('tasks.compact', {
+        conversationId: 'cloud-1', dataEpoch: 'epoch-1', clientRequestId: expect.any(String),
+      }));
+      compaction('running');
+      expect(screen.getAllByText(getI18n().chat.compressingContext).length).toBeGreaterThan(0);
+      expect(screen.queryByText('思考中')).toBeNull();
+      expect(screen.getByRole('button', { name: '复制' })).toBeTruthy();
+      expect(toasts()).toEqual([]);
+      compaction(state);
+      expect(screen.queryByText(getI18n().chat.compressingContext)).toBeNull();
+      expect(toasts()).toEqual([{ type, title: texts()[text] }]);
+      expect(useChatStore.getState().conversations[convId]!.messages).toHaveLength(1);
+      await waitFor(() => expect(screen.getByRole('textbox')).toHaveProperty('value', ''));
+    });
+
+    it('gives no notice for one the person stopped, nor for one another computer asked for', async () => {
+      restingConversation();
+      call.mockResolvedValue({ runId: 'compact-1' });
+      render(<ChatView />);
+      pressSend();
+      await waitFor(() => expect(call).toHaveBeenCalledWith('tasks.compact', expect.anything()));
+      compaction('running');
+      compaction('stopped');
+      compaction('running', 'compact-2');
+      compaction('done', 'compact-2');
+      expect(toasts()).toEqual([]);
+    });
+
+    it('tells the end that came before the answer to the request', async () => {
+      restingConversation();
+      let answer!: (value: { runId: string }) => void;
+      call.mockImplementation(() => new Promise(resolve => { answer = resolve; }));
+      render(<ChatView />);
+      pressSend();
+      await waitFor(() => expect(call).toHaveBeenCalledWith('tasks.compact', expect.anything()));
+      compaction('tooFew');
+      await act(async () => answer({ runId: 'compact-1' }));
+      expect(toasts()).toEqual([{ type: 'info', title: texts().tooFew }]);
+    });
+
+    it('keeps the command in the composer when the connection is gone', async () => {
+      restingConversation();
+      call.mockRejectedValue(new CloudDisconnectedError());
+      render(<ChatView />);
+      pressSend();
+      await waitFor(() => expect(toasts()).toEqual([{ type: 'error', title: getI18n().cloud.serverOffline }]));
+      expect(screen.getByRole('textbox')).toHaveProperty('value', '/compact');
     });
   });
 

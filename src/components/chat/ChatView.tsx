@@ -45,6 +45,7 @@ import { isMaxTurnsNoticeMessage } from '@/core/agent/maxTurnsNotice';
 import { compactConversationManually } from '@/core/context/compactionService';
 import { applyGoalCommand, checkGoalCreatable, clearGoalForReplacement, createGoalFromCommand, parseGoalCommand, type GoalCommand } from '@/core/goal/goalCommand';
 import { normalizeObjective } from '@/core/goal/goalTransitions';
+import { compactCloudTask } from '@/core/cloud/cloudCompaction';
 import { applyCloudGoalCommand, useCloudGoalConversation } from '@/core/cloud/cloudGoals';
 import { useConfirm } from '@/components/ds/confirm-context';
 import { useToastStore } from '@/stores/toastStore';
@@ -313,7 +314,9 @@ function useServerConversation(item: CloudConversationState | undefined, snapsho
   const id = item?.id;
   const serverId = item?.serverId;
   const listRevision = item?.listRevision;
-  const running = item?.location === 'cloud' && (item.status === 'running' || item.status === 'waiting' || item.status === 'retrying');
+  // A compaction writes no reply to follow.
+  const running = item?.location === 'cloud' && item.compaction?.state !== 'running'
+    && (item.status === 'running' || item.status === 'waiting' || item.status === 'retrying');
   const runId = item?.runId;
   const deviceId = snapshot.server?.deviceId;
   useLayoutEffect(() => {
@@ -526,11 +529,16 @@ export default function ChatView({
   const reconnecting = !!cloudId && snapshot.status !== 'connected' && cloudState?.status !== 'waiting';
   const handoffUploading = useHandoffStore(s => !!activeConvId && s.conversations[activeConvId] === 'uploading');
   const preparingFiles = handoffUploading || sendingPhase === 'preparing' || sendingPhase === 'uploading' || cloudState?.status === 'uploading';
-  const replyLabel = reconnecting ? t.cloud.reconnectingReply
+  const compactionUnderWay = cloudState?.compaction?.state === 'running';
+  const cloudCompacting = compactionUnderWay && !reconnecting;
+  const cloudThinking = !compactionUnderWay && (cloudState?.status === 'running' || cloudState?.status === 'retrying');
+  const cloudRunning = preparingFiles || compactionUnderWay || cloudThinking || cloudState?.status === 'queued' || cloudState?.status === 'waiting';
+  // A turn that has ended waits for no connection.
+  const replyLabel = reconnecting && (cloudRunning || !cloudState) ? t.cloud.reconnectingReply
     : preparingFiles ? t.cloud.preparingFiles
-    : cloudState?.status === 'queued' ? t.cloud.waitingToStart : undefined;
-  const cloudThinking = cloudState?.status === 'running' || cloudState?.status === 'retrying';
-  const cloudRunning = preparingFiles || cloudThinking || cloudState?.status === 'queued' || cloudState?.status === 'waiting';
+    : cloudState?.status === 'queued' && !compactionUnderWay ? t.cloud.waitingToStart : undefined;
+  // A compaction is no turn: the turns above it have ended and keep their actions.
+  const cloudTurnRunning = cloudRunning && !compactionUnderWay;
   const mirrorDisabledReason = mirrorInputReason(mirror, snapshot, t);
 
   // Pending agent: set when user enters chat from any agent surface
@@ -1343,9 +1351,21 @@ export default function ChatView({
       }
       return sendToCloud(taskMessage, images, { ...cloudOptions, taskMessage }, onAccepted, objective);
     }
+    const compactCommand = !imageEditDraft && text.trim() === '/compact';
+    // The server compacts a cloud conversation that rests; during a run the words are a message, as on this computer.
+    if (compactCommand && cloudId && activeConvIsCloud && !cloudRunning) {
+      const failure = currentQueue() && dataEpoch ? await compactCloudTask(cloudId, dataEpoch, cloudConnection.call)
+        : reconnecting ? { message: t.cloud.serverOffline, detail: t.cloud.serverOfflineHint } : { message: t.cloud.connecting };
+      if (!failure) {
+        onAccepted?.();
+        return;
+      }
+      useToastStore.getState().addToast({ type: 'error', title: failure.message, ...(failure.detail && { message: failure.detail }) });
+      return false;
+    }
     // A cloud task runs on the server: the text goes there as typed, and this conversation
     // shows its upload, its state and its results.
-    if (cloudOptions || (activeConv && activeConvIsCloud)) return sendToCloud(text, images, cloudOptions, onAccepted);
+    if ((cloudOptions && !(compactCommand && !activeConv)) || (activeConv && activeConvIsCloud)) return sendToCloud(text, images, cloudOptions, onAccepted);
     let imageEdit: MediaJobRecord | undefined;
     let imageAccepted = false;
     try {
@@ -1365,7 +1385,7 @@ export default function ChatView({
       imageEdit = await invokeElectronMedia<MediaJobRecord>('prepare-edit', { draft: { ...imageEditDraft, id, messageId: `image-edit:${id}` }, backend });
     }
 
-    if (!imageEditDraft && text.trim() === '/compact') {
+    if (compactCommand) {
       const convId = activeConv?.id;
       const res = await compactConversationManually(convId ?? '');
       useToastStore.getState().addToast(
@@ -1613,6 +1633,9 @@ export default function ChatView({
     failedSends.set(input.message.id, item);
     if (!visibleMessages.some(message => message.id === input.message.id)) visibleMessages.push(input.message);
   }
+  const newest = visibleMessages.at(-1);
+  // A reply of the current run that has begun says itself what its cloud task is doing.
+  const turnActivity = cloudState?.runId && newest?.loopId === cloudState.runId ? replyLabel : undefined;
   const messageGroups = groupMessagesByLoop(visibleMessages);
   const failureFor = (failedUser: Message) => {
     if (!activeConvIsCloud || !activeConv || failedUser.role !== 'user') return;
@@ -2216,7 +2239,7 @@ export default function ChatView({
             keepsBottom={keepsBottomPinned}
             footer={(
               <>
-              {activeConv.isCompressing && !activeConv.compressingLoopId && (
+              {((activeConv.isCompressing && !activeConv.compressingLoopId) || cloudCompacting) && (
                 <CompactDivider
                   message={{ id: `compressing-${activeConv.id}`, role: 'system', content: '', timestamp: 0 }}
                   pending
@@ -2228,7 +2251,7 @@ export default function ChatView({
                 // Covers the gap before the next assistant placeholder is created.
                 // This occurs both on a normal send and when a staged queue item
                 // is consumed after earlier assistant turns already exist.
-                showTypingIndicator={!!replyLabel || (cloudState?.status !== 'waiting' && shouldShowTypingIndicator(cloudThinking ? 'running' : activeConv?.status, visibleMessages))}
+                showTypingIndicator={(!!replyLabel && !(turnActivity && newest?.role === 'assistant')) || (cloudState?.status !== 'waiting' && shouldShowTypingIndicator(cloudThinking ? 'running' : activeConv?.status, visibleMessages))}
                 // AgentStatusStrip above the composer (always mounted for the
                 // active conversation) says 「正在重试」; the list keeps 「思考中」 so
                 // the sentence shows once.
@@ -2270,8 +2293,9 @@ export default function ChatView({
                     <MessageGroup
                       readOnly={!!mirror}
                       cloudConversation={activeConvIsCloud}
-                      cloudWaiting={!!replyLabel || cloudState?.status === 'waiting'}
-                      cloudRunning={cloudRunning}
+                      cloudWaiting={cloudState?.status === 'waiting'}
+                      cloudActivity={turnActivity}
+                      cloudRunning={cloudTurnRunning}
                       conversationId={activeConv.id}
                       messages={group.slice(1)}
                       isLastGroup={index === messageGroups.length - 1}
@@ -2293,8 +2317,9 @@ export default function ChatView({
                   failure={failureFor(group[0])}
                   readOnly={!!mirror}
                   cloudConversation={activeConvIsCloud}
-                  cloudWaiting={!!replyLabel || cloudState?.status === 'waiting'}
-                  cloudRunning={cloudRunning}
+                  cloudWaiting={cloudState?.status === 'waiting'}
+                  cloudActivity={turnActivity}
+                  cloudRunning={cloudTurnRunning}
                   conversationId={activeConv.id}
                   messages={group}
                   isLastGroup={index === messageGroups.length - 1}
@@ -2412,7 +2437,7 @@ export default function ChatView({
               silent dead wait above the composer. */}
           {activeConv.teamId && <TeamMemberBar conversationId={activeConv.id} />}
           {activeConv.teamId && <TeamConfirmationsStrip conversationId={activeConv.id} />}
-          <AgentStatusStrip conversationId={activeConv.id} retrying={!reconnecting && cloudState?.status === 'retrying'} />
+          <AgentStatusStrip conversationId={activeConv.id} retrying={!reconnecting && cloudState?.status === 'retrying'} compacting={cloudCompacting} />
           {/* Goal mode: objective, round usage and controls. Keyed by conversation: an inline
               edit or a clearing question opened in one conversation belongs to that one only. */}
           {(activeCloudGoalConversation ? activeCloudGoal : activeConv.goal) && <GoalBar key={`goal-${activeConv.id}`} conversationId={activeConv.id} />}

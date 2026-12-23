@@ -81,6 +81,17 @@ describe('cloud display boundary', () => {
     expect(calls).toHaveBeenCalledTimes(1);
   });
 
+  it('gives a running command step the input its title is built from', async () => {
+    const step = { id: 's', type: 'command', toolName: 'run_command', label: 'Tidy the drafts', source: 'agent', status: 'running' };
+    emit({ ...event, frames: [{ p: 'exec', m: 'step', a: ['c', 'r', { ...step, purpose: 'Tidy the drafts', background: true }] },
+      { p: 'exec', m: 'step', a: ['c', 'r', { ...step, id: 'plain' }] }] });
+    await tick();
+    expect(useTaskExecutionStore.getState().getExecutionByLoopId('r')?.steps).toEqual([
+      { ...step, executionId: 'r', detailBlocks: [], toolInput: { purpose: 'Tidy the drafts', background: true } },
+      { ...step, id: 'plain', executionId: 'r', detailBlocks: [], toolInput: {} },
+    ]);
+  });
+
   it('excludes live cloud replies from the exit snapshot writer', async () => {
     const save = vi.spyOn(storage, 'snapshotMessageRevision').mockResolvedValue();
     emit(event);

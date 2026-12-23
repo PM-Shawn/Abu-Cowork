@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 // answered by the test with text or with tool calls, streamed as SSE.
 
 export interface ModelCall {
+  model?: string;
   messages: Array<{
     role: string;
     content: unknown;
@@ -21,8 +22,9 @@ export function offeredTools(call: ModelCall): string[] {
   return [...(call.tools ?? []).map(tool => tool.function.name), ...[...listed.matchAll(/^- (\S+) — /gmu)].map(match => match[1])];
 }
 
-/** Text, tool calls, or an HTTP error status the provider answers with. */
-export type ModelAnswer = string | { calls: Array<{ id: string; name: string; input: unknown }> } | { status: number; message?: string };
+/** Text, tool calls (with the input tokens the provider counted), or an HTTP error status the provider answers with. */
+export type ModelAnswer = string | { calls: Array<{ id: string; name: string; input: unknown }>; inputTokens?: number }
+  | { status: number; message?: string };
 
 export interface FakeModel {
   baseUrl: string;
@@ -84,8 +86,12 @@ export async function startFakeModel(
         index, id: item.id, type: 'function', function: { name: item.name, arguments: JSON.stringify(item.input) },
       })),
     };
+    const usage = typeof result === 'object' && result.inputTokens !== undefined ? `data: ${JSON.stringify({
+      id: `completion-${calls.length}`, object: 'chat.completion.chunk', created: 0, model: 'test-model', choices: [],
+      usage: { prompt_tokens: result.inputTokens, completion_tokens: 10, total_tokens: result.inputTokens + 10 },
+    })}\n\n` : '';
     response.writeHead(200, { 'content-type': 'text/event-stream' });
-    response.end(frame(delta, null) + frame({}, typeof result === 'string' ? 'stop' : 'tool_calls') + 'data: [DONE]\n\n');
+    response.end(frame(delta, null) + frame({}, typeof result === 'string' ? 'stop' : 'tool_calls') + usage + 'data: [DONE]\n\n');
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
   const port = (server.address() as { port: number }).port;

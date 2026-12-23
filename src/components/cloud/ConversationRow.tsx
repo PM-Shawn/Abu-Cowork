@@ -37,8 +37,10 @@ function useRowStatus(id: string, cloudId: string | undefined) {
   }
   if (blocked) return { tone: 'warning', label: cloud.waitingGoalBlocked } as const;
   if (folder) return { tone: 'warning', label: cloud.waitingSaveLocation } as const;
-  if (task?.status === 'queued') return { tone: 'neutral', label: cloud.queuedShort } as const;
-  if (running || task?.status === 'running' || task?.status === 'retrying') return { tone: 'running', label: cloud.runningShort } as const;
+  // A compaction is no turn of the conversation, so the row says what it said before.
+  const compacting = task?.compaction?.state === 'running';
+  if (task?.status === 'queued' && !compacting) return { tone: 'neutral', label: cloud.queuedShort } as const;
+  if (running || (!compacting && (task?.status === 'running' || task?.status === 'retrying'))) return { tone: 'running', label: cloud.runningShort } as const;
   if (local === 'error' || (unread && task?.status === 'failed')) return { tone: 'danger', label: cloud.runFailed } as const;
   if (local === 'completed' || (unread && task?.status === 'finished')) return { tone: 'done', label: cloud.runCompleted } as const;
   return null;

@@ -80,7 +80,10 @@ interface MessageGroupProps {
   failure?: React.ReactNode;
   readOnly?: boolean;
   cloudConversation?: boolean;
+  /** The cloud task waits for the user. */
   cloudWaiting?: boolean;
+  /** What the cloud task is doing while nothing of its reply arrives (reconnecting, preparing files, waiting to start). */
+  cloudActivity?: string;
   cloudRunning?: boolean;
   conversationId: string;
   messages: Message[];
@@ -560,8 +563,10 @@ export function computeWorkProcessFold(segments: RenderSegment[], isDone: boolea
  * call. A report_plan with empty steps renders nothing, so it does not count.
  */
 // eslint-disable-next-line react-refresh/only-export-components
-export function streamingTurnHasRenderableContent(msg: Message | undefined): boolean {
+export function streamingTurnHasRenderableContent(msg: Message | undefined, liveSteps: ExecutionStep[] = []): boolean {
   if (!msg) return false;
+  // A live step can precede the tool call in the saved message.
+  if (liveSteps.some((step) => step.messageId === msg.id && step.type !== 'thinking' && !isDisplayHiddenStepBackedTool(step.toolName))) return true;
   if (getTextContent(msg.content).trim().length > 0) return true;
   if (msg.thinking && msg.thinking.trim().length > 0) return true;
   return (msg.toolCalls || []).some((tc) =>
@@ -574,7 +579,7 @@ export function streamingTurnHasRenderableContent(msg: Message | undefined): boo
  * User messages render standalone, assistant messages share one avatar.
  * Renders text → merged tool steps, with consecutive tool-only turns combined.
  */
-export default function MessageGroup({ conversationId, messages, failure, readOnly, cloudConversation, cloudWaiting, cloudRunning, isLastGroup: isLastGroupProp = false, isLastGroupOfLoop = false, highlightMessageId = null, expandedCompactIds, onToggleCompactSummary }: MessageGroupProps) {
+export default function MessageGroup({ conversationId, messages, failure, readOnly, cloudConversation, cloudWaiting, cloudActivity, cloudRunning, isLastGroup: isLastGroupProp = false, isLastGroupOfLoop = false, highlightMessageId = null, expandedCompactIds, onToggleCompactSummary }: MessageGroupProps) {
   const { t } = useI18n();
   // The run's own request leads the group. A user message later in the group
   // was steered into the run and is a 'user' segment at its step, so it is
@@ -886,7 +891,9 @@ export default function MessageGroup({ conversationId, messages, failure, readOn
   // File card display: previous groups are already done — only the last group needs the
   // global conversation status check to filter intermediate temp files during execution.
   const waitingForPerson = cloudWaiting && isLastGroupProp;
-  const isGroupDone = !waitingForPerson && !isStreaming && !isThisExecutionActive &&
+  const activity = isLastGroupProp ? cloudActivity : undefined;
+  const paused = waitingForPerson || !!activity;
+  const isGroupDone = !paused &&!isStreaming && !isThisExecutionActive &&
     (!isLastGroupProp || activeConv?.status !== 'running');
   const prevAgentDoneRef = useRef(isAgentDone);
   useEffect(() => {
@@ -1061,8 +1068,11 @@ export default function MessageGroup({ conversationId, messages, failure, readOn
   // finished plan card earlier in the group must not silence the next turn's
   // empty placeholder (else: dead space under the plan card while the agent is
   // actively generating). See streamingTurnHasRenderableContent.
-  const streamingMsg = assistantMsgs.find((m) => m.isStreaming);
-  const streamingHasContent = streamingTurnHasRenderableContent(streamingMsg);
+  // The server saves a reply that has just begun with no streaming mark, and the copy can
+  // arrive before its live output.
+  const openMsg = assistantMsgs.find((m, index) => m.isStreaming
+    || (cloudTurnActive && index === assistantMsgs.length - 1 && !m.streamEnded));
+  const awaitsContent = !!openMsg && !streamingTurnHasRenderableContent(openMsg, activeExecSteps);
 
   // Codex-style turn collapse: once a turn is done and has a final text answer,
   // fold all intermediate segments (thinking/plan/steps) behind a single row.
@@ -1110,7 +1120,7 @@ export default function MessageGroup({ conversationId, messages, failure, readOn
   // slot ("已处理 Ns" → "用时 Ns" as a 1:1 row swap, no layout change).
   const hasProcessSegments = segments.some(
     (seg) => seg.kind === 'steps' || seg.kind === 'plan' || seg.kind === 'batch');
-  const showRunStatusLine = !waitingForPerson && !isGroupDone && !isStopped && hasProcessSegments;
+  const showRunStatusLine = !paused &&!isGroupDone && !isStopped && hasProcessSegments;
   const runElapsedMs = useRunElapsedMs(workStart, showRunStatusLine);
   // Sub-second elapsed shows the plain "处理中" (Codex: "Working") so the very
   // first paint never reads "已处理 0s".
@@ -1251,7 +1261,7 @@ export default function MessageGroup({ conversationId, messages, failure, readOn
     const execActive = isLastGroupProp && isThisExecutionActive;
     const toolActive = isLastGroupProp && isAnyExecuting;
     const waiting = waitingForPerson && seg.isLastGroup;
-    const groupActive = !waiting && seg.isLastGroup && (execActive || toolActive || isStreaming);
+    const groupActive = !paused && seg.isLastGroup && (execActive || toolActive || isStreaming);
 
     // Auto-collapse rule for *non-trailing* steps segments (e.g. the
     // thinking block when body text is already streaming after it):
@@ -1384,7 +1394,7 @@ export default function MessageGroup({ conversationId, messages, failure, readOn
                 yet emitted any renderable content. Tracks the streaming message
                 itself, so a plan card from an earlier turn in the same group does
                 not suppress the dots for the fresh empty turn that follows. */}
-            {!waitingForPerson && isStreaming && !streamingHasContent && (
+            {!paused && awaitsContent && (
               /* mb-2 matches the TaskBlock header / "用时 Xs" fold header
                  buttons that replace this row in later states; the label
                  geometry itself lives in the shared ThinkingStatusLine. */
@@ -1457,6 +1467,7 @@ export default function MessageGroup({ conversationId, messages, failure, readOn
               </p>;
             })}
             {workFoldEnd != null && segments.slice(workFoldEnd).map((seg, i) => renderSegment(seg, workFoldEnd + i))}
+            {activity && messages.at(-1)?.role === 'assistant' && <ThinkingStatusLine label={activity} className="mb-2" />}
             </SmoothHeight>
 
             {/* Interactive notice cards (Module I) — skill proposals etc.

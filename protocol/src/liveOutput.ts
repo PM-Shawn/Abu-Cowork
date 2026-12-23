@@ -15,6 +15,8 @@ const step = z.strictObject({
   type: z.enum(['thinking', 'tool', 'skill', 'file-read', 'file-write', 'file-create', 'command', 'search', 'mcp', 'delegate']),
   status: z.enum(['pending', 'running', 'completed', 'error']), source: z.enum(['agent', 'skill', 'mcp']),
   startTime: uint.optional(), detail: z.string().optional(),
+  /** What a command step's title is built from, as a saved step keeps it. */
+  purpose: z.string().optional(), background: z.literal(true).optional(),
 });
 const status = z.enum(['idle', 'thinking', 'tool-calling', 'streaming', 'rate-limited']);
 export const liveFrame = z.discriminatedUnion('m', [

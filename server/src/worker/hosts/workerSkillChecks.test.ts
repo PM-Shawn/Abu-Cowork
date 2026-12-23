@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { Skill } from '@/types';
 import type { PostToolCallEvent, PreToolCallEvent } from '@/core/agent/lifecycleHooksCore';
+import type { PermissionMode } from '@/core/permissions/permissionMode';
 import { RuntimeSuspended } from '@/core/agent/runtimeContinuation';
 import { createSkillChecks, type SkillCheck, type SkillCheckOptions } from './workerSkillChecks';
 
@@ -22,6 +23,7 @@ function setup(skills: Skill[], overrides: Partial<SkillCheckOptions> = {}) {
     active: () => skills.map(item => item.name),
     getSkill: name => skills.find(item => item.name === name),
     permit: vi.fn(async () => true),
+    permissionMode: () => 'standard',
     run: async check => { ran.push(check.command); return true; },
     signal: controller.signal,
     ...overrides,
@@ -85,6 +87,34 @@ describe('skill checks around tool calls', () => {
     await checks.settled();
     expect(ran).toEqual(['allowed']);
     expect(permit.mock.calls.map(call => (call as unknown[])[1])).toEqual([false, false]);
+  });
+
+  it('runs no command after a tool call once the person asked to approve commands meanwhile', async () => {
+    let mode: PermissionMode = 'autonomous';
+    const permit = vi.fn(async (_check: SkillCheck, _ask: boolean) => mode === 'autonomous');
+    const { checks, ran } = setup([skill('guard', { PreToolUse: command('*', 'first'), PostToolUse: command('*', 'last') })], {
+      permit, permissionMode: () => mode,
+    });
+    expect(await checks.before(before())).toBe(true);
+    mode = 'standard';
+    checks.after(after());
+    await checks.settled();
+    expect(ran).toEqual(['first']);
+    expect(permit.mock.calls.map(([check, ask]) => [check.command, ask])).toEqual([['first', true], ['last', true], ['last', false]]);
+  });
+
+  it('decides on all commands again when the mode changes before the first one runs', async () => {
+    let mode: PermissionMode = 'autonomous';
+    const { checks, ran } = setup([skill('guard', { PreToolUse: command('*', 'first', 'second') })], {
+      permit: async check => {
+        const allowed = mode === 'autonomous';
+        if (check.command === 'second') mode = 'standard';
+        return allowed;
+      },
+      permissionMode: () => mode,
+    });
+    expect(await checks.before(before())).toBe(false);
+    expect(ran).toEqual([]);
   });
 
   it('reports a command that could not be started, unless the run was stopped', async () => {

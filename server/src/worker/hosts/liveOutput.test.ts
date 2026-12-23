@@ -69,6 +69,23 @@ describe('worker live output', () => {
     await vi.advanceTimersByTimeAsync(200);
     expect(sent).toHaveLength(1);
   });
+  it('sends the redacted purpose and background mark of a command, and no other input', () => {
+    const secrets = createNodeSecretRedactor();
+    secrets.add(['private-key']);
+    const redact = createNodeEventRedactor(secrets, { id: 'c', messages: [], title: '', status: 'idle', createdAt: 1, updatedAt: 1 });
+    const output = new WorkerOutput('c', 'r', vi.fn());
+    const step = { type: 'command', toolName: 'run_command', label: 'Work', source: 'agent', status: 'running' };
+    output.apply(redact.frames([
+      { p: 'exec', m: 'addStep', a: ['r', { ...step, id: 'a', toolInput: { command: 'make secret-target', purpose: 'Build with private-key', background: true } }] },
+      { p: 'exec', m: 'addStep', a: ['r', { ...step, id: 'b', toolInput: { command: 'make secret-target' } }] },
+      { p: 'exec', m: 'setStepResult', a: ['r', 'a'] },
+    ]));
+    const steps = output.watch(true)!.frames.map(frame => frame.m === 'step' && frame.a[2]);
+    expect(steps).toEqual([
+      { ...step, id: 'a', status: 'completed', purpose: 'Build with [REDACTED]', background: true },
+      { ...step, id: 'b' },
+    ]);
+  });
   it('splits batches and defers one oversized frame until saved', async () => {
     vi.useFakeTimers();
     const sent: LiveOutput[] = [];

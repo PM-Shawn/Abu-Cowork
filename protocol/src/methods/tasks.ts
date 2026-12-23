@@ -4,6 +4,12 @@ import { ack, base64, clientRequestId, id, jsonObject, jsonValue, mutation, time
 import { filePath } from './files.ts';
 
 export const permissionMode = z.enum(['standard', 'smart', 'autonomous']);
+const modelRef = z.strictObject({ providerId: id, modelId: id });
+/** How much of the model's context window the last request of a conversation took, and by what. */
+export const contextUsage = z.strictObject({
+  percent: z.int().min(0).max(100), tokensUsed: uint, tokensMax: z.int().positive(), messageCountAtPublish: uint,
+  breakdown: z.strictObject({ version: z.literal(1), systemPrompt: uint, tools: uint, mcp: uint, skills: uint, conversation: uint }),
+});
 export const taskOrigin = z.strictObject({ deviceId: id, path: z.string().min(1).optional() });
 export const handoffQueuedInput = z.strictObject({
   id, text: z.string().min(1), timestamp: uint, mayHaveRun: z.literal(true).optional(), paused: z.literal(true).optional(),
@@ -38,6 +44,10 @@ const mirrorEnvelopeBytes = JSON.stringify({ jsonrpc: '2.0', id: Number.MAX_SAFE
 export const MIRROR_CHUNK_BASE64_LENGTH = 4 * Math.floor((MIRROR_REQUEST_BYTES - mirrorEnvelopeBytes) / 4);
 
 const runState = z.enum(['queued', 'uploading', 'running', 'waiting', 'retrying', 'finished', 'failed', 'stopped']);
+/** How a compaction the person asked for (`tasks.compact`) ended. */
+export const compactionOutcome = z.enum(['done', 'tooFew', 'failed', 'stopped']);
+export type CompactionOutcome = z.output<typeof compactionOutcome>;
+const compactionState = z.enum(['running', ...compactionOutcome.options]);
 const waitingFor = z.enum(['approval', 'question', 'localStep', 'login', 'verification', 'payment', 'outcome']);
 // The answering method expects this item's id and revision. The card displays its detail.
 const pendingItem = z.strictObject({ id, revision: uint, detail: jsonObject });
@@ -118,6 +128,14 @@ const conversationItem = z.strictObject({
   origin: taskOrigin.optional(),
   writeBackPending: z.boolean().optional(),
   goal: conversationGoal.optional(),
+  // A cloud task: the model its next run takes and the permission mode it works under now, as
+  // `conversation.settings` tells them. Absent until the conversation has them of its own.
+  model: modelRef.optional(),
+  permissionMode: permissionMode.optional(),
+  // A cloud task: the last `conversation.usage` of its runs.
+  contextUsage: contextUsage.optional(),
+  // A cloud task whose last run is a compaction: that run, as its `run.state` tells it.
+  compaction: z.strictObject({ runId: id, state: compactionState }).optional(),
 }).refine(({ location, status, queuePosition, waitingFor, pending }) =>
   (location === 'cloud' && status === 'queued') === (queuePosition !== undefined) &&
   (location === 'cloud' && status === 'waiting') === (waitingFor !== undefined) &&
@@ -187,7 +205,7 @@ export const taskMethods = {
     params: mutation({
       message: z.string().min(1),
       permissionMode,
-      model: z.strictObject({ providerId: id, modelId: id }),
+      model: modelRef,
       workspace,
       origin: taskOrigin,
       goal: z.strictObject({ objective: z.string().min(1).max(2000) }).optional(),
@@ -211,6 +229,19 @@ export const taskMethods = {
     }),
     result: ack,
   },
+  // The model or the permission mode the person picked in a cloud conversation. A run in progress
+  // keeps its model and its next step works under the new permission mode; the answer comes once
+  // the worker took the mode. A model the server cannot run answers `noModelConfigured`.
+  'tasks.configure': {
+    params: mutation({ conversationId: id, dataEpoch: id, model: modelRef.optional(), permissionMode: permissionMode.optional() })
+      .refine(({ model, permissionMode: mode }) => model !== undefined || mode !== undefined, {
+        message: 'A change of the settings names a model or a permission mode',
+      }),
+    result: ack,
+  },
+  // `/compact` in a cloud conversation with no run in progress. The compaction is a run of its own:
+  // the answer names it, and its `run.state` tells how it ended.
+  'tasks.compact': { params: mutation({ conversationId: id, dataEpoch: id }), result: z.strictObject({ runId: id }) },
   'tasks.queue': {
     params: mutation({ conversationId: id, dataEpoch: id, change: z.discriminatedUnion('action', [
       z.strictObject({ action: z.enum(['cancel', 'defer']), inputId: id }),
@@ -274,6 +305,8 @@ export const taskEvents = {
     waitingFor: waitingFor.optional(),
     pending: pendingItem.optional(),
     reason: runFailureReason.optional(),
+    // The run is a compaction (`tasks.compact`).
+    compaction: compactionState.optional(),
   }).refine(({ state, queuePosition, waitingFor, pending, reason }) =>
     (state === 'queued') === (queuePosition !== undefined) &&
     (state === 'waiting') === (waitingFor !== undefined) &&
@@ -285,6 +318,10 @@ export const taskEvents = {
   'conversation.mirrorChanged': z.strictObject({ conversationId: id, receivedLines: uint }),
   // A cloud conversation's goal changed; null once it has none.
   'goal.changed': z.strictObject({ conversationId: id, goal: conversationGoal.nullable() }),
+  // A cloud conversation's model and permission mode after `tasks.configure` changed one of them.
+  'conversation.settings': z.strictObject({ conversationId: id, model: modelRef.optional(), permissionMode: permissionMode.optional() }),
+  // The context use of a running cloud conversation, for each request to the model.
+  'conversation.usage': z.strictObject({ conversationId: id, usage: contextUsage }),
   notification: z.strictObject({
     notificationId: id,
     conversationId: id,

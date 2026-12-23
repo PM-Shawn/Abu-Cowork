@@ -243,7 +243,7 @@ export function createResults(store: Store, transfers: TransferRegistry) {
     async changes(conversationId: string): Promise<ChangesResult> {
       const workspace = conversation(conversationId);
       if (workspace.kind === 'cloudFolder') throw new RpcFailure(RpcErrorCode.invalidParams, 'A cloud folder stays on the server');
-      const run = store.db.prepare('SELECT id FROM runs WHERE conversation_id = ? AND ended_at IS NOT NULL ORDER BY rowid DESC LIMIT 1')
+      const run = store.db.prepare('SELECT id FROM runs WHERE conversation_id = ? AND ended_at IS NOT NULL AND compaction IS NULL ORDER BY rowid DESC LIMIT 1')
         .get(conversationId) as { id: string } | undefined;
       const { entries: current, excluded } = await listFolder(workspace.root);
       const base = new Map((store.db.prepare('SELECT path, kind, size, sha256, executable, link_target FROM file_manifests WHERE workspace_id = ?')

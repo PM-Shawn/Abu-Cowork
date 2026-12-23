@@ -2455,7 +2455,9 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
       };
       const readRestoredFile = readFileThroughTool(
         async (input, context) => toolInvoker.toolResultToString(
-          await toolInvoker.executeAnyTool(TOOL_NAMES.READ_FILE, input, async () => false, async () => false, context),
+          await toolInvoker.executeAnyTool(TOOL_NAMES.READ_FILE, input, async () => false, async () => false,
+            // A host that saves its progress runs a call only under an identity of its own.
+            continuation ? { ...context, toolCallId: `compaction-${generateId()}` } : context),
         ),
         { ...toolContext, abortSignal: abortController.signal },
       );

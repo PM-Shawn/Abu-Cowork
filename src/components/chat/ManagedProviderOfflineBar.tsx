@@ -1,12 +1,11 @@
 import { Button } from '@/components/ds/button';
 import { InlineMessage } from '@/components/ds/inline-message';
 import { readManagedProviderPersonalFallback } from '@/core/llm/managedProviderRefresh';
+import { useModelPick } from '@/hooks/useModelPick';
 import { format, useI18n } from '@/i18n';
-import { useChatStore } from '@/stores/chatStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import type { ProviderInstance } from '@/types/provider';
 import { findPersonalFallbackModel } from '@/utils/settingsSelectors';
-import { applyModelPick } from './modelPick';
 
 /**
  * Sits above the composer while the managed provider it runs on cannot be
@@ -23,8 +22,7 @@ export function ManagedProviderOfflineBar({
 }) {
   const { t } = useI18n();
   const providers = useSettingsStore((s) => s.providers);
-  const selectModel = useSettingsStore((s) => s.selectModel);
-  const setConversationModel = useChatStore((s) => s.setConversationModel);
+  const pickModel = useModelPick(conversationId);
   const fallback = findPersonalFallbackModel({ providers }, readManagedProviderPersonalFallback(provider.id));
 
   return (
@@ -35,10 +33,7 @@ export function ManagedProviderOfflineBar({
           <Button
             variant="secondary"
             size="sm"
-            onClick={() => applyModelPick(
-              { activeConversationId: conversationId, ...fallback },
-              { selectModel, setConversationModel },
-            )}
+            onClick={() => pickModel(fallback.providerId, fallback.modelId)}
           >
             {t.chat.useMyOwnModel}
           </Button>

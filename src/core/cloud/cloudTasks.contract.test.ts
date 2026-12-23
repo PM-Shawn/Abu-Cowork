@@ -195,7 +195,7 @@ describe('two desktop sessions on one server', () => {
     const a = await openFileSession(store, { router, events, name: 'A' });
     const b = await openFileSession(store, { router, events, name: 'B' });
     store.db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,status,permission_mode,model,origin_device_id,created_at,updated_at)
-      VALUES('c','Report','cloud',${DATA_EPOCH_SQL},'waiting','standard','{}',?,1,1)`).run(a.device.deviceId);
+      VALUES('c','Report','cloud',${DATA_EPOCH_SQL},'waiting','standard','{"providerId":"p","modelId":"m"}',?,1,1)`).run(a.device.deviceId);
     store.db.exec("INSERT INTO runs(id,conversation_id,source,state,waiting_for,started_at) VALUES('r','c','user','waiting','approval',1)");
     enterWait(store, { kind: 'approval', runId: 'r', conversationId: 'c', toolUseId: 'a', detail: { command: 'ls' } });
     clock.advance(1);

@@ -6,6 +6,7 @@
  */
 import type { events, methods } from '@abu/protocol';
 import type { ImageAttachment, Message } from '@/types';
+import type { ImageEditRequest } from '@/types/media';
 import type { z } from 'zod';
 import { create } from 'zustand';
 import { createJSONStorage, persist, type StateStorage } from 'zustand/middleware';
@@ -112,6 +113,8 @@ export interface CloudSendState {
     message: Message;
     text: string;
     images?: ImageAttachment[];
+    /** The image edit the message submits; its pictures are among the attachments of the request. */
+    imageEdit?: ImageEditRequest;
     mayHaveRun: boolean;
     retryOf?: string;
   };

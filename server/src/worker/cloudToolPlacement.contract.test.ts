@@ -1,5 +1,6 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import sharp from 'sharp';
 import { beforeAll, expect, it, vi } from 'vitest';
 import type { RuntimeHost } from '@/core/agent/runtimeHost';
 import { runtimeHostContext } from '../../../sidecar/src/runtimeHostContext';
@@ -92,7 +93,7 @@ it('offers every cloud builtin and no computer builtin', () => {
   const cloud = Object.entries(cloudToolPlacement).filter(([, value]) => value === 'cloud').map(([name]) => name);
   expect(names.filter(name => !cloud.includes(name))).toEqual([]);
   const pending = [
-    'generate_image', 'edit_image', 'process_image', 'manage_scheduled_task', 'manage_trigger',
+    'manage_scheduled_task', 'manage_trigger',
     'save_agent', 'save_team', 'skill_manage', 'test_skill_trigger', 'improve_skill_description', 'update_soul',
     'create_todo', 'manage_mcp_server', 'log_task_completion',
   ];
@@ -134,6 +135,23 @@ it('runs a command that carries a purpose and sends only the command to the envi
   const sent = request.mock.calls.filter(([method]) => method === 'env.exec');
   expect(sent).toHaveLength(1);
   expect(JSON.stringify(sent[0])).not.toContain('List the files');
+});
+
+it('processes a picture of the task folder, with relative paths, and words what it refuses', async () => {
+  const entries = new Map([['in/a.png', await sharp({ create: { width: 20, height: 10, channels: 3, background: 'red' } }).png().toBuffer()]]);
+  const request = vi.fn(async (_method: string, params: { op: string; path: { path: string }; data?: string }) => {
+    if (params.op === 'read') return { data: entries.get(params.path.path)!.toString('base64') };
+    if (params.op === 'write') entries.set(params.path.path, Buffer.from(params.data!, 'base64'));
+    return params.op === 'list' ? { entries: [{ name: 'out', kind: 'directory' }] } : { ok: true };
+  });
+  const invoker = worker(undefined, { request } as unknown as WorkerToolInvokerOptions['daemon']);
+  const call = (input: Record<string, unknown>) => invoker.executeAnyTool('process_image', input, undefined, undefined, { toolCallId: 'call' });
+  const resized = await call({ input_path: 'in/a.png', output_path: 'out/b.png', action: 'resize', width: 5, height: 6 });
+  expect(resized).toContain('/workspace/out/b.png');
+  expect(await sharp(entries.get('out/b.png')).metadata()).toMatchObject({ format: 'png', width: 5, height: 6 });
+  expect(await call({ input_path: 'in/a.png', output_path: '/etc/b.png', action: 'convert' })).toMatch(/^Error/);
+  expect(await call({ input_path: '/etc/passwd', output_path: 'out/c.png', action: 'convert' })).toMatch(/^Error/);
+  expect([...entries.keys()]).toEqual(['in/a.png', 'out/b.png']);
 });
 
 it.each([undefined, { version: 1, source: 'trigger', capability: 'read_tools' }] satisfies WorkerToolInvokerOptions['ceiling'][])(

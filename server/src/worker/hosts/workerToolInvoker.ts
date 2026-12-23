@@ -26,6 +26,8 @@ import { createCapabilitySnapshotTool, createToolSearchTool, formatSystemInfo, s
 import { classifyConcurrencySafety } from '@/core/tools/toolInventory';
 import { TOOL_NAMES } from '@/core/tools/toolNames';
 import { runCommandTool } from '@/core/tools/definitions/commandTools';
+import { processImageTool } from '@/core/tools/definitions/processImageTool';
+import { createWorkerEditImageTool, createWorkerGenerateImageTool, generateImageTargets } from './workerImages';
 import { createEnvFetchTool } from './envFetch';
 import { createWebSearchTool, DEFAULT_SEARCH_MARKET } from '@/core/tools/definitions/webTools';
 import { commandInput, createEnvJobTools, runEnvCommand, startEnvJob } from './envJobs';
@@ -57,6 +59,7 @@ const WRITING_FILE_TOOLS: ReadonlySet<string> = new Set([writeFileTool, editFile
 const MULTI_FILE_TOOLS: readonly ToolDefinition[] = [
   applyPatchTool,
   createPresentFilesTool(() => ({ allows: async target => isEnvPath(target), release: () => {} })),
+  processImageTool,
 ];
 
 /** The entries a file tool acts on, for the run's permission ceiling. A patch that cannot be parsed names none; the tool reports it. */
@@ -72,6 +75,11 @@ function fileTargets(name: string, input: Record<string, unknown>): Array<{ path
       .map(target => ({ path: resolvePatchPath(target, ENV_WORKSPACE), capability: 'write' }));
   }
   if (name === TOOL_NAMES.PRESENT_FILES) return parsePresentedFilesInput(input.files).map(file => ({ path: resolve(file.path), capability: 'read' }));
+  if (name === TOOL_NAMES.PROCESS_IMAGE) {
+    return [{ path: resolve(input.input_path), capability: 'read' }, { path: resolve(input.output_path), capability: 'write' }];
+  }
+  if (name === TOOL_NAMES.GENERATE_IMAGE) return generateImageTargets(input);
+  if (name === TOOL_NAMES.EDIT_IMAGE) return [{ path: ENV_WORKSPACE, capability: 'write' }];
   return [];
 }
 
@@ -184,6 +192,7 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
   const fetchTool = createEnvFetchTool(options.daemon);
   catalog.set(fetchTool.name, fetchTool);
   for (const tool of createEnvJobTools(options.daemon)) catalog.set(tool.name, tool);
+  for (const tool of [createWorkerGenerateImageTool(options.daemon), createWorkerEditImageTool(options.daemon)]) catalog.set(tool.name, tool);
   for (const tool of options.browserTools ?? []) catalog.set(tool.name, tool);
   catalog.set(askUserQuestionTool.name, { ...askUserQuestionTool, externalEffect: 'none', location: 'server' });
   // The daemon owns the conversation's goal: it applies the call and words the result.
@@ -275,6 +284,9 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
     if (FILE_TOOLS.some(fileTool => fileTool.name === tool.name)) {
       const target = typeof input.path === 'string' && input.path ? path.posix.resolve(ENV_WORKSPACE, input.path) : ENV_WORKSPACE;
       resolved = { ...input, path: target };
+    } else if (tool.name === processImageTool.name) {
+      const [source, output] = fileTargets(tool.name, input);
+      resolved = { ...input, input_path: source.path, output_path: output.path };
     } else if (!MULTI_FILE_TOOLS.some(fileTool => fileTool.name === tool.name)) {
       return tool.execute(input, base);
     }

@@ -2,6 +2,7 @@ import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { Conversation, Message } from '@/types';
+import { imageEditRequestSchema } from '@/types/media';
 import type { GoalState } from '@/core/goal/goalTypes';
 import type { SettingsState } from '@/stores/settingsStore';
 import type { RuntimeDirectories, RuntimeHost } from '@/core/agent/runtimeHost';
@@ -523,6 +524,7 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
         timestamp: Date.now(), loopId: runId, runState: 'running',
         ...(start.hidden || start.goal ? { isSystem: true } : {}),
         ...(start.goal ? { goalRound: { ...start.goal } } : {}),
+        ...(start.imageEdit && { imageEditRequest: imageEditRequestSchema.parse(start.imageEdit) }),
       };
       if (!entry) conversation.messages.push(userEntry);
       const toolList = tools.invoker.getAllTools().map(({ execute, ...definition }) => { void execute; return definition; });

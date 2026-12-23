@@ -4047,6 +4047,7 @@ const enUS: TranslationDict = {
     cloudFolderInUse: 'A task is using this cloud folder, so it cannot be deleted right now.',
     cloudFileExcluded: 'Passwords, keys, and sensitive files are not uploaded to the cloud.',
     wordsOnlyMessage: 'Answers to a question and messages to a conversation on another computer can only be text. Remove the images and files first.',
+    imageEditNeedsUpdate: 'Abu on the server is too old to edit images. Update it first. Your changes are kept.',
     savedFileNotice: 'Saved to computer: {name}',
     scanFailed: 'Cannot read this folder: {reason}',
     scanFolderNotPicked: 'This location can be read once you pick it in the folder dialog. Choose this working folder again, then click Scan Again.',
@@ -4721,6 +4722,7 @@ const enUS: TranslationDict = {
     media: {
       errNoImageBackend: 'No image-generation backend configured. Please add one in Settings → Image Generation.',
       errNoImageData: 'Error: API returned no image data',
+      editSubmitted: 'Error: This image edit has already been submitted and its result is not known. It was not submitted again, so that it is not charged twice.',
       imageSaved: 'Image saved to: {path}',
       revisedPrompt: '\nRevised prompt: {prompt}',
       errUnsupportedAction: 'Error: Unsupported action "{action}". Use one of: {valid}',

@@ -78,6 +78,26 @@ describe('cloud transfer records', () => {
     db.close();
   });
 
+  it('keeps the image edit of a follow-up across a restart and refuses one with unknown fields', () => {
+    const place = { serverId: 'A', deviceId: 'D', dataEpoch: 'E', conversationId: 'X', localConversationId: 'local' };
+    const imageEdit = {
+      schemaVersion: 1, id: 'P', scope: 'local', conversationId: 'local', messageId: 'P',
+      sourceArtifactId: 'image', sourceCaptureId: 'capture', sourceDigest: SHA, prompt: 'Make it green',
+      comments: [], markup: [], region: [], backendId: 'images', capabilityVersion: '1',
+      attachmentRefs: [{ kind: 'source', mimeType: 'image/png', width: 8, height: 8, byteLength: 1,
+        fileRef: { originalPath: '/outputs/cloud-edits/P/image-edit-source.png', captureId: 'capture', contentDigest: SHA } }],
+    };
+    const input = { ...place, messageId: 'P', requestId: 'P', kind: 'followUp', text: 'Make it green', timestamp: 1,
+      attachmentPaths: ['/outputs/cloud-edits/P/image-edit-source.png'], messageContent: 'Make it green', task: upload().task, mayHaveRun: false };
+    const records = createUploadRecords(dataDir);
+    expect(() => records.pending('ops.open', { ...input, imageEdit: { ...imageEdit, apiKey: 'secret' } })).toThrow();
+    records.pending('ops.open', { ...input, imageEdit });
+    records.close();
+    const reopened = createUploadRecords(dataDir);
+    expect(reopened.pending('ops.list', {})).toMatchObject([{ messageId: 'P', imageEdit }]);
+    reopened.close();
+  });
+
   it('does not bind an offline input when another send opens or a stop arrives', () => {
     const place = { serverId: 'A', deviceId: 'D', conversationId: 'X', localConversationId: 'local' };
     const input = { ...place, messageId: 'P', requestId: 'P', kind: 'followUp', text: 'P', timestamp: 1,

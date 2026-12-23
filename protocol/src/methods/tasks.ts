@@ -220,10 +220,15 @@ export const taskMethods = {
   'tasks.send': {
     // `attachments`: files already in the task's folder under `.abu-attachments/<clientRequestId>/`
     // (`uploads.begin` with `conversationId`, or `cloudFolders.files.put`). A message carries words, attachments or both.
+    // `imageEdit` (servers advertising `images`): the image edit the message submits. Its `id` is the
+    // `clientRequestId`, and each of its pictures is the attachment `image-edit-<kind>.png`.
     params: mutation({
       conversationId: id,
       message: z.string(),
       attachments: z.array(filePath).optional(),
+      imageEdit: jsonObject.optional(),
+    }).refine(({ message, imageEdit }) => message.trim().length > 0 || imageEdit === undefined, {
+      message: 'An image edit requires text',
     }).refine(({ message, attachments }) => message.length > 0 || (attachments !== undefined && attachments.length > 0), {
       message: 'A message requires text or at least one attachment',
     }),

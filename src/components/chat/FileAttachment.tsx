@@ -456,7 +456,7 @@ function fitThumbnail(size: { w: number; h: number }): { width: number; height: 
   return { width: Math.round(size.w * scale), height: Math.round(size.h * scale) };
 }
 
-/** An image whose card reads a kept copy: it is viewed and saved, and has no editing. */
+/** What the card of an image that reads a kept copy of a cloud file does to view and save it. */
 export interface KeptImageActions {
   onOpen: () => void;
   onSave: () => void;
@@ -467,12 +467,15 @@ export const ImagePreviewCard = memo(function ImagePreviewCard({ filePath, conve
   const openPreview = usePreviewStore((s) => s.openPreview);
   const { t } = useI18n();
   const conversationId = useChatStore(state => ownerConversationId ?? state.activeConversationId);
+  // The source of an edit is kept with a conversation of this computer; one shown from the server alone has no place for it.
+  const editable = useChatStore(state => !kept || (!!conversationId && conversationId in state.conversationIndex));
   const reportError = (error: unknown) => useToastStore.getState().addToast({ type: 'error', title: t.media.editUnavailable, message: error instanceof Error ? error.message : String(error) });
+  const open = () => { if (kept) kept.onOpen(); else openPreview(filePath); };
   const editImage = async () => {
     if (!conversationId) return;
     const scope = getComposerDraftScopeForEnterpriseMode(useEnterpriseStore.getState().mode);
     await activateImageEditing({ conversationId, composerKey: getComposerDraftKey(conversationId, scope), scope, filePath });
-    openPreview(filePath);
+    open();
   };
   const saveImage = async () => {
     const destinationPath = await saveDialog({ defaultPath: getBaseName(filePath) });
@@ -522,7 +525,7 @@ export const ImagePreviewCard = memo(function ImagePreviewCard({ filePath, conve
           chrome. Metadata + actions live in a hover overlay so the default
           look is just a clean rounded thumbnail. */}
       <Pressable
-        onClick={() => { if (kept) kept.onOpen(); else openPreview(filePath); }}
+        onClick={open}
         className="block"
         title={t.chat.clickToPreview}
       >
@@ -552,12 +555,12 @@ export const ImagePreviewCard = memo(function ImagePreviewCard({ filePath, conve
           <span className="min-w-0 truncate rounded-control bg-surface/90 px-2 py-1 text-caption text-label">
             {fileName}
           </span>
-          {kept ? (
-            <Pressable aria-label={t.cloud.saveToComputer} title={t.cloud.saveToComputer} onClick={kept.onSave} className="pointer-events-auto ml-auto flex h-7 w-7 shrink-0 items-center justify-center rounded-control bg-surface/90 text-label hover:bg-raised"><Icon icon={AppIcons.download} size="sm" /></Pressable>
-          ) : <>
-          <Pressable aria-label={t.media.editImage} title={t.media.editImage} onClick={() => void editImage().then(undefined, reportError)} className="pointer-events-auto ml-auto flex h-7 w-7 shrink-0 items-center justify-center rounded-control bg-surface/90 text-label hover:bg-raised"><Icon icon={AppIcons.rename} size="sm" /></Pressable>
-          <Pressable aria-label={t.panel.saveAs} title={t.panel.saveAs} onClick={() => void saveImage().then(undefined, error => useToastStore.getState().addToast({ type: 'error', title: t.panel.saveAsFailed, message: String(error) }))} className="pointer-events-auto flex h-7 w-7 shrink-0 items-center justify-center rounded-control bg-surface/90 text-label hover:bg-raised"><Icon icon={AppIcons.download} size="sm" /></Pressable>
-          </>}
+          <div className="pointer-events-auto ml-auto flex shrink-0 items-center gap-1">
+            {editable && <Pressable aria-label={t.media.editImage} title={t.media.editImage} onClick={() => void editImage().then(undefined, reportError)} className="flex h-7 w-7 items-center justify-center rounded-control bg-surface/90 text-label hover:bg-raised"><Icon icon={AppIcons.rename} size="sm" /></Pressable>}
+            {kept
+              ? <Pressable aria-label={t.cloud.saveToComputer} title={t.cloud.saveToComputer} onClick={kept.onSave} className="flex h-7 w-7 items-center justify-center rounded-control bg-surface/90 text-label hover:bg-raised"><Icon icon={AppIcons.download} size="sm" /></Pressable>
+              : <Pressable aria-label={t.panel.saveAs} title={t.panel.saveAs} onClick={() => void saveImage().then(undefined, error => useToastStore.getState().addToast({ type: 'error', title: t.panel.saveAsFailed, message: String(error) }))} className="flex h-7 w-7 items-center justify-center rounded-control bg-surface/90 text-label hover:bg-raised"><Icon icon={AppIcons.download} size="sm" /></Pressable>}
+          </div>
         </div>
       )}
     </div>

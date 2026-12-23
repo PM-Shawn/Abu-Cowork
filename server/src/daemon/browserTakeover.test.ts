@@ -38,7 +38,7 @@ interface BrowserFixture {
   restart(): Promise<void>;
   config: ReturnType<typeof createBrowserPermissionConfig>;
   workers: { handler: workerProcess.WorkerHandler; settings: ReturnType<typeof vi.fn>; started: Promise<void>; exit(): void;
-    refuseSettings: boolean; alive: boolean }[];
+    refuseSettings: boolean; alive: boolean; conversationId?: string }[];
   enqueue(conversationId: string): string;
   enterLogin(worker: workerProcess.WorkerHandler): Promise<unknown>;
   declineLogin(): void;
@@ -73,6 +73,7 @@ async function waitingBrowserService(test: (fixture: BrowserFixture) => Promise<
       request: async (method, params) => {
         if (method === 'worker.start') {
           starts.push(params.mode);
+          worker.conversationId = params.conversationId as string;
           started.resolve();
         }
         if (method === 'worker.settings') {
@@ -415,8 +416,10 @@ it('sends a changed permission mode to the worker of its conversation once, and 
     service.configure({ conversationId: 'a', permissionMode: 'autonomous' });
     await service.syncPermissionMode('a');
     await service.syncPermissionMode('a');
-    expect(workers[0].settings.mock.calls.slice(1)).toEqual([[{ revision: 2, settings: { permissionMode: 'autonomous' } }]]);
-    expect(workers[1].settings).toHaveBeenCalledTimes(1);
+    // The two tasks start side by side, so either worker can be the first.
+    const [a, b] = ['a', 'b'].map(id => workers.find(worker => worker.conversationId === id)!);
+    expect(a.settings.mock.calls.slice(1)).toEqual([[{ revision: 2, settings: { permissionMode: 'autonomous' } }]]);
+    expect(b.settings).toHaveBeenCalledTimes(1);
   }, 16 * 2 ** 30));
 
 it('stops a running worker that refuses a changed permission mode, and continues the task on a new worker', () =>

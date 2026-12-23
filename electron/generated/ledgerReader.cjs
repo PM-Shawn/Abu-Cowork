@@ -19846,6 +19846,12 @@ var imageEditRequestSchema = external_exports.object({
     context.addIssue({ code: "custom", message: "A masked edit carries markup in its reference image" });
   }
 });
+function imageEditFileName(kind) {
+  return `image-edit-${kind}.png`;
+}
+function isCloudImageEdit(request) {
+  return request.attachmentRefs.every(({ kind, fileRef }) => fileRef.originalPath.replace(/\\/g, "/").endsWith(`/${request.id}/${imageEditFileName(kind)}`));
+}
 var imageEditSubmissionSchema = external_exports.object({
   id: identifier,
   messageId: identifier,
@@ -19889,7 +19895,7 @@ function parseMessageMedia(message, conversationId) {
   }
   if (message.imageEditRequest !== void 0) {
     media.imageEditRequest = imageEditRequestSchema.parse(message.imageEditRequest);
-    if (media.imageEditRequest.messageId !== message.id || conversationId && media.imageEditRequest.conversationId !== conversationId) {
+    if (media.imageEditRequest.messageId !== message.id || conversationId && media.imageEditRequest.conversationId !== conversationId && !isCloudImageEdit(media.imageEditRequest)) {
       throw new Error("Image edit request belongs to another message or conversation");
     }
   }

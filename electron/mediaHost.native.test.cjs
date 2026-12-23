@@ -52,6 +52,33 @@ async function prepareEdit(f, id, source) {
   });
 }
 
+test('a cloud edit keeps its pictures in the conversation until they are discarded', async t => {
+  const f = await fixture(t);
+  const id = '00000000-0000-4000-8000-000000000001';
+  const source = await f.host.dispatch(f.sender, 'capture', { conversationId: f.conversationId, fileRef: { originalPath: f.filePath } });
+  const draft = {
+    id, messageId: id, scope: f.host.scope, conversationId: f.conversationId,
+    sourceArtifactId: 'source-1', sourceCaptureId: source.fileRef.captureId, sourceDigest: source.fileRef.contentDigest,
+    source, activeTool: 'prompt', prompt: 'Make it green', comments: [], markup: [], region: [],
+  };
+  const backend = { id: 'images', vendor: 'openai', model: 'gpt-image-2.5-sunburst', baseUrl: 'https://api.openai.com/v1', apiKey: 'test-boundary-credential' };
+  const captured = f.host.resolveFile(f.conversationId, source.fileRef).path;
+  const { request, files } = await f.host.dispatch(f.sender, 'prepare-cloud-edit', { draft, backend });
+  assert.deepEqual(files, [path.join(f.outputs, 'cloud-edits', id, 'image-edit-source.png')]);
+  assert.equal(request.id, id);
+  assert.ok(fs.existsSync(captured), 'the open draft still uses its capture');
+  await assert.rejects(f.host.dispatch(f.sender, 'get-edit', { conversationId: f.conversationId, requestId: id }), /unavailable/);
+  for (const requestId of ['..', '../../outputs', undefined]) {
+    await assert.rejects(async () => f.host.dispatch(f.sender, 'discard-cloud-edit', { conversationId: f.conversationId, requestId }), /invalid/);
+    await assert.rejects(f.host.dispatch(f.sender, 'prepare-cloud-edit', { draft: { ...draft, id: requestId }, backend }), /invalid/);
+  }
+  assert.ok(fs.existsSync(files[0]));
+  await f.host.dispatch(f.sender, 'discard-cloud-edit', { conversationId: f.conversationId, requestId: id });
+  assert.equal(fs.existsSync(path.dirname(files[0])), false);
+  await f.host.dispatch(f.sender, 'release-capture', { conversationId: f.conversationId, fileRef: source.fileRef });
+  assert.equal(fs.existsSync(captured), false);
+});
+
 function persistRequest(f, record) {
   fs.writeFileSync(path.join(f.root, 'conversations', f.conversationId, 'messages.jsonl'), JSON.stringify({
     id: record.request.messageId, role: 'user', content: record.request.prompt, timestamp: 1, imageEditRequest: record.request,

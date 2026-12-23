@@ -1062,6 +1062,16 @@ describe('MessageBubble redo question', () => {
     expect(screen.queryByRole('button')).toBeNull();
   });
 
+  it('offers the actions of a reply that is a picture alone', () => {
+    const picture: Message = { ...answer, content: '', mediaArtifacts: [{
+      schemaVersion: 1, id: 'picture', conversationId: CONVERSATION, messageId: answer.id, kind: 'image', mimeType: 'image/png',
+      fileRef: { originalPath: '/media/picture.png', contentDigest: 'a'.repeat(64) }, byteLength: 1, width: 1, height: 1, groupId: 'group', order: 0,
+    }] };
+    seed([question, picture]);
+    render(<MessageBubble message={picture} actionsOnly />);
+    expect(screen.getByRole('button', { name: 'Branch into a new chat' })).toBeEnabled();
+  });
+
   it('withdraws redo when the conversation moves during confirmation', async () => {
     seed([question, answer, ...laterTurns(1)]);
     render(<><MessageBubble message={question} /><MessageBubble message={answer} /></>);

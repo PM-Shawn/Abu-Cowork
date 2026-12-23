@@ -4897,6 +4897,7 @@ export interface TranslationDict {
     cloudFolderInUse: string;
     cloudFileExcluded: string;
     wordsOnlyMessage: string;
+    imageEditNeedsUpdate: string;
     savedFileNotice: string;
     scanFailed: string;
     scanFolderNotPicked: string;
@@ -5798,6 +5799,8 @@ export interface TranslationDict {
       errNoImageBackend: string;
       /** API returned no image data. */
       errNoImageData: string;
+      /** edit_image: another call sent this edit and its result is not known here. */
+      editSubmitted: string;
       /** Image saved. {path} */
       imageSaved: string;
       /** Revised prompt suffix. {prompt} */

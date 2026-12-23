@@ -147,7 +147,7 @@ it.each(['online', 'after reconnect'] as const)('applies shared setting deletion
   const events = createEventLog(store);
   const deps = { store, identity, events, router: new MethodRouter(), registry: new SessionRegistry(),
     idempotency: new IdempotencyCache(store),
-    versions: { serverVersion: '1', protocolVersion: 2, minClientProtocol: 2, capabilities: ['library'] } };
+    versions: { serverVersion: '1', protocolVersion: 2, minClientProtocol: 2, capabilities: ['library', 'images'] } };
   let preferencesApplied = 0;
   let permissionsSent = 0;
   registerMigrationMethods(store, { ...deps, endpointId: identity.endpointId, transfers: new TransferRegistry(clock), stop: async () => {} },

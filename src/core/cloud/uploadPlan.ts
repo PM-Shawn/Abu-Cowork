@@ -6,6 +6,7 @@
  */
 import { methods, RpcErrorCode, uploadChunkSizes, uploadSpaceNeeded, type BulkUploadAck } from '@abu/protocol';
 import type { z } from 'zod';
+import type { ImageEditRequest } from '@/types/media';
 import { CloudDisconnectedError, CloudRpcError, type CloudClient } from './client';
 import type { CloudAction } from './bridge';
 import { attachmentFolder, messageWithAttachments, planCloudAttachments, type CloudAttachment } from './attachments';
@@ -424,6 +425,8 @@ export async function sendCloudFollowUpMessage(
     attachments: readonly string[];
     cloudFolderId?: string;
     task: CloudTaskRequest;
+    /** The image edit of the message, whose pictures are among `attachments`. */
+    imageEdit?: ImageEditRequest;
   },
   onProgress: (progress: UploadProgress) => void = () => {},
   beforeSend?: () => Promise<boolean>,
@@ -449,6 +452,7 @@ export async function sendCloudFollowUpMessage(
       conversationId: input.conversationId,
       message: input.message,
       ...(sending ? { attachments: sending.paths } : {}),
+      ...(input.imageEdit && { imageEdit: input.imageEdit }),
       clientRequestId: sending?.messageId ?? input.messageId,
     });
   } catch (error) {

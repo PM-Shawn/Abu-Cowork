@@ -111,6 +111,18 @@ export type ImageRegionStroke = z.infer<typeof imageRegionStrokeSchema>;
 export type ImageEditAttachment = z.infer<typeof imageEditAttachmentSchema>;
 export type ImageEditRequest = z.infer<typeof imageEditRequestSchema>;
 export type ImageEditTool = 'prompt' | 'comments' | 'markup' | 'region';
+
+/** The name an image of an edit has among the attachments of a cloud message. */
+export function imageEditFileName(kind: ImageEditAttachment['kind']): string {
+  return `image-edit-${kind}.png`;
+}
+
+/** Whether the server carries out this edit: its pictures are the attachments of the message, in a folder named after the edit. */
+export function isCloudImageEdit(request: Pick<ImageEditRequest, 'id' | 'attachmentRefs'>): boolean {
+  return request.attachmentRefs.every(({ kind, fileRef }) =>
+    fileRef.originalPath.replace(/\\/g, '/').endsWith(`/${request.id}/${imageEditFileName(kind)}`));
+}
+
 export type ImageAspectRatio = '1:1' | '3:4' | '4:3' | '9:16' | '16:9';
 
 export interface ImageEditDraft {
@@ -183,8 +195,9 @@ export function parseMessageMedia(
   }
   if (message.imageEditRequest !== undefined) {
     media.imageEditRequest = imageEditRequestSchema.parse(message.imageEditRequest);
+    // An edit of a cloud task names the conversation by its id on the server.
     if (media.imageEditRequest.messageId !== message.id
-      || (conversationId && media.imageEditRequest.conversationId !== conversationId)) {
+      || (conversationId && media.imageEditRequest.conversationId !== conversationId && !isCloudImageEdit(media.imageEditRequest))) {
       throw new Error('Image edit request belongs to another message or conversation');
     }
   }

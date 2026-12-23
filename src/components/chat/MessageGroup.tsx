@@ -49,6 +49,8 @@ import { collectPresentedFiles } from '@/utils/presentedFiles';
 import { isVideoFile } from '@/core/media/mediaTypes';
 import VideoPreview from '@/components/preview/VideoPreview';
 import { ImageEditStatus } from './ImageEditStatus';
+import { localImageEdit } from '@/core/media/mediaJobs';
+import { isCloudImageEdit } from '@/types/media';
 import { collectTurnFilePaths, resolveFileMention } from '@/utils/turnFileMentions';
 import { usePresentFilesOnDisk } from '@/hooks/usePresentFilesOnDisk';
 import { parseSearchResults, stripSourcesBlock, parseSourcesFromText } from '@/utils/searchParser';
@@ -1352,7 +1354,7 @@ export default function MessageGroup({ conversationId, messages, failure, readOn
       {userMsg && <MessageErrorBoundary><MessageBubble message={userMsg} readOnly={readOnly} cloudRunning={cloudRunning} failure={failure} /></MessageErrorBoundary>}
 
       {/* Multiple assistant messages grouped with single avatar */}
-      {(assistantMsgs.length > 0 || isStopped || userMsg?.imageEditRequest) && (
+      {(assistantMsgs.length > 0 || isStopped || (userMsg?.imageEditRequest && !isCloudImageEdit(userMsg.imageEditRequest))) && (
         <div className="flex gap-3 w-full overflow-hidden group">
           {/* ABU Avatar - only shown once for the group (the leader's in a team conversation) */}
           <AssistantRowAvatar avatar={teamLeader ? <AgentAvatar agent={teamLeader.leader} size="md" round /> : undefined} name={teamLeader?.leaderName} />
@@ -1565,7 +1567,10 @@ export default function MessageGroup({ conversationId, messages, failure, readOn
             {/* File attachments - show when this group's execution is done.
                 Previous groups always show; last group waits for global status
                 to ensure intermediate scripts are properly filtered out. */}
-            {messages.flatMap(message => message.imageEditRequest && !message.inheritedFromBranch ? [<ImageEditStatus key={message.id} request={message.imageEditRequest} />] : [])}
+            {messages.flatMap(message => {
+              const request = localImageEdit(message);
+              return request ? [<ImageEditStatus key={message.id} request={request} />] : [];
+            })}
             {messages.some(message => message.mediaArtifacts?.length) && <div className="mt-2 flex flex-wrap gap-3">
               {messages.flatMap(message => message.mediaArtifacts ?? []).map(artifact => artifact.kind === 'video'
                 ? <VideoPreview key={artifact.id} filePath={artifact.fileRef.originalPath} conversationId={conversationId} inline />

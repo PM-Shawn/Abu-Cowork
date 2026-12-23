@@ -35,7 +35,8 @@ export function toEnvPath(target: string): EnvPath {
   throw new FileOperationDenied(`Error: ${target} is outside the task environment`);
 }
 
-function writablePath(target: string): EnvPath {
+/** The environment's own form of a path a tool may write. */
+export function writablePath(target: string): EnvPath {
   const resolved = toEnvPath(target);
   if (resolved.root === 'skills') throw new FileOperationDenied('Skills are read-only');
   return resolved;

@@ -2,9 +2,10 @@ export { imageEditRequestSchema, imageEditAttachmentSchema, imageEditSubmissionS
 export { detachMediaJob, recoverMediaJob, transitionMediaJob } from '@/core/session/mediaJob';
 export { createConversationPaths, assertConversationId } from '@/core/session/conversationPaths';
 export { collectPresentedFiles } from '@/utils/presentedFiles';
-export { mediaFileRefSchema } from '@/types/media';
+export { imageEditFileName, isCloudImageEdit, mediaFileRefSchema } from '@/types/media';
 export { mediaMimeType } from './mediaTypes';
 export { imageEditCapabilities } from './imageEditCapabilities';
+export { buildImageEditRequest, imageEditPrompt, MAX_IMAGE_EDIT_PROMPT_CHARS } from './imageEditRequest';
 export { imageLayerSvg } from './imageLayerExport';
 export { foldLog } from '@/core/session/outputManifestRecords';
 export { redactFailureText } from '@/core/diagnostic/scrub';

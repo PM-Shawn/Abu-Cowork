@@ -177,6 +177,29 @@ function createMediaHost({ dataRoot, getConversation, onChange, assertCapacity =
     return released;
   }
 
+  /** Where the pictures of an edit sent to a cloud task are kept; they go when the conversation is deleted. */
+  function cloudEditDirectory(conversationId, requestId) {
+    if (typeof requestId !== 'string' || !/^[a-f0-9-]{36}$/.test(requestId)) throw new Error('Image edit id is invalid');
+    assertConversation(conversationId);
+    const outputs = paths.outputsDir(conversationId);
+    if (fs.existsSync(outputs) && fs.realpathSync(outputs) !== path.resolve(outputs)) throw new Error('Media output directory changed');
+    return path.join(outputs, 'cloud-edits', requestId);
+  }
+
+  /** Runs `use` while the capture `draft` is made from stays, then releases it unless something else uses it. */
+  async function withDraftSource(draft, use) {
+    const preparation = Symbol();
+    const { conversationId, source } = draft;
+    const fileRef = mediaFileRefSchema.parse(source.fileRef);
+    preparations.set(preparation, { conversationId, fileRef });
+    try {
+      return await use();
+    } finally {
+      preparations.delete(preparation);
+      if (!sourceInUse(fileRef.captureId) && !deleted.has(conversationId) && getConversation(conversationId)) captures.release(conversationId, fileRef);
+    }
+  }
+
   const saved = edits.jobs.list();
   const inaccessible = new Set();
   for (const record of saved) {
@@ -242,11 +265,7 @@ function createMediaHost({ dataRoot, getConversation, onChange, assertCapacity =
       if (action === 'prepare-edit') {
         const owner = captureOwner(sender);
         const generation = owner.generation;
-        const preparation = Symbol();
-        const { conversationId, source } = request.draft;
-        const fileRef = mediaFileRefSchema.parse(source.fileRef);
-        preparations.set(preparation, { conversationId, fileRef });
-        try {
+        return withDraftSource(request.draft, async () => {
           const record = await edits.prepare(request.draft, request.backend);
           if (sender.isDestroyed() || generation !== owner.generation) {
             discardPrepared(record.request.conversationId, record.request.id);
@@ -254,10 +273,15 @@ function createMediaHost({ dataRoot, getConversation, onChange, assertCapacity =
           }
           owner.requests.set(`${record.request.conversationId}\0${record.request.id}`, { conversationId: record.request.conversationId, requestId: record.request.id });
           return record;
-        } finally {
-          preparations.delete(preparation);
-          if (!sourceInUse(fileRef.captureId) && !deleted.has(conversationId) && getConversation(conversationId)) captures.release(conversationId, fileRef);
-        }
+        });
+      }
+      if (action === 'prepare-cloud-edit') {
+        const { conversationId, id } = request.draft;
+        const directory = cloudEditDirectory(conversationId, id);
+        return withDraftSource(request.draft, () => edits.prepareCloud(request.draft, request.backend, directory));
+      }
+      if (action === 'discard-cloud-edit') {
+        return fs.promises.rm(cloudEditDirectory(request.conversationId, request.requestId), { recursive: true, force: true });
       }
       if (action === 'discard-prepared-edit') return discardPrepared(request.conversationId, request.requestId);
       if (action === 'get-edit') return edits.jobs.get(request.conversationId, request.requestId);

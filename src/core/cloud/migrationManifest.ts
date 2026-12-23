@@ -1,4 +1,4 @@
-import type { methods } from '@abu/protocol';
+import { CAPABILITIES, type methods } from '@abu/protocol';
 import type { z } from 'zod';
 import { isFirstPartyMCPServer } from '@/core/agent/mcpDiscovery';
 import { mcpManager } from '@/core/mcp/client';
@@ -56,9 +56,11 @@ export interface MigrationLedger {
  * The settings that shape how a task runs, as this desktop runs with them: the language
  * resolved, values left unset absent. Interface state, the window, appearance, shortcuts,
  * this computer's paths and the tools a server task cannot use (sandbox, computer
- * control) stay on the desktop.
+ * control) stay on the desktop. A server refuses preferences it does not know, so those that
+ * came with a capability go only to servers with it.
  */
-export function readTaskPreferences(settings: SettingsState): Preferences {
+export function readTaskPreferences(settings: SettingsState, capabilities: readonly string[] = CAPABILITIES): Preferences {
+  const { defaultId, watermark } = settings.imageGeneration;
   return JSON.parse(JSON.stringify({
     browserPermissionConfigV2: settings.browserPermissionConfigV2,
     activeModel: settings.activeModel,
@@ -73,6 +75,7 @@ export function readTaskPreferences(settings: SettingsState): Preferences {
     soul: { proactivity: settings.soul.proactivity },
     soulInitialized: settings.soulInitialized,
     safety: settings.safety,
+    ...(capabilities.includes('images') && { imageService: { defaultId, watermark } }),
   })) as Preferences;
 }
 
@@ -275,7 +278,7 @@ export async function confirmMigration(connection: CloudConnection, sources: Mig
       status: previous && ['applied', 'unchanged'].includes(previous.status) ? previous.status : 'pending' });
   }
   await save();
-  const preferences = readTaskPreferences(useSettingsStore.getState());
+  const preferences = readTaskPreferences(useSettingsStore.getState(), hello.capabilities);
   const { ledger, result: settings } = await syncMigrationSettings({ ...sources, preferences }, cloudExclusions, {}, clock.tick, {
     ...port,
     async send(options) {
@@ -427,7 +430,7 @@ export function installDesktopLibrarySync(connection: CloudConnection): () => Pr
       }
     }
     const settings = useSettingsStore.getState();
-    const sources = { ...await readMigrationSettings(settings, editedCredentials), preferences: readTaskPreferences(settings) };
+    const sources = { ...await readMigrationSettings(settings, editedCredentials), preferences: readTaskPreferences(settings, hello.capabilities) };
     if (settingsChanged || connection.connectionClock()?.hello !== hello) return;
     const port = migrationPort(connection);
     const { ledger, result } = await syncMigrationSettings(sources, stored.cloudExclusions, prior, clock.tick, {

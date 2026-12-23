@@ -22,6 +22,7 @@ import { setWritableOn, useHandoffStore } from '@/core/cloud/handoffStore';
 import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore, type CloudGoal } from '@/stores/cloudTaskStore';
 import { useEnterpriseStore } from '@/stores/enterpriseStore';
+import { useImageEditStore } from '@/stores/imageEditStore';
 import { usePreviewStore } from '@/stores/previewStore';
 import { DEFAULT_RUN_LOCATION, useRunLocationStore } from '@/stores/runLocationStore';
 import { useSettingsStore } from '@/stores/settingsStore';
@@ -32,6 +33,8 @@ import { format, getI18n, getLanguageSetting, setLanguage } from '@/i18n';
 import { formatCloudBytes } from '@/core/cloud/cloudTaskRuntime';
 import { uploadRecordAnswers } from '@/test/uploadRecordAnswers';
 import { pendingDatabase } from '@/test/pendingDatabase';
+import type { ImageEditDraft, ImageEditRequest } from '@/types/media';
+import { invokeElectronMedia } from '@/utils/electronHost';
 import {
   clearAllComposerDrafts,
   getComposerDraftKey,
@@ -68,6 +71,7 @@ vi.mock('@/utils/electronHost', () => ({
   releaseElectronUserAttachment: vi.fn(),
   selectElectronUserAttachments: vi.fn(),
   canonicalizeElectronPathForPolicy: vi.fn(async () => null),
+  invokeElectronMedia: vi.fn(),
 }));
 
 // The conversation's output folder on disk, where the images of a message are saved (the file
@@ -409,6 +413,165 @@ describe('ChatView cloud sends', () => {
       clientRequestId: followUp.id,
     });
     expect(useToastStore.getState().toasts).toEqual([]);
+  });
+
+  describe('an image edit', () => {
+    const PATH = '/Users/demo/.abu/conversations/local/outputs/kept/chart.png';
+    const digest = 'b'.repeat(64);
+    const source = {
+      kind: 'source' as const, mimeType: 'image/png' as const, width: 80, height: 60, byteLength: 3,
+      fileRef: { originalPath: PATH, captureId: 'capture-1', contentDigest: digest },
+    };
+    const media = vi.mocked(invokeElectronMedia);
+    const mediaCalls = (action: string) => media.mock.calls.filter(([name]) => name === action).map(([, request]) => request as Record<string, unknown>);
+
+    /** A finished cloud conversation whose composer holds an edit of a picture of it. */
+    function drawnOn(patch: Partial<ImageEditDraft>, capabilities = ['images']) {
+      const convId = useChatStore.getState().createConversation();
+      useChatStore.getState().addMessage(convId, { id: 'm1', role: 'user', content: '画一张图', timestamp: 1_796_860_800_000 });
+      useCloudTaskStore.getState().link(convId, 'cloud-1', SERVER.serverId);
+      useCloudTaskStore.getState().setConversations([{
+        id: 'cloud-1', title: '画一张图', location: 'cloud', locationCurrent: true, status: 'finished', updatedAt: 1, contentRevision: 1,
+        workspaceKind: 'upload', origin: { deviceId: SERVER.deviceId },
+      }], cloudConnection.getSnapshot(), [], 'epoch-1');
+      vi.spyOn(cloudConnection, 'connectionClock').mockReturnValue({ hello: { capabilities, dataEpoch: 'epoch-1' } } as never);
+      useSettingsStore.setState({ imageGeneration: { watermark: true, defaultId: 'images', backends: [
+        { id: 'images', name: 'Images', vendor: 'openai', baseUrl: 'https://api.openai.com/v1', model: 'gpt-image-2.5-sunburst', apiKey: 'test-key' },
+      ] } as never });
+      const composerKey = getComposerDraftKey(convId);
+      const draft: ImageEditDraft = {
+        scope: 'local', conversationId: convId, sourceArtifactId: 'image', sourceCaptureId: 'capture-1', sourceDigest: digest,
+        source, activeTool: 'prompt', prompt: '', comments: [], markup: [], region: [], ...patch,
+      };
+      useImageEditStore.getState().activate({ key: 'edit', composerKey, originalPath: PATH, draft, history: { past: [], future: [] } });
+      writeComposerDraft(composerKey, { text: draft.prompt, images: [], files: [], references: [], selectedSkill: null, selectedAgent: null });
+      return convId;
+    }
+
+    async function answer(method: string) {
+      if (method === 'cloudFolders.list') return { items: [] };
+      if (method === 'uploads.begin') return { uploadId: 'u-edit', missing: [], freeBytes: 4096, capacityKind: 'disk' };
+      if (method === 'uploads.commit') return { workspaceId: 'ws-1' };
+      if (method === 'tasks.send') return { runId: 'run-2' };
+      throw new Error(`unexpected ${method}`);
+    }
+
+    /** The main process, which uploads what `prepare-cloud-edit` wrote. */
+    function serve() {
+      const database = pendingDatabase();
+      let kept: Record<string, unknown> | null = null;
+      const host = vi.fn(async (action: string, request: Record<string, unknown> = {}) => {
+        if (/^(ops|inputs)\./.test(action)) return { ok: true, value: database.dispatch(action, request) };
+        if (action === 'upload.prepare') {
+          const group = String(request.attachmentGroup);
+          kept = {
+            kind: 'upload', clientRequestId: '00000000-0000-4000-8000-000000000611', serverId: SERVER.serverId, scan: null,
+            attachments: { root: '/app/cloud-attachments/req', totalBytes: 3, excluded: [],
+              files: (request.attachments as Array<{ name: string }>).map(({ name }) => ({
+                kind: 'file', path: `.abu-attachments/${group}/${name}`, localPath: `.abu-attachments/${group}/${name}`,
+                size: 3, sha256: digest, mtime: 1, executable: false, chunks: [digest],
+              })) },
+            attachmentConversationId: request.attachmentConversationId, task: request.task,
+            commitRequestId: '00000000-0000-4000-8000-000000000612', createRequestId: '00000000-0000-4000-8000-000000000613',
+            putRequestIds: {}, uploadId: null, confirmed: [], state: 'uploading',
+          };
+          return { ok: true, value: kept };
+        }
+        if (action === 'upload.update') return { ok: true, value: (kept = { ...kept, ...(request.patch as object) }) };
+        if (action === 'file.describe') return { ok: true, value: { path: request.path, size: 3, sha256: digest } };
+        return { ok: true, value: action === 'upload.list' || action === 'writeBack.list' ? [] : null };
+      });
+      (globalThis as { __ABU_SHELL__?: unknown }).__ABU_SHELL__ = { cloud: host };
+      return host;
+    }
+
+    beforeEach(() => {
+      media.mockReset().mockImplementation(async (action, request) => {
+        if (action !== 'prepare-cloud-edit') return undefined as never;
+        const { draft, backend } = request as { draft: ImageEditDraft & { id: string; messageId: string }; backend: { id: string } };
+        const file = `/Users/demo/.abu/conversations/${draft.conversationId}/outputs/cloud-edits/${draft.id}/image-edit-source.png`;
+        const { activeTool: _, source: picture, ...rest } = draft;
+        const edit = { ...rest, schemaVersion: 1, backendId: backend.id, capabilityVersion: '1',
+          attachmentRefs: [{ ...picture, fileRef: { ...picture.fileRef, originalPath: file } }] } as ImageEditRequest;
+        return { request: edit, files: [file] } as never;
+      });
+      call.mockImplementation(answer);
+    });
+
+    afterEach(() => { useImageEditStore.setState({ entries: {}, active: {}, pending: {} }); });
+
+    const send = () => act(async () => { fireEvent.click(screen.getByRole('button', { name: /发送/ })); });
+    const sends = () => call.mock.calls.filter(([method]) => method === 'tasks.send').map(([, params]) => params as Record<string, unknown>);
+
+    it('goes to the server with its pictures under the id of its message, and leaves the composer', async () => {
+      const convId = drawnOn({ prompt: '把背景换成绿色' });
+      serve();
+      render(<ChatView />);
+      await send();
+      await waitFor(() => expect(sends()).toHaveLength(1));
+      await waitFor(() => expect(useChatStore.getState().conversations[convId].messages).toHaveLength(2));
+      const message = useChatStore.getState().conversations[convId].messages[1];
+      expect(sends()[0]).toEqual({
+        conversationId: 'cloud-1', message: '把背景换成绿色', clientRequestId: message.id,
+        attachments: [`.abu-attachments/${message.id}/image-edit-source.png`], imageEdit: message.imageEditRequest,
+      });
+      expect(message).toMatchObject({ content: '把背景换成绿色', imageEditRequest: { id: message.id, messageId: message.id } });
+      expect(JSON.stringify(sends()[0])).not.toContain('test-key');
+      expect(mediaCalls('discard-cloud-edit')).toEqual([{ conversationId: convId, requestId: message.id }]);
+      expect(mediaCalls('prepare-edit')).toEqual([]);
+      expect(useImageEditStore.getState().active[getComposerDraftKey(convId)]).toBeUndefined();
+      expect(screen.getByRole('textbox')).toHaveProperty('value', '');
+      expect(runAgentLoopDispatched).not.toHaveBeenCalled();
+    });
+
+    it('described by its comments alone is a message of their words', async () => {
+      drawnOn({ comments: [
+        { id: 'c1', point: { x: 0.2, y: 0.2 }, text: ' 这里加一只鸟 ' }, { id: 'c2', point: { x: 0.4, y: 0.2 }, text: ' ' },
+        { id: 'c3', point: { x: 0.6, y: 0.2 }, text: '去掉水印' },
+      ] });
+      serve();
+      render(<ChatView />);
+      await send();
+      await waitFor(() => expect(sends()).toMatchObject([{ message: '这里加一只鸟\n去掉水印', imageEdit: { prompt: '', comments: [{ id: 'c1' }, { id: 'c2' }, { id: 'c3' }] } }]));
+    });
+
+    it.each([
+      ['a server that does not know image edits', [], undefined, '云端需要更新'],
+      ['no image service', ['images'], { watermark: true, backends: [] }, undefined],
+    ])('stays in the composer with %s', async (_, capabilities, imageGeneration, title) => {
+      const convId = drawnOn({ prompt: '把背景换成绿色' }, capabilities);
+      if (imageGeneration) useSettingsStore.setState({ imageGeneration: imageGeneration as never });
+      serve();
+      render(<ChatView />);
+      await send();
+      expect(useToastStore.getState().toasts.map(toast => toast.title)).toEqual([title ?? getI18n().media.serviceUnavailable]);
+      expect(sends()).toEqual([]);
+      expect(mediaCalls('prepare-cloud-edit')).toEqual([]);
+      expect(useImageEditStore.getState().active[getComposerDraftKey(convId)]).toBe('edit');
+      expect(screen.getByRole('textbox')).toHaveProperty('value', '把背景换成绿色');
+    });
+
+    it('keeps its pictures after a lost answer, and retries the same request', async () => {
+      sizeTranscript();
+      const convId = drawnOn({ prompt: '把背景换成绿色' });
+      serve();
+      let lost = true;
+      call.mockImplementation(async (method: string) => {
+        if (method === 'tasks.send' && lost) throw new CloudDisconnectedError();
+        return answer(method);
+      });
+      render(<ChatView />);
+      await send();
+      const retry = await screen.findByRole('button', { name: '重试' });
+      expect(mediaCalls('discard-cloud-edit')).toEqual([]);
+      lost = false;
+      await act(async () => fireEvent.click(retry));
+      await waitFor(() => expect(sends()).toHaveLength(2));
+      expect(sends()[1]).toEqual(sends()[0]);
+      expect(sends()[1].imageEdit).toMatchObject({ id: sends()[1].clientRequestId });
+      expect(mediaCalls('prepare-cloud-edit')).toHaveLength(1);
+      await waitFor(() => expect(mediaCalls('discard-cloud-edit')).toEqual([{ conversationId: convId, requestId: sends()[1].clientRequestId }]));
+    });
   });
 
   it('does not call tasks.send and shows the existing notEnoughSpace message when uploads.begin answers noSpace', async () => {

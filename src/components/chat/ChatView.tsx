@@ -12,10 +12,11 @@ import { extractFileReferences } from '@/utils/fileReference';
 import { failureIsOwnedByTranscript, shouldRestoreComposerAfterDispatch } from './composerSendResult';
 import { getPendingCommandConfirmation, resolveCommandConfirmation, subscribeToCommandConfirmation, getPendingFilePermission, resolveFilePermission, subscribeToFilePermission, getPendingWorkspaceRequest, resolveWorkspaceRequest, resolveWorkspaceRequestById, subscribeToWorkspaceRequest, getPendingUserQuestions, subscribeUserQuestion } from '@/core/agent/permissionBridge';
 import { getDefaultImageBackend, useSettingsStore } from '@/stores/settingsStore';
-import type { ImageEditDraft, MediaJobRecord } from '@/types/media';
+import type { ImageEditDraft, ImageEditRequest, MediaJobRecord } from '@/types/media';
+import type { ImageGenBackend } from '@/types/provider';
 import { invokeElectronMedia } from '@/utils/electronHost';
 import { imageEditCapabilities } from '@/core/media/imageEditCapabilities';
-import { discardPreparedImageEdit, refreshMediaJobs } from '@/core/media/mediaJobs';
+import { discardCloudImageEdit, discardPreparedImageEdit, refreshMediaJobs } from '@/core/media/mediaJobs';
 import { providerHasCredentials } from '@/utils/settingsSelectors';
 import { useEnterpriseStore } from '@/stores/enterpriseStore';
 import { useWorkspaceStore } from '@/stores/workspaceStore';
@@ -1138,15 +1139,36 @@ export default function ChatView({
     highlightFadeTimerRef.current = setTimeout(() => setHighlightedMessageId(null), 2600);
   }, [pendingSearchJump, activeConvId, leaveTurnAnchor, messageCount]);
 
+  /** The image service an edit goes to. When it cannot carry the edit out, a notice says so and the draft stays. */
+  const imageServiceFor = (draft: ImageEditDraft): ImageGenBackend | undefined => {
+    if (draft.conversationId !== activeConv?.id) throw new Error('Image draft belongs to another conversation');
+    const backend = getDefaultImageBackend(useSettingsStore.getState());
+    const capability = imageEditCapabilities(backend);
+    if (!capability.whole || !backend?.apiKey) {
+      useToastStore.getState().addToast({ type: 'error', title: t.media.serviceUnavailable });
+      return undefined;
+    }
+    if ((draft.comments.length && !capability.comments) || (draft.markup.length && !capability.markup)) {
+      useToastStore.getState().addToast({ type: 'error', title: t.media.instructionsUnsupported });
+      return undefined;
+    }
+    return backend;
+  };
+
   const sendToCloud = async (
-    text: string,
+    typed: string,
     images: ImageAttachment[] | undefined,
     cloudOptions: CloudSendOptions | undefined,
     onAccepted?: () => void,
-    goalObjective?: string,
-    retry?: CloudSendState,
-    runRetry?: { requestId: string; runId: string },
+    { goalObjective, retry, runRetry, imageEditDraft }: {
+      goalObjective?: string;
+      retry?: CloudSendState;
+      runRetry?: { requestId: string; runId: string };
+      imageEditDraft?: ImageEditDraft;
+    } = {},
   ): Promise<boolean | void> => {
+    // An edit described by its comments alone is a message of their words.
+    const text = typed.trim() || !imageEditDraft ? typed : imageEditDraft.comments.map(comment => comment.text.trim()).filter(Boolean).join('\n');
     if (!cloudOptions || cloudOptions.followUp) {
       if (!activeConv) throw new Error('A cloud message needs its conversation');
       // The task is still being sent: the message stays in the composer until the task exists.
@@ -1160,7 +1182,7 @@ export default function ChatView({
       if (retry && (!cloudOrigin || !belongsTo(retry, cloudOrigin) || answering || mirror
         || useCloudTaskStore.getState().followUps[activeConv.id]?.[retry.request.messageId] !== retry)) return false;
       setSpaceError(undefined);
-      const hasAttachments = (images?.length ?? 0) > 0 || attachedFiles.length > 0;
+      const hasAttachments = (images?.length ?? 0) > 0 || attachedFiles.length > 0 || !!imageEditDraft;
       // An answer to the task's question and a message to a conversation on another computer
       // (`remote.task.send`) carry words only.
       if ((mirror || answering) && (hasAttachments || extractFileReferences(text).length > 0)) {
@@ -1174,18 +1196,32 @@ export default function ChatView({
       }
       const messageId = retry?.request.messageId ?? runRetry?.requestId ?? crypto.randomUUID();
       const taskMessage = retry?.request.task.message ?? cloudOptions?.taskMessage ?? text;
+      const hello = cloudConnection.connectionClock()?.hello;
+      if ((imageEditDraft || retry?.followUp?.imageEdit) && hello && !hello.capabilities?.includes('images')) {
+        useToastStore.getState().addToast({ type: 'error', title: t.cloud.serverTooOld, message: t.cloud.imageEditNeedsUpdate });
+        return false;
+      }
+      const backend = imageEditDraft && imageServiceFor(imageEditDraft);
+      if (imageEditDraft && !backend) return false;
+      const edit = imageEditDraft && await invokeElectronMedia<{ request: ImageEditRequest; files: string[] }>('prepare-cloud-edit', {
+        draft: { ...imageEditDraft, id: messageId, messageId }, backend,
+      });
+      const imageEdit = retry?.followUp?.imageEdit ?? edit?.request;
       const content = retry?.followUp?.message.content ?? (hasAttachments ? await buildUserMessageContent(activeConv.id, text, images) : text);
-      const attachments = retry?.request.attachments ?? [...attachedFiles, ...savedImagePaths(content, t.chat.messageSaveFailed)];
-      if (cloudConnection.getSnapshot() !== snapshot || !snapshot.server) return false;
+      const attachments = retry?.request.attachments ?? [...attachedFiles, ...savedImagePaths(content, t.chat.messageSaveFailed), ...(edit?.files ?? [])];
+      if (cloudConnection.getSnapshot() !== snapshot || !snapshot.server) {
+        if (edit) await discardCloudImageEdit(activeConv.id, messageId);
+        return false;
+      }
       const store = useCloudTaskStore.getState();
       const pending = () => useCloudTaskStore.getState().followUps[activeConv.id]?.[messageId];
       const record: CloudSendState = {
         phase: 'preparing', sentBytes: 0, totalBytes: 0,
         request: retry?.request ?? { task: cloudTaskRequest(taskMessage, activeConv), messageId, localFolderPath: null, attachments },
         followUp: {
-          conversationId, serverId: snapshot.server.serverId, deviceId: snapshot.server.deviceId, dataEpoch, text, images,
+          conversationId, serverId: snapshot.server.serverId, deviceId: snapshot.server.deviceId, dataEpoch, text, images, imageEdit,
           persisted: true,
-          message: retry?.followUp?.message ?? { id: messageId, role: 'user', content, timestamp: Date.now() },
+          message: retry?.followUp?.message ?? { id: messageId, role: 'user', content, timestamp: Date.now(), ...(imageEdit && { imageEditRequest: imageEdit }) },
           retryOf: retry?.followUp?.retryOf ?? runRetry?.runId,
           mayHaveRun: Boolean(retry?.followUp?.mayHaveRun || (!hasAttachments && currentQueue())),
         },
@@ -1225,6 +1261,7 @@ export default function ChatView({
         messageId,
         attachments,
         task: record.request.task,
+        imageEdit,
         current: () => currentQueue() && !!pending()?.followUp && !!cloudOrigin && belongsTo(pending()!, cloudOrigin),
         beforeSend: async () => {
           const current = pending();
@@ -1255,7 +1292,7 @@ export default function ChatView({
       }
       if (cloudConnection.getSnapshot() !== snapshot) return failed({ kind: 'offline' });
       if (!await finishFollowUp(activeConv.id, pending()!, 'accepted')) return;
-      if (append) useChatStore.getState().addMessage(activeConv.id, { id: messageId, role: 'user', content, timestamp: Date.now() });
+      if (append) useChatStore.getState().addMessage(activeConv.id, { ...record.followUp!.message, timestamp: Date.now() });
       onAccepted?.();
       return;
     }
@@ -1323,7 +1360,7 @@ export default function ChatView({
     imageEditDraft?: ImageEditDraft,
     cloudOptions?: CloudSendOptions,
   ) => {
-    if (mirror || cloudState?.waitingFor === 'question') return sendToCloud(text, images, cloudOptions?.followUp ? cloudOptions : undefined, onAccepted);
+    if (mirror || cloudState?.waitingFor === 'question') return sendToCloud(text, images, cloudOptions?.followUp ? cloudOptions : undefined, onAccepted, { imageEditDraft });
     // Goal mode: /goal is handled here, before any dispatch — never sent to the
     // model. Every form but `/goal <objective>` ends here and needs no model;
     // that one creates the goal below and sends the objective as the first
@@ -1349,7 +1386,7 @@ export default function ChatView({
         useToastStore.getState().addToast({ type: 'error', title: t.chat.goal.emptyObjective });
         return false;
       }
-      return sendToCloud(taskMessage, images, { ...cloudOptions, taskMessage }, onAccepted, objective);
+      return sendToCloud(taskMessage, images, { ...cloudOptions, taskMessage }, onAccepted, { goalObjective: objective });
     }
     const compactCommand = !imageEditDraft && text.trim() === '/compact';
     // The server compacts a cloud conversation that rests; during a run the words are a message, as on this computer.
@@ -1365,22 +1402,13 @@ export default function ChatView({
     }
     // A cloud task runs on the server: the text goes there as typed, and this conversation
     // shows its upload, its state and its results.
-    if ((cloudOptions && !(compactCommand && !activeConv)) || (activeConv && activeConvIsCloud)) return sendToCloud(text, images, cloudOptions, onAccepted);
+    if ((cloudOptions && !(compactCommand && !activeConv)) || (activeConv && activeConvIsCloud)) return sendToCloud(text, images, cloudOptions, onAccepted, { imageEditDraft });
     let imageEdit: MediaJobRecord | undefined;
     let imageAccepted = false;
     try {
     if (imageEditDraft) {
-      if (imageEditDraft.conversationId !== activeConv?.id) throw new Error('Image draft belongs to another conversation');
-      const backend = getDefaultImageBackend(useSettingsStore.getState());
-      const capability = imageEditCapabilities(backend);
-      if (!capability.whole || !backend?.apiKey) {
-        useToastStore.getState().addToast({ type: 'error', title: t.media.serviceUnavailable });
-        return false;
-      }
-      if ((imageEditDraft.comments.length && !capability.comments) || (imageEditDraft.markup.length && !capability.markup)) {
-        useToastStore.getState().addToast({ type: 'error', title: t.media.instructionsUnsupported });
-        return false;
-      }
+      const backend = imageServiceFor(imageEditDraft);
+      if (!backend) return false;
       const id = crypto.randomUUID();
       imageEdit = await invokeElectronMedia<MediaJobRecord>('prepare-edit', { draft: { ...imageEditDraft, id, messageId: `image-edit:${id}` }, backend });
     }
@@ -1649,14 +1677,14 @@ export default function ChatView({
       retryPending={!!pendingRetry || (!!cloudId && !queueReady)}
       onRetry={() => {
         if (useChatStore.getState().activeConversationId !== activeConv.id) return;
-        if (attempt?.followUp) return sendToCloud(attempt.followUp.text, attempt.followUp.images, undefined, undefined, undefined, attempt);
+        if (attempt?.followUp) return sendToCloud(attempt.followUp.text, attempt.followUp.images, undefined, undefined, { retry: attempt });
         const text = typeof failedUser.content === 'string' ? failedUser.content
           : failedUser.content.filter(part => part.type === 'text').map(part => part.text).join('\n');
         if (!text || !failedRun || !runId || pendingRetry) return;
         const key = JSON.stringify([cloudOrigin, cloudId, runId, failedUser.id]);
         const request = runRetries.current.get(key) ?? crypto.randomUUID();
         runRetries.current.set(key, request);
-        return sendToCloud(text, undefined, undefined, undefined, undefined, undefined, { requestId: request, runId });
+        return sendToCloud(text, undefined, undefined, undefined, { runRetry: { requestId: request, runId } });
       }}
       onRunHere={async (text, goalObjective) => {
         if (attempt?.followUp) {

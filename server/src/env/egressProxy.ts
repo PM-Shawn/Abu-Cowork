@@ -4,7 +4,7 @@ import { createServer, request, type IncomingHttpHeaders } from 'node:http';
 import { BlockList, connect, isIP } from 'node:net';
 import { networkInterfaces } from 'node:os';
 import type { Duplex } from 'node:stream';
-import { fetchThroughEgress, type EnvFetchRequest } from './egressFetch';
+import { fetchThroughEgress, type EnvFetchLimits, type EnvFetchRequest } from './egressFetch';
 
 const reserved = [
   '0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8', '169.254.0.0/16',
@@ -159,8 +159,8 @@ export class EgressProxy {
   open(url: URL): Promise<Duplex | undefined> { return this.dial(url); }
   domains(): Record<string, number> { return Object.fromEntries(visits.get(this.envId) ?? []); }
 
-  /** `env.fetch`: one HTTP request of the worker, through the same numeric-address dial. */
-  fetch(input: EnvFetchRequest) {
-    return fetchThroughEgress(input, url => this.dial(url));
+  /** One HTTP request through the same numeric-address dial, within the limits of `env.fetch` unless the daemon names others. */
+  fetch(input: EnvFetchRequest, limits?: EnvFetchLimits) {
+    return fetchThroughEgress(input, url => this.dial(url), limits);
   }
 }

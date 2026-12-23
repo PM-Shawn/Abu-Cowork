@@ -7,6 +7,7 @@ import { projectLedger } from '@/core/session/ledgerReader';
 import type { Message } from '@/types';
 import { StorageFailure, storageOperation, type Store } from '../store/store';
 import { LEDGER_FILENAME } from './goals';
+import { imageEditOf } from './imageEdits';
 import { conversationDirectory, makeDirectory, syncDirectory } from './runState';
 
 // `conversations/<id>/runs/<runId>.json` holds what a run starts with. The worker saves the
@@ -71,8 +72,9 @@ function inputOf(store: Store, conversationId: string, run: InputRun, messages: 
   if (run.state === 'stopped' && run.started_at === null && run.source === 'user') return;
   const id = start.queuedInput?.id ?? run.id;
   if (messages.some(message => message.id === id)) return;
+  const imageEditRequest = imageEditOf(store, conversationId, id);
   return {
-    id, role: 'user', content: start.message, loopId: run.id,
+    id, role: 'user', content: start.message, loopId: run.id, ...(imageEditRequest && { imageEditRequest }),
     timestamp: start.queuedInput?.timestamp ?? run.enqueued_at ?? run.started_at ?? run.ended_at ?? store.now(),
     ...(ended ? { runState: run.state === 'failed' ? 'failed' : 'interrupted', runEndedAt: run.ended_at ?? store.now() } : { runState: 'pending' }),
   };

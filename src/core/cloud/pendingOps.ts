@@ -1,5 +1,6 @@
 // Shared by the renderer and Electron main. The main process loads this module directly.
 import { z } from 'zod';
+import { imageEditRequestSchema } from '../../types/media.ts';
 import { cloudTaskRequestSchema } from './uploadRecords.ts';
 
 const id = z.string().min(1);
@@ -47,7 +48,7 @@ const failure = z.union([
 const followUp = target.extend({
   kind: z.literal('followUp'), dataEpoch: id.optional(), requestId: id, task: cloudTaskRequestSchema,
   text: z.string(), timestamp, messageContent, attachmentPaths: z.array(id), images: z.array(image).optional(),
-  retryOf: id.optional(), mayHaveRun: z.boolean(), failure: failure.optional(),
+  imageEdit: imageEditRequestSchema.optional(), retryOf: id.optional(), mayHaveRun: z.boolean(), failure: failure.optional(),
 }).refine(value => value.messageId === value.requestId && (!!value.dataEpoch || !value.mayHaveRun));
 export const storedFollowUp = followUp.safeExtend({
   cloudConversationId: id, localText: z.string(), record: inputRecord,

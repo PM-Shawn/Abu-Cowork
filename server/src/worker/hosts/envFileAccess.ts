@@ -5,7 +5,7 @@ import { FileOperationDenied, type ToolFileAccess } from '@/core/tools/fileOpera
 import { format, getI18n } from '@/i18n';
 import { scopedId } from '../toolUseId';
 import { ENV_HOME, ENV_WORKSPACE, EnvPathNotFound, toEnvPath, type EnvFiles } from './envFiles';
-import { fitImageToWidth } from './envImage';
+import { processImage } from './envImage';
 import { runEnvPython } from './envProgram';
 import type { SavedResults } from './savedResults';
 
@@ -163,13 +163,14 @@ export function createEnvFileAccess(
     },
     // Every program a file tool runs is a Python script with the file as its argument.
     runProcessor: (target, _program, args) => runEnvPython(env, checked(target), args, scopedId(requireCall(), 'program', String(++programs))),
-    // Only `fit-width` into memory, the one operation `read_file` asks for; the bytes come
-    // through the environment like any read.
+    // The bytes come through the environment like any read, and go back like any write.
     processImage: async (target, outputPath, operation, params) => {
-      if (operation !== 'fit-width' || outputPath !== null) unavailable(`image processing (${operation})`);
-      const scaled = await fitImageToWidth(await readFile(target), params);
+      const output = outputPath === null ? null : checked(outputPath);
+      const processed = await processImage(await readFile(target), operation, params);
       assertActive();
-      return scaled;
+      if (output === null) return processed;
+      await files.ensureParentDir(output);
+      await files.writeFile(output, processed);
     },
     openDocument: async () => unavailable('open-document detection'),
     prepareDelete: async target => {

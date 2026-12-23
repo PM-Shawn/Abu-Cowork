@@ -6,7 +6,7 @@ const crypto = require('node:crypto');
 const { identityOf, sameIdentity } = require('./fileIdentity.cjs');
 const { bytesMatchMediaType } = require('./mediaSignature.cjs');
 const { createNativeFileSession } = require('./nativeHelperManager.cjs');
-const { imageEditAttachmentSchema } = require('./generated/mediaRuntime.cjs');
+const { imageEditAttachmentSchema, isCloudImageEdit } = require('./generated/mediaRuntime.cjs');
 const { isDeepStrictEqual } = require('node:util');
 const {
   assertConversationId, assertBranchRelativePath, buildConversationBranchFilePlan,
@@ -218,8 +218,9 @@ async function branchMediaSources(root, rootIdentity, sourceId, messages, inheri
   const sources = [];
   const outputPrefix = `${path.join(root, 'conversations', sourceId, 'outputs').replace(/\\/g, '/')}/`;
   for (const message of messages) {
+    const edit = message.imageEditRequest;
     const references = [
-      ...(message.imageEditRequest?.attachmentRefs ?? []).map(attachment => attachment.fileRef),
+      ...(edit && !isCloudImageEdit(edit) ? edit.attachmentRefs : []).map(attachment => attachment.fileRef),
       ...(message.mediaArtifacts ?? []).map(artifact => artifact.fileRef),
     ];
     for (const reference of references) {

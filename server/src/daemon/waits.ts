@@ -317,11 +317,13 @@ function storedResult(stored: unknown): { result: unknown; isError?: boolean } {
   return { result, isError };
 }
 
-export function completeOperation(store: Store, input: { runId: string; opId: string; result: unknown; isError?: boolean }): void {
+/** Returns the tool use the operation belongs to. */
+export function completeOperation(store: Store, input: { runId: string; opId: string; result: unknown; isError?: boolean }): string {
   const stored = input.isError === undefined ? input.result : { result: input.result, isError: input.isError };
-  const changed = store.db.prepare(`UPDATE external_ops SET state = 'completed', result = ?, completed_at = ?, revision = revision + 1
-    WHERE id = ? AND run_id = ? AND state = 'started'`).run(JSON.stringify(stored), store.now(), input.opId, input.runId);
-  if (changed.changes === 0) throw new WorkerRequestFailure(-32602, 'Operation is not waiting for its result');
+  const completed = store.db.prepare(`UPDATE external_ops SET state = 'completed', result = ?, completed_at = ?, revision = revision + 1
+    WHERE id = ? AND run_id = ? AND state = 'started' RETURNING tool_use_id`).get(JSON.stringify(stored), store.now(), input.opId, input.runId);
+  if (!completed) throw new WorkerRequestFailure(-32602, 'Operation is not waiting for its result');
+  return completed.tool_use_id as string;
 }
 
 /** Operations of the run that started and never reported a result. */

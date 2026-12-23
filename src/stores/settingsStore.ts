@@ -9,6 +9,7 @@ import { invoke } from '@tauri-apps/api/core';
 import type { LLMProvider, ApiFormat, CustomService } from '../types';
 import type { ProviderInstance, ActiveModel, AuxiliaryServices, ModelInfo, ManagedProviderInput, ImageGenBackend, ImageGenerationSettings } from '../types/provider';
 import { deriveUiCaps, resolveModelVisionUpdate } from '../core/llm/modelCapabilities';
+import { borrowedImageBackend, defaultImageBackend } from '../core/llm/imageGen/backendChoice';
 import { resolveImageVendor } from '../core/llm/imageGen/vendorResolve';
 import type { PermissionMode } from '../core/permissions/permissionMode';
 import {
@@ -756,9 +757,7 @@ export function getActiveProviderAndModel(state: SettingsState): {
  * back to the first configured backend, or `null` when none are configured.
  */
 export function getDefaultImageBackend(state: SettingsState): ImageGenBackend | null {
-  const { backends, defaultId } = state.imageGeneration;
-  if (backends.length === 0) return null;
-  return backends.find(b => b.id === defaultId) ?? backends[0] ?? null;
+  return defaultImageBackend(state.imageGeneration.backends, state.imageGeneration.defaultId);
 }
 
 /**
@@ -782,18 +781,7 @@ export function getUsableImageBackend(state: SettingsState): ImageGenBackend | n
   if (explicit) return explicit;
 
   const activeProvider = getActiveProvider(state);
-  if (activeProvider?.apiFormat !== 'openai-compatible') return null;
-  const apiKey = getActiveApiKey(state);
-  if (!apiKey) return null;
-
-  return {
-    id: '__zero-config-openai-fallback__',
-    name: 'OpenAI (DALL-E 3, auto)',
-    vendor: 'openai',
-    baseUrl: 'https://api.openai.com',
-    apiKey,
-    model: 'dall-e-3',
-  };
+  return borrowedImageBackend(activeProvider && { apiFormat: activeProvider.apiFormat, apiKey: getActiveApiKey(state) });
 }
 
 /** Get all models from all enabled providers (for model selector) */

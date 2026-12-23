@@ -93,6 +93,8 @@ export const taskPreferences = z.strictObject({
   soul: z.strictObject({ proactivity: z.enum(['shy', 'companion', 'butler']) }).optional(),
   soulInitialized: z.boolean().optional(),
   safety: z.strictObject({ enableContentGuard: z.boolean(), bypass: z.array(z.string()) }).optional(),
+  // The default image service and the watermark switch. Sent to servers advertising `images`.
+  imageService: z.strictObject({ defaultId: z.string().optional(), watermark: z.boolean().optional() }).optional(),
 });
 export const TASK_PREFERENCE_KEYS = Object.keys(taskPreferences.shape) as Array<keyof z.output<typeof taskPreferences>>;
 

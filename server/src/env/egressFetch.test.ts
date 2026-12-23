@@ -6,6 +6,32 @@ import { EgressProxy, takeEgressDomains } from './egressProxy';
 
 const input = { toolUseId: 'fetch-1', method: 'GET', headers: {} };
 
+it('keeps the limits of a worker request unless the server names others', async () => {
+  const mib = 1024 * 1024;
+  const received: number[] = [];
+  const origin = createServer(async (req, res) => {
+    let size = 0;
+    for await (const chunk of req) size += chunk.length;
+    received.push(size);
+    res.end(Buffer.alloc(11 * mib));
+  });
+  const proxy = new EgressProxy('limits', { subnets: [], resolve: async () => ['1.1.1.1'], connect: async () => {
+    const [client, server] = duplexPair();
+    origin.emit('connection', server);
+    return client;
+  } });
+  const large = { ...input, method: 'POST', url: `http://public.example/${'a'.repeat(3000)}`, body: Buffer.alloc(11 * mib).toString('base64') };
+  const limits = { timeoutMs: 60_000, requestBytes: 12 * mib, responseBytes: 12 * mib, urlLength: 4000 };
+  await expect(proxy.fetch(large)).rejects.toMatchObject({ code: -32044 });
+  await expect(proxy.fetch(large, { ...limits, urlLength: 2000 })).rejects.toMatchObject({ code: -32044 });
+  await expect(proxy.fetch(large, { ...limits, requestBytes: 10 * mib })).rejects.toMatchObject({ code: -32044 });
+  expect(received).toEqual([]);
+  const reply = await proxy.fetch(large, limits);
+  expect(reply).toMatchObject({ status: 200, truncated: false });
+  expect(Buffer.from(reply.body, 'base64')).toHaveLength(11 * mib);
+  expect(received).toEqual([11 * mib]);
+});
+
 it.each(['http://127.0.0.1/', 'http://denied.example/'])('denies non-public destinations before connecting to %s', async url => {
   const connect = vi.fn();
   const proxy = new EgressProxy('local', { subnets: [], resolve: async () => ['10.0.0.1'], connect });
@@ -43,6 +69,19 @@ it('distinguishes an HTTP error status from a disconnected request', async () =>
   } });
   await expect(proxy.fetch({ ...input, url: 'http://public.example/' })).resolves.toMatchObject({ status: 403 });
   await expect(proxy.fetch({ ...input, url: 'http://public.example/disconnect' })).rejects.toMatchObject({ code: -32043 });
+});
+
+it.each([[200, -32043], [403, -32044], [502, -32043]])('reports a %i answer that breaks off as %i', async (status, code) => {
+  const origin = createServer((_req, res) => {
+    res.writeHead(status, { 'content-length': 100 });
+    res.write('begin', () => res.socket!.end());
+  });
+  const proxy = new EgressProxy('fetch-broken', { subnets: [], resolve: async () => ['1.1.1.1'], connect: async () => {
+    const [client, server] = duplexPair();
+    origin.emit('connection', server);
+    return client;
+  } });
+  await expect(proxy.fetch({ ...input, method: 'POST', url: 'http://public.example/', body: 'YQ==' })).rejects.toMatchObject({ code });
 });
 
 it('requires TLS authentication over the socket dialed for the original HTTPS host', async () => {

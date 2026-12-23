@@ -171,8 +171,9 @@ describe('ImagePreviewCard', () => {
     await screen.findByRole('img', { name: 'chart.png' });
     const edit = screen.getByRole('button', { name: 'Edit image' });
     const save = screen.getByRole('button', { name: 'Save as…' });
-    expect(edit.parentElement).toBe(save.parentElement);
-    expect(edit.parentElement).toHaveClass('opacity-0', 'group-hover/card:opacity-100', 'group-focus-within/card:opacity-100');
+    const actions = edit.parentElement!;
+    expect(save.parentElement).toBe(actions);
+    expect(actions.parentElement).toHaveClass('opacity-0', 'group-hover/card:opacity-100', 'group-focus-within/card:opacity-100');
     fireEvent.click(save);
     const { save: saveDialog } = await import('@tauri-apps/plugin-dialog');
     expect(saveDialog).toHaveBeenCalledWith({ defaultPath: 'chart.png' });

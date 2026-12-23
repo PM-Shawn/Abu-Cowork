@@ -55,6 +55,8 @@ const packages = new Set([
   // Detect image file headers before passing bytes to sharp.
   'file-type', '@tokenizer/inflate', '@tokenizer/token', 'strtok3', 'token-types', 'uint8array-extras',
   '@borewit/text-codec', 'ieee754', 'debug', 'ms', 'supports-color', 'has-flag',
+  // Read and write BMP images, which sharp does not.
+  'bmp-ts',
   // Parse resource metadata, match paths, compare text and format command output.
   'yaml', 'semver', 'minimatch', 'balanced-match', 'brace-expansion', 'diff', 'ansi-regex', 'strip-ansi',
   // Parse and apply the patches of apply_patch.

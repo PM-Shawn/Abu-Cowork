@@ -111,11 +111,20 @@ describe('migration manifest and settings', () => {
     const settings = { ...useSettingsStore.getState(), language: 'system' as const, agentMaxTurns: undefined, maxOutputTokens: 4096 };
     const preferences = readTaskPreferences(settings);
     expect(Object.keys(preferences).sort()).toEqual([
-      'activeModel', 'browserPermissionConfigV2', 'contextWindowSize', 'disabledAgents', 'disabledSkills', 'labs', 'language', 'maxOutputTokens',
+      'activeModel', 'browserPermissionConfigV2', 'contextWindowSize', 'disabledAgents', 'disabledSkills', 'imageService', 'labs', 'language', 'maxOutputTokens',
       'permissionMode', 'safety', 'soul', 'soulInitialized',
     ]);
     expect(preferences).toMatchObject({ language: 'en-US', maxOutputTokens: 4096, soul: { proactivity: settings.soul.proactivity } });
     expect(readTaskPreferences({ ...settings, agentMaxTurns: 30 })).toMatchObject({ agentMaxTurns: 30 });
+  });
+
+  it('carries the default image service and the watermark switch, without a service or a key, to servers that take them', () => {
+    const backend = { id: 'b1', name: 'Ark', vendor: 'volcengine' as const, baseUrl: 'https://image.example', apiKey: 'image-key', model: 'm' };
+    const settings = { ...useSettingsStore.getState(), imageGeneration: { backends: [backend], defaultId: 'b1', watermark: false } };
+    const preferences = readTaskPreferences(settings, ['images']);
+    expect(preferences.imageService).toEqual({ defaultId: 'b1', watermark: false });
+    expect(JSON.stringify(preferences)).not.toContain('image-key');
+    expect(readTaskPreferences(settings, ['liveOutput'])).not.toHaveProperty('imageService');
   });
 
   it('sends the whole preferences on the first sync and again only after one of them changed', async () => {

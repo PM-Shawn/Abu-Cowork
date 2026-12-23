@@ -3,6 +3,7 @@ import {
   canRunQueuedInput, consumeInputConfirmation, getQueuedInputs, removeQueuedInput, restoreDequeuedUserInput, sameCloudOrigin,
   type CloudInputOrigin, type QueuedInput,
 } from '@/core/agent/userInputQueue';
+import { discardCloudImageEdit } from '@/core/media/mediaJobs';
 import { useCloudTaskStore, type CloudSendState } from '@/stores/cloudTaskStore';
 import type { Message } from '@/types';
 import { invokeCloud } from './bridge';
@@ -19,7 +20,7 @@ export async function saveFollowUp(localConversationId: string, send: CloudSendS
     dataEpoch: input.dataEpoch, conversationId: input.conversationId, messageId: send.request.messageId,
     requestId: send.request.messageId, task: send.request.task, text: input.text, timestamp: input.message.timestamp,
     messageContent: input.message.content, attachmentPaths: send.request.attachments, images: input.images,
-    retryOf: input.retryOf, mayHaveRun: input.mayHaveRun, failure: send.failure,
+    imageEdit: input.imageEdit, retryOf: input.retryOf, mayHaveRun: input.mayHaveRun, failure: send.failure,
   });
 }
 
@@ -29,6 +30,7 @@ export async function finishFollowUp(localConversationId: string, send: CloudSen
   const closed = await invokeCloud<boolean>('ops.finish', { localConversationId, conversationId, serverId, deviceId, dataEpoch, messageId, outcome });
   const store = useCloudTaskStore.getState();
   if (closed && store.followUps[localConversationId]?.[messageId] === send) store.finishFollowUp(localConversationId, messageId);
+  if (closed && send.followUp!.imageEdit) await discardCloudImageEdit(localConversationId, messageId);
   return closed;
 }
 
@@ -62,14 +64,14 @@ export async function moveFollowUpHere(localConversationId: string, send: CloudS
 
 export async function restorePendingInputs(current?: () => CloudSnapshot) {
   for (const row of await invokeCloud<FollowUp[]>('ops.list')) {
-    const { localConversationId: id, conversationId, serverId, deviceId, dataEpoch, task, messageId, text, images, timestamp, retryOf, mayHaveRun } = row;
+    const { localConversationId: id, conversationId, serverId, deviceId, dataEpoch, task, messageId, text, images, imageEdit, timestamp, retryOf, mayHaveRun } = row;
     const store = useCloudTaskStore.getState();
     if (store.followUps[id]?.[messageId]) continue;
     store.setSend(id, {
       phase: 'failed', failure: row.failure ?? { kind: 'offline' }, sentBytes: 0, totalBytes: 0,
       request: { messageId, task, localFolderPath: null, attachments: row.attachmentPaths },
-      followUp: { serverId, deviceId, dataEpoch, conversationId, mayHaveRun, text, images, retryOf, persisted: true,
-        message: { role: 'user', id: messageId, timestamp, content: row.messageContent as Message['content'] } },
+      followUp: { serverId, deviceId, dataEpoch, conversationId, mayHaveRun, text, images, imageEdit, retryOf, persisted: true,
+        message: { role: 'user', id: messageId, timestamp, content: row.messageContent as Message['content'], ...(imageEdit && { imageEditRequest: imageEdit }) } },
     });
   }
   for (const row of await invokeCloud<LocalInput[]>('inputs.list')) {

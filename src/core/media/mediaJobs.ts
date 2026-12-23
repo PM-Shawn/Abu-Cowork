@@ -1,10 +1,22 @@
 import { useChatStore, waitForConversationPersistence } from '@/stores/chatStore';
 import { invokeElectronMedia } from '@/utils/electronHost';
-import { imageEditRequestSchema, mediaArtifactSchema, mediaJobSchema, type MediaJobRecord } from '@/types/media';
+import { imageEditRequestSchema, isCloudImageEdit, mediaArtifactSchema, mediaJobSchema, type ImageEditRequest, type MediaJobRecord } from '@/types/media';
+import type { Message } from '@/types';
 import { create } from 'zustand';
 import { usePreviewStore } from '@/stores/previewStore';
 
 export const useMediaJobStore = create<{ records: Record<string, MediaJobRecord> }>(() => ({ records: {} }));
+
+/** The edit of a message this computer carries out and keeps a job of. */
+export function localImageEdit(message: Pick<Message, 'imageEditRequest' | 'inheritedFromBranch'>): ImageEditRequest | undefined {
+  const request = message.imageEditRequest;
+  return request && !message.inheritedFromBranch && !isCloudImageEdit(request) ? request : undefined;
+}
+
+/** Removes the pictures `prepare-cloud-edit` kept for the upload of a message. */
+export async function discardCloudImageEdit(conversationId: string, requestId: string): Promise<void> {
+  await invokeElectronMedia<void>('discard-cloud-edit', { conversationId, requestId });
+}
 
 export async function discardPreparedImageEdit(conversationId: string, requestId: string): Promise<void> {
   const released = await invokeElectronMedia<string[]>('discard-prepared-edit', { conversationId, requestId });
@@ -40,9 +52,8 @@ export function acceptMediaJobRecord(input: MediaJobRecord): void {
 export async function detachImageEdits(conversationId: string): Promise<void> {
   const conversation = useChatStore.getState().conversations[conversationId];
   if (!conversation) return;
-  await Promise.all(conversation.messages.flatMap(message => message.imageEditRequest && !message.inheritedFromBranch ? [
-    invokeElectronMedia<MediaJobRecord>('detach-edit', { conversationId, requestId: message.imageEditRequest.id }).then(acceptMediaJobRecord),
-  ] : []));
+  await Promise.all(conversation.messages.flatMap(message => localImageEdit(message) ?? []).map(({ id }) =>
+    invokeElectronMedia<MediaJobRecord>('detach-edit', { conversationId, requestId: id }).then(acceptMediaJobRecord)));
 }
 
 export async function retryImageSave(conversationId: string, requestId: string): Promise<void> {
@@ -52,9 +63,8 @@ export async function retryImageSave(conversationId: string, requestId: string):
 export async function refreshMediaJobs(conversationId: string): Promise<void> {
   const conversation = useChatStore.getState().conversations[conversationId];
   if (!conversation) return;
-  await Promise.all(conversation.messages.flatMap(message => message.imageEditRequest && !message.inheritedFromBranch ? [
-    invokeElectronMedia<MediaJobRecord>('get-edit', { conversationId, requestId: message.imageEditRequest.id }).then(acceptMediaJobRecord),
-  ] : []));
+  await Promise.all(conversation.messages.flatMap(message => localImageEdit(message) ?? []).map(({ id }) =>
+    invokeElectronMedia<MediaJobRecord>('get-edit', { conversationId, requestId: id }).then(acceptMediaJobRecord)));
 }
 
 export async function executeImageEdit(conversationId: string, requestId: string): Promise<MediaJobRecord> {

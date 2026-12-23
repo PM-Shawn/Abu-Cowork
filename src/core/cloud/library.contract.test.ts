@@ -24,8 +24,8 @@ it('applies the v1 pulled deletion to the matching desktop model and its migrati
   }
 });
 
-it('sends preferences of the v1 migration shape, with the fields of the fixture', () => {
-  const values = readTaskPreferences(useSettingsStore.getState());
+it('sends preferences of the v1 migration shape, with the fields of the fixture, to a server without later capabilities', () => {
+  const values = readTaskPreferences(useSettingsStore.getState(), []);
   const { preferences } = methods['migration.apply'].params.parse({ ...migration.params, preferences: { hlc: migration.params.preferences.hlc, values } });
   expect(preferences!.values).toEqual(values);
   expect(Object.keys(values).sort()).toEqual(Object.keys(migration.params.preferences.values).sort());

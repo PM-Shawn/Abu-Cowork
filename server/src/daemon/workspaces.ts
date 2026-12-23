@@ -13,6 +13,7 @@ import { environmentId, isReservedEnvironmentId, type Workspace } from '../env/d
 import { inFolder } from './heldFolder';
 import { normalizeObjective } from '@/core/goal/goalTransitions';
 import { readConversationGoal } from './goals';
+import { readImageEdit, recordImageEdit } from './imageEdits';
 import { activeConversationRun, queuedInputsFor, queuePositions, runInputId } from './queue';
 import { currentWait } from './waits';
 import type { RunService } from './runs';
@@ -237,7 +238,10 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
       // A conversation a computer gave back to the cloud has no run settings: it takes those a new task gets.
       const needs = { permissionMode: !conversation.permission_mode, model: !conversation.model };
       const defaults = needs.permissionMode || needs.model ? runs().defaultRunSettings(needs) : undefined;
-      const message = messageWithAttachments(params.message, attachments.map((path) => `${CLOUD_WORKSPACE}/${path}`));
+      const edit = params.imageEdit && readImageEdit(params.conversationId, params.clientRequestId, params.imageEdit, attachments);
+      // The pictures of an edit belong to the edit, so the message does not name them.
+      const message = messageWithAttachments(params.message, attachments.filter((path) => !edit?.files.has(path)).map((path) => `${CLOUD_WORKSPACE}/${path}`));
+      if (edit) recordImageEdit(store, edit.request);
       const queued = activeConversationRun(store, params.conversationId) && runs().queueFollowUp(params.conversationId, {
         id: params.clientRequestId, text: message, timestamp: store.now(),
       }, !attachments.length && isSteerableText(message));

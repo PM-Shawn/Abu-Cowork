@@ -4049,6 +4049,7 @@ const zhCN: TranslationDict = {
     cloudFolderInUse: '有任务正在使用这个云端文件夹，暂时不能删除。',
     cloudFileExcluded: '密码、密钥类文件不会上传到云端。',
     wordsOnlyMessage: '回答问题和发给另一台电脑上的对话只能发送文字，请先移除图片和文件',
+    imageEditNeedsUpdate: '服务器上的阿布版本太旧，更新后才能修改图片。当前修改要求已保留。',
     savedFileNotice: '已保存到电脑：{name}',
     scanFailed: '无法读取这个文件夹：{reason}',
     scanFolderNotPicked: '这个位置需要你在选择框中选过才能读取。请重新选择这个工作文件夹，再点「重新扫描」。',
@@ -4723,6 +4724,7 @@ const zhCN: TranslationDict = {
     media: {
       errNoImageBackend: '未配置图片生成后端，请在 设置 → 图片生成 里添加一个。',
       errNoImageData: 'Error: API 未返回图片数据',
+      editSubmitted: 'Error: 这次图片修改已经提交过，结果还不确定。为了避免重复扣费，没有再次提交。',
       imageSaved: '图片已保存到: {path}',
       revisedPrompt: '\n优化后的提示词: {prompt}',
       errUnsupportedAction: 'Error: 不支持的操作 "{action}"，可用操作：{valid}',

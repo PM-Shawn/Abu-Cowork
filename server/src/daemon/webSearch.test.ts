@@ -113,6 +113,6 @@ it('denies private destinations and refuses to replay a POST across origins', as
     peer.once('data', () => peer.end('HTTP/1.1 307 Redirect\r\nLocation: http://other.example\r\nContent-Length: 0\r\n\r\n'));
     return client;
   });
-  await expect(fetchThroughEgress(input, dial)).rejects.toThrow('Cross-origin search redirect denied');
+  await expect(fetchThroughEgress(input, dial)).rejects.toThrow('Cross-origin redirect denied');
   expect(dial).toHaveBeenCalledTimes(1);
 });

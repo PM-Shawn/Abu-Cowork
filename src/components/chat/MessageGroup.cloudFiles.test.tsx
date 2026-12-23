@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import { cloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
 import type { CloudResultFile } from '@/core/cloud/resultFiles';
+import * as imageEditing from '@/core/media/imageEditing';
 import { TOOL_NAMES } from '@/core/tools/toolNames';
 import { __testing as turnChangesCache } from '@/hooks/useTurnChanges';
 import { initLanguage } from '@/i18n';
@@ -171,6 +172,44 @@ describe('MessageGroup files of a cloud task', () => {
       await waitFor(() => expect(screen.getByRole('img', { name: 'chart.png' })).toBeInTheDocument());
       expect(screen.queryByRole('button', { name: 'Edit image' })).toBeNull();
       expect(screen.getByRole('button', { name: 'Save to computer' })).toBeInTheDocument();
+    });
+
+    it('edits the picture an edit_image saved from its kept copy, in a conversation listed on this computer', async () => {
+      const messages = reply('run-1', []);
+      messages[1].toolCalls = [{ id: 'edit-call', name: TOOL_NAMES.EDIT_IMAGE, input: { request_id: 'edit-1' }, result: 'Image saved to: /workspace/abu-image-1.png' }];
+      setConversation(messages);
+      useChatStore.setState({ conversationIndex: { [ID]: { id: ID, title: 'Files', createdAt: 1, updatedAt: 2 } } as never });
+      useCloudTaskStore.getState().setResultFiles(ID, [result('abu-image-1.png')]);
+      hostAnswers({ 'file.keep': () => '/kept/abu-image-1.png' });
+      const edit = vi.spyOn(imageEditing, 'activateImageEditing').mockResolvedValue(true);
+      render(group(messages));
+      const button = await screen.findByRole('button', { name: 'Edit image' });
+      await act(async () => { fireEvent.click(button); });
+      expect(edit).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ conversationId: ID, filePath: '/kept/abu-image-1.png' }));
+      expect(openPreview).toHaveBeenCalledExactlyOnceWith('/kept/abu-image-1.png', { keptCopyOf: '/workspace/abu-image-1.png' });
+      useChatStore.setState({ conversationIndex: {} });
+    });
+
+    it('shows no job of this computer for an edit the server carries out', () => {
+      const messages = reply('run-1', []).slice(0, 1);
+      const request = (originalPath: string) => ({
+        schemaVersion: 1 as const, id: 'edit-1', scope: 'local', conversationId: 'cloud-1', messageId: 'run-1-user',
+        sourceArtifactId: 'image', sourceCaptureId: 'capture', sourceDigest: 'a'.repeat(64), prompt: 'Make it green',
+        comments: [], markup: [], region: [], backendId: 'images', capabilityVersion: '1',
+        attachmentRefs: [{ kind: 'source' as const, mimeType: 'image/png' as const, width: 8, height: 8, byteLength: 1,
+          fileRef: { originalPath, captureId: 'capture', contentDigest: 'a'.repeat(64) } }],
+      });
+      messages[0].imageEditRequest = request('/workspace/.abu-attachments/edit-1/image-edit-source.png');
+      setConversation(messages);
+      const { unmount } = render(group(messages));
+      expect(screen.queryByText('Editing image…')).toBeNull();
+      expect(screen.queryByRole('img', { name: 'Abu' })).toBeNull();
+      unmount();
+
+      const local = [{ ...messages[0], imageEditRequest: request('/captures/source.png') }];
+      setConversation(local);
+      render(group(local, { moved: true }));
+      expect(screen.getAllByText('Editing image…').length).toBeGreaterThan(0);
     });
 
     it('saves all results through one folder choice, and nothing when the choice is cancelled', async () => {

@@ -14,6 +14,17 @@ export interface EnvFetchRequest {
   body?: string;
 }
 
+/** How long one request may take and how much it may carry. Only the daemon chooses them. */
+export interface EnvFetchLimits {
+  timeoutMs: number;
+  requestBytes: number;
+  responseBytes: number;
+  urlLength: number;
+}
+
+const WORKER_LIMITS: EnvFetchLimits = {
+  timeoutMs: 60_000, requestBytes: FETCH_BODY_BYTES, responseBytes: FETCH_BODY_BYTES, urlLength: 2000,
+};
 const MAX_REDIRECTS = 20;
 const managedHeaders = new Set(['host', 'connection', 'transfer-encoding', 'content-length', 'expect',
   'upgrade', 'proxy-authorization', 'proxy-connection', 'trailer', 'te', 'keep-alive']);
@@ -46,8 +57,10 @@ async function connectToTarget(url: URL, dial: (target: URL) => Promise<Duplex |
 }
 
 /** Uses the environment's numeric-address dial for all HTTP and TLS connections. */
-export async function fetchThroughEgress(input: EnvFetchRequest, dial: (target: URL) => Promise<Duplex | undefined>) {
-  const signal = AbortSignal.timeout(60_000);
+export async function fetchThroughEgress(
+  input: EnvFetchRequest, dial: (target: URL) => Promise<Duplex | undefined>, limits: EnvFetchLimits = WORKER_LIMITS,
+) {
+  const signal = AbortSignal.timeout(limits.timeoutMs);
   let unknown = false;
   try {
     let url = new URL(input.url);
@@ -59,12 +72,14 @@ export async function fetchThroughEgress(input: EnvFetchRequest, dial: (target: 
       validateHeaderValue(name, value);
       if (!managedHeaders.has(name.toLowerCase())) headers[name.toLowerCase()] = value;
     }
-    if (input.body && input.body.length > 4 * Math.ceil(FETCH_BODY_BYTES / 3)) throw new Error('Request body exceeds 10 MiB');
+    if (input.body && input.body.length > 4 * Math.ceil(limits.requestBytes / 3)) {
+      throw new Error(`Request body exceeds ${limits.requestBytes / 1024 / 1024} MiB`);
+    }
     let body = input.body === undefined ? undefined : Buffer.from(input.body, 'base64');
-    if (body && (body.length > FETCH_BODY_BYTES || ['GET', 'HEAD'].includes(method))) throw new Error('Invalid request body');
+    if (body && (body.length > limits.requestBytes || ['GET', 'HEAD'].includes(method))) throw new Error('Invalid request body');
     for (let redirects = 0; ; redirects++) {
       signal.throwIfAborted();
-      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.href.length > 2000) {
+      if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.href.length > limits.urlLength) {
         throw new Error('Invalid HTTP destination');
       }
       const socket = await connectToTarget(url, dial, signal);
@@ -90,7 +105,7 @@ export async function fetchThroughEgress(input: EnvFetchRequest, dial: (target: 
           if (redirects >= MAX_REDIRECTS) throw new Error('Too many redirects');
           const next = new URL(res.headers.location, url);
           if (next.origin !== url.origin) {
-            if (input.rejectCrossOrigin) throw new Error('Cross-origin search redirect denied');
+            if (input.rejectCrossOrigin) throw new Error('Cross-origin redirect denied');
             // Only carry representation headers across origins.
             headers = Object.fromEntries(Object.entries(headers).filter(([name]) => ['accept', 'accept-language', 'content-type'].includes(name)));
           }
@@ -104,9 +119,10 @@ export async function fetchThroughEgress(input: EnvFetchRequest, dial: (target: 
         const chunks: Buffer[] = [];
         let size = 0;
         let truncated = false;
-        unknown = status < 400;
+        // Only a 4xx says by itself that the request was not carried out.
+        unknown = status < 400 || status >= 500;
         for await (const chunk of res) {
-          const remaining = FETCH_BODY_BYTES - size;
+          const remaining = limits.responseBytes - size;
           if (chunk.length > remaining) {
             chunks.push(chunk.subarray(0, remaining));
             truncated = true;

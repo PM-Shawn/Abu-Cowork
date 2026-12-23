@@ -32,6 +32,7 @@ import { isCurrentCloudConnection } from './currentConnection';
 import { confirmDeletionUnderWay, deleteCopyOfDeleted } from './conversationDeletion';
 import { RpcErrorCode, events } from '@abu/protocol';
 import type { z } from 'zod';
+import type { ImageEditRequest } from '@/types/media';
 import { CloudDisconnectedError, CloudRpcError, type CloudEvent, type PairedServer } from './client';
 import { messageWithAttachments, planCloudAttachments } from './attachments';
 import { addAttachmentsToCloudFolder, listCloudFolderFiles, listCloudFolders } from './cloudFolders';
@@ -291,6 +292,7 @@ export async function sendCloudFollowUpFromConversation(
     messageId: string;
     attachments: string[];
     task: CloudTaskRequest;
+    imageEdit?: ImageEditRequest;
     current?: () => boolean;
     beforeSend?: () => Promise<boolean>;
   },
@@ -331,6 +333,7 @@ export async function sendCloudFollowUpFromConversation(
       attachments: input.attachments,
       ...(cloudFolderId ? { cloudFolderId } : {}),
       task: input.task,
+      ...(input.imageEdit && { imageEdit: input.imageEdit }),
     }, progress => {
       const store = useCloudTaskStore.getState();
       const pending = store.followUps[localId]?.[input.messageId];

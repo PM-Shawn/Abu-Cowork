@@ -624,7 +624,7 @@ export default function MessageBubble({
 
   // Actions only mode - just render the action buttons
   if (actionsOnly && !isUser) {
-    if (!textContent.trim() && !message.thinking?.trim() && !message.toolCalls?.length) return null;
+    if (!textContent.trim() && !message.thinking?.trim() && !message.toolCalls?.length && !message.mediaArtifacts?.length) return null;
     return (
       <div className="flex items-center gap-2">
         <MessageActions

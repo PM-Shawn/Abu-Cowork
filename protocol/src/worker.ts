@@ -68,6 +68,8 @@ const startParams = z.strictObject({
   compaction: z.literal(true).optional(),
   /** The id of the opening user message: a transferred queued input keeps the id the computer gave it. */
   clientMessageId: id.optional(),
+  /** The image edit the opening message carries (`ImageEditRequest`). */
+  imageEdit: jsonObject.optional(),
   hidden: z.boolean().default(false),
   permissionMode,
   runPermissionCeiling: z.union([
@@ -158,8 +160,43 @@ export const workerMethods = {
   'worker.settings': { params: z.strictObject({ revision: uint, settings: jsonObject }), result: ack },
 };
 
+/** A file of the task environment as the caller named it (`shown`) and where it is. */
+const namedFile = z.strictObject({ shown: z.string().min(1).max(32_768), path: envPath });
+/** Why the image service made no picture: `ImageGenFailure`. */
+const imageFailure = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('noBackend') }),
+  z.strictObject({ kind: z.literal('referencesUnsupported'), vendor: z.enum(['openai', 'volcengine', 'siliconflow', 'zhipu', 'custom']) }),
+  z.strictObject({ kind: z.literal('tooManyReferences'), max: uint, count: uint }),
+  z.strictObject({ kind: z.literal('referenceUnreadable'), path: z.string(), error: z.string() }),
+  z.strictObject({ kind: z.literal('referenceTooLarge'), path: z.string(), sizeMb: z.string(), maxMb: z.number() }),
+  z.strictObject({ kind: z.literal('referenceType'), path: z.string() }),
+  z.strictObject({
+    kind: z.literal('refused'), status: uint, text: z.string(), model: z.string(),
+    hint: z.enum(['chatEndpoint', 'limit', 'limitModel', 'limitEndpoint', 'notOpen', 'overdue', 'sensitive', 'badKey', 'checkBackend']).optional(),
+  }),
+  z.strictObject({ kind: z.literal('download'), status: uint }),
+  z.strictObject({ kind: z.literal('noImageData') }),
+]);
+
 /** Requests a worker sends to the daemon. */
 export const daemonMethods = {
+  // One paid picture, sent with the person's key, which the worker never holds. The daemon writes
+  // it to `output`. The call is recorded with `ops.begin` first; repeating it after the picture
+  // arrived writes that picture again.
+  'image.generate': {
+    params: z.strictObject({
+      toolUseId: id.max(512), prompt: z.string().min(1).max(100_000), size: z.string().min(1).max(64).optional(), style: z.string().min(1).max(64),
+      references: z.array(z.union([namedFile, z.strictObject({ url: z.string().regex(/^(?:https?:\/\/|data:)/iu).max(28 * 1024 * 1024) })])).max(64),
+      output: envPath,
+    }),
+    result: z.union([z.strictObject({ failure: imageFailure }), z.strictObject({ references: uint, revisedPrompt: z.string().optional() })]),
+  },
+  // The image edit the person submitted with message `requestId`. `submitted`: another call sent it
+  // and its result is not known here; an edit is sent once.
+  'image.edit': {
+    params: z.strictObject({ toolUseId: id.max(512), requestId: id.max(512), output: namedFile }),
+    result: z.union([z.strictObject({ failure: imageFailure }), z.strictObject({ saved: z.string() }), z.strictObject({ submitted: z.literal(true) })]),
+  },
   'web.search': {
     params: z.strictObject({
       toolUseId: id.max(512), query: z.string().min(1).max(searchLimits.query), count: z.int().min(1).max(searchLimits.maxResults),

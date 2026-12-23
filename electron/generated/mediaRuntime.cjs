@@ -28797,16 +28797,21 @@ var require_jsx_runtime = __commonJS({
 // src/core/media/hostModel.ts
 var hostModel_exports = {};
 __export(hostModel_exports, {
+  MAX_IMAGE_EDIT_PROMPT_CHARS: () => MAX_IMAGE_EDIT_PROMPT_CHARS,
   assertConversationId: () => assertConversationId,
+  buildImageEditRequest: () => buildImageEditRequest,
   collectPresentedFiles: () => collectPresentedFiles,
   createConversationPaths: () => createConversationPaths,
   detachMediaJob: () => detachMediaJob,
   foldLog: () => foldLog,
   imageEditAttachmentSchema: () => imageEditAttachmentSchema,
   imageEditCapabilities: () => imageEditCapabilities,
+  imageEditFileName: () => imageEditFileName,
+  imageEditPrompt: () => imageEditPrompt,
   imageEditRequestSchema: () => imageEditRequestSchema,
   imageEditSubmissionSchema: () => imageEditSubmissionSchema,
   imageLayerSvg: () => imageLayerSvg,
+  isCloudImageEdit: () => isCloudImageEdit,
   mediaArtifactSchema: () => mediaArtifactSchema,
   mediaFileRefSchema: () => mediaFileRefSchema,
   mediaJobSchema: () => mediaJobSchema,
@@ -48627,6 +48632,12 @@ var imageEditRequestSchema = external_exports.object({
     context.addIssue({ code: "custom", message: "A masked edit carries markup in its reference image" });
   }
 });
+function imageEditFileName(kind) {
+  return `image-edit-${kind}.png`;
+}
+function isCloudImageEdit(request) {
+  return request.attachmentRefs.every(({ kind, fileRef }) => fileRef.originalPath.replace(/\\/g, "/").endsWith(`/${request.id}/${imageEditFileName(kind)}`));
+}
 var imageEditSubmissionSchema = external_exports.object({
   id: identifier,
   messageId: identifier,
@@ -48875,7 +48886,7 @@ function isToolResultError(result) {
 }
 function mediaToolAnnouncedPath(tc) {
   if (!tc.result) return null;
-  if (tc.name === TOOL_NAMES.GENERATE_IMAGE) {
+  if (tc.name === TOOL_NAMES.GENERATE_IMAGE || tc.name === TOOL_NAMES.EDIT_IMAGE) {
     const match = tc.result.match(/(?:图片已保存到|Image saved to): (.+?)(?:\n|$)/);
     return match ? match[1].trim() : null;
   }
@@ -52888,6 +52899,7 @@ var zhCN = {
     cloudFolderInUse: "有任务正在使用这个云端文件夹，暂时不能删除。",
     cloudFileExcluded: "密码、密钥类文件不会上传到云端。",
     wordsOnlyMessage: "回答问题和发给另一台电脑上的对话只能发送文字，请先移除图片和文件",
+    imageEditNeedsUpdate: "服务器上的阿布版本太旧，更新后才能修改图片。当前修改要求已保留。",
     savedFileNotice: "已保存到电脑：{name}",
     scanFailed: "无法读取这个文件夹：{reason}",
     scanFolderNotPicked: "这个位置需要你在选择框中选过才能读取。请重新选择这个工作文件夹，再点「重新扫描」。",
@@ -53560,6 +53572,7 @@ var zhCN = {
     media: {
       errNoImageBackend: "未配置图片生成后端，请在 设置 → 图片生成 里添加一个。",
       errNoImageData: "Error: API 未返回图片数据",
+      editSubmitted: "Error: 这次图片修改已经提交过，结果还不确定。为了避免重复扣费，没有再次提交。",
       imageSaved: "图片已保存到: {path}",
       revisedPrompt: "\n优化后的提示词: {prompt}",
       errUnsupportedAction: 'Error: 不支持的操作 "{action}"，可用操作：{valid}',
@@ -57978,6 +57991,7 @@ The task was blocked by permissions at the "{mode}" tier: {list}. Raise the task
     cloudFolderInUse: "A task is using this cloud folder, so it cannot be deleted right now.",
     cloudFileExcluded: "Passwords, keys, and sensitive files are not uploaded to the cloud.",
     wordsOnlyMessage: "Answers to a question and messages to a conversation on another computer can only be text. Remove the images and files first.",
+    imageEditNeedsUpdate: "Abu on the server is too old to edit images. Update it first. Your changes are kept.",
     savedFileNotice: "Saved to computer: {name}",
     scanFailed: "Cannot read this folder: {reason}",
     scanFolderNotPicked: "This location can be read once you pick it in the folder dialog. Choose this working folder again, then click Scan Again.",
@@ -58650,6 +58664,7 @@ The task was blocked by permissions at the "{mode}" tier: {list}. Raise the task
     media: {
       errNoImageBackend: "No image-generation backend configured. Please add one in Settings → Image Generation.",
       errNoImageData: "Error: API returned no image data",
+      editSubmitted: "Error: This image edit has already been submitted and its result is not known. It was not submitted again, so that it is not charged twice.",
       imageSaved: "Image saved to: {path}",
       revisedPrompt: "\nRevised prompt: {prompt}",
       errUnsupportedAction: 'Error: Unsupported action "{action}". Use one of: {valid}',
@@ -59145,7 +59160,7 @@ function collectPresentedFiles(toolCalls) {
       presented.forEach((path, index) => add(path, declared[index].description));
       continue;
     }
-    if (tc.name === TOOL_NAMES.GENERATE_IMAGE || tc.name === TOOL_NAMES.PROCESS_IMAGE) {
+    if (tc.name === TOOL_NAMES.GENERATE_IMAGE || tc.name === TOOL_NAMES.EDIT_IMAGE || tc.name === TOOL_NAMES.PROCESS_IMAGE) {
       const outputPath = mediaToolAnnouncedPath(tc);
       if (outputPath) add(outputPath);
     }
@@ -59215,6 +59230,47 @@ function imageEditCapabilities(backend) {
     canCancel: false,
     profileVersion: "openai-images-edit-json-2026-10-30"
   };
+}
+
+// src/core/media/imageEditRequest.ts
+var MAX_IMAGE_EDIT_PROMPT_CHARS = 32e3;
+function imageEditPrompt(request, hasReference, referenceSelection = false) {
+  return [
+    request.prompt,
+    ...request.comments.flatMap((comment, index) => comment.text.trim() ? [`Comment ${index + 1} at (${comment.point.x}, ${comment.point.y}) in normalized source coordinates: ${comment.text}`] : []),
+    "Apply the requested edit to the first image. Annotation marks only describe edit instructions; exclude them from the finished image.",
+    ...hasReference ? ["The second image is an annotated reference of the first image. Use it to understand the requested changes."] : [],
+    ...referenceSelection ? ["The blue highlighted area in the second image selects where to apply the edit. Preserve the rest of the first image. Remove the blue selection tint and all annotation marks from the finished image."] : []
+  ].join("\n");
+}
+function buildImageEditRequest(backend, request, images) {
+  const { source, reference, mask, markup } = images;
+  if (!source) throw new Error("Image edit has no source image");
+  const seedream = backend.vendor === "volcengine";
+  const prompt = imageEditPrompt(request, Boolean(reference), seedream && request.attachmentRefs.some(({ kind }) => kind === "mask"));
+  if (prompt.length > MAX_IMAGE_EDIT_PROMPT_CHARS) throw new Error("Image instructions exceed the service limit");
+  const pictures = [source, ...reference ? [reference] : []];
+  if (seedream) {
+    return { url: backend.baseUrl, body: {
+      model: backend.model,
+      prompt,
+      image: pictures,
+      output_format: "png",
+      response_format: "b64_json",
+      size: "2K",
+      ...backend.model.includes("-lite") ? { sequential_image_generation: "disabled" } : {}
+    } };
+  }
+  return { url: "https://api.openai.com/v1/images/edits", body: {
+    model: backend.model,
+    prompt,
+    images: pictures.map((image_url) => ({ image_url })),
+    n: 1,
+    output_format: "png",
+    size: "auto",
+    ...mask ? { mask: { image_url: mask } } : {},
+    ...markup ? { markup: { image_url: markup } } : {}
+  } };
 }
 
 // src/core/media/imageLayerExport.tsx
@@ -59617,16 +59673,21 @@ function redactFailureText(raw, exactSecrets = []) {
 }
 // Annotate the CommonJS export names for ESM import in node:
 0 && (module.exports = {
+  MAX_IMAGE_EDIT_PROMPT_CHARS,
   assertConversationId,
+  buildImageEditRequest,
   collectPresentedFiles,
   createConversationPaths,
   detachMediaJob,
   foldLog,
   imageEditAttachmentSchema,
   imageEditCapabilities,
+  imageEditFileName,
+  imageEditPrompt,
   imageEditRequestSchema,
   imageEditSubmissionSchema,
   imageLayerSvg,
+  isCloudImageEdit,
   mediaArtifactSchema,
   mediaFileRefSchema,
   mediaJobSchema,

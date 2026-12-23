@@ -701,8 +701,8 @@ export function extractFileOutputs(
       continue;
     }
 
-    // 4-5. generate_image / process_image — output path announced in the result
-    if ((tc.name === TOOL_NAMES.GENERATE_IMAGE || tc.name === TOOL_NAMES.PROCESS_IMAGE) && tc.result) {
+    // 4-5. generate_image / edit_image / process_image — output path announced in the result
+    if ((tc.name === TOOL_NAMES.GENERATE_IMAGE || tc.name === TOOL_NAMES.EDIT_IMAGE || tc.name === TOOL_NAMES.PROCESS_IMAGE) && tc.result) {
       const outputPath = mediaToolOutputPath(tc);
       if (outputPath) addFile(outputPath, 'create');
       continue;

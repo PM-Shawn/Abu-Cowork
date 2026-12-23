@@ -32,6 +32,8 @@ import type { Library } from './library';
 import { searchConversations } from './conversationSearch';
 import { readConversation, recallConversations } from './recall';
 import { searchWeb } from './webSearch';
+import { editTaskImage, imageEditOf } from './imageEdits';
+import { discardReceivedImage, generateTaskImage } from './images';
 import { fatal, finishWork, pendingWork, recordWork, StorageFailure, storageOperation, type Store } from '../store/store';
 import { CommandLog, readCommandLog } from './commandLog';
 import { connectorEnvironmentCount, reserveConnectorEnvironment } from './connectors';
@@ -2022,6 +2024,8 @@ export class RunService {
     if (this.attempts.get(runId) !== attempt) return;
     if (!ready) return 'abort';
     const goal = readConversationGoal(this.store, conversationId)?.state;
+    const messageId = start.queuedInput?.id ?? runId;
+    const imageEdit = imageEditOf(this.store, conversationId, messageId);
     attempt.startSent = true;
     // The start names the mode saved now: a change made since the settings were sent is in it.
     attempt.permissionMode = this.permissionModeOf(conversationId)!;
@@ -2032,7 +2036,8 @@ export class RunService {
       ...project,
       mode: attempt.mode,
       history: { source: 'ledger', ledgerWatermark: this.ledgerBytes(conversationId) },
-      ...(resume ? {} : start.compaction ? { compaction: start.compaction } : { message: start.message,...(!start.hidden && { clientMessageId: start.queuedInput?.id ?? runId }) }),
+      ...(resume ? {} : start.compaction ? { compaction: start.compaction } 
+        : { message: start.message, ...(!start.hidden && { clientMessageId: messageId }), ...(imageEdit && { imageEdit }) }),
       hidden: resume ? false : start.hidden,
       permissionMode: attempt.permissionMode,
       ...(ceiling === undefined ? {} : { runPermissionCeiling: ceiling }),
@@ -2635,6 +2640,14 @@ export class RunService {
       case 'web.search':
         requireActiveAttempt();
         return searchWeb(this.store, this.options.egress(conversationId), params as Parameters<typeof searchWeb>[2]);
+      case 'image.generate':
+      case 'image.edit': {
+        requireActiveAttempt();
+        const task = { store: this.store, proxy: this.options.egress(conversationId), handle: environment.handle, runId, conversationId };
+        if (method === 'image.edit') return editTaskImage(task, params as Parameters<typeof editTaskImage>[1]);
+        const { providerId } = JSON.parse(this.run(runId).model!) as { providerId: string };
+        return generateTaskImage({ ...task, modelProviderId: providerId }, params as Parameters<typeof generateTaskImage>[1]);
+      }
       case 'memory.epoch':
       case 'memory.touch':
       case 'memory.commit': {
@@ -2675,11 +2688,14 @@ export class RunService {
           runId, conversationId, toolUseId: params.toolUseId as string, toolName: params.toolName as string,
           inputDigest: params.inputDigest as string, userText: params.userText as string, confirmedText: attempt.outcomeConfirmed!,
         });
-      case 'ops.complete':
+      case 'ops.complete': {
         requireActiveAttempt();
-        completeOperation(this.store, { runId, opId: params.opId as string, result: params.result,
+        const toolUseId = completeOperation(this.store, { runId, opId: params.opId as string, result: params.result,
           ...(typeof params.isError === 'boolean' ? { isError: params.isError } : {}) });
+        // A call that ended never writes its picture again.
+        discardReceivedImage(this.store, conversationId, toolUseId);
         return { ok: true };
+      }
       case 'wait.enter': {
         requireActiveAttempt();
         const detail = params.detail as Record<string, unknown>;

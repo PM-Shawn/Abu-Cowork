@@ -1,14 +1,17 @@
-import { useCallback, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useId, useLayoutEffect, useRef, useState } from 'react';
 import { Button } from '@/components/ds/button';
-import { Dialog } from '@/components/ds/dialog';
 import { InlineMessage } from '@/components/ds/inline-message';
-import { StatusIcon } from '@/components/ds/status-icon';
+import type { StatusTone } from '@/components/ds/status-icon';
 import { format, useI18n } from '@/i18n';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { grantBrowserPermissionTargets } from '@/core/permissions/browserPermissionConfig';
 import { mayOfferPersistentGrant } from '@/core/permissions/alwaysAskPolicy';
 import { cleanPurpose } from '@/utils/commandPurpose';
 import type { DangerLevel } from '@/core/tools/commandSafety';
+import { ApprovalCard, ApprovalDetails, TechnicalText } from './ApprovalCard';
+import { COMMAND_LEVEL } from './commandApprovalText';
+import { useComposerFocusOnLeave } from './useComposerFocusOnLeave';
+import type { ArrivedQuestion } from './UserQuestionDock';
 
 export interface CommandConfirmRequest {
   command: string;
@@ -46,7 +49,7 @@ export interface CommandConfirmRequest {
 }
 
 /**
- * How many embedded regions one dialog will list — and therefore how many one
+ * How many embedded regions one card will list — and therefore how many one
  * click will grant.
  *
  * An ordinary portal page can embed dozens of third-party frames (the frame
@@ -57,39 +60,41 @@ export interface CommandConfirmRequest {
  */
 const MAX_LISTED_EMBEDDED_ORIGINS = 5;
 
-interface CommandConfirmDialogProps {
+/** The body of a command's card, the same for a task on this computer and one in the cloud. */
+export function CommandDetails({ description, tone, reason, purpose, command }: {
+  description: string;
+  tone: StatusTone;
+  reason?: string;
+  purpose?: string;
+  command: string;
+}) {
+  const { t } = useI18n();
+  return (
+    <>
+      <p className="text-ui-sm text-label-secondary">{description}</p>
+      {reason && <InlineMessage tone={tone}>{reason}</InlineMessage>}
+      {purpose !== undefined && <p className="break-words text-ui text-label">{format(t.commandConfirm.purposeLine, { purpose })}</p>}
+      {/* The command, verbatim and always on the page. E2E reads it as a `code` element. */}
+      <TechnicalText value={command} />
+    </>
+  );
+}
+
+/**
+ * The approval of a command, a browser action, an upload or a self-extension of a task on this
+ * computer. Only its own buttons answer it: leaving the page, another window and Escape leave the
+ * request waiting.
+ */
+export default function CommandApproval({ request, onConfirm: confirm, onCancel: cancel, isRequestActive, onArrivedWithoutFocus }: {
   request: CommandConfirmRequest;
   onConfirm: () => void;
   onCancel: () => void;
   isRequestActive?: () => boolean;
-  // Where the focus goes once the approval has left, when the control that had it is gone.
-  onFocusUnplaced?: () => void;
-}
-
-// The level shows as a status icon (color with its shape) and in the title's words.
-const levelConfig = {
-  warn: { tone: 'warning', titleKey: 'title', descKey: 'description' },
-  danger: { tone: 'danger', titleKey: 'titleDanger', descKey: 'descriptionDanger' },
-  block: { tone: 'danger', titleKey: 'titleBlock', descKey: 'descriptionBlock' },
-  safe: { tone: 'success', titleKey: 'title', descKey: 'description' },
-} as const;
-
-/**
- * The approval of a command, a browser action, an upload or a self-extension.
- *
- * An approval layer: no other window closes it or covers it, and one approval is on the
- * page at a time. It opens with the focus on Cancel, so Enter and Space pressed as it
- * appears cancel. Escape and the corner button cancel as well; a press outside does nothing.
- * Only a press on a confirming button confirms.
- */
-export default function CommandConfirmDialog({
-  request,
-  onConfirm: confirm,
-  onCancel: cancel,
-  isRequestActive,
-  onFocusUnplaced,
-}: CommandConfirmDialogProps) {
+  onArrivedWithoutFocus?: (question: ArrivedQuestion | null) => void;
+}) {
   const { t } = useI18n();
+  const titleId = useId();
+  useComposerFocusOnLeave();
   const active = useRef<CommandConfirmRequest | null>(request);
   const [savingRequest, setSavingRequest] = useState<CommandConfirmRequest | null>(null);
   const [failedRequest, setFailedRequest] = useState<CommandConfirmRequest | null>(null);
@@ -99,20 +104,20 @@ export default function CommandConfirmDialog({
   const setSaveFailed = useCallback((value: boolean) => setFailedRequest(value ? request : null), [request]);
   useLayoutEffect(() => { active.current = request; return () => { active.current = null; }; }, [request]);
   const current = useCallback(() => active.current === request && (isRequestActive?.() ?? true), [request, isRequestActive]);
-  const onCancel = useCallback(() => { active.current = null; cancel(); }, [cancel]);
+  const onCancel = useCallback(() => { if (!current()) return; active.current = null; cancel(); }, [current, cancel]);
   const onConfirm = useCallback(() => { if (!saving && current()) confirm(); }, [saving, current, confirm]);
   const permissions = useSettingsStore((state) => state.browserPermissionConfigV2);
-  const config = levelConfig[request.level];
+  const config = COMMAND_LEVEL[request.level];
   const isBlocked = request.level === 'block';
   /**
    * An upload is a browser action wearing its own wording (acceptance F5).
    *
    * Every site-scoped affordance below — the standing grant, the embedded
-   * region list, the block-this-site row — reads the SAME predicate, because
+   * region list, the block-this-site button — reads the SAME predicate, because
    * an upload targets an origin exactly the way a click does. Only the
    * question, the line under it and the confirm verb change; splitting the
    * predicate instead of naming it is how an upload would have quietly lost
-   * its「禁止此网站」 row.
+   * its「禁止此网站」 button.
    */
   const isBrowserKind = request.kind === 'browser' || request.kind === 'browser-upload';
   const isUpload = request.kind === 'browser-upload';
@@ -143,7 +148,7 @@ export default function CommandConfirmDialog({
     { count: String(uploadCount), host: uploadHost },
   );
   // "Always allow this site": persist the verdict, then resolve like a normal
-  // confirm. The persistent grant is the dialog's own side effect — the
+  // confirm. The persistent grant is the card's own side effect — the
   // approval pipeline stays a plain boolean.
   // `allowPersistentGrant` is the requester's ceiling; `mayOfferPersistentGrant`
   // is the floor that high-consequence actions can never rise above. Both must
@@ -169,7 +174,7 @@ export default function CommandConfirmDialog({
     // promise one more region than the click covers.
     ? (request.browserEmbeddedOrigins ?? []).filter((o) => o !== request.browserOrigin)
     : [];
-  /** The regions this dialog names — and, exactly, the ones it grants. */
+  /** The regions this card names — and, exactly, the ones it grants. */
   const embeddedOrigins = allEmbeddedOrigins.slice(0, MAX_LISTED_EMBEDDED_ORIGINS);
   const unlistedEmbeddedCount = allEmbeddedOrigins.length - embeddedOrigins.length;
   const handleAlwaysAllowSite = useCallback(async () => {
@@ -202,7 +207,7 @@ export default function CommandConfirmDialog({
   }, [request.browserOrigin, current, saving, onCancel, setSaving, setSaveFailed]);
 
   // What the model says a command is for. It is the model's claim: it is checked for its shape
-  // only, never against what the command does, and the commands that reach this window are the
+  // only, never against what the command does, and the commands that reach this card are the
   // ones the system rates as risky. So it never takes the place of the title, the description
   // or the command: at every level it is a second, marked line in the body.
   const purpose = request.kind === undefined || request.kind === 'command'
@@ -222,80 +227,27 @@ export default function CommandConfirmDialog({
       : request.kind === 'self-extension'
         ? t.commandConfirm.selfExtensionDescription
         : t.commandConfirm[config.descKey];
-  const reasonLine = request.reason ? <InlineMessage tone={config.tone}>{request.reason}</InlineMessage> : null;
 
   return (
-    <Dialog
-      open
-      layer="approval"
-      role="alertdialog"
-      size="md"
-      closeButton
-      outsidePress="ignore"
-      // Escape and the corner button. The layer registry never closes an approval.
-      onOpenChange={(next) => { if (!next) onCancel(); }}
+    <ApprovalCard
+      name={t.cloud.waitingApproval}
       title={title}
-      description={description}
-      initialFocus={(content) => content.querySelector<HTMLElement>('[data-approval-cancel]')}
-      onFocusUnplaced={onFocusUnplaced}
-      // The reason banner carries its own icon; a second one above it says nothing more.
-      header={reasonLine ? undefined : (
-        <div className="flex items-start gap-3">
-          <StatusIcon tone={config.tone} size="lg" />
-        </div>
-      )}
-      footer={(
-        <div className="flex w-full flex-col gap-2">
-          <div className="flex justify-end gap-2">
-            <Button variant="secondary" data-approval-cancel="" onClick={onCancel}>
-              {t.commandConfirm.cancel}
-            </Button>
-            {!isBlocked && (
-              <Button variant="primary" busy={saving} onClick={onConfirm}>
-                {isUpload
-                  ? (offerSiteGrant
-                      ? t.commandConfirm.browserUploadConfirmOnce
-                      : t.commandConfirm.browserUploadConfirm)
-                  : isBrowserKind ? t.settings.browserRequestOnce : t.commandConfirm.confirm}
-              </Button>
-            )}
-            {!isBlocked && offerSiteGrant && (
-              // The more consequential choice stays visually secondary: the
-              // conversation-scoped button is the one filled button, so the
-              // safer default is the visually dominant one.
-              <Button variant="secondary" busy={saving} onClick={() => void handleAlwaysAllowSite()} title={request.browserOrigin}>
-                {alwaysAllowSiteLabel}
-              </Button>
-            )}
-          </div>
-          {offerSiteBlock && (
-            // Second row, small: a standing block is consequential but never
-            // the action we nudge toward, so it stays visually quiet while
-            // remaining reachable without leaving the dialog.
-            <Button variant="danger" size="sm" busy={saving} onClick={() => void handleBlockSite()} title={request.browserOrigin}>
-              {t.commandConfirm.browserBlockSite}
-            </Button>
-          )}
-        </div>
-      )}
+      titleId={titleId}
+      tone={config.tone}
+      announce={onArrivedWithoutFocus}
+      description={[description, request.reason, purpose !== undefined && format(t.commandConfirm.purposeLine, { purpose }), request.command].filter(Boolean).join('\n')}
     >
-      <div className="space-y-3">
-        {saveFailed && <InlineMessage tone="danger">{t.settings.browserSaveFailed}</InlineMessage>}
-
-        {reasonLine}
-
-        {purpose !== undefined && (
-          <p className="break-words text-ui text-label">{format(t.commandConfirm.purposeLine, { purpose })}</p>
-        )}
-
+      {saveFailed && <InlineMessage tone="danger">{t.settings.browserSaveFailed}</InlineMessage>}
+      <ApprovalDetails titleId={titleId}>
         {request.kind === 'self-extension' ? (
           // A sentence about what is about to happen, not a command: plain text.
-          <p className="break-words text-ui font-medium text-label">{request.command}</p>
+          <>
+            <p className="text-ui-sm text-label-secondary">{description}</p>
+            {request.reason && <InlineMessage tone={config.tone}>{request.reason}</InlineMessage>}
+            <p className="break-words text-ui font-medium text-label">{request.command}</p>
+          </>
         ) : (
-          // The command, verbatim and always on the page. E2E reads it as a `code` element.
-          <pre className="whitespace-pre-wrap break-all rounded-control bg-code p-3 font-code text-ui-sm text-label">
-            <code>{request.command}</code>
-          </pre>
+          <CommandDetails description={description} tone={config.tone} reason={request.reason} purpose={purpose} command={request.command} />
         )}
 
         {isBrowserKind && request.browserPermissionTargets && request.browserPermissionTargets.length > 0 && (
@@ -309,7 +261,7 @@ export default function CommandConfirmDialog({
         {/* Which PAGE this is happening on. For an action aimed into a
             third-party region the command line above names the REGION, and
             without this the user would be approving something for a page the
-            dialog never mentions. */}
+            card never mentions. */}
         {isBrowserKind && !request.browserPermissionTargets
           && request.browserPageOrigin
           && request.browserPageOrigin !== request.browserOrigin && (
@@ -329,7 +281,36 @@ export default function CommandConfirmDialog({
             )}
           </p>
         )}
+      </ApprovalDetails>
+      <div className="flex flex-wrap justify-end gap-2">
+        {offerSiteBlock && (
+          // A standing block is consequential but never the action we nudge
+          // toward: it sits apart from the answers to this one request.
+          <Button className="mr-auto" variant="danger" size="sm" busy={saving} onClick={() => void handleBlockSite()} title={request.browserOrigin}>
+            {t.commandConfirm.browserBlockSite}
+          </Button>
+        )}
+        <Button size="sm" variant="secondary" data-approval-cancel="" onClick={onCancel}>
+          {t.commandConfirm.cancel}
+        </Button>
+        {!isBlocked && offerSiteGrant && (
+          // The more consequential choice stays visually secondary: the
+          // one-time button is the one filled button, so the safer default
+          // is the visually dominant one.
+          <Button size="sm" variant="secondary" busy={saving} onClick={() => void handleAlwaysAllowSite()} title={request.browserOrigin}>
+            {alwaysAllowSiteLabel}
+          </Button>
+        )}
+        {!isBlocked && (
+          <Button size="sm" variant={request.level === 'danger' ? 'danger' : 'primary'} busy={saving} onClick={onConfirm}>
+            {isUpload
+              ? (offerSiteGrant
+                  ? t.commandConfirm.browserUploadConfirmOnce
+                  : t.commandConfirm.browserUploadConfirm)
+              : isBrowserKind ? t.settings.browserRequestOnce : t.commandConfirm.confirm}
+          </Button>
+        )}
       </div>
-    </Dialog>
+    </ApprovalCard>
   );
 }

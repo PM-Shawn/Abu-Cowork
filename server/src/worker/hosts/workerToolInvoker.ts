@@ -14,9 +14,11 @@ import { reviewAction } from '@/core/safety/reviewer';
 import { batchDefinition, delegateDefinition, type createWorkerExperts } from './workerDelegation';
 import { toolResultToString } from '@/core/tools/toolResultToString';
 import { format, getI18n } from '@/i18n';
+import { commandPurpose } from '@/utils/commandPurpose';
 import {
   readFileTool, writeFileTool, editFileTool, deleteFileTool, listDirectoryTool, searchFilesTool, findFilesTool,
 } from '@/core/tools/definitions/fileTools';
+import { createReportPlanTool } from '@/core/tools/definitions/memoryToolSpecs';
 import { applyPatchTool, parsePatchOperations, resolvePatchPath } from '@/core/tools/definitions/patchTools';
 import { createPresentFilesTool, parsePresentedFilesInput } from '@/core/tools/definitions/presentTools';
 import { readMeTool, showWidgetInputError, showWidgetTool } from '@/core/tools/definitions/widgetTools';
@@ -99,6 +101,8 @@ export interface WorkerToolInvokerOptions {
   serverTools: readonly ServerToolDefinition[];
   /** The conversation's goal changed through `manage_goal`: the run's own view of it follows. */
   goalChanged: (goal: GoalState | null) => void;
+  /** The run's own progress, which `report_plan` reads and writes. */
+  plan: Parameters<typeof createReportPlanTool>[0];
   browserTools?: readonly ToolDefinition[];
 }
 
@@ -145,7 +149,7 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
   catalog.set(delegateDefinition.name, { ...delegateDefinition, execute: (input, context) => options.experts().delegate(input, context) });
   catalog.set(batchDefinition.name, { ...batchDefinition, execute: (input, context) => options.experts().batch(input, context) });
   for (const tool of [
-    ...FILE_TOOLS, ...MULTI_FILE_TOOLS, showWidgetTool, readMeTool,
+    ...FILE_TOOLS, ...MULTI_FILE_TOOLS, showWidgetTool, readMeTool, createReportPlanTool(options.plan),
     createToolSearchTool(() => invoker.getAllTools()),
     createCapabilitySnapshotTool(() => ({
       permissionMode: options.permissionMode,
@@ -238,7 +242,9 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
       return { decision: 'deny', reason: [t.commandConfirm.userCancelled, recorded.reason].filter(Boolean).join(': ') };
     }
     if (recorded?.decision === 'allow') return { decision: 'allow' };
-    const detail = { ...identity, command, level: analysis.level, reason: analysis.reason, ...(cwd !== ENV_WORKSPACE && { cwd }) };
+    const purpose = commandPurpose(input);
+    const detail = { ...identity, command, level: analysis.level, reason: analysis.reason,
+      ...(purpose !== undefined && { purpose }), ...(cwd !== ENV_WORKSPACE && { cwd }) };
     if (recorded?.decision === 'confirm') return { decision: 'confirm', detail };
     // The task environment is the isolation boundary: no command writes outside it.
     const decision = strategy.decideCommand({ command, level: analysis.level, reason: analysis.reason }, analysis.readOnly, 'inside');

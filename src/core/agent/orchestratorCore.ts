@@ -17,7 +17,8 @@ import { getSkillsGuidance } from './prompts/skillsGuidance';
 import { buildResponseLanguageSection } from './prompts/responseLanguage';
 import { commandsFirstGuidance, openingAppsGuidance, structuredComputerUseGuidance } from './prompts/computerUseGuidance';
 import { BROWSER_NARRATION_RULES } from './browserNarrationRules';
-import { SYSTEM_SETTINGS_TOOL_LINE } from './prompts/variants/default';
+import { SYSTEM_SETTINGS_TOOL_LINE, TOOL_SELECTION_PRINCIPLES } from './prompts/variants/default';
+import { TOOL_NAMES } from '@/core/tools/toolNames';
 import { resolvePromptVariant, type PromptVariantSource } from './prompts/variants';
 import type { PromptSection } from '../llm/promptSections';
 import type { TeamRouteContext } from '../team/leaderRoute';
@@ -77,14 +78,14 @@ User says "help me convert this report to a Word document"
 → use_skill({"skill_name": "docx", "context": "convert the report to a Word document"})
 
 Example 2 (deterministic task):
-User says "help me organize the invoices on my desktop"
-→ report_plan({"steps": ["scan desktop files", "identify invoices", "create invoice folder", "move invoices"]})
+User says "help me organize the invoices in this folder"
+→ report_plan({"steps": [{"content": "scan the folder"}, {"content": "identify invoices"}, {"content": "create invoice folder"}, {"content": "move invoices"}]})
 → Then execute
 
 Example 3 (task requiring search):
 User says "help me learn about use cases for OpenClaw"
 → First web_search("OpenClaw") to understand what it is
-→ Then report_plan({"steps": ["search for more use cases", "categorize findings", "generate report"]})
+→ Then report_plan({"steps": [{"content": "search for more use cases"}, {"content": "categorize findings"}, {"content": "generate report"}]})
 → Then continue executing
 `;
 
@@ -472,14 +473,16 @@ async function buildSystemPromptSections(
     // personality would contradict it, so it is not injected.
     if (!route.team) sections.push({ name: 'soul', text: '\n## Your Personality\nThe following describes your personality traits and communication style. Express them naturally in all interactions.\n\n' + soulText, cacheable: true });
     // Append examples only on first turn to save ~400 tokens per subsequent turn
-    const planningText = (turnCount === 0 ? variant.planning + PLANNING_EXAMPLES : variant.planning)
+    // A host that names its tools describes its own environment; the tool principles are about this computer's apps and screen.
+    const planning = capabilities ? variant.planning.replace(TOOL_SELECTION_PRINCIPLES, '') : variant.planning;
+    const planningText = (turnCount === 0 ? planning + PLANNING_EXAMPLES : planning)
       .replace(
         SYSTEM_SETTINGS_TOOL_LINE,
         isWindows()
           ? '- System settings → run_command (PowerShell), not screenshotting system settings'
           : SYSTEM_SETTINGS_TOOL_LINE,
       );
-    if (!capabilities) sections.push({ name: 'planning', text: planningText, cacheable: true });
+    if (provides(TOOL_NAMES.REPORT_PLAN)) sections.push({ name: 'planning', text: planningText, cacheable: true });
     if (familyNotesSection) sections.push(familyNotesSection);
   }
 

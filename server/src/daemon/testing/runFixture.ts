@@ -274,6 +274,12 @@ export function runStates(published: EventRecord[], conversationId: string): Arr
   return published.filter((event) => event.type === 'run.state' && event.conversationId === conversationId).map((event) => event.payload as Record<string, unknown>);
 }
 
+/** The run whose end is the last `run.state` published for a conversation, if that is an end. */
+export function endedRun(published: EventRecord[], conversationId: string): unknown {
+  const last = runStates(published, conversationId).at(-1);
+  return last && ['finished', 'failed', 'stopped'].includes(String(last.state)) ? last.runId : undefined;
+}
+
 /** A terminal event can precede the end of the current creation or deletion attempt. */
 export async function waitForEnvironmentCleanup(service: RunService, id: string) {
   await service['preparing'].get(id);
@@ -285,7 +291,7 @@ export async function waitForWorkerEnd({ service, events }: Pick<RunFixture, 'se
   const id = service.run(runId).conversation_id;
   const end = Promise.withResolvers<void>();
   const off = events.listen(event => {
-    if (runStates([event], id)[0]?.runId === runId) end.resolve();
+    if (endedRun([event], id) === runId) end.resolve();
   });
   try {
     const [code] = await Promise.all([exited, end.promise]);

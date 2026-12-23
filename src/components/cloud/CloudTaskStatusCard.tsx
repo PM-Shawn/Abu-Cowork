@@ -180,11 +180,12 @@ export default function CloudTaskStatus({ conversationId, onArrivedWithoutFocus,
     }
   };
 
+  // One at a time: what the run waits for goes before the question where its results go.
   return (
-    <div className="mb-2 space-y-2 empty:hidden" data-testid="cloud-task-status">
-      {conversation && <RunState conversation={conversation} onArrivedWithoutFocus={onArrivedWithoutFocus} composerAnswerRef={composerAnswerRef} />}
-
-      {needsFolder && (
+    <div className="mb-2 empty:hidden" data-testid="cloud-task-status">
+      {conversation?.status === 'waiting'
+        ? <RunState conversation={conversation} onArrivedWithoutFocus={onArrivedWithoutFocus} composerAnswerRef={composerAnswerRef} />
+        : needsFolder && (
         <InlineMessage
           tone="warning"
           action={(

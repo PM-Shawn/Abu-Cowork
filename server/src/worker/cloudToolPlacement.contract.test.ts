@@ -23,6 +23,7 @@ function worker(ceiling?: WorkerToolInvokerOptions['ceiling'], daemon: WorkerToo
     skills: () => { throw new Error('Unexpected activation'); },
     signal: new AbortController().signal, permissionMode: 'standard',
     experts: () => { throw new Error('Unexpected delegation'); }, deviceTools: [], serverTools: [], goalChanged: () => {},
+    plan: () => { throw new Error('Unexpected plan'); },
   }).invoker;
 }
 
@@ -91,7 +92,7 @@ it('offers every cloud builtin and no computer builtin', () => {
   const cloud = Object.entries(cloudToolPlacement).filter(([, value]) => value === 'cloud').map(([name]) => name);
   expect(names.filter(name => !cloud.includes(name))).toEqual([]);
   const pending = [
-    'report_plan', 'generate_image', 'edit_image', 'process_image', 'manage_scheduled_task', 'manage_trigger',
+    'generate_image', 'edit_image', 'process_image', 'manage_scheduled_task', 'manage_trigger',
     'save_agent', 'save_team', 'skill_manage', 'test_skill_trigger', 'improve_skill_description', 'update_soul',
     'create_todo', 'manage_mcp_server', 'log_task_completion',
   ];

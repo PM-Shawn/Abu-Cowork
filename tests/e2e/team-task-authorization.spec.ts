@@ -358,7 +358,7 @@ async function startTeamMock(app: () => ElectronApplication, fixture: FixturePag
 // 界面辅助
 // ─────────────────────────────────────────────────────────────────────────
 
-/** 桌面确认对话框（CommandConfirmDialog）可能出现的全部标题。 */
+/** 输入框上方的批准卡片（CommandApproval）可能出现的全部标题。 */
 const CONFIRM_DIALOG_TITLES = ['浏览器操作确认', '新增能力确认', '操作确认', '危险操作确认', '操作已阻止'];
 
 /** 从现在起记录出现过的每个 <h2>，页面重新加载前一直有效。 */

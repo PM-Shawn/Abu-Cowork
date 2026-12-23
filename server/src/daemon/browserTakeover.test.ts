@@ -20,7 +20,7 @@ import { ending, queueHead, queuePositions } from './queue';
 import { registerRunMethods, RunService } from './runs';
 import { RunStateStore } from './runState';
 import { openFileSession } from './testing/fileServer';
-import { runStates, waitForEnvironmentCleanup } from './testing/runFixture';
+import { endedRun, waitForEnvironmentCleanup } from './testing/runFixture';
 import { pendingItems } from './waits';
 import { createTasks, registerTaskMethods } from './workspaces';
 import { LocalConnectorDriver, LocalEnvDriver } from './testing/localEnvDriver';
@@ -242,7 +242,7 @@ it('reads the stop saved while opening the environment before spawning a worker'
     // The run shows as stopped before its state file is removed; the removal of the environment
     // starts no later than the terminal event, which only follows that file work.
     const ended = Promise.withResolvers<void>();
-    const off = events.listen(event => { if (runStates([event], 'a')[0]?.runId === runId) ended.resolve(); });
+    const off = events.listen(event => { if (endedRun([event], 'a') === runId) ended.resolve(); });
     try { await ended.promise; } finally { off(); }
     expect(workers).toHaveLength(0);
     // The environment of a conversation with no run left is removed.
@@ -377,11 +377,11 @@ it('reports changed queue positions when a queued browser is held and restored',
     expect(queueHead(store)).toBe(b);
     expect(queuePositions(store)).toEqual([{ runId: b, conversationId: 'b', position: 0 }]);
     const positions = (seq: number) => events.since(seq).filter(e => e.type === 'run.state' && e.conversationId === 'b').map(e => e.payload);
-    expect(positions(before)).toEqual([{ conversationId: 'b', state: 'queued', queuePosition: 0 }]);
+    expect(positions(before)).toEqual([{ conversationId: 'b', runId: b, state: 'queued', queuePosition: 0 }]);
     const held = events.currentSeq();
     await cancel();
     expect(queuePositions(store)).toEqual([{ runId: a, conversationId: 'a', position: 0 }, { runId: b, conversationId: 'b', position: 1 }]);
-    expect(positions(held)).toEqual([{ conversationId: 'b', state: 'queued', queuePosition: 1 }]);
+    expect(positions(held)).toEqual([{ conversationId: 'b', runId: b, state: 'queued', queuePosition: 1 }]);
     service.setUpdatePause(false);
     expect((await waiting)[0].status).toBe('fulfilled');
   }));

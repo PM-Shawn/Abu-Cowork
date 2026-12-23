@@ -11,6 +11,7 @@ import type { PlannedStep } from '@/types/execution';
 import SummarySection from './SummarySection';
 
 const EMPTY_STEPS: PlannedStep[] = [];
+const LIVE_CLOUD: ReadonlySet<string> = new Set(['queued', 'running', 'waiting', 'retrying']);
 
 // plannedSteps snapshots are persisted onto chat messages, so a history
 // conversation can carry a status from before the union was narrowed
@@ -73,8 +74,10 @@ export default function TaskProgressPanel() {
   const plannedSteps = progress.reported ?? (inMemoryPlannedSteps.length ? inMemoryPlannedSteps : progress.snapshot ?? EMPTY_STEPS);
   const hasPlannedSteps = plannedSteps.length > 0;
   const planLoopId = plannedSteps === inMemoryPlannedSteps ? inMemoryLoopId : progress.loopId;
-  const isLive = hasPlannedSteps && !!planLoopId && (cloud?.status ?? status) === 'running'
-    && planLoopId === (cloud ? cloud.runId : runningLoopId);
+  // A run on this computer stays running while it waits for an answer or retries the model. The server
+  // names both, and the queue the answered run goes through, as states of their own.
+  const running = cloud ? LIVE_CLOUD.has(cloud.status) : status === 'running';
+  const isLive = hasPlannedSteps && !!planLoopId && running && planLoopId === (cloud ? cloud.runId : runningLoopId);
   const { t } = useI18n();
 
   const steps: Step[] = plannedSteps.map((step) => ({

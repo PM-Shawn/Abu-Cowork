@@ -4426,7 +4426,7 @@ document.getElementById('user').addEventListener('input', () => {
     const run = await fixture((_call, index) => {
       if (index === 0) return { calls: [{ id: 'delegate-1', name: 'delegate_to_agent',
         input: { agent_name: 'analyst', task: 'Inspect the report.' } }] };
-      if (index === 1) return { calls: [{ id: 'cleanup', name: 'run_command', input: { command: 'rm -f note.txt' } }] };
+      if (index === 1) return { calls: [{ id: 'cleanup', name: 'run_command', input: { command: 'rm -f note.txt', purpose: 'Remove the old note' } }] };
       if (index === 2) return 'Expert verified 15.';
       if (index === 3) return { calls: [{ id: 'delegate-2', name: 'delegate_to_agent',
         input: { type: 'writer', task: 'Write the report from the verified total.' } }] };
@@ -4441,7 +4441,7 @@ document.getElementById('user').addEventListener('input', () => {
     expect(run.model.calls[0].tools?.map(tool => tool.function.name)).toContain('delegate_to_agent');
     expect(JSON.stringify(requestsOf(first, 'run.lines'))).toContain('"childSteps"');
     const wait = requestsOf(first, 'wait.enter')[0];
-    expect(wait).toMatchObject({ kind: 'approval', detail: { command: 'rm -f note.txt' } });
+    expect(wait).toMatchObject({ kind: 'approval', detail: { command: 'rm -f note.txt', purpose: 'Remove the old note' } });
     run.store.approvals.set(String(wait.toolUseId), { decision: 'allow' });
     const second = await launch(run.options({ start: { mode: 'resume', message: undefined } }));
     expect((await settle(second)).settled, second.stderr()).toMatchObject({ stopReason: 'completed' });
@@ -4952,6 +4952,89 @@ document.getElementById('user').addEventListener('input', () => {
     expect((await settle(second)).settled, second.stderr()).toMatchObject({ stopReason: 'completed' });
     expect(toolResults(run.model.calls[1]).ask_user_question).toContain('reports');
   }, 30_000);
+
+  describe('a plan with a step that deletes', () => {
+    const plan = { steps: ['Read the note', 'Delete the old note'] };
+    const planCall = { id: 'call-plan', name: 'report_plan', input: plan };
+    const write = (id: string, content: string) => ({ id, name: 'write_file', input: { path: 'note.txt', content } });
+    const writes = (attempt: WorkerAttempt) => requestsOf(attempt, 'env.file').filter(params => params.op !== 'read' && params.op !== 'list' && params.op !== 'digest');
+    const answer = (attempt: WorkerAttempt, option: number) => {
+      const { payload } = requestsOf(attempt, 'wait.enter')[0].detail as { payload: { questions: Array<{ header: string; question: string; options: Array<{ label: string }> }> } };
+      const [{ header, question: asked, options }] = payload.questions;
+      expect(asked).toContain('2. Delete the old note');
+      return [{ header, question: asked, selected: [options[option].label] }];
+    };
+
+    it('changes nothing before the approval and asks once across restarts', async () => {
+      const run = await fixture((_call, index) => [
+        { calls: [planCall, write('call-early', 'EARLY')] },
+        { calls: [{ id: 'call-ask', name: 'ask_user_question', input: question }] },
+        { calls: [write('call-late', 'LATE')] },
+      ][index] ?? 'Finished.');
+      const note = path.join(run.root, 'env', 'workspace', 'note.txt');
+      const first = await launch(run.options());
+      expect((await settle(first)).settled, first.stderr()).toMatchObject({ stopReason: 'suspended' });
+      const planId = toolId(first, 'call-plan');
+      expect(requestsOf(first, 'wait.enter')).toMatchObject([{ kind: 'question', toolUseId: planId, detail: { toolName: 'report_plan' } }]);
+      expect(writes(first)).toEqual([]);
+      // The model is told when to plan, and nothing about this computer's screen.
+      const system = JSON.stringify(run.model.calls[0].messages[0]);
+      expect(system).toContain('First call report_plan, then execute');
+      expect(system).not.toContain('Tool selection principles');
+
+      run.store.answers.set(planId, answer(first, 0));
+      const second = await launch(run.options({ start: { mode: 'resume', message: undefined } }));
+      expect((await settle(second)).settled, second.stderr()).toMatchObject({ stopReason: 'suspended' });
+      expect(toolResults(run.model.calls[1]).report_plan).toContain('approved the plan');
+      expect(await fs.readFile(note, 'utf8')).toBe('EARLY');
+      const askId = toolId(second, 'call-ask');
+      expect(requestsOf(second, 'wait.enter')).toMatchObject([{ toolUseId: askId }]);
+
+      run.store.answers.set(askId, [{ header: 'Scope', question: 'Which folder?', selected: ['reports'] }]);
+      const options = run.options({ start: { mode: 'resume', message: undefined } });
+      const third = await launch(options);
+      expect((await settle(third)).settled, third.stderr()).toMatchObject({ stopReason: 'completed' });
+      expect(requestsOf(third, 'wait.enter')).toEqual([]);
+      expect(await fs.readFile(note, 'utf8')).toBe('LATE');
+      const ledger = await fs.readFile(createConversationPaths(options.dataDir).messagesPath(options.start.conversationId), 'utf8');
+      expect(projectLedger({ ledgerText: ledger }).messages.findLast(message => message.plannedSteps)?.plannedSteps?.map(step => step.description))
+        .toEqual(plan.steps);
+    }, 40_000);
+
+    it('keeps files unchanged after a refusal', async () => {
+      const run = await fixture((_call, index) => [
+        { calls: [planCall, write('call-early', 'EARLY')] },
+        { calls: [write('call-late', 'LATE')] },
+      ][index] ?? 'What should change?');
+      const first = await launch(run.options());
+      expect((await settle(first)).settled, first.stderr()).toMatchObject({ stopReason: 'suspended' });
+      run.store.answers.set(toolId(first, 'call-plan'), answer(first, 1));
+      const options = run.options({ start: { mode: 'resume', message: undefined } });
+      const second = await launch(options);
+      expect((await settle(second)).settled, second.stderr()).toMatchObject({ stopReason: 'completed' });
+      expect(toolResults(run.model.calls[1]).report_plan).toContain('did not approve');
+      for (const id of ['call-early', 'call-late']) expect(recordedCall(second, id)).toMatchObject({ isError: true, result: expect.stringContaining('Planning mode') });
+      expect(writes(second)).toEqual([]);
+      const ledger = await fs.readFile(createConversationPaths(options.dataDir).messagesPath(options.start.conversationId), 'utf8');
+      expect(projectLedger({ ledgerText: ledger }).messages.some(message => message.plannedSteps?.length)).toBe(false);
+    }, 30_000);
+
+    it('is not an expert\'s to submit, so none works on under a plan the user refused', async () => {
+      const run = await fixture((_call, index) => [
+        { calls: [{ id: 'delegate-1', name: 'delegate_to_agent', input: { type: 'writer', task: 'Tidy the notes.' } }] },
+        { calls: [planCall] },
+        'The expert has no plan of its own.',
+      ][index] ?? 'Finished.');
+      const attempt = await launch(run.options());
+      expect((await settle(attempt)).settled, attempt.stderr()).toMatchObject({ stopReason: 'completed' });
+      const offered = (index: number) => run.model.calls[index].tools?.map(tool => tool.function.name);
+      expect(offered(0)).toContain('report_plan');
+      expect(offered(1)).toContain('write_file');
+      expect(offered(1)).not.toContain('report_plan');
+      expect(toolResults(run.model.calls[2]).report_plan).toContain('outside this agent\'s fixed tool boundary');
+      expect(requestsOf(attempt, 'wait.enter')).toEqual([]);
+    }, 20_000);
+  });
 
   it('runs a device tool on the computer and writes its result into the conversation', async () => {
     const run = await fixture((_call, index) => index === 0

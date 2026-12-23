@@ -407,17 +407,11 @@ describe('reportPlanTool — plan-mode approval (B1)', () => {
     it('returns false for empty answers', () => {
       expect(interpretPlanApproval({ answers: [] })).toBe(false);
     });
-    it('matches against the passed (build-time) label, not the current locale', () => {
-      // Regression: the card echoes back the payload's own option label. If the
-      // UI locale changes between building the card and reading the answer, a
-      // freshly re-resolved label would mismatch. Passing the build-time label
-      // (as reportPlanTool does from the payload) must still match.
-      const buildTimeLabel = '批准执行'; // e.g. card was built while locale was zh-CN
-      const result = { answers: [{ header: 'h', question: 'q', selected: [buildTimeLabel] }] };
-      // Test env resolves to en-US, so the default (current-locale) label differs...
-      expect(interpretPlanApproval(result)).toBe(false);
-      // ...but passing the actual displayed label matches correctly.
-      expect(interpretPlanApproval(result, buildTimeLabel)).toBe(true);
+    it.each([
+      ['批准执行', true], ['Approve', true], ['批准，开始派活', true], ['Approve, start dispatching', true],
+      ['拒绝，重新规划', false], ['Reject — revise plan', false], ['打回，重新分工', false], ['Send back, re-split', false],
+    ])('reads the label a card in either language showed: %s', (label, approved) => {
+      expect(interpretPlanApproval({ answers: [{ header: 'h', question: 'q', selected: [label] }] })).toBe(approved);
     });
   });
 
@@ -494,6 +488,36 @@ describe('reportPlanTool — plan-mode approval (B1)', () => {
       expect(mockRequestUserQuestion).toHaveBeenCalledOnce();
       expect(mockSetPlanMode).toHaveBeenCalledWith('c1', 'approved');
       expect(result).toContain('approved');
+    });
+
+    it('asks before a risky plan whose steps are plain strings and lands their text', async () => {
+      const t = getI18n().toolResult.memory;
+      seedExecution();
+      mockGetPlanMode.mockReturnValue('off');
+      mockRequestUserQuestion.mockResolvedValue({ answers: [{ header: t.planApprovalHeader, question: 'q', selected: [t.planApproveLabel] }] });
+      await reportPlanTool.execute({ steps: ['扫描桌面文件', '删除重复文件'] }, ctx);
+      expect(mockRequestUserQuestion.mock.calls[0][2].questions[0].question).toContain('2. 删除重复文件');
+      expect(useTaskExecutionStore.getState().executions['exec-1'].plannedSteps.map(s => s.description)).toEqual(['扫描桌面文件', '删除重复文件']);
+    });
+
+    it.each([
+      ['a step that names its text otherwise', [{ content: '扫描桌面文件' }, { description: '删除重复文件' }]],
+      ['a blank step', ['扫描桌面文件', ' ']],
+      ['steps that are no list', '1. 删除重复文件'],
+    ])('answers %s with what to correct and records nothing', async (_name, steps) => {
+      seedExecution();
+      mockGetPlanMode.mockReturnValue('off');
+      expect(await reportPlanTool.execute({ steps }, ctx)).toBe(getI18n().toolResult.memory.planStepsInvalid);
+      expect(mockRequestUserQuestion).not.toHaveBeenCalled();
+      expect(mockSetPlanMode).not.toHaveBeenCalled();
+      expect(useTaskExecutionStore.getState().executions['exec-1'].plannedSteps).toEqual([]);
+    });
+
+    it('takes an approval given in the other interface language', async () => {
+      mockGetPlanMode.mockReturnValue('off');
+      mockRequestUserQuestion.mockResolvedValue({ answers: [{ header: '计划审批', question: 'q', selected: ['批准执行'] }] });
+      await reportPlanTool.execute({ steps: [{ content: '删除重复文件' }] }, ctx);
+      expect(mockSetPlanMode).toHaveBeenLastCalledWith('c1', 'approved');
     });
 
     it('strict team (先确认分工): a SAFE plan still goes through the approval card', async () => {

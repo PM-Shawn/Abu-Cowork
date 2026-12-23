@@ -172,16 +172,26 @@ export class CloudServer {
     exited.catch(() => {});
   }
 
-  /** Stops the daemon and removes the task containers it created under this data directory. */
-  async stop(): Promise<void> {
-    const daemon = this.daemon;
-    if (!daemon) return;
+  private async stopDaemon(daemon: ChildProcess): Promise<void> {
     this.daemon = undefined;
     if (daemon.exitCode === null && daemon.signalCode === null) {
       const exited = once(daemon, 'exit');
       daemon.kill('SIGTERM');
       await exited;
     }
+  }
+
+  /** Restarts the daemon as an update or a restart of its service does: the task containers stay. */
+  async restart(): Promise<void> {
+    if (!this.daemon) throw new Error('The cloud server is not running');
+    await this.stopDaemon(this.daemon);
+    await this.start();
+  }
+
+  /** Stops the daemon and removes the task containers it created under this data directory. */
+  async stop(): Promise<void> {
+    if (!this.daemon) return;
+    await this.stopDaemon(this.daemon);
     // One listing, with the create arguments the daemon labels each environment with: other servers'
     // environments, which their own daemons or tests may remove meanwhile, are never looked up again.
     const listing = execFileSync('docker', [
@@ -349,7 +359,11 @@ function messageText(content: unknown): string {
 export function cloudTaskModel(scripts: Record<string, CloudStep[]>): ((request: MockRequest) => MockReplyPlan)[] {
   const answer = (request: MockRequest): MockReplyPlan => {
     const body = request.body as { messages?: ChatMessage[]; tools?: unknown[] };
-    const messages = body.messages ?? [];
+    const sent = body.messages ?? [];
+    // The state of a running plan travels as a last user message, after the results of the tools.
+    const planState = sent.at(-1)?.role === 'user' && sent.at(-2)?.role === 'tool'
+      && !Object.keys(scripts).some((marker) => messageText(sent.at(-1)!.content).includes(marker));
+    const messages = planState ? sent.slice(0, -1) : sent;
     const lastUser = messages.map((message) => message.role).lastIndexOf('user');
     const text = lastUser >= 0 ? messageText(messages[lastUser].content) : '';
     const key = Object.keys(scripts).find((marker) => text.includes(marker));

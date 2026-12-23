@@ -1514,19 +1514,6 @@ describe('Dialog size viewer, long descriptions and presses outside', () => {
     expect(onOpenChange.mock.calls).toEqual([[false]]);
   });
 
-  it('takes urgent only on an approval', () => {
-    render(
-      <>
-        <Dialog open layer="approval" urgent title="Allow this folder?" />
-        {/* @ts-expect-error -- urgent orders the line of approvals; a plain dialog has no line */}
-        <Dialog urgent title="Search" />
-        {/* @ts-expect-error -- the same with the layer spelled out */}
-        <Dialog layer="dialog" urgent title="Settings" />
-      </>,
-      { wrapper: DesignSystemProvider },
-    );
-    expect(screen.getByRole('dialog', { name: 'Allow this folder?' })).toBeInTheDocument();
-  });
 });
 
 describe('approvals and the windows around them', () => {
@@ -2169,13 +2156,13 @@ describe('approvals and the windows around them', () => {
     expect(window).not.toHaveAttribute('hidden');
   });
 
-  it('shows an urgent approval before one that was already in line, and never in place of the one on screen', () => {
+  it('shows approvals in the order they arrived, and never one in place of the one on screen', () => {
     function Line({ command, file, workspace }: { command: boolean; file: boolean; workspace: boolean }) {
       return (
         <DesignSystemProvider>
           <Dialog open={command} layer="approval" title="Run this command?" />
           <Dialog open={file} layer="approval" title="Allow writing this file?" />
-          <Dialog open={workspace} layer="approval" urgent title="Use this folder?" />
+          <Dialog open={workspace} layer="approval" title="Use this folder?" />
         </DesignSystemProvider>
       );
     }
@@ -2186,11 +2173,11 @@ describe('approvals and the windows around them', () => {
     expect(box('Use this folder?')).toBeNull();
 
     view.rerender(<Line command={false} file workspace />);
-    expect(screen.getByRole('dialog', { name: 'Use this folder?' })).toHaveAttribute('data-state', 'open');
-    expect(box('Allow writing this file?')).toBeNull();
-    endFade('Run this command?');
-    view.rerender(<Line command={false} file workspace={false} />);
     expect(screen.getByRole('dialog', { name: 'Allow writing this file?' })).toHaveAttribute('data-state', 'open');
+    expect(box('Use this folder?')).toBeNull();
+    endFade('Run this command?');
+    view.rerender(<Line command={false} file={false} workspace />);
+    expect(screen.getByRole('dialog', { name: 'Use this folder?' })).toHaveAttribute('data-state', 'open');
   });
 
   it('has a question step aside for an approval and brings it back unanswered', () => {

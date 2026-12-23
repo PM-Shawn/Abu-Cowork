@@ -1,6 +1,8 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { expect, test } from '@playwright/test';
-import type { ElectronApplication, Page } from 'playwright';
-import { closeAbuElectron, configureLocalMockProvider, createElectronDataRoot, removeElectronDataRoot } from '../electronHelpers';
+import type { ElectronApplication, Locator, Page } from 'playwright';
+import { closeAbuElectron, configureLocalMockProvider, createElectronDataRoot, pressWhenSettled, removeElectronDataRoot } from '../electronHelpers';
 import { startOpenAiMock } from '../openAiMock';
 import {
   buildCloudServer, buildTaskImage, chooseComposerFolder, chooseRunLocation, CloudServer, cloudTaskFinished,
@@ -194,6 +196,166 @@ test('U2 compares the reply, queue, stop, resume, failure and reconnect with thi
     await model.close();
     removeElectronDataRoot(root);
   }
+});
+
+test.describe('approvals on this computer and in the cloud', () => {
+  test.describe.configure({ timeout: 300_000 });
+  const cleanup = '清理两份旧稿';
+  const planned = '先列计划再删除';
+  const question = {
+    questions: [{ header: '范围', question: '新的说明写给谁？', multiSelect: false, options: [{ label: '同事' }, { label: '客户' }] }],
+  };
+  // A model names a file by its full path on this computer and inside /workspace in the cloud.
+  const note = { path: '说明.txt' };
+  const written = { path: '说明.txt', content: '新的说明' };
+  let root: ReturnType<typeof createElectronDataRoot>;
+  let server: CloudServer;
+  let model: Awaited<ReturnType<typeof startOpenAiMock>>;
+  let desktop: Desktop | undefined;
+
+  test.beforeEach(async () => {
+    root = createElectronDataRoot();
+    server = new CloudServer(root.rootDir, { port: 27929 });
+    model = await startOpenAiMock(cloudTaskModel({
+      [cleanup]: [
+        { tool: 'run_command', input: { command: 'rm -f 旧稿一.txt', purpose: '删除第一份旧稿' } },
+        { tool: 'run_command', input: { command: 'rm -f 旧稿二.txt', purpose: '删除第二份旧稿' } },
+        { reply: '处理完了。' },
+      ],
+      [planned]: [
+        { tool: 'report_plan', input: { steps: ['阅读旧的说明', '删除旧的说明'] } },
+        { tool: 'read_file', input: note },
+        { tool: 'ask_user_question', input: question },
+        { tool: 'write_file', input: written },
+        { reply: '说明写好了。' },
+      ],
+    }));
+    await server.start();
+    desktop = await openAbu(root);
+    await configureLocalMockProvider(desktop.page, model.baseUrl, { supportsTools: true, permissionMode: 'standard' });
+    await pairAndCarry(desktop.page, server);
+  });
+
+  test.afterEach(async () => {
+    if (desktop) await closeAbuElectron(desktop.app);
+    desktop = undefined;
+    await server.stop();
+    await model.close();
+    removeElectronDataRoot(root);
+  });
+
+  const start = async (location: '云端' | '这台电脑', text: string, files: Record<string, string>) => {
+    const { page, app } = desktop!;
+    await startNewTask(page);
+    await chooseRunLocation(page, location);
+    const folder = makeFolder(root.rootDir, `${text}-${location}-${crypto.randomUUID().slice(0, 4)}`, files);
+    await chooseComposerFolder(app, page, folder);
+    await sendMessage(page, text);
+    return folder;
+  };
+
+  test('U5 shows the same card for the same dangerous command, one after the other, and only its buttons answer', async () => {
+    const { page } = desktop!;
+    const card = page.locator('[data-approval-card]');
+    const deny = card.getByRole('button', { name: '拒绝', exact: true });
+    const composer = page.locator('[data-chat-composer]');
+    const exercise = async (location: '云端' | '这台电脑') => {
+      const folder = await start(location, cleanup, { '旧稿一.txt': '一', '旧稿二.txt': '二' });
+      await expect(card).toHaveCount(1, { timeout });
+      await expect(card).toContainText('rm -f 旧稿一.txt');
+      await expect(card).toContainText('删除第一份旧稿');
+      await expect(deny).toBeEnabled({ timeout });
+      const first = await card.ariaSnapshot();
+      await page.keyboard.press('Escape');
+      await composer.fill('等一下');
+      // The conversation hides the sidebar, which holds the settings, in the narrow test window.
+      await page.getByRole('button', { name: /^显示侧栏/ }).click();
+      await openCloudSettings(page);
+      await closeSettings(page);
+      await page.getByRole('button', { name: '隐藏侧栏', exact: true }).click();
+      await expect(composer).toHaveValue('等一下');
+      await expect(card).toContainText('rm -f 旧稿一.txt');
+      await composer.fill('');
+      await pressWhenSettled(deny);
+
+      await expect(card).toContainText('rm -f 旧稿二.txt', { timeout });
+      await expect(card).toHaveCount(1);
+      await expect(deny).toBeEnabled({ timeout });
+      const second = await card.ariaSnapshot();
+      await pressWhenSettled(card.getByRole('button', { name: '允许这一次', exact: true }));
+      await expect(card).toHaveCount(0, { timeout });
+      await expect(page.locator('[data-chat-scroll-content]').getByText('处理完了。')).toBeVisible({ timeout });
+      await eventually(() => !fs.existsSync(path.join(folder, '旧稿二.txt')), 'the approved command removed its file');
+      expect(fs.existsSync(path.join(folder, '旧稿一.txt'))).toBe(true);
+      return { first, second };
+    };
+    const local = await exercise('这台电脑');
+    expect(await exercise('云端')).toEqual(local);
+  });
+
+  test('U5 Stop takes the card away and runs nothing', async () => {
+    const { page } = desktop!;
+    for (const location of ['这台电脑', '云端'] as const) {
+      const folder = await start(location, cleanup, { '旧稿一.txt': '一', '旧稿二.txt': '二' });
+      const card = page.locator('[data-approval-card]');
+      await expect(card).toContainText('rm -f 旧稿一.txt', { timeout });
+      await expect(card.getByRole('button', { name: '拒绝', exact: true })).toBeEnabled({ timeout });
+      const stop = page.getByRole('button', { name: '停止', exact: true });
+      await stop.click();
+      await expect(card).toHaveCount(0, { timeout });
+      await expect(stop).toHaveCount(0, { timeout });
+      expect(fs.readdirSync(folder).sort()).toEqual(['旧稿一.txt', '旧稿二.txt'].sort());
+    }
+  });
+
+  test('T2 asks the same question about a plan that deletes, changes nothing before the answer and does not ask again after a restart', async () => {
+    const { page } = desktop!;
+    const dock = page.getByRole('group', { name: /是否批准执行此计划/ });
+    const progress = page.getByRole('region', { name: '进度', exact: true });
+    const transcript = page.locator('[data-chat-scroll-content]');
+    const answer = async (group: Locator, label: string | RegExp) => {
+      await pressWhenSettled(group.getByRole('button', { name: label }).first());
+      await pressWhenSettled(group.getByRole('button', { name: /^(提交|确认执行)$/ }));
+      await expect(group).toHaveCount(0, { timeout });
+    };
+    const exercise = async (location: '云端' | '这台电脑') => {
+      const folder = await start(location, planned, { '说明.txt': '旧的说明' });
+      note.path = written.path = location === '云端' ? '说明.txt' : path.join(folder, '说明.txt');
+      await expect(dock).toBeVisible({ timeout });
+      await expect(dock).toContainText('2. 删除旧的说明');
+      await expect(dock.getByRole('button', { name: /批准执行/ })).toBeEnabled({ timeout });
+      const asked = [await dock.getByRole('paragraph').first().innerText(), ...await dock.getByRole('button', { name: /批准|拒绝|其他|跳过|确认/ }).allInnerTexts()];
+      expect(fs.readFileSync(path.join(folder, '说明.txt'), 'utf8')).toBe('旧的说明');
+      await answer(dock, /批准执行/);
+      const next = page.getByRole('group', { name: '新的说明写给谁？' });
+      await expect(next).toBeVisible({ timeout });
+      if (location === '云端') await server.restart();
+      const open = page.getByRole('button', { name: '显示面板', exact: true });
+      if (await open.isVisible()) await open.click();
+      await expect(progress).toContainText('删除旧的说明', { timeout });
+      const steps = await progress.ariaSnapshot();
+      await expect(next.getByRole('button', { name: /同事/ })).toBeEnabled({ timeout });
+      await answer(next, /同事/);
+      await expect(transcript.getByText('说明写好了。')).toBeVisible({ timeout });
+      await expect(dock).toHaveCount(0);
+      await eventually(() => fs.readFileSync(path.join(folder, '说明.txt'), 'utf8') === '新的说明', 'the approved plan is carried out');
+      return { asked, steps };
+    };
+    const local = await exercise('这台电脑');
+    expect(await exercise('云端')).toEqual(local);
+    expect(server.query('SELECT state FROM questions')).toHaveLength(2);
+
+    // A plan that is refused changes nothing.
+    const folder = await start('云端', planned, { '说明.txt': '旧的说明' });
+    await expect(dock.getByRole('button', { name: /拒绝，重新规划/ })).toBeEnabled({ timeout });
+    await answer(dock, /拒绝，重新规划/);
+    const next = page.getByRole('group', { name: '新的说明写给谁？' });
+    await expect(next.getByRole('button', { name: /同事/ })).toBeEnabled({ timeout });
+    await answer(next, /同事/);
+    await cloudTaskFinished(server, planned);
+    await expect(transcript.getByText('说明写好了。')).toBeVisible({ timeout });
+    expect(fs.readFileSync(path.join(folder, '说明.txt'), 'utf8')).toBe('旧的说明');
+  });
 });
 
 test('streams one reply across reconnect, conversation changes and relaunch with the same steps and files', async () => {

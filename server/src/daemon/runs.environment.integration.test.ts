@@ -18,7 +18,7 @@ import { openFileSession } from './testing/fileServer';
 import { pendingItems } from './waits';
 import { createTasks, registerTaskMethods } from './workspaces';
 import {
-  GIB, heldAnswer, observed, runOf, runsOf, runStates, script, startRunFixture, stateIs, toolResults, until,
+  endedRun, GIB, heldAnswer, observed, runOf, runsOf, runStates, script, startRunFixture, stateIs, toolResults, until,
   waitForEnvironmentCleanup, waitForWorkerEnd, type RunFixture,
 } from './testing/runFixture';
 
@@ -45,7 +45,7 @@ function decline(fixture: RunFixture, id: string) {
 }
 
 async function expectEnd(fixture: RunFixture, id: string, state = 'finished') {
-  await until(fixture, () => runStates(fixture.published, id).at(-1)?.runId === runOf(fixture, id).id);
+  await until(fixture, () => endedRun(fixture.published, id) === runOf(fixture, id).id);
   await waitForEnvironmentCleanup(fixture.service, id);
   expect(runOf(fixture, id)).toMatchObject({ state, env_state: 'none' });
 }

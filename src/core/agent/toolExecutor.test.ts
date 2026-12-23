@@ -13,6 +13,7 @@ const mocks = vi.hoisted(() => ({
   executeAnyTool: vi.fn(),
   emitHook: vi.fn(),
   route: vi.fn(),
+  appendToolCallContext: vi.fn(),
   setLoopContext: vi.fn(),
   snapshotToolOutputs: vi.fn(),
   snapshotResultImage: vi.fn(),
@@ -22,6 +23,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock('./ports/chatDelta', () => ({
   getChatDelta: () => ({
     updateToolCall: mocks.updateToolCall,
+    appendToolCallContext: mocks.appendToolCallContext,
     checkpointToolCallMetadata: mocks.checkpointToolCallMetadata,
     setMessageToolCalls: mocks.setMessageToolCalls,
     setAgentStatus: mocks.setAgentStatus,
@@ -711,6 +713,44 @@ describe('executeToolBatch · hard run restrictions', () => {
       resultContent: undefined,
     });
     expect(result.observations[0]).toEqual(expect.objectContaining({ error: false }));
+  });
+});
+
+describe('executeToolBatch · a call without a progress step', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mocks.emitHook.mockResolvedValue({ blocked: false });
+    mocks.snapshotToolOutputs.mockResolvedValue(undefined);
+  });
+
+  it.each([
+    ['its answer', 'The user did not approve the plan.', undefined, 'The user did not approve the plan.'],
+    ['its failure, with Error: written once', 'Error: no plan', true, 'Error: no plan'],
+    ['the reason it was thrown for', new Error('The plan is gone'), true, expect.stringMatching(/^Error: (?!Error: ).*The plan is gone/)],
+  ] as const)('gives the model %s next to a call that has one', async (_name, answer, isError, expected) => {
+    const plan = makeToolCall('report_plan', { steps: ['Delete the note'] });
+    const read = makeToolCall('read_file', { path: 'note.txt' });
+    const message: Message = { id: 'msg-1', role: 'assistant', content: '', timestamp: 0, loopId: 'loop-1', toolCalls: [{ ...plan, hidden: true }, { ...read }] };
+    const mirror = createConversationRunMirror('conv-1', { conversation: { id: 'conv-1', messages: [message] } as never });
+    mocks.updateToolCall.mockImplementation((...args: unknown[]) => mirror.applyChatDeltaWrite('updateToolCall', args));
+    mocks.appendToolCallContext.mockImplementation((...args: unknown[]) => mirror.applyChatDeltaWrite('appendToolCallContext', args));
+    // The router adds the call that has a step.
+    mocks.route.mockImplementation((event: { type: string; result: string }) => {
+      if (event.type === 'step-end') mirror.applyChatDeltaWrite('appendToolCallContext', ['conv-1', 'loop-1', { ...read, result: event.result }]);
+    });
+    const params = makeParams(plan, makeInvoker(async (name, _input, _confirm, _permission, context) => {
+      if (name === 'read_file') return 'NOTE';
+      if (answer instanceof Error) throw answer;
+      return isError ? unwrapToolInvokeResult({ result: answer, metadata: { resultIsError: true } }, context) : answer;
+    }));
+    params.collectedToolCalls = [plan, read];
+    params.toolCallToStepId.set(read.id, 'step-read');
+    await executeToolBatch(params);
+    const [turn] = normalizeMessages(mirror.reader.getConversation('conv-1')!.messages);
+    if (turn.kind !== 'assistant') throw new Error('The normalized turn is not the assistant message');
+    expect(turn.toolCalls.map(({ name, result }) => ({ name, result }))).toEqual([
+      { name: 'report_plan', result: expected }, { name: 'read_file', result: 'NOTE' },
+    ]);
   });
 });
 

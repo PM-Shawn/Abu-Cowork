@@ -101,6 +101,7 @@ vi.mock('@/core/agent/ports/chatDelta', () => ({
   getChatDelta: () => ({
     updateToolCall,
     checkpointToolCallMetadata: vi.fn(),
+    appendToolCallContext: vi.fn(),
     setMessageToolCalls: vi.fn(),
     setAgentStatus: vi.fn(),
   }),

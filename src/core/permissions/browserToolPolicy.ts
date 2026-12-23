@@ -364,8 +364,8 @@ export type BrowserSiteVerdicts = Record<string, 'allowed' | 'denied'> & {
  * denied > allowed > default — a site the user blocked stays blocked no
  * matter what else would have allowed it.
  *
- * Both verdicts are live in production UI: the confirmation dialog's "block
- * this site" writes 'denied' (`CommandConfirmDialog.tsx`'s `handleBlockSite`,
+ * Both verdicts are live in production UI: the approval card's "block
+ * this site" writes 'denied' (`CommandApproval.tsx`'s `handleBlockSite`,
  * offered wherever an origin is known — even where a permanent grant may not
  * be), and Settings' per-site list switches an existing entry between the two
  * (`CapabilitiesSection.tsx`'s `BrowserSitePermissionsList`; removing the row

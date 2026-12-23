@@ -311,7 +311,7 @@ export async function executeToolBatch(params: ToolBatchParams): Promise<ToolBat
       requirePlanApproval: toolContext?.teamRequirePlanApproval && toolContext.interactionMode !== 'background',
     });
     if (!planGate.allow) {
-      return { id: tc.id, result: planGate.reason ?? '计划模式:已拦截写操作', resultContent: undefined, error: true, duration: 0, ...refused };
+      return { id: tc.id, result: planGate.reason ?? getI18n().toolResult.memory.planGateBlocked, resultContent: undefined, error: true, duration: 0, ...refused };
     }
 
     const effectiveInput = preEvent.modifiedInput ?? tc.input;
@@ -687,6 +687,17 @@ export async function executeToolBatch(params: ToolBatchParams): Promise<ToolBat
     }
   }
 
+  // The event router adds a call with a progress step to the calls the model reads back. A call
+  // without one (report_plan) is added here: once a message holds that list, the model gets
+  // nothing outside it.
+  const appendStepless = (call: ToolCall, result: string, error: boolean, resultContent?: ToolResultContent[]) => {
+    chatDelta.appendToolCallContext(conversationId, loopId, {
+      id: call.id, name: call.name, input: call.input,
+      ...(error ? { result: isToolResultError(result) ? result : `Error: ${result}`, isError: true } : { result }),
+      ...(resultContent ? { resultContent } : {}),
+    });
+  };
+
   // Update tool call results via EventRouter (use index to match rejected results)
   // Process results sequentially to handle async offloading
   for (let i = 0; i < results.length; i++) {
@@ -783,6 +794,8 @@ export async function executeToolBatch(params: ToolBatchParams): Promise<ToolBat
             ...(metadata?.resultIsError === false ? { reportedSuccess: true as const } : {}),
           });
         }
+      } else if (matchedTc) {
+        appendStepless(matchedTc, storedResult, error, resultContent);
       }
     } else {
       // Use index to find the corresponding tool call
@@ -799,6 +812,8 @@ export async function executeToolBatch(params: ToolBatchParams): Promise<ToolBat
         const stepId = toolCallToStepId.get(tc.id);
         if (stepId) {
           eventRouter.route({ type: 'step-error', loopId, stepId, error: String(result.reason) });
+        } else {
+          appendStepless(tc, String(result.reason), true);
         }
       }
     }

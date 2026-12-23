@@ -48,7 +48,7 @@ import * as workerProcess from './workerProcess';
 import { LocalEnvDriver } from './testing/localEnvDriver';
 import { completeOperation, pendingItems } from './waits';
 import {
-  GIB, heldAnswer, PAGE_URL, runOf, runsOf, runStates, script, startRunFixture, stateIs, toolResults, until, waitForEnvironmentCleanup, type RunFixture,
+  endedRun, GIB, heldAnswer, PAGE_URL, runOf, runsOf, runStates, script, startRunFixture, stateIs, toolResults, until, waitForEnvironmentCleanup, type RunFixture,
 } from './testing/runFixture';
 
 // The daemon's run service with real worker processes, a local task environment and a
@@ -140,11 +140,11 @@ function workspaceOf(fixture: RunFixture, conversationId: string): string {
 
 function endPublished(fixture: RunFixture, id: string, ...states: string[]): boolean {
   const run = runOf(fixture, id);
-  return !!run && states.includes(run.state) && runStates(fixture.published, id).at(-1)?.runId === run.id;
+  return !!run && states.includes(run.state) && endedRun(fixture.published, id) === run.id;
 }
 
 async function expectEnvironmentRemoved(fixture: RunFixture, id: string) {
-  await until(fixture, () => runStates(fixture.published, id).at(-1)?.runId === runOf(fixture, id).id);
+  await until(fixture, () => endedRun(fixture.published, id) === runOf(fixture, id).id);
   await waitForEnvironmentCleanup(fixture.service, id);
   expect(runOf(fixture, id).env_state).toBe('none');
   expect(fixture.env.environments.has(id)).toBe(false);
@@ -1339,8 +1339,9 @@ describe('RunService', () => {
       await until(fixture, () => fixture.model.calls.length === 1);
       fixture.service.enqueue({ conversationId: 'b', source: 'user', message: 'TASK_B', hidden: false });
       fixture.service.enqueue({ conversationId: 'c', source: 'user', message: 'TASK_C', hidden: false });
-      expect(runStates(fixture.published, 'b')).toEqual([{ conversationId: 'b', state: 'queued', queuePosition: 0 }]);
-      expect(runStates(fixture.published, 'c')).toEqual([{ conversationId: 'c', state: 'queued', queuePosition: 1 }]);
+      const runId = runOf(fixture, 'c').id;
+      expect(runStates(fixture.published, 'b')).toEqual([{ conversationId: 'b', runId: runOf(fixture, 'b').id, state: 'queued', queuePosition: 0 }]);
+      expect(runStates(fixture.published, 'c')).toEqual([{ conversationId: 'c', runId, state: 'queued', queuePosition: 1 }]);
 
       // A waits for approval: it holds no slot, so B starts and C moves up.
       first.release({ calls: [RM] });
@@ -1348,10 +1349,10 @@ describe('RunService', () => {
       expect(runOf(fixture, 'a').state).toBe('waiting');
       expect(runStates(fixture.published, 'b').map((payload) => payload.state)).toEqual(['queued', 'running', 'finished']);
       expect(runStates(fixture.published, 'c')).toEqual([
-        { conversationId: 'c', state: 'queued', queuePosition: 1 },
-        { conversationId: 'c', state: 'queued', queuePosition: 0 },
-        { conversationId: 'c', state: 'running' },
-        { conversationId: 'c', runId: runOf(fixture, 'c').id, state: 'finished' },
+        { conversationId: 'c', runId, state: 'queued', queuePosition: 1 },
+        { conversationId: 'c', runId, state: 'queued', queuePosition: 0 },
+        { conversationId: 'c', runId, state: 'running' },
+        { conversationId: 'c', runId, state: 'finished' },
       ]);
     }, 60_000);
 
@@ -1452,7 +1453,7 @@ describe('RunService', () => {
       fixture.service.enqueue({ conversationId: 'c', source: 'user', message: 'TASK_C', hidden: false });
       await until(fixture, stateIs(fixture, 'b', 'running'));
       expect(runsOf(fixture.store, 'a').map((run) => run.state)).toEqual(['running']);
-      expect(runStates(fixture.published, 'c').at(-1)).toEqual({ conversationId: 'c', state: 'queued', queuePosition: 0 });
+      expect(runStates(fixture.published, 'c').at(-1)).toEqual({ conversationId: 'c', runId: runOf(fixture, 'c').id, state: 'queued', queuePosition: 0 });
 
       expert.release('Summary written.');
       await until(fixture, stateIs(fixture, 'a', 'finished'));

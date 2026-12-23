@@ -43,11 +43,11 @@ function createReadingFixtureDirectory(runId: string): string {
 }
 
 async function allowFileRead(page: Page, filePath: string): Promise<void> {
-  const dialog = page.getByRole('alertdialog', { name: '文件读取权限' });
-  await expect(dialog).toBeVisible({ timeout: READY_TIMEOUT });
-  await expect(dialog).toContainText(filePath);
-  await pressWhenSettled(dialog.getByRole('button', { name: '允许本次会话', exact: true }));
-  await expect(dialog).toBeHidden();
+  const card = page.locator('[data-approval-card]').filter({ hasText: '文件读取权限' });
+  await expect(card).toBeVisible({ timeout: READY_TIMEOUT });
+  await expect(card).toContainText(filePath);
+  await pressWhenSettled(card.getByRole('button', { name: '允许本次会话', exact: true }));
+  await expect(card).toBeHidden();
 }
 
 interface ChatRequestBody {

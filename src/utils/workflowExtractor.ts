@@ -1,5 +1,6 @@
 import type { Message, ToolCall, AgentStatus } from '@/types';
 import { TOOL_NAMES } from '@/core/tools/toolNames';
+import { shownPlanSteps } from '@/core/tools/planSteps';
 import { normalizeSeparators, joinPath, getBaseName } from '@/utils/pathUtils';
 import { parseArgs } from '@/utils/argsParser';
 import { getToolLabel, COMMAND_TOOL_NAMES } from '@/utils/toolLabels';
@@ -870,11 +871,7 @@ export function extractFileOutputs(
  * and findLatestPlanCall so "has a plan card" and "card renders something"
  * can never disagree. */
 export function parsePlanSteps(call: ToolCall): string[] {
-  const raw = call.input?.steps;
-  if (!Array.isArray(raw)) return [];
-  return (raw as unknown[])
-    .map((s) => (typeof s === 'string' ? s : (s as { content?: unknown })?.content))
-    .filter((s): s is string => typeof s === 'string' && s.trim().length > 0);
+  return shownPlanSteps(call.input?.steps).map(step => step.description);
 }
 
 /** Latest report_plan call WITH renderable steps across a group's assistant

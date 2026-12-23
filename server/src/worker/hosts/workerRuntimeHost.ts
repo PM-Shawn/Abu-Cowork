@@ -36,7 +36,7 @@ import { createNodeConversationFs } from '../../../../sidecar/src/conversationFs
 import { createNodeConversationWriter } from '../../../../sidecar/src/conversationWriterNode';
 import { runtimeHostContext } from '../../../../sidecar/src/runtimeHostContext';
 import {
-  handleAgentStart, handleAgentRun, handleStateConvPatch, buildAgentRunPayloadDigest, type AgentRunParams,
+  handleAgentStart, handleAgentRun, handleStateConvPatch, handleStateExecPatch, buildAgentRunPayloadDigest, type AgentRunParams,
 } from '../../../../sidecar/src/agentLoopHost';
 import type { PortFrame } from '../../../../sidecar/src/portFrameCoalescer';
 import { loadMessages } from '../../../../sidecar/src/shims/conversationStorageRun';
@@ -178,6 +178,10 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
     daemon, env, conversationId, runId, signal, permissionMode: start.permissionMode as PermissionMode, deviceTools: start.deviceTools,
     serverTools: start.serverTools,
     goalChanged: (goal) => handleStateConvPatch({ runId, patch: { goal } }),
+    plan: () => ({
+      getExecutionByLoopId: loopId => getCurrentAgentRunContext().executionPort.getExecutionByLoopId(loopId),
+      setPlannedSteps: (_executionId, plannedSteps) => handleStateExecPatch({ runId, plannedSteps }),
+    }),
   });
   const writer = createNodeConversationWriter({
     appDataDir: directories.appDataDir, appVersion: __APP_VERSION__,

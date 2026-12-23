@@ -2,15 +2,17 @@
 /// <reference types="@testing-library/jest-dom" />
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ReactElement } from 'react';
-import { cleanup, render as renderBare, screen, waitFor } from '@testing-library/react';
+import { cleanup, render as renderBare, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import CommandConfirmDialog, { type CommandConfirmRequest } from './CommandConfirmDialog';
+import CommandApproval, { type CommandConfirmRequest } from './CommandApproval';
 import { Button } from '@/components/ds/button';
 import { Dialog } from '@/components/ds/dialog';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import { TextField } from '@/components/ds/text-field';
-import { initLanguage } from '@/i18n';
+import { getI18n, initLanguage } from '@/i18n';
+import { usePreviewStore } from '@/stores/previewStore';
 import { useSettingsStore, __resetBrowserConfigPersistenceForTests } from '@/stores/settingsStore';
+import { useToastStore } from '@/stores/toastStore';
 import { createBrowserPermissionConfig, emptyBrowserSiteRule } from '@/core/permissions/browserPermissionConfig';
 import { passSettleInterval } from '@/test/dsWindows';
 import { setMigratedBrowserSettings } from '@/test/migratedBrowserSettings';
@@ -18,15 +20,23 @@ import { setMigratedBrowserSettings } from '@/test/migratedBrowserSettings';
 // Pins the browser-confirmation button set: which scopes are offered is a
 // security decision made by the requester (allowPersistentGrant), and the
 // "always allow this site" click must both persist the verdict and resolve
-// the approval — a dialog that only did one of the two would either nag
+// the approval — a card that only did one of the two would either nag
 // forever or grant without asking.
 // An approval takes no pointer press for a moment after it appears; the keyboard is never held.
 // These cases are about what each control answers and records, so the approval has been read when
 // they begin: the clock it reads is past that moment once it is on the page.
 const render = (ui: ReactElement) => {
-  const view = renderBare(ui, { wrapper: DesignSystemProvider });
+  const view = renderBare(ui, { wrapper: ({ children }) => (
+    <DesignSystemProvider onModalChange={usePreviewStore.getState().setDsModalOpen}>{children}</DesignSystemProvider>
+  ) });
   passSettleInterval();
   return view;
+};
+// The card above the message field, found by the title it shows.
+const card = (title?: string) => {
+  const shown = screen.getByRole('group', { name: getI18n().cloud.waitingApproval });
+  if (title !== undefined) expect(within(shown).getByRole('heading', { name: title })).toBeInTheDocument();
+  return shown;
 };
 
 const originalLocksDescriptor = Object.getOwnPropertyDescriptor(navigator, 'locks');
@@ -35,7 +45,7 @@ function restoreNavigatorLocks() {
   else Reflect.deleteProperty(navigator, 'locks');
 }
 
-describe('CommandConfirmDialog', () => {
+describe('CommandApproval', () => {
   beforeEach(() => {
     initLanguage('zh-CN');
     let writes = Promise.resolve<unknown>(undefined);
@@ -57,7 +67,7 @@ describe('CommandConfirmDialog', () => {
     const onConfirm = vi.fn();
     const onCancel = vi.fn();
     render(
-      <CommandConfirmDialog
+      <CommandApproval
         request={{
           command: 'abu-browser__navigate (https://example.com)',
           level: 'warn',
@@ -340,9 +350,9 @@ describe('audit-review dialog replacement', () => {
   const first={command:'first',reason:'first',level:'warn',kind:'browser',browserOrigin:'https://first.example',browserPermissionResource:'browse',browserPermissionTargets:[{origin:'https://first.example'}],allowPersistentGrant:true} as CommandConfirmRequest;
   const next={...first,command:'second',reason:'second',browserOrigin:'https://second.example',browserPermissionResource:'upload',browserPermissionTargets:[{origin:'https://second.example'}]} as CommandConfirmRequest;
   const confirm=vi.fn(),cancel=vi.fn();
-  const view=render(<CommandConfirmDialog request={first} onConfirm={confirm} onCancel={cancel}/>);
+  const view=render(<CommandApproval request={first} onConfirm={confirm} onCancel={cancel}/>);
   auditFire.click(screen.getByRole('button',{name:'以后允许在此网站浏览'}));
-  view.rerender(<CommandConfirmDialog request={next} onConfirm={confirm} onCancel={cancel}/>);
+  view.rerender(<CommandApproval request={next} onConfirm={confirm} onCancel={cancel}/>);
   expect(guard()).toBe(false);
   await auditAct(async()=>{release(false);});
   expect(write.mock.calls[0].slice(0,2)).toEqual(['browse',[{origin:'https://first.example'}]]);
@@ -359,7 +369,7 @@ describe('audit-review dialog cancellation',()=>{
   vi.spyOn(useSettingsStore.getState(),'grantBrowserPermissionTargets').mockImplementation((_resource,_targets,current)=>{guard=current!;return new Promise(resolve=>{release=resolve;});});
   const request={command:'upload',reason:'upload',level:'warn',kind:'browser-upload',browserOrigin:'https://frame.example',browserPageOrigin:'https://host.example',browserPermissionResource:'upload',browserPermissionTargets:[{origin:'https://frame.example',embeddedIn:'https://host.example'}],allowPersistentGrant:true} as CommandConfirmRequest;
   const confirm=vi.fn(),cancel=vi.fn();
-  render(<CommandConfirmDialog request={request} onConfirm={confirm} onCancel={cancel}/>);
+  render(<CommandApproval request={request} onConfirm={confirm} onCancel={cancel}/>);
   auditFire.click(screen.getByRole('button',{name:'以后允许向此网站上传'}));
   auditFire.click(screen.getByRole('button',{name:'拒绝'}));
   expect(guard()).toBe(false);
@@ -368,8 +378,7 @@ describe('audit-review dialog cancellation',()=>{
  });
 });
 
-// What an answer means. Each case holds for the window as it was before it became a
-// design-system approval layer and holds, unchanged, after.
+// What an answer means.
 describe('command approval: only a press on its own buttons answers it', () => {
   const COMMAND = 'echo not-a-real-command';
   const ORIGIN = 'https://example.invalid';
@@ -400,17 +409,11 @@ describe('command approval: only a press on its own buttons answers it', () => {
     const onConfirm = vi.fn();
     const onCancel = vi.fn();
     const view = render(
-      <CommandConfirmDialog request={request} onConfirm={onConfirm} onCancel={onCancel} isRequestActive={isRequestActive} />,
+      <CommandApproval request={request} onConfirm={onConfirm} onCancel={onCancel} isRequestActive={isRequestActive} />,
     );
     return { onConfirm, onCancel, view };
   }
-  // The corner button is the one button without words.
-  const cornerButton = () => {
-    const button = screen.getAllByRole('button').find((candidate) => candidate.textContent === '');
-    if (!button) throw new Error('The approval has no corner button');
-    return button;
-  };
-  const buttonNames = () => screen.getAllByRole('button').map((button) => button.textContent).filter((name) => name !== '');
+  const buttonNames = () => screen.getAllByRole('button').map((button) => button.textContent);
   // A write to the site rules that stays out until the test lets it land.
   function heldWrite(method: 'grantBrowserPermissionTargets' | 'setBrowserSiteBlocked') {
     let release!: (saved: boolean) => void;
@@ -431,10 +434,11 @@ describe('command approval: only a press on its own buttons answers it', () => {
     expect(onCancel).not.toHaveBeenCalled();
   });
 
-  it('cancels once on Escape and never confirms', async () => {
+  it('answers nothing on Escape: the request stays on the page', async () => {
     const { onConfirm, onCancel } = open(commandRequest());
-    await userEvent.setup().keyboard('{Escape}');
-    expect(onCancel).toHaveBeenCalledTimes(1);
+    await userEvent.setup().keyboard('{Escape}{Escape}');
+    expect(card('操作确认')).toBeInTheDocument();
+    expect(onCancel).not.toHaveBeenCalled();
     expect(onConfirm).not.toHaveBeenCalled();
   });
 
@@ -446,11 +450,9 @@ describe('command approval: only a press on its own buttons answers it', () => {
     expect(onConfirm).not.toHaveBeenCalled();
   });
 
-  it('cancels from the corner button', async () => {
-    const { onConfirm, onCancel } = open(commandRequest());
-    await userEvent.setup().click(cornerButton());
-    expect(onCancel).toHaveBeenCalledTimes(1);
-    expect(onConfirm).not.toHaveBeenCalled();
+  it('has no control but its answers', () => {
+    open(commandRequest());
+    expect(buttonNames()).toEqual(['拒绝', '允许这一次']);
   });
 
   it('cancels from 「拒绝」', async () => {
@@ -489,7 +491,7 @@ describe('command approval: only a press on its own buttons answers it', () => {
 
   it('has no confirming control for a blocked browser action; blocking the site stays', () => {
     open(browserRequest({ level: 'block' }));
-    expect(buttonNames()).toEqual(['拒绝', '禁止此网站']);
+    expect(buttonNames()).toEqual(['禁止此网站', '拒绝']);
   });
 
   it('fires no second action while a standing grant is being saved', async () => {
@@ -570,15 +572,15 @@ describe('command approval: only a press on its own buttons answers it', () => {
       }
     }
     expect(carriers).toEqual([
-      `以后允许在此网站浏览 title=${ORIGIN}`,
       `禁止此网站 title=${ORIGIN}`,
+      `以后允许在此网站浏览 title=${ORIGIN}`,
     ]);
   });
 });
 
-// The window as a design-system approval layer: where the focus starts, what the keys do,
-// and what the windows around it can and cannot do to it.
-describe('command approval as an approval layer', () => {
+// The approval as a card above the message field: where the focus starts, what the keys do,
+// and what the windows over the conversation can and cannot do to it.
+describe('command approval as a card', () => {
   const COMMAND = 'echo not-a-real-command';
   const ORIGIN = 'https://example.invalid';
 
@@ -605,17 +607,18 @@ describe('command approval as an approval layer', () => {
   function open(request: CommandConfirmRequest) {
     const onConfirm = vi.fn();
     const onCancel = vi.fn();
-    const view = render(<CommandConfirmDialog request={request} onConfirm={onConfirm} onCancel={onCancel} />);
+    const view = render(<CommandApproval request={request} onConfirm={onConfirm} onCancel={onCancel} />);
     return { onConfirm, onCancel, view };
   }
-  const approval = (name = '操作确认') => screen.getByRole('alertdialog', { name });
+  const approval = (name = '操作确认') => card(name);
   const button = (name: string) => screen.getByRole('button', { name });
 
-  it('is an alert dialog named by its title, with a named close button in the corner', () => {
+  it('is a group on the page that says what it asks, and no window', () => {
     open(command());
-    expect(approval()).toHaveAttribute('data-ds-layer');
-    expect(approval()).toHaveAccessibleDescription('以下命令需要你的确认才能执行：');
-    expect(button('关闭')).toBeInTheDocument();
+    expect(approval()).toHaveAccessibleDescription('操作确认');
+    expect(approval()).toHaveTextContent('以下命令需要你的确认才能执行：');
+    expect(document.querySelector('[data-ds-layer]')).toBeNull();
+    expect(usePreviewStore.getState().dsModalOpen).toBe(false);
   });
 
   it.each([
@@ -643,43 +646,49 @@ describe('command approval as an approval layer', () => {
     expect(onConfirm).not.toHaveBeenCalled();
   });
 
-  it('does nothing on a press on the scrim or on the page behind it', async () => {
-    const user = userEvent.setup({ pointerEventsCheck: 0 });
+  it('leaves the page around it in use, and a press there answers nothing', async () => {
+    const user = userEvent.setup();
+    const elsewhere = vi.fn();
     const onConfirm = vi.fn();
     const onCancel = vi.fn();
     render(
       <>
-        <p>Elsewhere</p>
-        <CommandConfirmDialog request={command()} onConfirm={onConfirm} onCancel={onCancel} />
+        <Button onClick={elsewhere}>Elsewhere</Button>
+        <CommandApproval request={command()} onConfirm={onConfirm} onCancel={onCancel} />
       </>,
     );
-    await user.click(document.querySelector('.bg-scrim') as Element);
-    await user.click(screen.getByText('Elsewhere'));
+    await user.click(button('Elsewhere'));
+    await user.click(approval());
+    expect(elsewhere).toHaveBeenCalledTimes(1);
     expect(onConfirm).not.toHaveBeenCalled();
     expect(onCancel).not.toHaveBeenCalled();
     expect(approval()).toBeInTheDocument();
   });
 
-  it('keeps Tab among its own controls', async () => {
+  it('lets Tab go from its answers on to the page', async () => {
     const user = userEvent.setup();
     render(
       <>
-        <Button>Behind</Button>
-        <CommandConfirmDialog request={command()} onConfirm={vi.fn()} onCancel={vi.fn()} />
+        <Button>Before</Button>
+        <CommandApproval request={command()} onConfirm={vi.fn()} onCancel={vi.fn()} />
+        <Button>After</Button>
       </>,
     );
     const seen: (string | null)[] = [];
-    for (let presses = 0; presses < 4; presses += 1) {
+    for (let presses = 0; presses < 2; presses += 1) {
       await user.tab();
-      seen.push(document.activeElement?.textContent || document.activeElement?.getAttribute('aria-label') || null);
+      seen.push(document.activeElement!.textContent);
     }
-    expect(seen).toEqual(['允许这一次', '关闭', '拒绝', '允许这一次']);
+    expect(seen).toEqual(['允许这一次', 'After']);
+    for (let presses = 0; presses < 3; presses += 1) await user.tab({ shift: true });
+    expect(button('Before')).toHaveFocus();
   });
 
-  describe('the windows around it', () => {
+  describe('the windows over the conversation', () => {
+    beforeEach(() => { useToastStore.setState({ toasts: [] }); });
+    const notices = () => useToastStore.getState().toasts.map((toast) => toast.title);
     interface PageProps {
       approvalShown?: boolean;
-      second?: boolean;
       search?: boolean;
       form?: boolean;
       busy?: boolean;
@@ -688,24 +697,16 @@ describe('command approval as an approval layer', () => {
     }
     function harness() {
       const calls = {
-        onConfirm: vi.fn(), onCancel: vi.fn(), secondConfirm: vi.fn(), secondCancel: vi.fn(),
-        onSearch: vi.fn(), onForm: vi.fn(), onQuestion: vi.fn(), formAction: vi.fn(),
+        onConfirm: vi.fn(), onCancel: vi.fn(),
+        onSearch: vi.fn(), onForm: vi.fn(), onQuestion: vi.fn(),
       };
-      function Page({ approvalShown = false, second = false, search = false, form = false, busy = false, dirty = false, question = false }: PageProps) {
+      function Page({ approvalShown = false, search = false, form = false, busy = false, dirty = false, question = false }: PageProps) {
         return (
           <>
-            {approvalShown && <CommandConfirmDialog request={command()} onConfirm={calls.onConfirm} onCancel={calls.onCancel} />}
-            {second && (
-              <CommandConfirmDialog
-                request={command({ command: 'echo not-a-real-command --again', level: 'danger' })}
-                onConfirm={calls.secondConfirm}
-                onCancel={calls.secondCancel}
-              />
-            )}
-            <Dialog open={search} onOpenChange={calls.onSearch} title="Search" />
+            {approvalShown && <CommandApproval request={command()} onConfirm={calls.onConfirm} onCancel={calls.onCancel} />}
+            <Dialog open={search} onOpenChange={calls.onSearch} title="Search"><Button>Find</Button></Dialog>
             <Dialog open={form} onOpenChange={calls.onForm} busy={busy} dirty={dirty} title="Add a service">
               <TextField aria-label="Address" defaultValue="https://example.invalid/v1" />
-              <Button onClick={calls.formAction}>Check</Button>
             </Dialog>
             <Dialog open={question} onOpenChange={calls.onQuestion} role="alertdialog" title="Remove this item?" footer={<Button>Keep</Button>} />
           </>
@@ -717,139 +718,73 @@ describe('command approval as an approval layer', () => {
       expect(calls.onConfirm).not.toHaveBeenCalled();
       expect(calls.onCancel).not.toHaveBeenCalled();
     };
-    // The box of a window that is in the page, on screen or hidden.
-    const box = (title: string) => Array.from(document.querySelectorAll<HTMLElement>('[role="dialog"], [role="alertdialog"]'))
-      .find((element) => element.querySelector('h2')?.textContent === title) ?? null;
+    // Under an open window the page is out of the accessibility tree.
+    const waiting = () => document.querySelector<HTMLElement>('[data-approval-card]');
 
-    it('turns away a window that opens while it is on screen, and is not answered by that', () => {
+    it('is not answered by a window that opens over it, nor by the Escape that closes the window', async () => {
       const { calls, Page } = harness();
       const view = render(<Page approvalShown />);
       view.rerender(<Page approvalShown search />);
+      expect(screen.getByRole('dialog', { name: 'Search' })).toBeInTheDocument();
+      expect(waiting()).toBeInTheDocument();
 
-      expect(calls.onSearch.mock.calls).toEqual([[false]]);
-      expect(box('Search')).toBeNull();
-      expect(approval()).toHaveAttribute('data-state', 'open');
-      expect(button('拒绝')).toHaveFocus();
-      unanswered(calls);
-
-      view.rerender(<Page approvalShown />);
-      unanswered(calls);
-    });
-
-    it('takes the place of a window with nothing to lose: that window is closed, the approval is not answered', () => {
-      const { calls, Page } = harness();
-      const view = render(<Page search />);
-      view.rerender(<Page search approvalShown />);
-
-      expect(calls.onSearch.mock.calls).toEqual([[false]]);
-      expect(approval()).toBeInTheDocument();
-      unanswered(calls);
-    });
-
-    it('keeps a second approval off the page until the first is answered; neither answers the other', () => {
-      const { calls, Page } = harness();
-      const view = render(<Page approvalShown />);
-      view.rerender(<Page approvalShown second />);
-
-      expect(screen.getAllByRole('alertdialog')).toHaveLength(1);
-      expect(box('危险操作确认')).toBeNull();
-      expect(screen.queryByText('echo not-a-real-command --again')).toBeNull();
-      unanswered(calls);
-      expect(calls.secondConfirm).not.toHaveBeenCalled();
-      expect(calls.secondCancel).not.toHaveBeenCalled();
-
-      // The first is answered: its owner takes it off the page.
-      view.rerender(<Page second />);
-      expect(approval('危险操作确认')).toBeInTheDocument();
-      expect(button('拒绝')).toHaveFocus();
-      unanswered(calls);
-      expect(calls.secondConfirm).not.toHaveBeenCalled();
-      expect(calls.secondCancel).not.toHaveBeenCalled();
-    });
-
-    it('answers only the approval on screen when Escape is pressed with a second one waiting', async () => {
-      const { calls, Page } = harness();
-      render(<Page approvalShown second />);
       await userEvent.setup().keyboard('{Escape}');
-      expect(calls.onCancel).toHaveBeenCalledTimes(1);
-      expect(calls.onConfirm).not.toHaveBeenCalled();
-      expect(calls.secondConfirm).not.toHaveBeenCalled();
-      expect(calls.secondCancel).not.toHaveBeenCalled();
-    });
-
-    it('waits, off the page and unanswered, while the user is asked about unsaved input; Discard shows it', async () => {
-      const user = userEvent.setup();
-      const { calls, Page } = harness();
-      const view = render(<Page form dirty />);
-      view.rerender(<Page form dirty approvalShown />);
-
-      expect(screen.getByRole('alertdialog', { name: '放弃这些内容？' })).toBeInTheDocument();
-      expect(box('操作确认')).toBeNull();
-      unanswered(calls);
-      expect(calls.onForm).not.toHaveBeenCalled();
-
-      // The question about the unsaved input has been read.
-      passSettleInterval();
-      await user.click(button('放弃'));
-      expect(calls.onForm.mock.calls).toEqual([[false]]);
-      expect(approval()).toBeInTheDocument();
-      unanswered(calls);
-    });
-
-    it('goes on waiting, unanswered, when the user keeps the unsaved input, and is shown once that window has closed', async () => {
-      const user = userEvent.setup();
-      const { calls, Page } = harness();
-      const view = render(<Page form dirty />);
-      view.rerender(<Page form dirty approvalShown />);
-      passSettleInterval();
-      await user.click(button('继续填写'));
-
-      expect(box('操作确认')).toBeNull();
-      expect(calls.onForm).not.toHaveBeenCalled();
-      unanswered(calls);
-
+      expect(calls.onSearch.mock.calls).toEqual([[false]]);
       view.rerender(<Page approvalShown />);
       expect(approval()).toBeInTheDocument();
+      await waitFor(() => expect(button('拒绝')).toHaveFocus());
+      expect(notices()).toEqual([]);
       unanswered(calls);
     });
 
-    it('has a window with work in progress step aside, untouched, and return when the approval is answered', async () => {
-      const user = userEvent.setup();
+    it('holds presses back again once the window over it has gone', async () => {
       const { calls, Page } = harness();
-      const view = render(<Page form busy dirty />);
-      const form = box('Add a service');
-      view.rerender(<Page form busy dirty approvalShown />);
+      const view = render(<Page approvalShown search />);
+      passSettleInterval();
+      view.rerender(<Page approvalShown />);
+      await waitFor(() => expect(usePreviewStore.getState().dsModalOpen).toBe(false));
+      auditFire.pointerDown(button('允许这一次'));
+      auditFire.click(button('允许这一次'), { detail: 1 });
+      unanswered(calls);
+      passSettleInterval();
+      await userEvent.setup().click(button('允许这一次'));
+      expect(calls.onConfirm).toHaveBeenCalledTimes(1);
+    });
 
-      expect(box('Add a service')).toBe(form);
-      expect(form).toHaveAttribute('hidden');
-      expect(screen.queryByRole('dialog', { name: 'Add a service' })).toBeNull();
-      expect(screen.queryByRole('alertdialog', { name: '放弃这些内容？' })).toBeNull();
-      expect(approval()).toBeInTheDocument();
-      expect(button('拒绝')).toHaveFocus();
-      expect(calls.onForm).not.toHaveBeenCalled();
+    it.each([
+      ['a window', { search: true }, 'dialog', 'Search'],
+      ['a window with unsaved input', { form: true, dirty: true }, 'dialog', 'Add a service'],
+      ['a window with work in progress', { form: true, busy: true, dirty: true }, 'dialog', 'Add a service'],
+      ['a question', { question: true }, 'alertdialog', 'Remove this item?'],
+    ] as const)('arrives under %s, which stays as it is with its focus, and one notice says so', (_name, open, role, name) => {
+      const { calls, Page } = harness();
+      const view = render(<Page {...open} />);
+      const window = screen.getByRole(role, { name });
+      const focused = document.activeElement;
+      expect(window).toContainElement(focused as HTMLElement);
+      view.rerender(<Page {...open} approvalShown />);
+
+      expect(screen.getByRole(role, { name })).toBe(window);
+      expect(window).not.toHaveAttribute('hidden');
+      expect(focused).toHaveFocus();
+      expect(waiting()).toBeInTheDocument();
+      expect(notices()).toEqual(['需要你确认']);
+      for (const call of [calls.onSearch, calls.onForm, calls.onQuestion]) expect(call).not.toHaveBeenCalled();
       unanswered(calls);
 
-      // The keyboard acts on the approval alone while the window is hidden.
-      await user.keyboard('{Enter}');
-      expect(calls.formAction).not.toHaveBeenCalled();
-      expect(calls.onForm).not.toHaveBeenCalled();
-      expect(calls.onCancel).toHaveBeenCalledTimes(1);
-      expect(calls.onConfirm).not.toHaveBeenCalled();
-
-      view.rerender(<Page form busy dirty />);
-      expect(box('Add a service')).toBe(form);
-      expect(form).not.toHaveAttribute('hidden');
-      expect(screen.getByRole('textbox', { name: 'Address' })).toHaveValue('https://example.invalid/v1');
-      expect(calls.onForm).not.toHaveBeenCalled();
+      view.rerender(<Page {...open} approvalShown />);
+      view.rerender(<Page approvalShown />);
+      expect(approval()).toBeInTheDocument();
+      expect(notices()).toHaveLength(1);
+      unanswered(calls);
     });
 
     it('is not answered by a question that is asked over it and answered', async () => {
       const { calls, Page } = harness();
       const view = render(<Page approvalShown />);
       view.rerender(<Page approvalShown question />);
-      // The question is the top layer; the approval stays open under it.
       expect(screen.getByRole('alertdialog', { name: 'Remove this item?' })).toBeInTheDocument();
-      expect(box('操作确认')).toHaveAttribute('data-state', 'open');
+      expect(waiting()).toBeInTheDocument();
 
       await userEvent.setup().keyboard('{Escape}');
       expect(calls.onQuestion.mock.calls).toEqual([[false]]);
@@ -859,43 +794,27 @@ describe('command approval as an approval layer', () => {
       unanswered(calls);
       expect(approval()).toBeInTheDocument();
     });
-
-    it('has an open question step aside, unanswered, and return', () => {
-      const { calls, Page } = harness();
-      const view = render(<Page question />);
-      const asked = box('Remove this item?');
-      view.rerender(<Page question approvalShown />);
-
-      expect(asked).toHaveAttribute('hidden');
-      expect(calls.onQuestion).not.toHaveBeenCalled();
-      expect(approval()).toBeInTheDocument();
-      unanswered(calls);
-
-      view.rerender(<Page question />);
-      expect(asked).not.toHaveAttribute('hidden');
-      expect(calls.onQuestion).not.toHaveBeenCalled();
-    });
   });
 
   describe('what it shows', () => {
-    const levelIcon = () => approval(document.querySelector('h2')?.textContent ?? '').querySelector('svg[width="20"]');
-
     it.each([
       ['warn', 'text-warning'],
       ['danger', 'text-danger'],
       ['block', 'text-danger'],
       ['safe', 'text-success'],
-    ] as const)('marks the %s level with a status icon above the command when no reason banner does', (level, tone) => {
-      open(command({ level, reason: '' }));
-      expect(levelIcon()).toHaveClass(tone);
-      expect(levelIcon()).toHaveAttribute('aria-hidden', 'true');
+    ] as const)('marks the %s level with a status icon beside the title', (level, tone) => {
+      open(command({ level }));
+      const icon = screen.getByRole('heading').querySelector('svg');
+      expect(icon).toHaveClass(tone);
+      expect(icon).toHaveAttribute('aria-hidden', 'true');
     });
 
-    // The banner carries its own icon; a second, larger one above it said nothing more.
-    it.each(['warn', 'danger', 'block', 'safe'] as const)('draws no second icon above the reason banner of a %s request', (level) => {
-      open(command({ level }));
-      expect(levelIcon()).toBeNull();
-      expect(screen.getByRole(level === 'danger' || level === 'block' ? 'alert' : 'status').querySelector('svg')).not.toBeNull();
+    it('scrolls what it asks about and keeps its answers outside the scrolling area', () => {
+      open(command({ command: `echo ${'a'.repeat(5000)}` }));
+      const area = approval().querySelector<HTMLElement>('.overflow-y-auto')!;
+      expect(area.querySelector('pre code')).not.toBeNull();
+      expect(area).not.toContainElement(button('拒绝'));
+      expect(area).not.toContainElement(button('允许这一次'));
     });
 
     it.each([
@@ -976,7 +895,7 @@ describe('command approval with a purpose', () => {
   function open(req: CommandConfirmRequest) {
     const onConfirm = vi.fn();
     const onCancel = vi.fn();
-    const view = render(<CommandConfirmDialog request={req} onConfirm={onConfirm} onCancel={onCancel} />);
+    const view = render(<CommandApproval request={req} onConfirm={onConfirm} onCancel={onCancel} />);
     return { onConfirm, onCancel, view };
   }
   const commandText = () => screen.queryByText((_, element) => element?.tagName === 'CODE' && element.textContent === COMMAND);
@@ -988,24 +907,20 @@ describe('command approval with a purpose', () => {
   ] as const)('a %s command: the level title and description, the marked purpose line, the command in view', (level, title, description) => {
     open(request({ level }));
     // The title and the description are the level's own, never the purpose.
-    const dialog = screen.getByRole('alertdialog', { name: title });
-    expect(screen.getByRole('heading', { name: title })).toBeInTheDocument();
-    expect(dialog).toHaveAccessibleDescription(description);
+    const shown = card(title);
+    expect(shown).toHaveTextContent(description);
     expect(screen.queryByRole('heading', { name: PURPOSE })).toBeNull();
     // The purpose is one line marked as the AI's own statement, with its brackets as written.
     expect(screen.getByText(PURPOSE_LINE)).toBeInTheDocument();
-    // The command is on the page as it opens: nothing in the window expands or collapses.
+    // The command is on the page as it opens: nothing in the card expands or collapses.
     expect(commandText()?.closest('pre')).toHaveClass('font-code');
-    expect(dialog.querySelector('[aria-expanded]')).toBeNull();
-    // The window's only buttons are its answers and the corner button.
-    expect(screen.getAllByRole('button').map((button) => button.textContent || button.getAttribute('aria-label')))
-      .toEqual(expect.arrayContaining(['拒绝', '允许这一次']));
-    expect(screen.getAllByRole('button')).toHaveLength(3);
+    expect(shown.querySelector('[aria-expanded]')).toBeNull();
+    expect(screen.getAllByRole('button').map((button) => button.textContent)).toEqual(['拒绝', '允许这一次']);
   });
 
   it('a blocked command: the block title, the marked purpose line, the command in view, no confirm', () => {
     open(request({ level: 'block' }));
-    expect(screen.getByRole('alertdialog', { name: '操作已阻止' })).toBeInTheDocument();
+    expect(card('操作已阻止')).toBeInTheDocument();
     expect(screen.getByText(PURPOSE_LINE)).toBeInTheDocument();
     expect(commandText()).not.toBeNull();
     expect(screen.queryByRole('button', { name: '允许这一次' })).toBeNull();
@@ -1040,16 +955,16 @@ describe('command approval with a purpose', () => {
   ])('shows no purpose line for a purpose that is %s, and the same title and command', (_name, purpose) => {
     open(request({ purpose }));
     expect(screen.getByRole('heading', { name: '操作确认' })).toBeInTheDocument();
-    expect(screen.getByRole('alertdialog')).not.toHaveTextContent('AI 自述');
+    expect(card()).not.toHaveTextContent('AI 自述');
     expect(commandText()).not.toBeNull();
   });
 
   it('never explains a browser action or an extension change by a purpose', () => {
     open(request({ kind: 'browser', browserOrigin: 'https://example.invalid', browserPermissionTargets: [], browserPermissionResource: 'browse' }));
-    expect(screen.getByRole('alertdialog')).not.toHaveTextContent('AI 自述');
+    expect(card()).not.toHaveTextContent('AI 自述');
     cleanup();
     open(request({ kind: 'self-extension' }));
-    expect(screen.getByRole('alertdialog')).not.toHaveTextContent('AI 自述');
+    expect(card()).not.toHaveTextContent('AI 自述');
   });
 
   it('reads in English for the English interface', () => {

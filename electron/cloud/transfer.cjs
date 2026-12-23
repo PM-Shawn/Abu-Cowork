@@ -289,7 +289,7 @@ function createNativePublisher(createNativeFileSession) {
  *   appDataDir: string,
  *   records: ReturnType<typeof import('./uploadRecords.cjs').createUploadRecords>,
  *   publisher: ReturnType<typeof import('./temporaryNames.cjs').recordStaging>,
- *   openBulk: (server: object) => Promise<{ openStream(): Promise<{ write(b: Uint8Array): Promise<void>, finish(): Promise<void>, read(n: number): Promise<Uint8Array | null> }>, closed(): Promise<{ code: number, reason: string } | null>, close(): Promise<void> }>,
+ *   openBulk: (server: object, onEnded: () => void) => Promise<{ openStream(): Promise<{ write(b: Uint8Array): Promise<void>, finish(): Promise<void>, read(n: number): Promise<Uint8Array | null> }>, closed(): Promise<{ code: number, reason: string } | null>, close(): Promise<void> }>,
  *   pairedServerId: () => string | null,
  *   chooseFolder: (title?: string) => Promise<string | null>,
  *   copies: ReturnType<typeof import('./writeBackCopies.cjs').createWriteBackCopies>,
@@ -329,7 +329,11 @@ function createTransferHost(options) {
   async function streamOn(server) {
     requirePaired(server);
     if (bulk && bulk.serverId !== server.serverId) await closeBulk();
-    bulk ??= { serverId: server.serverId, connection: openBulk(server) };
+    if (!bulk) {
+      // The server ends the connection when it restarts, often while nothing is being sent.
+      const opened = { serverId: server.serverId, connection: openBulk(server, () => { if (bulk === opened) void closeBulk(); }) };
+      bulk = opened;
+    }
     const entry = bulk;
     const connection = await entry.connection;
     const channel = await connection.openStream();

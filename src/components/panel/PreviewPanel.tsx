@@ -911,6 +911,13 @@ export default function PreviewPanel({
   const handleReload = useCallback(() => setReloadNonce((n) => n + 1), []);
   const handleToggleFullscreen = useCallback(() => setIsFullscreen((v) => !v), []);
   const exitFullscreen = useCallback(() => setIsFullscreen(false), []);
+  // A tab that is not in view keeps its fullscreen state and covers nothing.
+  const coversWindow = isFullscreen && (tabId === undefined || tabId === activeTabId);
+  useEffect(() => {
+    if (!coversWindow) return;
+    usePreviewStore.getState().setPreviewFullscreen(true);
+    return () => usePreviewStore.getState().setPreviewFullscreen(false);
+  }, [coversWindow]);
   const handleClose = useCallback(() => {
     if (tabId) closeTab(tabId);
     else closePreview();

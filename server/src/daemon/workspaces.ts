@@ -268,6 +268,12 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
       const waitingRun = store.db.prepare("SELECT id FROM runs WHERE conversation_id = ? AND state = 'waiting'");
       // Runs are numbered as they are created; an end time can go back with the server clock.
       const lastRun = store.db.prepare('SELECT id, state, error FROM runs WHERE conversation_id = ? ORDER BY rowid DESC LIMIT 1');
+      const activeRun = store.db.prepare(`SELECT id FROM runs WHERE conversation_id = ? AND state IN ('queued', 'running', 'waiting', 'retrying')
+        ORDER BY rowid DESC LIMIT 1`);
+      const activeRunId = (conversationId: string) => {
+        const run = activeRun.get(conversationId) as { id: string } | undefined;
+        return run && { runId: run.id };
+      };
       const failureReason = (conversationId: string) => {
         const run = lastRun.get(conversationId) as { id: string; state: string; error: string | null } | undefined;
         const reason = runFailureReason.safeParse(run?.state === 'failed' ? run.error : undefined);
@@ -291,6 +297,7 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
           updatedAt: row.updated_at,
           contentRevision: row.content_revision,
           // The same values as the `run.state` event of the run.
+          ...(row.location === 'cloud' ? activeRunId(row.id) : {}),
           ...(row.location === 'cloud' && row.status === 'queued' ? { queuePosition: positions.get(row.id) } : {}),
           ...(row.location === 'cloud' && row.status === 'waiting'
             ? currentWait(store, (waitingRun.get(row.id) as { id: string }).id) : {}),

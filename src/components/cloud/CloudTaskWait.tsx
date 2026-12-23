@@ -1,27 +1,26 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode, type Ref } from 'react';
+import { useEffect, useId, useRef, useState, useSyncExternalStore, type Ref } from 'react';
 import { RpcErrorCode } from '@abu/protocol';
 import { z } from 'zod';
+import { ApprovalCard, ApprovalDetails, TechnicalText } from '@/components/chat/ApprovalCard';
+import { CommandDetails } from '@/components/chat/CommandApproval';
+import { COMMAND_LEVEL, isDangerLevel } from '@/components/chat/commandApprovalText';
 import { focusComposerFromWindow } from '@/components/chat/composerFocus';
-import { userIsWritingAMessage } from '@/components/chat/composerActivity';
 import { QuestionDock, type ArrivedQuestion, type ComposerAnswer } from '@/components/chat/UserQuestionDock';
 import { Button } from '@/components/ds/button';
 import { useConfirm } from '@/components/ds/confirm-context';
 import { Disclosure } from '@/components/ds/disclosure';
 import { Spinner } from '@/components/ds/spinner';
-import { StatusIcon } from '@/components/ds/status-icon';
 import { InlineMessage } from '@/components/ds/inline-message';
-import { Settling } from '@/components/ds/settling';
-import { FOCUS_RING } from '@/components/ds/styles';
 import { isConnectionLoss } from '@/core/cloud/bridge';
 import { CloudRpcError } from '@/core/cloud/client';
 import { cloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
 import { isCurrentCloudConnection } from '@/core/cloud/currentConnection';
-import { analyzeCommand } from '@/core/tools/commandSafety';
+import { analyzeCommand, type DangerLevel } from '@/core/tools/commandSafety';
 import { TOOL_NAMES } from '@/core/tools/toolNames';
-import { useI18n, type TranslationDict } from '@/i18n';
-import { cn } from '@/lib/utils';
+import { format, useI18n, type TranslationDict } from '@/i18n';
 import { useCloudTaskStore, type CloudConversationState } from '@/stores/cloudTaskStore';
 import { useToastStore } from '@/stores/toastStore';
+import { cleanPurpose } from '@/utils/commandPurpose';
 import { deviceToolLabel, getToolLabel, parseMCPToolName } from '@/utils/toolLabels';
 
 const questionPayload = z.object({
@@ -66,68 +65,11 @@ function approvalAction(toolName: string, locale: string, { cloud, task }: Pick<
   return label === task.toolFallback ? cloud.externalAction : label;
 }
 
-function TechnicalText({ value, scrollable }: { value: string; scrollable?: boolean }) {
-  return <pre className={cn('rounded-control bg-code px-2 py-1.5 font-code text-ui-sm whitespace-pre-wrap break-all text-label',
-    scrollable && 'max-h-40 overflow-auto')}><code>{value}</code></pre>;
-}
-
-function ApprovalDetails({ children, titleId }: { children: ReactNode; titleId: string }) {
-  const ref = useRef<HTMLDivElement>(null);
-  const [scrolls, setScrolls] = useState(false);
-  useLayoutEffect(() => {
-    const box = ref.current!;
-    const measure = () => setScrolls(box.scrollHeight > box.clientHeight);
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(box);
-    observer.observe(box.firstElementChild!);
-    return () => observer.disconnect();
-  }, []);
-  return (
-    <div ref={ref} className={cn('max-h-40 overflow-y-auto', scrolls && cn('rounded-control', FOCUS_RING))}
-      {...(scrolls && { role: 'group', tabIndex: 0, 'aria-labelledby': titleId })}>
-      <div className="space-y-2.5">{children}</div>
-    </div>
-  );
-}
-
-function WaitCard({ name, title, titleId, description, danger, offline, announce, children }: {
-  titleId?: string;
-  name: string; title: string; description: string; danger?: boolean; offline?: boolean;
-  announce?: (question: ArrivedQuestion | null) => void; children: ReactNode;
-}) {
-  const card = useRef<HTMLDivElement>(null);
-  const arrival = useRef({ title, description, announce });
-  useEffect(() => {
-    const item = arrival.current;
-    const node = card.current!;
-    if (userIsWritingAMessage() || document.querySelector('[data-ds-layer]:not([hidden])')) {
-      item.announce?.({ header: item.title, question: item.description });
-      return () => item.announce?.(null);
-    }
-    const button = node.querySelector<HTMLButtonElement>('[data-wait-focus]')!;
-    (button.disabled ? node : button).focus({ focusVisible: true });
-  }, []);
-  // Its buttons wait for the server's list: the card keeps the focus for them meanwhile.
-  useLayoutEffect(() => {
-    const node = card.current!;
-    const active = document.activeElement;
-    if (offline && node.contains(active) && active?.matches('button:disabled')) {
-      node.focus({ focusVisible: true });
-    } else if (!offline && active === node) {
-      node.querySelector<HTMLButtonElement>('[data-wait-focus]')!.focus({ focusVisible: true });
-    }
-  }, [offline]);
-  return (
-    <Settling ref={card} tabIndex={-1} role="group" aria-label={name} settleKey={offline}
-      className="space-y-2.5 rounded-panel border border-warning bg-surface px-3.5 py-3 outline-none focus-visible:ring-2 focus-visible:ring-focus">
-      <div id={titleId} className="flex items-center gap-2 text-ui font-medium text-label">
-        <StatusIcon tone={danger ? 'danger' : 'warning'} size="md" />
-        {title}
-      </div>
-      {children}
-    </Settling>
-  );
+/** How a command is rated: by the worker that asks, else by the command itself and what the request says of it. */
+function commandLevel(detail: Record<string, unknown>, command: string): DangerLevel {
+  if (isDangerLevel(detail.level)) return detail.level;
+  if (detail.highRisk === true || /^\s*(?:rm|del|erase|remove-item|rmdir)\s/i.test(command)) return 'danger';
+  return analyzeCommand(command).level;
 }
 
 function DecisionProgress() {
@@ -215,15 +157,18 @@ export default function CloudTaskWait({ conversation, kind, id, revision, detail
       setDecision(allow);
       void respond((clientRequestId) => cloudConnection.call('approvals.decide', { approvalId: id, revision, allow, clientRequestId }));
     };
-    const { command, toolName, summary, reason } = detail;
-    const analysis = text(command) ? analyzeCommand(command) : undefined;
-    const danger = detail.level === 'danger' || detail.level === 'block' || detail.highRisk === true
-      || toolName === TOOL_NAMES.DELETE_FILE || detail.overwrite === true || analysis?.level === 'danger' || analysis?.level === 'block'
-      || (text(command) && /^\s*(?:rm|del|erase|remove-item|rmdir)\s/i.test(command));
-    const title = danger ? t.commandConfirm.titleDanger : t.cloud.waitingApproval;
+    const { toolName, summary, reason } = detail;
+    const command = text(detail.command) ? detail.command : undefined;
+    const level = command !== undefined ? commandLevel(detail, command) : undefined;
+    const danger = level !== undefined ? level === 'danger' || level === 'block'
+      : detail.level === 'danger' || detail.level === 'block' || detail.highRisk === true
+        || toolName === TOOL_NAMES.DELETE_FILE || detail.overwrite === true;
+    const words = level && COMMAND_LEVEL[level];
+    const title = words ? t.commandConfirm[words.titleKey] : danger ? t.commandConfirm.titleDanger : t.cloud.waitingApproval;
+    const tone = words?.tone ?? (danger ? 'danger' : 'warning');
+    const purpose = command !== undefined ? cleanPurpose(detail.purpose, command) : undefined;
     const fields = new Map<string, string>();
-    const add = (value: unknown, label: string) => { if (text(value)) fields.set(value, label); };
-    add(command, t.cloud.approvalCommand);
+    const add = (value: unknown, label: string) => { if (text(value) && value !== command) fields.set(value, label); };
     add(detail.path, t.cloud.approvalPath);
     add(detail.topSite, t.cloud.approvalTopSite);
     add(detail.site, text(detail.topSite) ? t.cloud.approvalFrameSite : t.cloud.approvalSite);
@@ -231,21 +176,25 @@ export default function CloudTaskWait({ conversation, kind, id, revision, detail
     if (Array.isArray(detail.files)) for (const path of detail.files) add(path, t.cloud.approvalPath);
     add(detail.cwd ?? detail.workspacePath ?? detail.folder, t.cloud.approvalFolder);
     if (toolName === 'read_device_file' && summary !== toolName) add(summary, t.cloud.approvalPath);
-    const action = text(summary) && summary !== toolName && summary !== 'approval' && summary !== reason && !fields.has(summary)
-      ? summary : text(toolName) && !text(command) ? approvalAction(toolName, locale, t) : undefined;
-    const warning = text(reason) && reason !== toolName && !fields.has(reason) ? reason
+    const action = text(summary) && summary !== toolName && summary !== 'approval' && summary !== reason && summary !== command && !fields.has(summary)
+      ? summary : text(toolName) && command === undefined ? approvalAction(toolName, locale, t) : undefined;
+    const warning = text(reason) && reason !== toolName && reason !== command && !fields.has(reason) ? reason
       : detail.overwrite === true ? t.cloud.approvalOverwrite
       : toolName === TOOL_NAMES.DELETE_FILE ? t.cloud.approvalDelete
-      : danger && analysis?.reason;
+      : command !== undefined ? analyzeCommand(command).reason : undefined;
+    const description = words && t.commandConfirm[words.descKey];
     return (
-      <WaitCard name={t.cloud.waitingApproval} title={title} titleId={titleId} danger={danger} offline={offline} announce={onArrivedWithoutFocus}
-        description={[action, ...fields.keys(), warning].filter(text).join('\n')}>
+      <ApprovalCard name={t.cloud.waitingApproval} title={title} titleId={titleId} tone={tone} offline={offline} announce={onArrivedWithoutFocus}
+        description={(command !== undefined
+          ? [description, warning, purpose && format(t.commandConfirm.purposeLine, { purpose }), command, action, ...fields.keys()]
+          : [action, ...fields.keys(), warning]).filter(text).join('\n')}>
         <ApprovalDetails titleId={titleId}>
+          {command !== undefined && description && <CommandDetails description={description} tone={tone} reason={warning} purpose={purpose} command={command} />}
           {action && <p className="text-ui-sm wrap-anywhere text-label-secondary">{action}</p>}
           {Array.from(fields, ([value, label]) => (
             <div key={value} className="space-y-1 text-ui-sm text-label-secondary">{label}<TechnicalText value={value} /></div>
           ))}
-          {warning && <InlineMessage tone={danger ? 'danger' : 'warning'}>{warning}</InlineMessage>}
+          {command === undefined && warning && <InlineMessage tone={tone}>{warning}</InlineMessage>}
         </ApprovalDetails>
         {notice}
         <div className="flex flex-wrap justify-end gap-2">
@@ -256,7 +205,7 @@ export default function CloudTaskWait({ conversation, kind, id, revision, detail
             {busy && decision === true && <DecisionProgress />}{t.cloud.allowOnce}
           </Button>
         </div>
-      </WaitCard>
+      </ApprovalCard>
     );
   }
   if (kind === 'question') {
@@ -293,7 +242,7 @@ export default function CloudTaskWait({ conversation, kind, id, revision, detail
     && !requestText.test(detail.summary) && !commandText.test(detail.summary)
     ? detail.summary : !technical ? raw : request ? t.cloud.externalRequest : t.cloud.externalAction;
   return (
-    <WaitCard name={t.cloud.waitingOutcome} title={t.cloud.waitingOutcome} offline={offline} description={summary} announce={onArrivedWithoutFocus}>
+    <ApprovalCard name={t.cloud.waitingOutcome} title={t.cloud.waitingOutcome} offline={offline} description={summary} announce={onArrivedWithoutFocus}>
       <p className="text-ui-sm text-label-secondary">{t.cloud.waitingOutcomeHint}</p>
       <p className="max-h-40 overflow-auto text-ui-sm whitespace-pre-wrap wrap-anywhere text-label-secondary">{summary}</p>
       {technical && <Disclosure title={t.cloud.viewTechDetails}><TechnicalText value={raw} scrollable /></Disclosure>}
@@ -304,6 +253,6 @@ export default function CloudTaskWait({ conversation, kind, id, revision, detail
         <Button ref={retryButton} size="sm" variant="secondary" busy={busy} disabled={offline} onClick={() => void retry()}>{t.cloud.retryStep}</Button>
         <Button className="ml-auto" size="sm" variant="plain" busy={busy} disabled={offline} onClick={() => resolve('stop')}>{t.cloud.stopTask}</Button>
       </div>
-    </WaitCard>
+    </ApprovalCard>
   );
 }

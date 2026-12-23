@@ -225,7 +225,7 @@ describe('evaluatePlanGate', () => {
       });
       expect(result.allow).toBe(false);
       expect(result.reason).toBeDefined();
-      expect(result.reason).toMatch(/计划模式/);
+      expect(result.reason).toMatch(/Planning mode: .*report_plan/);
       expect(result.reason).toMatch(/report_plan/);
     });
 

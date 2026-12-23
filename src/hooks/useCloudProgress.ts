@@ -1,4 +1,5 @@
 import { useMemo } from 'react';
+import { shownPlanSteps } from '@/core/tools/planSteps';
 import { TOOL_NAMES } from '@/core/tools/toolNames';
 import { format, useI18n } from '@/i18n';
 import enUS from '@/i18n/locales/en-US';
@@ -33,18 +34,7 @@ function reportedPlan(call: ToolCall): PlannedStep[] {
   const accepted = [zhCN, enUS].some(({ toolResult: { memory } }) =>
     result.startsWith(memory.planApproved) || result.startsWith(memory.planApprovedTeam)
     || result.startsWith(format(memory.planRecordedSteps, { count })));
-  if (!accepted) return [];
-  const steps: PlannedStep[] = [];
-  for (const item of call.input.steps as unknown[]) {
-    if (!item || typeof item !== 'object' || !('content' in item) || typeof item.content !== 'string' || !item.content.trim()) continue;
-    const status = 'status' in item ? item.status : undefined;
-    const owner = 'owner' in item && typeof item.owner === 'string' ? item.owner.trim().slice(0, 80) : undefined;
-    steps.push({
-      index: steps.length + 1, description: item.content, owner,
-      status: status === 'completed' || status === 'in_progress' ? status : 'pending',
-    });
-  }
-  return steps;
+  return accepted ? shownPlanSteps(call.input.steps) : [];
 }
 
 function latestPlan(messages: Message[]) {

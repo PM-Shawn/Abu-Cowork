@@ -158,6 +158,48 @@ describe('cloud transfer host checks', () => {
     }
   });
 
+  it('dials again for the first transfer after the server ended the connection', async () => {
+    const connections: Array<{ ended: boolean; closed: boolean; end(): void }> = [];
+    let tick = 0;
+    const bulkHost = createTransferHost({
+      dataDir: path.join(dataDir, 'bulk'), records,
+      publisher: noWrites,
+      openBulk: async (_target: { serverId: string }, onEnded: () => void) => {
+        const connection = { ended: false, closed: false, end() { connection.ended = true; onEnded(); } };
+        connections.push(connection);
+        return {
+          async openStream() {
+            if (connection.ended) throw new Error('ConnectionLost');
+            const parts: (Buffer | null)[] = [Buffer.from('{"ok":true}\n'), null];
+            return { write: async () => {}, finish: async () => {}, read: async () => parts.shift() ?? null };
+          },
+          closed: async () => null,
+          async close() { connection.closed = true; },
+        };
+      },
+      pairedServerId: () => server.serverId,
+      chooseFolder: async () => { throw new Error('No dialog expected'); },
+      copies: copiesOf(path.join(dataDir, 'bulk'), records), picked: createPickedLocations(path.join(dataDir, 'bulk')),
+      clock: () => (tick += 10_000),
+    });
+    const transfer = () => bulkHost.dispatch('upload.speedTest', { header: { transferId: 't', kind: 'upload', offset: 0 } }, server);
+    try {
+      await transfer();
+      await transfer();
+      expect(connections).toHaveLength(1);
+      // The server restarted while nothing was being sent.
+      connections[0].end();
+      await transfer();
+      expect(connections.map(({ closed }) => closed)).toEqual([true, false]);
+      // The end of a connection that was replaced leaves the current one in use.
+      connections[0].end();
+      await transfer();
+      expect(connections.map(({ closed }) => closed)).toEqual([true, false]);
+    } finally {
+      await bulkHost.dispose();
+    }
+  });
+
   it('closes the transfer and reports ENOSPC without waiting for the peer', async () => {
     const probe = await fs.open(path.join(dataDir, 'probe'), 'w');
     const handleMethods = Object.getPrototypeOf(probe);

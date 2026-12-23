@@ -8,6 +8,7 @@
  * UI wiring and loop integration are intentionally absent here (later slices).
  */
 import { TOOL_NAMES } from '@/core/tools/toolNames';
+import { getI18n } from '@/i18n';
 
 // ── State Type ──
 
@@ -169,6 +170,6 @@ export function evaluatePlanGate(params: PlanGateParams): PlanGateResult {
 
   return {
     allow: false,
-    reason: '计划模式:批准前仅允许只读操作,请先用 report_plan 提交计划等待用户批准。',
+    reason: getI18n().toolResult.memory.planGateBlocked,
   };
 }

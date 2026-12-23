@@ -1019,18 +1019,17 @@ export class RunService {
     const state = run.state === 'stoppedForHandoff' ? 'stopped' : run.state;
     if (state === 'waiting') {
       this.options.events().publishEvent('run.state', run.conversation_id, {
-        conversationId: run.conversation_id, state, ...queue, ...currentWait(this.store, runId),
+        conversationId: run.conversation_id, runId, state, ...queue, ...currentWait(this.store, runId),
       });
     } else if (state === 'queued') {
       const position = queuePositions(this.store).find((entry) => entry.runId === runId)!.position;
       this.queuedPositions.set(runId, position);
-      this.options.events().publishEvent('run.state', run.conversation_id, { conversationId: run.conversation_id, state, ...queue, queuePosition: position });
+      this.options.events().publishEvent('run.state', run.conversation_id, { conversationId: run.conversation_id, runId, state, ...queue, queuePosition: position });
     } else {
-      const terminal = state === 'finished' || state === 'failed' || state === 'stopped';
       const reason = runFailureReason.safeParse(run.error);
       const inputId = state === 'failed' && runInputId(this.store, runId);
       this.options.events().publishEvent('run.state', run.conversation_id, {
-        conversationId: run.conversation_id, state, ...queue, ...(terminal && { runId }),
+        conversationId: run.conversation_id, runId, state, ...queue,
         ...(inputId && { inputId }),
         ...(state === 'finished' && this.completedTurns.get(run.conversation_id)),
         ...(state === 'failed' && reason.success ? { reason: reason.data } : {}),
@@ -1051,7 +1050,7 @@ export class RunService {
         || this.store.db.prepare('SELECT 1 FROM settings WHERE key=?').get(publishPrefix + entry.runId)) continue;
       this.queuedPositions.set(entry.runId, entry.position);
       const queuedInputs = this.queuedInputs(entry.conversationId);
-      this.options.events().publishEvent('run.state', entry.conversationId, { conversationId: entry.conversationId, state: 'queued',
+      this.options.events().publishEvent('run.state', entry.conversationId, { conversationId: entry.conversationId, runId: entry.runId, state: 'queued',
         ...(queuedInputs.length && { queuedInputs }), queuePosition: entry.position });
     }
     this.changed();

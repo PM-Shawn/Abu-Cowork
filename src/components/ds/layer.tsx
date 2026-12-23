@@ -32,9 +32,9 @@ interface Fading {
 //
 // An approval is never closed by the registry: no rule below calls close() on one. Only its
 // owner answers it, by closing it or by no longer rendering it.
-// - One approval is on the page at a time. Another one that arrives is held in a line (an urgent
-//   one at the front) and shown when the one before it leaves. One that leaves the line before
-//   its turn is forgotten: it is never released nor shown.
+// - One approval is on the page at a time. Another one that arrives is held in a line and shown
+//   when the one before it leaves. One that leaves the line before its turn is forgotten: it is
+//   never released nor shown.
 // - A dialog that opens while an approval is on the page, or while one asks about unsaved input,
 //   is turned away: held, then closed, so it is never on the page. One that is busy is held and
 //   not closed: it waits with the dialogs that stepped aside and is shown when no approval is left.
@@ -243,14 +243,11 @@ export function LayerProvider({ children, container, onModalChange, onDecisionCh
       held?.withdraw();
     };
     const queue = (entry: LayerEntry) => {
-      if (entry.urgent) waitingApprovals.current = [entry, ...waitingApprovals.current];
-      else waitingApprovals.current = [...waitingApprovals.current, entry];
+      waitingApprovals.current = [...waitingApprovals.current, entry];
     };
-    // Back to the line for an approval that was the next one: before every approval but the urgent ones.
+    // Back to the front of the line for an approval that was the next one.
     const queueFirst = (entry: LayerEntry) => {
-      const line = waitingApprovals.current;
-      const at = entry.urgent ? 0 : line.filter((other) => other.urgent).length;
-      waitingApprovals.current = [...line.slice(0, at), entry, ...line.slice(at)];
+      waitingApprovals.current = [entry, ...waitingApprovals.current];
     };
     // Leaves the page for an approval without being closed.
     const stepAside = (layer: LayerEntry) => {

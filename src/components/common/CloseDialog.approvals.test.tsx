@@ -16,13 +16,14 @@ import {
 import { initLanguage } from '@/i18n';
 import { passSettleInterval } from '@/test/dsWindows';
 import CloseDialog from './CloseDialog';
-import CommandConfirmDialog from './CommandConfirmDialog';
+import CommandApprovalCard from '@/components/chat/CommandApproval';
 import PermissionDialog from './PermissionDialog';
 
-// The close-window question with each of the three real approval windows: the question is asked
-// over the approval and answers only itself; an approval that arrives while the question is open
-// takes the page and the question comes back afterwards. No approval is answered by anything
-// but its own buttons, and nothing quits the app but the question's own Quit.
+// The close-window question with the two approval windows and with the card of a task: the
+// question is asked over the approval and answers only itself; an approval window that arrives
+// while the question is open takes the page and the question comes back afterwards, and a card
+// that arrives then waits under it. No approval is answered by anything but its own buttons, and
+// nothing quits the app but the question's own Quit.
 
 vi.mock('@/core/updates/checker', () => ({ restartApp: vi.fn() }));
 vi.mock('@/core/agent/agentLoopRunner', () => ({ runAgentLoopDispatched: vi.fn() }));
@@ -78,7 +79,7 @@ function CommandApproval() {
     useCommand.setState({ pending: false });
   };
   return (
-    <CommandConfirmDialog
+    <CommandApprovalCard
       request={{ command: 'echo not-a-real-command', level: 'warn', reason: 'needs a look' }}
       onConfirm={() => answer('command: confirmed')}
       onCancel={() => answer('command: refused')}
@@ -116,15 +117,6 @@ interface ApprovalKind {
 
 const kinds: ApprovalKind[] = [
   {
-    name: 'the command approval',
-    mount: <CommandApproval />,
-    arrive: () => useCommand.setState({ pending: true }),
-    find: () => screen.findByRole('alertdialog', { name: '操作确认' }),
-    refuse: () => screen.getByRole('button', { name: '拒绝' }),
-    answers: () => answered.filter((line) => line.startsWith('command:')),
-    refused: 'command: refused',
-  },
-  {
     name: 'the file grant',
     mount: <FileGrant />,
     arrive: () => useFileGrant.setState({ pending: true }),
@@ -149,6 +141,71 @@ const kinds: ApprovalKind[] = [
 const question = () => screen.getByRole('alertdialog', { name: '关闭窗口' });
 const questionAnswers = () => answered.filter((line) => line.startsWith('question:'));
 
+describe('the close-window question and the command card of a task', () => {
+  const commandAnswers = () => answered.filter((line) => line.startsWith('command:'));
+  const card = () => document.querySelector<HTMLElement>('[data-approval-card]');
+  beforeEach(() => {
+    initLanguage('zh-CN');
+    answered.length = 0;
+    useQuestion.setState({ open: false });
+    useCommand.setState({ pending: false });
+  });
+  afterEach(cleanup);
+
+  async function askQuestionWithCard(order: 'card first' | 'question first') {
+    render(<><Question /><CommandApproval /></>, { wrapper: DesignSystemProvider });
+    const steps = [
+      () => useCommand.setState({ pending: true }),
+      () => useQuestion.setState({ open: true }),
+    ];
+    if (order === 'question first') steps.reverse();
+    for (const step of steps) act(step);
+    passSettleInterval();
+    await waitFor(() => expect(screen.getByRole('button', { name: '最小化到托盘' })).toHaveFocus());
+    expect(question()).not.toHaveAttribute('hidden');
+    expect(card()).toBeInTheDocument();
+    expect(answered).toEqual([]);
+  }
+
+  describe.each(['card first', 'question first'] as const)('%s', (order) => {
+    it.each([
+      ['Escape', '{Escape}', 'question: cancel'],
+      ['Enter', '{Enter}', 'question: minimize'],
+    ] as const)('%s answers the question alone; the card waits for its own button', async (_name, key, answer) => {
+      const user = userEvent.setup();
+      await askQuestionWithCard(order);
+      await user.keyboard(key);
+      expect(answered).toEqual([answer]);
+      expect(card()).toBeInTheDocument();
+
+      await user.keyboard('{Escape}');
+      expect(commandAnswers()).toEqual([]);
+      passSettleInterval();
+      await user.click(screen.getByRole('button', { name: '拒绝' }));
+      expect(answered).toEqual([answer, 'command: refused']);
+    });
+
+    it('「退出」 answers the question alone', async () => {
+      await askQuestionWithCard(order);
+      await userEvent.setup().click(screen.getByRole('button', { name: '退出' }));
+      expect(answered).toEqual(['question: quit']);
+      expect(card()).toBeInTheDocument();
+    });
+  });
+
+  it('leaves the card waiting when the question is asked and cancelled several times', async () => {
+    const user = userEvent.setup();
+    await askQuestionWithCard('card first');
+    await user.keyboard('{Escape}');
+    for (let round = 0; round < 2; round += 1) {
+      act(() => useQuestion.setState({ open: true }));
+      await user.keyboard('{Escape}');
+    }
+    expect(answered).toEqual(['question: cancel', 'question: cancel', 'question: cancel']);
+    expect(card()).toBeInTheDocument();
+  });
+});
+
 describe.each(kinds)('the close-window question and $name', (kind) => {
   beforeEach(() => {
     initLanguage('zh-CN');
@@ -156,7 +213,6 @@ describe.each(kinds)('the close-window question and $name', (kind) => {
     drainCapabilitySetupRequests();
     vi.mocked(resolveCapabilitySetup).mockClear();
     useQuestion.setState({ open: false });
-    useCommand.setState({ pending: false });
     useFileGrant.setState({ pending: false });
   });
   afterEach(() => {

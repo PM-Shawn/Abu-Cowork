@@ -461,6 +461,8 @@ export interface TranslationDict {
     compressingContext: string;
     retrying: string;
     resuming: string;
+    /** Notice for an approval that arrives while a window covers the conversation. */
+    needsConfirmation: string;
     codeBlockExpand: string;
     codeBlockCollapse: string;
     codeBlockSaveAs: string;
@@ -4957,7 +4959,6 @@ export interface TranslationDict {
     approvalOffline: string;
     waitReading: string;
     waitUnavailable: string;
-    approvalCommand: string;
     approvalPath: string;
     approvalSite: string;
     approvalTopSite: string;
@@ -5223,6 +5224,10 @@ export interface TranslationDict {
       planAwaitingUser: string;
       /** User rejected the plan. */
       planRejected: string;
+      /** A tool that changes something was called before the user approved the plan. */
+      planGateBlocked: string;
+      /** The plan has a step without text; nothing was recorded. */
+      planStepsInvalid: string;
       /** Plan recorded (no steps). */
       planRecorded: string;
       /** Plan recorded with N steps. {count} */

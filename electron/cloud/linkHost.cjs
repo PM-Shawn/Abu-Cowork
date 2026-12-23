@@ -232,14 +232,16 @@ function createLinkHost(native, options) {
       }
     },
 
-    /** An `abu-bulk/1` connection whose streams carry one transfer each. */
-    async bulk(server) {
+    /** An `abu-bulk/1` connection whose streams carry one transfer each. `onEnded` hears of its end, by either side. */
+    async bulk(server, onEnded) {
       const { endpoint, connection } = await dial(server, BULK_ALPN);
       const entry = { endpoint, connection, closed: false };
+      const closed = connection.closed();
+      void closed.then(onEnded);
       return {
         openStream: () => connection.openBi(),
         /** The server's code and reason once it closed the connection; null when this side closed it. */
-        closed: () => connection.closed(),
+        closed: () => closed,
         close: () => finish(entry),
       };
     },
@@ -399,7 +401,7 @@ function createCloudHost(options) {
         appDataDir: options.appDataDir,
         records: uploadRecords(),
         publisher: publication(),
-        openBulk: (server) => links().bulk(server),
+        openBulk: (server, onEnded) => links().bulk(server, onEnded),
         pairedServerId: () => readServer()?.serverId ?? null,
         chooseFolder,
         copies: writeBackCopies(),

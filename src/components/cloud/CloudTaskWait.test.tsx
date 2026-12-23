@@ -140,7 +140,8 @@ describe('cloud conversation waits', () => {
     show();
     await press('拒绝');
     expect(screen.queryByRole('alertdialog')).toBeNull();
-    expect(screen.getByTestId('cloud-task-status')).toHaveTextContent('等你确认');
+    expect(screen.getByTestId('cloud-task-status')).toContainElement(screen.getByRole('group', { name: '等你确认' }));
+    expect(button('拒绝')).toBeDisabled();
     expect(screen.getByRole('textbox')).toBeInTheDocument();
     expect(useToastStore.getState().toasts.at(-1)?.title).toBe(getI18n().cloud.serverOffline);
   });
@@ -269,6 +270,37 @@ describe('cloud conversation waits', () => {
     expect(cloudConnection.call).toHaveBeenCalledWith('approvals.decide', { ...request, approvalId: 'item', allow });
   });
 
+  it('says what a command is for, right above the command', () => {
+    waitForItem('approval', { toolName: 'run_command', command: 'python3 convert.py', level: 'warn', purpose: '把合同第 18 页转成图片' });
+    show();
+    const purpose = screen.getByText(/把合同第 18 页转成图片/);
+    const command = card().querySelector('pre code')!;
+    expect(command).toHaveTextContent('python3 convert.py');
+    expect(purpose.compareDocumentPosition(command) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it.each([
+    ['the command itself', 'python3 convert.py'],
+    ['shell text', '整理文件 && rm -rf /work'],
+    ['no text', 7],
+  ])('shows no purpose that is %s', (_name, purpose) => {
+    waitForItem('approval', { toolName: 'run_command', command: 'python3 convert.py', level: 'warn', purpose });
+    show();
+    expect(card().textContent?.split('python3 convert.py')).toHaveLength(2);
+    expect(card()).not.toHaveTextContent('rm -rf');
+    expect(card()).not.toHaveTextContent(getI18n().commandConfirm.purposeLine.split('{')[0]);
+  });
+
+  it.each([
+    ['warn', '操作确认', 'primary'],
+    ['danger', '危险操作确认', 'danger'],
+  ] as const)('takes its title and its allowing button from the level the worker gave: %s', (level, title, look) => {
+    waitForItem('approval', { toolName: 'run_command', command: 'ls', level });
+    show();
+    expect(screen.getByRole('heading', { name: title })).toBeInTheDocument();
+    expect(button('允许这一次').classList.contains('bg-emphasis')).toBe(look === 'primary');
+  });
+
   it('describes the risk of overwriting a file even without a command', () => {
     waitForItem('approval', { toolName: 'write_file', path: '/report', overwrite: true });
     show();
@@ -360,7 +392,7 @@ describe('cloud conversation waits', () => {
     vi.mocked(cloudConnection.getSnapshot).mockReturnValue({ ...connected, status: 'offline' });
     show();
     const target = waitingFor === 'outcome' ? button('查看详细信息')
-      : screen.getAllByRole('group', { name: '等你确认' }).find(node => node.tabIndex === 0)!;
+      : screen.getByRole('group', { name: '操作确认' });
     target.focus();
     const reconnect = { ...connected, revision: 2 };
     vi.mocked(cloudConnection.getSnapshot).mockReturnValue(reconnect);
@@ -432,6 +464,21 @@ describe('cloud conversation waits', () => {
       await press('已经完成，继续');
       expect(cloudConnection.call).toHaveBeenCalledExactlyOnceWith('outcomes.resolve', { ...request, opId: 'item', choice: 'completed' });
     }
+  });
+
+  it('asks where the results go only once nothing waits for an answer', () => {
+    const item = { id: 'cloud', title: 'Report', location: 'cloud', locationCurrent: true, updatedAt: 1, contentRevision: 1 } as const;
+    const state = useCloudTaskStore.getState;
+    useCloudTaskStore.setState({ needsFolder: { local: true } });
+    state().setConversations([{ ...item, status: 'waiting', waitingFor: 'approval', pending: { id: 'a', revision: 1, detail: { command: 'ls' } } }]);
+    show();
+    const { chooseSaveLocation } = getI18n().cloud;
+    expect(card()).toHaveTextContent('ls');
+    expect(screen.queryByRole('button', { name: chooseSaveLocation })).toBeNull();
+    act(() => { state().setConversations([{ ...item, updatedAt: 2, status: 'finished' }]); });
+    expect(document.querySelector('[data-approval-card]')).toBeNull();
+    expect(screen.getByRole('button', { name: chooseSaveLocation })).toBeInTheDocument();
+    act(() => { useCloudTaskStore.setState({ needsFolder: {} }); });
   });
 
   it('shows and submits an approval from the conversation list alone', async () => {

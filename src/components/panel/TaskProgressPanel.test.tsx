@@ -46,14 +46,16 @@ describe('TaskProgressPanel', () => {
     useTaskExecutionStore.setState({ executions: {} });
   });
 
-  it.each(['local', 'cloud'])('shows the latest accepted report_plan and its progress in a %s conversation', location => {
+  it.each([
+    ['local', undefined], ['cloud', 'running'], ['cloud', 'waiting'], ['cloud', 'queued'], ['cloud', 'retrying'],
+  ] as const)('shows the latest accepted report_plan and its progress in a %s conversation (%s)', (location, state = 'running') => {
     const cloud = location === 'cloud';
     const server = { serverId: 's', deviceId: 'd', serverName: 'Office', serverEndpointId: 'endpoint' };
     vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue({ status: 'connected', revision: 1, server });
     try {
       if (cloud) {
         useCloudTaskStore.getState().link('conv-1', 'remote', 's');
-        useCloudTaskStore.getState().applyRunState({ conversationId: 'remote', state: 'running', runId: 'loop-current' }, 's');
+        useCloudTaskStore.getState().applyRunState({ conversationId: 'remote', state, runId: 'loop-current' }, 's');
       }
       useTaskExecutionStore.setState({ executions: { old: makeExec('old', 1, ['Earlier execution']),
         current: { ...makeExec('current', 2, []), status: 'running' } } });

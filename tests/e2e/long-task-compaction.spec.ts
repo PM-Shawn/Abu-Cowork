@@ -89,11 +89,11 @@ function createLongTaskFiles(runId: string) {
 }
 
 async function allowFixtureDirectory(page: Page, directory: string) {
-  const dialog = page.getByRole('alertdialog', { name: '文件读取权限' });
-  await expect(dialog).toBeVisible({ timeout: READY_TIMEOUT });
-  await expect(dialog).toContainText(directory);
-  await dialog.getByRole('button', { name: '允许本次会话', exact: true }).click();
-  await expect(dialog).toBeHidden();
+  const card = page.locator('[data-approval-card]').filter({ hasText: '文件读取权限' });
+  await expect(card).toBeVisible({ timeout: READY_TIMEOUT });
+  await expect(card).toContainText(directory);
+  await card.getByRole('button', { name: '允许本次会话', exact: true }).click();
+  await expect(card).toBeHidden();
 }
 
 function toolResultText(body: unknown, toolName: string): string {

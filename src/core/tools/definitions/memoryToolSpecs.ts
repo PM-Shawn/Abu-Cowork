@@ -12,6 +12,9 @@ import { sanitizeMemoryFields } from '@/core/memdir/sanitize';
 import { clearAllMemories, deleteMemory, writeMemory, type WriteMemoryOptions } from '@/core/memdir/write';
 import { ContentSafetyError } from '@/core/safety/contentGuard';
 import { getI18n, format } from '../../../i18n';
+import enUS from '@/i18n/locales/en-US';
+import zhCN from '@/i18n/locales/zh-CN';
+import { readPlanSteps } from '../planSteps';
 
 // ── Plan-mode approval (B1) ─────────────────────────────────────────────────
 
@@ -42,19 +45,14 @@ export function buildPlanApprovalPayload(steps: string[], options?: { team?: boo
 /**
  * True only if the user explicitly selected the approve option.
  *
- * `approveLabel` must be the SAME label that was rendered in the card (i.e. the
- * one baked into the payload at build time). The dock returns the payload's
- * option label verbatim, so matching against a freshly re-resolved i18n label
- * would break if the UI locale changed between building the card and reading
- * the answer. Callers pass the payload's own approve label; the default is only
- * a convenience for same-locale unit tests.
+ * The answer repeats the label the card showed. The interface language may have
+ * changed since, and a cloud run reads the answer in a worker started later, so
+ * the approve labels of every language count.
  */
-export function interpretPlanApproval(
-  result: UserQuestionResult | null,
-  approveLabel: string = getI18n().toolResult.memory.planApproveLabel,
-): boolean {
-  if (!result) return false;
-  return result.answers[0]?.selected.includes(approveLabel) ?? false;
+export function interpretPlanApproval(result: UserQuestionResult | null): boolean {
+  const selected = result?.answers[0]?.selected ?? [];
+  return [zhCN, enUS].some(({ toolResult: { memory } }) =>
+    selected.includes(memory.planApproveLabel) || selected.includes(memory.planApproveLabelTeam));
 }
 
 /**
@@ -166,12 +164,10 @@ return {
   },
   execute: async (input, context) => {
     const t = getI18n().toolResult.memory;
-    const steps = (input.steps as Array<{ content: string; status?: string; owner?: string }>) ?? [];
-    const hasSteps = Array.isArray(steps) && steps.length > 0;
-    const stepTexts = steps.map((s) => {
-      const owner = typeof s.owner === 'string' ? s.owner.trim() : '';
-      return owner ? `${s.content} @${owner}` : s.content;
-    });
+    const steps = readPlanSteps(input.steps);
+    if (!steps) return t.planStepsInvalid;
+    const hasSteps = steps.length > 0;
+    const stepTexts = steps.map(({ description, owner }) => owner ? `${description} @${owner}` : description);
 
     // Write-side discipline warnings: compare the incoming steps against the
     // PRIOR landed plan and append English self-correction hints to the tool
@@ -186,11 +182,10 @@ return {
       if (steps.length < 3) warnings.push('Warning: Small plan (<3 steps). This task might not need a plan.');
       else if (steps.length > 10) warnings.push('Warning: Large plan (>10 steps). Keep the plan focused and actionable.');
       let changed = 0;
-      steps.forEach((s, i) => {
-        const status = (s.status as PlannedStep['status']) ?? 'pending';
-        const prior = priorByIndex.get(i + 1);
+      for (const { index, status } of steps) {
+        const prior = priorByIndex.get(index);
         if (prior !== undefined && prior !== status) changed++;
-      });
+      }
       if (changed > 3) warnings.push('Warning: Updated many steps at once. Mark steps one at a time as you progress.');
       return warnings.length ? '\n\n' + warnings.join('\n') : '';
     };
@@ -206,15 +201,7 @@ return {
       const store = execution();
       const exec = store.getExecutionByLoopId(loopId);
       if (!exec) return;
-      store.setPlannedSteps(exec.id, steps.map((s, i): PlannedStep => {
-        const owner = typeof s.owner === 'string' ? s.owner.trim().slice(0, 80) : '';
-        return {
-          index: i + 1,
-          description: s.content,
-          status: (s.status as PlannedStep['status']) ?? 'pending',
-          ...(owner ? { owner } : {}),
-        };
-      }));
+      store.setPlannedSteps(exec.id, steps);
     };
 
     // Plan approval (B1, auto-trigger): when a plan contains high-risk steps
@@ -255,12 +242,8 @@ return {
       const timeoutKey = context.teamTaskId ?? context.loopId;
       if (timeoutKey && planApprovalTimedOut.has(timeoutKey)) return t.planAwaitingUser;
       const payload = buildPlanApprovalPayload(stepTexts, { team: strictTeam });
-      // Read the approve label off the payload we just built so the match is
-      // immune to a UI-locale switch during the await below (the dock echoes
-      // back the payload's own option label, not a freshly-resolved one).
-      const approveLabel = payload.questions[0].options[0].label;
       const result = await requestUserQuestion(context.toolCallId, convId, payload);
-      if (interpretPlanApproval(result, approveLabel)) {
+      if (interpretPlanApproval(result)) {
         if (timeoutKey) planApprovalTimedOut.delete(timeoutKey);
         setPlanMode(convId, 'approved');
         const warnings = buildWarnings();

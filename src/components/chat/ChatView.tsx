@@ -55,7 +55,7 @@ import ChatInput, { type CloudSendOptions } from './ChatInput';
 import { deletedByThisComputer } from '@/core/cloud/conversationDeletion';
 import { useHandoffStore } from '@/core/cloud/handoffStore';
 import { refreshCloudCopy } from '@/core/cloud/handoff';
-import { focusComposer, focusComposerAfterPageChange, focusComposerFromWindow } from './composerFocus';
+import { focusComposer, focusComposerAfterPageChange } from './composerFocus';
 import { ConversationBranchOrigin } from './ConversationBranchOrigin';
 import { getComposerDraftKey, getComposerDraftScopeForEnterpriseMode, readComposerDraft } from '@/stores/composerDraftStore';
 import UserQuestionDock, { type ArrivedQuestion, type ComposerAnswer } from './UserQuestionDock';
@@ -73,8 +73,9 @@ import { useVisibleTeams } from '@/core/team/useVisibleTeams';
 import { localizedTeam } from '@/core/team/localizedTeam';
 import { useDiscoveryStore } from '@/stores/discoveryStore';
 import { effectiveRoleId } from '@/core/team/roleIdentity';
-import PermissionDialog from '@/components/common/PermissionDialog';
-import CommandConfirmDialog from '@/components/common/CommandConfirmDialog';
+import CommandApproval from './CommandApproval';
+import FileApproval from './FileApproval';
+import FolderApproval from './FolderApproval';
 import { pickVisibleApproval } from '@/components/common/approvalQueueView';
 import abuAvatar from '@/assets/abu-avatar.png';
 import WelcomeAvatar from '@/components/chat/WelcomeAvatar';
@@ -2150,53 +2151,6 @@ export default function ChatView({
         </div>
       </div>
 
-      {/* One approval at a time, and only one that belongs to this conversation. The others
-          wait in their queues, unanswered. */}
-      {visibleApproval?.kind === 'command' && commandConfirmRequest && (
-        // Keyed by request: the next one in the queue is a new window, which opens with the
-        // focus on its Cancel button like the first.
-        <CommandConfirmDialog
-          key={commandConfirmRequest.id}
-          request={commandConfirmRequest.info}
-          isRequestActive={() => getPendingCommandConfirmation() === commandConfirmRequest}
-          onConfirm={handleCommandConfirm}
-          onCancel={handleCommandCancel}
-          onFocusUnplaced={focusComposerFromWindow}
-        />
-      )}
-
-      {visibleApproval?.kind === 'file' && filePermissionRequest && (
-        // Keyed by request, like the command approval: the next grant in the queue opens from
-        // the default duration with the focus on Deny, also when it asks about the same path.
-        <PermissionDialog
-          key={filePermissionRequest.id}
-          request={{
-            type: filePermissionRequest.capability === 'write' ? 'file-write' : 'file-read',
-            path: filePermissionRequest.path,
-          }}
-          onAllow={handleFilePermissionAllow}
-          onDeny={handleFilePermissionDeny}
-          onFocusUnplaced={focusComposerFromWindow}
-        />
-      )}
-
-      {visibleApproval?.kind === 'workspace' && workspaceRequest && (
-        // Keyed by request: a newer request that takes the place of this one is a new window.
-        <PermissionDialog
-          key={workspaceRequest.id}
-          request={{
-            type: 'folder-select',
-            reason: workspaceRequest.reason,
-            path: workspaceRequest.suggestedPath,
-          }}
-          onAllow={() => {}}
-          onChooseFolder={handleWorkspaceSelect}
-          onAuthorize={handleWorkspaceAuthorize}
-          onDeny={handleWorkspaceDeny}
-          onFocusUnplaced={focusComposerFromWindow}
-        />
-      )}
-
       {/* IM Channel Info Bar — show for IM conversations */}
       {activeConv.imPlatform && <IMInfoBar conversation={activeConv} />}
 
@@ -2413,6 +2367,39 @@ export default function ChatView({
               />
             );
           })()}
+          {/* One approval at a time, and only one that belongs to this conversation. The others
+              wait in their queues, unanswered. Each is keyed by request, so the next one starts
+              anew, with the focus on its refusing button. */}
+          {visibleApproval?.kind === 'command' && commandConfirmRequest && (
+            <CommandApproval
+              key={commandConfirmRequest.id}
+              request={commandConfirmRequest.info}
+              isRequestActive={() => getPendingCommandConfirmation() === commandConfirmRequest}
+              onConfirm={handleCommandConfirm}
+              onCancel={handleCommandCancel}
+              onArrivedWithoutFocus={setArrivedQuestion}
+            />
+          )}
+          {visibleApproval?.kind === 'file' && filePermissionRequest && (
+            <FileApproval
+              key={filePermissionRequest.id}
+              type={filePermissionRequest.capability === 'write' ? 'file-write' : 'file-read'}
+              path={filePermissionRequest.path}
+              onAllow={handleFilePermissionAllow}
+              onDeny={handleFilePermissionDeny}
+              onArrivedWithoutFocus={setArrivedQuestion}
+            />
+          )}
+          {visibleApproval?.kind === 'workspace' && workspaceRequest && (
+            <FolderApproval
+              key={workspaceRequest.id}
+              path={workspaceRequest.suggestedPath}
+              onAuthorize={handleWorkspaceAuthorize}
+              onChooseFolder={handleWorkspaceSelect}
+              onDeny={handleWorkspaceDeny}
+              onArrivedWithoutFocus={setArrivedQuestion}
+            />
+          )}
           {/* Optimistic "resuming" flash — only in the gap before the loop sets
               a real status, so it never stacks with AgentStatusStrip. */}
           {resuming && agentStatus === 'idle' && (

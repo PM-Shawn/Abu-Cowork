@@ -1,10 +1,11 @@
-import type { ToolDefinition, UserQuestionPayload, UserQuestionResult } from '../../../types';
+import type { ToolDefinition, ToolExecutionContext, UserQuestionPayload, UserQuestionResult } from '../../../types';
 import type { PlannedStep, TaskExecution } from '../../../types/execution';
 import { TOOL_NAMES } from '../toolNames';
 import { getPlanMode, setPlanMode } from '../../agent/planMode';
 import { requestUserQuestion } from '../../agent/permissionBridge';
 import { getWorkspaceReader } from '../../agent/ports/workspaceReader';
-import { appendTaskLog, type TaskCategory } from '../../agent/taskLog';
+import { appendTaskLog } from '../../agent/taskLog';
+import { TASK_CATEGORIES, type TaskCategory, type TaskLogEntry } from '../../agent/taskLogEntry';
 import { isMemoryType, memoryPrefix, oldDefault, PRIVATE_MEMORY_NAME } from '@/core/memdir/types';
 import { findMemory } from '@/core/memdir/findMemory';
 import { MemoryReadError } from '@/core/memdir/reader';
@@ -485,7 +486,9 @@ Keep ordinary user preferences/work habits non-private; description can be more 
 
 export const updateMemoryTool = createUpdateMemoryTool();
 
-export const logTaskCompletionTool: ToolDefinition = {
+/** `append` adds the task to the log: this computer's own file, or the server's. */
+export function createLogTaskCompletionTool(append: (entry: TaskLogEntry, context: ToolExecutionContext | undefined) => Promise<void>): ToolDefinition {
+return {
   name: TOOL_NAMES.LOG_TASK_COMPLETION,
   description: 'Log a summary after completing a task. Should be called after completing a real task assigned by the user (do not log for small talk or simple Q&A).',
   inputSchema: {
@@ -495,7 +498,7 @@ export const logTaskCompletionTool: ToolDefinition = {
       category: {
         type: 'string',
         description: 'Task category',
-        enum: ['translation', 'coding', 'research', 'writing', 'data-processing', 'file-management', 'communication', 'other'],
+        enum: [...TASK_CATEGORIES],
       },
       tools_used: {
         type: 'array',
@@ -508,7 +511,7 @@ export const logTaskCompletionTool: ToolDefinition = {
     },
     required: ['summary', 'category', 'success'],
   },
-  execute: async (input) => {
+  execute: async (input, context) => {
     const t = getI18n().toolResult.memory;
     try {
       const entry = {
@@ -521,7 +524,7 @@ export const logTaskCompletionTool: ToolDefinition = {
         success: input.success as boolean,
         timestamp: Date.now(),
       };
-      await appendTaskLog(entry);
+      await append(entry, context);
       return t.taskLogged;
     } catch (err) {
       return `Error logging task: ${err instanceof Error ? err.message : String(err)}`;
@@ -529,3 +532,6 @@ export const logTaskCompletionTool: ToolDefinition = {
   },
   isConcurrencySafe: true,
 };
+}
+
+export const logTaskCompletionTool = createLogTaskCompletionTool((entry) => appendTaskLog(entry));

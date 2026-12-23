@@ -3385,7 +3385,7 @@ const enUS: TranslationDict = {
     browserAction: 'Browser action',
     browserReason: 'This acts inside your logged-in browser (it may submit forms, click buttons, or run scripts). Once allowed, later browser actions in this conversation will not ask again.',
     browserDenied: 'Browser actions need confirmation, but no confirmation channel is available',
-    selfExtensionReason: 'This adds or rewrites long-lived role or automation state (expert / expert team / MCP server / persona / scheduled run) that shapes later conversations or unattended runs.',
+    selfExtensionReason: 'This adds or rewrites long-lived role or automation state (skill / expert / expert team / MCP server / persona / scheduled run) that shapes later conversations or unattended runs.',
     selfExtensionDenied: 'Changing long-lived role or automation state needs confirmation, but no confirmation channel is available',
     selfExtensionSaveAgentNew: 'new expert',
     selfExtensionSaveAgentReplace: 'replaces your existing expert',
@@ -4449,6 +4449,8 @@ const enUS: TranslationDict = {
       fileFilterLine: 'File filter: {pattern}',
       pollIntervalLine: 'Polling interval: {seconds}s',
       httpEndpointLine: 'HTTP endpoint: POST {endpoint}',
+      httpEndpointOnPage: 'HTTP endpoint: the user can copy it on the automation page',
+      cloudFolderOnly: 'Error: a cloud task can only use folders inside its own cloud folder. Nothing was saved. For another folder, the user can create this on the automation page.',
       externalTriggerCmd: 'External trigger command:',
       sampleMessage: 'test message',
       capReadTools: 'Read-only analysis',
@@ -4747,6 +4749,10 @@ const enUS: TranslationDict = {
     todo: {
       errTitleEmpty: 'Title cannot be empty; proposal not created.',
       proposalAdded: 'Added "{title}" to the user\'s inbox, awaiting confirmation.',
+    },
+    library: {
+      skillsFromNextMessage: 'This cloud task uses the updated skills from the next message on.',
+      conflict: 'these files were being changed somewhere else at the same time, so nothing was saved. Read the current content, then try again.',
     },
     toolSearch: {
       noResults: 'No tool matching "{query}" was found. Try different keywords.',

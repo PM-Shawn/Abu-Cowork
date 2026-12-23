@@ -2,6 +2,7 @@ import { methods, RpcErrorCode } from '@abu/protocol';
 import type { z } from 'zod';
 import { RpcFailure } from '../link/rpcFailure';
 import type { MethodContext, MethodRouter } from '../link/session';
+import type { Store } from '../store/store';
 import type { FileSource } from '@/types/trigger';
 import type { SqliteSchedules, SqliteTriggers } from './stores';
 
@@ -28,16 +29,40 @@ function requireTimezone(timezone: string) {
   }
 }
 
-export function registerAutomationMethods(router: MethodRouter, services: AutomationMethods) {
-  const { schedules, triggers } = services;
+/** What an automation must hold before it is saved, whether the automation page or a conversation sends it. */
+export function createAutomationChecks(store: Store, services: Pick<AutomationMethods, 'checkSource' | 'ensureCertificate'>) {
   function requireFolder(id?: string) {
-    if (id && !schedules.store.db.prepare('SELECT id FROM cloud_folders WHERE id=? AND deleted_at IS NULL').get(id)) {
+    if (id && !store.db.prepare('SELECT id FROM cloud_folders WHERE id=? AND deleted_at IS NULL').get(id)) {
       throw new RpcFailure(RpcErrorCode.notFound, 'Cloud folder not found');
     }
   }
+  function trigger({ timezone, action, source }: TriggerInput['trigger']) {
+    requireTimezone(timezone);
+    requireFolder(action.cloudFolderId);
+    if (source.type === 'file') requireFolder(source.cloudFolderId);
+  }
+  return {
+    schedule({ timezone, cloudFolderId }: ScheduleInput['schedule']) {
+      requireTimezone(timezone);
+      requireFolder(cloudFolderId);
+    },
+    trigger,
+    /** The checks that take time; `trigger` runs again where the trigger is saved. */
+    async prepareTrigger(value: TriggerInput['trigger']) {
+      trigger(value);
+      if (value.source.type === 'file') await services.checkSource(value.source);
+      if (value.source.type === 'http') await services.ensureCertificate();
+    },
+  };
+}
+
+export type AutomationChecks = ReturnType<typeof createAutomationChecks>;
+
+export function registerAutomationMethods(router: MethodRouter, services: AutomationMethods) {
+  const { schedules, triggers } = services;
+  const checks = createAutomationChecks(schedules.store, services);
   function saveSchedule({ schedule }: ScheduleInput, { device }: MethodContext) {
-    requireTimezone(schedule.timezone);
-    requireFolder(schedule.cloudFolderId);
+    checks.schedule(schedule);
     schedules.upsert(schedule, device.deviceId);
     return methods['schedules.upsert'].result.parse({ schedule: schedules.require(schedule.id) });
   }
@@ -57,19 +82,9 @@ export function registerAutomationMethods(router: MethodRouter, services: Automa
     return { ok: true };
   });
 
-  async function prepare({ trigger }: TriggerInput) {
-    requireTimezone(trigger.timezone);
-    requireFolder(trigger.action.cloudFolderId);
-    if (trigger.source.type === 'file') {
-      requireFolder(trigger.source.cloudFolderId);
-      await services.checkSource(trigger.source);
-    }
-    if (trigger.source.type === 'http') await services.ensureCertificate();
-  }
+  const prepare = ({ trigger }: TriggerInput) => checks.prepareTrigger(trigger);
   function saveTrigger({ trigger }: TriggerInput, { device, afterReply }: MethodContext) {
-    requireTimezone(trigger.timezone);
-    requireFolder(trigger.action.cloudFolderId);
-    if (trigger.source.type === 'file') requireFolder(trigger.source.cloudFolderId);
+    checks.trigger(trigger);
     triggers.upsert(trigger, device.deviceId);
     afterReply(services.sourcesChanged);
     return methods['triggers.upsert'].result.parse({ trigger: triggers.require(trigger.id) });

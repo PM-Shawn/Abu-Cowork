@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { daemonMethods, type DeviceToolDefinition } from '@abu/protocol/worker';
 import { methods } from '@abu/protocol';
 import type { z } from 'zod';
+import { mcpServerToolSpec } from '@/core/tools/definitions/mcpServerToolSpec';
+import { teamToolSpec } from '@/core/tools/definitions/teamToolSpec';
 import { getI18n } from '@/i18n';
 import type { SessionRegistry } from '../link/session';
 import type { Store } from '../store/store';
@@ -31,11 +33,23 @@ export function builtinDeviceTools(store: Store, id: string, sessions?: SessionR
     result.push({ deviceId, location: 'device', name: 'computer', description: definition.description + ' (' + deviceName + ')',
       inputSchema: definition.inputSchema, externalEffect: 'perCall' });
   }
+  // Teams and tool servers are kept on the computer, which carries these out and asks for the person's yes there.
+  for (const spec of [teamToolSpec, mcpServerToolSpec]) {
+    result.push({ deviceId, location: 'device', name: spec.name, description: `${spec.description} (${deviceName})`,
+      inputSchema: spec.inputSchema as unknown as DeviceToolDefinition['inputSchema'], externalEffect: 'perCall' });
+  }
   return result;
 }
 
+const builtinNames: ReadonlySet<string> = new Set(['read_device_file', 'computer', teamToolSpec.name, mcpServerToolSpec.name]);
+
+/** The name the computer knows a tool by; undefined for a tool it does not offer. */
+function nameOnDevice(store: Store, deviceId: string, tool: string): string | undefined {
+  return builtinNames.has(tool) ? tool : resolveDeviceToolName(store, deviceId, tool);
+}
+
 export function lookupDeviceApproval(store: Store, runId: string, toolUseId: string, device: { deviceId: string; tool: string; argsSha256: string }) {
-  const tool = device.tool === 'read_device_file' || device.tool === 'computer' ? device.tool : resolveDeviceToolName(store, device.deviceId, device.tool);
+  const tool = nameOnDevice(store, device.deviceId, device.tool);
   if (!tool) throw new Error('Unknown device tool');
   const row = store.db.prepare(`SELECT state,detail FROM approvals WHERE run_id=? AND tool_use_id=?
     AND json_extract(detail,'$.deviceId')=? AND json_extract(detail,'$.toolName')=? ORDER BY rowid DESC LIMIT 1`)
@@ -69,7 +83,7 @@ export async function invokeLocalStep(store: Store, sessions: SessionRegistry, c
   const { toolUseId, argsSha256, deviceId } = params;
   if (externalInputDigest(params.input) !== argsSha256) throw new Error('Device tool input digest mismatch');
   if (params.tool === 'computer') return { deferred: true as const };
-  const tool = params.tool === 'read_device_file' ? params.tool : resolveDeviceToolName(store, deviceId, params.tool);
+  const tool = nameOnDevice(store, deviceId, params.tool);
   if (!tool) throw new Error('Unknown device tool');
   const decision = runId && lookupDeviceApproval(store, runId, toolUseId, params)?.decision;
   if (decision === 'deny') return { result: getI18n().commandConfirm.userCancelled };

@@ -15,10 +15,11 @@ export function isPlainPathSegment(segment) {
 
 /**
  * The synced library a desktop and its server keep the same: `memory`, `skills` and `agents`,
- * and a project's `memory` and `skills`. The generated memory index and files whose name starts
+ * and a project's `memory` and `skills`, and the personality in `SOUL.md`. The generated memory index and files whose name starts
  * with a dot (markers such as `memory/.secret-sweep-v1`) are left out. Undefined for any other path.
  */
 export function libraryCategory(path) {
+  if (path === 'SOUL.md') return 'soul';
   const parts = path.split('/');
   if (!parts.every(isPlainPathSegment) || parts.at(-1).startsWith('.')) return undefined;
   const project = parts[0] === 'projects';

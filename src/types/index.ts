@@ -243,8 +243,8 @@ export interface SkillDeletedPayload {
   skillName: string;
   /** Absolute directory that was removed (or moved to trash). */
   skillDir: string;
-  /** The skill's source before delete (workspace-auto | draft). */
-  source: 'workspace-auto' | 'draft';
+  /** The skill's source before delete ('user' only in a cloud task without a project). */
+  source: 'workspace-auto' | 'user' | 'draft';
   /** True when the delete went to trash and can still be recovered. */
   rescuable: boolean;
   /** Workspace captured at delete time. */

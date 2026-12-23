@@ -113,13 +113,13 @@ describe('desktop library files', () => {
     },
   );
 
-  it('lists only the global and project library paths and skips the generated memory index and marker files', () => {
+  it('lists only the global and project library paths and the personality, and skips the generated memory index and marker files', () => {
     const dir = testDir();
     try {
       for (const relative of [
         'memory/prefs.md', 'memory/MEMORY.md', 'memory/.secret-sweep-v1', 'skills/example/SKILL.md', 'agents/expert.md',
         'projects/project-a/memory/local.md', 'projects/project-a/memory/.secret-sweep-v1', 'projects/project-a/skills/local/SKILL.md',
-        'projects/project-a/agents/no.md', 'channels/chat.json',
+        'projects/project-a/agents/no.md', 'channels/chat.json', 'SOUL.md', 'task-log.json', 'projects/project-a/SOUL.md',
       ]) {
         const target = join(dir.path, relative);
         mkdirSync(join(target, '..'), { recursive: true });
@@ -127,7 +127,7 @@ describe('desktop library files', () => {
       }
       const library = createLibraryWatcher(dir.path);
       expect(library.snapshot().map(file => file.path).sort()).toEqual([
-        'agents/expert.md', 'memory/prefs.md', 'projects/project-a/memory/local.md',
+        'SOUL.md', 'agents/expert.md', 'memory/prefs.md', 'projects/project-a/memory/local.md',
         'projects/project-a/skills/local/SKILL.md', 'skills/example/SKILL.md',
       ]);
     } finally {

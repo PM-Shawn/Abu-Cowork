@@ -13,7 +13,8 @@ import { createLibrary, type Library } from './library';
 type Params<M extends RpcMethod> = z.output<(typeof methods)[M]['params']>;
 type MigrationParams = Params<'migration.apply'>;
 type Item = z.output<typeof methods['migration.apply']['result']>['items'][number];
-type FileCategory = 'memory' | 'skills' | 'agents';
+const FILE_CATEGORIES = ['memory', 'skills', 'agents', 'soul'] as const;
+const filesOf = (params: MigrationParams) => FILE_CATEGORIES.flatMap(category => params[category] ?? []);
 type ProviderEntry = Extract<NonNullable<MigrationParams['providers']>[number], { config: unknown }>;
 type ProviderData = Pick<ProviderEntry, 'config' | 'secrets'>;
 type SettingCategory = 'providers' | 'connectors' | 'sitePermissions';
@@ -286,7 +287,7 @@ export function createMigration(store: Store, probe: ConnectorProbe, library?: L
       if (!library) throw new Error('Library is required for project assignments');
       projects = library.exchange(params.projects, []).projects;
     }
-    for (const category of ['memory', 'skills', 'agents'] as const satisfies readonly FileCategory[]) {
+    for (const category of FILE_CATEGORIES) {
       for (const file of params[category] ?? []) {
         if (!library) throw new Error('Library is required for file migration');
         const outcome = libraryCategory(file.path) === category
@@ -400,7 +401,7 @@ export function createMigration(store: Store, probe: ConnectorProbe, library?: L
       if (changed !== undefined) putSetting.run(cursorKey, String(changed), store.now(), deviceId);
     });
     if (changed !== undefined) publish?.(changed);
-    const files = [...params.memory ?? [], ...params.skills ?? [], ...params.agents ?? []];
+    const files = filesOf(params);
     return { items, ...(projects && { projects }), ...(files.length && library ? { versions: library.versions(files) } : {}) };
   }
 
@@ -429,11 +430,11 @@ export function registerMigrationMethods(store: Store, link: LinkServices, prefe
   link.router.registerPrepared('migration.apply', async (params, context) => {
     desktop(context);
     const probed = await migrate.prepare(params);
-    if (params.memory?.length || params.skills?.length || params.agents?.length) context.afterTransaction?.(await library.acquire());
+    if (filesOf(params).length) context.afterTransaction?.(await library.acquire());
     return probed;
   }, (params, context, probed) => {
     const deviceId = desktop(context);
-    if (params.memory?.length || params.skills?.length || params.agents?.length) library.scan();
+    if (filesOf(params).length) library.scan();
     const result = migrate.commit(deviceId, params, probed);
     if (result.items.some(({ category, status }) => category === 'preferences' && status === 'applied')) context.afterReply(preferencesApplied);
     return result;

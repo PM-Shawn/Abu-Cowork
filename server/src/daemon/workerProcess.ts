@@ -4,7 +4,7 @@ import { RpcFailure } from '../link/rpcFailure';
 import { createInterface } from 'node:readline';
 import { fatal, StorageFailure } from '../store/store';
 import {
-  parseDaemonNotification, parseWorkerNotification, parseWorkerParams, parseWorkerResult,
+  parseDaemonNotification, parseWorkerNotification, parseWorkerParams, parseWorkerResult, STORAGE_METHODS,
   type DaemonMethod, type DaemonNotification, type WorkerMethod, type WorkerNotification,
 } from '@abu/protocol/worker';
 
@@ -105,7 +105,7 @@ export function spawnWorker(launch: WorkerLaunch): WorkerProcess {
         if (error instanceof StorageFailure) throw error;
         const code = error instanceof Error && 'code' in error && typeof error.code === 'number' ? error.code : -32603;
         // Parser and transport errors can include excerpts of a provider response.
-        const message = method === 'memory.commit' || method === 'memory.touch' ? 'Memory request failed'
+        const message = STORAGE_METHODS.has(method) ? 'Storage request failed'
           : method === 'web.search' && !(error instanceof WorkerRequestFailure)
           ? 'Search request failed'
           : (method === 'image.generate' || method === 'image.edit') && !(error instanceof WorkerRequestFailure)

@@ -140,6 +140,8 @@ export const schedulerEvents = {
   'automation.failed': z.strictObject({
     kind: z.enum(['schedule', 'trigger']), automationId: id, name: z.string(), reason: runFailureReason,
   }),
+  /** A conversation made or changed an automation. */
+  'automations.changed': z.strictObject({ kind: z.enum(['schedule', 'trigger']) }),
 };
 
 export const schedulerMethods = {

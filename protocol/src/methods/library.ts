@@ -95,6 +95,8 @@ export const taskPreferences = z.strictObject({
   safety: z.strictObject({ enableContentGuard: z.boolean(), bypass: z.array(z.string()) }).optional(),
   // The default image service and the watermark switch. Sent to servers advertising `images`.
   imageService: z.strictObject({ defaultId: z.string().optional(), watermark: z.boolean().optional() }).optional(),
+  // Where the times of an automation made in a conversation are counted. Sent to servers advertising `conversationTools`.
+  timezone: z.string().min(1).optional(),
 });
 export const TASK_PREFERENCE_KEYS = Object.keys(taskPreferences.shape) as Array<keyof z.output<typeof taskPreferences>>;
 
@@ -106,7 +108,10 @@ export const libraryMethods = {
         migrationId: z.uuidv4(), revision: z.int().positive(), providers: z.array(id), connectors: z.array(id), sitePermissions: z.array(id),
       }).optional(),
       memory: z.array(migrationFile).optional(), skills: z.array(migrationFile).optional(),
-      agents: z.array(migrationFile).optional(), providers: z.array(provider).optional(),
+      agents: z.array(migrationFile).optional(),
+      // `SOUL.md`. Sent to servers advertising `conversationTools`.
+      soul: z.array(migrationFile).optional(),
+      providers: z.array(provider).optional(),
       connectors: z.array(connectorChange).optional(), sitePermissions: z.array(permissionChange).optional(),
       deviceTools: z.array(deviceConnector).optional(),
       // The settings that shape how a task runs, resolved on the desktop; always carried.

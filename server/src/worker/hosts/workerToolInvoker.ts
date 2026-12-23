@@ -1,12 +1,16 @@
 import path from 'node:path';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { Validator, type Schema } from '@cfworker/json-schema';
 import type { ToolDefinition, ToolExecutionContext, ToolResult } from '@/types';
 import type { ToolInvoker } from '@/core/agent/ports/toolInvoker';
 import type { ToolFileAccess } from '@/core/tools/fileOperation';
 import { getPermissionStrategy, type PermissionMode } from '@/core/permissions/permissionMode';
 import { analyzeCommand } from '@/core/tools/commandSafety';
-import { decideCommandUnderRunPermissionCeiling, decideFileUnderRunPermissionCeiling, decideToolUnderRunPermissionCeiling,
-  getReadOnlyRunToolAllowlist, getSafeRunToolAllowlist } from '@/core/permissions/runPermissionCeiling';
+import { decideCommandUnderRunPermissionCeiling, decideFileUnderRunPermissionCeiling, decideStateChangingToolUnderRunPermissionCeiling,
+  decideToolUnderRunPermissionCeiling, getReadOnlyRunToolAllowlist, getSafeRunToolAllowlist } from '@/core/permissions/runPermissionCeiling';
+import { classifySelfExtension, skillWriteAffectsAllTasks } from '@/core/permissions/selfExtensionPolicy';
+import { saveAgentWouldReplace } from '@/core/tools/helpers/abuItemPaths';
+import { LABS_GATED_TOOLS } from '@/core/labs/registry';
 import { matchesToolName } from '@/core/skill/toolFilter';
 import { daemonMethods, type WorkerStartParams } from '@abu/protocol/worker';
 import { resultCount, searchLimits } from '@abu/protocol/tool-limits';
@@ -44,6 +48,9 @@ import { ENV_HOME, ENV_WORKSPACE, isEnvPath, type EnvFiles } from './envFiles';
 import { createEnvFileAccess } from './envFileAccess';
 import type { SavedResults } from './savedResults';
 import { workerMemoryTools } from './workerMemory';
+import { createWorkerAutomationTools } from './workerAutomations';
+import { createWorkerLibraryTools, createWorkerSkillEvalTools, type WorkerLibrary } from './workerLibraryTools';
+import { createWorkerRecordTools } from './workerRecordTools';
 import type { SkillCheckOptions } from './workerSkillChecks';
 import { createSkillTools, type SkillHost } from '@/core/tools/definitions/skillTools';
 
@@ -92,10 +99,28 @@ const INPUT_ERRORS: Readonly<Record<string, ((input: Record<string, unknown>) =>
   [TOOL_NAMES.ASK_USER_QUESTION]: askUserQuestionInputError,
 };
 
+/** Tools that write skills, experts and the personality, whose answer the daemon keeps with the write. */
+const LIBRARY_TOOLS: ReadonlySet<string> = new Set([TOOL_NAMES.SKILL_MANAGE, TOOL_NAMES.SAVE_AGENT, TOOL_NAMES.UPDATE_SOUL]);
+
+/** Tools that use their input as it is declared, for the same reason: it is checked against their schema. */
+const SCHEMA_CHECKED_TOOLS: ReadonlySet<string> = new Set([
+  ...LIBRARY_TOOLS, TOOL_NAMES.MANAGE_SCHEDULED_TASK, TOOL_NAMES.MANAGE_TRIGGER, TOOL_NAMES.CREATE_TODO, TOOL_NAMES.LOG_TASK_COMPLETION,
+  TOOL_NAMES.TEST_SKILL_TRIGGER, TOOL_NAMES.IMPROVE_SKILL_DESCRIPTION,
+]);
+
+function schemaError(tool: ToolDefinition, input: Record<string, unknown>): string | undefined {
+  if (!SCHEMA_CHECKED_TOOLS.has(tool.name)) return undefined;
+  const checked = new Validator(tool.inputSchema as unknown as Schema).validate(input);
+  return checked.valid ? undefined : checked.errors.map(({ instanceLocation, error }) => `${instanceLocation}: ${error}`).join('\n');
+}
+
 type Gate ={ decision: 'allow' } | { decision: 'deny'; reason: string } | { decision: 'confirm'; detail: WaitDetail };
 
 export interface WorkerToolInvokerOptions {
   skills: () => SkillHost;
+  library: () => WorkerLibrary;
+  /** Whether the person has turned a Labs experiment on. */
+  labsFlag(id: string): boolean;
   ceiling?: WorkerStartParams['runPermissionCeiling'];
   daemon: Pick<DaemonChannel, 'request'>;
   env: EnvFiles;
@@ -150,7 +175,10 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
       return search.execute(parsed.data, context);
     },
   });
-  for (const tool of workerMemoryTools(options.daemon)) catalog.set(tool.name, tool);
+  for (const tool of [
+    ...workerMemoryTools(options.daemon), ...createWorkerLibraryTools(options.daemon, options.runId, options.library),
+    ...createWorkerSkillEvalTools(options.library), ...createWorkerAutomationTools(options.daemon), ...createWorkerRecordTools(options.daemon),
+  ]) catalog.set(tool.name, tool);
   for (const tool of Object.values(createSkillTools(options.skills))) {
     catalog.set(tool.name, { ...tool, externalEffect: 'none', location: 'server' });
   }
@@ -227,6 +255,38 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
     return Promise.resolve(files);
   }
 
+  function answered({ decision, reason }: { decision: 'allow' | 'deny'; reason?: string }): Gate {
+    if (decision === 'allow') return { decision };
+    return { decision, reason: [getI18n().commandConfirm.userCancelled, reason].filter(Boolean).join(': ') };
+  }
+
+  /** What Abu writes to change its own abilities or to work later by itself needs the person's yes, as on the computer. */
+  async function gateSelfExtension(name: string, input: Record<string, unknown>, toolUseId: string): Promise<Gate> {
+    const facts = name === TOOL_NAMES.SAVE_AGENT
+      ? { saveAgentReplaces: input.overwrite === true || await saveAgentWouldReplace(input.name) } : {};
+    const extension = name === TOOL_NAMES.SKILL_MANAGE
+      ? skillWriteAffectsAllTasks(input, Boolean(options.library().host.memoryProjectKey))
+      : classifySelfExtension(name, input, facts);
+    if (!extension) return { decision: 'allow' };
+    const allowed = decideStateChangingToolUnderRunPermissionCeiling(ceiling, 'self-extension');
+    if (allowed.decision === 'deny') return { decision: 'deny', reason: allowed.reason! };
+    // The computer that carries out one of its own tools asks there.
+    if (options.deviceTools.some(tool => tool.name === name)) return { decision: 'allow' };
+    if (LIBRARY_TOOLS.has(name)) {
+      // A step that runs again after its write finds the changed library: its answer is there already.
+      const finished = await options.daemon.request('library.result', { toolUseId, inputDigest: externalInputDigest(input) });
+      if (finished) return { decision: 'allow' };
+    }
+    if (getPermissionStrategy(options.permissionMode()).decideOtherTool('state-changing', false) === 'allow') return { decision: 'allow' };
+    // An expert of that name that appears while the person decides makes this another request.
+    const identity = { toolName: name, inputDigest: externalInputDigest({ input, ...facts }) };
+    const recorded = await options.daemon.request('approvals.lookup', { toolUseId, ...identity });
+    if (recorded && recorded.decision !== 'confirm') return answered({ decision: recorded.decision, reason: recorded.reason });
+    return { decision: 'confirm', detail: {
+      ...identity, summary: extension.summary, level: 'warn', reason: getI18n().commandConfirm.selfExtensionReason,
+    } };
+  }
+
   async function gate(name: string, input: Record<string, unknown>, toolUseId: string): Promise<Gate> {
     const toolDecision = decideToolUnderRunPermissionCeiling(ceiling, name, input);
     if (toolDecision.decision === 'deny') return { decision: 'deny', reason: toolDecision.reason! };
@@ -236,7 +296,7 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
       const decision = decideFileUnderRunPermissionCeiling(ceiling, target.capability, inRunScope);
       if (decision.decision === 'deny') return { decision: 'deny', reason: decision.reason! };
     }
-    if (name !== runCommandTool.name) return { decision: 'allow' };
+    if (name !== runCommandTool.name) return gateSelfExtension(name, input, toolUseId);
     const parsed = commandInput.safeParse(input);
     if (!parsed.success) return { decision: 'deny', reason: `Error: Invalid command arguments: ${parsed.error.issues[0].message}` };
     const { command, cwd } = parsed.data;
@@ -247,10 +307,7 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
     if (analysis.level === 'block') return { decision: 'deny', reason: `Error: ${t.commandConfirm.blocked}: ${analysis.reason}` };
     const identity = { toolName: name, inputDigest: externalInputDigest(input) };
     const recorded = await options.daemon.request('approvals.lookup', { toolUseId, ...identity });
-    if (recorded?.decision === 'deny') {
-      return { decision: 'deny', reason: [t.commandConfirm.userCancelled, recorded.reason].filter(Boolean).join(': ') };
-    }
-    if (recorded?.decision === 'allow') return { decision: 'allow' };
+    if (recorded && recorded.decision !== 'confirm') return answered({ decision: recorded.decision, reason: recorded.reason });
     const purpose = commandPurpose(input);
     const detail = { ...identity, command, level: analysis.level, reason: analysis.reason,
       ...(purpose !== undefined && { purpose }), ...(cwd !== ENV_WORKSPACE && { cwd }) };
@@ -313,21 +370,26 @@ export function createWorkerToolInvoker(options: WorkerToolInvokerOptions) {
     },
   };
 
+  function gatedOff(name: string): boolean {
+    const experiment = LABS_GATED_TOOLS[name];
+    return experiment !== undefined && !options.labsFlag(experiment);
+  }
+
   let memoryRevision = 0;
   const invoker: ToolInvoker = {
     get memoryRevision() { return memoryRevision; },
     failureMode: 'terminate',
-    getAllTools: () => [...catalog.values()].filter(tool => !roster || roster.some(pattern => matchesToolName(tool.name, pattern))).map(tool => ({
+    getAllTools: () => [...catalog.values()].filter(tool => !gatedOff(tool.name)).filter(tool => !roster || roster.some(pattern => matchesToolName(tool.name, pattern))).map(tool => ({
       ...tool,
       execute: (input: Record<string, unknown>, context?: ToolExecutionContext) => invoker.executeAnyTool(tool.name, input, undefined, undefined, context),
     })),
     async executeAnyTool(name, input, _confirm, _filePermission, context) {
       options.signal.throwIfAborted();
       const tool = catalog.get(name);
-      if (!tool) return `Error: Unknown tool "${name}"`;
+      if (!tool || gatedOff(name)) return `Error: Unknown tool "${name}"`;
       const toolUseId = context?.toolCallId;
       if (!toolUseId) throw new Error(`Tool call identity is required: ${name}`);
-      const inputError = INPUT_ERRORS[name]?.(input);
+      const inputError = INPUT_ERRORS[name]?.(input) ?? schemaError(tool, input);
       if (inputError) return `Error executing tool "${name}": ${inputError}`;
       const decided = await gate(name, input, toolUseId);
       if (decided.decision === 'deny') return decided.reason;

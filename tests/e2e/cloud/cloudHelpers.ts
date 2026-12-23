@@ -350,6 +350,13 @@ function messageText(content: unknown): string {
     : '')).join('');
 }
 
+/** The messages of a request without the last one Abu adds for itself: the state of a plan or a goal, or a note of its own. */
+export function conversationOf(request: MockRequest): ChatMessage[] {
+  const { messages = [] } = request.body as { messages?: ChatMessage[] };
+  const last = messages.at(-1);
+  return last?.role === 'user' && /^<(?:runtime-context|harness-note)>/.test(messageText(last.content)) ? messages.slice(0, -1) : messages;
+}
+
 /**
  * Loopback model replies for cloud tasks. A request that offers tools and whose latest user message
  * holds a key of `scripts` gets the step after the tool results that follow that message, so a
@@ -358,12 +365,8 @@ function messageText(content: unknown): string {
  */
 export function cloudTaskModel(scripts: Record<string, CloudStep[]>): ((request: MockRequest) => MockReplyPlan)[] {
   const answer = (request: MockRequest): MockReplyPlan => {
-    const body = request.body as { messages?: ChatMessage[]; tools?: unknown[] };
-    const sent = body.messages ?? [];
-    // The state of a running plan travels as a last user message, after the results of the tools.
-    const planState = sent.at(-1)?.role === 'user' && sent.at(-2)?.role === 'tool'
-      && !Object.keys(scripts).some((marker) => messageText(sent.at(-1)!.content).includes(marker));
-    const messages = planState ? sent.slice(0, -1) : sent;
+    const body = request.body as { tools?: unknown[] };
+    const messages = conversationOf(request);
     const lastUser = messages.map((message) => message.role).lastIndexOf('user');
     const text = lastUser >= 0 ? messageText(messages[lastUser].content) : '';
     const key = Object.keys(scripts).find((marker) => text.includes(marker));

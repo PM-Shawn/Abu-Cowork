@@ -79,7 +79,7 @@ import { lstat } from '@tauri-apps/plugin-fs';
 import { TOOL_NAMES } from './toolNames';
 import { applyOSPermissionGuideIfNeeded } from './osPermissionGuide';
 import { isLabsFlagOn } from '../labs/resolve';
-import { LABS_APPS, LABS_TODOS_INBOX } from '../labs/registry';
+import { LABS_GATED_TOOLS } from '../labs/registry';
 import {
   decideCommandUnderRunPermissionCeiling,
   decideFileUnderRunPermissionCeiling,
@@ -104,18 +104,6 @@ import {
   type BrowserSignalEvent,
 } from '../observability/browserSignals';
 import { toolResultToString as browserSignalToolResultToString } from './toolResultToString';
-
-/**
- * Builtin tools whose availability is gated on a Labs experiment. A gated-off
- * tool must be neither advertised (getAllTools) nor executable (executeAnyTool)
- * — the two checks below keep parity so toggling the flag off fully retracts
- * the tool, matching the old compile-time gate's fail-safe (the tool stays
- * registered, so this map is the single source of truth for "is it live").
- */
-const LABS_GATED_TOOLS: Record<string, string> = {
-  [TOOL_NAMES.CREATE_TODO]: LABS_TODOS_INBOX,
-  [TOOL_NAMES.APP_PREPARE]: LABS_APPS,
-};
 
 /** Shared by inventory and execution; never duplicate the experiment gate map. */
 export function isToolGatedOff(name: string): boolean {

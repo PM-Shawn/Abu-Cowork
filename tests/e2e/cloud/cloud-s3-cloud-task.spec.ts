@@ -282,18 +282,22 @@ test.describe('S3 在云端开始任务', () => {
     await eventually(() => server!.abu('devices', 'list').includes('在线'), 'the desktop reconnects to the restarted server', TASK_TIMEOUT);
     // The server lists the computer once its connection is open, a moment before the computer
     // has finished connecting on its side. A retry in that moment fails with the same reason,
-    // and the person presses it again.
+    // and the person presses it again. Once connected, the computer also goes on by itself with
+    // a send it had prepared, and the button leaves with the failure.
     const created = () => server!.query<{ count: number }>(`SELECT COUNT(*) AS count FROM conversations WHERE title LIKE '写一份结果%'`)[0]!.count > 0;
     const retry = status.getByRole('button', { name: '重试', exact: true });
     for (let pressed = 1; !created(); pressed++) {
       if (pressed > 3) throw new Error('Retry did not send the task after 3 presses');
-      await retry.click();
-      const deadline = Date.now() + 10_000;
-      while (!created() && Date.now() < deadline) await page.waitForTimeout(250);
       // A send under way keeps the button busy, and takes it away once the task is on the server.
       await expect.poll(async () => created() || await retry.and(page.locator(':not([aria-disabled="true"])')).count() > 0,
         { timeout: TASK_TIMEOUT }).toBe(true);
+      if (created()) break;
+      await retry.click({ timeout: 10_000 }).catch((error: unknown) => { if (!created()) throw error; });
+      const deadline = Date.now() + 10_000;
+      while (!created() && Date.now() < deadline) await page.waitForTimeout(250);
     }
+    // One task, whoever sent it.
+    expect(server!.query<{ count: number }>(`SELECT COUNT(*) AS count FROM conversations WHERE title LIKE '写一份结果%'`)[0]!.count).toBe(1);
     await cloudTaskFinished(server!, '写一份结果');
     await expect(status.getByText('发送失败')).toHaveCount(0);
     await expect(page.getByTestId('conversation-location-badge')).toHaveText('云端');

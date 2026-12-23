@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
+import { Script } from 'node:vm';
 import { z } from 'zod';
 import { computeTaskNextRunAt, applyCatchup } from '@/core/scheduler/nextRun';
 import { installScheduleStore } from '@/core/scheduler/scheduleStorePort';
@@ -43,6 +44,12 @@ const MAX_EVENT_RETRIES = 3;
 const RETRY_STEP_MS = 5_000;
 /** Events of one trigger that wait for its run or for a free place at once; later ones are refused. */
 export const MAX_WAITING_EVENTS = 10;
+
+/** A trigger's pattern can take exponential time on some event, and every task of the server waits meanwhile. */
+const PATTERN_TIMEOUT_MS = 100;
+const patternTest = new Script('new RegExp(pattern).test(text)');
+const testPattern = (pattern: string, text: string) =>
+  patternTest.runInNewContext({ pattern, text }, { timeout: PATTERN_TIMEOUT_MS }) as boolean;
 
 function deeperThan(data: unknown, limit: number): boolean {
   const pending: Array<[unknown, number]> = [[data, 1]];
@@ -176,7 +183,7 @@ export class AutomationService {
     const digest = createHash('sha256').update(text.compact).digest('hex');
     const base = { triggerId: id, startedAt: now, eventSummary: text.compact.slice(0, 200) };
     let skip: TriggerRun['status'] | undefined;
-    if (!matchesEventFilter(trigger, data)) skip = 'filtered';
+    if (!matchesEventFilter(trigger, data, testPattern)) skip = 'filtered';
     else if (trigger.debounce.enabled && this.store.db.prepare(`SELECT 1 FROM trigger_runs WHERE trigger_id=? AND event_digest=?
       AND run_id IS NOT NULL AND started_at>? LIMIT 1`).get(id, digest, now - trigger.debounce.windowSeconds * 1000)) skip = 'debounced';
     if (skip) {

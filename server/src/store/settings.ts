@@ -5,7 +5,7 @@ import type { Store } from './store';
 export type ServerSettingKey =
   | 'dataDirectoryId' | 'dataEpoch' | 'addressGeneration' | 'gateEndpointId' | 'relayUrl' | 'concurrency'
   | 'autoUpdate' | 'autoBackup' | 'backupRecipient' | 'backupIdentityFile' | 'eventsPrunedThrough' | 'addressRegistrationPending'
-  | 'updateIssuedAt' | 'backupChanges' | 'lastRollback' | 'backupSequence' | 'projectMigrationPaths';
+  | 'updateIssuedAt' | 'backupChanges' | 'lastRollback' | 'backupSequence' | 'projectMigrationPaths' | 'soulIntroduced';
 
 /** The highest backup setting change the computer of the key's suffix marked as told. */
 export const BACKUP_CHANGES_SEEN_GLOB = 'backup:changes-seen:*';

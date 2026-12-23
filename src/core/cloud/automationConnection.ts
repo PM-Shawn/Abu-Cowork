@@ -6,6 +6,7 @@ import { useToastStore } from '@/stores/toastStore';
 import { useTriggerStore } from '@/stores/triggerStore';
 import { isCloudAvailable, isConnectionLoss } from './bridge';
 import { observeBackupConnection } from './backupCopy';
+import { receiveCloudTodos } from './cloudTodos';
 import { cloudConnection } from './connection';
 import { CloudRpcError } from './client';
 import { observeManagementNotices } from './managementNotices';
@@ -48,6 +49,14 @@ export function startAutomationConnection(): void {
       if (!connectionChanged(error)) throw error;
     });
   };
+  const receiveTodos = () => {
+    const session = cloudConnection.automationSession();
+    if (!session?.capabilities?.includes('conversationTools')) return;
+    void receiveCloudTodos(session).then(undefined, (error: unknown) => {
+      // The server keeps what the inbox has not confirmed, and the next connection reads it.
+      if (!connectionChanged(error)) throw error;
+    });
+  };
   cloudConnection.subscribe(() => {
     const snapshot = cloudConnection.getSnapshot();
     if (snapshot.server?.serverId !== serverId) {
@@ -58,9 +67,11 @@ export function startAutomationConnection(): void {
     if (snapshot.status !== 'connected' || snapshot.revision === revision) return;
     revision = snapshot.revision;
     refresh();
+    receiveTodos();
   });
   // Every notification ends or pauses a run, which changes a cloud automation's history;
   // a refused occurrence is added to the history and told in the desktop's language.
+  // A cloud task can also make or change an automation, or propose a to-do.
   cloudConnection.onEvent(({ type, payload }) => {
     if (type === 'automation.failed') {
       const { kind, name, reason } = events['automation.failed'].parse(payload);
@@ -70,7 +81,8 @@ export function startAutomationConnection(): void {
         message: runFailureText(reason),
       });
     }
-    if (type === 'notification' || type === 'automation.failed') refresh();
+    if (type === 'notification' || type === 'automation.failed' || type === 'automations.changed') refresh();
+    if (type === 'todos.changed') receiveTodos();
   });
   void cloudConnection.start();
 }

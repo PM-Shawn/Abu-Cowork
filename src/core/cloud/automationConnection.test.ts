@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { useInboxStore } from '@/stores/inboxStore';
 import { useScheduleStore } from '@/stores/scheduleStore';
 import { useToastStore } from '@/stores/toastStore';
 import { useTriggerStore } from '@/stores/triggerStore';
@@ -19,6 +20,7 @@ describe('startAutomationConnection', () => {
   let snapshot: CloudSnapshot;
   let changed: () => void;
   let received: (event: CloudEvent) => void;
+  let capabilities: string[];
   const call = vi.fn();
 
   function publish(next: CloudSnapshot) {
@@ -35,7 +37,8 @@ describe('startAutomationConnection', () => {
     vi.spyOn(cloudConnection, 'connectionClock').mockImplementation(() =>
       snapshot.status === 'connected' ? { hello: { dataEpoch: 'epoch-1' }, correction: 0 } as ReturnType<typeof cloudConnection.connectionClock> : null);
     vi.spyOn(cloudConnection, 'automationSession').mockImplementation(() =>
-      snapshot.status === 'connected' ? { serverId: snapshot.server!.serverId, call, capabilities: ['schedules', 'triggers'] } : null);
+      snapshot.status === 'connected' ? { serverId: snapshot.server!.serverId, call, capabilities } : null);
+    capabilities = ['schedules', 'triggers'];
     call.mockImplementation(async (method: string) => {
       if (method === 'schedules.list') return { items: [report] };
       if (method === 'triggers.list') return { items: [] };
@@ -65,6 +68,33 @@ describe('startAutomationConnection', () => {
     received({ seq: 4, type: 'notification', payload: { kind: 'scheduleDone' } });
     await vi.waitFor(() => expect(call).toHaveBeenCalledTimes(6));
     expect(methods()).toEqual(['conversations.list', 'conversations.list', 'schedules.list', 'schedules.list', 'triggers.list', 'triggers.list']);
+  });
+
+  it('reads the automations again when a cloud task made or changed one', async () => {
+    publish({ status: 'connected', server: office, revision: 1 });
+    await vi.waitFor(() => expect(call).toHaveBeenCalledTimes(3));
+    received({ seq: 4, type: 'automations.changed', payload: { kind: 'schedule' } });
+    await vi.waitFor(() => expect(call).toHaveBeenCalledTimes(6));
+  });
+
+  it('takes the to-dos of cloud tasks once connected and when one arrives, from a server that has them', async () => {
+    useInboxStore.setState({ items: {} });
+    capabilities.push('conversationTools');
+    const answer = call.getMockImplementation()!;
+    let waiting = [{ id: 't_1', conversationId: 'cloud-1', title: 'Book the venue', summary: 'Book the venue', createdAt: 1 }];
+    call.mockImplementation(async (method: string) => {
+      if (method === 'todos.pull') return { items: waiting };
+      if (method !== 'todos.ack') return answer(method);
+      waiting = [];
+      return { ok: true };
+    });
+    publish({ status: 'connected', server: office, revision: 1 });
+    await vi.waitFor(() => expect(Object.keys(useInboxStore.getState().items)).toEqual(['t_1']));
+    await vi.waitFor(() => expect(waiting).toEqual([]));
+
+    waiting = [{ id: 't_2', conversationId: 'cloud-1', title: 'Call Ann', summary: 'Call Ann', createdAt: 2 }];
+    received({ seq: 5, type: 'todos.changed', payload: {} });
+    await vi.waitFor(() => expect(Object.keys(useInboxStore.getState().items).sort()).toEqual(['t_1', 't_2']));
   });
 
   it('tells the person in the interface language why a cloud automation did not run, and reads the history again', async () => {

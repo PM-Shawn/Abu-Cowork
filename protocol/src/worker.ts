@@ -6,6 +6,7 @@ import { compactionOutcome, contextUsage, generatedTitle, goalState, handoffQueu
 import { adminMethods } from './methods/admin.ts';
 import { ProtocolError } from './errors.ts';
 import { localStepFields, localStepResult } from './methods/handoff.ts';
+import { workerAutomationMethods } from './workerAutomations.ts';
 
 // The daemon and one worker talk over the worker's stdio with NDJSON JSON-RPC 2.0.
 // Requests flow both ways; `workerNotifications` and `daemonNotifications` have no answer.
@@ -14,7 +15,8 @@ const waitKind = z.enum(['approval', 'question', 'localStep', 'login', 'verifica
 const stopReason = z.enum([
   'completed', 'aborted', 'error', 'max_turns', 'no_progress', 'awaiting_user', 'enqueued', 'suspended', 'stoppedForHandoff',
 ]);
-const envPath = z.strictObject({ root: z.enum(['workspace', 'home', 'skills']), path: z.string() });
+const libraryStep = { toolUseId: id, inputDigest: sha256 };
+const envPath = z.strictObject({ root:z.enum(['workspace', 'home', 'skills']), path: z.string() });
 const dirEntry = z.strictObject({ name: z.string().min(1), kind: z.enum(['file', 'directory', 'symlink', 'other']) });
 const externalEffect = z.enum(['none', 'always', 'perCall']);
 const toolResult = z.union([z.string(), z.array(z.discriminatedUnion('type', [
@@ -323,7 +325,36 @@ export const daemonMethods = {
     params: z.strictObject({ input: jsonObject }),
     result: z.strictObject({ result: z.string(), goal: goalState.nullable() }),
   },
+  // What a step that wrote to the library answered; null for a step that has written nothing.
+  'library.result': { params: z.strictObject(libraryStep), result: z.strictObject({ result: z.string() }).nullable() },
+  // All the changes of one step to skills, experts and the personality, or none: `committed` is
+  // false when a file is no longer `expected`. The contents are in `library-staging/<run>/<sha256>`.
+  'library.commit': {
+    params: z.strictObject({
+      ...libraryStep, result: z.string(),
+      changes: z.array(z.strictObject({
+        path: id, expected: sha256.nullable(), staged: z.strictObject({ sha256, size: uint }).nullable(),
+      })).min(1),
+    }),
+    result: z.strictObject({ committed: z.boolean() }),
+  },
+  // The run asks the person about the personality, which no later task does again.
+  'soul.introduced': { params: empty, result: ack },
+  ...workerAutomationMethods,
+  // A to-do for the inbox of the computer that started the run. A step proposes one once.
+  'todos.propose': { params: z.strictObject({ toolUseId: id, title: z.string().min(1), summary: z.string().min(1) }), result: ack },
+  'taskLog.append': {
+    params: z.strictObject({
+      toolUseId: id, summary: z.string(),
+      category: z.enum(['translation', 'coding', 'research', 'writing', 'data-processing', 'file-management', 'communication', 'other']),
+      toolsUsed: z.array(z.string()), skillUsed: z.string().nullable(), agentUsed: z.string().nullable(), success: z.boolean(),
+    }),
+    result: ack,
+  },
 };
+
+/** Requests whose parameters hold the person's files: an error states none of them. */
+export const STORAGE_METHODS: ReadonlySet<string> = new Set<DaemonMethod>(['memory.commit', 'memory.touch', 'library.commit']);
 
 /** Notifications a worker sends to the daemon. */
 export const workerNotifications = {
@@ -414,8 +445,7 @@ export function parseWorkerParams(method: string, params: unknown): unknown {
   const parsed = schemas.params.safeParse(params ?? {});
   if (!parsed.success) {
     // Validation details can contain literal file data or paths.
-    const storage = method === 'memory.commit' || method === 'memory.touch';
-    throw new ProtocolError(`Invalid params for ${method}`, storage ? undefined : { cause: parsed.error });
+    throw new ProtocolError(`Invalid params for ${method}`, STORAGE_METHODS.has(method) ? undefined : { cause: parsed.error });
   }
   return parsed.data;
 }

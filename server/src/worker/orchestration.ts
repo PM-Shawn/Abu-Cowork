@@ -17,6 +17,7 @@ import { scanMemoryAt } from '../../../sidecar/src/shims/memdirScan';
 import { promptMemoryIndex } from '@/core/memdir/privateMemory';
 import { resolveProjectKey } from '@/core/memdir/projectKey';
 import { LEGACY_BUILTIN_MARKER, SKILL_SOURCE_MARKER, decodeSkillFile, SKILL_MANIFESTS } from './skillMount';
+import type { WorkerLibrary } from './hosts/workerLibraryTools';
 import { ENV_SKILLS_DIR, ENV_WORKSPACE, EnvPathNotFound, isEnvPath, withEnvSkillFiles, type EnvFiles } from './hosts/envFiles';
 
 function isMissing(error: unknown): boolean {
@@ -79,6 +80,8 @@ export interface WorkerOrchestrationInput {
   env: EnvFiles;
   locale: SupportedLocale;
   projectKey?: string;
+  /** This run asks the person about the personality; no later task asks again. */
+  introduceSoul(): Promise<void>;
 }
 
 // Present the merged mount as SkillLoader's source directories. Read the manifests
@@ -141,7 +144,7 @@ async function skillDiscoveryFiles(host: RuntimeHost, env: EnvFiles, projectKey?
 }
 
 /** Build the worker's routing and prompt resources for this task environment. */
-export async function createWorkerOrchestrationResources(input: WorkerOrchestrationInput): Promise<OrchestrationResources & { skills: SkillSourcePort }> {
+export async function createWorkerOrchestrationResources(input: WorkerOrchestrationInput): Promise<OrchestrationResources & { skills: SkillSourcePort; library: WorkerLibrary }> {
   const { host, conversation, env, locale } = input;
   const projectKey = resolveProjectKey(null, input.projectKey);
   const { homeDir } = host.directories;
@@ -159,9 +162,11 @@ export async function createWorkerOrchestrationResources(input: WorkerOrchestrat
       skill.filePath = path.posix.join(skill.skillDir, path.basename(skill.filePath));
     }
   });
-  await runtimeHostContext.run(skillHost, () => agents.discoverAgents());
+  const reloadExperts = () => runtimeHostContext.run(skillHost, () => agents.discoverAgents());
+  await reloadExperts();
   const rules = createRuleSource(homeDir, env);
   return {
+    library: { host: skillHost, reloadExperts: async () => { await reloadExperts(); } },
     skills: {
       fileReferenceRoot: ENV_SKILLS_DIR,
       ready: options => skills.ready(options),
@@ -181,7 +186,7 @@ export async function createWorkerOrchestrationResources(input: WorkerOrchestrat
     conversationReader: { getConversation: id => id === conversation.id ? conversation : undefined },
     workspaceReader: { getCurrentPath: () => ENV_WORKSPACE },
     getConversations: async () => [conversation],
-    setSoulInitialized: () => { throw new Error('A worker does not edit the personality settings'); },
+    setSoulInitialized: input.introduceSoul,
     loadSoul: async () => (await readOptional(path.join(homeDir, '.abu', 'SOUL.md'))).trim(),
     loadAllRules: workspace => loadAllRules(workspace, rules),
     loadMemoryIndex: async workspace => {

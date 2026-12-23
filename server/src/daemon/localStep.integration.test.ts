@@ -80,8 +80,8 @@ it('requires current consent and routes a device tool only to its own computer',
   const second = await openFileSession(store, { name: 'Laptop', registry });
   const received: string[] = [];
   for (const session of [first, second]) {
-    session.client.onDeviceRequest('localStep.run', async () => {
-      received.push(session.device.name);
+    session.client.onDeviceRequest('localStep.run', async ({ tool }) => {
+      received.push(tool === 'read_device_file' ? session.device.name : `${session.device.name}: ${tool}`);
       return { result: 'contents' };
     });
   }
@@ -101,6 +101,13 @@ it('requires current consent and routes a device tool only to its own computer',
       protocolVersion: 2, minServerProtocol: 2, capabilities: [] });
     expect(await invoke()).toMatchObject({ result: expect.stringContaining('Office') });
     expect(received).toEqual(['Office']);
+    for (const tool of ['save_team', 'manage_mcp_server']) {
+      expect(builtinDeviceTools(store, 'conversation-1', registry)).toContainEqual(expect.objectContaining({
+        name: tool, deviceId: first.device.deviceId, externalEffect: 'perCall', description: expect.stringContaining('(Office)'),
+      }));
+      await invokeLocalStep(store, registry, 'conversation-1', { ...params, tool, toolUseId: tool });
+      expect(received.pop()).toBe(`Office: ${tool}`);
+    }
     await vi.advanceTimersByTimeAsync(60_000);
     expect(await invoke()).toMatchObject({ deferred: true });
     await first.close();

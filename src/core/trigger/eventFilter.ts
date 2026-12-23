@@ -1,14 +1,35 @@
 import type { Trigger } from '@/types/trigger';
 
+/** `*` stands for any characters and `?` for one, in any letter case. The time grows with the two lengths multiplied. */
 export function matchGlob(str: string, pattern: string): boolean {
-  const regex = pattern
-    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-    .replace(/\*/g, '.*')
-    .replace(/\?/g, '.');
-  return new RegExp('^' + regex + '$', 'i').test(str);
+  const text = str.toLowerCase();
+  const glob = pattern.toLowerCase();
+  let at = 0;
+  let next = 0;
+  // The last `*` seen and where the text it stands for ends so far.
+  let star = -1;
+  let covered = 0;
+  while (at < text.length) {
+    if (glob[next] === '*') {
+      star = next++;
+      covered = at;
+    } else if (next < glob.length && (glob[next] === '?' || glob[next] === text[at])) {
+      next++;
+      at++;
+    } else if (star !== -1) {
+      next = star + 1;
+      at = ++covered;
+    } else return false;
+  }
+  while (glob[next] === '*') next++;
+  return next === glob.length;
 }
 
-export function matchesEventFilter(trigger: Trigger, data: unknown): boolean {
+/** `testPattern` runs the regular expression; the server gives one with a time limit. */
+export function matchesEventFilter(
+  trigger: Trigger, data: unknown,
+  testPattern = (pattern: string, text: string) => new RegExp(pattern).test(text),
+): boolean {
   const { filter } = trigger;
   if (filter.type === 'always') return true;
   const value = filter.field?.split('.').reduce<unknown>((current, key) =>
@@ -16,9 +37,9 @@ export function matchesEventFilter(trigger: Trigger, data: unknown): boolean {
   const text = value !== undefined ? String(value) : JSON.stringify(data);
   if (filter.type === 'keyword') return (filter.keywords ?? []).some(keyword => text.includes(keyword));
   try {
-    return new RegExp(filter.pattern ?? '').test(text);
+    return testPattern(filter.pattern ?? '', text);
   } catch {
-    console.warn(`[Trigger] Invalid regex: ${filter.pattern}`);
+    console.warn(`[Trigger] Invalid or too slow regex: ${filter.pattern}`);
     return false;
   }
 }

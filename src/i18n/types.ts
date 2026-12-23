@@ -5366,6 +5366,10 @@ export interface TranslationDict {
       pollIntervalLine: string;
       /** {endpoint} */
       httpEndpointLine: string;
+      /** For a trigger on the server: its address is copied on the automation page. */
+      httpEndpointOnPage: string;
+      /** A cloud task was given a folder outside its cloud folder. */
+      cloudFolderOnly: string;
       externalTriggerCmd: string;
       sampleMessage: string;
       capReadTools: string;
@@ -5839,6 +5843,12 @@ export interface TranslationDict {
       errTitleEmpty: string;
       /** Todo proposal placed in inbox. {title} */
       proposalAdded: string;
+    };
+    // skill_manage, save_agent and update_soul in a cloud task
+    library: {
+      skillsFromNextMessage: string;
+      /** The files kept changing while the tool ran, so nothing was written. */
+      conflict: string;
     };
     // tool_search
     toolSearch: {

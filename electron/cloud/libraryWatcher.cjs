@@ -271,6 +271,8 @@ function createLibraryWatcher(root) {
       }
     }
     for (const scope of ['memory', 'skills', 'agents']) walk(scope);
+    const soul = 'SOUL.md';
+    if (fs.lstatSync(withinLibrary(soul), { throwIfNoEntry: false })?.isFile()) result.push(digest(soul, guardParents(soul)));
     const projects = withinLibrary('projects');
     if (fs.lstatSync(projects, { throwIfNoEntry: false })?.isDirectory()) {
       for (const project of fs.readdirSync(projects, { withFileTypes: true })) {

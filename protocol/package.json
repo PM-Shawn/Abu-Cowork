@@ -11,7 +11,8 @@
     "./rpc": "./src/rpc.ts",
     "./tool-limits": "./src/toolLimits.ts",
     "./version": "./src/version.ts",
-    "./worker": "./src/worker.ts"
+    "./worker": "./src/worker.ts",
+    "./worker-automations": "./src/workerAutomations.ts"
   },
   "dependencies": {
     "unicode-case-folding": "2.1.0",

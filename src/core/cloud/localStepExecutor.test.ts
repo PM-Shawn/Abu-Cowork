@@ -1,6 +1,7 @@
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { openLocalStepRecords } from '../../../electron/cloud/localStepRecords.cjs';
-import { createLocalStepExecutor, digestLocalStepInput } from './localStepExecutor';
+import { registerBuiltinTools } from '@/core/tools/builtins';
+import { createLocalStepExecutor, digestLocalStepInput, executeDeviceTool } from './localStepExecutor';
 import request from '../../../protocol/fixtures/v1/localStep.run.request.json';
 import { readFileTool } from '@/core/tools/definitions/fileTools';
 import type { ToolFileAccess } from '@/core/tools/fileOperation';
@@ -9,6 +10,20 @@ let db: ReturnType<typeof openLocalStepRecords>;
 beforeEach(() => { db = openLocalStepRecords(':memory:'); });
 afterEach(() => db.close());
 const journal = { serverId: 'server', records: async (action: string, params: Record<string, unknown>) => db.dispatch(action, params) };
+
+it('asks on this computer before it saves a team or installs a server, and carries out no other builtin', async () => {
+  registerBuiltinTools();
+  const begin = vi.fn(async () => {});
+  const asked: string[] = [];
+  const run = (tool: string, input: Record<string, unknown>) => executeDeviceTool({ ...request.params, tool, input } as typeof request.params,
+    async text => { asked.push(text); return false; }, new AbortController().signal, begin);
+
+  await run('save_team', { name: 'Reports', leader: 'abu', members: [] });
+  await run('manage_mcp_server', { action: 'install', name: 'github' });
+  expect(asked).toEqual([expect.stringContaining('save_team (new expert team): Reports'), expect.stringContaining('manage_mcp_server (install): github')]);
+  for (const tool of ['save_agent', 'run_command', 'write_file']) await expect(run(tool, {})).rejects.toThrow('unavailable');
+  expect(begin).not.toHaveBeenCalled();
+});
 
 it('rejects a device file over 50 MiB before reading any content', async () => {
   const files = { exists: async () => true, stat: async () => ({ size: 50 * 1024 ** 2 + 1 }) };

@@ -36,9 +36,12 @@ import { applyFileOps } from './fileOps';
 import { registerRemoteMethods } from './remote';
 import { createUploads, registerUploadMethods, type Uploads } from './uploads';
 import { createTasks, markWriteBackPending, registerTaskMethods } from './workspaces';
-import { readWorkerSettings } from './workerSettings';
+import { registerTodoMethods } from './todoProposals';
+import { readTimezone, readWorkerSettings } from './workerSettings';
+import type { FileSource } from '@/types/trigger';
 import { AutomationService } from '../scheduler/timer';
-import { registerAutomationMethods } from '../scheduler/schedules';
+import { createConversationAutomations, type ConversationAutomations } from '../scheduler/conversationAutomations';
+import { createAutomationChecks, registerAutomationMethods } from '../scheduler/schedules';
 import { WebhookTls } from '../scheduler/tls';
 import { createWebhookHandler, createWebhookServer } from '../scheduler/webhooks';
 import { RpcFailure } from '../link/rpcFailure';
@@ -202,13 +205,15 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
     now: store.now,
   };
   const browser = createWebhookHandler({ ...webhooks, context: () => tls.context() });
+  const automationServices = (service: AutomationService) => ({
+    schedules: service.schedules, triggers: service.triggers, origin, sourcesChanged: () => service.sources.refresh(),
+    checkSource: (source: FileSource) => service.sources.check(source),
+    ensureCertificate: async () => { if (!options.webhookOrigin) await tls.ensureCertificate(); },
+  });
   function registerAutomations(link: LinkServices, service: AutomationService) {
-    registerAutomationMethods(link.router, {
-      schedules: service.schedules, triggers: service.triggers, origin, sourcesChanged: () => service.sources.refresh(),
-      checkSource: source => service.sources.check(source),
-      ensureCertificate: async () => { if (!options.webhookOrigin) await tls.ensureCertificate(); },
-    });
+    registerAutomationMethods(link.router, automationServices(service));
   }
+  let conversationAutomations: ConversationAutomations | undefined;
   const syncBrowserPermissions = async () => { await runs?.syncBrowserPermissions(); };
   const relogin = options.runs && driver ? new BrowserRelogin({
     store, logins: browserLogins, select: options.runs.connectorDriver, imageVersion: options.runs.imageVersion,
@@ -242,6 +247,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
       resumeHandoffs = registerHandoffMethods(started.router, store, service, started.events, async (id) => (await results.changes(id)).changes);
       registerRunMethods(started.router, () => runs);
       registerTaskMethods(started.router, createTasks(store, service, started.registry));
+      registerTodoMethods(started.router, store);
       for (const method of ['devices.remove', 'devices.removeOthers', 'devices.signOut'] as const) {
         started.router.onCommitted(method, syncBrowserPermissions);
       }
@@ -275,7 +281,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
     // A sign-in browser belongs to one sign-in; none survives a daemon stop.
     await removeLeftoverSignInBrowsers(options.dataDir, options.runs.connectorDriver, line => console.warn(line));
     runs = await RunService.start({
-      store, browserLogins, library: () => library, events: () => link.events, envDriver: driver, imageVersion: options.runs.imageVersion,
+      store, browserLogins, library: () => library, automations: () => conversationAutomations!, events: () => link.events, envDriver: driver, imageVersion: options.runs.imageVersion,
       // Environments, the parallel runs and reclaiming fit the memory the runtime has.
       cpus: availableParallelism(), totalMemoryBytes: driver.totalMemoryBytes,
       workerPath: options.runs.workerPath, resourceDir: options.runs.resourceDir,
@@ -288,6 +294,11 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
     runs.setUpdatePause(pauseDispatch || trialPending, pauseAtBoundary);
     resumeHandoffs!();
     automation = new AutomationService(store, runs, () => link.events);
+    const automationParts = automationServices(automation);
+    conversationAutomations = createConversationAutomations({
+      ...automationParts, checks: createAutomationChecks(store, automationParts),
+      timezone: () => readTimezone(store), changed: kind => link.events.publishEvent('automations.changed', null, { kind }),
+    });
     registerAutomations(link, automation);
     if (!trialPending) automation.start();
     if (localWebhook) {

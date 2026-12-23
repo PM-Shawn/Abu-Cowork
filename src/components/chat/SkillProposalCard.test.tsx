@@ -48,9 +48,10 @@ vi.mock('@/stores/skillDraftsStore', () => ({
   useSkillDraftsStore: (selector: (s: unknown) => unknown) => selector(draftsStoreState),
 }));
 
+let conversations: Record<string, { workspacePath?: string; messages: never[] }> = {};
 vi.mock('@/stores/chatStore', () => ({
   useChatStore: (selector: (s: unknown) => unknown) =>
-    selector({ conversations: {}, setToolCallNoticeCardAction: mockSetAction }),
+    selector({ conversations, setToolCallNoticeCardAction: mockSetAction }),
 }));
 
 vi.mock('@/stores/toastStore', () => ({
@@ -105,13 +106,13 @@ const SAMPLE_CARD: InteractiveNoticeCard = {
   },
 };
 
-function renderCard(overrides: { settledAction?: 'accepted' | 'rejected' | 'rejected-category' | 'deferred' } = {}) {
+function renderCard(overrides: { settledAction?: 'accepted' | 'rejected' | 'rejected-category' | 'deferred'; card?: InteractiveNoticeCard } = {}) {
   return render(
     <SkillProposalCard
       conversationId="conv-1"
       messageId="msg-1"
       toolCallId="tc-1"
-      card={SAMPLE_CARD}
+      card={overrides.card ?? SAMPLE_CARD}
       settledAction={overrides.settledAction}
     />,
   );
@@ -122,6 +123,7 @@ beforeEach(() => {
   mockAcceptDraft.mockReset().mockResolvedValue({ ok: true });
   mockRejectDraft.mockReset().mockResolvedValue({ ok: true });
   mockWriteMemory.mockReset().mockResolvedValue('memo.md');
+  conversations = {};
   // Reset drafts state to "live draft, store initialized" baseline.
   draftsStoreState.drafts = [{ skillName: 'weekly-digest' }];
   draftsStoreState.isLoading = false;
@@ -190,6 +192,16 @@ describe('SkillProposalCard · accept', () => {
     });
     expect(mockSetAction).toHaveBeenCalledWith('conv-1', 'msg-1', 'tc-1', 'accepted');
     expect(mockAddToast).not.toHaveBeenCalled();
+  });
+
+  it('answers a proposal of a cloud task in the folder the conversation has on this computer', async () => {
+    conversations = { 'conv-1': { workspacePath: '/Users/test/reports', messages: [] } };
+    const user = userEvent.setup();
+    renderCard({ card: { ...SAMPLE_CARD, skillProposal: { ...SAMPLE_CARD.skillProposal!, workspacePath: '/workspace' } } });
+
+    await user.click(screen.getByRole('button', { name: /^Accept$/ }));
+
+    await waitFor(() => expect(mockAcceptDraft).toHaveBeenCalledWith('weekly-digest', '/Users/test/reports'));
   });
 
   it('surfaces a toast and does NOT commit when acceptDraft returns ok:false', async () => {

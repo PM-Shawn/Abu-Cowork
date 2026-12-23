@@ -2,6 +2,7 @@ import { canonicalize } from 'json-canonicalize';
 import { methods, type events } from '@abu/protocol';
 import type { z } from 'zod';
 import { sha256Hex } from '@/core/session/turnUndoRecord';
+import { TOOL_NAMES } from '@/core/tools/toolNames';
 import { getI18n } from '@/i18n';
 import type { ToolResult } from '@/types';
 import { invokeCloud } from './bridge';
@@ -17,12 +18,17 @@ export function digestLocalStepInput(input: Params['input']): Promise<string> {
   return sha256Hex(new TextEncoder().encode(canonicalize(input)));
 }
 
+/** The builtin tools a cloud task may use on this computer. */
+const DEVICE_BUILTINS: ReadonlySet<string> = new Set([
+  'read_device_file', TOOL_NAMES.COMPUTER, TOOL_NAMES.SAVE_TEAM, TOOL_NAMES.MANAGE_MCP_SERVER,
+]);
+
 export const executeDeviceTool: Execute = async (params, confirm, signal, beforeExecution) => {
   const { executeAnyTool, getToolInventory } = await import('@/core/tools/registry');
   const { createAuthorizationScope, scopedAuthorizeWorkspace, disposeAuthorizationScope } = await import('@/core/tools/pathSafety');
   const name = params.tool === 'read_device_file' ? 'read_file' : params.tool;
   const tool = getToolInventory().find(entry => entry.name === name && entry.definition && !entry.unavailableReasons.length);
-  if (!tool || (tool.source.kind !== 'mcp' && params.tool !== 'read_device_file' && params.tool !== 'computer')) {
+  if (!tool || (tool.source.kind !== 'mcp' && !DEVICE_BUILTINS.has(params.tool))) {
     throw new Error('This tool is unavailable for a device step');
   }
   const scope = createAuthorizationScope();

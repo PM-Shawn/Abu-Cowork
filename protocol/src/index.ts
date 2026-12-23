@@ -11,3 +11,4 @@ export * from './uploadSpace.ts';
 export { handoffPayload } from './methods/handoff.ts';
 export { contextUsage, MIRROR_REQUEST_BYTES, MIRROR_CHUNK_BASE64_LENGTH, runFailureReason, type CompactionOutcome } from './methods/tasks.ts';
 export { TASK_PREFERENCE_KEYS, taskPreferences } from './methods/library.ts';
+export type { TodoProposal } from './methods/todos.ts';

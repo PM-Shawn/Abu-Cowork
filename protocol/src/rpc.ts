@@ -8,6 +8,7 @@ import { fileMethods } from './methods/files.ts';
 import { handoffEvents, handoffMethods } from './methods/handoff.ts';
 import { schedulerEvents, schedulerMethods } from './methods/scheduler.ts';
 import { adminEvents, adminMethods } from './methods/admin.ts';
+import { todoEvents, todoMethods } from './methods/todos.ts';
 import { futureMethods as futurePhaseMethods } from './methods/future.ts';
 
 type MethodSchemas = { params: z.ZodType; result: z.ZodType };
@@ -20,6 +21,7 @@ export const methods = {
   ...handoffMethods,
   ...schedulerMethods,
   ...adminMethods,
+  ...todoMethods,
 } satisfies Record<string, MethodSchemas>;
 
 export type RpcMethod = keyof typeof methods;
@@ -33,6 +35,7 @@ export const events = {
   ...handoffEvents,
   ...schedulerEvents,
   ...adminEvents,
+  ...todoEvents,
 } satisfies Record<string, z.ZodType>;
 
 export const ALPN = { session: 'abu/1', pair: 'abu-pair/1', bulk: 'abu-bulk/1', http: 'abu-http/1' } as const;
@@ -78,6 +81,7 @@ export const notificationMethods: ReadonlySet<string> = new Set<RpcMethod>(['ses
  */
 export const unkeptEvents: ReadonlySet<string> = new Set<keyof typeof events>([
   'conversation.output', 'conversation.usage', 'library.changed', 'settings.changed', 'device.remoteControlChanged',
+  'automations.changed', 'todos.changed',
 ]);
 
 const jsonrpc = z.literal('2.0');

@@ -52252,7 +52252,7 @@ var zhCN = {
     browserAction: "浏览器操作",
     browserReason: "将在你已登录的浏览器里执行操作（可能提交表单、点击按钮或运行脚本）。允许后，本次对话内的后续浏览器操作不再询问。",
     browserDenied: "浏览器操作需要确认，但当前没有可用的确认入口",
-    selfExtensionReason: "将新增或改写长期的角色或自动化状态（专家 / 专家团 / MCP 服务 / 人格设定 / 定时运行），它会影响后续对话或无人值守运行。",
+    selfExtensionReason: "将新增或改写长期的角色或自动化状态（技能 / 专家 / 专家团 / MCP 服务 / 人格设定 / 定时运行），它会影响后续对话或无人值守运行。",
     selfExtensionDenied: "修改长期角色或自动化状态需要确认，但当前没有可用的确认入口",
     selfExtensionSaveAgentNew: "新建专家",
     selfExtensionSaveAgentReplace: "覆盖已有专家",
@@ -53299,6 +53299,8 @@ var zhCN = {
       fileFilterLine: "文件过滤: {pattern}",
       pollIntervalLine: "轮询间隔: {seconds} 秒",
       httpEndpointLine: "HTTP 端点: POST {endpoint}",
+      httpEndpointOnPage: "HTTP 端点: 用户可以在自动化页面复制",
+      cloudFolderOnly: "Error: 云端任务只能使用自己云端文件夹里的位置，没有保存。需要使用其他文件夹时，用户可以在自动化页面创建。",
       externalTriggerCmd: "外部触发命令:",
       sampleMessage: "测试消息",
       capReadTools: "只读分析",
@@ -53597,6 +53599,10 @@ var zhCN = {
     todo: {
       errTitleEmpty: "标题不能为空，未创建提议。",
       proposalAdded: "已把「{title}」放进用户的收件箱，等待确认。"
+    },
+    library: {
+      skillsFromNextMessage: "这个云端任务从下一条消息开始使用更新后的技能。",
+      conflict: "这些文件同时在别处被修改，没有保存。请读取当前内容后再试一次。"
     },
     toolSearch: {
       noResults: '未找到匹配 "{query}" 的工具。请尝试其他关键词。',
@@ -57344,7 +57350,7 @@ The task was blocked by permissions at the "{mode}" tier: {list}. Raise the task
     browserAction: "Browser action",
     browserReason: "This acts inside your logged-in browser (it may submit forms, click buttons, or run scripts). Once allowed, later browser actions in this conversation will not ask again.",
     browserDenied: "Browser actions need confirmation, but no confirmation channel is available",
-    selfExtensionReason: "This adds or rewrites long-lived role or automation state (expert / expert team / MCP server / persona / scheduled run) that shapes later conversations or unattended runs.",
+    selfExtensionReason: "This adds or rewrites long-lived role or automation state (skill / expert / expert team / MCP server / persona / scheduled run) that shapes later conversations or unattended runs.",
     selfExtensionDenied: "Changing long-lived role or automation state needs confirmation, but no confirmation channel is available",
     selfExtensionSaveAgentNew: "new expert",
     selfExtensionSaveAgentReplace: "replaces your existing expert",
@@ -58391,6 +58397,8 @@ The task was blocked by permissions at the "{mode}" tier: {list}. Raise the task
       fileFilterLine: "File filter: {pattern}",
       pollIntervalLine: "Polling interval: {seconds}s",
       httpEndpointLine: "HTTP endpoint: POST {endpoint}",
+      httpEndpointOnPage: "HTTP endpoint: the user can copy it on the automation page",
+      cloudFolderOnly: "Error: a cloud task can only use folders inside its own cloud folder. Nothing was saved. For another folder, the user can create this on the automation page.",
       externalTriggerCmd: "External trigger command:",
       sampleMessage: "test message",
       capReadTools: "Read-only analysis",
@@ -58689,6 +58697,10 @@ The task was blocked by permissions at the "{mode}" tier: {list}. Raise the task
     todo: {
       errTitleEmpty: "Title cannot be empty; proposal not created.",
       proposalAdded: `Added "{title}" to the user's inbox, awaiting confirmation.`
+    },
+    library: {
+      skillsFromNextMessage: "This cloud task uses the updated skills from the next message on.",
+      conflict: "these files were being changed somewhere else at the same time, so nothing was saved. Read the current content, then try again."
     },
     toolSearch: {
       noResults: 'No tool matching "{query}" was found. Try different keywords.',

@@ -28,6 +28,7 @@ import { useChatStore } from '@/stores/chatStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useSkillDraftsStore } from '@/stores/skillDraftsStore';
 import { useToastStore } from '@/stores/toastStore';
+import { CLOUD_WORKSPACE } from '@/core/cloud/attachments';
 import { writeMemory } from '@/core/memdir/write';
 import { publicMemoryFilename } from '@/core/memdir/findMemory';
 import { cn } from '@/lib/utils';
@@ -55,6 +56,7 @@ export default function SkillProposalCard({
 }: Props) {
   const { t } = useI18n();
   const historical = useChatStore(state => state.conversations[conversationId]?.messages.find(message => message.id === messageId)?.inheritedFromBranch === true);
+  const conversationFolder = useChatStore(state => state.conversations[conversationId]?.workspacePath);
   const [expanded, setExpanded] = useState(false);
   const [processing, setProcessing] = useState(false);
   const addToast = useToastStore((s) => s.addToast);
@@ -144,8 +146,9 @@ export default function SkillProposalCard({
   // The global store can have drifted — e.g. user restarts Abu and reopens
   // this conversation; chatStore.setActiveConversation clears the workspace
   // if conv.workspacePath was never bound. Card-local workspace ensures
-  // accept / reject still succeed.
-  const cardWorkspace = proposal.workspacePath;
+  // accept / reject still succeed. A cloud task names the folder as it sees it;
+  // here that is the conversation's folder.
+  const cardWorkspace = proposal.workspacePath === CLOUD_WORKSPACE ? conversationFolder ?? undefined : proposal.workspacePath;
 
   const handleAccept = async () => {
     setProcessing(true);

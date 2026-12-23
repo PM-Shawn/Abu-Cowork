@@ -100,6 +100,16 @@ it('records filtered and debounced callbacks without creating conversations', as
   expect(fixture.store.db.prepare('SELECT count(*) AS count FROM conversations').get()?.count).toBe(1);
 });
 
+it('gives up on a pattern that takes too long and goes on serving', async () => {
+  fixture = await startRunFixture({ workerPath, scratch, answer: () => 'Ready' });
+  connect();
+  service.triggers.upsert({ ...trigger, filter: { type: 'regex', field: 'message', pattern: '(a+)+$' } });
+  // Without a limit this takes longer than any test: the time doubles with every letter.
+  service.dispatch(trigger.id, { message: `${'a'.repeat(60)}!` });
+  service.dispatch(trigger.id, { message: 'aaa' });
+  expect(service.triggers.require(trigger.id).runs.map(run => run.status)).toEqual(['running', 'filtered']);
+});
+
 it('refuses an event too large or too deeply nested for the prompt without a conversation, and tells the desktop', async () => {
   fixture = await startRunFixture({ workerPath, scratch, answer: () => 'Ready' });
   connect();

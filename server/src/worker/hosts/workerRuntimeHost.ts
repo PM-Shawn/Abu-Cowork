@@ -31,6 +31,7 @@ import { compactConversation } from '@/core/context/conversationCompaction';
 import { sanitizeLoadedLedgerMessages } from '@/core/session/loadedMessageSanitizer';
 import type { PermissionMode } from '@/core/permissions/permissionMode';
 import type { RunPermissionCeiling } from '@/core/permissions/runPermissionCeiling';
+import { resolveLabsFlag } from '@/core/labs/registry';
 import { getI18n } from '@/i18n';
 import type { SupportedLocale } from '@/i18n/types';
 import type { WorkerStartParams } from '@abu/protocol/worker';
@@ -58,6 +59,8 @@ import type { WorkerOutput } from './liveOutput';
 import type { createNodeSecretRedactor } from './nodeSecretRedactor';
 import { createEnvFiles, ENV_WORKSPACE } from './envFiles';
 import { createSavedResults } from './savedResults';
+import { currentLibraryDraft, runDraftCommand } from './libraryDraft';
+import type { WorkerLibrary } from './workerLibraryTools';
 import { createWorkerToolInvoker } from './workerToolInvoker';
 import { createSkillChecks } from './workerSkillChecks';
 import { createWorkerExperts } from './workerDelegation';
@@ -177,8 +180,11 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
     takeover: options.browserTakeover, expertWork, notifyFailure: error => options.log(error.message) });
   let experts: ReturnType<typeof createWorkerExperts>;
   let skills: SkillHost;
+  let library: WorkerLibrary;
   const tools = createWorkerToolInvoker({
     skills: () => skills,
+    library: () => library,
+    labsFlag: id => resolveLabsFlag(id, options.settings.reader.getSnapshot().labs ?? {}),
     ceiling: start.runPermissionCeiling, browserTools: browser?.tools,
     experts: () => experts,
     savedResults: createSavedResults(createConversationPaths(directories.appDataDir).resultsDir(conversationId)),
@@ -294,6 +300,8 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
       case 'native.invoke': {
         const args = record(params.args);
         if (params.cmd === 'memory_epoch' && args.forModel === true) return daemon.request('memory.epoch', {});
+        const draft = currentLibraryDraft();
+        if (draft) return runDraftCommand(draft, String(params.cmd), args);
         if (params.cmd === 'atomic_write_text') {
           if (typeof args.path !== 'string' || typeof args.content !== 'string') throw new Error('Invalid atomic write request');
           const target = await canonical(args.path);
@@ -410,11 +418,16 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
     openFileOperation: tools.openFileOperation,
   };
 
+  const orchestrationResources = (conversation: Conversation) => createWorkerOrchestrationResources({
+    host, conversation, env, locale: options.locale, projectKey: start.projectKey,
+    introduceSoul: async () => { await daemon.request('soul.introduced', {}); },
+  });
+
   /** `/compact`: adds the divider with the summary, or the divider of a failed one, as a computer does. */
   async function compactOnRequest(conversation: Conversation): Promise<CompactionOutcome> {
     const addMessage = (marker: Message) => notify('agent.delta', { runId, frames: [{ p: 'chat', m: 'addMessage', a: [conversationId, marker] }] });
     try {
-      const resources = await createWorkerOrchestrationResources({ host, conversation, env, locale: options.locale, projectKey: start.projectKey });
+      const resources = await orchestrationResources(conversation);
       const result = await compactConversation({
         conversation, settings: entrySettings,
         credentials: { apiKey: getActiveApiKey(entrySettings), baseUrl: getActiveProvider(entrySettings)?.baseUrl || undefined, forceOpenAiCompatible: false },
@@ -496,7 +509,8 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
         if (providerRequiresApiKey(entrySettings) && !getActiveApiKey(entrySettings)) throw new Error('Model credentials are required');
       }
       const userMessage = entry?.userMessage ?? start.message!;
-      const resources = await createWorkerOrchestrationResources({ host, conversation, env, locale: options.locale, projectKey: start.projectKey });
+      const resources = await orchestrationResources(conversation);
+      library = resources.library;
       const disabled = new Set(entrySettings.disabledSkills);
       skills = {
         source: resources.skills, conversationId,

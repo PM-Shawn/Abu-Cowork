@@ -4,7 +4,9 @@ import sharp from 'sharp';
 import { beforeAll, expect, it, vi } from 'vitest';
 import type { RuntimeHost } from '@/core/agent/runtimeHost';
 import { runtimeHostContext } from '../../../sidecar/src/runtimeHostContext';
-import { testDir } from '../testing/fixtures';
+import { LABS_TODOS_INBOX } from '@/core/labs/registry';
+import { builtinDeviceTools } from '../daemon/localStep';
+import { testDir, testStore } from '../testing/fixtures';
 import { createDaemonChannel } from './daemonChannel';
 import { registerBuiltinTools } from '@/core/tools/builtins';
 import { toolRegistry } from '@/core/tools/registry';
@@ -18,13 +20,14 @@ beforeAll(registerBuiltinTools);
 
 function worker(ceiling?: WorkerToolInvokerOptions['ceiling'], daemon: WorkerToolInvokerOptions['daemon'] = {
   request: async (): Promise<never> => { throw new Error('Unexpected request'); },
-}, savedResults = '/data/conversations/c/results') {
+}, savedResults = '/data/conversations/c/results', options: Partial<WorkerToolInvokerOptions> = {}) {
   return createWorkerToolInvoker({
     daemon, ceiling, env: createEnvFiles(daemon), savedResults: createSavedResults(savedResults), conversationId: 'c', runId: 'r',
     skills: () => { throw new Error('Unexpected activation'); },
     signal: new AbortController().signal, permissionMode: () => 'standard',
     experts: () => { throw new Error('Unexpected delegation'); }, deviceTools: [], serverTools: [], goalChanged: () => {},
     plan: () => { throw new Error('Unexpected plan'); },
+    library: () => { throw new Error('Unexpected library'); }, labsFlag: () => true, ...options,
   }).invoker;
 }
 
@@ -89,15 +92,23 @@ it('classifies exactly the registered builtins', () => {
 });
 
 it('offers every cloud builtin and no computer builtin', () => {
-  const names = worker().getAllTools().map(t => t.name);
-  const cloud = Object.entries(cloudToolPlacement).filter(([, value]) => value === 'cloud').map(([name]) => name);
-  expect(names.filter(name => !cloud.includes(name))).toEqual([]);
-  const pending = [
-    'manage_scheduled_task', 'manage_trigger',
-    'save_agent', 'save_team', 'skill_manage', 'test_skill_trigger', 'improve_skill_description', 'update_soul',
-    'create_todo', 'manage_mcp_server', 'log_task_completion',
-  ];
-  expect(cloud.filter(name => !names.includes(name)).sort()).toEqual(pending.sort());
+  const { store, dispose } = testStore();
+  try {
+    store.db.prepare(`INSERT INTO devices(id,public_key,name,type,platform,app_version,protocol_version,paired_at,last_seen_at)
+      VALUES('d','k','Office','desktop','darwin','1',2,1,1)`).run();
+    const deviceTools = builtinDeviceTools(store, 'c').filter(tool => tool.name !== 'read_device_file');
+    const names = worker(undefined, undefined, undefined, { deviceTools }).getAllTools().map(t => t.name);
+    const cloud = Object.entries(cloudToolPlacement).filter(([, value]) => value === 'cloud').map(([name]) => name);
+    expect(names.sort()).toEqual(cloud.sort());
+  } finally { dispose(); }
+});
+
+it('offers the to-do tool only while its experiment is on', async () => {
+  const labsFlag = vi.fn(() => false);
+  const invoker = worker(undefined, undefined, undefined, { labsFlag });
+  expect(invoker.getAllTools().some(tool => tool.name === 'create_todo')).toBe(false);
+  expect(await invoker.executeAnyTool('create_todo', { title: 'Call Ann' }, undefined, undefined, { toolCallId: 'call' })).toContain('Unknown tool');
+  expect(labsFlag).toHaveBeenCalledWith(LABS_TODOS_INBOX);
 });
 
 it.each(['use_skill', 'read_skill_file', 'skill_view', 'read_memory', 'recall', 'update_memory', 'web_search'])(

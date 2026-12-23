@@ -11,6 +11,7 @@ import { makePrivate } from '../../../electron/privateMemory.cjs';
 import { projectKey } from '@/core/memdir/projectKey';
 import { sanitizePath } from '@/core/memdir/legacyProjectKey';
 import { isPrivateFilename, memoryHash, memoryIdentity, memorySyncHash, privateContent, privateFilename } from '@/core/memdir/privateMemory';
+import { createLibraryCommits, type CommitOwner } from './libraryCommits';
 import { createLibraryProjects } from './libraryProjects';
 import { formatMemoryIndex, isMemoryType, MAX_MEMORY_FILES, MEMORY_INDEX_FILENAME, recordMemoryAccess } from '@/core/memdir/types';
 import { parseMemoryEntry } from '@/core/memdir/memoryEntry';
@@ -208,10 +209,20 @@ export function createLibrary(store: Store, transfers: TransferRegistry, publish
     await host.requireReady();
     projects.exchange(await host.projectAssignments(), []);
     if (saved === undefined) setSetting(store, 'projectMigrationPaths', JSON.stringify(paths));
+    commits.recover();
     scan();
     for (const [path, origin] of copied) projects.confirm(path, origin);
     copied.clear();
   }
+
+  const commits = createLibraryCommits(store, {
+    localPath, digest: digestFile,
+    register(path, sha256, size) {
+      record(path, sha256, size, localClock.tick(), null);
+      hashes.delete(path);
+    },
+    requireSpace: (directory, size) => transfers.requireSpace(directory, size),
+  });
 
   // A project deletion can yield while it verifies the old and new files. Other
   // requests must wait outside their SQLite transactions until the pair is complete.
@@ -233,6 +244,13 @@ export function createLibrary(store: Store, transfers: TransferRegistry, publish
   function notify() {
     const changed = cursor();
     if (changed) publish('library.changed', null, { cursor: changed });
+  }
+
+  function announced<T>(work: () => T): T {
+    const before = position();
+    const result = work();
+    if (position() !== before) notify();
+    return result;
   }
 
   function rebuildMemoryIndex(path: string) {
@@ -266,6 +284,34 @@ export function createLibrary(store: Store, transfers: TransferRegistry, publish
     const prior = new Map((all.all() as unknown as Entry[]).map(entry => [entry.path, entry]));
     const seen = new Set<string>();
     let changed = false;
+    function look(path: string) {
+      const file = join(root, path);
+      const st = lstatSync(file, { throwIfNoEntry: false });
+      if (!st?.isFile()) return;
+      if (st.size > MAX_LIBRARY_FILE_BYTES) {
+        prior.delete(path);
+        return;
+      }
+      const previous = hashes.get(path);
+      const current = previous && previous.ino === st.ino && previous.size === st.size
+        && previous.ctime === st.ctimeMs && previous.mtime === st.mtimeMs
+        ? previous : digestFile(file);
+      if (!current) {
+        prior.delete(path);
+        return;
+      }
+      hashes.set(path, { ctime: st.ctimeMs, mtime: st.mtimeMs, size: current.size, ino: st.ino, hash: current.hash });
+      seen.add(path);
+      if (prior.get(path)?.sha256 !== current.hash) {
+        const previous = prior.get(path);
+        const old = isNote(path) && previous?.sha256 ? projects.current(path) : undefined;
+        const touch = !!old?.syncHash && old.syncHash === observedVersion(path, current.hash).syncHash;
+        const hlc = touch || (!previous && isLegacyProjectFile(path)) ? clockOf(previous) : localClock.tick();
+        record(path, current.hash, current.size, hlc, null, touch);
+        if (!touch) changed = true;
+      } else if (isNote(path) && !projects.current(path)) projects.observe(path, observedVersion(path, current.hash));
+      prior.delete(path);
+    }
     function walk(prefix: string) {
       const directory = join(root, prefix);
       if (!lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) return;
@@ -273,35 +319,10 @@ export function createLibrary(store: Store, transfers: TransferRegistry, publish
         if (child.name.startsWith('.abu-sync-')) continue;
         const path = `${prefix}/${child.name}`;
         if (child.isDirectory()) walk(path);
-        if (!child.isFile() || !libraryCategory(path)) continue;
-        const file = join(root, path);
-        const st = lstatSync(file, { throwIfNoEntry: false });
-        if (!st?.isFile()) continue;
-        if (st.size > MAX_LIBRARY_FILE_BYTES) {
-          prior.delete(path);
-          continue;
-        }
-        const previous = hashes.get(path);
-        const current = previous && previous.ino === st.ino && previous.size === st.size
-          && previous.ctime === st.ctimeMs && previous.mtime === st.mtimeMs
-          ? previous : digestFile(file);
-        if (!current) {
-          prior.delete(path);
-          continue;
-        }
-        hashes.set(path, { ctime: st.ctimeMs, mtime: st.mtimeMs, size: current.size, ino: st.ino, hash: current.hash });
-        seen.add(path);
-        if (prior.get(path)?.sha256 !== current.hash) {
-          const previous = prior.get(path);
-          const old = isNote(path) && previous?.sha256 ? projects.current(path) : undefined;
-          const touch = !!old?.syncHash && old.syncHash === observedVersion(path, current.hash).syncHash;
-          const hlc = touch || (!previous && isLegacyProjectFile(path)) ? clockOf(previous) : localClock.tick();
-          record(path, current.hash, current.size, hlc, null, touch);
-          if (!touch) changed = true;
-        } else if (isNote(path) && !projects.current(path)) projects.observe(path, observedVersion(path, current.hash));
-        prior.delete(path);
+        if (child.isFile() && libraryCategory(path)) look(path);
       }
     }
+    look('SOUL.md');
     for (const category of ['memory', 'skills', 'agents']) walk(category);
     const projectDir = join(root, 'projects');
     if (lstatSync(projectDir, { throwIfNoEntry: false })?.isDirectory()) {
@@ -516,6 +537,13 @@ export function createLibrary(store: Store, transfers: TransferRegistry, publish
         if (!sha256 || !row?.sha256 || row.sha256 !== sha256) return [];
         return [{ path, sha256, hlc: clockOf(row), syncHash: projects.current(path)?.syncHash }];
       });
+    },
+    /** Both run within `exclusive`. */
+    commitResult: (runId: string, params: DaemonParams<'library.result'>) => announced(() => commits.result(runId, params)),
+    commitFiles(owner: CommitOwner, params: DaemonParams<'library.commit'>) {
+      // A file someone changed since the last look is recorded before the write replaces it.
+      scan();
+      return announced(() => commits.commit(owner, params));
     },
     epoch: () => String(modelEpoch),
     scanWhenIdle() { if (!busy) scan(); },

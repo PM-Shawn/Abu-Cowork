@@ -26,7 +26,11 @@ import type { EventLog } from '../link/events';
 import { RetryableRpcFailure, RpcFailure } from '../link/rpcFailure';
 import type { MethodRouter } from '../link/session';
 import { NotifyRouter, type NotificationRequest, type NotifyKind } from '../notify/router';
-import { getSetting } from '../store/settings';
+import { getSetting, setSetting } from '../store/settings';
+import { answerAutomationRequest, type ConversationAutomations } from '../scheduler/conversationAutomations';
+import type { DaemonParams } from '../worker/daemonChannel';
+import { appendTaskLog } from './taskLog';
+import { proposeTodo } from './todoProposals';
 import { workerProject } from './projectKey';
 import type { Library } from './library';
 import { searchConversations } from './conversationSearch';
@@ -84,6 +88,8 @@ export interface WorkerSettings {
 export interface RunServiceOptions {
   store: Store;
   library?: () => Library;
+  /** The scheduled tasks and triggers a conversation makes and changes. */
+  automations?: () => ConversationAutomations;
   browserLogins?: BrowserLogins;
   events: () => EventLog;
   envDriver: EnvDriver;
@@ -2661,6 +2667,46 @@ export class RunService {
           if (method === 'memory.touch') return library.touchMemory(key, params as Parameters<Library['touchMemory']>[1]);
           return library.commitMemory(key, params as Parameters<Library['commitMemory']>[1]);
         });
+      }
+      case 'library.result':
+      case 'library.commit': {
+        requireActiveAttempt();
+        if (!this.options.library) throw new Error('Library storage is unavailable');
+        const library = this.options.library();
+        return library.exclusive(() => {
+          requireActiveAttempt();
+          if (method === 'library.result') return library.commitResult(runId, params as DaemonParams<'library.result'>);
+          return library.commitFiles({ runId, conversationId, projectKey: this.memoryProject(conversationId).projectKey ?? null },
+            params as DaemonParams<'library.commit'>);
+        });
+      }
+      case 'soul.introduced':
+        requireActiveAttempt();
+        setSetting(this.store, 'soulIntroduced', 'true');
+        return { ok: true };
+      case 'automations.folder':
+      case 'automations.schedules':
+      case 'automations.triggers':
+      case 'automations.createSchedule':
+      case 'automations.createTrigger':
+      case 'automations.updateSchedule':
+      case 'automations.updateTrigger':
+      case 'automations.remove':
+      case 'automations.pause':
+        requireActiveAttempt();
+        if (!this.options.automations) throw new Error('Automations are unavailable');
+        return answerAutomationRequest(this.options.automations(), { conversationId, runId }, method, params);
+      case 'todos.propose': {
+        requireActiveAttempt();
+        const { toolUseId, title, summary } = params as DaemonParams<'todos.propose'>;
+        if (proposeTodo(this.store, { runId, conversationId, toolUseId, title, summary })) this.options.events().publishEvent('todos.changed', null, {});
+        return { ok: true };
+      }
+      case 'taskLog.append': {
+        requireActiveAttempt();
+        const { toolUseId, ...entry } = params as DaemonParams<'taskLog.append'>;
+        appendTaskLog(this.store, { ...entry, id: `${runId}:${toolUseId}` });
+        return { ok: true };
       }
       case 'memory.conversations':
         requireActiveAttempt();

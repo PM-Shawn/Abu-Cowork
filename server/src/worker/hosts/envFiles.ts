@@ -83,6 +83,11 @@ export function withEnvSkillFiles(nodeFiles: RuntimeHost['resourceFiles'], env: 
   return {
     exists: target => inEnvironment(target) ? env.kind(target).then(kind => kind !== null) : nodeFiles.exists(target),
     readTextFile: target => inEnvironment(target) ? env.read(target).then(decodeSkillFile) : nodeFiles.readTextFile(target),
+    // The bytes of a skill folder that is installed from the task folder.
+    readFile: async target => {
+      if (!inEnvironment(target)) throw new Error(`Only files of the task environment are read here: ${target}`);
+      return env.read(target);
+    },
     readDir: async target => inEnvironment(target) ? (await env.list(target)).map(entry => ({ name: entry.name,
       isFile: entry.kind === 'file', isDirectory: entry.kind === 'directory', isSymlink: entry.kind === 'symlink' })) : nodeFiles.readDir(target),
     stat: target => inEnvironment(target) ? stat(target) : nodeFiles.stat(target),

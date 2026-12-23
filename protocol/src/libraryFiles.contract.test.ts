@@ -20,6 +20,10 @@ describe('names every computer can hold', () => {
     expect(libraryCategory('projects/.migrating-p2_x/memory/secret.md')).toBeUndefined();
     expect(libraryCategory('projects/cloud_folder_42/skills/dev/SKILL.md')).toBe('skills');
   });
+  it('synchronizes the one personality file and no file of that name elsewhere', () => {
+    expect(libraryCategory('SOUL.md')).toBe('soul');
+    for (const path of ['soul.md', './SOUL.md', 'projects/p/SOUL.md', 'ABU.md']) expect(libraryCategory(path)).toBeUndefined();
+  });
   // The default macOS volume resolves all four spellings through the same directory entry.
   it.runIf(process.platform === 'darwin').each([
     ['σ.txt', 'ς.txt'], ['ß', 'ss'], ['İ', 'i\u0307'], ['Café', 'Cafe\u0301'],

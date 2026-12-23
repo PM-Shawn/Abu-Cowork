@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { classifySelfExtension } from './selfExtensionPolicy';
+import { classifySelfExtension, skillWriteAffectsAllTasks } from './selfExtensionPolicy';
 import { getI18n } from '@/i18n';
 
 describe('classifySelfExtension', () => {
@@ -100,5 +100,25 @@ describe('classifySelfExtension', () => {
       expect(t().selfExtensionSaveTeamNew).not.toBe(t().selfExtensionSaveTeamReplace);
       expect(t().selfExtensionSaveTeamNew).not.toBe(t().selfExtensionSaveAgentNew);
     });
+  });
+});
+
+describe('skillWriteAffectsAllTasks', () => {
+  it('names every write to the skills all tasks use', () => {
+    for (const action of ['create', 'patch', 'write_file', 'edit', 'delete', 'remove_file']) {
+      expect(skillWriteAffectsAllTasks({ action, name: 'notes' }, false)).toEqual({ summary: `skill_manage (${action}): notes` });
+      expect(skillWriteAffectsAllTasks({ action, name: 'notes' }, true)).toBeNull();
+    }
+  });
+
+  it('names an install with its source, in a project as well', () => {
+    const input = { action: 'install', source: 'https://skills.example/notes.zip', name: 'notes' };
+    for (const hasProject of [true, false]) {
+      expect(skillWriteAffectsAllTasks(input, hasProject)).toEqual({ summary: 'skill_manage (install): https://skills.example/notes.zip' });
+    }
+  });
+
+  it('still names a call that states no skill', () => {
+    expect(skillWriteAffectsAllTasks({}, false)).toEqual({ summary: 'skill_manage ()' });
   });
 });

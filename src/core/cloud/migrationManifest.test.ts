@@ -27,9 +27,9 @@ const scope = {
 
 describe('migration manifest and settings', () => {
   it('counts global and project memory, skills, agents, models, connectors and website permissions', () => {
-    const manifest = buildMigrationManifest(scope);
+    const manifest = buildMigrationManifest({ ...scope, files: [...scope.files, { path: 'SOUL.md', size: 4, sha256: 'd'.repeat(64) }] });
     expect(manifest.counts).toEqual({ memory: 2, skillsAndAgents: 3, providers: 2, connectors: 1, sitePermissions: 1 });
-    expect(manifest.files.map(file => file.path)).toEqual(scope.files.map(file => file.path));
+    expect(manifest.files.map(file => file.path)).toEqual([...scope.files.map(file => file.path), 'SOUL.md']);
     expect(Object.keys(manifest.counts)).not.toContain('channels');
   });
 
@@ -112,8 +112,10 @@ describe('migration manifest and settings', () => {
     const preferences = readTaskPreferences(settings);
     expect(Object.keys(preferences).sort()).toEqual([
       'activeModel', 'browserPermissionConfigV2', 'contextWindowSize', 'disabledAgents', 'disabledSkills', 'imageService', 'labs', 'language', 'maxOutputTokens',
-      'permissionMode', 'safety', 'soul', 'soulInitialized',
+      'permissionMode', 'safety', 'soul', 'soulInitialized', 'timezone',
     ]);
+    expect(preferences.timezone).toBe(Intl.DateTimeFormat().resolvedOptions().timeZone);
+    expect(readTaskPreferences(settings, ['images'])).not.toHaveProperty('timezone');
     expect(preferences).toMatchObject({ language: 'en-US', maxOutputTokens: 4096, soul: { proactivity: settings.soul.proactivity } });
     expect(readTaskPreferences({ ...settings, agentMaxTurns: 30 })).toMatchObject({ agentMaxTurns: 30 });
   });

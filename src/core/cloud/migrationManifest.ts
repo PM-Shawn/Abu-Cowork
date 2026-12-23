@@ -76,22 +76,33 @@ export function readTaskPreferences(settings: SettingsState, capabilities: reado
     soulInitialized: settings.soulInitialized,
     safety: settings.safety,
     ...(capabilities.includes('images') && { imageService: { defaultId, watermark } }),
+    ...(capabilities.includes('conversationTools') && { timezone: Intl.DateTimeFormat().resolvedOptions().timeZone }),
   })) as Preferences;
 }
 
-export function fileCategory(path: string): 'memory' | 'skills' | 'agents' {
+/** Abu's personality, one file beside the folders of the library. */
+const SOUL_FILE = 'SOUL.md';
+
+export function fileCategory(path: string): 'memory' | 'skills' | 'agents' | 'soul' {
+  if (path === SOUL_FILE) return 'soul';
   const parts = path.split('/');
   const category = parts[0] === 'projects' ? parts[2] : parts[0];
   if (category !== 'memory' && category !== 'skills' && category !== 'agents') throw new Error('Invalid library category');
   return category;
 }
 
+/** The files a server takes: the personality goes only to one that keeps it. */
+function filesTaken<T extends { path: string }>(files: T[], takesSoul: boolean): T[] {
+  return takesSoul ? files : files.filter(({ path }) => path !== SOUL_FILE);
+}
+
 export function buildMigrationManifest(sources: MigrationSources) {
-  const memory = sources.files.filter(file => fileCategory(file.path) === 'memory').length;
+  const categories = sources.files.map(file => fileCategory(file.path));
   return {
     ...sources,
     counts: {
-      memory, skillsAndAgents: sources.files.length - memory,
+      memory: categories.filter(category => category === 'memory').length,
+      skillsAndAgents: categories.filter(category => category === 'skills' || category === 'agents').length,
       providers: sources.providers.length, connectors: sources.connectors.length,
       sitePermissions: Object.keys(sources.sitePermissions).length,
     },
@@ -264,7 +275,7 @@ export async function confirmMigration(connection: CloudConnection, sources: Mig
     await invokeCloud('library.apply', { projects, folders: [], ...pairing });
   }
   const allowed = projectFilter(sources.projects ?? [], assignments ?? []);
-  const files = sources.files.filter(file => allowed(file.path));
+  const files = filesTaken(sources.files, !!hello.capabilities?.includes('conversationTools')).filter(file => allowed(file.path));
   if (sources.projects?.some(item => !allowed('projects/' + item.key + '/'))) {
     const snapshot = await invokeCloud<Pick<MigrationSources, 'files' | 'projects'>>('library.snapshot');
     const current = projectFilter(snapshot.projects ?? [], assignments ?? []);
@@ -393,6 +404,14 @@ function modelSettings(state: SettingsState) {
   ]);
 }
 
+/** Reads the project's skills and drafts again; the folders of all tasks have a watcher (`registryWatcher.ts`). */
+async function showProjectSkills(): Promise<void> {
+  const [{ useDiscoveryStore }, { useSkillDraftsStore }] = await Promise.all([
+    import('@/stores/discoveryStore'), import('@/stores/skillDraftsStore'),
+  ]);
+  await Promise.all([useDiscoveryStore.getState().refresh(), useSkillDraftsStore.getState().refresh()]);
+}
+
 export function installDesktopLibrarySync(connection: CloudConnection): () => Promise<void> {
   const installed = desktopSync.get(connection);
   if (installed) return installed.stop;
@@ -404,6 +423,7 @@ export function installDesktopLibrarySync(connection: CloudConnection): () => Pr
   let lastHello: HelloResult | null = null;
   let cached: { key: string; stored: MigrationState } | undefined;
   let removing: string | undefined;
+  let projectSkillsChanged = false;
   const editedCredentials = new Set<string>();
   const localState = (server: PairedServer) => {
     const key = stateKey(server);
@@ -495,7 +515,13 @@ export function installDesktopLibrarySync(connection: CloudConnection): () => Pr
         return bytes;
       };
       const library = createLibrarySync(server.deviceId, Date.now, {
-        snapshot: offset => invokeCloud<LibrarySnapshot>('library.snapshot', { offset }),
+        async snapshot(offset) {
+          const snapshot = await invokeCloud<LibrarySnapshot>('library.snapshot', { offset });
+          // Offline, a personality the server already holds stays in the list: leaving it out would delete it there.
+          const takesSoul = connection.connectionClock()?.hello.capabilities?.includes('conversationTools')
+            ?? stored.library.files.some(({ path }) => path === SOUL_FILE);
+          return { ...snapshot, files: filesTaken(snapshot.files, takesSoul) };
+        },
         async exchange(projects, origins) {
           const result = await connection.call('library.push', { changes: [], projects, origins, clientRequestId: requestId() });
           if (!result.projects || !result.confirmed) throw new Error('Missing project decisions');
@@ -507,11 +533,14 @@ export function installDesktopLibrarySync(connection: CloudConnection): () => Pr
         remember: versions => invokeCloud<void>('library.apply', { versions, serverId: server.serverId, deviceId: server.deviceId }),
         download,
         async apply(change, header, expectedSha256, content) {
+          projectSkillsChanged ||= change.path.startsWith('projects/') && fileCategory(change.path) === 'skills';
           if (change.deleted) {
             return invokeCloud<boolean>('library.apply', { path: change.path, bytes: null, expectedSha256 });
           }
           const bytes = content ?? await download(change, header);
-          return invokeCloud<boolean>('library.apply', { path: change.path, bytes, sha256: change.sha256, expectedSha256 });
+          const applied = await invokeCloud<boolean>('library.apply', { path: change.path, bytes, sha256: change.sha256, expectedSha256 });
+          if (applied && change.path === SOUL_FILE && change.size) useSettingsStore.getState().setSoulInitialized(true);
+          return applied;
         },
         rebuildMemoryIndex: rebuildMemoryIndexAt,
         upload: file => uploadLibraryFile(connection, file),
@@ -531,6 +560,10 @@ export function installDesktopLibrarySync(connection: CloudConnection): () => Pr
       pullRequested = false;
       if (settingsChanged || reconnected || settingsPullRequested) await synchronizeSettings(server, stored, hello, correction, save);
       await library.synchronize(reconnected ? Date.now() + correction : undefined, hello.dataEpoch, pull);
+      if (projectSkillsChanged) {
+        projectSkillsChanged = false;
+        await showProjectSkills();
+      }
       lastHello = hello;
     }
   }

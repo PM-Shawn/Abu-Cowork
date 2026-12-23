@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { isCloudSendUnfinished, locallyWritable, subscribeToHandoffs } from '@/core/cloud/localDispatchHandoff';
 import { holdConversationStarts, type StartHold } from '@/core/agent/conversationStartHold';
 import { planRedoRestore, restoreForRedo } from '@/core/session/redoRestore';
 import { forgetTurns } from '@/core/session/turnChanges';
@@ -6,11 +7,24 @@ import type { TurnUndoOptions, TurnUndoPlan } from '@/core/session/turnUndo';
 import { mayWrite } from '@/hooks/useTurnChanges';
 import { format, useI18n } from '@/i18n';
 import { useChatStore } from '@/stores/chatStore';
+import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { useToastStore } from '@/stores/toastStore';
 import { redoScope } from '@/utils/rewindImpact';
 import RedoTurnDialog, { type RedoEntry } from './RedoTurnDialog';
 
 export type RedoOutcome = 'started' | 'cancelled' | 'stopped';
+
+export function canRedoConversation(id: string): boolean {
+  const state = useChatStore.getState();
+  return locallyWritable(id, state.conversations[id], state.conversationIndex[id]);
+}
+
+export function useCanRedoConversation(id?: string): boolean {
+  const writable = useChatStore(state => !id || locallyWritable(id, state.conversations[id], state.conversationIndex[id]));
+  const available = useSyncExternalStore(subscribeToHandoffs, () => !id || canRedoConversation(id));
+  const sending = useCloudTaskStore(state => !!id && isCloudSendUnfinished(id, state));
+  return writable && available && !sending;
+}
 
 export interface RedoRequest {
   conversationId: string;
@@ -96,10 +110,11 @@ export function useRedoTurn(): { redo: (request: RedoRequest) => Promise<RedoOut
   const redo = useCallback(async (request: RedoRequest): Promise<RedoOutcome> => {
     const { conversationId } = request;
     const conversation = () => useChatStore.getState().conversations[conversationId];
+    if (!canRedoConversation(conversationId)) return 'cancelled';
     const isRunning = () => conversation()?.status === 'running';
     const options: TurnUndoOptions = {
-      authorize: (path) => mayWrite(conversationId, path),
-      isConversationPresent: () => Boolean(conversation()),
+      authorize: async path => canRedoConversation(conversationId) && await mayWrite(conversationId, path) && canRedoConversation(conversationId),
+      isConversationPresent: () => Boolean(conversation() && canRedoConversation(conversationId)),
     };
     const { loopIds, laterTurnsCount } = redoScope(conversation()?.messages ?? [], request.cutMessageId);
     // Read before the plan: the plan waits for a turn that has just ended, and a run that starts
@@ -132,6 +147,7 @@ export function useRedoTurn(): { redo: (request: RedoRequest) => Promise<RedoOut
       const stillRedoable = mounted.current
         && !(isRunning() && !ranWhenAsked)
         && current !== undefined
+        && canRedoConversation(conversationId)
         && [...request.messageIds, request.cutMessageId].every((id) => current.messages.some((m) => m.id === id))
         && redoScope(current.messages, request.cutMessageId).laterTurnsCount === laterTurnsCount
         && request.canProceed();
@@ -152,7 +168,9 @@ export function useRedoTurn(): { redo: (request: RedoRequest) => Promise<RedoOut
         if (!conversation()) return 'cancelled';
       }
 
+      if (!conversation() || !canRedoConversation(conversationId)) return 'cancelled';
       request.onCommit?.();
+      if (!canRedoConversation(conversationId)) return 'cancelled';
       useChatStore.getState().deleteMessagesFrom(conversationId, request.cutMessageId);
       // The records of the deleted turns go in the conversation's queue, ahead of the new turn's own work.
       void forgetTurns(conversationId, loopIds);

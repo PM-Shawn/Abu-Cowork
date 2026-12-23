@@ -1,5 +1,33 @@
 import { getSetting } from '../store/settings';
 import type { Store } from '../store/store';
+import type { HandoffTurn, RunRow } from './runs';
+import { HANDOFF_QUEUE_PREFIX } from './handoff';
+
+export function handoffQueue(store: Store, id: string): HandoffTurn[] {
+  const row = store.db.prepare('SELECT value FROM settings WHERE key=?').get(HANDOFF_QUEUE_PREFIX + id);
+  return row ? JSON.parse(String(row.value)) as HandoffTurn[] : [];
+}
+
+export function queuedInputsFor(store: Store, id: string) {
+  const turns = handoffQueue(store, id).filter(turn => !turn.hidden && !turn.claim);
+  if (!turns.length) return [];
+  const active = activeConversationRun(store, id);
+  return turns.map(({ id, text, timestamp, steerRun, paused, mayHaveRun }) =>
+    ({ id, text, timestamp, ...(paused && { paused }), ...(mayHaveRun && { mayHaveRun }),
+      ...(steerRun && steerRun === active?.id ? { delivery: 'steer' as const } : {}) }));
+}
+
+export function runInputId(store: Store, runId: string): string | undefined {
+  const row = store.db.prepare("SELECT json_extract(value, '$') AS input FROM settings WHERE key=?").get('input:run:' + runId);
+  return typeof row?.input === 'string' ? row.input : undefined;
+}
+
+export const ACTIVE_STATES = "('queued', 'running', 'waiting')";
+
+export function activeConversationRun(store: Store, conversationId: string): RunRow | undefined {
+  return store.db.prepare(`SELECT * FROM runs WHERE conversation_id = ? AND state IN ${ACTIVE_STATES}`)
+    .get(conversationId) as unknown as RunRow | undefined;
+}
 
 // One queue for the whole server (tech plan §14): runs start in `enqueued_seq` order
 // while a slot is free. Only a run whose worker is executing takes a slot; a run that

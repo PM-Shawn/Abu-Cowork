@@ -14,7 +14,7 @@ export interface ModelCall {
 }
 
 /** Text, tool calls, or an HTTP error status the provider answers with. */
-export type ModelAnswer = string | { calls: Array<{ id: string; name: string; input: unknown }> } | { status: number };
+export type ModelAnswer = string | { calls: Array<{ id: string; name: string; input: unknown }> } | { status: number; message?: string };
 
 export interface FakeModel {
   baseUrl: string;
@@ -64,7 +64,7 @@ export async function startFakeModel(
     const result = await answer(call, calls.length - 1);
     if (typeof result === 'object' && 'status' in result) {
       response.writeHead(result.status, { 'content-type': 'application/json' });
-      response.end(JSON.stringify({ error: { message: `Test provider error ${result.status}`, type: 'invalid_request_error' } }));
+      response.end(JSON.stringify({ error: { message: result.message ?? `Test provider error ${result.status}`, type: 'invalid_request_error' } }));
       return;
     }
     const frame = (delta: unknown, finish: string | null) => `data: ${JSON.stringify({

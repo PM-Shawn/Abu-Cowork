@@ -52,7 +52,7 @@ function waitForItem(waitingFor: CloudWaitingFor, pendingDetail: Record<string, 
 function show() {
   render(<DesignSystemProvider>
     <TextField data-chat-composer="" aria-label="Composer" />
-    <CloudTaskStatus conversationId="local" onRunHere={vi.fn()} />
+    <CloudTaskStatus conversationId="local" />
   </DesignSystemProvider>);
   passSettleInterval();
 }
@@ -101,7 +101,7 @@ describe('cloud conversation waits', () => {
     state().setConversations(items, connected);
     render(<DesignSystemProvider>
       <CloudNeedsActionSection activeConversationId="local" onSelect={vi.fn()} />
-      <CloudTaskStatus conversationId="local" onRunHere={vi.fn()} />
+      <CloudTaskStatus conversationId="local" />
     </DesignSystemProvider>);
     expect(card()).toHaveTextContent('ls');
     expect(button('拒绝')).toHaveFocus();
@@ -455,7 +455,7 @@ describe('cloud conversation waits', () => {
     [true, '↑↓ 移动 · Enter 选中或取消 · Tab 移到「提交」后按 Enter'],
   ] as const)('explains cloud keys for multiSelect=%s', (multiSelect, keys) => {
     waitForItem('question', { payload: { questions: [{ ...question, multiSelect }] } });
-    render(<CloudTaskStatus conversationId="local" onRunHere={vi.fn()} composerAnswerRef={{ current: null }} />,
+    render(<CloudTaskStatus conversationId="local" composerAnswerRef={{ current: null }} />,
       { wrapper: DesignSystemProvider });
     expect(screen.getByText(/^↑↓/)).toHaveTextContent(keys + ' · 也可直接在下方输入并发送');
   });
@@ -545,7 +545,7 @@ describe('cloud conversation waits', () => {
     const announce = vi.fn();
     render(<DesignSystemProvider>
       <TextField data-chat-composer="" defaultValue="draft" />
-      <CloudTaskStatus conversationId="local" onRunHere={vi.fn()} onArrivedWithoutFocus={announce} />
+      <CloudTaskStatus conversationId="local" onArrivedWithoutFocus={announce} />
     </DesignSystemProvider>);
     const field = screen.getByRole('textbox');
     noteComposerDraft(screen, true);

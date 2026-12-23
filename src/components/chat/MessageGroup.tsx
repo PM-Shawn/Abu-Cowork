@@ -34,7 +34,7 @@ import { useI18n, format } from '@/i18n';
 import zhCN from '@/i18n/locales/zh-CN';
 import enUS from '@/i18n/locales/en-US';
 import { MessageErrorBoundary } from '@/components/common/ErrorBoundary';
-import { useRedoTurn } from './redoTurn';
+import { useCanRedoConversation, useRedoTurn } from './redoTurn';
 import { retryTurn } from './retryTurn';
 import { useTaskExecutionStore } from '@/stores/taskExecutionStore';
 import { useBatchProgressStore } from '@/stores/batchProgressStore';
@@ -70,9 +70,11 @@ import {
 } from './batchProgressViewModel';
 
 interface MessageGroupProps {
+  failure?: React.ReactNode;
   readOnly?: boolean;
   cloudConversation?: boolean;
   cloudWaiting?: boolean;
+  cloudRunning?: boolean;
   conversationId: string;
   messages: Message[];
   isLastGroup?: boolean;
@@ -568,7 +570,7 @@ export function streamingTurnHasRenderableContent(msg: Message | undefined): boo
  * User messages render standalone, assistant messages share one avatar.
  * Renders text → merged tool steps, with consecutive tool-only turns combined.
  */
-export default function MessageGroup({ conversationId, messages, readOnly, cloudConversation, cloudWaiting, isLastGroup: isLastGroupProp = false, isLastGroupOfLoop = false, highlightMessageId = null, expandedCompactIds, onToggleCompactSummary }: MessageGroupProps) {
+export default function MessageGroup({ conversationId, messages, failure, readOnly, cloudConversation, cloudWaiting, cloudRunning, isLastGroup: isLastGroupProp = false, isLastGroupOfLoop = false, highlightMessageId = null, expandedCompactIds, onToggleCompactSummary }: MessageGroupProps) {
   const { t } = useI18n();
   // The run's own request leads the group. A user message later in the group
   // was steered into the run and is a 'user' segment at its step, so it is
@@ -576,6 +578,7 @@ export default function MessageGroup({ conversationId, messages, readOnly, cloud
   const userMsg = messages[0]?.role === 'user' ? messages[0] : undefined;
   const assistantMsgs = messages.filter((m) => m.role === 'assistant');
   const activeConv = useActiveConversation();
+  const writable = useCanRedoConversation(conversationId);
   const activeConversationId = activeConv?.id ?? null;
   const teamLeader = useConversationTeamLeader(conversationId);
   const agentStatus = useChatStore((s) => getConversationAgentState(s.agentStates, activeConversationId).status);
@@ -1124,7 +1127,7 @@ export default function MessageGroup({ conversationId, messages, readOnly, cloud
     if (seg.kind === 'user') {
       return (
         <MessageErrorBoundary key={`user-mid-${seg.message.id}`}>
-          <MessageBubble message={seg.message} readOnly={readOnly} />
+          <MessageBubble message={seg.message} readOnly={readOnly} cloudRunning={cloudRunning} />
         </MessageErrorBoundary>
       );
     }
@@ -1253,7 +1256,7 @@ export default function MessageGroup({ conversationId, messages, readOnly, cloud
           .filter((tc) => tc.name === TOOL_NAMES.ASK_USER_QUESTION && tc.userQuestionAnswers)
       : [];
     // The retry is a redo of the turn: like the other redo entries it waits until the conversation is at rest.
-    const onRetry = !readOnly && seg.isLastGroup && hasError && !isStreaming && activeConv?.status !== 'running' ? handleRetry : undefined;
+    const onRetry = !readOnly && writable && seg.isLastGroup && hasError && !isStreaming && activeConv?.status !== 'running' ? handleRetry : undefined;
 
     return (
       <div key={`steps-${segIdx}`}>
@@ -1308,7 +1311,7 @@ export default function MessageGroup({ conversationId, messages, readOnly, cloud
       )}
     >
       {/* User message renders standalone */}
-      {userMsg && <MessageErrorBoundary><MessageBubble message={userMsg} readOnly={readOnly} /></MessageErrorBoundary>}
+      {userMsg && <MessageErrorBoundary><MessageBubble message={userMsg} readOnly={readOnly} cloudRunning={cloudRunning} failure={failure} /></MessageErrorBoundary>}
 
       {/* Multiple assistant messages grouped with single avatar */}
       {(assistantMsgs.length > 0 || isStopped || userMsg?.imageEditRequest) && (
@@ -1590,7 +1593,7 @@ export default function MessageGroup({ conversationId, messages, readOnly, cloud
             )}
 
             {/* Actions - use lastAssistantMsg for regenerate/delete */}
-            {!isStreaming && (!isLastGroupProp || activeConv?.status !== 'running') && lastAssistantMsg && (
+            {!isStreaming && (!isLastGroupProp || (!cloudRunning && activeConv?.status !== 'running')) && lastAssistantMsg && (
               <div className="mt-2">
                 <MessageBubble message={lastAssistantMsg} hideAvatar={true} actionsOnly={true} readOnly={readOnly} />
               </div>

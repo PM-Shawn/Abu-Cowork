@@ -18,6 +18,7 @@ export type CloudTakeoverEvent =
   | { type: 'error'; transferId: string; message: string };
 
 export type CloudAction =
+  | keyof typeof import('./pendingOps').pendingRequests
   | 'localStep.lookup' | 'localStep.begin' | 'localStep.complete'
   | 'interruptions.list' | 'interruptions.dismiss' | 'mirror.watch'
   | 'device.describe' | 'server.get' | 'server.forget' | 'pair.register'

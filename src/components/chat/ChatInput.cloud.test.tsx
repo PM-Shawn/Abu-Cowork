@@ -103,7 +103,7 @@ describe('ChatInput cloud workspace bar', () => {
     expect(hostMock).not.toHaveBeenCalledWith('upload.prepare', expect.anything());
   });
 
-  it('keeps the draft local on request and sends directly with Enter despite a local connector', async () => {
+  it('sends directly with Enter without a permission or connector reminder', async () => {
     vi.stubGlobal('__ABU_SHELL__', { cloud: vi.fn() });
     useRunLocationStore.setState({ lastRunLocation: 'cloud' });
     useSettingsStore.setState({ permissionMode: 'standard' });
@@ -115,18 +115,12 @@ describe('ChatInput cloud workspace bar', () => {
       renderComposer(<ChatInput variant="welcome" onSend={onSend} />, connection);
       const field = screen.getByRole('textbox');
       fireEvent.change(field, { target: { value: 'draft' } });
-      const smart = screen.getByRole('button', { name: '改为替我审批' });
-      smart.focus();
-      fireEvent.click(smart);
-      expect(field).toHaveFocus();
-      expect(useChatStore.getState().pendingPermissionMode).toBe('smart');
+      expect(screen.queryByRole('button', { name: '改为替我审批' })).toBeNull();
       expect(useSettingsStore.getState().permissionMode).toBe('standard');
-      fireEvent.click(screen.getByRole('button', { name: '改用这台电脑' }));
+      expect(screen.queryByRole('button', { name: '改用这台电脑' })).toBeNull();
       expect(onSend).not.toHaveBeenCalled();
       expect(field).toHaveValue('draft');
-      fireEvent.click(screen.getByRole('combobox', { name: '在哪里运行' }));
-      fireEvent.click(await screen.findByRole('option', { name: '云端' }));
-      expect(await screen.findByText(/只能在这台电脑上用/)).toBeVisible();
+      expect(screen.queryByText(/只能在这台电脑上用/)).toBeNull();
       expect(screen.getByRole('button', { name: /发送/ })).toBeEnabled();
       fireEvent.keyDown(field, { key: 'Enter', code: 'Enter' });
       await waitFor(() => expect(onSend).toHaveBeenCalledOnce());
@@ -189,10 +183,8 @@ describe('ChatInput cloud workspace bar', () => {
     const noSpace = await screen.findByTestId('cloud-no-space-notice');
     expect(noSpace).toHaveTextContent('24.0 MB');
     expect(noSpace).toHaveTextContent('5.0 MB');
-    // The estimate uses the speed measured to this server before: 20 MB at 4 MB/s.
-    expect(screen.getByText(/预计时间/)).toHaveTextContent('约 5 秒');
-    // The preview keeps nothing for the main process to resume.
-    expect(hostMock.mock.calls.map(([action]) => action).sort()).toEqual(['upload.scan', 'upload.speed']);
+    expect(screen.queryByText(/预计时间/)).toBeNull();
+    expect(hostMock.mock.calls.map(([action]) => action)).toEqual(['upload.scan']);
 
     // Type a message and verify Send is disabled and does not fire onSend.
     const textbox = screen.getByRole('textbox');

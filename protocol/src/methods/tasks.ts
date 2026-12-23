@@ -5,7 +5,15 @@ import { filePath } from './files.ts';
 
 export const permissionMode = z.enum(['standard', 'smart', 'autonomous']);
 export const taskOrigin = z.strictObject({ deviceId: id, path: z.string().min(1).optional() });
-export const handoffQueuedInput = z.strictObject({ id, text: z.string().min(1), timestamp: uint });
+export const handoffQueuedInput = z.strictObject({
+  id, text: z.string().min(1), timestamp: uint, mayHaveRun: z.literal(true).optional(), paused: z.literal(true).optional(),
+});
+const queuedInputs = z.array(handoffQueuedInput.extend({ delivery: z.literal('steer').optional() }));
+export const proposalSignal = z.strictObject({
+  computedAt: uint, toolCallCount: z.int().min(3), hadErrors: z.literal(false), usedSkill: z.boolean(),
+  triggerLevel: z.enum(['companion', 'butler']),
+}).refine(value => value.triggerLevel === 'butler' || value.toolCallCount >= 5);
+export const generatedTitle = z.string().trim().min(1).max(120).regex(/^[^\r\n]+$/);
 /**
  * Why a run failed or an automation occurrence did not start: the reason of a failed `run.state`
  * and of a failed conversation in `conversations.list`, and the error of a refused schedule or
@@ -87,6 +95,9 @@ const conversationItem = z.strictObject({
   receivedLines: uint.optional(),
   locationRevision: uint.optional(),
   status: runState,
+  runId: id.optional(),
+  inputId: id.optional(),
+  queuedInputs: queuedInputs.optional(),
   updatedAt: timestamp,
   // Grows with each change of the conversation on the server (its lines, title, state and time),
   // whatever the server's clock says: a computer reads its copy again when this differs from the
@@ -200,6 +211,14 @@ export const taskMethods = {
     }),
     result: ack,
   },
+  'tasks.queue': {
+    params: mutation({ conversationId: id, dataEpoch: id, change: z.discriminatedUnion('action', [
+      z.strictObject({ action: z.enum(['cancel', 'defer']), inputId: id }),
+      z.strictObject({ action: z.literal('resume'), inputIds: z.array(id).min(1) }),
+      z.strictObject({ action: z.literal('restore'), inputs: z.array(handoffQueuedInput).min(1) }),
+    ]) }),
+    result: ack,
+  },
   'tasks.stop': { params: conversationMutation, result: ack.extend({ queuedInputs: z.array(handoffQueuedInput).optional() }) },
   'goals.continue': { params: conversationMutation, result: ack },
   // `/goal` in a cloud conversation. `replacesGoalId` names the unfinished goal the person
@@ -220,7 +239,9 @@ export const taskMethods = {
   // `goalId` is the goal the person acted on; another goal in its place refuses with `stale-revision`.
   // `/goal edit` and the goal bar's edit: the objective of the goal named; the run in progress goes on.
   'goals.edit': { params: mutation({ conversationId: id, goalId: id, objective: z.string().min(1).max(2000) }), result: goalChange },
-  'goals.pause': { params: mutation({ conversationId: id, goalId: id }), result: goalChange },
+  'goals.pause': { params: mutation({ conversationId: id, goalId: id }), result: z.discriminatedUnion('ok', [
+    z.strictObject({ ok: z.literal(true), goal: conversationGoal.nullable(), queuedInputs: z.array(handoffQueuedInput).optional() }), goalRefusal,
+  ]) },
   'goals.resume': { params: mutation({ conversationId: id, goalId: id, extraRounds: z.int().positive().optional() }), result: goalChange },
   'goals.clear': { params: mutation({ conversationId: id, goalId: id }), result: goalChange },
   'approvals.decide': {
@@ -242,9 +263,13 @@ export const notifyKind = z.enum(['done', 'action', 'failed', 'scheduleDone', 'r
 export const taskEvents = {
   'conversation.output': liveEvent,
   'run.state': z.strictObject({
+    proposal: proposalSignal.optional(),
+    generatedTitle: generatedTitle.optional(),
     conversationId: id,
     runId: id.optional(),
+    inputId: id.optional(),
     state: runState,
+    queuedInputs: queuedInputs.optional(),
     queuePosition: uint.optional(),
     waitingFor: waitingFor.optional(),
     pending: pendingItem.optional(),

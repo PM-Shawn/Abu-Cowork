@@ -28,7 +28,6 @@ import {
   CloudServer,
   cloudTaskFinished,
   cloudTaskModel,
-  cloudTaskStatus,
   closeSettings,
   eventually,
   makeFolder,
@@ -429,7 +428,7 @@ test.describe('S13 云端的占用空间和同时运行的任务', () => {
     // 1) Enqueue a new user task.
     await startNewTask(page);
     await sendMessage(page, '排队新任务');
-    await expect(cloudTaskStatus(page).getByText(/^排队中/)).toBeVisible({ timeout: TASK_TIMEOUT });
+    await expect(page.locator('[data-chat-scroll-content]').getByText('等待开始')).toBeVisible({ timeout: TASK_TIMEOUT });
 
     // 2) Trigger the cloud HTTP webhook so a trigger run enters the same queue.
     const webhookResponse = await fetch(`http://127.0.0.1:7811${webhookPath}`, {

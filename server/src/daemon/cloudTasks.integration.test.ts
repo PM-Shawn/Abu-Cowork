@@ -101,6 +101,7 @@ describe('cloud tasks', () => {
   it('runs an uploaded script in the folder, lists what changed, and compares the second round with the first write-back', async () => {
     // The second round's request carries the first round's text, so one list answers both.
     await open(script({
+      '<first_message>': ['TASK_A', 'TASK_A'],
       TASK_A: [{ calls: [RUN_SCRIPT] }, { calls: [WRITE('changed')] }, { calls: [REMOVE_OLD] }, 'Done.',
         { calls: [WRITE('changed again')] }, 'Done again.'],
     }));
@@ -195,6 +196,7 @@ describe('cloud tasks', () => {
     const relPhoto = `.abu-attachments/${msgId}/photo.png`;
     const relDoc = `.abu-attachments/${msgId}/extra.txt`;
     await open(script({
+      '<first_message>': ['Attachment review'],
       TASK_INIT: ['Ready.', { calls: [{ id: 'read-att', name: 'run_command', input: {
         command: `cat ${relPhoto} ${relDoc} > combined.txt`,
       } }] }, 'Read both.'],

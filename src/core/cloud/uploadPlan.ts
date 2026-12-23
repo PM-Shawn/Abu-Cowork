@@ -6,7 +6,7 @@
  */
 import { methods, RpcErrorCode, uploadChunkSizes, uploadSpaceNeeded, type BulkUploadAck } from '@abu/protocol';
 import type { z } from 'zod';
-import { CloudRpcError, type CloudClient } from './client';
+import { CloudDisconnectedError, CloudRpcError, type CloudClient } from './client';
 import type { CloudAction } from './bridge';
 import { attachmentFolder, messageWithAttachments, planCloudAttachments, type CloudAttachment } from './attachments';
 import { addAttachmentsToCloudFolder, type PickedFile } from './cloudFolders';
@@ -16,6 +16,9 @@ export { UPLOAD_EXCLUDED_NAMES } from './uploadExclusions';
 
 /** What a cloud task needs from the connection and from the main process. */
 export interface CloudTaskDeps {
+  dataEpoch?: string;
+  /** A desktop connection can change while the main process is preparing the upload. */
+  checkCreateConnection?: () => void;
   call: CloudClient['call'];
   host: <T>(action: CloudAction, request: Record<string, unknown>) => Promise<T>;
   serverId: string;
@@ -218,13 +221,19 @@ export async function createCloudTask(
 ): Promise<SendResult> {
   // A task that may exist already is asked for again: its answer tells where it is.
   const stillWanted = record.creating ? () => true : wanted;
-  /** Notes `creating`; false once no one waits for the task, which is then given up. */
-  const markCreating = async () => {
-    if (record.creating) return true;
-    const marked = await deps.host<UploadRecord>('upload.update', { serverId: deps.serverId, clientRequestId: record.clientRequestId, patch: { creating: true } });
-    if (wanted()) return true;
-    await abortUpload(deps, marked);
-    return false;
+  const create = async (params: z.input<(typeof methods)['tasks.create']['params']>): Promise<SendResult> => {
+    // Keep the durable request for Retry, but an offline send has never asked
+    // for execution. Once marked, even a lost reply must count as uncertain.
+    deps.checkCreateConnection?.();
+    if (!record.creating) {
+      const marked = await deps.host<UploadRecord>('upload.update', { serverId: deps.serverId, clientRequestId: record.clientRequestId, patch: { creating: true } });
+      if (!wanted()) {
+        await abortUpload(deps, marked);
+        return { status: 'abandoned' };
+      }
+      deps.checkCreateConnection?.();
+    }
+    return createdResult(await deps.call('tasks.create', params));
   };
   if (record.workspace) {
     // A task that sends nothing is asked for under the request the record keeps.
@@ -232,10 +241,9 @@ export async function createCloudTask(
       await abortUpload(deps, record);
       return { status: 'abandoned' };
     }
-    if (!await markCreating()) return { status: 'abandoned' };
-    return createdResult(await deps.call('tasks.create', {
+    return create({
       ...record.task, workspace: record.workspace, origin: { deviceId: deps.deviceId }, clientRequestId: record.createRequestId,
-    }));
+    });
   }
   const begun = await uploadPreparedFolder(deps, record, onProgress, stillWanted);
   if (begun.status === 'noSpace') return begun;
@@ -246,15 +254,13 @@ export async function createCloudTask(
   const { scan } = record;
   const totalBytes = uploadBytes(record);
   onProgress({ phase: 'creating', sentBytes: totalBytes, totalBytes });
-  if (!await markCreating()) return { status: 'abandoned' };
-  const created = await deps.call('tasks.create', {
+  return create({
     ...record.task,
     workspace: { kind: 'upload', uploadId: begun.uploadId },
     // Only a folder of this computer gets the results written back.
     origin: scan ? { deviceId: deps.deviceId, path: scan.root } : { deviceId: deps.deviceId },
     clientRequestId: record.createRequestId,
   });
-  return createdResult(created);
 }
 
 function createdResult(created: z.output<(typeof methods)['tasks.create']['result']>): Extract<SendResult, { status: 'created' }> {
@@ -332,8 +338,8 @@ interface CommittedFollowUp {
 
 /**
  * Follow-up messages of this window whose attachments the server holds and whose `tasks.send` got
- * no answer, by server and conversation. The same words sent again with files of the same bytes
- * go under the first message id and name the files already there: the server answers a
+ * no answer, by server, device, conversation and message. A retry with the same bytes
+ * names the files already there: the server answers a
  * `tasks.send` it took before with its first answer, and keeps one copy of the files. A message
  * folder no `tasks.send` ever names is removed by the server after `UPLOAD_IDLE_MS`.
  */
@@ -420,8 +426,9 @@ export async function sendCloudFollowUpMessage(
     task: CloudTaskRequest;
   },
   onProgress: (progress: UploadProgress) => void = () => {},
+  beforeSend?: () => Promise<boolean>,
 ): Promise<FollowUpSendResult> {
-  const key = `${deps.serverId}:${input.conversationId}`;
+  const key = JSON.stringify([deps.serverId, deps.deviceId, deps.dataEpoch, input.conversationId, input.messageId]);
   const kept = committedFollowUps.get(key);
   committedFollowUps.delete(key);
   const plan = planCloudAttachments(input.attachments, null, input.messageId);
@@ -436,6 +443,7 @@ export async function sendCloudFollowUpMessage(
       paths: plan.staged.map((item) => `${attachmentFolder(input.messageId)}/${item.name}`),
     };
   }
+  if (beforeSend && !await beforeSend()) throw new CloudDisconnectedError();
   try {
     await deps.call('tasks.send', {
       conversationId: input.conversationId,

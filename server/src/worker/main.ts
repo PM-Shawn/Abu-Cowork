@@ -112,6 +112,8 @@ function applySettings(revision: number, partial: Record<string, unknown>): void
 
 async function settle(outcome: WorkerOutcome): Promise<void> {
   await daemon.request('run.settled', {
+    ...(outcome.generatedTitle && { generatedTitle: outcome.generatedTitle }),
+    ...(outcome.proposal && { proposal: outcome.proposal }),
     stopReason: outcome.stopReason, roundsUsed: outcome.roundsUsed, ...(outcome.error ? { error: redactor.text(outcome.error) } : {}),
   });
   settled = true;

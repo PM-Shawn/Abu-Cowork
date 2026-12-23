@@ -298,6 +298,7 @@ it('accepts tasks.send with uploaded attachments and rejects invalid attachment 
       .toEqual(sendResponse.result);
     expect(enqueued).toEqual([{
       conversationId, source: 'user', hidden: false, createdByDeviceId: computer.device.deviceId,
+      queuedInput: { id: sendAttachmentsRequest.params.clientRequestId, timestamp: 1796860800000 },
       message: messageWithAttachments(sendAttachmentsRequest.params.message, [`/workspace/${sendAttachmentsRequest.params.attachments[0]}`]),
     }]);
     enqueued.length = 0;

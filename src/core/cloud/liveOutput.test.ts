@@ -47,6 +47,17 @@ describe('cloud display boundary', () => {
     vi.useRealTimers();
   });
 
+  it('projects only validated retry counters into the active cloud conversation', async () => {
+    const info = { attempt: 2, maxAttempts: 3, delayMs: 5000 };
+    emit({ ...event, frames: [{ p: 'chat', m: 'setRetryInfo', a: ['c', info] }] });
+    await tick();
+    expect(chat().agentStates.get('c')?.retryInfo).toEqual(info);
+    emit({ ...event, number: event.number + 1, frames: [{ p: 'chat', m: 'setRetryInfo', a: ['c', { ...info, attempt: 4, tool: 'write_file' }] }] });
+    await tick();
+    expect(chat().agentStates.get('c')?.retryInfo).toBeUndefined();
+    expect(calls).toHaveBeenCalledTimes(2);
+  });
+
   it('applies every display operation without storage, local actions, settings, notices or other conversations', async () => {
     const writes = [vi.spyOn(Storage.prototype, 'setItem'), vi.spyOn(Storage.prototype, 'removeItem'),
       ...Object.keys(storage).map(key => vi.spyOn(storage, key as keyof typeof storage)),

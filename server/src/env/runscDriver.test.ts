@@ -600,6 +600,16 @@ it('replaces the runsc environment for the next queued handoff input when skills
       state: 'failed',
       error: expect.stringContaining('Saved skills directory is missing'),
     });
+    const queue = service.queuedInputs(id);
+    expect(queue).toEqual([{ ...packet.queuedInputs[0], paused: true, mayHaveRun: true }]);
+    expect(service.activeRun(id)).toBeUndefined();
+    expect(workers).toHaveLength(1);
+
+    await desk.client.call('tasks.queue', {
+      conversationId: id, clientRequestId: newRequestId(), dataEpoch: desk.client.hello!.dataEpoch,
+      change: { action: 'resume', inputIds: queue.map(input => input.id) },
+    });
+    await drain();
     const run2 = service.activeRun(id);
     expect(run2?.id).not.toBe(run1Id);
     expect(run2).toMatchObject({ state: 'running', env_state: 'running' });

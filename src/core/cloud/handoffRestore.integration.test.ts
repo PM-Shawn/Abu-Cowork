@@ -6,9 +6,11 @@ import { createGzip } from 'node:zlib';
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from 'vitest';
 import { methods, RpcErrorCode } from '@abu/protocol';
 import { useChatStore } from '@/stores/chatStore';
-import { drainQueuedInputs, getQueuedInputs, isUserInputQueuePaused } from '@/core/agent/userInputQueue';
+import { dequeueNextUserInput, drainQueuedInputs, enqueueUserInputWithId, getQueuedInputs, isUserInputQueuePaused, resumeUserInputQueue } from '@/core/agent/userInputQueue';
 import { useTaskExecutionStore } from '@/stores/taskExecutionStore';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
+import { pendingDatabase } from '@/test/pendingDatabase';
+import { decideQueuedInput, dispatchQueuedInput, restorePendingInputs, savePausedInputs } from './opRunner';
 import { followLiveOutput } from './liveOutput';
 import { cloudConnection } from './connection';
 import { createConversationPaths } from '@/core/session/conversationPaths';
@@ -19,23 +21,23 @@ import { registerCoreMethods } from '../../../server/src/link/coreMethods';
 import { MethodRouter, SessionRegistry } from '../../../server/src/link/session';
 import { TransferRegistry } from '../../../server/src/link/transfers';
 import { getLanguageSetting, setLanguage } from '@/i18n';
-import { loadMessages } from '@/core/session/conversationStorage';
+import { appendMessage, flushWrites, loadMessages } from '@/core/session/conversationStorage';
 import { registerHandoffMethods } from '../../../server/src/daemon/handoff';
 import { registerMirrorMethods } from '../../../server/src/daemon/mirrors';
 import { needsEnvironmentCleanup } from '../../../server/src/daemon/queue';
 import { createTasks, registerTaskMethods } from '../../../server/src/daemon/workspaces';
-import { RunService, startedRunService } from '../../../server/src/daemon/runs';
+import { RunService, registerRunMethods, startedRunService } from '../../../server/src/daemon/runs';
 import { LocalConnectorDriver, LocalEnvDriver } from '../../../server/src/daemon/testing/localEnvDriver';
 import { openFileSession } from '../../../server/src/daemon/testing/fileServer';
 import { createPayload } from '../../../server/src/backup/create';
 import { unpackPayload } from '../../../server/src/backup/verify';
 import { prepareRestoreDatabase } from '../../../server/src/backup/restore';
-import { DATA_EPOCH_SQL, getSetting } from '../../../server/src/store/settings';
+import { DATA_EPOCH_SQL, getSetting, setSetting } from '../../../server/src/store/settings';
 import { registerDevice, removeDevices } from '../../../server/src/store/devices';
 import { openStore, type Store } from '../../../server/src/store/store';
 import { PENDING_MIRROR_PREFIX } from '../../../server/src/daemon/mirrors';
 import packet from '../../../protocol/fixtures/v1/handoff.toCloud.request.json';
-import { resumePendingHandoffs, useHandoffStore } from './handoff';
+import { handoffToCloud, moveBackToThisComputer, resumePendingHandoffs, useHandoffStore } from './handoff';
 import { allowConversationMirror, watchConversationMirrors } from './conversationMirror';
 import { CloudDisconnectedError, type CloudClient, type PairedServer } from './client';
 
@@ -52,15 +54,16 @@ const host = vi.hoisted(() => ({
   others: {} as Record<string, Entry>,
 }));
 vi.mock('./connection', () => ({ cloudConnection: {
-  getSnapshot: () => ({ status: 'connected', server: host }),
+  getSnapshot: () => ({ status: 'connected', revision: 1, server: host }),
   connectionClock: () => ({ hello: { dataEpoch: host.dataEpoch, capabilities: ['liveOutput'] }, correction: 0 }),
   onOutput: () => () => {},
+  prepareCall: (method: string, params: unknown) => ({ line: JSON.stringify(params), send: () => host.call(method, params) }),
   call: host.call,
 } }));
 vi.mock('@/core/session/conversationStorage', async original => ({ ...await original(),
   loadIndex: async () => ({ entries: { [host.entry.id]: host.entry, ...host.others } }), flushIndex: async () => {},
   updateIndexEntry: async (entry: Entry) => {
-    if (entry.id === host.entry.id) host.entry = entry;
+    if (entry.id === host.entry.id) host.entry = JSON.parse(JSON.stringify(entry));
     else host.others[entry.id] = entry;
   },
 }));
@@ -72,6 +75,7 @@ vi.mock('@/core/session/conversationFsRenderer', async original => {
     exists: async (path: string) => files.has(path) || fs.exists(path),
     readTextFile: async (path: string) => files.get(path) ?? fs.readTextFile(path),
     atomicWriteText: async (path: string, content: string) => { files.set(path, content); },
+    appendText: async (path: string, content: string) => { files.set(path, (files.get(path) ?? '') + content); },
     remove: async (path: string) => { files.delete(path); },
   } };
 });
@@ -102,6 +106,7 @@ async function connect(store: Store, started = () => true, envDriver = new Local
   const runs = startedRunService(() => started() ? service : undefined);
   registerCoreMethods(router, { store, registry: new SessionRegistry(), transfers: new TransferRegistry(store.now, () => 0), gate: () => undefined });
   registerHandoffMethods(router, store, runs, events, async () => []);
+  registerRunMethods(router, () => service);
   registerTaskMethods(router, createTasks(store, runs));
   registerMirrorMethods(router, store, events);
   const desk = await openFileSession(store, { router, events });
@@ -144,15 +149,20 @@ const location = async (call: typeof host.call) =>
 /** What the computer records of the server it checked last: its data number and the cursor of the deletions it read. */
 const checked = () => ({ [host.serverId]: { dataEpoch: host.dataEpoch, deletedCursor: expect.any(Number) } });
 
+let database: ReturnType<typeof pendingDatabase>;
 beforeEach(() => {
+  database = pendingDatabase();
+  vi.stubGlobal('__ABU_SHELL__', { cloud: async (action: string, request: Record<string, unknown>) =>
+    ({ ok: true, value: action === 'mirror.watch' ? null : database.dispatch(action, request) }) });
   vi.useFakeTimers();
   vi.setSystemTime(1800000000000);
   host.entry = { ...host.entry, readOnly: false };
   host.others = {};
   useChatStore.setState({ conversationIndex: { [id]: host.entry }, conversations: {} });
-  useHandoffStore.setState({ conversations: {}, outgoing: {}, incoming: {}, installed: {}, epochs: {}, sent: {} });
+  useHandoffStore.setState({ conversations: {}, outgoing: {}, incoming: {}, installed: {}, epochs: {}, sent: {}, writableOn: {}, serverConversations: {} });
 });
 afterEach(() => {
+  vi.unstubAllGlobals();
   files.clear();
   drainQueuedInputs(id);
   vi.useRealTimers();
@@ -291,7 +301,8 @@ it('settles a transfer to the cloud against backups taken before and after it, l
       } };
       const connection = new AbortController();
       try {
-        await watchConversationMirrors({ call: host.call } as unknown as CloudClient, { serverId: host.serverId, deviceId } as PairedServer, connection.signal);
+        await watchConversationMirrors({ call: host.call, hello: { dataEpoch: host.dataEpoch } } as unknown as CloudClient,
+          { serverId: host.serverId, deviceId } as PairedServer, connection.signal);
       } finally {
         connection.abort();
         delete shell.__ABU_SHELL__;
@@ -353,6 +364,8 @@ it('takes back a read-only conversation that a server restored from before its t
       host.call.mockClear();
       await resumePendingHandoffs();
       expect(host.call).not.toHaveBeenCalledWith('conversations.mirror', expect.anything());
+      drainQueuedInputs(id);
+      await restorePendingInputs();
       expect(getQueuedInputs(id).map(input => input.text)).toEqual(['Update the chart.']);
     } finally { await restored.close(); }
   } finally { await live.close(); dispose(); }
@@ -566,6 +579,143 @@ const computerLines = [
 ];
 const writeComputerLines = () =>
   files.set(createConversationPaths('/Users/testuser/.abu').messagesPath(id), computerLines.map(line => JSON.stringify(line) + '\n').join(''));
+
+async function continueAndCheckMirror(store: Store) {
+  resumeUserInputQueue(id);
+  let next;
+  while ((next = dequeueNextUserInput(id))) {
+    const item = next;
+    await dispatchQueuedInput(id, item, async () => {
+      const writing = appendMessage(id, { id: item.id, role: 'user', content: item.text, timestamp: item.timestamp });
+      await vi.advanceTimersByTimeAsync(500);
+      await writing;
+      await flushWrites();
+      return { reason: 'completed' };
+    });
+  }
+  const controller = new AbortController();
+  try {
+    await watchConversationMirrors({ call: host.call, hello: { dataEpoch: host.dataEpoch } } as unknown as CloudClient,
+      { serverId: host.serverId, deviceId: host.deviceId } as PairedServer, controller.signal);
+  } finally { controller.abort(); }
+  expect.soft(JSON.stringify(await loadMessages(id, { strictRead: true }))).not.toContain('Private P');
+  expect.soft(JSON.stringify(host.call.mock.calls.filter(([method]) => method.startsWith('conversations.mirror')))).not.toContain('Private P');
+  expect.soft(readFileSync(join(store.dataDir, 'conversations', id, 'messages.jsonl'), 'utf8')).not.toContain('Private P');
+}
+
+it('keeps a stopped and cancelled transfer out of a restored mirror through restart and resume', async () => {
+  const { store, dispose, clock } = testStore();
+  const driver = new OpeningDriver(join(store.dataDir, 'env'));
+  const live = await connect(store, undefined, driver);
+  try {
+    live.use();
+    writeComputerLines();
+    host.entry = { ...host.entry, createdAt: clock() + 1, updatedAt: clock() + 2 };
+    const { serverId, deviceId, dataEpoch } = host;
+    allowConversationMirror(serverId, deviceId, id);
+    await resumePendingHandoffs();
+    await continueAndCheckMirror(store);
+    const earlier = await snapshot(store);
+    enqueueUserInputWithId(id, 'Q', 'Check numbers');
+    enqueueUserInputWithId(id, 'P', 'Private P');
+    await handoffToCloud(id);
+    await driver.started.promise;
+    const owner = { serverId, deviceId, dataEpoch, conversationId: id };
+    expect(useHandoffStore.getState().sent[id].queuedInputs).toMatchObject([
+      { id: 'Q', cloudOrigin: owner }, { id: 'P', cloudOrigin: owner },
+    ]);
+    database.restart();
+    const transferred = () => database.dispatch('inputs.list', { localConversationId: id, messageIds: ['P'] });
+    expect.soft(transferred()).toMatchObject([{ ...owner, accepted: true, record: { messageId: 'P', body: 'Private P' } }]);
+    const stop = newRequestId();
+    const receipt = await live.desk.client.call('tasks.stop', { conversationId: id, clientRequestId: stop });
+    await savePausedInputs(id, { serverId, deviceId, dataEpoch, conversationId: id }, receipt.queuedInputs!, stop);
+    const paused = getQueuedInputs(id).find(item => item.id === 'P')!;
+    expect(paused.text).toBe('Private P');
+    await decideQueuedInput(id, paused, 'drop');
+    expect(getQueuedInputs(id).some(item => item.id === 'P')).toBe(false);
+    driver.release.resolve();
+    await live.close();
+    const restored = await restore(store, earlier, clock);
+    try {
+      expect(host.dataEpoch).not.toBe(dataEpoch);
+      host.call.mockClear();
+      await resumePendingHandoffs();
+      expect(host.entry.readOnly).toBe(false);
+      expect.soft(getQueuedInputs(id).map(item => item.id)).not.toContain('P');
+      drainQueuedInputs(id);
+      database.restart();
+      await useHandoffStore.persist.rehydrate();
+      await restorePendingInputs();
+      expect.soft(getQueuedInputs(id).map(item => item.id)).not.toContain('P');
+      expect(transferred()).toMatchObject([{ ...owner, state: 'ended' }]);
+      await continueAndCheckMirror(restored.store);
+    } finally { await restored.close(); }
+  } finally { driver.release.resolve(); await live.close(); dispose(); }
+});
+
+it.each(['restore', 'server', 'device'])('isolates a stopped input on a writable copy across a %s change, mirror and handoff', async change => {
+  const { store, dispose, clock } = testStore();
+  const live = await connect(store);
+  try {
+    live.use();
+    const { serverId, deviceId, dataEpoch } = host;
+    const earlier = await snapshot(store);
+    store.db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,status,permission_mode,origin_device_id,created_at,updated_at)
+      VALUES(?,'Notes','cloud',${DATA_EPOCH_SQL},'finished','standard',?,1,2)`).run(id, deviceId);
+    host.entry = { ...host.entry, readOnly: true };
+    await resumePendingHandoffs();
+    live.service.setUpdatePause(true);
+    live.service.resumeInputs(id, [{ id: 'P', text: 'Private P', timestamp: 5 }]);
+    const stop = newRequestId();
+    const receipt = await live.desk.client.call('tasks.stop', { conversationId: id, clientRequestId: stop });
+    await savePausedInputs(id, { serverId, deviceId, dataEpoch, conversationId: id }, receipt.queuedInputs!, stop);
+    live.service.setUpdatePause(false);
+    await live.ready(() => moveBackToThisComputer(id));
+    const installing = resumePendingHandoffs();
+    await vi.advanceTimersByTimeAsync(500);
+    await installing;
+    expect(host.entry.readOnly).toBe(false);
+    expect(getQueuedInputs(id)).toMatchObject([{ id: 'P' }]);
+    await live.close();
+    const second = testStore();
+    const restored = change === 'server' ? { ...await connect(second.store), store: second.store } : await restore(store, earlier, clock);
+    // Isolate a change of device without a change of epoch.
+    if (change === 'device') setSetting(restored.store, 'dataEpoch', dataEpoch);
+    restored.use();
+    const other = change === 'device' ? await openFileSession(restored.store, { router: restored.router, name: 'another-device' }) : null;
+    if (other) {
+      host.deviceId = other.device.deviceId;
+      host.call.mockImplementation(other.client.call.bind(other.client));
+      expect(host.deviceId).not.toBe(deviceId);
+      expect(host.serverId).toBe(serverId);
+      expect(host.dataEpoch).toBe(dataEpoch);
+    }
+    if (change === 'server') expect(host.serverId).not.toBe(serverId);
+    if (change === 'restore') expect(host.dataEpoch).not.toBe(dataEpoch);
+    host.entry = { ...host.entry, createdAt: clock() + 100, updatedAt: clock() + 101 };
+    try {
+      host.call.mockClear();
+      await resumePendingHandoffs();
+      database.restart();
+      drainQueuedInputs(id);
+      await useHandoffStore.persist.rehydrate();
+      await restorePendingInputs();
+      allowConversationMirror(host.serverId, host.deviceId, id);
+      await continueAndCheckMirror(restored.store);
+      expect.soft(getQueuedInputs(id)).toMatchObject([{ id: 'P', cloudOrigin: { serverId, deviceId, dataEpoch, conversationId: id } }]);
+      await handoffToCloud(id);
+      const sent = host.call.mock.calls.find(([method]) => method === 'handoff.toCloud');
+      expect(sent).toBeDefined();
+      expect.soft(JSON.stringify(sent)).not.toContain('Private P');
+      const kept = getQueuedInputs(id)[0];
+      expect(kept).toMatchObject({ id: 'P', cloudOrigin: { serverId, deviceId, dataEpoch, conversationId: id } });
+      await decideQueuedInput(id, kept, 'drop');
+      database.restart();
+      expect(database.dispatch('inputs.list', {})).toEqual([]);
+    } finally { await other?.close(); await restored.close(); second.dispose(); }
+  } finally { await live.close(); dispose(); }
+});
 
 it.each(['closed', 'open with live steps'])('takes back a conversation it sent to the cloud when the server restored a backup taken before the conversation reached it (%s)', async mode => {
   const { store, dispose, clock } = testStore();
@@ -1014,7 +1164,8 @@ async function mirrorOnce(deviceId: string) {
   } };
   const connection = new AbortController();
   try {
-    await watchConversationMirrors({ call: host.call } as unknown as CloudClient, { serverId: host.serverId, deviceId } as PairedServer, connection.signal);
+    await watchConversationMirrors({ call: host.call, hello: { dataEpoch: host.dataEpoch } } as unknown as CloudClient,
+      { serverId: host.serverId, deviceId } as PairedServer, connection.signal);
   } finally {
     connection.abort();
     delete shell.__ABU_SHELL__;

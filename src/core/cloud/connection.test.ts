@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CloudHostError } from './bridge';
+import { pendingDatabase } from '@/test/pendingDatabase';
 import {
   CLOSE_REMOVED, CloudClient, CloudRequestTimeoutError, CloudRequestWithdrawnError, COPY_REQUEST_TIMEOUT_MS, type CloudLink, type PairedServer,
 } from './client';
@@ -34,10 +35,14 @@ function deps(overrides: Partial<CloudConnectionDeps> = {}): CloudConnectionDeps
 describe('CloudConnection', () => {
   beforeEach(() => {
     vi.useFakeTimers();
+    let database: ReturnType<typeof pendingDatabase> | undefined;
+    vi.stubGlobal('__ABU_SHELL__', { cloud: async (action: string, request: Record<string, unknown>) =>
+      ({ ok: true, value: (database ??= pendingDatabase()).dispatch(action, request) }) });
   });
 
   afterEach(() => {
     vi.useRealTimers();
+    vi.unstubAllGlobals();
   });
 
   it.each([[1, 'serverTooOld'], [3, 'clientTooOld']] as const)(
@@ -176,7 +181,7 @@ describe('CloudConnection', () => {
     try {
       await connected.start();
       await connected.stopViewedTask('notes');
-      expect(getQueuedInputs('notes')).toEqual(replies);
+      expect(getQueuedInputs('notes')).toMatchObject(replies);
       expect(isUserInputQueuePaused('notes')).toBe(true);
     } finally { clearInputQueue('notes'); connected.stop(); }
   });
@@ -202,10 +207,41 @@ describe('CloudConnection', () => {
       try {
         await connection.start();
         await connection.stopViewedTask(link.cloudId);
-        expect(getQueuedInputs('notes')).toEqual(inputs);
+        expect(getQueuedInputs('notes')).toMatchObject(inputs);
         expect(isUserInputQueuePaused('notes')).toBe(true);
         expect(getQueuedInputs('remote')).toEqual([]);
         expect(getQueuedInputs('other')).toEqual([]);
+      } finally { connection.stop(); }
+    });
+
+    it.each(['goals.pause', 'tasks.stop'] as const)('binds %s inputs to the original pairing, epoch and conversation', async method => {
+      const server = scriptedServer(SERVER);
+      server.answerWith(() => ({ result: method === 'goals.pause' ? { ...result, goal: null } : result }));
+      const connection = scriptedConnection(SERVER, server.transport);
+      try {
+        await connection.start();
+        const params = { conversationId: 'remote', clientRequestId: '00000000-0000-4000-8000-000000000107' };
+        if (method === 'goals.pause') await connection.call(method, { ...params, goalId: 'goal' });
+        else await connection.call(method, params);
+        expect(getQueuedInputs('remote')).toEqual([{ ...inputs[0], cloudOrigin: {
+          serverId: SERVER.serverId, deviceId: SERVER.deviceId, dataEpoch: 'epoch-1', conversationId: 'remote',
+        } }]);
+        expect(isUserInputQueuePaused('remote')).toBe(true);
+      } finally { connection.stop(); }
+    });
+
+    it('does not restore a cancelled message twice when a stop reply is repeated', async () => {
+      const server = scriptedServer(SERVER);
+      server.answerWith(() => ({ result }));
+      const connection = scriptedConnection(SERVER, server.transport);
+      const request = '00000000-0000-4000-8000-000000000107';
+      try {
+        await connection.start();
+        await connection.stopViewedTask('remote', request);
+        expect(getQueuedInputs('remote')).toMatchObject(inputs);
+        clearInputQueue('remote');
+        await connection.stopViewedTask('remote', request);
+        expect(getQueuedInputs('remote')).toEqual([]);
       } finally { connection.stop(); }
     });
 
@@ -216,8 +252,11 @@ describe('CloudConnection', () => {
       try {
         await connection.start();
         await connection.stopViewedTask('remote');
-        expect(getQueuedInputs('remote')).toEqual(inputs);
+        expect(getQueuedInputs('remote')).toMatchObject(inputs);
         expect(isUserInputQueuePaused('remote')).toBe(true);
+        server.drop();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(connection.getSnapshot()).toMatchObject({ status: 'offline', dataEpoch: 'epoch-1' });
       } finally { connection.stop(); }
     });
 
@@ -235,7 +274,7 @@ describe('CloudConnection', () => {
         Object.assign(connection.getSnapshot(), { server: { ...SERVER, serverId: 's2' } });
         answer.resolve({ result });
         await stopping;
-        expect(getQueuedInputs('notes')).toEqual(inputs);
+        expect(getQueuedInputs('notes')).toMatchObject([{ ...inputs[0], cloudOrigin: { serverId: SERVER.serverId } }]);
         expect(getQueuedInputs('other')).toEqual([]);
         expect(getQueuedInputs('remote')).toEqual([]);
       } finally { connection.stop(); }

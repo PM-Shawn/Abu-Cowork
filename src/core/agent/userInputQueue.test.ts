@@ -382,6 +382,13 @@ describe('userInputQueue staging', () => {
       expect(getQueuedInputs(CONV)).toHaveLength(0);
     });
 
+    it('clears the pause when steering takes the last user input', () => {
+      enqueueUserInput(CONV, 'take me');
+      pauseUserInputQueue(CONV);
+      expect(takeSteeringInputsNow(CONV, RUN)).toHaveLength(1);
+      expect(isUserInputQueuePaused(CONV)).toBe(false);
+    });
+
     it('the after-run pause does not hold back what was typed into the run', () => {
       enqueueUserInputWithId(CONV, 'after-1', 'waits for resume');
       pauseUserInputQueue(CONV);

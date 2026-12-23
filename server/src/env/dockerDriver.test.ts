@@ -1120,6 +1120,7 @@ it('replaces the Docker environment for the next queued handoff input when skill
     await workers[0].exit.promise;
     await drain();
     expect(service.run(run1Id)).toMatchObject({ state: 'waiting', env_state: 'paused' });
+    const beforeResume = f.commands.length;
 
     rmSync(join(f.dataDir, 'envs', id, 'skills'), { recursive: true });
 
@@ -1131,12 +1132,22 @@ it('replaces the Docker environment for the next queued handoff input when skill
       state: 'failed',
       error: expect.stringContaining('Skills ownership changed'),
     });
+    const queue = service.queuedInputs(id);
+    expect(queue).toEqual([{ ...packet.queuedInputs[0], paused: true, mayHaveRun: true }]);
+    expect(service.activeRun(id)).toBeUndefined();
+    expect(workers).toHaveLength(1);
+
+    await desk.client.call('tasks.queue', {
+      conversationId: id, clientRequestId: newRequestId(), dataEpoch: desk.client.hello!.dataEpoch,
+      change: { action: 'resume', inputIds: queue.map(input => input.id) },
+    });
+    await drain();
     const run2 = service.activeRun(id);
     expect(run2?.id).not.toBe(run1Id);
     expect(run2).toMatchObject({ state: 'running', env_state: 'running' });
     expect(workers).toHaveLength(2);
     expect(workers[1].mode).toBe('new');
-    expect(f.commands).toContain('rm');
+    expect(f.commands.slice(beforeResume).filter(op => op === 'rm' || op === 'create')).toEqual(['rm', 'create']);
     expect(readFileSync(join(f.dataDir, 'envs', id, 'skills/report/SKILL.md'), 'utf8')).toContain('Report skill');
 
     await workers[1].handler.request('run.settled', { stopReason: 'completed', roundsUsed: 1 });

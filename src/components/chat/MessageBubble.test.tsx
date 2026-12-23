@@ -9,10 +9,12 @@ import { useConfirm } from '@/components/ds/confirm-context';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import { getI18n, initLanguage } from '@/i18n';
 import { useChatStore } from '@/stores/chatStore';
+import { useCloudTaskStore, type CloudSendRequest } from '@/stores/cloudTaskStore';
 import type { Conversation, Message } from '@/types';
 import MessageBubble from './MessageBubble';
 import type { RedoEntry } from './RedoTurnDialog';
 import { holdConversationStarts } from '@/core/agent/conversationStartHold';
+import { beginConversationHandoff } from '@/core/cloud/localDispatchHandoff';
 import { runAgentLoopDispatched } from '@/core/agent/agentLoopRunner';
 import { useImageLightboxStore } from '@/stores/imageLightboxStore';
 import { usePreviewStore } from '@/stores/previewStore';
@@ -779,6 +781,7 @@ describe('MessageBubble redo question', () => {
   function seed(messages: Message[], status: Conversation['status'] = 'idle') {
     setConversation(messages[0], status);
     useChatStore.setState((state) => ({
+      conversationIndex: {},
       conversations: {
         [CONVERSATION]: { ...state.conversations[CONVERSATION], messages, model: { providerId: 'anthropic', modelId: 'model-a' } },
       },
@@ -1050,6 +1053,88 @@ describe('MessageBubble redo question', () => {
       expect(questionTitle('edit-resend')).not.toBeInTheDocument();
       expect(editor()).not.toBeInTheDocument();
     });
+  });
+
+  it('leaves an empty reply without actions', () => {
+    const empty = { ...answer, content: '' };
+    seed([question, empty]);
+    render(<MessageBubble message={empty} actionsOnly />);
+    expect(screen.queryByRole('button')).toBeNull();
+  });
+
+  it('withdraws redo when the conversation moves during confirmation', async () => {
+    seed([question, answer, ...laterTurns(1)]);
+    render(<><MessageBubble message={question} /><MessageBubble message={answer} /></>);
+    press('Regenerate');
+    await asked();
+    act(() => {
+      useChatStore.setState((state) => ({
+        conversations: { [CONVERSATION]: { ...state.conversations[CONVERSATION], readOnly: true } },
+      }));
+    });
+    confirm();
+    await answered();
+    expect(deleteSpy).not.toHaveBeenCalled();
+    expect(screen.queryByRole('button', { name: 'Regenerate' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Edit' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: getI18n().chat.feedbackPositive })).toBeEnabled();
+  });
+
+  it.each(['index', 'handoff'])('withdraws redo before deletion when only the %s blocks writes', async source => {
+    seed([question, answer, ...laterTurns(1)]);
+    render(<><MessageBubble message={question} /><MessageBubble message={answer} /></>);
+    press('Regenerate');
+    await asked();
+    const move = source === 'handoff' ? actMove() : undefined;
+    function actMove() {
+      let handle: ReturnType<typeof beginConversationHandoff> | undefined;
+      act(() => { handle = beginConversationHandoff(CONVERSATION); });
+      return handle;
+    }
+    try {
+      if (!move) act(() => useChatStore.setState(state => ({
+        conversationIndex: { [CONVERSATION]: { ...state.conversationIndex[CONVERSATION], readOnly: true } },
+      })));
+      confirm();
+      await answered();
+      expect(deleteSpy).not.toHaveBeenCalled();
+      expect(screen.queryByRole('button', { name: 'Regenerate' })).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Edit' })).toBeNull();
+    } finally { act(() => move?.release()); }
+  });
+
+  it.each(['send', 'upload'])('withdraws redo before deletion while the server may still create a task from an unfinished %s', async source => {
+    seed([question, answer, ...laterTurns(1)]);
+    render(<><MessageBubble message={question} /><MessageBubble message={answer} /></>);
+    press('Regenerate');
+    await asked();
+    const store = useCloudTaskStore.getState();
+    try {
+      act(() => {
+        if (source === 'upload') store.setUploadRequest(CONVERSATION, { clientRequestId: 'upload', messageId: question.id });
+        else store.setSend(CONVERSATION, {
+          phase: 'failed', sentBytes: 0, totalBytes: 0, failure: { kind: 'offline' },
+          request: { task: {} as CloudSendRequest['task'], localFolderPath: null, attachments: [], messageId: question.id },
+        });
+      });
+      confirm();
+      await answered();
+      expect(deleteSpy).not.toHaveBeenCalled();
+      expect(screen.queryByRole('button', { name: 'Regenerate' })).toBeNull();
+      expect(screen.queryByRole('button', { name: 'Edit' })).toBeNull();
+    } finally {
+      act(() => {
+        store.setSend(CONVERSATION, null);
+        store.setUploadRequest(CONVERSATION, null);
+      });
+    }
+    expect(screen.getByRole('button', { name: 'Edit' })).toBeEnabled();
+  });
+
+  it('shows no message actions while the cloud task is on its way or running', () => {
+    seed([question, answer]);
+    render(<><MessageBubble message={question} cloudRunning /><MessageBubble message={answer} hideAvatar cloudRunning /></>);
+    expect(screen.queryByRole('button')).toBeNull();
   });
 
   it('offers no redo while the conversation runs', () => {

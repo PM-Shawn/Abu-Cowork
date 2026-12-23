@@ -1,4 +1,22 @@
+import { useCloudTaskStore } from '@/stores/cloudTaskStore';
+
 const handoffs = new Map<string, symbol>();
+const listeners = new Set<() => void>();
+
+export function subscribeToHandoffs(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+/** A cloud send that has not ended: the server may create its task, so a local run could repeat it. */
+export function isCloudSendUnfinished(id: string, { sends, uploadRequests } = useCloudTaskStore.getState()): boolean {
+  return Boolean(sends[id] || uploadRequests[id]);
+}
+
+export function locallyWritable(id: string, conversation?: { readOnly?: boolean }, index?: { readOnly?: boolean }): boolean {
+  return !isConversationHandoffActive(id) && !isCloudSendUnfinished(id) && !conversation?.readOnly && !index?.readOnly;
+}
+
 const dispatches = new Map<string, Map<Promise<void>, Promise<void>>>();
 
 export function isConversationHandoffActive(conversationId: string): boolean {
@@ -13,12 +31,15 @@ export function beginConversationHandoff(conversationId: string): {
   if (handoffs.has(conversationId)) throw new Error('This conversation is already moving');
   const handoff = Symbol();
   handoffs.set(conversationId, handoff);
+  for (const listener of listeners) listener();
   const active = dispatches.get(conversationId);
   return {
     prepared: Promise.all(active?.values() ?? []).then(() => undefined),
     settled: Promise.all(active?.keys() ?? []).then(() => undefined),
     release: () => {
-      if (handoffs.get(conversationId) === handoff) handoffs.delete(conversationId);
+      if (handoffs.get(conversationId) !== handoff) return;
+      handoffs.delete(conversationId);
+      for (const listener of listeners) listener();
     },
   };
 }

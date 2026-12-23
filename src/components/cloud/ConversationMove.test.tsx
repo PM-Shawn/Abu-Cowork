@@ -106,7 +106,7 @@ describe('ConversationLocationMenu', () => {
     expect(screen.queryByTestId('conversation-location-badge')).toBeNull();
   });
 
-  it('offers 交给云端继续 from the tag of a conversation on this computer and reports the move', async () => {
+  it('shows the move in the location tag without a success notice', async () => {
     connect('connected');
     handoff.handoffToCloud.mockImplementation(async (id: string) => {
       useHandoffStore.setState(({ conversations }) => ({ conversations: { ...conversations, [id]: 'cloud' } }));
@@ -118,7 +118,7 @@ describe('ConversationLocationMenu', () => {
     const menu = await openMenu('这台电脑');
     fireEvent.click(within(menu).getByRole('menuitem', { name: '交给云端继续' }));
     await waitFor(() => expect(handoff.handoffToCloud).toHaveBeenCalledExactlyOnceWith(ID));
-    await waitFor(() => expect(useToastStore.getState().toasts.map((toast) => toast.title)).toEqual(['已交给云端，可以合上电脑了']));
+    expect(useToastStore.getState().toasts).toEqual([]);
     expect(screen.getByTestId('conversation-location-badge')).toHaveTextContent('云端');
   });
 
@@ -338,7 +338,7 @@ describe('HandoffWaitingBar', () => {
     await waitFor(() => expect(handoff.cancelHandoff).toHaveBeenCalledExactlyOnceWith(ID));
 
     phase('uploading');
-    expect(screen.getByTestId('handoff-waiting')).toHaveTextContent('正在上传');
+    expect(screen.queryByTestId('handoff-waiting')).toBeNull();
     expect(screen.queryByRole('button', { name: '取消' })).toBeNull();
 
     phase('cloud');

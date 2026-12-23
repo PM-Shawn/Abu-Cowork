@@ -20,6 +20,16 @@ describe('worker live output', () => {
     expect(await saving).toEqual({ revision: 1, stopRequested: false });
     expect(fatal).not.toHaveBeenCalled();
   });
+  it('publishes model retries and clears the count when streaming starts', () => {
+    vi.useFakeTimers();
+    const output = new WorkerOutput('c', 'r', vi.fn());
+    const retry = { attempt: 2, maxAttempts: 3, delayMs: 5000 };
+    output.apply([{ p: 'chat', m: 'setRetryInfo', a: ['c', retry] }]);
+    expect(output.watch(true)?.frames).toEqual([{ p: 'chat', m: 'setRetryInfo', a: ['c', retry] }]);
+    output.apply([{ p: 'chat', m: 'setAgentStatus', a: ['c', 'streaming'] }]);
+    expect(output.watch(true)?.frames.map(frame => frame.m)).toEqual(['setAgentStatus']);
+  });
+
   it('withholds a thinking prefix until the completed thought disambiguates it', () => {
     const secrets = createNodeSecretRedactor();
     secrets.add(['private-key']);

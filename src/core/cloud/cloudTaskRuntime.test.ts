@@ -10,6 +10,8 @@ import type { CloudConnection, CloudSnapshot } from './connection';
 import { CloudDisconnectedError, CloudRpcError, type CloudEvent } from './client';
 import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
+import { pendingDatabase } from '@/test/pendingDatabase';
+import { restorePendingInputs, saveFollowUp } from './opRunner';
 import { useToastStore } from '@/stores/toastStore';
 import type { UploadPatch, UploadRecord } from './uploadRecords';
 import type { WriteBackRecorder } from './writeBack';
@@ -43,7 +45,7 @@ const TASK = { message: '整理周报', permissionMode: 'smart' as const, model:
 function emptyStore() {
   useCloudTaskStore.setState({
     links: {}, writeBackTurns: {}, uploadRequests: {}, conversations: {}, goals: {}, sends: {}, needsFolder: {}, resultFiles: {}, cloudFolders: [],
-    listedUnder: undefined,
+    listedUnder: undefined, followUps: {},
   });
 }
 
@@ -148,6 +150,21 @@ describe('cloud task runtime', () => {
   });
 
   describe('sendCloudTaskFromConversation', () => {
+    it('keeps a failed create on its original server when retrying after another pairing', async () => {
+      const records: UploadRecord[] = [];
+      preparingRecordHost(records);
+      const { connection } = fakeConnection(async () => { throw new CloudDisconnectedError(); });
+      const request = { task: TASK, localFolderPath: null, attachments: [], messageId: 'm1' };
+      await sendCloudTaskFromConversation(connection, 'local', request);
+      const original = useCloudTaskStore.getState().sends.local;
+      expect(original.phase).toBe('failed');
+      const other = fakeConnection(async () => ({ conversationId: 'other' })).connection;
+      vi.spyOn(other, 'getSnapshot').mockReturnValue({ status: 'connected', revision: 2, server: { ...SERVER, serverId: 'different' } });
+      await sendCloudTaskFromConversation(other, 'local', request);
+      expect(other.call).not.toHaveBeenCalled();
+      expect(useCloudTaskStore.getState().sends.local).toBe(original);
+    });
+
     it.each([undefined, 0])('uses the presence of queuePosition to set the initial status (%s)', async queuePosition => {
       preparingRecordHost();
       const { connection } = fakeConnection(async () => ({ conversationId: 'cloud', ...(queuePosition === undefined ? {} : { queuePosition }) }));
@@ -199,7 +216,7 @@ describe('cloud task runtime', () => {
       })]);
       const { createRequestId } = records[0]!;
 
-      // 「重新上传」
+      // Retry
       await sendCloudTaskFromConversation(connection, 'local-1', request);
 
       const creates = vi.mocked(connection.call).mock.calls.filter(([method]) => method === 'tasks.create');
@@ -571,7 +588,7 @@ describe('cloud task runtime', () => {
       } finally { restarted(); }
     });
 
-    it('stops with its own reason when a file of the folder changed after it was read, and 重新上传 reads the folder again', async () => {
+    it('stops with its own reason when a file of the folder changed after it was read, and Retry reads the folder again', async () => {
       const record = uploadRecord();
       const renewed = uploadRecord({
         clientRequestId: '00000000-0000-4000-8000-000000000031', commitRequestId: '00000000-0000-4000-8000-000000000032',
@@ -1296,16 +1313,38 @@ describe('cloud task runtime', () => {
         messageId: firstId, message: '发图', attachments: ['/Users/demo/Desktop/photo-1.png'], task: TASK,
       })).toEqual({ status: 'failed', failure: { kind: 'offline' } });
 
-      // The composer sends the same words again; the image was saved to a new file with the same bytes.
+      // Retry identifies the same input even when the image was saved to a new file.
       online = true;
       expect(await sendCloudFollowUpFromConversation(connection, 'local-1', 'cloud-1', {
-        messageId: '00000000-0000-4000-8000-000000000507', message: '发图', attachments: ['/Users/demo/Desktop/photo-2.png'], task: TASK,
+        messageId: firstId, message: '发图', attachments: ['/Users/demo/Desktop/photo-2.png'], task: TASK,
       })).toEqual({ status: 'sent' });
       expect(rpcCalls.map(([method]) => method)).toEqual(['uploads.begin', 'uploads.commit', 'tasks.send', 'tasks.send']);
       expect(rpcCalls[3]![1]).toEqual({
         conversationId: 'cloud-1', message: '发图', attachments: [`.abu-attachments/${firstId}/photo-1.png`], clientRequestId: firstId,
       });
       expect(host.mock.calls.filter(([action]) => action === 'upload.prepare')).toHaveLength(1);
+    });
+
+    it('keeps committed attachments separate for equal messages with different ids', async () => {
+      const ids = ['00000000-0000-4000-8000-000000000517', '00000000-0000-4000-8000-000000000518'];
+      useCloudTaskStore.getState().setConversations([{
+        id: 'cloud-1', title: 'Reports', location: 'cloud', status: 'finished', updatedAt: 1, workspaceKind: 'upload', origin: { deviceId: 'd1' },
+      }]);
+      const { host } = followUpHost(ids[0]);
+      const sent: unknown[] = [];
+      const { connection } = fakeConnection(async (method, params) => {
+        if (method === 'uploads.begin') return { uploadId: 'u', missing: [], freeBytes: 1024, capacityKind: 'disk' };
+        if (method === 'uploads.commit') return { workspaceId: 'w' };
+        if (method !== 'tasks.send') throw new Error(method);
+        sent.push(params.clientRequestId);
+        if (sent.length <= 2) throw new CloudDisconnectedError();
+        return { ok: true };
+      });
+      for (const messageId of [...ids, ...ids]) await sendCloudFollowUpFromConversation(connection, 'local-1', 'cloud-1', {
+        messageId, message: 'same', attachments: ['/Users/demo/Desktop/photo.png'], task: TASK,
+      });
+      expect(sent).toEqual([...ids, ...ids]);
+      expect(host.mock.calls.filter(([action]) => action === 'upload.prepare')).toHaveLength(2);
     });
 
     it('sends other words or other files with a new upload, and a message the server refused under a new id', async () => {
@@ -1400,6 +1439,48 @@ describe('cloud task runtime', () => {
   });
 
   describe('startCloudTaskWatch', () => {
+    it('binds an offline draft to the first verified list even while the conversation is closed', async () => {
+      vi.useFakeTimers({ now: 1000 });
+      const database = pendingDatabase();
+      installHost({
+        'upload.list': () => [], 'writeBack.list': () => [],
+        'ops.list': request => database.dispatch('ops.list', request),
+        'ops.advance': request => database.dispatch('ops.advance', request),
+        'ops.open': request => database.dispatch('ops.open', request),
+        'inputs.list': request => database.dispatch('inputs.list', request),
+      });
+      const { connection } = fakeConnection(async method => {
+        if (method === 'cloudFolders.list') return { items: [] };
+        if (method !== 'conversations.list') throw new Error(method);
+        return { items: [{ id: 'task', title: 'Report', location: 'cloud', locationCurrent: true, status: 'finished', updatedAt: 1 }],
+          deletedIds: [], deletedCursor: 0 };
+      });
+      for (const deviceId of [SERVER.deviceId, 'other']) {
+        await saveFollowUp('local', {
+          phase: 'failed', failure: { kind: 'offline' }, sentBytes: 0, totalBytes: 0,
+          request: { task: TASK, messageId: deviceId, localFolderPath: null, attachments: [] },
+          followUp: { conversationId: 'task', serverId: SERVER.serverId, deviceId, text: TASK.message,
+            message: { id: deviceId, role: 'user', timestamp: 1, content: TASK.message }, mayHaveRun: false },
+        });
+      }
+      await restorePendingInputs();
+      const stop = startCloudTaskWatch(connection, recordingRecorder().recorder);
+      try {
+        await vi.advanceTimersByTimeAsync(0);
+        expect(useCloudTaskStore.getState().conversations.task.listRevision).toBe(1);
+        database.restart();
+        useCloudTaskStore.setState({ followUps: {} });
+        await restorePendingInputs();
+        const restored = useCloudTaskStore.getState().followUps.local;
+        expect(restored[SERVER.deviceId].followUp?.dataEpoch).toBe('epoch-1');
+        expect(restored.other.followUp?.dataEpoch).toBeUndefined();
+        expect(connection.call).not.toHaveBeenCalledWith('tasks.send', expect.anything());
+      } finally {
+        stop();
+        vi.useRealTimers();
+      }
+    });
+
     it('deletes the read-only copies of this computer whose cloud task the server lists as deleted, and no conversation this computer writes', async () => {
       vi.useFakeTimers({ now: 1000 });
       installHost({ 'upload.list': () => [], 'writeBack.list': () => [] });
@@ -1696,6 +1777,39 @@ describe('cloud task runtime', () => {
       }
     });
 
+    it('accepts only bounded proposal data and rejects executable fields', () => {
+      const proposal = { computedAt: 1, toolCallCount: 5, hadErrors: false, usedSkill: false, triggerLevel: 'companion' };
+      const parse = (fields: object) => events['run.state'].safeParse({
+        conversationId: 'c', runId: 'r', state: 'finished', proposal: { ...proposal, ...fields },
+      }).success;
+      expect(parse({})).toBe(true);
+      for (const invalid of [{ computedAt: -1 }, { toolCallCount: 4 }, { toolCallCount: 5.5 }, { hadErrors: true },
+        { usedSkill: 'false' }, { triggerLevel: 'shy' }, { tool: 'write_file' }, { settings: {} }]) expect(parse(invalid)).toBe(false);
+    });
+
+    it('binds a generated title and proposal to the finished cloud conversation only', async () => {
+      vi.useFakeTimers({ now: 1000 });
+      installHost({ 'upload.list': () => [], 'writeBack.list': () => [] });
+      const { connection, emit } = fakeConnection(async method => method === 'cloudFolders.list' ? { items: [] } : {
+        items: [{ id: 'c', title: 'Report', location: 'cloud', locationCurrent: true, status: 'running', updatedAt: 1 }], deletedIds: [], deletedCursor: 0,
+      });
+      const stop = startCloudTaskWatch(connection);
+      try {
+        await vi.advanceTimersByTimeAsync(0);
+        const proposal = { computedAt: 1, toolCallCount: 5, hadErrors: false, usedSkill: false, triggerLevel: 'companion' };
+        const payload = { conversationId: 'c', state: 'finished', runId: 'r', generatedTitle: 'New title', proposal };
+        emit({ type: 'run.state', seq: 1, conversationId: 'other', payload });
+        expect(useCloudTaskStore.getState().conversations.c.title).toBe('Report');
+        emit({ type: 'run.state', seq: 2, conversationId: 'c', payload });
+        expect(useCloudTaskStore.getState().conversations.c).toMatchObject({ title: 'New title', proposal });
+        emit({ type: 'run.state', seq: 3, conversationId: 'c', payload: { conversationId: 'c', state: 'running' } });
+        expect(useCloudTaskStore.getState().conversations.c.proposal).toBeUndefined();
+      } finally {
+        stop();
+        vi.useRealTimers();
+      }
+    });
+
     it('keeps the reason a failed run.state names until the conversation runs again', async () => {
       vi.useFakeTimers({ now: 1000 });
       installHost({ 'upload.list': () => [], 'writeBack.list': () => [] });
@@ -1879,6 +1993,36 @@ describe('cloud task runtime', () => {
         } });
         await vi.advanceTimersByTimeAsync(0);
         expect(useCloudTaskStore.getState().conversations.remote).toMatchObject({ title: 'Report', pendingId: 'a' });
+      } finally {
+        stop();
+        vi.useRealTimers();
+      }
+    });
+
+    it('reads the list once for a task created after the initial list, so it can be stopped', async () => {
+      vi.useFakeTimers();
+      installHost({ 'upload.list': () => [], 'writeBack.list': () => [] });
+      let status = '';
+      let reads = 0;
+      const { connection, emit } = fakeConnection(async (method) => {
+        if (method === 'cloudFolders.list') return { items: [] };
+        if (method !== 'conversations.list') throw new Error(method);
+        reads++;
+        return { items: status ? [{ id: 'new', title: 'Report', location: 'cloud', status, updatedAt: 2 }] : [] };
+      });
+      const stop = startCloudTaskWatch(connection);
+      try {
+        await vi.advanceTimersByTimeAsync(0);
+        const before = reads;
+        status = 'queued';
+        emit({ type: 'run.state', seq: 1, conversationId: 'new', payload: { conversationId: 'new', state: 'queued', queuePosition: 0 } });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(useCloudTaskStore.getState().conversations.new).toMatchObject({ status: 'queued', listRevision: 1 });
+        status = 'running';
+        emit({ type: 'run.state', seq: 2, conversationId: 'new', payload: { conversationId: 'new', state: 'running' } });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(useCloudTaskStore.getState().conversations.new).toMatchObject({ status: 'running', listRevision: 1 });
+        expect(reads).toBe(before + 1);
       } finally {
         stop();
         vi.useRealTimers();

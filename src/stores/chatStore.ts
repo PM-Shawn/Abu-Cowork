@@ -970,6 +970,14 @@ const titlePending = new Map<string, { message: Message; autoTitle: string }>();
 /** Conversations whose title call went out; their next run asks it to step aside. */
 const titleSent = new Set<string>();
 
+// The model resolver reads chatStore too. Load it separately and share its
+// initialization across title requests and aborts.
+let titleModelCalls: Promise<typeof import('../core/llm/llmCall')> | undefined;
+function loadTitleModules() {
+  titleModelCalls ??= import('../core/llm/llmCall');
+  return Promise.all([import('../core/session/titleGen'), titleModelCalls]);
+}
+
 export const useChatStore = create<ChatStore>()(withDisplay(
   persist(
     immer((set, get) => ({
@@ -2697,7 +2705,7 @@ export const useChatStore = create<ChatStore>()(withDisplay(
         });
         // A title call still out must not make the next run wait (one-slot local server, one-request key).
         if (status === 'running' && titleSent.delete(convId)) {
-          void import('../core/session/titleGen').then(({ abortConversationTitle }) => abortConversationTitle(convId));
+          void loadTitleModules().then(([{ abortConversationTitle }]) => abortConversationTitle(convId));
         }
         // The first reply is over (finished, failed or stopped): now the title side call may go out.
         const pendingTitle = runEnded ? titlePending.get(convId) : undefined;
@@ -2706,8 +2714,9 @@ export const useChatStore = create<ChatStore>()(withDisplay(
           titleSent.add(convId);
           // Not awaited: the run's end does not wait for the title. A provider error or an abort comes
           // back as an outcome; anything this chain rejects with is a bug and stays unhandled.
-          void import('../core/session/titleGen')
-            .then(({ requestConversationTitle }) => requestConversationTitle(convId, pendingTitle.message, pendingTitle.autoTitle))
+          void loadTitleModules()
+            .then(([{ requestConversationTitle }, model]) =>
+              requestConversationTitle(convId, pendingTitle.message, pendingTitle.autoTitle, get, model))
             .then((outcome) => {
               // No title came back: ask again when the next run ends (titleGen bounds the attempts),
               // unless the conversation went away or a newer first message is already waiting.

@@ -169,7 +169,9 @@ export function followLiveOutput(localId: string, id: string, snapshot: CloudSna
         const step = frame.a[2];
         steps.set(step.id, { ...step, executionId: runId, toolInput: {}, detailBlocks: [] });
       } else if (frame.m === 'setAgentStatus') {
-        agent = { ...IDLE_AGENT_STATE, status: frame.a[1] };
+        agent = { ...IDLE_AGENT_STATE, status: frame.a[1], retryInfo: frame.a[1] === 'rate-limited' ? agent?.retryInfo ?? null : null };
+      } else if (frame.m === 'setRetryInfo') {
+        agent = { ...(agent ?? IDLE_AGENT_STATE), retryInfo: frame.a[1] };
       }
     }
     if (initial && execution?.loopId !== runId) releaseExecution();

@@ -8,6 +8,7 @@ import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import type { Message } from '@/types';
 import { uploadRecordAnswers } from '@/test/uploadRecordAnswers';
+import { pendingDatabase } from '@/test/pendingDatabase';
 import { buildWorker } from '../../../scripts/build-worker.mjs';
 import { MethodRouter } from '../../../server/src/link/session';
 import { registerHandoffMethods } from '../../../server/src/daemon/handoff';
@@ -74,6 +75,11 @@ describe('a conversation of this computer in the cloud', () => {
   beforeEach(() => {
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
     vi.setSystemTime(NOW);
+    const records = uploadRecordAnswers();
+    const database = pendingDatabase();
+    vi.stubGlobal('__ABU_SHELL__', { cloud: async (action: string, request: Record<string, unknown>) => ({
+      ok: true, value: action.startsWith('inputs.') ? database.dispatch(action, request) : await records[action]!(request),
+    }) });
     resetGoalDriverForTest();
     desk.files.clear();
     useHandoffStore.setState({ conversations: {}, outgoing: {}, incoming: {}, installed: {}, epochs: {}, sent: {}, serverConversations: {} });
@@ -107,9 +113,9 @@ describe('a conversation of this computer in the cloud', () => {
   }
 
   /** A conversation of this computer, in the store, the index and its ledger file. */
-  async function conversation(id: string, messages: Message[]) {
+  async function conversation(id: string, messages: Message[], title = 'Report') {
     const meta: ConversationMeta = {
-      id, title: 'Report', createdAt: NOW, updatedAt: NOW, lastUserMessageAt: NOW, messageCount: messages.length, workspacePath: null, model: MODEL,
+      id, title, createdAt: NOW, updatedAt: NOW, lastUserMessageAt: NOW, messageCount: messages.length, workspacePath: null, model: MODEL,
     };
     desk.index = { [id]: meta };
     const ledger = createConversationPaths('/Users/testuser/.abu').messagesPath(id);
@@ -138,9 +144,6 @@ describe('a conversation of this computer in the cloud', () => {
     await open({ TASK_REPORT: ['CLOUD_REPLY_MARKER'] });
     const sent: Message = { id: 'sent', role: 'user', content: 'TASK_REPORT', timestamp: NOW };
     await conversation('local-report', [sent]);
-    // The main process keeps the request of the task until it is created.
-    const records = uploadRecordAnswers();
-    vi.stubGlobal('__ABU_SHELL__', { cloud: async (action: string, request: Record<string, unknown>) => ({ ok: true, value: await records[action]!(request) }) });
 
     await sendCloudTaskFromConversation(cloudConnection, 'local-report', {
       task: { message: 'TASK_REPORT', permissionMode: 'standard', model: MODEL }, localFolderPath: null, attachments: [], messageId: sent.id,
@@ -150,6 +153,15 @@ describe('a conversation of this computer in the cloud', () => {
     await until(fixture, runsEnded(cloudId, 1));
     await showsInConversation('local-report', ['assistant', 'CLOUD_REPLY_MARKER']);
     expect(shown('local-report').filter(([role, content]) => role === 'user' && content === 'TASK_REPORT')).toHaveLength(1);
+  }, 30_000);
+
+  it('titles the first reply completed after a move to the cloud', async () => {
+    await open({ '<first_message>': ['Weekly summary'], HANDED_REPORT: ['Completed report'] });
+    await conversation('weekly', [{ id: 'first', role: 'user', content: 'HANDED_REPORT', timestamp: NOW }], 'HANDED_REPORT');
+    await handoffToCloud('weekly');
+    await until(fixture, runsEnded('weekly', 1));
+    const list = await session.client.call('conversations.list', {});
+    expect(list.items.find(item => item.id === 'weekly')?.title).toBe('Weekly summary');
   }, 30_000);
 
   it('shows what Abu replied in the cloud to a conversation moved there, and to a message sent to it afterwards, each once', async () => {
@@ -165,6 +177,8 @@ describe('a conversation of this computer in the cloud', () => {
     expect(cloudId).toBe('notes');
     await until(fixture, runsEnded(cloudId, 1));
     await showsInConversation('notes', ['assistant', 'CONTINUED_MARKER']);
+    expect(useChatStore.getState().conversations.notes.messages.filter(message => !message.isSystem)
+      .map(message => message.role)).not.toContain('system');
 
     // A message typed afterwards goes to the server as ChatView sends it.
     await cloudConnection.call('tasks.send', { conversationId: cloudId, message: 'HANDED_NOTES again', clientRequestId: FOLLOW_UP_REQUEST });

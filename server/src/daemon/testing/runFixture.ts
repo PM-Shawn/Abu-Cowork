@@ -225,6 +225,7 @@ export function script(tasks: Record<string, Array<ModelAnswer | (() => ModelAns
   const used = new Map<string, number>();
   return (call: ModelCall): ModelAnswer | Promise<ModelAnswer> => {
     const text = JSON.stringify(call.messages);
+    if (text.includes('<first_message>') && !tasks['<first_message>']) return 'Task title';
     const task = Object.keys(tasks).find((name) => text.includes(name));
     if (!task) throw new Error(`No script for the request: ${text.slice(0, 200)}`);
     const index = used.get(task) ?? 0;

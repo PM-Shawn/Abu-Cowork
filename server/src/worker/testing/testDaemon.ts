@@ -250,6 +250,10 @@ export async function startAttempt(options: AttemptOptions): Promise<WorkerAttem
     switch (method) {
       case 'memory.epoch':
         return '0';
+      case 'input.acceptSteering':
+        return { ok: true };
+      case 'input.takeSteering':
+        return { items: [] };
       case 'state.load':
         return store.saved && { revision: store.saved.revision, state: store.saved.state as Json };
       case 'state.save': {

@@ -19,6 +19,7 @@ import {
   getQueuedInputs,
   isSteeringInput,
   pauseUserInputQueue,
+  restoreDequeuedUserInput,
   takeSteeringInputsNow,
   beginSteeringRun,
   endSteeringRun,
@@ -36,7 +37,7 @@ vi.mock('@/core/agent/agentLoopRunner', () => ({
 // The strip's real zh-CN strings, so a label or title asserted below is the one the user sees.
 vi.mock('@/i18n', async () => {
   const { default: zhCN } = await vi.importActual<typeof import('@/i18n/locales/zh-CN')>('@/i18n/locales/zh-CN');
-  return { useI18n: () => ({ t: { queueStrip: zhCN.queueStrip } }) };
+  return { useI18n: () => ({ t: zhCN }) };
 });
 
 const iconButtonRenders = vi.hoisted(() => vi.fn());
@@ -77,12 +78,77 @@ describe('QueuedMessagesStrip', () => {
     expect(container).toBeEmptyDOMElement();
   });
 
+  it('keeps paused cloud messages offline and resumes in order without local dispatch', async () => {
+    const user = userEvent.setup();
+    const first = enqueueUserInput(CONV, 'first')!;
+    const second = enqueueUserInput(CONV, 'second')!;
+    pauseUserInputQueue(CONV);
+    const resume = vi.fn().mockResolvedValue(true);
+    const view = render(<QueuedMessagesStrip conversationId={CONV} localReadOnly onResumeCloud={resume} offline />);
+    expect(screen.getByText('继续队列')).toHaveAttribute('aria-disabled', 'true');
+    expect(getQueuedInputs(CONV)).toEqual([first, second]);
+    view.rerender(<QueuedMessagesStrip conversationId={CONV} localReadOnly onResumeCloud={resume} />);
+    await user.click(screen.getByText('继续队列'));
+    expect(resume).toHaveBeenCalledWith([first, second]);
+    expect(getQueuedInputs(CONV)).toEqual([]);
+    expect(runAgentLoopDispatchedMock).not.toHaveBeenCalled();
+  });
+
+  it.each(['deviceId', 'serverId', 'conversationId', 'dataEpoch'])('isolates stopped inputs across a change of %s', key => {
+    const cloudOrigin = { deviceId: 'd', serverId: 's', conversationId: 'r', dataEpoch: 'e' };
+    restoreDequeuedUserInput(CONV, { id: 'first', text: 'private', timestamp: 1, cloudOrigin });
+    const view = render(<QueuedMessagesStrip conversationId={CONV} cloudOrigin={{ ...cloudOrigin, [key]: 'other' }}
+      localReadOnly onResumeCloud={vi.fn()} />);
+    expect(screen.queryByText('private')).toBeNull();
+    expect(screen.queryByText('继续队列')).toBeNull();
+    view.rerender(<QueuedMessagesStrip conversationId={CONV} />);
+    expect(screen.getByText('private')).toBeVisible();
+    expect(screen.queryByText('继续队列')).toBeNull();
+    expect(screen.getByRole('button', { name: '取消排队' })).toBeEnabled();
+  });
+
+  it.each([{ teamConfirmationRetryId: 'retry' }, { continuesTeamTask: true }, { imageEditRequest: { id: 'edit' } as ImageEditRequest }])(
+    'retains a desktop-only input on cloud resume (%o)', async extra => {
+      const item = { id: 'first', text: 'private', timestamp: 1, ...extra };
+      restoreDequeuedUserInput(CONV, item);
+      const resume = vi.fn().mockResolvedValue(true);
+      render(<QueuedMessagesStrip conversationId={CONV} localReadOnly onResumeCloud={resume} />);
+      const button = screen.queryByText('继续队列');
+      if (button) await act(async () => button.click());
+      expect(resume).not.toHaveBeenCalled();
+      expect(getQueuedInputs(CONV)).toEqual([item]);
+    });
+
+  it('asks before resuming an uncertain server input', async () => {
+    const item = { id: 'q', text: 'private', timestamp: 1, paused: true, mayHaveRun: true };
+    const resume = vi.fn().mockResolvedValue(true);
+    render(<QueuedMessagesStrip conversationId={CONV} localReadOnly onResumeCloud={resume} remote={[item]} />);
+    expect(screen.getByText('这条可能已经执行过，结果没有写进对话。')).toBeVisible();
+    await act(async () => screen.getByText('继续队列').click());
+    expect(resume).not.toHaveBeenCalled();
+    await act(async () => screen.getByRole('button', { name: '再做一次' }).click());
+    expect(resume).toHaveBeenCalledWith([item]);
+  });
+
   it('renders a pill per queued message', () => {
     enqueueUserInput(CONV, '数完说你好');
     enqueueUserInput(CONV, '再说声晚安');
     render(<QueuedMessagesStrip conversationId={CONV} />);
     expect(screen.getByText('数完说你好')).toBeInTheDocument();
     expect(screen.getByText('再说声晚安')).toBeInTheDocument();
+  });
+
+  it('confirms each uncertain input independently before resuming the queue', async () => {
+    const remote = ['first', 'second'].map((text, timestamp) => ({ id: text, text, timestamp, paused: true, mayHaveRun: true }));
+    const resume = vi.fn().mockResolvedValue(true);
+    render(<QueuedMessagesStrip conversationId={CONV} localReadOnly onResumeCloud={resume} remote={remote} />);
+    await act(async () => screen.getByText('继续队列').click());
+    expect(screen.getByRole('alertdialog')).toHaveTextContent('first');
+    await act(async () => screen.getByRole('button', { name: '再做一次' }).click());
+    expect(resume).not.toHaveBeenCalled();
+    expect(screen.getByRole('alertdialog')).toHaveTextContent('second');
+    await act(async () => screen.getByRole('button', { name: '再做一次' }).click());
+    expect(resume).toHaveBeenCalledExactlyOnceWith(remote);
   });
 
   it('keeps sent messages visible and disables withdrawal while awaiting the cloud receipt', () => {

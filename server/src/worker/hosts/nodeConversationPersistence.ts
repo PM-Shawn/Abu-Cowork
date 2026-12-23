@@ -65,6 +65,7 @@ export function createNodeConversationPersistence(seed: Conversation, writer: Co
         userMessage.runState = terminal.state;
         userMessage.runEndedAt = Date.now();
         if (terminal.failure) userMessage.runError = terminal.failure.message;
+        if (terminal.failure?.upstream) userMessage.runErrorDetails = terminal.failure.upstream;
       }
       conversation.status = terminal.state === 'failed' ? 'error' : 'idle';
       conversation.updatedAt = Date.now();

@@ -161,6 +161,7 @@ import {
   endSteeringRun,
   type QueuedInput,
 } from './userInputQueue';
+import { dispatchQueuedInput } from '@/core/cloud/opRunner';
 import { registerSidecarRunPredicate } from './sidecarRunPredicate';
 import { bindWorkspaceFromWrite } from './defaultWorkspace';
 import { captureTurnFileBefore, snapshotVersionBeforeAiEdit } from '../../utils/aiEditSnapshots';
@@ -194,7 +195,7 @@ import { AgentLoopDispatchError, wrapAgentLoopDispatchError } from './agentLoopD
 import { isPayloadTooLargeError } from '../ipc/payloadTooLarge';
 import { paramsBuildDisplayMessage } from './paramsBuildFailure';
 import { waitForConversationStarts } from './conversationStartHold';
-import { isConversationHandoffActive, trackLocalDispatch } from '@/core/cloud/localDispatchHandoff';
+import { isConversationHandoffActive, locallyWritable, trackLocalDispatch } from '@/core/cloud/localDispatchHandoff';
 import { recordFileVersion, recordedFileVersion, type FileVersion } from '../tools/fileReadRecords';
 import { imSenderInAllowlistOf } from '../permissions/imSenderTrust';
 import {
@@ -521,13 +522,12 @@ export function registerRunSession(runId: string, session: RunSession): void {
     setPlanMode(session.conversationId, 'planning');
   }
   session.runId = runId;
-  // A run the user is watching reads what is typed into it from now on
-  // (userInputQueue.ts); the loop says when it stops reading, and the run's
-  // settle ends it in any case (`closeRunSteering`, `unregisterRunSession`).
-  // An `@expert` turn, known from the shell's own routing, has no step of its
-  // own to read one at: what is typed into it waits for after the turn.
+  // Routing is known now. Keep the inputs bound during startup for a watched
+  // run, or release them for after a turn with no step of its own (@expert).
   if (session.interactionMode === 'foreground' && !session.options.directDelegateAgent) {
     beginSteeringRun(session.conversationId, runId);
+  } else {
+    endSteeringRun(session.conversationId, runId);
   }
   session.resourceSettlement ??= createRunResourceSettlement(
     session.shellAbortController.signal,
@@ -3558,7 +3558,7 @@ async function runSingleAgentLoopDispatchedWithOwnership(
   await waitForConversationStarts(conversationId, options?.startHold);
   const reader = getConversationReader();
   const entryConversation = reader.getConversation(conversationId);
-  if (entryConversation?.readOnly || reader.getIndexEntry(conversationId)?.readOnly) {
+  if (!locallyWritable(conversationId, entryConversation, reader.getIndexEntry(conversationId))) {
     return { reason: 'error', error: getI18n().cloudRun.localDispatchUnavailable, messageTaken: false };
   }
   const inProcessEnvironment = isInProcessAgentEnvironment();
@@ -3689,6 +3689,7 @@ async function runSingleAgentLoopDispatchedWithOwnership(
       errorType: runtimeErrorType(error),
     });
   });
+  let steeringDuringStartup = false;
   try {
   if (inProcessEnvironment) {
     // Environment choice (web preview / unit tests): there is no desktop
@@ -3803,6 +3804,12 @@ async function runSingleAgentLoopDispatchedWithOwnership(
   // message is present in the transcript") applies to the sidecar path too —
   // the shell row was just added above.
   options?.onMessageTaken?.(clientMessageId);
+  // The composer can receive a correction as soon as it shows this run,
+  // including while the row is saving and the sidecar is starting.
+  if (isInteractiveDesktop(options, entryConversation)) {
+    beginSteeringRun(conversationId, runId);
+    steeringDuringStartup = true;
+  }
   shellChatDelta.setConversationStatus(conversationId, 'running');
   await beginTurnRecord();
   try {
@@ -4047,6 +4054,7 @@ async function runSingleAgentLoopDispatchedWithOwnership(
   shellAbortController.signal.addEventListener('abort', onShellAbort, { once: true });
 
   registerRunSession(runId, session);
+  steeringDuringStartup = false;
   // The session is now what `findJoinableRunSessionForConversation` returns,
   // so a dispatch that waited on a redo's hold stages into this run.
   options?.startHold?.release();
@@ -4533,6 +4541,7 @@ async function runSingleAgentLoopDispatchedWithOwnership(
     releaseRunBrowserTabClaims(conversationId);
   }
   } finally {
+    if (steeringDuringStartup) endSteeringRun(conversationId, ownedLoopId);
     useTeamConfirmationStore.getState().clearRun(conversationId, ownedLoopId);
     // A team task's bounds outlive this run and are retired when the next
     // task starts; only a run outside a task owns its own entry.
@@ -4612,7 +4621,7 @@ export function runAgentLoopDispatched(
     return Promise.reject(new Error('Agent dispatch is unavailable during application exit'));
   }
   const reader = getConversationReader();
-  if (isConversationHandoffActive(conversationId) || reader.getConversation(conversationId)?.readOnly || reader.getIndexEntry(conversationId)?.readOnly) {
+  if (!locallyWritable(conversationId, reader.getConversation(conversationId), reader.getIndexEntry(conversationId))) {
     options?.startHold?.release();
     return Promise.resolve({ reason: 'error', error: getI18n().cloudRun.localDispatchUnavailable, messageTaken: false });
   }
@@ -4755,7 +4764,7 @@ async function runDispatchedTurns(
       if (!queuedInput) break;
       queuedInputInFlight = queuedInput;
       lastRunGoal = currentGoal();
-      const handoffResult = await runSingleAgentLoopDispatched(
+      const handoffResult = await dispatchQueuedInput(conversationId, queuedInput, () => runSingleAgentLoopDispatched(
         conversationId,
         queuedInput.text,
         dispatchSettled,
@@ -4768,6 +4777,8 @@ async function runDispatchedTurns(
         // reach this dequeue path (`dequeueNextUserInput` skips them). What
         // they ARE is human-typed, so the handoff run is user-initiated.
         { initiatedBy: 'user', teamConfirmationRetryId: queuedInput.teamConfirmationRetryId,
+          ...(queuedInput.images && { images: queuedInput.images }),
+          ...(queuedInput.cloudOrigin && { handoffMessageId: queuedInput.id }),
           continuesTeamTask: queuedInput.continuesTeamTask,
           ...(queuedInput.imageEditRequest ? { imageEditRequest: queuedInput.imageEditRequest } : {}),
           operationOwner: options?.operationOwner,
@@ -4775,7 +4786,7 @@ async function runDispatchedTurns(
           // A run another surface started meanwhile does not get it as a
           // message: it goes back for after that run, whose dispatcher starts it.
           queuedHandoff: queuedInput },
-      );
+      ));
       if (handoffResult.reason === 'enqueued') {
         // Back in the queue, behind the live run; this conversation is still
         // left with the previous run's result.

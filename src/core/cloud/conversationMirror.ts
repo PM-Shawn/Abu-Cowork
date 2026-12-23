@@ -9,7 +9,7 @@ import type { ConversationMeta } from '@/core/session/conversationWriter';
 import { CloudRpcError, type CloudClient, type PairedServer } from './client';
 import { uint8ArrayToBase64 } from '@/utils/base64';
 import { invokeCloud } from './bridge';
-import { holdsWritableCopy, listParams, serverConversationId } from './handoffStore';
+import { holdsWritableCopy, listParams, serverConversationId, useHandoffStore } from './handoffStore';
 import { linkedCloudId, useCloudTaskStore } from '@/stores/cloudTaskStore';
 
 type Mirror = z.output<typeof methods['conversations.mirror']['params']>;
@@ -144,6 +144,9 @@ export async function watchConversationMirrors(client: CloudClient, server: Pair
           if (signal.aborted) return;
           if (showsCloudTask(meta.id, server.serverId)) continue;
           const id = serverConversationId(meta.id, server.serverId);
+          const owner = useHandoffStore.getState().writableOn[meta.id];
+          if (owner && (owner.serverId !== server.serverId || owner.deviceId !== server.deviceId
+            || owner.dataEpoch !== client.hello?.dataEpoch || owner.conversationId !== id)) continue;
           const item = known.get(id);
           if (item && (item.location !== 'device' || item.deviceId !== server.deviceId)) continue;
           const granted = mirrorAllowed(server.serverId, server.deviceId, id);

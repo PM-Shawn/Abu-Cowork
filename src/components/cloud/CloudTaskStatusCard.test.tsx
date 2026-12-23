@@ -12,9 +12,15 @@ import { useScheduleStore } from '@/stores/scheduleStore';
 import TaskProgressPanel from '@/components/panel/TaskProgressPanel';
 import { useCloudTaskStore, type CloudSendState } from '@/stores/cloudTaskStore';
 import { useRunLocationStore } from '@/stores/runLocationStore';
+import { pendingDatabase } from '@/test/pendingDatabase';
+import { uploadRecordAnswers } from '@/test/uploadRecordAnswers';
+import type { UploadRecord } from '@/core/cloud/uploadRecords';
+import { scriptedConnection, scriptedServer } from '@/test/cloudLink';
+import { CLOSE_REMOVED } from '@/core/cloud/client';
+import { sendCloudTaskFromConversation } from '@/core/cloud/cloudTaskRuntime';
 import { runFailureReason } from '@abu/protocol';
 import { runFailureText } from '@/core/cloud/runFailure';
-import CloudTaskStatus from './CloudTaskStatusCard';
+import CloudTaskStatus, { CloudTaskFailure } from './CloudTaskStatusCard';
 import ConversationLocationBadge from './ConversationLocationBadge';
 
 const LOCAL_ID = 'local-1';
@@ -40,7 +46,8 @@ function send(patch: Partial<CloudSendState>): CloudSendState {
 function renderStatus(onRunHere = vi.fn()) {
   render(
     <DesignSystemProvider>
-      <CloudTaskStatus conversationId={LOCAL_ID} onRunHere={onRunHere} />
+      <CloudTaskFailure conversationId={LOCAL_ID} onRunHere={onRunHere} onRetry={vi.fn()} />
+      <CloudTaskStatus conversationId={LOCAL_ID} />
     </DesignSystemProvider>,
   );
   return onRunHere;
@@ -91,52 +98,51 @@ describe('CloudTaskStatus', () => {
     setLanguage('system');
   });
 
-  it('shows 正在上传 with sent and total sizes while the folder uploads', () => {
+  it('keeps upload progress out of the composer', () => {
     useCloudTaskStore.getState().setSend(LOCAL_ID, send({ phase: 'preparing' }));
     renderStatus();
-    expect(screen.getByTestId('cloud-task-status')).toHaveTextContent('正在上传');
+    expect(screen.getByTestId('cloud-task-status')).toBeEmptyDOMElement();
 
     act(() => {
       useCloudTaskStore.getState().setSend(LOCAL_ID, send({ phase: 'uploading', sentBytes: 4 * 1024 * 1024, totalBytes: 8 * 1024 * 1024 }));
     });
-    expect(screen.getByText('正在上传（4.0 MB / 8.0 MB）')).toBeInTheDocument();
+    expect(screen.getByTestId('cloud-task-status')).toBeEmptyDOMElement();
   });
 
   it('follows the linked cloud task: queue place, hand-off, a wait for the person, its end and a failure', () => {
     useCloudTaskStore.getState().link(LOCAL_ID, 'cloud-1', PAIRED.server!.serverId);
     useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', state: 'queued', queuePosition: 3 });
     renderStatus();
-    expect(screen.getByText('排队中，前面还有 3 个任务')).toBeInTheDocument();
+    expect(screen.getByTestId('cloud-task-status')).toBeEmptyDOMElement();
 
     act(() => useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', state: 'running' }));
-    expect(screen.getByText('已交给云端，可以合上电脑了')).toBeInTheDocument();
+    expect(screen.getByTestId('cloud-task-status')).toBeEmptyDOMElement();
 
     act(() => useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', state: 'waiting', waitingFor: 'approval' }));
     expect(screen.getByText('等你确认')).toBeInTheDocument();
 
     act(() => useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', state: 'finished' }));
-    expect(screen.getByTestId('cloud-task-status')).toHaveTextContent('已完成');
+    expect(screen.getByTestId('cloud-task-status')).toBeEmptyDOMElement();
 
     act(() => useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', state: 'stopped' }));
-    expect(screen.getByTestId('cloud-task-status')).toHaveTextContent('已停止 · 发新消息可继续');
+    expect(screen.getByTestId('cloud-task-status')).toBeEmptyDOMElement();
 
     act(() => useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', state: 'failed' }));
-    expect(screen.getByTestId('cloud-task-status')).toHaveTextContent('出错了');
+    expect(screen.getByTestId('cloud-task-status')).toBeEmptyDOMElement();
+    expect(screen.getByText('发送失败')).toBeInTheDocument();
   });
 
-  it('shows queue position zero, the known limit and a link to cloud settings', () => {
+  it('keeps capacity and cloud settings out of the composer', () => {
     const store = useCloudTaskStore.getState();
     store.link(LOCAL_ID, 'task', 's');
     store.applyRunState({ conversationId: 'task', state: 'queued', queuePosition: 0 });
     renderStatus();
-    expect(screen.getByText('排队中，前面还有 0 个任务')).toBeInTheDocument();
+    expect(screen.getByTestId('cloud-task-status')).toBeEmptyDOMElement();
     act(() => useCloudTaskStore.setState({ concurrency: { serverId: 's', revision: 1, limit: 2 } }));
-    expect(screen.getByText('排队中：前面还有 0 个任务（服务器同时运行 2 个），轮到后会自动开始。')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '去设置修改' }));
-    expect(useSettingsStore.getState()).toMatchObject({ systemSettingsOpen: true, activeSystemTab: 'cloud' });
+    expect(screen.getByTestId('cloud-task-status')).toBeEmptyDOMElement();
   });
 
-  it('shows current cloud tools and plans in progress and uses only server start times', async () => {
+  it('shows current cloud tools and plans in progress without a composer timer', async () => {
     vi.useFakeTimers();
     vi.setSystemTime(85000);
     const store = useCloudTaskStore.getState();
@@ -158,7 +164,7 @@ describe('CloudTaskStatus', () => {
     showTool('read_file');
     renderStatus();
     render(<DesignSystemProvider><TaskProgressPanel /></DesignSystemProvider>);
-    expect(screen.getByText('云端运行中 · 正在执行：读取文件')).toBeInTheDocument();
+    expect(screen.getByTestId('cloud-task-status')).toBeEmptyDOMElement();
     expect(screen.getByText('读取文件')).toBeInTheDocument();
     expect(screen.getByText('整理数据')).toBeInTheDocument();
     expect(screen.getByText('1/2')).toBeInTheDocument();
@@ -171,13 +177,13 @@ describe('CloudTaskStatus', () => {
         runs: [{ id: 'run', scheduledTaskId: 'report', conversationId: 'task', startedAt: 1000, status: 'running' }],
       } } });
     });
-    expect(screen.getByText('云端运行中 · 正在思考…')).toBeInTheDocument();
+    expect(screen.getByTestId('cloud-task-status')).toBeEmptyDOMElement();
     expect(screen.queryByText(/internal/)).toBeNull();
-    expect(screen.getByText('01:24')).toBeInTheDocument();
+    expect(screen.queryByText('01:24')).toBeNull();
     await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
-    expect(screen.getByText('01:25')).toBeInTheDocument();
+    expect(screen.queryByText('01:25')).toBeNull();
     act(() => store.applyRunState({ conversationId: 'task', state: 'retrying' }));
-    expect(screen.getByText('模型服务暂时出错，云端正在等待重试…（已交给云端，可以合上电脑）')).toBeInTheDocument();
+    expect(screen.getByTestId('cloud-task-status')).toBeEmptyDOMElement();
     expect(screen.queryByText('01:25')).toBeNull();
   });
 
@@ -203,7 +209,7 @@ describe('CloudTaskStatus', () => {
     });
     renderStatus();
     render(<DesignSystemProvider><TaskProgressPanel /></DesignSystemProvider>);
-    expect(screen.getByText('云端运行中 · 正在思考…')).toBeInTheDocument();
+    expect(screen.getByTestId('cloud-task-status')).toBeEmptyDOMElement();
     expect(screen.queryByText('删除文件')).toBeNull();
     expect(screen.getByText('整理数据')).toBeInTheDocument();
   });
@@ -218,16 +224,15 @@ describe('CloudTaskStatus', () => {
     finish();
     store.setNeedsFolder(LOCAL_ID, true);
     renderStatus();
-    expect(screen.getByText('已完成')).toBeInTheDocument();
+    expect(screen.queryByText('已完成')).toBeNull();
     expect(useCloudTaskStore.getState().runHistory.task?.unread).toBe(true);
     act(() => store.markRunRead('task'));
-    fireEvent.click(screen.getByRole('button', { name: '关闭' }));
     expect(screen.queryByText('已完成')).toBeNull();
     expect(screen.getByText('选择存放位置')).toBeInTheDocument();
     cleanup();
     finish();
     renderStatus();
-    expect(screen.getByText('已完成')).toBeInTheDocument();
+    expect(screen.queryByText('已完成')).toBeNull();
     act(() => store.markRunRead('task'));
     cleanup();
     renderStatus();
@@ -261,19 +266,19 @@ describe('CloudTaskStatus', () => {
     expect(screen.queryByText(reason)).toBeNull();
   });
 
-  it('shows after 出错了 the reason the server named for a failed run, and 出错了 alone without one', () => {
+  it('shows the failure reason under the message when supplied', () => {
     useCloudTaskStore.getState().link(LOCAL_ID, 'cloud-1', PAIRED.server!.serverId);
     useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', state: 'running' });
     renderStatus();
-    const status = () => screen.getByTestId('cloud-task-status');
+    const status = () => screen.getByText('发送失败').parentElement!;
     for (const reason of runFailureReason.options) {
       act(() => useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', runId: 'r1', state: 'failed', reason }));
-      expect(status()).toHaveTextContent(`出错了${runFailureText(reason)}`);
+      expect(status()).toHaveTextContent(`发送失败${runFailureText(reason)}`);
     }
 
     act(() => useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', state: 'running' }));
     act(() => useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', runId: 'r2', state: 'failed' }));
-    expect(status().textContent).toBe('出错了');
+    expect(status().textContent).toBe('发送失败');
   });
 
   it('shows the reason of a failed run the conversation list reports', () => {
@@ -282,7 +287,7 @@ describe('CloudTaskStatus', () => {
       id: 'cloud-1', title: '整理', location: 'cloud', locationCurrent: true, status: 'failed', updatedAt: 1, contentRevision: 1, reason: 'environmentLost',
     }]);
     renderStatus();
-    expect(screen.getByTestId('cloud-task-status')).toHaveTextContent(`出错了${runFailureText('environmentLost')}`);
+    expect(screen.getByText(runFailureText('environmentLost'))).toBeInTheDocument();
   });
 
   it('offers 在云端浏览器里接管 beside a wait for a sign-in, a verification or a payment, and opens it for the cloud conversation', () => {
@@ -300,15 +305,29 @@ describe('CloudTaskStatus', () => {
     act(() => closeCloudTakeover());
   });
 
-  it('shows why the upload stopped, offers 重新上传, and 改用这台电脑 runs the message on this computer instead', async () => {
+  it('shows what the model service answered for a failed run and leaves it out of a failed send', () => {
+    useCloudTaskStore.getState().link(LOCAL_ID, 'cloud-1', PAIRED.server!.serverId);
+    useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud-1', state: 'failed' }, PAIRED.server!.serverId);
+    render(
+      <DesignSystemProvider>
+        <CloudTaskFailure conversationId={LOCAL_ID} details={{ status: 400, summary: 'Rejected' }} onRunHere={vi.fn()} onRetry={vi.fn()} />
+      </DesignSystemProvider>,
+    );
+    expect(screen.getByRole('alert')).toHaveTextContent('发送失败HTTP 400Rejected');
+    act(() => useCloudTaskStore.getState().setSend(LOCAL_ID, send({ phase: 'failed', failure: { kind: 'offline' } })));
+    expect(screen.getByRole('alert')).toHaveTextContent('服务器没有在线');
+    expect(screen.getByRole('alert')).not.toHaveTextContent('HTTP 400');
+  });
+
+  it('offers retry and runs the failed message on this computer on request', async () => {
     useChatStore.setState({ conversations: {}, conversationIndex: {}, activeConversationId: null });
     const deleteMessagesFrom = vi.spyOn(useChatStore.getState(), 'deleteMessagesFrom').mockImplementation(() => {});
     useRunLocationStore.setState({ lastRunLocation: 'cloud' });
     useCloudTaskStore.getState().setSend(LOCAL_ID, send({ phase: 'failed', failure: { kind: 'offline' } }));
     const onRunHere = renderStatus();
 
-    expect(screen.getByText('上传失败：服务器没有在线')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '重新上传' })).toBeInTheDocument();
+    expect(screen.getByText('服务器没有在线')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '重试' })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: '改用这台电脑' }));
     await waitFor(() => expect(onRunHere).toHaveBeenCalledWith('整理这个文件夹'));
@@ -339,6 +358,114 @@ describe('CloudTaskStatus', () => {
     expect(deleteMessagesFrom).toHaveBeenCalledWith(LOCAL_ID, 'm1');
     expect(useRunLocationStore.getState().lastRunLocation).toBe('local');
     deleteMessagesFrom.mockRestore();
+  });
+
+  it('runs an offline first message here without a repeat confirmation when no create request left', async () => {
+    vi.useFakeTimers({ now: 1000 });
+    const records: UploadRecord[] = [];
+    const host = uploadRecordAnswers(records);
+    vi.stubGlobal('__ABU_SHELL__', { cloud: async (action: string, request: Record<string, unknown>) =>
+      ({ ok: true, value: host[action](request) }) });
+    const endpoint = PAIRED.server!;
+    const server = scriptedServer(endpoint);
+    const connection = scriptedConnection(endpoint, server.transport);
+    vi.mocked(cloudConnection.getSnapshot).mockImplementation(connection.getSnapshot);
+    try {
+      await connection.start();
+      server.drop();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(connection.getSnapshot().status).toBe('offline');
+      await sendCloudTaskFromConversation(connection, LOCAL_ID, { task: TASK, localFolderPath: null, messageId: 'm1', attachments: [] });
+      expect(server.sent('tasks.create')).toEqual([]);
+      const onRunHere = renderStatus();
+      expect(screen.getByText('发送失败')).toBeVisible();
+      await act(async () => fireEvent.click(screen.getByRole('button', { name: '改用这台电脑' })));
+      expect(screen.queryByRole('alertdialog')).toBeNull();
+      expect(onRunHere).toHaveBeenCalledExactlyOnceWith(TASK.message);
+      expect(records[0].creating).toBeUndefined();
+      expect(records[0].state).toBe('abandoning');
+      expect(useCloudTaskStore.getState().sends[LOCAL_ID]).toBeUndefined();
+    } finally { connection.stop(); }
+  });
+
+  it.each([true, false])('requires confirmation after device removal with a lost create receipt (record present %s)', async present => {
+    vi.useFakeTimers({ now: 1000 });
+    const record = {
+      kind: 'upload' as const, serverId: 's', task: TASK, scan: null, state: 'uploading' as const,
+      workspace: { kind: 'empty' as const }, localConversationId: LOCAL_ID, messageId: 'm1',
+      clientRequestId: '224aa727-5000-4000-8000-000000000001', uploadId: null, confirmed: [], putRequestIds: {},
+      commitRequestId: '224aa727-5000-4000-8000-000000000002', createRequestId: '224aa727-5000-4000-8000-000000000003',
+    };
+    const database = pendingDatabase();
+    const host = vi.fn(async (action, request) => {
+      if (action === 'upload.prepare') return { ok: true, value: record };
+      if (action === 'upload.update') {
+        const marked = { ...record, ...request.patch };
+        if (present) database.putUpload(marked);
+        return { ok: true, value: marked };
+      }
+      return { ok: true, value: database.dispatch(action, request) };
+    });
+    vi.stubGlobal('__ABU_SHELL__', { cloud: host });
+    const endpoint = PAIRED.server!;
+    const server = scriptedServer(endpoint);
+    let removed = false;
+    const connection = scriptedConnection(endpoint, {
+      open: async target => {
+        const link = await server.transport.open(target);
+        return removed ? { ...link, read: async () => ({ closeCode: CLOSE_REMOVED }) } : link;
+      },
+    });
+    server.answerWith(method => {
+      expect(method).toBe('tasks.create');
+      server.drop();
+      return undefined;
+    });
+    vi.mocked(cloudConnection.getSnapshot).mockImplementation(connection.getSnapshot);
+    try {
+      await connection.start();
+      await sendCloudTaskFromConversation(connection, LOCAL_ID, { task: TASK, localFolderPath: null, messageId: 'm1', attachments: [] });
+      expect(server.sent('tasks.create')).toMatchObject([{ clientRequestId: record.createRequestId, message: TASK.message }]);
+      expect(connection.getSnapshot().status).toBe('offline');
+      removed = true;
+      await connection.connect();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(connection.getSnapshot().status).toBe('unpaired');
+      database.restart();
+      const onRunHere = renderStatus();
+      const choose = () => fireEvent.click(screen.getByRole('button', { name: '改用这台电脑' }));
+      await act(async () => choose());
+      expect(onRunHere).not.toHaveBeenCalled();
+      expect(host).toHaveBeenCalledWith('ops.get', { kind: 'createTask', serverId: 's', requestId: record.createRequestId, uploadKey: record.clientRequestId });
+      expect(screen.getByText(getI18n().cloud.mayHaveRun)).toBeVisible();
+      await act(async () => fireEvent.click(screen.getByRole('button', { name: '取消' })));
+      expect(onRunHere).not.toHaveBeenCalled();
+      await act(async () => choose());
+      await act(async () => fireEvent.click(screen.getByRole('button', { name: '再做一次' })));
+      expect(onRunHere).toHaveBeenCalledTimes(1);
+    } finally { connection.stop(); }
+  });
+
+  it('asks before running locally when the create receipt is missing offline', async () => {
+    const record = {
+      kind: 'upload' as const, serverId: 's', task: TASK, scan: null, state: 'uploading' as const, creating: true, clientRequestId: 'r',
+      uploadId: null, confirmed: [], putRequestIds: {}, commitRequestId: 'commit', createRequestId: 'create',
+    };
+    vi.stubGlobal('__ABU_SHELL__', { cloud: vi.fn(async (action: string) => ({
+      ok: true, value: action === 'upload.list' ? [record] : { ...record, state: 'abandoning' },
+    })) });
+    const snapshot = vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue({
+      status: 'offline', revision: 1, server: { serverId: 's', deviceId: 'd', serverName: 'S', serverEndpointId: 'ep' },
+    });
+    try {
+      useCloudTaskStore.getState().setSend(LOCAL_ID, send({ phase: 'failed', failure: { kind: 'offline' }, record: { ...record, creating: undefined } }));
+      const onRunHere = renderStatus();
+      await act(async () => fireEvent.click(screen.getByRole('button', { name: '改用这台电脑' })));
+      expect(onRunHere).not.toHaveBeenCalled();
+      expect(screen.getByText(getI18n().cloud.mayHaveRun)).toBeVisible();
+      await act(async () => fireEvent.click(screen.getByRole('button', { name: '再做一次' })));
+      expect(onRunHere).toHaveBeenCalledTimes(1);
+    } finally { snapshot.mockRestore(); vi.unstubAllGlobals(); }
   });
 
   it('runs here once while forgetting a failed cloud upload', async () => {
@@ -386,29 +513,29 @@ describe('CloudTaskStatus', () => {
   it('says why a cloud folder refused an attachment held there in another spelling', () => {
     useCloudTaskStore.getState().setSend(LOCAL_ID, send({ phase: 'failed', failure: { kind: 'nameConflict' } }));
     renderStatus();
-    expect(screen.getByText('上传失败：和另一个文件只差大小写或写法，在有些电脑上会被当成同一个文件')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '重新上传' })).toBeInTheDocument();
+    expect(screen.getByText('和另一个文件只差大小写或写法，在有些电脑上会被当成同一个文件')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '重试' })).toBeInTheDocument();
   });
 
   it('says a folder of the same name is in the cloud folder when it refused an attachment for that', () => {
     useCloudTaskStore.getState().setSend(LOCAL_ID, send({ phase: 'failed', failure: { kind: 'nameTakenByFolder' } }));
     renderStatus();
-    expect(screen.getByText('上传失败：已经有同名的文件夹')).toBeInTheDocument();
+    expect(screen.getByText('已经有同名的文件夹')).toBeInTheDocument();
   });
 
   it('says a file of the same name is in the cloud folder when it holds the name of a folder on the way', () => {
     useCloudTaskStore.getState().setSend(LOCAL_ID, send({ phase: 'failed', failure: { kind: 'nameTakenByFile' } }));
     renderStatus();
-    expect(screen.getByText('上传失败：已经有同名的文件')).toBeInTheDocument();
+    expect(screen.getByText('已经有同名的文件')).toBeInTheDocument();
   });
 
-  it('shows both sizes when the folder does not fit, with 改用这台电脑 and no 重新上传', () => {
+  it('shows both sizes and retry when the folder does not fit', () => {
     useCloudTaskStore.getState().setSend(LOCAL_ID, send({ phase: 'noSpace', neededBytes: 20 * 1024 * 1024, freeBytes: 5 * 1024 * 1024 }));
     renderStatus();
-    const status = screen.getByTestId('cloud-task-status');
+    const status = screen.getByText('发送失败').parentElement!;
     expect(status).toHaveTextContent('20.0 MB');
     expect(status).toHaveTextContent('5.0 MB');
-    expect(screen.queryByRole('button', { name: '重新上传' })).toBeNull();
+    expect(screen.getByRole('button', { name: '重试' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '改用这台电脑' })).toBeInTheDocument();
   });
 

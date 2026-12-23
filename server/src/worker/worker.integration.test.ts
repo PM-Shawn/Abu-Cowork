@@ -4407,6 +4407,19 @@ document.getElementById('user').addEventListener('input', () => {
     expect(latest?.runState).toBe(risk === 'high' ? 'suspended' : 'completed');
   }, 20_000);
 
+  it('saves what the model service answered with the failed message, without its key', async () => {
+    const run = await fixture(() => ({ status: 400, message: 'Rejected for key worker-secret-marker' }));
+    const options = run.options();
+    const attempt = await launch(options);
+    expect((await settle(attempt)).settled, attempt.stderr()).toMatchObject({ stopReason: 'error' });
+    const ledger = await fs.readFile(createConversationPaths(options.dataDir).messagesPath(options.start.conversationId), 'utf8');
+    expect(latestRunRow(projectLedger({ ledgerText: ledger }).messages)).toMatchObject({
+      runState: 'failed',
+      runErrorDetails: { status: 400, summary: 'Rejected for key [REDACTED]' },
+    });
+    expect(ledger).not.toContain('worker-secret-marker');
+  }, 20_000);
+
   it('bundles no desktop store, component or window package', async () => {
     const metafile = await buildWorker({ outfile: path.join(scratch, 'worker-check.mjs') });
     const inputs = Object.keys(metafile.inputs);

@@ -4,6 +4,7 @@ import { RpcErrorCode } from '@abu/protocol';
 import { projectLedger, STREAM_SNAPSHOT_FILENAME } from '@/core/session/ledgerReader';
 import type { Message, ToolCall, ToolCallForContext } from '@/types';
 import type { ExecutionStepSnapshot } from '@/types/execution';
+import { unsavedInput } from '../daemon/startFile';
 import { isReservedEnvironmentId } from '../env/driver';
 import { listDevices, removeDevices, renameDevice, type Device } from '../store/devices';
 import type { Store } from '../store/store';
@@ -164,6 +165,8 @@ export function registerCoreMethods(router: MethodRouter, deps: CoreMethodDeps):
 
   router.register('conversations.read', ({ id, fromLine, beforeLine, limit }) => {
     const { messages } = readMessages(deps.store, id);
+    const input = unsavedInput(deps.store, id, messages);
+    if (input) messages.push(input);
     const total = messages.length;
     let first: number;
     let end: number;

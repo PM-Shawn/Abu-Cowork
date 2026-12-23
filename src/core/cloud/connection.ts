@@ -10,7 +10,7 @@ import { watchRemoteControl } from './remoteControl';
 import { watchConversationMirrors } from './conversationMirror';
 import type { AutomationSession } from './scheduleLocation';
 import { APP_VERSION } from '@/utils/version';
-import { restoreDequeuedUserInput } from '@/core/agent/userInputQueue';
+import { savePausedInputs } from './opRunner';
 import { forgetSentToServer, localConversationId } from './handoffStore';
 import { localIdForCloud, useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { forgetServerConversations } from './serverStartedRecord';
@@ -58,6 +58,8 @@ export type CloudStatus =
 
 export interface CloudSnapshot {
   status: CloudStatus;
+  /** Last hello for this pairing, retained while the connection is down. */
+  dataEpoch?: string;
   reason?: string;
   server: PairedServer | null;
   /** Grows whenever lists read earlier may be out of date (a new connection, a reset). */
@@ -239,7 +241,7 @@ export class CloudConnection {
     if (client.hello) {
       this.automations = { serverId: server.serverId, call: client.call.bind(client), capabilities: client.hello.capabilities };
     }
-    this.update({ status: 'connected', revision: this.snapshot.revision + 1 });
+    this.update({ status: 'connected', revision: this.snapshot.revision + 1, dataEpoch: client.hello!.dataEpoch });
     try {
       await client.subscribe(null, (event) => {
         if (this.client !== client) return;
@@ -298,7 +300,7 @@ export class CloudConnection {
     if (serverId !== undefined) forgetSentToServer(serverId);
     forgetServerConversations();
     this.attempts = 0;
-    this.update({ status: 'unpaired', server: null });
+    this.update({ status: 'unpaired', server: null, dataEpoch: undefined });
   }
 
   /** Pairs with the code shown on the server; `ownAddress` is the 「使用自己的地址」 field. */
@@ -316,7 +318,7 @@ export class CloudConnection {
     this.client?.close();
     this.client = null;
     this.attempts = 0;
-    this.update({ server });
+    this.update({ server, dataEpoch: undefined });
     if (result.compatibility !== 'ok') {
       this.update({ status: compatibilityStatus[result.compatibility] });
       return { kind: result.compatibility };
@@ -335,22 +337,30 @@ export class CloudConnection {
     return client;
   }
 
+  private readonly restoredStops = new Set<string>();
+
   call: CloudClient['call'] = async (method, params, options) => {
     const client = this.connected();
-    const serverId = this.snapshot.server!.serverId;
-    const localId = method === 'tasks.stop' && params && 'conversationId' in params && typeof params.conversationId === 'string'
-      ? localIdForCloud(useCloudTaskStore.getState().links, params.conversationId, serverId) ?? localConversationId(params.conversationId, serverId)
+    const { serverId, deviceId } = this.snapshot.server!;
+    const origin = (method === 'tasks.stop' || method === 'goals.pause') && params && 'conversationId' in params && typeof params.conversationId === 'string'
+      ? { serverId, deviceId, dataEpoch: client.hello!.dataEpoch, conversationId: params.conversationId }
       : undefined;
+    const localId = origin
+      ? localIdForCloud(useCloudTaskStore.getState().links, origin.conversationId, serverId) ?? localConversationId(origin.conversationId, serverId)
+      : undefined;
+    const stopKey = localId && params && 'clientRequestId' in params
+      ? JSON.stringify([origin, localId, params.clientRequestId]) : undefined;
     const result = await client.call(method, params, options);
-    if (localId && 'queuedInputs' in result && Array.isArray(result.queuedInputs)) {
-      for (const input of [...result.queuedInputs].reverse()) restoreDequeuedUserInput(localId, input);
+    if (origin && localId && stopKey && !this.restoredStops.has(stopKey) && 'queuedInputs' in result && Array.isArray(result.queuedInputs)) {
+      await savePausedInputs(localId, origin, result.queuedInputs, stopKey);
+      this.restoredStops.add(stopKey);
     }
     return result;
   };
   prepareCall: CloudClient['prepareCall'] = (method, params) => this.connected().prepareCall(method, params);
 
-  stopViewedTask(conversationId: string) {
-    return this.call('tasks.stop', { conversationId, clientRequestId: this.deps.newRequestId() });
+  stopViewedTask(conversationId: string, clientRequestId = this.deps.newRequestId()) {
+    return this.call('tasks.stop', { conversationId, clientRequestId });
   }
 
   connectionClock() {

@@ -211,7 +211,7 @@ describe('worker settings from the desktops', () => {
     expect(unhandled).toEqual([]);
     const run = runOf(fixture, 'a');
     expect(run).toMatchObject({ state: 'failed', error: 'settingsNotSynced' });
-    expect(runStates(fixture.published, 'a').at(-1)).toEqual({ conversationId: 'a', runId: run.id, state: 'failed', reason: 'settingsNotSynced' });
+    expect(runStates(fixture.published, 'a').at(-1)).toEqual({ conversationId: 'a', runId: run.id, inputId: run.id, state: 'failed', reason: 'settingsNotSynced' });
     expect(fixture.store.db.prepare('SELECT count(*) AS count FROM notifications').get()).toEqual({ count: 0 });
     expect(fixture.model.calls).toEqual([]);
 

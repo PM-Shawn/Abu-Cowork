@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { watchResult } from './liveOutput.ts';
 import { recallLimits, searchLimits } from './toolLimits.ts';
 import { ack, base64, empty, id, jsonObject, jsonValue, sha256, uint } from './methods/common.ts';
-import { goalState, permissionMode, taskEvents } from './methods/tasks.ts';
+import { generatedTitle, goalState, handoffQueuedInput, permissionMode, proposalSignal, taskEvents } from './methods/tasks.ts';
 import { adminMethods } from './methods/admin.ts';
 import { ProtocolError } from './errors.ts';
 import { localStepFields, localStepResult } from './methods/handoff.ts';
@@ -57,6 +57,8 @@ export const serverTool = z.strictObject({
 });
 
 const startParams = z.strictObject({
+  initialTitle: z.string().optional(),
+  proposal: proposalSignal.optional(),
   runId: id,
   conversationId: id,
   mode: z.enum(['new', 'resume']),
@@ -188,6 +190,8 @@ export const daemonMethods = {
   'browser.login.invalidate': { params: z.strictObject({ site: id }), result: ack },
   'browser.login.refresh': { params: snapshot.extend({ sites: z.array(id) }), result: ack },
   'browser.frame': { params: z.strictObject({ transferId: id, data: base64.max(24 * 1024 * 1024) }), result: ack },
+  'input.takeSteering': { params: empty, result: z.strictObject({ items: z.array(handoffQueuedInput) }) },
+  'input.acceptSteering': { params: z.strictObject({ ids: z.array(id).min(1) }), result: ack },
   'state.load': { params: empty, result: z.strictObject({ revision: uint, state: jsonObject }).nullable() },
   'state.save': {
     params: z.strictObject({ expectedRevision: uint, state: jsonObject }),
@@ -253,7 +257,8 @@ export const daemonMethods = {
     result: toolResult,
   },
   'run.settled': {
-    params: z.strictObject({ stopReason, roundsUsed: uint, error: z.string().optional() }),
+    params: z.strictObject({ stopReason, roundsUsed: uint, error: z.string().optional(),
+      generatedTitle: generatedTitle.optional(), proposal: proposalSignal.optional() }),
     result: ack,
   },
   // A `manage_goal` call of the run's model. The daemon owns the goal: it applies the call

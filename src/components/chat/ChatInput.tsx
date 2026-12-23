@@ -84,6 +84,7 @@ import { useRunLocationStore } from '@/stores/runLocationStore';
 import { CloudConnectionContext } from '@/hooks/useCloudConnection';
 import { useCloudConversationId, useIsCloudConversation } from '@/hooks/useConversationMove';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
+import { abandonCloudSend } from '@/core/cloud/cloudTaskRuntime';
 import PromoteToProjectHint from '@/components/chat/PromoteToProjectHint';
 import PermissionModeChip from '@/components/chat/PermissionModeChip';
 import { serializeReferences } from '@/utils/referenceSerializer';
@@ -671,8 +672,43 @@ const SendButton = memo(function SendButton({ ref, label, reason, onSend }: { re
   );
 });
 
-const StopButton = memo(function StopButton({ label, onStop }: { label: string; onStop: () => void }) {
-  return <IconButton variant="secondary" icon={AppIcons.stop} label={label} onClick={onStop} />;
+const StopButton = memo(function StopButton({ label, onStop, cloudId }: { label: string; onStop: () => void; cloudId?: string }) {
+  const { t } = useI18n();
+  const cloud = useContext(CloudConnectionContext);
+  const snapshot = useSyncExternalStore(cloud.subscribe, cloud.getSnapshot);
+  const listed = useCloudTaskStore(s => cloudId ? s.conversations[cloudId] : undefined);
+  const origin = listed?.listOrigin;
+  const offline = !!cloudId && (snapshot.status !== 'connected' || listed?.listRevision !== snapshot.revision
+    || !snapshot.server || listed.serverId !== snapshot.server.serverId
+    || (origin && (origin.deviceId !== snapshot.server.deviceId || (snapshot.dataEpoch && origin.dataEpoch !== snapshot.dataEpoch))));
+  const request = useRef<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [retry, setRetry] = useState(false);
+  useEffect(() => {
+    if (!busy) return;
+    const timer = setTimeout(() => { setRetry(true); setBusy(false); }, 8000);
+    return () => clearTimeout(timer);
+  }, [busy]);
+  const stop = async () => {
+    if (!cloudId) return onStop();
+    if ((request.current && !retry) || offline || cloud.getSnapshot() !== snapshot
+      || useCloudTaskStore.getState().conversations[cloudId] !== listed) return;
+    const id = request.current ?? crypto.randomUUID();
+    request.current = id;
+    setRetry(false);
+    setBusy(true);
+    try {
+      await cloud.stopViewedTask(cloudId, id);
+    } finally {
+      if (request.current === id) {
+        request.current = null;
+        setBusy(false);
+        setRetry(false);
+      }
+    }
+  };
+  return <IconButton variant="secondary" icon={AppIcons.stop} busy={busy || !!offline}
+    label={busy ? t.cloud.stoppingTask : retry && !offline ? t.cloud.resendStop : label} onClick={() => void stop()} />;
 });
 
 const AttachmentStrip = memo(function AttachmentStrip({ images, files, references, isWelcome, conversationId, workspacePath, onRemoveImage, onRemoveFile, onRemoveReference }: {
@@ -909,14 +945,11 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
   // a different project's "+" while welcome is already mounted).
   const [pendingFolder, setPendingFolder] = useState<string | null>(null);
   const [selectedCloudFolder, setSelectedCloudFolder] = useState<CloudFolderOption | null>(null);
-  const [cloudBlock, setCloudBlock] = useState<'scanning' | 'space' | null>(null);
+  const [cloudBlock, setCloudBlock] = useState<'scanning' | 'space' | 'unreadable' | null>(null);
   const cloudAvailable = isCloudAvailable();
   const runLocation = useRunLocationStore((s) => s.lastRunLocation);
   const setLastRunLocation = useRunLocationStore((s) => s.setLastRunLocation);
   const cloudFolders = useCloudTaskStore((s) => s.cloudFolders);
-  const pendingPermissionMode = useChatStore((s) => s.pendingPermissionMode);
-  const globalPermissionMode = useSettingsStore((s) => s.permissionMode);
-  const effectivePermissionMode = pendingPermissionMode ?? globalPermissionMode;
   const cloud = useContext(CloudConnectionContext);
   const cloudSnapshot = useSyncExternalStore(cloud.subscribe, cloud.getSnapshot);
   // The run location shows 「云端」 only while a server is paired (RunLocationSelect).
@@ -958,7 +991,11 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
   );
 
   // Chat-only derived state
-  const isRunning = !answeringCloudQuestion && activeConv?.status === 'running';
+  const cloudStatus = useCloudTaskStore(s => cloudId ? s.conversations[cloudId]?.status : undefined);
+  const sendPhase = useCloudTaskStore(s => activeConvId ? s.sends[activeConvId]?.phase : undefined);
+  const preparing = !cloudId && (sendPhase === 'preparing' || sendPhase === 'uploading');
+  const isRunning = !answeringCloudQuestion && (preparing || (cloudStatus && activeConv?.readOnly
+    ? ['running', 'queued', 'waiting', 'retrying'].includes(cloudStatus) : activeConv?.status === 'running'));
   const isAdmissionPendingForDraft = draftRuntimeState.pendingAdmissions > 0;
   const isStreaming = !isWelcome && isRunning;
   // A managed provider names its models itself; show the id as given even
@@ -1405,8 +1442,8 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
   ]);
 
   const handleStop = useCallback(() => {
-    if (cloudId) {
-      if (cloud.getSnapshot() === cloudSnapshot && cloudSnapshot.status === 'connected') void cloud.stopViewedTask(cloudId);
+    if (preparing && activeConvId && !useCloudTaskStore.getState().links[activeConvId]) {
+      void abandonCloudSend(cloud, activeConvId);
       return;
     }
     if (activeConvIsCloud || activeConv?.readOnly) return;
@@ -1414,7 +1451,7 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
       void detachImageEdits(activeConvId);
       cancelStreaming(activeConvId, { source: 'chat-input-stop-button' });
     }
-  }, [activeConvId, cancelStreaming, cloudId, cloud, cloudSnapshot, activeConvIsCloud, activeConv?.readOnly]);
+  }, [activeConvId, cancelStreaming, activeConvIsCloud, activeConv?.readOnly, preparing, cloud]);
 
   // File drag & drop (always called; works for both variants)
   const handleFileDrop = useCallback(async (paths: string[]) => {
@@ -2011,28 +2048,38 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
     // sends made while the run is still executing. finishPendingSend is
     // idempotent — the .finally below stays as the release path for
     // never-accepted sends.
-    const onAccepted = () => finishPendingSend();
+    const pendingCloudDraft = cloudSendOptions?.followUp ? currentDraftRef.current : undefined;
+    const onAccepted = () => {
+      if (pendingCloudDraft) {
+        if (currentDraftKeyRef.current === sentDraftKey) {
+          if (JSON.stringify(currentDraftRef.current) === JSON.stringify(pendingCloudDraft)) resetInput();
+        } else if (JSON.stringify(readComposerDraft(sentDraftKey)) === JSON.stringify(pendingCloudDraft)) {
+          clearComposerDraft(sentDraftKey, { disposeResources: false });
+        }
+      }
+      finishPendingSend();
+    };
     try {
       sendResult = cloudSendOptions
         ? onSend(message, images.length > 0 ? images : undefined, cloudSendOptions.followUp ? undefined : cloudSendOptions.localFolderPath, onAccepted, undefined, cloudSendOptions)
         : onSend(message, images.length > 0 ? images : undefined, isWelcome ? localWorkspace : undefined, onAccepted);
     } catch (error) {
       finishPendingSend();
-      restoreInput(sentDraft, sentDraftKey);
+      if (!pendingCloudDraft) restoreInput(sentDraft, sentDraftKey);
       throw error;
     }
-    resetInput();
+    if (!pendingCloudDraft) resetInput();
     if (sendResult && typeof sendResult.then === 'function') {
       void sendResult.then(
         (accepted) => {
           if (accepted === false) {
-            restoreInput(sentDraft, sentDraftKey);
+            if (!pendingCloudDraft) restoreInput(sentDraft, sentDraftKey);
           } else {
             releaseTokenFiles(sentDraft.files);
           }
         },
         // A send that throws definitely did not take the message.
-        () => restoreInput(sentDraft, sentDraftKey),
+        () => { if (!pendingCloudDraft) restoreInput(sentDraft, sentDraftKey); },
       ).finally(() => {
         finishPendingSend();
       });
@@ -2250,7 +2297,7 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
   // only place the shortcuts are written down, so it has to track both the
   // chosen behavior and the platform's send modifier.
   const cloudReason = isCloudNewTask && cloudBlock
-    ? (cloudBlock === 'scanning' ? t.cloud.sendScanning : t.cloud.sendNoSpace)
+    ? (cloudBlock === 'scanning' ? t.cloud.sendScanning : cloudBlock === 'unreadable' ? t.cloud.sendUnavailable : t.cloud.sendNoSpace)
     : undefined;
   if (disabledReason) {
     return (
@@ -2328,18 +2375,7 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
           <ConnectedCloudPreSend
             localFolderPath={localWorkspace}
             hasCloudFolder={selectedCloudFolder !== null}
-            permissionMode={effectivePermissionMode}
             onBlockChange={setCloudBlock}
-            onSmart={() => {
-              useChatStore.getState().setPendingPermissionMode('smart');
-              textareaRef.current?.focus();
-            }}
-            onUseThisComputer={() => {
-              setSelectedCloudFolder(null);
-              setCloudBlock(null);
-              setLastRunLocation('local');
-              textareaRef.current?.focus();
-            }}
           />
         )}
 
@@ -2509,7 +2545,7 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
                 {voiceControl}
 
                 {isStreaming ? (
-                  <StopButton label={t.chat.stop} onStop={handleStop} />
+                  <StopButton key={cloudId} cloudId={cloudId ?? undefined} label={t.chat.stop} onStop={handleStop} />
                 ) : (
                   <SendButton ref={sendButtonRef} label={sendTooltip} reason={sendReason} onSend={sendFromButton} />
                 )}

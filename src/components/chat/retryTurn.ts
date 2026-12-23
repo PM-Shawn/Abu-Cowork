@@ -4,7 +4,7 @@ import { useChatStore } from '@/stores/chatStore';
 import type { Conversation, Message } from '@/types';
 import { announceChatTurnScrollIntent } from './chatTurnScrollIntent';
 import { rebuildImageAttachments } from './imageAttachmentRebuild';
-import type { RedoOutcome, RedoRequest } from './redoTurn';
+import { canRedoConversation, type RedoOutcome, type RedoRequest } from './redoTurn';
 import { ensureConversationModelUsable } from './sendModelGuard';
 import { runRequestText } from '@/utils/steeredTurn';
 
@@ -46,6 +46,7 @@ export async function retryTurn({ conversation, userMessage, entry, redo, chatTe
   redo: (request: RedoRequest) => Promise<RedoOutcome>;
   chatText: TranslationDict['chat'];
 }): Promise<void> {
+  if (conversation.readOnly || !canRedoConversation(conversation.id)) return;
   if (!ensureConversationModelUsable(conversation, chatText)) return;
   const conversationId = conversation.id;
   const images = rebuildImageAttachments(userMessage.content, `run-retry-${Date.now()}`);

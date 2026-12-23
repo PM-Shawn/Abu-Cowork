@@ -17,6 +17,7 @@ import { DATA_EPOCH_SQL, locationRevisionKey } from '../store/settings';
 import { fatal, pendingWork, SQLiteFailure, StorageFailure, type Store } from '../store/store';
 import type { RunService } from './runs';
 import { conversationDirectory, makeDirectory, RUN_STATE_FILENAME } from './runState';
+import { unsavedInput } from './startFile';
 import { INCOMING, removeAfterCommit, renameAfterCommit, requireFinishedFileOps } from './fileOps';
 import { GOAL_FILENAME, readConversationGoal } from './goals';
 import { handoffCheckpoint, heldRunKey, restoreHeldRun, stagedLedger } from './heldRuns';
@@ -165,12 +166,17 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     const meta = service().goals.reader.getIndexEntry(id);
     if (!meta) throw new RpcFailure(RpcErrorCode.notFound, 'Conversation not found');
     const jsonFile = (name: string) => JSON.parse(read(dir, name) ?? 'null');
-    const currentLedger = read(dir, 'messages.jsonl') ?? '';
+    const snapshot = read(dir, 'stream-snapshot.json');
+    const savedLedger = read(dir, 'messages.jsonl') ?? '';
+    // A package lists an unstarted message among its queued inputs; a copy shows it in the conversation.
+    const input = preparing ? undefined
+      : unsavedInput(store, id, projectLedger({ ledgerText: savedLedger, snapshotText: snapshot }).messages);
+    const currentLedger = input
+      ? `${savedLedger}${savedLedger && !savedLedger.endsWith('\n') ? '\n' : ''}${JSON.stringify(input)}\n` : savedLedger;
     const active = service().activeRun(id);
     const step = preparing && active ? portableStep(store, id, currentLedger) : undefined;
     const held = store.db.prepare('SELECT 1 FROM settings WHERE key=?').get(heldRunKey(id));
     const ledger = step?.ledger ?? (preparing && !active && !held ? endedLedger(store, currentLedger) : currentLedger);
-    const snapshot = read(dir, 'stream-snapshot.json');
     const { messages } = projectLedger({ ledgerText: ledger, snapshotText: snapshot });
     // A conversation a computer gave back to the cloud has no run settings: it takes those a new
     // task gets now, in its package and in the index entry of its copies alike.
@@ -271,7 +277,7 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     } else makeDirectory(workspaceDirectory(store.dataDir, 'empty', id));
     const dir = conversationDirectory(store.dataDir, id);
     makeDirectory(dir, 0o700);
-    const locationNote = { id: randomUUID(), role: 'system', content: getI18n().cloudRun.movedToCloud, timestamp: store.now(), plannedSteps: packet.plannedSteps };
+    const locationNote = { id: randomUUID(), role: 'system', isSystem: true, content: getI18n().cloudRun.movedToCloud, timestamp: store.now(), plannedSteps: packet.plannedSteps };
     const previous = ledger.trimEnd();
     const transferredLedger = (previous ? previous + '\n' : '') + JSON.stringify(locationNote) + '\n';
     const files: Record<string, string | null> = Object.fromEntries(Object.entries(packet.files)

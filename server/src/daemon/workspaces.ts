@@ -13,9 +13,10 @@ import { environmentId, isReservedEnvironmentId, type Workspace } from '../env/d
 import { inFolder } from './heldFolder';
 import { normalizeObjective } from '@/core/goal/goalTransitions';
 import { readConversationGoal } from './goals';
-import { queuePositions } from './queue';
+import { activeConversationRun, queuedInputsFor, queuePositions, runInputId } from './queue';
 import { currentWait } from './waits';
 import type { RunService } from './runs';
+import { isSteerableText } from '@/core/agent/userInputQueue';
 import { makeDirectory } from './runState';
 
 type WorkspaceKind = Workspace['kind'];
@@ -236,7 +237,11 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
       const needs = { permissionMode: !conversation.permission_mode, model: !conversation.model };
       const defaults = needs.permissionMode || needs.model ? runs().defaultRunSettings(needs) : undefined;
       const message = messageWithAttachments(params.message, attachments.map((path) => `${CLOUD_WORKSPACE}/${path}`));
-      runs().enqueue({ conversationId: params.conversationId, source: 'user', message, hidden: false, createdByDeviceId: deviceId }, () => {
+      const queued = activeConversationRun(store, params.conversationId) && runs().queueFollowUp(params.conversationId, {
+        id: params.clientRequestId, text: message, timestamp: store.now(),
+      }, !attachments.length && isSteerableText(message));
+      if (!queued) runs().enqueue({ conversationId: params.conversationId, source: 'user', message, hidden: false, createdByDeviceId: deviceId,
+        queuedInput: { id: params.clientRequestId, timestamp: store.now() } }, () => {
         // The message is written under the current number: a place a restored backup brought back is no longer taken back.
         store.db.prepare(`UPDATE conversations SET location_epoch=${DATA_EPOCH_SQL},permission_mode=COALESCE(permission_mode,?),model=COALESCE(model,?) WHERE id=?`)
           .run(defaults?.permissionMode ?? null, defaults?.model ?? null, params.conversationId);
@@ -262,16 +267,19 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
       const positions = new Map(queuePositions(store).map((entry) => [entry.conversationId, entry.position]));
       const waitingRun = store.db.prepare("SELECT id FROM runs WHERE conversation_id = ? AND state = 'waiting'");
       // Runs are numbered as they are created; an end time can go back with the server clock.
-      const lastRun = store.db.prepare('SELECT state, error FROM runs WHERE conversation_id = ? ORDER BY rowid DESC LIMIT 1');
+      const lastRun = store.db.prepare('SELECT id, state, error FROM runs WHERE conversation_id = ? ORDER BY rowid DESC LIMIT 1');
       const failureReason = (conversationId: string) => {
-        const run = lastRun.get(conversationId) as { state: string; error: string | null } | undefined;
+        const run = lastRun.get(conversationId) as { id: string; state: string; error: string | null } | undefined;
         const reason = runFailureReason.safeParse(run?.state === 'failed' ? run.error : undefined);
-        return reason.success ? { reason: reason.data } : {};
+        const inputId = run?.state === 'failed' && runInputId(store, run.id);
+        return { ...(reason.success && { reason: reason.data }), ...(inputId && { inputId, runId: run!.id }) };
       };
       return rows.map((row) => {
+        const queuedInputs = row.location === 'cloud' ? queuedInputsFor(store, row.id) : [];
         const goal = row.location === 'cloud' ? readConversationGoal(store, row.id) : null;
         return {
           id: row.id,
+          ...(queuedInputs.length && { queuedInputs }),
           title: row.title,
           ...(row.location_revision !== null && { locationRevision: Number(row.location_revision) }),
           location: row.location,

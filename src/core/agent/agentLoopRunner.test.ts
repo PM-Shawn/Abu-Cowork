@@ -4279,6 +4279,19 @@ describe('agentLoopRunner', () => {
       expect(agentStartRequestMock).not.toHaveBeenCalled();
     });
 
+    it('starts no local run while the conversation is being sent to the cloud', async () => {
+      const { runAgentLoopDispatched } = await importFresh();
+      const { useCloudTaskStore } = await import('@/stores/cloudTaskStore');
+      const store = useCloudTaskStore.getState();
+      store.setUploadRequest('conv-1', { clientRequestId: 'upload', messageId: 'message' });
+      try {
+        await expect(runAgentLoopDispatched('conv-1', 'edited')).resolves.toMatchObject({ reason: 'error', messageTaken: false });
+        expect(chatStoreAddMessageMock).not.toHaveBeenCalled();
+        expect(runAgentLoopMock).not.toHaveBeenCalled();
+        expect(agentStartRequestMock).not.toHaveBeenCalled();
+      } finally { store.setUploadRequest('conv-1', null); }
+    });
+
     it('holds new local sends during handoff and waits for an earlier send to start and settle', async () => {
       const { runAgentLoopDispatched, findRunSessionForConversation } = await importFresh();
       const { beginConversationHandoff } = await import('@/core/cloud/localDispatchHandoff');
@@ -4687,6 +4700,62 @@ describe('agentLoopRunner', () => {
 
       const queueShape = (real: typeof import('./userInputQueue'), conversationId: string) =>
         real.getQueuedInputs(conversationId).map((qi) => [qi.text, qi.delivery ?? 'after-run']);
+
+      it('delivers a correction typed while the visible foreground run is starting to its first step boundary once', async () => {
+        const real = await useRealQueue();
+        const { runAgentLoopDispatched } = await importFresh();
+        const runs = deferredRuns();
+        const ready = deferred<void>();
+        waitForSidecarVenueMock.mockReturnValueOnce(ready.promise);
+        try {
+          const running = runAgentLoopDispatched('conv-1', '整理每日记录', { initiatedBy: 'user' });
+          await waitForCall(waitForSidecarVenueMock);
+          expect(chatDeltaSetConversationStatusMock).toHaveBeenCalledWith('conv-1', 'running');
+          expect(runs).toHaveLength(0);
+          const input = real.enqueueUserInput('conv-1', '补充说明')!;
+          ready.resolve();
+          await waitForRuns(runs, 1);
+          const { runId } = runs[0];
+          expect(input).toMatchObject({ delivery: 'steer', runId });
+          const take = handlerFor(onSidecarRequest, 'input.takeSteering');
+          expect(await take({ runId })).toEqual({ items: [{ id: input.id, text: input.text, timestamp: input.timestamp }] });
+          expect(await take({ runId })).toEqual({ items: [] });
+          getConversationMock.mockReturnValue({
+            id: 'conv-1', status: 'running', messages: [{ id: real.steeredMessageId(input.id), role: 'user', content: input.text }],
+          });
+          runs[0].settle({ reason: 'completed' });
+          await running;
+          expect(runs).toHaveLength(1);
+          expect(real.getQueuedInputs('conv-1')).toEqual([]);
+        } finally {
+          real.clearInputQueue('conv-1');
+        }
+      });
+
+      it('releases and pauses a correction on Stop before the sidecar is ready', async () => {
+        const real = await useRealQueue();
+        const { runAgentLoopDispatched } = await importFresh();
+        const controller = new AbortController();
+        getAbortControllerMock.mockReturnValue(controller);
+        const ready = deferred<void>();
+        waitForSidecarVenueMock.mockReturnValueOnce(ready.promise);
+        try {
+          const running = runAgentLoopDispatched('conv-1', '整理每日记录', { initiatedBy: 'user' });
+          await waitForCall(waitForSidecarVenueMock);
+          const input = real.enqueueUserInput('conv-1', '补充说明')!;
+          controller.abort('user');
+          ready.reject(new Error('stopped'));
+          await expect(running).resolves.toMatchObject({ reason: 'aborted' });
+          expect(input.delivery).toBe('steer');
+          expect(queueShape(real, 'conv-1')).toEqual([['补充说明', 'after-run']]);
+          expect(real.isUserInputQueuePaused('conv-1')).toBe(true);
+          real.resumeUserInputQueue('conv-1');
+          expect(real.dequeueNextUserInput('conv-1')?.id).toBe(input.id);
+          expect(real.enqueueUserInput('conv-1', 'later')?.delivery).toBeUndefined();
+        } finally {
+          real.clearInputQueue('conv-1');
+        }
+      });
 
       it('sidecar: Stop A, steer-type into C, C ends without taking it, 「继续队列」 starts D: D is handed nothing of C\'s, and C\'s message runs after D', async () => {
         const real = await useRealQueue();

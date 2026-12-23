@@ -1,16 +1,18 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
+import { sameCloudOrigin, setQueueOriginReader, type CloudInputOrigin } from '@/core/agent/queuedInputOrigin';
+import { cloudConnection } from './connection';
 
 export type HandoffState = 'waitingForCloudBoundary' | 'uploading' | 'checkingLocation' | 'cloud' | 'waitingForDeviceBoundary' | 'writingBack' | 'needsFolder' | 'device';
 export interface OutgoingMove extends IncomingMove {
   armed?: string;
-  queuedInputs: { id: string; text: string; timestamp: number }[];
+  queuedInputs: { id: string; text: string; timestamp: number; cloudOrigin?: CloudInputOrigin }[];
   /** The conversation's location revision the transfer was sent from. */
   locationRevision: number;
   /** The upload of the conversation's folder the transfer names (the record's `clientRequestId`). */
   uploadRequestId?: string;
 }
-export interface IncomingMove { serverId: string; deviceId: string; requestId: string }
+export interface IncomingMove { serverId: string; deviceId: string; requestId: string; conversationId?: string; dataEpoch?: string }
 export interface InstalledMove extends IncomingMove {
   completeId: string;
   completed?: boolean;
@@ -34,6 +36,7 @@ export interface CheckedServer {
   deletedCursor: number;
 }
 interface HandoffStore {
+  writableOn: Record<string, CloudInputOrigin>;
   conversations: Record<string, HandoffState>;
   outgoing: Record<string, OutgoingMove>;
   incoming: Record<string, IncomingMove>;
@@ -57,17 +60,17 @@ interface HandoffStore {
    */
   earlierPairings: Record<string, { serverId: string; deviceId: string }>;
 }
-type PersistedHandoffs = Pick<HandoffStore, 'outgoing' | 'incoming' | 'installed' | 'epochs' | 'sent' | 'serverConversations' | 'earlierPairings'>;
+type PersistedHandoffs = Pick<HandoffStore, 'outgoing' | 'incoming' | 'installed' | 'epochs' | 'sent' | 'serverConversations' | 'earlierPairings' | 'writableOn'>;
 export const useHandoffStore = create<HandoffStore>()(persist(() => ({
-  conversations: {}, outgoing: {}, incoming: {}, installed: {}, epochs: {}, sent: {}, serverConversations: {}, earlierPairings: {},
+  conversations: {}, outgoing: {}, incoming: {}, installed: {}, epochs: {}, sent: {}, serverConversations: {}, earlierPairings: {}, writableOn: {},
 }), {
-  name: 'abu-cloud-handoff', version: 8,
-  partialize: ({ outgoing, incoming, installed, epochs, sent, serverConversations, earlierPairings }): PersistedHandoffs =>
-    ({ outgoing, incoming, installed, epochs, sent, serverConversations, earlierPairings }),
+  name: 'abu-cloud-handoff', version: 10,
+  partialize: ({ outgoing, incoming, installed, epochs, sent, serverConversations, earlierPairings, writableOn }): PersistedHandoffs =>
+    ({ outgoing, incoming, installed, epochs, sent, serverConversations, earlierPairings, writableOn }),
   migrate: (persisted, version) => {
     let state = persisted as PersistedHandoffs;
     // Versions before 3 kept nothing that is still read.
-    if (version < 3) state = { outgoing: {}, incoming: {}, installed: {}, epochs: {}, sent: {}, serverConversations: {}, earlierPairings: {} };
+    if (version < 3) state = { outgoing: {}, incoming: {}, installed: {}, epochs: {}, sent: {}, serverConversations: {}, earlierPairings: {}, writableOn: {} };
     if (version < 4) state = { ...state, epochs: {} };
     // Versions 3 and 4 kept no location revision with a move: settled from 0, a move whose receipt
     // is gone counts as accepted while the conversation is in the cloud.
@@ -81,9 +84,31 @@ export const useHandoffStore = create<HandoffStore>()(persist(() => ({
       state = { ...state, epochs: {}, serverConversations: version < 6 ? {} : state.serverConversations ?? {} };
     }
     if (version < 8) state = { ...state, earlierPairings: {} };
+    // A previous grant did not name its conversation. A fresh installation or reclaim must establish it.
+    if (version < 10) state = { ...state, writableOn: {} };
     return state;
   },
 }));
+
+export function setWritableOn(localId: string, origin?: CloudInputOrigin) {
+  const writableOn = { ...useHandoffStore.getState().writableOn };
+  if (origin) writableOn[localId] = { ...origin };
+  else delete writableOn[localId];
+  useHandoffStore.setState({ writableOn });
+}
+
+export function currentInputOrigin(id: string): CloudInputOrigin | undefined {
+  const { server, dataEpoch, status } = cloudConnection.getSnapshot();
+  if (!server || status === 'unpaired' || status === 'loading') return;
+  const epoch = cloudConnection.connectionClock()?.hello.dataEpoch ?? dataEpoch;
+  if (!epoch) return;
+  return { serverId: server.serverId, deviceId: server.deviceId, dataEpoch: epoch, conversationId: serverConversationId(id, server.serverId) };
+}
+
+setQueueOriginReader(id => {
+  const line = useHandoffStore.getState().writableOn[id];
+  return line && sameCloudOrigin(line, currentInputOrigin(id)) ? line : undefined;
+});
 
 /** The id `serverId` knows the conversation `localId` of this computer by. */
 export function serverConversationId(localId: string, serverId: string): string {
@@ -118,10 +143,10 @@ export function holdsWritableCopy(meta: { readOnly?: boolean }): boolean {
 
 /** Forgets the accepted transfer of a conversation deleted on this computer, and the server's name for it. */
 export function forgetSent(id: string): void {
-  const { sent, serverConversations, earlierPairings } = useHandoffStore.getState();
-  if (!sent[id] && !serverConversations[id] && !earlierPairings[id]) return;
+  const { sent, serverConversations, earlierPairings, writableOn } = useHandoffStore.getState();
+  if (!sent[id] && !serverConversations[id] && !earlierPairings[id] && !writableOn[id]) return;
   const without = <T>(record: Record<string, T>) => Object.fromEntries(Object.entries(record).filter(([key]) => key !== id));
-  useHandoffStore.setState({ sent: without(sent), serverConversations: without(serverConversations), earlierPairings: without(earlierPairings) });
+  useHandoffStore.setState({ sent: without(sent), serverConversations: without(serverConversations), earlierPairings: without(earlierPairings), writableOn: without(writableOn) });
 }
 
 /** Whether `deviceId` is an earlier pairing of this computer that `serverId` shows the conversation `id` on. */

@@ -17,6 +17,30 @@ it('keeps the first connection time separate for distinct server and device iden
   } finally { vi.useRealTimers(); }
 });
 
+it('waits for the writable copy to be reclaimed before mirroring to a restored server', async () => {
+  vi.useFakeTimers({ now: 100 });
+  const server = { serverId: 'A', deviceId: 'D', serverEndpointId: 'endpoint', serverName: 'Office' };
+  const controller = new AbortController();
+  const call = vi.fn(async (method: string) => method === 'conversations.list' ? { items: [] } : { ok: true });
+  const previous = useHandoffStore.getState();
+  using index = vi.spyOn(storage, 'loadIndex').mockResolvedValue({ version: 1, entries: {
+    X: { id: 'X', title: 'Report', createdAt: 5, updatedAt: 10, messageCount: 0 },
+  } });
+  vi.stubGlobal('__ABU_SHELL__', { cloud: async () => ({ ok: true, value: null }) });
+  try {
+    allowConversationMirror('A', 'D', 'X');
+    useHandoffStore.setState({ writableOn: { X: { serverId: 'A', deviceId: 'D', dataEpoch: 'E1', conversationId: 'X' } } });
+    await watchConversationMirrors({ call, hello: { dataEpoch: 'E2' } } as unknown as CloudClient, server, controller.signal);
+    expect(index).toHaveBeenCalled();
+    expect(call.mock.calls.map(([method]) => method)).toEqual(['conversations.list']);
+  } finally {
+    controller.abort();
+    useHandoffStore.setState(previous, true);
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  }
+});
+
 it('checks local grants and continues with the next mirror after diskFull', async () => {
   vi.useFakeTimers();
   const server = { serverId: 'server', deviceId: 'office', serverEndpointId: 'paired', serverName: 'Office' };

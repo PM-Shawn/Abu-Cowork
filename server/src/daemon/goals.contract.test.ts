@@ -1080,7 +1080,8 @@ describe('writable layer removal', () => {
     await advance();
     expect(f.service.run(runId)).toMatchObject({ state: 'failed', env_state: 'none', environment_loss: 'foreign', error: 'environmentLost' });
     expect(f.published).toContainEqual(expect.objectContaining({ type: 'run.state', conversationId: id,
-      payload: { conversationId: id, runId, state: 'failed', reason: 'environmentLost' } }));    expect(log).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(runId), id, expect.objectContaining({ message: 'Environment ownership changed' }));
+      payload: { conversationId: id, runId, inputId: runId, state: 'failed', reason: 'environmentLost' } }));
+    expect(log).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(runId), id, expect.objectContaining({ message: 'Environment ownership changed' }));
     expect(allocation(id)).toBeUndefined();
     expect(destroy).not.toHaveBeenCalled();
     expect(command).not.toHaveBeenCalled();
@@ -1448,6 +1449,12 @@ it.each(['missing', 'replaced', 'missing before recreation', 'removed during rec
     const run1Id = f.service.activeRun(id)!.id;
     expect(workers).toHaveLength(1);
     expect(workers[0].mode).toBe('new');
+
+    // This test resumes a saved user turn. Its worker fixture supplies the
+    // suspended state and the corresponding user row in the conversation.
+    const input = packet.queuedInputs[0];
+    fs.appendFileSync(join(f.store.dataDir, 'conversations', id, 'messages.jsonl'),
+      JSON.stringify({ id: input.id, role: 'user', content: input.text, timestamp: input.timestamp, loopId: run1Id }) + '\n');
 
     await workers[0].handler.request('state.save', {
       expectedRevision: 0, state: { status: 'suspended', loop: { execution: { plannedSteps: [] } } },

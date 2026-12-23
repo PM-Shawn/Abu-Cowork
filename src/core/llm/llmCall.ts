@@ -88,7 +88,11 @@ export function llmCallModelIssue(conversationId?: string): ModelUnavailableReas
  * that any tool or script can use without going through the agent loop.
  */
 export async function llmCall(options: LLMCallOptions): Promise<LLMCallResult> {
-  const { settings, effectiveCreds, modelIssue } = resolveCallTarget(options.conversationId);
+  return callResolvedModel(options, resolveCallTarget(options.conversationId));
+}
+
+export async function callResolvedModel(options: LLMCallOptions, target: ReturnType<typeof resolveCallTarget>): Promise<LLMCallResult> {
+  const { settings, effectiveCreds, modelIssue } = target;
   const { activeModel } = settings;
   if (modelIssue) {
     console.warn('[llmCall] refused: model unavailable', {

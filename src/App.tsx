@@ -56,7 +56,8 @@ import { startSidecar } from '@/core/sidecar/sidecarManager';
 import { startClientLifecycle } from '@/core/app/clientLifecycle';
 import { startAutomationConnection } from '@/core/cloud/automationConnection';
 import { isCloudAvailable } from '@/core/cloud/bridge';
-import { startCloudTaskWatch } from '@/core/cloud/cloudTaskRuntime';
+import { restorePendingInputs, startCloudTaskWatch } from '@/core/cloud/cloudTaskRuntime';
+import { cloudConnection } from '@/core/cloud/connection';
 import CloudInterruptionPrompts from '@/components/cloud/CloudInterruptionPrompts';
 
 // Initialize platform detection at module load time (before any component renders)
@@ -303,6 +304,7 @@ function App() {
   useEffect(() => startClientLifecycle(), []);
   useEffect(() => {
     if (!isCloudAvailable()) return;
+    void restorePendingInputs(cloudConnection.getSnapshot);
     return startCloudTaskWatch();
   }, []);
   const [cloudAvailable] = useState(isCloudAvailable);

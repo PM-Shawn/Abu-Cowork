@@ -40,7 +40,6 @@ import {
 
 const PORT = 27883;
 const TASK_TIMEOUT = 90_000;
-const HANDED_OFF = '已交给云端，可以合上电脑了';
 
 // write_file overwrites only a file the task has read, so the scripts change existing files with commands.
 const SCRIPTS: Record<string, CloudStep[]> = {
@@ -100,6 +99,12 @@ function runStates(): string[] {
   return server!.query<{ state: string }>('SELECT state FROM runs').map(({ state }) => state);
 }
 
+async function waitForUploadedTask(page: Page): Promise<void> {
+  // Stop is also available during preparation. Only change the source folder after upload.
+  await expect(page.getByRole('button', { name: '停止', exact: true })).toBeVisible({ timeout: TASK_TIMEOUT });
+  await eventually(() => runStates().includes('running'), 'the server starts the task with the uploaded folder', TASK_TIMEOUT);
+}
+
 test.describe('S6 结果回到电脑', () => {
   test.describe.configure({ timeout: 180_000 });
 
@@ -150,7 +155,7 @@ test.describe('S6 结果回到电脑', () => {
     const page = await prepare();
     const folder = makeFolder(dataRoot!.rootDir, '资料', { '甲.md': '甲\n', '乙.md': '乙\n', '丙.md': '丙\n' });
     await sendWithFolder(page, folder, '等一下再改');
-    await expect(cloudTaskStatus(page).getByText(HANDED_OFF)).toBeVisible({ timeout: TASK_TIMEOUT });
+    await waitForUploadedTask(page);
 
     // While the task waits, he edits the three files here; 乙 already has a 「（云端）」 file beside it.
     fs.writeFileSync(path.join(folder, '甲.md'), '电脑上改的甲\n');
@@ -177,7 +182,7 @@ test.describe('S6 结果回到电脑', () => {
     const page = await prepare();
     const folder = makeFolder(dataRoot!.rootDir, '报告', { '提纲.md': '提纲\n' });
     await sendWithFolder(page, folder, '晚点交结果');
-    await expect(cloudTaskStatus(page).getByText(HANDED_OFF)).toBeVisible({ timeout: TASK_TIMEOUT });
+    await waitForUploadedTask(page);
     await closeAbuElectron(app!);
     app = undefined;
 
@@ -194,7 +199,7 @@ test.describe('S6 结果回到电脑', () => {
     const page = await prepare();
     const folder = makeFolder(dataRoot!.rootDir, '报告', { '提纲.md': '提纲\n' });
     await sendWithFolder(page, folder, '晚点交结果');
-    await expect(cloudTaskStatus(page).getByText(HANDED_OFF)).toBeVisible({ timeout: TASK_TIMEOUT });
+    await waitForUploadedTask(page);
     const moved = path.join(dataRoot!.rootDir, '报告（改名）');
     fs.renameSync(folder, moved);
 

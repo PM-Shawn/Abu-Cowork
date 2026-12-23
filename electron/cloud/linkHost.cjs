@@ -635,6 +635,7 @@ function createCloudHost(options) {
         return null;
       }
       default: {
+        if (action.startsWith('ops.') || action.startsWith('inputs.')) return uploadRecords().pending(action, request);
         if (!['upload.', 'writeBack.', 'file.'].some((prefix) => action.startsWith(prefix))) throw hostError('invalid', 'Cloud: unsupported action');
         const server = readServer();
         if (!server || server.serverId !== request.serverId) throw hostError('invalid', 'Unknown paired server');

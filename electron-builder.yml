@@ -61,6 +61,7 @@ files:
   - "src/core/cloud/pairing.ts"
   - "src/core/cloud/uploadExclusions.ts"
   - "src/core/cloud/uploadRecords.ts"
+  - "src/core/cloud/pendingOps.ts"
   - "src/core/session/conversationPaths.ts"
   - "src/core/tools/sensitivePaths.ts"
   - "protocol/src/**/*.ts"

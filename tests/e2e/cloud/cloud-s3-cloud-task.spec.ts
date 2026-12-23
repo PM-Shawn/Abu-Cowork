@@ -36,12 +36,12 @@ import {
   saveEvidence,
   sendMessage,
   startNewTask,
+  writeBackCard,
   type CloudStep,
 } from './cloudHelpers';
 
 const PORT = 27882;
 const TASK_TIMEOUT = 90_000;
-const HANDED_OFF = '已交给云端，可以合上电脑了';
 const LOCAL_CONNECTOR = '本机笔记';
 
 const SCRIPTS: Record<string, CloudStep[]> = {
@@ -166,21 +166,24 @@ test.describe('S3 在云端开始任务', () => {
     dataRoot = undefined;
   });
 
-  test('S3 Given a connected server, When 云端 and a folder are chosen and the task is sent, Then the upload finishes, 「已交给云端，可以合上电脑了」 shows and the title tag says 云端', async () => {
+  test('S3 sending a folder shows the cloud location in the title', async () => {
     const page = await prepare();
     const folder = makeFolder(dataRoot!.rootDir, '周报资料', { '本周.md': '周一到周五的记录\n' });
     await chooseRunLocation(page, '云端');
     await chooseComposerFolder(app!, page, folder);
     await sendMessage(page, '整理周报');
 
-    await expect(cloudTaskStatus(page).getByText(HANDED_OFF)).toBeVisible({ timeout: TASK_TIMEOUT });
-    await expect(page.getByTestId('conversation-location-badge')).toHaveText('云端');
+    await expect(page.getByTestId('conversation-location-badge')).toHaveText('云端', { timeout: TASK_TIMEOUT });
     await saveEvidence(page, 's3-handed-off');
     // The task ran in the folder it was sent with.
     await cloudTaskFinished(server!, '整理周报');
     expect(serverTaskFiles().some((file) => file.endsWith('本周.md'))).toBe(true);
     expect(toolResultsOf('整理周报')).toContain('本周.md');
-    await expect(cloudTaskStatus(page).getByText(HANDED_OFF)).toHaveCount(0);
+    // The write-back card and its undo action remain without a completion notice.
+    const card = writeBackCard(page);
+    await expect(card.getByRole('button', { name: /^已编辑 周报\.md 云端新建 · 已同步到电脑/ })).toBeVisible({ timeout: TASK_TIMEOUT });
+    await expect(card.getByRole('button', { name: '撤销', exact: true })).toBeVisible();
+    expect(await cloudTaskStatus(page).ariaSnapshot()).toBe(await card.ariaSnapshot());
   });
 
   test('S3 Given the task finished in the cloud, Then the conversation on this computer shows what Abu replied', async () => {
@@ -202,7 +205,7 @@ test.describe('S3 在云端开始任务', () => {
     await expect(runLocation(page)).toHaveText(/云端/);
   });
 
-  test('S3 Given a folder is chosen before sending, Then the upload size and estimated time show, and password and key files are listed under 「不上传的文件」 and stay on this computer', async () => {
+  test('S3 sensitive files stay on this computer without a pre-send list', async () => {
     const page = await prepare();
     const folder = makeFolder(dataRoot!.rootDir, '项目资料', {
       '说明.md': '项目说明\n',
@@ -213,12 +216,7 @@ test.describe('S3 在云端开始任务', () => {
     await chooseComposerFolder(app!, page, folder);
 
     const preSend = page.getByTestId('cloud-pre-send-bar');
-    await expect(preSend.getByText(/^上传大小：/)).toBeVisible({ timeout: TASK_TIMEOUT });
-    await expect(preSend.getByText(/^预计时间：约 \d+ (秒|分钟)$/)).toBeVisible({ timeout: TASK_TIMEOUT });
-    const excluded = preSend.getByRole('button', { name: '不上传的文件（2）' });
-    await excluded.click();
-    await expect(preSend.getByText('.env', { exact: true })).toBeVisible();
-    await expect(preSend.getByText('keys/id_rsa', { exact: true })).toBeVisible();
+    await expect(preSend).toHaveCount(0);
     await saveEvidence(page, 's3-pre-send');
 
     await sendMessage(page, '读一下资料');
@@ -229,11 +227,11 @@ test.describe('S3 在云端开始任务', () => {
     expect(toolResultsOf('读一下资料')).not.toContain('.env');
   });
 
-  test('S3 Given the autonomy is 请求批准, Then the composer says the task will stop and wait when it needs him, and choosing 替我审批 or 完全自主 takes the line away', async () => {
+  test('S3 the composer stays quiet at every permission level', async () => {
     const page = await prepare({ permissionMode: 'standard' });
     await chooseRunLocation(page, '云端');
     const hint = page.getByTestId('cloud-pre-send-bar').getByText('需要你确认时，任务会停下等你回来');
-    await expect(hint).toBeVisible();
+    await expect(hint).toHaveCount(0);
 
     await page.getByRole('button', { name: '请求批准', exact: true }).click();
     await page.getByRole('menuitemradio', { name: /^替我审批/ }).click();
@@ -243,7 +241,7 @@ test.describe('S3 在云端开始任务', () => {
     await expect(hint).toHaveCount(0);
   });
 
-  test('S3 Given a local connector, Then the composer offers 「改用这台电脑」 and accepts Enter for cloud tasks', async () => {
+  test('S3 a local connector leaves the composer ready for Enter', async () => {
     const page = await prepare({
       connectors: {
         [LOCAL_CONNECTOR]: {
@@ -254,15 +252,10 @@ test.describe('S3 在云端开始任务', () => {
     });
     await chooseRunLocation(page, '云端');
     const notice = page.getByText(`以下连接器只能在这台电脑上用，用到时任务会暂停等这台电脑：${LOCAL_CONNECTOR}`);
-    await expect(notice).toBeVisible();
+    await expect(notice).toHaveCount(0);
     await saveEvidence(page, 's3-local-only-connector');
 
-    // 「改用这台电脑」 puts the run location back on this computer.
-    await page.getByRole('button', { name: '改用这台电脑', exact: true }).click();
-    await expect(runLocation(page)).toHaveText(/这台电脑/);
-    await expect(notice).toHaveCount(0);
-
-    await chooseRunLocation(page, '云端');
+    await expect(page.getByRole('button', { name: '改用这台电脑', exact: true })).toHaveCount(0);
     await page.getByPlaceholder(CHAT_PLACEHOLDER).fill('写一份结果');
     await expect(page.getByRole('button', { name: /^发送（/ })).toBeEnabled();
     await page.getByPlaceholder(CHAT_PLACEHOLDER).press('Enter');
@@ -270,15 +263,15 @@ test.describe('S3 在云端开始任务', () => {
     await cloudTaskFinished(server!, '写一份结果');
   });
 
-  test('S3 Given the server cannot be reached when sending, Then the conversation says why with 「重新上传」 and 「改用这台电脑」, and 「重新上传」 sends the task once the server is back', async () => {
+  test('S3 a failed send offers retry and local execution under the message', async () => {
     const page = await prepare();
     await chooseRunLocation(page, '云端');
     await server!.stop();
     await sendMessage(page, '写一份结果');
 
-    const status = cloudTaskStatus(page);
-    await expect(status.getByText('上传失败：服务器没有在线')).toBeVisible({ timeout: TASK_TIMEOUT });
-    await expect(status.getByRole('button', { name: '重新上传', exact: true })).toBeVisible();
+    const status = page.locator('[data-chat-scroll-content]');
+    await expect(status.getByText('发送失败')).toBeVisible({ timeout: TASK_TIMEOUT });
+    await expect(status.getByRole('button', { name: '重试', exact: true })).toBeVisible();
     await expect(status.getByRole('button', { name: '改用这台电脑', exact: true })).toBeVisible();
     // What he typed stays in the conversation.
     await expect(sentMessages(page, '写一份结果')).toHaveCount(1);
@@ -287,17 +280,17 @@ test.describe('S3 在云端开始任务', () => {
     await server!.start();
     await eventually(() => server!.abu('devices', 'list').includes('在线'), 'the desktop reconnects to the restarted server', TASK_TIMEOUT);
     // The server lists the computer once its connection is open, a moment before the computer
-    // has finished connecting on its side. A 重新上传 in that moment fails with the same reason,
+    // has finished connecting on its side. A retry in that moment fails with the same reason,
     // and the person presses it again.
     const created = () => server!.query<{ count: number }>(`SELECT COUNT(*) AS count FROM conversations WHERE title LIKE '写一份结果%'`)[0]!.count > 0;
     for (let pressed = 1; !created(); pressed++) {
-      if (pressed > 3) throw new Error('重新上传 did not send the task after 3 presses');
-      await status.getByRole('button', { name: '重新上传', exact: true }).click();
+      if (pressed > 3) throw new Error('Retry did not send the task after 3 presses');
+      await status.getByRole('button', { name: '重试', exact: true }).click();
       const deadline = Date.now() + 10_000;
       while (!created() && Date.now() < deadline) await page.waitForTimeout(250);
     }
     await cloudTaskFinished(server!, '写一份结果');
-    await expect(status.getByText(/^上传失败/)).toHaveCount(0);
+    await expect(status.getByText('发送失败')).toHaveCount(0);
     await expect(page.getByTestId('conversation-location-badge')).toHaveText('云端');
   });
 
@@ -306,8 +299,8 @@ test.describe('S3 在云端开始任务', () => {
     await chooseRunLocation(page, '云端');
     await server!.stop();
     await sendMessage(page, '在这台电脑上做');
-    const status = cloudTaskStatus(page);
-    await expect(status.getByText('上传失败：服务器没有在线')).toBeVisible({ timeout: TASK_TIMEOUT });
+    const status = page.locator('[data-chat-scroll-content]');
+    await expect(status.getByText('发送失败')).toBeVisible({ timeout: TASK_TIMEOUT });
 
     await status.getByRole('button', { name: '改用这台电脑', exact: true }).click();
     await expect(page.getByText('在这台电脑上做完了。')).toBeVisible({ timeout: TASK_TIMEOUT });
@@ -324,14 +317,12 @@ test.describe('S3 在云端开始任务', () => {
     expect(toolResultsOf('读一下资料')).not.toMatch(/\.md|\.txt/);
   });
 
-  test('S3 Given the concurrent tasks are full, Then a new task shows 「排队中，前面还有 N 个任务」 and starts by itself when its turn comes', async () => {
+  test('S3 a queued task shows 等待开始 and starts automatically', async () => {
     test.setTimeout(360_000);
     const page = await prepare();
     await chooseRunLocation(page, '云端');
     // The server runs as many tasks at once as its processors and memory allow by default (S13);
-    // slow tasks fill those places until one waits in the queue. Whether a task waits is the
-    // server's to say: the conversation shows 「已交给云端」 once the upload is done, before the
-    // queue place arrives.
+    // slow tasks fill those places until one waits in the queue.
     const runState = (title: string) => server!.query<{ state: string }>(
       `SELECT r.state FROM runs r JOIN conversations c ON c.id = r.conversation_id WHERE c.title LIKE ? ORDER BY r.rowid DESC LIMIT 1`, `${title}%`,
     )[0]?.state;
@@ -340,25 +331,24 @@ test.describe('S3 在云端开始任务', () => {
       const title = `慢慢做 ${sent}`;
       await sendMessage(page, title);
       // A run is written as queued and the server starts it at once when a place is free, so the
-      // row alone cannot tell; the task waits when its status reads 「排队中」 and is not running.
-      const queued = cloudTaskStatus(page).getByText(/^排队中/);
+      // row alone cannot tell; the task waits when the reply shows the queue status.
+      const queued = page.locator('[data-chat-scroll-content]').getByText('等待开始');
       await expect.poll(
         async () => runState(title) === 'running' || await queued.isVisible(),
-        { message: `「${title}」 either runs or shows 「排队中」`, timeout: TASK_TIMEOUT },
+        { message: `「${title}」 either runs or shows 「等待开始」`, timeout: TASK_TIMEOUT },
       ).toBe(true);
       if (runState(title) !== 'running') {
-        await expect(queued).toContainText('前面还有 0 个任务');
+        await expect(queued).toBeVisible();
         await startNewTask(page);
         break;
       }
       await startNewTask(page);
     }
-    const ahead = server!.query<{ count: number }>(`SELECT COUNT(*) AS count FROM run_queue`)[0]!.count;
     await sendMessage(page, '排在后面');
-    await expect(cloudTaskStatus(page).getByText(`前面还有 ${ahead} 个任务`)).toBeVisible({ timeout: TASK_TIMEOUT });
+    await expect(page.locator('[data-chat-scroll-content]').getByText('等待开始')).toBeVisible({ timeout: TASK_TIMEOUT });
     await saveEvidence(page, 's3-queued');
     await cloudTaskFinished(server!, '排在后面', 240_000);
-    await expect(cloudTaskStatus(page).getByText(/^排队中/)).toHaveCount(0);
+    await expect(page.locator('[data-chat-scroll-content]').getByText('等待开始')).toHaveCount(0);
   });
 
   test('S3 Given a file attached in the composer, When the new cloud task is sent, Then the file goes with it and the task reads it', async () => {

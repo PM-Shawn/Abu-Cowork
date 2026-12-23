@@ -547,6 +547,34 @@ describe('cloud tasks from this computer', () => {
     expect(await last.records.list('writeBack', session.identity.serverId)).toEqual([]);
   }, 120_000);
 
+  it('uses edits made before the upload scan as the write-back baseline', async () => {
+    await open(script({ TASK_BASE: [{ calls: [{ id: 'edit', name: 'run_command', input: { command: "printf 'cloud' > notes.txt" } }] }, 'Done.'] }));
+    const root = await folder({ 'notes.txt': 'original' });
+    const app = startApp();
+    await fs.writeFile(path.join(root, 'notes.txt'), 'edited before scan');
+    const prepared = await prepareCloudTask(app.deps, { root, task: { message: 'TASK_BASE', ...TASK } });
+    expect(prepared.scan?.files[0].sha256).toBe(sha('edited before scan'));
+    const sent = await sendCloudTask(app.deps, prepared);
+    if (sent.status !== 'created') throw new Error('not created');
+    expect(await settle(sent.conversationId)).toBe('finished');
+    const [result] = await writeBackPending(writeBackDeps(app.deps, undoRecorder().recorder));
+    expect(result).toMatchObject({ status: 'done', asideNames: {}, applied: [{ path: 'notes.txt', outcome: 'written' }] });
+    expect(await read(path.join(root, 'notes.txt'))).toBe('cloud');
+  }, 120_000);
+
+  it('creates no run if the source folder moves before the scan or before the first chunk is read', async () => {
+    await open(script({ TASK_MOVED: ['Done.'] }));
+    const root = await folder({ 'notes.txt': 'original' });
+    const app = startApp();
+    const input = { root, task: { message: 'TASK_MOVED', ...TASK } };
+    const prepared = await prepareCloudTask(app.deps, input);
+    await fs.rename(root, path.join(home, 'Moved'));
+    await expect(prepareCloudTask(app.deps, input)).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(sendCloudTask(app.deps, prepared)).rejects.toMatchObject({ code: 'sourceChanged' });
+    expect(conversationsOf()).toEqual([]);
+    expect(fixture.store.db.prepare('SELECT id FROM runs').all()).toEqual([]);
+  }, 120_000);
+
   it('asks where to put the results when the folder is gone, then writes them where the person picked', async () => {
     await open(script({ TASK_GONE: [{ calls: [{ id: 'edit', name: 'run_command', input: { command: "printf 'cloud' > notes.txt" } }] }, 'Done.'] }));
     const root = await folder({ 'notes.txt': 'notes' });

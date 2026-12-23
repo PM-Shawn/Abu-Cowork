@@ -140,7 +140,15 @@ export class WorkerOutput {
         }
       }
       if (p !== 'chat' || a[0] !== cid) continue;
+      if (m === 'setRetryInfo') {
+        this.record('retry', { p, m, a: [cid, a[1]] });
+        continue;
+      }
       if (m === 'setAgentStatus') {
+        if (a[1] !== 'rate-limited') {
+          this.state.delete('retry');
+          this.pending.delete('retry');
+        }
         this.record('status', { p, m, a: [cid, a[1]] });
         continue;
       }

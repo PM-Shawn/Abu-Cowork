@@ -265,7 +265,7 @@ describe('daemon runs', () => {
       const lastState = (conversationId: string) => events.filter((event) => event.type === 'run.state' && event.conversationId === conversationId).at(-1)?.payload;
 
       const early = task('early', 'TASK_A');
-      await vi.waitFor(() => expect(lastState(early.conversationId)).toEqual({ conversationId: early.conversationId, runId: early.runId, state: 'failed', reason: 'settingsNotSynced' }), { timeout: 30_000 });
+      await vi.waitFor(() => expect(lastState(early.conversationId)).toEqual({ conversationId: early.conversationId, runId: early.runId, inputId: early.runId, state: 'failed', reason: 'settingsNotSynced' }), { timeout: 30_000 });
       expect(await adminCall(socket, 'status')).toMatchObject({ serverId: identity.serverId });
 
       await session.call('migration.apply', {

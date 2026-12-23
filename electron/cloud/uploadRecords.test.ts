@@ -31,6 +31,149 @@ describe('cloud transfer records', () => {
     await fs.rm(dataDir, { recursive: true, force: true });
   });
 
+  it('checks the original create request independently of the current pairing', () => {
+    const records = createUploadRecords(dataDir);
+    const record = { ...upload(), creating: true };
+    records.put(record);
+    const target = { kind: 'createTask', serverId: record.serverId, requestId: record.createRequestId, uploadKey: record.clientRequestId };
+    expect(records.pending('ops.get', target)).toEqual(record);
+    expect(records.pending('ops.get', { ...target, serverId: 'another' })).toBeNull();
+    expect(records.pending('ops.get', { ...target, requestId: 'another' })).toBeNull();
+    records.close();
+  });
+
+  it('rejects a contradictory nested owner before storing any input or reopening an ended identity', () => {
+    const owner = { serverId: 'B', deviceId: 'D', dataEpoch: 'E', conversationId: 'X' };
+    const location = { ...owner, localConversationId: 'local' };
+    const item = { id: 'P', text: 'Private P', timestamp: 1 };
+    const records = createUploadRecords(dataDir);
+    for (const field of Object.keys(owner)) {
+      const inputs = [{ ...item, id: 'first' }, { ...item, cloudOrigin: { ...owner, [field]: 'A' } }];
+      expect.soft(() => records.pending('inputs.save', { ...location, inputs })).toThrow();
+    }
+    expect.soft(() => records.pending('inputs.save', { ...location, inputs: [{ ...item, extra: true }] })).toThrow();
+    const check = new DatabaseSync(path.join(dataDir, 'cloud-transfers.sqlite'));
+    expect.soft(check.prepare('SELECT message_id FROM local_inputs').all()).toEqual([]);
+    records.pending('inputs.save', { ...location, inputs: [{ ...item, cloudOrigin: owner }] });
+    records.pending('inputs.decide', { ...location, messageId: 'P', decision: 'drop' });
+    records.close();
+    const reopened = createUploadRecords(dataDir);
+    for (const field of Object.keys(owner)) {
+      expect.soft(() => reopened.pending('inputs.save', { ...location, [field]: 'A', inputs: [item] })).toThrow('Input owner mismatch');
+    }
+    expect.soft(() => reopened.pending('ops.open', { ...location, serverId: 'A', messageId: 'P', requestId: 'P', kind: 'followUp',
+      text: item.text, timestamp: 1, attachmentPaths: [], messageContent: item.text, task: upload().task, mayHaveRun: false })).toThrow();
+    expect(check.prepare('SELECT server_id, state FROM local_inputs').all()).toEqual([{ server_id: 'B', state: 'ended' }]);
+    check.close();
+    reopened.close();
+  });
+
+  it('rejects an embedded input in follow-up display content before opening an operation', () => {
+    const db = createUploadRecords(dataDir);
+    const cloudOrigin = { serverId: 'A', deviceId: 'D', dataEpoch: 'E', conversationId: 'X' };
+    expect(() => db.pending('ops.open', { ...cloudOrigin, localConversationId: 'local', serverId: 'B',
+      requestId: 'P', messageId: 'P', kind: 'followUp', text: 'Private P', timestamp: 1, attachmentPaths: [],
+      messageContent: [{ type: 'text', text: 'Private P', cloudOrigin }], task: upload().task, mayHaveRun: false })).toThrow();
+    expect(db.pending('ops.list', {})).toEqual([]);
+    db.close();
+  });
+
+  it('does not bind an offline input when another send opens or a stop arrives', () => {
+    const place = { serverId: 'A', deviceId: 'D', conversationId: 'X', localConversationId: 'local' };
+    const input = { ...place, messageId: 'P', requestId: 'P', kind: 'followUp', text: 'P', timestamp: 1,
+      attachmentPaths: [], messageContent: 'P', task: upload().task, mayHaveRun: false };
+    const records = createUploadRecords(dataDir);
+    records.pending('ops.open', input);
+    records.pending('ops.open', { ...input, messageId: 'Q', requestId: 'Q', dataEpoch: 'E' });
+    records.pending('inputs.save', { ...place, dataEpoch: 'E', inputs: [{ id: 'S', text: 'stopped', timestamp: 3 }] });
+    records.close();
+    const reopened = createUploadRecords(dataDir);
+    expect(reopened.pending('ops.list', {})).toMatchObject([{ messageId: 'P', dataEpoch: undefined }, { messageId: 'Q', dataEpoch: 'E' }]);
+    const line = { serverId: 'A', deviceId: 'D', conversationId: 'X', dataEpoch: 'E' };
+    expect(() => reopened.pending('ops.advance', line)).toThrow();
+    expect(() => reopened.pending('ops.advance', { ...line, connectionRevision: 2, listRevision: 1 })).toThrow();
+    reopened.pending('inputs.save', { ...place, dataEpoch: '', handoffId: 'legacy', inputs: [{ id: 'L', text: 'L', timestamp: 1 }], saved: [] });
+    expect.soft(reopened.pending('ops.list', {})).toMatchObject([{ messageId: 'P', dataEpoch: undefined }, { messageId: 'Q', dataEpoch: 'E' }]);
+    reopened.pending('ops.advance', { ...line, connectionRevision: 2, listRevision: 2 });
+    expect(reopened.pending('ops.list', {})).toMatchObject([{ messageId: 'P', dataEpoch: 'E' }, { messageId: 'Q', dataEpoch: 'E' }]);
+    expect(reopened.pending('inputs.list', {})).toMatchObject([
+      { record: { messageId: 'S' }, dataEpoch: 'E' }, { record: { messageId: 'L' }, dataEpoch: undefined },
+    ]);
+    reopened.close();
+  });
+
+  it('keeps each stopped identity until cancellation or execution even across restarts', () => {
+    const line = { serverId: 'server', deviceId: 'device', dataEpoch: 'line', conversationId: 'cloud', localConversationId: 'local' };
+    const other = { ...line, localConversationId: 'other-local', deviceId: 'other' };
+    const inputs = [{ id: 'id', text: 'Body', timestamp: 4 }];
+    const records = createUploadRecords(dataDir);
+    records.pending('inputs.save', { ...line, inputs });
+    records.pending('inputs.save', { ...other, inputs });
+    expect(() => records.pending('inputs.save', { ...line, inputs: [{ ...inputs[0], text: 'Changed' }] })).toThrow('recordMismatch');
+    records.close();
+    const db = createUploadRecords(dataDir);
+    expect(db.pending('inputs.list', {})).toHaveLength(2);
+    const target = { ...line, messageId: 'id' };
+    expect(db.pending('inputs.dispatch', { ...target, action: 'beginHere' })).toBe(true);
+    expect(db.pending('inputs.dispatch', { ...target, action: 'beginHere' })).toBe(false);
+    db.pending('inputs.dispatch', { ...target, action: 'finish' });
+    db.pending('inputs.decide', { ...other, messageId: 'id', decision: 'drop' });
+    db.close();
+    const reopened = createUploadRecords(dataDir);
+    reopened.pending('inputs.save', { ...line, inputs });
+    reopened.pending('inputs.save', { ...other, inputs });
+    expect(reopened.pending('inputs.list', {})).toEqual([]);
+    reopened.close();
+  });
+
+  it('holds a running input for a new decision after an interrupted local dispatch', () => {
+    const line = { serverId: 'server', deviceId: 'device', dataEpoch: 'line', conversationId: 'cloud', localConversationId: 'local' };
+    const records = createUploadRecords(dataDir);
+    records.pending('inputs.save', { ...line, inputs: [{ id: 'B', text: 'Body', timestamp: 1 }] });
+    const start = { ...line, messageId: 'B', action: 'beginHere' };
+    expect(records.pending('inputs.dispatch', start)).toBe(true);
+    const inspect = new DatabaseSync(path.join(dataDir, 'cloud-transfers.sqlite'));
+    const grants = () => inspect.prepare('SELECT message_id, ran_message_id FROM started_here ORDER BY rowid').all();
+    expect.soft(grants()).toEqual([{ message_id: 'B', ran_message_id: 'B' }]);
+    records.close();
+    const reopened = createUploadRecords(dataDir);
+    expect(reopened.pending('inputs.list', {})).toMatchObject([{ state: 'waiting', record: { fact: 'mayHaveRun', body: 'Body' } }]);
+    expect(reopened.pending('inputs.dispatch', start)).toBe(false);
+    expect(reopened.pending('inputs.dispatch', { ...start, resendId: 'retry' })).toBe(true);
+    expect(grants()).toEqual([
+      { message_id: 'B', ran_message_id: 'B' }, { message_id: 'retry', ran_message_id: 'retry' }, { message_id: 'B', ran_message_id: 'retry' },
+    ]);
+    inspect.close();
+    reopened.pending('inputs.dispatch', { ...start, messageId: 'retry', action: 'finish' });
+    expect(reopened.pending('inputs.list', {})).toEqual([]);
+    reopened.close();
+  });
+
+  it('retains accepted input until its saved user line arrives and ignores late receipts', () => {
+    const line = { serverId: 'server', deviceId: 'device', dataEpoch: 'line', conversationId: 'cloud', localConversationId: 'local' };
+    const records = createUploadRecords(dataDir);
+    const target = { ...line, messageId: 'B' };
+    const input = { ...target, requestId: 'B', kind: 'followUp', text: 'Body', timestamp: 1, attachmentPaths: [],
+      messageContent: 'Body', task: upload().task, mayHaveRun: true };
+    records.pending('ops.open', input);
+    const db = new DatabaseSync(path.join(dataDir, 'cloud-transfers.sqlite'));
+    const op = db.prepare('SELECT input FROM ops WHERE message_id=?').get('B')!;
+    expect.soft(JSON.parse(String(op.input))).toMatchObject({ cloudConversationId: 'cloud', localText: 'Body',
+      record: { conversationId: 'cloud', messageId: 'B', origin: [], fact: 'never', ranIn: null, body: 'Body' } });
+    records.pending('ops.finish', { ...target, outcome: 'accepted' });
+    expect(records.pending('ops.list', {})).toEqual([]);
+    expect(records.pending('inputs.list', {})).toEqual([]);
+    records.pending('inputs.save', { ...line, inputs: [], installed: ['A'] });
+    const sent = () => db.prepare('SELECT message_id FROM sent_messages').all();
+    expect(sent()).toEqual([{ message_id: 'B' }]);
+    records.pending('inputs.save', { ...line, inputs: [], installed: ['steer-B'] });
+    expect(sent()).toEqual([]);
+    expect(records.pending('ops.open', { ...input, failure: { kind: 'offline' } })).toBe(false);
+    expect(records.pending('inputs.list', {})).toEqual([]);
+    db.close();
+    records.close();
+  });
+
   it('keeps every record across a restart, in WAL mode with full synchronization', () => {
     const records = createUploadRecords(dataDir);
     const first = upload();

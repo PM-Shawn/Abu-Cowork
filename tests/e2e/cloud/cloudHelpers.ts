@@ -353,6 +353,8 @@ export function cloudTaskModel(scripts: Record<string, CloudStep[]>): ((request:
     const lastUser = messages.map((message) => message.role).lastIndexOf('user');
     const text = lastUser >= 0 ? messageText(messages[lastUser].content) : '';
     const key = Object.keys(scripts).find((marker) => text.includes(marker));
+    // The completion checks locate the conversation by the scenario's marker.
+    if (key && !body.tools?.length && text.includes('<first_message>')) return { kind: 'complete', responseText: key };
     if (!key || !body.tools?.length) return { kind: 'complete', responseText: '云端任务' };
     const done = messages.slice(lastUser + 1).filter((message) => message.role === 'tool').length;
     const step = scripts[key][done];

@@ -553,11 +553,11 @@ export class ServerGoals {
   }
 
   /** `goals.pause`, as `/goal pause`: the round in progress stops and no other starts. */
-  pauseGoal(conversationId: string, goalId: string): GoalTransitionResult {
+  pauseGoal(conversationId: string, goalId: string, stopRun = this.host.stopRun): GoalTransitionResult {
     const goal = this.named(conversationId, goalId);
     if ('ok' in goal) return goal;
     const result = pauseConversationGoal(conversationId, goalRef(goal));
-    if (result.ok && this.host.hasActiveRun(conversationId)) this.host.stopRun(conversationId);
+    if (result.ok && this.host.hasActiveRun(conversationId)) stopRun(conversationId);
     return result;
   }
 

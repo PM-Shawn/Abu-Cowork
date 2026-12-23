@@ -26,7 +26,8 @@ import { useI18n } from '@/i18n';
 import { getBaseName, loadLocalImage } from '@/utils/pathUtils';
 import { formatRelativeTime } from '@/utils/messageTime';
 import { rebuildImageAttachments } from './imageAttachmentRebuild';
-import { useRedoTurn } from './redoTurn';
+import RunErrorDetails from './RunErrorDetails';
+import { useCanRedoConversation, useRedoTurn } from './redoTurn';
 import { reattachRoutingPrefix, retryTurn } from './retryTurn';
 import { ConversationBranchButton } from './ConversationBranchButton';
 import { isConversationBranchReply } from '@/core/session/conversationBranchHistory';
@@ -263,6 +264,7 @@ function MessageTimestamp({ timestamp, className = '' }: { timestamp: number; cl
 
 function MessageActions({ message, onEdit, onRegenerate, isUser, conversationId, readOnly }: MessageActionsProps) {
   const { t } = useI18n();
+  const canRedo = useCanRedoConversation(conversationId) && !readOnly;
   const showTodosInbox = useLabsFlag(LABS_TODOS_INBOX);
   const [copied, setCopied] = useState(false);
   const [addedToTodos, setAddedToTodos] = useState(false);
@@ -301,12 +303,12 @@ function MessageActions({ message, onEdit, onRegenerate, isUser, conversationId,
       />
 
       {/* Edit button - only for user messages */}
-      {!readOnly && isUser && onEdit && (
+      {canRedo && isUser && onEdit && (
         <IconButton icon={AppIcons.rename} label={t.chat.edit} size="sm" onClick={onEdit} />
       )}
 
       {/* Regenerate button - only for assistant messages */}
-      {!readOnly && !isUser && (
+      {canRedo && !isUser && (
         <IconButton icon={AppIcons.retry} label={t.chat.regenerate} size="sm" onClick={onRegenerate} />
       )}
 
@@ -412,12 +414,17 @@ function EditInput({
 
 export default function MessageBubble({
   message,
-  readOnly,
+  failure,
+  readOnly: locked,
+  cloudRunning = false,
   hideAvatar = false,
   actionsOnly = false
 }: {
   message: Message;
+  failure?: React.ReactNode;
   readOnly?: boolean;
+  /** The conversation's cloud task is on its way to the server, queued or running. */
+  cloudRunning?: boolean;
   hideAvatar?: boolean;
   actionsOnly?: boolean;
 }) {
@@ -426,7 +433,9 @@ export default function MessageBubble({
   const [isEditing, setIsEditing] = useState(false);
   const [isTextExpanded, setIsTextExpanded] = useState(false);
   const activeConv = useActiveConversation();
-  const isConvRunning = activeConv?.status === 'running';
+  const writable = useCanRedoConversation(activeConv?.id);
+  const readOnly = locked || !writable;
+  const isConvRunning = cloudRunning || activeConv?.status === 'running';
   const hasRunFailure = message.runState === 'failed' || message.runState === 'connection-failed';
   // The application closed while this turn was running: what it produced is
   // kept, and the row offers to send the message again.
@@ -615,10 +624,11 @@ export default function MessageBubble({
 
   // Actions only mode - just render the action buttons
   if (actionsOnly && !isUser) {
+    if (!textContent.trim() && !message.thinking?.trim() && !message.toolCalls?.length) return null;
     return (
       <div className="flex items-center gap-2">
         <MessageActions
-          readOnly={readOnly}
+          readOnly={locked}
           message={message}
           onEdit={() => {}}
           onRegenerate={handleRegenerate}
@@ -722,7 +732,7 @@ export default function MessageBubble({
               {/* Reliable-run progress is internal (existing ruling, kept for #549):
                   waiting for the sidecar shows only the 「思考中」 activity row, and
                   only actionable failures belong under the user's message. */}
-              {hasRunFailure && (
+              {failure ?? (hasRunFailure && (
                 <div className="max-w-2xl">
                   <InlineMessage
                     tone="danger"
@@ -747,30 +757,11 @@ export default function MessageBubble({
                           {message.runError}
                         </p>
                       )}
-                      {message.runErrorDetails && (
-                        <div className="flex flex-wrap gap-x-3 gap-y-1 font-code text-caption text-label-secondary">
-                          <span>HTTP {message.runErrorDetails.status}</span>
-                          {message.runErrorDetails.error_type && (
-                            <span className="break-all">
-                              error_type: <span>{message.runErrorDetails.error_type}</span>
-                            </span>
-                          )}
-                          {message.runErrorDetails.traceId && (
-                            <span className="break-all">
-                              traceId: <span>{message.runErrorDetails.traceId}</span>
-                            </span>
-                          )}
-                        </div>
-                      )}
-                      {message.runErrorDetails?.summary && (
-                        <p className="break-words text-ui-sm text-label-secondary">
-                          {message.runErrorDetails.summary}
-                        </p>
-                      )}
+                      {message.runErrorDetails && <RunErrorDetails details={message.runErrorDetails} />}
                     </div>
                   </InlineMessage>
                 </div>
-              )}
+              ))}
               {closedMidway && (!activeConv?.teamId || teamResumeOffered) && (
                 <div className="max-w-2xl">
                   <InlineMessage
@@ -793,7 +784,8 @@ export default function MessageBubble({
               <div className="flex items-center gap-2">
                 {!isConvRunning && (
                   <MessageActions
-                    readOnly={readOnly}
+                    readOnly={locked}
+                    conversationId={convId}
                     message={message}
                     // A steered message has no edit: the run it joined cannot be
                     // replayed up to that step; edit the run's request instead.
@@ -846,7 +838,7 @@ export default function MessageBubble({
         {!message.isStreaming && !isConvRunning && (
           <div className="mt-2 flex items-center gap-2">
             <MessageActions
-              readOnly={readOnly}
+              readOnly={locked}
               message={message}
               onEdit={() => {}}
               onRegenerate={handleRegenerate}
@@ -902,7 +894,7 @@ export default function MessageBubble({
         {!message.isStreaming && !isConvRunning && (
           <div className="mt-2 flex items-center gap-2">
             <MessageActions
-              readOnly={readOnly}
+              readOnly={locked}
               message={message}
               onEdit={() => {}}
               onRegenerate={handleRegenerate}

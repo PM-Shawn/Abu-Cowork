@@ -1,7 +1,11 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
-import { act, cleanup, fireEvent, renderHook, screen, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, renderHook, screen, within } from '@testing-library/react';
+import QueuedMessagesStrip from '@/components/chat/QueuedMessagesStrip';
+import { pendingDatabase } from '@/test/pendingDatabase';
+import { bindListedEpochs, decideQueuedInput, savePausedInputs, saveFollowUp, finishFollowUp } from './opRunner';
+import * as runtime from './cloudTaskRuntime';
 import { createElement, type ReactNode } from 'react';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import { NO_CONVERSATION_ROW_FOCUS } from '@/components/sidebar/conversationRowFocus';
@@ -14,10 +18,11 @@ import * as approvals from '@/core/agent/ports/approvalBridge';
 import * as permissions from '@/core/agent/permissionBridge';
 import { deriveRunInteractionMode } from '@/core/agent/runInteractionMode';
 import { projectLedger } from '@/core/session/ledgerReader';
+import { rendererConversationFs } from '@/core/session/conversationFsRenderer';
 import { clearGoalActivation, isGoalArmed } from '@/core/goal/goalActivation';
 import * as goals from '@/core/goal/goalDriver';
 import {
-  clearInputQueue, drainQueuedInputs, enqueueUserInput, getQueuedInputs, isUserInputQueuePaused, removeQueuedInput, restoreDequeuedUserInput, setQueueReadOnly,
+  clearInputQueue, dequeueNextUserInput, drainQueuedInputs, enqueueUserInput, getQueuedInputs, isUserInputQueuePaused, removeQueuedInput, restoreDequeuedUserInput, resumeUserInputQueue, setQueueReadOnly,
 } from '@/core/agent/userInputQueue';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { CloudDisconnectedError, CloudRpcError } from './client';
@@ -37,7 +42,7 @@ import toCloudFixture from '../../../protocol/fixtures/v1/handoff.toCloud.reques
 
 const env = vi.hoisted(() => ({
   call: vi.fn(), request: vi.fn(), findRunSessionForConversation: vi.fn(), updateIndexEntry: vi.fn(), atomicWriteText: vi.fn(),
-  dispatch: vi.fn(), status: 'connected', serverId: 'server', dataEpoch: 'epoch-1',
+  dispatch: vi.fn(), status: 'connected', serverId: 'server', dataEpoch: 'epoch-1', revision: 1,
   readConversationFiles: vi.fn(),
   mirrorReclaimedConversation: vi.fn(async () => {}),
   loadIndex: vi.fn(),
@@ -52,7 +57,7 @@ const packetFiles = () => ({
   'stream-snapshot.json': null, 'checkpoint.json': null,
 });
 vi.mock('./connection', () => ({ cloudConnection: {
-  call: env.call, getSnapshot: () => ({ status: env.status, server: { deviceId: 'office', serverId: env.serverId } }),
+  call: env.call, getSnapshot: () => ({ status: env.status, revision: env.revision, server: { deviceId: 'office', serverId: env.serverId } }),
   connectionClock: () => env.status === 'connected' ? { hello: { dataEpoch: env.dataEpoch }, correction: 0 } : null,
   prepareCall: (method: string, params: unknown) => ({
     line: JSON.stringify({ jsonrpc: '2.0', id: 9, method, params }) + '\n', send: () => env.call(method, params),
@@ -89,15 +94,17 @@ vi.mock('@/core/session/conversationFsRenderer', () => ({ rendererConversationFs
 } }));
 
 beforeEach(() => {
+  installHost({});
   env.status = 'connected';
   env.serverId = 'server';
+  env.revision = 1;
   env.dataEpoch = 'epoch-1';
   vi.clearAllMocks();
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(readyFixture.params.payload.package.files['index.json'].entries['conversation-1'].updatedAt);
   drainQueuedInputs('notes');
-  useHandoffStore.setState({ conversations: {}, outgoing: {}, incoming: {}, installed: {}, epochs: {}, sent: {}, serverConversations: {} });
-  useCloudTaskStore.setState({ links: {}, writeBackTurns: {}, uploadRequests: {}, conversations: {}, sends: {}, needsFolder: {}, resultFiles: {} });
+  useHandoffStore.setState({ conversations: {}, outgoing: {}, incoming: {}, installed: {}, epochs: {}, sent: {}, serverConversations: {}, writableOn: {} });
+  useCloudTaskStore.setState({ links: {}, writeBackTurns: {}, uploadRequests: {}, conversations: {}, sends: {}, followUps: {}, needsFolder: {}, resultFiles: {} });
   env.readConversationFiles.mockResolvedValue(packetFiles());
   env.loadIndex.mockResolvedValue({ version: 1, entries: { notes: env.meta } });
   env.installedFiles.clear();
@@ -119,8 +126,11 @@ afterEach(() => {
 });
 
 /** The main process's side of `abu:cloud`, answering each action from `answers`. */
+let database: ReturnType<typeof pendingDatabase> | undefined;
+afterEach(() => { database = undefined; });
 function installHost(answers: Record<string, (request: Record<string, unknown>) => unknown>) {
   const host = vi.fn(async (action: string, request: Record<string, unknown> = {}) => {
+    if (/^(ops|inputs)\./.test(action)) return { ok: true, value: (database ??= pendingDatabase()).dispatch(action, request) };
     const answer = answers[action];
     if (!answer) throw new Error(`unexpected host action ${action}`);
     return { ok: true, value: answer(request) };
@@ -303,7 +313,7 @@ it('forgets the folder upload of a move to the cloud that stopped or that the se
   expect(useHandoffStore.getState().conversations.notes).toBe('device');
 });
 
-async function moveBackAfterCloudStop(newMessages: Message[] = [], work?: Pick<typeof toCloudFixture.params.package, 'queuedInputs' | 'goal'>) {
+async function moveBackAfterCloudStop(newMessages: Message[] = [], work?: Pick<typeof toCloudFixture.params.package, 'queuedInputs' | 'goal'>, extra = false) {
   const inputs = [{ id: 'one', text: 'Check', timestamp: 1 }, { id: 'two', text: 'Write', timestamp: 2 }];
   for (const item of [...inputs].reverse()) restoreDequeuedUserInput('notes', item);
   const messages: Message[] = [
@@ -325,13 +335,196 @@ async function moveBackAfterCloudStop(newMessages: Message[] = [], work?: Pick<t
   const ready = readyToMoveBack('notes', requestId, files);
   await receiveHandoffReady({ ...ready, package: { ...ready.package, ...work } });
   expect(useHandoffStore.getState().conversations.notes).toBe('device');
-  expect(getQueuedInputs('notes')).toEqual(inputs);
+  if (!extra) expect(getQueuedInputs('notes')).toEqual(inputs);
   expect(isUserInputQueuePaused('notes')).toBe(true);
 }
+
+it('isolates a private stopped input across pairing, move back, resume, automatic drain and another move', async () => {
+  env.serverId = 'previous';
+  const cloudOrigin = { serverId: env.serverId, deviceId: 'office', dataEpoch: 'epoch-1', conversationId: 'notes' };
+  installHost({});
+  await savePausedInputs('notes', cloudOrigin, [{ id: 'B', text: 'private body', timestamp: 1 }], 'stop');
+  env.status = 'unpaired';
+  env.serverId = 'server';
+  env.status = 'connected';
+  await moveBackAfterCloudStop([], undefined, true);
+  const page = render(createElement(QueuedMessagesStrip, { conversationId: 'notes' }), { wrapper: DesignSystemProvider });
+  await act(async () => fireEvent.click(screen.getByRole('button', { name: getI18n().queueStrip.resume })));
+  expect(env.dispatch).toHaveBeenCalledWith('notes', 'Check', expect.anything());
+  act(() => resumeUserInputQueue('notes'));
+  let automatic: ReturnType<typeof dequeueNextUserInput>;
+  act(() => { automatic = dequeueNextUserInput('notes'); });
+  expect(automatic).toMatchObject({ text: 'Write' });
+  act(() => { automatic = dequeueNextUserInput('notes'); });
+  expect.soft(automatic).toBeUndefined();
+  expect.soft(screen.queryByText('private body')).toBeTruthy();
+  const result = packetFiles();
+  result['messages.jsonl'] += JSON.stringify({ role: 'user', id: 'auto', content: automatic?.text ?? 'Write', timestamp: 8 }) + '\n';
+  env.readConversationFiles.mockResolvedValue(result);
+  env.call.mockImplementation(async method => {
+    if (method === 'conversations.list') return { items: [], deletedIds: [], deletedCursor: 0 };
+    if (method === 'handoff.readCopy') return { data: Buffer.from(JSON.stringify(result)).toString('base64'), nextOffset: null };
+    return { ok: true };
+  });
+  useChatStore.setState({ conversationIndex: { notes: env.meta } });
+  await act(async () => handoffToCloud('notes'));
+  const transfer = env.call.mock.calls.find(([method]) => method === 'handoff.toCloud')!;
+  expect(transfer).toBeDefined();
+  expect(JSON.stringify(transfer)).not.toContain('private body');
+  await act(async () => fireEvent.click(screen.getByRole('button', { name: getI18n().queueStrip.cancel })));
+  expect(getQueuedInputs('notes')).toEqual([]);
+  page.unmount();
+});
+
+it.each([undefined, 'epoch-1'])('keeps an unsent follow-up through move back, restart and one local execution (%s)', async dataEpoch => {
+  database = pendingDatabase();
+  env.status = 'offline';
+  useCloudTaskStore.getState().setSend('notes', {
+    phase: 'failed', sentBytes: 0, totalBytes: 0, failure: { kind: 'offline' },
+    request: { task: { message: 'Write B', permissionMode: 'standard', model: { providerId: 'p', modelId: 'm' } },
+      messageId: 'B', localFolderPath: null, attachments: [NOTES_FOLDER + '/note.txt'] },
+    followUp: { conversationId: 'notes', serverId: 'server', deviceId: 'office', dataEpoch,
+      text: 'Write B', message: { id: 'B', role: 'user', content: 'Write B', timestamp: 6 }, mayHaveRun: false },
+  });
+  expect(await saveFollowUp('notes', useCloudTaskStore.getState().followUps.notes.B)).toBe(true);
+  database.restart();
+  useCloudTaskStore.setState({ followUps: {} });
+  await runtime.restorePendingInputs();
+  expect(useCloudTaskStore.getState().followUps.notes.B).toMatchObject({
+    phase: 'failed', followUp: { text: 'Write B', persisted: true }, request: { attachments: [NOTES_FOLDER + '/note.txt'] },
+  });
+  env.status = 'connected';
+  await moveBackAfterCloudStop([], undefined, true);
+  expect(getQueuedInputs('notes').map(input => input.id)).toContain('B');
+  expect(database.dispatch('ops.list', {})).toEqual([]);
+  expect(useCloudTaskStore.getState().followUps.notes).toBeUndefined();
+  clearInputQueue('notes');
+  database.restart();
+  await runtime.restorePendingInputs();
+  await runtime.restorePendingInputs();
+  expect(getQueuedInputs('notes')).toMatchObject([{ id: 'B', text: 'Write B', attachments: [NOTES_FOLDER + '/note.txt'] }]);
+  expect(isUserInputQueuePaused('notes')).toBe(true);
+  const page = render(createElement(QueuedMessagesStrip, { conversationId: 'notes' }), { wrapper: DesignSystemProvider });
+  await act(async () => fireEvent.click(screen.getByRole('button', { name: getI18n().queueStrip.resume })));
+  page.unmount();
+  expect(env.dispatch).toHaveBeenCalledTimes(1);
+  expect(env.dispatch).toHaveBeenCalledWith('notes', 'Write B', expect.anything());
+  database.restart();
+  await runtime.restorePendingInputs();
+  expect(getQueuedInputs('notes')).toEqual([]);
+});
+
+it('converts unresolved sends on move back and ends only inputs present in the ledger', async () => {
+  for (const id of ['original', 'unknown', 'unsent']) {
+    useCloudTaskStore.getState().setSend('notes', {
+      phase: 'failed', sentBytes: 0, totalBytes: 0, failure: { kind: 'offline' },
+      request: { task: { message: id, permissionMode: 'standard', model: { providerId: 'p', modelId: 'm' } },
+        messageId: id, localFolderPath: null, attachments: [NOTES_FOLDER + '/note.txt'] },
+      followUp: { conversationId: 'notes', serverId: 'server', deviceId: 'office', dataEpoch: 'epoch-1',
+        text: id, message: { id, role: 'user', content: id, timestamp: 6 }, mayHaveRun: id !== 'unsent' },
+    });
+  }
+  await moveBackAfterCloudStop([], undefined, true);
+  expect(getQueuedInputs('notes').map(input => input.id)).toEqual(['one', 'two', 'unknown', 'unsent']);
+  expect(getQueuedInputs('notes')[2]).toMatchObject({ mayHaveRun: true, attachments: [NOTES_FOLDER + '/note.txt'] });
+  expect(useCloudTaskStore.getState().sends.notes).toBeUndefined();
+  expect(useCloudTaskStore.getState().followUps.notes).toBeUndefined();
+  expect(env.dispatch).not.toHaveBeenCalled();
+});
 
 it('keeps stopped inputs paused without starting a run when the conversation moves back', async () => {
   await moveBackAfterCloudStop();
   expect(env.dispatch).not.toHaveBeenCalled();
+});
+
+it('matches a stopped input to a pending send on move back only under its original pairing and epoch', async () => {
+  const origin = { serverId: 'server', deviceId: 'office', dataEpoch: 'epoch-1', conversationId: 'notes' };
+  for (const id of ['current', 'other']) {
+    const cloudOrigin = id === 'current' ? origin : { ...origin, dataEpoch: 'earlier' };
+    restoreDequeuedUserInput('notes', { id, cloudOrigin, text: id, timestamp: 1 });
+    useCloudTaskStore.getState().setSend('notes', {
+      phase: 'failed', sentBytes: 0, totalBytes: 0, failure: { kind: 'offline' },
+      request: { task: { message: id, permissionMode: 'standard', model: { providerId: 'p', modelId: 'm' } },
+        messageId: id, localFolderPath: null, attachments: [NOTES_FOLDER + '/note.txt'] },
+      followUp: { ...origin, text: id, message: { id, role: 'user', content: id, timestamp: 6 }, mayHaveRun: true },
+    });
+  }
+  await moveBackAfterCloudStop([], undefined, true);
+  const items = getQueuedInputs('notes');
+  expect(items.filter(item => item.id === 'current')).toEqual([expect.objectContaining({
+    cloudOrigin: origin, attachments: [NOTES_FOLDER + '/note.txt'],
+  })]);
+  expect(items.filter(item => item.id === 'other')).toHaveLength(2);
+  expect(items.find(item => item.cloudOrigin?.dataEpoch === 'earlier')?.attachments).toBeUndefined();
+});
+
+it('keeps an uncertain server input paused when moving back', async () => {
+  const input = { id: 'unknown', text: 'Check', timestamp: 6, mayHaveRun: true as const, paused: true as const };
+  await moveBackAfterCloudStop([], { queuedInputs: [input] }, true);
+  expect(getQueuedInputs('notes')[0]).toMatchObject(input);
+  expect(env.dispatch).not.toHaveBeenCalled();
+  resumeUserInputQueue('notes');
+  expect(dequeueNextUserInput('notes')).toBeUndefined();
+  expect(isUserInputQueuePaused('notes')).toBe(true);
+  const page = render(createElement(QueuedMessagesStrip, { conversationId: 'notes' }), { wrapper: DesignSystemProvider });
+  await act(async () => fireEvent.click(screen.getByRole('button', { name: getI18n().queueStrip.resume })));
+  expect(env.dispatch).not.toHaveBeenCalled();
+  await act(async () => fireEvent.click(screen.getByRole('button', { name: getI18n().cloud.retryStep })));
+  expect(env.dispatch).toHaveBeenCalledTimes(1);
+  const retry = env.dispatch.mock.calls[0][2].handoffMessageId;
+  expect(retry).toBeTruthy();
+  expect(retry).not.toBe(input.id);
+  page.unmount();
+});
+
+it('does not dispatch an already cancelled input from a move-back package', async () => {
+  const origin = { serverId: 'server', deviceId: 'office', dataEpoch: 'epoch-1', conversationId: 'notes' };
+  const input = { id: 'P', text: 'Private P', timestamp: 6 };
+  await savePausedInputs('notes', origin, [input], 'stop');
+  await decideQueuedInput('notes', getQueuedInputs('notes')[0], 'drop');
+  database!.restart();
+  await moveBackAfterCloudStop([], { queuedInputs: [input] }, true);
+  expect(env.dispatch.mock.calls.map(([, text]) => text)).not.toContain(input.text);
+  await runtime.restorePendingInputs();
+  expect(getQueuedInputs('notes').map(item => item.id)).not.toContain(input.id);
+});
+
+it('checks the installed ledger before dispatching a transferred input first seen on this computer', async () => {
+  const alreadySaved = { id: 'P', text: 'Already executed', timestamp: 2 };
+  const steered = { id: 'Q', text: 'Already steered', timestamp: 3 };
+  const pending = { id: 'R', text: 'Next input', timestamp: 4 };
+  await moveBackAfterCloudStop([
+    { id: 'P', role: 'user', content: alreadySaved.text, timestamp: 2 },
+    { id: 'steer-Q', role: 'user', content: steered.text, timestamp: 3 },
+  ], { queuedInputs: [alreadySaved, steered, pending] }, true);
+  const sent = env.dispatch.mock.calls.map(([, text]) => text);
+  expect.soft(sent).not.toContain(alreadySaved.text);
+  expect.soft(sent).not.toContain(steered.text);
+  expect(sent.filter(text => text === pending.text)).toHaveLength(1);
+  database!.restart();
+  clearInputQueue('notes');
+  await runtime.restorePendingInputs();
+  expect(getQueuedInputs('notes')).toEqual([]);
+  expect(database!.dispatch('inputs.list', { localConversationId: 'notes', messageIds: ['R'] }))
+    .toMatchObject([{ state: 'ended', record: { messageId: 'R' } }]);
+});
+
+it('executes a transferred server input only once when the accepted message has no saved line yet', async () => {
+  const input = { id: 'B', text: 'Only once', timestamp: 6 };
+  const send = {
+    phase: 'preparing' as const, sentBytes: 0, totalBytes: 0,
+    request: { task: { message: input.text, permissionMode: 'standard' as const, model: { providerId: 'p', modelId: 'm' } },
+      messageId: input.id, localFolderPath: null, attachments: [] },
+    followUp: { conversationId: 'notes', serverId: 'server', deviceId: 'office', dataEpoch: 'epoch-1',
+      text: input.text, message: { id: input.id, role: 'user' as const, content: input.text, timestamp: 6 }, mayHaveRun: true },
+  };
+  expect(await saveFollowUp('notes', send)).toBe(true);
+  expect(await finishFollowUp('notes', send, 'accepted')).toBe(true);
+  await moveBackAfterCloudStop([], { queuedInputs: [input] }, true);
+  expect(env.dispatch.mock.calls.filter(([, text]) => text === input.text)).toHaveLength(1);
+  clearInputQueue('notes');
+  await runtime.restorePendingInputs();
+  expect(getQueuedInputs('notes')).toEqual([]);
 });
 
 const newerRun = (runState: Message['runState']): Message[] => [
@@ -721,6 +914,17 @@ it('restarts an expired cloud copy at offset zero', async () => {
     { conversationId: id, offset: 0 }, { conversationId: id, offset: 3, snapshotId: 'old' }, { conversationId: id, offset: 0 },
   ]);
   expect([...env.installedFiles.values()]).toContain(packetFiles()['messages.jsonl']);
+});
+
+it('keeps the input of a message the server has not saved yet when it installs a copy', async () => {
+  const host = installHost({});
+  useChatStore.setState({ conversationIndex: { notes: { ...env.meta, readOnly: true } } });
+  const copy = { ...packetFiles(), 'messages.jsonl': packetFiles()['messages.jsonl']
+    + JSON.stringify({ id: 'waiting', role: 'user', content: 'Then the chart', timestamp: 2, loopId: 'run', runState: 'pending' }) + '\n' };
+  env.call.mockResolvedValueOnce({ data: Buffer.from(JSON.stringify(copy)).toString('base64'), nextOffset: null, snapshotId: 'copy' });
+  await refreshCloudCopy('notes');
+  expect([...env.installedFiles.values()]).toContain(copy['messages.jsonl']);
+  expect(host).toHaveBeenCalledWith('inputs.save', expect.objectContaining({ inputs: [], installed: ['message'] }));
 });
 
 describe('a conversation the server started', () => {
@@ -1385,7 +1589,10 @@ it.each(['accepted', 'rejected', 'abandoned'])('settles the original outgoing re
   expect(env.call).toHaveBeenCalledWith('handoff.settle', { conversationId: 'notes', locationRevision: 0, requestId });
   expect(env.call).not.toHaveBeenCalledWith('handoff.reclaim', expect.anything());
   expect(useChatStore.getState().conversationIndex.notes.readOnly).toBe(outcome === 'accepted');
-  expect(getQueuedInputs('notes')).toEqual(outcome === 'accepted' ? [] : sent);
+  expect(getQueuedInputs('notes')).toMatchObject(outcome === 'accepted' ? [] : sent);
+  clearInputQueue('notes');
+  await runtime.restorePendingInputs();
+  expect(getQueuedInputs('notes')).toMatchObject(outcome === 'accepted' ? [] : sent);
 });
 
 describe('moves recorded under another pairing', () => {
@@ -1474,6 +1681,37 @@ describe('moves recorded under another pairing', () => {
     expect(useHandoffStore.getState().outgoing).toEqual({});
     expect(useHandoffStore.getState().sent.notes).toMatchObject({ serverId: 'server', deviceId: 'office', requestId });
     expect(useChatStore.getState().conversationIndex.notes.readOnly).toBe(true);
+    expect(getQueuedInputs('notes')).toEqual([]);
+  });
+
+  it('keeps the original device of a legacy transfer through settlement and a later reclaim', async () => {
+    const { requestId, queued } = await unansweredTransfer();
+    useHandoffStore.setState({ outgoing: { notes: {
+      requestId, serverId: 'server', deviceId: 'removed', locationRevision: 0, queuedInputs: queued,
+    } } });
+    let inCloud = true;
+    env.call.mockImplementation(async method => {
+      if (method === 'handoff.settle') return { state: 'accepted' };
+      if (method === 'conversations.list') return {
+        items: inCloud ? [{ id: 'notes', location: 'cloud', locationCurrent: true }] : [], deletedIds: [], deletedCursor: 0,
+      };
+      return { items: [], nextAfter: null };
+    });
+    await resumePendingHandoffs();
+    expect(useHandoffStore.getState().sent.notes.deviceId).toBe('office');
+    inCloud = false;
+    env.dataEpoch = 'restored';
+    await resumePendingHandoffs();
+    database!.restart();
+    clearInputQueue('notes');
+    await runtime.restorePendingInputs();
+    const [kept] = getQueuedInputs('notes');
+    expect.soft(kept.cloudOrigin).toEqual({ serverId: 'server', deviceId: 'removed', dataEpoch: '', conversationId: 'notes' });
+    resumeUserInputQueue('notes');
+    expect(dequeueNextUserInput('notes')).toBeUndefined();
+    await decideQueuedInput('notes', kept, 'drop');
+    database!.restart();
+    await runtime.restorePendingInputs();
     expect(getQueuedInputs('notes')).toEqual([]);
   });
 
@@ -1638,6 +1876,46 @@ it.each(['aborted', 'user stop'])('returns the remaining queue and skips automat
   expect(getQueuedInputs('notes')).toMatchObject([{ id: 'b', text: 'Publish', timestamp: 2 }]);
 });
 
+it('keeps stopped messages paused when moving to the cloud', async () => {
+  const input = { id: 'paused', text: 'Later', timestamp: 1 };
+  restoreDequeuedUserInput('notes', input);
+  await handoffToCloud('notes');
+  expect(getQueuedInputs('notes')).toMatchObject([input]);
+  expect(isUserInputQueuePaused('notes')).toBe(true);
+  expect(env.call.mock.calls.find(([method]) => method === 'handoff.toCloud')![1].package.queuedInputs).toBeUndefined();
+  clearInputQueue('notes');
+  await runtime.restorePendingInputs();
+  expect(getQueuedInputs('notes')).toMatchObject([{ ...input,
+    cloudOrigin: { serverId: 'server', deviceId: 'office', dataEpoch: 'epoch-1', conversationId: 'notes' } }]);
+  expect(isUserInputQueuePaused('notes')).toBe(true);
+});
+
+it('remembers a transferred input confirmed in the ledger even when a later restore omits that line', async () => {
+  database = pendingDatabase();
+  enqueueUserInput('notes', 'Already done');
+  const [message] = getQueuedInputs('notes');
+  const files = packetFiles();
+  files['messages.jsonl'] += JSON.stringify({ id: message.id, role: 'user', content: message.text, timestamp: message.timestamp }) + '\n';
+  env.loadIndex.mockImplementation(async () => ({ version: 1, entries: useChatStore.getState().conversationIndex }));
+  env.call.mockImplementation(async method => {
+    if (method === 'handoff.readCopy') return { data: Buffer.from(JSON.stringify(files)).toString('base64'), nextOffset: null };
+    if (method === 'handoff.toCloud') return { ok: true };
+    return { items: [], nextAfter: null, deletedIds: [], deletedCursor: 0 };
+  });
+  await handoffToCloud('notes');
+  expect(env.call).toHaveBeenCalledWith('handoff.readCopy', expect.anything());
+  expect(getQueuedInputs('notes')).toEqual([]);
+  env.dataEpoch = 'restored';
+  database.restart();
+  await resumePendingHandoffs();
+  database.restart();
+  clearInputQueue('notes');
+  await runtime.restorePendingInputs();
+  expect(getQueuedInputs('notes')).toEqual([]);
+  expect(database.dispatch('inputs.list', { localConversationId: 'notes', messageIds: [message.id] }))
+    .toMatchObject([{ dataEpoch: 'epoch-1', state: 'ended' }]);
+});
+
 it('transfers local follow-ups in order and clears them on confirmation', async () => {
   enqueueUserInput('notes', 'Check the numbers');
   enqueueUserInput('notes', 'Update the chart');
@@ -1736,6 +2014,88 @@ it('lists device-only connectors used by the conversation before handoff', async
   expect(await getHandoffDeviceConnectors('notes')).toEqual([{ id: 'local', name: 'office' }]);
 });
 
+it('checks the owner again after reading the move-back package on disk', async () => {
+  useChatStore.setState({ conversationIndex: { notes: { ...env.meta, readOnly: true } } });
+  installWriteBackHost(new Set([NOTES_FOLDER]), { root: NOTES_FOLDER });
+  answerMoveBack('notes');
+  await moveBackToThisComputer('notes');
+  const { requestId } = useHandoffStore.getState().incoming.notes;
+  const ready = readyToMoveBack('notes', requestId);
+  const read = vi.spyOn(rendererConversationFs, 'readTextFile').mockImplementationOnce(async path => {
+    env.serverId = 'different';
+    return env.installedFiles.get(path)!;
+  });
+  try {
+    await expect(receiveHandoffReady({ ...ready, package: { ...ready.package, queuedInputs: [
+      { id: 'P', text: 'Private P', timestamp: 1 },
+    ] } })).rejects.toThrow('paired server changed');
+  } finally { read.mockRestore(); }
+  expect(env.dispatch).not.toHaveBeenCalled();
+  expect(env.call).not.toHaveBeenCalledWith('handoff.toDevice.complete', expect.anything());
+  expect(useHandoffStore.getState().installed.notes).toMatchObject({ serverId: 'server', dataEpoch: 'epoch-1' });
+  env.serverId = 'server';
+  await resumePendingHandoffs();
+  expect(useHandoffStore.getState().installed.notes).toBeUndefined();
+});
+
+it('applies a delayed epoch receipt only to the offline inputs included in the transaction', async () => {
+  const db = pendingDatabase();
+  const release = Promise.withResolvers<void>();
+  const written = Promise.withResolvers<void>();
+  vi.stubGlobal('__ABU_SHELL__', { cloud: async (action: string, request: Record<string, unknown>) => {
+    const value = db.dispatch(action, request);
+    if (action === 'ops.advance') {
+      written.resolve();
+      await release.promise;
+    }
+    return { ok: true, value };
+  } });
+  const save = async (messageId: string) => {
+    db.dispatch('ops.open', {
+      localConversationId: 'notes', conversationId: 'notes', serverId: 'server', deviceId: 'office',
+      messageId, requestId: messageId, kind: 'followUp', text: messageId, messageContent: messageId,
+      timestamp: 1, mayHaveRun: false, attachmentPaths: [],
+      task: { message: messageId, permissionMode: 'standard', model: { providerId: 'p', modelId: 'm' } },
+    });
+    await runtime.restorePendingInputs();
+  };
+  await save('P');
+  const binding = bindListedEpochs(cloudConnection.getSnapshot(), { id: 'notes', listRevision: env.revision,
+    listOrigin: { serverId: 'server', deviceId: 'office', dataEpoch: env.dataEpoch } });
+  await written.promise;
+  env.revision++;
+  env.status = 'offline';
+  await save('Q');
+  release.resolve();
+  await binding;
+  const sends = useCloudTaskStore.getState().followUps.notes;
+  expect(sends.P.followUp?.dataEpoch).toBe('epoch-1');
+  expect.soft(sends.Q.followUp?.dataEpoch).toBeUndefined();
+  db.restart();
+  expect(db.dispatch('ops.list', {})).toMatchObject([{ messageId: 'P', dataEpoch: 'epoch-1' }, { messageId: 'Q', dataEpoch: undefined }]);
+});
+
+it('does not assign an epoch from a move-back list that returns after reconnecting', async () => {
+  database = pendingDatabase();
+  database.dispatch('ops.open', {
+    localConversationId: 'notes', conversationId: 'notes', serverId: 'server', deviceId: 'office',
+    messageId: 'P', requestId: 'P', kind: 'followUp', text: 'Private P', messageContent: 'Private P',
+    timestamp: 1, mayHaveRun: false, attachmentPaths: [],
+    task: { message: 'Private P', permissionMode: 'standard', model: { providerId: 'p', modelId: 'm' } },
+  });
+  await runtime.restorePendingInputs();
+  const listing = Promise.withResolvers<{ items: { id: string; location: string }[] }>();
+  env.call.mockImplementationOnce(() => listing.promise);
+  const moving = moveBackToThisComputer('notes');
+  env.revision++;
+  listing.resolve({ items: [{ id: 'notes', location: 'cloud' }] });
+  await expect(moving).rejects.toThrow('paired server changed');
+  database.restart();
+  expect(database.dispatch('ops.list', {})).toMatchObject([{ messageId: 'P', dataEpoch: undefined }]);
+  expect(useCloudTaskStore.getState().followUps.notes.P.followUp?.dataEpoch).toBeUndefined();
+  expect(env.call.mock.calls.map(([method]) => method)).toEqual(['conversations.list']);
+});
+
 it('cancels a move back while the current location is being read', async () => {
   const listing = Promise.withResolvers<{ items: { id: string; location: string }[] }>();
   env.call.mockImplementationOnce(() => listing.promise);
@@ -1796,7 +2156,7 @@ it('continues the restored queue after exiting between two desktop dispatches', 
     ] } };
   await expect(receiveHandoffReady(ready)).rejects.toThrow('Renderer exited');
   const storage = localStorage.getItem('abu-cloud-handoff')!;
-  expect(JSON.parse(storage)).toMatchObject({ version: 8, state: { installed: { [id]: { completed: true } } } });
+  expect(JSON.parse(storage)).toMatchObject({ version: 10, state: { installed: { [id]: { completed: true } } } });
   useHandoffStore.setState({ installed: {}, incoming: {} });
   localStorage.setItem('abu-cloud-handoff', storage);
   await useHandoffStore.persist.rehydrate();

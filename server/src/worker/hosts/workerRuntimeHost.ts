@@ -22,6 +22,10 @@ import { resolveEntryModel } from '@/core/agent/resolveEntryModel';
 import { resolveRuntimeModelIdentity } from '@/core/agent/runtimeModelIdentity';
 import { getActiveProvider, getActiveApiKey, getModelUnavailableReason, providerRequiresApiKey } from '@/utils/settingsSelectors';
 import { createConversationPaths } from '@/core/session/conversationPaths';
+import { generateTitle } from '@/core/session/titleModel';
+import { callResolvedModel } from '@/core/llm/llmCall';
+import { computeProposalSignal } from '@/core/agent/proposalSignal';
+import { getMessageText } from '@/core/context/contextUtils';
 import { sanitizeLoadedLedgerMessages } from '@/core/session/loadedMessageSanitizer';
 import type { PermissionMode } from '@/core/permissions/permissionMode';
 import type { RunPermissionCeiling } from '@/core/permissions/runPermissionCeiling';
@@ -72,6 +76,8 @@ const DESKTOP_ONLY_NOTIFICATIONS = new Set([
 export type WorkerStopReason = AgentLoopResult['reason'];
 
 export interface WorkerOutcome {
+  generatedTitle?: string;
+  proposal?: WorkerStartParams['proposal'];
   stopReason: WorkerStopReason;
   roundsUsed: number;
   error?: string;
@@ -107,12 +113,16 @@ function continuationPort(
   daemon: DaemonChannel,
   options: WorkerRunOptions,
   flushBoundary: () => Promise<void>,
-  progress: { confirmed: boolean; stopped: boolean },
+  progress: { confirmed: boolean; stopped: boolean; steering: string[] },
 ): RuntimeContinuationPort {
   return {
     async assertActive() {
       if (options.handoffRequested()) requestStopAtStepBoundary(options.start.conversationId);
       options.signal.throwIfAborted();
+      if (progress.steering.length) {
+        await daemon.request('input.acceptSteering', { ids: progress.steering });
+        progress.steering = [];
+      }
     },
     async load() {
       const loaded = await daemon.request('state.load', {});
@@ -135,7 +145,7 @@ function continuationPort(
 export async function runWorkerAttempt(options: WorkerRunOptions): Promise<WorkerOutcome> {
   const { start, daemon, directories, redactor, signal } = options;
   const { runId, conversationId } = start;
-  const progress = { confirmed: false, stopped: false };
+  const progress = { confirmed: false, stopped: false, steering: [] as string[] };
   const baseModel = Object.freeze({ providerId: start.model.providerId, modelId: start.model.modelId });
   const entrySettings: SettingsState = { ...options.settings.reader.getSnapshot(), activeModel: baseModel };
   const modelIdentity = Object.freeze(resolveRuntimeModelIdentity(entrySettings, baseModel));
@@ -307,10 +317,11 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
         if (params.conversationId !== conversationId) throw new Error('Question belongs to another conversation');
         return answerQuestion(daemon, params.toolCallId, { ...tools.questionIdentity(params.toolCallId), payload: params.payload as never });
       }
-      // A message sent to a cloud conversation waits in the daemon's queue for the next run,
-      // so a run never takes one at a step boundary.
-      case 'input.takeSteering':
-        return { items: [] };
+      case 'input.takeSteering': {
+        const taken = await daemon.request('input.takeSteering', {});
+        progress.steering.push(...taken.items.map(item => item.id));
+        return taken;
+      }
       default:
         throw new Error(`Runtime service is unavailable in a worker: ${method}`);
     }
@@ -390,6 +401,7 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
       };
     }
     // `start.goalState` is authoritative for both fresh and resumed attempts.
+    if (start.proposal) conversation.pendingProposalSignal = start.proposal;
     if (start.goalState) conversation.goal = start.goalState;
     else delete conversation.goal;
     if (conversation.model && (conversation.model.providerId !== baseModel.providerId || conversation.model.modelId !== baseModel.modelId)) {
@@ -512,6 +524,24 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
       return { stopReason: stopped?.reason ?? 'suspended', roundsUsed: continuation.roundsUsed() };
     }
     await continuation.finish('terminal', result);
+    if (result.reason === 'completed' && start.initialTitle !== undefined && !signal.aborted) {
+      const messages = persistence.conversation.messages;
+      const first = messages.find(item => item.role === 'user' && !item.isSystem);
+      const content = first && getMessageText(first.content).trim();
+      const auto = content && (start.initialTitle === [...content.split('\n')[0].trim()].slice(0, 60).join('')
+        || start.initialTitle === content.slice(0, 30) + (content.length > 30 ? '...' : ''));
+      const title = first && auto && await generateTitle(messages, first, options.locale, new AbortController(), undefined, conversationId,
+        input => callResolvedModel(input, {
+          settings: entrySettings, modelIssue: getModelUnavailableReason(entrySettings, baseModel),
+          effectiveCreds: { apiKey: getActiveApiKey(entrySettings), baseUrl: getActiveProvider(entrySettings)?.baseUrl || undefined, forceOpenAiCompatible: false },
+        }));
+      const proposal = computeProposalSignal(messages.filter(item => item.loopId === runId), entrySettings.soul?.proactivity ?? 'companion');
+      return { stopReason: result.reason, roundsUsed: continuation.roundsUsed(),
+        ...(title && { generatedTitle: redactor.text(title) }),
+        ...(proposal && proposal.triggerLevel !== 'shy' && !proposal.hadErrors && {
+          proposal: { ...proposal, triggerLevel: proposal.triggerLevel, hadErrors: false as const },
+        }) };
+    }
     return { stopReason: result.reason, roundsUsed: continuation.roundsUsed(), ...(result.error ? { error: redactor.text(result.error) } : {}) };
   }).finally(() => browser?.close());
 }

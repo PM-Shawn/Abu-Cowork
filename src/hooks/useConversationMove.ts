@@ -205,8 +205,6 @@ export function useConversationMoves() {
           addToast({ type: 'error', title: t.cloud.moveToCloud, message: failureText(error) });
           return;
         }
-        // A move cancelled while it waited for the step in progress returns with the conversation here.
-        if (useHandoffStore.getState().conversations[id] === 'cloud') addToast({ type: 'success', title: t.cloudRun.movedToCloud });
       },
       toDevice: async (id: string) => {
         const { moveBackToThisComputer } = await import('@/core/cloud/handoff');

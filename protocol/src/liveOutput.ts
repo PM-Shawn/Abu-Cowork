@@ -21,6 +21,9 @@ export const liveFrame = z.discriminatedUnion('m', [
   z.strictObject({ p: z.literal('chat'), m: z.literal('message'), a: z.tuple([key, message]) }),
   z.strictObject({ p: z.literal('chat'), m: z.literal('deleteMessagesFrom'), a: z.tuple([key, key]) }),
   z.strictObject({ p: z.literal('chat'), m: z.literal('setAgentStatus'), a: z.tuple([key, status]) }),
+  z.strictObject({ p: z.literal('chat'), m: z.literal('setRetryInfo'), a: z.tuple([key, z.strictObject({
+    attempt: z.int().positive(), maxAttempts: z.int().positive(), delayMs: z.number().nonnegative(),
+  }).refine(info => info.attempt <= info.maxAttempts).nullable()]) }),
   z.strictObject({ p: z.literal('exec'), m: z.literal('step'), a: z.tuple([key, key, step]) }),
   z.strictObject({ p: z.literal('chat'), m: z.literal('deferred'), a: z.tuple([key]) }),
 ]);

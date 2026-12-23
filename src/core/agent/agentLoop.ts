@@ -2126,7 +2126,8 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
     // A conversation deleted meanwhile gets nothing back: its queue is gone.
     const atSteeringBoundary = toolStepJustFinished;
     toolStepJustFinished = false;
-    if (atSteeringBoundary && runInteractionMode === 'foreground') {
+    // The daemon owns steering for cloud runs, independently of their tool authorization scope.
+    if (atSteeringBoundary && (runInteractionMode === 'foreground' || (continuation && !options?.runPermissionCeiling))) {
       const steered = await takeSteeringInputs(conversationId, loopId);
       if (steered.length > 0 && abortController.signal.aborted) {
         if (getConversationReader().getConversation(conversationId)) {

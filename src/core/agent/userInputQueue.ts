@@ -22,9 +22,21 @@
  */
 
 import type { ImageEditRequest } from '@/types/media';
+import type { ImageAttachment } from '@/types';
 
-/** Queued user input entry */
+import { canRunQueuedInput, sameCloudOrigin, type CloudInputOrigin } from './queuedInputOrigin';
+export { canRunQueuedInput, sameCloudOrigin, type CloudInputOrigin };
+
+export function canQueueInCloud(item: QueuedInput): boolean {
+  return !item.imageEditRequest && !item.continuesTeamTask && !item.teamConfirmationRetryId && !item.attachments?.length && !item.images?.length;
+}
+
 export interface QueuedInput {
+  cloudOrigin?: CloudInputOrigin;
+  paused?: boolean;
+  mayHaveRun?: boolean;
+  attachments?: string[];
+  images?: ImageAttachment[];
   imageEditRequest?: ImageEditRequest;
   teamConfirmationRetryId?: string;
   /** Started from the confirmation strip: the run continues the current team task. */
@@ -74,6 +86,11 @@ function afterRun(item: QueuedInput): QueuedInput {
 // change so getQueuedInputs() snapshots stay referentially stable for
 // useSyncExternalStore.
 const inputQueues = new Map<string, QueuedInput[]>();
+const confirmedInputs = new WeakSet<QueuedInput>();
+
+export function consumeInputConfirmation(input: QueuedInput) {
+  return confirmedInputs.delete(input);
+}
 const pausedUserQueues = new Set<string>();
 const readOnlyQueues = new Map<string, string>();
 
@@ -183,11 +200,11 @@ export function getQueuedInputs(conversationId: string): readonly QueuedInput[] 
 /**
  * Cancel one staged input before the loop consumes it (the × on a queued pill).
  */
-export function removeQueuedInput(conversationId: string, id: string): void {
+export function removeQueuedInput(conversationId: string, id: string, expected?: QueuedInput): void {
   assertQueueWritable(conversationId);
   const queue = inputQueues.get(conversationId);
   if (!queue) return;
-  const next = queue.filter((qi) => qi.id !== id);
+  const next = queue.filter((qi) => qi.id !== id || (expected ? qi !== expected : !!qi.cloudOrigin));
   if (next.length === queue.length) return;
   if (next.length === 0) inputQueues.delete(conversationId);
   else inputQueues.set(conversationId, next);
@@ -242,7 +259,7 @@ export function dequeueNextUserInput(conversationId: string): QueuedInput | unde
   if (!queue || queue.length === 0) return undefined;
 
   const steeringRun = steeringRuns.get(conversationId);
-  const index = queue.findIndex((qi) => !qi.isSystem
+  const index = queue.findIndex((qi) => !qi.isSystem && canRunQueuedInput(conversationId, qi)
     && !(isSteeringInput(qi) && steeringRun !== undefined && qi.runId === steeringRun));
   if (index < 0) return undefined;
 
@@ -301,10 +318,11 @@ export function takeSteeringInputsNow(conversationId: string, runId: string): Qu
   if (readOnlyQueues.has(conversationId)) return [];
   const queue = inputQueues.get(conversationId);
   if (!queue || queue.length === 0) return [];
-  const ours = (qi: QueuedInput) => isSteeringInput(qi) && qi.runId === runId;
+  const ours = (qi: QueuedInput) => isSteeringInput(qi) && qi.runId === runId && !qi.cloudOrigin;
   const taken = queue.filter(ours);
   if (taken.length === 0) return [];
   const rest = queue.filter((qi) => !ours(qi));
+  if (!rest.some((qi) => !qi.isSystem)) pausedUserQueues.delete(conversationId);
   if (rest.length === 0) inputQueues.delete(conversationId);
   else inputQueues.set(conversationId, rest);
   notifyListeners();
@@ -350,7 +368,8 @@ export function restoreSteeringInputs(conversationId: string, items: readonly Qu
  */
 export function requeueUserInput(conversationId: string, item: QueuedInput): void {
   const queue = inputQueues.get(conversationId) ?? [];
-  inputQueues.set(conversationId, [afterRun(item), ...queue.filter((queued) => queued.id !== item.id)]);
+  inputQueues.set(conversationId, [afterRun(item), ...queue.filter(queued => queued.id !== item.id ||
+    (item.cloudOrigin ? !sameCloudOrigin(item.cloudOrigin, queued.cloudOrigin) : !!queued.cloudOrigin))]);
   notifyListeners();
 }
 
@@ -378,14 +397,20 @@ export function sendQueuedInputAfterRun(conversationId: string, id: string): voi
  * item as runnable in the same turn. Replacing an accidental duplicate id
  * keeps retries idempotent.
  */
-export function restoreDequeuedUserInput(conversationId: string, item: QueuedInput): void {
+export function restoreDequeuedUserInput(conversationId: string, item: QueuedInput, append = false): void {
+  confirmedInputs.delete(item);
   const queue = inputQueues.get(conversationId) ?? [];
-  const withoutDuplicate = queue.filter((queued) => queued.id !== item.id);
+  const duplicate = queue.findIndex(queued => queued.id === item.id &&
+    (item.cloudOrigin ? sameCloudOrigin(item.cloudOrigin, queued.cloudOrigin) : !queued.cloudOrigin));
+  const withoutDuplicate = duplicate < 0 ? queue : queue.filter((_, index) => index !== duplicate);
   if (item.isSystem) {
     inputQueues.set(conversationId, [item, ...withoutDuplicate]);
   } else {
     // It was being started as its own turn: it steers nothing now.
-    inputQueues.set(conversationId, [afterRun(item), ...withoutDuplicate]);
+    const next = [...withoutDuplicate];
+    const position = append ? (duplicate < 0 ? next.length : duplicate) : 0;
+    next.splice(position, 0, afterRun(item));
+    inputQueues.set(conversationId, next);
     pausedUserQueues.add(conversationId);
   }
   notifyListeners();
@@ -400,6 +425,7 @@ export function restoreDequeuedUserInput(conversationId: string, item: QueuedInp
  */
 export function pauseUserInputQueue(conversationId: string): void {
   const queue = inputQueues.get(conversationId);
+  for (const item of queue ?? []) confirmedInputs.delete(item);
   if (!queue?.some((qi) => !qi.isSystem) || pausedUserQueues.has(conversationId)) return;
   pausedUserQueues.add(conversationId);
   // Replace the snapshot so useSyncExternalStore subscribers observe the
@@ -409,9 +435,11 @@ export function pauseUserInputQueue(conversationId: string): void {
 }
 
 /** Resume a queue explicitly; the caller owns dispatching its first item. */
-export function resumeUserInputQueue(conversationId: string): void {
-  if (!pausedUserQueues.delete(conversationId)) return;
+export function resumeUserInputQueue(conversationId: string, confirmed: readonly QueuedInput[] = []): void {
   const queue = inputQueues.get(conversationId);
+  const uncertain = queue?.filter(item => item.mayHaveRun && canRunQueuedInput(conversationId, item)) ?? [];
+  if (uncertain.some(item => !confirmed.includes(item)) || !pausedUserQueues.delete(conversationId)) return;
+  for (const item of uncertain) confirmedInputs.add(item);
   if (queue) inputQueues.set(conversationId, [...queue]);
   notifyListeners();
 }

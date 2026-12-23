@@ -4,7 +4,8 @@
  * with the server that holds the task, and `writeBackTurns` keeps the write-backs shown in each
  * conversation. These, the unfinished uploads and the markers for unread runs survive restarts.
  */
-import type { methods } from '@abu/protocol';
+import type { events, methods } from '@abu/protocol';
+import type { ImageAttachment, Message } from '@/types';
 import type { z } from 'zod';
 import { create } from 'zustand';
 import { createJSONStorage, persist, type StateStorage } from 'zustand/middleware';
@@ -39,6 +40,9 @@ export type CloudWaitingFor =
 
 /** A conversation of the server, keyed by the server's conversation id. */
 export interface CloudConversationState {
+  proposal?: z.output<typeof events['run.state']>['proposal'];
+  inputId?: string;
+  queuedInputs?: ListedConversations[number]['queuedInputs'];
   id: string;
   runId?: string;
   title: string;
@@ -62,6 +66,7 @@ export interface CloudConversationState {
   reason?: RunFailureReason;
   serverId?: string;
   listRevision?: number;
+  listOrigin?: CloudListOrigin;
   contentRevision?: number;
 }
 
@@ -88,6 +93,18 @@ export interface CloudSendRequest {
 
 /** A send of this computer that has not created its cloud task yet, keyed by local id. */
 export interface CloudSendState {
+  followUp?: {
+    persisted?: boolean;
+    conversationId: string;
+    serverId: string;
+    deviceId: string;
+    dataEpoch?: string;
+    message: Message;
+    text: string;
+    images?: ImageAttachment[];
+    mayHaveRun: boolean;
+    retryOf?: string;
+  };
   phase: 'preparing' | 'uploading' | 'failed' | 'noSpace';
   sentBytes: number;
   totalBytes: number;
@@ -171,6 +188,7 @@ interface CloudTaskState {
   goals: Record<string, CloudGoal>;
   /** Local conversation id → its send in progress. */
   sends: Record<string, CloudSendState>;
+  followUps: Record<string, Record<string, CloudSendState>>;
   /** Local conversation ids whose original folder is gone. */
   needsFolder: Record<string, true>;
   /** Local conversation id → the result files of a task without a folder. */
@@ -189,6 +207,10 @@ export interface CloudListOrigin {
 }
 
 export interface CloudRunEvent {
+  proposal?: CloudConversationState['proposal'];
+  generatedTitle?: string;
+  queuedInputs?: ListedConversations[number]['queuedInputs'];
+  inputId?: string;
   conversationId: string;
   runId?: string;
   state: CloudRunState;
@@ -214,9 +236,10 @@ function observeRun(history: CloudTaskState['runHistory'], item: CloudConversati
   else history[id] = { serverId, dataEpoch: dataEpoch ?? (known ? previous.dataEpoch : undefined), unread: ended };
 }
 
-function listedConversation({ goal: _goal, pending, ...item }: ListedConversations[number], snapshot?: CloudSnapshot): CloudConversationState {
+function listedConversation({ goal: _goal, pending, ...item }: ListedConversations[number], snapshot?: CloudSnapshot, dataEpoch = snapshot?.dataEpoch): CloudConversationState {
   return {
     ...item, serverId: snapshot?.server?.serverId, listRevision: snapshot?.revision,
+    listOrigin: snapshot?.server && dataEpoch ? { serverId: snapshot.server.serverId, deviceId: snapshot.server.deviceId, dataEpoch } : undefined,
     pendingId: pending?.id, pendingRevision: pending?.revision, pendingDetail: pending?.detail,
   };
 }
@@ -239,7 +262,10 @@ function applyEvent(previous: CloudConversationState | undefined, event: CloudRu
   const item: CloudConversationState = {
     id: event.conversationId, title: '', location: 'cloud', updatedAt: 0,
     ...(previous?.serverId === serverId ? previous : undefined),
-    serverId, status: event.state, runId: event.runId,
+    serverId, status: event.state, runId: event.runId, inputId: event.state === 'failed' ? event.inputId : undefined,
+    ...(event.generatedTitle && { title: event.generatedTitle }),
+    proposal: event.proposal,
+    queuedInputs: event.queuedInputs,
     queuePosition: event.state === 'queued' ? event.queuePosition : undefined,
     waitingFor: waiting ? event.waitingFor : undefined,
     pendingId: waiting ? event.pendingId : undefined,
@@ -274,6 +300,7 @@ interface CloudTaskActions {
   /** The computer `deviceId` of the server `serverId` takes remote control now as `remoteControl` says, for each of its conversations. */
   applyRemoteControl: (deviceId: string, remoteControl: NonNullable<CloudConversationState['remoteControl']>, serverId: string | undefined) => void;
   setSend: (localId: string, send: CloudSendState | null) => void;
+  finishFollowUp: (localId: string, messageId: string) => void;
   addWriteBackTurn: (localId: string, turn: CloudWriteBackTurn) => void;
   /** The conversation `localId` shows these write-backs: those of the deleted conversation an undo brought back as it. */
   setWriteBackTurns: (localId: string, turns: CloudWriteBackTurn[]) => void;
@@ -309,6 +336,7 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
       conversations: {},
       goals: {},
       sends: {},
+      followUps: {},
       needsFolder: {},
       resultFiles: {},
       deletedHere: {},
@@ -334,7 +362,7 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
         const serverId = snapshot?.server?.serverId;
         const goals: Record<string, CloudGoal> = {};
         for (const item of items) {
-          next[item.id] = listedConversation(item, snapshot);
+          next[item.id] = listedConversation(item, snapshot, dataEpoch);
           if (item.goal) goals[item.id] = item.goal;
         }
         // Publish only the final state so an older list cannot reopen a dialog or lose an in-flight answer.
@@ -359,7 +387,7 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
       setConversationMetadata: (entry, snapshot, latest, dataEpoch) => set((state) => {
         const previous = state.conversations[entry.id];
         if (!previous || previous.serverId !== snapshot.server?.serverId) return state;
-        const listed = listedConversation(entry, snapshot);
+        const listed = listedConversation(entry, snapshot, dataEpoch);
         const item = latest ? applyEvent(listed, latest) : listed;
         preserveResponse(previous, item);
         const runHistory = { ...state.runHistory };
@@ -387,7 +415,7 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
         return {
           links: without(state.links), writeBackTurns: without(state.writeBackTurns),
           needsFolder: without(state.needsFolder), resultFiles: without(state.resultFiles),
-          sends: without(state.sends), uploadRequests: without(state.uploadRequests),
+          sends: without(state.sends), uploadRequests: without(state.uploadRequests), followUps: without(state.followUps),
         };
       }),
 
@@ -430,10 +458,22 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
       },
 
       setSend: (localId, send) => set((state) => {
+        if (send?.followUp) {
+          const messages = { ...state.followUps[localId], [send.request.messageId]: send };
+          return { followUps: { ...state.followUps, [localId]: messages } };
+        }
         const next = { ...state.sends };
         if (send === null) delete next[localId];
         else next[localId] = send;
         return { sends: next };
+      }),
+      finishFollowUp: (localId, messageId) => set(state => {
+        const followUps = { ...state.followUps };
+        const messages = { ...followUps[localId] };
+        delete messages[messageId];
+        if (Object.keys(messages).length) followUps[localId] = messages;
+        else delete followUps[localId];
+        return { followUps };
       }),
 
       addWriteBackTurn: (localId, turn) => set((state) => ({
@@ -460,10 +500,11 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
       // v2: an upload request may carry `goalObjective`; a v1 blob is read as it is.
       // v3: a link names the server that holds its cloud task.
       // v4: keep unfinished runs and unread ends through a restart.
-      version: 4,
+      // v5: keep each unfinished follow-up with its original message and request id.
+      version: 5,
       storage: createJSONStorage(() => recordStorage),
       migrate: async (persisted, version) => {
-        let state = persisted as Pick<CloudTaskState, 'links' | 'writeBackTurns' | 'uploadRequests' | 'runHistory'>;
+        let state = persisted as Pick<CloudTaskState, 'links' | 'writeBackTurns' | 'uploadRequests' | 'runHistory' | 'followUps'>;
         if (version < 3) {
           // Before version 3 a link named the cloud task alone: it is a task of the server this
           // computer is paired with now, and without a paired server it names a task no more. A
@@ -486,6 +527,7 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
           state = { ...state, links };
         }
         if (version < 4) state = { ...state, runHistory: state.runHistory ?? {} };
+        if (version < 5) state = { ...state, followUps: state.followUps ?? {} };
         return state as CloudTaskStore;
       },
       // A record that could not be read (the paired server its links need was not answered) is
@@ -494,6 +536,10 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
         if (error) console.error('[cloud] The record abu-cloud-tasks could not be read:', error);
       },
       partialize: (state) => ({
+        followUps: Object.fromEntries(Object.entries(state.followUps).map(([id, sends]) => [id,
+          Object.fromEntries(Object.entries(sends).filter(([, send]) => !send.followUp?.persisted).map(([key, send]) => [key, send.phase === 'failed' ? send
+            : { ...send, phase: 'failed' as const, failure: { kind: 'offline' as const } }])),
+        ])),
         links: state.links, writeBackTurns: state.writeBackTurns, uploadRequests: state.uploadRequests, runHistory: state.runHistory,
       }),
     },

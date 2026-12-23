@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { strToU8, zipSync } from 'fflate';
@@ -99,7 +99,10 @@ describe('the tools that write the library of a cloud task', () => {
       return runDraftCommand(draft, command, args as Record<string, unknown>);
     });
   });
-  afterEach(() => fixture.dispose());
+  afterEach(() => {
+    vi.useRealTimers();
+    fixture.dispose();
+  });
 
   it('saves a skill of a task without a project for every task, also one the model proposes', async () => {
     const answer = JSON.parse(await run('skill_manage', create('notes', { agent_proposed: true })));
@@ -170,6 +173,25 @@ describe('the tools that write the library of a cloud task', () => {
 
     expect(await run('save_agent', input)).toBe(first);
     expect(read('agents/writer/AGENT.md')).toContain('Edited since.');
+  });
+
+  it('leaves contents that are staged already as they are: an accepted write can still need them', async () => {
+    const folder = join(fixture.store.dataDir, 'library-staging', 'r');
+    const staged = () => readdirSync(folder).map(name => [name, statSync(join(folder, name)).ino]);
+    // The file of an expert holds the time it was made.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const input = { name: 'writer', content: expert('writer') };
+    beforeCommit = () => { throw new Error('The server stopped'); };
+    await expect(run('save_agent', input)).rejects.toThrow('The server stopped');
+    const first = staged();
+    expect(first).toHaveLength(1);
+
+    let second: ReturnType<typeof staged> | undefined;
+    beforeCommit = () => { second = staged(); };
+    await run('save_agent', input, 'call-2');
+
+    expect(second).toEqual(first);
+    expect(read('agents/writer/AGENT.md')).toContain('You write.');
   });
 
   it('replaces an expert only when asked to, and writes the personality', async () => {

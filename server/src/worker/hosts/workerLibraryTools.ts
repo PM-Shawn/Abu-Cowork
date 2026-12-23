@@ -1,4 +1,5 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
@@ -47,8 +48,13 @@ async function stage(directory: string, changes: readonly LibraryChange[]) {
       continue;
     }
     const sha256 = createHash('sha256').update(content).digest('hex');
-    // The name is the digest: the same content can be there already.
-    await fs.writeFile(path.join(directory, sha256), content, { mode: 0o600 });
+    const file = path.join(directory, sha256);
+    // The name is the digest. A file that is there is whole, and an accepted write can still need it.
+    if (!existsSync(file)) {
+      const temporary = path.join(directory, randomUUID());
+      await fs.writeFile(temporary, content, { mode: 0o600 });
+      await fs.rename(temporary, file);
+    }
     staged.push({ path: target, expected, staged: { sha256, size: content.byteLength } });
   }
   return staged;

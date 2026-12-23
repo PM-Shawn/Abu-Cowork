@@ -87,8 +87,8 @@ export async function installSkillFromUrl(
     let unzipped: Record<string, Uint8Array>;
     let unpackedSize = 0;
     try {
-      // `unzipSync` writes no more of a file than the size the archive states for it.
-      unzipped = unzipSync(bytes, { filter: file => (unpackedSize += file.originalSize) <= MAX_UNPACKED_SIZE });
+      // `unzipSync` writes no more of a compressed file than its stated unpacked size, and of a stored one its size in the archive.
+      unzipped = unzipSync(bytes, { filter: file => (unpackedSize += Math.max(file.size, file.originalSize)) <= MAX_UNPACKED_SIZE });
     } catch {
       throw new NpmInstallError('EXTRACT_FAILED', 'Failed to extract zip archive');
     }

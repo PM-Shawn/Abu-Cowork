@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
-  closeSync, copyFileSync, constants, fsyncSync, lstatSync, mkdirSync, openSync, readdirSync, renameSync, rmdirSync, rmSync,
+  closeSync, copyFileSync, constants, fsyncSync, lstatSync, openSync, readdirSync, renameSync, rmdirSync, rmSync,
 } from 'node:fs';
 import { dirname, join, posix } from 'node:path';
 import { libraryCategory, MAX_LIBRARY_FILE_BYTES } from '@abu/protocol';
@@ -8,7 +8,7 @@ import { isPlainPathSegment, portablePathKey } from '@abu/protocol/library-files
 import { z } from 'zod';
 import type { Store } from '../store/store';
 import type { DaemonParams } from '../worker/daemonChannel';
-import { syncDirectory } from './runState';
+import { makeDirectory, syncDirectory } from './runState';
 
 /**
  * What the tools of a run write into the skills, the experts and the personality: all of it or
@@ -48,6 +48,15 @@ function scopeOf(path: string, projectKey: string | null): string | undefined {
   return scope !== undefined && path.slice(scope.length + 1).includes('/') ? scope : undefined;
 }
 
+function syncFile(file: string): void {
+  const fd = openSync(file, 'r+');
+  try {
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 export function createLibraryCommits(store: Store, files: LibraryFiles) {
   const byToolUse = store.db.prepare('SELECT tool_use_id, run_id, input_digest, changes, result, state FROM library_commits WHERE tool_use_id = ?');
   const unfinished = store.db.prepare("SELECT 1 FROM library_commits WHERE run_id = ? AND state = 'started' LIMIT 1");
@@ -65,27 +74,34 @@ export function createLibraryCommits(store: Store, files: LibraryFiles) {
       const file = join(staged, after);
       const content = files.digest(file);
       if (content?.hash !== after || content.size !== size) throw new Error(`Staged library file changed: ${path}`);
-      const fd = openSync(file, 'r+');
-      try {
-        fsyncSync(fd);
-      } finally {
-        closeSync(fd);
-      }
+      syncFile(file);
     }
     for (const directory of [staged, libraryCommitDirectory(store), store.dataDir]) syncDirectory(directory);
   }
 
-  function onDisk(path: string): { hash: string; size: number } | null {
-    const info = lstatSync(files.localPath(path), { throwIfNoEntry: false });
+  /** The library path of what stands where a folder of `path` belongs and is no folder. */
+  function fileAbove(path: string): string | undefined {
+    for (let end = path.indexOf('/'); end !== -1; end = path.indexOf('/', end + 1)) {
+      const above = path.slice(0, end);
+      const info = lstatSync(files.localPath(above), { throwIfNoEntry: false });
+      if (!info) return undefined;
+      if (!info.isDirectory()) return above;
+    }
+    return undefined;
+  }
+
+  /** The digest of the file `path`, null where nothing is, and undefined for anything no tool wrote: a folder, a file too large. */
+  function onDisk(path: string): string | null | undefined {
+    if (fileAbove(path) !== undefined) return undefined;
+    const file = files.localPath(path);
+    const info = lstatSync(file, { throwIfNoEntry: false });
     if (!info) return null;
-    if (!info.isFile()) throw new Error(`Not a file: ${path}`);
-    const digest = files.digest(files.localPath(path));
-    if (!digest) throw new Error(`Library file is too large: ${path}`);
-    return digest;
+    return info.isFile() ? files.digest(file)?.hash : undefined;
   }
 
   /** Deleting the last file of a skill leaves no folder behind that would hold its name. */
   function removeEmptyFolders(path: string): void {
+    if (fileAbove(path) !== undefined) return;
     for (let folder = posix.dirname(path); folder.includes('/') && !/^projects\/[^/]+(\/skills)?$/.test(folder); folder = posix.dirname(folder)) {
       const directory = files.localPath(folder);
       if (!lstatSync(directory, { throwIfNoEntry: false })) continue;
@@ -94,22 +110,27 @@ export function createLibraryCommits(store: Store, files: LibraryFiles) {
     }
   }
 
+  /** The change is on the disk when this returns: the write is then recorded as finished and its contents go. */
   function write({ path, after, size }: SavedChange, staged: string): void {
     const file = files.localPath(path);
+    const folder = dirname(file);
     if (after === null) {
       rmSync(file);
+      syncDirectory(folder);
       return;
     }
-    mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-    const temporary = join(dirname(file), `.abu-sync-${randomUUID()}`);
+    makeDirectory(folder, 0o700);
+    const temporary = join(folder, `.abu-sync-${randomUUID()}`);
     try {
       copyFileSync(join(staged, after), temporary, constants.COPYFILE_EXCL);
       const copied = files.digest(temporary);
       if (copied?.hash !== after || copied.size !== size) throw new Error(`Staged library file changed: ${path}`);
+      syncFile(temporary);
       renameSync(temporary, file);
     } finally {
       rmSync(temporary, { force: true });
     }
+    syncDirectory(folder);
   }
 
   function finish(row: CommitRow): void {
@@ -117,7 +138,7 @@ export function createLibraryCommits(store: Store, files: LibraryFiles) {
     const staged = directoryOf(row.run_id);
     // Deletions come first: a file can give way to a folder of the same name.
     for (const change of changes.toSorted((a, b) => Number(a.after !== null) - Number(b.after !== null))) {
-      const current = onDisk(change.path)?.hash ?? null;
+      const current = onDisk(change.path);
       // Equal to neither: someone changed the file after an interrupted write, and theirs is newer.
       if (current !== change.after && current !== change.before) continue;
       if (current !== change.after) write(change, staged);
@@ -163,16 +184,11 @@ export function createLibraryCommits(store: Store, files: LibraryFiles) {
         if (scopeOf(path, owner.projectKey) === undefined || keys.has(key)) throw new Error('Invalid library path');
         keys.add(key);
         if (content === null && expected === null) throw new Error('A file that was not there cannot be deleted');
-        if (content) {
-          if (content.size > MAX_LIBRARY_FILE_BYTES) throw new Error('Library file is too large');
-          for (let folder = posix.dirname(path); folder !== '.'; folder = posix.dirname(folder)) {
-            const info = lstatSync(files.localPath(folder), { throwIfNoEntry: false });
-            if (info && !info.isDirectory() && !deleted.has(folder)) unchanged = false;
-          }
-        }
-        const info = lstatSync(files.localPath(path), { throwIfNoEntry: false });
-        if (info?.isDirectory()) unchanged = false;
-        else if ((onDisk(path)?.hash ?? null) !== expected) unchanged = false;
+        if (content && content.size > MAX_LIBRARY_FILE_BYTES) throw new Error('Library file is too large');
+        const above = fileAbove(path);
+        // A file this write deletes gives way to the folder.
+        const current = above !== undefined && deleted.has(above) ? null : onDisk(path);
+        if (current !== expected) unchanged = false;
         saved.push({ path, before: expected, after: content?.sha256 ?? null, size: content?.size ?? 0 });
       }
       if (!unchanged) {

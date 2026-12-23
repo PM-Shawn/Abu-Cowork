@@ -19,6 +19,12 @@ describe('matchGlob', () => {
     ['', '', true],
     ['a', '', false],
     ['abab', '*ab', true],
+    ['İstanbul.csv', '?stanbul.csv', true],
+    ['İstanbul.csv', 'istanbul.csv', false],
+    ['ΛΟΓΟΣ.txt', 'λογοσ.txt', true],
+    ['λόγος.txt', 'ΛΌΓΟΣ.TXT', true],
+    ['Straße.txt', 'STRASSE.txt', false],
+    ['ısı.txt', 'ISI.txt', false],
   ])('%s against %s: %s', (name, pattern, expected) => {
     expect(matchGlob(name, pattern)).toBe(expected);
   });

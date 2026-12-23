@@ -1,9 +1,15 @@
 import type { Trigger } from '@/types/trigger';
 
+/** One character as a regular expression with the flag `i` compares it. */
+function foldCase(char: string): string {
+  const upper = char.toUpperCase();
+  return upper.length === 1 && !(char >= '\u0080' && upper < '\u0080') ? upper : char;
+}
+
 /** `*` stands for any characters and `?` for one, in any letter case. The time grows with the two lengths multiplied. */
 export function matchGlob(str: string, pattern: string): boolean {
-  const text = str.toLowerCase();
-  const glob = pattern.toLowerCase();
+  const text = str.split('').map(foldCase);
+  const glob = pattern.split('').map(foldCase);
   let at = 0;
   let next = 0;
   // The last `*` seen and where the text it stands for ends so far.

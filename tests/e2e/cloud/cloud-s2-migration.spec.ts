@@ -21,6 +21,8 @@ import {
 import { persistedStoreVersion } from '../storeVersions';
 import {
   buildCloudServer,
+  buildConnectorImage,
+  buildTaskImage,
   closeSettings,
   CloudServer,
   desktopLibraryDir,
@@ -60,8 +62,7 @@ let server: CloudServer | undefined;
 
 /**
  * A desktop with every kind of thing the list names, and a running server. The connector program is
- * added only where a spec needs it: the server checks it in a connector environment, which can take
- * the check's whole minute on a test server without the connector image.
+ * added only where a spec needs it: the server checks it in a connector environment of its own.
  */
 async function prepare({ programConnector = false } = {}): Promise<Page> {
   dataRoot = createElectronDataRoot();
@@ -142,9 +143,12 @@ function serverPreferences(): Record<string, { value?: unknown }> {
 }
 
 test.describe('S2 把电脑上的东西带到云端', () => {
-  test.beforeAll(() => {
+  test.beforeAll(async () => {
     requireDocker();
     buildCloudServer();
+    // The connector environment of the program connector: the connector image, and envd from the task image.
+    buildTaskImage();
+    await buildConnectorImage();
   });
 
   test.afterEach(async () => {
@@ -235,13 +239,10 @@ test.describe('S2 把电脑上的东西带到云端', () => {
   });
 
   test('S2 Given a connector that runs as a program on the computer and cannot start on the server, Then it is marked 只能在这台电脑上用 and the rest is carried', async () => {
-    // The server checks the program for up to a minute (PROBE_TIMEOUT_MS in server/src/daemon/connectors.ts).
-    test.setTimeout(180_000);
     const page = await prepare({ programConnector: true });
     const dialog = await openList(page);
-    await pressWhenSettled(dialog.getByRole('button', { name: '带到云端' }));
-    await expect(dialog.getByRole('button', { name: '完成' })).toBeVisible({ timeout: 90_000 });
-    // The test server has no image to start a connector program in, so it cannot start this one.
+    // The server starts the program's path in a connector environment, where it does not exist.
+    await carry(dialog);
     await expect(connectorRow(dialog, PROGRAM_CONNECTOR).getByText('只能在这台电脑上用', { exact: true })).toBeVisible();
     expect(connectorStatus(PROGRAM_CONNECTOR)).toBeUndefined();
     expect(connectorStatus(WEB_CONNECTOR)).toBe('ready');

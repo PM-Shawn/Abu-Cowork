@@ -199,6 +199,9 @@ export function stdioClient(process: ExecSession, signal: AbortSignal, remaining
   const transport = new StdioServerTransport(process.stdout, stdin, { maxBufferSize: STDIO_PROBE_BYTES });
   process.stderr.resume();
   const session = connectorSession(transport, signal, remaining);
+  // The transport leaves errors of its output to the caller. A program the environment could not
+  // start fails the first write, and the session ends with this connector alone.
+  stdin.on('error', session.disconnect);
   void process.exit.then(session.disconnect, session.disconnect);
   return session;
 }

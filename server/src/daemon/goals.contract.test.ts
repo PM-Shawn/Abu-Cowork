@@ -1749,6 +1749,18 @@ it('stops a background process after its shell and output streams close', async 
   expect(received).toBe('');
 });
 
+it('returns the exit code of a command that ends without reading its input', async () => {
+  const workers = observeWorkers();
+  await ordinaryTask();
+  // More than a pipe holds, so the write is still pending when the command ends.
+  const stdin = Buffer.alloc(1024 * 1024, 'x').toString('base64');
+  expect(await workers[0].handler.request('env.exec', {
+    toolUseId: 'unread', cmd: ['/bin/sh', '-c', 'printf ended; exit 3'], cwd: '/workspace', env: {}, stdin,
+    maxOutputBytes: 512, timeoutMs: 5000,
+  })).toMatchObject({ exitCode: 3, stdout: 'ended', timedOut: false });
+  await settle(workers[0], 'completed');
+});
+
 it('runs the installed executable in the next goal round and removes it on completion', async () => {
   const workers = observeWorkers();
   const { conversationId: id } = await createGoalTask(f);

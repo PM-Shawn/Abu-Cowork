@@ -80,7 +80,7 @@ The default Vitest gate continues to check the shared history and file selection
 | Quarantined specs (`e2e/**/*.spec.ts`, `tests/e2e/**/*.spec.ts`) | 0 |
 | Web E2E (`e2e/*.spec.ts`, Playwright) | 8 |
 | Real-Electron E2E (`tests/e2e/*.spec.ts`) | 141 |
-| Node `node:test` scripts (`*.test.mjs` / `*.test.cjs`) | 128 |
+| Node `node:test` scripts (`*.test.mjs` / `*.test.cjs`) | 129 |
 <!-- test-inventory:end -->
 
 ---

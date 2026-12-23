@@ -266,6 +266,35 @@ it('streams acknowledged stdin and CDP using the assigned request IDs', async ()
   expect(await text(browser)).toBe('answer');
 });
 
+it('gives a failed write to the input and still reports the exit code of the command', async () => {
+  const { env, requests, send, waitFor } = fixture();
+  const job = env.exec(['head', '-c', '1'], { cwd: '/', env: {}, stdin: true });
+  const failed = once(job.stdin!, 'error');
+  job.stdin!.end('hello');
+  await waitFor(2);
+  const id = requests[0].id;
+  send(0, id, '{"error":"Broken pipe (os error 32)"}');
+  expect((await failed)[0]).toMatchObject({ message: 'Broken pipe (os error 32)' });
+  send(1, id, 'h');
+  send(0, id, '{"exit":0}');
+  expect(await text(job.stdout)).toBe('h');
+  expect(await job.exit).toBe(0);
+});
+
+it('fails a command with input that the environment could not start', async () => {
+  const { env, requests, send, waitFor } = fixture();
+  const job = env.exec(['/missing'], { cwd: '/', env: {}, stdin: true });
+  const failed = once(job.stdin!, 'error');
+  job.stdin!.end('hello');
+  await waitFor(2);
+  const id = requests[0].id;
+  // envd answers the launch, then the input that arrives for a program it does not have.
+  send(0, id, '{"error":"No such file or directory (os error 2)"}');
+  send(0, id, '{"error":"Unknown input stream"}');
+  expect((await failed)[0]).toMatchObject({ message: 'No such file or directory (os error 2)' });
+  await expect(job.exit).rejects.toThrow('Unknown input stream');
+});
+
 it('delivers the proxy response and closes the guest tunnel after its final acknowledgement', async () => {
   const proxy = new EgressProxy('refused', { subnets: [], resolve: async () => [], connect: vi.fn() });
   const { requests, send, waitFor } = fixture(proxy);

@@ -1,4 +1,4 @@
-import { PassThrough } from 'node:stream';
+import { PassThrough, Writable } from 'node:stream';
 import { expect, it, vi } from 'vitest';
 import { EnvBackgroundJobs, type EnvJobRecord } from './backgroundJobs';
 
@@ -43,6 +43,22 @@ it('terminates the session and retains its final exit code and limited output', 
   expect(jobs.read({ jobId, offset: 0 })).toEqual({ output: 'cdef', nextOffset: 6, truncated: true,
     done: true, exitCode: 137, interrupted: false, status: 'stopped' });
   stdout.end(); stderr.end();
+});
+
+it.each([
+  ['keeps the exit code of a command that ends without reading its input', () => Promise.resolve(3),
+    { done: true, exitCode: 3, interrupted: false, status: 'failed' }],
+  ['reports a command with input that could not start as interrupted', () => Promise.reject(new Error('Unknown input stream')),
+    { done: true, exitCode: null, interrupted: true, status: 'interrupted' }],
+] as const)('%s', async (_name, exit, result) => {
+  const stdin = new Writable({ write(_data, _encoding, done) { done(new Error('Broken pipe (os error 32)')); } });
+  const closed = new Promise<void>(resolve => stdin.once('close', resolve));
+  const ended = closed.then(exit);
+  const jobs = new EnvBackgroundJobs({
+    exec: () => ({ stdin, stdout: new PassThrough(), stderr: new PassThrough(), exit: ended, terminate: vi.fn() }),
+  }, new Map());
+  const { jobId } = jobs.start({ ...input, stdin: Buffer.from('unread').toString('base64') });
+  await vi.waitFor(() => expect(jobs.read({ jobId, offset: 0 })).toMatchObject(result));
 });
 
 it('isolates job ownership and prunes by completion order within and across conversations', async () => {

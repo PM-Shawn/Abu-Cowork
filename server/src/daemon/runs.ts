@@ -2524,7 +2524,11 @@ export class RunService {
       cwd: params.cwd as string, env: params.env as Record<string, string>, stdin: params.stdin !== undefined,
     });
     attempt.commands.add(session);
-    if (session.stdin) session.stdin.end(Buffer.from(params.stdin as string, 'base64'));
+    if (session.stdin) {
+      // A command may end without reading its input. Its exit gives the result.
+      session.stdin.on('error', () => {});
+      session.stdin.end(Buffer.from(params.stdin as string, 'base64'));
+    }
     // What the command printed is kept per tool use, so a restart can show it.
     const limit = params.maxOutputBytes as number;
     const log = new CommandLog(commandOutputPath(this.store.dataDir, attempt.conversationId, params.toolUseId as string),

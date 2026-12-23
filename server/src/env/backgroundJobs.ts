@@ -120,7 +120,11 @@ export class EnvBackgroundJobs {
       this.prune();
     };
     this.settled.set(jobId, session.exit.then(finish, () => finish(null)));
-    if (input.stdin !== undefined) session.stdin!.end(Buffer.from(input.stdin, 'base64'));
+    if (input.stdin !== undefined) {
+      // A command may end without reading its input. Its exit gives the result.
+      session.stdin!.on('error', () => {});
+      session.stdin!.end(Buffer.from(input.stdin, 'base64'));
+    }
     return { jobId };
   }
 

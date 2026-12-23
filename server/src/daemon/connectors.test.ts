@@ -1,4 +1,4 @@
-import { PassThrough } from 'node:stream';
+import { PassThrough, Writable } from 'node:stream';
 import { existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -223,6 +223,20 @@ describe('connector placement', () => {
     } finally {
       exit.resolve(0);
       await server.close();
+    }
+  });
+
+  it('records a failed launch when the environment cannot start the program', async () => {
+    // envd answers a failed launch after the client has written its first request to the
+    // program's input, and the environment streams report that answer as the write's failure.
+    const stdin = new Writable({ write(_chunk, _encoding, done) { done(new Error('No such file or directory (os error 2)')); } });
+    const exit = Promise.withResolvers<number>();
+    try {
+      await expect(probeStdioSession({
+        stdin, stdout: new PassThrough(), stderr: new PassThrough(), exit: exit.promise, terminate: async () => {},
+      }, new AbortController().signal)).resolves.toBe(false);
+    } finally {
+      exit.reject(new Error('Unknown input stream'));
     }
   });
 

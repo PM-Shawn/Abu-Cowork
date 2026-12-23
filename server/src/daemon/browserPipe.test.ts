@@ -1,6 +1,11 @@
-import { Duplex } from 'node:stream';
+import { Duplex, PassThrough, Writable, type Readable } from 'node:stream';
 import { expect, it } from 'vitest';
 import { BROWSER_READ_BYTES, BrowserPipe } from './browserPipe';
+
+/** Resolves once the stream has closed. It listens to nothing else: an error no one handles fails the test. */
+async function closed(stream: Readable) {
+  if (!stream.closed) await new Promise<void>(resolve => stream.once('close', resolve));
+}
 
 it('returns in one read every byte Chromium wrote while no read was pending, up to the read limit', async () => {
   const stream = new Duplex({ read() {}, write(_data, _encoding, done) { done(); } });
@@ -25,6 +30,23 @@ it('fails the read when the Chromium pipe fails', async () => {
   const reading = pipe.read();
   stream.destroy(new Error('pipe broke'));
   await expect(reading).rejects.toThrow('pipe broke');
+});
+
+it('fails the write and the next read when the Chromium pipe fails while no read is pending', async () => {
+  const stream = new Duplex({ read() {}, write(_data, _encoding, done) { done(new Error('Chromium did not start')); } });
+  const pipe = new BrowserPipe(stream);
+  await expect(pipe.write(Buffer.from('request').toString('base64'))).rejects.toThrow('Chromium did not start');
+  await closed(stream);
+  await expect(pipe.read()).rejects.toThrow('Chromium did not start');
+});
+
+it('fails the next read when the input of separate Chromium streams fails while no read is pending', async () => {
+  const source = new PassThrough();
+  const sink = new Writable({ write(_data, _encoding, done) { done(new Error('pipe broke')); } });
+  const pipe = new BrowserPipe({ source, sink });
+  await expect(pipe.write(Buffer.from('request').toString('base64'))).rejects.toThrow('pipe broke');
+  await closed(source);
+  await expect(pipe.read()).rejects.toThrow('pipe broke');
 });
 
 it('exchanges CDP bytes across read boundaries and finishes an outstanding read on close', async () => {

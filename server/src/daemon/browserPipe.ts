@@ -15,7 +15,10 @@ export class BrowserPipe {
   constructor(pipe: Duplex | { source: Readable; sink: Writable }) {
     this.source = pipe instanceof Duplex ? pipe : pipe.source;
     this.sink = pipe instanceof Duplex ? pipe : pipe.sink;
-    if (!(pipe instanceof Duplex)) pipe.sink.on('error', error => pipe.source.destroy(error));
+    // The browser fails also while the worker neither reads nor writes. A failed write ends the source
+    // with it, and the next read reports the failure of the source.
+    this.source.on('error', () => {});
+    this.sink.on('error', error => this.source.destroy(error));
   }
 
   async read() {

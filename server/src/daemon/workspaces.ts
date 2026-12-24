@@ -7,7 +7,7 @@ import { CLOUD_ATTACHMENT_DIR, CLOUD_WORKSPACE, isAttachmentName, messageWithAtt
 import { requestDigest } from '../link/idempotency';
 import type { MethodRouter, SessionRegistry } from '../link/session';
 import { RetryableRpcFailure, RpcFailure } from '../link/rpcFailure';
-import { DATA_EPOCH_SQL, getSetting } from '../store/settings';
+import { DATA_EPOCH_SQL } from '../store/settings';
 import type { Store } from '../store/store';
 import { environmentId, isReservedEnvironmentId, type Workspace } from '../env/driver';
 import { inFolder } from './heldFolder';
@@ -262,8 +262,7 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
     },
 
     /** `/compact`: a run of the conversation that summarizes it. Refused while the conversation has a run or queued messages. */
-    compact(deviceId: string, { conversationId, dataEpoch }: CompactParams): { runId: string } {
-      if (dataEpoch !== getSetting(store, 'dataEpoch')) throw new RpcFailure(RpcErrorCode.invalidParams, 'Compaction data epoch changed');
+    compact(deviceId: string, { conversationId }: CompactParams): { runId: string } {
       return { runId: runs().enqueue({ conversationId, source: 'user', message: '/compact', hidden: true, compaction: true, createdByDeviceId: deviceId }, () => {
         const row = store.db.prepare("SELECT permission_mode, model FROM conversations WHERE id = ? AND location = 'cloud' AND deleted_at IS NULL")
           .get(conversationId) as { permission_mode: string | null; model: string | null } | undefined;

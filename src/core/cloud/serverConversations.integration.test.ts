@@ -184,7 +184,7 @@ describe('the conversations the server started, over the real connection', () =>
     desk.heldWrites.set(ledgerOf('weekly-12'), written.promise);
     const showing = showServerConversations(session()).then(() => undefined, (error: unknown) => error);
     await vi.waitFor(() => expect(desk.waitingWrites).toContain(ledgerOf('weekly-12')));
-    await cloudConnection.removeDevice(cloud.paired.deviceId);
+    await cloudConnection.removeDevice(cloudConnection.currentLine(), cloud.paired.deviceId);
     written.resolve();
     expect(connectionChanged(await showing)).toBe(true);
     expect(readServerStarted(cloud.paired)).toBeUndefined();
@@ -279,7 +279,7 @@ describe('the conversations the server started, over the real connection', () =>
     desk.fullDisk.add(ledgerOf('weekly-7'));
     await expect(showServerConversations(session())).rejects.toMatchObject({ code: 'ENOSPC' });
     expect(useCloudTaskStore.getState().links['weekly-7']).toEqual({ cloudId: 'weekly-7', serverId: cloud.paired.serverId });
-    await cloudConnection.removeDevice(cloud.paired.deviceId);
+    await cloudConnection.removeDevice(cloudConnection.currentLine(), cloud.paired.deviceId);
     expect(cloudConnection.getSnapshot().status).toBe('unpaired');
     expect(useCloudTaskStore.getState().links['weekly-7']).toBeUndefined();
     expect(useHandoffStore.getState().conversations['weekly-7']).toBeUndefined();

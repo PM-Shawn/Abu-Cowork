@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { ack, base64, clientRequestId, id, jsonObject, jsonValue, mutation, sha256, uint } from './common.ts';
 import { fileChanges } from './files.ts';
-import { handoffQueuedInput, permissionMode, taskMethods, taskOrigin } from './tasks.ts';
+import { handoffQueuedInput, modelRef, permissionMode, taskMethods, taskOrigin } from './tasks.ts';
 
 export { handoffQueuedInput };
 const handoffPackage = z.strictObject({
@@ -89,8 +89,14 @@ export const handoffMethods = {
     }),
     result: localStepResult,
   },
-  'remote.task.create': taskMethods['tasks.create'],
-  'remote.task.send': taskMethods['tasks.send'],
+  // A conversation another device starts on a computer, without files, and a message it sends to one there.
+  'remote.task.create': {
+    params: mutation({
+      message: z.string().min(1), permissionMode, model: modelRef, workspace: z.strictObject({ kind: z.literal('empty') }), origin: taskOrigin,
+    }),
+    result: z.strictObject({ conversationId: id }),
+  },
+  'remote.task.send': { params: mutation({ conversationId: id, message: z.string().min(1) }), result: ack },
   'remote.task.stop': { params: taskMethods['tasks.stop'].params, result: ack },
   'remote.approval.decide': { params: taskMethods['approvals.decide'].params.extend({ conversationId: id }), result: ack },
   'remote.handoff': { params: conversationMutation, result: ack },

@@ -42,7 +42,9 @@ export async function mirrorConversation(call: CloudClient['call'], data: Mirror
     const params = { id: data.id, index: data.index, ledgerFromLine: offset, lines, checkpoint: data.checkpoint, clientRequestId: crypto.randomUUID() };
     const encoder = new TextEncoder();
     const budget = MIRROR_REQUEST_BYTES;
-    let size = encoder.encode(JSON.stringify({ jsonrpc: '2.0', id: Number.MAX_SAFE_INTEGER, method: 'conversations.mirror', params }) + '\n').length;
+    // The data epoch of the request is a UUID, as the request id is.
+    let size = encoder.encode(JSON.stringify({ jsonrpc: '2.0', id: Number.MAX_SAFE_INTEGER, method: 'conversations.mirror',
+      dataEpoch: params.clientRequestId, params }) + '\n').length;
     for (let index = offset; index < data.lines.length; index++) {
       const lineBytes = encoder.encode(JSON.stringify(data.lines[index])).length + Number(lines.length > 0);
       if (lines.length && size + lineBytes > budget) break;

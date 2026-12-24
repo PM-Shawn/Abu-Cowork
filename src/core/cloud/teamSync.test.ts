@@ -5,6 +5,7 @@ import { publishPluginActivation } from '@/core/plugin/activationPolicy';
 import { pluginTeamId } from '@/core/team/pluginTeams';
 import { useDiscoveryStore } from '@/stores/discoveryStore';
 import { useTeamStore, type Team } from '@/stores/teamStore';
+import { boundRequests } from '@/test/cloudRequests';
 import { expert, hireExperts } from '@/test/teamExperts';
 import { CloudDisconnectedError } from './client';
 import type { CloudConnection } from './connection';
@@ -26,7 +27,7 @@ const connection = {
   subscribe: (listener: () => void) => { listeners.add(listener); return () => listeners.delete(listener); },
   connectionClock: () => connected,
   beforeRuns: (prepare: () => Promise<void>) => { beforeRun = prepare; return () => {}; },
-  call,
+  ...boundRequests(() => ({ server: { serverId: 'office', deviceId: 'd1' }, dataEpoch: 'epoch-1' }), call),
 } as unknown as CloudConnection;
 
 function connect(...capabilities: string[]) {

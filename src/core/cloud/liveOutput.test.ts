@@ -10,9 +10,10 @@ import * as storage from '@/core/session/conversationStorage';
 import { cloudConnection, type CloudSnapshot } from './connection';
 import type { CloudEvent } from './client';
 import { followLiveOutput, mergeCloudMessages } from './liveOutput';
+import { fakeRequests } from '@/test/cloudRequests';
 
 const server = { serverId: 's', deviceId: 'd', serverName: 'Office', serverEndpointId: 'endpoint' };
-const snapshot: CloudSnapshot = { status: 'connected', server, revision: 1 };
+const snapshot: CloudSnapshot = { status: 'connected', server, revision: 1, dataEpoch: 'e' };
 const message = { id: 'm', loopId: 'r', timestamp: 1, content: 'Hello', isStreaming: true };
 const first = { conversationId: 'c', runId: 'r', attemptId: 'a', number: 0, frames: [] };
 const part = { ...message, content: { at: 0, text: message.content } };
@@ -37,7 +38,7 @@ describe('cloud display boundary', () => {
     vi.spyOn(cloudConnection, 'connectionClock').mockReturnValue({ hello: { capabilities: ['liveOutput'], dataEpoch: 'e' } } as never);
     vi.spyOn(cloudConnection, 'onOutput').mockImplementation(listener => { receive = listener; return vi.fn(); });
     calls.mockReset().mockResolvedValue({ output: first });
-    vi.spyOn(cloudConnection, 'call').mockImplementation(calls);
+    fakeRequests().call.mockImplementation(calls);
     leave = followLiveOutput('c', 'c', snapshot);
     await tick();
   });

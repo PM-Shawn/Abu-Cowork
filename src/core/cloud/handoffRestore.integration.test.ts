@@ -55,11 +55,13 @@ const host = vi.hoisted(() => ({
 }));
 vi.mock('./connection', () => ({ cloudConnection: {
   prepareRuns: async () => {},
-  getSnapshot: () => ({ status: 'connected', revision: 1, server: host }),
+  getSnapshot: () => ({ status: 'connected', revision: 1, server: host, dataEpoch: host.dataEpoch }),
   connectionClock: () => ({ hello: { dataEpoch: host.dataEpoch, capabilities: ['liveOutput'] }, correction: 0 }),
   onOutput: () => () => {},
-  prepareCall: (method: string, params: unknown) => ({ line: JSON.stringify(params), send: () => host.call(method, params) }),
-  call: host.call,
+  on: () => ({
+    prepareCall: (method: string, params: unknown) => ({ line: JSON.stringify(params), send: () => host.call(method, params) }),
+    call: host.call,
+  }),
 } }));
 vi.mock('@/core/session/conversationStorage', async original => ({ ...await original(),
   loadIndex: async () => ({ entries: { [host.entry.id]: host.entry, ...host.others } }), flushIndex: async () => {},

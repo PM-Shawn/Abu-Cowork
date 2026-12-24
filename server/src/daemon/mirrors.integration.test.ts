@@ -56,7 +56,7 @@ it('transfers oversized UTF-8 ledger lines in bounded requests and commits compl
   const entry = { id, title: id, createdAt, updatedAt: createdAt };
   try {
     await mirrorConversation((method, params) => {
-      sizes.push(Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id: 100, method, params })) + 1);
+      sizes.push(Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id: 100, method, dataEpoch: desktop.client.hello!.dataEpoch, params })) + 1);
       return desktop.client.call(method, params);
     }, { id, index: { version: 1, entries: { [id]: entry } }, lines, checkpoint: null },
     { connectedAt: createdAt - 1 });

@@ -16,8 +16,9 @@ import { openFileSession, type FileSession } from '../../../server/src/daemon/te
 import { runsOf, script, startRunFixture, until, type RunFixture } from '../../../server/src/daemon/testing/runFixture';
 import { createTasks, registerTaskMethods } from '../../../server/src/daemon/workspaces';
 import { sendCloudTaskFromConversation } from './cloudTaskRuntime';
-import { cloudConnection } from './connection';
+import { cloudConnection, type CloudConnection } from './connection';
 import { cloudConversationOf } from './conversationPlace';
+import { lineOf } from './dataLine';
 import { followConversationLines, handoffToCloud, useHandoffStore } from './handoff';
 
 // A conversation of this computer in the cloud — a cloud task it sent (S3) and a conversation it
@@ -33,17 +34,20 @@ const FOLLOW_UP_REQUEST = '00000000-0000-4000-8000-0000000000f1';
 
 const desk = vi.hoisted(() => ({
   serverId: '', deviceId: '', call: undefined as unknown as (method: string, params: unknown) => Promise<unknown>,
-  clock: (): unknown => null,
+  clock: (): ReturnType<CloudConnection['connectionClock']> => null,
   index: {} as Record<string, ConversationMeta>,
   files: new Map<string, string>(),
 }));
 vi.mock('./connection', () => ({ cloudConnection: {
   prepareRuns: async () => {},
-  getSnapshot: () => ({ status: 'connected', server: { serverId: desk.serverId, deviceId: desk.deviceId }, revision: 1 }),
-  call: (method: string, params: unknown) => desk.call(method, params),
+  getSnapshot: () => ({ status: 'connected', server: { serverId: desk.serverId, deviceId: desk.deviceId }, revision: 1,
+    dataEpoch: desk.clock()?.hello.dataEpoch }),
   connectionClock: () => desk.clock(),
-  prepareCall: (method: string, params: unknown) => ({
-    line: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) + '\n', send: () => desk.call(method, params),
+  on: () => ({
+    call: (method: string, params: unknown) => desk.call(method, params),
+    prepareCall: (method: string, params: unknown) => ({
+      line: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }) + '\n', send: () => desk.call(method, params),
+    }),
   }),
 } }));
 vi.mock('@/core/session/conversationStorage', async (original) => ({
@@ -182,7 +186,7 @@ describe('a conversation of this computer in the cloud', () => {
       .map(message => message.role)).not.toContain('system');
 
     // A message typed afterwards goes to the server as ChatView sends it.
-    await cloudConnection.call('tasks.send', { conversationId: cloudId, message: 'HANDED_NOTES again', clientRequestId: FOLLOW_UP_REQUEST });
+    await cloudConnection.on(lineOf(cloudConnection.getSnapshot())!).call('tasks.send', { conversationId: cloudId, message: 'HANDED_NOTES again', clientRequestId: FOLLOW_UP_REQUEST });
     await until(fixture, runsEnded(cloudId, 2));
     await showsInConversation('notes', ['assistant', 'FOLLOW_UP_MARKER']);
     const texts = shown('notes');

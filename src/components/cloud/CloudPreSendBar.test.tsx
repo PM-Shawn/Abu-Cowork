@@ -5,6 +5,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { DesignSystemProvider } from '@/components/ds/provider';
 import { setLanguage } from '@/i18n';
 import { cloudConnection } from '@/core/cloud/connection';
+import { fakeRequests } from '@/test/cloudRequests';
 import type { FolderScan } from '@/core/cloud/uploadRecords';
 import CloudPreSendBar, { ConnectedCloudPreSend } from './CloudPreSendBar';
 
@@ -129,10 +130,10 @@ describe('ConnectedCloudPreSend', () => {
   beforeEach(() => {
     setLanguage('zh-CN');
     vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue({
-      status: 'connected', revision: 1, server: { serverId: 's', deviceId: 'd', serverName: 'S', serverEndpointId: 'ep' },
+      status: 'connected', revision: 1, dataEpoch: 'epoch-1', server: { serverId: 's', deviceId: 'd', serverName: 'S', serverEndpointId: 'ep' },
     });
     vi.spyOn(cloudConnection, 'start').mockResolvedValue();
-    vi.spyOn(cloudConnection, 'call').mockResolvedValue({ freeBytes: 100 * 1024 * 1024, capacityKind: 'disk' });
+    fakeRequests().call.mockResolvedValue({ freeBytes: 100 * 1024 * 1024, capacityKind: 'disk' });
   });
 
   afterEach(() => {

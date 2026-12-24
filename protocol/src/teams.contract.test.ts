@@ -47,7 +47,7 @@ describe('the teams a computer sends', () => {
 describe('the team of a cloud conversation', () => {
   it('is changed and taken away with tasks.configure', () => {
     const { params } = methods['tasks.configure'];
-    const change = { clientRequestId, conversationId: 'conversation-1', dataEpoch: 'epoch-1' };
+    const change = { clientRequestId, conversationId: 'conversation-1' };
     expect(params.parse({ ...change, teamId: 'team-1' }).teamId).toBe('team-1');
     expect(params.parse({ ...change, teamId: null }).teamId).toBeNull();
     expect(params.safeParse(change).success).toBe(false);

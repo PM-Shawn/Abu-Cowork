@@ -1,3 +1,4 @@
+import { RpcErrorCode } from '@abu/protocol';
 import { CloudHostError } from '@/core/cloud/bridge';
 import type { CloudLink, CloudTransport, PairedServer } from '@/core/cloud/client';
 import { CloudConnection, type CloudConnectionDeps } from '@/core/cloud/connection';
@@ -16,7 +17,8 @@ export function scriptedServer(server: PairedServer) {
   let answer: (method: string, params: Record<string, unknown>) => ScriptedReply | Promise<ScriptedReply> = (method) => {
     throw new Error(`The scripted server has no answer for ${method}`);
   };
-  const requests: Array<{ method: string; params: Record<string, unknown> }> = [];
+  const requests: Array<{ method: string; dataEpoch?: string; params: Record<string, unknown> }> = [];
+  let epoch = hello.result.dataEpoch;
   let current: { deliver(line: string): void; end(): void } | null = null;
   let seq = 0;
   let reachable = true;
@@ -42,11 +44,12 @@ export function scriptedServer(server: PairedServer) {
       return {
         async send(line) {
           if (ended) throw new CloudHostError('closed', 'The link is closed');
-          const { id, method, params } = JSON.parse(line) as { id?: number; method: string; params: Record<string, unknown> };
+          const { id, method, dataEpoch, params } = JSON.parse(line) as { id?: number; method: string; dataEpoch?: string; params: Record<string, unknown> };
           if (id === undefined) return;
-          if (method === 'session.hello') return reply(id, { result: { ...hello.result, serverId: server.serverId } });
+          if (method === 'session.hello') return reply(id, { result: { ...hello.result, serverId: server.serverId, dataEpoch: epoch } });
+          if (dataEpoch !== epoch) return reply(id, { error: { code: RpcErrorCode.dataEpochChanged, message: 'Other server data' } });
           if (method === 'events.subscribe') return reply(id, { result: { currentSeq: seq } });
-          requests.push({ method, params });
+          requests.push({ method, dataEpoch, params });
           // The answer comes in its own time: a request the script leaves unanswered was still sent.
           void Promise.resolve().then(() => answer(method, params)).then((body) => { if (body) reply(id, body); });
         },
@@ -66,6 +69,8 @@ export function scriptedServer(server: PairedServer) {
     answerWith(next: typeof answer) { answer = next; },
     /** The link ends without a word from the server, as when the network is lost. */
     drop() { current?.end(); },
+    /** The server holds other data from now on, as after a restored backup, which also ends the link. */
+    restore(next: string) { epoch = next; current?.end(); },
     setReachable(value: boolean) { reachable = value; },
     emit(type: string, payload: unknown, conversationId?: string) {
       current?.deliver(JSON.stringify({ jsonrpc: '2.0', method: 'event', params: { seq: ++seq, type, ...(conversationId ? { conversationId } : {}), payload } }));

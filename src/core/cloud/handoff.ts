@@ -26,6 +26,7 @@ import { logMoveFailure, MoveNoSpaceError, MoveRefusedError } from './moveFailur
 import { parseNamespacedToolName } from '@/core/mcp/toolName';
 import { format, getI18n } from '@/i18n';
 import { cloudConnection } from './connection';
+import { lineOf, type DataLine } from './dataLine';
 import { addServedTeam, serverTeamId } from './conversationTeams';
 import { cloudTeamRefusal, teamsRead } from './teamSync';
 import { mergeCloudMessages } from './liveOutput';
@@ -109,8 +110,8 @@ function queuedMessages(id: string) {
   return messages.length ? messages : undefined;
 }
 
-function checkedCloudRequest(params: z.input<typeof methods['handoff.toCloud']['params']>) {
-  const request = cloudConnection.prepareCall('handoff.toCloud', params);
+function checkedCloudRequest(line: DataLine, params: z.input<typeof methods['handoff.toCloud']['params']>) {
+  const request = cloudConnection.on(line).prepareCall('handoff.toCloud', params);
   if (new TextEncoder().encode(request.line).byteLength > controlLineBytes) throw new MoveRefusedError('tooLarge', 'The conversation is too large to move');
   return request;
 }
@@ -151,16 +152,16 @@ export async function getHandoffDeviceConnectors(conversationId: string): Promis
   return deviceOnlyConnectors(server).filter(connector => used.has(connector.name));
 }
 
-function deps(): CloudTaskDeps {
+function deps(): CloudTaskDeps & DataLine {
   const snapshot = cloudConnection.getSnapshot();
-  if (!snapshot.server || snapshot.status !== 'connected') throw new Error('The server is offline');
-  const { serverId, deviceId } = snapshot.server;
-  const dataEpoch = cloudConnection.connectionClock()?.hello.dataEpoch;
+  const line = lineOf(snapshot);
+  if (!line || snapshot.status !== 'connected') throw new Error('The server is offline');
+  const { serverId, deviceId, dataEpoch } = line;
   const call: CloudTaskDeps['call'] = (method, params) => {
     requirePair(serverId, deviceId);
     if (cloudConnection.getSnapshot().revision !== snapshot.revision
       || cloudConnection.connectionClock()?.hello.dataEpoch !== dataEpoch) throw new PairChangedError();
-    return cloudConnection.call(method, params);
+    return cloudConnection.on(line).call(method, params);
   };
   return { serverId, deviceId, dataEpoch, call, host: invokeCloud, newRequestId: () => crypto.randomUUID() };
 }
@@ -593,7 +594,7 @@ export async function handoffToCloud(conversationId: string, signal?: AbortSigna
       requirePair(host.serverId, host.deviceId);
       if (cloudConnection.connectionClock()?.hello.dataEpoch !== dataEpoch) throw new Error('The conversation changed data epoch');
     }
-    const prepared = checkedCloudRequest({ ...base, uploadId, package: { ...base.package, queuedInputs } });
+    const prepared = checkedCloudRequest(connection, { ...base, uploadId, package: { ...base.package, queuedInputs } });
     setQueueReadOnly(conversationId, getI18n().cloudRun.localDispatchUnavailable);
     let sent = false;
     try {
@@ -711,8 +712,10 @@ export async function cancelHandoff(conversationId: string): Promise<void> {
     setIncoming(conversationId);
     localMoveBackRequests.delete(token);
     state(conversationId, 'cloud');
-    if (!readingLocation.has(token)) {
-      await cloudConnection.call('handoff.cancel', {
+    // The transfer was asked for on the data its record names; other data holds none to cancel.
+    if (!readingLocation.has(token) && move.dataEpoch) {
+      const line = { serverId: move.serverId, deviceId: move.deviceId, dataEpoch: move.dataEpoch };
+      await cloudConnection.on(line).call('handoff.cancel', {
         conversationId: serverConversationId(conversationId, move.serverId), requestId: token, clientRequestId: crypto.randomUUID(),
       });
     }

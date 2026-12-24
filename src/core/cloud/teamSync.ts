@@ -91,7 +91,7 @@ function createSend(connection: CloudConnection): () => Promise<void> {
     const teams = getVisibleTeams().map(cloudTeam).filter(team => typeof team !== 'string').slice(0, MAX_TEAMS);
     const list = JSON.stringify(teams);
     if (sent?.hello === hello && sent.list === list) return;
-    const { lastPlans } = await connection.call('teams.sync', { teams, clientRequestId: crypto.randomUUID() });
+    const { lastPlans } = await connection.on(connection.currentLine()).call('teams.sync', { teams, clientRequestId: crypto.randomUUID() });
     sent = { hello, list };
     for (const { teamId, plan } of lastPlans) {
       const team = getVisibleTeamById(teamId);

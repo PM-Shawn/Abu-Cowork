@@ -67,14 +67,18 @@ async function connected(store: Store, device: Device, trialPending?: () => bool
   });
   const serving = session.run().finally(() => session.dispose());
   let id = 0;
+  // The data this device was greeted with, which every later request names.
+  const greeted: { dataEpoch?: string } = {};
   function send(method: RpcMethod, params: object) {
-    client.write(JSON.stringify({ jsonrpc: '2.0', method, id: ++id, params }) + '\n');
+    client.write(JSON.stringify({ jsonrpc: '2.0', method, id: ++id, ...greeted, params }) + '\n');
   }
   async function read() {
     return JSON.parse((await responses.next()).value!);
   }
   send('session.hello', { deviceId: device.deviceId, appVersion: '1', platform: 'linux', protocolVersion: 1, capabilities: ['backup'], minServerProtocol: 1 });
-  expect(await read()).toMatchObject({ result: { serverId: identity.serverId } });
+  const { result: greeting } = await read();
+  expect(greeting).toMatchObject({ serverId: identity.serverId });
+  greeted.dataEpoch = greeting.dataEpoch;
   return { send, read, transfers, registry, ended: async () => (await responses.next()).done,
     async close() { client.end(); server.end(); await serving; } };
 }

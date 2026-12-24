@@ -14,6 +14,7 @@ import CloudManagement from './CloudManagement';
 import { createBackupKey } from '@/core/cloud/backupKey';
 import { base64ToUint8Array } from '@/utils/base64';
 import { BackupKeyWorker, installBackupKeyWorker } from '@/test/backupKeyWorker';
+import { boundRequests } from '@/test/cloudRequests';
 
 installBackupKeyWorker();
 
@@ -66,10 +67,22 @@ function mockBackupLocks() {
   return lock;
 }
 
+/** The page's view of the connection: `call` answers its requests. */
+function connectionOf(
+  call: Parameters<typeof boundRequests>[1],
+  getSnapshot: () => { status: string; revision: number; server: { serverId: string; deviceId: string }; dataEpoch: string },
+  extra: object = {},
+) {
+  return { ...boundRequests(getSnapshot, call), getSnapshot, onEvent: () => () => {}, ...extra } as unknown as CloudConnection;
+}
+
+const connectedTo = (serverId: string, deviceId: string) =>
+  () => ({ status: 'connected', revision: 1, server: { serverId, deviceId }, dataEpoch: 'epoch-1' });
+
 async function openManagement(keySet = false) {
   vi.useFakeTimers({ now: 1_800_000_000_000 });
   const server = { serverId: 'server', deviceId: 'computer', serverName: 'Home' };
-  const snapshot = { status: 'connected', server, revision: 1 };
+  const snapshot = { status: 'connected', server, revision: 1, dataEpoch: 'epoch-1' };
   const submit = vi.fn(async (params: { stage?: string }) => {
     if (params.stage && keySet) return offer.result;
     return { ok: true };
@@ -86,7 +99,7 @@ async function openManagement(keySet = false) {
       default: throw new Error('Unexpected request ' + method);
     }
   });
-  const connection = { call, getSnapshot: () => snapshot, onEvent: () => () => {} } as unknown as CloudConnection;
+  const connection = connectionOf(call, () => snapshot);
   const cloud = vi.fn(async (action: string): Promise<{ ok: true; value: unknown } | { ok: false; error: { code: string; message: string } }> =>
     ({ ok: true, value: action === 'backup.receive' ? { name: 'archive', path: '/chosen' } : null }));
   vi.stubGlobal('__ABU_SHELL__', { cloud });
@@ -432,8 +445,7 @@ describe('backup operations across settings windows', () => {
       snapshot.status = 'connected';
       snapshot.revision++;
     }
-    if (change === 'paired elsewhere') snapshot.server = { serverId: 'other', deviceId: 'computer', serverName: 'Office' };
-    await show();
+    if (change === 'paired elsewhere') snapshot.server = { serverId: 'other', deviceId: 'computer', serverName: 'Office' };    await show();
     if (change === 'reconnected') expect.soft(screen.getByRole('button', { name: m.createBackup })).toBeDisabled();
     await worker.finish();
     expect.soft(submit).not.toHaveBeenCalled();
@@ -580,7 +592,7 @@ describe('cloud management settings', () => {
       copy: { id: 'copy', name: 'Abu-00000000-0000-4000-8000-000000000001.abubackup', sha256: 'a'.repeat(64),
         createdAt, sequence: 1, size: 1000 } }));
     const call = vi.fn();
-    const connection = { call } as unknown as CloudConnection;
+    const connection = connectionOf(call, connectedTo('s', 'd'));
     render(<DesignSystemProvider><CloudManagement connection={connection} server={{ serverId: 's', deviceId: 'd', serverName: 'Home' }}
       revision={1} connected={false} /></DesignSystemProvider>);
     const date = new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'numeric' }).format(createdAt);
@@ -602,9 +614,7 @@ describe('cloud management settings', () => {
         default: throw new Error(method);
       }
     });
-    const connection = { call, onEvent: () => () => {},
-      getSnapshot: () => ({ status: 'connected', revision: 1, server: { serverId: 's', deviceId: 'd' } }),
-    } as unknown as CloudConnection;
+    const connection = connectionOf(call, connectedTo('s', 'd'));
     await act(async () => {
       render(<DesignSystemProvider><CloudManagement connection={connection} server={{ serverId: 's', deviceId: 'd', serverName: 'Home' }} revision={1} /></DesignSystemProvider>);
     });
@@ -694,9 +704,7 @@ describe('cloud management settings', () => {
         default: throw new Error(method);
       }
     });
-    const connection = { call, onEvent: () => () => {},
-      getSnapshot: () => ({ status: 'connected', revision: 1, server: { serverId: 's', deviceId: 'd' } }),
-    } as unknown as CloudConnection;
+    const connection = connectionOf(call, connectedTo('s', 'd'));
     await act(async () => {
       render(<DesignSystemProvider><CloudManagement connection={connection} server={{ serverId: 's', deviceId: 'd', serverName: 'Home' }} revision={1} /></DesignSystemProvider>);
     });
@@ -717,7 +725,7 @@ describe('cloud management settings', () => {
 
   function renderRestore(encryptedIdentity: Uint8Array, receiptEpoch?: string, disconnectAfterReply = false) {
     const server = { serverId: 'server', deviceId: 'device', serverName: 'Home' };
-    const snapshot = { status: 'connected', revision: 1, server };
+    const snapshot = { status: 'connected', revision: 1, server, dataEpoch: 'current' };
     const cloud = vi.fn(async (action: string) => ({ ok: true, value: action === 'backup.open' ? {
       token: 'restore-token', clientRequestId: '00000000-0000-4000-8000-000000000002', path: '/chosen.abubackup', sha256: 'a'.repeat(64), size: 1024,
       commitRequestId: '00000000-0000-4000-8000-000000000003',
@@ -739,10 +747,9 @@ describe('cloud management settings', () => {
       if (method === 'update.status') return { state: 'idle' };
       throw new Error(method);
     });
-    const connection = { call, onEvent: () => () => {},
-      getSnapshot: () => snapshot,
+    const connection = connectionOf(call, () => snapshot, {
       connectionClock: () => connected ? { hello: { dataEpoch: 'current' } } : null,
-    } as unknown as CloudConnection;
+    });
     render(<DesignSystemProvider><CloudManagement connection={connection} server={server} revision={1} /></DesignSystemProvider>);
     return { cloud, call, snapshot, refuse: (message: string) => { reason = message; } };
   }
@@ -901,7 +908,7 @@ describe('cloud management settings', () => {
         default: throw new Error(method);
       }
     });
-    const connection = { call, onEvent: () => () => {} } as unknown as CloudConnection;
+    const connection = connectionOf(call, connectedTo('server', 'device'));
     render(<DesignSystemProvider><CloudManagement connection={connection} server={{ serverId: 'server', deviceId: 'device', serverName: 'Home' }} revision={1} /></DesignSystemProvider>);
     expect(await screen.findByText('整理周报')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '从备份恢复' })).toBeInTheDocument();
@@ -929,7 +936,7 @@ describe('cloud management settings', () => {
       }
     });
     const server = { serverId: 'server', deviceId: 'device', serverName: 'Home' };
-    const connection = { call, onEvent: () => () => {}, getSnapshot: () => ({ server, revision: 1, status: 'connected' }) } as unknown as CloudConnection;
+    const connection = connectionOf(call, connectedTo('server', 'device'));
     const view = render(<DesignSystemProvider><CloudManagement connection={connection} server={server} revision={1} /></DesignSystemProvider>);
     const undo = await screen.findByRole('button', { name: '撤销恢复' });
     await waitFor(() => expect(undo).toBeEnabled());
@@ -964,7 +971,7 @@ describe('cloud management settings', () => {
         default: throw new Error(method);
       }
     });
-    const connection = { call, onEvent: () => () => {} } as unknown as CloudConnection;
+    const connection = connectionOf(call, connectedTo('server', 'device'));
     const server = { serverId: 'server', deviceId: 'device', serverName: 'Home' };
     const view = render(<DesignSystemProvider><CloudManagement connection={connection} server={server} revision={1} /></DesignSystemProvider>);
     expect(await screen.findByText('云端有新版本')).toBeInTheDocument();
@@ -995,7 +1002,7 @@ describe('cloud management settings', () => {
         default: throw new Error(method);
       }
     });
-    const connection = { call, onEvent: () => () => {}, getSnapshot: () => ({ server, status: 'connected', revision: 1 }) } as unknown as CloudConnection;
+    const connection = connectionOf(call, connectedTo('server', 'computer'));
     render(<DesignSystemProvider><CloudManagement connection={connection} server={server} revision={1} /></DesignSystemProvider>);
     const automatic = await screen.findByRole('switch', { name: 'Automatic backups' });
     await waitFor(() => expect(automatic).toBeEnabled());

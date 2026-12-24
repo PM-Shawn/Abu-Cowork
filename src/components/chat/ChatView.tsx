@@ -116,7 +116,8 @@ import CloudTaskStatus, { CloudTaskFailure } from '@/components/cloud/CloudTaskS
 import { cloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
 import { RpcErrorCode } from '@abu/protocol';
 import { isConnectionLoss } from '@/core/cloud/bridge';
-import { CloudRpcError } from '@/core/cloud/client';
+import { CloudDisconnectedError, CloudRpcError } from '@/core/cloud/client';
+import { lineOf } from '@/core/cloud/dataLine';
 import {
   formatCloudBytes,
   sendFailure,
@@ -349,7 +350,7 @@ function useServerConversation(item: CloudConversationState | undefined, snapsho
     });
   }, [id, serverId, localId]);
   useEffect(() => {
-    const server = snapshot.server;
+    const server = lineOf(snapshot);
     if (!id || !server || snapshot.status !== 'connected' || (serverId && serverId !== server.serverId)) return;
     // A task created here can finish before the first list containing it arrives.
     if (serverId && listRevision !== snapshot.revision && !(localId && listRevision === undefined)) return;
@@ -373,7 +374,7 @@ function useServerConversation(item: CloudConversationState | undefined, snapsho
         return true;
       }
       const messages = await readTranscript(fromLine =>
-        cloudConnection.call('conversations.read', { id, fromLine, limit: 1000 }).catch((error: unknown) => {
+        cloudConnection.on(server).call('conversations.read', { id, fromLine, limit: 1000 }).catch((error: unknown) => {
           if (!current()) return;
           if (error instanceof CloudRpcError && error.code === RpcErrorCode.notFound) {
             leaveDeletedConversation(id, deletedByThisComputer(id));
@@ -1249,7 +1250,9 @@ export default function ChatView({
       const append = indexed && activeConv.status !== 'running' && current?.status !== 'queued' && current?.status !== 'running';
       if (!hasAttachments) {
         try {
-          await cloudConnection.call(mirror ? 'remote.task.send' : 'tasks.send', { conversationId, message: taskMessage, clientRequestId: messageId });
+          const line = lineOf(snapshot);
+          if (!line) throw new CloudDisconnectedError();
+          await cloudConnection.on(line).call(mirror ? 'remote.task.send' : 'tasks.send', { conversationId, message: taskMessage, clientRequestId: messageId });
         } catch (error) {
           if (!mirror && (error instanceof CloudRpcError || isConnectionLoss(error))) return failed(sendFailure(error));
           if (!isConnectionLoss(error)) throw error;
@@ -1351,8 +1354,10 @@ export default function ChatView({
     // The task is still being sent: the command stays in the composer until the task exists.
     if (!activeCloudGoalConversation) return false;
     const cloudId = activeCloudGoalConversation;
+    // The server data the goal in view was read from.
+    const { goals, listedUnder: line } = useCloudTaskStore.getState();
     let replacesGoalId: string | undefined;
-    const current = useCloudTaskStore.getState().goals[cloudId]?.state;
+    const current = goals[cloudId]?.state;
     if (command.kind === 'create' && command.objective.trim() && current && current.phase !== 'complete') {
       // An unfinished goal is in the way: the user decides whether the new one takes its place.
       const replace = await confirm({
@@ -1363,7 +1368,7 @@ export default function ChatView({
       if (!replace) return false;
       replacesGoalId = current.id;
     }
-    const outcome = await applyCloudGoalCommand(cloudId, command, { replacesGoalId });
+    const outcome = await applyCloudGoalCommand(cloudId, command, line, replacesGoalId);
     useToastStore.getState().addToast({
       type: outcome.ok ? 'success' : 'error', title: outcome.message, ...(outcome.detail ? { message: outcome.detail } : {}),
     });
@@ -1431,7 +1436,7 @@ export default function ChatView({
     const compactCommand = !imageEditDraft && text.trim() === '/compact';
     // The server compacts a cloud conversation that rests; during a run the words are a message, as on this computer.
     if (compactCommand && cloudId && activeConvIsCloud && !cloudRunning) {
-      const failure = currentQueue() && dataEpoch ? await compactCloudTask(cloudId, dataEpoch, cloudConnection.call)
+      const failure = currentQueue() && cloudOrigin ? await compactCloudTask(cloudId, cloudConnection.on(cloudOrigin).call)
         : reconnecting ? { message: t.cloud.serverOffline, detail: t.cloud.serverOfflineHint } : { message: t.cloud.connecting };
       if (!failure) {
         onAccepted?.();
@@ -2512,7 +2517,7 @@ export default function ChatView({
             offline={!!cloudId && !queueReady}
             onChangeCloud={cloudId ? (inputId, action) => {
               if (!currentQueue() || !cloudOrigin || !cloudState?.queuedInputs?.some(item => item.id === inputId)) return;
-              void cloudConnection.call('tasks.queue', { conversationId: cloudId, dataEpoch: cloudOrigin.dataEpoch,
+              void cloudConnection.on(cloudOrigin).call('tasks.queue', { conversationId: cloudId,
                 clientRequestId: crypto.randomUUID(), change: { action, inputId } });
             } : undefined}
             onResumeCloud={cloudId ? async inputs => {
@@ -2526,7 +2531,7 @@ export default function ChatView({
               const key = JSON.stringify([cloudOrigin, change]);
               const clientRequestId = resumeRequests.current.get(key) ?? crypto.randomUUID();
               resumeRequests.current.set(key, clientRequestId);
-              await cloudConnection.call('tasks.queue', { conversationId: cloudId, dataEpoch: cloudOrigin.dataEpoch, clientRequestId, change });
+              await cloudConnection.on(cloudOrigin).call('tasks.queue', { conversationId: cloudId, clientRequestId, change });
               if (cloudConnection.getSnapshot() !== snapshot) return false;
               resumeRequests.current.delete(key);
               return true;

@@ -74,6 +74,13 @@ describe('desktop and daemon', () => {
   };
   const code = () => daemon!.services().pairing.currentCode()!.code;
 
+  it('makes no request without the server data the request is about', () => {
+    // @ts-expect-error Requests are made through `connection.on(line)`; `tsc -b` checks this file.
+    expect(connection.call).toBeUndefined();
+    // @ts-expect-error As above.
+    expect(connection.prepareCall).toBeUndefined();
+  });
+
   it('resumes a computer ledger by line and makes it readable on a second computer', async () => {
     const running = await start();
     await connection.start();
@@ -84,7 +91,8 @@ describe('desktop and daemon', () => {
     const id = 'office-notes';
     const index = { version: 1, entries: { [id]: { id, title: 'Office notes', createdAt, updatedAt: createdAt, messageCount: 2 } } };
     const line = (number: number) => ({ id: `note-${number}`, role: 'user' as const, content: String(number), timestamp: createdAt });
-    const send = (ledgerFromLine: number, number: number) => connection.call('conversations.mirror', {
+    const { call } = connection.on(connection.currentLine());
+    const send = (ledgerFromLine: number, number: number) => call('conversations.mirror', {
       id, index, ledgerFromLine, lines: [line(number)], checkpoint: null, clientRequestId: newRequestId(),
     });
     await expect(send(1, 2)).rejects.toMatchObject({ code: -32602 });
@@ -100,7 +108,7 @@ describe('desktop and daemon', () => {
         id, index, ledgerFromLine: 2, lines: [line(3)], checkpoint: null, clientRequestId: newRequestId(),
       })).rejects.toMatchObject({ code: -32602 });
       const old = { ...index.entries[id], createdAt: createdAt - 2 };
-      await expect(connection.call('conversations.mirror', {
+      await expect(call('conversations.mirror', {
         id: 'old', index: { version: 1, entries: { old: { ...old, id: 'old' } } }, ledgerFromLine: 0,
         lines: [line(1)], checkpoint: null, clientRequestId: newRequestId(),
       })).rejects.toMatchObject({ code: -32602 });
@@ -162,7 +170,7 @@ describe('desktop and daemon', () => {
     const record = join(dir.path, 'desktop', 'server.json');
     expect(statSync(record).mode & 0o777).toBe(0o600);
     expect(secrets.has('cloud:deviceKey')).toBe(true);
-    const devices = await connection.listDevices();
+    const devices = await connection.listDevices(connection.currentLine());
     expect(devices).toEqual([expect.objectContaining({ deviceId: server!.deviceId, type: 'desktop' })]);
     // The code is used up.
     expect(daemon!.services().pairing.currentCode()).toBeUndefined();
@@ -215,13 +223,13 @@ describe('desktop and daemon', () => {
     await connection.pair(code(), `127.0.0.1:${PORT}`);
     const { store, identity } = running.services();
     pairTestDevice(store, identity, PORT, 'Laptop');
-    expect(await connection.listDevices()).toHaveLength(2);
+    expect(await connection.listDevices(connection.currentLine())).toHaveLength(2);
 
-    await connection.removeOtherDevices();
+    await connection.removeOtherDevices(connection.currentLine());
     const thisDevice = connection.getSnapshot().server!.deviceId;
-    expect((await connection.listDevices()).map((device) => device.deviceId)).toEqual([thisDevice]);
+    expect((await connection.listDevices(connection.currentLine())).map((device) => device.deviceId)).toEqual([thisDevice]);
 
-    await connection.removeDevice(thisDevice);
+    await connection.removeDevice(connection.currentLine(), thisDevice);
     expect(connection.getSnapshot().status).toBe('unpaired');
     expect(listDevices(store)).toEqual([]);
   });

@@ -4,7 +4,11 @@ import { methods } from '@abu/protocol';
 import { GOAL_OBJECTIVE_MAX_CHARS } from '@/core/goal/goalTypes';
 import { getI18n, getLanguageSetting, initLanguage } from '@/i18n';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
+import { fakeRequests } from '@/test/cloudRequests';
 import { applyCloudGoalCommand } from './cloudGoals';
+
+/** The server data the goal was shown from. */
+const LINE = { serverId: 'server', deviceId: 'office', dataEpoch: 'epoch-1' };
 
 describe('applyCloudGoalCommand', () => {
   let previousLanguage: ReturnType<typeof getLanguageSetting>;
@@ -46,11 +50,14 @@ describe('applyCloudGoalCommand', () => {
       return method === 'goals.set' ? { ok: true, goal: nextGoal, objectiveSent: false } : { ok: true, goal: nextGoal };
     }) as never;
 
-    const editOutcome = await applyCloudGoalCommand('cloud-1', { kind: 'edit', objective: `  ${longObjective}  ` }, { call: validatingCall });
+    const requests = fakeRequests();
+    requests.call.mockImplementation(validatingCall);
+    const editOutcome = await applyCloudGoalCommand('cloud-1', { kind: 'edit', objective: `  ${longObjective}  ` }, LINE);
     expect(editOutcome.ok).toBe(true);
 
-    const createOutcome = await applyCloudGoalCommand('cloud-1', { kind: 'create', objective: longObjective }, { call: validatingCall });
+    const createOutcome = await applyCloudGoalCommand('cloud-1', { kind: 'create', objective: longObjective }, LINE);
     expect(createOutcome.ok).toBe(true);
+    expect(requests.on.mock.calls).toEqual([[LINE], [LINE]]);
 
     expect(seen).toEqual([
       { method: 'goals.edit', objective: truncated },
@@ -66,11 +73,11 @@ describe('applyCloudGoalCommand', () => {
       },
       activation: { goalId: 'goal-1', armed: true },
     });
-    const call = vi.fn();
+    const { call } = fakeRequests();
     const expected = getI18n().chat.goal.emptyObjective;
 
-    expect(await applyCloudGoalCommand('cloud-1', { kind: 'create', objective: '   ' }, { call: call as never })).toEqual({ ok: false, message: expected });
-    expect(await applyCloudGoalCommand('cloud-1', { kind: 'edit', objective: '   ' }, { call: call as never })).toEqual({ ok: false, message: expected });
+    expect(await applyCloudGoalCommand('cloud-1', { kind: 'create', objective: '   ' }, LINE)).toEqual({ ok: false, message: expected });
+    expect(await applyCloudGoalCommand('cloud-1', { kind: 'edit', objective: '   ' }, LINE)).toEqual({ ok: false, message: expected });
     expect(call).not.toHaveBeenCalled();
   });
 });

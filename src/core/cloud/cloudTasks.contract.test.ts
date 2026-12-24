@@ -6,6 +6,7 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import CloudNeedsActionSection from '@/components/cloud/CloudNeedsActionSection';
 import CloudTaskStatus from '@/components/cloud/CloudTaskStatusCard';
 import { DesignSystemProvider } from '@/components/ds/provider';
+import { fakeRequests } from '@/test/cloudRequests';
 import { passSettleInterval } from '@/test/dsWindows';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { cloudConnection } from './connection';
@@ -214,7 +215,7 @@ describe('two desktop sessions on one server', () => {
     const { items } = await session.client.call('conversations.list', {});
     vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue({ status: 'connected', revision: 1, server: {
       serverId: session.identity.serverId, deviceId: session.device.deviceId, serverName: 'Server', serverEndpointId: session.identity.endpointId,
-    } });
+    }, dataEpoch: session.client.hello!.dataEpoch });
     task().setConversations(items, cloudConnection.getSnapshot());
     return items[0].pending!;
   }
@@ -228,7 +229,7 @@ describe('two desktop sessions on one server', () => {
       expect(screen.getByRole('button', { name: /Report/ })).toBeTruthy();
       show();
       expect(screen.getByRole('group', { name: '等你确认' }).textContent).toContain('ls');
-      const calls = vi.spyOn(cloudConnection, 'call').mockImplementation(b.client.call.bind(b.client));
+      const calls = fakeRequests().call.mockImplementation(b.client.call.bind(b.client));
       passSettleInterval();
       await act(async () => {
         fireEvent.click(screen.getByRole('button', { name: '允许这一次' }), { detail: 1 });
@@ -255,7 +256,7 @@ describe('two desktop sessions on one server', () => {
           pendingId: p.pending?.id, pendingRevision: p.pending?.revision, pendingDetail: p.pending?.detail });
       });
       const calls: Promise<unknown>[] = [];
-      vi.spyOn(cloudConnection, 'call').mockImplementation((method, params) => {
+      fakeRequests().call.mockImplementation((method, params) => {
         const response = a.client.call(method, params);
         calls.push(response);
         void response.then(() => trace.push('ok'), (error) => trace.push(error.code));

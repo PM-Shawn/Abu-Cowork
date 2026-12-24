@@ -3364,16 +3364,14 @@ export function registerRunMethods(router: MethodRouter, get: () => RunService |
   router.guard('tasks.compact', ({ conversationId }) => finished(conversationId));
   router.guard('tasks.stop', ({ conversationId }) => finished(conversationId));
   router.guard('tasks.queue', ({ conversationId }) => finished(conversationId));
-  router.register('tasks.queue', ({ conversationId, change, dataEpoch }) => {
-    if (dataEpoch !== getSetting(runs().store, 'dataEpoch')) throw new RpcFailure(RpcErrorCode.invalidParams, 'Queue data epoch changed');
+  router.register('tasks.queue', ({ conversationId, change }) => {
     if (change.action === 'restore') runs().resumeInputs(conversationId, change.inputs);
     else if (change.action === 'resume') runs().resumeInputs(conversationId, change);
     else runs().changeInput(conversationId, change.inputId, change.action);
     return { ok: true };
   });
   router.guard('tasks.configure', ({ conversationId }) => finished(conversationId));
-  router.register('tasks.configure', ({ dataEpoch, ...change }) => {
-    if (dataEpoch !== getSetting(runs().store, 'dataEpoch')) throw new RpcFailure(RpcErrorCode.invalidParams, 'Settings data epoch changed');
+  router.register('tasks.configure', (change) => {
     runs().configure(change);
     return { ok: true };
   });

@@ -6,6 +6,7 @@ import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { useDiscoveryStore } from '@/stores/discoveryStore';
 import { useTeamStore } from '@/stores/teamStore';
+import { boundRequests } from '@/test/cloudRequests';
 import { expert, hireExperts } from '@/test/teamExperts';
 import { CloudDisconnectedError } from './client';
 import type { CloudConnection } from './connection';
@@ -35,11 +36,14 @@ describe('followConversationTeams', () => {
   let listeners: Set<() => void>;
   let stop: () => void;
   const call = vi.fn();
+  const getSnapshot = () => ({
+    status: connected ? 'connected' : 'offline', server: { serverId: 'office', deviceId: 'd1' }, revision: 1, dataEpoch: 'epoch-1',
+  });
   const connection = {
     subscribe: (listener: () => void) => { listeners.add(listener); return () => listeners.delete(listener); },
-    getSnapshot: () => ({ status: connected ? 'connected' : 'offline', server: { serverId: 'office', deviceId: 'd1' }, revision: 1 }),
+    getSnapshot,
     connectionClock: () => connected,
-    call,
+    ...boundRequests(getSnapshot, call),
   } as unknown as CloudConnection;
   function publish(next: typeof connected) {
     connected = next;

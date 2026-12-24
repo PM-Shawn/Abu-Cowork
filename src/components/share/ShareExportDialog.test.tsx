@@ -8,6 +8,7 @@ import { save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { writeTextFile } from '@tauri-apps/plugin-fs';
 import { Button } from '@/components/ds/button';
 import { DesignSystemProvider } from '@/components/ds/provider';
+import { fakeRequests } from '@/test/cloudRequests';
 import { APPROVAL_TITLE, approvalProbe, closingWindow, finishClosing, keepClosingLayersOnScreen, windowBox } from '@/test/dsWindows';
 import { serializeShareBundle, type ShareBundle } from '@/core/session/shareBundle';
 import * as outputSnapshots from '@/core/session/outputSnapshots';
@@ -183,8 +184,8 @@ describe('ShareExportDialog', () => {
       locationCurrent: true, contentRevision: 3, status: 'finished',
     } as const;
     const server = { deviceId: 'here', serverId: 'srv', serverEndpointId: 's', serverName: 'Server' };
-    const snapshot = { status: 'connected', revision: 1, server } as const;
     const greeting = methods['session.hello'].result.parse({ ...hello.result, serverId: server.serverId });
+    const snapshot = { status: 'connected', revision: 1, server, dataEpoch: greeting.dataEpoch } as const;
     const connection = vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue(snapshot);
     const clock = vi.spyOn(cloudConnection, 'connectionClock').mockReturnValue({ hello: greeting, correction: 0 });
     const refresh = (revision: number, otherRevision: number, epoch = greeting.dataEpoch) =>
@@ -207,7 +208,8 @@ describe('ShareExportDialog', () => {
     const fresh = { lines: [message('f', 'user', 'Fresh page')], firstLine: 0, lastLine: 0, totalLines: 1 };
     const lists = [list(3), change === 'gone' ? { ...list(4), items: [] } : list(4), list(change === 'changing' ? 5 : 4), list(6)];
     const pages = [first, empty, fresh, fresh].map(page => methods['conversations.read'].result.parse(page));
-    const call = vi.spyOn(cloudConnection, 'call').mockImplementation(async method => {
+    const { call } = fakeRequests();
+    call.mockImplementation(async method => {
       if (method === 'conversations.list') return lists.shift()!;
       if (method === 'conversations.read') return pages.shift()!;
       throw new Error(method);
@@ -225,7 +227,7 @@ describe('ShareExportDialog', () => {
   it.each(['before', 'after'])('cancels the list read %s the pages', async when => {
     holdTheClock();
     const { mirror, list } = listedMirror();
-    const call = vi.spyOn(cloudConnection, 'call');
+    const { call } = fakeRequests();
     if (when === 'after') call.mockResolvedValueOnce(list(3)).mockResolvedValueOnce({
       lines: [], firstLine: 0, lastLine: 0, totalLines: 0,
     });
@@ -249,7 +251,8 @@ describe('ShareExportDialog', () => {
       const second = { lines: [{ id: 'a', role: 'assistant' as const, content: 'Second page', timestamp: 2 }],
         firstLine: 1, lastLine: 1, totalLines: 2 };
       const page = held<typeof second>();
-      const call = vi.spyOn(cloudConnection, 'call')
+      const { call } = fakeRequests();
+      call
         .mockResolvedValueOnce(list(3))
         .mockResolvedValueOnce({ lines: [{ id: 'u', role: 'user', content: 'First page', timestamp: 1 }], firstLine: 0, lastLine: 0, totalLines: 2 })
         .mockReturnValueOnce(page.promise)
@@ -284,7 +287,8 @@ describe('ShareExportDialog', () => {
     holdTheClock();
     const snapshots = vi.spyOn(outputSnapshots, 'listSnapshots');
     const { mirror, list } = listedMirror();
-    const call = vi.spyOn(cloudConnection, 'call')
+    const { call } = fakeRequests();
+    call
       .mockResolvedValueOnce(list(3))
       .mockResolvedValueOnce({ lines: [{ id: 'u', role: 'user', content: FAKE_KEY, timestamp: 1 }], firstLine: 0, lastLine: 0, totalLines: 2 })
       .mockResolvedValueOnce({ lines: [{ id: 'a', role: 'assistant', content: 'Tea notes', timestamp: 2 }], firstLine: 1, lastLine: 1, totalLines: 2 })

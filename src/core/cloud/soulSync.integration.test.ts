@@ -16,6 +16,7 @@ import { createMigration } from '../../../server/src/daemon/migration';
 import { TransferRegistry } from '../../../server/src/link/transfers';
 import { registerDevice } from '../../../server/src/store/devices';
 import { testStore } from '../../../server/src/testing/fixtures';
+import { boundRequests } from '@/test/cloudRequests';
 import type { CloudConnection } from './connection';
 import { confirmMigration, installDesktopLibrarySync } from './migrationManifest';
 
@@ -84,8 +85,9 @@ async function pair(capabilities: string[], soul?: string) {
   let connected = true;
   let changed = () => {};
   let received: (event: { type: string }) => void = () => {};
+  const getSnapshot = () => ({ server, status: connected ? 'connected' : 'offline', revision: 1, dataEpoch: hello.dataEpoch });
   const connection = {
-    call, getSnapshot: () => ({ server, status: connected ? 'connected' : 'offline', revision: 1 }),
+    getSnapshot, ...boundRequests(getSnapshot, call),
     connectionClock: () => connected ? { hello, correction: 0 } : null,
     subscribe: (listener: () => void) => { changed = listener; return () => {}; },
     onEvent: (listener: typeof received) => { received = listener; return () => {}; },

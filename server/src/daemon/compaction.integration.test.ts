@@ -6,7 +6,8 @@ import { RpcErrorCode } from '@abu/protocol';
 import { resetGoalDriverForTest } from '@/core/goal/goalDriver';
 import { buildWorker } from '../../../scripts/build-worker.mjs';
 import { MethodRouter } from '../link/session';
-import { getSetting } from '../store/settings';
+import { CloudDataChangedError } from '@/core/cloud/client';
+import { getSetting, setSetting } from '../store/settings';
 import type { ModelAnswer, ModelCall } from '../worker/testing/fakeModelServer';
 import { registerRunMethods } from './runs';
 import { openFileSession, type FileSession } from './testing/fileServer';
@@ -58,9 +59,7 @@ describe('tasks.compact', () => {
   }
 
   const send = (message: string) => session.client.call('tasks.send', { conversationId: 'a', message, clientRequestId: randomUUID() });
-  const compact = (overrides: Partial<{ dataEpoch: string; clientRequestId: string }> = {}) => session.client.call('tasks.compact', {
-    conversationId: 'a', dataEpoch: getSetting(fixture.store, 'dataEpoch')!, clientRequestId: randomUUID(), ...overrides,
-  });
+  const compact = (clientRequestId = randomUUID()) => session.client.call('tasks.compact', { conversationId: 'a', clientRequestId });
   const ended = (runId: string) => until(fixture, () => endedRun(fixture.published, 'a') === runId);
   const listed = async () => (await session.client.call('conversations.list', {})).items.find(item => item.id === 'a')!;
   const dividers = () => fixture.published.filter(event => event.type === 'conversation.lines')
@@ -121,10 +120,13 @@ describe('tasks.compact', () => {
     const held = heldAnswer();
     await open(() => held.promise);
     await talk('FIRST_QUESTION', 'SECOND_QUESTION');
-    await expect(compact({ dataEpoch: 'another-epoch' })).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+    const epoch = getSetting(fixture.store, 'dataEpoch')!;
+    setSetting(fixture.store, 'dataEpoch', 'another-epoch');
+    await expect(compact()).rejects.toBeInstanceOf(CloudDataChangedError);
+    setSetting(fixture.store, 'dataEpoch', epoch);
     const clientRequestId = randomUUID();
-    const { runId } = await compact({ clientRequestId });
-    expect(await compact({ clientRequestId })).toEqual({ runId });
+    const { runId } = await compact(clientRequestId);
+    expect(await compact(clientRequestId)).toEqual({ runId });
     await expect(compact()).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
     held.release('SUMMARY_MARKER');
     await ended(runId);

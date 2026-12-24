@@ -58,10 +58,14 @@ const packetFiles = () => ({
 });
 vi.mock('./connection', () => ({ cloudConnection: {
   prepareRuns: async () => {},
-  call: env.call, getSnapshot: () => ({ status: env.status, revision: env.revision, server: { deviceId: 'office', serverId: env.serverId } }),
+  getSnapshot: () => ({ status: env.status, revision: env.revision, server: { deviceId: 'office', serverId: env.serverId }, dataEpoch: env.dataEpoch }),
   connectionClock: () => env.status === 'connected' ? { hello: { dataEpoch: env.dataEpoch }, correction: 0 } : null,
-  prepareCall: (method: string, params: unknown) => ({
-    line: JSON.stringify({ jsonrpc: '2.0', id: 9, method, params }) + '\n', send: () => env.call(method, params),
+  currentLine: () => ({ serverId: env.serverId, deviceId: 'office', dataEpoch: env.dataEpoch }),
+  on: ({ dataEpoch }: { dataEpoch: string }) => ({
+    call: env.call,
+    prepareCall: (method: string, params: unknown) => ({
+      line: JSON.stringify({ jsonrpc: '2.0', id: 9, method, dataEpoch, params }) + '\n', send: () => env.call(method, params),
+    }),
   }),
 } }));
 vi.mock('@/core/agent/agentLoopRunner', () => ({
@@ -564,7 +568,7 @@ it('runs the transferred input and armed goal while earlier stopped inputs stay 
 it('writes the changed files back into the folder the conversation came from when it moves back', async () => {
   const requestId = readyFixture.params.payload.requestId;
   useChatStore.setState({ conversationIndex: { notes: { ...env.meta, readOnly: true, workspacePath: NOTES_FOLDER } } });
-  useHandoffStore.setState({ incoming: { notes: { serverId: 'server', deviceId: 'office', requestId } } });
+  useHandoffStore.setState({ incoming: { notes: { serverId: 'server', deviceId: 'office', dataEpoch: 'epoch-1', requestId } } });
   const host = installWriteBackHost(new Set([NOTES_FOLDER]), { root: NOTES_FOLDER });
   answerMoveBack('notes');
   await receiveHandoffReady(readyToMoveBack('notes', requestId));
@@ -580,7 +584,7 @@ it('writes the changed files back into the folder the conversation came from whe
 it('asks where to put the files when the original folder is gone, waits through a cancelled choice and writes into the folder picked', async () => {
   const requestId = readyFixture.params.payload.requestId;
   useChatStore.setState({ conversationIndex: { notes: { ...env.meta, readOnly: true, workspacePath: NOTES_FOLDER } } });
-  useHandoffStore.setState({ incoming: { notes: { serverId: 'server', deviceId: 'office', requestId } } });
+  useHandoffStore.setState({ incoming: { notes: { serverId: 'server', deviceId: 'office', dataEpoch: 'epoch-1', requestId } } });
   const picked = '/Users/demo/new place';
   const host = installWriteBackHost(new Set([picked]), { root: NOTES_FOLDER }, [null, picked]);
   answerMoveBack('notes');
@@ -880,11 +884,11 @@ it('leaves the read-only copy of a conversation the server lists as deleted to t
   const afterwards = Promise.withResolvers<void>();
   const stopped = vi.fn(() => afterwards.promise);
   const link = {
-    call: (() => new Promise(() => {})) as never,
-    getSnapshot: () => ({ status: 'connected' as const, server: { serverId: 'server', deviceId: 'office' } as never, revision: 1 }),
+    on: () => ({ call: (() => new Promise(() => {})) as never, prepareCall: undefined as never }),
+    getSnapshot: () => ({ status: 'connected' as const, server: { serverId: 'server', deviceId: 'office' } as never, revision: 1, dataEpoch: env.dataEpoch }),
     subscribe: () => () => {},
   };
-  const outcome = deleteCloudConversation('moved', link, stopped);
+  const outcome = deleteCloudConversation('moved', { serverId: 'server', deviceId: 'office', dataEpoch: env.dataEpoch }, stopped, link);
 
   await resumePendingHandoffs();
 
@@ -1479,9 +1483,10 @@ describe('the conversations the server started, as each connection shows them', 
       });
       const watchConnection = {
         subscribe: () => () => {}, onEvent: () => () => {}, start: async () => {}, connect: async () => {},
-        getSnapshot: () => ({ status: 'connected', revision: 1, server: { ...computer, serverName: 'Server', serverEndpointId: 'endpoint' } }),
+        getSnapshot: () => ({ status: 'connected', revision: 1, server: { ...computer, serverName: 'Server', serverEndpointId: 'endpoint' },
+          dataEpoch: env.dataEpoch }),
         connectionClock: () => ({ hello: { dataEpoch: env.dataEpoch }, correction: 0 }),
-        call: watched,
+        on: () => ({ call: watched }),
       } as never;
 
       const showing = showServerConversations(session);
@@ -1528,7 +1533,7 @@ it('says a move back the server could not prepare did not happen, keeps the serv
   vi.useFakeTimers();
   const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
   const requestId = readyFixture.params.payload.requestId;
-  useHandoffStore.setState({ incoming: { notes: { serverId: 'server', deviceId: 'office', requestId } } });
+  useHandoffStore.setState({ incoming: { notes: { serverId: 'server', deviceId: 'office', dataEpoch: 'epoch-1', requestId } } });
   env.call.mockResolvedValueOnce({ items: [{ conversationId: 'notes', requestId, state: 'failed', message: 'EIO: i/o error, read' }], nextAfter: null });
   await resumePendingHandoffs();
   const toasts = useToastStore.getState().toasts;
@@ -1543,7 +1548,7 @@ it('says a move back the server could not prepare did not happen, keeps the serv
 it('shows the disk-space notice and cancels the matching pending move', async () => {
   vi.useFakeTimers();
   const requestId = readyFixture.params.payload.requestId;
-  useHandoffStore.setState({ incoming: { notes: { serverId: 'server', deviceId: 'office', requestId } } });
+  useHandoffStore.setState({ incoming: { notes: { serverId: 'server', deviceId: 'office', dataEpoch: 'epoch-1', requestId } } });
   env.call.mockResolvedValueOnce({ items: [{ conversationId: 'notes', requestId, state: 'diskFull' }], nextAfter: null });
   await resumePendingHandoffs();
   const toast = useToastStore.getState().toasts.find(item => item.title === getI18n().diagnostic.errMap.permDiskFull);
@@ -1932,7 +1937,7 @@ it('accepts exactly 16 MiB with the request ID that will be sent', async () => {
   env.readConversationFiles.mockResolvedValue(files);
   await handoffToCloud('notes');
   const [, params] = env.call.mock.calls.find(([method]) => method === 'handoff.toCloud')!;
-  const bytes = Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'handoff.toCloud', params }) + '\n');
+  const bytes = Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'handoff.toCloud', dataEpoch: env.dataEpoch, params }) + '\n');
   files['messages.jsonl'] = 'x'.repeat(16 * 1024 ** 2 - bytes);
   useChatStore.setState({ conversationIndex: { notes: env.meta } });
   await handoffToCloud('notes');
@@ -1943,7 +1948,7 @@ it('accepts exactly 16 MiB with the request ID that will be sent', async () => {
 
 it('resumes an acknowledged local installation while the server is offline', async () => {
   const requestId = 'local';
-  useHandoffStore.setState({ incoming: { notes: { serverId: 'server', deviceId: 'office', requestId } } });
+  useHandoffStore.setState({ incoming: { notes: { serverId: 'server', deviceId: 'office', dataEpoch: 'epoch-1', requestId } } });
   env.dispatch.mockRejectedValueOnce(new Error('Renderer exited'));
   await expect(receiveHandoffReady({ ...readyFixture.params.payload, conversationId: 'notes', deviceId: 'office', requestId, changes: [],
     package: { ...readyFixture.params.payload.package, files: packetFiles() } })).rejects.toThrow('Renderer exited');

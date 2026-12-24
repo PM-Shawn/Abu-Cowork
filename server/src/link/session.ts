@@ -382,7 +382,7 @@ export class Session {
       else response.reject(new RpcFailure(RpcErrorCode.invalidParams, 'This step needs the original computer'));
     }, 60_000);
     try {
-      const line = encodeLine({ jsonrpc: '2.0', id, method, params: methods[method].params.parse(params) as never });
+      const line = encodeLine({ jsonrpc: '2.0', id, method, dataEpoch: this.dataEpoch(), params: methods[method].params.parse(params) as never });
       void this.write(line).then(undefined, response.reject);
       const result = await response.promise;
       return methods[method].result.parse(result) as Result<M>;
@@ -540,7 +540,7 @@ export class Session {
     const { id, method } = message;
     const deferred: Array<() => void> = [];
     try {
-      const pending = this.dispatch(method, message.params ?? {}, deferred, finishActivity);
+      const pending = this.dispatch(method, message.dataEpoch, message.params ?? {}, deferred, finishActivity);
       // A watch joins synchronously, before its snapshot or the writer can wait.
       const viewer = method === 'conversations.watch' ? this.viewing : undefined;
       const result = await pending;
@@ -562,9 +562,24 @@ export class Session {
     for (const work of deferred) work();
   }
 
-  private async dispatch(method: string, rawParams: Record<string, unknown>, deferred: Array<() => void>, finishActivity: () => void): Promise<unknown> {
+  /** The data this server holds now; a restored backup gives it another one. */
+  private dataEpoch(): string {
+    const dataEpoch = getSetting(this.deps.store, 'dataEpoch');
+    if (dataEpoch === undefined) throw new Error('Server identity has no dataEpoch');
+    return dataEpoch;
+  }
+
+  /** Refuses a request about other data than the server holds. No receipt keeps the refusal. */
+  private requireDataEpoch(requested: string): void {
+    if (requested !== this.dataEpoch()) throw new RetryableRpcFailure(RpcErrorCode.dataEpochChanged, 'The server holds other data now');
+  }
+
+  private async dispatch(method: string, dataEpoch: string | undefined, rawParams: Record<string, unknown>, deferred: Array<() => void>,
+    finishActivity: () => void): Promise<unknown> {
     if (method === 'session.hello') return this.hello(rawParams);
     if (!this.greeted) throw new RpcFailure(RpcErrorCode.helloRequired, 'Send session.hello first');
+    if (dataEpoch === undefined) throw new RpcFailure(RpcErrorCode.invalidRequest, 'The request names no dataEpoch');
+    this.requireDataEpoch(dataEpoch);
     if (method === 'events.subscribe') return this.subscribe(rawParams, deferred);
     const handler = this.deps.router.get(method);
     const durable = this.deps.router.durableHandler(method);
@@ -572,12 +587,14 @@ export class Session {
     if (!handler && !durable && !forward) throw new RpcFailure(RpcErrorCode.methodNotFound, `${method} is not available on this server`);
     const schemas = methods[method as RpcMethod];
     const params = schemas.params.parse(rawParams) as Record<string, unknown>;
+    /** The device, while it is paired and the server holds the data of the request. */
     const currentDevice = () => {
       const device = getDevice(this.deps.store, this.device.deviceId);
       if (!device) {
         this.close(CloseCode.removed, 'device removed');
         throw new RpcFailure(RpcErrorCode.invalidRequest, 'This device was removed');
       }
+      this.requireDataEpoch(dataEpoch);
       return device;
     };
     const finishPrepared: Array<() => void> = [];
@@ -607,7 +624,7 @@ export class Session {
     try {
       result = prepare ? await this.deps.idempotency.runPrepared(context.device.deviceId, method, params, async () => {
         context.prepared = await prepare(params as never, context);
-        // The device can be removed while the preparation waits.
+        // The device can be removed and the data replaced while the preparation waits.
         context.device = currentDevice();
       }, invoke) : await this.deps.idempotency.run(context.device.deviceId, method, params, invoke);
     } finally {
@@ -624,8 +641,6 @@ export class Session {
     }
     this.greeted = checkCompatibility(params, this.deps.versions) === 'ok';
     if (this.greeted) recordDeviceSeen(this.deps.store, this.device.deviceId, params.platform, params.appVersion, params.protocolVersion);
-    const dataEpoch = getSetting(this.deps.store, 'dataEpoch');
-    if (dataEpoch === undefined) throw new Error('Server identity has no dataEpoch');
     return methods['session.hello'].result.parse({
       serverId: this.deps.identity.serverId,
       serverVersion: this.deps.versions.serverVersion,
@@ -633,7 +648,7 @@ export class Session {
       minClientProtocol: this.deps.versions.minClientProtocol,
       capabilities: [...this.deps.versions.capabilities],
       serverTime: this.deps.store.now(),
-      dataEpoch,
+      dataEpoch: this.dataEpoch(),
     });
   }
 

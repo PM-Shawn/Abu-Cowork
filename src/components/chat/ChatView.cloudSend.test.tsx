@@ -14,6 +14,7 @@ import CloudNeedsActionSection from '@/components/cloud/CloudNeedsActionSection'
 import { runAgentLoopDispatched } from '@/core/agent/agentLoopRunner';
 import { clearInputQueue, getQueuedInputs } from '@/core/agent/userInputQueue';
 import { scriptedConnection, scriptedServer } from '@/test/cloudLink';
+import { fakeRequests } from '@/test/cloudRequests';
 import * as managed from '@/core/llm/managedProviderRefresh';
 import { CloudDisconnectedError, CloudRpcError } from '@/core/cloud/client';
 import { cloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
@@ -101,6 +102,7 @@ vi.mock('@/core/session/conversationFsRenderer', async original => ({
 vi.mock('./ScenarioGuide', () => ({ default: () => null }));
 
 const SERVER = { deviceId: 'd1', serverId: 's1', serverName: '我的服务器', serverEndpointId: 'e1' };
+const LINE = { serverId: SERVER.serverId, deviceId: SERVER.deviceId, dataEpoch: 'epoch-1' };
 const IMAGE = { id: 'img-1', data: 'aGVsbG8=', mediaType: 'image/png' as const };
 const FILE = { id: 'f-1', path: '/Users/demo/Desktop/sales.xlsx', name: 'sales.xlsx' };
 const REPORT_TEAM: Team = { id: 'reports', name: '周报团', leaderRoleId: 'role-lead', memberRoleIds: ['role-lead', 'role-reader'], createdAt: 1 };
@@ -140,6 +142,7 @@ function installHost(database?: ReturnType<typeof pendingDatabase>) {
 describe('ChatView cloud sends', () => {
   const language = getLanguageSetting();
   let call: ReturnType<typeof vi.fn>;
+  let requests: ReturnType<typeof fakeRequests>;
 
   beforeEach(() => {
     vi.mocked(runAgentLoopDispatched).mockReset();
@@ -157,8 +160,13 @@ describe('ChatView cloud sends', () => {
     useToastStore.setState(useToastStore.getInitialState(), true);
     useCloudTaskStore.setState({ links: {}, conversations: {}, goals: {}, sends: {}, followUps: {}, uploadRequests: {}, cloudFolders: [], runHistory: {} });
     useRunLocationStore.setState({ lastRunLocation: 'cloud' });
-    const snapshot: CloudSnapshot = { status: 'connected', server: SERVER, revision: 1 };
+    const snapshot: CloudSnapshot = { status: 'connected', server: SERVER, revision: 1, dataEpoch: 'epoch-1' };
     vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue(snapshot);
+    // The greeting the snapshot comes from names the same data.
+    vi.spyOn(cloudConnection, 'connectionClock').mockImplementation(() => {
+      const { status, dataEpoch } = cloudConnection.getSnapshot();
+      return status === 'connected' ? { hello: { capabilities: [], dataEpoch }, correction: 0 } as never : null;
+    });
     vi.spyOn(cloudConnection, 'subscribe').mockReturnValue(() => {});
     vi.spyOn(cloudConnection, 'start').mockResolvedValue(undefined);
     call = vi.fn(async (method: string) => {
@@ -166,7 +174,8 @@ describe('ChatView cloud sends', () => {
       if (method === 'teams.sync') return { lastPlans: [] };
       throw new Error(`unexpected ${method}`);
     });
-    vi.spyOn(cloudConnection, 'call').mockImplementation(call as never);
+    requests = fakeRequests();
+    requests.call.mockImplementation(call as never);
   });
 
   afterEach(() => {
@@ -817,11 +826,11 @@ describe('ChatView cloud sends', () => {
       useSettingsStore.setState(state => ({
         providers: state.providers.map(provider => ({ ...provider, source: 'managed' as const })),
       }));
-      vi.spyOn(cloudConnection, 'connectionClock').mockReturnValue({ hello: { capabilities: ['liveOutput'], dataEpoch: 'e' } } as never);
+      vi.spyOn(cloudConnection, 'connectionClock').mockReturnValue({ hello: { capabilities: ['liveOutput'], dataEpoch: 'epoch-1' } } as never);
       const output = { conversationId: remote.id, runId: 'r', attemptId: 'a', number: 0, frames: [] };
       call.mockImplementation(async method => method === 'conversations.watch' ? { output }
         : method === 'conversations.unwatch' ? { ok: true } : serveConversation(method));
-      await openRemote(remote, 'e');
+      await openRemote(remote, 'epoch-1');
       expect(useChatStore.getState().conversations.remote.status).toBe('running');
       refresh.mockClear();
       await act(async () => {
@@ -832,11 +841,11 @@ describe('ChatView cloud sends', () => {
     });
 
     it('leaves the turns of a conversation ended while the server compacts it', async () => {
-      vi.spyOn(cloudConnection, 'connectionClock').mockReturnValue({ hello: { capabilities: ['liveOutput'], dataEpoch: 'e' } } as never);
+      vi.spyOn(cloudConnection, 'connectionClock').mockReturnValue({ hello: { capabilities: ['liveOutput'], dataEpoch: 'epoch-1' } } as never);
       const output = { conversationId: remote.id, runId: 'r', attemptId: 'a', number: 0, frames: [] };
       call.mockImplementation(async method => method === 'conversations.watch' ? { output }
         : method === 'conversations.unwatch' ? { ok: true } : serveConversation(method));
-      await openRemote({ ...remote, runId: 'r', compaction: { runId: 'r', state: 'running' } }, 'e');
+      await openRemote({ ...remote, runId: 'r', compaction: { runId: 'r', state: 'running' } }, 'epoch-1');
       expect(screen.getAllByText(getI18n().chat.compressingContext).length).toBeGreaterThan(0);
       expect(call).toHaveBeenCalledWith('conversations.read', expect.anything());
       expect(call).not.toHaveBeenCalledWith('conversations.watch', expect.anything());
@@ -862,7 +871,7 @@ describe('ChatView cloud sends', () => {
       });
       await connection.start();
       vi.spyOn(cloudConnection, 'connectionClock').mockReturnValue({ hello: { capabilities: ['liveOutput'], dataEpoch: 'epoch-1' } } as never);
-      vi.mocked(cloudConnection.call).mockImplementation(connection.call);
+      requests.on.mockImplementation(line => connection.on(line));
       vi.spyOn(cloudConnection, 'stopViewedTask').mockImplementation(connection.stopViewedTask.bind(connection));
       const id = local ? handedOffConversation(item.id) : item.id;
       try {
@@ -885,7 +894,7 @@ describe('ChatView cloud sends', () => {
           expect(screen.getByRole('button', { name: getI18n().queueStrip.resume })).toBeVisible();
         } else {
           await act(async () => fireEvent.click(screen.getByRole('button', { name: getI18n().queueStrip.resume })));
-          expect(server.sent('tasks.queue')).toMatchObject([{ conversationId: item.id, dataEpoch: 'epoch-1', change: { action: 'restore', inputs: queuedInputs.slice(1) } }]);
+          expect(server.sent('tasks.queue')).toMatchObject([{ conversationId: item.id, change: { action: 'restore', inputs: queuedInputs.slice(1) } }]);
           expect(getQueuedInputs(id)).toEqual([]);
         }
       } finally {
@@ -901,13 +910,13 @@ describe('ChatView cloud sends', () => {
         listeners.add(listener);
         return () => { listeners.delete(listener); };
       });
-      vi.spyOn(cloudConnection, 'connectionClock').mockReturnValue({ hello: { capabilities: ['liveOutput'], dataEpoch: 'e' } } as never);
+      vi.spyOn(cloudConnection, 'connectionClock').mockReturnValue({ hello: { capabilities: ['liveOutput'], dataEpoch: 'epoch-1' } } as never);
       const stop = vi.spyOn(cloudConnection, 'stopViewedTask').mockResolvedValue({ ok: true });
       const cancel = vi.spyOn(useChatStore.getState(), 'cancelStreaming');
       const output = { conversationId: remote.id, runId: 'r', attemptId: 'a', number: 0, frames: [] };
       call.mockImplementation(async method => method === 'conversations.watch' ? { output }
         : method === 'conversations.unwatch' ? { ok: true } : serveConversation(method));
-      await openRemote(remote, 'e');
+      await openRemote(remote, 'epoch-1');
       expect(call.mock.calls.map(([method]) => method).filter(method => method.startsWith('conversations.')))
         .toEqual(['conversations.read', 'conversations.watch']);
       const message = { id: 'a', loopId: 'r', timestamp: 2, content: 'Partial reply', isStreaming: true };
@@ -919,7 +928,7 @@ describe('ChatView cloud sends', () => {
       const exported = await transcriptForExport(useCloudTaskStore.getState().conversations.remote, new AbortController().signal);
       expect(exported?.messages).toBe(useChatStore.getState().conversations.remote.messages);
       fireEvent.click(screen.getByRole('button', { name: getI18n().chat.stop }));
-      expect(stop).toHaveBeenCalledWith(remote.id, expect.any(String));
+      expect(stop).toHaveBeenCalledWith(LINE, remote.id, expect.any(String));
       expect(cancel).not.toHaveBeenCalled();
     });
 
@@ -936,7 +945,7 @@ describe('ChatView cloud sends', () => {
       expect(row('Check the north', t.workspace.agentStatusRunning)).toBeVisible();
       expect(row('Check the south', t.workspace.agentStatusQueued)).toBeVisible();
       fireEvent.click(screen.getByRole('button', { name: t.batch.stopButton }));
-      expect(stop).toHaveBeenCalledWith(remote.id, expect.any(String));
+      expect(stop).toHaveBeenCalledWith(LINE, remote.id, expect.any(String));
       expect(cancel).not.toHaveBeenCalled();
     });
 
@@ -970,8 +979,9 @@ describe('ChatView cloud sends', () => {
         listeners.add(listener);
         return () => { listeners.delete(listener); };
       });
-      return async (status: 'offline' | 'connected', revision: number) => {
-        vi.mocked(cloudConnection.getSnapshot).mockReturnValue({ status, server: SERVER, revision });
+      // `null`: this computer has not been greeted since it started.
+      return async (status: 'offline' | 'connected', revision: number, dataEpoch: string | null = 'epoch-1') => {
+        vi.mocked(cloudConnection.getSnapshot).mockReturnValue({ status, server: SERVER, revision, dataEpoch: dataEpoch ?? undefined });
         await act(async () => { listeners.forEach((listener) => listener()); });
       };
     }
@@ -981,7 +991,7 @@ describe('ChatView cloud sends', () => {
     ] as const)('shows reconnecting in the one row of a reply under way: %s, 「%s」', async (status, content, lines) => {
       const change = watchConnection();
       sizeTranscript();
-      vi.mocked(cloudConnection.getSnapshot).mockReturnValue({ status: 'connected', server: SERVER, revision: 1 });
+      vi.mocked(cloudConnection.getSnapshot).mockReturnValue({ status: 'connected', server: SERVER, revision: 1, dataEpoch: 'epoch-1' });
       const messages = [{ ...FIRST, loopId: 'r' },
         { id: 'a', role: 'assistant' as const, content, timestamp: FIRST.timestamp + 1, loopId: 'r', isStreaming: status === 'running' }];
       call.mockImplementation(async method => method === 'conversations.read'
@@ -998,7 +1008,7 @@ describe('ChatView cloud sends', () => {
       ['running', '', false, 1], ['running', '写到一半', false, 0], ['running', '', true, 0], ['finished', '', false, 0],
     ] as const)('shows thinking for a saved reply that has just begun, before its live output: %s, 「%s」, ended %s', async (status, content, ended, lines) => {
       sizeTranscript();
-      vi.mocked(cloudConnection.getSnapshot).mockReturnValue({ status: 'connected', server: SERVER, revision: 1 });
+      vi.mocked(cloudConnection.getSnapshot).mockReturnValue({ status: 'connected', server: SERVER, revision: 1, dataEpoch: 'epoch-1' });
       const messages = [{ ...FIRST, loopId: 'r' },
         { id: 'a', role: 'assistant' as const, content, timestamp: FIRST.timestamp + 1, loopId: 'r', isStreaming: false, ...(ended && { streamEnded: true as const }) }];
       call.mockImplementation(async method => method === 'conversations.read'
@@ -1251,7 +1261,7 @@ describe('ChatView cloud sends', () => {
       });
       let outcome!: Promise<unknown>;
       const notices = await noticesWhenRemoved(() => {
-        outcome = deleteCloudConversation(remote.id);
+        outcome = deleteCloudConversation(remote.id, { serverId: SERVER.serverId, deviceId: SERVER.deviceId, dataEpoch: 'epoch-1' });
         useCloudTaskStore.getState().setConversations([], cloudConnection.getSnapshot());
       });
       answer({ ok: true });
@@ -1525,13 +1535,14 @@ describe('ChatView cloud sends', () => {
       act(() => useCloudTaskStore.getState().setConversations([item], cloudConnection.getSnapshot(), [], 'line'));
       await change('offline', 4);
       clock.mockReturnValue({ hello: { capabilities: [], dataEpoch: 'new' } } as never);
-      await change('connected', 5);
+      await change('connected', 5, 'new');
       expect(screen.queryByText(input.text)).toBeNull();
       act(() => useCloudTaskStore.getState().setConversations([item], cloudConnection.getSnapshot(), [], 'new'));
       await act(async () => fireEvent.click(resume()));
       expect(call.mock.calls.filter(([method]) => method === 'tasks.queue')).toEqual([['tasks.queue', {
-        conversationId: item.id, clientRequestId: expect.any(String), dataEpoch: 'new', change: { action: 'resume', inputIds: ['B'] },
+        conversationId: item.id, clientRequestId: expect.any(String), change: { action: 'resume', inputIds: ['B'] },
       }]]);
+      expect(requests.on).toHaveBeenLastCalledWith(expect.objectContaining({ serverId: SERVER.serverId, deviceId: SERVER.deviceId, dataEpoch: 'new' }));
     });
 
     it.each(['text', 'file'])('keeps a %s follow-up local until the restored conversation is listed', async mode => {
@@ -1548,7 +1559,7 @@ describe('ChatView cloud sends', () => {
       render(<ChatView />);
       await change('offline', 2);
       clock.mockReturnValue({ hello: { capabilities: [], dataEpoch: 'epoch-2' } } as never);
-      await change('connected', 3);
+      await change('connected', 3, 'epoch-2');
       await act(async () => fireEvent.click(screen.getByRole('button', { name: /发送/ })));
       expect.soft(call).not.toHaveBeenCalledWith('tasks.send', expect.anything());
       expect.soft(host).not.toHaveBeenCalledWith('file.describe', expect.anything());
@@ -1565,7 +1576,7 @@ describe('ChatView cloud sends', () => {
       const db = pendingDatabase();
       installHost(db);
       const change = watchConnection();
-      await change('offline', 1);
+      await change('offline', 1, null);
       useCloudTaskStore.setState({ listedUnder: undefined });
       const id = handedOffConversation('cloud-7');
       useCloudTaskStore.getState().link(id, 'cloud-7', SERVER.serverId);
@@ -1575,8 +1586,7 @@ describe('ChatView cloud sends', () => {
         await act(async () => fireEvent.click(screen.getByRole('button', { name: /发送/ })));
       };
       await send('P');
-      vi.spyOn(cloudConnection, 'connectionClock').mockReturnValue({ hello: { capabilities: [], dataEpoch: 'line' } } as never);
-      await change('connected', 2);
+      await change('connected', 2, 'line');
       await send('Q');
       db.restart();
       expect.soft(db.dispatch('ops.list', {})[0]).toMatchObject({ text: 'P', dataEpoch: undefined });
@@ -1616,7 +1626,7 @@ describe('ChatView cloud sends', () => {
     it('binds an unsent offline startup message on reconnect and retries it after reopening', async () => {
       sizeTranscript();
       const change = watchConnection();
-      await change('offline', 1);
+      await change('offline', 1, null);
       useCloudTaskStore.setState({ listedUnder: undefined });
       const id = handedOffConversation('cloud-7');
       useCloudTaskStore.getState().link(id, 'cloud-7', SERVER.serverId);
@@ -1631,7 +1641,7 @@ describe('ChatView cloud sends', () => {
       expect(screen.getByRole('button', { name: '重试' })).toBeVisible();
       const [messageId] = Object.keys(useCloudTaskStore.getState().followUps[id]);
       page.unmount();
-      await change('connected', 2);
+      await change('connected', 2, 'line');
       useCloudTaskStore.getState().setConversations([{ ...remote, id: 'cloud-7', status: 'finished' }], cloudConnection.getSnapshot(), [], 'line');
       await act(async () => { render(<ChatView />); });
       expect(screen.getByRole('button', { name: '重试' }).closest('[data-message-id]')).toHaveTextContent('Offline B');
@@ -1650,7 +1660,7 @@ describe('ChatView cloud sends', () => {
       expect(screen.getByText('下一步加入')).toBeVisible();
       for (const [label, action] of [['任务结束后再发', 'defer'], ['取消排队', 'cancel']]) {
         await act(async () => fireEvent.click(screen.getByRole('button', { name: label })));
-        expect(call).toHaveBeenCalledWith('tasks.queue', { conversationId: id, dataEpoch: 'epoch-1', clientRequestId: expect.any(String), change: { action, inputId: 'input' } });
+        expect(call).toHaveBeenCalledWith('tasks.queue', { conversationId: id, clientRequestId: expect.any(String), change: { action, inputId: 'input' } });
       }
       expect(getQueuedInputs(id)).toEqual([]);
     });
@@ -1830,7 +1840,7 @@ describe('ChatView cloud sends', () => {
         await act(async () => { fireEvent.click(screen.getByRole('button', { name: /发送/ })); });
         await waitFor(() => expect(call).toHaveBeenCalledWith('tasks.send', expect.objectContaining({ conversationId: id, message: '接着整理' })));
         const methods = call.mock.calls.map(([method]) => method);
-        expect(call).toHaveBeenCalledWith('tasks.configure', { conversationId: id, dataEpoch: 'epoch-1', clientRequestId: expect.any(String), teamId: 'reports' });
+        expect(call).toHaveBeenCalledWith('tasks.configure', { conversationId: id,clientRequestId: expect.any(String), teamId: 'reports' });
         expect(methods.indexOf('tasks.configure')).toBeLessThan(methods.indexOf('tasks.send'));
       });
 
@@ -1868,7 +1878,7 @@ describe('ChatView cloud sends', () => {
         expect(chip).toHaveAttribute('aria-disabled', 'true');
         await act(async () => { fireEvent.click(chip); });
         expect(call.mock.calls.filter(([method]) => method === 'tasks.configure')).toEqual([
-          ['tasks.configure', { conversationId: id, dataEpoch: 'epoch-1', clientRequestId: expect.any(String), teamId: null }],
+          ['tasks.configure', { conversationId: id,clientRequestId: expect.any(String), teamId: null }],
         ]);
         await act(async () => { answer({ ok: true }); });
         expect(chip).not.toHaveAttribute('aria-disabled');
@@ -1963,7 +1973,7 @@ describe('ChatView cloud sends', () => {
       render(<ChatView />);
       pressSend();
       await waitFor(() => expect(call).toHaveBeenCalledWith('tasks.compact', {
-        conversationId: 'cloud-1', dataEpoch: 'epoch-1', clientRequestId: expect.any(String),
+        conversationId: 'cloud-1', clientRequestId: expect.any(String),
       }));
       compaction('running');
       expect(screen.getAllByText(getI18n().chat.compressingContext).length).toBeGreaterThan(0);
@@ -2032,7 +2042,7 @@ describe('ChatView cloud sends', () => {
       useCloudTaskStore.getState().link(convId, 'cloud-1', SERVER.serverId);
       useCloudTaskStore.getState().setConversations([{
         id: 'cloud-1', title: '合同', location: 'cloud', locationCurrent: true, status: 'running', updatedAt: 1_796_860_800_000, contentRevision: 1, ...(goal ? { goal } : {}),
-      }]);
+      }], cloudConnection.getSnapshot(), [], LINE.dataEpoch);
       if (draft) writeComposerDraft(getComposerDraftKey(convId), { text: draft, images: [], files: [], references: [], selectedSkill: null, selectedAgent: null });
       return convId;
     }

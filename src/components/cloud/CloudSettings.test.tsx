@@ -9,6 +9,7 @@ import { getI18n, setLanguage } from '@/i18n';
 import { CloudConnection, type BrowserLoginItem, type CloudSnapshot, type DeviceItem } from '@/core/cloud/connection';
 import { createBackupKey } from '@/core/cloud/backupKey';
 import { CloudHostError } from '@/core/cloud/bridge';
+import type { DataLine } from '@/core/cloud/dataLine';
 import { useRemoteControlStore } from '@/core/cloud/remoteControl';
 import { closeCloudTakeover } from '@/core/cloud/takeover';
 import { CloudConnectionContext } from '@/hooks/useCloudConnection';
@@ -19,6 +20,7 @@ import storage from '../../../protocol/fixtures/v1/storage.usage.response.json';
 import settings from '../../../protocol/fixtures/v1/settings.get.response.json';
 import CloudSettings from './CloudSettings';
 import { installBackupKeyWorker } from '@/test/backupKeyWorker';
+import { boundRequests } from '@/test/cloudRequests';
 
 installBackupKeyWorker();
 
@@ -337,7 +339,7 @@ describe('CloudSettings', () => {
     await act(async () => {
       fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: '清除' }));
     });
-    expect(connection.deleteBrowserLogin).toHaveBeenCalledWith('shop.example');
+    expect(connection.deleteBrowserLogin).toHaveBeenCalledWith(LINE, 'shop.example');
     expect(section.getByText('shop.example')).toBeVisible();
     expect(section.getByText(/显示的是上次读取的内容/)).toBeVisible();
     const actions = section.getAllByRole('button', { name: /^(清除|重新登录)$/ });
@@ -371,6 +373,7 @@ describe('CloudSettings', () => {
 });
 
 const T = 1_796_860_800_000;
+const LINE: DataLine = { serverId: 'server-1', deviceId: 'office', dataEpoch: 'epoch-1' };
 
 function createConnection(initialLogins: BrowserLoginItem[]) {
   let logins = initialLogins;
@@ -386,10 +389,22 @@ function createConnection(initialLogins: BrowserLoginItem[]) {
       serverEndpointId: 'ep-1',
     },
     revision: 1,
+    dataEpoch: LINE.dataEpoch,
   };
+  const getSnapshot = vi.fn(() => snapshot);
+  const call = vi.fn(async (method: string) => {
+    const replies: Record<string, unknown> = {
+      'settings.get': settings.result,
+      'storage.usage': storage.result,
+      'update.status': { state: 'idle' },
+      'cloudFolders.list': { items: [] },
+    };
+    if (!(method in replies)) throw new Error(method);
+    return replies[method];
+  });
   return {
     subscribe: vi.fn((_listener: () => void) => () => {}),
-    getSnapshot: vi.fn(() => snapshot),
+    getSnapshot,
     start: vi.fn(async () => {}),
     connect: vi.fn(async () => {}),
     listDevices: vi.fn(async () => devices),
@@ -398,18 +413,10 @@ function createConnection(initialLogins: BrowserLoginItem[]) {
     removeOtherDevices: vi.fn(async () => {}),
     // The server management and cloud folders sections of the same page read these.
     onEvent: vi.fn(() => () => {}),
-    call: vi.fn(async (method: string) => {
-      const replies: Record<string, unknown> = {
-        'settings.get': settings.result,
-        'storage.usage': storage.result,
-        'update.status': { state: 'idle' },
-        'cloudFolders.list': { items: [] },
-      };
-      if (!(method in replies)) throw new Error(method);
-      return replies[method];
-    }),
+    call,
+    ...boundRequests(getSnapshot, call),
     listBrowserLogins: vi.fn(async () => logins),
-    deleteBrowserLogin: vi.fn(async (site: string) => {
+    deleteBrowserLogin: vi.fn(async (_line: DataLine, site: string) => {
       logins = logins.filter((item) => item.site !== site);
     }),
     // 「重新登录」: the server saves the new sign-in to the site's entry when the person presses 「完成了」.
@@ -491,7 +498,7 @@ describe('CloudSettings saved browser logins', () => {
     passSettleInterval();
     fireEvent.click(within(question).getByRole('button', { name: '清除' }));
 
-    await waitFor(() => expect(connection.deleteBrowserLogin).toHaveBeenCalledWith('shop.example'));
+    await waitFor(() => expect(connection.deleteBrowserLogin).toHaveBeenCalledWith(LINE, 'shop.example'));
     await waitFor(() => expect(within(table).queryByText('shop.example')).toBeNull());
     expect(within(table).getByText('bank.example')).toBeInTheDocument();
   });
@@ -587,14 +594,14 @@ describe('CloudSettings saved browser logins', () => {
       ]);
       const { table, window } = await openRelogin(connection);
       expect(connection.openBrowserRelogin).toHaveBeenCalledTimes(1);
-      expect(connection.openBrowserRelogin).toHaveBeenCalledWith('bank.example');
+      expect(connection.openBrowserRelogin).toHaveBeenCalledWith(LINE, 'bank.example');
       expect(within(window).getByTestId('takeover-origin')).toHaveTextContent(/^https:\/\/www\.bank\.example$/);
       // The settings page stays under the window.
       expect(screen.getByTestId('cloud-settings')).toBeInTheDocument();
       expect(connection.listBrowserLogins).toHaveBeenCalledTimes(1);
 
       fireEvent.click(within(window).getByRole('button', { name: '完成了' }));
-      await waitFor(() => expect(connection.completeBrowserRelogin).toHaveBeenCalledWith('relogin-1'));
+      await waitFor(() => expect(connection.completeBrowserRelogin).toHaveBeenCalledWith(LINE, 'relogin-1'));
       await waitFor(() => expect(connection.listBrowserLogins).toHaveBeenCalledTimes(2));
       await waitFor(() => expect(within(table).queryByText('已失效，需要重新登录')).toBeNull());
       const row = within(table).getByText('bank.example').closest('tr')!;
@@ -648,7 +655,7 @@ describe('CloudSettings saved browser logins', () => {
       const { table } = await openRelogin(connection);
 
       act(() => closeCloudTakeover());
-      await waitFor(() => expect(connection.cancelBrowserTakeover).toHaveBeenCalledWith('relogin-1'));
+      await waitFor(() => expect(connection.cancelBrowserTakeover).toHaveBeenCalledWith(LINE, 'relogin-1'));
       await waitFor(() => expect(connection.listBrowserLogins).toHaveBeenCalledTimes(2));
       expect(connection.completeBrowserRelogin).not.toHaveBeenCalled();
       const row = within(table).getByText('bank.example').closest('tr')!;

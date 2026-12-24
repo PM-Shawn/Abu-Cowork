@@ -21,10 +21,13 @@ const env = vi.hoisted(() => ({
   index: {} as Record<string, unknown>,
 }));
 vi.mock('./connection', () => ({ cloudConnection: {
-  call: env.call, prepareRuns: env.prepareRuns,
-  getSnapshot: () => ({ status: 'connected', revision: 1, server: { deviceId: 'office', serverId: 'server' } }),
+  prepareRuns: env.prepareRuns,
+  getSnapshot: () => ({ status: 'connected', revision: 1, server: { deviceId: 'office', serverId: 'server' }, dataEpoch: 'epoch-1' }),
   connectionClock: () => ({ hello: { dataEpoch: 'epoch-1', capabilities: ['teams'] }, correction: 0 }),
-  prepareCall: (method: string, params: unknown) => ({ line: JSON.stringify({ method, params }) + '\n', send: () => env.call(method, params) }),
+  on: () => ({
+    call: env.call,
+    prepareCall: (method: string, params: unknown) => ({ line: JSON.stringify({ method, params }) + '\n', send: () => env.call(method, params) }),
+  }),
 } }));
 vi.mock('@/core/agent/agentLoopRunner', () => ({ findHandoffRunSessions: () => [], runAgentLoopDispatched: vi.fn(async () => ({ reason: 'completed' })) }));
 vi.mock('@/core/session/conversationStorage', async original => ({

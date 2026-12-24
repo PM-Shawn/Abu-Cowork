@@ -6,6 +6,7 @@ import { DesignSystemProvider } from '@/components/ds/provider';
 import { closeCloudTakeover, getCloudTakeoverState } from '@/core/cloud/takeover';
 import { getI18n, setLanguage } from '@/i18n';
 import { cloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
+import { fakeRequests } from '@/test/cloudRequests';
 import { useChatStore } from '@/stores/chatStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useScheduleStore } from '@/stores/scheduleStore';
@@ -78,7 +79,7 @@ describe('ConversationLocationBadge', () => {
 });
 
 /** This computer is paired with the server its cloud task is on. */
-const PAIRED: CloudSnapshot = { status: 'connected', revision: 1, server: { serverId: 's', deviceId: 'd', serverName: 'S', serverEndpointId: 'ep' } };
+const PAIRED: CloudSnapshot = { status: 'connected', revision: 1, dataEpoch: 'epoch-1', server: { serverId: 's', deviceId: 'd', serverName: 'S', serverEndpointId: 'ep' } };
 
 describe('CloudTaskStatus', () => {
   beforeEach(() => {
@@ -488,9 +489,10 @@ describe('CloudTaskStatus', () => {
     });
     vi.stubGlobal('__ABU_SHELL__', { cloud: host });
     const snapshot = vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue({
-      status: 'connected', revision: 1, server: { serverId: 's', deviceId: 'd', serverName: 'S', serverEndpointId: 'ep' },
+      status: 'connected', revision: 1, dataEpoch: 'epoch-1', server: { serverId: 's', deviceId: 'd', serverName: 'S', serverEndpointId: 'ep' },
     });
-    const abort = vi.spyOn(cloudConnection, 'call').mockResolvedValue({ ok: true });
+    const { call: abort, on } = fakeRequests();
+    abort.mockResolvedValue({ ok: true });
     try {
       useCloudTaskStore.getState().setSend(LOCAL_ID, send({ phase: 'failed', failure: { kind: 'offline' }, record }));
       const onRunHere = renderStatus();
@@ -504,7 +506,7 @@ describe('CloudTaskStatus', () => {
       expect(host.mock.calls.map(([action]) => action)).toEqual(['upload.list', 'upload.list', 'upload.update', 'upload.list', 'upload.forget']);
       expect(onRunHere).toHaveBeenCalledTimes(1);
     } finally {
-      abort.mockRestore();
+      on.mockRestore();
       snapshot.mockRestore();
       vi.unstubAllGlobals();
     }

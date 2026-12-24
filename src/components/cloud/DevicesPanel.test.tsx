@@ -5,21 +5,23 @@ import { DesignSystemProvider } from '@/components/ds/provider';
 import { setLanguage } from '@/i18n';
 import { useToastStore } from '@/stores/toastStore';
 import type { CloudConnection, DeviceItem } from '@/core/cloud/connection';
+import type { DataLine } from '@/core/cloud/dataLine';
 import { passSettleInterval } from '@/test/dsWindows';
 import DevicesPanel from './DevicesPanel';
 
 const T = 1_796_860_800_000;
 const server = { deviceId: 'office', serverId: 's', serverName: 'Server', serverEndpointId: 'e' };
+const LINE: DataLine = { serverId: 's', deviceId: 'office', dataEpoch: 'epoch-1' };
 
 function deviceList(initial: DeviceItem[]) {
   let devices = initial;
   const connection = {
-    getSnapshot: vi.fn(() => ({ status: 'connected' as const, server, revision: 1 })),
+    getSnapshot: vi.fn(() => ({ status: 'connected' as const, server, revision: 1, dataEpoch: LINE.dataEpoch })),
     listDevices: vi.fn(async () => devices),
-    renameDevice: vi.fn(async (deviceId: string, name: string) => {
+    renameDevice: vi.fn(async (_line: DataLine, deviceId: string, name: string) => {
       devices = devices.map((device) => (device.deviceId === deviceId ? { ...device, name } : device));
     }),
-    removeDevice: vi.fn(async (deviceId: string) => {
+    removeDevice: vi.fn(async (_line: DataLine, deviceId: string) => {
       devices = devices.filter((device) => device.deviceId !== deviceId);
     }),
     removeOtherDevices: vi.fn(async () => {
@@ -78,7 +80,7 @@ describe('DevicesPanel', () => {
     expect(question).toHaveTextContent('「我的手机」会立刻断开，要重新配对才能连接。');
     passSettleInterval();
     fireEvent.click(within(question).getByRole('button', { name: '移除' }));
-    await waitFor(() => expect(connection.removeDevice).toHaveBeenCalledWith('phone'));
+    await waitFor(() => expect(connection.removeDevice).toHaveBeenCalledWith(LINE, 'phone'));
     await waitFor(() => expect(screen.queryByText('我的手机')).toBeNull());
   });
 
@@ -149,7 +151,7 @@ describe('DevicesPanel', () => {
     if (cause === 'read') await act(async () => { fireEvent.click(screen.getByRole('button', { name: '重试' })); });
     if (cause === 'target') connection.listDevices.mockResolvedValueOnce([OFFICE, { ...PHONE, name: '另一个名称' }]);
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: '保存' })); });
-    expect(connection.renameDevice).toHaveBeenCalledWith('phone', '新名称');
+    expect(connection.renameDevice).toHaveBeenCalledWith(LINE, 'phone', '新名称');
   });
 
   it('checks a rename on the new connection after reconnecting', async () => {
@@ -164,7 +166,7 @@ describe('DevicesPanel', () => {
       <DevicesPanel connection={connection as unknown as CloudConnection} thisDeviceId="office" server={server} revision={2} />
     </DesignSystemProvider>); });
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: '保存' })); });
-    expect(connection.renameDevice).toHaveBeenCalledWith('phone', '新名称');
+    expect(connection.renameDevice).toHaveBeenCalledWith(LINE, 'phone', '新名称');
   });
 
   it.each(['missing', 'replaced', 'others', 'failed', 'revision', 'device', 'server', 'rename'])(
@@ -211,7 +213,7 @@ describe('DevicesPanel', () => {
     await act(async () => {
       fireEvent.click(within(screen.getByRole('alertdialog')).getByRole('button', { name: '移除' }));
     });
-    expect(connection.removeDevice).toHaveBeenCalledWith('phone');
+    expect(connection.removeDevice).toHaveBeenCalledWith(LINE, 'phone');
     expect(screen.getByText('我的手机')).toBeVisible();
     expect(screen.getByText(/显示的是上次读取的内容/)).toBeVisible();
     const actions = screen.getAllByRole('button', { name: /^(修改名称|移除|移除其他全部设备)$/ });
@@ -247,6 +249,6 @@ describe('DevicesPanel', () => {
     fireEvent.change(screen.getByRole('textbox', { name: '设备名称' }), { target: { value: '旧手机' } });
     fireEvent.click(screen.getByRole('button', { name: '保存' }));
     expect(await screen.findByText('旧手机')).toBeInTheDocument();
-    expect(connection.renameDevice).toHaveBeenCalledWith('phone', '旧手机');
+    expect(connection.renameDevice).toHaveBeenCalledWith(LINE, 'phone', '旧手机');
   });
 });

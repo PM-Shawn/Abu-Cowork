@@ -9,7 +9,8 @@ import { closeCloudTakeover, getCloudTakeoverState } from '@/core/cloud/takeover
 import { CloudConnectionContext } from '@/hooks/useCloudConnection';
 import { setLanguage } from '@/i18n';
 import { useSettingsStore } from '@/stores/settingsStore';
-import { closingWindow, finishClosing, keepClosingLayersOnScreen } from '@/test/dsWindows';
+import { boundRequests } from '@/test/cloudRequests';
+import { closingWindow,finishClosing, keepClosingLayersOnScreen } from '@/test/dsWindows';
 import storage from '../../../protocol/fixtures/v1/storage.usage.response.json';
 import settings from '../../../protocol/fixtures/v1/settings.get.response.json';
 
@@ -17,6 +18,7 @@ import settings from '../../../protocol/fixtures/v1/settings.get.response.json';
 // opens on another of its pages and reaches the cloud page through its own navigation.
 
 const T = 1_796_860_800_000;
+const LINE = { serverId: 'server-1', deviceId: 'office', dataEpoch: 'epoch-1' };
 type TakeoverEvent = { type: 'frame'; transferId: string; header: Record<string, unknown>; jpeg: Uint8Array };
 type ShellGlobal = typeof globalThis & { __ABU_SHELL__?: Record<string, unknown> };
 
@@ -36,7 +38,7 @@ function createConnection() {
     { site: 'shop.example', updatedAt: T - 300_000 },
   ];
   const snapshot: CloudSnapshot = {
-    status: 'connected', revision: 1,
+    status: 'connected', revision: 1, dataEpoch: LINE.dataEpoch,
     server: { deviceId: 'office', serverId: 'server-1', serverName: '公司服务器', serverEndpointId: 'ep-1' },
   };
   return {
@@ -46,7 +48,7 @@ function createConnection() {
     connect: vi.fn(async () => {}),
     listDevices: vi.fn(async () => []),
     onEvent: vi.fn(() => () => {}),
-    call: vi.fn(async (method: string) => {
+    ...boundRequests(() => snapshot, async (method: string) => {
       const replies: Record<string, unknown> = {
         'settings.get': settings.result, 'storage.usage': storage.result,
         'update.status': { state: 'idle' }, 'cloudFolders.list': { items: [] },
@@ -136,7 +138,7 @@ describe('「重新登录」 in the settings window', () => {
     expect(settingsWindow()).toHaveAttribute('data-state', 'open');
 
     fireEvent.click(within(window).getByRole('button', { name: '完成了' }));
-    await waitFor(() => expect(connection.completeBrowserRelogin).toHaveBeenCalledWith('relogin-1'));
+    await waitFor(() => expect(connection.completeBrowserRelogin).toHaveBeenCalledWith(LINE, 'relogin-1'));
     // The list is read again and 「重新登录」 leaves the row while the window is still fading out. Until the window
     // has gone the page under it is out of the accessibility tree, so the row is read from the page itself.
     await waitFor(() => expect(connection.listBrowserLogins).toHaveBeenCalledTimes(2));
@@ -156,7 +158,7 @@ describe('「重新登录」 in the settings window', () => {
     listing = held();
 
     fireEvent.click(within(window).getByRole('button', { name: '完成了' }));
-    await waitFor(() => expect(connection.completeBrowserRelogin).toHaveBeenCalledWith('relogin-1'));
+    await waitFor(() => expect(connection.completeBrowserRelogin).toHaveBeenCalledWith(LINE, 'relogin-1'));
     await waitFor(() => expect(closingWindow()).toBe(window));
     finishClosing();
     // The row is as it was: the focus is back on the button that opened the window.
@@ -172,7 +174,7 @@ describe('「重新登录」 in the settings window', () => {
     const connection = createConnection();
     const window = await openRelogin(connection);
     act(() => closeCloudTakeover());
-    await waitFor(() => expect(connection.cancelBrowserTakeover).toHaveBeenCalledWith('relogin-1'));
+    await waitFor(() => expect(connection.cancelBrowserTakeover).toHaveBeenCalledWith(LINE, 'relogin-1'));
     await waitFor(() => expect(connection.listBrowserLogins).toHaveBeenCalledTimes(2));
     expect(closingWindow()).toBe(window);
     finishClosing();
@@ -185,7 +187,7 @@ describe('「重新登录」 in the settings window', () => {
     await openRelogin(connection);
     act(() => useSettingsStore.getState().closeSystemSettings());
     await waitFor(() => expect(getCloudTakeoverState().open).toBe(false));
-    await waitFor(() => expect(connection.cancelBrowserTakeover).toHaveBeenCalledWith('relogin-1'));
+    await waitFor(() => expect(connection.cancelBrowserTakeover).toHaveBeenCalledWith(LINE, 'relogin-1'));
     expect(connection.completeBrowserRelogin).not.toHaveBeenCalled();
     expect(settingsWindow()).toHaveAttribute('data-state', 'closed');
   });

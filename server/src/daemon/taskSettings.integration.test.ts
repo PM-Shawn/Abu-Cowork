@@ -6,7 +6,8 @@ import { RpcErrorCode } from '@abu/protocol';
 import { resetGoalDriverForTest } from '@/core/goal/goalDriver';
 import { buildWorker } from '../../../scripts/build-worker.mjs';
 import { MethodRouter } from '../link/session';
-import { getSetting } from '../store/settings';
+import { CloudDataChangedError } from '@/core/cloud/client';
+import { getSetting, setSetting } from '../store/settings';
 import type { ModelCall } from '../worker/testing/fakeModelServer';
 import { registerRunMethods } from './runs';
 import { openFileSession, type FileSession } from './testing/fileServer';
@@ -67,7 +68,7 @@ describe('tasks.configure', () => {
   const send = (message: string) => session.client.call('tasks.send', { conversationId: 'a', message, clientRequestId: randomUUID() });
   const configure = (change: { model?: typeof SECOND; permissionMode?: 'standard' | 'smart' | 'autonomous' }) =>
     session.client.call('tasks.configure', {
-      conversationId: 'a', dataEpoch: getSetting(fixture.store, 'dataEpoch')!, clientRequestId: randomUUID(), ...change,
+      conversationId: 'a', clientRequestId: randomUUID(), ...change,
     });
   const listed = async () => (await session.client.call('conversations.list', {})).items.find(item => item.id === 'a')!;
 
@@ -170,9 +171,10 @@ describe('tasks.configure', () => {
     await open([]);
     await expect(configure({ model: { providerId: 'test-provider', modelId: 'removed-model' }, permissionMode: 'autonomous' }))
       .rejects.toMatchObject({ code: RpcErrorCode.noModelConfigured });
-    await expect(session.client.call('tasks.configure', {
-      conversationId: 'a', dataEpoch: 'another-epoch', clientRequestId: randomUUID(), permissionMode: 'autonomous',
-    })).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+    const epoch = getSetting(fixture.store, 'dataEpoch')!;
+    setSetting(fixture.store, 'dataEpoch', 'another-epoch');
+    await expect(configure({ permissionMode: 'autonomous' })).rejects.toBeInstanceOf(CloudDataChangedError);
+    setSetting(fixture.store, 'dataEpoch', epoch);
     expect(await listed()).toMatchObject({ model: { modelId: 'test-model' }, permissionMode: 'standard' });
     fixture.store.db.exec("UPDATE conversations SET location = 'device'");
     await expect(configure({ permissionMode: 'autonomous' })).rejects.toMatchObject({ code: RpcErrorCode.notFound });

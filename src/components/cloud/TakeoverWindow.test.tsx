@@ -23,6 +23,8 @@ type ShellGlobal = typeof globalThis & {
   };
 };
 
+const LINE = { serverId: 'office', deviceId: 'desktop-1', dataEpoch: 'epoch-1' };
+
 function createFakeConnection(overrides: Partial<{
   openBrowserTakeover: ReturnType<typeof vi.fn>;
   sendBrowserTakeoverInput: ReturnType<typeof vi.fn>;
@@ -39,6 +41,7 @@ function createFakeConnection(overrides: Partial<{
       serverEndpointId: 'ep-1',
     },
     revision: 1,
+    dataEpoch: LINE.dataEpoch,
   };
   let transfers = 0;
   return {
@@ -106,7 +109,7 @@ describe('TakeoverWindow', () => {
     const image = await screen.findByRole('img', { name: '云端浏览器画面' });
     fireEvent.load(image);
     await waitFor(() => expect(connection.sendBrowserTakeoverInput).toHaveBeenCalledWith(
-      'conv-1', 'transfer-1', { kind: 'frameAck', frameId: header.frameId },
+      LINE, 'conv-1', 'transfer-1', { kind: 'frameAck', frameId: header.frameId },
     ));
     connection.sendBrowserTakeoverInput.mockClear();
     return image;
@@ -148,7 +151,7 @@ describe('TakeoverWindow', () => {
     expect(screen.getByText('需要登录 · 完成后点右侧「完成了」')).toBeInTheDocument();
     act(() => useCloudTaskStore.setState({ conversations: {} }));
 
-    await waitFor(() => expect(connection.openBrowserTakeover).toHaveBeenCalledWith('conv-1'));
+    await waitFor(() => expect(connection.openBrowserTakeover).toHaveBeenCalledWith(LINE, 'conv-1'));
     await waitFor(() => expect(cloudMock).toHaveBeenCalledWith('takeover.open', {
       serverId: 'office',
       header: { transferId: 'transfer-1', kind: 'screencast', offset: 0 },
@@ -166,7 +169,7 @@ describe('TakeoverWindow', () => {
     expect(screen.getByRole('button', { name: '完成了' })).toBeDisabled();
 
     fireEvent.load(image);
-    expect(connection.sendBrowserTakeoverInput).toHaveBeenCalledWith('conv-1', 'transfer-1', { kind: 'frameAck', frameId: 1 });
+    expect(connection.sendBrowserTakeoverInput).toHaveBeenCalledWith(LINE, 'conv-1', 'transfer-1', { kind: 'frameAck', frameId: 1 });
     expect(screen.getByTestId('takeover-origin')).toHaveTextContent(/^https:\/\/shop\.example$/);
     expect(screen.getByRole('button', { name: '完成了' })).toBeEnabled();
 
@@ -178,13 +181,13 @@ describe('TakeoverWindow', () => {
     // Until the second frame is on screen, input names the first one, which the user sees.
     vi.spyOn(image, 'getBoundingClientRect').mockReturnValue(rect(0, 0, 800, 600));
     fireEvent.mouseMove(image, { clientX: 10, clientY: 10 });
-    expect(connection.sendBrowserTakeoverInput).toHaveBeenLastCalledWith('conv-1', 'transfer-1', expect.objectContaining({
+    expect(connection.sendBrowserTakeoverInput).toHaveBeenLastCalledWith(LINE, 'conv-1', 'transfer-1', expect.objectContaining({
       kind: 'mouse', type: 'mouseMoved', frameId: 1,
     }));
     expect(revokeUrlSpy).not.toHaveBeenCalledWith('blob:takeover-1');
 
     fireEvent.load(image);
-    expect(connection.sendBrowserTakeoverInput).toHaveBeenLastCalledWith('conv-1', 'transfer-1', { kind: 'frameAck', frameId: 2 });
+    expect(connection.sendBrowserTakeoverInput).toHaveBeenLastCalledWith(LINE, 'conv-1', 'transfer-1', { kind: 'frameAck', frameId: 2 });
     expect(screen.getByTestId('takeover-origin')).toHaveTextContent(/^https:\/\/pay\.example$/);
     expect(revokeUrlSpy).toHaveBeenCalledWith('blob:takeover-1');
   });
@@ -205,7 +208,7 @@ describe('TakeoverWindow', () => {
     });
     fireEvent(image, wheelEvent);
 
-    expect(connection.sendBrowserTakeoverInput.mock.calls.map(([, , input]) => input)).toEqual([
+    expect(connection.sendBrowserTakeoverInput.mock.calls.map(([, , , input]) => input)).toEqual([
       { kind: 'mouse', frameId: 3, type: 'mousePressed', x: 100, y: 120, button: 'left', buttons: 1, clickCount: 1 },
       { kind: 'mouse', frameId: 3, type: 'mouseReleased', x: 100, y: 120, button: 'left', buttons: 0, clickCount: 1 },
       { kind: 'mouse', frameId: 3, type: 'mouseMoved', x: 200, y: 240, button: 'none', buttons: 0 },
@@ -217,7 +220,7 @@ describe('TakeoverWindow', () => {
     // Scale 2, after the window grew: rendered 1600x1200 for 800x600 viewport
     vi.spyOn(image, 'getBoundingClientRect').mockReturnValue(rect(10, 20, 1600, 1200));
     fireEvent.mouseDown(image, { clientX: 210, clientY: 260, button: 2, buttons: 2, detail: 2, shiftKey: true, metaKey: true });
-    expect(connection.sendBrowserTakeoverInput).toHaveBeenCalledWith('conv-1', 'transfer-1', {
+    expect(connection.sendBrowserTakeoverInput).toHaveBeenCalledWith(LINE, 'conv-1', 'transfer-1', {
       kind: 'mouse', frameId: 3, type: 'mousePressed', x: 100, y: 120, button: 'right', buttons: 2, clickCount: 2, modifiers: 4 | 8,
     });
   });
@@ -248,7 +251,7 @@ describe('TakeoverWindow', () => {
     // The release of the key that confirmed the words belongs to the input method too.
     fireEvent.keyUp(input, { key: 'Enter', code: 'Enter', keyCode: 13 });
     expect(connection.sendBrowserTakeoverInput.mock.calls).toEqual([
-      ['conv-1', 'transfer-1', { kind: 'text', frameId: 4, text: '中文密码' }],
+      [LINE, 'conv-1', 'transfer-1', { kind: 'text', frameId: 4, text: '中文密码' }],
     ]);
 
     connection.sendBrowserTakeoverInput.mockClear();
@@ -258,14 +261,14 @@ describe('TakeoverWindow', () => {
     });
     fireEvent.keyUp(input, { key: 'v', code: 'KeyV', keyCode: 86 });
     expect(connection.sendBrowserTakeoverInput.mock.calls).toEqual([
-      ['conv-1', 'transfer-1', { kind: 'text', frameId: 4, text: '123456' }],
+      [LINE, 'conv-1', 'transfer-1', { kind: 'text', frameId: 4, text: '123456' }],
     ]);
 
     connection.sendBrowserTakeoverInput.mockClear();
     fireEvent.keyDown(input, { key: 'Enter', code: 'Enter', keyCode: 13 });
     fireEvent.keyUp(input, { key: 'Enter', code: 'Enter', keyCode: 13 });
     fireEvent.keyDown(input, { key: 'A', code: 'KeyA', keyCode: 65, shiftKey: true });
-    expect(connection.sendBrowserTakeoverInput.mock.calls.map(([, , sent]) => sent)).toEqual([
+    expect(connection.sendBrowserTakeoverInput.mock.calls.map(([, , , sent]) => sent)).toEqual([
       { kind: 'key', frameId: 4, type: 'keyDown', key: 'Enter', code: 'Enter', text: '\r', windowsVirtualKeyCode: 13 },
       { kind: 'key', frameId: 4, type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 },
       { kind: 'key', frameId: 4, type: 'keyDown', key: 'A', code: 'KeyA', text: 'A', windowsVirtualKeyCode: 65, modifiers: 8 },
@@ -286,11 +289,11 @@ describe('TakeoverWindow', () => {
     expect(done).toHaveFocus();
     fireEvent.keyDown(done, { key: 'F6', code: 'F6' });
     expect(input).toHaveFocus();
-    expect(connection.sendBrowserTakeoverInput).not.toHaveBeenCalledWith('conv-1', 'transfer-1', expect.objectContaining({ kind: 'key' }));
+    expect(connection.sendBrowserTakeoverInput).not.toHaveBeenCalledWith(LINE, 'conv-1', 'transfer-1', expect.objectContaining({ kind: 'key' }));
   });
 
   it('ignores focusChanged and retries the stream after other errors', async () => {
-    const sendInput = vi.fn(async (_conv: string, _tid: string, input: { kind: string }) => {
+    const sendInput = vi.fn(async (_line: typeof LINE, _conv: string, _tid: string, input: { kind: string }) => {
       if (input.kind === 'mouse') throw new CloudRpcError(RpcErrorCode.focusChanged, 'focusChanged');
       if (input.kind === 'key') throw new CloudRpcError(RpcErrorCode.inputFailed, 'inputFailed');
     });
@@ -299,7 +302,7 @@ describe('TakeoverWindow', () => {
     vi.spyOn(image, 'getBoundingClientRect').mockReturnValue(rect(0, 0, 800, 600));
 
     fireEvent.mouseDown(image, { clientX: 50, clientY: 50, button: 0, buttons: 1, detail: 1 });
-    await waitFor(() => expect(sendInput).toHaveBeenCalledWith('conv-1', 'transfer-1', expect.objectContaining({ kind: 'mouse' })));
+    await waitFor(() => expect(sendInput).toHaveBeenCalledWith(LINE, 'conv-1', 'transfer-1', expect.objectContaining({ kind: 'mouse' })));
     await act(async () => {});
     expect(screen.queryByRole('alert')).toBeNull();
     expect(screen.getByRole('button', { name: '完成了' })).toBeInTheDocument();
@@ -327,7 +330,7 @@ describe('TakeoverWindow', () => {
     emitEvent(event);
     expect(await screen.findByRole('alert')).toHaveTextContent('无法继续在云端浏览器里接管。');
     expect(screen.getAllByRole('button').map((button) => button.getAttribute('aria-label') ?? button.textContent)).toEqual(['关闭', '重试']);
-    expect(connection.cancelBrowserTakeover).toHaveBeenCalledWith('transfer-1');
+    expect(connection.cancelBrowserTakeover).toHaveBeenCalledWith(LINE, 'transfer-1');
     fireEvent.click(screen.getByRole('button', { name: '关闭' }));
     expect(getCloudTakeoverState().open).toBe(false);
   });
@@ -339,7 +342,7 @@ describe('TakeoverWindow', () => {
     await openWithFrame(connection);
     fireEvent.click(screen.getByRole('button', { name: '完成了' }));
     expect(await screen.findByRole('alert')).toHaveTextContent('无法继续在云端浏览器里接管。');
-    expect(connection.cancelBrowserTakeover).toHaveBeenCalledWith('transfer-1');
+    expect(connection.cancelBrowserTakeover).toHaveBeenCalledWith(LINE, 'transfer-1');
   });
 
   it('lets a withdrawal that meets a dropped connection go, and raises any other failure of it', async () => {
@@ -349,7 +352,7 @@ describe('TakeoverWindow', () => {
     process.on('unhandledRejection', unhandled);
     try {
       fireEvent.click(screen.getByRole('button', { name: '关闭' }));
-      await waitFor(() => expect(dropped.cancelBrowserTakeover).toHaveBeenCalledWith('transfer-1'));
+      await waitFor(() => expect(dropped.cancelBrowserTakeover).toHaveBeenCalledWith(LINE, 'transfer-1'));
       await new Promise((resolve) => setTimeout(resolve, 0));
       expect(unhandled).not.toHaveBeenCalled();
 
@@ -379,7 +382,7 @@ describe('TakeoverWindow', () => {
     await openWithFrame(connection);
     fireEvent.click(screen.getByRole('button', { name: '完成了' }));
 
-    await waitFor(() => expect(connection.completeBrowserTakeover).toHaveBeenCalledWith('conv-1', 'transfer-1'));
+    await waitFor(() => expect(connection.completeBrowserTakeover).toHaveBeenCalledWith(LINE, 'conv-1', 'transfer-1'));
     await waitFor(() => expect(getCloudTakeoverState().open).toBe(false));
     expect(cloudMock).toHaveBeenCalledWith('takeover.close', { transferId: 'transfer-1' });
     expect(listeners.size).toBe(0);
@@ -398,7 +401,7 @@ describe('TakeoverWindow', () => {
     expect(listeners.size).toBe(0);
     expect(revokeUrlSpy).toHaveBeenCalledWith('blob:takeover-1');
     expect(connection.sendBrowserTakeoverInput).not.toHaveBeenCalled();
-    expect(connection.cancelBrowserTakeover).toHaveBeenCalledWith('transfer-1');
+    expect(connection.cancelBrowserTakeover).toHaveBeenCalledWith(LINE, 'transfer-1');
   });
 
   it('withdraws the offer that arrives after the window was closed, and opens no stream for it', async () => {
@@ -408,11 +411,11 @@ describe('TakeoverWindow', () => {
     const connection = createFakeConnection({ openBrowserTakeover: vi.fn(() => offered) });
     renderWindow(connection);
     act(() => openCloudTakeover('conv-1'));
-    await waitFor(() => expect(connection.openBrowserTakeover).toHaveBeenCalledWith('conv-1'));
+    await waitFor(() => expect(connection.openBrowserTakeover).toHaveBeenCalledWith(LINE, 'conv-1'));
     act(() => closeCloudTakeover());
     await act(async () => { resolveOffer({ transferId: 'transfer-1', kind: 'screencast', offset: 0 }); });
 
-    expect(connection.cancelBrowserTakeover).toHaveBeenCalledWith('transfer-1');
+    expect(connection.cancelBrowserTakeover).toHaveBeenCalledWith(LINE, 'transfer-1');
     expect(cloudMock).not.toHaveBeenCalledWith('takeover.open', expect.anything());
     expect(listeners.size).toBe(0);
   });
@@ -454,7 +457,7 @@ describe('TakeoverWindow', () => {
       renderRelogin(connection);
       act(() => openCloudRelogin('bank.example'));
 
-      await waitFor(() => expect(connection.openBrowserRelogin).toHaveBeenCalledWith('bank.example'));
+      await waitFor(() => expect(connection.openBrowserRelogin).toHaveBeenCalledWith(LINE, 'bank.example'));
       await waitFor(() => expect(cloudMock).toHaveBeenCalledWith('takeover.open', {
         serverId: 'office',
         header: { transferId: 'relogin-1', kind: 'screencast', offset: 0 },
@@ -469,18 +472,18 @@ describe('TakeoverWindow', () => {
       emitFrame('relogin-1', frameHeader(1, 'https://www.bank.example/login'));
       const image = await screen.findByRole('img', { name: '云端浏览器画面' });
       fireEvent.load(image);
-      expect(connection.sendBrowserReloginInput).toHaveBeenCalledWith('relogin-1', { kind: 'frameAck', frameId: 1 });
+      expect(connection.sendBrowserReloginInput).toHaveBeenCalledWith(LINE, 'relogin-1', { kind: 'frameAck', frameId: 1 });
       expect(screen.getByTestId('takeover-origin')).toHaveTextContent(/^https:\/\/www\.bank\.example$/);
 
       vi.spyOn(image, 'getBoundingClientRect').mockReturnValue(rect(0, 0, 800, 600));
       fireEvent.mouseMove(image, { clientX: 10, clientY: 10 });
-      expect(connection.sendBrowserReloginInput).toHaveBeenLastCalledWith('relogin-1', expect.objectContaining({
+      expect(connection.sendBrowserReloginInput).toHaveBeenLastCalledWith(LINE, 'relogin-1', expect.objectContaining({
         kind: 'mouse', type: 'mouseMoved', frameId: 1,
       }));
       expect(connection.sendBrowserTakeoverInput).not.toHaveBeenCalled();
 
       fireEvent.click(screen.getByRole('button', { name: '完成了' }));
-      await waitFor(() => expect(connection.completeBrowserRelogin).toHaveBeenCalledWith('relogin-1'));
+      await waitFor(() => expect(connection.completeBrowserRelogin).toHaveBeenCalledWith(LINE, 'relogin-1'));
       await waitFor(() => expect(getCloudTakeoverState()).toEqual({ open: false, conversationId: null }));
       expect(connection.completeBrowserTakeover).not.toHaveBeenCalled();
       // The browser was closed by 「完成了」: there is nothing left to withdraw.
@@ -496,7 +499,7 @@ describe('TakeoverWindow', () => {
       fireEvent.load(await screen.findByRole('img', { name: '云端浏览器画面' }));
 
       act(() => closeCloudTakeover());
-      await waitFor(() => expect(connection.cancelBrowserTakeover).toHaveBeenCalledWith('relogin-1'));
+      await waitFor(() => expect(connection.cancelBrowserTakeover).toHaveBeenCalledWith(LINE, 'relogin-1'));
       expect(cloudMock).toHaveBeenCalledWith('takeover.close', { transferId: 'relogin-1' });
       expect(connection.completeBrowserRelogin).not.toHaveBeenCalled();
     });
@@ -508,11 +511,11 @@ describe('TakeoverWindow', () => {
       const connection = createFakeConnection({ openBrowserRelogin: vi.fn(() => offered) });
       renderRelogin(connection);
       act(() => openCloudRelogin('bank.example'));
-      await waitFor(() => expect(connection.openBrowserRelogin).toHaveBeenCalledWith('bank.example'));
+      await waitFor(() => expect(connection.openBrowserRelogin).toHaveBeenCalledWith(LINE, 'bank.example'));
       act(() => closeCloudTakeover());
       await act(async () => { offer({ transferId: 'relogin-9', kind: 'screencast', offset: 0 }); });
 
-      expect(connection.cancelBrowserTakeover).toHaveBeenCalledWith('relogin-9');
+      expect(connection.cancelBrowserTakeover).toHaveBeenCalledWith(LINE, 'relogin-9');
       expect(cloudMock).not.toHaveBeenCalledWith('takeover.open', expect.anything());
       expect(listeners.size).toBe(0);
     });

@@ -223,9 +223,10 @@ it.each(['online', 'after reconnect'] as const)('applies shared setting deletion
       expect(readMigratedSitePermissions(store)[site]).toBe('denied');
     });
     const aClock = createHlc(a.device.deviceId, clock);
+    const { call } = a.connection.on(a.connection.currentLine());
     const aPort: Parameters<typeof syncMigrationSettings>[4] = {
-      send: params => a.connection.call('migration.apply', { ...params, clientRequestId: crypto.randomUUID() }),
-      probe: connector => a.connection.call('connectors.probe', { connector, clientRequestId: crypto.randomUUID() }),
+      send: params => call('migration.apply', { ...params, clientRequestId: crypto.randomUUID() }),
+      probe: connector => call('connectors.probe', { connector, clientRequestId: crypto.randomUUID() }),
     };
     const included = { providers: [], connectors: [] };
     const aSources = await readMigrationSources();
@@ -235,7 +236,7 @@ it.each(['online', 'after reconnect'] as const)('applies shared setting deletion
     const aPreferences = readTaskPreferences(useSettingsStore.getState());
     const copied = await syncMigrationSettings({ ...aSources, connectors, preferences: aPreferences }, included, {}, aClock.tick, aPort);
     expect(useMCPStore.getState().servers.private.config.url).toBe('http://localhost');
-    const beforeDelete = await a.connection.call('settings.pull', { since: null });
+    const beforeDelete = await call('settings.pull', { since: null });
     const bState = `abu-cloud-library:${identity.serverId}:${b.device.deviceId}`;
     await vi.waitFor(() => expect(JSON.parse(localStorage.getItem(bState)!).settingsCursor).toBe(beforeDelete.cursor));
     const seen: CloudEvent[] = [];
@@ -248,7 +249,7 @@ it.each(['online', 'after reconnect'] as const)('applies shared setting deletion
     clock.advance(10_000);
     vi.setSystemTime(clock());
     await syncMigrationSettings({ providers: [], connectors: [], sitePermissions: {}, preferences: aPreferences }, included, copied.ledger, aClock.tick, aPort);
-    const deletion = await a.connection.call('settings.pull', { since: beforeDelete.cursor });
+    const deletion = await call('settings.pull', { since: beforeDelete.cursor });
     expect(deletion.changes).toContainEqual(expect.objectContaining({
       category: 'providers', id: 'shared', deleted: true, ownerDeviceId: a.device.deviceId,
       hlc: expect.objectContaining({ time: clock(), deviceId: a.device.deviceId }),
@@ -280,7 +281,7 @@ it.each(['online', 'after reconnect'] as const)('applies shared setting deletion
     expect(events.since(0)).toEqual([]);
     expect(seen.some(event => event.type === 'settings.changed' && (event.payload as { cursor: number }).cursor === deletion.cursor))
       .toBe(mode === 'online');
-    const final = await a.connection.call('settings.pull', { since: null });
+    const final = await call('settings.pull', { since: null });
     expect(final.changes.find(change => change.category === 'providers' && change.id === 'shared')).toMatchObject({
       deleted: true, ownerDeviceId: a.device.deviceId,
     });

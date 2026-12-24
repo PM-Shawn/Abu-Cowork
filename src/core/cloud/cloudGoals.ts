@@ -6,8 +6,9 @@ import { describeTransitionFailure, goalStatusMessage, type GoalCommand, type Go
 import { normalizeObjective } from '@/core/goal/goalTransitions';
 import { RpcErrorCode } from '@abu/protocol';
 import { isConnectionLoss } from './bridge';
-import { CloudRpcError, type CloudClient } from './client';
+import { CloudRpcError } from './client';
 import { cloudConnection } from './connection';
+import type { DataLine } from './dataLine';
 
 /**
  * `/goal` in a conversation that is in the cloud: its cloud task, or a conversation handed to
@@ -39,36 +40,32 @@ function offline(): CloudGoalOutcome {
   return { ok: false, message: t.serverOffline, detail: t.serverOfflineHint };
 }
 
-export interface CloudGoalCommandOptions {
-  /** The unfinished goal the person agreed to replace with a new one. */
-  replacesGoalId?: string;
-  /** The connection the command goes through. */
-  call?: CloudClient['call'];
-}
-
-/** Runs a `/goal` command of the cloud conversation `cloudId` on the server. */
+/**
+ * Runs a `/goal` command of the cloud conversation `cloudId` on the server data of `line`, which
+ * the goal was shown from. `replacesGoalId` is the unfinished goal the person agreed to replace.
+ */
 export async function applyCloudGoalCommand(
   cloudId: string,
   command: GoalCommand,
-  { replacesGoalId, call = cloudConnection.call }: CloudGoalCommandOptions = {},
+  line: DataLine | undefined,
+  replacesGoalId?: string,
 ): Promise<CloudGoalOutcome> {
   const t = getI18n().chat.goal;
   const goal = useCloudTaskStore.getState().goals[cloudId];
+  if (command.kind === 'status') return { ok: true, message: goal ? goalStatusMessage(goal.state) : t.noGoal };
+  if (!line) return offline();
+  const { call } = cloudConnection.on(line);
   try {
-    switch (command.kind) {
-      case 'status':
-        return { ok: true, message: goal ? goalStatusMessage(goal.state) : t.noGoal };
-      case 'create': {
-        const objective = normalizeObjective(command.objective);
-        if (!objective) return { ok: false, message: t.emptyObjective };
-        const answer = await call('goals.set', {
-          conversationId: cloudId, objective, ...(replacesGoalId ? { replacesGoalId } : {}), clientRequestId: crypto.randomUUID(),
-        });
-        if (!answer.ok) return { ok: false, message: describeTransitionFailure(answer) };
-        useCloudTaskStore.getState().applyGoal(cloudId, answer.goal);
-        const createdObjective = answer.goal.state.objective;
-        return { ok: true, message: format(t.created, { objective: createdObjective }), ...(answer.objectiveSent ? { sentObjective: createdObjective } : {}) };
-      }
+    if (command.kind === 'create') {
+      const objective = normalizeObjective(command.objective);
+      if (!objective) return { ok: false, message: t.emptyObjective };
+      const answer = await call('goals.set', {
+        conversationId: cloudId, objective, ...(replacesGoalId ? { replacesGoalId } : {}), clientRequestId: crypto.randomUUID(),
+      });
+      if (!answer.ok) return { ok: false, message: describeTransitionFailure(answer) };
+      useCloudTaskStore.getState().applyGoal(cloudId, answer.goal);
+      const createdObjective = answer.goal.state.objective;
+      return { ok: true, message: format(t.created, { objective: createdObjective }), ...(answer.objectiveSent ? { sentObjective: createdObjective } : {}) };
     }
     if (!goal) return { ok: false, message: t.noGoal };
     const target = { conversationId: cloudId, goalId: goal.state.id, clientRequestId: crypto.randomUUID() };

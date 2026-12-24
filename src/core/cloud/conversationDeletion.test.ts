@@ -4,7 +4,8 @@ import { RpcErrorCode } from '@abu/protocol';
 import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore, type CloudConversationState } from '@/stores/cloudTaskStore';
 import { scriptedConnection, scriptedServer } from '@/test/cloudLink';
-import { CloudDisconnectedError, CloudRpcError, type PairedServer } from './client';
+import { CloudDataChangedError, CloudDisconnectedError, CloudRpcError, type PairedServer } from './client';
+import { lineOf, sameLine, type DataLine } from './dataLine';
 import type { CloudConnection, CloudSnapshot } from './connection';
 import {
   cloudConversationShownBy, confirmDeletionUnderWay, deleteCloudConversation, deleteCopyOfDeleted, DELETE_ANSWER_WAIT_MS, DELETE_SETTLE_MS, deletedByThisComputer,
@@ -39,13 +40,20 @@ const listed = (id: string, patch: Partial<CloudConversationState> = {}): CloudC
   ({ id, title: id, location: 'cloud', status: 'finished', updatedAt: 1, serverId: 'server', ...patch });
 const meta = (id: string, readOnly = false) => ({ id, title: id, createdAt: 1, updatedAt: 1, messageCount: 1, ...(readOnly ? { readOnly } : {}) });
 
+/** The server data the conversation was shown from. */
+const LINE: DataLine = { serverId: 'server', deviceId: 'office', dataEpoch: 'epoch-1' };
+
 /** The connection as the delete sees it: a snapshot that can change, and a server that answers `call`. */
 function fakeConnection(answer: (method: string, params: unknown) => Promise<unknown>) {
-  let snapshot: CloudSnapshot = { status: 'connected', server: SERVER, revision: 1 };
+  let snapshot: CloudSnapshot = { status: 'connected', server: SERVER, revision: 1, dataEpoch: 'epoch-1' };
   const listeners = new Set<() => void>();
   const call = vi.fn(answer);
   return {
-    call: call as never,
+    call,
+    on(line: DataLine) {
+      return { prepareCall: undefined as never, call: ((method: string, params: unknown) => sameLine(line, lineOf(snapshot)!)
+        ? this.call(method, params) : Promise.reject(new CloudDataChangedError())) as never };
+    },
     calls: () => call.mock.calls.map(([method, params]) => [method, params] as const),
     getSnapshot: () => snapshot,
     subscribe: (listener: () => void) => { listeners.add(listener); return () => listeners.delete(listener); },
@@ -74,7 +82,7 @@ describe('deleteCloudConversation', () => {
     useCloudTaskStore.setState({ conversations: { task: listed('task'), kept: listed('kept') } });
     const connection = fakeConnection(async () => ({ ok: true }));
 
-    await expect(deleteCloudConversation('task', connection)).resolves.toBe('deleted');
+    await expect(deleteCloudConversation('task', LINE, undefined, connection)).resolves.toBe('deleted');
 
     expect(connection.calls()).toEqual([['conversations.delete', { id: 'task', clientRequestId: expect.stringMatching(/^[0-9a-f-]{36}$/) }]]);
     expect(Object.keys(useCloudTaskStore.getState().conversations)).toEqual(['kept']);
@@ -85,9 +93,37 @@ describe('deleteCloudConversation', () => {
     const connection = fakeConnection(async () => ({ ok: true }));
     connection.set({ status });
 
-    await expect(deleteCloudConversation('task', connection)).resolves.toBe('unreachable');
+    await expect(deleteCloudConversation('task', LINE, undefined, connection)).resolves.toBe('unreachable');
 
     expect(connection.calls()).toEqual([]);
+    expect(useCloudTaskStore.getState().conversations.task).toBeDefined();
+  });
+
+  it.each([
+    ['before the answer to the question', { dataEpoch: 'epoch-2' }],
+    ['by another pairing', { server: { ...SERVER, serverId: 'server-2' } }],
+  ])('sends nothing about a conversation whose server data was replaced %s', async (_, change) => {
+    useCloudTaskStore.setState({ conversations: { task: listed('task') } });
+    const connection = fakeConnection(async () => ({ ok: true }));
+    connection.set(change);
+
+    await expect(deleteCloudConversation('task', LINE, undefined, connection)).resolves.toBe('unreachable');
+
+    expect(connection.calls()).toEqual([]);
+    expect(useCloudTaskStore.getState().conversations.task).toBeDefined();
+  });
+
+  it('keeps the conversation when the server took a restored backup under the request, whatever the restored data lists', async () => {
+    useCloudTaskStore.setState({ conversations: { task: listed('task') } });
+    const connection = fakeConnection(async (method) => {
+      if (method !== 'conversations.delete') return { items: [], deletedIds: ['task'], deletedCursor: 1 };
+      connection.set({ dataEpoch: 'epoch-2' });
+      throw new CloudDisconnectedError();
+    });
+
+    await expect(deleteCloudConversation('task', LINE, undefined, connection)).resolves.toBe('unreachable');
+
+    expect(connection.calls().map(([method]) => method)).toEqual(['conversations.delete']);
     expect(useCloudTaskStore.getState().conversations.task).toBeDefined();
   });
 
@@ -95,7 +131,7 @@ describe('deleteCloudConversation', () => {
     useCloudTaskStore.setState({ conversations: { task: listed('task') } });
     const connection = fakeConnection(async () => { throw new CloudRpcError(RpcErrorCode.invalidParams, 'This device cannot delete that conversation'); });
 
-    await expect(deleteCloudConversation('task', connection)).resolves.toBe('refused');
+    await expect(deleteCloudConversation('task', LINE, undefined, connection)).resolves.toBe('refused');
 
     expect(connection.calls().map(([method]) => method)).toEqual(['conversations.delete']);
     expect(useCloudTaskStore.getState().conversations.task).toBeDefined();
@@ -105,7 +141,7 @@ describe('deleteCloudConversation', () => {
     useCloudTaskStore.setState({ conversations: { task: listed('task') } });
     const connection = fakeConnection(async () => { throw new CloudRpcError(RpcErrorCode.maintenance, 'Server maintenance in progress'); });
 
-    await expect(deleteCloudConversation('task', connection)).resolves.toBe('unreachable');
+    await expect(deleteCloudConversation('task', LINE, undefined, connection)).resolves.toBe('unreachable');
 
     // The request had no answer: the list settles it, and the server in maintenance does not read it either.
     expect(connection.calls().map(([method]) => method)).toEqual(['conversations.delete', 'conversations.list']);
@@ -116,7 +152,7 @@ describe('deleteCloudConversation', () => {
     useCloudTaskStore.setState({ conversations: { task: listed('task') } });
     const connection = fakeConnection(async () => { throw new CloudRpcError(RpcErrorCode.notFound, 'Unknown conversation'); });
 
-    await expect(deleteCloudConversation('task', connection)).resolves.toBe('deleted');
+    await expect(deleteCloudConversation('task', LINE, undefined, connection)).resolves.toBe('deleted');
     expect(useCloudTaskStore.getState().conversations.task).toBeUndefined();
   });
 
@@ -130,7 +166,7 @@ describe('deleteCloudConversation', () => {
       const connection = fakeConnection((method) => (method === 'conversations.delete'
         ? new Promise(() => {})
         : Promise.resolve({ items: [{ id: 'task' }], deletedIds: [], deletedCursor: 0 })));
-      const outcome = deleteCloudConversation('task', connection);
+      const outcome = deleteCloudConversation('task', LINE, undefined, connection);
       await vi.advanceTimersByTimeAsync(DELETE_ANSWER_WAIT_MS - 1);
       expect(connection.calls().map(([method]) => method)).toEqual(['conversations.delete']);
       await vi.advanceTimersByTimeAsync(1);
@@ -145,7 +181,7 @@ describe('deleteCloudConversation', () => {
       const connection = fakeConnection((method) => (method === 'conversations.delete'
         ? new Promise(() => {})
         : Promise.resolve({ items: [], deletedIds: ['task'], deletedCursor: 1 })));
-      const outcome = deleteCloudConversation('task', connection);
+      const outcome = deleteCloudConversation('task', LINE, undefined, connection);
       await vi.advanceTimersByTimeAsync(DELETE_ANSWER_WAIT_MS);
 
       await expect(outcome).resolves.toBe('deleted');
@@ -154,7 +190,7 @@ describe('deleteCloudConversation', () => {
 
     it('keeps the conversation when neither the answer nor the list has come by the end of the whole wait', async () => {
       const connection = fakeConnection(() => new Promise(() => {}));
-      const outcome = deleteCloudConversation('task', connection);
+      const outcome = deleteCloudConversation('task', LINE, undefined, connection);
       await vi.advanceTimersByTimeAsync(DELETE_SETTLE_MS - 1);
       let settled = false;
       void outcome.then(() => { settled = true; });
@@ -172,7 +208,7 @@ describe('deleteCloudConversation', () => {
       const requestedAt = 1_800_000_000_000;
       vi.setSystemTime(requestedAt);
       const connection = fakeConnection(() => new Promise(() => {}));
-      const outcome = deleteCloudConversation('task', connection);
+      const outcome = deleteCloudConversation('task', LINE, undefined, connection);
       let settled = false;
       void outcome.then(() => { settled = true; });
       await vi.advanceTimersByTimeAsync(1_000);
@@ -192,7 +228,7 @@ describe('deleteCloudConversation', () => {
       const connection = fakeConnection(() => new Promise(() => {}));
       let lose: (error: Error) => void = () => undefined;
       connection.call = vi.fn(() => new Promise((_resolve, reject) => { lose = reject; })) as never;
-      const outcome = deleteCloudConversation('task', connection);
+      const outcome = deleteCloudConversation('task', LINE, undefined, connection);
       await vi.advanceTimersByTimeAsync(DELETE_ANSWER_WAIT_MS - 1_000);
       connection.set({ status: 'offline' });
       lose(new CloudDisconnectedError());
@@ -211,7 +247,7 @@ describe('deleteCloudConversation', () => {
     it('is thrown from the delete, and nothing is forgotten', async () => {
       const connection = fakeConnection(async () => { throw new TypeError('The answer does not match its schema'); });
 
-      await expect(deleteCloudConversation('task', connection)).rejects.toThrow('The answer does not match its schema');
+      await expect(deleteCloudConversation('task', LINE, undefined, connection)).rejects.toThrow('The answer does not match its schema');
       expect(connection.calls().map(([method]) => method)).toEqual(['conversations.delete']);
       expect(useCloudTaskStore.getState().conversations.task).toBeDefined();
     });
@@ -222,7 +258,7 @@ describe('deleteCloudConversation', () => {
         throw new TypeError('The list does not match its schema');
       });
 
-      await expect(deleteCloudConversation('task', connection)).rejects.toThrow('The list does not match its schema');
+      await expect(deleteCloudConversation('task', LINE, undefined, connection)).rejects.toThrow('The list does not match its schema');
       expect(useCloudTaskStore.getState().conversations.task).toBeDefined();
     });
 
@@ -232,7 +268,7 @@ describe('deleteCloudConversation', () => {
         throw new CloudRpcError(RpcErrorCode.requestConflict, 'This clientRequestId was already used for a different request');
       });
 
-      await expect(deleteCloudConversation('task', connection)).resolves.toBe('unreachable');
+      await expect(deleteCloudConversation('task', LINE, undefined, connection)).resolves.toBe('unreachable');
       expect(useCloudTaskStore.getState().conversations.task).toBeDefined();
     });
   });
@@ -257,7 +293,7 @@ describe('deleteCloudConversation', () => {
 
     it('deletes the conversation when the list read after the connection returns no longer shows it', async () => {
       const connection = dropped(async () => [{ id: 'other' }]);
-      const outcome = deleteCloudConversation('task', connection);
+      const outcome = deleteCloudConversation('task', LINE, undefined, connection);
       await vi.advanceTimersByTimeAsync(1_000);
       expect(connection.calls().map(([method]) => method)).toEqual(['conversations.delete']);
 
@@ -272,7 +308,7 @@ describe('deleteCloudConversation', () => {
 
     it('keeps the conversation when that list still shows it', async () => {
       const connection = dropped(async () => [{ id: 'task' }]);
-      const outcome = deleteCloudConversation('task', connection);
+      const outcome = deleteCloudConversation('task', LINE, undefined, connection);
       await vi.advanceTimersByTimeAsync(1_000);
       connection.set({ status: 'connected', revision: 2 });
 
@@ -282,7 +318,7 @@ describe('deleteCloudConversation', () => {
 
     it('keeps the conversation when the connection does not return within the wait', async () => {
       const connection = dropped(async () => []);
-      const outcome = deleteCloudConversation('task', connection);
+      const outcome = deleteCloudConversation('task', LINE, undefined, connection);
       await vi.advanceTimersByTimeAsync(DELETE_SETTLE_MS - 1);
       expect(connection.listeners.size).toBe(1);
       await vi.advanceTimersByTimeAsync(1);
@@ -295,7 +331,7 @@ describe('deleteCloudConversation', () => {
 
     it('keeps the conversation when the list cannot be read', async () => {
       const connection = dropped(async () => { throw new CloudDisconnectedError(); });
-      const outcome = deleteCloudConversation('task', connection);
+      const outcome = deleteCloudConversation('task', LINE, undefined, connection);
       await vi.advanceTimersByTimeAsync(1_000);
       connection.set({ status: 'connected', revision: 2 });
 
@@ -305,7 +341,7 @@ describe('deleteCloudConversation', () => {
 
     it('keeps the conversation at once when the computer is unpaired meanwhile', async () => {
       const connection = dropped(async () => []);
-      const outcome = deleteCloudConversation('task', connection);
+      const outcome = deleteCloudConversation('task', LINE, undefined, connection);
       await vi.advanceTimersByTimeAsync(1_000);
       connection.set({ status: 'unpaired', server: null });
 
@@ -317,7 +353,7 @@ describe('deleteCloudConversation', () => {
 
     it('reads no list of another server the computer was paired with meanwhile', async () => {
       const connection = dropped(async () => []);
-      const outcome = deleteCloudConversation('task', connection);
+      const outcome = deleteCloudConversation('task', LINE, undefined, connection);
       await vi.advanceTimersByTimeAsync(1_000);
       connection.set({ status: 'connected', revision: 2, server: { ...SERVER, serverId: 'another' } });
 
@@ -343,7 +379,7 @@ describe('the requests a delete leaves on the connection', () => {
     try {
       expect(connection.getSnapshot().status).toBe('connected');
       for (const round of [1, 2]) {
-        const outcome = deleteCloudConversation('task', connection);
+        const outcome = deleteCloudConversation('task', LINE, undefined, connection);
         await vi.advanceTimersByTimeAsync(DELETE_ANSWER_WAIT_MS);
         expect(server.sent('conversations.delete')).toHaveLength(round);
         expect(server.sent('conversations.list')).toHaveLength(round);
@@ -369,7 +405,7 @@ describe('a delete under way', () => {
     const afterwards = vi.fn(() => here.promise);
     expect(deletedByThisComputer('task')).toBe(false);
 
-    const outcome = deleteCloudConversation('task', connection, afterwards);
+    const outcome = deleteCloudConversation('task', LINE, afterwards, connection);
     expect(deletionUnderWay('task')).toBe(true);
     expect(deletedByThisComputer('task')).toBe(true);
     // A list read meanwhile, which no longer shows the conversation, leaves it known.
@@ -396,7 +432,7 @@ describe('a delete under way', () => {
     });
     const afterwards = vi.fn(async () => undefined);
 
-    await expect(deleteCloudConversation('task', connection, afterwards)).resolves.toBe(ending);
+    await expect(deleteCloudConversation('task', LINE, afterwards, connection)).resolves.toBe(ending);
 
     expect(afterwards).not.toHaveBeenCalled();
     expect(deletionUnderWay('task')).toBe(false);
@@ -406,7 +442,7 @@ describe('a delete under way', () => {
   it('goes on as confirmed when a list of the paired server names the conversation deleted, and reads no list itself', async () => {
     vi.useFakeTimers();
     const connection = fakeConnection(() => new Promise(() => {}));
-    const outcome = deleteCloudConversation('task', connection);
+    const outcome = deleteCloudConversation('task', LINE, undefined, connection);
     await vi.advanceTimersByTimeAsync(1_000);
     // A list of another server, or one that names another conversation, ends nothing.
     expect(confirmDeletionUnderWay('task', 'another')).toBe(false);
@@ -434,7 +470,7 @@ describe('a delete under way that a list settles', () => {
     });
     const afterwards = vi.fn(async () => undefined);
 
-    await expect(deleteCloudConversation('task', connection, afterwards)).resolves.toBe('deleted');
+    await expect(deleteCloudConversation('task', LINE, afterwards, connection)).resolves.toBe('deleted');
 
     expect(afterwards).toHaveBeenCalledTimes(1);
     expect(useCloudTaskStore.getState().conversations.task).toBeUndefined();
@@ -448,7 +484,7 @@ describe('a delete under way that a list settles', () => {
     const first = vi.fn(async () => undefined);
     const second = vi.fn(async () => undefined);
 
-    const outcomes = [deleteCloudConversation('task', connection, first), deleteCloudConversation('task', connection, second)];
+    const outcomes = [deleteCloudConversation('task', LINE, first, connection), deleteCloudConversation('task', LINE, second, connection)];
     confirm({ ok: true });
 
     await expect(Promise.all(outcomes)).resolves.toEqual(['deleted', 'deleted']);

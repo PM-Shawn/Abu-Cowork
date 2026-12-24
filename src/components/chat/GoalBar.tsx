@@ -142,9 +142,11 @@ function GoalBar({ conversationId }: { conversationId: string }) {
     editButtonRef.current?.focus();
   }, [editing]);
 
+  // The server data the goal in view was read from: a question answered later acts on that data only.
+  const listedUnder = useCloudTaskStore((s) => s.listedUnder);
   const run = useCallback((command: Exclude<GoalCommand, { kind: 'create' }>) => {
     if (cloudId) {
-      void applyCloudGoalCommand(cloudId, command).then((outcome) => {
+      void applyCloudGoalCommand(cloudId, command, listedUnder).then((outcome) => {
         if (!outcome.ok) useToastStore.getState().addToast({ type: 'error', title: outcome.message, ...(outcome.detail ? { message: outcome.detail } : {}) });
       });
       return true;
@@ -152,7 +154,7 @@ function GoalBar({ conversationId }: { conversationId: string }) {
     const outcome = applyGoalCommand(conversationId, command);
     if (!outcome.ok) useToastStore.getState().addToast({ type: 'error', title: outcome.message });
     return outcome.ok;
-  }, [cloudId, conversationId]);
+  }, [cloudId, conversationId, listedUnder]);
 
   const phase = goal?.phase;
   if (!goal || !phase || phase === 'complete') return null;
@@ -183,7 +185,7 @@ function GoalBar({ conversationId }: { conversationId: string }) {
     setSavingEdit(true);
     setEditError(null);
     try {
-      const outcome = await applyCloudGoalCommand(cloudId, { kind: 'edit', objective: draft });
+      const outcome = await applyCloudGoalCommand(cloudId, { kind: 'edit', objective: draft }, listedUnder);
       if (!mountedRef.current) return;
       if (outcome.ok) {
         closeEdit();

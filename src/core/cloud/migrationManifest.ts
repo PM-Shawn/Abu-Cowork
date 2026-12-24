@@ -16,7 +16,7 @@ import { createHlc, type Hlc } from './hlc';
 import { createLibrarySync, newLibraryState, projectFilter, type LibraryFile, type LibrarySnapshot } from './librarySync';
 import { waitForProjectStartup } from '@/core/memdir/projectAccess';
 import type { CloudConnection } from './connection';
-import type { HelloResult, PairedServer } from './client';
+import { CloudDisconnectedError, type CloudClient, type HelloResult, type PairedServer } from './client';
 import { rebuildMemoryIndexAt } from '@/core/memdir/write';
 import { getResolvedLocale } from '@/i18n';
 
@@ -228,13 +228,18 @@ function activeServer(connection: CloudConnection) {
   const { server } = connection.getSnapshot();
   const clock = connection.connectionClock();
   if (!server || !clock) throw new Error('The cloud server is disconnected');
-  return { server, ...clock };
+  return { server, ...clock, call: callOn(connection, server, clock.hello) };
 }
 
-function migrationPort(connection: CloudConnection) {
+/** Requests about the data `server` was greeted with in `hello`. */
+function callOn(connection: CloudConnection, server: PairedServer, hello: HelloResult): CloudClient['call'] {
+  return connection.on({ serverId: server.serverId, deviceId: server.deviceId, dataEpoch: hello.dataEpoch }).call;
+}
+
+function migrationPort(call: CloudClient['call']) {
   return {
-    send: (params: Options) => connection.call('migration.apply', { ...params, clientRequestId: requestId() }),
-    probe: (connector: Connector) => connection.call('connectors.probe', { connector, clientRequestId: requestId() }),
+    send: (params: Options) => call('migration.apply', { ...params, clientRequestId: requestId() }),
+    probe: (connector: Connector) => call('connectors.probe', { connector, clientRequestId: requestId() }),
   };
 }
 
@@ -242,23 +247,23 @@ function uploadKey(server: PairedServer, path: string) {
   return JSON.stringify(['abu-library-upload', server.serverId, server.deviceId, path]);
 }
 
-export async function uploadLibraryFile(connection: CloudConnection, { path, sha256, size }: LibraryFile): Promise<string> {
-  const { server } = activeServer(connection);
+/** Offers a library file to `server` through `call`, which is bound to its data, and sends its bytes. */
+export async function uploadLibraryFile(server: PairedServer, call: CloudClient['call'], { path, sha256, size }: LibraryFile): Promise<string> {
   const key = uploadKey(server, path);
   const raw = localStorage.getItem(key);
   const previous = raw ? JSON.parse(raw) as { sha256: string; size: number; clientRequestId: string } : null;
   const clientRequestId = previous?.sha256 === sha256 && previous.size === size ? previous.clientRequestId : requestId();
   localStorage.setItem(key, JSON.stringify({ sha256, size, clientRequestId }));
-  const header = await connection.call('library.files.put', { path, sha256, size, clientRequestId });
+  const header = await call('library.files.put', { path, sha256, size, clientRequestId });
   const reply = await invokeCloud<{ ok: true } | { ok: false; reason: string }>('bulk.upload', { serverId: server.serverId, path, header });
   if (!reply.ok) throw new Error(`Library upload rejected: ${reply.reason}`);
   return header.transferId;
 }
 
 export async function confirmMigration(connection: CloudConnection, sources: MigrationSources, cloudExclusions: CloudExclusions) {
-  const { server, hello, correction } = activeServer(connection);
+  const { server, hello, correction, call } = activeServer(connection);
   const clock = createHlc(server.deviceId, Date.now, undefined, correction);
-  const port = migrationPort(connection);
+  const port = migrationPort(call);
   const pairing = { serverId: server.serverId, deviceId: server.deviceId };
   const saved = await invokeCloud<MigrationProgress | null>('migration.read', pairing);
   for (const item of saved?.items ?? []) if (item.hlc) clock.observe(item.hlc);
@@ -344,7 +349,7 @@ export async function confirmMigration(connection: CloudConnection, sources: Mig
     const hlc = migrated ? { time: 0, counter: 0, deviceId: server.deviceId }
       : editedAt !== undefined ? { time: Math.max(0, editedAt + correction), counter: 0, deviceId: server.deviceId }
       : edited ? clock.tick() : undefined;
-    const result = await port.send({ [fileCategory(file.path)]: [{ ...source, hlc, transferId: await uploadLibraryFile(connection, file) }] });
+    const result = await port.send({ [fileCategory(file.path)]: [{ ...source, hlc, transferId: await uploadLibraryFile(server, call, file) }] });
     const outcome = result.items.find(row => 'path' in row.item && row.item.path === file.path);
     if (!outcome) throw new Error('Missing library file acknowledgement');
     item.hlc = result.versions?.find(row => row.path === file.path && row.sha256 === file.sha256)?.hlc;
@@ -446,12 +451,13 @@ export function installDesktopLibrarySync(connection: CloudConnection): () => Pr
   async function synchronizeSettings(server: PairedServer, stored: MigrationState, hello: HelloResult, correction: number, save: () => void) {
     settingsChanged = false;
     settingsPullRequested = false;
+    const call = callOn(connection, server, hello);
     const clock = createHlc(server.deviceId, Date.now, stored.settingsClock, correction);
     const pending = { ...stored.pendingSettings };
     let prior = stored.ledger;
     if (stored.epoch !== hello.dataEpoch) {
       delete stored.settingsCursor;
-      const restored = await connection.call('settings.pull', { since: null });
+      const restored = await call('settings.pull', { since: null });
       // Repopulate missing settings after a restore. Existing rows, including tombstones,
       // keep their original conflict order against any edits made on this desktop.
       prior = { localOnly: prior.localOnly };
@@ -463,7 +469,7 @@ export function installDesktopLibrarySync(connection: CloudConnection): () => Pr
     const settings = useSettingsStore.getState();
     const sources = { ...await readMigrationSettings(settings, editedCredentials), preferences: readTaskPreferences(settings, hello.capabilities) };
     if (settingsChanged || connection.connectionClock()?.hello !== hello) return;
-    const port = migrationPort(connection);
+    const port = migrationPort(call);
     const { ledger, result } = await syncMigrationSettings(sources, stored.cloudExclusions, prior, clock.tick, {
       ...port,
       editClock: (category, id) => pending[JSON.stringify([category, id])],
@@ -487,7 +493,7 @@ export function installDesktopLibrarySync(connection: CloudConnection): () => Pr
     if (result.items.some(item => item.status === 'failed')) throw new Error('Settings synchronization was rejected');
     stored.ledger = ledger;
     if (result.items.some(item => item.status === 'unchanged')) delete stored.settingsCursor;
-    const pulled = await connection.call('settings.pull', { since: stored.settingsCursor ?? null });
+    const pulled = await call('settings.pull', { since: stored.settingsCursor ?? null });
     for (const change of pulled.changes) clock.observe(change.hlc);
     if (stored.settingsClock) clock.observe(stored.settingsClock);
     stored.settingsClock = clock.latest();
@@ -525,6 +531,9 @@ export function installDesktopLibrarySync(connection: CloudConnection): () => Pr
         if (bytes.length !== change.size) throw new Error('Library download size does not match');
         return bytes;
       };
+      const connectionTime = status === 'connected' ? connection.connectionClock() : null;
+      const call: CloudClient['call'] = connectionTime
+        ? callOn(connection, server, connectionTime.hello) : () => Promise.reject(new CloudDisconnectedError());
       const library = createLibrarySync(server.deviceId, Date.now, {
         async snapshot(offset) {
           const snapshot = await invokeCloud<LibrarySnapshot>('library.snapshot', { offset });
@@ -534,7 +543,7 @@ export function installDesktopLibrarySync(connection: CloudConnection): () => Pr
           return { ...snapshot, files: filesTaken(snapshot.files, takesSoul) };
         },
         async exchange(projects, origins) {
-          const result = await connection.call('library.push', { changes: [], projects, origins, clientRequestId: requestId() });
+          const result = await call('library.push', { changes: [], projects, origins, clientRequestId: requestId() });
           if (!result.projects || !result.confirmed) throw new Error('Missing project decisions');
           return { projects: result.projects, confirmed: result.confirmed };
         },
@@ -554,13 +563,12 @@ export function installDesktopLibrarySync(connection: CloudConnection): () => Pr
           return applied;
         },
         rebuildMemoryIndex: rebuildMemoryIndexAt,
-        upload: file => uploadLibraryFile(connection, file),
+        upload: file => uploadLibraryFile(server, call, file),
         finishUpload: path => localStorage.removeItem(uploadKey(server, path)),
-        pull: since => connection.call('library.pull', { since }),
-        push: changes => connection.call('library.push', { changes, clientRequestId: requestId() }),
+        pull: since => call('library.pull', { since }),
+        push: changes => call('library.push', { changes, clientRequestId: requestId() }),
         save(state) { stored.library = state; save(); },
       }, { ...stored.library, dataEpoch: stored.library.dataEpoch ?? stored.epoch });
-      const connectionTime = status === 'connected' ? connection.connectionClock() : null;
       if (!connectionTime) {
         await library.capture();
         continue;

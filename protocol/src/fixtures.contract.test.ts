@@ -39,6 +39,7 @@ describe('protocol fixtures', () => {
   it('discovers protocol fixtures', () => {
     expect(RpcErrorCode.nameTakenBySpelling).toBe(-32016);
     expect(RpcErrorCode.certificateFailed).toBe(-32017);
+    expect(RpcErrorCode.dataEpochChanged).toBe(-32018);
     expect(Object.keys(fixtures).length).toBeGreaterThan(0);
   });
 
@@ -301,7 +302,7 @@ describe('RPC validation', () => {
 
   it('takes a change of a cloud conversation that names a model, a permission mode or both, and none that names neither', () => {
     const { params } = methods['tasks.configure'];
-    const change = { conversationId: 'c1', dataEpoch: 'epoch-1', clientRequestId: '00000000-0000-4000-8000-000000000001' };
+    const change = { conversationId: 'c1', clientRequestId: '00000000-0000-4000-8000-000000000001' };
     expect(params.safeParse({ ...change, model: { providerId: 'p', modelId: 'm' } }).success).toBe(true);
     expect(params.safeParse({ ...change, permissionMode: 'smart' }).success).toBe(true);
     expect(params.safeParse(change).success).toBe(false);

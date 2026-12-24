@@ -6,6 +6,7 @@ import { homeDir, resolve as resolvePath, resolveResource } from '@tauri-apps/ap
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { publishPluginActivation, type PluginActivation } from '@/core/plugin/activationPolicy';
 import { useDiscoveryStore } from '@/stores/discoveryStore';
+import { boundRequests } from '@/test/cloudRequests';
 import type { CloudConnection } from './connection';
 import { installDeviceSkillSync, readDeviceSkillFolders, type DeviceSkillFolder } from './deviceSkillSync';
 
@@ -101,12 +102,15 @@ describe('installDeviceSkillSync', () => {
     connected = null;
     listeners = new Set();
     held = new Set();
+    const getSnapshot = () => ({
+      status: connected ? 'connected' : 'offline', server: { serverId: 'office', deviceId: 'd1' }, revision: 1, dataEpoch: 'epoch-1',
+    });
     connection = {
       subscribe: (listener: () => void) => { listeners.add(listener); return () => listeners.delete(listener); },
-      getSnapshot: () => ({ status: connected ? 'connected' : 'offline', server: { serverId: 'office', deviceId: 'd1' }, revision: 1 }),
+      getSnapshot,
       connectionClock: () => connected,
       beforeRuns: (prepare: () => Promise<void>) => { beforeRun = prepare; return () => {}; },
-      call,
+      ...boundRequests(getSnapshot, call),
     } as unknown as CloudConnection;
     call.mockReset().mockImplementation(async (method: string, params: { skills?: { files: { sha256: string }[] }[]; sha256?: string }) => {
       if (method === 'deviceSkills.file.put') return { transferId: params.sha256, kind: 'upload', offset: 0 };

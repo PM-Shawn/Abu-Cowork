@@ -23,7 +23,8 @@ it('reads the optional confirmation only on the marked call', async () => {
 
 const env = vi.hoisted(() => ({ call: vi.fn(), index: {} as Record<string, unknown> }));
 vi.mock('./connection', () => ({ cloudConnection: {
-  call: env.call, getSnapshot: () => ({ status: 'connected', server: { deviceId: 'office', serverId: 'server' } }),
+  on: () => ({ call: env.call }),
+  getSnapshot: () => ({ status: 'connected', server: { deviceId: 'office', serverId: 'server' }, dataEpoch: 'epoch-1' }),
   connectionClock: () => ({ hello: { dataEpoch: 'epoch-1' }, correction: 0 }),
 } }));
 vi.mock('@/core/session/conversationStorage', async importOriginal => ({

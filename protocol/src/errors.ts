@@ -42,6 +42,8 @@ export const RpcErrorCode = {
   nameTakenBySpelling: -32016,
   /** The server could not obtain an HTTPS certificate for Webhook callbacks. */
   certificateFailed: -32017,
+  /** The request names other server data than the receiver holds (a backup was restored since). Nothing was carried out. */
+  dataEpochChanged: -32018,
 } as const;
 export type RpcErrorCode = typeof RpcErrorCode[keyof typeof RpcErrorCode];
 

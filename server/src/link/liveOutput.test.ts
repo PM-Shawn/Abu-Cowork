@@ -5,6 +5,7 @@ import type { RunService } from '../daemon/runs';
 import { LiveViewers, OutputWriter } from './liveOutput';
 import { registerDevice } from '../store/devices';
 import { createServerIdentity } from '../store/identity';
+import { getSetting } from '../store/settings';
 import { testStore } from '../testing/fixtures';
 import { createEventLog } from './events';
 import { IdempotencyCache } from './idempotency';
@@ -44,7 +45,8 @@ function fixture() {
     const call = async (method: string, params: object) => {
       const previous = input;
       input = Promise.withResolvers<Uint8Array | null>();
-      previous.resolve(new TextEncoder().encode(JSON.stringify({ jsonrpc: '2.0', method, params, id: 1 }) + '\n'));
+      previous.resolve(new TextEncoder().encode(JSON.stringify({ jsonrpc: '2.0', method, params, id: 1,
+        ...(method === 'session.hello' ? {} : { dataEpoch: getSetting(store, 'dataEpoch') }) }) + '\n'));
       await vi.advanceTimersByTimeAsync(0);
       return JSON.parse(lines.at(-1)!);
     };

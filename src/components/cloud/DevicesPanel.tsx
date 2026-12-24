@@ -14,6 +14,7 @@ import { Tag } from '@/components/ds/tag';
 import { TextField } from '@/components/ds/text-field';
 import { focusIsOnWindow } from '@/components/toolbox/cardFocus';
 import type { CloudConnection, DeviceItem } from '@/core/cloud/connection';
+import type { DataLine } from '@/core/cloud/dataLine';
 import { formatRelativeTime } from '@/utils/messageTime';
 
 type CloudText = TranslationDict['cloud'];
@@ -73,7 +74,7 @@ export default function DevicesPanel({ connection, thisDeviceId, revision, serve
 }) {
   const { t } = useI18n();
   const confirm = useConfirm();
-  const read = useCallback(() => connection.listDevices(), [connection]);
+  const read = useCallback((line: DataLine) => connection.listDevices(line), [connection]);
   const remember = useCallback((devices: DeviceItem[]) => rememberReadings(server, { devices }), [server]);
   const { items: devices, failure, readOnly, reload, change } = useCloudSettingsList(
     connection, server, revision, connected, () => connected ? null : lastReadings(server)?.devices ?? null, read, remember,
@@ -106,7 +107,7 @@ export default function DevicesPanel({ connection, thisDeviceId, revision, serve
     if (!yes) return;
     setRemoving(device.deviceId);
     try {
-      const result = await change(rows => rows.some(row => sameDevice(row, device)), () => connection.removeDevice(device.deviceId), self);
+      const result = await change(rows => rows.some(row => sameDevice(row, device)), line => connection.removeDevice(line, device.deviceId), self);
       if (!self && result === 'submitted') {
         focusAfterRemoval(index);
       }
@@ -130,7 +131,7 @@ export default function DevicesPanel({ connection, thisDeviceId, revision, serve
         const targets = rows.filter(row => row.deviceId !== thisDeviceId);
         return targets.length === others.length && others.every(device => targets.some(row => sameDevice(row, device)));
       };
-      if (await change(unchanged, () => connection.removeOtherDevices()) === 'submitted') focusAfterRemoval(0);
+      if (await change(unchanged, line => connection.removeOtherDevices(line)) === 'submitted') focusAfterRemoval(0);
     } finally {
       setRemoving(null);
     }
@@ -167,7 +168,7 @@ export default function DevicesPanel({ connection, thisDeviceId, revision, serve
                         device={device}
                         disabled={readOnly}
                         onDone={() => setRenaming(null)}
-                        save={name => change(rows => rows.some(row => sameDevice(row, device)), () => connection.renameDevice(device.deviceId, name))}
+                        save={name => change(rows => rows.some(row => sameDevice(row, device)), line => connection.renameDevice(line, device.deviceId, name))}
                       />
                     ) : (
                       <div className="flex items-center gap-2" data-cloud-device-row={device.deviceId}>

@@ -39,7 +39,7 @@ export function followConversationTeams(connection: CloudConnection): () => void
   const readTeam = async (teamId: string) => {
     if (!hello?.capabilities?.includes('teams') || asked.has(teamId)) return;
     asked.add(teamId);
-    await connection.call('teams.get', { teamId }).then(({ team }) => {
+    await connection.on(connection.currentLine()).call('teams.get', { teamId }).then(({ team }) => {
       if (team) useCloudTaskStore.setState(state => ({ teams: { ...state.teams, [teamId]: team } }));
     }, (error: unknown) => {
       asked.delete(teamId);

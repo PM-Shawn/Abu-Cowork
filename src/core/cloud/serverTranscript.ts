@@ -48,16 +48,17 @@ export async function transcriptForExport(item: CloudConversationState, signal: 
   if (open && open.readOnly && !open.importedFrom && !chat.conversationIndex[id]) return open;
   if (cloudConnection.getSnapshot().status !== 'connected') return null;
   if (dataEpoch === undefined) return null;
+  const { call } = cloudConnection.on({ serverId: server.serverId, deviceId: server.deviceId, dataEpoch });
   const current = () => cloudConnection.getSnapshot().status === 'connected' && !!currentItem();
   const readTarget = async () => {
-    const { items } = await cloudConnection.call('conversations.list', {}, { signal });
+    const { items } = await call('conversations.list', {}, { signal });
     return items.find(entry => entry.id === id);
   };
   // The server projects the ledger anew for each page, including an empty last page.
   let target = await readTarget();
   for (let attempt = 0; attempt < 3 && target && current(); attempt++) {
     const messages = await readTranscript(fromLine =>
-      cloudConnection.call('conversations.read', { id, fromLine, limit: 1000 }, { signal }), current);
+      call('conversations.read', { id, fromLine, limit: 1000 }, { signal }), current);
     if (!messages || !current()) return null;
     const end = await readTarget();
     if (!current() || !end) return null;

@@ -7,6 +7,7 @@ import ToasterMount from '@/components/common/ToasterMount';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import { CloudDisconnectedError, CloudRpcError, type CloudEvent, type PairedServer } from '@/core/cloud/client';
 import { cloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
+import { fakeRequests } from '@/test/cloudRequests';
 import { useHandoffStore } from '@/core/cloud/handoffStore';
 import { initLanguage } from '@/i18n';
 import { useChatStore } from '@/stores/chatStore';
@@ -61,8 +62,8 @@ describe('占用空间 in 设置 → 云端', () => {
       }
     });
     emit = () => { throw new Error('No event listener'); };
-    vi.spyOn(cloudConnection, 'getSnapshot').mockImplementation(() => ({ status, server: SERVER, revision: 1 }));
-    vi.spyOn(cloudConnection, 'call').mockImplementation(call as never);
+    vi.spyOn(cloudConnection, 'getSnapshot').mockImplementation(() => ({ status, server: SERVER, revision: 1, dataEpoch: 'epoch-1' }));
+    fakeRequests().call.mockImplementation(call as never);
     vi.spyOn(cloudConnection, 'onEvent').mockImplementation((listener) => {
       emit = listener;
       return () => {};

@@ -113,8 +113,8 @@ it.each(['first', 'replacement', 'newer', 'failed', 'edited', 'missing', 'replac
       vi.stubGlobal('navigator', { locks: { request: async (_key: string, run: () => Promise<void>) => {
         try { await run(); } finally { finished.resolve(); }
       } } });
-      const snapshot = { server, revision: 1, status: 'connected' };
-      observeBackupConnection({ call, getSnapshot: () => snapshot, subscribe: vi.fn(), onEvent: vi.fn() } as unknown as CloudConnection);
+      const snapshot = { server, revision: 1, status: 'connected', dataEpoch: 'epoch-1' };
+      observeBackupConnection({ on: () => ({ call }), getSnapshot: () => snapshot, subscribe: vi.fn(), onEvent: vi.fn() } as unknown as CloudConnection);
       await finished.promise;
       await vi.advanceTimersByTimeAsync(0);
     };

@@ -6,7 +6,6 @@ import request from '../../../protocol/fixtures/v1/library.files.put.request.jso
 import pulled from '../../../protocol/fixtures/v1/settings.pull.response.json';
 import migration from '../../../protocol/fixtures/v1/migration.apply.request.json';
 import { useSettingsStore } from '@/stores/settingsStore';
-import { cloudConnection } from './connection';
 import { applySettingDeletion, readTaskPreferences, uploadLibraryFile } from './migrationManifest';
 
 it('applies the v1 pulled deletion to the matching desktop model and its migration ledger', async () => {
@@ -36,17 +35,12 @@ it('passes the v1 server resume offset into the desktop bulk request', async () 
   const header = methods['library.files.put'].result.parse(response.result);
   const cloud = vi.fn(async () => ({ ok: true, value: { ok: true } }));
   vi.stubGlobal('__ABU_SHELL__', { cloud });
-  vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue({ server, status: 'connected', revision: 1 });
-  vi.spyOn(cloudConnection, 'connectionClock').mockReturnValue({
-    correction: 0, hello: { dataEpoch: 'epoch' } as NonNullable<ReturnType<typeof cloudConnection.connectionClock>>['hello'],
-  });
-  vi.spyOn(cloudConnection, 'call').mockResolvedValue(header);
+  const call = vi.fn().mockResolvedValue(header);
   try {
-    await expect(uploadLibraryFile(cloudConnection, request.params)).resolves.toBe(header.transferId);
+    await expect(uploadLibraryFile(server, call, request.params)).resolves.toBe(header.transferId);
     expect(cloud).toHaveBeenCalledWith('bulk.upload', { serverId: server.serverId, path: request.params.path, header });
   } finally {
     vi.unstubAllGlobals();
-    vi.restoreAllMocks();
     localStorage.clear();
   }
 });

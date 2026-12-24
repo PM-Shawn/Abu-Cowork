@@ -6,6 +6,7 @@ import type { Message } from '@/types';
 import type { TaskExecution } from '@/types/execution';
 import type { CloudEvent } from './client';
 import { cloudConnection, type CloudSnapshot } from './connection';
+import { lineOf } from './dataLine';
 import { serverConversationId, useHandoffStore } from './handoffStore';
 
 // Each live overlay remembers the saved row it replaced, if one exists.
@@ -50,9 +51,10 @@ export function supportsLiveOutput() {
 
 /** Bound to one displayed copy on one connection. No port dispatcher or local chat actions. */
 export function followLiveOutput(localId: string, id: string, snapshot: CloudSnapshot) {
-  if (!supportsLiveOutput() || !snapshot.server) return () => {};
-  const { serverId, deviceId } = snapshot.server;
-  const epoch = cloudConnection.connectionClock()?.hello.dataEpoch;
+  const line = lineOf(snapshot);
+  if (!supportsLiveOutput() || !line) return () => {};
+  const { serverId, deviceId, dataEpoch: epoch } = line;
+  const { call } = cloudConnection.on(line);
   const indexed = !!useChatStore.getState().conversationIndex[localId];
   let closed = false;
   let failures = 0;
@@ -111,7 +113,7 @@ export function followLiveOutput(localId: string, id: string, snapshot: CloudSna
     unsubscribe();
     pending.length = 0;
     clearAttempt();
-    if (connected()) void Promise.allSettled([cloudConnection.call('conversations.unwatch', {})]);
+    if (connected()) void Promise.allSettled([call('conversations.unwatch', {})]);
   }
 
   function reject(reason: string) {
@@ -206,7 +208,7 @@ export function followLiveOutput(localId: string, id: string, snapshot: CloudSna
   async function read() {
     if (!current()) return;
     reading = true;
-    const [result] = await Promise.allSettled([cloudConnection.call('conversations.watch', { id })]);
+    const [result] = await Promise.allSettled([call('conversations.watch', { id })]);
     reading = false;
     if (!current()) return;
     const queued = pending.splice(0);

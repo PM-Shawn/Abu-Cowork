@@ -17,12 +17,11 @@ export interface CloudTaskChange extends Pick<CloudTaskSettings, 'model' | 'perm
  */
 export async function configureCloudTask(
   cloudId: string,
-  dataEpoch: string,
   change: CloudTaskChange,
   call: CloudClient['call'],
 ): Promise<Pick<CloudGoalOutcome, 'message' | 'detail'> | null> {
   try {
-    await call('tasks.configure', { conversationId: cloudId, dataEpoch, clientRequestId: crypto.randomUUID(), ...change });
+    await call('tasks.configure', { conversationId: cloudId, clientRequestId: crypto.randomUUID(), ...change });
     return null;
   } catch (error) {
     if (error instanceof CloudRpcError && error.code === RpcErrorCode.noModelConfigured) {

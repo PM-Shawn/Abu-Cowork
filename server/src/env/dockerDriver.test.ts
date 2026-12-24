@@ -1201,7 +1201,7 @@ it('replaces the Docker environment for the next queued handoff input when skill
     expect(workers).toHaveLength(1);
 
     await desk.client.call('tasks.queue', {
-      conversationId: id, clientRequestId: newRequestId(), dataEpoch: desk.client.hello!.dataEpoch,
+      conversationId: id, clientRequestId: newRequestId(),
       change: { action: 'resume', inputIds: queue.map(input => input.id) },
     });
     await drain();

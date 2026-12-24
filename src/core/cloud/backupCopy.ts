@@ -2,6 +2,7 @@ import { RpcErrorCode, type methods } from '@abu/protocol';
 import { z } from 'zod';
 import { CloudDisconnectedError, CloudRpcError, type CloudClient, type HelloResult, type PairedServer } from '@/core/cloud/client';
 import type { CloudConnection } from '@/core/cloud/connection';
+import { lineOf, type DataLine } from '@/core/cloud/dataLine';
 import { CloudHostError, invokeCloud, isConnectionLoss } from '@/core/cloud/bridge';
 import { isCurrentCloudConnection } from '@/core/cloud/currentConnection';
 import { getI18n } from '@/i18n';
@@ -314,7 +315,7 @@ function recordSettings(computer: Computer, settings: z.output<typeof copySettin
   changed.dispatchEvent(new Event('change'));
 }
 
-async function synchronizeCopy(connection: CloudConnection, server: Computer, check: () => void) {
+async function synchronizeCopy(connection: CloudConnection, server: DataLine, check: () => void) {
   await navigator.locks.request(settingsKey(server), async () => {
     check();
     const settings = getCopySettings(server);
@@ -339,7 +340,7 @@ async function synchronizeCopy(connection: CloudConnection, server: Computer, ch
       // Keep every verified predecessor until a complete replacement is recorded.
       settings.retained = [...settings.retained ?? [], incoming];
     };
-    await copyLatestBackup(connection, transfer => {
+    await copyLatestBackup(connection.on(server), transfer => {
       const name = 'Abu-' + crypto.randomUUID() + '.abubackup';
       settings.incoming = { name, sha256: transfer.sha256 };
       recordSettings(server, settings);
@@ -390,8 +391,10 @@ function restartCopies(connection: CloudConnection) {
   schedules.set(connection, schedule);
   clearTimeout(schedule.timer);
   schedule.run = undefined;
-  const { server, revision, status } = connection.getSnapshot();
-  if (status !== 'connected' || !server || !getCopySettings(server)?.enabled) return;
+  const snapshot = connection.getSnapshot();
+  const { revision } = snapshot;
+  const server = lineOf(snapshot);
+  if (snapshot.status !== 'connected' || !server || !getCopySettings(server)?.enabled) return;
   const key = settingsKey(server);
   let failures = 0;
   const current = () => schedule.run === run && isCurrentCloudConnection(connection.getSnapshot(), server, revision);
@@ -427,7 +430,7 @@ function restartCopies(connection: CloudConnection) {
   void run();
 }
 
-export async function configureAutomaticBackup(connection: CloudConnection, server: Computer, enabled: boolean, title: string, steps: BackupSteps): Promise<boolean> {
+export async function configureAutomaticBackup(connection: CloudConnection, server: DataLine, enabled: boolean, title: string, steps: BackupSteps): Promise<boolean> {
   const destination = enabled ? await invokeCloud<Destination | null>('backup.choose', { serverId: server.serverId, mode: 'auto', title }) : null;
   steps.check();
   if (enabled && !destination) return false;
@@ -437,7 +440,7 @@ export async function configureAutomaticBackup(connection: CloudConnection, serv
     const previous = getCopySettings(server);
     const clientRequestId = crypto.randomUUID();
     steps.check();
-    await connection.call('backup.autoSet', enabled
+    await connection.on(server).call('backup.autoSet', enabled
       ? { enabled: true, copyToDeviceId: server.deviceId, clientRequestId }
       : { enabled: false, clientRequestId });
     if (destination) {
@@ -464,8 +467,10 @@ export function observeBackupConnection(connection: CloudConnection) {
   let lastServer: string | undefined;
   let lastRevision: number | undefined;
   const connected = () => {
-    const { server, status, revision } = connection.getSnapshot();
-    if (!server || status !== 'connected') {
+    const snapshot = connection.getSnapshot();
+    const { revision } = snapshot;
+    const server = lineOf(snapshot);
+    if (!server || snapshot.status !== 'connected') {
       lastServer = undefined;
       restartCopies(connection);
       return;
@@ -474,7 +479,7 @@ export function observeBackupConnection(connection: CloudConnection) {
     if (lastServer === key && lastRevision === revision) return;
     lastServer = key;
     lastRevision = revision;
-    void confirmSavedBackups(connection, server, () => isCurrentCloudConnection(connection.getSnapshot(), server, revision));
+    void confirmSavedBackups(connection.on(server), server, () => isCurrentCloudConnection(connection.getSnapshot(), server, revision));
     restartCopies(connection);
   };
   connection.subscribe(connected);

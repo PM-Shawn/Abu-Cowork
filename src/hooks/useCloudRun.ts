@@ -1,6 +1,7 @@
 import { useContext, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { CloudConnectionContext } from '@/hooks/useCloudConnection';
 import type { CloudSnapshot } from '@/core/cloud/connection';
+import { lineOf } from '@/core/cloud/dataLine';
 import { useCloudTaskStore, type CloudConversationState } from '@/stores/cloudTaskStore';
 
 const STOP_RESEND_MS = 8000;
@@ -37,14 +38,15 @@ export function useCloudStop(cloudId: string | undefined) {
     return () => clearTimeout(timer);
   }, [busy]);
   const stop = async () => {
-    if (!cloudId || (request.current && !retry) || offline || cloud.getSnapshot() !== snapshot
+    const line = lineOf(snapshot);
+    if (!cloudId || !line || (request.current && !retry) || offline || cloud.getSnapshot() !== snapshot
       || useCloudTaskStore.getState().conversations[cloudId] !== listed) return;
     const id = request.current ?? crypto.randomUUID();
     request.current = id;
     setRetry(false);
     setBusy(true);
     try {
-      await cloud.stopViewedTask(cloudId, id);
+      await cloud.stopViewedTask(line, cloudId, id);
     } finally {
       if (request.current === id) {
         request.current = null;

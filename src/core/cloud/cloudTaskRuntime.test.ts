@@ -7,7 +7,8 @@ import { events, methods, RpcErrorCode } from '@abu/protocol';
 import { createUploadRecords } from '../../../electron/cloud/uploadRecords.cjs';
 import { testDir } from '../../../server/src/testing/fixtures';
 import type { CloudConnection, CloudSnapshot } from './connection';
-import { CloudDisconnectedError, CloudRpcError, type CloudEvent } from './client';
+import { CloudDataChangedError, CloudDisconnectedError, CloudRpcError, type CloudEvent } from './client';
+import { lineOf, sameLine, type DataLine } from './dataLine';
 import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { pendingDatabase } from '@/test/pendingDatabase';
@@ -36,6 +37,7 @@ import {
   sendCloudFollowUpFromConversation,
   sendCloudTaskFromConversation,
   startCloudTaskWatch,
+  writeBackToConversation,
 } from './cloudTaskRuntime';
 
 const SERVER = { deviceId: 'd1', serverId: 's1', serverName: 'srv', serverEndpointId: 'e1' };
@@ -108,8 +110,10 @@ function preparingRecordHost(records: UploadRecord[] = [], answers: Record<strin
   return uploadRecordHost(records, { ...uploadRecordAnswers(records), ...answers });
 }
 
-function fakeConnection(call:(method: string, params: Record<string, unknown>) => Promise<unknown>) {
-  const snapshot: CloudSnapshot = { status: 'connected', revision: 1, server: SERVER };
+/** A connection whose requests `call` answers; one bound to other server data than its snapshot's never reaches it. */
+function fakeConnection(answer: (method: string, params: Record<string, unknown>) => Promise<unknown>) {
+  const snapshot: CloudSnapshot = { status: 'connected', revision: 1, server: SERVER, dataEpoch: 'epoch-1' };
+  const call = vi.fn(answer);
   const eventListeners = new Set<(event: CloudEvent) => void>();
   const connection = {
     subscribe: () => () => {},
@@ -121,8 +125,10 @@ function fakeConnection(call:(method: string, params: Record<string, unknown>) =
     connectionClock: () => ({ hello: { dataEpoch: 'epoch-1' }, correction: 0 }),
     start: vi.fn(async () => {}),
     connect: vi.fn(async () => {}),
-    call: vi.fn(call),
-  } as unknown as CloudConnection;
+    call,
+    on: (line: DataLine) => ({ call: (method: string, params: Record<string, unknown>) =>
+      sameLine(line, lineOf(connection.getSnapshot())!) ? connection.call(method, params) : Promise.reject(new CloudDataChangedError()) }),
+  } as unknown as CloudConnection & { call: typeof call };
   const emit = (event: CloudEvent) => { for (const listener of eventListeners) listener(event); };
   return { connection, emit };
 }
@@ -144,6 +150,28 @@ describe('cloud task runtime', () => {
     vi.mocked(listen).mockImplementation(async () => () => {});
   });
 
+  it('tells a server whose data was replaced nothing about results written before, and keeps their record', async () => {
+    const { connection } = fakeConnection(async (method) => {
+      if (method === 'results.changes') return { revision: 3, changes: [], excluded: [] };
+      throw new Error(method);
+    });
+    const saved: unknown[] = [];
+    installHost({
+      'writeBack.list': () => [],
+      'writeBack.inspect': () => ({ rootExists: true, rootIdentity: { device: '1', inode: '2' }, files: {} }),
+      'writeBack.save': ({ record }) => {
+        saved.push(record);
+        // The backup is restored while the files are being written.
+        connection.getSnapshot = () => ({ status: 'connected', revision: 2, server: SERVER, dataEpoch: 'epoch-2' });
+        return null;
+      },
+    });
+
+    await expect(writeBackToConversation(connection, 'cloud', '/work/report', recordingRecorder().recorder)).rejects.toThrow(CloudDataChangedError);
+    expect(connection.call.mock.calls.map(([method]) => method)).toEqual(['results.changes']);
+    expect(saved).toEqual([expect.objectContaining({ conversationId: 'cloud', revision: 3 })]);
+  });
+
   afterEach(() => {
     emptyStore();
     delete (globalThis as { __ABU_SHELL__?: unknown }).__ABU_SHELL__;
@@ -159,7 +187,7 @@ describe('cloud task runtime', () => {
       const original = useCloudTaskStore.getState().sends.local;
       expect(original.phase).toBe('failed');
       const other = fakeConnection(async () => ({ conversationId: 'other' })).connection;
-      vi.spyOn(other, 'getSnapshot').mockReturnValue({ status: 'connected', revision: 2, server: { ...SERVER, serverId: 'different' } });
+      vi.spyOn(other, 'getSnapshot').mockReturnValue({ status: 'connected', revision: 2, server: { ...SERVER, serverId: 'different' }, dataEpoch: 'epoch-1' });
       await sendCloudTaskFromConversation(other, 'local', request);
       expect(other.call).not.toHaveBeenCalled();
       expect(useCloudTaskStore.getState().sends.local).toBe(original);
@@ -782,7 +810,7 @@ describe('cloud task runtime', () => {
       useCloudTaskStore.getState().setUploadRequest('local-1', { clientRequestId: record.clientRequestId, messageId: 'm1' });
       useCloudTaskStore.getState().setSend('local-1', { phase: 'failed', sentBytes: 0, totalBytes: 0, request, record, failure: { kind: 'offline' } });
       const snapshot = refusal === null
-        ? vi.spyOn(connection, 'getSnapshot').mockReturnValue({ status: 'offline', revision: 2, server: SERVER })
+        ? vi.spyOn(connection, 'getSnapshot').mockReturnValue({ status: 'offline', revision: 2, server: SERVER, dataEpoch: 'epoch-1' })
         : undefined;
 
       await abandonCloudSend(connection, 'local-1');
@@ -852,7 +880,7 @@ describe('cloud task runtime', () => {
       expect(useCloudTaskStore.getState().sends['local-1']).toMatchObject({ phase: 'failed' });
       expect(kept).toEqual([expect.objectContaining({ clientRequestId: record.clientRequestId, uploadId: 'u1', creating: true })]);
 
-      const snapshot = vi.spyOn(connection, 'getSnapshot').mockReturnValue({ status: 'offline', revision: 2, server: SERVER });
+      const snapshot = vi.spyOn(connection, 'getSnapshot').mockReturnValue({ status: 'offline', revision: 2, server: SERVER, dataEpoch: 'epoch-1' });
       vi.mocked(connection.call).mockClear();
       await abandonCloudSend(connection, 'local-1');
       expect(useCloudTaskStore.getState().sends['local-1']).toBeUndefined();
@@ -1640,7 +1668,7 @@ describe('cloud task runtime', () => {
         useCloudTaskStore.setState({ links: { shown: { cloudId: 'task', serverId: 's1' }, second: { cloudId: 'task-2', serverId: 's1' } } });
         const { stops, end } = await watchListing(['task', 'task-2'], async (connection) => {
           // Paired with another server while the commands of the first copy are stopped.
-          Object.assign(connection.getSnapshot(), { server: { ...SERVER, serverId: 's2' } });
+          vi.spyOn(connection, 'getSnapshot').mockReturnValue({ ...connection.getSnapshot(), revision: 2, server: { ...SERVER, serverId: 's2' } });
           return null;
         });
         try {

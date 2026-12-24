@@ -33,7 +33,7 @@ import { listDeviceTools, replaceDeviceTools } from './connectors';
 import { openFileSession } from './testing/fileServer';
 import { registerHandoffMethods } from './handoff';
 import { PENDING_MIRROR_PREFIX, registerMirrorMethods } from './mirrors';
-import { setSetting } from '../store/settings';
+import { getSetting, setSetting } from '../store/settings';
 import { newRequestId } from '../testing/linkFixture';
 import cloudPackage from '../../../protocol/fixtures/v1/handoff.toCloud.request.json';
 import { RECOVERED_OUTPUT_BYTES } from './commandLog';
@@ -311,11 +311,10 @@ describe('RunService', () => {
     expect(await fs.readFile(file, 'utf8')).toBe('B');
   }, 60_000);
 
-  it('rejects an old queue after another device resumes it or the epoch changes', async () => {
+  it('rejects an old queue after another device resumes it', async () => {
     const fixture = await open({ answer: () => 'Done.' });
     const router = new MethodRouter();
     registerRunMethods(router, () => fixture.service);
-    setSetting(fixture.store, 'dataEpoch', 'line-1');
     fixture.createConversation('a');
     const source = path.join(fixture.store.dataDir, 'home/.abu/skills/report');
     await fs.mkdir(source, { recursive: true });
@@ -326,11 +325,8 @@ describe('RunService', () => {
     const old = fixture.service.queuedInputs('a');
     expect(old).toMatchObject([{ id: 'B', paused: true }]);
     await fs.unlink(path.join(source, 'link'));
-    const resume = () => router.get('tasks.queue')!({ conversationId: 'a', dataEpoch: 'line-1',
+    const resume = () => router.get('tasks.queue')!({ conversationId: 'a',
       clientRequestId: newRequestId(), change: { action: 'resume', inputIds: old.map(input => input.id) } } as never, {} as never);
-    setSetting(fixture.store, 'dataEpoch', 'line-2');
-    expect(resume).toThrow('Queue data epoch changed');
-    setSetting(fixture.store, 'dataEpoch', 'line-1');
     resume();
     await until(fixture, stateIs(fixture, 'a', 'finished'));
     expect(resume).toThrow('Cannot resume this queue');
@@ -1067,7 +1063,7 @@ describe('RunService', () => {
           storageFault.renameTarget = fixture.runState(id);
           const finish = registry.beginActivity();
           await expect(registry.sessions()[0]['handleLine'](JSON.stringify({
-            jsonrpc: '2.0', id: 71, method: 'handoff.cancel',
+            jsonrpc: '2.0', id: 71, method: 'handoff.cancel', dataEpoch: getSetting(fixture.store, 'dataEpoch'),
             params: { conversationId: id, requestId, clientRequestId: newRequestId() },
           }), finish).finally(finish)).rejects.toBeInstanceOf(StorageFailure);
           storageFault.renameTarget = '';
@@ -1319,7 +1315,7 @@ describe('RunService', () => {
       storageFault.renameTarget = path.join(folder, 'messages.jsonl');
       const finish = registry.beginActivity();
       await expect(registry.sessions()[0]['handleLine'](JSON.stringify({
-        jsonrpc: '2.0', id: 72, method: 'handoff.toCloud', params: {
+        jsonrpc: '2.0', id: 72, method: 'handoff.toCloud', dataEpoch: getSetting(fixture.store, 'dataEpoch'), params: {
           conversationId: id, locationRevision: 0, clientRequestId: newRequestId(),
           origin: { deviceId: desk.device.deviceId }, package: { ...packet, goal: null },
         },
@@ -1693,6 +1689,7 @@ describe('RunService', () => {
         const written = lines().length;
         // The server is restored from a backup; this computer continued the conversation after it.
         setSetting(fixture.store, 'dataEpoch', 'restored');
+        await desk.reconnect();
         expect(await desk.client.call('handoff.reclaim', { conversationId: 'a', clientRequestId: newRequestId() })).toEqual({ ok: true });
         const desk1 = { id: 'desk-1', role: 'user' as const, content: 'Written on the computer', timestamp: 9 };
         const mirror = () => desk.client.call('conversations.mirror', { id: 'a', index: { version: 1, entries: { a: { id: 'a', title: 'Report', createdAt: 1, updatedAt: Date.now() } } },
@@ -1733,6 +1730,7 @@ describe('RunService', () => {
         await until(fixture, () => fixture.model.calls.length === 1);
         expect(workers).toHaveBeenCalledTimes(1);
         setSetting(fixture.store, 'dataEpoch', 'restored');
+        await desk.reconnect();
         expect(await desk.client.call('handoff.reclaim', { conversationId: 'a', clientRequestId: newRequestId() })).toEqual({ ok: true });
         const stops = () => requests.filter(method => method === 'worker.stopAtStepBoundary' || method === 'worker.abort');
         await vi.advanceTimersByTimeAsync(0);
@@ -1782,6 +1780,7 @@ describe('RunService', () => {
         await until(fixture, () => external ? fixture.model.pages.length === 1 : fixture.model.calls.length === 1);
         expect(workers).toHaveBeenCalledTimes(1);
         setSetting(fixture.store, 'dataEpoch', 'restored');
+        await desk.reconnect();
         expect(await desk.client.call('handoff.reclaim', { conversationId: 'a', clientRequestId: newRequestId() })).toEqual({ ok: true });
         await until(fixture, stateIs(fixture, 'a', 'stopped', 'failed', 'finished', 'waiting'));
         expect(runOf(fixture, 'a')).toMatchObject({ state: 'stopped', error: 'restoredElsewhere' });

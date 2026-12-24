@@ -168,7 +168,7 @@ function obstructWrite(kind: 'workspace' | 'goal' | 'start') {
 async function obstructCreate(kind: 'workspace' | 'goal' | 'start') {
   const { dataDir, db } = f.store;
   obstructWrite(kind);
-  const line = JSON.stringify({ jsonrpc: '2.0', id: 42, method: 'tasks.create', params: goalParams(f) });
+  const line = JSON.stringify({ jsonrpc: '2.0', id: 42, method: 'tasks.create', dataEpoch: f.desk.client.hello!.dataEpoch, params: goalParams(f) });
   const [reply] = await Promise.allSettled([f.dispatch(line)]);
   const row = db.prepare("SELECT id,conversation_id FROM runs WHERE id != 'run' AND state='queued' ORDER BY rowid DESC LIMIT 1").get()!;
   const id = String(row.conversation_id);
@@ -2581,7 +2581,7 @@ it.each(['success', 'failure'])('publishes a transferred run only after its star
   };
   if (mode === 'failure') {
     obstructWrite('start');
-    const line = JSON.stringify({ jsonrpc: '2.0', id: 93, method: 'handoff.toCloud', params });
+    const line = JSON.stringify({ jsonrpc: '2.0', id: 93, method: 'handoff.toCloud', dataEpoch: f.desk.client.hello!.dataEpoch, params });
     await expect(f.dispatch(line)).rejects.toMatchObject({
       name: 'StorageFailure', cause: { code: 'EISDIR' },
     });
@@ -3474,7 +3474,7 @@ it('classifies a failed descriptor write at the start file operation', async () 
   });
   syncBuiltinESMExports();
   try {
-    const line = JSON.stringify({ jsonrpc: '2.0', id: 92, method: 'tasks.create', params: goalParams(f) });
+    const line = JSON.stringify({ jsonrpc: '2.0', id: 92, method: 'tasks.create', dataEpoch: f.desk.client.hello!.dataEpoch, params: goalParams(f) });
     await expect(f.dispatch(line)).rejects.toMatchObject({
       name: 'StorageFailure', cause: { code: 'EBADF', syscall: 'write' },
     });
@@ -3582,7 +3582,7 @@ it.each(['goal.changed', 'goal.json'])('replays a committed stop exactly once af
   if (fault === 'goal.json') mkdirSync(tmp);
   else f.store.db.exec(`CREATE TEMP TRIGGER fail_event BEFORE INSERT ON events WHEN NEW.type='goal.changed'
     BEGIN SELECT RAISE(ABORT,'event insert failed'); END`);
-  const line = JSON.stringify({ jsonrpc: '2.0', id: 53, method: 'tasks.stop', params });
+  const line = JSON.stringify({ jsonrpc: '2.0', id: 53, method: 'tasks.stop', dataEpoch: f.desk.client.hello!.dataEpoch, params });
   await expect(f.dispatch(line)).rejects.toBeInstanceOf(StorageFailure);
   if (fault === 'goal.json') rmSync(tmp, { recursive: true });
   else f.store.db.exec('DROP TRIGGER fail_event');
@@ -3920,7 +3920,7 @@ it('replays a committed replacement after goal.json could not be written', async
   const path = join(f.store.dataDir, 'conversations', conversationId, 'goal.json.tmp');
   mkdirSync(path);
   const params = { conversationId, objective: 'Other', replacesGoalId: goal!.state.id, clientRequestId: newRequestId() };
-  const line = JSON.stringify({ jsonrpc: '2.0', id: 43, method: 'goals.set', params });
+  const line = JSON.stringify({ jsonrpc: '2.0', id: 43, method: 'goals.set', dataEpoch: f.desk.client.hello!.dataEpoch, params });
   await expect(f.dispatch(line)).rejects.toMatchObject({ name: 'StorageFailure' });
   rmSync(path, { recursive: true });
   const id = f.service.goals.activations.get(conversationId)!.goalId;
@@ -3990,7 +3990,7 @@ it.each(['missing', 'json', 'fields', 'ELOOP'])('classifies a queued start file 
   if (kind === 'ELOOP') {
     symlinkSync(path, path);
     const params = { conversationId, clientRequestId: newRequestId() };
-    const line = JSON.stringify({ jsonrpc: '2.0', id: 44, method: 'tasks.stop', params });
+    const line = JSON.stringify({ jsonrpc: '2.0', id: 44, method: 'tasks.stop', dataEpoch: f.desk.client.hello!.dataEpoch, params });
     await expect(f.dispatch(line)).rejects.toMatchObject({ name: 'StorageFailure', cause: { code: kind } });
     expect(f.service.run(run.id).state).toBe('queued');
     return;
@@ -4364,6 +4364,7 @@ it('leaves the goal file and events alone when reclaim stops a queued goal round
   const before = readFileSync(path, 'utf8');
   f.published.length = 0;
   setSetting(f.store, 'dataEpoch', newRequestId());
+  await f.desk.reconnect();
   await f.desk.client.call('handoff.reclaim', { conversationId, clientRequestId: newRequestId() });
   expect(f.store.db.prepare('SELECT location FROM conversations WHERE id=?').get(conversationId)).toEqual({ location: 'device' });
   expect(f.service.goals.activations.get(conversationId)).toBeUndefined();

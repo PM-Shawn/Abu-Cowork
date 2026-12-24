@@ -17,6 +17,7 @@ import { Tag } from '@/components/ds/tag';
 import SettingsSectionHeader from '@/components/settings/SettingsSectionHeader';
 import { focusIsOnWindow } from '@/components/toolbox/cardFocus';
 import type { BrowserLoginItem, CloudConnection } from '@/core/cloud/connection';
+import type { DataLine } from '@/core/cloud/dataLine';
 import { useCloudConnection } from '@/hooks/useCloudConnection';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { createCloudTaskDeps } from '@/core/cloud/cloudTaskRuntime';
@@ -45,7 +46,7 @@ function BrowserLoginsSection({ connection, revision, server, connected }: {
 
   /** The site whose 「重新登录」 had the focus when the list that takes the button away arrived. */
   const rowToFocus = useRef<string | null>(null);
-  const read = useCallback(() => connection.listBrowserLogins(), [connection]);
+  const read = useCallback((line: DataLine) => connection.listBrowserLogins(line), [connection]);
   const remember = useCallback((logins: BrowserLoginItem[]) => {
     const focused = document.activeElement;
     rowToFocus.current = focused instanceof HTMLElement ? focused.dataset.cloudBrowserLoginRelogin ?? null : null;
@@ -108,7 +109,7 @@ function BrowserLoginsSection({ connection, revision, server, connected }: {
     if (!yes) return;
     setClearing(item.site);
     try {
-      if (await change(hasLogin(item), () => connection.deleteBrowserLogin(item.site)) === 'submitted') focusAfterRemoval(index);
+      if (await change(hasLogin(item), line => connection.deleteBrowserLogin(line, item.site)) === 'submitted') focusAfterRemoval(index);
     } finally {
       setClearing(null);
     }
@@ -230,10 +231,8 @@ export default function CloudSettings() {
   const cached = server && lastReadings(server);
   const unavailable = status === 'offline' || status === 'failed' ||
     (status === 'connecting' && (connection.retrying || slow === server || !!cached));
-  const folderDeps = useMemo(
-    () => (server ? createCloudTaskDeps(connection) : null),
-    [connection, server],
-  );
+  // The folders are read and changed on one set of server data: other data begins the panel's work anew.
+  const folderDeps = useMemo(() => createCloudTaskDeps(connection, snapshot), [connection, snapshot]);
 
   return (
     <div className="space-y-6" data-testid="cloud-settings">

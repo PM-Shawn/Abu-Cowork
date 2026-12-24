@@ -82,6 +82,18 @@ export class CloudDisconnectedError extends Error {
   }
 }
 
+/**
+ * The request rests on server data the server no longer holds (a backup was restored, or this
+ * computer paired anew). Nothing was carried out; the connection the caller read from is over.
+ */
+export class CloudDataChangedError extends CloudDisconnectedError {
+  constructor() {
+    super();
+    this.message = 'The cloud server holds other data now';
+    this.name = 'CloudDataChangedError';
+  }
+}
+
 /** The caller gave up a request before its answer came (`CallOptions.signal`). */
 export class CloudRequestWithdrawnError extends Error {
   constructor() {
@@ -262,7 +274,7 @@ export class CloudClient {
   private prepareRequest<M extends RpcMethod>(link: CloudLink, method: M, params: Params<M>, signal?: AbortSignal) {
     const id = this.nextId++;
     const checked = methods[method].params.parse(params) as Record<string, never>;
-    const line = encodeLine({ jsonrpc: '2.0', id, method, params: checked });
+    const line = encodeLine({ jsonrpc: '2.0', id, method, ...(method !== 'session.hello' && { dataEpoch: this.hello!.dataEpoch }), params: checked });
     let sent = false;
     return { line, send: () => {
       if (this.link !== link) throw new CloudDisconnectedError();
@@ -396,6 +408,10 @@ export class CloudClient {
           await link.send(encodeLine({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'Device method unavailable' } }));
           return;
         }
+        if (message.dataEpoch !== this.hello!.dataEpoch) {
+          await link.send(encodeLine({ jsonrpc: '2.0', id: message.id, error: { code: RpcErrorCode.dataEpochChanged, message: 'The request belongs to other server data' } }));
+          return;
+        }
         // A device operation can call back into this same session (for example, a handoff).
         // Its reply must remain readable while the device operation is in progress.
         const answer = Promise.resolve().then(() => handler(methods[method].params.parse(message.params) as never))
@@ -436,7 +452,8 @@ export class CloudClient {
       const detail = message.error.code === RpcErrorCode.diskFull ? this.options.onDiskFull?.()
         : message.error.code === RpcErrorCode.noModelConfigured ? this.options.onNoModelConfigured?.()
         : undefined;
-      pending.reject(new CloudRpcError(message.error.code, detail ?? message.error.message));
+      pending.reject(message.error.code === RpcErrorCode.dataEpochChanged ? new CloudDataChangedError()
+        : new CloudRpcError(message.error.code, detail ?? message.error.message));
     }
     else pending.resolve(message.result);
     this.pending.delete(message.id);

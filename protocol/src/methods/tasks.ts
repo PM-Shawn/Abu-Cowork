@@ -4,7 +4,7 @@ import { ack, base64, clientRequestId, id, jsonObject, jsonValue, mutation, time
 import { filePath } from './files.ts';
 
 export const permissionMode = z.enum(['standard', 'smart', 'autonomous']);
-const modelRef = z.strictObject({ providerId: id, modelId: id });
+export const modelRef = z.strictObject({ providerId: id, modelId: id });
 /** The team of a cloud conversation. Without a name when the server no longer has the team. */
 const conversationTeam = z.strictObject({ id, name: z.string().min(1).optional() });
 /** How much of the model's context window the last request of a conversation took, and by what. */
@@ -42,7 +42,7 @@ export const runFailureReason = z.enum([
 export const MIRROR_REQUEST_BYTES = 8 * 1024 ** 2;
 const uuidLength = 36;
 const mirrorEnvelopeBytes = JSON.stringify({ jsonrpc: '2.0', id: Number.MAX_SAFE_INTEGER, method: 'conversations.mirror.chunk',
-  params: { conversationId: 'c'.repeat(128), transferId: '0'.repeat(uuidLength), offset: Number.MAX_SAFE_INTEGER,
+  dataEpoch: '0'.repeat(uuidLength), params: { conversationId: 'c'.repeat(128), transferId: '0'.repeat(uuidLength), offset: Number.MAX_SAFE_INTEGER,
     data: '', last: false, clientRequestId: '0'.repeat(uuidLength) } }).length + 1;
 export const MIRROR_CHUNK_BASE64_LENGTH = 4 * Math.floor((MIRROR_REQUEST_BYTES - mirrorEnvelopeBytes) / 4);
 
@@ -247,7 +247,7 @@ export const taskMethods = {
   // the server cannot run answers `noModelConfigured`.
   'tasks.configure': {
     params: mutation({
-      conversationId: id, dataEpoch: id, model: modelRef.optional(), permissionMode: permissionMode.optional(), teamId: id.nullable().optional(),
+      conversationId: id, model: modelRef.optional(), permissionMode: permissionMode.optional(), teamId: id.nullable().optional(),
     }).refine(({ model, permissionMode: mode, teamId }) => model !== undefined || mode !== undefined || teamId !== undefined, {
       message: 'A change of the settings names a model, a permission mode or a team',
     }),
@@ -255,9 +255,9 @@ export const taskMethods = {
   },
   // `/compact` in a cloud conversation with no run in progress. The compaction is a run of its own:
   // the answer names it, and its `run.state` tells how it ended.
-  'tasks.compact': { params: mutation({ conversationId: id, dataEpoch: id }), result: z.strictObject({ runId: id }) },
+  'tasks.compact': { params: conversationMutation, result: z.strictObject({ runId: id }) },
   'tasks.queue': {
-    params: mutation({ conversationId: id, dataEpoch: id, change: z.discriminatedUnion('action', [
+    params: mutation({ conversationId: id, change: z.discriminatedUnion('action', [
       z.strictObject({ action: z.enum(['cancel', 'defer']), inputId: id }),
       z.strictObject({ action: z.literal('resume'), inputIds: z.array(id).min(1) }),
       z.strictObject({ action: z.literal('restore'), inputs: z.array(handoffQueuedInput).min(1) }),

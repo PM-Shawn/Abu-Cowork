@@ -1,5 +1,6 @@
 import { useCallback, useContext, useSyncExternalStore } from 'react';
 import { configureCloudTask, type CloudTaskChange } from '@/core/cloud/cloudTaskSettings';
+import { lineOf } from '@/core/cloud/dataLine';
 import { cloudTeamRefusal, cloudTeamRefusalText } from '@/core/cloud/teamSync';
 import { CloudConnectionContext } from '@/hooks/useCloudConnection';
 import { useCloudConversationId } from '@/hooks/useConversationMove';
@@ -32,7 +33,6 @@ export function useChangeCloudTaskSettings(id: string | null | undefined) {
   const blocked = sending ? t.cloud.settingsAfterSend
     : !cloudId || readOnConnection(listed, snapshot) ? undefined
       : waitsForConnection ? t.cloud.connecting : t.cloud.serverOffline;
-  const dataEpoch = listed?.listOrigin?.dataEpoch;
 
   /** Resolves true once the server saved the change; a failed one gives a notice and leaves the value as it was. */
   const change = useCallback(async (settings: CloudTaskChange): Promise<boolean> => {
@@ -43,19 +43,20 @@ export function useChangeCloudTaskSettings(id: string | null | undefined) {
       addToast({ type: 'error', title: cloudTeamRefusalText(t, refusal) });
       return false;
     }
-    if (blocked || !cloudId || !dataEpoch) {
+    const line = lineOf(snapshot);
+    if (blocked || !cloudId || !line) {
       addToast({ type: 'error', title: blocked ?? t.cloud.connecting });
       return false;
     }
     if (store.savingSettings[cloudId]) return false;
     store.setSavingSettings(cloudId, true);
     try {
-      const failure = await configureCloudTask(cloudId, dataEpoch, settings, cloud.call);
+      const failure = await configureCloudTask(cloudId, settings, cloud.on(line).call);
       if (failure) addToast({ type: 'error', title: failure.message, ...(failure.detail && { message: failure.detail }) });
       return !failure;
     } finally {
       store.setSavingSettings(cloudId, false);
     }
-  }, [blocked, cloudId, dataEpoch, cloud, t]);
+  }, [blocked, cloudId, snapshot, cloud, t]);
   return { change: cloudId ? change : undefined, blocked, busy };
 }

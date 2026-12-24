@@ -2,6 +2,7 @@ import { RpcErrorCode } from '@abu/protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { setLanguage } from '@/i18n';
 import { useToastStore } from '@/stores/toastStore';
+import { boundRequests } from '@/test/cloudRequests';
 import {
   backupCopyDate, configureAutomaticBackup, confirmSavedBackups, copyLatestBackup, latestBackup, observeBackupConnection, restoreBackupFromComputer,
   saveBackupToComputer, uploadUnlockedBackup,
@@ -14,6 +15,7 @@ const bytes = new TextEncoder().encode('abc');
 const sha256 = 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad';
 const backup = { id: 'backup', createdAt: 2, sequence: 2, size: 3, sha256 };
 const computer = { serverId: 'server', deviceId: 'device' };
+const line = { ...computer, dataEpoch: 'epoch-1' };
 /** Where the reports of saved backups the server has not answered yet are kept for `computer`. */
 const pendingKey = 'abu-backup-saved-pending:server:device';
 const savedOnDisk = async (action: string) => ({ ok: true, value: action === 'backup.choose'
@@ -49,7 +51,7 @@ describe('automatic copies on this computer', () => {
   });
 
   function automatic() {
-    const snapshot = { status: 'connected', revision: 1, server: { ...computer } };
+    const snapshot = { status: 'connected', revision: 1, server: { ...computer }, dataEpoch: line.dataEpoch };
     const listeners = new Set<() => void>();
     const list = vi.fn(async () => ({ items: [] as (typeof backup)[] }));
     const host = vi.fn(async (_action: string, request: { name?: string }) => ({ ok: true, value: {
@@ -61,7 +63,7 @@ describe('automatic copies on this computer', () => {
       if (method === 'backup.autoSet') return { ok: true };
       return server().call(method);
     });
-    const connection = { call, getSnapshot: () => snapshot, onEvent: () => () => {},
+    const connection = { on: () => ({ call }), getSnapshot: () => snapshot, onEvent: () => () => {},
       subscribe: (listener: () => void) => listeners.add(listener) } as unknown as CloudConnection;
     const signal = () => { listeners.forEach(listener => listener()); };
     const start = async () => {
@@ -154,14 +156,14 @@ describe('automatic copies on this computer', () => {
     if (kind === 'offline') snapshot.status = 'offline';
     if (kind === 'device') snapshot.server.deviceId = 'different';
     if (kind === 'server') snapshot.server.serverId = 'different';
-    if (kind === 'disable') await configureAutomaticBackup(connection, computer, false, '', steps);
+    if (kind === 'disable') await configureAutomaticBackup(connection, line, false, '', steps);
     signal();
     expect(vi.getTimerCount()).toBe(0);
     await advance(120);
     expect(list).toHaveBeenCalledOnce();
     snapshot.server = { ...computer };
     snapshot.status = 'connected';
-    if (kind === 'disable') await configureAutomaticBackup(connection, computer, true, '', steps);
+    if (kind === 'disable') await configureAutomaticBackup(connection, line, true, '', steps);
     else signal();
     await advance(0);
     expect(list).toHaveBeenCalledTimes(2);
@@ -285,9 +287,10 @@ describe('desktop backup copies', () => {
       expect(JSON.parse(localStorage.getItem(pendingKey)!)).toEqual(['backup']);
       lost = undefined;
       const listeners: (() => void)[] = [];
+      const getSnapshot = () => ({ status: 'connected', server: { ...computer, name: 'Server' }, dataEpoch: 'epoch-1' });
       const connection = {
-        call, subscribe: (listener: () => void) => { listeners.push(listener); return () => {}; },
-        getSnapshot: () => ({ status: 'connected', server: { ...computer, name: 'Server' } }), onEvent: () => () => {},
+        ...boundRequests(getSnapshot, call), subscribe: (listener: () => void) => { listeners.push(listener); return () => {}; },
+        getSnapshot, onEvent: () => () => {},
       } as unknown as CloudConnection;
       observeBackupConnection(connection);
       await vi.waitFor(() => expect(localStorage.getItem(pendingKey)).toBeNull());

@@ -25,10 +25,11 @@ vi.mock('@/components/ds/button', async (importOriginal) => {
 import { DesignSystemProvider } from '@/components/ds/provider';
 import { format, getI18n, getLanguageSetting, initLanguage } from '@/i18n';
 import { RpcErrorCode } from '@abu/protocol';
-import { CloudRpcError } from '@/core/cloud/client';
+import { CloudDataChangedError, CloudRpcError } from '@/core/cloud/client';
 import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { cloudConnection } from '@/core/cloud/connection';
+import { fakeRequests } from '@/test/cloudRequests';
 import type { Conversation, Message } from '@/types';
 import { disarmGoal, isGoalArmed, resetGoalActivationsForTest, setGoalRetry } from '@/core/goal/goalActivation';
 import { createConversationGoal, getGoal } from '@/core/goal/goalService';
@@ -304,9 +305,20 @@ describe('GoalBar', () => {
   });
 
   describe('a conversation handed to the cloud', () => {
+    let call: ReturnType<typeof fakeRequests>['call'];
+    let on: ReturnType<typeof fakeRequests>['on'];
+    beforeEach(() => {
+      const snapshot = {
+        status: 'connected', revision: 1, dataEpoch: 'epoch-1',
+        server: { serverId: 's', deviceId: 'd', serverName: 'S', serverEndpointId: 'ep' },
+      } as const;
+      vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue(snapshot);
+      ({ call, on } = fakeRequests());
+      useCloudTaskStore.setState({ listedUnder: { serverId: 's', deviceId: 'd', dataEpoch: 'epoch-1' } });
+    });
     afterEach(() => {
       vi.restoreAllMocks();
-      useCloudTaskStore.setState({ goals: {} });
+      useCloudTaskStore.setState({ goals: {}, listedUnder: undefined });
     });
 
     it('shows the cloud goal in place of the one the conversation had here, and pauses it on the server', async () => {
@@ -319,7 +331,7 @@ describe('GoalBar', () => {
       };
       useCloudTaskStore.setState({ goals: { c1: cloud } });
       const paused = { state: { ...cloud.state, revision: cloud.state.revision + 1, phase: 'paused' as const }, activation: { goalId: left.id, armed: false } };
-      const call = vi.spyOn(cloudConnection, 'call').mockImplementation((async (method: string) => {
+      call.mockImplementation((async (method: string) => {
         if (method === 'goals.pause') return { ok: true, goal: paused };
         throw new Error(`unexpected ${method}`);
       }) as never);
@@ -329,8 +341,23 @@ describe('GoalBar', () => {
       await userEvent.click(screen.getByRole('button', { name: 'Pause goal' }));
 
       expect(call).toHaveBeenCalledWith('goals.pause', { conversationId: 'c1', goalId: left.id, clientRequestId: expect.any(String) });
+      expect(on).toHaveBeenCalledWith({ serverId: 's', deviceId: 'd', dataEpoch: 'epoch-1' });
       await waitFor(() => expect(screen.getByTestId('goal-bar-status')).toHaveTextContent('Paused goal'));
       expect(getGoal('c1')).toEqual(left);
+    });
+
+    it('acts on the data the goal was read from while a restored server is not read yet', async () => {
+      const goal = createGoal('Goal before the restore');
+      seed({ readOnly: true, goal });
+      useCloudTaskStore.getState().applyGoal('c1', { state: goal, activation: { goalId: goal.id, armed: true, armedAt: 1 } });
+      vi.mocked(cloudConnection.getSnapshot).mockReturnValue({ ...cloudConnection.getSnapshot(), revision: 2, dataEpoch: 'epoch-2' });
+      call.mockRejectedValue(new CloudDataChangedError());
+      render(<GoalBar conversationId="c1" />);
+
+      await userEvent.click(screen.getByRole('button', { name: 'Pause goal' }));
+
+      expect(on.mock.calls).toEqual([[{ serverId: 's', deviceId: 'd', dataEpoch: 'epoch-1' }]]);
+      expect(useCloudTaskStore.getState().goals.c1?.state).toEqual(goal);
     });
 
     it.each([RpcErrorCode.alreadyHandled, RpcErrorCode.notFound, RpcErrorCode.internalError])('shows a cloud refusal (%s) inline and keeps the draft', async (code) => {
@@ -340,7 +367,7 @@ describe('GoalBar', () => {
         const goal = createGoal('Cloud goal');
         seed({ readOnly: true, goal });
         useCloudTaskStore.getState().applyGoal('c1', { state: goal, activation: null });
-        vi.spyOn(cloudConnection, 'call').mockRejectedValue(new CloudRpcError(code, 'RPC detail'));
+        call.mockRejectedValue(new CloudRpcError(code, 'RPC detail'));
         render(<GoalBar conversationId="c1" />);
         fireEvent.click(screen.getByRole('button', { name: 'Edit goal' }));
         const input = screen.getByRole('textbox', { name: 'Edit goal' });
@@ -363,7 +390,7 @@ describe('GoalBar', () => {
         activation: { goalId: left.id, armed: true, armedAt: 1 },
       };
       useCloudTaskStore.setState({ goals: { c1: cloud } });
-      vi.spyOn(cloudConnection, 'call').mockImplementation((async (method: string) => {
+      call.mockImplementation((async (method: string) => {
         if (method === 'goals.edit') return { ok: false, error: 'stale-revision' };
         throw new Error(`unexpected ${method}`);
       }) as never);

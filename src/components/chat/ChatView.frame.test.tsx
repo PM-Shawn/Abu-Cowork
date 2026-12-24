@@ -7,6 +7,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { DesignSystemProvider } from '@/components/ds/provider';
 import ChatView from './ChatView';
 import { cloudConnection } from '@/core/cloud/connection';
+import { fakeRequests } from '@/test/cloudRequests';
 import { useHandoffStore } from '@/core/cloud/handoffStore';
 import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
@@ -203,9 +204,10 @@ describe('ChatView frame', () => {
     });
     // The task is on the server this computer is paired with.
     const paired = vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue({
-      status: 'connected', revision: 1, server: { serverId: 'server', deviceId: 'office', serverName: 'Server', serverEndpointId: 'e1' },
+      status: 'connected', revision: 1, dataEpoch: 'epoch-1', server: { serverId: 'server', deviceId: 'office', serverName: 'Server', serverEndpointId: 'e1' },
     });
-    const calls = vi.spyOn(cloudConnection, 'call').mockImplementation(() => new Promise(() => {}));
+    const { call, on } = fakeRequests();
+    call.mockImplementation(() => new Promise(() => {}));
     try {
       useCloudTaskStore.getState().link(id, 'cloud-9', 'server');
       render(<ChatView />);
@@ -213,7 +215,7 @@ describe('ChatView frame', () => {
       expect(screen.getByTestId('cloud-task-status')).toBeInTheDocument();
       expect(screen.queryByText(getI18n().cloudRun.localDispatchUnavailable)).toBeNull();
     } finally {
-      calls.mockRestore();
+      on.mockRestore();
       paired.mockRestore();
     }
   });

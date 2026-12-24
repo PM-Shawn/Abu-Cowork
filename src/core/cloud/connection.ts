@@ -4,8 +4,9 @@
  * and lets the settings page list, rename and remove devices. Views read it through
  * `useCloudConnection` (`src/hooks/useCloudConnection.ts`).
  */
-import { channelGroup, type CompatibilityResult, type methods } from '@abu/protocol';
+import { channelGroup, type CompatibilityResult, type methods, type RpcMethod } from '@abu/protocol';
 import type { z } from 'zod';
+import { lineOf, sameLine, type DataLine } from './dataLine';
 import { watchRemoteControl } from './remoteControl';
 import { watchConversationMirrors } from './conversationMirror';
 import type { AutomationSession } from './scheduleLocation';
@@ -30,7 +31,9 @@ import {
   CLOSE_NOT_PAIRED,
   CLOSE_REMOVED,
   CloudClient,
+  CloudDataChangedError,
   CloudDisconnectedError,
+  type CallOptions,
   type CloudEvent,
   type CloudTransport,
   type CursorStorage,
@@ -367,20 +370,42 @@ export class CloudConnection {
     await Promise.all([...this.runPreparations].map(prepare => prepare()));
   }
 
-  call: CloudClient['call'] = async (method, params, options) => {
+  /** The server data this computer reads from now. Take it where the data is read, and keep it with that data. */
+  currentLine(): DataLine {
+    const line = lineOf(this.snapshot);
+    if (!line) throw new CloudDisconnectedError();
+    return line;
+  }
+
+  /** The connection while it serves the data of `line`; a request about other data does not leave this computer. */
+  private connectedTo(line: DataLine): CloudClient {
     const client = this.connected();
+    const { serverId, deviceId } = this.snapshot.server!;
+    if (!sameLine(line, { serverId, deviceId, dataEpoch: client.hello!.dataEpoch })) throw new CloudDataChangedError();
+    return client;
+  }
+
+  /** Requests about the server data of `line`, the one the caller read what it asks for from. */
+  on(line: DataLine): Pick<CloudClient, 'call' | 'prepareCall'> {
+    return {
+      call: (method, params, options) => this.request(line, method, params, options),
+      prepareCall: (method, params) => this.connectedTo(line).prepareCall(method, params),
+    };
+  }
+
+  private async request<M extends RpcMethod>(line: DataLine, method: M, params: z.input<(typeof methods)[M]['params']>,
+    options?: CallOptions): Promise<z.output<(typeof methods)[M]['result']>> {
+    const client = this.connectedTo(line);
     if (this.runPreparations.size && preparesRun(method, params)) {
-      const { hello } = client;
       await this.prepareRuns();
       // The caller checked what it asks for against the connection of that moment.
-      if (this.connected() !== client || client.hello !== hello) throw new CloudDisconnectedError();
+      if (this.connectedTo(line) !== client) throw new CloudDisconnectedError();
     }
-    const { serverId, deviceId } = this.snapshot.server!;
     const origin = (method === 'tasks.stop' || method === 'goals.pause') && params && 'conversationId' in params && typeof params.conversationId === 'string'
-      ? { serverId, deviceId, dataEpoch: client.hello!.dataEpoch, conversationId: params.conversationId }
+      ? { serverId: line.serverId, deviceId: line.deviceId, dataEpoch: line.dataEpoch, conversationId: params.conversationId }
       : undefined;
     const localId = origin
-      ? localIdForCloud(useCloudTaskStore.getState().links, origin.conversationId, serverId) ?? localConversationId(origin.conversationId, serverId)
+      ? localIdForCloud(useCloudTaskStore.getState().links, origin.conversationId, line.serverId) ?? localConversationId(origin.conversationId, line.serverId)
       : undefined;
     const stopKey = localId && params && 'clientRequestId' in params
       ? JSON.stringify([origin, localId, params.clientRequestId]) : undefined;
@@ -390,11 +415,10 @@ export class CloudConnection {
       this.restoredStops.add(stopKey);
     }
     return result;
-  };
-  prepareCall: CloudClient['prepareCall'] = (method, params) => this.connected().prepareCall(method, params);
+  }
 
-  stopViewedTask(conversationId: string, clientRequestId = this.deps.newRequestId()) {
-    return this.call('tasks.stop', { conversationId, clientRequestId });
+  stopViewedTask(line: DataLine, conversationId: string, clientRequestId = this.deps.newRequestId()) {
+    return this.on(line).call('tasks.stop', { conversationId, clientRequestId });
   }
 
   connectionClock() {
@@ -406,17 +430,17 @@ export class CloudConnection {
   automationSession = (): (AutomationSession & { capabilities: readonly string[] }) | null =>
     this.snapshot.status === 'connected' && this.client?.state === 'connected' ? this.automations : null;
 
-  async listDevices(): Promise<DeviceItem[]> {
-    return (await this.connected().call('devices.list', {})).items;
+  async listDevices(line: DataLine): Promise<DeviceItem[]> {
+    return (await this.connectedTo(line).call('devices.list', {})).items;
   }
 
-  async renameDevice(deviceId: string, name: string): Promise<void> {
-    await this.connected().call('devices.rename', { deviceId, name, clientRequestId: this.deps.newRequestId() });
+  async renameDevice(line: DataLine, deviceId: string, name: string): Promise<void> {
+    await this.connectedTo(line).call('devices.rename', { deviceId, name, clientRequestId: this.deps.newRequestId() });
   }
 
   /** Removes a device; removing this computer also forgets the server here. */
-  async removeDevice(deviceId: string): Promise<void> {
-    const client = this.connected();
+  async removeDevice(line: DataLine, deviceId: string): Promise<void> {
+    const client = this.connectedTo(line);
     const self = deviceId === this.snapshot.server?.deviceId;
     let stop: (() => void) | undefined;
     const forgotten = self && new Promise<void>((resolve) => {
@@ -434,45 +458,46 @@ export class CloudConnection {
   }
 
   /** Removes every device except this computer. */
-  async removeOtherDevices(): Promise<void> {
-    await this.connected().call('devices.removeOthers', { clientRequestId: this.deps.newRequestId() });
+  async removeOtherDevices(line: DataLine): Promise<void> {
+    await this.connectedTo(line).call('devices.removeOthers', { clientRequestId: this.deps.newRequestId() });
   }
 
-  async listBrowserLogins(): Promise<BrowserLoginItem[]> {
-    return (await this.connected().call('browserLogins.list', {})).items;
+  async listBrowserLogins(line: DataLine): Promise<BrowserLoginItem[]> {
+    return (await this.connectedTo(line).call('browserLogins.list', {})).items;
   }
 
-  async deleteBrowserLogin(site: string): Promise<void> {
-    await this.connected().call('browserLogins.delete', { site, clientRequestId: this.deps.newRequestId() });
+  async deleteBrowserLogin(line: DataLine, site: string): Promise<void> {
+    await this.connectedTo(line).call('browserLogins.delete', { site, clientRequestId: this.deps.newRequestId() });
   }
 
   /** 「重新登录」: the server opens a cloud browser on a site of the saved logins and offers its screen. */
-  async openBrowserRelogin(site: string): Promise<BrowserTakeoverOffer> {
-    return this.connected().call('browserLogins.relogin.open', { site, clientRequestId: this.deps.newRequestId() });
+  async openBrowserRelogin(line: DataLine, site: string): Promise<BrowserTakeoverOffer> {
+    return this.connectedTo(line).call('browserLogins.relogin.open', { site, clientRequestId: this.deps.newRequestId() });
   }
 
-  async sendBrowserReloginInput(transferId: string, input: BrowserTakeoverInput): Promise<void> {
-    await this.connected().call('browserLogins.relogin.input', { transferId, input, clientRequestId: this.deps.newRequestId() });
+  async sendBrowserReloginInput(line: DataLine, transferId: string, input: BrowserTakeoverInput): Promise<void> {
+    await this.connectedTo(line).call('browserLogins.relogin.input', { transferId, input, clientRequestId: this.deps.newRequestId() });
   }
 
   /** 「完成了」 of a 「重新登录」 browser: the sign-in is saved to the site's entry and the browser closes. */
-  async completeBrowserRelogin(transferId: string): Promise<void> {
-    await this.connected().call('browserLogins.relogin.done', { transferId, clientRequestId: this.deps.newRequestId() });
+  async completeBrowserRelogin(line: DataLine, transferId: string): Promise<void> {
+    await this.connectedTo(line).call('browserLogins.relogin.done', { transferId, clientRequestId: this.deps.newRequestId() });
   }
 
-  async openBrowserTakeover(conversationId: string): Promise<BrowserTakeoverOffer> {
-    return this.connected().call('browser.takeover.open', {
+  async openBrowserTakeover(line: DataLine, conversationId: string): Promise<BrowserTakeoverOffer> {
+    return this.connectedTo(line).call('browser.takeover.open', {
       conversationId,
       clientRequestId: this.deps.newRequestId(),
     });
   }
 
   async sendBrowserTakeoverInput(
+    line: DataLine,
     conversationId: string,
     transferId: string,
     input: BrowserTakeoverInput,
   ): Promise<void> {
-    await this.connected().call('browser.takeover.input', {
+    await this.connectedTo(line).call('browser.takeover.input', {
       conversationId,
       transferId,
       input,
@@ -484,15 +509,15 @@ export class CloudConnection {
    * Withdraws a takeover whose screen this computer closed without 「完成了」, so the page can be opened again at once.
    * For a 「重新登录」 browser this closes the browser.
    */
-  async cancelBrowserTakeover(transferId: string): Promise<void> {
-    await this.connected().call('browser.takeover.cancel', {
+  async cancelBrowserTakeover(line: DataLine, transferId: string): Promise<void> {
+    await this.connectedTo(line).call('browser.takeover.cancel', {
       transferId,
       clientRequestId: this.deps.newRequestId(),
     });
   }
 
-  async completeBrowserTakeover(conversationId: string, transferId: string): Promise<void> {
-    await this.connected().call('browser.takeover.done', {
+  async completeBrowserTakeover(line: DataLine, conversationId: string, transferId: string): Promise<void> {
+    await this.connectedTo(line).call('browser.takeover.done', {
       conversationId,
       transferId,
       clientRequestId: this.deps.newRequestId(),

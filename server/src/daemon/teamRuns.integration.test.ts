@@ -9,7 +9,6 @@ import { buildWorker } from '../../../scripts/build-worker.mjs';
 import { MethodRouter } from '../link/session';
 import { AutomationService } from '../scheduler/timer';
 import { registerDevice } from '../store/devices';
-import { getSetting } from '../store/settings';
 import type { ModelCall } from '../worker/testing/fakeModelServer';
 import { registerRunMethods } from './runs';
 import { conversationTeamId, readTeam, registerTeamMethods, syncTeams } from './teams';
@@ -77,7 +76,7 @@ async function open(...answers: Array<string | typeof PLAN>) {
 const sync = (...teams: TeamDefinition[]) => session.client.call('teams.sync', { teams, clientRequestId: randomUUID() });
 const send = (message: string) => session.client.call('tasks.send', { conversationId: 'a', message, clientRequestId: randomUUID() });
 const configure = (teamId: string | null) => session.client.call('tasks.configure', {
-  conversationId: 'a', dataEpoch: getSetting(fixture.store, 'dataEpoch')!, clientRequestId: randomUUID(), teamId,
+  conversationId: 'a', clientRequestId: randomUUID(), teamId,
 });
 const settled = () => until(fixture, stateIs(fixture, 'a', 'finished', 'failed', 'waiting'));
 const settingsEvents = () => fixture.published.filter(event => event.type === 'conversation.settings').map(event => event.payload);

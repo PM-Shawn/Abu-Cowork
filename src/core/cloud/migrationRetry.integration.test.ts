@@ -20,6 +20,8 @@ import { TransferRegistry } from '../../../server/src/link/transfers';
 import { IdempotencyCache } from '../../../server/src/link/idempotency';
 import { createLibrary } from '../../../server/src/daemon/library';
 import { methods, type BulkHeader } from '@abu/protocol';
+import { fakeRequests } from '@/test/cloudRequests';
+import type { CloudClient } from './client';
 import { cloudConnection } from './connection';
 import { confirmMigration, readMigrationExclusions, uploadLibraryFile } from './migrationManifest';
 
@@ -97,7 +99,7 @@ it.each(['upgrade', 'known-empty', 'late', 'edited', 'private'] as const)('keeps
       const watcher = createLibraryWatcher(root);
       const files = journal.initial(watcher.snapshot());
       const migration = createMigration(store, async () => ({ status: 'ready' }), library);
-      vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue({ server, status: 'connected', revision: 1 });
+      vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue({ server, status: 'connected', revision: 1, dataEpoch: 'epoch' });
       vi.spyOn(cloudConnection, 'connectionClock').mockReturnValue({
         correction: 0, hello: { dataEpoch: 'epoch' } as NonNullable<ReturnType<typeof cloudConnection.connectionClock>>['hello'],
       });
@@ -111,7 +113,7 @@ it.each(['upgrade', 'known-empty', 'late', 'edited', 'private'] as const)('keeps
         if (action === 'bulk.upload') return { ok: true, value: { ok: true } };
         throw new Error('Unexpected request');
       } });
-      vi.spyOn(cloudConnection, 'call').mockImplementation(async (method, params) => {
+      fakeRequests().call.mockImplementation(async (method, params) => {
         if (method === 'migration.apply') return migration(deviceId, methods[method].params.parse(params));
         if (method !== 'library.files.put') throw new Error('Unexpected method');
         const file = methods[method].params.parse(params);
@@ -260,27 +262,23 @@ it('sends each file byte once across a broken bulk connection and starts changed
     writeFileSync(join(fixture.dir.path, 'server.json'), JSON.stringify(server));
     vi.stubGlobal('__ABU_SHELL__', { cloud: (action: string, request: unknown) => cloudReply(host, { action, request }) });
     vi.spyOn(console, 'error').mockImplementation(() => {});
-    vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue({ server, status: 'connected', revision: 1 });
-    vi.spyOn(cloudConnection, 'connectionClock').mockReturnValue({
-      correction: 0, hello: { dataEpoch: 'epoch' } as NonNullable<ReturnType<typeof cloudConnection.connectionClock>>['hello'],
-    });
-    vi.spyOn(cloudConnection, 'call').mockImplementation(async (method, params) => {
+    const call = (async (method: string, params: unknown) => {
       if (method !== 'library.files.put') throw new Error('Unexpected request');
       const file = params as Parameters<typeof library.offer>[1];
       return cache.run(server.deviceId, method, file, () => library.offer(server.deviceId, file));
-    });
+    }) as CloudClient['call'];
     const bytes = Buffer.concat([Buffer.alloc(65536, 23), Buffer.alloc(65536, 19)]);
     const file = { path: 'skills/note', sha256: createHash('sha256').update(bytes).digest('hex'), size: bytes.length };
     writeFileSync(join(libraryRoot, file.path), bytes);
-    await expect(uploadLibraryFile(cloudConnection, file)).rejects.toMatchObject({ code: 'libraryFileError' });
-    const transferId = await uploadLibraryFile(cloudConnection, file);
+    await expect(uploadLibraryFile(server, call,file)).rejects.toMatchObject({ code: 'libraryFileError' });
+    const transferId = await uploadLibraryFile(server, call,file);
     expect(headers.map(({ offset }) => offset)).toEqual([0, 65536]);
     expect(headers[0].transferId).toBe(transferId);
     expect(Buffer.concat(received)).toEqual(bytes);
     expect(readFileSync(transfers.confirmedUpload(server.deviceId, transferId, file)!)).toEqual(bytes);
     bytes.fill(42);
     writeFileSync(join(libraryRoot, file.path), bytes);
-    const changed = await uploadLibraryFile(cloudConnection, { ...file, sha256: createHash('sha256').update(bytes).digest('hex') });
+    const changed = await uploadLibraryFile(server, call,{ ...file, sha256: createHash('sha256').update(bytes).digest('hex') });
     expect(changed).not.toBe(transferId);
     expect(headers.at(-1)?.offset).toBe(0);
   } finally {
@@ -301,13 +299,13 @@ it('reopens the paired migration after a lost reply and withdraws the deselected
     let host = open();
     writeFileSync(join(fixture.dir.path, 'server.json'), JSON.stringify(server));
     vi.stubGlobal('__ABU_SHELL__', { cloud: (action: string, request: unknown) => cloudReply(host, { action, request }) });
-    vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue({ server, status: 'connected', revision: 1 });
+    vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue({ server, status: 'connected', revision: 1, dataEpoch: 'epoch' });
     vi.spyOn(cloudConnection, 'connectionClock').mockReturnValue({
       correction: 0, hello: { dataEpoch: 'epoch' } as NonNullable<ReturnType<typeof cloudConnection.connectionClock>>['hello'],
     });
     const migrate = createMigration(fixture.store, async () => ({ status: 'ready' }));
     let drop = true;
-    vi.spyOn(cloudConnection, 'call').mockImplementation(async (method, params) => {
+    fakeRequests().call.mockImplementation(async (method, params) => {
       if (method !== 'migration.apply') throw new Error('Unexpected request');
       const result = await migrate(server.deviceId, params as Parameters<typeof migrate>[1]);
       if (drop) { drop = false; throw new Error('Lost reply'); }

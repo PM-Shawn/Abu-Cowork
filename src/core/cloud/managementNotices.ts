@@ -11,6 +11,7 @@ import { useToastStore } from '@/stores/toastStore';
 import { isConnectionLoss } from './bridge';
 import type { PairedServer } from './client';
 import type { CloudConnection } from './connection';
+import { lineOf, sameLine, type DataLine } from './dataLine';
 
 type UpdateStatus = z.output<typeof methods['update.status']['result']>;
 type BackupChange = z.output<typeof methods['backup.changes.list']['result']>['items'][number];
@@ -35,22 +36,22 @@ function unlessConnectionLost(error: unknown): void {
   if (!isConnectionLoss(error)) throw error;
 }
 
-/** The connection still reaches `server` as this computer. */
-function connectedTo(connection: CloudConnection, server: Computer): boolean {
-  const current = connection.getSnapshot();
-  return current.status === 'connected' && current.server?.serverId === server.serverId && current.server.deviceId === server.deviceId;
+/** The connection still reaches the server data of `line` as this computer. */
+function connectedTo(connection: CloudConnection, line: DataLine): boolean {
+  const current = lineOf(connection.getSnapshot());
+  return connection.getSnapshot().status === 'connected' && current !== null && sameLine(current, line);
 }
 
 const tellingRollback = new Set<string>();
 
 /** The latest rollback comes with every status, so one found after a newer release is still told. */
-async function tellRollback(connection: CloudConnection, server: Computer, { lastRollback }: UpdateStatus): Promise<void> {
+async function tellRollback(connection: CloudConnection, line: DataLine, { lastRollback }: UpdateStatus): Promise<void> {
   if (!lastRollback) return;
-  const key = rollbackKey(server);
+  const key = rollbackKey(line);
   if (lastRollback.seq <= toldThrough(key) || tellingRollback.has(key)) return;
   tellingRollback.add(key);
   try {
-    const self = (await connection.listDevices()).find(device => device.deviceId === server.deviceId);
+    const self = (await connection.listDevices(line)).find(device => device.deviceId === line.deviceId);
     if (!self) return;
     // A computer paired after the rollback did not live through it.
     tellRollbackThrough(key, self.rollbackAtPairing);
@@ -78,17 +79,17 @@ function backupChangeText(change: BackupChange): { title: string; message: strin
 
 /**
  * Marks as told on the server the changes of `items` up to the first one not shown on screen
- * yet. Without the connection to `server` the next connection marks them.
+ * yet. Without the connection to the data of `line` the next connection marks them.
  */
-async function markShownChanges(connection: CloudConnection, server: Computer, items: readonly BackupChange[]): Promise<void> {
-  const shown = readShown(changesKey(server));
+async function markShownChanges(connection: CloudConnection, line: DataLine, items: readonly BackupChange[]): Promise<void> {
+  const shown = readShown(changesKey(line));
   let through: number | undefined;
   for (const change of items) {
     if (!shown.has(change.id)) break;
     through = change.id;
   }
-  if (through === undefined || !connectedTo(connection, server)) return;
-  await connection.call('backup.changes.seen', { through, clientRequestId: crypto.randomUUID() });
+  if (through === undefined || !connectedTo(connection, line)) return;
+  await connection.on(line).call('backup.changes.seen', { through, clientRequestId: crypto.randomUUID() });
 }
 
 const tellingChanges = new Set<CloudConnection>();
@@ -99,12 +100,12 @@ const tellingChanges = new Set<CloudConnection>();
  * the earlier changes were on screen. A change shown before whose mark did not reach the server
  * is marked again, not shown again.
  */
-async function tellBackupChanges(connection: CloudConnection, server: Computer): Promise<void> {
+async function tellBackupChanges(connection: CloudConnection, line: DataLine): Promise<void> {
   if (tellingChanges.has(connection)) return;
   tellingChanges.add(connection);
   try {
-    const { items } = await connection.call('backup.changes.list', {});
-    const key = changesKey(server);
+    const { items } = await connection.on(line).call('backup.changes.list', {});
+    const key = changesKey(line);
     // A change the server no longer lists was marked as told there.
     const listed = new Set(items.map(change => change.id));
     const shown = new Set([...readShown(key)].filter(id => listed.has(id)));
@@ -117,12 +118,12 @@ async function tellBackupChanges(connection: CloudConnection, server: Computer):
         type: 'info', ...backupChangeText(change), duration: 0, dedupeKey: 'backup-change:' + change.id,
         onShown: () => {
           saveShown(key, readShown(key).add(change.id));
-          void markShownChanges(connection, server, items).then(undefined, unlessConnectionLost);
+          void markShownChanges(connection, line, items).then(undefined, unlessConnectionLost);
         },
       });
     }
     // The changes shown on an earlier connection are marked now.
-    await markShownChanges(connection, server, items);
+    await markShownChanges(connection, line, items);
   } finally {
     tellingChanges.delete(connection);
   }
@@ -135,19 +136,20 @@ export function observeManagementNotices(connection: CloudConnection): void {
   observed.add(connection);
   let connectedKey: string | undefined;
   const connected = () => {
-    const { server, status } = connection.getSnapshot();
-    if (!server || status !== 'connected') { connectedKey = undefined; return; }
-    const key = JSON.stringify([server.serverId, server.deviceId]);
+    const snapshot = connection.getSnapshot();
+    const line = lineOf(snapshot);
+    if (!line || snapshot.status !== 'connected') { connectedKey = undefined; return; }
+    const key = JSON.stringify([line.serverId, line.deviceId, line.dataEpoch]);
     if (connectedKey === key) return;
     connectedKey = key;
-    void connection.call('update.status', {}).then(status => tellRollback(connection, server, status)).then(undefined, unlessConnectionLost);
-    void tellBackupChanges(connection, server).then(undefined, unlessConnectionLost);
+    void connection.on(line).call('update.status', {}).then(status => tellRollback(connection, line, status)).then(undefined, unlessConnectionLost);
+    void tellBackupChanges(connection, line).then(undefined, unlessConnectionLost);
   };
   connection.subscribe(connected);
   connection.onEvent(event => {
-    const { server } = connection.getSnapshot();
-    if (event.type !== 'update.status' || !server) return;
-    void tellRollback(connection, server, events['update.status'].parse(event.payload)).then(undefined, unlessConnectionLost);
+    const line = lineOf(connection.getSnapshot());
+    if (event.type !== 'update.status' || !line) return;
+    void tellRollback(connection, line,events['update.status'].parse(event.payload)).then(undefined, unlessConnectionLost);
   });
   connected();
 }

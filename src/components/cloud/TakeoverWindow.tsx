@@ -29,6 +29,7 @@ import {
 import { CloudDisconnectedError, CloudRpcError } from '@/core/cloud/client';
 import { isCurrentCloudConnection } from '@/core/cloud/currentConnection';
 import type { BrowserTakeoverInput } from '@/core/cloud/connection';
+import { lineOf, type DataLine } from '@/core/cloud/dataLine';
 import {
   buildKeyTakeoverInput,
   closeCloudTakeover,
@@ -56,6 +57,8 @@ type Target = { conversationId: string } | { site: string };
 /** One opening of the window: its page, its screen stream and how far it got. */
 interface Session {
   target: Target;
+  /** The server data the window was opened on; everything the window sends goes to it only. */
+  line: DataLine | null;
   current(): boolean;
   transferId: string | null;
   stopped: boolean;
@@ -106,8 +109,8 @@ function TakeoverWindow({ relogin = false, onFocusUnplaced }: {
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
 
   // Without a connection the offer stays on the server until it expires.
-  const withdraw = useCallback((transferId: string) => {
-    void connection.cancelBrowserTakeover(transferId).catch((error: unknown) => {
+  const withdraw = useCallback((line: DataLine, transferId: string) => {
+    void connection.cancelBrowserTakeover(line, transferId).catch((error: unknown) => {
       if (!isConnectionLoss(error)) throw error;
     });
   }, [connection]);
@@ -117,7 +120,7 @@ function TakeoverWindow({ relogin = false, onFocusUnplaced }: {
     session.stopped = true;
     if (session.transferId === null) return;
     void closeTakeoverStream(session.transferId);
-    if (!session.completing && session.current()) withdraw(session.transferId);
+    if (!session.completing && session.line && session.current()) withdraw(session.line, session.transferId);
   }, [withdraw]);
 
   const fail = useCallback((session: Session, error: unknown) => {
@@ -127,12 +130,12 @@ function TakeoverWindow({ relogin = false, onFocusUnplaced }: {
   }, [stop]);
 
   const send = useCallback((session: Session, input: BrowserTakeoverInput) => {
-    const { transferId } = session;
+    const { line, transferId } = session;
     if (session.stopped || session.completing || transferId === null) return;
-    if (!session.current()) return fail(session, new CloudDisconnectedError());
+    if (!line || !session.current()) return fail(session, new CloudDisconnectedError());
     const sent = 'site' in session.target
-      ? connection.sendBrowserReloginInput(transferId, input)
-      : connection.sendBrowserTakeoverInput(session.target.conversationId, transferId, input);
+      ? connection.sendBrowserReloginInput(line, transferId, input)
+      : connection.sendBrowserTakeoverInput(line, session.target.conversationId, transferId, input);
     void sent.catch((error: unknown) => {
       // Input aimed at a frame the screen has left never reached the page; the next frame goes on.
       if (error instanceof CloudRpcError && error.code === RpcErrorCode.focusChanged) return;
@@ -144,9 +147,11 @@ function TakeoverWindow({ relogin = false, onFocusUnplaced }: {
   useEffect(() => {
     const target: Target | null = conversationId !== null ? { conversationId } : site !== undefined ? { site } : null;
     if (!open || target === null) return;
-    const { server, revision } = connection.getSnapshot();
+    const snapshot = connection.getSnapshot();
+    const { server, revision } = snapshot;
+    const line = lineOf(snapshot);
     const session: Session = {
-      target, transferId: null, stopped: false, completing: false,
+      target, line, transferId: null, stopped: false, completing: false,
       current: () => !relogin || isCurrentCloudConnection(connection.getSnapshot(), server, revision),
     };
     sessionRef.current = session;
@@ -168,14 +173,13 @@ function TakeoverWindow({ relogin = false, onFocusUnplaced }: {
     };
 
     const start = async () => {
-      const serverId = server?.serverId;
-      if (!serverId || !session.current()) throw new CloudDisconnectedError();
+      if (!line || !session.current()) throw new CloudDisconnectedError();
       const offer = 'site' in target
-        ? await connection.openBrowserRelogin(target.site)
-        : await connection.openBrowserTakeover(target.conversationId);
+        ? await connection.openBrowserRelogin(line, target.site)
+        : await connection.openBrowserTakeover(line, target.conversationId);
       if (!session.current()) throw new CloudDisconnectedError();
       if (session.stopped) {
-        withdraw(offer.transferId);
+        withdraw(line, offer.transferId);
         return;
       }
       session.transferId = offer.transferId;
@@ -189,7 +193,7 @@ function TakeoverWindow({ relogin = false, onFocusUnplaced }: {
         if (session.completing) return;
         fail(session, new Error(event.type === 'error' ? event.message : 'The screen stream ended'));
       });
-      await openTakeoverStream(serverId, offer);
+      await openTakeoverStream(line.serverId, offer);
     };
     void start().catch((error: unknown) => fail(session, error));
 
@@ -226,12 +230,13 @@ function TakeoverWindow({ relogin = false, onFocusUnplaced }: {
   const handleDone = async () => {
     const session = sessionRef.current;
     if (!session || session.stopped || session.completing || session.transferId === null || !shownRef.current) return;
-    if (!session.current()) return fail(session, new CloudDisconnectedError());
+    const { line } = session;
+    if (!line || !session.current()) return fail(session, new CloudDisconnectedError());
     session.completing = true;
     setCompleting(true);
     try {
-      if ('site' in session.target) await connection.completeBrowserRelogin(session.transferId);
-      else await connection.completeBrowserTakeover(session.target.conversationId, session.transferId);
+      if ('site' in session.target) await connection.completeBrowserRelogin(line, session.transferId);
+      else await connection.completeBrowserTakeover(line, session.target.conversationId, session.transferId);
     } catch (error: unknown) {
       session.completing = false;
       setCompleting(false);

@@ -29,11 +29,10 @@ function announceEnd(cloudId: string, runId: string): void {
  */
 export async function compactCloudTask(
   cloudId: string,
-  dataEpoch: string,
   call: CloudClient['call'],
 ): Promise<Pick<CloudGoalOutcome, 'message' | 'detail'> | null> {
   try {
-    const { runId } = await call('tasks.compact', { conversationId: cloudId, dataEpoch, clientRequestId: crypto.randomUUID() });
+    const { runId } = await call('tasks.compact', { conversationId: cloudId, clientRequestId: crypto.randomUUID() });
     announceEnd(cloudId, runId);
     return null;
   } catch (error) {

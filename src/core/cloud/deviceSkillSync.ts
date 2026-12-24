@@ -50,6 +50,7 @@ function createSend(connection: CloudConnection): () => Promise<void> {
     const hello = connection.connectionClock()?.hello;
     // Until the install records are read no plugin's skill counts, and the list would leave them all out.
     if (!server || status !== 'connected' || !hello?.capabilities?.includes('deviceSkills') || !pluginActivationRecordsReady()) return;
+    const { call } = connection.on(connection.currentLine());
     const skills = await invokeCloud<DeviceSkill[]>('deviceSkills.list', {
       serverId: server.serverId, skills: await readDeviceSkillFolders(),
     });
@@ -57,7 +58,7 @@ function createSend(connection: CloudConnection): () => Promise<void> {
     if (sent?.hello === hello && sent.list === list) return;
     const sizes = new Map(skills.flatMap(skill => skill.files.map(file => [file.sha256, file.size] as const)));
     for (let round = 0; round < MAX_ROUNDS; round++) {
-      const answer = await connection.call('deviceSkills.sync', { skills, clientRequestId: crypto.randomUUID() });
+      const answer = await call('deviceSkills.sync', { skills, clientRequestId: crypto.randomUUID() });
       if ('ok' in answer) {
         sent = { hello, list };
         return;
@@ -65,7 +66,7 @@ function createSend(connection: CloudConnection): () => Promise<void> {
       const missing = answer.missing.values();
       const upload = async () => {
         for (const sha256 of missing) {
-          const header = await connection.call('deviceSkills.file.put', { sha256, size: sizes.get(sha256)!, clientRequestId: crypto.randomUUID() });
+          const header = await call('deviceSkills.file.put', { sha256, size: sizes.get(sha256)!, clientRequestId: crypto.randomUUID() });
           const reply = await invokeCloud<{ ok: true } | { ok: false; reason: string }>('deviceSkills.upload', { serverId: server.serverId, sha256, header });
           if (!reply.ok) throw new Error(`Skill upload rejected: ${reply.reason}`);
         }

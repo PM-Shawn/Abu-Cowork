@@ -28,6 +28,7 @@ import {
 } from '@/stores/cloudTaskStore';
 import { CloudHostError, invokeCloud, isConnectionLoss, type CloudAction } from './bridge';
 import { cloudConnection, type CloudConnection, type CloudSnapshot } from './connection';
+import { lineOf } from './dataLine';
 import { isCurrentCloudConnection } from './currentConnection';
 import { confirmDeletionUnderWay, deleteCopyOfDeleted } from './conversationDeletion';
 import { RpcErrorCode, events } from '@abu/protocol';
@@ -125,16 +126,18 @@ export function readLocalOnlyConnectors(server: PairedServer): LocalOnlyConnecto
   return deviceOnlyConnectors(server).filter(({ id }) => servers[id].config.enabled !== false);
 }
 
-export function createCloudTaskDeps(connection: CloudConnection): CloudTaskDeps | null {
-  const { server, revision } = connection.getSnapshot();
+/** What a step of a cloud task works with, all of it on the server data of `snapshot`. */
+export function createCloudTaskDeps(connection: CloudConnection, snapshot = connection.getSnapshot()): CloudTaskDeps | null {
+  const { server, revision } = snapshot;
   if (!server) return null;
+  const line = lineOf(snapshot);
   return {
     checkCreateConnection: () => {
       const now = connection.getSnapshot();
       if (now.status !== 'connected' || now.revision !== revision || now.server?.serverId !== server.serverId
         || now.server.deviceId !== server.deviceId) throw new CloudDisconnectedError();
     },
-    call: connection.call,
+    call: line ? connection.on(line).call : () => Promise.reject(new CloudDisconnectedError()),
     host: <T>(action: CloudAction, request: Record<string, unknown>) => invokeCloud<T>(action, request),
     serverId: server.serverId,
     deviceId: server.deviceId,
@@ -671,10 +674,11 @@ export function startCloudTaskWatch(
 
   // A run can start on another computer's mirrored conversation. Only the list names its new location.
   const readMetadata = async (id: string, snapshot: CloudSnapshot) => {
-    if (reading.has(id)) return;
+    const line = lineOf(snapshot);
+    if (!line || reading.has(id)) return;
     const request: { latest?: CloudRunEvent } = {};
     reading.set(id, request);
-    const result = await connection.call('conversations.list', {}).catch((error: unknown) => {
+    const result = await connection.on(line).call('conversations.list', {}).catch((error: unknown) => {
       if (reading.get(id) === request) listFailed(snapshot, error);
     });
     if (reading.get(id) !== request) return;
@@ -732,6 +736,8 @@ export function startCloudTaskWatch(
         if (useChatStore.getState().conversationIndex[localId]) useCloudTaskStore.getState().unlink(localId);
         else useCloudTaskStore.getState().forgetLocal(localId);
       }
+      // The next connection reads the lists again.
+      if (!current(snapshot)) return;
     }
     const store = useCloudTaskStore.getState();
     const changed = new Set(changes.map((event) => event.conversationId));

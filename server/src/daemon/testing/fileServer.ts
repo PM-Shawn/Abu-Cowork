@@ -194,6 +194,8 @@ export interface FileSession {
   events: EventLog;
   router: MethodRouter;
   client: CloudClient;
+  /** Ends the session and opens the next one, as the desktop does after the server's data was replaced. */
+  reconnect(): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -233,6 +235,11 @@ export async function openFileSession(store: Store, options: FileSessionOptions)
   if (await client.connect() !== 'connected') throw new Error('The test session did not connect');
   return {
     device, identity, events, router, client,
+    async reconnect() {
+      client.close();
+      await Promise.all(serving);
+      if (await client.connect() !== 'connected') throw new Error('The test session did not connect again');
+    },
     async close() {
       client.close();
       await Promise.all(serving);

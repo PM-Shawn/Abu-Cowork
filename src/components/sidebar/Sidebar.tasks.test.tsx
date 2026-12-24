@@ -13,12 +13,14 @@ import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { useProjectStore } from '@/stores/projectStore';
 import { useSettingsStore } from '@/stores/settingsStore';
+import { fakeRequests } from '@/test/cloudRequests';
 import Sidebar from './Sidebar';
 import { conversationRowElement } from './conversationRowFocus';
 
 const chat = useChatStore.getState;
 const tasks = useCloudTaskStore.getState;
 const language = getLanguageSetting();
+let call: ReturnType<typeof fakeRequests>['call'];
 const server = { deviceId: 'office', serverId: 'server', serverName: 'Server', serverEndpointId: 'endpoint' };
 const project = {
   id: 'p', name: 'Reports', workspacePath: '/reports', pinned: false, archived: false,
@@ -70,8 +72,9 @@ beforeEach(() => {
   vi.useFakeTimers();
   vi.setSystemTime(1000);
   initLanguage('zh-CN');
-  vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue({ status: 'connected', server, revision: 1 });
-  vi.spyOn(cloudConnection, 'call').mockResolvedValue({ ok: true });
+  vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue({ status: 'connected', server, revision: 1, dataEpoch: 'epoch-1' });
+  ({ call } = fakeRequests());
+  call.mockResolvedValue({ ok: true });
   useChatStore.setState({ conversations: {}, unreadResults: {}, conversationIndex: {}, activeConversationId: null });
   useCloudTaskStore.setState({ conversations: {}, links: {}, runHistory: {} });
   useProjectStore.setState({ projects: { p: project }, expandedProjectIds: ['p'] });
@@ -138,7 +141,7 @@ describe('Waiting conversation names', () => {
     act(() => waiting('remote', '  '));
     await tick();
     expect(screen.queryByRole('alertdialog')).toBeNull();
-    expect(cloudConnection.call).not.toHaveBeenCalled();
+    expect(call).not.toHaveBeenCalled();
   });
 
   it('does not confirm a different cloud conversation joined to the same local row', async () => {
@@ -154,7 +157,7 @@ describe('Waiting conversation names', () => {
     });
     await tick();
     expect(screen.queryByRole('alertdialog')).toBeNull();
-    expect(cloudConnection.call).not.toHaveBeenCalled();
+    expect(call).not.toHaveBeenCalled();
   });
 
   it('drops a delete when another server takes the same id before confirmation', async () => {
@@ -162,11 +165,11 @@ describe('Waiting conversation names', () => {
     show();
     openMenu('remote');
     fireEvent.click(screen.getByRole('menuitem', { name: '删除对话' }));
-    vi.mocked(cloudConnection.getSnapshot).mockReturnValue({ status: 'connected', server: { ...server, serverId: 'another' }, revision: 2 });
+    vi.mocked(cloudConnection.getSnapshot).mockReturnValue({ status: 'connected', server: { ...server, serverId: 'another' }, revision: 2, dataEpoch: 'epoch-1' });
     act(() => tasks().applyRunState({ conversationId: 'remote', state: 'waiting', waitingFor: 'approval' }, 'another'));
     await tick();
     expect(screen.queryByRole('alertdialog')).toBeNull();
-    expect(cloudConnection.call).not.toHaveBeenCalled();
+    expect(call).not.toHaveBeenCalled();
   });
 });
 

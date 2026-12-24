@@ -68,7 +68,7 @@ export function watchRemoteControl(client: CloudClient, deviceId: string, server
       const { useSettingsStore } = await import('@/stores/settingsStore');
       const { PERMISSION_MODES } = await import('@/core/permissions/permissionMode');
       check(signal);
-      if (params.origin.deviceId !== deviceId || params.workspace.kind !== 'empty') throw new Error('This workspace is unavailable on the target computer');
+      if (params.origin.deviceId !== deviceId) throw new Error('This workspace is unavailable on the target computer');
       if (PERMISSION_MODES.indexOf(params.permissionMode) > PERMISSION_MODES.indexOf(useSettingsStore.getState().permissionMode)) {
         throw new Error('The requested permission mode exceeds the permission mode on this computer');
       }

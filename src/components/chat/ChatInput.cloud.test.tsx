@@ -16,18 +16,19 @@ import { useSettingsStore } from '@/stores/settingsStore';
 import { DEFAULT_RUN_LOCATION, useRunLocationStore } from '@/stores/runLocationStore';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { clearAllComposerDrafts, WELCOME_COMPOSER_DRAFT_KEY, writeComposerDraft } from '@/stores/composerDraftStore';
+import { boundRequests } from '@/test/cloudRequests';
 import ChatInput from './ChatInput';
 
 const SERVER = { deviceId: 'd1', serverId: 's1', serverName: '我的服务器', serverEndpointId: 'e1' };
 
 function connectedCloud(callImpl: (method: string, params: Record<string, unknown>) => Promise<unknown>) {
-  const snapshot: CloudSnapshot = { status: 'connected', server: SERVER, revision: 1 };
+  const snapshot: CloudSnapshot = { status: 'connected', server: SERVER, revision: 1, dataEpoch: 'epoch-1' };
   const connection = {
     subscribe: () => () => {},
     getSnapshot: () => snapshot,
     start: vi.fn(async () => {}),
     onEvent: vi.fn(() => () => {}),
-    call: vi.fn(callImpl),
+    ...boundRequests(() => snapshot, callImpl),
     connectionClock: () => ({ hello: { capabilities: [] }, correction: 0 }),
   } as unknown as CloudConnection;
   return connection;

@@ -12,12 +12,13 @@ import { TextField } from '@/components/ds/text-field';
 import { getI18n, setLanguage } from '@/i18n';
 import { useCloudTaskStore, type CloudWaitingFor } from '@/stores/cloudTaskStore';
 import { useToastStore } from '@/stores/toastStore';
+import { fakeRequests } from '@/test/cloudRequests';
 import { passSettleInterval } from '@/test/dsWindows';
 import CloudTaskStatus from './CloudTaskStatusCard';
 import CloudNeedsActionSection from './CloudNeedsActionSection';
 
 const connected: CloudSnapshot = {
-  status: 'connected', revision: 1,
+  status: 'connected', revision: 1, dataEpoch: 'epoch-1',
   server: { serverId: 'server', deviceId: 'desktop', serverName: 'Server', serverEndpointId: 'e' },
 };
 
@@ -28,6 +29,8 @@ const question = {
 const outcome = { toolName: 'submit_order', userText: '提交订单 123', summary: '提交订单 123' };
 const handled = new CloudRpcError(RpcErrorCode.alreadyHandled, 'alreadyHandled');
 const request = { clientRequestId: expect.any(String), revision: 0 };
+let call: ReturnType<typeof fakeRequests>['call'];
+let on: ReturnType<typeof fakeRequests>['on'];
 
 function pendingReply() {
   let resolve!: (value: { ok: true }) => void;
@@ -36,7 +39,7 @@ function pendingReply() {
     resolve = accept;
     reject = refuse;
   });
-  vi.mocked(cloudConnection.call).mockReturnValueOnce(promise);
+  call.mockReturnValueOnce(promise);
   return { resolve, reject };
 }
 
@@ -75,7 +78,8 @@ describe('cloud conversation waits', () => {
     setLanguage('zh-CN');
     vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue(connected);
     useCloudTaskStore.getState().link('local', 'cloud', 'server');
-    vi.spyOn(cloudConnection, 'call').mockResolvedValue({ ok: true });
+    ({ call, on } = fakeRequests());
+    call.mockResolvedValue({ ok: true });
   });
   afterEach(() => {
     noteComposerDraft(screen, false);
@@ -122,20 +126,20 @@ describe('cloud conversation waits', () => {
       expect(card()).toHaveFocus();
       expect(screen.getByTestId('cloud-needs-action-section')).toHaveTextContent('Report');
     }
-    expect(cloudConnection.call).not.toHaveBeenCalled();
+    expect(call).not.toHaveBeenCalled();
     act(() => state().setConversations(items, reconnect));
     expect(button('拒绝')).toBeEnabled();
     expect(button('拒绝')).toHaveFocus();
     fireEvent.keyDown(button('拒绝'), { key: 'Escape', code: 'Escape' });
     await act(async () => { await vi.advanceTimersByTimeAsync(0); });
-    expect(cloudConnection.call).not.toHaveBeenCalled();
+    expect(call).not.toHaveBeenCalled();
     passSettleInterval();
     await press('拒绝');
-    expect(cloudConnection.call).toHaveBeenCalledExactlyOnceWith('approvals.decide', expect.objectContaining({ allow: false }));
+    expect(call).toHaveBeenCalledExactlyOnceWith('approvals.decide', expect.objectContaining({ allow: false }));
   });
 
   it('releases the chat when a denial loses the connection', async () => {
-    vi.mocked(cloudConnection.call).mockRejectedValueOnce(new CloudDisconnectedError());
+    call.mockRejectedValueOnce(new CloudDisconnectedError());
     waitForItem('approval', { command: 'ls' });
     show();
     await press('拒绝');
@@ -156,16 +160,16 @@ describe('cloud conversation waits', () => {
       pendingId: 'next', pendingRevision: 0, pendingDetail: { command: 'pwd' },
     }));
     fireEvent.click(approve);
-    expect(cloudConnection.call).not.toHaveBeenCalled();
+    expect(call).not.toHaveBeenCalled();
     expect(old).not.toBeInTheDocument();
     expect(card()).toHaveTextContent('pwd');
     expect(card()).toHaveAttribute('data-ds-settling');
     expect(button('拒绝')).toHaveFocus();
     await press('允许这一次');
-    expect(cloudConnection.call).not.toHaveBeenCalled();
+    expect(call).not.toHaveBeenCalled();
     passSettleInterval();
     await press('允许这一次');
-    expect(cloudConnection.call).toHaveBeenCalledExactlyOnceWith('approvals.decide', expect.objectContaining({ approvalId: 'next' }));
+    expect(call).toHaveBeenCalledExactlyOnceWith('approvals.decide', expect.objectContaining({ approvalId: 'next' }));
   });
 
   it.each(['queued', 'running'] as const)('reports a viewed question answered elsewhere on %s', (state) => {
@@ -173,7 +177,7 @@ describe('cloud conversation waits', () => {
     show();
     act(() => useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud', state }));
     expect(useToastStore.getState().toasts.map((toast) => toast.title)).toEqual(['已处理']);
-    expect(cloudConnection.call).not.toHaveBeenCalled();
+    expect(call).not.toHaveBeenCalled();
   });
 
   it.each(['stop', 'delete', 'handoff', 'another run'])('does not report an answer on %s', (action) => {
@@ -193,6 +197,34 @@ describe('cloud conversation waits', () => {
       }
     });
     expect(useToastStore.getState().toasts).toHaveLength(0);
+  });
+
+  it('sends no answer to a request of the data before a restore, and answers one of the restored data for that data', async () => {
+    let notify!: () => void;
+    vi.spyOn(cloudConnection, 'subscribe').mockImplementation((listener) => {
+      notify = listener;
+      return () => {};
+    });
+    const items = [{
+      id: 'cloud', title: 'Report', location: 'cloud', locationCurrent: true, updatedAt: 1, contentRevision: 1,
+      status: 'waiting', waitingFor: 'approval', pending: { id: 'a', revision: 1, detail: { command: 'ls' } },
+    } as const];
+    const state = useCloudTaskStore.getState;
+    state().setConversations(items, connected);
+    show();
+    const restored: CloudSnapshot = { ...connected, revision: 2, dataEpoch: 'epoch-2' };
+    vi.mocked(cloudConnection.getSnapshot).mockReturnValue(restored);
+    // Pressed before the window heard of the new connection.
+    await press('允许这一次');
+    expect(call).not.toHaveBeenCalled();
+    act(notify);
+    expect(button('允许这一次')).toBeDisabled();
+
+    act(() => state().setConversations(items, restored));
+    passSettleInterval();
+    await press('允许这一次');
+    expect(call).toHaveBeenCalledExactlyOnceWith('approvals.decide', expect.objectContaining({ allow: true }));
+    expect(on).toHaveBeenLastCalledWith({ serverId: 'server', deviceId: 'desktop', dataEpoch: 'epoch-2' });
   });
 
   it.each(['offline', 'success', 'handled'])('ignores a late %s reply from a previous connection', async (reply) => {
@@ -243,7 +275,7 @@ describe('cloud conversation waits', () => {
     expect(screen.getByRole('textbox')).toHaveFocus();
     fireEvent.click(approve);
     fireEvent.click(deny);
-    expect(cloudConnection.call).toHaveBeenCalledExactlyOnceWith('approvals.decide', expect.objectContaining({ allow: false }));
+    expect(call).toHaveBeenCalledExactlyOnceWith('approvals.decide', expect.objectContaining({ allow: false }));
   });
 
   it.each(['question', 'outcome'] as const)('returns focus to the composer when a %s leaves', async (kind) => {
@@ -267,7 +299,7 @@ describe('cloud conversation waits', () => {
     expect(dialog.querySelector('pre code')).toHaveTextContent('rm -f draft.txt');
     expect(button('拒绝')).toHaveFocus();
     await press(name);
-    expect(cloudConnection.call).toHaveBeenCalledWith('approvals.decide', { ...request, approvalId: 'item', allow });
+    expect(call).toHaveBeenCalledWith('approvals.decide', { ...request, approvalId: 'item', allow });
   });
 
   it('says what a command is for, right above the command', () => {
@@ -405,7 +437,7 @@ describe('cloud conversation waits', () => {
       await enter;
       expect.soft(screen.queryByText(userText)).toBeInTheDocument();
     }
-    expect(cloudConnection.call).not.toHaveBeenCalled();
+    expect(call).not.toHaveBeenCalled();
     vi.mocked(cloudConnection.getSnapshot).mockReturnValue({ ...reconnect, status: 'offline' });
     act(() => state().setConversations(items, reconnect));
     expect(target).toHaveFocus();
@@ -448,7 +480,7 @@ describe('cloud conversation waits', () => {
         for (const label of ['已经完成，继续', '再做一次', '停止任务']) expect(button(label)).toBeDisabled();
       }
       expect(screen.getByText(snapshot.status === 'offline' ? /服务器没有在线/ : '正在读取请求…')).toBeVisible();
-      expect(cloudConnection.call).not.toHaveBeenCalled();
+      expect(call).not.toHaveBeenCalled();
     }
     act(() => state().setConversations(items, reconnect));
     passSettleInterval();
@@ -456,13 +488,13 @@ describe('cloud conversation waits', () => {
       expect(screen.getByPlaceholderText(q.otherInputPlaceholder)).toHaveValue('CSV');
       expect(screen.getByPlaceholderText(q.otherInputPlaceholder)).toHaveFocus();
       await press(q.submitButton);
-      expect(cloudConnection.call).toHaveBeenCalledExactlyOnceWith('questions.answer', {
+      expect(call).toHaveBeenCalledExactlyOnceWith('questions.answer', {
         ...request, questionId: 'item', answer: JSON.stringify([['Word'], ['PDF', 'CSV']]),
       });
     } else {
       expect(button('已经完成，继续')).toHaveFocus();
       await press('已经完成，继续');
-      expect(cloudConnection.call).toHaveBeenCalledExactlyOnceWith('outcomes.resolve', { ...request, opId: 'item', choice: 'completed' });
+      expect(call).toHaveBeenCalledExactlyOnceWith('outcomes.resolve', { ...request, opId: 'item', choice: 'completed' });
     }
   });
 
@@ -492,7 +524,7 @@ describe('cloud conversation waits', () => {
     expect(dialog).toHaveTextContent('删除草稿');
     expect(dialog).toHaveTextContent('rm draft.txt');
     await press('允许这一次');
-    expect(cloudConnection.call).toHaveBeenCalledExactlyOnceWith('approvals.decide', {
+    expect(call).toHaveBeenCalledExactlyOnceWith('approvals.decide', {
       ...request, approvalId: 'listed-approval', revision: 3, allow: true,
     });
   });
@@ -513,11 +545,12 @@ describe('cloud conversation waits', () => {
     show();
     expect(screen.getByRole('group', { name: question.question })).toHaveTextContent('方便打印');
     await press(/PDF/);
-    expect(cloudConnection.call).not.toHaveBeenCalled();
+    expect(call).not.toHaveBeenCalled();
     await press(getI18n().userQuestion.submitButton);
     expect(button(/Word/)).toHaveAttribute('aria-disabled', 'true');
     await press(/Word/);
-    expect(cloudConnection.call).toHaveBeenCalledExactlyOnceWith('questions.answer', { ...request, questionId: 'item', answer: 'PDF' });
+    expect(call).toHaveBeenCalledExactlyOnceWith('questions.answer', { ...request, questionId: 'item', answer: 'PDF' });
+    expect(on).toHaveBeenCalledWith({ serverId: 'server', deviceId: 'desktop', dataEpoch: 'epoch-1' });
     await act(async () => result.resolve({ ok: true }));
   });
 
@@ -527,7 +560,7 @@ describe('cloud conversation waits', () => {
     await press(/Word/);
     await press(/PDF/);
     await press(getI18n().userQuestion.submitButton);
-    expect(cloudConnection.call).toHaveBeenCalledExactlyOnceWith('questions.answer', {
+    expect(call).toHaveBeenCalledExactlyOnceWith('questions.answer', {
       ...request, questionId: 'item', answer: 'Word、PDF',
     });
   });
@@ -540,7 +573,7 @@ describe('cloud conversation waits', () => {
     await press(/PDF/);
     await press(/Word/);
     await press(getI18n().userQuestion.submitButton);
-    expect(cloudConnection.call).toHaveBeenCalledExactlyOnceWith('questions.answer', {
+    expect(call).toHaveBeenCalledExactlyOnceWith('questions.answer', {
       ...request, questionId: 'item', answer: JSON.stringify([['Word'], ['PDF', 'Word']]),
     });
   });
@@ -554,10 +587,10 @@ describe('cloud conversation waits', () => {
     expect(button('已经完成，继续')).toHaveFocus();
     await press(name);
     if (choice === 'retry') {
-      expect(cloudConnection.call).not.toHaveBeenCalled();
+      expect(call).not.toHaveBeenCalled();
       await confirmRetry();
     }
-    expect(cloudConnection.call).toHaveBeenCalledExactlyOnceWith('outcomes.resolve', { ...request, opId: 'item', choice });
+    expect(call).toHaveBeenCalledExactlyOnceWith('outcomes.resolve', { ...request, opId: 'item', choice });
   });
 
   it('keeps a server request out of the summary and sends nothing on cancel', async () => {
@@ -570,7 +603,7 @@ describe('cloud conversation waits', () => {
     passSettleInterval();
     await press('取消');
     expect(button('再做一次')).toBeEnabled();
-    expect(cloudConnection.call).not.toHaveBeenCalled();
+    expect(call).not.toHaveBeenCalled();
   });
 
   it('hides technical details and discards a retry for a replaced wait', async () => {
@@ -585,7 +618,7 @@ describe('cloud conversation waits', () => {
     await press('再做一次');
     waitForItem('outcome', outcome, 1);
     await confirmRetry();
-    expect(cloudConnection.call).not.toHaveBeenCalled();
+    expect(call).not.toHaveBeenCalled();
   });
 
   it.each(['approval', 'outcome'] as const)('announces %s without taking focus from a draft', (kind) => {
@@ -612,7 +645,7 @@ describe('cloud conversation waits', () => {
     await press('允许这一次');
     expect(button('允许这一次')).toHaveAttribute('aria-disabled', 'true');
     await press('拒绝');
-    expect(cloudConnection.call).toHaveBeenCalledTimes(1);
+    expect(call).toHaveBeenCalledTimes(1);
     await act(async () => result.reject(handled));
     expect(screen.getByText('已处理')).toBeInTheDocument();
     expect(screen.queryByRole('button')).toBeNull();
@@ -620,7 +653,7 @@ describe('cloud conversation waits', () => {
     passSettleInterval();
     expect(screen.queryByText('已处理')).toBeNull();
     await press('拒绝');
-    expect(cloudConnection.call).toHaveBeenLastCalledWith('approvals.decide', { ...request, revision: 1, approvalId: 'item', allow: false });
+    expect(call).toHaveBeenLastCalledWith('approvals.decide', { ...request, revision: 1, approvalId: 'item', allow: false });
   });
 
   it('keeps an outstanding choice across conversation switches and clears the card on resume', async () => {
@@ -632,7 +665,7 @@ describe('cloud conversation waits', () => {
     show();
     expect(button('再做一次')).toHaveAttribute('aria-disabled', 'true');
     await press('再做一次');
-    expect(cloudConnection.call).toHaveBeenCalledTimes(1);
+    expect(call).toHaveBeenCalledTimes(1);
     await act(async () => result.reject(handled));
     expect(screen.getByText('已处理')).toBeInTheDocument();
     act(() => useCloudTaskStore.getState().applyRunState({ conversationId: 'cloud', state: 'running' }));
@@ -658,7 +691,7 @@ describe('cloud conversation waits', () => {
       notify = listener;
       return () => {};
     });
-    vi.mocked(cloudConnection.call).mockRejectedValueOnce(new CloudDisconnectedError());
+    call.mockRejectedValueOnce(new CloudDisconnectedError());
     const items = [{
       id: 'cloud', title: 'Report', location: 'cloud', locationCurrent: true, updatedAt: 1, contentRevision: 1,
       status: 'waiting', waitingFor: 'outcome', pending: { id: 'item', revision: 0, detail: outcome },
@@ -676,6 +709,6 @@ describe('cloud conversation waits', () => {
     act(() => useCloudTaskStore.getState().setConversations(items, reconnect));
     passSettleInterval();
     await press('停止任务');
-    expect(cloudConnection.call).toHaveBeenCalledTimes(2);
+    expect(call).toHaveBeenCalledTimes(2);
   });
 });

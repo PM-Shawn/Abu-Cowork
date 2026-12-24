@@ -90,7 +90,12 @@ export const unkeptEvents: ReadonlySet<string> = new Set<keyof typeof events>([
 
 const jsonrpc = z.literal('2.0');
 const requestId = z.union([z.string(), z.int(), z.null()]);
-const request = z.strictObject({ jsonrpc, id: requestId, method: id, params: jsonObject.optional() });
+/**
+ * `dataEpoch`: the server data the request belongs to (`session.hello`). Every request of a
+ * device and of the server to a computer carries it from the greeting on, and one that names other
+ * data is refused with `dataEpochChanged` before anything is read or written.
+ */
+const request = z.strictObject({ jsonrpc, id: requestId, method: id, dataEpoch: id.optional(), params: jsonObject.optional() });
 const presenceNotification = z.strictObject({
   jsonrpc, method: z.literal('session.presence'), params: sessionMethods['session.presence'].params,
 });

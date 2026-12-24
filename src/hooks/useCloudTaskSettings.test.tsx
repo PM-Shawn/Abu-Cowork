@@ -18,6 +18,7 @@ import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useToastStore } from '@/stores/toastStore';
+import { fakeRequests } from '@/test/cloudRequests';
 import type { ProviderInstance } from '@/types/provider';
 
 vi.mock('@/core/llm/managedProviderRefresh', () => ({ refreshManagedProvider: vi.fn().mockResolvedValue(undefined) }));
@@ -62,6 +63,8 @@ const notices = () => useToastStore.getState().toasts.map((toast) => toast.title
 describe('the model and the permission mode of a conversation in the cloud', () => {
   let snapshot: CloudSnapshot;
   let listeners: Set<() => void>;
+  let call: ReturnType<typeof fakeRequests>['call'];
+  let on: ReturnType<typeof fakeRequests>['on'];
   const moveTo = (next: CloudSnapshot) => act(() => { snapshot = next; for (const listener of listeners) listener(); });
 
   beforeAll(() => {
@@ -76,7 +79,8 @@ describe('the model and the permission mode of a conversation in the cloud', () 
     listeners = new Set();
     vi.spyOn(cloudConnection, 'getSnapshot').mockImplementation(() => snapshot);
     vi.spyOn(cloudConnection, 'subscribe').mockImplementation((listener) => { listeners.add(listener); return () => { listeners.delete(listener); }; });
-    vi.spyOn(cloudConnection, 'call').mockResolvedValue({ ok: true });
+    ({ call, on } = fakeRequests());
+    call.mockResolvedValue({ ok: true });
     useToastStore.setState({ toasts: [] });
     useSettingsStore.setState({ providers: [provider], activeModel: first, permissionMode: 'standard', recentModels: [], favoriteModels: [] });
     useChatStore.setState({
@@ -124,26 +128,27 @@ describe('the model and the permission mode of a conversation in the cloud', () 
   it('sends a picked permission mode to the server and leaves the copy on this computer alone', async () => {
     show();
     await pickMode('smart', 'standard');
-    expect(cloudConnection.call).toHaveBeenCalledExactlyOnceWith('tasks.configure', {
-      conversationId: 'cloud', dataEpoch: 'epoch-1', clientRequestId: expect.any(String), permissionMode: 'standard',
+    expect(call).toHaveBeenCalledExactlyOnceWith('tasks.configure', {
+      conversationId: 'cloud', clientRequestId: expect.any(String), permissionMode: 'standard',
     });
+    expect(on).toHaveBeenCalledWith({ serverId: 's1', deviceId: 'd1', dataEpoch: 'epoch-1' });
     expect(useChatStore.getState().conversationIndex.local.permissionMode).toBeUndefined();
     expect(notices()).toEqual([]);
   });
 
   it('sends a picked model and keeps it for new conversations once the server saved it', async () => {
     let answer!: (result: { ok: true }) => void;
-    vi.mocked(cloudConnection.call).mockReturnValue(new Promise((resolve) => { answer = resolve; }));
+    call.mockReturnValue(new Promise((resolve) => { answer = resolve; }));
     useSettingsStore.setState({ activeModel: second });
     show(true);
     await pickModel('first-model');
-    expect(cloudConnection.call).toHaveBeenCalledExactlyOnceWith('tasks.configure', {
-      conversationId: 'cloud', dataEpoch: 'epoch-1', clientRequestId: expect.any(String), model: first,
+    expect(call).toHaveBeenCalledExactlyOnceWith('tasks.configure', {
+      conversationId: 'cloud', clientRequestId: expect.any(String), model: first,
     });
     expect(useSettingsStore.getState().activeModel).toEqual(second);
     expect(chip('smart')).toHaveAttribute('aria-disabled', 'true');
     await pickModel('second-model');
-    expect(cloudConnection.call).toHaveBeenCalledOnce();
+    expect(call).toHaveBeenCalledOnce();
     act(() => answer({ ok: true }));
     await waitFor(() => expect(useSettingsStore.getState().activeModel).toEqual(first));
     expect(chip('smart')).not.toHaveAttribute('aria-disabled');
@@ -153,7 +158,7 @@ describe('the model and the permission mode of a conversation in the cloud', () 
     ['a model the server does not have', () => new CloudRpcError(RpcErrorCode.noModelConfigured, 'none'), () => getI18n().cloud.modelNotInCloud],
     ['a conversation that is moving', () => new CloudRpcError(RpcErrorCode.alreadyHandled, 'moving'), () => getI18n().cloudRun.localDispatchUnavailable],
   ])('says why nothing changed for %s', async (_name, error, text) => {
-    vi.mocked(cloudConnection.call).mockRejectedValue(error());
+    call.mockRejectedValue(error());
     show(true);
     await pickModel('first-model');
     await waitFor(() => expect(notices()).toEqual([text()]));
@@ -177,7 +182,7 @@ describe('the model and the permission mode of a conversation in the cloud', () 
     moveTo({ ...connected, status: 'offline' });
     await pickModel('first-model');
     expect(notices()).toEqual([getI18n().cloud.serverOffline]);
-    expect(cloudConnection.call).not.toHaveBeenCalled();
+    expect(call).not.toHaveBeenCalled();
   });
 
   it('changes neither while the task is being sent, whose request names both already', () => {
@@ -192,6 +197,6 @@ describe('the model and the permission mode of a conversation in the cloud', () 
     show(true);
     await pickModel('second-model');
     expect(useSettingsStore.getState().activeModel).toEqual(second);
-    expect(cloudConnection.call).not.toHaveBeenCalled();
+    expect(call).not.toHaveBeenCalled();
   });
 });

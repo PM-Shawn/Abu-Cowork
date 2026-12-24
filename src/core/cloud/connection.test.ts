@@ -2,9 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CloudHostError } from './bridge';
 import { pendingDatabase } from '@/test/pendingDatabase';
 import {
-  CLOSE_REMOVED, CloudClient, CloudDisconnectedError, CloudRequestTimeoutError, CloudRequestWithdrawnError, COPY_REQUEST_TIMEOUT_MS, type CloudLink, type PairedServer,
+  CLOSE_REMOVED, CloudClient, CloudDataChangedError, CloudDisconnectedError, CloudRequestTimeoutError, CloudRequestWithdrawnError, COPY_REQUEST_TIMEOUT_MS, type CloudLink, type PairedServer,
 } from './client';
 import { scriptedConnection, scriptedServer, type ScriptedReply } from '@/test/cloudLink';
+import type { DataLine } from './dataLine';
 import { useHandoffStore } from './handoffStore';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import hello from '../../../protocol/fixtures/v2/session.hello.response.json';
@@ -137,8 +138,9 @@ describe('CloudConnection', () => {
     const inFlight = () => (connection as unknown as { client: { pending: Map<number, unknown> } }).client.pending.size;
     await connection.start();
     try {
+      const { call } = connection.on(connection.currentLine());
       const caller = new AbortController();
-      const withdrawn = expect(connection.call('conversations.list', {}, { signal: caller.signal })).rejects.toBeInstanceOf(CloudRequestWithdrawnError);
+      const withdrawn = expect(call('conversations.list', {}, { signal: caller.signal })).rejects.toBeInstanceOf(CloudRequestWithdrawnError);
       await vi.advanceTimersByTimeAsync(0);
       expect(server.sent('conversations.list')).toHaveLength(1);
       expect(inFlight()).toBe(1);
@@ -151,12 +153,12 @@ describe('CloudConnection', () => {
       expect(connection.getSnapshot().status).toBe('connected');
 
       // A request withdrawn before it leaves is not sent.
-      await expect(connection.call('conversations.list', {}, { signal: caller.signal })).rejects.toBeInstanceOf(CloudRequestWithdrawnError);
+      await expect(call('conversations.list', {}, { signal: caller.signal })).rejects.toBeInstanceOf(CloudRequestWithdrawnError);
       expect(server.sent('conversations.list')).toHaveLength(1);
       expect(inFlight()).toBe(0);
 
       // A request nobody withdraws is answered as before.
-      const kept = connection.call('conversations.list', {}, { signal: new AbortController().signal });
+      const kept = call('conversations.list', {}, { signal: new AbortController().signal });
       await vi.advanceTimersByTimeAsync(0);
       answers[1]({ result: { items: [], deletedIds: ['gone'], deletedCursor: 1 } });
       await expect(kept).resolves.toEqual({ items: [], deletedIds: ['gone'], deletedCursor: 1 });
@@ -166,7 +168,7 @@ describe('CloudConnection', () => {
 
   describe('beforeRuns', () => {
     const ID = '00000000-0000-4000-8000-000000000104';
-    const send = (connection: CloudConnection) => connection.call('tasks.send', { conversationId: 'c1', message: 'Go on.', clientRequestId: ID });
+    const send = (connection: CloudConnection) => connection.on(connection.currentLine()).call('tasks.send', { conversationId: 'c1', message: 'Go on.', clientRequestId: ID });
     async function open() {
       const server = scriptedServer(SERVER);
       server.answerWith((method, { schedule }) => ({ result: method === 'schedules.upsert' ? { schedule } : { ok: true } }));
@@ -196,8 +198,8 @@ describe('CloudConnection', () => {
     it('prepares for a queue that goes on, and for no other change of the queue', async () => {
       const { connection, prepared, prepare } = await open();
       prepared.resolve();
-      const change = (action: 'cancel' | 'defer' | 'resume') => connection.call('tasks.queue', {
-        conversationId: 'c1', dataEpoch: 'line-1', clientRequestId: ID,
+      const change = (action: 'cancel' | 'defer' | 'resume') => connection.on(connection.currentLine()).call('tasks.queue', {
+        conversationId: 'c1', clientRequestId: ID,
         change: action === 'resume' ? { action, inputIds: [ID] } : { action, inputId: ID },
       });
       try {
@@ -213,7 +215,8 @@ describe('CloudConnection', () => {
       const { server, connection, prepared, prepare } = await open();
       const other = Promise.withResolvers<void>();
       const stopOther = connection.beforeRuns(() => other.promise);
-      const configure = (teamId: string | null) => connection.call('tasks.configure', { conversationId: 'c1', dataEpoch: 'line-1', clientRequestId: ID, teamId });
+      const configure = (teamId: string | null) => connection.on(connection.currentLine())
+        .call('tasks.configure', { conversationId: 'c1', clientRequestId: ID, teamId });
       try {
         const naming = configure('team-1');
         prepared.resolve();
@@ -252,6 +255,81 @@ describe('CloudConnection', () => {
         expect(server.sent('tasks.send')).toHaveLength(0);
       } finally { connection.stop(); }
     });
+
+    it('sends no message to a restored backup the server took meanwhile', async () => {
+      const { server, connection, prepared } = await open();
+      try {
+        const sending = expect(send(connection)).rejects.toBeInstanceOf(CloudDataChangedError);
+        await vi.advanceTimersByTimeAsync(0);
+        server.restore('epoch-2');
+        await vi.advanceTimersByTimeAsync(RECONNECT_DELAYS_MS[0]);
+        expect(connection.getSnapshot()).toMatchObject({ status: 'connected', dataEpoch: 'epoch-2' });
+        prepared.resolve();
+        await sending;
+        expect(server.requests).toEqual([]);
+      } finally { connection.stop(); }
+    });
+  });
+
+  describe('requests about the server data they were decided on', () => {
+    const ID = '00000000-0000-4000-8000-000000000105';
+    async function open() {
+      const server = scriptedServer(SERVER);
+      server.answerWith(() => ({ result: { ok: true } }));
+      const connection = scriptedConnection(SERVER, server.transport);
+      await connection.start();
+      return { server, connection, line: connection.currentLine() };
+    }
+    const remove = (connection: CloudConnection, line: DataLine) =>
+      connection.on(line).call('conversations.delete', { id: 'c1', clientRequestId: ID });
+
+    it('names the data in every request and goes on after a reconnection to the same data', async () => {
+      const { server, connection, line } = await open();
+      try {
+        expect(line).toEqual({ serverId: SERVER.serverId, deviceId: SERVER.deviceId, dataEpoch: 'epoch-1' });
+        await remove(connection,line);
+        server.drop();
+        await vi.advanceTimersByTimeAsync(0);
+        await expect(remove(connection,line)).rejects.toBeInstanceOf(CloudDisconnectedError);
+        await vi.advanceTimersByTimeAsync(RECONNECT_DELAYS_MS[0]);
+        await remove(connection,line);
+        expect(server.requests.map(({ method, dataEpoch }) => [method, dataEpoch]))
+          .toEqual([['conversations.delete', 'epoch-1'], ['conversations.delete', 'epoch-1']]);
+      } finally { connection.stop(); }
+    });
+
+    it('sends nothing decided before a restored backup, and what is decided on the restored data', async () => {
+      const { server, connection, line } = await open();
+      try {
+        server.restore('epoch-2');
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(RECONNECT_DELAYS_MS[0]);
+        expect(connection.getSnapshot().status).toBe('connected');
+        await expect(remove(connection,line)).rejects.toBeInstanceOf(CloudDataChangedError);
+        expect(() => connection.on(line).prepareCall('conversations.list', {})).toThrow(CloudDataChangedError);
+        await expect(connection.removeOtherDevices(line)).rejects.toBeInstanceOf(CloudDataChangedError);
+        await expect(connection.stopViewedTask(line, 'c1')).rejects.toBeInstanceOf(CloudDataChangedError);
+        expect(server.requests).toEqual([]);
+        await remove(connection,connection.currentLine());
+        expect(server.requests).toMatchObject([{ method: 'conversations.delete', dataEpoch: 'epoch-2' }]);
+      } finally { connection.stop(); }
+    });
+
+    it.each([{ serverId: 's2' }, { deviceId: 'd2' }])('sends nothing decided under another pairing: %o', async (other) => {
+      const { server, connection, line } = await open();
+      try {
+        await expect(remove(connection,{ ...line, ...other })).rejects.toBeInstanceOf(CloudDataChangedError);
+        expect(server.requests).toEqual([]);
+      } finally { connection.stop(); }
+    });
+
+    it('takes a refusal of the server for its replaced data as lost data', async () => {
+      const { server, connection, line } = await open();
+      try {
+        server.answerWith(() => ({ error: { code: RpcErrorCode.dataEpochChanged, message: 'The server holds other data now' } }));
+        await expect(remove(connection,line)).rejects.toBeInstanceOf(CloudDataChangedError);
+      } finally { connection.stop(); }
+    });
   });
 
   it('returns stopped cloud inputs to the paused desktop queue in order', async () => {
@@ -270,7 +348,7 @@ describe('CloudConnection', () => {
     const connected = new CloudConnection(deps({ transport }));
     try {
       await connected.start();
-      await connected.stopViewedTask('notes');
+      await connected.stopViewedTask(connected.currentLine(), 'notes');
       expect(getQueuedInputs('notes')).toMatchObject(replies);
       expect(isUserInputQueuePaused('notes')).toBe(true);
     } finally { clearInputQueue('notes'); connected.stop(); }
@@ -296,7 +374,7 @@ describe('CloudConnection', () => {
       const connection = scriptedConnection(SERVER, server.transport);
       try {
         await connection.start();
-        await connection.stopViewedTask(link.cloudId);
+        await connection.stopViewedTask(connection.currentLine(), link.cloudId);
         expect(getQueuedInputs('notes')).toMatchObject(inputs);
         expect(isUserInputQueuePaused('notes')).toBe(true);
         expect(getQueuedInputs('remote')).toEqual([]);
@@ -311,8 +389,9 @@ describe('CloudConnection', () => {
       try {
         await connection.start();
         const params = { conversationId: 'remote', clientRequestId: '00000000-0000-4000-8000-000000000107' };
-        if (method === 'goals.pause') await connection.call(method, { ...params, goalId: 'goal' });
-        else await connection.call(method, params);
+        const { call } = connection.on(connection.currentLine());
+        if (method === 'goals.pause') await call(method, { ...params, goalId: 'goal' });
+        else await call(method, params);
         expect(getQueuedInputs('remote')).toEqual([{ ...inputs[0], cloudOrigin: {
           serverId: SERVER.serverId, deviceId: SERVER.deviceId, dataEpoch: 'epoch-1', conversationId: 'remote',
         } }]);
@@ -327,10 +406,10 @@ describe('CloudConnection', () => {
       const request = '00000000-0000-4000-8000-000000000107';
       try {
         await connection.start();
-        await connection.stopViewedTask('remote', request);
+        await connection.stopViewedTask(connection.currentLine(), 'remote', request);
         expect(getQueuedInputs('remote')).toMatchObject(inputs);
         clearInputQueue('remote');
-        await connection.stopViewedTask('remote', request);
+        await connection.stopViewedTask(connection.currentLine(), 'remote', request);
         expect(getQueuedInputs('remote')).toEqual([]);
       } finally { connection.stop(); }
     });
@@ -341,7 +420,7 @@ describe('CloudConnection', () => {
       const connection = scriptedConnection(SERVER, server.transport);
       try {
         await connection.start();
-        await connection.stopViewedTask('remote');
+        await connection.stopViewedTask(connection.currentLine(), 'remote');
         expect(getQueuedInputs('remote')).toMatchObject(inputs);
         expect(isUserInputQueuePaused('remote')).toBe(true);
         server.drop();
@@ -358,7 +437,7 @@ describe('CloudConnection', () => {
       const connection = scriptedConnection(SERVER, server.transport);
       try {
         await connection.start();
-        const stopping = connection.stopViewedTask('remote');
+        const stopping = connection.stopViewedTask(connection.currentLine(), 'remote');
         await vi.advanceTimersByTimeAsync(0);
         expect(server.sent('tasks.stop')).toHaveLength(1);
         Object.assign(connection.getSnapshot(), { server: { ...SERVER, serverId: 's2' } });
@@ -394,7 +473,7 @@ describe('CloudConnection', () => {
     const connected = new CloudConnection(deps({ transport }));
     try {
       await connected.start();
-      await expect(connected.call('tasks.send', { conversationId: 'notes', message: 'Hi', clientRequestId: '00000000-0000-4000-8000-000000000006' }))
+      await expect(connected.on(connected.currentLine()).call('tasks.send', { conversationId: 'notes', message: 'Hi', clientRequestId: '00000000-0000-4000-8000-000000000006' }))
         .rejects.toMatchObject({ code: RpcErrorCode.noModelConfigured, message: expectedMessage });
       expect(useToastStore.getState().toasts.map(toast => toast.title)).toContain(expectedMessage);
     } finally {
@@ -679,12 +758,13 @@ describe('CloudConnection', () => {
       const connection = new CloudConnection(deps({ transport: { open: async () => link } }));
       await connection.start();
       try {
-        expect(await connection.listBrowserLogins()).toEqual([{ site: 'shop.example', updatedAt: 1_796_860_000_000 }]);
-        await connection.deleteBrowserLogin('shop.example');
-        expect(await connection.openBrowserTakeover('conv-1')).toEqual({ transferId: 'screen-1', kind: 'screencast', offset: 0 });
-        await connection.sendBrowserTakeoverInput('conv-1', 'screen-1', { kind: 'frameAck', frameId: 1 });
-        await connection.completeBrowserTakeover('conv-1', 'screen-1');
-        await connection.cancelBrowserTakeover('screen-2');
+        const line = connection.currentLine();
+        expect(await connection.listBrowserLogins(line)).toEqual([{ site: 'shop.example', updatedAt: 1_796_860_000_000 }]);
+        await connection.deleteBrowserLogin(line, 'shop.example');
+        expect(await connection.openBrowserTakeover(line, 'conv-1')).toEqual({ transferId: 'screen-1', kind: 'screencast', offset: 0 });
+        await connection.sendBrowserTakeoverInput(line, 'conv-1', 'screen-1', { kind: 'frameAck', frameId: 1 });
+        await connection.completeBrowserTakeover(line, 'conv-1', 'screen-1');
+        await connection.cancelBrowserTakeover(line, 'screen-2');
         const cancel = sent.find((m) => m.method === 'browser.takeover.cancel');
         expect(Object.keys(cancel?.params ?? {}).sort()).toEqual(['clientRequestId', 'transferId']);
         expect(cancel?.params.transferId).toBe('screen-2');
@@ -697,9 +777,9 @@ describe('CloudConnection', () => {
         expect(methodsCalled).toContain('browser.takeover.done');
 
         // 「重新登录」 names the site when it opens, and the screen it was given afterwards.
-        expect(await connection.openBrowserRelogin('bank.example')).toEqual({ transferId: 'screen-3', kind: 'screencast', offset: 0 });
-        await connection.sendBrowserReloginInput('screen-3', { kind: 'frameAck', frameId: 1 });
-        await connection.completeBrowserRelogin('screen-3');
+        expect(await connection.openBrowserRelogin(line, 'bank.example')).toEqual({ transferId: 'screen-3', kind: 'screencast', offset: 0 });
+        await connection.sendBrowserReloginInput(line, 'screen-3', { kind: 'frameAck', frameId: 1 });
+        await connection.completeBrowserRelogin(line, 'screen-3');
         const relogin = sent.filter((m) => m.method.startsWith('browserLogins.relogin.'));
         expect(relogin.map((m) => [m.method, Object.keys(m.params).sort()])).toEqual([
           ['browserLogins.relogin.open', ['clientRequestId', 'site']],

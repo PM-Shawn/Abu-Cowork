@@ -8,6 +8,7 @@ import type { CloudConnection, CloudSnapshot, PairOutcome } from '@/core/cloud/c
 import { CloudConnectionContext } from '@/hooks/useCloudConnection';
 import { useMCPStore } from '@/stores/mcpStore';
 import { useSettingsStore } from '@/stores/settingsStore';
+import { boundRequests } from '@/test/cloudRequests';
 import ConnectServerPage from './ConnectServerPage';
 
 const ROUTE_NOTE = '服务器装好后会通过阿布的线路和你的电脑连接，不需要设置网络。对话和文件经过加密，阿布看不到。想让这台电脑只通过自己的线路连接服务器，打开「使用自己的地址」。';
@@ -201,7 +202,7 @@ describe('ConnectServerPage', () => {
       const cloud = vi.fn(async (action: string) => answer(action));
       (globalThis as { __ABU_SHELL__?: unknown }).__ABU_SHELL__ = { cloud };
       let snapshot: CloudSnapshot = {
-        status: 'connected', revision: 1,
+        status: 'connected', revision: 1, dataEpoch: 'epoch-1',
         server: { deviceId: 'd1', serverId: 's1', serverName: '办公室服务器', serverEndpointId: 'e1' },
       };
       const listeners = new Set<() => void>();
@@ -211,7 +212,8 @@ describe('ConnectServerPage', () => {
           return () => listeners.delete(listener);
         },
         getSnapshot: () => snapshot,
-        connectionClock: () => (snapshot.status === 'connected' ? { hello: {}, correction: 0 } : null),
+        connectionClock: () => (snapshot.status === 'connected' ? { hello: { dataEpoch: 'epoch-1' }, correction: 0 } : null),
+        ...boundRequests(() => snapshot, () => { throw new Error('This suite sends no request'); }),
         start: async () => {},
       } as unknown as CloudConnection;
       const move = (status: CloudSnapshot['status']) => {

@@ -12,9 +12,10 @@ import { Disclosure } from '@/components/ds/disclosure';
 import { Spinner } from '@/components/ds/spinner';
 import { InlineMessage } from '@/components/ds/inline-message';
 import { isConnectionLoss } from '@/core/cloud/bridge';
-import { CloudRpcError } from '@/core/cloud/client';
+import { CloudRpcError, type CloudClient } from '@/core/cloud/client';
 import { cloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
 import { isCurrentCloudConnection } from '@/core/cloud/currentConnection';
+import { lineOf } from '@/core/cloud/dataLine';
 import { analyzeCommand, type DangerLevel } from '@/core/tools/commandSafety';
 import { TOOL_NAMES } from '@/core/tools/toolNames';
 import { format, useI18n, type TranslationDict } from '@/i18n';
@@ -121,13 +122,15 @@ export default function CloudTaskWait({ conversation, kind, id, revision, detail
       useToastStore.getState().addToast({ type: 'info', title: t.cloud.alreadyHandled });
     });
   }, [conversation.id, id, kind, revision, snapshot, t.cloud.alreadyHandled]);
-  const respond = async (send: (clientRequestId: string) => Promise<unknown>) => {
+  const respond = async (send: (call: CloudClient['call'], clientRequestId: string) => Promise<unknown>) => {
     const isCurrent = () => isCurrentCloudConnection(cloudConnection.getSnapshot(), snapshot.server, snapshot.revision);
-    if (offline || busy || !isCurrent()) return;
+    // The request in view was read on the data of this snapshot, and the answer goes to that data only.
+    const line = lineOf(snapshot);
+    if (offline || busy || !line || !isCurrent()) return;
     const { setPendingResponse } = useCloudTaskStore.getState();
     if (!setPendingResponse(conversation, 'busy')) return;
     try {
-      await send(crypto.randomUUID());
+      await send(cloudConnection.on(line).call, crypto.randomUUID());
     } catch (error) {
       const disconnected = isConnectionLoss(error);
       if (!disconnected && !(error instanceof CloudRpcError)) throw error;
@@ -155,7 +158,7 @@ export default function CloudTaskWait({ conversation, kind, id, revision, detail
     const decide = (allow: boolean) => {
       if (offline || busy || cloudConnection.getSnapshot() !== snapshot) return;
       setDecision(allow);
-      void respond((clientRequestId) => cloudConnection.call('approvals.decide', { approvalId: id, revision, allow, clientRequestId }));
+      void respond((call, clientRequestId) => call('approvals.decide', { approvalId: id, revision, allow, clientRequestId }));
     };
     const { toolName, summary, reason } = detail;
     const command = text(detail.command) ? detail.command : undefined;
@@ -220,14 +223,14 @@ export default function CloudTaskWait({ conversation, kind, id, revision, detail
           const answer = answers.length === 1
             ? answers[0].selected.join(t.toolResult.listSeparator)
             : JSON.stringify(answers.map((item) => item.selected));
-          void respond((clientRequestId) =>
-            cloudConnection.call('questions.answer', { questionId: id, revision, answer, clientRequestId }));
+          void respond((call, clientRequestId) =>
+            call('questions.answer', { questionId: id, revision, answer, clientRequestId }));
         }}
       />
     </>;
   }
-  const resolve = (choice: 'completed' | 'retry' | 'stop') => void respond((clientRequestId) =>
-    cloudConnection.call('outcomes.resolve', { opId: id, revision, choice, clientRequestId }));
+  const resolve = (choice: 'completed' | 'retry' | 'stop') => void respond((call, clientRequestId) =>
+    call('outcomes.resolve', { opId: id, revision, choice, clientRequestId }));
   const retry = async () => {
     const agreed = await confirm({
       title: t.cloud.retryStepConfirmTitle, message: t.cloud.retryStepConfirmMessage, confirmLabel: t.cloud.retryStep,

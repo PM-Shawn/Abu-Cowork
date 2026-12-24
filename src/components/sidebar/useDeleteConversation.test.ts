@@ -460,8 +460,9 @@ describe('useDeleteConversation and background commands', () => {
         : { items: serverList.map((id) => ({ id })), deletedIds: [], deletedCursor: 0 }));
       // Loaded here, as the hook loads it with the first delete.
       const { cloudConnection } = await import('@/core/cloud/connection');
-      vi.spyOn(cloudConnection, 'getSnapshot').mockImplementation(() => ({ status, server: SERVER, revision: 1 }));
-      vi.spyOn(cloudConnection, 'call').mockImplementation(call as never);
+      const { fakeRequests } = await import('@/test/cloudRequests');
+      vi.spyOn(cloudConnection, 'getSnapshot').mockImplementation(() => ({ status, server: SERVER, revision: 1, dataEpoch: 'epoch-1' }));
+      fakeRequests().call.mockImplementation(call as never);
       useCloudTaskStore.setState({
         links: {}, conversations: {}, goals: {}, sends: {}, uploadRequests: {}, writeBackTurns: {}, needsFolder: {}, resultFiles: {},
       });

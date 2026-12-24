@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { CloudConnection } from '@/core/cloud/connection';
 import { isCurrentCloudConnection } from '@/core/cloud/currentConnection';
-import type { PairedServer } from '@/core/cloud/client';
+import { CloudDisconnectedError, type PairedServer } from '@/core/cloud/client';
+import { lineOf, type DataLine } from '@/core/cloud/dataLine';
 import { getI18n } from '@/i18n';
 import { useToastStore } from '@/stores/toastStore';
 
@@ -22,7 +23,7 @@ export type ChangeResult = 'readFailed' | 'connectionChanged' | 'targetChanged' 
 
 export function useCloudSettingsList<T>(
   connection: CloudConnection, server: PairedServer, revision: number, connected: boolean,
-  initial: () => T[] | null, read: () => Promise<T[]>, remember: (items: T[]) => void,
+  initial: () => T[] | null, read: (line: DataLine) => Promise<T[]>, remember: (items: T[]) => void,
 ) {
   const current = useCloudActionGuard(connection, server, revision);
   const [items, setItems] = useState(initial);
@@ -30,6 +31,8 @@ export function useCloudSettingsList<T>(
   const [ready, setReady] = useState(false);
   const reading = useRef<Promise<T[]> | null>(null);
   const latest = useRef<T[] | null>(null);
+  /** The server data `latest` was read from; a change of a row goes to it only. */
+  const readFrom = useRef<DataLine | null>(null);
   const changing = useRef(false);
   const [busy, setBusy] = useState(false);
 
@@ -37,7 +40,8 @@ export function useCloudSettingsList<T>(
     latest.current = null;
     setReady(false);
     setFailure(previous => previous && 'retrying');
-    const mine = read();
+    const line = lineOf(connection.getSnapshot());
+    const mine = line ? read(line) : Promise.reject<T[]>(new CloudDisconnectedError());
     reading.current = mine;
     const [result] = await Promise.allSettled([mine]);
     if (reading.current !== mine || !current(false)) return;
@@ -47,12 +51,13 @@ export function useCloudSettingsList<T>(
       return;
     }
     latest.current = result.value;
+    readFrom.current = line;
     remember(result.value);
     setItems(result.value);
     setFailure(null);
     setReady(true);
     return result.value;
-  }, [read, remember, current]);
+  }, [connection, read, remember, current]);
 
   useEffect(() => {
     if (connected) void reload();
@@ -62,7 +67,7 @@ export function useCloudSettingsList<T>(
   const canAct = (matches: (rows: T[]) => boolean) =>
     current() && !changing.current && latest.current !== null && matches(latest.current);
   // A different device can replace the target without sending this page an event.
-  const change = async (matches: (rows: T[]) => boolean, send: () => Promise<void>, leavesServer = false): Promise<ChangeResult> => {
+  const change = async (matches: (rows: T[]) => boolean, send: (line: DataLine) => Promise<void>, leavesServer = false): Promise<ChangeResult> => {
     if (!current()) return 'connectionChanged';
     if (changing.current || !latest.current) return 'readFailed';
     if (!matches(latest.current)) return 'targetChanged';
@@ -71,9 +76,10 @@ export function useCloudSettingsList<T>(
     try {
       const rows = await reload();
       if (!current()) return 'connectionChanged';
-      if (!rows || latest.current !== rows) return 'readFailed';
+      const line = readFrom.current;
+      if (!rows || !line || latest.current !== rows) return 'readFailed';
       if (!matches(rows)) return 'targetChanged';
-      await send();
+      await send(line);
       if (leavesServer) return 'submitted';
       return current(false) && await reload() ? 'submitted' : 'refreshFailed';
     } finally {

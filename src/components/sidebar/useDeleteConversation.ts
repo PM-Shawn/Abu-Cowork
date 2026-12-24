@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { useConfirm } from '@/components/ds/confirm-context';
+import type { DataLine } from '@/core/cloud/dataLine';
 import { redactFailureText } from '@/core/diagnostic/scrub';
 import { useI18n } from '@/i18n';
 import { useChatStore } from '@/stores/chatStore';
@@ -169,19 +170,23 @@ export function useDeleteConversation(rowFocus: ConversationRowFocus, offersUndo
     // the folder copy of a cloud conversation: no undo for it. A cloud task a send asked for may be
     // created, and join the conversation, while its background commands stop: the link is read
     // again after the stop, and that task is deleted on the server with the conversation. `claim`
-    // takes the server's conversation into the delete. Resolves whether the delete happened where it
-    // was asked for first.
+    // takes the server's conversation into the delete, and `line` is the server data it was shown
+    // from when the user was asked. Resolves whether the delete happened where it was asked for first.
     const carryOut = async (
-      convId: string | undefined, cloudId: string | undefined, claim: (cloudId: string) => boolean, focusAfterDelete?: () => void,
+      convId: string | undefined, cloudId: string | undefined, line: DataLine | null,
+      claim: (cloudId: string) => boolean, focusAfterDelete?: () => void,
     ): Promise<boolean> => {
       let target = cloudId;
+      let targetLine = line;
+      const { cloudConversationShownBy, deleteCloudConversation, shownLine } = await cloudDeletion();
       if (target === undefined) {
         if (convId === undefined || !await stopCommands(convId)) return false;
-        target = (await cloudDeletion()).cloudConversationShownBy(convId);
+        target = cloudConversationShownBy(convId);
         if (target === undefined) return removeHere(convId, true, focusAfterDelete, true);
         if (!claim(target)) return false;
+        targetLine = shownLine();
       }
-      const outcome = await (await cloudDeletion()).deleteCloudConversation(target, undefined, async () => {
+      const outcome = await deleteCloudConversation(target, targetLine, async () => {
         if (convId !== undefined) await removeHere(convId, false, focusAfterDelete);
       });
       if (outcome === 'deleted') return true;
@@ -208,10 +213,11 @@ export function useDeleteConversation(rowFocus: ConversationRowFocus, offersUndo
           reportFailure(err);
           return;
         }
-        const { cloudConversationShownBy } = await cloudDeletion();
+        const { cloudConversationShownBy, shownLine } = await cloudDeletion();
         const unreadable = isUnreadable(convId);
         // Nothing brings back a cloud conversation: the server removes its results and its folder copy.
         const shown = cloudConversationShownBy(convId);
+        const line = shownLine();
         if (stillShown && !stillShown(shown)) return;
         const inCloud = shown !== undefined;
         // Another place is deleting the server's conversation this one shows: that delete takes this one with it.
@@ -235,14 +241,15 @@ export function useDeleteConversation(rowFocus: ConversationRowFocus, offersUndo
         const cloudId = cloudConversationShownBy(convId);
         if (stillShown && !stillShown(cloudId)) return;
         if (cloudId !== undefined && !claim.also(cloudId)) return;
-        deleted = await carryOut(convId, cloudId, (joined) => claim.also(joined), focusAfterDelete);
+        deleted = await carryOut(convId, cloudId, line, (joined) => claim.also(joined), focusAfterDelete);
       } finally {
         claim.release(deleted);
       }
     };
     return {
       ofCloud: async (cloudId, name, stillShown) => {
-        const { localConversationShowing } = await cloudDeletion();
+        const { localConversationShowing, shownLine } = await cloudDeletion();
+        const line = shownLine();
         const shownBy = localConversationShowing(cloudId);
         // A delete of the same conversation that another place started is waited for: nothing is
         // asked and nothing is sent a second time.
@@ -266,7 +273,7 @@ export function useDeleteConversation(rowFocus: ConversationRowFocus, offersUndo
           if (!mounted.current || !currentName?.trim() || !await askAbout(currentName, runningCommands, false, true)) return false;
           if (!mounted.current || !stillShown()) return false;
           // Read again at the answer: the conversation of this computer may have gone meanwhile.
-          deleted = await carryOut(localConversationShowing(cloudId), cloudId, (joined) => claim.also(joined));
+          deleted = await carryOut(localConversationShowing(cloudId), cloudId, line, (joined) => claim.also(joined));
           return deleted;
         } finally {
           claim.release(deleted);

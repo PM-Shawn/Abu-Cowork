@@ -26,7 +26,7 @@ export function operationParams(kind: OperationKind, conversationId: string, cli
     } };
     case 'followUp': return { method: 'tasks.send', params: { ...own, message: 'Words of P', record: record(conversationId, 'P') } };
     case 'setGoal': return { method: 'goals.set', params: { ...own, objective: 'Words of P', record: record(conversationId, 'P', { goalId: 'goal' }) } };
-    case 'pause': return { method: 'goals.pause', params: { ...own, goalId: 'goal' } };
+    case 'pause': return { method: 'goals.pause', params: { ...own, goalId: 'goal', expectNow: true } };
     case 'continue': return { method: 'tasks.continue', params: own };
     case 'retryNow': return { method: 'tasks.retryNow', params: { ...own, attempt: 1, messageId: 'P' } };
     case 'decideInput': return { method: 'inputs.decide', params: { ...own, messageId: 'P', seenFact: 'never', decision: 'send' } };

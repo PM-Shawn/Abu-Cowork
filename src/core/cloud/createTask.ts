@@ -1,13 +1,13 @@
 /**
- * Sends the files of a new cloud task and asks for the task. Every step is in the record or in
- * the main process's upload row, so a send that stopped goes on where it was. The files go into
- * an upload of their own, or, for a task that works in a cloud folder, into that folder.
+ * Sends the files of a new cloud task or of a later message, and asks for the task. Every step is
+ * in the record or in the main process's upload row, so a send that stopped goes on where it was.
+ * The files go into an upload of their own, or, for a task that works in a cloud folder, into that folder.
  */
 import { RpcErrorCode, uploadChunkSizes } from '@abu/protocol';
 import { CloudHostError } from './bridge';
 import { CloudRpcError } from './client';
 import { TryAgain, type OperationHandler, type OperationRound } from './operationRounds';
-import { filesKey, requestParams, type Operation } from './operations';
+import { filesKey, messageOf, requestParams, type Operation } from './operations';
 import { uploadScans, type ScannedFile, type UploadPatch, type UploadRecord } from './uploadRecords';
 
 type Problem = NonNullable<Operation['problem']>;
@@ -30,14 +30,15 @@ async function uploadRow(op: Operation, round: OperationRound) {
   };
 }
 
-/** The folder of this computer with the attachments, as one upload in chunks the server does not have yet. */
-async function sendUpload(asked: Operation, round: OperationRound): Promise<true> {
+/** The files of the record, as one upload in chunks the server does not have yet. Those of a later message go into its conversation. */
+export async function sendUpload(asked: Operation, round: OperationRound): Promise<true> {
   const kept = await uploadRow(asked, round);
   let { row } = kept;
   const files = uploadScans(row).flatMap(part => part.files);
   const sizes = uploadChunkSizes(files);
   const reply = await round.ask(asked, 'uploads.begin', {
     files: files.map(({ localPath: _local, dev: _dev, ino: _ino, ...file }) => file) as unknown as Operation['params'][string],
+    ...(asked.kind === 'followUp' && { conversationId: asked.subject }),
     clientRequestId: asked.upload!.key!,
   });
   if ('refusal' in reply) {
@@ -99,7 +100,7 @@ async function sendChunk(op: Operation, round: OperationRound, names: { serverId
 }
 
 /** The attachments, into the message's own folder in the cloud folder the task works in. */
-async function sendToCloudFolder(asked: Operation, round: OperationRound, folderId: string): Promise<true> {
+export async function sendToCloudFolder(asked: Operation, round: OperationRound, folderId: string): Promise<true> {
   let op = asked;
   const kept = await uploadRow(op, round);
   let { row } = kept;
@@ -112,7 +113,7 @@ async function sendToCloudFolder(asked: Operation, round: OperationRound, folder
         const file = await round.host<{ token: string; size: number; sha256: string; mtime: number; executable: boolean }>('upload.attachment', { ...kept.names, path });
         const reply = await round.ask(op, 'cloudFolders.files.put', {
           folderId, path, size: file.size, sha256: file.sha256, mtime: file.mtime, executable: file.executable,
-          clientRequestId: crypto.randomUUID(), conversationId: op.subject, messageId: op.params.messageId,
+          clientRequestId: crypto.randomUUID(), conversationId: op.subject, messageId: messageOf(op)!,
         });
         op = reply.record;
         if ('refusal' in reply) {
@@ -146,20 +147,28 @@ async function askForTask(op: Operation, round: OperationRound): Promise<true> {
   return true;
 }
 
-export const stepCreateTask: OperationHandler['step'] = async (op, round) => {
+/** The steps of a record that brings a message: `sendFiles` as long as some are missing on the server, then `ask`. */
+export const messageStep = ({ sendFiles, ask }: Record<'sendFiles' | 'ask', (op: Operation, round: OperationRound) => Promise<true>>): OperationHandler['step'] => async (op, round) => {
   if (op.state === 'blocked' || round.stopOf(op.opId) !== undefined) return false;
   try {
-    if (!op.upload || op.upload.done) return await askForTask(op, round);
+    if (!op.upload || op.upload.done) return await ask(op, round);
     // The server drops the files sent before first. The end of that record goes on with this one.
     const all = await round.host<Operation[]>('operations.list');
     if (all.some(({ causeOpId }) => causeOpId === op.opId)) return false;
-    const workspace = op.params.workspace as { kind: string; cloudFolderId?: string };
-    return await (workspace.kind === 'cloudFolder' ? sendToCloudFolder(op, round, workspace.cloudFolderId!) : sendUpload(op, round));
+    return await sendFiles(op, round);
   } catch (error) {
     const refused = error instanceof CloudHostError || (error instanceof CloudRpcError && error.code !== RpcErrorCode.requestConflict);
     if (error instanceof TryAgain || !refused) throw error;
-    // The record stays as it is: the person sees why, and tries again or takes the task back.
+    // The record stays as it is: the person sees why, and tries again or takes the message back.
     round.stop(op, error);
     return false;
   }
 };
+
+export const stepCreateTask = messageStep({
+  sendFiles: (op, round) => {
+    const workspace = op.params.workspace as { kind: string; cloudFolderId?: string };
+    return workspace.kind === 'cloudFolder' ? sendToCloudFolder(op, round, workspace.cloudFolderId!) : sendUpload(op, round);
+  },
+  ask: askForTask,
+});

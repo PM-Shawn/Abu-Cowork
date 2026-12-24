@@ -59,7 +59,6 @@ import { isCloudAvailable } from '@/core/cloud/bridge';
 import { restorePendingInputs, startCloudTaskWatch } from '@/core/cloud/cloudTaskRuntime';
 import { watchSends } from '@/core/cloud/cloudSend';
 import { holdUntilSendsRead } from '@/core/cloud/localDispatchHandoff';
-import { cloudConnection } from '@/core/cloud/connection';
 import CloudInterruptionPrompts from '@/components/cloud/CloudInterruptionPrompts';
 
 // Initialize platform detection at module load time (before any component renders)
@@ -306,7 +305,7 @@ function App() {
   useEffect(() => startClientLifecycle(), []);
   useEffect(() => {
     if (!isCloudAvailable()) return;
-    void restorePendingInputs(cloudConnection.getSnapshot);
+    void restorePendingInputs();
     const sends = watchSends();
     holdUntilSendsRead(sends.ready);
     const stopTasks = startCloudTaskWatch();

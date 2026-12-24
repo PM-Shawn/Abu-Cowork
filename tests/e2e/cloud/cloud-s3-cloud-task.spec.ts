@@ -74,6 +74,10 @@ const SCRIPTS: Record<string, CloudStep[]> = {
   在这台电脑上做: [
     { reply: '在这台电脑上做完了。' },
   ],
+  再看一份附件: [
+    { tool: 'run_command', input: { command: 'cat /workspace/.abu-attachments/*/会议记录.pdf' } },
+    { reply: '这份附件也看过了。' },
+  ],
 };
 
 const ATTACHMENT_TEXT = 'ABU_CLOUD_ATTACHMENT meeting on Wednesday at 3 pm';
@@ -331,6 +335,55 @@ test.describe('S3 在云端开始任务', () => {
       .toEqual([{ title: expect.stringContaining('写一份结果'), location: 'cloud' }]);
     expect(server!.query("SELECT title FROM conversations WHERE location = 'cloud'")).toHaveLength(1);
     expect(server!.query("SELECT message_id FROM inputs i JOIN conversations c ON c.id = i.conversation_id WHERE c.location <> 'cloud'")).toEqual([]);
+  });
+
+  test('S3 Given the server goes offline after a task, When more messages are sent, Then they wait in the conversation, one can be put back, and the other goes once, with its file, after a restart', async () => {
+    const page = await prepare();
+    await chooseRunLocation(page, '云端');
+    await sendMessage(page, '写一份结果');
+    await cloudTaskFinished(server!, '写一份结果');
+    await expect(page.getByRole('main').getByText('结果写好了。')).toBeVisible({ timeout: TASK_TIMEOUT });
+    await server!.stop();
+
+    const composer = page.locator('[data-chat-composer]');
+    const notices = page.getByTestId('cloud-message-notice');
+    const attachment = makeFolder(dataRoot!.rootDir, '附件', { '会议记录.pdf': attachmentPdf() });
+    await answerOpenDialog(app!, [path.join(attachment, '会议记录.pdf')]);
+    await page.getByTestId('composer-plus').click();
+    await page.getByTestId('composer-menu-add-file').click();
+    await expect(page.locator('[data-chat-input-area]').getByText('会议记录.pdf', { exact: true })).toBeVisible();
+    await composer.fill('再看一份附件');
+    await composer.press('Enter');
+    await expect(composer).toHaveValue('');
+    await composer.fill('最后检查一遍');
+    await composer.press('Enter');
+    await expect(composer).toHaveValue('');
+    await expect(notices).toHaveText([/连上后会自动发送，不会重复发送。/, /连上后会自动发送，不会重复发送。/], { timeout: TASK_TIMEOUT });
+    await saveEvidence(page, 's3-later-messages-wait');
+
+    await notices.nth(1).getByRole('button', { name: '放回输入框', exact: true }).click();
+    await expect(composer).toHaveValue('最后检查一遍');
+    await expect(sentMessages(page, '最后检查一遍')).toHaveCount(0);
+    await expect(notices).toHaveCount(1);
+
+    await closeAbuElectron(app!);
+    app = undefined;
+    // The message has its own copy of the file.
+    fs.rmSync(path.join(attachment, '会议记录.pdf'));
+    const reopened = await openAbu(dataRoot!);
+    app = reopened.app;
+    const next = reopened.page;
+    const showSidebar = next.getByRole('button', { name: /^显示侧栏/ });
+    if (await showSidebar.isVisible()) await showSidebar.click();
+    await next.locator('[data-conversation-row]').filter({ hasText: '写一份结果' }).first().click();
+    await expect(next.getByTestId('cloud-message-notice')).toHaveText(/连上后会自动发送/, { timeout: TASK_TIMEOUT });
+
+    await server!.start();
+    await expect(next.getByRole('main').getByText('这份附件也看过了。')).toBeVisible({ timeout: TASK_TIMEOUT });
+    await expect(sentMessages(next, '再看一份附件')).toHaveCount(1);
+    await expect(next.getByTestId('cloud-message-notice')).toHaveCount(0);
+    expect(toolResultsOf('再看一份附件')).toContain(ATTACHMENT_TEXT);
+    expect(server!.query("SELECT i.state FROM inputs i JOIN conversations c ON c.id = i.conversation_id WHERE c.location = 'cloud'")).toHaveLength(2);
   });
 
   test('S3 Given no folder is chosen, Then the task runs in an empty folder on the server', async () => {

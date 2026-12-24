@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react';
-import { getI18n, format } from '@/i18n';
+import { getI18n } from '@/i18n';
 import { useChatStore } from '@/stores/chatStore';
 import { linkedCloudId, useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { describeTransitionFailure, goalStatusMessage, type GoalCommand, type GoalCommandOutcome } from '@/core/goal/goalCommand';
@@ -19,8 +19,6 @@ import type { DataLine } from './dataLine';
 export interface CloudGoalOutcome extends GoalCommandOutcome {
   /** The second line of the notice. */
   detail?: string;
-  /** The objective the server sent to the conversation as the person's message. */
-  sentObjective?: string;
 }
 
 /** The server's id of a conversation of this computer while it is in the cloud. */
@@ -41,14 +39,14 @@ function offline(): CloudGoalOutcome {
 }
 
 /**
- * Runs a `/goal` command of the cloud conversation `cloudId` on the server data of `line`, which
- * the goal was shown from. `replacesGoalId` is the unfinished goal the person agreed to replace.
+ * Shows, edits or clears the goal of the cloud conversation `cloudId` on the server data of
+ * `line`, which the goal was shown from. A new goal, a pause and a resume are records of the main
+ * process (`cloudFollowUp.ts`).
  */
 export async function applyCloudGoalCommand(
   cloudId: string,
-  command: GoalCommand,
+  command: Extract<GoalCommand, { kind: 'status' | 'edit' | 'clear' }>,
   line: DataLine | undefined,
-  replacesGoalId?: string,
 ): Promise<CloudGoalOutcome> {
   const t = getI18n().chat.goal;
   const goal = useCloudTaskStore.getState().goals[cloudId];
@@ -56,17 +54,6 @@ export async function applyCloudGoalCommand(
   if (!line) return offline();
   const { call } = cloudConnection.on(line);
   try {
-    if (command.kind === 'create') {
-      const objective = normalizeObjective(command.objective);
-      if (!objective) return { ok: false, message: t.emptyObjective };
-      const answer = await call('goals.set', {
-        conversationId: cloudId, objective, ...(replacesGoalId ? { replacesGoalId } : {}), clientRequestId: crypto.randomUUID(),
-      });
-      if (!answer.ok) return { ok: false, message: describeTransitionFailure(answer) };
-      useCloudTaskStore.getState().applyGoal(cloudId, answer.goal);
-      const createdObjective = answer.goal.state.objective;
-      return { ok: true, message: format(t.created, { objective: createdObjective }), ...(answer.objectiveSent ? { sentObjective: createdObjective } : {}) };
-    }
     if (!goal) return { ok: false, message: t.noGoal };
     const target = { conversationId: cloudId, goalId: goal.state.id, clientRequestId: crypto.randomUUID() };
     if (command.kind === 'edit') {
@@ -77,12 +64,10 @@ export async function applyCloudGoalCommand(
       useCloudTaskStore.getState().applyGoal(cloudId, edited.goal);
       return { ok: true, message: t.edited };
     }
-    const answer = command.kind === 'pause' ? await call('goals.pause', target)
-      : command.kind === 'resume' ? await call('goals.resume', { ...target, ...(command.extraRounds ? { extraRounds: command.extraRounds } : {}) })
-        : await call('goals.clear', target);
+    const answer = await call('goals.clear', target);
     if (!answer.ok) return { ok: false, message: describeTransitionFailure(answer) };
     useCloudTaskStore.getState().applyGoal(cloudId, answer.goal);
-    return { ok: true, message: command.kind === 'pause' ? t.paused : command.kind === 'resume' ? t.resumed : t.cleared };
+    return { ok: true, message: t.cleared };
   } catch (error) {
     // As a message to the cloud task: without the connection the command stays in the composer.
     return cloudCommandFailure(error);

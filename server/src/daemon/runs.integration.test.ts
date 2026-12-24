@@ -1599,8 +1599,11 @@ describe('RunService', () => {
       fixture.service.enqueue({ conversationId: 'b', source: 'user', message: 'TASK_B', hidden: false });
       fixture.service.enqueue({ conversationId: 'c', source: 'user', message: 'TASK_C', hidden: false });
       const runId = runOf(fixture, 'c').id;
-      expect(runStates(fixture.published, 'b')).toEqual([{ conversationId: 'b', runId: runOf(fixture, 'b').id, state: 'queued', queuePosition: 0 }]);
-      expect(runStates(fixture.published, 'c')).toEqual([{ conversationId: 'c', runId, state: 'queued', queuePosition: 1 }]);
+      const runB = runOf(fixture, 'b').id;
+      // A message sent without an id of its own has the id of its run.
+      const activeInputId = runId;
+      expect(runStates(fixture.published, 'b')).toEqual([{ conversationId: 'b', runId: runB, activeInputId: runB, state: 'queued', queuePosition: 0 }]);
+      expect(runStates(fixture.published, 'c')).toEqual([{ conversationId: 'c', runId, activeInputId, state: 'queued', queuePosition: 1 }]);
 
       // A waits for approval: it holds no slot, so B starts and C moves up.
       first.release({ calls: [RM] });
@@ -1608,9 +1611,9 @@ describe('RunService', () => {
       expect(runOf(fixture, 'a').state).toBe('waiting');
       expect(runStates(fixture.published, 'b').map((payload) => payload.state)).toEqual(['queued', 'running', 'finished']);
       expect(runStates(fixture.published, 'c')).toEqual([
-        { conversationId: 'c', runId, state: 'queued', queuePosition: 1 },
-        { conversationId: 'c', runId, state: 'queued', queuePosition: 0 },
-        { conversationId: 'c', runId, state: 'running' },
+        { conversationId: 'c', runId, activeInputId, state: 'queued', queuePosition: 1 },
+        { conversationId: 'c', runId, activeInputId, state: 'queued', queuePosition: 0 },
+        { conversationId: 'c', runId, activeInputId, state: 'running' },
         { conversationId: 'c', runId, state: 'finished' },
       ]);
     }, 60_000);
@@ -1712,7 +1715,8 @@ describe('RunService', () => {
       fixture.service.enqueue({ conversationId: 'c', source: 'user', message: 'TASK_C', hidden: false });
       await until(fixture, stateIs(fixture, 'b', 'running'));
       expect(runsOf(fixture.store, 'a').map((run) => run.state)).toEqual(['running']);
-      expect(runStates(fixture.published, 'c').at(-1)).toEqual({ conversationId: 'c', runId: runOf(fixture, 'c').id, state: 'queued', queuePosition: 0 });
+      const runId = runOf(fixture, 'c').id;
+      expect(runStates(fixture.published, 'c').at(-1)).toEqual({ conversationId: 'c', runId, activeInputId: runId, state: 'queued', queuePosition: 0 });
 
       expert.release('Summary written.');
       await until(fixture, stateIs(fixture, 'a', 'finished'));

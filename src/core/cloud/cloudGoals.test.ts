@@ -43,29 +43,21 @@ describe('applyCloudGoalCommand', () => {
     useCloudTaskStore.getState().applyGoal('cloud-1', existingGoal);
 
     const seen: Array<{ method: string; objective: string }> = [];
-    const validatingCall = (async (method: 'goals.set' | 'goals.edit', params: { objective: string }) => {
+    const validatingCall = (async (method: 'goals.edit', params: { objective: string }) => {
       methods[method].params.parse(params);
       seen.push({ method, objective: params.objective });
-      const nextGoal = { ...existingGoal, state: { ...existingGoal.state, objective: params.objective, revision: 2 } };
-      return method === 'goals.set' ? { ok: true, goal: nextGoal, objectiveSent: false } : { ok: true, goal: nextGoal };
+      return { ok: true, goal: { ...existingGoal, state: { ...existingGoal.state, objective: params.objective, revision: 2 } } };
     }) as never;
 
     const requests = fakeRequests();
     requests.call.mockImplementation(validatingCall);
     const editOutcome = await applyCloudGoalCommand('cloud-1', { kind: 'edit', objective: `  ${longObjective}  ` }, LINE);
     expect(editOutcome.ok).toBe(true);
-
-    const createOutcome = await applyCloudGoalCommand('cloud-1', { kind: 'create', objective: longObjective }, LINE);
-    expect(createOutcome.ok).toBe(true);
-    expect(requests.on.mock.calls).toEqual([[LINE], [LINE]]);
-
-    expect(seen).toEqual([
-      { method: 'goals.edit', objective: truncated },
-      { method: 'goals.set', objective: truncated },
-    ]);
+    expect(requests.on.mock.calls).toEqual([[LINE]]);
+    expect(seen).toEqual([{ method: 'goals.edit', objective: truncated }]);
   });
 
-  it('returns the desktop empty-objective message for blank create or edit commands', async () => {
+  it('returns the desktop empty-objective message for a blank edit command', async () => {
     useCloudTaskStore.getState().applyGoal('cloud-1', {
       state: {
         id: 'goal-1', revision: 1, objective: 'Old', phase: 'active', maxRounds: 256, roundsStarted: 0,
@@ -76,7 +68,6 @@ describe('applyCloudGoalCommand', () => {
     const { call } = fakeRequests();
     const expected = getI18n().chat.goal.emptyObjective;
 
-    expect(await applyCloudGoalCommand('cloud-1', { kind: 'create', objective: '   ' }, LINE)).toEqual({ ok: false, message: expected });
     expect(await applyCloudGoalCommand('cloud-1', { kind: 'edit', objective: '   ' }, LINE)).toEqual({ ok: false, message: expected });
     expect(call).not.toHaveBeenCalled();
   });

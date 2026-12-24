@@ -380,11 +380,11 @@ it('reports changed queue positions when a queued browser is held and restored',
     expect(queueHead(store)).toBe(b);
     expect(queuePositions(store)).toEqual([{ runId: b, conversationId: 'b', position: 0 }]);
     const positions = (seq: number) => events.since(seq).filter(e => e.type === 'run.state' && e.conversationId === 'b').map(e => e.payload);
-    expect(positions(before)).toEqual([{ conversationId: 'b', runId: b, state: 'queued', queuePosition: 0 }]);
+    expect(positions(before)).toEqual([{ conversationId: 'b', runId: b, activeInputId: b, state: 'queued', queuePosition: 0 }]);
     const held = events.currentSeq();
     await cancel();
     expect(queuePositions(store)).toEqual([{ runId: a, conversationId: 'a', position: 0 }, { runId: b, conversationId: 'b', position: 1 }]);
-    expect(positions(held)).toEqual([{ conversationId: 'b', runId: b, state: 'queued', queuePosition: 1 }]);
+    expect(positions(held)).toEqual([{ conversationId: 'b', runId: b, activeInputId: b, state: 'queued', queuePosition: 1 }]);
     service.setUpdatePause(false);
     expect((await waiting)[0].status).toBe('fulfilled');
   }));

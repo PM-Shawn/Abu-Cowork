@@ -426,11 +426,11 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
         const { proposal } = run ? readTurnResult(run) : {};
         return proposal ? { proposal } : {};
       };
-      const activeRun = store.db.prepare(`SELECT id FROM runs WHERE conversation_id = ? AND state IN ('queued', 'running', 'waiting', 'retrying')
+      const activeRun = store.db.prepare(`SELECT id, input_id FROM runs WHERE conversation_id = ? AND state IN ('queued', 'running', 'waiting', 'retrying')
         ORDER BY rowid DESC LIMIT 1`);
       const activeRunId = (conversationId: string) => {
-        const run = activeRun.get(conversationId) as { id: string } | undefined;
-        return run && { runId: run.id };
+        const run = activeRun.get(conversationId) as { id: string; input_id: string | null } | undefined;
+        return run && { runId: run.id, ...(run.input_id !== null && { activeInputId: run.input_id }) };
       };
       const compaction = (conversationId: string): Pick<ConversationItem, 'compaction'> => {
         const run = lastRun.get(conversationId) as { id: string; compaction: NonNullable<ConversationItem['compaction']>['state'] | null } | undefined;

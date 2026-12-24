@@ -1121,53 +1121,83 @@ function createTransferHost(options) {
     }
   }
 
-  /**
-   * Opens the record of a new task (`operations.cjs`) together with what it sends. The request
-   * comes from the window without what only the files tell: their digests and the folder's place.
-   * `then` are records opened in the same step.
-   */
-  async function prepareTask(server, request) {
-    const { operationRequests } = require('../../src/core/cloud/operations.ts');
+  const textDigest = (text) => createHash('sha256').update(text).digest('hex');
+  /** The files of one message by their names, in the order both sides take their digest in. */
+  const byName = (files) => files.map((file) => ({ ...file, name: file.path.split('/').pop() })).sort((a, b) => (a.name < b.name ? -1 : 1));
+
+  /** What the files say about the record of a new task: where its attachments go, and the rest of its request. */
+  function newTask(server, { params }, root, attachments) {
     const { firstMessageFiles } = require('../../src/core/cloud/attachments.ts');
-    const { cloudTaskRequestSchema, uploadRecordSchema, uploadScans } = schemas();
+    const { cloudTaskRequestSchema, uploadScans } = schemas();
     const { attachmentsDigestSource, manifestDigestSource } = protocol();
-    const { operation, then = [], root: named, attachments } = request;
-    const { opId } = operationRequests['operations.get'].parse({ opId: operation?.opId });
-    const { line, params } = operation;
-    if (operation.kind !== 'createTask' || line?.serverId !== server.serverId || line.deviceId !== server.deviceId) {
-      throw hostError('invalid', 'The task belongs to another pairing');
-    }
-    if (!Array.isArray(attachments)) throw hostError('invalid', 'Invalid attachments');
-    const root = named === null ? null : absoluteFolder(named);
     const place = params.workspace.kind;
     const sends = root !== null || attachments.length > 0;
     if (place === 'upload' ? !sends : root !== null || (place === 'empty' && sends)) {
       throw hostError('invalid', 'The files do not go with the folder of the task');
     }
-    const group = place === 'cloudFolder' ? params.messageId : undefined;
-    return prepareFiles({ copies: opId, root, attachments, group }, (scan, staged) => {
-      const files = uploadScans({ scan, attachments: staged }).flatMap((part) => part.files);
-      const own = place === 'upload' ? firstMessageFiles(files)
-        : files.map((file) => ({ ...file, name: file.path.split('/').pop() })).sort((a, b) => (a.name < b.name ? -1 : 1));
-      const digest = (text) => createHash('sha256').update(text).digest('hex');
-      const key = randomUUID();
-      const complete = {
-        ...operation,
-        params: {
-          ...params, attachmentsDigest: digest(attachmentsDigestSource(own)),
+    const { message, permissionMode, model, goal, teamId, messageId } = params;
+    return {
+      messageId, sends, upload: place === 'upload' ? { key: randomUUID() } : {},
+      group: place === 'cloudFolder' ? messageId : undefined,
+      task: () => cloudTaskRequestSchema.parse({ message, permissionMode, model, ...(goal && { goal }), ...(teamId !== undefined && { teamId }) }),
+      complete(scan, staged) {
+        const files = uploadScans({ scan, attachments: staged }).flatMap((part) => part.files);
+        const own = place === 'upload' ? firstMessageFiles(files) : byName(files);
+        return {
+          ...params, attachmentsDigest: textDigest(attachmentsDigestSource(own)),
           origin: { deviceId: server.deviceId, ...(scan && { path: scan.root }) },
-          ...(place === 'upload' && { workspace: { kind: 'upload', manifestDigest: digest(manifestDigestSource(files)) } }),
-        },
-        ...(sends && { upload: place === 'upload' ? { key } : {} }),
-      };
-      const { message, permissionMode, model, goal, teamId } = params;
-      return records.operations.openWithFiles([complete, ...then], sends ? uploadRecordSchema.parse({
-        kind: 'upload', clientRequestId: place === 'upload' ? key : opId, opId, serverId: server.serverId, scan,
-        ...(staged && { attachments: staged }),
-        task: cloudTaskRequestSchema.parse({ message, permissionMode, model, ...(goal && { goal }), ...(teamId !== undefined && { teamId }) }),
-        messageId: params.messageId, commitRequestId: randomUUID(), createRequestId: params.clientRequestId,
+          ...(place === 'upload' && { workspace: { kind: 'upload', manifestDigest: textDigest(manifestDigestSource(files)) } }),
+        };
+      },
+    };
+  }
+
+  /** The same for a later message of a conversation, whose files go into a folder of that message. */
+  function laterMessage({ kind, params }, root, attachments) {
+    const { attachmentFolder } = require('../../src/core/cloud/attachments.ts');
+    const { inputDigestSource } = protocol();
+    if (root !== null || (kind === 'setGoal' && attachments.length > 0)) throw hostError('invalid', 'The message takes no such files');
+    const { record } = params;
+    const group = record.messageId;
+    return {
+      messageId: group, sends: attachments.length > 0, upload: { key: randomUUID() }, group,
+      complete(_scan, staged) {
+        const files = byName(staged?.files ?? []).map(({ name, size, sha256 }) => ({ name, size, sha256 }));
+        return {
+          ...params, record: { ...record, attachments: files, digest: textDigest(inputDigestSource(record.body.content, files)) },
+          ...(files.length > 0 && { attachments: files.map(({ name }) => `${attachmentFolder(group)}/${name}`) }),
+        };
+      },
+    };
+  }
+
+  /**
+   * Opens the record of a message of the person (`operations.cjs`) together with what it sends. The
+   * request comes from the window without what only the files tell: their digests and their places.
+   * `then` are records opened in the same step, and `replaces` names the offer the message goes out for.
+   */
+  async function prepareTask(server, request) {
+    const { operationRequests } = require('../../src/core/cloud/operations.ts');
+    const { uploadRecordSchema } = schemas();
+    const { operation, then = [], root: named, attachments, replaces } = request;
+    const { opId } = operationRequests['operations.get'].parse({ opId: operation?.opId });
+    const { line, kind } = operation;
+    if (!['createTask', 'followUp', 'setGoal'].includes(kind)) throw hostError('invalid', 'The record brings no message');
+    if (line?.serverId !== server.serverId || line.deviceId !== server.deviceId) {
+      throw hostError('invalid', 'The task belongs to another pairing');
+    }
+    if (!Array.isArray(attachments)) throw hostError('invalid', 'Invalid attachments');
+    const root = named === null ? null : absoluteFolder(named);
+    const message = kind === 'createTask' ? newTask(server, operation, root, attachments) : laterMessage(operation, root, attachments);
+    const { sends, upload, group } = message;
+    return prepareFiles({ copies: opId, root, attachments, group }, (scan, staged) => {
+      const params = message.complete(scan, staged);
+      return records.operations.openWithFiles([{ ...operation, params, ...(sends && { upload }) }, ...then], sends ? uploadRecordSchema.parse({
+        kind: 'upload', clientRequestId: upload.key ?? opId, opId, serverId: server.serverId, scan,
+        ...(staged && { attachments: staged }), ...(message.task && { task: message.task() }),
+        messageId: message.messageId, commitRequestId: randomUUID(), createRequestId: params.clientRequestId,
         putRequestIds: {}, uploadId: null, confirmed: [], state: 'uploading',
-      }) : undefined);
+      }) : undefined, replaces);
     });
   }
 

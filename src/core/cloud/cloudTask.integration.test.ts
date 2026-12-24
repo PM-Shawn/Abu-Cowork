@@ -24,7 +24,7 @@ import { messageWithAttachments, planCloudAttachments } from './attachments';
 import { addAttachmentsToCloudFolder, addFilesToCloudFolder, createCloudFolder, listCloudFolderFiles, saveCloudFolderFile } from './cloudFolders';
 import { RpcErrorCode, UPLOAD_ENTRY_BYTES } from '@abu/protocol';
 import {
-  abortUpload, checkSpace, estimateUpload, estimateUploadSeconds, prepareCloudTask, resumeCloudTasks, scanFolder, sendCloudFollowUpMessage, sendCloudTask, startCloudTask,
+  abortUpload, checkSpace, estimateUpload, estimateUploadSeconds, prepareCloudTask, resumeCloudTasks, scanFolder, sendCloudTask, startCloudTask,
   type CloudTaskDeps,
 } from './uploadPlan';
 import { CloudDisconnectedError } from './client';
@@ -734,110 +734,4 @@ describe('cloud tasks from this computer', () => {
     expect(puts).toHaveLength(1);
     expect(await fs.readdir(serverFolder)).toEqual(['ı.txt']);
   }, 20_000);
-
-  it('uploads follow-up image and file attachments into .abu-attachments/<messageId>/ and sends them to the worker', async () => {
-    const msgId = '00000000-0000-4000-8000-000000000801';
-    await open(script({
-      TASK_FOLLOW_BASE: ['Ready.', { calls: [{ id: 'read-follow', name: 'run_command', input: {
-        command: `cat .abu-attachments/${msgId}/photo.png .abu-attachments/${msgId}/extra.txt > seen-follow.txt`,
-      } }] }, 'Done.'],
-    }));
-    const root = await folder({ 'notes.txt': 'notes' });
-    const desktop = path.join(home, 'Desktop');
-    await fs.mkdir(desktop);
-    await fs.writeFile(path.join(desktop, 'photo.png'), 'png-');
-    await fs.writeFile(path.join(desktop, 'extra.txt'), 'extra');
-    const app = startApp();
-
-    const sent = await sendCloudTask(app.deps, await prepareCloudTask(app.deps, { root, task: { message: 'TASK_FOLLOW_BASE', ...TASK } }));
-    if (sent.status !== 'created') throw new Error('not created');
-    expect(await settle(sent.conversationId)).toBe('finished');
-
-    const followUp = await sendCloudFollowUpMessage(app.deps, {
-      conversationId: sent.conversationId,
-      messageId: msgId,
-      message: 'Please check both',
-      attachments: [path.join(desktop, 'photo.png'), path.join(desktop, 'extra.txt')],
-      task: { message: 'Please check both', ...TASK },
-    });
-    expect(followUp).toEqual({ status: 'sent' });
-    expect(await settle(sent.conversationId)).toBe('finished');
-
-    const [request] = fixture.model.calls.filter((call) => JSON.stringify(call.messages).includes('Please check both'));
-    expect(JSON.stringify(request!.messages)).toContain(`[Attachment: \`/workspace/.abu-attachments/${msgId}/photo.png\`]`);
-    expect(JSON.stringify(request!.messages)).toContain(`[Attachment: \`/workspace/.abu-attachments/${msgId}/extra.txt\`]`);
-    // Staging directory is cleaned up after sending.
-    expect(await fs.readdir(path.join(home, 'app-data', 'cloud-attachments'))).toEqual([]);
-    // Write-back gets seen-follow.txt and excludes .abu-attachments.
-    const result = await writeBack(writeBackDeps(app.deps, undoRecorder().recorder), sent.conversationId, root);
-    expect(result).toMatchObject({ status: 'done', applied: [{ path: 'seen-follow.txt', outcome: 'written', newSha256: sha('png-extra') }] });
-    expect((await fs.readdir(root)).sort()).toEqual(['notes.txt', 'seen-follow.txt']);
-  }, 60_000);
-
-  it('uploads follow-up attachments into a cloud folder conversation and sends them to the worker', async () => {
-    const msgId = '00000000-0000-4000-8000-000000000802';
-    await open(script({
-      TASK_CF_FOLLOW: ['Ready.', { calls: [{ id: 'read-cf-follow', name: 'run_command', input: {
-        command: `cp .abu-attachments/${msgId}/photo.png copy-follow.png`,
-      } }] }, 'Done.'],
-    }));
-    const desktop = path.join(home, 'Desktop');
-    await fs.mkdir(desktop);
-    await fs.writeFile(path.join(desktop, 'photo.png'), 'png');
-    const app = startApp();
-    const folderId = await createCloudFolder(app.deps, 'Material');
-
-    const created = await startCloudTask(app.deps, { task: { message: 'TASK_CF_FOLLOW', ...TASK }, cloudFolderId: folderId });
-    expect(await settle(created.conversationId)).toBe('finished');
-
-    const followUp = await sendCloudFollowUpMessage(app.deps, {
-      conversationId: created.conversationId,
-      messageId: msgId,
-      message: 'Check cloud folder attachment',
-      attachments: [path.join(desktop, 'photo.png')],
-      cloudFolderId: folderId,
-      task: { message: 'Check cloud folder attachment', ...TASK },
-    });
-    expect(followUp).toEqual({ status: 'sent' });
-    expect(await settle(created.conversationId)).toBe('finished');
-
-    expect(await listCloudFolderFiles(app.deps, folderId)).toMatchObject(expect.arrayContaining([
-      expect.objectContaining({ path: `.abu-attachments/${msgId}/photo.png`, sha256: sha('png') }),
-      expect.objectContaining({ path: 'copy-follow.png', sha256: sha('png') }),
-    ]));
-  }, 60_000);
-
-  it('stops without sending tasks.send when the server has no space for follow-up attachments', async () => {
-    let available = 64 * GIB;
-    fixture = await startRunFixture({ workerPath, scratch, answer: script({ TASK_SPACE: ['Ready.'] }), mountWorkspaces: true });
-    transfers = new TransferRegistry(() => fixture.store.now(), () => available);
-    const router = new MethodRouter();
-    registerUploadMethods(router, createUploads(fixture.store, transfers, () => available));
-    registerTaskMethods(router, createTasks(fixture.store, () => fixture.service));
-    registerResultMethods(router, createResults(fixture.store, transfers));
-    registerCloudFolderMethods(router, createCloudFolders(fixture.store, transfers));
-    session = await openFileSession(fixture.store, { router, events: fixture.events });
-
-    const root = await folder({ 'notes.txt': 'notes' });
-    const desktop = path.join(home, 'Desktop');
-    await fs.mkdir(desktop);
-    await fs.writeFile(path.join(desktop, 'photo.png'), 'png');
-    const app = startApp();
-    const sent = await sendCloudTask(app.deps, await prepareCloudTask(app.deps, { root, task: { message: 'TASK_SPACE', ...TASK } }));
-    if (sent.status !== 'created') throw new Error('not created');
-    expect(await settle(sent.conversationId)).toBe('finished');
-
-    // Fill the server disk before the follow-up upload.
-    available = 0;
-    const msgId = '00000000-0000-4000-8000-000000000803';
-    const outcome = await sendCloudFollowUpMessage(app.deps, {
-      conversationId: sent.conversationId,
-      messageId: msgId,
-      message: 'Should not send',
-      attachments: [path.join(desktop, 'photo.png')],
-      task: { message: 'Should not send', ...TASK },
-    });
-    expect(outcome).toMatchObject({ status: 'noSpace', freeBytes: 0 });
-    expect(fixture.store.db.prepare('SELECT COUNT(*) AS count FROM runs WHERE conversation_id = ?').get(sent.conversationId)).toEqual({ count: 1 });
-  }, 60_000);
 });

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { attachmentsDigestSource, manifestDigestSource } from '../../protocol/src/index.ts';
+import { attachmentsDigestSource, inputDigestSource, manifestDigestSource } from '../../protocol/src/index.ts';
 import type { NewOperation, Operation, StepResult } from '../../src/core/cloud/operations';
 import type { UploadRecord } from '../../src/core/cloud/uploadRecords';
 import { LINE, newOperation, nowOf, uuid } from '../../src/test/cloudOperations';
@@ -128,6 +128,38 @@ describe('the files of a new task', () => {
     const attachment = { clientRequestId: op.opId, path: '.abu-attachments/P/chart.png' };
     expect(await host.dispatch('upload.attachment', attachment, server)).toMatchObject({ ...file, token: expect.any(String) });
     await expect(host.dispatch('upload.attachment', { ...attachment, path: '../../server.json' }, server)).rejects.toMatchObject({ code: 'invalid' });
+  });
+
+  it('names the files of a later message as the server will find them', async () => {
+    const table = path.join(home, 'a.csv');
+    await fs.writeFile(table, 'a,b');
+    const [op] = await prepare(newOperation('followUp', 1), null, [picture, table]);
+    const files = [{ name: 'a.csv', size: 3, sha256: sha256('a,b') }, { name: 'chart.png', size: 6, sha256: sha256('pixels') }];
+    expect(op).toMatchObject({
+      state: 'prepared', upload: { key: expect.any(String), done: false },
+      params: {
+        attachments: ['.abu-attachments/P/a.csv', '.abu-attachments/P/chart.png'],
+        record: { messageId: 'P', attachments: files, digest: sha256(inputDigestSource('Words of P', files)) },
+      },
+    });
+    const kept = filesOf(op)!;
+    expect(kept).toMatchObject({ opId: op.opId, messageId: 'P', scan: null });
+    expect(kept.task).toBeUndefined();
+    expect(kept.attachments!.files.map(file => file.path).sort()).toEqual(['.abu-attachments/P/a.csv', '.abu-attachments/P/chart.png']);
+  });
+
+  it('keeps no files for a message or a goal of words alone, and takes no folder for either', async () => {
+    const [message] = await prepare(newOperation('followUp', 1), null);
+    const [goal] = await prepare(newOperation('setGoal', 2), null);
+    for (const op of [message, goal]) {
+      expect(op.upload).toBeUndefined();
+      expect(op.params).toMatchObject({ record: { attachments: [], digest: sha256(inputDigestSource('Words of P', [])) } });
+      expect(op.params).not.toHaveProperty('attachments');
+      expect(filesOf(op)).toBeNull();
+    }
+    await expect(prepare(newOperation('followUp', 3), folder)).rejects.toMatchObject({ code: 'invalid' });
+    await expect(prepare(newOperation('setGoal', 4), null, [picture])).rejects.toMatchObject({ code: 'invalid' });
+    await expect(prepare(newOperation('stopTask', 5), null)).rejects.toMatchObject({ code: 'invalid' });
   });
 
   it('keeps no files for a task that sends none', async () => {

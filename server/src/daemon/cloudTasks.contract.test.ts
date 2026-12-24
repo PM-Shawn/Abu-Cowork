@@ -87,6 +87,7 @@ it('lists the queue position and the oldest pending item of a waiting cloud run,
   run.run('run-3', 'conversation-3', 'queued');
   fixture.store.db.prepare('INSERT INTO run_queue (run_id, enqueued_at) VALUES (?, 1)').run('run-3');
   run.run('run-4', 'conversation-4', 'waiting');
+  fixture.store.db.exec("UPDATE runs SET input_id = 'message-4' WHERE id = 'run-4'");
   fixture.store.db.prepare(`INSERT INTO approvals (id, run_id, conversation_id, tool_use_id, summary, detail, revision, state, created_at)
     VALUES ('approval-1', 'run-4', 'conversation-4', 'tool-1', 'Deletes files', ?, 2, 'pending', 1)`)
     .run(JSON.stringify({ kind: 'approval', toolName: 'run_command' }));

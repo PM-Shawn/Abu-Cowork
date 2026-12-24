@@ -16,13 +16,14 @@ import { LINE, nowOf, uuid } from '@/test/cloudOperations';
 import { createMemoryConversationFs } from '@/test/conversationWriterMemoryFs';
 import { operationDesk } from '@/test/operationDesk';
 import {
-  AWAY_MS, BUSY_MS, putOfferBack, retrySend, runOfferHere, runSendHere, sendNewTask, stopSend, watchSends, type NewCloudTask,
+  putOfferBack, retrySend, runOfferHere, runSendHere, sendNewTask, stopSend, watchSends, type NewCloudTask,
 } from './cloudSend';
 import { cloudConnection } from './connection';
 import { useHandoffStore } from './handoffStore';
 import { operationHandlers } from './operationHandlers';
 import { RETRY_MS, startRound } from './operationRounds';
 import type { Operation } from './operations';
+import { AWAY_MS, BUSY_MS } from './sendRecords';
 
 const disk = await vi.hoisted(async () => (await import('@/test/cloudDeskFiles')).newDesk());
 vi.mock('@/core/session/conversationFsRenderer', async () => ({ rendererConversationFs: (await import('@/test/cloudDeskFiles')).deskFiles(disk) }));

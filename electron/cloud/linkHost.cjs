@@ -563,8 +563,10 @@ function createCloudHost(options) {
       }
       case 'link.send': {
         const message = controlMessage(request.line);
-        // A task that names its conversation is created by its record alone (`operations.send`).
-        if (message.method === 'tasks.create' && message.params.conversationId !== undefined) throw hostError('invalid', 'Only a record creates this task');
+        // Requests kept in a record go out through `operations.send` alone.
+        if ('method' in message && require('../../src/core/cloud/operations.ts').onlyByRecord(message.method, message.params)) {
+          throw hostError('invalid', 'Only a record sends this request');
+        }
         const allowed = 'method' in message
           ? message.method !== 'event' && !message.method.startsWith('pair.')
           : typeof message.id === 'string' && /^device-[1-9][0-9]*$/.test(message.id);

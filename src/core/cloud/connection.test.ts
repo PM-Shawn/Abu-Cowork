@@ -7,11 +7,9 @@ import {
 import { scriptedConnection, scriptedServer, type ScriptedReply } from '@/test/cloudLink';
 import type { DataLine } from './dataLine';
 import { useHandoffStore } from './handoffStore';
-import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import hello from '../../../protocol/fixtures/v2/session.hello.response.json';
 import toCloud from '../../../protocol/fixtures/v1/handoff.toCloud.request.json';
 import { methods, RpcErrorCode } from '@abu/protocol';
-import { clearInputQueue, getQueuedInputs, isUserInputQueuePaused } from '@/core/agent/userInputQueue';
 import { getLanguageSetting, setLanguage } from '@/i18n';
 import { useToastStore } from '@/stores/toastStore';
 import { CloudConnection, RECONNECT_DELAYS_MS, type CloudConnectionDeps } from './connection';
@@ -308,7 +306,6 @@ describe('CloudConnection', () => {
         await expect(remove(connection,line)).rejects.toBeInstanceOf(CloudDataChangedError);
         expect(() => connection.on(line).prepareCall('conversations.list', {})).toThrow(CloudDataChangedError);
         await expect(connection.removeOtherDevices(line)).rejects.toBeInstanceOf(CloudDataChangedError);
-        await expect(connection.stopViewedTask(line, 'c1')).rejects.toBeInstanceOf(CloudDataChangedError);
         expect(server.requests).toEqual([]);
         await remove(connection,connection.currentLine());
         expect(server.requests).toMatchObject([{ method: 'conversations.delete', dataEpoch: 'epoch-2' }]);
@@ -332,122 +329,15 @@ describe('CloudConnection', () => {
     });
   });
 
-  it('returns stopped cloud inputs to the paused desktop queue in order', async () => {
-    const replies = [{ id: 'first', text: 'First', timestamp: 1 }, { id: 'second', text: 'Second', timestamp: 2 }];
-    let next = Promise.withResolvers<string[]>();
-    const transport = { open: async () => ({
-      read: () => next.promise,
-      send: async (line: string) => {
-        const { method, id } = JSON.parse(line);
-        const result = method === 'session.hello' ? hello.result : method === 'events.subscribe' ? { currentSeq: 0 } : { ok: true, queuedInputs: replies };
-        const waiting = next;
-        queueMicrotask(() => { next = Promise.withResolvers<string[]>(); waiting.resolve([JSON.stringify({ jsonrpc: '2.0', id, result })]); });
-      },
-      close: () => {},
-    }) };
-    const connected = new CloudConnection(deps({ transport }));
+  it('knows the server data it last read while the server is away', async () => {
+    const server = scriptedServer(SERVER);
+    const connection = scriptedConnection(SERVER, server.transport);
     try {
-      await connected.start();
-      await connected.stopViewedTask(connected.currentLine(), 'notes');
-      expect(getQueuedInputs('notes')).toMatchObject(replies);
-      expect(isUserInputQueuePaused('notes')).toBe(true);
-    } finally { clearInputQueue('notes'); connected.stop(); }
-  });
-
-  describe('stopped inputs', () => {
-    const inputs = [{ id: 'first', text: 'First', timestamp: 1 }];
-    const result = { ok: true, queuedInputs: inputs };
-    const link = { cloudId: 'remote', serverId: SERVER.serverId };
-    afterEach(() => {
-      for (const id of ['notes', 'remote', 'other']) clearInputQueue(id);
-      useCloudTaskStore.setState({ links: {} });
-      useHandoffStore.setState({ serverConversations: {} });
-    });
-
-    it.each(['links', 'serverConversations'])('returns them to the local conversation that shows the cloud task (%s)', async source => {
-      if (source === 'links') useCloudTaskStore.setState({ links: { notes: link } });
-      useHandoffStore.setState({ serverConversations: {
-        [source === 'links' ? 'other' : 'notes']: { serverId: SERVER.serverId, conversationId: link.cloudId },
-      } });
-      const server = scriptedServer(SERVER);
-      server.answerWith(() => ({ result }));
-      const connection = scriptedConnection(SERVER, server.transport);
-      try {
-        await connection.start();
-        await connection.stopViewedTask(connection.currentLine(), link.cloudId);
-        expect(getQueuedInputs('notes')).toMatchObject(inputs);
-        expect(isUserInputQueuePaused('notes')).toBe(true);
-        expect(getQueuedInputs('remote')).toEqual([]);
-        expect(getQueuedInputs('other')).toEqual([]);
-      } finally { connection.stop(); }
-    });
-
-    it.each(['goals.pause', 'tasks.stop'] as const)('binds %s inputs to the original pairing, epoch and conversation', async method => {
-      const server = scriptedServer(SERVER);
-      server.answerWith(() => ({ result: method === 'goals.pause' ? { ...result, goal: null } : result }));
-      const connection = scriptedConnection(SERVER, server.transport);
-      try {
-        await connection.start();
-        const params = { conversationId: 'remote', clientRequestId: '00000000-0000-4000-8000-000000000107' };
-        const { call } = connection.on(connection.currentLine());
-        if (method === 'goals.pause') await call(method, { ...params, goalId: 'goal' });
-        else await call(method, params);
-        expect(getQueuedInputs('remote')).toEqual([{ ...inputs[0], cloudOrigin: {
-          serverId: SERVER.serverId, deviceId: SERVER.deviceId, dataEpoch: 'epoch-1', conversationId: 'remote',
-        } }]);
-        expect(isUserInputQueuePaused('remote')).toBe(true);
-      } finally { connection.stop(); }
-    });
-
-    it('does not restore a cancelled message twice when a stop reply is repeated', async () => {
-      const server = scriptedServer(SERVER);
-      server.answerWith(() => ({ result }));
-      const connection = scriptedConnection(SERVER, server.transport);
-      const request = '00000000-0000-4000-8000-000000000107';
-      try {
-        await connection.start();
-        await connection.stopViewedTask(connection.currentLine(), 'remote', request);
-        expect(getQueuedInputs('remote')).toMatchObject(inputs);
-        clearInputQueue('remote');
-        await connection.stopViewedTask(connection.currentLine(), 'remote', request);
-        expect(getQueuedInputs('remote')).toEqual([]);
-      } finally { connection.stop(); }
-    });
-
-    it('keeps them under the server conversation when this computer has no copy', async () => {
-      const server = scriptedServer(SERVER);
-      server.answerWith(() => ({ result }));
-      const connection = scriptedConnection(SERVER, server.transport);
-      try {
-        await connection.start();
-        await connection.stopViewedTask(connection.currentLine(), 'remote');
-        expect(getQueuedInputs('remote')).toMatchObject(inputs);
-        expect(isUserInputQueuePaused('remote')).toBe(true);
-        server.drop();
-        await vi.advanceTimersByTimeAsync(0);
-        expect(connection.getSnapshot()).toMatchObject({ status: 'offline', dataEpoch: 'epoch-1' });
-      } finally { connection.stop(); }
-    });
-
-    it('uses the server the stop was sent to when the pairing changes before the answer', async () => {
-      useCloudTaskStore.setState({ links: { notes: link, other: { ...link, serverId: 's2' } } });
-      const server = scriptedServer(SERVER);
-      const answer = Promise.withResolvers<ScriptedReply>();
-      server.answerWith(() => answer.promise);
-      const connection = scriptedConnection(SERVER, server.transport);
-      try {
-        await connection.start();
-        const stopping = connection.stopViewedTask(connection.currentLine(), 'remote');
-        await vi.advanceTimersByTimeAsync(0);
-        expect(server.sent('tasks.stop')).toHaveLength(1);
-        Object.assign(connection.getSnapshot(), { server: { ...SERVER, serverId: 's2' } });
-        answer.resolve({ result });
-        await stopping;
-        expect(getQueuedInputs('notes')).toMatchObject([{ ...inputs[0], cloudOrigin: { serverId: SERVER.serverId } }]);
-        expect(getQueuedInputs('other')).toEqual([]);
-        expect(getQueuedInputs('remote')).toEqual([]);
-      } finally { connection.stop(); }
-    });
+      await connection.start();
+      server.drop();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(connection.getSnapshot()).toMatchObject({ status: 'offline', dataEpoch: 'epoch-1' });
+    } finally { connection.stop(); }
   });
 
   it.each([

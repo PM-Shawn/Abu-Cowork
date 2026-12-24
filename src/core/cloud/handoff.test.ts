@@ -4,7 +4,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { act, cleanup, fireEvent, render, renderHook, screen, within } from '@testing-library/react';
 import QueuedMessagesStrip from '@/components/chat/QueuedMessagesStrip';
 import { pendingDatabase } from '@/test/pendingDatabase';
-import { bindListedEpochs, decideQueuedInput, savePausedInputs, saveFollowUp, finishFollowUp } from './opRunner';
+import { decideQueuedInput, savePausedInputs } from './opRunner';
 import * as runtime from './cloudTaskRuntime';
 import { createElement, type ReactNode } from 'react';
 import { DesignSystemProvider } from '@/components/ds/provider';
@@ -381,86 +381,20 @@ it('isolates a private stopped input across pairing, move back, resume, automati
   page.unmount();
 });
 
-it.each([undefined, 'epoch-1'])('keeps an unsent follow-up through move back, restart and one local execution (%s)', async dataEpoch => {
-  database = pendingDatabase();
-  env.status = 'offline';
-  useCloudTaskStore.getState().setSend('notes', {
-    phase: 'failed', sentBytes: 0, totalBytes: 0, failure: { kind: 'offline' },
-    request: { task: { message: 'Write B', permissionMode: 'standard', model: { providerId: 'p', modelId: 'm' } },
-      messageId: 'B', localFolderPath: null, attachments: [NOTES_FOLDER + '/note.txt'] },
-    followUp: { conversationId: 'notes', serverId: 'server', deviceId: 'office', dataEpoch,
-      text: 'Write B', message: { id: 'B', role: 'user', content: 'Write B', timestamp: 6 }, mayHaveRun: false },
-  });
-  expect(await saveFollowUp('notes', useCloudTaskStore.getState().followUps.notes.B)).toBe(true);
-  database.restart();
-  useCloudTaskStore.setState({ followUps: {} });
-  await runtime.restorePendingInputs();
-  expect(useCloudTaskStore.getState().followUps.notes.B).toMatchObject({
-    phase: 'failed', followUp: { text: 'Write B', persisted: true }, request: { attachments: [NOTES_FOLDER + '/note.txt'] },
-  });
-  env.status = 'connected';
-  await moveBackAfterCloudStop([], undefined, true);
-  expect(getQueuedInputs('notes').map(input => input.id)).toContain('B');
-  expect(database.dispatch('ops.list', {})).toEqual([]);
-  expect(useCloudTaskStore.getState().followUps.notes).toBeUndefined();
-  clearInputQueue('notes');
-  database.restart();
-  await runtime.restorePendingInputs();
-  await runtime.restorePendingInputs();
-  expect(getQueuedInputs('notes')).toMatchObject([{ id: 'B', text: 'Write B', attachments: [NOTES_FOLDER + '/note.txt'] }]);
-  expect(isUserInputQueuePaused('notes')).toBe(true);
-  const page = render(createElement(QueuedMessagesStrip, { conversationId: 'notes' }), { wrapper: DesignSystemProvider });
-  await act(async () => fireEvent.click(screen.getByRole('button', { name: getI18n().queueStrip.resume })));
-  page.unmount();
-  expect(env.dispatch).toHaveBeenCalledTimes(1);
-  expect(env.dispatch).toHaveBeenCalledWith('notes', 'Write B', expect.anything());
-  database.restart();
-  await runtime.restorePendingInputs();
-  expect(getQueuedInputs('notes')).toEqual([]);
-});
-
-it('converts unresolved sends on move back and ends only inputs present in the ledger', async () => {
-  for (const id of ['original', 'unknown', 'unsent']) {
-    useCloudTaskStore.getState().setSend('notes', {
-      phase: 'failed', sentBytes: 0, totalBytes: 0, failure: { kind: 'offline' },
-      request: { task: { message: id, permissionMode: 'standard', model: { providerId: 'p', modelId: 'm' } },
-        messageId: id, localFolderPath: null, attachments: [NOTES_FOLDER + '/note.txt'] },
-      followUp: { conversationId: 'notes', serverId: 'server', deviceId: 'office', dataEpoch: 'epoch-1',
-        text: id, message: { id, role: 'user', content: id, timestamp: 6 }, mayHaveRun: id !== 'unsent' },
-    });
-  }
-  await moveBackAfterCloudStop([], undefined, true);
-  expect(getQueuedInputs('notes').map(input => input.id)).toEqual(['one', 'two', 'unknown', 'unsent']);
-  expect(getQueuedInputs('notes')[2]).toMatchObject({ mayHaveRun: true, attachments: [NOTES_FOLDER + '/note.txt'] });
-  expect(useCloudTaskStore.getState().sends.notes).toBeUndefined();
-  expect(useCloudTaskStore.getState().followUps.notes).toBeUndefined();
-  expect(env.dispatch).not.toHaveBeenCalled();
+it.each(['sending', 'returning'] as const)('asks for no move back while a message is %s', async state => {
+  useCloudTaskStore.setState({ messages: { notes: [{
+    opId: 'op', messageId: 'B', state, origin: { line: { serverId: 'server', deviceId: 'office', dataEpoch: 'epoch-1' }, conversationId: 'notes' },
+    task: { conversationId: 'notes', content: 'Write B', timestamp: 6, text: 'Write B', imagePaths: [], filePaths: [], folderPath: null },
+  }] } });
+  try {
+    await expect(moveBackToThisComputer('notes')).rejects.toMatchObject({ reason: 'unsentMessages' });
+    expect(env.call).not.toHaveBeenCalled();
+  } finally { useCloudTaskStore.setState({ messages: {} }); }
 });
 
 it('keeps stopped inputs paused without starting a run when the conversation moves back', async () => {
   await moveBackAfterCloudStop();
   expect(env.dispatch).not.toHaveBeenCalled();
-});
-
-it('matches a stopped input to a pending send on move back only under its original pairing and epoch', async () => {
-  const origin = { serverId: 'server', deviceId: 'office', dataEpoch: 'epoch-1', conversationId: 'notes' };
-  for (const id of ['current', 'other']) {
-    const cloudOrigin = id === 'current' ? origin : { ...origin, dataEpoch: 'earlier' };
-    restoreDequeuedUserInput('notes', { id, cloudOrigin, text: id, timestamp: 1 });
-    useCloudTaskStore.getState().setSend('notes', {
-      phase: 'failed', sentBytes: 0, totalBytes: 0, failure: { kind: 'offline' },
-      request: { task: { message: id, permissionMode: 'standard', model: { providerId: 'p', modelId: 'm' } },
-        messageId: id, localFolderPath: null, attachments: [NOTES_FOLDER + '/note.txt'] },
-      followUp: { ...origin, text: id, message: { id, role: 'user', content: id, timestamp: 6 }, mayHaveRun: true },
-    });
-  }
-  await moveBackAfterCloudStop([], undefined, true);
-  const items = getQueuedInputs('notes');
-  expect(items.filter(item => item.id === 'current')).toEqual([expect.objectContaining({
-    cloudOrigin: origin, attachments: [NOTES_FOLDER + '/note.txt'],
-  })]);
-  expect(items.filter(item => item.id === 'other')).toHaveLength(2);
-  expect(items.find(item => item.cloudOrigin?.dataEpoch === 'earlier')?.attachments).toBeUndefined();
 });
 
 it('keeps an uncertain server input paused when moving back', async () => {
@@ -512,24 +446,6 @@ it('checks the installed ledger before dispatching a transferred input first see
   expect(getQueuedInputs('notes')).toEqual([]);
   expect(database!.dispatch('inputs.list', { localConversationId: 'notes', messageIds: ['R'] }))
     .toMatchObject([{ state: 'ended', record: { messageId: 'R' } }]);
-});
-
-it('executes a transferred server input only once when the accepted message has no saved line yet', async () => {
-  const input = { id: 'B', text: 'Only once', timestamp: 6 };
-  const send = {
-    phase: 'preparing' as const, sentBytes: 0, totalBytes: 0,
-    request: { task: { message: input.text, permissionMode: 'standard' as const, model: { providerId: 'p', modelId: 'm' } },
-      messageId: input.id, localFolderPath: null, attachments: [] },
-    followUp: { conversationId: 'notes', serverId: 'server', deviceId: 'office', dataEpoch: 'epoch-1',
-      text: input.text, message: { id: input.id, role: 'user' as const, content: input.text, timestamp: 6 }, mayHaveRun: true },
-  };
-  expect(await saveFollowUp('notes', send)).toBe(true);
-  expect(await finishFollowUp('notes', send, 'accepted')).toBe(true);
-  await moveBackAfterCloudStop([], { queuedInputs: [input] }, true);
-  expect(env.dispatch.mock.calls.filter(([, text]) => text === input.text)).toHaveLength(1);
-  clearInputQueue('notes');
-  await runtime.restorePendingInputs();
-  expect(getQueuedInputs('notes')).toEqual([]);
 });
 
 const newerRun = (runState: Message['runState']): Message[] => [
@@ -2044,61 +1960,13 @@ it('checks the owner again after reading the move-back package on disk', async (
   expect(useHandoffStore.getState().installed.notes).toBeUndefined();
 });
 
-it('applies a delayed epoch receipt only to the offline inputs included in the transaction', async () => {
-  const db = pendingDatabase();
-  const release = Promise.withResolvers<void>();
-  const written = Promise.withResolvers<void>();
-  vi.stubGlobal('__ABU_SHELL__', { cloud: async (action: string, request: Record<string, unknown>) => {
-    const value = db.dispatch(action, request);
-    if (action === 'ops.advance') {
-      written.resolve();
-      await release.promise;
-    }
-    return { ok: true, value };
-  } });
-  const save = async (messageId: string) => {
-    db.dispatch('ops.open', {
-      localConversationId: 'notes', conversationId: 'notes', serverId: 'server', deviceId: 'office',
-      messageId, requestId: messageId, kind: 'followUp', text: messageId, messageContent: messageId,
-      timestamp: 1, mayHaveRun: false, attachmentPaths: [],
-      task: { message: messageId, permissionMode: 'standard', model: { providerId: 'p', modelId: 'm' } },
-    });
-    await runtime.restorePendingInputs();
-  };
-  await save('P');
-  const binding = bindListedEpochs(cloudConnection.getSnapshot(), { id: 'notes', listRevision: env.revision,
-    listOrigin: { serverId: 'server', deviceId: 'office', dataEpoch: env.dataEpoch } });
-  await written.promise;
-  env.revision++;
-  env.status = 'offline';
-  await save('Q');
-  release.resolve();
-  await binding;
-  const sends = useCloudTaskStore.getState().followUps.notes;
-  expect(sends.P.followUp?.dataEpoch).toBe('epoch-1');
-  expect.soft(sends.Q.followUp?.dataEpoch).toBeUndefined();
-  db.restart();
-  expect(db.dispatch('ops.list', {})).toMatchObject([{ messageId: 'P', dataEpoch: 'epoch-1' }, { messageId: 'Q', dataEpoch: undefined }]);
-});
-
-it('does not assign an epoch from a move-back list that returns after reconnecting', async () => {
-  database = pendingDatabase();
-  database.dispatch('ops.open', {
-    localConversationId: 'notes', conversationId: 'notes', serverId: 'server', deviceId: 'office',
-    messageId: 'P', requestId: 'P', kind: 'followUp', text: 'Private P', messageContent: 'Private P',
-    timestamp: 1, mayHaveRun: false, attachmentPaths: [],
-    task: { message: 'Private P', permissionMode: 'standard', model: { providerId: 'p', modelId: 'm' } },
-  });
-  await runtime.restorePendingInputs();
+it('asks for no move back over a connection that came while the list was read', async () => {
   const listing = Promise.withResolvers<{ items: { id: string; location: string }[] }>();
   env.call.mockImplementationOnce(() => listing.promise);
   const moving = moveBackToThisComputer('notes');
   env.revision++;
   listing.resolve({ items: [{ id: 'notes', location: 'cloud' }] });
   await expect(moving).rejects.toThrow('paired server changed');
-  database.restart();
-  expect(database.dispatch('ops.list', {})).toMatchObject([{ messageId: 'P', dataEpoch: undefined }]);
-  expect(useCloudTaskStore.getState().followUps.notes.P.followUp?.dataEpoch).toBeUndefined();
   expect(env.call.mock.calls.map(([method]) => method)).toEqual(['conversations.list']);
 });
 

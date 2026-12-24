@@ -4,14 +4,14 @@
  */
 import { format, getI18n } from '@/i18n';
 import { useChatStore, waitForConversationPersistence } from '@/stores/chatStore';
-import { useCloudTaskStore, type CloudGoal } from '@/stores/cloudTaskStore';
+import type { CloudGoal } from '@/stores/cloudTaskStore';
 import { useToastStore } from '@/stores/toastStore';
 import { CloudDisconnectedError } from './client';
 import { joinConversation } from './cloudTaskRuntime';
-import { cloudConnection } from './connection';
 import { deleteCloudConversation, entryHere } from './conversationDeletion';
 import { stepCreateTask } from './createTask';
 import { keepCloudTaskConversation } from './handoff';
+import { closedReturn, messageHandlers, refreshConversation, settleReturn } from './messageHandlers';
 import { releaseUpload, type Following, type OperationEnd, type OperationHandler, type OperationHandlers } from './operationRounds';
 import type { LocalTask, Operation } from './operations';
 import { endWaitToRunHere, messageOfTask, runTaskHere, startedHere, waitsToRunHere } from './runHere';
@@ -47,10 +47,7 @@ async function showCloudTask(created: Operation, { op, outcome, isNew }: Operati
   await keepCloudTaskConversation(task.conversationId, subject, line);
   if (news) return;
   // The task went on since that answer: the server's list tells where it is now.
-  const snapshot = cloudConnection.getSnapshot();
-  const { items } = await cloudConnection.on(line).call('conversations.list', {});
-  const item = items.find(({ id }) => id === subject);
-  if (item) useCloudTaskStore.getState().setConversationMetadata(item, snapshot, undefined, line.dataEpoch);
+  await refreshConversation(line, subject);
 }
 
 /** Where the message of a new task goes on, once the server has said whether it has it. */
@@ -105,6 +102,7 @@ const revoke: OperationHandler = {
   },
   async settle(end) {
     const { op, target, outcome } = end;
+    if (target && target.kind !== 'createTask') return settleReturn(end);
     const { task } = taskOf(target);
     const answer = outcome?.answer as { input: string; conversation: string } | undefined;
     if (op.then === 'dropLocal' || await deletedHere(task)) {
@@ -121,7 +119,12 @@ const revoke: OperationHandler = {
     }
     return settleTask(target!, end);
   },
-  closed({ op, target }, following) {
+  closed(end, following) {
+    const { op, target } = end;
+    if (target && target.kind !== 'createTask') {
+      void closedReturn(end, following);
+      return;
+    }
     const waited = waitsToRunHere(op.opId);
     endWaitToRunHere(op.opId);
     if (!waited || !following?.offer) return;
@@ -130,4 +133,4 @@ const revoke: OperationHandler = {
   },
 };
 
-export const operationHandlers: OperationHandlers = { releaseUpload, createTask, revoke };
+export const operationHandlers: OperationHandlers = { releaseUpload, createTask, revoke, ...messageHandlers };

@@ -4,7 +4,7 @@ import { lineOf } from '@/core/cloud/dataLine';
 import { cloudTeamRefusal, cloudTeamRefusalText } from '@/core/cloud/teamSync';
 import { CloudConnectionContext } from '@/hooks/useCloudConnection';
 import { useCloudConversationId } from '@/hooks/useConversationMove';
-import { readOnConnection } from '@/hooks/useCloudRun';
+import { cloudChangeBlocked } from '@/hooks/useCloudRun';
 import { useI18n } from '@/i18n';
 import { useCloudTaskStore, type CloudTaskSettings } from '@/stores/cloudTaskStore';
 import { useToastStore } from '@/stores/toastStore';
@@ -29,10 +29,7 @@ export function useChangeCloudTaskSettings(id: string | null | undefined) {
   // The task being sent names its model and permission mode already.
   const sending = useCloudTaskStore((s) => Boolean(id && !cloudId && (s.sends[id] || s.uploadRequests[id])));
   const busy = useCloudTaskStore((s) => Boolean(cloudId && s.savingSettings[cloudId]));
-  const waitsForConnection = snapshot.status === 'loading' || snapshot.status === 'connecting' || snapshot.status === 'connected';
-  const blocked = sending ? t.cloud.settingsAfterSend
-    : !cloudId || readOnConnection(listed, snapshot) ? undefined
-      : waitsForConnection ? t.cloud.connecting : t.cloud.serverOffline;
+  const blocked = sending ? t.cloud.settingsAfterSend : cloudId ? cloudChangeBlocked(t, listed, snapshot) : undefined;
 
   /** Resolves true once the server saved the change; a failed one gives a notice and leaves the value as it was. */
   const change = useCallback(async (settings: CloudTaskChange): Promise<boolean> => {

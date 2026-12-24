@@ -249,6 +249,19 @@ export interface RunRow {
   compaction: 'running' | CompactionOutcome | null;
 }
 
+/** What `run.state` tells of the input an unended run works on. */
+function activeInput({ input_id }: Pick<RunRow, 'input_id'>): { activeInputId?: string } {
+  return input_id === null ? {} : { activeInputId: input_id };
+}
+
+/** The answer to a goal change that found another goal, or another phase, than the person was shown. */
+function goalRefused(store: Store, conversationId: string, deviceId: string, { error, phase }: Extract<GoalTransitionResult, { ok: false }>): UnrecordedAnswer {
+  return new UnrecordedAnswer(() => ({
+    ok: false, error, ...(phase && { phase }), goal: readConversationGoal(store, conversationId), replayed: false,
+    now: conversationNow(store, deviceId, conversationId),
+  }));
+}
+
 /** The goal a run started under, for the goal driver when the run settles. */
 function startedUnder(run: Pick<RunRow, 'goal_id' | 'goal_revision'>): GoalRef | null {
   return run.goal_id === null ? null : { id: run.goal_id, revision: run.goal_revision! };
@@ -1278,17 +1291,18 @@ export class RunService {
     const state = run.state === 'stoppedForHandoff' ? 'stopped' : run.state;
     if (state === 'waiting') {
       this.options.events().publishEvent('run.state', run.conversation_id, {
-        conversationId: run.conversation_id, runId, state, ...queue, ...currentWait(this.store, runId),
+        conversationId: run.conversation_id, runId, ...activeInput(run), state, ...queue, ...currentWait(this.store, runId),
       });
     } else if (state === 'queued') {
       const position = queuePositions(this.store).find((entry) => entry.runId === runId)!.position;
       this.queuedPositions.set(runId, position);
-      this.options.events().publishEvent('run.state', run.conversation_id, { conversationId: run.conversation_id, runId, state, ...queue, queuePosition: position });
+      this.options.events().publishEvent('run.state', run.conversation_id, { conversationId: run.conversation_id, runId, ...activeInput(run), state, ...queue, queuePosition: position });
     } else {
       const reason = runFailureReason.safeParse(run.error);
       const inputId = state === 'failed' && runInputId(this.store, runId);
       this.options.events().publishEvent('run.state', run.conversation_id, {
         conversationId: run.conversation_id, runId, state, ...queue,
+        ...(state === 'running' && activeInput(run)),
         ...(inputId && { inputId }),
         ...(state === 'finished' && readTurnResult(run)),
         ...(state === 'failed' && reason.success ? { reason: reason.data } : {}),
@@ -1309,9 +1323,9 @@ export class RunService {
         || this.store.db.prepare('SELECT 1 FROM settings WHERE key=?').get(publishPrefix + entry.runId)) continue;
       this.queuedPositions.set(entry.runId, entry.position);
       const queuedInputs = this.queuedInputs(entry.conversationId);
-      const { compaction } = this.run(entry.runId);
-      this.options.events().publishEvent('run.state', entry.conversationId, { conversationId: entry.conversationId, runId: entry.runId, state: 'queued',
-        ...(queuedInputs.length && { queuedInputs }), ...(compaction && { compaction }), queuePosition: entry.position });
+      const run = this.run(entry.runId);
+      this.options.events().publishEvent('run.state', entry.conversationId, { conversationId: entry.conversationId, runId: entry.runId, ...activeInput(run), state: 'queued',
+        ...(queuedInputs.length && { queuedInputs }), ...(run.compaction && { compaction: run.compaction }), queuePosition: entry.position });
     }
     this.changed();
   }
@@ -3450,6 +3464,16 @@ export class RunService {
     });
   }
 
+  /** Pauses the goal and stops the run in progress; the messages that wait keep their places, as after a Stop. */
+  pauseGoalAndHold(conversationId: string, goalId: string, by: string): GoalTransitionResult {
+    return this.store.transaction(() => {
+      this.requireCloudConversation(conversationId);
+      const result = this.goals.pauseGoal(conversationId, goalId, () => {});
+      if (result.ok) this.stopWork(conversationId, this.currentRun(conversationId)?.input_id ?? null, by);
+      return result;
+    });
+  }
+
   pauseGoal(conversationId: string, goalId: string): GoalChange {
     return this.store.transaction(() => {
       this.requireCloudConversation(conversationId);
@@ -3852,18 +3876,23 @@ export function registerRunMethods(router: MethodRouter, get: () => RunService |
       broughtBy: { deviceId, requestId: clientRequestId, kind: 'goalSet' },
     });
     if (!result.ok) {
-      const { error, phase } = result;
-      if (error === 'empty-objective') throw new RpcFailure(RpcErrorCode.invalidParams, 'The goal objective cannot be empty');
-      // The conversation has another goal than the person was shown.
-      throw new UnrecordedAnswer(() => ({ ok: false, error, ...(phase && { phase }), goal: readConversationGoal(store, conversationId), replayed: false,
-        now: conversationNow(store, deviceId, conversationId) }));
+      if (result.error === 'empty-objective') throw new RpcFailure(RpcErrorCode.invalidParams, 'The goal objective cannot be empty');
+      throw goalRefused(store, conversationId, deviceId, result);
     }
     confirmPlace(store, conversationId);
     return new Conclusion({ ok: true, goal: readConversationGoal(store, conversationId)!, objectiveSent: true, messageId: record.messageId });
   });
   router.registerCommand('goals.edit', about('goal.edit'),
     ({ conversationId, goalId, objective }) => runs().editGoal(conversationId, goalId, objective));
-  router.registerCommand('goals.pause', about('goal.pause'), ({ conversationId, goalId }) => runs().pauseGoal(conversationId, goalId));
+  router.registerCommand('goals.pause', about('goal.pause'), ({ conversationId, goalId, expectNow }, { device: { deviceId } }) => {
+    if (!expectNow) return runs().pauseGoal(conversationId, goalId);
+    const { store } = runs();
+    requireNotMoving(store, conversationId);
+    const result = runs().pauseGoalAndHold(conversationId, goalId, deviceId);
+    if (!result.ok) throw goalRefused(store, conversationId, deviceId, result);
+    confirmPlace(store, conversationId);
+    return new Conclusion({ ok: true, goal: readConversationGoal(store, conversationId) });
+  });
   router.registerCommand('goals.resume', about('goal.resume'),
     ({ conversationId, goalId, extraRounds }) => runs().resumeGoal(conversationId, goalId, extraRounds));
   router.registerCommand('goals.clear', about('goal.clear'), ({ conversationId, goalId }) => runs().clearGoal(conversationId, goalId));

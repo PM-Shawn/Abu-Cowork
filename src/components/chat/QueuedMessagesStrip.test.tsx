@@ -170,6 +170,28 @@ describe('QueuedMessagesStrip', () => {
     expect(screen.queryByText('继续队列')).toBeNull();
   });
 
+  it('asks the server once: a message being decided about and a queue going on take no second press', async () => {
+    const user = userEvent.setup();
+    const line = { serverId: 's', deviceId: 'd', dataEpoch: 'e' };
+    const change = vi.fn();
+    const resume = vi.fn().mockResolvedValue(true);
+    const strip = (asked: ComponentProps<typeof QueuedMessagesStrip>['asked']) => (
+      <QueuedMessagesStrip conversationId={CONV} localReadOnly onChangeCloud={change} onResumeCloud={resume} asked={asked} remote={[
+        { id: 'one', text: 'One', timestamp: 1, paused: true }, { id: 'two', text: 'Two', timestamp: 2, paused: true },
+      ]} />
+    );
+    const view = render(strip([{ opId: 'op', kind: 'decideInput', line, messageId: 'one' }]));
+    const crosses = () => screen.getAllByRole('button', { name: '取消排队' });
+    expect(crosses().map(cross => cross.getAttribute('aria-disabled'))).toEqual(['true', null]);
+    await user.click(crosses()[1]);
+    expect(change.mock.calls).toEqual([['two', 'cancel']]);
+
+    view.rerender(strip([{ opId: 'op', kind: 'continue', line }]));
+    expect(crosses().map(cross => cross.getAttribute('aria-disabled'))).toEqual(['true', 'true']);
+    await user.click(screen.getByText('继续队列'));
+    expect(resume).not.toHaveBeenCalled();
+  });
+
   it('hides system-injected queue items', () => {
     enqueueUserInput(CONV, '后台结果', true);
     const { container } = render(<QueuedMessagesStrip conversationId={CONV} />);

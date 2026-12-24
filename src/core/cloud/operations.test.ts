@@ -3,9 +3,9 @@ import { methods } from '../../../protocol/src/index.ts';
 import { CASES } from '../../../protocol/src/model/cases.ts';
 import { MODEL, runSequence } from '../../../protocol/src/model/runner.ts';
 import { DEVICES, type Op, type World } from '../../../protocol/src/model/types.ts';
-import { newOperation, nowOf, uuid } from '../../test/cloudOperations';
+import { LINE, newOperation, nowOf, uuid } from '../../test/cloudOperations';
 import {
-  changedOperation, checkTarget, endedWith, GOVERNED_METHODS, movedOn, nextOperation, OPERATION_KINDS, openedOperation, requestEvent,
+  changedOperation, checkTarget, endedWith, GOVERNED_METHODS, movedOn, nextOperation, offerOf, onlyByRecord, OPERATION_KINDS, openedOperation, requestEvent,
   writtenOperation, type NewOperation, type Operation, type OperationEvent, type OperationKind,
 } from './operations';
 
@@ -114,6 +114,34 @@ describe('a new record', () => {
     for (const method of GOVERNED_METHODS) expect(Object.hasOwn(methods, method), method).toBe(true);
     expect(GOVERNED_METHODS.has('uploads.release')).toBe(false);
     expect(GOVERNED_METHODS.has('handoff.toDevice.complete')).toBe(true);
+  });
+
+  const local = { conversationId: 'here', content: 'Words of P', timestamp: 1, text: 'Words of P', imagePaths: [], filePaths: [], folderPath: null };
+
+  it.each(KINDS)('keeps a message of the person only where %s brings one', kind => {
+    const value = newOperation(kind, 1, { local, ...(kind === 'createTask' && { upload: { key: uuid(50) } }) });
+    if (!['createTask', 'followUp', 'setGoal'].includes(kind)) {
+      expect(() => opened(value)).toThrow('keeps no message');
+      return;
+    }
+    const op = opened(value);
+    expect(offerOf(op)).toEqual({
+      opId: op.opId, messageId: 'P', task: local,
+      ...(kind !== 'createTask' && { origin: { line: LINE, conversationId: 'notes' } }),
+    });
+  });
+
+  it('leaves to records every request that starts, stops or withdraws work', () => {
+    for (const kind of KINDS) {
+      const { method, params } = newOperation(kind, 1);
+      const governed = ['createTask', 'followUp', 'setGoal', 'pause', 'continue', 'retryNow', 'decideInput', 'stopTask', 'revoke'].includes(kind);
+      expect(onlyByRecord(method, params), kind).toBe(governed);
+    }
+    // The earlier forms of these requests are not kept in records.
+    for (const method of ['tasks.create', 'tasks.send', 'tasks.stop', 'goals.set', 'goals.pause']) {
+      expect(onlyByRecord(method, { clientRequestId: uuid(1) }), method).toBe(false);
+    }
+    expect(onlyByRecord('goals.resume', { conversationId: 'notes', goalId: 'goal', clientRequestId: uuid(1) })).toBe(true);
   });
 });
 

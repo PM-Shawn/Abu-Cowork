@@ -72,21 +72,20 @@ function RunState({ conversation, onArrivedWithoutFocus, composerAnswerRef }: {
   return null;
 }
 
-export function CloudTaskFailure({ conversationId, details, followUpId, retryPending, onRunHere, onRetry }: {
+export function CloudTaskFailure({ conversationId, details, retryPending, onRunHere, onRetry }: {
   conversationId: string;
   /** What the model service answered when the message's run failed. */
   details?: UpstreamErrorDetails;
-  followUpId?: string;
   retryPending?: boolean;
   onRetry: () => void | Promise<boolean | void>;
   /** Runs the message on this computer (「改用这台电脑」), carrying any `/goal` objective. */
   onRunHere: (text: string, goalObjective?: string) => void | Promise<void>;
 }) {
   const { t } = useI18n();
-  const send = useCloudTaskStore(state => followUpId ? state.followUps[conversationId]?.[followUpId] : state.sends[conversationId]);
+  const send = useCloudTaskStore(state => state.sends[conversationId]);
   const conversation = useCloudConversationState(conversationId);
   const snapshot = useSyncExternalStore(cloudConnection.subscribe, cloudConnection.getSnapshot);
-  const retryUnavailable = retryPending || (!!send?.record && !send.followUp
+  const retryUnavailable = retryPending || (!!send?.record
     && (snapshot.status !== 'connected' || snapshot.server?.serverId !== send.record.serverId));
   const confirm = useConfirm();
   const confirmRepeat = () => confirm({ title: t.cloud.retryStepConfirmTitle, message: t.cloud.mayHaveRun, confirmLabel: t.cloud.retryStep });
@@ -97,7 +96,7 @@ export function CloudTaskFailure({ conversationId, details, followUpId, retryPen
     runningHereRef.current = true;
     setRunningHere(true);
     try {
-      if (send && !send.followUp) await sendCloudTaskFromConversation(cloudConnection, conversationId, send.request);
+      if (send) await sendCloudTaskFromConversation(cloudConnection, conversationId, send.request);
       else await onRetry();
     } finally {
       runningHereRef.current = false;
@@ -106,21 +105,15 @@ export function CloudTaskFailure({ conversationId, details, followUpId, retryPen
   };
 
   const runHere = async () => {
-    if (!send || runningHereRef.current || (send.followUp && retryPending)) return;
+    if (!send || runningHereRef.current) return;
     const { messageId, task, goalObjective } = send.request;
     const objective = task.goal?.objective ?? goalObjective;
     runningHereRef.current = true;
     setRunningHere(true);
     try {
-      if (send.followUp) {
-        if (send.followUp.mayHaveRun && !await confirmRepeat()) return;
-        const store = useCloudTaskStore.getState();
-        if (store.followUps[conversationId]?.[messageId] !== send) return;
-      } else {
-        if (useCloudTaskStore.getState().sends[conversationId] !== send) return;
-        if (!await abandonCloudSend(cloudConnection, conversationId, confirmRepeat)) return;
-        useChatStore.getState().deleteMessagesFrom(conversationId, messageId);
-      }
+      if (useCloudTaskStore.getState().sends[conversationId] !== send) return;
+      if (!await abandonCloudSend(cloudConnection, conversationId, confirmRepeat)) return;
+      useChatStore.getState().deleteMessagesFrom(conversationId, messageId);
       useRunLocationStore.getState().setLastRunLocation('local');
       if (objective) await onRunHere(task.message, objective);
       else await onRunHere(task.message);
@@ -134,7 +127,7 @@ export function CloudTaskFailure({ conversationId, details, followUpId, retryPen
   const reason = send
     ? send.phase === 'noSpace' && send.neededBytes !== undefined && send.freeBytes !== undefined
       ? format(t.cloud.notEnoughSpace, { needed: formatCloudBytes(send.neededBytes), free: formatCloudBytes(send.freeBytes) })
-      : send.followUp?.mayHaveRun ? t.cloud.mayHaveRun : cloudSendFailureReason(t, send.failure)
+      : cloudSendFailureReason(t, send.failure)
     : conversation?.reason && runFailureText(conversation.reason);
   return (
     <div className="max-w-2xl">
@@ -144,7 +137,7 @@ export function CloudTaskFailure({ conversationId, details, followUpId, retryPen
             onClick={() => void retry()}>
             {t.chat.runRetry}
           </Button>
-          {send && <Button size="sm" variant="secondary" busy={runningHere || (!!send.followUp && (!!retryPending || !send.followUp.dataEpoch))} onClick={() => { void runHere(); }}>
+          {send && <Button size="sm" variant="secondary" busy={runningHere} onClick={() => { void runHere(); }}>
             {t.cloud.useThisComputer}
           </Button>}
         </div>

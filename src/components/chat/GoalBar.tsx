@@ -13,6 +13,10 @@ import { TextField } from '@/components/ds/text-field';
 import { getGoalActivation, subscribeGoalActivation, type GoalDisarmReason } from '@/core/goal/goalActivation';
 import { applyGoalCommand, type GoalCommand } from '@/core/goal/goalCommand';
 import { applyCloudGoalCommand, useCloudGoalConversation } from '@/core/cloud/cloudGoals';
+import { askedOn, listedLine, pauseCloudGoal, resumeCloudGoal } from '@/core/cloud/cloudFollowUp';
+import { cloudConnection } from '@/core/cloud/connection';
+import { lineOf } from '@/core/cloud/dataLine';
+import { cloudChangeBlocked } from '@/hooks/useCloudRun';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import type { GoalBlockedReason, GoalPhase, GoalState } from '@/core/goal/goalTypes';
 import type { TranslationDict } from '@/i18n/types';
@@ -144,8 +148,21 @@ function GoalBar({ conversationId }: { conversationId: string }) {
 
   // The server data the goal in view was read from: a question answered later acts on that data only.
   const listedUnder = useCloudTaskStore((s) => s.listedUnder);
+  const connection = useSyncExternalStore(cloudConnection.subscribe, cloudConnection.getSnapshot);
+  const listed = useCloudTaskStore((s) => (cloudId ? s.conversations[cloudId] : undefined));
+  const asking = useCloudTaskStore((s) => Boolean(cloudId && askedOn(s.asking[cloudId], lineOf(connection)).some(({ kind }) => kind === 'pause' || kind === 'continue')));
+  // The goal in view may be an old one until the current connection has read the conversation.
+  const blocked = cloudId ? cloudChangeBlocked(t, listed, connection) : undefined;
   const run = useCallback((command: Exclude<GoalCommand, { kind: 'create' }>) => {
     if (cloudId) {
+      if (blocked) return false;
+      if (command.kind === 'pause' || command.kind === 'resume') {
+        const line = listedLine(cloudId);
+        const goalId = useCloudTaskStore.getState().goals[cloudId]?.state.id;
+        if (!line || !goalId) return false;
+        void (command.kind === 'pause' ? pauseCloudGoal(cloudId, line, goalId) : resumeCloudGoal(cloudId, line, goalId));
+        return true;
+      }
       void applyCloudGoalCommand(cloudId, command, listedUnder).then((outcome) => {
         if (!outcome.ok) useToastStore.getState().addToast({ type: 'error', title: outcome.message, ...(outcome.detail ? { message: outcome.detail } : {}) });
       });
@@ -154,7 +171,7 @@ function GoalBar({ conversationId }: { conversationId: string }) {
     const outcome = applyGoalCommand(conversationId, command);
     if (!outcome.ok) useToastStore.getState().addToast({ type: 'error', title: outcome.message });
     return outcome.ok;
-  }, [cloudId, conversationId, listedUnder]);
+  }, [cloudId, conversationId, listedUnder, blocked]);
 
   const phase = goal?.phase;
   if (!goal || !phase || phase === 'complete') return null;
@@ -180,7 +197,7 @@ function GoalBar({ conversationId }: { conversationId: string }) {
       if (run({ kind: 'edit', objective: draft })) closeEdit();
       return;
     }
-    if (savingEditRef.current) return;
+    if (savingEditRef.current || blocked) return;
     savingEditRef.current = true;
     setSavingEdit(true);
     setEditError(null);
@@ -263,28 +280,29 @@ function GoalBar({ conversationId }: { conversationId: string }) {
         {editing ? (
           <>
             <Button size="sm" variant="plain" onClick={closeEdit}>{g.actionCancel}</Button>
-            <Button size="sm" variant="secondary" busy={savingEdit} onClick={() => void saveEdit()}>{g.actionSave}</Button>
+            <Button size="sm" variant="secondary" busy={savingEdit || !!blocked} title={blocked} onClick={() => void saveEdit()}>{g.actionSave}</Button>
           </>
         ) : (
-          <>
+          <span className="flex shrink-0 items-center gap-2" title={blocked}>
             {/* Pause and resume take turns in one button, so the focus stays on it after a press. */}
             {!showReason && (canPause || canResume) && (
               <IconButton
                 size="sm"
                 icon={canPause ? AppIcons.pause : AppIcons.continue}
                 label={canPause ? g.actionPause : g.actionResume}
+                busy={!!blocked || asking}
                 onClick={() => run({ kind: canPause ? 'pause' : 'resume' })}
               />
             )}
-            <IconButton ref={editButtonRef} size="sm" icon={AppIcons.rename} label={g.actionEdit} onClick={startEdit} />
-            <IconButton size="sm" icon={AppIcons.close} label={g.actionClear} onClick={() => void askClear()} />
-          </>
+            <IconButton ref={editButtonRef} size="sm" icon={AppIcons.rename} label={g.actionEdit} busy={!!blocked} onClick={startEdit} />
+            <IconButton size="sm" icon={AppIcons.close} label={g.actionClear} busy={!!blocked} onClick={() => void askClear()} />
+          </span>
         )}
       </div>
       {!editing && showReason && (
         <div className="mt-1 flex items-center justify-between gap-2 text-ui-sm text-warning">
           <span className="min-w-0 break-words">{status.detail}</span>
-          <Button size="sm" variant="secondary" icon={AppIcons.continue} onClick={() => {
+          <Button size="sm" variant="secondary" icon={AppIcons.continue} busy={!!blocked || asking} title={blocked} onClick={() => {
             editButtonRef.current?.focus();
             run({ kind: 'resume' });
           }}>{g.actionResume}</Button>

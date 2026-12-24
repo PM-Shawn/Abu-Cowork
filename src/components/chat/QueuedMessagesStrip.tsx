@@ -22,6 +22,7 @@ import {
 } from '@/core/agent/userInputQueue';
 import { decideQueuedInput, dispatchQueuedInput } from '@/core/cloud/opRunner';
 import { useChatStore } from '@/stores/chatStore';
+import type { CloudRequest } from '@/stores/cloudTaskStore';
 import { runAgentLoopDispatched } from '@/core/agent/agentLoopRunner';
 import { announceChatTurnScrollIntent } from './chatTurnScrollIntent';
 import { AgentLoopDispatchError } from '@/core/agent/agentLoopDispatchError';
@@ -44,8 +45,10 @@ import { useToastStore } from '@/stores/toastStore';
  *   when the user resumes the queue.
  * Until then the × removes any of them without a trace.
  */
-function QueuedMessagesStrip({ conversationId, locked, localReadOnly, remote, onChangeCloud, onResumeCloud, offline, cloudOrigin, failed, failureReason }: {
+function QueuedMessagesStrip({ conversationId, locked, localReadOnly, remote, onChangeCloud, onResumeCloud, offline, asked, cloudOrigin, failed, failureReason }: {
   conversationId: string;
+  /** What the server was asked about the conversation and has not answered. */
+  asked?: readonly CloudRequest[];
   /** The cloud run of the first waiting message failed, for `failureReason` when the server named one. */
   failed?: boolean;
   failureReason?: string;
@@ -76,11 +79,13 @@ function QueuedMessagesStrip({ conversationId, locked, localReadOnly, remote, on
   const isPaused = (pending.length > 0 && isUserInputQueuePaused(conversationId)) || held.length > 0;
   const uncertain = pending.some(item => item.mayHaveRun);
   const needsDesktop = localReadOnly && pending.some(item => !canQueueInCloud(item));
+  const goingOn = !!asked?.some(({ kind }) => kind === 'continue');
+  const isDecided = (id: string) => !!asked?.some(({ messageId }) => messageId === id);
 
   // 「继续队列」 sends the waiting messages as their own turns. While a task runs
   // that would hand them to it as new messages; they wait for it to end.
   const handleResume = async () => {
-    if (!isPaused || resuming.current || isRunning || offline || needsDesktop) return;
+    if (!isPaused || resuming.current || goingOn || isRunning || offline || needsDesktop) return;
     resuming.current = true;
     setIsResuming(true);
     try {
@@ -178,6 +183,7 @@ function QueuedMessagesStrip({ conversationId, locked, localReadOnly, remote, on
               icon={AppIcons.close}
               label={t.queueStrip.cancel}
               disabled={locked || isResuming || (inCloud && offline)}
+              busy={inCloud && (goingOn || isDecided(qi.id))}
               onClick={() => {
                 if (inCloud) return onChangeCloud?.(qi.id, 'cancel');
                 if (qi.teamConfirmationRetryId) useTeamConfirmationStore.getState().revoke(qi.teamConfirmationRetryId);
@@ -202,7 +208,7 @@ function QueuedMessagesStrip({ conversationId, locked, localReadOnly, remote, on
           <Button
             variant="plain"
             size="sm"
-            busy={isResuming || isRunning || offline}
+            busy={isResuming || goingOn || isRunning || offline}
             aria-describedby={isRunning ? pausedLineId : undefined}
             onClick={handleResume}
           >

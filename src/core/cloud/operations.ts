@@ -43,7 +43,7 @@ export const OPERATION_KINDS = {
   createTask: { methods: ['tasks.create'], required: ['conversationId'], changes: [...UPLOAD, ...ASK] },
   followUp: { methods: ['tasks.send'], required: ['record'], changes: [...UPLOAD, ...ASK, ['refuse', 'concluded', 'refused']] },
   setGoal: { methods: ['goals.set'], required: ['record'], changes: ASK },
-  pause: { methods: ['goals.pause'], required: [], changes: ASK },
+  pause: { methods: ['goals.pause'], required: ['expectNow'], changes: ASK },
   continue: { methods: ['tasks.continue', 'goals.resume'], required: [], changes: ASK },
   retryNow: { methods: ['tasks.retryNow'], required: [], changes: ASK },
   decideInput: { methods: ['inputs.decide'], required: [], changes: ASK },
@@ -92,7 +92,7 @@ const outcome = z.strictObject({ accepted: z.boolean(), answer: z.json(), now: c
 const then = z.enum(['runHere', 'replace', 'return', 'dropLocal', 'none']);
 
 /**
- * What this computer shows of a task it asks for, and what it needs to run the message itself or
+ * What this computer shows of a message it sends, and what it needs to run the message itself or
  * to ask again. None of it goes to the server.
  */
 const localTask = z.strictObject({
@@ -106,11 +106,21 @@ const localTask = z.strictObject({
   imagePaths: z.array(id),
   filePaths: z.array(id),
   folderPath: id.nullable(),
+  /** The image edit the message submits; its pictures are among `imagePaths`. */
+  imageEdit: jsonObject.optional(),
+  /** The failed run the person tries again with this message. */
+  retryOf: id.optional(),
 });
 export type LocalTask = z.infer<typeof localTask>;
+/** The kinds that bring a message of the person. */
+const MESSAGE_KINDS: readonly string[] = ['createTask', 'followUp', 'setGoal'];
 
-/** A message of a new task the cloud does not run: this computer runs it once the person says so. */
-export const localOffer = z.strictObject({ opId: z.uuidv4(), messageId: id, task: localTask });
+/** A message the cloud does not run: it waits here until the person decides about it. */
+export const localOffer = z.strictObject({
+  opId: z.uuidv4(), messageId: id, task: localTask,
+  /** The conversation of the server a later message was for; the message of a new task has none. */
+  origin: z.strictObject({ line, conversationId: id }).optional(),
+});
 export type LocalOffer = z.infer<typeof localOffer>;
 
 export const operation = z.strictObject({
@@ -173,7 +183,7 @@ export const operationRequests = {
   'operations.package': z.strictObject({ opId: z.uuidv4() }),
   /** The upload row with the files of the record; null without files, and once the record is closed. */
   'operations.files': z.strictObject({ opId: z.uuidv4() }),
-  /** `offer`: the message of the new task is kept for a run on this computer. */
+  /** `offer`: the message waits here until the person decides about it. */
   'operations.finish': step.extend({ open: z.array(newOperation).optional(), offer: z.boolean().optional() }),
   'operations.offers': z.strictObject({}),
   'operations.closeOffer': z.strictObject({ opId: z.uuidv4() }),
@@ -214,8 +224,29 @@ export function requestParams(op: Pick<Operation, 'kind' | 'params' | 'upload'>)
 }
 
 /** The message a record carries. */
-function messageOf({ kind, params }: Operation): unknown {
-  return kind === 'createTask' ? params.messageId : (params.record as { messageId: string } | undefined)?.messageId;
+export function messageOf({ kind, params }: Pick<Operation, 'kind' | 'params'>): string | undefined {
+  return kind === 'createTask' ? params.messageId as string : (params.record as { messageId: string } | undefined)?.messageId;
+}
+
+/** The message of `op` as it waits here once the cloud does not run it. */
+export function offerOf(op: Operation): LocalOffer {
+  if (!op.local) throw new Error(`A record of ${op.kind} keeps no message`);
+  return {
+    opId: op.opId, messageId: messageOf(op)!, task: op.local,
+    ...(op.kind !== 'createTask' && { origin: { line: op.line, conversationId: op.subject } }),
+  };
+}
+
+/** Whether a request can start, stop or withdraw work in a way only a record may ask for. */
+export function onlyByRecord(method: string, params: Record<string, unknown>): boolean {
+  switch (method) {
+    case 'tasks.create': return params.conversationId !== undefined;
+    case 'tasks.send':
+    case 'goals.set': return params.record !== undefined;
+    case 'tasks.stop': return params.seen !== undefined;
+    case 'goals.pause': return params.expectNow !== undefined;
+    default: return ['goals.resume', 'tasks.continue', 'tasks.retryNow', 'inputs.decide', 'inputs.revoke'].includes(method);
+  }
 }
 
 /** A record at its start. */
@@ -225,7 +256,7 @@ export function openedOperation(value: NewOperation, position: number, completeR
   if (!(rules.methods as readonly string[]).includes(method)) throw new Error(`A record of ${kind} does not ask for ${method}`);
   for (const name of rules.required) if (rest.params[name] === undefined) throw new Error(`A record of ${kind} names ${name}`);
   if (upload && !rules.changes.some(([event]) => event === 'publish')) throw new Error(`A record of ${kind} has no files`);
-  if (rest.local && kind !== 'createTask') throw new Error(`A record of ${kind} keeps no message of a new task`);
+  if (rest.local && !MESSAGE_KINDS.includes(kind)) throw new Error(`A record of ${kind} keeps no message`);
   if (kind === 'toCloud') {
     // The rest of its parameters comes with the package.
     z.strictObject({ conversationId: id, clientRequestId: z.uuidv4() }).parse(rest.params);
@@ -247,7 +278,8 @@ export function openedOperation(value: NewOperation, position: number, completeR
 export const wasSent = (op: Operation) => op.askedAt !== undefined || op.publishedAt !== undefined;
 export const revokeOf = (all: readonly Operation[], op: Operation) => all.find(({ targetOpId }) => targetOpId === op.opId);
 
-const SOURCE_KINDS: Partial<Record<OperationKind, string>> = { createTask: 'create', followUp: 'send', setGoal: 'goalSet' };
+/** What `inputs.revoke` calls the request of each kind that brings a message. */
+export const SOURCE_KINDS: Partial<Record<OperationKind, string>> = { createTask: 'create', followUp: 'send', setGoal: 'goalSet' };
 
 /** Fails for a revoke that does not name the request of the record it takes back, or whose record has its answer. */
 export function checkTarget(all: readonly Operation[], op: Operation): void {
@@ -319,7 +351,9 @@ export function requestEvent(all: readonly Operation[], op: Operation, method: s
   let event: OperationEvent;
   if (FILE_METHODS.includes(method)) {
     event = 'publish';
-    const kept = op.upload !== undefined && !op.upload.done && (op.upload.key !== undefined) === (method === 'uploads.begin');
+    // The folder of the conversation decides where the files of a later message go.
+    const place = op.kind === 'followUp' || (op.upload?.key !== undefined) === (method === 'uploads.begin');
+    const kept = op.upload !== undefined && !op.upload.done && place;
     if (!kept || all.some(({ causeOpId }) => causeOpId === op.opId)) return undefined;
   } else if (method === 'handoff.toDevice.complete') event = 'complete';
   else if (method === op.method) {
@@ -342,7 +376,7 @@ export function writtenOperation(op: Operation, event: OperationEvent, now: numb
 export function changedOperation(op: Operation, change: OperationChange): Operation {
   switch (change.event) {
     case 'uploadDone':
-      if (op.upload?.key !== undefined && op.upload.id === undefined) throw new Error('The server has not named the upload');
+      if (op.kind !== 'followUp' && op.upload?.key !== undefined && op.upload.id === undefined) throw new Error('The server has not named the upload');
       return movedOn(op, change.event, { upload: { ...op.upload, done: true } });
     case 'uploadBlocked': return movedOn(op, change.event, { problem: change.problem });
     case 'retryUpload': return movedOn(op, change.event, { problem: undefined });

@@ -176,6 +176,58 @@ describe('requests that carry the message as the computer keeps it', () => {
     expect(await set('goal-message', 'goal-1')).toMatchObject({ replayed: true, goal: { state: { id: 'goal-1' } } });
   });
 
+  it('names the input of the run in progress, in the list and in its events', async () => {
+    const events: Array<Record<string, unknown>> = [];
+    await client.subscribe(null, event => { if (event.type === 'run.state') events.push(event.payload as Record<string, unknown>); });
+    const listed = async () => (await client.call('conversations.list', {})).items.find(({ id }) => id === ID);
+    await send('one');
+    await advance();
+    await send('two');
+    await advance();
+    expect(await listed()).toMatchObject({ status: 'running', activeInputId: 'one' });
+    expect(events.at(-1)).toMatchObject({ state: 'running', activeInputId: 'one' });
+    f.workers[0].exit.resolve(0);
+    await advance();
+    expect(await listed()).toMatchObject({ activeInputId: 'two' });
+    await client.call('tasks.stop', { conversationId: ID, seen: 'two', clientRequestId: newRequestId() });
+    f.workers[1].exit.resolve(0);
+    await advance();
+    expect(await listed()).not.toHaveProperty('activeInputId');
+    expect(events.at(-1)).toMatchObject({ state: 'stopped' });
+    expect(events.at(-1)).not.toHaveProperty('activeInputId');
+  });
+
+  it('pauses a goal with the round in progress, and leaves the messages that wait on the server', async () => {
+    setGoal();
+    f.service.goals.resumeArmedGoal(ID);
+    await advance();
+    const round = f.service.activeRun(ID)!;
+    expect(round.source).toBe('goal');
+    await send('one');
+    const request = newRequestId();
+    const pause = (goalId: string, clientRequestId = request) =>
+      client.call('goals.pause', { conversationId: ID, goalId, expectNow: true, clientRequestId });
+    expect(await pause('goal-0')).toMatchObject({ ok: false, error: 'stale-revision', goal: { state: { id: 'goal-1' } }, replayed: false });
+    expect(f.service.activeRun(ID)?.id).toBe(round.id);
+    const paused = await pause('goal-1');
+    expect(paused).toMatchObject({ ok: true, goal: { state: { phase: 'paused' }, activation: { armed: false } }, replayed: false, now: { hold: 'user' } });
+    expect(paused).not.toHaveProperty('queuedInputs');
+    expect(await pause('goal-1')).toMatchObject({ ok: true, replayed: true });
+    f.workers[0].exit.resolve(0);
+    await advance(60_000);
+    expect(stateOf('one')).toBe('queued');
+    expect(f.service.activeRun(ID)).toBeUndefined();
+    const { items } = await client.call('conversations.list', {});
+    expect(items.find(({ id }) => id === ID)?.queuedInputs).toMatchObject([{ id: 'one', paused: true }]);
+  });
+
+  it('asks again later for a pause while the conversation is on its way to a computer', async () => {
+    setGoal();
+    await moveReady();
+    await expect(client.call('goals.pause', { conversationId: ID, goalId: 'goal-1', expectNow: true, clientRequestId: newRequestId() }))
+      .rejects.toMatchObject(refusal(RpcErrorCode.conversationBusy));
+  });
+
   it('deletes with the state it found, and marks a conversation the server never had', async () => {
     const remove = (id: string, clientRequestId = newRequestId()) => client.call('conversations.delete', { id, expectNow: true, clientRequestId });
     const request = newRequestId();

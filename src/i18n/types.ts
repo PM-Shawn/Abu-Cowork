@@ -4920,6 +4920,7 @@ export interface TranslationDict {
     /** Why an upload into a cloud folder stopped when a file holds the name of a folder on its way. */
     nameTakenByFile: string;
     notEnoughSpace: string;
+    attachmentsNotEnoughSpace: string;
     localOnlyConnectorsNotice: string;
     sendScanning: string;
     sendNoSpace: string;
@@ -4964,6 +4965,21 @@ export interface TranslationDict {
     taskOfOtherServer: string;
     uploadAgain: string;
     taskNotRun: string;
+    sendMessage: string;
+    cancelSending: string;
+    messageNotSent: string;
+    messageSending: string;
+    messageSendsOnceConnected: string;
+    messageCheckedOnceConnected: string;
+    messageWaitsForRun: string;
+    messageReturning: string;
+    messageReturnUnconfirmed: string;
+    messageNotRun: string;
+    messageReceived: string;
+    messageStateChanged: string;
+    taskLeftCloud: string;
+    stoppedRunHadEnded: string;
+    moveUnsentMessages: string;
     runOnThisComputer: string;
     putBackInComposer: string;
     otherConversationKept: string;

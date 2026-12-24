@@ -19,7 +19,7 @@ import { projectLedger } from '@/core/session/ledgerReader';
 import { ACTIVE_RUN_STATES, latestRunRow, UNFINISHED_RUN_STATES } from '@/core/session/loadedMessageSanitizer';
 import { findHandoffRunSessions, runAgentLoopDispatched } from '@/core/agent/agentLoopRunner';
 import { canQueueInCloud, canRunQueuedInput, getQueuedInputs, isUserInputQueuePaused, removeQueuedInput, sameCloudOrigin, setQueueReadOnly } from '@/core/agent/userInputQueue';
-import { acknowledgeInstalled, bindListedEpochs, recordAcceptedTransfer, savePausedInputs, transferredInputs } from './opRunner';
+import { acknowledgeInstalled, recordAcceptedTransfer, savePausedInputs, transferredInputs } from './opRunner';
 import { createLogger } from '@/core/logging/logger';
 import { beginConversationHandoff, isConversationHandoffActive } from './localDispatchHandoff';
 import { logMoveFailure, MoveNoSpaceError, MoveRefusedError } from './moveFailure';
@@ -648,6 +648,9 @@ export async function handoffToCloud(conversationId: string, signal?: AbortSigna
 
 export async function moveBackToThisComputer(conversationId: string): Promise<void> {
   const host = deps();
+  if (useCloudTaskStore.getState().messages[conversationId]?.some(({ state }) => state === 'sending' || state === 'returning')) {
+    throw new MoveRefusedError('unsentMessages', 'A message of the conversation is still being sent');
+  }
   const requestId = claim(conversationId);
   const cloudId = serverConversationId(conversationId, host.serverId);
   readingLocation.add(requestId);
@@ -666,10 +669,6 @@ export async function moveBackToThisComputer(conversationId: string): Promise<vo
     const snapshot = cloudConnection.getSnapshot();
     if (snapshot.revision !== listRevision || !origin || origin.serverId !== host.serverId || origin.deviceId !== host.deviceId || origin.dataEpoch !== host.dataEpoch
       || origin.conversationId !== item.id) throw new PairChangedError();
-    await bindListedEpochs(snapshot, { id: item.id, listRevision,
-      listOrigin: { serverId: origin.serverId, deviceId: origin.deviceId, dataEpoch: origin.dataEpoch } });
-    if (requests.get(conversationId) !== requestId) return;
-    if (cloudConnection.getSnapshot().revision !== listRevision || !sameCloudOrigin(origin, currentInputOrigin(conversationId))) throw new PairChangedError();
     setIncoming(conversationId, { ...origin, requestId });
     sent = true;
     await host.call('handoff.toDevice.request', {

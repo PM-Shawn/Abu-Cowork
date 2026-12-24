@@ -84,7 +84,8 @@ export const uploadRecordSchema = z.strictObject({
   handoffConversationId: z.string().min(1).optional(),
   /** An existing cloud conversation whose follow-up message these attachments belong to. */
   attachmentConversationId: z.string().min(1).optional(),
-  task: cloudTaskRequestSchema,
+  /** The task the upload creates; the files of a later message have none. */
+  task: cloudTaskRequestSchema.optional(),
   commitRequestId: requestId,
   createRequestId: requestId,
   /** One request per chunk, kept so a repeat resumes the same server offer. */

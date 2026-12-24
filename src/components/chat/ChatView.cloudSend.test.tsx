@@ -12,16 +12,16 @@ import { useRightPanelVisibility } from '@/components/panel/useRightPanelVisibil
 import WindowTitleBar from '@/components/window/WindowTitleBar';
 import CloudNeedsActionSection from '@/components/cloud/CloudNeedsActionSection';
 import { runAgentLoopDispatched } from '@/core/agent/agentLoopRunner';
-import { clearInputQueue, getQueuedInputs } from '@/core/agent/userInputQueue';
-import { scriptedConnection, scriptedServer } from '@/test/cloudLink';
+import { getQueuedInputs } from '@/core/agent/userInputQueue';
 import { fakeRequests } from '@/test/cloudRequests';
 import * as managed from '@/core/llm/managedProviderRefresh';
 import { CloudDisconnectedError, CloudRpcError } from '@/core/cloud/client';
 import { cloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
 import { transcriptForExport } from '@/core/cloud/serverTranscript';
 import * as handoff from '@/core/cloud/handoff';
+import * as rounds from '@/core/cloud/operationRounds';
 import { runFailureText } from '@/core/cloud/runFailure';
-import { setWritableOn, useHandoffStore } from '@/core/cloud/handoffStore';
+import { useHandoffStore } from '@/core/cloud/handoffStore';
 import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore, type CloudGoal } from '@/stores/cloudTaskStore';
 import { useEnterpriseStore } from '@/stores/enterpriseStore';
@@ -37,7 +37,6 @@ import { publishPluginActivation } from '@/core/plugin/activationPolicy';
 import { expert, hireExperts } from '@/test/teamExperts';
 import { installDesktopGoalPorts } from '@/core/goal/desktopPorts';
 import { format, getI18n, getLanguageSetting, setLanguage } from '@/i18n';
-import { formatCloudBytes } from '@/core/cloud/cloudTaskRuntime';
 import { uploadRecordAnswers } from '@/test/uploadRecordAnswers';
 import { pendingDatabase } from '@/test/pendingDatabase';
 import type { ImageEditDraft, ImageEditRequest } from '@/types/media';
@@ -119,15 +118,26 @@ function cloudCopy(message: string) {
   return { data: Buffer.from(JSON.stringify(files)).toString('base64'), nextOffset: null, snapshotId: 'copy' };
 }
 
+type Opened = { opId: string; kind: string; line: object; method: string; params: Record<string, unknown>; local?: Record<string, unknown> };
+interface PreparedMessage {
+  root: string | null; attachments: Array<{ source: string; name: string }>; replaces?: string;
+  operation: Opened & { local: Record<string, unknown> };
+}
+
 /**
- * The main process's side of `abu:cloud`; an upload stops at prepare, which the test reads. A task
- * that sends nothing is kept as the main process keeps it (`uploadRecordAnswers`).
+ * The main process's side of `abu:cloud`: a new task stops at prepare, which the test reads, and
+ * later messages and records are taken. A task that sends nothing is kept as the main process
+ * keeps it (`uploadRecordAnswers`).
  */
-function installHost(database?: ReturnType<typeof pendingDatabase>) {
+function installHost() {
   const records = uploadRecordAnswers();
+  let database: ReturnType<typeof pendingDatabase> | undefined;
   const host = vi.fn(async (action: string, request: Record<string, unknown> = {}) => {
     if (/^(ops|inputs)\./.test(action)) return { ok: true, value: (database ??= pendingDatabase()).dispatch(action, request) };
-    if (action === 'upload.prepareTask' || (action === 'upload.prepare' && request.workspace === undefined)) return { ok: false, error: { code: 'stopped', message: 'stopped by the test' } };
+    if (action === 'operations.list') return { ok: true, value: [] };
+    if ((action === 'upload.prepareTask' && (request.operation as Opened).kind === 'createTask') || (action === 'upload.prepare' && request.workspace === undefined)) {
+      return { ok: false, error: { code: 'stopped', message: 'stopped by the test' } };
+    }
     const answer = records[action];
     if (answer) return { ok: true, value: await answer(request) };
     return { ok: true, value: action === 'writeBack.list' ? [] : null };
@@ -135,6 +145,17 @@ function installHost(database?: ReturnType<typeof pendingDatabase>) {
   (globalThis as { __ABU_SHELL__?: unknown }).__ABU_SHELL__ = { cloud: host };
   return host;
 }
+
+const installed = () => (globalThis as unknown as { __ABU_SHELL__: { cloud: ReturnType<typeof installHost> } }).__ABU_SHELL__.cloud;
+
+/** The later messages of cloud conversations handed to the main process. */
+const laterMessages = (host = installed()) => host.mock.calls
+  .filter(([action, request]) => action === 'upload.prepareTask' && (request!.operation as Opened).kind !== 'createTask')
+  .map(([, request]) => request as unknown as PreparedMessage);
+
+/** The other records opened about cloud conversations. */
+const opened = (host = installed()) => host.mock.calls.filter(([action]) => action === 'operations.open')
+  .flatMap(([, request]) => (request as { operations: Opened[] }).operations);
 
 /** The new cloud tasks handed to the main process. */
 const newTasks = (host: ReturnType<typeof installHost>) => host.mock.calls.filter(([action]) => action === 'upload.prepareTask')
@@ -162,7 +183,7 @@ describe('ChatView cloud sends', () => {
     }));
     useEnterpriseStore.setState({ mode: { kind: 'personal' }, initialized: true });
     useToastStore.setState(useToastStore.getInitialState(), true);
-    useCloudTaskStore.setState({ links: {}, conversations: {}, goals: {}, sends: {}, followUps: {}, uploadRequests: {}, cloudFolders: [], runHistory: {} });
+    useCloudTaskStore.setState({ links: {}, conversations: {}, goals: {}, sends: {}, messages: {}, asking: {}, uploadRequests: {}, cloudFolders: [], runHistory: {} });
     useRunLocationStore.setState({ lastRunLocation: 'cloud' });
     const snapshot: CloudSnapshot = { status: 'connected', server: SERVER, revision: 1, dataEpoch: 'epoch-1' };
     vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue(snapshot);
@@ -302,92 +323,41 @@ describe('ChatView cloud sends', () => {
     expect(screen.getByTestId('goal-bar').textContent).toContain('整理报表');
   });
 
-  it('uploads follow-up image and file attachments into .abu-attachments/<messageId>/ and calls tasks.send', async () => {
+  /** A conversation of this computer whose task the server has finished, with what the message field holds. */
+  function finishedCloudTask(draft: { text: string; images?: typeof IMAGE[]; files?: typeof FILE[] }) {
     const convId = useChatStore.getState().createConversation();
-    const first = { id: 'm1', role: 'user' as const, content: '整理周报', timestamp: 1_796_860_800_000 };
-    useChatStore.getState().addMessage(convId, first);
+    useChatStore.getState().addMessage(convId, { id: 'm1', role: 'user', content: '整理周报', timestamp: 1_796_860_800_000 });
     useCloudTaskStore.getState().link(convId, 'cloud-1', SERVER.serverId);
     useCloudTaskStore.getState().setConversations([{
       id: 'cloud-1', title: '整理周报', location: 'cloud', locationCurrent: true, status: 'finished', updatedAt: 1, contentRevision: 1,
       workspaceKind: 'upload', origin: { deviceId: SERVER.deviceId },
     }], cloudConnection.getSnapshot(), [], 'epoch-1');
+    writeComposerDraft(getComposerDraftKey(convId), { images: [], files: [], ...draft, references: [], selectedSkill: null, selectedAgent: null });
+    return convId;
+  }
 
-    let preparedRecord: Record<string, unknown> | null = null;
-    const database = pendingDatabase();
-    const host = vi.fn(async (action: string, request: Record<string, unknown> = {}) => {
-      if (action.startsWith('ops.')) return { ok: true, value: database.dispatch(action, request) };
-      if (action === 'upload.prepare') {
-        const group = String(request.attachmentGroup);
-        const list = request.attachments as Array<{ source: string; name: string }>;
-        preparedRecord = {
-          kind: 'upload',
-          clientRequestId: '00000000-0000-4000-8000-000000000601',
-          serverId: SERVER.serverId,
-          scan: null,
-          attachments: {
-            root: '/app/cloud-attachments/req',
-            totalBytes: 6,
-            excluded: [],
-            files: list.map((item) => ({
-              kind: 'file', path: `.abu-attachments/${group}/${item.name}`, localPath: `.abu-attachments/${group}/${item.name}`,
-              size: 3, sha256: 'a'.repeat(64), mtime: 1, executable: false, chunks: ['a'.repeat(64)],
-            })),
-          },
-          attachmentConversationId: request.attachmentConversationId,
-          task: request.task,
-          commitRequestId: '00000000-0000-4000-8000-000000000602',
-          createRequestId: '00000000-0000-4000-8000-000000000603',
-          putRequestIds: {},
-          uploadId: null,
-          confirmed: [],
-          state: 'uploading',
-        };
-        return { ok: true, value: preparedRecord };
-      }
-      if (action === 'upload.update') {
-        preparedRecord = { ...preparedRecord, ...(request.patch as object) };
-        return { ok: true, value: preparedRecord };
-      }
-      if (action === 'upload.forget') return { ok: true, value: null };
-      return { ok: true, value: action === 'upload.list' || action === 'writeBack.list' ? [] : null };
-    });
-    (globalThis as { __ABU_SHELL__?: unknown }).__ABU_SHELL__ = { cloud: host };
-
-    call.mockImplementation(async (method: string) => {
-      if (method === 'cloudFolders.list') return { items: [] };
-      if (method === 'uploads.begin') return { uploadId: 'u-follow', missing: [], freeBytes: 4096, capacityKind: 'disk' };
-      if (method === 'uploads.commit') return { workspaceId: 'ws-1' };
-      if (method === 'tasks.send') return { runId: 'run-2' };
-      throw new Error(`unexpected ${method}`);
-    });
-
-    writeComposerDraft(getComposerDraftKey(convId), {
-      text: '再看这张图和这份表', images: [IMAGE], files: [FILE], references: [], selectedSkill: null, selectedAgent: null,
-    });
+  it('hands a later message with its image and its file to the main process, and then empties the composer', async () => {
+    const host = installHost();
+    const convId = finishedCloudTask({ text: '再看这张图和这份表', images: [IMAGE], files: [FILE] });
     render(<ChatView />);
-
     fireEvent.click(screen.getByRole('button', { name: /发送/ }));
 
-    await waitFor(() => expect(call).toHaveBeenCalledWith('tasks.send', expect.anything()));
-    const messages = useChatStore.getState().conversations[convId]!.messages;
-    expect(messages).toHaveLength(2);
-    const followUp = messages[1]!;
-    expect(followUp.content).toEqual([
+    await waitFor(() => expect(laterMessages(host)).toHaveLength(1));
+    const [{ root, attachments, operation }] = laterMessages(host);
+    const { local, params } = operation;
+    expect(local.content).toEqual([
       expect.objectContaining({ type: 'image', filePath: expect.stringMatching(/\/images\/.+_0\.png$/u) }),
       { type: 'text', text: '[Attachment: `/Users/demo/Desktop/sales.xlsx`]\n\n再看这张图和这份表' },
     ]);
-    const imagePath = (followUp.content as Array<{ filePath?: string }>)[0]!.filePath!;
-    const imageName = imagePath.split('/').pop()!;
-    const sendParams = call.mock.calls.find(([method]) => method === 'tasks.send')![1] as Record<string, unknown>;
-    expect(sendParams).toEqual({
-      conversationId: 'cloud-1',
-      message: '再看这张图和这份表',
-      attachments: [
-        `.abu-attachments/${followUp.id}/sales.xlsx`,
-        `.abu-attachments/${followUp.id}/${imageName}`,
-      ],
-      clientRequestId: followUp.id,
+    const imagePath = (local.content as Array<{ filePath: string }>)[0].filePath;
+    expect(root).toBeNull();
+    expect(attachments).toEqual([{ source: FILE.path, name: 'sales.xlsx' }, { source: imagePath, name: imagePath.split('/').pop() }]);
+    expect(operation).toMatchObject({ kind: 'followUp', method: 'tasks.send', line: LINE, local: { conversationId: convId, imagePaths: [imagePath], filePaths: [FILE.path] } });
+    expect(params).toMatchObject({
+      conversationId: 'cloud-1', message: '再看这张图和这份表',
+      record: { conversationId: 'cloud-1', source: 'user', hidden: false, fact: 'never', body: { content: '再看这张图和这份表' } },
     });
+    await waitFor(() => expect(screen.getByRole('textbox')).toHaveProperty('value', ''));
     expect(useToastStore.getState().toasts).toEqual([]);
   });
 
@@ -424,42 +394,6 @@ describe('ChatView cloud sends', () => {
       return convId;
     }
 
-    async function answer(method: string) {
-      if (method === 'cloudFolders.list') return { items: [] };
-      if (method === 'uploads.begin') return { uploadId: 'u-edit', missing: [], freeBytes: 4096, capacityKind: 'disk' };
-      if (method === 'uploads.commit') return { workspaceId: 'ws-1' };
-      if (method === 'tasks.send') return { runId: 'run-2' };
-      throw new Error(`unexpected ${method}`);
-    }
-
-    /** The main process, which uploads what `prepare-cloud-edit` wrote. */
-    function serve() {
-      const database = pendingDatabase();
-      let kept: Record<string, unknown> | null = null;
-      const host = vi.fn(async (action: string, request: Record<string, unknown> = {}) => {
-        if (/^(ops|inputs)\./.test(action)) return { ok: true, value: database.dispatch(action, request) };
-        if (action === 'upload.prepare') {
-          const group = String(request.attachmentGroup);
-          kept = {
-            kind: 'upload', clientRequestId: '00000000-0000-4000-8000-000000000611', serverId: SERVER.serverId, scan: null,
-            attachments: { root: '/app/cloud-attachments/req', totalBytes: 3, excluded: [],
-              files: (request.attachments as Array<{ name: string }>).map(({ name }) => ({
-                kind: 'file', path: `.abu-attachments/${group}/${name}`, localPath: `.abu-attachments/${group}/${name}`,
-                size: 3, sha256: digest, mtime: 1, executable: false, chunks: [digest],
-              })) },
-            attachmentConversationId: request.attachmentConversationId, task: request.task,
-            commitRequestId: '00000000-0000-4000-8000-000000000612', createRequestId: '00000000-0000-4000-8000-000000000613',
-            putRequestIds: {}, uploadId: null, confirmed: [], state: 'uploading',
-          };
-          return { ok: true, value: kept };
-        }
-        if (action === 'upload.update') return { ok: true, value: (kept = { ...kept, ...(request.patch as object) }) };
-        if (action === 'file.describe') return { ok: true, value: { path: request.path, size: 3, sha256: digest } };
-        return { ok: true, value: action === 'upload.list' || action === 'writeBack.list' ? [] : null };
-      });
-      (globalThis as { __ABU_SHELL__?: unknown }).__ABU_SHELL__ = { cloud: host };
-      return host;
-    }
 
     beforeEach(() => {
       media.mockReset().mockImplementation(async (action, request) => {
@@ -471,29 +405,26 @@ describe('ChatView cloud sends', () => {
           attachmentRefs: [{ ...picture, fileRef: { ...picture.fileRef, originalPath: file } }] } as ImageEditRequest;
         return { request: edit, files: [file] } as never;
       });
-      call.mockImplementation(answer);
     });
 
     afterEach(() => { useImageEditStore.setState({ entries: {}, active: {}, pending: {} }); });
 
     const send = () => act(async () => { fireEvent.click(screen.getByRole('button', { name: /发送/ })); });
-    const sends = () => call.mock.calls.filter(([method]) => method === 'tasks.send').map(([, params]) => params as Record<string, unknown>);
 
-    it('goes to the server with its pictures under the id of its message, and leaves the composer', async () => {
+    it('goes to the main process with its pictures under the id of its message, and leaves the composer', async () => {
       const convId = drawnOn({ prompt: '把背景换成绿色' });
-      serve();
+      const host = installHost();
       render(<ChatView />);
       await send();
-      await waitFor(() => expect(sends()).toHaveLength(1));
-      await waitFor(() => expect(useChatStore.getState().conversations[convId].messages).toHaveLength(2));
-      const message = useChatStore.getState().conversations[convId].messages[1];
-      expect(sends()[0]).toEqual({
-        conversationId: 'cloud-1', message: '把背景换成绿色', clientRequestId: message.id,
-        attachments: [`.abu-attachments/${message.id}/image-edit-source.png`], imageEdit: message.imageEditRequest,
-      });
-      expect(message).toMatchObject({ content: '把背景换成绿色', imageEditRequest: { id: message.id, messageId: message.id } });
-      expect(JSON.stringify(sends()[0])).not.toContain('test-key');
-      expect(mediaCalls('discard-cloud-edit')).toEqual([{ conversationId: convId, requestId: message.id }]);
+      await waitFor(() => expect(laterMessages(host)).toHaveLength(1));
+      const [{ attachments, operation: { params, local } }] = laterMessages(host);
+      const { messageId } = params.record as { messageId: string };
+      expect(params).toMatchObject({ conversationId: 'cloud-1', message: '把背景换成绿色', imageEdit: { id: messageId, messageId } });
+      expect(attachments).toEqual([{ source: `/Users/demo/.abu/conversations/${convId}/outputs/cloud-edits/${messageId}/image-edit-source.png`, name: 'image-edit-source.png' }]);
+      expect(local).toMatchObject({ content: '把背景换成绿色', imageEdit: params.imageEdit });
+      expect(JSON.stringify(laterMessages(host))).not.toContain('test-key');
+      // The pictures stay until the server has the message.
+      expect(mediaCalls('discard-cloud-edit')).toEqual([]);
       expect(mediaCalls('prepare-edit')).toEqual([]);
       expect(useImageEditStore.getState().active[getComposerDraftKey(convId)]).toBeUndefined();
       expect(screen.getByRole('textbox')).toHaveProperty('value', '');
@@ -505,10 +436,12 @@ describe('ChatView cloud sends', () => {
         { id: 'c1', point: { x: 0.2, y: 0.2 }, text: ' 这里加一只鸟 ' }, { id: 'c2', point: { x: 0.4, y: 0.2 }, text: ' ' },
         { id: 'c3', point: { x: 0.6, y: 0.2 }, text: '去掉水印' },
       ] });
-      serve();
+      const host = installHost();
       render(<ChatView />);
       await send();
-      await waitFor(() => expect(sends()).toMatchObject([{ message: '这里加一只鸟\n去掉水印', imageEdit: { prompt: '', comments: [{ id: 'c1' }, { id: 'c2' }, { id: 'c3' }] } }]));
+      await waitFor(() => expect(laterMessages(host)).toMatchObject([{ operation: { params: {
+        message: '这里加一只鸟\n去掉水印', imageEdit: { prompt: '', comments: [{ id: 'c1' }, { id: 'c2' }, { id: 'c3' }] },
+      } } }]));
     });
 
     it.each([
@@ -517,143 +450,82 @@ describe('ChatView cloud sends', () => {
     ])('stays in the composer with %s', async (_, capabilities, imageGeneration, title) => {
       const convId = drawnOn({ prompt: '把背景换成绿色' }, capabilities);
       if (imageGeneration) useSettingsStore.setState({ imageGeneration: imageGeneration as never });
-      serve();
+      const host = installHost();
       render(<ChatView />);
       await send();
       expect(useToastStore.getState().toasts.map(toast => toast.title)).toEqual([title ?? getI18n().media.serviceUnavailable]);
-      expect(sends()).toEqual([]);
+      expect(laterMessages(host)).toEqual([]);
       expect(mediaCalls('prepare-cloud-edit')).toEqual([]);
       expect(useImageEditStore.getState().active[getComposerDraftKey(convId)]).toBe('edit');
       expect(screen.getByRole('textbox')).toHaveProperty('value', '把背景换成绿色');
     });
 
-    it('keeps its pictures after a lost answer, and retries the same request', async () => {
-      sizeTranscript();
+    it('keeps the edit in the composer and removes its pictures when the message cannot be saved', async () => {
       const convId = drawnOn({ prompt: '把背景换成绿色' });
-      serve();
-      let lost = true;
-      call.mockImplementation(async (method: string) => {
-        if (method === 'tasks.send' && lost) throw new CloudDisconnectedError();
-        return answer(method);
-      });
+      const base = installHost();
+      const host = vi.fn((action: string, request?: Record<string, unknown>) => action === 'upload.prepareTask'
+        ? Promise.resolve({ ok: false, error: { code: 'missing', message: 'gone' } }) : base(action, request));
+      (globalThis as { __ABU_SHELL__?: unknown }).__ABU_SHELL__ = { cloud: host };
       render(<ChatView />);
       await send();
-      const retry = await screen.findByRole('button', { name: '重试' });
-      expect(mediaCalls('discard-cloud-edit')).toEqual([]);
-      lost = false;
-      await act(async () => fireEvent.click(retry));
-      await waitFor(() => expect(sends()).toHaveLength(2));
-      expect(sends()[1]).toEqual(sends()[0]);
-      expect(sends()[1].imageEdit).toMatchObject({ id: sends()[1].clientRequestId });
-      expect(mediaCalls('prepare-cloud-edit')).toHaveLength(1);
-      await waitFor(() => expect(mediaCalls('discard-cloud-edit')).toEqual([{ conversationId: convId, requestId: sends()[1].clientRequestId }]));
+      await waitFor(() => expect(mediaCalls('discard-cloud-edit')).toEqual([{ conversationId: convId, requestId: expect.any(String) }]));
+      expect(useToastStore.getState().toasts).toMatchObject([{ type: 'error', title: getI18n().cloud.messageNotSent }]);
+      expect(useImageEditStore.getState().active[getComposerDraftKey(convId)]).toBe('edit');
+      expect(screen.getByRole('textbox')).toHaveProperty('value', '把背景换成绿色');
     });
   });
 
-  it('does not call tasks.send and shows the existing notEnoughSpace message when uploads.begin answers noSpace', async () => {
-    const database = pendingDatabase();
-    const convId = useChatStore.getState().createConversation();
-    const first = { id: 'm1', role: 'user' as const, content: '整理周报', timestamp: 1_796_860_800_000 };
-    useChatStore.getState().addMessage(convId, first);
-    useCloudTaskStore.getState().link(convId, 'cloud-1', SERVER.serverId);
-    useCloudTaskStore.getState().setConversations([{
-      id: 'cloud-1', title: '整理周报', location: 'cloud', locationCurrent: true, status: 'finished', updatedAt: 1, contentRevision: 1,
-      workspaceKind: 'upload', origin: { deviceId: SERVER.deviceId },
-    }], cloudConnection.getSnapshot(), [], 'epoch-1');
-
-    const host = vi.fn(async (action: string, request: Record<string, unknown> = {}) => {
-      if (action.startsWith('ops.')) return { ok: true, value: database.dispatch(action, request) };
-      if (action === 'upload.prepare') {
-        const group = String(request.attachmentGroup);
-        return {
-          ok: true,
-          value: {
-            kind: 'upload',
-            clientRequestId: '00000000-0000-4000-8000-000000000604',
-            serverId: SERVER.serverId,
-            scan: null,
-            attachments: {
-              root: '/app/cloud-attachments/req',
-              totalBytes: 2048,
-              excluded: [],
-              files: [{
-                kind: 'file', path: `.abu-attachments/${group}/sales.xlsx`, localPath: `.abu-attachments/${group}/sales.xlsx`,
-                size: 2048, sha256: 'a'.repeat(64), mtime: 1, executable: false, chunks: ['a'.repeat(64)],
-              }],
-            },
-            attachmentConversationId: 'cloud-1',
-            task: request.task,
-            commitRequestId: '00000000-0000-4000-8000-000000000605',
-            createRequestId: '00000000-0000-4000-8000-000000000606',
-            putRequestIds: {},
-            uploadId: null,
-            confirmed: [],
-            state: 'uploading',
-          },
-        };
-      }
-      if (action === 'upload.forget') return { ok: true, value: null };
-      return { ok: true, value: action === 'upload.list' || action === 'writeBack.list' ? [] : null };
-    });
+  it('keeps a later message in the composer, with the reason, when a file of it stays on this computer', async () => {
+    const base = installHost();
+    const host = vi.fn((action: string, request?: Record<string, unknown>) => action === 'upload.prepareTask'
+      ? Promise.resolve({ ok: false, error: { code: 'excluded', message: 'sensitive' } }) : base(action, request));
     (globalThis as { __ABU_SHELL__?: unknown }).__ABU_SHELL__ = { cloud: host };
-
-    call.mockImplementation(async (method: string) => {
-      if (method === 'cloudFolders.list') return { items: [] };
-      if (method === 'uploads.begin') return { noSpace: true, neededBytes: 4096, freeBytes: 512, capacityKind: 'disk' };
-      throw new Error(`unexpected ${method}`);
-    });
-
-    writeComposerDraft(getComposerDraftKey(convId), {
-      text: '再看这个', images: [IMAGE], files: [FILE], references: [], selectedSkill: null, selectedAgent: null,
-    });
+    const convId = finishedCloudTask({ text: '发个密钥', files: [FILE] });
     render(<ChatView />);
-
     fireEvent.click(screen.getByRole('button', { name: /发送/ }));
 
-    const expected = format(getI18n().cloud.notEnoughSpace, { needed: formatCloudBytes(4096), free: formatCloudBytes(512) });
-    expect((await screen.findByText(expected)).closest('[data-chat-input-area]')).toBeTruthy();
-    expect(call).not.toHaveBeenCalledWith('tasks.send', expect.anything());
-    expect(useChatStore.getState().conversations[convId]!.messages).toEqual([first]);
-    // The words, the image and the file are all back in the composer for the next try.
-    expect(screen.getByRole('textbox')).toHaveProperty('value', '再看这个');
-    await waitFor(() => expect(readComposerDraft(getComposerDraftKey(convId))).toMatchObject({
-      text: '再看这个', images: [expect.objectContaining({ id: IMAGE.id, data: IMAGE.data })], files: [FILE],
-    }));
-    expect(host).toHaveBeenCalledWith('upload.forget', expect.objectContaining({ clientRequestId: '00000000-0000-4000-8000-000000000604' }));
+    await waitFor(() => expect(useToastStore.getState().toasts).toMatchObject([
+      { type: 'error', title: getI18n().cloud.messageNotSent, message: getI18n().cloud.cloudFileExcluded },
+    ]));
+    expect(useChatStore.getState().conversations[convId]!.messages).toHaveLength(1);
+    expect(screen.getByRole('textbox')).toHaveProperty('value', '发个密钥');
+    expect(readComposerDraft(getComposerDraftKey(convId))).toMatchObject({ files: [FILE] });
   });
 
-  it('shows a failed attachment under the follow-up and offers retry without sending a task', async () => {
+  it('shows a message on its way at the end of its conversation, and none of another server data', async () => {
     sizeTranscript();
-    const convId = useChatStore.getState().createConversation();
-    const first = { id: 'm1', role: 'user' as const, content: '整理周报', timestamp: 1_796_860_800_000 };
-    useChatStore.getState().addMessage(convId, first);
-    useCloudTaskStore.getState().link(convId, 'cloud-1', SERVER.serverId);
-    useCloudTaskStore.getState().setConversations([{
-      id: 'cloud-1', title: '整理周报', location: 'cloud', locationCurrent: true, status: 'finished', updatedAt: 1, contentRevision: 1,
-      workspaceKind: 'upload', origin: { deviceId: SERVER.deviceId },
-    }], cloudConnection.getSnapshot(), [], 'epoch-1');
-
-    const database = pendingDatabase();
-    const host = vi.fn(async (action: string, request: Record<string, unknown> = {}) => {
-      if (action.startsWith('ops.')) return { ok: true, value: database.dispatch(action, request) };
-      if (action === 'upload.prepare') return { ok: false, error: { code: 'excluded', message: 'sensitive' } };
-      return { ok: true, value: action === 'upload.list' || action === 'writeBack.list' ? [] : null };
+    installHost();
+    const convId = finishedCloudTask({ text: '' });
+    const message = (n: number, content: string, dataEpoch: string) => ({
+      opId: `op-${n}`, messageId: `later-${n}`, state: 'sending' as const, busy: true, origin: { line: { ...LINE, dataEpoch }, conversationId: 'cloud-1' },
+      task: { conversationId: convId, content, timestamp: n, text: content, imagePaths: [], filePaths: [], folderPath: null },
     });
-    (globalThis as { __ABU_SHELL__?: unknown }).__ABU_SHELL__ = { cloud: host };
-
-    writeComposerDraft(getComposerDraftKey(convId), {
-      text: '发个密钥', images: [], files: [FILE], references: [], selectedSkill: null, selectedAgent: null,
-    });
+    act(() => useCloudTaskStore.setState({ messages: { [convId]: [message(1, '接着整理', 'epoch-1'), message(2, '备份以前的', 'epoch-0')] } }));
     render(<ChatView />);
+    const notice = await screen.findByTestId('cloud-message-notice');
+    expect(notice).toHaveTextContent(getI18n().cloud.messageWaitsForRun);
+    expect(notice.closest('[data-message-id]')).toHaveTextContent('接着整理');
+    expect(screen.queryByText('备份以前的')).toBeNull();
+    // The words are in the conversation only once the server has them.
+    expect(useChatStore.getState().conversations[convId].messages).toHaveLength(1);
+  });
 
-    fireEvent.click(screen.getByRole('button', { name: /发送/ }));
-
-    expect((await screen.findByText(getI18n().cloud.cloudFileExcluded)).closest('[data-chat-scroll-content]')).toBeTruthy();
-    expect(screen.getByRole('button', { name: '重试' })).toBeEnabled();
-    expect(screen.getByRole('button', { name: '改用这台电脑' })).toBeEnabled();
-    expect(call).not.toHaveBeenCalledWith('tasks.send', expect.anything());
-    expect(useChatStore.getState().conversations[convId]!.messages).toEqual([first]);
-    expect(screen.getByRole('textbox')).toHaveProperty('value', '');
+  it('shows a message on its way after a start without the server, and none of another pairing', async () => {
+    sizeTranscript();
+    installHost();
+    const convId = finishedCloudTask({ text: '' });
+    const message = (n: number, content: string, deviceId: string) => ({
+      opId: `op-${n}`, messageId: `later-${n}`, state: 'sending' as const, origin: { line: { ...LINE, deviceId }, conversationId: 'cloud-1' },
+      task: { conversationId: convId, content, timestamp: n, text: content, imagePaths: [], filePaths: [], folderPath: null },
+    });
+    vi.mocked(cloudConnection.getSnapshot).mockReturnValue({ status: 'offline', server: SERVER, revision: 0 });
+    act(() => useCloudTaskStore.setState({
+      conversations: {}, listedUnder: undefined,
+      messages: { [convId]: [message(1, '接着整理', LINE.deviceId), message(2, '换过电脑前的', 'an earlier device')] },
+    }));
+    render(<ChatView />);
+    expect((await screen.findByTestId('cloud-message-notice')).closest('[data-message-id]')).toHaveTextContent('接着整理');
+    expect(screen.queryByText('换过电脑前的')).toBeNull();
   });
 
   describe('a new task for an expert team', () => {
@@ -751,7 +623,7 @@ describe('ChatView cloud sends', () => {
       if (method === 'cloudFolders.list') return { items: [] };
       if (method === 'teams.sync') return { lastPlans: [] };
       if (method === 'conversations.read') return { lines: [FIRST], firstLine: 0, lastLine: 0, totalLines: 1 };
-      if (method === 'tasks.send' || method === 'questions.answer') return { ok: true };
+      if (method === 'questions.answer') return { ok: true };
       throw new Error(`unexpected ${method}`);
     }
 
@@ -810,56 +682,26 @@ describe('ChatView cloud sends', () => {
       expect(useChatStore.getState().conversations.remote.status).toBe('idle');
     });
 
-    it.each(['local copy', 'server only'])('resumes only the remaining stopped inputs (%s)', async kind => {
-      vi.useFakeTimers({ now: 1000 });
-      const server = scriptedServer(SERVER);
-      const connection = scriptedConnection(SERVER, server.transport);
-      const queuedInputs = [{ id: 'a', text: '核查数据', timestamp: 2 }, { id: 'b', text: '撰写周报', timestamp: 3 }];
-      installHost();
-      const local = kind === 'local copy';
-      const item = local ? { ...remote, id: 'cloud-9' } : remote;
-      const output = { conversationId: item.id, runId: 'r', attemptId: 'a', number: 0, frames: [] };
-      server.answerWith(async method => {
-        if (method === 'tasks.stop') return { result: { ok: true, queuedInputs } };
-        if (method === 'tasks.queue') return { result: { ok: true } };
-        if (method === 'conversations.watch') return { result: { output } };
-        if (method === 'conversations.unwatch') return { result: { ok: true } };
-        if (method === 'handoff.readCopy') return { result: { ...cloudCopy('整理周报'), snapshotId: '00000000-0000-4000-8000-000000000001' } };
-        return { result: await serveConversation(method) };
+    it('drops one message of a stopped queue, and goes on with the others in one request', async () => {
+      const host = installHost();
+      const queuedInputs = [{ id: 'a', text: '核查数据', timestamp: 2, paused: true as const }, { id: 'b', text: '撰写周报', timestamp: 3, paused: true as const }];
+      const stopped = { ...remote, status: 'stopped' as const };
+      await openRemote({ ...stopped, queuedInputs }, 'epoch-1');
+      const buttons = (name: string) => screen.getAllByRole('button', { name });
+      for (const { text } of queuedInputs) expect(screen.getByText(text)).toBeVisible();
+      await act(async () => fireEvent.click(buttons(getI18n().queueStrip.cancel)[0]));
+      expect(opened(host)).toMatchObject([{ kind: 'decideInput', method: 'inputs.decide', line: LINE,
+        params: { conversationId: remote.id, messageId: 'a', seenFact: 'never', decision: 'drop' } }]);
+
+      act(() => useCloudTaskStore.setState({ asking: { [remote.id]: [{ opId: 'op-1', kind: 'decideInput', line: LINE, messageId: 'a' }] } }));
+      expect(buttons(getI18n().queueStrip.cancel).map(button => button.getAttribute('aria-disabled'))).toEqual(['true', null]);
+      act(() => {
+        useCloudTaskStore.setState({ asking: {} });
+        useCloudTaskStore.getState().setConversations([{ ...stopped, queuedInputs: queuedInputs.slice(1) }], cloudConnection.getSnapshot(), [], 'epoch-1');
       });
-      await connection.start();
-      vi.spyOn(cloudConnection, 'connectionClock').mockReturnValue({ hello: { capabilities: ['liveOutput'], dataEpoch: 'epoch-1' } } as never);
-      requests.on.mockImplementation(line => connection.on(line));
-      vi.spyOn(cloudConnection, 'stopViewedTask').mockImplementation(connection.stopViewedTask.bind(connection));
-      const id = local ? handedOffConversation(item.id) : item.id;
-      try {
-        if (local) {
-          useCloudTaskStore.getState().link(id, item.id, SERVER.serverId);
-          useCloudTaskStore.getState().setConversations([item], cloudConnection.getSnapshot(), [], 'epoch-1');
-          await act(async () => { render(<ChatView />); });
-        } else await openRemote(remote, 'epoch-1');
-        await act(async () => { fireEvent.click(screen.getByRole('button', { name: getI18n().chat.stop })); });
-        expect(server.sent('tasks.stop')).toMatchObject([{ conversationId: item.id }]);
-        expect(getQueuedInputs(id)).toMatchObject(queuedInputs);
-        for (const item of queuedInputs) expect(screen.getByText(item.text)).toBeVisible();
-        await act(async () => useCloudTaskStore.getState().applyRunState({ conversationId: item.id, state: 'stopped' }, SERVER.serverId));
-        expect(screen.getByRole('button', { name: getI18n().queueStrip.resume })).toBeVisible();
-        await act(async () => fireEvent.click(screen.getAllByRole('button', { name: getI18n().queueStrip.cancel })[0]));
-        expect(getQueuedInputs(id)).toMatchObject(queuedInputs.slice(1));
-        if (local) {
-          setWritableOn(id, { serverId: SERVER.serverId, deviceId: SERVER.deviceId, conversationId: item.id, dataEpoch: 'epoch-1' });
-          await act(async () => { useCloudTaskStore.getState().unlink(id); movedBack(id); });
-          expect(screen.getByRole('button', { name: getI18n().queueStrip.resume })).toBeVisible();
-        } else {
-          await act(async () => fireEvent.click(screen.getByRole('button', { name: getI18n().queueStrip.resume })));
-          expect(server.sent('tasks.queue')).toMatchObject([{ conversationId: item.id, change: { action: 'restore', inputs: queuedInputs.slice(1) } }]);
-          expect(getQueuedInputs(id)).toEqual([]);
-        }
-      } finally {
-        cleanup();
-        clearInputQueue(id);
-        connection.stop();
-      }
+      await act(async () => fireEvent.click(buttons(getI18n().queueStrip.resume)[0]));
+      expect(opened(host).slice(1)).toMatchObject([{ kind: 'continue', method: 'tasks.continue', params: { conversationId: remote.id } }]);
+      expect(getQueuedInputs(remote.id)).toEqual([]);
     });
 
     it('streams into the displayed server conversation, exports it and stops only the cloud task', async () => {
@@ -869,9 +711,9 @@ describe('ChatView cloud sends', () => {
         return () => { listeners.delete(listener); };
       });
       vi.spyOn(cloudConnection, 'connectionClock').mockReturnValue({ hello: { capabilities: ['liveOutput'], dataEpoch: 'epoch-1' } } as never);
-      const stop = vi.spyOn(cloudConnection, 'stopViewedTask').mockResolvedValue({ ok: true });
+      const host = installHost();
       const cancel = vi.spyOn(useChatStore.getState(), 'cancelStreaming');
-      const output = { conversationId: remote.id, runId: 'r', attemptId: 'a', number: 0, frames: [] };
+      const output ={ conversationId: remote.id, runId: 'r', attemptId: 'a', number: 0, frames: [] };
       call.mockImplementation(async method => method === 'conversations.watch' ? { output }
         : method === 'conversations.unwatch' ? { ok: true } : serveConversation(method));
       await openRemote(remote, 'epoch-1');
@@ -885,16 +727,16 @@ describe('ChatView cloud sends', () => {
       expect(useChatStore.getState().conversations.remote.messages).toEqual([FIRST, { ...message, role: 'assistant' }]);
       const exported = await transcriptForExport(useCloudTaskStore.getState().conversations.remote, new AbortController().signal);
       expect(exported?.messages).toBe(useChatStore.getState().conversations.remote.messages);
-      fireEvent.click(screen.getByRole('button', { name: getI18n().chat.stop }));
-      expect(stop).toHaveBeenCalledWith(LINE, remote.id, expect.any(String));
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: getI18n().chat.stop })); });
+      expect(opened(host)).toMatchObject([{ kind: 'stopTask', method: 'tasks.stop', line: LINE, params: { conversationId: remote.id, seen: null } }]);
       expect(cancel).not.toHaveBeenCalled();
     });
 
     it('shows the experts of a batch at work on the server and stops the cloud task from its card', async () => {
-      const stop = vi.spyOn(cloudConnection, 'stopViewedTask').mockResolvedValue({ ok: true });
+      const host = installHost();
       const cancel = vi.spyOn(useChatStore.getState(), 'cancelStreaming');
       const batch = { id: 'batch', name: 'run_agent_batch', input: { concurrency: 1, tasks: [{ task: 'Check the north' }, { task: 'Check the south' }] } };
-      useCloudTaskStore.getState().setConversations([remote], cloudConnection.getSnapshot(), []);
+      useCloudTaskStore.getState().setConversations([{ ...remote, activeInputId: 'm1' }], cloudConnection.getSnapshot(), []);
       // The transcript is virtualized and has no height here, so the turn is rendered by itself.
       render(<MessageGroup conversationId={remote.id} cloudConversation cloudRunning isLastGroup
         messages={[{ id: 'a', role: 'assistant', content: '', loopId: 'r', timestamp: 2, toolCalls: [batch] }]} />);
@@ -902,22 +744,26 @@ describe('ChatView cloud sends', () => {
       const row = (label: string, status: string) => screen.getByRole('button', { name: format(t.batch.openTaskLabel, { label, status }) });
       expect(row('Check the north', t.workspace.agentStatusRunning)).toBeVisible();
       expect(row('Check the south', t.workspace.agentStatusQueued)).toBeVisible();
-      fireEvent.click(screen.getByRole('button', { name: t.batch.stopButton }));
-      expect(stop).toHaveBeenCalledWith(LINE, remote.id, expect.any(String));
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: t.batch.stopButton })); });
+      expect(opened(host)).toMatchObject([{ kind: 'stopTask', params: { conversationId: remote.id, seen: 'm1' } }]);
       expect(cancel).not.toHaveBeenCalled();
     });
 
-    it('reuses the stop request after eight seconds and keeps the reply on disconnect', async () => {
+    it('sends the one stop request again after eight seconds and keeps the reply on disconnect', async () => {
       const change = watchConnection();
-      const stop = vi.spyOn(cloudConnection, 'stopViewedTask').mockImplementation(() => new Promise(() => {}));
+      const host = installHost();
+      const resend = vi.fn();
+      vi.spyOn(rounds, 'currentRound').mockReturnValue({ resend, refresh: async () => {} } as never);
       call.mockImplementation(serveConversation);
       await openRemote();
-      fireEvent.click(screen.getByRole('button', { name: getI18n().chat.stop }));
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: getI18n().chat.stop })); });
+      expect(opened(host)).toHaveLength(1);
+      act(() => useCloudTaskStore.setState({ asking: { [remote.id]: [{ opId: 'op-1', kind: 'stopTask', line: LINE }] } }));
       expect(screen.getByRole('button', { name: '正在停止…' })).toHaveAttribute('aria-disabled', 'true');
       await act(async () => vi.advanceTimersByTimeAsync(8000));
-      fireEvent.click(screen.getByRole('button', { name: '再次发送停止' }));
-      expect(stop).toHaveBeenCalledTimes(2);
-      expect(stop.mock.calls[0]).toEqual(stop.mock.calls[1]);
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: '再次发送停止' })); });
+      expect(opened(host)).toHaveLength(1);
+      expect(resend).toHaveBeenCalledExactlyOnceWith(remote.id);
       await change('offline', 2);
       expect(screen.getByText('正在重新连接')).toBeVisible();
       expect(screen.getByRole('button', { name: '正在停止…' })).toHaveAttribute('aria-disabled', 'true');
@@ -1295,7 +1141,7 @@ describe('ChatView cloud sends', () => {
           conversationId: remote.id, message: 'Continue', clientRequestId: expect.any(String),
         });
       }
-      expect(call).not.toHaveBeenCalledWith('tasks.send', expect.anything());
+      expect(laterMessages()).toEqual([]);
       expect(runAgentLoopDispatched).not.toHaveBeenCalled();
     });
 
@@ -1425,7 +1271,7 @@ describe('ChatView cloud sends', () => {
       for (const text of ['CSV', 'HTML'].slice(0, pages)) {
         fireEvent.change(document.querySelector('[data-chat-composer]')!, { target: { value: text } });
         await act(async () => { fireEvent.click(screen.getByRole('button', { name: /发送/ })); });
-        expect(call).not.toHaveBeenCalledWith('tasks.send', expect.anything());
+        expect(laterMessages()).toEqual([]);
         if (pages === 2 && text === 'CSV') {
           expect(screen.getByText('Second?')).toBeInTheDocument();
           expect(call).not.toHaveBeenCalledWith('questions.answer', expect.anything());
@@ -1449,7 +1295,7 @@ describe('ChatView cloud sends', () => {
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: /发送/ })); });
       expect(useToastStore.getState().toasts).toEqual([expect.objectContaining({ title: getI18n().cloud.wordsOnlyMessage })]);
       expect(call).not.toHaveBeenCalledWith('questions.answer', expect.anything());
-      expect(call).not.toHaveBeenCalledWith('tasks.send', expect.anything());
+      expect(laterMessages()).toEqual([]);
       expect(screen.getByRole('textbox')).toHaveProperty('value', 'CSV');
       expect(useChatStore.getState().conversations[id]!.messages).toEqual([FIRST]);
     });
@@ -1467,7 +1313,7 @@ describe('ChatView cloud sends', () => {
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: /发送/ })); });
       expect(useToastStore.getState().toasts).toEqual([expect.objectContaining({ title: getI18n().cloud.wordsOnlyMessage })]);
       expect(call).not.toHaveBeenCalledWith('remote.task.send', expect.anything());
-      expect(call).not.toHaveBeenCalledWith('tasks.send', expect.anything());
+      expect(laterMessages()).toEqual([]);
       expect(screen.getByRole('textbox')).toHaveProperty('value', 'Continue');
     });
 
@@ -1476,16 +1322,14 @@ describe('ChatView cloud sends', () => {
       vi.spyOn(cloudConnection, 'connectionClock').mockReturnValue({ hello: { capabilities: [], dataEpoch: 'line' } } as never);
       const input = { id: FIRST.id, text: FIRST.content, timestamp: 1, paused: true as const };
       const item = { ...remote, status: 'failed' as const, reason: 'settingsNotSynced' as const, runId: 'r1', inputId: FIRST.id, queuedInputs: [input] };
-      call.mockImplementation(async method => method === 'tasks.queue' ? { ok: true } : serveConversation(method));
+      const host = installHost();
       await openRemote(item, 'line');
       expect(screen.getAllByText(FIRST.content)).toHaveLength(1);
       expect(screen.getByText(getI18n().queueStrip.notStarted)).toBeVisible();
       expect(screen.getByText(runFailureText('settingsNotSynced'))).toBeVisible();
       expect(screen.queryByRole('button', { name: getI18n().chat.runRetry })).toBeNull();
       await act(async () => fireEvent.click(screen.getByRole('button', { name: getI18n().queueStrip.resume })));
-      expect(call.mock.calls.filter(([method]) => method === 'tasks.queue')).toEqual([['tasks.queue', {
-        conversationId: item.id, clientRequestId: expect.any(String), change: { action: 'resume', inputIds: [FIRST.id] },
-      }]]);
+      expect(opened(host)).toMatchObject([{ kind: 'continue', method: 'tasks.continue', params: { conversationId: item.id } }]);
       act(() => useCloudTaskStore.getState().setConversations([{ ...remote, status: 'queued', queuePosition: 0 }], cloudConnection.getSnapshot(), [], 'line'));
       expect(screen.queryByText(getI18n().queueStrip.notStarted)).toBeNull();
       expect(screen.getAllByText(FIRST.content)).toHaveLength(1);
@@ -1496,9 +1340,9 @@ describe('ChatView cloud sends', () => {
       const clock = vi.spyOn(cloudConnection, 'connectionClock').mockReturnValue({ hello: { capabilities: [], dataEpoch: 'line' } } as never);
       const input = { id: 'B', text: 'Queued B', timestamp: 1, paused: true as const };
       const item = { ...remote, status: 'failed' as const, queuedInputs: [input] };
-      call.mockImplementation(async method => method === 'tasks.queue' ? { ok: true } : serveConversation(method));
+      const host = installHost();
       await openRemote(item, 'line');
-      const resume = () => screen.getByRole('button', { name: getI18n().queueStrip.resume });
+      const resume =() => screen.getByRole('button', { name: getI18n().queueStrip.resume });
       expect(resume()).not.toHaveAttribute('aria-disabled', 'true');
       await change('offline', 2);
       await change('connected', 3);
@@ -1507,7 +1351,7 @@ describe('ChatView cloud sends', () => {
       const cancel = screen.getByRole('button', { name: getI18n().queueStrip.cancel });
       expect.soft(cancel).toBeDisabled();
       fireEvent.click(cancel);
-      expect.soft(call.mock.calls.filter(([method]) => method === 'tasks.queue')).toEqual([]);
+      expect.soft(opened(host)).toEqual([]);
       act(() => useCloudTaskStore.getState().setConversations([{ ...remote, status: 'finished' }], cloudConnection.getSnapshot(), [], 'line'));
       expect(screen.queryByText(input.text)).toBeNull();
       act(() => useCloudTaskStore.getState().setConversations([item], cloudConnection.getSnapshot(), [], 'line'));
@@ -1517,118 +1361,33 @@ describe('ChatView cloud sends', () => {
       expect(screen.queryByText(input.text)).toBeNull();
       act(() => useCloudTaskStore.getState().setConversations([item], cloudConnection.getSnapshot(), [], 'new'));
       await act(async () => fireEvent.click(resume()));
-      expect(call.mock.calls.filter(([method]) => method === 'tasks.queue')).toEqual([['tasks.queue', {
-        conversationId: item.id, clientRequestId: expect.any(String), change: { action: 'resume', inputIds: ['B'] },
-      }]]);
-      expect(requests.on).toHaveBeenLastCalledWith(expect.objectContaining({ serverId: SERVER.serverId, deviceId: SERVER.deviceId, dataEpoch: 'new' }));
+      expect(opened(host)).toMatchObject([{ kind: 'continue', line: { ...LINE, dataEpoch: 'new' }, params: { conversationId: item.id } }]);
     });
 
-    it.each(['text', 'file'])('keeps a %s follow-up local until the restored conversation is listed', async mode => {
-      sizeTranscript();
-      const db = pendingDatabase();
-      const host = installHost(db);
+    it('keeps a later message in the composer until the restored conversation is listed', async () => {
+      const host = installHost();
       const change = watchConnection();
       const id = handedOffConversation('cloud-7');
       const clock = vi.spyOn(cloudConnection, 'connectionClock').mockReturnValue({ hello: { capabilities: [], dataEpoch: 'epoch-1' } } as never);
-      const item = { ...remote, id: 'cloud-7', status: 'finished' as const, workspaceKind: 'cloudFolder' as const, cloudFolderId: 'old-folder' };
-      useCloudTaskStore.getState().setConversations([item], cloudConnection.getSnapshot(), [], 'epoch-1');
-      writeComposerDraft(getComposerDraftKey(id), { text: 'Private follow-up', files: mode === 'file' ? [FILE] : [],
+      const item = { ...remote, id: 'cloud-7', status: 'finished' as const };
+      writeComposerDraft(getComposerDraftKey(id), { text: 'Private follow-up', files: [FILE],
         images: [], references: [], selectedSkill: null, selectedAgent: null });
       render(<ChatView />);
       await change('offline', 2);
       clock.mockReturnValue({ hello: { capabilities: [], dataEpoch: 'epoch-2' } } as never);
       await change('connected', 3, 'epoch-2');
-      await act(async () => fireEvent.click(screen.getByRole('button', { name: /发送/ })));
-      expect.soft(call).not.toHaveBeenCalledWith('tasks.send', expect.anything());
-      expect.soft(host).not.toHaveBeenCalledWith('file.describe', expect.anything());
-      expect.soft(host).not.toHaveBeenCalledWith('upload.prepare', expect.anything());
-      expect(db.dispatch('ops.list', {})).toMatchObject([{ mayHaveRun: false, attachmentPaths: mode === 'file' ? [FILE.path] : [] }]);
-      expect(screen.getByRole('button', { name: '重试' })).toHaveAttribute('aria-disabled', 'true');
-      expect(screen.getByRole('button', { name: '改用这台电脑' })).toHaveAttribute('aria-disabled', 'true');
-      await act(async () => useCloudTaskStore.getState().setConversations([{ ...item, cloudFolderId: 'new-folder' }], cloudConnection.getSnapshot(), [], 'epoch-2'));
-      expect(screen.getByRole('button', { name: '重试' })).not.toHaveAttribute('aria-disabled', 'true');
-    });
-
-    it('does not bind offline P when Q is saved after the handshake but before the list', async () => {
-      sizeTranscript();
-      const db = pendingDatabase();
-      installHost(db);
-      const change = watchConnection();
-      await change('offline', 1, null);
-      useCloudTaskStore.setState({ listedUnder: undefined });
-      const id = handedOffConversation('cloud-7');
-      useCloudTaskStore.getState().link(id, 'cloud-7', SERVER.serverId);
-      render(<ChatView />);
-      const send = async (value: string) => {
-        fireEvent.change(screen.getByRole('textbox'), { target: { value } });
-        await act(async () => fireEvent.click(screen.getByRole('button', { name: /发送/ })));
-      };
-      await send('P');
-      await change('connected', 2, 'line');
-      await send('Q');
-      db.restart();
-      expect.soft(db.dispatch('ops.list', {})[0]).toMatchObject({ text: 'P', dataEpoch: undefined });
-      expect.soft(call).not.toHaveBeenCalledWith('tasks.send', expect.anything());
-      await act(async () => useCloudTaskStore.getState().setConversations([{ ...remote, id: 'cloud-7', status: 'finished' }], cloudConnection.getSnapshot(), [], 'line'));
-      expect(db.dispatch('ops.list', {})).toMatchObject([{ text: 'P', dataEpoch: 'line' }, { text: 'Q', dataEpoch: 'line' }]);
-      expect(screen.getAllByRole('button', { name: '重试' })).toHaveLength(2);
-    });
-
-    it('stops the attachment upload when the connection changes during a file offer', async () => {
-      sizeTranscript();
-      const db = pendingDatabase();
-      const host = installHost(db);
-      const base = host.getMockImplementation()!;
-      host.mockImplementation(async (action, args) => action === 'file.describe'
-        ? { ok: true, value: { token: 'token', name: 'sales.xlsx', size: 4, sha256: 'a'.repeat(64), mtime: 1, executable: false } }
-        : base(action, args));
-      const change = watchConnection();
-      const id = handedOffConversation('cloud-7');
-      const item = { ...remote, id: 'cloud-7', status: 'finished' as const, workspaceKind: 'cloudFolder' as const, cloudFolderId: 'old-folder' };
-      useCloudTaskStore.getState().setConversations([item], cloudConnection.getSnapshot(), [], 'epoch-1');
-      writeComposerDraft(getComposerDraftKey(id), { text: 'With file', files: [FILE], images: [], references: [], selectedSkill: null, selectedAgent: null });
-      let finishOffer!: (answer: object) => void;
-      const offer = new Promise<object>(resolve => { finishOffer = resolve; });
-      call.mockImplementation(async method => method === 'cloudFolders.files.put' ? offer : serveConversation(method));
-      render(<ChatView />);
-      await act(async () => fireEvent.click(screen.getByRole('button', { name: /发送/ })));
-      expect(call).toHaveBeenCalledWith('cloudFolders.files.put', expect.objectContaining({ folderId: 'old-folder' }));
-      await change('offline', 2);
-      await change('connected', 3);
-      await act(async () => finishOffer({ id: 'offer' }));
-      expect(host).not.toHaveBeenCalledWith('file.send', expect.anything());
-      expect(call).not.toHaveBeenCalledWith('tasks.send', expect.anything());
-      expect(db.dispatch('ops.list', {})).toMatchObject([{ mayHaveRun: false, dataEpoch: 'epoch-1' }]);
-    });
-
-    it('binds an unsent offline startup message on reconnect and retries it after reopening', async () => {
-      sizeTranscript();
-      const change = watchConnection();
-      await change('offline', 1, null);
-      useCloudTaskStore.setState({ listedUnder: undefined });
-      const id = handedOffConversation('cloud-7');
-      useCloudTaskStore.getState().link(id, 'cloud-7', SERVER.serverId);
-      call.mockImplementation(async method => {
-        if (method === 'tasks.send' && cloudConnection.getSnapshot().status === 'offline') throw new CloudDisconnectedError();
-        return serveConversation(method);
-      });
-      const page = render(<ChatView />);
-      fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Offline B' } });
-      await act(async () => fireEvent.click(screen.getByRole('button', { name: /发送/ })));
-      expect(screen.getByRole('textbox')).toHaveProperty('value', '');
-      expect(screen.getByRole('button', { name: '重试' })).toBeVisible();
-      const [messageId] = Object.keys(useCloudTaskStore.getState().followUps[id]);
-      page.unmount();
-      await change('connected', 2, 'line');
-      useCloudTaskStore.getState().setConversations([{ ...remote, id: 'cloud-7', status: 'finished' }], cloudConnection.getSnapshot(), [], 'line');
-      await act(async () => { render(<ChatView />); });
-      expect(screen.getByRole('button', { name: '重试' }).closest('[data-message-id]')).toHaveTextContent('Offline B');
-      await act(async () => fireEvent.click(screen.getByRole('button', { name: '重试' })));
-      expect(call).toHaveBeenCalledWith('tasks.send', { conversationId: 'cloud-7', clientRequestId: messageId, message: 'Offline B' });
-      expect(useCloudTaskStore.getState().followUps[id]).toBeUndefined();
+      const press = () => act(async () => fireEvent.click(screen.getByRole('button', { name: /发送/ })));
+      await press();
+      expect(laterMessages(host)).toEqual([]);
+      expect(screen.getByRole('textbox')).toHaveProperty('value', 'Private follow-up');
+      expect(useToastStore.getState().toasts).toMatchObject([{ type: 'error', title: getI18n().cloud.connecting }]);
+      await act(async () => useCloudTaskStore.getState().setConversations([item], cloudConnection.getSnapshot(), [], 'epoch-2'));
+      await press();
+      expect(laterMessages(host)).toMatchObject([{ operation: { line: { ...LINE, dataEpoch: 'epoch-2' }, params: { message: 'Private follow-up' } } }]);
     });
 
     it('displays the running server queue and routes cancellation and deferral to its owner', async () => {
+      const host = installHost();
       const id = handedOffConversation();
       useCloudTaskStore.getState().setConversations([{ ...remote, id }], cloudConnection.getSnapshot(), [], 'epoch-1');
       useCloudTaskStore.getState().applyRunState({ conversationId: id, state: 'running',
@@ -1636,115 +1395,29 @@ describe('ChatView cloud sends', () => {
       call.mockImplementation(async method => method === 'tasks.queue' ? { ok: true } : serveConversation(method));
       render(<ChatView />);
       expect(screen.getByText('下一步加入')).toBeVisible();
-      for (const [label, action] of [['任务结束后再发', 'defer'], ['取消排队', 'cancel']]) {
-        await act(async () => fireEvent.click(screen.getByRole('button', { name: label })));
-        expect(call).toHaveBeenCalledWith('tasks.queue', { conversationId: id, clientRequestId: expect.any(String), change: { action, inputId: 'input' } });
-      }
+      await act(async () => fireEvent.click(screen.getByRole('button', { name: '任务结束后再发' })));
+      expect(call).toHaveBeenCalledWith('tasks.queue', { conversationId: id, clientRequestId: expect.any(String), change: { action: 'defer', inputId: 'input' } });
+      await act(async () => fireEvent.click(screen.getByRole('button', { name: '取消排队' })));
+      expect(opened(host)).toMatchObject([{ kind: 'decideInput', params: { conversationId: id, messageId: 'input', decision: 'drop' } }]);
       expect(getQueuedInputs(id)).toEqual([]);
     });
 
-    it('keeps an unconfirmed follow-up under its message and retries with the original request id', async () => {
+    it('offers no second retry of a failed run while its message goes again, after a remount as well', async () => {
       sizeTranscript();
-      const id = handedOffConversation('cloud-7');
-      writeComposerDraft(getComposerDraftKey(id), {
-        text: '接着整理', images: [], files: [], references: [], selectedSkill: null, selectedAgent: null,
-      });
-      let lost = true;
-      call.mockImplementation(async method => {
-        if (method === 'tasks.send' && lost) throw new CloudDisconnectedError();
-        return serveConversation(method);
-      });
-      render(<ChatView />);
-      await act(async () => fireEvent.click(screen.getByRole('button', { name: /发送/ })));
-      expect(screen.getByText('这条可能已经执行过，结果没有写进对话。')).toBeVisible();
-      expect(screen.getByRole('button', { name: '重试' }).closest('[data-message-id]')).toHaveTextContent('接着整理');
-      expect(screen.getByRole('button', { name: '改用这台电脑' })).toBeEnabled();
-      lost = false;
-      await act(async () => fireEvent.click(screen.getByRole('button', { name: '重试' })));
-      const sent = call.mock.calls.filter(([method]) => method === 'tasks.send');
-      expect(sent).toHaveLength(2);
-      expect(sent[0]).toEqual(sent[1]);
-      expect(screen.queryByRole('button', { name: '重试' })).toBeNull();
-      expect(useChatStore.getState().conversations[id].messages.map(message => message.content)).toEqual(['整理周报', '接着整理']);
-    });
-
-    it('keeps separate failure actions for two follow-ups and retries only the selected one', async () => {
-      sizeTranscript();
-      const id = handedOffConversation('cloud-7');
-      let lost = true;
-      call.mockImplementation(async method => {
-        if (method === 'tasks.send' && lost) throw new CloudDisconnectedError();
-        return serveConversation(method);
-      });
-      render(<ChatView />);
-      for (const text of ['first', 'second']) {
-        fireEvent.change(screen.getByRole('textbox'), { target: { value: text } });
-        await act(async () => fireEvent.click(screen.getByRole('button', { name: /发送/ })));
-        expect(screen.getByRole('textbox')).toHaveProperty('value', '');
-      }
-      const buttons = screen.getAllByRole('button', { name: '重试' });
-      expect(buttons.map(button => button.closest('[data-message-id]')?.textContent)).toEqual([expect.stringContaining('first'), expect.stringContaining('second')]);
-      lost = false;
-      await act(async () => fireEvent.click(buttons[0]));
-      const sent = call.mock.calls.filter(([method]) => method === 'tasks.send');
-      expect(sent[2]).toEqual(sent[0]);
-      expect(screen.getByRole('button', { name: '重试' }).closest('[data-message-id]')).toHaveTextContent('second');
-      expect(useChatStore.getState().conversations[id].messages.at(-1)?.content).toBe('first');
-    });
-
-    it('transfers the failed message to a durable local queue before dispatch and keeps it on refusal', async () => {
-      sizeTranscript();
-      vi.spyOn(cloudConnection, 'connectionClock').mockReturnValue({ hello: { capabilities: [], dataEpoch: 'epoch-1' } } as never);
-      const id = handedOffConversation('cloud-7');
-      call.mockImplementation(async method => {
-        if (method === 'tasks.send') throw new CloudRpcError(-32602, 'Refused');
-        return serveConversation(method);
-      });
-      vi.mocked(runAgentLoopDispatched).mockResolvedValue({ reason: 'error', messageTaken: false, error: 'busy' });
-      render(<ChatView />);
-      fireEvent.change(screen.getByRole('textbox'), { target: { value: 'Keep B' } });
-      await act(async () => fireEvent.click(screen.getByRole('button', { name: /发送/ })));
-      await act(async () => fireEvent.click(screen.getByRole('button', { name: '改用这台电脑' })));
-      const local = useChatStore.getState().activeConversationId!;
-      expect(local).not.toBe(id);
-      expect(getQueuedInputs(local)).toMatchObject([{ text: 'Keep B' }]);
-      expect(useCloudTaskStore.getState().followUps[id]).toBeUndefined();
-      expect(screen.queryByText(getI18n().cloud.mayHaveRun)).toBeNull();
-      await act(async () => fireEvent.click(screen.getByRole('button', { name: getI18n().queueStrip.cancel })));
-      expect(getQueuedInputs(local)).toEqual([]);
-    });
-
-    it('retains a refused message without reporting possible execution', async () => {
-      sizeTranscript();
-      const id = handedOffConversation('cloud-7');
-      call.mockImplementation(async method => {
-        if (method === 'tasks.send') throw new CloudRpcError(-32602, 'Refused');
-        return serveConversation(method);
-      });
-      render(<ChatView />);
-      fireEvent.change(screen.getByRole('textbox'), { target: { value: 'refused' } });
-      await act(async () => fireEvent.click(screen.getByRole('button', { name: /发送/ })));
-      expect(screen.getByRole('button', { name: '重试' }).closest('[data-message-id]')).toHaveTextContent('refused');
-      expect(screen.queryByText(getI18n().cloud.mayHaveRun)).toBeNull();
-      expect(Object.values(useCloudTaskStore.getState().followUps[id])[0].phase).toBe('failed');
-    });
-
-    it('keeps the retry busy across a remount until the request is answered', async () => {
-      sizeTranscript();
+      const host = installHost();
       const id = handedOffConversation();
-      let release!: () => void;
-      const receipt = new Promise<{ ok: true }>(resolve => { release = () => resolve({ ok: true }); });
-      call.mockImplementation(method => method === 'tasks.send' ? receipt : serveConversation(method));
       const first = render(<ChatView />);
       act(() => useCloudTaskStore.getState().applyRunState({ conversationId: id, state: 'failed', inputId: FIRST.id, runId: 'r' }));
-      fireEvent.click(screen.getByRole('button', { name: '重试' }));
+      await act(async () => fireEvent.click(screen.getByRole('button', { name: '重试' })));
+      const [{ operation: { local } }] = laterMessages(host);
+      expect(local).toMatchObject({ content: FIRST.content, retryOf: 'r' });
+      act(() => useCloudTaskStore.setState({ messages: { [id]: [{
+        opId: 'op-1', messageId: 'again', state: 'sending', origin: { line: LINE, conversationId: id }, task: local as never,
+      }] } }));
       first.unmount();
       render(<ChatView />);
-      const button = screen.getByRole('button', { name: '重试' });
-      await act(async () => fireEvent.click(button));
-      expect(call.mock.calls.filter(([method]) => method === 'tasks.send')).toHaveLength(1);
-      expect(button).toHaveAttribute('aria-disabled', 'true');
-      await act(async () => release());
+      expect(screen.queryByRole('button', { name: '重试' })).toBeNull();
+      expect(screen.getByTestId('cloud-message-notice').closest('[data-message-id]')).toHaveAttribute('data-message-id', 'again');
     });
 
     it('waits for the failed run input instead of borrowing a previous message', async () => {
@@ -1759,22 +1432,25 @@ describe('ChatView cloud sends', () => {
       expect(screen.getByRole('button', { name: '重试' }).closest('[data-message-id]')).toHaveTextContent('failed input');
     });
 
-    it('submits one retry while the run failure is awaiting a receipt', async () => {
+    it('submits one retry of a failed run while its message is being saved', async () => {
       sizeTranscript();
-      const id = handedOffConversation();
+      const base = installHost();
       let release!: () => void;
-      const receipt = new Promise<{ ok: true }>(resolve => { release = () => resolve({ ok: true }); });
-      call.mockImplementation(method => method === 'tasks.send' ? receipt : serveConversation(method));
+      const saved = new Promise(resolve => { release = () => resolve({ ok: true, value: null }); });
+      const host = vi.fn((action: string, request?: Record<string, unknown>) => action === 'upload.prepareTask' ? saved : base(action, request));
+      (globalThis as { __ABU_SHELL__?: unknown }).__ABU_SHELL__ = { cloud: host };
+      const id = handedOffConversation();
       render(<ChatView />);
       act(() => useCloudTaskStore.getState().applyRunState({ conversationId: id, state: 'failed', inputId: FIRST.id, runId: 'r' }));
       const retry = screen.getByRole('button', { name: '重试' });
       await act(async () => { retry.click(); retry.click(); });
-      expect(call.mock.calls.filter(([method]) => method === 'tasks.send')).toHaveLength(1);
+      expect(host.mock.calls.filter(([action]) => action === 'upload.prepareTask')).toHaveLength(1);
       expect(retry).toHaveAttribute('aria-disabled', 'true');
       await act(async () => release());
     });
 
     it('sends a message typed into it to the server, under the id the server knows the conversation by', async () => {
+      const host = installHost();
       const convId = handedOffConversation('cloud-7');
       writeComposerDraft(getComposerDraftKey(convId), {
         text: '接着整理', images: [], files: [], references: [], selectedSkill: null, selectedAgent: null,
@@ -1783,11 +1459,9 @@ describe('ChatView cloud sends', () => {
 
       fireEvent.click(screen.getByRole('button', { name: /发送/ }));
 
-      await waitFor(() => expect(call).toHaveBeenCalledWith('tasks.send', {
-        conversationId: 'cloud-7', message: '接着整理', clientRequestId: expect.any(String),
-      }));
-      await waitFor(() => expect(useChatStore.getState().conversations[convId]!.messages.map((message) => message.content))
-        .toEqual(['整理周报', '接着整理']));
+      await waitFor(() => expect(laterMessages(host)).toMatchObject([{ root: null, attachments: [], operation: {
+        line: LINE, params: { conversationId: 'cloud-7', message: '接着整理' }, local: { conversationId: convId, content: '接着整理' },
+      } }]));
       expect(vi.mocked(runAgentLoopDispatched)).not.toHaveBeenCalled();
     });
 
@@ -1811,18 +1485,22 @@ describe('ChatView cloud sends', () => {
       });
 
       it('gives the conversation the team its message names before the message goes', async () => {
+        const host = installHost();
         const id = handedOffConversation();
-        call.mockImplementation(async (method: string) => method === 'tasks.configure' ? { ok: true } : serveConversation(method));
+        call.mockImplementation(async (method: string) => {
+          if (method !== 'tasks.configure') return serveConversation(method);
+          expect(laterMessages(host)).toEqual([]);
+          return { ok: true };
+        });
         draft(id, '@周报团，接着整理');
         render(<ChatView />);
         await act(async () => { fireEvent.click(screen.getByRole('button', { name: /发送/ })); });
-        await waitFor(() => expect(call).toHaveBeenCalledWith('tasks.send', expect.objectContaining({ conversationId: id, message: '接着整理' })));
-        const methods = call.mock.calls.map(([method]) => method);
-        expect(call).toHaveBeenCalledWith('tasks.configure', { conversationId: id,clientRequestId: expect.any(String), teamId: 'reports' });
-        expect(methods.indexOf('tasks.configure')).toBeLessThan(methods.indexOf('tasks.send'));
+        await waitFor(() => expect(laterMessages(host)).toMatchObject([{ operation: { params: { conversationId: id, message: '接着整理' } } }]));
+        expect(call).toHaveBeenCalledWith('tasks.configure', { conversationId: id, clientRequestId: expect.any(String), teamId: 'reports' });
       });
 
       it('keeps a message for another team, or for a team the server refuses, in the composer', async () => {
+        const host = installHost();
         const id = handedOffConversation();
         withTeam(id, 'other');
         useCloudTaskStore.setState({ teams: { other: { ...SERVED_TEAM, id: 'other', name: '合同团' } } });
@@ -1838,7 +1516,7 @@ describe('ChatView cloud sends', () => {
         });
         await press();
         expect(call).toHaveBeenCalledWith('tasks.configure', expect.objectContaining({ teamId: 'reports' }));
-        expect(call).not.toHaveBeenCalledWith('tasks.send', expect.anything());
+        expect(laterMessages(host)).toEqual([]);
         expect(screen.getByRole('textbox')).toHaveValue('@周报团，接着整理');
       });
 
@@ -1912,7 +1590,7 @@ describe('ChatView cloud sends', () => {
       fireEvent.click(screen.getByRole('button', { name: /发送/ }));
 
       await waitFor(() => expect(vi.mocked(runAgentLoopDispatched)).toHaveBeenCalledWith(convId, '再改一下标题', expect.anything()));
-      expect(call).not.toHaveBeenCalledWith('tasks.send', expect.anything());
+      expect(laterMessages()).toEqual([]);
     });
   });
 
@@ -2029,12 +1707,9 @@ describe('ChatView cloud sends', () => {
       useCloudTaskStore.setState({ conversations: {}, goals: {} });
     });
 
-    it('sends /goal pause to the server, and the goal bar shows the cloud goal it answers', async () => {
+    it('asks the server to pause for /goal pause, and leaves the goal to it', async () => {
+      const host = installHost();
       const convId = cloudConversation(ACTIVE, '/goal pause');
-      call.mockImplementation(async (method: string) => {
-        if (method === 'goals.pause') return { ok: true, goal: PAUSED };
-        throw new Error(`unexpected ${method}`);
-      });
       render(<ChatView />);
       const g = getI18n().chat.goal;
       expect(screen.getByTestId('goal-bar-status').textContent).toContain(g.barActive);
@@ -2042,36 +1717,49 @@ describe('ChatView cloud sends', () => {
 
       fireEvent.click(screen.getByRole('button', { name: /发送/ }));
 
-      await waitFor(() => expect(call).toHaveBeenCalledWith('goals.pause', { conversationId: 'cloud-1', goalId: 'goal-1', clientRequestId: expect.any(String) }));
-      await waitFor(() => expect(screen.getByTestId('goal-bar-status').textContent).toContain(g.barPaused));
-      expect(useToastStore.getState().toasts).toEqual([expect.objectContaining({ type: 'success', title: g.paused })]);
+      await waitFor(() => expect(opened(host)).toMatchObject([
+        { kind: 'pause', method: 'goals.pause', line: LINE, params: { conversationId: 'cloud-1', goalId: 'goal-1', expectNow: true } },
+      ]));
+      await waitFor(() => expect(screen.getByRole('textbox')).toHaveProperty('value', ''));
       // The goal is the cloud's: this computer keeps none and drives none.
       expect(useChatStore.getState().conversations[convId]!.goal).toBeUndefined();
       expect(useChatStore.getState().conversations[convId]!.messages).toHaveLength(1);
-      expect(call).not.toHaveBeenCalledWith('tasks.send', expect.anything());
+      expect(laterMessages(host)).toEqual([]);
     });
 
-    it('sends /goal <objective> to the server, asks before replacing the unfinished goal, and shows the objective as sent', async () => {
+    it('sends /goal <objective> as the message that sets the goal, and asks before replacing the unfinished one', async () => {
+      const host = installHost();
       const convId = cloudConversation(ACTIVE, '/goal 每份合同都标出到期日');
-      const replaced = { state: { ...ACTIVE.state, id: 'goal-2', revision: 1, objective: '每份合同都标出到期日', roundsStarted: 0 }, activation: { goalId: 'goal-2', armed: true } };
-      call.mockImplementation(async (method: string) => {
-        if (method === 'goals.set') return { ok: true, goal: replaced, objectiveSent: true };
-        throw new Error(`unexpected ${method}`);
-      });
       render(<ChatView />);
       const g = getI18n().chat.goal;
 
       fireEvent.click(screen.getByRole('button', { name: /发送/ }));
-      fireEvent.click(await screen.findByRole('button', { name: g.actionReplace }));
+      const replace = await screen.findByRole('button', { name: g.actionReplace });
+      expect(laterMessages(host)).toEqual([]);
+      fireEvent.click(replace);
 
-      await waitFor(() => expect(call).toHaveBeenCalledWith('goals.set', {
-        conversationId: 'cloud-1', objective: '每份合同都标出到期日', replacesGoalId: 'goal-1', clientRequestId: expect.any(String),
-      }));
-      await waitFor(() => expect(useChatStore.getState().conversations[convId]!.messages.map((message) => message.content))
-        .toEqual(['整理合同', '每份合同都标出到期日']));
-      expect(useToastStore.getState().toasts).toEqual([expect.objectContaining({ type: 'success', title: format(g.created, { objective: '每份合同都标出到期日' }) })]);
-      expect(screen.getByTestId('goal-bar').textContent).toContain('每份合同都标出到期日');
+      await waitFor(() => expect(laterMessages(host)).toMatchObject([{ root: null, attachments: [], operation: {
+        kind: 'setGoal', method: 'goals.set', line: LINE,
+        params: { conversationId: 'cloud-1', objective: '每份合同都标出到期日', replacesGoalId: 'goal-1', record: { source: 'user', goalId: expect.any(String) } },
+        local: { conversationId: convId, content: '每份合同都标出到期日', goalObjective: '每份合同都标出到期日' },
+      } }]));
+      await waitFor(() => expect(screen.getByRole('textbox')).toHaveProperty('value', ''));
       expect(useChatStore.getState().conversations[convId]!.goal).toBeUndefined();
+    });
+
+    it('keeps /goal in the composer, with the reason, until this connection has read the conversation', async () => {
+      const host = installHost();
+      cloudConversation(PAUSED, '/goal resume');
+      vi.mocked(cloudConnection.getSnapshot).mockReturnValue({ status: 'connected', server: SERVER, revision: 2, dataEpoch: LINE.dataEpoch });
+      render(<ChatView />);
+      const { chat, cloud } = getI18n();
+      const resume = screen.getByRole('button', { name: chat.goal.actionResume });
+      expect(resume.closest('[title]')).toHaveAttribute('title', cloud.connecting);
+      await act(async () => { fireEvent.click(resume); });
+      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /发送/ })); });
+      expect(useToastStore.getState().toasts).toMatchObject([{ type: 'error', title: cloud.connecting }]);
+      expect(screen.getByRole('textbox')).toHaveProperty('value', '/goal resume');
+      expect(opened(host)).toEqual([]);
     });
 
     it('sends /goal edit <objective> to the server, and the goal bar shows the objective it answers', async () => {
@@ -2138,19 +1826,15 @@ describe('ChatView cloud sends', () => {
     });
 
     it('keeps /goal resume in the composer and says the server is offline when the connection is gone', async () => {
+      const host = installHost();
       cloudConversation(PAUSED, '/goal resume');
-      call.mockImplementation(async (method: string) => {
-        if (method === 'goals.resume') throw new CloudDisconnectedError();
-        throw new Error(`unexpected ${method}`);
-      });
+      vi.mocked(cloudConnection.getSnapshot).mockReturnValue({ status: 'offline', server: SERVER, revision: 2, dataEpoch: LINE.dataEpoch });
       render(<ChatView />);
 
       fireEvent.click(screen.getByRole('button', { name: /发送/ }));
 
-      await waitFor(() => expect(useToastStore.getState().toasts).toEqual([
-        expect.objectContaining({ type: 'error', title: getI18n().cloud.serverOffline, message: getI18n().cloud.serverOfflineHint }),
-      ]));
-      expect(call).toHaveBeenCalledWith('goals.resume', { conversationId: 'cloud-1', goalId: 'goal-1', clientRequestId: expect.any(String) });
+      await waitFor(() => expect(useToastStore.getState().toasts).toMatchObject([{ type: 'error', title: getI18n().cloud.serverOffline }]));
+      expect(opened(host)).toEqual([]);
       expect(screen.getByRole('textbox')).toHaveProperty('value', '/goal resume');
     });
   });

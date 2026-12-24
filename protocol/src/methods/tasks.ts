@@ -111,6 +111,8 @@ const conversationItem = z.strictObject({
   status: runState,
   runId: id.optional(),
   inputId: id.optional(),
+  // The input of the queued, running or waiting run, a round of the goal included: what `tasks.stop` names as `seen`.
+  activeInputId: id.optional(),
   queuedInputs: queuedInputs.optional(),
   updatedAt: timestamp,
   // Grows with each change of the conversation on the server (its lines, title, state and time),
@@ -383,8 +385,12 @@ export const taskMethods = {
   // `goalId` is the goal the person acted on; another goal in its place refuses with `stale-revision`.
   // `/goal edit` and the goal bar's edit: the objective of the goal named; the run in progress goes on.
   'goals.edit': { params: mutation({ conversationId: id, goalId: id, objective: z.string().min(1).max(2000) }), result: goalChange },
-  'goals.pause': { params: mutation({ conversationId: id, goalId: id }), result: z.discriminatedUnion('ok', [
+  // `expectNow` (servers advertising `inputs`): the round in progress stops with the goal, and the
+  // messages that wait stay on the server until the person continues the conversation.
+  'goals.pause': { params: mutation({ conversationId: id, goalId: id, expectNow: z.literal(true).optional() }), result: z.union([
     z.strictObject({ ok: z.literal(true), goal: conversationGoal.nullable(), queuedInputs: z.array(handoffQueuedInput).optional() }), goalRefusal,
+    z.strictObject({ ok: z.literal(true), goal: conversationGoal.nullable(), ...answered }),
+    goalRefusal.extend({ goal: conversationGoal.nullable(), ...answered }),
   ]) },
   'goals.resume': { params: mutation({ conversationId: id, goalId: id, extraRounds: z.int().positive().optional() }), result: goalChange },
   'goals.clear': { params: mutation({ conversationId: id, goalId: id }), result: goalChange },
@@ -412,6 +418,8 @@ export const taskEvents = {
     conversationId: id,
     runId: id.optional(),
     inputId: id.optional(),
+    // As `activeInputId` of `conversations.list`.
+    activeInputId: id.optional(),
     state: runState,
     queuedInputs: queuedInputs.optional(),
     queuePosition: uint.optional(),

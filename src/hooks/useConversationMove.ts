@@ -146,6 +146,7 @@ function refusalText(t: TranslationDict, reason: MoveRefusal): string {
     case 'gone': return t.cloud.moveConversationGone;
     case 'tooLarge': return t.cloudRun.handoffConversationTooLarge;
     case 'queuedDeviceInput': return t.cloudRun.handoffQueuedDeviceInput;
+    case 'unsentMessages': return t.cloud.moveUnsentMessages;
     case 'teamLeaderNotHere': return t.cloud.moveTeamLeaderMissing;
     default: return cloudTeamRefusalText(t, reason);
   }

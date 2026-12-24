@@ -27,11 +27,8 @@ import created from '../../../protocol/fixtures/v1/tasks.create.response.json';
 import applied from '../../../protocol/fixtures/v1/results.applied.request.json';
 import changed from '../../../protocol/fixtures/v1/results.changes.response.json';
 import gotten from '../../../protocol/fixtures/v1/results.get.response.json';
-import sendAttachmentsRequest from '../../../protocol/fixtures/v1/attachments/tasks.send.request.json';
-import sendResponse from '../../../protocol/fixtures/v1/tasks.send.response.json';
 import estimated from '../../../protocol/fixtures/v1/uploads.estimate.response.json';
 import beginRequest from '../../../protocol/fixtures/v1/uploads.begin.request.json';
-import beginAttachmentsRequest from '../../../protocol/fixtures/v1/attachments/uploads.begin.request.json';
 import noSpace from '../../../protocol/fixtures/v1/noSpace/uploads.begin.response.json';
 import hello from '../../../protocol/fixtures/v2/session.hello.response.json';
 import remoteControlChanged from '../../../protocol/fixtures/v1/device.remoteControlChanged.event.json';
@@ -42,7 +39,7 @@ import abortResponse from '../../../protocol/fixtures/v1/uploads.abort.response.
 import abortByBeginRequest from '../../../protocol/fixtures/v1/beginLost/uploads.abort.request.json';
 import { showCloudNoModelConfigured, type CloudAction } from './bridge';
 import { CloudClient } from './client';
-import { checkSpace, estimateUpload, sendCloudFollowUpMessage, sendCloudTask, type CloudTaskDeps } from './uploadPlan';
+import { abortUpload, checkSpace, estimateUpload, sendCloudTask, type CloudTaskDeps } from './uploadPlan';
 import { uploadRecordSchema } from './uploadRecords';
 import { pendingWriteBacks, writeBack } from './writeBack';
 
@@ -319,179 +316,19 @@ it.each([
   }
 });
 
-it('uploads v1 follow-up attachments to the conversation and sends the shared tasks.send request', async () => {
-  const beginParams = methods['uploads.begin'].params.parse(beginAttachmentsRequest.params);
-  const sendParams = methods['tasks.send'].params.parse(sendAttachmentsRequest.params);
-  const task = { message: sendParams.message, permissionMode: 'standard' as const, model: { providerId: 'provider-1', modelId: 'model-1' } };
-  const prepared = uploadRecordSchema.parse({
-    kind: 'upload',
-    clientRequestId: beginParams.clientRequestId,
-    serverId: 'server-1',
-    scan: null,
-    attachments: {
-      root: '/app/cloud-attachments/req',
-      identity: { device: '1', inode: '2' },
-      files: beginParams.files.map((file) => ({ ...file, localPath: file.path })),
-      totalBytes: 3,
-      excluded: [],
-    },
-    attachmentConversationId: sendParams.conversationId,
-    task,
-    commitRequestId: '00000000-0000-4000-8000-000000000202',
-    createRequestId: '00000000-0000-4000-8000-000000000203',
-    putRequestIds: {},
-    uploadId: null,
-    confirmed: [],
-    state: 'uploading',
-  });
-  let current = prepared;
-  const { value, rpcCalls } = deps({
-    'uploads.begin': { uploadId: 'upload-att-1', missing: [], freeBytes: estimated.result.freeBytes, capacityKind: 'disk' },
-    'uploads.commit': { workspaceId: 'ws-1' },
-    'tasks.send': sendResponse.result,
-  }, {});
-  value.host = async <T,>(action: CloudAction, request: Record<string, unknown>) => {
-    if (action === 'upload.prepare') return prepared as T;
-    if (action === 'upload.update') {
-      current = { ...current, ...(request.patch as object) };
-      return current as T;
-    }
-    if (action === 'upload.forget') return null as T;
-    throw new Error(`unexpected host action ${action}`);
-  };
-
-  const outcome = await sendCloudFollowUpMessage(value, {
-    conversationId: sendParams.conversationId,
-    messageId: sendParams.clientRequestId,
-    message: sendParams.message,
-    attachments: ['/Users/me/photo.png'],
-    task,
-  });
-  expect(outcome).toEqual({ status: 'sent' });
-  expect(methods['uploads.begin'].params.parse(rpcCalls[0]!.params)).toEqual(beginParams);
-  expect(methods['tasks.send'].params.parse(rpcCalls[2]!.params)).toEqual(sendParams);
-});
-
-it('stops without sending tasks.send when uploads.begin answers noSpace for follow-up attachments', async () => {
-  const beginParams = methods['uploads.begin'].params.parse(beginAttachmentsRequest.params);
-  const sendParams = methods['tasks.send'].params.parse(sendAttachmentsRequest.params);
-  const task = { message: sendParams.message, permissionMode: 'standard' as const, model: { providerId: 'provider-1', modelId: 'model-1' } };
-  const prepared = uploadRecordSchema.parse({
-    kind: 'upload',
-    clientRequestId: beginParams.clientRequestId,
-    serverId: 'server-1',
-    scan: null,
-    attachments: {
-      root: '/app/cloud-attachments/req',
-      identity: { device: '1', inode: '2' },
-      files: beginParams.files.map((file) => ({ ...file, localPath: file.path })),
-      totalBytes: 3,
-      excluded: [],
-    },
-    attachmentConversationId: sendParams.conversationId,
-    task,
-    commitRequestId: '00000000-0000-4000-8000-000000000202',
-    createRequestId: '00000000-0000-4000-8000-000000000203',
-    putRequestIds: {},
-    uploadId: null,
-    confirmed: [],
-    state: 'uploading',
-  });
-  const { value, hostCalls, rpcCalls } = deps({ 'uploads.begin': methods['uploads.begin'].result.parse(noSpace.result) }, {});
-  value.host = async <T,>(action: CloudAction, request: Record<string, unknown>) => {
-    hostCalls.push({ action, request });
-    if (action === 'upload.prepare') return prepared as T;
-    if (action === 'upload.update') return { ...prepared, ...(request.patch as object) } as T;
-    if (action === 'upload.list') return [prepared] as T;
-    if (action === 'upload.forget') return null as T;
-    throw new Error(`unexpected host action ${action}`);
-  };
-
-  const outcome = await sendCloudFollowUpMessage(value, {
-    conversationId: sendParams.conversationId,
-    messageId: sendParams.clientRequestId,
-    message: sendParams.message,
-    attachments: ['/Users/me/photo.png'],
-    task,
-  });
-  expect(outcome).toEqual({ status: 'noSpace', neededBytes: noSpace.result.neededBytes, freeBytes: 0 });
-  expect(rpcCalls.map((call) => call.method)).toEqual(['uploads.begin']);
-  expect(hostCalls.map((call) => call.action)).toEqual(['upload.prepare', 'upload.update', 'upload.forget']);
-});
-
-it('gives up v1 follow-up attachments that did not finish with the shared uploads.abort request', async () => {
-  const beginParams = methods['uploads.begin'].params.parse(beginAttachmentsRequest.params);
-  const sendParams = methods['tasks.send'].params.parse(sendAttachmentsRequest.params);
-  const abortParams = methods['uploads.abort'].params.parse(abortRequest.params);
-  const task = { message: sendParams.message, permissionMode: 'standard' as const, model: { providerId: 'provider-1', modelId: 'model-1' } };
-  let current = uploadRecordSchema.parse({
-    kind: 'upload', clientRequestId: beginParams.clientRequestId, serverId: 'server-1', scan: null,
-    attachments: { root: '/app/cloud-attachments/req', identity: { device: '1', inode: '2' },
-      files: beginParams.files.map((file) => ({ ...file, localPath: file.path })), totalBytes: 3, excluded: [] },
-    attachmentConversationId: sendParams.conversationId, task,
+it.each([
+  ['its upload', abortRequest, { uploadId: abortRequest.params.uploadId }],
+  ['the request that began it', abortByBeginRequest, { clientRequestId: abortByBeginRequest.params.beginRequestId }],
+])('gives up an upload with the shared v1 uploads.abort request that names %s', async (_name, request, more) => {
+  const record = uploadRecordSchema.parse({
+    kind: 'upload', clientRequestId: beginRequest.params.clientRequestId, serverId: 'server-1', scan: null,
+    attachmentConversationId: 'conversation-1',
+    task: { message: 'Sort', permissionMode: 'standard', model: { providerId: 'provider-1', modelId: 'model-1' } },
     commitRequestId: '00000000-0000-4000-8000-000000000202', createRequestId: '00000000-0000-4000-8000-000000000203',
-    putRequestIds: {}, uploadId: null, confirmed: [], state: 'uploading',
+    putRequestIds: {}, uploadId: null, confirmed: [], state: 'uploading', ...more,
   });
-  const { value, rpcCalls } = deps({
-    'uploads.begin': { uploadId: abortParams.uploadId, missing: [beginParams.files[0]!.sha256], freeBytes: estimated.result.freeBytes, capacityKind: 'disk' },
-    'uploads.put': { transferId: 'transfer-1', kind: 'upload', offset: 0 },
-    'uploads.abort': methods['uploads.abort'].result.parse(abortResponse.result),
-  }, {});
-  value.newRequestId = () => abortParams.clientRequestId;
-  value.host = async <T,>(action: CloudAction, request: Record<string, unknown>) => {
-    if (action === 'upload.prepare') return current as T;
-    if (action === 'upload.update') {
-      current = { ...current, ...(request.patch as object) };
-      return current as T;
-    }
-    if (action === 'upload.chunk') return { ok: false, reason: 'digestMismatch' } as T;
-    if (action === 'upload.list') return [current] as T;
-    if (action === 'upload.forget') return null as T;
-    throw new Error(`unexpected host action ${action}`);
-  };
-
-  await expect(sendCloudFollowUpMessage(value, {
-    conversationId: sendParams.conversationId, messageId: sendParams.clientRequestId, message: sendParams.message,
-    attachments: ['/Users/me/photo.png'], task,
-  })).rejects.toThrow('digestMismatch');
-  expect(methods['uploads.abort'].params.parse(rpcCalls.at(-1)!.params)).toEqual(abortParams);
-});
-
-it('gives up v1 follow-up attachments whose uploads.begin got no answer with the shared uploads.abort request by the request that began them', async () => {
-  const beginParams = methods['uploads.begin'].params.parse(beginAttachmentsRequest.params);
-  const sendParams = methods['tasks.send'].params.parse(sendAttachmentsRequest.params);
-  const abortParams = methods['uploads.abort'].params.parse(abortByBeginRequest.params);
-  const task = { message: sendParams.message, permissionMode: 'standard' as const, model: { providerId: 'provider-1', modelId: 'model-1' } };
-  if (!('beginRequestId' in abortParams)) throw new Error('Expected the request that began the upload');
-  const current = uploadRecordSchema.parse({
-    kind: 'upload', clientRequestId: abortParams.beginRequestId, serverId: 'server-1', scan: null,
-    attachments: { root: '/app/cloud-attachments/req', identity: { device: '1', inode: '2' },
-      files: beginParams.files.map((file) => ({ ...file, localPath: file.path })), totalBytes: 3, excluded: [] },
-    attachmentConversationId: sendParams.conversationId, task,
-    commitRequestId: '00000000-0000-4000-8000-000000000202', createRequestId: '00000000-0000-4000-8000-000000000203',
-    putRequestIds: {}, uploadId: null, confirmed: [], state: 'uploading',
-  });
-  const { value, rpcCalls } = deps({ 'uploads.abort': methods['uploads.abort'].result.parse(abortResponse.result) }, {});
-  const answered = value.call;
-  value.call = (async (method: string, params: unknown) => {
-    if (method === 'uploads.begin') {
-      rpcCalls.push({ method, params });
-      throw new Error('The answer did not arrive');
-    }
-    return answered(method as never, params as never);
-  }) as CloudTaskDeps['call'];
-  value.newRequestId = () => abortParams.clientRequestId;
-  value.host = async <T,>(action: CloudAction) => {
-    if (action === 'upload.prepare' || action === 'upload.update') return current as T;
-    if (action === 'upload.list') return [current] as T;
-    if (action === 'upload.forget') return null as T;
-    throw new Error(`unexpected host action ${action}`);
-  };
-
-  await expect(sendCloudFollowUpMessage(value, {
-    conversationId: sendParams.conversationId, messageId: sendParams.clientRequestId, message: sendParams.message,
-    attachments: ['/Users/me/photo.png'], task,
-  })).rejects.toThrow('The answer did not arrive');
-  expect(rpcCalls.map((call) => call.method)).toEqual(['uploads.begin', 'uploads.abort']);
-  expect(methods['uploads.abort'].params.parse(rpcCalls[1]!.params)).toEqual(abortParams);
+  const { value, rpcCalls } = deps({ 'uploads.abort': methods['uploads.abort'].result.parse(abortResponse.result) }, { 'upload.list': [record], 'upload.update': record });
+  value.newRequestId = () => request.params.clientRequestId;
+  await abortUpload(value, record);
+  expect(rpcCalls).toEqual([{ method: 'uploads.abort', params: methods['uploads.abort'].params.parse(request.params) }]);
 });

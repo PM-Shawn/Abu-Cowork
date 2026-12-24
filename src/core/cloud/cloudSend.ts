@@ -3,25 +3,22 @@
  * far it is from the records the main process keeps (`operations.ts`), and lets the person try
  * again, stop, or run the message on this computer.
  */
-import { rebuildImageAttachments } from '@/components/chat/imageAttachmentRebuild';
 import { removeIndexEntry } from '@/core/session/conversationStorage';
 import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore, type CloudSendFailure, type CloudSendRequest, type CloudSendState } from '@/stores/cloudTaskStore';
-import {
-  getComposerDraftKey, getComposerDraftScopeForEnterpriseMode, updateComposerDraft,
-} from '@/stores/composerDraftStore';
-import { useEnterpriseStore } from '@/stores/enterpriseStore';
 import { useRunLocationStore } from '@/stores/runLocationStore';
-import { getBaseName } from '@/utils/pathUtils';
 import { messageWithAttachments, planCloudAttachments } from './attachments';
 import { invokeCloud } from './bridge';
+import { readMessages, watchAccepted } from './cloudFollowUp';
 import { sendFailure } from './cloudTaskRuntime';
 import { cloudConnection } from './connection';
 import { lineOf, sameLine, type DataLine } from './dataLine';
-import { deletedHere, operationHandlers } from './operationHandlers';
-import { closeUnsent, currentRound, operationsChanged, refreshOperations, watchOperations } from './operationRounds';
+import { putIntoComposer } from './messageHandlers';
+import { deletedHere } from './operationHandlers';
+import { currentRound, refreshOperations, watchOperations } from './operationRounds';
 import { revokeOf, wasSent, type LocalOffer, type LocalTask, type NewOperation, type Operation } from './operations';
 import { closeOffer, endWaitToRunHere, messageOfTask, runTaskHere, startedHere, waitsToRunHere, waitToRunHere } from './runHere';
+import { connectionIsBack, endWaits, failureOf, goOn, reaches, recordOf, revokeFor, takeBack, waitAnew } from './sendRecords';
 import { uploadBytes, type CloudTaskRequest, type UploadRecord } from './uploadRecords';
 
 /** The first message of a conversation, and what the cloud runs it with. */
@@ -32,10 +29,6 @@ export interface NewCloudTask {
   cloudFolderId?: string;
   local: LocalTask;
 }
-
-/** How long the connection may be away before a send says so, and how long the server may take to give a task back. */
-export const AWAY_MS = 2_000;
-export const BUSY_MS = 15_000;
 
 /** The server the person sent a task to, with its data once this computer has been greeted by it. */
 type Destination = Omit<DataLine, 'dataEpoch'> & Partial<DataLine>;
@@ -65,12 +58,6 @@ function taskOf({ params, local }: Operation): NewCloudTask {
   };
 }
 
-const reaches = (line: DataLine): boolean => {
-  const snapshot = cloudConnection.getSnapshot();
-  const current = lineOf(snapshot);
-  return snapshot.status === 'connected' && current !== null && sameLine(current, line);
-};
-
 /** Reads the files of the task and saves it as a record for `line`, which the round of the connection sends. */
 async function open(task: NewCloudTask, line: DataLine, then: NewOperation[] = []): Promise<Operation> {
   const { local, messageId, cloudFolderId } = task;
@@ -88,33 +75,6 @@ async function open(task: NewCloudTask, line: DataLine, then: NewOperation[] = [
   } as unknown as NewOperation;
   await invokeCloud('upload.prepareTask', { serverId: line.serverId, operation, then, root: local.folderPath, attachments: plan.staged });
   return (await invokeCloud<Operation | null>('operations.get', { opId: operation.opId }))!;
-}
-
-const revokeFor = (op: Operation, mode: 'ifNotCommitted' | 'always', then: NonNullable<NewOperation['then']>): NewOperation => ({
-  opId: crypto.randomUUID(), kind: 'revoke', line: op.line, method: 'inputs.revoke', targetOpId: op.opId, then,
-  params: {
-    conversationId: op.subject, messageId: op.params.messageId, sourceKind: 'create', sourceRequestId: op.params.clientRequestId,
-    mode, clientRequestId: crypto.randomUUID(),
-  },
-});
-
-/** Asks the server to give the task back; the answer decides what becomes of its message. */
-async function takeBack(op: Operation, mode: 'ifNotCommitted' | 'always', then: NonNullable<NewOperation['then']>): Promise<string> {
-  const operation = revokeFor(op, mode, then);
-  await invokeCloud('operations.open', { operations: [operation] });
-  return operation.opId;
-}
-
-/** Goes on with a revoke: with the connection, or at once when nothing of the task has left this computer. */
-async function goOn(op: Operation, revokeId: string): Promise<void> {
-  if (!reaches(op.line)) await closeUnsent(revokeId, operationHandlers);
-  await refreshOperations();
-}
-
-async function recordOf(opId: string): Promise<{ op?: Operation; revoke?: Operation }> {
-  const all = await invokeCloud<Operation[]>('operations.list');
-  const op = all.find(record => record.opId === opId);
-  return { op, revoke: op && revokeOf(all, op) };
 }
 
 /** Where a task goes that the person sends now. */
@@ -225,7 +185,7 @@ export async function runSendHere(localId: string, ask: (question: 'switch' | 'r
   const revokeId = revoke?.opId ?? await takeBack(op, 'ifNotCommitted', 'runHere');
   if (canAsk || !wasSent(op)) {
     waitToRunHere(revokeId);
-    since.delete(revokeId);
+    waitAnew(revokeId);
     await goOn(op, revokeId);
     currentRound()?.wake(op.subject);
     return;
@@ -250,52 +210,9 @@ export async function putOfferBack(localId: string): Promise<void> {
   const { messageId, task } = offer;
   const message = useChatStore.getState().conversations[localId]?.messages.find(({ id }) => id === messageId);
   if (!message) return;
-  const text = task.goalObjective === undefined ? task.text : `/goal ${task.goalObjective}`;
-  const scope = getComposerDraftScopeForEnterpriseMode(useEnterpriseStore.getState().mode);
-  updateComposerDraft(getComposerDraftKey(localId, scope), draft => ({
-    ...draft,
-    text: [draft.text, text].filter(Boolean).join('\n'),
-    images: [...draft.images, ...rebuildImageAttachments(message.content, `put-back-${messageId}`) ?? []],
-    files: [...draft.files, ...task.filePaths.map(path => ({ id: crypto.randomUUID(), path, name: getBaseName(path) }))],
-  }));
+  putIntoComposer(localId, messageId, { ...task, content: message.content as unknown as LocalTask['content'] });
   await closeOffer(offer);
   useChatStore.getState().deleteMessagesFrom(localId, messageId);
-}
-
-/** When something that may pass was first seen: the connection away, or a revoke without its answer. */
-const since = new Map<string, number>();
-const looks = new Map<string, ReturnType<typeof setTimeout>>();
-
-/** Whether `key` has lasted for `limit`; the sends are read again once it has. */
-function lasted(key: string, limit: number): boolean {
-  const now = performance.now();
-  if (!since.has(key)) since.set(key, now);
-  const left = limit - (now - since.get(key)!);
-  if (left > 0) {
-    clearTimeout(looks.get(key));
-    looks.set(key, setTimeout(operationsChanged, left));
-  }
-  return left <= 0;
-}
-
-const AWAY = 'connection';
-
-function failureOf(op: Operation, revoke: Operation | undefined): CloudSendFailure | undefined {
-  const { status, server } = cloudConnection.getSnapshot();
-  const { line } = op;
-  const known = lineOf(cloudConnection.getSnapshot());
-  const other = status === 'unpaired' || (server && (server.serverId !== line.serverId || server.deviceId !== line.deviceId)) || (known && !sameLine(known, line));
-  if (revoke) {
-    if (reaches(line) ? !lasted(revoke.opId, BUSY_MS) : !other && !lasted(AWAY, AWAY_MS)) return undefined;
-    // The person sees the button again, and no run starts by itself after that.
-    endWaitToRunHere(revoke.opId);
-    return other ? { kind: 'otherServer' } : { kind: 'unconfirmed', busy: reaches(line) };
-  }
-  if (other) return { kind: 'otherServer' };
-  if (op.state === 'blocked') return { kind: op.problem === 'noSpace' ? 'other' : op.problem! };
-  if (!reaches(line)) return lasted(AWAY, AWAY_MS) ? { kind: 'waiting', asked: wasSent(op) } : undefined;
-  const stop = currentRound()?.stopOf(op.opId);
-  return stop === undefined ? undefined : sendFailure(stop);
 }
 
 /** What the conversation shows of the record; null when its message has gone on elsewhere. */
@@ -306,6 +223,8 @@ async function sendOf(op: Operation, revoke: Operation | undefined): Promise<Clo
   if (await startedHere(task.messageId, task.local)) return null;
   const row = await invokeCloud<UploadRecord | null>('operations.files', { opId: op.opId });
   const failure = failureOf(op, revoke);
+  // The person sees the button again, and no run starts by itself after that.
+  if (revoke && failure) endWaitToRunHere(revoke.opId);
   const shown = {
     opId: op.opId, request: requestOf(task), totalBytes: row ? uploadBytes(row) : 0, sentBytes: currentRound()?.sentBytes(op.opId) ?? 0,
     ...(revoke && !waitsToRunHere(revoke.opId) && !failure && { withdrawing: true }),
@@ -331,15 +250,15 @@ const recorded = new Set<string>();
 
 /** Reads the records and offers, shows them, and takes back the tasks of conversations that were deleted here. */
 async function readSends(): Promise<void> {
-  if (cloudConnection.getSnapshot().status === 'connected') since.delete(AWAY);
+  if (cloudConnection.getSnapshot().status === 'connected') connectionIsBack();
   const all = await invokeCloud<Operation[]>('operations.list');
   const sends: Record<string, CloudSendState> = {};
   const dropped: Operation[] = [];
   recorded.clear();
   for (const op of all) {
+    if (op.local) recorded.add(op.local.conversationId);
     if (op.kind !== 'createTask') continue;
     const revoke = revokeOf(all, op);
-    recorded.add(op.local!.conversationId);
     if (await deletedHere(op.local!)) {
       if (!revoke) dropped.push(op);
       continue;
@@ -349,12 +268,16 @@ async function readSends(): Promise<void> {
     if (send) sends[op.local!.conversationId] = send;
   }
   const offers: Record<string, LocalOffer> = {};
-  for (const offer of await invokeCloud<LocalOffer[]>('operations.offers')) {
+  const offered = await invokeCloud<LocalOffer[]>('operations.offers');
+  for (const offer of offered) {
     recorded.add(offer.task.conversationId);
+    // `readMessages` shows those of later messages.
+    if (offer.origin) continue;
     if (await stands(offer)) offers[offer.task.conversationId] = offer;
     else await invokeCloud('operations.closeOffer', { opId: offer.opId });
   }
   useCloudTaskStore.getState().setTaskRecords(sends, offers);
+  await readMessages(all, offered);
   for (const op of dropped) {
     // Its answer closes the record before this one is opened when the server was faster.
     const now = await recordOf(op.opId);
@@ -387,6 +310,7 @@ export function watchSends(): { ready: Promise<void>; stop: () => void } {
   const changed = () => { void read(); };
   const stops = [
     watchOperations(changed),
+    watchAccepted(),
     cloudConnection.subscribe(changed),
     useChatStore.subscribe((state, previous) => {
       if (state.conversationIndex === previous.conversationIndex) return;
@@ -399,9 +323,7 @@ export function watchSends(): { ready: Promise<void>; stop: () => void } {
     ready: read(),
     stop: () => {
       over = true;
-      for (const timer of looks.values()) clearTimeout(timer);
-      looks.clear();
-      since.clear();
+      endWaits();
       for (const stop of stops) stop();
     },
   };

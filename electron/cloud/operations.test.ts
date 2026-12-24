@@ -293,11 +293,19 @@ describe('what this computer asks of the server', () => {
       sent(await link.send(waiting));
     });
 
+    it('sends the files of a message where its conversation keeps them, whichever way was prepared', async () => {
+      const [op] = await main.open(newOperation('followUp', 1, { upload: { key: KEY } }));
+      const link = await main.connect();
+      const file = { folderId: 'folder', path: '.abu-attachments/P/notes.txt', size: 5, sha256: SHA, mtime: 1, executable: false, clientRequestId: uuid(60) };
+      const putting = sent(await link.send(op, 'cloudFolders.files.put', { ...file, conversationId: 'notes', messageId: 'P' }));
+      sent(await link.send(done(await main.advance(putting, { event: 'uploadDone' }))));
+    });
+
     it('puts the files of a message into the cloud folder for that message only', async () => {
       const [op] = await main.open(newOperation('followUp', 1, { upload: {} }));
       const link = await main.connect();
       const file = { folderId: 'folder', path: '.abu-attachments/P/notes.txt', size: 5, sha256: SHA, mtime: 1, executable: false, clientRequestId: uuid(60) };
-      expect(await link.send(op, 'uploads.begin', begin(KEY, { conversationId: 'notes' }))).toMatchObject({ reason: 'notAllowed' });
+      expect(await link.send(op, 'uploads.begin', begin(KEY, { conversationId: 'notes' }))).toMatchObject({ sent: false });
       expect(await link.send(op, 'cloudFolders.files.put', { ...file, conversationId: 'notes', messageId: 'Q' })).toMatchObject({ reason: 'otherRequest' });
       const putting = sent(await link.send(op, 'cloudFolders.files.put', { ...file, conversationId: 'notes', messageId: 'P' }));
       sent(await link.send(done(await main.advance(putting, { event: 'uploadDone' }))));
@@ -327,6 +335,46 @@ describe('what this computer asks of the server', () => {
       expect(await main.finish(revoke, [newOperation('followUp', 3)])).toEqual({ done: true, record: null });
       expect(await main.list()).toMatchObject([{ opId: uuid(103), state: 'prepared' }]);
       expect(link.written).toEqual([]);
+    });
+  });
+
+  describe('a later message', () => {
+    const local = { conversationId: 'here', content: 'Words of P', timestamp: 1, text: 'Words of P', imagePaths: [], filePaths: [], folderPath: null };
+    const offered = (n: number) => ({ opId: uuid(100 + n), messageId: 'P', task: local, origin: { line: LINE, conversationId: 'notes' } });
+    /** The message as it waits here after the person took it back. */
+    async function offer(n: number) {
+      const [op] = await main.open(newOperation('followUp', n, { local }));
+      const taking = newOperation('revoke', n + 1, { targetOpId: op.opId, then: 'return' });
+      const [revoke] = await main.open({ ...taking, params: { ...taking.params, sourceRequestId: op.params.clientRequestId } });
+      expect(await main.act('operations.finish', { opId: revoke.opId, version: revoke.version, offer: true })).toMatchObject({ done: true });
+    }
+
+    it.each(['followUp', 'setGoal', 'stopTask', 'pause', 'continue', 'retryNow', 'decideInput', 'revoke'] as const)('goes out by its record alone (%s)', async kind => {
+      const { method, params } = newOperation(kind, 1);
+      const link = await main.connect();
+      const line = `${JSON.stringify({ jsonrpc: '2.0', id: 9, method, dataEpoch: LINE.dataEpoch, params })}\n`;
+      await expect(main.act('link.send', { linkId: link.linkId, line })).rejects.toMatchObject({ code: 'invalid' });
+      expect(link.written).toEqual([]);
+    });
+
+    it('waits here with the conversation it was for, several of one conversation as well', async () => {
+      await offer(1);
+      await offer(5);
+      await restart();
+      expect(await main.act('operations.offers')).toEqual([offered(1), offered(5)]);
+    });
+
+    it('takes the place of the offer it is sent again for, once', async () => {
+      await offer(1);
+      const { record, ...params } = newOperation('followUp', 3).params;
+      const again = (n: number) => main.act<Operation[]>('upload.prepareTask', {
+        serverId: LINE.serverId, root: null, attachments: [], replaces: uuid(101),
+        operation: { ...newOperation('followUp', n, { local }), params: { ...params, clientRequestId: uuid(n), record: { ...record as object, messageId: `P${n}` } } },
+      });
+      expect(await again(3)).toMatchObject([{ opId: uuid(103), state: 'prepared' }]);
+      expect(await main.act('operations.offers')).toEqual([]);
+      await expect(again(4)).rejects.toThrow('decided about already');
+      expect(await main.list()).toMatchObject([{ opId: uuid(103) }]);
     });
   });
 
@@ -373,7 +421,7 @@ describe('what this computer asks of the server', () => {
       const [op] = await main.open(newOperation('stopTask', 1));
       const link = await main.connect();
       const concluded = done(await main.advance(sent(await link.send(op)), accepted()));
-      await expect(main.act('operations.finish', { opId: concluded.opId, version: concluded.version, offer: true })).rejects.toThrow('No message of a new task');
+      await expect(main.act('operations.finish', { opId: concluded.opId, version: concluded.version, offer: true })).rejects.toThrow('No message ends with the record');
       expect(await main.get(op.opId)).toEqual(concluded);
     });
 

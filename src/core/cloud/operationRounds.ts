@@ -45,7 +45,7 @@ export interface OperationEnd {
 export interface Following {
   /** Records that follow it. */
   open?: NewOperation[];
-  /** The cloud does not run the message of the new task, and this computer offers to. */
+  /** The cloud does not run the message, and it waits on this computer for the person's decision. */
   offer?: boolean;
 }
 
@@ -117,6 +117,8 @@ export class OperationRound {
   private readonly stops = new Map<string, unknown>();
   /** The bytes of a record's files that have arrived on the server. */
   private readonly sent = new Map<string, number>();
+  /** The records whose last answer was that the conversation is busy. */
+  private readonly busy = new Set<string>();
   private over = false;
 
   constructor(client: Pick<CloudClient, 'call' | 'callRecorded'>, line: DataLine, handlers: OperationHandlers, prepareRuns = async () => {}) {
@@ -140,6 +142,18 @@ export class OperationRound {
   async retry(opId: string): Promise<void> {
     this.stops.delete(opId);
     await this.refresh();
+  }
+
+  /** Whether the record waits because the conversation is busy on the server. */
+  busyOf(opId: string): boolean {
+    return this.busy.has(opId);
+  }
+
+  private setBusy(opId: string, busy: boolean): void {
+    if (this.busy.has(opId) === busy) return;
+    if (busy) this.busy.add(opId);
+    else this.busy.delete(opId);
+    operationsChanged();
   }
 
   sentBytes(opId: string): number {
@@ -182,6 +196,15 @@ export class OperationRound {
   /** Something happened to the conversation: a request waiting to be sent again goes out now. */
   wake(subject: string): void {
     this.loops.get(subject)?.wake?.();
+  }
+
+  /** The person asks for the request again that has no answer yet: it goes out at once, under its own id. */
+  resend(subject: string): void {
+    const loop = this.loops.get(subject);
+    if (!loop) return;
+    loop.overtaken = true;
+    loop.waiting?.abort();
+    loop.wake?.();
   }
 
   /** Works on the records of `subject` until none is left or the next one waits for something else. */
@@ -263,6 +286,8 @@ export class OperationRound {
       this.loops.get(op.subject)!.overtaken = true;
       throw new TryAgain();
     }
+    const refusal = 'refusal' in reply ? reply.refusal : undefined;
+    this.setBusy(op.opId, refusal?.code === RpcErrorCode.conversationBusy);
     if (!('refusal' in reply)) return { record: reply.record, result: reply.result };
     if (passes(reply.refusal)) throw new TryAgain();
     // One request id stands for one request: this is an error of the program.

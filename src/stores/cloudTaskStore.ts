@@ -5,13 +5,12 @@
  * conversation. These, the unfinished uploads and the markers for unread runs survive restarts.
  */
 import type { events, methods, TeamDefinition } from '@abu/protocol';
-import type { ImageAttachment, Message } from '@/types';
-import type { ImageEditRequest } from '@/types/media';
 import type { z } from 'zod';
 import { create } from 'zustand';
 import { createJSONStorage, persist, type StateStorage } from 'zustand/middleware';
 import type { UploadRecord, CloudTaskRequest } from '@/core/cloud/uploadRecords';
-import type { LocalOffer } from '@/core/cloud/operations';
+import type { DataLine } from '@/core/cloud/dataLine';
+import type { LocalOffer, LocalTask, Operation, OperationKind } from '@/core/cloud/operations';
 import type { CloudResultFile } from '@/core/cloud/resultFiles';
 import type { WriteBackResult } from '@/core/cloud/writeBack';
 import type { CloudSnapshot } from '@/core/cloud/connection';
@@ -45,6 +44,8 @@ export type CloudWaitingFor =
 export interface CloudConversationState {
   proposal?: z.output<typeof events['run.state']>['proposal'];
   inputId?: string;
+  /** The message of the run that waits its turn, runs or waits for the person. */
+  activeInputId?: string;
   queuedInputs?: ListedConversations[number]['queuedInputs'];
   id: string;
   runId?: string;
@@ -103,22 +104,39 @@ export interface CloudSendRequest {
   goalObjective?: string;
 }
 
+/** A later message of a cloud conversation, until the conversation as the server has it shows it. */
+export interface CloudMessage {
+  /** Its record in the main process, and the offer made of it. */
+  opId: string;
+  messageId: string;
+  /** The conversation of the server it is for. */
+  origin: { line: DataLine; conversationId: string };
+  task: LocalTask;
+  /**
+   * `returning`: the person took it back and the server has not said yet whether it has it.
+   * `accepted`: the server has it. `offered`: the cloud does not run it, and it waits for the person.
+   */
+  state: 'sending' | 'returning' | 'accepted' | 'offered';
+  /** The server takes it once the conversation is free. */
+  busy?: boolean;
+  /** Why it is not on its way. */
+  failure?: CloudSendFailure;
+  /** Why trying again can help. */
+  problem?: Operation['problem'];
+  space?: { neededBytes: number; freeBytes: number };
+}
+
+/** A request about a cloud conversation, other than a message, that has no answer yet. */
+export interface CloudRequest {
+  opId: string;
+  kind: OperationKind;
+  line: DataLine;
+  /** The message it decides about. */
+  messageId?: string;
+}
+
 /** A send of this computer that has not created its cloud task yet, keyed by local id. */
 export interface CloudSendState {
-  followUp?: {
-    persisted?: boolean;
-    conversationId: string;
-    serverId: string;
-    deviceId: string;
-    dataEpoch?: string;
-    message: Message;
-    text: string;
-    images?: ImageAttachment[];
-    /** The image edit the message submits; its pictures are among the attachments of the request. */
-    imageEdit?: ImageEditRequest;
-    mayHaveRun: boolean;
-    retryOf?: string;
-  };
   phase: 'preparing' | 'uploading' | 'failed' | 'noSpace';
   sentBytes: number;
   totalBytes: number;
@@ -227,7 +245,10 @@ interface CloudTaskState {
   sends: Record<string, CloudSendState>;
   /** Local conversation id → the message of a new task the cloud did not run, until the person decides about it. */
   offers: Record<string, LocalOffer>;
-  followUps: Record<string, Record<string, CloudSendState>>;
+  /** Local conversation id → the later messages the conversation on the server does not show yet, in the order they were sent. */
+  messages: Record<string, CloudMessage[]>;
+  /** Server conversation id → what this computer asked about it and has no answer to. */
+  asking: Record<string, CloudRequest[]>;
   /** Local conversation ids whose original folder is gone. */
   needsFolder: Record<string, true>;
   /** Local conversation id → the files of a task without a folder of this computer. */
@@ -250,6 +271,7 @@ export interface CloudRunEvent {
   generatedTitle?: string;
   queuedInputs?: ListedConversations[number]['queuedInputs'];
   inputId?: string;
+  activeInputId?: string;
   conversationId: string;
   runId?: string;
   state: CloudRunState;
@@ -309,6 +331,7 @@ function applyEvent(previous: CloudConversationState | undefined, event: CloudRu
     id: event.conversationId, title: '', location: 'cloud', updatedAt: 0,
     ...(previous?.serverId === serverId ? previous : undefined),
     serverId, status: event.state, runId: event.runId, inputId: event.state === 'failed' ? event.inputId : undefined,
+    activeInputId: event.activeInputId,
     ...(event.generatedTitle && { title: event.generatedTitle }),
     proposal: event.proposal,
     queuedInputs: event.queuedInputs,
@@ -353,7 +376,12 @@ interface CloudTaskActions {
   /** What the main process keeps of new tasks: every send with a record, and every offer, takes the place of the earlier ones. */
   setTaskRecords: (sends: Record<string, CloudSendState>, offers: Record<string, LocalOffer>) => void;
   setOffer: (localId: string, offer: LocalOffer | null) => void;
-  finishFollowUp: (localId: string, messageId: string) => void;
+  /** What the main process keeps of later messages and other requests. The messages the server has accepted stay. */
+  setMessageRecords: (messages: Record<string, CloudMessage[]>, asking: Record<string, CloudRequest[]>) => void;
+  /** The server has the message, and the conversation shows it from here until its own copy has it. */
+  acceptMessage: (localId: string, message: CloudMessage) => void;
+  /** The conversation shows these messages itself, or shows them no more. */
+  dropMessages: (localId: string, messageIds: ReadonlySet<string>) => void;
   addWriteBackTurn: (localId: string, turn: CloudWriteBackTurn) => void;
   /** The conversation `localId` shows these write-backs: those of the deleted conversation an undo brought back as it. */
   setWriteBackTurns: (localId: string, turns: CloudWriteBackTurn[]) => void;
@@ -394,7 +422,8 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
       contextUsage: {},
       sends: {},
       offers: {},
-      followUps: {},
+      messages: {},
+      asking: {},
       needsFolder: {},
       resultFiles: {},
       deletedHere: {},
@@ -497,7 +526,7 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
         return {
           links: without(state.links), writeBackTurns: without(state.writeBackTurns),
           needsFolder: without(state.needsFolder), resultFiles: without(state.resultFiles),
-          sends: without(state.sends), offers: without(state.offers), uploadRequests: without(state.uploadRequests), followUps: without(state.followUps),
+          sends: without(state.sends), offers: without(state.offers), uploadRequests: without(state.uploadRequests), messages: without(state.messages),
         };
       }),
 
@@ -551,10 +580,6 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
       },
 
       setSend: (localId, send) => set((state) => {
-        if (send?.followUp) {
-          const messages = { ...state.followUps[localId], [send.request.messageId]: send };
-          return { followUps: { ...state.followUps, [localId]: messages } };
-        }
         const next = { ...state.sends };
         if (send === null) delete next[localId];
         else next[localId] = send;
@@ -570,13 +595,31 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
         else next[localId] = offer;
         return { offers: next };
       }),
-      finishFollowUp: (localId, messageId) => set(state => {
-        const followUps = { ...state.followUps };
-        const messages = { ...followUps[localId] };
-        delete messages[messageId];
-        if (Object.keys(messages).length) followUps[localId] = messages;
-        else delete followUps[localId];
-        return { followUps };
+      setMessageRecords: (records, asking) => set((state) => {
+        const messages = { ...records };
+        for (const [localId, before] of Object.entries(state.messages)) {
+          const accepted = before.filter((message) => message.state === 'accepted');
+          if (!accepted.length) continue;
+          const ids = new Set(accepted.map(({ messageId }) => messageId));
+          messages[localId] = [...accepted, ...(records[localId] ?? []).filter(({ messageId }) => !ids.has(messageId))];
+        }
+        return { messages, asking };
+      }),
+      acceptMessage: (localId, message) => set((state) => ({
+        messages: {
+          ...state.messages,
+          [localId]: [...(state.messages[localId] ?? []).filter(({ messageId }) => messageId !== message.messageId), message]
+            .sort((a, b) => Number(a.state !== 'accepted') - Number(b.state !== 'accepted')),
+        },
+      })),
+      dropMessages: (localId, messageIds) => set((state) => {
+        const before = state.messages[localId];
+        const left = before?.filter(({ messageId }) => !messageIds.has(messageId));
+        if (!before || left!.length === before.length) return state;
+        const messages = { ...state.messages };
+        if (left!.length) messages[localId] = left!;
+        else delete messages[localId];
+        return { messages };
       }),
 
       addWriteBackTurn: (localId, turn) => set((state) => ({
@@ -603,12 +646,12 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
       // v2: an upload request may carry `goalObjective`; a v1 blob is read as it is.
       // v3: a link names the server that holds its cloud task.
       // v4: keep unfinished runs and unread ends through a restart.
-      // v5: keep each unfinished follow-up with its original message and request id.
       // v6: a write-back may name its run and its folder; a v5 record is read as it is.
-      version: 6,
+      // v7: the main process keeps later messages that are on their way (`followUps` goes).
+      version: 7,
       storage: createJSONStorage(() => recordStorage),
       migrate: async (persisted, version) => {
-        let state = persisted as Pick<CloudTaskState, 'links' | 'writeBackTurns' | 'uploadRequests' | 'runHistory' | 'followUps'>;
+        let state = persisted as Pick<CloudTaskState, 'links' | 'writeBackTurns' | 'uploadRequests' | 'runHistory'> & { followUps?: unknown };
         if (version < 3) {
           // Before version 3 a link named the cloud task alone: it is a task of the server this
           // computer is paired with now, and without a paired server it names a task no more. A
@@ -631,7 +674,10 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
           state = { ...state, links };
         }
         if (version < 4) state = { ...state, runHistory: state.runHistory ?? {} };
-        if (version < 5) state = { ...state, followUps: state.followUps ?? {} };
+        if (version < 7) {
+          state = { ...state };
+          delete state.followUps;
+        }
         return state as CloudTaskStore;
       },
       // A record that could not be read (the paired server its links need was not answered) is
@@ -640,10 +686,6 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
         if (error) console.error('[cloud] The record abu-cloud-tasks could not be read:', error);
       },
       partialize: (state) => ({
-        followUps: Object.fromEntries(Object.entries(state.followUps).map(([id, sends]) => [id,
-          Object.fromEntries(Object.entries(sends).filter(([, send]) => !send.followUp?.persisted).map(([key, send]) => [key, send.phase === 'failed' ? send
-            : { ...send, phase: 'failed' as const, failure: { kind: 'offline' as const } }])),
-        ])),
         links: state.links, writeBackTurns: state.writeBackTurns, uploadRequests: state.uploadRequests, runHistory: state.runHistory,
       }),
     },

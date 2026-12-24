@@ -12,9 +12,7 @@ import { watchConversationMirrors } from './conversationMirror';
 import type { AutomationSession } from './scheduleLocation';
 import { APP_VERSION } from '@/utils/version';
 import { startRound } from './operationRounds';
-import { savePausedInputs } from './opRunner';
-import { forgetSentToServer, localConversationId } from './handoffStore';
-import { localIdForCloud, useCloudTaskStore } from '@/stores/cloudTaskStore';
+import { forgetSentToServer } from './handoffStore';
 import { forgetServerConversations } from './serverStartedRecord';
 import { getPlatform } from '@/utils/platform';
 import {
@@ -355,7 +353,6 @@ export class CloudConnection {
     return client;
   }
 
-  private readonly restoredStops = new Set<string>();
   private readonly runPreparations = new Set<() => Promise<void>>();
 
   /**
@@ -402,24 +399,7 @@ export class CloudConnection {
       // The caller checked what it asks for against the connection of that moment.
       if (this.connectedTo(line) !== client) throw new CloudDisconnectedError();
     }
-    const origin = (method === 'tasks.stop' || method === 'goals.pause') && params && 'conversationId' in params && typeof params.conversationId === 'string'
-      ? { serverId: line.serverId, deviceId: line.deviceId, dataEpoch: line.dataEpoch, conversationId: params.conversationId }
-      : undefined;
-    const localId = origin
-      ? localIdForCloud(useCloudTaskStore.getState().links, origin.conversationId, line.serverId) ?? localConversationId(origin.conversationId, line.serverId)
-      : undefined;
-    const stopKey = localId && params && 'clientRequestId' in params
-      ? JSON.stringify([origin, localId, params.clientRequestId]) : undefined;
-    const result = await client.call(method, params, options);
-    if (origin && localId && stopKey && !this.restoredStops.has(stopKey) && 'queuedInputs' in result && Array.isArray(result.queuedInputs)) {
-      await savePausedInputs(localId, origin, result.queuedInputs, stopKey);
-      this.restoredStops.add(stopKey);
-    }
-    return result;
-  }
-
-  stopViewedTask(line: DataLine, conversationId: string, clientRequestId = this.deps.newRequestId()) {
-    return this.on(line).call('tasks.stop', { conversationId, clientRequestId });
+    return client.call(method, params, options);
   }
 
   connectionClock() {

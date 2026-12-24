@@ -135,10 +135,9 @@ function createOperations(db, now, files) {
       const end = op?.version === version ? rules.endedWith(all, op) : undefined;
       if (!end) return { done: false, record: op ?? null };
       if (offer) {
-        const task = end.ended.find(record => record.local);
-        if (!task) throw new Error('No message of a new task ends with the record');
-        db.prepare('INSERT INTO local_offers (op_id, body) VALUES (?, ?)').run(task.opId,
-          JSON.stringify(rules.localOffer.parse({ opId: task.opId, messageId: task.params.messageId, task: task.local })));
+        const message = end.ended.find(record => record.local);
+        if (!message) throw new Error('No message ends with the record');
+        db.prepare('INSERT INTO local_offers (op_id, body) VALUES (?, ?)').run(message.opId, JSON.stringify(rules.localOffer.parse(plain(rules.offerOf(message)))));
       }
       for (const record of end.ended) {
         db.prepare('DELETE FROM operations WHERE op_id = ?').run(record.opId);
@@ -158,10 +157,14 @@ function createOperations(db, now, files) {
   };
 
   return {
-    /** Opens `operations` together with the files the first of them sends. */
-    openWithFiles(operations, upload) {
+    /**
+     * Opens `operations` together with the files the first of them sends. `replaces` names the
+     * offer whose message goes out again; one that is gone was answered already, and nothing opens.
+     */
+    openWithFiles(operations, upload, replaces) {
       const request = rules.operationRequests['operations.open'].parse({ operations });
       return transaction(() => {
+        if (replaces !== undefined && !actions['operations.closeOffer']({ opId: replaces })) throw new Error('The message was decided about already');
         open(request.operations);
         if (upload) files.put(upload);
         return list().filter(op => request.operations.some(({ opId }) => opId === op.opId));

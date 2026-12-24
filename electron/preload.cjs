@@ -597,6 +597,7 @@ const CLOUD_TAKEOVER_EVENT_CHANNEL = 'abu:cloud-takeover-event';
 const CLOUD_ACTIONS = new Set([
   'operations.list', 'operations.get', 'operations.open', 'operations.lease', 'operations.send', 'operations.advance',
   'operations.uploadBegun', 'operations.newUpload', 'operations.packed', 'operations.package', 'operations.finish',
+  'operations.files', 'operations.offers', 'operations.closeOffer',
   'ops.get', 'ops.list', 'ops.open', 'ops.advance', 'ops.finish', 'inputs.list', 'inputs.save', 'inputs.decide', 'inputs.dispatch',
   'mirror.watch', 'interruptions.list', 'interruptions.dismiss',
   'localStep.lookup', 'localStep.begin', 'localStep.complete',
@@ -607,7 +608,7 @@ const CLOUD_ACTIONS = new Set([
   'takeover.open', 'takeover.close',
   'library.snapshot', 'library.apply', 'migration.read', 'migration.save',
   'upload.scan', 'upload.speed', 'upload.speedTest', 'upload.prepare', 'upload.renew', 'upload.list', 'upload.update', 'upload.chunk', 'upload.forget',
-  'upload.created', 'writeBack.folder', 'writeBack.list', 'writeBack.save', 'writeBack.forget', 'writeBack.chooseFolder', 'writeBack.inspect', 'writeBack.download',
+  'upload.prepareTask', 'upload.get', 'upload.attachment', 'upload.created', 'writeBack.folder', 'writeBack.list', 'writeBack.save', 'writeBack.forget', 'writeBack.chooseFolder', 'writeBack.inspect', 'writeBack.download',
   'writeBack.cached', 'writeBack.releaseDownload',
   'writeBack.place', 'writeBack.link', 'writeBack.remove', 'file.describe', 'file.send', 'file.chooseFolder', 'file.save', 'file.keep',
   'turnCopies.chooseFolder', 'turnCopies.assess', 'turnCopies.restore',

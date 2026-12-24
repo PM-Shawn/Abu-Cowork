@@ -547,8 +547,15 @@ export const cloudConnection = new CloudConnection({
     const stopRemote = watchRemoteControl(client, server.deviceId, server.serverId);
     const controller = new AbortController();
     void watchConversationMirrors(client, server, controller.signal);
-    const endRound = startRound(client, server, listener => cloudConnection.onEvent(listener));
-    return () => { endRound(); controller.abort(); stopRemote(); };
+    let endRound = () => {};
+    // Loaded here because the handlers use this module.
+    void import('./operationHandlers').then(({ operationHandlers }) => {
+      if (controller.signal.aborted) return;
+      endRound = startRound(client, server, {
+        onEvent: listener => cloudConnection.onEvent(listener), handlers: operationHandlers, prepareRuns: () => cloudConnection.prepareRuns(),
+      });
+    });
+    return () => { controller.abort(); endRound(); stopRemote(); };
   },
   register: registerServer,
   loadServer: loadPairedServer,

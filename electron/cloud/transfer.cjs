@@ -17,6 +17,7 @@ const {
 const { assertAllowed } = require('../fsHost.cjs');
 const { folderIdentity, sameFolderIdentity } = require('./folderIdentity.cjs');
 const { placeCopy } = require('./writeBackCopies.cjs');
+const { createAttachmentCopies } = require('./attachmentCopies.cjs');
 
 const READ_CHUNK = 256 * 1024;
 const CHANGED = Symbol('changed');
@@ -304,6 +305,7 @@ function createTransferHost(options) {
   const {
     dataDir, appDataDir, records, publisher, openBulk, pairedServerId, chooseFolder, copies, picked, platform = process.platform, scan = scanFolder,
     onScanProgress = () => {}, clock = () => performance.now(),
+    copiesOfAttachments = createAttachmentCopies(dataDir, () => records.attachmentFolders()),
   } = options;
   const ABSENT = { kind: 'absent' };
   const stagingRoot = path.join(dataDir, 'writeback');
@@ -976,7 +978,7 @@ function createTransferHost(options) {
     });
   }
 
-  const attachmentRoot = (clientRequestId) => path.join(dataDir, 'cloud-attachments', clientRequestId);
+  const attachmentRoot = copiesOfAttachments.root;
 
   /**
    * Opens a file of this computer that is sent to the cloud by itself (an attachment, a file added
@@ -1067,7 +1069,7 @@ function createTransferHost(options) {
     if (group !== undefined && !isAttachmentName(group)) throw hostError('invalid', 'Invalid attachment group');
     const root = attachmentRoot(clientRequestId);
     const folder = path.join(root, attachmentFolder(group));
-    await fs.mkdir(path.join(dataDir, 'cloud-attachments'), { recursive: true, mode: 0o700 });
+    await fs.mkdir(copiesOfAttachments.home, { recursive: true, mode: 0o700 });
     await fs.mkdir(folder, { recursive: true, mode: 0o700 });
     const opened = [];
     try {
@@ -1088,6 +1090,87 @@ function createTransferHost(options) {
     }
   }
 
+  /**
+   * Reads what an upload sends, the folder `root` and copies of `attachments` under the name `copies`,
+   * and gives it to `save`, which writes the record. A failure leaves no copy behind.
+   */
+  function prepareFiles({ copies: name, root, attachments, group }, save) {
+    return copiesOfAttachments.holding(name, async () => {
+      const scanned = root === null ? null : await scanRoot(root);
+      if (attachments.length === 0) return save(scanned, undefined);
+      try {
+        const staged = await stageAttachments(name, attachments, group);
+        if (scanned) refuseTakenNames(scanned, staged);
+        return save(scanned, staged);
+      } catch (error) {
+        const [cleanup] = await Promise.allSettled([fs.rm(attachmentRoot(name), { recursive: true, force: true })]);
+        if (cleanup.status === 'rejected') {
+          throw new AggregateError([error, cleanup.reason], 'Upload preparation and attachment cleanup failed');
+        }
+        throw error;
+      }
+    });
+  }
+
+  /** Another spelling of an attachment's place counts as taken: some computer holds the two as one file. */
+  function refuseTakenNames(scanned, staged) {
+    const { portablePathKey } = protocol();
+    const taken = new Set(scanned.files.map((file) => portablePathKey(file.path)));
+    if (staged.files.some((file) => taken.has(portablePathKey(file.path)))) {
+      throw hostError('invalid', 'The folder already holds a file where an attachment goes');
+    }
+  }
+
+  /**
+   * Opens the record of a new task (`operations.cjs`) together with what it sends. The request
+   * comes from the window without what only the files tell: their digests and the folder's place.
+   * `then` are records opened in the same step.
+   */
+  async function prepareTask(server, request) {
+    const { operationRequests } = require('../../src/core/cloud/operations.ts');
+    const { firstMessageFiles } = require('../../src/core/cloud/attachments.ts');
+    const { cloudTaskRequestSchema, uploadRecordSchema, uploadScans } = schemas();
+    const { attachmentsDigestSource, manifestDigestSource } = protocol();
+    const { operation, then = [], root: named, attachments } = request;
+    const { opId } = operationRequests['operations.get'].parse({ opId: operation?.opId });
+    const { line, params } = operation;
+    if (operation.kind !== 'createTask' || line?.serverId !== server.serverId || line.deviceId !== server.deviceId) {
+      throw hostError('invalid', 'The task belongs to another pairing');
+    }
+    if (!Array.isArray(attachments)) throw hostError('invalid', 'Invalid attachments');
+    const root = named === null ? null : absoluteFolder(named);
+    const place = params.workspace.kind;
+    const sends = root !== null || attachments.length > 0;
+    if (place === 'upload' ? !sends : root !== null || (place === 'empty' && sends)) {
+      throw hostError('invalid', 'The files do not go with the folder of the task');
+    }
+    const group = place === 'cloudFolder' ? params.messageId : undefined;
+    return prepareFiles({ copies: opId, root, attachments, group }, (scan, staged) => {
+      const files = uploadScans({ scan, attachments: staged }).flatMap((part) => part.files);
+      const own = place === 'upload' ? firstMessageFiles(files)
+        : files.map((file) => ({ ...file, name: file.path.split('/').pop() })).sort((a, b) => (a.name < b.name ? -1 : 1));
+      const digest = (text) => createHash('sha256').update(text).digest('hex');
+      const key = randomUUID();
+      const complete = {
+        ...operation,
+        params: {
+          ...params, attachmentsDigest: digest(attachmentsDigestSource(own)),
+          origin: { deviceId: server.deviceId, ...(scan && { path: scan.root }) },
+          ...(place === 'upload' && { workspace: { kind: 'upload', manifestDigest: digest(manifestDigestSource(files)) } }),
+        },
+        ...(sends && { upload: place === 'upload' ? { key } : {} }),
+      };
+      const { message, permissionMode, model, goal, teamId } = params;
+      return records.operations.openWithFiles([complete, ...then], sends ? uploadRecordSchema.parse({
+        kind: 'upload', clientRequestId: place === 'upload' ? key : opId, opId, serverId: server.serverId, scan,
+        ...(staged && { attachments: staged }),
+        task: cloudTaskRequestSchema.parse({ message, permissionMode, model, ...(goal && { goal }), ...(teamId !== undefined && { teamId }) }),
+        messageId: params.messageId, commitRequestId: randomUUID(), createRequestId: params.clientRequestId,
+        putRequestIds: {}, uploadId: null, confirmed: [], state: 'uploading',
+      }) : undefined);
+    });
+  }
+
   /** Scans a folder in the worker thread, telling the window its progress (`cloud-scan-progress`). */
   function scanRoot(root) {
     return scan(root, { platform, onProgress: (progress) => onScanProgress({ root, ...progress }) });
@@ -1100,6 +1183,7 @@ function createTransferHost(options) {
   function rendererPaths(action, request, server) {
     switch (action) {
       case 'upload.scan': return [request.root];
+      case 'upload.prepareTask':
       case 'upload.prepare': return [
         ...(request.root === null ? [] : [request.root]),
         ...(Array.isArray(request.attachments) ? request.attachments.map((attachment) => attachment?.source) : []),
@@ -1142,36 +1226,27 @@ function createTransferHost(options) {
         const attachmentGroup = request.attachmentGroup;
         const attachmentConversationId = request.attachmentConversationId;
         if (attachmentConversationId !== undefined) conversationFolder(attachmentConversationId);
-        const scanned = root === null ? null : await scanRoot(root);
         const clientRequestId = randomUUID();
-        const hasAttachments = attachments.length > 0;
-        try {
-          const staged = hasAttachments ? await stageAttachments(clientRequestId, attachments, attachmentGroup) : undefined;
-          if (scanned && staged) {
-            // Another spelling of an attachment's place counts as taken: some computer holds the two as one file.
-            const { portablePathKey } = protocol();
-            const taken = new Set(scanned.files.map((file) => portablePathKey(file.path)));
-            if (staged.files.some((file) => taken.has(portablePathKey(file.path)))) {
-              throw hostError('invalid', 'The folder already holds a file where an attachment goes');
-            }
-          }
-          return records.put(uploadRecordSchema.parse({
-            kind: 'upload', clientRequestId, serverId: server.serverId, scan: scanned, ...(staged ? { attachments: staged } : {}), task,
-            ...(workspace !== undefined && { workspace }),
-            ...(sender.localConversationId !== undefined && { localConversationId: sender.localConversationId }),
-            ...(sender.messageId !== undefined && { messageId: sender.messageId }),
-            ...(request.handoffConversationId !== undefined && { handoffConversationId: request.handoffConversationId }),
-            ...(attachmentConversationId !== undefined && { attachmentConversationId }),
-            commitRequestId: randomUUID(), createRequestId: randomUUID(), putRequestIds: {}, uploadId: null, confirmed: [], state: 'uploading',
-          }));
-        } catch (error) {
-          if (!hasAttachments) throw error;
-          const [cleanup] = await Promise.allSettled([fs.rm(attachmentRoot(clientRequestId), { recursive: true, force: true })]);
-          if (cleanup.status === 'rejected') {
-            throw new AggregateError([error, cleanup.reason], 'Upload preparation and attachment cleanup failed');
-          }
-          throw error;
-        }
+        return prepareFiles({ copies: clientRequestId, root, attachments, group: attachmentGroup }, (scan, staged) => records.put(uploadRecordSchema.parse({
+          kind: 'upload', clientRequestId, serverId: server.serverId, scan, ...(staged ? { attachments: staged } : {}), task,
+          ...(workspace !== undefined && { workspace }),
+          ...(sender.localConversationId !== undefined && { localConversationId: sender.localConversationId }),
+          ...(sender.messageId !== undefined && { messageId: sender.messageId }),
+          ...(request.handoffConversationId !== undefined && { handoffConversationId: request.handoffConversationId }),
+          ...(attachmentConversationId !== undefined && { attachmentConversationId }),
+          commitRequestId: randomUUID(), createRequestId: randomUUID(), putRequestIds: {}, uploadId: null, confirmed: [], state: 'uploading',
+        })));
+      }
+      case 'upload.prepareTask': return prepareTask(server, request);
+      case 'upload.get': return uploadRecord(server, request.clientRequestId);
+      case 'upload.attachment': {
+        // One copied attachment on its way into a cloud folder; `file.send` sends it.
+        const { attachments } = sendableUpload(server, request.clientRequestId);
+        const file = attachments?.files.find((entry) => entry.path === request.path);
+        if (!file) throw hostError('invalid', 'The file is not an attachment of the upload');
+        const described = await describeFile({ path: path.join(attachments.root, file.localPath) });
+        if (described.sha256 !== file.sha256) throw hostError('sourceChanged', `${file.path} changed after it was read`);
+        return described;
       }
       case 'upload.renew': {
         // A file of the folder changed after the scan: the upload starts over from a new scan under
@@ -1182,31 +1257,28 @@ function createTransferHost(options) {
         // A task may exist for the committed folder: a new request would start a second one.
         if (old.creating) throw hostError('invalid', 'The task of this upload was asked for already');
         const scanned = await scanRoot(absoluteFolder(old.scan.root));
-        if (old.attachments) {
-          const { portablePathKey } = protocol();
-          const taken = new Set(scanned.files.map((file) => portablePathKey(file.path)));
-          if (old.attachments.files.some((file) => taken.has(portablePathKey(file.path)))) {
-            throw hostError('invalid', 'The folder already holds a file where an attachment goes');
-          }
-        }
+        if (old.attachments) refuseTakenNames(scanned, old.attachments);
         const clientRequestId = randomUUID();
-        if (old.attachments) await fs.rename(attachmentRoot(old.clientRequestId), attachmentRoot(clientRequestId));
-        // The old upload stays, only to be given up, until the server has removed what it kept of
-        // it (`abortUpload`): it holds one of this computer's places for unfinished uploads there.
-        records.put({ ...old, state: 'abandoning' });
-        meters.delete(old.clientRequestId);
-        return records.put(uploadRecordSchema.parse({
-          kind: 'upload', clientRequestId, serverId: server.serverId, scan: scanned,
-          ...(old.attachments ? { attachments: { ...old.attachments, root: attachmentRoot(clientRequestId) } } : {}),
-          task: old.task,
-          ...(old.localConversationId !== undefined && { localConversationId: old.localConversationId }),
-          ...(old.messageId !== undefined && { messageId: old.messageId }),
-          ...(old.handoffConversationId !== undefined && { handoffConversationId: old.handoffConversationId }),
-          ...(old.attachmentConversationId !== undefined && { attachmentConversationId: old.attachmentConversationId }),
-          commitRequestId: randomUUID(), createRequestId: randomUUID(), putRequestIds: {}, uploadId: null, confirmed: [], state: 'uploading',
-        }));
+        return copiesOfAttachments.holding(clientRequestId, async () => {
+          if (old.attachments) await fs.rename(attachmentRoot(old.clientRequestId), attachmentRoot(clientRequestId));
+          // The old upload stays, only to be given up, until the server has removed what it kept of
+          // it (`abortUpload`): it holds one of this computer's places for unfinished uploads there.
+          records.put({ ...old, state: 'abandoning' });
+          meters.delete(old.clientRequestId);
+          return records.put(uploadRecordSchema.parse({
+            kind: 'upload', clientRequestId, serverId: server.serverId, scan: scanned,
+            ...(old.attachments ? { attachments: { ...old.attachments, root: attachmentRoot(clientRequestId) } } : {}),
+            task: old.task,
+            ...(old.localConversationId !== undefined && { localConversationId: old.localConversationId }),
+            ...(old.messageId !== undefined && { messageId: old.messageId }),
+            ...(old.handoffConversationId !== undefined && { handoffConversationId: old.handoffConversationId }),
+            ...(old.attachmentConversationId !== undefined && { attachmentConversationId: old.attachmentConversationId }),
+            commitRequestId: randomUUID(), createRequestId: randomUUID(), putRequestIds: {}, uploadId: null, confirmed: [], state: 'uploading',
+          }));
+        });
       }
-      case 'upload.list': return records.list('upload', server.serverId);
+      // The files of a record of `operations.cjs` go with that record.
+      case 'upload.list': return records.list('upload', server.serverId).filter(({ opId }) => opId === undefined);
       case 'upload.update': {
         const record = sendableUpload(server, request.clientRequestId);
         const next = { ...record, ...schemas().uploadPatchSchema.parse(request.patch) };

@@ -15,6 +15,7 @@ const TABLES = `
   CREATE TABLE IF NOT EXISTS operation_packages (
     op_id TEXT PRIMARY KEY, sha256 TEXT NOT NULL, content TEXT NOT NULL
   ) STRICT;
+  CREATE TABLE IF NOT EXISTS local_offers (op_id TEXT PRIMARY KEY, body TEXT NOT NULL) STRICT;
 `;
 
 /** As the values are once written as JSON: a field without a value is no field. */
@@ -23,8 +24,10 @@ const plain = value => JSON.parse(JSON.stringify(value));
 /**
  * @param {import('node:sqlite').DatabaseSync} db
  * @param {() => number} now
+ * @param {Pick<ReturnType<typeof import('./uploadRecords.cjs').createUploadRecords>, 'get' | 'put' | 'remove' | 'setFolder'>} files
+ *   the records of the files that go with these, in the same database
  */
-function createOperations(db, now) {
+function createOperations(db, now, files) {
   const rules = require('../../src/core/cloud/operations.ts');
   const { packageDigestSource } = require('../../protocol/src/index.ts');
   /** Which window works on a record. A lease ends with its window, and with the application. */
@@ -95,7 +98,14 @@ function createOperations(db, now) {
     'operations.newUpload': at => step(at, (op, all) => {
       if (rules.revokeOf(all, op)) return undefined;
       if (op.upload?.key !== undefined && op.publishedAt !== undefined) release(op);
-      return rules.renewedUpload(op, randomUUID());
+      const next = rules.renewedUpload(op, randomUUID());
+      const kept = files.get('upload', rules.filesKey(op));
+      if (kept) {
+        // The same files again, under requests the server has not seen.
+        files.remove('upload', kept.clientRequestId);
+        files.put({ ...kept, clientRequestId: rules.filesKey(next), uploadId: null, putRequestIds: {}, confirmed: [], commitRequestId: randomUUID() });
+      }
+      return next;
     }),
     'operations.packed': ({ params, package: value, ...at }) => step(at, (op, all) => {
       if (rules.revokeOf(all, op)) return undefined;
@@ -112,14 +122,33 @@ function createOperations(db, now) {
       if (digest(content) !== row.sha256) throw new Error('The saved package differs from its digest');
       return content;
     },
-    'operations.finish': ({ opId, version, open: following }) => transaction(() => {
+    'operations.files': ({ opId }) => {
+      const op = list().find(record => record.opId === opId);
+      return op?.upload ? files.get('upload', rules.filesKey(op)) : null;
+    },
+    'operations.offers': () => db.prepare('SELECT body FROM local_offers ORDER BY rowid').all()
+      .map(row => rules.localOffer.parse(JSON.parse(row.body))),
+    'operations.closeOffer': ({ opId }) => db.prepare('DELETE FROM local_offers WHERE op_id = ?').run(opId).changes > 0,
+    'operations.finish': ({ opId, version, open: following, offer }) => transaction(() => {
       const all = list();
       const op = all.find(record => record.opId === opId);
       const end = op?.version === version ? rules.endedWith(all, op) : undefined;
       if (!end) return { done: false, record: op ?? null };
+      if (offer) {
+        const task = end.ended.find(record => record.local);
+        if (!task) throw new Error('No message of a new task ends with the record');
+        db.prepare('INSERT INTO local_offers (op_id, body) VALUES (?, ?)').run(task.opId,
+          JSON.stringify(rules.localOffer.parse({ opId: task.opId, messageId: task.params.messageId, task: task.local })));
+      }
       for (const record of end.ended) {
         db.prepare('DELETE FROM operations WHERE op_id = ?').run(record.opId);
         db.prepare('DELETE FROM operation_packages WHERE op_id = ?').run(record.opId);
+        const kept = files.get('upload', rules.filesKey(record));
+        // The results of the task may come back into the folder it was sent from.
+        if (kept?.scan && rules.taskIsThere(record, record === op ? undefined : op)) {
+          files.setFolder(record.line.serverId, record.subject, kept.scan.root, kept.scan.identity);
+        }
+        if (kept) files.remove('upload', kept.clientRequestId);
         leases.delete(record.opId);
       }
       for (const record of end.left) release(record);
@@ -129,6 +158,16 @@ function createOperations(db, now) {
   };
 
   return {
+    /** Opens `operations` together with the files the first of them sends. */
+    openWithFiles(operations, upload) {
+      const request = rules.operationRequests['operations.open'].parse({ operations });
+      return transaction(() => {
+        open(request.operations);
+        if (upload) files.put(upload);
+        return list().filter(op => request.operations.some(({ opId }) => opId === op.opId));
+      });
+    },
+
     dispatch(action, request, sender) {
       if (!Object.hasOwn(actions, action)) throw new Error('Cloud: unsupported action');
       return actions[action](rules.operationRequests[action].parse(request), sender);

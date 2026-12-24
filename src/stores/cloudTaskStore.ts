@@ -11,6 +11,7 @@ import type { z } from 'zod';
 import { create } from 'zustand';
 import { createJSONStorage, persist, type StateStorage } from 'zustand/middleware';
 import type { UploadRecord, CloudTaskRequest } from '@/core/cloud/uploadRecords';
+import type { LocalOffer } from '@/core/cloud/operations';
 import type { CloudResultFile } from '@/core/cloud/resultFiles';
 import type { WriteBackResult } from '@/core/cloud/writeBack';
 import type { CloudSnapshot } from '@/core/cloud/connection';
@@ -122,6 +123,10 @@ export interface CloudSendState {
   sentBytes: number;
   totalBytes: number;
   request: CloudSendRequest;
+  /** The record the main process keeps of a new task (`operations.ts`); absent until its files are read. */
+  opId?: string;
+  /** The person took the task back, and the server has not said yet whether it began. */
+  withdrawing?: boolean;
   record?: UploadRecord;
   failure?: CloudSendFailure;
   neededBytes?: number;
@@ -132,11 +137,18 @@ export interface CloudSendState {
  * Why a send stopped: the connection to the server dropped, an attachment is a sensitive file,
  * the cloud folder already holds another spelling of an attachment's name, a folder there holds
  * an attachment's name, a file there holds the name of a folder on its way, a file of the folder
- * changed after it was read, a failure the app words for the person itself (`described`), or
- * what else went wrong, which the console keeps.
+ * changed after it was read, the server holds too many unfinished uploads, the task belongs to
+ * another server or to data the server no longer has, a failure the app words for the person
+ * itself (`described`), or what else went wrong, which the console keeps. A new task goes on by
+ * itself once the server is back (`waiting`, `asked`: the server may have it already), and so does
+ * the question whether a task that was taken back began (`unconfirmed`).
  */
 export type CloudSendFailure =
   | { kind: 'offline' }
+  | { kind: 'waiting'; asked: boolean }
+  | { kind: 'unconfirmed'; busy: boolean }
+  | { kind: 'tooManyUploads' }
+  | { kind: 'otherServer' }
   | { kind: 'excluded' }
   | { kind: 'nameConflict' }
   | { kind: 'nameTakenByFolder' }
@@ -213,6 +225,8 @@ interface CloudTaskState {
   savingSettings: Record<string, true>;
   /** Local conversation id → its send in progress. */
   sends: Record<string, CloudSendState>;
+  /** Local conversation id → the message of a new task the cloud did not run, until the person decides about it. */
+  offers: Record<string, LocalOffer>;
   followUps: Record<string, Record<string, CloudSendState>>;
   /** Local conversation ids whose original folder is gone. */
   needsFolder: Record<string, true>;
@@ -336,6 +350,9 @@ interface CloudTaskActions {
   /** The computer `deviceId` of the server `serverId` takes remote control now as `remoteControl` says, for each of its conversations. */
   applyRemoteControl: (deviceId: string, remoteControl: NonNullable<CloudConversationState['remoteControl']>, serverId: string | undefined) => void;
   setSend: (localId: string, send: CloudSendState | null) => void;
+  /** What the main process keeps of new tasks: every send with a record, and every offer, takes the place of the earlier ones. */
+  setTaskRecords: (sends: Record<string, CloudSendState>, offers: Record<string, LocalOffer>) => void;
+  setOffer: (localId: string, offer: LocalOffer | null) => void;
   finishFollowUp: (localId: string, messageId: string) => void;
   addWriteBackTurn: (localId: string, turn: CloudWriteBackTurn) => void;
   /** The conversation `localId` shows these write-backs: those of the deleted conversation an undo brought back as it. */
@@ -376,6 +393,7 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
       savingSettings: {},
       contextUsage: {},
       sends: {},
+      offers: {},
       followUps: {},
       needsFolder: {},
       resultFiles: {},
@@ -479,7 +497,7 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
         return {
           links: without(state.links), writeBackTurns: without(state.writeBackTurns),
           needsFolder: without(state.needsFolder), resultFiles: without(state.resultFiles),
-          sends: without(state.sends), uploadRequests: without(state.uploadRequests), followUps: without(state.followUps),
+          sends: without(state.sends), offers: without(state.offers), uploadRequests: without(state.uploadRequests), followUps: without(state.followUps),
         };
       }),
 
@@ -541,6 +559,16 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
         if (send === null) delete next[localId];
         else next[localId] = send;
         return { sends: next };
+      }),
+      setTaskRecords: (sends, offers) => set((state) => ({
+        offers,
+        sends: { ...Object.fromEntries(Object.entries(state.sends).filter(([, send]) => send.opId === undefined)), ...sends },
+      })),
+      setOffer: (localId, offer) => set((state) => {
+        const next = { ...state.offers };
+        if (offer === null) delete next[localId];
+        else next[localId] = offer;
+        return { offers: next };
       }),
       finishFollowUp: (localId, messageId) => set(state => {
         const followUps = { ...state.followUps };

@@ -139,6 +139,17 @@ function sentMessages(page: Page, text: string) {
   return page.getByRole('main').getByRole('paragraph').filter({ hasText: new RegExp(`^${text}$`) });
 }
 
+/** Under a new task's message while the server cannot be reached and has heard nothing of it. */
+const WAITS_FOR_SERVER = '还没连上服务器，连上后会自动发送。';
+
+/** Starts a new task in the cloud and waits for its end. */
+async function runTaskInCloud(page: Page, text: string): Promise<void> {
+  await startNewTask(page);
+  await chooseRunLocation(page, '云端');
+  await sendMessage(page, text);
+  await cloudTaskFinished(server!, text);
+}
+
 /** The files of every task folder on the server. */
 function serverTaskFiles(): string[] {
   const base = path.join(server!.dataDir, 'workspaces');
@@ -264,57 +275,62 @@ test.describe('S3 在云端开始任务', () => {
     await cloudTaskFinished(server!, '写一份结果');
   });
 
-  test('S3 a failed send offers retry and local execution under the message', async () => {
+  test('S3 Given the server is not online and Abu is closed after a send, When both are back, Then the task goes to the cloud by itself, once, with its folder', async () => {
     const page = await prepare();
+    const folder = makeFolder(dataRoot!.rootDir, '周报资料', { '本周.md': '周一到周五的记录\n' });
     await chooseRunLocation(page, '云端');
+    await chooseComposerFolder(app!, page, folder);
     await server!.stop();
-    await sendMessage(page, '写一份结果');
+    await sendMessage(page, '整理周报');
 
     const status = page.locator('[data-chat-scroll-content]');
-    await expect(status.getByText('发送失败')).toBeVisible({ timeout: TASK_TIMEOUT });
-    await expect(status.getByRole('button', { name: '重试', exact: true })).toBeVisible();
+    await expect(status.getByText(WAITS_FOR_SERVER)).toBeVisible({ timeout: TASK_TIMEOUT });
     await expect(status.getByRole('button', { name: '改用这台电脑', exact: true })).toBeVisible();
     // What he typed stays in the conversation.
-    await expect(sentMessages(page, '写一份结果')).toHaveCount(1);
-    await saveEvidence(page, 's3-upload-failed');
+    await expect(sentMessages(page, '整理周报')).toHaveCount(1);
+    await saveEvidence(page, 's3-waits-for-server');
+
+    await closeAbuElectron(app!);
+    app = undefined;
+    const reopened = await openAbu(dataRoot!);
+    app = reopened.app;
+    const next = reopened.page;
+    const showSidebar = next.getByRole('button', { name: /^显示侧栏/ });
+    if (await showSidebar.isVisible()) await showSidebar.click();
+    await next.locator('[data-conversation-row]').filter({ hasText: '整理周报' }).first().click();
+    await expect(sentMessages(next, '整理周报')).toHaveCount(1);
+    await expect(next.getByText(WAITS_FOR_SERVER)).toBeVisible({ timeout: TASK_TIMEOUT });
 
     await server!.start();
-    await eventually(() => server!.abu('devices', 'list').includes('在线'), 'the desktop reconnects to the restarted server', TASK_TIMEOUT);
-    // The server lists the computer once its connection is open, a moment before the computer
-    // has finished connecting on its side. A retry in that moment fails with the same reason,
-    // and the person presses it again. Once connected, the computer also goes on by itself with
-    // a send it had prepared, and the button leaves with the failure.
-    const created = () => server!.query<{ count: number }>(`SELECT COUNT(*) AS count FROM conversations WHERE title LIKE '写一份结果%'`)[0]!.count > 0;
-    const retry = status.getByRole('button', { name: '重试', exact: true });
-    for (let pressed = 1; !created(); pressed++) {
-      if (pressed > 3) throw new Error('Retry did not send the task after 3 presses');
-      // A send under way keeps the button busy, and takes it away once the task is on the server.
-      await expect.poll(async () => created() || await retry.and(page.locator(':not([aria-disabled="true"])')).count() > 0,
-        { timeout: TASK_TIMEOUT }).toBe(true);
-      if (created()) break;
-      await retry.click({ timeout: 10_000 }).catch((error: unknown) => { if (!created()) throw error; });
-      const deadline = Date.now() + 10_000;
-      while (!created() && Date.now() < deadline) await page.waitForTimeout(250);
-    }
-    // One task, whoever sent it.
-    expect(server!.query<{ count: number }>(`SELECT COUNT(*) AS count FROM conversations WHERE title LIKE '写一份结果%'`)[0]!.count).toBe(1);
-    await cloudTaskFinished(server!, '写一份结果');
-    await expect(status.getByText('发送失败')).toHaveCount(0);
-    await expect(page.getByTestId('conversation-location-badge')).toHaveText('云端');
+    await cloudTaskFinished(server!, '整理周报');
+    expect(serverTaskFiles().some((file) => file.endsWith('本周.md'))).toBe(true);
+    expect(server!.query<{ count: number }>('SELECT COUNT(*) AS count FROM conversations')[0]!.count).toBe(1);
+    await expect(next.getByText(WAITS_FOR_SERVER)).toHaveCount(0);
+    await expect(next.getByTestId('conversation-location-badge')).toHaveText('云端', { timeout: TASK_TIMEOUT });
+    await expect(sentMessages(next, '整理周报')).toHaveCount(1);
   });
 
-  test('S3 Given the upload failed, When 「改用这台电脑」 is pressed, Then the same message runs on this computer', async () => {
+  test('S3 Given the server is not online, When 「改用这台电脑」 is pressed, Then the same message runs on this computer', async () => {
     const page = await prepare();
     await chooseRunLocation(page, '云端');
     await server!.stop();
     await sendMessage(page, '在这台电脑上做');
     const status = page.locator('[data-chat-scroll-content]');
-    await expect(status.getByText('发送失败')).toBeVisible({ timeout: TASK_TIMEOUT });
+    await expect(status.getByText(WAITS_FOR_SERVER)).toBeVisible({ timeout: TASK_TIMEOUT });
 
     await status.getByRole('button', { name: '改用这台电脑', exact: true }).click();
     await expect(page.getByText('在这台电脑上做完了。')).toBeVisible({ timeout: TASK_TIMEOUT });
     await expect(sentMessages(page, '在这台电脑上做')).toHaveCount(1);
     await expect(page.getByTestId('conversation-location-badge')).toHaveText('这台电脑');
+
+    // The server never runs it: it holds the copy it keeps of any conversation of this computer.
+    await server!.start();
+    await eventually(() => server!.abu('devices', 'list').includes('在线'), 'the desktop reconnects to the restarted server', TASK_TIMEOUT);
+    await runTaskInCloud(page, '写一份结果');
+    expect(server!.query('SELECT c.title, c.location FROM runs r JOIN conversations c ON c.id = r.conversation_id'))
+      .toEqual([{ title: expect.stringContaining('写一份结果'), location: 'cloud' }]);
+    expect(server!.query("SELECT title FROM conversations WHERE location = 'cloud'")).toHaveLength(1);
+    expect(server!.query("SELECT message_id FROM inputs i JOIN conversations c ON c.id = i.conversation_id WHERE c.location <> 'cloud'")).toEqual([]);
   });
 
   test('S3 Given no folder is chosen, Then the task runs in an empty folder on the server', async () => {

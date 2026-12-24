@@ -10,6 +10,7 @@ import { CloudRpcError, type CloudClient, type PairedServer } from './client';
 import { uint8ArrayToBase64 } from '@/utils/base64';
 import { invokeCloud } from './bridge';
 import { holdsWritableCopy, listParams, serverConversationId, useHandoffStore } from './handoffStore';
+import { sendsBeingRead } from './localDispatchHandoff';
 import { linkedCloudId, useCloudTaskStore } from '@/stores/cloudTaskStore';
 
 type Mirror = z.output<typeof methods['conversations.mirror']['params']>;
@@ -136,6 +137,7 @@ export async function watchConversationMirrors(client: CloudClient, server: Pair
     if (syncing || signal.aborted) return;
     syncing = true;
     try {
+      await sendsBeingRead();
       while (requested && !signal.aborted) {
         requested = false;
         const { entries } = await loadIndex();

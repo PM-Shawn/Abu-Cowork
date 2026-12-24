@@ -273,7 +273,7 @@ function writtenHere(entry: Pick<ConversationMeta, 'readOnly' | 'importedFrom'> 
  * Undefined when it is in neither; null when the sidebar lists none and the index on disk cannot
  * be read, so the conversation may be on disk.
  */
-async function entryHere(id: string): Promise<Pick<ConversationMeta, 'readOnly' | 'importedFrom'> | null | undefined> {
+export async function entryHere(id: string): Promise<Pick<ConversationMeta, 'readOnly' | 'importedFrom'> | null | undefined> {
   const shown = useChatStore.getState().conversationIndex[id];
   if (shown !== undefined) return shown;
   const { entries } = await loadIndex();

@@ -27,7 +27,7 @@ export function hasTaskFolderGrant(): boolean { return grant !== undefined; }
 
 async function granted(dataDir: string, root: Root, id: string): Promise<void> {
   try { await grant!(dataDir, root, environmentId(id)); } catch (error) {
-    if (error instanceof EnvctlFailure && error.retryable) throw new RetryableRpcFailure(RpcErrorCode.requestConflict, taskFolderConflict);
+    if (error instanceof EnvctlFailure && error.retryable) throw new RetryableRpcFailure(RpcErrorCode.conversationBusy, taskFolderConflict);
     throw error;
   }
 }

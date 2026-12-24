@@ -881,7 +881,7 @@ it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
     expect(readFileSync(join(target.dir, 'cloud-folders/shared/private/data'), 'utf8')).toBe('cloud-folders/shared');
     await key(store);
     setTaskFolderGrant(async () => { throw new EnvctlFailure('Not a directory (os error 20)', true); });
-    await expect(createBackup(store, 'manual')).rejects.toMatchObject({ code: RpcErrorCode.requestConflict });
+    await expect(createBackup(store, 'manual')).rejects.toMatchObject({ code: RpcErrorCode.conversationBusy });
     setTaskFolderGrant(async () => { throw new EnvctlFailure('Permission denied (os error 13)', false); });
     await expect(createBackup(store, 'manual')).rejects.toThrow('Permission denied');
   });

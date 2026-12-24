@@ -30,6 +30,7 @@ export type CloudAction =
   | 'library.snapshot' | 'library.apply' | 'migration.read' | 'migration.save'
   | 'upload.scan' | 'upload.speed' | 'upload.speedTest'
   | 'upload.prepare' | 'upload.renew' | 'upload.list' | 'upload.update' | 'upload.chunk' | 'upload.forget' | 'upload.created'
+  | 'upload.prepareTask' | 'upload.get' | 'upload.attachment'
   | 'writeBack.folder' | 'writeBack.list' | 'writeBack.save' | 'writeBack.forget' | 'writeBack.chooseFolder' | 'writeBack.inspect' | 'writeBack.download'
   | 'writeBack.cached' | 'writeBack.releaseDownload'
   | 'writeBack.place' | 'writeBack.link' | 'writeBack.remove' | 'file.describe' | 'file.send' | 'file.chooseFolder' | 'file.save' | 'file.keep'

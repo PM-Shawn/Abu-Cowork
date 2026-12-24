@@ -4,7 +4,7 @@ import { scriptedServer, type ScriptedReply } from '@/test/cloudLink';
 import { LINE, newOperation, nowOf, uuid } from '@/test/cloudOperations';
 import { operationDesk } from '@/test/operationDesk';
 import { CloudClient } from './client';
-import { ANSWER_WAIT_MS, OperationRound, OPERATION_HANDLERS, RETRY_MS, type OperationEnd, type OperationHandler } from './operationRounds';
+import { ANSWER_WAIT_MS, OperationRound, releaseUpload, RETRY_MS, type OperationEnd, type OperationHandler } from './operationRounds';
 import type { NewOperation, OperationKind } from './operations';
 
 const SERVER = { serverId: LINE.serverId, deviceId: LINE.deviceId, serverName: 'Office', serverEndpointId: 'endpoint' };
@@ -36,11 +36,11 @@ function setUp() {
     async settle(end) {
       if (interrupted) return new Promise(() => {});
       ends.push(end);
-      return following.splice(0);
+      return { open: following.splice(0) };
     },
   };
   const kinds: OperationKind[] = ['stopTask', 'followUp', 'revoke', 'deleteConversation'];
-  const handlers = { ...OPERATION_HANDLERS, ...Object.fromEntries(kinds.map(kind => [kind, own])) };
+  const handlers = { releaseUpload, ...Object.fromEntries(kinds.map(kind => [kind, own])) };
   return {
     desk, server, ends, following,
     /** While true, the application closes before the computer's own part of an answer. */
@@ -243,7 +243,7 @@ describe('taking the records of this computer to their end', () => {
       expect(t.desk.list()).toMatchObject([{ state: 'concluded', outcome: { now: { seq: 9 } } }]);
       t.server.drop();
       await settle();
-      t.desk.restart();
+      await t.desk.restart();
       t.interrupt(false);
       t.server.answerWith(() => ({ result: { ...found, now: nowOf({ seq: 12 }) } }));
       await (await t.connect()).refresh();

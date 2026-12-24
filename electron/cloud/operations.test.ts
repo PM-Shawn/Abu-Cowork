@@ -6,6 +6,7 @@ import { attachmentsDigestSource, packageDigestSource, type ConversationNow } fr
 import type { Operation, OperationChange, SendResult, StepResult } from '../../src/core/cloud/operations';
 import { LINE, newOperation, nowOf, PACKAGE, uuid } from '../../src/test/cloudOperations';
 import { createCloudHost } from './linkHost.cjs';
+import { createPickedLocations } from './pickedLocations.cjs';
 
 const scratch = path.join(process.cwd(), '.agent', 'cloud-operation-tests');
 const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
@@ -44,7 +45,10 @@ type Window = { isDestroyed(): boolean };
 function computer(dataDir: string) {
   let next: Connection;
   const native = { LinkEndpoint: { bind: async () => ({ connect: async () => next.link, close: async () => {} }) } };
-  const host = createCloudHost({ dataDir, native, appVersion: '1.0.0', secrets: { get: () => Buffer.alloc(32).toString('base64') } } as never);
+  const host = createCloudHost({
+    dataDir, appDataDir: dataDir, native, appVersion: '1.0.0', picked: createPickedLocations(dataDir),
+    secrets: { get: () => Buffer.alloc(32).toString('base64') },
+  } as never);
   const window: Window = { isDestroyed: () => false };
   const act = <T,>(action: string, request: object = {}, sender: Window = window) => host.dispatch(action, request, sender) as Promise<T>;
   const lineOf = (id: number, method: string, params: object, dataEpoch?: string) =>
@@ -323,6 +327,73 @@ describe('what this computer asks of the server', () => {
       expect(await main.finish(revoke, [newOperation('followUp', 3)])).toEqual({ done: true, record: null });
       expect(await main.list()).toMatchObject([{ opId: uuid(103), state: 'prepared' }]);
       expect(link.written).toEqual([]);
+    });
+  });
+
+  describe('a new task', () => {
+    const local = { conversationId: 'here', content: 'Hello', timestamp: 1, text: 'Hello', imagePaths: [], filePaths: [], folderPath: null };
+    const task = (n: number) => {
+      const operation = newOperation('createTask', n, { local });
+      return { ...operation, params: { ...operation.params, workspace: { kind: 'empty' } } };
+    };
+    const revokeOf = (op: Operation, n: number) => {
+      const revoke = newOperation('revoke', n, { targetOpId: op.opId, then: 'runHere' });
+      return { ...revoke, params: {
+        ...revoke.params, conversationId: op.subject, messageId: op.params.messageId, sourceKind: 'create', sourceRequestId: op.params.clientRequestId,
+      } };
+    };
+
+    it('is created by its record alone', async () => {
+      const [op] = await main.open(task(1));
+      const link = await main.connect();
+      const line = `${JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'tasks.create', dataEpoch: LINE.dataEpoch, params: op.params })}\n`;
+      await expect(main.act('link.send', { linkId: link.linkId, line })).rejects.toMatchObject({ code: 'invalid' });
+      expect(link.written).toEqual([]);
+      expect(await main.get(op.opId)).toMatchObject({ state: 'prepared' });
+    });
+
+    it('is offered to this computer once taken back, after a restart as well, until it is answered', async () => {
+      const [op] = await main.open(task(1));
+      const link = await main.connect();
+      sent(await link.send(op));
+      const [revoke] = await main.open(revokeOf(op, 2));
+      const answer = done(await main.advance(sent(await link.send(revoke)), accepted({ answer: { input: 'neverReceived' } })));
+      expect(await main.act('operations.offers')).toEqual([]);
+      expect(await main.act('operations.finish', { opId: answer.opId, version: answer.version, offer: true })).toMatchObject({ done: true });
+      expect(await main.list()).toEqual([]);
+      await restart();
+      const offered = { opId: op.opId, messageId: op.params.messageId, task: local };
+      expect(await main.act('operations.offers')).toEqual([offered]);
+      expect(await main.act('operations.closeOffer', { opId: op.opId })).toBe(true);
+      expect(await main.act('operations.closeOffer', { opId: op.opId })).toBe(false);
+      expect(await main.act('operations.offers')).toEqual([]);
+    });
+
+    it('offers nothing of a record that holds no message', async () => {
+      const [op] = await main.open(newOperation('stopTask', 1));
+      const link = await main.connect();
+      const concluded = done(await main.advance(sent(await link.send(op)), accepted()));
+      await expect(main.act('operations.finish', { opId: concluded.opId, version: concluded.version, offer: true })).rejects.toThrow('No message of a new task');
+      expect(await main.get(op.opId)).toEqual(concluded);
+    });
+
+    it('has its files listed while its record is there, and its copies deleted with it', async () => {
+      const folder = path.join(dataDir, 'Desktop');
+      await fs.mkdir(folder);
+      await fs.writeFile(path.join(folder, 'table.txt'), 'a,b');
+      const { local: kept, ...operation } = task(1);
+      const { attachmentsDigest: _digest, origin: _origin, ...params } = operation.params;
+      const [op] = await main.act<Operation[]>('upload.prepareTask', {
+        serverId: LINE.serverId, root: null, attachments: [{ source: path.join(folder, 'table.txt'), name: 'table.txt' }],
+        operation: { ...operation, params: { ...params, workspace: { kind: 'upload' } }, local: { ...kept!, filePaths: [path.join(folder, 'table.txt')] } },
+      });
+      expect(await main.act('operations.files', { opId: op.opId })).toMatchObject({ opId: op.opId });
+      const copies = path.join(dataDir, 'cloud-attachments');
+      expect(await fs.readdir(copies)).toHaveLength(1);
+      await main.finish((await main.open(revokeOf(op, 2)))[0]);
+      expect(await main.list()).toEqual([]);
+      expect(await main.act('operations.files', { opId: op.opId })).toBeNull();
+      expect(await fs.readdir(copies)).toEqual([]);
     });
   });
 

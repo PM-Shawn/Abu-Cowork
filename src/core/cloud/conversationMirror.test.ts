@@ -5,6 +5,7 @@ import { CloudRpcError, type CloudClient } from './client';
 import { RpcErrorCode } from '@abu/protocol';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { useHandoffStore } from './handoffStore';
+import { holdUntilSendsRead } from './localDispatchHandoff';
 
 it('keeps the first connection time separate for distinct server and device identities', () => {
   vi.useFakeTimers({ toFake: ['Date'] });
@@ -102,6 +103,35 @@ it('leaves cloud tasks out and syncs a task moved back under the id the server g
     controller.abort();
     useCloudTaskStore.setState({ links: {}, sends: {}, uploadRequests: {} });
     useHandoffStore.setState({ serverConversations: {} });
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  }
+});
+
+it('keeps a conversation out of the mirror whose unfinished send is read after a start', async () => {
+  const server = { serverId: 'server', deviceId: 'office', serverEndpointId: 'paired', serverName: 'Office' };
+  using _index = vi.spyOn(storage, 'loadIndex').mockResolvedValue({ version: 1, entries: {
+    sending: { id: 'sending', title: 'sending', createdAt: 101, updatedAt: 101, messageCount: 0 },
+  } });
+  const controller = new AbortController();
+  const call = vi.fn(async (method: string) => (method === 'conversations.list' ? { items: [] } : { ok: true }));
+  vi.stubGlobal('__ABU_SHELL__', { cloud: async () => ({ ok: true, value: null }) });
+  vi.useFakeTimers({ toFake: ['Date'] });
+  try {
+    vi.setSystemTime(100);
+    recordFirstConnection(server);
+    const { promise, resolve } = Promise.withResolvers<void>();
+    holdUntilSendsRead(promise);
+    const watching = watchConversationMirrors({ call } as unknown as CloudClient, server, controller.signal);
+    useCloudTaskStore.setState({ sends: { sending: { phase: 'preparing', sentBytes: 0, totalBytes: 0,
+      request: { task: { message: 'm', permissionMode: 'smart', model: { providerId: 'p', modelId: 'm' } }, localFolderPath: null, attachments: [], messageId: 'm' } } } });
+    expect(call).not.toHaveBeenCalled();
+    resolve();
+    await watching;
+    expect(call.mock.calls.map(([method]) => method)).not.toContain('conversations.mirror');
+  } finally {
+    controller.abort();
+    useCloudTaskStore.setState({ sends: {} });
     vi.unstubAllGlobals();
     vi.useRealTimers();
   }

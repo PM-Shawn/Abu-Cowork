@@ -89,6 +89,7 @@ import { useCloudConversationId, useIsCloudConversation } from '@/hooks/useConve
 import { useServedTeam } from '@/hooks/useServedTeam';
 import { BUSY } from '@/components/ds/styles';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
+import { stopSend } from '@/core/cloud/cloudSend';
 import { abandonCloudSend } from '@/core/cloud/cloudTaskRuntime';
 import PromoteToProjectHint from '@/components/chat/PromoteToProjectHint';
 import PermissionModeChip from '@/components/chat/PermissionModeChip';
@@ -1443,7 +1444,8 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
 
   const handleStop = useCallback(() => {
     if (preparing && activeConvId && !useCloudTaskStore.getState().links[activeConvId]) {
-      void abandonCloudSend(cloud, activeConvId);
+      if (useCloudTaskStore.getState().sends[activeConvId]?.record) void abandonCloudSend(cloud, activeConvId);
+      else void stopSend(activeConvId);
       return;
     }
     if (activeConvIsCloud || activeConv?.readOnly) return;

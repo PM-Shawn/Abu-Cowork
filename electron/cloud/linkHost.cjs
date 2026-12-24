@@ -368,6 +368,7 @@ function createCloudHost(options) {
   let transfers;
   let transferRecords;
   let copies;
+  let attachmentCopies;
   let names;
   let publisher;
   let recovered = false;
@@ -379,6 +380,9 @@ function createCloudHost(options) {
   }
   function temporaryNames() {
     return names ??= require('./temporaryNames.cjs').createTemporaryNames(uploadRecords());
+  }
+  function copiesOfAttachments() {
+    return attachmentCopies ??= require('./attachmentCopies.cjs').createAttachmentCopies(dataDir, () => uploadRecords().attachmentFolders());
   }
   function publication() {
     if (!publisher) {
@@ -412,6 +416,7 @@ function createCloudHost(options) {
         pairedServerId: () => readServer()?.serverId ?? null,
         chooseFolder,
         copies: writeBackCopies(),
+        copiesOfAttachments: copiesOfAttachments(),
         picked: options.picked,
         platform: options.platform,
         onScanProgress: options.onScanProgress,
@@ -450,6 +455,7 @@ function createCloudHost(options) {
     if (recovered) return;
     const records = uploadRecords();
     if (records.removals().length > 0 || records.temporaryNames().length > 0) await transferHost().recoverLeftovers();
+    await copiesOfAttachments().dropUnused();
     recovered = true;
   }
 
@@ -550,8 +556,15 @@ function createCloudHost(options) {
         });
         return result;
       }
+      case 'operations.finish': {
+        const result = uploadRecords().operations.dispatch(action, request, sender);
+        if (result.done) await copiesOfAttachments().dropUnused();
+        return result;
+      }
       case 'link.send': {
         const message = controlMessage(request.line);
+        // A task that names its conversation is created by its record alone (`operations.send`).
+        if (message.method === 'tasks.create' && message.params.conversationId !== undefined) throw hostError('invalid', 'Only a record creates this task');
         const allowed = 'method' in message
           ? message.method !== 'event' && !message.method.startsWith('pair.')
           : typeof message.id === 'string' && /^device-[1-9][0-9]*$/.test(message.id);

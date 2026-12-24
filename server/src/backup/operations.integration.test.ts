@@ -250,7 +250,7 @@ it('refuses a backup while a task changes a folder the backup opens, and makes i
   const link = await connected(store, device);
   try {
     link.send('backup.create', { clientRequestId: requestId });
-    expect(await link.read()).toMatchObject({ error: { code: RpcErrorCode.requestConflict } });
+    expect(await link.read()).toMatchObject({ error: { code: RpcErrorCode.conversationBusy } });
     taskChanging = false;
     link.send('backup.create', { clientRequestId: requestId });
     expect(methods['backup.create'].result.parse((await link.read()).result)).toMatchObject({ kind: 'backup' });

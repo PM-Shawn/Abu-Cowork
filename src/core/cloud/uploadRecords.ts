@@ -63,6 +63,8 @@ export const uploadRecordSchema = z.strictObject({
   kind: z.literal('upload'),
   /** The `uploads.begin` request; it names the record. */
   clientRequestId: requestId,
+  /** The record of `operations.ts` whose files these are; it alone sends and ends them. */
+  opId: z.uuidv4().optional(),
   serverId: z.string().min(1),
   /** The folder of this computer the task works in; null for a task that has only attachments or none. */
   scan: folderScanSchema.nullable(),

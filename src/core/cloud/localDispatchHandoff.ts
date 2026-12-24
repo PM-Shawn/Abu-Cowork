@@ -13,6 +13,19 @@ export function isCloudSendUnfinished(id: string, { sends, uploadRequests } = us
   return Boolean(sends[id] || uploadRequests[id]);
 }
 
+let reading: Promise<unknown> | undefined;
+
+/** Until `read` has ended, this window does not know which conversations have an unfinished send. */
+export function holdUntilSendsRead(read: Promise<unknown>): void {
+  const settled = Promise.allSettled([read]).then(() => {
+    if (reading === settled) reading = undefined;
+  });
+  reading = settled;
+}
+
+/** The first read of the unfinished sends after a start; undefined once it has ended. */
+export const sendsBeingRead = (): Promise<unknown> | undefined => reading;
+
 export function locallyWritable(id: string, conversation?: { readOnly?: boolean }, index?: { readOnly?: boolean }): boolean {
   return !isConversationHandoffActive(id) && !isCloudSendUnfinished(id) && !conversation?.readOnly && !index?.readOnly;
 }

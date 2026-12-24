@@ -108,10 +108,7 @@ function createUploadRecords(dataDir, now = Date.now) {
 
   const decode = (row) => transferRecordSchema.parse(JSON.parse(row.body));
 
-  return {
-    pending: pendingActions(db, decode),
-    /** What the server has been asked and has not finished (`operations.cjs`). */
-    operations: createOperations(db, now),
+  const records = {
     /** Writes the record whole; it replaces the one with the same kind and request. */
     put(value) {
       const record = transferRecordSchema.parse(value);
@@ -191,9 +188,20 @@ function createUploadRecords(dataDir, now = Date.now) {
     forgetTemporaryName(temporary) {
       db.prepare('DELETE FROM temporary_names WHERE temporary = ?').run(temporary);
     },
+    /** The folders under which the copies of attachments are kept (`attachmentCopies.cjs`). */
+    attachmentFolders() {
+      return new Set(db.prepare("SELECT body FROM records WHERE kind = 'upload'").all().map(decode)
+        .map(({ opId, clientRequestId }) => opId ?? clientRequestId));
+    },
     close() {
       db.close();
     },
+  };
+  return {
+    ...records,
+    pending: pendingActions(db, decode),
+    /** What the server has been asked and has not finished (`operations.cjs`). */
+    operations: createOperations(db, now, records),
   };
 }
 

@@ -91,6 +91,28 @@ const outcome = z.strictObject({ accepted: z.boolean(), answer: z.json(), now: c
 /** What the computer does once a revoke has its answer. */
 const then = z.enum(['runHere', 'replace', 'return', 'dropLocal', 'none']);
 
+/**
+ * What this computer shows of a task it asks for, and what it needs to run the message itself or
+ * to ask again. None of it goes to the server.
+ */
+const localTask = z.strictObject({
+  conversationId: id,
+  /** The message as the conversation holds it. */
+  content: z.json(),
+  timestamp: uint,
+  /** The words of the person, without the lines that name the attachments. */
+  text: z.string(),
+  goalObjective: z.string().min(1).optional(),
+  imagePaths: z.array(id),
+  filePaths: z.array(id),
+  folderPath: id.nullable(),
+});
+export type LocalTask = z.infer<typeof localTask>;
+
+/** A message of a new task the cloud does not run: this computer runs it once the person says so. */
+export const localOffer = z.strictObject({ opId: z.uuidv4(), messageId: id, task: localTask });
+export type LocalOffer = z.infer<typeof localOffer>;
+
 export const operation = z.strictObject({
   opId: z.uuidv4(),
   /** The order in which the records were made. */
@@ -117,6 +139,7 @@ export const operation = z.strictObject({
   publishedAt: uint.optional(),
   problem: problem.optional(),
   outcome: outcome.optional(),
+  local: localTask.optional(),
 });
 export type Operation = z.infer<typeof operation>;
 
@@ -124,7 +147,7 @@ const newOperation = z.strictObject({
   opId: z.uuidv4(), kind: operationKind, line, method: id, params: jsonObject,
   /** The record has files to send first: into an upload begun with `key`, or into its cloud folder. */
   upload: z.strictObject({ key: z.uuidv4().optional() }).optional(),
-  targetOpId: z.uuidv4().optional(), then: then.optional(),
+  targetOpId: z.uuidv4().optional(), then: then.optional(), local: localTask.optional(),
 });
 export type NewOperation = z.infer<typeof newOperation>;
 
@@ -148,7 +171,12 @@ export const operationRequests = {
   'operations.newUpload': step,
   'operations.packed': step.extend({ params: jsonObject, package: jsonObject }),
   'operations.package': z.strictObject({ opId: z.uuidv4() }),
-  'operations.finish': step.extend({ open: z.array(newOperation).optional() }),
+  /** The upload row with the files of the record; null without files, and once the record is closed. */
+  'operations.files': z.strictObject({ opId: z.uuidv4() }),
+  /** `offer`: the message of the new task is kept for a run on this computer. */
+  'operations.finish': step.extend({ open: z.array(newOperation).optional(), offer: z.boolean().optional() }),
+  'operations.offers': z.strictObject({}),
+  'operations.closeOffer': z.strictObject({ opId: z.uuidv4() }),
 };
 
 /**
@@ -197,6 +225,7 @@ export function openedOperation(value: NewOperation, position: number, completeR
   if (!(rules.methods as readonly string[]).includes(method)) throw new Error(`A record of ${kind} does not ask for ${method}`);
   for (const name of rules.required) if (rest.params[name] === undefined) throw new Error(`A record of ${kind} names ${name}`);
   if (upload && !rules.changes.some(([event]) => event === 'publish')) throw new Error(`A record of ${kind} has no files`);
+  if (rest.local && kind !== 'createTask') throw new Error(`A record of ${kind} keeps no message of a new task`);
   if (kind === 'toCloud') {
     // The rest of its parameters comes with the package.
     z.strictObject({ conversationId: id, clientRequestId: z.uuidv4() }).parse(rest.params);
@@ -356,6 +385,19 @@ export function packedOperation(op: Operation, params: Operation['params'], valu
 /** The request that lets the server drop what `op` uploaded. */
 export function releaseOf(op: Operation, opId: string): NewOperation {
   return { opId, kind: 'releaseUpload', line: op.line, method: 'uploads.release', params: { beginRequestId: op.upload!.key! } };
+}
+
+/** The name the main process keeps the files of a record under. */
+export const filesKey = (op: Pick<Operation, 'opId' | 'upload'>) => op.upload?.key ?? op.opId;
+
+/** Whether the task of `op` is on the server, as its answer or that of the revoke says. */
+export function taskIsThere(op: Operation, revoke: Operation | undefined): boolean {
+  if (op.kind !== 'createTask') return false;
+  const said = (revoke ?? op).outcome;
+  if (!said?.accepted || said.now?.deleted) return false;
+  if (!revoke) return true;
+  const answer = said.answer as { input?: string; conversation?: string };
+  return answer.input === 'committed' && answer.conversation === 'kept';
 }
 
 /** Whether the server has no use for what the record uploaded, as its answer or that of the revoke says. */

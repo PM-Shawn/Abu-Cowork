@@ -192,13 +192,13 @@ test('U2 compares the reply, queue, stop, resume, failure and reconnect with thi
     };
     const failure = await fail('这台电脑');
     expect(await fail('云端')).toEqual(withoutRedo(failure));
-    // A message that never reached the server: Retry waits for the server, this computer can take it over.
+    // A message that never reached the server goes there by itself later, and this computer can take it over.
     await startNewTask(page);
     await chooseRunLocation(page, '云端');
     await server.stop();
     await sendMessage(page, '模拟失败');
-    await expect(transcript.getByText('服务器没有在线')).toBeVisible({ timeout });
-    await expect(transcript.getByRole('button', { name: '重试', exact: true })).toBeDisabled();
+    await expect(transcript.getByText('还没连上服务器，连上后会自动发送。')).toBeVisible({ timeout });
+    await expect(transcript.getByRole('button', { name: '重试', exact: true })).toHaveCount(0);
     const here = transcript.getByRole('button', { name: '改用这台电脑', exact: true });
     await expect(here).toBeEnabled();
     await here.click();

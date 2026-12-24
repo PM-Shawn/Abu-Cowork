@@ -195,7 +195,7 @@ import { AgentLoopDispatchError, wrapAgentLoopDispatchError } from './agentLoopD
 import { isPayloadTooLargeError } from '../ipc/payloadTooLarge';
 import { paramsBuildDisplayMessage } from './paramsBuildFailure';
 import { waitForConversationStarts } from './conversationStartHold';
-import { isConversationHandoffActive, locallyWritable, trackLocalDispatch } from '@/core/cloud/localDispatchHandoff';
+import { isConversationHandoffActive, locallyWritable, sendsBeingRead, trackLocalDispatch } from '@/core/cloud/localDispatchHandoff';
 import { recordFileVersion, recordedFileVersion, type FileVersion } from '../tools/fileReadRecords';
 import { imSenderInAllowlistOf } from '../permissions/imSenderTrust';
 import {
@@ -3556,6 +3556,7 @@ async function runSingleAgentLoopDispatchedWithOwnership(
   // run. Every other dispatch waits here first, so the guard below reads the
   // conversation as it is once the redo's run is registered (or has stopped).
   await waitForConversationStarts(conversationId, options?.startHold);
+  if (sendsBeingRead()) await sendsBeingRead();
   const reader = getConversationReader();
   const entryConversation = reader.getConversation(conversationId);
   if (!locallyWritable(conversationId, entryConversation, reader.getIndexEntry(conversationId))) {

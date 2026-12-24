@@ -1,0 +1,217 @@
+import { createHash } from 'node:crypto';
+import * as fs from 'node:fs/promises';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { attachmentsDigestSource, manifestDigestSource } from '../../protocol/src/index.ts';
+import type { NewOperation, Operation, StepResult } from '../../src/core/cloud/operations';
+import type { UploadRecord } from '../../src/core/cloud/uploadRecords';
+import { LINE, newOperation, nowOf, uuid } from '../../src/test/cloudOperations';
+import { createAttachmentCopies } from './attachmentCopies.cjs';
+import { createPickedLocations } from './pickedLocations.cjs';
+import { createTemporaryNames } from './temporaryNames.cjs';
+import { createTransferHost } from './transfer.cjs';
+import { createUploadRecords } from './uploadRecords.cjs';
+import { createWriteBackCopies } from './writeBackCopies.cjs';
+
+const scratch = path.join(process.cwd(), '.agent', 'cloud-task-files-tests');
+const server = { serverId: LINE.serverId, deviceId: LINE.deviceId, serverEndpointId: 'endpoint', serverName: 'Office' };
+const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
+const noWrites = { select: async () => { throw new Error('No write expected'); } };
+
+describe('the files of a new task', () => {
+  let home: string;
+  let dataDir: string;
+  let folder: string;
+  let picture: string;
+  let records: ReturnType<typeof createUploadRecords>;
+  let host: ReturnType<typeof createTransferHost>;
+  let copies: ReturnType<typeof createAttachmentCopies>;
+  const window = {};
+
+  function start() {
+    records = createUploadRecords(dataDir);
+    copies = createAttachmentCopies(dataDir, () => records.attachmentFolders());
+    const picked = createPickedLocations(dataDir);
+    host = createTransferHost({
+      dataDir, records, publisher: noWrites, copiesOfAttachments: copies,
+      openBulk: async () => { throw new Error('No connection expected'); },
+      pairedServerId: () => server.serverId,
+      chooseFolder: async () => { throw new Error('No dialog expected'); },
+      copies: createWriteBackCopies({
+        appDataDir: dataDir, publisher: noWrites, temporaryNames: createTemporaryNames(records), picked,
+        trash: async () => { throw new Error('No undo expected'); },
+      }),
+      picked,
+    });
+  }
+
+  beforeEach(async () => {
+    await fs.mkdir(scratch, { recursive: true });
+    home = await fs.realpath(await fs.mkdtemp(path.join(scratch, 'task-')));
+    dataDir = path.join(home, 'app');
+    folder = path.join(home, 'Quarterly report');
+    picture = path.join(home, 'chart.png');
+    await fs.mkdir(folder);
+    await fs.writeFile(path.join(folder, 'notes.txt'), 'numbers');
+    await fs.writeFile(picture, 'pixels');
+    start();
+  });
+
+  afterEach(async () => {
+    await host.dispose();
+    records.close();
+    await fs.rm(home, { recursive: true, force: true });
+  });
+
+  /** A task as the window asks for it: without what only the files tell. */
+  function task(workspace: object, n = 1): NewOperation {
+    const op = newOperation('createTask', n, { conversation: `notes-${n}` });
+    const { attachmentsDigest: _digest, origin: _origin, ...params } = op.params;
+    return { ...op, params: { ...params, workspace } as NewOperation['params'] };
+  }
+  const prepare = (operation: NewOperation, root: string | null, sources: string[] = [], then: NewOperation[] = []) =>
+    host.dispatch('upload.prepareTask', {
+      operation, then, root, attachments: sources.map(source => ({ source, name: path.basename(source) })),
+    }, server) as Promise<Operation[]>;
+  const act = <T,>(action: string, request: object = {}) => records.operations.dispatch(action, request, window) as T;
+  const filesOf = (op: Operation): UploadRecord | null => records.get('upload', op.upload?.key ?? op.opId);
+  const send = (op: Operation, method: string, params: object): Operation => {
+    act('operations.lease', { opId: op.opId });
+    const result = records.operations.markSent({ opId: op.opId, version: op.version, linkId: 1 }, { method, params, dataEpoch: LINE.dataEpoch }, {
+      sender: window, server, reads: { dataEpoch: () => LINE.dataEpoch, version: () => undefined },
+    });
+    expect(result).toMatchObject({ sent: true });
+    return result.record;
+  };
+  const step = (action: string, op: Operation, more: object = {}): Operation => {
+    const { done, record } = act<StepResult>(action, { opId: op.opId, version: op.version, ...more });
+    expect(done).toBe(true);
+    return record!;
+  };
+  /** The task with its folder on the server and its request written. */
+  function asked(op: Operation, uploadId = 'upload-1'): Operation {
+    const kept = filesOf(op)!;
+    const files = [...(kept.scan?.files ?? []), ...(kept.attachments?.files ?? [])]
+      .map(({ localPath: _local, dev: _dev, ino: _ino, ...file }) => file);
+    let now = send(op, 'uploads.begin', { files, clientRequestId: op.upload!.key });
+    now = step('operations.uploadBegun', now, { uploadId });
+    now = step('operations.advance', now, { change: { event: 'uploadDone' } });
+    return send(now, 'tasks.create', { ...now.params, workspace: { ...(now.params.workspace as object), uploadId } });
+  }
+
+  it('opens the record with its folder and attachments, and the digests the server will compute', async () => {
+    const [op] = await prepare(task({ kind: 'upload' }), folder, [picture]);
+    const kept = filesOf(op)!;
+    const files = [...kept.scan!.files, ...kept.attachments!.files];
+    expect(files.map(file => file.path).sort()).toEqual(['.abu-attachments/chart.png', 'notes.txt']);
+    expect(op).toMatchObject({
+      state: 'prepared', upload: { key: kept.clientRequestId, done: false },
+      params: {
+        origin: { deviceId: LINE.deviceId, path: kept.scan!.root },
+        workspace: { kind: 'upload', manifestDigest: sha256(manifestDigestSource(files)) },
+        attachmentsDigest: sha256(attachmentsDigestSource([{ name: 'chart.png', size: 6, sha256: sha256('pixels') }])),
+      },
+    });
+    expect(kept).toMatchObject({ opId: op.opId, attachments: { root: copies.root(op.opId) } });
+    // Only its record sends these files.
+    expect(await host.dispatch('upload.list', {}, server)).toEqual([]);
+    expect(await host.dispatch('upload.get', { clientRequestId: op.upload!.key }, server)).toEqual(kept);
+  });
+
+  it('puts the attachments of a task in a cloud folder into the folder of its message', async () => {
+    const [op] = await prepare(task({ kind: 'cloudFolder', cloudFolderId: 'shared' }), null, [picture]);
+    const file = { name: 'chart.png', size: 6, sha256: sha256('pixels') };
+    expect(op).toMatchObject({ upload: { done: false }, params: { attachmentsDigest: sha256(attachmentsDigestSource([file])) } });
+    expect(op.upload).not.toHaveProperty('key');
+    // The person may change or delete the picture after sending.
+    await fs.rm(picture);
+    const attachment = { clientRequestId: op.opId, path: '.abu-attachments/P/chart.png' };
+    expect(await host.dispatch('upload.attachment', attachment, server)).toMatchObject({ ...file, token: expect.any(String) });
+    await expect(host.dispatch('upload.attachment', { ...attachment, path: '../../server.json' }, server)).rejects.toMatchObject({ code: 'invalid' });
+  });
+
+  it('keeps no files for a task that sends none', async () => {
+    const [op] = await prepare(task({ kind: 'empty' }), null);
+    expect(op.upload).toBeUndefined();
+    expect(op.params).toMatchObject({ origin: { deviceId: LINE.deviceId }, attachmentsDigest: sha256(attachmentsDigestSource([])) });
+    expect(filesOf(op)).toBeNull();
+  });
+
+  it('opens nothing and keeps no copy when the files cannot be read or the task belongs elsewhere', async () => {
+    await expect(prepare(task({ kind: 'upload' }), folder, [picture, path.join(home, 'gone.png')])).rejects.toMatchObject({ code: 'ENOENT' });
+    await expect(prepare(task({ kind: 'empty' }), folder)).rejects.toMatchObject({ code: 'invalid' });
+    await expect(prepare(task({ kind: 'upload' }), null)).rejects.toMatchObject({ code: 'invalid' });
+    await expect(prepare({ ...task({ kind: 'upload' }), line: { ...LINE, deviceId: 'paired-before' } }, folder)).rejects.toMatchObject({ code: 'invalid' });
+    // A record that cannot be opened takes its files with it.
+    const unknown = newOperation('revoke', 5, { targetOpId: uuid(999) });
+    await expect(prepare(task({ kind: 'upload' }), folder, [picture], [unknown])).rejects.toThrow('A revoke names a record that is open');
+    expect(act('operations.list')).toEqual([]);
+    expect(records.list('upload', server.serverId)).toEqual([]);
+    expect(await fs.readdir(copies.home)).toEqual([]);
+  });
+
+  it('sends the same files again under new requests, after a restart as well', async () => {
+    const [op] = await prepare(task({ kind: 'upload' }), folder, [picture]);
+    const before = asked(op);
+    await host.dispatch('upload.update', { clientRequestId: op.upload!.key, patch: { uploadId: 'upload-1', confirmed: [sha256('numbers')] } }, server);
+    const first = filesOf(op)!;
+    const renewed = step('operations.newUpload', before);
+    records.close();
+    start();
+    const kept = filesOf(renewed)!;
+    expect(records.get('upload', op.upload!.key!)).toBeNull();
+    expect(kept).toMatchObject({ clientRequestId: renewed.upload!.key, scan: first.scan, attachments: first.attachments, uploadId: null, confirmed: [], putRequestIds: {} });
+    expect(kept.commitRequestId).not.toBe(first.commitRequestId);
+    expect(renewed.params).toEqual(op.params);
+    await copies.dropUnused();
+    expect(await fs.readFile(path.join(kept.attachments!.root, '.abu-attachments/chart.png'), 'utf8')).toBe('pixels');
+  });
+
+  describe('when the record ends', () => {
+    const conclude = (op: Operation, outcome: object) => step('operations.advance', op, { change: { event: 'conclude', outcome } });
+    const finish = async (op: Operation) => {
+      expect(act<StepResult>('operations.finish', { opId: op.opId, version: op.version })).toMatchObject({ done: true });
+      await copies.dropUnused();
+    };
+
+    it('registers the folder of a task that exists for its results, and lets the files go', async () => {
+      const [op] = await prepare(task({ kind: 'upload' }), folder, [picture]);
+      const { scan } = filesOf(op)!;
+      await finish(conclude(asked(op), { accepted: true, answer: {}, now: nowOf() }));
+      expect(records.folder(LINE.serverId, op.subject)).toEqual({ root: scan!.root, ...scan!.identity });
+      expect(filesOf(op)).toBeNull();
+      expect(await fs.readdir(copies.home)).toEqual([]);
+    });
+
+    it('registers no folder for a task that was deleted meanwhile', async () => {
+      const [op] = await prepare(task({ kind: 'upload' }), folder);
+      await finish(conclude(asked(op), { accepted: true, answer: {}, now: nowOf({ deleted: true }) }));
+      expect(records.folder(LINE.serverId, op.subject)).toBeNull();
+    });
+
+    it.each([
+      ['committed', 'kept', true], ['committed', 'removed', false], ['withdrawn', 'removed', false], ['withdrawn', 'kept', false], ['neverReceived', 'none', false],
+    ])('goes by the answer of the revoke: %s, %s', async (input, conversation, there) => {
+      const [op] = await prepare(task({ kind: 'upload' }), folder, [picture]);
+      asked(op);
+      const { params, method } = newOperation('revoke', 2, { conversation: op.subject });
+      const [revoke] = act<Operation[]>('operations.open', { operations: [{
+        ...newOperation('revoke', 2, { conversation: op.subject }), method, targetOpId: op.opId, then: 'runHere',
+        params: { ...params, sourceKind: 'create', sourceRequestId: op.params.clientRequestId },
+      }] });
+      await finish(conclude(send(revoke, method, revoke.params), { accepted: true, answer: { outcome: 'accepted', input, conversation }, now: nowOf() }));
+      expect(records.folder(LINE.serverId, op.subject) !== null).toBe(there);
+      expect(filesOf(op)).toBeNull();
+      expect(await fs.readdir(copies.home)).toEqual([]);
+    });
+  });
+
+  it('leaves the copies being made for another task alone', async () => {
+    await copies.holding('being-made', async () => {
+      await fs.mkdir(copies.root('being-made'), { recursive: true });
+      await fs.mkdir(copies.root('left-behind'));
+      await copies.dropUnused();
+      expect(await fs.readdir(copies.home)).toEqual(['being-made']);
+    });
+  });
+});

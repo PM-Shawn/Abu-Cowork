@@ -780,6 +780,8 @@ interface ChatActions {
     messageId: string,
     patch: {
       state: NonNullable<Message['runState']>;
+      /** The run that takes a message the conversation already holds. */
+      runId?: string;
       error?: string;
       errorDetails?: UpstreamErrorDetails;
       errorKind?: Message['runErrorKind'];
@@ -1974,6 +1976,11 @@ export const useChatStore = create<ChatStore>()(withDisplay(
           if (!conv || !message || message.role !== 'user') return;
 
           message.runState = patch.state;
+          if (patch.runId !== undefined) {
+            message.runId = patch.runId;
+            message.loopId = patch.runId;
+            message.clientMessageId = messageId;
+          }
           if (TERMINAL_RUN_STATES.has(patch.state)) {
             message.runEndedAt ??= Date.now();
           } else {

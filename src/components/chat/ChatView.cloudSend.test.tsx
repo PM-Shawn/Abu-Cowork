@@ -93,12 +93,8 @@ vi.mock('@/core/session/conversationStorage', async original => ({
   updateIndexEntry: async () => {}, flushIndex: async () => {}, releaseConversationWriter: async () => {},
 }));
 
-vi.mock('@/core/session/conversationFsRenderer', async original => ({
-  rendererConversationFs: {
-    ...(await original<typeof import('@/core/session/conversationFsRenderer')>()).rendererConversationFs,
-    mkdir: async () => {}, atomicWriteText: async () => {}, exists: async () => false,
-  },
-}));
+const disk = await vi.hoisted(async () => (await import('@/test/cloudDeskFiles')).newDesk());
+vi.mock('@/core/session/conversationFsRenderer', async () => ({ rendererConversationFs: (await import('@/test/cloudDeskFiles')).deskFiles(disk) }));
 
 vi.mock('./ScenarioGuide', () => ({ default: () => null }));
 
@@ -131,7 +127,7 @@ function installHost(database?: ReturnType<typeof pendingDatabase>) {
   const records = uploadRecordAnswers();
   const host = vi.fn(async (action: string, request: Record<string, unknown> = {}) => {
     if (/^(ops|inputs)\./.test(action)) return { ok: true, value: (database ??= pendingDatabase()).dispatch(action, request) };
-    if (action === 'upload.prepare' && request.workspace === undefined) return { ok: false, error: { code: 'stopped', message: 'stopped by the test' } };
+    if (action === 'upload.prepareTask' || (action === 'upload.prepare' && request.workspace === undefined)) return { ok: false, error: { code: 'stopped', message: 'stopped by the test' } };
     const answer = records[action];
     if (answer) return { ok: true, value: await answer(request) };
     return { ok: true, value: action === 'writeBack.list' ? [] : null };
@@ -139,6 +135,13 @@ function installHost(database?: ReturnType<typeof pendingDatabase>) {
   (globalThis as { __ABU_SHELL__?: unknown }).__ABU_SHELL__ = { cloud: host };
   return host;
 }
+
+/** The new cloud tasks handed to the main process. */
+const newTasks = (host: ReturnType<typeof installHost>) => host.mock.calls.filter(([action]) => action === 'upload.prepareTask')
+  .map(([, request]) => request as unknown as {
+    root: string | null; attachments: Array<{ source: string; name: string }>;
+    operation: { params: { message: string; teamId?: string }; local: { goalObjective?: string } };
+  });
 
 describe('ChatView cloud sends', () => {
   const language = getLanguageSetting();
@@ -201,10 +204,8 @@ describe('ChatView cloud sends', () => {
 
     fireEvent.click(screen.getByRole('button', { name: /发送/ }));
 
-    await waitFor(() => expect(host).toHaveBeenCalledWith('upload.prepare', expect.anything()));
-    const request = host.mock.calls.find(([action]) => action === 'upload.prepare')![1] as {
-      root: null; attachments: Array<{ source: string; name: string }>; task: { message: string };
-    };
+    await waitFor(() => expect(newTasks(host)).toHaveLength(1));
+    const [request] = newTasks(host);
     const convId = useChatStore.getState().activeConversationId!;
     const [message] = useChatStore.getState().conversations[convId]!.messages;
     expect(message!.content).toEqual([
@@ -218,76 +219,34 @@ describe('ChatView cloud sends', () => {
       { source: FILE.path, name: 'sales.xlsx' },
       { source: imagePath, name: imageName },
     ]);
-    expect(request.task.message).toBe([
+    expect(request.operation.params.message).toBe([
       '看看这张图和这份表',
       '',
       '[Attachment: `/workspace/.abu-attachments/sales.xlsx`]',
       `[Attachment: \`/workspace/.abu-attachments/${imageName}\`]`,
     ].join('\n'));
+    // What this computer needs to show the message again, or to run it itself.
+    expect(request.operation).toMatchObject({
+      kind: 'createTask', line: { serverId: SERVER.serverId, deviceId: SERVER.deviceId, dataEpoch: 'epoch-1' }, params: { messageId: message!.id },
+      local: { conversationId: convId, content: message!.content, text: '看看这张图和这份表', imagePaths: [imagePath], filePaths: [FILE.path], folderPath: null },
+    });
   });
 
   it('keeps the full first message when the new cloud goal reaches its code point limit', async () => {
-    vi.useFakeTimers();
-    vi.setSystemTime(1_796_860_800_000);
-    try {
-      installHost();
-      const objective = 'a'.repeat(1999) + '🚀';
-      const message = objective + ' Keep this instruction';
-      writeComposerDraft(WELCOME_COMPOSER_DRAFT_KEY, {
-        text: '/goal ' + message, images: [], files: [], references: [], selectedSkill: null, selectedAgent: null,
-      });
-      call.mockImplementation(async (method: string) => {
-        if (method === 'cloudFolders.list') return { items: [] };
-        if (method === 'tasks.create') return { conversationId: 'cloud-9', queuePosition: 0 };
-        if (method === 'handoff.readCopy') return cloudCopy(message);
-        throw new Error(method);
-      });
-      render(<ChatView />);
-      await act(async () => { fireEvent.click(screen.getByRole('button', { name: /发送/ })); });
-      expect(call).toHaveBeenCalledWith('tasks.create', expect.objectContaining({ message, goal: { objective } }));
-      const { conversations, activeConversationId } = useChatStore.getState();
-      expect(conversations[activeConversationId!]!.readOnly).toBe(true);
-      expect(conversations[activeConversationId!]!.messages[0].content).toBe(message);
-    } finally { vi.useRealTimers(); }
-  });
-
-  it('starts a cloud task from /goal <objective> on the new-task page in one tasks.create call with goal', async () => {
-    installHost();
+    const host = installHost();
+    const objective = 'a'.repeat(1999) + '🚀';
+    const message = objective + ' Keep this instruction';
     writeComposerDraft(WELCOME_COMPOSER_DRAFT_KEY, {
-      text: '/goal 把合同整理成汇总表', images: [], files: [], references: [], selectedSkill: null, selectedAgent: null,
-    });
-    const goal = {
-      state: {
-        id: 'goal-9', revision: 1, objective: '把合同整理成汇总表', phase: 'active' as const, maxRounds: 256, roundsStarted: 0,
-        consecutiveIdleRounds: 0, elapsedMs: 0, createdAt: 1_796_860_800_000, updatedAt: 1_796_860_800_000,
-      },
-      activation: { goalId: 'goal-9', armed: true, armedAt: 1_796_860_800_000, armedRevision: 1 },
-    };
-    const order: string[] = [];
-    call.mockImplementation(async (method: string) => {
-      order.push(method);
-      if (method === 'cloudFolders.list') return { items: [] };
-      if (method === 'tasks.create') return { conversationId: 'cloud-9', queuePosition: 0, goal };
-      if (method === 'handoff.readCopy') return cloudCopy('把合同整理成汇总表');
-      throw new Error(`unexpected ${method}`);
+      text: '/goal ' + message, images: [], files: [], references: [], selectedSkill: null, selectedAgent: null,
     });
     render(<ChatView />);
-    const g = getI18n().chat.goal;
-
     fireEvent.click(screen.getByRole('button', { name: /发送/ }));
-
-    await waitFor(() => expect(call).toHaveBeenCalledWith('tasks.create', expect.objectContaining({
-      message: '把合同整理成汇总表',
-      goal: { objective: '把合同整理成汇总表' },
-    })));
-    await waitFor(() => expect(order.filter((method) => method !== 'cloudFolders.list')).toEqual(['tasks.create', 'handoff.readCopy']));
-    const convId = useChatStore.getState().activeConversationId!;
-    expect(useCloudTaskStore.getState().links[convId]).toEqual({ cloudId: 'cloud-9', serverId: SERVER.serverId });
-    expect(useChatStore.getState().conversations[convId]!.messages.map((message) => message.content)).toEqual(['把合同整理成汇总表']);
-    await waitFor(() => expect(screen.getByTestId('goal-bar').textContent).toContain('把合同整理成汇总表'));
-    expect(useToastStore.getState().toasts).toEqual([expect.objectContaining({ type: 'success', title: format(g.created, { objective: '把合同整理成汇总表' }) })]);
-    // The goal is the cloud's: this computer keeps none and drives none.
-    expect(useChatStore.getState().conversations[convId]!.goal).toBeUndefined();
+    await waitFor(() => expect(newTasks(host)).toHaveLength(1));
+    const { params, local } = newTasks(host)[0].operation;
+    expect(params).toMatchObject({ message, goal: { objective, goalId: expect.any(String) } });
+    expect(local.goalObjective).toBe(objective);
+    const { conversations, activeConversationId } = useChatStore.getState();
+    expect(conversations[activeConversationId!]!.messages[0].content).toBe(message);
   });
 
   it('puts file preparation in the same reply status as thinking', async () => {
@@ -305,38 +264,37 @@ describe('ChatView cloud sends', () => {
       expect(screen.getByRole('button', { name: getI18n().chat.stop })).toBeEnabled();
       expect(screen.queryByRole('button', { name: '重新生成' })).toBeNull();
     }
+  });
+
+  it('takes a new task back with Stop while its files are read, and keeps its message', async () => {
+    const answered = installHost();
+    const host = vi.fn((action: string, request?: Record<string, unknown>) => (action === 'upload.prepareTask' ? new Promise(() => {}) : answered(action, request)));
+    (globalThis as { __ABU_SHELL__?: unknown }).__ABU_SHELL__ = { cloud: host };
+    writeComposerDraft(WELCOME_COMPOSER_DRAFT_KEY, { text: '整理报表', images: [], files: [], references: [], selectedSkill: null, selectedAgent: null });
+    render(<ChatView />);
+    fireEvent.click(screen.getByRole('button', { name: /发送/ }));
+    await waitFor(() => expect(host).toHaveBeenCalledWith('upload.prepareTask', expect.anything()));
+    const id = useChatStore.getState().activeConversationId!;
     await act(async () => fireEvent.click(screen.getByRole('button', { name: getI18n().chat.stop })));
-    expect(useCloudTaskStore.getState().sends[id]).toBeUndefined();
+    expect(useCloudTaskStore.getState().sends[id]).toMatchObject({ phase: 'preparing', withdrawing: true });
     expect(useChatStore.getState().conversations[id].messages[0].content).toBe('整理报表');
   });
 
   it('sets a desktop goal and starts the local run when switching a failed /goal cloud upload to this computer', async () => {
     sizeTranscript();
     installHost();
-    const convId = useChatStore.getState().createConversation('/Users/demo/reports');
-    useChatStore.getState().addMessage(convId, { id: 'm1', role: 'user', content: '整理报表', timestamp: 1_796_860_800_000 });
-    useCloudTaskStore.getState().setSend(convId, {
-      phase: 'failed',
-      sentBytes: 0,
-      totalBytes: 10,
-      request: {
-        task: {
-          message: '整理报表',
-          permissionMode: 'smart',
-          model: { providerId: 'anthropic', modelId: 'claude-sonnet-4' },
-          goal: { objective: '整理报表' },
-        } as never,
-        localFolderPath: '/Users/demo/reports',
-        attachments: [],
-        messageId: 'm1',
-      },
-      failure: { kind: 'offline' },
-    });
+    writeComposerDraft(WELCOME_COMPOSER_DRAFT_KEY, { text: '/goal 整理报表', images: [], files: [], references: [], selectedSkill: null, selectedAgent: null });
+    vi.mocked(runAgentLoopDispatched).mockResolvedValue({ reason: 'completed' } as never);
     render(<ChatView />);
+    fireEvent.click(screen.getByRole('button', { name: /发送/ }));
 
-    fireEvent.click(screen.getByRole('button', { name: '改用这台电脑' }));
+    fireEvent.click(await screen.findByRole('button', { name: '改用这台电脑' }));
 
-    await waitFor(() => expect(runAgentLoopDispatched).toHaveBeenCalledWith(convId, '整理报表', { initiatedBy: 'user' }));
+    const convId = useChatStore.getState().activeConversationId!;
+    const [message] = useChatStore.getState().conversations[convId]!.messages;
+    await waitFor(() => expect(runAgentLoopDispatched).toHaveBeenCalledExactlyOnceWith(convId, '整理报表',
+      expect.objectContaining({ handoffMessageId: message!.id, loopId: message!.id, initiatedBy: 'user' })));
+    expect(useChatStore.getState().conversations[convId]!.messages.filter(({ role }) => role === 'user')).toHaveLength(1);
     expect(useChatStore.getState().conversations[convId]!.goal).toMatchObject({
       objective: '整理报表',
       phase: 'active',
@@ -702,8 +660,7 @@ describe('ChatView cloud sends', () => {
     const draft = (text: string) => writeComposerDraft(WELCOME_COMPOSER_DRAFT_KEY, {
       text, images: [], files: [FILE], references: [], selectedSkill: null, selectedAgent: null,
     });
-    const prepared = (host: ReturnType<typeof installHost>) => host.mock.calls.filter(([action]) => action === 'upload.prepare')
-      .map(([, request]) => (request as { task: { message: string; teamId?: string } }).task);
+    const prepared = (host: ReturnType<typeof installHost>) => newTasks(host).map(({ operation }) => operation.params);
     const press = () => act(async () => { fireEvent.click(screen.getByRole('button', { name: /发送/ })); });
 
     beforeEach(() => {

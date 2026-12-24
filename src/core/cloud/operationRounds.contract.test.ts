@@ -10,7 +10,7 @@ import { TransferRegistry } from '../../../server/src/link/transfers';
 import { getSetting } from '../../../server/src/store/settings';
 import { CloudClient } from './client';
 import type { DataLine } from './dataLine';
-import { OperationRound, OPERATION_HANDLERS, type OperationEnd, type OperationHandler } from './operationRounds';
+import { OperationRound, releaseUpload, type OperationEnd, type OperationHandler, type OperationHandlers } from './operationRounds';
 
 let cloud: Awaited<ReturnType<typeof openConversation>>;
 let served: ReturnType<typeof fileTransport>;
@@ -49,7 +49,7 @@ it('lets the server drop an upload and closes the record with the answer', async
   const uploads = () => cloud.store.db.prepare('SELECT client_request_id FROM uploads').all();
   expect(uploads()).toHaveLength(1);
   desk.open({ ...newOperation('releaseUpload', 1), line, params: { beginRequestId } });
-  await new OperationRound(client, line).drive(`upload:${beginRequestId}`);
+  await new OperationRound(client, line, { releaseUpload }).drive(`upload:${beginRequestId}`);
   expect(desk.list()).toEqual([]);
   expect(uploads()).toEqual([]);
 });
@@ -57,7 +57,7 @@ it('lets the server drop an upload and closes the record with the answer', async
 it('reads the answer of a request again after the application closed before applying it', async () => {
   const [op] = desk.open({ ...newOperation('deleteConversation', 1, { conversation: ID }), line });
   const applied: OperationEnd[] = [];
-  const handler = (settle: OperationHandler['settle']): typeof OPERATION_HANDLERS => ({
+  const handler = (settle: OperationHandler['settle']): OperationHandlers => ({
     deleteConversation: {
       async step(record, round) {
         const reply = await round.ask(record, 'conversations.delete');
@@ -74,7 +74,7 @@ it('reads the answer of a request again after the application closed before appl
   await vi.waitFor(() => expect(desk.list()).toMatchObject([{ opId: op.opId, state: 'concluded' }]));
   interrupted.end();
   client.close();
-  desk.restart();
+  await desk.restart();
 
   await connect();
   await new OperationRound(client, line, handler(async end => { applied.push(end); return undefined; })).drive(ID);

@@ -4,7 +4,7 @@
  * One round belongs to one connection. The records of a conversation go one after the other, and
  * conversations do not wait for each other.
  */
-import { RpcErrorCode, type ConversationNow, type methods, type RpcMethod } from '@abu/protocol';
+import { RpcErrorCode, type BulkUploadAck, type ConversationNow, type methods, type RpcMethod } from '@abu/protocol';
 import type { z } from 'zod';
 import { invokeCloud, isConnectionLoss, type CloudAction } from './bridge';
 import {
@@ -37,6 +37,16 @@ export interface OperationEnd {
   target?: Operation;
   /** Absent when nothing of the target had left this computer. */
   outcome?: NonNullable<Operation['outcome']>;
+  /** The answer arrived in this round, so it is news. */
+  isNew: boolean;
+}
+
+/** What closes together with a record. */
+export interface Following {
+  /** Records that follow it. */
+  open?: NewOperation[];
+  /** The cloud does not run the message of the new task, and this computer offers to. */
+  offer?: boolean;
 }
 
 export interface OperationHandler {
@@ -45,31 +55,41 @@ export interface OperationHandler {
    * person or another record changes something.
    */
   step(op: Operation, round: OperationRound): Promise<boolean>;
-  /**
-   * What the answer changes on this computer, and the records that follow it. The application can
-   * close in the middle, and then all of it runs again.
-   */
-  settle?(end: OperationEnd, round: OperationRound): Promise<NewOperation[] | undefined>;
+  /** What the answer changes on this computer. The application can close in the middle, and then all of it runs again. */
+  settle?(end: OperationEnd): Promise<Following | undefined>;
+  /** What begins once the record is gone. It does not happen when the application closes before it. */
+  closed?(end: OperationEnd, following: Following | undefined): void;
 }
 
-/** The kinds this computer sends through records. */
-export const OPERATION_HANDLERS: Partial<Record<OperationKind, OperationHandler>> = {
-  releaseUpload: {
-    async step(op, round) {
-      const reply = await round.ask(op, 'uploads.release');
-      if ('refusal' in reply) {
-        const { code } = reply.refusal;
-        // The server holds nothing under the request any more.
-        if (code !== RpcErrorCode.alreadyHandled && code !== RpcErrorCode.notFound) throw reply.refusal;
-        await round.conclude(reply.record, { accepted: false, answer: { code } });
-        return true;
-      }
-      if (reply.result.state === 'busy') throw new TryAgain();
-      await round.conclude(reply.record, { accepted: true, answer: reply.result });
+export type OperationHandlers = Partial<Record<OperationKind, OperationHandler>>;
+
+export const releaseUpload: OperationHandler = {
+  async step(op, round) {
+    const reply = await round.ask(op, 'uploads.release');
+    if ('refusal' in reply) {
+      const { code } = reply.refusal;
+      // The server holds nothing under the request any more.
+      if (code !== RpcErrorCode.alreadyHandled && code !== RpcErrorCode.notFound) throw reply.refusal;
+      await round.conclude(reply.record, { accepted: false, answer: { code } });
       return true;
-    },
+    }
+    if (reply.result.state === 'busy') throw new TryAgain();
+    await round.conclude(reply.record, { accepted: true, answer: reply.result });
+    return true;
   },
 };
+
+/** Called whenever a record, or what the round knows of it, may have changed. */
+const watchers = new Set<() => void>();
+
+export function watchOperations(watcher: () => void): () => void {
+  watchers.add(watcher);
+  return () => { watchers.delete(watcher); };
+}
+
+export function operationsChanged(): void {
+  for (const watcher of watchers) watcher();
+}
 
 interface Loop {
   /** The record being worked on. */
@@ -87,16 +107,48 @@ interface Loop {
 export class OperationRound {
   readonly line: DataLine;
   private readonly client: Pick<CloudClient, 'call' | 'callRecorded'>;
-  private readonly handlers: Partial<Record<OperationKind, OperationHandler>>;
+  private readonly handlers: OperationHandlers;
+  /** Brings what a run on the server works with up to date there. */
+  private readonly prepareRuns: () => Promise<void>;
   private readonly loops = new Map<string, Loop>();
   /** The records whose answer arrived in this round: the conversation it tells of is the current one. */
   private readonly concluded = new Set<string>();
+  /** Why a record goes no further in this round. The person, or the next connection, tries it again. */
+  private readonly stops = new Map<string, unknown>();
+  /** The bytes of a record's files that have arrived on the server. */
+  private readonly sent = new Map<string, number>();
   private over = false;
 
-  constructor(client: Pick<CloudClient, 'call' | 'callRecorded'>, line: DataLine, handlers = OPERATION_HANDLERS) {
+  constructor(client: Pick<CloudClient, 'call' | 'callRecorded'>, line: DataLine, handlers: OperationHandlers, prepareRuns = async () => {}) {
     this.client = client;
     this.line = line;
     this.handlers = handlers;
+    this.prepareRuns = prepareRuns;
+  }
+
+  stopOf(opId: string): unknown {
+    return this.stops.get(opId);
+  }
+
+  /** The record goes no further in this round: `reason` is what the person is shown. */
+  stop(op: Operation, reason: unknown): void {
+    this.stops.set(op.opId, reason);
+    operationsChanged();
+  }
+
+  /** The person has the record tried again. */
+  async retry(opId: string): Promise<void> {
+    this.stops.delete(opId);
+    await this.refresh();
+  }
+
+  sentBytes(opId: string): number {
+    return this.sent.get(opId) ?? 0;
+  }
+
+  progress(op: Operation, bytes: number): void {
+    this.sent.set(op.opId, bytes);
+    operationsChanged();
   }
 
   /** The connection ended: nothing is sent or saved any more. */
@@ -172,10 +224,15 @@ export class OperationRound {
     const target = all.find(({ opId }) => opId === op.targetOpId);
     if (op.state !== 'concluded' && !(target && !wasSent(target))) return handler.step(op, this);
 
-    const open = await handler.settle?.({ op, target, outcome: op.outcome && await this.latest(op, op.outcome) }, this);
-    this.check();
-    const { done } = await this.host<StepResult>('operations.finish', { opId: op.opId, version: op.version, ...(open && { open }) });
-    if (!done) throw new Error(`The record of ${op.kind} changed while its answer was applied`);
+    const end: OperationEnd = { op, target, outcome: op.outcome && await this.latest(op, op.outcome), isNew: this.concluded.has(op.opId) };
+    try {
+      await closeRecord(end, handler, () => this.check());
+    } catch (error) {
+      this.check();
+      // What this computer reads to apply the answer waits like a request of the record.
+      if (isConnectionLoss(error) || passes(error)) throw new TryAgain();
+      throw error;
+    }
     // Records of other conversations may have waited for this one, or have been opened with its end.
     await this.refresh();
     return true;
@@ -213,9 +270,33 @@ export class OperationRound {
     return { record: reply.record, refusal: reply.refusal };
   }
 
-  /** Reads something for the record. It waits and is repeated as the record's own request is. */
+  /** A request beside the record's own. It waits and is repeated as that one is. */
   read<M extends RpcMethod>(op: Operation, method: M, params: z.input<(typeof methods)[M]['params']>): Promise<Result<M>> {
     return this.within(op, options => this.client.call(method, params, options));
+  }
+
+  /** Before a request that starts a run: the server has what the run works with. */
+  prepareRun(op: Operation): Promise<void> {
+    return this.within(op, () => this.prepareRuns());
+  }
+
+  /** Sends bytes for the record, for as long as they take. */
+  async transfer(action: CloudAction, request: Record<string, unknown>): Promise<void> {
+    this.check();
+    let ack: BulkUploadAck;
+    try {
+      ack = await invokeCloud<BulkUploadAck>(action, request);
+    } catch (error) {
+      this.check();
+      if (isConnectionLoss(error)) throw new TryAgain();
+      throw error;
+    }
+    this.check();
+    if (ack.ok) return;
+    // Any other reason is about this one transfer, and the next offer begins anew.
+    if (ack.reason !== 'refused') throw new TryAgain();
+    const refusal = new CloudRpcError(ack.error.code, ack.error.message);
+    throw passes(refusal) ? new TryAgain() : refusal;
   }
 
   /** Saves the answer of the record. A record being taken back meanwhile goes by the answer of its revoke. */
@@ -225,7 +306,24 @@ export class OperationRound {
 
   /** One step of the record on this computer; undefined when the record is no longer the one read. */
   async change(op: Operation, change: OperationChange): Promise<Operation | undefined> {
-    const { done, record } = await this.host<StepResult>('operations.advance', { opId: op.opId, version: op.version, change });
+    return this.step('operations.advance', { opId: op.opId, version: op.version, change });
+  }
+
+  /** The server named the upload the record began. */
+  uploadBegun(op: Operation, uploadId: string): Promise<Operation | undefined> {
+    return this.step('operations.uploadBegun', { opId: op.opId, version: op.version, uploadId });
+  }
+
+  /** The files of the record go again, under a request the server has not seen, once it has released the earlier ones. */
+  async newUpload(op: Operation): Promise<Operation | undefined> {
+    const record = await this.step('operations.newUpload', { opId: op.opId, version: op.version });
+    await this.refresh();
+    return record;
+  }
+
+  private async step(action: CloudAction, request: Record<string, unknown>): Promise<Operation | undefined> {
+    const { done, record } = await this.host<StepResult>(action, request);
+    if (done) operationsChanged();
     return done ? record! : undefined;
   }
 
@@ -233,7 +331,8 @@ export class OperationRound {
     if (this.over) throw new RoundEnded();
   }
 
-  private async host<T>(action: CloudAction, request: Record<string, unknown> = {}): Promise<T> {
+  /** Asks the main process for something while the round lasts. */
+  async host<T>(action: CloudAction, request: Record<string, unknown> = {}): Promise<T> {
     this.check();
     const value = await invokeCloud<T>(action, request);
     this.check();
@@ -243,6 +342,8 @@ export class OperationRound {
   private async within<T>(op: Operation, send: (options: CallOptions) => Promise<T>): Promise<T> {
     this.check();
     const loop = this.loops.get(op.subject)!;
+    // The person took the record back between two requests of it.
+    if (loop.overtaken) throw new TryAgain();
     const waiting = new AbortController();
     loop.waiting = waiting;
     const timer = setTimeout(() => waiting.abort(), ANSWER_WAIT_MS);
@@ -274,6 +375,27 @@ export class OperationRound {
   }
 }
 
+/** Applies the end of a record on this computer and closes the record. */
+async function closeRecord(end: OperationEnd, handler: OperationHandler, check = () => {}): Promise<void> {
+  const { op } = end;
+  const following = await handler.settle?.(end);
+  check();
+  const { done } = await invokeCloud<StepResult>('operations.finish', { opId: op.opId, version: op.version, ...following });
+  if (!done) throw new Error(`The record of ${op.kind} changed while its answer was applied`);
+  operationsChanged();
+  handler.closed?.(end, following);
+}
+
+/** Closes a revoke whose record never left this computer, which needs no connection. */
+export async function closeUnsent(opId: string, handlers: OperationHandlers): Promise<boolean> {
+  const all = await invokeCloud<Operation[]>('operations.list');
+  const op = all.find(record => record.opId === opId);
+  const target = all.find(record => record.opId === op?.targetOpId);
+  if (!op || !target || wasSent(target)) return false;
+  await closeRecord({ op, target, isNew: true }, handlers[op.kind]!);
+  return true;
+}
+
 /** The server takes the same request later. */
 function passes(error: unknown): boolean {
   return error instanceof CloudRpcError && (error.code === RpcErrorCode.maintenance || error.code === RpcErrorCode.conversationBusy);
@@ -282,13 +404,33 @@ function passes(error: unknown): boolean {
 /** The events after which the server may take a request it was too busy for. */
 const FREED: ReadonlySet<string> = new Set(['run.state', 'handoff.pendingChanged']);
 
+let current: OperationRound | undefined;
+
+/** The round of the connection there is now. */
+export const currentRound = (): OperationRound | undefined => current;
+
+/** Records were opened or changed outside the round: it goes on with them, and whoever shows them reads them again. */
+export async function refreshOperations(): Promise<void> {
+  operationsChanged();
+  await current?.refresh();
+}
+
 /** Starts the round of a connection; returns what ends it. */
-export function startRound(client: CloudClient, server: PairedServer, onEvent: (listener: (event: CloudEvent) => void) => () => void): () => void {
-  const round = new OperationRound(client, { serverId: server.serverId, deviceId: server.deviceId, dataEpoch: client.hello!.dataEpoch });
+export function startRound(client: CloudClient, server: PairedServer, { onEvent, handlers, prepareRuns }: {
+  onEvent: (listener: (event: CloudEvent) => void) => () => void;
+  handlers: OperationHandlers;
+  prepareRuns: () => Promise<void>;
+}): () => void {
+  const line = { serverId: server.serverId, deviceId: server.deviceId, dataEpoch: client.hello!.dataEpoch };
+  const round = new OperationRound(client, line, handlers, prepareRuns);
+  current = round;
   const stopEvents = onEvent(event => { if (FREED.has(event.type) && event.conversationId !== undefined) round.wake(event.conversationId); });
   void round.refresh();
+  operationsChanged();
   return () => {
     stopEvents();
     round.end();
+    if (current === round) current = undefined;
+    operationsChanged();
   };
 }

@@ -4955,6 +4955,28 @@ export interface TranslationDict {
     queuedShort: string;
     uploadFailed: string;
     uploadSourceChanged: string;
+    /** A new task on its way to a server this computer is not connected to, and what became of it. */
+    sendsOnceConnected: string;
+    sendContinuesOnceConnected: string;
+    runNotConfirmed: string;
+    runNotConfirmedYet: string;
+    tooManyUploads: string;
+    taskOfOtherServer: string;
+    uploadAgain: string;
+    taskNotRun: string;
+    runOnThisComputer: string;
+    putBackInComposer: string;
+    otherConversationKept: string;
+    otherConversationNotDeleted: string;
+    ranTaskNotDeleted: string;
+    taskContinuedElsewhere: string;
+    taskRanThenDeleted: string;
+    runHereConfirmTitle: string;
+    runHereConfirmMessage: string;
+    runHereOfflineTitle: string;
+    runHereOfflineMessage: string;
+    runHereAnyway: string;
+    keepWaitingForServer: string;
     failedUnexpected: string;
     cloudFileGone: string;
     waitingApproval: string;

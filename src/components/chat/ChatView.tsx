@@ -1,5 +1,5 @@
 import { useState, useCallback, useEffect, useLayoutEffect, useRef, useSyncExternalStore, useMemo } from 'react';
-import { displayCloudConversation, getConversationAgentState, useChatStore, useActiveConversation } from '@/stores/chatStore';
+import { displayCloudConversation, getConversationAgentState, useChatStore, useActiveConversation, waitForConversationPersistence } from '@/stores/chatStore';
 import type { Conversation, Message, MessageContent, ImageAttachment } from '@/types';
 import type { CloudTaskRequest } from '@/core/cloud/uploadRecords';
 import {
@@ -113,6 +113,7 @@ import ConversationAppNotice from './ConversationAppNotice';
 import ConversationLocationMenu from '@/components/cloud/ConversationLocationMenu';
 import ConversationLocationBadge from '@/components/cloud/ConversationLocationBadge';
 import HandoffWaitingBar from '@/components/cloud/HandoffWaitingBar';
+import CloudSendNotice from '@/components/cloud/CloudSendNotice';
 import CloudTaskStatus, { CloudTaskFailure } from '@/components/cloud/CloudTaskStatusCard';
 import { cloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
 import { RpcErrorCode } from '@abu/protocol';
@@ -123,8 +124,9 @@ import {
   formatCloudBytes,
   sendFailure,
   sendCloudFollowUpFromConversation,
-  sendCloudTaskFromConversation,
 } from '@/core/cloud/cloudTaskRuntime';
+import { currentDestination, sendNewTask } from '@/core/cloud/cloudSend';
+import type { LocalTask } from '@/core/cloud/operations';
 import { acknowledgeInstalled, bindListedEpochs, finishFollowUp, saveFollowUp, belongsTo, moveFollowUpHere, dispatchQueuedInput } from '@/core/cloud/opRunner';
 import { useCloudConversationId, useIsCloudConversation } from '@/hooks/useConversationMove';
 import { useCloudTaskStore, type CloudConversationState, type CloudSendState } from '@/stores/cloudTaskStore';
@@ -507,6 +509,9 @@ export default function ChatView({
   const { t, format, locale } = useI18n();
   const send = useCloudTaskStore(s => activeConvId ? s.sends[activeConvId] : undefined);
   const followUps = useCloudTaskStore(s => activeConvId ? s.followUps[activeConvId] : undefined);
+  const offeredMessage = useCloudTaskStore(s => activeConvId ? s.offers[activeConvId]?.messageId : undefined);
+  // The message of a new cloud task that is on its way, or that the cloud did not run.
+  const recordedSend = send && !send.record ? send.request.messageId : offeredMessage;
   const runRetries = useRef(new Map<string, string>());
   const listedUnder = useCloudTaskStore(s => s.listedUnder);
   const dataEpoch = cloudConnection.connectionClock()?.hello.dataEpoch ?? snapshot.dataEpoch
@@ -1307,6 +1312,7 @@ export default function ChatView({
       return;
     }
     const { localFolderPath } = cloudOptions;
+    const destination = currentDestination();
     const { pendingTeamId: pickedTeamId } = useChatStore.getState();
     let teamId = mentionedTeamId ?? pickedTeamId;
     if (teamId) {
@@ -1325,30 +1331,36 @@ export default function ChatView({
     const conversation = useChatStore.getState().conversations[convId];
     const settings = useSettingsStore.getState();
     const messageId = crypto.randomUUID();
-    const request = {
-      task: {
-        ...cloudTaskRequest(cloudOptions.taskMessage, conversation),
-        ...(goalObjective ? { goal: { objective: goalObjective } } : {}),
-        ...(teamId ? { teamId } : {}),
-      },
-      ...(goalObjective ? { goalObjective } : {}),
-      localFolderPath,
-      ...(cloudOptions.cloudFolderId ? { cloudFolderId: cloudOptions.cloudFolderId } : {}),
-      attachments: cloudOptions.files,
-      messageId,
+    const task = {
+      ...cloudTaskRequest(cloudOptions.taskMessage, conversation),
+      ...(goalObjective ? { goal: { objective: goalObjective } } : {}),
+      ...(teamId ? { teamId } : {}),
     };
+    const cloudFolder = cloudOptions.cloudFolderId ? { cloudFolderId: cloudOptions.cloudFolderId } : {};
     // The conversation is a cloud task from its first moment: the server's conversation is the
     // task, so this computer never syncs it as a conversation of its own.
-    useCloudTaskStore.getState().setSend(convId, { phase: 'preparing', sentBytes: 0, totalBytes: 0, request });
+    useCloudTaskStore.getState().setSend(convId, {
+      phase: 'preparing', sentBytes: 0, totalBytes: 0,
+      request: { task, localFolderPath, ...cloudFolder, attachments: cloudOptions.files, messageId, ...(goalObjective ? { goalObjective } : {}) },
+    });
     // The images show in the message as in any conversation, from the files they are saved to;
     // those files go to the server with the attached ones.
     const content = await buildUserMessageContent(convId, text, images);
     const imagePaths = savedImagePaths(content, t.chat.messageSaveFailed);
-    useChatStore.getState().addMessage(convId, { id: messageId, role: 'user', content, timestamp: Date.now() });
+    const timestamp = Date.now();
+    useChatStore.getState().addMessage(convId, { id: messageId, role: 'user', content, timestamp });
+    // The message leaves the composer once this computer has it on disk.
+    await waitForConversationPersistence(convId);
     onAccepted?.();
     if (!settings.sidebarCollapsed) settings.toggleSidebar();
     scrollToLatest('auto');
-    void sendCloudTaskFromConversation(cloudConnection, convId, { ...request, attachments: [...cloudOptions.files, ...imagePaths] });
+    void sendNewTask({
+      messageId, task, ...cloudFolder,
+      local: {
+        conversationId: convId, content: content as unknown as LocalTask['content'], timestamp, text: cloudOptions.taskMessage, imagePaths, filePaths: cloudOptions.files,
+        folderPath: localFolderPath, ...(goalObjective ? { goalObjective } : {}),
+      },
+    }, destination);
   };
 
   const sendGoalCommandToCloud = async (localId: string, command: GoalCommand): Promise<boolean | void> => {
@@ -1710,7 +1722,9 @@ export default function ChatView({
   const turnActivity = cloudState?.runId && newest?.loopId === cloudState.runId ? replyLabel : undefined;
   const messageGroups = groupMessagesByLoop(visibleMessages);
   const failureFor = (failedUser: Message) => {
-    if (!activeConvIsCloud || !activeConv || failedUser.role !== 'user') return;
+    if (!activeConv || failedUser.role !== 'user') return;
+    if (recordedSend === failedUser.id) return <CloudSendNotice key={failedUser.id} conversationId={activeConv.id} />;
+    if (!activeConvIsCloud) return;
     const attempt = failedSends.get(failedUser.id);
     const runId = cloudState?.status === 'failed' && cloudState.inputId === failedUser.id ? cloudState.runId : undefined;
     const failedRun = runId && (!failedUser.loopId || failedUser.loopId === runId);

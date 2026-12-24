@@ -57,6 +57,8 @@ import { startClientLifecycle } from '@/core/app/clientLifecycle';
 import { startAutomationConnection } from '@/core/cloud/automationConnection';
 import { isCloudAvailable } from '@/core/cloud/bridge';
 import { restorePendingInputs, startCloudTaskWatch } from '@/core/cloud/cloudTaskRuntime';
+import { watchSends } from '@/core/cloud/cloudSend';
+import { holdUntilSendsRead } from '@/core/cloud/localDispatchHandoff';
 import { cloudConnection } from '@/core/cloud/connection';
 import CloudInterruptionPrompts from '@/components/cloud/CloudInterruptionPrompts';
 
@@ -305,7 +307,13 @@ function App() {
   useEffect(() => {
     if (!isCloudAvailable()) return;
     void restorePendingInputs(cloudConnection.getSnapshot);
-    return startCloudTaskWatch();
+    const sends = watchSends();
+    holdUntilSendsRead(sends.ready);
+    const stopTasks = startCloudTaskWatch();
+    return () => {
+      sends.stop();
+      stopTasks();
+    };
   }, []);
   const [cloudAvailable] = useState(isCloudAvailable);
   const hasRunningAgent = useChatStore(s => hasRunningLocalConversation(s.conversations));

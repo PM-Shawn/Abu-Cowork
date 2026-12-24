@@ -197,6 +197,10 @@ function showWriteBackResult(result: WriteBackResult, server: { serverId: string
 export function cloudSendFailureReason(t: TranslationDict, failure: CloudSendFailure | undefined): string {
   switch (failure?.kind) {
     case 'offline': return t.cloud.serverOffline;
+    case 'waiting': return failure.asked ? t.cloud.sendContinuesOnceConnected : t.cloud.sendsOnceConnected;
+    case 'unconfirmed': return failure.busy ? t.cloud.runNotConfirmedYet : t.cloud.runNotConfirmed;
+    case 'tooManyUploads': return t.cloud.tooManyUploads;
+    case 'otherServer': return t.cloud.taskOfOtherServer;
     case 'excluded': return t.cloud.cloudFileExcluded;
     case 'nameConflict': return t.cloud.excludedNameConflict;
     case 'nameTakenByFolder': return t.cloud.nameTakenByFolder;
@@ -256,6 +260,7 @@ export function sendFailure(error: unknown): CloudSendFailure {
   // The connection ended or the server is in maintenance: the next connection sends the task again.
   if (isConnectionLoss(error)) return { kind: 'offline' };
   if (error instanceof CloudHostError && error.code === 'excluded') return { kind: 'excluded' };
+  if (error instanceof CloudRpcError && error.code === RpcErrorCode.tooManyUploads) return { kind: 'tooManyUploads' };
   // The cloud folder refused an attachment: its name is taken there in another spelling.
   if (error instanceof CloudRpcError && error.code === RpcErrorCode.nameTakenBySpelling) return { kind: 'nameConflict' };
   // A folder in the cloud folder holds the attachment's name.
@@ -494,7 +499,7 @@ const goalChanges = new Set<string>();
  * `queuePosition` is there while the task waits in the queue, 0 at its head. `resumed`: the send
  * continues an upload begun earlier, so the reply can be the one of a creation that happened long ago.
  */
-function joinConversation(
+export function joinConversation(
   localId: string, cloudId: string, serverId: string, queuePosition: number | undefined, goal: CloudGoal | undefined, resumed: boolean,
 ): void {
   const store = useCloudTaskStore.getState();

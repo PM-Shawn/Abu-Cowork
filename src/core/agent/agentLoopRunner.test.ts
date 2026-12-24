@@ -4292,6 +4292,22 @@ describe('agentLoopRunner', () => {
       } finally { store.setUploadRequest('conv-1', null); }
     });
 
+    it('decides about a local run after a start only once the unfinished cloud sends are read', async () => {
+      const { runAgentLoopDispatched } = await importFresh();
+      const { useCloudTaskStore } = await import('@/stores/cloudTaskStore');
+      const { holdUntilSendsRead } = await import('@/core/cloud/localDispatchHandoff');
+      const read = deferred<void>();
+      holdUntilSendsRead(read.promise);
+      const dispatched = runAgentLoopDispatched('conv-1', 'edited');
+      const store = useCloudTaskStore.getState();
+      store.setUploadRequest('conv-1', { clientRequestId: 'upload', messageId: 'message' });
+      try {
+        read.resolve();
+        await expect(dispatched).resolves.toMatchObject({ reason: 'error', messageTaken: false });
+        expect(agentStartRequestMock).not.toHaveBeenCalled();
+      } finally { store.setUploadRequest('conv-1', null); }
+    });
+
     it('holds new local sends during handoff and waits for an earlier send to start and settle', async () => {
       const { runAgentLoopDispatched, findRunSessionForConversation } = await importFresh();
       const { beginConversationHandoff } = await import('@/core/cloud/localDispatchHandoff');

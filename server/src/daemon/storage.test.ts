@@ -637,7 +637,7 @@ it.each(['paused', 'reclaimed'] as const)('releases a %s environment before remo
     const router = new MethodRouter();
     const cleanDeleted = registerStorageMethods(router, store, runs, driver, localSpaceMeter(store.dataDir));
     const params = { id: 'one', clientRequestId: 'ee76320d-5171-4820-9ca5-8943cc048349' };
-    const context = { prepared: undefined } as Parameters<NonNullable<ReturnType<MethodRouter['get']>>>[1];
+    const context = { prepared: undefined, device: { deviceId: 'desk' } } as Parameters<NonNullable<ReturnType<MethodRouter['get']>>>[1];
     await router.get('conversations.delete')!(params, context);
     await cleanDeleted();
     expect(driver.environments.has('one')).toBe(false);
@@ -661,7 +661,7 @@ it('keeps the files of a deleted conversation while a backup is generated and re
     writeFileSync(messages, '{"id":1}\n');
     const router = new MethodRouter();
     const cleanDeleted = registerStorageMethods(router, store, runs, driver, localSpaceMeter(store.dataDir));
-    const context = { prepared: undefined } as Parameters<NonNullable<ReturnType<MethodRouter['get']>>>[1];
+    const context = { prepared: undefined, device: { deviceId: 'desk' } } as Parameters<NonNullable<ReturnType<MethodRouter['get']>>>[1];
     await router.get('conversations.delete')!({ id: 'one', clientRequestId: 'ee76320d-5171-4820-9ca5-8943cc048349' }, context);
     const filesDeleted = () => store.db.prepare("SELECT files_deleted_at FROM conversations WHERE id='one'").get()?.files_deleted_at;
 
@@ -916,7 +916,7 @@ it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)('gets access
     chmodSync(join(store.dataDir, 'workspaces/one/private'), 0o000);
     const router = new MethodRouter();
     const cleanDeleted = registerStorageMethods(router, store, runs, driver, localSpaceMeter(store.dataDir));
-    const context = { prepared: undefined } as Parameters<NonNullable<ReturnType<MethodRouter['get']>>>[1];
+    const context = { prepared: undefined, device: { deviceId: 'desk' } } as Parameters<NonNullable<ReturnType<MethodRouter['get']>>>[1];
     await router.get('conversations.delete')!({ id: 'one', clientRequestId: 'ee76320d-5171-4820-9ca5-8943cc048349' }, context);
     await cleanDeleted();
     expect(granted).toEqual(['workspaces/one']);

@@ -566,7 +566,7 @@ export function registerStorageMethods(
     environmentId(id);
     store.db.prepare(`UPDATE conversations SET deleted_at=${DELETED_AT_SQL} WHERE id=?`).run(store.now(), id);
     markDeleted(store, id);
-    currentService().deleteConversation(id);
+    currentService().deleteConversation(id, deviceId());
     if (viewers) store.afterCommit(() => viewers.end(id));
     if (startCleanup && row.files_deleted_at === null) store.afterCommit(() => cleanSoon(id, startCleanup));
   };

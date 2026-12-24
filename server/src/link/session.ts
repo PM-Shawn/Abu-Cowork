@@ -65,12 +65,22 @@ type DurableHandler<M extends RpcMethod> = (params: Params<M>, context: MethodCo
   record: (target: Store, result: Result<M>, at?: number) => void) => Promise<void>;
 type RegisteredDurableHandler = (params: never, context: MethodContext, record: RecordResult) => Promise<void>;
 
+/** What a request that failed is answered all the same (`MethodRouter.onFailure`). */
+export class FailureAnswer {
+  readonly result: unknown;
+
+  constructor(result: unknown) {
+    this.result = result;
+  }
+}
+
 /** Methods a session answers after `session.hello`; later work packages register theirs here. */
 export class MethodRouter {
   /** A service can stop accepting work before the surrounding link is drained. */
   stopping?: () => boolean;
   private readonly failures = new Map<string, (params: never, device: Device, error: unknown) => unknown>();
 
+  /** `handle` tidies up after a request that failed, and gives the error to answer, or a `FailureAnswer`. */
   onFailure<M extends RpcMethod>(method: M, handle: (params: Params<M>, device: Device, error: unknown) => unknown): void {
     this.failures.set(method, handle);
   }
@@ -570,6 +580,8 @@ export class Session {
       const error = this.deps.router.failure(method, message.params, this.device, cause);
       if (error instanceof RpcFailure) {
         await this.write(errorReply(id, error.code, error.message));
+      } else if (error instanceof FailureAnswer) {
+        await this.write(encodeLine({ jsonrpc: '2.0', id, result: methods[method as RpcMethod].result.parse(error.result) as never }));
       } else {
         // The daemon keeps serving other requests; the device learns the request failed.
         console.error(`[session] ${method} failed:`, error);

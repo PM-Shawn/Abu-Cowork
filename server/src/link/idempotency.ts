@@ -34,6 +34,11 @@ function canonical(value: unknown): unknown {
  * anew or uploaded its folder again: the digests in it say what the folder and the files hold.
  */
 function contentOf(method: string, content: Record<string, unknown>): Record<string, unknown> {
+  if (method === 'handoff.toDevice.complete') {
+    // The computer completes the same move with the package it has by now.
+    const { packageVersion: _version, ...move } = content;
+    return move;
+  }
   if (method !== 'tasks.create' || content.conversationId === undefined) return content;
   const { deviceId: _device, ...origin } = content.origin as Record<string, unknown>;
   const { uploadId: _upload, ...workspace } = content.workspace as Record<string, unknown>;

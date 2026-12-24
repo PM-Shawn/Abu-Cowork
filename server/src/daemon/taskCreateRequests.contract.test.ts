@@ -68,7 +68,7 @@ it('deletes the task an abandoned create request made, and refuses the request s
   const { conversationId } = await session.client.call('tasks.create', params);
   await session.client.call('tasks.abandonCreate', { createRequestId: params.clientRequestId, clientRequestId: randomUUID() });
   expect(conversation(conversationId)?.deleted_at).toBe(fixture.clock());
-  expect(deleted).toHaveBeenCalledWith(conversationId);
+  expect(deleted).toHaveBeenCalledWith(conversationId, device());
   await expect(session.client.call('tasks.create', params)).rejects.toMatchObject({ code: RpcErrorCode.createAbandoned });
   // Said again, it deletes nothing more.
   await session.client.call('tasks.abandonCreate', { createRequestId: params.clientRequestId, clientRequestId: randomUUID() });

@@ -1,6 +1,7 @@
 export * from './version.ts';
 export * from './liveOutput.ts';
 export * from './inputs.ts';
+export * from './moves.ts';
 export * from './libraryFiles.mjs';
 export * from './rpc.ts';
 export * from './errors.ts';

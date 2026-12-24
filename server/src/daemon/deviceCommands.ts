@@ -9,6 +9,8 @@ import { isRevokedRequest, recordedCommand, withCommandSeq, type CommandOutcome,
 export interface CommandTarget {
   conversationId: string;
   kind: CommandKind;
+  /** The request of the same device that this one ends or takes back. */
+  targetRequestId?: string;
   /** The refusal an unexpected error of the command is recorded as. Without it such an error records nothing. */
   refusalOf?: (error: unknown) => RpcFailure;
   /** Runs with the command's record, in its transaction. */
@@ -75,7 +77,7 @@ export function runCommand(store: Store, request: DeviceRequest, target: () => C
   }
   const command = target();
   if (!command) return unrecorded();
-  const { conversationId, kind, refusalOf } = command;
+  const { conversationId, kind, targetRequestId, refusalOf } = command;
   const carryOut = (): CommandOutcome => {
     const { seq, result: outcome } = withCommandSeq(store, conversationId, () => store.transaction<CommandOutcome>(() => {
       const result = work(command);
@@ -89,8 +91,9 @@ export function runCommand(store: Store, request: DeviceRequest, target: () => C
       return { refusal: { code: refusal.code, message: refusal.message } };
     }));
     const accepted = 'result' in outcome;
-    store.db.prepare(`INSERT INTO commands (conversation_id, seq, device_id, request_id, kind, digest, outcome, at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(conversationId, seq, deviceId, params.clientRequestId, kind, digest, JSON.stringify(outcome), store.now());
+    store.db.prepare(`INSERT INTO commands (conversation_id, seq, device_id, request_id, kind, digest, target_device_id, target_request_id, outcome, at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(conversationId, seq, deviceId, params.clientRequestId, kind, digest,
+      targetRequestId === undefined ? null : deviceId, targetRequestId ?? null, JSON.stringify(outcome), store.now());
     if (accepted && !OF_ITS_MAKER.has(kind) && !isRefusal(outcome)) {
       store.db.prepare('UPDATE conversation_heads SET foreign_seq = COALESCE(foreign_seq, ?) WHERE conversation_id = ?').run(seq, conversationId);
     }

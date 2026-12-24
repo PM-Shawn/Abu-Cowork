@@ -6,9 +6,10 @@ import type { Store } from '../store/store';
 import { conversationNow } from './conversationNow';
 import { requireFinishedFileOps } from './fileOps';
 import { readConversationGoal } from './goals';
-import { conversationBundle, unfinishedMove } from './handoff';
+import { conversationBundle } from './handoff';
 import { positionOf, preparationOf, recordOf } from './inputRecords';
 import type { InputRow } from './inputs';
+import { unfinishedMove } from './moves';
 import { startedRunService, type RunService } from './runs';
 import { rejectReservedConversationId } from './workspaces';
 

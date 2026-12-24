@@ -393,6 +393,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
     }).finally(() => { cleaning = undefined; });
     link.events.prune();
     pruneRequestResults(store);
+    runs?.expireMoves();
   }, SWEEP_INTERVAL_MS);
   sweep.unref();
   const updateTimer = setInterval(() => {

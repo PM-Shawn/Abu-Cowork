@@ -7,7 +7,10 @@ import type { Store } from '../store/store';
 /** What the server did to a conversation by itself, or as the effect of a device's command. */
 export type ServerEventKind =
   | 'input.added' | 'input.running' | 'input.waiting' | 'input.requeued' | 'input.ended' | 'input.revoked'
-  | 'move.ready' | 'move.failed' | 'location.released' | 'restore';
+  | 'move.ready' | 'move.ended' | 'location.released' | 'restore';
+
+/** The device request a command is about, other than the one that carries it. */
+export interface TargetRequest { deviceId: string; requestId: string }
 
 /** `live`: the result is a `Conclusion`. */
 export type CommandOutcome = { result: unknown; live?: true } | { refusal: { code: RpcErrorCode; message: string } };
@@ -70,17 +73,22 @@ export function recordedCommand(store: Store, deviceId: string, requestId: strin
   return row && { kind: row.kind, conversationId: row.conversation_id, seq: row.seq, digest: row.digest, outcome: JSON.parse(row.outcome) as CommandOutcome };
 }
 
-/** The device took the request back (`inputs.revoke`): it has no effect any more. */
+/** The device took the request back (`inputs.revoke`, `handoff.toDevice.revoke`): it has no effect any more. */
 export function isRevokedRequest(store: Pick<Store, 'db'>, deviceId: string, requestId: string): boolean {
-  return store.db.prepare('SELECT 1 FROM revocations WHERE device_id = ? AND source_request_id = ?').get(deviceId, requestId) !== undefined;
+  return store.db.prepare(`SELECT 1 FROM revocations WHERE device_id = ? AND source_request_id = ?
+    UNION ALL SELECT 1 FROM commands WHERE target_device_id = ? AND target_request_id = ? AND kind = 'moveBack.revoke'`)
+    .get(deviceId, requestId, deviceId, requestId) !== undefined;
 }
 
 /**
- * Records what the server did to the conversation; call it in the transaction that does it. An
- * input a device's command brings is part of that command.
+ * Records what the server did to the conversation, and answers with its number; call it in the
+ * transaction that does it. An input a device's command brings is part of that command.
  */
-export function appendEvent(store: Pick<Store, 'db' | 'now'>, conversationId: string, kind: ServerEventKind, details: Record<string, unknown> = {}): void {
-  if (kind === 'input.added' && carriedOut.get(store)?.has(conversationId)) return;
-  store.db.prepare('INSERT INTO commands (conversation_id, seq, kind, outcome, at) VALUES (?, ?, ?, ?, ?)')
-    .run(conversationId, nextSeq(store, conversationId), kind, JSON.stringify(details), store.now());
+export function appendEvent(store: Pick<Store, 'db' | 'now'>, conversationId: string, kind: ServerEventKind, details: Record<string, unknown> = {},
+  target?: TargetRequest): number | undefined {
+  if (kind === 'input.added' && carriedOut.get(store)?.has(conversationId)) return undefined;
+  const seq = nextSeq(store, conversationId);
+  store.db.prepare(`INSERT INTO commands (conversation_id, seq, kind, target_device_id, target_request_id, outcome, at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)`).run(conversationId, seq, kind, target?.deviceId ?? null, target?.requestId ?? null, JSON.stringify(details), store.now());
+  return seq;
 }

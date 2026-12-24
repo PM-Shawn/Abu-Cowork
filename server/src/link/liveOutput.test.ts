@@ -63,7 +63,7 @@ function fixture() {
     await vi.advanceTimersByTimeAsync(0);
   };
   const remove = () => store.transaction(() => {
-    router.get('conversations.delete')!({ id: 'c', clientRequestId: 'ee76320d-5171-4820-9ca5-8943cc048349' }, {} as never);
+    router.get('conversations.delete')!({ id: 'c', clientRequestId: 'ee76320d-5171-4820-9ca5-8943cc048349' }, { device: { deviceId: 'desk' } } as never);
   });
   return { connect, events, send, remove, output, store };
 }

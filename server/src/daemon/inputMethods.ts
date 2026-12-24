@@ -10,11 +10,11 @@ import { refusalCodeOf, type CommandTarget } from './deviceCommands';
 import { confirmPlace, conversationNow, isDeleted, requireHere } from './conversationNow';
 import { requireFinishedFileOps } from './fileOps';
 import { readConversationGoal } from './goals';
-import { unfinishedMove } from './handoff';
 import { inFolder } from './heldFolder';
 import { inputAttachments, isStopping, recordOf } from './inputRecords';
 import { findInput, holdOf, inputSender, openInputs, receiveInput, recordRevocation, requireNotRevoked, type InputRow } from './inputs';
 import { messageFilesFolder, releaseMessageFiles } from './messageFiles';
+import { offeredPlaces, unfinishedMove, type MoveCause } from './moves';
 import { openInFolder } from './results';
 import { startedRunService, type RunService } from './runs';
 import { rejectReservedConversationId } from './workspaces';
@@ -39,8 +39,8 @@ function guardConversation(router: MethodRouter, store: Store,
  * Carries out `work` on the messages of a conversation. A move to a computer that has not ended may
  * have packed them already: it ends, and the conversation goes on here.
  */
-function endingMove(runs: RunService, conversationId: string, work: () => void): void {
-  const moved = runs.endMove(conversationId);
+function endingMove(runs: RunService, conversationId: string, cause: MoveCause, work: () => void): void {
+  const moved = runs.endMove(conversationId, cause);
   work();
   if (moved) runs.cancelHandoff(conversationId);
 }
@@ -83,7 +83,7 @@ export function registerInputMethods(router: MethodRouter, store: Store, get: ()
       throw new RetryableRpcFailure(RpcErrorCode.conversationBusy, 'The conversation is moving to a computer');
     }
     if (newMessageId !== undefined) requireNotRevoked(store, deviceId, conversationId, newMessageId);
-    endingMove(runs(), conversationId, () => {
+    endingMove(runs(), conversationId, { endedBy: 'messageDecided', by: deviceId }, () => {
       const current = findInput(store, conversationId, messageId)!;
       if (decision !== 'send') runs().withdrawInput(conversationId, current);
       else runs().sendWaiting(conversationId, current,
@@ -96,7 +96,7 @@ export function registerInputMethods(router: MethodRouter, store: Store, get: ()
   router.registerCommand('tasks.continue', about('continue'), ({ conversationId, goalId }, { device: { deviceId } }) => {
     requireHere(store, conversationId);
     if (unfinishedMove(store, conversationId)
-      && (holdOf(store, conversationId) === 'none' || !openInputs(store, conversationId).some(row => row.state === 'queued'))) {
+      && (holdOf(store, conversationId) === 'none' || ![...openInputs(store, conversationId), ...offeredPlaces(store, conversationId)].some(({ state }) => state === 'queued'))) {
       throw new RetryableRpcFailure(RpcErrorCode.conversationBusy, 'The conversation is moving to a computer');
     }
     const goal = readConversationGoal(store, conversationId);
@@ -107,7 +107,7 @@ export function registerInputMethods(router: MethodRouter, store: Store, get: ()
         outcome: 'goalChanged', goal: readConversationGoal(store, conversationId), replayed: false, now: conversationNow(store, deviceId, conversationId),
       }));
     }
-    runs().continueWork(conversationId, resumes ? goalId : undefined);
+    runs().continueWork(conversationId, resumes ? goalId : undefined, deviceId);
     confirmPlace(store, conversationId);
     return new Conclusion({ outcome: 'accepted' });
   });
@@ -209,7 +209,7 @@ export function registerInputRevocation(router: MethodRouter, store: Store, runs
 
     recordRevocation(store, { deviceId, conversationId, messageId, sourceKind, sourceRequestId, mode });
     if (row && row.state !== 'handed' && row.state !== 'ended') {
-      endingMove(runs(), conversationId, () => {
+      endingMove(runs(), conversationId, { endedBy: 'messageWithdrawn', by: deviceId }, () => {
         const current = findInput(store, conversationId, messageId)!;
         if (current.state === 'running') runs().stopWork(conversationId, runs().currentRun(conversationId)?.input_id ?? null);
         else runs().withdrawInput(conversationId, current);

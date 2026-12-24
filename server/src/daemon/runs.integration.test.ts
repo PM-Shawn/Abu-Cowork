@@ -946,6 +946,7 @@ describe('RunService', () => {
   it.each([false, true])('preserves transferred follow-up order (move back before processing: %s)', async moveBack => {
     const held = heldAnswer();
     const fixture = await open({ answer: (_call, index) => moveBack && index === 0 ? held.promise : 'Done.' });
+    setSetting(fixture.store, 'dataEpoch', 'data-1');
     const router = new MethodRouter();
     registerHandoffMethods(router, fixture.store, () => fixture.service, fixture.events, async () => []);
     const device = registerDevice(fixture.store, { publicKey: 'desktop-key', name: 'Desktop', type: 'desktop', appVersion: '1', protocolVersion: 1 });
@@ -2830,7 +2831,7 @@ describe('RunService', () => {
       fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
       await until(fixture, () => fixture.model.calls.length === 2);
 
-      expect(router.get('tasks.stop')!({ conversationId: 'a', clientRequestId: STOP_REQUEST } as never, {} as never)).toEqual({ ok: true });
+      expect(router.get('tasks.stop')!({ conversationId: 'a', clientRequestId: STOP_REQUEST } as never, STOP_CONTEXT)).toEqual({ ok: true });
       expect(fixture.store.db.prepare('SELECT stop_at_step_boundary FROM runs WHERE id = ?').get(runOf(fixture, 'a').id)).toEqual({ stop_at_step_boundary: 1 });
       // The daemon is killed right after it answered.
       await fixture.restart();
@@ -2856,7 +2857,7 @@ describe('RunService', () => {
       // The worker is spawned right after the environment exists; the stop comes before it answers.
       const created = localDriver(fixture, {
         create: (_envId, handle) => {
-          setImmediate(() => { opened.answered = router.get('tasks.stop')!({ conversationId: 'a', clientRequestId: STOP_REQUEST } as never, {} as never); });
+          setImmediate(() => { opened.answered = router.get('tasks.stop')!({ conversationId: 'a', clientRequestId: STOP_REQUEST } as never, STOP_CONTEXT); });
           return handle;
         },
       });
@@ -3236,3 +3237,4 @@ describe('RunService', () => {
 });
 
 const STOP_REQUEST = '00000000-0000-4000-8000-000000000001';
+const STOP_CONTEXT = { device: { deviceId: 'desk' } } as MethodContext;

@@ -5,7 +5,7 @@ import type { Store } from '../store/store';
 import { testStore } from '../testing/fixtures';
 import {
   acceptSteering, addInput, advance, continueQueue, conversationsWithQueue, endInput, endRetryWait, findInput, finishStopped, grantInput, handInputs,
-  holdAfter, holdOf, inputBody, inputText, nextHold, nextInput, openInputs, prepareInput, resendInput, retryInput, retryWaits, returnPrepared,
+  holdAfter, holdOf, inputBody, inputText, nextHold, nextInput, offerInputs, openInputs, prepareInput, resendInput, retryInput, retryWaits, returnOffered, returnPrepared,
   settleInputs, stoppedInputs, takeInput, takeSteering, type Hold, type HoldAction, type NewInput,
 } from './inputs';
 
@@ -253,6 +253,23 @@ it('hands the person\'s open messages to the computer and ends its own', () => {
   expect(holdOf(store, 'a')).toBe('none');
   add('open');
   expect(row('open')).toMatchObject({ state: 'queued', holder: null });
+});
+
+it('offers messages to a computer and puts them back as they stood', () => {
+  add('retrying');
+  run('retrying');
+  retryInput(store, row('retrying'), 'environmentStartFailed');
+  add('uncertain', { mayHaveRun: true });
+  add('later');
+  const before = openInputs(store, 'a');
+  const places = before.map(({ message_id: messageId, state, position }) => ({ messageId, state: state as 'queued' | 'waiting', position }));
+  offerInputs(store, 'a', ['retrying', 'uncertain']);
+  expect(openInputs(store, 'a').map(({ message_id: id, state }) => [id, state])).toEqual([['retrying', 'offered'], ['uncertain', 'offered'], ['later', 'queued']]);
+  expect(nextInput(store, 'a')?.message_id).toBe('later');
+  // One the person dropped meanwhile stays away.
+  endInput(store, row('uncertain'));
+  returnOffered(store, 'a', places);
+  expect(openInputs(store, 'a')).toEqual(before.filter(({ message_id: id }) => id !== 'uncertain'));
 });
 
 describe('hold', () => {

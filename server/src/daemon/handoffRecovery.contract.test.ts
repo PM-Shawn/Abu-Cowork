@@ -22,7 +22,7 @@ import { manualClock, testDir, testStore } from '../testing/fixtures';
 import { newRequestId } from '../testing/linkFixture';
 import { registerHandoffMethods, revokeAllHandoffs } from './handoff';
 import { applyFileOps, renameAfterCommit } from './fileOps';
-import { addInput, takeInput } from './inputs';
+import { addInput, returnOffered, takeInput } from './inputs';
 import { registerMirrorMethods } from './mirrors';
 import { localSpaceMeter, registerStorageMethods } from './storage';
 import { registerRunMethods, RunService, startedRunService } from './runs';
@@ -136,7 +136,10 @@ afterEach(async () => { storageFault.renameTarget = ''; await f.close(); vi.useR
 
 it.each(['preparing', 'staged'])('resumes a %s transfer at startup without a pending query', async state => {
   const request = await f.prepareQuestion();
+  // The server stopped before the package was ready.
   f.db.prepare("UPDATE settings SET value=? WHERE key='handoff:ready:notes'").run(state);
+  returnOffered(f.store, 'notes', [{ messageId: f.input.id, state: 'queued', position: 1 }]);
+  f.db.exec("UPDATE conversation_heads SET package_version=NULL WHERE conversation_id='notes'");
   if (state === 'preparing') f.db.exec("DELETE FROM handoff_packages WHERE conversation_id='notes'");
   f.changes.mockClear();
   const resume = registerHandoffMethods(new MethodRouter(), f.store, () => f.service, f.events, f.changes);

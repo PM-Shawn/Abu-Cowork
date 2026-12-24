@@ -119,6 +119,8 @@ const conversationItem = z.strictObject({
   contentRevision: uint,
   // The number of the last command of the conversation (`commandResult`).
   seq: uint.optional(),
+  // The move to the calling computer that has not ended.
+  move: z.strictObject({ requestId: id, state: z.enum(['preparing', 'ready']) }).optional(),
   // A queued or waiting cloud task: its place in the queue, or what it waits for, as `run.state`
   // tells them; a computer that missed those events still shows them.
   queuePosition: uint.optional(),
@@ -198,7 +200,7 @@ export const commandKind = z.enum([
   'create', 'abandonCreate', 'send', 'compact', 'queue', 'configure', 'stop', 'delete',
   'goal.set', 'goal.edit', 'goal.pause', 'goal.resume', 'goal.clear', 'goal.continue',
   'approval.decide', 'question.answer', 'outcome.resolve', 'results.applied', 'mirror.first',
-  'toCloud', 'moveBack.request', 'moveBack.cancel', 'moveBack.complete', 'reclaim', 'release',
+  'toCloud', 'moveBack.request', 'moveBack.cancel', 'moveBack.revoke', 'moveBack.complete', 'reclaim', 'release',
   'input.decide', 'input.revoke', 'continue', 'retryNow',
 ]);
 export type CommandKind = z.output<typeof commandKind>;
@@ -214,7 +216,7 @@ const askedCommand = { known: z.literal(true), seq: z.int().positive(), now: con
 const commandAnswer = z.union([
   z.strictObject({ known: z.literal(false), revoked: z.boolean(), now: conversationNow }),
   z.strictObject({ ...askedCommand, outcome: z.literal('refused'), refusalCode: z.int() }),
-  // `result`: what the request would be answered if it were sent again.
+  // `result`: what the request would be answered if it were sent again; for `moveBack.request` where the move is (`moveStage`).
   z.strictObject({ ...askedCommand, outcome: z.literal('accepted'), result: jsonValue }),
 ]);
 

@@ -74,7 +74,7 @@ The default Vitest gate continues to check the shared history and file selection
 |---|---|
 | Unit (`*.test.ts(x)`, Vitest) | 1337 |
 | Integration (`*.integration.test.ts`) | 88 |
-| Contract (`*.contract.test.ts`) | 264 |
+| Contract (`*.contract.test.ts`) | 265 |
 | Enterprise (`enterprise-tests/**`, `npm run test:enterprise`, private build only — not in the default gate) | 60 |
 | Quarantined (`src/__tests__/quarantine/`) | 0 |
 | Quarantined specs (`e2e/**/*.spec.ts`, `tests/e2e/**/*.spec.ts`) | 0 |

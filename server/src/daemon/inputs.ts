@@ -87,7 +87,7 @@ export interface NewInput {
   seenFact?: InputFact;
 }
 
-const OPEN = "('queued', 'waiting', 'preparing', 'running')";
+const OPEN = "('queued', 'waiting', 'preparing', 'running', 'offered')";
 
 /** An input's fact only moves forward; `ranIn` is written with the first step. */
 export function advance(current: Pick<InputRow, 'fact' | 'ran_in'>, fact: InputFact, ranIn: string): Pick<InputRow, 'fact' | 'ran_in'> {
@@ -128,9 +128,9 @@ export function openInputs(store: Pick<Store, 'db'>, conversationId: string): In
     .all(conversationId) as unknown as InputRow[];
 }
 
-/** No run has taken it: it waits in the queue, or for the person. */
+/** No run has taken it: it waits in the queue, for the person, or for the computer the conversation moves to. */
 export function isPending(row: InputRow): boolean {
-  return row.state === 'waiting' || (row.state === 'queued' && row.run_id === null);
+  return row.state === 'waiting' || row.state === 'offered' || (row.state === 'queued' && row.run_id === null);
 }
 
 /** The next run may go on in the environment the conversation has. One whose run could not start has nothing there. */
@@ -413,19 +413,40 @@ export function finishStopped(store: Pick<Store, 'db'>, conversationId: string, 
 
 // ── Leaving the server ───────────────────────────────────────────────────
 
+/** The package that goes to a computer lists these messages: those that wait start nothing until the move has ended. */
+export function offerInputs(store: Pick<Store, 'db'>, conversationId: string, messageIds: readonly string[]): void {
+  for (const row of openInputs(store, conversationId)) {
+    if ((row.state === 'queued' || row.state === 'waiting') && messageIds.includes(row.message_id)) update(store, row, { state: 'offered' });
+  }
+}
+
+/** The move ended with the conversation still here: the messages stand as they did before, as `places` tells. */
+export function returnOffered(store: Pick<Store, 'db'>, conversationId: string,
+  places: readonly { messageId: string; state: 'queued' | 'waiting'; position: number }[]): void {
+  for (const { messageId, state, position } of places) {
+    const row = findInput(store, conversationId, messageId);
+    if (row?.state === 'offered') update(store, row, { state, position });
+  }
+}
+
 /** Ends every input the conversation has here. */
 export function endInputs(store: Pick<Store, 'db'>, conversationId: string): void {
   for (const row of openInputs(store, conversationId)) endInput(store, row);
   setHold(store, conversationId, 'none');
 }
 
-/** The conversation went to a computer with the person's open messages, by the move `handoffId`. The server's own inputs stay behind. */
-export function handInputs(store: Pick<Store, 'db'>, conversationId: string, deviceId: string, handoffId: string, saved: ReadonlySet<string>): void {
-  for (const row of openInputs(store, conversationId)) {
-    if (row.hidden || row.source !== 'user' || isSaved(row, saved)) endInput(store, row, isSaved(row, saved));
-    else update(store, row, { state: 'handed', holder: deviceId, handoff_id: handoffId, steer_run_id: null });
-  }
+/** The person's open messages that the conversation's files do not hold: a move takes them along, and leaves the server's own inputs behind. */
+export function movingInputs(store: Pick<Store, 'db'>, conversationId: string, saved: ReadonlySet<string>): InputRow[] {
+  return openInputs(store, conversationId).filter(row => !row.hidden && row.source === 'user' && !isSaved(row, saved));
+}
+
+/** The conversation went to a computer with the person's open messages, by the move `handoffId`. Returns those messages. */
+export function handInputs(store: Pick<Store, 'db'>, conversationId: string, deviceId: string, handoffId: string, saved: ReadonlySet<string>): InputRow[] {
+  const handed = movingInputs(store, conversationId, saved);
+  for (const row of handed) update(store, row, { state: 'handed', holder: deviceId, handoff_id: handoffId, steer_run_id: null });
+  for (const row of openInputs(store, conversationId)) endInput(store, row, isSaved(row, saved));
   holdAfter(store, conversationId, 'moved');
+  return handed;
 }
 
 // ── Taken back ───────────────────────────────────────────────────────────

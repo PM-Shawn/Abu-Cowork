@@ -6,99 +6,36 @@ import {
   attachmentsDigestSource, conversationSnapshot, INPUT_CHUNK_BYTES, inputDigestSource, RpcErrorCode, type InputAttachment, type InputRecord,
 } from '@abu/protocol';
 import { resetGoalDriverForTest } from '@/core/goal/goalDriver';
-import { createEventLog } from '../link/events';
-import { MethodRouter, SessionRegistry } from '../link/session';
-import { DATA_EPOCH_SQL } from '../store/settings';
-import { testStore } from '../testing/fixtures';
 import { newRequestId } from '../testing/linkFixture';
 import { readConversationGoal } from './goals';
-import { pendingHandoff, registerHandoffMethods, unfinishedMove } from './handoff';
+import { pendingHandoff, unfinishedMove } from './moves';
 import { imageEditOf, recordImageEdit } from './imageEdits';
-import { registerInputMethods } from './inputMethods';
 import { addInput, findInput, handInputs, holdAfter, holdOf, inputOrigin, inputText, openInputs, type NewInput } from './inputs';
 import { recordMessageFiles } from './messageFiles';
-import { registerRunMethods, RunService } from './runs';
-import { registerSnapshotMethod } from './snapshot';
-import { localSpaceMeter, registerStorageMethods } from './storage';
+import { ID, openConversation } from './testing/conversationFixture';
 import { openFileSession, type FileSession } from './testing/fileServer';
-import { LocalConnectorDriver, LocalEnvDriver } from './testing/localEnvDriver';
-import * as workerProcess from './workerProcess';
-import { createTasks, registerTaskMethods, workspaceDirectory } from './workspaces';
+import { LocalEnvDriver } from './testing/localEnvDriver';
+import { workspaceDirectory } from './workspaces';
 
 // The requests of servers advertising `inputs`, through a real session and the real run service.
 // Only the worker process is a stand-in: it runs until a test ends it.
 
 const NOW = 1_796_860_800_000;
-const ID = 'notes';
 
-type Worker = { handler: workerProcess.WorkerHandler; exit: PromiseWithResolvers<number> };
-
-async function open() {
-  const { store, clock, dispose } = testStore();
-  const events = createEventLog(store);
-  const router = new MethodRouter();
-  const dir = store.dataDir;
-  const driver = new LocalEnvDriver(dir);
-  const workers: Worker[] = [];
-  vi.spyOn(workerProcess, 'spawnWorker').mockImplementation(({ handler }) => {
-    const exit = Promise.withResolvers<number>();
-    return {
-      exited: exit.promise, stderr: () => '', running: () => true, notify: () => {},
-      request: async (method) => {
-        if (method === 'worker.start') workers.push({ handler, exit });
-        return { ok: true };
-      },
-      kill: async () => { exit.resolve(-1); return exit.promise; },
-    };
-  });
-  const service = await RunService.start({
-    store, events: () => events, cpus: 2, totalMemoryBytes: 4 * 1024 ** 3,
-    settings: () => ({ revision: 1, settings: { language: 'en-US', permissionMode: 'smart', activeModel: { providerId: 'p', modelId: 'm' } } }),
-    deviceTools: () => [], connectors: () => [], connectorDriver: async () => new LocalConnectorDriver(join(dir, 'connector-environments')),
-    envDriver: driver, imageVersion: 'test', resourceDir: dir, workerPath: join(dir, 'worker.mjs'),
-    egress: () => { throw new Error('Unexpected worker request'); },
-  });
-  const runs = () => service;
-  registerRunMethods(router, runs);
-  registerInputMethods(router, store, runs);
-  registerSnapshotMethod(router, store, runs);
-  registerTaskMethods(router, createTasks(store, runs));
-  registerHandoffMethods(router, store, runs, events, async () => []);
-  registerStorageMethods(router, store, service, driver, localSpaceMeter(dir), () => true, events.viewers);
-  const registry = new SessionRegistry();
-  const desk = await openFileSession(store, { router, events, registry });
-  store.db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,workspace_kind,workspace_id,status,permission_mode,model,origin_device_id,created_at,updated_at)
-    VALUES(?,'Notes','cloud',${DATA_EPOCH_SQL},'empty',?,'finished','standard','{"providerId":"p","modelId":"m"}',?,1,2)`).run(ID, ID, desk.device.deviceId);
-  mkdirSync(join(dir, 'conversations', ID, 'runs'), { recursive: true });
-  mkdirSync(workspaceDirectory(dir, 'empty', ID), { recursive: true });
-  return {
-    store, clock, events, service, workers, router, registry, desk,
-    close: async () => {
-      await desk.close();
-      await service.halt();
-      dispose();
-    },
-  };
-}
-
-let f: Awaited<ReturnType<typeof open>>;
+let f: Awaited<ReturnType<typeof openConversation>>;
 let client: FileSession['client'];
 let deviceId: string;
 beforeEach(async () => {
   vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
   vi.setSystemTime(NOW);
   resetGoalDriverForTest();
-  f = await open();
+  f = await openConversation();
   client = f.desk.client;
   deviceId = f.desk.device.deviceId;
 });
 afterEach(async () => { await f.close(); vi.restoreAllMocks(); vi.useRealTimers(); });
 
-async function advance(ms = 0) {
-  f.clock.advance(ms);
-  await vi.advanceTimersByTimeAsync(ms);
-  while (f.service['work'].size) await Promise.all(f.service['work']);
-}
+const advance = (ms = 0) => f.advance(ms);
 
 const sha256 = (text: string | Buffer) => createHash('sha256').update(text).digest('hex');
 const row = (messageId: string, conversationId = ID) => findInput(f.store, conversationId, messageId);
@@ -328,12 +265,17 @@ describe('inputs.decide', () => {
   });
 
   it('ends the move whose package holds the message, and refuses to send while the package is being made', async () => {
-    waiting('one', false);
+    waiting('one', true);
+    waiting('never', false);
     await moveReady();
-    expect(await decide('one', 'never', 'send')).toMatchObject({ outcome: 'accepted' });
+    expect([stateOf('one'), stateOf('never')]).toEqual(['offered', 'offered']);
+    expect(await decide('never', 'never', 'send')).toMatchObject({ outcome: 'refused' });
+    expect(unfinishedMove(f.store, ID)?.state).toBe('ready');
+    expect(await decide('one', 'mayHaveRun', 'send', 'again')).toMatchObject({ outcome: 'accepted' });
     expect(pendingHandoff(f.store, ID)).toBeUndefined();
+    expect(stateOf('never')).toBe('waiting');
     await advance();
-    expect(stateOf('one')).toBe('running');
+    expect(stateOf('again')).toBe('running');
     // The run goes to its next step before the package is made.
     waiting('two', false);
     await client.call('handoff.toDevice.request', { conversationId: ID, deviceId, locationRevision: await revision(), clientRequestId: newRequestId() });

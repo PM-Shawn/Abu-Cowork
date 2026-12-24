@@ -1,4 +1,4 @@
-import type { InputAttachment, InputPosition, InputRecord, Preparation } from '@abu/protocol';
+import type { InputAttachment, InputPosition, InputRecord, MovedInputs, Preparation } from '@abu/protocol';
 import type { Store } from '../store/store';
 import { readConversationGoal } from './goals';
 import { inputBody, inputOrigin, inputSender, openInputs, type InputRow } from './inputs';
@@ -39,6 +39,15 @@ export function positionOf(store: Pick<Store, 'db'>, row: InputRow, deviceId: st
     ...(row.prep_reason !== null && {
       prepReason: row.prep_reason, prepAttempt: row.prep_attempt, ...(row.prep_retry_at !== null && { prepRetryAt: row.prep_retry_at }),
     }),
+  };
+}
+
+/** How the message stands for the computer it goes to: a run that was given it leaves it for the person to decide. */
+export function movedPosition(row: InputRow): MovedInputs['positions'][number] {
+  if (row.state === 'handed' || row.state === 'offered' || row.state === 'ended') throw new Error(`The input ${row.message_id} is ${row.state}`);
+  return {
+    messageId: row.message_id, state: row.state === 'waiting' || row.state === 'running' ? 'waiting' : 'queued', position: row.position,
+    ...(row.seen_fact !== null && row.seen_fact !== 'never' && { seenFact: row.seen_fact }),
   };
 }
 

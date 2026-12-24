@@ -20,6 +20,7 @@ import { keepMessageFiles, leavingMessageFiles } from './messageFiles';
 import { normalizeObjective } from '@/core/goal/goalTransitions';
 import { readConversationGoal } from './goals';
 import { readImageEdit, recordImageEdit } from './imageEdits';
+import { moveStageOf, requireNotMoving, unfinishedMove } from './moves';
 import { queuedInputsFor, queuePositions, runInputId } from './queue';
 import { currentWait } from './waits';
 import { requireTeam, teamLabel } from './teams';
@@ -321,6 +322,7 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
         workspace_id: string | null;
       } | undefined;
       if (!conversation) throw new RpcFailure(RpcErrorCode.notFound, 'Conversation not found');
+      if (record) requireNotMoving(store, params.conversationId);
       const kind = conversation.workspace_kind ?? 'empty';
       const id = conversation.workspace_id ?? params.conversationId;
       const workspace: ConversationWorkspace = { kind, id, root: workspaceDirectory(store.dataDir, kind, id) };
@@ -384,13 +386,20 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
         const answered = { known: true as const, kind, seq, now: conversationNow(store, deviceId, conversationId) };
         const refusalCode = refusalCodeOf(outcome);
         if ('refusal' in outcome || refusalCode !== undefined) return { ...answered, outcome: 'refused', refusalCode: refusalCode! };
+        // The request only asks for the move: what became of it is the answer.
+        if (kind === 'moveBack.request') return { ...answered, outcome: 'accepted', result: { ...moveStageOf(store, conversationId, { deviceId, requestId })! } };
         return { ...answered, outcome: 'accepted', result: commandAnswer(store, deviceId, { kind, conversationId, outcome }, true) as z.core.util.JSONType };
       }
       const recorded = { known: true as const, kind, conversationId, seq };
       return 'refusal' in outcome ? { ...recorded, refusal: outcome.refusal } : { ...recorded, result: outcome.result as z.core.util.JSONType };
     },
 
-    list(): ConversationItem[] {
+    /** `deviceId`: the computer that asks, which is shown its own unfinished moves. */
+    list(deviceId?: string): ConversationItem[] {
+      const move = (id: string): Pick<ConversationItem, 'move'> => {
+        const own = unfinishedMove(store, id);
+        return own && own.deviceId === deviceId ? { move: { requestId: own.requestId, state: own.state } } : {};
+      };
       const rows = store.db.prepare(`SELECT c.*,revision.value AS location_revision,d.name AS device_name,m.received_lines,
         c.location_epoch IS ${DATA_EPOCH_SQL} AS location_current,COALESCE(h.seq,0) AS seq
         FROM conversations c LEFT JOIN conversation_heads h ON h.conversation_id=c.id LEFT JOIN settings revision ON revision.key='handoff:revision:' || c.id
@@ -439,6 +448,7 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
           ...(row.device_id && { deviceId: row.device_id, remoteControl: sessions?.controlState(row.device_id) ?? 'offline' }),
           ...(row.device_name && { deviceName: row.device_name }),
           ...(row.received_lines !== null && { receivedLines: row.received_lines }),
+          ...(row.location === 'cloud' ? move(row.id) : {}),
           status: (row.status === 'stoppedForHandoff' ? 'stopped' : row.status) as ConversationItem['status'],
           updatedAt: row.updated_at,
           contentRevision: row.content_revision,
@@ -490,7 +500,7 @@ export function registerTaskMethods(router: MethodRouter, tasks: Tasks): void {
   router.registerCommand('tasks.compact', ({ conversationId }) => ({ conversationId, kind: 'compact' }),
     (params, context) => tasks.compact(context.device.deviceId, params));
   router.register('commands.result', ({ requestId, conversationId }, { device }) => tasks.commandResult(device.deviceId, requestId, conversationId));
-  router.register('conversations.list', ({ deletedSince }) => ({ items: tasks.list(), ...tasks.deleted(deletedSince) }));
+  router.register('conversations.list', ({ deletedSince }, { device }) => ({ items: tasks.list(device.deviceId),...tasks.deleted(deletedSince) }));
 }
 
 /**

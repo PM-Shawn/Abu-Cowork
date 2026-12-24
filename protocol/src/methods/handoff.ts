@@ -1,4 +1,6 @@
 import { z } from 'zod';
+import { conversationNow } from '../inputs.ts';
+import { movedInputs, moveStage, unfinishedMoveStage } from '../moves.ts';
 import { ack, base64, clientRequestId, id, jsonObject, jsonValue, mutation, sha256, uint } from './common.ts';
 import { fileChanges } from './files.ts';
 import { handoffQueuedInput, modelRef, permissionMode, taskMethods, taskOrigin } from './tasks.ts';
@@ -16,13 +18,20 @@ const handoffPackage = z.strictObject({
   todos: z.array(jsonObject),
   plannedSteps: z.array(jsonObject),
   queuedInputs: z.array(handoffQueuedInput).optional(),
+  /** The same messages with their records (servers advertising `inputs`). */
+  inputs: movedInputs.optional(),
   permissionMode,
 });
+const answered = { replayed: z.boolean(), now: conversationNow };
 const conversationMutation = mutation({ conversationId: id });
 const handoffChunk = z.strictObject({ data: base64.max(11184812), nextOffset: uint.nullable() });
 const handoffIdentity = { conversationId: id, deviceId: id, requestId: id };
 const pendingIdentity = { conversationId: id, requestId: id };
-export const handoffPayload = z.strictObject({ ...handoffIdentity, package: handoffPackage, changes: fileChanges });
+/** `handoffId` and `packageVersion` name the package that is ready: nothing in it changes after that. */
+const packageIdentity = { handoffId: id, packageVersion: uint };
+export const handoffPayload = z.strictObject({
+  ...handoffIdentity, ...z.strictObject(packageIdentity).partial().shape, package: handoffPackage, changes: fileChanges,
+});
 export const localStepIdentity = { toolUseId: id, argsSha256: sha256 };
 export const localStepFields = {
   ...localStepIdentity, deviceId: id, tool: id, input: jsonObject, reason: z.string().min(1),
@@ -53,9 +62,27 @@ export const handoffMethods = {
   /**
    * `cancelled` when the move back was refused, or when no move back is pending, its records have
    * expired and the conversation is not on the calling computer; an ack when it completed or the
-   * conversation is there.
+   * conversation is there. With the `packageVersion` the computer installed (servers advertising
+   * `inputs`) the answer tells where the move is: a `state` says that it is not completed, and that
+   * of an ended move how it ended.
    */
-  'handoff.toDevice.complete': { params: mutation({ conversationId: id, requestId: id }), result: z.union([ack, z.strictObject({ state: z.literal('cancelled') })]) },
+  'handoff.toDevice.complete': {
+    params: mutation({ conversationId: id, requestId: id, packageVersion: uint.optional() }),
+    result: z.union([
+      ack, z.strictObject({ state: z.literal('cancelled') }),
+      z.strictObject({ ok: z.literal(true), move: z.literal('completed'), ...answered }),
+      unfinishedMoveStage.extend(answered),
+    ]),
+  },
+  /**
+   * The computer takes back the move it asked for with `targetRequestId`, whether or not that
+   * request arrived: a move that has not ended is cancelled, and the request has no effect when it
+   * arrives later. `target` is what became of the request.
+   */
+  'handoff.toDevice.revoke': {
+    params: mutation({ conversationId: id, targetRequestId: clientRequestId }),
+    result: moveStage.extend({ target: z.enum(['neverReceived', 'refused', 'accepted']), ...answered }),
+  },
   'handoff.cancel': { params: mutation({ conversationId: id, requestId: id.optional() }), result: ack },
   /**
    * The computer continued a conversation the restored server shows in the cloud: its location becomes this computer.
@@ -81,7 +108,7 @@ export const handoffMethods = {
   ])), nextAfter: id.nullable() }) },
   'handoff.pending.read': {
     params: z.strictObject({ conversationId: id, requestId: id, offset: uint }),
-    result: handoffChunk,
+    result: handoffChunk.extend({ ...packageIdentity, now: conversationNow }),
   },
   'localStep.run': {
     params: mutation({

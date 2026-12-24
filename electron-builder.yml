@@ -63,6 +63,7 @@ files:
   - "src/core/cloud/uploadExclusions.ts"
   - "src/core/cloud/uploadRecords.ts"
   - "src/core/cloud/pendingOps.ts"
+  - "src/core/cloud/workspacePaths.ts"
   - "src/core/session/conversationPaths.ts"
   - "src/core/tools/sensitivePaths.ts"
   - "src/types/media.ts"

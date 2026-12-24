@@ -779,6 +779,13 @@ describe('worker', () => {
     expect(await first.attempt.request('worker.browser.open', lease)).toMatchObject({ result: { ok: true } });
     const serving = first.attempt.request('worker.browser.serve', lease);
     const servingFailed = serving.then(reply => { throw new Error(JSON.stringify(reply)); });
+    // A refused command says why.
+    expect(await first.attempt.request('worker.browser.open', { toolUseId, transferId: 'display-2' }))
+      .toMatchObject({ error: { code: RpcErrorCode.alreadyHandled, message: 'The browser page already has a transfer' } });
+    expect(await first.attempt.request('worker.browser.snapshot', { toolUseId, transferId: 'display-2' }))
+      .toMatchObject({ error: { code: RpcErrorCode.invalidRequest, message: 'The browser transfer is unavailable' } });
+    expect(await first.attempt.request('worker.browser.close', { toolUseId: 'another', transferId: 'display-1' }))
+      .toMatchObject({ error: { code: RpcErrorCode.invalidRequest, message: 'The browser handoff is unavailable' } });
     // The desktop confirms frames until one shows the password field focused, as the person sees it.
     let shown: { frameId: number; focusOrigin: string | null };
     for (let frameId = 1; ; frameId++) {
@@ -4728,6 +4735,51 @@ document.getElementById('user').addEventListener('input', () => {
       ['abu-browser__click', 'error'],
       ['run_command', 'completed'],
     ]);
+  }, 60_000);
+
+  it.each(['the task', 'an expert'] as const)('hands %s the result of a submit that ended before the worker was lost, with its page gone', async actor => {
+    const requested: string[] = [];
+    const site = await twoSiteServer((url, response) => {
+      requested.push(url);
+      response.end(url === '/' ? '<title>Order</title><form action="/submit"><button id="go">Order</button></form>' : '<title>Ordered</title>');
+    });
+    const delegated = actor === 'an expert' ? 1 : 0;
+    const run = await fixture((call, index) => {
+      if (index < delegated) return { calls: [{ id: 'delegate-1', name: 'delegate_to_agent', input: { agent_name: 'analyst', task: 'Order it.' } }] };
+      if (index === delegated) return { calls: [{ id: 'open', name: 'abu-browser__create_tab', input: { url: site.page + '/' } }] };
+      if (index === delegated + 1) {
+        return { calls: [{ id: 'order', name: 'abu-browser__click', input: { tabId: openedTab(call), locator: '{"css":"#go"}' } }] };
+      }
+      return 'Ordered.';
+    });
+    const directory = path.join(run.root, 'data', 'home', '.abu', 'agents', 'analyst');
+    await fs.mkdir(directory, { recursive: true });
+    await fs.writeFile(path.join(directory, 'AGENT.md'), '---\nname: analyst\ndescription: Order things\n---\nOrder what you are asked to.');
+    const { relay } = await ownedChromium(run.root);
+    let recorded: unknown;
+    const options = run.options({ intercept: async (request, attempt): Promise<InterceptAnswer> => {
+      const relayed = relay(request);
+      if (relayed) return relayed;
+      if (request.method === 'browser.login.load') return { result: { site: new URL(String(request.params.url)).hostname } };
+      if (request.method === 'browser.login.invalidate' || request.method === 'browser.login.refresh') return { result: { ok: true } };
+      if (request.method === 'ops.complete' && requested.includes('/submit?')) recorded = request.params.result;
+      // The operation is stored; the worker is lost before the progress of the step is.
+      if (request.method === 'state.save' && recorded !== undefined) {
+        await attempt.stop();
+        return { error: { code: -32603, message: 'The worker is gone' } };
+      }
+      return allowActions(request);
+    } });
+    options.settings.browserPermissionConfigV2 = createBrowserPermissionConfig();
+    const first = await launch(options);
+    expect(await settle(first), first.stderr()).toEqual({ code: -1, settled: undefined });
+    expect(recorded).toEqual(expect.any(String));
+
+    const resumed = await launch({ ...run.options({ start: { mode: 'resume', message: undefined }, intercept: async request => allowActions(request) }), settings: options.settings });
+    expect((await settle(resumed)).settled, resumed.stderr()).toMatchObject({ stopReason: 'completed' });
+    expect(toolResults(run.model.calls[delegated + 2])['abu-browser__click']).toBe(recorded);
+    expect(requestsOf(resumed, 'env.cdp')).toEqual([]);
+    expect(requested.filter(url => url.startsWith('/submit'))).toHaveLength(1);
   }, 60_000);
 
   it.each(['standard', 'smart', 'autonomous'] as const)('waits for a fresh decision in %s mode on an unbound command', async permissionMode => {

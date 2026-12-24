@@ -15,7 +15,7 @@ import { BrowserHandoffRequired } from './browserTakeover';
 // The daemon double keeps operations the way the daemon does between two workers of one run; the
 // catalog, its MCP server and the browser tools run as they do in the worker.
 
-interface StoredOperation { opId: string; inputDigest: string; result?: unknown; isError?: boolean }
+interface StoredOperation { opId: string; inputDigest: string; argumentsDigest: string; result?: unknown; isError?: boolean }
 
 function daemon(operations: Map<string, StoredOperation>, requests: string[] = []): Pick<DaemonChannel, 'request'> {
   return {
@@ -24,12 +24,15 @@ function daemon(operations: Map<string, StoredOperation>, requests: string[] = [
       if (method === 'ops.begin') {
         const stored = operations.get(String(params.toolUseId));
         if (stored && stored.inputDigest !== params.inputDigest) throw new Error('This tool use was recorded with another input');
-        if (stored && 'result' in stored) {
-          return { kind: 'completed', result: stored.result, ...(stored.isError !== undefined ? { isError: stored.isError } : {}) };
-        }
+        if (stored) throw new Error('Nobody has said whether this operation took effect');
         const opId = `op-${operations.size + 1}`;
-        operations.set(String(params.toolUseId), { opId, inputDigest: String(params.inputDigest) });
+        operations.set(String(params.toolUseId), { opId, inputDigest: String(params.inputDigest), argumentsDigest: String(params.argumentsDigest) });
         return { kind: 'execute', opId };
+      }
+      if (method === 'ops.lookup') {
+        const stored = operations.get(String(params.toolUseId));
+        if (!stored || !('result' in stored) || stored.argumentsDigest !== params.argumentsDigest) return null;
+        return { result: stored.result, ...(stored.isError !== undefined ? { isError: stored.isError } : {}) };
       }
       if (method === 'ops.complete') {
         const stored = [...operations.values()].find(operation => operation.opId === params.opId);
@@ -87,7 +90,7 @@ describe('the worker protocol fixtures of an operation', () => {
       queryWorkerSource: '',
       daemon: { request: (async (method: string, params: Record<string, unknown>) => {
         sent.push({ method, params });
-        return method === 'ops.begin' ? { kind: 'execute', opId: 'op-1' } : { ok: true };
+        return method === 'ops.lookup' ? null : method === 'ops.begin' ? { kind: 'execute', opId: 'op-1' } : { ok: true };
       }) as unknown as DaemonChannel['request'] },
       authorize: async () => {
         const call = await authorized();
@@ -98,6 +101,7 @@ describe('the worker protocol fixtures of an operation', () => {
     await catalog.execute('abu-browser__close_tab', { tabId: 2 }, reporting().context('tool-3'));
     await catalog.close();
     expect(sent).toEqual([
+      { method: 'ops.lookup', params: await fixture('ops.lookup.request') },
       { method: 'ops.begin', params: await fixture('ops.begin.request') },
       { method: 'ops.complete', params: await fixture('ops.complete.request') },
     ]);
@@ -127,13 +131,31 @@ describe('browser tool status across a resumed run', () => {
     await second.catalog.close();
   });
 
+  it('hands back the stored result though the page of the click is gone, and only for the same arguments', async () => {
+    const operations = new Map<string, StoredOperation>();
+    const first = await worker({ operations, send: clicked });
+    await first.catalog.execute('abu-browser__click', click, reporting().context('click-1'));
+    await first.catalog.close();
+
+    const gone = vi.fn(async () => { throw new Error('The tab is closed'); });
+    const second = await worker({ operations, send: clicked, authorize: gone });
+    await expect(second.catalog.execute('abu-browser__click', click, reporting().context('click-1'))).resolves.toBe('Clicked.');
+    expect(gone).not.toHaveBeenCalled();
+    for (const [input, id] of [[{ ...click, tabId: 2 }, 'click-1'], [click, 'click-2']] as const) {
+      await expect(second.catalog.execute('abu-browser__click', input, reporting().context(id))).rejects.toThrow('The tab is closed');
+    }
+    expect(second.send).not.toHaveBeenCalled();
+    expect([...operations.keys()]).toEqual(['click-1']);
+    await second.catalog.close();
+  });
+
   it.each([['Error: invalid field', true], ['Clicked.', false]] as const)(
     'gives a stored result that carries no status (%s) one status for every reader', async (text, isError) => {
       const operations = new Map<string, StoredOperation>();
       const first = await worker({ operations, send: clicked });
       await first.catalog.execute('abu-browser__click', click, reporting().context('click-1'));
       await first.catalog.close();
-      // A record an earlier server version stored: the text alone, under the same input digest.
+      // A record that holds the text alone.
       const stored = operations.get('click-1')!;
       stored.result = text;
       delete stored.isError;

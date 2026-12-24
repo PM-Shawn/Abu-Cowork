@@ -81,12 +81,12 @@ describe('externalOps', () => {
       }, stated);
       expect(log[1]).toEqual({ method: 'ops.complete', params: { opId: 'op-1', result: 'The page changed before the action was sent.', isError: true } });
 
-      const replayed: { isError?: boolean; reused?: true } = {};
+      const replayed: { isError?: boolean } = {};
       const result = await runExternalOperation(daemon({
         'ops.begin': async () => ({ kind: 'completed', result: 'The page changed before the action was sent.', isError: true }),
       }, []), call, async () => 'sent twice', replayed);
       expect(result).toBe('The page changed before the action was sent.');
-      expect(replayed).toEqual({ isError: true, reused: true });
+      expect(replayed).toEqual({ isError: true });
     });
 
     it('fails the run when the result cannot be recorded', async () => {

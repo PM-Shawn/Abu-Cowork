@@ -30,7 +30,7 @@ export interface DaemonStore {
   stopRequested: boolean;
   approvals: Map<string, { decision: 'allow' | 'deny'; reason?: string }>;
   answers: Map<string, Array<{ header: string; question: string; selected: string[] }>>;
-  operations: Map<string, { opId: string; toolName: string; userText: string; result?: Json; isError?: boolean }>;
+  operations: Map<string, { opId: string; toolName: string; userText: string; argumentsDigest?: string; result?: Json; isError?: boolean }>;
   outcomeDecisions: Map<string, 'alreadyCompleted' | 'retry'>;
   jobRecords: Map<string, EnvJobRecord>;
   jobs?: EnvBackgroundJobs;
@@ -304,8 +304,14 @@ export async function startAttempt(options: AttemptOptions): Promise<WorkerAttem
           throw new EnvFailure(WORKER_ERROR_CODES.opUndecided, 'The operation requires an outcome decision');
         }
         const opId = `op-${store.operations.size + 1}`;
-        store.operations.set(params.toolUseId as string, { opId, toolName: params.toolName as string, userText: params.userText as string });
+        store.operations.set(params.toolUseId as string, { opId, toolName: params.toolName as string, userText: params.userText as string,
+          argumentsDigest: params.argumentsDigest as string | undefined });
         return { kind: 'execute', opId };
+      }
+      case 'ops.lookup': {
+        const existing = store.operations.get(params.toolUseId as string);
+        if (existing?.result === undefined || existing.toolName !== params.toolName || existing.argumentsDigest !== params.argumentsDigest) return null;
+        return { result: existing.result, ...(existing.isError !== undefined ? { isError: existing.isError } : {}) };
       }
       case 'ops.complete': {
         const operation = [...store.operations.values()].find(item => item.opId === params.opId);

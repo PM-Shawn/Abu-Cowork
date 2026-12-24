@@ -8,7 +8,6 @@ import { sanitizeGoalState } from '@/core/goal/goalTypes';
 import { projectLedger } from '@/core/session/ledgerReader';
 import { latestRunRow, UNFINISHED_RUN_STATES } from '@/core/session/loadedMessageSanitizer';
 import { lastUserMessageAt } from '@/core/session/conversationActivity';
-import type { RuntimeLoopState } from '@/core/agent/runtimeContinuation';
 import type { EventLog } from '../link/events';
 import { RetryableRpcFailure, RpcFailure } from '../link/rpcFailure';
 import type { MethodRouter, Session } from '../link/session';
@@ -27,6 +26,7 @@ import { INCOMING, removeAfterCommit, renameAfterCommit, requireFinishedFileOps 
 import { GOAL_FILENAME, readConversationGoal } from './goals';
 import { handoffCheckpoint, heldRunKey, restoreHeldRun, stagedLedger } from './heldRuns';
 import { checkMirrorQuota, conversationEntry, conversationFileSize, mirrorFitsQuota, mirrorStorageSize, PENDING_MIRROR_PREFIX, recordMirrorCursor, writeConversationFile } from './mirrors';
+import { portableStep } from './movedStep';
 import { rejectReservedConversationId, takeUpload, workspaceDirectory } from './workspaces';
 
 type Bundle = z.output<typeof methods['handoff.toCloud']['params']>['package'];
@@ -133,26 +133,6 @@ function invalidSender(): never {
   throw new RpcFailure(RpcErrorCode.invalidParams, 'Invalid sending computer');
 }
 
-function portableStep(store: Store, id: string, ledger: string) {
-  const dir = conversationDirectory(store.dataDir, id);
-  const saved = read(dir, RUN_STATE_FILENAME);
-  if (!saved) return;
-  const loop = (JSON.parse(saved) as { state: { loop?: RuntimeLoopState } }).state.loop;
-  if (!loop) return;
-  const plannedSteps = loop.execution.plannedSteps;
-  const turn = loop.turn;
-  if (turn) {
-    const message = loop.conversation.messages.find(item => item.id === turn.assistantMessageId);
-    if (!message) throw new Error('Missing the assistant message of the waiting step');
-    const toolCalls = turn.calls.map(call => ({
-      ...call, isExecuting: false, result: turn.records[call.id]?.result?.result ?? getI18n().cloudRun.stepNotExecuted,
-      ...(turn.records[call.id]?.result?.resultContent && { resultContent: turn.records[call.id].result!.resultContent }),
-    }));
-    ledger += JSON.stringify({ ...message, isStreaming: false, toolCalls, toolCallsForContext: toolCalls }) + '\n';
-  }
-  return { ledger, plan: { todos: plannedSteps, plannedSteps, ledgerChars: ledger.length } };
-}
-
 /** A run that ended with no worker left, as one stopped while it waited, is interrupted in the moved ledger. */
 function endedLedger(store: Store, ledger: string): string {
   const latest = latestRunRow(projectLedger({ ledgerText: ledger }).messages);
@@ -178,7 +158,10 @@ export function conversationBundle(store: Store, service: RunService, id: string
   const currentLedger = input
     ? `${savedLedger}${savedLedger && !savedLedger.endsWith('\n') ? '\n' : ''}${JSON.stringify(input)}\n` : savedLedger;
   const active = service.activeRun(id);
-  const step = preparing && active ? portableStep(store, id, currentLedger) : undefined;
+  const progress = preparing && active ? read(dir, RUN_STATE_FILENAME) : null;
+  const step = active && progress
+    ? portableStep(store, { conversationId: id, runId: active.id }, (JSON.parse(progress) as { state: Parameters<typeof portableStep>[2] }).state, currentLedger)
+    : undefined;
   const held = store.db.prepare('SELECT 1 FROM settings WHERE key=?').get(heldRunKey(id));
   const ledger = step?.ledger ?? (preparing && !active && !held ? endedLedger(store, currentLedger) : currentLedger);
   const { messages } = projectLedger({ ledgerText: ledger, snapshotText: snapshot });

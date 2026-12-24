@@ -1,5 +1,7 @@
+import { RpcErrorCode } from '@abu/protocol';
 import type { CDPSession, Frame, Page } from 'playwright-core';
 import { Screencast, type ScreenContext, type ScreenSource } from '../../daemon/screencast';
+import { RpcError } from '../../../../sidecar/src/protocol';
 import type { DaemonChannel } from '../daemonChannel';
 import type { BrowserHandoffKind, WaitDetail } from '../waits';
 import { captureBrowserStorage } from './browserLoginState';
@@ -98,12 +100,12 @@ export function createBrowserTakeover(daemon: Pick<DaemonChannel, 'request'>, si
 
   function current({ toolUseId }: Pick<TransferIdentity, 'toolUseId'>): Handoff {
     signal.throwIfAborted();
-    if (waiting?.toolUseId !== toolUseId || waiting.page.isClosed()) throw new Error('The browser handoff is unavailable');
+    if (waiting?.toolUseId !== toolUseId || waiting.page.isClosed()) throw new RpcError(RpcErrorCode.invalidRequest, 'The browser handoff is unavailable');
     return waiting;
   }
 
   function transfer(handoff: Handoff, { transferId }: TransferIdentity): Transfer {
-    if (handoff.transfer?.id !== transferId || handoff.transfer.closing) throw new Error('The browser transfer is unavailable');
+    if (handoff.transfer?.id !== transferId || handoff.transfer.closing) throw new RpcError(RpcErrorCode.invalidRequest, 'The browser transfer is unavailable');
     return handoff.transfer;
   }
 
@@ -262,7 +264,7 @@ export function createBrowserTakeover(daemon: Pick<DaemonChannel, 'request'>, si
     },
     async open(identity: TransferIdentity) {
       const handoff = current(identity);
-      if (handoff.opening || handoff.transfer) throw new Error('The browser page already has a transfer');
+      if (handoff.opening || handoff.transfer) throw new RpcError(RpcErrorCode.alreadyHandled, 'The browser page already has a transfer');
       const opening = (async () => {
         await handoff.shown.page.bringToFront();
         const sessions = new Map<Window, CDPSession>();
@@ -283,7 +285,7 @@ export function createBrowserTakeover(daemon: Pick<DaemonChannel, 'request'>, si
     },
     async serve(identity: TransferIdentity) {
       const active = transfer(current(identity), identity);
-      if (active.serving) throw new Error('The browser transfer already has a receiver');
+      if (active.serving) throw new RpcError(RpcErrorCode.alreadyHandled, 'The browser transfer already has a receiver');
       active.serving = active.cast.serve(async bytes => {
         await daemon.request('browser.frame', { transferId: identity.transferId, data: Buffer.from(bytes).toString('base64') });
       }, AbortSignal.any([signal, active.signal.signal]));

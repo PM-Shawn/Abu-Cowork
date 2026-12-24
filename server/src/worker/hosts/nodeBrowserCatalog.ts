@@ -15,7 +15,7 @@ import { evaluateQueryJsOnHtml } from '../../../../abu-browser-bridge/src/queryJ
 import { JS_DIALOG_UNTRUSTED_NOTICE } from '../../../../abu-browser-bridge/src/types';
 import { assertNodeBrowserUploadArguments } from './nodeBrowserFiles';
 import type { DaemonChannel } from '../daemonChannel';
-import { externalInputDigest, runExternalOperation, type StatedResult } from '../externalOps';
+import { externalInputDigest, finishedOperation, runExternalOperation, type StatedResult } from '../externalOps';
 import { isToolResultError } from '@/core/agent/toolResultErrors';
 import { classifyBrowserTool } from '@/core/permissions/browserToolPolicy';
 import { BrowserHandoffRequired } from './browserTakeover';
@@ -296,6 +296,17 @@ export async function createNodeBrowserCatalog(options: {
       return checked.invalid;
     }
     const { input } = checked;
+    const argumentsDigest = externalInputDigest(given);
+    // The page of an action that already took effect may be gone, and with it what the authorization reads.
+    const finished = external
+      ? await finishedOperation(options.daemon, { toolUseId: context.toolCallId, toolName: name, argumentsDigest }) : null;
+    if (finished) {
+      const { result, isError, userConfirmed } = finished;
+      // A result recorded without a status has the one its text reads as, the same for every reader of the run.
+      context.reportMetadata?.({ resultIsError: isError ?? (typeof result === 'string' && isToolResultError(result)),
+        ...(userConfirmed ? { userConfirmed } : {}) });
+      return result;
+    }
     const call = await options.authorize(name, input, context, given);
     if (typeof call === 'string') return call;
     // The status the call states goes to the run, and is recorded with the operation's result for a resumed run.
@@ -316,15 +327,13 @@ export async function createNodeBrowserCatalog(options: {
       ?? call.browserAuthorization.expectedOrigin ?? '';
     let suspended: RuntimeSuspended | undefined;
     const result = await runExternalOperation(options.daemon, { toolName: name, toolUseId: context.toolCallId, reportMetadata: context.reportMetadata,
-      input: { site, argumentsDigest: externalInputDigest(given) } }, () => invoke().then(undefined, error => {
+      input: { site, argumentsDigest }, argumentsDigest }, () => invoke().then(undefined, error => {
       if (!(error instanceof RuntimeSuspended)) throw error;
       suspended = error;
       return 'Waiting for the person on the browser page.';
     }), stated);
     if (suspended) throw suspended;
-    // A result the daemon held carries the status recorded with it; one recorded without a status keeps the
-    // status its text reads as, the same for every reader of the run. A request the daemon denied has failed.
-    if (stated.reused && stated.isError === undefined) stated.isError = typeof result === 'string' && isToolResultError(result);
+    // A request the daemon denied has failed.
     if (stated.isError !== undefined && stated.isError !== told) context.reportMetadata?.({ resultIsError: stated.isError });
     return result;
   }

@@ -126,6 +126,8 @@ const conversationItem = z.strictObject({
   pending: pendingItem.optional(),
   // A failed cloud task: the reason its last run's `run.state` carried.
   reason: runFailureReason.optional(),
+  // A finished cloud task: the proposal its last run's `run.state` carried.
+  proposal: proposalSignal.optional(),
   // A cloud task: the folder it works in, the computer and folder it came from, and whether
   // that computer still has results to write back (tech plan §11.2).
   workspaceKind: z.enum(['upload', 'cloudFolder', 'empty']).optional(),

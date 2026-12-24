@@ -36,6 +36,12 @@ CREATE INDEX inputs_by_run ON inputs (run_id);
 -- The input a run was started for. A compaction has none.
 ALTER TABLE runs ADD COLUMN input_id TEXT;
 
+-- JSON `TurnResult`: what a turn that ended leaves beside its messages.
+ALTER TABLE runs ADD COLUMN end_result TEXT;
+
+-- The arguments as the model wrote them, for a browser operation a resumed run looks up before it asks again.
+ALTER TABLE external_ops ADD COLUMN arguments_digest TEXT;
+
 CREATE TABLE revocations (           -- One row per revoked input, retained across restores.
   device_id TEXT NOT NULL,
   conversation_id TEXT NOT NULL,

@@ -13,9 +13,10 @@ import type { EnvFetchLimits, EnvFetchRequest } from '../env/egressFetch';
 import { EgressProxy } from '../env/egressProxy';
 import { MethodRouter } from '../link/session';
 import { TransferRegistry } from '../link/transfers';
+import { keepReceivedImage } from './images';
 import { createMigration } from './migration';
 import { bulkUpload, memoryBulk, openFileSession, type FileSession, type MemoryBulk } from './testing/fileServer';
-import { runOf, script, startRunFixture, stateIs, toolResults, until, type RunFixture } from './testing/runFixture';
+import { runOf, runStates, script, startRunFixture, stateIs, toolResults, until, type RunFixture } from './testing/runFixture';
 import { createUploads, registerUploadMethods } from './uploads';
 import { pendingItems } from './waits';
 import { createTasks, registerTaskMethods, workspaceDirectory } from './workspaces';
@@ -223,6 +224,29 @@ describe('pictures in a cloud task', () => {
       } else {
         expect(result).toContain('The user confirmed that this step was completed.');
       }
+    }, 60_000);
+
+    it('leaves no received picture behind when the person stops the task', async () => {
+      const held = Promise.withResolvers<void>();
+      hold = held.promise;
+      await open([...answers]);
+      await create('TASK_IMAGE');
+      await submit();
+      await paidRequests(1);
+      await fixture.restart();
+      service.closeAllConnections();
+      await ended();
+      const run = runOf(fixture, conversationId);
+      const [item] = pendingItems(fixture.store, run.id);
+      // The daemon stopped after it kept the picture and before the picture was in the task folder.
+      const { toolUseId } = fixture.store.db.prepare('SELECT tool_use_id AS toolUseId FROM external_ops WHERE id = ?').get(item.id) as { toolUseId: string };
+      keepReceivedImage(fixture.store, conversationId, tool === 'edit_image' ? `edit:${EDIT_ID}` : toolUseId, PNG, { references: 0 });
+      const kept = path.join(fixture.store.dataDir, 'conversations', conversationId, 'images');
+      expect(await fs.readdir(kept)).toHaveLength(2);
+      fixture.service.resolveOutcome({ opId: item.id, revision: item.revision, choice: 'stop' });
+      await until(fixture, () => runStates(fixture.published, conversationId).at(-1)?.state === 'stopped');
+      expect(await fs.readdir(kept)).toEqual([]);
+      held.resolve();
     }, 60_000);
   });
 });

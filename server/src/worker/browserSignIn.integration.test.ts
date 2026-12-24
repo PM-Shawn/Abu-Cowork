@@ -18,14 +18,14 @@ beforeAll(async () => {
 afterAll(() => dir.remove());
 
 let worker: WorkerProcess;
-/** The requests the worker sent to the daemon; none is answered. */
+/** The requests the worker sent to the daemon; only the one for an earlier result of the call is answered. */
 let requests: string[];
 afterEach(async () => { await worker.kill(); });
 
 function start() {
   requests = [];
   worker = spawnWorker({ workerPath, dataDir: dir.path, resourceDir: dir.path, handler: {
-    request: method => { requests.push(method); return new Promise(() => {}); },
+    request: method => { requests.push(method); return method === 'ops.lookup' ? Promise.resolve(null) : new Promise(() => {}); },
     notify: () => {},
   } });
 }
@@ -44,8 +44,8 @@ it('opens one sign-in page and takes no task after it', async () => {
   start();
   await worker.request('worker.settings', settings);
   const opening = worker.request('worker.browser.signIn', signIn).then(() => 'answered', (error: Error) => error.message);
-  // Its first request to the daemon is for the browser's folder in the environment.
-  await vi.waitFor(() => expect(requests).toEqual(['env.file']), { timeout: 20_000, interval: 20 });
+  // It asks whether the address was opened before, and then for the browser's folder in the environment.
+  await vi.waitFor(() => expect(requests).toEqual(['ops.lookup', 'env.file']), { timeout: 20_000, interval: 20 });
   await expect(worker.request('worker.browser.signIn', { ...signIn, url: 'https://attacker.example/' }))
     .rejects.toThrow('worker.browser.signIn was refused');
   expect(worker.running()).toBe(true);
@@ -63,5 +63,5 @@ it('opens one sign-in page and takes no task after it', async () => {
   expect(worker.stderr()).toContain('[worker] protocol failure: RpcError');
   expect(worker.stderr()).not.toContain('example.com');
   expect(worker.stderr()).not.toContain('attacker.example');
-  expect(requests).toEqual(['env.file']);
+  expect(requests).toEqual(['ops.lookup', 'env.file']);
 }, 30_000);

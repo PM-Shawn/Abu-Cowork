@@ -26,7 +26,7 @@ import { useMCPStore } from '@/stores/mcpStore';
 import { mergeToolInventory, summarizeMcpConnectionError, type InventoryCandidate, type InventoryReason } from './toolInventory';
 import { getSettingsReader } from '../agent/ports/settingsReader';
 import { useChatStore } from '../../stores/chatStore';
-import { getPermissionStrategy } from '../permissions/permissionMode';
+import { getPermissionStrategy, type PermissionStrategy } from '../permissions/permissionMode';
 import { effectivePermissionMode } from '../permissions/effectivePermissionMode';
 import {
   answersPageDialog,
@@ -1235,6 +1235,10 @@ export async function checkToolApproval(
   }
   const permissionMode = effectivePermissionMode(conversation?.permissionMode);
   const strategy = getPermissionStrategy(permissionMode);
+  // The person may ask to approve actions themselves while a review runs.
+  const currentStrategy = () => getPermissionStrategy(effectivePermissionMode(
+    toolContext?.conversationId ? useChatStore.getState().conversations[toolContext.conversationId]?.permissionMode : undefined,
+  ));
   const runPermissionCeiling = getRunPermissionCeilingFromContext(toolContext);
   const toolCeilingDecision = decideToolUnderRunPermissionCeiling(runPermissionCeiling, name, input);
   if (toolCeilingDecision.decision === 'deny') {
@@ -1342,11 +1346,12 @@ export async function checkToolApproval(
       }
 
       // Decide how this command is gated. 'review' (smart tier) routes to the AI reviewer.
-      const decision = strategy.decideCommand(
+      const decide = (by: PermissionStrategy) => by.decideCommand(
         { command, level: analysis.level, reason: analysis.reason },
         analysis.readOnly,
         boundary,
       );
+      const decision = decide(strategy);
       let outcome: 'allow' | 'confirm' | 'deny' = decision === 'review' ? 'confirm' : decision;
       let reviewReason = '';
       if (decision === 'review') {
@@ -1362,7 +1367,7 @@ export async function checkToolApproval(
         if (verdict.decision === 'deny') {
           return { decision: 'deny', reason: `${t.commandConfirm.aiDenied}: ${verdict.reason}` };
         }
-        outcome = verdict.decision === 'allow' ? 'allow' : 'confirm';
+        outcome = verdict.decision === 'allow' && decide(currentStrategy()) !== 'confirm' ? 'allow' : 'confirm';
         // Surface the reviewer's reasoning so an escalated confirm explains itself.
         reviewReason = verdict.reason;
       }
@@ -1431,7 +1436,7 @@ export async function checkToolApproval(
           }
           // Decide gating based on permission mode.
           const cap = pathCheck.capability || pathInfo.capability;
-          let fileDecision = strategy.decideFileAccess(cap, true);
+          let fileDecision = currentStrategy().decideFileAccess(cap, true);
           // smart tier → AI reviewer resolves to allow / confirm / deny.
           if (fileDecision === 'review') {
             const verdict = await reviewAction(
@@ -1446,7 +1451,7 @@ export async function checkToolApproval(
             if (verdict.decision === 'deny') {
               return { decision: 'deny', reason: `${t.commandConfirm.aiDenied}: ${verdict.reason}` };
             }
-            fileDecision = verdict.decision === 'allow' ? 'allow' : 'confirm';
+            fileDecision = verdict.decision === 'allow' && currentStrategy().decideFileAccess(cap, true) !== 'confirm' ? 'allow' : 'confirm';
           }
           if (fileDecision === 'confirm') {
             // Needs user permission — ask via callback

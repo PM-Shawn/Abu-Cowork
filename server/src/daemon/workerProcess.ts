@@ -147,7 +147,8 @@ export function spawnWorker(launch: WorkerLaunch): WorkerProcess {
     const reply = replies.get(message.id as number);
     if (!reply) throw new Error('Unexpected worker reply ID');
     replies.delete(message.id as number);
-    if (message.error?.code === RpcErrorCode.focusChanged) reply.reject(new RpcFailure(RpcErrorCode.focusChanged, 'focusChanged'));
+    const refusal = reply.method.startsWith('worker.browser.') && Object.values(RpcErrorCode).find(code => code === message.error?.code);
+    if (refusal) reply.reject(new RpcFailure(refusal, message.error!.message));
     else if (message.error) reply.reject(new Error(`${reply.method} was refused: ${message.error.message}`));
     else reply.resolve(parseWorkerResult(reply.method, message.result));
   });

@@ -1,5 +1,6 @@
 import { MAX_SCREEN_FRAME_BYTES, RpcErrorCode, ScreencastFrameHeaderSchema, type methods } from '@abu/protocol';
 import type { z } from 'zod';
+import { RpcError } from '../../../sidecar/src/protocol';
 
 type BrowserInput = z.output<(typeof methods)['browser.takeover.input']['params']>['input'];
 
@@ -43,11 +44,9 @@ function fieldInput(input: Exclude<BrowserInput, { kind: 'frameAck' | 'mouse' }>
 }
 
 /** The input was aimed at a frame other than the one now shown; nothing reached the page. */
-class FocusChanged extends Error {
-  readonly code = RpcErrorCode.focusChanged;
-
+class FocusChanged extends RpcError {
   constructor() {
-    super('focusChanged');
+    super(RpcErrorCode.focusChanged, 'focusChanged');
     this.name = 'FocusChanged';
   }
 }
@@ -156,7 +155,7 @@ export class Screencast {
       this.left = undefined;
       return;
     }
-    if (!this.pending || id !== this.pending.id) throw new Error('Unexpected browser frame acknowledgement');
+    if (!this.pending || id !== this.pending.id) throw new RpcError(RpcErrorCode.invalidRequest, 'Unexpected browser frame acknowledgement');
     this.displayed = this.pending;
     this.pending.acknowledged();
     this.pending = undefined;
@@ -179,7 +178,7 @@ export class Screencast {
 
   private async apply(input: Exclude<BrowserInput, { kind: 'frameAck' }>) {
     const displayed = this.displayed;
-    if (!displayed) throw this.moved && this.serving ? new FocusChanged() : new Error('The browser is not being displayed');
+    if (!displayed) throw this.moved && this.serving ? new FocusChanged() : new RpcError(RpcErrorCode.invalidRequest, 'The browser is not being displayed');
     if (input.frameId !== displayed.id) throw new FocusChanged();
     if (input.kind !== 'mouse' && !this.sameDisplayedDocument(displayed)) throw new FocusChanged();
     // Characters go to the element the confirmed frame showed focused, and only while it holds the focus.

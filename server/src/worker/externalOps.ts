@@ -15,6 +15,8 @@ export interface ExternalCall {
   toolUseId: string;
   toolName: string;
   input: Record<string, unknown>;
+  /** Of the arguments as the model gave them, for a tool that asks with `finishedOperation` first. */
+  argumentsDigest?: string;
   reportMetadata?: ToolExecutionContext['reportMetadata'];
 }
 
@@ -22,8 +24,6 @@ export interface ExternalCall {
 export interface StatedResult {
   /** The tool's own status for the result. */
   isError?: boolean;
-  /** The result is one the daemon held for the call; `execute` did not run. */
-  reused?: true;
 }
 
 const USER_TEXT_LIMIT = 500;
@@ -58,6 +58,11 @@ async function recordedResult({ toolUseId, toolName, input }: ExternalCall, resu
   } });
 }
 
+/** What the daemon holds of a call that already took effect in an earlier attempt of the run, or null. */
+export function finishedOperation(daemon: Pick<DaemonChannel, 'request'>, call: { toolUseId: string; toolName: string; argumentsDigest: string }) {
+  return daemon.request('ops.lookup', call).then(undefined, recordingFailure);
+}
+
 /**
  * Records the operation before it runs and its result before the loop saves
  * progress. A result the daemon already holds for this call is reused, so a
@@ -70,6 +75,7 @@ export async function runExternalOperation(daemon: Pick<DaemonChannel, 'request'
   execute: () => Promise<ToolResult>, stated?: StatedResult): Promise<ToolResult> {
   const params = daemonMethods['ops.begin'].params.safeParse({
     toolUseId: call.toolUseId, toolName: call.toolName, inputDigest: externalInputDigest(call.input), userText: describeExternalCall(call),
+    ...(call.argumentsDigest ? { argumentsDigest: call.argumentsDigest } : {}),
   });
   if (!params.success) {
     if (stated) stated.isError = true;
@@ -78,10 +84,7 @@ export async function runExternalOperation(daemon: Pick<DaemonChannel, 'request'
   const operation = await daemon.request('ops.begin', params.data).then(undefined, recordingFailure);
   if (operation.kind === 'completed') {
     if (operation.userConfirmed) call.reportMetadata?.({ userConfirmed: true });
-    if (stated) {
-      stated.reused = true;
-      if (operation.isError !== undefined) stated.isError = operation.isError;
-    }
+    if (stated && operation.isError !== undefined) stated.isError = operation.isError;
     return operation.result;
   }
   const result = await execute().then(undefined, (error: unknown) => {

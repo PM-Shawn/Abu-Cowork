@@ -68,6 +68,8 @@ interface OpRow {
   resolution: 'completed' | 'retry' | 'stop' | null; revision: number; started_at: number; reminded_at: number | null;
 }
 
+export interface FinishedOperation { result: unknown; isError?: boolean; userConfirmed?: true }
+
 function matchesCall(toolUseId: string, detail: Record<string, unknown>, call: Record<string, unknown>): boolean {
   if (typeof call.inputDigest !== 'string' || typeof call.toolName !== 'string' || detail.toolName !== call.toolName) return false;
   // Browser approvals include the frame, origins and uploaded files in the id itself.
@@ -282,21 +284,23 @@ export function cancelPending(store: Store, runId: string): void {
  * to run again starts over, and one nobody decided is refused.
  */
 export function beginOperation(store: Store, input: {
-  runId: string; conversationId: string; toolUseId: string; toolName: string; inputDigest: string; userText: string; confirmedText: string;
-}): { kind: 'execute'; opId: string } | { kind: 'completed'; result: unknown; isError?: boolean; userConfirmed?: true } {
+  runId: string; conversationId: string; toolUseId: string; toolName: string; inputDigest: string; argumentsDigest?: string; userText: string;
+  confirmedText: string;
+}): { kind: 'execute'; opId: string } | { kind: 'completed' } & FinishedOperation {
   return store.transaction(() => {
     const row = store.db.prepare('SELECT * FROM external_ops WHERE tool_use_id = ?').get(input.toolUseId) as unknown as OpRow | undefined;
     if (!row) {
       const opId = randomUUID();
-      store.db.prepare(`INSERT INTO external_ops (id, run_id, conversation_id, tool_use_id, tool_name, input_digest, user_text, state, revision, started_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'started', 0, ?)`).run(opId, input.runId, input.conversationId, input.toolUseId, input.toolName, input.inputDigest, input.userText, store.now());
+      store.db.prepare(`INSERT INTO external_ops (id, run_id, conversation_id, tool_use_id, tool_name, input_digest, arguments_digest, user_text, state, revision, started_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'started', 0, ?)`).run(opId, input.runId, input.conversationId, input.toolUseId, input.toolName, input.inputDigest,
+        input.argumentsDigest ?? null, input.userText, store.now());
       return { kind: 'execute', opId };
     }
     if (row.run_id !== input.runId || row.conversation_id !== input.conversationId || row.tool_name !== input.toolName || row.input_digest !== input.inputDigest) {
       throw new WorkerRequestFailure(-32602, 'This tool use was recorded with another input');
     }
-    if (row.state === 'completed') return { kind: 'completed', ...storedResult(JSON.parse(row.result!) as unknown) };
-    if (row.state === 'resolved' && row.resolution === 'completed') return { kind: 'completed', result: input.confirmedText, userConfirmed: true };
+    const finished = finishedOperation(row, input.confirmedText);
+    if (finished) return { kind: 'completed', ...finished };
     if (row.state === 'resolved' && row.resolution === 'retry') {
       store.db.prepare(`UPDATE external_ops SET state = 'started', resolution = NULL, result = NULL, completed_at = NULL,
         revision = revision + 1, started_at = ? WHERE id = ?`).run(store.now(), row.id);
@@ -304,6 +308,31 @@ export function beginOperation(store: Store, input: {
     }
     throw new WorkerRequestFailure(OP_UNDECIDED, 'Nobody has said whether this operation took effect');
   });
+}
+
+/** `ops.lookup`: what `ops.begin` would hand back for a finished operation, found by the arguments the model gave. */
+export function lookupOperation(store: Store, input: {
+  runId: string; conversationId: string; toolUseId: string; toolName: string; argumentsDigest: string; confirmedText: string;
+}): FinishedOperation | null {
+  const row = store.db.prepare(`SELECT * FROM external_ops WHERE tool_use_id = ? AND run_id = ? AND conversation_id = ? AND tool_name = ? AND arguments_digest = ?`)
+    .get(input.toolUseId, input.runId, input.conversationId, input.toolName, input.argumentsDigest) as unknown as OpRow | undefined;
+  return row && finishedOperation(row, input.confirmedText) || null;
+}
+
+/** The result of the tool use's operation, if it took effect. */
+export function operationResult(store: Store, input: {
+  runId: string; conversationId: string; toolUseId: string; confirmedText: string;
+}): FinishedOperation | undefined {
+  const row = store.db.prepare('SELECT * FROM external_ops WHERE tool_use_id = ? AND run_id = ? AND conversation_id = ?')
+    .get(input.toolUseId, input.runId, input.conversationId) as unknown as OpRow | undefined;
+  return row && finishedOperation(row, input.confirmedText);
+}
+
+/** The result of an operation that took effect; undefined while its outcome is open. */
+function finishedOperation(row: Pick<OpRow, 'state' | 'resolution' | 'result'>, confirmedText: string): FinishedOperation | undefined {
+  if (row.state === 'completed') return storedResult(JSON.parse(row.result!) as unknown);
+  if (row.state === 'resolved' && row.resolution === 'completed') return { result: confirmedText, userConfirmed: true };
+  return undefined;
 }
 
 /**

@@ -3,6 +3,7 @@ import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { RpcErrorCode } from '@abu/protocol';
+import { createCompactBoundaryMarker, createFailedCompactBoundaryMarker } from '@/core/context/compactBoundary';
 import { resetGoalDriverForTest } from '@/core/goal/goalDriver';
 import { buildWorker } from '../../../scripts/build-worker.mjs';
 import { MethodRouter } from '../link/session';
@@ -172,6 +173,40 @@ describe('tasks.compact', () => {
     held.release('SUMMARY_MARKER');
     await talk('THIRD_QUESTION');
     expect(runOf(fixture, 'a')).toMatchObject({ state: 'finished', error: null });
+  });
+
+  it.each(['done', 'failed'] as const)('ends as the divider says that the worker saved before the server restarted (%s)', async (state) => {
+    const held = heldAnswer();
+    await open(() => held.promise);
+    await talk('FIRST_QUESTION', 'SECOND_QUESTION');
+    const { runId } = await compact();
+    await until(fixture, () => summaries().length === 1);
+    await fixture.service.halt();
+    const ledger = path.join(fixture.store.dataDir, 'conversations', 'a', 'messages.jsonl');
+    const [first] = (await fs.readFile(ledger, 'utf8')).split('\n').filter(Boolean).map(line => JSON.parse(line) as { id: string });
+    const marker = state === 'failed' ? createFailedCompactBoundaryMarker({ source: 'manual', timestamp: Date.now() })
+      : createCompactBoundaryMarker({ source: 'manual', timestamp: Date.now(), summaryText: 'SUMMARY_MARKER',
+        summarizedFromId: first.id, summarizedToId: first.id, keptUserMessageIds: [first.id], restoredFiles: [] });
+    await fs.appendFile(ledger, `${JSON.stringify(marker)}\n`);
+    await fixture.restart();
+    await ended(runId);
+    expect(await listed()).toMatchObject({ status: 'finished', compaction: { runId, state } });
+    held.release('Late.');
+  });
+
+  it('does not take the divider of an earlier one for its own', async () => {
+    const held = heldAnswer();
+    let asked = 0;
+    await open(() => asked++ ? held.promise : 'SUMMARY_MARKER');
+    await talk('FIRST_QUESTION', 'SECOND_QUESTION');
+    await ended((await compact()).runId);
+    await talk('THIRD_QUESTION', 'FOURTH_QUESTION');
+    const { runId } = await compact();
+    await until(fixture, () => summaries().length === 2);
+    await fixture.restart();
+    await ended(runId);
+    expect((await listed()).compaction).toEqual({ runId, state: 'failed' });
+    held.release('Late.');
   });
 
   it('keeps an armed goal waiting while it runs, and the goal goes on after it', async () => {

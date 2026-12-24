@@ -1,6 +1,9 @@
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { RpcErrorCode } from '@abu/protocol';
+import { WORKER_ERROR_CODES } from '@abu/protocol/worker';
+import { RpcFailure } from '../link/rpcFailure';
 import { spawnWorker } from './workerProcess';
 
 const scratch = path.join(process.cwd(), '.agent', 'worker-process-tests');
@@ -46,6 +49,29 @@ describe('spawnWorker reply validation', () => {
     expect(await worker.exited).toBe(0);
     expect(worker.stderr()).toContain(invalid ? '-32602' : '-32603');
     expect(worker.stderr() + JSON.stringify(log.mock.calls)).not.toMatch(/BODY_MARKER|ollama/);
+  });
+
+  it('hands on the code of a refused browser command, and no code the worker gave another request', async () => {
+    await fs.writeFile(workerPath, `
+      const answers = [[${RpcErrorCode.alreadyHandled}, 'Already open'], [${WORKER_ERROR_CODES.requestDenied}, 'Not completed'], [${RpcErrorCode.invalidParams}, 'Old revision']];
+      process.stdin.on('data', data => {
+        for (const line of data.toString().split('\\n').filter(Boolean)) {
+          const [code, message] = answers.shift();
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: JSON.parse(line).id, error: { code, message } }) + '\\n');
+        }
+      });
+    `);
+    const worker = spawnWorker({ workerPath, dataDir: root, resourceDir: root, handler: { async request() {}, notify() {} } });
+    const lease = { toolUseId: 'tool', transferId: 'display' };
+    const refused = (method: Parameters<typeof worker.request>[0], params: Record<string, unknown>) =>
+      worker.request(method, params).then(() => undefined, (error: unknown) => error);
+    expect(await refused('worker.browser.open', lease)).toEqual(new RpcFailure(RpcErrorCode.alreadyHandled, 'Already open'));
+    for (const [method, message] of [['worker.browser.open', 'Not completed'], ['worker.settings', 'Old revision']] as const) {
+      const error = await refused(method, lease);
+      expect(error).not.toBeInstanceOf(RpcFailure);
+      expect(error).toMatchObject({ message: `${method} was refused: ${message}` });
+    }
+    await worker.kill();
   });
 
   it('fails the worker attempt and logs one redacted line without crashing the daemon when a reply fails schema validation', async () => {

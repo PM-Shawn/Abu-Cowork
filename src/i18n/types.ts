@@ -5079,6 +5079,10 @@ export interface TranslationDict {
     movedToDevice: string;
     localCopyTitle: string;
     stepNotExecuted: string;
+    expertUnfinished: string;
+    expertWrote: string;
+    expertStepsDone: string;
+    expertStepsLeft: string;
     localDispatchUnavailable: string;
     deviceFileTooLarge: string;
     notifyLogin: string;

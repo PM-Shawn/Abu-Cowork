@@ -19,6 +19,7 @@ import { RunService } from './runs';
 import { findInput, grantInput, openInputs, prepareInput } from './inputs';
 import { registerWrite } from './conversationLog';
 import { markTemporary } from '../env/temporaryErrors';
+import type { ModelAnswer } from '../worker/testing/fakeModelServer';
 import { LocalConnectorDriver } from './testing/localEnvDriver';
 import { format, getI18n } from '@/i18n';
 import { createConversationGoal } from '@/core/goal/goalService';
@@ -33,6 +34,7 @@ import { StorageFailure } from '../store/store';
 import { createLocalStepExecutor } from '@/core/cloud/localStepExecutor';
 import { listDeviceTools, replaceDeviceTools } from './connectors';
 import { openFileSession } from './testing/fileServer';
+import { locationRevision } from './conversationNow';
 import { registerHandoffMethods } from './handoff';
 import { PENDING_MIRROR_PREFIX, registerMirrorMethods } from './mirrors';
 import { getSetting, setSetting } from '../store/settings';
@@ -244,7 +246,8 @@ describe('RunService', () => {
     expect(fixture.model.calls).toHaveLength(1);
   }, 60_000);
 
-  it('names the first reply with the configured model and carries one proposal into the next turn', async () => {
+  it.each([['', false], [', also when the server restarts in between', true]] as const)(
+    'names the first reply with the configured model and carries one proposal into the next turn%s', async (_, restarts) => {
     const fixture = await open({ answer: script({ '<first_message>': ['Model title'], TASK_A: [
       { calls: ['one', 'two', 'three', 'four', 'five'].map(name => WRITE(name, name + '.txt')) }, 'Done.', 'Next.',
     ] }) });
@@ -254,9 +257,13 @@ describe('RunService', () => {
     expect(runOf(fixture, 'a'), JSON.stringify(runOf(fixture, 'a'))).toMatchObject({ state: 'finished' });
     expect(fixture.model.calls.length).toBe(3);
     expect(fixture.store.db.prepare('SELECT title FROM conversations WHERE id=?').get('a')?.title).toBe('Model title');
-    expect(runStates(fixture.published, 'a').at(-1)).toMatchObject({ state: 'finished', proposal: { toolCallCount: 5, hadErrors: false } });
+    expect(runStates(fixture.published, 'a').at(-1)).toMatchObject({ state: 'finished', generatedTitle: 'Model title', proposal: { toolCallCount: 5, hadErrors: false } });
+    if (restarts) await fixture.restart();
+    const listed = () => createTasks(fixture.store, () => fixture.service).list()[0];
+    expect(listed()).toMatchObject({ title: 'Model title', proposal: { toolCallCount: 5, hadErrors: false } });
     fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'NEXT', hidden: false });
     await until(fixture, stateIs(fixture, 'a', 'finished', 'failed'));
+    expect(listed()).not.toHaveProperty('proposal');
     expect(JSON.stringify(fixture.model.calls.at(-1)?.messages)).toContain('上一轮动作回顾');
     expect(runStates(fixture.published, 'a').at(-1)).not.toHaveProperty('proposal');
   }, 60_000);
@@ -1120,6 +1127,110 @@ describe('RunService', () => {
       expect(fixture.store.db.prepare("SELECT location, device_id FROM conversations WHERE id='a'").get()).toMatchObject({ location: 'device', device_id: first.device.deviceId });
     } finally { off(); await first.close(); await second.close(); }
   }, 60_000);
+  describe('a move to a computer while experts work', () => {
+    const FETCH = (name: string) => ({ calls: [{ id: 'fetch', name: 'http_fetch', input: { url: `${PAGE_URL}/${name}`, extract: 'raw' } }] });
+    const DELEGATE = { calls: [{ id: 'delegate', name: 'delegate_to_agent', input: { agent_name: 'reader', task: 'Read the figures' } }] };
+
+    /** A task whose experts `reader` and `checker` answer from their own lists; `main` answers the task itself. */
+    async function openTask(message: string, main: ModelAnswer[], expert: (name: string) => ModelAnswer[],
+      page: (url: string) => string | null = url => `BODY_OF_${url.split('/').at(-1)}`) {
+      const used = new Map<string, number>();
+      const fixture = await open({ page, answer: call => {
+        const text = JSON.stringify(call.messages);
+        if (text.includes('<first_message>')) return 'Title';
+        const name = ['reader', 'checker'].find(item => text.includes(`Body of ${item}.`)) ?? 'main';
+        const index = used.get(name) ?? 0;
+        used.set(name, index + 1);
+        return (name === 'main' ? main : expert(name))[index];
+      } });
+      for (const name of ['reader', 'checker']) {
+        const directory = path.join(fixture.store.dataDir, 'home', '.abu', 'agents', name);
+        await fs.mkdir(directory, { recursive: true });
+        await fs.writeFile(path.join(directory, 'AGENT.md'), `---\nname: ${name}\ndescription: Works as ${name}\n---\nBody of ${name}.`);
+      }
+      const router = new MethodRouter();
+      registerHandoffMethods(router, fixture.store, () => fixture.service, fixture.events, async () => []);
+      const { client, device: { deviceId }, close } = await openFileSession(fixture.store, { router, events: fixture.events });
+      fixture.createConversation('a');
+      fixture.service.enqueue({ conversationId: 'a', source: 'user', message, hidden: false });
+      await until(fixture, stateIs(fixture, 'a', 'waiting', 'finished', 'failed'));
+      expect(runOf(fixture, 'a')).toMatchObject({ state: 'waiting' });
+      const request = (requestId: string) => client.call('handoff.toDevice.request', { conversationId: 'a', deviceId, clientRequestId: requestId });
+      return { fixture, client, deviceId, close, request, async move() {
+        const ready = Promise.withResolvers<void>();
+        const off = fixture.events.listen(event => { if (event.type === 'handoff.pendingChanged') ready.resolve(); });
+        const requestId = newRequestId();
+        await request(requestId);
+        await ready.promise.finally(off);
+        const chunk = await client.call('handoff.pending.read', { conversationId: 'a', requestId, offset: 0 });
+        const bundle = JSON.parse(Buffer.from(chunk.data, 'base64').toString()).package;
+        await client.call('handoff.toDevice.complete', { conversationId: 'a', requestId, clientRequestId: newRequestId() });
+        return { bundle, last: projectLedger({ ledgerText: bundle.files['messages.jsonl'] }).messages.at(-1)! };
+      } };
+    }
+
+    it('carries what the expert finished, and the task goes on from it without a second request', async () => {
+      const task = await openTask('TASK_A', [DELEGATE, 'Done.'], () => [FETCH('orders'), { calls: [RM] }]);
+      const { fixture } = task;
+      const { bundle, last } = await task.move();
+      const t = getI18n().cloudRun;
+      const result = last.toolCalls![0].result!;
+      const [done, left] = result.split(t.expertStepsLeft);
+      expect(done).toContain(t.expertUnfinished);
+      expect(done).toContain(`- http_fetch {"url":"${PAGE_URL}/orders","extract":"raw"}\n`);
+      expect(done).toContain('BODY_OF_orders');
+      expect(left).toBe('\n- run_command {"command":"rm -f note.txt"}');
+      expect(last.toolCallsForContext).toMatchObject([{ name: 'delegate_to_agent', result }]);
+
+      await task.client.call('handoff.toCloud', { conversationId: 'a', clientRequestId: newRequestId(), locationRevision: locationRevision(fixture.store, 'a'),
+        package: bundle, origin: { deviceId: task.deviceId } });
+      await until(fixture, () => runsOf(fixture.store, 'a').length === 2 && stateIs(fixture, 'a', 'finished', 'failed', 'waiting')());
+      expect(runOf(fixture, 'a').state).toBe('finished');
+      expect(toolResults(fixture.model.calls.at(-1)!).delegate_to_agent).toContain('BODY_OF_orders');
+      expect(fixture.model.pages).toHaveLength(1);
+      await task.close();
+    }, 60_000);
+
+    it('keeps the steps of two experts of a batch apart', async () => {
+      const batch = { calls: [{ id: 'batch', name: 'run_agent_batch', input: { concurrency: 2, tasks: [
+        { agent_name: 'reader', task: 'Read the figures' }, { agent_name: 'checker', task: 'Check the figures' },
+      ] } }] };
+      const task = await openTask('TASK_A', [batch], name => [FETCH(name), { calls: [RM] }]);
+      const { last } = await task.move();
+      const sections = last.toolCalls![0].result!.split(/^### /mu).slice(1);
+      expect(sections).toHaveLength(2);
+      for (const [index, [name, other]] of [['reader', 'checker'], ['checker', 'reader']].entries()) {
+        expect(sections[index]).toContain(`BODY_OF_${name}`);
+        expect(sections[index]).not.toContain(`BODY_OF_${other}`);
+        expect(sections[index]).toContain(getI18n().cloudRun.expertStepsLeft);
+      }
+      await task.close();
+    }, 60_000);
+
+    it('carries the reply an expert the message named was working on', async () => {
+      const task = await openTask('@reader Read the figures', [], () => [FETCH('orders'), { calls: [RM] }]);
+      const { last } = await task.move();
+      expect(last).toMatchObject({ role: 'assistant', loopId: runOf(task.fixture, 'a').id, toolCalls: [
+        { name: 'http_fetch', result: expect.stringContaining('BODY_OF_orders') },
+        { name: 'run_command', result: getI18n().cloudRun.stepNotExecuted },
+      ] });
+      await task.close();
+    }, 60_000);
+
+    it('says that the call has not run while its expert has finished no step', async () => {
+      const task = await openTask('TASK_A', [DELEGATE], () => [{ calls: [RM] }]);
+      expect((await task.move()).last.toolCalls).toMatchObject([{ name: 'delegate_to_agent', result: getI18n().cloudRun.stepNotExecuted }]);
+      await task.close();
+    }, 60_000);
+
+    it('stays while nobody has said whether a step of the expert took effect', async () => {
+      const task = await openTask('TASK_A', [DELEGATE], () => [FETCH('orders')], () => null);
+      await expect(task.request(newRequestId())).rejects.toMatchObject({ code: RpcErrorCode.outcomeUnknown, message: getI18n().cloudRun.deviceOutcomeUnknown });
+      expect(runOf(task.fixture, 'a')).toMatchObject({ state: 'waiting', waiting_for: 'outcome' });
+      await task.close();
+    }, 60_000);
+  });
+
   it('continues a transferred ledger with a hidden message and cancels a move back during a step', async () => {
     const first = heldAnswer();
     const fixture = await open({ answer: script({ 'Collect the project notes.': [() => first.promise, 'Done.'] }) });
@@ -3094,6 +3205,7 @@ describe('RunService', () => {
         await expect(worker.handler.request('state.load', {})).resolves.toBeNull();
         await expect(worker.handler.request('approvals.lookup', { toolUseId: 'a-1' })).resolves.toBeNull();
         await expect(worker.handler.request('questions.lookup', { toolUseId: 'q-1', toolName: 'ask_user_question', inputDigest: 'a'.repeat(64) })).resolves.toBeNull();
+        await expect(worker.handler.request('ops.lookup', { toolUseId: 'op-2', toolName: 'abu-browser__click', argumentsDigest: 'a'.repeat(64) })).resolves.toBeNull();
         await expect(worker.handler.request('env.file', { op: 'read', path: { root: 'workspace', path: 'existing.txt' } })).resolves.toMatchObject({
           data: Buffer.from('before-stop').toString('base64'),
         });

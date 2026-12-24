@@ -901,6 +901,7 @@ describe('what a sign-in worker may ask the daemon', () => {
     await expect(handler.request('approvals.lookup', { toolUseId: ids().open, device: { deviceId: 'd', tool: 't', argsSha256: 'a' } }))
       .rejects.toMatchObject({ code: WORKER_ERROR_CODES.requestDenied });
     await expect(handler.request('ops.begin', { toolUseId: 'another-call', toolName: 'abu-browser__create_tab' })).rejects.toMatchObject({ code: WORKER_ERROR_CODES.requestDenied });
+    await expect(handler.request('ops.lookup', { toolUseId: 'another-call', toolName: 'abu-browser__create_tab' })).rejects.toMatchObject({ code: WORKER_ERROR_CODES.requestDenied });
     await expect(handler.request('ops.complete', { opId: 'another-op' })).rejects.toMatchObject({ code: WORKER_ERROR_CODES.requestDenied });
     await expect(handler.request('wait.enter', { kind: 'approval', toolUseId: ids().open, detail: {} }))
       .rejects.toMatchObject({ code: WORKER_ERROR_CODES.requestDenied });

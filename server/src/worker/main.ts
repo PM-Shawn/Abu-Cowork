@@ -23,7 +23,6 @@ import { runWorkerAttempt, type WorkerOutcome } from './hosts/workerRuntimeHost'
 import { takePermissionMode, takeTaskSettings } from './taskSettings';
 import { createBrowserTakeover } from './hosts/browserTakeover';
 import { signInBrowser, signInFailureText } from './hosts/browserSignIn';
-import { RpcErrorCode } from '@abu/protocol';
 
 // One worker process runs one attempt of one run. stdout carries protocol
 // lines only; every diagnostic goes to stderr with model credentials removed.
@@ -221,13 +220,15 @@ input.on('line', raw => {
           const parsed = parseWorkerResult(message.method, result);
           if (!terminating) writeLine({ jsonrpc: '2.0', id: message.id, result: parsed });
         }, (error: unknown) => {
-          if (error instanceof Error && 'code' in error && error.code === RpcErrorCode.focusChanged) {
-            write({ jsonrpc: '2.0', id: message.id, error: { code: error.code, message: 'focusChanged' } });
+          const signIn = message.method === 'worker.browser.signIn';
+          // An `RpcError` is worded here; any other error may quote the page or what the person typed.
+          if (error instanceof RpcError && !signIn) {
+            write({ jsonrpc: '2.0', id: message.id, error: { code: error.code, message: error.message } });
             return;
           }
           // A failed sign-in is answered with its kind (`SIGN_IN_FAILURES`), which the server writes to its log.
           write({ jsonrpc: '2.0', id: message.id, error: { code: WORKER_ERROR_CODES.requestDenied,
-            message: message.method === 'worker.browser.signIn' && signingIn ? signInFailureText(error)
+            message: signIn && signingIn ? signInFailureText(error)
               : 'The browser handoff command could not be completed' } });
         }).then(undefined, terminateProtocol);
         return;

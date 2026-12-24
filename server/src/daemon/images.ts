@@ -7,6 +7,7 @@ import { taskPreferences } from '@abu/protocol';
 import { WORKER_ERROR_CODES } from '@abu/protocol/worker';
 import { borrowedImageBackend, defaultImageBackend } from '@/core/llm/imageGen/backendChoice';
 import { generateImage, type ImageGenFailure, type ImageGenHost } from '@/core/llm/imageGen/generate';
+import { TOOL_NAMES } from '@/core/tools/toolNames';
 import type { ImageGenBackend } from '@/types/provider';
 import type { EnvHandle, EnvPath } from '../env/driver';
 import type { EnvFetchLimits } from '../env/egressFetch';
@@ -104,6 +105,15 @@ export function discardReceivedImage(store: Store, conversationId: string, reque
   const { bytes, details } = receivedFiles(store, conversationId, requestKey);
   rmSync(details, { force: true });
   rmSync(bytes, { force: true });
+}
+
+/** The pictures the ended run `runId` received and no call put into the task folder. */
+export function discardReceivedImages(store: Store, conversationId: string, runId: string): void {
+  const keys = store.db.prepare(`SELECT tool_use_id AS key FROM external_ops WHERE run_id = ? AND tool_name = ?
+    UNION ALL SELECT 'edit:' || request_id FROM image_edits WHERE conversation_id = ?
+      AND tool_use_id IN (SELECT tool_use_id FROM external_ops WHERE run_id = ?)`)
+    .all(runId, TOOL_NAMES.GENERATE_IMAGE, conversationId, runId) as Array<{ key: string }>;
+  for (const { key } of keys) discardReceivedImage(store, conversationId, key);
 }
 
 /** The image service seen from the shared code: requests leave through the environment's egress, and no text it answers holds the key. */

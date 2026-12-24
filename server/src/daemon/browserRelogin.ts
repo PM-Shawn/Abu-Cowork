@@ -524,6 +524,10 @@ export class BrowserRelogin {
           && /^[0-9a-f]{64}$/.test(id.slice(ids.page.length + 1))) return { decision: 'allow' };
         return refuse(method);
       }
+      case 'ops.lookup':
+        // The entry's address is opened once, by this worker.
+        if (params.toolUseId !== ids.open || params.toolName !== SIGN_IN_OPEN_TOOL) refuse(method);
+        return null;
       case 'ops.begin':
         if (params.toolUseId !== ids.open || params.toolName !== SIGN_IN_OPEN_TOOL || session.began) refuse(method);
         session.began = true;

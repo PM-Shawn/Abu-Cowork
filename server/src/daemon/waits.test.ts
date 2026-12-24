@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { events, methods, RpcErrorCode } from '@abu/protocol';
 import { openStore, type Store } from '../store/store';
 import {
-  answerQuestion, beginOperation, completeOperation, currentWait, decideApproval, enterWait, lookupAnswers, lookupApproval, markUncertain,
+  answerQuestion, beginOperation, completeOperation, currentWait, decideApproval, enterWait, lookupAnswers, lookupApproval, lookupOperation, markUncertain,
   OP_UNDECIDED, pendingItems, resolveOutcome, waitsForPerson,
 } from './waits';
 
@@ -225,6 +225,26 @@ describe('waits', () => {
       const opId = execute(db);
       completeOperation(db, { runId: 'r1', opId, result: 'Error: invalid field', isError });
       expect(beginOperation(db, op)).toEqual({ kind: 'completed', result: 'Error: invalid field', isError });
+    });
+
+    it('finds a finished operation by the arguments the model gave, and nothing else', () => {
+      const db = setup();
+      const argumentsDigest = 'c'.repeat(64);
+      const lookup = { runId: 'r1', conversationId: 'c1', toolUseId: op.toolUseId, toolName: op.toolName, argumentsDigest, confirmedText: 'CONFIRMED' };
+      expect(lookupOperation(db, lookup)).toBeNull();
+      const begun = beginOperation(db, { ...op, argumentsDigest });
+      const { opId } = begun as { opId: string };
+      expect(lookupOperation(db, lookup)).toBeNull();
+      markUncertain(db, opId);
+      expect(lookupOperation(db, lookup)).toBeNull();
+      resolveOutcome(db, { opId, revision: pendingItems(db, 'r1')[0].revision, choice: 'completed' });
+      expect(lookupOperation(db, lookup)).toEqual({ result: 'CONFIRMED', userConfirmed: true });
+      db.db.prepare("UPDATE external_ops SET state = 'started', resolution = NULL WHERE id = ?").run(opId);
+      completeOperation(db, { runId: 'r1', opId, result: 'SENT', isError: false });
+      expect(lookupOperation(db, lookup)).toEqual({ result: 'SENT', isError: false });
+      for (const other of [{ runId: 'r2' }, { conversationId: 'c2' }, { toolUseId: 'another' }, { toolName: 'another' }, { argumentsDigest: 'd'.repeat(64) }]) {
+        expect(lookupOperation(db, { ...lookup, ...other })).toBeNull();
+      }
     });
 
     it('refuses an operation that started and nobody settled', () => {

@@ -23,6 +23,7 @@ import { readImageEdit, recordImageEdit } from './imageEdits';
 import { queuedInputsFor, queuePositions, runInputId } from './queue';
 import { currentWait } from './waits';
 import { requireTeam, teamLabel } from './teams';
+import { readTurnResult } from './turnResult';
 import type { RunService } from './runs';
 import { isSteerableText } from '@/core/agent/userInputQueue';
 import { makeDirectory } from './runState';
@@ -403,7 +404,12 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
       const positions = new Map(queuePositions(store).map((entry) => [entry.conversationId, entry.position]));
       const waitingRun = store.db.prepare("SELECT id FROM runs WHERE conversation_id = ? AND state = 'waiting'");
       // Runs are numbered as they are created; an end time can go back with the server clock.
-      const lastRun = store.db.prepare('SELECT id, state, error, compaction FROM runs WHERE conversation_id = ? ORDER BY rowid DESC LIMIT 1');
+      const lastRun = store.db.prepare('SELECT id, state, error, compaction, end_result FROM runs WHERE conversation_id = ? ORDER BY rowid DESC LIMIT 1');
+      const proposal = (conversationId: string): Pick<ConversationItem, 'proposal'> => {
+        const run = lastRun.get(conversationId) as { end_result: string | null } | undefined;
+        const { proposal } = run ? readTurnResult(run) : {};
+        return proposal ? { proposal } : {};
+      };
       const activeRun = store.db.prepare(`SELECT id FROM runs WHERE conversation_id = ? AND state IN ('queued', 'running', 'waiting', 'retrying')
         ORDER BY rowid DESC LIMIT 1`);
       const activeRunId = (conversationId: string) => {
@@ -443,6 +449,7 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
           ...(row.location === 'cloud' && row.status === 'waiting'
             ? currentWait(store, (waitingRun.get(row.id) as { id: string }).id) : {}),
           ...(row.location === 'cloud' && row.status === 'failed' ? failureReason(row.id) : {}),
+          ...(row.location === 'cloud' && row.status === 'finished' ? proposal(row.id) : {}),
           ...(row.workspace_kind ? { workspaceKind: row.workspace_kind } : {}),
           ...(row.workspace_kind === 'cloudFolder' && row.workspace_id ? { cloudFolderId: row.workspace_id } : {}),
           ...(row.origin_device_id

@@ -10,6 +10,7 @@ import { z } from 'zod';
 import type { GoalRoundBaseline } from '@/core/goal/goalDriver';
 import type { GoalTransitionResult } from '@/core/goal/goalTransitions';
 import type { GoalRef } from '@/core/goal/goalTypes';
+import { isCompactBoundary } from '@/core/context/compactBoundary';
 import { projectLedger } from '@/core/session/ledgerReader';
 import { buildScheduledRunPermissionCeiling, isRunPermissionCeiling, type RunPermissionCeiling } from '@/core/permissions/runPermissionCeiling';
 import { cloudToolPlacement } from '@/core/tools/cloudToolPlacement';
@@ -46,7 +47,7 @@ import { searchConversations } from './conversationSearch';
 import { readConversation, recallConversations } from './recall';
 import { searchWeb } from './webSearch';
 import { editTaskImage, imageEditOf, resendImageEdit } from './imageEdits';
-import { discardReceivedImage, generateTaskImage } from './images';
+import { discardReceivedImage, discardReceivedImages, generateTaskImage } from './images';
 import { fatal, finishWork, pendingWork, recordWork, StorageFailure, storageOperation, type Store } from '../store/store';
 import { CommandLog, readCommandLog } from './commandLog';
 import { connectorEnvironmentCount, reserveConnectorEnvironment } from './connectors';
@@ -79,8 +80,9 @@ import { conversationDirectory, InvalidRunState, makeDirectory, parseRunState, R
 import { openStartFile, readStartFile, saveEndedInputs, startFilePath, startOfInput, writeStartFile, type StartFile } from './startFile';
 import {
   answerQuestion, beginOperation, cancelPending, completeOperation, currentWait, decideApproval, enterWait, lookupAnswers, lookupApproval,
-  markReminded, markUncertain, operationState, pendingItems, resolveOutcome, startedOperations, waitsForPerson, type PendingItem,
+  lookupOperation, markReminded, markUncertain, operationState, pendingItems, resolveOutcome, startedOperations, waitsForPerson, type PendingItem,
 } from './waits';
+import { proposalBefore, readTurnResult, saveTurnResult } from './turnResult';
 import { spawnWorker, WorkerRequestFailure, type WorkerProcess } from './workerProcess';
 
 // Runs on the server (tech plan §§3.2, 12–14): the queue, one worker process per running
@@ -241,6 +243,8 @@ export interface RunRow {
   goal_round_tool_calls: number | null;
   /** The input the run was started for; null for a compaction. */
   input_id: string | null;
+  /** JSON `TurnResult`; null when the turn left nothing. */
+  end_result: string | null;
   /** A compaction of the conversation: `running` until it ends, then its outcome; null for every other run. */
   compaction: 'running' | CompactionOutcome | null;
 }
@@ -398,7 +402,6 @@ export class RunService {
   /** Background commands per environment, for the environment instance this daemon runs. */
   private readonly envJobs = new Map<string, EnvBackgroundJobs>();
   private readonly attempts = new Map<string, Attempt>();
-  private readonly completedTurns = new Map<string, Pick<Settled, 'proposal' | 'generatedTitle'>>();
   private readonly preparing = new Map<string, Promise<void>>();
   private readonly pausedOperations = new Map<string, Promise<void>>();
   private readonly stateOperations = new Set<Promise<unknown>>();
@@ -914,10 +917,21 @@ export class RunService {
     }));
   }
 
-  private savedInputIds(id: string) {
+  private savedMessages(id: string) {
     const path = join(conversationDirectory(this.store.dataDir, id), LEDGER_FILENAME);
-    const ledgerText = existsSync(path) ? storageOperation('Read run inputs', () => readFileSync(path, 'utf8')) : '';
-    return new Set(projectLedger({ ledgerText }).messages.filter(message => message.role === 'user').map(message => message.id));
+    const ledgerText = existsSync(path) ? storageOperation('Read saved messages', () => readFileSync(path, 'utf8')) : '';
+    return projectLedger({ ledgerText }).messages;
+  }
+
+  private savedInputIds(id: string) {
+    return new Set(this.savedMessages(id).filter(message => message.role === 'user').map(message => message.id));
+  }
+
+  /** The outcome in the marker the compaction `run` saved, when it had come that far. */
+  private compactionWritten(run: RunRow): 'done' | 'failed' | undefined {
+    const last = this.savedMessages(run.conversation_id).at(-1);
+    if (run.started_at === null || !last || !isCompactBoundary(last) || last.compactBoundary!.source !== 'manual' || last.timestamp < run.started_at) return undefined;
+    return last.compactBoundary!.status === 'failed' ? 'failed' : 'done';
   }
 
   queuedInputs(id: string) {
@@ -1207,7 +1221,7 @@ export class RunService {
       this.options.events().publishEvent('run.state', run.conversation_id, {
         conversationId: run.conversation_id, runId, state, ...queue,
         ...(inputId && { inputId }),
-        ...(state === 'finished' && !run.compaction && this.completedTurns.get(run.conversation_id)),
+        ...(state === 'finished' && readTurnResult(run)),
         ...(state === 'failed' && reason.success ? { reason: reason.data } : {}),
       });
     }
@@ -2288,7 +2302,7 @@ export class RunService {
     attempt.permissionMode = this.permissionModeOf(conversationId)!;
     await worker.request('worker.start', {
       ...(attempt.initialTitle !== undefined && { initialTitle: attempt.initialTitle }),
-      ...(!resume && attempt.personInitiated && { proposal: this.completedTurns.get(conversationId)?.proposal }),
+      ...(!resume && attempt.personInitiated && { proposal: proposalBefore(this.store, conversationId, runId) }),
       runId, conversationId,
       ...project,
       mode: attempt.mode,
@@ -2307,8 +2321,6 @@ export class RunService {
       serverTools,
     });
     attempt.started = true;
-    // The turn after a compaction still takes the proposal of the turn before it.
-    if (!start.compaction) this.completedTurns.delete(conversationId);
     if (worker.running() && this.attempts.get(runId) === attempt) {
       const events = this.options.events();
       const detach = events.viewers.attach(conversationId, async watching => {
@@ -2601,7 +2613,7 @@ export class RunService {
         const title = options.generatedTitle;
         const renamed = title && this.store.db.prepare("UPDATE conversations SET title=? WHERE id=? AND title=? AND location='cloud' AND deleted_at IS NULL")
           .run(title, id, options.initialTitle).changes;
-        if (renamed || options.proposal) this.completedTurns.set(id, {
+        if (renamed || options.proposal) saveTurnResult(this.store, runId, {
           ...(renamed && { generatedTitle: title }), ...(options.proposal && { proposal: options.proposal }),
         });
       }
@@ -2762,6 +2774,7 @@ export class RunService {
       rmSync(path, { force: true });
       rmSync(boundaryFilePath(this.store.dataDir, conversationId, runId), { force: true });
       rmSync(commandOutputDirectory(this.store.dataDir, conversationId), { recursive: true, force: true });
+      discardReceivedImages(this.store, conversationId, runId);
     });
     if (existsSync(dirname(path))) syncDirectory(dirname(path));
     const directory = conversationDirectory(this.store.dataDir, conversationId);
@@ -3029,7 +3042,13 @@ export class RunService {
         requireActiveAttempt();
         return beginOperation(this.store, {
           runId, conversationId, toolUseId: params.toolUseId as string, toolName: params.toolName as string,
-          inputDigest: params.inputDigest as string, userText: params.userText as string, confirmedText: attempt.outcomeConfirmed!,
+          inputDigest: params.inputDigest as string, argumentsDigest: params.argumentsDigest as string | undefined,
+          userText: params.userText as string, confirmedText: attempt.outcomeConfirmed!,
+        });
+      case 'ops.lookup':
+        return lookupOperation(this.store, {
+          runId, conversationId, toolUseId: params.toolUseId as string, toolName: params.toolName as string,
+          argumentsDigest: params.argumentsDigest as string, confirmedText: attempt.outcomeConfirmed!,
         });
       case 'ops.complete': {
         requireActiveAttempt();
@@ -3492,8 +3511,10 @@ export class RunService {
       return;
     }
     if (run.compaction) {
-      // It saves no step to continue from, and the person can ask again.
-      this.end(run.id, 'error', { error: 'The server restarted' });
+      // It saves no step to continue from, and the person can ask again. The last thing it writes is its marker.
+      const written = this.compactionWritten(run);
+      if (written) this.end(run.id, 'completed', { compaction: written });
+      else this.end(run.id, 'error', { error: 'The server restarted' });
       return;
     }
     if (run.end_texts === null) {

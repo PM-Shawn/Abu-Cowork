@@ -184,6 +184,9 @@ const imageFailure = z.discriminatedUnion('kind', [
 ]);
 
 /** Requests a worker sends to the daemon. */
+/** What the daemon keeps of an operation that took effect. `isError` is the status its tool stated. */
+const finishedOperation = { result: toolResult, isError: z.boolean().optional(), userConfirmed: z.literal(true).optional() };
+
 export const daemonMethods = {
   // One paid picture, sent with the person's key, which the worker never holds. The daemon writes
   // it to `output`. The call is recorded with `ops.begin` first; repeating it after the picture
@@ -300,9 +303,15 @@ export const daemonMethods = {
     params: cdpParams, result: z.union([cdpResults.read, cdpResults.write]),
   },
   'ops.begin': {
-    params: z.strictObject({ toolUseId: id, toolName: id, inputDigest: sha256, userText: z.string().min(1) }),
+    params: z.strictObject({ toolUseId: id, toolName: id, inputDigest: sha256, argumentsDigest: sha256.optional(), userText: z.string().min(1) }),
     result: z.discriminatedUnion('kind', [z.strictObject({ kind: z.literal('execute'), opId: id }),
-      z.strictObject({ kind: z.literal('completed'), result: toolResult, isError: z.boolean().optional(), userConfirmed: z.literal(true).optional() })]),
+      z.strictObject({ kind: z.literal('completed'), ...finishedOperation })]),
+  },
+  // The result of a finished operation, by the arguments the model gave: a resumed run asks before it
+  // looks for the page of a browser action, which may be gone. Null when the call has not finished.
+  'ops.lookup': {
+    params: z.strictObject({ toolUseId: id, toolName: id, argumentsDigest: sha256 }),
+    result: z.strictObject(finishedOperation).nullable(),
   },
   // `isError` is the status a tool stated for its result; it comes back with the stored result.
   'ops.complete': { params: z.strictObject({ opId: id, result: toolResult, isError: z.boolean().optional() }), result: ack },

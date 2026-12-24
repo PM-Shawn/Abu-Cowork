@@ -8,7 +8,7 @@ import type { Message } from '@/types';
 import { StorageFailure, storageOperation, type Store } from '../store/store';
 import { LEDGER_FILENAME } from './goals';
 import { imageEditOf } from './imageEdits';
-import { inputBody, inputOfRun, inputText, isSaved, stoppedInputs, type InputRow } from './inputs';
+import { findInput, inputBody, inputOfRun, inputText, isSaved, stoppedInputs, type InputRow } from './inputs';
 import { conversationDirectory, makeDirectory, syncDirectory } from './runState';
 
 // `conversations/<id>/runs/<runId>.json` holds what a run starts with, made from its input. The
@@ -100,12 +100,25 @@ function inputOf(store: Store, conversationId: string, run: InputRun, messages: 
   if (run.state === 'failed' && run.source === 'handoff') return;
   const id = start.queuedInput?.id ?? run.id;
   if (messages.some(message => message.id === id)) return;
+  // The person decides about it in the queue.
+  if (findInput(store, conversationId, id)?.state === 'waiting') return;
   const imageEditRequest = imageEditOf(store, conversationId, id);
   return {
     id, role: 'user', content: start.message, loopId: run.id, ...(imageEditRequest && { imageEditRequest }),
     timestamp: start.queuedInput?.timestamp ?? run.enqueued_at ?? run.started_at ?? run.ended_at ?? store.now(),
     ...(ended ? { runState: run.state === 'failed' ? 'failed' : 'interrupted', runEndedAt: run.ended_at ?? store.now() } : { runState: 'pending' }),
   };
+}
+
+/** The messages the conversation's files hold. */
+export function savedMessages(store: Pick<Store, 'dataDir'>, conversationId: string): Message[] {
+  const path = join(conversationDirectory(store.dataDir, conversationId), LEDGER_FILENAME);
+  const ledgerText = existsSync(path) ? storageOperation('Read saved messages', () => readFileSync(path, 'utf8')) : '';
+  return projectLedger({ ledgerText }).messages;
+}
+
+export function savedInputIds(store: Pick<Store, 'dataDir'>, conversationId: string): Set<string> {
+  return new Set(savedMessages(store, conversationId).filter(message => message.role === 'user').map(message => message.id));
 }
 
 /**

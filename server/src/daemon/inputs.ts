@@ -519,6 +519,31 @@ export function endReturned(store: Pick<Store, 'db'>, conversationId: string, de
   return gone.filter(row => !isSaved(row, saved));
 }
 
+// ── Restored ─────────────────────────────────────────────────────────────
+
+/** Every input of the conversation that has not ended, those a computer has included. */
+export function unfinishedInputs(store: Pick<Store, 'db'>, conversationId: string): InputRow[] {
+  return store.db.prepare("SELECT * FROM inputs WHERE conversation_id = ? AND state != 'ended' ORDER BY position")
+    .all(conversationId) as unknown as InputRow[];
+}
+
+/** The server holds the input, and nobody else does. */
+export function inputIsHere(row: InputRow): boolean {
+  return row.state !== 'handed' && row.state !== 'ended';
+}
+
+/** The person sent the message again: another one of the conversation was made from it. */
+export function wasResent(store: Pick<Store, 'db'>, row: InputRow): boolean {
+  return store.db.prepare(`SELECT 1 FROM inputs i, json_each(i.origin) o WHERE i.conversation_id = ?
+    AND json_extract(o.value, '$.conversationId') = ? AND json_extract(o.value, '$.messageId') = ? LIMIT 1`)
+    .get(row.conversation_id, row.conversation_id, row.message_id) !== undefined;
+}
+
+/** The input came back with a restored backup and waits here for the person. `ranIn` is where it may have run, unless it never did. */
+export function waitRestored(store: Pick<Store, 'db'>, row: InputRow, ranIn: string | null): void {
+  update(store, row, { ...(ranIn !== null && advance(row, 'mayHaveRun', ranIn)), ...HERE, ...PREPARED, state: 'waiting', steer_run_id: null, run_id: null });
+}
+
 // ── Taken back ───────────────────────────────────────────────────────────
 
 /** A message its device took back, and the request that brought or was to bring it. */
@@ -531,8 +556,9 @@ export interface Revocation {
   mode: 'ifNotCommitted' | 'always';
 }
 
+/** One that a restore kept is there already when its request comes again. */
 export function recordRevocation(store: Pick<Store, 'db' | 'now'>, { deviceId, conversationId, messageId, sourceKind, sourceRequestId, mode }: Revocation): void {
-  store.db.prepare(`INSERT INTO revocations (device_id, conversation_id, message_id, source_kind, source_request_id, mode, revoked_at)
+  store.db.prepare(`INSERT OR IGNORE INTO revocations (device_id, conversation_id, message_id, source_kind, source_request_id, mode, revoked_at)
     VALUES (?, ?, ?, ?, ?, ?, ?)`).run(deviceId, conversationId, messageId, sourceKind, sourceRequestId, mode, store.now());
 }
 

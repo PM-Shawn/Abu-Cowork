@@ -14,6 +14,13 @@ export function holdWorkingFolder(folder: string): void {
   home = process.cwd();
 }
 
+/** `name` is the name of one entry of a folder: joined to the folder, it leads nowhere else. */
+export function requireEntryName(name: string): void {
+  if (name === '' || name === '.' || name === '..' || name.includes('/') || name.includes('\u0000')) {
+    throw new RpcFailure(RpcErrorCode.invalidParams, `${name} is not the name of a file or folder`);
+  }
+}
+
 /**
  * Runs `work` with the process's working folder held on the folder `folders` names below
  * `root`, so a name `work` uses alone acts in that folder even when a task moves it or puts a
@@ -35,9 +42,7 @@ export function inFolder<T>(root: string, folders: readonly string[], work: () =
     let expected = realpathSync(root);
     if (process.cwd() !== expected) throw new Error('The root folder moved while it was used');
     for (const name of folders) {
-      if (name === '' || name === '.' || name === '..' || name.includes('/') || name.includes('\u0000')) {
-        throw new RpcFailure(RpcErrorCode.invalidParams, `${name} is not a folder name`);
-      }
+      requireEntryName(name);
       options.entering?.(name);
       let stat = lstatSync(name, { throwIfNoEntry: false });
       if (!stat && options.create) {

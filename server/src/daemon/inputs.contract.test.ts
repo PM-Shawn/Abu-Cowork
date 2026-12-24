@@ -3,7 +3,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  attachmentsDigestSource, conversationSnapshot, INPUT_CHUNK_BYTES, inputDigestSource, RpcErrorCode, type InputAttachment, type InputRecord,
+  attachmentsDigestSource, conversationSnapshot, INPUT_CHUNK_BYTES, inputDigestSource, inputRecord, RpcErrorCode, type InputAttachment, type InputRecord,
 } from '@abu/protocol';
 import { resetGoalDriverForTest } from '@/core/goal/goalDriver';
 import { newRequestId } from '../testing/linkFixture';
@@ -564,6 +564,18 @@ describe('inputs.attachments.get', () => {
       await expect(other.client.call('inputs.attachments.get', { conversationId: ID, handoffId: 'move-1', messageId: 'one', offset: 0 }))
         .rejects.toMatchObject(refusal(RpcErrorCode.notFound));
     } finally { await other.close(); }
+  });
+
+  it('reads and takes no name that leads out of the folder of the message', async () => {
+    files('one', {});
+    writeFileSync(join(workspaceDirectory(f.store.dataDir, 'empty', ID), 'outside.txt'), 'outside');
+    const outside = { name: '../../outside.txt', size: 7, sha256: sha256('outside') };
+    waiting('one', true, { attachments: [outside] });
+    await expect(get('one')).rejects.toMatchObject(refusal(RpcErrorCode.invalidParams));
+    expect(inputRecord.safeParse(recordFor('Words', {}, [{ ...outside, name: 'outside.txt' }])).success).toBe(true);
+    for (const name of [outside.name, 'folder/outside.txt', '..', '.', '/outside.txt', 'out\u0000side.txt']) {
+      expect(inputRecord.safeParse(recordFor('Words', {}, [{ ...outside, name }])).success).toBe(false);
+    }
   });
 
   it('refuses a file that is gone or has another size', async () => {

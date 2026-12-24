@@ -21,7 +21,7 @@ import {
   pauseConversationGoal,
   resumeConversationGoal,
 } from '@/core/goal/goalService';
-import { addGoalElapsed, normalizeObjective, type GoalTransitionResult } from '@/core/goal/goalTransitions';
+import { addGoalElapsed, normalizeObjective, pauseGoal, type GoalTransitionResult } from '@/core/goal/goalTransitions';
 import { GOAL_RESUME_EXTRA_ROUNDS, goalRef, type GoalRef, type GoalState } from '@/core/goal/goalTypes';
 import { installNotifier, type Notifier } from '@/core/ports/notifier';
 import { installRunLauncher, type RunLauncher } from '@/core/ports/runLauncher';
@@ -154,6 +154,17 @@ function stageGoal(store: Store, conversationId: string, goal: GoalState | undef
   store.afterCommit(failed => {
     if (!failed) flushGoal(store, conversationId);
   }, 'storage');
+}
+
+/** In the transaction of a restore: an unfinished goal waits for the person, with no round and no attempt due. */
+export function pauseRestoredGoal(staged: Store, conversationId: string): void {
+  const goal = readGoal(staged, conversationId);
+  if (goal?.phase !== 'active') return;
+  const paused = pauseGoal(goal, goalRef(goal), staged.now());
+  if (!paused.ok) throw new Error(`The goal of ${conversationId} cannot be paused: ${paused.error}`);
+  stageGoal(staged, conversationId, paused.goal, true);
+  staged.db.prepare(`UPDATE goal_state SET armed = 0, disarm_reason = 'inactive', armed_at = NULL, retries_used = 0, next_retry_at = NULL,
+    retry_notified_at = NULL WHERE conversation_id = ? AND goal_id = ?`).run(conversationId, goal.id);
 }
 
 export class ServerGoals {

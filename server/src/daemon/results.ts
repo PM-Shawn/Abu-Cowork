@@ -8,7 +8,7 @@ import type { MethodRouter } from '../link/session';
 import { RpcFailure } from '../link/rpcFailure';
 import type { TransferRegistry } from '../link/transfers';
 import type { Store } from '../store/store';
-import { inFolder } from './heldFolder';
+import { inFolder, requireEntryName } from './heldFolder';
 import { nameKey, namesInside, rejectReservedConversationId, resolveInside, workspaceDirectory } from './workspaces';
 
 type ChangesResult = z.input<(typeof methods)['results.changes']['result']>;
@@ -152,6 +152,7 @@ export function heldEntries(root: string, folders: readonly string[]): HeldEntry
  */
 export async function openInFolder(root: string, folders: readonly string[], name: string, path: string)
   : Promise<{ handle: FileHandle; size: number; mode: number }> {
+  requireEntryName(name);
   // A pipe put in its place does not hold the open.
   const handle = await open(join(root, ...folders, name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   let checked = false;

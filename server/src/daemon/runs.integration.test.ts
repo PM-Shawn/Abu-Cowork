@@ -1376,7 +1376,7 @@ describe('RunService', () => {
       expect(fixture.store.db.prepare('SELECT ended_at FROM schedule_runs WHERE run_id=?').get(runId)).toEqual({ ended_at: fixture.store.now() });
     } finally { off(); automations.stop(); blocker.release('Released'); await desk.close(); }
   }, 60_000);
-  it('accepts the restored question but fails the continuation without its original skills', async () => {
+  it('stops a restored run that waited for an answer, and its question goes', async () => {
     const question = { questions: [{ header: 'Scope', question: 'Which folder?', multiSelect: false, options: [{ label: 'reports' }, { label: 'drafts' }] }] };
     const fixture = await open({ answer: script({ 'Review the notes': [{ calls: [{ id: 'call-ask', name: 'ask_user_question', input: question }] }, 'Reviewed.'] }) });
     const serve = () => {
@@ -1412,19 +1412,16 @@ describe('RunService', () => {
       // The restore cancelled the move back: the computer that asked gets `cancelled`.
       expect(await desk.client.call('handoff.pending', {})).toEqual({ items: [], nextAfter: null });
       expect(fixture.store.db.prepare("SELECT key FROM settings WHERE key LIKE 'handoff:%' AND key NOT LIKE 'handoff:refusal:%'").all()).toEqual([]);
-      expect(runOf(fixture, 'notes').state).toBe('waiting');
+      expect(runOf(fixture, 'notes').state).toBe('stopped');
       expect(await desk.client.call('handoff.cancel', { conversationId: 'notes', requestId, clientRequestId: newRequestId() })).toEqual({ ok: true });
       expect(await desk.client.call('handoff.toDevice.complete', { conversationId: 'notes', requestId, clientRequestId: newRequestId() }))
         .toEqual({ state: 'cancelled' });
-      const [item] = pendingItems(fixture.store, runOf(fixture, 'notes').id);
-      expect(item).toMatchObject({ kind: 'question', summary: 'Which folder?', revision: 0 });
-      fixture.service.answerQuestion({ questionId: item.id, revision: item.revision, answer: 'reports', deviceId: desk.device.deviceId });
-      await until(fixture, stateIs(fixture, 'notes', 'finished', 'failed'));
-      expect(runOf(fixture, 'notes')).toMatchObject({ state: 'failed', error: expect.stringMatching(/skills/i) });
+      expect(pendingItems(fixture.store, runOf(fixture, 'notes').id)).toEqual([]);
+      expect(fixture.store.db.prepare('SELECT state FROM questions').all()).toEqual([{ state: 'cancelled' }]);
       expect(fixture.model.calls).toHaveLength(1);
     } finally { off(); await desk.close(); }
   }, 60_000);
-  it('fails a restored step boundary without its original skills after cancelling the move back', async () => {
+  it('stops a restored run at its step boundary, and its move back has ended', async () => {
     const first = heldAnswer();
     const fixture = await open({ answer: script({ 'Write the note': [() => first.promise, 'Written.'] }) });
     const serve = () => {
@@ -1458,8 +1455,7 @@ describe('RunService', () => {
       desk = await serve();
       expect(await desk.client.call('handoff.toDevice.complete', { conversationId: 'writing', requestId, clientRequestId: newRequestId() }))
         .toEqual({ state: 'cancelled' });
-      await until(fixture, stateIs(fixture, 'writing', 'finished', 'failed'));
-      expect(runOf(fixture, 'writing')).toMatchObject({ state: 'failed', error: expect.stringMatching(/skills/i) });
+      expect(runOf(fixture, 'writing')).toMatchObject({ state: 'stopped', error: null });
       expect(fixture.model.calls).toHaveLength(1);
       expect(existsSync(path.join(fixture.store.dataDir, 'conversations', 'writing', `handoff-${requestId}.boundary`))).toBe(false);
     } finally { off(); first.release('Finished'); await desk.close(); }

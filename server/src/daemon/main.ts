@@ -33,7 +33,7 @@ import { createCloudFolders, registerCloudFolderMethods } from './cloudFolders';
 import { holdWorkingFolder } from './heldFolder';
 import { createResults, registerResultMethods } from './results';
 import { registerMirrorMethods } from './mirrors';
-import { leaveDevices } from './deviceRemoval';
+import { leaveDevices, leaveRemovedDevices } from './deviceRemoval';
 import { registerHandoffMethods } from './handoff';
 import { applyFileOps } from './fileOps';
 import { registerInputMethods } from './inputMethods';
@@ -308,6 +308,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
       onRunEnded: (conversationId) => markWriteBackPending(store, conversationId),
     }, pauseDispatch || trialPending);
     runs.setUpdatePause(pauseDispatch || trialPending, pauseAtBoundary);
+    leaveRemovedDevices(store, runs);
     resumeHandoffs!();
     automation = new AutomationService(store, runs, () => link.events);
     const automationParts = automationServices(automation);

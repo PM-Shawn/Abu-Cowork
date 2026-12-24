@@ -22,10 +22,11 @@ type Worker = { handler: workerProcess.WorkerHandler; exit: PromiseWithResolvers
 
 /**
  * One conversation of a server with the real run service, and a computer connected to it. Only the
- * worker process is a stand-in: it runs until a test ends it.
+ * worker process is a stand-in: it runs until a test ends it. `source` is the data the server
+ * starts with, which can hold the conversation already.
  */
-export async function openConversation() {
-  const { store, clock, dispose } = testStore();
+export async function openConversation(source: Pick<ReturnType<typeof testStore>, 'store' | 'clock' | 'dispose'> = testStore()) {
+  const { store, clock, dispose } = source;
   const events = createEventLog(store);
   const router = new MethodRouter();
   const dir = store.dataDir;
@@ -58,7 +59,7 @@ export async function openConversation() {
   const cleanDeleted = registerStorageMethods(router, store, service, driver, localSpaceMeter(dir), () => true, events.viewers);
   const registry = new SessionRegistry();
   const desk = await openFileSession(store, { router, events, registry });
-  store.db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,workspace_kind,workspace_id,status,permission_mode,model,origin_device_id,created_at,updated_at)
+  store.db.prepare(`INSERT OR IGNORE INTO conversations(id,title,location,location_epoch,workspace_kind,workspace_id,status,permission_mode,model,origin_device_id,created_at,updated_at)
     VALUES(?,'Notes','cloud',${DATA_EPOCH_SQL},'empty',?,'finished','standard','{"providerId":"p","modelId":"m"}',?,1,2)`).run(ID, ID, desk.device.deviceId);
   mkdirSync(join(dir, 'conversations', ID, 'runs'), { recursive: true });
   mkdirSync(workspaceDirectory(dir, 'empty', ID), { recursive: true });

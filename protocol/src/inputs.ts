@@ -1,12 +1,15 @@
 import { z } from 'zod';
 import { id, name, sha256, timestamp, uint } from './methods/common.ts';
+import { filePath } from './methods/files.ts';
 
 /** Whether an input may have run. It only moves forward. */
 export const INPUT_FACTS = ['never', 'mayHaveRun', 'finished'] as const;
 export const inputFact = z.enum(INPUT_FACTS);
 export type InputFact = z.output<typeof inputFact>;
 
-export const inputAttachment = z.strictObject({ name, size: uint, sha256 });
+/** A file directly in the folder of its message. */
+const fileName = filePath.refine((path) => !path.includes('/'), { message: 'Expected the name of a file' });
+export const inputAttachment = z.strictObject({ name: fileName, size: uint, sha256 });
 export type InputAttachment = z.output<typeof inputAttachment>;
 
 export const inputSource = z.enum(['user', 'goal', 'schedule', 'trigger', 'handoff']);

@@ -206,7 +206,7 @@ it('stops the cloud run of a conversation the computer took back after the backu
       // The server's copy of the conversation is the computer's, from its first line.
       expect(await location(host.call)).toMatchObject({ location: 'device', deviceId, receivedLines: 2 });
       expect(readFileSync(join(restored.store.dataDir, 'conversations', id, 'messages.jsonl'), 'utf8')).toContain('Written on the computer after the backup');
-      expect(restored.store.db.prepare("SELECT state,error FROM runs WHERE id='work'").get()).toEqual({ state: 'stopped', error: 'restoredElsewhere' });
+      expect(restored.store.db.prepare("SELECT state,error FROM runs WHERE id='work'").get()).toEqual({ state: 'stopped', error: null });
       expect(restored.store.db.prepare("SELECT state FROM questions WHERE id='q'").get()).toEqual({ state: 'cancelled' });
       expect(await host.call('handoff.pending', {})).toEqual({ items: [], nextAfter: null });
       expect(await host.call('handoff.toDevice.complete', { conversationId: id, requestId, clientRequestId: newRequestId() })).toEqual({ state: 'cancelled' });
@@ -266,6 +266,10 @@ it('settles a transfer to the cloud against backups taken before and after it, l
     const deleting = Promise.withResolvers<void>();
     const finishDeletion = Promise.withResolvers<void>();
     try {
+      // Nothing goes on by itself after the restore; the user continues the conversation in the cloud.
+      expect(after.service.activeRun(id)).toBeUndefined();
+      const waiting = after.store.db.prepare("SELECT message_id FROM inputs WHERE conversation_id=? AND state!='ended' ORDER BY position").all(id);
+      after.service.resumeInputs(id, { inputIds: waiting.map(row => String(row.message_id)) });
       const run = after.service.activeRun(id)!;
       expect(run.state).toBe('running');
       await resumed.started.promise;

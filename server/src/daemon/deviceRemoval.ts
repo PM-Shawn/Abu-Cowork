@@ -13,6 +13,20 @@ function conversationsOf({ db }: Pick<Store, 'db'>, deviceId: string): string[] 
 }
 
 /**
+ * At start: an update that went back to the data before it removes the devices that were removed
+ * meanwhile, without the rules of this module. What such a device still had to fetch or had asked
+ * for is left now.
+ */
+export function leaveRemovedDevices(store: Store, runs: RunService): void {
+  const moves = pendingKey('');
+  const gone = store.db.prepare(`SELECT id FROM (
+      SELECT holder AS id FROM inputs WHERE state = 'handed' AND received_at IS NULL
+      UNION SELECT updated_by_device_id FROM settings WHERE substr(key, 1, ?) = ?)
+    WHERE id IS NOT NULL AND id NOT IN (SELECT id FROM devices WHERE removed_at IS NULL)`).all(moves.length, moves).map(row => String(row.id));
+  if (gone.length > 0) store.transaction(() => leaveDevices(store, runs, gone));
+}
+
+/**
  * The devices are about to be removed, in the caller's transaction: what each of them had a part in
  * waits for the person. Every other conversation goes on as it does. A deleted conversation keeps
  * nothing for a computer that will not come for it.

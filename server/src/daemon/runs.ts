@@ -11,7 +11,6 @@ import type { GoalRoundBaseline } from '@/core/goal/goalDriver';
 import type { GoalTransitionResult } from '@/core/goal/goalTransitions';
 import type { GoalRef } from '@/core/goal/goalTypes';
 import { isCompactBoundary } from '@/core/context/compactBoundary';
-import { projectLedger } from '@/core/session/ledgerReader';
 import { buildScheduledRunPermissionCeiling, isRunPermissionCeiling, type RunPermissionCeiling } from '@/core/permissions/runPermissionCeiling';
 import { cloudToolPlacement } from '@/core/tools/cloudToolPlacement';
 import { format, getI18n, setLanguage } from '@/i18n';
@@ -78,7 +77,7 @@ import { Reminders } from './reminders';
 import { openRunConnectors, removeLeftoverConnectors, type MigratedConnector, type RunConnectors, type SelectConnectorDriver } from './runConnectors';
 import { cloudFolderDeleted, rejectReservedConversationId } from './workspaces';
 import { conversationDirectory, InvalidRunState, makeDirectory, parseRunState, RUN_STATE_FILENAME, RunStateStore, type SavedRunState, syncDirectory } from './runState';
-import { openStartFile, readStartFile, saveEndedInputs, startFilePath, startOfInput, writeStartFile, type StartFile } from './startFile';
+import { openStartFile, readStartFile, savedInputIds, savedMessages, saveEndedInputs, startFilePath, startOfInput, writeStartFile, type StartFile } from './startFile';
 import {
   answerQuestion, beginOperation, cancelPending, completeOperation, currentWait, decideApproval, enterWait, lookupAnswers, lookupApproval,
   lookupOperation, markReminded, markUncertain, operationState, pendingItems, resolveOutcome, startedOperations, waitsForPerson, type PendingItem,
@@ -925,19 +924,13 @@ export class RunService {
     }));
   }
 
-  private savedMessages(id: string) {
-    const path = join(conversationDirectory(this.store.dataDir, id), LEDGER_FILENAME);
-    const ledgerText = existsSync(path) ? storageOperation('Read saved messages', () => readFileSync(path, 'utf8')) : '';
-    return projectLedger({ ledgerText }).messages;
-  }
-
   private savedInputIds(id: string) {
-    return new Set(this.savedMessages(id).filter(message => message.role === 'user').map(message => message.id));
+    return savedInputIds(this.store, id);
   }
 
   /** The outcome in the marker the compaction `run` saved, when it had come that far. */
   private compactionWritten(run: RunRow): 'done' | 'failed' | undefined {
-    const last = this.savedMessages(run.conversation_id).at(-1);
+    const last = savedMessages(this.store, run.conversation_id).at(-1);
     if (run.started_at === null || !last || !isCompactBoundary(last) || last.compactBoundary!.source !== 'manual' || last.timestamp < run.started_at) return undefined;
     return last.compactBoundary!.status === 'failed' ? 'failed' : 'done';
   }

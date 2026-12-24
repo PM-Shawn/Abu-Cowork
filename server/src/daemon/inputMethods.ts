@@ -6,6 +6,7 @@ import type { MethodRouter } from '../link/session';
 import type { Store } from '../store/store';
 import { Conclusion, UnrecordedAnswer } from './commandAnswers';
 import { appendEvent, recordedCommand } from './conversationLog';
+import { isOnlyCreated } from './createRequests';
 import { refusalCodeOf, type CommandTarget } from './deviceCommands';
 import { confirmPlace, conversationNow, isDeleted, requireHere } from './conversationNow';
 import { requireFinishedFileOps } from './fileOps';
@@ -222,12 +223,8 @@ export function registerInputRevocation(router: MethodRouter, store: Store, runs
 
     const input = !row ? 'neverReceived' : neverRan ? 'withdrawn' : 'committed';
     if (isDeleted(store, conversationId)) return accepted(input, 'removed');
-    const place = store.db.prepare(`SELECT c.location, h.foreign_seq FROM conversations c JOIN conversation_heads h ON h.conversation_id = c.id
-      WHERE c.id = ?`).get(conversationId);
-    if (!place) return accepted(input, 'none');
-    const alone = sourceKind === 'create' && source?.kind === 'create' && carriedOut && source.conversationId === conversationId
-      && place.location === 'cloud' && place.foreign_seq === null;
-    if (!alone) return accepted(input, 'kept');
+    if (!store.db.prepare('SELECT 1 FROM conversations WHERE id = ?').get(conversationId)) return accepted(input, 'none');
+    if (sourceKind !== 'create' || !carriedOut || !isOnlyCreated(store, conversationId, deviceId, sourceRequestId)) return accepted(input, 'kept');
     deleteConversation(conversationId, () => deviceId);
     return accepted(input, 'removed');
   });

@@ -10,7 +10,9 @@ import { createGzip } from 'node:zlib';
 import { z } from 'zod';
 import { appendEvent } from '../daemon/conversationLog';
 import { deleteAbandonedTasks } from '../daemon/createRequests';
+import { applyFileOps } from '../daemon/fileOps';
 import { revokeAllHandoffs } from '../daemon/handoff';
+import { settleRestoredWork } from '../daemon/restoredWork';
 import { packKey } from '../link/keys';
 import { listDevices, removeDevices } from '../store/devices';
 import { createServerIdentity } from '../store/identity';
@@ -23,6 +25,7 @@ import { RpcFailure } from '../link/rpcFailure';
 import { adoptRestoredFolders, grantTaskFolders } from '../env/taskFolders';
 import { dataSize, diskAvailable, measureBackupUsage, payloadRoots, requireSpace, stagingMarker } from './format';
 import { backupBusy, withBackupOperation } from './operation';
+import { mergeRevocations } from './revocations';
 import { latestUndo, undoDirectory, undoPoint } from './undo';
 import { BackupVerificationError, unpackPayload, verifyBackup } from './verify';
 import { version } from '../../../package.json';
@@ -172,6 +175,8 @@ export function prepareRestoreDatabase(store: Store, stagedDir: string, undo: bo
   const staged = openStore(join(stagedDir, 'abu.db'), store.now);
   try {
     staged.db.exec('PRAGMA trusted_schema=OFF');
+    // The messages of a move that had committed are read from the files it brought.
+    applyFileOps(staged);
     const epoch = randomUUID();
     staged.transaction(() => {
       // The new number comes first, so `removeDevices` finds the places on a removed computer to be the backup's.
@@ -199,12 +204,14 @@ export function prepareRestoreDatabase(store: Store, stagedDir: string, undo: bo
       staged.db.exec('DELETE FROM request_results');
       const saveReceipt = staged.db.prepare(`INSERT INTO request_results(device_id,request_id,digest,result,created_at,method,upload_id)
         VALUES(?,?,?,?,?,?,?)`);
-      for (const row of store.db.prepare('SELECT device_id,request_id,digest,result,created_at,method,upload_id FROM request_results').iterate()) {
+      // An upload is asked about again: the restored data can hold it as it was, or not at all.
+      for (const row of store.db.prepare(`SELECT device_id,request_id,digest,result,created_at,method,upload_id FROM request_results
+        WHERE method IS NULL OR substr(method,1,8)<>'uploads.'`).iterate()) {
         saveReceipt.run(row.device_id, row.request_id, row.digest, row.result, row.created_at, row.method, row.upload_id);
       }
       // What a computer gave up stays given up in the data that takes the place of this data: a
       // create request it abandoned deletes its task again, and an unfinished upload it abandoned
-      // is removed, with the answers its requests got, by the first upload sweep of that data.
+      // is removed by the first upload sweep of that data.
       const keepAbandoned = staged.db.prepare('INSERT OR IGNORE INTO abandoned_task_creates(device_id,request_id,abandoned_at) VALUES(?,?,?)');
       for (const row of store.db.prepare('SELECT device_id,request_id,abandoned_at FROM abandoned_task_creates').iterate()) {
         keepAbandoned.run(row.device_id, row.request_id, row.abandoned_at);
@@ -218,8 +225,8 @@ export function prepareRestoreDatabase(store: Store, stagedDir: string, undo: bo
         keepAborted.run(row.device_id, row.request_id, row.aborted_at);
       }
       deleteAbandonedTasks(staged);
-      // An upload the restored data does not hold is begun again under the requests of its first try.
-      staged.db.exec('DELETE FROM request_results WHERE upload_id IS NOT NULL AND upload_id NOT IN (SELECT id FROM uploads)');
+      mergeRevocations(staged, store);
+      settleRestoredWork(staged, store);
       // The commands are those of the restored data; each conversation goes on from its last one.
       for (const { id } of staged.db.prepare('SELECT id FROM conversations WHERE deleted_at IS NULL').all()) appendEvent(staged, String(id), 'restore');
       if (staged.db.prepare('PRAGMA main.foreign_key_check').get()) throw new Error('Broken database reference in backup');

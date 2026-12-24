@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { isAttachmentName, isCloudAttachmentPath, messageWithAttachments, planCloudAttachments } from './attachments';
+import { isAttachmentName, isCloudAttachmentPath, messageWithAttachments, planCloudAttachments, wordsOfMessage } from './attachments';
 
 describe('cloud attachments', () => {
   describe('planCloudAttachments', () => {
@@ -51,6 +51,17 @@ describe('cloud attachments', () => {
     expect(messageWithAttachments('看看这张图', ['/workspace/.abu-attachments/photo.png'])).toBe('看看这张图\n\n[Attachment: `/workspace/.abu-attachments/photo.png`]');
     expect(messageWithAttachments('', ['/workspace/a.txt', '/workspace/b.txt'])).toBe('[Attachment: `/workspace/a.txt`]\n[Attachment: `/workspace/b.txt`]');
     expect(messageWithAttachments('只有文字', [])).toBe('只有文字');
+  });
+
+  it('gives the words back without the lines of the files that were added', () => {
+    const paths = ['a.txt', 'b.txt'].map(name => `/workspace/.abu-attachments/m1/${name}`);
+    for (const words of ['看看这张图', '第一行\n\n[Attachment: `/workspace/other.txt`]', '']) {
+      expect(wordsOfMessage(messageWithAttachments(words, paths), ['a.txt', 'b.txt'])).toBe(words);
+    }
+    expect(wordsOfMessage('没有附件\n', [])).toBe('没有附件\n');
+    // A line the person wrote about a file that is not of this message stays.
+    const written = '看看\n\n[Attachment: `/workspace/.abu-attachments/m1/c.txt`]';
+    expect(wordsOfMessage(written, ['a.txt'])).toBe(written);
   });
 
   it('knows the paths of the attachment folder', () => {

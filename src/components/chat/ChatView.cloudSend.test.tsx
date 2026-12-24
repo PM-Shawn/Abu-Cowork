@@ -651,6 +651,70 @@ describe('ChatView cloud sends', () => {
       await act(async () => { render(<ChatView />); });
     }
 
+    describe('on a server that gives the whole conversation at one moment', () => {
+      const recordOf = (messageId: string, more = {}) => ({
+        conversationId: 'remote', messageId, origin: [], source: 'user', hidden: false, digest: 'a'.repeat(64),
+        body: { content: `Words of ${messageId}`, timestamp: 5 }, attachments: [], fact: 'never', ...more,
+      });
+      const place = (messageId: string, state: string, more = {}) => ({ messageId, state, position: 1, mine: false, ...more });
+      const waiting = (id: string, more: { mayHaveRun?: true } = {}) => ({ id, text: `Words of ${id}`, timestamp: 5, paused: true as const, ...more });
+      const now = { seq: 1, contentRevision: 1, locationRevision: 0, dataEpoch: 'epoch-1', pairing: { deviceId: SERVER.deviceId, pairedAt: 1 }, writer: 'cloud', fromBackup: false, hold: 'none', deleted: false };
+      const strings = () => getI18n();
+      let snapshot: Record<string, unknown>;
+
+      beforeEach(() => {
+        vi.spyOn(cloudConnection, 'connectionClock').mockReturnValue({ hello: { capabilities: ['inputs'], dataEpoch: 'epoch-1' }, correction: 0 } as never);
+        snapshot = {
+          version: { seq: 1, contentRevision: 1 }, now, preparation: {}, hold: 'user', records: [], positions: [],
+          files: { 'index.json': { version: 1, entries: {} }, 'messages.jsonl': `${JSON.stringify(FIRST)}\n`, 'stream-snapshot.json': null, 'checkpoint.json': null },
+        };
+        call.mockImplementation(async method => method === 'conversations.snapshot'
+          ? { snapshotId: 'copy', data: Buffer.from(JSON.stringify(snapshot)).toString('base64'), nextOffset: null, now } : serveConversation(method));
+      });
+      const press = (name: string) => act(async () => { fireEvent.click(screen.getByRole('button', { name })); });
+
+      it('decides about each message that waits, as the server has it', async () => {
+        snapshot.records = [recordOf('sure'), recordOf('maybe', { fact: 'mayHaveRun', ranIn: 'remote' })];
+        snapshot.positions = [place('sure', 'waiting'), place('maybe', 'waiting')];
+        await openRemote({ ...remote, status: 'finished', queuedInputs: [waiting('sure'), waiting('maybe', { mayHaveRun: true })] }, 'epoch-1');
+        expect(useChatStore.getState().conversations.remote.messages).toMatchObject([{ content: FIRST.content }]);
+        expect(call).not.toHaveBeenCalledWith('conversations.read', expect.anything());
+        await press(strings().queueStrip.send);
+        await press(strings().queueStrip.sendAgain);
+        expect(opened()).toHaveLength(1);
+        await press(strings().cloud.retryStep);
+        expect(opened()).toMatchObject([
+          { kind: 'decideInput', params: { messageId: 'sure', seenFact: 'never', decision: 'send' } },
+          { kind: 'decideInput', params: { messageId: 'maybe', seenFact: 'mayHaveRun', decision: 'send', newMessageId: expect.any(String) } },
+        ]);
+      });
+
+      it('shows a message whose run is prepared again later once, above the message field, and can start it at once', async () => {
+        Object.assign(snapshot, {
+          hold: 'none', run: 'first', records: [recordOf('first')], positions: [place('first', 'queued')],
+          preparation: { message: { messageId: 'first', attempt: 2, retryAt: 1_796_860_800_000, reason: 'connect ECONNREFUSED' } },
+        });
+        await openRemote({ ...remote, status: 'queued', activeInputId: 'first' }, 'epoch-1');
+        expect(screen.getAllByText('Words of first')).toHaveLength(1);
+        expect(screen.getByTestId('cloud-wait-note')).toBeInTheDocument();
+        await press(strings().queueStrip.retryNow);
+        expect(opened()).toMatchObject([{ kind: 'retryNow', params: { messageId: 'first', attempt: 2 } }]);
+      });
+
+      it('reads the conversation again when what waits has changed', async () => {
+        snapshot.records = [recordOf('one')];
+        snapshot.positions = [place('one', 'waiting')];
+        const item = { ...remote, status: 'finished' as const, queuedInputs: [waiting('one')] };
+        await openRemote(item, 'epoch-1');
+        expect(screen.queryByRole('button', { name: strings().queueStrip.sendAgain })).toBeNull();
+        snapshot.records = [recordOf('one', { fact: 'mayHaveRun', ranIn: 'remote' })];
+        await act(async () => {
+          useCloudTaskStore.getState().setConversations([{ ...item, queuedInputs: [waiting('one', { mayHaveRun: true })] }], cloudConnection.getSnapshot(), [], 'epoch-1');
+        });
+        expect(screen.getByRole('button', { name: strings().queueStrip.sendAgain })).toBeInTheDocument();
+      });
+    });
+
     it('does not refresh local managed models when a cloud attempt ends', async () => {
       const refresh = vi.spyOn(managed, 'refreshManagedProvider').mockResolvedValue(undefined);
       useSettingsStore.setState(state => ({

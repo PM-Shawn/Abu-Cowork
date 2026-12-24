@@ -15,6 +15,8 @@ import {
 import { useCloudTaskStore, type CloudGoal, type CloudMessage } from '@/stores/cloudTaskStore';
 import { useEnterpriseStore } from '@/stores/enterpriseStore';
 import { useToastStore } from '@/stores/toastStore';
+import type { ImageAttachment } from '@/types';
+import { extractFileReferences } from '@/utils/fileReference';
 import { getBaseName } from '@/utils/pathUtils';
 import { invokeCloud } from './bridge';
 import { CloudRpcError } from './client';
@@ -29,15 +31,30 @@ import { messageOf, requestParams, type LocalTask, type Operation } from './oper
 const composerKey = (localId: string) =>
   getComposerDraftKey(localId, getComposerDraftScopeForEnterpriseMode(useEnterpriseStore.getState().mode));
 
-/** Adds the message to what the message field of its conversation holds. */
-export function putIntoComposer(localId: string, messageId: string, task: LocalTask): void {
-  const text = task.goalObjective === undefined ? task.text : `/goal ${task.goalObjective}`;
+function addToComposer(localId: string, text: string, filePaths: readonly string[], images: ImageAttachment[] = []): void {
   updateComposerDraft(composerKey(localId), draft => ({
     ...draft,
     text: [draft.text, text].filter(Boolean).join('\n'),
-    images: [...draft.images, ...rebuildImageAttachments(task.content as unknown as Parameters<typeof rebuildImageAttachments>[0], `put-back-${messageId}`) ?? []],
-    files: [...draft.files, ...task.filePaths.map(path => ({ id: crypto.randomUUID(), path, name: getBaseName(path) }))],
+    images: [...draft.images, ...images],
+    files: [...draft.files, ...filePaths.map(path => ({ id: crypto.randomUUID(), path, name: getBaseName(path) }))],
   }));
+}
+
+/** Adds the message to what the message field of its conversation holds. */
+export function putIntoComposer(localId: string, messageId: string, task: LocalTask): void {
+  addToComposer(
+    localId, task.goalObjective === undefined ? task.text : `/goal ${task.goalObjective}`, task.filePaths,
+    rebuildImageAttachments(task.content as unknown as Parameters<typeof rebuildImageAttachments>[0], `put-back-${messageId}`),
+  );
+}
+
+/** The same for a message that waits on this computer. Its text names its files, each on a line of its own. */
+export function putQueuedIntoComposer(localId: string, text: string): void {
+  const references = new Set(extractFileReferences(text));
+  addToComposer(
+    localId, text.split('\n').filter(line => !references.has(line)).join('\n').trim(),
+    [...references].map(reference => reference.slice('[Attachment: `'.length, -'`]'.length)),
+  );
 }
 
 function composerIsEmpty(localId: string): boolean {
@@ -45,9 +62,9 @@ function composerIsEmpty(localId: string): boolean {
   return !draft.text.trim() && !draft.images.length && !draft.files.length && !draft.references.length && !draft.selectedSkill && !draft.selectedAgent;
 }
 
-/** The revokes whose message the person waits to have back in the message field. */
+/** The records at whose end the person waits to have the message back in the message field. */
 const returning = new Set<string>();
-export const waitToReturn = (revokeId: string): void => { returning.add(revokeId); };
+export const waitToReturn = (opId: string): void => { returning.add(opId); };
 
 /** The records whose end the person asked for with a command, and is told of. */
 const announced = new Set<string>();
@@ -135,7 +152,7 @@ const followUp: OperationHandler = {
  */
 function asks(method: RpcMethod, startsRun: boolean): OperationHandler['step'] {
   return async (op, round) => {
-    if (startsRun && op.params.decision !== 'drop') await round.prepareRun(op);
+    if (startsRun && op.params.decision !== 'drop' && op.params.decision !== 'return') await round.prepareRun(op);
     const reply = await round.ask(op, op.method as RpcMethod);
     if ('refusal' in reply) await round.conclude(reply.record, { accepted: false, answer: refusalOf(reply.refusal) });
     else {
@@ -207,13 +224,14 @@ const stopTask: OperationHandler = {
 const decideInput: OperationHandler = {
   step: asks('inputs.decide', true),
   async settle({ op, outcome, isNew }) {
-    if (!isNew) return undefined;
     const answer = outcome!.answer as Refusal | { outcome: string };
-    if ('outcome' in answer && answer.outcome === 'accepted') return undefined;
+    if ('outcome' in answer && answer.outcome === 'accepted') return op.local && !await deletedHere(op) ? { offer: true } : undefined;
+    if (!isNew) return undefined;
     await refreshConversation(op.line, op.subject);
     notice('info', 'code' in answer ? refusalText(answer) : getI18n().cloud.messageStateChanged);
     return undefined;
   },
+  closed(end, following) { void closedReturn(end, following); },
 };
 
 const retryNow: OperationHandler = {
@@ -239,9 +257,10 @@ export async function settleReturn(end: OperationEnd): Promise<Following | undef
 /** A message the person waited for goes into the message field, when nothing is there. */
 export async function closedReturn({ op, target }: OperationEnd, following: Following | undefined): Promise<void> {
   if (!returning.delete(op.opId) || !following?.offer) return;
-  const task = target!.local!;
+  const message = target ?? op;
+  const task = message.local!;
   if (!composerIsEmpty(task.conversationId)) return;
-  putIntoComposer(task.conversationId, messageOf(target!)!, task);
-  await invokeCloud('operations.closeOffer', { opId: target!.opId });
+  putIntoComposer(task.conversationId, messageOf(message)!, task);
+  await invokeCloud('operations.closeOffer', { opId: message.opId });
   await refreshOperations();
 }

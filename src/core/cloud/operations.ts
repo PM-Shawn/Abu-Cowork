@@ -6,7 +6,7 @@
  * process loads this file directly.
  */
 import { z } from 'zod';
-import { conversationNow, methods } from '../../../protocol/src/index.ts';
+import { conversationNow, inputRecord, methods } from '../../../protocol/src/index.ts';
 
 const id = z.string().min(1);
 const uint = z.int().nonnegative();
@@ -110,6 +110,8 @@ const localTask = z.strictObject({
   imageEdit: jsonObject.optional(),
   /** The failed run the person tries again with this message. */
   retryOf: id.optional(),
+  /** What the server said of the message when the person took it back from there. */
+  record: inputRecord.optional(),
 });
 export type LocalTask = z.infer<typeof localTask>;
 /** The kinds that bring a message of the person. */
@@ -223,9 +225,9 @@ export function requestParams(op: Pick<Operation, 'kind' | 'params' | 'upload'>)
   return withUpload(op.kind, op.params, op.upload?.id);
 }
 
-/** The message a record carries. */
+/** The message a record carries, or decides about. */
 export function messageOf({ kind, params }: Pick<Operation, 'kind' | 'params'>): string | undefined {
-  return kind === 'createTask' ? params.messageId as string : (params.record as { messageId: string } | undefined)?.messageId;
+  return kind === 'createTask' || kind === 'decideInput' ? params.messageId as string : (params.record as { messageId: string } | undefined)?.messageId;
 }
 
 /** The message of `op` as it waits here once the cloud does not run it. */
@@ -256,7 +258,11 @@ export function openedOperation(value: NewOperation, position: number, completeR
   if (!(rules.methods as readonly string[]).includes(method)) throw new Error(`A record of ${kind} does not ask for ${method}`);
   for (const name of rules.required) if (rest.params[name] === undefined) throw new Error(`A record of ${kind} names ${name}`);
   if (upload && !rules.changes.some(([event]) => event === 'publish')) throw new Error(`A record of ${kind} has no files`);
-  if (rest.local && !MESSAGE_KINDS.includes(kind)) throw new Error(`A record of ${kind} keeps no message`);
+  // A message taken back from the queue of the server is kept until the person has it.
+  const takesBack = kind === 'decideInput' && rest.params.decision === 'return';
+  if (rest.local ? !takesBack && !MESSAGE_KINDS.includes(kind) : takesBack) {
+    throw new Error(`A record of ${kind} ${rest.local ? 'keeps no message' : 'keeps the message it takes back'}`);
+  }
   if (kind === 'toCloud') {
     // The rest of its parameters comes with the package.
     z.strictObject({ conversationId: id, clientRequestId: z.uuidv4() }).parse(rest.params);

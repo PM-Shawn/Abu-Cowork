@@ -11,8 +11,10 @@ import type { ImageEditRequest } from '@/types/media';
 import { planCloudAttachments } from './attachments';
 import { invokeCloud } from './bridge';
 import { cloudConnection } from './connection';
+import type { WaitingRow } from './copyMerge';
 import { entryHere } from './conversationDeletion';
 import { lineOf, sameLine, type DataLine } from './dataLine';
+import { localTaskOf } from './messageFiles';
 import { announce, cloudMessage, putIntoComposer, waitToReturn } from './messageHandlers';
 import { currentRound, refreshOperations } from './operationRounds';
 import { revokeOf, SOURCE_KINDS, type LocalOffer, type LocalTask, type NewOperation, type Operation, type OperationKind } from './operations';
@@ -45,9 +47,14 @@ export interface LaterMessage {
   replaces?: string;
 }
 
+/** The messages it was made from: one taken back from the server, and those before that one. */
+const originOf = ({ record }: LocalTask) => (record ? [...record.origin, { conversationId: record.conversationId, messageId: record.messageId }] : []);
+/** The person sends it again and knows that the one taken back may have run. */
+const seenOf = ({ record }: LocalTask) => (record && record.fact !== 'never' ? { seenFact: record.fact } : {});
+
 /** The record of the message; the main process adds the digests of its files. */
 const inputOf = ({ cloudId, messageId, local }: LaterMessage, content: string, goalId?: string) => ({
-  conversationId: cloudId, messageId, origin: [], source: 'user', hidden: false, body: { content, timestamp: local.timestamp }, fact: 'never',
+  conversationId: cloudId, messageId, origin: originOf(local), source: 'user', hidden: false, body: { content, timestamp: local.timestamp }, fact: 'never',
   ...(goalId !== undefined && { goalId }),
 });
 
@@ -67,7 +74,7 @@ async function open(message: LaterMessage, kind: 'followUp' | 'setGoal', method:
 export function sendFollowUp(message: LaterMessage): Promise<void> {
   const { local } = message;
   return open(message, 'followUp', 'tasks.send', {
-    message: local.text, record: inputOf(message, local.text), ...(local.imageEdit && { imageEdit: local.imageEdit }),
+    message: local.text, record: inputOf(message, local.text), ...seenOf(local), ...(local.imageEdit && { imageEdit: local.imageEdit }),
   });
 }
 
@@ -75,7 +82,7 @@ export function sendFollowUp(message: LaterMessage): Promise<void> {
 export function sendGoal(message: LaterMessage, replacesGoalId?: string): Promise<void> {
   const objective = message.local.goalObjective!;
   return open(message, 'setGoal', 'goals.set', {
-    objective, record: inputOf(message, objective, crypto.randomUUID()), ...(replacesGoalId !== undefined && { replacesGoalId }),
+    objective, record: inputOf(message, objective, crypto.randomUUID()), ...seenOf(message.local), ...(replacesGoalId !== undefined && { replacesGoalId }),
   });
 }
 
@@ -162,13 +169,35 @@ export async function continueCloud(cloudId: string, line: DataLine, again: read
   ]);
 }
 
-/** × on a waiting message. */
-export async function dropInput(cloudId: string, line: DataLine, messageId: string, mayHaveRun: boolean): Promise<void> {
-  if (askedOn(useCloudTaskStore.getState().asking[cloudId], line).some(asked => asked.messageId === messageId)) return;
-  await invokeCloud('operations.open', {
-    operations: [request('decideInput', 'inputs.decide', line, cloudId, { messageId, seenFact: mayHaveRun ? 'mayHaveRun' : 'never', decision: 'drop' })],
-  });
+/**
+ * What the person decides about one message that waits on the server, as they saw it. One that may
+ * have run goes again under a new id. For 「放回输入框」 its files are copied here before anything is
+ * asked, into the conversation `localId`.
+ */
+export async function decideInput(
+  cloudId: string, line: DataLine, { id: messageId, mayHaveRun, record }: Pick<WaitingRow, 'id' | 'mayHaveRun' | 'record'>,
+  decision: 'send' | 'return' | 'drop', localId: string,
+): Promise<void> {
+  const seenFact = record?.fact ?? (mayHaveRun ? 'mayHaveRun' : 'never');
+  const decided = () => askedOn(useCloudTaskStore.getState().asking[cloudId], line).some(asked => asked.messageId === messageId);
+  if (decided()) return;
+  const local = decision === 'return' ? await localTaskOf(line, record!, localId) : undefined;
+  if (decided()) return;
+  const operation = {
+    ...request('decideInput', 'inputs.decide', line, cloudId, {
+      messageId, seenFact, decision, ...(decision === 'send' && seenFact !== 'never' && { newMessageId: crypto.randomUUID() }),
+    }),
+    ...(local && { local }),
+  };
+  if (local) waitToReturn(operation.opId);
+  await invokeCloud('operations.open', { operations: [operation] });
   await refreshOperations();
+}
+
+/** 「现在重试」: ends the wait before the next attempt, for the message or the round the person saw waiting. */
+export async function retryNow(cloudId: string, line: DataLine, wait: { attempt: number } & ({ messageId: string } | { goalId: string; round: number })): Promise<void> {
+  const seen = 'messageId' in wait ? { messageId: wait.messageId } : { goalId: wait.goalId, round: wait.round };
+  await ask('retryNow', line, cloudId, () => [request('retryNow', 'tasks.retryNow', line, cloudId, { ...seen, attempt: wait.attempt })]);
 }
 
 /** `aloud`: the person typed the command, so a notice tells its end. */

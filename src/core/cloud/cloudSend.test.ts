@@ -55,6 +55,7 @@ function working(method: string, params: Record<string, unknown>): ScriptedReply
       },
     } };
     case 'handoff.pending': return { result: { items: [], nextAfter: null } };
+    case 'conversations.snapshot':
     case 'handoff.readCopy': return refused(RpcErrorCode.notFound);
     case 'conversations.list': return { result: { items: [], deletedIds: [], deletedCursor: 0 } };
     default: throw new Error(`Unexpected request ${method}`);

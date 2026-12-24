@@ -1,5 +1,5 @@
 import { appDataDir, join } from '@tauri-apps/api/path';
-import { events, methods, RpcErrorCode, teamDefinition, type TeamDefinition } from '@abu/protocol';
+import { events, methods, RpcErrorCode, teamDefinition, type ConversationSnapshot, type TeamDefinition } from '@abu/protocol';
 import { z } from 'zod';
 import { agentRegistry } from '@/core/agent/registry';
 import { pluginActivationRecordsReady } from '@/core/plugin/activationPolicy';
@@ -29,11 +29,11 @@ import { cloudConnection } from './connection';
 import { lineOf, type DataLine } from './dataLine';
 import { addServedTeam, serverTeamId } from './conversationTeams';
 import { cloudTeamRefusal, teamsRead } from './teamSync';
+import { COPY_ATTEMPTS, filesOf, givesSnapshots, keepCopyState, readChunks, readSnapshot } from './copyRead';
 import { mergeCloudMessages } from './liveOutput';
 import { confirmDeletionUnderWay, deleteCopyOfDeleted } from './conversationDeletion';
 import { CloudDisconnectedError, CloudRpcError, type CloudEvent } from './client';
 import { isServerStarted } from './serverStartedRecord';
-import { base64ToUint8Array } from '@/utils/base64';
 import { invokeCloud, isConnectionLoss, showCloudDiskFull } from './bridge';
 import { redactFailureText } from '@/core/diagnostic/scrub';
 import { allowConversationMirror, mirrorAllowed, mirrorReclaimedConversation, readConversationFiles } from './conversationMirror';
@@ -222,8 +222,8 @@ export function refreshCloudCopy(id: string): Promise<'gone' | 'moving' | undefi
       const dataEpoch = cloudConnection.connectionClock()?.hello.dataEpoch;
       const revision = cloudConnection.getSnapshot().revision;
       const terminal = !!useCloudTaskStore.getState().runHistory[cloudId]?.unread;
-      const files = await readServerCopy(host, cloudId).then(undefined, goneWhenNotFound);
-      if (files === 'gone') return 'gone' as const;
+      const copy = await readServerCopy(host, cloudId, id);
+      if (copy === 'gone') return 'gone' as const;
       const current = cloudConnection.getSnapshot();
       const entryBeforeInstall = useChatStore.getState().conversationIndex[id];
       if (requests.has(id)) {
@@ -233,12 +233,14 @@ export function refreshCloudCopy(id: string): Promise<'gone' | 'moving' | undefi
       if (!entryBeforeInstall?.readOnly || entryBeforeInstall.importedFrom || revision !== current.revision ||
           dataEpoch !== cloudConnection.connectionClock()?.hello.dataEpoch ||
           current.server?.serverId !== host.serverId || current.server.deviceId !== host.deviceId) return;
-      if (files === null) {
-        if (++expired === SERVER_COPY_ATTEMPTS) throw new Error('The server copy kept changing while it was read');
+      if (copy === null) {
+        if (++expired === COPY_ATTEMPTS) throw new Error('The server copy kept changing while it was read');
         dirtyCopies.add(id);
         continue;
       }
       expired = 0;
+      const { files, snapshot } = copy;
+      if (snapshot) keepCopyState({ serverId: host.serverId, deviceId: host.deviceId, dataEpoch: snapshot.now.dataEpoch }, cloudId, snapshot);
       await installFiles(id, files);
       const messages = projectLedger({ ledgerText: files['messages.jsonl'], snapshotText: files['stream-snapshot.json'] && JSON.stringify(files['stream-snapshot.json']) }).messages;
       if (dataEpoch && cloudConnection.getSnapshot().revision === revision) {
@@ -264,12 +266,6 @@ export function refreshCloudCopy(id: string): Promise<'gone' | 'moving' | undefi
   })().finally(() => refreshing.delete(id));
   refreshing.set(id, work);
   return work;
-}
-
-/** The server answers `notFound` for a conversation it no longer gives a copy of: deleted or moved since the list was read. */
-function goneWhenNotFound(error: unknown): 'gone' {
-  if (error instanceof CloudRpcError && error.code === RpcErrorCode.notFound) return 'gone';
-  throw error;
 }
 
 /**
@@ -302,11 +298,27 @@ async function readCopyAfterMove(id: string): Promise<void> {
   }
 }
 
+const copyShape = methods['handoff.toCloud'].params.shape.package.shape.files;
+interface ServerCopy { files: z.output<typeof copyShape>; snapshot?: ConversationSnapshot }
+
 /**
- * The server's copy of the conversation `cloudId`, read whole from one snapshot; null when that
- * snapshot expired midway, and the copy is to be read again.
+ * The server's copy of the conversation `cloudId`, which `localId` shows, read whole from one moment;
+ * null when it expired midway and is to be read again. `gone`: deleted or moved since the list was read.
  */
-async function readServerCopy(host: CloudTaskDeps, cloudId: string) {
+async function readServerCopy(host: CloudTaskDeps, cloudId: string, localId: string): Promise<ServerCopy | 'gone' | null> {
+  if (!givesSnapshots()) {
+    const files = await readCopyOnly(host, cloudId).then(undefined, (error: unknown) => {
+      if (error instanceof CloudRpcError && error.code === RpcErrorCode.notFound) return 'gone' as const;
+      throw error;
+    });
+    return files === null || files === 'gone' ? files : { files };
+  }
+  const snapshot = await readSnapshot(host.call, cloudId);
+  return snapshot === null || snapshot === 'gone' ? snapshot : { files: copyShape.parse(filesOf(snapshot, localId)), snapshot };
+}
+
+/** The files of a server without snapshots. */
+async function readCopyOnly(host: CloudTaskDeps, cloudId: string) {
   let snapshotId: string | undefined;
   const json = await readChunks(async offset => {
     const part = await host.call('handoff.readCopy', snapshotId ? { conversationId: cloudId, offset, snapshotId } : { conversationId: cloudId, offset: 0 })
@@ -319,24 +331,7 @@ async function readServerCopy(host: CloudTaskDeps, cloudId: string) {
     snapshotId = part.snapshotId;
     return part;
   });
-  return json === null ? null : methods['handoff.toCloud'].params.shape.package.shape.files.parse(JSON.parse(json));
-}
-
-async function readChunks(read: (offset: number) => Promise<{ data: string; nextOffset: number | null } | null>, limit = Infinity) {
-  const decoder = new TextDecoder('utf-8', { fatal: true });
-  let json = '';
-  let offset = 0;
-  for (;;) {
-    const part = await read(offset);
-    if (!part) return null;
-    const bytes = base64ToUint8Array(part.data);
-    offset += bytes.length;
-    if (!bytes.length || bytes.length > 8 * 1024 ** 2 || offset > limit || (part.nextOffset !== null && part.nextOffset !== offset)) {
-      throw new Error('Invalid handoff package length');
-    }
-    json += decoder.decode(bytes, { stream: part.nextOffset !== null });
-    if (part.nextOffset === null) return json;
-  }
+  return json === null ? null : copyShape.parse(JSON.parse(json));
 }
 
 /**
@@ -365,8 +360,6 @@ export async function keepCloudTaskConversation(localId: string, cloudId: string
  * (`deleteCopyOfDeleted`); it stays listed, and the next showing tries again.
  */
 export type ServerConversationShown = 'shown' | 'kept' | 'gone' | 'moving' | 'staying';
-
-const SERVER_COPY_ATTEMPTS = 3;
 
 /** A move of the conversation `id` between this computer and the cloud is under way. */
 function moving(id: string): boolean {
@@ -425,13 +418,13 @@ export async function showServerConversation(item: Pick<ListedConversation, 'id'
     requirePair(host.serverId, host.deviceId);
     return 'shown';
   }
-  let files: Awaited<ReturnType<typeof readServerCopy>> | 'gone' = null;
+  let read: Awaited<ReturnType<typeof readServerCopy>> = null;
   // A snapshot that expires midway is read again from its start, three times at most.
-  for (let attempt = 0; files === null; attempt++) {
-    if (attempt === SERVER_COPY_ATTEMPTS) throw new Error('The server copy kept changing while it was read');
-    files = await readServerCopy(host, id).then(undefined, goneWhenNotFound);
+  for (let attempt = 0; read === null; attempt++) {
+    if (attempt === COPY_ATTEMPTS) throw new Error('The server copy kept changing while it was read');
+    read = await readServerCopy(host, id, id);
   }
-  if (files === 'gone') {
+  if (read === 'gone') {
     if (!stored) return 'gone';
     // A copy written here before, whose entry never reached the sidebar, goes as well; it is
     // listed first, so a delete that leaves it is made again.
@@ -440,6 +433,8 @@ export async function showServerConversation(item: Pick<ListedConversation, 'id'
   }
   requirePair(host.serverId, host.deviceId);
   joining();
+  const { files, snapshot } = read;
+  if (snapshot) keepCopyState({ serverId: host.serverId, deviceId: host.deviceId, dataEpoch: snapshot.now.dataEpoch }, id, snapshot);
   await installFiles(id, files);
   const messages = projectLedger({ ledgerText: files['messages.jsonl'], snapshotText: files['stream-snapshot.json'] && JSON.stringify(files['stream-snapshot.json']) }).messages;
   const meta = zEntry(files['index.json'], id);

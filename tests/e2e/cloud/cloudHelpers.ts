@@ -15,7 +15,7 @@
  * addresses without a connection service.
  */
 import { expect } from '@playwright/test';
-import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import { execFile, execFileSync, spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -179,6 +179,26 @@ export class CloudServer {
       daemon.kill('SIGTERM');
       await exited;
     }
+  }
+
+  /**
+   * Ends the process of the next task as soon as it has been given its message, before the
+   * conversation holds that message. No other task may run.
+   */
+  async killNextWorker(): Promise<void> {
+    if (!this.daemon?.pid) throw new Error('The cloud server is not running');
+    const daemon = String(this.daemon.pid);
+    let worker = 0;
+    await expect.poll(() => {
+      worker = Number(spawnSync('pgrep', ['-P', daemon, '-f', 'worker'], { encoding: 'utf8' }).stdout.trim());
+      return worker > 0;
+    }, { message: 'a task starts', timeout: 90_000, intervals: [20] }).toBe(true);
+    // The message is saved within milliseconds of its start, so nothing else runs in this process until then.
+    const end = performance.now() + 20_000;
+    while (!this.query("SELECT message_id FROM inputs WHERE state = 'running'").length) {
+      if (performance.now() > end) throw new Error('The task was given no message');
+    }
+    process.kill(worker, 'SIGKILL');
   }
 
   /** Restarts the daemon as an update or a restart of its service does: the task containers stay. */

@@ -3,15 +3,19 @@ import { format, useI18n } from '@/i18n';
 import type { TranslationDict } from '@/i18n/types';
 import { focusComposer } from '@/components/chat/composerFocus';
 import { Button } from '@/components/ds/button';
+import { useConfirm } from '@/components/ds/confirm-context';
 import { AppIcons } from '@/components/ds/icons';
 import { InlineMessage } from '@/components/ds/inline-message';
 import { dropMessage, putMessageBack, retryMessage, returnMessage } from '@/core/cloud/cloudFollowUp';
 import { cloudSendFailureReason, formatCloudBytes } from '@/core/cloud/cloudTaskRuntime';
 import type { CloudMessage } from '@/stores/cloudTaskStore';
 
+/** It was taken back from the cloud, where it may have run. */
+const ranBefore = ({ record }: CloudMessage['task']) => record !== undefined && record.fact !== 'never';
+
 /** What the person reads under the message, and whether it goes on by itself. */
-function shown(t: TranslationDict, { state, busy, failure, space }: CloudMessage): { text: string; goesOn: boolean } {
-  if (state === 'offered') return { text: t.cloud.messageNotRun, goesOn: true };
+function shown(t: TranslationDict, { state, busy, failure, space, task }: CloudMessage): { text: string; goesOn: boolean } {
+  if (state === 'offered') return { text: ranBefore(task) ? t.cloud.mayHaveRun : t.cloud.messageNotRun, goesOn: true };
   if (state === 'returning') return { text: failure?.kind === 'unconfirmed' ? t.cloud.messageReturnUnconfirmed : t.cloud.messageReturning, goesOn: true };
   if (space) return { text: format(t.cloud.attachmentsNotEnoughSpace, { needed: formatCloudBytes(space.neededBytes), free: formatCloudBytes(space.freeBytes) }), goesOn: false };
   if (failure?.kind === 'waiting') return { text: failure.asked ? t.cloud.messageCheckedOnceConnected : t.cloud.messageSendsOnceConnected, goesOn: true };
@@ -27,6 +31,7 @@ export default function CloudMessageNotice({ conversationId, message, onSend }: 
   onSend?: () => Promise<void>;
 }) {
   const { t } = useI18n();
+  const confirm = useConfirm();
   const [acting, setActing] = useState(false);
   const actingRef = useRef(false);
   const act = async (action: () => Promise<void>) => {
@@ -50,9 +55,15 @@ export default function CloudMessageNotice({ conversationId, message, onSend }: 
   if (state === 'returning' || (underWay && !task.filePaths.length && !task.imagePaths.length)) {
     return <p role="status" className="text-ui-sm text-label-tertiary" data-testid="cloud-message-notice">{text}</p>;
   }
+  const send = async () => {
+    if (ranBefore(task) && !await confirm({
+      title: t.cloud.retryStepConfirmTitle, message: `${t.cloud.mayHaveRun}\n${task.text}`, confirmLabel: t.cloud.retryStep,
+    })) return;
+    await onSend!();
+  };
   const buttons = (
     <div className="flex items-center gap-2">
-      {offered && onSend && <Button variant="secondary" size="sm" busy={acting} onClick={() => void act(onSend)}>{t.cloud.sendMessage}</Button>}
+      {offered && onSend && <Button variant="secondary" size="sm" busy={acting} onClick={() => void act(send)}>{t.cloud.sendMessage}</Button>}
       {problem && (
         <Button variant="secondary" size="sm" icon={AppIcons.retry} busy={acting} onClick={() => void act(() => retryMessage(message))}>
           {problem === 'sourceChanged' ? t.cloud.uploadAgain : t.chat.runRetry}

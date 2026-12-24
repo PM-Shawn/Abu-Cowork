@@ -131,6 +131,14 @@ describe('a new record', () => {
     });
   });
 
+  it('keeps the message that is taken back from the queue of the server, and offers it to the person', () => {
+    const decided = newOperation('decideInput', 1);
+    const back = { ...decided, params: { ...decided.params, decision: 'return' } };
+    expect(() => opened(back)).toThrow('keeps the message it takes back');
+    const op = opened({ ...back, local });
+    expect(offerOf(op)).toEqual({ opId: op.opId, messageId: 'P', task: local, origin: { line: LINE, conversationId: 'notes' } });
+  });
+
   it('leaves to records every request that starts, stops or withdraws work', () => {
     for (const kind of KINDS) {
       const { method, params } = newOperation(kind, 1);

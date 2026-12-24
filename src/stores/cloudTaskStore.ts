@@ -4,7 +4,7 @@
  * with the server that holds the task, and `writeBackTurns` keeps the write-backs shown in each
  * conversation. These, the unfinished uploads and the markers for unread runs survive restarts.
  */
-import type { events, methods, TeamDefinition } from '@abu/protocol';
+import type { ConversationSnapshot, events, methods, TeamDefinition } from '@abu/protocol';
 import type { z } from 'zod';
 import { create } from 'zustand';
 import { createJSONStorage, persist, type StateStorage } from 'zustand/middleware';
@@ -135,6 +135,9 @@ export interface CloudRequest {
   messageId?: string;
 }
 
+/** What the last snapshot of a conversation on the server said besides its files, and the server data it was read from. */
+export type CloudCopy = Omit<ConversationSnapshot, 'files'> & { line: DataLine };
+
 /** A send of this computer that has not created its cloud task yet, keyed by local id. */
 export interface CloudSendState {
   phase: 'preparing' | 'uploading' | 'failed' | 'noSpace';
@@ -249,6 +252,8 @@ interface CloudTaskState {
   messages: Record<string, CloudMessage[]>;
   /** Server conversation id → what this computer asked about it and has no answer to. */
   asking: Record<string, CloudRequest[]>;
+  /** Server conversation id → what its last snapshot said of its messages. */
+  copies: Record<string, CloudCopy>;
   /** Local conversation ids whose original folder is gone. */
   needsFolder: Record<string, true>;
   /** Local conversation id → the files of a task without a folder of this computer. */
@@ -380,6 +385,7 @@ interface CloudTaskActions {
   setMessageRecords: (messages: Record<string, CloudMessage[]>, asking: Record<string, CloudRequest[]>) => void;
   /** The server has the message, and the conversation shows it from here until its own copy has it. */
   acceptMessage: (localId: string, message: CloudMessage) => void;
+  setCopy: (cloudId: string, copy: CloudCopy) => void;
   /** The conversation shows these messages itself, or shows them no more. */
   dropMessages: (localId: string, messageIds: ReadonlySet<string>) => void;
   addWriteBackTurn: (localId: string, turn: CloudWriteBackTurn) => void;
@@ -424,6 +430,7 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
       offers: {},
       messages: {},
       asking: {},
+      copies: {},
       needsFolder: {},
       resultFiles: {},
       deletedHere: {},
@@ -513,7 +520,9 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
         delete settings[cloudId];
         const contextUsage = { ...state.contextUsage };
         delete contextUsage[cloudId];
-        return { conversations, goals, settings, contextUsage, runHistory, deletedHere: options?.deletedHere ? { ...state.deletedHere, [cloudId]: true } : state.deletedHere };
+        const copies = { ...state.copies };
+        delete copies[cloudId];
+        return { conversations, goals, settings, contextUsage, runHistory, copies, deletedHere: options?.deletedHere ? { ...state.deletedHere, [cloudId]: true } : state.deletedHere };
       }),
 
       forgetLocal: (localId) => set((state) => {
@@ -612,6 +621,7 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
             .sort((a, b) => Number(a.state !== 'accepted') - Number(b.state !== 'accepted')),
         },
       })),
+      setCopy: (cloudId, copy) => set((state) => ({ copies: { ...state.copies, [cloudId]: copy } })),
       dropMessages: (localId, messageIds) => set((state) => {
         const before = state.messages[localId];
         const left = before?.filter(({ messageId }) => !messageIds.has(messageId));

@@ -4286,11 +4286,29 @@ export interface TranslationDict {
 
   // Mid-task queued-message staging strip above the composer
   queueStrip: {
+    /** Button of a message that waits in the cloud: it runs after the ones already in the queue. */
+    send: string;
+    /** The same button for a message that may have run already. */
+    sendAgain: string;
+    /** A message's run could not be prepared; the reason and `retryAt` follow. */
+    notReady: string;
+    /** {time} {count} */
+    retryAt: string;
+    /** The same two for a round of the goal. */
+    goalNotReady: string;
+    /** {time} {count} */
+    goalRetryAt: string;
+    retryNow: string;
+    /** After the reason why a message did not run. */
+    conversationPaused: string;
+    goalPausedToo: string;
+    /** Messages in the queue wait until the person has decided about the ones that may have run. */
+    waitsForDecision: string;
     /** Tooltip of a pill that waits for the end of the task */
     queuedHint: string;
     /** aria-label / tooltip of the cancel button */
     cancel: string;
-    /** Explains why queued messages did not auto-run after Stop. */
+    /** The messages in the queue wait for 「继续队列」, after a stop for one. */
     paused: string;
     /** The same line when the cloud could not start the first of them. */
     notStarted: string;
@@ -4934,6 +4952,7 @@ export interface TranslationDict {
     stoppingTask: string;
     resendStop: string;
     mayHaveRun: string;
+    serverSpaceLow: string;
     switchLocation: string;
     runRetrying: string;
     runCompleted: string;
@@ -4968,6 +4987,7 @@ export interface TranslationDict {
     sendMessage: string;
     cancelSending: string;
     messageNotSent: string;
+    messageNotReturned: string;
     messageSending: string;
     messageSendsOnceConnected: string;
     messageCheckedOnceConnected: string;

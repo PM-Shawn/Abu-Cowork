@@ -10,9 +10,12 @@ import { fileTransport, memoryBulk } from '../../../server/src/daemon/testing/fi
 import { createUploads, registerUploadMethods } from '../../../server/src/daemon/uploads';
 import { workspaceDirectory } from '../../../server/src/daemon/workspaces';
 import { TransferRegistry } from '../../../server/src/link/transfers';
+import { markTemporary } from '../../../server/src/env/temporaryErrors';
 import { getSetting } from '../../../server/src/store/settings';
 import { CloudClient, type CloudTransport } from './client';
-import { continueCloud, dropInput, pauseCloudGoal, resumeCloudGoal, sendFollowUp, sendGoal, stopCloudRun } from './cloudFollowUp';
+import { continueCloud, decideInput, pauseCloudGoal, resumeCloudGoal, retryNow, sendFollowUp, sendGoal, stopCloudRun } from './cloudFollowUp';
+import { cloudConnection } from './connection';
+import { readSnapshot } from './copyRead';
 import { invokeCloud } from './bridge';
 import type { DataLine } from './dataLine';
 import { operationHandlers } from './operationHandlers';
@@ -240,7 +243,7 @@ describe('a cloud conversation, from this computer to the server', () => {
       await vi.waitFor(async () => expect((await read()).activeInputId).toBeUndefined());
       expect(await queue()).toEqual([{ id: second, paused: true }, { id: third, paused: true }]);
 
-      await dropInput(ID, line, third, false);
+      await decideInput(ID, line, { id: third }, 'drop', 'here');
       await drive();
       expect(await queue()).toEqual([{ id: second, paused: true }]);
       await continueCloud(ID, line, []);
@@ -272,6 +275,109 @@ describe('a cloud conversation, from this computer to the server', () => {
       await connect();
       await drive();
       expect(answers()[1]).toMatchObject({ ok: true, stopped: true, replayed: true });
+    });
+  });
+
+  describe('one waiting message', () => {
+    async function snapshot() {
+      const read = await readSnapshot(((method, params, options) => client.call(method, params, options)) as CloudClient['call'], ID);
+      if (read === null || read === 'gone') throw new Error('The conversation is in the cloud');
+      return read;
+    }
+    const recordOf = async (messageId: string) => (await snapshot()).records.find(record => record.messageId === messageId)!;
+    const decide = async (id: string, decision: 'send' | 'return' | 'drop') => decideInput(ID, line, { id, record: await recordOf(id) }, decision, 'here');
+
+    /** Two messages wait after the person stopped the run before them; the second one has a file. */
+    async function waiting() {
+      await send('First');
+      await running();
+      const ids = [await send('Second'), await send('Third', [table()])];
+      await read();
+      await stopCloudRun(ID, line);
+      await drive();
+      cloud.workers[0].exit.resolve(0);
+      await vi.waitFor(async () => expect((await read()).activeInputId).toBeUndefined());
+      ends = [];
+      return ids;
+    }
+    /** The queue gave it back to the person: its run could not start, or it broke off. */
+    const givenBack = (id: string, fact: 'never' | 'mayHaveRun') => cloud.store.db
+      .prepare("UPDATE inputs SET state = 'waiting', fact = ?, ran_in = ? WHERE message_id = ?").run(fact, fact === 'never' ? null : ID, id);
+
+    it('is sent under its own id when it never ran, and once when its answer was lost', async () => {
+      const [second, third] = await waiting();
+      givenBack(second, 'never');
+      await decide(second, 'send');
+      const lost = round();
+      let decided: unknown;
+      const spy = vi.spyOn(client, 'callRecorded').mockImplementation(async (step, method, params, options) => {
+        decided = await CloudClient.prototype.callRecorded.call(client, step, method, params, options);
+        lost.end();
+        return new Promise(() => {});
+      });
+      void lost.drive(ID);
+      await vi.waitFor(() => expect(decided).toBeDefined());
+      spy.mockRestore();
+      client.close();
+      await connect();
+      await drive();
+      expect(answers()).toMatchObject([{ outcome: 'accepted', replayed: true }]);
+      // It goes to the end of the queue, which goes on.
+      await vi.waitFor(async () => expect((await read()).activeInputId).toBe(third));
+      expect(await queue()).toEqual([{ id: second, paused: false }]);
+    });
+
+    it('starts under a new id, with its file, when it may have run', async () => {
+      const [, third] = await waiting();
+      givenBack(third, 'mayHaveRun');
+      await decide(third, 'send');
+      const { newMessageId } = desk.list()[0].params as { newMessageId: string };
+      await drive();
+      expect(answers()).toMatchObject([{ outcome: 'accepted' }]);
+      expect((await recordOf(newMessageId))).toMatchObject({
+        fact: expect.stringMatching(/never|mayHaveRun/), attachments: [{ name: 'table.txt' }], origin: [{ conversationId: ID, messageId: third }],
+      });
+      expect(rows()).toContainEqual({ id: third, state: 'ended', fact: 'mayHaveRun' });
+    });
+
+    it('comes back with its file, and is no longer on the server', async () => {
+      const [second, third] = await waiting();
+      vi.spyOn(cloudConnection, 'on').mockReturnValue({ call: client.call.bind(client) } as never);
+      await decide(third, 'return');
+      const { filePaths, text } = desk.list()[0].local!;
+      expect(text).toBe('Third');
+      expect(filePaths.map(path => readFileSync(path, 'utf8'))).toEqual(['a,b']);
+      await drive();
+      expect(answers()).toMatchObject([{ outcome: 'accepted' }]);
+      expect(await queue()).toEqual([{ id: second, paused: true }]);
+    });
+
+    it('is left alone when it has changed since the person saw it', async () => {
+      const [second] = await waiting();
+      const seen = await recordOf(second);
+      givenBack(second, 'mayHaveRun');
+      await decideInput(ID, line, { id: second, record: seen }, 'drop', 'here');
+      await drive();
+      expect(answers()).toMatchObject([{ outcome: 'factChanged', record: { fact: 'mayHaveRun' } }]);
+      expect(await queue()).toHaveLength(2);
+    });
+
+    it('starts at once instead of at its next time when the person says so', async () => {
+      const failure = new Error('The service of this machine did not answer');
+      markTemporary(failure);
+      vi.spyOn(cloud.driver, 'create').mockRejectedValueOnce(failure);
+      const messageId = await send('First');
+      const wait = await vi.waitFor(async () => {
+        const { message: next } = (await snapshot()).preparation;
+        expect(next).toMatchObject({ messageId, attempt: 1, retryAt: expect.any(Number) });
+        return next!;
+      });
+      expect(cloud.workers).toHaveLength(0);
+      await retryNow(ID, line, { messageId, attempt: wait.attempt });
+      await drive();
+      expect(answers().at(-1)).toMatchObject({ retried: true });
+      expect((await running()).activeInputId).toBe(messageId);
+      expect((await snapshot()).preparation).toEqual({});
     });
   });
 

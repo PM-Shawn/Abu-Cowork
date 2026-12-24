@@ -57,6 +57,17 @@ describe('CloudMessageNotice', () => {
     expect(names()).toEqual(buttons);
   });
 
+  it('says that a message taken back may have run, and sends it only after a confirmation', async () => {
+    const send = vi.fn(async () => {});
+    const record = { fact: 'mayHaveRun' } as CloudMessage['task']['record'];
+    show(message({ state: 'offered' }, { record }), send);
+    expect(screen.getByTestId('cloud-message-notice')).toHaveTextContent(t.cloud.mayHaveRun);
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: t.cloud.sendMessage })));
+    expect(send).not.toHaveBeenCalled();
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: t.cloud.retryStep })));
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
   it('acts once per press, and again once that has ended', async () => {
     let finish!: () => void;
     vi.mocked(followUp.returnMessage).mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));

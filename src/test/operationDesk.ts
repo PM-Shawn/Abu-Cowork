@@ -69,7 +69,7 @@ export function operationDesk(line: DataLine, openBulk: () => Bulk = takesAll) {
     const publisher = { select: never('write') };
     const picked = createPickedLocations(home);
     const host = createTransferHost({
-      dataDir: home, records: kept, publisher, picked, pairedServerId: () => line.serverId, chooseFolder: never('dialog'),
+      dataDir: home, appDataDir: home, records: kept, publisher, picked, pairedServerId: () => line.serverId, chooseFolder: never('dialog'),
       copiesOfAttachments: createAttachmentCopies(home, () => kept.attachmentFolders()),
       copies: createWriteBackCopies({ appDataDir: home, publisher, temporaryNames: createTemporaryNames(kept), picked, trash: never('undo') }),
       openBulk: async () => openBulk(),

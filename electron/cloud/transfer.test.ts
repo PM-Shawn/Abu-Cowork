@@ -284,6 +284,50 @@ describe('cloud transfer host checks', () => {
     });
   });
 
+  describe('file.keepPart', () => {
+    const bytes = Buffer.from('notes');
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    const request = { localConversationId: 'local-1', name: 'notes.txt', sha256, size: bytes.length };
+    const kept = () => path.join(dataDir, 'conversations', 'local-1', 'outputs', 'cloud', sha256, 'notes.txt');
+    let keepHost: ReturnType<typeof createTransferHost>;
+    beforeEach(() => {
+      keepHost = createTransferHost({
+        dataDir: path.join(dataDir, 'transfers'), appDataDir: dataDir, records, pairedServerId: () => server.serverId,
+        publisher: noWrites, copies: copiesOf(dataDir, records), picked: createPickedLocations(dataDir),
+        chooseFolder: async () => { throw new Error('No dialog expected'); },
+        openBulk: async () => { throw new Error('No stream expected'); },
+      });
+    });
+    afterEach(() => keepHost.dispose());
+    const part = (offset: number, data: Buffer, more = {}) =>
+      keepHost.dispatch('file.keepPart', { ...request, offset, data: data.toString('base64'), ...more }, server);
+
+    it('keeps the file once all of its parts are there', async () => {
+      expect(await part(0, bytes.subarray(0, 2))).toBeNull();
+      expect(await part(2, bytes.subarray(2))).toBe(kept());
+      expect(await fs.readFile(kept())).toEqual(bytes);
+    });
+
+    it('starts over with a part from the beginning, and keeps an empty file', async () => {
+      await part(0, bytes.subarray(0, 2));
+      expect(await part(0, bytes)).toBe(kept());
+      const empty = createHash('sha256').update('').digest('hex');
+      const file = await part(0, Buffer.alloc(0), { sha256: empty, size: 0 }) as string;
+      expect(await fs.readFile(file, 'utf8')).toBe('');
+    });
+
+    it('keeps nothing whose bytes are not the ones of the digest', async () => {
+      await expect(part(0, Buffer.from('other'))).rejects.toMatchObject({ code: 'digestMismatch' });
+      expect(await keepHost.dispatch('file.keep', request, server)).toBeNull();
+    });
+
+    it.each([
+      { name: '../notes.txt' }, { localConversationId: '../other' }, { sha256: '../x' }, { offset: -1 }, { offset: 3 }, { size: 2 },
+    ])('refuses a part that has no place: %o', async (patch) => {
+      await expect(part(0, bytes, patch)).rejects.toMatchObject({ code: 'invalid' });
+    });
+  });
+
   it('sends only chunks of an upload this computer prepared for the same server', async () => {
     await expect(host.dispatch('upload.chunk', { clientRequestId: randomUUID(), chunkSha256: SHA, header: { transferId: 't', kind: 'upload', offset: 0 } }, server))
       .rejects.toMatchObject({ code: 'invalid' });

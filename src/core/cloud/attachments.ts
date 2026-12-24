@@ -94,6 +94,18 @@ export function firstMessageFiles<File extends { kind: string; path: string }>(f
     .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 }
 
+/** The person's words of a message, without the lines `messageWithAttachments` added for its files `names`. */
+export function wordsOfMessage(message: string, names: readonly string[]): string {
+  const root = `${CLOUD_WORKSPACE}/${CLOUD_ATTACHMENT_DIR}/`;
+  const namesFile = (line: string) => {
+    const path = /^\[Attachment: `([^`]+)`\]$/u.exec(line)?.[1];
+    return path !== undefined && path.startsWith(root) && names.includes(path.slice(path.lastIndexOf('/') + 1));
+  };
+  const lines = message.split('\n');
+  while (lines.length > 0 && namesFile(lines[lines.length - 1])) lines.pop();
+  return lines.length === message.split('\n').length ? message : lines.join('\n').trimEnd();
+}
+
 /** The message the task gets: the person's words, then one line naming each attachment. */
 export function messageWithAttachments(message: string, paths: readonly string[]): string {
   const lines = paths.map((path) => `[Attachment: \`${path}\`]`);

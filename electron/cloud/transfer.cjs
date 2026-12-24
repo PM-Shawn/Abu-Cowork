@@ -579,6 +579,13 @@ function createTransferHost(options) {
   /** Copies on their way into a conversation's folder, by their path. */
   const keeping = new Map();
 
+  /** Where a conversation of this computer keeps the file of a request, and its digest. */
+  function keptCopy({ localConversationId, name, sha256 }) {
+    const digest = sha256Of(sha256);
+    if (typeof name !== 'string' || name.includes('/')) throw hostError('invalid', 'Invalid file name');
+    return { digest, kept: path.join(appDataDir, 'conversations', conversationFolder(localConversationId), 'outputs', 'cloud', digest, relativePath(name)) };
+  }
+
   /**
    * The path of a result file's copy in the folder of the conversation `localConversationId` of
    * this computer, which goes when the conversation is deleted. Without a `header` only a copy
@@ -586,10 +593,7 @@ function createTransferHost(options) {
    * share one download.
    */
   async function keepFile(server, request) {
-    const digest = sha256Of(request.sha256);
-    if (typeof request.name !== 'string' || request.name.includes('/')) throw hostError('invalid', 'Invalid file name');
-    const kept = path.join(appDataDir, 'conversations', conversationFolder(request.localConversationId), 'outputs', 'cloud', digest,
-      relativePath(request.name));
+    const { kept, digest } = keptCopy(request);
     const underWay = keeping.get(kept);
     if (underWay) await underWay;
     else if (request.header === undefined) return (await checkedCopy(kept, digest)) ? kept : null;
@@ -602,6 +606,30 @@ function createTransferHost(options) {
         keeping.delete(kept);
       }
     }
+    return kept;
+  }
+
+  /**
+   * Adds one part of a message's file to its copy, kept where `keepFile` keeps a result. The parts
+   * come in order from offset 0. Answers the path once all of the file is there and has its digest.
+   */
+  async function keepPart(request) {
+    const { kept, digest } = keptCopy(request);
+    const { offset, size } = request;
+    if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(size) || typeof request.data !== 'string') throw hostError('invalid', 'Invalid file part');
+    const data = Buffer.from(request.data, 'base64');
+    const end = offset + data.length;
+    if (end > size) throw hostError('invalid', 'The file part goes past the end of the file');
+    const partial = `${kept}.parts`;
+    await fs.mkdir(path.dirname(kept), { recursive: true, mode: 0o700 });
+    if (offset > 0 && (await lstatOrNull(partial))?.size !== offset) throw hostError('invalid', 'The file part does not follow the one before it');
+    await fs.writeFile(partial, data, { flag: offset === 0 ? 'w' : 'a', mode: 0o600, flush: end === size });
+    if (end < size) return null;
+    if (await digestFile(partial) !== digest) {
+      await fs.rm(partial);
+      throw hostError('digestMismatch', 'The downloaded file does not match its digest');
+    }
+    await fs.rename(partial, kept);
     return kept;
   }
 
@@ -1388,6 +1416,7 @@ function createTransferHost(options) {
       case 'writeBack.link': return placeLink(writeBackRoot(server, request), request, turnOf(request));
       case 'writeBack.remove': return withRemovals(() => remove(writeBackRoot(server, request), request, turnOf(request)));
       case 'file.keep': return keepFile(server, request);
+      case 'file.keepPart': return keepPart(request);
       case 'file.describe': return describeFile(request);
       case 'file.send': return overBulk(() => sendFile(server, request));
       case 'file.chooseFolder': {

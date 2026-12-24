@@ -1,7 +1,8 @@
 // @vitest-environment happy-dom
-import { writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { RpcErrorCode } from '@abu/protocol';
+import { RpcErrorCode, type InputRecord } from '@abu/protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runAgentLoopDispatched } from '@/core/agent/agentLoopRunner';
 import { installDesktopGoalPorts } from '@/core/goal/desktopPorts';
@@ -15,7 +16,7 @@ import { LINE, nowOf, uuid } from '@/test/cloudOperations';
 import { createMemoryConversationFs } from '@/test/conversationWriterMemoryFs';
 import { operationDesk } from '@/test/operationDesk';
 import {
-  continueCloud, dropInput, dropMessage, pauseCloudGoal, putMessageBack, resumeCloudGoal, returnMessage, retryMessage, runMessageHere,
+  continueCloud, decideInput, dropMessage, pauseCloudGoal, putMessageBack, resumeCloudGoal, returnMessage, retryMessage, retryNow, runMessageHere,
   sendFollowUp, sendGoal, stopCloudRun,
 } from './cloudFollowUp';
 import { watchSends } from './cloudSend';
@@ -66,6 +67,7 @@ function working(method: string, params: Record<string, unknown>): ScriptedReply
     case 'goals.pause':
     case 'goals.resume': return { result: { ok: true, goal: goal(String(params.goalId), 'Sort them all', method === 'goals.pause' ? 'paused' : 'active') } };
     case 'handoff.pending': return { result: { items: [], nextAfter: null } };
+    case 'conversations.snapshot':
     case 'handoff.readCopy': return refused(RpcErrorCode.notFound);
     case 'conversations.list': return { result: { items: [listed()], deletedIds: [], deletedCursor: 0 } };
     default: throw new Error(`Unexpected request ${method}`);
@@ -451,15 +453,98 @@ describe('a conversation in the cloud', () => {
     it('asks once to drop a message, and reads the queue again when it is another state', async () => {
       let answer!: (reply: ScriptedReply) => void;
       script = (method, params) => (method === 'inputs.decide' ? new Promise(resolve => { answer = resolve; }) : working(method, params));
-      await during(dropInput(CLOUD, LINE, 'waiting', false));
+      await during(decideInput(CLOUD, LINE, { id: 'waiting' }, 'drop', localId));
       await until(() => asking().length === 1 && server.sent('inputs.decide').length === 1);
-      await during(dropInput(CLOUD, LINE, 'waiting', false));
+      await during(decideInput(CLOUD, LINE, { id: 'waiting' }, 'drop', localId));
       server.requests.length = 0;
       answer(answered({ outcome: 'refused' }));
       await until(() => asking().length === 0 && desk.list().length === 0);
       expect(server.sent('inputs.decide')).toEqual([]);
       expect(server.sent('conversations.list').length).toBeGreaterThan(0);
       expect(notices()).toEqual([t().cloud.messageStateChanged]);
+    });
+  });
+
+  describe('one message of the queue', () => {
+    const table = Buffer.from('a,b');
+    const sha256 = (data: Buffer | string) => createHash('sha256').update(data).digest('hex');
+    const recordOf = (more: Partial<InputRecord> = {}): InputRecord => ({
+      conversationId: CLOUD, messageId: 'waiting', origin: [], source: 'user', hidden: false, digest: sha256('words'),
+      body: { content: 'Check it', timestamp: 7 }, attachments: [], fact: 'never', ...more,
+    });
+    const mayHaveRun = { fact: 'mayHaveRun', ranIn: CLOUD } as const;
+    const withTable = { attachments: [{ name: 'table.txt', size: table.length, sha256: sha256(table) }] };
+    const decide = (record: InputRecord, decision: 'send' | 'return' | 'drop') => during(decideInput(CLOUD, LINE, { id: record.messageId, record }, decision, localId));
+    /** The server gives the file of the message in two parts. */
+    const givesTable: Script = (method, params) => {
+      if (method !== 'inputs.attachments.get') return working(method, params);
+      const offset = Number(params.offset);
+      const data = table.subarray(offset, offset + 2);
+      const next = offset + data.length;
+      return { result: { files: [{ name: 'table.txt', offset, data: data.toString('base64') }], nextOffset: next < table.length ? next : null, now: nowOf() } };
+    };
+
+    it('goes again under its own id when it never ran, and under a new one when it may have', async () => {
+      await decide(recordOf(), 'send');
+      await until(() => desk.list().length === 0);
+      await decide(recordOf(mayHaveRun), 'send');
+      await until(() => desk.list().length === 0);
+      const [first, second] = server.sent('inputs.decide');
+      expect(first).toMatchObject({ messageId: 'waiting', seenFact: 'never', decision: 'send' });
+      expect(first).not.toHaveProperty('newMessageId');
+      expect(second).toMatchObject({ messageId: 'waiting', seenFact: 'mayHaveRun', decision: 'send', newMessageId: expect.any(String) });
+    });
+
+    it('comes back into the message field with its file, which is here before the server is asked', async () => {
+      script = givesTable;
+      const record = recordOf({ ...mayHaveRun, ...withTable, body: { content: 'Check it\n\n[Attachment: `/workspace/.abu-attachments/waiting/table.txt`]', timestamp: 7 } });
+      await decide(record, 'return');
+      await until(() => draft().text === 'Check it' && desk.list().length === 0);
+      expect(draft().files).toMatchObject([{ name: 'table.txt' }]);
+      expect(readFileSync(draft().files[0].path, 'utf8')).toBe('a,b');
+      expect(server.requests.map(({ method }) => method).filter(method => method.startsWith('inputs.'))).toEqual(['inputs.attachments.get', 'inputs.attachments.get', 'inputs.decide']);
+      expect(server.sent('inputs.decide')).toMatchObject([{ seenFact: 'mayHaveRun', decision: 'return' }]);
+      expect(shown()).toEqual([]);
+    });
+
+    it('waits in the conversation while the message field holds something else, and is sent with its origin', async () => {
+      updateComposerDraft(getComposerDraftKey(localId), before => ({ ...before, text: 'Half a thought' }));
+      await decide(recordOf({ ...mayHaveRun, origin: [{ conversationId: 'before', messageId: 'first' }] }), 'return');
+      const { task, opId } = await becomes('offered');
+      expect(draft().text).toBe('Half a thought');
+      await during(sendFollowUp({ cloudId: CLOUD, line: LINE, messageId: uuid(900), local: task, replaces: opId }));
+      await until(() => server.sent('tasks.send').length === 1);
+      expect(server.sent('tasks.send')).toMatchObject([{
+        message: 'Check it', seenFact: 'mayHaveRun',
+        record: { messageId: uuid(900), fact: 'never', origin: [{ conversationId: 'before', messageId: 'first' }, { conversationId: CLOUD, messageId: 'waiting' }] },
+      }]);
+    });
+
+    it('is still on the server, and asked about nothing, when its file does not arrive', async () => {
+      script = (method, params) => (method === 'inputs.attachments.get' ? refused(RpcErrorCode.attachmentsGone) : working(method, params));
+      await expect(decide(recordOf(withTable), 'return')).rejects.toMatchObject({ code: RpcErrorCode.attachmentsGone });
+      expect(desk.list()).toEqual([]);
+      expect(server.sent('inputs.decide')).toEqual([]);
+      expect(draft().text).toBe('');
+    });
+
+    it('stays out of the message field when the server refuses to give it back', async () => {
+      script = (method, params) => (method === 'inputs.decide' ? answered({ outcome: 'refused' }) : working(method, params));
+      await decide(recordOf(), 'return');
+      await until(() => desk.list().length === 0);
+      expect(draft().text).toBe('');
+      expect(shown()).toEqual([]);
+      expect(notices()).toEqual([t().cloud.messageStateChanged]);
+    });
+
+    it.each([
+      [{ messageId: 'waiting', attempt: 2 }],
+      [{ goalId: 'goal-1', round: 3, attempt: 1 }],
+    ])('starts before its next time when the person says so: %o', async wait => {
+      script = (method, params) => (method === 'tasks.retryNow' ? answered({ retried: true, preparation: {} }) : working(method, params));
+      await during(retryNow(CLOUD, LINE, wait));
+      await until(() => server.sent('tasks.retryNow').length === 1 && desk.list().length === 0);
+      expect(server.sent('tasks.retryNow')).toMatchObject([{ conversationId: CLOUD, ...wait }]);
     });
   });
 

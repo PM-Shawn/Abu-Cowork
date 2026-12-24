@@ -29,10 +29,21 @@ function canonical(value: unknown): unknown {
   return value;
 }
 
+/**
+ * A `tasks.create` that names its conversation is the same request after the computer was paired
+ * anew or uploaded its folder again: the digests in it say what the folder and the files hold.
+ */
+function contentOf(method: string, content: Record<string, unknown>): Record<string, unknown> {
+  if (method !== 'tasks.create' || content.conversationId === undefined) return content;
+  const { deviceId: _device, ...origin } = content.origin as Record<string, unknown>;
+  const { uploadId: _upload, ...workspace } = content.workspace as Record<string, unknown>;
+  return { ...content, origin, workspace };
+}
+
 /** The digest of a request's content without its `clientRequestId`: two requests with the same digest ask the same. */
 export function requestDigest(store: Store, method: string, params: Record<string, unknown>): string {
   const { clientRequestId: _omitted, ...content } = params;
-  const serialized = JSON.stringify([method, canonical(content)]);
+  const serialized = JSON.stringify([method, canonical(contentOf(method, content))]);
   if (method === 'browser.takeover.input') return store.secrets.browserInputDigest(serialized);
   return createHash('sha256').update(serialized).digest('hex');
 }

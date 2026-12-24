@@ -3,7 +3,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync
 import { chmod, lstat, mkdir, open, readFile, rename, rm, stat, symlink, unlink, utimes } from 'node:fs/promises';
 import { dirname, join, relative, sep } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { methods, portablePathKey, RpcErrorCode, UPLOAD_CHUNK_BYTES, uploadChunkSizes, uploadSpaceNeeded } from '@abu/protocol';
+import { manifestDigestSource, methods, portablePathKey, RpcErrorCode, UPLOAD_CHUNK_BYTES, uploadChunkSizes, uploadSpaceNeeded } from '@abu/protocol';
 import type { z } from 'zod';
 import { CLOUD_ATTACHMENT_DIR } from '@/core/cloud/attachments';
 import { isReservedEnvironmentId, type Workspace } from '../env/driver';
@@ -14,6 +14,8 @@ import { RetryableRpcFailure, RpcFailure } from '../link/rpcFailure';
 import type { TransferRegistry } from '../link/transfers';
 import type { Store } from '../store/store';
 import { inFolder } from './heldFolder';
+import { requireNotRevoked } from './inputs';
+import { leavingMessageFiles, recordMessageFiles, releaseMessageFiles, removeMessageFiles } from './messageFiles';
 import { digestFile } from './results';
 import { attachmentGroup, cloudConversationWorkspace, GIVEN_UP_UPLOAD, spelledAsIs, workspaceDirectory, type ConversationWorkspace } from './workspaces';
 
@@ -319,10 +321,7 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
     if (conversationId === null) store.db.prepare('DELETE FROM file_manifests WHERE workspace_id = ?').run(uploadId);
     // The message folder waits for the `tasks.send` that names it (`removeUnsentMessages`).
-    else {
-      store.db.prepare('INSERT OR IGNORE INTO attachment_messages (conversation_id, message_id, committed_at) VALUES (?, ?, ?)')
-        .run(conversationId, attachmentGroupOf(manifest(uploadId)), store.now());
-    }
+    else recordMessageFiles(store, conversationId, attachmentGroupOf(manifest(uploadId)), uploadId);
     for (const file of manifest(uploadId)) {
       insert.run(workspaceId, file.path, file.kind, file.size, file.sha256, file.mtime, file.executable ? 1 : 0,
         file.kind === 'symlink' ? file.linkTarget : null);
@@ -472,8 +471,9 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
   }
 
   function isAbortedBegin(deviceId: string, beginRequestId: string): boolean {
-    return store.db.prepare('SELECT 1 FROM aborted_uploads WHERE device_id = ? AND request_id = ? AND aborted_at > ?')
-      .get(deviceId, beginRequestId, store.now() - IDEMPOTENCY_TTL_MS) !== undefined;
+    return store.db.prepare(`SELECT 1 FROM aborted_uploads WHERE device_id = ? AND request_id = ? AND aborted_at > ?
+      UNION ALL SELECT 1 FROM released_uploads WHERE device_id = ? AND begin_request_id = ?`)
+      .get(deviceId, beginRequestId, store.now() - IDEMPOTENCY_TTL_MS, deviceId, beginRequestId) !== undefined;
   }
 
   /**
@@ -490,9 +490,13 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
       store.db.prepare('DELETE FROM upload_chunks WHERE upload_id = ?').run(uploadId);
       if (targetId === null) store.db.prepare('DELETE FROM file_manifests WHERE workspace_id = ?').run(uploadId);
       store.db.prepare('DELETE FROM uploads WHERE id = ?').run(uploadId);
-      store.db.prepare(`DELETE FROM request_results WHERE upload_id = ? AND method IN ('uploads.begin', 'uploads.put', 'uploads.commit')
-        AND json_type(result, '$.result') IS NOT NULL`).run(uploadId);
+      forgetAnswers(uploadId);
     });
+  }
+
+  function forgetAnswers(uploadId: string): void {
+    store.db.prepare(`DELETE FROM request_results WHERE upload_id = ? AND method IN ('uploads.begin', 'uploads.put', 'uploads.commit')
+      AND json_type(result, '$.result') IS NOT NULL`).run(uploadId);
   }
 
   /**
@@ -510,27 +514,13 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
   }
 
   /**
-   * Removes the message folders of attachments committed into a conversation that no
-   * `tasks.send` named for `UPLOAD_IDLE_MS` (a message the person never sent), with their
-   * manifest rows. A conversation deleted or no longer in the cloud takes its folder with it, so
-   * only its record goes.
+   * Removes the message folders that no message named for `UPLOAD_IDLE_MS` (the person never sent
+   * it), and those given up while a backup ran (`releaseMessageFiles`).
    */
   function removeUnsentMessages(): void {
     const unsent = store.db.prepare('SELECT conversation_id, message_id FROM attachment_messages WHERE sent_at IS NULL AND committed_at <= ?')
       .all(store.now() - UPLOAD_IDLE_MS) as Array<{ conversation_id: string; message_id: string }>;
-    for (const { conversation_id: conversationId, message_id: messageId } of unsent) {
-      const workspace = cloudConversationWorkspace(store, conversationId);
-      if (workspace) {
-        inFolder(workspace.root, [CLOUD_ATTACHMENT_DIR], () => rmSync(messageId, { recursive: true, force: true }), { unavailable: () => undefined });
-      }
-      const prefix = `${CLOUD_ATTACHMENT_DIR}/${messageId}/`;
-      store.transaction(() => {
-        if (workspace) {
-          store.db.prepare('DELETE FROM file_manifests WHERE workspace_id = ? AND substr(path, 1, ?) = ?').run(workspace.id, prefix.length, prefix);
-        }
-        store.db.prepare('DELETE FROM attachment_messages WHERE conversation_id = ? AND message_id = ?').run(conversationId, messageId);
-      });
-    }
+    for (const { conversation_id, message_id } of unsent) removeMessageFiles(store, conversation_id, message_id);
   }
 
   // Both remove files a backup in progress may still read after its copy of the database named
@@ -628,14 +618,18 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
       // An upload given up while a backup runs keeps its files until the sweep after it, and no place.
       const { count } = store.db.prepare(`SELECT COUNT(*) AS count FROM uploads WHERE device_id = ? AND ${UNFINISHED} AND NOT ${GIVEN_UP_UPLOAD}`)
         .get(deviceId) as { count: number };
-      if (count >= MAX_UNFINISHED_UPLOADS) retryable(`A computer keeps at most ${MAX_UNFINISHED_UPLOADS} unfinished uploads`);
+      if (count >= MAX_UNFINISHED_UPLOADS) {
+        throw new RetryableRpcFailure(RpcErrorCode.tooManyUploads, `A computer keeps at most ${MAX_UNFINISHED_UPLOADS} unfinished uploads`);
+      }
       const uploadId = randomUUID();
       mkdirSync(directory(uploadId), { recursive: true, mode: 0o700 });
       writeFileSync(join(directory(uploadId), 'manifest.json'), JSON.stringify(files), { mode: 0o600 });
       manifests.set(uploadId, files);
       const total = files.reduce((sum, file) => sum + (file.kind === 'file' ? file.size : 0), 0);
-      store.db.prepare(`INSERT INTO uploads (id, client_request_id, device_id, purpose, target_id, state, total_bytes, created_at, last_active_at)
-        VALUES (?, ?, ?, 'task', ?, 'open', ?, ?, ?)`).run(uploadId, params.clientRequestId, deviceId, params.conversationId ?? null, total, store.now(), store.now());
+      const digest = createHash('sha256').update(manifestDigestSource(files)).digest('hex');
+      store.db.prepare(`INSERT INTO uploads (id, client_request_id, device_id, purpose, target_id, state, total_bytes, created_at, last_active_at, manifest_digest)
+        VALUES (?, ?, ?, 'task', ?, 'open', ?, ?, ?, ?)`)
+        .run(uploadId, params.clientRequestId, deviceId, params.conversationId ?? null, total, store.now(), store.now(), digest);
       return { uploadId, missing: missing(uploadId), freeBytes: free, capacityKind: 'disk' };
     },
 
@@ -684,6 +678,36 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
       return { ok: true };
     },
 
+    /**
+     * `uploads.release`: the computer uses nothing of the upload it began with `beginRequestId`, for
+     * good, whether or not that request arrived. A folder a task took, and the files of a message
+     * that was sent, stay (`taken`); during a commit nothing changes (`busy`).
+     */
+    release(deviceId: string, beginRequestId: string): { state: 'released' | 'taken' | 'busy' } {
+      const begun = () => store.db.prepare('SELECT id, target_id, state FROM uploads WHERE client_request_id = ? AND device_id = ?')
+        .get(beginRequestId, deviceId) as Pick<UploadRow, 'id' | 'target_id' | 'state'> | undefined;
+      let row = begun();
+      if (row?.state === 'committing') {
+        if (committing.has(row.id)) return { state: 'busy' };
+        settleCommit(row.id);
+        row = begun();
+      }
+      const unsent = row?.state === 'committed' && row.target_id !== null
+        ? store.db.prepare('SELECT message_id FROM attachment_messages WHERE upload_id = ? AND sent_at IS NULL').get(row.id) : undefined;
+      if (row?.state === 'committed' && row.target_id !== null && !unsent) return { state: 'taken' };
+      store.transaction(() => {
+        store.db.prepare('INSERT OR IGNORE INTO released_uploads (device_id, begin_request_id, released_at) VALUES (?, ?, ?)')
+          .run(deviceId, beginRequestId, store.now());
+        if (!row) return;
+        if (unsent) releaseMessageFiles(store, row.target_id!, String(unsent.message_id));
+        forgetAnswers(row.id);
+        transfers.cancelUploadsIn(join(directory(row.id), 'staging'));
+        // A backup's copy of the database may already name the folder: the sweep after the backup removes it.
+        if (!backupBusy(store)) discardUpload(row.id, row.target_id);
+      });
+      return { state: 'released' };
+    },
+
     put(deviceId: string, params: PutParams): Transfer {
       const row = upload(deviceId, params.uploadId);
       if (row.state === 'committing') retryable('The upload is no longer open');
@@ -717,7 +741,12 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
       const absent = missing(uploadId);
       if (absent.length > 0) retryable(`${absent.length} chunks have not arrived`);
       const conversationId = targetConversation(uploadId);
-      if (conversationId !== null) targetWorkspace(store, conversationId);
+      if (conversationId !== null) {
+        targetWorkspace(store, conversationId);
+        const messageId = attachmentGroupOf(manifest(uploadId));
+        requireNotRevoked(store, deviceId, conversationId, messageId);
+        if (leavingMessageFiles(store, conversationId, messageId)) retryable('The files the message had before are being removed');
+      }
       const neededBytes = uploadSpaceNeeded(manifest(uploadId), received(uploadId));
       if (neededBytes > freeBytes()) retryable('Not enough space on the server');
       committing.add(uploadId);
@@ -787,6 +816,7 @@ export function registerUploadMethods(router: MethodRouter, uploads: Uploads): v
   router.register('uploads.abort', (params, context) => ('uploadId' in params
     ? uploads.abort(context.device.deviceId, params.uploadId)
     : uploads.abortBegun(context.device.deviceId, params.beginRequestId)));
+  router.register('uploads.release', ({ beginRequestId }, context) => uploads.release(context.device.deviceId, beginRequestId));
   router.registerPrepared('uploads.commit',
     (params, context) => uploads.assemble(context.device.deviceId, params.uploadId, context.afterTransaction),
     (params, context, assembled) => uploads.commit(params.uploadId, assembled, context.afterReply));

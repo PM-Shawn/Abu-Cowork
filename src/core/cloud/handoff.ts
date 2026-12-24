@@ -1157,7 +1157,7 @@ const TAKE_BACK_RETRY_LIMIT_MS = 60 * 60_000;
 let takeBackRetry: ReturnType<typeof setTimeout> | undefined;
 /** The server is busy with the conversation (still starting, stopping its cloud run, or in maintenance) and takes the request later. */
 const busy = (error: unknown) => error instanceof CloudRpcError
-  && (error.code === RpcErrorCode.requestConflict || error.code === RpcErrorCode.maintenance);
+  && (error.code === RpcErrorCode.requestConflict || error.code === RpcErrorCode.conversationBusy || error.code === RpcErrorCode.maintenance);
 /** The server refused the step because the conversation's place differs from the list the computer read. */
 const refused = (error: unknown) => error instanceof CloudRpcError && error.code === RpcErrorCode.invalidParams;
 const listConversations = (host: CloudTaskDeps) =>

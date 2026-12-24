@@ -6,7 +6,8 @@ import { join } from 'node:path';
 import { RpcErrorCode } from '@abu/protocol';
 import type { EventLog } from '../link/events';
 import { RpcFailure } from '../link/rpcFailure';
-import { requireDesktop, type MethodRouter } from '../link/session';
+import { requireDesktop } from '../link/requireDesktop';
+import type { MethodRouter } from '../link/session';
 import type { Store } from '../store/store';
 import {
   ActivationRefused, UpdateFailure, UpdateService, acceptManifest, releaseArtifacts, signedUpdate, stageArtifact, updateFailureCode, type Download,

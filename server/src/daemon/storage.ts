@@ -6,7 +6,8 @@ import {
 import { join } from 'node:path';
 import type { EventLog } from '../link/events';
 import type { LiveViewers } from '../link/liveOutput';
-import { requireDesktop, type MethodContext, type MethodRouter } from '../link/session';
+import { requireDesktop } from '../link/requireDesktop';
+import type { MethodContext, MethodRouter } from '../link/session';
 import { RpcErrorCode } from '@abu/protocol';
 import { RpcFailure } from '../link/rpcFailure';
 import { fatal, StorageFailure, type Store } from '../store/store';
@@ -22,6 +23,9 @@ import { backupBusy } from '../backup/operation';
 import { recordBackupChange } from '../backup/changes';
 import { rejectReservedConversationId } from './workspaces';
 import { abandonedTask, DELETED_AT_SQL } from './createRequests';
+import { Conclusion } from './commandAnswers';
+import { conversationNow, isDeleted, markDeleted } from './conversationNow';
+import { registerInputRevocation } from './inputMethods';
 
 const gib = 2 ** 30;
 const reserveBytes = 256 * 2 ** 20;
@@ -561,14 +565,30 @@ export function registerStorageMethods(
     }
     environmentId(id);
     store.db.prepare(`UPDATE conversations SET deleted_at=${DELETED_AT_SQL} WHERE id=?`).run(store.now(), id);
+    markDeleted(store, id);
     currentService().deleteConversation(id);
     if (viewers) store.afterCommit(() => viewers.end(id));
     if (startCleanup && row.files_deleted_at === null) store.afterCommit(() => cleanSoon(id, startCleanup));
   };
-  router.registerCommand('conversations.delete', ({ id }) => ({ conversationId: id, kind: 'delete' }), ({ id }, context) => {
-    deleteConversation(id, () => context.device.deviceId);
-    return { ok: true };
+  router.registerCommand('conversations.delete', ({ id }) => ({ conversationId: id, kind: 'delete' }), ({ id, expectNow }, context) => {
+    if (!expectNow) {
+      deleteConversation(id, () => context.device.deviceId);
+      return { ok: true };
+    }
+    const { deviceId } = context.device;
+    rejectReservedConversationId(id);
+    environmentId(id);
+    if (isDeleted(store, id)) return new Conclusion({ result: 'alreadyDeleted' });
+    const { writer } = conversationNow(store, deviceId, id);
+    if (writer === 'none') {
+      markDeleted(store, id);
+      return new Conclusion({ result: 'notHeld' });
+    }
+    if (writer !== 'cloud' && writer !== 'caller') return new Conclusion({ result: 'refused' });
+    deleteConversation(id, () => deviceId);
+    return new Conclusion({ result: 'deleted' });
   });
+  registerInputRevocation(router, store, currentService, deleteConversation);
   // The computer gave up a task it asked for: the request creates none from now on, also sent
   // again after it made one, and a task it made is deleted as `conversations.delete` deletes one,
   // unless the task is on another computer now. A restore keeps both (`deleteAbandonedTasks`).

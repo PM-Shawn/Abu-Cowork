@@ -1053,9 +1053,13 @@ it('gives back to the cloud a conversation the restored server shows on this com
   } finally { await office.close(); await live.close(); dispose(); }
 });
 
-it('takes a conversation back again 30 seconds after a server that is still starting asked it to, within the same connection', async () => {
+it.each([
+  ['a server that is still starting', RpcErrorCode.requestConflict],
+  ['a server whose run of the conversation is stopping', RpcErrorCode.conversationBusy],
+])('takes a conversation back again 30 seconds after %s asked it to, within the same connection', async (_name, code) => {
   const { store, dispose } = testStore();
-  let started = false;
+  const stopping = code === RpcErrorCode.conversationBusy;
+  let started = stopping;
   const live = await connect(store, () => started);
   try {
     live.use();
@@ -1065,14 +1069,16 @@ it('takes a conversation back again 30 seconds after a server that is still star
       .run(id, office.deviceId, office.deviceId);
     mkdirSync(join(store.dataDir, 'conversations', id), { recursive: true });
     writeComputerLines();
+    if (stopping) store.db.prepare("INSERT INTO runs(id,conversation_id,source,state,stop_at_step_boundary) VALUES('stopping',?,'user','running',1)").run(id);
     const reclaims = () => host.call.mock.calls.filter(([method]) => method === 'handoff.reclaim').length;
     host.call.mockClear();
     await resumePendingHandoffs();
     expect(reclaims()).toBe(1);
     await expect(host.call.mock.results.find((_, index) => host.call.mock.calls[index][0] === 'handoff.reclaim')!.value)
-      .rejects.toMatchObject({ code: RpcErrorCode.requestConflict });
+      .rejects.toMatchObject({ code });
     expect(await location(host.call)).toMatchObject({ location: 'device', deviceId: office.deviceId });
     started = true;
+    store.db.prepare("UPDATE runs SET state='stopped' WHERE id='stopping'").run();
     await vi.advanceTimersByTimeAsync(29_999);
     expect(reclaims()).toBe(1);
     await vi.advanceTimersByTimeAsync(1);

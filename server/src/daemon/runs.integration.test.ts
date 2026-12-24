@@ -381,7 +381,7 @@ describe('RunService', () => {
     await fs.writeFile(path.join(source, 'SKILL.md'), '---\nname: report\n---\nReport');
     await fs.symlink(fixture.store.dataDir, path.join(source, 'link'));
     const inputs = ['NEXT', 'LAST'].map((text, timestamp) => ({ id: newRequestId(), text, timestamp }));
-    fixture.service.queueFollowUp('a', { ...inputs[0], deviceId: 'home' }, false);
+    fixture.service.queueFollowUp('a', { ...inputs[0], broughtBy: { deviceId: 'home', requestId: inputs[0].id, kind: 'send' } }, false);
     fixture.service.queueFollowUp('a', inputs[1], false);
     held.release('Done.');
     await until(fixture, () => endPublished(fixture, 'a', 'failed'));

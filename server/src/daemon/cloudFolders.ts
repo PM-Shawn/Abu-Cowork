@@ -7,13 +7,16 @@ import { backupBusy } from '../backup/operation';
 import { environmentId } from '../env/driver';
 import { grantTaskFolder } from '../env/taskFolders';
 import type { MethodRouter } from '../link/session';
-import { RpcFailure } from '../link/rpcFailure';
+import { RetryableRpcFailure, RpcFailure } from '../link/rpcFailure';
 import type { TransferRegistry } from '../link/transfers';
 import type { Store } from '../store/store';
 import { inFolder } from './heldFolder';
+import { isDeleted } from './conversationNow';
+import { requireNotRevoked } from './inputs';
+import { leavingMessageFiles, recordMessageFiles } from './messageFiles';
 import { heldEntries, offerFolderFile, readInFolder } from './results';
 import { cleanupWithRetry } from './storage';
-import { nameKey, namesInside, spelledAsIs, workspaceDirectory } from './workspaces';
+import { attachmentGroup, cloudConversationWorkspace, nameKey, namesInside, spelledAsIs, workspaceDirectory } from './workspaces';
 
 type PutParams = z.output<(typeof methods)['cloudFolders.files.put']['params']>;
 type FolderFile = z.input<(typeof methods)['cloudFolders.files.list']['result']>['items'][number];
@@ -77,8 +80,31 @@ export function createCloudFolders(store: Store, transfers: TransferRegistry, li
   const stagingFolder = (folderId: string) => join(stagingRoot, environmentId(folderId));
 
   function markPublished(deviceId: string, requestId: string): void {
-    store.db.prepare("UPDATE cloud_folder_puts SET state = 'published', temp_name = NULL WHERE device_id = ? AND request_id = ?")
-      .run(deviceId, requestId);
+    store.transaction(() => {
+      const put = store.db.prepare(`UPDATE cloud_folder_puts SET state = 'published', temp_name = NULL WHERE device_id = ? AND request_id = ?
+        RETURNING conversation_id, message_id`).get(deviceId, requestId);
+      // The message folder waits for the message that names it, as an uploaded one does.
+      if (put?.message_id) recordMessageFiles(store, String(put.conversation_id), String(put.message_id), null);
+    });
+  }
+
+  /** Refuses a file for a message that can no longer have it: `path` is in the message's folder, in the folder its conversation works in. */
+  function requireMessageFile(deviceId: string, { folderId, path, conversationId, messageId }: PutParams): void {
+    if (conversationId === undefined || messageId === undefined) return;
+    if (attachmentGroup(path) !== messageId) throw new RpcFailure(RpcErrorCode.invalidParams, `${path} is not an attachment of this message`);
+    requireNotRevoked(store, deviceId, conversationId, messageId);
+    if (isDeleted(store, conversationId)) throw new RpcFailure(RpcErrorCode.notFound, 'Conversation not found');
+    // The conversation of a task that is still to be created is not here yet.
+    if (store.db.prepare('SELECT 1 FROM conversations WHERE id = ?').get(conversationId)) {
+      const workspace = cloudConversationWorkspace(store, conversationId);
+      if (!workspace) throw new RpcFailure(RpcErrorCode.notFound, 'Conversation not found');
+      if (workspace.kind !== 'cloudFolder' || workspace.id !== folderId) {
+        throw new RpcFailure(RpcErrorCode.invalidParams, 'The conversation works in another folder');
+      }
+    }
+    if (leavingMessageFiles(store, conversationId, messageId)) {
+      throw new RetryableRpcFailure(RpcErrorCode.invalidParams, 'The files the message had before are being removed');
+    }
   }
 
   /** Settle a publication by its staged file alone: still there means the rename never happened. */
@@ -206,14 +232,16 @@ export function createCloudFolders(store: Store, transfers: TransferRegistry, li
         transfers.offerFinishedUpload(deviceId, finished.transfer_id, staging, file);
         return { transferId: finished.transfer_id, kind: 'upload' as const, offset: finished.size };
       }
+      requireMessageFile(deviceId, params);
       writablePath(root, params.path);
       const transferId: string = transfers.offerUpload(deviceId, staging, file, params.clientRequestId, (stagedPath) => {
         const folders = params.path.split('/');
         const name = folders.pop()!;
         const tempName = `upload-${randomUUID()}`;
         const temp = join(stagingFolder(params.folderId), tempName);
-        // A folder deleted while the bytes arrived gets no staging folder.
+        // A folder deleted while the bytes arrived gets no staging folder, and a message taken back meanwhile no file.
         const folder = folderRoot(params.folderId);
+        requireMessageFile(deviceId, params);
         mkdirSync(stagingFolder(params.folderId), { recursive: true, mode: 0o700 });
         copyFileSync(stagedPath, temp, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE);
         let recorded = false;
@@ -232,9 +260,10 @@ export function createCloudFolders(store: Store, transfers: TransferRegistry, li
           inFolder(folder, folders, () => {
             spelledAsIs(readdirSync('.'), name, params.path);
             replaceableFile(lstatSync(name, { throwIfNoEntry: false }), params.path);
-            store.db.prepare(`INSERT INTO cloud_folder_puts (device_id, request_id, folder_id, path, sha256, size, transfer_id, state, temp_name)
-              VALUES (?, ?, ?, ?, ?, ?, ?, 'publishing', ?)`)
-              .run(deviceId, params.clientRequestId, params.folderId, params.path, file.sha256, file.size, transferId, tempName);
+            store.db.prepare(`INSERT INTO cloud_folder_puts (device_id, request_id, folder_id, path, sha256, size, transfer_id, state, temp_name,
+              conversation_id, message_id) VALUES (?, ?, ?, ?, ?, ?, ?, 'publishing', ?, ?, ?)`)
+              .run(deviceId, params.clientRequestId, params.folderId, params.path, file.sha256, file.size, transferId, tempName,
+                params.conversationId ?? null, params.messageId ?? null);
             recorded = true;
             renameSync(temp, name);
           }, { create: true, entering: (part) => {

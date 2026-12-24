@@ -4,6 +4,7 @@ import { id, jsonObject, jsonValue, transfer, uint } from './methods/common.ts';
 import { futurePairMethods, sessionEvents, sessionMethods } from './methods/session.ts';
 import { libraryEvents, libraryMethods } from './methods/library.ts';
 import { taskEvents, taskMethods } from './methods/tasks.ts';
+import { inputMethods } from './methods/inputs.ts';
 import { fileMethods } from './methods/files.ts';
 import { handoffEvents, handoffMethods } from './methods/handoff.ts';
 import { schedulerEvents, schedulerMethods } from './methods/scheduler.ts';
@@ -19,6 +20,7 @@ export const methods = {
   ...sessionMethods,
   ...libraryMethods,
   ...taskMethods,
+  ...inputMethods,
   ...fileMethods,
   ...handoffMethods,
   ...schedulerMethods,

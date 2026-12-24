@@ -34,7 +34,7 @@ export const RpcErrorCode = {
   outcomeUnknown: -32011,
   focusChanged: -32012,
   inputFailed: -32013,
-  /** A `tasks.create` whose `clientRequestId` its computer abandoned (`tasks.abandonCreate`): it creates no task. */
+  /** A request its computer took back (`tasks.abandonCreate`, `inputs.revoke`): it has no effect any more. */
   createAbandoned: -32014,
   /** The server is backing up, restoring, updating or stopping: send the request again once it is back. */
   maintenance: -32015,
@@ -44,6 +44,18 @@ export const RpcErrorCode = {
   certificateFailed: -32017,
   /** The request names other server data than the receiver holds (a backup was restored since). Nothing was carried out. */
   dataEpochChanged: -32018,
+  /** The computer has as many unfinished uploads as it may keep: finish or release one, then send the request again. */
+  tooManyUploads: -32019,
+  /** The upload a task was to work in is no longer here: upload the folder again, then send the request again. */
+  uploadGone: -32020,
+  /** The files of a message are no longer here: upload them again, then send the request again. */
+  attachmentsGone: -32021,
+  /** The conversation is being stopped, moved or written; send the request again shortly. */
+  conversationBusy: -32022,
+  /** The server no longer keeps the snapshot of `conversations.snapshot`: read it from the start. */
+  snapshotExpired: -32023,
+  /** Another device, or another request of this one, brought the message. */
+  notYours: -32024,
 } as const;
 export type RpcErrorCode = typeof RpcErrorCode[keyof typeof RpcErrorCode];
 

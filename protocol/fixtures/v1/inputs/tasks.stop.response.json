@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":1,"result":{"ok":true,"stopped":false,"replayed":false,"now":{"seq":9,"contentRevision":23,"locationRevision":2,"dataEpoch":"00000000-0000-4000-8000-0000000000ee","pairing":{"deviceId":"device-1","pairedAt":1796860000000},"writer":"cloud","fromBackup":false,"hold":"undecided","deleted":false}}}

@@ -4,7 +4,8 @@ import type { LinkConnection, LinkEndpoint } from '@abu/link-native';
 import type { z } from 'zod';
 import { deviceByPublicKey, getDevice, recordDeviceSeen, touchDevice, type Device } from '../store/devices';
 import { getSetting } from '../store/settings';
-import { runCommand, type CommandTarget, type DeviceRequest } from '../daemon/conversationLog';
+import { Conclusion } from '../daemon/commandAnswers';
+import { runCommand, type CommandTarget, type DeviceRequest } from '../daemon/deviceCommands';
 import { fatal, StorageFailure, type Store } from '../store/store';
 import type { ServerIdentity } from '../store/identity';
 import type { EventLog, EventRecord } from './events';
@@ -53,12 +54,6 @@ export interface MethodContext {
   command?: CommandTarget;
   /** Identifies this request while a restore waits for the other requests to finish. */
   finishActivity?: () => void;
-}
-
-/** Server management (space, backups, updates, settings) answers paired desktops only. */
-export function requireDesktop({ device }: MethodContext): string {
-  if (device.type !== 'desktop') throw new RpcFailure(RpcErrorCode.invalidRequest, 'Server management requires a paired desktop');
-  return device.deviceId;
 }
 
 type Params<M extends RpcMethod> = z.output<(typeof methods)[M]['params']>;
@@ -113,15 +108,16 @@ export class MethodRouter {
 
   /**
    * A request about one conversation: `target` names the conversation, and the request's outcome is
-   * recorded as its next command (`runCommand`), which answers a repeated request. A request
-   * without a target changes no conversation and keeps an ordinary receipt.
+   * recorded as its next command (`runCommand`), which answers a repeated request. A `Conclusion`
+   * is completed with the state of the conversation each time it is answered. A request without a
+   * target changes no conversation and keeps an ordinary receipt.
    */
   registerCommand<M extends RpcMethod>(
     method: M,
     target: (params: Params<M>, context: MethodContext) => CommandTarget | undefined,
-    handler: MethodHandler<M>,
+    handler: (params: Params<M>, context: MethodContext) => Result<M> | Conclusion,
   ): void {
-    this.register(method, handler);
+    this.register(method, handler as MethodHandler<M>);
     this.targets.set(method, target);
   }
 
@@ -637,7 +633,8 @@ export class Session {
       }, finishActivity);
     }
     const invoke = () => {
-      const result = handler!(params as never, context);
+      const result: unknown = handler!(params as never, context);
+      if (result instanceof Conclusion) return result;
       return result instanceof Promise ? result.then(value => schemas.result.parse(value)) : schemas.result.parse(result);
     };
     const prepare = this.deps.router.preparation(method);
@@ -647,10 +644,10 @@ export class Session {
       if (target) {
         const { deviceId } = context.device;
         const request = { deviceId, method: method as RpcMethod, params: params as DeviceRequest['params'] };
-        result = await runCommand(this.deps.store, request, () => target(params as never, context), (command) => {
+        result = schemas.result.parse(await runCommand(this.deps.store, request, () => target(params as never, context), (command) => {
           context.command = command;
           return invoke();
-        }, () => this.deps.idempotency.run(deviceId, method, params, invoke));
+        }, () => this.deps.idempotency.run(deviceId, method, params, invoke)));
       } else result = prepare ? await this.deps.idempotency.runPrepared(context.device.deviceId, method, params, async () => {
         context.prepared = await prepare(params as never, context);
         // The device can be removed and the data replaced while the preparation waits.

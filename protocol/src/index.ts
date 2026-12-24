@@ -8,6 +8,7 @@ export * from './pairing.ts';
 export { BrowserLoginSiteSchema, MAX_SCREEN_FRAME_BYTES, ScreencastFrameHeaderSchema } from './methods/admin.ts';
 export { futureHttp } from './methods/future.ts';
 export { MAX_EXCLUDED_NAME_BYTES, MAX_SPEED_TEST_BYTES } from './methods/files.ts';
+export { conversationSnapshot, INPUT_CHUNK_BYTES, type ConversationSnapshot } from './methods/inputs.ts';
 export * from './uploadSpace.ts';
 export { handoffPayload } from './methods/handoff.ts';
 export { contextUsage, MIRROR_REQUEST_BYTES, MIRROR_CHUNK_BASE64_LENGTH, runFailureReason, type CommandKind, type CompactionOutcome } from './methods/tasks.ts';

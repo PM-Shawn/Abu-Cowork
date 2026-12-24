@@ -9,7 +9,8 @@ import { RetryableRpcFailure, RpcFailure } from '../link/rpcFailure';
 import type { MethodRouter, MethodContext } from '../link/session';
 import { DATA_EPOCH_SQL } from '../store/settings';
 import type { Store } from '../store/store';
-import type { CommandTarget } from './conversationLog';
+import type { CommandTarget } from './deviceCommands';
+import { isDeleted } from './conversationNow';
 import { requireFinishedFileOps } from './fileOps';
 import { conversationDirectory, makeDirectory } from './runState';
 import { entryTeamId } from './teams';
@@ -142,8 +143,8 @@ export function registerMirrorMethods(router: MethodRouter, store: Store, events
     // age, for as long as it stays paired: each such conversation is placed on that computer only,
     // and all of them count against its 2 GiB mirror quota.
     const restoredSincePairing = Number(store.db.prepare("SELECT updated_at FROM settings WHERE key='dataEpoch'").get()?.updated_at ?? 0) > device.pairedAt;
-    if (device.type !== 'desktop' || (!current && meta.createdAt <= device.pairedAt && !restoredSincePairing) ||
-        (current && (current.id !== id || current.location !== 'device' || current.device_id !== device.deviceId || current.deleted_at !== null))) {
+    if (device.type !== 'desktop' || isDeleted(store, id) || (!current && meta.createdAt <= device.pairedAt && !restoredSincePairing) ||
+        (current && (current.id !== id || current.location !== 'device' || current.device_id !== device.deviceId))) {
       throw new RpcFailure(RpcErrorCode.invalidParams, 'This computer cannot mirror that conversation');
     }
     const cursor = store.db.prepare('SELECT received_lines,ledger_bytes FROM conversation_mirrors WHERE conversation_id=? AND device_id=?').get(id, device.deviceId);

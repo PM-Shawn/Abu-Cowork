@@ -138,6 +138,16 @@ export const fileMethods = {
     result: ack,
   },
   /**
+   * The computer has no more use for what it uploaded with the `uploads.begin` `beginRequestId`
+   * (servers advertising `inputs`). `released`: nothing of it is used, it is removed, and the
+   * request begins no upload any more. `taken`: a task or a sent message uses it, and it stays.
+   * `busy`: it is being committed, and nothing changed.
+   */
+  'uploads.release': {
+    params: z.strictObject({ beginRequestId: clientRequestId }),
+    result: z.strictObject({ state: z.enum(['released', 'taken', 'busy']) }),
+  },
+  /**
    * `revision` counts the runs whose results the folder holds; each run that ends adds one.
    * `runId` is the last run that ended, whose reply shows what the write-back changed.
    */
@@ -167,8 +177,13 @@ export const fileMethods = {
     params: z.strictObject({ folderId: id, path: filePath.optional() }),
     result: z.strictObject({ items: z.array(folderFile) }),
   },
+  // `conversationId` and `messageId` (servers advertising `inputs`): the message the file is attached
+  // to. The conversation of a task that is still to be created is named as well.
   'cloudFolders.files.put': {
-    params: mutation({ folderId: id, ...folderFile.shape }),
+    params: mutation({ folderId: id, ...folderFile.shape, conversationId: id.optional(), messageId: id.optional() })
+      .refine(({ conversationId, messageId }) => (conversationId === undefined) === (messageId === undefined), {
+        message: 'An attachment names its conversation and its message',
+      }),
     result: uploadTransfer,
   },
   'cloudFolders.files.get': {

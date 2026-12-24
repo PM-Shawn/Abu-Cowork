@@ -5,7 +5,7 @@ import { pipeline } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
 import { expect, it } from 'vitest';
 import { createServerIdentity } from '../store/identity';
-import { runCommand } from '../daemon/conversationLog';
+import { runCommand } from '../daemon/deviceCommands';
 import { RunStateStore } from '../daemon/runState';
 import { environmentLimits } from '../env/driver';
 import { setRestoredFolderOwner } from '../env/taskFolders';

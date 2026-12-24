@@ -1,17 +1,22 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { methods, portablePathKey, RpcErrorCode, runFailureReason, type InputAttachment } from '@abu/protocol';
+import { attachmentsDigestSource, methods, portablePathKey, RpcErrorCode, runFailureReason, type InputAttachment } from '@abu/protocol';
 import type { z } from 'zod';
-import { CLOUD_ATTACHMENT_DIR, CLOUD_WORKSPACE, isAttachmentName, messageWithAttachments } from '@/core/cloud/attachments';
+import { CLOUD_ATTACHMENT_DIR, CLOUD_WORKSPACE, firstMessageFiles, isAttachmentName, messageWithAttachments } from '@/core/cloud/attachments';
 import { requestDigest } from '../link/idempotency';
 import type { MethodRouter, SessionRegistry } from '../link/session';
 import { RetryableRpcFailure, RpcFailure } from '../link/rpcFailure';
 import { DATA_EPOCH_SQL } from '../store/settings';
 import type { Store } from '../store/store';
 import { environmentId, isReservedEnvironmentId, type Workspace } from '../env/driver';
-import { recordedCommand } from './conversationLog';
+import { Conclusion } from './commandAnswers';
+import { isRevokedRequest, recordedCommand } from './conversationLog';
+import { commandAnswer, refusalCodeOf } from './deviceCommands';
+import { confirmPlace, conversationNow, isDeleted } from './conversationNow';
 import { inFolder } from './heldFolder';
+import { digestOfInput, requireNotRevoked } from './inputs';
+import { keepMessageFiles, leavingMessageFiles } from './messageFiles';
 import { normalizeObjective } from '@/core/goal/goalTransitions';
 import { readConversationGoal } from './goals';
 import { readImageEdit, recordImageEdit } from './imageEdits';
@@ -37,12 +42,14 @@ export function rejectReservedConversationId(id: string): void {
 
 /**
  * An SQL condition on a row of `uploads`: the computer that began the upload gave it up
- * (`uploads.abort`, recorded in `abandoned_uploads`). Its files stay while a backup in progress
- * reads them, or until the first upload sweep of data a restore put in place; no request uses it
- * meanwhile.
+ * (`uploads.abort`, recorded in `abandoned_uploads`, or `uploads.release`, in `released_uploads`).
+ * Its files stay while a backup in progress reads them, or until the first upload sweep of data a
+ * restore put in place; no request uses it meanwhile.
  */
-export const GIVEN_UP_UPLOAD = `EXISTS (SELECT 1 FROM abandoned_uploads a
-  WHERE a.device_id = uploads.device_id AND a.upload_id = uploads.id)`;
+export const GIVEN_UP_UPLOAD = `(EXISTS (SELECT 1 FROM abandoned_uploads a
+  WHERE a.device_id = uploads.device_id AND a.upload_id = uploads.id)
+  OR EXISTS (SELECT 1 FROM released_uploads r
+  WHERE r.device_id = uploads.device_id AND r.begin_request_id = uploads.client_request_id))`;
 
 /**
  * Gives the folder `uploadId` that `deviceId` committed to the conversation `conversationId`, for
@@ -142,13 +149,70 @@ function titleOf(message: string): string {
   return [...line].slice(0, 60).join('');
 }
 
+/** The ids a computer gave a task and its first message, and what its files hold (servers advertising `inputs`). */
+interface NamedTask { conversationId: string; messageId: string; attachmentsDigest: string }
+
+function namedTask({ conversationId, messageId, attachmentsDigest }: CreateParams): NamedTask | undefined {
+  return conversationId === undefined || messageId === undefined || attachmentsDigest === undefined
+    ? undefined : { conversationId, messageId, attachmentsDigest };
+}
+
+function sameDigest(a: string, b: string): boolean {
+  return a.toLowerCase() === b.toLowerCase();
+}
+
+function attachmentsGone(message: string): RpcFailure {
+  return new RetryableRpcFailure(RpcErrorCode.attachmentsGone, message);
+}
+
 export function createTasks(store: Store, runs: () => RunService, sessions?: SessionRegistry) {
+  /** Refuses to make a task under ids that are taken, were deleted or whose message the computer took back. */
+  function requireNewTask(deviceId: string, { conversationId, messageId }: NamedTask): void {
+    requireNotRevoked(store, deviceId, conversationId, messageId);
+    if (isDeleted(store, conversationId)) throw new RpcFailure(RpcErrorCode.notFound, 'The conversation was deleted');
+    if (store.db.prepare('SELECT 1 FROM conversations WHERE id = ? UNION ALL SELECT 1 FROM commands WHERE conversation_id = ?')
+      .get(conversationId, conversationId)) {
+      throw new RetryableRpcFailure(RpcErrorCode.requestConflict, 'The conversation id is already used');
+    }
+  }
+
+  /** The files of the first message, checked against what the computer says it sent. */
+  function firstAttachments(params: CreateParams, task: NamedTask): InputAttachment[] {
+    const { workspace } = params;
+    if (workspace.kind === 'cloudFolder') {
+      const files = putAttachments(store, workspace.cloudFolderId, task);
+      if (!sameDigest(digestOfAttachments(files), task.attachmentsDigest)) throw attachmentsGone('The files of the message are not here');
+      return files;
+    }
+    const files = workspace.kind === 'upload'
+      ? firstMessageFiles(store.db.prepare('SELECT kind, path, size, sha256 FROM file_manifests WHERE workspace_id = ?')
+        .all(workspace.uploadId) as Array<{ kind: string; path: string; size: number; sha256: string }>)
+        .map(({ name, size, sha256 }) => ({ name, size, sha256 }))
+      : [];
+    if (!sameDigest(digestOfAttachments(files), task.attachmentsDigest)) {
+      throw new RpcFailure(RpcErrorCode.invalidParams, 'The attachments are not those of the uploaded folder');
+    }
+    return files;
+  }
+
   function workspaceFor(deviceId: string, conversationId: string, workspace: CreateParams['workspace']): { kind: WorkspaceKind; id: string } {
     if (workspace.kind === 'upload') {
-      if (takeUpload(store, deviceId, workspace.uploadId, conversationId)) return { kind: 'upload', id: workspace.uploadId };
-      const upload = store.db.prepare(`SELECT device_id, state FROM uploads WHERE id = ? AND NOT ${GIVEN_UP_UPLOAD}`).get(workspace.uploadId) as
+      const { uploadId, manifestDigest } = workspace;
+      if (takeUpload(store, deviceId, uploadId, conversationId)) {
+        if (manifestDigest !== undefined) {
+          const { manifest_digest: held } = store.db.prepare('SELECT manifest_digest FROM uploads WHERE id = ?').get(uploadId) as { manifest_digest: string };
+          if (!sameDigest(held, manifestDigest)) throw new RpcFailure(RpcErrorCode.invalidParams, 'The uploaded folder is another one');
+        }
+        return { kind: 'upload', id: uploadId };
+      }
+      const upload = store.db.prepare(`SELECT device_id, state FROM uploads WHERE id = ? AND NOT ${GIVEN_UP_UPLOAD}`).get(uploadId) as
         { device_id: string; state: string } | undefined;
-      if (!upload || upload.device_id !== deviceId) throw new RpcFailure(RpcErrorCode.notFound, 'Upload not found');
+      const own = upload?.device_id === deviceId;
+      // The computer that names the folder by its digest uploads it again.
+      if (manifestDigest !== undefined && (!own || upload.state === 'committed')) {
+        throw new RetryableRpcFailure(RpcErrorCode.uploadGone, 'The uploaded folder is not here any more');
+      }
+      if (!own) throw new RpcFailure(RpcErrorCode.notFound, 'Upload not found');
       if (upload.state !== 'committed') throw new RetryableRpcFailure(RpcErrorCode.invalidParams, 'The upload is not committed');
       throw new RpcFailure(RpcErrorCode.invalidParams, 'The upload already belongs to a task');
     }
@@ -188,9 +252,10 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
       }
     },
 
-    /** The conversation a `tasks.create` is about: the one it made before, else a new one. */
-    conversationOfCreate(deviceId: string, requestId: string): string {
-      const row = store.db.prepare('SELECT conversation_id FROM task_create_requests WHERE device_id = ? AND request_id = ?').get(deviceId, requestId);
+    /** The conversation a `tasks.create` is about: the one it names or made before, else a new one. */
+    conversationOfCreate(deviceId: string, { clientRequestId, conversationId }: Pick<CreateParams, 'clientRequestId' | 'conversationId'>): string {
+      if (conversationId !== undefined) return conversationId;
+      const row = store.db.prepare('SELECT conversation_id FROM task_create_requests WHERE device_id = ? AND request_id = ?').get(deviceId, clientRequestId);
       return row ? String(row.conversation_id) : randomUUID();
     },
 
@@ -205,6 +270,8 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
       return store.transaction(() => {
         const made = createdBefore(deviceId, params, digest);
         if (made) return made;
+        const task = namedTask(params);
+        if (task) requireNewTask(deviceId, task);
         if (params.origin.deviceId !== deviceId) throw new RpcFailure(RpcErrorCode.invalidParams, 'A task starts from the computer that sends it');
         if (params.goal && !normalizeObjective(params.goal.objective)) {
           throw new RpcFailure(RpcErrorCode.invalidParams, 'The goal objective cannot be empty');
@@ -212,6 +279,7 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
         if (params.teamId !== undefined) requireTeam(store, params.teamId);
         rejectReservedConversationId(conversationId);
         const workspace = workspaceFor(deviceId, conversationId, params.workspace);
+        const attachments = task && firstAttachments(params, task);
         const now = store.now();
         store.db.prepare(`INSERT INTO conversations (id, title, location, location_epoch, origin_device_id, origin_path, workspace_kind, workspace_id,
           permission_mode, model, team_id, status, created_at, updated_at)
@@ -221,12 +289,17 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
         store.db.prepare('INSERT INTO task_create_requests (device_id, request_id, digest, conversation_id, created_at) VALUES (?, ?, ?, ?, ?)')
           .run(deviceId, params.clientRequestId, digest, conversationId, now);
         if (params.goal) {
-          const set = runs().goals.setGoal(conversationId, { objective: params.goal.objective });
+          const set = runs().goals.setGoal(conversationId, { objective: params.goal.objective, goalId: params.goal.goalId });
           if (!set.ok) throw new RpcFailure(RpcErrorCode.invalidParams, `The goal could not be set: ${set.error}`);
         }
         const runId = runs().enqueue({ conversationId, source: 'user', message: params.message, hidden: false, createdByDeviceId: deviceId,
           goalId: params.goal && readConversationGoal(store, conversationId)?.state.id,
+          ...(task && { queuedInput: { id: task.messageId, timestamp: now }, attachments }),
           broughtBy: { deviceId, requestId: params.clientRequestId, kind: 'create' } });
+        if (task) {
+          if (workspace.kind === 'cloudFolder') keepMessageFiles(store, conversationId, task.messageId);
+          return new Conclusion({ messageId: task.messageId });
+        }
         const queuePosition = runs().queuePositionAfterCommit(runId);
         const goal = params.goal ? readConversationGoal(store, conversationId) ?? undefined : undefined;
         return { conversationId, ...(queuePosition === undefined ? {} : { queuePosition }), ...(goal ? { goal } : {}) };
@@ -235,6 +308,9 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
 
     send(deviceId: string, params: SendParams) {
       rejectReservedConversationId(params.conversationId);
+      const { record } = params;
+      const messageId = record?.messageId ?? params.clientRequestId;
+      requireNotRevoked(store, deviceId, params.conversationId, messageId);
       const conversation = store.db.prepare(
         "SELECT permission_mode, model, workspace_kind, workspace_id FROM conversations WHERE id = ? AND location = 'cloud' AND deleted_at IS NULL",
       ).get(params.conversationId) as {
@@ -248,32 +324,37 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
       const id = conversation.workspace_id ?? params.conversationId;
       const workspace: ConversationWorkspace = { kind, id, root: workspaceDirectory(store.dataDir, kind, id) };
       // The task reads the message as it reads the first one: the words, then where each attachment is.
-      const attachments = sendAttachments(store, workspace, params.clientRequestId, params.attachments ?? []);
+      const attachments = sendAttachments(store, workspace, messageId, params.attachments ?? [], record !== undefined);
+      const files = attachmentRecords(store, workspace, attachments);
+      if (record && !(sameDigest(record.digest, digestOfInput(params.message, files))
+        && attachmentsDigestSource(record.attachments) === attachmentsDigestSource(files) && record.body?.content === params.message)) {
+        throw new RpcFailure(RpcErrorCode.invalidParams, 'The record is not of this message');
+      }
       // A conversation a computer gave back to the cloud has no run settings: it takes those a new task gets.
       const needs = { permissionMode: !conversation.permission_mode, model: !conversation.model };
       const defaults = needs.permissionMode || needs.model ? runs().defaultRunSettings(needs) : undefined;
-      const edit = params.imageEdit && readImageEdit(params.conversationId, params.clientRequestId, params.imageEdit, attachments);
+      const edit = params.imageEdit && readImageEdit(params.conversationId, messageId, params.imageEdit, attachments);
       // The pictures of an edit belong to the edit, so the message does not name them.
       const message = messageWithAttachments(params.message, attachments.filter((path) => !edit?.files.has(path)).map((path) => `${CLOUD_WORKSPACE}/${path}`));
       if (edit) recordImageEdit(store, edit.request);
-      const files = attachmentRecords(store, workspace, attachments);
       const prepare = () => {
         // The message is written under the current number: a place a restored backup brought back is no longer taken back.
         store.db.prepare(`UPDATE conversations SET location_epoch=${DATA_EPOCH_SQL},permission_mode=COALESCE(permission_mode,?),model=COALESCE(model,?) WHERE id=?`)
           .run(defaults?.permissionMode ?? null, defaults?.model ?? null, params.conversationId);
       };
-      const queued = runs().queueFollowUp(params.conversationId, {
-        id: params.clientRequestId, text: message, content: params.message, attachments: files, timestamp: store.now(), deviceId,
-      }, !attachments.length && isSteerableText(message), prepare);
-      if (!queued) runs().enqueue({ conversationId: params.conversationId, source: 'user', message, hidden: false, createdByDeviceId: deviceId,
-        content: params.message, attachments: files, broughtBy: { deviceId, requestId: params.clientRequestId, kind: 'send' },
-        queuedInput: { id: params.clientRequestId, timestamp: store.now() } }, prepare);
-      // The message folder is named by a message now, and stays with the conversation.
-      if (attachments.length > 0) {
-        store.db.prepare('UPDATE attachment_messages SET sent_at = ? WHERE conversation_id = ? AND message_id = ?')
-          .run(store.now(), params.conversationId, params.clientRequestId);
-      }
-      return { ok: true as const };
+      const timestamp = record?.body?.timestamp ?? store.now();
+      const input = {
+        content: params.message, attachments: files, origin: record?.origin, seenFact: params.seenFact,
+        broughtBy: { deviceId, requestId: params.clientRequestId, kind: 'send' as const },
+      };
+      const queued = runs().queueFollowUp(params.conversationId, { ...input, id: messageId, text: message, timestamp },
+        !attachments.length && isSteerableText(message), prepare);
+      if (!queued) runs().enqueue({ ...input, conversationId: params.conversationId, source: 'user', message, hidden: false, createdByDeviceId: deviceId,
+        queuedInput: { id: messageId, timestamp } }, prepare);
+      if (attachments.length > 0) keepMessageFiles(store, params.conversationId, messageId);
+      if (!record) return { ok: true as const };
+      confirmPlace(store, params.conversationId);
+      return new Conclusion({ ok: true, messageId });
     },
 
     /** `/compact`: a run of the conversation that summarizes it. Refused while the conversation has a run or queued messages. */
@@ -290,11 +371,20 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
       }) };
     },
 
-    /** `commands.result`: the outcome of a request the device sent itself. */
-    commandResult(deviceId: string, requestId: string): z.input<(typeof methods)['commands.result']['result']> {
+    /** `commands.result`: the outcome of a request the device sent itself, with the state of the conversation `asked` when it names one. */
+    commandResult(deviceId: string, requestId: string, asked?: string): z.input<(typeof methods)['commands.result']['result']> {
       const command = recordedCommand(store, deviceId, requestId);
-      if (!command) return { known: false };
+      if (!command) {
+        return asked === undefined ? { known: false }
+          : { known: false, revoked: isRevokedRequest(store, deviceId, requestId), now: conversationNow(store, deviceId, asked) };
+      }
       const { kind, conversationId, seq, outcome } = command;
+      if (asked !== undefined) {
+        const answered = { known: true as const, kind, seq, now: conversationNow(store, deviceId, conversationId) };
+        const refusalCode = refusalCodeOf(outcome);
+        if ('refusal' in outcome || refusalCode !== undefined) return { ...answered, outcome: 'refused', refusalCode: refusalCode! };
+        return { ...answered, outcome: 'accepted', result: commandAnswer(store, deviceId, { kind, conversationId, outcome }, true) as z.core.util.JSONType };
+      }
       const recorded = { known: true as const, kind, conversationId, seq };
       return 'refusal' in outcome ? { ...recorded, refusal: outcome.refusal } : { ...recorded, result: outcome.result as z.core.util.JSONType };
     },
@@ -386,13 +476,13 @@ export type Tasks = ReturnType<typeof createTasks>;
 export function registerTaskMethods(router: MethodRouter, tasks: Tasks): void {
   router.guard('tasks.create', ({ clientRequestId }, { deviceId }) => tasks.requireNotAbandoned(deviceId, clientRequestId));
   router.registerCommand('tasks.create',
-    ({ clientRequestId }, { device }) => ({ conversationId: tasks.conversationOfCreate(device.deviceId, clientRequestId), kind: 'create' }),
+    (params, { device }) => ({ conversationId: tasks.conversationOfCreate(device.deviceId, params), kind: 'create' }),
     (params, context) => tasks.create(context.device.deviceId, params, context.command?.conversationId));
   router.registerCommand('tasks.send', ({ conversationId }) => ({ conversationId, kind: 'send' }),
     (params, context) => tasks.send(context.device.deviceId, params));
   router.registerCommand('tasks.compact', ({ conversationId }) => ({ conversationId, kind: 'compact' }),
     (params, context) => tasks.compact(context.device.deviceId, params));
-  router.register('commands.result', ({ requestId }, { device }) => tasks.commandResult(device.deviceId, requestId));
+  router.register('commands.result', ({ requestId, conversationId }, { device }) => tasks.commandResult(device.deviceId, requestId, conversationId));
   router.register('conversations.list', ({ deletedSince }) => ({ items: tasks.list(), ...tasks.deleted(deletedSince) }));
 }
 
@@ -401,10 +491,14 @@ export function registerTaskMethods(router: MethodRouter, tasks: Tasks): void {
  * `.abu-attachments/<messageId>/`, uploaded to the end (a committed upload or a published cloud
  * folder file), and on disk a file with no other link. Refused with -32602 otherwise; an
  * attachment that has not finished uploading is refused without keeping the answer for the
- * message id, so the same request succeeds once the upload is done.
+ * message id, so the same request succeeds once the upload is done. With `sentAgain` every file
+ * that is not there is refused with `attachmentsGone`: the computer uploads the files again.
  */
-function sendAttachments(store: Store, workspace: ConversationWorkspace, messageId: string, paths: readonly string[]): string[] {
+function sendAttachments(store: Store, workspace: ConversationWorkspace, messageId: string, paths: readonly string[], sentAgain: boolean): string[] {
   if (paths.length === 0) return [];
+  const missing = (message: string) => (sentAgain ? attachmentsGone(message) : new RpcFailure(RpcErrorCode.invalidParams, message));
+  const unfinished = (path: string) => (sentAgain ? attachmentsGone(`Attachment is not here: ${path}`)
+    : new RetryableRpcFailure(RpcErrorCode.invalidParams, `Attachment has not finished uploading: ${path}`));
   const normalized: string[] = [];
   const names: string[] = [];
   const seen = new Set<string>();
@@ -425,38 +519,45 @@ function sendAttachments(store: Store, workspace: ConversationWorkspace, message
     const publishing = store.db.prepare("SELECT 1 FROM cloud_folder_puts WHERE folder_id = ? AND path = ? AND state = 'publishing'");
     const published = store.db.prepare("SELECT 1 FROM cloud_folder_puts WHERE folder_id = ? AND path = ? AND state = 'published'");
     for (const path of normalized) {
-      if (publishing.get(workspace.id, path) || !published.get(workspace.id, path)) {
-        throw new RetryableRpcFailure(RpcErrorCode.invalidParams, `Attachment has not finished uploading: ${path}`);
-      }
+      if (publishing.get(workspace.id, path) || !published.get(workspace.id, path)) throw unfinished(path);
     }
   } else {
     const committed = store.db.prepare("SELECT 1 FROM file_manifests WHERE workspace_id = ? AND path = ? AND kind = 'file'");
-    for (const path of normalized) {
-      if (!committed.get(workspace.id, path)) {
-        throw new RetryableRpcFailure(RpcErrorCode.invalidParams, `Attachment has not finished uploading: ${path}`);
-      }
-    }
+    for (const path of normalized) if (!committed.get(workspace.id, path)) throw unfinished(path);
   }
-
-  inFolder(workspace.root, [CLOUD_ATTACHMENT_DIR, messageId], () => {
-    const entries = readdirSync('.');
-    for (let index = 0; index < names.length; index++) {
-      const name = names[index];
-      const path = normalized[index];
-      const matched = entries.filter((entry) => nameKey(entry) === name);
-      if (matched.length !== 1) throw new RpcFailure(RpcErrorCode.invalidParams, `Attachment not found: ${path}`);
-      const stat = lstatSync(matched[0], { throwIfNoEntry: false });
-      if (!stat || !stat.isFile() || stat.nlink !== 1) {
-        throw new RpcFailure(RpcErrorCode.invalidParams, `Attachment is not a regular file: ${path}`);
-      }
-    }
-  }, {
-    unavailable: () => {
-      throw new RpcFailure(RpcErrorCode.invalidParams, 'Attachment folder not found');
-    },
-  });
-
+  requireAttachmentFiles(workspace.root, messageId, names, missing);
   return normalized;
+}
+
+/** Checks that the files `names` are in the message's folder below `root`, each a file with no other link; `missing` is thrown otherwise. */
+function requireAttachmentFiles(root: string, messageId: string, names: readonly string[], missing: (message: string) => RpcFailure): void {
+  inFolder(root, [CLOUD_ATTACHMENT_DIR, messageId], () => {
+    const entries = readdirSync('.');
+    for (const name of names) {
+      const matched = entries.filter((entry) => nameKey(entry) === name);
+      if (matched.length !== 1) throw missing(`Attachment not found: ${name}`);
+      const stat = lstatSync(matched[0], { throwIfNoEntry: false });
+      if (!stat || !stat.isFile() || stat.nlink !== 1) throw missing(`Attachment is not a regular file: ${name}`);
+    }
+  }, { unavailable: () => { throw missing('Attachment folder not found'); } });
+}
+
+/** The files a computer put into a cloud folder for the first message of a task it is about to create, by name. */
+function putAttachments(store: Store, folderId: string, { conversationId, messageId }: NamedTask): InputAttachment[] {
+  const rows = store.db.prepare(`SELECT path, size, sha256 FROM cloud_folder_puts WHERE folder_id = ? AND conversation_id = ? AND message_id = ?
+    AND state = 'published' ORDER BY rowid`).all(folderId, conversationId, messageId) as Array<{ path: string; size: number; sha256: string }>;
+  // A file put twice under one name is the later one.
+  const files = new Map(rows.map(({ path, size, sha256 }) => [path.split('/')[2], { size, sha256 }]));
+  const attachments = [...files].map(([name, file]) => ({ name, ...file })).sort((a, b) => (a.name < b.name ? -1 : 1));
+  if (attachments.length > 0) {
+    if (leavingMessageFiles(store, conversationId, messageId)) throw attachmentsGone('The files of the message are being removed');
+    requireAttachmentFiles(workspaceDirectory(store.dataDir, 'cloudFolder', folderId), messageId, attachments.map(({ name }) => name), attachmentsGone);
+  }
+  return attachments;
+}
+
+function digestOfAttachments(attachments: readonly InputAttachment[]): string {
+  return createHash('sha256').update(attachmentsDigestSource(attachments)).digest('hex');
 }
 
 /** The files of a message, as its input records them. `paths` comes from `sendAttachments`. */

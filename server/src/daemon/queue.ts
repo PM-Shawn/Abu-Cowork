@@ -86,6 +86,11 @@ export function ending(store: Store, id: string): boolean {
   return Boolean(store.db.prepare('SELECT 1 FROM settings WHERE key=?').get(endPrefix + id));
 }
 
+/** The conversation's run was told to stop and has not ended. */
+export function isStoppingWork(store: Store, id: string): boolean {
+  return Boolean(store.db.prepare("SELECT 1 FROM runs WHERE conversation_id=? AND state='running' AND stop_at_step_boundary=1").get(id));
+}
+
 /** Only the tasks.create position estimate projects its own publication past commit. */
 export function nextRuns(
   store: Store, slots: number, freshOnly: boolean, projectedRun?: string, inspecting?: ReadonlySet<string>,

@@ -97,7 +97,7 @@ export const handoffMethods = {
     result: z.strictObject({ conversationId: id }),
   },
   'remote.task.send': { params: mutation({ conversationId: id, message: z.string().min(1) }), result: ack },
-  'remote.task.stop': { params: taskMethods['tasks.stop'].params, result: ack },
+  'remote.task.stop': { params: conversationMutation, result: ack },
   'remote.approval.decide': { params: taskMethods['approvals.decide'].params.extend({ conversationId: id }), result: ack },
   'remote.handoff': { params: conversationMutation, result: ack },
 };

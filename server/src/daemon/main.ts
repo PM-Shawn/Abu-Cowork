@@ -35,7 +35,9 @@ import { createResults, registerResultMethods } from './results';
 import { registerMirrorMethods } from './mirrors';
 import { registerHandoffMethods } from './handoff';
 import { applyFileOps } from './fileOps';
+import { registerInputMethods } from './inputMethods';
 import { registerRemoteMethods } from './remote';
+import { registerSnapshotMethod } from './snapshot';
 import { createUploads, registerUploadMethods, type Uploads } from './uploads';
 import { createTasks, markWriteBackPending, registerTaskMethods } from './workspaces';
 import { registerTodoMethods } from './todoProposals';
@@ -62,7 +64,8 @@ import { runMaintenance } from './maintenance';
 import { reportUpdateHealth } from '../update/check';
 import { UpdateManager } from '../update/manager';
 import { registerBackupOperations } from '../backup/operations';
-import { requireDesktop, type MethodContext } from '../link/session';
+import { requireDesktop } from '../link/requireDesktop';
+import type { MethodContext } from '../link/session';
 
 export const DEFAULT_DATA_DIR = '/var/lib/abu';
 // `/run/abu` belongs to abu-envctl (root, mode 1770), so the daemon keeps its own directory.
@@ -250,6 +253,8 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
       const service = startedRunService(() => runs);
       resumeHandoffs = registerHandoffMethods(started.router, store, service, started.events, async (id) => (await results.changes(id)).changes);
       registerRunMethods(started.router, () => runs);
+      registerInputMethods(started.router, store, () => runs);
+      registerSnapshotMethod(started.router, store, () => runs);
       registerTaskMethods(started.router, createTasks(store, service, started.registry));
       registerTodoMethods(started.router, store);
       for (const method of ['devices.remove', 'devices.removeOthers', 'devices.signOut'] as const) {

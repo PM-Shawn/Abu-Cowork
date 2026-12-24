@@ -20,7 +20,7 @@ const startFile = z.strictObject({
   connectors: z.array(z.string().min(1)).optional(),
   message: startFields.message.unwrap(),
   hidden: z.boolean(),
-  queuedInput: methods['tasks.stop'].result.shape.queuedInputs.unwrap().element.pick({ id: true, timestamp: true }).optional(),
+  queuedInput: methods['tasks.stop'].result.options[0].shape.queuedInputs.unwrap().element.pick({ id: true, timestamp: true }).optional(),
   goal: startFields.goal,
   compaction: startFields.compaction,
   /** The team as it was when the run first started; every attempt works with it. */

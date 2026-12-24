@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":1,"method":"inputs.attachments.get","params":{"conversationId":"conversation-1","handoffId":"","messageId":"message-1","offset":0}}

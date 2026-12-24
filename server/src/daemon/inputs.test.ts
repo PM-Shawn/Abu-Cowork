@@ -244,7 +244,7 @@ it('hands the person\'s open messages to the computer and ends its own', () => {
   add('uncertain', { mayHaveRun: true });
   add('hidden', { hidden: true, source: 'handoff' });
   holdAfter(store, 'a', 'failure');
-  handInputs(store, 'a', 'desk', new Set(['saved']));
+  handInputs(store, 'a', 'desk', 'move-1', new Set(['saved']));
   expect(openInputs(store, 'a')).toEqual([]);
   expect(['saved', 'open', 'uncertain', 'hidden'].map(id => [row(id).state, row(id).holder])).toEqual([
     ['ended', null], ['handed', 'desk'], ['handed', 'desk'], ['ended', null],

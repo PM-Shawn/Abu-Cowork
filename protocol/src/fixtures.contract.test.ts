@@ -40,6 +40,8 @@ describe('protocol fixtures', () => {
     expect(RpcErrorCode.nameTakenBySpelling).toBe(-32016);
     expect(RpcErrorCode.certificateFailed).toBe(-32017);
     expect(RpcErrorCode.dataEpochChanged).toBe(-32018);
+    expect(RpcErrorCode).toMatchObject({ tooManyUploads: -32019, uploadGone: -32020, attachmentsGone: -32021,
+      conversationBusy: -32022, snapshotExpired: -32023, notYours: -32024 });
     expect(Object.keys(fixtures).length).toBeGreaterThan(0);
   });
 
@@ -106,7 +108,7 @@ describe('protocol compatibility', () => {
 
   it('accepts mutually compatible versions', () => {
     expect(checkCompatibility(v1, { ...v1, protocolVersion: 2 })).toBe('ok');
-    expect(new Set(CAPABILITIES).size).toBe(22);
+    expect(new Set(CAPABILITIES).size).toBe(23);
     expect(CAPABILITIES).toContain('liveOutput');
   });
 

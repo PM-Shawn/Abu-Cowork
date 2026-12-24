@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { INPUT_FACTS, inputDigestSource, RpcErrorCode, type InputAttachment, type InputFact } from '@abu/protocol';
+import { INPUT_FACTS, inputDigestSource, rootOf, RpcErrorCode, type InputAttachment, type InputFact, type InputIdentity } from '@abu/protocol';
 import { RpcFailure } from '../link/rpcFailure';
 import type { Store } from '../store/store';
 import { readConversationGoal } from './goals';
@@ -33,8 +33,6 @@ interface InputBody {
   start?: InputStart;
 }
 
-interface Origin { conversationId: string; messageId: string }
-
 export interface InputRow {
   conversation_id: string;
   message_id: string;
@@ -51,7 +49,10 @@ export interface InputRow {
   position: number;
   state: InputState;
   steer_run_id: string | null;
+  /** The computer it was handed to, by which move, and when that computer said it has it. */
   holder: string | null;
+  handoff_id: string | null;
+  received_at: number | null;
   run_id: string | null;
   brought_by: string | null;
   /** How often its run has been prepared again, when the next time is, and why preparing it failed last. */
@@ -81,6 +82,9 @@ export interface NewInput {
   steerRunId?: string;
   /** It may have run in this conversation before it came here. */
   mayHaveRun?: boolean;
+  /** The messages it was made from, the earliest first, and what the person was shown about them. */
+  origin?: readonly InputIdentity[];
+  seenFact?: InputFact;
 }
 
 const OPEN = "('queued', 'waiting', 'preparing', 'running')";
@@ -100,6 +104,14 @@ export function inputBody(row: InputRow): InputBody {
 export function inputText(row: InputRow): string {
   const { content, text } = inputBody(row);
   return text ?? content;
+}
+
+export function inputOrigin(row: InputRow): InputIdentity[] {
+  return JSON.parse(row.origin) as InputIdentity[];
+}
+
+export function digestOfInput(content: string, attachments: readonly InputAttachment[]): string {
+  return createHash('sha256').update(inputDigestSource(content, attachments)).digest('hex');
 }
 
 export function inputSender(row: InputRow): BroughtBy | undefined {
@@ -137,26 +149,30 @@ function currentSeq({ db }: Pick<Store, 'db'>, conversationId: string): number {
   return head?.seq ?? 0;
 }
 
-type Changes = Partial<Pick<InputRow, 'body' | 'fact' | 'ran_in' | 'position' | 'state' | 'steer_run_id' | 'holder' | 'run_id' | 'brought_by'> & Preparation>;
+type Handover = Pick<InputRow, 'holder' | 'handoff_id' | 'received_at'>;
+const HERE: Handover = { holder: null, handoff_id: null, received_at: null };
+
+type Changes = Partial<Pick<InputRow, 'body' | 'fact' | 'ran_in' | 'position' | 'state' | 'steer_run_id' | 'run_id' | 'brought_by'> & Handover & Preparation>;
 
 function update(store: Pick<Store, 'db'>, row: InputRow, changes: Changes): void {
   const next = { ...row, ...changes };
-  store.db.prepare(`UPDATE inputs SET body = ?, fact = ?, ran_in = ?, position = ?, state = ?, steer_run_id = ?, holder = ?, run_id = ?,
-    brought_by = ?, prep_attempt = ?, prep_retry_at = ?, prep_reason = ?, state_seq = ? WHERE conversation_id = ? AND message_id = ?`).run(
-    next.body, next.fact, next.ran_in, next.position, next.state, next.steer_run_id, next.holder, next.run_id, next.brought_by,
-    next.prep_attempt, next.prep_retry_at, next.prep_reason, currentSeq(store, row.conversation_id), row.conversation_id, row.message_id);
+  store.db.prepare(`UPDATE inputs SET body = ?, fact = ?, ran_in = ?, position = ?, state = ?, steer_run_id = ?, holder = ?, handoff_id = ?,
+    received_at = ?, run_id = ?, brought_by = ?, prep_attempt = ?, prep_retry_at = ?, prep_reason = ?, state_seq = ?
+    WHERE conversation_id = ? AND message_id = ?`).run(
+    next.body, next.fact, next.ran_in, next.position, next.state, next.steer_run_id, next.holder, next.handoff_id, next.received_at, next.run_id,
+    next.brought_by, next.prep_attempt, next.prep_retry_at, next.prep_reason, currentSeq(store, row.conversation_id), row.conversation_id, row.message_id);
 }
 
 function lastPosition(store: Pick<Store, 'db'>, conversationId: string): number {
   return Number(store.db.prepare('SELECT COALESCE(MAX(position), 0) AS last FROM inputs WHERE conversation_id = ?').get(conversationId)!.last);
 }
 
-function insert(store: Pick<Store, 'db'>, row: Omit<InputRow, 'seen_fact' | 'holder' | 'run_id' | keyof Preparation>): void {
+function insert(store: Pick<Store, 'db'>, row: Omit<InputRow, 'holder' | 'handoff_id' | 'received_at' | 'run_id' | keyof Preparation>): void {
   const seq = currentSeq(store, row.conversation_id);
-  store.db.prepare(`INSERT INTO inputs (conversation_id, message_id, origin, source, hidden, goal_id, digest, body, attachments, fact, ran_in, position,
-    state, steer_run_id, brought_by, source_seq, state_seq) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
-    row.conversation_id, row.message_id, row.origin, row.source, row.hidden, row.goal_id, row.digest, row.body, row.attachments, row.fact, row.ran_in,
-    row.position, row.state, row.steer_run_id, row.brought_by, seq, seq);
+  store.db.prepare(`INSERT INTO inputs (conversation_id, message_id, origin, source, hidden, goal_id, digest, body, attachments, fact, seen_fact, ran_in,
+    position, state, steer_run_id, brought_by, source_seq, state_seq) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+    row.conversation_id, row.message_id, row.origin, row.source, row.hidden, row.goal_id, row.digest, row.body, row.attachments, row.fact,
+    row.seen_fact, row.ran_in, row.position, row.state, row.steer_run_id, row.brought_by, seq, seq);
 }
 
 /**
@@ -177,12 +193,12 @@ export function addInput(store: Pick<Store, 'db'>, conversationId: string, input
     steer_run_id: input.steerRunId ?? null,
   };
   if (earlier) {
-    update(store, earlier, { ...place, ...PREPARED, holder: null, run_id: null, brought_by: input.broughtBy ? JSON.stringify(input.broughtBy) : earlier.brought_by });
+    update(store, earlier, { ...place, ...PREPARED, ...HERE, run_id: null, brought_by: input.broughtBy ? JSON.stringify(input.broughtBy) : earlier.brought_by });
     return;
   }
   insert(store, {
-    conversation_id: conversationId, message_id: messageId, origin: '[]', source: input.source, hidden: Number(input.hidden),
-    goal_id: input.goalId ?? null, digest: createHash('sha256').update(inputDigestSource(content, attachments)).digest('hex'),
+    conversation_id: conversationId, message_id: messageId, origin: JSON.stringify(input.origin ?? []), source: input.source, hidden: Number(input.hidden),
+    goal_id: input.goalId ?? null, digest: digestOfInput(content, attachments), seen_fact: input.seenFact ?? null,
     attachments: JSON.stringify(attachments), brought_by: input.broughtBy ? JSON.stringify(input.broughtBy) : null, ...place,
   });
 }
@@ -193,14 +209,36 @@ export function endInput(store: Pick<Store, 'db'>, row: InputRow, finished = fal
     prep_retry_at: null });
 }
 
-/** The person sends an input again that may have run: a new input takes its place in the queue. */
-export function resendInput(store: Pick<Store, 'db'>, row: InputRow, messageId: string): void {
-  const origin = JSON.parse(row.origin) as Origin[];
+/**
+ * The person sends an input again that may have run, and knows it: a new input takes its place in
+ * the queue. With `last` it goes to the end, brought by the request that says so.
+ */
+export function resendInput(store: Pick<Store, 'db'>, row: InputRow, messageId: string, last?: { broughtBy: BroughtBy }): void {
+  if (findInput(store, row.conversation_id, messageId)) throw new RpcFailure(RpcErrorCode.invalidParams, 'Duplicate input');
   insert(store, {
-    ...row, message_id: messageId, origin: JSON.stringify([...origin, { conversationId: row.conversation_id, messageId: row.message_id }]),
-    fact: 'never', ran_in: null, state: 'queued', steer_run_id: null,
+    ...row, message_id: messageId, origin: JSON.stringify([...inputOrigin(row), { conversationId: row.conversation_id, messageId: row.message_id }]),
+    fact: 'never', seen_fact: 'mayHaveRun', ran_in: null, state: 'queued', steer_run_id: null,
+    ...(last && { position: lastPosition(store, row.conversation_id) + 1, brought_by: JSON.stringify(last.broughtBy) }),
   });
   endInput(store, row);
+}
+
+/** The person sends an input that never ran: it goes to the end of the queue. */
+export function sendInput(store: Pick<Store, 'db'>, row: InputRow): void {
+  if (row.state !== 'waiting' || row.fact !== 'never') throw new Error(`The input ${row.message_id} is ${row.state} and ${row.fact}`);
+  update(store, row, { state: 'queued', run_id: null, position: lastPosition(store, row.conversation_id) + 1, ...PREPARED });
+}
+
+/**
+ * The computer the input was handed to has it, with what it knows of it: whether it may have run,
+ * and whether it is done with it. It can say so again when it knows more.
+ */
+export function receiveInput(store: Pick<Store, 'db' | 'now'>, row: InputRow, { fact, ranIn }: { fact: InputFact; ranIn?: string }, ended: boolean): void {
+  if (row.state !== 'handed' && (row.state !== 'ended' || row.received_at === null)) throw new Error(`The input ${row.message_id} is ${row.state}`);
+  update(store, row, {
+    ...(INPUT_FACTS.indexOf(fact) > INPUT_FACTS.indexOf(row.fact) && advance(row, fact, ranIn!)), received_at: row.received_at ?? store.now(),
+    ...(ended && { state: 'ended' }), body: null,
+  });
 }
 
 /** Every input that waits for the person and never ran goes back to its place in the queue. */
@@ -247,9 +285,22 @@ export function returnPrepared(store: Pick<Store, 'db'>, runId: string): void {
   if (row?.state === 'preparing') update(store, row, { state: 'queued' });
 }
 
+/** Where a message made from the same first one may have run, other than `row` itself. */
+function ranElsewhere(store: Pick<Store, 'db'>, row: InputRow): string | undefined {
+  const origin = inputOrigin(row);
+  // The person was told what happened to the message this one was made from.
+  if (!origin.length || row.seen_fact !== null) return undefined;
+  const root = rootOf({ conversationId: row.conversation_id, messageId: row.message_id, origin });
+  const other = store.db.prepare(`SELECT ran_in FROM inputs WHERE fact != 'never' AND NOT (conversation_id = ? AND message_id = ?)
+    AND ((conversation_id = ? AND message_id = ?) OR (json_extract(origin, '$[0].conversationId') = ? AND json_extract(origin, '$[0].messageId') = ?))
+    ORDER BY rowid LIMIT 1`).get(row.conversation_id, row.message_id, root.conversationId, root.messageId, root.conversationId, root.messageId);
+  return other && String(other.ran_in);
+}
+
 /**
  * The worker is about to get the input, which may have run from here on; a run that goes on has it
- * already. False when the input is not this run's to start any more.
+ * already. False when the input is not this run's to start any more. A message made from one that
+ * may have run elsewhere meanwhile, which the person was not told, waits for them.
  */
 export function grantInput(store: Pick<Store, 'db'>, runId: string): boolean {
   const row = inputOfRun(store, runId);
@@ -257,6 +308,12 @@ export function grantInput(store: Pick<Store, 'db'>, runId: string): boolean {
   if (row.run_id !== runId) return false;
   if (row.state === 'running') return true;
   if (row.state !== 'preparing' || row.fact !== 'never') return false;
+  const ranIn = ranElsewhere(store, row);
+  if (ranIn !== undefined) {
+    update(store, row, { ...advance(row, 'mayHaveRun', ranIn), state: 'waiting', run_id: null, ...PREPARED });
+    holdAfter(store, row.conversation_id, 'failure');
+    return false;
+  }
   update(store, row, { ...advance(row, 'mayHaveRun', row.conversation_id), state: 'running', ...PREPARED });
   return true;
 }
@@ -362,13 +419,40 @@ export function endInputs(store: Pick<Store, 'db'>, conversationId: string): voi
   setHold(store, conversationId, 'none');
 }
 
-/** The conversation went to a computer with the person's open messages. The server's own inputs stay behind. */
-export function handInputs(store: Pick<Store, 'db'>, conversationId: string, deviceId: string, saved: ReadonlySet<string>): void {
+/** The conversation went to a computer with the person's open messages, by the move `handoffId`. The server's own inputs stay behind. */
+export function handInputs(store: Pick<Store, 'db'>, conversationId: string, deviceId: string, handoffId: string, saved: ReadonlySet<string>): void {
   for (const row of openInputs(store, conversationId)) {
     if (row.hidden || row.source !== 'user' || isSaved(row, saved)) endInput(store, row, isSaved(row, saved));
-    else update(store, row, { state: 'handed', holder: deviceId, steer_run_id: null });
+    else update(store, row, { state: 'handed', holder: deviceId, handoff_id: handoffId, steer_run_id: null });
   }
   holdAfter(store, conversationId, 'moved');
+}
+
+// ── Taken back ───────────────────────────────────────────────────────────
+
+/** A message its device took back, and the request that brought or was to bring it. */
+export interface Revocation {
+  deviceId: string;
+  conversationId: string;
+  messageId: string;
+  sourceKind: BroughtBy['kind'];
+  sourceRequestId: string;
+  mode: 'ifNotCommitted' | 'always';
+}
+
+export function recordRevocation(store: Pick<Store, 'db' | 'now'>, { deviceId, conversationId, messageId, sourceKind, sourceRequestId, mode }: Revocation): void {
+  store.db.prepare(`INSERT INTO revocations (device_id, conversation_id, message_id, source_kind, source_request_id, mode, revoked_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?)`).run(deviceId, conversationId, messageId, sourceKind, sourceRequestId, mode, store.now());
+}
+
+export function isRevoked(store: Pick<Store, 'db'>, deviceId: string, conversationId: string, messageId: string): boolean {
+  return store.db.prepare('SELECT 1 FROM revocations WHERE device_id = ? AND conversation_id = ? AND message_id = ?')
+    .get(deviceId, conversationId, messageId) !== undefined;
+}
+
+/** Refuses a message the device took back: a request or a file of it that arrives late has no effect. */
+export function requireNotRevoked(store: Pick<Store, 'db'>, deviceId: string, conversationId: string, messageId: string): void {
+  if (isRevoked(store, deviceId, conversationId, messageId)) throw new RpcFailure(RpcErrorCode.createAbandoned, 'The device took this message back');
 }
 
 // ── Hold ─────────────────────────────────────────────────────────────────
@@ -407,7 +491,8 @@ export function nextHold(hold: Hold, action: HoldAction, has: { undecided: boole
 export function holdAfter(store: Pick<Store, 'db'>, conversationId: string, action: HoldAction): void {
   const rows = openInputs(store, conversationId);
   const unfinished = () => {
-    if (rows.some(isPending)) return true;
+    // A message whose run is still getting ready goes back to its place once that has stopped.
+    if (rows.some(row => isPending(row) || (row.state !== 'running' && !row.hidden))) return true;
     const goal = readConversationGoal(store as Store, conversationId);
     return goal !== null && goal.state.phase !== 'complete';
   };

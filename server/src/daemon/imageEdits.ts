@@ -55,6 +55,12 @@ export function recordImageEdit(store: Store, request: ImageEditRequest): void {
     .run(request.conversationId, request.id, JSON.stringify(request));
 }
 
+/** The message `from` is sent again as `to`: the edit it carries is one of its own, with the same pictures. */
+export function resendImageEdit(store: Store, conversationId: string, from: string, to: string): void {
+  const request = imageEditOf(store, conversationId, from);
+  if (request) recordImageEdit(store, { ...request, id: to, messageId: to });
+}
+
 /** The image edit the message `messageId` of the conversation carries. */
 export function imageEditOf(store: Store, conversationId: string, messageId: string): ImageEditRequest | undefined {
   const row = store.db.prepare('SELECT request FROM image_edits WHERE conversation_id = ? AND request_id = ?')

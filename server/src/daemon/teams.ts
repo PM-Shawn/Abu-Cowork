@@ -1,5 +1,6 @@
 import { RpcErrorCode, teamDefinition, type TeamDefinition } from '@abu/protocol';
-import { requireDesktop, type MethodRouter } from '../link/session';
+import { requireDesktop } from '../link/requireDesktop';
+import type { MethodRouter } from '../link/session';
 import { RetryableRpcFailure } from '../link/rpcFailure';
 import type { Store } from '../store/store';
 

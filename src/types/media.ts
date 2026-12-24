@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { CLOUD_ATTACHMENT_DIR, CLOUD_WORKSPACE } from '../core/cloud/workspacePaths.ts';
 
 const identifier = z.string().min(1).max(512);
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
@@ -117,10 +118,16 @@ export function imageEditFileName(kind: ImageEditAttachment['kind']): string {
   return `image-edit-${kind}.png`;
 }
 
-/** Whether the server carries out this edit: its pictures are the attachments of the message, in a folder named after the edit. */
+/**
+ * Whether the server carries out this edit. Its pictures are the attachments of its message: on this
+ * computer in a folder named after the edit, and in the task's folder also in that of the message it
+ * was sent again from.
+ */
 export function isCloudImageEdit(request: Pick<ImageEditRequest, 'id' | 'attachmentRefs'>): boolean {
-  return request.attachmentRefs.every(({ kind, fileRef }) =>
-    fileRef.originalPath.replace(/\\/g, '/').endsWith(`/${request.id}/${imageEditFileName(kind)}`));
+  return request.attachmentRefs.every(({ kind, fileRef }) => {
+    const path = fileRef.originalPath.replace(/\\/g, '/');
+    return path.startsWith(`${CLOUD_WORKSPACE}/${CLOUD_ATTACHMENT_DIR}/`) || path.endsWith(`/${request.id}/${imageEditFileName(kind)}`);
+  });
 }
 
 export type ImageAspectRatio = '1:1' | '3:4' | '4:3' | '9:16' | '16:9';

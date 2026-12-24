@@ -7,10 +7,9 @@
  */
 
 import { portablePathKey } from '../../../protocol/src/index.ts';
+import { CLOUD_ATTACHMENT_DIR, CLOUD_WORKSPACE } from './workspacePaths.ts';
 
-export const CLOUD_ATTACHMENT_DIR = '.abu-attachments';
-/** Where the task environment mounts the folder it works in. */
-export const CLOUD_WORKSPACE = '/workspace';
+export { CLOUD_ATTACHMENT_DIR, CLOUD_WORKSPACE };
 
 /** A file of this computer sent with the task under `name` in the attachment folder. */
 export interface CloudAttachment {
@@ -85,6 +84,14 @@ export function planCloudAttachments(
     named.push(`${CLOUD_WORKSPACE}/${attachmentFolder(group)}/${name}`);
   }
   return { staged, paths: named };
+}
+
+/** The files of a task's first message among those of the folder sent with it, in the order both sides list them. */
+export function firstMessageFiles<File extends { kind: string; path: string }>(files: readonly File[]): (File & { name: string })[] {
+  const prefix = `${CLOUD_ATTACHMENT_DIR}/`;
+  return files.filter(({ kind, path }) => kind === 'file' && path.startsWith(prefix) && isAttachmentName(path.slice(prefix.length)))
+    .map((file) => ({ ...file, name: file.path.slice(prefix.length) }))
+    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 }
 
 /** The message the task gets: the person's words, then one line naming each attachment. */

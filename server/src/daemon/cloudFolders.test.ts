@@ -10,6 +10,8 @@ import { TransferRegistry, TRANSFER_TTL_MS } from '../link/transfers';
 import { testStore } from '../testing/fixtures';
 import { withBackupOperation } from '../backup/operation';
 import { createCloudFolders, registerCloudFolderMethods, type CloudFolders } from './cloudFolders';
+import { recordRevocation } from './inputs';
+import { releaseMessageFiles } from './messageFiles';
 import { bulkDownload, bulkUpload, memoryBulk, openFileSession, type FileSession, type MemoryBulk } from './testing/fileServer';
 
 const sha = (bytes: Uint8Array | string) => createHash('sha256').update(bytes).digest('hex');
@@ -80,6 +82,55 @@ describe('cloud folders', () => {
     await call('cloudFolders.delete', { folderId, clientRequestId: randomUUID() });
     expect((await call('cloudFolders.list', {})).items).toEqual([]);
     expect(existsSync(root)).toBe(false);
+  });
+
+  describe('the files of a message', () => {
+    const offerFor = (folderId: string, messageId: string, more: Record<string, unknown> = {}, bytes = Buffer.from('photo')) => call('cloudFolders.files.put', {
+      folderId, path: `.abu-attachments/${messageId}/photo.png`, size: bytes.length, sha256: sha(bytes), mtime: MTIME, executable: false,
+      conversationId: 'task', messageId, clientRequestId: randomUUID(), ...more,
+    });
+    const photo = (folderId: string, messageId: string) => join(fixture.store.dataDir, 'cloud-folders', folderId, '.abu-attachments', messageId, 'photo.png');
+    const recorded = () => fixture.store.db.prepare('SELECT conversation_id, message_id, sent_at FROM attachment_messages ORDER BY rowid').all();
+    const takeBack = (messageId: string) => recordRevocation(fixture.store, {
+      deviceId: session.device.deviceId, conversationId: 'task', messageId, sourceKind: 'send', sourceRequestId: randomUUID(), mode: 'always',
+    });
+
+    it('are recorded with the message, before its task exists as well, and go with it when it is taken back', async () => {
+      const folderId = await create('Work');
+      expect(await bulkUpload(bulk, await offerFor(folderId, 'one'), Buffer.from('photo'))).toEqual({ ok: true });
+      expect(recorded()).toEqual([{ conversation_id: 'task', message_id: 'one', sent_at: null }]);
+      releaseMessageFiles(fixture.store, 'task', 'one');
+      expect(existsSync(photo(folderId, 'one'))).toBe(false);
+      expect(recorded()).toEqual([]);
+      expect(fixture.store.db.prepare('SELECT count(*) AS n FROM cloud_folder_puts').get()).toEqual({ n: 0 });
+      // The same message can bring them again.
+      expect(await bulkUpload(bulk, await offerFor(folderId, 'one'), Buffer.from('photo'))).toEqual({ ok: true });
+      expect(existsSync(photo(folderId, 'one'))).toBe(true);
+    });
+
+    it('are refused for another message, another folder than the conversation works in, and a deleted conversation', async () => {
+      const folderId = await create('Work');
+      const other = await create('Other');
+      await expect(offerFor(folderId, 'one', { path: '.abu-attachments/two/photo.png' })).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+      await expect(offerFor(folderId, 'one', { path: 'photo.png' })).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+      fixture.store.db.prepare(`INSERT INTO conversations(id,title,location,workspace_kind,workspace_id,status,permission_mode,created_at,updated_at)
+        VALUES('task','Task','cloud','cloudFolder',?,'finished','standard',1,1)`).run(folderId);
+      await expect(offerFor(other, 'one')).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+      expect(await offerFor(folderId, 'one')).toHaveProperty('transferId');
+      fixture.store.db.prepare("UPDATE conversations SET deleted_at=1 WHERE id='task'").run();
+      await expect(offerFor(folderId, 'two')).rejects.toMatchObject({ code: RpcErrorCode.notFound });
+      expect(recorded()).toEqual([]);
+    });
+
+    it('stay out when the message is taken back before they were offered or while their bytes are on the way', async () => {
+      const folderId = await create('Work');
+      const offer = await offerFor(folderId, 'one');
+      takeBack('one');
+      expect(await bulkUpload(bulk, offer, Buffer.from('photo'))).toMatchObject({ ok: false, reason: 'refused', error: { code: RpcErrorCode.createAbandoned } });
+      await expect(offerFor(folderId, 'one')).rejects.toMatchObject({ code: RpcErrorCode.createAbandoned });
+      expect(existsSync(photo(folderId, 'one'))).toBe(false);
+      expect(recorded()).toEqual([]);
+    });
   });
 
   it('keeps the files of a folder deleted while a backup is generated until the backup ended', async () => {

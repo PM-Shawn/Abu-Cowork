@@ -37,7 +37,9 @@ it('tells an edit of the server from one this computer carries out', () => {
   expect(isCloudImageEdit(cloud)).toBe(true);
   expect(isCloudImageEdit(kept)).toBe(true);
   expect(isCloudImageEdit(local)).toBe(false);
-  expect(isCloudImageEdit({ ...cloud, id: 'edit-9' })).toBe(false);
+  // One the server sent again under a new id reads the pictures of the first.
+  expect(isCloudImageEdit({ ...cloud, id: 'edit-9' })).toBe(true);
+  expect(isCloudImageEdit({ ...kept, id: 'edit-9' })).toBe(false);
   expect(localImageEdit(message(cloud))).toBeUndefined();
   expect(localImageEdit(message(local))).toBe(local);
   expect(localImageEdit(message(local, { inheritedFromBranch: true }))).toBeUndefined();

@@ -461,8 +461,11 @@ export class ServerGoals {
     if (!current?.armed || current.goalId !== expected.goalId || current.armedRevision !== expected.armedRevision
       || current.retry?.at !== expected.retry?.at || current.retry?.attempt !== expected.retry?.attempt
       || !this.inCloud(id) || this.host.isMoving(id) || this.host.hasActiveRun(id)) return;
+    // A run whose message the person took back before it started says nothing about the goal.
     const last = this.store.db.prepare(`SELECT goal_id,goal_revision,stop_at_step_boundary,started_at FROM runs
-      WHERE conversation_id=? AND compaction IS NULL ORDER BY rowid DESC LIMIT 1`).get(id);
+      WHERE conversation_id=? AND compaction IS NULL AND NOT EXISTS (SELECT 1 FROM inputs
+        WHERE conversation_id=runs.conversation_id AND message_id=runs.input_id AND state='ended' AND fact='never')
+      ORDER BY rowid DESC LIMIT 1`).get(id);
     const stopped = Boolean(last?.stop_at_step_boundary && last.goal_id === current.goalId
       && (current.armedRevision === undefined || Number(last.goal_revision) >= current.armedRevision));
     const goal = readGoal(this.store, id);
@@ -540,7 +543,7 @@ export class ServerGoals {
    * unfinished one only when it is the one the person agreed to replace. The new goal is armed;
    * the caller sends the objective as the first message.
    */
-  setGoal(conversationId: string, input: { objective: string; maxRounds?: number; replacesGoalId?: string }): GoalTransitionResult {
+  setGoal(conversationId: string, input: { goalId?: string; objective: string; maxRounds?: number; replacesGoalId?: string }): GoalTransitionResult {
     const conversation = this.reader.getConversation(conversationId);
     if (conversation && !isGoalEligibleConversation(conversation)) {
       throw new RpcFailure(RpcErrorCode.invalidParams, 'Goal mode is not available in automated conversations');
@@ -553,7 +556,7 @@ export class ServerGoals {
       const cleared = clearConversationGoal(conversationId, goalRef(current));
       if (!cleared.ok) return cleared;
     }
-    return createConversationGoal(conversationId, { objective: input.objective, maxRounds: input.maxRounds, by: 'person' });
+    return createConversationGoal(conversationId, { id: input.goalId, objective: input.objective, maxRounds: input.maxRounds, by: 'person' });
   }
 
   /** `goals.edit`, as `/goal edit <objective>`: the objective changes; the round in progress goes on. */

@@ -18,6 +18,7 @@ import { bulkUpload as send, memoryBulk, openFileSession, type FileSession, type
 import { IDEMPOTENCY_TTL_MS, pruneRequestResults } from '../link/idempotency';
 import { MethodRouter } from '../link/session';
 import { createCloudFolders, registerCloudFolderMethods } from './cloudFolders';
+import { keepMessageFiles } from './messageFiles';
 import { CHUNK_BYTES, createUploads, IDLE_SWEEP_MS, registerUploadMethods, RESERVED_BYTES, UPLOAD_IDLE_MS } from './uploads';
 import type { RunService } from './runs';
 import { createTasks, registerTaskMethods } from './workspaces';
@@ -316,7 +317,7 @@ describe('uploads', () => {
     const extra = [fileEntry('one-more.txt', bytes)];
     const started = [await begin([fileEntry('0.txt', bytes)], requestId)];
     for (let index = 1; index < 10; index++) started.push(await begin([fileEntry(`${index}.txt`, bytes)]));
-    await expect(begin(extra, extraId)).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+    await expect(begin(extra, extraId)).rejects.toMatchObject({ code: RpcErrorCode.tooManyUploads });
     expect(cached(extraId)).toBeUndefined();
     // An upload asked for again is no new one, and another computer has its own count.
     expect(await begin([fileEntry('0.txt', bytes)], requestId)).toEqual(started[0]);
@@ -328,7 +329,7 @@ describe('uploads', () => {
     // A folder that became a task's leaves room for another.
     await uploadAll(started[0].uploadId, [{ bytes }], started[0].missing);
     await commit(started[0].uploadId);
-    await expect(begin(extra, extraId)).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+    await expect(begin(extra, extraId)).rejects.toMatchObject({ code: RpcErrorCode.tooManyUploads });
     fixture.store.db.prepare("UPDATE uploads SET target_id = 'task' WHERE id = ?").run(started[0].uploadId);
     expect(await begin(extra, extraId)).toMatchObject({ missing: [sha(bytes)] });
   });
@@ -875,7 +876,7 @@ describe('uploads', () => {
       const bytes = Buffer.from('x');
       const started = [];
       for (let index = 0; index < 10; index++) started.push(await beginInto('conv-abort', randomUUID(), bytes));
-      await expect(beginInto('conv-abort', randomUUID(), bytes)).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+      await expect(beginInto('conv-abort', randomUUID(), bytes)).rejects.toMatchObject({ code: RpcErrorCode.tooManyUploads });
       expect(await send(bulk, await put(started[0].uploadId, sha(bytes)), bytes)).toEqual({ ok: true });
 
       for (const { uploadId } of started) expect(await abort(uploadId)).toEqual({ ok: true });
@@ -936,6 +937,90 @@ describe('uploads', () => {
       expect(manifestPaths('ws-kept')).toEqual([`.abu-attachments/${group}/photo.png`]);
     });
 
+    describe('uploads.release', () => {
+      const release = (beginRequestId: string, client: FileSession['client'] = session.client) => client.call('uploads.release', { beginRequestId });
+      const messageFolder = (group: string) => join(workspace('ws-release'), '.abu-attachments', group);
+      const beginMessage = (group: string, bytes: Buffer, clientRequestId: string) => session.client.call('uploads.begin', {
+        conversationId: 'conv-release', files: [fileEntry(`.abu-attachments/${group}/photo.png`, bytes)], clientRequestId,
+      });
+      beforeEach(() => {
+        insertConversation('conv-release', 'upload', 'ws-release');
+        mkdirSync(workspace('ws-release'), { recursive: true });
+      });
+
+      it('gives up an upload for good, also one whose request arrives later', async () => {
+        const bytes = Buffer.from('photo');
+        const [begun, later] = [randomUUID(), randomUUID()];
+        const { uploadId } = await begin([fileEntry('notes.txt', bytes)], begun);
+        const other = await openFileSession(fixture.store, { router: session.router, name: 'other' });
+        try {
+          expect(await release(begun, other.client)).toEqual({ state: 'released' });
+        } finally { await other.close(); }
+        expect(uploadIds()).toEqual([uploadId]);
+        expect(await release(begun)).toEqual({ state: 'released' });
+        expect(await release(later)).toEqual({ state: 'released' });
+        expect(uploadIds()).toEqual([]);
+        fixture.clock.advance(IDEMPOTENCY_TTL_MS + 1);
+        pruneRequestResults(fixture.store);
+        for (const id of [begun, later]) {
+          await expect(begin([fileEntry('notes.txt', bytes)], id)).rejects.toMatchObject({ code: RpcErrorCode.alreadyHandled });
+        }
+        expect(uploadIds()).toEqual([]);
+      });
+
+      it('removes the files of a message that was never sent, and leaves those of one that was', async () => {
+        const bytes = Buffer.from('photo');
+        const [unsent, sent] = [randomUUID(), randomUUID()];
+        const requests = new Map([[unsent, randomUUID()], [sent, randomUUID()]]);
+        for (const [group, request] of requests) {
+          const answer = await beginMessage(group, bytes, request);
+          if ('noSpace' in answer) throw new Error('Expected space');
+          await uploadAll(answer.uploadId, [{ bytes }], answer.missing);
+          await commit(answer.uploadId);
+          expect(existsSync(join(messageFolder(group), 'photo.png'))).toBe(true);
+        }
+        keepMessageFiles(fixture.store, 'conv-release', sent);
+        expect(await release(requests.get(sent)!)).toEqual({ state: 'taken' });
+        expect(await release(requests.get(unsent)!)).toEqual({ state: 'released' });
+        expect(existsSync(messageFolder(unsent))).toBe(false);
+        expect(manifestPaths('ws-release')).toEqual([`.abu-attachments/${sent}/photo.png`]);
+        expect(readFileSync(join(messageFolder(sent), 'photo.png'), 'utf8')).toBe('photo');
+        // Asked again, it has the same answer.
+        expect(await release(requests.get(unsent)!)).toEqual({ state: 'released' });
+      });
+
+      it('changes nothing while the upload is being committed', async () => {
+        const bytes = Buffer.from('photo');
+        const [group, request] = [randomUUID(), randomUUID()];
+        const answer = await beginMessage(group, bytes, request);
+        if ('noSpace' in answer) throw new Error('Expected space');
+        await uploadAll(answer.uploadId, [{ bytes }], answer.missing);
+        const assembling = uploads.assemble(session.device.deviceId, answer.uploadId);
+        expect(await release(request)).toEqual({ state: 'busy' });
+        uploads.commit(answer.uploadId, await assembling, (work) => work());
+        expect(existsSync(join(messageFolder(group), 'photo.png'))).toBe(true);
+        expect(await release(request)).toEqual({ state: 'released' });
+        expect(existsSync(messageFolder(group))).toBe(false);
+      });
+
+      it('keeps the files a running backup may still read, and removes them after it', async () => {
+        const bytes = Buffer.from('photo');
+        const [group, request] = [randomUUID(), randomUUID()];
+        const answer = await beginMessage(group, bytes, request);
+        if ('noSpace' in answer) throw new Error('Expected space');
+        await uploadAll(answer.uploadId, [{ bytes }], answer.missing);
+        await commit(answer.uploadId);
+        await withBackupOperation(fixture.store, async () => {
+          expect(await release(request)).toEqual({ state: 'released' });
+          expect(existsSync(join(messageFolder(group), 'photo.png'))).toBe(true);
+        });
+        // The next upload sweeps what was given up during the backup.
+        await begin([fileEntry('other.txt', bytes)]);
+        expect(existsSync(messageFolder(group))).toBe(false);
+        expect(manifestPaths('ws-release')).toEqual([]);
+      });
+    });
+
     it('frees the places of uploads into a conversation that was deleted or went back to a computer', async () => {
       insertConversation('conv-deleted', 'empty', 'conv-deleted');
       insertConversation('conv-moved', 'empty', 'conv-moved');
@@ -945,7 +1030,7 @@ describe('uploads', () => {
       const deleted = [];
       for (let index = 0; index < 5; index++) deleted.push(await beginInto('conv-deleted', randomUUID(), bytes));
       for (let index = 0; index < 5; index++) await beginInto('conv-moved', randomUUID(), bytes);
-      await expect(begin([fileEntry('new.txt', bytes)])).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+      await expect(begin([fileEntry('new.txt', bytes)])).rejects.toMatchObject({ code: RpcErrorCode.tooManyUploads });
 
       fixture.store.db.prepare('UPDATE conversations SET deleted_at = 1 WHERE id = ?').run('conv-deleted');
       fixture.store.db.prepare("UPDATE conversations SET location = 'device' WHERE id = ?").run('conv-moved');

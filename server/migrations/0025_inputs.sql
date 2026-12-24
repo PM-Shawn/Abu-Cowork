@@ -55,5 +55,6 @@ CREATE TABLE released_uploads (      -- Releases by the request that began the u
 );
 
 ALTER TABLE uploads ADD COLUMN manifest_digest TEXT;
+ALTER TABLE attachment_messages ADD COLUMN upload_id TEXT;
 ALTER TABLE cloud_folder_puts ADD COLUMN conversation_id TEXT;
 ALTER TABLE cloud_folder_puts ADD COLUMN message_id TEXT;

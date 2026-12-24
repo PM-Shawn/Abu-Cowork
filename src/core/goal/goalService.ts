@@ -73,11 +73,11 @@ function arm(conversationId: string, goal: GoalState, now: number, by: GoalArmed
 
 export function createConversationGoal(
   conversationId: string,
-  input: { objective: string; maxRounds?: number; now?: number; by: GoalArmedBy },
+  input: { id?: string; objective: string; maxRounds?: number; now?: number; by: GoalArmedBy },
 ): GoalTransitionResult {
   const now = input.now ?? Date.now();
   const result = commit(conversationId, createGoal(getGoal(conversationId), {
-    id: generateGoalId(),
+    id: input.id ?? generateGoalId(),
     objective: input.objective,
     maxRounds: clampMaxRounds(input.maxRounds, GOAL_DEFAULT_MAX_ROUNDS),
     now,

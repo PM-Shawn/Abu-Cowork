@@ -3,7 +3,8 @@ import { RpcErrorCode, type CommandKind } from '@abu/protocol';
 import { RetryableRpcFailure, RpcFailure } from '../link/rpcFailure';
 import { testStore } from '../testing/fixtures';
 import { newRequestId } from '../testing/linkFixture';
-import { appendEvent, recordedCommand, runCommand, type CommandTarget } from './conversationLog';
+import { appendEvent, recordedCommand } from './conversationLog';
+import { runCommand, type CommandTarget } from './deviceCommands';
 
 // Every change of a conversation is one numbered command. A device's request is carried out once,
 // and its repeats get the outcome it had.

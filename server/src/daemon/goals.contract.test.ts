@@ -43,8 +43,9 @@ import { DATA_EPOCH_SQL, setSetting } from '../store/settings';
 import { testStore } from '../testing/fixtures';
 import { newRequestId } from '../testing/linkFixture';
 import * as adminSocket from './adminSocket';
+import { locationRevision } from './conversationNow';
 import { readConversationGoal } from './goals';
-import { locationRevision, pendingHandoff, registerHandoffMethods } from './handoff';
+import { pendingHandoff, registerHandoffMethods } from './handoff';
 import { startDaemon } from './main';
 import { endInputs } from './inputs';
 import { createMigration } from './migration';
@@ -3887,16 +3888,31 @@ it.each(['stop', 'restart'])('commits the error and retry decision together befo
   expect(workers).toHaveLength(1);
 });
 
-it.each(['aborted', 'error'])('settles %s during handoff and stays idle on cancellation', async reason => {
+it('settles a failed run during handoff and stays idle on cancellation', async () => {
   const workers = observeWorkers();
   const { conversationId } = await createGoalTask(f);
   await advance();
-  if (reason === 'aborted') await stopTask(conversationId);
   const cancel = await moveBack(conversationId);
-  await settle(workers[0], reason);
+  await settle(workers[0], 'error');
   await advance();
   expect.soft(activation(conversationId)).toEqual({ armed: 0, next_retry_at: null });
-  if (reason === 'aborted') expect.soft(getGoal(conversationId)?.phase).toBe('paused');
+  await cancel();
+  await advance();
+  expect(workers).toHaveLength(1);
+});
+
+it('moves a stopped conversation once its run has ended, and stays idle on cancellation', async () => {
+  const workers = observeWorkers();
+  const { conversationId } = await createGoalTask(f);
+  await advance();
+  await stopTask(conversationId);
+  await expect(moveBack(conversationId)).rejects.toMatchObject({ code: RpcErrorCode.conversationBusy });
+  expect(pendingHandoff(f.store, conversationId)).toBeUndefined();
+  await settle(workers[0], 'aborted');
+  await advance();
+  const cancel = await moveBack(conversationId);
+  expect.soft(activation(conversationId)).toEqual({ armed: 0, next_retry_at: null });
+  expect.soft(getGoal(conversationId)?.phase).toBe('paused');
   await cancel();
   await advance();
   expect(workers).toHaveLength(1);

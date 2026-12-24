@@ -3,6 +3,8 @@ import {
   acknowledgeConversationPersistence, flushTokenBuffer, getConversationPersistenceRevision,
   useChatStore, waitForConversationPersistence,
 } from '@/stores/chatStore';
+import { persistComposerDrafts } from '@/stores/composerDraftStore';
+import { saveEdits } from '@/core/cloud/messageEdits';
 import * as storage from '@/core/session/conversationStorage';
 import { getI18n } from '@/i18n';
 
@@ -22,6 +24,9 @@ export async function prepareConversationExit(onCancel: (cancel: () => void) => 
   const barrier = acquireAgentDispatchBarrier();
   onCancel(() => { controller.abort(); barrier.release(); });
   const [result] = await Promise.allSettled([(async () => {
+    // What the message fields hold, the last words typed included.
+    persistComposerDrafts();
+    await saveEdits();
     await barrier.wait();
     controller.signal.throwIfAborted();
     for (const conversation of Object.values(useChatStore.getState().conversations)) {

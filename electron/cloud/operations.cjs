@@ -62,6 +62,19 @@ function createOperations(db, now, files) {
     }
   }
 
+  const offers = () => db.prepare('SELECT body FROM local_offers ORDER BY rowid').all().map(row => rules.localOffer.parse(JSON.parse(row.body)));
+
+  function keepOffer(value) {
+    const offer = rules.localOffer.parse(plain(value));
+    db.prepare('INSERT INTO local_offers (op_id, body) VALUES (?, ?)').run(offer.opId, JSON.stringify(offer));
+  }
+
+  function saveOffer(value) {
+    const offer = rules.localOffer.parse(plain(value));
+    db.prepare('UPDATE local_offers SET body = ? WHERE op_id = ?').run(JSON.stringify(offer), offer.opId);
+    return offer;
+  }
+
   /** Lets the server drop what `op` uploaded; the next upload of `op` waits for the answer. */
   const release = op => open([rules.releaseOf(op, randomUUID())], op.opId);
 
@@ -126,9 +139,26 @@ function createOperations(db, now, files) {
       const op = list().find(record => record.opId === opId);
       return op?.upload ? files.get('upload', rules.filesKey(op)) : null;
     },
-    'operations.offers': () => db.prepare('SELECT body FROM local_offers ORDER BY rowid').all()
-      .map(row => rules.localOffer.parse(JSON.parse(row.body))),
+    'operations.offers': () => offers(),
     'operations.closeOffer': ({ opId }) => db.prepare('DELETE FROM local_offers WHERE op_id = ?').run(opId).changes > 0,
+    'operations.keepOffer': ({ offer }) => { keepOffer(offer); },
+    'operations.editOffer': ({ opId, messageId, draft }) => transaction(() => {
+      const all = offers();
+      const offer = all.find(item => item.opId === opId);
+      if (!offer) return null;
+      const { conversationId } = offer.task;
+      if (draft && draft.task.conversationId !== conversationId) throw new Error('The draft is of another conversation');
+      for (const { editing, ...other } of all) if (editing && other.opId !== opId && other.task.conversationId === conversationId) saveOffer(other);
+      if (draft) keepOffer(draft);
+      return saveOffer({ ...offer, messageId, aside: true, editing: true });
+    }),
+    'operations.saveOffer': ({ opId, task }) => transaction(() => {
+      const offer = offers().find(item => item.opId === opId);
+      if (!offer) return false;
+      if (task.conversationId !== offer.task.conversationId) throw new Error('The message is of another conversation');
+      saveOffer({ ...offer, task: { ...task, record: offer.task.record } });
+      return true;
+    }),
     'operations.finish': ({ opId, version, open: following, offer }) => transaction(() => {
       const all = list();
       const op = all.find(record => record.opId === opId);
@@ -137,7 +167,7 @@ function createOperations(db, now, files) {
       if (offer) {
         const message = end.ended.find(record => record.local);
         if (!message) throw new Error('No message ends with the record');
-        db.prepare('INSERT INTO local_offers (op_id, body) VALUES (?, ?)').run(message.opId, JSON.stringify(rules.localOffer.parse(plain(rules.offerOf(message)))));
+        keepOffer(rules.offerOf(message));
       }
       for (const record of end.ended) {
         db.prepare('DELETE FROM operations WHERE op_id = ?').run(record.opId);

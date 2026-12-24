@@ -109,9 +109,11 @@ export interface CloudMessage {
   /** Its record in the main process, and the offer made of it. */
   opId: string;
   messageId: string;
-  /** The conversation of the server it is for. */
-  origin: { line: DataLine; conversationId: string };
+  /** The conversation of the server it is for; one that was only written on this computer may have none. */
+  origin?: { line: DataLine; conversationId: string };
   task: LocalTask;
+  /** It has been in the message field, or was put aside from there. */
+  aside?: true;
   /**
    * `returning`: the person took it back and the server has not said yet whether it has it.
    * `accepted`: the server has it. `offered`: the cloud does not run it, and it waits for the person.

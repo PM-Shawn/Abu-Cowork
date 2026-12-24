@@ -122,8 +122,14 @@ export const localOffer = z.strictObject({
   opId: z.uuidv4(), messageId: id, task: localTask,
   /** The conversation of the server a later message was for; the message of a new task has none. */
   origin: z.strictObject({ line, conversationId: id }).optional(),
+  /** It has been in the message field, so no conversation shows it in its place. */
+  aside: z.literal(true).optional(),
+  /** The message field of its conversation holds it now; one message of a conversation at most. */
+  editing: z.literal(true).optional(),
 });
 export type LocalOffer = z.infer<typeof localOffer>;
+/** Whether it is the message of a new task, which stands in its conversation. */
+export const isTaskOffer = ({ origin, aside }: LocalOffer): boolean => origin === undefined && !aside;
 
 export const operation = z.strictObject({
   opId: z.uuidv4(),
@@ -189,6 +195,17 @@ export const operationRequests = {
   'operations.finish': step.extend({ open: z.array(newOperation).optional(), offer: z.boolean().optional() }),
   'operations.offers': z.strictObject({}),
   'operations.closeOffer': z.strictObject({ opId: z.uuidv4() }),
+  /** Keeps a message the person has not sent. */
+  'operations.keepOffer': z.strictObject({ offer: localOffer.extend({ aside: z.literal(true) }).omit({ editing: true }) }),
+  /**
+   * The message field takes the offer. `messageId` is the one the edited message goes out under;
+   * `draft` is what the field held before.
+   */
+  'operations.editOffer': z.strictObject({
+    opId: z.uuidv4(), messageId: z.uuidv4(), draft: localOffer.extend({ aside: z.literal(true) }).omit({ editing: true }).optional(),
+  }),
+  /** The words and the files as the person left them. */
+  'operations.saveOffer': z.strictObject({ opId: z.uuidv4(), task: localTask.omit({ record: true }) }),
 };
 
 /**

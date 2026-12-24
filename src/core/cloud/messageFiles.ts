@@ -1,5 +1,6 @@
 /** A message the server holds, as this computer needs it to put it back into the message field or to send it again. */
 import type { InputRecord } from '@abu/protocol';
+import { getI18n } from '@/i18n';
 import type { MessageContent } from '@/types';
 import { base64ToUint8Array, uint8ArrayToBase64 } from '@/utils/base64';
 import { IMAGE_MAGIC_PREFIX_BYTES, sniffImageMediaType, SUPPORTED_IMAGE_TYPES } from '@/utils/imageUtils';
@@ -10,6 +11,15 @@ import type { DataLine } from './dataLine';
 import type { LocalTask } from './operations';
 
 type ImageBlock = Extract<MessageContent, { type: 'image' }>;
+
+/** The files the images of a message were saved to. An image that could not be saved is not sent without its picture. */
+export function savedImagePaths(content: string | MessageContent[]): string[] {
+  return typeof content === 'string' ? [] : content.flatMap((block) => {
+    if (block.type !== 'image') return [];
+    if (!block.filePath) throw new Error(getI18n().chat.messageSaveFailed);
+    return [block.filePath];
+  });
+}
 
 /** Copies the files of the message into the conversation `localId` of this computer, and returns the path and the parts of each by its name. */
 async function copyFiles(line: DataLine, record: InputRecord, localId: string) {

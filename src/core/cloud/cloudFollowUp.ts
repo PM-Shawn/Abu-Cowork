@@ -15,9 +15,10 @@ import type { WaitingRow } from './copyMerge';
 import { entryHere } from './conversationDeletion';
 import { lineOf, sameLine, type DataLine } from './dataLine';
 import { localTaskOf } from './messageFiles';
-import { announce, cloudMessage, putIntoComposer, waitToReturn } from './messageHandlers';
+import { inMessageField } from './messageEdits';
+import { announce, cloudMessage, waitToReturn } from './messageHandlers';
 import { currentRound, refreshOperations } from './operationRounds';
-import { revokeOf, SOURCE_KINDS, type LocalOffer, type LocalTask, type NewOperation, type Operation, type OperationKind } from './operations';
+import { isTaskOffer, revokeOf, SOURCE_KINDS,type LocalOffer, type LocalTask, type NewOperation, type Operation, type OperationKind } from './operations';
 import { runTaskHere } from './runHere';
 import { failureOf, goOn, recordOf, revokeFor, takeBack } from './sendRecords';
 import type { UploadRecord } from './uploadRecords';
@@ -106,11 +107,6 @@ export async function retryMessage({ opId }: CloudMessage): Promise<void> {
 async function closeOffer({ opId }: CloudMessage): Promise<void> {
   await invokeCloud('operations.closeOffer', { opId });
   await refreshOperations();
-}
-
-export async function putMessageBack(localId: string, message: CloudMessage): Promise<void> {
-  putIntoComposer(localId, message.messageId, message.task);
-  await closeOffer(message);
 }
 
 export async function dropMessage(localId: string, message: CloudMessage): Promise<void> {
@@ -212,12 +208,18 @@ export const pauseCloudGoal = (cloudId: string, line: DataLine, goalId: string, 
 export const resumeCloudGoal = (cloudId: string, line: DataLine, goalId: string, extraRounds?: number, aloud = false): Promise<void> =>
   askAboutGoal(request('continue', 'goals.resume', line, cloudId, { goalId, ...(extraRounds !== undefined && { extraRounds }) }), aloud);
 
-/** Whether the conversation of an offer is neither on this computer nor on the server any more. */
-async function conversationGone({ task, origin }: LocalOffer): Promise<boolean> {
-  if (await entryHere(task.conversationId) !== undefined) return false;
+/**
+ * Whether the message of an offer has nowhere to wait any more: its conversation is neither on this
+ * computer nor on the server, or a run of this computer took it right before the application closed.
+ */
+async function offerIsOver({ messageId, task, origin }: LocalOffer): Promise<boolean> {
+  if (await entryHere(task.conversationId) !== undefined) {
+    await useChatStore.getState().loadConversation(task.conversationId);
+    return !!useChatStore.getState().conversations[task.conversationId]?.messages.some(({ id, runId }) => id === messageId && runId !== undefined);
+  }
   const { listedUnder, conversations } = useCloudTaskStore.getState();
-  return task.conversationId !== origin!.conversationId
-    || (listedUnder !== undefined && sameLine(listedUnder, origin!.line) && conversations[origin!.conversationId] === undefined);
+  return task.conversationId !== origin?.conversationId
+    || (listedUnder !== undefined && sameLine(listedUnder, origin.line) && conversations[origin.conversationId] === undefined);
 }
 
 async function messageShown(op: Operation, revoke: Operation | undefined): Promise<CloudMessage> {
@@ -241,13 +243,14 @@ export async function readMessages(all: readonly Operation[], offered: readonly 
     }
   }
   for (const offer of offered) {
-    if (!offer.origin) continue;
-    if (await conversationGone(offer)) {
+    if (isTaskOffer(offer)) continue;
+    if (await offerIsOver(offer)) {
       await invokeCloud('operations.closeOffer', { opId: offer.opId });
       continue;
     }
-    const { opId, messageId, origin, task } = offer;
-    (messages[task.conversationId] ??= []).push({ opId, messageId, origin, task, state: 'offered' });
+    if (inMessageField(offer)) continue;
+    const { opId, messageId, origin, task, aside } = offer;
+    (messages[task.conversationId] ??= []).push({ opId, messageId, origin, task, state: 'offered', ...(aside && { aside }) });
   }
   for (const list of Object.values(messages)) list.sort((a, b) => a.task.timestamp - b.task.timestamp);
   useCloudTaskStore.getState().setMessageRecords(messages, asking);
@@ -261,7 +264,7 @@ function dropShown(): void {
     if (!accepted.length) continue;
     const here = new Set(useChatStore.getState().conversations[localId]?.messages.map(({ id }) => id));
     dropMessages(localId, new Set(accepted.filter(({ messageId, origin }) => {
-      const item = conversations[origin.conversationId];
+      const item = conversations[origin!.conversationId];
       return here.has(messageId) || (item?.activeInputId !== messageId && item?.queuedInputs?.some(({ id }) => id === messageId));
     }).map(({ messageId }) => messageId)));
   }

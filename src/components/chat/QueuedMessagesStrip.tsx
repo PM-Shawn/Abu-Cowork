@@ -22,12 +22,13 @@ import {
   sendQueuedInputAfterRun,
 } from '@/core/agent/userInputQueue';
 import { decideQueuedInput, dispatchQueuedInput } from '@/core/cloud/opRunner';
-import { putQueuedIntoComposer } from '@/core/cloud/messageHandlers';
+import { putWordsBack } from '@/core/cloud/messageEdits';
 import { focusComposer } from './composerFocus';
 import { useChatStore } from '@/stores/chatStore';
 import type { WaitingRow } from '@/core/cloud/copyMerge';
 import type { CloudCopy, CloudRequest } from '@/stores/cloudTaskStore';
 import CloudWaitNote, { type SeenWait } from '@/components/cloud/CloudWaitNote';
+import { sendAgainQuestion } from '@/components/cloud/sendAgain';
 import { runAgentLoopDispatched } from '@/core/agent/agentLoopRunner';
 import { announceChatTurnScrollIntent } from './chatTurnScrollIntent';
 import { AgentLoopDispatchError } from '@/core/agent/agentLoopDispatchError';
@@ -110,9 +111,7 @@ function QueuedMessagesStrip({
   const goingOn = !!asked?.some(({ kind }) => kind === 'continue');
   const isDecided = (id: string) => !!asked?.some(({ messageId }) => messageId === id);
 
-  const confirmAgain = (item: QueuedInput) => confirm({
-    title: t.cloud.retryStepConfirmTitle, message: `${t.cloud.mayHaveRun}\n${item.text}`, confirmLabel: t.cloud.retryStep,
-  });
+  const confirmAgain = (item: QueuedInput) => confirm(sendAgainQuestion(t, item.text));
 
   const change = async (row: WaitingRow, action: 'send' | 'return' | 'drop' | 'defer') => {
     if (!onChangeCloud || changing.current.has(row.id)) return;
@@ -127,11 +126,13 @@ function QueuedMessagesStrip({
     }
   };
 
-  const putBack = (item: QueuedInput) => {
-    // The running task may have taken it since this was drawn.
-    if (!getQueuedInputs(conversationId).includes(item)) return;
-    removeQueuedInput(conversationId, item.id, item);
-    putQueuedIntoComposer(conversationId, item.text);
+  const putBack = async (item: QueuedInput) => {
+    await putWordsBack(conversationId, item.text, () => {
+      // The running task may have taken it since this was drawn.
+      if (!getQueuedInputs(conversationId).includes(item)) return false;
+      removeQueuedInput(conversationId, item.id, item);
+      return true;
+    });
     focusComposer();
   };
 
@@ -240,7 +241,7 @@ function QueuedMessagesStrip({
                   label={t.cloud.putBackInComposer}
                   disabled={locked || isResuming || (inCloud && offline)}
                   busy={isBusy}
-                  onClick={() => row ? void change(row, 'return') : putBack(qi)}
+                  onClick={() => void (row ? change(row, 'return') : putBack(qi))}
                 />
               )}
               {steers && (

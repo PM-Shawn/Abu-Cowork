@@ -13,11 +13,11 @@ import { readMessages, watchAccepted } from './cloudFollowUp';
 import { sendFailure } from './cloudTaskRuntime';
 import { cloudConnection } from './connection';
 import { lineOf, sameLine, type DataLine } from './dataLine';
-import { putIntoComposer } from './messageHandlers';
+import { editOffer, readEdits, watchEdits } from './messageEdits';
 import { deletedHere } from './operationHandlers';
 import { currentRound, refreshOperations, watchOperations } from './operationRounds';
-import { revokeOf, wasSent, type LocalOffer, type LocalTask, type NewOperation, type Operation } from './operations';
-import { closeOffer, endWaitToRunHere, messageOfTask, runTaskHere, startedHere, waitsToRunHere, waitToRunHere } from './runHere';
+import { isTaskOffer, revokeOf, wasSent,type LocalOffer, type LocalTask, type NewOperation, type Operation } from './operations';
+import { endWaitToRunHere,messageOfTask, runTaskHere, startedHere, waitsToRunHere, waitToRunHere } from './runHere';
 import { connectionIsBack, endWaits, failureOf, goOn, reaches, recordOf, revokeFor, takeBack, waitAnew } from './sendRecords';
 import { uploadBytes, type CloudTaskRequest, type UploadRecord } from './uploadRecords';
 
@@ -205,16 +205,10 @@ export async function runOfferHere(localId: string): Promise<void> {
   await runTaskHere(offer.messageId, offer.task, offer.opId);
 }
 
-/** 「放回输入框」: the message goes back into the message field of its conversation. */
+/** 「编辑后发送」: the message goes back into the message field of its conversation. */
 export async function putOfferBack(localId: string): Promise<void> {
   const offer = useCloudTaskStore.getState().offers[localId];
-  if (!offer) return;
-  const { messageId, task } = offer;
-  const message = useChatStore.getState().conversations[localId]?.messages.find(({ id }) => id === messageId);
-  if (!message) return;
-  putIntoComposer(localId, messageId, { ...task, content: message.content as unknown as LocalTask['content'] });
-  await closeOffer(offer);
-  useChatStore.getState().deleteMessagesFrom(localId, messageId);
+  if (offer && await editOffer(localId, offer.opId)) useChatStore.getState().deleteMessagesFrom(localId, offer.messageId);
 }
 
 /** What the conversation shows of the record; null when its message has gone on elsewhere. */
@@ -273,12 +267,13 @@ async function readSends(): Promise<void> {
   const offered = await invokeCloud<LocalOffer[]>('operations.offers');
   for (const offer of offered) {
     recorded.add(offer.task.conversationId);
-    // `readMessages` shows those of later messages.
-    if (offer.origin) continue;
+    // `readMessages` shows the others.
+    if (!isTaskOffer(offer)) continue;
     if (await stands(offer)) offers[offer.task.conversationId] = offer;
     else await invokeCloud('operations.closeOffer', { opId: offer.opId });
   }
   useCloudTaskStore.getState().setTaskRecords(sends, offers);
+  await readEdits(offered);
   await readMessages(all, offered);
   for (const op of dropped) {
     // Its answer closes the record before this one is opened when the server was faster.
@@ -313,6 +308,7 @@ export function watchSends(): { ready: Promise<void>; stop: () => void } {
   const stops = [
     watchOperations(changed),
     watchAccepted(),
+    watchEdits(),
     cloudConnection.subscribe(changed),
     useChatStore.subscribe((state, previous) => {
       if (state.conversationIndex === previous.conversationIndex) return;

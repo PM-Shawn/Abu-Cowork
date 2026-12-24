@@ -4,14 +4,16 @@ import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import * as followUp from '@/core/cloud/cloudFollowUp';
+import { editOffer } from '@/core/cloud/messageEdits';
 import { format, getI18n } from '@/i18n';
 import type { CloudMessage } from '@/stores/cloudTaskStore';
 import { LINE } from '@/test/cloudOperations';
 import CloudMessageNotice from './CloudMessageNotice';
 
 vi.mock('@/core/cloud/cloudFollowUp', () => ({
-  dropMessage: vi.fn(async () => {}), putMessageBack: vi.fn(async () => {}), retryMessage: vi.fn(async () => {}), returnMessage: vi.fn(async () => {}),
+  dropMessage: vi.fn(async () => {}), retryMessage: vi.fn(async () => {}), returnMessage: vi.fn(async () => {}),
 }));
+vi.mock('@/core/cloud/messageEdits', () => ({ editOffer: vi.fn(async () => true) }));
 
 const t = getI18n();
 const names = () => screen.queryAllByRole('button').map(({ textContent }) => textContent);
@@ -48,7 +50,8 @@ describe('CloudMessageNotice', () => {
     ['with a file that changed', message({ problem: 'sourceChanged', failure: { kind: 'sourceChanged' } }), t.cloud.uploadSourceChanged, [t.cloud.uploadAgain, t.cloud.putBackInComposer]],
     ['on its way back', message({ state: 'returning' }), t.cloud.messageReturning, []],
     ['on its way back without an answer', message({ state: 'returning', failure: { kind: 'unconfirmed', busy: true } }), t.cloud.messageReturnUnconfirmed, []],
-    ['taken back, with nowhere to send it', message({ state: 'offered' }), t.cloud.messageNotRun, [t.cloud.putBackInComposer, t.common.delete]],
+    ['taken back, with nowhere to send it', message({ state: 'offered' }), t.cloud.messageNotRun, [t.cloud.editAndSend, t.common.delete]],
+    ['put aside from the message field', message({ state: 'offered', aside: true }), t.cloud.messageUnsent, [t.cloud.editAndSend, t.common.delete]],
     ['an image edit on its way', message({ busy: true }, { imageEdit: { id: 'edit' } }), t.cloud.messageWaitsForRun, [t.cloud.cancelSending]],
     ['an image edit taken back', message({ state: 'offered' }, { imageEdit: { id: 'edit' } }), t.cloud.messageNotRun, [t.common.delete]],
   ])('tells of a message %s, with what can be done', (_name, value, text, buttons) => {
@@ -86,11 +89,11 @@ describe('CloudMessageNotice', () => {
     const value = message({ state: 'offered' });
     const onSend = vi.fn(async () => {});
     show(value, onSend);
-    for (const name of [t.cloud.sendMessage, t.cloud.putBackInComposer, t.common.delete]) {
+    for (const name of [t.cloud.sendMessage, t.cloud.editAndSend, t.common.delete]) {
       await act(async () => { fireEvent.click(screen.getByRole('button', { name })); });
     }
     expect(onSend).toHaveBeenCalledOnce();
-    expect(followUp.putMessageBack).toHaveBeenCalledExactlyOnceWith('local', value);
+    expect(editOffer).toHaveBeenCalledExactlyOnceWith('local', value.opId);
     expect(followUp.dropMessage).toHaveBeenCalledExactlyOnceWith('local', value);
   });
 

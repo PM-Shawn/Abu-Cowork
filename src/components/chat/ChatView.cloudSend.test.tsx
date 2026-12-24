@@ -3,7 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render as renderBare, screen, waitFor, within } from '@testing-library/react';
 import type { ReactElement } from 'react';
-import type { TeamDefinition } from '@abu/protocol';
+import type { InputRecord, TeamDefinition } from '@abu/protocol';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import ChatView from './ChatView';
 import MessageGroup from './MessageGroup';
@@ -20,6 +20,8 @@ import { cloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
 import { transcriptForExport } from '@/core/cloud/serverTranscript';
 import * as handoff from '@/core/cloud/handoff';
 import * as rounds from '@/core/cloud/operationRounds';
+import type { LocalOffer } from '@/core/cloud/operations';
+import { operationParams, uuid } from '@/test/cloudOperations';
 import { runFailureText } from '@/core/cloud/runFailure';
 import { useHandoffStore } from '@/core/cloud/handoffStore';
 import { useChatStore } from '@/stores/chatStore';
@@ -359,6 +361,44 @@ describe('ChatView cloud sends', () => {
     });
     await waitFor(() => expect(screen.getByRole('textbox')).toHaveProperty('value', ''));
     expect(useToastStore.getState().toasts).toEqual([]);
+  });
+
+  describe('a waiting message edited in the composer', () => {
+    /** The composer of the conversation with the message `text`, which waited under the record `opId`. */
+    function editing(convId: string, text: string): LocalOffer {
+      const { record } = operationParams('followUp', 'cloud-1', uuid(1)).params as { record: InputRecord };
+      const offer: LocalOffer = {
+        opId: uuid(2), messageId: uuid(3), aside: true, editing: true, origin: { line: LINE, conversationId: 'cloud-1' },
+        task: { conversationId: convId, content: text, timestamp: 1, text, imagePaths: [], filePaths: [], folderPath: null, record },
+      };
+      writeComposerDraft(getComposerDraftKey(convId), { text, images: [], files: [], references: [], selectedSkill: null, selectedAgent: null, editing: offer });
+      return offer;
+    }
+
+    it('goes to the cloud in place of the one that waited', async () => {
+      const host = installHost();
+      const convId = finishedCloudTask({ text: '' });
+      const { opId, task: { record } } = editing(convId, '接着整理');
+      render(<ChatView />);
+      fireEvent.click(screen.getByRole('button', { name: /发送/ }));
+      await waitFor(() => expect(laterMessages(host)).toMatchObject([{
+        replaces: opId, operation: { params: { conversationId: 'cloud-1', message: '接着整理' }, local: { conversationId: convId, record } },
+      }]));
+      await waitFor(() => expect(readComposerDraft(getComposerDraftKey(convId))).toMatchObject({ text: '' }));
+      expect(readComposerDraft(getComposerDraftKey(convId)).editing).toBeUndefined();
+    });
+
+    it('runs on this computer under its own id once the conversation is here', async () => {
+      vi.mocked(runAgentLoopDispatched).mockResolvedValue({ reason: 'completed', messageTaken: true } as never);
+      const host = installHost();
+      const convId = useChatStore.getState().createConversation();
+      useChatStore.getState().addMessage(convId, { id: 'm1', role: 'user', content: '整理周报', timestamp: 1 });
+      const { messageId } = editing(convId, '接着整理');
+      render(<ChatView />);
+      fireEvent.click(screen.getByRole('button', { name: /发送/ }));
+      await waitFor(() => expect(runAgentLoopDispatched).toHaveBeenCalledExactlyOnceWith(convId, '接着整理', expect.objectContaining({ handoffMessageId: messageId })));
+      expect(laterMessages(host)).toEqual([]);
+    });
   });
 
   describe('an image edit', () => {

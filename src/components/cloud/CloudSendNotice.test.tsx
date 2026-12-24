@@ -94,7 +94,7 @@ describe('CloudSendNotice', () => {
     expect(screen.getByTestId('cloud-send-notice')).toHaveTextContent('云端没有执行这个任务。');
     await press('在这台电脑执行');
     expect(runOfferHere).toHaveBeenCalledExactlyOnceWith(HERE);
-    await press('放回输入框');
+    await press('编辑后发送');
     expect(putOfferBack).toHaveBeenCalledExactlyOnceWith(HERE);
   });
 });

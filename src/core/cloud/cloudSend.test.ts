@@ -322,7 +322,7 @@ describe('a new cloud task, from its message to its place', () => {
       const draft = readComposerDraft(getComposerDraftKey(localId));
       expect(draft).toMatchObject({ text: 'Sort the receipts', files: [{ path: attached, name: 'table.txt' }] });
       expect(messages()).toEqual([]);
-      expect(desk.act('operations.offers')).toEqual([]);
+      expect(desk.act('operations.offers')).toMatchObject([{ editing: true, aside: true, task: { text: 'Sort the receipts', filePaths: [attached] } }]);
     });
 
     it('keeps an offer over a restart and drops it once a run has the message', async () => {

@@ -4995,6 +4995,8 @@ export interface TranslationDict {
     messageReturning: string;
     messageReturnUnconfirmed: string;
     messageNotRun: string;
+    messageUnsent: string;
+    editAndSend: string;
     messageReceived: string;
     messageStateChanged: string;
     taskLeftCloud: string;

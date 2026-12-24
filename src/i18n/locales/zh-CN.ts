@@ -4133,6 +4133,8 @@ const zhCN: TranslationDict = {
     messageReturning: '正在撤回这条消息…',
     messageReturnUnconfirmed: '正在撤回这条消息 · 还没确认云端有没有收到，确认后会告诉你结果。',
     messageNotRun: '云端没有执行这条消息。',
+    messageUnsent: '还没有发送。',
+    editAndSend: '编辑后发送',
     messageReceived: '云端已经收到这条消息',
     messageStateChanged: '这条消息的状态已经变化，请再看一下',
     taskLeftCloud: '这个任务已经不在云端',

@@ -6,7 +6,7 @@
  * task has reached a terminal state.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { render as renderBare, screen, cleanup, act } from '@testing-library/react';
+import { render as renderBare, screen, cleanup, act, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ComponentProps, ReactElement, ReactNode } from 'react';
 import { DesignSystemProvider } from '@/components/ds/provider';
@@ -34,6 +34,8 @@ import { useEnterpriseStore } from '@/stores/enterpriseStore';
 import type { WaitingRow } from '@/core/cloud/copyMerge';
 import type { CloudCopy } from '@/stores/cloudTaskStore';
 import zhCN from '@/i18n/locales/zh-CN';
+import { LINE } from '@/test/cloudOperations';
+import { operationDesk } from '@/test/operationDesk';
 
 const zhCNStrip = zhCN.queueStrip;
 
@@ -158,18 +160,34 @@ describe('QueuedMessagesStrip', () => {
     expect(screen.getByText('再说声晚安')).toBeInTheDocument();
   });
 
-  it('puts a message of this computer back into the message field with its files, after what is there', async () => {
+  describe('a message of this computer put back', () => {
     const key = getComposerDraftKey(CONV, getComposerDraftScopeForEnterpriseMode(useEnterpriseStore.getState().mode));
-    updateComposerDraft(key, draft => ({ ...draft, text: '写到一半' }));
-    enqueueUserInput(CONV, '[Attachment: `/work/数字.pdf`]\n\n核对数字\n再写结论');
-    enqueueUserInput(CONV, '第二条');
-    pauseUserInputQueue(CONV);
-    render(<QueuedMessagesStrip conversationId={CONV} />);
-    await userEvent.setup().click(screen.getAllByRole('button', { name: '放回输入框' })[0]);
-    expect(readComposerDraft(key)).toMatchObject({ text: '写到一半\n核对数字\n再写结论', files: [{ path: '/work/数字.pdf', name: '数字.pdf' }] });
-    expect(getQueuedInputs(CONV).map(({ text }) => text)).toEqual(['第二条']);
-    expect(screen.getByText('继续队列')).toBeVisible();
-    clearAllComposerDrafts();
+    beforeEach(() => {
+      enqueueUserInput(CONV, '[Attachment: `/work/数字.pdf`]\n\n核对数字\n再写结论');
+      enqueueUserInput(CONV, '第二条');
+      pauseUserInputQueue(CONV);
+    });
+    afterEach(() => { clearAllComposerDrafts(); });
+
+    it('goes into an empty message field with its files', async () => {
+      render(<QueuedMessagesStrip conversationId={CONV} />);
+      await userEvent.setup().click(screen.getAllByRole('button', { name: '放回输入框' })[0]);
+      expect(readComposerDraft(key)).toMatchObject({ text: '核对数字\n再写结论', files: [{ path: '/work/数字.pdf', name: '数字.pdf' }] });
+      expect(getQueuedInputs(CONV).map(({ text }) => text)).toEqual(['第二条']);
+      expect(screen.getByText('继续队列')).toBeVisible();
+    });
+
+    it('waits in the conversation while the message field holds other words', async () => {
+      const desk = operationDesk(LINE);
+      updateComposerDraft(key, draft => ({ ...draft, text: '写到一半' }));
+      render(<QueuedMessagesStrip conversationId={CONV} />);
+      await userEvent.setup().click(screen.getAllByRole('button', { name: '放回输入框' })[0]);
+      await waitFor(() => expect(getQueuedInputs(CONV).map(({ text }) => text)).toEqual(['第二条']));
+      expect(readComposerDraft(key).text).toBe('写到一半');
+      expect(desk.act('operations.offers')).toMatchObject([{
+        aside: true, task: { conversationId: CONV, text: '核对数字\n再写结论', filePaths: ['/work/数字.pdf'] },
+      }]);
+    });
   });
 
   it('puts nothing back that the running task has taken meanwhile', async () => {

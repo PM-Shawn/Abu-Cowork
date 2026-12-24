@@ -597,7 +597,7 @@ const CLOUD_TAKEOVER_EVENT_CHANNEL = 'abu:cloud-takeover-event';
 const CLOUD_ACTIONS = new Set([
   'operations.list', 'operations.get', 'operations.open', 'operations.lease', 'operations.send', 'operations.advance',
   'operations.uploadBegun', 'operations.newUpload', 'operations.packed', 'operations.package', 'operations.finish',
-  'operations.files', 'operations.offers', 'operations.closeOffer',
+  'operations.files', 'operations.offers', 'operations.closeOffer', 'operations.keepOffer', 'operations.editOffer', 'operations.saveOffer',
   'ops.get', 'ops.list', 'ops.open', 'ops.advance', 'ops.finish', 'inputs.list', 'inputs.save', 'inputs.decide', 'inputs.dispatch',
   'mirror.watch', 'interruptions.list', 'interruptions.dismiss',
   'localStep.lookup', 'localStep.begin', 'localStep.complete',

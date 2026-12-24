@@ -377,6 +377,7 @@ test.describe('S3 在云端开始任务', () => {
     if (await showSidebar.isVisible()) await showSidebar.click();
     await next.locator('[data-conversation-row]').filter({ hasText: '写一份结果' }).first().click();
     await expect(next.getByTestId('cloud-message-notice')).toHaveText(/连上后会自动发送/, { timeout: TASK_TIMEOUT });
+    await expect(next.locator('[data-chat-composer]')).toHaveValue('最后检查一遍');
 
     await server!.start();
     await expect(next.getByRole('main').getByText('这份附件也看过了。')).toBeVisible({ timeout: TASK_TIMEOUT });

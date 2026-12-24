@@ -364,6 +364,44 @@ describe('what this computer asks of the server', () => {
       expect(await main.act('operations.offers')).toEqual([offered(1), offered(5)]);
     });
 
+    it('is edited one at a time, and what the message field held before waits as a message of its own', async () => {
+      await offer(1);
+      await offer(5);
+      expect(await main.act('operations.editOffer', { opId: uuid(101), messageId: uuid(201) }))
+        .toEqual({ ...offered(1), messageId: uuid(201), aside: true, editing: true });
+      const draft = { opId: uuid(300), messageId: uuid(301), aside: true, task: { ...local, text: 'Draft', content: 'Draft' } };
+      expect(await main.act('operations.editOffer', { opId: uuid(105), messageId: uuid(205), draft })).toMatchObject({ editing: true });
+      await restart();
+      expect(await main.act('operations.offers')).toEqual([
+        { ...offered(1), messageId: uuid(201), aside: true }, { ...offered(5), messageId: uuid(205), aside: true, editing: true }, draft,
+      ]);
+    });
+
+    it('changes nothing for a message that was decided about already', async () => {
+      await offer(1);
+      const draft = { opId: uuid(300), messageId: uuid(301), aside: true, task: local };
+      expect(await main.act('operations.editOffer', { opId: uuid(999), messageId: uuid(201), draft })).toBeNull();
+      expect(await main.act('operations.saveOffer', { opId: uuid(999), task: local })).toBe(false);
+      expect(await main.act('operations.offers')).toEqual([offered(1)]);
+    });
+
+    it('keeps where it came from and whether it may have run while its words change', async () => {
+      const record = {
+        conversationId: 'notes', messageId: 'P', origin: [], source: 'user', hidden: false, digest: SHA,
+        body: { content: 'Words of P', timestamp: 1 }, attachments: [], fact: 'mayHaveRun', ranIn: 'notes',
+      };
+      await main.act('operations.keepOffer', { offer: { ...offered(1), aside: true, task: { ...local, record } } });
+      await main.act('operations.editOffer', { opId: uuid(101), messageId: uuid(201) });
+      const task = { ...local, text: 'Other words', content: 'Other words', filePaths: ['/files/notes.pdf'] };
+      expect(await main.act('operations.saveOffer', { opId: uuid(101), task })).toBe(true);
+      await restart();
+      expect(await main.act('operations.offers')).toEqual([
+        { ...offered(1), messageId: uuid(201), aside: true, editing: true, task: { ...task, record } },
+      ]);
+      await expect(main.act('operations.saveOffer', { opId: uuid(101), task: { ...task, record } })).rejects.toThrow();
+      await expect(main.act('operations.saveOffer', { opId: uuid(101), task: { ...task, conversationId: 'other' } })).rejects.toThrow('another conversation');
+    });
+
     it('takes the place of the offer it is sent again for, once', async () => {
       await offer(1);
       const { record, ...params } = newOperation('followUp', 3).params;

@@ -76,7 +76,7 @@ export default function CloudSendNotice({ conversationId }: { conversationId: st
             await putOfferBack(conversationId);
             focusComposer();
           })()}>
-            {t.cloud.putBackInComposer}
+            {t.cloud.editAndSend}
           </Button>
         </div>
       )}>

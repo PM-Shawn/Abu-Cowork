@@ -4,63 +4,21 @@
  * can run again after the application closed in the middle.
  */
 import { RpcErrorCode, type RpcMethod } from '@abu/protocol';
-import { rebuildImageAttachments } from '@/components/chat/imageAttachmentRebuild';
 import { describeTransitionFailure } from '@/core/goal/goalCommand';
 import type { GoalTransitionResult } from '@/core/goal/goalTransitions';
 import { discardCloudImageEdit } from '@/core/media/mediaJobs';
 import { format, getI18n } from '@/i18n';
-import {
-  getComposerDraftKey, getComposerDraftScopeForEnterpriseMode, readComposerDraft, updateComposerDraft,
-} from '@/stores/composerDraftStore';
 import { useCloudTaskStore, type CloudGoal, type CloudMessage } from '@/stores/cloudTaskStore';
-import { useEnterpriseStore } from '@/stores/enterpriseStore';
 import { useToastStore } from '@/stores/toastStore';
-import type { ImageAttachment } from '@/types';
-import { extractFileReferences } from '@/utils/fileReference';
-import { getBaseName } from '@/utils/pathUtils';
-import { invokeCloud } from './bridge';
 import { CloudRpcError } from './client';
 import { cloudSendFailureReason, sendFailure } from './cloudTaskRuntime';
 import { cloudConnection } from './connection';
 import { entryHere } from './conversationDeletion';
 import { messageStep, sendToCloudFolder, sendUpload } from './createTask';
 import { sameLine, type DataLine } from './dataLine';
-import { refreshOperations, type Following, type OperationEnd, type OperationHandler, type OperationHandlers, type OperationRound } from './operationRounds';
-import { messageOf, requestParams, type LocalTask, type Operation } from './operations';
-
-const composerKey = (localId: string) =>
-  getComposerDraftKey(localId, getComposerDraftScopeForEnterpriseMode(useEnterpriseStore.getState().mode));
-
-function addToComposer(localId: string, text: string, filePaths: readonly string[], images: ImageAttachment[] = []): void {
-  updateComposerDraft(composerKey(localId), draft => ({
-    ...draft,
-    text: [draft.text, text].filter(Boolean).join('\n'),
-    images: [...draft.images, ...images],
-    files: [...draft.files, ...filePaths.map(path => ({ id: crypto.randomUUID(), path, name: getBaseName(path) }))],
-  }));
-}
-
-/** Adds the message to what the message field of its conversation holds. */
-export function putIntoComposer(localId: string, messageId: string, task: LocalTask): void {
-  addToComposer(
-    localId, task.goalObjective === undefined ? task.text : `/goal ${task.goalObjective}`, task.filePaths,
-    rebuildImageAttachments(task.content as unknown as Parameters<typeof rebuildImageAttachments>[0], `put-back-${messageId}`),
-  );
-}
-
-/** The same for a message that waits on this computer. Its text names its files, each on a line of its own. */
-export function putQueuedIntoComposer(localId: string, text: string): void {
-  const references = new Set(extractFileReferences(text));
-  addToComposer(
-    localId, text.split('\n').filter(line => !references.has(line)).join('\n').trim(),
-    [...references].map(reference => reference.slice('[Attachment: `'.length, -'`]'.length)),
-  );
-}
-
-function composerIsEmpty(localId: string): boolean {
-  const draft = readComposerDraft(composerKey(localId));
-  return !draft.text.trim() && !draft.images.length && !draft.files.length && !draft.references.length && !draft.selectedSkill && !draft.selectedAgent;
-}
+import { composerIsEmpty, editOffer } from './messageEdits';
+import type { Following, OperationEnd, OperationHandler, OperationHandlers, OperationRound } from './operationRounds';
+import { messageOf, requestParams, type Operation } from './operations';
 
 /** The records at whose end the person waits to have the message back in the message field. */
 const returning = new Set<string>();
@@ -257,10 +215,6 @@ export async function settleReturn(end: OperationEnd): Promise<Following | undef
 /** A message the person waited for goes into the message field, when nothing is there. */
 export async function closedReturn({ op, target }: OperationEnd, following: Following | undefined): Promise<void> {
   if (!returning.delete(op.opId) || !following?.offer) return;
-  const message = target ?? op;
-  const task = message.local!;
-  if (!composerIsEmpty(task.conversationId)) return;
-  putIntoComposer(task.conversationId, messageOf(message)!, task);
-  await invokeCloud('operations.closeOffer', { opId: message.opId });
-  await refreshOperations();
+  const { opId, local } = target ?? op;
+  if (composerIsEmpty(local!.conversationId)) await editOffer(local!.conversationId, opId);
 }

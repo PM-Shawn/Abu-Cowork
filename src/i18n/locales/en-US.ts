@@ -4131,6 +4131,8 @@ const enUS: TranslationDict = {
     messageReturning: 'Taking this message back…',
     messageReturnUnconfirmed: 'Taking this message back · Whether the cloud has it is not confirmed yet. You will be told the result.',
     messageNotRun: 'The cloud did not run this message.',
+    messageUnsent: 'Not sent yet.',
+    editAndSend: 'Edit and send',
     messageReceived: 'The cloud already has this message',
     messageStateChanged: 'This message has changed in the meantime. Please look again',
     taskLeftCloud: 'This task is no longer in the cloud',

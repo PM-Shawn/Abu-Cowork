@@ -1,6 +1,6 @@
 import { useState, useCallback, useEffect, useLayoutEffect, useRef, useSyncExternalStore, useMemo } from 'react';
 import { displayCloudConversation, getConversationAgentState, useChatStore, useActiveConversation, waitForConversationPersistence } from '@/stores/chatStore';
-import type { Conversation, Message, MessageContent, ImageAttachment } from '@/types';
+import type { Conversation, Message, ImageAttachment } from '@/types';
 import type { CloudTaskRequest } from '@/core/cloud/uploadRecords';
 import {
   runAgentLoopDispatched,
@@ -133,7 +133,8 @@ import {
   askedOn, continueCloud, decideInput, pauseCloudGoal, resumeCloudGoal, retryNow, runMessageHere, sendFollowUp, sendGoal, shownMessage, type LaterMessage,
 } from '@/core/cloud/cloudFollowUp';
 import { currentDestination, sendNewTask } from '@/core/cloud/cloudSend';
-import type { LocalTask } from '@/core/cloud/operations';
+import { savedImagePaths } from '@/core/cloud/messageFiles';
+import type { LocalOffer, LocalTask } from '@/core/cloud/operations';
 import { acknowledgeInstalled } from '@/core/cloud/opRunner';
 import { useCloudConversationId, useIsCloudConversation } from '@/hooks/useConversationMove';
 import { useCloudTaskStore, type CloudConversationState, type CloudMessage } from '@/stores/cloudTaskStore';
@@ -278,18 +279,6 @@ function ConversationLoadError({ convId, retryServer }: { convId: string; retryS
       </div>
     </div>
   );
-}
-
-/**
- * The files the images of a message sent to the cloud were saved to (`buildUserMessageContent`):
- * they go to the server with the attached files.
- */
-function savedImagePaths(content: string | MessageContent[], saveFailed: string): string[] {
-  return typeof content === 'string' ? [] : content.flatMap((block) => {
-    if (block.type !== 'image') return [];
-    if (!block.filePath) throw new Error(saveFailed);
-    return [block.filePath];
-  });
 }
 
 /** What a cloud task runs with: the message it reads, and the model and permission mode of its conversation. */
@@ -1209,13 +1198,15 @@ export default function ChatView({
     images: ImageAttachment[] | undefined,
     cloudOptions: CloudSendOptions | undefined,
     onAccepted?: () => void,
-    { goalObjective, retryOf, imageEditDraft, mentionedTeamId }: {
+    { goalObjective, retryOf, imageEditDraft, mentionedTeamId, edited }: {
       goalObjective?: string;
       /** The team a new task was addressed to in its text, in place of the one picked for it. */
       mentionedTeamId?: string;
       /** The failed run whose message goes again. */
       retryOf?: string;
       imageEditDraft?: ImageEditDraft;
+      /** The waiting message this one takes the place of. */
+      edited?: LocalOffer;
     } = {},
   ): Promise<boolean | void> => {
     // An edit described by its comments alone is a message of their words.
@@ -1276,9 +1267,11 @@ export default function ChatView({
         cloudId: conversationId, line: messageLine, messageId,
         local: {
           conversationId: activeConv.id, content: content as unknown as LocalTask['content'], timestamp: Date.now(), text: taskMessage,
-          imagePaths: savedImagePaths(content, t.chat.messageSaveFailed), filePaths: [...attachedFiles, ...(edit?.files ?? [])], folderPath: null,
+          imagePaths: savedImagePaths(content), filePaths: [...attachedFiles, ...(edit?.files ?? [])], folderPath: null,
           ...(edit && { imageEdit: edit.request as unknown as LocalTask['imageEdit'] }), ...(retryOf && { retryOf }),
+          ...(edited?.task.record && { record: edited.task.record }),
         },
+        ...(edited && { replaces: edited.opId }),
       }));
       if (!saved) {
         if (edit) await discardCloudImageEdit(activeConv.id, messageId);
@@ -1322,7 +1315,7 @@ export default function ChatView({
     // The images show in the message as in any conversation, from the files they are saved to;
     // those files go to the server with the attached ones.
     const content = await buildUserMessageContent(convId, text, images);
-    const imagePaths = savedImagePaths(content, t.chat.messageSaveFailed);
+    const imagePaths = savedImagePaths(content);
     const timestamp = Date.now();
     useChatStore.getState().addMessage(convId, { id: messageId, role: 'user', content, timestamp });
     // The message leaves the composer once this computer has it on disk.
@@ -1351,7 +1344,7 @@ export default function ChatView({
     return savesMessage(() => sendGoal({ ...message, cloudId, line }, unfinished?.id));
   };
 
-  const sendGoalCommandToCloud = async (localId: string, command: GoalCommand, onAccepted?: () => void): Promise<boolean | void> => {
+  const sendGoalCommandToCloud = async (localId: string, command: GoalCommand, onAccepted?: () => void, edited?: LocalOffer): Promise<boolean | void> => {
     // The task is still being sent: the command stays in the composer until the task exists.
     if (!activeCloudGoalConversation) return false;
     const cloudId = activeCloudGoalConversation;
@@ -1376,7 +1369,11 @@ export default function ChatView({
       }
       const sent = await sendGoalToCloud(cloudId, line, {
         messageId: crypto.randomUUID(),
-        local: { conversationId: localId, content: objective, timestamp: Date.now(), text: objective, imagePaths: [], filePaths: [], folderPath: null, goalObjective: objective },
+        local: {
+          conversationId: localId, content: objective, timestamp: Date.now(), text: objective, imagePaths: [], filePaths: [], folderPath: null, goalObjective: objective,
+          ...(edited?.task.record && { record: edited.task.record }),
+        },
+        ...(edited && { replaces: edited.opId }),
       });
       if (!sent) return false;
     } else if (!goal) {
@@ -1422,6 +1419,7 @@ export default function ChatView({
     onAccepted?: () => void,
     imageEditDraft?: ImageEditDraft,
     cloudOptions?: CloudSendOptions,
+    edited?: LocalOffer,
   ) => {
     if (mirror || cloudState?.waitingFor === 'question') return sendToCloud(text, images, cloudOptions?.followUp ? cloudOptions : undefined, onAccepted, { imageEditDraft });
     // Goal mode: /goal is handled here, before any dispatch — never sent to the
@@ -1430,7 +1428,7 @@ export default function ChatView({
     // message.
     const goalCommand = imageEditDraft ? null : parseGoalCommand(text);
     // In a cloud conversation the server keeps and drives the goal: every form goes there.
-    if (goalCommand && activeConv && (activeConvIsCloud || activeCloudGoalConversation)) return sendGoalCommandToCloud(activeConv.id, goalCommand, onAccepted);
+    if (goalCommand && activeConv && (activeConvIsCloud || activeCloudGoalConversation)) return sendGoalCommandToCloud(activeConv.id, goalCommand, onAccepted, edited);
     if (goalCommand && goalCommand.kind !== 'create') {
       const outcome = applyGoalCommand(activeConv?.id, goalCommand);
       useToastStore.getState().addToast({ type: outcome.ok ? 'success' : 'error', title: outcome.message });
@@ -1467,12 +1465,12 @@ export default function ChatView({
     // shows its upload, its state and its results.
     if ((cloudOptions && !(compactCommand && !activeConv)) || (activeConv && activeConvIsCloud)) {
       const mention = imageEditDraft ? null : matchTeamMention(text);
-      if (!mention) return sendToCloud(text, images, cloudOptions, onAccepted, { imageEditDraft });
+      if (!mention) return sendToCloud(text, images, cloudOptions, onAccepted, { imageEditDraft, edited });
       if (refusesMention(mention)) return false;
       if (activeConv && !activeConv.teamId && !await changeCloudSettings?.({ teamId: mention.teamId })) return false;
       const taskMessage = cloudOptions && (matchTeamMention(cloudOptions.taskMessage)?.rest ?? cloudOptions.taskMessage);
       return sendToCloud(mention.rest, images, cloudOptions && taskMessage !== undefined ? { ...cloudOptions, taskMessage } : undefined,
-        onAccepted, { mentionedTeamId: mention.teamId });
+        onAccepted, { mentionedTeamId: mention.teamId, edited });
     }
     let imageEdit: MediaJobRecord | undefined;
     let imageAccepted = false;
@@ -1595,6 +1593,7 @@ export default function ChatView({
       dispatch = await runAgentLoopDispatched(convId, sendText, {
         images,
         ...(imageEdit ? { imageEditRequest: imageEdit.request } : {}),
+        ...(edited && { handoffMessageId: edited.messageId }),
         onMessageTaken: () => { imageAccepted = true; onAccepted?.(); },
         // A human typed this — attended, even inside a scheduled/trigger
         // conversation (the browser gate offers dialogs on that basis).
@@ -1722,11 +1721,11 @@ export default function ChatView({
   // Messages of this computer that the server's conversation does not show yet follow the last turn.
   // An offer of a conversation that is back on this computer stays, whichever server it came from.
   // Until the first connection after a start, the paired server is known and its `dataEpoch` is not.
-  const ofThisServer = ({ conversationId, line }: CloudMessage['origin']) => conversationId === cloudId
+  const ofThisServer = ({ conversationId, line }: NonNullable<CloudMessage['origin']>) => conversationId === cloudId
     && line.serverId === snapshot.server?.serverId && line.deviceId === snapshot.server.deviceId && (!dataEpoch || line.dataEpoch === dataEpoch);
   const unseen = (cloudMessages ?? []).filter(({ messageId, origin, state }) => !waitingOnServer.has(messageId)
     && !visibleMessages.some(({ id }) => id === messageId)
-    && (cloudId ? ofThisServer(origin) : state === 'offered' && !activeConvIsCloud));
+    && (cloudId ? !origin || ofThisServer(origin) : state === 'offered' && !activeConvIsCloud));
   visibleMessages.push(...unseen.map(shownMessage));
   const messageGroups = groupMessagesByLoop(visibleMessages);
   const lastTurn = messageGroups.length - 1 - unseen.length;
@@ -1735,7 +1734,7 @@ export default function ChatView({
     if (recordedSend === failedUser.id) return <CloudSendNotice key={failedUser.id} conversationId={activeConv.id} />;
     const onItsWay = unseen.find(({ messageId }) => messageId === failedUser.id);
     if (onItsWay) {
-      const sendable = activeConvIsCloud ? !!messageLine : !onItsWay.task.imageEdit;
+      const sendable = activeConvIsCloud ? !!messageLine : !onItsWay.task.imageEdit && activeConv.status !== 'running';
       return <CloudMessageNotice key={failedUser.id} conversationId={activeConv.id} message={onItsWay} onSend={sendable ? () => sendOffered(onItsWay) : undefined} />;
     }
     if (!activeConvIsCloud) return;

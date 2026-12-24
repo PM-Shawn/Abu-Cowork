@@ -93,7 +93,11 @@ import { stopSend } from '@/core/cloud/cloudSend';
 import { abandonCloudSend } from '@/core/cloud/cloudTaskRuntime';
 import PromoteToProjectHint from '@/components/chat/PromoteToProjectHint';
 import PermissionModeChip from '@/components/chat/PermissionModeChip';
-import { serializeReferences } from '@/utils/referenceSerializer';
+import { ranBefore, sendAgainQuestion } from '@/components/cloud/sendAgain';
+import { useConfirm } from '@/components/ds/confirm-context';
+import { sendEdited } from '@/core/cloud/messageEdits';
+import type { LocalOffer } from '@/core/cloud/operations';
+import { draftMessage, holdsMessage } from '@/utils/composerMessage';
 import { highlightRegistry } from '@/features/reference/highlightRegistry';
 import type { ChatReference } from '@/types/chatReference';
 import {
@@ -199,6 +203,8 @@ interface ChatInputProps {
     onAccepted?: () => void,
     imageEditDraft?: ImageEditDraft,
     cloudOptions?: CloudSendOptions,
+    /** The waiting message that was edited here and goes out as this one. */
+    edited?: LocalOffer,
   ) => void | Promise<boolean | void>;
   disabled?: boolean;
   disabledReason?: string;
@@ -285,9 +291,11 @@ function mergeDraftForRejectedSend(currentDraft: ComposerDraft, sentDraft: Compo
     ...sentDraft,
     files: sentExpiry.files,
   };
-  if (!hasComposerContent(currentDraft)) {
+  if (!hasComposerContent(currentDraft) || (sentDraft.editing && !holdsMessage(currentDraft))) {
     return { draft: cleanSentDraft, expiredFiles: sentExpiry.removedFiles };
   }
+  // An edited message waits in its conversation again when the field holds something else by now.
+  if (sentDraft.editing) return { draft: currentDraft, expiredFiles: [] };
 
   const currentExpiry = stripExpiredTokenFiles(currentDraft.files);
   const currentWithoutExpiredTokens = {
@@ -310,6 +318,7 @@ function mergeDraftForRejectedSend(currentDraft: ComposerDraft, sentDraft: Compo
       references: dedupeReferencesForRestore([...currentWithoutExpiredTokens.references, ...cleanSentDraft.references]),
       selectedSkill: restoredSkill,
       selectedAgent: currentWithoutExpiredTokens.selectedAgent ?? cleanSentDraft.selectedAgent,
+      ...(currentDraft.editing && { editing: currentDraft.editing }),
     },
     expiredFiles: [...currentExpiry.removedFiles, ...sentExpiry.removedFiles],
   };
@@ -810,6 +819,8 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
   const [references, setReferences] = useState<ChatReference[]>(initialDraft.references);
   const [selectedSkill, setSelectedSkill] = useState<SuggestionItem | null>(initialDraft.selectedSkill);
   const [selectedAgent, setSelectedAgent] = useState<SuggestionItem | null>(initialDraft.selectedAgent);
+  const [editing, setEditing] = useState(initialDraft.editing);
+  const confirm = useConfirm();
   const activeTeams = useVisibleTeams().filter(team => !team.managed || team.managed.ready);
   const [dismissedSuggestionKey, setDismissedSuggestionKey] = useState<string | null>(null);
   const [menuPicker, setMenuPicker] = useState<{ type: 'skill' | 'agent'; query: string } | null>(null);
@@ -876,6 +887,8 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
   const currentDraftKeyRef = useRef(draftKey);
   const prevDraftKeyRef = useRef(draftKey);
   const restoringDraftRef = useRef(false);
+  const askingAgainRef = useRef(false);
+  const sendNowRef = useRef<() => void>(() => {});
 
   // Keep the latest committed local state available to switch/unmount
   // cleanup without reading or mutating refs during render.
@@ -887,9 +900,10 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
       references,
       selectedSkill,
       selectedAgent,
+      ...(editing && { editing }),
     };
     writeSessionComposerDraft(currentDraftKeyRef.current, currentDraftRef.current);
-  }, [files, images, references, selectedAgent, selectedSkill, text]);
+  }, [editing, files, images, references, selectedAgent, selectedSkill, text]);
 
   // The agent's question dock leaves the focus with a user who is writing a message: it is told
   // whether this field holds a draft (composerActivity.ts).
@@ -1252,6 +1266,7 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
     setReferences(draft.references);
     setSelectedSkill(draft.selectedSkill);
     setSelectedAgent(draft.selectedAgent);
+    setEditing(draft.editing);
     setSelection({ start: draft.text.length, end: draft.text.length });
     setDismissedSuggestionKey(null);
     if (textareaRef.current) textareaRef.current.style.height = 'auto';
@@ -1279,6 +1294,7 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
     setReferences(draft.references);
     setSelectedSkill(draft.selectedSkill);
     setSelectedAgent(draft.selectedAgent);
+    setEditing(draft.editing);
   }), [draftKey]);
 
   // Persist text after a short quiet period. A key switch is handled above:
@@ -1807,6 +1823,7 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
     setImages([]);
     setFiles([]);
     setReferences([]);
+    setEditing(undefined);
     highlightRegistry.clear();
     // Keep selectors across messages inside an existing conversation, but
     // clear them after sending from the top-level welcome composer so that
@@ -1850,12 +1867,28 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
     setReferences(nextDraft.references);
     setSelectedSkill(nextDraft.selectedSkill);
     setSelectedAgent(nextDraft.selectedAgent);
+    setEditing(nextDraft.editing);
     // What refused the send may have opened a layer (the model picker, the settings window),
     // and the user may have moved on to another control while the answer was on its way.
     focusComposerFromWindow();
   };
 
+  // A message that may have run goes out once more only when the person agrees.
+  const maySendAgain = !!editing && !imageEditEntry && ranBefore(editing.task) && holdsMessage({ text, images, files, references });
   const handleSend = () => {
+    if (!maySendAgain || disabled || (isCloudNewTask && cloudBlock)) {
+      sendNow();
+      return;
+    }
+    if (askingAgainRef.current) return;
+    askingAgainRef.current = true;
+    const { opId } = editing;
+    void confirm(sendAgainQuestion(t, text)).then((agreed) => {
+      if (agreed && isMountedRef.current && currentDraftRef.current.editing?.opId === opId) sendNowRef.current();
+    }).finally(() => { askingAgainRef.current = false; });
+  };
+
+  const sendNow = () => {
     const trimmed = text.trim();
     if (isCloudNewTask && cloudBlock) return;
     if (imageEditEntry) {
@@ -1931,17 +1964,15 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
         return reference ? [reference] : [];
       })
       .join('\n');
-    const referenceContext = serializeReferences(references);
 
-    // Compose parts, then join with newline. A cloud task gets its files with it and reads them
-    // where it runs, so its message leaves the paths of this computer out.
-    const compose = (withFiles: boolean) => {
-      const bodyParts = [withFiles ? fileContext : '', referenceContext, trimmed ? text : ''].filter(Boolean).join('\n\n');
-      if (selectedAgent) return `@${selectedAgent.name}${bodyParts ? ' ' + bodyParts : ''}`;
-      if (selectedSkill) return `/${selectedSkill.name}${bodyParts ? ' ' + bodyParts : ''}`;
-      return bodyParts;
-    };
+    // A cloud task gets its files with it and reads them where it runs, so its message leaves the
+    // paths of this computer out.
+    const compose = (withFiles: boolean) => draftMessage({ text, references, selectedSkill, selectedAgent }, withFiles ? fileContext : '');
     const message = compose(true);
+    // The message goes on by itself from here, so the one that was edited waits no longer.
+    const editedHasGone = () => {
+      if (editing) void sendEdited(editing, async () => {});
+    };
 
     // Goal mode: `/goal …` is an instruction to the app, never a message for
     // the model, so it must not wait in the queue behind the running task (a
@@ -1949,7 +1980,9 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
     // types `/goal pause`). It goes to the send handler at once; the text
     // stays in the composer when the handler refuses it.
     const sendGoalCommandNow = () => {
-      void Promise.resolve(onSend(message)).then(
+      void (editing
+        ? sendEdited(editing, async () => onSend(message, undefined, undefined, undefined, undefined, undefined, editing))
+        : Promise.resolve(onSend(message))).then(
         (accepted) => {
           if (accepted !== false) resetInput();
         },
@@ -1988,10 +2021,12 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
         : null;
       if (address && running && requestDispatchInput(running.key, address.body)) {
         useToastStore.getState().addToast({ type: 'success', title: format(t.chat.memberInstructionSent, { member: running.agent }) });
+        editedHasGone();
         resetInput();
         return;
       }
       sendWhileRunning(activeConv.id, message);
+      editedHasGone();
       resetInput();
       return;
     }
@@ -2013,6 +2048,7 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
       }
       if (canQueueLocally && activeConv?.id && message && !hasRuntimeAttachments) {
         sendWhileRunning(activeConv.id, message);
+        editedHasGone();
         resetInput();
         return;
       }
@@ -2032,6 +2068,7 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
       references: [...references],
       selectedSkill,
       selectedAgent,
+      ...(editing && { editing }),
     };
     let sendResult: void | Promise<boolean | void>;
     // The message and the files of this computer it attaches, as the cloud task reads them.
@@ -2061,10 +2098,16 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
       }
       finishPendingSend();
     };
+    const send = (accepted: () => void) => {
+      const attached = images.length > 0 ? images : undefined;
+      const folder = cloudSendOptions ? (cloudSendOptions.followUp ? undefined : cloudSendOptions.localFolderPath) : isWelcome ? localWorkspace : undefined;
+      if (editing) return onSend(message, attached, folder, accepted, undefined, cloudSendOptions, editing);
+      return cloudSendOptions ? onSend(message, attached, folder, accepted, undefined, cloudSendOptions) : onSend(message, attached, folder, accepted);
+    };
     try {
-      sendResult = cloudSendOptions
-        ? onSend(message, images.length > 0 ? images : undefined, cloudSendOptions.followUp ? undefined : cloudSendOptions.localFolderPath, onAccepted, undefined, cloudSendOptions)
-        : onSend(message, images.length > 0 ? images : undefined, isWelcome ? localWorkspace : undefined, onAccepted);
+      sendResult = editing
+        ? sendEdited(editing, async accepted => send(() => { accepted(); onAccepted(); }))
+        : send(onAccepted);
     } catch (error) {
       finishPendingSend();
       if (!pendingCloudDraft) restoreInput(sentDraft, sentDraftKey);
@@ -2224,6 +2267,7 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
   const latestHandlersRef = useRef({ attach: handleAttachClick, send: handleSend });
   useLayoutEffect(() => {
     latestHandlersRef.current = { attach: handleAttachClick, send: handleSend };
+    sendNowRef.current = sendNow;
   });
   // After 添加文件 the text field takes focus back (the files are context for what the
   // user types next), not the + button.
@@ -2382,6 +2426,8 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
             onBlockChange={setCloudBlock}
           />
         )}
+
+        {maySendAgain && <p role="status" className="px-3 pb-1 text-ui-sm text-label-tertiary">{t.cloud.mayHaveRun}</p>}
 
         {/* Input Card */}
         <div

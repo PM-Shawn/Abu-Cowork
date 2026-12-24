@@ -16,15 +16,16 @@ import { LINE, nowOf, uuid } from '@/test/cloudOperations';
 import { createMemoryConversationFs } from '@/test/conversationWriterMemoryFs';
 import { operationDesk } from '@/test/operationDesk';
 import {
-  continueCloud, decideInput, dropMessage, pauseCloudGoal, putMessageBack, resumeCloudGoal, returnMessage, retryMessage, retryNow, runMessageHere,
+  continueCloud, decideInput, dropMessage, pauseCloudGoal, resumeCloudGoal, returnMessage, retryMessage, retryNow, runMessageHere,
   sendFollowUp, sendGoal, stopCloudRun,
 } from './cloudFollowUp';
 import { watchSends } from './cloudSend';
 import { cloudConnection } from './connection';
 import { useHandoffStore } from './handoffStore';
+import { editOffer, sendEdited } from './messageEdits';
 import { operationHandlers } from './operationHandlers';
-import { RETRY_MS, startRound } from './operationRounds';
-import type { LocalTask } from './operations';
+import { refreshOperations, RETRY_MS, startRound } from './operationRounds';
+import type { LocalOffer, LocalTask } from './operations';
 import { AWAY_MS } from './sendRecords';
 
 const disk = await vi.hoisted(async () => (await import('@/test/cloudDeskFiles')).newDesk());
@@ -324,8 +325,8 @@ describe('a conversation in the cloud', () => {
       await until(() => draft().text === 'And the April ones');
       const [{ clientRequestId }] = server.sent('tasks.send');
       expect(server.sent('inputs.revoke')).toMatchObject([{ conversationId: CLOUD, messageId: one.messageId, sourceKind: 'send', sourceRequestId: clientRequestId, mode: 'ifNotCommitted' }]);
-      expect(shown()).toEqual([]);
-      expect(desk.act('operations.offers')).toEqual([]);
+      await until(() => shown().length === 0);
+      expect(desk.act('operations.offers')).toMatchObject([{ editing: true, aside: true, task: { text: 'And the April ones' } }]);
     });
 
     it('leaves it to the cloud, which has it already, and says so', async () => {
@@ -344,9 +345,9 @@ describe('a conversation in the cloud', () => {
       await during(returnMessage(one));
       const offered = await becomes('offered');
       expect(draft().text).toBe('Something else');
-      await during(putMessageBack(localId, offered));
-      expect(draft().text).toBe('Something else\nAnd the April ones');
-      await until(() => shown().length === 0);
+      await during(editOffer(localId, offered.opId));
+      expect(draft().text).toBe('And the April ones');
+      expect(await becomes('offered')).toMatchObject({ aside: true, origin: { conversationId: CLOUD }, task: { text: 'Something else' } });
     });
 
     it('offers a message the server refused: it goes again under a new id, or is deleted', async () => {
@@ -548,6 +549,99 @@ describe('a conversation in the cloud', () => {
     });
   });
 
+  describe('a message in the message field', () => {
+    const key = () => getComposerDraftKey(localId);
+    const kept = () => desk.act<LocalOffer[]>('operations.offers');
+    const type = (text: string) => updateComposerDraft(key(), before => ({ ...before, text }));
+    /** Refused by the server, and then edited. */
+    async function edited(text: string, more?: Partial<LocalTask>): Promise<LocalOffer> {
+      script = (method, params) => (method === 'tasks.send' ? refused(RpcErrorCode.notFound) : working(method, params));
+      await send(text, more);
+      await during(editOffer(localId, (await becomes('offered')).opId));
+      await until(() => shown().length === 0);
+      return draft().editing!;
+    }
+    async function reopened(typed = ''): Promise<void> {
+      sends.stop();
+      clearAllComposerDrafts();
+      if (typed) type(typed);
+      await desk.restart();
+      sends = watchSends();
+      await during(sends.ready);
+    }
+
+    it('comes back after a restart as it was edited, with its files', async () => {
+      const path = attached();
+      const { opId } = await edited('One', { filePaths: [path] });
+      type('One, and two');
+      await until(() => kept()[0].task.text === 'One, and two');
+      await reopened('One, and t');
+      await until(() => draft().editing);
+      expect(draft()).toMatchObject({ text: 'One, and two', files: [{ path, name: 'table.txt' }], editing: { opId } });
+      expect(shown()).toEqual([]);
+    });
+
+    it('waits in the conversation when other words are in the field after a restart', async () => {
+      await edited('One');
+      sends.stop();
+      clearAllComposerDrafts();
+      await desk.restart();
+      sends = watchSends();
+      type('Two');
+      await becomes('offered');
+      expect(draft()).toMatchObject({ text: 'Two' });
+      expect(draft().editing).toBeUndefined();
+    });
+
+    it('is dropped once the person has emptied the field', async () => {
+      await edited('One');
+      type('');
+      await until(() => kept().length === 0);
+      expect(draft().editing).toBeUndefined();
+      expect(shown()).toEqual([]);
+    });
+
+    it('makes room for another one and waits in the conversation as it was edited', async () => {
+      await edited('One');
+      type('One more');
+      await send('Two');
+      const other = await becomes('offered');
+      await during(editOffer(localId, other.opId));
+      await until(() => shown().length === 1 && shown()[0].task.text === 'One more');
+      expect(draft().text).toBe('Two');
+      expect(kept().filter(({ editing }) => editing).map(({ opId }) => opId)).toEqual([other.opId]);
+    });
+
+    it('leaves the field when the server holds other data, and stays on this computer', async () => {
+      await edited('One');
+      const now = connection.getSnapshot();
+      vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue({ ...now, dataEpoch: 'data-2' });
+      await during(refreshOperations());
+      await until(() => draft().text === '');
+      expect(draft().editing).toBeUndefined();
+      await settle(1000);
+      expect(kept()).toMatchObject([{ task: { text: 'One' } }]);
+    });
+
+    it('waits no longer once it was sent, and stays when it was not', async () => {
+      const one = await edited('One');
+      await during(sendEdited(one, async () => false));
+      expect(kept()).toHaveLength(1);
+      expect(draft().editing?.opId).toBe(one.opId);
+      await during(sendEdited(one, async accepted => { accepted(); type('Next'); }));
+      expect(kept()).toEqual([]);
+      expect(draft()).toMatchObject({ text: 'Next' });
+      expect(draft().editing).toBeUndefined();
+    });
+
+    it('is closed on reading when a run of this computer has it already', async () => {
+      const { messageId } = await edited('One');
+      useChatStore.getState().addMessage(localId, { id: messageId, role: 'user', content: 'One', timestamp: 1, runId: 'run', runState: 'completed' });
+      await during(refreshOperations());
+      await until(() => kept().length === 0);
+    });
+  });
+
   describe('the goal', () => {
     const setGoal = () => during(sendGoal(message('Sort them all', { goalObjective: 'Sort them all' }), 'goal-0'));
 
@@ -569,7 +663,7 @@ describe('a conversation in the cloud', () => {
       const offered = await becomes('offered');
       expect(useCloudTaskStore.getState().goals[CLOUD]?.state.id).toBe('goal-9');
       expect(notices()).toEqual([t().chat.goal.staleRevision]);
-      await during(putMessageBack(localId, offered));
+      await during(editOffer(localId, offered.opId));
       expect(draft().text).toBe('/goal Sort them all');
     });
 

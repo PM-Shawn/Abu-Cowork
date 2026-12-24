@@ -107,7 +107,7 @@ vi.mock('@/core/agent/ports/chatDelta', () => ({
   }),
 }));
 vi.mock('@/core/agent/lifecycleHooks', () => ({ emitHook: vi.fn(async () => ({ blocked: false })) }));
-vi.mock('@/core/agent/planMode', () => ({ getPlanMode: () => 'off', evaluatePlanGate: () => ({ allow: true }) }));
+vi.mock('@/core/agent/planMode', () => ({ getPlanMode: () => 'off', evaluatePlanGate: () => ({ allow: true }), teamPlanNeedsUser: () => false }));
 vi.mock('@/core/session/sessionMemory', () => ({
   writeToolResultFile: async (conversationId: string, toolCallId: string) => `/data/conversations/${conversationId}/results/${toolCallId}.txt`,
 }));

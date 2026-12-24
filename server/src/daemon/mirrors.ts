@@ -11,6 +11,7 @@ import { DATA_EPOCH_SQL } from '../store/settings';
 import type { Store } from '../store/store';
 import { requireFinishedFileOps } from './fileOps';
 import { conversationDirectory, makeDirectory } from './runState';
+import { entryTeamId } from './teams';
 import { rejectReservedConversationId } from './workspaces';
 
 const indexSchema = z.object({ version: z.literal(1), entries: z.record(z.string(), z.object({
@@ -182,9 +183,10 @@ export function registerMirrorMethods(router: MethodRouter, store: Store, events
     if (updateMeta) {
       writeConversationFile(directory, 'index.json', indexText);
       writeConversationFile(directory, 'checkpoint.json', checkpointText);
-      store.db.prepare(`INSERT INTO conversations (id,title,location,location_epoch,device_id,status,created_at,updated_at)
-        VALUES (?,?,'device',${DATA_EPOCH_SQL},?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,status=excluded.status,updated_at=excluded.updated_at`)
-        .run(id, meta.title, device.deviceId, meta.status === 'running' ? 'running' : 'finished', meta.createdAt, meta.updatedAt);
+      store.db.prepare(`INSERT INTO conversations (id,title,location,location_epoch,device_id,team_id,status,created_at,updated_at)
+        VALUES (?,?,'device',${DATA_EPOCH_SQL},?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,team_id=excluded.team_id,
+        status=excluded.status,updated_at=excluded.updated_at`)
+        .run(id, meta.title, device.deviceId, entryTeamId(meta), meta.status === 'running' ? 'running' : 'finished', meta.createdAt, meta.updatedAt);
     }
     const receivedLines = received + lines.length - overlap;
     saveCursor(store, id, device.deviceId, receivedLines, nextBytes);

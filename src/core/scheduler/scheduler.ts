@@ -4,6 +4,7 @@ import { startRun } from '@/core/ports/runLauncher';
 import { getScheduleStore, type ScheduleRunRecord } from './scheduleStorePort';
 import { getSchedulerHost } from './schedulerHostPort';
 import { getTeamReader } from './teamReaderPort';
+import { countLeadingErrorRuns, TEAM_SCHEDULE_MAX_FAILURES } from './errorStreak';
 import { getI18n, format } from '../../i18n';
 import type { ScheduledTask } from '../../types/schedule';
 import type { PermissionMode } from '../permissions/permissionMode';
@@ -178,20 +179,6 @@ function describeDenials(denials: string[], mode: PermissionMode): string {
 const TICK_INTERVAL_MS = 60_000; // 60 seconds
 
 /**
- * Consecutive most-recent failed runs (runs are unshifted, newest first).
- * Drives the fail-loud auto-pause for unattended team dispatch.
- */
-export function countLeadingErrorRuns(runs: Array<{ status: string }>): number {
-  let count = 0;
-  for (const run of runs) {
-    if (run.status === 'error') count += 1;
-    else if (run.status === 'running') continue; // an unrelated in-flight run doesn't break the streak
-    else break;
-  }
-  return count;
-}
-
-/**
  * How long a dispatch waits for the BUILT-IN browser runtime before freezing
  * this run's tool roster (issue #389).
  *
@@ -247,7 +234,7 @@ class SchedulerEngine {
     if (!task.teamId) return;
     const store = getScheduleStore();
     const fresh = store.get(task.id);
-    if (fresh && countLeadingErrorRuns(fresh.runs) >= 2) {
+    if (fresh && countLeadingErrorRuns(fresh.runs) >= TEAM_SCHEDULE_MAX_FAILURES) {
       store.upsert({ ...fresh, status: 'paused', nextRunAt: undefined, catchupPending: undefined, updatedAt: Date.now() });
       getSchedulerHost().notifyTaskError(format(getI18n().schedule.teamAutoPaused, { name: task.name }));
     }

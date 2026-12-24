@@ -3,6 +3,7 @@ import { cloudConnection, type CloudConnection, type CloudSnapshot } from '@/cor
 import { isCloudAvailable } from '@/core/cloud/bridge';
 import { installDesktopLibrarySync } from '@/core/cloud/migrationManifest';
 import { installDeviceSkillSync } from '@/core/cloud/deviceSkillSync';
+import { installTeamSync } from '@/core/cloud/teamSync';
 
 /** The connection the cloud views use: the app's own, or one a test builds with its own host. */
 export const CloudConnectionContext = createContext<CloudConnection>(cloudConnection);
@@ -15,6 +16,7 @@ export function useCloudConnection(): { connection: CloudConnection; snapshot: C
     if (connection === cloudConnection && isCloudAvailable()) {
       installDesktopLibrarySync(connection);
       installDeviceSkillSync(connection);
+      installTeamSync(connection);
     }
     void connection.start();
   }, [connection]);

@@ -37,6 +37,7 @@ vi.mock('./lifecycleHooks', () => ({
 vi.mock('./planMode', () => ({
   getPlanMode: () => 'off',
   evaluatePlanGate: () => mocks.planGate(),
+  teamPlanNeedsUser: () => false,
 }));
 
 vi.mock('../session/sessionMemory', () => ({

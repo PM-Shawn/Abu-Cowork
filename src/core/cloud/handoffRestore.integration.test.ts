@@ -54,6 +54,7 @@ const host = vi.hoisted(() => ({
   others: {} as Record<string, Entry>,
 }));
 vi.mock('./connection', () => ({ cloudConnection: {
+  prepareRuns: async () => {},
   getSnapshot: () => ({ status: 'connected', revision: 1, server: host }),
   connectionClock: () => ({ hello: { dataEpoch: host.dataEpoch, capabilities: ['liveOutput'] }, correction: 0 }),
   onOutput: () => () => {},

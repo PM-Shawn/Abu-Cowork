@@ -13,3 +13,6 @@ export { contextUsage, MIRROR_REQUEST_BYTES, MIRROR_CHUNK_BASE64_LENGTH, runFail
 export { TASK_PREFERENCE_KEYS, taskPreferences } from './methods/library.ts';
 export type { TodoProposal } from './methods/todos.ts';
 export { deviceSkillList, type DeviceSkill } from './methods/deviceSkills.ts';
+export {
+  MAX_TEAM_MEMBERS, MAX_TEAM_NOTE_LENGTH, MAX_TEAM_PLAN_STEP_LENGTH, MAX_TEAM_PLAN_STEPS, MAX_TEAMS, teamDefinition, type TeamDefinition,
+} from './methods/teams.ts';

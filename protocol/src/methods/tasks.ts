@@ -5,6 +5,8 @@ import { filePath } from './files.ts';
 
 export const permissionMode = z.enum(['standard', 'smart', 'autonomous']);
 const modelRef = z.strictObject({ providerId: id, modelId: id });
+/** The team of a cloud conversation. Without a name when the server no longer has the team. */
+const conversationTeam = z.strictObject({ id, name: z.string().min(1).optional() });
 /** How much of the model's context window the last request of a conversation took, and by what. */
 export const contextUsage = z.strictObject({
   percent: z.int().min(0).max(100), tokensUsed: uint, tokensMax: z.int().positive(), messageCountAtPublish: uint,
@@ -26,14 +28,15 @@ export const generatedTitle = z.string().trim().min(1).max(120).regex(/^[^\r\n]+
  * trigger run. `restoredElsewhere` is the error a run that `handoff.reclaim` stopped records in its
  * automation history. `environmentLost` ends a run whose task environment can no longer be
  * resumed: it is missing, another owner replaced it, or a server update changed its parameters;
- * the conversation's next message starts in a new environment. The desktop words each reason in
+ * the conversation's next message starts in a new environment. `teamUnavailable`: the server no
+ * longer has the team of the conversation, or the team's leader. The desktop words each reason in
  * its interface language (`runFailureText`).
  */
 export const runFailureReason = z.enum([
   'settingsNotSynced', 'noModelConfigured',
   'writableLimit', 'lowSpace', 'workspaceUnreadable',
   'eventTooLarge', 'eventQueueFull', 'watchPermissionDenied', 'watchLimitReached', 'watchTooLarge',
-  'restoredElsewhere', 'environmentLost',
+  'restoredElsewhere', 'environmentLost', 'teamUnavailable',
 ]);
 
 export const MIRROR_REQUEST_BYTES = 8 * 1024 ** 2;
@@ -132,6 +135,8 @@ const conversationItem = z.strictObject({
   // `conversation.settings` tells them. Absent until the conversation has them of its own.
   model: modelRef.optional(),
   permissionMode: permissionMode.optional(),
+  // A cloud task: the team its next run works with, as `conversation.settings` tells it.
+  team: conversationTeam.optional(),
   // A cloud task: the last `conversation.usage` of its runs.
   contextUsage: contextUsage.optional(),
   // A cloud task whose last run is a compaction: that run, as its `run.state` tells it.
@@ -209,6 +214,8 @@ export const taskMethods = {
       workspace,
       origin: taskOrigin,
       goal: z.strictObject({ objective: z.string().min(1).max(2000) }).optional(),
+      // A team the server has (servers advertising `teams`).
+      teamId: id.optional(),
     }),
     // `queuePosition` is there while the task waits in the queue: the tasks ahead of it, 0 at its head.
     result: z.strictObject({ conversationId: id, queuePosition: uint.optional(), goal: conversationGoal.optional() }),
@@ -234,14 +241,16 @@ export const taskMethods = {
     }),
     result: ack,
   },
-  // The model or the permission mode the person picked in a cloud conversation. A run in progress
-  // keeps its model and its next step works under the new permission mode; the answer comes once
-  // the worker took the mode. A model the server cannot run answers `noModelConfigured`.
+  // The model, the permission mode or the team the person picked in a cloud conversation; `teamId`
+  // null takes the team away. A run in progress keeps its model and its team, and its next step
+  // works under the new permission mode; the answer comes once the worker took the mode. A model
+  // the server cannot run answers `noModelConfigured`.
   'tasks.configure': {
-    params: mutation({ conversationId: id, dataEpoch: id, model: modelRef.optional(), permissionMode: permissionMode.optional() })
-      .refine(({ model, permissionMode: mode }) => model !== undefined || mode !== undefined, {
-        message: 'A change of the settings names a model or a permission mode',
-      }),
+    params: mutation({
+      conversationId: id, dataEpoch: id, model: modelRef.optional(), permissionMode: permissionMode.optional(), teamId: id.nullable().optional(),
+    }).refine(({ model, permissionMode: mode, teamId }) => model !== undefined || mode !== undefined || teamId !== undefined, {
+      message: 'A change of the settings names a model, a permission mode or a team',
+    }),
     result: ack,
   },
   // `/compact` in a cloud conversation with no run in progress. The compaction is a run of its own:
@@ -323,8 +332,10 @@ export const taskEvents = {
   'conversation.mirrorChanged': z.strictObject({ conversationId: id, receivedLines: uint }),
   // A cloud conversation's goal changed; null once it has none.
   'goal.changed': z.strictObject({ conversationId: id, goal: conversationGoal.nullable() }),
-  // A cloud conversation's model and permission mode after `tasks.configure` changed one of them.
-  'conversation.settings': z.strictObject({ conversationId: id, model: modelRef.optional(), permissionMode: permissionMode.optional() }),
+  // A cloud conversation's model, permission mode and team after `tasks.configure` changed one of them.
+  'conversation.settings': z.strictObject({
+    conversationId: id, model: modelRef.optional(), permissionMode: permissionMode.optional(), team: conversationTeam.optional(),
+  }),
   // The context use of a running cloud conversation, for each request to the model.
   'conversation.usage': z.strictObject({ conversationId: id, usage: contextUsage }),
   notification: z.strictObject({

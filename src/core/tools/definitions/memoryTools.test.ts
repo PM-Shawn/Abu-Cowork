@@ -34,7 +34,8 @@ const mockGetPlanMode = vi.fn();
 const mockSetPlanMode = vi.fn();
 const mockRequestUserQuestion = vi.fn();
 
-vi.mock('../../agent/planMode', () => ({
+vi.mock('../../agent/planMode', async importOriginal => ({
+  ...await importOriginal<typeof import('../../agent/planMode')>(),
   getPlanMode: (...a: unknown[]) => mockGetPlanMode(...a),
   setPlanMode: (...a: unknown[]) => mockSetPlanMode(...a),
 }));
@@ -562,6 +563,16 @@ describe('reportPlanTool — plan-mode approval (B1)', () => {
       expect(mockSetPlanMode).not.toHaveBeenCalled();
       expect(useTaskExecutionStore.getState().executions['exec-1'].plannedSteps).toHaveLength(2);
       expect(result).toContain('Execution plan recorded');
+    });
+
+    it('strict team in a cloud run that waits for the user asks for the approval', async () => {
+      const t = getI18n().toolResult.memory;
+      mockGetPlanMode.mockReturnValue('off');
+      mockRequestUserQuestion.mockResolvedValue({ answers: [{ header: t.planApprovalHeaderTeam, question: 'q', selected: [t.planApproveLabelTeam] }] });
+      const result = await reportPlanTool.execute(input, { ...ctx, teamRequirePlanApproval: true, interactionMode: 'background', waitsForUser: true });
+      expect(mockRequestUserQuestion).toHaveBeenCalledOnce();
+      expect(mockSetPlanMode).toHaveBeenLastCalledWith('c1', 'approved');
+      expect(result).toContain('approved');
     });
 
     it('strict team: a rejected plan stays in planning and does not land', async () => {

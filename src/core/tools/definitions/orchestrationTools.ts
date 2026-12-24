@@ -128,7 +128,8 @@ export const runAgentBatchTool: ToolDefinition = {
       if (toolExecContext?.teamRoster && !isTeamRosterMember(toolExecContext.teamRoster, agentName)) {
         return format(ot.errBatchNotTeamMember, { i, agentName: agentName ?? (agentType ? `type:${agentType}` : getI18n().toolResult.valueNone), roster: toolExecContext.teamRoster.join(', ') });
       }
-      if (agentType && PRESET_AGENTS[agentType]) {
+      // In a team the roster member the task names does it.
+      if (!toolExecContext?.teamRoster && agentType && PRESET_AGENTS[agentType]) {
         agent = buildPresetAgent(agentType);
       } else if (agentName) {
         agent = agentRegistry.getAgent(agentName);

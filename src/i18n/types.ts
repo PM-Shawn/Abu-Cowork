@@ -4803,6 +4803,7 @@ export interface TranslationDict {
     runFailedWatchTooLarge: string;
     runStoppedRestoredElsewhere: string;
     runFailedEnvironmentLost: string;
+    runFailedTeamUnavailable: string;
     management: {
       storage: string;
       folders: string;
@@ -4898,6 +4899,11 @@ export interface TranslationDict {
     cloudFileExcluded: string;
     wordsOnlyMessage: string;
     imageEditNeedsUpdate: string;
+    teamMissing: string;
+    teamOfOrganization: string;
+    teamLeaderMissing: string;
+    teamNeedsUpdate: string;
+    moveTeamLeaderMissing: string;
     savedFileNotice: string;
     scanFailed: string;
     scanFolderNotPicked: string;

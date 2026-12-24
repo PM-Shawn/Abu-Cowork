@@ -207,6 +207,7 @@ export class ServerGoals {
         ...(meta.permissionMode ? { permissionMode: meta.permissionMode } : {}),
         ...(meta.model ? { model: meta.model } : {}),
         ...(meta.goal ? { goal: meta.goal } : {}),
+        ...(meta.teamId ? { teamId: meta.teamId } : {}),
         ...(meta.scheduledTaskId ? { scheduledTaskId: meta.scheduledTaskId } : {}),
         ...(meta.triggerId ? { triggerId: meta.triggerId } : {}),
       };
@@ -218,9 +219,9 @@ export class ServerGoals {
   };
 
   private meta(conversationId: string): ConversationMeta | undefined {
-    const row = this.store.db.prepare(`SELECT id, title, permission_mode, model, created_at, updated_at FROM conversations
+    const row = this.store.db.prepare(`SELECT id, title, permission_mode, model, team_id, created_at, updated_at FROM conversations
       WHERE id = ? AND deleted_at IS NULL`).get(conversationId) as {
-      id: string; title: string; permission_mode: string | null; model: string | null; created_at: number; updated_at: number;
+      id: string; title: string; permission_mode: string | null; model: string | null; team_id: string | null; created_at: number; updated_at: number;
     } | undefined;
     if (!row) return undefined;
     const goal = readGoal(this.store, conversationId);
@@ -245,6 +246,7 @@ export class ServerGoals {
       ...(row.permission_mode ? { permissionMode: row.permission_mode as ConversationMeta['permissionMode'] } : {}),
       ...(row.model ? { model: JSON.parse(row.model) as ConversationMeta['model'] } : {}),
       ...(goal ? { goal } : {}),
+      ...(row.team_id ? { teamId: row.team_id } : {}),
       ...(schedule ? { scheduledTaskId: schedule.schedule_id } : {}),
       ...(trigger ? { triggerId: trigger.trigger_id } : {}),
     };

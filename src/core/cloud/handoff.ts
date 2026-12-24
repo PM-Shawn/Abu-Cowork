@@ -1,7 +1,10 @@
 import { appDataDir, join } from '@tauri-apps/api/path';
-import { events, methods, RpcErrorCode } from '@abu/protocol';
+import { events, methods, RpcErrorCode, teamDefinition, type TeamDefinition } from '@abu/protocol';
 import { z } from 'zod';
+import { agentRegistry } from '@/core/agent/registry';
+import { pluginActivationRecordsReady } from '@/core/plugin/activationPolicy';
 import { useChatStore } from '@/stores/chatStore';
+import { getVisibleTeamById } from '@/stores/teamStore';
 import { showWriteBackInConversation, useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { useToastStore } from '@/stores/toastStore';
 import { useSettingsStore } from '@/stores/settingsStore';
@@ -23,6 +26,8 @@ import { logMoveFailure, MoveNoSpaceError, MoveRefusedError } from './moveFailur
 import { parseNamespacedToolName } from '@/core/mcp/toolName';
 import { format, getI18n } from '@/i18n';
 import { cloudConnection } from './connection';
+import { addServedTeam, serverTeamId } from './conversationTeams';
+import { cloudTeamRefusal, teamsRead } from './teamSync';
 import { mergeCloudMessages } from './liveOutput';
 import { confirmDeletionUnderWay, deleteCopyOfDeleted } from './conversationDeletion';
 import { CloudDisconnectedError, CloudRpcError, type CloudEvent } from './client';
@@ -51,6 +56,8 @@ const installedDetails = z.strictObject({
   workspacePath: z.string().nullable().optional(),
   plannedSteps: z.array(z.object({ index: z.int(), description: z.string(), status: z.enum(['pending', 'in_progress', 'completed']), owner: z.string().optional() })),
   armed: z.object({ goalId: z.string(), roundsStarted: z.int().nonnegative() }).optional(),
+  /** A team this computer did not have when the package arrived; null when the server had none either. */
+  team: teamDefinition.nullable().optional(),
   queuedInputs: methods['handoff.toCloud'].params.shape.package.shape.queuedInputs.unwrap(),
 });
 const requests = new Map<string, string>();
@@ -436,7 +443,7 @@ export async function showServerConversation(item: Pick<ListedConversation, 'id'
   const messages = projectLedger({ ledgerText: files['messages.jsonl'], snapshotText: files['stream-snapshot.json'] && JSON.stringify(files['stream-snapshot.json']) }).messages;
   const meta = zEntry(files['index.json'], id);
   if (!meta) throw new Error('The server copy does not name its conversation');
-  const entry: ConversationEntry = { ...meta, id, readOnly: true, messageCount: messages.length };
+  const entry: ConversationEntry = { ...meta, id, teamId: serverTeamId(id), readOnly: true, messageCount: messages.length };
   await updateIndexEntry(entry);
   await flushIndex();
   useChatStore.setState(s => { s.conversationIndex[id] = entry; });
@@ -444,6 +451,31 @@ export async function showServerConversation(item: Pick<ListedConversation, 'id'
   requirePair(host.serverId, host.deviceId);
   joinServerConversation(id, host.serverId);
   return 'shown';
+}
+
+/**
+ * The team a conversation takes with it to the cloud; none for a team that was deleted, which the
+ * conversation works without here as well. Throws for a team that works on this computer only.
+ */
+async function cloudTeamId(meta: Pick<ConversationEntry, 'teamId' | 'readOnly'> | undefined): Promise<string | undefined> {
+  if (!meta?.teamId || meta.readOnly) return undefined;
+  await teamsRead();
+  const refusal = cloudTeamRefusal(cloudConnection, meta.teamId);
+  if (!refusal) return meta.teamId;
+  if (refusal !== 'missing') throw new MoveRefusedError(refusal, 'The team of this conversation works on this computer only');
+  if (!pluginActivationRecordsReady()) throw new MoveRefusedError('unavailable', 'The teams of this computer have not been read');
+  return undefined;
+}
+
+/**
+ * The server's definition of the team `teamId`, which this computer gets with a conversation moved
+ * back to it; null when the server has none, undefined when no team comes or this computer has it.
+ */
+async function arrivingTeam(host: CloudTaskDeps, teamId: string | undefined): Promise<TeamDefinition | null | undefined> {
+  if (!teamId) return undefined;
+  await teamsRead();
+  if (getVisibleTeamById(teamId)) return undefined;
+  return (await host.call('teams.get', { teamId })).team;
 }
 
 export async function handoffToCloud(conversationId: string, signal?: AbortSignal): Promise<void> {
@@ -460,7 +492,9 @@ export async function handoffToCloud(conversationId: string, signal?: AbortSigna
       return connection.host(action, params);
     },
   };
-  // A conversation in the cloud, moving or gone is refused before anything of the move is written.
+  // A conversation in the cloud, moving or gone is refused before anything of the move is written,
+  // as is one whose team stays on this computer.
+  await cloudTeamId(useChatStore.getState().conversationIndex[conversationId]);
   const current = useChatStore.getState().conversationIndex[conversationId];
   if (!current || current.readOnly) throw new MoveRefusedError('unavailable', 'This conversation is unavailable for handoff');
   const token = claim(conversationId);
@@ -520,7 +554,9 @@ export async function handoffToCloud(conversationId: string, signal?: AbortSigna
     await flushWrites();
     await flushIndex();
     const meta = (await loadIndex()).entries[conversationId];
-    const files = await readConversationFiles(meta, cloudId);
+    const { teamId: _teamId, ...unteamed } = meta;
+    const teamId = await cloudTeamId(meta);
+    const files = await readConversationFiles(teamId ? meta : unteamed, cloudId);
     const settings = useSettingsStore.getState();
     const permissionMode = meta.permissionMode ?? settings.permissionMode;
     const livePlan = useTaskExecutionStore.getState().getExecutionByConversationId(conversationId)?.plannedSteps;
@@ -539,6 +575,7 @@ export async function handoffToCloud(conversationId: string, signal?: AbortSigna
       if (result.status === 'noSpace') throw new MoveNoSpaceError(result.neededBytes, result.freeBytes);
       uploadId = result.uploadId;
     }
+    await cloudConnection.prepareRuns();
     signal?.throwIfAborted();
     requirePair(host.serverId, host.deviceId);
     if (!sameCloudOrigin(target, currentInputOrigin(conversationId))) throw new PairChangedError();
@@ -619,8 +656,10 @@ export async function moveBackToThisComputer(conversationId: string): Promise<vo
   try {
     const listRevision = cloudConnection.getSnapshot().revision;
     const item = (await listConversations(host)).items.find(item => item.id === cloudId);
+    const team = item?.location === 'cloud' ? await arrivingTeam(host, item.team?.id) : undefined;
     readingLocation.delete(requestId);
     if (requests.get(conversationId) !== requestId) return;
+    if (team && !agentRegistry.getAgent(team.leader)) throw new MoveRefusedError('teamLeaderNotHere', 'The leader of the team is not on this computer');
     if (item?.location !== 'cloud') throw new MoveRefusedError('gone', 'The conversation is no longer on the server');
     const origin = currentInputOrigin(conversationId);
     const snapshot = cloudConnection.getSnapshot();
@@ -711,7 +750,7 @@ async function installMoveBack(id: string, chosenFolder?: string): Promise<void>
     ? await host.host<string | null>('writeBack.folder', { serverId: host.serverId, conversationId: cloudId })
     : null;
   const root = chosenFolder ?? kept ?? old?.workspacePath;
-  const details = installedDetails.parse({ files, dataEpoch: host.dataEpoch,
+  const details = installedDetails.parse({ files, dataEpoch: host.dataEpoch, team: await arrivingTeam(host, packagedTeamId(files['index.json'], cloudId)),
     workspacePath: root, permissionMode: packet.permissionMode, goal: packet.goal,
     plannedSteps: packet.plannedSteps, queuedInputs: packet.queuedInputs ?? [],
     armed: packet.goal?.armed && goal ? { goalId: goal.id, roundsStarted: goal.roundsStarted } : undefined });
@@ -787,8 +826,10 @@ async function completeInstalled(id: string, move: InstalledMove) {
   let entry = { ...old, readOnly: false };
   if (!move.filesInstalled) {
     const meta = zEntry(details.files['index.json'], cloudId);
+    const teamId = details.team === undefined ? packagedTeamId(details.files['index.json'], cloudId)
+      : details.team ? await addServedTeam(details.team) : undefined;
     await installFiles(id, details.files);
-    entry = { ...old, ...meta, id, readOnly: false, permissionMode: details.permissionMode, workspacePath: details.workspacePath,
+    entry = { ...old, ...meta, id, teamId, readOnly: false, permissionMode: details.permissionMode, workspacePath: details.workspacePath,
       goal: details.goal ? sanitizeGoalState(details.goal.state) : undefined, model: meta.model ?? old?.model };
   }
   const messages = await loadMessages(id, { strictRead: true });
@@ -934,6 +975,11 @@ function zEntry(index: Record<string, unknown>, id: string) {
     updatedAt: z.int().nonnegative(), lastUserMessageAt: z.int().nonnegative().nullable().optional(), totalCost: z.number().nonnegative().optional(),
     model: methods['tasks.create'].params.shape.model.optional(),
     permissionMode: methods['tasks.create'].params.shape.permissionMode.optional() })) }).parse(index).entries[id];
+}
+
+/** The team the server names for its conversation `id` in a package. */
+function packagedTeamId(index: Record<string, unknown>, id: string): string | undefined {
+  return z.object({ entries: z.record(z.string(), z.object({ teamId: z.string().optional() })) }).parse(index).entries[id]?.teamId;
 }
 
 interface HandoffIdentity {

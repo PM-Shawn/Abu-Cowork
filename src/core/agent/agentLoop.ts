@@ -302,7 +302,7 @@ import {
   drainWorkspaceRequest,
   drainUserQuestions,
 } from './permissionBridge';
-import { clearPlanMode, setPlanMode, evaluatePlanGate, getPlanMode } from './planMode';
+import { clearPlanMode, setPlanMode, evaluatePlanGate, getPlanMode, teamPlanNeedsUser } from './planMode';
 import { drainCapabilitySetupRequests } from '../capabilityPlugins/setupBridge';
 import { imSenderInAllowlistOf } from '../permissions/imSenderTrust';
 
@@ -1172,6 +1172,9 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
     scheduledTaskId: precomputeConversation?.scheduledTaskId,
     initiatedBy: options?.initiatedBy,
   });
+  // A run that saves its progress (a cloud run) waits by suspending and resumes with the answer; one
+  // that an automation started has nobody to wait for.
+  const waitsForUser = continuation && !options?.runPermissionCeiling ? true : undefined;
   const precomputeToolContext: ToolExecutionContext = {
     operationOwner: options?.operationOwner,
     abortSignal: abortController.signal,
@@ -1183,6 +1186,7 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
     permissionMode: effectivePermissionMode(precomputeConversation?.permissionMode),
     authorizationScopeId: options?.authorizationScopeId,
     runPermissionCeiling: options?.runPermissionCeiling,
+    waitsForUser,
   };
   precomputeToolContext.skillCommandApproval =
     options?.skillCommandApprovalFactory?.(precomputeToolContext);
@@ -1243,7 +1247,7 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
       ? 'Durable delegation requires its execution host'
       : 'Durable delegation requires progress storage');
   }
-  if (!restored && route.team?.requirePlanApproval && precomputeToolContext.interactionMode !== 'background') {
+  if (!restored && teamPlanNeedsUser({ ...precomputeToolContext, teamRequirePlanApproval: route.team?.requirePlanApproval })) {
     setPlanMode(conversationId, 'planning');
   }
   options?.runtimeEvent?.('agent_route_selected', {
@@ -1292,6 +1296,7 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
     initiatedBy: options?.initiatedBy,
     permissionMode: effectivePermissionMode(_convForContext?.permissionMode),
     runPermissionCeiling: options?.runPermissionCeiling,
+    waitsForUser,
     // Team mode: roster the leader may delegate to (enforced in the dispatch tools).
     teamRoster: route.team ? teamRosterNames(route.team) : undefined,
     teamRequirePlanApproval: route.team?.requirePlanApproval === true ? true : undefined,
@@ -1597,7 +1602,7 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
       }
       const planGate = evaluatePlanGate({ toolName: TOOL_NAMES.DELEGATE_TO_AGENT, toolReadOnly: false,
         planMode: getPlanMode(conversationId),
-        requirePlanApproval: toolContext.teamRequirePlanApproval && toolContext.interactionMode !== 'background' });
+        requirePlanApproval: teamPlanNeedsUser(toolContext) });
       if (!planGate.allow) throw new Error(planGate.reason);
       const delegatedUserTurn = delegateState?.input.delegatedUserTurn
         ?? await materializeDelegatedUserTurn({ conversationId, loopId, signal: subagentSignal });
@@ -2127,7 +2132,7 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
     const atSteeringBoundary = toolStepJustFinished;
     toolStepJustFinished = false;
     // The daemon owns steering for cloud runs, independently of their tool authorization scope.
-    if (atSteeringBoundary && (runInteractionMode === 'foreground' || (continuation && !options?.runPermissionCeiling))) {
+    if (atSteeringBoundary && (runInteractionMode === 'foreground' || waitsForUser)) {
       const steered = await takeSteeringInputs(conversationId, loopId);
       if (steered.length > 0 && abortController.signal.aborted) {
         if (getConversationReader().getConversation(conversationId)) {

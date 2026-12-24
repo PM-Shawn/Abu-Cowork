@@ -41,6 +41,7 @@ import { deviceOnlyConnectors } from './migrationManifest';
 import { finishMoveBack, keepCloudTaskConversation, moveUsesUpload } from './handoff';
 import { localConversationId, serverConversationId, useHandoffStore } from './handoffStore';
 import { cloudConversationOf } from './conversationPlace';
+import { followConversationTeams } from './conversationTeams';
 import {
   abortUpload,
   createCloudTask,
@@ -997,11 +998,13 @@ export function startCloudTaskWatch(
 
   const stopEvents = connection.onEvent(handleEvent);
   const stopWatch = watchCloudTasks({ connection, onPowerResume: subscribePowerResume, resume: readLists });
+  const stopTeams = followConversationTeams(connection);
   void connection.start();
   return () => {
     stopped = true;
     goalChanges.clear();
     stopWatch();
+    stopTeams();
     stopEvents();
   };
 }

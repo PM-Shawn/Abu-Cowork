@@ -23,15 +23,16 @@ import runCompactionSql from '../../migrations/0019_run_compaction.sql?raw';
 import imageEditsSql from '../../migrations/0020_image_edits.sql?raw';
 import libraryCommitsSql from '../../migrations/0021_library_commits.sql?raw';
 import todoProposalsSql from '../../migrations/0022_todo_proposals.sql?raw';
+import teamsSql from '../../migrations/0023_teams.sql?raw';
 import { createSecretBox, type SecretBox } from './secrets';
 
-export const SCHEMA_VERSION = 22;
+export const SCHEMA_VERSION = 23;
 const MIGRATIONS: readonly string[] = [
   initSql, automationsSql, externalOpsRemindedAtSql, cloudTransfersSql, handoffStorageSql,
   locationEpochSql, conversationFilesDeletedSql, attachmentMessagesSql, goalArmingSql, dockerOwnershipSql,
   taskEnvironmentsSql, environmentOperationsSql, environmentChangesSql, revisionsSql, backupLifecycleSql,
   taskCreateRequestsSql, runModelSql, contextUsageSql, runCompactionSql, imageEditsSql,
-  libraryCommitsSql, todoProposalsSql,
+  libraryCommitsSql, todoProposalsSql, teamsSql,
 ];
 /** The version whose migration adds `conversations.location_epoch`. */
 const LOCATION_EPOCH_VERSION = MIGRATIONS.indexOf(locationEpochSql) + 1;

@@ -38,6 +38,7 @@ const desk = vi.hoisted(() => ({
   files: new Map<string, string>(),
 }));
 vi.mock('./connection', () => ({ cloudConnection: {
+  prepareRuns: async () => {},
   getSnapshot: () => ({ status: 'connected', server: { serverId: desk.serverId, deviceId: desk.deviceId }, revision: 1 }),
   call: (method: string, params: unknown) => desk.call(method, params),
   connectionClock: () => desk.clock(),

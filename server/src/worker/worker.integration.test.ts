@@ -5013,6 +5013,91 @@ document.getElementById('user').addEventListener('input', () => {
     expect(toolResults(run.model.calls[1]).ask_user_question).toContain('reports');
   }, 30_000);
 
+  describe('a team', () => {
+    type Team = NonNullable<WorkerStartParams['team']>;
+    const team: Team = { id: 'team-1', name: 'Reports', leader: 'lead', members: ['reader', 'writer'], missingMembers: 0, requirePlanApproval: false };
+    async function hire(root: string, ...names: string[]) {
+      for (const name of names) {
+        const directory = path.join(root, 'data', 'home', '.abu', 'agents', name);
+        await fs.mkdir(directory, { recursive: true });
+        await fs.writeFile(path.join(directory, 'AGENT.md'), `---\nname: ${name}\ndescription: Works as ${name}\n---\nBody of ${name}.`);
+      }
+    }
+    const handOff = (id: string, agent: string, task: string) => ({ id, name: 'delegate_to_agent', input: { agent_name: agent, task } });
+    const savedBounds = (attempt: WorkerAttempt) => requestsOf(attempt, 'state.save')
+      .map(save => (save.state as { loop?: { teamBounds?: { dispatches: number; admitted?: string[] } } }).loop?.teamBounds).findLast(Boolean);
+
+    it('is led by its leader, gives work to its own members only, and counts a hand-off that waited once', async () => {
+      const run = await fixture((call, index) => {
+        if (index === 0) return { calls: [handOff('outside', 'stranger', 'Help.'), handOff('inside', 'reader', 'TASK_READ')] };
+        if (JSON.stringify(call.messages).includes('Body of reader')) {
+          return index === 1 ? { calls: [{ id: 'cleanup', name: 'run_command', input: { command: 'rm -f note.txt' } }] } : 'The note is gone.';
+        }
+        return 'Everything is reported.';
+      });
+      await hire(run.root, 'lead', 'reader', 'writer', 'stranger');
+      const first = await launch(run.options({ start: { team } }));
+      expect((await settle(first)).settled, first.stderr()).toMatchObject({ stopReason: 'suspended' });
+      const system = JSON.stringify(run.model.calls[0].messages[0]);
+      expect(system).toContain('### Team: Reports');
+      expect(system).toContain('Body of lead.');
+      expect(system).toContain('the task waits for the user');
+      const wait = requestsOf(first, 'wait.enter')[0];
+      expect(wait).toMatchObject({ kind: 'approval', detail: { command: 'rm -f note.txt' } });
+
+      run.store.approvals.set(String(wait.toolUseId), { decision: 'allow' });
+      const second = await launch(run.options({ start: { mode: 'resume', message: undefined, team } }));
+      expect((await settle(second)).settled, second.stderr()).toMatchObject({ stopReason: 'completed' });
+      expect(requestsOf(second, 'env.exec')).toHaveLength(1);
+      expect(recordedCall(second, 'outside')).toMatchObject({ result: expect.stringContaining('reader, writer') });
+      expect(recordedCall(second, 'inside')).toMatchObject({ result: expect.stringContaining('The note is gone.') });
+      expect(savedBounds(second)).toMatchObject({ dispatches: 1 });
+    }, 40_000);
+
+    it('gives no work before the user confirms the split, asks once, and then starts the members', async () => {
+      const plan = { steps: [{ content: 'Read the figures', owner: 'reader' }, { content: 'Write the report', owner: 'writer' }] };
+      const run = await fixture((call, index) => {
+        const text = JSON.stringify(call.messages);
+        if (text.includes('Body of reader')) return 'Total 15.';
+        if (text.includes('Body of writer')) return 'Report written.';
+        return [
+          { calls: [handOff('early', 'reader', 'TASK_READ')] },
+          { calls: [{ id: 'call-plan', name: 'report_plan', input: plan }] },
+          { calls: [{ id: 'both', name: 'run_agent_batch', input: { tasks: [{ agent_name: 'reader', task: 'TASK_READ' }, { agent_name: 'writer', type: 'executor', task: 'TASK_WRITE' }] } }] },
+        ][index] ?? 'Everything is reported.';
+      });
+      await hire(run.root, 'lead', 'reader', 'writer');
+      const strict = { ...team, requirePlanApproval: true };
+      const first = await launch(run.options({ start: { team: strict } }));
+      expect((await settle(first)).settled, first.stderr()).toMatchObject({ stopReason: 'suspended' });
+      expect(run.model.calls).toHaveLength(2);
+      const wait = requestsOf(first, 'wait.enter')[0];
+      expect(wait).toMatchObject({ kind: 'question', detail: { toolName: 'report_plan' } });
+      const { payload } = wait.detail as { payload: { questions: Array<{ header: string; question: string; options: Array<{ label: string }> }> } };
+      const [{ header, question: asked, options }] = payload.questions;
+      expect(asked).toContain('Write the report');
+
+      run.store.answers.set(String(wait.toolUseId), [{ header, question: asked, selected: [options[0].label] }]);
+      const second = await launch(run.options({ start: { mode: 'resume', message: undefined, team: strict } }));
+      expect((await settle(second)).settled, second.stderr()).toMatchObject({ stopReason: 'completed' });
+      expect(requestsOf(second, 'wait.enter')).toEqual([]);
+      expect(recordedCall(second, 'both')).toMatchObject({ result: expect.stringMatching(/Total 15\.[\s\S]*Report written\./) });
+      expect(savedBounds(second)).toMatchObject({ dispatches: 2 });
+    }, 40_000);
+
+    it('starts at once in a scheduled run, which has nobody to confirm the split', async () => {
+      const run = await fixture((call, index) => JSON.stringify(call.messages).includes('Body of reader') ? 'Total 15.'
+        : index === 0 ? { calls: [handOff('inside', 'reader', 'TASK_READ')] } : 'Everything is reported.');
+      await hire(run.root, 'lead', 'reader', 'writer');
+      const attempt = await launch(run.options({ start: {
+        team: { ...team, requirePlanApproval: true }, runPermissionCeiling: { version: 1, source: 'scheduler', capability: 'scheduled', allowedTools: ['delegate_to_agent', 'report_plan', 'read_file'] },
+      } }));
+      expect((await settle(attempt)).settled, attempt.stderr()).toMatchObject({ stopReason: 'completed' });
+      expect(requestsOf(attempt, 'wait.enter')).toEqual([]);
+      expect(recordedCall(attempt, 'inside')).toMatchObject({ result: expect.stringContaining('Total 15.') });
+    }, 30_000);
+  });
+
   describe('a plan with a step that deletes', () => {
     const plan = { steps: ['Read the note', 'Delete the old note'] };
     const planCall = { id: 'call-plan', name: 'report_plan', input: plan };

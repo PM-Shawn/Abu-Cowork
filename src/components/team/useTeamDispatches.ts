@@ -7,6 +7,8 @@ import { useDiscoveryStore } from '@/stores/discoveryStore';
 import { usePluginStore } from '@/stores/pluginStore';
 import { resolveTeamRouteContext } from '@/core/team/teamRouteResolver';
 import type { TeamRouteContext } from '@/core/team/leaderRoute';
+import { servedTeamContext } from '@/core/cloud/conversationTeams';
+import { useServedTeam } from '@/hooks/useServedTeam';
 import { collectMemberDispatches, summarizeByMember, type MemberDispatch, type MemberSummary } from './teamDispatches';
 
 /** The leader's or a member's definition by name; a bare stand-in when the roster changed. */
@@ -27,8 +29,9 @@ export function useConversationTeam(conversationId: string): TeamRouteContext | 
   // publishes BEFORE that read — so readiness must be a dependency too, or a
   // restored team conversation keeps its user experts listed as unavailable.
   const pluginRecordsReady = usePluginStore((s) => s.activationReady);
+  const served = useServedTeam(conversationId);
   // `teams` / `agents` / `pluginRecordsReady` are the reactive dependencies; resolveTeamRouteContext reads through the stores.
-  return useMemo(() => resolveTeamRouteContext(teamId), [teamId, teams, agents, pluginRecordsReady]); // eslint-disable-line react-hooks/exhaustive-deps
+  return useMemo(() => resolveTeamRouteContext(teamId) ?? (served ? servedTeamContext(served) : null), [teamId, served, teams, agents, pluginRecordsReady]); // eslint-disable-line react-hooks/exhaustive-deps
 }
 
 /**

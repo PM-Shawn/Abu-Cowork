@@ -10,6 +10,7 @@ import { testStore } from '../testing/fixtures';
 import { openFileSession, type FileSession } from './testing/fileServer';
 import type { RunService } from './runs';
 import { registerStorageMethods } from './storage';
+import { syncTeams } from './teams';
 import { createTasks, registerTaskMethods } from './workspaces';
 
 let fixture: ReturnType<typeof testStore>;
@@ -24,6 +25,7 @@ beforeEach(async () => {
   registerTaskMethods(router, createTasks(fixture.store, () => runs));
   registerStorageMethods(router, fixture.store, { deleteConversation: deleted } as unknown as RunService, undefined as never, undefined as never);
   session = await openFileSession(fixture.store, { router });
+  syncTeams(fixture.store, device(), [{ id: createRequest.params.teamId, name: 'Reports', leader: 'lead', members: [], missingMembers: 0, requirePlanApproval: false }]);
 });
 
 afterEach(async () => {

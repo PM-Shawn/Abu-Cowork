@@ -1,1 +1,1 @@
-{"jsonrpc":"2.0","id":1,"method":"tasks.configure","params":{"conversationId":"conversation-1","dataEpoch":"epoch-1","clientRequestId":"00000000-0000-4000-8000-000000000107","model":{"providerId":"provider-1","modelId":"model-1"},"permissionMode":"smart"}}
+{"jsonrpc":"2.0","id":1,"method":"tasks.configure","params":{"conversationId":"conversation-1","dataEpoch":"epoch-1","clientRequestId":"00000000-0000-4000-8000-000000000107","model":{"providerId":"provider-1","modelId":"model-1"},"permissionMode":"smart","teamId":"team-1"}}

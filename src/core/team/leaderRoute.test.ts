@@ -186,6 +186,17 @@ describe('roster guard + prompt blocks', () => {
     expect(loose).not.toContain('Instructions from the user');
   });
 
+  it('role block says how a team works in the cloud: it waits for confirmations and goes on after a restart', () => {
+    const team = { teamId: 't', teamName: '数据小队', leader: def('lead'), members: [def('a')] };
+    const cloud = buildTeamRoleBlock(team, 'cloud');
+    expect(cloud).toContain('the task waits for the user');
+    expect(cloud).toContain('restart of the server');
+    expect(cloud).not.toContain('nobody is asked mid-run');
+    expect(cloud).not.toContain('the app restarted');
+    const lines = (block: string) => block.split('\n').filter(line => !/^1[0234]\. /.test(line));
+    expect(lines(cloud)).toEqual(lines(buildTeamRoleBlock(team)));
+  });
+
   it('role block hands the last split over as reference input, never as a skip', () => {
     const block = buildTeamRoleBlock({ teamId: 't', teamName: '数据小队', leader: def('lead'), members: [def('a')], lastPlan: { request: '出周报', steps: ['取数 @a', '汇总 @lead'] } });
     expect(block).toContain('Last time this team handled: "出周报"');

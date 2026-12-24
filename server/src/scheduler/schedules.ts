@@ -2,6 +2,7 @@ import { methods, RpcErrorCode } from '@abu/protocol';
 import type { z } from 'zod';
 import { RpcFailure } from '../link/rpcFailure';
 import type { MethodContext, MethodRouter } from '../link/session';
+import { requireTeam } from '../daemon/teams';
 import type { Store } from '../store/store';
 import type { FileSource } from '@/types/trigger';
 import type { SqliteSchedules, SqliteTriggers } from './stores';
@@ -42,9 +43,12 @@ export function createAutomationChecks(store: Store, services: Pick<AutomationMe
     if (source.type === 'file') requireFolder(source.cloudFolderId);
   }
   return {
-    schedule({ timezone, cloudFolderId }: ScheduleInput['schedule']) {
+    schedule({ id, timezone, cloudFolderId, teamId }: ScheduleInput['schedule']) {
       requireTimezone(timezone);
       requireFolder(cloudFolderId);
+      // A schedule whose team is gone can still be paused and changed; its runs say what is missing.
+      const keepsTeam = teamId !== undefined && store.db.prepare("SELECT 1 FROM schedules WHERE id=? AND json_extract(definition,'$.teamId')=?").get(id, teamId);
+      if (teamId !== undefined && !keepsTeam) requireTeam(store, teamId);
     },
     trigger,
     /** The checks that take time; `trigger` runs again where the trigger is saved. */

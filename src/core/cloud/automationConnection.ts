@@ -74,12 +74,13 @@ export function startAutomationConnection(): void {
   // A cloud task can also make or change an automation, or propose a to-do.
   cloudConnection.onEvent(({ type, payload }) => {
     if (type === 'automation.failed') {
-      const { kind, name, reason } = events['automation.failed'].parse(payload);
+      const { kind, name, reason, paused } = events['automation.failed'].parse(payload);
       const t = getI18n();
       useToastStore.getState().addToast({
         type: 'error', title: (kind === 'trigger' ? t.trigger.triggerError : t.schedule.taskError).replace('{name}', name),
         message: runFailureText(reason),
       });
+      if (paused) useToastStore.getState().addToast({ type: 'warning', title: t.schedule.teamAutoPaused.replace('{name}', name) });
     }
     if (type === 'notification' || type === 'automation.failed' || type === 'automations.changed') refresh();
     if (type === 'todos.changed') receiveTodos();

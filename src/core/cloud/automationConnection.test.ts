@@ -109,6 +109,17 @@ describe('startAutomationConnection', () => {
     ]);
   });
 
+  it('says that a schedule with a team was paused after its second failure', async () => {
+    publish({ status: 'connected', server: office, revision: 1 });
+    await vi.waitFor(() => expect(call).toHaveBeenCalledTimes(3));
+    received({ seq: 5, type: 'automation.failed', payload: { kind: 'schedule', automationId: 'report', name: 'Report', reason: 'teamUnavailable', paused: true } });
+    await vi.waitFor(() => expect(call).toHaveBeenCalledTimes(6));
+    expect(useToastStore.getState().toasts.map(({ type, title }) => ({ type, title }))).toEqual([
+      { type: 'error', title: 'Task "Report" failed' },
+      { type: 'warning', title: 'Scheduled task "Report" failed twice in a row and was paused. Resume it in Automation once fixed.' },
+    ]);
+  });
+
   it('forgets the previous server\'s automations when another server is paired', async () => {
     publish({ status: 'connected', server: office, revision: 1 });
     await vi.waitFor(() => expect(useScheduleStore.getState().cloudTasks).toEqual({ report }));

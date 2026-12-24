@@ -1,6 +1,9 @@
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
-import type { Conversation, ToolExecutionContext } from '@/types';
+import type { runFailureReason, TeamDefinition } from '@abu/protocol';
+import type { z } from 'zod';
+import type { Conversation, SubagentDefinition, ToolExecutionContext } from '@/types';
+import type { TeamRouteContext } from '@/core/team/leaderRoute';
 import type { RuntimeHost } from '@/core/agent/runtimeHost';
 import type { RuntimeModelIdentity } from '@/core/agent/runtimeModelIdentity';
 import type { OrchestrationResources } from '@/core/agent/orchestrationResources';
@@ -81,8 +84,31 @@ export interface WorkerOrchestrationInput {
   env: EnvFiles;
   locale: SupportedLocale;
   projectKey?: string;
+  /** The team of the conversation, as the run started with it. */
+  team?: TeamDefinition;
   /** This run asks the person about the personality; no later task asks again. */
   introduceSoul(): Promise<void>;
+}
+
+/** The desktop words this failure itself (`runFailureReason`). */
+const TEAM_UNAVAILABLE: z.output<typeof runFailureReason> = 'teamUnavailable';
+
+/** The team with the experts on this server. A switched-off expert still works in a team, as on the computer. */
+function workerTeam(team: TeamDefinition, findExpert: (name: string) => SubagentDefinition | undefined): TeamRouteContext {
+  const leader = findExpert(team.leader);
+  if (!leader) throw new Error(TEAM_UNAVAILABLE);
+  const members = team.members.flatMap(name => findExpert(name) ?? []);
+  const found = new Set(members.map(member => member.name));
+  return {
+    teamId: team.id, teamName: team.name, leader, members,
+    unresolvedMemberRoleIds: [
+      ...team.members.filter(name => !found.has(name)),
+      ...Array.from({ length: team.missingMembers }, (_, index) => `missing-${index}`),
+    ],
+    leaderNote: team.leaderNote,
+    requirePlanApproval: team.requirePlanApproval,
+    ...(team.lastPlan && { lastPlan: { request: team.lastPlan.request, steps: team.lastPlan.steps } }),
+  };
 }
 
 interface MountedSkill { name: string; source: string; manifests: Map<string, Uint8Array> }
@@ -221,8 +247,9 @@ export async function createWorkerOrchestrationResources(input: WorkerOrchestrat
     getSessionOutputDir: async () => ENV_WORKSPACE,
     prepareSuggestedWorkspace: async () => ENV_WORKSPACE,
     resolveTeamRouteContext: async teamId => {
-      if (teamId) throw new Error('A worker does not run teams');
-      return null;
+      if (!teamId) return null;
+      if (input.team?.id !== teamId) throw new Error(TEAM_UNAVAILABLE);
+      return workerTeam(input.team, name => agents.getAgent(name));
     },
     isWindows: () => false,
     hasElectronCommandHost: () => false,

@@ -5,8 +5,9 @@ import { ENTERPRISE_MARKET_NAME } from '@/core/plugin/enterpriseMarket';
 import { parsePluginKey } from '@/core/plugin/paths';
 import { useDiscoveryStore } from '@/stores/discoveryStore';
 import { usePluginStore } from '@/stores/pluginStore';
-import { CloudHostError, invokeCloud, isConnectionLoss } from './bridge';
+import { invokeCloud } from './bridge';
 import type { CloudConnection } from './connection';
+import { startListSync } from './listSync';
 
 /**
  * Sends the skills this computer has from its plugins and from `~/.agents/skills` to its server,
@@ -38,21 +39,13 @@ export async function readDeviceSkillFolders(): Promise<DeviceSkillFolder[]> {
   });
 }
 
-interface Sync {
-  schedule(): void;
-  /** Resolves once the list as it is now has been sent, or could not be. */
-  upToDate(): Promise<void>;
-}
-
 const installed = new WeakSet<CloudConnection>();
 
-function createSync(connection: CloudConnection): Sync {
+function createSend(connection: CloudConnection): () => Promise<void> {
   /** What the server confirmed, on which connection. */
   let sent: { hello: object; list: string } | undefined;
-  let running: Promise<void> | undefined;
-  let next: Promise<void> | undefined;
 
-  async function send(): Promise<void> {
+  return async () => {
     const { server, status } = connection.getSnapshot();
     const hello = connection.connectionClock()?.hello;
     // Until the install records are read no plugin's skill counts, and the list would leave them all out.
@@ -80,49 +73,25 @@ function createSync(connection: CloudConnection): Sync {
       await Promise.all(Array.from({ length: PARALLEL_UPLOADS }, upload));
     }
     throw new Error('The skills changed while they were sent');
-  }
-
-  /** A task starts with the list the server has when this one cannot be sent. */
-  const report = (error: unknown) => {
-    if (isConnectionLoss(error)) return;
-    console.error('[cloud] sending the skills of this computer failed', error instanceof CloudHostError ? error.code : '', error);
   };
-
-  function upToDate(): Promise<void> {
-    // One that has begun may have read the skills before the latest change.
-    next ??= (running ?? Promise.resolve()).then(() => {
-      next = undefined;
-      running = send().then(undefined, report).finally(() => { running = undefined; });
-      return running;
-    });
-    return next;
-  }
-
-  return { schedule: () => { void upToDate(); }, upToDate };
 }
 
 /** Keeps the list on the server the same as here for as long as the app runs. */
 export function installDeviceSkillSync(connection: CloudConnection): () => void {
   if (installed.has(connection)) return () => {};
   installed.add(connection);
-  const sync = createSync(connection);
-  let hello = connection.connectionClock()?.hello;
-  const stops = [
-    connection.beforeRuns(sync.upToDate),
-    connection.subscribe(() => {
-      const now = connection.connectionClock()?.hello;
-      if (now === hello) return;
-      hello = now;
-      if (now) sync.schedule();
-    }),
-    useDiscoveryStore.subscribe((state, previous) => { if (state.skills !== previous.skills) sync.schedule(); }),
-    usePluginStore.subscribe((state, previous) => {
-      if (state.activationByKey !== previous.activationByKey || state.activationReady !== previous.activationReady) sync.schedule();
-    }),
-  ];
-  if (hello) sync.schedule();
+  const sync = startListSync(connection, {
+    what: 'skills',
+    send: createSend(connection),
+    watch: changed => [
+      useDiscoveryStore.subscribe((state, previous) => { if (state.skills !== previous.skills) changed(); }),
+      usePluginStore.subscribe((state, previous) => {
+        if (state.activationByKey !== previous.activationByKey || state.activationReady !== previous.activationReady) changed();
+      }),
+    ],
+  });
   return () => {
-    for (const stop of stops) stop();
+    sync.stop();
     installed.delete(connection);
   };
 }

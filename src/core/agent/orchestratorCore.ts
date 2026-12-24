@@ -846,7 +846,7 @@ ${openingAppsGuidance(isWindows())}
   if (!isForkContext && (route.definition || route.team)) {
     // An empty body still contributes no `## Role` section, but a team-pinned
     // conversation always does: the leader's team block IS its role.
-    const roleText = [route.definition?.systemPrompt ?? '', route.team ? buildTeamRoleBlock(route.team) : '']
+    const roleText = [route.definition?.systemPrompt ?? '', route.team ? buildTeamRoleBlock(route.team, capabilities ? 'cloud' : 'computer') : '']
       .filter(Boolean)
       .join('\n\n');
     if (roleText) {

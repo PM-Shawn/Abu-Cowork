@@ -6,6 +6,7 @@ import {
   getRunBounds,
   recordDispatchOutcome,
   resetDispatchCount,
+  restoreRunBounds,
   TEAM_MAX_CONSECUTIVE_FAILURES_PER_MEMBER,
   TEAM_MAX_DISPATCHES_PER_RUN,
 } from './teamRunBounds';
@@ -67,6 +68,20 @@ describe('teamRunBounds (hard bounds for one team run)', () => {
     recordDispatchOutcome('loop-1', 'zz取数员', false);
     recordDispatchOutcome('loop-1', 'zz取数员', false);
     expect(admitDispatches('loop-1', ['zz取数员'])).toEqual({ ok: true });
+  });
+
+  it('counts a call once when a cloud run makes it again after its state was saved', () => {
+    expect(admitDispatches('loop-1', ['a', 'b'], 'call-1')).toEqual({ ok: true });
+    expect(admitDispatches('loop-1', ['a', 'b'], 'call-1')).toEqual({ ok: true });
+    const saved = structuredClone(getRunBounds('loop-1'));
+    expect(saved).toMatchObject({ dispatches: 2, admitted: ['call-1'] });
+    clearRunBounds('loop-1');
+    restoreRunBounds('loop-1', saved);
+    // The member failed three times since: the call that was admitted before still goes on.
+    for (let i = 0; i < TEAM_MAX_CONSECUTIVE_FAILURES_PER_MEMBER; i++) recordDispatchOutcome('loop-1', 'a', false);
+    expect(admitDispatches('loop-1', ['a', 'b'], 'call-1')).toEqual({ ok: true });
+    expect(admitDispatches('loop-1', ['a'], 'call-2')).toMatchObject({ ok: false, reason: 'member_blocked' });
+    expect(getRunBounds('loop-1')).toMatchObject({ dispatches: 2, admitted: ['call-1'] });
   });
 
   it('keeps runs apart', () => {

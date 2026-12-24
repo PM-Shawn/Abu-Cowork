@@ -108,9 +108,11 @@ const compatibilityStatus: Record<Exclude<CompatibilityResult, 'ok'>, CloudStatu
   clientTooOld: 'clientTooOld',
 };
 
-const RUN_STARTS: ReadonlySet<string> = new Set(['tasks.create', 'tasks.send', 'goals.set', 'goals.resume']);
+const RUN_STARTS: ReadonlySet<string> = new Set(['tasks.create', 'tasks.send', 'goals.set', 'goals.resume', 'schedules.upsert', 'schedules.adopt']);
 
-function canStartRun(method: string, params: unknown): boolean {
+/** The request can start a run, or names the team later runs work with. */
+function preparesRun(method: string, params: unknown): boolean {
+  if (method === 'tasks.configure') return !!(params as z.input<(typeof methods)['tasks.configure']['params']>).teamId;
   if (method !== 'tasks.queue') return RUN_STARTS.has(method);
   const { action } = (params as z.input<(typeof methods)['tasks.queue']['params']>).change;
   return action === 'resume' || action === 'restore';
@@ -247,7 +249,11 @@ export class CloudConnection {
       if (next === 'disconnected' && this.client === client) this.ended(client);
     });
     if (client.hello) {
-      this.automations = { serverId: server.serverId, call: client.call.bind(client), capabilities: client.hello.capabilities };
+      const call: CloudClient['call'] = async (method, params, options) => {
+        if (preparesRun(method, params)) await this.prepareRuns();
+        return client.call(method, params, options);
+      };
+      this.automations = { serverId: server.serverId, call, capabilities: client.hello.capabilities };
     }
     this.update({ status: 'connected', revision: this.snapshot.revision + 1, dataEpoch: client.hello!.dataEpoch });
     try {
@@ -346,19 +352,26 @@ export class CloudConnection {
   }
 
   private readonly restoredStops = new Set<string>();
-  private prepareRun: (() => Promise<void>) | null = null;
+  private readonly runPreparations = new Set<() => Promise<void>>();
 
-  /** `prepare` runs before each request of this computer that can start a run, so the run finds what it sent. */
+  /**
+   * `prepare` runs before each request of this computer that can start a run or names a team, so
+   * the server has what this computer sent for it.
+   */
   beforeRuns(prepare: () => Promise<void>): () => void {
-    this.prepareRun = prepare;
-    return () => { if (this.prepareRun === prepare) this.prepareRun = null; };
+    this.runPreparations.add(prepare);
+    return () => { this.runPreparations.delete(prepare); };
+  }
+
+  async prepareRuns(): Promise<void> {
+    await Promise.all([...this.runPreparations].map(prepare => prepare()));
   }
 
   call: CloudClient['call'] = async (method, params, options) => {
     const client = this.connected();
-    if (this.prepareRun && canStartRun(method, params)) {
+    if (this.runPreparations.size && preparesRun(method, params)) {
       const { hello } = client;
-      await this.prepareRun();
+      await this.prepareRuns();
       // The caller checked what it asks for against the connection of that moment.
       if (this.connected() !== client || client.hello !== hello) throw new CloudDisconnectedError();
     }

@@ -2,7 +2,9 @@ import { RpcErrorCode } from '@abu/protocol';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import type { ScheduledTask } from '@/types/schedule';
 import type { Trigger } from '@/types/trigger';
+import { syncTeams } from '../daemon/teams';
 import { MethodRouter, type MethodContext } from '../link/session';
+import { registerDevice } from '../store/devices';
 import { testStore } from '../testing/fixtures';
 import { registerAutomationMethods } from './schedules';
 import { SqliteSchedules, SqliteTriggers } from './stores';
@@ -50,6 +52,24 @@ async function saveTrigger(method: 'triggers.upsert' | 'triggers.adopt', value: 
   context.prepared = await router.preparation(method)!(params as never, context);
   return router.get(method)!(params as never, context);
 }
+
+it('saves a schedule with a team it has, and lets one whose team is gone be edited', async () => {
+  const save = (method: 'schedules.upsert' | 'schedules.adopt', changed: Partial<ScheduledTask>) =>
+    refusal(() => router.get(method)!({ schedule: { ...task, ...changed }, clientRequestId: requestId } as never, context));
+  const saved = () => new SqliteSchedules(fixture.store).list().map(({ name, teamId }) => ({ name, teamId }));
+  for (const method of ['schedules.upsert', 'schedules.adopt'] as const) {
+    expect(await save(method, { teamId: 'reports' })).toMatchObject({ code: RpcErrorCode.invalidParams });
+  }
+  expect(saved()).toEqual([]);
+  const { deviceId } = registerDevice(fixture.store, { publicKey: 'Office', name: 'Office', type: 'desktop', appVersion: '0.63.0', protocolVersion: 2 });
+  syncTeams(fixture.store, deviceId, [{ id: 'reports', name: 'Reports', leader: 'lead', members: [], missingMembers: 0, requirePlanApproval: false }]);
+  expect(await save('schedules.upsert', { teamId: 'reports' })).toBeUndefined();
+  syncTeams(fixture.store, deviceId, []);
+  expect(await save('schedules.upsert', { name: 'Weekly', teamId: 'reports' })).toBeUndefined();
+  expect(saved()).toEqual([{ name: 'Weekly', teamId: 'reports' }]);
+  expect(await save('schedules.upsert', { teamId: 'another' })).toMatchObject({ code: RpcErrorCode.invalidParams });
+  expect(await save('schedules.upsert', { id: 'second', teamId: 'reports' })).toMatchObject({ code: RpcErrorCode.invalidParams });
+});
 
 it('refuses a time zone the server cannot use, for paused and manual schedules too, and keeps valid ones', async () => {
   const invalid = { code: RpcErrorCode.invalidParams, message: 'Unknown time zone Abc/Def' };

@@ -4,7 +4,7 @@
  * with the server that holds the task, and `writeBackTurns` keeps the write-backs shown in each
  * conversation. These, the unfinished uploads and the markers for unread runs survive restarts.
  */
-import type { events, methods } from '@abu/protocol';
+import type { events, methods, TeamDefinition } from '@abu/protocol';
 import type { ImageAttachment, Message } from '@/types';
 import type { ImageEditRequest } from '@/types/media';
 import type { z } from 'zod';
@@ -80,8 +80,8 @@ export interface CloudGoal {
   activation: GoalActivation | null;
 }
 
-/** The model the next run of a cloud conversation takes and the permission mode it works under now, as the server holds them. */
-export type CloudTaskSettings = Pick<ListedConversations[number], 'model' | 'permissionMode'>;
+/** The model and the team the next run of a cloud conversation takes and the permission mode it works under now, as the server holds them. */
+export type CloudTaskSettings = Pick<ListedConversations[number], 'model' | 'permissionMode' | 'team'>;
 
 /** What the last model request of a cloud conversation took of the context window. */
 export type CloudContextUsage = NonNullable<ListedConversations[number]['contextUsage']>;
@@ -203,11 +203,13 @@ interface CloudTaskState {
   conversations: Record<string, CloudConversationState>;
   /** Server conversation id → its goal (`conversations.list`, `goal.changed`). */
   goals: Record<string, CloudGoal>;
-  /** Server conversation id → its model and permission mode (`conversations.list`, `conversation.settings`). */
+  /** Server conversation id → its model, permission mode and team (`conversations.list`, `conversation.settings`). */
   settings: Record<string, CloudTaskSettings>;
+  /** The teams of cloud conversations that this computer does not have, by id, as the server gave them (`teams.get`). */
+  teams: Record<string, TeamDefinition>;
   /** Server conversation id → its context use (`conversations.list`, `conversation.usage`). */
   contextUsage: Record<string, CloudContextUsage>;
-  /** Server conversation ids whose changed model or permission mode this computer is sending. */
+  /** Server conversation ids whose changed model, permission mode or team this computer is sending. */
   savingSettings: Record<string, true>;
   /** Local conversation id → its send in progress. */
   sends: Record<string, CloudSendState>;
@@ -262,11 +264,11 @@ function observeRun(history: CloudTaskState['runHistory'], item: CloudConversati
   else history[id] = { serverId, dataEpoch: dataEpoch ?? (known ? previous.dataEpoch : undefined), unread: ended };
 }
 
-function listedSettings({ model, permissionMode }: ListedConversations[number]): CloudTaskSettings | undefined {
-  return model || permissionMode ? { model, permissionMode } : undefined;
+function listedSettings({ model, permissionMode, team }: ListedConversations[number]): CloudTaskSettings | undefined {
+  return model || permissionMode || team ? { model, permissionMode, team } : undefined;
 }
 
-function listedConversation({ goal: _goal, model: _model, permissionMode: _permissionMode, contextUsage: _usage, pending, ...item }: ListedConversations[number],snapshot?: CloudSnapshot, dataEpoch = snapshot?.dataEpoch): CloudConversationState {
+function listedConversation({ goal: _goal, model: _model, permissionMode: _permissionMode, team: _team, contextUsage: _usage, pending, ...item }: ListedConversations[number],snapshot?: CloudSnapshot, dataEpoch = snapshot?.dataEpoch): CloudConversationState {
   return {
     ...item, serverId: snapshot?.server?.serverId, listRevision: snapshot?.revision,
     listOrigin: snapshot?.server && dataEpoch ? { serverId: snapshot.server.serverId, deviceId: snapshot.server.deviceId, dataEpoch } : undefined,
@@ -370,6 +372,7 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
       conversations: {},
       goals: {},
       settings: {},
+      teams: {},
       savingSettings: {},
       contextUsage: {},
       sends: {},

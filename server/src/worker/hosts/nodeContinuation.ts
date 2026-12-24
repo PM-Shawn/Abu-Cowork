@@ -55,7 +55,8 @@ const loopSchema = z.object({
   textOnlyEndTurnNudge: z.object({ count, sawToolCall: z.boolean(), lastBatchAskedUser: z.boolean() }).strict(),
   browserDenials: z.object({ consecutiveDenials: count, streakHasScripting: z.boolean(), tripped: z.boolean() }).strict(),
   planMode: z.enum(['off', 'planning', 'approved']),
-  teamBounds: z.object({ dispatches: count, consecutiveFailures: z.record(z.string(), count), lastFailure: z.record(z.string(), z.string()) }).strict(),
+  teamBounds: z.object({ dispatches: count, consecutiveFailures: z.record(z.string(), count), lastFailure: z.record(z.string(), z.string()),
+    admitted: z.array(id).optional() }).strict(),
   relevantMemoriesSection: z.string(), runProbedContextWindow: z.number().positive().optional(),
   searchedTools: z.array(id).optional(),
   delegate: z.strictObject({

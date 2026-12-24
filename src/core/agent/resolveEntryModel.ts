@@ -42,10 +42,8 @@ export function resolveEntryModel(
 ): ResolvedEntryModel {
   if (modelIdentity) {
     assertRuntimeModelIdentity(settingsForModel, modelIdentity);
-    if (!['general', 'skill', 'delegate'].includes(route.type) || settingsForModel.activeModel.providerId !== modelIdentity.providerId
+    if (settingsForModel.activeModel.providerId !== modelIdentity.providerId
       || settingsForModel.activeModel.modelId !== modelIdentity.modelId) throw new Error('The runtime entry model does not match');
-    const provider = getActiveProvider(settingsForModel);
-    return { effectiveModelId: modelIdentity.modelId, provider, entryModelDeclared: resolveModelDeclared(provider, modelIdentity.modelId) };
   }
   let effectiveModelId = getEffectiveModel(settingsForModel);
   if (route.type === 'agent' && route.definition?.model) {

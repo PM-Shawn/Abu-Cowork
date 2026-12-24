@@ -2,6 +2,7 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileS
 import { dirname, join, posix } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
+import type { TeamDefinition } from '@abu/protocol';
 import type { RuntimeHost } from '@/core/agent/runtimeHost';
 import { setSkillNamePolicy } from '@/core/skill/skillNamePolicy';
 import type { Conversation } from '@/types';
@@ -41,7 +42,7 @@ beforeEach(() => {
 afterEach(() => fixture.dispose());
 
 /** A task whose computer has the shared skill `notes` and the plugin skill `contract`, as the daemon mounts them. */
-async function openTask() {
+async function openTask(team?: TeamDefinition) {
   const { dataDir } = fixture.store;
   const deviceSkills = ['home', '.abu', 'device-skills', 'office', 'version'];
   const put = (path: string, text: string) => {
@@ -80,7 +81,7 @@ async function openTask() {
     },
   } as unknown as RuntimeHost;
   const resources = await createWorkerOrchestrationResources({
-    host, env, conversation: { id: 'c' } as Conversation, locale: 'en-US', introduceSoul: async () => {},
+    host, env, conversation: { id: 'c' } as Conversation, locale: 'en-US', team, introduceSoul: async () => {},
   });
   return resources;
 }
@@ -91,6 +92,35 @@ it('offers a task the shared skills and the plugin skills of its computer', asyn
   expect(skills.getSkill('notes')).toMatchObject({ source: 'standard', skillDir: `${ENV_SKILLS_DIR}/notes` });
   expect(skills.getSkill('contract')).toMatchObject({ source: 'plugin', skillDir: `${ENV_SKILLS_DIR}/contract` });
   expect(await skills.loadSupportingFile('contract', 'reference.md')).toBe('Reference of contract');
+});
+
+it('leads the team of the conversation with the experts of this server and counts the ones it does not have', async () => {
+  const agent = (name: string) => {
+    const path = join(fixture.store.dataDir, 'home/.abu/agents', name, 'AGENT.md');
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, `---\nname: ${name}\ndescription: Works as ${name}\n---\nBody of ${name}`);
+  };
+  agent('lead');
+  agent('writer');
+  const team: TeamDefinition = {
+    id: 'team-1', name: 'Reports', leader: 'lead', members: ['writer', 'gone'], missingMembers: 1,
+    leaderNote: 'Short.', requirePlanApproval: true, lastPlan: { request: 'June', steps: ['Draft @writer'], savedAt: 5 },
+  };
+  const resources = await openTask(team);
+  expect(await resources.resolveTeamRouteContext(undefined)).toBeNull();
+  const route = await resources.resolveTeamRouteContext('team-1');
+  expect(route).toMatchObject({
+    teamId: 'team-1', teamName: 'Reports', leader: { name: 'lead' }, leaderNote: 'Short.', requirePlanApproval: true,
+    lastPlan: { request: 'June', steps: ['Draft @writer'] },
+  });
+  expect(route!.members.map(member => member.name)).toEqual(['writer']);
+  expect(route!.unresolvedMemberRoleIds).toHaveLength(2);
+  await expect(resources.resolveTeamRouteContext('team-2')).rejects.toThrow('teamUnavailable');
+});
+
+it('does not run a team whose leader is gone', async () => {
+  const resources = await openTask({ id: 'team-1', name: 'Reports', leader: 'lead', members: [], missingMembers: 0, requirePlanApproval: false });
+  await expect(resources.resolveTeamRouteContext('team-1')).rejects.toThrow('teamUnavailable');
 });
 
 it('makes no skill under the name of one the computer has', async () => {

@@ -11,6 +11,7 @@ import { cloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
 import { logMoveFailure, MoveNoSpaceError, MoveRefusedError, type MoveRefusal } from '@/core/cloud/moveFailure';
 import { cloudConversationOf, conversationPlace, type ConversationPlace } from '@/core/cloud/conversationPlace';
 import { useHandoffStore, type HandoffState } from '@/core/cloud/handoffStore';
+import { cloudTeamRefusalText } from '@/core/cloud/teamSync';
 import { useChatStore } from '@/stores/chatStore';
 import { linkedCloudId, useCloudTaskStore, type CloudConversationState } from '@/stores/cloudTaskStore';
 import { useToastStore } from '@/stores/toastStore';
@@ -145,6 +146,8 @@ function refusalText(t: TranslationDict, reason: MoveRefusal): string {
     case 'gone': return t.cloud.moveConversationGone;
     case 'tooLarge': return t.cloudRun.handoffConversationTooLarge;
     case 'queuedDeviceInput': return t.cloudRun.handoffQueuedDeviceInput;
+    case 'teamLeaderNotHere': return t.cloud.moveTeamLeaderMissing;
+    default: return cloudTeamRefusalText(t, reason);
   }
 }
 

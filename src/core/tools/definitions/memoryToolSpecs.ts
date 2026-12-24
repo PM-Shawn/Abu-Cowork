@@ -1,7 +1,7 @@
 import type { ToolDefinition, ToolExecutionContext, UserQuestionPayload, UserQuestionResult } from '../../../types';
 import type { PlannedStep, TaskExecution } from '../../../types/execution';
 import { TOOL_NAMES } from '../toolNames';
-import { getPlanMode, setPlanMode } from '../../agent/planMode';
+import { getPlanMode, setPlanMode, teamPlanNeedsUser } from '../../agent/planMode';
 import { requestUserQuestion } from '../../agent/permissionBridge';
 import { getWorkspaceReader } from '../../agent/ports/workspaceReader';
 import { appendTaskLog } from '../../agent/taskLog';
@@ -226,7 +226,7 @@ return {
     // nobody to click the card — it would only render for the active
     // conversation and time out after 10 minutes with plan mode locked. The
     // schedule's own permission tier governs those runs instead.
-    const strictTeam = context?.teamRequirePlanApproval === true && context?.interactionMode !== 'background';
+    const strictTeam = teamPlanNeedsUser(context);
     const needsApproval = hasSteps && planMode !== 'approved' && (planHasRiskySteps(stepTexts) || planMode === 'planning' || strictTeam);
     // IM channels have no interactive approval card: blocking on the desktop
     // dialog would stall the turn until timeout while the remote user never sees

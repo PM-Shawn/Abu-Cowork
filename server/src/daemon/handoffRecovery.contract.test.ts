@@ -30,6 +30,7 @@ import { openFileSession } from './testing/fileServer';
 import { LocalConnectorDriver, LocalEnvDriver } from './testing/localEnvDriver';
 import { mirrorConversation } from '@/core/cloud/conversationMirror';
 import { projectLedger } from '@/core/session/ledgerReader';
+import { syncTeams } from './teams';
 import { answerQuestion } from './waits';
 
 const storageFault = vi.hoisted(() => ({ renameTarget: '' }));
@@ -166,6 +167,29 @@ it('settles a missing request permanently and records a rejected transfer', asyn
   expect(await client.call('handoff.toCloud', { ...params, uploadId: undefined, clientRequestId: requestId, origin: { deviceId: f.deviceId } }))
     .toEqual({ ok: true });
   expect(await settle(requestId)).toEqual({ state: 'accepted' });
+});
+
+it('takes a conversation with its team, gives the team back with it, and refuses a team it does not have', async () => {
+  const params = methods['handoff.toCloud'].params.parse(toCloud.params);
+  const { conversationId: id, package: packet } = params;
+  const entry = { ...toCloud.params.package.files['index.json'].entries['conversation-2'], teamId: 'reports' };
+  const move = () => f.desk.client.call('handoff.toCloud', {
+    ...params, uploadId: undefined, clientRequestId: newRequestId(), origin: { deviceId: f.deviceId },
+    package: { ...packet, goal: null, queuedInputs: undefined, files: { ...packet.files, 'index.json': { version: 1, entries: { [id]: entry } } } },
+  });
+  await expect(move()).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+  expect(f.db.prepare('SELECT id FROM conversations WHERE id = ?').get(id)).toBeUndefined();
+
+  syncTeams(f.store, f.deviceId, [{ id: 'reports', name: 'Reports', leader: 'lead', members: [], missingMembers: 0, requirePlanApproval: false }]);
+  expect(await move()).toEqual({ ok: true });
+  expect(f.db.prepare('SELECT team_id FROM conversations WHERE id = ?').get(id)).toEqual({ team_id: 'reports' });
+  const copied = async () => {
+    const { data } = await f.desk.client.call('handoff.readCopy', { conversationId: id, offset: 0 });
+    return JSON.parse(Buffer.from(data, 'base64').toString()) as { 'index.json': { entries: Record<string, { teamId?: string }> } };
+  };
+  expect((await copied())['index.json'].entries[id].teamId).toBe('reports');
+  f.db.prepare('UPDATE conversations SET team_id = NULL WHERE id = ?').run(id);
+  expect((await copied())['index.json'].entries[id]).not.toHaveProperty('teamId');
 });
 
 it('takes no folder the computer gave up into a conversation it sends to the cloud', async () => {

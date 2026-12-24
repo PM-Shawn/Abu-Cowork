@@ -1,5 +1,6 @@
 import { useCallback, useContext, useSyncExternalStore } from 'react';
-import { configureCloudTask } from '@/core/cloud/cloudTaskSettings';
+import { configureCloudTask, type CloudTaskChange } from '@/core/cloud/cloudTaskSettings';
+import { cloudTeamRefusal, cloudTeamRefusalText } from '@/core/cloud/teamSync';
 import { CloudConnectionContext } from '@/hooks/useCloudConnection';
 import { useCloudConversationId } from '@/hooks/useConversationMove';
 import { readOnConnection } from '@/hooks/useCloudRun';
@@ -7,14 +8,14 @@ import { useI18n } from '@/i18n';
 import { useCloudTaskStore, type CloudTaskSettings } from '@/stores/cloudTaskStore';
 import { useToastStore } from '@/stores/toastStore';
 
-/** The model and the permission mode the server holds for the conversation `id`; undefined for one that is not in the cloud. */
+/** The model, the permission mode and the team the server holds for the conversation `id`; undefined for one that is not in the cloud. */
 export function useCloudTaskSettings(id: string | null | undefined): CloudTaskSettings | undefined {
   const cloudId = useCloudConversationId(id);
   return useCloudTaskStore((s) => (cloudId ? s.settings[cloudId] : undefined));
 }
 
 /**
- * Changing the model or the permission mode of the conversation `id`. `change` is there for a
+ * Changing the model, the permission mode or the team of the conversation `id`. `change` is there for a
  * conversation in the cloud, whose settings the server holds; `blocked` is why none can be changed
  * now, and `busy` says that a change is on its way.
  */
@@ -34,9 +35,14 @@ export function useChangeCloudTaskSettings(id: string | null | undefined) {
   const dataEpoch = listed?.listOrigin?.dataEpoch;
 
   /** Resolves true once the server saved the change; a failed one gives a notice and leaves the value as it was. */
-  const change = useCallback(async (settings: CloudTaskSettings): Promise<boolean> => {
+  const change = useCallback(async (settings: CloudTaskChange): Promise<boolean> => {
     const { addToast } = useToastStore.getState();
     const store = useCloudTaskStore.getState();
+    const refusal = settings.teamId ? cloudTeamRefusal(cloud, settings.teamId) : undefined;
+    if (refusal) {
+      addToast({ type: 'error', title: cloudTeamRefusalText(t, refusal) });
+      return false;
+    }
     if (blocked || !cloudId || !dataEpoch) {
       addToast({ type: 'error', title: blocked ?? t.cloud.connecting });
       return false;

@@ -1,5 +1,6 @@
 import { isTeamRosterMember } from '../../team/leaderRoute';
 import { admitDispatches, recordDispatchOutcome } from '../../team/teamRunBounds';
+import { dispatchFailureReason } from '../../team/dispatchOutcome';
 import { surfaceStoppedDispatch } from '../../team/stoppedDispatch';
 import { findMissingExpectedFiles, parseExpectedFiles } from '../../team/expectedFiles';
 import { createParentStepResolver } from '../../agent/delegateParentStep';
@@ -10,7 +11,7 @@ import {
 } from '../../agent/delegateProgressRecorder';
 import { getExecutionPort } from '../../agent/ports/executionPort';
 import { snapshotExecutionSteps } from '../../agent/executionSnapshot';
-import type { ToolDefinition, Conversation, SubagentDefinition, SubagentStopReason } from '../../../types';
+import type { ToolDefinition, Conversation, SubagentDefinition } from '../../../types';
 import { skillLoader } from '../../skill/loader';
 import { createSkillTools, recordSkill } from './skillTools';
 import { agentRegistry } from '../../agent/registry';
@@ -105,12 +106,6 @@ export { DELEGATE_DRAIN_POLL_MS, DELEGATE_DRAIN_MAX_ATTEMPTS };
 
 /** How much of a member's reply is quoted back when its expected files are missing. */
 const MISSING_FILES_REPLY_TAIL = 1500;
-
-/** The reason shown to the user when the team task stops a member after repeated failures. */
-function dispatchFailureReason(stopReason: SubagentStopReason, missingFiles: readonly string[]): string | undefined {
-  if (missingFiles.length > 0) return format(getI18n().team.stoppedMissingFiles, { files: missingFiles.join(', ') });
-  return stopReason === 'completed' ? undefined : getI18n().toolResult.agent.stopReasonLabel[stopReason];
-}
 
 export const delegateToAgentTool: ToolDefinition = {
   name: TOOL_NAMES.DELEGATE_TO_AGENT,

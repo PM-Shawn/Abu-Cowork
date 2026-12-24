@@ -21,7 +21,7 @@ import type { SettingsReader } from './ports/settingsReader';
 import { writeToolResultFile } from '../session/sessionMemory';
 import { boundToolResult } from '../context/toolResultSpill';
 import { outcomesAfterSpill } from '../tools/helpers/toolOutcomes';
-import { evaluatePlanGate, getPlanMode } from './planMode';
+import { evaluatePlanGate, getPlanMode, teamPlanNeedsUser } from './planMode';
 import { emitHook } from './lifecycleHooks';
 import type { PreToolCallEvent } from './lifecycleHooks';
 import { setComputerUseBatchMode, setSkipAutoScreenshot } from '../tools/builtins';
@@ -308,7 +308,7 @@ export async function executeToolBatch(params: ToolBatchParams): Promise<ToolBat
       toolName: tc.name,
       toolReadOnly: undefined,
       planMode: getPlanMode(conversationId),
-      requirePlanApproval: toolContext?.teamRequirePlanApproval && toolContext.interactionMode !== 'background',
+      requirePlanApproval: teamPlanNeedsUser(toolContext),
     });
     if (!planGate.allow) {
       return { id: tc.id, result: planGate.reason ?? getI18n().toolResult.memory.planGateBlocked, resultContent: undefined, error: true, duration: 0, ...refused };

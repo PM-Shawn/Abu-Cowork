@@ -9,6 +9,7 @@
  */
 import { TOOL_NAMES } from '@/core/tools/toolNames';
 import { getI18n } from '@/i18n';
+import type { ToolExecutionContext } from '@/types';
 
 // ── State Type ──
 
@@ -134,6 +135,16 @@ export const READONLY_FALLBACK_TOOLS: ReadonlySet<string> = new Set([
 ]);
 
 // ── Gate Decision ──
+
+/**
+ * Whether the user must confirm the plan of a strict team in this run. A scheduled or triggered run
+ * has nobody to confirm it.
+ */
+export function teamPlanNeedsUser(
+  context: Pick<ToolExecutionContext, 'teamRequirePlanApproval' | 'interactionMode' | 'waitsForUser'> | undefined,
+): boolean {
+  return context?.teamRequirePlanApproval === true && (context.interactionMode !== 'background' || context.waitsForUser === true);
+}
 
 export interface PlanGateParams {
   toolName: string;

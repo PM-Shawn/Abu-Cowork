@@ -18,6 +18,7 @@ const texts: Record<RunFailureReason, (t: TranslationDict['cloud']) => string> =
   watchTooLarge: t => t.runFailedWatchTooLarge,
   restoredElsewhere: t => t.runStoppedRestoredElsewhere,
   environmentLost: t => t.runFailedEnvironmentLost,
+  teamUnavailable: t => t.runFailedTeamUnavailable,
 };
 
 /** What the desktop shows for a cloud run that failed with `reason`, in its interface language. */

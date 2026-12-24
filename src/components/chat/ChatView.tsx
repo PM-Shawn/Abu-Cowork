@@ -69,7 +69,10 @@ import QueuedMessagesStrip from './QueuedMessagesStrip';
 import ScenarioGuide from './ScenarioGuide';
 import { PROMPT_GRID_CLASS, PROMPT_ITEM_CLASS } from './promptGrid';
 import { agentRegistry } from '@/core/agent/registry';
-import { matchTeamMention } from '@/core/team/chatEntry';
+import { matchTeamMention, type TeamMentionMatch } from '@/core/team/chatEntry';
+import { serverTeamId } from '@/core/cloud/conversationTeams';
+import { cloudTeamRefusal, cloudTeamRefusalText, teamsRead } from '@/core/cloud/teamSync';
+import { useChangeCloudTaskSettings } from '@/hooks/useCloudTaskSettings';
 import { getVisibleTeamById } from '@/stores/teamStore';
 import { useVisibleTeams } from '@/core/team/useVisibleTeams';
 import { localizedTeam } from '@/core/team/localizedTeam';
@@ -324,7 +327,7 @@ function useServerConversation(item: CloudConversationState | undefined, snapsho
     if (!id || localId || (serverId && serverId !== snapshot.server?.serverId) || !deviceId) return;
     const row = useCloudTaskStore.getState().conversations[id];
     if (!row || useChatStore.getState().conversationIndex[id]) return;
-    displayCloudConversation(id, { id, title: row.title, status: 'idle', readOnly: true,
+    displayCloudConversation(id, { id, title: row.title, teamId: serverTeamId(id), status: 'idle', readOnly: true,
       createdAt: row.updatedAt, updatedAt: row.updatedAt, messages: [] });
     return () => displayCloudConversation(id, null);
   }, [id, localId, serverId, deviceId, snapshot.server?.serverId]);
@@ -488,6 +491,7 @@ export default function ChatView({
   }, [activeConvId]);
   const createConversation = useChatStore((s) => s.createConversation);
   const setConversationTeamId = useChatStore((s) => s.setConversationTeamId);
+  const { change: changeCloudSettings } = useChangeCloudTaskSettings(activeConvId);
   const isEnterprise = useEnterpriseStore((s) => s.mode.kind !== 'personal');
   // Subscribe to messages count so ChatView re-renders when background processes
   // (IM agentLoop) add messages — even if the conversation object reference is stale
@@ -1160,8 +1164,10 @@ export default function ChatView({
     images: ImageAttachment[] | undefined,
     cloudOptions: CloudSendOptions | undefined,
     onAccepted?: () => void,
-    { goalObjective, retry, runRetry, imageEditDraft }: {
+    { goalObjective, retry, runRetry, imageEditDraft, mentionedTeamId }: {
       goalObjective?: string;
+      /** The team a new task was addressed to in its text, in place of the one picked for it. */
+      mentionedTeamId?: string;
       retry?: CloudSendState;
       runRetry?: { requestId: string; runId: string };
       imageEditDraft?: ImageEditDraft;
@@ -1297,7 +1303,21 @@ export default function ChatView({
       return;
     }
     const { localFolderPath } = cloudOptions;
-    const convId = createConversation(localFolderPath);
+    const { pendingTeamId: pickedTeamId } = useChatStore.getState();
+    let teamId = mentionedTeamId ?? pickedTeamId;
+    if (teamId) {
+      await teamsRead();
+      const latest = useChatStore.getState();
+      if (latest.activeConversationId || latest.pendingTeamId !== pickedTeamId) return false;
+      const refusal = cloudTeamRefusal(cloudConnection, teamId);
+      // A picked team that was deleted meanwhile leaves the task to Abu, as on this computer.
+      if (refusal === 'missing' && !mentionedTeamId) teamId = undefined;
+      else if (refusal) {
+        useToastStore.getState().addToast({ type: 'error', title: cloudTeamRefusalText(t, refusal) });
+        return false;
+      }
+    }
+    const convId = createConversation(localFolderPath, teamId ? { teamId } : undefined);
     const conversation = useChatStore.getState().conversations[convId];
     const settings = useSettingsStore.getState();
     const messageId = crypto.randomUUID();
@@ -1305,6 +1325,7 @@ export default function ChatView({
       task: {
         ...cloudTaskRequest(cloudOptions.taskMessage, conversation),
         ...(goalObjective ? { goal: { objective: goalObjective } } : {}),
+        ...(teamId ? { teamId } : {}),
       },
       ...(goalObjective ? { goalObjective } : {}),
       localFolderPath,
@@ -1350,6 +1371,25 @@ export default function ChatView({
     if (outcome.sentObjective) {
       useChatStore.getState().addMessage(localId, { id: crypto.randomUUID(), role: 'user', content: outcome.sentObjective, timestamp: Date.now() });
     }
+  };
+
+  /** Whether a message addressed to a team stays in the composer; a notice says why. */
+  const refusesMention = (mention: TeamMentionMatch): boolean => {
+    const shownTeamName = (teamId: string) => {
+      const team = getVisibleTeamById(teamId);
+      return team ? localizedTeam(team, locale).name : useCloudTaskStore.getState().teams[teamId]?.name ?? '';
+    };
+    // A conversation already pinned to another team is not silently re-pinned:
+    // say so (the chip is the way to switch).
+    if (activeConv?.teamId && activeConv.teamId !== mention.teamId) {
+      useToastStore.getState().addToast({ type: 'info', title: format(t.team.chatReceiptOtherTeam, { current: shownTeamName(activeConv.teamId), other: shownTeamName(mention.teamId) }) });
+      return true;
+    }
+    if (!mention.rest) {
+      useToastStore.getState().addToast({ type: 'info', title: format(t.team.chatReceiptEmptyGoal, { team: shownTeamName(mention.teamId) }) });
+      return true;
+    }
+    return false;
   };
 
   const handleSend = async (
@@ -1402,7 +1442,15 @@ export default function ChatView({
     }
     // A cloud task runs on the server: the text goes there as typed, and this conversation
     // shows its upload, its state and its results.
-    if ((cloudOptions && !(compactCommand && !activeConv)) || (activeConv && activeConvIsCloud)) return sendToCloud(text, images, cloudOptions, onAccepted, { imageEditDraft });
+    if ((cloudOptions && !(compactCommand && !activeConv)) || (activeConv && activeConvIsCloud)) {
+      const mention = imageEditDraft ? null : matchTeamMention(text);
+      if (!mention) return sendToCloud(text, images, cloudOptions, onAccepted, { imageEditDraft });
+      if (refusesMention(mention)) return false;
+      if (activeConv && !activeConv.teamId && !await changeCloudSettings?.({ teamId: mention.teamId })) return false;
+      const taskMessage = cloudOptions && (matchTeamMention(cloudOptions.taskMessage)?.rest ?? cloudOptions.taskMessage);
+      return sendToCloud(mention.rest, images, cloudOptions && taskMessage !== undefined ? { ...cloudOptions, taskMessage } : undefined,
+        onAccepted, { mentionedTeamId: mention.teamId });
+    }
     let imageEdit: MediaJobRecord | undefined;
     let imageAccepted = false;
     try {
@@ -1452,20 +1500,7 @@ export default function ChatView({
     // (sent before the exact-name detection, pasted, …) still pins the
     // conversation to that team; the mention itself is not sent to the model.
     const teamMention = imageEditDraft ? null : matchTeamMention(text);
-    // A conversation already pinned to another team is not silently re-pinned:
-    // say so and send the text as typed (the chip is the way to switch).
-    const shownTeamName = (teamId: string) => {
-      const team = getVisibleTeamById(teamId);
-      return team ? localizedTeam(team, locale).name : '';
-    };
-    if (teamMention && activeConv?.teamId && activeConv.teamId !== teamMention.teamId) {
-      useToastStore.getState().addToast({ type: 'info', title: format(t.team.chatReceiptOtherTeam, { current: shownTeamName(activeConv.teamId), other: shownTeamName(teamMention.teamId) }) });
-      return false;
-    }
-    if (teamMention && !teamMention.rest) {
-      useToastStore.getState().addToast({ type: 'info', title: format(t.team.chatReceiptEmptyGoal, { team: shownTeamName(teamMention.teamId) }) });
-      return false; // hand the text back to the composer
-    }
+    if (teamMention && refusesMention(teamMention)) return false;
     const sendText = goalCommand?.kind === 'create'
       ? goalCommand.objective.trim()
       : teamMention ? teamMention.rest : text;
@@ -2464,7 +2499,7 @@ export default function ChatView({
           {/* Live agent status — compaction / retry, so a slow provider isn't a
               silent dead wait above the composer. */}
           {activeConv.teamId && <TeamMemberBar conversationId={activeConv.id} />}
-          {activeConv.teamId && <TeamConfirmationsStrip conversationId={activeConv.id} />}
+          {activeConv.teamId && !activeConvIsCloud && <TeamConfirmationsStrip conversationId={activeConv.id} />}
           <AgentStatusStrip conversationId={activeConv.id} retrying={!reconnecting && cloudState?.status === 'retrying'} compacting={cloudCompacting} />
           {/* Goal mode: objective, round usage and controls. Keyed by conversation: an inline
               edit or a clearing question opened in one conversation belongs to that one only. */}

@@ -1,7 +1,8 @@
 import { redactFailureText } from '@/core/diagnostic/scrub';
+import type { CloudTeamRefusal } from './teamSync';
 
 /** Why this computer refused a move of the conversation before asking the server. */
-export type MoveRefusal = 'unavailable' | 'moving' | 'gone' | 'tooLarge' | 'queuedDeviceInput';
+export type MoveRefusal = 'unavailable' | 'moving' | 'gone' | 'tooLarge' | 'queuedDeviceInput' | 'teamLeaderNotHere' | CloudTeamRefusal;
 
 /** A move of a conversation between this computer and the cloud that this computer refused. */
 export class MoveRefusedError extends Error {

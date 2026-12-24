@@ -136,11 +136,14 @@ const cloudTrigger = trigger.extend({ location: z.literal('cloud') }).refine(
 );
 
 export const schedulerEvents = {
-  /** A cloud automation could not start a run; its history holds the refused occurrence. */
+  /**
+   * A cloud automation could not start a run; its history holds the refused occurrence. `paused`: it
+   * was the second failure in a row of a schedule with a team, which pauses the schedule.
+   */
   'automation.failed': z.strictObject({
-    kind: z.enum(['schedule', 'trigger']), automationId: id, name: z.string(), reason: runFailureReason,
+    kind: z.enum(['schedule', 'trigger']), automationId: id, name: z.string(), reason: runFailureReason, paused: z.literal(true).optional(),
   }),
-  /** A conversation made or changed an automation. */
+  /** A conversation made or changed an automation, or a schedule with a team was paused after two failures. */
   'automations.changed': z.strictObject({ kind: z.enum(['schedule', 'trigger']) }),
 };
 

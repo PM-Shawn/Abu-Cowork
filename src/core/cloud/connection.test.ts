@@ -169,7 +169,7 @@ describe('CloudConnection', () => {
     const send = (connection: CloudConnection) => connection.call('tasks.send', { conversationId: 'c1', message: 'Go on.', clientRequestId: ID });
     async function open() {
       const server = scriptedServer(SERVER);
-      server.answerWith(() => ({ result: { ok: true } }));
+      server.answerWith((method, { schedule }) => ({ result: method === 'schedules.upsert' ? { schedule } : { ok: true } }));
       const connection = scriptedConnection(SERVER, server.transport);
       const prepared = Promise.withResolvers<void>();
       const prepare = vi.fn(() => prepared.promise);
@@ -206,6 +206,36 @@ describe('CloudConnection', () => {
         expect(prepare).not.toHaveBeenCalled();
         await change('resume');
         expect(prepare).toHaveBeenCalledOnce();
+      } finally { connection.stop(); }
+    });
+
+    it('waits for every preparation, also for a schedule and for a team a conversation gets', async () => {
+      const { server, connection, prepared, prepare } = await open();
+      const other = Promise.withResolvers<void>();
+      const stopOther = connection.beforeRuns(() => other.promise);
+      const configure = (teamId: string | null) => connection.call('tasks.configure', { conversationId: 'c1', dataEpoch: 'line-1', clientRequestId: ID, teamId });
+      try {
+        const naming = configure('team-1');
+        prepared.resolve();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(server.sent('tasks.configure')).toHaveLength(0);
+        other.resolve();
+        await naming;
+        expect(prepare).toHaveBeenCalledTimes(1);
+        await configure(null);
+        expect(prepare).toHaveBeenCalledTimes(1);
+
+        const { call } = connection.automationSession()!;
+        await call('schedules.delete', { scheduleId: 's1', clientRequestId: ID });
+        expect(prepare).toHaveBeenCalledTimes(1);
+        await call('schedules.upsert', { schedule: {
+          id: 's1', name: 'Report', prompt: 'Report', schedule: { frequency: 'manual' }, status: 'active', location: 'cloud',
+          createdAt: 1, updatedAt: 1, totalRuns: 0, runs: [], timezone: 'UTC', teamId: 'team-1',
+        }, clientRequestId: ID });
+        expect(prepare).toHaveBeenCalledTimes(2);
+        stopOther();
+        await connection.prepareRuns();
+        expect(prepare).toHaveBeenCalledTimes(3);
       } finally { connection.stop(); }
     });
 

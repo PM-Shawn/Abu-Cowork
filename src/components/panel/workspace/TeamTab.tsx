@@ -10,6 +10,7 @@ import { useI18n, format } from '@/i18n';
 import { useVisibleTeams } from '@/core/team/useVisibleTeams';
 import { localizedTeam } from '@/core/team/localizedTeam';
 import { useTaskExecutionStore } from '@/stores/taskExecutionStore';
+import { useServedTeam } from '@/hooks/useServedTeam';
 import { usePreviewStore } from '@/stores/previewStore';
 import AgentAvatar from '@/components/common/AgentAvatar';
 import TeamAvatar from '@/components/team/TeamAvatar';
@@ -64,6 +65,7 @@ export default function TeamTab({ conversationId }: { conversationId: string }) 
   });
   const openSubagent = usePreviewStore((s) => s.openSubagent);
   const { team, dispatches, members } = useTeamDispatches(conversationId);
+  const served = useServedTeam(conversationId);
   const draftScope = useEnterpriseStore((state) => getComposerDraftScopeForEnterpriseMode(state.mode));
   const appendInstruction = (member: string) => {
     const text = format(t.team.followUpMemberAppend, { member });
@@ -100,7 +102,7 @@ export default function TeamTab({ conversationId }: { conversationId: string }) 
     return agent?.displayNames?.[locale] ?? name;
   };
   const stored = teams.find((entry) => entry.id === team.teamId);
-  const teamAvatar = stored?.avatar;
+  const teamAvatar = (stored ?? served)?.avatar;
   const teamName = stored ? localizedTeam(stored, locale).name : team.teamName;
   const runningCount = members.filter((member) => member.status === 'running').length;
 

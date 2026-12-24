@@ -81,10 +81,13 @@ import FolderSelector, { type CloudFolderOption } from '@/components/common/Fold
 import RunLocationSelect from '@/components/cloud/RunLocationSelect';
 import { ConnectedCloudPreSend } from '@/components/cloud/CloudPreSendBar';
 import { isCloudAvailable } from '@/core/cloud/bridge';
+import { cloudTeamRefusal, cloudTeamRefusalText } from '@/core/cloud/teamSync';
 import { useRunLocationStore } from '@/stores/runLocationStore';
 import { CloudConnectionContext } from '@/hooks/useCloudConnection';
 import { useCloudStop } from '@/hooks/useCloudRun';
 import { useCloudConversationId, useIsCloudConversation } from '@/hooks/useConversationMove';
+import { useServedTeam } from '@/hooks/useServedTeam';
+import { BUSY } from '@/components/ds/styles';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { abandonCloudSend } from '@/core/cloud/cloudTaskRuntime';
 import PromoteToProjectHint from '@/components/chat/PromoteToProjectHint';
@@ -633,8 +636,12 @@ const PlusMenu = memo(function PlusMenu({ open, onOpenChange, onCloseAutoFocus, 
 });
 
 // A team pin or an @expert. Rest: avatar + name; hover: the avatar becomes ✕ (WorkBuddy).
-const ComposerChip = memo(function ComposerChip({ kind, testId, name, avatar, ariaLabel, closeLabel, onClear }: {
+const ComposerChip = memo(function ComposerChip({ kind, testId, name, avatar, ariaLabel, closeLabel, blocked, busy, onClear }: {
   kind: 'team' | 'agent';
+  /** Why the chip cannot be cleared now. */
+  blocked?: string;
+  /** Its change is on the way to the server. */
+  busy?: boolean;
   testId?: string;
   name: string;
   avatar?: string;
@@ -642,13 +649,16 @@ const ComposerChip = memo(function ComposerChip({ kind, testId, name, avatar, ar
   closeLabel: string;
   onClear: () => void;
 }) {
+  const waiting = busy || blocked !== undefined;
   return (
-    <Tooltip content={closeLabel}>
+    <Tooltip content={blocked ?? closeLabel}>
       <Pressable
-        onClick={onClear}
+        onClick={() => { if (!waiting) onClear(); }}
         data-testid={testId}
         aria-label={ariaLabel}
-        className="group inline-flex h-6 min-w-0 max-w-55 shrink items-center gap-1 rounded-control bg-fill px-2 text-ui-sm text-label hover:bg-fill-hover"
+        aria-disabled={waiting || undefined}
+        title={blocked}
+        className={cn('group inline-flex h-6 min-w-0 max-w-55 shrink items-center gap-1 rounded-control bg-fill px-2 text-ui-sm text-label', waiting ? BUSY : 'hover:bg-fill-hover')}
       >
         <span aria-hidden="true" className="flex shrink-0 group-hover:hidden">
           {kind === 'team'
@@ -1145,24 +1155,40 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
   const setPendingTeamId = useChatStore((s) => s.setPendingTeamId);
   const pinnedTeamId = activeConvId ? activeConv?.teamId : pendingTeamId;
   const storedPinnedTeam = pinnedTeamId ? activeTeams.find((team) => team.id === pinnedTeamId) ?? null : null;
-  const pinnedTeam = storedPinnedTeam ? localizedTeam(storedPinnedTeam, locale) : null;
-  const pinTeam = useCallback((teamId: string | undefined) => {
+  // A cloud conversation can carry a team of another computer, which the server names.
+  const servedTeam = useServedTeam(activeConvId);
+  const pinnedTeam = storedPinnedTeam ? localizedTeam(storedPinnedTeam, locale) : servedTeam ?? null;
+  const { change: changeCloudSettings, blocked: cloudSettingsBlocked, busy: savingCloudSettings } = useChangeCloudTaskSettings(activeConvId);
+  /** Resolves true once the team is the one that takes the next message; the server decides it for a cloud conversation. */
+  const pinTeam = useCallback(async (teamId: string | undefined): Promise<boolean> => {
+    if (activeConvIsCloud) {
+      if (changeCloudSettings) return changeCloudSettings({ teamId: teamId ?? null });
+      useToastStore.getState().addToast({ type: 'error', title: cloudSettingsBlocked ?? t.cloud.connecting });
+      return false;
+    }
     if (teamId) {
       setSelectedAgent(null);
       if (!activeConvId) useChatStore.getState().setPendingAgent(null);
     }
     if (activeConvId) setConversationTeamId(activeConvId, teamId);
     else setPendingTeamId(teamId);
-  }, [activeConvId, setConversationTeamId, setPendingTeamId]);
+    return true;
+  }, [activeConvId, activeConvIsCloud, changeCloudSettings, cloudSettingsBlocked, setConversationTeamId, setPendingTeamId, t.cloud.connecting]);
 
   // Every explicit picker/prefill uses the same replacement rule. Keep the
   // conversation pin and draft identity exclusive without changing history.
   const selectEntry = useCallback((item: SuggestionItem) => {
-    if (item.team) pinTeam(item.teamId);
-    else if (pinnedTeamId) pinTeam(undefined);
-    setSelectedAgent(item.team ? null : item);
-    if (!activeConvId) useChatStore.getState().setPendingAgent(item.team ? null : item.name);
-  }, [activeConvId, pinTeam, pinnedTeamId]);
+    const select = () => {
+      setSelectedAgent(item.team ? null : item);
+      if (!activeConvId) useChatStore.getState().setPendingAgent(item.team ? null : item.name);
+    };
+    const pinned = item.team ? pinTeam(item.teamId) : pinnedTeamId ? pinTeam(undefined) : undefined;
+    if (!activeConvIsCloud || !pinned) {
+      select();
+      return;
+    }
+    void pinned.then((done) => { if (done && currentDraftKeyRef.current === draftKey) select(); });
+  }, [activeConvId, activeConvIsCloud, draftKey, pinTeam, pinnedTeamId]);
 
   // Legacy session drafts may contain both identities. A restored draft must
   // not silently override the conversation's team; explicit picks clear it first.
@@ -2223,7 +2249,7 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
     setShowPlusMenu(open);
   }, [setShowPlusMenu]);
   const sendFromButton = useCallback(() => latestHandlersRef.current.send(), []);
-  const clearTeamPin = useCallback(() => { pinTeam(undefined); textareaRef.current?.focus(); }, [pinTeam]);
+  const clearTeamPin = useCallback(() => { void pinTeam(undefined); textareaRef.current?.focus(); }, [pinTeam]);
 
   // Who takes the next message: the team pin or an @expert. Lives in the bottom
   // row next to `+` (WorkBuddy chip bar); click = clear.
@@ -2237,6 +2263,8 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
           avatar={pinnedTeam.avatar}
           ariaLabel={`👥${pinnedTeam.name}`}
           closeLabel={t.common.close}
+          blocked={cloudSettingsBlocked}
+          busy={savingCloudSettings}
           onClear={clearTeamPin}
         />
       )}
@@ -2550,6 +2578,11 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
                   if (next === 'local') {
                     setSelectedCloudFolder(null);
                     setCloudBlock(null);
+                    return;
+                  }
+                  const refusal = pendingTeamId ? cloudTeamRefusal(cloud, pendingTeamId) : undefined;
+                  if (refusal && refusal !== 'missing') {
+                    useToastStore.getState().addToast({ type: 'info', title: cloudTeamRefusalText(t, refusal) });
                   }
                 }}
               />

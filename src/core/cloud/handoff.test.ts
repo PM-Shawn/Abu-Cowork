@@ -57,6 +57,7 @@ const packetFiles = () => ({
   'stream-snapshot.json': null, 'checkpoint.json': null,
 });
 vi.mock('./connection', () => ({ cloudConnection: {
+  prepareRuns: async () => {},
   call: env.call, getSnapshot: () => ({ status: env.status, revision: env.revision, server: { deviceId: 'office', serverId: env.serverId } }),
   connectionClock: () => env.status === 'connected' ? { hello: { dataEpoch: env.dataEpoch }, correction: 0 } : null,
   prepareCall: (method: string, params: unknown) => ({

@@ -21,7 +21,10 @@ import { extractParentConversationSummary, runSubagentLoop, type SubagentResult 
 import { resolveRuntimeModelIdentity } from '@/core/agent/runtimeModelIdentity';
 import { materializeDelegatedUserTurn } from '@/core/subagent/delegatedUserTurnMaterializer';
 import { resolvePreloadedSkills } from '@/core/agent/prompts/preloadedSkills';
+import { dispatchFailureReason } from '@/core/team/dispatchOutcome';
 import { parseExpectedFiles, resolveExpectedFile } from '@/core/team/expectedFiles';
+import { isTeamRosterMember, teamRosterNames } from '@/core/team/leaderRoute';
+import { admitDispatches, recordDispatchOutcome } from '@/core/team/teamRunBounds';
 import { format, getI18n } from '@/i18n';
 import type { BatchTaskRef } from '@/types/execution';
 import { getCurrentAgentRunContext } from '../../../../sidecar/src/agentRunContext';
@@ -80,7 +83,11 @@ interface ExpertTask { agent: SubagentDefinition; task: string; context?: string
 /** The two calls that hand work to experts: one expert, or several side by side. */
 export function createWorkerExperts({ host, continuation, resources, route, settings, env, withPerson, expertWork }: WorkerExpertsOptions):
 Record<'delegate' | 'batch', ToolDefinition['execute']> {
+  const team = route.team;
+  const roster = team && teamRosterNames(team);
+
   function findAgent(name: string): SubagentDefinition | undefined {
+    if (team) return team.members.find(member => member.name === name);
     const agent = resources.agents.getAgent(name);
     return agent && agent.name !== 'abu' && !host.settingsReader.getSnapshot().disabledAgents?.includes(agent.name) ? agent : undefined;
   }
@@ -159,14 +166,28 @@ Record<'delegate' | 'batch', ToolDefinition['execute']> {
       const parsed = inputSchema.safeParse(input);
       if (!parsed.success) return 'Error: specify one available expert name or preset role and a task';
       const { agent_name: name, type, task } = parsed.data;
+      const t = getI18n().toolResult.agent;
+      if (roster && !isTeamRosterMember(roster, name)) {
+        return format(t.errNotTeamMember, { agentName: name ?? `type:${type}`, roster: roster.join(', ') });
+      }
       const agent = type ? buildPresetAgent(type) : findAgent(name!);
       if (!agent) return `Error: Expert is unavailable: ${name ?? type}`;
-      const { run, signal } = await dispatch(context);
+      const { run, signal, toolCallId } = await dispatch(context);
+      const admission = team && admitDispatches(host.runId, [agent.name], toolCallId);
+      if (admission && !admission.ok) {
+        return admission.reason === 'run_cap' ? format(t.errDispatchCapReached, { max: admission.max })
+          : format(t.errMemberBlocked, { agentName: admission.member, n: admission.failures });
+      }
       const result = await expertWork.during(() => run({ agent, task, context: parsed.data.context }, signal));
       const missing = await missingFiles(parsed.data.expected_files);
       context!.reportMetadata?.({ subagentStopReason: missing.length ? 'error' : result.stopReason });
+      if (team) {
+        recordDispatchOutcome(host.runId, agent.name, result.stopReason === 'completed' && !missing.length,
+          dispatchFailureReason(result.stopReason, missing));
+      }
       if (missing.length) return `Error: Expert did not produce ${missing.join(', ')}\n${result.text}`;
-      return result.stopReason === 'completed' ? result.text : `Expert stopped (${result.stopReason}): ${result.text}`;
+      const text = result.stopReason === 'completed' ? result.text : `Expert stopped (${result.stopReason}): ${result.text}`;
+      return team && result.toolCallCount === 0 ? `${text}\n\n${t.delegateNoToolCallsNote}` : text;
     },
 
     async batch(input, context) {
@@ -177,7 +198,12 @@ Record<'delegate' | 'batch', ToolDefinition['execute']> {
       const t = getI18n().toolResult;
       const tasks: (ExpertTask & { label: string; expectedFiles: unknown })[] = [];
       for (const [i, item] of request.tasks.entries()) {
-        const preset = item.type && Object.hasOwn(PRESET_AGENTS, item.type) ? item.type : item.agent_name ? undefined : 'research';
+        if (roster && !isTeamRosterMember(roster, item.agent_name)) {
+          return format(t.orchestration.errBatchNotTeamMember, { i, agentName: item.agent_name ?? (item.type ? `type:${item.type}` : t.valueNone),
+            roster: roster.join(', ') });
+        }
+        // In a team the roster member the task names does it.
+        const preset = roster ? undefined : item.type && Object.hasOwn(PRESET_AGENTS, item.type) ? item.type : item.agent_name ? undefined : 'research';
         const agent = preset ? buildPresetAgent(preset) : findAgent(item.agent_name!);
         if (!agent) {
           const available = resources.agents.getAvailableAgents().map(candidate => candidate.name).filter(findAgent).join(', ');
@@ -188,6 +214,11 @@ Record<'delegate' | 'batch', ToolDefinition['execute']> {
           label: batchTaskLabel(item.task), expectedFiles: item.expected_files });
       }
       const { run, signal, toolCallId, assistantMessageId } = await dispatch(context);
+      const admission = team && admitDispatches(host.runId, tasks.map(task => task.agent.name), toolCallId);
+      if (admission && !admission.ok) {
+        return admission.reason === 'run_cap' ? format(t.orchestration.errBatchDispatchCapReached, { max: admission.max })
+          : format(t.orchestration.errBatchMemberBlocked, { agentName: admission.member, n: admission.failures });
+      }
       const ended = new Map<number, BatchTerminalTaskSummary>();
       const structured = (result: PromiseSettledResult<SubagentResult>, index: number) =>
         schema && structuredEntryForSettledResult(result, tasks[index].label, schema);
@@ -225,10 +256,16 @@ Record<'delegate' | 'batch', ToolDefinition['execute']> {
       const signals = settled.flatMap(result => result.status === 'rejected' && isRuntimeControlSignal(result.reason) ? [result.reason] : []);
       const stopped = signals.find(reason => reason instanceof RuntimeContinuationFailure) ?? signals[0];
       if (stopped) throw stopped;
-      settled.forEach((result, index) => { if (!ended.has(index)) record(result, index); });
+      settled.forEach((result, index) => {
+        if (!ended.has(index)) record(result, index);
+        if (!team) return;
+        const completed = result.status === 'fulfilled' && result.value.stopReason === 'completed';
+        recordDispatchOutcome(host.runId, tasks[index].agent.name, completed,
+          result.status === 'rejected' ? String(result.reason) : dispatchFailureReason(result.value.stopReason));
+      });
       context!.reportMetadata?.({ subagentStopReason: resolveBatchStopReason(summary()!) });
       if (schema) return aggregateStructuredResults(settled.map((result, index) => structured(result, index)!));
-      return aggregateSubagentTextResults(settled, tasks.map(task => task.label));
+      return aggregateSubagentTextResults(settled, tasks.map(task => task.label), { flagNoToolCalls: !!team });
     },
   };
 }

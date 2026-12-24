@@ -3,6 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, cleanup, fireEvent, render as renderBare, screen, waitFor, within } from '@testing-library/react';
 import type { ReactElement } from 'react';
+import type { TeamDefinition } from '@abu/protocol';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import ChatView from './ChatView';
 import MessageGroup from './MessageGroup';
@@ -26,8 +27,12 @@ import { useImageEditStore } from '@/stores/imageEditStore';
 import { usePreviewStore } from '@/stores/previewStore';
 import { DEFAULT_RUN_LOCATION, useRunLocationStore } from '@/stores/runLocationStore';
 import { useSettingsStore } from '@/stores/settingsStore';
+import { useTeamStore, type Team } from '@/stores/teamStore';
 import { useToastStore } from '@/stores/toastStore';
 import { useWorkspaceStore } from '@/stores/workspaceStore';
+import { useDiscoveryStore } from '@/stores/discoveryStore';
+import { publishPluginActivation } from '@/core/plugin/activationPolicy';
+import { expert, hireExperts } from '@/test/teamExperts';
 import { installDesktopGoalPorts } from '@/core/goal/desktopPorts';
 import { format, getI18n, getLanguageSetting, setLanguage } from '@/i18n';
 import { formatCloudBytes } from '@/core/cloud/cloudTaskRuntime';
@@ -98,6 +103,8 @@ vi.mock('./ScenarioGuide', () => ({ default: () => null }));
 const SERVER = { deviceId: 'd1', serverId: 's1', serverName: '我的服务器', serverEndpointId: 'e1' };
 const IMAGE = { id: 'img-1', data: 'aGVsbG8=', mediaType: 'image/png' as const };
 const FILE = { id: 'f-1', path: '/Users/demo/Desktop/sales.xlsx', name: 'sales.xlsx' };
+const REPORT_TEAM: Team = { id: 'reports', name: '周报团', leaderRoleId: 'role-lead', memberRoleIds: ['role-lead', 'role-reader'], createdAt: 1 };
+const SERVED_TEAM: TeamDefinition = { id: 'reports', name: '周报团', leader: 'lead', members: ['reader'], missingMembers: 0, requirePlanApproval: false };
 
 function sizeTranscript() {
   vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(720);
@@ -156,6 +163,7 @@ describe('ChatView cloud sends', () => {
     vi.spyOn(cloudConnection, 'start').mockResolvedValue(undefined);
     call = vi.fn(async (method: string) => {
       if (method === 'cloudFolders.list') return { items: [] };
+      if (method === 'teams.sync') return { lastPlans: [] };
       throw new Error(`unexpected ${method}`);
     });
     vi.spyOn(cloudConnection, 'call').mockImplementation(call as never);
@@ -680,8 +688,68 @@ describe('ChatView cloud sends', () => {
     expect(screen.getByRole('textbox')).toHaveProperty('value', '');
   });
 
+  describe('a new task for an expert team', () => {
+    const draft = (text: string) => writeComposerDraft(WELCOME_COMPOSER_DRAFT_KEY, {
+      text, images: [], files: [FILE], references: [], selectedSkill: null, selectedAgent: null,
+    });
+    const prepared = (host: ReturnType<typeof installHost>) => host.mock.calls.filter(([action]) => action === 'upload.prepare')
+      .map(([, request]) => (request as { task: { message: string; teamId?: string } }).task);
+    const press = () => act(async () => { fireEvent.click(screen.getByRole('button', { name: /发送/ })); });
+
+    beforeEach(() => {
+      publishPluginActivation({}, [], true);
+      hireExperts(expert('lead'), expert('reader'));
+      useTeamStore.setState({ teams: [REPORT_TEAM], managedTeamSources: {} });
+      vi.spyOn(cloudConnection, 'connectionClock').mockReturnValue({ hello: { capabilities: ['teams'] }, correction: 0 } as never);
+    });
+    afterEach(() => {
+      useTeamStore.setState({ teams: [] });
+      useDiscoveryStore.setState({ agents: [] });
+    });
+
+    it.each([
+      ['picked for it', '看看这份表', 'reports'],
+      ['named in its text', '@周报团，看看这份表', undefined],
+    ])('starts with the team %s', async (_how, text, pendingTeamId) => {
+      const host = installHost();
+      useChatStore.setState({ pendingTeamId });
+      draft(text);
+      render(<ChatView />);
+      await press();
+      await waitFor(() => expect(prepared(host)).toEqual([expect.objectContaining({
+        teamId: 'reports', message: '看看这份表\n\n[Attachment: `/workspace/.abu-attachments/sales.xlsx`]',
+      })]));
+      const { conversations, activeConversationId } = useChatStore.getState();
+      expect(conversations[activeConversationId!]!.teamId).toBe('reports');
+    });
+
+    it('keeps a message for a team that works on this computer only, with its file, in the composer', async () => {
+      const host = installHost();
+      hireExperts(expert('lead', { managed: { source: 'organization' } as never }), expert('reader'));
+      useChatStore.setState({ pendingTeamId: 'reports' });
+      draft('看看这份表');
+      render(<ChatView />);
+      await press();
+      await waitFor(() => expect(useToastStore.getState().toasts.at(-1)?.title).toBe(getI18n().cloud.teamOfOrganization));
+      expect(prepared(host)).toEqual([]);
+      expect(useChatStore.getState().conversationIndex).toEqual({});
+      expect(screen.getByRole('textbox')).toHaveValue('看看这份表');
+      expect(readComposerDraft(WELCOME_COMPOSER_DRAFT_KEY)).toMatchObject({ text: '看看这份表', files: [FILE] });
+    });
+
+    it('leaves the task to Abu when the picked team was deleted', async () => {
+      const host = installHost();
+      useChatStore.setState({ pendingTeamId: 'gone' });
+      draft('看看这份表');
+      render(<ChatView />);
+      await press();
+      await waitFor(() => expect(prepared(host)).toHaveLength(1));
+      expect(prepared(host)[0]).not.toHaveProperty('teamId');
+    });
+  });
+
   describe('a conversation handed to the cloud with 交给云端继续', () => {
-    const FIRST = { id: 'm1', role: 'user' as const, content: '整理周报', timestamp: 1_796_860_800_000 };
+    const FIRST ={ id: 'm1', role: 'user' as const, content: '整理周报', timestamp: 1_796_860_800_000 };
 
     /** The conversation as `handoffToCloud` leaves it: a read-only copy of the server's, sent there and in the cloud. */
     function handedOffConversation(named?: string) {
@@ -714,6 +782,7 @@ describe('ChatView cloud sends', () => {
 
     async function serveConversation(method: string) {
       if (method === 'cloudFolders.list') return { items: [] };
+      if (method === 'teams.sync') return { lastPlans: [] };
       if (method === 'conversations.read') return { lines: [FIRST], firstLine: 0, lastLine: 0, totalLines: 1 };
       if (method === 'tasks.send' || method === 'questions.answer') return { ok: true };
       throw new Error(`unexpected ${method}`);
@@ -1732,6 +1801,91 @@ describe('ChatView cloud sends', () => {
       await waitFor(() => expect(useChatStore.getState().conversations[convId]!.messages.map((message) => message.content))
         .toEqual(['整理周报', '接着整理']));
       expect(vi.mocked(runAgentLoopDispatched)).not.toHaveBeenCalled();
+    });
+
+    describe('with an expert team', () => {
+      const withTeam = (id: string, teamId: string | undefined) => useChatStore.setState((state) => { state.conversations[id]!.teamId = teamId; });
+      const draft = (id: string, text: string) => writeComposerDraft(getComposerDraftKey(id), {
+        text, images: [], files: [], references: [], selectedSkill: null, selectedAgent: null,
+      });
+
+      beforeEach(() => {
+        publishPluginActivation({}, [], true);
+        hireExperts(expert('lead'), expert('reader'));
+        useTeamStore.setState({ teams: [REPORT_TEAM], managedTeamSources: {} });
+        useCloudTaskStore.setState({ settings: {}, savingSettings: {}, teams: {} });
+        vi.spyOn(cloudConnection, 'connectionClock').mockReturnValue({ hello: { capabilities: ['teams'] }, correction: 0 } as never);
+      });
+      afterEach(() => {
+        useTeamStore.setState({ teams: [] });
+        useDiscoveryStore.setState({ agents: [] });
+        useCloudTaskStore.setState({ settings: {}, savingSettings: {}, teams: {} });
+      });
+
+      it('gives the conversation the team its message names before the message goes', async () => {
+        const id = handedOffConversation();
+        call.mockImplementation(async (method: string) => method === 'tasks.configure' ? { ok: true } : serveConversation(method));
+        draft(id, '@周报团，接着整理');
+        render(<ChatView />);
+        await act(async () => { fireEvent.click(screen.getByRole('button', { name: /发送/ })); });
+        await waitFor(() => expect(call).toHaveBeenCalledWith('tasks.send', expect.objectContaining({ conversationId: id, message: '接着整理' })));
+        const methods = call.mock.calls.map(([method]) => method);
+        expect(call).toHaveBeenCalledWith('tasks.configure', { conversationId: id, dataEpoch: 'epoch-1', clientRequestId: expect.any(String), teamId: 'reports' });
+        expect(methods.indexOf('tasks.configure')).toBeLessThan(methods.indexOf('tasks.send'));
+      });
+
+      it('keeps a message for another team, or for a team the server refuses, in the composer', async () => {
+        const id = handedOffConversation();
+        withTeam(id, 'other');
+        useCloudTaskStore.setState({ teams: { other: { ...SERVED_TEAM, id: 'other', name: '合同团' } } });
+        draft(id, '@周报团，接着整理');
+        render(<ChatView />);
+        const press = () => act(async () => { fireEvent.click(screen.getByRole('button', { name: /发送/ })); });
+        await press();
+        expect(useToastStore.getState().toasts.at(-1)?.title).toBe(format(getI18n().team.chatReceiptOtherTeam, { current: '合同团', other: '周报团' }));
+        act(() => withTeam(id, undefined));
+        call.mockImplementation(async (method: string) => {
+          if (method === 'tasks.configure') throw new CloudRpcError(-32602, 'No such team');
+          return serveConversation(method);
+        });
+        await press();
+        expect(call).toHaveBeenCalledWith('tasks.configure', expect.objectContaining({ teamId: 'reports' }));
+        expect(call).not.toHaveBeenCalledWith('tasks.send', expect.anything());
+        expect(screen.getByRole('textbox')).toHaveValue('@周报团，接着整理');
+      });
+
+      it('shows a team of another computer and takes it off through the server', async () => {
+        const id = handedOffConversation();
+        withTeam(id, 'elsewhere');
+        useCloudTaskStore.setState({ teams: { elsewhere: { ...SERVED_TEAM, id: 'elsewhere', name: '合同团' } } });
+        let answer!: (saved: { ok: true }) => void;
+        const saved = new Promise<{ ok: true }>(resolve => { answer = resolve; });
+        call.mockImplementation((method: string) => method === 'tasks.configure' ? saved : serveConversation(method));
+        render(<ChatView />);
+        const chip = screen.getByTestId('composer-team-chip');
+        expect(chip).toHaveTextContent('合同团');
+        await act(async () => { fireEvent.click(chip); });
+        expect(chip).toHaveAttribute('aria-disabled', 'true');
+        await act(async () => { fireEvent.click(chip); });
+        expect(call.mock.calls.filter(([method]) => method === 'tasks.configure')).toEqual([
+          ['tasks.configure', { conversationId: id, dataEpoch: 'epoch-1', clientRequestId: expect.any(String), teamId: null }],
+        ]);
+        await act(async () => { answer({ ok: true }); });
+        expect(chip).not.toHaveAttribute('aria-disabled');
+        // The server's word decides; `followConversationTeams` brings it to the copy here.
+        expect(useChatStore.getState().conversations[id]!.teamId).toBe('elsewhere');
+      });
+
+      it('leaves the team alone, with the reason, while the server is offline', async () => {
+        const id = handedOffConversation();
+        withTeam(id, 'reports');
+        vi.mocked(cloudConnection.getSnapshot).mockReturnValue({ status: 'offline', server: SERVER, revision: 2 });
+        render(<ChatView />);
+        const chip = screen.getByTestId('composer-team-chip');
+        expect(chip).toHaveAttribute('title', getI18n().cloud.serverOffline);
+        await act(async () => { fireEvent.click(chip); });
+        expect(call).not.toHaveBeenCalledWith('tasks.configure', expect.anything());
+      });
     });
 
     it('keeps cloud activity and failures in the transcript and only waits above the composer', () => {

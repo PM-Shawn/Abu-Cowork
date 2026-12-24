@@ -22,6 +22,8 @@ const startFile = z.strictObject({
   queuedInput: methods['tasks.stop'].result.shape.queuedInputs.unwrap().element.pick({ id: true, timestamp: true }).optional(),
   goal: startFields.goal,
   compaction: startFields.compaction,
+  /** The team as it was when the run first started; every attempt works with it. */
+  team: startFields.team,
 });
 export type StartFile = z.output<typeof startFile>;
 

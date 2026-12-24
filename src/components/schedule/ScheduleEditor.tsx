@@ -1,4 +1,4 @@
-import { useState, useEffect, useId, useMemo, useRef } from 'react';
+import { useContext, useState, useEffect, useId, useMemo, useRef } from 'react';
 import AutomationFolderField from '@/components/cloud/AutomationFolderField';
 import AutomationLocationField from '@/components/cloud/AutomationLocationField';
 import { Button } from '@/components/ds/button';
@@ -12,7 +12,8 @@ import TeamAvatar from '@/components/team/TeamAvatar';
 import { useVisibleTeams } from '@/core/team/useVisibleTeams';
 import { reportAutomationError } from '@/core/cloud/automationConnection';
 import { saveCloudSchedule, scheduleLocation } from '@/core/cloud/scheduleLocation';
-import { useAutomationSession } from '@/hooks/useCloudConnection';
+import { cloudTeamRefusal, cloudTeamRefusalText } from '@/core/cloud/teamSync';
+import { CloudConnectionContext, useAutomationSession } from '@/hooks/useCloudConnection';
 import { localizedTeam } from '@/core/team/localizedTeam';
 import { useI18n } from '@/i18n';
 import { useDiscoveryStore } from '@/stores/discoveryStore';
@@ -20,6 +21,7 @@ import { useIMChannelStore } from '@/stores/imChannelStore';
 import { useProjectStore } from '@/stores/projectStore';
 import { registerProject } from '@/core/memdir/projectAccess';
 import { useScheduleStore } from '@/stores/scheduleStore';
+import { useToastStore } from '@/stores/toastStore';
 import type {
   AutomationLocation,
   ScheduleFrequency,
@@ -102,6 +104,7 @@ export default function ScheduleEditor({ onCloseAutoFocus }: {
 }) {
   const { t, locale } = useI18n();
   const id = useId();
+  const connection = useContext(CloudConnectionContext);
   const session = useAutomationSession();
   const cloudReady = session?.capabilities.includes('schedules') === true;
   const { showEditor, editingTaskId, closeEditor, createTask, updateTask } =
@@ -237,6 +240,13 @@ export default function ScheduleEditor({ onCloseAutoFocus }: {
     };
 
     if (needsCloud && session) {
+      // A team the cloud schedule already has is the server's to check; any computer can edit the rest.
+      const keepsTeam = editingTask?.location === 'cloud' && editingTask.teamId === teamId;
+      const refusal = location === 'cloud' && teamId && !keepsTeam ? cloudTeamRefusal(connection, teamId) : undefined;
+      if (refusal) {
+        useToastStore.getState().addToast({ type: 'error', title: cloudTeamRefusalText(t, refusal) });
+        return;
+      }
       const now = Date.now();
       const draft: ScheduledTask = {
         id: editingTaskId ?? (draftId.current ??= crypto.randomUUID()),

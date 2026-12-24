@@ -3,6 +3,7 @@ import { watchResult } from './liveOutput.ts';
 import { recallLimits, searchLimits } from './toolLimits.ts';
 import { ack, base64, empty, id, jsonObject, jsonValue, sha256, uint } from './methods/common.ts';
 import { compactionOutcome, contextUsage, generatedTitle, goalState, handoffQueuedInput, permissionMode, proposalSignal, taskEvents } from './methods/tasks.ts';
+import { teamDefinition } from './methods/teams.ts';
 import { adminMethods } from './methods/admin.ts';
 import { ProtocolError } from './errors.ts';
 import { localStepFields, localStepResult } from './methods/handoff.ts';
@@ -84,6 +85,8 @@ const startParams = z.strictObject({
   // The conversation's goal as the run starts, for the goal block of each model request.
   goalState: goalState.optional(),
   projectKey: z.string().regex(/^[a-zA-Z0-9_-]{1,255}$/).optional(),
+  /** The team that works on the run. */
+  team: teamDefinition.optional(),
   envId: id,
   deviceTools: z.array(deviceTool),
   serverTools: z.array(serverTool),

@@ -18,6 +18,7 @@ import { fatal, pendingWork, SQLiteFailure, StorageFailure, type Store } from '.
 import type { RunService } from './runs';
 import { conversationDirectory, makeDirectory, RUN_STATE_FILENAME } from './runState';
 import { unsavedInput } from './startFile';
+import { entryTeamId, requireTeam } from './teams';
 import { INCOMING, removeAfterCommit, renameAfterCommit, requireFinishedFileOps } from './fileOps';
 import { GOAL_FILENAME, readConversationGoal } from './goals';
 import { handoffCheckpoint, heldRunKey, restoreHeldRun, stagedLedger } from './heldRuns';
@@ -183,7 +184,10 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     const permissionMode = meta.permissionMode ?? service().defaultRunSettings({ permissionMode: true, model: false })?.permissionMode;
     if (permissionMode === undefined) throw new RetryableRpcFailure(RpcErrorCode.requestConflict, 'No computer has synced the run settings yet');
     const storedIndex = jsonFile('index.json');
-    const entry = { ...(storedIndex && conversationEntry(id, storedIndex)), ...meta, permissionMode,
+    const storedEntry: Record<string, unknown> = { ...(storedIndex && conversationEntry(id, storedIndex)) };
+    // The team can have been taken away since the computer sent its entry.
+    delete storedEntry.teamId;
+    const entry = { ...storedEntry, ...meta, permissionMode,
       messageCount: messages.length, lastUserMessageAt: lastUserMessageAt(messages) ?? null };
     const savedPlan = step?.plan ?? jsonFile('handoff-plan.json');
     const laterMessages = savedPlan?.ledgerChars > 0 && savedPlan.ledgerChars <= ledger.length
@@ -268,6 +272,8 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     if (row && (row.id !== id || row.location !== 'device' || row.device_id !== device.deviceId || row.deleted_at !== null)) alreadyHandled();
     if (origin.deviceId !== device.deviceId || device.type !== 'desktop') invalidSender();
     const model = service().handoffModel(meta.model);
+    const teamId = entryTeamId(meta);
+    if (teamId !== null) requireTeam(store, teamId);
     const goal = packet.goal && sanitizeGoalState(packet.goal.state);
     if (packet.goal && !goal) throw new RpcFailure(RpcErrorCode.invalidParams, 'Invalid conversation goal');
     const ledger = packet.files['messages.jsonl'];
@@ -298,12 +304,12 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
       writeConversationFile(dir, name + INCOMING, contents);
       renameAfterCommit(store, id, name + INCOMING, name);
     }
-    store.db.prepare(`INSERT INTO conversations (id,title,location,location_epoch,origin_device_id,origin_path,workspace_kind,workspace_id,permission_mode,model,status,created_at,updated_at)
-      VALUES (?,?,'cloud',${DATA_EPOCH_SQL},?,?,?,?,?,?,'queued',?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,location='cloud',
+    store.db.prepare(`INSERT INTO conversations (id,title,location,location_epoch,origin_device_id,origin_path,workspace_kind,workspace_id,permission_mode,model,team_id,status,created_at,updated_at)
+      VALUES (?,?,'cloud',${DATA_EPOCH_SQL},?,?,?,?,?,?,?,'queued',?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,location='cloud',
       location_epoch=excluded.location_epoch,device_id=NULL,
       origin_device_id=excluded.origin_device_id,origin_path=excluded.origin_path,workspace_kind=excluded.workspace_kind,workspace_id=excluded.workspace_id,
-      permission_mode=excluded.permission_mode,model=excluded.model,context_usage=NULL,updated_at=excluded.updated_at`)
-      .run(id, meta.title, device.deviceId, origin.path ?? null, uploadId ? 'upload' : 'empty', uploadId ?? id, packet.permissionMode, JSON.stringify(model), meta.createdAt, store.now());
+      permission_mode=excluded.permission_mode,model=excluded.model,team_id=excluded.team_id,context_usage=NULL,updated_at=excluded.updated_at`)
+      .run(id, meta.title, device.deviceId, origin.path ?? null, uploadId ? 'upload' : 'empty', uploadId ?? id, packet.permissionMode, JSON.stringify(model), teamId, meta.createdAt, store.now());
     store.db.prepare('DELETE FROM conversation_mirrors WHERE conversation_id=?').run(id);
     increaseRevision(store, id, device.deviceId);
     service().goals.receive(id, goal ?? null, packet.goal?.armed === true);

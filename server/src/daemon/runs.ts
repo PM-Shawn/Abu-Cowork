@@ -34,6 +34,9 @@ import { proposeTodo } from './todoProposals';
 import { workerProject } from './projectKey';
 import type { Library } from './library';
 import { computerOfRun, type DeviceSkills } from './deviceSkills';
+import { conversationTeamId, readTeam, requireTeam, saveTeamPlan, teamLabel } from './teams';
+import { endTeamScheduleRun, type TeamScheduleEnd } from '../scheduler/teamSchedules';
+import { planToRemember } from '@/core/team/teamPlan';
 import { searchConversations } from './conversationSearch';
 import { readConversation, recallConversations } from './recall';
 import { searchWeb } from './webSearch';
@@ -138,7 +141,7 @@ export interface EnqueueRequest {
 }
 
 /** The texts of a schedule or trigger run's end notice, in the language of the settings its attempt started with. */
-interface EndTexts { notifyDone: string; notifyFailed: string; catchupTaskName: string }
+interface EndTexts { notifyDone: string; notifyFailed: string; catchupTaskName: string; teamAutoPaused: string; teamPlanUnconfirmed: string }
 
 const taskEnvironmentOptions = environmentBindingSchema.extend({
   limits: z.strictObject({ cpus: z.literal([1, 2]), pids: z.literal(1024), memoryBytes: z.int().positive(), upperBytes: z.int().positive() }),
@@ -313,6 +316,13 @@ export type RunFailureReason = z.output<typeof runFailureReason>;
 export const SETTINGS_NOT_SYNCED: RunFailureReason = 'settingsNotSynced';
 /** `runs.error` of a run whose environment was lost (`environment_loss` names which way). */
 const ENVIRONMENT_LOST: RunFailureReason = 'environmentLost';
+/** `runs.error` of a run whose team, or the team's leader, the server no longer has. */
+const TEAM_UNAVAILABLE: RunFailureReason = 'teamUnavailable';
+
+function teamEndText(end: TeamScheduleEnd, texts: Pick<EndTexts, 'teamAutoPaused' | 'teamPlanUnconfirmed'>): string {
+  return end.kind === 'paused' ? format(texts.teamAutoPaused, { name: end.name })
+    : format(texts.teamPlanUnconfirmed, { name: end.name, team: end.team });
+}
 
 /** A run that cannot start for a reason the desktop words itself, from `run.state`. */
 class RunRefusal extends Error {
@@ -1146,19 +1156,24 @@ export class RunService {
     await Promise.all([...this.attempts.values()].map(attempt => this.deliverPermissions(attempt)));
   }
 
-  /** Saves the model or the permission mode the person picked in a cloud conversation (`tasks.configure`). */
-  configure({ conversationId, model, permissionMode }: { conversationId: string; model?: ModelRef; permissionMode?: PermissionMode }): void {
+  /** Saves the model, the permission mode or the team the person picked in a cloud conversation (`tasks.configure`). */
+  configure({ conversationId, model, permissionMode, teamId }: {
+    conversationId: string; model?: ModelRef; permissionMode?: PermissionMode; teamId?: string | null;
+  }): void {
     this.store.transaction(() => {
       this.requireCloudConversation(conversationId);
       const settings = this.options.settings()?.settings;
       if (model && (!settings || getModelUnavailableReason(settings as unknown as SettingsState, model))) {
         throw new RpcFailure(RpcErrorCode.noModelConfigured, 'The server has no such model');
       }
+      if (typeof teamId === 'string') requireTeam(this.store, teamId);
+      if (teamId !== undefined) this.store.db.prepare('UPDATE conversations SET team_id = ? WHERE id = ?').run(teamId, conversationId);
       const saved = this.store.db.prepare(`UPDATE conversations SET model = COALESCE(?, model), permission_mode = COALESCE(?, permission_mode)
-        WHERE id = ? RETURNING model, permission_mode`).get(model ? JSON.stringify(model) : null, permissionMode ?? null, conversationId)!;
+        WHERE id = ? RETURNING model, permission_mode, team_id`).get(model ? JSON.stringify(model) : null, permissionMode ?? null, conversationId)!;
       this.options.events().publishEvent('conversation.settings', conversationId, { conversationId,
         ...(saved.model !== null && { model: JSON.parse(String(saved.model)) as ModelRef }),
-        ...(saved.permission_mode !== null && { permissionMode: saved.permission_mode as PermissionMode }) });
+        ...(saved.permission_mode !== null && { permissionMode: saved.permission_mode as PermissionMode }),
+        ...(saved.team_id !== null && { team: teamLabel(this.store, String(saved.team_id)) }) });
     });
   }
 
@@ -1861,7 +1876,8 @@ export class RunService {
     if (this.options.settings()) {
       const texts = this.texts();
       attempt.outcomeConfirmed = texts.outcomeConfirmed;
-      attempt.endTexts = { notifyDone: texts.notifyDone, notifyFailed: texts.notifyFailed, catchupTaskName: getI18n().schedule.catchupTaskName };
+      const { catchupTaskName, teamAutoPaused, teamPlanUnconfirmed } = getI18n().schedule;
+      attempt.endTexts = { notifyDone: texts.notifyDone, notifyFailed: texts.notifyFailed, catchupTaskName, teamAutoPaused, teamPlanUnconfirmed };
       recoveryTexts = { commandInterrupted: texts.commandInterrupted, commandOutputBefore: texts.commandOutputBefore,
         commandNoOutput: texts.commandNoOutput, toolInterrupted: texts.toolInterrupted, browserPageClosed: texts.browserPageClosed };
     }
@@ -1896,10 +1912,16 @@ export class RunService {
     const settings = this.options.settings();
     if (!settings) throw new RunRefusal(SETTINGS_NOT_SYNCED);
     attempt.personInitiated = (attempt.source === 'user' || attempt.source === 'handoff') && !start.hidden && !start.goal;
-    // A run takes the connectors on the server when it first starts; a change synced later
-    // reaches the next run, and the run's later attempts keep its list.
+    // A run takes the connectors on the server and the team of its conversation when it first
+    // starts; a change synced later reaches the next run, and the run's later attempts keep them.
     const current = this.options.connectors();
     if (!start.connectors) {
+      const teamId = conversationTeamId(this.store, conversationId);
+      if (teamId !== undefined) {
+        const team = readTeam(this.store, teamId, computerOfRun(this.store, runId));
+        if (!team) throw new RunRefusal(TEAM_UNAVAILABLE);
+        start.team = team;
+      }
       start.connectors = current.map(entry => entry.id);
       writeStartFile(startFilePath(this.store.dataDir, conversationId, runId), start);
     }
@@ -2059,6 +2081,7 @@ export class RunService {
       model: JSON.parse(model) as { providerId: string; modelId: string },
       ...(start.goal ? { goal: start.goal } : {}),
       ...(goal ? { goalState: goal } : {}),
+      ...(start.team && { team: start.team }),
       envId: conversationId,
       deviceTools: attempt.deviceTools,
       serverTools,
@@ -2412,22 +2435,26 @@ export class RunService {
         WHERE run_id=?`).run(status, JSON.stringify({ status, completedAt, error }), runId);
       if (history === 'schedule_runs') this.store.db.prepare('UPDATE schedule_runs SET ended_at=? WHERE run_id=?').run(completedAt, runId);
     }
-    if (run.source === 'goal' || error === SETTINGS_NOT_SYNCED || (state !== 'finished' && state !== 'failed')) return;
-    const kind = state === 'failed' ? 'failed' : history ? 'scheduleDone' : 'done';
+    // The words of a team rule take the place of the run's own notice.
+    const teamEnd = history === 'schedule_runs' && state !== 'stoppedForHandoff' ? endTeamScheduleRun(this.store, runId, state === 'finished') : undefined;
+    if (teamEnd?.kind === 'paused') this.options.events().publishEvent('automations.changed', null, { kind: 'schedule' });
+    if (run.source === 'goal' || error === SETTINGS_NOT_SYNCED || (state !== 'finished' && state !== 'failed' && !teamEnd)) return;
+    const kind = state !== 'finished' ? 'failed' : history ? 'scheduleDone' : 'done';
     // A recovered automation has the wording of its last attempt. Other notices
     // without settings must already be pending when the run's end becomes visible.
     if (history && run.end_texts !== null) {
       const row = this.store.db.prepare('SELECT title FROM conversations WHERE id=?').get(conversationId)!;
       const texts = endTexts ?? JSON.parse(run.end_texts) as EndTexts;
       const title = run.catchup ? format(texts.catchupTaskName, { name: String(row.title) }) : String(row.title);
-      const text = format(state === 'finished' ? texts.notifyDone : texts.notifyFailed, { title });
+      const text = teamEnd ? teamEndText(teamEnd, texts) : format(state === 'finished' ? texts.notifyDone : texts.notifyFailed, { title });
       return { kind, conversationId, runId, text };
     }
     if (!this.options.settings()) {
       this.notifications.hold({ kind, conversationId, runId });
       return;
     }
-    return { kind, conversationId, runId, text: this.endText(kind, conversationId) };
+    this.useSyncedLanguage();
+    return { kind, conversationId, runId, text: teamEnd ? teamEndText(teamEnd, getI18n().schedule) : this.endText(kind, conversationId) };
   }
 
   private async finishPendingEnds(): Promise<void> {
@@ -2479,6 +2506,7 @@ export class RunService {
     if (!this.recovering && !this.preparing.has(conversationId)) this.track(this.removeIdleEnvironment(conversationId), fatal);
     const path = startFilePath(this.store.dataDir, conversationId, runId);
     const input = saveEndedInput(this.store, conversationId, this.run(runId));
+    this.rememberTeamPlan(conversationId, runId, path);
     storageOperation('Remove run files', () => {
       rmSync(path, { force: true });
       rmSync(boundaryFilePath(this.store.dataDir, conversationId, runId), { force: true });
@@ -2506,6 +2534,15 @@ export class RunService {
       recordWork(this.store, pumpPrefix + runId, nextRound);
       if (!this.recovering) this.store.afterCommit(() => this.resumeAfterEnd(runId));
     });
+  }
+
+  /** The team keeps the split of the run, as the desktop's teams do, for its next request. */
+  private rememberTeamPlan(conversationId: string, runId: string, startPath: string): void {
+    const start = readStartFile(startPath);
+    if (start instanceof Error || !start.team) return;
+    const messages = this.goals.reader.getConversation(conversationId)?.messages ?? [];
+    const planned = messages.findLast(message => message.loopId === runId && message.plannedSteps?.length);
+    if (planned?.plannedSteps) saveTeamPlan(this.store, start.team.id, planToRemember(messages, planned.plannedSteps, planned.timestamp));
   }
 
   private resumeAfterEnd(runId: string): void {

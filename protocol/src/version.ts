@@ -8,7 +8,7 @@ export const CAPABILITIES = [
   'tasks', 'goals', 'uploads', 'writeBack', 'handoff', 'localStep',
   'schedules', 'triggers', 'library', 'cloudFolders', 'storage', 'update',
   'backup', 'devices', 'browserTakeover', 'remoteControl', 'conversationMirror', 'liveOutput',
-  'images', 'conversationTools', 'deviceSkills',
+  'images', 'conversationTools', 'deviceSkills', 'teams',
 ] as const;
 
 export type Capability = typeof CAPABILITIES[number];

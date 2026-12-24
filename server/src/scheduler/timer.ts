@@ -12,11 +12,13 @@ import { buildTriggerRunPermissionCeiling, type RunPermissionCeiling } from '@/c
 import type { ScheduledTask } from '@/types/schedule';
 import type { Trigger, TriggerRun } from '@/types/trigger';
 import { SETTINGS_NOT_SYNCED, type RunFailureReason, type RunService } from '../daemon/runs';
+import { readTeam } from '../daemon/teams';
 import { workspaceDirectory } from '../daemon/workspaces';
 import type { EventLog } from '../link/events';
 import { DATA_EPOCH_SQL } from '../store/settings';
 import type { Store } from '../store/store';
 import { SqliteSchedules, SqliteTriggers } from './stores';
+import { pauseFailingTeamSchedule } from './teamSchedules';
 import { TriggerSources } from './triggers';
 
 const modelSelection = z.object({ providerId: z.string().min(1), modelId: z.string().min(1) });
@@ -110,7 +112,7 @@ export class AutomationService {
     if (this.timer) return;
     installScheduleStore(this.schedules);
     installTriggerStore(this.triggers);
-    installTeamReader({ get: () => undefined });
+    installTeamReader({ get: id => readTeam(this.store, id) });
     installChannelReader({ get: () => undefined, resolveApprovalTarget: () => null });
     this.tick(true);
     this.timer = setInterval(() => this.tick(false), 30_000);
@@ -134,28 +136,32 @@ export class AutomationService {
       const first = Number(row.next_run_at);
       const caught = startup && applyCatchup([task], now)[0].catchupPending === true;
       const scheduledFor = caught ? latestDue(task, first, now) : first;
-      const start = this.runStart(task.cloudFolderId);
+      const start = this.runStart(task.cloudFolderId, task.teamId);
       if (typeof start === 'string') {
         // The occurrence is recorded as failed, which also moves the schedule to its next time.
         this.schedules.appendRun({
           id: randomUUID(), scheduledTaskId: task.id, conversationId: '', startedAt: now, completedAt: now, status: 'error', error: start, catchup: caught,
         }, scheduledFor);
-        this.events().publishEvent('automation.failed', null, { kind: 'schedule', automationId: task.id, name: task.name, reason: start });
+        const paused = pauseFailingTeamSchedule(this.store, task.id);
+        this.events().publishEvent('automation.failed', null, {
+          kind: 'schedule', automationId: task.id, name: task.name, reason: start, ...(paused && { paused }),
+        });
         continue;
       }
       const conversationId = randomUUID();
       this.enqueue(start, {
         conversationId, name: task.name, source: 'schedule', prompt: task.skillName ? '/' + task.skillName + ' ' + task.prompt : task.prompt,
-        cloudFolderId: task.cloudFolderId, mode: task.permissionMode, ceiling: this.runs.scheduledPermissionCeiling(), catchup: caught,
+        cloudFolderId: task.cloudFolderId, teamId: task.teamId, mode: task.permissionMode, ceiling: this.runs.scheduledPermissionCeiling(), catchup: caught,
       }, runId => this.schedules.appendRun({ id: runId, scheduledTaskId: task.id, conversationId, startedAt: now, status: 'running', catchup: caught }, scheduledFor));
     }
   }
 
   /**
    * The synced settings and model a run starts with, or why no run can start. A run in a cloud
-   * folder that was deleted has no folder to work in.
+   * folder that was deleted has no folder to work in, and one with a team that is gone has nobody.
    */
-  private runStart(cloudFolderId: string | undefined): RunStart | RunFailureReason {
+  private runStart(cloudFolderId: string | undefined, teamId?: string): RunStart | RunFailureReason {
+    if (teamId !== undefined && !readTeam(this.store, teamId)) return 'teamUnavailable';
     if (cloudFolderId !== undefined && !this.store.db.prepare('SELECT 1 FROM cloud_folders WHERE id=? AND deleted_at IS NULL').get(cloudFolderId)) {
       return 'workspaceUnreadable';
     }
@@ -231,7 +237,7 @@ export class AutomationService {
   }
 
   private enqueue({ settings, model }: RunStart, input: {
-    conversationId: string; name: string; source: 'schedule' | 'trigger'; prompt: string; cloudFolderId?: string;
+    conversationId: string; name: string; source: 'schedule' | 'trigger'; prompt: string; cloudFolderId?: string; teamId?: string;
     mode?: string; ceiling: RunPermissionCeiling; catchup?: boolean;
   }, record: (id: string) => void) {
     const mode = permissionMode.parse(input.mode ?? settings.permissionMode);
@@ -242,9 +248,9 @@ export class AutomationService {
     }, runId => {
       // Every driver mounts the task folder and none creates it: a cloud folder exists already, an empty one is made here.
       if (!input.cloudFolderId) mkdirSync(workspaceDirectory(this.store.dataDir, 'empty', input.conversationId), { recursive: true, mode: 0o770 });
-      this.store.db.prepare(`INSERT INTO conversations (id,title,location,location_epoch,workspace_kind,workspace_id,permission_mode,model,status,created_at,updated_at)
-        VALUES (?,?,'cloud',${DATA_EPOCH_SQL},?,?,?,?,'queued',?,?)`).run(input.conversationId, input.name, input.cloudFolderId ? 'cloudFolder' : 'empty',
-          input.cloudFolderId ?? null, mode, JSON.stringify(model), now, now);
+      this.store.db.prepare(`INSERT INTO conversations (id,title,location,location_epoch,workspace_kind,workspace_id,permission_mode,model,team_id,status,created_at,updated_at)
+        VALUES (?,?,'cloud',${DATA_EPOCH_SQL},?,?,?,?,?,'queued',?,?)`).run(input.conversationId, input.name, input.cloudFolderId ? 'cloudFolder' : 'empty',
+          input.cloudFolderId ?? null, mode, JSON.stringify(model), input.teamId ?? null, now, now);
       record(runId);
     });
   }

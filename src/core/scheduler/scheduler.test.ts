@@ -97,7 +97,8 @@ vi.mock('../../utils/notifications', () => ({
 }));
 
 // Import after mocks
-import { countLeadingErrorRuns, schedulerEngine } from './scheduler';
+import { schedulerEngine } from './scheduler';
+import { countLeadingErrorRuns } from './errorStreak';
 import { installSchedulerDesktopPorts } from './desktopPorts';
 import { installScheduleStore } from './scheduleStorePort';
 import { getSchedulerHost, installSchedulerHost } from './schedulerHostPort';

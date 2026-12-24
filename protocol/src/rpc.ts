@@ -10,6 +10,7 @@ import { schedulerEvents, schedulerMethods } from './methods/scheduler.ts';
 import { adminEvents, adminMethods } from './methods/admin.ts';
 import { todoEvents, todoMethods } from './methods/todos.ts';
 import { deviceSkillMethods } from './methods/deviceSkills.ts';
+import { teamMethods } from './methods/teams.ts';
 import { futureMethods as futurePhaseMethods } from './methods/future.ts';
 
 type MethodSchemas = { params: z.ZodType; result: z.ZodType };
@@ -24,6 +25,7 @@ export const methods = {
   ...adminMethods,
   ...todoMethods,
   ...deviceSkillMethods,
+  ...teamMethods,
 } satisfies Record<string, MethodSchemas>;
 
 export type RpcMethod = keyof typeof methods;

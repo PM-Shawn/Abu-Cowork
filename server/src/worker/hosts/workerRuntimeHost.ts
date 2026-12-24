@@ -419,7 +419,7 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
   };
 
   const orchestrationResources = (conversation: Conversation) => createWorkerOrchestrationResources({
-    host, conversation, env, locale: options.locale, projectKey: start.projectKey,
+    host, conversation, env, locale: options.locale, projectKey: start.projectKey, team: start.team,
     introduceSoul: async () => { await daemon.request('soul.introduced', {}); },
   });
 
@@ -467,7 +467,7 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
       const now = Date.now();
       conversation = {
         id: conversationId, title: (start.message ?? '').slice(0, 80), createdAt: now, updatedAt: now, status: 'running',
-        messages, workspacePath: ENV_WORKSPACE, model: baseModel,
+        messages, workspacePath: ENV_WORKSPACE, model: baseModel, ...(start.team && { teamId: start.team.id }),
       };
     }
     // `start.goalState` is authoritative for both fresh and resumed attempts.
@@ -528,7 +528,6 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
       const orchestration = entry?.orchestration as AgentRunParams['orchestration'] | undefined ?? await orchestrateEntry(resources, {
         conversationId, userMessage, settings: entrySettings, modelIdentity, signal, runId,
       });
-      if (orchestration.route.team) throw new Error('A worker does not run teams');
       experts = createWorkerExperts({ host, continuation, resources, route: orchestration.route, settings: entrySettings, env,
         withPerson: () => options.browserTakeover.waiting, expertWork });
       resolveEntryModel(orchestration.route, entrySettings, modelIdentity);

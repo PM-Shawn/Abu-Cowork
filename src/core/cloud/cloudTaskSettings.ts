@@ -4,16 +4,21 @@ import type { CloudTaskSettings } from '@/stores/cloudTaskStore';
 import { CloudRpcError, type CloudClient } from './client';
 import { cloudCommandFailure, type CloudGoalOutcome } from './cloudGoals';
 
+/** What the person picked; a `teamId` of null leaves the conversation without a team. */
+export interface CloudTaskChange extends Pick<CloudTaskSettings, 'model' | 'permissionMode'> {
+  teamId?: string | null;
+}
+
 /**
- * Saves the model or the permission mode the person picked in a cloud conversation. The server
- * holds both: a new model is taken by the next run, a new permission mode by the next step of the
- * run in progress. `conversation.settings` brings the saved values back to every computer.
+ * Saves the model, the permission mode or the team the person picked in a cloud conversation. The
+ * server holds them: a new model and a new team are taken by the next run, a new permission mode by
+ * the next step of the run in progress. `conversation.settings` brings the saved values back to every computer.
  * Resolves null once saved, else the notice that says why it was not.
  */
 export async function configureCloudTask(
   cloudId: string,
   dataEpoch: string,
-  change: CloudTaskSettings,
+  change: CloudTaskChange,
   call: CloudClient['call'],
 ): Promise<Pick<CloudGoalOutcome, 'message' | 'detail'> | null> {
   try {

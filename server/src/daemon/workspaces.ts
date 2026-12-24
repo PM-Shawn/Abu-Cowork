@@ -16,6 +16,7 @@ import { readConversationGoal } from './goals';
 import { readImageEdit, recordImageEdit } from './imageEdits';
 import { activeConversationRun, queuedInputsFor, queuePositions, runInputId } from './queue';
 import { currentWait } from './waits';
+import { requireTeam, teamLabel } from './teams';
 import type { RunService } from './runs';
 import { isSteerableText } from '@/core/agent/userInputQueue';
 import { makeDirectory } from './runState';
@@ -197,15 +198,16 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
         if (params.goal && !normalizeObjective(params.goal.objective)) {
           throw new RpcFailure(RpcErrorCode.invalidParams, 'The goal objective cannot be empty');
         }
+        if (params.teamId !== undefined) requireTeam(store, params.teamId);
         const conversationId = randomUUID();
         rejectReservedConversationId(conversationId);
         const workspace = workspaceFor(deviceId, conversationId, params.workspace);
         const now = store.now();
         store.db.prepare(`INSERT INTO conversations (id, title, location, location_epoch, origin_device_id, origin_path, workspace_kind, workspace_id,
-          permission_mode, model, status, created_at, updated_at)
-          VALUES (?, ?, 'cloud', ${DATA_EPOCH_SQL}, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`)
+          permission_mode, model, team_id, status, created_at, updated_at)
+          VALUES (?, ?, 'cloud', ${DATA_EPOCH_SQL}, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)`)
           .run(conversationId, titleOf(params.message), deviceId, params.origin.path ?? null, workspace.kind, workspace.id,
-            params.permissionMode, JSON.stringify(params.model), now, now);
+            params.permissionMode, JSON.stringify(params.model), params.teamId ?? null, now, now);
         store.db.prepare('INSERT INTO task_create_requests (device_id, request_id, digest, conversation_id, created_at) VALUES (?, ?, ?, ?, ?)')
           .run(deviceId, params.clientRequestId, digest, conversationId, now);
         if (params.goal) {
@@ -283,7 +285,7 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
         id: string; title: string; location: 'cloud' | 'device'; device_id: string | null; status: string; updated_at: number; content_revision: number;
         workspace_kind: WorkspaceKind | null; workspace_id: string | null; origin_device_id: string | null; origin_path: string | null; write_back_pending: number;
         location_revision: string | null; device_name: string | null; received_lines: number | null; location_current: number;
-        model: string | null; permission_mode: string | null; context_usage: string | null;
+        model: string | null; permission_mode: string | null; context_usage: string | null; team_id: string | null;
       }>;
       const positions = new Map(queuePositions(store).map((entry) => [entry.conversationId, entry.position]));
       const waitingRun = store.db.prepare("SELECT id FROM runs WHERE conversation_id = ? AND state = 'waiting'");
@@ -336,6 +338,7 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
           ...(goal ? { goal } : {}),
           ...(row.location === 'cloud' && row.model ? { model: JSON.parse(row.model) as ConversationItem['model'] } : {}),
           ...(row.location === 'cloud' && row.permission_mode ? { permissionMode: row.permission_mode as ConversationItem['permissionMode'] } : {}),
+          ...(row.location === 'cloud' && row.team_id ? { team: teamLabel(store, row.team_id) } : {}),
           ...(row.location === 'cloud' && row.context_usage ? { contextUsage: JSON.parse(row.context_usage) as ConversationItem['contextUsage'] } : {}),
         };
       });

@@ -931,6 +931,8 @@ export interface ToolExecutionContext {
   teamRoster?: string[];
   /** Strict team (先确认分工): report_plan must get the user's approval before anything is dispatched. */
   teamRequirePlanApproval?: boolean;
+  /** A run without a window that waits for the user's answer all the same: a cloud run of a conversation. */
+  waitsForUser?: boolean;
   /**
    * Shell-owned team task this call belongs to (teamConfirmationStore's
    * beginTask). Keys the task's hand-off bounds and refusal streak, so a

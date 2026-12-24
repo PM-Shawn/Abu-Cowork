@@ -28,6 +28,7 @@ import { registerBrowserTakeoverMethods } from './browserTakeover';
 import { BrowserRelogin, registerBrowserReloginMethods, removeLeftoverSignInBrowsers } from './browserRelogin';
 import { createLibrary, libraryStagingDirectory } from './library';
 import { computerOfRun, createDeviceSkills, registerDeviceSkillMethods } from './deviceSkills';
+import { registerTeamMethods } from './teams';
 import { createCloudFolders, registerCloudFolderMethods } from './cloudFolders';
 import { holdWorkingFolder } from './heldFolder';
 import { createResults, registerResultMethods } from './results';
@@ -258,6 +259,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
         });
       }
       registerDeviceSkillMethods(started.router, deviceSkills, started.transfers);
+      registerTeamMethods(started.router, store);
       registerBrowserTakeoverMethods(started.router, service, started.transfers);
     }
     if (relogin) registerBrowserReloginMethods(started.router, relogin, started.transfers);

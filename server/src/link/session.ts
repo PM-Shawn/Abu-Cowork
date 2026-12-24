@@ -4,6 +4,7 @@ import type { LinkConnection, LinkEndpoint } from '@abu/link-native';
 import type { z } from 'zod';
 import { deviceByPublicKey, getDevice, recordDeviceSeen, touchDevice, type Device } from '../store/devices';
 import { getSetting } from '../store/settings';
+import { runCommand, type CommandTarget, type DeviceRequest } from '../daemon/conversationLog';
 import { fatal, StorageFailure, type Store } from '../store/store';
 import type { ServerIdentity } from '../store/identity';
 import type { EventLog, EventRecord } from './events';
@@ -48,6 +49,8 @@ export interface MethodContext {
   afterTransaction?(work: () => void): void;
   /** What the method's preparation found (`MethodRouter.registerPrepared`). */
   prepared?: unknown;
+  /** The conversation the request changes (`MethodRouter.registerCommand`). */
+  command?: CommandTarget;
   /** Identifies this request while a restore waits for the other requests to finish. */
   finishActivity?: () => void;
 }
@@ -106,6 +109,24 @@ export class MethodRouter {
 
   durableHandler(method: string) { return this.durable.get(method); }
 
+  private readonly targets = new Map<string, (params: never, context: MethodContext) => CommandTarget | undefined>();
+
+  /**
+   * A request about one conversation: `target` names the conversation, and the request's outcome is
+   * recorded as its next command (`runCommand`), which answers a repeated request. A request
+   * without a target changes no conversation and keeps an ordinary receipt.
+   */
+  registerCommand<M extends RpcMethod>(
+    method: M,
+    target: (params: Params<M>, context: MethodContext) => CommandTarget | undefined,
+    handler: MethodHandler<M>,
+  ): void {
+    this.register(method, handler);
+    this.targets.set(method, target);
+  }
+
+  commandTarget(method: string) { return this.targets.get(method); }
+
   /**
    * A mutation whose change depends on asynchronous work (a connector probe, a certificate
    * order): `prepare` runs before the request's database transaction; `commit` records the
@@ -122,18 +143,18 @@ export class MethodRouter {
     if (afterCommit) this.onCommitted(method, afterCommit);
   }
 
-  private readonly guards = new Map<string, (params: never) => void>();
+  private readonly guards = new Map<string, (params: never, device: Device) => void>();
 
   /**
    * A check that runs before the request's recorded answer is looked up: a refusal from it
    * also answers a repeated request.
    */
-  guard<M extends RpcMethod>(method: M, check: (params: Params<M>) => void): void {
+  guard<M extends RpcMethod>(method: M, check: (params: Params<M>, device: Device) => void): void {
     this.guards.set(method, check);
   }
 
-  check(method: string, params: unknown): void {
-    this.guards.get(method)?.(params as never);
+  check(method: string, params: unknown, device: Device): void {
+    this.guards.get(method)?.(params as never, device);
   }
 
   get(method: string): MethodHandler<RpcMethod> | undefined {
@@ -605,7 +626,7 @@ export class Session {
       afterTransaction: (work) => finishPrepared.push(work),
       finishActivity,
     };
-    this.deps.router.check(method, params);
+    this.deps.router.check(method, params, context.device);
     if (forward) return this.deps.idempotency.forward(context.device.deviceId, method, params, () => forward(params as never, context));
     if (durable) {
       return this.deps.idempotency.runDurable(context.device.deviceId, method, params, async (record: RecordResult) => {
@@ -620,9 +641,17 @@ export class Session {
       return result instanceof Promise ? result.then(value => schemas.result.parse(value)) : schemas.result.parse(result);
     };
     const prepare = this.deps.router.preparation(method);
+    const target = this.deps.router.commandTarget(method);
     let result: unknown;
     try {
-      result = prepare ? await this.deps.idempotency.runPrepared(context.device.deviceId, method, params, async () => {
+      if (target) {
+        const { deviceId } = context.device;
+        const request = { deviceId, method: method as RpcMethod, params: params as DeviceRequest['params'] };
+        result = await runCommand(this.deps.store, request, () => target(params as never, context), (command) => {
+          context.command = command;
+          return invoke();
+        }, () => this.deps.idempotency.run(deviceId, method, params, invoke));
+      } else result = prepare ? await this.deps.idempotency.runPrepared(context.device.deviceId, method, params, async () => {
         context.prepared = await prepare(params as never, context);
         // The device can be removed and the data replaced while the preparation waits.
         context.device = currentDevice();

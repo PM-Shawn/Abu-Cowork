@@ -326,5 +326,5 @@ export type Results = ReturnType<typeof createResults>;
 export function registerResultMethods(router: MethodRouter, results: Results): void {
   router.register('results.changes', (params) => results.changes(params.conversationId));
   router.register('results.get', (params, context) => results.get(context.device.deviceId, params.conversationId, params.path));
-  router.register('results.applied', (params, context) => results.applied(context.device.deviceId, params));
+  router.registerCommand('results.applied', ({ conversationId }) => ({ conversationId, kind: 'results.applied' }), (params, context) => results.applied(context.device.deviceId, params));
 }

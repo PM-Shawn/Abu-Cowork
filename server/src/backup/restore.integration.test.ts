@@ -5,6 +5,7 @@ import { pipeline } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
 import { expect, it } from 'vitest';
 import { createServerIdentity } from '../store/identity';
+import { runCommand } from '../daemon/conversationLog';
 import { RunStateStore } from '../daemon/runState';
 import { environmentLimits } from '../env/driver';
 import { setRestoredFolderOwner } from '../env/taskFolders';
@@ -314,6 +315,40 @@ it('measures retained files when deleting an old archive that has no storage_usa
     const allocated = lstatSync(dir).blocks * 512 + lstatSync(join(dir, 'unrelated')).blocks * 512;
     expect(store.db.prepare("SELECT bytes FROM storage_usage WHERE scope='backup' AND scope_id='staging'").get()?.bytes).toBe(allocated);
   } finally { dispose(); }
+});
+
+it('goes on from the last command of the restored data, which still answers the requests it holds', async () => {
+  const { store, dir, clock } = testStore();
+  try {
+    createServerIdentity(store);
+    store.db.exec(`INSERT INTO conversations(id,title,location,workspace_kind,workspace_id,status,created_at,updated_at) VALUES
+      ('notes','Notes','cloud','empty','notes','finished',1,2), ('gone','Gone','cloud','empty','gone','finished',1,2);
+      UPDATE conversations SET deleted_at=3, files_deleted_at=3 WHERE id='gone';`);
+    const send = (requestId: string, runId: string) => (target: typeof store) => runCommand(target,
+      { deviceId: 'desk', method: 'tasks.send', params: { conversationId: 'notes', message: 'Go on', clientRequestId: requestId } },
+      () => ({ conversationId: 'notes', kind: 'send' }), () => ({ runId }), () => undefined);
+    const kept = '11111111-1111-4111-8111-111111111111';
+    const lost = '22222222-2222-4222-8222-222222222222';
+    send(kept, 'run-1')(store);
+    const scratch = mkdtempSync(join(dir.path, 'snapshot-'));
+    const staged = mkdtempSync(join(dir.path, 'verified-'));
+    const file = join(scratch, 'payload.gz');
+    const info = { originalSize: 0, manifestSha256: '' };
+    await pipeline(createPayload(store, scratch, true, '1', info), createGzip(), createWriteStream(file));
+    await unpackPayload(createReadStream(file), staged, info.originalSize, true);
+    send(lost, 'run-2')(store);
+    prepareRestoreDatabase(store, staged, false);
+    const restored = openStore(join(staged, 'abu.db'), clock);
+    try {
+      const commands = () => restored.db.prepare('SELECT conversation_id,seq,kind FROM commands ORDER BY conversation_id,seq').all();
+      expect(commands()).toEqual([
+        { conversation_id: 'notes', seq: 1, kind: 'send' }, { conversation_id: 'notes', seq: 2, kind: 'restore' },
+      ]);
+      expect(send(kept, 'run-3')(restored)).toEqual({ runId: 'run-1' });
+      expect(send(lost, 'run-4')(restored)).toEqual({ runId: 'run-4' });
+      expect(commands().at(-1)).toEqual({ conversation_id: 'notes', seq: 3, kind: 'send' });
+    } finally { restored.close(); }
+  } finally { if (store.db.isOpen) store.close(); dir.remove(); }
 });
 
 it('releases conversations on a computer removed or re-paired after a restore when undoing the restore', async () => {

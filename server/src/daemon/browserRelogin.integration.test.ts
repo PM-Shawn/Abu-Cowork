@@ -12,6 +12,7 @@ import { buildWorker } from '../../../scripts/build-worker.mjs';
 import type { EnvDriver, EnvHandle } from '../env/driver';
 import { MethodRouter, type MethodContext } from '../link/session';
 import { TransferRegistry } from '../link/transfers';
+import type { Device } from '../store/devices';
 import { testDir, testStore, type TestDir } from '../testing/fixtures';
 import { BrowserLogins } from './browserLogins';
 import { BrowserRelogin, registerBrowserReloginMethods } from './browserRelogin';
@@ -73,7 +74,7 @@ let errors: ReturnType<typeof vi.spyOn>;
 
 async function call(method: string, device: { deviceId: string; type: string }, params: Record<string, unknown>) {
   const args = { clientRequestId: `00000000-0000-4000-8000-${String(++requestIds).padStart(12, '0')}`, ...params } as never;
-  router.check(method, args);
+  router.check(method, args, device as Device);
   const after: Array<() => void> = [];
   const context = {
     device, session: { ended: connected.signal }, afterTransaction: (work: () => void) => { after.push(work); },

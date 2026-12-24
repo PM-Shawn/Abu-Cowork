@@ -14,6 +14,7 @@ import doneResponse from '../../../protocol/fixtures/v1/browserLogins.relogin.do
 import { BROWSER_LOGIN_ENVIRONMENT_PREFIX, type EnvHandle } from '../env/driver';
 import { MethodRouter, type MethodContext } from '../link/session';
 import { TransferRegistry } from '../link/transfers';
+import type { Device } from '../store/devices';
 import { testStore } from '../testing/fixtures';
 import { BrowserLogins } from './browserLogins';
 import {
@@ -136,7 +137,7 @@ const driver: ConnectorDriver = {
 
 async function call<M extends keyof typeof methods>(method: M, device: { deviceId: string; type: string }, params: Record<string, unknown>) {
   const args = methods[method].params.parse({ clientRequestId: `00000000-0000-4000-8000-${String(++requestIds).padStart(12, '0')}`, ...params }) as never;
-  router.check(method, args);
+  router.check(method, args, device as Device);
   const after: Array<() => void> = [];
   const context = {
     device, session: { ended: connection.signal }, afterTransaction: (work: () => void) => { after.push(work); },

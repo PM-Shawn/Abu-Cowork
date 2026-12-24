@@ -116,6 +116,8 @@ const conversationItem = z.strictObject({
   // whatever the server's clock says: a computer reads its copy again when this differs from the
   // one it read under the same `dataEpoch`.
   contentRevision: uint,
+  // The number of the last command of the conversation (`commandResult`).
+  seq: uint.optional(),
   // A queued or waiting cloud task: its place in the queue, or what it waits for, as `run.state`
   // tells them; a computer that missed those events still shows them.
   queuePosition: uint.optional(),
@@ -177,7 +179,26 @@ const workspace = z.discriminatedUnion('kind', [
 ]);
 const conversationMutation = mutation({ conversationId: id });
 
+/** What a device asks of a conversation. The server records each request as a numbered command of the conversation. */
+export const commandKind = z.enum([
+  'create', 'abandonCreate', 'send', 'compact', 'queue', 'configure', 'stop', 'delete',
+  'goal.set', 'goal.edit', 'goal.pause', 'goal.resume', 'goal.clear', 'goal.continue',
+  'approval.decide', 'question.answer', 'outcome.resolve', 'results.applied', 'mirror.first',
+  'toCloud', 'moveBack.request', 'moveBack.cancel', 'moveBack.complete', 'reclaim', 'release',
+]);
+export type CommandKind = z.output<typeof commandKind>;
+/** The outcome of a request this device sent: what the request was answered, or the refusal it got. */
+const recordedCommand = z.strictObject({ known: z.literal(true), kind: commandKind, conversationId: id, seq: z.int().positive() });
+const commandResult = z.union([
+  z.strictObject({ known: z.literal(false) }),
+  recordedCommand.extend({ result: jsonValue }),
+  recordedCommand.extend({ refusal: z.strictObject({ code: z.int(), message: z.string() }) }),
+]);
+
 export const taskMethods = {
+  // `requestId`: the `clientRequestId` of a request about a conversation. Unknown when the server
+  // recorded no outcome for it: it never arrived, or can be sent again.
+  'commands.result': { params: z.strictObject({ requestId: clientRequestId }), result: commandResult },
   'conversations.watch': { params: z.strictObject({ id }), result: watchResult },
   'conversations.unwatch': { params: z.strictObject({}), result: ack },
   'conversations.list': {

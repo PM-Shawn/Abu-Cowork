@@ -20,8 +20,8 @@ it('withdraws a takeover offer the desktop never started, so the page can be ope
     const call = async (method: string, deviceId: string, params: Record<string, unknown>) => {
       const name = 'browser.takeover.' + method;
       const args = { clientRequestId: crypto.randomUUID(), ...params } as never;
-      router.check(name, args);
       const context = { device: { deviceId, type: 'desktop' } } as MethodContext;
+      router.check(name, args, context.device);
       context.prepared = await router.preparation(name)?.(args, context);
       return router.get(name)!(args, context);
     };

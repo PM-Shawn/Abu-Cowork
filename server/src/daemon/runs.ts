@@ -3,7 +3,7 @@ import { existsSync, linkSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { finished } from 'node:stream/promises';
 import { isDeepStrictEqual } from 'node:util';
-import { methods, RpcErrorCode, runFailureReason, watchResult, type CompactionOutcome } from '@abu/protocol';
+import { methods, RpcErrorCode, runFailureReason, watchResult, type CommandKind, type CompactionOutcome } from '@abu/protocol';
 import { cleanupWithRetry, type DiskFailureReason } from './storage';
 import { WORKER_ERROR_CODES, type DaemonMethod, type DeviceToolDefinition, type WorkerStartParams } from '@abu/protocol/worker';
 import { z } from 'zod';
@@ -29,6 +29,7 @@ import { NotifyRouter, type NotificationRequest, type NotifyKind } from '../noti
 import { getSetting, setSetting } from '../store/settings';
 import { answerAutomationRequest, type ConversationAutomations } from '../scheduler/conversationAutomations';
 import type { DaemonParams } from '../worker/daemonChannel';
+import { appendEvent, type CommandTarget } from './conversationLog';
 import { appendTaskLog } from './taskLog';
 import { proposeTodo } from './todoProposals';
 import { workerProject } from './projectKey';
@@ -717,7 +718,7 @@ export class RunService {
     let model: string | undefined;
     if (needs.model) {
       const parsed = create.model.safeParse(settings.activeModel);
-      if (!parsed.success) throw new RpcFailure(RpcErrorCode.noModelConfigured, 'No model is configured on the computer');
+      if (!parsed.success) throw new RetryableRpcFailure(RpcErrorCode.noModelConfigured, 'No model is configured on the computer');
       model = JSON.stringify(parsed.data);
     }
     return { permissionMode, model };
@@ -1113,10 +1114,10 @@ export class RunService {
       if (!conversation) throw new RpcFailure(RpcErrorCode.notFound, 'Conversation not found');
       // A deleted cloud folder may keep its files until a backup ends; no run starts in it.
       if (cloudFolderDeleted(this.store, request.conversationId)) throw new RpcFailure(RpcErrorCode.notFound, 'Cloud folder not found');
-      if (pendingHandoff(this.store, request.conversationId)) throw new RpcFailure(RpcErrorCode.alreadyHandled, 'This conversation is moving');
+      if (pendingHandoff(this.store, request.conversationId)) throw new RetryableRpcFailure(RpcErrorCode.alreadyHandled, 'This conversation is moving');
       if (this.activeRun(request.conversationId)
         || (request.source !== 'handoff' && this.handoffQueue(request.conversationId).length)) {
-        throw new RpcFailure(RpcErrorCode.invalidParams, 'The conversation already has a run');
+        throw new RetryableRpcFailure(RpcErrorCode.invalidParams, 'The conversation already has a run');
       }
       const start: StartFile = { message: request.message, hidden: request.hidden, queuedInput: request.queuedInput, ...(request.goal ? { goal: request.goal } : {}),
         ...(request.compaction && { compaction: request.compaction }),
@@ -1130,6 +1131,7 @@ export class RunService {
           request.goalRoundBaseline?.toolCalls ?? null, request.compaction ? 'running' : null);
       enqueue(this.store, runId);
       if (!request.hidden) recordWork(this.store, 'input:run:' + runId, request.queuedInput?.id ?? runId);
+      appendEvent(this.store, request.conversationId, 'input.added', { runId, source: request.source });
       this.setConversationStatus(request.conversationId, 'queued');
       this.store.afterCommit(failed => {
         if (failed) return;
@@ -1230,6 +1232,7 @@ export class RunService {
     if (this.shouldStop(run)) return this.end(run.id, 'aborted');
     this.store.db.prepare("UPDATE runs SET state = 'queued', waiting_for = NULL WHERE id = ?").run(run.id);
     enqueue(this.store, run.id);
+    appendEvent(this.store, run.conversation_id, 'input.requeued', { runId: run.id });
     this.setConversationStatus(run.conversation_id, 'queued');
     this.stageState(run.id);
     this.store.afterCommit(failed => { if (!failed) this.pump(); });
@@ -1852,6 +1855,7 @@ export class RunService {
     // A run keeps the model it first starts with: its saved state belongs to that model.
     this.store.db.prepare(`UPDATE runs SET state = 'running', waiting_for = NULL, started_at = COALESCE(started_at, ?), ended_at = NULL,
       model = COALESCE(model, (SELECT model FROM conversations WHERE id = runs.conversation_id)) WHERE id = ?`).run(this.store.now(), runId);
+    appendEvent(this.store, conversationId, 'input.running', { runId });
     this.setConversationStatus(conversationId, 'running');
     this.stageState(runId, true);
   }
@@ -2320,6 +2324,7 @@ export class RunService {
     if (!items.length) throw new Error(`Run ${runId} suspended without a wait`);
     this.store.transaction(() => {
       this.store.db.prepare("UPDATE runs SET state = 'waiting', waiting_for = ?, ended_at = ? WHERE id = ?").run(items[0].kind, this.store.now(), runId);
+      appendEvent(this.store, run.conversation_id, 'input.waiting', { runId, waitingFor: items[0].kind });
       this.setConversationStatus(run.conversation_id, 'waiting');
       this.stageState(runId);
       this.store.afterCommit(() => {
@@ -2424,6 +2429,7 @@ export class RunService {
     dequeue(this.store, runId);
     this.runStates.clearRevision(runId);
     cancelPending(this.store, runId);
+    appendEvent(this.store, conversationId, 'input.ended', { runId, state });
     this.setConversationStatus(conversationId, state);
     // A compaction changes no file and its end is no news: the computer that asked shows it.
     if (run.compaction) return;
@@ -2991,7 +2997,7 @@ export class RunService {
   private requireCloudConversation(conversationId: string): void {
     const conversation = this.store.db.prepare("SELECT id FROM conversations WHERE id = ? AND location = 'cloud' AND deleted_at IS NULL").get(conversationId);
     if (!conversation) throw new RpcFailure(RpcErrorCode.notFound, 'Conversation not found');
-    if (pendingHandoff(this.store, conversationId)) throw new RpcFailure(RpcErrorCode.alreadyHandled, 'This conversation is moving');
+    if (pendingHandoff(this.store, conversationId)) throw new RetryableRpcFailure(RpcErrorCode.alreadyHandled, 'This conversation is moving');
   }
 
   /** A goal change as the computers and phones receive it: the goal after it, or why it was refused. */
@@ -3232,6 +3238,7 @@ export class RunService {
     this.store.transaction(() => {
       dequeue(this.store, run.id);
       this.store.db.prepare("UPDATE runs SET state='running', waiting_for=NULL WHERE id=?").run(run.id);
+      appendEvent(this.store, run.conversation_id, 'input.running', { runId: run.id });
       this.setConversationStatus(run.conversation_id, 'running');
       this.store.db.prepare(`UPDATE approvals SET state='cancelled', revision=revision+1, decided_at=?, detail=json_set(detail,'$.reason',?)
         WHERE run_id=? AND state='pending' AND json_extract(detail,'$.kind') IN ('login','verification','payment')`).run(this.store.now(), reason, run.id);
@@ -3355,23 +3362,34 @@ export function registerRunMethods(router: MethodRouter, get: () => RunService |
     rejectReservedConversationId(conversationId);
     requireFinishedFileOps(runs().store, conversationId);
   };
-  const finishedItem = (table: 'approvals' | 'questions' | 'external_ops', itemId: string) => {
+  type Item = 'approvals' | 'questions' | 'external_ops';
+  const conversationOf = (table: Item, itemId: string): string | undefined => {
     const row = runs().store.db.prepare(`SELECT conversation_id FROM ${table} WHERE id = ?`).get(itemId);
-    if (row) finished(String(row.conversation_id));
+    return row && String(row.conversation_id);
+  };
+  const finishedItem = (table: Item, itemId: string) => {
+    const conversationId = conversationOf(table, itemId);
+    if (conversationId) finished(conversationId);
+  };
+  const about = (kind: CommandKind) => ({ conversationId }: { conversationId: string }): CommandTarget => ({ conversationId, kind });
+  // An answer to an item the server does not have changes no conversation.
+  const aboutItem = (kind: CommandKind, table: Item, itemId: string): CommandTarget | undefined => {
+    const conversationId = conversationOf(table, itemId);
+    return conversationId ? { conversationId, kind } : undefined;
   };
   router.guard('tasks.send', ({ conversationId }) => finished(conversationId));
   router.guard('uploads.begin', ({ conversationId }) => { if (conversationId) finished(conversationId); });
   router.guard('tasks.compact', ({ conversationId }) => finished(conversationId));
   router.guard('tasks.stop', ({ conversationId }) => finished(conversationId));
   router.guard('tasks.queue', ({ conversationId }) => finished(conversationId));
-  router.register('tasks.queue', ({ conversationId, change }) => {
+  router.registerCommand('tasks.queue', about('queue'), ({ conversationId, change }) => {
     if (change.action === 'restore') runs().resumeInputs(conversationId, change.inputs);
     else if (change.action === 'resume') runs().resumeInputs(conversationId, change);
     else runs().changeInput(conversationId, change.inputId, change.action);
     return { ok: true };
   });
   router.guard('tasks.configure', ({ conversationId }) => finished(conversationId));
-  router.register('tasks.configure', (change) => {
+  router.registerCommand('tasks.configure', about('configure'), (change) => {
     runs().configure(change);
     return { ok: true };
   });
@@ -3386,28 +3404,30 @@ export function registerRunMethods(router: MethodRouter, get: () => RunService |
   router.guard('questions.answer', ({ questionId }) => finishedItem('questions', questionId));
   router.guard('outcomes.resolve', ({ opId }) => finishedItem('external_ops', opId));
   // The response is recorded with the change. The request awaits committed cleanup.
-  router.register('tasks.stop', ({ conversationId }) => {
+  router.registerCommand('tasks.stop', about('stop'), ({ conversationId }) => {
     const queuedInputs = runs().stopConversation(conversationId);
     return { ok: true, ...(queuedInputs.length && { queuedInputs }) };
   });
-  router.register('goals.continue', ({ conversationId }) => {
+  router.registerCommand('goals.continue', about('goal.continue'), ({ conversationId }) => {
     runs().continueGoal(conversationId);
     return { ok: true };
   });
-  router.register('goals.set', (params, context) => runs().setGoal(params, context.device.deviceId));
-  router.register('goals.edit', ({ conversationId, goalId, objective }) => runs().editGoal(conversationId, goalId, objective));
-  router.register('goals.pause', ({ conversationId, goalId }) => runs().pauseGoal(conversationId, goalId));
-  router.register('goals.resume', ({ conversationId, goalId, extraRounds }) => runs().resumeGoal(conversationId, goalId, extraRounds));
-  router.register('goals.clear', ({ conversationId, goalId }) => runs().clearGoal(conversationId, goalId));
-  router.register('approvals.decide', ({ approvalId, revision, allow }, context) => {
+  router.registerCommand('goals.set', about('goal.set'), (params, context) => runs().setGoal(params, context.device.deviceId));
+  router.registerCommand('goals.edit', about('goal.edit'),
+    ({ conversationId, goalId, objective }) => runs().editGoal(conversationId, goalId, objective));
+  router.registerCommand('goals.pause', about('goal.pause'), ({ conversationId, goalId }) => runs().pauseGoal(conversationId, goalId));
+  router.registerCommand('goals.resume', about('goal.resume'),
+    ({ conversationId, goalId, extraRounds }) => runs().resumeGoal(conversationId, goalId, extraRounds));
+  router.registerCommand('goals.clear', about('goal.clear'), ({ conversationId, goalId }) => runs().clearGoal(conversationId, goalId));
+  router.registerCommand('approvals.decide', ({ approvalId }) => aboutItem('approval.decide', 'approvals', approvalId), ({ approvalId, revision, allow }, context) => {
     runs().decideApproval({ approvalId, revision, allow, deviceId: context.device.deviceId });
     return { ok: true };
   });
-  router.register('questions.answer', ({ questionId, revision, answer }, context) => {
+  router.registerCommand('questions.answer', ({ questionId }) => aboutItem('question.answer', 'questions', questionId), ({ questionId, revision, answer }, context) => {
     runs().answerQuestion({ questionId, revision, answer, deviceId: context.device.deviceId });
     return { ok: true };
   });
-  router.register('outcomes.resolve', ({ opId, revision, choice }) => {
+  router.registerCommand('outcomes.resolve', ({ opId }) => aboutItem('outcome.resolve', 'external_ops', opId), ({ opId, revision, choice }) => {
     runs().resolveOutcome({ opId, revision, choice });
     return { ok: true };
   });

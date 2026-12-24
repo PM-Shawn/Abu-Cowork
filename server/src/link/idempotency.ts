@@ -6,10 +6,7 @@ import { RetryableRpcFailure, RpcFailure } from './rpcFailure';
 
 /** How long a `clientRequestId` keeps its answer (tech plan §8.1, "幂等"). */
 export const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
-/**
- * How long a handoff request's outcome stays: its receipt, the answer kept with it and the
- * refusal of a move back. A later request with the same id is a new request.
- */
+/** How long the receipt of a move to the cloud (`handoff.settle`) and the refusal of a move back stay. */
 export const HANDOFF_RECORD_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const REFUSAL_PREFIX = 'handoff:refusal:';
 
@@ -21,10 +18,7 @@ export function pruneRequestResults(store: Store): void {
   store.db.prepare('DELETE FROM aborted_uploads WHERE aborted_at <= ?').run(requestExpired);
   // Keep both receipts for the current restore as long as a retry could replace its undo point.
   store.db.prepare(`DELETE FROM request_results WHERE created_at <= ?
-    AND NOT (json_extract(result,'$.result.stage') IS 'commit' AND json_extract(result,'$.result.dataEpoch') IS ${DATA_EPOCH_SQL})
-    AND NOT EXISTS (
-    SELECT 1 FROM handoff_receipts h WHERE h.device_id=request_results.device_id AND h.request_id=request_results.request_id
-  )`).run(requestExpired);
+    AND NOT (json_extract(result,'$.result.stage') IS 'commit' AND json_extract(result,'$.result.dataEpoch') IS ${DATA_EPOCH_SQL})`).run(requestExpired);
 }
 
 function canonical(value: unknown): unknown {
@@ -236,17 +230,10 @@ export class IdempotencyCache {
         if (!ASKED_AGAIN.has(method)) return JSON.parse(String(existing.result)) as Outcome;
       }
       const reply = this.store.transaction<Outcome>(() => {
-        if (method === 'handoff.toCloud' && db.prepare('SELECT 1 FROM handoff_receipts WHERE device_id=? AND request_id=?').get(deviceId, clientRequestId)) {
-          throw new RpcFailure(RpcErrorCode.alreadyHandled, 'This handoff request was already settled');
-        }
         const result = work();
         if (result instanceof Promise) throw new Error('A request mutation must finish inside its database transaction');
         return { result };
       }, error => {
-        if (method === 'handoff.toCloud' && !(error instanceof RpcFailure)) {
-          console.error('[handoff] Transfer failed:', error);
-          return { error: { code: RpcErrorCode.internalError, message: 'Cloud handoff failed' } };
-        }
         if (!(error instanceof RpcFailure) || error instanceof RetryableRpcFailure) throw error;
         return { error: { code: error.code, message: error.message } };
       });
@@ -255,8 +242,6 @@ export class IdempotencyCache {
       if (!existing && !uploadNeedsSpace) {
         saveReceipt(this.store, { deviceId, requestId: clientRequestId, method, params, digest, outcome: reply, at: now() });
       }
-      if (method === 'handoff.toCloud') db.prepare('INSERT OR IGNORE INTO handoff_receipts(device_id,request_id,state,conversation_id,created_at) VALUES(?,?,?,?,?)')
-        .run(deviceId, clientRequestId, 'error' in reply ? 'rejected' : 'accepted', String(params.conversationId), now());
       return reply;
     });
     if ('error' in outcome) throw new RpcFailure(outcome.error.code, outcome.error.message);

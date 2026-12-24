@@ -269,7 +269,7 @@ it('omits the position only for the task taking the free slot', async () => {
 
 it('leaves no files, events, pending changes or worker attempt after tasks.create rolls back after enqueue', async () => {
   const { db, dataDir } = f.store;
-  db.exec("CREATE TEMP TRIGGER refuse_result BEFORE INSERT ON request_results BEGIN SELECT RAISE(ABORT, 'result write failed'); END");
+  db.exec("CREATE TEMP TRIGGER refuse_result BEFORE INSERT ON commands WHEN NEW.request_id IS NOT NULL BEGIN SELECT RAISE(ABORT, 'result write failed'); END");
   const before = readdirSync(join(dataDir, 'conversations'));
   const changed = vi.fn();
   const off = f.service.onChange(changed);
@@ -3943,7 +3943,7 @@ it('keeps a queued start file and publishes nothing when the stop reply rolls ba
   const path = join(f.store.dataDir, 'conversations', conversationId, 'runs', run.id + '.json');
   const start = readFileSync(path, 'utf8');
   f.published.length = 0;
-  f.store.db.exec("CREATE TEMP TRIGGER interrupt_reply BEFORE INSERT ON request_results BEGIN SELECT RAISE(ABORT,'stopped before commit'); END");
+  f.store.db.exec("CREATE TEMP TRIGGER interrupt_reply BEFORE INSERT ON commands WHEN NEW.request_id IS NOT NULL BEGIN SELECT RAISE(ABORT,'stopped before commit'); END");
   await expect(stopTask(conversationId)).rejects.toMatchObject({ code: RpcErrorCode.internalError });
   f.store.db.exec('DROP TRIGGER interrupt_reply');
   await advance();

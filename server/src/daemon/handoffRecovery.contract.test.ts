@@ -167,14 +167,16 @@ it('settles a missing request permanently and records a rejected transfer', asyn
   expect(await settle(rejected)).toEqual({ state: 'rejected' });
   f.clock.advance(25 * 60 * 60_000);
   expect(await settle(requestId)).toEqual({ state: 'abandoned' });
-  // The periodic cleanup removes the receipts after 7 days; the same id is then a new transfer.
+  // The periodic cleanup removes the receipts after 7 days; a refused transfer stays refused.
   f.clock.advance(7 * 24 * 60 * 60_000);
   pruneRequestResults(f.store);
   expect(f.db.prepare('SELECT count(*) AS n FROM handoff_receipts').get()).toEqual({ n: 0 });
-  expect(f.db.prepare('SELECT count(*) AS n FROM request_results').get()).toEqual({ n: 0 });
-  expect(await client.call('handoff.toCloud', { ...params, uploadId: undefined, clientRequestId: requestId, origin: { deviceId: f.deviceId } }))
+  await expect(client.call('handoff.toCloud', { ...params, uploadId: undefined, clientRequestId: requestId, origin: { deviceId: f.deviceId } }))
+    .rejects.toMatchObject({ code: RpcErrorCode.alreadyHandled });
+  const transfer = newRequestId();
+  expect(await client.call('handoff.toCloud', { ...params, uploadId: undefined, clientRequestId: transfer, origin: { deviceId: f.deviceId } }))
     .toEqual({ ok: true });
-  expect(await settle(requestId)).toEqual({ state: 'accepted' });
+  expect(await settle(transfer)).toEqual({ state: 'accepted' });
 });
 
 it('takes a conversation with its team, gives the team back with it, and refuses a team it does not have', async () => {
@@ -313,18 +315,27 @@ it('cancels the ready move back of a conversation deleted in the cloud', async (
   expect(f.db.prepare("SELECT location FROM conversations WHERE id='notes'").get()).toEqual({ location: 'cloud' });
 });
 
-it('handles a move back request again as a new request after its answer expired', async () => {
+it('starts no second move back for a request that comes again long after it was cancelled', async () => {
   f.queueQuestion();
   const requestId = await f.requestReady(newRequestId());
   expect(await f.cancel(requestId)).toEqual({ ok: true });
+  f.clock.advance(30 * DAY);
+  pruneRequestResults(f.store);
+  expect(await f.desk.client.call('handoff.toDevice.request', { conversationId: 'notes', deviceId: f.deviceId, locationRevision: 0, clientRequestId: requestId }))
+    .toEqual({ ok: true });
+  expect(await f.desk.client.call('handoff.pending', {})).toEqual({ items: [], nextAfter: null });
   expect(await f.complete(requestId)).toEqual({ state: 'cancelled' });
-  f.clock.advance(25 * 60 * 60_000);
-  await f.requestReady(requestId);
-  expect(await f.cancel(requestId)).toEqual({ ok: true });
-  f.clock.advance(25 * 60 * 60_000);
-  await f.requestReady(requestId);
-  expect(await f.complete(requestId)).toEqual({ ok: true });
+  expect(await f.complete(await f.requestReady(newRequestId()))).toEqual({ ok: true });
   expect(f.db.prepare("SELECT location FROM conversations WHERE id='notes'").get()).toEqual({ location: 'device' });
+});
+
+it('takes a message refused while its conversation was moving once the move is cancelled, under the same request', async () => {
+  const requestId = await f.requestReady(newRequestId());
+  const message = { conversationId: 'notes', message: 'Go on', clientRequestId: newRequestId() };
+  await expect(f.desk.client.call('tasks.send', message)).rejects.toMatchObject({ code: RpcErrorCode.alreadyHandled });
+  expect(await f.cancel(requestId)).toEqual({ ok: true });
+  expect(await f.desk.client.call('tasks.send', message)).toMatchObject({ ok: true });
+  expect(f.db.prepare("SELECT count(*) AS n FROM runs WHERE conversation_id='notes'").get()).toEqual({ n: 1 });
 });
 
 it('removes a move back refusal after 7 days', async () => {
@@ -616,6 +627,34 @@ it('gives back to the cloud a conversation the restored backup shows on the call
     expect(await reclaim(other.client, 'notes')).toEqual({ ok: true });
     expect(place('notes')).toEqual({ location: 'device', device_id: other.device.deviceId, location_epoch: getSetting(f.store, 'dataEpoch') });
   } finally { await other.close(); }
+});
+
+it('numbers the places a conversation is given, and gives a repeated request the place it asked for once', async () => {
+  const kinds = (id: string) => f.db.prepare('SELECT seq,kind FROM commands WHERE conversation_id=? ORDER BY seq').all(id).map((row, index) => {
+    expect(row.seq).toBe(index + 1);
+    return row.kind;
+  });
+  const requestId = newRequestId();
+  await f.ready(() => f.desk.client.call('handoff.toDevice.request', { conversationId: 'notes', deviceId: f.deviceId, locationRevision: 0, clientRequestId: requestId }));
+  expect(await f.complete(requestId)).toEqual({ ok: true });
+  await f.backup()();
+  const giveBack = { conversationId: 'notes', clientRequestId: newRequestId() };
+  expect(await f.desk.client.call('handoff.release', giveBack)).toEqual({ ok: true });
+  const takeBack = { conversationId: 'notes', clientRequestId: newRequestId() };
+  expect(await f.desk.client.call('handoff.reclaim', takeBack)).toEqual({ ok: true });
+  // The first copy a computer sends of a conversation it took back is a command; the later ones are not.
+  await mirrorNotes(f.desk.client, 'm1');
+  await mirrorNotes(f.desk.client, 'm1');
+  expect(kinds('notes')).toEqual(['moveBack.request', 'move.ready', 'moveBack.complete', 'release', 'reclaim', 'mirror.first']);
+  const held = place('notes');
+  expect(await f.desk.client.call('handoff.release', giveBack)).toEqual({ ok: true });
+  expect(await f.desk.client.call('handoff.reclaim', takeBack)).toEqual({ ok: true });
+  expect(place('notes')).toEqual(held);
+  // A place another backup brings back goes to the cloud with the computer's removal.
+  await f.backup()();
+  removeDevices(f.store, [f.deviceId]);
+  expect(kinds('notes')).toHaveLength(7);
+  expect(kinds('notes').at(-1)).toBe('location.released');
 });
 
 it('lets a computer move back from the cloud a conversation given back there after a restore', async () => {
@@ -931,8 +970,9 @@ it('starts no run of a transferred conversation and refuses its run requests whi
   await expect(client.call('tasks.stop', { conversationId: id, clientRequestId: newRequestId() })).rejects.toMatchObject(unfinished);
   await expect(client.call('goals.continue', { conversationId: id, clientRequestId: newRequestId() })).rejects.toMatchObject(unfinished);
   // Attachments of a message go into the conversation's folder only once its file changes have finished.
-  expect(() => f.router.check('uploads.begin', { conversationId: id, files: [], clientRequestId: newRequestId() })).toThrow(expect.objectContaining(unfinished));
-  expect(() => f.router.check('uploads.begin', { files: [], clientRequestId: newRequestId() })).not.toThrow();
+  const begin = (request: { conversationId?: string }) => f.router.check('uploads.begin', { ...request, files: [], clientRequestId: newRequestId() }, f.desk.device);
+  expect(() => begin({ conversationId: id })).toThrow(expect.objectContaining(unfinished));
+  expect(() => begin({})).not.toThrow();
   await expect(client.call('goals.set', { conversationId: id, objective: 'Go on', clientRequestId: newRequestId() })).rejects.toMatchObject(unfinished);
   await expect(client.call('goals.pause', { conversationId: id, goalId: 'goal-1', clientRequestId: newRequestId() })).rejects.toMatchObject(unfinished);
   await expect(client.call('goals.resume', { conversationId: id, goalId: 'goal-1', clientRequestId: newRequestId() })).rejects.toMatchObject(unfinished);

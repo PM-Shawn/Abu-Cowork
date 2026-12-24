@@ -2,7 +2,7 @@ import { existsSync, linkSync, readFileSync, rmSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { getI18n } from '@/i18n';
 import { join } from 'node:path';
-import { handoffPayload, methods, RpcErrorCode } from '@abu/protocol';
+import { handoffPayload, methods, RpcErrorCode, type CommandKind } from '@abu/protocol';
 import { z } from 'zod';
 import { sanitizeGoalState } from '@/core/goal/goalTypes';
 import { projectLedger } from '@/core/session/ledgerReader';
@@ -15,6 +15,7 @@ import type { MethodRouter, Session } from '../link/session';
 import { releaseToCloud } from '../store/devices';
 import { DATA_EPOCH_SQL, locationRevisionKey } from '../store/settings';
 import { fatal, pendingWork, SQLiteFailure, StorageFailure, type Store } from '../store/store';
+import { appendEvent, type CommandTarget } from './conversationLog';
 import type { RunService } from './runs';
 import { conversationDirectory, makeDirectory, RUN_STATE_FILENAME } from './runState';
 import { unsavedInput } from './startFile';
@@ -264,8 +265,21 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     return { data: part.toString('base64'), nextOffset, snapshotId };
   });
 
-  router.register('handoff.toCloud', (params, { device }) => {
+  router.registerCommand('handoff.toCloud', ({ conversationId, clientRequestId }, { device }) => ({
+    conversationId, kind: 'toCloud',
+    refusalOf: error => {
+      console.error('[handoff] Transfer failed:', error);
+      return new RpcFailure(RpcErrorCode.internalError, 'Cloud handoff failed');
+    },
+    recorded: accepted => {
+      store.db.prepare('INSERT OR IGNORE INTO handoff_receipts(device_id,request_id,state,conversation_id,created_at) VALUES(?,?,?,?,?)')
+        .run(device.deviceId, clientRequestId, accepted ? 'accepted' : 'rejected', conversationId, store.now());
+    },
+  }), (params, { device }) => {
     const { conversationId: id, package: packet, origin, uploadId } = params;
+    if (store.db.prepare('SELECT 1 FROM handoff_receipts WHERE device_id=? AND request_id=?').get(device.deviceId, params.clientRequestId)) {
+      throw new RpcFailure(RpcErrorCode.alreadyHandled, 'This handoff request was already settled');
+    }
     const meta = conversationEntry(id, packet.files['index.json']);
     if (locationRevision(store, id) !== params.locationRevision) alreadyHandled();
     const row = store.db.prepare('SELECT id, location, device_id, deleted_at FROM conversations WHERE id=? COLLATE NOCASE').get(id);
@@ -396,6 +410,7 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
             store.afterCommit(() => service().checkIdleEnvironment(id));
           }
           store.db.prepare('UPDATE settings SET value=? WHERE key=?').run(state === 'failed' ? JSON.stringify({ message }) : state, readyKey(id));
+          appendEvent(store, id, state === 'ready' ? 'move.ready' : 'move.failed', { requestId });
           events.publishEvent('handoff.pendingChanged', id, { conversationId: id, deviceId: pending.deviceId, requestId });
         });
       };
@@ -468,7 +483,8 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
       (state='uncertain' OR (state='started' AND (tool_name GLOB 'device_*' OR tool_name IN ('computer','read_device_file')))) LIMIT 1`).get(id);
   }
 
-  router.register('handoff.toDevice.request', ({ conversationId: id, deviceId, clientRequestId, locationRevision: expected }, context) => {
+  const about = (kind: CommandKind) => ({ conversationId }: { conversationId: string }): CommandTarget => ({ conversationId, kind });
+  router.registerCommand('handoff.toDevice.request', about('moveBack.request'), ({ conversationId: id, deviceId, clientRequestId, locationRevision: expected }, context) => {
     const row = store.db.prepare('SELECT location,workspace_kind FROM conversations WHERE id=? AND deleted_at IS NULL').get(id);
     if (!row || row.location !== 'cloud' || pendingHandoff(store, id) || expected !== locationRevision(store, id)) alreadyHandled();
     if (row.workspace_kind === 'cloudFolder') throw new RpcFailure(RpcErrorCode.invalidParams, 'A cloud folder stays on the server');
@@ -484,12 +500,10 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     insert.run(key(id), clientRequestId, deviceId, store.now());
     insert.run(readyKey(id), 'preparing', deviceId, store.now());
     insert.run(reservationKey(id), String(bytes), deviceId, store.now());
-    // A request whose earlier answer expired is a new request: the refusal of the earlier one goes.
-    store.db.prepare('DELETE FROM settings WHERE key=?').run(refusalKey(id, clientRequestId));
     context.afterReply(() => preparePending(id, clientRequestId));
     return { ok: true };
   });
-  router.register('handoff.cancel', ({ conversationId: id, requestId }, context) => {
+  router.registerCommand('handoff.cancel', about('moveBack.cancel'), ({ conversationId: id, requestId }, context) => {
     const pending = pendingHandoff(store, id);
     if (!pending || pending.deviceId !== context.device.deviceId || (requestId && pending.id !== requestId)) {
       if (requestId) return { ok: true };
@@ -500,7 +514,7 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     service().cancelHandoff(id);
     return { ok: true };
   });
-  router.register('handoff.reclaim', ({ conversationId: id }, { device }) => {
+  router.registerCommand('handoff.reclaim', about('reclaim'), ({ conversationId: id }, { device }) => {
     const row = store.db.prepare(`SELECT location,device_id,updated_at,location_epoch IS ${DATA_EPOCH_SQL} AS current
       FROM conversations WHERE id=? AND deleted_at IS NULL`).get(id);
     if (!row) throw new RpcFailure(RpcErrorCode.notFound, 'Unknown conversation');
@@ -524,7 +538,7 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     service().goals.activations.delete(id);
     return { ok: true };
   });
-  router.register('handoff.release', ({ conversationId: id }, { device }) => {
+  router.registerCommand('handoff.release', about('release'), ({ conversationId: id }, { device }) => {
     const row = store.db.prepare(`SELECT location,device_id,location_epoch IS ${DATA_EPOCH_SQL} AS current
       FROM conversations WHERE id=? AND deleted_at IS NULL`).get(id);
     if (!row) throw new RpcFailure(RpcErrorCode.notFound, 'Unknown conversation');
@@ -543,7 +557,11 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     service().cancelHandoff(id);
     return new RpcFailure(RpcErrorCode.diskFull, 'Insufficient storage to complete the handoff');
   });
-  router.register('handoff.toDevice.complete', ({ conversationId: id, requestId }, { device, afterReply }) => {
+  // Only the request that completes the pending move changes the conversation.
+  router.registerCommand('handoff.toDevice.complete', ({ conversationId, requestId }, { device }) => {
+    const pending = pendingHandoff(store, conversationId);
+    return pending?.id === requestId && pending.deviceId === device.deviceId ? { conversationId, kind: 'moveBack.complete' } : undefined;
+  }, ({ conversationId: id, requestId }, { device, afterReply }) => {
     const refusal = store.db.prepare('SELECT value FROM settings WHERE key=? AND updated_by_device_id=?').get(refusalKey(id, requestId), device.deviceId);
     if (refusal?.value === 'cancelled') return { state: 'cancelled' };
     if (refusal?.value === 'diskFull') throw new RpcFailure(RpcErrorCode.diskFull, 'Insufficient storage to complete the handoff');

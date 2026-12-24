@@ -1,6 +1,6 @@
 import { RpcErrorCode, teamDefinition, type TeamDefinition } from '@abu/protocol';
 import { requireDesktop, type MethodRouter } from '../link/session';
-import { RpcFailure } from '../link/rpcFailure';
+import { RetryableRpcFailure } from '../link/rpcFailure';
 import type { Store } from '../store/store';
 
 /**
@@ -19,10 +19,10 @@ export function readTeam(store: Pick<Store, 'db'>, teamId: string, deviceId?: st
   return row && teamDefinition.parse(JSON.parse(String(row.definition)));
 }
 
-/** The team a request names; one the server does not have is refused. */
+/** The team a request names; one the server does not have is refused, until a computer sends it. */
 export function requireTeam(store: Pick<Store, 'db'>, teamId: string): TeamDefinition {
   const team = readTeam(store, teamId);
-  if (!team) throw new RpcFailure(RpcErrorCode.invalidParams, 'The server does not have the team');
+  if (!team) throw new RetryableRpcFailure(RpcErrorCode.invalidParams, 'The server does not have the team');
   return team;
 }
 

@@ -8,6 +8,7 @@ import { dirname, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
 import { z } from 'zod';
+import { appendEvent } from '../daemon/conversationLog';
 import { deleteAbandonedTasks } from '../daemon/createRequests';
 import { revokeAllHandoffs } from '../daemon/handoff';
 import { packKey } from '../link/keys';
@@ -219,11 +220,8 @@ export function prepareRestoreDatabase(store: Store, stagedDir: string, undo: bo
       deleteAbandonedTasks(staged);
       // An upload the restored data does not hold is begun again under the requests of its first try.
       staged.db.exec('DELETE FROM request_results WHERE upload_id IS NOT NULL AND upload_id NOT IN (SELECT id FROM uploads)');
-      // A create request whose task the restored data does not hold creates it again.
-      staged.db.exec(`DELETE FROM request_results WHERE method = 'tasks.create' AND json_type(result, '$.result') IS NOT NULL
-        AND NOT EXISTS (SELECT 1 FROM task_create_requests t WHERE t.device_id = request_results.device_id
-          AND t.request_id = request_results.request_id AND t.digest = request_results.digest
-          AND t.conversation_id = json_extract(request_results.result, '$.result.conversationId'))`);
+      // The commands are those of the restored data; each conversation goes on from its last one.
+      for (const { id } of staged.db.prepare('SELECT id FROM conversations WHERE deleted_at IS NULL').all()) appendEvent(staged, String(id), 'restore');
       if (staged.db.prepare('PRAGMA main.foreign_key_check').get()) throw new Error('Broken database reference in backup');
       createServerIdentity(staged);
       onPrepared?.(staged, epoch);

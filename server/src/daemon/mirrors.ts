@@ -9,6 +9,7 @@ import { RetryableRpcFailure, RpcFailure } from '../link/rpcFailure';
 import type { MethodRouter, MethodContext } from '../link/session';
 import { DATA_EPOCH_SQL } from '../store/settings';
 import type { Store } from '../store/store';
+import type { CommandTarget } from './conversationLog';
 import { requireFinishedFileOps } from './fileOps';
 import { conversationDirectory, makeDirectory } from './runState';
 import { entryTeamId } from './teams';
@@ -193,12 +194,18 @@ export function registerMirrorMethods(router: MethodRouter, store: Store, events
     if (added) events.publishEvent('conversation.mirrorChanged', id, { conversationId: id, receivedLines });
     return { ok: true as const };
   }
-  router.register('conversations.mirror', (params, context) => {
+  // The first mirror puts the conversation on the computer. Later ones only add its lines, and
+  // sending those again changes nothing, so they keep an ordinary receipt.
+  const first = (id: string, { device }: MethodContext): CommandTarget | undefined =>
+    store.db.prepare('SELECT 1 FROM conversation_mirrors WHERE conversation_id=? AND device_id=?').get(id, device.deviceId)
+      ? undefined : { conversationId: id, kind: 'mirror.first' };
+  router.registerCommand('conversations.mirror', ({ id }, context) => first(id, context), (params, context) => {
     rejectReservedConversationId(params.id);
     store.db.prepare('DELETE FROM mirror_chunks WHERE device_id=? AND conversation_id=?').run(context.device.deviceId, params.id);
     return append(params, context);
   });
-  router.register('conversations.mirror.chunk', ({ conversationId, offset, transferId, last, data }, context) => {
+  const lastChunk = ({ conversationId, last }: { conversationId: string; last: boolean }, context: MethodContext) => last ? first(conversationId, context) : undefined;
+  router.registerCommand('conversations.mirror.chunk', lastChunk, ({ conversationId, offset, transferId, last, data }, context) => {
     rejectReservedConversationId(conversationId);
     const { deviceId } = context.device;
     const clear = store.db.prepare('DELETE FROM mirror_chunks WHERE device_id=? AND conversation_id=?');

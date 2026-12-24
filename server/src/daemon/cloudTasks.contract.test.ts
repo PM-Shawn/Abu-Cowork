@@ -95,7 +95,12 @@ it('lists the queue position and the oldest pending item of a waiting cloud run,
     .run(JSON.stringify({ payload: { questions: [{ question: 'Which folder?' }] } }));
   fixture.store.db.prepare("INSERT INTO runs (id, conversation_id, source, state, ended_at, error) VALUES ('run-7', 'conversation-7', 'user', 'failed', 1, 'environmentLost')").run();
 
-  expect(await session.client.call('conversations.list', listRequest.params)).toEqual(listed.result);
+  // Only the third one has had a command.
+  fixture.store.db.exec("INSERT INTO conversation_heads (conversation_id, seq) VALUES ('conversation-3', 4)");
+
+  expect(await session.client.call('conversations.list', listRequest.params)).toEqual({
+    ...listed.result, items: listed.result.items.map(item => ({ ...item, seq: item.id === 'conversation-3' ? 4 : 0 })),
+  });
 });
 
 it('lists the reason of the last run of a failed cloud task, as its run.state named it', async () => {

@@ -162,15 +162,45 @@ it('keeps a create request with the computer that sent it while its task moves t
   expect(conversation(conversationId)?.deleted_at).not.toBeNull();
 });
 
-it('leaves the receipts of other requests that reuse the id of the create request it abandons', async () => {
+it('refuses another request under the id of a create request, however late it comes', async () => {
   const params = createParams(committedUpload());
   const { conversationId } = await session.client.call('tasks.create', params);
-  fixture.clock.advance(IDEMPOTENCY_TTL_MS + 1);
-  // Once the create receipt expired, the computer used the same id for a delete.
-  const remove = { id: conversationId, clientRequestId: params.clientRequestId };
-  await session.client.call('conversations.delete', remove);
-  expect(deleted).toHaveBeenCalledTimes(1);
-  await session.client.call('tasks.abandonCreate', { createRequestId: params.clientRequestId, clientRequestId: randomUUID() });
-  expect(await session.client.call('conversations.delete', remove)).toEqual({ ok: true });
-  expect(deleted).toHaveBeenCalledTimes(1);
+  fixture.clock.advance(30 * IDEMPOTENCY_TTL_MS);
+  await expect(session.client.call('conversations.delete', { id: conversationId, clientRequestId: params.clientRequestId }))
+    .rejects.toMatchObject({ code: RpcErrorCode.requestConflict });
+  expect(deleted).not.toHaveBeenCalled();
+});
+
+it('makes the task of a create request it refused for a team it did not have once a computer sends the team', async () => {
+  const params = { ...createParams(committedUpload()), teamId: 'later' };
+  await expect(session.client.call('tasks.create', params)).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+  syncTeams(fixture.store, device(), [{ id: 'later', name: 'Later', leader: 'lead', members: [], missingMembers: 0, requirePlanApproval: false }]);
+  expect(await session.client.call('tasks.create', params)).toEqual({ conversationId: expect.any(String) });
+});
+
+it('answers a create request a server took before it recorded commands with the task it made', async () => {
+  const params = createParams(committedUpload());
+  const { conversationId } = await session.client.call('tasks.create', params);
+  fixture.store.db.exec('DELETE FROM commands; DELETE FROM conversation_heads');
+  expect(await session.client.call('tasks.create', params)).toEqual({ conversationId });
+  expect(fixture.store.db.prepare('SELECT conversation_id,seq,kind FROM commands').all()).toEqual([{ conversation_id: conversationId, seq: 1, kind: 'create' }]);
+  expect(fixture.store.db.prepare('SELECT COUNT(*) AS count FROM conversations').get()).toEqual({ count: 1 });
+});
+
+it('tells the computer that sent a request what became of it, and nobody else', async () => {
+  const params = createParams(committedUpload());
+  const result = (requestId: string, asker = session) => asker.client.call('commands.result', { requestId });
+  expect(await result(params.clientRequestId)).toEqual({ known: false });
+  const { conversationId } = await session.client.call('tasks.create', params);
+  expect(await result(params.clientRequestId)).toEqual({ known: true, kind: 'create', conversationId, seq: 1, result: { conversationId } });
+
+  const missing = randomUUID();
+  await expect(session.client.call('conversations.delete', { id: missing, clientRequestId: missing })).rejects.toMatchObject({ code: RpcErrorCode.notFound });
+  expect(await result(missing)).toEqual({ known: true, kind: 'delete', conversationId: missing, seq: 1,
+    refusal: { code: RpcErrorCode.notFound, message: expect.any(String) } });
+
+  const other = await openFileSession(fixture.store, { router: session.router, name: 'other' });
+  try {
+    expect(await result(params.clientRequestId, other)).toEqual({ known: false });
+  } finally { await other.close(); }
 });

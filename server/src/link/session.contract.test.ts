@@ -58,6 +58,26 @@ describe('a request of a device', () => {
     } finally { await device.close(); }
   });
 
+  it('about a conversation is recorded as its command alone, once it names the data held now', async () => {
+    const router = new MethodRouter();
+    const remove = vi.fn(() => ({ ok: true as const }));
+    router.registerCommand('conversations.delete', ({ id }) => ({ conversationId: id, kind: 'delete' }), remove);
+    const device = await greeted(router);
+    const params = { id: 'notes', clientRequestId: newRequestId() };
+    const commands = () => fixture.store.db.prepare('SELECT conversation_id,seq,kind FROM commands').all();
+    try {
+      expect((await device.ask('conversations.delete', params, { dataEpoch: 'before-the-restore' })).error?.code).toBe(RpcErrorCode.dataEpochChanged);
+      expect(commands()).toEqual([]);
+
+      expect((await device.ask('conversations.delete', params, { dataEpoch: epoch() })).result).toEqual({ ok: true });
+      expect((await device.ask('conversations.delete', params, { dataEpoch: epoch() })).result).toEqual({ ok: true });
+      expect((await device.ask('conversations.delete', { ...params, id: 'other' }, { dataEpoch: epoch() })).error?.code).toBe(RpcErrorCode.requestConflict);
+      expect(remove).toHaveBeenCalledTimes(1);
+      expect(commands()).toEqual([{ conversation_id: 'notes', seq: 1, kind: 'delete' }]);
+      expect(receipts()).toBe(0);
+    } finally { await device.close(); }
+  });
+
   it('is refused for its data before anything else about it is looked at, reads and event subscriptions included', async () => {
     const router = new MethodRouter();
     const list = vi.fn(() => ({ items: [], deletedIds: [], deletedCursor: 0 }));

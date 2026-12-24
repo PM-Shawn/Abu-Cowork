@@ -1055,7 +1055,7 @@ describe('RunService', () => {
         fixture.service.enqueue({ conversationId: 'busy', source: 'user', message: 'Hold the slot', hidden: false });
         await until(fixture, () => fixture.model.calls.length === 2);
         if (when === 'before its commit') {
-          fixture.store.db.exec("CREATE TEMP TRIGGER interrupt_reply BEFORE INSERT ON request_results BEGIN SELECT RAISE(ABORT,'stopped before commit'); END");
+          fixture.store.db.exec("CREATE TEMP TRIGGER interrupt_reply BEFORE INSERT ON commands WHEN NEW.request_id IS NOT NULL BEGIN SELECT RAISE(ABORT,'stopped before commit'); END");
           await expect(cancel()).rejects.toMatchObject({ code: RpcErrorCode.internalError });
           fixture.store.db.exec('DROP TRIGGER interrupt_reply');
           expect(runOf(fixture, id).state).toBe('stoppedForHandoff');

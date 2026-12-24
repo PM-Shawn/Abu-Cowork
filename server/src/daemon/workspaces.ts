@@ -10,6 +10,7 @@ import { RetryableRpcFailure, RpcFailure } from '../link/rpcFailure';
 import { DATA_EPOCH_SQL } from '../store/settings';
 import type { Store } from '../store/store';
 import { environmentId, isReservedEnvironmentId, type Workspace } from '../env/driver';
+import { recordedCommand } from './conversationLog';
 import { inFolder } from './heldFolder';
 import { normalizeObjective } from '@/core/goal/goalTransitions';
 import { readConversationGoal } from './goals';
@@ -148,7 +149,7 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
       const upload = store.db.prepare(`SELECT device_id, state FROM uploads WHERE id = ? AND NOT ${GIVEN_UP_UPLOAD}`).get(workspace.uploadId) as
         { device_id: string; state: string } | undefined;
       if (!upload || upload.device_id !== deviceId) throw new RpcFailure(RpcErrorCode.notFound, 'Upload not found');
-      if (upload.state !== 'committed') throw new RpcFailure(RpcErrorCode.invalidParams, 'The upload is not committed');
+      if (upload.state !== 'committed') throw new RetryableRpcFailure(RpcErrorCode.invalidParams, 'The upload is not committed');
       throw new RpcFailure(RpcErrorCode.invalidParams, 'The upload already belongs to a task');
     }
     if (workspace.kind === 'cloudFolder') {
@@ -163,9 +164,9 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
   }
 
   /**
-   * The task an earlier `tasks.create` of `deviceId` with this `clientRequestId` made, deleted or
-   * not, for the request sent again after its receipt expired. A request with other content under
-   * the same id is refused and leaves the request that made the task its answer.
+   * The task a `tasks.create` of `deviceId` with this `clientRequestId` made, deleted or not, before
+   * the server recorded commands. A request with other content under the same id is refused and
+   * leaves the request that made the task its answer.
    */
   function createdBefore(deviceId: string, params: CreateParams, digest: string):
     { conversationId: string; goal?: NonNullable<ReturnType<typeof readConversationGoal>> } | undefined {
@@ -180,18 +181,28 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
   }
 
   return {
+    /** Refuses a `tasks.create` the computer abandoned, one that already made a task included. */
+    requireNotAbandoned(deviceId: string, requestId: string): void {
+      if (store.db.prepare('SELECT 1 FROM abandoned_task_creates WHERE device_id = ? AND request_id = ?').get(deviceId, requestId)) {
+        throw new RpcFailure(RpcErrorCode.createAbandoned, 'The computer abandoned this task');
+      }
+    },
+
+    /** The conversation a `tasks.create` is about: the one it made before, else a new one. */
+    conversationOfCreate(deviceId: string, requestId: string): string {
+      const row = store.db.prepare('SELECT conversation_id FROM task_create_requests WHERE device_id = ? AND request_id = ?').get(deviceId, requestId);
+      return row ? String(row.conversation_id) : randomUUID();
+    },
+
     /**
-     * `tasks.create`. A request id the computer abandoned, or one that already made a task, is
-     * answered from its record first, so a different request under that id is a conflict that
-     * leaves the answer of the right request in place; the request itself is checked only when it
-     * makes a task.
+     * `tasks.create`, which makes the conversation `conversationId`. A request id that already made
+     * a task is answered from its record first, so a different request under that id is a conflict
+     * that leaves the answer of the right request in place; the request itself is checked only when
+     * it makes a task.
      */
-    create(deviceId: string, params: CreateParams) {
+    create(deviceId: string, params: CreateParams, conversationId: string = randomUUID()) {
       const digest = requestDigest(store, 'tasks.create', params);
       return store.transaction(() => {
-        if (store.db.prepare('SELECT 1 FROM abandoned_task_creates WHERE device_id = ? AND request_id = ?').get(deviceId, params.clientRequestId)) {
-          throw new RpcFailure(RpcErrorCode.createAbandoned, 'The computer abandoned this task');
-        }
         const made = createdBefore(deviceId, params, digest);
         if (made) return made;
         if (params.origin.deviceId !== deviceId) throw new RpcFailure(RpcErrorCode.invalidParams, 'A task starts from the computer that sends it');
@@ -199,7 +210,6 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
           throw new RpcFailure(RpcErrorCode.invalidParams, 'The goal objective cannot be empty');
         }
         if (params.teamId !== undefined) requireTeam(store, params.teamId);
-        const conversationId = randomUUID();
         rejectReservedConversationId(conversationId);
         const workspace = workspaceFor(deviceId, conversationId, params.workspace);
         const now = store.now();
@@ -275,16 +285,25 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
       }) };
     },
 
+    /** `commands.result`: the outcome of a request the device sent itself. */
+    commandResult(deviceId: string, requestId: string): z.input<(typeof methods)['commands.result']['result']> {
+      const command = recordedCommand(store, deviceId, requestId);
+      if (!command) return { known: false };
+      const { kind, conversationId, seq, outcome } = command;
+      const recorded = { known: true as const, kind, conversationId, seq };
+      return 'refusal' in outcome ? { ...recorded, refusal: outcome.refusal } : { ...recorded, result: outcome.result as z.core.util.JSONType };
+    },
+
     list(): ConversationItem[] {
       const rows = store.db.prepare(`SELECT c.*,revision.value AS location_revision,d.name AS device_name,m.received_lines,
-        c.location_epoch IS ${DATA_EPOCH_SQL} AS location_current
-        FROM conversations c LEFT JOIN settings revision ON revision.key='handoff:revision:' || c.id
+        c.location_epoch IS ${DATA_EPOCH_SQL} AS location_current,COALESCE(h.seq,0) AS seq
+        FROM conversations c LEFT JOIN conversation_heads h ON h.conversation_id=c.id LEFT JOIN settings revision ON revision.key='handoff:revision:' || c.id
         LEFT JOIN devices d ON d.id=c.device_id LEFT JOIN conversation_mirrors m ON m.conversation_id=c.id AND m.device_id=c.device_id
         WHERE c.deleted_at IS NULL ORDER BY c.updated_at DESC,c.id`).all() as Array<{
         id: string; title: string; location: 'cloud' | 'device'; device_id: string | null; status: string; updated_at: number; content_revision: number;
         workspace_kind: WorkspaceKind | null; workspace_id: string | null; origin_device_id: string | null; origin_path: string | null; write_back_pending: number;
         location_revision: string | null; device_name: string | null; received_lines: number | null; location_current: number;
-        model: string | null; permission_mode: string | null; context_usage: string | null; team_id: string | null;
+        model: string | null; permission_mode: string | null; context_usage: string | null; team_id: string | null; seq: number;
       }>;
       const positions = new Map(queuePositions(store).map((entry) => [entry.conversationId, entry.position]));
       const waitingRun = store.db.prepare("SELECT id FROM runs WHERE conversation_id = ? AND state = 'waiting'");
@@ -322,6 +341,7 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
           status: (row.status === 'stoppedForHandoff' ? 'stopped' : row.status) as ConversationItem['status'],
           updatedAt: row.updated_at,
           contentRevision: row.content_revision,
+          seq: row.seq,
           // The same values as the `run.state` event of the run.
           ...(row.location === 'cloud' ? { ...activeRunId(row.id), ...compaction(row.id) } : {}),
           ...(row.location === 'cloud' && row.status === 'queued' ? { queuePosition: positions.get(row.id) } : {}),
@@ -359,9 +379,15 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
 export type Tasks = ReturnType<typeof createTasks>;
 
 export function registerTaskMethods(router: MethodRouter, tasks: Tasks): void {
-  router.register('tasks.create', (params, context) => tasks.create(context.device.deviceId, params));
-  router.register('tasks.send', (params, context) => tasks.send(context.device.deviceId, params));
-  router.register('tasks.compact', (params, context) => tasks.compact(context.device.deviceId, params));
+  router.guard('tasks.create', ({ clientRequestId }, { deviceId }) => tasks.requireNotAbandoned(deviceId, clientRequestId));
+  router.registerCommand('tasks.create',
+    ({ clientRequestId }, { device }) => ({ conversationId: tasks.conversationOfCreate(device.deviceId, clientRequestId), kind: 'create' }),
+    (params, context) => tasks.create(context.device.deviceId, params, context.command?.conversationId));
+  router.registerCommand('tasks.send', ({ conversationId }) => ({ conversationId, kind: 'send' }),
+    (params, context) => tasks.send(context.device.deviceId, params));
+  router.registerCommand('tasks.compact', ({ conversationId }) => ({ conversationId, kind: 'compact' }),
+    (params, context) => tasks.compact(context.device.deviceId, params));
+  router.register('commands.result', ({ requestId }, { device }) => tasks.commandResult(device.deviceId, requestId));
   router.register('conversations.list', ({ deletedSince }) => ({ items: tasks.list(), ...tasks.deleted(deletedSince) }));
 }
 

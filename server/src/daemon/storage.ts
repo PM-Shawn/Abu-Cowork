@@ -305,6 +305,11 @@ export function deleteConversationFiles(store: Store, id: string, driver: EnvDri
     db.prepare('DELETE FROM shares WHERE conversation_id=?').run(id);
     db.prepare('DELETE FROM conversation_mirrors WHERE conversation_id=?').run(id);
     db.prepare('DELETE FROM mirror_chunks WHERE conversation_id=?').run(id);
+    // The commands stay and answer a repeated request; the messages and the goals in their results go.
+    // What is left still has the form of the method's result, which for `goals.set` names a goal.
+    db.prepare(`UPDATE commands SET outcome=CASE kind WHEN 'create' THEN json_remove(outcome,'$.result.goal')
+      WHEN 'goal.set' THEN json_replace(outcome,'$.result.goal.state.objective','-')
+      ELSE json_replace(json_remove(outcome,'$.result.queuedInputs'),'$.result.goal',NULL) END WHERE conversation_id=?`).run(id);
     db.prepare("DELETE FROM storage_usage WHERE scope='conversation' AND scope_id=?").run(id);
     if (removeWorkspace) db.prepare('DELETE FROM file_manifests WHERE workspace_id=?').run(workspace);
   });
@@ -559,18 +564,20 @@ export function registerStorageMethods(
     if (viewers) store.afterCommit(() => viewers.end(id));
     if (startCleanup && row.files_deleted_at === null) store.afterCommit(() => cleanSoon(id, startCleanup));
   };
-  router.register('conversations.delete', ({ id }, context) => {
+  router.registerCommand('conversations.delete', ({ id }) => ({ conversationId: id, kind: 'delete' }), ({ id }, context) => {
     deleteConversation(id, () => context.device.deviceId);
     return { ok: true };
   });
   // The computer gave up a task it asked for: the request creates none from now on, also sent
-  // again with its receipt, and a task it made is deleted as `conversations.delete` deletes one,
+  // again after it made one, and a task it made is deleted as `conversations.delete` deletes one,
   // unless the task is on another computer now. A restore keeps both (`deleteAbandonedTasks`).
-  router.register('tasks.abandonCreate', ({ createRequestId }, context) => {
+  // A request that made no task is recorded under its own id.
+  router.registerCommand('tasks.abandonCreate', ({ createRequestId }, { device }) => ({
+    conversationId: abandonedTask(store, device.deviceId, createRequestId) ?? createRequestId, kind: 'abandonCreate',
+  }), ({ createRequestId }, context) => {
     const deviceId = requireDesktop(context);
     store.db.prepare('INSERT OR IGNORE INTO abandoned_task_creates (device_id, request_id, abandoned_at) VALUES (?, ?, ?)')
       .run(deviceId, createRequestId, store.now());
-    store.db.prepare("DELETE FROM request_results WHERE device_id = ? AND request_id = ? AND method = 'tasks.create'").run(deviceId, createRequestId);
     const made = abandonedTask(store, deviceId, createRequestId);
     if (made) deleteConversation(made, () => deviceId);
     return { ok: true };

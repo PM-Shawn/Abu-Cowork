@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { appendEvent } from '../daemon/conversationLog';
 import { DATA_EPOCH_SQL, locationRevisionKey } from './settings';
 import type { Store } from './store';
 
@@ -131,7 +132,10 @@ export function removeDevices(store: Pick<Store, 'db' | 'now' | 'transaction'>, 
       store.db.prepare('UPDATE devices SET removed_at = ? WHERE id = ?').run(store.now(), id);
       const restored = store.db.prepare(`SELECT id FROM conversations WHERE location='device' AND device_id=? AND deleted_at IS NULL
         AND location_epoch IS NOT ${DATA_EPOCH_SQL}`).all(id) as Array<{ id: string }>;
-      for (const { id: conversationId } of restored) releaseToCloud(store, conversationId, id);
+      for (const { id: conversationId } of restored) {
+        releaseToCloud(store, conversationId, id);
+        appendEvent(store, conversationId, 'location.released', { deviceId: id });
+      }
       removed.push(device);
     }
     return removed;

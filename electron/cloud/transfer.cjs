@@ -1069,7 +1069,6 @@ function createTransferHost(options) {
     if (group !== undefined && !isAttachmentName(group)) throw hostError('invalid', 'Invalid attachment group');
     const root = attachmentRoot(clientRequestId);
     const folder = path.join(root, attachmentFolder(group));
-    await fs.mkdir(copiesOfAttachments.home, { recursive: true, mode: 0o700 });
     await fs.mkdir(folder, { recursive: true, mode: 0o700 });
     const opened = [];
     try {
@@ -1098,6 +1097,9 @@ function createTransferHost(options) {
     return copiesOfAttachments.holding(name, async () => {
       const scanned = root === null ? null : await scanRoot(root);
       if (attachments.length === 0) return save(scanned, undefined);
+      await fs.mkdir(copiesOfAttachments.home, { recursive: true, mode: 0o700 });
+      // Fails when a request of this id has its copies there: they stay as they are.
+      await fs.mkdir(attachmentRoot(name), { mode: 0o700 });
       try {
         const staged = await stageAttachments(name, attachments, group);
         if (scanned) refuseTakenNames(scanned, staged);

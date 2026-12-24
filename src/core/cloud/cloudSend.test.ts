@@ -354,6 +354,34 @@ describe('a new cloud task, from its message to its place', () => {
       expect(desk.list()).toEqual([]);
     });
 
+    it('waits for the server when the task leaves this computer just as the person takes it back', async () => {
+      server.setReachable(false);
+      server.drop();
+      await until(() => connection.getSnapshot().status !== 'connected');
+      await sendNewTask(task());
+      script = (method, params) => (method === 'inputs.revoke' || method === 'tasks.create' ? undefined : working(method, params));
+      const [op] = desk.list();
+      const shell = (globalThis as unknown as { __ABU_SHELL__: { cloud(action: string, request?: object): Promise<unknown> } }).__ABU_SHELL__;
+      const host = shell.cloud;
+      let reads = 0;
+      // The connection returns, and the request is written, between the two reads of the record.
+      shell.cloud = async (action, request) => {
+        if (action === 'operations.list' && ++reads === 2) {
+          shell.cloud = host;
+          server.setReachable(true);
+          await until(() => server.sent('tasks.create').length === 1);
+        }
+        return host(action, request);
+      };
+      const ask = vi.fn(yes);
+      await during(runSendHere(localId, ask));
+      await settle(RETRY_MS);
+      expect(server.sent('tasks.create')).toHaveLength(1);
+      expect(server.sent('inputs.revoke').length).toBeGreaterThan(0);
+      expect(desk.list().map(({ opId }) => opId)).toContain(op.opId);
+      expect(runAgentLoopDispatched).not.toHaveBeenCalled();
+    });
+
     it('asks before it runs a task here that the server may have, and withdraws it once the server is back', async () => {
       await asked();
       server.setReachable(false);

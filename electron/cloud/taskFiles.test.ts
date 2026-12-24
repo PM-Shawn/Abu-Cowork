@@ -118,6 +118,14 @@ describe('the files of a new task', () => {
     expect(await host.dispatch('upload.get', { clientRequestId: op.upload!.key }, server)).toEqual(kept);
   });
 
+  it('leaves the copies of a record alone when another request comes under its id', async () => {
+    const [op] = await prepare(task({ kind: 'upload' }), folder, [picture]);
+    const again = { ...task({ kind: 'upload' }, 2), opId: op.opId };
+    await expect(prepare(again, folder, [picture])).rejects.toThrow();
+    const attachment = { clientRequestId: op.upload!.key, path: '.abu-attachments/chart.png' };
+    expect(await host.dispatch('upload.attachment', attachment, server)).toMatchObject({ size: 6, sha256: sha256('pixels') });
+  });
+
   it('puts the attachments of a task in a cloud folder into the folder of its message', async () => {
     const [op] = await prepare(task({ kind: 'cloudFolder', cloudFolderId: 'shared' }), null, [picture]);
     const file = { name: 'chart.png', size: 6, sha256: sha256('pixels') };

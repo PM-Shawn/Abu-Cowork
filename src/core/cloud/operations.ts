@@ -300,10 +300,16 @@ export function sameLine(a: Operation['line'], b: Operation['line']): boolean {
   return a.serverId === b.serverId && a.deviceId === b.deviceId && a.dataEpoch === b.dataEpoch;
 }
 
-/** The record its conversation goes on with: the earliest, or the revoke that takes it back. `all` is in order. */
+/**
+ * The record its conversation goes on with: the earliest, or the revoke that takes it back. `all` is in order.
+ * A message whose files cannot be sent waits for the person, and holds back only the messages after it.
+ */
 export function nextOperation(all: readonly Operation[], subject: string): Operation | undefined {
-  const head = all.find((op) => op.subject === subject);
-  return head && (revokeOf(all, head) ?? head);
+  const own = all.filter((op) => op.subject === subject);
+  const head = own.at(0);
+  const revoke = head && revokeOf(all, head);
+  if (revoke || head?.state !== 'blocked' || !MESSAGE_KINDS.includes(head.kind)) return revoke ?? head;
+  return own.find(({ kind }) => kind !== 'revoke' && !MESSAGE_KINDS.includes(kind)) ?? head;
 }
 
 function changeFor(op: Operation, event: OperationEvent): Change | undefined {

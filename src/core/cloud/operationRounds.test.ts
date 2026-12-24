@@ -186,7 +186,7 @@ describe('taking the records of this computer to their end', () => {
     expect(t.sent()).toEqual([['tasks.stop', uuid(3)]]);
   });
 
-  it('leaves a follow-up whose files find no space until the person takes it back, then goes on (RV8-11)', async () => {
+  it('leaves a follow-up whose files find no space until the person takes it back, and stops the conversation meanwhile (RV8-11)', async () => {
     t.desk.open(newOperation('followUp', 1, { upload: { key: uuid(50) } }), newOperation('stopTask', 3));
     t.server.answerWith(method => ({
       'uploads.begin': refused(RpcErrorCode.tooManyUploads), 'inputs.revoke': revoked, 'uploads.release': { result: { state: 'released' } }, 'tasks.stop': stopped(),
@@ -194,11 +194,12 @@ describe('taking the records of this computer to their end', () => {
     const round = await t.connect();
     await round.refresh();
     await settle(ANSWER_WAIT_MS);
-    expect(t.sent()).toEqual([['uploads.begin', uuid(50)]]);
+    expect(t.sent()).toEqual([['uploads.begin', uuid(50)], ['tasks.stop', uuid(3)]]);
+    expect(t.desk.list()).toMatchObject([{ kind: 'followUp', state: 'blocked' }]);
     t.desk.open(newOperation('revoke', 2, { targetOpId: uuid(101), then: 'return' }));
     await round.refresh();
     await settle();
-    expect(t.sent().slice(1).map(String).sort()).toEqual([`inputs.revoke,${uuid(2)}`, `tasks.stop,${uuid(3)}`, `uploads.release,${uuid(50)}`]);
+    expect(t.sent().slice(2).map(String).sort()).toEqual([`inputs.revoke,${uuid(2)}`, `uploads.release,${uuid(50)}`]);
     expect(t.desk.list()).toEqual([]);
   });
 

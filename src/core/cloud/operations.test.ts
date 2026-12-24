@@ -159,6 +159,17 @@ describe('taking a record back', () => {
     expect(() => checkTarget([{ ...followUp, state: 'concluded' }], revoke())).toThrow('already has its answer');
   });
 
+  it('is the way on past a message whose files cannot be sent, as are requests that bring no message', () => {
+    const blocked: Operation = { ...followUp, state: 'blocked', problem: 'noSpace' };
+    const later = opened(newOperation('followUp', 3), 3);
+    const stop = opened(newOperation('stopTask', 4), 4);
+    expect(nextOperation([blocked, later], 'notes')).toBe(blocked);
+    expect(nextOperation([blocked, later, stop], 'notes')).toBe(stop);
+    expect(nextOperation([followUp, later, stop], 'notes')).toBe(followUp);
+    const back = revoke();
+    expect(nextOperation([blocked, stop, back], 'notes')).toBe(back);
+  });
+
   it('goes before the record it takes back, and asks nothing when that one never left', () => {
     const all = [followUp, opened(newOperation('stopTask', 3), 3), revoke()];
     expect(nextOperation(all, 'notes')).toBe(all[2]);

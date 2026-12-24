@@ -177,13 +177,15 @@ export async function runSendHere(localId: string, ask: (question: 'switch' | 'r
   if (!before.op || before.op.state === 'concluded') return;
   const canAsk = reaches(before.op.line);
   if (wasSent(before.op) && !before.revoke && canAsk && !await ask('switch')) return;
-  if (wasSent(before.op) && !canAsk && !await ask('repeat')) return;
+  // Only a yes to this question lets the message run here before the server has said that it did not begin.
+  const mayRepeat = wasSent(before.op) && !canAsk;
+  if (mayRepeat && !await ask('repeat')) return;
   useRunLocationStore.getState().setLastRunLocation('local');
   // The answer of the server may have arrived while the question was open.
   const { op, revoke } = await recordOf(send.opId);
   if (!op || op.state === 'concluded') return;
   const revokeId = revoke?.opId ?? await takeBack(op, 'ifNotCommitted', 'runHere');
-  if (canAsk || !wasSent(op)) {
+  if (!mayRepeat || !wasSent(op)) {
     waitToRunHere(revokeId);
     waitAnew(revokeId);
     await goOn(op, revokeId);

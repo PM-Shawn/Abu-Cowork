@@ -8,6 +8,7 @@
  */
 import {
   createConversationWriter,
+  type ConversationFsPrimitives,
   type ConversationWriter,
   type ConversationWriterCapabilities,
 } from '@/core/session/conversationWriter';
@@ -21,6 +22,17 @@ export interface NodeConversationWriterOptions {
   trace(event: string, attributes: Record<string, unknown>): void;
   now?: () => number;
   randomSuffix?: () => string;
+  /** Carries out each write of a file; a host that reads the files meanwhile learns of it here. */
+  write?: (work: () => Promise<void>) => Promise<void>;
+}
+
+function announced(fs: ConversationFsPrimitives, write: (work: () => Promise<void>) => Promise<void>): ConversationFsPrimitives {
+  return {
+    ...fs,
+    appendText: (path, data) => write(() => fs.appendText(path, data)),
+    atomicWriteText: (path, content) => write(() => fs.atomicWriteText(path, content)),
+    remove: (path, options) => write(() => fs.remove(path, options)),
+  };
 }
 
 /** The string `runtimeErrorType` produces; that module imports the renderer bridge and stays out of the sidecar. */
@@ -30,8 +42,9 @@ function errorType(err: unknown): string {
 }
 
 export function createNodeConversationWriter(options: NodeConversationWriterOptions): ConversationWriter {
+  const fs = createNodeConversationFs();
   return createConversationWriter({
-    fs: createNodeConversationFs(),
+    fs: options.write ? announced(fs, options.write) : fs,
     env: {
       appDataDir: async () => options.appDataDir,
       appVersion: options.appVersion,

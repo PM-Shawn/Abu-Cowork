@@ -264,6 +264,7 @@ describe('workerRuntimeHost goal synchronization', () => {
             if (++revision === 1) for (const listener of listeners) listener(startupGoal);
             return { revision, stopRequested: false };
           }
+          if (method.startsWith('ledger.')) return { ok: true };
           throw new Error(`unexpected ${method}`);
         },
         notify: () => {},
@@ -519,6 +520,7 @@ describe('workerRuntimeHost goal synchronization', () => {
           }
           if (method === 'env.file') return { entries: [] };
           if (method === 'state.save') return { revision: ++revision, stopRequested: false };
+          if (method.startsWith('ledger.')) return { ok: true };
           throw new Error(`unexpected ${method}`);
         },
         notify: () => {},

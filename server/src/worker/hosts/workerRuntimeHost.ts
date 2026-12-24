@@ -53,6 +53,7 @@ import { createWorkerOrchestrationResources, orchestrateEntry } from '../orchest
 import { decodeSkillFile } from '../skillMount';
 import { createNodeContinuation } from './nodeContinuation';
 import { createNodeConversationPersistence } from './nodeConversationPersistence';
+import { createWriteRegistration } from './writeRegistration';
 import { createNodeEventRedactor } from './nodeEventRedactor';
 import { contextUsage, type CompactionOutcome } from '@abu/protocol';
 import type { WorkerOutput } from './liveOutput';
@@ -198,6 +199,7 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
   });
   const writer = createNodeConversationWriter({
     appDataDir: directories.appDataDir, appVersion: __APP_VERSION__,
+    write: createWriteRegistration(daemon),
     capabilities: { versionSweep: false, dailyBackup: false, indexWriter: false },
     trace: (event, attributes) => options.log(`[persistence] ${event} ${JSON.stringify(redactor.value(attributes))}`),
   });

@@ -1,7 +1,8 @@
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { RpcErrorCode } from '@abu/protocol';
 import { RpcFailure } from '../link/rpcFailure';
 import { createInterface } from 'node:readline';
+import { markSpawnError } from '../env/temporaryErrors';
 import { fatal, StorageFailure } from '../store/store';
 import {
   parseDaemonNotification, parseWorkerNotification, parseWorkerParams, parseWorkerResult, STORAGE_METHODS,
@@ -50,12 +51,25 @@ export interface WorkerProcess {
 
 const STDERR_TAIL = 16 * 1024;
 
+function unstartedWorker(child: ChildProcess): WorkerProcess {
+  const failure = Promise.withResolvers<never>();
+  child.once('error', error => {
+    markSpawnError(error);
+    failure.reject(error);
+  });
+  return {
+    exited: failure.promise, request: () => failure.promise, notify() {}, stderr: () => '', running: () => false, kill: () => Promise.resolve(-1),
+  };
+}
+
 export function spawnWorker(launch: WorkerLaunch): WorkerProcess {
   const child = spawn(process.execPath, [launch.workerPath], {
     cwd: launch.dataDir,
     env: { PATH: process.env.PATH, ABU_DATA_DIR: launch.dataDir, ABU_RESOURCE_DIR: launch.resourceDir },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
+  // A process that did not start may have no pipes; its error follows.
+  if (child.pid === undefined) return unstartedWorker(child);
   let stderr = '';
   child.stderr.setEncoding('utf8').on('data', (chunk: string) => { stderr = (stderr + chunk).slice(-STDERR_TAIL); });
   let running = true;

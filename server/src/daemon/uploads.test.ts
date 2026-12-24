@@ -47,7 +47,7 @@ function linkEntry(path: string, linkTarget: string) {
   return { kind: 'symlink' as const, path, size: Buffer.byteLength(linkTarget), sha256: sha(linkTarget), mtime: MTIME, executable: false, chunks: [], linkTarget };
 }
 /** The runs of a task these tests create: queued, and never started. */
-const tasksRuns = { enqueue: () => 'run-1', queuePositionAfterCommit: () => undefined } as unknown as RunService;
+const tasksRuns = { queueFollowUp: () => false, enqueue: () => 'run-1', queuePositionAfterCommit: () => undefined } as unknown as RunService;
 
 describe('uploads', () => {
   let fixture: ReturnType<typeof testStore>;

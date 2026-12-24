@@ -15,7 +15,7 @@ import { inFolder } from './heldFolder';
 import { normalizeObjective } from '@/core/goal/goalTransitions';
 import { readConversationGoal } from './goals';
 import { readImageEdit, recordImageEdit } from './imageEdits';
-import { activeConversationRun, queuedInputsFor, queuePositions, runInputId } from './queue';
+import { queuedInputsFor, queuePositions, runInputId } from './queue';
 import { currentWait } from './waits';
 import { requireTeam, teamLabel } from './teams';
 import type { RunService } from './runs';
@@ -257,16 +257,17 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
       const message = messageWithAttachments(params.message, attachments.filter((path) => !edit?.files.has(path)).map((path) => `${CLOUD_WORKSPACE}/${path}`));
       if (edit) recordImageEdit(store, edit.request);
       const files = attachmentRecords(store, workspace, attachments);
-      const queued = activeConversationRun(store, params.conversationId) && runs().queueFollowUp(params.conversationId, {
-        id: params.clientRequestId, text: message, content: params.message, attachments: files, timestamp: store.now(), deviceId,
-      }, !attachments.length && isSteerableText(message));
-      if (!queued) runs().enqueue({ conversationId: params.conversationId, source: 'user', message, hidden: false, createdByDeviceId: deviceId,
-        content: params.message, attachments: files, broughtBy: { deviceId, requestId: params.clientRequestId, kind: 'send' },
-        queuedInput: { id: params.clientRequestId, timestamp: store.now() } }, () => {
+      const prepare = () => {
         // The message is written under the current number: a place a restored backup brought back is no longer taken back.
         store.db.prepare(`UPDATE conversations SET location_epoch=${DATA_EPOCH_SQL},permission_mode=COALESCE(permission_mode,?),model=COALESCE(model,?) WHERE id=?`)
           .run(defaults?.permissionMode ?? null, defaults?.model ?? null, params.conversationId);
-      });
+      };
+      const queued = runs().queueFollowUp(params.conversationId, {
+        id: params.clientRequestId, text: message, content: params.message, attachments: files, timestamp: store.now(), deviceId,
+      }, !attachments.length && isSteerableText(message), prepare);
+      if (!queued) runs().enqueue({ conversationId: params.conversationId, source: 'user', message, hidden: false, createdByDeviceId: deviceId,
+        content: params.message, attachments: files, broughtBy: { deviceId, requestId: params.clientRequestId, kind: 'send' },
+        queuedInput: { id: params.clientRequestId, timestamp: store.now() } }, prepare);
       // The message folder is named by a message now, and stays with the conversation.
       if (attachments.length > 0) {
         store.db.prepare('UPDATE attachment_messages SET sent_at = ? WHERE conversation_id = ? AND message_id = ?')

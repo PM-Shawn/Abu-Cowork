@@ -53,13 +53,16 @@ export function slotCount(store: Store, cpus: number, totalMemoryBytes: number):
   return value;
 }
 
-export function enqueue(store: Store, runId: string): void {
-  const { next } = store.db.prepare('SELECT COALESCE(MAX(enqueued_seq), 0) + 1 AS next FROM run_queue').get() as { next: number };
-  store.db.prepare('INSERT INTO run_queue (run_id, enqueued_seq, enqueued_at) VALUES (?, ?, ?)').run(runId, next, store.now());
+/** Where a run stood in the queue. SQLite gives no place out twice, so a run can take its own back. */
+export interface QueuePlace { seq: number; at: number }
+
+export function enqueue(store: Store, runId: string, place?: QueuePlace): void {
+  store.db.prepare('INSERT INTO run_queue (run_id, enqueued_seq, enqueued_at) VALUES (?, ?, ?)').run(runId, place?.seq ?? null, place?.at ?? store.now());
 }
 
-export function dequeue(store: Store, runId: string): void {
-  store.db.prepare('DELETE FROM run_queue WHERE run_id = ?').run(runId);
+export function dequeue(store: Store, runId: string): QueuePlace | undefined {
+  return store.db.prepare('DELETE FROM run_queue WHERE run_id = ? RETURNING enqueued_seq AS seq, enqueued_at AS at')
+    .get(runId) as unknown as QueuePlace | undefined;
 }
 
 // A conversation that is moving back starts no queued run, except a schedule or trigger run

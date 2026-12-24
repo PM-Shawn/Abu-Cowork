@@ -15,6 +15,7 @@ import { json } from 'node:stream/consumers';
 import { attachEnvironment } from './frames';
 import { refreshSkills, verifySkills } from './skills';
 import { EgressProxy } from './egressProxy';
+import { markServiceError, markSpawnError } from './temporaryErrors';
 
 function abortError(signal: AbortSignal): Error {
   return Object.assign(new Error('The operation was aborted', { cause: signal.reason }), { name: 'AbortError' });
@@ -289,7 +290,11 @@ export class DockerDriver implements RuntimeEnvDriver {
 
   private async command(args: string[], signal?: AbortSignal) {
     signal?.throwIfAborted();
-    return (await dockerExec('docker', ['--host', 'unix://' + this.socket, ...args], { signal })).stdout.trim();
+    const { stdout } = await dockerExec('docker', ['--host', 'unix://' + this.socket, ...args], { signal }).then(undefined, (error: unknown) => {
+      markSpawnError(error);
+      throw error;
+    });
+    return stdout.trim();
   }
 
   bindDataDirectory(directory: EnvironmentDirectory) {
@@ -307,7 +312,13 @@ export class DockerDriver implements RuntimeEnvDriver {
 
   private request(path: string, signal?: AbortSignal) {
     return new Promise<import('node:http').IncomingMessage>((resolve, reject) => {
-      get({ socketPath: this.socket, path, signal }, resolve).once('error', reject);
+      get({ socketPath: this.socket, path, signal }, response => {
+        response.once('error', markServiceError);
+        resolve(response);
+      }).once('error', error => {
+        markServiceError(error);
+        reject(error);
+      });
     });
   }
 
@@ -724,7 +735,12 @@ export class DockerDriver implements RuntimeEnvDriver {
     const attach = () => {
       const child = spawn('docker', ['--host', 'unix://' + this.socket, 'attach', '--sig-proxy=false', '--detach-keys=', containerId],
         { stdio: ['pipe', 'pipe', 'inherit'] });
-      child.once('error', error => wire.destroy(error));
+      child.once('error', error => {
+        markSpawnError(error);
+        wire.destroy(error);
+      });
+      // A process that did not start may have no pipes; its error follows.
+      if (child.pid === undefined) return;
       child.stdin.once('error', error => wire.destroy(error));
       child.once('close', code => {
         if (code !== 0 && !wire.destroyed) wire.destroy(new Error('Docker attach exited with ' + code));

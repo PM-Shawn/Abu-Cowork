@@ -193,7 +193,7 @@ describe('worker settings from the desktops', () => {
   }, 60_000);
 
   it('ends a run started before any desktop sent its preferences as failed with settingsNotSynced, notifies nobody, and goes on', async () => {
-    const fixture = await open({ TASK_B: ['B done.'] });
+    const fixture = await open({ TASK_A: ['A done.'] });
     const computer = desktop(fixture, 'laptop');
     await computer.provider('synced-key-1');
     fixture.createConversation('a');
@@ -207,12 +207,14 @@ describe('worker settings from the desktops', () => {
     expect(unhandled).toEqual([]);
     const run = runOf(fixture, 'a');
     expect(run).toMatchObject({ state: 'failed', error: 'settingsNotSynced' });
-    expect(runStates(fixture.published, 'a').at(-1)).toEqual({ conversationId: 'a', runId: run.id, inputId: run.id, state: 'failed', reason: 'settingsNotSynced' });
+    expect(runStates(fixture.published, 'a').at(-1)).toEqual({ conversationId: 'a', runId: run.id, inputId: run.id, state: 'failed', reason: 'settingsNotSynced',
+      queuedInputs: [expect.objectContaining({ id: run.id, text: 'TASK_A', paused: true })] });
     expect(fixture.store.db.prepare('SELECT count(*) AS count FROM notifications').get()).toEqual({ count: 0 });
     expect(fixture.model.calls).toEqual([]);
 
     await computer.preferences(preferences());
-    await runTask(fixture, 'a', 'TASK_B');
+    fixture.service.resumeInputs('a', { inputIds: [run.id] });
+    await until(fixture, stateIs(fixture, 'a', 'finished'));
     expect(fixture.model.authorizations).toEqual(['Bearer synced-key-1']);
   }, 60_000);
 });

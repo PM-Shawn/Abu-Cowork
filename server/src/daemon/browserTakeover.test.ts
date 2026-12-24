@@ -261,7 +261,7 @@ it('does not send worker.start when tasks.stop arrives during worker.settings', 
     const runId = fixture.enqueue('a');
     try {
       await settings.promise;
-      expect(await stop('a')).toEqual({ ok: true });
+      expect(await stop('a')).toEqual({ ok: true, queuedInputs: [expect.objectContaining({ id: runId, text: 'a' })] });
     } finally { release.resolve(); }
     await vi.waitUntil(() => fixture.starts.length || fixture.service.run(runId).state === 'stopped');
     expect(fixture.starts).toEqual([]);

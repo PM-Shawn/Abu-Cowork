@@ -4292,6 +4292,8 @@ export interface TranslationDict {
     cancel: string;
     /** Explains why queued messages did not auto-run after Stop. */
     paused: string;
+    /** The same line when the cloud could not start the first of them. */
+    notStarted: string;
     /** Resumes the paused FIFO queue. */
     resume: string;
     /** Pill label: the running task reads this message after its current step. */
@@ -5066,6 +5068,7 @@ export interface TranslationDict {
     outcomeConfirmed: string;
     notifyDone: string;
     notifyFailed: string;
+    notifyGoalPaused: string;
     notifyApproval: string;
     notifyQuestion: string;
     notifyLocalStep: string;

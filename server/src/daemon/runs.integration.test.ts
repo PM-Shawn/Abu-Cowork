@@ -16,7 +16,9 @@ import { createEventLog } from '../link/events';
 import { TransferRegistry } from '../link/transfers';
 import { markWriteBackPending } from './workspaces';
 import { RunService } from './runs';
-import { findInput, grantInput, openInputs } from './inputs';
+import { findInput, grantInput, openInputs, prepareInput } from './inputs';
+import { registerWrite } from './conversationLog';
+import { markTemporary } from '../env/temporaryErrors';
 import { LocalConnectorDriver } from './testing/localEnvDriver';
 import { format, getI18n } from '@/i18n';
 import { createConversationGoal } from '@/core/goal/goalService';
@@ -134,6 +136,11 @@ function notifications(fixture: RunFixture, conversationId?: string) {
     .all(conversationId ?? null, conversationId ?? null) as Array<{ kind: string; target: string; state: string; created_at: number }>;
 }
 
+function savedLines(fixture: RunFixture, conversationId: string): Message[] {
+  const file = path.join(fixture.store.dataDir, 'conversations', conversationId, 'messages.jsonl');
+  return existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n').map(line => JSON.parse(line) as Message) : [];
+}
+
 function workspaceOf(fixture: RunFixture, conversationId: string): string {
   return path.join(fixture.root, 'env', conversationId, 'workspace');
 }
@@ -232,7 +239,7 @@ describe('RunService', () => {
     await until(fixture, stateIs(fixture, 'a', 'failed'));
     expect(fixture.model.calls).toHaveLength(0);
     await fs.unlink(path.join(source, 'link'));
-    fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'Second', hidden: false });
+    fixture.service.resumeInputs('a', { inputIds: [runOf(fixture, 'a').id] });
     await until(fixture, stateIs(fixture, 'a', 'finished'));
     expect(fixture.model.calls).toHaveLength(1);
   }, 60_000);
@@ -443,11 +450,6 @@ describe('RunService', () => {
         },
       };
     }
-    const savedLines = (fixture: RunFixture, id: string) => {
-      const file = path.join(fixture.store.dataDir, 'conversations', id, 'messages.jsonl');
-      return existsSync(file) ? readFileSync(file, 'utf8').trim().split('\n').map(line => JSON.parse(line) as Message) : [];
-    };
-
     it('shows in the copies of a queued conversation, and once after its run', async () => {
       const fixture = await open({ answer: () => 'Done.' });
       const copies = await openCopies(fixture);
@@ -481,7 +483,7 @@ describe('RunService', () => {
       } finally { await copies.close(); }
     }, 60_000);
 
-    it('stays in the conversation once its run fails before a worker starts, after a restart as well', async () => {
+    it('waits for the person once its run could not start, after a restart as well', async () => {
       const fixture = await open({ answer: () => 'Done.' });
       const copies = await openCopies(fixture);
       try {
@@ -490,18 +492,22 @@ describe('RunService', () => {
         fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'Check the totals', hidden: false });
         await until(fixture, () => endPublished(fixture, 'a', 'failed'));
         const { id } = runOf(fixture, 'a');
-        const kept = [{ id, content: 'Check the totals', loopId: id, runState: 'failed' }];
-        expect(await copies.read('a')).toEqual(kept);
-        expect(savedLines(fixture, 'a')).toMatchObject(kept);
-        expect(fixture.published.filter(event => event.type === 'conversation.lines').map(event => event.payload))
-          .toEqual([{ conversationId: 'a', fromLine: 0, lines: [expect.objectContaining({ id, runState: 'failed' })] }]);
+        const waiting = () => {
+          expect(savedLines(fixture, 'a')).toEqual([]);
+          expect(fixture.service.transferableInputs('a')).toEqual([expect.objectContaining({ id, text: 'Check the totals', paused: true })]);
+          expect(findInput(fixture.store, 'a', id)).toMatchObject({
+            state: 'waiting', fact: 'never', prep_reason: 'The run could not start: No environment',
+          });
+        };
+        waiting();
+        expect(await copies.read('a')).toEqual([]);
         await fixture.restart();
-        expect(savedLines(fixture, 'a')).toMatchObject(kept);
-        expect(savedLines(fixture, 'a')).toHaveLength(1);
+        waiting();
+        expect(runsOf(fixture.store, 'a')).toHaveLength(1);
       } finally { await copies.close(); }
     }, 60_000);
 
-    it('stays in the conversation once the person stops its run while the environment opens', async () => {
+    it('goes back to the person who stops its run while the environment opens', async () => {
       const fixture = await open({ answer: () => 'Done.' });
       const copies = await openCopies(fixture);
       try {
@@ -513,16 +519,16 @@ describe('RunService', () => {
         await vi.waitFor(() => expect(creating).toHaveBeenCalled());
         const { id } = runOf(fixture, 'a');
         expect(await copies.read('a')).toEqual([{ id, content: 'Check the totals', loopId: id, runState: 'pending' }]);
-        expect(fixture.service.stopConversation('a')).toEqual([]);
+        expect(fixture.service.stopConversation('a')).toEqual([expect.objectContaining({ id, text: 'Check the totals' })]);
         opening.resolve();
         await until(fixture, () => endPublished(fixture, 'a', 'stopped'));
-        expect(await copies.read('a')).toEqual([{ id, content: 'Check the totals', loopId: id, runState: 'interrupted' }]);
-        expect(savedLines(fixture, 'a')).toHaveLength(1);
+        expect(await copies.read('a')).toEqual([]);
+        expect(savedLines(fixture, 'a')).toEqual([]);
         expect(fixture.model.calls).toEqual([]);
       } finally { await copies.close(); }
     }, 60_000);
 
-    it.each(['fails', 'is stopped'])('stays, under the id it was sent with, when the run of a follow-up %s while the environment opens', async end => {
+    it.each(['fails', 'is stopped'])('keeps the id it was sent with when the run of a follow-up %s while the environment opens', async end => {
       const fixture = await open({ answer: () => 'Done.' });
       const copies = await openCopies(fixture);
       try {
@@ -535,13 +541,13 @@ describe('RunService', () => {
         const { id: loopId } = runOf(fixture, 'a');
         const message = { id: clientRequestId, content: 'Then the chart', loopId };
         expect(await copies.read('a')).toEqual([{ ...message, runState: 'pending' }]);
-        if (end === 'is stopped') expect(fixture.service.stopConversation('a')).toEqual([]);
+        const returned = expect.objectContaining({ id: clientRequestId, text: 'Then the chart' });
+        if (end === 'is stopped') expect(fixture.service.stopConversation('a')).toEqual([returned]);
         opening.reject(new Error('No environment'));
-        const state = end === 'fails' ? 'failed' : 'stopped';
-        await until(fixture, () => endPublished(fixture, 'a', state));
-        expect(await copies.read('a')).toEqual([{ ...message, runState: end === 'fails' ? 'failed' : 'interrupted' }]);
-        expect(savedLines(fixture, 'a')).toHaveLength(1);
-        expect(fixture.service.pendingHandoffInputs('a')).toEqual([]);
+        await until(fixture, () => endPublished(fixture, 'a', end === 'fails' ? 'failed' : 'stopped'));
+        expect(await copies.read('a')).toEqual([]);
+        expect(savedLines(fixture, 'a')).toEqual([]);
+        expect(fixture.service.pendingHandoffInputs('a')).toEqual(end === 'fails' ? [returned] : []);
       } finally { await copies.close(); }
     }, 60_000);
 
@@ -552,6 +558,7 @@ describe('RunService', () => {
       fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'Check the totals', hidden: false });
       const { id } = runOf(fixture, 'a');
       fixture.store.db.prepare('UPDATE runs SET started_at = ? WHERE id = ?').run(fixture.store.now(), id);
+      prepareInput(fixture.store, id);
       grantInput(fixture.store, id);
       expect(fixture.service.transferableInputs('a')).toEqual([
         { id, text: 'Check the totals', timestamp: fixture.store.now(), mayHaveRun: true, paused: true },
@@ -578,6 +585,104 @@ describe('RunService', () => {
     }, 60_000);
   });
 
+  describe('a run that cannot start for a reason that passes', () => {
+    const away = () => {
+      const error = new Error('Docker is away');
+      markTemporary(error);
+      return error;
+    };
+    const input = (fixture: RunFixture) => findInput(fixture.store, 'a', runOf(fixture, 'a').id);
+    const waits = (fixture: RunFixture, attempt: number) => () => input(fixture)?.prep_attempt === attempt && input(fixture)?.state === 'queued';
+
+    it('starts again after a minute, leaves its slot to others meanwhile, and keeps the wait over a restart', async () => {
+      const fixture = await open({ answer: script({ TASK_A: ['A done.'], TASK_B: ['B done.'] }) });
+      const create = vi.spyOn(fixture.env, 'create').mockRejectedValueOnce(away());
+      fixture.createConversation('a');
+      fixture.createConversation('b');
+      fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+      await until(fixture, waits(fixture, 1));
+      expect(runOf(fixture, 'a').state).toBe('queued');
+      expect(runStates(fixture.published, 'a').at(-1)).toMatchObject({ state: 'queued', queuePosition: 0 });
+      fixture.service.enqueue({ conversationId: 'b', source: 'user', message: 'TASK_B', hidden: false });
+      await until(fixture, stateIs(fixture, 'b', 'finished'));
+      await fixture.restart();
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(runOf(fixture, 'a').state).toBe('queued');
+      await vi.advanceTimersByTimeAsync(30_000);
+      await until(fixture, stateIs(fixture, 'a', 'finished'));
+      expect(create).toHaveBeenCalledTimes(3);
+      expect(runsOf(fixture.store, 'a')).toHaveLength(1);
+      expect(input(fixture)).toMatchObject({ state: 'ended', fact: 'finished', prep_attempt: 0, prep_reason: null });
+      expect(notifications(fixture, 'a').map(row => row.kind)).toEqual(['done']);
+    }, 60_000);
+
+    it('waits for the person after the fourth failure, and lets a later message go first', async () => {
+      const fixture = await open({ answer: script({ TASK_C: ['C done.'], TASK_B: ['B done.'] }) });
+      const create = vi.spyOn(fixture.env, 'create').mockImplementation(() => Promise.reject(away()));
+      fixture.createConversation('a');
+      fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+      const first = runOf(fixture, 'a').id;
+      const tasks = createTasks(fixture.store, () => fixture.service);
+      for (const [index, minutes] of [1, 5, 15].entries()) {
+        await until(fixture, waits(fixture, index + 1));
+        if (index === 0) tasks.send('desk', { conversationId: 'a', message: 'TASK_B', clientRequestId: newRequestId() });
+        await vi.advanceTimersByTimeAsync(minutes * 60_000);
+      }
+      await until(fixture, () => endPublished(fixture, 'a', 'failed'));
+      expect(create).toHaveBeenCalledTimes(4);
+      expect(findInput(fixture.store, 'a', first)).toMatchObject({ state: 'waiting', fact: 'never', prep_reason: 'The run could not start: Docker is away' });
+      expect(fixture.service.queuedInputs('a').map(item => [item.text, item.paused])).toEqual([['TASK_A', true], ['TASK_B', true]]);
+      expect(notifications(fixture, 'a').map(row => row.kind)).toEqual(['failed']);
+
+      create.mockRestore();
+      tasks.send('desk', { conversationId: 'a', message: 'TASK_C', clientRequestId: newRequestId() });
+      await until(fixture, () => runsOf(fixture.store, 'a').length === 3 && stateIs(fixture, 'a', 'finished')());
+      expect(fixture.model.calls.map(call => JSON.stringify(call.messages.at(-1)))).toEqual([expect.stringContaining('TASK_B'), expect.stringContaining('TASK_C')]);
+      expect(fixture.service.queuedInputs('a')).toEqual([expect.objectContaining({ id: first, paused: true })]);
+    }, 60_000);
+
+    it('goes back to the person who stops it while it waits', async () => {
+      const fixture = await open({ answer: () => 'Done.' });
+      const create = vi.spyOn(fixture.env, 'create').mockRejectedValue(away());
+      fixture.createConversation('a');
+      fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+      await until(fixture, waits(fixture, 1));
+      expect(fixture.service.stopConversation('a')).toEqual([expect.objectContaining({ text: 'TASK_A' })]);
+      await until(fixture, () => endPublished(fixture, 'a', 'stopped'));
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(create).toHaveBeenCalledOnce();
+      expect(openInputs(fixture.store, 'a')).toEqual([]);
+    }, 60_000);
+  });
+
+  it('knows which run writes the conversation, and that the copies are old after a worker died in a write', async () => {
+    const held = heldAnswer();
+    const writing: boolean[] = [];
+    const spawn = workerProcess.spawnWorker;
+    using workers = vi.spyOn(workerProcess, 'spawnWorker').mockImplementation(launch => spawn({ ...launch, handler: { ...launch.handler,
+      async request(method, params) {
+        const answered = await launch.handler.request(method, params);
+        if (method.startsWith('ledger.')) writing.push(writer() !== null);
+        return answered;
+      } } }));
+    const fixture = await open({ answer: script({ TASK_A: [() => held.promise] }) });
+    const writer = () => fixture.store.db.prepare("SELECT writing_run_id AS run FROM conversation_heads WHERE conversation_id='a'").get()!.run;
+    const revision = () => Number(fixture.store.db.prepare("SELECT content_revision AS revision FROM conversations WHERE id='a'").get()!.revision);
+    fixture.createConversation('a');
+    fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+    await until(fixture, () => fixture.model.calls.length === 1);
+    expect(writing.length).toBeGreaterThan(0);
+    expect(writing).toEqual(writing.map((_, index) => index % 2 === 0));
+    expect(writer()).toBeNull();
+
+    registerWrite(fixture.store, 'a', runOf(fixture, 'a').id);
+    const before = revision();
+    await workers.mock.results[0].value.kill();
+    await until(fixture, () => writer() === null);
+    expect(revision()).toBeGreaterThan(before);
+    held.release('Done.');
+  }, 60_000);
+
   it('returns the preparing queue head in the stop receipt before worker.start', async () => {
     const fixture = await open({ answer: script({}) });
     fixture.createConversation('a');
@@ -589,6 +694,31 @@ describe('RunService', () => {
     expect(receipt).toEqual(inputs);
     expect(fixture.service.pendingHandoffInputs('a')).toEqual([]);
     expect(fixture.model.calls).toHaveLength(0);
+  }, 60_000);
+
+  it('saves the message of a stopped run whose worker never answered as interrupted', async () => {
+    const spawn = workerProcess.spawnWorker;
+    const started = Promise.withResolvers<void>();
+    using _workers = vi.spyOn(workerProcess, 'spawnWorker').mockImplementation(launch => {
+      const worker = spawn(launch);
+      return { ...worker, request: async (method, params) => {
+        if (method !== 'worker.start') return worker.request(method, params);
+        started.resolve();
+        return { ok: true };
+      } };
+    });
+    const fixture = await open({ answer: script({}) });
+    fixture.createConversation('a');
+    fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'TASK_A', hidden: false });
+    await started.promise;
+    const { id } = runOf(fixture, 'a');
+    await until(fixture, () => findInput(fixture.store, 'a', id)?.state === 'running');
+    // A worker has the message, so it stays in the conversation.
+    expect(fixture.service.stopConversation('a')).toEqual([]);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await until(fixture, () => endPublished(fixture, 'a', 'stopped'));
+    expect(savedLines(fixture, 'a')).toMatchObject([{ id, role: 'user', runState: 'interrupted' }]);
+    expect(openInputs(fixture.store, 'a')).toEqual([]);
   }, 60_000);
 
   it('holds an unsaved input after worker.start until the user decides', async () => {
@@ -2298,6 +2428,30 @@ describe('RunService', () => {
       } finally { await desk.close(); }
     }, 90_000);
 
+    it.each([true, false])('a round that cannot start waits for its next time or pauses the goal with one notice (passes: %s)', async passes => {
+      const held = heldAnswer();
+      const fixture = await open({ answer: script({ '<goal_round': ['Idle.'], START_OBJECTIVE: [() => held.promise] }) });
+      const desk = await goalSession(fixture);
+      try {
+        fixture.createConversation('g', 'Goal');
+        await desk.client.call('goals.set', { conversationId: 'g', objective: 'START_OBJECTIVE', maxRounds: 2, clientRequestId: newRequestId() });
+        await until(fixture, () => fixture.model.calls.length === 1);
+        const error = new Error('No worker');
+        if (passes) markTemporary(error);
+        using _workers = vi.spyOn(workerProcess, 'spawnWorker').mockImplementationOnce(() => { throw error; });
+        held.release('Started.');
+        await until(fixture, () => runsOf(fixture.store, 'g').length === 2 && endPublished(fixture, 'g', 'failed'));
+        expect(goalOf(fixture, 'g')).toMatchObject(passes ? { phase: 'active', roundsStarted: 1 } : { phase: 'paused', roundsStarted: 1 });
+        const told = () => notifications(fixture, 'g').filter(row => row.kind === 'failed');
+        expect(told()).toHaveLength(passes ? 0 : 1);
+        await vi.advanceTimersByTimeAsync(60 * MINUTE);
+        if (passes) await until(fixture, () => runsOf(fixture.store, 'g').length === 3 && endPublished(fixture, 'g', 'finished'));
+        else expect(runsOf(fixture.store, 'g')).toHaveLength(2);
+        expect(told()).toHaveLength(passes ? 0 : 1);
+        expect(openInputs(fixture.store, 'g')).toEqual([]);
+      } finally { await desk.close(); }
+    }, 90_000);
+
     it('goals.pause stops the round in flight and starts no other; goals.resume goes on; goals.clear ends the goal', async () => {
       const first = heldAnswer();
       const second = heldAnswer();
@@ -2602,7 +2756,7 @@ describe('RunService', () => {
         await until(fixture, stateIs(fixture, 'a', 'stopped', 'finished', 'failed'));
         await vi.advanceTimersByTimeAsync(0);
       });
-      expect(opened.answered).toEqual({ ok: true });
+      expect(opened.answered).toEqual({ ok: true, queuedInputs: [expect.objectContaining({ text: 'TASK_A' })] });
       expect(fixture.store.db.prepare('SELECT state, error FROM runs WHERE id = ?').get(runOf(fixture, 'a').id)).toEqual({ state: 'stopped', error: null });
       expect(unhandled).toEqual([]);
     }, 60_000);

@@ -44,8 +44,11 @@ import { useToastStore } from '@/stores/toastStore';
  *   when the user resumes the queue.
  * Until then the × removes any of them without a trace.
  */
-function QueuedMessagesStrip({ conversationId, locked, localReadOnly, remote, onChangeCloud, onResumeCloud, offline, cloudOrigin }: {
+function QueuedMessagesStrip({ conversationId, locked, localReadOnly, remote, onChangeCloud, onResumeCloud, offline, cloudOrigin, failed, failureReason }: {
   conversationId: string;
+  /** The cloud run of the first waiting message failed, for `failureReason` when the server named one. */
+  failed?: boolean;
+  failureReason?: string;
   cloudOrigin?: CloudInputOrigin;
   locked?: boolean;
   localReadOnly?: boolean;
@@ -187,11 +190,13 @@ function QueuedMessagesStrip({ conversationId, locked, localReadOnly, remote, on
           </div>
         );
       })}
+      {failed && failureReason && <p className="max-w-3/4 text-ui-sm wrap-anywhere text-danger">{failureReason}</p>}
       {isPaused && (!localReadOnly || onResumeCloud) && !locked && !needsDesktop && (
         <div className="flex items-center gap-2 text-ui-sm text-label-tertiary">
           {/* While another task runs the stopped reply is not what is on screen:
               the line says when the queue can go on, and is the button's reason. */}
-          <span id={pausedLineId}>{uncertain ? t.cloud.mayHaveRun : isRunning ? t.queueStrip.pausedWhileRunning : t.queueStrip.paused}</span>
+          <span id={pausedLineId}>{uncertain ? t.cloud.mayHaveRun : isRunning ? t.queueStrip.pausedWhileRunning
+            : failed ? t.queueStrip.notStarted : t.queueStrip.paused}</span>
           {/* Busy, not disabled: a task that starts under the focus must not
               drop the focus onto the window (§6.1 Busy controls). */}
           <Button

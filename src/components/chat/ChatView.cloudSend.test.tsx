@@ -20,6 +20,7 @@ import { CloudDisconnectedError, CloudRpcError } from '@/core/cloud/client';
 import { cloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
 import { transcriptForExport } from '@/core/cloud/serverTranscript';
 import * as handoff from '@/core/cloud/handoff';
+import { runFailureText } from '@/core/cloud/runFailure';
 import { setWritableOn, useHandoffStore } from '@/core/cloud/handoffStore';
 import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore, type CloudGoal } from '@/stores/cloudTaskStore';
@@ -1511,6 +1512,26 @@ describe('ChatView cloud sends', () => {
       expect(call).not.toHaveBeenCalledWith('remote.task.send', expect.anything());
       expect(call).not.toHaveBeenCalledWith('tasks.send', expect.anything());
       expect(screen.getByRole('textbox')).toHaveProperty('value', 'Continue');
+    });
+
+    it('shows a message whose run could not start once, above the composer, and resumes that message', async () => {
+      sizeTranscript();
+      vi.spyOn(cloudConnection, 'connectionClock').mockReturnValue({ hello: { capabilities: [], dataEpoch: 'line' } } as never);
+      const input = { id: FIRST.id, text: FIRST.content, timestamp: 1, paused: true as const };
+      const item = { ...remote, status: 'failed' as const, reason: 'settingsNotSynced' as const, runId: 'r1', inputId: FIRST.id, queuedInputs: [input] };
+      call.mockImplementation(async method => method === 'tasks.queue' ? { ok: true } : serveConversation(method));
+      await openRemote(item, 'line');
+      expect(screen.getAllByText(FIRST.content)).toHaveLength(1);
+      expect(screen.getByText(getI18n().queueStrip.notStarted)).toBeVisible();
+      expect(screen.getByText(runFailureText('settingsNotSynced'))).toBeVisible();
+      expect(screen.queryByRole('button', { name: getI18n().chat.runRetry })).toBeNull();
+      await act(async () => fireEvent.click(screen.getByRole('button', { name: getI18n().queueStrip.resume })));
+      expect(call.mock.calls.filter(([method]) => method === 'tasks.queue')).toEqual([['tasks.queue', {
+        conversationId: item.id, clientRequestId: expect.any(String), change: { action: 'resume', inputIds: [FIRST.id] },
+      }]]);
+      act(() => useCloudTaskStore.getState().setConversations([{ ...remote, status: 'queued', queuePosition: 0 }], cloudConnection.getSnapshot(), [], 'line'));
+      expect(screen.queryByText(getI18n().queueStrip.notStarted)).toBeNull();
+      expect(screen.getAllByText(FIRST.content)).toHaveLength(1);
     });
 
     it('locks a cached queue until this connection reads what the other desktop finished', async () => {

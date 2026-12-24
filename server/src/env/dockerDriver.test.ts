@@ -133,7 +133,7 @@ function fixture(rejectAttach = false, agentPlaced = true, memory = 8) {
   });
   boundary.attach.mockImplementation(() => {
     events.push('attach');
-    const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), kill: vi.fn() });
+    const child = Object.assign(new EventEmitter(), { pid: 1, stdin: new PassThrough(), stdout: new PassThrough(), kill: vi.fn() });
     child.stdin.on('data', bytes => {
       for (const frame of decodeFrames(bytes).frames) {
         const op = JSON.parse(frame.payload.toString()).op;
@@ -960,7 +960,7 @@ it('removes a probe container when its attach handshake outlives the deadline', 
   const f = fixture();
   const abort = new AbortController();
   boundary.attach.mockImplementation(() => {
-    const child = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough(), kill: vi.fn() });
+    const child = Object.assign(new EventEmitter(), { pid: 1, stdin: new PassThrough(), stdout: new PassThrough(), kill: vi.fn() });
     child.stdin.once('data', () => abort.abort());
     return child;
   });

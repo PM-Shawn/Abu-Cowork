@@ -130,6 +130,16 @@ describe('QueuedMessagesStrip', () => {
     expect(resume).toHaveBeenCalledWith([item]);
   });
 
+  it('says that the cloud did not run the first waiting message, and why', () => {
+    const item = { id: 'q', text: 'private', timestamp: 1, paused: true };
+    const { rerender } = render(<QueuedMessagesStrip conversationId={CONV} localReadOnly onResumeCloud={vi.fn()} remote={[item]} failed failureReason="磁盘空间不足" />);
+    expect(screen.getByText('云端没有执行这条消息，队列已暂停')).toBeVisible();
+    expect(screen.getByText('磁盘空间不足')).toBeVisible();
+    rerender(<QueuedMessagesStrip conversationId={CONV} localReadOnly onResumeCloud={vi.fn()} remote={[item]} />);
+    expect(screen.getByText('当前回复已停止，队列已暂停')).toBeVisible();
+    expect(screen.queryByText('磁盘空间不足')).toBeNull();
+  });
+
   it('renders a pill per queued message', () => {
     enqueueUserInput(CONV, '数完说你好');
     enqueueUserInput(CONV, '再说声晚安');

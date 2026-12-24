@@ -259,6 +259,8 @@ export async function startAttempt(options: AttemptOptions): Promise<WorkerAttem
       case 'memory.epoch':
         return '0';
       case 'input.acceptSteering':
+      case 'ledger.writing':
+      case 'ledger.written':
         return { ok: true };
       case 'input.takeSteering':
         return { items: [] };

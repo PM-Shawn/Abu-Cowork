@@ -9,6 +9,7 @@ import { EgressProxy } from './egressProxy';
 import { attachEnvironment } from './frames';
 import { refreshSkills, verifySkills } from './skills';
 import { grantTaskFolder } from './taskFolders';
+import { markServiceError, markTemporary } from './temporaryErrors';
 
 export const envctlSocket = '/run/abu/envctl.sock';
 type Request = { op: string; [key: string]: unknown };
@@ -24,6 +25,7 @@ export class EnvctlFailure extends Error {
     super(message);
     this.name = 'EnvctlFailure';
     this.retryable = retryable;
+    if (retryable) markTemporary(this);
   }
 }
 
@@ -73,9 +75,13 @@ export async function envctlRequest(wire: Duplex, request: Request): Promise<Rep
   }
 }
 
+function connectEnvctl() {
+  return createConnection(envctlSocket).once('error', markServiceError);
+}
+
 async function action(request: Request, signal?: AbortSignal) {
   signal?.throwIfAborted();
-  const wire = createConnection(envctlSocket);
+  const wire = connectEnvctl();
   const onAbort = () => { wire.destroy(abortError(signal!)); };
   signal?.addEventListener('abort', onAbort, { once: true });
   try {
@@ -240,7 +246,7 @@ export class RunscDriver implements RuntimeEnvDriver {
   private async connect(envId: string, signal?: AbortSignal) {
     environmentId(envId);
     signal?.throwIfAborted();
-    const wire = createConnection(envctlSocket);
+    const wire = connectEnvctl();
     const onAbort = () => { wire.destroy(abortError(signal!)); };
     signal?.addEventListener('abort', onAbort, { once: true });
     const detach = () => { signal?.removeEventListener('abort', onAbort); };

@@ -264,6 +264,7 @@ it('accepts tasks.send with uploaded attachments and rejects invalid attachment 
   const uploads = createUploads(fixture.store, transfers, () => available);
   registerUploadMethods(router, uploads);
   registerTaskMethods(router, createTasks(fixture.store, () => ({
+    queueFollowUp: () => false,
     enqueue: (request: EnqueueRequest) => {
       enqueued.push(request);
       return 'run-1';
@@ -397,6 +398,7 @@ it('accepts tasks.send with published cloud folder attachments and rejects unpub
   const transfers = new TransferRegistry(fixture.clock, () => available);
   registerCloudFolderMethods(router, createCloudFolders(fixture.store, transfers, () => false));
   registerTaskMethods(router, createTasks(fixture.store, () => ({
+    queueFollowUp: () => false,
     enqueue: (request: EnqueueRequest) => {
       enqueued.push(request);
       return 'run-1';

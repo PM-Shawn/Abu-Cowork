@@ -224,12 +224,14 @@ function scheduleRetry(
   }
 }
 
-/** Consume only the retry that still matches the saved activation. */
-export function consumeGoalRetry(conversationId: string, goalId: string, attempt: number, at: number, now: number): boolean {
+/** Consume only the retry that still matches the saved activation. `notifies`: the round before it failed on the model service. */
+export function consumeGoalRetry(
+  conversationId: string, goalId: string, attempt: number, at: number, now: number, notifies = true,
+): boolean {
   const pending = getGoalActivation(conversationId, goalId)?.retry;
   if (!pending || pending.attempt !== attempt || pending.at !== at || at > now) return false;
   setGoalRetry(conversationId, goalId, undefined);
-  if (attempt > GOAL_RETRY_DELAYS_MS.length && markGoalRetryNotified(conversationId, goalId, at)) {
+  if (notifies && attempt > GOAL_RETRY_DELAYS_MS.length && markGoalRetryNotified(conversationId, goalId, at)) {
     getNotifier().notify({
       kind: 'retrying',
       conversationId,

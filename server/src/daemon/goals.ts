@@ -461,7 +461,7 @@ export class ServerGoals {
     if (!current?.armed || current.goalId !== expected.goalId || current.armedRevision !== expected.armedRevision
       || current.retry?.at !== expected.retry?.at || current.retry?.attempt !== expected.retry?.attempt
       || !this.inCloud(id) || this.host.isMoving(id) || this.host.hasActiveRun(id)) return;
-    const last = this.store.db.prepare(`SELECT goal_id,goal_revision,stop_at_step_boundary FROM runs
+    const last = this.store.db.prepare(`SELECT goal_id,goal_revision,stop_at_step_boundary,started_at FROM runs
       WHERE conversation_id=? AND compaction IS NULL ORDER BY rowid DESC LIMIT 1`).get(id);
     const stopped = Boolean(last?.stop_at_step_boundary && last.goal_id === current.goalId
       && (current.armedRevision === undefined || Number(last.goal_revision) >= current.armedRevision));
@@ -478,7 +478,9 @@ export class ServerGoals {
       this.held.add(id);
       return;
     }
-    if (current.retry && !consumeGoalRetry(id, current.goalId, current.retry.attempt, current.retry.at, this.store.now())) return;
+    // The notice says that the model service is unavailable, which a round that never started does not tell.
+    const started = last !== undefined && last.started_at !== null;
+    if (current.retry && !consumeGoalRetry(id, current.goalId, current.retry.attempt, current.retry.at, this.store.now(), started)) return;
     const round = prepareGoalRound(id);
     if (round) this.launcher.enqueue(round.request);
   }
@@ -507,6 +509,13 @@ export class ServerGoals {
     handleDispatchSettled(conversationId, result, {
       startedUnder, roundBaseline, retryPolicy: 'every15Min', hostManagesRetryTimer: true, scheduleRound,
     });
+  }
+
+  /** After `onRunSettled`, for a run that could not start: true when that paused the goal, for the person to resume. */
+  pauseUnstarted(conversationId: string): boolean {
+    const goal = readGoal(this.store, conversationId);
+    if (goal?.phase !== 'active' || readActivation(this.store, conversationId)?.armed) return false;
+    return pauseConversationGoal(conversationId, goalRef(goal)).ok;
   }
 
   /** `goals.continue`: the goal gets more rounds and starts again. */

@@ -661,9 +661,9 @@ export function startStorageMonitor(store: Store, events: EventLog, options: {
     // folder and creates no environment without it, so a folder missing here was removed
     // after the environment was created.
     const rows = store.db.prepare(`
-      SELECT r.id AS runId,r.started_at AS startedAt,c.id,c.workspace_kind,c.workspace_id FROM runs r
+      SELECT r.id AS runId,COALESCE(r.started_at,?) AS startedAt,c.id,c.workspace_kind,c.workspace_id FROM runs r
       JOIN conversations c ON c.id=r.conversation_id WHERE r.state='running' AND r.env_state='running' ORDER BY r.id
-    `).all() as (Conversation & { runId: string; startedAt: number })[];
+    `).all(store.now()) as (Conversation & { runId: string; startedAt: number })[];
     const samples: Sample[] = [];
     const kept = new Map<string, number>();
     const changing = new Map<string, number>();

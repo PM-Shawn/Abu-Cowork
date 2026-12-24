@@ -3,7 +3,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { setSetting } from '../store/settings';
 import { finishWork, openStore, recordWork, type Store } from '../store/store';
-import { defaultSlots, enqueue, firstFreshInQueue, queueHead, queuePositions, slotCount } from './queue';
+import { defaultSlots, dequeue, enqueue, firstFreshInQueue, queueHead, queuePositions, slotCount } from './queue';
 
 const GIB = 2 ** 30;
 const scratch = path.join(process.cwd(), '.agent');
@@ -57,6 +57,21 @@ describe('queue', () => {
     expect(queuePositions(db).map(({ runId, position }) => [runId, position])).toEqual([['r1', 0], ['r2', 1], ['r3', 2]]);
     db.db.prepare("DELETE FROM run_queue WHERE run_id = 'r1'").run();
     expect(queuePositions(db).map(({ runId, position }) => [runId, position])).toEqual([['r2', 0], ['r3', 1]]);
+  });
+
+  it('gives a run that could not start its place back', () => {
+    const db = open();
+    db.db.prepare("INSERT INTO conversations (id, title, location, status, created_at, updated_at) VALUES ('c', 't', 'cloud', 'idle', 0, 0)").run();
+    for (const id of ['r1', 'r2']) {
+      db.db.prepare("INSERT INTO runs (id, conversation_id, source, state) VALUES (?, 'c', 'user', 'queued')").run(id);
+      enqueue(db, id);
+    }
+    const place = dequeue(db, 'r1');
+    expect(place).toMatchObject({ at: 1_000 });
+    expect(queueHead(db)).toBe('r2');
+    enqueue(db, 'r1', place);
+    expect(queuePositions(db).map(({ runId }) => runId)).toEqual(['r1', 'r2']);
+    expect(dequeue(db, 'gone')).toBeUndefined();
   });
 
   it('skips unpublished runs in both scheduling queries without losing their positions', () => {

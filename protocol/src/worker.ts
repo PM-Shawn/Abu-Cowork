@@ -253,6 +253,9 @@ export const daemonMethods = {
   'browser.frame': { params: z.strictObject({ transferId: id, data: base64.max(24 * 1024 * 1024) }), result: ack },
   'input.takeSteering': { params: empty, result: z.strictObject({ items: z.array(handoffQueuedInput) }) },
   'input.acceptSteering': { params: z.strictObject({ ids: z.array(id).min(1) }), result: ack },
+  // The worker starts writing the conversation's files, and is done with it. A copy is read between two writes.
+  'ledger.writing': { params: empty, result: ack },
+  'ledger.written': { params: empty, result: ack },
   'state.load': { params: empty, result: z.strictObject({ revision: uint, state: jsonObject }).nullable() },
   'state.save': {
     params: z.strictObject({ expectedRevision: uint, state: jsonObject }),

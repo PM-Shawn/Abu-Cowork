@@ -25,6 +25,7 @@ import type { PermissionDuration } from '@/stores/permissionStore';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { format, getI18n, useI18n } from '@/i18n';
 import { readTranscript } from '@/core/cloud/serverTranscript';
+import { runFailureText } from '@/core/cloud/runFailure';
 import { followLiveOutput, mergeCloudMessages, supportsLiveOutput } from '@/core/cloud/liveOutput';
 import type { TranslationDict } from '@/i18n/types';
 import MessageGroup from './MessageGroup';
@@ -1692,7 +1693,10 @@ export default function ChatView({
 
   // Message projection for the list. Computed above the early returns below
   // so the hooks that depend on it stay unconditional (rules-of-hooks).
-  const visibleMessages = messages.filter(isShownMessage);
+  // A message that waits on the server shows above the composer, with the reason its run failed.
+  const waitingOnServer = new Set(matchingList ? cloudState.queuedInputs?.map(item => item.id) : undefined);
+  const waitingFailure = cloudState?.status === 'failed' && !!cloudState.inputId && waitingOnServer.has(cloudState.inputId);
+  const visibleMessages = messages.filter(message => isShownMessage(message) && !waitingOnServer.has(message.id));
   const failedSends = new Map<string, CloudSendState>();
   for (const item of Object.values(followUps ?? {})) {
     const input = item.followUp;
@@ -2514,6 +2518,8 @@ export default function ChatView({
           {!mirror && <QueuedMessagesStrip conversationId={activeConv.id} locked={sendingToCloud} localReadOnly={activeConvIsCloud || activeConv.readOnly}
             cloudOrigin={cloudOrigin}
             remote={matchingList ? cloudState.queuedInputs : undefined}
+            failed={waitingFailure}
+            failureReason={waitingFailure && cloudState?.reason ? runFailureText(cloudState.reason) : undefined}
             offline={!!cloudId && !queueReady}
             onChangeCloud={cloudId ? (inputId, action) => {
               if (!currentQueue() || !cloudOrigin || !cloudState?.queuedInputs?.some(item => item.id === inputId)) return;

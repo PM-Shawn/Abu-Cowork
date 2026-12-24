@@ -4,8 +4,9 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { Store } from '../store/store';
 import { testStore } from '../testing/fixtures';
 import {
-  acceptSteering, addInput, advance, continueQueue, conversationsWithQueue, endInput, findInput, grantInput, handInputs, holdAfter, holdOf, inputBody,
-  inputText, nextHold, nextInput, openInputs, resendInput, settleInputs, takeInput, takeSteering, type Hold, type HoldAction, type NewInput,
+  acceptSteering, addInput, advance, continueQueue, conversationsWithQueue, endInput, endRetryWait, findInput, finishStopped, grantInput, handInputs,
+  holdAfter, holdOf, inputBody, inputText, nextHold, nextInput, openInputs, prepareInput, resendInput, retryInput, retryWaits, returnPrepared,
+  settleInputs, stoppedInputs, takeInput, takeSteering, type Hold, type HoldAction, type NewInput,
 } from './inputs';
 
 let fixture: ReturnType<typeof testStore>;
@@ -24,10 +25,13 @@ const row = (messageId: string) => findInput(store, 'a', messageId)!;
 const order = () => openInputs(store, 'a').map(input => input.message_id);
 const none = () => new Set<string>();
 
-/** Starts a run of the input, as the queue does, and returns it as `settleInputs` takes it. */
+const failed = { stopped: false };
+
+/** Gives a run of the input its slot, as the queue does, and returns it as `settleInputs` takes it. */
 function run(messageId: string, source = 'handoff', runId = `run-${messageId}`) {
   takeInput(store, 'a', messageId, runId);
   store.db.prepare("INSERT INTO runs (id, conversation_id, source, state, input_id) VALUES (?, 'a', ?, 'running', ?)").run(runId, source, messageId);
+  prepareInput(store, runId);
   return { id: runId, conversation_id: 'a', source, input_id: messageId };
 }
 
@@ -102,12 +106,45 @@ describe('the queue', () => {
   });
 });
 
+describe('preparing a run', () => {
+  it('waits longer after each failure and gives up after the third wait', () => {
+    add('one');
+    run('one');
+    for (const [index, minutes] of [1, 5, 15].entries()) {
+      expect(retryInput(store, row('one'), 'Docker is away')).toBe(true);
+      expect(row('one')).toMatchObject({ state: 'queued', fact: 'never', prep_attempt: index + 1, prep_reason: 'Docker is away' });
+      expect(retryWaits(store)).toEqual([{ runId: 'run-one', conversationId: 'a', at: store.now() + minutes * 60_000 }]);
+      endRetryWait(store, 'run-one');
+      expect(retryWaits(store)).toEqual([]);
+      prepareInput(store, 'run-one');
+      expect(row('one').state).toBe('preparing');
+    }
+    expect(retryInput(store, row('one'), 'Docker is away')).toBe(false);
+    expect(row('one')).toMatchObject({ state: 'preparing', prep_attempt: 3 });
+  });
+
+  it('counts nothing when the slot is given back, and starts to count anew once a worker has the input', () => {
+    add('one');
+    run('one');
+    returnPrepared(store, 'run-one');
+    expect(row('one')).toMatchObject({ state: 'queued', prep_attempt: 0 });
+    expect(grantInput(store, 'run-one')).toBe(false);
+    prepareInput(store, 'run-one');
+    retryInput(store, row('one'), 'Docker is away');
+    prepareInput(store, 'run-one');
+    expect(grantInput(store, 'run-one')).toBe(true);
+    expect(row('one')).toMatchObject({ state: 'running', fact: 'mayHaveRun', prep_attempt: 0, prep_reason: null });
+    returnPrepared(store, 'run-one');
+    expect(row('one').state).toBe('running');
+  });
+});
+
 describe('the end of a run', () => {
   it('finishes the input the conversation has saved', () => {
     add('one');
     const ended = run('one');
     grantInput(store, 'run-one');
-    settleInputs(store, ended, () => new Set(['one']));
+    settleInputs(store, ended, failed, () => new Set(['one']));
     expect(row('one')).toMatchObject({ state: 'ended', fact: 'finished', body: null });
     expect(holdOf(store, 'a')).toBe('none');
   });
@@ -116,9 +153,9 @@ describe('the end of a run', () => {
     add('one');
     const ended = run('one');
     add('two');
-    grantInput(store, 'run-one');
-    grantInput(store, 'run-one');
-    settleInputs(store, ended, none);
+    expect(grantInput(store, 'run-one')).toBe(true);
+    expect(grantInput(store, 'run-one')).toBe(true);
+    settleInputs(store, ended, failed, none);
     expect(openInputs(store, 'a').map(({ message_id, state, fact, run_id }) => ({ message_id, state, fact, run_id }))).toEqual([
       { message_id: 'one', state: 'waiting', fact: 'mayHaveRun', run_id: 'run-one' }, { message_id: 'two', state: 'queued', fact: 'never', run_id: null },
     ]);
@@ -126,25 +163,56 @@ describe('the end of a run', () => {
     expect(nextInput(store, 'a')).toBeUndefined();
   });
 
-  it('puts one the worker never got back at its place and holds the queue', () => {
+  it.each(['handoff', 'user'])('has one of a %s run that never started wait for the person at its place, with the reason', (source) => {
+    add('one');
+    const ended = run('one', source);
+    add('two');
+    settleInputs(store, ended, { stopped: false, reason: 'No image' }, none);
+    expect(order()).toEqual(['one', 'two']);
+    expect(row('one')).toMatchObject({ state: 'waiting', fact: 'never', run_id: null, prep_attempt: 0, prep_reason: 'No image' });
+    expect(holdOf(store, 'a')).toBe('user');
+    continueQueue(store, 'a');
+    holdAfter(store, 'a', 'continue');
+    expect(nextInput(store, 'a')?.message_id).toBe('one');
+    expect(row('one').prep_reason).toBeNull();
+  });
+
+  it('puts one the person stopped before its run started back at its place', () => {
     add('one');
     const ended = run('one');
-    add('two');
-    settleInputs(store, ended, none);
-    expect(order()).toEqual(['one', 'two']);
+    settleInputs(store, ended, { stopped: true }, none);
     expect(row('one')).toMatchObject({ state: 'queued', fact: 'never', run_id: null });
-    expect(holdOf(store, 'a')).toBe('user');
+    expect(holdOf(store, 'a')).toBe('none');
+  });
+
+  it('keeps the messages a worker was given until the end of the stopped run has saved them', () => {
+    add('own');
+    const ended = run('own', 'user');
+    add('steer', { steerRunId: 'run-own' });
+    grantInput(store, 'run-own');
+    takeSteering(store, 'a', 'run-own');
+    acceptSteering(store, 'a', 'run-own', ['steer']);
+    settleInputs(store, ended, { stopped: true }, none);
+    expect(stoppedInputs(store, 'a', 'run-own').map(input => input.message_id)).toEqual(['own', 'steer']);
+    finishStopped(store, 'a', 'run-own');
+    expect(openInputs(store, 'a')).toEqual([]);
+    expect(row('steer')).toMatchObject({ state: 'ended', fact: 'finished', body: null });
+    expect(holdOf(store, 'a')).toBe('none');
   });
 
   it('ends a message that came with its own run and a hidden one, which the end of the run saves or drops', () => {
     add('own');
     const own = run('own', 'user');
-    settleInputs(store, own, none);
-    expect(row('own')).toMatchObject({ state: 'ended', fact: 'never' });
+    grantInput(store, 'run-own');
+    settleInputs(store, own, failed, none);
+    expect(row('own')).toMatchObject({ state: 'ended', fact: 'finished' });
+    add('occurrence', { source: 'schedule' });
+    settleInputs(store, run('occurrence', 'schedule'), failed, none);
+    expect(row('occurrence')).toMatchObject({ state: 'ended', fact: 'never' });
     add('hidden', { hidden: true, source: 'handoff' });
     const hidden = run('hidden');
     grantInput(store, 'run-hidden');
-    settleInputs(store, hidden, none);
+    settleInputs(store, hidden, failed, none);
     expect(row('hidden')).toMatchObject({ state: 'ended', fact: 'finished' });
     expect(holdOf(store, 'a')).toBe('none');
   });
@@ -158,7 +226,7 @@ describe('the end of a run', () => {
     expect(takeSteering(store, 'a', 'run-own')).toEqual([]);
     acceptSteering(store, 'a', 'run-own', ['saved', 'given']);
     expect(() => acceptSteering(store, 'a', 'run-own', ['saved'])).toThrow('Steering input is no longer available');
-    settleInputs(store, ended, () => new Set(['own', 'steer-saved']));
+    settleInputs(store, ended, failed, () => new Set(['own', 'steer-saved']));
     expect(openInputs(store, 'a').map(({ message_id, state, steer_run_id }) => [message_id, state, steer_run_id])).toEqual([
       ['given', 'waiting', null], ['taken', 'queued', null], ['later', 'queued', null],
     ]);

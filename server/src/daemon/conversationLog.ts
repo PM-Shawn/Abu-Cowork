@@ -45,6 +45,27 @@ function nextSeq({ db }: Pick<Store, 'db'>, conversationId: string): number {
   return seq;
 }
 
+/** The run's worker is about to write the conversation's files. */
+export function registerWrite(store: Pick<Store, 'db'>, conversationId: string, runId: string): void {
+  store.db.prepare(`INSERT INTO conversation_heads (conversation_id, seq, writing_run_id) VALUES (?, 0, ?)
+    ON CONFLICT(conversation_id) DO UPDATE SET writing_run_id = excluded.writing_run_id`).run(conversationId, runId);
+}
+
+/** The write is done, or its worker has gone in the middle of it: copies of the conversation are read again. */
+export function finishWrite({ db }: Pick<Store, 'db'>, conversationId: string): void {
+  if (!db.prepare('UPDATE conversation_heads SET writing_run_id = NULL WHERE conversation_id = ? AND writing_run_id IS NOT NULL')
+    .run(conversationId).changes) return;
+  db.prepare('UPDATE conversations SET content_revision = content_revision + 1 WHERE id = ?').run(conversationId);
+}
+
+/** The writes the previous daemon's workers left unfinished. */
+export function finishLeftWrites(store: Store): void {
+  store.transaction(() => {
+    const left = store.db.prepare('SELECT conversation_id FROM conversation_heads WHERE writing_run_id IS NOT NULL').all();
+    for (const row of left) finishWrite(store, String(row.conversation_id));
+  });
+}
+
 /** The command the request `requestId` of `deviceId` was recorded as. */
 export function recordedCommand(store: Store, deviceId: string, requestId: string): RecordedCommand | undefined {
   const row = store.db.prepare('SELECT conversation_id, seq, kind, digest, outcome FROM commands WHERE device_id = ? AND request_id = ?')

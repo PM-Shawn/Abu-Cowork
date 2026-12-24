@@ -1,0 +1,168 @@
+'use strict';
+
+/**
+ * The records of `src/core/cloud/operations.ts` in the transfer database (`uploadRecords.cjs`),
+ * and the one way their requests reach the server: the record is saved as sent, then the request
+ * is written. Each step is one transaction, and names the version of the record its caller read.
+ */
+const { createHash, randomUUID } = require('node:crypto');
+const { isDeepStrictEqual } = require('node:util');
+
+const TABLES = `
+  CREATE TABLE IF NOT EXISTS operations (
+    position INTEGER PRIMARY KEY, op_id TEXT NOT NULL UNIQUE, body TEXT NOT NULL
+  ) STRICT;
+  CREATE TABLE IF NOT EXISTS operation_packages (
+    op_id TEXT PRIMARY KEY, sha256 TEXT NOT NULL, content TEXT NOT NULL
+  ) STRICT;
+`;
+
+/** As the values are once written as JSON: a field without a value is no field. */
+const plain = value => JSON.parse(JSON.stringify(value));
+
+/**
+ * @param {import('node:sqlite').DatabaseSync} db
+ * @param {() => number} now
+ */
+function createOperations(db, now) {
+  const rules = require('../../src/core/cloud/operations.ts');
+  const { packageDigestSource } = require('../../protocol/src/index.ts');
+  /** Which window works on a record. A lease ends with its window, and with the application. */
+  const leases = new Map();
+
+  const list = () => db.prepare('SELECT body FROM operations ORDER BY position').all().map(row => rules.operation.parse(JSON.parse(row.body)));
+
+  function transaction(work) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = work();
+      db.exec('COMMIT');
+      return result;
+    } finally {
+      if (db.isTransaction) db.exec('ROLLBACK');
+    }
+  }
+
+  function save(op) {
+    const record = rules.operation.parse(plain(op));
+    db.prepare('UPDATE operations SET body = ? WHERE op_id = ?').run(JSON.stringify(record), record.opId);
+    return record;
+  }
+
+  function open(values, causeOpId) {
+    for (const value of values) {
+      const all = list();
+      const op = rules.openedOperation(value, (all.at(-1)?.position ?? 0) + 1, randomUUID());
+      rules.checkTarget(all, op);
+      const record = rules.operation.parse(plain({ ...op, causeOpId }));
+      db.prepare('INSERT INTO operations (position, op_id, body) VALUES (?, ?, ?)').run(record.position, record.opId, JSON.stringify(record));
+    }
+  }
+
+  /** Lets the server drop what `op` uploaded; the next upload of `op` waits for the answer. */
+  const release = op => open([rules.releaseOf(op, randomUUID())], op.opId);
+
+  /** One step of a record: `next` gives the record after it, or undefined when it takes none now. */
+  function step({ opId, version }, next) {
+    return transaction(() => {
+      const all = list();
+      const op = all.find(record => record.opId === opId);
+      if (op?.version !== version) return { done: false, record: op ?? null };
+      const record = next(op, all);
+      return record ? { done: true, record: save(record) } : { done: false, record: op };
+    });
+  }
+
+  const digest = content => createHash('sha256').update(packageDigestSource(content)).digest('hex');
+
+  const actions = {
+    'operations.list': () => list(),
+    'operations.get': ({ opId }) => list().find(op => op.opId === opId) ?? null,
+    'operations.open': ({ operations }) => transaction(() => {
+      open(operations);
+      return list().filter(op => operations.some(({ opId }) => opId === op.opId));
+    }),
+    'operations.lease': ({ opId }, sender) => {
+      const holder = leases.get(opId);
+      if (holder && holder !== sender && !holder.isDestroyed()) return false;
+      if (!list().some(op => op.opId === opId)) return false;
+      leases.set(opId, sender);
+      return true;
+    },
+    // A record being taken back goes by the answer of its revoke, whatever arrives for its own request.
+    'operations.advance': ({ change, ...at }) => step(at, (op, all) => (rules.revokeOf(all, op) ? undefined : rules.changedOperation(op, change))),
+    'operations.uploadBegun': ({ uploadId, ...at }) => step(at, op => rules.begunUpload(op, uploadId)),
+    'operations.newUpload': at => step(at, (op, all) => {
+      if (rules.revokeOf(all, op)) return undefined;
+      if (op.upload?.key !== undefined && op.publishedAt !== undefined) release(op);
+      return rules.renewedUpload(op, randomUUID());
+    }),
+    'operations.packed': ({ params, package: value, ...at }) => step(at, (op, all) => {
+      if (rules.revokeOf(all, op)) return undefined;
+      const { record, content } = rules.packedOperation(op, params, value);
+      const sha256 = digest(content);
+      if (sha256 !== record.params.packageSha256.toLowerCase()) throw new Error('The package differs from its digest');
+      db.prepare('INSERT INTO operation_packages (op_id, sha256, content) VALUES (?, ?, ?)').run(op.opId, sha256, JSON.stringify(content));
+      return record;
+    }),
+    'operations.package': ({ opId }) => {
+      const row = db.prepare('SELECT sha256, content FROM operation_packages WHERE op_id = ?').get(opId);
+      if (!row) return null;
+      const content = JSON.parse(row.content);
+      if (digest(content) !== row.sha256) throw new Error('The saved package differs from its digest');
+      return content;
+    },
+    'operations.finish': ({ opId, version, open: following }) => transaction(() => {
+      const all = list();
+      const op = all.find(record => record.opId === opId);
+      const end = op?.version === version ? rules.endedWith(all, op) : undefined;
+      if (!end) return { done: false, record: op ?? null };
+      for (const record of end.ended) {
+        db.prepare('DELETE FROM operations WHERE op_id = ?').run(record.opId);
+        db.prepare('DELETE FROM operation_packages WHERE op_id = ?').run(record.opId);
+        leases.delete(record.opId);
+      }
+      for (const record of end.left) release(record);
+      if (following) open(following);
+      return { done: true, record: null };
+    }),
+  };
+
+  return {
+    dispatch(action, request, sender) {
+      if (!Object.hasOwn(actions, action)) throw new Error('Cloud: unsupported action');
+      return actions[action](rules.operationRequests[action].parse(request), sender);
+    },
+
+    /**
+     * Saves the record as sent when `message` is a request it may write to this connection now.
+     * `server` and `reads` tell which data the connection reaches. The caller writes the request
+     * only on `sent`, at once.
+     */
+    markSent({ opId, version, linkId }, message, { sender, server, reads }) {
+      return transaction(() => {
+        const all = list();
+        const op = all.find(record => record.opId === opId);
+        const not = reason => ({ sent: false, record: op ?? null, reason });
+        if (!op || op.version !== version) return not('changed');
+        if (leases.get(opId) !== sender) return not('notHeld');
+        const dataEpoch = reads.dataEpoch(linkId);
+        if (dataEpoch !== message.dataEpoch || !rules.sameLine(op.line, { serverId: server.serverId, deviceId: server.deviceId, dataEpoch })) {
+          return not('otherLine');
+        }
+        if (rules.nextOperation(all, op.subject)?.opId !== opId) return not('notNext');
+        const event = rules.requestEvent(all, op, message.method);
+        if (!event) return not('notAllowed');
+        const { sent, kept } = rules.comparable(op, message.method, message.params);
+        if (!isDeepStrictEqual(plain(sent), plain(kept))) return not('otherRequest');
+        // What the person took back is what this connection showed; an answer lost since is asked for again as it was.
+        if (op.kind === 'reclaim' && op.askedAt === undefined && !isDeepStrictEqual(reads.version(linkId, op.subject), op.params.version)) {
+          return not('notRead');
+        }
+        return { sent: true, record: save(rules.writtenOperation(op, event, now())) };
+      });
+    },
+  };
+}
+
+module.exports = { createOperations, TABLES };

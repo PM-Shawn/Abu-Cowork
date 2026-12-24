@@ -1,0 +1,377 @@
+import { createHash } from 'node:crypto';
+import * as fs from 'node:fs/promises';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { attachmentsDigestSource, packageDigestSource, type ConversationNow } from '../../protocol/src/index.ts';
+import type { Operation, OperationChange, SendResult, StepResult } from '../../src/core/cloud/operations';
+import { LINE, newOperation, nowOf, PACKAGE, uuid } from '../../src/test/cloudOperations';
+import { createCloudHost } from './linkHost.cjs';
+
+const scratch = path.join(process.cwd(), '.agent', 'cloud-operation-tests');
+const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
+const SHA = 'a'.repeat(64);
+const FILES = [{ path: 'notes.txt', kind: 'file', size: 5, sha256: SHA, mtime: 1, executable: false, chunks: [SHA] }];
+
+/** One connection of the computer: what was written to it, and what it reads next. */
+function connection() {
+  const written: { id: number; method: string; params: Record<string, unknown> }[] = [];
+  const answers: Buffer[] = [];
+  let broken = false;
+  return {
+    written,
+    answers,
+    /** From now on nothing reaches the server. */
+    fail: () => { broken = true; },
+    link: {
+      openBi: async () => ({
+        write: async (bytes: Buffer) => {
+          if (broken) throw new Error('ConnectionLost');
+          written.push(JSON.parse(bytes.toString('utf8')));
+        },
+        read: async () => answers.shift() ?? null,
+        finish: async () => {},
+      }),
+      closed: async () => null,
+      close: () => {},
+    },
+  };
+}
+
+type Connection = ReturnType<typeof connection>;
+type Window = { isDestroyed(): boolean };
+
+/** The main process of a paired computer, over connections of the test's own. */
+function computer(dataDir: string) {
+  let next: Connection;
+  const native = { LinkEndpoint: { bind: async () => ({ connect: async () => next.link, close: async () => {} }) } };
+  const host = createCloudHost({ dataDir, native, appVersion: '1.0.0', secrets: { get: () => Buffer.alloc(32).toString('base64') } } as never);
+  const window: Window = { isDestroyed: () => false };
+  const act = <T,>(action: string, request: object = {}, sender: Window = window) => host.dispatch(action, request, sender) as Promise<T>;
+  const lineOf = (id: number, method: string, params: object, dataEpoch?: string) =>
+    `${JSON.stringify({ jsonrpc: '2.0', id, method, ...(dataEpoch && { dataEpoch }), params })}\n`;
+  return {
+    host, window, act,
+    async connect(dataEpoch = LINE.dataEpoch) {
+      next = connection();
+      const mine = next;
+      const linkId = await act<number>('link.open', { serverId: LINE.serverId });
+      await act('link.send', { linkId, line: lineOf(1, 'session.hello', {
+        deviceId: LINE.deviceId, appVersion: '1.0.0', protocolVersion: 1, minServerProtocol: 1, platform: 'darwin', capabilities: [],
+      }) });
+      const hear = async (id: number, result: object) => {
+        mine.answers.push(Buffer.from(`${JSON.stringify({ jsonrpc: '2.0', id, result })}\n`));
+        return act('link.read', { linkId });
+      };
+      await hear(1, { serverId: LINE.serverId, serverVersion: '1.0.0', protocolVersion: 1, minClientProtocol: 1, capabilities: [], serverTime: 1, dataEpoch });
+      mine.written.length = 0;
+      return {
+        ...mine, linkId,
+        /** Reads the conversation as the server has it at `now`, in `parts` parts. */
+        async read(conversationId: string, now: ConversationNow, parts = 1) {
+          for (let part = 0; part < parts; part += 1) {
+            const id = 50 + part;
+            await act('link.send', { linkId, line: lineOf(id, 'conversations.snapshot', part === 0
+              ? { conversationId, offset: 0 } : { conversationId, snapshotId: 'snapshot', offset: part }, dataEpoch) });
+            await hear(id, { snapshotId: 'snapshot', data: 'YWJj', nextOffset: part === parts - 1 ? null : part + 1,
+              now: part === 0 ? now : { ...now, contentRevision: now.contentRevision + 1 } });
+          }
+          mine.written.length = 0;
+        },
+        send: (op: Operation, method = op.method, params: object = op.params, more: { sender?: Window; dataEpoch?: string } = {}) =>
+          act<SendResult>('operations.send', { opId: op.opId, version: op.version, linkId, line: lineOf(7, method, params, more.dataEpoch ?? dataEpoch) }, more.sender),
+      };
+    },
+    async open(...operations: ReturnType<typeof newOperation>[]) {
+      const records = await act<Operation[]>('operations.open', { operations });
+      for (const { opId } of records) expect(await act('operations.lease', { opId })).toBe(true);
+      return records;
+    },
+    get: (opId: string) => act<Operation | null>('operations.get', { opId }),
+    list: () => act<Operation[]>('operations.list'),
+    advance: (op: Operation, change: OperationChange) => act<StepResult>('operations.advance', { opId: op.opId, version: op.version, change }),
+    finish: (op: Operation, open?: ReturnType<typeof newOperation>[]) => act<StepResult>('operations.finish', { opId: op.opId, version: op.version, ...(open && { open }) }),
+  };
+}
+
+const sent = (result: SendResult): Operation => {
+  expect(result).toMatchObject({ sent: true });
+  return result.record!;
+};
+const done = ({ done: ok, record }: StepResult): Operation => {
+  expect(ok).toBe(true);
+  return record!;
+};
+const accepted = (more: object = {}): OperationChange => ({ event: 'conclude', outcome: { accepted: true, answer: {}, now: nowOf(), ...more } });
+
+describe('what this computer asks of the server', () => {
+  let dataDir: string;
+  let main: ReturnType<typeof computer>;
+
+  beforeEach(async () => {
+    await fs.mkdir(scratch, { recursive: true });
+    dataDir = await fs.mkdtemp(path.join(scratch, 'host-'));
+    await fs.writeFile(path.join(dataDir, 'server.json'), JSON.stringify({
+      deviceId: LINE.deviceId, serverId: LINE.serverId, serverName: 'Office', serverEndpointId: 'endpoint',
+    }));
+    main = computer(dataDir);
+  });
+
+  afterEach(async () => {
+    await main.host.dispose();
+    await fs.rm(dataDir, { recursive: true, force: true });
+  });
+
+  const restart = async () => {
+    await main.host.dispose();
+    main = computer(dataDir);
+  };
+
+  describe('writing a request out', () => {
+    it('saves the record as sent and writes the request, and does both again for the same record', async () => {
+      const [op] = await main.open(newOperation('stopTask', 1));
+      const link = await main.connect();
+      const first = sent(await link.send(op));
+      expect(first).toMatchObject({ state: 'asked', version: 2, askedAt: expect.any(Number) });
+      expect(await main.get(op.opId)).toEqual(first);
+      const again = sent(await link.send(first));
+      expect(again).toEqual({ ...first, version: 3 });
+      expect(link.written.map(({ method, params }) => [method, params])).toEqual([['tasks.stop', op.params], ['tasks.stop', op.params]]);
+    });
+
+    it('writes nothing for a record changed since it was read, another request, or another line', async () => {
+      const [op] = await main.open(newOperation('stopTask', 1));
+      const link = await main.connect();
+      const refused = async (result: Promise<SendResult>, reason: string) => {
+        expect(await result).toEqual({ sent: false, record: op, reason });
+        expect(link.written).toEqual([]);
+        expect(await main.get(op.opId)).toEqual(op);
+      };
+      await refused(link.send({ ...op, version: 2 }), 'changed');
+      await refused(link.send(op, 'tasks.stop', { ...op.params, seen: 'P' }), 'otherRequest');
+      await refused(link.send(op, 'tasks.stop', { ...op.params, clientRequestId: uuid(9) }), 'otherRequest');
+      await refused(link.send(op, 'goals.pause', { conversationId: 'notes', goalId: 'goal', clientRequestId: uuid(1) }), 'notAllowed');
+      await refused(link.send(op, 'tasks.stop', op.params, { dataEpoch: 'data-2' }), 'otherLine');
+      await refused(link.send(op, 'tasks.stop', op.params, { sender: { isDestroyed: () => false } }), 'notHeld');
+      expect(await link.send({ ...op, opId: uuid(999) })).toEqual({ sent: false, record: null, reason: 'changed' });
+      sent(await link.send(op));
+    });
+
+    it('writes nothing to a server that holds other data, for another pairing, or on a closed connection', async () => {
+      const [op, paired] = await main.open(newOperation('stopTask', 1),
+        newOperation('stopTask', 2, { conversation: 'other', line: { ...LINE, deviceId: 'paired-before' } }));
+      const restored = await main.connect('data-2');
+      expect(await restored.send(op)).toMatchObject({ sent: false, reason: 'otherLine' });
+      const link = await main.connect();
+      expect(await link.send(paired)).toMatchObject({ sent: false, reason: 'otherLine' });
+      await main.act('link.close', { linkId: link.linkId });
+      await expect(link.send(op)).rejects.toMatchObject({ code: 'closed' });
+      expect([...restored.written, ...link.written]).toEqual([]);
+      expect(await main.list()).toEqual([op, paired]);
+    });
+
+    it('keeps the record as sent when the connection ends under the request', async () => {
+      const [op] = await main.open(newOperation('stopTask', 1));
+      const link = await main.connect();
+      link.fail();
+      await expect(link.send(op)).rejects.toMatchObject({ code: 'closed' });
+      expect(await main.get(op.opId)).toMatchObject({ state: 'asked', version: 2, askedAt: expect.any(Number) });
+    });
+
+    it('takes a conversation back only in the version this connection has read to its end', async () => {
+      const [op] = await main.open(newOperation('reclaim', 1));
+      let link = await main.connect();
+      expect(await link.send(op)).toMatchObject({ sent: false, reason: 'notRead' });
+      await link.read('other', nowOf());
+      await link.read('notes', nowOf({ contentRevision: 22 }));
+      expect(await link.send(op)).toMatchObject({ sent: false, reason: 'notRead' });
+      await link.read('notes', nowOf(), 3);
+      const asked = sent(await link.send(op));
+      // The answer was lost: the same request goes out on the next connection.
+      link = await main.connect();
+      sent(await link.send(asked));
+    });
+  });
+
+  it('drives the records of each conversation on their own, one after the other (RV8-4)', async () => {
+    const [first, second, other] = await main.open(newOperation('stopTask', 1), newOperation('deleteConversation', 2),
+      newOperation('stopTask', 3, { conversation: 'other' }));
+    const link = await main.connect();
+    expect(await link.send(second)).toMatchObject({ sent: false, reason: 'notNext' });
+    sent(await link.send(other));
+    const asked = sent(await link.send(first));
+    expect(await link.send(second)).toMatchObject({ sent: false, reason: 'notNext' });
+    const concluded = done(await main.advance(asked, accepted()));
+    expect(await link.send(second)).toMatchObject({ sent: false, reason: 'notNext' });
+    done(await main.finish(concluded));
+    sent(await link.send(second));
+    expect(link.written.map(({ params }) => params.conversationId ?? params.id)).toEqual(['other', 'notes', 'notes']);
+  });
+
+  it('has an answer it saved again after a restart, and works on it only under a new lease (R8M-2)', async () => {
+    const [op] = await main.open(newOperation('stopTask', 1));
+    let link = await main.connect();
+    const asked = sent(await link.send(op));
+    const concluded = done(await main.advance(asked, accepted({ answer: { ok: true } })));
+    await restart();
+    expect(await main.get(op.opId)).toEqual(concluded);
+    link = await main.connect();
+    const [next] = await main.act<Operation[]>('operations.open', { operations: [newOperation('stopTask', 2, { conversation: 'other' })] });
+    expect(await link.send(next)).toMatchObject({ sent: false, reason: 'notHeld' });
+    expect(done(await main.finish(concluded))).toBeNull();
+    expect(await main.list()).toEqual([next]);
+  });
+
+  it('gives a record to one window at a time, until that window has gone', async () => {
+    const [op] = await main.open(newOperation('stopTask', 1));
+    const other: Window = { isDestroyed: () => false };
+    expect(await main.act('operations.lease', { opId: op.opId }, other)).toBe(false);
+    main.window.isDestroyed = () => true;
+    expect(await main.act('operations.lease', { opId: op.opId }, other)).toBe(true);
+    const link = await main.connect();
+    expect(await link.send(op)).toMatchObject({ sent: false, reason: 'notHeld' });
+    sent(await link.send(op, op.method, op.params, { sender: other }));
+    expect(await main.act('operations.lease', { opId: uuid(999) })).toBe(false);
+  });
+
+  it('opens a group of records together or not at all', async () => {
+    const good = newOperation('stopTask', 1);
+    await expect(main.act('operations.open', { operations: [good, { ...good, opId: uuid(5), method: 'tasks.send' }] })).rejects.toThrow('does not ask for');
+    await expect(main.act('operations.open', { operations: [good, good] })).rejects.toThrow('UNIQUE');
+    expect(await main.list()).toEqual([]);
+  });
+
+  describe('files of a request', () => {
+    const KEY = uuid(50);
+    const begin = (key: string, more: object = {}) => ({ files: FILES, clientRequestId: key, ...more });
+
+    it('uploads the folder of a task first, and names the upload in the request', async () => {
+      const [op] = await main.open(newOperation('createTask', 1, { upload: { key: KEY } }));
+      const link = await main.connect();
+      const workspace = op.params.workspace as object;
+      expect(await link.send(op, op.method, { ...op.params, workspace: { ...workspace, uploadId: 'upload-1' } })).toMatchObject({ reason: 'notAllowed' });
+      expect(await link.send(op, 'uploads.begin', begin(uuid(51)))).toMatchObject({ reason: 'otherRequest' });
+      const uploading = sent(await link.send(op, 'uploads.begin', begin(KEY)));
+      expect(uploading).toMatchObject({ state: 'uploading', publishedAt: expect.any(Number) });
+      expect(uploading.askedAt).toBeUndefined();
+      const begun = done(await main.act('operations.uploadBegun', { opId: op.opId, version: uploading.version, uploadId: 'upload-1' }));
+      const ready = done(await main.advance(begun, { event: 'uploadDone' }));
+      expect(await link.send(ready, op.method, { ...op.params, workspace: { ...workspace, uploadId: 'upload-2' } })).toMatchObject({ reason: 'otherRequest' });
+      sent(await link.send(ready, op.method, { ...op.params, workspace: { ...workspace, uploadId: 'upload-1' } }));
+    });
+
+    it('uploads again under another request once the server has answered the release of the lost upload', async () => {
+      const [op] = await main.open(newOperation('createTask', 1, { upload: { key: KEY } }));
+      const link = await main.connect();
+      const uploading = sent(await link.send(op, 'uploads.begin', begin(KEY)));
+      const renewed = done(await main.act('operations.newUpload', { opId: op.opId, version: uploading.version }));
+      expect(renewed).toMatchObject({ state: 'prepared', publishedAt: uploading.publishedAt, upload: { done: false } });
+      const key = renewed.upload!.key!;
+      expect(key).not.toBe(KEY);
+      const release = (await main.list()).find(({ kind }) => kind === 'releaseUpload')!;
+      expect(release).toMatchObject({ causeOpId: op.opId, params: { beginRequestId: KEY } });
+      expect(await link.send(renewed, 'uploads.begin', begin(key))).toMatchObject({ reason: 'notAllowed' });
+      expect(await main.act('operations.lease', { opId: release.opId })).toBe(true);
+      const released = sent(await link.send(release));
+      await main.finish(done(await main.advance(released, { event: 'conclude', outcome: { accepted: true, answer: { state: 'released' } } })));
+      sent(await link.send(renewed, 'uploads.begin', begin(key)));
+    });
+
+    it('takes back a follow-up whose files find no space, and lets the server drop them (RV8-11)', async () => {
+      const [op, waiting] = await main.open(newOperation('followUp', 1, { upload: { key: KEY } }), newOperation('stopTask', 3));
+      const link = await main.connect();
+      const uploading = sent(await link.send(op, 'uploads.begin', begin(KEY, { conversationId: 'notes' })));
+      done(await main.advance(uploading, { event: 'uploadBlocked', problem: 'noSpace' }));
+      const [revoke] = await main.open(newOperation('revoke', 2, { targetOpId: op.opId, then: 'return' }));
+      const asked = sent(await link.send(revoke));
+      const answer = done(await main.advance(asked, accepted({ answer: { input: 'neverReceived' } })));
+      done(await main.finish(answer));
+      expect(await main.list()).toMatchObject([{ opId: waiting.opId }, { kind: 'releaseUpload', params: { beginRequestId: KEY }, causeOpId: op.opId }]);
+      sent(await link.send(waiting));
+    });
+
+    it('puts the files of a message into the cloud folder for that message only', async () => {
+      const [op] = await main.open(newOperation('followUp', 1, { upload: {} }));
+      const link = await main.connect();
+      const file = { folderId: 'folder', path: '.abu-attachments/P/notes.txt', size: 5, sha256: SHA, mtime: 1, executable: false, clientRequestId: uuid(60) };
+      expect(await link.send(op, 'uploads.begin', begin(KEY, { conversationId: 'notes' }))).toMatchObject({ reason: 'notAllowed' });
+      expect(await link.send(op, 'cloudFolders.files.put', { ...file, conversationId: 'notes', messageId: 'Q' })).toMatchObject({ reason: 'otherRequest' });
+      const putting = sent(await link.send(op, 'cloudFolders.files.put', { ...file, conversationId: 'notes', messageId: 'P' }));
+      sent(await link.send(done(await main.advance(putting, { event: 'uploadDone' }))));
+    });
+  });
+
+  describe('a record being taken back', () => {
+    it('leaves the end of the record to the revoke, whatever arrives for the record', async () => {
+      const [op] = await main.open(newOperation('followUp', 1));
+      const link = await main.connect();
+      const asked = sent(await link.send(op));
+      const [revoke] = await main.open(newOperation('revoke', 2, { targetOpId: op.opId, then: 'return' }));
+      expect(await main.advance(asked, accepted())).toEqual({ done: false, record: asked });
+      expect(await link.send(asked)).toMatchObject({ sent: false, reason: 'notNext' });
+      expect(await main.finish(revoke)).toEqual({ done: false, record: revoke });
+      const answered = done(await main.advance(sent(await link.send(revoke)), accepted({ answer: { input: 'withdrawn' } })));
+      expect(await main.finish(asked)).toEqual({ done: false, record: asked });
+      await main.finish(answered);
+      expect(await main.list()).toEqual([]);
+    });
+
+    it('ends without a request when the record never left, together with what follows it', async () => {
+      const [op] = await main.open(newOperation('followUp', 1));
+      const [revoke] = await main.open(newOperation('revoke', 2, { targetOpId: op.opId, then: 'replace' }));
+      const link = await main.connect();
+      expect(await link.send(revoke)).toMatchObject({ sent: false, reason: 'notAllowed' });
+      expect(await main.finish(revoke, [newOperation('followUp', 3)])).toEqual({ done: true, record: null });
+      expect(await main.list()).toMatchObject([{ opId: uuid(103), state: 'prepared' }]);
+      expect(link.written).toEqual([]);
+    });
+  });
+
+  describe('a move to the cloud', () => {
+    const params = {
+      conversationId: 'notes', clientRequestId: uuid(1), locationRevision: 2, packageSha256: sha256(packageDigestSource(PACKAGE)),
+      origin: { deviceId: LINE.deviceId, path: '/workspace' },
+    };
+    const pack = (op: Operation, more: object = {}, content: object = PACKAGE) =>
+      main.act<StepResult>('operations.packed', { opId: op.opId, version: op.version, params: { ...params, ...more }, package: content });
+
+    it('sends the package it saved, also after a restart', async () => {
+      const [op] = await main.open(newOperation('toCloud', 1));
+      let link = await main.connect();
+      expect(await link.send(op, op.method, { ...params, package: PACKAGE })).toMatchObject({ reason: 'notAllowed' });
+      const packed = done(await pack(op));
+      expect(packed).toMatchObject({ state: 'packed', params });
+      await restart();
+      const content = await main.act<object>('operations.package', { opId: op.opId });
+      expect(content).toEqual(PACKAGE);
+      expect(await main.act('operations.lease', { opId: op.opId })).toBe(true);
+      link = await main.connect();
+      const other = sha256(attachmentsDigestSource([]));
+      expect(await link.send(packed, op.method, { ...params, packageSha256: other, package: content })).toMatchObject({ reason: 'otherRequest' });
+      const asked = sent(await link.send(packed, op.method, { ...params, package: content }));
+      await main.finish(done(await main.advance(asked, accepted())));
+      expect(await main.act('operations.package', { opId: op.opId })).toBeNull();
+    });
+
+    it('saves no package of another request or with another digest', async () => {
+      const [op] = await main.open(newOperation('toCloud', 1));
+      await expect(pack(op, { clientRequestId: uuid(9) })).rejects.toThrow('another request');
+      await expect(pack(op, {}, { ...PACKAGE, permissionMode: 'smart' })).rejects.toThrow('differs from its digest');
+      expect(await main.get(op.opId)).toEqual(op);
+      expect(await main.act('operations.package', { opId: op.opId })).toBeNull();
+    });
+  });
+
+  it('installs the package of a move to this computer before it completes the move', async () => {
+    const [op] = await main.open(newOperation('toDevice', 1));
+    const link = await main.connect();
+    const completion = (packageVersion: number) => ({
+      conversationId: 'notes', requestId: uuid(1), packageVersion, clientRequestId: op.moveBack!.completeRequestId,
+    });
+    expect(await link.send(op, 'handoff.toDevice.complete', completion(4))).toMatchObject({ reason: 'notAllowed' });
+    const receiving = done(await main.advance(sent(await link.send(op)), { event: 'moveAccepted' }));
+    const received = done(await main.advance(receiving, { event: 'packageSaved', handoffId: uuid(1), packageVersion: 4 }));
+    expect(await link.send(received, 'handoff.toDevice.complete', completion(3))).toMatchObject({ reason: 'otherRequest' });
+    const completing = sent(await link.send(received, 'handoff.toDevice.complete', completion(4)));
+    done(await main.finish(done(await main.advance(completing, accepted()))));
+  });
+});

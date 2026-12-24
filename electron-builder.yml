@@ -59,6 +59,7 @@ files:
   - "link-native/index.cjs"
   - "link-native/*.node"
   - "src/core/cloud/attachments.ts"
+  - "src/core/cloud/operations.ts"
   - "src/core/cloud/pairing.ts"
   - "src/core/cloud/uploadExclusions.ts"
   - "src/core/cloud/uploadRecords.ts"

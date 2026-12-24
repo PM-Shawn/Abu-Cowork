@@ -1,0 +1,181 @@
+import { describe, expect, it } from 'vitest';
+import { methods } from '../../../protocol/src/index.ts';
+import { CASES } from '../../../protocol/src/model/cases.ts';
+import { MODEL, runSequence } from '../../../protocol/src/model/runner.ts';
+import { DEVICES, type Op, type World } from '../../../protocol/src/model/types.ts';
+import { newOperation, nowOf, uuid } from '../../test/cloudOperations';
+import {
+  changedOperation, checkTarget, endedWith, GOVERNED_METHODS, movedOn, nextOperation, OPERATION_KINDS, openedOperation, requestEvent,
+  writtenOperation, type NewOperation, type Operation, type OperationEvent, type OperationKind,
+} from './operations';
+
+const opened = (value: NewOperation, position = 1) => openedOperation(value, position, uuid(900 + position));
+const KINDS = Object.keys(OPERATION_KINDS) as OperationKind[];
+const TARGET_OF: Partial<Record<string, OperationKind>> = { resendInterrupted: 'decideInput', dropInterrupted: 'decideInput' };
+/** The kinds of the model whose records are of this computer alone. */
+const ELSEWHERE = ['localRun', 'backupSaved'];
+
+/** Runs every named case of the model, with a look at the world before and after each step of it. */
+function eachStep(look: (before: World, after: World, action: { t: string }) => void): void {
+  const api: typeof MODEL = { ...MODEL, step: (world, action) => {
+    const after = MODEL.step(world, action);
+    if (after) look(world, after, action);
+    return after;
+  } };
+  for (const named of CASES) runSequence(named, api);
+}
+
+describe('the steps of a record', () => {
+  it('has every change of state the model goes through', { timeout: 120_000 }, () => {
+    const seen = new Set<string>();
+    eachStep((before, after) => {
+      for (const device of DEVICES) {
+        const earlier = new Map(before.devices[device].ops.map(op => [op.id, op]));
+        for (const op of after.devices[device].ops) {
+          const from = earlier.get(op.id);
+          if (from && !op.closed && from.state !== op.state && !ELSEWHERE.includes(op.kind)) seen.add(`${op.kind} ${from.state} ${op.state}`);
+        }
+      }
+    });
+    const has = (kind: OperationKind, from: string, to: string) => OPERATION_KINDS[kind].changes.some(([, a, b]) => a === from && b === to);
+    const missing = [...seen].filter(change => {
+      const [name, from, to] = change.split(' ');
+      const kind = TARGET_OF[name] ?? name as OperationKind;
+      // The model saves the package and asks, and keeps a refusal and shows it, in one step each.
+      const between = { 'toCloud prepared asked': 'packed', 'followUp asked refused': 'concluded' }[change];
+      return between ? !has(kind, from, between) || !has(kind, between, to) : !has(kind, from, to);
+    });
+    // The model calls it `uploading` while the files of a message to put back in the composer are fetched
+    // from the server. That only reads, and the record waits in `prepared` for it.
+    const fetching = ['revoke', 'dropInterrupted'].flatMap(kind => [`${kind} prepared uploading`, `${kind} uploading prepared`]);
+    expect(missing.sort()).toEqual(fetching.sort());
+    expect(seen.size).toBeGreaterThan(10);
+  });
+
+  it('goes on with the record the model sends for', { timeout: 120_000 }, () => {
+    let compared = 0;
+    eachStep((before, after, action) => {
+      if (action.t !== 'drive' || after.requests.length <= before.requests.length) return;
+      const { from, opId } = after.requests.at(-1)!;
+      const ops = before.devices[from].ops.filter(op => !op.closed && op.kind !== 'releaseUpload' && !ELSEWHERE.includes(op.kind));
+      const sending = ops.find(op => op.id === opId);
+      if (!sending) return;
+      const records = ops.map((op: Op) => ({ opId: op.id, subject: op.conversationId, targetOpId: op.targetOp ?? undefined }) as Operation);
+      expect(nextOperation(records, sending.conversationId)?.opId).toBe(opId);
+      compared += 1;
+    });
+    expect(compared).toBeGreaterThan(100);
+  });
+
+  it.each(KINDS)('takes the steps of %s and no other', kind => {
+    const { changes } = OPERATION_KINDS[kind];
+    const states = new Set(changes.flatMap(([, from, to]) => [from, to]));
+    const events = new Set(KINDS.flatMap(name => OPERATION_KINDS[name].changes.map(([event]) => event as OperationEvent)));
+    const base = opened(newOperation(kind, 1, kind === 'createTask' ? { upload: { key: uuid(50) } } : {}));
+    expect(states).toContain(base.state);
+    for (const state of states) {
+      for (const event of events) {
+        for (const packed of [false, true]) {
+          const op: Operation = { ...base, state, params: { ...base.params, ...(packed && { packageSha256: 'a'.repeat(64) }) } };
+          const allowed = changes.filter(([name, from]) => name === event && from === state).map(([, , to]) => to);
+          if (allowed.length === 0) expect(() => movedOn(op, event)).toThrow(`in ${state} takes no ${event}`);
+          else {
+            const to = allowed.length === 1 ? allowed[0] : packed ? 'packed' : 'prepared';
+            expect(movedOn(op, event)).toEqual({ ...op, state: to, version: 2 });
+          }
+        }
+      }
+    }
+  });
+});
+
+describe('a new record', () => {
+  it.each(KINDS)('starts a record of %s with the whole of its request', kind => {
+    const value = newOperation(kind, 1, kind === 'createTask' ? { upload: { key: uuid(50) } } : {});
+    const op = opened(value);
+    expect(op).toMatchObject({ version: 1, state: kind === 'toDevice' ? 'requested' : 'prepared', params: value.params });
+    expect(op.subject).toBe(kind === 'releaseUpload' ? `upload:${uuid(1)}` : 'notes');
+    expect(op.askedAt ?? op.publishedAt ?? op.outcome).toBeUndefined();
+  });
+
+  it.each(KINDS.flatMap(kind => OPERATION_KINDS[kind].required.map(name => [kind, name] as const)))('refuses a record of %s without %s', (kind, name) => {
+    const value = newOperation(kind, 1, kind === 'createTask' ? { upload: { key: uuid(50) } } : {});
+    const params = Object.fromEntries(Object.entries(value.params).filter(([key]) => key !== name));
+    expect(() => opened({ ...value, params })).toThrow();
+  });
+
+  it('refuses a method of another kind, parameters the protocol refuses, and files where none are sent', () => {
+    expect(() => opened({ ...newOperation('followUp', 1), method: 'tasks.stop' })).toThrow('does not ask for tasks.stop');
+    expect(() => opened(newOperation('decideInput', 1, { params: { conversationId: 'notes', clientRequestId: uuid(1) } }))).toThrow();
+    expect(() => opened(newOperation('stopTask', 1, { upload: {} }))).toThrow('has no files');
+  });
+
+  it('lists as governed only methods of the protocol, and never a release of an upload', () => {
+    for (const method of GOVERNED_METHODS) expect(Object.hasOwn(methods, method), method).toBe(true);
+    expect(GOVERNED_METHODS.has('uploads.release')).toBe(false);
+    expect(GOVERNED_METHODS.has('handoff.toDevice.complete')).toBe(true);
+  });
+});
+
+describe('taking a record back', () => {
+  const followUp = opened(newOperation('followUp', 1));
+  const revoke = (more: Partial<NewOperation> = {}) => opened(newOperation('revoke', 2, { targetOpId: followUp.opId, then: 'return', ...more }), 2);
+
+  it('names the request of an open record', () => {
+    expect(() => checkTarget([followUp], revoke())).not.toThrow();
+    const other = { ...newOperation('revoke', 2).params, sourceRequestId: uuid(7) };
+    expect(() => checkTarget([followUp], revoke({ params: other }))).toThrow('names the request');
+    expect(() => checkTarget([followUp], revoke({ line: { ...followUp.line, dataEpoch: 'data-2' } }))).toThrow('names the request');
+    expect(() => checkTarget([], revoke())).toThrow('names a record that is open');
+    expect(() => checkTarget([followUp, revoke()], { ...revoke(), opId: uuid(103) })).toThrow('taken back already');
+    expect(() => checkTarget([{ ...followUp, state: 'concluded' }], revoke())).toThrow('already has its answer');
+  });
+
+  it('goes before the record it takes back, and asks nothing when that one never left', () => {
+    const all = [followUp, opened(newOperation('stopTask', 3), 3), revoke()];
+    expect(nextOperation(all, 'notes')).toBe(all[2]);
+    expect(requestEvent(all, all[2], 'inputs.revoke')).toBeUndefined();
+    expect(endedWith(all, all[2])).toEqual({ ended: [followUp, all[2]], left: [] });
+    const asked = writtenOperation(followUp, 'ask', 5);
+    expect(requestEvent([asked, all[2]], all[2], 'inputs.revoke')).toBe('ask');
+    expect(endedWith([asked, all[2]], all[2])).toBeUndefined();
+    expect(endedWith([{ ...asked, state: 'concluded' }, all[2]], { ...asked, state: 'concluded' })).toBeUndefined();
+  });
+
+  it('lets the server drop the upload of a record it did not take', () => {
+    const upload = { key: uuid(50), id: 'upload-1', done: true };
+    const target: Operation = { ...opened(newOperation('createTask', 1, { upload: { key: uuid(50) } })), upload, publishedAt: 5, askedAt: 6, state: 'asked' };
+    const answered = (input: string): Operation => ({ ...revoke(), state: 'concluded', outcome: { accepted: true, answer: { input } } });
+    expect(endedWith([target, answered('withdrawn')], answered('withdrawn'))?.left).toEqual([target]);
+    expect(endedWith([target, answered('committed')], answered('committed'))?.left).toEqual([]);
+    const done = (accepted: boolean): Operation => ({ ...target, state: 'concluded', outcome: { accepted, answer: {} } });
+    expect(endedWith([done(false)], done(false))?.left).toEqual([done(false)]);
+    expect(endedWith([done(true)], done(true))?.left).toEqual([]);
+  });
+});
+
+describe('an answer', () => {
+  const asked = writtenOperation(opened(newOperation('stopTask', 1)), 'ask', 5);
+
+  it('keeps the first time a request went out', () => {
+    expect(writtenOperation(asked, 'ask', 9)).toMatchObject({ askedAt: 5, version: 3 });
+    const uploading = writtenOperation(opened(newOperation('followUp', 1, { upload: {} })), 'publish', 5);
+    expect(writtenOperation(uploading, 'publish', 9).publishedAt).toBe(5);
+    expect(uploading.askedAt).toBeUndefined();
+  });
+
+  it('is kept only when it is about the data of the record', () => {
+    const conclude = (now: ReturnType<typeof nowOf>) => changedOperation(asked, { event: 'conclude', outcome: { accepted: true, answer: {}, now } });
+    expect(conclude(nowOf())).toMatchObject({ state: 'concluded', outcome: { accepted: true } });
+    expect(() => conclude(nowOf({ dataEpoch: 'data-2' }))).toThrow('another data line');
+    expect(() => conclude(nowOf({ pairing: { deviceId: 'another', pairedAt: 1 } }))).toThrow('another data line');
+  });
+
+  it('ends an upload only once the server has named it', () => {
+    const uploading = writtenOperation(opened(newOperation('createTask', 1, { upload: { key: uuid(50) } })), 'publish', 5);
+    expect(() => changedOperation(uploading, { event: 'uploadDone' })).toThrow('has not named');
+    const blocked = changedOperation(uploading, { event: 'uploadBlocked', problem: 'noSpace' });
+    expect(blocked).toMatchObject({ state: 'blocked', problem: 'noSpace' });
+    expect(changedOperation(blocked, { event: 'retryUpload' })).toMatchObject({ state: 'prepared', problem: undefined });
+  });
+});

@@ -55,6 +55,11 @@ async function readUploadAck(stream) {
   return result;
 }
 
+function controlMessage(line) {
+  if (typeof line !== 'string' || Buffer.byteLength(line) > MAX_LINE_BYTES) throw hostError('invalid', 'Invalid control line');
+  return require('../../protocol/src/index.ts').decodeLine(line);
+}
+
 /** `host`, `host:port`, `[v6]` or `[v6]:port`, as `src/core/cloud/pairing.ts` reads it. */
 function splitAddress(input) {
   const text = String(input).trim();
@@ -142,13 +147,14 @@ function createLinkHost(native, options) {
       return id;
     },
 
+    /** `beforeWrite` runs at once before the line is written, on an open connection; `false` keeps the line back. */
     async send(linkId, line, beforeWrite) {
       const entry = links.get(linkId);
       if (!entry || entry.closed || !entry.stream) throw hostError('closed', 'Cloud connection is closed');
       if (typeof line !== 'string' || !line.endsWith('\n') || line.indexOf('\n') !== line.length - 1) {
         throw hostError('invalid', 'Expected one NDJSON line');
       }
-      beforeWrite?.(entry.server);
+      if (beforeWrite?.(entry.server) === false) return;
       try {
         await entry.stream.write(Buffer.from(line, 'utf8'));
       } catch (error) {
@@ -367,6 +373,7 @@ function createCloudHost(options) {
   let recovered = false;
   let mirrorWatcher;
   let stepRecords;
+  const reads = require('./connectionReads.cjs').createConnectionReads();
   function uploadRecords() {
     return transferRecords ??= require('./uploadRecords.cjs').createUploadRecords(dataDir);
   }
@@ -529,11 +536,22 @@ function createCloudHost(options) {
           await links().close(linkId);
           throw error;
         });
+        reads.opened(linkId);
         return linkId;
       }
+      case 'operations.send': {
+        const step = require('../../src/core/cloud/operations.ts').operationRequests[action].parse(request);
+        const message = controlMessage(step.line);
+        if (!('method' in message) || !('id' in message)) throw hostError('invalid', 'Expected a request');
+        let result;
+        await links().send(step.linkId, step.line, server => {
+          result = uploadRecords().operations.markSent(step, message, { sender, server, reads });
+          return result.sent;
+        });
+        return result;
+      }
       case 'link.send': {
-        if (typeof request.line !== 'string' || Buffer.byteLength(request.line) > MAX_LINE_BYTES) throw hostError('invalid', 'Invalid control line');
-        const message = require('../../protocol/src/index.ts').decodeLine(request.line);
+        const message = controlMessage(request.line);
         const allowed = 'method' in message
           ? message.method !== 'event' && !message.method.startsWith('pair.')
           : typeof message.id === 'string' && /^device-[1-9][0-9]*$/.test(message.id);
@@ -545,10 +563,18 @@ function createCloudHost(options) {
         }
         const beforeWrite = message.method === 'backup.restore' && message.params.stage === 'prepare'
           ? server => backups.markRestoreSent(server, message.params.clientRequestId, privatePaths) : undefined;
+        reads.asked(request.linkId, message);
         return links().send(request.linkId, request.line, beforeWrite);
       }
-      case 'link.read': return links().read(request.linkId);
-      case 'link.close': return linkHost?.close(request.linkId);
+      case 'link.read': {
+        const received = await links().read(request.linkId);
+        if (Array.isArray(received)) reads.received(request.linkId, received);
+        else reads.ended(request.linkId);
+        return received;
+      }
+      case 'link.close':
+        reads.ended(request.linkId);
+        return linkHost?.close(request.linkId);
       case 'takeover.open': {
         const server = pairedTarget(request, ['header']);
         const header = require('../../protocol/src/index.ts').bulkHeaderSchema.parse(request.header);
@@ -648,6 +674,7 @@ function createCloudHost(options) {
         return null;
       }
       default: {
+        if (action.startsWith('operations.')) return uploadRecords().operations.dispatch(action, request, sender);
         if (action.startsWith('ops.') || action.startsWith('inputs.')) return uploadRecords().pending(action, request);
         if (!['upload.', 'writeBack.', 'file.'].some((prefix) => action.startsWith(prefix))) throw hostError('invalid', 'Cloud: unsupported action');
         const server = readServer();

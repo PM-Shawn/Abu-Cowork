@@ -247,6 +247,20 @@ describe('cloud transfer records', () => {
     reopened.close();
   });
 
+  it('takes over a database of version 2 with what it holds', () => {
+    const records = createUploadRecords(dataDir);
+    const record = upload();
+    records.put(record);
+    records.close();
+    const db = new DatabaseSync(path.join(dataDir, 'cloud-transfers.sqlite'));
+    db.exec('DROP TABLE operations; DROP TABLE operation_packages; PRAGMA user_version = 2');
+    db.close();
+    const reopened = createUploadRecords(dataDir);
+    expect(reopened.get('upload', record.clientRequestId)).toEqual(record);
+    expect(reopened.operations.dispatch('operations.list', {}, null)).toEqual([]);
+    reopened.close();
+  });
+
   it('refuses a database written by a newer version', () => {
     createUploadRecords(dataDir).close();
     const db = new DatabaseSync(path.join(dataDir, 'cloud-transfers.sqlite'));

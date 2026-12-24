@@ -1,0 +1,380 @@
+/**
+ * What the person asked of the server and this computer has not finished: one record per request,
+ * kept until its answer has been applied. The Electron main process stores the records
+ * (`electron/cloud/operations.cjs`) and writes their requests out; the rules here decide which
+ * record is next, what a record may send and how it moves on. Relative imports only: the main
+ * process loads this file directly.
+ */
+import { z } from 'zod';
+import { conversationNow, methods } from '../../../protocol/src/index.ts';
+
+const id = z.string().min(1);
+const uint = z.int().nonnegative();
+const jsonObject = z.record(z.string(), z.json());
+
+const operationState = z.enum([
+  'prepared', 'uploading', 'blocked', 'packed', 'asked', 'concluded', 'refused',
+  'requested', 'receiving', 'received', 'needsFolder', 'completing',
+]);
+export type OperationState = z.infer<typeof operationState>;
+
+/** What happens to a record. `publish`, `ask` and `complete` are requests written to the server. */
+export type OperationEvent =
+  | 'publish' | 'uploadDone' | 'uploadBlocked' | 'retryUpload' | 'newUpload' | 'pack' | 'ask' | 'conclude' | 'refuse'
+  | 'moveAccepted' | 'packageSaved' | 'folderMissing' | 'folderChosen' | 'complete' | 'packageChanged';
+type Change = readonly [event: OperationEvent, from: OperationState, to: OperationState];
+
+const ASK: Change[] = [['ask', 'prepared', 'asked'], ['ask', 'asked', 'asked'], ['conclude', 'asked', 'concluded']];
+const UPLOAD: Change[] = [
+  ['publish', 'prepared', 'uploading'], ['publish', 'uploading', 'uploading'],
+  ['uploadDone', 'uploading', 'prepared'], ['uploadBlocked', 'uploading', 'blocked'], ['retryUpload', 'blocked', 'prepared'],
+  ['newUpload', 'uploading', 'prepared'], ['newUpload', 'blocked', 'prepared'], ['newUpload', 'asked', 'prepared'],
+];
+
+interface KindRules {
+  /** The methods of its original request. */
+  methods: readonly (keyof typeof methods)[];
+  /** Parameters the protocol leaves optional and a record needs. */
+  required: readonly string[];
+  changes: readonly Change[];
+}
+
+export const OPERATION_KINDS = {
+  createTask: { methods: ['tasks.create'], required: ['conversationId'], changes: [...UPLOAD, ...ASK] },
+  followUp: { methods: ['tasks.send'], required: ['record'], changes: [...UPLOAD, ...ASK, ['refuse', 'concluded', 'refused']] },
+  setGoal: { methods: ['goals.set'], required: ['record'], changes: ASK },
+  pause: { methods: ['goals.pause'], required: [], changes: ASK },
+  continue: { methods: ['tasks.continue', 'goals.resume'], required: [], changes: ASK },
+  retryNow: { methods: ['tasks.retryNow'], required: [], changes: ASK },
+  decideInput: { methods: ['inputs.decide'], required: [], changes: ASK },
+  stopTask: { methods: ['tasks.stop'], required: ['seen'], changes: ASK },
+  toCloud: {
+    methods: ['handoff.toCloud'], required: [],
+    changes: [
+      ...UPLOAD.filter(([event]) => event !== 'newUpload'), ['newUpload', 'uploading', 'prepared'], ['newUpload', 'blocked', 'prepared'],
+      // Once the package is saved the conversation is read-only here, and a repeated upload leaves it so.
+      ['pack', 'prepared', 'packed'], ['publish', 'packed', 'uploading'],
+      ['uploadDone', 'uploading', 'packed'], ['retryUpload', 'blocked', 'packed'],
+      ['newUpload', 'uploading', 'packed'], ['newUpload', 'blocked', 'packed'], ['newUpload', 'asked', 'packed'],
+      ['ask', 'packed', 'asked'], ['ask', 'asked', 'asked'], ['conclude', 'asked', 'concluded'],
+    ],
+  },
+  toDevice: {
+    methods: ['handoff.toDevice.request'], required: [],
+    changes: [
+      ['ask', 'requested', 'requested'], ['moveAccepted', 'requested', 'receiving'], ['packageSaved', 'receiving', 'received'],
+      ['folderMissing', 'received', 'needsFolder'], ['folderChosen', 'needsFolder', 'received'],
+      ['complete', 'received', 'completing'], ['complete', 'completing', 'completing'], ['packageChanged', 'completing', 'receiving'],
+      ['conclude', 'requested', 'concluded'], ['conclude', 'receiving', 'concluded'], ['conclude', 'received', 'concluded'],
+      ['conclude', 'needsFolder', 'concluded'], ['conclude', 'completing', 'concluded'],
+    ],
+  },
+  reclaim: { methods: ['handoff.reclaim'], required: ['version'], changes: ASK },
+  deleteConversation: { methods: ['conversations.delete'], required: ['expectNow'], changes: ASK },
+  revoke: { methods: ['inputs.revoke', 'handoff.toCloud.revoke', 'handoff.toDevice.revoke'], required: [], changes: ASK },
+  releaseUpload: { methods: ['uploads.release'], required: [], changes: ASK },
+} as const satisfies Record<string, KindRules>;
+export type OperationKind = keyof typeof OPERATION_KINDS;
+const rulesOf = (kind: OperationKind): KindRules => OPERATION_KINDS[kind];
+
+/** The methods only a record may send. */
+export const GOVERNED_METHODS: ReadonlySet<string> = new Set([
+  ...Object.entries(OPERATION_KINDS).flatMap(([kind, rules]) => (kind === 'releaseUpload' ? [] : rules.methods)),
+  'handoff.toDevice.complete',
+]);
+
+const operationKind = z.enum(Object.keys(OPERATION_KINDS) as [OperationKind, ...OperationKind[]]);
+const line = z.strictObject({ serverId: id, deviceId: id, dataEpoch: id });
+const problem = z.enum(['noSpace', 'tooManyUploads', 'sourceChanged', 'nameConflict']);
+/** `accepted`: the server carried the request out. `answer`: what it answered, or the code of its refusal. */
+const outcome = z.strictObject({ accepted: z.boolean(), answer: z.json(), now: conversationNow.optional() });
+/** What the computer does once a revoke has its answer. */
+const then = z.enum(['runHere', 'replace', 'return', 'dropLocal', 'none']);
+
+export const operation = z.strictObject({
+  opId: z.uuidv4(),
+  /** The order in which the records were made. */
+  position: z.int().positive(),
+  version: z.int().positive(),
+  kind: operationKind,
+  line,
+  /** The conversation on the server; records of one conversation go one after the other. */
+  subject: id,
+  method: id,
+  /** The parameters of the original request, sent again as they are. An upload and a package join them once they exist. */
+  params: jsonObject,
+  /** `key`: the `uploads.begin` request in use; files of a cloud folder have none. `id`: the server's upload. */
+  upload: z.strictObject({ key: z.uuidv4().optional(), id: id.optional(), done: z.boolean() }).optional(),
+  moveBack: z.strictObject({ completeRequestId: z.uuidv4(), handoffId: id.optional(), packageVersion: uint.optional() }).optional(),
+  /** The record a revoke takes back. */
+  targetOpId: z.uuidv4().optional(),
+  then: then.optional(),
+  /** The record whose next upload waits for this release. */
+  causeOpId: z.uuidv4().optional(),
+  state: operationState,
+  /** When the original request, and when files, were first written to the server. Never cleared. */
+  askedAt: uint.optional(),
+  publishedAt: uint.optional(),
+  problem: problem.optional(),
+  outcome: outcome.optional(),
+});
+export type Operation = z.infer<typeof operation>;
+
+const newOperation = z.strictObject({
+  opId: z.uuidv4(), kind: operationKind, line, method: id, params: jsonObject,
+  /** The record has files to send first: into an upload begun with `key`, or into its cloud folder. */
+  upload: z.strictObject({ key: z.uuidv4().optional() }).optional(),
+  targetOpId: z.uuidv4().optional(), then: then.optional(),
+});
+export type NewOperation = z.infer<typeof newOperation>;
+
+const step = z.strictObject({ opId: z.uuidv4(), version: z.int().positive() });
+export const operationChange = z.discriminatedUnion('event', [
+  z.strictObject({ event: z.enum(['uploadDone', 'retryUpload', 'refuse', 'moveAccepted', 'folderMissing', 'folderChosen', 'packageChanged']) }),
+  z.strictObject({ event: z.literal('uploadBlocked'), problem }),
+  z.strictObject({ event: z.literal('packageSaved'), handoffId: id, packageVersion: uint }),
+  z.strictObject({ event: z.literal('conclude'), outcome }),
+]);
+export type OperationChange = z.infer<typeof operationChange>;
+
+export const operationRequests = {
+  'operations.list': z.strictObject({}),
+  'operations.get': z.strictObject({ opId: z.uuidv4() }),
+  'operations.open': z.strictObject({ operations: z.array(newOperation).min(1) }),
+  'operations.lease': z.strictObject({ opId: z.uuidv4() }),
+  'operations.send': step.extend({ linkId: z.int().positive(), line: z.string() }),
+  'operations.advance': step.extend({ change: operationChange }),
+  'operations.uploadBegun': step.extend({ uploadId: id }),
+  'operations.newUpload': step,
+  'operations.packed': step.extend({ params: jsonObject, package: jsonObject }),
+  'operations.package': z.strictObject({ opId: z.uuidv4() }),
+  'operations.finish': step.extend({ open: z.array(newOperation).optional() }),
+};
+
+/**
+ * What `operations.send` answers. `changed`: the record is no longer the one the caller read;
+ * `notHeld`: the caller has no lease on it; `notNext`: another record of the conversation goes
+ * first; `notAllowed`: the record cannot send this method now; `otherRequest`: the parameters are
+ * not the ones it keeps; `otherLine`: the connection is to other server data; `notRead`: this
+ * connection has not read the version the request names.
+ */
+export type SendResult =
+  | { sent: true; record: Operation }
+  | { sent: false; record: Operation | null; reason: 'changed' | 'notHeld' | 'notNext' | 'notAllowed' | 'otherRequest' | 'otherLine' | 'notRead' };
+/** What the other steps answer: `done` is false when the record is no longer the one the caller read. */
+export type StepResult = { done: boolean; record: Operation | null };
+
+function parseParams(method: string, params: unknown): Record<string, unknown> {
+  return methods[method as keyof typeof methods].params.parse(params) as Record<string, unknown>;
+}
+
+const without = (params: Record<string, unknown>, ...names: string[]) =>
+  Object.fromEntries(Object.entries(params).filter(([name]) => !names.includes(name)));
+
+/** The parameters with the upload the task works in, once the server has named it. */
+function withUpload(kind: OperationKind, params: Operation['params'], uploadId: string | undefined): Operation['params'] {
+  if (uploadId === undefined) return params;
+  if (kind === 'toCloud') return { ...params, uploadId };
+  const workspace = params.workspace;
+  const uploads = kind === 'createTask' && typeof workspace === 'object' && workspace !== null && !Array.isArray(workspace) && workspace.kind === 'upload';
+  return uploads ? { ...params, workspace: { ...workspace, uploadId } } : params;
+}
+
+/** The parameters as the server has to receive them; those of a move to the cloud leave out the package itself. */
+export function requestParams(op: Pick<Operation, 'kind' | 'params' | 'upload'>): Operation['params'] {
+  return withUpload(op.kind, op.params, op.upload?.id);
+}
+
+/** The message a record carries. */
+function messageOf({ kind, params }: Operation): unknown {
+  return kind === 'createTask' ? params.messageId : (params.record as { messageId: string } | undefined)?.messageId;
+}
+
+/** A record at its start. */
+export function openedOperation(value: NewOperation, position: number, completeRequestId: string): Operation {
+  const { kind, method, upload, ...rest } = value;
+  const rules = rulesOf(kind);
+  if (!(rules.methods as readonly string[]).includes(method)) throw new Error(`A record of ${kind} does not ask for ${method}`);
+  for (const name of rules.required) if (rest.params[name] === undefined) throw new Error(`A record of ${kind} names ${name}`);
+  if (upload && !rules.changes.some(([event]) => event === 'publish')) throw new Error(`A record of ${kind} has no files`);
+  if (kind === 'toCloud') {
+    // The rest of its parameters comes with the package.
+    z.strictObject({ conversationId: id, clientRequestId: z.uuidv4() }).parse(rest.params);
+  } else {
+    // The upload has no id yet; the request it began with stands for it in this check.
+    parseParams(method, withUpload(kind, rest.params, upload?.key));
+  }
+  const conversation = kind === 'deleteConversation' ? rest.params.id : rest.params.conversationId;
+  return operation.parse({
+    ...rest, kind, method, position, version: 1,
+    subject: kind === 'releaseUpload' ? `upload:${String(rest.params.beginRequestId)}` : conversation,
+    state: kind === 'toDevice' ? 'requested' : 'prepared',
+    ...(upload && { upload: { ...upload, done: false } }),
+    ...(kind === 'toDevice' && { moveBack: { completeRequestId } }),
+  });
+}
+
+/** Whether something of the record may be on the server. */
+export const wasSent = (op: Operation) => op.askedAt !== undefined || op.publishedAt !== undefined;
+export const revokeOf = (all: readonly Operation[], op: Operation) => all.find(({ targetOpId }) => targetOpId === op.opId);
+
+const SOURCE_KINDS: Partial<Record<OperationKind, string>> = { createTask: 'create', followUp: 'send', setGoal: 'goalSet' };
+
+/** Fails for a revoke that does not name the request of the record it takes back, or whose record has its answer. */
+export function checkTarget(all: readonly Operation[], op: Operation): void {
+  if (op.targetOpId === undefined) return;
+  const target = all.find(({ opId }) => opId === op.targetOpId);
+  if (op.kind !== 'revoke' || !target) throw new Error('A revoke names a record that is open');
+  if (target.state === 'concluded' || target.state === 'refused') throw new Error('The record already has its answer');
+  if (revokeOf(all, target)) throw new Error('The record is being taken back already');
+  const { params, method } = op;
+  const sourceKind = SOURCE_KINDS[target.kind];
+  const names = method === 'inputs.revoke'
+    ? sourceKind !== undefined && params.sourceKind === sourceKind && params.sourceRequestId === target.params.clientRequestId && params.messageId === messageOf(target)
+    : params.targetRequestId === target.params.clientRequestId && method === `handoff.${target.kind}.revoke`;
+  if (!names || op.subject !== target.subject || !sameLine(op.line, target.line)) throw new Error('A revoke names the request of its record');
+}
+
+export function sameLine(a: Operation['line'], b: Operation['line']): boolean {
+  return a.serverId === b.serverId && a.deviceId === b.deviceId && a.dataEpoch === b.dataEpoch;
+}
+
+/** The record its conversation goes on with: the earliest, or the revoke that takes it back. `all` is in order. */
+export function nextOperation(all: readonly Operation[], subject: string): Operation | undefined {
+  const head = all.find((op) => op.subject === subject);
+  return head && (revokeOf(all, head) ?? head);
+}
+
+function changeFor(op: Operation, event: OperationEvent): Change | undefined {
+  const rows = rulesOf(op.kind).changes.filter(([name, from]) => name === event && from === op.state);
+  // Two rows differ in whether the package of a move is saved.
+  return rows.length === 2 ? rows.find(([, , to]) => (to === 'packed') === (op.params.packageSha256 !== undefined)) : rows[0];
+}
+
+/** The record after `event`. An event it cannot meet in its state is an error of the program. */
+export function movedOn(op: Operation, event: OperationEvent, values: Partial<Operation> = {}): Operation {
+  const change = changeFor(op, event);
+  if (!change) throw new Error(`A record of ${op.kind} in ${op.state} takes no ${event}`);
+  return { ...op, ...values, state: change[2], version: op.version + 1 };
+}
+
+const FILE_METHODS = ['uploads.begin', 'cloudFolders.files.put'];
+
+/** What is compared of a request: its parameters without the parts the record cannot hold. */
+export function comparable(op: Operation, method: string, params: Record<string, unknown>): { sent: unknown; kept: unknown } {
+  const sent = parseParams(method, params);
+  const conversationId = op.subject;
+  switch (method) {
+    case 'uploads.begin':
+      return {
+        sent: without(sent, 'files'),
+        kept: { ...(op.kind === 'followUp' && { conversationId }), clientRequestId: op.upload?.key },
+      };
+    case 'cloudFolders.files.put':
+      return { sent: { conversationId: sent.conversationId, messageId: sent.messageId }, kept: { conversationId, messageId: messageOf(op) } };
+    case 'handoff.toDevice.complete':
+      return {
+        sent,
+        kept: {
+          conversationId, requestId: op.params.clientRequestId, packageVersion: op.moveBack?.packageVersion,
+          clientRequestId: op.moveBack?.completeRequestId,
+        },
+      };
+    case 'handoff.toCloud': return { sent: without(sent, 'package'), kept: requestParams(op) };
+    default: return { sent, kept: parseParams(method, requestParams(op)) };
+  }
+}
+
+/** The event that writing `method` is for the record; undefined when the record may not write it now. */
+export function requestEvent(all: readonly Operation[], op: Operation, method: string): OperationEvent | undefined {
+  let event: OperationEvent;
+  if (FILE_METHODS.includes(method)) {
+    event = 'publish';
+    const kept = op.upload !== undefined && !op.upload.done && (op.upload.key !== undefined) === (method === 'uploads.begin');
+    if (!kept || all.some(({ causeOpId }) => causeOpId === op.opId)) return undefined;
+  } else if (method === 'handoff.toDevice.complete') event = 'complete';
+  else if (method === op.method) {
+    event = 'ask';
+    if (op.upload && !op.upload.done) return undefined;
+    const target = op.targetOpId === undefined ? undefined : all.find(({ opId }) => opId === op.targetOpId);
+    // Nothing of the target ever left this computer: it ends without a request.
+    if (target && !wasSent(target)) return undefined;
+  } else return undefined;
+  return changeFor(op, event) && event;
+}
+
+/** The record once its request is written. */
+export function writtenOperation(op: Operation, event: OperationEvent, now: number): Operation {
+  if (event === 'publish') return movedOn(op, event, { publishedAt: op.publishedAt ?? now });
+  return movedOn(op, event, event === 'ask' ? { askedAt: op.askedAt ?? now } : {});
+}
+
+/** The record after an answer or a step of this computer. */
+export function changedOperation(op: Operation, change: OperationChange): Operation {
+  switch (change.event) {
+    case 'uploadDone':
+      if (op.upload?.key !== undefined && op.upload.id === undefined) throw new Error('The server has not named the upload');
+      return movedOn(op, change.event, { upload: { ...op.upload, done: true } });
+    case 'uploadBlocked': return movedOn(op, change.event, { problem: change.problem });
+    case 'retryUpload': return movedOn(op, change.event, { problem: undefined });
+    case 'packageSaved': {
+      const { event, ...saved } = change;
+      return movedOn(op, event, { moveBack: { ...op.moveBack!, ...saved } });
+    }
+    case 'conclude': {
+      const { now } = change.outcome;
+      if (now && (now.dataEpoch !== op.line.dataEpoch || now.pairing.deviceId !== op.line.deviceId)) {
+        throw new Error('The answer belongs to another data line');
+      }
+      return movedOn(op, change.event, { outcome: change.outcome });
+    }
+    default: return movedOn(op, change.event);
+  }
+}
+
+/** The record once the server has named the upload its `uploads.begin` opened. */
+export function begunUpload(op: Operation, uploadId: string): Operation {
+  if (op.state !== 'uploading' || op.upload?.key === undefined) throw new Error('The record has no upload on its way');
+  return { ...op, upload: { ...op.upload, id: uploadId }, version: op.version + 1 };
+}
+
+/** The record with its files to send again, under another `uploads.begin` request where it uses one. */
+export function renewedUpload(op: Operation, key: string): Operation {
+  if (!op.upload) throw new Error('The record has no files');
+  return movedOn(op, 'newUpload', { upload: { ...(op.upload.key !== undefined && { key }), done: false }, problem: undefined });
+}
+
+/** The move to the cloud with its package, which is kept as it goes out. `params` are those of its request, without the package. */
+export function packedOperation(op: Operation, params: Operation['params'], value: Operation['params']): { record: Operation; content: Operation['params'] } {
+  if (op.kind !== 'toCloud' || (op.upload && !op.upload.done)) throw new Error('The record takes no package now');
+  const { package: content, ...checked } = jsonObject.parse(parseParams(op.method, { ...params, package: value }));
+  if (checked.conversationId !== op.subject || checked.clientRequestId !== op.params.clientRequestId
+    || checked.packageSha256 === undefined || checked.uploadId !== undefined) throw new Error('The package belongs to another request');
+  return { record: movedOn(op, 'pack', { params: checked }), content: jsonObject.parse(content) };
+}
+
+/** The request that lets the server drop what `op` uploaded. */
+export function releaseOf(op: Operation, opId: string): NewOperation {
+  return { opId, kind: 'releaseUpload', line: op.line, method: 'uploads.release', params: { beginRequestId: op.upload!.key! } };
+}
+
+/** Whether the server has no use for what the record uploaded, as its answer or that of the revoke says. */
+function uploadIsLeft(op: Operation, revoke: Operation | undefined): boolean {
+  if (op.upload?.key === undefined || op.publishedAt === undefined) return false;
+  if (!revoke) return op.outcome?.accepted !== true;
+  const answer = revoke.outcome?.answer as { input?: string; target?: string } | undefined;
+  return answer?.input !== 'committed' && answer?.target !== 'accepted';
+}
+
+/**
+ * The records that end with `op`, and the uploads the server can let go of. Undefined while `op`
+ * has no answer, or while a revoke takes it back: the answer of the revoke then ends both.
+ */
+export function endedWith(all: readonly Operation[], op: Operation): { ended: Operation[]; left: Operation[] } | undefined {
+  if (revokeOf(all, op)) return undefined;
+  const target = all.find(({ opId }) => opId === op.targetOpId);
+  const neverSent = target !== undefined && !wasSent(target);
+  if (op.state !== 'concluded' && op.state !== 'refused' && !neverSent) return undefined;
+  const ended = target ? [target, op] : [op];
+  return { ended, left: ended.filter((record) => uploadIsLeft(record, record === target ? op : undefined)) };
+}

@@ -16,9 +16,11 @@ const { DatabaseSync } = require('node:sqlite');
 const { createHash } = require('node:crypto');
 const { folderIdentity } = require('./folderIdentity.cjs');
 
-const VERSION = 2;
+const { createOperations, TABLES: OPERATION_TABLES } = require('./operations.cjs');
 
-function createUploadRecords(dataDir) {
+const VERSION = 3;
+
+function createUploadRecords(dataDir, now = Date.now) {
   const { transferRecordSchema } = require('../../src/core/cloud/uploadRecords.ts');
   fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   if (!fs.lstatSync(dataDir).isDirectory()) throw new Error('Invalid cloud transfer data directory');
@@ -93,6 +95,7 @@ function createUploadRecords(dataDir) {
         parent_device TEXT NOT NULL,
         parent_inode TEXT NOT NULL
       ) STRICT;
+      ${OPERATION_TABLES}
     `);
     db.exec(`UPDATE local_inputs SET state='waiting',
       record=json_set(record,'$.fact','mayHaveRun','$.ranIn',COALESCE(json_extract(record,'$.ranIn'),local_conversation_id))
@@ -107,6 +110,8 @@ function createUploadRecords(dataDir) {
 
   return {
     pending: pendingActions(db, decode),
+    /** What the server has been asked and has not finished (`operations.cjs`). */
+    operations: createOperations(db, now),
     /** Writes the record whole; it replaces the one with the same kind and request. */
     put(value) {
       const record = transferRecordSchema.parse(value);

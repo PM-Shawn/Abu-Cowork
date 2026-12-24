@@ -14,8 +14,8 @@ export const RpcErrorCode = {
   eventsExpired: -32002,
   /**
    * A `clientRequestId` was reused with different content, or the server is busy with what the
-   * request acts on (it is still starting, the conversation's cloud run is stopping, a task is
-   * changing a folder, no computer has synced the run settings) and takes the same request later.
+   * request acts on (a task is changing a folder, no computer has synced the run settings) and
+   * takes the same request later.
    */
   requestConflict: -32003,
   notFound: -32004,
@@ -50,7 +50,7 @@ export const RpcErrorCode = {
   uploadGone: -32020,
   /** The files of a message are no longer here: upload them again, then send the request again. */
   attachmentsGone: -32021,
-  /** The conversation is being stopped, moved or written; send the request again shortly. */
+  /** The server is still starting, or the conversation is being stopped, moved or written; send the request again shortly. */
   conversationBusy: -32022,
   /** The server no longer keeps the snapshot of `conversations.snapshot`: read it from the start. */
   snapshotExpired: -32023,

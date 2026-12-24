@@ -721,7 +721,7 @@ it('answers a take-back that arrives before the run service started with an erro
   try {
     await f.backup()();
     await starting.reconnect();
-    await expect(starting.client.call('handoff.reclaim', takeBack)).rejects.toMatchObject({ code: RpcErrorCode.requestConflict });
+    await expect(starting.client.call('handoff.reclaim', takeBack)).rejects.toMatchObject({ code: RpcErrorCode.conversationBusy });
     expect(place('notes')).toMatchObject({ location: 'cloud', device_id: null });
     started = true;
     expect(await starting.client.call('handoff.reclaim', takeBack)).toEqual({ ok: true });

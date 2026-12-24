@@ -18,8 +18,9 @@ import {
   type RpcMethod,
 } from '@abu/protocol';
 import type { z } from 'zod';
+import type { Operation, SendResult } from './operations';
 
-export type CloudState = 'disconnected' | 'connecting' | 'connected' | 'incompatible';
+export type CloudState= 'disconnected' | 'connecting' | 'connected' | 'incompatible';
 
 /** What the desktop keeps after pairing (`cloud/server.json` in the app data folder). */
 export interface PairedServer {
@@ -36,12 +37,20 @@ export interface PairedServer {
 /** One open `abu/1` control stream. */
 export interface CloudLink {
   send(line: string): Promise<void>;
+  /** Saves the record as sent and writes its request, or does neither (`operations.send`). Only the app's own link keeps records. */
+  sendRecorded?(step: RecordStep, line: string): Promise<SendResult>;
   /**
    * The next lines received; once the connection closed, the code the server closed it with
    * (`CloseCode` in `server/src/link/session.ts`), or null when it ended any other way.
    */
   read(): Promise<string[] | { closeCode: number | null }>;
   close(): void;
+}
+
+/** A record (`operations.ts`) in the version its caller read. */
+export interface RecordStep {
+  opId: string;
+  version: number;
 }
 
 /** Close codes the server uses for a device it no longer accepts. */
@@ -131,7 +140,11 @@ export class CloudRequestTimeoutError extends Error {
 
 type Params<M extends RpcMethod> = z.input<(typeof methods)[M]['params']>;
 type Result<M extends RpcMethod> = z.output<(typeof methods)[M]['result']>;
-type DeviceDenial = z.output<typeof events['localStep.denied']>;
+/** What `callRecorded` gives: the answer or the refusal of the server, or why nothing was sent. */
+export type RecordedAnswer<M extends RpcMethod> =
+  | Extract<SendResult, { sent: false }>
+  | ({ sent: true; record: Operation } & ({ result: Result<M> } | { refusal: CloudRpcError }));
+type DeviceDenial =z.output<typeof events['localStep.denied']>;
 export type HelloResult = Result<'session.hello'>;
 export type DeviceRequest = 'localStep.run' | Extract<RpcMethod, `remote.${string}`>;
 
@@ -271,10 +284,47 @@ export class CloudClient {
     return this.prepareRequest(this.link, method, params);
   }
 
-  private prepareRequest<M extends RpcMethod>(link: CloudLink, method: M, params: Params<M>, signal?: AbortSignal) {
+  /**
+   * Sends a request of a record. The answer comes with the record as it was saved; without one,
+   * nothing was sent and the result says why. A refusal of the server is an answer as well.
+   */
+  async callRecorded<M extends RpcMethod>(step: RecordStep, method: M, params: Params<M>, { signal }: CallOptions = {}): Promise<RecordedAnswer<M>> {
+    const link = this.link;
+    if (!link || this.state !== 'connected') throw new CloudDisconnectedError();
+    if (!link.sendRecorded) throw new Error('This link keeps no records');
+    if (signal?.aborted) throw new CloudRequestWithdrawnError();
+    const { id, line } = this.encodeRequest(method, params);
+    let withdraw = (): void => {};
+    let unsent = (): void => {};
+    const answer = new Promise<{ result: Result<M> } | { refusal: CloudRpcError } | null>((resolve, reject) => {
+      unsent = () => resolve(null);
+      this.pending.set(id, {
+        resolve: value => resolve({ result: methods[method].result.parse(value) as Result<M> }),
+        reject: error => { if (error instanceof CloudRpcError) resolve({ refusal: error }); else reject(error); },
+      });
+      withdraw = () => { if (this.pending.delete(id)) reject(new CloudRequestWithdrawnError()); };
+      signal?.addEventListener('abort', withdraw, { once: true });
+    });
+    try {
+      // The answer can arrive before the main process has reported the write.
+      const [saved, answered] = await Promise.all([
+        link.sendRecorded(step, line).then(result => { if (!result.sent) unsent(); return result; }), answer,
+      ]);
+      return saved.sent ? { ...saved, ...answered! } : saved;
+    } finally {
+      this.pending.delete(id);
+      signal?.removeEventListener('abort', withdraw);
+    }
+  }
+
+  private encodeRequest<M extends RpcMethod>(method: M, params: Params<M>): { id: number; line: string } {
     const id = this.nextId++;
     const checked = methods[method].params.parse(params) as Record<string, never>;
-    const line = encodeLine({ jsonrpc: '2.0', id, method, ...(method !== 'session.hello' && { dataEpoch: this.hello!.dataEpoch }), params: checked });
+    return { id, line: encodeLine({ jsonrpc: '2.0', id, method, ...(method !== 'session.hello' && { dataEpoch: this.hello!.dataEpoch }), params: checked }) };
+  }
+
+  private prepareRequest<M extends RpcMethod>(link: CloudLink, method: M, params: Params<M>, signal?: AbortSignal) {
+    const { id, line } = this.encodeRequest(method, params);
     let sent = false;
     return { line, send: () => {
       if (this.link !== link) throw new CloudDisconnectedError();

@@ -11,6 +11,7 @@ import { watchRemoteControl } from './remoteControl';
 import { watchConversationMirrors } from './conversationMirror';
 import type { AutomationSession } from './scheduleLocation';
 import { APP_VERSION } from '@/utils/version';
+import { startRound } from './operationRounds';
 import { savePausedInputs } from './opRunner';
 import { forgetSentToServer, localConversationId } from './handoffStore';
 import { localIdForCloud, useCloudTaskStore } from '@/stores/cloudTaskStore';
@@ -546,7 +547,8 @@ export const cloudConnection = new CloudConnection({
     const stopRemote = watchRemoteControl(client, server.deviceId, server.serverId);
     const controller = new AbortController();
     void watchConversationMirrors(client, server, controller.signal);
-    return () => { controller.abort(); stopRemote(); };
+    const endRound = startRound(client, server, listener => cloudConnection.onEvent(listener));
+    return () => { endRound(); controller.abort(); stopRemote(); };
   },
   register: registerServer,
   loadServer: loadPairedServer,

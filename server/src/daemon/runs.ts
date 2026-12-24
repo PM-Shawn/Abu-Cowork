@@ -3762,13 +3762,13 @@ export class RunService {
 
 /**
  * The run service once `RunService.start` returned. The link takes requests while it starts: a
- * method that needs the service before then answers a retryable `requestConflict`, which saves no
+ * method that needs the service before then answers a retryable `conversationBusy`, which saves no
  * answer, and the computer sends the same request again.
  */
 export function startedRunService(get: () => RunService | undefined): () => RunService {
   return () => {
     const service = get();
-    if (!service) throw new RetryableRpcFailure(RpcErrorCode.requestConflict, 'The server is still starting; send the request again later');
+    if (!service) throw new RetryableRpcFailure(RpcErrorCode.conversationBusy, 'The server is still starting; send the request again later');
     return service;
   };
 }

@@ -1058,11 +1058,10 @@ it('gives back to the cloud a conversation the restored server shows on this com
 });
 
 it.each([
-  ['a server that is still starting', RpcErrorCode.requestConflict],
-  ['a server whose run of the conversation is stopping', RpcErrorCode.conversationBusy],
-])('takes a conversation back again 30 seconds after %s asked it to, within the same connection', async (_name, code) => {
+  ['a server that is still starting', false],
+  ['a server whose run of the conversation is stopping', true],
+])('takes a conversation back again 30 seconds after %s asked it to, within the same connection', async (_name, stopping) => {
   const { store, dispose } = testStore();
-  const stopping = code === RpcErrorCode.conversationBusy;
   let started = stopping;
   const live = await connect(store, () => started);
   try {
@@ -1079,7 +1078,7 @@ it.each([
     await resumePendingHandoffs();
     expect(reclaims()).toBe(1);
     await expect(host.call.mock.results.find((_, index) => host.call.mock.calls[index][0] === 'handoff.reclaim')!.value)
-      .rejects.toMatchObject({ code });
+      .rejects.toMatchObject({ code: RpcErrorCode.conversationBusy });
     expect(await location(host.call)).toMatchObject({ location: 'device', deviceId: office.deviceId });
     started = true;
     store.db.prepare("UPDATE runs SET state='stopped' WHERE id='stopping'").run();

@@ -133,6 +133,7 @@ export const ipcTransport: CloudTransport = {
     const linkId = await invokeCloud<number>('link.open', { serverId: server.serverId });
     return {
       send: (line) => invokeCloud<void>('link.send', { linkId, line }),
+      sendRecorded: (step, line) => invokeCloud('operations.send', { ...step, linkId, line }),
       read: () => invokeCloud<string[] | { closeCode: number | null }>('link.read', { linkId }),
       close: () => void invokeCloud<void>('link.close', { linkId }),
     };

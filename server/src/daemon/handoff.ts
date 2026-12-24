@@ -75,8 +75,6 @@ export function revokeHandoff(store: Store, id: string, restore: () => void) {
   return { conversationId: id, requestId: pending.id, deviceId: pending.deviceId };
 }
 
-/** The settings key prefix of the turns a conversation brought to the cloud and has not run yet. */
-export const HANDOFF_QUEUE_PREFIX = 'handoff:queue:';
 
 /**
  * A restored backup cancels every move back it recorded unfinished, within the caller's
@@ -327,7 +325,7 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     store.db.prepare('DELETE FROM conversation_mirrors WHERE conversation_id=?').run(id);
     increaseRevision(store, id, device.deviceId);
     service().goals.receive(id, goal ?? null, packet.goal?.armed === true);
-    service().queueHandoffInputs(id, packet.queuedInputs ?? [], continuation);
+    service().queueHandoffInputs(id, packet.queuedInputs ?? [], continuation, { deviceId: device.deviceId, kind: 'toCloud' });
     return { ok: true };
   });
 
@@ -580,8 +578,8 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     const directory = conversationDirectory(store.dataDir, id);
     const name = stagedLedger(requestId);
     checkMirrorQuota(store, device.deviceId, id, mirrorStorageSize(directory) + conversationFileSize(directory, name));
+    service().handInputs(id, device.deviceId);
     service().completeHandoffRun(id, afterReply);
-    service().clearHandoffInputs(id);
     store.db.prepare(`UPDATE conversations SET location='device',location_epoch=${DATA_EPOCH_SQL},device_id=?,status='stopped',updated_at=? WHERE id=?`)
       .run(device.deviceId, store.now(), id);
     store.db.prepare(`INSERT INTO settings(key,value,updated_at,updated_by_device_id) VALUES(?,?,?,?)

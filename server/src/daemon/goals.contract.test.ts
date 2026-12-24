@@ -46,6 +46,7 @@ import * as adminSocket from './adminSocket';
 import { readConversationGoal } from './goals';
 import { locationRevision, pendingHandoff, registerHandoffMethods } from './handoff';
 import { startDaemon } from './main';
+import { endInputs } from './inputs';
 import { createMigration } from './migration';
 import { PENDING_MIRROR_PREFIX } from './mirrors';
 import { needsEnvironmentCleanup, queuePositions } from './queue';
@@ -202,12 +203,25 @@ async function restart(check: (service: RunService) => Promise<void>, imageVersi
   }
 }
 
-it.each(['directory', 'missing', 'json', 'queuedInput', 'goal', 'deviceTools', 'hidden', 'message', 'unknown'])(
+it.each(['directory', 'missing'])('starts the task on restart from its recorded message when its start file was never written (%s)', async kind => {
+  const { id, path, dir } = await obstructCreate(kind === 'directory' ? 'workspace' : 'start');
+  expect(existsSync(kind === 'directory' ? dir : path)).toBe(false);
+  const { spawn } = controlledWorker();
+  try {
+    await restart(async service => {
+      await advance(60_000, service);
+      expect(service.activeRun(id)).toMatchObject({ state: 'running', error: null });
+      expect(JSON.parse(readFileSync(path, 'utf8'))).toMatchObject({ message: 'Audit reports', hidden: false });
+      expect(activation(id)).toMatchObject({ armed: 1 });
+    });
+  } finally { spawn.mockRestore(); }
+});
+
+it.each(['json', 'queuedInput', 'goal', 'deviceTools', 'hidden', 'message', 'unknown'])(
   'fails once and disarms the goal on restart with an invalid start file (%s)', async (kind) => {
-    const { id, path, dir } = await obstructCreate(kind === 'directory' ? 'workspace' : 'start');
-    if (kind === 'directory') expect(existsSync(dir)).toBe(false);
-    else if (kind === 'json') writeFileSync(path, '{');
-    else if (kind !== 'missing') writeFileSync(path, JSON.stringify({ message: 'Audit', hidden: false, [kind]: { id: 123 } }));
+    const { id, path } = await obstructCreate('start');
+    if (kind === 'json') writeFileSync(path, '{');
+    else writeFileSync(path, JSON.stringify({ message: 'Audit', hidden: false, [kind]: { id: 123 } }));
     const { spawn } = controlledWorker();
     try {
       await restart(async service => {
@@ -3530,13 +3544,14 @@ it.each(['complete', 'stop'])('publishes stopped just once for a held run (%s)',
 });
 
 it('reports a failed start even when a held run already published stopped', async () => {
-  const { id, path } = await queuedGoal();
-  await moveBack(id);
+  const { id, path, workers } = await queuedGoal();
+  const cancel = await moveBack(id);
   await advance();
-  rmSync(path);
-  await stopTask(id);
+  writeFileSync(path, '{');
+  await cancel();
+  await settle(workers[0], 'error');
   await advance();
-  expect(runEvents(id)).toEqual(['queued', 'stopped', 'failed']);
+  expect(runEvents(id)).toEqual(['queued', 'stopped', 'queued', 'failed']);
 });
 
 it('finishes an end once when another drain visits the same conversation', async () => {
@@ -3757,14 +3772,13 @@ it('keeps an already queued retry through a restart without settings', async () 
   });
 });
 
-it.each(['pump', 'stop', 'move'])('disarms a vanished conversation during %s', async action => {
+it.each(['pump', 'stop'])('disarms a vanished conversation during %s', async action => {
   const { id, dir, workers } = await queuedGoal();
   rmSync(dir, { recursive: true });
   if (action === 'pump') await settle(workers[0], 'error');
   if (action === 'stop') await stopTask(id);
-  if (action === 'move') await moveBack(id);
   await advance();
-  expect(runEvents(id)).toEqual(['queued', 'failed']);
+  expect(runEvents(id)).toEqual(['queued', action === 'pump' ? 'failed' : 'stopped']);
   expect(activation(id)).toEqual({ armed: 0, next_retry_at: null });
 });
 
@@ -3928,9 +3942,9 @@ it('replays a committed replacement after goal.json could not be written', async
   await restart(async service => {
     await advance(0, service);
     expect.soft(getGoal(conversationId)).toMatchObject({ id, objective: 'Other' });
-    expect.soft(activation(conversationId)).toEqual({ armed: 0, next_retry_at: null });
-    expect(service.store.db.prepare('SELECT goal_id,state FROM runs WHERE goal_id=?').all(id)).toEqual([{ goal_id: id, state: 'failed' }]);
-    expect(workers).toHaveLength(1);
+    expect.soft(activation(conversationId)).toEqual({ armed: 1, next_retry_at: null });
+    expect(service.store.db.prepare('SELECT goal_id,state FROM runs WHERE goal_id=?').all(id)).toEqual([{ goal_id: id, state: 'running' }]);
+    expect(workers).toHaveLength(2);
   });
 });
 
@@ -3978,7 +3992,7 @@ it.each([true, false])('retains the retry deadline across unsynced recovery (sto
   });
 });
 
-it.each(['missing', 'json', 'fields', 'ELOOP'])('classifies a queued start file on tasks.stop (%s)', async kind => {
+it.each(['missing', 'json', 'fields', 'ELOOP'])('gives a queued message back on tasks.stop whatever became of its start file (%s)', async kind => {
   const workers = observeWorkers();
   await createGoalTask(f);
   await advance();
@@ -3992,12 +4006,12 @@ it.each(['missing', 'json', 'fields', 'ELOOP'])('classifies a queued start file 
     const params = { conversationId, clientRequestId: newRequestId() };
     const line = JSON.stringify({ jsonrpc: '2.0', id: 44, method: 'tasks.stop', dataEpoch: f.desk.client.hello!.dataEpoch, params });
     await expect(f.dispatch(line)).rejects.toMatchObject({ name: 'StorageFailure', cause: { code: kind } });
-    expect(f.service.run(run.id).state).toBe('queued');
+    expect(f.service.run(run.id).state).toBe('stopped');
     return;
   }
-  expect(await stopTask(conversationId)).toEqual({ ok: true });
+  expect(await stopTask(conversationId)).toMatchObject({ ok: true, queuedInputs: [{ id: run.id, text: 'Audit reports' }] });
   await advance();
-  expect(f.service.run(run.id)).toMatchObject({ state: 'failed', error: expect.stringContaining('could not start') });
+  expect(f.service.run(run.id)).toMatchObject({ state: 'stopped', error: null });
   expect(activation(conversationId)).toEqual({ armed: 0, next_retry_at: null });
   await settle(workers[0], 'error');
   await advance();
@@ -4046,7 +4060,7 @@ it('counts only worker time after an armed handoff waits in the queue', async ()
   expect(getGoal(conversationId)?.elapsedMs).toBe(7500);
 });
 
-it('recovers a committed start failure alongside interrupted and queued tasks', async () => {
+it('recovers a committed start alongside interrupted and queued tasks, the interrupted one after those that waited', async () => {
   const workers = observeWorkers();
   await createGoalTask(f);
   await advance();
@@ -4059,7 +4073,7 @@ it('recovers a committed start failure alongside interrupted and queued tasks', 
     await settle(workers.at(-1)!, 'aborted');
     await advance(0, service);
     expect(service.store.db.prepare("SELECT state FROM runs WHERE id!='run' ORDER BY rowid").all())
-      .toEqual([{ state: 'running' }, { state: 'stopped' }, { state: 'failed' }]);
+      .toEqual([{ state: 'queued' }, { state: 'stopped' }, { state: 'running' }]);
   });
 });
 
@@ -4132,13 +4146,13 @@ it('fails a queued automatic round whose conversation directory disappeared befo
   expect(workers).toHaveLength(2);
 });
 
-it('fails a queued automatic round with a missing start file on tasks.stop', async () => {
+it('stops a queued automatic round whose start file is missing', async () => {
   const conversationId = await settleInitialRun('completed');
   const run = f.service.activeRun(conversationId)!;
   expect(run).toMatchObject({ source: 'goal', state: 'queued' });
   rmSync(join(f.store.dataDir, 'conversations', conversationId, 'runs', run.id + '.json'));
   await stopTask(conversationId);
-  expect(f.service.run(run.id).state).toBe('failed');
+  expect(f.service.run(run.id).state).toBe('stopped');
   expect(activation(conversationId)).toEqual({ armed: 0, next_retry_at: null });
 });
 
@@ -4333,6 +4347,7 @@ async function settleInitialRun(reason: 'completed' | 'error') {
   const run = f.service.activeRun(conversationId)!;
   f.store.db.prepare('DELETE FROM run_queue WHERE run_id=?').run(run.id);
   f.store.db.prepare('UPDATE runs SET state=? WHERE id=?').run(reason === 'completed' ? 'finished' : 'failed', run.id);
+  endInputs(f.store, conversationId);
   const { id, revision } = goal!.state;
   f.service.goals.onRunSettled(conversationId, reason, { id, revision }, null, reason === 'error');
   await vi.advanceTimersByTimeAsync(0);
@@ -4575,6 +4590,7 @@ it('creates a cloud task with a goal in one transaction so Round 0 carries goal_
       id: string; goal_id: string; goal_revision: number;
     };
     h.store.db.prepare("UPDATE runs SET state = 'finished' WHERE id = ?").run(fastRun0.id);
+    endInputs(h.store, createdFast.conversationId);
     h.service.goals.onRunSettled(createdFast.conversationId, 'completed', { id: fastRun0.goal_id, revision: fastRun0.goal_revision });
     await vi.advanceTimersByTimeAsync(0);
     expect(h.store.db.prepare('SELECT source, state FROM runs WHERE conversation_id = ? ORDER BY rowid').all(createdFast.conversationId)).toEqual([

@@ -1,5 +1,5 @@
 import type { Store } from '../store/store';
-import { HANDOFF_QUEUE_PREFIX } from './handoff';
+import { endInputs } from './inputs';
 
 /**
  * The deletion time of a conversation, later than every earlier deletion even within one
@@ -25,8 +25,8 @@ export function abandonedTask(store: Pick<Store, 'db'>, deviceId: string, reques
 /**
  * In the transaction of a restore: the tasks of the create requests their computers abandoned are
  * deleted from the restored data, as their abandon deleted them. Each unfinished run is marked to
- * stop, which ends it when the daemon starts (`RunService` recovery), the turns the task brought
- * from a computer are dropped, and the storage cleanup removes its files.
+ * stop, which ends it when the daemon starts (`RunService` recovery), the messages the task holds
+ * end, and the storage cleanup removes its files.
  */
 export function deleteAbandonedTasks(staged: Store): void {
   const tasks = staged.db.prepare(`SELECT c.id FROM ${ABANDONED_TASKS}
@@ -34,6 +34,6 @@ export function deleteAbandonedTasks(staged: Store): void {
   for (const { id } of tasks) {
     staged.db.prepare(`UPDATE conversations SET deleted_at = ${DELETED_AT_SQL} WHERE id = ?`).run(staged.now(), id);
     staged.db.prepare("UPDATE runs SET stop_at_step_boundary = 1 WHERE conversation_id = ? AND state IN ('queued', 'running', 'waiting')").run(id);
-    staged.db.prepare('DELETE FROM settings WHERE key = ?').run(HANDOFF_QUEUE_PREFIX + String(id));
+    endInputs(staged, String(id));
   }
 }

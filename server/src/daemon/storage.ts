@@ -305,6 +305,7 @@ export function deleteConversationFiles(store: Store, id: string, driver: EnvDri
     db.prepare('DELETE FROM shares WHERE conversation_id=?').run(id);
     db.prepare('DELETE FROM conversation_mirrors WHERE conversation_id=?').run(id);
     db.prepare('DELETE FROM mirror_chunks WHERE conversation_id=?').run(id);
+    db.prepare('UPDATE inputs SET body=NULL WHERE conversation_id=?').run(id);
     // The commands stay and answer a repeated request; the messages and the goals in their results go.
     // What is left still has the form of the method's result, which for `goals.set` names a goal.
     db.prepare(`UPDATE commands SET outcome=CASE kind WHEN 'create' THEN json_remove(outcome,'$.result.goal')

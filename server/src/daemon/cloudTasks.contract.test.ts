@@ -310,6 +310,9 @@ it('accepts tasks.send with uploaded attachments and rejects invalid attachment 
       conversationId, source: 'user', hidden: false, createdByDeviceId: computer.device.deviceId,
       queuedInput: { id: sendAttachmentsRequest.params.clientRequestId, timestamp: 1796860800000 },
       message: messageWithAttachments(sendAttachmentsRequest.params.message, [`/workspace/${sendAttachmentsRequest.params.attachments[0]}`]),
+      content: sendAttachmentsRequest.params.message,
+      attachments: [{ name: sendAttachmentsRequest.params.attachments[0].split('/')[2], size: expect.any(Number), sha256: expect.stringMatching(/^[0-9a-f]{64}$/) }],
+      broughtBy: { deviceId: computer.device.deviceId, requestId: sendAttachmentsRequest.params.clientRequestId, kind: 'send' },
     }]);
     enqueued.length = 0;
 

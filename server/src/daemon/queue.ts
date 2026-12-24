@@ -1,25 +1,25 @@
 import { getSetting } from '../store/settings';
 import type { Store } from '../store/store';
-import type { HandoffTurn, RunRow } from './runs';
-import { HANDOFF_QUEUE_PREFIX } from './handoff';
+import type { RunRow } from './runs';
+import { holdOf, inputBody, inputOfRun, inputText, isPending, openInputs } from './inputs';
 
-export function handoffQueue(store: Store, id: string): HandoffTurn[] {
-  const row = store.db.prepare('SELECT value FROM settings WHERE key=?').get(HANDOFF_QUEUE_PREFIX + id);
-  return row ? JSON.parse(String(row.value)) as HandoffTurn[] : [];
-}
-
+/** The person's messages that wait, as the computers show them. */
 export function queuedInputsFor(store: Store, id: string) {
-  const turns = handoffQueue(store, id).filter(turn => !turn.hidden && !turn.claim);
-  if (!turns.length) return [];
+  const rows = openInputs(store, id).filter(row => !row.hidden && isPending(row));
+  if (!rows.length) return [];
   const active = activeConversationRun(store, id);
-  return turns.map(({ id, text, timestamp, steerRun, paused, mayHaveRun }) =>
-    ({ id, text, timestamp, ...(paused && { paused }), ...(mayHaveRun && { mayHaveRun }),
-      ...(steerRun && steerRun === active?.id ? { delivery: 'steer' as const } : {}) }));
+  const held = holdOf(store, id) !== 'none';
+  return rows.map(row => ({
+    id: row.message_id, text: inputText(row), timestamp: inputBody(row).timestamp,
+    ...((held || row.state === 'waiting') && { paused: true as const }), ...(row.fact === 'mayHaveRun' && { mayHaveRun: true as const }),
+    ...(row.steer_run_id !== null && row.steer_run_id === active?.id ? { delivery: 'steer' as const } : {}),
+  }));
 }
 
+/** The person's message a run was started for. */
 export function runInputId(store: Store, runId: string): string | undefined {
-  const row = store.db.prepare("SELECT json_extract(value, '$') AS input FROM settings WHERE key=?").get('input:run:' + runId);
-  return typeof row?.input === 'string' ? row.input : undefined;
+  const row = inputOfRun(store, runId);
+  return row && !row.hidden ? row.message_id : undefined;
 }
 
 export const ACTIVE_STATES = "('queued', 'running', 'waiting')";

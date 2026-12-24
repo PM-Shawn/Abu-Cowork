@@ -33,7 +33,7 @@ const TABLES = [
   'backups', 'events', 'gate_operations', 'request_results', 'handoff_packages', 'mirror_chunks', 'handoff_receipts',
   'handoff_file_ops', 'attachment_messages', 'aborted_uploads', 'task_environments', 'task_create_requests',
   'abandoned_task_creates', 'abandoned_uploads', 'image_edits', 'library_commits', 'todo_proposals', 'teams',
-  'commands', 'conversation_heads',
+  'commands', 'conversation_heads', 'inputs', 'revocations', 'released_uploads',
 ];
 
 const migrationsThrough = (version: number) => [

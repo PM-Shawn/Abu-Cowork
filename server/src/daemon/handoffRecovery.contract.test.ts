@@ -22,6 +22,7 @@ import { manualClock, testDir, testStore } from '../testing/fixtures';
 import { newRequestId } from '../testing/linkFixture';
 import { registerHandoffMethods, revokeAllHandoffs } from './handoff';
 import { applyFileOps, renameAfterCommit } from './fileOps';
+import { addInput, takeInput } from './inputs';
 import { registerMirrorMethods } from './mirrors';
 import { localSpaceMeter, registerStorageMethods } from './storage';
 import { registerRunMethods, RunService, startedRunService } from './runs';
@@ -1023,10 +1024,16 @@ it('cancels a preparing transfer before its package can be published', async () 
   } finally { scanned.resolve([]); }
 });
 
-it('returns a message whose run has not started', async () => {
-  writeFileSync(join(f.folder, 'runs', 'first.json'), JSON.stringify({ message: 'First note', hidden: false }));
-  f.db.exec("INSERT INTO runs(id,conversation_id,source,state) VALUES('first','notes','user','queued')");
+/** A run of the message 'first' that waits for its turn. */
+function queueFirst(source: 'user' | 'handoff') {
+  addInput(f.store, 'notes', { messageId: 'first', source: 'user', hidden: false, content: 'First note', timestamp: 1 });
+  takeInput(f.store, 'notes', 'first', 'first');
+  f.db.prepare("INSERT INTO runs(id,conversation_id,source,state,input_id) VALUES('first','notes',?,'queued','first')").run(source);
   f.db.exec("INSERT INTO run_queue(run_id,enqueued_seq,enqueued_at) VALUES('first',1,1)");
+}
+
+it('returns a message whose run has not started', async () => {
+  queueFirst('user');
   expect(await f.desk.client.call('tasks.stop', { conversationId: 'notes', clientRequestId: newRequestId() }))
     .toMatchObject({ queuedInputs: [{ id: 'first', text: 'First note', timestamp: 1 }] });
 });
@@ -1066,9 +1073,7 @@ it.each([
 });
 
 it('returns the unstarted run before the remaining queue', async () => {
-  writeFileSync(join(f.folder, 'runs', 'first.json'), JSON.stringify({ message: 'First note', hidden: false }));
-  f.db.exec("INSERT INTO runs(id,conversation_id,source,state) VALUES('first','notes','handoff','queued')");
-  f.db.exec("INSERT INTO run_queue(run_id,enqueued_seq,enqueued_at) VALUES('first',1,1)");
+  queueFirst('handoff');
   f.service.queueHandoffInputs('notes', [f.input], 'Continue');
   expect(f.service.stopConversation('notes')).toEqual([{ id: 'first', text: 'First note', timestamp: 1 }, f.input]);
 });

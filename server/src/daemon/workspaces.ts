@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { lstatSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { methods, portablePathKey, RpcErrorCode, runFailureReason } from '@abu/protocol';
+import { methods, portablePathKey, RpcErrorCode, runFailureReason, type InputAttachment } from '@abu/protocol';
 import type { z } from 'zod';
 import { CLOUD_ATTACHMENT_DIR, CLOUD_WORKSPACE, isAttachmentName, messageWithAttachments } from '@/core/cloud/attachments';
 import { requestDigest } from '../link/idempotency';
@@ -224,7 +224,9 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
           const set = runs().goals.setGoal(conversationId, { objective: params.goal.objective });
           if (!set.ok) throw new RpcFailure(RpcErrorCode.invalidParams, `The goal could not be set: ${set.error}`);
         }
-        const runId = runs().enqueue({ conversationId, source: 'user', message: params.message, hidden: false, createdByDeviceId: deviceId });
+        const runId = runs().enqueue({ conversationId, source: 'user', message: params.message, hidden: false, createdByDeviceId: deviceId,
+          goalId: params.goal && readConversationGoal(store, conversationId)?.state.id,
+          broughtBy: { deviceId, requestId: params.clientRequestId, kind: 'create' } });
         const queuePosition = runs().queuePositionAfterCommit(runId);
         const goal = params.goal ? readConversationGoal(store, conversationId) ?? undefined : undefined;
         return { conversationId, ...(queuePosition === undefined ? {} : { queuePosition }), ...(goal ? { goal } : {}) };
@@ -254,10 +256,12 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
       // The pictures of an edit belong to the edit, so the message does not name them.
       const message = messageWithAttachments(params.message, attachments.filter((path) => !edit?.files.has(path)).map((path) => `${CLOUD_WORKSPACE}/${path}`));
       if (edit) recordImageEdit(store, edit.request);
+      const files = attachmentRecords(store, workspace, attachments);
       const queued = activeConversationRun(store, params.conversationId) && runs().queueFollowUp(params.conversationId, {
-        id: params.clientRequestId, text: message, timestamp: store.now(), deviceId,
+        id: params.clientRequestId, text: message, content: params.message, attachments: files, timestamp: store.now(), deviceId,
       }, !attachments.length && isSteerableText(message));
       if (!queued) runs().enqueue({ conversationId: params.conversationId, source: 'user', message, hidden: false, createdByDeviceId: deviceId,
+        content: params.message, attachments: files, broughtBy: { deviceId, requestId: params.clientRequestId, kind: 'send' },
         queuedInput: { id: params.clientRequestId, timestamp: store.now() } }, () => {
         // The message is written under the current number: a place a restored backup brought back is no longer taken back.
         store.db.prepare(`UPDATE conversations SET location_epoch=${DATA_EPOCH_SQL},permission_mode=COALESCE(permission_mode,?),model=COALESCE(model,?) WHERE id=?`)
@@ -452,4 +456,16 @@ function sendAttachments(store: Store, workspace: ConversationWorkspace, message
   });
 
   return normalized;
+}
+
+/** The files of a message, as its input records them. `paths` comes from `sendAttachments`. */
+function attachmentRecords(store: Store, workspace: ConversationWorkspace, paths: readonly string[]): InputAttachment[] {
+  if (paths.length === 0) return [];
+  const uploaded = store.db.prepare(workspace.kind === 'cloudFolder'
+    ? "SELECT size, sha256 FROM cloud_folder_puts WHERE folder_id = ? AND path = ? AND state = 'published' ORDER BY rowid DESC LIMIT 1"
+    : 'SELECT size, sha256 FROM file_manifests WHERE workspace_id = ? AND path = ?');
+  return paths.map(path => {
+    const { size, sha256 } = uploaded.get(workspace.id, path) as { size: number; sha256: string };
+    return { name: path.split('/')[2], size, sha256 };
+  });
 }

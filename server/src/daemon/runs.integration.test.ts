@@ -16,7 +16,7 @@ import { createEventLog } from '../link/events';
 import { TransferRegistry } from '../link/transfers';
 import { markWriteBackPending } from './workspaces';
 import { RunService } from './runs';
-import { handoffQueue } from './queue';
+import { findInput, grantInput, openInputs } from './inputs';
 import { LocalConnectorDriver } from './testing/localEnvDriver';
 import { format, getI18n } from '@/i18n';
 import { createConversationGoal } from '@/core/goal/goalService';
@@ -396,11 +396,10 @@ describe('RunService', () => {
     expect(existsSync(path.join(storageFault.startDirectory, `${runOf(fixture, 'a').id}.json`))).toBe(false);
     storageFault.startDirectory = '';
     await fixture.restart();
-    await until(fixture, () => runsOf(fixture.store, 'a').some(run => run.state === 'failed'));
-    expect(fixture.service.pendingHandoffInputs('a')).toEqual(inputs);
-    expect(fixture.model.calls).toHaveLength(0);
-    expect(fixture.service.queuedInputs('a')[0]).toMatchObject({ paused: true });
-    expect(fixture.service.stopConversation('a')).toEqual(inputs);
+    // The start file is written again from the record of the message.
+    await until(fixture, () => runsOf(fixture.store, 'a').length === 2 && stateIs(fixture, 'a', 'finished')());
+    expect(fixture.model.calls).toHaveLength(2);
+    expect(inputs.map(({ id }) => findInput(fixture.store, 'a', id)?.fact)).toEqual(['finished', 'finished']);
   }, 60_000);
 
   it('keeps preparation failures paused across a move and runs the saved queue once on resume', async () => {
@@ -553,6 +552,7 @@ describe('RunService', () => {
       fixture.service.enqueue({ conversationId: 'a', source: 'user', message: 'Check the totals', hidden: false });
       const { id } = runOf(fixture, 'a');
       fixture.store.db.prepare('UPDATE runs SET started_at = ? WHERE id = ?').run(fixture.store.now(), id);
+      grantInput(fixture.store, id);
       expect(fixture.service.transferableInputs('a')).toEqual([
         { id, text: 'Check the totals', timestamp: fixture.store.now(), mayHaveRun: true, paused: true },
       ]);
@@ -609,11 +609,12 @@ describe('RunService', () => {
     fixture.service.queueHandoffInputs('a', [item], 'Continue');
     await until(fixture, () => endPublished(fixture, 'a', 'failed'));
     expect(fixture.service.queuedInputs('a')).toEqual([{ ...item, paused: true, mayHaveRun: true }]);
-    expect(handoffQueue(fixture.store, 'a')[0]).toMatchObject({ ranIn: 'a', runId: runOf(fixture, 'a').id });
+    expect(findInput(fixture.store, 'a', item.id)).toMatchObject({ state: 'waiting', fact: 'mayHaveRun', ran_in: 'a', run_id: runOf(fixture, 'a').id });
     expect(runStates(fixture.published, 'a').at(-1)).toMatchObject({ inputId: item.id, runId: runOf(fixture, 'a').id });
     fixture.service.changeInput('a', item.id, 'cancel');
     expect(fixture.service.queuedInputs('a')).toEqual([]);
-    expect(handoffQueue(fixture.store, 'a')).toEqual([]);
+    expect(openInputs(fixture.store, 'a')).toEqual([]);
+    expect(findInput(fixture.store, 'a', item.id)).toMatchObject({ state: 'ended', fact: 'mayHaveRun', body: null });
   }, 60_000);
 
   it('takes an accepted follow-up exactly once at the next worker step and skips cancelled inputs', async () => {
@@ -1985,10 +1986,9 @@ describe('RunService', () => {
       expect(runStates(fixture.published, 'b').at(-1)).toEqual({ conversationId: 'b', runId: runOf(fixture, 'b').id, inputId: runOf(fixture, 'b').id, state: 'failed' });
     }, 60_000);
 
-    // What a power cut leaves of a start file that was being written, a file gone, and one of another shape.
+    // What a power cut leaves of a start file that was being written, and one of another shape.
     const unreadable = [
       ['cut off', (file: string) => fs.writeFile(file, ''), 'Unexpected end of JSON input'],
-      ['missing', (file: string) => fs.rm(file), 'The run has no start file'],
       ['of another shape', (file: string) => fs.writeFile(file, JSON.stringify({ message: 5, hidden: false })), 'The start file does not match its schema'],
     ] as const;
     it.each((['schedule', 'user'] as const).flatMap(source => unreadable.map(([kind, change, error]) => [source, kind, change, error] as const)))(

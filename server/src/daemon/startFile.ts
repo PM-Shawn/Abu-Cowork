@@ -8,10 +8,11 @@ import type { Message } from '@/types';
 import { StorageFailure, storageOperation, type Store } from '../store/store';
 import { LEDGER_FILENAME } from './goals';
 import { imageEditOf } from './imageEdits';
+import { inputBody, inputOfRun, inputText, type InputRow } from './inputs';
 import { conversationDirectory, makeDirectory, syncDirectory } from './runState';
 
-// `conversations/<id>/runs/<runId>.json` holds what a run starts with. The worker saves the
-// person's message in the ledger once it runs, so until then this file is its only copy.
+// `conversations/<id>/runs/<runId>.json` holds what a run starts with, made from its input. The
+// worker saves the person's message in the ledger once it runs; until then copies read it here.
 
 const startFields = workerMethods['worker.start'].params.shape;
 const startFile = z.strictObject({
@@ -27,13 +28,15 @@ const startFile = z.strictObject({
 });
 export type StartFile = z.output<typeof startFile>;
 
+class MissingStartFile extends Error {}
+
 export function readStartFile(path: string): StartFile | Error {
   try {
     return startFile.parse(JSON.parse(readFileSync(path, 'utf8')));
   } catch (error) {
     if (error instanceof SyntaxError) return error;
     if (error instanceof z.ZodError) return new Error('The start file does not match its schema', { cause: error });
-    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return new Error('The run has no start file (ENOENT)', { cause: error });
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return new MissingStartFile('The run has no start file (ENOENT)', { cause: error });
     throw new StorageFailure(`Cannot read the start file ${path}`, error);
   }
 }
@@ -47,6 +50,30 @@ export function writeStartFile(path: string, start: StartFile): void {
   storageOperation('Write start file', () => writeFileSync(`${path}.tmp`, content, { mode: 0o600, flush: true }));
   storageOperation('Replace start file', () => renameSync(`${path}.tmp`, path));
   syncDirectory(dirname(path));
+}
+
+/** What a run of the input starts with. */
+export function startOfInput(row: InputRow, runId: string): StartFile {
+  const { timestamp, start } = inputBody(row);
+  return {
+    message: inputText(row), hidden: row.hidden === 1,
+    ...(!row.hidden && row.message_id !== runId && { queuedInput: { id: row.message_id, timestamp } }), ...start,
+  };
+}
+
+/**
+ * The start file of a run that has not ended. One the daemon stopped before writing, or that is gone,
+ * is written again from the run's input while the conversation has its folder.
+ */
+export function openStartFile(store: Store, conversationId: string, runId: string): StartFile | Error {
+  const path = startFilePath(store.dataDir, conversationId, runId);
+  const start = readStartFile(path);
+  if (!(start instanceof MissingStartFile) || !existsSync(conversationDirectory(store.dataDir, conversationId))) return start;
+  const row = inputOfRun(store, runId);
+  if (!row || row.body === null) return start;
+  makeDirectory(dirname(path));
+  writeStartFile(path, startOfInput(row, runId));
+  return readStartFile(path);
 }
 
 /**

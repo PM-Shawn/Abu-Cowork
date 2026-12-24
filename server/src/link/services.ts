@@ -36,6 +36,7 @@ export async function startLinkServices(input: {
   gate: () => GateClient | undefined;
   trialPending?: () => boolean;
   browser?: () => BrowserConnectionHandler | undefined;
+  leaveDevices?: (deviceIds: readonly string[]) => void;
 }): Promise<LinkServices> {
   const gate = input.gate();
   const relayUrls = gate ? [gate.config.relayUrl] : [];
@@ -52,7 +53,7 @@ export async function startLinkServices(input: {
   const registry = new SessionRegistry(input.trialPending);
   const events = createEventLog(input.store);
   const transfers = new TransferRegistry(input.store.now);
-  registerCoreMethods(router, { store: input.store, registry, transfers, gate: input.gate });
+  registerCoreMethods(router, { store: input.store, registry, transfers, gate: input.gate, leaveDevices: input.leaveDevices });
   const server = new LinkServer({
     endpoint,
     store: input.store,

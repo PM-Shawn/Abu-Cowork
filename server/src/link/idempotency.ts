@@ -30,10 +30,15 @@ function canonical(value: unknown): unknown {
 }
 
 /**
- * A `tasks.create` that names its conversation is the same request after the computer was paired
- * anew or uploaded its folder again: the digests in it say what the folder and the files hold.
+ * A `tasks.create` that names its conversation, and a `handoff.toCloud` that names its package, is
+ * the same request after the computer was paired anew or uploaded its folder again: the digests in
+ * it say what the folder, the files and the package hold.
  */
 function contentOf(method: string, content: Record<string, unknown>): Record<string, unknown> {
+  if (method === 'handoff.toCloud' && content.packageSha256 !== undefined) {
+    const { conversationId, locationRevision, packageSha256, manifestDigest } = content;
+    return { conversationId, locationRevision, packageSha256, manifestDigest };
+  }
   if (method === 'handoff.toDevice.complete') {
     // The computer completes the same move with the package it has by now.
     const { packageVersion: _version, ...move } = content;

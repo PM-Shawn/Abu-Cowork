@@ -200,7 +200,7 @@ export const commandKind = z.enum([
   'create', 'abandonCreate', 'send', 'compact', 'queue', 'configure', 'stop', 'delete',
   'goal.set', 'goal.edit', 'goal.pause', 'goal.resume', 'goal.clear', 'goal.continue',
   'approval.decide', 'question.answer', 'outcome.resolve', 'results.applied', 'mirror.first',
-  'toCloud', 'moveBack.request', 'moveBack.cancel', 'moveBack.revoke', 'moveBack.complete', 'reclaim', 'release',
+  'toCloud', 'toCloud.revoke', 'moveBack.request', 'moveBack.cancel', 'moveBack.revoke', 'moveBack.complete', 'reclaim', 'release',
   'input.decide', 'input.revoke', 'continue', 'retryNow',
 ]);
 export type CommandKind = z.output<typeof commandKind>;

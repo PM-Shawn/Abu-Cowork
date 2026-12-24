@@ -24,6 +24,8 @@ export interface CoreMethodDeps {
   registry: SessionRegistry;
   transfers: TransferRegistry;
   gate: () => GateClient | undefined;
+  /** What the devices have a part in is settled in the transaction that removes them. */
+  leaveDevices?: (deviceIds: readonly string[]) => void;
 }
 
 function deviceItem(device: Device) {
@@ -42,6 +44,7 @@ function deviceItem(device: Device) {
 export function removePairedDevices(deps: CoreMethodDeps, deviceIds: string[], keepOpen?: MethodContext['session']): Device[] {
   const gate = deps.gate();
   const removed = deps.store.transaction(() => {
+    deps.leaveDevices?.(deviceIds);
     const devices = removeDevices(deps.store, deviceIds);
     if (gate) for (const device of devices) enqueueGateOperation(deps.store, device, 'remove', gate);
     return devices;

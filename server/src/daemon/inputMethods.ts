@@ -138,7 +138,9 @@ export function registerInputMethods(router: MethodRouter, store: Store, get: ()
     });
     if (received.some(({ row }) => !row)) return refused('notHanded');
     if (joined.length < received.length) return refused('recordMismatch');
-    for (const { row, facts } of joined) receiveInput(store, row, facts, ended.has(row.message_id));
+    // With a deleted conversation nothing of the message stays here: its files go with the next cleanup.
+    const deleted = isDeleted(store, conversationId);
+    for (const { row, facts } of joined) receiveInput(store, row, facts, deleted || ended.has(row.message_id));
     store.db.prepare('UPDATE conversations SET content_revision = content_revision + 1 WHERE id = ?').run(conversationId);
     return { accepted: true, now: conversationNow(store, deviceId, conversationId) };
   }));

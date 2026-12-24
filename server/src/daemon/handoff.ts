@@ -1,8 +1,8 @@
 import { existsSync, linkSync, readFileSync, rmSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { getI18n } from '@/i18n';
 import { join } from 'node:path';
-import { handoffPayload, methods, RpcErrorCode, type CommandKind, type MovedInputs } from '@abu/protocol';
+import { handoffPayload, methods, packageDigestSource, RpcErrorCode, type CommandKind, type MovedInputs } from '@abu/protocol';
 import { z } from 'zod';
 import { sanitizeGoalState } from '@/core/goal/goalTypes';
 import { projectLedger } from '@/core/session/ledgerReader';
@@ -14,9 +14,10 @@ import { FailureAnswer, type MethodRouter, type Session } from '../link/session'
 import { releaseToCloud } from '../store/devices';
 import { DATA_EPOCH_SQL, locationRevisionKey } from '../store/settings';
 import { fatal, pendingWork, SQLiteFailure, StorageFailure, type Store } from '../store/store';
+import { joinMoved, takeMovedFiles } from './broughtInputs';
 import { Conclusion, UnrecordedAnswer } from './commandAnswers';
 import { recordedCommand } from './conversationLog';
-import type { CommandTarget } from './deviceCommands';
+import { refusalCodeOf, type CommandTarget } from './deviceCommands';
 import { conversationNow, isDeleted, locationRevision } from './conversationNow';
 import { isStoppingWork } from './queue';
 import type { RunService } from './runs';
@@ -34,7 +35,7 @@ import {
   activeHandoff, clearMove, closeMove, moveStageOf, nextPackageVersion, openMove, packageVersion, pendingHandoff, pendingKey, readyKey, readyMove, refusalKey,
   reservationKey, stagedFiles, type MoveEnd,
 } from './moves';
-import { rejectReservedConversationId, takeUpload, workspaceDirectory } from './workspaces';
+import { rejectReservedConversationId, takeUpload, takeUploadedFolder, workspaceDirectory } from './workspaces';
 
 type Bundle = z.output<typeof methods['handoff.toCloud']['params']>['package'];
 type Changes = z.output<typeof methods['results.changes']['result']>['changes'];
@@ -146,7 +147,7 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     requireFinishedFileOps(store, conversationId);
   };
   for (const method of ['handoff.readCopy', 'handoff.toCloud', 'handoff.pending.read', 'handoff.toDevice.request', 'handoff.cancel',
-    'handoff.reclaim', 'handoff.release', 'handoff.toDevice.complete', 'handoff.toDevice.revoke'] as const) router.guard(method, finished);
+    'handoff.reclaim', 'handoff.release', 'handoff.toDevice.complete', 'handoff.toDevice.revoke', 'handoff.toCloud.revoke'] as const) router.guard(method, finished);
   const bundle = (id: string, preparing = false) => conversationBundle(store, service(), id, preparing ? 'move' : 'copy');
 
   router.register('handoff.settle', ({ conversationId, locationRevision: base, requestId }, { device }) => store.transaction(() => {
@@ -220,9 +221,16 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
         .run(device.deviceId, clientRequestId, accepted ? 'accepted' : 'rejected', conversationId, store.now());
     },
   }), (params, { device }) => {
-    const { conversationId: id, package: packet, origin, uploadId } = params;
+    const { conversationId: id, package: packet, origin, uploadId, manifestDigest, packageSha256 } = params;
+    const recorded = packageSha256 !== undefined;
     if (store.db.prepare('SELECT 1 FROM handoff_receipts WHERE device_id=? AND request_id=?').get(device.deviceId, params.clientRequestId)) {
       throw new RpcFailure(RpcErrorCode.alreadyHandled, 'This handoff request was already settled');
+    }
+    if (recorded) {
+      if (createHash('sha256').update(packageDigestSource(packet)).digest('hex') !== packageSha256.toLowerCase()) {
+        throw new RpcFailure(RpcErrorCode.invalidParams, 'The package is not the one its digest names');
+      }
+      if (uploadId !== undefined && manifestDigest === undefined) throw new RpcFailure(RpcErrorCode.invalidParams, 'The uploaded folder has no digest');
     }
     const meta = conversationEntry(id, packet.files['index.json']);
     if (locationRevision(store, id) !== params.locationRevision) alreadyHandled();
@@ -235,10 +243,19 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     const goal = packet.goal && sanitizeGoalState(packet.goal.state);
     if (packet.goal && !goal) throw new RpcFailure(RpcErrorCode.invalidParams, 'Invalid conversation goal');
     const ledger = packet.files['messages.jsonl'];
-    if (projectLedger({ ledgerText: ledger, snapshotText: null }).corruptCount) throw new RpcFailure(RpcErrorCode.invalidParams, 'Invalid conversation ledger');
+    const { messages, corruptCount } = projectLedger({ ledgerText: ledger, snapshotText: null });
+    if (corruptCount) throw new RpcFailure(RpcErrorCode.invalidParams, 'Invalid conversation ledger');
+    const moved = joinMoved(store, id, (recorded ? packet.inputs : undefined) ?? { hold: 'none', records: [], positions: [] });
+    if ('mismatch' in moved) {
+      const { mismatch: record } = moved;
+      throw new UnrecordedAnswer(() => ({ outcome: 'recordMismatch', record, replayed: false, now: conversationNow(store, device.deviceId, id) }));
+    }
     if (uploadId) {
-      if (!takeUpload(store, device.deviceId, uploadId, id)) throw new RpcFailure(RpcErrorCode.invalidParams, 'Upload unavailable');
+      if (recorded) takeUploadedFolder(store, device.deviceId, id, { uploadId, manifestDigest });
+      else if (!takeUpload(store, device.deviceId, uploadId, id)) throw new RpcFailure(RpcErrorCode.invalidParams, 'Upload unavailable');
     } else makeDirectory(workspaceDirectory(store.dataDir, 'empty', id));
+    const saved = new Set(messages.filter(message => message.role === 'user').map(message => message.id));
+    takeMovedFiles(store, id, uploadId, moved.inputs.filter(({ record: { messageId } }) => !saved.has(messageId) && !saved.has(`steer-${messageId}`)));
     const dir = conversationDirectory(store.dataDir, id);
     makeDirectory(dir, 0o700);
     const locationNote = { id: randomUUID(), role: 'system', isSystem: true, content: getI18n().cloudRun.movedToCloud, timestamp: store.now(), plannedSteps: packet.plannedSteps };
@@ -271,8 +288,25 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     store.db.prepare('DELETE FROM conversation_mirrors WHERE conversation_id=?').run(id);
     increaseRevision(store, id, device.deviceId);
     service().goals.receive(id, goal ?? null, packet.goal?.armed === true);
-    service().queueHandoffInputs(id, packet.queuedInputs ?? [], continuation, { deviceId: device.deviceId, requestId: params.clientRequestId, kind: 'toCloud' });
-    return { ok: true };
+    const broughtBy = { deviceId: device.deviceId, requestId: params.clientRequestId, kind: 'toCloud' as const };
+    if (!recorded) {
+      service().queueHandoffInputs(id, packet.queuedInputs ?? [], continuation, broughtBy);
+      return { ok: true };
+    }
+    service().bringInputs(id, moved.inputs, { hold: packet.inputs?.hold ?? 'none', saved, ...(packet.unfinishedTurn && { continuation }) }, broughtBy);
+    // The file that is installed after the commit holds the goal as the messages left it.
+    if (goal) writeConversationFile(dir, GOAL_FILENAME + INCOMING, JSON.stringify(readConversationGoal(store, id)!.state));
+    return new Conclusion({ ok: true, locationRevision: locationRevision(store, id) });
+  });
+  router.registerCommand('handoff.toCloud.revoke', ({ conversationId, targetRequestId }) => ({
+    conversationId, kind: 'toCloud.revoke', targetRequestId,
+  }), ({ conversationId: id, targetRequestId }, { device: { deviceId } }) => {
+    const asked = recordedCommand(store, deviceId, targetRequestId);
+    if (!asked) return new Conclusion({ target: 'neverReceived' });
+    if (asked.kind !== 'toCloud' || asked.conversationId !== id) {
+      throw new RpcFailure(RpcErrorCode.invalidParams, 'That request did not give the conversation to the cloud');
+    }
+    return new Conclusion({ target: refusalCodeOf(asked.outcome) === undefined ? 'accepted' : 'refused' });
   });
 
   function savePackage(id: string, data: Buffer): void {
@@ -500,21 +534,31 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     if (stage.move === 'preparing' || stage.move === 'ready') cancelMove(id);
     return new Conclusion({ target: 'accepted', ...moveStageOf(store, id, target) });
   });
-  router.registerCommand('handoff.reclaim', about('reclaim'), ({ conversationId: id }, { device }) => {
+  router.registerCommand('handoff.reclaim', about('reclaim'), ({ conversationId: id, version, clientRequestId }, { device }) => {
     const row = store.db.prepare(`SELECT location,device_id,updated_at,location_epoch IS ${DATA_EPOCH_SQL} AS current
       FROM conversations WHERE id=? AND deleted_at IS NULL`).get(id);
     if (!row) throw new RpcFailure(RpcErrorCode.notFound, 'Unknown conversation');
     if (device.type !== 'desktop') invalidSender();
+    const taken = () => new Conclusion({ place: 'taken', locationRevision: locationRevision(store, id) });
     if (row.current) {
       // A place set since the restore: the first computer that took the conversation back holds
       // it, any other one finds it elsewhere, and a place in the cloud stays there.
-      if (row.location === 'cloud') invalidSender();
-      return row.device_id === device.deviceId ? { ok: true } : { state: 'elsewhere' };
+      if (row.location === 'cloud') return version ? new Conclusion({ place: 'inCloud' }) : invalidSender();
+      const held = row.device_id === device.deviceId;
+      if (version) return held ? taken() : new Conclusion({ place: 'elsewhere' });
+      return held ? { ok: true } : { state: 'elsewhere' };
     }
     requireStopped(id);
-    // A place the restored backup holds, in the cloud or on any computer: the first computer
+    if (version) {
+      // This request is the conversation's latest command by now, and has counted for both numbers.
+      const now = conversationNow(store, device.deviceId, id);
+      if (now.seq !== version.seq + 1 || now.contentRevision !== version.contentRevision + 1) {
+        throw new RetryableRpcFailure(RpcErrorCode.conversationBusy, 'The conversation has changed meanwhile');
+      }
+    }
+    // A place the restored backup holds, or one that lost its computer: the first computer
     // that asks takes the conversation, and the cloud's run of it stops.
-    service().reclaimConversation(id, device.deviceId);
+    service().reclaimConversation(id, device.deviceId, version && clientRequestId);
     if (row.location === 'cloud') store.afterCommit(() => events.viewers.end(id));
     // The conversation keeps its time through the run's stop: the computer's index replaces the
     // restored one with its next mirror, which starts from the first line without a cursor.
@@ -523,17 +567,19 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     store.db.prepare('DELETE FROM conversation_mirrors WHERE conversation_id=?').run(id);
     increaseRevision(store, id, device.deviceId);
     service().goals.activations.delete(id);
-    return { ok: true };
+    return version ? taken() : { ok: true };
   });
-  router.registerCommand('handoff.release', about('release'), ({ conversationId: id }, { device }) => {
+  router.registerCommand('handoff.release', about('release'), ({ conversationId: id, expectNow }, { device }) => {
     const row = store.db.prepare(`SELECT location,device_id,location_epoch IS ${DATA_EPOCH_SQL} AS current
       FROM conversations WHERE id=? AND deleted_at IS NULL`).get(id);
     if (!row) throw new RpcFailure(RpcErrorCode.notFound, 'Unknown conversation');
     if (device.type !== 'desktop') invalidSender();
     // Only the computer the restored backup shows gives a conversation back; a place set since the restore stays.
-    if (row.current || row.location !== 'device' || row.device_id !== device.deviceId) return { state: 'elsewhere' };
+    if (row.current || row.location !== 'device' || row.device_id !== device.deviceId) {
+      return expectNow ? new Conclusion({ place: 'elsewhere' }) : { state: 'elsewhere' };
+    }
     releaseToCloud(store, id, device.deviceId);
-    return { ok: true };
+    return expectNow ? new Conclusion({ place: 'released' }) : { ok: true };
   });
   router.onFailure('handoff.toDevice.complete', ({ conversationId: id, requestId, packageVersion: named }, device, error) => {
     if (!storageFull(error)) return error;

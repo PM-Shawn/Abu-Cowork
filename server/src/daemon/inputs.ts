@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
-import { INPUT_FACTS, inputDigestSource, rootOf, RpcErrorCode, type InputAttachment, type InputFact, type InputIdentity } from '@abu/protocol';
+import {
+  INPUT_FACTS, inputDigestSource, rootOf, RpcErrorCode, type InputAttachment, type InputFact, type InputIdentity, type InputRecord,
+} from '@abu/protocol';
 import { RpcFailure } from '../link/rpcFailure';
 import type { Store } from '../store/store';
 import { readConversationGoal } from './goals';
@@ -447,6 +449,74 @@ export function handInputs(store: Pick<Store, 'db'>, conversationId: string, dev
   for (const row of openInputs(store, conversationId)) endInput(store, row, isSaved(row, saved));
   holdAfter(store, conversationId, 'moved');
   return handed;
+}
+
+/** The messages the computer was given and has not confirmed, in the order they had here. */
+export function unconfirmedInputs(store: Pick<Store, 'db'>, conversationId: string, deviceId: string): InputRow[] {
+  return store.db.prepare(`SELECT * FROM inputs WHERE conversation_id = ? AND holder = ? AND state = 'handed' AND received_at IS NULL ORDER BY position`)
+    .all(conversationId, deviceId) as unknown as InputRow[];
+}
+
+/** The messages of the conversation that a computer still has to fetch. */
+export function undeliveredInputs(store: Pick<Store, 'db'>, conversationId: string): InputRow[] {
+  return store.db.prepare("SELECT * FROM inputs WHERE conversation_id = ? AND state = 'handed' AND received_at IS NULL ORDER BY position")
+    .all(conversationId) as unknown as InputRow[];
+}
+
+/** The computer is gone and never said that it has these messages: they wait here for the person, and may have run there. */
+export function returnUnconfirmed(store: Pick<Store, 'db'>, conversationId: string, deviceId: string): void {
+  for (const row of unconfirmedInputs(store, conversationId, deviceId)) {
+    update(store, row, { ...(row.fact === 'never' && advance(row, 'mayHaveRun', conversationId)), ...HERE, ...PREPARED, state: 'waiting', run_id: null });
+  }
+}
+
+/** Every message in the queue waits for the person, and what the server put there itself ends. */
+export function holdQueue(store: Pick<Store, 'db'>, conversationId: string): void {
+  for (const row of openInputs(store, conversationId)) {
+    if (!isPending(row)) continue;
+    if (row.hidden) endInput(store, row);
+    else if (row.state === 'queued') update(store, row, { state: 'waiting' });
+  }
+}
+
+// ── Coming from a computer ───────────────────────────────────────────────
+
+/** A message that comes with a conversation: its record, joined with what is known of it here. */
+export interface BroughtInput {
+  record: InputRecord;
+  /** What its run is told. */
+  text: string;
+  waits: boolean;
+  seenFact?: InputFact;
+}
+
+/** Takes a message of the computer at the end of the queue. One the server handed over comes back under its own id. */
+export function bringInput(store: Pick<Store, 'db'>, conversationId: string, { record, text, waits, seenFact }: BroughtInput, broughtBy: BroughtBy): void {
+  const { messageId, body: words, fact, ranIn = null } = record;
+  const place = {
+    fact, ran_in: ranIn, position: lastPosition(store, conversationId) + 1, state: waits ? 'waiting' as const : 'queued' as const,
+    steer_run_id: null, brought_by: JSON.stringify(broughtBy),
+    body: words ? JSON.stringify({ ...words, ...(text !== words.content && { text }) } satisfies InputBody) : null,
+  };
+  const earlier = findInput(store, conversationId, messageId);
+  if (earlier) return update(store, earlier, { ...place, ...PREPARED, ...HERE, run_id: null });
+  insert(store, {
+    conversation_id: conversationId, message_id: messageId, origin: JSON.stringify(record.origin), source: record.source, hidden: Number(record.hidden),
+    goal_id: record.goalId ?? null, digest: record.digest.toLowerCase(), attachments: JSON.stringify(record.attachments), seen_fact: seenFact ?? null, ...place,
+  });
+}
+
+/**
+ * The computer gave the conversation back without these messages, `kept` being those it brought:
+ * one its messages hold has finished, and one it had confirmed is no longer in the conversation.
+ * One it never confirmed is still its to fetch. Returns those the person took out there.
+ */
+export function endReturned(store: Pick<Store, 'db'>, conversationId: string, deviceId: string, kept: ReadonlySet<string>, saved: ReadonlySet<string>): InputRow[] {
+  const handed = store.db.prepare("SELECT * FROM inputs WHERE conversation_id = ? AND holder = ? AND state = 'handed' ORDER BY position")
+    .all(conversationId, deviceId) as unknown as InputRow[];
+  const gone = handed.filter(row => !kept.has(row.message_id) && (row.received_at !== null || isSaved(row, saved)));
+  for (const row of gone) endInput(store, row, isSaved(row, saved));
+  return gone.filter(row => !isSaved(row, saved));
 }
 
 // ── Taken back ───────────────────────────────────────────────────────────

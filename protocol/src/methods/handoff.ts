@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { conversationNow } from '../inputs.ts';
+import { conversationNow, inputPosition, inputRecord } from '../inputs.ts';
 import { movedInputs, moveStage, unfinishedMoveStage } from '../moves.ts';
 import { ack, base64, clientRequestId, id, jsonObject, jsonValue, mutation, sha256, uint } from './common.ts';
 import { fileChanges } from './files.ts';
@@ -20,6 +20,8 @@ const handoffPackage = z.strictObject({
   queuedInputs: z.array(handoffQueuedInput).optional(),
   /** The same messages with their records (servers advertising `inputs`). */
   inputs: movedInputs.optional(),
+  /** The last turn stopped before its end, so the work goes on after the move. */
+  unfinishedTurn: z.literal(true).optional(),
   permissionMode,
 });
 const answered = { replayed: z.boolean(), now: conversationNow };
@@ -43,9 +45,31 @@ export const localStepResult = z.union([
 ]);
 
 export const handoffMethods = {
+  /**
+   * With `packageSha256` (SHA-256 of `packageDigestSource` of the package; servers advertising
+   * `inputs`) the messages come as `package.inputs`, an uploaded folder is named by its
+   * `manifestDigest` as well, and the work goes on only for `package.unfinishedTurn`, a message in
+   * the queue or an armed goal. `recordMismatch`: the server has another message under the id of
+   * `record`, and nothing was moved.
+   */
   'handoff.toCloud': {
-    params: mutation({ conversationId: id, locationRevision: uint.default(0), package: handoffPackage, uploadId: id.optional(), origin: taskOrigin }),
-    result: ack,
+    params: mutation({
+      conversationId: id, locationRevision: uint.default(0), package: handoffPackage, packageSha256: sha256.optional(),
+      uploadId: id.optional(), manifestDigest: sha256.optional(), origin: taskOrigin,
+    }),
+    result: z.union([
+      ack, z.strictObject({ ok: z.literal(true), locationRevision: uint, ...answered }),
+      z.strictObject({ outcome: z.literal('recordMismatch'), record: inputRecord, ...answered }),
+    ]),
+  },
+  /**
+   * The computer takes back the transfer to the cloud it asked for with `targetRequestId`: one that
+   * has not arrived has no effect when it does. One the server accepted stays, and its messages can
+   * be taken back one by one with `inputs.revoke`.
+   */
+  'handoff.toCloud.revoke': {
+    params: mutation({ conversationId: id, targetRequestId: clientRequestId }),
+    result: z.strictObject({ target: z.enum(['neverReceived', 'refused', 'accepted']), ...answered }),
   },
   'handoff.toDevice.request': { params: mutation({ conversationId: id, deviceId: id, locationRevision: uint.default(0) }), result: ack },
   /**
@@ -88,16 +112,35 @@ export const handoffMethods = {
    * The computer continued a conversation the restored server shows in the cloud: its location becomes this computer.
    * Any paired computer may ask while the conversation's place in the cloud comes from the restored backup; the first
    * one holds it. `elsewhere` when another computer holds it, or when it is no longer in the cloud and not on the calling computer.
+   * With the `version` of the conversation the computer read (servers advertising `inputs`) a place that lost its device is
+   * taken as well, and `taken` names the messages the computer has not confirmed: each waits for the person, and is
+   * confirmed with the `handoffId` of its position. A conversation that changed since that version is `conversationBusy`.
    */
-  'handoff.reclaim': { params: conversationMutation, result: z.union([ack, z.strictObject({ state: z.literal('elsewhere') })]) },
+  'handoff.reclaim': {
+    params: mutation({ conversationId: id, version: z.strictObject({ seq: uint, contentRevision: uint }).optional() }),
+    result: z.union([
+      ack, z.strictObject({ state: z.literal('elsewhere') }),
+      z.strictObject({
+        place: z.literal('taken'), records: z.array(inputRecord), positions: z.array(inputPosition), locationRevision: uint, ...answered,
+      }),
+      z.strictObject({ place: z.enum(['elsewhere', 'inCloud']), ...answered }),
+    ]),
+  },
   /**
    * The computer holds no copy it can write of a conversation the restored backup shows on it: the
    * conversation goes to the cloud, where any computer can move it back. The place keeps the
    * backup's number (`locationCurrent` false), so a computer that holds a copy to write takes it
    * back with `handoff.reclaim` until a message is sent to it in the cloud. `elsewhere` when its place
-   * is not the calling computer or was set since the restore.
+   * is not the calling computer or was set since the restore. With `expectNow` (servers advertising
+   * `inputs`) the answer tells the place and the state of the conversation.
    */
-  'handoff.release': { params: conversationMutation, result: z.union([ack, z.strictObject({ state: z.literal('elsewhere') })]) },
+  'handoff.release': {
+    params: mutation({ conversationId: id, expectNow: z.literal(true).optional() }),
+    result: z.union([
+      ack, z.strictObject({ state: z.literal('elsewhere') }),
+      z.strictObject({ place: z.enum(['released', 'elsewhere']), ...answered }),
+    ]),
+  },
   'handoff.readCopy': { params: z.union([
     z.strictObject({ conversationId: id, offset: z.literal(0) }),
     z.strictObject({ conversationId: id, offset: uint.positive(), snapshotId: z.uuidv4() }),

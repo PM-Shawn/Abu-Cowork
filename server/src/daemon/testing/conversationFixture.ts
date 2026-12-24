@@ -55,7 +55,7 @@ export async function openConversation() {
   registerSnapshotMethod(router, store, runs);
   registerTaskMethods(router, createTasks(store, runs));
   registerHandoffMethods(router, store, runs, events, async () => []);
-  registerStorageMethods(router, store, service, driver, localSpaceMeter(dir), () => true, events.viewers);
+  const cleanDeleted = registerStorageMethods(router, store, service, driver, localSpaceMeter(dir), () => true, events.viewers);
   const registry = new SessionRegistry();
   const desk = await openFileSession(store, { router, events, registry });
   store.db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,workspace_kind,workspace_id,status,permission_mode,model,origin_device_id,created_at,updated_at)
@@ -64,6 +64,8 @@ export async function openConversation() {
   mkdirSync(workspaceDirectory(dir, 'empty', ID), { recursive: true });
   return {
     store, clock, events, service, driver, workers, router, registry, desk,
+    /** The sweep that removes the files of deleted conversations. */
+    cleanDeleted,
     /** Moves the clocks on, and waits for the work of the run service. */
     async advance(ms = 0) {
       clock.advance(ms);

@@ -26,6 +26,8 @@ import { abandonedTask, DELETED_AT_SQL } from './createRequests';
 import { Conclusion } from './commandAnswers';
 import { conversationNow, isDeleted, markDeleted } from './conversationNow';
 import { registerInputRevocation } from './inputMethods';
+import { undeliveredInputs } from './inputs';
+import { keepOnlyMessageFiles } from './messageFiles';
 
 const gib = 2 ** 30;
 const reserveBytes = 256 * 2 ** 20;
@@ -274,8 +276,11 @@ export async function storageUsage(store: Store, meter: SpaceMeter) {
   };
 }
 
-/** Called after RunService has released this conversation's environment. */
-export function deleteConversationFiles(store: Store, id: string, driver: EnvDriver): void {
+/**
+ * Called after RunService has released this conversation's environment. The words and the files of
+ * the messages a computer still has to fetch stay until it has them: false while there are some.
+ */
+export function deleteConversationFiles(store: Store, id: string, driver: EnvDriver): boolean {
   rejectReservedConversationId(id);
   environmentId(id);
   const { db, dataDir } = store;
@@ -289,8 +294,9 @@ export function deleteConversationFiles(store: Store, id: string, driver: EnvDri
   const shared = db.prepare('SELECT 1 FROM conversations WHERE id != ? AND deleted_at IS NULL AND COALESCE(workspace_id,id)=?').get(id, workspace);
   const removeWorkspace = row.workspace_kind !== 'cloudFolder' && !shared;
   const hashes = db.prepare('SELECT token_hash FROM shares WHERE conversation_id=?').all(id);
+  const undelivered = undeliveredInputs(store, id);
   const paths = [['conversations', id]];
-  if (removeWorkspace) paths.push(['workspaces', workspace]);
+  if (removeWorkspace && !undelivered.length) paths.push(['workspaces', workspace]);
   for (const { token_hash: hash } of hashes) {
     if (typeof hash !== 'string' || !/^[a-f0-9]{64}$/u.test(hash)) throw new Error('Invalid share token hash');
     paths.push(['shares', hash]);
@@ -303,13 +309,14 @@ export function deleteConversationFiles(store: Store, id: string, driver: EnvDri
   driver.removeConversationDirectory?.(row.id);
   // Keep the share paths in SQLite until all file removals have succeeded.
   for (const [scope, name] of paths) rmSync(join(dataDir, scope, name), { recursive: true, force: true });
+  if (removeWorkspace && undelivered.length) keepOnlyMessageFiles(store, join(dataDir, 'workspaces', workspace), undelivered);
   removeFromSearch(dataDir, id);
   store.transaction(() => {
-    db.prepare('UPDATE conversations SET files_deleted_at=? WHERE id=?').run(store.now(), id);
+    if (!undelivered.length) db.prepare('UPDATE conversations SET files_deleted_at=? WHERE id=?').run(store.now(), id);
     db.prepare('DELETE FROM shares WHERE conversation_id=?').run(id);
     db.prepare('DELETE FROM conversation_mirrors WHERE conversation_id=?').run(id);
     db.prepare('DELETE FROM mirror_chunks WHERE conversation_id=?').run(id);
-    db.prepare('UPDATE inputs SET body=NULL WHERE conversation_id=?').run(id);
+    db.prepare("UPDATE inputs SET body=NULL WHERE conversation_id=? AND NOT (state='handed' AND received_at IS NULL)").run(id);
     // The commands stay and answer a repeated request; the messages and the goals in their results go.
     // What is left still has the form of the method's result, which for `goals.set` names a goal.
     db.prepare(`UPDATE commands SET outcome=CASE kind WHEN 'create' THEN json_remove(outcome,'$.result.goal')
@@ -318,6 +325,7 @@ export function deleteConversationFiles(store: Store, id: string, driver: EnvDri
     db.prepare("DELETE FROM storage_usage WHERE scope='conversation' AND scope_id=?").run(id);
     if (removeWorkspace) db.prepare('DELETE FROM file_manifests WHERE workspace_id=?').run(workspace);
   });
+  return !undelivered.length;
 }
 
 export function reserveSpace(data: string): string {
@@ -604,7 +612,7 @@ export function registerStorageMethods(
     return { ok: true };
   });
   const cleaning = new Set<string>();
-  // Conversations whose files a backup that started meanwhile still reads: the next sweep removes them.
+  // Conversations with files that a backup which started meanwhile still reads, or that a computer still has to fetch: a later sweep removes them.
   const deferred = new Set<string>();
   const remove = async (id: string) => {
     const runs = currentService();
@@ -616,7 +624,7 @@ export function registerStorageMethods(
       deferred.add(id);
       return;
     }
-    deleteConversationFiles(store, id, driver);
+    if (!deleteConversationFiles(store, id, driver)) deferred.add(id);
   };
   const cleanup = cleanupWithRetry(store, 'Removing deleted conversation failed');
   /** One sweep of the deleted conversations; resolves to how many of them it removed the files of. */
@@ -632,6 +640,8 @@ export function registerStorageMethods(
       if (runs.hasLiveAttempt(id)) return false;
       // The database copy of a backup in progress may still list this conversation and its files.
       if (backupBusy(store)) return false;
+      // All that is left are the files of messages a computer still has to fetch.
+      if (!existsSync(join(store.dataDir, 'conversations', id)) && undeliveredInputs(store, id).length) return false;
       cleaning.add(id);
       try {
         return await cleanup.run(id, remove) && !deferred.delete(id);

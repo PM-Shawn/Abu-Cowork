@@ -42,3 +42,14 @@ export const movedInputs = z.strictObject({
   })),
 });
 export type MovedInputs = z.output<typeof movedInputs>;
+
+function sortedKeys(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(sortedKeys);
+  if (value === null || typeof value !== 'object') return value;
+  return Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([key, held]) => [key, sortedKeys(held)]));
+}
+
+/** The text both sides take the SHA-256 of for `packageSha256`: what the package holds, whatever the order of its keys. */
+export function packageDigestSource(content: Record<string, unknown>): string {
+  return JSON.stringify(sortedKeys(content));
+}

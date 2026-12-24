@@ -64,6 +64,29 @@ export function takeUpload(store: Store, deviceId: string, uploadId: string, con
     AND NOT ${GIVEN_UP_UPLOAD}`).run(conversationId, uploadId, deviceId).changes > 0;
 }
 
+/**
+ * `takeUpload` with the reason when it takes nothing. A computer that names the folder by its
+ * `manifestDigest` gets the retryable `uploadGone` for one that is not here, and uploads it again.
+ */
+export function takeUploadedFolder(store: Store, deviceId: string, conversationId: string,
+  { uploadId, manifestDigest }: { uploadId: string; manifestDigest?: string }): void {
+  if (takeUpload(store, deviceId, uploadId, conversationId)) {
+    if (manifestDigest === undefined) return;
+    const { manifest_digest: held } = store.db.prepare('SELECT manifest_digest FROM uploads WHERE id = ?').get(uploadId) as { manifest_digest: string };
+    if (!sameDigest(held, manifestDigest)) throw new RpcFailure(RpcErrorCode.invalidParams, 'The uploaded folder is another one');
+    return;
+  }
+  const upload = store.db.prepare(`SELECT device_id, state FROM uploads WHERE id = ? AND NOT ${GIVEN_UP_UPLOAD}`).get(uploadId) as
+    { device_id: string; state: string } | undefined;
+  const own = upload?.device_id === deviceId;
+  if (manifestDigest !== undefined && (!own || upload.state === 'committed')) {
+    throw new RetryableRpcFailure(RpcErrorCode.uploadGone, 'The uploaded folder is not here any more');
+  }
+  if (!own) throw new RpcFailure(RpcErrorCode.notFound, 'Upload not found');
+  if (upload.state !== 'committed') throw new RetryableRpcFailure(RpcErrorCode.invalidParams, 'The upload is not committed');
+  throw new RpcFailure(RpcErrorCode.invalidParams, 'The upload already belongs to a task');
+}
+
 /** Whether the conversation works in a cloud folder that was deleted. */
 export function cloudFolderDeleted(store: Store, conversationId: string): boolean {
   return store.db.prepare(`SELECT 1 FROM conversations c JOIN cloud_folders f ON f.id = c.workspace_id
@@ -199,24 +222,8 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
 
   function workspaceFor(deviceId: string, conversationId: string, workspace: CreateParams['workspace']): { kind: WorkspaceKind; id: string } {
     if (workspace.kind === 'upload') {
-      const { uploadId, manifestDigest } = workspace;
-      if (takeUpload(store, deviceId, uploadId, conversationId)) {
-        if (manifestDigest !== undefined) {
-          const { manifest_digest: held } = store.db.prepare('SELECT manifest_digest FROM uploads WHERE id = ?').get(uploadId) as { manifest_digest: string };
-          if (!sameDigest(held, manifestDigest)) throw new RpcFailure(RpcErrorCode.invalidParams, 'The uploaded folder is another one');
-        }
-        return { kind: 'upload', id: uploadId };
-      }
-      const upload = store.db.prepare(`SELECT device_id, state FROM uploads WHERE id = ? AND NOT ${GIVEN_UP_UPLOAD}`).get(uploadId) as
-        { device_id: string; state: string } | undefined;
-      const own = upload?.device_id === deviceId;
-      // The computer that names the folder by its digest uploads it again.
-      if (manifestDigest !== undefined && (!own || upload.state === 'committed')) {
-        throw new RetryableRpcFailure(RpcErrorCode.uploadGone, 'The uploaded folder is not here any more');
-      }
-      if (!own) throw new RpcFailure(RpcErrorCode.notFound, 'Upload not found');
-      if (upload.state !== 'committed') throw new RetryableRpcFailure(RpcErrorCode.invalidParams, 'The upload is not committed');
-      throw new RpcFailure(RpcErrorCode.invalidParams, 'The upload already belongs to a task');
+      takeUploadedFolder(store, deviceId, conversationId, workspace);
+      return { kind: 'upload', id: workspace.uploadId };
     }
     if (workspace.kind === 'cloudFolder') {
       const folder = store.db.prepare('SELECT id FROM cloud_folders WHERE id = ? AND deleted_at IS NULL').get(workspace.cloudFolderId);

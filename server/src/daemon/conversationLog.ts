@@ -7,7 +7,7 @@ import type { Store } from '../store/store';
 /** What the server did to a conversation by itself, or as the effect of a device's command. */
 export type ServerEventKind =
   | 'input.added' | 'input.running' | 'input.waiting' | 'input.requeued' | 'input.ended' | 'input.revoked'
-  | 'move.ready' | 'move.ended' | 'location.released' | 'restore';
+  | 'move.ready' | 'move.ended' | 'location.released' | 'device.removed' | 'restore';
 
 /** The device request a command is about, other than the one that carries it. */
 export interface TargetRequest { deviceId: string; requestId: string }
@@ -73,10 +73,10 @@ export function recordedCommand(store: Store, deviceId: string, requestId: strin
   return row && { kind: row.kind, conversationId: row.conversation_id, seq: row.seq, digest: row.digest, outcome: JSON.parse(row.outcome) as CommandOutcome };
 }
 
-/** The device took the request back (`inputs.revoke`, `handoff.toDevice.revoke`): it has no effect any more. */
+/** The device took the request back (`inputs.revoke`, `handoff.toDevice.revoke`, `handoff.toCloud.revoke`): it has no effect any more. */
 export function isRevokedRequest(store: Pick<Store, 'db'>, deviceId: string, requestId: string): boolean {
   return store.db.prepare(`SELECT 1 FROM revocations WHERE device_id = ? AND source_request_id = ?
-    UNION ALL SELECT 1 FROM commands WHERE target_device_id = ? AND target_request_id = ? AND kind = 'moveBack.revoke'`)
+    UNION ALL SELECT 1 FROM commands WHERE target_device_id = ? AND target_request_id = ? AND kind IN ('moveBack.revoke', 'toCloud.revoke')`)
     .get(deviceId, requestId, deviceId, requestId) !== undefined;
 }
 

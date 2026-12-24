@@ -33,6 +33,7 @@ import { createCloudFolders, registerCloudFolderMethods } from './cloudFolders';
 import { holdWorkingFolder } from './heldFolder';
 import { createResults, registerResultMethods } from './results';
 import { registerMirrorMethods } from './mirrors';
+import { leaveDevices } from './deviceRemoval';
 import { registerHandoffMethods } from './handoff';
 import { applyFileOps } from './fileOps';
 import { registerInputMethods } from './inputMethods';
@@ -235,9 +236,10 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
   let uploads: Uploads | null = null;
   /** The cloud folders of the running link services; each start of them replaces it. */
   let cloudFolders: ReturnType<typeof createCloudFolders> | null = null;
+  const leaving = options.runs && driver ? (deviceIds: readonly string[]) => leaveDevices(store, startedRunService(() => runs)(), deviceIds) : undefined;
   const startLink = async () => {
     const started = await startLinkServices({ store, identity, versions: options.versions, bindPort: options.port,
-      gate: () => gate, browser: () => browser, trialPending: () => trialPending });
+      gate: () => gate, browser: () => browser, trialPending: () => trialPending, leaveDevices: leaving });
     uploads?.stop();
     uploads = createUploads(store, started.transfers);
     registerUploadMethods(started.router, uploads);
@@ -494,7 +496,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
         if (typeof deviceId !== 'string' || !listDevices(store).some((device) => device.deviceId === deviceId)) {
           throw new AdminError(`没有编号为 ${String(deviceId)} 的设备`);
         }
-        await removePairedDevices({ store, registry: link.registry, transfers: link.transfers, gate: () => gate }, [deviceId]);
+        await removePairedDevices({ store, registry: link.registry, transfers: link.transfers, gate: () => gate, leaveDevices: leaving }, [deviceId]);
         await syncBrowserPermissions();
         return { ok: true };
       }

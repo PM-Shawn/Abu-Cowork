@@ -60,9 +60,10 @@ import { JobRecords } from './jobRecords';
 import { builtinDeviceTools, invokeLocalStep, lookupDeviceApproval, publishDeviceStepDenied } from './localStep';
 import { activeHandoff, clearMove, closeMove, expiredMoves, requireNotMoving, type MoveCause } from './moves';
 import {
-  acceptSteering, addInput, continueQueue, conversationsWithQueue, deferInput, digestOfInput, endInput, endInputs, endRetryWait, findInput, finishStopped, grantInput, handInputs, holdAfter,
-  holdOf, inputBody, inputOfRun, inputSender, inputText, isMessage, isPending, isSaved, movingInputs, nextInput, openInputs, prepareInput, requireNotRevoked, resendInput,
-  retryInput, retryWaits, returnPrepared, saveInputStart, sendInput, settleInputs, takeInput, takeSteering, usesEnvironment, type BroughtBy, type InputRow, type InputSource, type InputStart,
+  acceptSteering, addInput, bringInput, continueQueue, conversationsWithQueue, deferInput, digestOfInput, endInput, endInputs, endRetryWait, endReturned, findInput, finishStopped,
+  grantInput, handInputs, holdAfter, holdOf, holdQueue, inputBody, inputOfRun, inputSender, inputText, isMessage, isPending, isSaved, movingInputs, nextInput, openInputs, prepareInput,
+  requireNotRevoked, resendInput, retryInput, retryWaits, returnPrepared, returnUnconfirmed, saveInputStart, sendInput, settleInputs, takeInput, takeSteering, usesEnvironment,
+  type BroughtBy, type BroughtInput, type Hold, type InputRow, type InputSource, type InputStart,
 } from './inputs';
 import { applyFileOps, onFileOpsFinished, requireFinishedFileOps } from './fileOps';
 import { heldRunKey, holdRun, restoreHeldRun, type HeldRun } from './heldRuns';
@@ -1174,6 +1175,59 @@ export class RunService {
       if (inputs.some(input => input.paused && !input.mayHaveRun)) holdAfter(this.store, id, 'pausedHere');
       holdAfter(this.store, id, 'toCloud');
       this.startNextInput(id);
+    });
+  }
+
+  /**
+   * Takes the messages `inputs` a computer gives back with the conversation, whose files hold the
+   * messages `saved`. The work goes on for a turn that has not ended (`continuation`), a message in
+   * the queue or an armed goal, and for nothing else. A goal whose message waits, or was taken out
+   * of the conversation there, waits for the person.
+   */
+  bringInputs(id: string, inputs: readonly BroughtInput[], { hold, saved, continuation }: { hold: Hold; saved: ReadonlySet<string>; continuation?: string },
+    broughtBy: BroughtBy): void {
+    this.store.transaction(() => {
+      const kept = new Set(inputs.map(({ record }) => record.messageId));
+      const goals = new Set(endReturned(this.store, id, broughtBy.deviceId, kept, saved).map(row => row.goal_id));
+      if (continuation !== undefined) {
+        addInput(this.store, id, { messageId: randomUUID(), source: 'handoff', hidden: true, content: continuation, timestamp: this.store.now(), broughtBy });
+      }
+      for (const input of inputs) {
+        const { messageId, goalId } = input.record;
+        bringInput(this.store, id, input, broughtBy);
+        const row = findInput(this.store, id, messageId)!;
+        if (row.fact === 'finished' || isSaved(row, saved)) endInput(this.store, row, true);
+        else if (input.waits) goals.add(goalId ?? null);
+      }
+      for (const goalId of goals) if (goalId !== null) this.goals.pauseGoal(id, goalId, () => {});
+      if (hold === 'user') holdAfter(this.store, id, 'pausedHere');
+      holdAfter(this.store, id, 'toCloud');
+      if (this.startNextInput(id)) return;
+      this.setConversationStatus(id, 'finished');
+      this.stageLastState(id);
+      this.store.afterCommit(failed => { if (!failed) this.goals.resumeArmedGoal(id); });
+    });
+  }
+
+  /**
+   * The device is being removed, and had a part in the conversation: it held it, had asked for its
+   * move, or was given messages it never confirmed. Its move ends, those messages come back, and
+   * nothing starts here until the person continues the conversation.
+   */
+  leaveDevice(id: string, deviceId: string): void {
+    this.store.transaction(() => {
+      if (activeHandoff(this.store, id)?.deviceId === deviceId) {
+        closeMove(this.store, id, { move: 'superseded' }, () => this.restoreHandoffRun(id), { recorded: false });
+      }
+      returnUnconfirmed(this.store, id, deviceId);
+      const activation = this.goals.activations.get(id);
+      if (activation?.armed) this.goals.pauseGoal(id, activation.goalId, () => {});
+      const run = this.activeRun(id);
+      if (run && !run.stop_at_step_boundary) this.stopRun(run.id);
+      holdQueue(this.store, id);
+      holdAfter(this.store, id, 'stop');
+      appendEvent(this.store, id, 'device.removed', { deviceId });
+      if (this.store.db.prepare("SELECT 1 FROM conversations WHERE id=? AND location='cloud'").get(id)) this.inputsChanged(id);
     });
   }
 
@@ -3437,17 +3491,21 @@ export class RunService {
 
   /**
    * `handoff.reclaim`: a computer continued the conversation after the backup the server was
-   * restored from. Its move back ends and its run stops with `restoredElsewhere`.
+   * restored from. Its move back ends and its run stops with `restoredElsewhere`. With `handoffId`
+   * the messages of the person go to that computer, which confirms them under this id.
    */
-  reclaimConversation(conversationId: string, by?: string): void {
-    this.endConversationWork(conversationId, { endedBy: 'reclaimed', by }, 'restoredElsewhere');
+  reclaimConversation(conversationId: string, by: string, handoffId?: string): void {
+    this.endConversationWork(conversationId, { endedBy: 'reclaimed', by }, 'restoredElsewhere', () => {
+      if (handoffId !== undefined) this.handInputs(conversationId, by, handoffId);
+    });
   }
 
-  private endConversationWork(conversationId: string, end: MoveCause, reason?: RunFailureReason): void {
+  private endConversationWork(conversationId: string, end: MoveCause, reason?: RunFailureReason, hand?: () => void): void {
     this.store.transaction(() => {
       this.endMove(conversationId, end);
       // The notice of a move that failed earlier.
       clearMove(this.store, conversationId);
+      hand?.();
       this.endInputs(conversationId);
       const run = this.activeRun(conversationId);
       // `recordEnd` keeps this reason for a run that ends as stopped.

@@ -2,8 +2,8 @@ import type { CommandKind } from '@abu/protocol';
 import type { Store } from '../store/store';
 import { conversationNow } from './conversationNow';
 import { readConversationGoal } from './goals';
-import { recordOf, preparationOf } from './inputRecords';
-import { findInput } from './inputs';
+import { positionOf, preparationOf, recordOf } from './inputRecords';
+import { findInput, unconfirmedInputs } from './inputs';
 import { activeConversationRun, queuePositions } from './queue';
 
 /** What a request about a conversation decided, as its command keeps it; its answer is read again each time (`answerOf`). */
@@ -69,6 +69,11 @@ export function answerOf(store: Store, deviceId: string, { kind, conversationId,
     case 'input.revoke': {
       const { messageId: _messageId, ...fixed } = result;
       return { ...fixed, ...answered };
+    }
+    case 'reclaim': {
+      if (result.place !== 'taken') return { ...result, ...answered };
+      const rows = unconfirmedInputs(store, conversationId, deviceId);
+      return { ...result, records: rows.map(recordOf), positions: rows.map(row => positionOf(store, row, deviceId)), ...answered };
     }
     case 'retryNow':
       return { ...result, preparation: preparationOf(store, conversationId), ...answered };

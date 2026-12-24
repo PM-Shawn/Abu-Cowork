@@ -121,7 +121,8 @@ export function releaseToCloud(store: Pick<Store, 'db' | 'now'>, conversationId:
 
 /**
  * Marks devices removed and returns their public keys. The conversations a restored backup shows
- * on a removed computer go back to the cloud (`releaseToCloud`); a place set since the restore stays.
+ * on a removed computer go back to the cloud (`releaseToCloud`). A place set since the restore
+ * loses its number: nobody writes there any more, and another computer takes it with `handoff.reclaim`.
  */
 export function removeDevices(store: Pick<Store, 'db' | 'now' | 'transaction'>, deviceIds: string[]): Device[] {
   return store.transaction(() => {
@@ -136,6 +137,7 @@ export function removeDevices(store: Pick<Store, 'db' | 'now' | 'transaction'>, 
         releaseToCloud(store, conversationId, id);
         appendEvent(store, conversationId, 'location.released', { deviceId: id });
       }
+      store.db.prepare("UPDATE conversations SET location_epoch = NULL WHERE location = 'device' AND device_id = ?").run(id);
       removed.push(device);
     }
     return removed;

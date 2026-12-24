@@ -1,4 +1,4 @@
-import { lstatSync, rmSync } from 'node:fs';
+import { lstatSync, readdirSync, rmSync } from 'node:fs';
 import { CLOUD_ATTACHMENT_DIR } from '@/core/cloud/attachments';
 import { backupBusy } from '../backup/operation';
 import type { Workspace } from '../env/driver';
@@ -32,11 +32,13 @@ export function leavingMessageFiles(store: Store, conversationId: string, messag
 /**
  * Where the files of the message are, below the folder the conversation works in, on a computer by
  * now or not. A message sent again reads those of the one it was made from, and the first message of
- * a task those that came with the uploaded folder. Undefined when the conversation is gone.
+ * a task those that came with the uploaded folder. Undefined when the conversation is gone; a
+ * deleted one keeps those a computer still has to fetch.
  */
 export function messageFilesFolder(store: Store, row: InputRow): { root: string; folders: string[] } | undefined {
-  const place = store.db.prepare('SELECT workspace_kind, workspace_id FROM conversations WHERE id = ? AND deleted_at IS NULL')
-    .get(row.conversation_id) as { workspace_kind: Workspace['kind'] | null; workspace_id: string | null } | undefined;
+  const place = store.db.prepare('SELECT workspace_kind, workspace_id FROM conversations WHERE id = ? AND (deleted_at IS NULL OR ?)')
+    .get(row.conversation_id, Number(row.state === 'handed' && row.received_at === null)) as
+    { workspace_kind: Workspace['kind'] | null; workspace_id: string | null } | undefined;
   if (!place) return undefined;
   const root = workspaceDirectory(store.dataDir, place.workspace_kind ?? 'empty', place.workspace_id ?? row.conversation_id);
   const earlier = inputOrigin(row).filter(({ conversationId }) => conversationId === row.conversation_id).map(({ messageId }) => messageId);
@@ -44,6 +46,19 @@ export function messageFilesFolder(store: Store, row: InputRow): { root: string;
   const group = inFolder(root, [CLOUD_ATTACHMENT_DIR], () => groups.find(name => lstatSync(name, { throwIfNoEntry: false })?.isDirectory()),
     { unavailable: () => undefined });
   return { root, folders: group === undefined ? [CLOUD_ATTACHMENT_DIR] : [CLOUD_ATTACHMENT_DIR, group] };
+}
+
+/** Removes everything in the folder of a deleted conversation but the files of the messages `rows`, which a computer still has to fetch. */
+export function keepOnlyMessageFiles(store: Store, root: string, rows: readonly InputRow[]): void {
+  const kept = new Set(rows.flatMap(row => {
+    const [, group] = messageFilesFolder(store, row)?.folders ?? [];
+    return group === undefined ? (JSON.parse(row.attachments) as { name: string }[]).map(({ name }) => name) : [group];
+  }));
+  const clear = (stays: (name: string) => boolean) => {
+    for (const name of readdirSync('.')) if (!stays(name)) rmSync(name, { recursive: true, force: true });
+  };
+  inFolder(root, [], () => clear(name => name === CLOUD_ATTACHMENT_DIR), { unavailable: () => undefined });
+  inFolder(root, [CLOUD_ATTACHMENT_DIR], () => clear(name => kept.has(name)), { unavailable: () => undefined });
 }
 
 /**

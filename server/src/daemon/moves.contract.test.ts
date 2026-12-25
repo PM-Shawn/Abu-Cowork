@@ -10,6 +10,7 @@ import { readConversationGoal } from './goals';
 import { registerHandoffMethods } from './handoff';
 import { addInput, findInput, holdAfter, holdOf, openInputs, type NewInput } from './inputs';
 import { unfinishedMove } from './moves';
+import { conversationDirectory } from './runState';
 import { ID, openConversation } from './testing/conversationFixture';
 import { openFileSession, type FileSession } from './testing/fileServer';
 import { LocalEnvDriver } from './testing/localEnvDriver';
@@ -64,6 +65,14 @@ function twoWaiting() {
   hold1('uncertain', { mayHaveRun: true });
   f.store.db.prepare('INSERT OR IGNORE INTO conversation_heads(conversation_id, seq) VALUES(?, 0)').run(ID);
   holdAfter(f.store, ID, 'stop');
+}
+
+/** The run of the message `messageId` waits for the answer to a question. */
+function runWaitsFor(messageId: string) {
+  f.store.db.prepare("INSERT INTO runs(id,conversation_id,source,state,waiting_for,started_at,input_id) VALUES('run',?,'user','waiting','question',1,?)").run(ID, messageId);
+  f.store.db.prepare("UPDATE inputs SET state='running', fact='mayHaveRun', ran_in=?, run_id='run' WHERE message_id=?").run(ID, messageId);
+  f.store.db.prepare("INSERT INTO questions(id,run_id,conversation_id,tool_use_id,prompt,revision,state,created_at) VALUES('q','run',?,'ask',?,0,'pending',1)")
+    .run(ID, JSON.stringify({ payload: { questions: [{ header: 'Report', question: 'Where should it go?' }] } }));
 }
 
 const ask = (requestId = newRequestId(), locationRevision = 0) =>
@@ -202,6 +211,25 @@ describe('the package of a move', () => {
     expect(readConversationGoal(f.store, ID)).toMatchObject(paused);
   });
 
+  it('says that a turn is unfinished when the conversation holds its message already', async () => {
+    hold1('asked');
+    runWaitsFor('asked');
+    writeFileSync(join(conversationDirectory(f.store.dataDir, ID), 'messages.jsonl'),
+      `${JSON.stringify({ id: 'asked', role: 'user', content: 'Words of asked', timestamp: 1, loopId: 'run', runState: 'running' })}\n`);
+    const { package: moved } = (await readPackage(await moveReady())).payload;
+    expect(moved.unfinishedTurn).toBe(true);
+    expect(moved.inputs!.records).toEqual([]);
+  });
+
+  it('leaves a round of the goal to the goal, and says nothing of a conversation that rests', async () => {
+    expect((await readPackage(await moveReady())).payload.package).not.toHaveProperty('unfinishedTurn');
+    f.service.goals.setGoal(ID, { objective: 'Audit reports', goalId: 'goal-1' });
+    await client.call('tasks.stop', { conversationId: ID, clientRequestId: newRequestId() });
+    hold1('round', { goalId: 'goal-1', hidden: true });
+    runWaitsFor('round');
+    expect((await readPackage(await moveReady())).payload.package).not.toHaveProperty('unfinishedTurn');
+  });
+
   it('takes a message along as never run when the move meets it before its worker starts', async () => {
     const opening = heldEnvironment();
     hold1('one');
@@ -310,12 +338,11 @@ describe('the end of a move', () => {
 
   it('is ended by a stop that names the run it holds, and by no other', async () => {
     hold1('asked');
-    f.store.db.prepare("INSERT INTO runs(id,conversation_id,source,state,waiting_for,started_at,input_id) VALUES('run',?,'user','waiting','question',1,'asked')").run(ID);
-    f.store.db.prepare("UPDATE inputs SET state='running', fact='mayHaveRun', ran_in=?, run_id='run' WHERE message_id='asked'").run(ID);
-    f.store.db.prepare("INSERT INTO questions(id,run_id,conversation_id,tool_use_id,prompt,revision,state,created_at) VALUES('q','run',?,'ask',?,0,'pending',1)")
-      .run(ID, JSON.stringify({ payload: { questions: [{ header: 'Report', question: 'Where should it go?' }] } }));
+    runWaitsFor('asked');
     const requestId = await moveReady();
-    expect((await readPackage(requestId)).payload.package.inputs).toMatchObject({ positions: [{ messageId: 'asked', state: 'waiting' }] });
+    const { package: moved } = (await readPackage(requestId)).payload;
+    expect(moved.inputs).toMatchObject({ positions: [{ messageId: 'asked', state: 'waiting' }] });
+    expect(moved).not.toHaveProperty('unfinishedTurn');
     const stop = (seen: string | null) => office.client.call('tasks.stop', { conversationId: ID, seen, clientRequestId: newRequestId() });
     expect(await stop(null)).toMatchObject({ stopped: false });
     expect(await stop('another')).toMatchObject({ stopped: false });

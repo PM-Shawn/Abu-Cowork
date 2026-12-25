@@ -4,7 +4,7 @@
  * this file directly.
  */
 import { z } from 'zod';
-import { inputRecord } from '../../../protocol/src/index.ts';
+import { inputRecord, movedInputs } from '../../../protocol/src/index.ts';
 import { localTask } from './operations.ts';
 
 const id = z.string().min(1);
@@ -25,12 +25,28 @@ const inputBatch = location.extend({ inputs: z.array(input) }).refine(
 export const localInput = location.extend({
   dataEpoch: id.optional(), record: inputRecord, position: z.int(), state: z.enum(['queued', 'waiting', 'running', 'ended']),
   accepted: z.boolean(), opId: id.nullable(),
+  /** Where the files of the message are on this computer, by their names. */
+  files: z.record(z.string(), id),
+  /** The move that brought it, and whether the server still holds the message until it knows that it arrived. */
+  handoffId: id.nullable(), unconfirmed: z.boolean(),
 }).refine(({ conversationId, record }) => record.conversationId === conversationId, 'Input owner mismatch');
 export type LocalInput = z.infer<typeof localInput>;
 
 export const pendingRequests = {
   'ops.get': z.strictObject({ kind: z.literal('createTask'), serverId: id, requestId: id, uploadKey: id }),
-  'inputs.list': z.union([z.strictObject({}), z.strictObject({ localConversationId: id, messageIds: z.array(id) })]),
+  'inputs.list': z.union([
+    z.strictObject({}), z.strictObject({ localConversationId: id, messageIds: z.array(id) }),
+    // The messages of a move the server has not heard about, those that ended here among them.
+    location.extend({ handoffId: id }),
+  ]),
+  /**
+   * The messages that came with a conversation from the cloud, in their order. `saved` are the
+   * messages its files hold. `check` only compares them with what this computer has.
+   */
+  'inputs.receive': location.extend({ handoffId: id, inputs: movedInputs, saved: z.array(id), check: z.literal(true).optional() }),
+  'inputs.keepFiles': target.extend({ files: z.record(z.string(), id) }),
+  /** The server knows that the messages of the move arrived. */
+  'inputs.confirm': location.extend({ handoffId: id }),
   'inputs.save': z.union([
     inputBatch.safeExtend({
       saved: z.array(id).optional(), transferred: z.array(id).optional(),

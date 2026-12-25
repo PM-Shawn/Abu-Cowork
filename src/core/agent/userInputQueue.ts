@@ -35,6 +35,10 @@ export interface QueuedInput {
   cloudOrigin?: CloudInputOrigin;
   paused?: boolean;
   mayHaveRun?: boolean;
+  /** The server handed the message over and does not know yet that it arrived. */
+  unconfirmed?: boolean;
+  /** Not all files of the message are on this computer yet. It starts once they are, and the ones behind it wait with it. */
+  missingFiles?: boolean;
   attachments?: string[];
   images?: ImageAttachment[];
   imageEditRequest?: ImageEditRequest;
@@ -261,7 +265,7 @@ export function dequeueNextUserInput(conversationId: string): QueuedInput | unde
   const steeringRun = steeringRuns.get(conversationId);
   const index = queue.findIndex((qi) => !qi.isSystem && canRunQueuedInput(conversationId, qi)
     && !(isSteeringInput(qi) && steeringRun !== undefined && qi.runId === steeringRun));
-  if (index < 0) return undefined;
+  if (index < 0 || queue[index].missingFiles) return undefined;
 
   const item = queue[index];
   const next = [...queue.slice(0, index), ...queue.slice(index + 1)];
@@ -413,6 +417,15 @@ export function restoreDequeuedUserInput(conversationId: string, item: QueuedInp
     inputQueues.set(conversationId, next);
     pausedUserQueues.add(conversationId);
   }
+  notifyListeners();
+}
+
+/** Puts what is known now about a waiting message in its place. The queue goes on or waits as before. */
+export function updateQueuedInput(conversationId: string, item: QueuedInput): void {
+  const queue = inputQueues.get(conversationId) ?? [];
+  const isSame = ({ id, cloudOrigin }: QueuedInput) => id === item.id && !!cloudOrigin && !!item.cloudOrigin && sameCloudOrigin(item.cloudOrigin, cloudOrigin);
+  if (!queue.some(isSame)) return;
+  inputQueues.set(conversationId, queue.map(entry => (isSame(entry) ? item : entry)));
   notifyListeners();
 }
 

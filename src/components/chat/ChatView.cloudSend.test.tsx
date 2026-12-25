@@ -650,7 +650,7 @@ describe('ChatView cloud sends', () => {
       return convId;
     }
 
-    /** What `completeInstalled` leaves once the conversation is back on this computer. */
+    /** What a completed move leaves once the conversation is back on this computer. */
     function movedBack(convId: string) {
       useHandoffStore.setState({ conversations: { [convId]: 'device' }, sent: {} });
       useChatStore.setState((state) => {

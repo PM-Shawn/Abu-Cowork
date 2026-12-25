@@ -134,7 +134,7 @@ describe('a delete whose answer is lost with the connection', () => {
       return null;
     });
     useChatStore.setState({ conversations: {}, conversationIndex: {}, activeConversationId: null, loadFailures: {} });
-    useHandoffStore.setState({ conversations: {}, outgoing: {}, incoming: {}, installed: {}, epochs: {}, sent: {}, serverConversations: {} });
+    useHandoffStore.setState({ conversations: {}, moveBacks: {}, outgoing: {}, epochs: {}, sent: {}, serverConversations: {} });
     useCloudTaskStore.setState({ links: {}, goals: {}, sends: {}, uploadRequests: {}, writeBackTurns: {}, conversations: {}, deletedHere: {} });
     await cloudConnection.connect();
     expect(cloudConnection.getSnapshot().status).toBe('connected');

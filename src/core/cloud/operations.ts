@@ -6,7 +6,7 @@
  * process loads this file directly.
  */
 import { z } from 'zod';
-import { conversationNow, inputRecord, methods } from '../../../protocol/src/index.ts';
+import { conversationNow, handoffPayload, inputRecord, methods, teamDefinition } from '../../../protocol/src/index.ts';
 
 const id = z.string().min(1);
 const uint = z.int().nonnegative();
@@ -21,7 +21,7 @@ export type OperationState = z.infer<typeof operationState>;
 /** What happens to a record. `publish`, `ask` and `complete` are requests written to the server. */
 export type OperationEvent =
   | 'publish' | 'uploadDone' | 'uploadBlocked' | 'retryUpload' | 'newUpload' | 'pack' | 'ask' | 'conclude' | 'refuse'
-  | 'moveAccepted' | 'packageSaved' | 'folderMissing' | 'folderChosen' | 'complete' | 'packageChanged';
+  | 'moveAccepted' | 'packageSaved' | 'folderMissing' | 'folderChosen' | 'complete' | 'packageChanged' | 'filesInstalled';
 type Change = readonly [event: OperationEvent, from: OperationState, to: OperationState];
 
 const ASK: Change[] = [['ask', 'prepared', 'asked'], ['ask', 'asked', 'asked'], ['conclude', 'asked', 'concluded']];
@@ -67,6 +67,8 @@ export const OPERATION_KINDS = {
       ['complete', 'received', 'completing'], ['complete', 'completing', 'completing'], ['packageChanged', 'completing', 'receiving'],
       ['conclude', 'requested', 'concluded'], ['conclude', 'receiving', 'concluded'], ['conclude', 'received', 'concluded'],
       ['conclude', 'needsFolder', 'concluded'], ['conclude', 'completing', 'concluded'],
+      // A move that was completed before it could be taken back ends with the answer of the revoke.
+      ['filesInstalled', 'concluded', 'concluded'], ['filesInstalled', 'completing', 'completing'],
     ],
   },
   reclaim: { methods: ['handoff.reclaim'], required: ['version'], changes: ASK },
@@ -145,7 +147,13 @@ export const operation = z.strictObject({
   params: jsonObject,
   /** `key`: the `uploads.begin` request in use; files of a cloud folder have none. `id`: the server's upload. */
   upload: z.strictObject({ key: z.uuidv4().optional(), id: id.optional(), done: z.boolean() }).optional(),
-  moveBack: z.strictObject({ completeRequestId: z.uuidv4(), handoffId: id.optional(), packageVersion: uint.optional() }).optional(),
+  moveBack: z.strictObject({
+    completeRequestId: z.uuidv4(), handoffId: id.optional(), packageVersion: uint.optional(),
+    /** The folder the person chose for the files the cloud changed. */
+    folder: id.optional(),
+    /** The conversation is this computer's again: its files are never written from the package a second time. */
+    filesInstalled: z.literal(true).optional(),
+  }).optional(),
   /** The record a revoke takes back. */
   targetOpId: z.uuidv4().optional(),
   then: then.optional(),
@@ -171,9 +179,9 @@ export type NewOperation = z.infer<typeof newOperation>;
 
 const step = z.strictObject({ opId: z.uuidv4(), version: z.int().positive() });
 export const operationChange = z.discriminatedUnion('event', [
-  z.strictObject({ event: z.enum(['uploadDone', 'retryUpload', 'refuse', 'moveAccepted', 'folderMissing', 'folderChosen', 'packageChanged']) }),
+  z.strictObject({ event: z.enum(['uploadDone', 'retryUpload', 'refuse', 'moveAccepted', 'folderMissing', 'packageChanged', 'filesInstalled']) }),
   z.strictObject({ event: z.literal('uploadBlocked'), problem }),
-  z.strictObject({ event: z.literal('packageSaved'), handoffId: id, packageVersion: uint }),
+  z.strictObject({ event: z.literal('folderChosen'), folder: id }),
   z.strictObject({ event: z.literal('conclude'), outcome }),
 ]);
 export type OperationChange = z.infer<typeof operationChange>;
@@ -188,6 +196,8 @@ export const operationRequests = {
   'operations.uploadBegun': step.extend({ uploadId: id }),
   'operations.newUpload': step,
   'operations.packed': step.extend({ params: jsonObject, package: jsonObject }),
+  /** Keeps what the server prepared for a move to this computer, in place of an earlier version of it. */
+  'operations.received': step.extend({ package: jsonObject }),
   'operations.package': z.strictObject({ opId: z.uuidv4() }),
   /** The upload row with the files of the record; null without files, and once the record is closed. */
   'operations.files': z.strictObject({ opId: z.uuidv4() }),
@@ -409,10 +419,8 @@ export function changedOperation(op: Operation, change: OperationChange): Operat
       return movedOn(op, change.event, { upload: { ...op.upload, done: true } });
     case 'uploadBlocked': return movedOn(op, change.event, { problem: change.problem });
     case 'retryUpload': return movedOn(op, change.event, { problem: undefined });
-    case 'packageSaved': {
-      const { event, ...saved } = change;
-      return movedOn(op, event, { moveBack: { ...op.moveBack!, ...saved } });
-    }
+    case 'folderChosen': return movedOn(op, change.event, { moveBack: { ...op.moveBack!, folder: change.folder } });
+    case 'filesInstalled': return movedOn(op, change.event, { moveBack: { ...op.moveBack!, filesInstalled: true } });
     case 'conclude': {
       const { now } = change.outcome;
       if (now && (now.dataEpoch !== op.line.dataEpoch || now.pairing.deviceId !== op.line.deviceId)) {
@@ -443,6 +451,22 @@ export function packedOperation(op: Operation, params: Operation['params'], valu
   if (checked.conversationId !== op.subject || checked.clientRequestId !== op.params.clientRequestId
     || checked.packageSha256 === undefined || checked.uploadId !== undefined) throw new Error('The package belongs to another request');
   return { record: movedOn(op, 'pack', { params: checked }), content: jsonObject.parse(content) };
+}
+
+/**
+ * What is kept of a move to this computer: the content of `handoff.pending.read`, and the team of
+ * the conversation when this computer does not have it (null when the server has none either).
+ */
+export const receivedPackage = handoffPayload.extend({ team: teamDefinition.nullable().optional() });
+
+/** The move to this computer with what the server prepared for it. */
+export function receivedOperation(op: Operation, value: Operation['params']): Operation {
+  const { conversationId, requestId, deviceId, handoffId, packageVersion } = receivedPackage.parse(value);
+  if (op.kind !== 'toDevice' || conversationId !== op.subject || requestId !== op.params.clientRequestId || deviceId !== op.line.deviceId) {
+    throw new Error('The package belongs to another request');
+  }
+  if (handoffId === undefined || packageVersion === undefined) throw new Error('The package names no version');
+  return movedOn(op, 'packageSaved', { moveBack: { ...op.moveBack!, handoffId, packageVersion } });
 }
 
 /** The request that lets the server drop what `op` uploaded. */

@@ -5,7 +5,7 @@
  * edge, each cancellable. They are not transcript turns until the current
  * task has reached a terminal state.
  */
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, onTestFinished, vi } from 'vitest';
 import { render as renderBare, screen, cleanup, act, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { ComponentProps, ReactElement, ReactNode } from 'react';
@@ -13,6 +13,7 @@ import { DesignSystemProvider } from '@/components/ds/provider';
 import QueuedMessagesStrip from './QueuedMessagesStrip';
 import { AgentLoopDispatchError } from '@/core/agent/agentLoopDispatchError';
 import type { ImageEditRequest } from '@/types/media';
+import { setQueueOriginReader } from '@/core/agent/queuedInputOrigin';
 import {
   enqueueUserInput,
   clearInputQueue,
@@ -25,6 +26,7 @@ import {
   endSteeringRun,
   isUserInputQueuePaused,
   requeueUserInput,
+  updateQueuedInput,
 } from '@/core/agent/userInputQueue';
 import { useChatStore } from '@/stores/chatStore';
 import {
@@ -203,6 +205,44 @@ describe('QueuedMessagesStrip', () => {
     expect(getQueuedInputs(CONV)).toEqual([]);
     expect(desk.act('operations.offers')).toMatchObject([{ editing: true, task: { record: { messageId: 'M' } } }]);
     clearAllComposerDrafts();
+  });
+
+  it('offers no way to take a message out while the server does not know that it arrived', () => {
+    const item = { id: 'M', text: '核对数字', timestamp: 7, cloudOrigin: { ...LINE, conversationId: 'cloud-1' } };
+    restoreDequeuedUserInput(CONV, { ...item, unconfirmed: true });
+    render(<QueuedMessagesStrip conversationId={CONV} />);
+    expect(screen.getByText('核对数字')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '放回输入框' })).toBeNull();
+    expect(screen.queryByRole('button', { name: zhCNStrip.cancel })).toBeNull();
+    act(() => updateQueuedInput(CONV, item));
+    expect(screen.getByRole('button', { name: '放回输入框' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: zhCNStrip.cancel })).toBeTruthy();
+  });
+
+  it('starts nothing, and stays resumed, while the files of the first message are on their way', async () => {
+    const cloudOrigin = { ...LINE, conversationId: 'cloud-1' };
+    setQueueOriginReader(() => cloudOrigin);
+    onTestFinished(() => setQueueOriginReader(() => undefined));
+    restoreDequeuedUserInput(CONV, { id: 'M', text: '读一下附件', timestamp: 7, cloudOrigin, missingFiles: true });
+    render(<QueuedMessagesStrip conversationId={CONV} />);
+    await userEvent.setup().click(screen.getByRole('button', { name: '继续队列' }));
+    await waitFor(() => expect(isUserInputQueuePaused(CONV)).toBe(false));
+    expect(runAgentLoopDispatchedMock).not.toHaveBeenCalled();
+    expect(getQueuedInputs(CONV)).toMatchObject([{ id: 'M' }]);
+  });
+
+  it('starts a message from the cloud under its own id, with its picture', async () => {
+    operationDesk(LINE);
+    const origin = { ...LINE, conversationId: 'cloud-1' };
+    setQueueOriginReader(() => origin);
+    onTestFinished(() => setQueueOriginReader(() => undefined));
+    await savePausedInputs(CONV, origin, [{ id: 'M', text: '看看这张图', timestamp: 7 }], 'move');
+    const images = [{ id: 'M-0', data: '', mediaType: 'image/png' as const, filePath: '/copies/photo.png' }];
+    updateQueuedInput(CONV, { ...getQueuedInputs(CONV)[0], images });
+    render(<QueuedMessagesStrip conversationId={CONV} />);
+    await userEvent.setup().click(screen.getByRole('button', { name: '继续队列' }));
+    await waitFor(() => expect(runAgentLoopDispatchedMock).toHaveBeenCalledExactlyOnceWith(
+      CONV, '看看这张图', expect.objectContaining({ handoffMessageId: 'M', images })));
   });
 
   it('puts nothing back that the running task has taken meanwhile', async () => {

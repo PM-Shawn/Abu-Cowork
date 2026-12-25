@@ -37,7 +37,7 @@ const PERSISTED_STORES = [
   { key: 'abu-render-memory', minVersion: 1 },
   { key: 'abu-run-location', minVersion: 1 },
   { key: 'abu-cloud-tasks', minVersion: 7 },
-  { key: 'abu-cloud-handoff', minVersion: 10 },
+  { key: 'abu-cloud-handoff', minVersion: 11 },
 ] as const;
 
 // Import all stores to trigger persist initialization
@@ -142,11 +142,11 @@ describe('Store version compliance', () => {
     try {
       localStorage.setItem('abu-cloud-handoff', JSON.stringify({ version: 3, state: { outgoing: { c: move }, incoming: {}, installed: {} } }));
       await useHandoffStore.persist.rehydrate();
-      expect(useHandoffStore.getState()).toMatchObject({ outgoing, incoming: {}, installed: {}, epochs: {}, sent: {} });
+      expect(useHandoffStore.getState()).toMatchObject({ outgoing, epochs: {}, sent: {} });
       const epochs = { s: { dataEpoch: 'epoch', deletedCursor: 3 } };
       useHandoffStore.setState({ epochs });
       expect(JSON.parse(localStorage.getItem('abu-cloud-handoff')!)).toEqual({
-        version: 10, state: { outgoing, incoming: {}, installed: {}, epochs, sent: {}, serverConversations: {}, earlierPairings: {}, writableOn: {} },
+        version: 11, state: { outgoing, epochs, sent: {}, serverConversations: {}, writableOn: {} },
       });
     } finally {
       useHandoffStore.setState({ outgoing: {}, epochs: {} });
@@ -162,7 +162,7 @@ describe('Store version compliance', () => {
       const sent = { c: { serverId: 's', deviceId: 'd', requestId: 'r', queuedInputs: [], messageCount: 3 } };
       useHandoffStore.setState({ sent });
       expect(JSON.parse(localStorage.getItem('abu-cloud-handoff')!)).toEqual({
-        version: 10, state: { outgoing: {}, incoming: {}, installed: {}, epochs: {}, sent, serverConversations: {}, earlierPairings: {}, writableOn: {} },
+        version: 11, state: { outgoing: {}, epochs: {}, sent, serverConversations: {}, writableOn: {} },
       });
     } finally {
       useHandoffStore.setState({ epochs: {}, sent: {} });
@@ -179,7 +179,7 @@ describe('Store version compliance', () => {
       const serverConversations = { c: { serverId: 's', conversationId: 'cloud-c' } };
       useHandoffStore.setState({ serverConversations });
       expect(JSON.parse(localStorage.getItem('abu-cloud-handoff')!)).toEqual({
-        version: 10, state: { outgoing: {}, incoming: {}, installed: {}, epochs: {}, sent, serverConversations, earlierPairings: {}, writableOn: {} },
+        version: 11, state: { outgoing: {}, epochs: {}, sent, serverConversations, writableOn: {} },
       });
     } finally {
       useHandoffStore.setState({ epochs: {}, sent: {}, serverConversations: {} });
@@ -200,29 +200,34 @@ describe('Store version compliance', () => {
       const epochs = { s: { dataEpoch: 'epoch', deletedCursor: 3 } };
       useHandoffStore.setState({ epochs });
       expect(JSON.parse(localStorage.getItem('abu-cloud-handoff')!)).toEqual({
-        version: 10, state: { outgoing: {}, incoming: {}, installed: {}, epochs, sent, serverConversations, earlierPairings: {}, writableOn: {} },
+        version: 11, state: { outgoing: {}, epochs, sent, serverConversations, writableOn: {} },
       });
     } finally {
       useHandoffStore.setState({ epochs: {}, sent: {}, serverConversations: {} });
     }
   });
 
-  it('keeps every move and starts the earlier pairings that show a conversation when loading the version 7 handoff store', async () => {
+  it('keeps the transfers to the cloud and the writable copies, and no move back, when loading the version 10 handoff store', async () => {
     const { useHandoffStore } = await import('@/core/cloud/handoffStore');
     const sent = { c: { serverId: 's', deviceId: 'd', requestId: 'r', queuedInputs: [], messageCount: 3 } };
     const epochs = { s: { dataEpoch: 'epoch', deletedCursor: 3 } };
     const serverConversations = { c: { serverId: 's', conversationId: 'cloud-c' } };
     try {
-      localStorage.setItem('abu-cloud-handoff', JSON.stringify({ version: 7, state: { outgoing: {}, incoming: {}, installed: {}, epochs, sent, serverConversations } }));
+      const move = { serverId: 's', deviceId: 'd', requestId: 'r' };
+      const outgoing = { o: { ...move, queuedInputs: [], locationRevision: 4 } };
+      const writableOn = { w: { serverId: 's', deviceId: 'd', dataEpoch: 'epoch', conversationId: 'w' } };
+      localStorage.setItem('abu-cloud-handoff', JSON.stringify({ version: 10, state: {
+        outgoing, incoming: { i: move }, installed: { i: { ...move, completeId: 'c' } }, epochs, sent, serverConversations,
+        earlierPairings: { c: { serverId: 's', deviceId: 'old' } }, writableOn,
+      } }));
       await useHandoffStore.persist.rehydrate();
-      expect(useHandoffStore.getState()).toMatchObject({ epochs, sent, serverConversations, earlierPairings: {} });
-      const earlierPairings = { c: { serverId: 's', deviceId: 'old' } };
-      useHandoffStore.setState({ earlierPairings });
+      expect(useHandoffStore.getState()).toMatchObject({ outgoing, epochs, sent, serverConversations, writableOn, moveBacks: {} });
+      useHandoffStore.setState({ moveBacks: { w: { opId: 'move' } } });
       expect(JSON.parse(localStorage.getItem('abu-cloud-handoff')!)).toEqual({
-        version: 10, state: { outgoing: {}, incoming: {}, installed: {}, epochs, sent, serverConversations, earlierPairings, writableOn: {} },
+        version: 11, state: { outgoing, epochs, sent, serverConversations, writableOn },
       });
     } finally {
-      useHandoffStore.setState({ epochs: {}, sent: {}, serverConversations: {}, earlierPairings: {} });
+      useHandoffStore.setState({ moveBacks: {}, outgoing: {}, epochs: {}, sent: {}, serverConversations: {}, writableOn: {} });
     }
   });
 

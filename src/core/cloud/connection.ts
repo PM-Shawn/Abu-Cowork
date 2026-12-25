@@ -179,8 +179,8 @@ export class CloudConnection {
       return;
     }
     this.update({ server });
-    const completed = this.deps.onConnected && import('./handoff').then(module => module.resumeCompletedHandoffs());
-    await Promise.all([completed, this.connect()]);
+    const settled = this.deps.onConnected && import('./handoff').then(module => module.settleOtherServers());
+    await Promise.all([settled, this.connect()]);
   }
 
   /** Connects now; while offline this also cuts the wait before the next attempt. */
@@ -264,13 +264,6 @@ export class CloudConnection {
         if (event.type === 'conversation.output') {
           for (const listener of this.outputListeners) listener(event);
           return;
-        }
-        if (event.type === 'handoff.ready' && this.deps.onConnected) {
-          void import('./handoff').then(({ receiveHandoffReady }) => receiveHandoffReady(event.payload));
-        }
-        if (event.type === 'handoff.pendingChanged' && this.deps.onConnected &&
-            (event.payload as { deviceId: string }).deviceId === server.deviceId) {
-          void import('./handoff').then(({ resumePendingHandoffs }) => resumePendingHandoffs());
         }
         if ((event.type === 'conversation.lines' || event.type === 'conversation.mirrorChanged') && this.deps.onConnected) {
           void import('./handoff').then(({ followConversationLines }) => followConversationLines(server.serverId, event));

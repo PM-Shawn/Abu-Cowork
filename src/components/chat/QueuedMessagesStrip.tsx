@@ -5,7 +5,6 @@ import { Button, IconButton } from '@/components/ds/button';
 import { Icon } from '@/components/ds/icon';
 import { AppIcons } from '@/components/ds/icons';
 import {
-  dequeueNextUserInput,
   canQueueInCloud,
   canRunQueuedInput,
   sameCloudOrigin,
@@ -15,13 +14,11 @@ import {
   getQueuedInputs,
   isSteeringInput,
   isUserInputQueuePaused,
-  pauseUserInputQueue,
   removeQueuedInput,
-  restoreDequeuedUserInput,
-  resumeUserInputQueue,
   sendQueuedInputAfterRun,
 } from '@/core/agent/userInputQueue';
-import { decideQueuedInput, dispatchQueuedInput, queuedInputActions } from '@/core/cloud/opRunner';
+import { runQueuedInputs } from '@/core/agent/queuedInputRun';
+import { decideQueuedInput, queuedInputActions } from '@/core/cloud/opRunner';
 import { putInputBack, putWordsBack } from '@/core/cloud/messageEdits';
 import { focusComposer } from './composerFocus';
 import { useChatStore } from '@/stores/chatStore';
@@ -29,9 +26,7 @@ import type { WaitingRow } from '@/core/cloud/copyMerge';
 import type { CloudCopy, CloudRequest } from '@/stores/cloudTaskStore';
 import CloudWaitNote, { type SeenWait } from '@/components/cloud/CloudWaitNote';
 import { sendAgainQuestion } from '@/components/cloud/sendAgain';
-import { runAgentLoopDispatched } from '@/core/agent/agentLoopRunner';
 import { announceChatTurnScrollIntent } from './chatTurnScrollIntent';
-import { AgentLoopDispatchError } from '@/core/agent/agentLoopDispatchError';
 import { useI18n } from '@/i18n';
 import { discardPreparedImageEdit } from '@/core/media/mediaJobs';
 import { useToastStore } from '@/stores/toastStore';
@@ -154,47 +149,10 @@ function QueuedMessagesStrip({
         }
         return;
       }
-      await resumeHere();
+      await runQueuedInputs(conversationId, pending, () => announceChatTurnScrollIntent({ conversationId, source: 'queue-resume' }));
     } finally {
       resuming.current = false;
       setIsResuming(false);
-    }
-  };
-
-  const resumeHere = async () => {
-    resumeUserInputQueue(conversationId, pending);
-    const next = dequeueNextUserInput(conversationId);
-    // A task another surface started meanwhile: the message went back to wait
-    // for that task's end (`queuedHandoff`), and the queue stays resumed so
-    // that task's dispatcher starts it.
-    let waitsForRunningTask = false;
-    try {
-      if (next) {
-        announceChatTurnScrollIntent({ conversationId, source: 'queue-resume' });
-        const result = await dispatchQueuedInput(conversationId, next, () => runAgentLoopDispatched(conversationId, next.text, { initiatedBy: 'user',
-          ...(next.images && { images: next.images }),
-          ...(next.cloudOrigin && { handoffMessageId: next.id }),
-          ...(next.teamConfirmationRetryId ? { teamConfirmationRetryId: next.teamConfirmationRetryId } : {}),
-          ...(next.continuesTeamTask ? { continuesTeamTask: true } : {}),
-          ...(next.imageEditRequest ? { imageEditRequest: next.imageEditRequest } : {}),
-          queuedHandoff: next,
-        }));
-        if (result.reason === 'enqueued') waitsForRunningTask = true;
-        if (result.reason === 'error' && !result.messageTaken) {
-          restoreDequeuedUserInput(conversationId, next);
-        }
-      }
-    } catch (error) {
-      if (
-        next
-        && (!(error instanceof AgentLoopDispatchError) || !error.messageTaken)
-      ) {
-        restoreDequeuedUserInput(conversationId, next);
-      }
-    } finally {
-      if (!waitsForRunningTask && getQueuedInputs(conversationId).some(item => !item.isSystem && canRunQueuedInput(conversationId, item))) {
-        pauseUserInputQueue(conversationId);
-      }
     }
   };
 
@@ -256,7 +214,7 @@ function QueuedMessagesStrip({
                   onClick={() => row ? void change(row, 'defer') : sendQueuedInputAfterRun(conversationId, qi.id)}
                 />
               )}
-              <IconButton
+              {(!qi.cloudOrigin || row || queuedInputActions(qi).includes('drop')) && <IconButton
                 size="sm"
                 icon={AppIcons.close}
                 label={t.queueStrip.cancel}
@@ -270,7 +228,7 @@ function QueuedMessagesStrip({
                     useToastStore.getState().addToast({ type: 'error', title: t.media.editUnavailable, message: String(error) });
                   });
                 }}
-              />
+              />}
             </div>
             {qi.mayHaveRun && <p className="text-ui-sm text-label-tertiary">{t.cloud.mayHaveRun}</p>}
           </div>

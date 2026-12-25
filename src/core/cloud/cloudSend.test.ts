@@ -20,6 +20,7 @@ import {
 } from './cloudSend';
 import { cloudConnection } from './connection';
 import { useHandoffStore } from './handoffStore';
+import { holdUntilSendsRead } from './localDispatchHandoff';
 import { operationHandlers } from './operationHandlers';
 import { RETRY_MS, startRound } from './operationRounds';
 import type { Operation } from './operations';
@@ -36,8 +37,12 @@ const refused = (code: number): ScriptedReply => ({ error: { code, message: 'Ref
 const revoked = (input: 'neverReceived' | 'withdrawn' | 'committed', conversation: 'none' | 'removed' | 'kept' = 'none', now = {}): ScriptedReply =>
   ({ result: { outcome: 'accepted', input, conversation, replayed: false, now: nowOf(now) } });
 
+/** The conversations of the tasks the server has taken. */
+const created = new Set<string>();
+
 /** The answers of a server that has room and starts every task. */
 function working(method: string, params: Record<string, unknown>): ScriptedReply {
+  if (method === 'tasks.create') created.add(params.conversationId as string);
   switch (method) {
     case 'uploads.begin': return { result: {
       uploadId: 'upload-1', missing: [...new Set((params.files as { chunks?: string[] }[]).flatMap(({ chunks = [] }) => chunks))],
@@ -57,7 +62,11 @@ function working(method: string, params: Record<string, unknown>): ScriptedReply
     case 'handoff.pending': return { result: { items: [], nextAfter: null } };
     case 'conversations.snapshot':
     case 'handoff.readCopy': return refused(RpcErrorCode.notFound);
-    case 'conversations.list': return { result: { items: [], deletedIds: [], deletedCursor: 0 } };
+    case 'conversations.list': return { result: {
+      items: [...created].map(id => ({
+        id, title: 'Task', location: 'cloud', locationCurrent: true, status: 'queued', updatedAt: 1, contentRevision: 1, workspaceKind: 'upload',
+      })), deletedIds: [], deletedCursor: 0,
+    } };
     default: throw new Error(`Unexpected request ${method}`);
   }
 }
@@ -107,8 +116,9 @@ describe('a new cloud task, from its message to its place', () => {
     vi.spyOn(cloudConnection, 'subscribe').mockImplementation(listener => connection.subscribe(listener));
     vi.spyOn(cloudConnection, 'on').mockImplementation(line => connection.on(line));
     vi.spyOn(cloudConnection, 'connectionClock').mockImplementation(() => connection.connectionClock());
-    connection.start();
     sends = watchSends();
+    holdUntilSendsRead(sends.ready);
+    connection.start();
   }
 
   function task(more: Partial<NewCloudTask['local']> = {}, rest: Partial<NewCloudTask> = {}): NewCloudTask {
@@ -140,6 +150,7 @@ describe('a new cloud task, from its message to its place', () => {
     desk = operationDesk(LINE);
     server = scriptedServer(SERVER);
     server.restore(LINE.dataEpoch);
+    created.clear();
     script = working;
     server.answerWith((method, params) => script(method, params));
     open();

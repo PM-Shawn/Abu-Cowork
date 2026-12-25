@@ -466,7 +466,7 @@ describe('useDeleteConversation and background commands', () => {
       useCloudTaskStore.setState({
         links: {}, conversations: {}, goals: {}, sends: {}, uploadRequests: {}, writeBackTurns: {}, needsFolder: {}, resultFiles: {},
       });
-      useHandoffStore.setState({ conversations: {}, outgoing: {}, incoming: {}, installed: {}, epochs: {}, sent: {}, serverConversations: {} });
+      useHandoffStore.setState({ conversations: {}, moveBacks: {}, outgoing: {}, epochs: {}, sent: {}, serverConversations: {} });
     });
 
     it('is deleted here only once the server has confirmed, and offers no undo', async () => {

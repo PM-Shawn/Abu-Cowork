@@ -87,7 +87,7 @@ describe('a conversation of this computer in the cloud', () => {
     }) });
     resetGoalDriverForTest();
     desk.files.clear();
-    useHandoffStore.setState({ conversations: {}, outgoing: {}, incoming: {}, installed: {}, epochs: {}, sent: {}, serverConversations: {} });
+    useHandoffStore.setState({ conversations: {}, moveBacks: {}, outgoing: {}, epochs: {}, sent: {}, serverConversations: {} });
     useCloudTaskStore.setState({ links: {}, writeBackTurns: {}, uploadRequests: {}, conversations: {}, sends: {}, needsFolder: {}, resultFiles: {} });
   });
 

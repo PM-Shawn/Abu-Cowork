@@ -8786,15 +8786,13 @@ describe('agentLoopRunner', () => {
         getConversationMock.mockReturnValue({ id: 'conv-1', title: 't', status: 'idle', messages: [
           { id, role: 'user', content, timestamp: 1, runId: id, clientMessageId: id, runState: 'pending' },
         ] });
-        const onHandoffDispatchReady = vi.fn();
 
-        await expect(runAgentLoopDispatched('conv-1', content, { handoffMessageId: id, loopId: id, onHandoffDispatchReady }))
+        await expect(runAgentLoopDispatched('conv-1', content, { handoffMessageId: id, loopId: id }))
           .resolves.toEqual({ reason: 'completed' });
 
         expect(chatStoreAddMessageMock).not.toHaveBeenCalled();
         expect(chatStoreUpdateUserMessageRunMock).toHaveBeenCalledWith('conv-1', id, { state: 'pending' });
-        expect(waitForConversationPersistenceMock.mock.invocationCallOrder[0]).toBeLessThan(onHandoffDispatchReady.mock.invocationCallOrder[0]);
-        expect(onHandoffDispatchReady.mock.invocationCallOrder[0]).toBeLessThan(agentStartRequestMock.mock.invocationCallOrder[0]);
+        expect(waitForConversationPersistenceMock.mock.invocationCallOrder[0]).toBeLessThan(agentStartRequestMock.mock.invocationCallOrder[0]);
         expect(agentStartRequestMock.mock.calls[0][0]).toMatchObject({
           runId: id, clientMessageId: id, options: { prePersistedUserMessageId: id },
         });

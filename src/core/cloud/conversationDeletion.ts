@@ -105,7 +105,7 @@ export function serverConversationInCloud(cloudId: string, records: PlaceRecords
   const entry = index[localId];
   if (!entry) return true;
   // The server has confirmed the move back, and this computer is still installing the conversation.
-  if (handoff.installed[localId]?.completed) return false;
+  if (handoff.moveBacks[localId]?.completed) return false;
   return conversationPlace(localId, { snapshot, entry, handoff, cloudTasks }).location === 'cloud';
 }
 

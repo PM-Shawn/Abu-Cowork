@@ -4,7 +4,7 @@ import { useChatStore } from '@/stores/chatStore';
 import { startCloudDesk } from '@/test/cloudDesk';
 import { CloudDisconnectedError } from './client';
 import { cloudConnection } from './connection';
-import { connectionChanged, showServerConversations } from './serverConversations';
+import { showServerConversations } from './serverConversations';
 
 // The app starts with its conversation index not read yet, and the connection ends while the
 // conversations the server started are being shown (`@/test/cloudDesk`). Its own file: the
@@ -44,7 +44,6 @@ it('says the connection ended when it ends while this computer reads its own con
     startup.resolve();
     const failure = await showing;
     expect(failure).toBeInstanceOf(CloudDisconnectedError);
-    expect(connectionChanged(failure)).toBe(true);
     // The next connection shows it.
     await vi.advanceTimersByTimeAsync(1_000);
     await vi.waitFor(() => expect(cloudConnection.getSnapshot().status).toBe('connected'));

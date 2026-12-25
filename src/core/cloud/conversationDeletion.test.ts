@@ -69,7 +69,7 @@ beforeEach(() => {
   vi.spyOn(console, 'warn').mockImplementation(() => undefined);
   useChatStore.setState({ conversations: {}, conversationIndex: {}, activeConversationId: null, loadFailures: {} });
   useCloudTaskStore.setState({ links: {}, conversations: {}, goals: {}, sends: {}, uploadRequests: {} });
-  useHandoffStore.setState({ conversations: {}, outgoing: {}, incoming: {}, installed: {}, epochs: {}, sent: {}, serverConversations: {} });
+  useHandoffStore.setState({ conversations: {}, moveBacks: {}, outgoing: {}, epochs: {}, sent: {}, serverConversations: {} });
 });
 
 afterEach(() => {
@@ -697,7 +697,6 @@ describe('deleteCopyOfDeleted', () => {
 
 describe('serverConversationInCloud', () => {
   const connection = fakeConnection(async () => ({ ok: true }));
-  const moved = { serverId: 'server', deviceId: 'office', requestId: 'request', completeId: 'complete' };
   const inCloud = (cloudId: string, link: Pick<typeof connection, 'getSnapshot'> = connection) => serverConversationInCloud(cloudId, placeRecords(link));
 
   it('holds for a conversation the server lists in the cloud, and for none it lists on a computer or not at all', () => {
@@ -722,9 +721,9 @@ describe('serverConversationInCloud', () => {
   it('holds no longer once the server has confirmed the move back, while this computer still installs the conversation', () => {
     useChatStore.setState({ conversationIndex: { shared: meta('shared', true) } });
     useCloudTaskStore.setState({ conversations: { shared: listed('shared') } });
-    useHandoffStore.setState({ conversations: { shared: 'writingBack' }, installed: { shared: moved } });
+    useHandoffStore.setState({ conversations: { shared: 'writingBack' }, moveBacks: { shared: { opId: 'move' } } });
     expect(inCloud('shared')).toBe(true);
-    useHandoffStore.setState({ installed: { shared: { ...moved, completed: true } } });
+    useHandoffStore.setState({ moveBacks: { shared: { opId: 'move', completed: true } } });
     expect(inCloud('shared')).toBe(false);
   });
 

@@ -259,25 +259,21 @@ function blockedMessage(code: GoalBlockedCode, goal: GoalState): string {
   }
 }
 
-function canStartRoundNow(conversationId: string, conversation: Conversation, receivingHandoff = false): boolean {
+function canStartRoundNow(conversationId: string, conversation: Conversation): boolean {
   if (conversation.status === 'running' || isConversationRunningInSidecar(conversationId)) return false;
   // A human follow-up waits in the queue — it goes first; its own settle re-drives.
-  return receivingHandoff || getQueuedInputs(conversationId).length === 0;
+  return getQueuedInputs(conversationId).length === 0;
 }
 
-type HandoffRound = Pick<AgentLoopOptions, 'handoffMessageId' | 'loopId' | 'onHandoffDispatchReady' | 'initiatedBy'> & {
-  roundAlreadyCounted: boolean;
-};
-
 /** Count and construct a round synchronously so a queue can commit it with its run. */
-export function prepareGoalRound(conversationId: string, handoff?: HandoffRound) {
+export function prepareGoalRound(conversationId: string) {
   const conversation = getConversationReader().getConversation(conversationId);
   const goal = conversation?.goal;
   if (!conversation || !goal || goal.phase !== 'active' || !isGoalArmed(conversationId, goal.id)) return;
-  if (!canStartRoundNow(conversationId, conversation, Boolean(handoff))) return;
+  if (!canStartRoundNow(conversationId, conversation)) return;
   getRunLauncher();
 
-  const started = handoff?.roundAlreadyCounted ? { ok: true as const, goal } : startConversationGoalRound(conversationId, goalRef(goal));
+  const started = startConversationGoalRound(conversationId, goalRef(goal));
   if (!started.ok) return;
   const round = started.goal.roundsStarted;
   return {
@@ -291,17 +287,15 @@ export function prepareGoalRound(conversationId: string, handoff?: HandoffRound)
     },
     options: {
       requireNewRun: true,
-      initiatedBy: handoff?.initiatedBy ?? 'user',
-      ...(handoff && { handoffMessageId: handoff.handoffMessageId, loopId: handoff.loopId,
-        onHandoffDispatchReady: handoff.onHandoffDispatchReady }),
+      initiatedBy: 'user',
       goalRound: { goalId: started.goal.id, revision: started.goal.revision, round },
     } satisfies AgentLoopOptions,
   };
 }
 
-export async function startNextRound(conversationId: string, handoff?: HandoffRound): Promise<void> {
+export async function startNextRound(conversationId: string): Promise<void> {
   if (scheduleOnHost(conversationId)) return;
-  const prepared = prepareGoalRound(conversationId, handoff);
+  const prepared = prepareGoalRound(conversationId);
   if (!prepared) return;
   const { goalId, revision } = prepared.options.goalRound;
   inFlightRounds.set(conversationId, { goalId, revision, startIndex: prepared.startIndex });

@@ -10,8 +10,9 @@ import { setSetting } from '../../../server/src/store/settings';
 import { startAutomationConnection } from './automationConnection';
 import { CloudDisconnectedError, CloudRequestTimeoutError, COPY_REQUEST_TIMEOUT_MS } from './client';
 import { cloudConnection } from './connection';
-import { cancelHandoff, moveBackToThisComputer, useHandoffStore } from './handoff';
-import { connectionChanged, showServerConversations } from './serverConversations';
+import { useHandoffStore } from './handoff';
+import { isConnectionLoss } from './bridge';
+import { showServerConversations } from './serverConversations';
 import { readServerStarted } from './serverStartedRecord';
 
 // The conversations a server started, as this computer shows them over its real connection:
@@ -48,12 +49,13 @@ beforeEach(async () => {
   vi.mocked(invoke).mockReset();
   useChatStore.setState({ conversationIndex: {}, conversations: {} });
   useCloudTaskStore.setState({ links: {} });
-  useHandoffStore.setState({ conversations: {}, outgoing: {}, incoming: {}, installed: {}, sent: {}, serverConversations: {} });
+  useHandoffStore.setState({ conversations: {}, moveBacks: {}, outgoing: {}, sent: {}, serverConversations: {} });
   cloud = await startCloudDesk(desk, NOW);
 });
 
 afterEach(async () => {
   await cloud.close();
+  vi.unstubAllGlobals();
   vi.useRealTimers();
 });
 
@@ -135,19 +137,16 @@ describe('the conversations the server started, over the real connection', () =>
     expect(sidebar()['second-5']).toBeUndefined();
   });
 
-  it('keeps a move back to this computer under way, and its cancel, when the conversations are shown meanwhile', async () => {
+  it('leaves a conversation that moves back to this computer alone, and reads it again once the move has ended', async () => {
     cloud.scheduled('weekly-6', line('reply', 'Weekly report ready.'));
     await cloudConnection.start();
     await showServerConversations(session());
-    await moveBackToThisComputer('weekly-6');
-    expect(useHandoffStore.getState().conversations['weekly-6']).toBe('waitingForDeviceBoundary');
+    useHandoffStore.setState({ conversations: { 'weekly-6': 'waitingForDeviceBoundary' }, moveBacks: { 'weekly-6': { opId: 'move' } } });
     cloud.write('weekly-6', line('more', 'Numbers checked.'));
     await showServerConversations(session());
     expect(useHandoffStore.getState().conversations['weekly-6']).toBe('waitingForDeviceBoundary');
     expect(sidebar()['weekly-6']).toMatchObject({ messageCount: 1 });
-    await cancelHandoff('weekly-6');
-    expect(cloud.sent('handoff.cancel')).toEqual([expect.objectContaining({ conversationId: 'weekly-6' })]);
-    expect(useHandoffStore.getState().conversations['weekly-6']).toBe('cloud');
+    useHandoffStore.setState({ conversations: { 'weekly-6': 'cloud' }, moveBacks: {} });
     // The line written while the move waited was not read: the next showing reads it.
     await showServerConversations(session());
     expect(sidebar()['weekly-6']).toMatchObject({ messageCount: 2 });
@@ -186,7 +185,7 @@ describe('the conversations the server started, over the real connection', () =>
     await vi.waitFor(() => expect(desk.waitingWrites).toContain(ledgerOf('weekly-12')));
     await cloudConnection.removeDevice(cloudConnection.currentLine(), cloud.paired.deviceId);
     written.resolve();
-    expect(connectionChanged(await showing)).toBe(true);
+    expect(isConnectionLoss(await showing)).toBe(true);
     expect(readServerStarted(cloud.paired)).toBeUndefined();
     expect(useCloudTaskStore.getState().links['weekly-12']).toBeUndefined();
     expect(useHandoffStore.getState().conversations['weekly-12']).toBeUndefined();
@@ -252,7 +251,11 @@ describe('the conversations the server started, over the real connection', () =>
   it('reads the new lines of a copy from the events the connection follows, and removes the copy once the server no longer gives it', async () => {
     await cloud.close();
     cloud = await startCloudDesk(desk, NOW, { followEvents: true });
-    cloud.scheduled('weekly-10', line('reply', 'Weekly report ready.'));
+    vi.stubGlobal('__ABU_SHELL__', { cloud: async (action: string) => {
+      if (action !== 'operations.list') throw new Error(`unexpected host action ${action}`);
+      return { ok: true, value: [] };
+    } });
+    cloud.scheduled('weekly-10',line('reply', 'Weekly report ready.'));
     await cloudConnection.start();
     await showServerConversations(session());
     expect(sidebar()['weekly-10']).toMatchObject({ messageCount: 1 });

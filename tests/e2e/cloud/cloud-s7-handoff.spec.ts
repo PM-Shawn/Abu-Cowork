@@ -4,17 +4,21 @@
  * cloud from its title tag, a message sent to it then runs on the server and shows in the
  * conversation once, and after 移回这台电脑 the next message runs on this computer again.
  */
+import fs from 'node:fs';
+import path from 'node:path';
 import { expect, test } from '@playwright/test';
 import type { ElectronApplication, Page } from 'playwright';
 import { closeAbuElectron, configureLocalMockProvider, createElectronDataRoot, removeElectronDataRoot, type ElectronDataRoot } from '../electronHelpers';
 import { startOpenAiMock, type OpenAiMock } from '../openAiMock';
 import {
+  answerOpenDialog,
   buildCloudServer,
   buildTaskImage,
   CloudServer,
   cloudTaskModel,
   cloudTaskStatus,
   eventually,
+  makeFolder,
   openAbu,
   pairAndCarry,
   requireDocker,
@@ -31,6 +35,7 @@ const SCRIPTS: Record<string, CloudStep[]> = {
   再补一段总结: [{ reply: '总结补好了。' }],
   最后改一下标题: [{ reply: '标题改好了。' }],
   附上数据来源和日期: [{ reply: '来源和日期附上了。' }],
+  核对附件里的数字: [{ reply: '数字核对好了。' }],
 };
 
 let app: ElectronApplication | undefined;
@@ -138,6 +143,78 @@ test.describe('S7 交给云端继续', () => {
     await expect(shownMessages(page, '附上数据来源')).toHaveCount(0);
     await expect(composer).toHaveValue('');
     expect(serverRuns()).toEqual([{ state: 'stopped' }]);
+  });
+
+  test('S7 finishes a move back after the application was closed, and brings the queued messages here with their files', async () => {
+    const boundary = Promise.withResolvers<void>();
+    const page = await pairedDesktop(cloudTaskModel(SCRIPTS).map(answer => request => {
+      const plan = answer(request);
+      if (plan.kind === 'complete' && plan.responseText === '总结补好了。') {
+        return { ...plan, chunks: 1, afterChunk: () => boundary.promise };
+      }
+      return plan.kind === 'complete' && plan.responseText === '数字核对好了。' ? { kind: 'hold-open', partialText: '正在核对数字' } : plan;
+    }));
+    const root = dataRoot!;
+    const files = { '数字.pdf': '%PDF-1.4\n%%EOF\n', '附表.pdf': '%PDF-1.4\n%2\n%%EOF\n' };
+    const folder = makeFolder(root.rootDir, '附件', files);
+    try {
+      const main = page.getByRole('main');
+      const composer = main.locator('[data-chat-composer]');
+      await sendMessage(page, '整理这周的周报');
+      await expect(main.getByText('周报的提纲列好了。')).toBeVisible({ timeout: TASK_TIMEOUT });
+      await page.getByRole('button', { name: '这台电脑', exact: true }).click();
+      await page.getByRole('menuitem', { name: '交给云端继续' }).click();
+      await expect(page.getByTestId('conversation-location-badge')).toHaveText('云端', { timeout: TASK_TIMEOUT });
+      await eventually(() => serverRuns().every(({ state }) => state === 'finished'), 'nothing runs on the server', TASK_TIMEOUT);
+      const before = serverRuns().length;
+      await sendMessage(page, '再补一段总结');
+      await eventually(() => serverRuns()[before]?.state === 'running', 'the message runs on the server', TASK_TIMEOUT);
+      for (const [name, text] of [['数字.pdf', '核对附件里的数字'], ['附表.pdf', '再看一遍附表']]) {
+        await answerOpenDialog(app!, [path.join(folder, name)]);
+        await page.getByTestId('composer-plus').click();
+        await page.getByTestId('composer-menu-add-file').click();
+        await expect(page.locator('[data-chat-input-area]').getByText(name, { exact: true })).toBeVisible();
+        await composer.fill(text);
+        await composer.press('Enter');
+        await expect(main.locator('[data-delivery]').filter({ hasText: text })).toHaveCount(1, { timeout: TASK_TIMEOUT });
+      }
+      await page.getByRole('button', { name: '云端', exact: true }).click();
+      await page.getByRole('menuitem', { name: '移回这台电脑' }).click();
+      await expect(page.getByTestId('handoff-waiting')).toContainText('做完这一步后移回这台电脑');
+      await closeAbuElectron(app!);
+      app = undefined;
+      // The files the person picked are gone: only the server has them now.
+      fs.rmSync(folder, { recursive: true });
+    } finally {
+      boundary.resolve();
+    }
+    const runs = serverRuns().length;
+    await eventually(() => serverRuns()[runs - 1].state === 'finished', 'the step ends while the application is closed', TASK_TIMEOUT);
+
+    const reopened = await openAbu(root);
+    app = reopened.app;
+    const next = reopened.page;
+    const showSidebar = next.getByRole('button', { name: /^显示侧栏/ });
+    if (await showSidebar.isVisible()) await showSidebar.click();
+    await next.locator('[data-conversation-row]').filter({ hasText: '整理这周的周报' }).first().click();
+    await expect(next.getByTestId('conversation-location-badge')).toHaveText('这台电脑', { timeout: TASK_TIMEOUT });
+    await expect(shownMessages(next, '总结补好了。')).toHaveCount(1);
+
+    // The first queued message runs here, with its file.
+    await expect(next.getByRole('main').getByText('正在核对数字')).toBeVisible({ timeout: TASK_TIMEOUT });
+    const request = JSON.stringify(mock!.requests.map(({ body }) => body).filter(body => JSON.stringify(body).includes('核对附件里的数字')).at(-1));
+    const kept = /\[Attachment: `([^`]+数字\.pdf)`\]/u.exec(request)![1];
+    expect(fs.readFileSync(kept, 'utf8')).toBe(files['数字.pdf']);
+    expect(serverRuns()).toHaveLength(runs);
+
+    // The one behind it goes back into the message field, with its file.
+    const waiting = next.getByRole('main').locator('[data-delivery]');
+    await expect(waiting).toHaveCount(1);
+    await saveEvidence(next, 's7-moved-back-after-restart');
+    await waiting.getByRole('button', { name: '放回输入框', exact: true }).click();
+    await expect(next.locator('[data-chat-composer]')).toHaveValue('再看一遍附表');
+    await expect(next.locator('[data-chat-input-area]').getByText('附表.pdf', { exact: true })).toBeVisible();
+    await expect(waiting).toHaveCount(0);
   });
 
   test('S7 Given a conversation of this computer handed to the cloud, When a message is sent, Then it runs on the server and shows once, and after 移回这台电脑 the next message runs here', async () => {

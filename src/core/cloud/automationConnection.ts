@@ -12,7 +12,7 @@ import { CloudRpcError } from './client';
 import { observeManagementNotices } from './managementNotices';
 import { runFailureText } from './runFailure';
 import { reconcileScheduleLocations } from './scheduleLocation';
-import { connectionChanged, showServerConversations } from './serverConversations';
+import { showServerConversations } from './serverConversations';
 
 /** The text of a failure is for the console; a notice says what did not happen in the reader's words. */
 function logFailure(error: unknown): void {
@@ -46,7 +46,7 @@ export function startAutomationConnection(): void {
     });
     void showServerConversations(session).then(undefined, (error: unknown) => {
       // The connection ended or changed meanwhile: the next connection shows the rest.
-      if (!connectionChanged(error)) throw error;
+      if (!isConnectionLoss(error)) throw error;
     });
   };
   const receiveTodos = () => {
@@ -54,7 +54,7 @@ export function startAutomationConnection(): void {
     if (!session?.capabilities?.includes('conversationTools')) return;
     void receiveCloudTodos(session).then(undefined, (error: unknown) => {
       // The server keeps what the inbox has not confirmed, and the next connection reads it.
-      if (!connectionChanged(error)) throw error;
+      if (!isConnectionLoss(error)) throw error;
     });
   };
   cloudConnection.subscribe(() => {

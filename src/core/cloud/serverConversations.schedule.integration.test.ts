@@ -54,10 +54,14 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
   vi.setSystemTime(new Date('2026-03-05T00:59:30Z'));
   localStorage.clear();
+  vi.stubGlobal('__ABU_SHELL__', { cloud: async (action: string) => {
+    if (action !== 'operations.list') throw new Error(`unexpected host action ${action}`);
+    return { ok: true, value: [] };
+  } });
   desk.fs = createMemoryConversationFs();
   useChatStore.setState({ conversationIndex: {}, conversations: {} });
   useCloudTaskStore.setState({ links: {} });
-  useHandoffStore.setState({ conversations: {}, outgoing: {}, incoming: {}, installed: {}, sent: {}, serverConversations: {} });
+  useHandoffStore.setState({ conversations: {}, moveBacks: {}, outgoing: {}, sent: {}, serverConversations: {} });
 });
 
 afterEach(async () => {
@@ -65,6 +69,7 @@ afterEach(async () => {
   automations?.stop();
   await served?.closeOthers();
   await fixture?.close();
+  vi.unstubAllGlobals();
   vi.useRealTimers();
 });
 

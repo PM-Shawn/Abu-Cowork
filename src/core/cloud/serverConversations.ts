@@ -1,16 +1,11 @@
 import { isConnectionLoss } from './bridge';
 import { cloudConnection } from './connection';
 import { confirmDeletionUnderWay, deleteCopyOfDeleted } from './conversationDeletion';
-import { isPairChange, joinServerConversation, showServerConversation } from './handoff';
+import { joinServerConversation, showServerConversation } from './handoff';
 import type { AutomationSession } from './scheduleLocation';
 import { forgetServerConversations, leaveCloud, readServerStarted, saveServerStarted, type ServerStartedRecord } from './serverStartedRecord';
 
 export { forgetServerConversations };
-
-/** The connection ended, or this computer was paired with another server, while the conversations were shown. */
-export function connectionChanged(error: unknown): boolean {
-  return isConnectionLoss(error) || isPairChange(error);
-}
 
 let queue: Promise<unknown> = Promise.resolve();
 
@@ -92,7 +87,7 @@ async function show(session: AutomationSession): Promise<void> {
       saveServerStarted(server, record);
     };
     const shown = await showServerConversation(item, joining).then(undefined, (error: unknown) => {
-      if (connectionChanged(error)) lost = error;
+      if (isConnectionLoss(error)) lost = error;
       else failures.push(error);
       return undefined;
     });

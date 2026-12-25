@@ -12,6 +12,7 @@ import { deleteCloudConversation, entryHere } from './conversationDeletion';
 import { stepCreateTask } from './createTask';
 import { keepCloudTaskConversation } from './handoff';
 import { closedReturn, messageHandlers, refreshConversation, settleReturn } from './messageHandlers';
+import { revokeMoveBack, toDevice } from './moveBack';
 import { releaseUpload, type Following, type OperationEnd, type OperationHandler, type OperationHandlers } from './operationRounds';
 import type { LocalTask, Operation } from './operations';
 import { endWaitToRunHere, messageOfTask, runTaskHere, startedHere, waitsToRunHere } from './runHere';
@@ -93,6 +94,7 @@ const createTask: OperationHandler = {
 
 const revoke: OperationHandler = {
   async step(op, round) {
+    if (op.method === 'handoff.toDevice.revoke') return revokeMoveBack.step(op, round);
     const reply = await round.ask(op, 'inputs.revoke');
     if ('refusal' in reply) throw reply.refusal;
     const { result } = reply;
@@ -102,6 +104,7 @@ const revoke: OperationHandler = {
   },
   async settle(end) {
     const { op, target, outcome } = end;
+    if (target?.kind === 'toDevice') return revokeMoveBack.settle!(end);
     if (target && target.kind !== 'createTask') return settleReturn(end);
     const { task } = taskOf(target);
     const answer = outcome?.answer as { input: string; conversation: string } | undefined;
@@ -121,6 +124,10 @@ const revoke: OperationHandler = {
   },
   closed(end, following) {
     const { op, target } = end;
+    if (target?.kind === 'toDevice') {
+      revokeMoveBack.closed!(end, following);
+      return;
+    }
     if (target && target.kind !== 'createTask') {
       void closedReturn(end, following);
       return;
@@ -133,4 +140,4 @@ const revoke: OperationHandler = {
   },
 };
 
-export const operationHandlers: OperationHandlers = { releaseUpload, createTask, revoke, ...messageHandlers };
+export const operationHandlers: OperationHandlers = { releaseUpload, createTask, revoke, toDevice, ...messageHandlers };

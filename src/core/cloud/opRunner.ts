@@ -3,22 +3,43 @@ import {
   type CloudInputOrigin, type QueuedInput,
 } from '@/core/agent/userInputQueue';
 import { actionsFor, type InputAction } from '@abu/protocol';
+import type { ImageAttachment } from '@/types';
+import { fileReferenceForPath, InvalidAttachmentPathError } from '@/utils/fileReference';
+import { IMAGE_MIME_MAP } from '@/utils/imageMediaTypes';
+import { SUPPORTED_IMAGE_TYPES } from '@/utils/imageUtils';
+import { wordsOfMessage } from './attachments';
 import { invokeCloud } from './bridge';
 import type { LocalOffer } from './operations';
 import type { LocalInput } from './pendingOps';
 
-function queued({ serverId, deviceId, dataEpoch, conversationId, record }: LocalInput): QueuedInput {
+/** The message as one typed on this computer: a line for each of its files here, its words, and its pictures. */
+export function queued({ serverId, deviceId, dataEpoch, conversationId, record, files, unconfirmed }: LocalInput): QueuedInput {
   if (!record.body) throw new Error('The message has no words any more');
+  const names = record.attachments.map(({ name }) => name);
+  const paths = names.filter(name => Object.hasOwn(files, name)).map(name => files[name]);
+  const pictureType = (path: string) => IMAGE_MIME_MAP[path.slice(path.lastIndexOf('.') + 1).toLowerCase()];
+  const isPicture = (path: string) => SUPPORTED_IMAGE_TYPES.includes(pictureType(path));
+  const images = paths.filter(isPicture).map((filePath, index) => (
+    { id: `${record.messageId}-${index}`, data: '', mediaType: pictureType(filePath) as ImageAttachment['mediaType'], filePath }));
+  const references = paths.filter(path => !isPicture(path)).map(path => {
+    const reference = fileReferenceForPath(path);
+    if (reference === null) throw new InvalidAttachmentPathError();
+    return reference;
+  });
   return {
     cloudOrigin: { serverId, deviceId, dataEpoch: dataEpoch ?? '', conversationId },
-    id: record.messageId, text: record.body.content, timestamp: record.body.timestamp,
+    id: record.messageId, text: [references.join('\n'), wordsOfMessage(record.body.content, names)].filter(Boolean).join('\n\n'),
+    timestamp: record.body.timestamp,
+    ...(images.length && { images }),
+    ...(paths.length < names.length && { missingFiles: true }),
+    ...(unconfirmed && { unconfirmed: true }),
     ...(record.fact !== 'never' && { mayHaveRun: true }),
   };
 }
 
 /** What the person can do with a message from the cloud that waits on this computer. 「继续队列」 sends it. */
-export const queuedInputActions = ({ mayHaveRun }: QueuedInput): InputAction[] =>
-  actionsFor({ fact: mayHaveRun ? 'mayHaveRun' : 'never', hidden: false }, { at: 'computer', state: 'waiting', canSend: false });
+export const queuedInputActions = ({ mayHaveRun, unconfirmed }: QueuedInput): InputAction[] =>
+  actionsFor({ fact: mayHaveRun ? 'mayHaveRun' : 'never', hidden: false }, { at: 'computer', state: 'waiting', canSend: false, unconfirmed });
 
 export async function restorePendingInputs() {
   for (const row of await invokeCloud<LocalInput[]>('inputs.list')) {

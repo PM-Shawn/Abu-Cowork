@@ -589,8 +589,6 @@ export interface AgentLoopOptions {
   hiddenHandoffMessage?: boolean;
   handoffMessageId?: string;
   handoffHasMoreInputs?: boolean;
-  /** Renderer callback before handoff preparation can execute a Skill command. */
-  onHandoffDispatchReady?: () => void;
   imageEditRequest?: import('@/types/media').ImageEditRequest;
   modelIdentity?: RuntimeModelIdentity;
   toolUseId?: RuntimeHost['toolUseId'];

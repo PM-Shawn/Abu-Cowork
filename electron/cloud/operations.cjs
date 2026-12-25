@@ -106,7 +106,9 @@ function createOperations(db, now, files) {
       return true;
     },
     // A record being taken back goes by the answer of its revoke, whatever arrives for its own request.
-    'operations.advance': ({ change, ...at }) => step(at, (op, all) => (rules.revokeOf(all, op) ? undefined : rules.changedOperation(op, change))),
+    // What this computer did with a move that was completed all the same is kept in either case.
+    'operations.advance': ({ change, ...at }) => step(at, (op, all) => (
+      rules.revokeOf(all, op) && change.event !== 'filesInstalled' ? undefined : rules.changedOperation(op, change))),
     'operations.uploadBegun': ({ uploadId, ...at }) => step(at, op => rules.begunUpload(op, uploadId)),
     'operations.newUpload': at => step(at, (op, all) => {
       if (rules.revokeOf(all, op)) return undefined;
@@ -126,6 +128,13 @@ function createOperations(db, now, files) {
       const sha256 = digest(content);
       if (sha256 !== record.params.packageSha256.toLowerCase()) throw new Error('The package differs from its digest');
       db.prepare('INSERT INTO operation_packages (op_id, sha256, content) VALUES (?, ?, ?)').run(op.opId, sha256, JSON.stringify(content));
+      return record;
+    }),
+    'operations.received': ({ package: content, ...at }) => step(at, (op, all) => {
+      if (rules.revokeOf(all, op)) return undefined;
+      const record = rules.receivedOperation(op, content);
+      db.prepare('INSERT OR REPLACE INTO operation_packages (op_id, sha256, content) VALUES (?, ?, ?)')
+        .run(op.opId, digest(content), JSON.stringify(content));
       return record;
     }),
     'operations.package': ({ opId }) => {

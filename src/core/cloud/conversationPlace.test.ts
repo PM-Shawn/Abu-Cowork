@@ -14,7 +14,7 @@ function input(patch: {
   return {
     snapshot: { status: patch.status ?? 'connected', server: patch.server === undefined ? SERVER : patch.server },
     entry: patch.entry === null ? undefined : patch.entry ?? { readOnly: false },
-    handoff: { conversations: {}, outgoing: {}, incoming: {}, installed: {}, sent: {}, serverConversations: {}, ...patch.handoff },
+    handoff: { conversations: {}, moveBacks: {}, outgoing: {}, sent: {}, serverConversations: {}, ...patch.handoff },
     cloudTasks: { links: {}, sends: {}, uploadRequests: {}, conversations: {}, ...patch.cloudTasks },
   };
 }
@@ -26,7 +26,7 @@ describe('conversationPlace', () => {
   describe('a conversation of this computer', () => {
     it('offers 交给云端继续 while the server is connected', () => {
       expect(conversationPlace('notes', input())).toEqual({
-        location: 'device', move: 'toCloud', moveAvailable: true, waiting: null, uploading: false,
+        location: 'device', move: 'toCloud', moveAvailable: true, waiting: null, cancelling: false, uploading: false,
       });
     });
 
@@ -45,10 +45,10 @@ describe('conversationPlace', () => {
 
     it('waits for the step in progress and holds the menu item while the move is under way', () => {
       expect(conversationPlace('notes', input({ handoff: { conversations: { notes: 'waitingForCloudBoundary' } } }))).toEqual({
-        location: 'device', move: 'toCloud', moveAvailable: false, waiting: 'toCloud', uploading: false,
+        location: 'device', move: 'toCloud', moveAvailable: false, waiting: 'toCloud', cancelling: false, uploading: false,
       });
       expect(conversationPlace('notes', input({ entry: { readOnly: true }, handoff: { conversations: { notes: 'uploading' } } }))).toEqual({
-        location: 'device', move: 'toCloud', moveAvailable: false, waiting: null, uploading: true,
+        location: 'device', move: 'toCloud', moveAvailable: false, waiting: null, cancelling: false, uploading: true,
       });
       expect(conversationPlace('notes', input({
         entry: { readOnly: true }, handoff: { conversations: { notes: 'checkingLocation' }, outgoing: { notes: { ...MOVE, queuedInputs: [], locationRevision: 0 } } },
@@ -69,7 +69,7 @@ describe('conversationPlace', () => {
   describe('a conversation in the cloud', () => {
     it('is in the cloud after a move this computer made, also after a restart, and offers 移回这台电脑', () => {
       expect(conversationPlace('notes', input({ entry: { readOnly: true }, handoff: { sent: { notes: SENT } } }))).toEqual({
-        location: 'cloud', move: 'toDevice', moveAvailable: true, waiting: null, uploading: false,
+        location: 'cloud', move: 'toDevice', moveAvailable: true, waiting: null, cancelling: false, uploading: false,
       });
       expect(conversationPlace('notes', input({ entry: { readOnly: true }, handoff: { conversations: { notes: 'cloud' } } })))
         .toMatchObject({ location: 'cloud', move: 'toDevice', moveAvailable: true });
@@ -113,10 +113,13 @@ describe('conversationPlace', () => {
 
     it('waits for the step in progress before moving back, and holds the menu item until the move is done', () => {
       expect(conversationPlace('notes', input({
-        entry: { readOnly: true }, handoff: { conversations: { notes: 'waitingForDeviceBoundary' }, incoming: { notes: MOVE } },
-      }))).toEqual({ location: 'cloud', move: 'toDevice', moveAvailable: false, waiting: 'toDevice', uploading: false });
+        entry: { readOnly: true }, handoff: { conversations: { notes: 'waitingForDeviceBoundary' }, moveBacks: { notes: { opId: 'move' } } },
+      }))).toEqual({ location: 'cloud', move: 'toDevice', moveAvailable: false, waiting: 'toDevice', cancelling: false, uploading: false });
+      expect(conversationPlace('notes', input({
+        entry: { readOnly: true }, handoff: { conversations: { notes: 'waitingForDeviceBoundary' }, moveBacks: { notes: { opId: 'move', cancelling: true } } },
+      }))).toMatchObject({ waiting: 'toDevice', cancelling: true });
       for (const phase of ['writingBack', 'needsFolder'] as const) {
-        expect(conversationPlace('notes', input({ entry: { readOnly: true }, handoff: { conversations: { notes: phase }, incoming: { notes: MOVE } } })))
+        expect(conversationPlace('notes', input({ entry: { readOnly: true }, handoff: { conversations: { notes: phase }, moveBacks: { notes: { opId: 'move' } } } })))
           .toMatchObject({ location: 'cloud', move: 'toDevice', moveAvailable: false, waiting: null });
       }
     });

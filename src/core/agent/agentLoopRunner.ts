@@ -3696,7 +3696,6 @@ async function runSingleAgentLoopDispatchedWithOwnership(
     // Environment choice (web preview / unit tests): there is no desktop
     // process bridge, so the loop runs in this renderer. Not a failure
     // fallback — Electron never reaches this branch (#549).
-    options.onHandoffDispatchReady?.();
     await ensureBuiltinBrowserRuntime();
     // The loop registers its own run, so this venue begins the record last
     // before handing over to it.
@@ -3897,7 +3896,6 @@ async function runSingleAgentLoopDispatchedWithOwnership(
     // Browser readiness and prompt preparation happen only after the user
     // message is visible and durable, so either operation can fail without
     // making the user's input disappear.
-    options?.onHandoffDispatchReady?.();
     await ensureBuiltinBrowserRuntime();
     params = await buildAgentRunParams(
       runId,

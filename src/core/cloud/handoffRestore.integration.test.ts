@@ -37,7 +37,8 @@ import { registerDevice, removeDevices } from '../../../server/src/store/devices
 import { openStore, type Store } from '../../../server/src/store/store';
 import { PENDING_MIRROR_PREFIX } from '../../../server/src/daemon/mirrors';
 import packet from '../../../protocol/fixtures/v1/handoff.toCloud.request.json';
-import { handoffToCloud, moveBackToThisComputer, resumePendingHandoffs, useHandoffStore } from './handoff';
+import { handoffToCloud, resumePendingHandoffs, useHandoffStore } from './handoff';
+import { setWritableOn } from './handoffStore';
 import { allowConversationMirror, watchConversationMirrors } from './conversationMirror';
 import { CloudDisconnectedError, type CloudClient, type PairedServer } from './client';
 
@@ -156,13 +157,13 @@ let database: ReturnType<typeof pendingDatabase>;
 beforeEach(() => {
   database = pendingDatabase();
   vi.stubGlobal('__ABU_SHELL__', { cloud: async (action: string, request: Record<string, unknown>) =>
-    ({ ok: true, value: action === 'mirror.watch' ? null : database.dispatch(action, request) }) });
+    ({ ok: true, value: action === 'mirror.watch' ? null : action === 'operations.list' ? [] : database.dispatch(action, request) }) });
   vi.useFakeTimers();
   vi.setSystemTime(1800000000000);
   host.entry = { ...host.entry, readOnly: false };
   host.others = {};
   useChatStore.setState({ conversationIndex: { [id]: host.entry }, conversations: {} });
-  useHandoffStore.setState({ conversations: {}, outgoing: {}, incoming: {}, installed: {}, epochs: {}, sent: {}, writableOn: {}, serverConversations: {} });
+  useHandoffStore.setState({ conversations: {}, moveBacks: {}, outgoing: {}, epochs: {}, sent: {}, writableOn: {}, serverConversations: {} });
 });
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -678,11 +679,14 @@ it.each(['restore', 'server', 'device'])('isolates a stopped input on a writable
     const receipt = await live.desk.client.call('tasks.stop', { conversationId: id, clientRequestId: stop });
     await savePausedInputs(id, { serverId, deviceId, dataEpoch, conversationId: id }, receipt.queuedInputs!, stop);
     live.service.setUpdatePause(false);
-    await live.ready(() => moveBackToThisComputer(id));
-    const installing = resumePendingHandoffs();
-    await vi.advanceTimersByTimeAsync(500);
-    await installing;
-    expect(host.entry.readOnly).toBe(false);
+    // The conversation moves back and is written here.
+    const move = newRequestId();
+    await live.ready(() => live.desk.client.call('handoff.toDevice.request', { conversationId: id, deviceId, clientRequestId: move }));
+    await live.desk.client.call('handoff.toDevice.complete', { conversationId: id, requestId: move, clientRequestId: newRequestId() });
+    host.entry = { ...host.entry, readOnly: false };
+    writeComputerLines();
+    useChatStore.setState({ conversationIndex: { [id]: host.entry } });
+    setWritableOn(id, { serverId, deviceId, dataEpoch, conversationId: id });
     expect(getQueuedInputs(id)).toMatchObject([{ id: 'P' }]);
     await live.close();
     const second = testStore();

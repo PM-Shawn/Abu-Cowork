@@ -4,7 +4,8 @@ import { sameCloudOrigin, setQueueOriginReader, type CloudInputOrigin } from '@/
 import { cloudConnection } from './connection';
 
 export type HandoffState = 'waitingForCloudBoundary' | 'uploading' | 'checkingLocation' | 'cloud' | 'waitingForDeviceBoundary' | 'writingBack' | 'needsFolder' | 'device';
-export interface OutgoingMove extends IncomingMove {
+interface RecordedMove { serverId: string; deviceId: string; requestId: string; conversationId?: string; dataEpoch?: string }
+export interface OutgoingMove extends RecordedMove {
   armed?: string;
   queuedInputs: { id: string; text: string; timestamp: number; cloudOrigin?: CloudInputOrigin }[];
   /** The conversation's location revision the transfer was sent from. */
@@ -12,19 +13,11 @@ export interface OutgoingMove extends IncomingMove {
   /** The upload of the conversation's folder the transfer names (the record's `clientRequestId`). */
   uploadRequestId?: string;
 }
-export interface IncomingMove { serverId: string; deviceId: string; requestId: string; conversationId?: string; dataEpoch?: string }
-export interface InstalledMove extends IncomingMove {
-  completeId: string;
-  completed?: boolean;
-  filesInstalled?: boolean;
-  dispatchingIndex?: number;
-  remainingFrom?: number;
-}
 /**
  * A transfer to the cloud the server accepted: if a restored server shows the conversation on
  * this computer again, the computer takes it back with the queued inputs the cloud never received.
  */
-export interface SentMove extends IncomingMove {
+export interface SentMove extends RecordedMove {
   queuedInputs: OutgoingMove['queuedInputs'];
   /** The conversation's message count when it left. */
   messageCount: number;
@@ -35,12 +28,20 @@ export interface CheckedServer {
   dataEpoch: string;
   deletedCursor: number;
 }
+/** A move of a cloud conversation to this computer that has a record (`moveBack.ts`). */
+export interface MoveBack {
+  opId: string;
+  /** The person takes it back, and the server has not answered yet. */
+  cancelling?: true;
+  /** The server has completed the move, and this computer is still writing the conversation. */
+  completed?: true;
+}
 interface HandoffStore {
   writableOn: Record<string, CloudInputOrigin>;
   conversations: Record<string, HandoffState>;
+  /** By local conversation id, as the records of the main process are. */
+  moveBacks: Record<string, MoveBack>;
   outgoing: Record<string, OutgoingMove>;
-  incoming: Record<string, IncomingMove>;
-  installed: Record<string, InstalledMove>;
   /**
    * Per server, the `dataEpoch` whose conversations this computer last checked for ones it took
    * back, and the `deletedCursor` of the deletions it read under that number.
@@ -52,25 +53,18 @@ interface HandoffStore {
    * task sent from this computer). Every other conversation has the same id on both sides.
    */
   serverConversations: Record<string, ServerConversation>;
-  /**
-   * Local conversation id → the earlier pairing of this computer with the server that the server
-   * still shows the conversation on: its move back was done under that pairing and installed
-   * under a later one (`settleEarlierInstalls`). The conversation is this computer's and stays
-   * writable here.
-   */
-  earlierPairings: Record<string, { serverId: string; deviceId: string }>;
 }
-type PersistedHandoffs = Pick<HandoffStore, 'outgoing' | 'incoming' | 'installed' | 'epochs' | 'sent' | 'serverConversations' | 'earlierPairings' | 'writableOn'>;
+type PersistedHandoffs = Pick<HandoffStore, 'outgoing' | 'epochs' | 'sent' | 'serverConversations' | 'writableOn'>;
 export const useHandoffStore = create<HandoffStore>()(persist(() => ({
-  conversations: {}, outgoing: {}, incoming: {}, installed: {}, epochs: {}, sent: {}, serverConversations: {}, earlierPairings: {}, writableOn: {},
+  conversations: {}, moveBacks: {}, outgoing: {}, epochs: {}, sent: {}, serverConversations: {}, writableOn: {},
 }), {
-  name: 'abu-cloud-handoff', version: 10,
-  partialize: ({ outgoing, incoming, installed, epochs, sent, serverConversations, earlierPairings, writableOn }): PersistedHandoffs =>
-    ({ outgoing, incoming, installed, epochs, sent, serverConversations, earlierPairings, writableOn }),
+  name: 'abu-cloud-handoff', version: 11,
+  partialize: ({ outgoing, epochs, sent, serverConversations, writableOn }): PersistedHandoffs =>
+    ({ outgoing, epochs, sent, serverConversations, writableOn }),
   migrate: (persisted, version) => {
     let state = persisted as PersistedHandoffs;
     // Versions before 3 kept nothing that is still read.
-    if (version < 3) state = { outgoing: {}, incoming: {}, installed: {}, epochs: {}, sent: {}, serverConversations: {}, earlierPairings: {}, writableOn: {} };
+    if (version < 3) state = { outgoing: {}, epochs: {}, sent: {}, serverConversations: {}, writableOn: {} };
     if (version < 4) state = { ...state, epochs: {} };
     // Versions 3 and 4 kept no location revision with a move: settled from 0, a move whose receipt
     // is gone counts as accepted while the conversation is in the cloud.
@@ -83,10 +77,11 @@ export const useHandoffStore = create<HandoffStore>()(persist(() => ({
       // Versions before 7 kept no deletion cursor with a checked number: the next connection checks each server again and reads all its deletions.
       state = { ...state, epochs: {}, serverConversations: version < 6 ? {} : state.serverConversations ?? {} };
     }
-    if (version < 8) state = { ...state, earlierPairings: {} };
     // A previous grant did not name its conversation. A fresh installation or reclaim must establish it.
     if (version < 10) state = { ...state, writableOn: {} };
-    return state;
+    // A move back is a record of the main process since version 11.
+    const { outgoing, epochs, sent, serverConversations, writableOn } = state;
+    return { outgoing, epochs, sent, serverConversations, writableOn };
   },
 }));
 
@@ -143,35 +138,13 @@ export function holdsWritableCopy(meta: { readOnly?: boolean }): boolean {
 
 /** Forgets the accepted transfer of a conversation deleted on this computer, and the server's name for it. */
 export function forgetSent(id: string): void {
-  const { sent, serverConversations, earlierPairings, writableOn } = useHandoffStore.getState();
-  if (!sent[id] && !serverConversations[id] && !earlierPairings[id] && !writableOn[id]) return;
+  const { sent, serverConversations, writableOn } = useHandoffStore.getState();
+  if (!sent[id] && !serverConversations[id] && !writableOn[id]) return;
   const without = <T>(record: Record<string, T>) => Object.fromEntries(Object.entries(record).filter(([key]) => key !== id));
-  useHandoffStore.setState({ sent: without(sent), serverConversations: without(serverConversations), earlierPairings: without(earlierPairings), writableOn: without(writableOn) });
-}
-
-/** Whether `deviceId` is an earlier pairing of this computer that `serverId` shows the conversation `id` on. */
-export function shownUnderEarlierPairing(id: string, serverId: string, deviceId: string | undefined): boolean {
-  const earlier = useHandoffStore.getState().earlierPairings[id];
-  return earlier !== undefined && earlier.serverId === serverId && earlier.deviceId === deviceId;
-}
-
-/** Notes, or with `deviceId` undefined forgets, the earlier pairing `serverId` shows the conversation `id` on. */
-export function setEarlierPairing(id: string, serverId: string, deviceId?: string): void {
-  useHandoffStore.setState(({ earlierPairings }) => {
-    const next = { ...earlierPairings };
-    if (deviceId === undefined) delete next[id];
-    else next[id] = { serverId, deviceId };
-    return { earlierPairings: next };
-  });
+  useHandoffStore.setState({ sent: without(sent), serverConversations: without(serverConversations), writableOn: without(writableOn) });
 }
 
 /** Forgets the accepted transfers recorded with a server this computer is no longer paired with. */
 export function forgetSentToServer(serverId: string): void {
   useHandoffStore.setState(({ sent }) => ({ sent: Object.fromEntries(Object.entries(sent).filter(([, move]) => move.serverId !== serverId)) }));
-}
-
-export function stopHandoffContinuation(id: string, remainingFrom?: number): void {
-  const move = useHandoffStore.getState().installed[id];
-  if (!move?.completed) return;
-  useHandoffStore.setState(s => ({ installed: { ...s.installed, [id]: { ...move, remainingFrom: remainingFrom ?? (move.dispatchingIndex ?? -1) + 1 } } }));
 }

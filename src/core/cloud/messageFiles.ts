@@ -21,15 +21,18 @@ export function savedImagePaths(content: string | MessageContent[]): string[] {
   });
 }
 
-/** Copies the files of the message into the conversation `localId` of this computer, and returns the path and the parts of each by its name. */
-async function copyFiles(line: DataLine, record: InputRecord, localId: string) {
+/**
+ * Copies the files of the message into the conversation `localId` of this computer, and returns the
+ * path and the parts of each by its name. `handoffId`: the move that brought the message here.
+ */
+async function copyFiles(line: DataLine, record: InputRecord, localId: string, handoffId = '') {
   const { conversationId, messageId, attachments } = record;
   const copies = new Map<string, { path: string; parts: string[] }>();
   const parts = new Map<string, string[]>();
   if (attachments.length === 0) return copies;
   for (let offset: number | null = 0; offset !== null;) {
     const answer: { files: { name: string; offset: number; data: string }[]; nextOffset: number | null } =
-      await cloudConnection.on(line).call('inputs.attachments.get', { conversationId, handoffId: '', messageId, offset });
+      await cloudConnection.on(line).call('inputs.attachments.get', { conversationId, handoffId, messageId, offset });
     for (const { name, offset: from, data } of answer.files) {
       const file = attachments.find(attachment => attachment.name === name);
       if (!file) throw new Error('The server sent a file the message does not name');
@@ -44,6 +47,12 @@ async function copyFiles(line: DataLine, record: InputRecord, localId: string) {
   }
   if (copies.size !== attachments.length) throw new Error('The server left out a file of the message');
   return copies;
+}
+
+/** Where the files of a message that came with a move are on this computer, by their names. */
+export async function keepMessageFiles(line: DataLine, record: InputRecord, localId: string, handoffId: string): Promise<Record<string, string>> {
+  const copies = await copyFiles(line, record, localId, handoffId);
+  return Object.fromEntries([...copies].map(([name, { path }]) => [name, path]));
 }
 
 function imageOf(path: string, parts: readonly string[]): ImageBlock | undefined {

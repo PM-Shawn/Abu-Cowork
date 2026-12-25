@@ -1,6 +1,5 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import type { TeamDefinition } from '@abu/protocol';
 import { publishPluginActivation } from '@/core/plugin/activationPolicy';
 import { clearInputQueue } from '@/core/agent/userInputQueue';
 import { useChatStore } from '@/stores/chatStore';
@@ -12,9 +11,9 @@ import { expert, hireExperts } from '@/test/teamExperts';
 import type { ConversationMeta } from '@/types';
 import readyFixture from '../../../protocol/fixtures/v1/handoff.ready.event.json';
 import { MoveRefusedError } from './moveFailure';
-import { handoffToCloud, moveBackToThisComputer, receiveHandoffReady, useHandoffStore } from './handoff';
+import { handoffToCloud, useHandoffStore } from './handoff';
 
-// The team of a conversation that moves between this computer and the cloud.
+// The team of a conversation that this computer gives to the cloud.
 
 const env = vi.hoisted(() => ({
   call: vi.fn(), prepareRuns: vi.fn(async () => {}), files: new Map<string, string>(),
@@ -53,9 +52,6 @@ const packet = (entry: object) => ({
   'stream-snapshot.json': null, 'checkpoint.json': null,
 });
 const reports: Team = { id: 'reports', name: 'Reports', leaderRoleId: 'role-lead', memberRoleIds: ['role-lead', 'role-reader'], createdAt: 1 };
-const served: TeamDefinition = { id: 'reports', name: 'Reports', leader: 'lead', members: ['reader'], missingMembers: 0, requirePlanApproval: true };
-let onServer: TeamDefinition | null;
-let listed: object[];
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['Date'] });
@@ -65,22 +61,18 @@ beforeEach(() => {
     if (/^(ops|inputs)\./.test(action)) return { ok: true, value: database.dispatch(action, request) };
     return { ok: true, value: action === 'writeBack.list' ? [] : null };
   } });
-  onServer = served;
-  listed = [];
   env.files.clear();
   env.prepareRuns.mockClear();
   env.call.mockReset().mockImplementation(async (method: string) => {
-    if (method === 'conversations.list') return { items: listed, deletedIds: [], deletedCursor: 0 };
+    if (method === 'conversations.list') return { items: [], deletedIds: [], deletedCursor: 0 };
     if (method === 'handoff.pending') return { items: [], nextAfter: null };
     if (method === 'handoff.readCopy') return { data: Buffer.from(JSON.stringify(packet(meta))).toString('base64'), nextOffset: null };
-    if (method === 'results.changes') return { revision: 1, changes: [], excluded: [] };
-    if (method === 'teams.get') return { team: onServer };
     return { ok: true };
   });
   publishPluginActivation({}, [], true);
   hireExperts(expert('lead'), expert('reader'));
   useTeamStore.setState({ teams: [reports], managedTeamSources: {} });
-  useHandoffStore.setState({ conversations: {}, outgoing: {}, incoming: {}, installed: {}, epochs: {}, sent: {}, serverConversations: {}, writableOn: {} });
+  useHandoffStore.setState({ conversations: {}, moveBacks: {}, outgoing: {}, epochs: {}, sent: {}, serverConversations: {}, writableOn: {} });
   useCloudTaskStore.setState({ links: {}, writeBackTurns: {}, uploadRequests: {}, conversations: {}, settings: {}, teams: {}, sends: {}, followUps: {} });
 });
 afterEach(() => {
@@ -92,7 +84,6 @@ afterEach(() => {
   useDiscoveryStore.setState({ agents: [] });
 });
 
-const inCloud = (teamId?: string) => ({ id: 'notes', location: 'cloud', ...(teamId && { team: { id: teamId, name: 'Reports' } }) });
 function hold(entry: object) {
   env.index = { notes: entry };
   useChatStore.setState({ conversationIndex: { notes: entry } as never, conversations: {} });
@@ -130,50 +121,4 @@ it('moves no conversation with a team that may be one of a plugin while the plug
   hold({ ...meta, teamId: 'plugin-team:kit@market/reports' });
   await expect(handoffToCloud('notes')).rejects.toMatchObject({ reason: 'unavailable' });
   expect(env.call).not.toHaveBeenCalled();
-});
-
-async function moveBack(teamId?: string) {
-  hold({ ...meta, readOnly: true, teamId: 'old' });
-  listed = [inCloud(teamId)];
-  useHandoffStore.setState({ conversations: { notes: 'cloud' } });
-  await moveBackToThisComputer('notes');
-  const { requestId } = useHandoffStore.getState().incoming.notes;
-  await receiveHandoffReady({ ...readyFixture.params.payload, conversationId: 'notes', deviceId: 'office', requestId, changes: [],
-    package: { ...readyFixture.params.payload.package, files: packet({ ...meta, ...(teamId && { teamId }) }) } });
-  expect(useHandoffStore.getState().conversations.notes).toBe('device');
-  return useChatStore.getState().conversationIndex.notes.teamId;
-}
-
-it('comes back with the team the server names, or with none', async () => {
-  expect(await moveBack('reports')).toBe('reports');
-  expect(methodsSent()).not.toContain('teams.get');
-  expect(useTeamStore.getState().teams).toEqual([reports]);
-  expect(await moveBack()).toBeUndefined();
-});
-
-it('adds a team of another computer to this one with the conversation', async () => {
-  useTeamStore.setState({ teams: [] });
-  expect(await moveBack('reports')).toBe('reports');
-  expect(useTeamStore.getState().teams).toEqual([expect.objectContaining({
-    id: 'reports', name: 'Reports', leaderRoleId: 'role-lead', memberRoleIds: ['role-lead', 'role-reader'], requirePlanApproval: true,
-  })]);
-});
-
-it('comes back without a team the server lost as well', async () => {
-  useTeamStore.setState({ teams: [] });
-  onServer = null;
-  expect(await moveBack('reports')).toBeUndefined();
-  expect(useTeamStore.getState().teams).toEqual([]);
-});
-
-it('stays in the cloud when the leader of its team is not on this computer', async () => {
-  useTeamStore.setState({ teams: [] });
-  hireExperts(expert('reader'));
-  hold({ ...meta, readOnly: true });
-  listed = [inCloud('reports')];
-  useHandoffStore.setState({ conversations: { notes: 'cloud' } });
-  await expect(moveBackToThisComputer('notes')).rejects.toMatchObject({ reason: 'teamLeaderNotHere' });
-  expect(methodsSent()).not.toContain('handoff.toDevice.request');
-  expect(useHandoffStore.getState().conversations.notes).toBe('cloud');
-  expect(useHandoffStore.getState().incoming).toEqual({});
 });

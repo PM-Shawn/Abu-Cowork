@@ -26,9 +26,9 @@ import { unsavedInput } from './startFile';
 import { entryTeamId, requireTeam } from './teams';
 import { INCOMING, removeAfterCommit, renameAfterCommit, requireFinishedFileOps } from './fileOps';
 import { GOAL_FILENAME, readConversationGoal } from './goals';
-import { handoffCheckpoint, heldRunKey, restoreHeldRun, stagedLedger } from './heldRuns';
+import { handoffCheckpoint, heldRun, heldRunKey,restoreHeldRun, stagedLedger } from './heldRuns';
 import { movedPosition, recordOf } from './inputRecords';
-import { holdOf } from './inputs';
+import { holdOf, inputOfRun } from './inputs';
 import { checkMirrorQuota, conversationEntry, conversationFileSize, mirrorFitsQuota, mirrorStorageSize, recordMirrorCursor, writeConversationFile } from './mirrors';
 import { portableStep } from './movedStep';
 import {
@@ -333,7 +333,12 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     const rows = service().movingInputs(id);
     const inputs: MovedInputs = { hold: holdOf(store, id), records: rows.map(recordOf), positions: rows.map(movedPosition) };
     const version = nextPackageVersion(store, id);
+    // The turn the move stopped goes on there, unless its message goes along or it is a round of the goal.
+    const held = heldRun(store, id);
+    const turn = held && inputOfRun(store, held.runId);
+    const unfinished = turn && !(turn.hidden && turn.goal_id) && !rows.some(row => row.message_id === turn.message_id);
     const packet = { ...payload.package, files: { ...payload.package.files, 'index.json': { ...index, entries } }, inputs,
+      ...(unfinished && { unfinishedTurn: true }),
       goal: current ? { state: current.state, armed: current.activation?.armed === true } : null };
     const updated = Buffer.from(JSON.stringify(handoffPayload.parse({
       ...payload, handoffId: payload.requestId, packageVersion: version, package: packet,

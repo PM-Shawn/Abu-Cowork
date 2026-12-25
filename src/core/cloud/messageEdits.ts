@@ -234,7 +234,7 @@ function draftOfWords(message: string): Draft {
 /** 「放回输入框」 of a message from the cloud that waits on this computer: it stays the message it was. */
 export async function putInputBack(localId: string, item: QueuedInput): Promise<void> {
   const opId = crypto.randomUUID();
-  const task = await taskOf(localId, draftOfWords(item.text), item.timestamp);
+  const task = await taskOf(localId, { ...draftOfWords(item.text), images: item.images ?? [] }, item.timestamp);
   if (!await returnQueuedInput(localId, item, { opId, task })) return;
   if (composerIsEmpty(localId)) await editOffer(localId, opId);
   else await refreshOperations();

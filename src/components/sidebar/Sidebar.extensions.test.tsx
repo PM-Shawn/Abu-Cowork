@@ -76,7 +76,6 @@ vi.mock('@tauri-apps/plugin-fs', () => ({ readTextFile: vi.fn() }));
 vi.mock('@/utils/platform', () => ({ isMacOS: () => true, isWindows: () => false }));
 const handoff = vi.hoisted(() => ({
   handoffToCloud: vi.fn(async (_id: string) => {}),
-  moveBackToThisComputer: vi.fn(async (_id: string) => {}),
   cancelHandoff: vi.fn(async (_id: string) => {}),
   getHandoffDeviceConnectors: vi.fn(async (_id: string): Promise<{ id: string; name: string }[]> => []),
 }));

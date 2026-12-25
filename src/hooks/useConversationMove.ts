@@ -21,8 +21,7 @@ export function useConversationPlace(id: string | null): ConversationPlace | nul
   const snapshot = useSyncExternalStore(cloudConnection.subscribe, cloudConnection.getSnapshot);
   const entry = useChatStore((s) => (id ? s.conversationIndex[id] : undefined));
   const handoff = useHandoffStore(useShallow((s) => (id ? {
-    phase: s.conversations[id], outgoing: s.outgoing[id], incoming: s.incoming[id], installed: s.installed[id],
-    sent: s.sent[id], named: s.serverConversations[id],
+    phase: s.conversations[id], moveBack: s.moveBacks[id], outgoing: s.outgoing[id], sent: s.sent[id], named: s.serverConversations[id],
   } : null)));
   const cloudTasks = useCloudTaskStore(useShallow((s) => (id ? {
     link: s.links[id], send: s.sends[id], uploadRequest: s.uploadRequests[id], listed: s.conversations,
@@ -33,8 +32,8 @@ export function useConversationPlace(id: string | null): ConversationPlace | nul
     snapshot,
     entry,
     handoff: {
-      conversations: only(handoff.phase), outgoing: only(handoff.outgoing), incoming: only(handoff.incoming),
-      installed: only(handoff.installed), sent: only(handoff.sent), serverConversations: only(handoff.named),
+      conversations: only(handoff.phase), moveBacks: only(handoff.moveBack), outgoing: only(handoff.outgoing),
+      sent: only(handoff.sent), serverConversations: only(handoff.named),
     },
     cloudTasks: { links: only(cloudTasks.link), sends: only(cloudTasks.send), uploadRequests: only(cloudTasks.uploadRequest), conversations: cloudTasks.listed },
   });
@@ -211,7 +210,7 @@ export function useConversationMoves() {
         }
       },
       toDevice: async (id: string) => {
-        const { moveBackToThisComputer } = await import('@/core/cloud/handoff');
+        const { moveBackToThisComputer } = await import('@/core/cloud/moveBack');
         try {
           await moveBackToThisComputer(id);
         } catch (error) {
@@ -219,9 +218,9 @@ export function useConversationMoves() {
         }
       },
       cancel: async (id: string, move: 'toCloud' | 'toDevice') => {
-        const { cancelHandoff } = await import('@/core/cloud/handoff');
+        const [{ cancelHandoff }, { cancelMoveBack }] = await Promise.all([import('@/core/cloud/handoff'), import('@/core/cloud/moveBack')]);
         try {
-          await cancelHandoff(id);
+          await (move === 'toCloud' ? cancelHandoff(id) : cancelMoveBack(id));
         } catch (error) {
           addToast({ type: 'error', title: titleOf(move), message: failureText(error) });
         }

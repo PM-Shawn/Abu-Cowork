@@ -4972,6 +4972,16 @@ export interface TranslationDict {
     moveFileChangesUnfinished: string;
     moveUnavailable: string;
     moveFailed: string;
+    /** Why a conversation is still in the cloud after 「移回这台电脑」. `{device}` is `moveBackByDevice`, or nothing. */
+    moveBackNoSpace: string;
+    moveBackElsewhere: string;
+    moveBackMessageDecided: string;
+    moveBackStopped: string;
+    moveBackContinued: string;
+    moveBackExpired: string;
+    moveBackReclaimed: string;
+    moveBackDeleted: string;
+    moveBackByDevice: string;
     queuedShort: string;
     uploadFailed: string;
     uploadSourceChanged: string;
@@ -5093,6 +5103,7 @@ export interface TranslationDict {
     /** Shown while a move waits for the step in progress to finish; the move can be cancelled. */
     waitingToMoveToCloud: string;
     waitingToMoveToDevice: string;
+    cancellingMoveToDevice: string;
     allowRemoteControl: string;
     allowRemoteControlHelp: string;
     accessibilityRequired: string;

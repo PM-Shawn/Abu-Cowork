@@ -28,6 +28,11 @@ export function holdRun(store: Store, held: HeldRun, conversationId: string): vo
   store.db.prepare('INSERT INTO settings(key,value,updated_at) VALUES(?,?,?)').run(heldRunKey(conversationId), JSON.stringify(held), store.now());
 }
 
+export function heldRun({ db }: Pick<Store, 'db'>, id: string): HeldRun | undefined {
+  const row = db.prepare('SELECT value FROM settings WHERE key=?').get(heldRunKey(id));
+  return row && JSON.parse(String(row.value)) as HeldRun;
+}
+
 /**
  * Returns the conversation's held run to the state it had before the move back, within the
  * caller's transaction; the state file of a running step boundary is moved back once it commits.

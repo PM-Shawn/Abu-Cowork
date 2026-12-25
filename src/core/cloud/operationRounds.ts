@@ -25,13 +25,14 @@ export const RETRY_LIMIT_MS = 60_000;
 /** The request got no lasting answer and is sent again later. */
 export class TryAgain extends Error {}
 /** The connection of the round is over. The records stay for the next one. */
-class RoundEnded extends Error {}
+export class RoundEnded extends Error {}
 
 type Result<M extends RpcMethod> = z.output<(typeof methods)[M]['result']>;
 export type Reply<M extends RpcMethod> = { record: Operation; result: Result<M> } | { record: Operation; refusal: CloudRpcError };
 
 /** A record at its end: what the server answered, and the conversation as it is now. */
 export interface OperationEnd {
+  /** `settle` puts the newer record here when it changed it. */
   op: Operation;
   /** The record a revoke took back. */
   target?: Operation;
@@ -119,6 +120,8 @@ export class OperationRound {
   private readonly sent = new Map<string, number>();
   /** The records whose last answer was that the conversation is busy. */
   private readonly busy = new Set<string>();
+  /** The subjects whose next record waits for something beside its own requests. */
+  private readonly resting = new Set<string>();
   private over = false;
 
   constructor(client: Pick<CloudClient, 'call' | 'callRecorded'>, line: DataLine, handlers: OperationHandlers, prepareRuns = async () => {}) {
@@ -193,9 +196,11 @@ export class OperationRound {
     }
   }
 
-  /** Something happened to the conversation: a request waiting to be sent again goes out now. */
+  /** Something happened to the conversation: a request waiting to be sent again goes out now, and a record that waits looks again. */
   wake(subject: string): void {
-    this.loops.get(subject)?.wake?.();
+    const loop = this.loops.get(subject);
+    if (loop) loop.wake?.();
+    else if (this.resting.has(subject)) void this.drive(subject);
   }
 
   /** The person asks for the request again that has no answer yet: it goes out at once, under its own id. */
@@ -211,13 +216,17 @@ export class OperationRound {
   async drive(subject: string): Promise<void> {
     const loop: Loop = { changed: false, overtaken: false };
     this.loops.set(subject, loop);
+    this.resting.delete(subject);
     let wait = RETRY_MS;
     try {
       for (;;) {
         loop.changed = false;
         loop.overtaken = false;
         try {
-          if (!await this.advance(subject, loop) && !loop.changed) return;
+          if (!await this.advance(subject, loop) && !loop.changed) {
+            if (loop.current) this.resting.add(subject);
+            return;
+          }
           wait = RETRY_MS;
         } catch (error) {
           if (error instanceof RoundEnded) return;
@@ -339,6 +348,11 @@ export class OperationRound {
     return this.step('operations.uploadBegun', { opId: op.opId, version: op.version, uploadId });
   }
 
+  /** Saves what the server prepared for a move to this computer. */
+  received(op: Operation, content: Record<string, unknown>): Promise<Operation | undefined> {
+    return this.step('operations.received', { opId: op.opId, version: op.version, package: content });
+  }
+
   /** The files of the record go again, under a request the server has not seen, once it has released the earlier ones. */
   async newUpload(op: Operation): Promise<Operation | undefined> {
     const record = await this.step('operations.newUpload', { opId: op.opId, version: op.version });
@@ -402,9 +416,9 @@ export class OperationRound {
 
 /** Applies the end of a record on this computer and closes the record. */
 async function closeRecord(end: OperationEnd, handler: OperationHandler, check = () => {}): Promise<void> {
-  const { op } = end;
   const following = await handler.settle?.(end);
   check();
+  const { op } = end;
   const { done } = await invokeCloud<StepResult>('operations.finish', { opId: op.opId, version: op.version, ...following });
   if (!done) throw new Error(`The record of ${op.kind} changed while its answer was applied`);
   operationsChanged();

@@ -1,5 +1,5 @@
 import { useTeamConfirmationStore } from './teamConfirmationStore';
-import { forgetSent, stopHandoffContinuation } from '@/core/cloud/handoffStore';
+import { forgetSent } from '@/core/cloud/handoffStore';
 import { useCloudTaskStore } from './cloudTaskStore';
 import { create, type StateCreator, type StoreMutatorIdentifier, type StoreApi } from 'zustand';
 import { persist } from 'zustand/middleware';
@@ -2371,7 +2371,6 @@ export const useChatStore = create<ChatStore>()(withDisplay(
       hasAbortController: (convId) => abortControllers.has(convId),
 
       cancelStreaming: (convId, opts) => {
-        if (!opts?.fromSidecarFrame) stopHandoffContinuation(convId);
         get().setIsCompressing(convId, false);
         // P1-3c-1 (design doc §3, "conversation-authority"): while a
         // sidecar-hosted run owns this conversation, it remains authoritative

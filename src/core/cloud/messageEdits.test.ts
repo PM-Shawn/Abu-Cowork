@@ -5,7 +5,7 @@ import { useChatStore } from '@/stores/chatStore';
 import { clearAllComposerDrafts, getComposerDraftKey, readComposerDraft, writeComposerDraft, type ComposerDraft } from '@/stores/composerDraftStore';
 import { LINE, uuid } from '@/test/cloudOperations';
 import { operationDesk } from '@/test/operationDesk';
-import { clearInputQueue, getQueuedInputs } from '@/core/agent/userInputQueue';
+import { clearInputQueue, getQueuedInputs, updateQueuedInput } from '@/core/agent/userInputQueue';
 import { editOffer, putInputBack, putWordsBack, readEdits, watchEdits } from './messageEdits';
 import type { LocalOffer } from './operations';
 import { decideQueuedInput, restorePendingInputs, savePausedInputs } from './opRunner';
@@ -150,6 +150,15 @@ describe('a message in the message field of its conversation', () => {
       await restorePendingInputs();
       expect(getQueuedInputs(localId)).toEqual([]);
       expect(kept()).toMatchObject([{ editing: true, task: { text: 'Sort them', record: { messageId: 'M' } } }]);
+    });
+
+    it('brings its picture along', async () => {
+      await save();
+      const images = [{ id: 'M-0', data: '', mediaType: 'image/png' as const, filePath: '/copies/photo.png' }];
+      updateQueuedInput(localId, { ...item(), images });
+      await putInputBack(localId, item());
+      expect(field().images).toMatchObject([{ mediaType: 'image/png', filePath: '/copies/photo.png' }]);
+      expect(kept()).toMatchObject([{ task: { imagePaths: ['/copies/photo.png'] } }]);
     });
 
     it('waits in the conversation while the field holds other words', async () => {

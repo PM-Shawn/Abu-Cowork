@@ -23,9 +23,11 @@ type Worker = { handler: workerProcess.WorkerHandler; exit: PromiseWithResolvers
 /**
  * One conversation of a server with the real run service, and a computer connected to it. Only the
  * worker process is a stand-in: it runs until a test ends it. `source` is the data the server
- * starts with, which can hold the conversation already.
+ * starts with, which can hold the conversation already. `changes` are the files a run changed, as a
+ * move to a computer brings them.
  */
-export async function openConversation(source: Pick<ReturnType<typeof testStore>, 'store' | 'clock' | 'dispose'> = testStore()) {
+export async function openConversation(source: Pick<ReturnType<typeof testStore>, 'store' | 'clock' | 'dispose'> = testStore(),
+  changes: Parameters<typeof registerHandoffMethods>[4] = async () => []) {
   const { store, clock, dispose } = source;
   const events = createEventLog(store);
   const router = new MethodRouter();
@@ -55,7 +57,7 @@ export async function openConversation(source: Pick<ReturnType<typeof testStore>
   registerInputMethods(router, store, runs);
   registerSnapshotMethod(router, store, runs);
   registerTaskMethods(router, createTasks(store, runs));
-  registerHandoffMethods(router, store, runs, events, async () => []);
+  registerHandoffMethods(router, store, runs, events, changes);
   const cleanDeleted = registerStorageMethods(router, store, service, driver, localSpaceMeter(dir), () => true, events.viewers);
   const registry = new SessionRegistry();
   const desk = await openFileSession(store, { router, events, registry });

@@ -30,11 +30,12 @@ import { useCloudWaitingConversations } from '@/hooks/useConversationMove';
 
 const handoff = vi.hoisted(() => ({
   handoffToCloud: vi.fn(async (_id: string) => {}),
-  moveBackToThisComputer: vi.fn(async (_id: string) => {}),
   cancelHandoff: vi.fn(async (_id: string) => {}),
   getHandoffDeviceConnectors: vi.fn(async (_id: string): Promise<{ id: string; name: string }[]> => []),
 }));
 vi.mock('@/core/cloud/handoff', () => handoff);
+const moveBack = vi.hoisted(() => ({ moveBackToThisComputer: vi.fn(async (_id: string) => {}) }));
+vi.mock('@/core/cloud/moveBack', () => moveBack);
 
 const mocks = vi.hoisted(() => ({
   chat: {} as Record<string, unknown>,
@@ -1065,7 +1066,7 @@ describe('ProjectItem — moving a task between this computer and the cloud', ()
   });
   afterEach(() => {
     vi.restoreAllMocks();
-    handoff.moveBackToThisComputer.mockClear();
+    moveBack.moveBackToThisComputer.mockClear();
     useCloudTaskStore.setState({ links: {}, conversations: {}, runHistory: {} });
     useHandoffStore.setState({ sent: {} });
   });
@@ -1098,7 +1099,7 @@ describe('ProjectItem — moving a task between this computer and the cloud', ()
       '重命名', '导出对话', '移出项目', '移回这台电脑', '删除对话',
     ]);
     await user.click(within(menu).getByRole('menuitem', { name: '移回这台电脑' }));
-    await waitFor(() => expect(handoff.moveBackToThisComputer).toHaveBeenCalledExactlyOnceWith('c0'));
+    await waitFor(() => expect(moveBack.moveBackToThisComputer).toHaveBeenCalledExactlyOnceWith('c0'));
     expect(mocks.chat.switchConversation).not.toHaveBeenCalled();
   });
 });

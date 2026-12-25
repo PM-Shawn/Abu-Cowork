@@ -22,11 +22,15 @@ import HandoffWaitingBar from './HandoffWaitingBar';
 
 const handoff = vi.hoisted(() => ({
   handoffToCloud: vi.fn(async (_id: string) => {}),
-  moveBackToThisComputer: vi.fn(async (_id: string) => {}),
   cancelHandoff: vi.fn(async (_id: string) => {}),
   getHandoffDeviceConnectors: vi.fn(async (_id: string): Promise<{ id: string; name: string }[]> => []),
 }));
 vi.mock('@/core/cloud/handoff', () => handoff);
+const moveBack = vi.hoisted(() => ({
+  moveBackToThisComputer: vi.fn(async (_id: string) => {}),
+  cancelMoveBack: vi.fn(async (_id: string) => {}),
+}));
+vi.mock('@/core/cloud/moveBack', () => moveBack);
 
 const ID = 'notes';
 const SERVER = { deviceId: 'office', serverId: 'server', serverName: '我的服务器', serverEndpointId: 'e1' };
@@ -76,7 +80,7 @@ async function openMenu(name: string) {
 
 beforeEach(() => {
   setLanguage('zh-CN');
-  useHandoffStore.setState({ conversations: {}, outgoing: {}, incoming: {}, installed: {}, sent: {}, serverConversations: {} });
+  useHandoffStore.setState({ conversations: {}, moveBacks: {}, outgoing: {}, sent: {}, serverConversations: {} });
   useCloudTaskStore.setState({ links: {}, sends: {}, uploadRequests: {}, conversations: {}, needsFolder: {}, writeBackTurns: {} });
   useToastStore.setState({ toasts: [] });
   listConversation();
@@ -85,7 +89,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
-  for (const fn of Object.values(handoff)) fn.mockClear();
+  for (const fn of [...Object.values(handoff), ...Object.values(moveBack)]) fn.mockClear();
   handoff.getHandoffDeviceConnectors.mockImplementation(async () => []);
   handoff.handoffToCloud.mockImplementation(async () => {});
   setLanguage('system');
@@ -160,7 +164,7 @@ describe('ConversationLocationMenu', () => {
     const menu = await openMenu('云端');
     expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual(['移回这台电脑']);
     fireEvent.click(within(menu).getByRole('menuitem', { name: '移回这台电脑' }));
-    await waitFor(() => expect(handoff.moveBackToThisComputer).toHaveBeenCalledExactlyOnceWith(ID));
+    await waitFor(() => expect(moveBack.moveBackToThisComputer).toHaveBeenCalledExactlyOnceWith(ID));
   });
 });
 
@@ -257,7 +261,7 @@ describe('ConversationMoveMenuItems', () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     listConversation(true);
     useHandoffStore.setState({ sent: { [ID]: SENT } });
-    handoff.moveBackToThisComputer.mockImplementation(async () => { throw error; });
+    moveBack.moveBackToThisComputer.mockImplementation(async () => { throw error; });
     renderInProvider(<MenuWithMoves />);
     fireEvent.click(within(await openMenu('更多操作')).getByRole('menuitem', { name: '移回这台电脑' }));
     await waitFor(() => expect(useToastStore.getState().toasts).toEqual([
@@ -299,13 +303,14 @@ describe('ConversationMoveMenuItems', () => {
   it('shows the move back that waits for the step in progress, with 取消', async () => {
     connect('connected');
     listConversation(true);
-    useHandoffStore.setState({ incoming: { [ID]: { serverId: 'server', deviceId: 'office', requestId: 'r2' } } });
+    useHandoffStore.setState({ moveBacks: { [ID]: { opId: 'move' } } });
     phase('waitingForDeviceBoundary');
     renderInProvider(<MenuWithMoves />);
     const menu = await openMenu('更多操作');
     expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual(['做完这一步后移回这台电脑', '取消']);
     fireEvent.click(within(menu).getByRole('menuitem', { name: '取消' }));
-    await waitFor(() => expect(handoff.cancelHandoff).toHaveBeenCalledExactlyOnceWith(ID));
+    await waitFor(() => expect(moveBack.cancelMoveBack).toHaveBeenCalledExactlyOnceWith(ID));
+    expect(handoff.cancelHandoff).not.toHaveBeenCalled();
   });
 
   it('holds the move while the folder uploads, and says so', async () => {
@@ -352,5 +357,18 @@ describe('HandoffWaitingBar', () => {
     renderInProvider(<HandoffWaitingBar conversationId={ID} />);
     expect(screen.getByTestId('handoff-waiting')).toHaveTextContent('做完这一步后移回这台电脑');
     expect(screen.getByRole('button', { name: '取消' })).toBeInTheDocument();
+  });
+
+  it('says that a move back is being taken back, once', () => {
+    connect('connected');
+    listConversation(true);
+    useHandoffStore.setState({ moveBacks: { [ID]: { opId: 'move', cancelling: true } } });
+    phase('waitingForDeviceBoundary');
+    renderInProvider(<HandoffWaitingBar conversationId={ID} />);
+    expect(screen.getByTestId('handoff-waiting')).toHaveTextContent('正在取消移回…');
+    const cancel = screen.getByRole('button', { name: '取消' });
+    expect(cancel).toHaveAttribute('aria-disabled', 'true');
+    fireEvent.click(cancel);
+    expect(moveBack.cancelMoveBack).not.toHaveBeenCalled();
   });
 });

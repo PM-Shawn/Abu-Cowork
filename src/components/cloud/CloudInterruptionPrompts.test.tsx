@@ -13,7 +13,6 @@ import CloudInterruptionPrompts from './CloudInterruptionPrompts';
 const handoff = vi.hoisted(() => ({
   recorded: ['notes', 'moved'] as string[],
   handoffToCloud: vi.fn(async (_id: string) => {}),
-  moveBackToThisComputer: vi.fn(async (_id: string) => {}),
   cancelHandoff: vi.fn(async (_id: string) => {}),
   getHandoffDeviceConnectors: vi.fn(async (_id: string): Promise<{ id: string; name: string }[]> => []),
   interruptedConversations: vi.fn(async () => [...handoff.recorded]),

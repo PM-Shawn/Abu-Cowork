@@ -13,6 +13,11 @@ const sha256 = (text: string) => createHash('sha256').update(text).digest('hex')
 const SHA = 'a'.repeat(64);
 const FILES = [{ path: 'notes.txt', kind: 'file', size: 5, sha256: SHA, mtime: 1, executable: false, chunks: [SHA] }];
 
+/** What the server prepared for the move `uuid(1)`. */
+const payload = (packageVersion: number) => ({
+  conversationId: 'notes', deviceId: LINE.deviceId, requestId: uuid(1), handoffId: uuid(1), packageVersion, package: PACKAGE, changes: [],
+});
+
 /** One connection of the computer: what was written to it, and what it reads next. */
 function connection() {
   const written: { id: number; method: string; params: Record<string, unknown> }[] = [];
@@ -526,9 +531,51 @@ describe('what this computer asks of the server', () => {
     });
     expect(await link.send(op, 'handoff.toDevice.complete', completion(4))).toMatchObject({ reason: 'notAllowed' });
     const receiving = done(await main.advance(sent(await link.send(op)), { event: 'moveAccepted' }));
-    const received = done(await main.advance(receiving, { event: 'packageSaved', handoffId: uuid(1), packageVersion: 4 }));
+    const received = done(await main.act('operations.received', { opId: op.opId, version: receiving.version, package: payload(4) }));
+    expect(received).toMatchObject({ state: 'received', moveBack: { handoffId: uuid(1), packageVersion: 4 } });
     expect(await link.send(received, 'handoff.toDevice.complete', completion(3))).toMatchObject({ reason: 'otherRequest' });
     const completing = sent(await link.send(received, 'handoff.toDevice.complete', completion(4)));
-    done(await main.finish(done(await main.advance(completing, accepted()))));
+    const concluded = done(await main.advance(completing, accepted()));
+    expect(await main.act('operations.package', { opId: op.opId })).toEqual(payload(4));
+    const installed = done(await main.advance(concluded, { event: 'filesInstalled' }));
+    expect(installed).toMatchObject({ state: 'concluded', moveBack: { filesInstalled: true } });
+    done(await main.finish(installed));
+    expect(await main.act('operations.package', { opId: op.opId })).toBeNull();
+  });
+
+  it('takes a later version of a package in place of the earlier one, and only what this move asked for', async () => {
+    const [op] = await main.open(newOperation('toDevice', 1));
+    const link = await main.connect();
+    const receiving = done(await main.advance(sent(await link.send(op)), { event: 'moveAccepted' }));
+    const receive = (at: Operation, content: object) => main.act('operations.received', { opId: op.opId, version: at.version, package: content });
+    await expect(receive(receiving, { ...payload(4), requestId: uuid(9) })).rejects.toThrow('another request');
+    await expect(receive(receiving, { ...payload(4), conversationId: 'other' })).rejects.toThrow('another request');
+    await expect(receive(receiving, { ...payload(4), deviceId: 'other' })).rejects.toThrow('another request');
+    expect(await main.act('operations.package', { opId: op.opId })).toBeNull();
+
+    const received = done(await receive(receiving, payload(4)));
+    const completing = sent(await link.send(received, 'handoff.toDevice.complete', {
+      conversationId: 'notes', requestId: uuid(1), packageVersion: 4, clientRequestId: op.moveBack!.completeRequestId,
+    }));
+    const again = done(await main.advance(completing, { event: 'packageChanged' }));
+    // The team of the conversation, which this computer does not have, is kept with it.
+    const withTeam = { ...payload(5), team: { id: 'reports', name: 'Reports', leader: 'lead', members: ['reader'], missingMembers: 0, requirePlanApproval: true } };
+    expect(done(await receive(again, withTeam))).toMatchObject({ state: 'received', moveBack: { packageVersion: 5 } });
+    expect(await main.act('operations.package', { opId: op.opId })).toEqual(withTeam);
+  });
+
+  it('keeps what was installed of a move that was completed before it was taken back', async () => {
+    const [op] = await main.open(newOperation('toDevice', 1));
+    const link = await main.connect();
+    const receiving = done(await main.advance(sent(await link.send(op)), { event: 'moveAccepted' }));
+    const received = done(await main.act('operations.received', { opId: op.opId, version: receiving.version, package: payload(4) }));
+    const completing = sent(await link.send(received, 'handoff.toDevice.complete', {
+      conversationId: 'notes', requestId: uuid(1), packageVersion: 4, clientRequestId: op.moveBack!.completeRequestId,
+    }));
+    await main.open(newOperation('revoke', 2, {
+      targetOpId: op.opId, method: 'handoff.toDevice.revoke', params: { conversationId: 'notes', targetRequestId: uuid(1), clientRequestId: uuid(2) },
+    }));
+    expect(await main.advance(completing, { event: 'packageChanged' })).toMatchObject({ done: false });
+    expect(done(await main.advance(completing, { event: 'filesInstalled' }))).toMatchObject({ state: 'completing', moveBack: { filesInstalled: true } });
   });
 });

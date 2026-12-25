@@ -12,7 +12,7 @@ export interface ConversationPlaceInput {
   snapshot: { status: CloudSnapshot['status']; server: Pick<PairedServer, 'serverId' | 'deviceId'> | null };
   /** The conversation's entry in the index of this computer; undefined while it is not listed. */
   entry: Pick<ConversationMeta, 'readOnly' | 'importedFrom'> | undefined;
-  handoff: Pick<HandoffRecords, 'conversations' | 'outgoing' | 'incoming' | 'installed' | 'sent' | 'serverConversations'>;
+  handoff: Pick<HandoffRecords, 'conversations' | 'moveBacks' | 'outgoing' | 'sent' | 'serverConversations'>;
   cloudTasks: Pick<CloudTaskRecords, 'links' | 'sends' | 'uploadRequests' | 'conversations'>;
 }
 
@@ -25,6 +25,8 @@ export interface ConversationPlace {
   moveAvailable: boolean;
   /** The move that waits for the step in progress to finish, which the user can cancel. */
   waiting: 'toCloud' | 'toDevice' | null;
+  /** The user has cancelled that move, and the server has not answered yet. */
+  cancelling: boolean;
   /** Whether the folder of the conversation is being uploaded for its move to the cloud. */
   uploading: boolean;
 }
@@ -55,13 +57,14 @@ export function conversationPlace(id: string, { snapshot, entry, handoff, cloudT
     }
   } else if (movable && location === 'cloud') {
     move = 'toDevice';
-    moveAvailable = !(phase !== undefined && MOVING_TO_DEVICE.has(phase)) && !handoff.incoming[id] && !handoff.installed[id];
+    moveAvailable = !(phase !== undefined && MOVING_TO_DEVICE.has(phase)) && !handoff.moveBacks[id];
   }
   return {
     location,
     move,
     moveAvailable,
     waiting: phase === 'waitingForCloudBoundary' ? 'toCloud' : phase === 'waitingForDeviceBoundary' ? 'toDevice' : null,
+    cancelling: phase === 'waitingForDeviceBoundary' && handoff.moveBacks[id]?.cancelling === true,
     uploading: phase === 'uploading',
   };
 }

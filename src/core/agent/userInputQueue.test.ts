@@ -3,8 +3,9 @@
  * cancellable staging area until the current task finishes; system wake-ups
  * may be consumed inside the current loop.
  */
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, onTestFinished, vi } from 'vitest';
 import type { ImageEditRequest } from '@/types/media';
+import { setQueueOriginReader } from './queuedInputOrigin';
 import {
   enqueueUserInput,
   enqueueUserInputWithId,
@@ -31,6 +32,7 @@ import {
   endSteeringRun,
   requeueUserInput,
   setQueueReadOnly,
+  updateQueuedInput,
 } from './userInputQueue';
 
 const CONV = 'conv-queue-test';
@@ -107,6 +109,24 @@ describe('userInputQueue staging', () => {
     expect(dequeueNextUserInput(CONV)?.id).toBe('user-2');
     expect(dequeueNextUserInput(CONV)).toBeUndefined();
     expect(getQueuedInputs(CONV).map((item) => item.id)).toEqual(['system-1']);
+  });
+
+  it('holds the queue behind a message whose files are not here yet, until it is updated in its place', () => {
+    const cloudOrigin = { serverId: 's', deviceId: 'd', dataEpoch: 'e', conversationId: CONV };
+    setQueueOriginReader(() => cloudOrigin);
+    onTestFinished(() => setQueueOriginReader(() => undefined));
+    restoreDequeuedUserInput(CONV, { id: 'M', text: 'Read it', timestamp: 1, cloudOrigin, missingFiles: true }, true);
+    resumeUserInputQueue(CONV);
+    enqueueUserInput(CONV, 'typed here');
+    expect(dequeueNextUserInput(CONV)).toBeUndefined();
+    const complete = { id: 'M', text: 'Read it', timestamp: 1, cloudOrigin };
+    updateQueuedInput(CONV, { ...complete, cloudOrigin: { ...cloudOrigin, dataEpoch: 'other' } });
+    updateQueuedInput(CONV, { ...complete, id: 'gone' });
+    expect(getQueuedInputs(CONV)).toMatchObject([{ id: 'M', missingFiles: true }, { text: 'typed here' }]);
+    updateQueuedInput(CONV, complete);
+    expect(isUserInputQueuePaused(CONV)).toBe(false);
+    expect(dequeueNextUserInput(CONV)).toEqual(complete);
+    expect(dequeueNextUserInput(CONV)).toMatchObject({ text: 'typed here' });
   });
 
   it('blocks FIFO handoff while paused and resumes without losing order', () => {

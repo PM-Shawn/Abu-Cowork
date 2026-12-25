@@ -210,6 +210,123 @@ describe('cloud transfer records', () => {
     reopened.close();
   });
 
+  describe('the messages that come with a conversation from the cloud', () => {
+    const place = { serverId: 'A', deviceId: 'D', dataEpoch: 'E', conversationId: 'X', localConversationId: 'local' };
+    const digestOf = (content: string) => createHash('sha256').update(inputDigestSource(content, [])).digest('hex');
+    type Fact = 'never' | 'mayHaveRun' | 'finished';
+    const record = (messageId: string, fact: Fact = 'never', content = `Words of ${messageId}`) => ({
+      conversationId: 'X', messageId, origin: [], source: 'user', hidden: false, digest: digestOf(content), body: { content, timestamp: 1 },
+      attachments: [], fact, ...(fact !== 'never' && { ranIn: 'X' }),
+    });
+    const brought = (messages: { id: string; fact?: Fact; state?: 'queued' | 'waiting' }[], hold = 'none') => ({
+      hold, records: messages.map(({ id, fact }) => record(id, fact)),
+      positions: messages.map(({ id, fact = 'never', state = 'queued' }, position) => ({ messageId: id, state, position, ...(fact !== 'never' && { seenFact: fact }) })),
+    });
+    let records: ReturnType<typeof createUploadRecords>;
+    beforeEach(() => { records = createUploadRecords(dataDir); });
+    afterEach(() => records.close());
+    const receive = (inputs: object, more: object = {}) =>
+      records.pending('inputs.receive', { ...place, handoffId: 'move', inputs, saved: [], ...more }) as { record: { messageId: string; fact: Fact; ranIn?: string }; state: string }[];
+    const places = (rows: ReturnType<typeof receive>) => rows.map(({ record: { messageId, fact }, state }) => [messageId, state, fact]);
+    const ofMove = () => records.pending('inputs.list', { ...place, handoffId: 'move' }) as ReturnType<typeof receive>;
+    const decide = (messageId: string, decision: string, more: object = {}) =>
+      records.pending('inputs.decide', { ...place, messageId, decision, ...more });
+    const run = (messageId: string, action: string, more: object = {}) =>
+      records.pending('inputs.dispatch', { ...place, messageId, action, ...more });
+    const confirm = () => records.pending('inputs.confirm', { ...place, handoffId: 'move' });
+
+    it('go on in their order where the queue was going on, and wait where one may have run', () => {
+      expect(places(receive(brought([{ id: 'P' }, { id: 'Q', state: 'waiting' }, { id: 'R', state: 'waiting', fact: 'mayHaveRun' }])))).toEqual([
+        ['P', 'queued', 'never'], ['Q', 'waiting', 'never'], ['R', 'waiting', 'mayHaveRun'],
+      ]);
+      expect(run('P', 'beginHere')).toBe(true);
+      run('P', 'finish');
+      expect(places(ofMove())).toEqual([['P', 'ended', 'finished'], ['Q', 'waiting', 'never'], ['R', 'waiting', 'mayHaveRun']]);
+    });
+
+    it.each(['user', 'undecided'])('all wait when the queue was on hold: %s', hold => {
+      expect(places(receive(brought([{ id: 'P' }, { id: 'Q' }], hold)))).toEqual([['P', 'waiting', 'never'], ['Q', 'waiting', 'never']]);
+    });
+
+    it('have ended when the files of the conversation hold them', () => {
+      const rows = receive(brought([{ id: 'P', state: 'waiting', fact: 'mayHaveRun' }, { id: 'Q' }]), { saved: ['P', 'steer-Q'] });
+      expect(places(rows)).toEqual([['P', 'ended', 'finished'], ['Q', 'ended', 'finished']]);
+      expect(rows[1].record.ranIn).toBe('X');
+      expect(records.pending('inputs.list', {})).toEqual([]);
+    });
+
+    it('stay with the person until the server knows that they arrived', () => {
+      receive(brought([{ id: 'P', state: 'waiting' }, { id: 'Q', state: 'waiting' }]));
+      const offer = { opId: randomUUID(), task: { conversationId: 'local', content: 'P', timestamp: 1, text: 'P', imagePaths: [], filePaths: [], folderPath: null } };
+      expect(records.pending('inputs.list', {})).toMatchObject([{ unconfirmed: true, handoffId: 'move' }, { unconfirmed: true }]);
+      expect(decide('P', 'drop')).toBe(false);
+      expect(decide('P', 'return', { offer })).toBe(false);
+      expect(run('P', 'beginHere')).toBe(true);
+      run('P', 'release');
+      expect(records.pending('inputs.list', {})).toMatchObject([{ unconfirmed: true, state: 'waiting' }, { unconfirmed: true }]);
+      confirm();
+      expect(ofMove()).toEqual([]);
+      expect(records.pending('inputs.list', {})).toMatchObject([{ unconfirmed: false }, { unconfirmed: false }]);
+      expect(decide('P', 'drop')).toBe(true);
+      expect(decide('Q', 'return', { offer })).toBe(true);
+    });
+
+    it('keep what this computer did with them when they arrive a second time', () => {
+      const inputs = brought([{ id: 'P' }, { id: 'Q' }, { id: 'R' }]);
+      receive(inputs);
+      confirm();
+      run('P', 'beginHere');
+      run('P', 'finish');
+      decide('Q', 'drop');
+      expect(places(receive(inputs))).toEqual([['P', 'ended', 'finished'], ['Q', 'ended', 'never'], ['R', 'queued', 'never']]);
+      expect(run('P', 'beginHere')).toBe(false);
+    });
+
+    it('take the place of the messages this computer gave to the cloud', () => {
+      records.pending('inputs.save', { ...place, handoffId: 'earlier', accepted: true, inputs: ['P', 'Q'].map(id => ({ id, text: `Words of ${id}`, timestamp: 1 })) });
+      // The cloud is done with P.
+      expect(places(receive(brought([{ id: 'Q' }, { id: 'N' }])))).toEqual([['Q', 'queued', 'never'], ['N', 'queued', 'never']]);
+      const all = records.pending('inputs.list', { localConversationId: 'local', messageIds: ['P', 'Q', 'N'] }) as ReturnType<typeof receive>;
+      expect(places(all)).toEqual([['P', 'ended', 'never'], ['Q', 'queued', 'never'], ['N', 'queued', 'never']]);
+      expect(records.pending('inputs.list', {})).toHaveLength(2);
+    });
+
+    it('have ended here when they ran here, and may have run when a copy of them did', () => {
+      records.pending('inputs.save', { ...place, inputs: [{ id: 'P', text: 'Words of P', timestamp: 1, mayHaveRun: true }] });
+      expect(run('P', 'beginHere', { resendId: 'copy' })).toBe(true);
+      records.pending('inputs.dispatch', { ...place, messageId: 'copy', action: 'finish' });
+      const db = new DatabaseSync(path.join(dataDir, 'cloud-transfers.sqlite'));
+      db.exec('DELETE FROM local_inputs');
+      db.close();
+      const [row] = receive(brought([{ id: 'P' }]));
+      expect(row).toMatchObject({ state: 'waiting', record: { fact: 'mayHaveRun', ranIn: 'local' } });
+      expect(places(receive({ ...brought([]), records: [record('copy')], positions: [{ messageId: 'copy', state: 'queued', position: 0 }] }))).toContainEqual(['copy', 'ended', 'finished']);
+    });
+
+    it('are refused whole when one has other words, before and at the installation', () => {
+      receive(brought([{ id: 'P' }]));
+      const other = { hold: 'none', records: [record('N'), record('P', 'never', 'Changed')], positions: ['N', 'P'].map((messageId, position) => ({ messageId, state: 'queued', position })) };
+      expect(() => receive(other, { check: true })).toThrow('recordMismatch');
+      expect(() => receive(other)).toThrow('recordMismatch');
+      expect(places(ofMove())).toEqual([['P', 'queued', 'never']]);
+      expect(receive(brought([{ id: 'P' }, { id: 'N' }]), { check: true })).toEqual([]);
+      expect(places(ofMove())).toEqual([['P', 'queued', 'never']]);
+    });
+
+    it('keep their files, also as a message sent again', () => {
+      const attachments = [{ name: 'a.pdf', size: 1, sha256: SHA }];
+      const digest = createHash('sha256').update(inputDigestSource('Read it', attachments)).digest('hex');
+      const given = { ...record('P', 'mayHaveRun', 'Read it'), attachments, digest };
+      receive({ hold: 'none', records: [given], positions: [{ messageId: 'P', state: 'waiting', position: 0, seenFact: 'mayHaveRun' }] });
+      expect(records.pending('inputs.keepFiles', { ...place, messageId: 'P', files: { 'a.pdf': '/copies/a.pdf' } })).toBe(true);
+      expect(run('P', 'beginHere', { resendId: 'again' })).toBe(true);
+      records.pending('inputs.dispatch', { ...place, messageId: 'again', action: 'release' });
+      expect(records.pending('inputs.list', {})).toMatchObject([
+        { files: { 'a.pdf': '/copies/a.pdf' }, unconfirmed: false, record: { messageId: 'again', attachments, digest, fact: 'never', origin: [{ messageId: 'P' }] } },
+      ]);
+    });
+  });
+
   it('retains accepted input until its saved user line arrives and ignores late receipts', () => {
     const line = { serverId: 'server', deviceId: 'device', dataEpoch: 'line', conversationId: 'cloud', localConversationId: 'local' };
     const records = createUploadRecords(dataDir);

@@ -1720,55 +1720,11 @@ describe('cloud task runtime', () => {
       }
     });
 
-    it('leaves a persisted handoff upload for the handoff flow on reconnect', async () => {
-      const dir = testDir();
-      const records = createUploadRecords(dir.path);
-      const record = uploadRecord({ handoffConversationId: 'existing', scan: { ...SCAN, identity: { device: '1', inode: '2' } } });
-      records.put(record);
-      // The transfer that names the upload waits for the server's answer.
-      useHandoffStore.setState({ outgoing: { existing: {
-        serverId: 's1', deviceId: 'd1', requestId: 'transfer', queuedInputs: [], locationRevision: 0, uploadRequestId: record.clientRequestId,
-      } } });
-      const done = Promise.withResolvers<void>();
-      installHost({
-        'upload.list': () => records.list('upload', SERVER.serverId),
-        'upload.update': request => records.put({ ...records.get('upload', record.clientRequestId), ...request.patch as object }),
-        'upload.created': () => null,
-        'writeBack.list': () => { done.resolve(); return []; },
-      });
-      const { connection } = fakeConnection(async method => {
-        if (method === 'conversations.list' || method === 'cloudFolders.list') return { items: [] };
-        if (method === 'uploads.begin') return { uploadId: 'u1', missing: [], freeBytes: 1024, capacityKind: 'disk' };
-        if (method === 'uploads.commit') return { workspaceId: 'w1' };
-        if (method === 'tasks.create') return { conversationId: 'duplicate' };
-        throw new Error(method);
-      });
-      const stop = startCloudTaskWatch(connection, recordingRecorder().recorder);
-      try {
-        await done.promise;
-        expect(vi.mocked(connection.call).mock.calls.map(([method]) => method)).not.toContain('tasks.create');
-        expect(records.list('upload', SERVER.serverId)).toEqual([record]);
-      } finally {
-        stop();
-        useHandoffStore.setState({ outgoing: {} });
-        records.close();
-        dir.remove();
-      }
-    });
-
-    it.each([
-      ['no transfer is recorded for its conversation', undefined],
-      ['its transfer names the upload a new scan replaced it with', 'renewed'],
-    ])('gives up on reconnect a persisted handoff upload when %s', async (_case, named) => {
+    it('gives up on reconnect the folder an earlier build read for a move to the cloud', async () => {
       const dir = testDir();
       const records = createUploadRecords(dir.path);
       const record = uploadRecord({ handoffConversationId: 'existing', scan: { ...SCAN, identity: { device: '1', inode: '2' } } });
       records.put({ ...record, uploadId: 'u-old' });
-      if (named) {
-        useHandoffStore.setState({ outgoing: { existing: {
-          serverId: 's1', deviceId: 'd1', requestId: 'transfer', queuedInputs: [], locationRevision: 0, uploadRequestId: named,
-        } } });
-      }
       const done = Promise.withResolvers<void>();
       installHost({
         'upload.list': () => records.list('upload', SERVER.serverId),
@@ -1788,7 +1744,6 @@ describe('cloud task runtime', () => {
         expect(records.list('upload', SERVER.serverId)).toEqual([]);
       } finally {
         stop();
-        useHandoffStore.setState({ outgoing: {} });
         records.close();
         dir.remove();
       }

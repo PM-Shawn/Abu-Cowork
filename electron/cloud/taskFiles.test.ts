@@ -246,6 +246,58 @@ describe('the files of a new task', () => {
     });
   });
 
+  describe('of a conversation that goes to the cloud', () => {
+    const place = { ...LINE, conversationId: 'notes', localConversationId: 'here' };
+    const move = (n = 1) => newOperation('toCloud', n, { handOver: { localId: 'here' } });
+    const prepareMove = (root: string | null, messageIds: string[] = [], operation = move()) =>
+      host.dispatch('upload.prepareMove', { operation, root, messageIds }, server) as Promise<Operation[]>;
+    /** A message that came back from the cloud with the file `chart.png`, which is at `source` here. */
+    function broughtBack(messageId: string, source = picture) {
+      const attachments = [{ name: 'chart.png', size: 6, sha256: sha256('pixels') }];
+      const brought = {
+        conversationId: 'notes', messageId, origin: [], source: 'user', hidden: false, digest: sha256(inputDigestSource('Look', attachments)),
+        body: { content: 'Look', timestamp: 1 }, attachments, fact: 'never',
+      };
+      records.pending('inputs.receive', { ...place, handoffId: messageId, saved: [], inputs: {
+        hold: 'none', records: [brought], positions: [{ messageId, state: 'queued', position: 0 }],
+      } });
+      records.pending('inputs.keepFiles', { ...place, messageId, files: { 'chart.png': source } });
+      records.pending('inputs.confirm', { ...place, handoffId: messageId });
+    }
+
+    it('sends the folder and the files of the messages that wait, each in the folder of its message', async () => {
+      broughtBack('P');
+      broughtBack('Q');
+      const [op] = await prepareMove(folder, ['P', 'Q']);
+      const kept = filesOf(op)!;
+      expect(op).toMatchObject({ state: 'prepared', upload: { key: kept.clientRequestId, done: false }, params: move().params, handOver: { localId: 'here' } });
+      expect(kept).toMatchObject({ opId: op.opId, scan: { root: folder }, attachments: { root: copies.root(op.opId) } });
+      expect(kept.attachments!.files.map(file => file.path).sort()).toEqual(['.abu-attachments/P/chart.png', '.abu-attachments/Q/chart.png']);
+    });
+
+    it('sends only the files of the messages from a conversation without a folder, and nothing without either', async () => {
+      broughtBack('P');
+      const [op] = await prepareMove(null, ['P']);
+      expect(filesOf(op)).toMatchObject({ scan: null, attachments: { files: [{ path: '.abu-attachments/P/chart.png' }] } });
+      const [bare] = await prepareMove(null, [], { ...move(2), params: { ...move(2).params, conversationId: 'other' } });
+      expect(bare.upload).toBeUndefined();
+      expect(filesOf(bare)).toBeNull();
+    });
+
+    it('opens nothing when a file of a message changed, is not here, or its message does not wait', async () => {
+      broughtBack('P');
+      await fs.writeFile(picture, 'others');
+      await expect(prepareMove(folder, ['P'])).rejects.toMatchObject({ code: 'sourceChanged' });
+      records.pending('inputs.keepFiles', { ...place, messageId: 'P', files: {} });
+      await expect(prepareMove(folder, ['P'])).rejects.toMatchObject({ code: 'notFound' });
+      await expect(prepareMove(folder, ['unknown'])).rejects.toThrow('does not wait on this computer');
+      await expect(prepareMove(folder, [], { ...move(), line: { ...LINE, deviceId: 'paired-before' } })).rejects.toMatchObject({ code: 'invalid' });
+      expect(act('operations.list')).toEqual([]);
+      expect(records.list('upload', server.serverId)).toEqual([]);
+      expect(await fs.readdir(copies.home)).toEqual([]);
+    });
+  });
+
   it('leaves the copies being made for another task alone', async () => {
     await copies.holding('being-made', async () => {
       await fs.mkdir(copies.root('being-made'), { recursive: true });

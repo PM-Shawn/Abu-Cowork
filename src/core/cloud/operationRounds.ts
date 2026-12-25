@@ -13,7 +13,7 @@ import {
 import type { DataLine } from './dataLine';
 import {
   nextOperation, sameLine, wasSent,
-  type NewOperation, type Operation, type OperationChange, type OperationKind, type StepResult,
+  type LocalTask, type NewOperation, type Operation, type OperationChange, type OperationKind, type StepResult,
 } from './operations';
 
 /** How long a request waits for its answer before it is sent again. A later answer is dropped. */
@@ -38,7 +38,7 @@ export interface OperationEnd {
   target?: Operation;
   /** Absent when nothing of the target had left this computer. */
   outcome?: NonNullable<Operation['outcome']>;
-  /** The answer arrived in this round, so it is news. */
+  /** The answer arrived in this round, or none was needed, so it is news. */
   isNew: boolean;
 }
 
@@ -48,6 +48,14 @@ export interface Following {
   open?: NewOperation[];
   /** The cloud does not run the message, and it waits on this computer for the person's decision. */
   offer?: boolean;
+  /** The messages of a move to the cloud that wait here now, each as shown on this computer. */
+  drafts?: MessageDraft[];
+}
+
+export interface MessageDraft {
+  messageId: string;
+  opId: string;
+  task: Omit<LocalTask, 'record'>;
 }
 
 export interface OperationHandler {
@@ -256,7 +264,10 @@ export class OperationRound {
     const target = all.find(({ opId }) => opId === op.targetOpId);
     if (op.state !== 'concluded' && !(target && !wasSent(target))) return handler.step(op, this);
 
-    const end: OperationEnd = { op, target, outcome: op.outcome && await this.latest(op, op.outcome), isNew: this.concluded.has(op.opId) };
+    const end: OperationEnd = {
+      op, target, outcome: op.outcome && await this.latest(op, op.outcome),
+      isNew: op.state !== 'concluded' || this.concluded.has(op.opId),
+    };
     try {
       await closeRecord(end, handler, () => this.check());
     } catch (error) {
@@ -348,6 +359,11 @@ export class OperationRound {
     return this.step('operations.uploadBegun', { opId: op.opId, version: op.version, uploadId });
   }
 
+  /** Saves the package of a move to the cloud, which goes out as it is now. `params` are those of its request. */
+  packed(op: Operation, params: Operation['params'], content: Operation['params']): Promise<Operation | undefined> {
+    return this.step('operations.packed', { opId: op.opId, version: op.version, params, package: content });
+  }
+
   /** Saves what the server prepared for a move to this computer. */
   received(op: Operation, content: Record<string, unknown>): Promise<Operation | undefined> {
     return this.step('operations.received', { opId: op.opId, version: op.version, package: content });
@@ -433,6 +449,15 @@ export async function closeUnsent(opId: string, handlers: OperationHandlers): Pr
   if (!op || !target || wasSent(target)) return false;
   await closeRecord({ op, target, isNew: true }, handlers[op.kind]!);
   return true;
+}
+
+/** Closes a record of other server data than the one this computer is connected to, whose answer never comes. */
+export async function closeLeft(op: Operation, handlers: OperationHandlers): Promise<void> {
+  const { done, record } = await invokeCloud<StepResult>('operations.advance', { opId: op.opId, version: op.version, change: { event: 'lineLeft' } });
+  if (!done) return;
+  const all = await invokeCloud<Operation[]>('operations.list');
+  const target = all.find(({ opId }) => opId === op.targetOpId);
+  await closeRecord({ op: record!, target, outcome: record!.outcome, isNew: false }, handlers[op.kind]!);
 }
 
 /** The server takes the same request later. */

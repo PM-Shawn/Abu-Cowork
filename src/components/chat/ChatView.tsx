@@ -473,7 +473,7 @@ export default function ChatView({
   const activeConvNeedsFolder = useCloudTaskStore((s) => Boolean(activeConvId && s.needsFolder[activeConvId]));
   const activeCloudGoalConversation = useCloudGoalConversation(activeConvId);
   const activeCloudGoal = useCloudTaskStore((s) => (activeCloudGoalConversation ? s.goals[activeCloudGoalConversation] : undefined));
-  const sendingToCloud = useHandoffStore(s => Boolean(activeConvId && s.outgoing[activeConvId]));
+  const sendingToCloud = useHandoffStore(s => Boolean(activeConvId && s.handOvers[activeConvId]));
   const imageRequestIds = activeConv?.messages.flatMap(message => message.imageEditRequest ? [message.imageEditRequest.id] : []).join(',') ?? '';
   useEffect(() => {
     if (activeConvId && imageRequestIds) void refreshMediaJobs(activeConvId);

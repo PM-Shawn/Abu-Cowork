@@ -14,6 +14,7 @@ import {
   answerOpenDialog,
   buildCloudServer,
   buildTaskImage,
+  chooseComposerFolder,
   CloudServer,
   cloudTaskModel,
   cloudTaskStatus,
@@ -145,6 +146,48 @@ test.describe('S7 交给云端继续', () => {
     expect(serverRuns()).toEqual([{ state: 'stopped' }]);
   });
 
+  test('S7 finishes a move to the cloud after the application was closed during the upload, with the folder, and keeps what was being written', async () => {
+    const page = await pairedDesktop(cloudTaskModel(SCRIPTS));
+    const root = dataRoot!;
+    const folder = makeFolder(root.rootDir, '周报', { '本周.md': '# 本周\n', '数据.csv': '1,2,3,4,5,6,7,8\n'.repeat(2_500_000) });
+    await chooseComposerFolder(app!, page, folder);
+    await sendMessage(page, '整理这周的周报');
+    await expect(page.getByRole('main').getByText('周报的提纲列好了。')).toBeVisible({ timeout: TASK_TIMEOUT });
+    const composer = page.locator('[data-chat-composer]');
+    await composer.fill('还没写完的一句话');
+    await server!.withUploadHalted(async () => {
+      await page.getByRole('button', { name: '这台电脑', exact: true }).click();
+      await page.getByRole('menuitem', { name: '交给云端继续' }).click();
+    }, async () => {
+      // Nothing can be sent while the conversation is on its way.
+      await expect(page.getByText('此对话正在切换运行位置，或只能在云端运行。')).toBeVisible();
+      await expect(composer).toHaveCount(0);
+      await closeAbuElectron(app!);
+      app = undefined;
+    });
+    const place = () => server!.query<{ location: string }>("SELECT location FROM conversations WHERE deleted_at IS NULL");
+    expect(place().filter(({ location }) => location === 'cloud')).toEqual([]);
+
+    const reopened = await openAbu(root);
+    app = reopened.app;
+    const next = reopened.page;
+    const showSidebar = next.getByRole('button', { name: /^显示侧栏/ });
+    if (await showSidebar.isVisible()) await showSidebar.click();
+    await next.locator('[data-conversation-row]').filter({ hasText: '整理这周的周报' }).first().click();
+    await expect(next.getByTestId('conversation-location-badge')).toHaveText('云端', { timeout: TASK_TIMEOUT });
+    expect(place()).toEqual([{ location: 'cloud' }]);
+    const sent = fs.readdirSync(path.join(server!.dataDir, 'workspaces'), { recursive: true, encoding: 'utf8' });
+    expect(sent.filter(file => file.endsWith('本周.md'))).toHaveLength(1);
+    await expect(next.locator('[data-chat-composer]')).toHaveValue('还没写完的一句话');
+    expect(serverRuns()).toEqual([]);
+    await saveEvidence(next, 's7-in-cloud-after-restart');
+
+    // The conversation goes on there with the next message.
+    await sendMessage(next, '再补一段总结');
+    await expect(next.getByRole('main').getByText('总结补好了。')).toBeVisible({ timeout: TASK_TIMEOUT });
+    expect(serverRuns()).toHaveLength(1);
+  });
+
   test('S7 finishes a move back after the application was closed, and brings the queued messages here with their files', async () => {
     const boundary = Promise.withResolvers<void>();
     const page = await pairedDesktop(cloudTaskModel(SCRIPTS).map(answer => request => {
@@ -231,13 +274,15 @@ test.describe('S7 交给云端继续', () => {
     await tag.click();
     await page.getByRole('menuitem', { name: '交给云端继续' }).click();
     await expect(page.getByTestId('conversation-location-badge')).toHaveText('云端', { timeout: TASK_TIMEOUT });
-    await eventually(() => serverRuns().length === 1 && serverRuns()[0].state === 'finished', 'the run that continues the conversation finishes on the server', TASK_TIMEOUT);
+    await expect(page.locator('[data-chat-composer]')).toBeVisible();
     await expect(cloudTaskStatus(page).getByText('已完成')).toHaveCount(0);
+    // Its last turn had ended, so nothing runs there before the next message.
+    expect(serverRuns()).toEqual([]);
     await saveEvidence(page, 's7-handed-off');
 
     // Then a message sent to it runs on the server, and it and the reply show once.
     await sendMessage(page, '再补一段总结');
-    await eventually(() => serverRuns().length === 2 && serverRuns()[1].state === 'finished', 'the message runs on the server', TASK_TIMEOUT);
+    await eventually(() => serverRuns().length === 1 && serverRuns()[0].state === 'finished', 'the message runs on the server', TASK_TIMEOUT);
     await expect(page.getByRole('main').getByText('总结补好了。')).toBeVisible({ timeout: TASK_TIMEOUT });
     await expect(shownMessages(page, '再补一段总结')).toHaveCount(1);
     await expect(page.getByRole('main').getByText('总结补好了。')).toHaveCount(1);
@@ -251,7 +296,7 @@ test.describe('S7 交给云端继续', () => {
     await expect(cloudTaskStatus(page)).toHaveCount(0);
     await sendMessage(page, '最后改一下标题');
     await expect(page.getByRole('main').getByText('标题改好了。')).toBeVisible({ timeout: TASK_TIMEOUT });
-    expect(serverRuns()).toHaveLength(2);
+    expect(serverRuns()).toHaveLength(1);
     await expect(shownMessages(page, '再补一段总结')).toHaveCount(1);
     await saveEvidence(page, 's7-moved-back');
   });

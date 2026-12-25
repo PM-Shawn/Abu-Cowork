@@ -4154,6 +4154,7 @@ const enUS: TranslationDict = {
     ranTaskNotDeleted: 'The cloud already ran this task. Its conversation was not deleted.',
     taskContinuedElsewhere: 'This task continues on “{deviceName}”.',
     taskRanThenDeleted: 'The cloud ran this task, and it was deleted afterwards.',
+    handedOverThenDeleted: 'The conversation was deleted in the cloud and stays on this computer.',
     runHereConfirmTitle: 'Use this computer?',
     runHereConfirmMessage: 'The cloud no longer runs this task. It runs on this computer.',
     runHereOfflineTitle: 'Run on this computer?',

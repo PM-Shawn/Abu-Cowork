@@ -19,7 +19,8 @@ import { sendCloudTaskFromConversation } from './cloudTaskRuntime';
 import { cloudConnection, type CloudConnection } from './connection';
 import { cloudConversationOf } from './conversationPlace';
 import { lineOf } from './dataLine';
-import { followConversationLines, handoffToCloud, useHandoffStore } from './handoff';
+import { readConversationFiles } from './conversationMirror';
+import { followConversationLines, packConversation, refreshCloudCopy, setReadOnly, setSent, useHandoffStore } from './handoff';
 
 // A conversation of this computer in the cloud — a cloud task it sent (S3) and a conversation it
 // moved there (S7) — against the real server methods, RunService, worker processes and SQLite:
@@ -30,6 +31,7 @@ const scratch = path.join(process.cwd(), '.agent', 'cloud-copy-tests');
 const workerPath = path.join(scratch, 'worker.mjs');
 const MODEL = { providerId: 'test-provider', modelId: 'test-model' };
 const NOW = new Date('2026-12-11T08:00:00Z').getTime();
+const FIRST_REQUEST = '00000000-0000-4000-8000-0000000000f0';
 const FOLLOW_UP_REQUEST = '00000000-0000-4000-8000-0000000000f1';
 
 const desk = vi.hoisted(() => ({
@@ -87,7 +89,7 @@ describe('a conversation of this computer in the cloud', () => {
     }) });
     resetGoalDriverForTest();
     desk.files.clear();
-    useHandoffStore.setState({ conversations: {}, moveBacks: {}, outgoing: {}, epochs: {}, sent: {}, serverConversations: {} });
+    useHandoffStore.setState({ conversations: {}, moveBacks: {}, handOvers: {}, epochs: {}, sent: {}, serverConversations: {} });
     useCloudTaskStore.setState({ links: {}, writeBackTurns: {}, uploadRequests: {}, conversations: {}, sends: {}, needsFolder: {}, resultFiles: {} });
   });
 
@@ -160,10 +162,25 @@ describe('a conversation of this computer in the cloud', () => {
     expect(shown('local-report').filter(([role, content]) => role === 'user' && content === 'TASK_REPORT')).toHaveLength(1);
   }, 30_000);
 
+  /** The conversation is in the cloud, as a finished move leaves it (`moveToCloud.ts`). */
+  async function givenToCloud(id: string) {
+    const { serverId, deviceId } = desk;
+    const requestId = FIRST_REQUEST;
+    await session.client.call('handoff.toCloud', {
+      conversationId: id, locationRevision: 0, origin: { deviceId }, clientRequestId: requestId,
+      package: packConversation({
+        formatVersion: 1, files: await readConversationFiles(desk.index[id]), goal: null, todos: [], plannedSteps: [], permissionMode: 'standard',
+      }),
+    });
+    await setReadOnly(id, true);
+    setSent(id, { serverId, deviceId, requestId, queuedInputs: [], messageCount: desk.index[id].messageCount });
+    await refreshCloudCopy(id);
+  }
+
   it('titles the first reply completed after a move to the cloud', async () => {
     await open({ '<first_message>': ['Weekly summary'], HANDED_REPORT: ['Completed report'] });
     await conversation('weekly', [{ id: 'first', role: 'user', content: 'HANDED_REPORT', timestamp: NOW }], 'HANDED_REPORT');
-    await handoffToCloud('weekly');
+    await givenToCloud('weekly');
     await until(fixture, runsEnded('weekly', 1));
     const list = await session.client.call('conversations.list', {});
     expect(list.items.find(item => item.id === 'weekly')?.title).toBe('Weekly summary');
@@ -176,7 +193,7 @@ describe('a conversation of this computer in the cloud', () => {
       { id: 'reply', role: 'assistant', content: 'LOCAL_REPLY', timestamp: NOW },
     ]);
 
-    await handoffToCloud('notes');
+    await givenToCloud('notes');
     const records = { snapshot: cloudConnection.getSnapshot(), handoff: useHandoffStore.getState(), cloudTasks: useCloudTaskStore.getState() };
     const cloudId = cloudConversationOf('notes', records)!;
     expect(cloudId).toBe('notes');

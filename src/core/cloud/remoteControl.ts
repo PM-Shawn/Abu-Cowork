@@ -118,10 +118,10 @@ export function watchRemoteControl(client: CloudClient, deviceId: string, server
     client.onDeviceRequest('remote.handoff', async ({ conversationId }) => {
       const signal = currentConsent();
       const id = localConversationId(conversationId, serverId);
-      const { handoffToCloud } = await import('./handoff');
+      const { moveToCloud } = await import('./moveToCloud');
       await local(id, signal);
       check(signal);
-      await handoffToCloud(id, signal);
+      await moveToCloud(id, signal);
       return { ok: true };
     }),
   ];

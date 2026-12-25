@@ -75,11 +75,12 @@ vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn() }));
 vi.mock('@tauri-apps/plugin-fs', () => ({ readTextFile: vi.fn() }));
 vi.mock('@/utils/platform', () => ({ isMacOS: () => true, isWindows: () => false }));
 const handoff = vi.hoisted(() => ({
-  handoffToCloud: vi.fn(async (_id: string) => {}),
-  cancelHandoff: vi.fn(async (_id: string) => {}),
+  moveToCloud: vi.fn(async (_id: string) => {}),
+  cancelMoveToCloud: vi.fn(async (_id: string) => {}),
   getHandoffDeviceConnectors: vi.fn(async (_id: string): Promise<{ id: string; name: string }[]> => []),
 }));
 vi.mock('@/core/cloud/handoff', () => handoff);
+vi.mock('@/core/cloud/moveToCloud', () => handoff);
 
 import Sidebar from './Sidebar';
 import { UNDO_OFFER_MS } from './undoOffer';
@@ -339,7 +340,7 @@ describe('Sidebar — Recents row menu', () => {
     afterEach(() => {
       vi.restoreAllMocks();
       useCloudTaskStore.setState({ conversations: {}, links: {}, runHistory: {} });
-      handoff.handoffToCloud.mockClear();
+      handoff.moveToCloud.mockClear();
     });
 
     it('asks before deleting a waiting task listed only by the server', async () => {
@@ -394,7 +395,7 @@ describe('Sidebar — Recents row menu', () => {
       ]);
       await user.click(within(menu).getByRole('menuitem', { name: '交给云端继续' }));
       expect(screen.queryByRole('menu')).toBeNull();
-      await waitFor(() => expect(handoff.handoffToCloud).toHaveBeenCalledExactlyOnceWith('c1'));
+      await waitFor(() => expect(handoff.moveToCloud).toHaveBeenCalledExactlyOnceWith('c1'));
       expect(chat.state.switchConversation).not.toHaveBeenCalled();
     });
 

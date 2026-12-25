@@ -21,11 +21,12 @@ import ConversationMoveMenuItems from './ConversationMoveMenuItems';
 import HandoffWaitingBar from './HandoffWaitingBar';
 
 const handoff = vi.hoisted(() => ({
-  handoffToCloud: vi.fn(async (_id: string) => {}),
-  cancelHandoff: vi.fn(async (_id: string) => {}),
+  moveToCloud: vi.fn(async (_id: string) => {}),
+  cancelMoveToCloud: vi.fn(async (_id: string) => {}),
   getHandoffDeviceConnectors: vi.fn(async (_id: string): Promise<{ id: string; name: string }[]> => []),
 }));
 vi.mock('@/core/cloud/handoff', () => handoff);
+vi.mock('@/core/cloud/moveToCloud', () => handoff);
 const moveBack = vi.hoisted(() => ({
   moveBackToThisComputer: vi.fn(async (_id: string) => {}),
   cancelMoveBack: vi.fn(async (_id: string) => {}),
@@ -80,7 +81,7 @@ async function openMenu(name: string) {
 
 beforeEach(() => {
   setLanguage('zh-CN');
-  useHandoffStore.setState({ conversations: {}, moveBacks: {}, outgoing: {}, sent: {}, serverConversations: {} });
+  useHandoffStore.setState({ conversations: {}, moveBacks: {}, handOvers: {}, sent: {}, serverConversations: {} });
   useCloudTaskStore.setState({ links: {}, sends: {}, uploadRequests: {}, conversations: {}, needsFolder: {}, writeBackTurns: {} });
   useToastStore.setState({ toasts: [] });
   listConversation();
@@ -91,7 +92,7 @@ afterEach(() => {
   vi.restoreAllMocks();
   for (const fn of [...Object.values(handoff), ...Object.values(moveBack)]) fn.mockClear();
   handoff.getHandoffDeviceConnectors.mockImplementation(async () => []);
-  handoff.handoffToCloud.mockImplementation(async () => {});
+  handoff.moveToCloud.mockImplementation(async () => {});
   setLanguage('system');
 });
 
@@ -112,7 +113,7 @@ describe('ConversationLocationMenu', () => {
 
   it('shows the move in the location tag without a success notice', async () => {
     connect('connected');
-    handoff.handoffToCloud.mockImplementation(async (id: string) => {
+    handoff.moveToCloud.mockImplementation(async (id: string) => {
       useHandoffStore.setState(({ conversations }) => ({ conversations: { ...conversations, [id]: 'cloud' } }));
     });
     renderInProvider(<ConversationLocationMenu conversationId={ID} />);
@@ -121,7 +122,7 @@ describe('ConversationLocationMenu', () => {
     expect(trigger.querySelectorAll('svg')).toHaveLength(2);
     const menu = await openMenu('这台电脑');
     fireEvent.click(within(menu).getByRole('menuitem', { name: '交给云端继续' }));
-    await waitFor(() => expect(handoff.handoffToCloud).toHaveBeenCalledExactlyOnceWith(ID));
+    await waitFor(() => expect(handoff.moveToCloud).toHaveBeenCalledExactlyOnceWith(ID));
     expect(useToastStore.getState().toasts).toEqual([]);
     expect(screen.getByTestId('conversation-location-badge')).toHaveTextContent('云端');
   });
@@ -187,13 +188,13 @@ describe('ConversationMoveMenuItems', () => {
     passSettleInterval();
     fireEvent.click(within(question).getByRole('button', { name: '取消' }));
     await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
-    expect(handoff.handoffToCloud).not.toHaveBeenCalled();
+    expect(handoff.moveToCloud).not.toHaveBeenCalled();
 
     fireEvent.click(within(await openMenu('更多操作')).getByRole('menuitem', { name: '交给云端继续' }));
     const again = await screen.findByRole('alertdialog', { name: '交给云端继续' });
     passSettleInterval();
     fireEvent.click(within(again).getByRole('button', { name: '交给云端继续' }));
-    await waitFor(() => expect(handoff.handoffToCloud).toHaveBeenCalledExactlyOnceWith(ID));
+    await waitFor(() => expect(handoff.moveToCloud).toHaveBeenCalledExactlyOnceWith(ID));
   });
 
   it('asks nothing and moves nothing for a conversation deleted while its connectors were read', async () => {
@@ -207,7 +208,7 @@ describe('ConversationMoveMenuItems', () => {
     await waitFor(() => expect(handoff.getHandoffDeviceConnectors).toHaveBeenCalledOnce());
     await act(async () => {});
     expect(screen.queryByRole('alertdialog')).toBeNull();
-    expect(handoff.handoffToCloud).not.toHaveBeenCalled();
+    expect(handoff.moveToCloud).not.toHaveBeenCalled();
     expect(useToastStore.getState().toasts).toEqual([]);
   });
 
@@ -222,7 +223,7 @@ describe('ConversationMoveMenuItems', () => {
     fireEvent.click(within(question).getByRole('button', { name: '交给云端继续' }));
     await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
     await act(async () => {});
-    expect(handoff.handoffToCloud).not.toHaveBeenCalled();
+    expect(handoff.moveToCloud).not.toHaveBeenCalled();
     expect(useToastStore.getState().toasts).toEqual([]);
   });
 
@@ -242,7 +243,7 @@ describe('ConversationMoveMenuItems', () => {
   ])('says in its own words why the conversation stayed here: %s', async (_cause, error, words) => {
     connect('connected');
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    handoff.handoffToCloud.mockImplementation(async () => { throw error; });
+    handoff.moveToCloud.mockImplementation(async () => { throw error; });
     renderInProvider(<MenuWithMoves />);
     fireEvent.click(within(await openMenu('更多操作')).getByRole('menuitem', { name: '交给云端继续' }));
     await waitFor(() => expect(useToastStore.getState().toasts).toEqual([
@@ -273,7 +274,7 @@ describe('ConversationMoveMenuItems', () => {
     connect('connected');
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const token = 'sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789';
-    handoff.handoffToCloud.mockImplementation(async () => { throw new Error(`Request refused. Authorization: Bearer ${token}`); });
+    handoff.moveToCloud.mockImplementation(async () => { throw new Error(`Request refused. Authorization: Bearer ${token}`); });
     renderInProvider(<MenuWithMoves />);
     fireEvent.click(within(await openMenu('更多操作')).getByRole('menuitem', { name: '交给云端继续' }));
     await waitFor(() => expect(warn).toHaveBeenCalledOnce());
@@ -285,7 +286,7 @@ describe('ConversationMoveMenuItems', () => {
     connect('connected');
     renderInProvider(<MenuWithMoves />);
     fireEvent.click(within(await openMenu('更多操作')).getByRole('menuitem', { name: '交给云端继续' }));
-    await waitFor(() => expect(handoff.handoffToCloud).toHaveBeenCalledOnce());
+    await waitFor(() => expect(handoff.moveToCloud).toHaveBeenCalledOnce());
     expect(useToastStore.getState().toasts).toEqual([]);
   });
 
@@ -297,7 +298,7 @@ describe('ConversationMoveMenuItems', () => {
     expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual(['做完这一步后交给云端', '取消']);
     expect(within(menu).getByRole('menuitem', { name: '做完这一步后交给云端' })).toHaveAttribute('aria-disabled', 'true');
     fireEvent.click(within(menu).getByRole('menuitem', { name: '取消' }));
-    await waitFor(() => expect(handoff.cancelHandoff).toHaveBeenCalledExactlyOnceWith(ID));
+    await waitFor(() => expect(handoff.cancelMoveToCloud).toHaveBeenCalledExactlyOnceWith(ID));
   });
 
   it('shows the move back that waits for the step in progress, with 取消', async () => {
@@ -310,7 +311,7 @@ describe('ConversationMoveMenuItems', () => {
     expect(within(menu).getAllByRole('menuitem').map((item) => item.textContent)).toEqual(['做完这一步后移回这台电脑', '取消']);
     fireEvent.click(within(menu).getByRole('menuitem', { name: '取消' }));
     await waitFor(() => expect(moveBack.cancelMoveBack).toHaveBeenCalledExactlyOnceWith(ID));
-    expect(handoff.cancelHandoff).not.toHaveBeenCalled();
+    expect(handoff.cancelMoveToCloud).not.toHaveBeenCalled();
   });
 
   it('holds the move while the folder uploads, and says so', async () => {
@@ -340,7 +341,7 @@ describe('HandoffWaitingBar', () => {
     renderInProvider(<HandoffWaitingBar conversationId={ID} />);
     expect(screen.getByTestId('handoff-waiting')).toHaveTextContent('做完这一步后交给云端');
     fireEvent.click(screen.getByRole('button', { name: '取消' }));
-    await waitFor(() => expect(handoff.cancelHandoff).toHaveBeenCalledExactlyOnceWith(ID));
+    await waitFor(() => expect(handoff.cancelMoveToCloud).toHaveBeenCalledExactlyOnceWith(ID));
 
     phase('uploading');
     expect(screen.queryByTestId('handoff-waiting')).toBeNull();

@@ -13,7 +13,7 @@ import { CloudRequestWithdrawnError, CloudRpcError } from './client';
 import { cloudConnection, type CloudConnection } from './connection';
 import { lineOf, type DataLine } from './dataLine';
 import { cloudConversationOf, conversationPlace, type ConversationPlaceInput } from './conversationPlace';
-import { localConversationId, serverConversationId, useHandoffStore } from './handoffStore';
+import { localConversationId, useHandoffStore } from './handoffStore';
 import { leaveCloud } from './serverStartedRecord';
 
 /**
@@ -65,8 +65,8 @@ export function cloudConversationShownBy(localId: string, connection: Pick<Conne
   if (!server) return undefined;
   const entry = index[localId];
   // The move was sent and its answer has not come: the server may hold the conversation already.
-  const outgoing = handoff.outgoing[localId];
-  if (outgoing?.serverId === server.serverId && outgoing.deviceId === server.deviceId) return serverConversationId(localId, server.serverId);
+  const move = handoff.handOvers[localId];
+  if (move?.asked && move.serverId === server.serverId && move.deviceId === server.deviceId) return move.conversationId;
   if (conversationPlace(localId, { snapshot, entry, handoff, cloudTasks }).location !== 'cloud') return undefined;
   const known = cloudConversationOf(localId, { snapshot, handoff, cloudTasks });
   if (known !== undefined) return known;

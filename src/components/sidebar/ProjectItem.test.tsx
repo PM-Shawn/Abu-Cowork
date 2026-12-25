@@ -29,11 +29,12 @@ import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { useCloudWaitingConversations } from '@/hooks/useConversationMove';
 
 const handoff = vi.hoisted(() => ({
-  handoffToCloud: vi.fn(async (_id: string) => {}),
-  cancelHandoff: vi.fn(async (_id: string) => {}),
+  moveToCloud: vi.fn(async (_id: string) => {}),
+  cancelMoveToCloud: vi.fn(async (_id: string) => {}),
   getHandoffDeviceConnectors: vi.fn(async (_id: string): Promise<{ id: string; name: string }[]> => []),
 }));
 vi.mock('@/core/cloud/handoff', () => handoff);
+vi.mock('@/core/cloud/moveToCloud', () => handoff);
 const moveBack = vi.hoisted(() => ({ moveBackToThisComputer: vi.fn(async (_id: string) => {}) }));
 vi.mock('@/core/cloud/moveBack', () => moveBack);
 

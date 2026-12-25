@@ -231,10 +231,14 @@ function draftOfWords(message: string): Draft {
   };
 }
 
+/** A message of the queue as the conversation keeps one that waits for the person. */
+export const taskOfQueued = (localId: string, { text, images, timestamp }: QueuedInput): Promise<EditedTask> =>
+  taskOf(localId, { ...draftOfWords(text), images: images ?? [] }, timestamp);
+
 /** 「放回输入框」 of a message from the cloud that waits on this computer: it stays the message it was. */
 export async function putInputBack(localId: string, item: QueuedInput): Promise<void> {
   const opId = crypto.randomUUID();
-  const task = await taskOf(localId, { ...draftOfWords(item.text), images: item.images ?? [] }, item.timestamp);
+  const task = await taskOfQueued(localId, item);
   if (!await returnQueuedInput(localId, item, { opId, task })) return;
   if (composerIsEmpty(localId)) await editOffer(localId, opId);
   else await refreshOperations();

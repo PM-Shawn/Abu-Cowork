@@ -5019,6 +5019,7 @@ export interface TranslationDict {
     ranTaskNotDeleted: string;
     taskContinuedElsewhere: string;
     taskRanThenDeleted: string;
+    handedOverThenDeleted: string;
     runHereConfirmTitle: string;
     runHereConfirmMessage: string;
     runHereOfflineTitle: string;

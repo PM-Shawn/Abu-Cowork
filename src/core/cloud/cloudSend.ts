@@ -15,6 +15,7 @@ import { cloudConnection } from './connection';
 import { lineOf, sameLine, type DataLine } from './dataLine';
 import { editOffer, readEdits, watchEdits } from './messageEdits';
 import { showMovesBack } from './moveBack';
+import { showHandOvers } from './moveToCloud';
 import { deletedHere } from './operationHandlers';
 import { currentRound, refreshOperations, watchOperations } from './operationRounds';
 import { isTaskOffer, revokeOf, wasSent,type LocalOffer, type LocalTask, type NewOperation, type Operation } from './operations';
@@ -250,6 +251,7 @@ async function readSends(): Promise<void> {
   if (cloudConnection.getSnapshot().status === 'connected') connectionIsBack();
   const all = await invokeCloud<Operation[]>('operations.list');
   showMovesBack(all);
+  showHandOvers(all);
   const sends: Record<string, CloudSendState> = {};
   const dropped: Operation[] = [];
   recorded.clear();

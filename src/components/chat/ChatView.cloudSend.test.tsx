@@ -630,7 +630,7 @@ describe('ChatView cloud sends', () => {
   describe('a conversation handed to the cloud with 交给云端继续', () => {
     const FIRST ={ id: 'm1', role: 'user' as const, content: '整理周报', timestamp: 1_796_860_800_000 };
 
-    /** The conversation as `handoffToCloud` leaves it: a read-only copy of the server's, sent there and in the cloud. */
+    /** The conversation as a move to the cloud leaves it: a read-only copy of the server's, sent there and in the cloud. */
     function handedOffConversation(named?: string) {
       const convId = useChatStore.getState().createConversation();
       useChatStore.getState().addMessage(convId, FIRST);

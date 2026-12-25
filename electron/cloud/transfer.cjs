@@ -1091,26 +1091,28 @@ function createTransferHost(options) {
    * names some computer holds as one file (`portablePathKey`) are refused, and so is a name the
    * scan leaves out without listing it (the app's temporary names).
    */
-  async function stageAttachments(clientRequestId, attachments, group) {
+  async function stageAttachments(clientRequestId, groups) {
     const { attachmentFolder, isAttachmentName } = require('../../src/core/cloud/attachments.ts');
     const { portablePathKey } = protocol();
-    if (group !== undefined && !isAttachmentName(group)) throw hostError('invalid', 'Invalid attachment group');
     const root = attachmentRoot(clientRequestId);
-    const folder = path.join(root, attachmentFolder(group));
-    await fs.mkdir(folder, { recursive: true, mode: 0o700 });
     const opened = [];
     try {
-      const names = new Set();
-      for (const attachment of attachments) {
-        const name = attachment?.name;
-        if (typeof name !== 'string' || !isAttachmentName(name) || names.has(portablePathKey(name))) throw hostError('invalid', 'Invalid attachment name');
-        names.add(portablePathKey(name));
-        opened.push({ name, file: await openSource(attachment.source, name) });
+      for (const { group, attachments } of groups) {
+        if (group !== undefined && !isAttachmentName(group)) throw hostError('invalid', 'Invalid attachment group');
+        const folder = path.join(root, attachmentFolder(group));
+        await fs.mkdir(folder, { recursive: true, mode: 0o700 });
+        const names = new Set();
+        for (const attachment of attachments) {
+          const name = attachment?.name;
+          if (typeof name !== 'string' || !isAttachmentName(name) || names.has(portablePathKey(name))) throw hostError('invalid', 'Invalid attachment name');
+          names.add(portablePathKey(name));
+          opened.push({ target: path.join(folder, name), file: await openSource(attachment.source, name) });
+        }
       }
-      for (const { name, file } of opened) await copyAttachment(file, path.join(folder, name));
+      for (const { target, file } of opened) await copyAttachment(file, target);
       const scanned = await scanRoot(root);
       if (scanned.excluded.length > 0) throw hostError('excluded', 'This file is never sent to the cloud');
-      if (scanned.files.length !== attachments.length) throw hostError('invalid', 'Invalid attachment name');
+      if (scanned.files.length !== opened.length) throw hostError('invalid', 'Invalid attachment name');
       return scanned;
     } finally {
       for (const { file } of opened) await file.handle.close();
@@ -1118,18 +1120,19 @@ function createTransferHost(options) {
   }
 
   /**
-   * Reads what an upload sends, the folder `root` and copies of `attachments` under the name `copies`,
-   * and gives it to `save`, which writes the record. A failure leaves no copy behind.
+   * Reads what an upload sends, the folder `root` and copies of the attachments under the name `copies`,
+   * and gives it to `save`, which writes the record. The attachments of each of `groups` have a folder
+   * of their own. A failure leaves no copy behind.
    */
-  function prepareFiles({ copies: name, root, attachments, group }, save) {
+  function prepareFiles({ copies: name, root, groups }, save) {
     return copiesOfAttachments.holding(name, async () => {
       const scanned = root === null ? null : await scanRoot(root);
-      if (attachments.length === 0) return save(scanned, undefined);
+      if (groups.every(({ attachments }) => attachments.length === 0)) return save(scanned, undefined);
       await fs.mkdir(copiesOfAttachments.home, { recursive: true, mode: 0o700 });
       // Fails when a request of this id has its copies there: they stay as they are.
       await fs.mkdir(attachmentRoot(name), { mode: 0o700 });
       try {
-        const staged = await stageAttachments(name, attachments, group);
+        const staged = await stageAttachments(name, groups);
         if (scanned) refuseTakenNames(scanned, staged);
         return save(scanned, staged);
       } catch (error) {
@@ -1220,7 +1223,7 @@ function createTransferHost(options) {
     const root = named === null ? null : absoluteFolder(named);
     const message = kind === 'createTask' ? newTask(server, operation, root, attachments) : laterMessage(operation, root, attachments);
     const { sends, upload, group } = message;
-    return prepareFiles({ copies: opId, root, attachments, group }, (scan, staged) => {
+    return prepareFiles({ copies: opId, root, groups: [{ group, attachments }] }, (scan, staged) => {
       const params = message.complete(scan, staged);
       return records.operations.openWithFiles([{ ...operation, params, ...(sends && { upload }) }, ...then], sends ? uploadRecordSchema.parse({
         kind: 'upload', clientRequestId: upload.key ?? opId, opId, serverId: server.serverId, scan,
@@ -1228,6 +1231,50 @@ function createTransferHost(options) {
         messageId: message.messageId, commitRequestId: randomUUID(), createRequestId: params.clientRequestId,
         putRequestIds: {}, uploadId: null, confirmed: [], state: 'uploading',
       }) : undefined, replaces);
+    });
+  }
+
+  /**
+   * Opens the record of a move to the cloud together with what it uploads: the folder `root` of the
+   * conversation, and the files of the messages `messageIds` that wait in it, each checked against
+   * the record of its message.
+   */
+  async function prepareMove(server, request) {
+    const { operationRequests } = require('../../src/core/cloud/operations.ts');
+    const { attachmentFolder } = require('../../src/core/cloud/attachments.ts');
+    const { uploadRecordSchema } = schemas();
+    const { operations: [operation] } = operationRequests['operations.open'].parse({ operations: [request.operation] });
+    const { opId, line, kind, params } = operation;
+    if (kind !== 'toCloud') throw hostError('invalid', 'The record moves no conversation to the cloud');
+    if (line.serverId !== server.serverId || line.deviceId !== server.deviceId) {
+      throw hostError('invalid', 'The move belongs to another pairing');
+    }
+    if (!Array.isArray(request.messageIds)) throw hostError('invalid', 'Invalid messages');
+    const root = request.root === null ? null : absoluteFolder(request.root);
+    const messages = records.waitingInputs({ ...operation, subject: conversationFolder(params.conversationId) }, request.messageIds)
+      .filter(({ record }) => record.attachments.length > 0);
+    const groups = messages.map(({ record, files }) => ({
+      group: record.messageId,
+      attachments: record.attachments.map(({ name }) => {
+        if (!Object.hasOwn(files, name)) throw hostError('notFound', 'A file of a waiting message is not on this computer');
+        return { name, source: files[name] };
+      }),
+    }));
+    return prepareFiles({ copies: opId, root, groups }, (scan, staged) => {
+      const copied = new Map((staged?.files ?? []).map(file => [file.path, file]));
+      for (const { record } of messages) {
+        for (const { name, size, sha256 } of record.attachments) {
+          const copy = copied.get(`${attachmentFolder(record.messageId)}/${name}`);
+          if (copy?.size !== size || copy.sha256 !== sha256.toLowerCase()) throw hostError('sourceChanged', `${name} changed after it was sent`);
+        }
+      }
+      if (scan === null && !staged) return records.operations.openWithFiles([operation]);
+      const upload = { key: randomUUID() };
+      return records.operations.openWithFiles([{ ...operation, upload }], uploadRecordSchema.parse({
+        kind: 'upload', clientRequestId: upload.key, opId, serverId: server.serverId, scan, ...(staged && { attachments: staged }),
+        commitRequestId: randomUUID(), createRequestId: params.clientRequestId,
+        putRequestIds: {}, uploadId: null, confirmed: [], state: 'uploading',
+      }));
     });
   }
 
@@ -1243,6 +1290,8 @@ function createTransferHost(options) {
   function rendererPaths(action, request, server) {
     switch (action) {
       case 'upload.scan': return [request.root];
+      // The files of its messages are the ones the records of this computer name.
+      case 'upload.prepareMove': return request.root === null ? [] : [request.root];
       case 'upload.prepareTask':
       case 'upload.prepare': return [
         ...(request.root === null ? [] : [request.root]),
@@ -1287,7 +1336,7 @@ function createTransferHost(options) {
         const attachmentConversationId = request.attachmentConversationId;
         if (attachmentConversationId !== undefined) conversationFolder(attachmentConversationId);
         const clientRequestId = randomUUID();
-        return prepareFiles({ copies: clientRequestId, root, attachments, group: attachmentGroup }, (scan, staged) => records.put(uploadRecordSchema.parse({
+        return prepareFiles({ copies: clientRequestId, root, groups: [{ group: attachmentGroup, attachments }] }, (scan, staged) => records.put(uploadRecordSchema.parse({
           kind: 'upload', clientRequestId, serverId: server.serverId, scan, ...(staged ? { attachments: staged } : {}), task,
           ...(workspace !== undefined && { workspace }),
           ...(sender.localConversationId !== undefined && { localConversationId: sender.localConversationId }),
@@ -1298,6 +1347,7 @@ function createTransferHost(options) {
         })));
       }
       case 'upload.prepareTask': return prepareTask(server, request);
+      case 'upload.prepareMove': return prepareMove(server, request);
       case 'upload.get': return uploadRecord(server, request.clientRequestId);
       case 'upload.attachment': {
         // One copied attachment on its way into a cloud folder; `file.send` sends it.

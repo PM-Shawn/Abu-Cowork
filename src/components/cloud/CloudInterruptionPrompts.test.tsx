@@ -12,13 +12,14 @@ import CloudInterruptionPrompts from './CloudInterruptionPrompts';
 
 const handoff = vi.hoisted(() => ({
   recorded: ['notes', 'moved'] as string[],
-  handoffToCloud: vi.fn(async (_id: string) => {}),
-  cancelHandoff: vi.fn(async (_id: string) => {}),
+  moveToCloud: vi.fn(async (_id: string) => {}),
+  cancelMoveToCloud: vi.fn(async (_id: string) => {}),
   getHandoffDeviceConnectors: vi.fn(async (_id: string): Promise<{ id: string; name: string }[]> => []),
   interruptedConversations: vi.fn(async () => [...handoff.recorded]),
   dismissInterruption: vi.fn(async (id: string) => { handoff.recorded = handoff.recorded.filter((item) => item !== id); return null; }),
 }));
 vi.mock('@/core/cloud/handoff', () => handoff);
+vi.mock('@/core/cloud/moveToCloud', () => handoff);
 
 const ENTRIES = {
   notes: { id: 'notes', title: 'Weekly report', createdAt: 1, updatedAt: 1, messageCount: 3 },
@@ -55,7 +56,7 @@ describe('CloudInterruptionPrompts', () => {
     const toasts = useToastStore.getState().toasts;
     expect(toasts).toEqual([expect.objectContaining({ title: 'Weekly report', duration: 0, actions: [expect.objectContaining({ label: '交给云端继续' })] })]);
     toasts[0].actions![0].onClick();
-    await waitFor(() => expect(handoff.handoffToCloud).toHaveBeenCalledExactlyOnceWith('notes'));
+    await waitFor(() => expect(handoff.moveToCloud).toHaveBeenCalledExactlyOnceWith('notes'));
   });
 
   it('takes the offer away once a move of the conversation starts, from the offer or from elsewhere', async () => {

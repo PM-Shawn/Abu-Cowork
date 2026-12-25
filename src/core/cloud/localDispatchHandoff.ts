@@ -1,4 +1,5 @@
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
+import { useHandoffStore } from './handoffStore';
 
 const handoffs = new Map<string, symbol>();
 const listeners = new Set<() => void>();
@@ -8,9 +9,9 @@ export function subscribeToHandoffs(listener: () => void): () => void {
   return () => listeners.delete(listener);
 }
 
-/** A cloud send that has not ended: the server may create its task, so a local run could repeat it. */
+/** A cloud send or a move to the cloud that has not ended: the server may have the work, so a local run could repeat it. */
 export function isCloudSendUnfinished(id: string, { sends, uploadRequests } = useCloudTaskStore.getState()): boolean {
-  return Boolean(sends[id] || uploadRequests[id]);
+  return Boolean(sends[id] || uploadRequests[id] || useHandoffStore.getState().handOvers[id]);
 }
 
 let reading: Promise<unknown> | undefined;

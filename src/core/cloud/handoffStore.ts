@@ -5,20 +5,12 @@ import { cloudConnection } from './connection';
 
 export type HandoffState = 'waitingForCloudBoundary' | 'uploading' | 'checkingLocation' | 'cloud' | 'waitingForDeviceBoundary' | 'writingBack' | 'needsFolder' | 'device';
 interface RecordedMove { serverId: string; deviceId: string; requestId: string; conversationId?: string; dataEpoch?: string }
-export interface OutgoingMove extends RecordedMove {
-  armed?: string;
-  queuedInputs: { id: string; text: string; timestamp: number; cloudOrigin?: CloudInputOrigin }[];
-  /** The conversation's location revision the transfer was sent from. */
-  locationRevision: number;
-  /** The upload of the conversation's folder the transfer names (the record's `clientRequestId`). */
-  uploadRequestId?: string;
-}
 /**
  * A transfer to the cloud the server accepted: if a restored server shows the conversation on
  * this computer again, the computer takes it back with the queued inputs the cloud never received.
  */
 export interface SentMove extends RecordedMove {
-  queuedInputs: OutgoingMove['queuedInputs'];
+  queuedInputs: { id: string; text: string; timestamp: number; cloudOrigin?: CloudInputOrigin }[];
   /** The conversation's message count when it left. */
   messageCount: number;
 }
@@ -36,12 +28,23 @@ export interface MoveBack {
   /** The server has completed the move, and this computer is still writing the conversation. */
   completed?: true;
 }
+/** A move of a conversation of this computer to the cloud that has a record (`moveToCloud.ts`). */
+export interface HandOver {
+  opId: string;
+  serverId: string;
+  deviceId: string;
+  /** The server's id of the conversation. */
+  conversationId: string;
+  /** The server may have the conversation already. */
+  asked?: true;
+}
 interface HandoffStore {
   writableOn: Record<string, CloudInputOrigin>;
   conversations: Record<string, HandoffState>;
   /** By local conversation id, as the records of the main process are. */
+  handOvers: Record<string, HandOver>;
+  /** By local conversation id, as the records of the main process are. */
   moveBacks: Record<string, MoveBack>;
-  outgoing: Record<string, OutgoingMove>;
   /**
    * Per server, the `dataEpoch` whose conversations this computer last checked for ones it took
    * back, and the `deletedCursor` of the deletions it read under that number.
@@ -54,24 +57,19 @@ interface HandoffStore {
    */
   serverConversations: Record<string, ServerConversation>;
 }
-type PersistedHandoffs = Pick<HandoffStore, 'outgoing' | 'epochs' | 'sent' | 'serverConversations' | 'writableOn'>;
+type PersistedHandoffs = Pick<HandoffStore, 'epochs' | 'sent' | 'serverConversations' | 'writableOn'>;
 export const useHandoffStore = create<HandoffStore>()(persist(() => ({
-  conversations: {}, moveBacks: {}, outgoing: {}, epochs: {}, sent: {}, serverConversations: {}, writableOn: {},
+  conversations: {}, handOvers: {}, moveBacks: {}, epochs: {}, sent: {}, serverConversations: {}, writableOn: {},
 }), {
-  name: 'abu-cloud-handoff', version: 11,
-  partialize: ({ outgoing, epochs, sent, serverConversations, writableOn }): PersistedHandoffs =>
-    ({ outgoing, epochs, sent, serverConversations, writableOn }),
+  name: 'abu-cloud-handoff', version: 12,
+  partialize: ({ epochs, sent, serverConversations, writableOn }): PersistedHandoffs =>
+    ({ epochs, sent, serverConversations, writableOn }),
   migrate: (persisted, version) => {
     let state = persisted as PersistedHandoffs;
     // Versions before 3 kept nothing that is still read.
-    if (version < 3) state = { outgoing: {}, epochs: {}, sent: {}, serverConversations: {}, writableOn: {} };
+    if (version < 3) state = { epochs: {}, sent: {}, serverConversations: {}, writableOn: {} };
     if (version < 4) state = { ...state, epochs: {} };
-    // Versions 3 and 4 kept no location revision with a move: settled from 0, a move whose receipt
-    // is gone counts as accepted while the conversation is in the cloud.
-    if (version < 5) {
-      state = { ...state, sent: {},
-        outgoing: Object.fromEntries(Object.entries(state.outgoing).map(([id, move]) => [id, { ...move, locationRevision: 0 }])) };
-    }
+    if (version < 5) state = { ...state, sent: {} };
     // A version 6 store kept the server names or the deletion cursor, never both.
     if (version < 7) {
       // Versions before 7 kept no deletion cursor with a checked number: the next connection checks each server again and reads all its deletions.
@@ -79,9 +77,9 @@ export const useHandoffStore = create<HandoffStore>()(persist(() => ({
     }
     // A previous grant did not name its conversation. A fresh installation or reclaim must establish it.
     if (version < 10) state = { ...state, writableOn: {} };
-    // A move back is a record of the main process since version 11.
-    const { outgoing, epochs, sent, serverConversations, writableOn } = state;
-    return { outgoing, epochs, sent, serverConversations, writableOn };
+    // A move back is a record of the main process since version 11, a move to the cloud since version 12.
+    const { epochs, sent, serverConversations, writableOn } = state;
+    return { epochs, sent, serverConversations, writableOn };
   },
 }));
 

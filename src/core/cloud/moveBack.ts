@@ -481,7 +481,7 @@ export const revokeMoveBack: OperationHandler = {
 
 // ---- What the person sees and does ----
 
-function isShownOn(line: DataLine): boolean {
+export function isShownOn(line: DataLine): boolean {
   const { server, dataEpoch } = cloudConnection.getSnapshot();
   const epoch = cloudConnection.connectionClock()?.hello.dataEpoch ?? dataEpoch;
   return server?.serverId === line.serverId && server.deviceId === line.deviceId && (epoch === undefined || epoch === line.dataEpoch);

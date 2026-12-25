@@ -48,11 +48,7 @@ export const pendingRequests = {
   /** The server knows that the messages of the move arrived. */
   'inputs.confirm': location.extend({ handoffId: id }),
   'inputs.save': z.union([
-    inputBatch.safeExtend({
-      saved: z.array(id).optional(), transferred: z.array(id).optional(),
-      installed: z.array(id).optional(), handoffId: id.optional(),
-    }),
-    inputBatch.safeExtend({ accepted: z.literal(true), handoffId: id }),
+    inputBatch.safeExtend({ saved: z.array(id).optional(), installed: z.array(id).optional(), handoffId: id.optional() }),
     inputBatch.safeExtend({
       ...withoutEpoch, handoffId: id, saved: z.array(id),
       inputs: z.array(input.extend({ cloudOrigin: origin.extend(withoutEpoch).optional() })),

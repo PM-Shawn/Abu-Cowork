@@ -1778,7 +1778,7 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
         chatDelta.finishStreaming(conversationId, delegateCapMsgId);
       }
 
-      const outcomeReason = handoff.requested ? 'stoppedForHandoff' : delegateExitReason;
+      const outcomeReason = handoff.requested && delegateExitReason !== 'completed' ? 'stoppedForHandoff' : delegateExitReason;
       eventRouter.route({
         type: 'done',
         loopId,
@@ -3398,7 +3398,10 @@ async function runAgentLoopWithControl(conversationId: string, userMessage: stri
 
       // The step's tool results are recorded; a handoff request sends no further model request.
       if (continueLoop) await saveProgress();
-      const stoppedForHandoff = handoff.requested || options?.handoffRequested?.() === true;
+      // A turn whose reply is complete has nothing to go on with elsewhere, and ends as usual.
+      const replyComplete = !continueLoop && !awaitingUserRecovery && !maxTokensRecoveryExhausted
+        && !noProgressAborted && !malformedToolCallGaveUp;
+      const stoppedForHandoff = !replyComplete && (handoff.requested || options?.handoffRequested?.() === true);
       if (stoppedForHandoff) continueLoop = false;
 
       if (!continueLoop) {

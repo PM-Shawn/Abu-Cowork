@@ -5,8 +5,8 @@ import { MODEL, runSequence } from '../../../protocol/src/model/runner.ts';
 import { DEVICES, type Op, type World } from '../../../protocol/src/model/types.ts';
 import { LINE, newOperation, nowOf, uuid } from '../../test/cloudOperations';
 import {
-  changedOperation, checkTarget, endedWith, GOVERNED_METHODS, movedOn, nextOperation, offerOf, onlyByRecord, OPERATION_KINDS, openedOperation, requestEvent,
-  writtenOperation, type NewOperation, type Operation, type OperationEvent, type OperationKind,
+  changedOperation, checkTarget, endedWith, GOVERNED_METHODS, handedOver, movedOn, nextOperation, offerOf, onlyByRecord, OPERATION_KINDS, openedOperation,
+  requestEvent, taskIsThere, writtenOperation, type NewOperation, type Operation, type OperationEvent, type OperationKind,
 } from './operations';
 
 const opened = (value: NewOperation, position = 1) => openedOperation(value, position, uuid(900 + position));
@@ -110,6 +110,13 @@ describe('a new record', () => {
     expect(() => opened(newOperation('stopTask', 1, { upload: {} }))).toThrow('has no files');
   });
 
+  it('names the conversation of this computer for a move to the cloud, and for no other record', () => {
+    expect(opened(newOperation('toCloud', 1, { handOver: { localId: 'here', unfinishedTurn: true, armedGoalId: 'goal' } })).handOver)
+      .toEqual({ localId: 'here', unfinishedTurn: true, armedGoalId: 'goal' });
+    expect(() => opened(newOperation('toCloud', 1, { handOver: undefined }))).toThrow('names the conversation it takes along');
+    expect(() => opened(newOperation('toDevice', 1, { handOver: { localId: 'here' } }))).toThrow('names the conversation it takes along');
+  });
+
   it('lists as governed only methods of the protocol, and never a release of an upload', () => {
     for (const method of GOVERNED_METHODS) expect(Object.hasOwn(methods, method), method).toBe(true);
     expect(GOVERNED_METHODS.has('uploads.release')).toBe(false);
@@ -198,6 +205,28 @@ describe('taking a record back', () => {
     const done = (accepted: boolean): Operation => ({ ...target, state: 'concluded', outcome: { accepted, answer: {} } });
     expect(endedWith([done(false)], done(false))?.left).toEqual([done(false)]);
     expect(endedWith([done(true)], done(true))?.left).toEqual([]);
+  });
+
+  it('asks no server to drop the upload of a move when that server is not the connected one', () => {
+    const upload = { key: uuid(50), id: 'upload-1', done: true };
+    const move: Operation = { ...opened(newOperation('toCloud', 1, { upload: { key: uuid(50) } })), upload, publishedAt: 5, state: 'uploading' };
+    const left = changedOperation(move, { event: 'lineLeft' });
+    expect(left).toMatchObject({ state: 'concluded', outcome: { accepted: false, answer: {} } });
+    expect(endedWith([left], left)).toEqual({ ended: [left], left: [] });
+    const refused: Operation = { ...move, state: 'concluded', outcome: { accepted: false, answer: {}, now: nowOf() } };
+    expect(endedWith([refused], refused)?.left).toEqual([refused]);
+  });
+
+  it('knows from either answer whether the server took a conversation', () => {
+    const move: Operation = { ...opened(newOperation('toCloud', 1)), state: 'asked' };
+    const answered = (target: string, deleted = false): Operation =>
+      ({ ...revoke(), state: 'concluded', outcome: { accepted: true, answer: { target }, now: nowOf({ deleted }) } });
+    const own = (accepted: boolean): Operation => ({ ...move, state: 'concluded', outcome: { accepted, answer: {}, now: nowOf() } });
+    expect([own(true), own(false)].map(op => handedOver(op, undefined))).toEqual([true, false]);
+    expect(['accepted', 'neverReceived', 'refused'].map(target => handedOver(move, answered(target)))).toEqual([true, false, false]);
+    expect([answered('accepted'), answered('accepted', true)].map(op => taskIsThere(move, op))).toEqual([true, false]);
+    // Its end without any answer: it was taken back before anything of it left.
+    expect(handedOver(opened(newOperation('toCloud', 1)), { ...revoke(), state: 'prepared' })).toBe(false);
   });
 });
 

@@ -37,7 +37,7 @@ import { messageWithAttachments, planCloudAttachments } from './attachments';
 import { addAttachmentsToCloudFolder, listCloudFolderFiles, listCloudFolders } from './cloudFolders';
 import { keepResultFile, resultFilesOf, saveCloudFile, type CloudResultFile } from './resultFiles';
 import { deviceOnlyConnectors } from './migrationManifest';
-import { keepCloudTaskConversation, moveUsesUpload } from './handoff';
+import { keepCloudTaskConversation } from './handoff';
 import { finishMoveBack } from './moveBack';
 import { localConversationId, serverConversationId, useHandoffStore } from './handoffStore';
 import { cloudConversationOf } from './conversationPlace';
@@ -766,13 +766,12 @@ export function startCloudTaskWatch(
       await abortUpload(deps, record);
       return;
     }
-    // The folder of a conversation moving to the cloud belongs to that move (`handoffToCloud`) until
-    // the move is settled; a move that did not happen leaves it to be given up. A task this window
-    // created is being joined to its conversation (`runSend`).
+    // A folder an earlier build read for a move to the cloud: a move has its files on its own record.
     if (record.handoffConversationId !== undefined) {
-      if (!moveUsesUpload(record)) await abortUpload(deps, record);
+      await abortUpload(deps, record);
       return;
     }
+    // A task this window created is being joined to its conversation (`runSend`).
     if (retired.has(record.clientRequestId) || sendingRecords.has(record.clientRequestId)) return;
     if (record.attachmentConversationId !== undefined) {
       // Attachments whose message is no record of the main process: the server gives up what it kept of them.

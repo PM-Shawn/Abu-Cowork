@@ -14,7 +14,7 @@ function input(patch: {
   return {
     snapshot: { status: patch.status ?? 'connected', server: patch.server === undefined ? SERVER : patch.server },
     entry: patch.entry === null ? undefined : patch.entry ?? { readOnly: false },
-    handoff: { conversations: {}, moveBacks: {}, outgoing: {}, sent: {}, serverConversations: {}, ...patch.handoff },
+    handoff: { conversations: {}, moveBacks: {}, handOvers: {}, sent: {}, serverConversations: {}, ...patch.handoff },
     cloudTasks: { links: {}, sends: {}, uploadRequests: {}, conversations: {}, ...patch.cloudTasks },
   };
 }
@@ -51,7 +51,7 @@ describe('conversationPlace', () => {
         location: 'device', move: 'toCloud', moveAvailable: false, waiting: null, cancelling: false, uploading: true,
       });
       expect(conversationPlace('notes', input({
-        entry: { readOnly: true }, handoff: { conversations: { notes: 'checkingLocation' }, outgoing: { notes: { ...MOVE, queuedInputs: [], locationRevision: 0 } } },
+        entry: {}, handoff: { conversations: { notes: 'checkingLocation' }, handOvers: { notes: { opId: 'move', serverId: 's1', deviceId: 'd1', conversationId: 'notes' } } },
       }))).toMatchObject({ location: 'device', move: 'toCloud', moveAvailable: false });
     });
 

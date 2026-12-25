@@ -201,6 +201,29 @@ export class CloudServer {
     process.kill(worker, 'SIGKILL');
   }
 
+  /**
+   * As soon as an upload that `start` leads to has begun, the daemon answers nothing until `work`
+   * has ended, and then goes on with what it was asked.
+   */
+  async withUploadHalted(start: () => Promise<void>, work: () => Promise<void>): Promise<void> {
+    if (!this.daemon) throw new Error('The cloud server is not running');
+    const { daemon } = this;
+    const uploads = () => this.query('SELECT id FROM uploads').length;
+    const before = uploads();
+    await start();
+    // Nothing else runs in this process meanwhile, so the upload is caught before it ends.
+    const end = performance.now() + 30_000;
+    while (uploads() === before) {
+      if (performance.now() > end) throw new Error('No upload began');
+    }
+    daemon.kill('SIGSTOP');
+    try {
+      await work();
+    } finally {
+      daemon.kill('SIGCONT');
+    }
+  }
+
   /** Restarts the daemon as an update or a restart of its service does: the task containers stay. */
   async restart(): Promise<void> {
     if (!this.daemon) throw new Error('The cloud server is not running');

@@ -196,7 +196,7 @@ describe('a conversation that moves back to this computer', { timeout: 60_000 },
       [ID]: { id: ID, title: 'Notes', createdAt: 1, updatedAt: 2, messageCount: 0, readOnly: true, workspacePath: '/work' } as never,
     } });
     useHandoffStore.setState({
-      conversations: { [ID]: 'cloud' }, moveBacks: {}, sent: {}, serverConversations: {}, writableOn: {}, outgoing: {},
+      conversations: { [ID]: 'cloud' }, moveBacks: {}, sent: {}, serverConversations: {}, writableOn: {}, handOvers: {},
     });
     useCloudTaskStore.setState({ links: {}, conversations: {}, goals: {}, sends: {}, offers: {}, messages: {}, needsFolder: {}, uploadRequests: {} });
     useToastStore.setState({ toasts: [] });

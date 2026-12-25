@@ -61,7 +61,7 @@ beforeEach(() => {
   desk.fs = createMemoryConversationFs();
   useChatStore.setState({ conversationIndex: {}, conversations: {} });
   useCloudTaskStore.setState({ links: {} });
-  useHandoffStore.setState({ conversations: {}, moveBacks: {}, outgoing: {}, sent: {}, serverConversations: {} });
+  useHandoffStore.setState({ conversations: {}, moveBacks: {}, handOvers: {}, sent: {}, serverConversations: {} });
 });
 
 afterEach(async () => {

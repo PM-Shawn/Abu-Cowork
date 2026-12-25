@@ -74,8 +74,10 @@ export async function readConversationFiles(meta: ConversationMeta, serverId = m
   const [ledger, snapshot, checkpoint] = await Promise.all([
     optional(paths.messagesPath(meta.id)), optional(paths.streamSnapshotPath(meta.id)), optional(paths.checkpointPath(meta.id)),
   ]);
+  // The entry as its file holds it: one in memory can name a field that has no value.
+  const entry = JSON.parse(JSON.stringify({ ...meta, id: serverId })) as ConversationMeta;
   return {
-    'index.json': { version: 1, entries: { [serverId]: { ...meta, id: serverId } } },
+    'index.json': { version: 1, entries: { [serverId]: entry } },
     'messages.jsonl': ledger ?? '', 'stream-snapshot.json': snapshot && JSON.parse(snapshot),
     'checkpoint.json': checkpoint && JSON.parse(checkpoint),
   };
@@ -112,10 +114,10 @@ export async function mirrorReclaimedConversation(call: CloudClient['call'], ser
   await sendLocalConversation(call, meta, server.serverId, { connectedAt: 0, received: 0 });
 }
 
-/** A conversation that shows a cloud task of the server `serverId`, or one being sent: the task is the server's conversation. */
+/** A conversation that shows a cloud task of the server `serverId`, or one on its way there: the server has its own copy. */
 function showsCloudTask(id: string, serverId: string): boolean {
   const { links, sends, uploadRequests } = useCloudTaskStore.getState();
-  return Boolean(linkedCloudId(links, id, serverId) || sends[id] || uploadRequests[id]);
+  return Boolean(linkedCloudId(links, id, serverId) || sends[id] || uploadRequests[id] || useHandoffStore.getState().handOvers[id]);
 }
 
 export function recordFirstConnection(server: PairedServer): number {

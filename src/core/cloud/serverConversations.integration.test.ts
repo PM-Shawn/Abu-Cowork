@@ -49,7 +49,7 @@ beforeEach(async () => {
   vi.mocked(invoke).mockReset();
   useChatStore.setState({ conversationIndex: {}, conversations: {} });
   useCloudTaskStore.setState({ links: {} });
-  useHandoffStore.setState({ conversations: {}, moveBacks: {}, outgoing: {}, sent: {}, serverConversations: {} });
+  useHandoffStore.setState({ conversations: {}, moveBacks: {}, handOvers: {}, sent: {}, serverConversations: {} });
   cloud = await startCloudDesk(desk, NOW);
 });
 

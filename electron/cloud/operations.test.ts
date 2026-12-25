@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { attachmentsDigestSource, packageDigestSource, type ConversationNow } from '../../protocol/src/index.ts';
 import type { Operation, OperationChange, SendResult, StepResult } from '../../src/core/cloud/operations';
+import type { LocalInput } from '../../src/core/cloud/pendingOps';
 import { LINE, newOperation, nowOf, PACKAGE, uuid } from '../../src/test/cloudOperations';
 import { createCloudHost } from './linkHost.cjs';
 import { createPickedLocations } from './pickedLocations.cjs';
@@ -520,6 +521,111 @@ describe('what this computer asks of the server', () => {
       await expect(pack(op, {}, { ...PACKAGE, permissionMode: 'smart' })).rejects.toThrow('differs from its digest');
       expect(await main.get(op.opId)).toEqual(op);
       expect(await main.act('operations.package', { opId: op.opId })).toBeNull();
+    });
+
+    describe('with the messages that wait in it', () => {
+      const place = { ...LINE, conversationId: 'notes', localConversationId: 'notes' };
+      const save = (...ids: string[]) => main.act('inputs.save', { ...place, inputs: ids.map((id, n) => ({ id, text: `Words of ${id}`, timestamp: n })) });
+      const rows = (...messageIds: string[]) => main.act<LocalInput[]>('inputs.list', { localConversationId: 'notes', messageIds });
+      const waiting = async () => (await main.act<LocalInput[]>('inputs.list')).map(({ record }) => record.messageId);
+      /** The move with its package, which takes `ids` along. */
+      async function packed(...ids: string[]) {
+        const kept = await rows(...ids);
+        const content = { ...PACKAGE, inputs: {
+          hold: 'none', records: kept.map(({ record }) => record), positions: kept.map(({ record }, position) => ({ messageId: record.messageId, state: 'queued', position })),
+        } };
+        const [op] = await main.open(newOperation('toCloud', 1));
+        const more = { packageSha256: sha256(packageDigestSource(content)) };
+        return { op: done(await pack(op, more, content)), params: { ...params, ...more, package: content } };
+      }
+      const drafts = (...ids: string[]) => ids.map((messageId, n) => ({ messageId, opId: uuid(200 + n), task: {
+        conversationId: 'notes', content: messageId, timestamp: n, text: messageId, imagePaths: [], filePaths: [], folderPath: null,
+      } }));
+
+      it('decides nothing about them until the server has answered', async () => {
+        await save('P', 'Q', 'later');
+        const { op, params: request } = await packed('P', 'Q');
+        expect(await waiting()).toEqual(['P', 'Q', 'later']);
+        expect(await main.act('inputs.decide', { ...place, messageId: 'P', decision: 'drop' })).toBe(false);
+        expect(await main.act('inputs.dispatch', { ...place, messageId: 'P', action: 'beginHere' })).toBe(false);
+        await save('P');
+        await main.act('inputs.save', { ...place, inputs: [], installed: ['P'] });
+        expect(await rows('P')).toMatchObject([{ opId: op.opId, state: 'waiting', accepted: false }]);
+        const asked = sent(await (await main.connect()).send(op, op.method, request));
+        await restart();
+        expect(await rows('P', 'Q')).toMatchObject([{ opId: op.opId }, { opId: op.opId }]);
+        await main.act('operations.lease', { opId: op.opId });
+        await main.finish(done(await main.advance(asked, accepted())));
+        expect(await rows('P', 'Q')).toMatchObject([{ opId: null, accepted: true, record: { fact: 'never' } }, { opId: null, accepted: true }]);
+        expect(await waiting()).toEqual(['later']);
+      });
+
+      it('gives them their places back when the server did not take the conversation', async () => {
+        await save('P', 'Q');
+        const before = await rows('P', 'Q');
+        const { op, params: request } = await packed('P', 'Q');
+        const asked = sent(await (await main.connect()).send(op, op.method, request));
+        await main.finish(done(await main.advance(asked, { event: 'conclude', outcome: { accepted: false, answer: { code: -32005 }, now: nowOf({ writer: 'caller' }) } })));
+        expect(await rows('P', 'Q')).toEqual(before);
+        expect(await waiting()).toEqual(['P', 'Q']);
+      });
+
+      it('gives them back when the move is taken back before the server had it, and hands them over when it came too late', async () => {
+        await save('P');
+        const before = await rows('P');
+        for (const target of ['neverReceived', 'accepted']) {
+          const { op, params: request } = await packed('P');
+          const link = await main.connect();
+          sent(await link.send(op, op.method, request));
+          const [revoke] = await main.open(newOperation('revoke', 2, {
+            method: 'handoff.toCloud.revoke', targetOpId: op.opId, params: { conversationId: 'notes', targetRequestId: uuid(1), clientRequestId: uuid(2) },
+          }));
+          await main.finish(done(await main.advance(sent(await link.send(revoke)), accepted({ answer: { target } }))));
+          expect(await main.list()).toEqual([]);
+          if (target === 'neverReceived') expect(await rows('P')).toEqual(before);
+          else expect(await rows('P')).toMatchObject([{ opId: null, accepted: true }]);
+        }
+      });
+
+      it('gives them back when this computer is connected to other server data, as ones that may have run once the request had left', async () => {
+        await save('P');
+        const before = await rows('P');
+        const unsent = await packed('P');
+        await main.finish(done(await main.advance(unsent.op, { event: 'lineLeft' })));
+        expect(await rows('P')).toEqual(before);
+        const { op, params: request } = await packed('P');
+        const asked = sent(await (await main.connect()).send(op, op.method, request));
+        await main.finish(done(await main.advance(asked, { event: 'lineLeft' })));
+        expect(await main.list()).toEqual([]);
+        expect(await rows('P')).toMatchObject([{ opId: null, accepted: false, state: 'waiting', record: { fact: 'mayHaveRun', ranIn: 'notes' } }]);
+      });
+
+      it('offers them to the person when the server took the conversation and deleted it', async () => {
+        await save('P', 'Q');
+        const { op, params: request } = await packed('P', 'Q');
+        const asked = sent(await (await main.connect()).send(op, op.method, request));
+        const concluded = done(await main.advance(asked, accepted({ now: nowOf({ writer: 'none', deleted: true }) })));
+        const finish = (more: object) => main.act<StepResult>('operations.finish', { opId: op.opId, version: concluded.version, ...more });
+        await expect(finish({ drafts: drafts('P') })).rejects.toThrow('has no draft');
+        expect(await main.get(op.opId)).toEqual(concluded);
+        expect(await finish({ drafts: drafts('Q', 'P') })).toMatchObject({ done: true });
+        expect(await main.act('operations.offers')).toMatchObject(['P', 'Q'].map(messageId => ({
+          messageId: expect.not.stringMatching(`^${messageId}$`), aside: true, origin: { line: LINE, conversationId: 'notes' },
+          task: { text: messageId, record: { messageId, fact: 'mayHaveRun', ranIn: 'notes' } },
+        })));
+        expect(await waiting()).toEqual([]);
+      });
+
+      it('takes no message that was decided about, and saves no package then', async () => {
+        await save('P', 'Q');
+        const [p, q] = await rows('P', 'Q');
+        await main.act('inputs.decide', { ...place, messageId: 'Q', decision: 'drop' });
+        const content = { ...PACKAGE, inputs: { hold: 'none', records: [p.record, q.record], positions: ['P', 'Q'].map((messageId, position) => ({ messageId, state: 'queued', position })) } };
+        const [op] = await main.open(newOperation('toCloud', 1));
+        await expect(pack(op, { packageSha256: sha256(packageDigestSource(content)) }, content)).rejects.toThrow('does not wait on this computer');
+        expect(await main.get(op.opId)).toEqual(op);
+        expect(await waiting()).toEqual(['P']);
+      });
     });
   });
 

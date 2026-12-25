@@ -12,7 +12,7 @@ export interface ConversationPlaceInput {
   snapshot: { status: CloudSnapshot['status']; server: Pick<PairedServer, 'serverId' | 'deviceId'> | null };
   /** The conversation's entry in the index of this computer; undefined while it is not listed. */
   entry: Pick<ConversationMeta, 'readOnly' | 'importedFrom'> | undefined;
-  handoff: Pick<HandoffRecords, 'conversations' | 'moveBacks' | 'outgoing' | 'sent' | 'serverConversations'>;
+  handoff: Pick<HandoffRecords, 'conversations' | 'moveBacks' | 'handOvers' | 'sent' | 'serverConversations'>;
   cloudTasks: Pick<CloudTaskRecords, 'links' | 'sends' | 'uploadRequests' | 'conversations'>;
 }
 
@@ -49,7 +49,7 @@ export function conversationPlace(id: string, { snapshot, entry, handoff, cloudT
   let move: ConversationPlace['move'] = null;
   let moveAvailable = false;
   if (movable && location === 'device') {
-    const moving = (phase !== undefined && MOVING_TO_CLOUD.has(phase)) || handoff.outgoing[id] !== undefined;
+    const moving = (phase !== undefined && MOVING_TO_CLOUD.has(phase)) || handoff.handOvers[id] !== undefined;
     // A read-only copy that is no move under way cannot be sent: its record is another computer's.
     if (moving || !entry.readOnly) {
       move = 'toCloud';

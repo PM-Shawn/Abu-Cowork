@@ -69,7 +69,7 @@ beforeEach(() => {
   vi.spyOn(console, 'warn').mockImplementation(() => undefined);
   useChatStore.setState({ conversations: {}, conversationIndex: {}, activeConversationId: null, loadFailures: {} });
   useCloudTaskStore.setState({ links: {}, conversations: {}, goals: {}, sends: {}, uploadRequests: {} });
-  useHandoffStore.setState({ conversations: {}, moveBacks: {}, outgoing: {}, epochs: {}, sent: {}, serverConversations: {} });
+  useHandoffStore.setState({ conversations: {}, moveBacks: {}, handOvers: {}, epochs: {}, sent: {}, serverConversations: {} });
 });
 
 afterEach(() => {
@@ -783,17 +783,21 @@ describe('cloudConversationShownBy', () => {
   });
 
   it('names the conversation whose move to the cloud this computer has sent to the paired server and not heard back about', () => {
-    const outgoing = { serverId: 'server', deviceId: 'office', requestId: 'request', queuedInputs: [], locationRevision: 0 };
-    useChatStore.setState({ conversationIndex: { moving: meta('moving', true), named: meta('named', true), elsewhere: meta('elsewhere', true), waiting: meta('waiting') } });
+    const move = { opId: 'move', serverId: 'server', deviceId: 'office', conversationId: 'moving', asked: true } as const;
+    useChatStore.setState({ conversationIndex: { moving: meta('moving'), named: meta('named'), elsewhere: meta('elsewhere'), unsent: meta('unsent'), waiting: meta('waiting') } });
     useHandoffStore.setState({
-      conversations: { moving: 'uploading', named: 'uploading', elsewhere: 'uploading', waiting: 'waitingForCloudBoundary' },
-      outgoing: { moving: outgoing, named: outgoing, elsewhere: { ...outgoing, serverId: 'another' } },
+      conversations: { moving: 'uploading', named: 'uploading', elsewhere: 'uploading', unsent: 'uploading', waiting: 'waitingForCloudBoundary' },
+      handOvers: {
+        moving: move, named: { ...move, conversationId: 'task' }, elsewhere: { ...move, serverId: 'another' },
+        unsent: { opId: 'unsent', serverId: 'server', deviceId: 'office', conversationId: 'unsent' },
+      },
       serverConversations: { named: { serverId: 'server', conversationId: 'task' } },
     });
     expect(cloudConversationShownBy('moving', connection)).toBe('moving');
     expect(cloudConversationShownBy('named', connection)).toBe('task');
     // A move sent to another server, and one that has sent nothing yet, are conversations of this computer.
     expect(cloudConversationShownBy('elsewhere', connection)).toBeUndefined();
+    expect(cloudConversationShownBy('unsent', connection)).toBeUndefined();
     expect(cloudConversationShownBy('waiting', connection)).toBeUndefined();
   });
 });

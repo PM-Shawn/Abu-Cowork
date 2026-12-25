@@ -5,11 +5,8 @@ import type { CloudClient } from './client';
 import { useHandoffStore } from './handoffStore';
 import { useRemoteControlStore, watchRemoteControl } from './remoteControl';
 
-const handoff = vi.hoisted(() => ({ handoffToCloud: vi.fn(async () => {}) }));
-vi.mock('./handoff', async () => ({
-  handoffToCloud: handoff.handoffToCloud,
-  useHandoffStore: (await vi.importActual<typeof import('./handoffStore')>('./handoffStore')).useHandoffStore,
-}));
+const handoff = vi.hoisted(() => ({ moveToCloud: vi.fn(async () => {}) }));
+vi.mock('./moveToCloud', () => handoff);
 
 afterEach(() => {
   useRemoteControlStore.setState({ allowRemoteControl: false });
@@ -37,14 +34,14 @@ it('acts on the conversation of this computer that the server names by the id of
   const stop = watchRemoteControl(client, 'office', 'server');
   try {
     await requests.get('remote.handoff')!({ conversationId: 'cloud-9', clientRequestId: 'request' });
-    expect(handoff.handoffToCloud).toHaveBeenCalledExactlyOnceWith('notes', expect.any(AbortSignal));
+    expect(handoff.moveToCloud).toHaveBeenCalledExactlyOnceWith('notes', expect.any(AbortSignal));
   } finally {
     stop();
   }
 });
 
 it('refuses every remote request while 允许远程控制这台电脑 is off, as it is until the person turns it on', async () => {
-  handoff.handoffToCloud.mockClear();
+  handoff.moveToCloud.mockClear();
   const requests = new Map<string, (params: Record<string, unknown>) => Promise<unknown>>();
   const client = {
     state: 'offline',
@@ -61,7 +58,7 @@ it('refuses every remote request while 允许远程控制这台电脑 is off, as
   try {
     await expect(requests.get('remote.handoff')!({ conversationId: 'notes', clientRequestId: 'request' }))
       .rejects.toThrow('Remote control is disabled on this computer');
-    expect(handoff.handoffToCloud).not.toHaveBeenCalled();
+    expect(handoff.moveToCloud).not.toHaveBeenCalled();
   } finally {
     stop();
   }

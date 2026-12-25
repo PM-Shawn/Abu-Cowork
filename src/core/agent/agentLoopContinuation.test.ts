@@ -333,32 +333,36 @@ describe('agent loop continuation', () => {
     expect(getPlanMode(conversationId)).toBe('approved');
   });
 
-  it('hands off after final text and lets the next run complete', async () => {
+  it('has nothing to hand off once its reply is complete, and lets the next run complete', async () => {
     chat.mockImplementationOnce(async (...args) => {
       requestStopAtStepBoundary(conversationId);
       await finalText(...args);
     }).mockImplementationOnce(threeTools).mockImplementation(finalText);
     const first = await run('first', continuation());
     const second = await run('second', continuation());
-    expect([first.reason, second.reason]).toEqual(['stoppedForHandoff', 'completed']);
+    expect([first.reason, second.reason]).toEqual(['completed', 'completed']);
   });
 
-  it('records handoff after a direct delegate returns', async () => {
+  it.each([
+    ['completed', 'completed'], ['max_turns', 'stoppedForHandoff'],
+  ] as const)('after a direct delegate that ended with %s, a handoff asked for meanwhile ends the run with %s', async (stopReason, reason) => {
     const notify = vi.spyOn(notifications, 'notifyTaskCompleted');
+    const notified = notify.mock.calls.length;
     const delegation: RuntimeDelegatePort = {
       read: async state => {
         requestStopAtStepBoundary(conversationId);
         return { runId: state.runId, callId: state.input.callId, maxTurns: null, presentation: [],
-          result: { text: 'ready', toolCallCount: 0, turnCount: 1, tokenUsage: { input: 0, output: 0 }, duration: 1, stopReason: 'completed' } };
+          result: { text: 'ready', toolCallCount: 0, turnCount: 1, tokenUsage: { input: 0, output: 0 }, duration: 1, stopReason } };
       },
       wait: vi.fn(),
     };
     const result = await runAgentLoop(conversationId, '@expert check', {
       orchestration: { route: delegateRoute, systemPromptSections: [] }, delegation, continuation: continuation(),
     });
-    expect(result.reason).toBe('stoppedForHandoff');
-    expect(saves.at(-1)?.execution.status).toBe('stoppedForHandoff');
-    expect(notify).not.toHaveBeenCalled();
+    expect(result.reason).toBe(reason);
+    expect(saves.at(-1)?.result?.reason).toBe(reason);
+    if (reason === 'stoppedForHandoff') expect(saves.at(-1)?.execution.status).toBe(reason);
+    expect(notify.mock.calls.length - notified).toBe(reason === 'completed' ? 1 : 0);
   });
 
   it.each([false, true])('offers the tools found by the original search on the next model request (resume=%s)', async resume => {

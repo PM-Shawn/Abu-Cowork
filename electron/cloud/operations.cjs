@@ -26,8 +26,9 @@ const plain = value => JSON.parse(JSON.stringify(value));
  * @param {() => number} now
  * @param {Pick<ReturnType<typeof import('./uploadRecords.cjs').createUploadRecords>, 'get' | 'put' | 'remove' | 'setFolder'>} files
  *   the records of the files that go with these, in the same database
+ * @param inputs the messages a move to the cloud takes along (`movingInputs` there)
  */
-function createOperations(db, now, files) {
+function createOperations(db, now, files, inputs) {
   const rules = require('../../src/core/cloud/operations.ts');
   const { packageDigestSource } = require('../../protocol/src/index.ts');
   /** Which window works on a record. A lease ends with its window, and with the application. */
@@ -128,6 +129,7 @@ function createOperations(db, now, files) {
       const sha256 = digest(content);
       if (sha256 !== record.params.packageSha256.toLowerCase()) throw new Error('The package differs from its digest');
       db.prepare('INSERT INTO operation_packages (op_id, sha256, content) VALUES (?, ?, ?)').run(op.opId, sha256, JSON.stringify(content));
+      inputs.take(op, (content.inputs?.records ?? []).map(({ messageId }) => messageId));
       return record;
     }),
     'operations.received': ({ package: content, ...at }) => step(at, (op, all) => {
@@ -168,7 +170,7 @@ function createOperations(db, now, files) {
       saveOffer({ ...offer, task: { ...task, record: offer.task.record } });
       return true;
     }),
-    'operations.finish': ({ opId, version, open: following, offer }) => transaction(() => {
+    'operations.finish': ({ opId, version, open: following, offer, drafts }) => transaction(() => {
       const all = list();
       const op = all.find(record => record.opId === opId);
       const end = op?.version === version ? rules.endedWith(all, op) : undefined;
@@ -178,6 +180,12 @@ function createOperations(db, now, files) {
         if (!message) throw new Error('No message ends with the record');
         keepOffer(rules.offerOf(message));
       }
+      const move = end.ended.find(record => record.kind === 'toCloud');
+      if (move && rules.handedOver(move, move === op ? undefined : op)) {
+        if (drafts) for (const draft of inputs.toOffers(move.opId, drafts)) keepOffer(draft);
+        else inputs.given(move.opId);
+      } else if (drafts) throw new Error('The server did not take these messages');
+      else if (move) inputs.giveBack(move.opId, rules.mayHaveTaken(move, move === op ? undefined : op));
       for (const record of end.ended) {
         db.prepare('DELETE FROM operations WHERE op_id = ?').run(record.opId);
         db.prepare('DELETE FROM operation_packages WHERE op_id = ?').run(record.opId);
@@ -243,6 +251,7 @@ function createOperations(db, now, files) {
         if (op.kind === 'reclaim' && op.askedAt === undefined && !isDeepStrictEqual(reads.version(linkId, op.subject), op.params.version)) {
           return not('notRead');
         }
+        if (event === 'ask' && op.kind === 'toCloud') inputs.asked(opId);
         return { sent: true, record: save(rules.writtenOperation(op, event, now())) };
       });
     },

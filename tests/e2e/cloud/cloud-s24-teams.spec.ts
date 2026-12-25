@@ -199,13 +199,12 @@ test.describe('S24 专家团在云端工作', () => {
     await page.getByRole('button', { name: '这台电脑', exact: true }).click();
     await page.getByRole('menuitem', { name: '交给云端继续' }).click();
     await expect(badge).toHaveText('云端', { timeout: TASK_TIMEOUT });
-    await eventually(() => server!.query<{ state: string }>('SELECT state FROM runs').every(run => run.state === 'finished')
-      && server!.query('SELECT id FROM runs').length === 1, 'the run that continues the conversation finishes', TASK_TIMEOUT);
+    expect(server!.query('SELECT id FROM runs')).toEqual([]);
     expect(server!.query('SELECT team_id FROM conversations')).toEqual([{ team_id: TEAM.id }]);
     await sendMessage(page, IN_CLOUD);
     await expect(transcript(page).getByText('总结补上了。')).toBeVisible({ timeout: TASK_TIMEOUT });
     await expect(page.getByTestId('composer-team-chip')).toContainText(TEAM.name);
-    await eventually(() => server!.query("SELECT id FROM runs WHERE state = 'finished'").length === 2, 'the message finishes on the server', TASK_TIMEOUT);
+    await eventually(() => server!.query("SELECT id FROM runs WHERE state = 'finished'").length === 1, 'the message finishes on the server', TASK_TIMEOUT);
     await saveEvidence(page, 's24-in-cloud');
 
     await page.getByRole('button', { name: '云端', exact: true }).click();
@@ -213,7 +212,7 @@ test.describe('S24 专家团在云端工作', () => {
     await expect(badge).toHaveText('这台电脑', { timeout: TASK_TIMEOUT });
     await sendMessage(page, BACK_HERE);
     await expect(transcript(page).getByText('标题换好了。')).toBeVisible({ timeout: TASK_TIMEOUT });
-    expect(server!.query('SELECT id FROM runs')).toHaveLength(2);
+    expect(server!.query('SELECT id FROM runs')).toHaveLength(1);
     for (const text of [HERE, IN_CLOUD, BACK_HERE]) expectLedBy(text, TEAM.name);
     await saveEvidence(page, 's24-back-here');
   });

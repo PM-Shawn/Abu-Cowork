@@ -1,17 +1,11 @@
 import { useMemo, useSyncExternalStore } from 'react';
 import { useShallow } from 'zustand/react/shallow';
-import { RpcErrorCode } from '@abu/protocol';
 import { format, useI18n } from '@/i18n';
-import type { TranslationDict } from '@/i18n/types';
 import { useConfirm } from '@/components/ds/confirm-context';
-import { isConnectionLoss } from '@/core/cloud/bridge';
-import { CloudRpcError } from '@/core/cloud/client';
-import { formatCloudBytes } from '@/core/cloud/cloudTaskRuntime';
 import { cloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
-import { logMoveFailure, MoveNoSpaceError, MoveRefusedError, type MoveRefusal } from '@/core/cloud/moveFailure';
+import { moveFailureText } from '@/core/cloud/moveFailureText';
 import { cloudConversationOf, conversationPlace, type ConversationPlace } from '@/core/cloud/conversationPlace';
 import { useHandoffStore, type HandoffState } from '@/core/cloud/handoffStore';
-import { cloudTeamRefusalText } from '@/core/cloud/teamSync';
 import { useChatStore } from '@/stores/chatStore';
 import { linkedCloudId, useCloudTaskStore, type CloudConversationState } from '@/stores/cloudTaskStore';
 import { useToastStore } from '@/stores/toastStore';
@@ -21,7 +15,7 @@ export function useConversationPlace(id: string | null): ConversationPlace | nul
   const snapshot = useSyncExternalStore(cloudConnection.subscribe, cloudConnection.getSnapshot);
   const entry = useChatStore((s) => (id ? s.conversationIndex[id] : undefined));
   const handoff = useHandoffStore(useShallow((s) => (id ? {
-    phase: s.conversations[id], moveBack: s.moveBacks[id], outgoing: s.outgoing[id], sent: s.sent[id], named: s.serverConversations[id],
+    phase: s.conversations[id], moveBack: s.moveBacks[id], handOver: s.handOvers[id], sent: s.sent[id], named: s.serverConversations[id],
   } : null)));
   const cloudTasks = useCloudTaskStore(useShallow((s) => (id ? {
     link: s.links[id], send: s.sends[id], uploadRequest: s.uploadRequests[id], listed: s.conversations,
@@ -32,7 +26,7 @@ export function useConversationPlace(id: string | null): ConversationPlace | nul
     snapshot,
     entry,
     handoff: {
-      conversations: only(handoff.phase), moveBacks: only(handoff.moveBack), outgoing: only(handoff.outgoing),
+      conversations: only(handoff.phase), moveBacks: only(handoff.moveBack), handOvers: only(handoff.handOver),
       sent: only(handoff.sent), serverConversations: only(handoff.named),
     },
     cloudTasks: { links: only(cloudTasks.link), sends: only(cloudTasks.send), uploadRequests: only(cloudTasks.uploadRequest), conversations: cloudTasks.listed },
@@ -138,45 +132,6 @@ export function useCloudConversationState(id: string | null | undefined): CloudC
   return useCloudTaskStore((s) => (cloudId ? s.conversations[cloudId] : undefined));
 }
 
-function refusalText(t: TranslationDict, reason: MoveRefusal): string {
-  switch (reason) {
-    case 'unavailable': return t.cloud.moveUnavailable;
-    case 'moving': return t.cloud.moveInProgress;
-    case 'gone': return t.cloud.moveConversationGone;
-    case 'tooLarge': return t.cloudRun.handoffConversationTooLarge;
-    case 'queuedDeviceInput': return t.cloudRun.handoffQueuedDeviceInput;
-    case 'unsentMessages': return t.cloud.moveUnsentMessages;
-    case 'teamLeaderNotHere': return t.cloud.moveTeamLeaderMissing;
-    default: return cloudTeamRefusalText(t, reason);
-  }
-}
-
-function serverText(t: TranslationDict, code: number): string {
-  switch (code) {
-    case RpcErrorCode.notFound: return t.cloud.moveConversationGone;
-    case RpcErrorCode.alreadyHandled: return t.cloud.moveInProgress;
-    case RpcErrorCode.diskFull: return t.cloud.moveServerSpaceLow;
-    case RpcErrorCode.fileChangesUnfinished: return t.cloud.moveFileChangesUnfinished;
-    case RpcErrorCode.outcomeUnknown: return t.cloudRun.deviceOutcomeUnknown;
-    default: return t.cloud.moveFailed;
-  }
-}
-
-/**
- * Why a move of a conversation between this computer and the cloud did not happen, in the
- * interface's words; the cause itself goes to the console only (`logMoveFailure`).
- */
-function moveFailureText(t: TranslationDict, error: unknown, connected: boolean): string {
-  logMoveFailure(error);
-  if (isConnectionLoss(error) || !connected) return t.cloud.serverOffline;
-  if (error instanceof MoveRefusedError) return refusalText(t, error.reason);
-  if (error instanceof MoveNoSpaceError) {
-    return format(t.cloud.moveNotEnoughSpace, { needed: formatCloudBytes(error.neededBytes), free: formatCloudBytes(error.freeBytes) });
-  }
-  if (error instanceof CloudRpcError) return serverText(t, error.code);
-  return t.cloud.moveFailed;
-}
-
 /** 「交给云端继续」, 「移回这台电脑」 and the cancel of a move that waits for the step in progress. */
 export function useConversationMoves() {
   const { t } = useI18n();
@@ -188,7 +143,7 @@ export function useConversationMoves() {
     return {
       toCloud: async (id: string) => {
         // The move's code loads with the first move: the views that offer it open with the app.
-        const { getHandoffDeviceConnectors, handoffToCloud } = await import('@/core/cloud/handoff');
+        const [{ getHandoffDeviceConnectors }, { moveToCloud }] = await Promise.all([import('@/core/cloud/handoff'), import('@/core/cloud/moveToCloud')]);
         try {
           // Connectors only this computer has are listed before the conversation leaves it, in a
           // question named by the conversation; one deleted meanwhile is asked about and moved nowhere.
@@ -203,7 +158,7 @@ export function useConversationMoves() {
             });
             if (!confirmed || !useChatStore.getState().conversationIndex[id]) return;
           }
-          await handoffToCloud(id);
+          await moveToCloud(id);
         } catch (error) {
           addToast({ type: 'error', title: t.cloud.moveToCloud, message: failureText(error) });
           return;
@@ -218,9 +173,9 @@ export function useConversationMoves() {
         }
       },
       cancel: async (id: string, move: 'toCloud' | 'toDevice') => {
-        const [{ cancelHandoff }, { cancelMoveBack }] = await Promise.all([import('@/core/cloud/handoff'), import('@/core/cloud/moveBack')]);
+        const [{ cancelMoveToCloud }, { cancelMoveBack }] = await Promise.all([import('@/core/cloud/moveToCloud'), import('@/core/cloud/moveBack')]);
         try {
-          await (move === 'toCloud' ? cancelHandoff(id) : cancelMoveBack(id));
+          await (move === 'toCloud' ? cancelMoveToCloud(id) : cancelMoveBack(id));
         } catch (error) {
           addToast({ type: 'error', title: titleOf(move), message: failureText(error) });
         }

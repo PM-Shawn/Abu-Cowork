@@ -49,12 +49,11 @@ export async function restorePendingInputs() {
 
 /** Main joins the receipt or installed file with every matching input. */
 export async function savePausedInputs(localConversationId: string, origin: CloudInputOrigin, inputs: readonly QueuedInput[],
-  handoffId: string, saved?: string[], transferred?: string[]) {
+  handoffId: string, saved?: string[]) {
   const records = inputs.map(({ id, text, timestamp, cloudOrigin, mayHaveRun, paused }) => ({
     id, text, timestamp, ...(cloudOrigin && { cloudOrigin }), mayHaveRun, paused,
   }));
-  const rows = await invokeCloud<LocalInput[]>('inputs.save', { ...origin, localConversationId, handoffId, inputs: records, saved,
-    ...(transferred && { transferred }) });
+  const rows = await invokeCloud<LocalInput[]>('inputs.save', { ...origin, localConversationId, handoffId, inputs: records, saved });
   const items = rows.map(queued);
   const ids = new Set(inputs.map(item => item.id));
   for (const item of getQueuedInputs(localConversationId)) {
@@ -76,13 +75,6 @@ export async function transferredInputs(localConversationId: string, messageIds:
   if (!messageIds.length) return new Map<string, LocalInput>();
   const rows = await invokeCloud<LocalInput[]>('inputs.list', { localConversationId, messageIds });
   return new Map(rows.map(row => [row.record.messageId, row]));
-}
-
-/** A later ledger read can confirm an input even if no stop receipt ever named it. */
-export async function recordAcceptedTransfer(localConversationId: string, handoffId: string, inputs: readonly QueuedInput[]) {
-  const origin = inputs[0]?.cloudOrigin;
-  if (!origin?.dataEpoch) return;
-  await invokeCloud('inputs.save', { ...origin, localConversationId, handoffId, inputs, accepted: true });
 }
 
 export async function acknowledgeInstalled(localConversationId: string, origin: CloudInputOrigin, installed: string[]) {

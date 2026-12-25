@@ -43,7 +43,10 @@ export function operationParams(kind: OperationKind, conversationId: string, cli
 /** A record numbered `n`: `opId` is `uuid(100 + n)`, its request `uuid(n)`. */
 export function newOperation(kind: OperationKind, n: number, more: Partial<NewOperation> & { conversation?: string } = {}): NewOperation {
   const { conversation = 'notes', ...rest } = more;
-  return { opId: uuid(100 + n), kind, line: LINE, ...operationParams(kind, conversation, uuid(n)), ...rest };
+  return {
+    opId: uuid(100 + n), kind, line: LINE, ...operationParams(kind, conversation, uuid(n)),
+    ...(kind === 'toCloud' && { handOver: { localId: conversation } }), ...rest,
+  };
 }
 
 /** The state of the conversation an answer carries. */

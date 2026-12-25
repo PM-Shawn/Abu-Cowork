@@ -21,7 +21,7 @@ export type OperationState = z.infer<typeof operationState>;
 /** What happens to a record. `publish`, `ask` and `complete` are requests written to the server. */
 export type OperationEvent =
   | 'publish' | 'uploadDone' | 'uploadBlocked' | 'retryUpload' | 'newUpload' | 'pack' | 'ask' | 'conclude' | 'refuse'
-  | 'moveAccepted' | 'packageSaved' | 'folderMissing' | 'folderChosen' | 'complete' | 'packageChanged' | 'filesInstalled';
+  | 'moveAccepted' | 'packageSaved' | 'folderMissing' | 'folderChosen' | 'complete' | 'packageChanged' | 'filesInstalled' | 'lineLeft';
 type Change = readonly [event: OperationEvent, from: OperationState, to: OperationState];
 
 const ASK: Change[] = [['ask', 'prepared', 'asked'], ['ask', 'asked', 'asked'], ['conclude', 'asked', 'concluded']];
@@ -57,6 +57,9 @@ export const OPERATION_KINDS = {
       ['uploadDone', 'uploading', 'packed'], ['retryUpload', 'blocked', 'packed'],
       ['newUpload', 'uploading', 'packed'], ['newUpload', 'blocked', 'packed'], ['newUpload', 'asked', 'packed'],
       ['ask', 'packed', 'asked'], ['ask', 'asked', 'asked'], ['conclude', 'asked', 'concluded'],
+      // This computer is connected to other server data: no answer comes any more.
+      ['lineLeft', 'prepared', 'concluded'], ['lineLeft', 'uploading', 'concluded'], ['lineLeft', 'blocked', 'concluded'],
+      ['lineLeft', 'packed', 'concluded'], ['lineLeft', 'asked', 'concluded'],
     ],
   },
   toDevice: {
@@ -73,7 +76,8 @@ export const OPERATION_KINDS = {
   },
   reclaim: { methods: ['handoff.reclaim'], required: ['version'], changes: ASK },
   deleteConversation: { methods: ['conversations.delete'], required: ['expectNow'], changes: ASK },
-  revoke: { methods: ['inputs.revoke', 'handoff.toCloud.revoke', 'handoff.toDevice.revoke'], required: [], changes: ASK },
+  revoke: { methods: ['inputs.revoke', 'handoff.toCloud.revoke', 'handoff.toDevice.revoke'], required: [],
+    changes: [...ASK, ['lineLeft', 'prepared', 'concluded'], ['lineLeft', 'asked', 'concluded']] },
   releaseUpload: { methods: ['uploads.release'], required: [], changes: ASK },
 } as const satisfies Record<string, KindRules>;
 export type OperationKind = keyof typeof OPERATION_KINDS;
@@ -133,6 +137,18 @@ export type LocalOffer = z.infer<typeof localOffer>;
 /** Whether it is the message of a new task, which stands in its conversation. */
 export const isTaskOffer = ({ origin, aside }: LocalOffer): boolean => origin === undefined && !aside;
 
+/** What a move to the cloud keeps of this computer: it goes on from it, and goes back to it when the server does not take the conversation. */
+const handOver = z.strictObject({
+  /** The conversation here. */
+  localId: id,
+  /** The last turn stopped before its end, for the cloud to go on with. */
+  unfinishedTurn: z.literal(true).optional(),
+  /** The goal that was going on here by itself. */
+  armedGoalId: id.optional(),
+  /** The queue waited for the person, and goes on waiting in the cloud. */
+  queuePaused: z.literal(true).optional(),
+});
+
 export const operation = z.strictObject({
   opId: z.uuidv4(),
   /** The order in which the records were made. */
@@ -154,6 +170,7 @@ export const operation = z.strictObject({
     /** The conversation is this computer's again: its files are never written from the package a second time. */
     filesInstalled: z.literal(true).optional(),
   }).optional(),
+  handOver: handOver.optional(),
   /** The record a revoke takes back. */
   targetOpId: z.uuidv4().optional(),
   then: then.optional(),
@@ -173,13 +190,13 @@ const newOperation = z.strictObject({
   opId: z.uuidv4(), kind: operationKind, line, method: id, params: jsonObject,
   /** The record has files to send first: into an upload begun with `key`, or into its cloud folder. */
   upload: z.strictObject({ key: z.uuidv4().optional() }).optional(),
-  targetOpId: z.uuidv4().optional(), then: then.optional(), local: localTask.optional(),
+  targetOpId: z.uuidv4().optional(), then: then.optional(), local: localTask.optional(), handOver: handOver.optional(),
 });
 export type NewOperation = z.infer<typeof newOperation>;
 
 const step = z.strictObject({ opId: z.uuidv4(), version: z.int().positive() });
 export const operationChange = z.discriminatedUnion('event', [
-  z.strictObject({ event: z.enum(['uploadDone', 'retryUpload', 'refuse', 'moveAccepted', 'folderMissing', 'packageChanged', 'filesInstalled']) }),
+  z.strictObject({ event: z.enum(['uploadDone', 'retryUpload', 'refuse', 'moveAccepted', 'folderMissing', 'packageChanged', 'filesInstalled', 'lineLeft']) }),
   z.strictObject({ event: z.literal('uploadBlocked'), problem }),
   z.strictObject({ event: z.literal('folderChosen'), folder: id }),
   z.strictObject({ event: z.literal('conclude'), outcome }),
@@ -201,8 +218,14 @@ export const operationRequests = {
   'operations.package': z.strictObject({ opId: z.uuidv4() }),
   /** The upload row with the files of the record; null without files, and once the record is closed. */
   'operations.files': z.strictObject({ opId: z.uuidv4() }),
-  /** `offer`: the message waits here until the person decides about it. */
-  'operations.finish': step.extend({ open: z.array(newOperation).optional(), offer: z.boolean().optional() }),
+  /**
+   * `offer`: the message waits here until the person decides about it. `drafts`: so do the messages
+   * of a move to the cloud whose conversation the server took and then deleted, each as shown here.
+   */
+  'operations.finish': step.extend({
+    open: z.array(newOperation).optional(), offer: z.boolean().optional(),
+    drafts: z.array(z.strictObject({ messageId: id, opId: z.uuidv4(), task: localTask.omit({ record: true }) })).optional(),
+  }),
   'operations.offers': z.strictObject({}),
   'operations.closeOffer': z.strictObject({ opId: z.uuidv4() }),
   /** Keeps a message the person has not sent. */
@@ -290,6 +313,7 @@ export function openedOperation(value: NewOperation, position: number, completeR
   if (rest.local ? !takesBack && !MESSAGE_KINDS.includes(kind) : takesBack) {
     throw new Error(`A record of ${kind} ${rest.local ? 'keeps no message' : 'keeps the message it takes back'}`);
   }
+  if ((kind === 'toCloud') !== (rest.handOver !== undefined)) throw new Error('A move to the cloud, and no other record, names the conversation it takes along');
   if (kind === 'toCloud') {
     // The rest of its parameters comes with the package.
     z.strictObject({ conversationId: id, clientRequestId: z.uuidv4() }).parse(rest.params);
@@ -421,6 +445,7 @@ export function changedOperation(op: Operation, change: OperationChange): Operat
     case 'retryUpload': return movedOn(op, change.event, { problem: undefined });
     case 'folderChosen': return movedOn(op, change.event, { moveBack: { ...op.moveBack!, folder: change.folder } });
     case 'filesInstalled': return movedOn(op, change.event, { moveBack: { ...op.moveBack!, filesInstalled: true } });
+    case 'lineLeft': return movedOn(op, change.event, { outcome: { accepted: false, answer: {} } });
     case 'conclude': {
       const { now } = change.outcome;
       if (now && (now.dataEpoch !== op.line.dataEpoch || now.pairing.deviceId !== op.line.deviceId)) {
@@ -477,11 +502,27 @@ export function releaseOf(op: Operation, opId: string): NewOperation {
 /** The name the main process keeps the files of a record under. */
 export const filesKey = (op: Pick<Operation, 'opId' | 'upload'>) => op.upload?.key ?? op.opId;
 
+/** Whether the server took the conversation of a move to the cloud, as its answer or that of the revoke says. */
+export function handedOver(op: Operation, revoke: Operation | undefined): boolean {
+  if (op.kind !== 'toCloud') return false;
+  if (!revoke) return op.outcome?.accepted === true;
+  return (revoke.outcome?.answer as { target?: string } | undefined)?.target === 'accepted';
+}
+
+/** Whether the server may have taken the conversation of a move to the cloud, and its answer never came. */
+export const mayHaveTaken = (op: Operation, revoke: Operation | undefined): boolean =>
+  op.kind === 'toCloud' && op.askedAt !== undefined && (revoke ?? op).outcome?.now === undefined;
+
+/** Whether the server deleted the conversation, as the state it answered with says. */
+export const deletedThere = (op: Operation, revoke: Operation | undefined): boolean => (revoke ?? op).outcome?.now?.deleted === true;
+
 /** Whether the task of `op` is on the server, as its answer or that of the revoke says. */
 export function taskIsThere(op: Operation, revoke: Operation | undefined): boolean {
+  if (deletedThere(op, revoke)) return false;
+  if (op.kind === 'toCloud') return handedOver(op, revoke);
   if (op.kind !== 'createTask') return false;
   const said = (revoke ?? op).outcome;
-  if (!said?.accepted || said.now?.deleted) return false;
+  if (!said?.accepted) return false;
   if (!revoke) return true;
   const answer = said.answer as { input?: string; conversation?: string };
   return answer.input === 'committed' && answer.conversation === 'kept';
@@ -490,6 +531,8 @@ export function taskIsThere(op: Operation, revoke: Operation | undefined): boole
 /** Whether the server has no use for what the record uploaded, as its answer or that of the revoke says. */
 function uploadIsLeft(op: Operation, revoke: Operation | undefined): boolean {
   if (op.upload?.key === undefined || op.publishedAt === undefined) return false;
+  // The server that has the upload is not the one this computer is connected to.
+  if (op.kind === 'toCloud' && (revoke ?? op).outcome?.now === undefined) return false;
   if (!revoke) return op.outcome?.accepted !== true;
   const answer = revoke.outcome?.answer as { input?: string; target?: string } | undefined;
   return answer?.input !== 'committed' && answer?.target !== 'accepted';

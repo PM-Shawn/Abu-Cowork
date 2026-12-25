@@ -206,6 +206,8 @@ interface FileSessionOptions {
   name?: string;
   type?: Device['type'];
   platform?: 'darwin' | 'win32' | 'linux';
+  /** What the server says it can do. */
+  capabilities?: readonly string[];
 }
 
 /**
@@ -219,7 +221,7 @@ export function fileTransport(store: Store, options: FileSessionOptions) {
   const router = options.router ?? new MethodRouter();
   const deps: SessionDeps = {
     store, identity, events, router, registry: options.registry ?? new SessionRegistry(), idempotency: new IdempotencyCache(store),
-    versions: { serverVersion: '1', protocolVersion: 2, minClientProtocol: 2, capabilities: [] },
+    versions: { serverVersion: '1', protocolVersion: 2, minClientProtocol: 2, capabilities: options.capabilities ?? [] },
   };
   return { identity, device, events, router, ...sessionTransport(device, deps) };
 }

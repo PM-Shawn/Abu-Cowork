@@ -179,7 +179,7 @@ export class CloudConnection {
       return;
     }
     this.update({ server });
-    const settled = this.deps.onConnected && import('./handoff').then(module => module.settleOtherServers());
+    const settled = this.deps.onConnected && import('./moveToCloud').then(({ closeMovesElsewhere }) => closeMovesElsewhere());
     await Promise.all([settled, this.connect()]);
   }
 

@@ -4156,6 +4156,7 @@ const zhCN: TranslationDict = {
     ranTaskNotDeleted: '云端已经执行过这个任务，对话没有删除。',
     taskContinuedElsewhere: '这个任务已经在「{deviceName}」上继续。',
     taskRanThenDeleted: '云端执行过这个任务，之后它被删除了。',
+    handedOverThenDeleted: '对话已经在云端删除，保留在这台电脑上。',
     runHereConfirmTitle: '改用这台电脑？',
     runHereConfirmMessage: '云端不再执行这个任务，改在这台电脑执行。',
     runHereOfflineTitle: '在这台电脑运行？',

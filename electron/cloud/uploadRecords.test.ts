@@ -283,7 +283,8 @@ describe('cloud transfer records', () => {
     });
 
     it('take the place of the messages this computer gave to the cloud', () => {
-      records.pending('inputs.save', { ...place, handoffId: 'earlier', accepted: true, inputs: ['P', 'Q'].map(id => ({ id, text: `Words of ${id}`, timestamp: 1 })) });
+      records.pending('inputs.save', { ...place, inputs: ['P', 'Q'].map(id => ({ id, text: `Words of ${id}`, timestamp: 1 })) });
+      for (const id of ['P', 'Q']) decide(id, 'send');
       // The cloud is done with P.
       expect(places(receive(brought([{ id: 'Q' }, { id: 'N' }])))).toEqual([['Q', 'queued', 'never'], ['N', 'queued', 'never']]);
       const all = records.pending('inputs.list', { localConversationId: 'local', messageIds: ['P', 'Q', 'N'] }) as ReturnType<typeof receive>;
@@ -327,11 +328,12 @@ describe('cloud transfer records', () => {
     });
   });
 
-  it('retains accepted input until its saved user line arrives and ignores late receipts', () => {
+  it('retains an input the server took until its saved user line arrives, and takes it up no more after that', () => {
     const line = { serverId: 'server', deviceId: 'device', dataEpoch: 'line', conversationId: 'cloud', localConversationId: 'local' };
     const records = createUploadRecords(dataDir);
-    const receipt = { ...line, handoffId: 'move', accepted: true, inputs: [{ id: 'B', text: 'Body', timestamp: 1 }] };
+    const receipt = { ...line, inputs: [{ id: 'B', text: 'Body', timestamp: 1 }] };
     records.pending('inputs.save', receipt);
+    records.pending('inputs.decide', { ...line, messageId: 'B', decision: 'send' });
     const db = new DatabaseSync(path.join(dataDir, 'cloud-transfers.sqlite'));
     expect(records.pending('inputs.list', {})).toEqual([]);
     records.pending('inputs.save', { ...line, inputs: [], installed: ['A'] });

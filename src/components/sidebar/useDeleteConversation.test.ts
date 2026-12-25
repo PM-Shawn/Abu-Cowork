@@ -466,7 +466,7 @@ describe('useDeleteConversation and background commands', () => {
       useCloudTaskStore.setState({
         links: {}, conversations: {}, goals: {}, sends: {}, uploadRequests: {}, writeBackTurns: {}, needsFolder: {}, resultFiles: {},
       });
-      useHandoffStore.setState({ conversations: {}, moveBacks: {}, outgoing: {}, epochs: {}, sent: {}, serverConversations: {} });
+      useHandoffStore.setState({ conversations: {}, moveBacks: {}, handOvers: {}, epochs: {}, sent: {}, serverConversations: {} });
     });
 
     it('is deleted here only once the server has confirmed, and offers no undo', async () => {
@@ -612,7 +612,7 @@ describe('useDeleteConversation and background commands', () => {
       // The move was sent and its answer has not come: the server may hold the conversation already.
       useHandoffStore.setState({
         conversations: { [id]: 'uploading' },
-        outgoing: { [id]: { serverId: 'server', deviceId: 'office', requestId: 'request', queuedInputs: [], locationRevision: 0 } },
+        handOvers: { [id]: { opId: 'move', serverId: 'server', deviceId: 'office', conversationId: id, asked: true } },
       });
       let confirm: (value: unknown) => void = () => undefined;
       answerDelete = () => new Promise((resolve) => { confirm = resolve; });
@@ -635,7 +635,7 @@ describe('useDeleteConversation and background commands', () => {
       const id = useChatStore.getState().createConversation();
       useHandoffStore.setState({
         conversations: { [id]: 'uploading' },
-        outgoing: { [id]: { serverId: 'server', deviceId: 'office', requestId: 'request', queuedInputs: [], locationRevision: 0 } },
+        handOvers: { [id]: { opId: 'move', serverId: 'server', deviceId: 'office', conversationId: id, asked: true } },
       });
       status = 'offline';
       const { result } = renderDeletion();

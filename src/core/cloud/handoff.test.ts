@@ -1,11 +1,8 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
-import { act, cleanup, fireEvent, render, renderHook, screen, within } from '@testing-library/react';
-import QueuedMessagesStrip from '@/components/chat/QueuedMessagesStrip';
+import { act, cleanup, fireEvent, renderHook, screen, within } from '@testing-library/react';
 import { pendingDatabase } from '@/test/pendingDatabase';
-import { decideQueuedInput, savePausedInputs } from './opRunner';
-import * as runtime from './cloudTaskRuntime';
 import { createElement, type ReactNode } from 'react';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import { NO_CONVERSATION_ROW_FOCUS } from '@/components/sidebar/conversationRowFocus';
@@ -13,20 +10,15 @@ import { useDeleteConversation } from '@/components/sidebar/useDeleteConversatio
 import { useChatStore } from '@/stores/chatStore';
 import { useToastStore } from '@/stores/toastStore';
 import { getI18n } from '@/i18n';
-import * as approvals from '@/core/agent/ports/approvalBridge';
-import * as permissions from '@/core/agent/permissionBridge';
-import {
-  clearInputQueue, dequeueNextUserInput, drainQueuedInputs, enqueueUserInput, getQueuedInputs, isUserInputQueuePaused, removeQueuedInput, restoreDequeuedUserInput, resumeUserInputQueue, setQueueReadOnly,
-} from '@/core/agent/userInputQueue';
+import { drainQueuedInputs } from '@/core/agent/userInputQueue';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { CloudDisconnectedError, CloudRpcError } from './client';
 import { cloudConnection } from './connection';
 import { deleteCloudConversation } from './conversationDeletion';
-import { trackLocalDispatch } from './localDispatchHandoff';
 import { sendCloudTaskFromConversation, startCloudTaskWatch } from './cloudTaskRuntime';
 import {
-  cancelHandoff, followConversationLines, getHandoffDeviceConnectors, handoffToCloud, refreshCloudCopy,
-  resumePendingHandoffs, joinServerConversation, showServerConversation, useHandoffStore,
+  followConversationLines, getHandoffDeviceConnectors, refreshCloudCopy, resumePendingHandoffs,
+joinServerConversation, showServerConversation, useHandoffStore,
 } from './handoff';
 import { isConnectionLoss } from './bridge';
 import { forgetServerConversations, showServerConversations } from './serverConversations';
@@ -35,7 +27,7 @@ import { uploadRecordAnswers } from '@/test/uploadRecordAnswers';
 import readyFixture from '../../../protocol/fixtures/v1/handoff.ready.event.json';
 
 const env = vi.hoisted(() => ({
-  call: vi.fn(), request: vi.fn(), findRunSessionForConversation: vi.fn(), updateIndexEntry: vi.fn(), atomicWriteText: vi.fn(),
+  call: vi.fn(), updateIndexEntry: vi.fn(), atomicWriteText: vi.fn(),
   dispatch: vi.fn(), status: 'connected', serverId: 'server', dataEpoch: 'epoch-1', revision: 1,
   readConversationFiles: vi.fn(),
   mirrorReclaimedConversation: vi.fn(async () => {}),
@@ -63,9 +55,9 @@ vi.mock('./connection', () => ({ cloudConnection: {
   }),
 } }));
 vi.mock('@/core/agent/agentLoopRunner', () => ({
-  findHandoffRunSessions: () => [env.findRunSessionForConversation()].filter(Boolean), runAgentLoopDispatched: env.dispatch,
+  findHandoffRunSessions: () => [], runAgentLoopDispatched: env.dispatch,
 }));
-vi.mock('@/core/sidecar/sidecarManager', () => ({ request: env.request }));
+vi.mock('@/core/sidecar/sidecarManager', () => ({ request: vi.fn() }));
 vi.mock('@/core/session/conversationStorage', async importOriginal => ({
   ...await importOriginal<typeof import('@/core/session/conversationStorage')>(),
   flushIndex: async () => {}, flushWrites: async () => {}, flushStreamSnapshots: async () => {},
@@ -102,7 +94,7 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(readyFixture.params.payload.package.files['index.json'].entries['conversation-1'].updatedAt);
   drainQueuedInputs('notes');
-  useHandoffStore.setState({ conversations: {}, moveBacks: {}, outgoing: {}, epochs: {}, sent: {}, serverConversations: {}, writableOn: {} });
+  useHandoffStore.setState({ conversations: {}, moveBacks: {}, handOvers: {}, epochs: {}, sent: {}, serverConversations: {}, writableOn: {} });
   useCloudTaskStore.setState({ links: {}, writeBackTurns: {}, uploadRequests: {}, conversations: {}, sends: {}, followUps: {}, needsFolder: {}, resultFiles: {} });
   env.readConversationFiles.mockResolvedValue(packetFiles());
   env.loadIndex.mockResolvedValue({ version: 1, entries: { notes: env.meta } });
@@ -168,158 +160,6 @@ function installWriteBackHost(
     'writeBack.place': (request) => ({ placed: true, path: request.path }),
   });
 }
-
-it('keeps the folder it sent as the one the results come back to', async () => {
-  const meta = { ...env.meta, workspacePath: NOTES_FOLDER };
-  env.loadIndex.mockResolvedValue({ version: 1, entries: { notes: meta } });
-  useChatStore.setState({ conversationIndex: { notes: meta } });
-  const record = {
-    kind: 'upload', clientRequestId: 'upload-1', serverId: 'server', handoffConversationId: 'notes',
-    scan: { root: NOTES_FOLDER, totalBytes: 0, files: [], excluded: [] },
-    task: { message: 'Continue the conversation.', permissionMode: 'standard', model: { providerId: 'p', modelId: 'm' } },
-    commitRequestId: 'commit-1', createRequestId: 'create-1', putRequestIds: {}, uploadId: null, confirmed: [], state: 'uploading',
-  };
-  const host = installHost({
-    'upload.list': () => [record],
-    'upload.update': (request) => ({ ...record, ...(request.patch as object) }),
-    'upload.created': () => null,
-  });
-  env.call.mockImplementation(async (method: string) => {
-    if (method === 'conversations.list') return { items: [], deletedIds: [], deletedCursor: 0 };
-    if (method === 'uploads.begin') return { uploadId: 'upload-on-server', missing: [] };
-    if (method === 'handoff.readCopy') return { data: Buffer.from(JSON.stringify(packetFiles())).toString('base64'), nextOffset: null };
-    return { ok: true };
-  });
-  await handoffToCloud('notes');
-  expect(env.call).toHaveBeenCalledWith('handoff.toCloud', expect.objectContaining({ uploadId: 'upload-on-server' }));
-  expect(host).toHaveBeenCalledWith('upload.created', { serverId: 'server', clientRequestId: 'upload-1', conversationId: 'notes' });
-  expect(host.mock.calls.map(([action]) => action)).not.toContain('upload.forget');
-});
-
-it('keeps the folder it sent as the one the results come back to when the transfer is settled as accepted after its answer was lost', async () => {
-  const meta = { ...env.meta, workspacePath: NOTES_FOLDER };
-  env.loadIndex.mockResolvedValue({ version: 1, entries: { notes: meta } });
-  useChatStore.setState({ conversationIndex: { notes: meta } });
-  const record = {
-    kind: 'upload', clientRequestId: 'upload-1', serverId: 'server', handoffConversationId: 'notes',
-    scan: { root: NOTES_FOLDER, totalBytes: 0, files: [], excluded: [] },
-    task: { message: 'Continue the conversation.', permissionMode: 'standard', model: { providerId: 'p', modelId: 'm' } },
-    commitRequestId: 'commit-1', createRequestId: 'create-1', putRequestIds: {}, uploadId: null, confirmed: [], state: 'uploading',
-  };
-  let records = [record];
-  const host = installHost({
-    'upload.list': () => records,
-    'upload.update': (request) => ({ ...record, ...(request.patch as object) }),
-    'upload.created': () => { records = []; return null; },
-  });
-  env.call.mockImplementation(async (method: string) => {
-    if (method === 'conversations.list') return { items: [], deletedIds: [], deletedCursor: 0 };
-    if (method === 'uploads.begin') return { uploadId: 'upload-on-server', missing: [] };
-    if (method === 'handoff.toCloud') throw new Error('Transport closed');
-    return { ok: true };
-  });
-  await expect(handoffToCloud('notes')).rejects.toThrow('Transport closed');
-  expect(useHandoffStore.getState().outgoing.notes).toMatchObject({ uploadRequestId: 'upload-1' });
-  expect(host).not.toHaveBeenCalledWith('upload.created', expect.anything());
-
-  env.call.mockImplementation(async (method: string) => {
-    if (method === 'handoff.settle') return { state: 'accepted' };
-    if (method === 'conversations.list') return { items: [{ id: 'notes', location: 'cloud', locationCurrent: true }], deletedIds: [], deletedCursor: 0 };
-    return { items: [], nextAfter: null };
-  });
-  await resumePendingHandoffs();
-
-  expect(host).toHaveBeenCalledWith('upload.created', { serverId: 'server', clientRequestId: 'upload-1', conversationId: 'notes' });
-  expect(useHandoffStore.getState().outgoing).toEqual({});
-  expect(useHandoffStore.getState().sent.notes).toMatchObject({ requestId: expect.any(String) });
-});
-
-it('refuses 交给云端继续 for a conversation already in the cloud or gone, and leaves where it is as it was', async () => {
-  const sent = { serverId: 'server', deviceId: 'office', requestId: 'r1', queuedInputs: [], messageCount: 1 };
-  useChatStore.setState({ conversationIndex: { notes: { ...env.meta, readOnly: true } } });
-  useHandoffStore.setState({ conversations: { notes: 'cloud' }, sent: { notes: sent } });
-  const phases: unknown[] = [];
-  const stop = useHandoffStore.subscribe((store) => phases.push(store.conversations.notes));
-
-  await expect(handoffToCloud('notes')).rejects.toThrow('This conversation is unavailable for handoff');
-  useChatStore.setState({ conversationIndex: {} });
-  await expect(handoffToCloud('notes')).rejects.toThrow('This conversation is unavailable for handoff');
-  stop();
-  expect(phases).toEqual([]);
-  expect(useHandoffStore.getState().conversations.notes).toBe('cloud');
-  expect(env.call).not.toHaveBeenCalled();
-  // No move is left claimed: once the conversation is on this computer again it moves as before.
-  useChatStore.setState({ conversationIndex: { notes: env.meta } });
-  useHandoffStore.setState({ conversations: { notes: 'device' }, sent: {} });
-  await handoffToCloud('notes');
-  expect(env.call).toHaveBeenCalledWith('handoff.toCloud', expect.objectContaining({ conversationId: 'notes' }));
-  expect(useHandoffStore.getState().conversations.notes).toBe('cloud');
-});
-
-it('forgets the folder upload of a move to the cloud that stopped or that the server refused, so no task is made of it later', async () => {
-  const meta = { ...env.meta, workspacePath: NOTES_FOLDER };
-  env.loadIndex.mockResolvedValue({ version: 1, entries: { notes: meta } });
-  useChatStore.setState({ conversationIndex: { notes: meta } });
-  const record = {
-    kind: 'upload', clientRequestId: 'upload-1', serverId: 'server', handoffConversationId: 'notes',
-    scan: { root: NOTES_FOLDER, totalBytes: 1, files: [{ path: 'a.txt', localPath: 'a.txt', kind: 'file', size: 1, sha256: 'a'.repeat(64), mtime: 1, executable: false, chunks: ['a'.repeat(64)] }], excluded: [] },
-    task: { message: 'Continue the conversation.', permissionMode: 'standard', model: { providerId: 'p', modelId: 'm' } },
-    commitRequestId: 'commit-1', createRequestId: 'create-1', putRequestIds: {}, uploadId: null, confirmed: [], state: 'uploading',
-  };
-  const host = installHost({
-    'upload.list': () => [],
-    'upload.prepare': () => record,
-    'upload.update': (request) => ({ ...record, ...(request.patch as object) }),
-    'upload.forget': () => null,
-  });
-
-  // The connection drops in the middle of the upload.
-  env.call.mockImplementation(async (method: string) => {
-    if (method === 'conversations.list') return { items: [] };
-    if (method === 'uploads.begin') return { uploadId: 'upload-on-server', missing: ['a'.repeat(64)] };
-    if (method === 'uploads.put') throw new Error('The connection closed');
-    return { ok: true };
-  });
-  await expect(handoffToCloud('notes')).rejects.toThrow('The connection closed');
-  expect(host).toHaveBeenCalledWith('upload.forget', { serverId: 'server', clientRequestId: 'upload-1' });
-  expect(useHandoffStore.getState().conversations.notes).toBe('device');
-
-  // The server refuses the move once the folder is there.
-  host.mockClear();
-  env.call.mockImplementation(async (method: string) => {
-    if (method === 'conversations.list') return { items: [] };
-    if (method === 'uploads.begin') return { uploadId: 'upload-on-server', missing: [] };
-    if (method === 'handoff.toCloud') throw new CloudRpcError(-32_000, 'refused');
-    return { ok: true };
-  });
-  await expect(handoffToCloud('notes')).rejects.toThrow('refused');
-  expect(host).toHaveBeenCalledWith('upload.forget', { serverId: 'server', clientRequestId: 'upload-1' });
-  expect(useHandoffStore.getState().conversations.notes).toBe('device');
-});
-
-it('leaves an input stopped on another server where it is when the conversation moves to the cloud', async () => {
-  const cloudOrigin = { serverId: 'previous', deviceId: 'office', dataEpoch: 'epoch-1', conversationId: 'notes' };
-  installHost({});
-  await savePausedInputs('notes', cloudOrigin, [{ id: 'B', text: 'private body', timestamp: 1 }], 'stop');
-  const page = render(createElement(QueuedMessagesStrip, { conversationId: 'notes' }), { wrapper: DesignSystemProvider });
-  act(() => resumeUserInputQueue('notes'));
-  expect(dequeueNextUserInput('notes')).toBeUndefined();
-  expect(screen.queryByText('private body')).toBeTruthy();
-  const result = packetFiles();
-  env.call.mockImplementation(async method => {
-    if (method === 'conversations.list') return { items: [], deletedIds: [], deletedCursor: 0 };
-    if (method === 'handoff.readCopy') return { data: Buffer.from(JSON.stringify(result)).toString('base64'), nextOffset: null };
-    return { ok: true };
-  });
-  useChatStore.setState({ conversationIndex: { notes: env.meta } });
-  await act(async () => handoffToCloud('notes'));
-  const transfer = env.call.mock.calls.find(([method]) => method === 'handoff.toCloud')!;
-  expect(transfer).toBeDefined();
-  expect(JSON.stringify(transfer)).not.toContain('private body');
-  await act(async () => fireEvent.click(screen.getByRole('button', { name: getI18n().queueStrip.cancel })));
-  expect(getQueuedInputs('notes')).toEqual([]);
-  page.unmount();
-});
 
 it('keeps a new cloud task as a conversation in the cloud', async () => {
   const cloudId = 'cloud-9';
@@ -441,35 +281,6 @@ it('deletes the read-only copy of a conversation it sent to the cloud once the s
   expect(useHandoffStore.getState().serverConversations).toEqual({});
 });
 
-it('deletes the read-only copy of a conversation whose move to the cloud got no answer here and that another computer deleted there', async () => {
-  const entries = { moved: { ...env.meta, id: 'moved', readOnly: true } };
-  env.loadIndex.mockResolvedValue({ version: 1, entries });
-  useChatStore.setState({ conversationIndex: entries });
-  useHandoffStore.setState({ outgoing: { moved: { serverId: 'server', deviceId: 'office', requestId: 'request', queuedInputs: [], locationRevision: 0 } } });
-  // The server took the move, then another computer deleted the conversation in the cloud.
-  env.call.mockImplementation(async (method: string) => {
-    if (method === 'handoff.settle') return { state: 'abandoned' };
-    if (method === 'conversations.list') return { items: [], deletedIds: ['moved'], deletedCursor: 1 };
-    if (method === 'handoff.pending') return { items: [], nextAfter: null };
-    return { ok: true };
-  });
-  const stops: unknown[] = [];
-  vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
-    if (cmd === 'background_command_stop_conversation') stops.push(args);
-    return null;
-  });
-  try {
-    await resumePendingHandoffs();
-
-    expect(stops).toEqual([{ conversationId: 'moved' }]);
-    expect(env.deleteConversationFiles).toHaveBeenCalledWith('moved', { strict: true });
-    expect(useChatStore.getState().conversationIndex).toEqual({});
-    expect(useHandoffStore.getState().outgoing).toEqual({});
-  } finally {
-    vi.mocked(invoke).mockReset();
-  }
-});
-
 it('deletes the read-only copy of a conversation deleted in the cloud that only the index on disk lists', async () => {
   const sent = { serverId: 'server', deviceId: 'office', requestId: 'request', queuedInputs: [], messageCount: 1 };
   env.loadIndex.mockResolvedValue({ version: 1, entries: { moved: { ...env.meta, id: 'moved', readOnly: true } } });
@@ -583,14 +394,6 @@ it('leaves the read-only copy of a conversation the server lists as deleted to t
   expect(useHandoffStore.getState().sent).toEqual({ moved: sent });
   afterwards.resolve();
   await expect(outcome).resolves.toBe('deleted');
-});
-
-it('leaves an oversized conversation writable without sending the request', async () => {
-  env.readConversationFiles.mockResolvedValueOnce({ ...packetFiles(), 'messages.jsonl': '本'.repeat(6 * 1024 * 1024) });
-  await expect(handoffToCloud('notes')).rejects.toMatchObject({ name: 'MoveRefusedError', reason: 'tooLarge' });
-  expect(env.call).not.toHaveBeenCalledWith('handoff.toCloud', expect.anything());
-  expect(env.updateIndexEntry).not.toHaveBeenCalled();
-  expect(useHandoffStore.getState().conversations.notes).toBe('device');
 });
 
 it('restarts an expired cloud copy at offset zero', async () => {
@@ -1222,304 +1025,6 @@ describe('the conversations the server started, as each connection shows them', 
   });
 });
 
-it('restores local writing and queued messages after an explicit rejection', async () => {
-  enqueueUserInput('notes', 'Check the numbers');
-  env.call.mockResolvedValueOnce({ items: [] }).mockRejectedValueOnce(new CloudRpcError(-32602, 'Rejected'));
-  await expect(handoffToCloud('notes')).rejects.toThrow('Rejected');
-  expect(env.updateIndexEntry).toHaveBeenLastCalledWith(expect.objectContaining({ readOnly: false }));
-  expect(useHandoffStore.getState().conversations.notes).toBe('device');
-  expect(getQueuedInputs('notes').map(item => item.text)).toEqual(['Check the numbers']);
-});
-
-it.each(['accepted', 'rejected', 'abandoned'])('settles the original outgoing request after restart (%s)', async outcome => {
-  enqueueUserInput('notes', 'Check the numbers');
-  enqueueUserInput('notes', 'Write the report');
-  const sent = getQueuedInputs('notes').map(({ id, text, timestamp }) => ({ id, text, timestamp }));
-  env.call.mockResolvedValueOnce({ items: [] }).mockRejectedValueOnce(new Error('Transport closed'));
-  await expect(handoffToCloud('notes')).rejects.toThrow('Transport closed');
-  expect(useChatStore.getState().conversationIndex.notes.readOnly).toBe(true);
-  const requestId = env.call.mock.calls.find(([method]) => method === 'handoff.toCloud')![1].clientRequestId;
-  const saved = localStorage.getItem('abu-cloud-handoff')!;
-  expect(JSON.parse(saved).state.outgoing.notes).toMatchObject({ requestId, queuedInputs: sent, locationRevision: 0 });
-  clearInputQueue('notes');
-  useHandoffStore.setState({ outgoing: {}, conversations: {} });
-  localStorage.setItem('abu-cloud-handoff', saved);
-  await useHandoffStore.persist.rehydrate();
-  expect(useHandoffStore.getState().outgoing.notes).toMatchObject({ requestId, queuedInputs: sent });
-  env.loadIndex.mockImplementation(async () => ({ version: 1, entries: useChatStore.getState().conversationIndex }));
-  // The server shows an accepted transfer in the cloud, and any other on this computer.
-  const place = outcome === 'accepted' ? { location: 'cloud' } : { location: 'device', deviceId: 'office' };
-  env.call.mockImplementation(async method => {
-    if (method === 'handoff.settle') return { state: outcome };
-    if (method === 'conversations.list') return { items: [{ id: 'notes', ...place, locationCurrent: true }], deletedIds: [], deletedCursor: 0 };
-    return { items: [], nextAfter: null };
-  });
-  await resumePendingHandoffs();
-  expect(useHandoffStore.getState().outgoing.notes).toBeUndefined();
-  expect(env.call).toHaveBeenCalledWith('handoff.settle', { conversationId: 'notes', locationRevision: 0, requestId });
-  expect(env.call).not.toHaveBeenCalledWith('handoff.reclaim', expect.anything());
-  expect(useChatStore.getState().conversationIndex.notes.readOnly).toBe(outcome === 'accepted');
-  expect(getQueuedInputs('notes')).toMatchObject(outcome === 'accepted' ? [] : sent);
-  clearInputQueue('notes');
-  await runtime.restorePendingInputs();
-  expect(getQueuedInputs('notes')).toMatchObject(outcome === 'accepted' ? [] : sent);
-});
-
-describe('moves recorded under another pairing', () => {
-  /** A transfer to the cloud that got no answer, left with its queued inputs; returns its request id and inputs. */
-  async function unansweredTransfer() {
-    enqueueUserInput('notes', 'Check the numbers');
-    const queued = getQueuedInputs('notes').map(({ id, text, timestamp }) => ({ id, text, timestamp }));
-    env.call.mockResolvedValueOnce({ items: [] }).mockRejectedValueOnce(new Error('Transport closed'));
-    await expect(handoffToCloud('notes')).rejects.toThrow('Transport closed');
-    env.loadIndex.mockImplementation(async () => ({ version: 1, entries: useChatStore.getState().conversationIndex }));
-    return { requestId: useHandoffStore.getState().outgoing.notes.requestId, queued };
-  }
-
-  it.each(['rejected', 'abandoned'] as const)('writes here again, with its queued inputs, a transfer of an earlier pairing that the server says did not happen (%s)', async outcome => {
-    const { requestId, queued } = await unansweredTransfer();
-    // The app restarted, which empties the queue it keeps in memory.
-    clearInputQueue('notes');
-    setQueueReadOnly('notes');
-    // The computer was paired with the same server again, under a new device id.
-    useHandoffStore.setState(({ outgoing }) => ({ outgoing: { notes: { ...outgoing.notes, deviceId: 'removed' } } }));
-    env.call.mockImplementation(async method => {
-      if (method === 'handoff.settle') return { state: outcome };
-      if (method === 'conversations.list') return { items: [], deletedIds: [], deletedCursor: 0 };
-      return { items: [], nextAfter: null };
-    });
-
-    await resumePendingHandoffs();
-
-    expect(env.call).toHaveBeenCalledWith('handoff.settle', { conversationId: 'notes', locationRevision: 0, requestId });
-    expect(useHandoffStore.getState().outgoing).toEqual({});
-    expect(useHandoffStore.getState().sent).toEqual({});
-    expect(useChatStore.getState().conversationIndex.notes.readOnly).toBe(false);
-    expect(useHandoffStore.getState().conversations.notes).toBe('device');
-    expect(getQueuedInputs('notes').map(({ id, text, timestamp }) => ({ id, text, timestamp }))).toEqual(queued);
-    expect(() => enqueueUserInput('notes', 'One more')).not.toThrow();
-  });
-
-  it('writes here again a transfer the server says did not happen while the read of the moves under way fails', async () => {
-    // The transfer of `notes` waits for the list, which shows the conversation on this computer.
-    const { queued } = await unansweredTransfer();
-    env.call.mockImplementation(async method => {
-      if (method === 'handoff.settle') return { state: 'abandoned' };
-      // The server keeps the connection and never answers: the read ends at the request timeout.
-      if (method === 'handoff.pending') throw new Error('Request timed out');
-      if (method === 'conversations.list') {
-        return { items: [{ id: 'notes', location: 'device', deviceId: 'office', locationCurrent: true }], deletedIds: [], deletedCursor: 0 };
-      }
-      return { items: [], nextAfter: null };
-    });
-
-    await expect(resumePendingHandoffs()).rejects.toThrow('Request timed out');
-
-    expect(useHandoffStore.getState().outgoing).toEqual({});
-    expect(useChatStore.getState().conversationIndex.notes.readOnly).toBe(false);
-    expect(getQueuedInputs('notes').map(({ id, text, timestamp }) => ({ id, text, timestamp }))).toEqual(queued);
-  });
-
-  it('keeps in the cloud, under the current pairing, a transfer of an earlier pairing that the server says took place', async () => {
-    const { requestId } = await unansweredTransfer();
-    useHandoffStore.setState(({ outgoing }) => ({ outgoing: { notes: { ...outgoing.notes, deviceId: 'removed' } } }));
-    env.call.mockImplementation(async method => {
-      if (method === 'handoff.settle') return { state: 'accepted' };
-      if (method === 'conversations.list') return { items: [{ id: 'notes', location: 'cloud', locationCurrent: true }], deletedIds: [], deletedCursor: 0 };
-      return { items: [], nextAfter: null };
-    });
-
-    await resumePendingHandoffs();
-
-    expect(useHandoffStore.getState().outgoing).toEqual({});
-    expect(useHandoffStore.getState().sent.notes).toMatchObject({ serverId: 'server', deviceId: 'office', requestId });
-    expect(useChatStore.getState().conversationIndex.notes.readOnly).toBe(true);
-    expect(getQueuedInputs('notes')).toEqual([]);
-  });
-
-  it('keeps the original device of a legacy transfer through settlement and a later reclaim', async () => {
-    const { requestId, queued } = await unansweredTransfer();
-    useHandoffStore.setState({ outgoing: { notes: {
-      requestId, serverId: 'server', deviceId: 'removed', locationRevision: 0, queuedInputs: queued,
-    } } });
-    let inCloud = true;
-    env.call.mockImplementation(async method => {
-      if (method === 'handoff.settle') return { state: 'accepted' };
-      if (method === 'conversations.list') return {
-        items: inCloud ? [{ id: 'notes', location: 'cloud', locationCurrent: true }] : [], deletedIds: [], deletedCursor: 0,
-      };
-      return { items: [], nextAfter: null };
-    });
-    await resumePendingHandoffs();
-    expect(useHandoffStore.getState().sent.notes.deviceId).toBe('office');
-    inCloud = false;
-    env.dataEpoch = 'restored';
-    await resumePendingHandoffs();
-    database!.restart();
-    clearInputQueue('notes');
-    await runtime.restorePendingInputs();
-    const [kept] = getQueuedInputs('notes');
-    expect.soft(kept.cloudOrigin).toEqual({ serverId: 'server', deviceId: 'removed', dataEpoch: '', conversationId: 'notes' });
-    resumeUserInputQueue('notes');
-    expect(dequeueNextUserInput('notes')).toBeUndefined();
-    await decideQueuedInput('notes', kept, 'drop');
-    database!.restart();
-    await runtime.restorePendingInputs();
-    expect(getQueuedInputs('notes')).toEqual([]);
-  });
-
-  it('writes here again, without asking any server, a transfer to a server this computer is no longer paired with', async () => {
-    const { queued } = await unansweredTransfer();
-    useChatStore.setState({ conversations: { notes: { ...env.meta, readOnly: true, status: 'running',
-      messages: [{ id: 'unsaved', role: 'assistant', content: 'Partial', timestamp: 5 }] } } });
-    clearInputQueue('notes');
-    setQueueReadOnly('notes');
-    env.serverId = 'server-2';
-    env.status = 'offline';
-    env.call.mockClear();
-
-    await resumePendingHandoffs();
-
-    expect(env.call).not.toHaveBeenCalled();
-    expect(useHandoffStore.getState().outgoing).toEqual({});
-    expect(useChatStore.getState().conversations.notes).toMatchObject({ status: 'idle', messages: [JSON.parse(packetFiles()['messages.jsonl'])] });
-    expect(useChatStore.getState().conversationIndex.notes.readOnly).toBe(false);
-    expect(useHandoffStore.getState().conversations.notes).toBe('device');
-    expect(getQueuedInputs('notes').map(({ id, text, timestamp }) => ({ id, text, timestamp }))).toEqual(queued);
-  });
-
-  it('deletes the copy of a transfer of an earlier pairing that the server did not take and another device deleted', async () => {
-    await unansweredTransfer();
-    useHandoffStore.setState(({ outgoing }) => ({ outgoing: { notes: { ...outgoing.notes, deviceId: 'removed' } } }));
-    // A receipt kept under the earlier device id is unknown to the new one, and the deleted conversation has no place.
-    env.call.mockImplementation(async method => {
-      if (method === 'handoff.settle') return { state: 'abandoned' };
-      if (method === 'conversations.list') return { items: [], deletedIds: ['notes'], deletedCursor: 1 };
-      if (method === 'handoff.pending') return { items: [], nextAfter: null };
-      return { ok: true };
-    });
-    const stops: unknown[] = [];
-    vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
-      if (cmd === 'background_command_stop_conversation') stops.push(args);
-      return null;
-    });
-    try {
-      await resumePendingHandoffs();
-
-      expect(stops).toEqual([{ conversationId: 'notes' }]);
-      expect(env.deleteConversationFiles).toHaveBeenCalledWith('notes', { strict: true });
-      expect(useChatStore.getState().conversationIndex.notes).toBeUndefined();
-      expect(useHandoffStore.getState().outgoing).toEqual({});
-    } finally {
-      vi.mocked(invoke).mockReset();
-    }
-  });
-});
-
-it('locks additions and withdrawals while saving the outgoing snapshot', async () => {
-  enqueueUserInput('notes', 'First');
-  const [first] = getQueuedInputs('notes');
-  env.updateIndexEntry.mockImplementationOnce(async () => {
-    expect(useChatStore.getState().conversationIndex.notes.readOnly).toBe(true);
-    expect(() => removeQueuedInput('notes', first.id)).toThrow();
-    expect(() => enqueueUserInput('notes', 'Second')).toThrow();
-    enqueueUserInput('notes', 'Local system event', true);
-  });
-  await handoffToCloud('notes');
-  expect(getQueuedInputs('notes')).toMatchObject([{ text: 'Local system event' }]);
-});
-
-it('keeps the snapshot on this computer when pairing changes before sending', async () => {
-  enqueueUserInput('notes', 'Check the numbers');
-  env.readConversationFiles.mockImplementationOnce(async () => { env.serverId = 'other'; return packetFiles(); });
-  await expect(handoffToCloud('notes')).rejects.toThrow('The paired server changed');
-  expect(env.call).not.toHaveBeenCalledWith('handoff.toCloud', expect.anything());
-  expect(getQueuedInputs('notes')).toMatchObject([{ text: 'Check the numbers' }]);
-});
-
-it('keeps stopped messages paused when moving to the cloud', async () => {
-  const input = { id: 'paused', text: 'Later', timestamp: 1 };
-  restoreDequeuedUserInput('notes', input);
-  await handoffToCloud('notes');
-  expect(getQueuedInputs('notes')).toMatchObject([input]);
-  expect(isUserInputQueuePaused('notes')).toBe(true);
-  expect(env.call.mock.calls.find(([method]) => method === 'handoff.toCloud')![1].package.queuedInputs).toBeUndefined();
-  clearInputQueue('notes');
-  await runtime.restorePendingInputs();
-  expect(getQueuedInputs('notes')).toMatchObject([{ ...input,
-    cloudOrigin: { serverId: 'server', deviceId: 'office', dataEpoch: 'epoch-1', conversationId: 'notes' } }]);
-  expect(isUserInputQueuePaused('notes')).toBe(true);
-});
-
-it('remembers a transferred input confirmed in the ledger even when a later restore omits that line', async () => {
-  database = pendingDatabase();
-  enqueueUserInput('notes', 'Already done');
-  const [message] = getQueuedInputs('notes');
-  const files = packetFiles();
-  files['messages.jsonl'] += JSON.stringify({ id: message.id, role: 'user', content: message.text, timestamp: message.timestamp }) + '\n';
-  env.loadIndex.mockImplementation(async () => ({ version: 1, entries: useChatStore.getState().conversationIndex }));
-  env.call.mockImplementation(async method => {
-    if (method === 'handoff.readCopy') return { data: Buffer.from(JSON.stringify(files)).toString('base64'), nextOffset: null };
-    if (method === 'handoff.toCloud') return { ok: true };
-    return { items: [], nextAfter: null, deletedIds: [], deletedCursor: 0 };
-  });
-  await handoffToCloud('notes');
-  expect(env.call).toHaveBeenCalledWith('handoff.readCopy', expect.anything());
-  expect(getQueuedInputs('notes')).toEqual([]);
-  env.dataEpoch = 'restored';
-  database.restart();
-  await resumePendingHandoffs();
-  database.restart();
-  clearInputQueue('notes');
-  await runtime.restorePendingInputs();
-  expect(getQueuedInputs('notes')).toEqual([]);
-  expect(database.dispatch('inputs.list', { localConversationId: 'notes', messageIds: [message.id] }))
-    .toMatchObject([{ dataEpoch: 'epoch-1', state: 'ended' }]);
-});
-
-it('transfers local follow-ups in order and clears them on confirmation', async () => {
-  enqueueUserInput('notes', 'Check the numbers');
-  enqueueUserInput('notes', 'Update the chart');
-  await handoffToCloud('notes');
-  expect(env.call).toHaveBeenCalledWith('handoff.toCloud', expect.objectContaining({ package: expect.objectContaining({
-    queuedInputs: [expect.objectContaining({ text: 'Check the numbers' }), expect.objectContaining({ text: 'Update the chart' })],
-  }) }));
-  expect(getQueuedInputs('notes')).toEqual([]);
-});
-
-it('accepts exactly 16 MiB with the request ID that will be sent', async () => {
-  const files = { ...packetFiles(), 'messages.jsonl': '' };
-  env.readConversationFiles.mockResolvedValue(files);
-  await handoffToCloud('notes');
-  const [, params] = env.call.mock.calls.find(([method]) => method === 'handoff.toCloud')!;
-  const bytes = Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id: 9, method: 'handoff.toCloud', dataEpoch: env.dataEpoch, params }) + '\n');
-  files['messages.jsonl'] = 'x'.repeat(16 * 1024 ** 2 - bytes);
-  useChatStore.setState({ conversationIndex: { notes: env.meta } });
-  await handoffToCloud('notes');
-  files['messages.jsonl'] += 'x';
-  useChatStore.setState({ conversationIndex: { notes: env.meta } });
-  await expect(handoffToCloud('notes')).rejects.toMatchObject({ name: 'MoveRefusedError', reason: 'tooLarge' });
-});
-
-it('keeps a queued team confirmation and its local authorization on this computer', async () => {
-  enqueueUserInput('notes', 'Continue the team task', false, 'confirmation-1', true);
-  await expect(handoffToCloud('notes')).rejects.toMatchObject({ name: 'MoveRefusedError', reason: 'queuedDeviceInput' });
-  expect(env.call).not.toHaveBeenCalledWith('handoff.toCloud', expect.anything());
-  expect(getQueuedInputs('notes')).toMatchObject([{ text: 'Continue the team task', teamConfirmationRetryId: 'confirmation-1', continuesTeamTask: true }]);
-});
-
-it('keeps a queued image edit and its captured source on this computer', async () => {
-  enqueueUserInput('notes', 'Change the title', false, undefined, undefined, {
-    schemaVersion: 1, id: 'edit', messageId: 'm', scope: 'local', conversationId: 'notes', sourceArtifactId: 'image',
-    sourceCaptureId: 'capture', sourceDigest: 'a'.repeat(64), prompt: 'Change the title', comments: [], markup: [], region: [],
-    attachmentRefs: [{ kind: 'source', fileRef: { originalPath: '/source.png', captureId: 'capture', contentDigest: 'a'.repeat(64) },
-      mimeType: 'image/png', width: 100, height: 100, byteLength: 100 }], backendId: 'images', capabilityVersion: '1',
-  });
-  await expect(handoffToCloud('notes')).rejects.toMatchObject({ name: 'MoveRefusedError', reason: 'queuedDeviceInput' });
-  expect(env.call).not.toHaveBeenCalledWith('handoff.toCloud', expect.anything());
-  expect(getQueuedInputs('notes')).toMatchObject([{ imageEditRequest: { id: 'edit', sourceCaptureId: 'capture' } }]);
-});
-
 it('lists device-only connectors used by the conversation before handoff', async () => {
   useChatStore.setState({ conversations: { notes: { ...env.meta, status: 'idle', messages: [
     { id: 'first', role: 'assistant', content: '', timestamp: 1, toolCalls: [
@@ -1527,83 +1032,4 @@ it('lists device-only connectors used by the conversation before handoff', async
     ] },
   ] } } });
   expect(await getHandoffDeviceConnectors('notes')).toEqual([{ id: 'local', name: 'office' }]);
-});
-
-it('withdraws a file permission that opens after the boundary request', async () => {
-  const watching = Promise.withResolvers<void>();
-  const finished = Promise.withResolvers<void>();
-  const controller = new AbortController();
-  trackLocalDispatch('notes', finished.promise)!();
-  const subscribe = permissions.subscribeUserQuestion;
-  using observer = vi.spyOn(permissions, 'subscribeUserQuestion').mockImplementation(callback => {
-    const stop = subscribe(callback);
-    watching.resolve();
-    return stop;
-  });
-  env.findRunSessionForConversation.mockReturnValue({ runId: 'active', shellAbortController: controller });
-  env.request.mockResolvedValue({ accepted: true });
-  const move = handoffToCloud('notes');
-  await watching.promise;
-  const answer = approvals.request('file-permission', { id: 'read-note', conversationId: 'notes',
-    payload: { path: '/Documents/note', capability: 'read', toolName: 'read_file' } });
-  try {
-    expect(observer).toHaveBeenCalledOnce();
-    expect(controller.signal.aborted).toBe(true);
-  } finally {
-    approvals.resolve('file-permission', 'read-note', false);
-    await answer;
-    finished.resolve();
-    await move;
-  }
-});
-
-it.each([true, false])('waits for the complete local step before transferring ownership (cancel=%s)', async cancel => {
-  let finish!: () => void;
-  const terminalPromise = new Promise<void>(resolve => { finish = resolve; });
-  trackLocalDispatch('notes', terminalPromise)!();
-  env.findRunSessionForConversation.mockReturnValue({ runId: 'active', terminalPromise });
-  let stopRequested!: () => void;
-  const stopped = new Promise<void>(resolve => { stopRequested = resolve; });
-  env.request.mockImplementation(async () => { stopRequested(); return { accepted: true }; });
-  const move = handoffToCloud('notes');
-  await stopped;
-  expect(useHandoffStore.getState().conversations.notes).toBe('waitingForCloudBoundary');
-  expect(env.call.mock.calls.map(([method]) => method)).toEqual(['conversations.list']);
-  if (cancel) {
-    await cancelHandoff('notes');
-    await move;
-    expect(env.request).toHaveBeenCalledWith('agent.cancelStopAtStepBoundary', { runId: 'active' });
-    expect(env.updateIndexEntry).not.toHaveBeenCalled();
-    expect(useHandoffStore.getState().conversations.notes).toBe('device');
-    finish();
-  } else {
-    finish();
-    await move;
-    expect(env.call.mock.calls.map(([method]) => method)).toEqual(['conversations.list', 'handoff.toCloud', 'handoff.readCopy']);
-    expect(env.updateIndexEntry).toHaveBeenCalledWith({ ...env.meta, readOnly: true });
-    expect(useHandoffStore.getState().conversations.notes).toBe('cloud');
-  }
-});
-
-it('cancels a remote handoff when its authorization is withdrawn at a step boundary', async () => {
-  const finished = Promise.withResolvers<void>();
-  const stopped = Promise.withResolvers<void>();
-  const controller = new AbortController();
-  trackLocalDispatch('notes', finished.promise)!();
-  env.findRunSessionForConversation.mockReturnValue({ runId: 'active', terminalPromise: finished.promise });
-  env.request.mockImplementation(async (method: string) => {
-    if (method === 'agent.stopAtStepBoundary') stopped.resolve();
-    return { accepted: true };
-  });
-  const move = handoffToCloud('notes', controller.signal);
-  try {
-    await stopped.promise;
-    controller.abort();
-    await move;
-    expect(env.request).toHaveBeenCalledWith('agent.cancelStopAtStepBoundary', { runId: 'active' });
-    expect(env.call).not.toHaveBeenCalledWith('handoff.toCloud', expect.anything());
-    expect(useHandoffStore.getState().conversations.notes).toBe('device');
-  } finally {
-    finished.resolve();
-  }
 });

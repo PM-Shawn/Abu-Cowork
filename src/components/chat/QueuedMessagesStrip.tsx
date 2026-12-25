@@ -21,8 +21,8 @@ import {
   resumeUserInputQueue,
   sendQueuedInputAfterRun,
 } from '@/core/agent/userInputQueue';
-import { decideQueuedInput, dispatchQueuedInput } from '@/core/cloud/opRunner';
-import { putWordsBack } from '@/core/cloud/messageEdits';
+import { decideQueuedInput, dispatchQueuedInput, queuedInputActions } from '@/core/cloud/opRunner';
+import { putInputBack, putWordsBack } from '@/core/cloud/messageEdits';
 import { focusComposer } from './composerFocus';
 import { useChatStore } from '@/stores/chatStore';
 import type { WaitingRow } from '@/core/cloud/copyMerge';
@@ -127,7 +127,8 @@ function QueuedMessagesStrip({
   };
 
   const putBack = async (item: QueuedInput) => {
-    await putWordsBack(conversationId, item.text, () => {
+    if (item.cloudOrigin) await putInputBack(conversationId, item);
+    else await putWordsBack(conversationId, item.text, () => {
       // The running task may have taken it since this was drawn.
       if (!getQueuedInputs(conversationId).includes(item)) return false;
       removeQueuedInput(conversationId, item.id, item);
@@ -234,7 +235,8 @@ function QueuedMessagesStrip({
                   onClick={() => void change(row, 'send')}
                 />
               )}
-              {(row ? row.actions.includes('return') : !localReadOnly && !qi.cloudOrigin && canQueueInCloud(qi)) && (
+              {(row ? row.actions.includes('return')
+                : !localReadOnly && (qi.cloudOrigin ? queuedInputActions(qi).includes('return') : canQueueInCloud(qi))) && (
                 <IconButton
                   size="sm"
                   icon={AppIcons.undo}

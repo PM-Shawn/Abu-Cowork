@@ -187,6 +187,9 @@ function createOperations(db, now, files) {
   };
 
   return {
+    /** Keeps a message for the person to decide about, inside the transaction of the caller. */
+    keepOffer,
+
     /**
      * Opens `operations` together with the files the first of them sends. `replaces` names the
      * offer whose message goes out again; one that is gone was answered already, and nothing opens.

@@ -42,6 +42,7 @@ export function operationDesk(line: DataLine, openBulk: () => Bulk = takesAll) {
   const act = <T>(action: string, request: object = {}, sender: object = window): T => plain(records.operations.dispatch(action, request, sender));
   const invoke = async (action: string, request: object): Promise<unknown> => {
     if (action.startsWith('operations.')) return act(action, request);
+    if (action.startsWith('inputs.')) return plain(records.pending(action, request));
     if (/^(upload|file)\./.test(action)) return plain(await files.dispatch(action, request, line));
     return action === 'writeBack.list' ? [] : null;
   };

@@ -30,6 +30,7 @@ const SCRIPTS: Record<string, CloudStep[]> = {
   整理这周的周报: [{ reply: '周报的提纲列好了。' }],
   再补一段总结: [{ reply: '总结补好了。' }],
   最后改一下标题: [{ reply: '标题改好了。' }],
+  附上数据来源和日期: [{ reply: '来源和日期附上了。' }],
 };
 
 let app: ElectronApplication | undefined;
@@ -80,7 +81,7 @@ test.describe('S7 交给云端继续', () => {
     return page;
   }
 
-  test('S7 keeps the second queued message paused after stopping the first in the cloud and resumes it on this computer', async () => {
+  test('S7 keeps the queued messages paused after stopping the first in the cloud, and on this computer one goes on and one is edited', async () => {
     const boundary = Promise.withResolvers<void>();
     const page = await pairedDesktop(cloudTaskModel(SCRIPTS).map(answer => request => {
       const plan = answer(request);
@@ -97,16 +98,16 @@ test.describe('S7 交给云端继续', () => {
     const queued = main.locator('[data-delivery]');
     const resume = main.getByRole('button', { name: '继续队列', exact: true });
     const badge = page.getByTestId('conversation-location-badge');
+    const composer = main.locator('[data-chat-composer]');
     try {
       await sendMessage(page, '整理这周的周报');
       await expect(main.getByText('周报的提纲列好了。')).toBeVisible({ timeout: TASK_TIMEOUT });
-      const composer = main.locator('[data-chat-composer]');
-      for (const text of ['再补一段总结', '最后改一下标题']) {
+      for (const text of ['再补一段总结', '最后改一下标题', '附上数据来源']) {
         await composer.fill(text);
         await composer.press('Enter');
         await expect(queued.getByText(text, { exact: true })).toBeVisible();
       }
-      await expect(queued).toHaveText(['下一步加入再补一段总结', '下一步加入最后改一下标题']);
+      await expect(queued).toHaveText(['下一步加入再补一段总结', '下一步加入最后改一下标题', '下一步加入附上数据来源']);
       await page.getByRole('button', { name: '这台电脑', exact: true }).click();
       await page.getByRole('menuitem', { name: '交给云端继续' }).click();
       await expect(page.getByTestId('handoff-waiting')).toContainText('做完这一步后交给云端');
@@ -117,17 +118,25 @@ test.describe('S7 交给云端继续', () => {
     await expect(main.getByText('正在补充周报内容')).toBeVisible({ timeout: TASK_TIMEOUT });
     await main.getByRole('button', { name: '停止', exact: true }).click();
     await eventually(() => serverRuns()[0]?.state === 'stopped', 'the first queued message stops on the server', TASK_TIMEOUT);
-    await expect(queued).toHaveText(['已暂停最后改一下标题']);
+    await expect(queued).toHaveText(['已暂停最后改一下标题', '已暂停附上数据来源']);
     await expect(resume).toBeEnabled();
     await page.getByRole('button', { name: '云端', exact: true }).click();
     await page.getByRole('menuitem', { name: '移回这台电脑' }).click();
     await expect(badge).toHaveText('这台电脑', { timeout: TASK_TIMEOUT });
-    await expect(queued).toHaveText(['已暂停最后改一下标题']);
+    await expect(queued).toHaveText(['已暂停最后改一下标题', '已暂停附上数据来源']);
     await expect(shownMessages(page, '最后改一下标题')).toHaveCount(0);
+    await queued.filter({ hasText: '附上数据来源' }).getByRole('button', { name: '放回输入框', exact: true }).click();
+    await expect(composer).toHaveValue('附上数据来源');
+    await expect(queued).toHaveText(['已暂停最后改一下标题']);
     await resume.click();
     await expect(shownMessages(page, '标题改好了。')).toBeVisible({ timeout: TASK_TIMEOUT });
     await expect(shownMessages(page, '最后改一下标题')).toHaveCount(1);
     await expect(queued).toHaveCount(0);
+    await composer.fill('附上数据来源和日期');
+    await composer.press('Enter');
+    await expect(shownMessages(page, '来源和日期附上了。')).toBeVisible({ timeout: TASK_TIMEOUT });
+    await expect(shownMessages(page, '附上数据来源')).toHaveCount(0);
+    await expect(composer).toHaveValue('');
     expect(serverRuns()).toEqual([{ state: 'stopped' }]);
   });
 

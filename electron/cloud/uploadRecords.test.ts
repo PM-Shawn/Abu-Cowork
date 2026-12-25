@@ -1,8 +1,9 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { inputDigestSource } from '@abu/protocol';
 import { createUploadRecords } from './uploadRecords.cjs';
 
 const scratch = path.join(process.cwd(), '.agent', 'cloud-record-tests');
@@ -61,65 +62,105 @@ describe('cloud transfer records', () => {
     for (const field of Object.keys(owner)) {
       expect.soft(() => reopened.pending('inputs.save', { ...location, [field]: 'A', inputs: [item] })).toThrow('Input owner mismatch');
     }
-    expect.soft(() => reopened.pending('ops.open', { ...location, serverId: 'A', messageId: 'P', requestId: 'P', kind: 'followUp',
-      text: item.text, timestamp: 1, attachmentPaths: [], messageContent: item.text, task: upload().task, mayHaveRun: false })).toThrow();
     expect(check.prepare('SELECT server_id, state FROM local_inputs').all()).toEqual([{ server_id: 'B', state: 'ended' }]);
     check.close();
     reopened.close();
   });
 
-  it('rejects an embedded input in follow-up display content before opening an operation', () => {
-    const db = createUploadRecords(dataDir);
-    const cloudOrigin = { serverId: 'A', deviceId: 'D', dataEpoch: 'E', conversationId: 'X' };
-    expect(() => db.pending('ops.open', { ...cloudOrigin, localConversationId: 'local', serverId: 'B',
-      requestId: 'P', messageId: 'P', kind: 'followUp', text: 'Private P', timestamp: 1, attachmentPaths: [],
-      messageContent: [{ type: 'text', text: 'Private P', cloudOrigin }], task: upload().task, mayHaveRun: false })).toThrow();
-    expect(db.pending('ops.list', {})).toEqual([]);
-    db.close();
-  });
-
-  it('keeps the image edit of a follow-up across a restart and refuses one with unknown fields', () => {
+  describe('a message that waits on this computer', () => {
     const place = { serverId: 'A', deviceId: 'D', dataEpoch: 'E', conversationId: 'X', localConversationId: 'local' };
-    const imageEdit = {
-      schemaVersion: 1, id: 'P', scope: 'local', conversationId: 'local', messageId: 'P',
-      sourceArtifactId: 'image', sourceCaptureId: 'capture', sourceDigest: SHA, prompt: 'Make it green',
-      comments: [], markup: [], region: [], backendId: 'images', capabilityVersion: '1',
-      attachmentRefs: [{ kind: 'source', mimeType: 'image/png', width: 8, height: 8, byteLength: 1,
-        fileRef: { originalPath: '/outputs/cloud-edits/P/image-edit-source.png', captureId: 'capture', contentDigest: SHA } }],
-    };
-    const input = { ...place, messageId: 'P', requestId: 'P', kind: 'followUp', text: 'Make it green', timestamp: 1,
-      attachmentPaths: ['/outputs/cloud-edits/P/image-edit-source.png'], messageContent: 'Make it green', task: upload().task, mayHaveRun: false };
-    const records = createUploadRecords(dataDir);
-    expect(() => records.pending('ops.open', { ...input, imageEdit: { ...imageEdit, apiKey: 'secret' } })).toThrow();
-    records.pending('ops.open', { ...input, imageEdit });
-    records.close();
-    const reopened = createUploadRecords(dataDir);
-    expect(reopened.pending('ops.list', {})).toMatchObject([{ messageId: 'P', imageEdit }]);
-    reopened.close();
-  });
+    const target = { ...place, messageId: 'P' };
+    const digestOf = (content: string) => createHash('sha256').update(inputDigestSource(content, [])).digest('hex');
+    const offer = (conversationId = 'local') => ({ opId: randomUUID(), task: {
+      conversationId, content: 'Sort them', timestamp: 1, text: 'Sort them', imagePaths: [], filePaths: ['/work/a.pdf'], folderPath: null,
+    } });
 
-  it('does not bind an offline input when another send opens or a stop arrives', () => {
-    const place = { serverId: 'A', deviceId: 'D', conversationId: 'X', localConversationId: 'local' };
-    const input = { ...place, messageId: 'P', requestId: 'P', kind: 'followUp', text: 'P', timestamp: 1,
-      attachmentPaths: [], messageContent: 'P', task: upload().task, mayHaveRun: false };
-    const records = createUploadRecords(dataDir);
-    records.pending('ops.open', input);
-    records.pending('ops.open', { ...input, messageId: 'Q', requestId: 'Q', dataEpoch: 'E' });
-    records.pending('inputs.save', { ...place, dataEpoch: 'E', inputs: [{ id: 'S', text: 'stopped', timestamp: 3 }] });
-    records.close();
-    const reopened = createUploadRecords(dataDir);
-    expect(reopened.pending('ops.list', {})).toMatchObject([{ messageId: 'P', dataEpoch: undefined }, { messageId: 'Q', dataEpoch: 'E' }]);
-    const line = { serverId: 'A', deviceId: 'D', conversationId: 'X', dataEpoch: 'E' };
-    expect(() => reopened.pending('ops.advance', line)).toThrow();
-    expect(() => reopened.pending('ops.advance', { ...line, connectionRevision: 2, listRevision: 1 })).toThrow();
-    reopened.pending('inputs.save', { ...place, dataEpoch: '', handoffId: 'legacy', inputs: [{ id: 'L', text: 'L', timestamp: 1 }], saved: [] });
-    expect.soft(reopened.pending('ops.list', {})).toMatchObject([{ messageId: 'P', dataEpoch: undefined }, { messageId: 'Q', dataEpoch: 'E' }]);
-    reopened.pending('ops.advance', { ...line, connectionRevision: 2, listRevision: 2 });
-    expect(reopened.pending('ops.list', {})).toMatchObject([{ messageId: 'P', dataEpoch: 'E' }, { messageId: 'Q', dataEpoch: 'E' }]);
-    expect(reopened.pending('inputs.list', {})).toMatchObject([
-      { record: { messageId: 'S' }, dataEpoch: 'E' }, { record: { messageId: 'L' }, dataEpoch: undefined },
-    ]);
-    reopened.close();
+    it('is kept as the record both sides know it by', () => {
+      const records = createUploadRecords(dataDir);
+      records.pending('inputs.save', { ...place, inputs: [{ id: 'P', text: 'Sort them', timestamp: 1 }, { id: 'Q', text: 'Then this', timestamp: 2, mayHaveRun: true }] });
+      const record = { conversationId: 'X', origin: [], source: 'user', hidden: false, attachments: [] };
+      expect(records.pending('inputs.list', {}).map((row: { record: unknown }) => row.record)).toEqual([
+        { ...record, messageId: 'P', digest: digestOf('Sort them'), body: { content: 'Sort them', timestamp: 1 }, fact: 'never' },
+        { ...record, messageId: 'Q', digest: digestOf('Then this'), body: { content: 'Then this', timestamp: 2 }, fact: 'mayHaveRun', ranIn: 'X' },
+      ]);
+      records.close();
+    });
+
+    it('goes to the message field with its record, once', () => {
+      const records = createUploadRecords(dataDir);
+      records.pending('inputs.save', { ...place, inputs: [{ id: 'P', text: 'Sort them', timestamp: 1 }] });
+      const [{ record }] = records.pending('inputs.list', {});
+      const first = offer();
+      expect(() => records.pending('inputs.decide', { ...target, decision: 'return', offer: offer('another') })).toThrow('Input owner mismatch');
+      expect(records.pending('inputs.decide', { ...target, decision: 'return', offer: first })).toBe(true);
+      expect(records.pending('inputs.decide', { ...target, decision: 'return', offer: offer() })).toBe(false);
+      expect(records.pending('inputs.list', {})).toEqual([]);
+      records.pending('inputs.save', { ...place, inputs: [{ id: 'P', text: 'Sort them', timestamp: 1 }] });
+      expect(records.pending('inputs.list', {})).toEqual([]);
+      records.close();
+      const reopened = createUploadRecords(dataDir);
+      expect(reopened.operations.dispatch('operations.offers', {})).toEqual([{
+        opId: first.opId, messageId: 'P', aside: true, task: { ...first.task, record },
+        origin: { line: { serverId: 'A', deviceId: 'D', dataEpoch: 'E' }, conversationId: 'X' },
+      }]);
+      reopened.close();
+    });
+
+    it('gets a new id in the message field when it may have run', () => {
+      const records = createUploadRecords(dataDir);
+      records.pending('inputs.save', { ...place, inputs: [{ id: 'P', text: 'Sort them', timestamp: 1, mayHaveRun: true }] });
+      records.pending('inputs.decide', { ...target, decision: 'return', offer: offer() });
+      const [kept] = records.operations.dispatch('operations.offers', {});
+      expect(kept.messageId).not.toBe('P');
+      expect(kept.task.record).toMatchObject({ messageId: 'P', fact: 'mayHaveRun', ranIn: 'X' });
+      records.close();
+    });
+
+    it('stays here while the server may still hold it, and when its offer cannot be kept', () => {
+      const records = createUploadRecords(dataDir);
+      records.pending('inputs.save', { ...place, inputs: [{ id: 'P', text: 'Sort them', timestamp: 1 }] });
+      const db = new DatabaseSync(path.join(dataDir, 'cloud-transfers.sqlite'));
+      db.exec('UPDATE local_inputs SET received = 0, server_may_hold = 1');
+      expect(records.pending('inputs.decide', { ...target, decision: 'return', offer: offer() })).toBe(false);
+      db.exec('UPDATE local_inputs SET received = 1, server_may_hold = 0');
+      const taken = offer();
+      records.operations.dispatch('operations.keepOffer', { offer: { ...taken, messageId: randomUUID(), aside: true } });
+      expect(() => records.pending('inputs.decide', { ...target, decision: 'return', offer: taken })).toThrow();
+      expect(records.pending('inputs.list', {})).toMatchObject([{ state: 'waiting', record: { messageId: 'P' } }]);
+      db.close();
+      records.close();
+    });
+
+    it('belongs to one conversation of this computer', () => {
+      const records = createUploadRecords(dataDir);
+      const inputs = [{ id: 'P', text: 'Sort them', timestamp: 1 }];
+      records.pending('inputs.save', { ...place, inputs });
+      records.pending('inputs.decide', { ...target, decision: 'drop' });
+      expect(() => records.pending('inputs.save', { ...place, localConversationId: 'second', inputs })).toThrow('another conversation');
+      expect(records.pending('inputs.list', {})).toEqual([]);
+      records.close();
+    });
+
+    it('is taken over from version 3 with its files named in its words', () => {
+      createUploadRecords(dataDir).close();
+      const db = new DatabaseSync(path.join(dataDir, 'cloud-transfers.sqlite'));
+      db.exec('CREATE TABLE ops (op_id TEXT); PRAGMA user_version = 3');
+      const insert = db.prepare(`INSERT INTO local_inputs(local_conversation_id,server_id,device_id,data_epoch,conversation_id,message_id,record,files,state,op_id,server_may_hold)
+        VALUES('local','A','D','E','X',?,?,?,'waiting',?,?)`);
+      const old = (messageId: string, body: string, attachments: string[] = []) => JSON.stringify({
+        messageId, conversationId: 'X', source: 'user', hidden: false, goalId: null, origin: [], body, attachments, digest: SHA, fact: 'never', ranIn: null,
+      });
+      insert.run('P', old('P', 'Sort them', ['/work/a.pdf']), JSON.stringify({ timestamp: 1, attachments: ['/work/a.pdf'] }), null, 0);
+      insert.run('Q', old('Q', 'Then this'), JSON.stringify({ timestamp: 2, attachments: [] }), 'sent', 1);
+      db.close();
+      const records = createUploadRecords(dataDir);
+      const content = '[Attachment: `/work/a.pdf`]\nSort them';
+      expect(records.pending('inputs.list', {})).toMatchObject([
+        { opId: null, record: { messageId: 'P', attachments: [], digest: digestOf(content), body: { content, timestamp: 1 }, fact: 'never' } },
+        { opId: null, record: { messageId: 'Q', body: { content: 'Then this', timestamp: 2 }, fact: 'mayHaveRun', ranIn: 'X' } },
+      ]);
+      records.close();
+    });
   });
 
   it('keeps each stopped identity until cancellation or execution even across restarts', () => {
@@ -157,7 +198,7 @@ describe('cloud transfer records', () => {
     expect.soft(grants()).toEqual([{ message_id: 'B', ran_message_id: 'B' }]);
     records.close();
     const reopened = createUploadRecords(dataDir);
-    expect(reopened.pending('inputs.list', {})).toMatchObject([{ state: 'waiting', record: { fact: 'mayHaveRun', body: 'Body' } }]);
+    expect(reopened.pending('inputs.list', {})).toMatchObject([{ state: 'waiting', record: { fact: 'mayHaveRun', body: { content: 'Body' }, ranIn: 'local' } }]);
     expect(reopened.pending('inputs.dispatch', start)).toBe(false);
     expect(reopened.pending('inputs.dispatch', { ...start, resendId: 'retry' })).toBe(true);
     expect(grants()).toEqual([
@@ -172,23 +213,17 @@ describe('cloud transfer records', () => {
   it('retains accepted input until its saved user line arrives and ignores late receipts', () => {
     const line = { serverId: 'server', deviceId: 'device', dataEpoch: 'line', conversationId: 'cloud', localConversationId: 'local' };
     const records = createUploadRecords(dataDir);
-    const target = { ...line, messageId: 'B' };
-    const input = { ...target, requestId: 'B', kind: 'followUp', text: 'Body', timestamp: 1, attachmentPaths: [],
-      messageContent: 'Body', task: upload().task, mayHaveRun: true };
-    records.pending('ops.open', input);
+    const receipt = { ...line, handoffId: 'move', accepted: true, inputs: [{ id: 'B', text: 'Body', timestamp: 1 }] };
+    records.pending('inputs.save', receipt);
     const db = new DatabaseSync(path.join(dataDir, 'cloud-transfers.sqlite'));
-    const op = db.prepare('SELECT input FROM ops WHERE message_id=?').get('B')!;
-    expect.soft(JSON.parse(String(op.input))).toMatchObject({ cloudConversationId: 'cloud', localText: 'Body',
-      record: { conversationId: 'cloud', messageId: 'B', origin: [], fact: 'never', ranIn: null, body: 'Body' } });
-    records.pending('ops.finish', { ...target, outcome: 'accepted' });
-    expect(records.pending('ops.list', {})).toEqual([]);
     expect(records.pending('inputs.list', {})).toEqual([]);
     records.pending('inputs.save', { ...line, inputs: [], installed: ['A'] });
     const sent = () => db.prepare('SELECT message_id FROM sent_messages').all();
     expect(sent()).toEqual([{ message_id: 'B' }]);
     records.pending('inputs.save', { ...line, inputs: [], installed: ['steer-B'] });
     expect(sent()).toEqual([]);
-    expect(records.pending('ops.open', { ...input, failure: { kind: 'offline' } })).toBe(false);
+    records.pending('inputs.save', receipt);
+    expect(sent()).toEqual([]);
     expect(records.pending('inputs.list', {})).toEqual([]);
     db.close();
     records.close();

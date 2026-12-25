@@ -633,7 +633,7 @@ it('keeps a stopped and cancelled transfer out of a restored mirror through rest
     ]);
     database.restart();
     const transferred = () => database.dispatch('inputs.list', { localConversationId: id, messageIds: ['P'] });
-    expect.soft(transferred()).toMatchObject([{ ...owner, accepted: true, record: { messageId: 'P', body: 'Private P' } }]);
+    expect.soft(transferred()).toMatchObject([{ ...owner, accepted: true, record: { messageId: 'P', body: { content: 'Private P' } } }]);
     const stop = newRequestId();
     const receipt = await live.desk.client.call('tasks.stop', { conversationId: id, clientRequestId: stop });
     await savePausedInputs(id, { serverId, deviceId, dataEpoch, conversationId: id }, receipt.queuedInputs!, stop);

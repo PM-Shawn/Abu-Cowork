@@ -95,7 +95,7 @@ const then = z.enum(['runHere', 'replace', 'return', 'dropLocal', 'none']);
  * What this computer shows of a message it sends, and what it needs to run the message itself or
  * to ask again. None of it goes to the server.
  */
-const localTask = z.strictObject({
+export const localTask = z.strictObject({
   conversationId: id,
   /** The message as the conversation holds it. */
   content: z.json(),

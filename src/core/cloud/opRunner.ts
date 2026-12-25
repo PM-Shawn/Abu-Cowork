@@ -2,20 +2,23 @@ import {
   canRunQueuedInput, consumeInputConfirmation, getQueuedInputs, removeQueuedInput, restoreDequeuedUserInput, sameCloudOrigin,
   type CloudInputOrigin, type QueuedInput,
 } from '@/core/agent/userInputQueue';
+import { actionsFor, type InputAction } from '@abu/protocol';
 import { invokeCloud } from './bridge';
+import type { LocalOffer } from './operations';
 import type { LocalInput } from './pendingOps';
 
-function queued(row: LocalInput): QueuedInput {
-  const { serverId, deviceId, dataEpoch, conversationId, record, files } = row;
-  if (conversationId !== record.conversationId) throw new Error('Invalid local input origin');
+function queued({ serverId, deviceId, dataEpoch, conversationId, record }: LocalInput): QueuedInput {
+  if (!record.body) throw new Error('The message has no words any more');
   return {
     cloudOrigin: { serverId, deviceId, dataEpoch: dataEpoch ?? '', conversationId },
-    id: record.messageId, text: record.body, timestamp: files.timestamp,
-    ...(files.attachments?.length && { attachments: files.attachments }),
-    ...(files.images?.length && { images: files.images }),
+    id: record.messageId, text: record.body.content, timestamp: record.body.timestamp,
     ...(record.fact !== 'never' && { mayHaveRun: true }),
   };
 }
+
+/** What the person can do with a message from the cloud that waits on this computer. 「继续队列」 sends it. */
+export const queuedInputActions = ({ mayHaveRun }: QueuedInput): InputAction[] =>
+  actionsFor({ fact: mayHaveRun ? 'mayHaveRun' : 'never', hidden: false }, { at: 'computer', state: 'waiting', canSend: false });
 
 export async function restorePendingInputs() {
   for (const row of await invokeCloud<LocalInput[]>('inputs.list')) {
@@ -26,8 +29,8 @@ export async function restorePendingInputs() {
 /** Main joins the receipt or installed file with every matching input. */
 export async function savePausedInputs(localConversationId: string, origin: CloudInputOrigin, inputs: readonly QueuedInput[],
   handoffId: string, saved?: string[], transferred?: string[]) {
-  const records = inputs.map(({ id, text, timestamp, attachments, images, cloudOrigin, mayHaveRun, paused }) => ({
-    id, text, timestamp, attachments, images, ...(cloudOrigin && { cloudOrigin }), mayHaveRun, paused,
+  const records = inputs.map(({ id, text, timestamp, cloudOrigin, mayHaveRun, paused }) => ({
+    id, text, timestamp, ...(cloudOrigin && { cloudOrigin }), mayHaveRun, paused,
   }));
   const rows = await invokeCloud<LocalInput[]>('inputs.save', { ...origin, localConversationId, handoffId, inputs: records, saved,
     ...(transferred && { transferred }) });
@@ -72,6 +75,15 @@ export async function decideQueuedInput(localConversationId: string, item: Queue
     ...item.cloudOrigin, localConversationId, messageId: item.id, decision,
   })) return;
   removeQueuedInput(localConversationId, item.id, item);
+}
+
+/** Turns a message from the cloud that waits here into one for the message field. False when it was decided about already. */
+export async function returnQueuedInput(localConversationId: string, item: QueuedInput, offer: Pick<LocalOffer, 'opId' | 'task'>): Promise<boolean> {
+  if (!getQueuedInputs(localConversationId).includes(item) || !await invokeCloud<boolean>('inputs.decide', {
+    ...item.cloudOrigin, localConversationId, messageId: item.id, decision: 'return', offer,
+  })) return false;
+  removeQueuedInput(localConversationId, item.id, item);
+  return true;
 }
 
 export async function dispatchQueuedInput<T extends { reason: string; messageTaken?: boolean }>(

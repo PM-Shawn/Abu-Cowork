@@ -67,7 +67,6 @@ files:
   - "src/core/cloud/workspacePaths.ts"
   - "src/core/session/conversationPaths.ts"
   - "src/core/tools/sensitivePaths.ts"
-  - "src/types/media.ts"
   - "protocol/src/**/*.ts"
   - "!protocol/src/**/*.test.ts"
   - "protocol/src/libraryFiles.mjs"

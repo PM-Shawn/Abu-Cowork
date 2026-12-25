@@ -5,8 +5,10 @@ import { useChatStore } from '@/stores/chatStore';
 import { clearAllComposerDrafts, getComposerDraftKey, readComposerDraft, writeComposerDraft, type ComposerDraft } from '@/stores/composerDraftStore';
 import { LINE, uuid } from '@/test/cloudOperations';
 import { operationDesk } from '@/test/operationDesk';
-import { editOffer, putWordsBack, readEdits, watchEdits } from './messageEdits';
+import { clearInputQueue, getQueuedInputs } from '@/core/agent/userInputQueue';
+import { editOffer, putInputBack, putWordsBack, readEdits, watchEdits } from './messageEdits';
 import type { LocalOffer } from './operations';
+import { decideQueuedInput, restorePendingInputs, savePausedInputs } from './opRunner';
 
 vi.mock('@/core/agent/agentLoopRunner', () => ({ findHandoffRunSessions: () => [], runAgentLoopDispatched: vi.fn() }));
 vi.mock('@/core/session/sessionDir', () => ({ getSessionOutputDir: vi.fn(async (id: string) => `/Users/demo/${id}/outputs`) }));
@@ -126,6 +128,45 @@ describe('a message in the message field of its conversation', () => {
       });
       expect(kept()).toMatchObject([{ aside: true, task: { text: 'Sort them', filePaths: ['/work/a.pdf'] } }]);
       expect(field().text).toBe('Half a thought');
+    });
+  });
+
+  describe('that came back from the cloud and waits on this computer', () => {
+    const origin = { ...LINE, conversationId: 'cloud-1' };
+    const save = (more: object = {}) => savePausedInputs(localId, origin,
+      [{ id: 'M', text: '[Attachment: `/work/a.pdf`]\n\nSort them', timestamp: 7, ...more }], 'move');
+    const item = () => getQueuedInputs(localId)[0];
+    afterEach(() => { clearInputQueue(localId); });
+
+    it('goes into an empty field and stays the message it was, after a restart as well', async () => {
+      await save({ mayHaveRun: true });
+      await putInputBack(localId, item());
+      expect(getQueuedInputs(localId)).toEqual([]);
+      expect(field()).toMatchObject({
+        text: 'Sort them', files: [{ path: '/work/a.pdf', name: 'a.pdf' }],
+        editing: { origin: { conversationId: 'cloud-1' }, task: { timestamp: 7, record: { messageId: 'M', fact: 'mayHaveRun', ranIn: 'cloud-1' } } },
+      });
+      await desk.restart();
+      await restorePendingInputs();
+      expect(getQueuedInputs(localId)).toEqual([]);
+      expect(kept()).toMatchObject([{ editing: true, task: { text: 'Sort them', record: { messageId: 'M' } } }]);
+    });
+
+    it('waits in the conversation while the field holds other words', async () => {
+      await save();
+      fill({ text: 'Half a thought' });
+      await putInputBack(localId, item());
+      expect(field().text).toBe('Half a thought');
+      expect(kept()).toMatchObject([{ messageId: 'M', aside: true, task: { text: 'Sort them', filePaths: ['/work/a.pdf'] } }]);
+    });
+
+    it('is not kept a second time when it was decided about meanwhile', async () => {
+      await save();
+      const waitingItem = item();
+      await decideQueuedInput(localId, waitingItem, 'drop');
+      await putInputBack(localId, waitingItem);
+      expect(field().text).toBe('');
+      expect(kept()).toEqual([]);
     });
   });
 });

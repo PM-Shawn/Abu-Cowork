@@ -32,6 +32,7 @@ import {
 } from '@/stores/composerDraftStore';
 import { useEnterpriseStore } from '@/stores/enterpriseStore';
 import type { WaitingRow } from '@/core/cloud/copyMerge';
+import { savePausedInputs } from '@/core/cloud/opRunner';
 import type { CloudCopy } from '@/stores/cloudTaskStore';
 import zhCN from '@/i18n/locales/zh-CN';
 import { LINE } from '@/test/cloudOperations';
@@ -188,6 +189,20 @@ describe('QueuedMessagesStrip', () => {
         aside: true, task: { conversationId: CONV, text: '核对数字\n再写结论', filePaths: ['/work/数字.pdf'] },
       }]);
     });
+  });
+
+  it('puts a message that came back from the cloud into the message field, and gives it no buttons in a read-only copy', async () => {
+    const desk = operationDesk(LINE);
+    await savePausedInputs(CONV, { ...LINE, conversationId: 'cloud-1' }, [{ id: 'M', text: '核对数字', timestamp: 7 }], 'move');
+    const view = render(<QueuedMessagesStrip conversationId={CONV} localReadOnly />);
+    expect(screen.queryByRole('button', { name: '放回输入框' })).toBeNull();
+    view.rerender(<QueuedMessagesStrip conversationId={CONV} />);
+    await userEvent.setup().click(screen.getByRole('button', { name: '放回输入框' }));
+    const key = getComposerDraftKey(CONV, getComposerDraftScopeForEnterpriseMode(useEnterpriseStore.getState().mode));
+    await waitFor(() => expect(readComposerDraft(key).text).toBe('核对数字'));
+    expect(getQueuedInputs(CONV)).toEqual([]);
+    expect(desk.act('operations.offers')).toMatchObject([{ editing: true, task: { record: { messageId: 'M' } } }]);
+    clearAllComposerDrafts();
   });
 
   it('puts nothing back that the running task has taken meanwhile', async () => {

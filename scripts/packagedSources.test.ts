@@ -37,7 +37,7 @@ function sourcesOfMain(): string[] {
 describe('product sources in the installed app', () => {
   it('packages every TypeScript source the main process loads', () => {
     const sources = sourcesOfMain();
-    expect(sources).toEqual(expect.arrayContaining(['src/core/cloud/attachments.ts', 'src/core/cloud/pendingOps.ts', 'src/types/media.ts']));
+    expect(sources).toEqual(expect.arrayContaining(['src/core/cloud/attachments.ts', 'src/core/cloud/pendingOps.ts', 'src/core/cloud/operations.ts']));
     expect(sources.filter(file => !packaged(file))).toEqual([]);
   });
 });

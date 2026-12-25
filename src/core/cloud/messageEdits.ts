@@ -7,6 +7,7 @@
 import { readFile } from '@tauri-apps/plugin-fs';
 import { rebuildImageAttachments } from '@/components/chat/imageAttachmentRebuild';
 import { buildUserMessageContent } from '@/core/agent/agentLoop';
+import type { QueuedInput } from '@/core/agent/userInputQueue';
 import { parseGoalCommand } from '@/core/goal/goalCommand';
 import { normalizeObjective } from '@/core/goal/goalTransitions';
 import { useChatStore } from '@/stores/chatStore';
@@ -30,6 +31,7 @@ import { useHandoffStore } from './handoffStore';
 import { savedImagePaths } from './messageFiles';
 import { refreshOperations } from './operationRounds';
 import type { LocalOffer, LocalTask } from './operations';
+import { returnQueuedInput } from './opRunner';
 
 type EditedTask = Omit<LocalTask, 'record'>;
 type Draft = Omit<ComposerDraft, 'editing'>;
@@ -219,17 +221,31 @@ export async function editOffer(localId: string, opId: string): Promise<boolean>
   return taken;
 }
 
-/**
- * 「放回输入框」 of a message that waits for the running task. It names its files in its text, each on
- * a line of its own. `take` takes it out of the queue, and says whether the task had not read it yet.
- */
-export async function putWordsBack(localId: string, message: string, take: () => boolean): Promise<void> {
+/** A message of the queue on this computer. It names its files in its text, each on a line of its own. */
+function draftOfWords(message: string): Draft {
   const references = new Set(extractFileReferences(message));
-  const draft: Draft = {
+  return {
     text: message.split('\n').filter(line => !references.has(line)).join('\n').trim(),
     files: [...references].map(reference => fileOf(reference.slice('[Attachment: `'.length, -'`]'.length))),
     images: [], references: [], selectedSkill: null, selectedAgent: null,
   };
+}
+
+/** 「放回输入框」 of a message from the cloud that waits on this computer: it stays the message it was. */
+export async function putInputBack(localId: string, item: QueuedInput): Promise<void> {
+  const opId = crypto.randomUUID();
+  const task = await taskOf(localId, draftOfWords(item.text), item.timestamp);
+  if (!await returnQueuedInput(localId, item, { opId, task })) return;
+  if (composerIsEmpty(localId)) await editOffer(localId, opId);
+  else await refreshOperations();
+}
+
+/**
+ * 「放回输入框」 of a message that waits for the running task. `take` takes it out of the queue, and
+ * says whether the task had not read it yet.
+ */
+export async function putWordsBack(localId: string, message: string, take: () => boolean): Promise<void> {
+  const draft = draftOfWords(message);
   if (composerIsEmpty(localId)) {
     if (take()) writeComposerDraft(composerKey(localId), draft);
     return;

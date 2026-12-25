@@ -13,12 +13,38 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { DatabaseSync } = require('node:sqlite');
-const { createHash } = require('node:crypto');
+const { createHash, randomUUID } = require('node:crypto');
 const { folderIdentity } = require('./folderIdentity.cjs');
 
 const { createOperations, TABLES: OPERATION_TABLES } = require('./operations.cjs');
 
-const VERSION = 3;
+const VERSION = 4;
+
+/** The digest that both sides know a message by. */
+function digestOf(content, attachments) {
+  const { inputDigestSource } = require('../../protocol/src/index.ts');
+  return createHash('sha256').update(inputDigestSource(content, attachments)).digest('hex');
+}
+
+/**
+ * Up to version 3 a message had a format of its own, its files stood beside it as paths of this
+ * computer, and one on its way to the server was a row of `ops`. The words name the files now, as
+ * those of a message typed on this computer do, and one that was on its way waits for the person.
+ */
+function convertInputs(db) {
+  for (const row of db.prepare('SELECT * FROM local_inputs').all()) {
+    const { body, ranIn, goalId: _goalId, ...record } = JSON.parse(row.record);
+    const { timestamp, images = [] } = JSON.parse(row.files);
+    const paths = new Set([...record.attachments, ...images.flatMap(({ filePath }) => filePath ?? [])]);
+    const content = [...[...paths].map(name => `[Attachment: \`${name}\`]`), body].join('\n');
+    const fact = record.fact === 'never' && row.op_id !== null && row.server_may_hold ? 'mayHaveRun' : record.fact;
+    db.prepare("UPDATE local_inputs SET record = ?, files = '{}', op_id = NULL, server_may_hold = accepted WHERE position = ?").run(JSON.stringify({
+      ...record, body: { content, timestamp }, attachments: [], digest: digestOf(content, []), fact,
+      ...(fact !== 'never' && { ranIn: ranIn ?? row.conversation_id }),
+    }), row.position);
+  }
+  db.exec('DROP TABLE IF EXISTS ops');
+}
 
 function createUploadRecords(dataDir, now = Date.now) {
   const { transferRecordSchema } = require('../../src/core/cloud/uploadRecords.ts');
@@ -34,13 +60,6 @@ function createUploadRecords(dataDir, now = Date.now) {
     const version = db.prepare('PRAGMA user_version').get().user_version;
     if (version > VERSION) throw new Error('Unsupported cloud transfer database version');
     db.exec(`
-      CREATE TABLE IF NOT EXISTS ops (
-        position INTEGER PRIMARY KEY AUTOINCREMENT, op_id TEXT NOT NULL UNIQUE, kind TEXT NOT NULL,
-        server_id TEXT NOT NULL, device_id TEXT NOT NULL, data_epoch TEXT NOT NULL, subject TEXT NOT NULL,
-        local_conversation_id TEXT NOT NULL, message_id TEXT NOT NULL, request_id TEXT NOT NULL,
-        input TEXT NOT NULL, state TEXT NOT NULL, asked_at INTEGER, published_at INTEGER,
-        outcome TEXT, outcome_seq INTEGER, version INTEGER NOT NULL DEFAULT 1, lease TEXT
-      ) STRICT;
       CREATE TABLE IF NOT EXISTS local_inputs (
         position INTEGER PRIMARY KEY AUTOINCREMENT, local_conversation_id TEXT NOT NULL,
         server_id TEXT NOT NULL, device_id TEXT NOT NULL, data_epoch TEXT NOT NULL,
@@ -97,6 +116,7 @@ function createUploadRecords(dataDir, now = Date.now) {
       ) STRICT;
       ${OPERATION_TABLES}
     `);
+    if (version < 4) convertInputs(db);
     db.exec(`UPDATE local_inputs SET state='waiting',
       record=json_set(record,'$.fact','mayHaveRun','$.ranIn',COALESCE(json_extract(record,'$.ranIn'),local_conversation_id))
       WHERE state='running';
@@ -197,26 +217,24 @@ function createUploadRecords(dataDir, now = Date.now) {
       db.close();
     },
   };
-  return {
-    ...records,
-    pending: pendingActions(db, decode),
-    /** What the server has been asked and has not finished (`operations.cjs`). */
-    operations: createOperations(db, now, records),
-  };
+  /** What the server has been asked and has not finished (`operations.cjs`). */
+  const operations = createOperations(db, now, records);
+  return { ...records, pending: pendingActions(db, decode, operations.keepOffer), operations };
 }
 
-function pendingActions(db, decode) {
-  const { inputRecord, localInput, pendingRequests, storedFollowUp } = require('../../src/core/cloud/pendingOps.ts');
+/** The messages of `src/core/cloud/pendingOps.ts`. `keepOffer` keeps one for the message field, in the same transaction. */
+function pendingActions(db, decode, keepOffer) {
+  const { localInput, pendingRequests } = require('../../src/core/cloud/pendingOps.ts');
+  const { inputRecord } = require('../../protocol/src/index.ts');
   const scope = 'local_conversation_id=? AND server_id=? AND device_id=? AND data_epoch=? AND conversation_id=?';
   const owner = p => [p.localConversationId, p.serverId, p.deviceId, p.dataEpoch ?? '', p.conversationId];
   const find = (p, id) => db.prepare(`SELECT * FROM local_inputs WHERE ${scope} AND message_id=?`).get(...owner(p), id);
   const read = row => localInput.parse({
     localConversationId: row.local_conversation_id, serverId: row.server_id, deviceId: row.device_id,
     dataEpoch: row.data_epoch || undefined, conversationId: row.conversation_id, position: row.position,
-    record: JSON.parse(row.record), files: JSON.parse(row.files), state: row.state, accepted: !!row.accepted, opId: row.op_id,
+    record: JSON.parse(row.record), state: row.state, accepted: !!row.accepted, opId: row.op_id,
   });
   function close(row, state, accepted = false) {
-    if (row.op_id) db.prepare('DELETE FROM ops WHERE op_id=?').run(row.op_id);
     db.prepare('UPDATE local_inputs SET state=?, accepted=?, server_may_hold=?, op_id=NULL WHERE position=?')
       .run(state, Number(accepted), Number(accepted), row.position);
     if (accepted) {
@@ -230,42 +248,33 @@ function pendingActions(db, decode) {
     const prior = find(p, item.id);
     if (!prior && db.prepare('SELECT 1 FROM local_inputs WHERE local_conversation_id=? AND message_id=?')
       .get(p.localConversationId, item.id)) throw new Error('Input owner mismatch');
+    // What was decided about a message, and that it ran, stands with the conversation that has it.
+    if (!prior && db.prepare(`SELECT 1 FROM local_inputs WHERE server_id=? AND device_id=? AND data_epoch=? AND conversation_id=? AND message_id=?`)
+      .get(...owner(p).slice(1), item.id)) throw new Error('The input belongs to another conversation of this computer');
     if (prior?.state === 'ended' || prior?.state === 'running') return prior;
-    const previous = prior && read(prior);
-    const attachments = item.attachments ?? previous?.files.attachments ?? [];
-    const images = item.images ?? previous?.files.images;
-    const body = item.text;
-    const digest = createHash('sha256').update(JSON.stringify([body, attachments, images])).digest('hex');
-    if (previous && previous.record.digest !== digest) throw new Error('recordMismatch');
-    const uncertain = item.mayHaveRun || previous?.record.fact === 'mayHaveRun';
+    const previous = prior && read(prior).record;
+    const attachments = previous?.attachments ?? [];
+    const digest = digestOf(item.text, attachments);
+    if (previous && previous.digest !== digest) throw new Error('recordMismatch');
+    const uncertain = item.mayHaveRun || previous?.fact === 'mayHaveRun';
     const record = inputRecord.parse({
-      messageId: item.id, conversationId: p.conversationId, source: 'user', hidden: false, goalId: null,
-      origin: previous?.record.origin ?? item.origin ?? [],
-      body, attachments, digest, fact: uncertain ? 'mayHaveRun' : 'never', ranIn: uncertain ? previous?.record.ranIn ?? p.conversationId : null,
+      messageId: item.id, conversationId: p.conversationId, source: 'user', hidden: false,
+      origin: previous?.origin ?? item.origin ?? [], digest, body: { content: item.text, timestamp: item.timestamp }, attachments,
+      fact: uncertain ? 'mayHaveRun' : 'never', ...(uncertain && { ranIn: previous?.ranIn ?? p.conversationId }),
     });
-    const files = JSON.stringify({ timestamp: item.timestamp, attachments, images });
     db.prepare(`INSERT INTO local_inputs(local_conversation_id,server_id,device_id,data_epoch,conversation_id,message_id,record,files,state,handoff_id)
-      VALUES(?,?,?,?,?,?,?,?,'waiting',?) ON CONFLICT DO UPDATE SET record=excluded.record, files=excluded.files,
+      VALUES(?,?,?,?,?,?,?,'{}','waiting',?) ON CONFLICT DO UPDATE SET record=excluded.record,
       handoff_id=COALESCE(excluded.handoff_id,local_inputs.handoff_id)`)
-      .run(...owner(p), item.id, JSON.stringify(record), files, p.handoffId ?? null);
+      .run(...owner(p), item.id, JSON.stringify(record), p.handoffId ?? null);
     return find(p, item.id);
   }
-  function resend(p, row, localConversationId, conversationId, messageId) {
-    const { record, files } = read(row);
-    const local = { ...p, localConversationId, conversationId };
-    if (find(local, messageId)) throw new Error('Duplicate local message');
-    const copy = save(local, { ...files, id: messageId, text: record.body,
+  function resend(p, row, messageId) {
+    const { record } = read(row);
+    if (find(p, messageId)) throw new Error('Duplicate local message');
+    const copy = save(p, { id: messageId, text: record.body.content, timestamp: record.body.timestamp,
       origin: [...record.origin, { conversationId: p.conversationId, messageId: p.messageId }] });
     close(row, 'ended');
     return copy;
-  }
-  function bind(p) {
-    const args = [p.dataEpoch, p.serverId, p.deviceId, p.conversationId];
-    db.prepare(`UPDATE local_inputs SET data_epoch=? WHERE server_id=? AND device_id=? AND conversation_id=? AND data_epoch=''
-      AND op_id IN (SELECT op_id FROM ops WHERE kind='followUp' AND asked_at IS NULL AND data_epoch='')`).run(...args);
-    return db.prepare(`UPDATE ops SET data_epoch=?,version=version+1 WHERE server_id=? AND device_id=? AND subject=?
-      AND kind='followUp' AND asked_at IS NULL AND data_epoch=''
-      RETURNING local_conversation_id AS localConversationId, message_id AS messageId`).all(...args);
   }
   function apply(action, p) {
     if (action === 'ops.get') {
@@ -273,28 +282,10 @@ function pendingActions(db, decode) {
       const upload = row && decode(row);
       return upload?.createRequestId === p.requestId ? upload : null;
     }
-    if (action === 'ops.list') return db.prepare("SELECT * FROM ops WHERE kind='followUp' ORDER BY position").all()
-      .map(row => storedFollowUp.parse({ ...JSON.parse(row.input), dataEpoch: row.data_epoch || undefined }));
     if (action === 'inputs.list') {
       if (p.messageIds) return db.prepare(`SELECT * FROM local_inputs WHERE local_conversation_id=?
         AND message_id IN (SELECT value FROM json_each(?)) ORDER BY position`).all(p.localConversationId, JSON.stringify(p.messageIds)).map(read);
       return db.prepare("SELECT * FROM local_inputs WHERE state!='ended' AND accepted=0 AND op_id IS NULL ORDER BY position").all().map(read);
-    }
-    if (action === 'ops.advance') return bind(p);
-    if (action === 'ops.open') {
-      const prior = find(p, p.messageId);
-      if (prior && (!prior.op_id || prior.accepted || prior.state !== 'waiting')) return false;
-      // An unanswered request can be held by the server. Only execution evidence advances the fact.
-      const row = save(p, { ...p, id: p.messageId, attachments: p.attachmentPaths, mayHaveRun: false });
-      const input = storedFollowUp.parse({ ...p, record: read(row).record, cloudConversationId: p.conversationId, localText: p.text });
-      const opId = row.op_id ?? JSON.stringify([...owner(p), p.requestId]);
-      const state = p.failure ? 'blocked' : p.mayHaveRun ? 'asked' : 'prepared';
-      db.prepare(`INSERT INTO ops(op_id,kind,local_conversation_id,server_id,device_id,data_epoch,subject,message_id,request_id,input,state,asked_at)
-        VALUES(?,'followUp',?,?,?,?,?,?,?,?,?,?) ON CONFLICT(op_id) DO UPDATE SET input=excluded.input,state=excluded.state,
-        asked_at=COALESCE(ops.asked_at,excluded.asked_at),version=ops.version+1`)
-        .run(opId, ...owner(p), p.messageId, p.requestId, JSON.stringify(input), state, p.mayHaveRun ? p.timestamp : null);
-      db.prepare('UPDATE local_inputs SET op_id=?,server_may_hold=? WHERE position=?').run(opId, Number(p.mayHaveRun), row.position);
-      return true;
     }
     if (action === 'inputs.save') {
       for (const item of p.inputs) {
@@ -322,16 +313,21 @@ function pendingActions(db, decode) {
       return db.prepare(`SELECT * FROM local_inputs WHERE ${scope} AND state='waiting' AND accepted=0 AND op_id IS NULL ORDER BY position`).all(...owner(p)).map(read);
     }
     let row = find(p, p.messageId);
-    if (!row || row.state === 'ended' || row.accepted) return false;
-    if (action === 'ops.finish') {
-      if (!row.op_id) return false;
-      if (p.outcome === 'runHere') return read(resend(p, row, p.newLocalId, p.newLocalId, p.newMessageId));
-      close(row, p.outcome === 'accepted' ? 'waiting' : 'ended', p.outcome === 'accepted');
-      return true;
-    }
-    if (row.op_id) return false;
+    if (!row || row.state === 'ended' || row.accepted || row.op_id) return false;
     if (action === 'inputs.decide') {
       if (row.state !== 'waiting') return false;
+      if (p.decision === 'return') {
+        // The server still has a message it handed over until it knows that it arrived.
+        if (!row.received && row.server_may_hold) return false;
+        const { record } = read(row);
+        const { serverId, deviceId, dataEpoch, conversationId, offer: { opId, task } } = p;
+        keepOffer({
+          opId, messageId: record.fact === 'never' ? p.messageId : randomUUID(), aside: true, task: { ...task, record },
+          ...(dataEpoch && { origin: { line: { serverId, deviceId, dataEpoch }, conversationId } }),
+        });
+        close(row, 'ended');
+        return true;
+      }
       close(row, p.decision === 'drop' ? 'ended' : 'waiting', p.decision === 'send');
       return true;
     }
@@ -339,7 +335,7 @@ function pendingActions(db, decode) {
     if (p.action === 'beginHere') {
       if (row.state !== 'waiting' || (record.fact === 'mayHaveRun') !== !!p.resendId) return false;
       const line = [p.serverId, p.deviceId, p.dataEpoch];
-      if (p.resendId) row = resend(p, row, p.localConversationId, p.conversationId, p.resendId);
+      if (p.resendId) row = resend(p, row, p.resendId);
       const current = read(row).record;
       const started = db.prepare('INSERT INTO started_here VALUES(?,?,?,?,?,?,?)');
       const seen = db.prepare('SELECT 1 FROM started_here WHERE server_id=? AND device_id=? AND data_epoch=? AND conversation_id=? AND message_id=?');

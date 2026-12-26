@@ -40,6 +40,8 @@ export interface OperationEnd {
   outcome?: NonNullable<Operation['outcome']>;
   /** The answer arrived in this round, or none was needed, so it is news. */
   isNew: boolean;
+  /** This computer has other server data by now, or none: the server of the record can neither be read nor told anything. */
+  left?: true;
 }
 
 /** What closes together with a record. */
@@ -294,7 +296,8 @@ export class OperationRound {
 
   /** The answer as it stands: one saved before this round is read again first, because the conversation went on since. */
   private async latest(op: Operation, outcome: NonNullable<Operation['outcome']>): Promise<NonNullable<Operation['outcome']>> {
-    if (this.concluded.has(op.opId) || op.kind === 'releaseUpload') return outcome;
+    // Neither of these is about a conversation.
+    if (this.concluded.has(op.opId) || op.kind === 'releaseUpload' || op.kind === 'backupSaved') return outcome;
     const found = await this.resultOf(op);
     return { ...outcome, now: found.now, ...(found.known && found.outcome === 'accepted' && { answer: found.result }) };
   }
@@ -466,13 +469,20 @@ export async function closeUnsent(opId: string, handlers: OperationHandlers): Pr
   return true;
 }
 
-/** Closes a record of other server data than the one this computer is connected to, whose answer never comes. */
+/**
+ * Closes a record of other server data than this computer has now: with its answer when it has one,
+ * else without. The record stays when it changed meanwhile.
+ */
 export async function closeLeft(op: Operation, handlers: OperationHandlers): Promise<void> {
-  const { done, record } = await invokeCloud<StepResult>('operations.advance', { opId: op.opId, version: op.version, change: { event: 'lineLeft' } });
-  if (!done) return;
+  let record = op;
+  if (op.outcome === undefined) {
+    const left = await invokeCloud<StepResult>('operations.advance', { opId: op.opId, version: op.version, change: { event: 'lineLeft' } });
+    if (!left.done) return;
+    record = left.record!;
+  }
   const all = await invokeCloud<Operation[]>('operations.list');
   const target = all.find(({ opId }) => opId === op.targetOpId);
-  await closeRecord({ op: record!, target, outcome: record!.outcome, isNew: false }, handlers[op.kind]!);
+  await closeRecord({ op: record, target, outcome: record.outcome, isNew: false, left: true }, handlers[op.kind]!);
 }
 
 /** The server takes the same request later. */

@@ -20,6 +20,7 @@ import { cloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
 import { transcriptForExport } from '@/core/cloud/serverTranscript';
 import * as handoff from '@/core/cloud/handoff';
 import * as rounds from '@/core/cloud/operationRounds';
+import * as savedCopy from '@/core/cloud/savedCopy';
 import type { LocalOffer } from '@/core/cloud/operations';
 import { operationParams, uuid } from '@/test/cloudOperations';
 import { runFailureText } from '@/core/cloud/runFailure';
@@ -750,6 +751,37 @@ describe('ChatView cloud sends', () => {
           useCloudTaskStore.getState().setConversations([{ ...device, locationCurrent: false }], cloudConnection.getSnapshot(), [], 'epoch-1');
         });
         expect(screen.getByTestId('take-back')).toHaveTextContent('Office');
+      });
+
+      it('says above the messages of a copy why it is there', async () => {
+        const copy = { id: 'copy', title: 'Notes', createdAt: 1, updatedAt: 1, savedCopy: true as const };
+        useChatStore.setState({
+          activeConversationId: 'copy', conversationIndex: { copy: { ...copy, messageCount: 1 } }, conversations: { copy: { ...copy, status: 'idle', messages: [FIRST] } },
+        } as never);
+        await act(async () => { render(<ChatView />); });
+        expect(screen.getByText(strings().chat.savedCopyNote)).toBeInTheDocument();
+      });
+
+      it('shows only what the server has once its data changed, and keeps what it had before in a copy', async () => {
+        const change = watchConnection();
+        await change('connected', 1);
+        const later = { id: 'later', role: 'assistant', content: 'After the backup', timestamp: 9 };
+        const messages = snapshot.files as Record<string, unknown>;
+        messages['messages.jsonl'] = `${JSON.stringify(FIRST)}\n${JSON.stringify(later)}\n`;
+        await openRemote({ ...remote, status: 'finished' }, 'epoch-1');
+        const shown = () => useChatStore.getState().conversations.remote.messages.map(({ id }) => id);
+        expect(shown()).toEqual([FIRST.id, 'later']);
+        messages['messages.jsonl'] = `${JSON.stringify(FIRST)}\n`;
+        snapshot.now = { ...now, dataEpoch: 'epoch-2' };
+        vi.spyOn(cloudConnection, 'connectionClock').mockReturnValue({ hello: { capabilities: ['inputs'], dataEpoch: 'epoch-2' }, correction: 0 } as never);
+        const save = vi.spyOn(savedCopy, 'saveBeforeReplacing').mockResolvedValue(undefined);
+        await change('connected', 2, 'epoch-2');
+        expect(shown()).toEqual([FIRST.id, 'later']);
+        await act(async () => {
+          useCloudTaskStore.getState().setConversations([{ ...remote, status: 'finished', contentRevision: 2 }], cloudConnection.getSnapshot(), [], 'epoch-2');
+        });
+        expect(shown()).toEqual([FIRST.id]);
+        expect(save).toHaveBeenCalledWith('remote', expect.objectContaining({ dataEpoch: 'epoch-2' }), { messages: [FIRST.id], inputs: [] });
       });
 
       it('reads the conversation again when what waits has changed', async () => {

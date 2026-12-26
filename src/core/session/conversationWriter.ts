@@ -110,6 +110,14 @@ export interface ConversationMeta {
     schemaVersion: number;
     importedAt: number;
   };
+  /** The server data the messages of a read-only copy were read from. See Conversation.shownFrom. */
+  shownFrom?: import('@/types').ServerData;
+  /** The conversation that already holds the messages of this read-only copy. See Conversation.savedAs. */
+  savedAs?: string;
+  /** Holds what was unfinished here when the server data changed. See Conversation.savedCopy. */
+  savedCopy?: true;
+  /** Goes to a server only when the person sends it there. See Conversation.localOnly. */
+  localOnly?: true;
 }
 
 export interface ConversationIndex {

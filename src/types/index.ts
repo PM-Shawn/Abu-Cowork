@@ -522,8 +522,11 @@ export interface Message {
   runErrorDetails?: UpstreamErrorDetails;
   /** Why a run failed before the sidecar accepted it (#549); drives the failed-row UI. */
   runErrorKind?: 'payload_too_large' | 'sidecar_unavailable' | 'dispatch_failed';
-  /** Set on an interrupted run that the application closed on; a run the user stopped carries none. */
-  runInterruptCause?: 'app_exit';
+  /**
+   * What ended an interrupted run: the application closed on it, or this computer lost the server
+   * that carried it out (`backupRestored`, `connectionLost`). A run the user stopped carries none.
+   */
+  runInterruptCause?: 'app_exit' | 'backupRestored' | 'connectionLost';
   toolCalls?: ToolCall[];
   /** Set on assistant messages created after present_files shipped; file cards read declarations instead of inferring from tool calls. */
   fileCards?: 'declared';
@@ -758,6 +761,24 @@ export interface Conversation {
     schemaVersion: number;
     importedAt: number;
   };
+  /**
+   * On a read-only copy of a conversation in the cloud: the server data its messages were read
+   * from. Before other data replaces them, what only this copy has is saved.
+   */
+  shownFrom?: ServerData;
+  /** On a read-only copy: the conversation of this computer that already holds its messages. */
+  savedAs?: string;
+  /** Holds what was unfinished here when the server data changed. It names its origin in the title. */
+  savedCopy?: true;
+  /** Goes on by itself: a server gets it only when the person sends it there. */
+  localOnly?: true;
+}
+
+/** The data of one server as one paired computer knows it. */
+export interface ServerData {
+  serverId: string;
+  deviceId: string;
+  dataEpoch: string;
 }
 
 // --- Agent ---

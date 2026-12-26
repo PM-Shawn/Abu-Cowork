@@ -156,7 +156,8 @@ export async function watchConversationMirrors(client: CloudClient, server: Pair
           const item = known.get(id);
           if (item && (item.location !== 'device' || item.deviceId !== server.deviceId)) continue;
           const granted = mirrorAllowed(server.serverId, server.deviceId, id);
-          if (!granted && !(meta.createdAt > connectedAt)) continue;
+          // A copy, and a conversation that goes on alone, reach the server when the person moves them there.
+          if (!granted && (meta.savedCopy || meta.localOnly || !(meta.createdAt > connectedAt))) continue;
           if (!granted) allowConversationMirror(server.serverId, server.deviceId, id);
           await mirrorLocalConversation(client.call.bind(client), meta, server.serverId, { connectedAt, received: item?.receivedLines });
         }

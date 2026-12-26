@@ -12,6 +12,7 @@ import { removeDevices } from '../../../server/src/store/devices';
 import { conversationPlace } from './conversationPlace';
 import { refreshCloudCopy } from './handoff';
 import { useHandoffStore } from './handoffStore';
+import { leaveOtherLines } from './leftLine';
 import { moveBackToThisComputer, takeBackToThisComputer } from './moveBack';
 
 const disk = await vi.hoisted(async () => (await import('@/test/cloudDeskFiles')).newDesk());
@@ -135,6 +136,25 @@ describe('a conversation nobody writes that is taken back to this computer', { t
     await home.online();
     await taken();
     expect(home.queue().map(({ id }) => id)).toEqual([message]);
+  });
+
+  it('is written from the copy here when this computer has left the server that gave it', async () => {
+    home.waiting();
+    restored();
+    await read();
+    const writes = Promise.withResolvers<void>();
+    disk.heldWrites.set('/Users/testuser/.abu/conversations/index.json', writes.promise);
+    await takeBackToThisComputer(ID);
+    await vi.waitFor(() => expect(home.desk.list()).toMatchObject([{ state: 'concluded' }]), { timeout: 15_000 });
+    home.offline();
+    await home.reopen();
+    writes.resolve();
+    await leaveOtherLines(() => ({ server: null }));
+    expect(home.entry()).toMatchObject({ title: 'Notes', readOnly: false });
+    expect(home.desk.list()).toEqual([]);
+    expect(home.queue()).toEqual([]);
+    expect(await home.desk.act('operations.offers')).toMatchObject([{ aside: true, task: { conversationId: ID, record: { fact: 'mayHaveRun', ranIn: ID } } }]);
+    expect(runAgentLoopDispatched).not.toHaveBeenCalled();
   });
 
   it('stays, and is read again, when it went on since the person saw it', async () => {

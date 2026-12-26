@@ -50,7 +50,8 @@ import type { DataLine } from './dataLine';
 import { useHandoffStore } from './handoffStore';
 import { holdUntilSendsRead, isCloudSendUnfinished, trackLocalDispatch } from './localDispatchHandoff';
 import { moveBackToThisComputer } from './moveBack';
-import { cancelMoveToCloud, closeMovesElsewhere, moveToCloud } from './moveToCloud';
+import { leaveOtherLines } from './leftLine';
+import { cancelMoveToCloud, moveToCloud } from './moveToCloud';
 import { operationHandlers } from './operationHandlers';
 import { startRound } from './operationRounds';
 import { restorePendingInputs, savePausedInputs } from './opRunner';
@@ -570,10 +571,14 @@ describe('a conversation of this computer that moves to the cloud', { timeout: 6
     await moveToCloud(ID);
     await answerLost();
     const snapshot = disk.connection.getSnapshot();
-    vi.spyOn(disk.connection, 'getSnapshot').mockReturnValue({ ...snapshot, status: 'offline', server: { ...snapshot.server!, serverId: 'another' } });
-    await closeMovesElsewhere();
+    const now = { ...snapshot, status: 'offline' as const, server: { ...snapshot.server!, serverId: 'another' } };
+    vi.spyOn(disk.connection, 'getSnapshot').mockReturnValue(now);
+    await leaveOtherLines(() => now);
     expect(phase()).toBe('device');
-    await vi.waitFor(() => expect(queue()).toMatchObject([{ id: next, mayHaveRun: true }]));
+    expect(queue()).toEqual([]);
+    expect(await desk.act('operations.offers')).toMatchObject([{
+      aside: true, origin: { conversationId: ID }, task: { conversationId: ID, record: { fact: 'mayHaveRun', ranIn: ID } },
+    }]);
     expect(desk.list().filter(({ kind }) => kind === 'toCloud')).toEqual([]);
   });
 

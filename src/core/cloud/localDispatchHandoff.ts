@@ -33,6 +33,12 @@ export function locallyWritable(id: string, conversation?: { readOnly?: boolean 
 
 const dispatches = new Map<string, Map<Promise<void>, Promise<void>>>();
 
+/** The end of what runs in the conversation on this computer now; undefined when nothing does. */
+export function localRunEnd(conversationId: string): Promise<unknown> | undefined {
+  const active = dispatches.get(conversationId);
+  return active && Promise.all(active.keys());
+}
+
 export function isConversationHandoffActive(conversationId: string): boolean {
   return handoffs.has(conversationId);
 }

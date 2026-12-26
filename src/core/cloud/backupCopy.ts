@@ -1,10 +1,11 @@
-import { RpcErrorCode, type methods } from '@abu/protocol';
+import type { methods } from '@abu/protocol';
 import { z } from 'zod';
-import { CloudDisconnectedError, CloudRpcError, type CloudClient, type HelloResult, type PairedServer } from '@/core/cloud/client';
+import { CloudDisconnectedError, type CloudClient, type HelloResult, type PairedServer } from '@/core/cloud/client';
 import type { CloudConnection } from '@/core/cloud/connection';
 import { lineOf, type DataLine } from '@/core/cloud/dataLine';
-import { CloudHostError, invokeCloud, isConnectionLoss } from '@/core/cloud/bridge';
+import { CloudHostError, invokeCloud } from '@/core/cloud/bridge';
 import { isCurrentCloudConnection } from '@/core/cloud/currentConnection';
+import { refreshOperations } from '@/core/cloud/operationRounds';
 import { getI18n } from '@/i18n';
 import { useToastStore } from '@/stores/toastStore';
 
@@ -28,41 +29,11 @@ function rememberDigest(backup: BackupItem, path: string) {
   rememberSaved('abu-backup-sha256:' + path, backup.sha256);
 }
 
-async function receive(serverId: string, token: string, transfer: BackupTransfer, name?: string) {
-  const saved = await invokeCloud<{ name: string; path: string }>('backup.receive', { serverId, token, transfer, ...(name && { name }) });
+/** `to`: the name of an automatic copy, or the server data that made a manual backup, which hears of the file once it is in place. */
+async function receive(serverId: string, token: string, transfer: BackupTransfer, to: { name: string } | { dataEpoch: string }) {
+  const saved = await invokeCloud<{ name: string; path: string }>('backup.receive', { serverId, token, transfer, ...to });
   rememberDigest(transfer, saved.path);
   return saved;
-}
-
-/** The manual backups saved on this computer whose report (`backup.saved`) the server has not answered. */
-const pendingSaved = z.array(z.string().min(1));
-const pendingSavedKey = ({ serverId, deviceId }: Computer) =>
-  `abu-backup-saved-pending:${encodeURIComponent(serverId)}:${encodeURIComponent(deviceId)}`;
-
-function readPendingSaved(computer: Computer): string[] {
-  const raw = localStorage.getItem(pendingSavedKey(computer));
-  return raw === null ? [] : pendingSaved.parse(JSON.parse(raw));
-}
-
-function writePendingSaved(computer: Computer, ids: string[]) {
-  rememberSaved(pendingSavedKey(computer), ids.length ? JSON.stringify(ids) : null);
-}
-
-/**
- * Reports the manual backup `id` saved, recorded as waiting for the server's answer until the
- * server gives one. Resolves false when the connection ended first, the request or its answer
- * lost, or when the server was in maintenance: the next connection reports it again
- * (`confirmSavedBackups`), which the server answers the same. Any other failure is the server's
- * last word on it and is thrown.
- */
-async function reportSaved(connection: Pick<CloudClient, 'call'>, computer: Computer, id: string): Promise<boolean> {
-  const answered = await connection.call('backup.saved', { id }).then(() => true, (error: unknown) => {
-    if (isConnectionLoss(error) || (error instanceof CloudRpcError && error.code === RpcErrorCode.maintenance)) return false;
-    writePendingSaved(computer, readPendingSaved(computer).filter(pending => pending !== id));
-    throw error;
-  });
-  if (answered) writePendingSaved(computer, readPendingSaved(computer).filter(pending => pending !== id));
-  return answered;
 }
 
 /** Throws once the connection, or unless `allowClosed` the settings window, the operation began with is gone. */
@@ -78,36 +49,18 @@ interface BackupSteps {
 /**
  * Makes a backup and writes it where the user chooses. The server keeps the archive until it
  * hears the file is in place (`backup.saved`), so a save that fails loses nothing on the server.
+ * The main process puts the file in its place together with the record that tells the server.
  */
-export async function saveBackupToComputer(connection: Pick<CloudClient, 'call'>, computer: Computer, title: string, steps?: BackupSteps) {
-  const destination = await invokeCloud<Destination | null>('backup.choose', { serverId: computer.serverId, title, mode: 'manual' });
+export async function saveBackupToComputer(connection: Pick<CloudClient, 'call'>, line: DataLine, title: string, steps?: BackupSteps) {
+  const destination = await invokeCloud<Destination | null>('backup.choose', { serverId: line.serverId, title, mode: 'manual' });
   steps?.check();
   if (!destination || (steps && !await steps.prepare())) return false;
   steps?.check();
   const transfer = await connection.call('backup.create', { clientRequestId: crypto.randomUUID() });
   steps?.check(true);
-  await receive(computer.serverId, destination.token, transfer);
-  writePendingSaved(computer, [...readPendingSaved(computer).filter(pending => pending !== transfer.id), transfer.id]);
-  // The backup is made once its file is in place. With another server paired by now, the report
-  // waits for the next connection to the server that made it.
-  if (!steps || steps.paired()) await reportSaved(connection, computer, transfer.id);
+  await receive(line.serverId, destination.token, transfer, { dataEpoch: line.dataEpoch });
+  await refreshOperations();
   return true;
-}
-
-/**
- * Reports again the saved backups whose report the server has not answered, on a new connection
- * to `computer`'s server. A refusal ends the report and is shown as a notice.
- */
-export async function confirmSavedBackups(connection: Pick<CloudClient, 'call'>, computer: Computer, current?: () => boolean): Promise<void> {
-  for (const id of readPendingSaved(computer)) {
-    if (current && !current()) return;
-    const answered = await reportSaved(connection, computer, id).then(undefined, (error: unknown) => {
-      console.error('[cloud] the server refused the report of a saved backup:', error instanceof Error ? error.name : 'Error');
-      useToastStore.getState().addToast({ type: 'error', title: getI18n().cloud.management.backupSavedUnconfirmed });
-      return true;
-    });
-    if (!answered) return;
-  }
 }
 
 type RestoreOffer = Extract<z.output<typeof methods['backup.restore']['result']>, { stage: 'prepare' }>;
@@ -345,7 +298,7 @@ async function synchronizeCopy(connection: CloudConnection, server: DataLine, ch
       settings.incoming = { name, sha256: transfer.sha256 };
       recordSettings(server, settings);
       check();
-      return receive(serverId, token, transfer, name);
+      return receive(serverId, token, transfer, { name });
     }, remove, settings.copy, copy => {
       settings.copy = copy;
       delete settings.incoming;
@@ -479,7 +432,6 @@ export function observeBackupConnection(connection: CloudConnection) {
     if (lastServer === key && lastRevision === revision) return;
     lastServer = key;
     lastRevision = revision;
-    void confirmSavedBackups(connection.on(server), server, () => isCurrentCloudConnection(connection.getSnapshot(), server, revision));
     restartCopies(connection);
   };
   connection.subscribe(connected);

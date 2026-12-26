@@ -26,6 +26,7 @@ import type { ShareBundle } from '../core/session/shareBundle';
 import type { PermissionMode } from '../core/permissions/permissionMode';
 import { acceptConversationPermissionMode } from '../core/session/conversationPermissionMode';
 import { compareByRecentActivity, lastUserMessageAt, withLastUserMessageAt } from '../core/session/conversationActivity';
+import { serverCopyFields } from '../core/session/serverCopyFields';
 import type { ChatReference } from '@/types/chatReference';
 import type { ExpertContact, ExpertContactReceipt } from '@/types/expertContact';
 import type { ConversationAppBinding } from '@/types/app';
@@ -3068,6 +3069,7 @@ export const useChatStore = create<ChatStore>()(withDisplay(
               projectId: meta.projectId,
               readOnly: meta.readOnly,
               importedFrom: meta.importedFrom,
+              ...serverCopyFields(meta),
               ...restoredPermissionMode(meta),
             };
           });

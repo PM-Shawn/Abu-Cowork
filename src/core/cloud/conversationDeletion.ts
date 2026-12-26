@@ -13,12 +13,12 @@ import { invokeCloud } from './bridge';
 import { cloudConnection, type CloudConnection } from './connection';
 import { lineOf, sameLine, type DataLine } from './dataLine';
 import { cloudConversationOf, conversationPlace, type ConversationPlaceInput } from './conversationPlace';
-import { deletionOf, revokeFor, revokeOfMove } from './endingRequests';
 import { localConversationId, useHandoffStore } from './handoffStore';
 import { holdsOwnContent, keepHere } from './keptConversation';
 import { composerIsEmpty } from './messageEdits';
 import { refreshOperations, watchOperations, type OperationEnd, type OperationHandler } from './operationRounds';
-import { messageOf, revokeOf, type LocalOffer, type NewOperation, type Operation } from './operations';
+import { deletionOf, messageOf, revokeFor, revokeOf, revokeOfMove, type LocalOffer, type NewOperation, type Operation } from './operations';
+import { isLeftBehind, saveCopy } from './savedCopy';
 import { leaveCloud } from './serverStartedRecord';
 
 /**
@@ -120,7 +120,7 @@ function writtenHere(entry: Pick<ConversationMeta, 'readOnly' | 'importedFrom'> 
  * Undefined when it is in neither; null when the sidebar lists none and the index on disk cannot
  * be read, so the conversation may be on disk.
  */
-export async function entryHere(id: string): Promise<Pick<ConversationMeta, 'readOnly' | 'importedFrom'> | null | undefined> {
+export async function entryHere(id: string): Promise<ConversationMeta | null | undefined> {
   const shown = useChatStore.getState().conversationIndex[id];
   if (shown !== undefined) return shown;
   const { entries } = await loadIndex();
@@ -212,6 +212,7 @@ async function lookAgain(): Promise<void> {
  * - While a record of the conversation is open the copy is left to it, and looked at again after.
  * - A conversation this computer writes (`readOnly` false, or `importedFrom`) stays as it is, with
  *   its commands running.
+ * - A copy shown from other server data is saved as a conversation of its own first (`savedCopy.ts`).
  * - A copy with something of the person that the server never showed stays, and goes on here by
  *   itself (`keepHere`).
  * - Any other is deleted by the rule of every delete here: its background commands are stopped
@@ -254,6 +255,9 @@ async function deleteCopy(copy: CopyOfServerConversation, connection: CopyConnec
       useCloudTaskStore.getState().unlink(localId);
       return true;
     }
+    const present = { serverId, deviceId, dataEpoch };
+    // Shown from other server data: the server may have it no longer without anyone having deleted it.
+    if (entry !== null && isLeftBehind(localId, entry, present)) await saveCopy(localId, { present, all: true });
     if (await holdsOwnContent(localId)) {
       // It is written here once its record can be read.
       if (entry === null) return false;

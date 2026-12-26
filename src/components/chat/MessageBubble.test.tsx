@@ -10,6 +10,7 @@ import { DesignSystemProvider } from '@/components/ds/provider';
 import { getI18n, initLanguage } from '@/i18n';
 import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore, type CloudSendRequest } from '@/stores/cloudTaskStore';
+import { getComposerDraftKey, readComposerDraft } from '@/stores/composerDraftStore';
 import type { Conversation, Message } from '@/types';
 import MessageBubble from './MessageBubble';
 import type { RedoEntry } from './RedoTurnDialog';
@@ -173,6 +174,45 @@ describe('MessageBubble user run status', () => {
     expect(screen.getByText('Connection recovery failed')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
     expect(screen.queryByText(message.runError as string)).not.toBeInTheDocument();
+  });
+
+  describe('a turn whose result stayed in the cloud', () => {
+    const lost = (runInterruptCause: Message['runInterruptCause']): Message => ({ ...baseMessage, runState: 'interrupted', runInterruptCause });
+
+    it.each([['backupRestored', 'runLostToBackup'], ['connectionLost', 'runLostToDisconnect']] as const)('says why, and that it may run twice (%s)', (cause, text) => {
+      setConversation(lost(cause), 'idle');
+      render(<MessageBubble message={lost(cause)} />);
+      const { chat, cloud } = getI18n();
+      const notice = screen.getByRole('status');
+      expect(notice).toHaveTextContent(`${chat[text]} ${chat.runLostSendAgain}`);
+      expect(within(notice).queryByRole('button', { name: chat.runResend })).not.toBeInTheDocument();
+      expect(within(notice).queryByRole('button', { name: cloud.openThatConversation })).not.toBeInTheDocument();
+    });
+
+    it('copies its words into the message field, and sends nothing', async () => {
+      setConversation(lost('backupRestored'), 'idle');
+      render(<MessageBubble message={lost('backupRestored')} />);
+      fireEvent.click(screen.getByRole('button', { name: getI18n().chat.copyToComposer }));
+      await waitFor(() => expect(readComposerDraft(getComposerDraftKey('conversation-1')).text).toBe(baseMessage.content));
+      expect(runAgentLoopDispatched).not.toHaveBeenCalled();
+    });
+
+    it('offers no copy in a read-only conversation', () => {
+      setConversation(lost('backupRestored'), 'idle', { readOnly: true });
+      render(<MessageBubble message={lost('backupRestored')} readOnly />);
+      expect(screen.queryByRole('button', { name: getI18n().chat.copyToComposer })).not.toBeInTheDocument();
+    });
+
+    it('leads to the conversation it was copied from', () => {
+      setConversation(lost('backupRestored'), 'idle');
+      const switchConversation = vi.spyOn(useChatStore.getState(), 'switchConversation').mockResolvedValue(undefined);
+      useChatStore.setState({ conversationIndex: { original: { id: 'original', title: 'Notes', createdAt: 1, updatedAt: 1, messageCount: 1, savedAs: 'conversation-1' } } });
+      render(<MessageBubble message={lost('backupRestored')} />);
+      fireEvent.click(screen.getByRole('button', { name: getI18n().cloud.openThatConversation }));
+      expect(switchConversation).toHaveBeenCalledWith('original');
+      switchConversation.mockRestore();
+      useChatStore.setState({ conversationIndex: {} });
+    });
   });
 
   describe('a turn the application closed on', () => {

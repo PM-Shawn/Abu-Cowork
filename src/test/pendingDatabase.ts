@@ -5,6 +5,8 @@ import { onTestFinished } from 'vitest';
 
 const { createUploadRecords } = createRequire(import.meta.url)('../../electron/cloud/uploadRecords.cjs');
 
+const window = { isDestroyed: () => false };
+
 /** Keep the actual main-process SQLite file across simulated desktop restarts. */
 export function pendingDatabase() {
   mkdirSync(resolve('.agent'), { recursive: true });
@@ -23,6 +25,9 @@ export function pendingDatabase() {
       records = createUploadRecords(home);
     },
     dispatch(action: string, request: Record<string, unknown>) {
+      if (action.startsWith('operations.')) return records.operations.dispatch(action, request, window);
+      // The conversations of these tests have no files beside their messages.
+      if (action === 'file.copyConversation') return { from: `${home}/conversations/${request.from}`, to: `${home}/conversations/${request.to}` };
       return records.pending(action, request);
     },
   };

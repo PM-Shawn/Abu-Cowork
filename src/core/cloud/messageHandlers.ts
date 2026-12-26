@@ -221,8 +221,10 @@ export const messageHandlers: OperationHandlers = { followUp, setGoal, pause, co
 
 /** The end of a revoke that takes back a later message or a goal. */
 export async function settleReturn(end: OperationEnd): Promise<Following | undefined> {
-  const { op, target, outcome, isNew } = end;
-  if (op.then === 'dropLocal' || await deletedHere(target!)) return undefined;
+  const { op, target, outcome, isNew, left } = end;
+  if (await deletedHere(target!)) return undefined;
+  // The delete behind it never reaches a server this computer has left, so the conversation stays with its message.
+  if (op.then === 'dropLocal' && !left) return undefined;
   if ((outcome?.answer as { input?: string } | undefined)?.input !== 'committed') return { offer: true };
   if (isNew && !outcome?.now?.deleted) notice('info', getI18n().cloud.messageReceived);
   return received(target!, end);

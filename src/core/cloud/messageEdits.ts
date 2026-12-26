@@ -31,7 +31,7 @@ import { useHandoffStore } from './handoffStore';
 import { savedImagePaths } from './messageFiles';
 import { refreshOperations } from './operationRounds';
 import type { LocalOffer, LocalTask } from './operations';
-import { returnQueuedInput } from './opRunner';
+import { returnQueuedInput, showHeldInputs } from './opRunner';
 
 type EditedTask = Omit<LocalTask, 'record'>;
 type Draft = Omit<ComposerDraft, 'editing'>;
@@ -232,8 +232,28 @@ function draftOfWords(message: string): Draft {
 }
 
 /** A message of the queue as the conversation keeps one that waits for the person. */
-export const taskOfQueued = (localId: string, { text, images, timestamp }: QueuedInput): Promise<EditedTask> =>
-  taskOf(localId, { ...draftOfWords(text), images: images ?? [] }, timestamp);
+export async function taskOfQueued(localId: string, { text, images, timestamp, imageEditRequest }: QueuedInput): Promise<EditedTask> {
+  const task = await taskOf(localId, { ...draftOfWords(text), images: images ?? [] }, timestamp);
+  if (!imageEditRequest) return task;
+  return {
+    ...task, imageEdit: imageEditRequest as unknown as EditedTask['imageEdit'],
+    filePaths: [...task.filePaths, ...imageEditRequest.attachmentRefs.map(({ fileRef }) => fileRef.originalPath)],
+  };
+}
+
+/** What the message field of `localId` holds that is no message yet, as one that waits for the person. */
+export async function taskOfField(localId: string): Promise<EditedTask | undefined> {
+  const draft = ownDraft(composerKey(localId));
+  return draft.editing || !holdsMessage(draft) ? undefined : taskOf(localId, draft, Date.now());
+}
+
+/** The message in the field of `localId`, by its record. */
+export const editedOffer = (localId: string): string | undefined => readComposerDraft(composerKey(localId)).editing?.opId;
+
+/** What the field held waits in another conversation. */
+export function emptyField(localId: string): void {
+  writeComposerDraft(composerKey(localId), { text: '', images: [], files: [], references: [], selectedSkill: null, selectedAgent: null });
+}
 
 /** 「放回输入框」 of a message from the cloud that waits on this computer: it stays the message it was. */
 export async function putInputBack(localId: string, item: QueuedInput): Promise<void> {
@@ -262,6 +282,18 @@ export async function putWordsBack(localId: string, message: string, take: () =>
   await refreshOperations();
 }
 
+/** 「复制到输入框」 of a message in the conversation, with its words `text`. In a field that holds something it waits as a message of its own. */
+export async function copyToField(localId: string, text: string, content: Message['content']): Promise<void> {
+  const images = await Promise.all((rebuildImageAttachments(content, `copy-${crypto.randomUUID()}`) ?? []).map(withPicture));
+  const draft = { ...draftOfWords(text), images };
+  if (composerIsEmpty(localId)) {
+    writeComposerDraft(composerKey(localId), draft);
+    return;
+  }
+  await inTurn(async () => invokeCloud('operations.keepOffer', { offer: await asideOf(localId, draft) }));
+  await refreshOperations();
+}
+
 /**
  * Sends the edited message from the field. `send` says with `accepted` that the message has gone,
  * and answers `false` when it stays; the message waits no longer in the first case only.
@@ -273,9 +305,10 @@ export async function sendEdited(
   let gone: Promise<void> | undefined;
   const accepted = () => {
     gone ??= inTurn(async () => {
-      await invokeCloud('operations.closeOffer', { opId });
+      // A message that went to the server took its row along; the row of any other goes with a run here.
+      await invokeCloud('operations.closeOffer', { opId, startedIn: task.conversationId });
       unlink(key, opId);
-    }).then(refreshOperations);
+    }).then(showHeldInputs);
   };
   leaving.add(opId);
   try {

@@ -41,13 +41,13 @@ import { nobodyWrites } from './conversationPlace';
 import { addServedTeam } from './conversationTeams';
 import { readAnywhere, readChunks } from './copyRead';
 import { sameLine, type DataLine } from './dataLine';
-import { revokeOfMove } from './endingRequests';
 import {
-  arrivingTeam, claim, copyRefreshEnded, deps, goByServerList, holdsClaim, installFiles, listConversations, packagedTeamId, PairChangedError,
+  arrivingTeam, claim, copyRefreshEnded, deps, goByServerList, holdsClaim, listConversations, packagedTeamId, PairChangedError,
   readCopyAfterMove, refreshCloudCopy, releaseClaim, setSent, state as setPhase, zEntry,
 } from './handoff';
 import { currentInputOrigin, localConversationId, serverConversationId, setWritableOn, useHandoffStore, type HandoffState, type MoveBack } from './handoffStore';
 import { acknowledgeTaken } from './installedMessages';
+import { installFiles } from './localCopy';
 import { beginConversationHandoff } from './localDispatchHandoff';
 import { keepMessageFiles } from './messageFiles';
 import { picturesHere, placeImageEdits, type MovedPictures } from './movedImageEdits';
@@ -55,7 +55,7 @@ import { logMoveFailure, MoveRefusedError } from './moveFailure';
 import {
   closeUnsent, operationsChanged, refreshOperations, RoundEnded, TryAgain, type OperationEnd, type OperationHandler, type OperationRound,
 } from './operationRounds';
-import { receivedPackage, revokeOf, type NewOperation, type Operation, type StepResult } from './operations';
+import { receivedPackage, revokeOf, revokeOfMove, type NewOperation, type Operation, type StepResult } from './operations';
 import { queued, savePausedInputs } from './opRunner';
 import type { LocalInput } from './pendingOps';
 import { turnRecorder, writeBack } from './writeBack';
@@ -145,10 +145,27 @@ async function receive(op: Operation, round: OperationRound): Promise<true> {
     })), PACKAGE_LIMIT_BYTES);
   // The move changed while its package was read.
   if (json === null) throw new TryAgain();
-  const payload = handoffPayload.parse(JSON.parse(json));
-  const team = await arrivingTeam(callsOf(op, round), packagedTeamId(payload.package.files['index.json'], op.subject));
-  await round.received(op, { ...payload, ...(team !== undefined && { team }) });
+  try {
+    const payload = handoffPayload.parse(JSON.parse(json));
+    const team = await arrivingTeam(callsOf(op, round), packagedTeamId(payload.package.files['index.json'], op.subject));
+    await round.received(op, { ...payload, ...(team !== undefined && { team }) });
+  } catch (error) {
+    await leaveInCloud(op, round, error);
+  }
   return true;
+}
+
+/** The moves this computer took back because it could not write what arrived. */
+const unwritten = new Set<string>();
+
+/** What arrived cannot be written here: the conversation stays in the cloud, where it goes on as before. */
+async function leaveInCloud(op: Operation, round: OperationRound, error: unknown): Promise<void> {
+  if (error instanceof TryAgain || error instanceof RoundEnded) throw error;
+  if (isConnectionLoss(error)) throw new TryAgain();
+  logMoveFailure(error);
+  unwritten.add(op.opId);
+  await round.host('operations.open', { operations: [revokeOfMove(op)] });
+  await round.refresh();
 }
 
 async function packageOf({ opId }: Operation) {
@@ -282,9 +299,6 @@ async function fetchPictures(op: Operation, round: OperationRound, id: string, {
   return true;
 }
 
-/** The moves this computer took back because it could not write what arrived. */
-const unwritten = new Set<string>();
-
 async function writeHere(op: Operation, round: OperationRound): Promise<true> {
   const id = localIdOf(op);
   let written: boolean;
@@ -294,13 +308,7 @@ async function writeHere(op: Operation, round: OperationRound): Promise<true> {
     if (!await fetchResults(op, round, id, content) || !await fetchPictures(op, round, id, content)) return true;
     written = await writeChanges(op, round, id, content);
   } catch (error) {
-    if (error instanceof TryAgain || error instanceof RoundEnded) throw error;
-    if (isConnectionLoss(error)) throw new TryAgain();
-    // The conversation stays in the cloud, where it goes on as before.
-    logMoveFailure(error);
-    unwritten.add(op.opId);
-    await round.host('operations.open', { operations: [revokeOfMove(op)] });
-    await round.refresh();
+    await leaveInCloud(op, round, error);
     return true;
   }
   if (written) return complete(op, round);
@@ -415,8 +423,9 @@ async function writeConversation(op: Operation, id: string, now: ConversationNow
     }));
     const old = (await loadIndex()).entries[id];
     const messages = await loadMessages(id, { strictRead: true });
+    const { shownFrom: _from, savedAs: _saved, localOnly: _local, ...kept } = old ?? {};
     const entry = {
-      ...old, ...meta, id, teamId, readOnly: false, permissionMode: arriving.permissionMode,
+      ...kept, ...meta, id, teamId, readOnly: false, permissionMode: arriving.permissionMode,
       workspacePath: arriving.folder, goal: arriving.goal ? sanitizeGoalState(arriving.goal) : undefined,
       model: meta.model ?? old?.model, messageCount: messages.length,
     };
@@ -497,17 +506,21 @@ async function dropInputs(op: Operation, records: MovedInputs['records']): Promi
   });
 }
 
-/** Writes the conversation here and has the server know that its messages arrived. `records`: those it handed over. */
+/**
+ * Writes the conversation here and has the server know that its messages arrived, unless this
+ * computer has left it. `records`: those it handed over.
+ */
 async function arrive(
-  op: Operation, id: string, now: ConversationNow, records: () => MovedInputs['records'] | Promise<MovedInputs['records']>,
+  { left }: OperationEnd, op: Operation, id: string, now: ConversationNow, records: () => MovedInputs['records'] | Promise<MovedInputs['records']>,
   read?: (op: Operation, id: string) => Promise<Arriving>,
 ): Promise<void> {
   if (!await wasDeletedHere(op, id)) {
     await install(op, now, read);
+    if (left) return;
     await confirmInputs(op, id);
     if (!await wasDeletedHere({ ...op, installed: true }, id)) return;
   }
-  await dropInputs(op, await records());
+  if (!left) await dropInputs(op, await records());
 }
 
 /** Why the conversation is still in the cloud, when the person did not take the move back. */
@@ -544,13 +557,13 @@ async function settle(end: OperationEnd): Promise<undefined> {
     useCloudTaskStore.getState().setNeedsFolder(id, false);
     forget(id);
     setPhase(id, 'cloud');
-    if (cloudConnection.getSnapshot().status === 'connected') await readCopyAfterMove(id);
+    if (!end.left && cloudConnection.getSnapshot().status === 'connected') await readCopyAfterMove(id);
     return undefined;
   }
   const now = end.outcome!.now!;
-  await arrive(op, id, now, async () => inputsOf(await packageOf(op)).records);
+  await arrive(end, op, id, now, async () => inputsOf(await packageOf(op)).records);
   forget(id);
-  if (!isOurs(now)) await readCopyAfterMove(id);
+  if (!end.left && !isOurs(now)) await readCopyAfterMove(id);
   if (end.target === undefined) end.op = (await invokeCloud<Operation | null>('operations.get', { opId: op.opId }))!;
   return undefined;
 }
@@ -639,10 +652,19 @@ async function staysThere(op: Operation, now: ConversationNow | undefined, isNew
 
 type Taken = Extract<z.output<(typeof methods)['handoff.reclaim']['result']>, { place: 'taken' }>;
 
-/** What the server has of the conversation this computer has just taken; only this computer changes it now. */
-const arrivingTaken = ({ records, positions }: Taken) => async (op: Operation, id: string): Promise<Arriving> => {
-  const { call } = cloudConnection.on(op.line);
-  const read = await readAnywhere(call, op.subject);
+/** The messages that come along all wait for the person. */
+const inputsTaken = ({ records, positions }: Taken): MovedInputs => ({
+  hold: 'user', records,
+  positions: positions.map(({ messageId, position, seenFact }) => ({ messageId, state: 'waiting', position, ...(seenFact && { seenFact }) })),
+});
+
+/**
+ * What the server has of the conversation this computer has just taken; only this computer changes
+ * it now. Once this computer has left the server, the copy here is what there is of it.
+ */
+const arrivingTaken = (taken: Taken, left?: true) => async (op: Operation, id: string): Promise<Arriving> => {
+  const server = left ? undefined : cloudConnection.on(op.line);
+  const read = server ? await readAnywhere(server.call, op.subject) : 'deleted';
   const old = (await loadIndex()).entries[id];
   // Deleted on another device meanwhile: the copy here is what is left of it.
   if (read === 'deleted' && !old) throw new TryAgain();
@@ -655,11 +677,8 @@ const arrivingTaken = ({ records, positions }: Taken) => async (op: Operation, i
   const held = await Promise.all(names.map(async name => rendererConversationFs.exists(await join(directory, name))));
   return {
     files, goal: entry.goal, plannedSteps: [], permissionMode: entry.permissionMode ?? old?.permissionMode ?? 'standard',
-    inputs: {
-      hold: 'user', records,
-      positions: positions.map(({ messageId, position, seenFact }) => ({ messageId, state: 'waiting', position, ...(seenFact && { seenFact }) })),
-    },
-    team: await arrivingTeam({ call }, packagedTeamId(files['index.json'], op.subject)),
+    inputs: inputsTaken(taken),
+    team: await arrivingTeam(server, packagedTeamId(files['index.json'], op.subject)),
     results: new Set(names.filter((_name, index) => held[index])), pictures: new Map(), folder: old?.workspacePath, notice: getI18n().cloudRun.takenToDevice,
   };
 };
@@ -677,10 +696,16 @@ export const reclaim: OperationHandler = {
     const now = outcome!.now!;
     const id = localIdOf(op);
     const taken = answer as Taken;
-    if (now.deleted && await entryHere(id) === undefined) await dropInputs(op, taken.records);
-    else await arrive(op, id, now, () => taken.records, arrivingTaken(taken));
+    const hereNow = await entryHere(id) !== undefined;
+    if (!hereNow && end.left) {
+      // Nothing but its messages can still be kept.
+      if (!now.deleted) {
+        await invokeCloud('inputs.receive', { ...originOf(op), localConversationId: id, handoffId: handoffIdOf(op), inputs: inputsTaken(taken), saved: [] });
+      }
+    } else if (now.deleted && !hereNow) await dropInputs(op, taken.records);
+    else await arrive(end, op, id, now, () => taken.records, arrivingTaken(taken, end.left));
     forget(id);
-    if (!isOurs(now)) await readCopyAfterMove(id);
+    if (!end.left && !isOurs(now)) await readCopyAfterMove(id);
     end.op = (await invokeCloud<Operation | null>('operations.get', { opId: op.opId }))!;
     return undefined;
   },

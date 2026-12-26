@@ -36,6 +36,11 @@ export function operationDesk(line: DataLine, openBulk: () => Bulk = takesAll) {
   mkdirSync(resolve('.agent'), { recursive: true });
   const home = mkdtempSync(resolve('.agent/operation-desk-'));
   let { records, files } = open();
+  /** Where the person saves a backup, and what the server sends of it. */
+  const backup = { path: join(home, 'Abu.abubackup'), bytes: Buffer.from('backup') };
+  const backups = load('../../electron/cloud/backup.cjs').createBackupHost(home, () => ({
+    download: (_server: unknown, _transfer: unknown, write: (chunk: Buffer) => Promise<void>) => write(backup.bytes),
+  }), { showSaveDialog: async () => ({ filePath: backup.path }) }, () => records.operations);
   /** What the server has said on each connection, as the main process notes it. */
   const reads = createConnectionReads();
   let links = 0;
@@ -48,6 +53,7 @@ export function operationDesk(line: DataLine, openBulk: () => Bulk = takesAll) {
     if (action.startsWith('operations.')) return act(action, request);
     if (action.startsWith('inputs.')) return plain(records.pending(action, request));
     if (/^(upload|file)\./.test(action)) return plain(await files.dispatch(action, request, line));
+    if (action.startsWith('backup.')) return plain(await backups.dispatch(action, request, line));
     return action === 'writeBack.list' ? [] : null;
   };
   shell.__ABU_SHELL__ = {
@@ -59,6 +65,7 @@ export function operationDesk(line: DataLine, openBulk: () => Bulk = takesAll) {
   onTestFinished(async () => {
     shell.__ABU_SHELL__ = before;
     await files.dispose();
+    await backups.close();
     records.close();
     rmSync(home, { recursive: true });
   });
@@ -83,7 +90,7 @@ export function operationDesk(line: DataLine, openBulk: () => Bulk = takesAll) {
   }
 
   return {
-    home,
+    home, backup,
     /** A folder of this computer the test may fill. */
     folder(name: string) {
       const path = join(home, 'folders', name);

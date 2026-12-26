@@ -122,6 +122,7 @@ export default memo(function ConversationRow({
           </span>
         )}
         {conv?.importedFrom && <ImportedBadge importedAt={conv.importedFrom.importedAt} />}
+        {conv?.savedCopy && <span className="inline-flex shrink-0 rounded-control bg-surface"><Tag>{t.chat.savedCopyTag}</Tag></span>}
         {conv?.appBinding && appsLabOn !== undefined && appBindingShown(conv.appBinding, appsLabOn) && (
           <span title={resolveText(conv.appBinding.appName)} data-testid="conversation-app-icon">
             <AppLogo name={resolveText(conv.appBinding.appName)} logo={conv.appBinding.appLogo} logoDark={conv.appBinding.appLogoDark} icon={conv.appBinding.appIcon} size="sm" className="rounded-control" />

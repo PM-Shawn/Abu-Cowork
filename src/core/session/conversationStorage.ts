@@ -22,6 +22,7 @@ import { findToolResultImageSnapshot, refreshOutputManifest } from './outputSnap
 import { APP_VERSION } from '@/utils/version';
 import { acceptConversationPermissionMode } from './conversationPermissionMode';
 import { lastUserMessageAt } from './conversationActivity';
+import { serverCopyFields } from './serverCopyFields';
 import { hasElectronCommandHost, invokeElectronConversationBranch } from '@/utils/electronHost';
 import { rendererConversationFs } from './conversationFsRenderer';
 import {
@@ -497,6 +498,10 @@ export function buildMeta(conv: {
   projectId?: string;
   readOnly?: boolean;
   importedFrom?: { schemaVersion: number; importedAt: number };
+  shownFrom?: import('@/types').ServerData;
+  savedAs?: string;
+  savedCopy?: true;
+  localOnly?: true;
 }): ConversationMeta {
   const permissionMode = acceptConversationPermissionMode(conv.permissionMode);
   const userMessageAt = lastUserMessageAt(conv.messages);
@@ -522,6 +527,7 @@ export function buildMeta(conv: {
     projectId: conv.projectId,
     readOnly: conv.readOnly,
     importedFrom: conv.importedFrom,
+    ...serverCopyFields(conv),
     ...(permissionMode ? { permissionMode } : {}),
   };
 }

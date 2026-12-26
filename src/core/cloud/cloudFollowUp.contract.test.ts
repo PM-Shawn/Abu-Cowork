@@ -20,8 +20,7 @@ import { invokeCloud } from './bridge';
 import type { DataLine } from './dataLine';
 import { operationHandlers } from './operationHandlers';
 import { OperationRound, releaseUpload, type OperationEnd, type OperationHandler, type OperationHandlers } from './operationRounds';
-import type { LocalTask, Operation } from './operations';
-import { revokeFor } from './endingRequests';
+import { revokeFor, type LocalTask, type Operation } from './operations';
 
 vi.mock('@/core/agent/agentLoopRunner', () => ({ findHandoffRunSessions: () => [], runAgentLoopDispatched: vi.fn() }));
 

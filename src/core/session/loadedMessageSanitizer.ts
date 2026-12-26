@@ -84,8 +84,12 @@ export function sanitizeRunErrorKind(value: unknown): Message['runErrorKind'] {
  * the notice the row shows, so a value from disk is kept only when it is one
  * of these.
  */
+const RUN_INTERRUPT_CAUSES = new Set<NonNullable<Message['runInterruptCause']>>(['app_exit', 'backupRestored', 'connectionLost']);
+
 export function sanitizeRunInterruptCause(value: unknown): Message['runInterruptCause'] {
-  return value === 'app_exit' ? 'app_exit' : undefined;
+  return RUN_INTERRUPT_CAUSES.has(value as NonNullable<Message['runInterruptCause']>)
+    ? value as Message['runInterruptCause']
+    : undefined;
 }
 
 export function recoverInterruptedUserRun(

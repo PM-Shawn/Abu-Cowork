@@ -1,16 +1,19 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { INPUT_CHUNK_BYTES, inputDigestSource, RpcErrorCode } from '@abu/protocol';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { clearInputQueue, getQueuedInputs } from '@/core/agent/userInputQueue';
 import { projectLedger } from '@/core/session/ledgerReader';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { operationDesk } from '@/test/operationDesk';
 import { ID, openConversation } from '../../../server/src/daemon/testing/conversationFixture';
 import { fileTransport } from '../../../server/src/daemon/testing/fileServer';
 import { getSetting } from '../../../server/src/store/settings';
+import { invokeCloud } from './bridge';
 import { CloudClient, CloudRpcError } from './client';
 import { COPY_ATTEMPTS, filesOf, readChunks, readSnapshot, WRITE_WAIT_MS } from './copyRead';
 import type { DataLine } from './dataLine';
+import { savePausedInputs } from './opRunner';
 
 vi.mock('@/core/agent/agentLoopRunner', () => ({ findHandoffRunSessions: () => [], runAgentLoopDispatched: vi.fn() }));
 
@@ -81,6 +84,23 @@ describe('reading a conversation of the server', () => {
       expect(after.version.contentRevision).toBeGreaterThan(snapshot.version.contentRevision);
       expect(after).not.toHaveProperty('run');
     });
+  });
+
+  it('holds a message that waits on this computer once the server runs another one of the same origin', async () => {
+    await savePausedInputs('here', { ...line, conversationId: ID }, [{ id: 'kept', text: 'Check it', timestamp: 5 }], 'move');
+    onTestFinished(() => clearInputQueue('here'));
+    const messageId = randomUUID();
+    const digest = createHash('sha256').update(inputDigestSource('Check it', [])).digest('hex');
+    await client.call('tasks.send', { conversationId: ID, message: 'Check it', clientRequestId: randomUUID(), record: {
+      conversationId: ID, messageId, origin: [{ conversationId: ID, messageId: 'kept' }], source: 'user', hidden: false, digest,
+      body: { content: 'Check it', timestamp: 5 }, attachments: [], fact: 'never',
+    } });
+    await vi.waitFor(() => expect(cloud.workers).toHaveLength(1));
+    expect(getQueuedInputs('here')[0].mayHaveRun).toBeUndefined();
+    await readSnapshot(call, ID);
+    expect(getQueuedInputs('here')).toMatchObject([{ id: 'kept', mayHaveRun: true, ranIn: ID }]);
+    expect(await invokeCloud('inputs.list', { localConversationId: 'here', messageIds: ['kept'] }))
+      .toMatchObject([{ state: 'waiting', record: { fact: 'mayHaveRun', ranIn: ID } }]);
   });
 
   it('waits for a run that writes the files, and stops waiting once nobody wants the answer', async () => {

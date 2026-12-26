@@ -6,7 +6,7 @@ import { clearAllComposerDrafts, getComposerDraftKey, readComposerDraft, writeCo
 import { LINE, uuid } from '@/test/cloudOperations';
 import { operationDesk } from '@/test/operationDesk';
 import { clearInputQueue, getQueuedInputs, updateQueuedInput } from '@/core/agent/userInputQueue';
-import { editOffer, putInputBack, putWordsBack, readEdits, watchEdits } from './messageEdits';
+import { copyToField, editOffer, putInputBack, putWordsBack, readEdits, watchEdits } from './messageEdits';
 import type { LocalOffer } from './operations';
 import { decideQueuedInput, restorePendingInputs, savePausedInputs } from './opRunner';
 
@@ -56,6 +56,16 @@ describe('a message in the message field of its conversation', () => {
   afterEach(() => {
     stop();
     clearAllComposerDrafts();
+  });
+
+  it('gets a copy of the words of an earlier message, which waits in the conversation while the field holds others', async () => {
+    await copyToField(localId, 'Sort them', 'Sort them');
+    expect(field()).toMatchObject({ text: 'Sort them', images: [] });
+    expect(field().editing).toBeUndefined();
+    expect(kept()).toEqual([]);
+    await copyToField(localId, 'Then the chart', 'Then the chart');
+    expect(field().text).toBe('Sort them');
+    expect(kept()).toMatchObject([{ aside: true, task: { text: 'Then the chart' } }]);
   });
 
   it('takes the place of a draft, which waits with its picture and its file', async () => {

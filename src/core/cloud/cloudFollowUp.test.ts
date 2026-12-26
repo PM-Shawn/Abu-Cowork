@@ -243,6 +243,24 @@ describe('a conversation in the cloud', () => {
       expect(server.sent('tasks.send')[1]).toEqual(server.sent('tasks.send')[0]);
     });
 
+    it('is offered to the person, also without the server, once another message of the same origin has run', async () => {
+      await offline();
+      await send('And the April ones');
+      desk.act('operations.ran', { runs: [{ root: { conversationId: CLOUD, messageId: uuid(sent) }, messageId: uuid(900), ranIn: 'elsewhere' }] });
+      sends.stop();
+      connection.stop();
+      await desk.restart();
+      useCloudTaskStore.setState({ messages: {} });
+      open();
+      const held = await becomes('offered');
+      expect(held.task.record).toMatchObject({ fact: 'mayHaveRun', ranIn: 'elsewhere' });
+      server.setReachable(true);
+      await online();
+      await settle(50);
+      expect(server.sent('tasks.send')).toEqual([]);
+      expect(desk.list()).toEqual([]);
+    });
+
     it('waits while the conversation is busy, and sends once it is free', async () => {
       script = (method, params) => (method === 'tasks.send' ? refused(RpcErrorCode.conversationBusy) : working(method, params));
       await send('And the April ones');

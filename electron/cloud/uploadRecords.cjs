@@ -220,7 +220,7 @@ function createUploadRecords(dataDir, now = Date.now) {
   /** What the server has been asked and has not finished (`operations.cjs`). */
   const moving = movingInputs(db);
   const operations = createOperations(db, now, records, moving);
-  return { ...records, pending: pendingActions(db, decode, operations.keepOffer), operations, waitingInputs: moving.waiting };
+  return { ...records, pending: pendingActions(db, decode, operations), operations, waitingInputs: moving.waiting };
 }
 
 /** Where a message goes on. The server holds one it handed over until `inputs.confirm`, whatever becomes of it here. */
@@ -254,6 +254,27 @@ function movingInputs(db) {
         return { record: JSON.parse(row.record), files: JSON.parse(row.files) };
       });
     },
+    /** Whether each message of the package counts here as it does there. */
+    asPacked(op, records) {
+      return records.every(({ messageId, fact }) => {
+        const row = db.prepare(`SELECT record FROM local_inputs WHERE ${own}`).get(...ownedBy(op), messageId);
+        return !row || JSON.parse(row.record).fact === fact;
+      });
+    },
+    /**
+     * A message ran, or goes out again at a risk the person knows (`noteRun` in `operations.cjs`):
+     * the others of the same origin that wait here wait for the person. One the person sent again
+     * all the same goes on. Returns them, each with the move that takes it along.
+     */
+    hold(run) {
+      const { heldBy } = require('../../src/core/cloud/operations.ts');
+      return db.prepare("SELECT * FROM local_inputs WHERE accepted=0 AND seen_fact IS NULL AND state IN ('queued','waiting')").all().flatMap(row => {
+        const record = heldBy(run, JSON.parse(row.record));
+        if (!record) return [];
+        db.prepare("UPDATE local_inputs SET record=?, state='waiting' WHERE position=?").run(JSON.stringify(record), row.position);
+        return [{ opId: row.op_id }];
+      });
+    },
     take(op, messageIds) {
       for (const messageId of messageIds) {
         if (db.prepare(`UPDATE local_inputs SET op_id=? WHERE ${own}`).run(op.opId, ...ownedBy(op), messageId).changes !== 1) {
@@ -285,6 +306,28 @@ function movingInputs(db) {
     /** The same for those the server has had since, and the copy here never showed. */
     keptToOffers: (localId, drafts) => offered(db.prepare(`SELECT * FROM local_inputs WHERE local_conversation_id=? AND ${KEPT} ORDER BY position`)
       .all(localId), drafts),
+    /**
+     * This computer left the server data these came from: each that waits here or that the server
+     * has becomes an offer. `line` is the server data there is now (`isOnLine`). A message without
+     * a draft was changed meanwhile, and stays.
+     */
+    leftToOffers(localId, line, drafts) {
+      const left = leftBehind(db, line)
+        .filter(row => row.local_conversation_id === localId && drafts.some(({ messageId }) => messageId === row.message_id));
+      return offered(left, drafts.filter(({ messageId }) => left.some(row => row.message_id === messageId)));
+    },
+    /** The conversation is saved as another one of this computer: each of `drafts` that waits here becomes an offer. */
+    waitingToOffers(localId, drafts) {
+      const waiting = db.prepare("SELECT * FROM local_inputs WHERE local_conversation_id=? AND op_id IS NULL AND accepted=0 AND state IN ('queued','waiting') ORDER BY position")
+        .all(localId).filter(row => drafts.some(({ messageId }) => messageId === row.message_id));
+      return offered(waiting, drafts.filter(({ messageId }) => waiting.some(row => row.message_id === messageId)));
+    },
+    /** Whether the conversation has had messages of other server data than `line`, whatever became of them. */
+    hadOther(localId, line) {
+      const { isOnLine } = require('../../src/core/cloud/operations.ts');
+      return db.prepare('SELECT server_id, device_id, data_epoch FROM local_inputs WHERE local_conversation_id=?').all(localId)
+        .some(row => !isOnLine(line, { serverId: row.server_id, deviceId: row.device_id, dataEpoch: row.data_epoch }));
+    },
     /** The conversation is deleted. What ran here stands in `started_here`, and a move to the cloud still needs the messages it took along. */
     forget(localId) {
       db.prepare('DELETE FROM local_inputs WHERE local_conversation_id=? AND op_id IS NULL').run(localId);
@@ -297,11 +340,22 @@ function movingInputs(db) {
       const draft = drafts.find(({ messageId }) => messageId === row.message_id);
       if (!draft || draft.task.conversationId !== row.local_conversation_id) throw new Error('A message of the move has no draft');
       const record = JSON.parse(row.record);
+      const files = JSON.parse(row.files);
+      const missing = record.attachments.map(({ name }) => name).filter(name => !Object.hasOwn(files, name));
+      // One that waited here alone, and never ran, can run without a question.
+      const atServer = !!row.accepted || !!row.server_may_hold;
+      const { imageEdit } = draft.task;
       closeInput(db, row, 'ended');
+      const messageId = randomUUID();
       return {
-        opId: draft.opId, messageId: randomUUID(), aside: true,
-        origin: { line: { serverId: row.server_id, deviceId: row.device_id, dataEpoch: row.data_epoch }, conversationId: row.conversation_id },
-        task: { ...draft.task, record: { ...record, fact: 'mayHaveRun', ranIn: record.ranIn ?? row.conversation_id } },
+        opId: draft.opId, messageId, aside: true,
+        ...(row.data_epoch && {
+          origin: { line: { serverId: row.server_id, deviceId: row.device_id, dataEpoch: row.data_epoch }, conversationId: row.conversation_id },
+        }),
+        task: {
+          ...draft.task, ...(missing.length && { missing }), ...(imageEdit && { imageEdit: { ...imageEdit, id: messageId, messageId } }),
+          record: atServer ? { ...record, fact: 'mayHaveRun', ranIn: record.ranIn ?? row.conversation_id } : record,
+        },
       };
     });
   }
@@ -310,10 +364,21 @@ function movingInputs(db) {
 /** The rows of messages the server has and the conversation here does not show yet. */
 const KEPT = "accepted=1 AND op_id IS NULL AND state!='ended'";
 
-/** The messages of `src/core/cloud/pendingOps.ts`. `keepOffer` keeps one for the message field, in the same transaction. */
-function pendingActions(db, decode, keepOffer) {
+/** The rows of messages of other server data than `line` that wait here or that the server has. One a move holds, or that runs here, is not among them. */
+function leftBehind(db, line) {
+  const { isOnLine } = require('../../src/core/cloud/operations.ts');
+  return db.prepare(`SELECT * FROM local_inputs WHERE (${KEPT}) OR (op_id IS NULL AND state IN ('queued','waiting')) ORDER BY position`).all()
+    .filter(row => !isOnLine(line, { serverId: row.server_id, deviceId: row.device_id, dataEpoch: row.data_epoch }));
+}
+
+/**
+ * The messages of `src/core/cloud/pendingOps.ts`. `keepOffer` keeps one for the message field, and
+ * the others of `operations.cjs` know which messages of one origin ran, all in the same transaction.
+ */
+function pendingActions(db, decode, { keepOffer, noteRun, withKnownRun, dropRun }) {
+  const { runOf } = require('../../src/core/cloud/operations.ts');
   const { localInput, pendingRequests } = require('../../src/core/cloud/pendingOps.ts');
-  const { inputRecord, joinRecords } = require('../../protocol/src/index.ts');
+  const { inputRecord, joinRecords, rootOf } = require('../../protocol/src/index.ts');
   const scope = 'local_conversation_id=? AND server_id=? AND device_id=? AND data_epoch=? AND conversation_id=?';
   const owner = p => [p.localConversationId, p.serverId, p.deviceId, p.dataEpoch ?? '', p.conversationId];
   const find = (p, id) => db.prepare(`SELECT * FROM local_inputs WHERE ${scope} AND message_id=?`).get(...owner(p), id);
@@ -344,16 +409,18 @@ function pendingActions(db, decode, keepOffer) {
     if (previous && previous.digest !== digest) throw new Error('recordMismatch');
     const uncertain = item.mayHaveRun || previous?.fact === 'mayHaveRun';
     const imageEdit = previous?.body?.imageEdit ?? item.imageEdit;
-    const record = inputRecord.parse({
+    const saved = inputRecord.parse({
       messageId: item.id, conversationId: p.conversationId, source: 'user', hidden: false,
       origin: previous?.origin ?? item.origin ?? [], digest, attachments,
       body: { content: item.text, timestamp: item.timestamp, ...(imageEdit && { imageEdit }) },
       fact: uncertain ? 'mayHaveRun' : 'never', ...(uncertain && { ranIn: previous?.ranIn ?? p.conversationId }),
     });
-    db.prepare(`INSERT INTO local_inputs(local_conversation_id,server_id,device_id,data_epoch,conversation_id,message_id,record,files,state,handoff_id)
-      VALUES(?,?,?,?,?,?,?,?,'waiting',?) ON CONFLICT DO UPDATE SET record=excluded.record,
-      handoff_id=COALESCE(excluded.handoff_id,local_inputs.handoff_id)`)
-      .run(...owner(p), item.id, JSON.stringify(record), item.files ?? '{}', p.handoffId ?? null);
+    const seenFact = item.seenFact ?? prior?.seen_fact ?? null;
+    const record = seenFact ? saved : withKnownRun(saved);
+    db.prepare(`INSERT INTO local_inputs(local_conversation_id,server_id,device_id,data_epoch,conversation_id,message_id,record,files,state,handoff_id,seen_fact)
+      VALUES(?,?,?,?,?,?,?,?,'waiting',?,?) ON CONFLICT DO UPDATE SET record=excluded.record,
+      handoff_id=COALESCE(excluded.handoff_id,local_inputs.handoff_id), seen_fact=excluded.seen_fact`)
+      .run(...owner(p), item.id, JSON.stringify(record), item.files ?? '{}', p.handoffId ?? null, seenFact);
     return find(p, item.id);
   }
   /**
@@ -366,7 +433,9 @@ function pendingActions(db, decode, keepOffer) {
     const isSaved = messageId => saved.has(messageId) || saved.has('steer-' + messageId);
     const startedHere = db.prepare(`SELECT ran_conversation_id, ran_message_id FROM started_here
       WHERE server_id=? AND device_id=? AND data_epoch=? AND conversation_id=? AND message_id=?`);
-    for (const { messageId, state: place } of positions) {
+    const note = record => { const run = runOf(record); if (run) noteRun(run); };
+    if (!p.check) records.forEach(note);
+    for (const { messageId, state: place, seenFact } of positions) {
       const brought = records.find(record => record.messageId === messageId);
       if (!brought) throw new Error('The package has no record of a message');
       const prior = own(p, messageId);
@@ -384,12 +453,14 @@ function pendingActions(db, decode, keepOffer) {
           state = 'ended';
         } else if (runs.length && joined.fact === 'never') {
           record = { ...joined, fact: 'mayHaveRun', ranIn: runs[0].ran_conversation_id };
-        }
+        } else if (!seenFact && !prior?.seen_fact) record = withKnownRun(joined);
         if (state === 'queued' && record.fact !== 'never') state = 'waiting';
+        note(record);
       }
       if (progress) {
-        db.prepare('UPDATE local_inputs SET record=?, state=?, handoff_id=?, received=0, server_may_hold=1 WHERE position=?')
-          .run(JSON.stringify(record), state, p.handoffId, prior.position);
+        db.prepare(`UPDATE local_inputs SET record=?, state=?, handoff_id=?, received=0, server_may_hold=1,
+          seen_fact=COALESCE(?,seen_fact) WHERE position=?`)
+          .run(JSON.stringify(record), state, p.handoffId, seenFact ?? null, prior.position);
         continue;
       }
       if (prior) {
@@ -397,8 +468,8 @@ function pendingActions(db, decode, keepOffer) {
         db.prepare('DELETE FROM local_inputs WHERE position=?').run(prior.position);
       }
       db.prepare(`INSERT INTO local_inputs(local_conversation_id,server_id,device_id,data_epoch,conversation_id,message_id,record,files,state,
-        handoff_id,received,server_may_hold) VALUES(?,?,?,?,?,?,?,?,?,?,0,1)`)
-        .run(...owner(p), messageId, JSON.stringify(record), prior?.files ?? '{}', state, p.handoffId);
+        handoff_id,received,server_may_hold,seen_fact) VALUES(?,?,?,?,?,?,?,?,?,?,0,1,?)`)
+        .run(...owner(p), messageId, JSON.stringify(record), prior?.files ?? '{}', state, p.handoffId, seenFact ?? null);
     }
     if (p.check) return [];
     // The cloud is done with every other message this computer gave it.
@@ -415,7 +486,7 @@ function pendingActions(db, decode, keepOffer) {
     if (find(p, messageId)) throw new Error('Duplicate local message');
     const { content: text, timestamp, imageEdit } = record.body;
     const copy = save(p, { id: messageId, text, timestamp, imageEdit, attachments: record.attachments, files: row.files,
-      origin: [...record.origin, { conversationId: p.conversationId, messageId: p.messageId }] });
+      seenFact: record.fact, origin: [...record.origin, { conversationId: p.conversationId, messageId: p.messageId }] });
     close(row, 'ended');
     return copy;
   }
@@ -429,6 +500,7 @@ function pendingActions(db, decode, keepOffer) {
       if (p.messageIds) return db.prepare(`SELECT * FROM local_inputs WHERE local_conversation_id=?
         AND message_id IN (SELECT value FROM json_each(?)) ORDER BY position`).all(p.localConversationId, JSON.stringify(p.messageIds)).map(read);
       if (p.handoffId) return ofMove(p);
+      if (p.leftFor !== undefined) return leftBehind(db, p.leftFor).map(read);
       if (p.localConversationId) {
         return db.prepare(`SELECT * FROM local_inputs WHERE local_conversation_id=? AND ${KEPT} ORDER BY position`).all(p.localConversationId).map(read);
       }
@@ -491,6 +563,11 @@ function pendingActions(db, decode, keepOffer) {
     const record = read(row).record;
     if (p.action === 'beginHere') {
       if (row.state === 'running' || (record.fact === 'mayHaveRun') !== !!p.resendId) return false;
+      const known = p.resendId || row.seen_fact ? record : withKnownRun(record);
+      if (known.fact !== record.fact) {
+        db.prepare("UPDATE local_inputs SET record=?, state='waiting' WHERE position=?").run(JSON.stringify(known), row.position);
+        return false;
+      }
       const line = [p.serverId, p.deviceId, p.dataEpoch];
       if (p.resendId) row = resend(p, row, p.resendId);
       const current = read(row).record;
@@ -501,11 +578,13 @@ function pendingActions(db, decode, keepOffer) {
         started.run(...line, source.conversationId, source.messageId, p.localConversationId, current.messageId);
       }
       db.prepare("UPDATE local_inputs SET state='running' WHERE position=?").run(row.position);
+      noteRun({ root: rootOf(current), messageId: current.messageId, ranIn: p.localConversationId });
     } else {
       if (row.state !== 'running') return false;
       if (p.action === 'release') {
         db.prepare(`DELETE FROM started_here WHERE server_id=? AND device_id=? AND data_epoch=?
           AND ran_conversation_id=? AND ran_message_id=?`).run(p.serverId, p.deviceId, p.dataEpoch, p.localConversationId, p.messageId);
+        dropRun({ root: rootOf(record), messageId: p.messageId });
         close(row, 'waiting');
       } else if (p.action === 'uncertain') {
         db.prepare('UPDATE local_inputs SET record=? WHERE position=?')

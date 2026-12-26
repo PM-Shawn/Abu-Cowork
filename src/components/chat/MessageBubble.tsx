@@ -9,6 +9,7 @@ import { sendFeedback } from '@/utils/consoleFeedback';
 import { cn } from '@/lib/utils';
 import { Button, IconButton } from '@/components/ds/button';
 import { Pressable } from '@/components/ds/pressable';
+import { copyToField } from '@/core/cloud/messageEdits';
 import { Icon } from '@/components/ds/icon';
 import { AppIcons } from '@/components/ds/icons';
 import { InlineMessage } from '@/components/ds/inline-message';
@@ -440,6 +441,12 @@ export default function MessageBubble({
   // The application closed while this turn was running: what it produced is
   // kept, and the row offers to send the message again.
   const closedMidway = message.runState === 'interrupted' && message.runInterruptCause === 'app_exit';
+  // The cloud went on with this turn where this copy could not follow it.
+  const lostInCloud = message.runState !== 'interrupted' ? undefined
+    : message.runInterruptCause === 'backupRestored' ? t.chat.runLostToBackup
+      : message.runInterruptCause === 'connectionLost' ? t.chat.runLostToDisconnect : undefined;
+  const cloudOriginal = useChatStore(s => (lostInCloud === undefined ? undefined
+    : Object.values(s.conversationIndex).find(entry => entry.savedAs === activeConv?.id)?.id));
   // A team conversation continues from the interrupted row without cutting it
   // (handleTeamResume), so the row keeps its state; the offer belongs only to
   // the last request, and disappears once the continuation is sent.
@@ -762,6 +769,25 @@ export default function MessageBubble({
                   </InlineMessage>
                 </div>
               ))}
+              {lostInCloud !== undefined && convId && (
+                <div className="max-w-2xl">
+                  <InlineMessage
+                    tone="info"
+                    action={!readOnly && !isConvRunning && (
+                      <Button variant="secondary" size="sm" onClick={() => void copyToField(convId, textContent, message.content)}>
+                        {t.chat.copyToComposer}
+                      </Button>
+                    )}
+                  >
+                    {lostInCloud} {t.chat.runLostSendAgain}
+                    {cloudOriginal !== undefined && (
+                      <Pressable className="ml-1 rounded-control text-link" onClick={() => void useChatStore.getState().switchConversation(cloudOriginal)}>
+                        {t.cloud.openThatConversation}
+                      </Pressable>
+                    )}
+                  </InlineMessage>
+                </div>
+              )}
               {closedMidway && (!activeConv?.teamId || teamResumeOffered) && (
                 <div className="max-w-2xl">
                   <InlineMessage

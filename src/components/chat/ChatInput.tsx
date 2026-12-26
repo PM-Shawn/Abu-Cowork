@@ -2433,6 +2433,11 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
             <MayHaveRun conversationId={editing.task.conversationId} ranIn={editing.task.record?.ranIn} />
           </p>
         )}
+        {editing?.task.missing && (
+          <p role="status" className="wrap-anywhere px-3 pb-1 text-ui-sm text-label-tertiary">
+            {format(t.cloud.messageFilesMissing, { names: editing.task.missing.join(', ') })}
+          </p>
+        )}
 
         {/* Input Card */}
         <div

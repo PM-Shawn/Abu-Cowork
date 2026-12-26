@@ -453,6 +453,12 @@ export interface TranslationDict {
     /** Notice under a turn the application closed on. */
     runClosedMidway: string;
     runResend: string;
+    runLostToBackup: string;
+    runLostToDisconnect: string;
+    runLostSendAgain: string;
+    copyToComposer: string;
+    savedCopyNote: string;
+    savedCopyTag: string;
     runRetry: string;
     /** Escape hatch on an oversize failure row — opens a new conversation carrying the text (#549). */
     newConversationAction: string;
@@ -4850,8 +4856,8 @@ export interface TranslationDict {
       autoBackupFailed: string;
       copyFailed: string;
       copyRetry: Record<'space' | 'folder' | 'permission' | 'other', string>;
-      // The server refused the report of a manual backup this computer saved, sent again on reconnecting.
-      backupSavedUnconfirmed: string;
+      // The app closed before the file of a manual backup was in its place.
+      backupNotSaved: string;
       // Told once on each other computer: {device} is the computer the change was made on.
       passwordChangedElsewhere: string;
       autoBackupMovedElsewhere: string;
@@ -5010,6 +5016,7 @@ export interface TranslationDict {
     messageReturnUnconfirmed: string;
     messageNotRun: string;
     messageUnsent: string;
+    messageFilesMissing: string;
     editAndSend: string;
     messageReceived: string;
     messageStateChanged: string;

@@ -506,6 +506,17 @@ async function triggerRestore(app: ElectronApplication, page: Page, archivePath:
   await expect(dialog).toBeHidden();
 }
 
+/** Opens 「…（这台电脑上的副本）」 from the sidebar, and gives its rows. */
+async function openSavedCopy(page: Page): Promise<Locator> {
+  const showSidebar = page.getByRole('button', { name: '显示侧栏', exact: true });
+  if (await showSidebar.isVisible()) await showSidebar.click();
+  const rows = page.locator('[data-conversation-row]').filter({ hasText: '（这台电脑上的副本）' });
+  await expect(rows.first()).toBeVisible({ timeout: TASK_TIMEOUT });
+  await expect(rows.first().getByText('副本', { exact: true })).toBeVisible();
+  await rows.first().click();
+  return rows;
+}
+
 test.describe('S15 备份和恢复', () => {
   test.describe.configure({ timeout: 240_000 });
 
@@ -848,6 +859,80 @@ test.describe('S15 备份和恢复', () => {
     await expect(main.getByText('金额核对好了。')).toBeVisible({ timeout: TASK_TIMEOUT });
     await expect(main.getByText('报销单整理好了。')).toHaveCount(1);
     expect(srv.query('SELECT id FROM runs')).toHaveLength(runs);
+  });
+
+  test('S15 Given a conversation went on after the backup, When that backup is restored, Then what came later is kept in a copy on this computer', async () => {
+    mock = await startOpenAiMock(cloudTaskModel(SCRIPTS));
+    const srv = await startServer(PORT_ONE);
+    const { app, page, dataRoot } = await pairDesktop(srv, { withModel: true });
+    const main = page.getByRole('main');
+    await chooseRunLocation(page, '云端');
+    await sendMessage(page, '整理报销单');
+    await waitForTaskFinished(srv, '整理报销单');
+    await openCloudSettingsPanel(page);
+    const archivePath = path.join(dataRoot.rootDir, 'earlier.abubackup');
+    await takeManualBackup(app!, page, archivePath, PASSWORD_ONE);
+    await closeSettings(page);
+    await sendMessage(page, '再核对一次金额');
+    await expect(main.getByText('金额核对好了。')).toBeVisible({ timeout: TASK_TIMEOUT });
+
+    await openCloudSettingsPanel(page);
+    const restarts = srv.restartCount;
+    await triggerRestore(app!, page, archivePath, PASSWORD_ONE);
+    await eventually(() => srv.restartCount > restarts, 'server restarts after restore', TASK_TIMEOUT);
+    await srv.waitReady();
+    await closeSettings(page);
+
+    // The conversation shows what the server has now.
+    await expect(page.getByTestId('take-back')).toBeVisible({ timeout: TASK_TIMEOUT });
+    await expect(main.getByText('金额核对好了。')).toHaveCount(0, { timeout: TASK_TIMEOUT });
+    await expect(main.getByText('报销单整理好了。')).toBeVisible();
+
+    const copy = await openSavedCopy(page);
+    await expect(copy).toHaveCount(1);
+    await expect(main.getByText('数据发生了变化，这台电脑上还没确认的内容已经另存在这里，不会自动执行。')).toBeVisible();
+    await expect(main.getByText('报销单整理好了。')).toBeVisible();
+    await expect(main.getByText('金额核对好了。')).toBeVisible();
+    await saveEvidence(page, 's15-saved-copy');
+    expect(srv.query("SELECT id FROM runs WHERE state <> 'finished'")).toEqual([]);
+  });
+
+  test('S15 Given a message that never left, When this computer is paired with another server, Then the message waits in a copy and runs only when he sends it', async () => {
+    mock = await startOpenAiMock(cloudTaskModel(SCRIPTS));
+    const oldServer = await startServer(PORT_ONE);
+    const { page } = await pairDesktop(oldServer, { withModel: true });
+    const main = page.getByRole('main');
+    await chooseRunLocation(page, '云端');
+    await sendMessage(page, '整理报销单');
+    await waitForTaskFinished(oldServer, '整理报销单');
+    await expect(main.getByText('报销单整理好了。')).toBeVisible({ timeout: TASK_TIMEOUT });
+    await oldServer.stop();
+    await sendMessage(page, '再核对一次金额');
+    await expect(main.getByText('再核对一次金额')).toBeVisible();
+
+    // The computer is removed while it cannot hear of it.
+    const database = new DatabaseSync(path.join(oldServer.dataDir, 'abu.db'));
+    database.prepare('UPDATE devices SET removed_at = ?').run(Date.now());
+    database.close();
+    await oldServer.start();
+    await openCloudSettingsPanel(page);
+    await expect(page.getByText('还没有连接服务器', { exact: true })).toBeVisible({ timeout: TASK_TIMEOUT });
+    await closeSettings(page);
+    const newServer = await startServer(PORT_TWO);
+    await pairToServer(page, newServer, newServer.newCode());
+
+    const copy = await openSavedCopy(page);
+    await expect(copy).toHaveCount(1);
+    await expect(main.getByText('报销单整理好了。')).toBeVisible();
+    const kept = main.getByTestId('cloud-message-notice');
+    await expect(kept).toHaveCount(1);
+    await expect(main.getByText('金额核对好了。')).toHaveCount(0);
+    await saveEvidence(page, 's15-message-of-other-server');
+    await kept.getByRole('button', { name: '发送', exact: true }).click();
+    await expect(main.getByText('金额核对好了。')).toBeVisible({ timeout: TASK_TIMEOUT });
+    await expect(kept).toHaveCount(0);
+    expect(newServer.query('SELECT id FROM runs')).toEqual([]);
+    expect(oldServer.query('SELECT id FROM runs')).toHaveLength(1);
   });
 
   test('S15 Given he switches to a new server and restores from backup, Then other devices reconnect using the new server pairing code', async () => {

@@ -139,6 +139,7 @@ import { currentDestination, sendNewTask } from '@/core/cloud/cloudSend';
 import { savedImagePaths } from '@/core/cloud/messageFiles';
 import type { LocalOffer, LocalTask } from '@/core/cloud/operations';
 import { acknowledgeInstalled } from '@/core/cloud/installedMessages';
+import { saveBeforeReplacing } from '@/core/cloud/savedCopy';
 import { useCloudConversationId, useConversationDeletion, useConversationPlace, useIsCloudConversation } from '@/hooks/useConversationMove';
 import { useCloudTaskStore, type CloudConversationState, type CloudMessage } from '@/stores/cloudTaskStore';
 import { canQueueInCloud, sameCloudOrigin, getQueuedInputs, subscribeToInputQueue } from '@/core/agent/userInputQueue';
@@ -393,13 +394,17 @@ function useServerConversation(item: CloudConversationState | undefined, snapsho
         // A conversation that has left the cloud is read from the server's copy of the computer that has it.
         if (copy !== 'gone') {
           waiting = copy;
-          keepCopyState(server, id, copy);
           const files = filesOf(copy, id);
           messages = projectLedger({ ledgerText: files['messages.jsonl'], snapshotText: files['stream-snapshot.json'] && JSON.stringify(files['stream-snapshot.json']) }).messages;
         }
       }
       messages ??= await readTranscript(fromLine => call('conversations.read', { id, fromLine, limit: 1000 }).catch(unread), current);
       if (!messages || !current()) return false;
+      await saveBeforeReplacing(id, server, {
+        messages: messages.map(message => message.id), inputs: waiting?.records.map(record => record.messageId) ?? [],
+      });
+      if (!current()) return false;
+      if (waiting) keepCopyState(server, id, waiting);
       const chat = useChatStore.getState();
       const copy = chat.conversations[id];
       const row = useCloudTaskStore.getState().conversations[id];
@@ -408,8 +413,9 @@ function useServerConversation(item: CloudConversationState | undefined, snapsho
         await acknowledgeInstalled(id, { ...row.listOrigin, conversationId: id }, messages, waiting);
         if (!current()) return false;
       }
-      displayCloudConversation(id, { ...copy, title: row.title, updatedAt: row.updatedAt,
-        messages: mergeCloudMessages(copy.messages, messages, !!run?.unread) });
+      const shown = copy.shownFrom && !sameLine(copy.shownFrom, server) ? [] : copy.messages;
+      displayCloudConversation(id, { ...copy, title: row.title, updatedAt: row.updatedAt, shownFrom: server,
+        messages: mergeCloudMessages(shown, messages, !!run?.unread) });
       setTranscript({ id, serverId: server.serverId, revision: snapshot.revision, run });
       setFailure(undefined);
       return true;
@@ -2298,6 +2304,7 @@ export default function ChatView({
           data-chat-scroll-content
           className="flex flex-col w-full max-w-4xl mx-auto px-6 md:px-10 pt-5 pb-16 overflow-hidden"
         >
+          {activeConv.savedCopy && <p className="pb-4 text-ui-sm text-label-secondary">{t.chat.savedCopyNote}</p>}
           {activeConv.branchOrigin && messageGroups.length === 0 &&
             <ConversationBranchOrigin origin={activeConv.branchOrigin} />}
           {scrollParentEl && <ChatMessageList

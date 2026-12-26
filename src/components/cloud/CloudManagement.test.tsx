@@ -94,7 +94,7 @@ async function openManagement(keySet = false) {
       case 'update.status': return { state: 'available', toVersion: '1.1' };
       case 'backup.setKey': return submit(params);
       case 'backup.create': return { id: 'manual', sha256: 'a'.repeat(64) };
-      case 'backup.saved': case 'backup.autoSet': case 'backup.undoRestore': return { ok: true };
+      case 'backup.autoSet': case 'backup.undoRestore': return { ok: true };
       case 'backup.list': return { items: [] };
       default: throw new Error('Unexpected request ' + method);
     }
@@ -138,8 +138,8 @@ function answerPassword(value: string) {
 
 describe('backup operations across settings windows', () => {
   const choice = { ok: true, value: { path: '/chosen', token: 'destination' } } as const;
-  it.each([2, 3])('finishes a manual backup when local write %i fails', async position => {
-    const { cloud, start, call } = await openManagement(true);
+  it.each([1, 2])('finishes a manual backup when local write %i fails', async position => {
+    const { cloud, start } = await openManagement(true);
     const log = vi.spyOn(console, 'error').mockImplementation(() => {});
     const write = localStorage.setItem.bind(localStorage);
     let index = 0;
@@ -151,7 +151,7 @@ describe('backup operations across settings windows', () => {
       return { ok: true, value: { name: 'secret.abubackup', path: '/private/client/secret.abubackup' } };
     });
     await act(async () => { start('manual'); });
-    expect(call).toHaveBeenCalledWith('backup.saved', { id: 'manual' });
+    expect(cloud).toHaveBeenCalledWith('backup.receive', expect.objectContaining({ dataEpoch: 'epoch-1' }));
     expect(screen.queryByRole('alert')).toBeNull();
     expect(JSON.stringify(log.mock.calls)).toContain('QuotaExceededError');
     expect(JSON.stringify(log.mock.calls)).not.toMatch(/private|client|secret|abu-backup/);
@@ -206,7 +206,7 @@ describe('backup operations across settings windows', () => {
       expect(submit).not.toHaveBeenCalled();
       await worker.finish();
       expect(call.mock.calls.map(([method]) => method).filter(method => method.startsWith('backup.'))).toEqual([
-        'backup.setKey', ...(kind === 'manual' ? ['backup.create', 'backup.saved'] : ['backup.autoSet', 'backup.list']),
+        'backup.setKey', ...(kind === 'manual' ? ['backup.create'] : ['backup.autoSet', 'backup.list']),
       ]);
       expect.soft(screen.getByLabelText(m.password)).toHaveValue('');
       expect(screen.getByLabelText(m.password)).toHaveAttribute('type', 'password');
@@ -282,7 +282,7 @@ describe('backup operations across settings windows', () => {
   });
 
   it.each(['closed', 'reconnected', 'paired elsewhere'] as const)('counts a backup whose file is in place as made (%s)', async change => {
-    const { cloud, start, snapshot, close, call } = await openManagement(true);
+    const { cloud, start, snapshot, close } = await openManagement(true);
     cloud.mockResolvedValueOnce(choice).mockImplementationOnce(async () => {
       if (change === 'closed') close();
       else snapshot.revision++;
@@ -290,10 +290,7 @@ describe('backup operations across settings windows', () => {
       return { ok: true, value: { name: 'archive', path: '/chosen' } };
     });
     await act(async () => { start('manual'); });
-    expect(cloud).toHaveBeenCalledWith('backup.receive', expect.anything());
-    // The report goes to the server that made the backup; with another one paired it waits for that server.
-    expect(call.mock.calls.filter(([method]) => method === 'backup.saved')).toHaveLength(change === 'paired elsewhere' ? 0 : 1);
-    expect(localStorage.getItem('abu-backup-saved-pending:server:computer')).toBe(change === 'paired elsewhere' ? '["manual"]' : null);
+    expect(cloud).toHaveBeenCalledWith('backup.receive', expect.objectContaining({ serverId: 'server', dataEpoch: 'epoch-1' }));
     expect(screen.queryByRole('alert')).toBeNull();
     expect(useToastStore.getState().toasts).toEqual([]);
   });

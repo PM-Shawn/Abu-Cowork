@@ -14,12 +14,12 @@ import { cloudConnection } from './connection';
 import type { WaitingRow } from './copyMerge';
 import { entryHere } from './conversationDeletion';
 import { lineOf, sameLine, type DataLine } from './dataLine';
-import { revokeFor } from './endingRequests';
 import { localTaskOf } from './messageFiles';
 import { inMessageField } from './messageEdits';
 import { announce, cloudMessage, waitToReturn } from './messageHandlers';
+import { showHeldInputs } from './opRunner';
 import { currentRound, refreshOperations } from './operationRounds';
-import { isTaskOffer, revokeOf, SOURCE_KINDS,type LocalOffer, type LocalTask, type NewOperation, type Operation, type OperationKind } from './operations';
+import { isTaskOffer, revokeFor, revokeOf, SOURCE_KINDS, type LocalOffer, type LocalTask, type NewOperation, type Operation, type OperationKind } from './operations';
 import { runTaskHere } from './runHere';
 import { failureOf, goOn, recordOf, takeBack } from './sendRecords';
 import type { UploadRecord } from './uploadRecords';
@@ -69,7 +69,7 @@ async function open(message: LaterMessage, kind: 'followUp' | 'setGoal', method:
   await invokeCloud('upload.prepareTask', {
     serverId: line.serverId, operation, then: [], root: null, attachments: staged, ...(replaces !== undefined && { replaces }),
   });
-  await refreshOperations();
+  await showHeldInputs();
 }
 
 /** Saves the message with copies of its files; the round of the connection sends it. */
@@ -189,7 +189,7 @@ export async function decideInput(
   };
   if (local) waitToReturn(operation.opId);
   await invokeCloud('operations.open', { operations: [operation] });
-  await refreshOperations();
+  await showHeldInputs();
 }
 
 /** 「现在重试」: ends the wait before the next attempt, for the message or the round the person saw waiting. */

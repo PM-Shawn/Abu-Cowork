@@ -5,15 +5,15 @@ import { MODEL, runSequence } from '../../../protocol/src/model/runner.ts';
 import { DEVICES, type Op, type World } from '../../../protocol/src/model/types.ts';
 import { LINE, newOperation, nowOf, uuid } from '../../test/cloudOperations';
 import {
-  acceptedAfter, changedOperation, checkTarget, endedWith, GOVERNED_METHODS, handedOver, messageTaken, movedOn, nextOperation, offerOf, onlyByRecord,
-  OPERATION_KINDS, openedOperation, requestEvent, takenOffer, taskIsThere, writtenOperation, type NewOperation, type Operation, type OperationEvent, type OperationKind,
+  acceptedAfter, changedOperation, checkTarget, copiedOffer, endedWith, goesWithCopy, GOVERNED_METHODS, handedOver, isOnLine, messageTaken, movedOn, movedPaths,
+  nextOperation, offerOf, onlyByRecord, OPERATION_KINDS, openedOperation, requestEvent, takenOffer, taskIsThere, untakenOffer, writtenOperation, type LocalOffer, type NewOperation, type Operation, type OperationEvent, type OperationKind,
 } from './operations';
 
 const opened = (value: NewOperation, position = 1) => openedOperation(value, position, uuid(900 + position));
 const KINDS = Object.keys(OPERATION_KINDS) as OperationKind[];
 const TARGET_OF: Partial<Record<string, OperationKind>> = { resendInterrupted: 'decideInput', dropInterrupted: 'decideInput' };
-/** The kinds of the model whose records are of this computer alone. */
-const ELSEWHERE = ['localRun', 'backupSaved'];
+/** The kind of the model whose records are of this computer alone. */
+const ELSEWHERE = 'localRun';
 
 /** Runs every named case of the model, with a look at the world before and after each step of it. */
 function eachStep(look: (before: World, after: World, action: { t: string }) => void): void {
@@ -33,7 +33,7 @@ describe('the steps of a record', () => {
         const earlier = new Map(before.devices[device].ops.map(op => [op.id, op]));
         for (const op of after.devices[device].ops) {
           const from = earlier.get(op.id);
-          if (from && !op.closed && from.state !== op.state && !ELSEWHERE.includes(op.kind)) seen.add(`${op.kind} ${from.state} ${op.state}`);
+          if (from && !op.closed && from.state !== op.state && op.kind !== ELSEWHERE) seen.add(`${op.kind} ${from.state} ${op.state}`);
         }
       }
     });
@@ -41,8 +41,8 @@ describe('the steps of a record', () => {
     const missing = [...seen].filter(change => {
       const [name, from, to] = change.split(' ');
       const kind = TARGET_OF[name] ?? name as OperationKind;
-      // The model saves the package and asks, and keeps a refusal and shows it, in one step each.
-      const between = { 'toCloud prepared asked': 'packed', 'followUp asked refused': 'concluded' }[change];
+      // The model saves the package or the backup and asks, and keeps a refusal and shows it, in one step each.
+      const between = { 'toCloud prepared asked': 'packed', 'backupSaved saving asked': 'prepared', 'followUp asked refused': 'concluded' }[change];
       return between ? !has(kind, from, between) || !has(kind, between, to) : !has(kind, from, to);
     });
     // The model calls it `uploading` while the files of a message to put back in the composer are fetched
@@ -57,7 +57,7 @@ describe('the steps of a record', () => {
     eachStep((before, after, action) => {
       if (action.t !== 'drive' || after.requests.length <= before.requests.length) return;
       const { from, opId } = after.requests.at(-1)!;
-      const ops = before.devices[from].ops.filter(op => !op.closed && op.kind !== 'releaseUpload' && !ELSEWHERE.includes(op.kind));
+      const ops = before.devices[from].ops.filter(op => !op.closed && !['releaseUpload', 'backupSaved', ELSEWHERE].includes(op.kind));
       const sending = ops.find(op => op.id === opId);
       if (!sending) return;
       const records = ops.map((op: Op) => ({ opId: op.id, subject: op.conversationId, targetOpId: op.targetOp ?? undefined }) as Operation);
@@ -93,8 +93,8 @@ describe('a new record', () => {
   it.each(KINDS)('starts a record of %s with the whole of its request', kind => {
     const value = newOperation(kind, 1, kind === 'createTask' ? { upload: { key: uuid(50) } } : {});
     const op = opened(value);
-    expect(op).toMatchObject({ version: 1, state: kind === 'toDevice' ? 'requested' : 'prepared', params: value.params });
-    expect(op.subject).toBe(kind === 'releaseUpload' ? `upload:${uuid(1)}` : 'notes');
+    expect(op).toMatchObject({ version: 1, state: { toDevice: 'requested', backupSaved: 'saving' }[kind as string] ?? 'prepared', params: value.params });
+    expect(op.subject).toBe({ releaseUpload: `upload:${uuid(1)}`, backupSaved: 'backup:backup' }[kind as string] ?? 'notes');
     expect(op.askedAt ?? op.publishedAt ?? op.outcome).toBeUndefined();
   });
 
@@ -280,14 +280,74 @@ describe('a message the server took', () => {
   });
 });
 
-describe('a request to delete or to take back a conversation', () => {
-  it.each(['deleteConversation', 'reclaim'] as const)('ends without an answer once this computer is connected to other server data (%s)', kind => {
-    const op = opened(newOperation(kind, 1));
-    for (const before of [op, writtenOperation(op, 'ask', 5)]) {
-      expect(changedOperation(before, { event: 'lineLeft' })).toMatchObject({ state: 'concluded', outcome: { accepted: false, answer: {} } });
+describe('a record of server data this computer has left', () => {
+  it.each(KINDS.filter(kind => kind !== 'createTask' && kind !== 'toCloud'))('ends without an answer, whether its request had gone out or not (%s)', kind => {
+    const op = opened(newOperation(kind, 1, kind === 'revoke' ? { targetOpId: uuid(9), then: 'return' } : {}));
+    const ready = kind === 'backupSaved' ? changedOperation(op, { event: 'fileSaved' }) : op;
+    for (const before of [op, writtenOperation(ready, 'ask', 5)]) {
+      expect(changedOperation(before, { event: 'lineLeft' })).toMatchObject({ state: 'concluded', outcome: { accepted: false, answer: {}, left: true } });
     }
   });
 
+  it('keeps a task of its own for the person, who sends it anew or runs it here', () => {
+    expect(() => changedOperation(opened(newOperation('createTask', 1)), { event: 'lineLeft' })).toThrow();
+  });
+
+  it('offers its message as one that may have run once the request had gone out', () => {
+    const local = { conversationId: 'here', content: 'Words of P', timestamp: 1, text: 'Words of P', imagePaths: [], filePaths: [], folderPath: null };
+    const recordOf = (op: Operation) => op.params.record as InputRecord;
+    const message = opened(newOperation('followUp', 1, { local }));
+    const left = (op: Operation) => changedOperation(op, { event: 'lineLeft' });
+    expect(untakenOffer(left(message), undefined, recordOf).task.record).toBeUndefined();
+    const asked = writtenOperation(message, 'ask', 5);
+    const mayHaveRun = { messageId: 'P', fact: 'mayHaveRun', ranIn: 'notes' };
+    expect(untakenOffer(left(asked), undefined, recordOf).task.record).toMatchObject(mayHaveRun);
+    const revoke = left(opened(newOperation('revoke', 2, { targetOpId: message.opId, then: 'return' }), 2));
+    expect(untakenOffer(asked, revoke, recordOf).task.record).toMatchObject(mayHaveRun);
+    // The server's own word that it did not take the message.
+    const refused: Operation = { ...asked, state: 'concluded', outcome: { accepted: false, answer: { code: -32004 } } };
+    expect(untakenOffer(refused, undefined, recordOf).task.record).toBeUndefined();
+  });
+
+  it('is told from one of the present data by all that is known of that', () => {
+    const { dataEpoch: _dataEpoch, ...paired } = LINE;
+    expect([LINE, paired].map(line => isOnLine(line, LINE))).toEqual([true, true]);
+    expect([null, { ...LINE, dataEpoch: 'data-2' }, { ...paired, deviceId: 'laptop' }, { ...paired, serverId: 'home' }].map(line => isOnLine(line, LINE)))
+      .toEqual([false, false, false, false]);
+  });
+});
+
+describe('a message in a copy of its conversation', () => {
+  const folders = { from: '/data/conversations/notes', to: '/data/conversations/copy' };
+  const task = { conversationId: 'notes', content: 'Words', timestamp: 1, text: 'Words', imagePaths: [], filePaths: [`${folders.from}/outputs/a.txt`], folderPath: '/home/project' };
+  const offer: LocalOffer = { opId: uuid(1), messageId: 'P', origin: { line: LINE, conversationId: 'notes' }, aside: true, task };
+
+  it('names the files of the copy wherever a path of the conversation stands, on every system', () => {
+    const value = { text: `See ${folders.from}/a.txt and ${folders.from}/b.txt`, deep: [{ path: `${folders.from}/c`, size: 1, none: null }], other: '/data/conversations/notes-2/a' };
+    expect(movedPaths(value, folders)).toEqual({
+      text: `See ${folders.to}/a.txt and ${folders.to}/b.txt`, deep: [{ path: `${folders.to}/c`, size: 1, none: null }], other: '/data/conversations/notes-2/a',
+    });
+    const windows = { from: 'C:\\data\\notes', to: 'C:\\data\\$&copy' };
+    expect(movedPaths(['C:\\data\\notes\\a', 'C:/data/notes/a'], windows)).toEqual(['C:\\data\\$&copy\\a', 'C:/data/$&copy/a']);
+  });
+
+  it('goes with it unless the present data holds it, the server took it, or it is a task of its own', () => {
+    expect(goesWithCopy(offer, { ...LINE, dataEpoch: 'data-2' })).toBe(true);
+    expect(goesWithCopy(offer, LINE)).toBe(false);
+    expect(goesWithCopy(offer, undefined)).toBe(true);
+    expect(goesWithCopy({ ...offer, origin: undefined }, LINE)).toBe(true);
+    expect(goesWithCopy({ ...offer, accepted: { line: LINE, conversationId: 'notes', seq: 1 } }, undefined)).toBe(false);
+    expect(goesWithCopy({ opId: uuid(1), messageId: 'P', task }, undefined)).toBe(false);
+  });
+
+  it('is a message of the copy, out of the message field', () => {
+    expect(copiedOffer({ ...offer, aside: undefined, editing: true }, 'copy', 'Q', folders)).toEqual({
+      ...offer, messageId: 'Q', task: { ...task, conversationId: 'copy', filePaths: [`${folders.to}/outputs/a.txt`] },
+    });
+  });
+});
+
+describe('a request to take back a conversation', () => {
   it('says of a conversation taken back that its files were written, once they were', () => {
     const asked = writtenOperation(opened(newOperation('reclaim', 1)), 'ask', 5);
     expect(() => changedOperation(asked, { event: 'filesInstalled' })).toThrow();

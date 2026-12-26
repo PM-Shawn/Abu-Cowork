@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto';
 import { inputDigestSource } from '@abu/protocol';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import { setQueueOriginReader } from '@/core/agent/queuedInputOrigin';
 import { clearInputQueue, getQueuedInputs, type QueuedInput } from '@/core/agent/userInputQueue';
 import { LINE } from '@/test/cloudOperations';
 import { operationDesk } from '@/test/operationDesk';
 import { invokeCloud } from './bridge';
-import { decideQueuedInput, queuedInputActions, restorePendingInputs, savePausedInputs } from './opRunner';
+import { decideQueuedInput, dispatchQueuedInput, queuedInputActions, restorePendingInputs, savePausedInputs, showHeldInputs } from './opRunner';
 
 const LOCAL = 'notes';
 const origin = { ...LINE, conversationId: 'cloud-1' };
@@ -80,6 +81,34 @@ describe('messages from the cloud that wait on this computer', () => {
 
   it('take no decision until the server knows that they arrived', () => {
     expect(queuedInputActions({ id: 'A', text: 'Sort them', timestamp: 1, unconfirmed: true })).toEqual([]);
+  });
+
+  describe('once another message of the same origin has run', () => {
+    const ran = (messageId: string) => desk.act('operations.ran', { runs: [{ root: { conversationId: 'cloud-1', messageId }, messageId: 'again', ranIn: 'elsewhere' }] });
+    beforeEach(() => {
+      setQueueOriginReader(() => origin);
+      onTestFinished(() => setQueueOriginReader(() => undefined));
+    });
+
+    it('do not run, and wait for the person as ones that may have run', async () => {
+      await save([{ id: 'A', text: 'Sort them', timestamp: 1 }]);
+      ran('A');
+      const [item] = getQueuedInputs(LOCAL);
+      expect(item.mayHaveRun).toBeUndefined();
+      const run = vi.fn();
+      await expect(dispatchQueuedInput(LOCAL, item, run)).rejects.toThrow('unavailable');
+      expect(run).not.toHaveBeenCalled();
+      expect(item).toMatchObject({ mayHaveRun: true, ranIn: 'elsewhere' });
+    });
+
+    it('say so in the queue, and the others stay as they were', async () => {
+      await save([{ id: 'A', text: 'Sort them', timestamp: 1 }, { id: 'B', text: 'Then this', timestamp: 2 }]);
+      ran('A');
+      await showHeldInputs();
+      const [held, other] = getQueuedInputs(LOCAL);
+      expect(held).toMatchObject({ id: 'A', mayHaveRun: true, ranIn: 'elsewhere' });
+      expect(other.mayHaveRun).toBeUndefined();
+    });
   });
 
   it.each([undefined, true])('can be put back or dropped (may have run: %s)', mayHaveRun => {

@@ -45,7 +45,14 @@ async function inspectArchive(file) {
   return { size, sha256: hash.digest('hex'), format: JSON.parse(metadata[0]), encryptedIdentity: new Uint8Array(metadata[1]) };
 }
 
-function createBackupHost(dataDir, links, dialogs) {
+async function sha256Of(file) {
+  const hash = createHash('sha256');
+  for await (const chunk of fs.createReadStream(file)) hash.update(chunk);
+  return hash.digest('hex');
+}
+
+/** @param {() => ReturnType<typeof import('./operations.cjs').createOperations>} operations the records that tell the server of a saved backup */
+function createBackupHost(dataDir, links, dialogs, operations) {
   const archives = new Map();
   const destinations = new Map();
   const restoreRecord = path.join(dataDir, 'backup-restore.json');
@@ -113,6 +120,26 @@ function createBackupHost(dataDir, links, dialogs) {
     if (stat.dev !== record.dev || stat.ino !== record.ino) throw changed();
     return record.directory;
   }
+  /**
+   * Puts a saved backup in its place, with the record that tells the server. Nothing else runs
+   * between the steps, so a record found in `saving` is one the application closed on.
+   */
+  function place(stage, destination, { serverId, deviceId }, dataEpoch, transfer) {
+    const records = operations();
+    const opId = randomUUID();
+    const [{ version }] = records.dispatch('operations.open', { operations: [{
+      opId, kind: 'backupSaved', line: { serverId, deviceId, dataEpoch }, method: 'backup.saved', params: { id: transfer.id },
+      backupFile: { path: destination, sha256: transfer.sha256.toLowerCase() },
+    }] });
+    let placed = false;
+    try {
+      fs.renameSync(stage, destination);
+      placed = true;
+    } finally {
+      if (!placed) records.dispatch('operations.withdraw', { opId });
+    }
+    records.dispatch('operations.advance', { opId, version, change: { event: 'fileSaved' } });
+  }
   return {
     markRestoreSent,
     async dispatch(action, request, server, privatePaths = []) {
@@ -165,7 +192,7 @@ function createBackupHost(dataDir, links, dialogs) {
             if (size !== transfer.size || hash.digest('hex') !== transfer.sha256.toLowerCase()) throw new Error('Backup size or SHA-256 does not match');
             await file.sync();
           } finally { await file.close(); }
-          if (manual) await fsp.rename(stage, destination);
+          if (manual) place(stage, destination, server, request.dataEpoch, transfer);
           else {
             const { dev, ino } = await fsp.stat(stage);
             const receipt = copyRecord(server, path.dirname(destination), name);
@@ -175,6 +202,17 @@ function createBackupHost(dataDir, links, dialogs) {
           }
           return { name: path.basename(destination), path: destination };
         } finally { await fsp.rm(stage, { force: true }); }
+      }
+      if (action === 'backup.finishSaving') {
+        // The application closed while the file was put in its place. Answers whether it is there.
+        const records = operations();
+        const { opId, state, version, backupFile } = records.dispatch('operations.get', { opId: request.opId });
+        if (state !== 'saving') return true;
+        privatePaths.push(backupFile.path);
+        const saved = fs.lstatSync(backupFile.path, { throwIfNoEntry: false })?.isFile() === true && await sha256Of(backupFile.path) === backupFile.sha256;
+        if (saved) records.dispatch('operations.advance', { opId, version, change: { event: 'fileSaved' } });
+        else records.dispatch('operations.withdraw', { opId });
+        return saved;
       }
       if (action === 'backup.remove' || action === 'backup.receive') {
         const directory = await directoryFor(server, request.token, privatePaths);
@@ -186,11 +224,9 @@ function createBackupHost(dataDir, links, dialogs) {
         const saved = JSON.parse(await fsp.readFile(receipt, 'utf8'));
         const stat = fs.lstatSync(target, { throwIfNoEntry: false });
         if (!stat?.isFile() || saved.dev !== stat.dev || saved.ino !== stat.ino || saved.sha256 !== request.sha256.toLowerCase()) return;
-        const hash = createHash('sha256');
-        for await (const chunk of fs.createReadStream(target)) hash.update(chunk);
+        const sha256 = await sha256Of(target);
         const current = fs.lstatSync(target, { throwIfNoEntry: false });
-        if (current?.ino === stat.ino && current.dev === stat.dev && current.ctimeMs === stat.ctimeMs &&
-            hash.digest('hex') === saved.sha256) {
+        if (current?.ino === stat.ino && current.dev === stat.dev && current.ctimeMs === stat.ctimeMs && sha256 === saved.sha256) {
           if (action === 'backup.receive') return { name, path: target };
           await fsp.unlink(target);
           await fsp.unlink(receipt);

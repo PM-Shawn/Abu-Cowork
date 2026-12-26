@@ -6,7 +6,7 @@
  * process loads this file directly.
  */
 import { z } from 'zod';
-import { conversationNow, handoffPayload, inputRecord, methods, teamDefinition, type InputRecord } from '../../../protocol/src/index.ts';
+import { conversationNow, handoffPayload, inputIdentity, inputRecord, methods, rootOf, teamDefinition, type InputRecord } from '../../../protocol/src/index.ts';
 
 const id = z.string().min(1);
 const uint = z.int().nonnegative();
@@ -14,19 +14,20 @@ const jsonObject = z.record(z.string(), z.json());
 
 const operationState = z.enum([
   'prepared', 'uploading', 'blocked', 'packed', 'asked', 'concluded', 'refused',
-  'requested', 'receiving', 'received', 'needsFolder', 'completing',
+  'requested', 'receiving', 'received', 'needsFolder', 'completing', 'saving',
 ]);
 export type OperationState = z.infer<typeof operationState>;
 
 /** What happens to a record. `publish`, `ask` and `complete` are requests written to the server. */
 export type OperationEvent =
   | 'publish' | 'uploadDone' | 'uploadBlocked' | 'retryUpload' | 'newUpload' | 'pack' | 'ask' | 'conclude' | 'refuse'
-  | 'moveAccepted' | 'packageSaved' | 'folderMissing' | 'folderChosen' | 'complete' | 'packageChanged' | 'filesInstalled' | 'lineLeft';
+  | 'moveAccepted' | 'packageSaved' | 'folderMissing' | 'folderChosen' | 'complete' | 'packageChanged' | 'filesInstalled' | 'fileSaved' | 'lineLeft';
 type Change = readonly [event: OperationEvent, from: OperationState, to: OperationState];
 
 const ASK: Change[] = [['ask', 'prepared', 'asked'], ['ask', 'asked', 'asked'], ['conclude', 'asked', 'concluded']];
-/** This computer is connected to other server data: no answer comes any more. */
-const ASK_OR_LEAVE: Change[] = [...ASK, ['lineLeft', 'prepared', 'concluded'], ['lineLeft', 'asked', 'concluded']];
+/** This computer has other server data now, or none: no answer comes any more. */
+const leftFrom = (...states: OperationState[]): Change[] => states.map(from => ['lineLeft', from, 'concluded']);
+const ASK_OR_LEAVE: Change[] = [...ASK, ...leftFrom('prepared', 'asked')];
 const UPLOAD: Change[] = [
   ['publish', 'prepared', 'uploading'], ['publish', 'uploading', 'uploading'],
   ['uploadDone', 'uploading', 'prepared'], ['uploadBlocked', 'uploading', 'blocked'], ['retryUpload', 'blocked', 'prepared'],
@@ -43,13 +44,16 @@ interface KindRules {
 
 export const OPERATION_KINDS = {
   createTask: { methods: ['tasks.create'], required: ['conversationId'], changes: [...UPLOAD, ...ASK] },
-  followUp: { methods: ['tasks.send'], required: ['record'], changes: [...UPLOAD, ...ASK, ['refuse', 'concluded', 'refused']] },
-  setGoal: { methods: ['goals.set'], required: ['record'], changes: ASK },
-  pause: { methods: ['goals.pause'], required: ['expectNow'], changes: ASK },
-  continue: { methods: ['tasks.continue', 'goals.resume'], required: [], changes: ASK },
-  retryNow: { methods: ['tasks.retryNow'], required: [], changes: ASK },
-  decideInput: { methods: ['inputs.decide'], required: [], changes: ASK },
-  stopTask: { methods: ['tasks.stop'], required: ['seen'], changes: ASK },
+  followUp: {
+    methods: ['tasks.send'], required: ['record'],
+    changes: [...UPLOAD, ...ASK_OR_LEAVE, ...leftFrom('uploading', 'blocked'), ['refuse', 'concluded', 'refused']],
+  },
+  setGoal: { methods: ['goals.set'], required: ['record'], changes: ASK_OR_LEAVE },
+  pause: { methods: ['goals.pause'], required: ['expectNow'], changes: ASK_OR_LEAVE },
+  continue: { methods: ['tasks.continue', 'goals.resume'], required: [], changes: ASK_OR_LEAVE },
+  retryNow: { methods: ['tasks.retryNow'], required: [], changes: ASK_OR_LEAVE },
+  decideInput: { methods: ['inputs.decide'], required: [], changes: ASK_OR_LEAVE },
+  stopTask: { methods: ['tasks.stop'], required: ['seen'], changes: ASK_OR_LEAVE },
   toCloud: {
     methods: ['handoff.toCloud'], required: [],
     changes: [
@@ -59,9 +63,7 @@ export const OPERATION_KINDS = {
       ['uploadDone', 'uploading', 'packed'], ['retryUpload', 'blocked', 'packed'],
       ['newUpload', 'uploading', 'packed'], ['newUpload', 'blocked', 'packed'], ['newUpload', 'asked', 'packed'],
       ['ask', 'packed', 'asked'], ['ask', 'asked', 'asked'], ['conclude', 'asked', 'concluded'],
-      // This computer is connected to other server data: no answer comes any more.
-      ['lineLeft', 'prepared', 'concluded'], ['lineLeft', 'uploading', 'concluded'], ['lineLeft', 'blocked', 'concluded'],
-      ['lineLeft', 'packed', 'concluded'], ['lineLeft', 'asked', 'concluded'],
+      ...leftFrom('prepared', 'uploading', 'blocked', 'packed', 'asked'),
     ],
   },
   toDevice: {
@@ -72,6 +74,7 @@ export const OPERATION_KINDS = {
       ['complete', 'received', 'completing'], ['complete', 'completing', 'completing'], ['packageChanged', 'completing', 'receiving'],
       ['conclude', 'requested', 'concluded'], ['conclude', 'receiving', 'concluded'], ['conclude', 'received', 'concluded'],
       ['conclude', 'needsFolder', 'concluded'], ['conclude', 'completing', 'concluded'],
+      ...leftFrom('requested', 'receiving', 'received', 'needsFolder', 'completing'),
       // A move that was completed before it could be taken back ends with the answer of the revoke.
       ['filesInstalled', 'concluded', 'concluded'], ['filesInstalled', 'completing', 'completing'],
     ],
@@ -81,7 +84,12 @@ export const OPERATION_KINDS = {
   },
   deleteConversation: { methods: ['conversations.delete'], required: ['expectNow'], changes: ASK_OR_LEAVE },
   revoke: { methods: ['inputs.revoke', 'handoff.toCloud.revoke', 'handoff.toDevice.revoke'], required: [], changes: ASK_OR_LEAVE },
-  releaseUpload: { methods: ['uploads.release'], required: [], changes: ASK },
+  releaseUpload: { methods: ['uploads.release'], required: [], changes: ASK_OR_LEAVE },
+  /** Tells the server that a backup is in the file the person chose. It ends without a request when the file never got there. */
+  backupSaved: {
+    methods: ['backup.saved'], required: [],
+    changes: [['fileSaved', 'saving', 'prepared'], ...leftFrom('saving'), ...ASK_OR_LEAVE],
+  },
 } as const satisfies Record<string, KindRules>;
 export type OperationKind = keyof typeof OPERATION_KINDS;
 const rulesOf = (kind: OperationKind): KindRules => OPERATION_KINDS[kind];
@@ -95,8 +103,11 @@ export const GOVERNED_METHODS: ReadonlySet<string> = new Set([
 const operationKind = z.enum(Object.keys(OPERATION_KINDS) as [OperationKind, ...OperationKind[]]);
 const line = z.strictObject({ serverId: id, deviceId: id, dataEpoch: id });
 const problem = z.enum(['noSpace', 'tooManyUploads', 'sourceChanged', 'nameConflict']);
-/** `accepted`: the server carried the request out. `answer`: what it answered, or the code of its refusal. */
-const outcome = z.strictObject({ accepted: z.boolean(), answer: z.json(), now: conversationNow.optional() });
+/**
+ * `accepted`: the server carried the request out. `answer`: what it answered, or the code of its
+ * refusal. `left`: this computer left the data of the server before any answer came.
+ */
+const outcome = z.strictObject({ accepted: z.boolean(), answer: z.json(), now: conversationNow.optional(), left: z.literal(true).optional() });
 /** What the computer does once a revoke has its answer. */
 const then = z.enum(['runHere', 'replace', 'return', 'dropLocal', 'none']);
 
@@ -117,6 +128,8 @@ export const localTask = z.strictObject({
   folderPath: id.nullable(),
   /** The image edit the message submits; its pictures are among `imagePaths`. */
   imageEdit: jsonObject.optional(),
+  /** The names of the attachments this computer never got from the server. */
+  missing: z.array(id).min(1).optional(),
   /** The failed run the person tries again with this message. */
   retryOf: id.optional(),
   /** What the server said of the message when the person took it back from there. */
@@ -157,6 +170,8 @@ const handOver = z.strictObject({
   queuePaused: z.literal(true).optional(),
 });
 
+const backupFile = z.strictObject({ path: id, sha256: z.hash('sha256') });
+
 export const operation = z.strictObject({
   opId: z.uuidv4(),
   /** The order in which the records were made. */
@@ -179,10 +194,12 @@ export const operation = z.strictObject({
   /** The conversation of the move is this computer's: its files are never written from the server's a second time. */
   installed: z.literal(true).optional(),
   handOver: handOver.optional(),
+  /** Where a backup is saved on this computer, and what the file holds then. */
+  backupFile: backupFile.optional(),
   /** The record a revoke takes back. */
   targetOpId: z.uuidv4().optional(),
   then: then.optional(),
-  /** The record whose next upload waits for this release. */
+  /** The record the main process opened this one for: the release its next upload waits for, or the revoke of a message that waits for the person now. */
   causeOpId: z.uuidv4().optional(),
   state: operationState,
   /** When the original request, and when files, were first written to the server. Never cleared. */
@@ -199,20 +216,40 @@ const newOperation = z.strictObject({
   /** The record has files to send first: into an upload begun with `key`, or into its cloud folder. */
   upload: z.strictObject({ key: z.uuidv4().optional() }).optional(),
   targetOpId: z.uuidv4().optional(), then: then.optional(), local: localTask.optional(), handOver: handOver.optional(),
+  backupFile: backupFile.optional(),
 });
 export type NewOperation = z.infer<typeof newOperation>;
 
 const step = z.strictObject({ opId: z.uuidv4(), version: z.int().positive() });
 export const operationChange = z.discriminatedUnion('event', [
-  z.strictObject({ event: z.enum(['uploadDone', 'retryUpload', 'refuse', 'moveAccepted', 'folderMissing', 'packageChanged', 'filesInstalled', 'lineLeft']) }),
+  z.strictObject({ event: z.enum(['uploadDone', 'retryUpload', 'refuse', 'moveAccepted', 'folderMissing', 'packageChanged', 'filesInstalled', 'fileSaved', 'lineLeft']) }),
   z.strictObject({ event: z.literal('uploadBlocked'), problem }),
   z.strictObject({ event: z.literal('folderChosen'), folder: id }),
   z.strictObject({ event: z.literal('conclude'), outcome }),
 ]);
 export type OperationChange = z.infer<typeof operationChange>;
 
+/** The server data this computer has now: without `dataEpoch` while the connection has not told it, null without a server. */
+export const presentLine = line.partial({ dataEpoch: true }).nullable();
+export type PresentLine = z.infer<typeof presentLine>;
+export const isOnLine = (present: PresentLine, { serverId, deviceId, dataEpoch }: Operation['line']): boolean =>
+  present !== null && present.serverId === serverId && present.deviceId === deviceId
+  && (present.dataEpoch === undefined || present.dataEpoch === dataEpoch);
+
 /** A message that came from the queue of a conversation, as this computer shows it. */
 const messageDraft = z.strictObject({ messageId: id, opId: z.uuidv4(), task: localTask.omit({ record: true }) });
+/** One that goes into a copy. The server data that held it is named with its record. */
+const copyDraft = localOffer.pick({ messageId: true, opId: true, origin: true, task: true });
+export type CopyDraft = z.infer<typeof copyDraft>;
+
+/** A message that ran, may have run, or goes out although the person knows that an earlier one of the same origin may have. */
+const knownRun = z.strictObject({
+  /** The message it was first made from (`rootOf`), or itself. */
+  root: inputIdentity, messageId: id,
+  /** The conversation that shows it. */
+  ranIn: id,
+});
+export type KnownRun = z.infer<typeof knownRun>;
 
 export const operationRequests = {
   'operations.list': z.strictObject({}),
@@ -254,9 +291,20 @@ export const operationRequests = {
    * wait for the person. `drafts` are those a move had taken along, each as shown here.
    */
   'operations.keepAside': z.strictObject({ localConversationId: id, drafts: z.array(messageDraft) }),
+  /**
+   * This computer has the server data `line` now, or none. The messages of the conversation that
+   * belong to other data wait for the person: the accepted ones, and those of `drafts`, each as shown here.
+   */
+  'operations.leaveLine': z.strictObject({ localConversationId: id, line: presentLine, drafts: z.array(messageDraft) }),
   /** The conversation was deleted on this computer, with every message kept here for it. */
   'operations.forget': z.strictObject({ localConversationId: id }),
-  'operations.closeOffer': z.strictObject({ opId: z.uuidv4() }),
+  /** `startedIn`: the message starts in this conversation of this computer. Answers whether the offer was still there. */
+  'operations.closeOffer': z.strictObject({ opId: z.uuidv4(), startedIn: id.optional() }),
+  /**
+   * What a copy of the server's conversation shows to have run. The messages of the same origins
+   * that wait on this computer wait for the person from here on. Answers whether there were any.
+   */
+  'operations.ran': z.strictObject({ runs: z.array(knownRun).min(1) }),
   /** Keeps a message the person has not sent. */
   'operations.keepOffer': z.strictObject({ offer: localOffer.extend({ aside: z.literal(true) }).omit({ editing: true }) }),
   /**
@@ -268,7 +316,61 @@ export const operationRequests = {
   }),
   /** The words and the files as the person left them. */
   'operations.saveOffer': z.strictObject({ opId: z.uuidv4(), task: localTask.omit({ record: true }) }),
+  /**
+   * The conversation is being saved as another one of this computer, whose id it answers: the
+   * first `copyId` named for it, until `operations.closeCopy`.
+   */
+  'operations.openCopy': z.strictObject({ conversationId: id, copyId: id }),
+  /** The copies that `operations.closeCopy` has not finished. */
+  'operations.copies': z.strictObject({}),
+  /**
+   * The copy is written. The messages that wait in the conversation wait in the copy from here on,
+   * `drafts` after them, and the paths under `from` are under `to`. A message of the server data
+   * `line` stays; without `line` all of them go.
+   */
+  'operations.closeCopy': z.strictObject({
+    conversationId: id, copyId: id, line: presentLine.optional(), drafts: z.array(copyDraft), folders: z.strictObject({ from: id, to: id }),
+  }),
+  /** Whether the conversation has, or has had, messages of other server data than `line`; with `waiting`, whether one waits for the person. */
+  'operations.hadOther': z.strictObject({ localConversationId: id, line: presentLine, waiting: z.literal(true).optional() }),
 };
+
+/** A copy of a conversation this computer is writing. */
+export interface OpenCopy {
+  conversationId: string;
+  copyId: string;
+}
+
+/** `value` with each path in its texts that is inside the folder `from` naming the same place inside `to`. */
+export function movedPaths<T>(value: T, folders: { from: string; to: string }): T {
+  const written = (path: string, separator: string) => path.replace(/[\\/]/g, separator) + separator;
+  const forms = ['/', '\\'].map(separator => [written(folders.from, separator), written(folders.to, separator)] as const);
+  const moved = (item: unknown): unknown => {
+    if (typeof item === 'string') return forms.reduce((text, [from, to]) => text.replaceAll(from, () => to), item);
+    if (Array.isArray(item)) return item.map(moved);
+    if (item === null || typeof item !== 'object') return item;
+    return Object.fromEntries(Object.entries(item).map(([key, field]) => [key, moved(field)]));
+  };
+  return moved(value) as T;
+}
+
+/** Whether the message waits in its conversation for the person and goes with a copy made of it (`operations.closeCopy`). */
+export const goesWithCopy = (offer: LocalOffer, line: PresentLine | undefined): boolean =>
+  !offer.accepted && !isTaskOffer(offer) && !(line !== undefined && offer.origin && isOnLine(line, offer.origin.line));
+
+/** The message as it waits in the copy `copyId`, under a message id of its own. */
+export function copiedOffer({ editing: _editing, ...offer }: LocalOffer, copyId: string, messageId: string, folders: { from: string; to: string }): LocalOffer {
+  const { record, ...task } = offer.task;
+  const { imageEdit, ...words } = movedPaths(task, folders);
+  return {
+    ...offer, messageId, aside: true,
+    task: {
+      ...words, conversationId: copyId,
+      ...(imageEdit && { imageEdit: { ...imageEdit, id: messageId, messageId } }),
+      ...(record && { record }),
+    },
+  };
+}
 
 /**
  * What `operations.send` answers. `changed`: the record is no longer the one the caller read;
@@ -342,6 +444,7 @@ export function openedOperation(value: NewOperation, position: number, completeR
   if (rest.local ? !takesBack && !MESSAGE_KINDS.includes(kind) : takesBack) {
     throw new Error(`A record of ${kind} ${rest.local ? 'keeps no message' : 'keeps the message it takes back'}`);
   }
+  if ((kind === 'backupSaved') !== (rest.backupFile !== undefined)) throw new Error('A record of a saved backup, and no other record, names its file');
   if ((kind === 'toCloud') !== (rest.handOver !== undefined)) throw new Error('A move to the cloud, and no other record, names the conversation it takes along');
   if (kind === 'toCloud') {
     // The rest of its parameters comes with the package.
@@ -350,11 +453,15 @@ export function openedOperation(value: NewOperation, position: number, completeR
     // The upload has no id yet; the request it began with stands for it in this check.
     parseParams(method, withUpload(kind, rest.params, upload?.key));
   }
-  const conversation = kind === 'deleteConversation' ? rest.params.id : rest.params.conversationId;
+  const { conversationId, id: named, beginRequestId } = rest.params;
+  const subjects: Partial<Record<OperationKind, unknown>> = {
+    releaseUpload: `upload:${String(beginRequestId)}`, backupSaved: `backup:${String(named)}`, deleteConversation: named,
+  };
+  const starts: Partial<Record<OperationKind, OperationState>> = { toDevice: 'requested', backupSaved: 'saving' };
   return operation.parse({
     ...rest, kind, method, position, version: 1,
-    subject: kind === 'releaseUpload' ? `upload:${String(rest.params.beginRequestId)}` : conversation,
-    state: kind === 'toDevice' ? 'requested' : 'prepared',
+    subject: subjects[kind] ?? conversationId,
+    state: starts[kind] ?? 'prepared',
     ...(upload && { upload: { ...upload, done: false } }),
     ...(kind === 'toDevice' && { moveBack: { completeRequestId } }),
   });
@@ -366,6 +473,28 @@ export const revokeOf = (all: readonly Operation[], op: Operation) => all.find((
 
 /** What `inputs.revoke` calls the request of each kind that brings a message. */
 export const SOURCE_KINDS: Partial<Record<OperationKind, string>> = { createTask: 'create', followUp: 'send', setGoal: 'goalSet' };
+
+/** Asks the server to give the message of `op` back. */
+export const revokeFor = (op: Operation, mode: 'ifNotCommitted' | 'always', then: NonNullable<NewOperation['then']>): NewOperation => ({
+  opId: crypto.randomUUID(), kind: 'revoke', line: op.line, method: 'inputs.revoke', targetOpId: op.opId, then,
+  params: {
+    conversationId: op.subject, messageId: messageOf(op)!, sourceKind: SOURCE_KINDS[op.kind]!, sourceRequestId: op.params.clientRequestId,
+    mode, clientRequestId: crypto.randomUUID(),
+  },
+});
+
+/** Takes the move `op` between this computer and the cloud back. */
+export const revokeOfMove = (op: Operation): NewOperation => ({
+  opId: crypto.randomUUID(), kind: 'revoke', line: op.line, targetOpId: op.opId, then: 'none',
+  method: op.kind === 'toCloud' ? 'handoff.toCloud.revoke' : 'handoff.toDevice.revoke',
+  params: { conversationId: op.subject, targetRequestId: String(op.params.clientRequestId), clientRequestId: crypto.randomUUID() },
+});
+
+/** The person had the server's conversation deleted. */
+export const deletionOf = (conversationId: string, { serverId, deviceId, dataEpoch }: Operation['line']): NewOperation => ({
+  opId: crypto.randomUUID(), kind: 'deleteConversation', line: { serverId, deviceId, dataEpoch }, method: 'conversations.delete',
+  params: { id: conversationId, expectNow: true, clientRequestId: crypto.randomUUID() },
+});
 
 /** Fails for a revoke that does not name the request of the record it takes back, or whose record has its answer. */
 export function checkTarget(all: readonly Operation[], op: Operation): void {
@@ -474,7 +603,7 @@ export function changedOperation(op: Operation, change: OperationChange): Operat
     case 'retryUpload': return movedOn(op, change.event, { problem: undefined });
     case 'folderChosen': return movedOn(op, change.event, { moveBack: { ...op.moveBack!, folder: change.folder } });
     case 'filesInstalled': return movedOn(op, change.event, { installed: true });
-    case 'lineLeft': return movedOn(op, change.event, { outcome: { accepted: false, answer: {} } });
+    case 'lineLeft': return movedOn(op, change.event, { outcome: { accepted: false, answer: {}, left: true } });
     case 'conclude': {
       const { now } = change.outcome;
       if (now && (now.dataEpoch !== op.line.dataEpoch || now.pairing.deviceId !== op.line.deviceId)) {
@@ -579,9 +708,59 @@ export function takenOffer(op: Operation, revoke: Operation | undefined, record:
   };
 }
 
+/**
+ * The message of `op` the server did not take. When this computer left the data of the server
+ * without its word, a message that had gone out, or that waits there, may have run. `record` reads
+ * what the server knows of it.
+ */
+export function untakenOffer(op: Operation, revoke: Operation | undefined, record: (op: Operation) => InputRecord): LocalOffer {
+  const offer = offerOf(op);
+  if (!(revoke ?? op).outcome?.left) return offer;
+  const known = op.kind === 'decideInput' ? op.local!.record : op.askedAt === undefined ? undefined : record(op);
+  return known ? { ...offer, task: { ...offer.task, record: mayHaveRunIn(known, op.subject) } } : offer;
+}
+
 /** The record of a message the conversation `conversationId` may have run. */
 export const mayHaveRunIn = (record: InputRecord, conversationId: string): InputRecord =>
   ({ ...record, fact: 'mayHaveRun', ranIn: record.ranIn ?? conversationId });
+
+/**
+ * The run a record of the server gives evidence of; undefined when it gives none. A message of its
+ * own that may have run is no evidence: a restored backup says so of messages that never did.
+ */
+export function runOf(record: InputRecord, running = false): KnownRun | undefined {
+  if (!running && record.fact !== 'finished' && !(record.fact === 'mayHaveRun' && record.origin.length > 0)) return undefined;
+  return { root: rootOf(record), messageId: record.messageId, ranIn: record.ranIn ?? record.conversationId };
+}
+
+/**
+ * The run the person has agreed to with `op`: it sends a message again that may have run. The
+ * others made from the same message count as ones that may have run from then on, whatever the
+ * server answers.
+ */
+export function confirmedRun({ kind, subject, params, local }: Pick<NewOperation, 'kind' | 'params' | 'local'> & { subject: string }): KnownRun | undefined {
+  if (kind === 'decideInput') {
+    const { decision, seenFact, messageId, newMessageId } = params as { decision: string; seenFact: string; messageId: string; newMessageId?: string };
+    if (decision !== 'send' || seenFact === 'never') return undefined;
+    return { root: { conversationId: subject, messageId }, messageId: newMessageId ?? messageId, ranIn: subject };
+  }
+  const record = MESSAGE_KINDS.includes(kind) ? local?.record : undefined;
+  return record && record.fact !== 'never' ? { root: rootOf(record), messageId: messageOf({ kind, params })!, ranIn: subject } : undefined;
+}
+
+const sameInput = (a: KnownRun['root'], b: KnownRun['root']): boolean => a.conversationId === b.conversationId && a.messageId === b.messageId;
+
+/** The record of the waiting message `messageId` after `run`, when that was another one made from the same message and this one counted as never run. */
+export const heldBy = ({ root, messageId: ran, ranIn }: KnownRun, record: InputRecord | undefined, messageId = record?.messageId): InputRecord | undefined =>
+  (record?.fact === 'never' && messageId !== ran && sameInput(rootOf(record), root) ? mayHaveRunIn(record, ranIn) : undefined);
+
+/** `op` after `run`, when it still brings another message of the same origin to the server without the person's word on an earlier run. */
+export function heldOperation(op: Operation, run: KnownRun): Operation | undefined {
+  const { kind, state, params, local } = op;
+  if (!local || !params.record || !MESSAGE_KINDS.includes(kind) || params.seenFact !== undefined || state === 'concluded' || state === 'refused') return undefined;
+  const record = heldBy(run, local.record ?? (params.record as InputRecord), messageOf(op));
+  return record && { ...op, local: { ...local, record } };
+}
 
 /** What becomes of an accepted message once the copy on this computer was written from the server. */
 export function acceptedAfter({ accepted, messageId }: LocalOffer, { line: shownLine, conversationId, messageIds, held, seq }: {
@@ -598,7 +777,7 @@ export function acceptedAfter({ accepted, messageId }: LocalOffer, { line: shown
 function uploadIsLeft(op: Operation, revoke: Operation | undefined): boolean {
   if (op.upload?.key === undefined || op.publishedAt === undefined) return false;
   // The server that has the upload is not the one this computer is connected to.
-  if (op.kind === 'toCloud' && (revoke ?? op).outcome?.now === undefined) return false;
+  if ((revoke ?? op).outcome?.left || (op.kind === 'toCloud' && (revoke ?? op).outcome?.now === undefined)) return false;
   if (!revoke) return op.outcome?.accepted !== true;
   const answer = revoke.outcome?.answer as { input?: string; target?: string } | undefined;
   return answer?.input !== 'committed' && answer?.target !== 'accepted';

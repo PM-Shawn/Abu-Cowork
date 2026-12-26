@@ -21103,8 +21103,9 @@ var RUN_ERROR_KINDS = /* @__PURE__ */ new Set([
 function sanitizeRunErrorKind(value) {
   return RUN_ERROR_KINDS.has(value) ? value : void 0;
 }
+var RUN_INTERRUPT_CAUSES = /* @__PURE__ */ new Set(["app_exit", "backupRestored", "connectionLost"]);
 function sanitizeRunInterruptCause(value) {
-  return value === "app_exit" ? "app_exit" : void 0;
+  return RUN_INTERRUPT_CAUSES.has(value) ? value : void 0;
 }
 function recoverInterruptedUserRun(msg, options) {
   if (msg.role !== "user" || !ACTIVE_RUN_STATES2.has(msg.runState)) return msg;

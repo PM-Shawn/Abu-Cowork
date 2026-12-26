@@ -25,7 +25,7 @@ export type CloudAction =
   | 'device.describe' | 'server.get' | 'server.forget' | 'pair.register'
   | 'link.open' | 'link.send' | 'link.read' | 'link.close' | 'bulk.download' | 'bulk.upload'
   | 'deviceSkills.list' | 'deviceSkills.upload'
-  | 'backup.choose' | 'backup.receive' | 'backup.remove' | 'backup.open' | 'backup.upload' | 'backup.close'
+  | 'backup.choose' | 'backup.receive' | 'backup.finishSaving' |'backup.remove' | 'backup.open' | 'backup.upload' | 'backup.close'
   | 'takeover.open' | 'takeover.close'
   | 'library.snapshot' | 'library.apply' | 'migration.read' | 'migration.save'
   | 'upload.scan' | 'upload.speed' | 'upload.speedTest'
@@ -33,7 +33,7 @@ export type CloudAction =
   | 'upload.prepareTask' | 'upload.prepareMove' | 'upload.get' | 'upload.attachment'
   | 'writeBack.folder' | 'writeBack.list' | 'writeBack.save' | 'writeBack.forget' | 'writeBack.chooseFolder' | 'writeBack.inspect' | 'writeBack.download'
   | 'writeBack.cached' | 'writeBack.releaseDownload'
-  | 'writeBack.place' | 'writeBack.link' | 'writeBack.remove' | 'file.describe' | 'file.send' | 'file.chooseFolder' | 'file.save' | 'file.keep' | 'file.keepPart' | 'file.keepResult'
+  | 'writeBack.place' | 'writeBack.link' | 'writeBack.remove' | 'file.describe' | 'file.send' | 'file.chooseFolder' | 'file.save' | 'file.keep' | 'file.keepPart' | 'file.keepResult' | 'file.copyConversation'
   | 'turnCopies.chooseFolder' | 'turnCopies.assess' | 'turnCopies.restore';
 
 export function showCloudDiskFull(): string {

@@ -433,7 +433,7 @@ function createCloudHost(options) {
   const serverFile = path.join(dataDir, 'server.json');
   const migrationFile = path.join(dataDir, 'migration.json');
   const library = createLibraryWatcher(libraryRoot);
-  const backups = require('./backup.cjs').createBackupHost(dataDir, links, options.dialog);
+  const backups = require('./backup.cjs').createBackupHost(dataDir, links, options.dialog, () => uploadRecords().operations);
   let takeoverHost;
   function takeovers() {
     return takeoverHost ??= require('./takeover.cjs').createTakeoverHost({
@@ -698,6 +698,8 @@ function createCloudHost(options) {
         fs.renameSync(migrationFile + '.tmp', migrationFile);
         return null;
       }
+      // A copy of a conversation is made here, also without a server.
+      case 'file.copyConversation': return transferHost().dispatch(action, request, readServer());
       default: {
         if (action.startsWith('operations.')) return uploadRecords().operations.dispatch(action, request, sender);
         if (action.startsWith('ops.') || action.startsWith('inputs.')) return uploadRecords().pending(action, request);

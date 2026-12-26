@@ -14,15 +14,14 @@ import { sendFailure } from './cloudTaskRuntime';
 import { cloudConnection } from './connection';
 import { entryHere, showDeletions } from './conversationDeletion';
 import { lineOf, sameLine, type DataLine } from './dataLine';
-import { revokeFor } from './endingRequests';
 import { editOffer, readEdits, watchEdits } from './messageEdits';
 import { showMovesBack } from './moveBack';
 import { showHandOvers } from './moveToCloud';
 import { deletedHere } from './operationHandlers';
 import { currentRound, refreshOperations, watchOperations } from './operationRounds';
-import { isTaskOffer, revokeOf, wasSent,type LocalOffer, type LocalTask, type NewOperation, type Operation } from './operations';
+import { isTaskOffer, revokeFor, revokeOf, wasSent, type LocalOffer, type LocalTask, type NewOperation, type Operation } from './operations';
 import { endWaitToRunHere,messageOfTask, runTaskHere, startedHere, waitsToRunHere, waitToRunHere } from './runHere';
-import { connectionIsBack, endWaits, failureOf, goOn, reaches, recordOf, takeBack, waitAnew } from './sendRecords';
+import { closeHeld, connectionIsBack, endWaits, failureOf, goOn, reaches, recordOf, takeBack, waitAnew } from './sendRecords';
 import { showStoppedRequests } from './stoppedRequests';
 import { uploadBytes, type CloudTaskRequest, type UploadRecord } from './uploadRecords';
 
@@ -287,6 +286,7 @@ async function readSends(): Promise<void> {
   useCloudTaskStore.getState().setTaskRecords(sends, offers);
   await readEdits(offered);
   await readMessages(all, offered);
+  await closeHeld(all);
   for (const op of dropped) {
     // Its answer closes the record before this one is opened when the server was faster.
     const now = await recordOf(op.opId);

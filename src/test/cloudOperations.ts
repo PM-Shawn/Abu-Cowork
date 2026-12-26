@@ -37,6 +37,7 @@ export function operationParams(kind: OperationKind, conversationId: string, cli
     case 'deleteConversation': return { method: 'conversations.delete', params: { id: conversationId, clientRequestId, expectNow: true } };
     case 'revoke': return { method: 'inputs.revoke', params: { ...own, messageId: 'P', sourceKind: 'send', sourceRequestId: uuid(1), mode: 'ifNotCommitted' } };
     case 'releaseUpload': return { method: 'uploads.release', params: { beginRequestId: clientRequestId } };
+    case 'backupSaved': return { method: 'backup.saved', params: { id: 'backup' } };
   }
 }
 
@@ -45,7 +46,8 @@ export function newOperation(kind: OperationKind, n: number, more: Partial<NewOp
   const { conversation = 'notes', ...rest } = more;
   return {
     opId: uuid(100 + n), kind, line: LINE, ...operationParams(kind, conversation, uuid(n)),
-    ...(kind === 'toCloud' && { handOver: { localId: conversation } }), ...rest,
+    ...(kind === 'toCloud' && { handOver: { localId: conversation } }),
+    ...(kind === 'backupSaved' && { backupFile: { path: '/chosen/Abu.abubackup', sha256: 'a'.repeat(64) } }), ...rest,
   };
 }
 

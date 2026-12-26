@@ -1,36 +1,33 @@
-import { appDataDir, join } from '@tauri-apps/api/path';
 import { methods, RpcErrorCode, type ConversationSnapshot, type TeamDefinition } from '@abu/protocol';
 import { z } from 'zod';
 import { pluginActivationRecordsReady } from '@/core/plugin/activationPolicy';
 import { useChatStore } from '@/stores/chatStore';
 import { getVisibleTeamById } from '@/stores/teamStore';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
-import { flushIndex, flushStreamSnapshots, flushWrites, loadIndex, loadMessages, releaseConversationWriter, updateIndexEntry } from '@/core/session/conversationStorage';
-import { createConversationPaths } from '@/core/session/conversationPaths';
-import { rendererConversationFs as fs } from '@/core/session/conversationFsRenderer';
+import { flushIndex, flushStreamSnapshots, flushWrites, loadIndex, loadMessages, updateIndexEntry } from '@/core/session/conversationStorage';
 import { projectLedger } from '@/core/session/ledgerReader';
-import { sameCloudOrigin } from '@/core/agent/userInputQueue';
+import { getQueuedInputs, removeQueuedInput, sameCloudOrigin } from '@/core/agent/userInputQueue';
 import { acknowledgeInstalled } from './installedMessages';
 import { savePausedInputs, transferredInputs } from './opRunner';
 import { createLogger } from '@/core/logging/logger';
-import { isConversationHandoffActive } from './localDispatchHandoff';
+import { isConversationHandoffActive, localRunEnd } from './localDispatchHandoff';
 import { MoveRefusedError } from './moveFailure';
 import type { Operation } from './operations';
 import { parseNamespacedToolName } from '@/core/mcp/toolName';
-import { format, getI18n } from '@/i18n';
 import { cloudConnection } from './connection';
-import { lineOf, type DataLine } from './dataLine';
+import { lineOf, sameLine, type DataLine } from './dataLine';
 import { serverTeamId } from './conversationTeams';
 import { cloudTeamRefusal, teamsRead } from './teamSync';
 import { COPY_ATTEMPTS, filesOf, givesSnapshots, keepCopyState, readChunks, readSnapshot } from './copyRead';
 import { mergeCloudMessages } from './liveOutput';
 import { deleteCopyOfDeleted } from './conversationDeletion';
-import { setReadOnly } from './localCopy';
+import { installFiles, setReadOnly, standAlone } from './localCopy';
+import { saveBeforeReplacing, saveCopy } from './savedCopy';
 import { CloudDisconnectedError, CloudRpcError, type CloudEvent } from './client';
 import { isServerStarted } from './serverStartedRecord';
 import { invokeCloud } from './bridge';
 import { redactFailureText } from '@/core/diagnostic/scrub';
-import { mirrorAllowed, mirrorReclaimedConversation, readConversationFiles } from './conversationMirror';
+import { mirrorAllowed, mirrorReclaimedConversation } from './conversationMirror';
 import type { CloudTaskDeps } from './uploadPlan';
 import {
   holdsWritableCopy, listParams, localConversationId, serverConversationId, currentInputOrigin, setWritableOn, useHandoffStore,
@@ -165,6 +162,8 @@ export function refreshCloudCopy(id: string): Promise<'gone' | 'moving' | undefi
       const terminal = !!useCloudTaskStore.getState().runHistory[cloudId]?.unread;
       const copy = await readServerCopy(host, cloudId, id);
       if (copy === 'gone') return 'gone' as const;
+      const line = lineTo(host, dataEpoch);
+      if (copy && line) await saveBeforeReplacing(id, line, heldIn(copy));
       const current = cloudConnection.getSnapshot();
       const entryBeforeInstall = useChatStore.getState().conversationIndex[id];
       if (holdsCopy(id)) {
@@ -183,17 +182,23 @@ export function refreshCloudCopy(id: string): Promise<'gone' | 'moving' | undefi
       const { files, snapshot } = copy;
       if (snapshot) keepCopyState({ serverId: host.serverId, deviceId: host.deviceId, dataEpoch: snapshot.now.dataEpoch }, cloudId, snapshot);
       await installFiles(id, files);
-      const messages = projectLedger({ ledgerText: files['messages.jsonl'], snapshotText: files['stream-snapshot.json'] && JSON.stringify(files['stream-snapshot.json']) }).messages;
+      const messages = messagesIn(files);
       if (dataEpoch && cloudConnection.getSnapshot().revision === revision) {
         await acknowledgeInstalled(id, { serverId: host.serverId, deviceId: host.deviceId, dataEpoch, conversationId: cloudId }, messages, snapshot);
       }
       const old = useChatStore.getState().conversationIndex[id];
       if (!old?.readOnly) return;
       const meta = zEntry(files['index.json'], cloudId);
-      const entry = { ...old, ...meta, id, messageCount: messages.length };
+      const { shownFrom, savedAs, ...kept } = old;
+      const sameData = !shownFrom || !line || sameLine(shownFrom, line);
+      const goal = useCloudTaskStore.getState().goals[cloudId]?.state;
+      const entry = {
+        ...kept, ...meta, id, messageCount: messages.length, shownFrom: line ?? shownFrom, savedAs: sameData ? savedAs : undefined,
+        ...(goal?.id === old.goal?.id && { goal }),
+      };
       await updateIndexEntry(entry);
       const displayed = useChatStore.getState().conversations[id];
-      const installed = displayed && mergeCloudMessages(displayed.messages, messages, terminal);
+      const installed = displayed && mergeCloudMessages(sameData ? displayed.messages : [], messages, terminal);
       useChatStore.setState(s => {
         s.conversationIndex[id] = entry;
         if (displayed && installed && s.conversations[id]?.readOnly && !s.conversations[id].importedFrom) {
@@ -240,6 +245,17 @@ export async function readCopyAfterMove(id: string): Promise<void> {
 const copyShape = methods['handoff.toCloud'].params.shape.package.shape.files;
 interface ServerCopy { files: z.output<typeof copyShape>; snapshot?: ConversationSnapshot }
 
+/** The data of the server as it was last greeted. */
+const lineTo = ({ serverId, deviceId }: Omit<DataLine, 'dataEpoch'>, dataEpoch: string | undefined): DataLine | undefined =>
+  (dataEpoch === undefined ? undefined : { serverId, deviceId, dataEpoch });
+const messagesIn = (files: ServerCopy['files']) => projectLedger({
+  ledgerText: files['messages.jsonl'], snapshotText: files['stream-snapshot.json'] && JSON.stringify(files['stream-snapshot.json']),
+}).messages;
+/** The messages the server has of a conversation, by id. */
+const heldIn = ({ files, snapshot }: ServerCopy) => ({
+  messages: messagesIn(files).map(({ id }) => id), inputs: snapshot?.records.map(({ messageId }) => messageId) ?? [],
+});
+
 /**
  * The server's copy of the conversation `cloudId`, which `localId` shows, read whole from one moment;
  * null when it expired midway and is to be read again. `gone`: deleted or moved since the list was read.
@@ -285,7 +301,7 @@ export async function keepCloudTaskConversation(localId: string, cloudId: string
   const entry = useChatStore.getState().conversationIndex[localId];
   // The conversation was deleted on this computer while its task was being sent.
   if (!entry) return;
-  await setReadOnly(localId, true);
+  await setReadOnly(localId, true, { shownFrom: lineTo(server, cloudConnection.connectionClock()?.hello.dataEpoch) });
   setSent(localId, { serverId: server.serverId, deviceId: server.deviceId, requestId: crypto.randomUUID(), queuedInputs: [], messageCount: entry.messageCount });
   state(localId, 'cloud');
   await refreshCloudCopy(localId);
@@ -372,12 +388,17 @@ export async function showServerConversation(item: Pick<ListedConversation, 'id'
   requirePair(host.serverId, host.deviceId);
   joining();
   const { files, snapshot } = read;
+  const shownFrom = lineTo(host, dataEpoch);
+  if (shownFrom) {
+    await saveBeforeReplacing(id, shownFrom, heldIn(read));
+    requirePair(host.serverId, host.deviceId);
+  }
   if (snapshot) keepCopyState({ serverId: host.serverId, deviceId: host.deviceId, dataEpoch: snapshot.now.dataEpoch }, id, snapshot);
   await installFiles(id, files);
-  const messages = projectLedger({ ledgerText: files['messages.jsonl'], snapshotText: files['stream-snapshot.json'] && JSON.stringify(files['stream-snapshot.json']) }).messages;
+  const messages = messagesIn(files);
   const meta = zEntry(files['index.json'], id);
   if (!meta) throw new Error('The server copy does not name its conversation');
-  const entry: ConversationEntry = { ...meta, id, teamId: serverTeamId(id), readOnly: true, messageCount: messages.length };
+  const entry: ConversationEntry = { ...meta, id, teamId: serverTeamId(id), readOnly: true, messageCount: messages.length, shownFrom };
   await updateIndexEntry(entry);
   await flushIndex();
   useChatStore.setState(s => { s.conversationIndex[id] = entry; });
@@ -405,24 +426,13 @@ export async function cloudTeamId(meta: Pick<ConversationEntry, 'teamId' | 'read
  * The server's definition of the team `teamId`, which this computer gets with a conversation moved
  * back to it; null when the server has none, undefined when no team comes or this computer has it.
  */
-export async function arrivingTeam(host: Pick<CloudTaskDeps, 'call'>, teamId: string | undefined): Promise<TeamDefinition | null | undefined> {
+export async function arrivingTeam(
+  host: Pick<CloudTaskDeps, 'call'> | undefined, teamId: string | undefined,
+): Promise<TeamDefinition | null | undefined> {
   if (!teamId) return undefined;
   await teamsRead();
   if (getVisibleTeamById(teamId)) return undefined;
-  return (await host.call('teams.get', { teamId })).team;
-}
-
-export async function installFiles(id: string, files: Pick<z.output<typeof copyShape>,'messages.jsonl' | 'checkpoint.json' | 'stream-snapshot.json'>) {
-  const paths = createConversationPaths(await appDataDir());
-  const directory = paths.conversationDir(id);
-  await releaseConversationWriter(id);
-  await fs.mkdir(directory, { recursive: true });
-  for (const name of ['messages.jsonl', 'checkpoint.json', 'stream-snapshot.json'] as const) {
-    const file = await join(directory, name);
-    const value = files[name];
-    if (value !== null) await fs.atomicWriteText(file, typeof value === 'string' ? value : JSON.stringify(value));
-    else if (await fs.exists(file)) await fs.remove(file);
-  }
+  return host ? (await host.call('teams.get', { teamId })).team : null;
 }
 
 export function zEntry(index: Record<string, unknown>, id: string) {
@@ -510,15 +520,17 @@ async function takeBackHeld(host: CloudTaskDeps): Promise<void> {
   for (const id of held) {
     if (isMoving(id)) continue;
     const step = takeBack(host, id, listed.get(id), deleted.has(id), params.deletedSince === undefined, epoch);
-    const left = await step.then(undefined, (error: unknown) => {
-      logger.warn('A held conversation waits for the next connection', { conversationId: id, error: failureText(error) });
-      return false;
-    });
+    const left = await step.then(undefined, waitsForConnection(id));
     if (left) copyLeft = true;
     requirePair(host.serverId, host.deviceId);
   }
   if (epoch !== undefined && !copyLeft) useHandoffStore.setState(({ epochs }) => ({ epochs: { ...epochs, [host.serverId]: { dataEpoch: epoch, deletedCursor } } }));
 }
+
+const waitsForConnection = (id: string) => (error: unknown): boolean => {
+  logger.warn('A held conversation waits for the next connection', { conversationId: id, error: failureText(error) });
+  return false;
+};
 
 /** A move of the conversation ended with its place changed meanwhile: the server's list decides where it is. */
 export const goByServerList = (id: string): Promise<boolean> => takeBackListedAgain(deps(), id);
@@ -545,12 +557,20 @@ async function takeBack(host: CloudTaskDeps, id: string, item: ListedConversatio
   if (writable && !sameCloudOrigin(writable, currentInputOrigin(id))) setWritableOn(id);
   const sent = useHandoffStore.getState().sent[id];
   const taken = sent?.serverId === host.serverId && sent.deviceId === host.deviceId ? sent : undefined;
-  const readOnly = async (place: 'cloud' | 'device' = 'cloud') => {
+  const line = lineTo(host, epoch);
+  /** Resolves false while a turn runs here: once it has ended, a new list decides. */
+  const readOnly = async (place: 'cloud' | 'device' = 'cloud'): Promise<boolean> => {
     if (meta && !meta.readOnly) {
-      await keepLocalCopyIfAhead(host, id, meta);
-      await setReadOnly(id, true);
+      const running = localRunEnd(id);
+      if (running) {
+        void running.then(() => takeBackListedAgain(host, id)).then(undefined, waitsForConnection(id));
+        return false;
+      }
+      await keepLocalCopyIfAhead(host, id, line);
+      await setReadOnly(id, true, { shownFrom: line });
     }
     state(id, place);
+    return true;
   };
   if (deleted || !meta) {
     // The server deleted a conversation this computer sent to the cloud: its copy here goes too,
@@ -563,14 +583,30 @@ async function takeBack(host: CloudTaskDeps, id: string, item: ListedConversatio
     return false;
   }
   if (!item) {
-    // The server restored a backup taken before the conversation reached it: a conversation this
-    // computer sent there, or one it can write and mirrored there, comes back here once its mirror
-    // makes it on the server again. A list without the deletions read earlier cannot tell a
-    // conversation the server never held from one it deleted.
-    if (taken || (complete && !meta.readOnly && mirrorAllowed(host.serverId, host.deviceId, serverConversationId(id, host.serverId)))) {
-      return continueHere(host, id, meta, taken, listedAgain, epoch);
+    // The server restored a backup taken before the conversation reached it. A list without the
+    // deletions read earlier cannot tell a conversation the server never held from one it deleted.
+    const cloudId = serverConversationId(id, host.serverId);
+    if (meta.readOnly) {
+      if (!taken) return false;
+      // What this computer has of a conversation in the cloud goes on as a copy.
+      await saveCopy(id, { present: line ?? null, all: true });
+      requirePair(host.serverId, host.deviceId);
+      const copy = { localId: id, cloudId, serverId: host.serverId, deviceId: host.deviceId, dataEpoch: epoch };
+      if (await deleteCopyOfDeleted(copy)) setSent(id);
+      return false;
     }
-    return false;
+    if (!taken && !(complete && mirrorAllowed(host.serverId, host.deviceId, cloudId))) return false;
+    if (await invokeCloud<boolean>('operations.hadOther', { localConversationId: id, line: line ?? null })) {
+      // It holds messages the server had before: it is of this computer alone until the person moves it.
+      standAlone(id, host.serverId);
+      await setReadOnly(id, false, { localOnly: true });
+      setSent(id);
+      useCloudTaskStore.getState().unlink(id);
+      state(id, 'device');
+      return false;
+    }
+    // One this computer mirrored there is there again once its mirror has made it.
+    return continueHere(host, id, meta, taken, listedAgain, epoch);
   }
   const here = item.location === 'device' && item.deviceId === host.deviceId;
   if (item.locationCurrent) {
@@ -583,14 +619,12 @@ async function takeBack(host: CloudTaskDeps, id: string, item: ListedConversatio
       setSent(id);
       return false;
     }
-    await readOnly();
-    if (item.location === 'device') setSent(id);
+    if (await readOnly() && item.location === 'device') setSent(id);
     return false;
   }
   // The place comes from the backup the server restored: the copy shows what the server has, until
   // the person takes the conversation back.
-  await readOnly(item.location);
-  if (!meta.readOnly) await refreshCloudCopy(id);
+  if (await readOnly(item.location) && !meta.readOnly) await refreshCloudCopy(id);
   return false;
 }
 
@@ -613,31 +647,24 @@ async function readServerMessages(host: CloudTaskDeps, id: string): Promise<{ id
 }
 
 /**
- * Preserves local messages that the server does not hold by saving this computer's writable copy
- * as a new local conversation before the original conversation becomes read-only.
+ * This computer's writable copy is about to become read-only: what it has and the server does not,
+ * messages of the conversation or ones that wait here, is saved as a conversation of its own.
  */
-async function keepLocalCopyIfAhead(host: CloudTaskDeps, id: string, meta: ConversationEntry): Promise<void> {
+async function keepLocalCopyIfAhead(host: CloudTaskDeps, id: string, line: DataLine | undefined): Promise<void> {
   await flushStreamSnapshots();
   await flushWrites();
   const localMessages = await loadMessages(id, { strictRead: true });
   requirePair(host.serverId, host.deviceId);
-  if (!localMessages.length) return;
-  const serverMessages = await readServerMessages(host, serverConversationId(id, host.serverId));
-  if (!missingFrom(localMessages, serverMessages).length) return;
-  const files = await readConversationFiles(meta);
+  const queue = [...getQueuedInputs(id)];
+  const waits = queue.length > 0 || await invokeCloud<boolean>('operations.hadOther', { localConversationId: id, line: line ?? null, waiting: true });
+  if (!waits) {
+    if (!localMessages.length) return;
+    const serverMessages = await readServerMessages(host, serverConversationId(id, host.serverId));
+    if (!missingFrom(localMessages, serverMessages).length) return;
+  }
   requirePair(host.serverId, host.deviceId);
-  const copyId = crypto.randomUUID();
-  const title = format(getI18n().cloudRun.localCopyTitle, { title: meta.title });
-  // The copy is a plain local conversation: the original keeps its schedule, trigger, IM channel and goal.
-  const { imChannelId: _im, imPlatform: _platform, scheduledTaskId: _schedule, triggerId: _trigger, goal: _goal, ...kept } = meta;
-  const entry: ConversationEntry = { ...kept, id: copyId, title, readOnly: false, messageCount: localMessages.length };
-  await installFiles(copyId, files);
-  await updateIndexEntry(entry);
-  await flushIndex();
-  useChatStore.setState(s => {
-    s.conversationIndex[copyId] = entry;
-    s.conversations[copyId] = { ...entry, messages: localMessages, status: 'idle' };
-  });
+  await saveCopy(id, { present: line ?? null, queue });
+  for (const item of queue) removeQueuedInput(id, item.id);
 }
 
 /**
@@ -669,7 +696,7 @@ async function continueHere(host: CloudTaskDeps, id: string, meta: ConversationE
   }
   if (!sameCloudOrigin(origin, currentInputOrigin(id))) throw new PairChangedError();
   setWritableOn(id, origin);
-  if (meta.readOnly) await setReadOnly(id, false, saved);
+  if (meta.readOnly) await setReadOnly(id, false, { saved });
   setSent(id);
   // The conversation is written here again: it no longer shows a cloud task.
   useCloudTaskStore.getState().unlink(id);

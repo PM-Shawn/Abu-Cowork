@@ -2,8 +2,8 @@ import { createHash } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { attachmentsDigestSource, packageDigestSource, type ConversationNow } from '../../protocol/src/index.ts';
-import { GOVERNED_METHODS, OPERATION_KINDS, type Operation, type OperationChange, type OperationKind, type SendResult, type StepResult } from '../../src/core/cloud/operations';
+import { attachmentsDigestSource, inputDigestSource, packageDigestSource, type ConversationNow } from '../../protocol/src/index.ts';
+import { GOVERNED_METHODS, OPERATION_KINDS, type LocalOffer, type Operation, type OperationChange, type OperationKind, type SendResult, type StepResult } from '../../src/core/cloud/operations';
 import type { LocalInput } from '../../src/core/cloud/pendingOps';
 import { LINE, newOperation, nowOf, PACKAGE, uuid } from '../../src/test/cloudOperations';
 import { createCloudHost } from './linkHost.cjs';
@@ -731,6 +731,133 @@ describe('what this computer asks of the server', () => {
         expect(await unseen()).toEqual([]);
       });
 
+      describe('once this computer has other server data', () => {
+        const leave = (line: object | null, ...ids: string[]) => main.act('operations.leaveLine', { localConversationId: 'notes', line, drafts: drafts(...ids) });
+        const left = async (leftFor: object | null) => (await main.act<LocalInput[]>('inputs.list', { leftFor })).map(({ record }) => record.messageId);
+        const { dataEpoch: _dataEpoch, ...paired } = LINE;
+
+        it.each([
+          ['without a server', null, true], ['with a restored one', { ...LINE, dataEpoch: 'data-2' }, true],
+          ['paired again', { ...LINE, deviceId: 'desktop-2' }, true], ['with the same one', LINE, false],
+          ['before the server told its data', paired, false],
+        ])('names what it left (%s)', async (_name, line, isLeft) => {
+          await moved('P');
+          await save('Q');
+          expect(await left(line)).toEqual(isLeft ? ['P', 'Q'] : []);
+          await leave(line, 'P', 'Q');
+          expect(await main.act('operations.offers')).toHaveLength(isLeft ? 2 : 0);
+        });
+
+        it('offers what the server has as messages that may have run, and one that waited here alone as it was', async () => {
+          await moved('P');
+          await save('Q');
+          await restart();
+          await leave(null, 'P', 'Q');
+          expect(await main.act('operations.offers')).toMatchObject([
+            { aside: true, origin: { line: LINE, conversationId: 'notes' }, task: { text: 'P', record: { fact: 'mayHaveRun', ranIn: 'notes' } } },
+            { aside: true, origin: { line: LINE, conversationId: 'notes' }, task: { text: 'Q', record: { messageId: 'Q', fact: 'never' } } },
+          ]);
+          expect(await left(null)).toEqual([]);
+          expect(await waiting()).toEqual([]);
+        });
+
+        it('leaves a message to the move that holds it, and one that was changed meanwhile', async () => {
+          await save('P', 'Q');
+          await packed('P');
+          expect(await left(null)).toEqual(['Q']);
+          await leave(null);
+          expect(await main.act('operations.offers')).toEqual([]);
+          expect(await waiting()).toEqual(['P', 'Q']);
+        });
+
+        it('names the attachments that never arrived', async () => {
+          const file = { name: 'table.txt', size: 3, sha256: sha256('abc') };
+          const digest = sha256(inputDigestSource('Read it', [file]));
+          const record = { ...(newOperation('followUp', 1).params.record as object), digest, body: { content: 'Read it', timestamp: 1 }, attachments: [file] };
+          await main.act('inputs.receive', {
+            ...place, handoffId: uuid(7), inputs: { hold: 'user', records: [record], positions: [{ messageId: 'P', state: 'waiting', position: 1 }] }, saved: [],
+          });
+          await leave(null, 'P');
+          const [offer] = await main.act<LocalOffer[]>('operations.offers');
+          expect(offer.task).toMatchObject({ missing: ['table.txt'], record: { fact: 'mayHaveRun', ranIn: 'notes' } });
+          const { record: _record, missing: _missing, ...task } = offer.task;
+          await main.act('operations.saveOffer', { opId: offer.opId, task: { ...task, text: 'Read it again' } });
+          expect(await main.act('operations.offers')).toMatchObject([{ task: { text: 'Read it again', missing: ['table.txt'] } }]);
+        });
+      });
+
+      describe('in a copy of the conversation', () => {
+        const FOLDERS = { from: '/data/conversations/notes', to: '/data/conversations/copy' };
+        const openCopy = (copyId = 'copy') => main.act<string>('operations.openCopy', { conversationId: 'notes', copyId });
+        const close = (line: object | null | undefined, more: object = {}) =>
+          main.act<boolean>('operations.closeCopy', { conversationId: 'notes', copyId: 'copy', ...(line !== undefined && { line }), drafts: [], folders: FOLDERS, ...more });
+        const inside = async () => (await main.act<LocalOffer[]>('operations.offers')).map(({ task }) => [task.conversationId, task.text]);
+        const RESTORED = { ...LINE, dataEpoch: 'data-2' };
+
+        it('keeps the id it began with, after a restart as well, until it is finished once', async () => {
+          expect(await openCopy()).toBe('copy');
+          await restart();
+          expect(await openCopy('another')).toBe('copy');
+          expect(await main.act('operations.copies')).toEqual([{ conversationId: 'notes', copyId: 'copy' }]);
+          expect(await close(null)).toBe(true);
+          expect(await main.act('operations.copies')).toEqual([]);
+          expect(await close(null, { drafts: drafts('P') })).toBe(false);
+          expect(await inside()).toEqual([]);
+        });
+
+        it('takes along what other server data left, under new message ids and with the files of the copy', async () => {
+          await moved('P');
+          const picture = `${FOLDERS.from}/outputs/cloud/a.png`;
+          await main.act('operations.leaveLine', { localConversationId: 'notes', line: RESTORED, drafts: drafts('P').map(draft => ({ ...draft, task: { ...draft.task, imagePaths: [picture] } })) });
+          const [before] = await main.act<LocalOffer[]>('operations.offers');
+          await openCopy();
+          await close(RESTORED);
+          const [after, ...more] = await main.act<LocalOffer[]>('operations.offers');
+          expect(more).toEqual([]);
+          expect(after).toEqual({ ...before, messageId: after.messageId, task: { ...before.task, conversationId: 'copy', imagePaths: [`${FOLDERS.to}/outputs/cloud/a.png`] } });
+          expect(after.messageId).not.toBe(before.messageId);
+        });
+
+        it('leaves the messages of the present data where they are, and takes them when the conversation leaves', async () => {
+          await main.act('operations.leaveLine', { localConversationId: 'notes', line: null, drafts: await moved('P').then(() => drafts('P')) });
+          await openCopy();
+          await close(LINE);
+          expect(await inside()).toEqual([['notes', 'P']]);
+          await openCopy();
+          await close(undefined);
+          expect(await inside()).toEqual([['copy', 'P']]);
+        });
+
+        it('takes a message of the queue out of it, with its record, and one the page describes', async () => {
+          await save('Q');
+          await openCopy();
+          const own = { opId: uuid(60), messageId: 'field', task: { ...drafts('Q')[0].task, text: 'In the field', content: 'In the field' } };
+          await close(RESTORED, { drafts: [...drafts('Q'), own] });
+          expect(await waiting()).toEqual([]);
+          expect(await main.act('operations.offers')).toMatchObject([
+            { aside: true, origin: { line: LINE }, task: { conversationId: 'copy', text: 'Q', record: { messageId: 'Q', fact: 'never' } } },
+            { aside: true, task: { conversationId: 'copy', text: 'In the field' } },
+          ]);
+        });
+
+        it('is forgotten with the conversation, or with the copy', async () => {
+          for (const localConversationId of ['notes', 'copy']) {
+            await openCopy();
+            await main.act('operations.forget', { localConversationId });
+            expect(await main.act('operations.copies')).toEqual([]);
+          }
+        });
+
+        it('knows whether the conversation ever had messages of other server data', async () => {
+          const had = (line: object | null, more: object = {}) => main.act<boolean>('operations.hadOther', { localConversationId: 'notes', line, ...more });
+          expect(await had(RESTORED)).toBe(false);
+          await moved('P');
+          expect([await had(LINE), await had(RESTORED), await had(RESTORED, { waiting: true })]).toEqual([false, true, false]);
+          await main.act('operations.leaveLine', { localConversationId: 'notes', line: RESTORED, drafts: drafts('P') });
+          expect([await had(RESTORED), await had(RESTORED, { waiting: true })]).toEqual([true, true]);
+        });
+      });
+
       it('forgets them with the conversation, but none a move still holds', async () => {
         await moved('P');
         await save('Q');
@@ -755,6 +882,142 @@ describe('what this computer asks of the server', () => {
         await expect(pack(op, { packageSha256: sha256(packageDigestSource(content)) }, content)).rejects.toThrow('does not wait on this computer');
         expect(await main.get(op.opId)).toEqual(op);
         expect(await waiting()).toEqual(['P']);
+      });
+
+      describe('when another message of the same origin has run', () => {
+        const ROOT = { conversationId: 'notes', messageId: 'P' };
+        const local = { conversationId: 'here', content: 'Words of P', timestamp: 1, text: 'Words of P', imagePaths: [], filePaths: [], folderPath: null };
+        const HELD = { fact: 'mayHaveRun', ranIn: 'elsewhere' };
+        /** `messageId` made from P, in the conversation `conversationId`. */
+        const made = (messageId: string, conversationId = 'notes') => ({
+          ...newOperation('followUp', 1).params.record as object, conversationId, messageId, origin: [ROOT],
+        });
+        const ran = (messageId = 'X', ranIn = 'elsewhere') => main.act<boolean>('operations.ran', { runs: [{ root: ROOT, messageId, ranIn }] });
+        const keep = (n: number, messageId: string) => main.act('operations.keepOffer', { offer: {
+          opId: uuid(n), messageId, aside: true, origin: { line: LINE, conversationId: 'notes' }, task: { ...local, record: made(messageId) },
+        } });
+        const offers = () => main.act<LocalOffer[]>('operations.offers');
+        const followUp = (n: number, messageId: string) => {
+          const operation = newOperation('followUp', n, { local, conversation: 'other' });
+          return { ...operation, params: { ...operation.params, record: made(messageId, 'other') } };
+        };
+
+        it('holds those that wait, are offered or have not left, and leaves other messages alone', async () => {
+          await save('P', 'other');
+          await keep(301, 'offered');
+          const [unsent] = await main.open(followUp(3, 'unsent'));
+          expect(await ran()).toBe(true);
+          expect(await ran()).toBe(false);
+          await restart();
+          expect(await rows('P', 'other')).toMatchObject([{ record: HELD }, { record: { fact: 'never' } }]);
+          expect(await offers()).toMatchObject([{ messageId: 'offered', task: { record: HELD } }]);
+          const [message, revoke] = await main.list();
+          expect(message).toEqual({ ...unsent, version: message.version, local: { ...unsent.local, record: { ...made('unsent', 'other'), ...HELD } } });
+          expect(revoke).toMatchObject({ kind: 'revoke', targetOpId: unsent.opId, causeOpId: unsent.opId, then: 'return', params: { mode: 'ifNotCommitted' } });
+          expect(await main.act('operations.finish', { opId: revoke.opId, version: revoke.version, offer: true })).toMatchObject({ done: true });
+          expect((await offers()).map(({ messageId, task }) => [messageId, task.record?.fact])).toEqual([['offered', 'mayHaveRun'], ['unsent', 'mayHaveRun']]);
+        });
+
+        it('repeats a request on its way as it was sent, and only counts its message as one that may have run', async () => {
+          const [op] = await main.open(followUp(3, 'sent'));
+          const asked = sent(await (await main.connect()).send(op));
+          await ran();
+          const [now, ...others] = await main.list();
+          expect(others).toEqual([]);
+          expect(now).toMatchObject({ params: asked.params, askedAt: asked.askedAt, local: { record: HELD } });
+        });
+
+        it('holds nothing of the message that ran itself', async () => {
+          await save('P');
+          expect(await ran('P')).toBe(false);
+          expect(await rows('P')).toMatchObject([{ record: { fact: 'never' } }]);
+        });
+
+        it('takes one that came with the conversation out of the queue, whether the run is known before it or after it', async () => {
+          const receive = (handoffId: string, messageId: string) => main.act('inputs.receive', { ...place, handoffId, saved: [], inputs: {
+            hold: 'none', records: [made(messageId)], positions: [{ messageId, state: 'queued', position: 0 }],
+          } });
+          await receive('move-1', 'before');
+          expect(await rows('before')).toMatchObject([{ state: 'queued', record: { fact: 'never' } }]);
+          await ran();
+          await receive('move-2', 'after');
+          expect(await rows('before', 'after')).toMatchObject([{ state: 'waiting', record: HELD }, { state: 'waiting', record: HELD }]);
+        });
+
+        it('holds one that comes later: a draft, a message of the queue, and one the page still counts as never run', async () => {
+          await ran();
+          await keep(301, 'offered');
+          expect(await offers()).toMatchObject([{ task: { record: HELD } }]);
+          await save('P');
+          expect(await rows('P')).toMatchObject([{ state: 'waiting', record: HELD }]);
+          expect(await main.act('inputs.dispatch', { ...place, messageId: 'P', action: 'beginHere' })).toBe(false);
+          await expect(main.open(followUp(3, 'new'))).rejects.toThrow('same origin has run');
+          expect(await main.list()).toEqual([]);
+        });
+
+        it('takes one the person confirmed', async () => {
+          await ran();
+          const operation = followUp(3, 'confirmed');
+          const [op] = await main.open({
+            ...operation, params: { ...operation.params, seenFact: 'mayHaveRun' }, local: { ...local, record: { ...made('offered'), ...HELD } } as never,
+          });
+          expect(op.state).toBe('prepared');
+          expect(await main.list()).toHaveLength(1);
+        });
+
+        it('holds them with the word of the person that one goes again, whatever the server answers', async () => {
+          await save('P');
+          await keep(301, 'offered');
+          const [op] = await main.open(newOperation('decideInput', 3, { params: {
+            conversationId: 'notes', clientRequestId: uuid(3), messageId: 'P', seenFact: 'mayHaveRun', decision: 'send', newMessageId: 'again',
+          } }));
+          expect(await offers()).toMatchObject([{ task: { record: { fact: 'mayHaveRun', ranIn: 'notes' } } }]);
+          const asked = sent(await (await main.connect()).send(op));
+          await main.finish(done(await main.advance(asked, { event: 'conclude', outcome: { accepted: false, answer: { code: -32005 }, now: nowOf() } })));
+          await restart();
+          expect(await offers()).toMatchObject([{ task: { record: { fact: 'mayHaveRun', ranIn: 'notes' } } }]);
+          expect(await rows('P')).toMatchObject([{ state: 'waiting', record: { fact: 'mayHaveRun', ranIn: 'notes' } }]);
+        });
+
+        it('holds them when one starts here or is sent from the message field, and lets them go again when nothing started', async () => {
+          await save('P');
+          expect(await main.act('inputs.dispatch', { ...place, messageId: 'P', action: 'beginHere' })).toBe(true);
+          await main.act('inputs.dispatch', { ...place, messageId: 'P', action: 'release' });
+          await keep(301, 'offered');
+          expect(await offers()).toMatchObject([{ task: { record: { fact: 'never' } } }]);
+          expect(await main.act('operations.closeOffer', { opId: uuid(301), startedIn: 'here' })).toBe(true);
+          expect(await rows('P')).toMatchObject([{ state: 'waiting', record: { fact: 'mayHaveRun', ranIn: 'here' } }]);
+        });
+
+        it('takes back a move that has not left, and gives each message its place with what is known of it', async () => {
+          await save('P', 'other');
+          const { op } = await packed('P', 'other');
+          expect(await ran()).toBe(true);
+          const revoke = (await main.list()).find(({ kind }) => kind === 'revoke')!;
+          expect(revoke).toMatchObject({ method: 'handoff.toCloud.revoke', targetOpId: op.opId, causeOpId: op.opId });
+          await main.finish(revoke);
+          expect(await main.list()).toEqual([]);
+          expect(await rows('P', 'other')).toMatchObject([
+            { opId: null, accepted: false, record: HELD }, { opId: null, accepted: false, record: { fact: 'never' } },
+          ]);
+        });
+
+        it('leaves a move on its way as it was sent', async () => {
+          await save('P');
+          const { op, params: request } = await packed('P');
+          sent(await (await main.connect()).send(op, op.method, request));
+          await ran();
+          expect(await main.list()).toMatchObject([{ opId: op.opId, state: 'asked' }]);
+        });
+
+        it('packs the conversation again when a message of the package was held meanwhile', async () => {
+          await save('P');
+          const [{ record }] = await rows('P');
+          const [op] = await main.open(newOperation('toCloud', 1));
+          const content = { ...PACKAGE, inputs: { hold: 'none', records: [record], positions: [{ messageId: 'P', state: 'queued', position: 0 }] } };
+          await ran();
+          expect(await pack(op, { packageSha256: sha256(packageDigestSource(content)) }, content)).toMatchObject({ done: false, record: { opId: op.opId, state: 'prepared' } });
+        });
       });
     });
   });

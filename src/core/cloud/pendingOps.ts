@@ -5,7 +5,7 @@
  */
 import { z } from 'zod';
 import { inputRecord, movedInputs } from '../../../protocol/src/index.ts';
-import { localTask } from './operations.ts';
+import { localTask, presentLine } from './operations.ts';
 
 const id = z.string().min(1);
 const line = z.strictObject({ serverId: id, deviceId: id, dataEpoch: id });
@@ -40,6 +40,8 @@ export const pendingRequests = {
     location.extend({ handoffId: id }),
     // The messages of one conversation that the server has and its copy here does not show yet.
     z.strictObject({ localConversationId: id }),
+    // The messages of other server data than this computer has now.
+    z.strictObject({ leftFor: presentLine }),
   ]),
   /** The conversations of this computer that messages are kept for. */
   'inputs.owners': z.strictObject({}),

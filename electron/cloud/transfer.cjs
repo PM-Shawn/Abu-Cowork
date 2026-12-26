@@ -9,6 +9,7 @@
  */
 
 const { createHash, randomBytes, randomUUID } = require('node:crypto');
+const { constants } = require('node:fs');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const {
@@ -631,6 +632,24 @@ function createTransferHost(options) {
     const kept = path.join(appDataDir, 'conversations', conversationFolder(localConversationId), 'results', name);
     if (request.data !== undefined) return addPart(kept, digest, request);
     return (await checkedCopy(kept, digest)) ? kept : null;
+  }
+
+  /**
+   * Gives the conversation `to` of this computer the saved results and the output files of `from`,
+   * and answers both folders. With `keep`, a file `to` has already stays as it is.
+   */
+  async function copyConversationFiles(request) {
+    const [from, to] = [request.from, request.to].map(id => path.join(appDataDir, 'conversations', conversationFolder(id)));
+    if (from === to) throw hostError('invalid', 'A conversation is no copy of itself');
+    for (const name of ['results', 'outputs']) {
+      const source = path.join(from, name);
+      if (await lstatOrNull(source)) {
+        await fs.cp(source, path.join(to, name), {
+          recursive: true, verbatimSymlinks: true, force: request.keep !== true, mode: constants.COPYFILE_FICLONE,
+        });
+      }
+    }
+    return { from, to };
   }
 
   async function addPart(kept, digest, request) {
@@ -1506,6 +1525,7 @@ function createTransferHost(options) {
       case 'file.keep': return keepFile(server, request);
       case 'file.keepPart': return keepPart(request);
       case 'file.keepResult': return keepResult(request);
+      case 'file.copyConversation': return copyConversationFiles(request);
       case 'file.describe': return describeFile(request);
       case 'file.send': return overBulk(() => sendFile(server, request));
       case 'file.chooseFolder': {

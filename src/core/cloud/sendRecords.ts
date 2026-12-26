@@ -7,10 +7,9 @@ import type { CloudSendFailure } from '@/stores/cloudTaskStore';
 import { invokeCloud } from './bridge';
 import { sendFailure } from './cloudTaskRuntime';
 import { lineOf, sameLine, type DataLine } from './dataLine';
-import { revokeFor } from './endingRequests';
 import { operationHandlers } from './operationHandlers';
 import { closeUnsent, currentRound, operationsChanged, refreshOperations } from './operationRounds';
-import { revokeOf, wasSent, type NewOperation, type Operation } from './operations';
+import { revokeFor, revokeOf, wasSent, type NewOperation, type Operation } from './operations';
 
 /** How long the connection may be away before a send says so, and how long the server may take to give a message back. */
 export const AWAY_MS = 2_000;
@@ -40,6 +39,16 @@ export async function goOn(op: Operation, revokeId: string): Promise<void> {
   const first = all.find(({ subject }) => subject === op.subject);
   if (!reaches(op.line) || first?.opId !== op.opId) await closeUnsent(revokeId, operationHandlers);
   await refreshOperations();
+}
+
+/**
+ * Goes on with what the main process took back because another message of the same origin ran, while
+ * the connection it was for is away. Nothing of it has left this computer.
+ */
+export async function closeHeld(all: readonly Operation[]): Promise<void> {
+  for (const op of all) {
+    if (op.kind === 'revoke' && op.causeOpId !== undefined && !op.outcome && !reaches(op.line)) await closeUnsent(op.opId, operationHandlers);
+  }
 }
 
 export async function recordOf(opId: string): Promise<{ op?: Operation; revoke?: Operation }> {

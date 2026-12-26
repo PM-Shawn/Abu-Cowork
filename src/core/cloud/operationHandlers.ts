@@ -2,6 +2,7 @@
  * What each kind of record asks the server, and what its answer changes on this computer. All of
  * it can run again after the application closed in the middle.
  */
+import { RpcErrorCode } from '@abu/protocol';
 import { format, getI18n } from '@/i18n';
 import { useChatStore, waitForConversationPersistence } from '@/stores/chatStore';
 import type { CloudGoal } from '@/stores/cloudTaskStore';
@@ -9,13 +10,12 @@ import { useToastStore } from '@/stores/toastStore';
 import { joinConversation } from './cloudTaskRuntime';
 import { deleteConversation, entryHere } from './conversationDeletion';
 import { stepCreateTask } from './createTask';
-import { deletionOf } from './endingRequests';
 import { keepCloudTaskConversation } from './handoff';
 import { closedMessage, closedReturn, keptAs, messageHandlers, refreshConversation, settleReturn } from './messageHandlers';
 import { reclaim, revokeMoveBack, toDevice } from './moveBack';
 import { revokeMoveToCloud, toCloud } from './moveToCloud';
 import { releaseUpload, type Following, type OperationEnd, type OperationHandler, type OperationHandlers } from './operationRounds';
-import { messageTaken, type LocalTask, type Operation } from './operations';
+import { deletionOf, messageTaken, type LocalTask, type Operation } from './operations';
 import { endWaitToRunHere, messageOfTask, runTaskHere, startedHere, waitsToRunHere } from './runHere';
 import { evidenceOf, runHerePolicy } from './runHerePolicy';
 
@@ -147,6 +147,28 @@ const revoke: OperationHandler = {
   },
 };
 
+/** The server keeps a backup until it hears that its file is on this computer. */
+const backupSaved: OperationHandler = {
+  async step(op, round) {
+    if (op.state === 'saving') {
+      if (!await round.host<boolean>('backup.finishSaving', { serverId: op.line.serverId, opId: op.opId })) {
+        useToastStore.getState().addToast({ type: 'error', title: getI18n().cloud.management.backupNotSaved });
+      }
+      return true;
+    }
+    const reply = await round.ask(op, 'backup.saved');
+    if ('refusal' in reply) {
+      const { code } = reply.refusal;
+      // The server has no such backup any more.
+      if (code !== RpcErrorCode.notFound) throw reply.refusal;
+      await round.conclude(reply.record, { accepted: false, answer: { code } });
+      return true;
+    }
+    await round.conclude(reply.record, { accepted: true, answer: reply.result });
+    return true;
+  },
+};
+
 export const operationHandlers: OperationHandlers = {
-  releaseUpload, createTask, revoke, toCloud, toDevice, reclaim, deleteConversation, ...messageHandlers,
+  releaseUpload, backupSaved, createTask, revoke, toCloud, toDevice, reclaim, deleteConversation, ...messageHandlers,
 };

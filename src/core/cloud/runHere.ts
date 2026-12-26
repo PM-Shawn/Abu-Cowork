@@ -14,6 +14,7 @@ import type { ImageEditRequest } from '@/types/media';
 import { fileReferenceForPath } from '@/utils/fileReference';
 import { invokeCloud } from './bridge';
 import type { LocalOffer, LocalTask } from './operations';
+import { showHeldInputs } from './opRunner';
 
 /** The revokes whose answer the person waits for in this window, to run the message here. */
 const waiting = new Set<string>();
@@ -46,10 +47,11 @@ export async function startedHere(messageId: string, task: LocalTask): Promise<b
   return (await messageOfTask(messageId, task))?.runId !== undefined;
 }
 
-/** The message is no longer offered: a run has it, or the person put it back into the message field. */
+/** The message is no longer offered: a run here has it. */
 export async function closeOffer({ opId, task }: Pick<LocalOffer, 'opId' | 'task'>): Promise<void> {
-  await invokeCloud('operations.closeOffer', { opId });
+  await invokeCloud('operations.closeOffer', { opId, startedIn: task.conversationId });
   useCloudTaskStore.getState().setOffer(task.conversationId, null);
+  await showHeldInputs();
 }
 
 const starting = new Set<string>();

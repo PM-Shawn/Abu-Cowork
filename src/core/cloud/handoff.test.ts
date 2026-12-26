@@ -119,7 +119,7 @@ let database: ReturnType<typeof pendingDatabase> | undefined;
 let onRecord: object[] = [];
 const deleteOnRecord = (conversation: string) => ({ ...newOperation('deleteConversation', 1, { conversation }), subject: conversation });
 const RECORD_ANSWERS: Record<string, () => unknown> = {
-  'operations.list': () => onRecord, 'operations.offers': () => [], 'operations.shown': () => ({ over: [], offered: false }), 'operations.forget': () => null,
+  'operations.list': () => onRecord, 'operations.offers': () => [], 'operations.copies': () => [], 'operations.hadOther': () => false, 'operations.shown': () => ({ over: [], offered: false }), 'operations.forget': () => null,
 };
 afterEach(() => { database = undefined; onRecord = []; });
 function installHost(answers: Record<string, (request: Record<string, unknown>) => unknown>) {
@@ -208,6 +208,11 @@ it('rejects a recovered move that this computer never requested', async () => {
 
 it('keeps an open conversation read-only after a failed saved-message read and retries on reconnection', async () => {
   const meta = { ...env.meta, readOnly: true };
+  // The server gave the conversation to this computer, and its answer never arrived.
+  env.call.mockImplementation(async (method: string) => {
+    if (method === 'conversations.list') return { items: [{ id: 'notes', location: 'device', deviceId: 'office', locationCurrent: true }], deletedIds: [], deletedCursor: 0 };
+    return method === 'handoff.pending' ? { items: [], nextAfter: null } : { ok: true };
+  });
   env.loadIndex.mockResolvedValue({ version: 1, entries: { notes: meta } });
   const saved = [JSON.parse(packetFiles()['messages.jsonl'])];
   env.loadMessages.mockRejectedValueOnce(new Error('EIO')).mockResolvedValue(saved);
@@ -421,6 +426,7 @@ describe('a conversation the server started', () => {
     return { data: Buffer.from(JSON.stringify(copy())).toString('base64'), nextOffset: null, snapshotId: 'copy' };
   });
   const weekly = { id: 'weekly', title: 'Weekly report', updatedAt: 6 };
+  const SHOWN_FROM = { serverId: 'server', deviceId: 'office', dataEpoch: 'epoch-1' };
 
   it('shows once its copy is read, as a read-only copy under its id joined to its cloud task', async () => {
     answerCopy(() => copyOf({ scheduledTaskId: 'report' }));
@@ -431,7 +437,7 @@ describe('a conversation the server started', () => {
     expect(env.updateIndexEntry).toHaveBeenCalledTimes(1);
     // The schedule's own mark stays out: the sidebar lists the conversation as a cloud task.
     expect(useChatStore.getState().conversationIndex.weekly).toEqual({
-      id: 'weekly', title: 'Weekly report', createdAt: 5, updatedAt: 6, lastUserMessageAt: 5, messageCount: 1, readOnly: true,
+      id: 'weekly', title: 'Weekly report', createdAt: 5, updatedAt: 6, lastUserMessageAt: 5, messageCount: 1, readOnly: true, shownFrom: SHOWN_FROM,
     });
     expect([...env.installedFiles.values()]).toContain(reply);
     expect(useCloudTaskStore.getState().links).toEqual({ weekly: { cloudId: 'weekly', serverId: 'server' } });
@@ -464,7 +470,7 @@ describe('a conversation the server started', () => {
     expect([...env.installedFiles.values()]).toContain(reply);
     // The listener's own mark stays out: the sidebar lists the conversation as a cloud task.
     expect(useChatStore.getState().conversationIndex.weekly).toEqual({
-      id: 'weekly', title: 'Weekly report', createdAt: 5, updatedAt: 6, lastUserMessageAt: 5, messageCount: 1, readOnly: true,
+      id: 'weekly', title: 'Weekly report', createdAt: 5, updatedAt: 6, lastUserMessageAt: 5, messageCount: 1, readOnly: true, shownFrom: SHOWN_FROM,
     });
     expect(useCloudTaskStore.getState().links).toEqual({ weekly: { cloudId: 'weekly', serverId: 'server' } });
   });
@@ -555,6 +561,7 @@ describe('the conversations the server started, as each connection shows them', 
 
     // A restored backup gives the server new data: everything is read again.
     env.call.mockClear();
+    env.loadMessages.mockResolvedValue([JSON.parse(reply('report'))]);
     env.dataEpoch = 'epoch-2';
     await showServerConversations(session);
     expect(reads()).toEqual(['report']);

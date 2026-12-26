@@ -210,4 +210,11 @@ describe('ConversationRow', () => {
     show(<ConversationRow id={ID} conv={useChatStore.getState().conversationIndex[ID]} selected={false} onSelect={() => {}} />);
     expect(screen.getByText('正在删除…')).toBeInTheDocument();
   });
+
+  it('marks a copy of a conversation', () => {
+    const conv = useChatStore.getState().conversationIndex[ID];
+    show(<><ConversationRow id={ID} conv={conv} selected={false} onSelect={() => {}} />
+      <ConversationRow id="copy" conv={{ ...conv, id: 'copy', readOnly: false, savedCopy: true }} selected={false} onSelect={() => {}} /></>);
+    expect(screen.getAllByText('副本')).toHaveLength(1);
+  });
 });

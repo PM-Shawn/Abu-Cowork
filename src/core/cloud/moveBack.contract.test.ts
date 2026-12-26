@@ -43,6 +43,7 @@ import { watchSends } from './cloudSend';
 import type { DataLine } from './dataLine';
 import { useHandoffStore } from './handoffStore';
 import { holdUntilSendsRead } from './localDispatchHandoff';
+import { leaveOtherLines } from './leftLine';
 import { cancelMoveBack, finishMoveBack, moveBackToThisComputer } from './moveBack';
 import { operationHandlers } from './operationHandlers';
 import { startRound } from './operationRounds';
@@ -63,6 +64,14 @@ const sha256 = (data: string) => createHash('sha256').update(data).digest('hex')
 const CHANGE = { path: 'report.txt', kind: 'created', size: 3, newSha256: sha256('new'), executable: false };
 
 /** A conversation comes home, through the server's methods and this computer's records. Only the worker and the agent loop are stand-ins. */
+/** The answer `text`; the package in it, if any, names no version. */
+function withoutVersion(text: string): string {
+  const answer = JSON.parse(text) as { result?: { data?: string; packageVersion?: number } };
+  if (answer.result?.data === undefined || answer.result.packageVersion === undefined) return text;
+  const { packageVersion: _version, ...content } = JSON.parse(Buffer.from(answer.result.data, 'base64').toString('utf8')) as { packageVersion: number };
+  return JSON.stringify({ ...answer, result: { ...answer.result, data: Buffer.from(JSON.stringify(content)).toString('base64') } });
+}
+
 describe('a conversation that moves back to this computer', { timeout: 60_000 }, () => {
   let cloud: Awaited<ReturnType<typeof openConversation>>;
   let office: FileSession;
@@ -75,6 +84,8 @@ describe('a conversation that moves back to this computer', { timeout: 60_000 },
   let unread: Error | null;
   /** While set, the connection ends with the answer to this method, which nobody reads. */
   let lost: string | null;
+  /** While set, the saved package reads as one of a server that named no versions. */
+  let unversioned: boolean;
   let reachable: boolean;
   let asked: string[];
   let cut: () => void;
@@ -94,7 +105,8 @@ describe('a conversation that moves back to this computer', { timeout: 60_000 },
           await link.send(text);
         },
         async read() {
-          const lines = await link.read();
+          const read = await link.read();
+          const lines = unversioned && Array.isArray(read) ? read.map(withoutVersion) : read;
           if (!Array.isArray(lines) || !lines.some(text => lost && methods.get((JSON.parse(text) as { id: unknown }).id) === lost)) return lines;
           lost = null;
           link.close();
@@ -182,6 +194,7 @@ describe('a conversation that moves back to this computer', { timeout: 60_000 },
     vi.mocked(writeBack).mockReset();
     changes = [];
     lost = null;
+    unversioned = false;
     reachable = true;
     asked = [];
     disk.fs = createMemoryConversationFs();
@@ -452,6 +465,41 @@ describe('a conversation that moves back to this computer', { timeout: 60_000 },
       await home();
       expect(onServer(id)!.received_at).not.toBeNull();
     });
+
+    it('writes the conversation and starts nothing when this computer has left the server meanwhile', async () => {
+      next();
+      const writes = Promise.withResolvers<void>();
+      disk.heldWrites.set('/Users/testuser/.abu/conversations/index.json', writes.promise);
+      await moveBackToThisComputer(ID);
+      await reaches('concluded');
+      reachable = false;
+      cut();
+      await quit();
+      writes.resolve();
+      const unpaired = { ...disk.connection.getSnapshot(), status: 'unpaired' as const, server: null, dataEpoch: undefined };
+      vi.spyOn(disk.connection, 'getSnapshot').mockReturnValue(unpaired);
+      await leaveOtherLines(() => unpaired);
+      expect(entry()).toMatchObject({ readOnly: false });
+      expect(desk.list()).toEqual([]);
+      expect(await desk.act('operations.offers')).toMatchObject([{ aside: true, task: { conversationId: ID, record: { fact: 'mayHaveRun', ranIn: ID } } }]);
+      expect(runs()).toEqual([]);
+      expect(notices()).toEqual([]);
+    });
+
+    it('leaves the conversation where it is when nobody can say any more whether it moved', async () => {
+      next();
+      lost = 'handoff.toDevice.complete';
+      await moveBackToThisComputer(ID);
+      await vi.waitFor(() => expect(lost).toBeNull(), { timeout: 15_000 });
+      reachable = false;
+      await quit();
+      await leaveOtherLines(() => ({ server: null }));
+      expect(entry()).toMatchObject({ readOnly: true });
+      expect(phase()).toBe('cloud');
+      expect(desk.list()).toEqual([]);
+      expect(runs()).toEqual([]);
+      expect(notices()).toEqual([]);
+    });
   });
 
   it('runs a message once when the application quits before the server knew that it arrived', async () => {
@@ -562,6 +610,22 @@ describe('a conversation that moves back to this computer', { timeout: 60_000 },
     expect(onServer(next)!.state).toBe('queued');
     expect(entry()!.readOnly).toBe(true);
     expect(notices()).toEqual([getI18n().cloud.moveFailed]);
+  });
+
+  it('ends with a package that names no version, and the conversation can move after that', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const next = randomUUID();
+    waiting(next, {}, true);
+    unversioned = true;
+    await moveBackToThisComputer(ID);
+    await stays();
+    expect(place()).toMatchObject({ location: 'cloud' });
+    expect(onServer(next)!.state).toBe('queued');
+    expect(notices()).toEqual([getI18n().cloud.moveFailed]);
+    unversioned = false;
+    await moveBackToThisComputer(ID);
+    await home();
+    expect(entry()!.readOnly).toBeFalsy();
   });
 
   it('stays in the cloud when the server has no space for the package, and says so', async () => {

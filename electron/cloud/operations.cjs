@@ -16,6 +16,11 @@ const TABLES = `
     op_id TEXT PRIMARY KEY, sha256 TEXT NOT NULL, content TEXT NOT NULL
   ) STRICT;
   CREATE TABLE IF NOT EXISTS local_offers (op_id TEXT PRIMARY KEY, body TEXT NOT NULL) STRICT;
+  CREATE TABLE IF NOT EXISTS saved_copies (conversation_id TEXT PRIMARY KEY, copy_id TEXT NOT NULL) STRICT;
+  CREATE TABLE IF NOT EXISTS known_runs (
+    root_conversation_id TEXT NOT NULL, root_message_id TEXT NOT NULL, message_id TEXT NOT NULL, ran_in TEXT NOT NULL,
+    PRIMARY KEY (root_conversation_id, root_message_id, message_id)
+  ) STRICT;
 `;
 
 /** As the values are once written as JSON: a field without a value is no field. */
@@ -30,7 +35,7 @@ const plain = value => JSON.parse(JSON.stringify(value));
  */
 function createOperations(db, now, files, inputs) {
   const rules = require('../../src/core/cloud/operations.ts');
-  const { inputDigestSource, packageDigestSource } = require('../../protocol/src/index.ts');
+  const { inputDigestSource, packageDigestSource, rootOf } = require('../../protocol/src/index.ts');
   /** Which window works on a record. A lease ends with its window, and with the application. */
   const leases = new Map();
 
@@ -65,8 +70,52 @@ function createOperations(db, now, files, inputs) {
 
   const offers = () => db.prepare('SELECT body FROM local_offers ORDER BY rowid').all().map(row => rules.localOffer.parse(JSON.parse(row.body)));
 
+  /** The record of the message `messageId`, as one that may have run when this computer knows of a run of another one with the same origin. */
+  function withKnownRun(record, messageId = record?.messageId) {
+    if (record?.fact !== 'never') return record;
+    const root = rootOf(record);
+    const known = db.prepare(`SELECT message_id, ran_in FROM known_runs
+      WHERE root_conversation_id = ? AND root_message_id = ? AND message_id <> ? ORDER BY rowid LIMIT 1`).get(root.conversationId, root.messageId, messageId);
+    return known ? rules.heldBy({ root, messageId: known.message_id, ranIn: known.ran_in }, record, messageId) : record;
+  }
+
+  /**
+   * Notes that a message ran or goes out again at a risk the person knows. Every other message of
+   * the same origin that has not begun waits for the person from here on, in the transaction of the
+   * caller. One that has not left this computer is taken back; a request on its way goes on as it
+   * was sent. Answers whether there were any.
+   */
+  function noteRun(run) {
+    const { root, messageId, ranIn } = run;
+    const isNew = db.prepare('INSERT OR IGNORE INTO known_runs (root_conversation_id, root_message_id, message_id, ran_in) VALUES (?, ?, ?, ?)')
+      .run(root.conversationId, root.messageId, messageId, ranIn).changes > 0;
+    if (!isNew) return false;
+    const rows = inputs.hold(run);
+    let held = rows.length > 0;
+    for (const offer of offers()) {
+      const record = offer.accepted ? undefined : rules.heldBy(run, offer.task.record, offer.messageId);
+      if (!record) continue;
+      saveOffer({ ...offer, task: { ...offer.task, record } });
+      held = true;
+    }
+    const takesBack = (op, revoke) => {
+      if (op.askedAt === undefined && !rules.revokeOf(list(), op)) open([revoke], op.opId);
+    };
+    for (const op of list()) {
+      const waiting = rules.heldOperation(op, run);
+      if (waiting) {
+        save(waiting);
+        takesBack(op, rules.revokeFor(op, 'ifNotCommitted', 'return'));
+        held = true;
+      } else if (op.kind === 'toCloud' && op.state !== 'concluded' && rows.some(({ opId }) => opId === op.opId)) takesBack(op, rules.revokeOfMove(op));
+    }
+    return held;
+  }
+
   function keepOffer(value) {
-    const offer = rules.localOffer.parse(plain(value));
+    const given = rules.localOffer.parse(plain(value));
+    const record = given.accepted ? given.task.record : withKnownRun(given.task.record, given.messageId);
+    const offer = record ? { ...given, task: { ...given.task, record } } : given;
     db.prepare('INSERT INTO local_offers (op_id, body) VALUES (?, ?)').run(offer.opId, JSON.stringify(offer));
   }
 
@@ -76,8 +125,23 @@ function createOperations(db, now, files, inputs) {
     return offer;
   }
 
+  const dropOffer = opId => db.prepare('DELETE FROM local_offers WHERE op_id = ?').run(opId).changes > 0;
   const acceptedOffers = localId => offers().filter(({ accepted, task }) => accepted && task.conversationId === localId);
-  const offerAgain = ({ accepted: _taken, ...offer }) => { saveOffer(offer); };
+  const offerAgain = ({ accepted: _taken, ...offer }) => { saveOffer({ ...offer, task: { ...offer.task, record: withKnownRun(offer.task.record, offer.messageId) } }); };
+
+  /** Opens records, together with what the person agreed to with them. */
+  function begin(operations) {
+    open(operations);
+    const opened = list().filter(op => operations.some(({ opId }) => opId === op.opId));
+    for (const op of opened) {
+      // The page showed the message before this computer learnt of the run; it reads it again.
+      if (rules.MESSAGE_KINDS.includes(op.kind) && op.params.record && op.params.seenFact === undefined
+        && withKnownRun(op.params.record) !== op.params.record) throw new Error('Another message of the same origin has run');
+      const run = rules.confirmedRun(op);
+      if (run) noteRun(run);
+    }
+    return opened;
+  }
 
   /** The message of `op` as the server records it. */
   function inputOf(op) {
@@ -118,10 +182,7 @@ function createOperations(db, now, files, inputs) {
   const actions = {
     'operations.list': () => list(),
     'operations.get': ({ opId }) => list().find(op => op.opId === opId) ?? null,
-    'operations.open': ({ operations }) => transaction(() => {
-      open(operations);
-      return list().filter(op => operations.some(({ opId }) => opId === op.opId));
-    }),
+    'operations.open': ({ operations }) => transaction(() => begin(operations)),
     'operations.lease': ({ opId }, sender) => {
       const holder = leases.get(opId);
       if (holder && holder !== sender && !holder.isDestroyed()) return false;
@@ -151,6 +212,8 @@ function createOperations(db, now, files, inputs) {
       const { record, content } = rules.packedOperation(op, params, value);
       const sha256 = digest(content);
       if (sha256 !== record.params.packageSha256.toLowerCase()) throw new Error('The package differs from its digest');
+      // A message was held meanwhile: the conversation is packed again as it is now.
+      if (!inputs.asPacked(op, content.inputs?.records ?? [])) return undefined;
       db.prepare('INSERT INTO operation_packages (op_id, sha256, content) VALUES (?, ?, ?)').run(op.opId, sha256, JSON.stringify(content));
       inputs.take(op, (content.inputs?.records ?? []).map(({ messageId }) => messageId));
       return record;
@@ -174,7 +237,15 @@ function createOperations(db, now, files, inputs) {
       return op?.upload ? files.get('upload', rules.filesKey(op)) : null;
     },
     'operations.offers': () => offers(),
-    'operations.closeOffer': ({ opId }) => db.prepare('DELETE FROM local_offers WHERE op_id = ?').run(opId).changes > 0,
+    'operations.closeOffer': ({ opId, startedIn }) => transaction(() => {
+      const offer = offers().find(item => item.opId === opId);
+      if (!offer) return false;
+      dropOffer(opId);
+      const { record } = offer.task;
+      if (record && startedIn !== undefined) noteRun({ root: rootOf(record), messageId: offer.messageId, ranIn: startedIn });
+      return true;
+    }),
+    'operations.ran': ({ runs }) => transaction(() => runs.map(noteRun).includes(true)),
     'operations.keepOffer': ({ offer }) => { keepOffer(offer); },
     'operations.editOffer': ({ opId, messageId, draft }) => transaction(() => {
       const all = offers();
@@ -190,14 +261,16 @@ function createOperations(db, now, files, inputs) {
       const offer = offers().find(item => item.opId === opId);
       if (!offer) return false;
       if (task.conversationId !== offer.task.conversationId) throw new Error('The message is of another conversation');
-      saveOffer({ ...offer, task: { ...task, record: offer.task.record } });
+      const { record, missing } = offer.task;
+      saveOffer({ ...offer, task: { ...task, record, missing } });
       return true;
     }),
     'operations.withdraw': ({ opId }) => transaction(() => {
       const op = list().find(record => record.opId === opId);
       if (!op) return false;
-      if (op.kind !== 'deleteConversation' && op.kind !== 'reclaim') throw new Error(`A record of ${op.kind} ends with an answer`);
-      if (op.state !== 'prepared') return false;
+      const from = { deleteConversation: 'prepared', reclaim: 'prepared', backupSaved: 'saving' }[op.kind];
+      if (!from) throw new Error(`A record of ${op.kind} ends with an answer`);
+      if (op.state !== from) return false;
       leases.delete(opId);
       return db.prepare('DELETE FROM operations WHERE op_id = ?').run(opId).changes > 0;
     }),
@@ -213,13 +286,42 @@ function createOperations(db, now, files, inputs) {
       for (const offer of acceptedOffers(localConversationId)) offerAgain(offer);
       return null;
     }),
+    'operations.leaveLine': ({ localConversationId, line, drafts }) => transaction(() => {
+      for (const offer of inputs.leftToOffers(localConversationId, line, drafts)) keepOffer(offer);
+      for (const offer of acceptedOffers(localConversationId)) if (!rules.isOnLine(line, offer.accepted.line)) offerAgain(offer);
+      return null;
+    }),
     'operations.forget': ({ localConversationId }) => transaction(() => {
       for (const { opId, task } of offers()) {
         if (task.conversationId === localConversationId) db.prepare('DELETE FROM local_offers WHERE op_id = ?').run(opId);
       }
+      db.prepare('DELETE FROM saved_copies WHERE conversation_id = ? OR copy_id = ?').run(localConversationId, localConversationId);
       inputs.forget(localConversationId);
       return null;
     }),
+    'operations.openCopy': ({ conversationId, copyId }) => transaction(() => {
+      db.prepare('INSERT INTO saved_copies (conversation_id, copy_id) VALUES (?, ?) ON CONFLICT (conversation_id) DO NOTHING').run(conversationId, copyId);
+      return db.prepare('SELECT copy_id FROM saved_copies WHERE conversation_id = ?').get(conversationId).copy_id;
+    }),
+    'operations.copies': () => db.prepare('SELECT conversation_id, copy_id FROM saved_copies ORDER BY rowid').all()
+      .map(row => ({ conversationId: row.conversation_id, copyId: row.copy_id })),
+    'operations.closeCopy': ({ conversationId, copyId, line, drafts, folders }) => transaction(() => {
+      const closed = db.prepare('DELETE FROM saved_copies WHERE conversation_id = ? AND copy_id = ?').run(conversationId, copyId).changes > 0;
+      if (!closed) return false;
+      for (const offer of offers()) {
+        if (offer.task.conversationId === conversationId && rules.goesWithCopy(offer, line)) {
+          saveOffer(rules.copiedOffer(offer, copyId, randomUUID(), folders));
+        }
+      }
+      const waited = inputs.waitingToOffers(conversationId, drafts);
+      for (const draft of drafts) {
+        const offer = waited.find(({ opId }) => opId === draft.opId) ?? { ...draft, aside: true };
+        keepOffer(rules.copiedOffer(offer, copyId, randomUUID(), folders));
+      }
+      return true;
+    }),
+    'operations.hadOther': ({ localConversationId, line, waiting }) => (!waiting && inputs.hadOther(localConversationId, line))
+      || offers().some(({ task, origin }) => task.conversationId === localConversationId && origin && !rules.isOnLine(line, origin.line)),
     'operations.finish': ({ opId, version, open: following, offer, accepted, drafts }) => transaction(() => {
       const all = list();
       const op = all.find(record => record.opId === opId);
@@ -231,7 +333,7 @@ function createOperations(db, now, files, inputs) {
         const revoke = message === op ? undefined : op;
         const taken = rules.messageTaken(message, revoke);
         if (accepted && !taken) throw new Error('The server did not take the message');
-        keepOffer(taken ? rules.takenOffer(message, revoke, inputOf(message), !accepted) : rules.offerOf(message));
+        keepOffer(taken ? rules.takenOffer(message, revoke, inputOf(message), !accepted) : rules.untakenOffer(message, revoke, inputOf));
       }
       const move = end.ended.find(record => record.kind === 'toCloud');
       if (move && rules.handedOver(move, move === op ? undefined : op)) {
@@ -259,6 +361,13 @@ function createOperations(db, now, files, inputs) {
   return {
     /** Keeps a message for the person to decide about, inside the transaction of the caller. */
     keepOffer,
+    /** The runs of messages with a common origin, inside the transaction of the caller. */
+    noteRun, withKnownRun,
+    /** The message came back before a run took it. */
+    dropRun({ root, messageId }) {
+      db.prepare('DELETE FROM known_runs WHERE root_conversation_id = ? AND root_message_id = ? AND message_id = ?')
+        .run(root.conversationId, root.messageId, messageId);
+    },
 
     /**
      * Opens `operations` together with the files the first of them sends. `replaces` names the
@@ -267,10 +376,10 @@ function createOperations(db, now, files, inputs) {
     openWithFiles(operations, upload, replaces) {
       const request = rules.operationRequests['operations.open'].parse({ operations });
       return transaction(() => {
-        if (replaces !== undefined && !actions['operations.closeOffer']({ opId: replaces })) throw new Error('The message was decided about already');
-        open(request.operations);
+        if (replaces !== undefined && !dropOffer(replaces)) throw new Error('The message was decided about already');
+        const opened = begin(request.operations);
         if (upload) files.put(upload);
-        return list().filter(op => request.operations.some(({ opId }) => opId === op.opId));
+        return opened;
       });
     },
 

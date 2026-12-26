@@ -346,6 +346,39 @@ describe('cloud transfer host checks', () => {
     ])('refuses a saved result that has no place: %o', async (patch) => {
       await expect(resultPart(0, bytes, patch)).rejects.toMatchObject({ code: 'invalid' });
     });
+
+    describe('file.copyConversation', () => {
+      const at = (id: string, ...names: string[]) => path.join(dataDir, 'conversations', id, ...names);
+      const copy = (more: object = {}) => keepHost.dispatch('file.copyConversation', { from: 'local-1', to: 'copy-1', ...more }, null);
+
+      it('copies the saved results and the files of a conversation, and no messages', async () => {
+        await resultPart(0, bytes);
+        await part(0, bytes);
+        await fs.writeFile(at('local-1', 'messages.jsonl'), '{}\n');
+        expect(await copy()).toEqual({ from: at('local-1'), to: at('copy-1') });
+        expect(await fs.readFile(at('copy-1', 'results', 'notes.txt'), 'utf8')).toBe('notes');
+        expect(await fs.readFile(at('copy-1', 'outputs', 'cloud', sha256, 'notes.txt'), 'utf8')).toBe('notes');
+        expect((await fs.readdir(at('copy-1'))).sort()).toEqual(['outputs', 'results']);
+      });
+
+      it('writes a half-written file again, and leaves what the copy changed once it is in use', async () => {
+        await resultPart(0, bytes);
+        await copy();
+        await fs.writeFile(at('copy-1', 'results', 'notes.txt'), 'no');
+        await copy({ keep: true });
+        expect(await fs.readFile(at('copy-1', 'results', 'notes.txt'), 'utf8')).toBe('no');
+        await copy();
+        expect(await fs.readFile(at('copy-1', 'results', 'notes.txt'), 'utf8')).toBe('notes');
+      });
+
+      it('copies a conversation without files as nothing', async () => {
+        expect(await copy()).toEqual({ from: at('local-1'), to: at('copy-1') });
+      });
+
+      it.each([{ from: '../other' }, { to: '../other' }, { to: 'local-1' }])('refuses a conversation that has no place: %o', async (patch) => {
+        await expect(copy(patch)).rejects.toMatchObject({ code: 'invalid' });
+      });
+    });
   });
 
   it('sends only chunks of an upload this computer prepared for the same server', async () => {

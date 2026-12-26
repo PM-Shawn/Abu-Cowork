@@ -176,11 +176,16 @@ export class CloudConnection {
     const server = await this.deps.loadServer();
     if (!server) {
       this.update({ status: 'unpaired', server: null });
+      await this.leaveOtherLines();
       return;
     }
     this.update({ server });
-    const settled = this.deps.onConnected && import('./moveToCloud').then(({ closeMovesElsewhere }) => closeMovesElsewhere());
-    await Promise.all([settled, this.connect()]);
+    await Promise.all([this.leaveOtherLines(), this.connect()]);
+  }
+
+  /** What is left here of other server data than this computer has now waits for the person (`leftLine.ts`). */
+  private async leaveOtherLines(): Promise<void> {
+    if (this.deps.onConnected) await (await import('./leftLine')).leaveOtherLines(() => this.snapshot);
   }
 
   /** Connects now; while offline this also cuts the wait before the next attempt. */
@@ -271,7 +276,7 @@ export class CloudConnection {
         for (const listener of this.eventListeners) listener(event);
       });
       if (this.deps.onConnected) {
-        await (await import('./moveToCloud')).closeMovesElsewhere();
+        await this.leaveOtherLines();
         await (await import('./handoff')).resumePendingHandoffs();
       }
     } catch (error) {
@@ -313,6 +318,7 @@ export class CloudConnection {
     forgetServerConversations();
     this.attempts = 0;
     this.update({ status: 'unpaired', server: null, dataEpoch: undefined });
+    await this.leaveOtherLines();
   }
 
   /** Pairs with the code shown on the server; `ownAddress` is the 「使用自己的地址」 field. */

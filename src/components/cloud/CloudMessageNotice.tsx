@@ -82,6 +82,7 @@ export default function CloudMessageNotice({ conversationId, message, onSend }: 
     <div className="max-w-2xl" data-testid="cloud-message-notice">
       <InlineMessage tone={goesOn ? 'info' : 'danger'} action={buttons}>
         <p className="wrap-anywhere">{offered && ranBefore(task) ? <MayHaveRun conversationId={conversationId} ranIn={task.record?.ranIn} /> : text}</p>
+        {offered && task.missing && <p className="wrap-anywhere">{format(t.cloud.messageFilesMissing, { names: task.missing.join(', ') })}</p>}
       </InlineMessage>
     </div>
   );

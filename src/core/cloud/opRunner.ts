@@ -1,5 +1,5 @@
 import {
-  canRunQueuedInput, consumeInputConfirmation, getQueuedInputs, removeQueuedInput, restoreDequeuedUserInput, sameCloudOrigin,
+  canRunQueuedInput, consumeInputConfirmation, getQueuedInputs, removeQueuedInput, restoreDequeuedUserInput, sameCloudOrigin, updateQueuedInput,
   type CloudInputOrigin, type QueuedInput,
 } from '@/core/agent/userInputQueue';
 import { actionsFor, type InputAction } from '@abu/protocol';
@@ -10,6 +10,7 @@ import { IMAGE_MIME_MAP } from '@/utils/imageMediaTypes';
 import { SUPPORTED_IMAGE_TYPES } from '@/utils/imageUtils';
 import { wordsOfMessage } from './attachments';
 import { invokeCloud } from './bridge';
+import { refreshOperations } from './operationRounds';
 import type { LocalOffer } from './operations';
 import type { LocalInput } from './pendingOps';
 
@@ -52,6 +53,14 @@ export async function restorePendingInputs() {
   for (const row of await invokeCloud<LocalInput[]>('inputs.list')) {
     restoreDequeuedUserInput(row.localConversationId, queued(row), true);
   }
+}
+
+/** A message ran, or goes out again at a risk the person knows: shows the others of the same origin as the main process counts them now. */
+export async function showHeldInputs(): Promise<void> {
+  for (const row of await invokeCloud<LocalInput[]>('inputs.list', {})) {
+    if (row.record.fact !== 'never') updateQueuedInput(row.localConversationId, queued(row));
+  }
+  await refreshOperations();
 }
 
 /** Main joins the receipt or installed file with every matching input. */
@@ -107,9 +116,14 @@ export async function dispatchQueuedInput<T extends { reason: string; messageTak
   if (!item.cloudOrigin) return run();
   const target = { ...item.cloudOrigin, localConversationId, messageId: item.id };
   const resendId = consumeInputConfirmation(item) ? crypto.randomUUID() : undefined;
-  if (!canRunQueuedInput(localConversationId, item) || !await invokeCloud<boolean>('inputs.dispatch', {
-    ...target, action: 'beginHere', resendId,
-  })) throw new Error('Pending input is unavailable');
+  if (!canRunQueuedInput(localConversationId, item)) throw new Error('Pending input is unavailable');
+  if (!await invokeCloud<boolean>('inputs.dispatch', { ...target, action: 'beginHere', resendId })) {
+    // Another message of the same origin may have run: the caller puts this one back as one the person decides about.
+    const row = (await transferredInputs(localConversationId, [item.id])).get(item.id);
+    if (row && row.record.fact !== 'never') Object.assign(item, { mayHaveRun: true, ranIn: row.record.ranIn });
+    throw new Error('Pending input is unavailable');
+  }
+  await showHeldInputs();
   if (resendId) {
     // The caller owns this dequeued item and restores the new identity if dispatch is refused.
     item.id = target.messageId = resendId;

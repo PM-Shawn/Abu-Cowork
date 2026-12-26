@@ -3,10 +3,13 @@ import { conversationSnapshot, INPUT_CHUNK_BYTES, RpcErrorCode, type Conversatio
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import type { ImageEditRequest } from '@/types/media';
 import { base64ToUint8Array } from '@/utils/base64';
+import { invokeCloud } from './bridge';
 import { CloudRpcError, type CloudClient } from './client';
 import { cloudConnection } from './connection';
 import { copyFiles } from './copyMerge';
 import type { DataLine } from './dataLine';
+import { runOf } from './operations';
+import { showHeldInputs } from './opRunner';
 
 /** Snapshots that may expire midway, one after the other, before the reading ends. */
 export const COPY_ATTEMPTS = 3;
@@ -64,9 +67,19 @@ export async function readAnywhere(
     });
     if (read === 'writing') await new Promise((resolve) => setTimeout(resolve, WRITE_WAIT_MS));
     else if (read === null) expired++;
-    else return read;
+    else {
+      if (read !== 'deleted') await noteRuns(read);
+      return read;
+    }
   }
   throw new Error('The server copy kept changing while it was read');
+}
+
+/** Messages this computer keeps wait for the person once the server ran another one of the same origin. */
+async function noteRuns({ records, positions }: ConversationSnapshot): Promise<void> {
+  const running = new Set(positions.filter(({ state }) => state === 'running').map(({ messageId }) => messageId));
+  const runs = records.flatMap(record => runOf(record, running.has(record.messageId)) ?? []);
+  if (runs.length > 0 && await invokeCloud<boolean>('operations.ran', { runs })) await showHeldInputs();
 }
 
 /** Who writes a conversation that this computer shows as a copy: the cloud, or nobody until a computer takes it back. */

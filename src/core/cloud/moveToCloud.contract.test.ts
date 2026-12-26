@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { InputAttachment } from '@abu/protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -18,6 +18,7 @@ import { publishPluginActivation } from '@/core/plugin/activationPolicy';
 import { rendererConversationFs } from '@/core/session/conversationFsRenderer';
 import { createConversationPaths } from '@/core/session/conversationPaths';
 import { flushIndex, removeIndexEntry, updateIndexEntry } from '@/core/session/conversationStorage';
+import { MISSING_NOTE, SPILL_NOTE_ENDING } from '@/core/session/toolResultFileReference';
 import { getI18n } from '@/i18n';
 import { useChatStore, waitForConversationPersistence } from '@/stores/chatStore';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
@@ -277,6 +278,42 @@ describe('a conversation of this computer that moves to the cloud', { timeout: 6
     await moveToCloud(ID);
     await settled('cloud');
     expect(readFileSync(join(workspace(), 'plan.txt'), 'utf8')).toBe('Monday');
+  });
+
+  /** A reply here whose result `one.txt` is a file, beside one that is gone. */
+  async function withResults(more: Record<string, unknown> = {}) {
+    const results = join(desk.home, 'conversations', ID, 'results');
+    mkdirSync(results, { recursive: true });
+    writeFileSync(join(results, 'one.txt'), 'All of one');
+    await written(more, [FIRST, { id: 'reply', role: 'assistant', content: 'Done', timestamp: 2, toolCalls: ['one.txt', 'gone.txt'].map(name => ({
+      id: name, name: 'run_command', input: {}, fullResultRef: { relPath: `results/${name}` },
+      result: `Preview\n\n[The full output (140000 characters) is saved at /Users/testuser/.abu/conversations/${ID}/results/${name}. ${SPILL_NOTE_ENDING}`,
+    })) }]);
+  }
+  const resultsArrived = () => {
+    const directory = conversationDirectory(cloud.store.dataDir, ID);
+    const ledger = readFileSync(join(directory, 'messages.jsonl'), 'utf8');
+    expect(readFileSync(join(directory, 'results', 'one.txt'), 'utf8')).toBe('All of one');
+    expect(ledger).toContain(`is saved at ${directory}/results/one.txt.`);
+    expect(ledger).toContain(MISSING_NOTE);
+    expect(existsSync(join(workspace(), '.abu-attachments', 'saved-results'))).toBe(false);
+  };
+
+  it('takes its saved results along, and says which one is not available', async () => {
+    await withResults({ workspacePath: filled({ 'plan.txt': 'Monday' }) });
+    await moveToCloud(ID);
+    await settled('cloud');
+    resultsArrived();
+    expect(readFileSync(join(workspace(), 'plan.txt'), 'utf8')).toBe('Monday');
+  });
+
+  it('takes its saved results along without a folder, and after a lost answer', async () => {
+    await withResults();
+    lost = 'handoff.toCloud';
+    await moveToCloud(ID);
+    await settled('cloud');
+    expect(times('handoff.toCloud')).toBe(2);
+    resultsArrived();
   });
 
   it('takes no message while it is on its way, and starts nothing here', async () => {

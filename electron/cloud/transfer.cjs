@@ -615,6 +615,25 @@ function createTransferHost(options) {
    */
   async function keepPart(request) {
     const { kept, digest } = keptCopy(request);
+    return addPart(kept, digest, request);
+  }
+
+  /**
+   * Adds one part of a saved result of a conversation that moves to this computer, as `keepPart`
+   * does, in the `results` folder of the conversation. Without `data` it answers the path of a
+   * file that is there already with that digest, else null.
+   */
+  async function keepResult(request) {
+    const { isSavedResultName } = require('../../src/core/cloud/attachments.ts');
+    const { localConversationId, name, sha256 } = request;
+    const digest = sha256Of(sha256);
+    if (typeof name !== 'string' || !isSavedResultName(name)) throw hostError('invalid', 'Invalid saved result');
+    const kept = path.join(appDataDir, 'conversations', conversationFolder(localConversationId), 'results', name);
+    if (request.data !== undefined) return addPart(kept, digest, request);
+    return (await checkedCopy(kept, digest)) ? kept : null;
+  }
+
+  async function addPart(kept, digest, request) {
     const { offset, size } = request;
     if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(size) || typeof request.data !== 'string') throw hostError('invalid', 'Invalid file part');
     const data = Buffer.from(request.data, 'base64');
@@ -1234,17 +1253,35 @@ function createTransferHost(options) {
     });
   }
 
+  /** The files of the saved results `names` of a conversation of this computer that are still here. */
+  async function savedResults(localConversationId, names) {
+    const { isSavedResultName } = require('../../src/core/cloud/attachments.ts');
+    if (!Array.isArray(names) || !names.every(name => typeof name === 'string' && isSavedResultName(name))) throw hostError('invalid', 'Invalid saved results');
+    const id = conversationFolder(localConversationId);
+    const found = [];
+    for (const name of names) {
+      // Conversations of earlier versions keep their results under `sessions`.
+      for (const home of ['conversations', 'sessions']) {
+        const source = path.join(appDataDir, home, id, 'results', name);
+        if (!(await lstatOrNull(source))?.isFile()) continue;
+        found.push({ name, source });
+        break;
+      }
+    }
+    return found;
+  }
+
   /**
    * Opens the record of a move to the cloud together with what it uploads: the folder `root` of the
-   * conversation, and the files of the messages `messageIds` that wait in it, each checked against
-   * the record of its message.
+   * conversation, the files of the messages `messageIds` that wait in it, each checked against the
+   * record of its message, and the saved results `resultNames` its records refer to.
    */
   async function prepareMove(server, request) {
     const { operationRequests } = require('../../src/core/cloud/operations.ts');
-    const { attachmentFolder } = require('../../src/core/cloud/attachments.ts');
+    const { attachmentFolder, SAVED_RESULTS_GROUP } = require('../../src/core/cloud/attachments.ts');
     const { uploadRecordSchema } = schemas();
     const { operations: [operation] } = operationRequests['operations.open'].parse({ operations: [request.operation] });
-    const { opId, line, kind, params } = operation;
+    const { opId, line, kind, params, handOver } = operation;
     if (kind !== 'toCloud') throw hostError('invalid', 'The record moves no conversation to the cloud');
     if (line.serverId !== server.serverId || line.deviceId !== server.deviceId) {
       throw hostError('invalid', 'The move belongs to another pairing');
@@ -1260,6 +1297,7 @@ function createTransferHost(options) {
         return { name, source: files[name] };
       }),
     }));
+    groups.push({ group: SAVED_RESULTS_GROUP, attachments: await savedResults(handOver.localId, request.resultNames) });
     return prepareFiles({ copies: opId, root, groups }, (scan, staged) => {
       const copied = new Map((staged?.files ?? []).map(file => [file.path, file]));
       for (const { record } of messages) {
@@ -1467,6 +1505,7 @@ function createTransferHost(options) {
       case 'writeBack.remove': return withRemovals(() => remove(writeBackRoot(server, request), request, turnOf(request)));
       case 'file.keep': return keepFile(server, request);
       case 'file.keepPart': return keepPart(request);
+      case 'file.keepResult': return keepResult(request);
       case 'file.describe': return describeFile(request);
       case 'file.send': return overBulk(() => sendFile(server, request));
       case 'file.chooseFolder': {

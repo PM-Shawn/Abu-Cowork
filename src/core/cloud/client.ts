@@ -126,7 +126,7 @@ export interface CallOptions {
  * itself; the connection stays, and a late answer is dropped.
  */
 export const COPY_REQUEST_TIMEOUT_MS = 60_000;
-const COPY_REQUESTS: ReadonlySet<RpcMethod> = new Set(['conversations.list', 'conversations.watch', 'conversations.unwatch', 'handoff.readCopy', 'handoff.pending.read']);
+const COPY_REQUESTS: ReadonlySet<RpcMethod> = new Set(['conversations.list', 'conversations.watch', 'conversations.unwatch', 'handoff.readCopy', 'handoff.pending.read', 'handoff.pending.readResult']);
 
 export class CloudRequestTimeoutError extends Error {
   readonly method: RpcMethod;

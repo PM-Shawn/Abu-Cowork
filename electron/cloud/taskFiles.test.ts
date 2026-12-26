@@ -33,7 +33,7 @@ describe('the files of a new task', () => {
     copies = createAttachmentCopies(dataDir, () => records.attachmentFolders());
     const picked = createPickedLocations(dataDir);
     host = createTransferHost({
-      dataDir, records, publisher: noWrites, copiesOfAttachments: copies,
+      dataDir, appDataDir: dataDir, records, publisher: noWrites, copiesOfAttachments: copies,
       openBulk: async () => { throw new Error('No connection expected'); },
       pairedServerId: () => server.serverId,
       chooseFolder: async () => { throw new Error('No dialog expected'); },
@@ -249,8 +249,8 @@ describe('the files of a new task', () => {
   describe('of a conversation that goes to the cloud', () => {
     const place = { ...LINE, conversationId: 'notes', localConversationId: 'here' };
     const move = (n = 1) => newOperation('toCloud', n, { handOver: { localId: 'here' } });
-    const prepareMove = (root: string | null, messageIds: string[] = [], operation = move()) =>
-      host.dispatch('upload.prepareMove', { operation, root, messageIds }, server) as Promise<Operation[]>;
+    const prepareMove = (root: string | null, messageIds: string[] = [], operation = move(), resultNames: string[] = []) =>
+      host.dispatch('upload.prepareMove', { operation, root, messageIds, resultNames }, server) as Promise<Operation[]>;
     /** A message that came back from the cloud with the file `chart.png`, which is at `source` here. */
     function broughtBack(messageId: string, source = picture) {
       const attachments = [{ name: 'chart.png', size: 6, sha256: sha256('pixels') }];
@@ -282,6 +282,22 @@ describe('the files of a new task', () => {
       const [bare] = await prepareMove(null, [], { ...move(2), params: { ...move(2).params, conversationId: 'other' } });
       expect(bare.upload).toBeUndefined();
       expect(filesOf(bare)).toBeNull();
+    });
+
+    it('sends the saved results that are still here, those of earlier versions included', async () => {
+      for (const [home, name] of [['conversations', 'one.txt'], ['sessions', 'old.txt'], ['conversations', 'unnamed.txt']]) {
+        await fs.mkdir(path.join(dataDir, home, 'here', 'results'), { recursive: true });
+        await fs.writeFile(path.join(dataDir, home, 'here', 'results', name), `All of ${name}`);
+      }
+      const [op] = await prepareMove(null, [], move(), ['one.txt', 'old.txt', 'gone.txt']);
+      const { attachments } = filesOf(op)!;
+      expect(attachments!.files.map(file => file.path).sort()).toEqual(['.abu-attachments/saved-results/old.txt', '.abu-attachments/saved-results/one.txt']);
+      expect(await fs.readFile(path.join(attachments!.root, '.abu-attachments/saved-results/old.txt'), 'utf8')).toBe('All of old.txt');
+    });
+
+    it.each(['../one.txt', 'a/b.txt', 'one.json', ''])('opens nothing for a saved result named %j', async (name) => {
+      await expect(prepareMove(null, [], move(), [name])).rejects.toMatchObject({ code: 'invalid' });
+      expect(act('operations.list')).toEqual([]);
     });
 
     it('opens nothing when a file of a message changed, is not here, or its message does not wait', async () => {

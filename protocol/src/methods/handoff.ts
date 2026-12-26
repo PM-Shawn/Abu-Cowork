@@ -31,8 +31,13 @@ const handoffIdentity = { conversationId: id, deviceId: id, requestId: id };
 const pendingIdentity = { conversationId: id, requestId: id };
 /** `handoffId` and `packageVersion` name the package that is ready: nothing in it changes after that. */
 const packageIdentity = { handoffId: id, packageVersion: uint };
+/** A result too long for the conversation, saved as the file `results/<name>` of the conversation. */
+const savedResult = z.strictObject({ name: id, size: uint, sha256 });
+export type SavedResult = z.output<typeof savedResult>;
 export const handoffPayload = z.strictObject({
   ...handoffIdentity, ...z.strictObject(packageIdentity).partial().shape, package: handoffPackage, changes: fileChanges,
+  /** The saved results the conversation refers to, which `handoff.pending.readResult` gives. */
+  results: z.array(savedResult).optional(),
 });
 export const localStepIdentity = { toolUseId: id, argsSha256: sha256 };
 export const localStepFields = {
@@ -152,6 +157,11 @@ export const handoffMethods = {
   'handoff.pending.read': {
     params: z.strictObject({ conversationId: id, requestId: id, offset: uint }),
     result: handoffChunk.extend({ ...packageIdentity, now: conversationNow }),
+  },
+  /** One part of the saved result `name` of a package that is ready. */
+  'handoff.pending.readResult': {
+    params: z.strictObject({ conversationId: id, requestId: id, name: id, offset: uint }),
+    result: handoffChunk,
   },
   'localStep.run': {
     params: mutation({

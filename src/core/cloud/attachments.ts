@@ -56,6 +56,14 @@ export function attachmentFolder(group?: string): string {
   return group === undefined ? CLOUD_ATTACHMENT_DIR : `${CLOUD_ATTACHMENT_DIR}/${group}`;
 }
 
+/** The group under which the saved results of a conversation that moves to the cloud are sent (`movedResults.ts`). */
+export const SAVED_RESULTS_GROUP = 'saved-results';
+
+/** The name of a result saved as a file (`results/<name>` of a conversation). */
+export function isSavedResultName(name: string): boolean {
+  return /^[A-Za-z0-9_-]+\.txt$/.test(name);
+}
+
 /**
  * What goes with the task: a file inside the folder being sent is already there and is only
  * named; any other file is copied into the attachment folder under a name of its own.

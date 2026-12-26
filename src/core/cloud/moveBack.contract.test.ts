@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { InputAttachment } from '@abu/protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -9,7 +9,10 @@ import { drainQueuedInputs, getQueuedInputs } from '@/core/agent/userInputQueue'
 import { clearGoalActivation, isGoalArmed } from '@/core/goal/goalActivation';
 import { installDesktopGoalPorts } from '@/core/goal/desktopPorts';
 import { publishPluginActivation } from '@/core/plugin/activationPolicy';
+import { rendererConversationFs } from '@/core/session/conversationFsRenderer';
+import { createConversationPaths } from '@/core/session/conversationPaths';
 import { removeIndexEntry } from '@/core/session/conversationStorage';
+import { MISSING_NOTE, SPILL_NOTE_ENDING } from '@/core/session/toolResultFileReference';
 import { format, getI18n } from '@/i18n';
 import { useChatStore, waitForConversationPersistence } from '@/stores/chatStore';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
@@ -277,8 +280,53 @@ describe('a conversation that moves back to this computer', { timeout: 60_000 },
     expect(onServer(next)!.received_at).not.toBeNull();
   });
 
+  /** A reply on the server whose result `one.txt` is a file, beside one that is gone. */
+  function withResults(text = 'All of one') {
+    const directory = conversationDirectory(cloud.store.dataDir, ID);
+    mkdirSync(join(directory, 'results'), { recursive: true });
+    writeFileSync(join(directory, 'results', 'one.txt'), text);
+    said({ id: 'first', role: 'user', content: 'Collect the notes' }, { id: 'reply', role: 'assistant', content: 'Done', toolCalls: ['one.txt', 'gone.txt'].map(name => ({
+      id: name, name: 'run_command', input: {}, fullResultRef: { relPath: `results/${name}` },
+      result: `Preview\n\n[The full output (140000 characters) is saved at ${directory}/results/${name}. ${SPILL_NOTE_ENDING}`,
+    })) } as never);
+  }
+  const resultHere = (id: string) => join(desk.home, 'conversations', id, 'results', 'one.txt');
+  const ledgerHere = (id: string) => rendererConversationFs.readTextFile(createConversationPaths('/Users/testuser/.abu').messagesPath(id));
+
+  it('brings its saved results along, and says which one is not available', async () => {
+    withResults();
+    await moveBackToThisComputer(ID);
+    await home();
+    expect(readFileSync(resultHere(ID), 'utf8')).toBe('All of one');
+    expect(await ledgerHere(ID)).toContain(`is saved at /Users/testuser/.abu/conversations/${ID}/results/one.txt.`);
+    expect(await ledgerHere(ID)).toContain(MISSING_NOTE);
+    expect(asked.lastIndexOf('handoff.pending.readResult')).toBeLessThan(asked.indexOf('handoff.toDevice.complete'));
+  });
+
+  it('fetches a saved result again after its answer was lost, and once only when it is here', async () => {
+    withResults();
+    lost = 'handoff.pending.readResult';
+    await moveBackToThisComputer(ID);
+    await home();
+    expect(asked.filter(method => method === 'handoff.pending.readResult')).toHaveLength(2);
+    expect(readFileSync(resultHere(ID), 'utf8')).toBe('All of one');
+  });
+
+  it('stays in the cloud when a saved result is gone before it was fetched', async () => {
+    withResults();
+    lost = 'handoff.pending.readResult';
+    await moveBackToThisComputer(ID);
+    reachable = false;
+    await vi.waitFor(() => expect(lost).toBeNull(), { timeout: 15_000 });
+    rmSync(join(conversationDirectory(cloud.store.dataDir, ID), 'results', 'one.txt'));
+    reachable = true;
+    await stays();
+    expect(place()).toEqual({ location: 'cloud', device: null });
+    expect(notices()).toHaveLength(1);
+  });
+
   describe('after the application quit', () => {
-    const next = () => { const id = randomUUID(); waiting(id); return id; };
+    const next =() => { const id = randomUUID(); waiting(id); return id; };
 
     it('asks for the same move again', async () => {
       const id = next();
@@ -499,6 +547,7 @@ describe('a conversation that moves back to this computer', { timeout: 60_000 },
     it('keeps that id, and is no cloud task any more', async () => {
       const next = randomUUID();
       waiting(next);
+      withResults();
       await moveBackToThisComputer(HERE);
       await vi.waitFor(() => {
         expect(desk.list()).toEqual([]);
@@ -509,6 +558,8 @@ describe('a conversation that moves back to this computer', { timeout: 60_000 },
       expect(vi.mocked(runAgentLoopDispatched).mock.calls.map(([id]) => id)).toEqual([HERE]);
       expect(useCloudTaskStore.getState().links).toEqual({});
       expect(useHandoffStore.getState().serverConversations[HERE]).toEqual({ serverId: line.serverId, conversationId: ID });
+      expect(readFileSync(resultHere(HERE), 'utf8')).toBe('All of one');
+      expect(await ledgerHere(HERE)).toContain(`/conversations/${HERE}/results/one.txt.`);
     });
 
     it('brings nothing back once the person has deleted it, and the server is told so', async () => {

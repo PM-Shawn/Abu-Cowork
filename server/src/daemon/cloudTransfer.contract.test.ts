@@ -1,11 +1,15 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { RpcErrorCode, type InputRecord } from '@abu/protocol';
+import { handoffPayload, RpcErrorCode, type InputRecord } from '@abu/protocol';
 import { resetGoalDriverForTest } from '@/core/goal/goalDriver';
+import { MISSING_NOTE, SPILL_NOTE_ENDING } from '@/core/session/toolResultFileReference';
 import { newRequestId } from '../testing/linkFixture';
 import { readConversationGoal } from './goals';
 import { findInput, holdOf, inputSender, inputText } from './inputs';
+import { unfinishedMove } from './moves';
+import { conversationDirectory } from './runState';
 import { ID, openConversation } from './testing/conversationFixture';
 import { attachmentPath, conversationMoves, writtenRecord, type MovedPackage } from './testing/conversationMoves';
 import { openFileSession, type FileSession } from './testing/fileServer';
@@ -54,6 +58,72 @@ function withInputs(packet: MovedPackage, records: InputRecord[], { waiting = []
   };
 }
 const savedLine = (id: string) => `${JSON.stringify({ id, role: 'user', content: `Words of ${id}`, timestamp: 1 })}\n`;
+
+/** A reply whose results are the files `names`, as a conversation that keeps them in `directory` refers to them. */
+const savedResults = (directory: string, ...names: string[]) => `${JSON.stringify({
+  id: 'reply', role: 'assistant', content: 'Done', timestamp: 2, toolCalls: names.map(name => ({
+    id: name, name: 'run_command', input: {}, fullResultRef: { relPath: `results/${name}` },
+    result: `Preview\n\n[The full output (140000 characters) is saved at ${directory}/${name}. ${SPILL_NOTE_ENDING}`,
+  })),
+})}\n`;
+
+describe('the saved results of a conversation', () => {
+  const directory = () => conversationDirectory(f.store.dataDir, ID);
+  const ledger = () => readFileSync(join(directory(), 'messages.jsonl'), 'utf8');
+  const uploadedAt = (name: string) => `.abu-attachments/saved-results/${name}`;
+  const withLedger = (packet: MovedPackage, lines: string): MovedPackage => ({ ...packet, files: { ...packet.files, 'messages.jsonl': lines } });
+
+  it('arrive with the conversation, and leave no trace in its folder', async () => {
+    const { packet } = await moves.moveTo(f.desk);
+    const folder = moves.uploadFolder(f.desk, { 'plan.txt': 'Monday', [uploadedAt('one.txt')]: 'All of one' });
+    await moves.giveToCloud(f.desk, withLedger(packet, savedResults(`/conversations/${ID}/results`, 'one.txt', 'gone.txt')), folder);
+    expect(readFileSync(join(directory(), 'results', 'one.txt'), 'utf8')).toBe('All of one');
+    expect(ledger()).toContain(`is saved at ${directory()}/results/one.txt.`);
+    expect(ledger()).toContain(MISSING_NOTE);
+    expect(readdirSync(directory()).filter(name => name.endsWith('.incoming'))).toEqual([]);
+    expect(existsSync(join(f.store.dataDir, 'workspaces', folder.uploadId, '.abu-attachments', 'saved-results'))).toBe(false);
+    expect(f.store.db.prepare('SELECT path FROM file_manifests WHERE workspace_id = ?').all(folder.uploadId)).toEqual([{ path: 'plan.txt' }]);
+  });
+
+  it('are not kept when the conversation is refused, and the upload can be sent with the next request', async () => {
+    const { packet } = await moves.moveTo(f.desk);
+    const folder = moves.uploadFolder(f.desk, { [uploadedAt('one.txt')]: 'All of one' });
+    const moved = withLedger(packet, savedResults(`/conversations/${ID}/results`, 'one.txt'));
+    f.store.db.exec("CREATE TRIGGER refuse BEFORE UPDATE OF location ON conversations BEGIN SELECT RAISE(ABORT, 'refused'); END");
+    await expect(moves.giveToCloud(f.desk, moved, folder)).rejects.toThrow();
+    f.store.db.exec('DROP TRIGGER refuse');
+    expect(existsSync(join(directory(), 'results', 'one.txt'))).toBe(false);
+    await moves.giveToCloud(f.desk, moved, folder);
+    expect(readFileSync(join(directory(), 'results', 'one.txt'), 'utf8')).toBe('All of one');
+  });
+
+  it('are listed in the package of a move to a computer, which alone can read them', async () => {
+    mkdirSync(join(directory(), 'results'), { recursive: true });
+    const partBytes = 8 * 1024 ** 2;
+    const long = 'x'.repeat(partBytes + 3);
+    writeFileSync(join(directory(), 'results', 'one.txt'), long);
+    writeFileSync(join(directory(), 'results', 'unnamed.txt'), 'No message refers to it');
+    writeFileSync(join(directory(), 'messages.jsonl'), savedResults(`${directory()}/results`, 'one.txt', 'gone.txt'));
+    const requestId = newRequestId();
+    await f.desk.client.call('handoff.toDevice.request', {
+      conversationId: ID, deviceId: f.desk.device.deviceId, locationRevision: await moves.revision(f.desk), clientRequestId: requestId,
+    });
+    await vi.waitFor(() => expect(unfinishedMove(f.store, ID)?.state).toBe('ready'));
+    const { data } = await f.desk.client.call('handoff.pending.read', { conversationId: ID, requestId, offset: 0 });
+    expect(handoffPayload.parse(JSON.parse(Buffer.from(data, 'base64').toString('utf8'))).results)
+      .toEqual([{ name: 'one.txt', size: long.length, sha256: createHash('sha256').update(long).digest('hex') }]);
+    const read = (offset: number, name = 'one.txt', session = f.desk) =>
+      session.client.call('handoff.pending.readResult', { conversationId: ID, requestId, name, offset });
+    const first = await read(0);
+    expect(first.nextOffset).toBe(partBytes);
+    const last = await read(partBytes);
+    expect(last).toEqual({ data: Buffer.from('xxx').toString('base64'), nextOffset: null });
+    await expect(read(0, 'one.txt', office)).rejects.toEqual(refusal(RpcErrorCode.notFound));
+    await expect(read(0, '../messages.jsonl')).rejects.toEqual(refusal(RpcErrorCode.notFound));
+    await expect(read(0, 'gone.txt')).rejects.toEqual(refusal(RpcErrorCode.notFound));
+    await expect(read(long.length + 1)).rejects.toEqual(refusal(RpcErrorCode.invalidParams));
+  });
+});
 
 describe('a conversation given to the cloud', () => {
   it('stays idle when nothing is left to do', async () => {

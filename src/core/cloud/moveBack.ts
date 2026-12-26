@@ -7,6 +7,7 @@
 import {
   handoffPayload, RpcErrorCode, type ConversationNow, type MoveStage, type RpcMethod,
 } from '@abu/protocol';
+import { appDataDir } from '@tauri-apps/api/path';
 import { runAgentLoopDispatched } from '@/core/agent/agentLoopRunner';
 import { agentRegistry } from '@/core/agent/registry';
 import { runQueuedInputs } from '@/core/agent/queuedInputRun';
@@ -17,7 +18,9 @@ import { armGoal } from '@/core/goal/goalActivation';
 import { kickGoalDriver } from '@/core/goal/goalDriver';
 import { sanitizeGoalState } from '@/core/goal/goalTypes';
 import { flushIndex, flushWrites, loadIndex, loadMessages, updateIndexEntry } from '@/core/session/conversationStorage';
+import { createConversationPaths } from '@/core/session/conversationPaths';
 import { projectLedger } from '@/core/session/ledgerReader';
+import { placeResults } from '@/core/session/movedResults';
 import { format, getI18n } from '@/i18n';
 import { useChatStore } from '@/stores/chatStore';
 import { showWriteBackInConversation, useCloudTaskStore } from '@/stores/cloudTaskStore';
@@ -188,6 +191,32 @@ async function writeChanges(op: Operation, round: OperationRound, id: string, co
   return result.status !== 'needsFolder';
 }
 
+/** Fetches the saved results the conversation refers to while the server still has it. False when the move is over there. */
+async function fetchResults(op: Operation, round: OperationRound, id: string, { results = [] }: KeptPackage): Promise<boolean> {
+  const requestId = requestIdOf(op);
+  for (const { name, size, sha256 } of results) {
+    const file = { serverId: op.line.serverId, localConversationId: id, name, sha256, size };
+    if (await round.host<string | null>('file.keepResult', file) !== null) continue;
+    let kept: string | null = null;
+    for (let offset: number | null = 0; offset !== null;) {
+      const from: number = offset;
+      const part: { data: string; nextOffset: number | null } | null = await readNext(() =>
+        round.read(op, 'handoff.pending.readResult', { conversationId: op.subject, requestId, name, offset: from }).then(undefined, (error: unknown) => {
+          if (error instanceof CloudRpcError && error.code === RpcErrorCode.notFound) return null;
+          throw error;
+        }));
+      if (part === null) {
+        if (await concludeWhenOver(op, round)) return false;
+        throw new Error(`The server does not have the saved result ${name}`);
+      }
+      kept = await round.host<string | null>('file.keepResult', { ...file, offset: from, data: part.data });
+      offset = part.nextOffset;
+    }
+    if (kept === null) throw new Error(`The server left out a part of the saved result ${name}`);
+  }
+  return true;
+}
+
 /** The moves this computer took back because it could not write what arrived. */
 const unwritten = new Set<string>();
 
@@ -202,6 +231,7 @@ async function writeHere(op: Operation, round: OperationRound): Promise<true> {
   try {
     const content = await packageOf(op);
     await checkPackage(op, id, content);
+    if (!await fetchResults(op, round, id, content)) return true;
     written = await writeChanges(op, round, id, content);
   } catch (error) {
     if (error instanceof TryAgain || error instanceof RoundEnded) throw error;
@@ -218,8 +248,8 @@ async function writeHere(op: Operation, round: OperationRound): Promise<true> {
   return true;
 }
 
-/** Nothing to do until the person chose a folder, or the move ended on the server. */
-async function waitForFolder(op: Operation, round: OperationRound): Promise<boolean> {
+/** Closes the record when the move ended on the server. False while the server still holds the conversation for this computer. */
+async function concludeWhenOver(op: Operation, round: OperationRound): Promise<boolean> {
   const { stage, now } = await readStage(op, round);
   if (stage !== 'unknown' && (stage.move === 'ready' || stage.move === 'preparing')) return false;
   await conclude(op, round, stage === 'unknown' ? { move: 'superseded', endedBy: 'expired' } : stage, now);
@@ -320,7 +350,10 @@ async function writeConversation(op: Operation, id: string, now: ConversationNow
     const teamId = content.team === undefined ? packagedTeamId(packet.files['index.json'], op.subject)
       : content.team ? await addServedTeam(content.team) : undefined;
     await copyRefreshEnded(id);
-    await installFiles(id, packet.files);
+    await installFiles(id, placeResults(packet.files, {
+      conversationId: op.subject, directory: createConversationPaths(await appDataDir()).resultsDir(id),
+      held: new Set(content.results?.map(({ name }) => name)),
+    }));
     const old = (await loadIndex()).entries[id];
     const messages = await loadMessages(id, { strictRead: true });
     const entry = {
@@ -458,7 +491,8 @@ export const toDevice: OperationHandler = {
       case 'requested': return request(op, round);
       case 'receiving': return receive(op, round);
       case 'received': return writeHere(op, round);
-      case 'needsFolder': return waitForFolder(op, round);
+      // Nothing to do until the person chose a folder, or the move ended on the server.
+      case 'needsFolder': return concludeWhenOver(op, round);
       case 'completing': return finishCompletion(op, round);
       default: throw new Error(`A move to this computer has no step in ${op.state}`);
     }

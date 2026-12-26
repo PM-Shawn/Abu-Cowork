@@ -30,6 +30,7 @@ import { handoffCheckpoint, heldRun, heldRunKey,restoreHeldRun, stagedLedger } f
 import { movedPosition, recordOf } from './inputRecords';
 import { holdOf, inputOfRun } from './inputs';
 import { checkMirrorQuota, conversationEntry, conversationFileSize, mirrorFitsQuota, mirrorStorageSize, recordMirrorCursor, writeConversationFile } from './mirrors';
+import { movedResults, readMovedResult, takeMovedResults } from './movedResults';
 import { portableStep } from './movedStep';
 import {
   activeHandoff, clearMove, closeMove, moveStageOf, nextPackageVersion, openMove, packageVersion, pendingHandoff, pendingKey, readyKey, readyMove, refusalKey,
@@ -146,7 +147,7 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     rejectReservedConversationId(conversationId);
     requireFinishedFileOps(store, conversationId);
   };
-  for (const method of ['handoff.readCopy', 'handoff.toCloud', 'handoff.pending.read', 'handoff.toDevice.request', 'handoff.cancel',
+  for (const method of ['handoff.readCopy', 'handoff.toCloud', 'handoff.pending.read', 'handoff.pending.readResult','handoff.toDevice.request', 'handoff.cancel',
     'handoff.reclaim', 'handoff.release', 'handoff.toDevice.complete', 'handoff.toDevice.revoke', 'handoff.toCloud.revoke'] as const) router.guard(method, finished);
   const bundle = (id: string, preparing = false) => conversationBundle(store, service(), id, preparing ? 'move' : 'copy');
 
@@ -259,17 +260,18 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     const dir = conversationDirectory(store.dataDir, id);
     makeDirectory(dir, 0o700);
     const locationNote = { id: randomUUID(), role: 'system', isSystem: true, content: getI18n().cloudRun.movedToCloud, timestamp: store.now(), plannedSteps: packet.plannedSteps };
-    const previous = ledger.trimEnd();
-    const transferredLedger = (previous ? previous + '\n' : '') + JSON.stringify(locationNote) + '\n';
-    const files: Record<string, string | null> = Object.fromEntries(Object.entries(packet.files)
-      .map(([name, contents]) => [name, typeof contents === 'string' || contents === null ? contents : JSON.stringify(contents)]));
-    files['messages.jsonl'] = transferredLedger;
-    files['handoff-plan.json'] = JSON.stringify({ todos: packet.todos, plannedSteps: packet.plannedSteps, ledgerChars: transferredLedger.length });
-    files[GOAL_FILENAME] = goal ? JSON.stringify(goal) : null;
     // The files replace the conversation's (a mirror of a conversation that was on the computer) once
     // the transfer commits; a transfer that rolls back removes the ones it wrote once its refusal commits.
     const written: string[] = [];
     store.afterRollback(() => removeAfterCommit(store, id, written));
+    const placed = recorded ? takeMovedResults(store, id, uploadId, packet.files, written) : packet.files;
+    const previous = placed['messages.jsonl'].trimEnd();
+    const transferredLedger = (previous ? previous + '\n' : '') + JSON.stringify(locationNote) + '\n';
+    const files: Record<string, string | null> = Object.fromEntries(Object.entries(placed)
+      .map(([name, contents]) => [name, typeof contents === 'string' || contents === null ? contents : JSON.stringify(contents)]));
+    files['messages.jsonl'] = transferredLedger;
+    files['handoff-plan.json'] = JSON.stringify({ todos: packet.todos, plannedSteps: packet.plannedSteps, ledgerChars: transferredLedger.length });
+    files[GOAL_FILENAME] = goal ? JSON.stringify(goal) : null;
     for (const [name, contents] of Object.entries(files)) {
       if (contents === null) {
         removeAfterCommit(store, id, [name]);
@@ -361,7 +363,8 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     if (hasUnknownOutcome(id)) throw new RpcFailure(RpcErrorCode.outcomeUnknown, getI18n().cloudRun.deviceOutcomeUnknown);
     const packet = files && bytes <= HANDOFF_LIMIT_BYTES ? bundle(id, true) : null;
     if (!packet) throw new RpcFailure(RpcErrorCode.diskFull, 'The conversation package exceeds its storage limit');
-    const payload = JSON.stringify(handoffPayload.parse({ ...identity, package: packet, changes: files }));
+    const results = movedResults(store, id, packet.files);
+    const payload = JSON.stringify(handoffPayload.parse({ ...identity, package: packet, changes: files, results }));
     const reserved = bytes + Buffer.byteLength(packet.files['messages.jsonl']);
     if (Buffer.byteLength(payload) > HANDOFF_LIMIT_BYTES || !mirrorFitsQuota(store, pending.deviceId, id, reserved)) {
       throw new RpcFailure(RpcErrorCode.diskFull, 'The conversation package exceeds its storage limit');
@@ -446,14 +449,22 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
   });
 
   const reading = new WeakSet<Session>();
-  router.register('handoff.pending.read', ({ conversationId: id, requestId, offset }, { device, session, afterReply }) => {
+  /** Refuses to give what belongs to a package but to the computer the conversation moves to, once it is ready. */
+  function requireReadyPackage(id: string, requestId: string, deviceId: string): void {
     const pending = pendingHandoff(store, id);
-    if (pending?.deviceId !== device.deviceId || pending.id !== requestId) {
+    if (pending?.deviceId !== deviceId || pending.id !== requestId) {
       throw new RpcFailure(RpcErrorCode.notFound, 'No pending transfer matches this request');
     }
     const { state } = readyState(id);
     if (state === 'diskFull') throw new RpcFailure(RpcErrorCode.diskFull, 'The conversation package exceeds its storage limit');
     if (state !== 'ready') throw new RpcFailure(RpcErrorCode.notFound, 'The conversation package is not ready');
+  }
+  router.register('handoff.pending.readResult', ({ conversationId: id, requestId, name, offset }, { device }) => {
+    requireReadyPackage(id, requestId, device.deviceId);
+    return readMovedResult(store, id, name, offset, HANDOFF_CHUNK_BYTES);
+  });
+  router.register('handoff.pending.read', ({ conversationId: id, requestId, offset }, { device, session, afterReply }) => {
+    requireReadyPackage(id, requestId, device.deviceId);
     if (offset >= HANDOFF_LIMIT_BYTES || offset % HANDOFF_CHUNK_BYTES !== 0) {
       throw new RpcFailure(RpcErrorCode.invalidParams, 'Invalid conversation package offset');
     }

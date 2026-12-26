@@ -326,6 +326,26 @@ describe('cloud transfer host checks', () => {
     ])('refuses a part that has no place: %o', async (patch) => {
       await expect(part(0, bytes, patch)).rejects.toMatchObject({ code: 'invalid' });
     });
+
+    const result = (more = {}) => keepHost.dispatch('file.keepResult', { ...request, ...more }, server);
+    const resultPart = (offset: number, data: Buffer, more = {}) => result({ offset, data: data.toString('base64'), ...more });
+
+    it('keeps a saved result in the conversation, and knows it afterwards', async () => {
+      const place = path.join(dataDir, 'conversations', 'local-1', 'results', 'notes.txt');
+      expect(await result()).toBeNull();
+      expect(await resultPart(0, bytes.subarray(0, 2))).toBeNull();
+      expect(await resultPart(2, bytes.subarray(2))).toBe(place);
+      expect(await fs.readFile(place)).toEqual(bytes);
+      expect(await result()).toBe(place);
+      await fs.writeFile(place, 'other');
+      expect(await result()).toBeNull();
+    });
+
+    it.each([
+      { name: '../notes.txt' }, { name: 'notes.md' }, { localConversationId: '../other' }, { sha256: '../x' }, { offset: 3 },
+    ])('refuses a saved result that has no place: %o', async (patch) => {
+      await expect(resultPart(0, bytes, patch)).rejects.toMatchObject({ code: 'invalid' });
+    });
   });
 
   it('sends only chunks of an upload this computer prepared for the same server', async () => {

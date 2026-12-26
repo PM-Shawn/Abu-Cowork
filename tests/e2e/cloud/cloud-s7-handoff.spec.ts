@@ -18,6 +18,7 @@ import {
   CloudServer,
   cloudTaskModel,
   cloudTaskStatus,
+  conversationOf,
   eventually,
   makeFolder,
   openAbu,
@@ -186,6 +187,54 @@ test.describe('S7 交给云端继续', () => {
     await sendMessage(next, '再补一段总结');
     await expect(next.getByRole('main').getByText('总结补好了。')).toBeVisible({ timeout: TASK_TIMEOUT });
     expect(serverRuns()).toHaveLength(1);
+  });
+
+  test('S7 takes the full text of long results along in both directions', async () => {
+    const long = (word: string) => ({ tool: 'run_command', input: { command: `seq -f "${word} line %.0f" 1 12000` } });
+    // The middle of a long result is only in its file. `path` is the place in the order the conversation names the files.
+    const middle = (index: number) => ({ tool: 'read_file', input: { path: index, offset: 5990, limit: 20 } });
+    /** The results of all steps, as the model had them for its last reply. */
+    let results: string[] = [];
+    const page = await pairedDesktop(cloudTaskModel({
+      在电脑上生成记录: [long('desk'), { reply: '第一份记录好了。' }],
+      在云端读第一份: [middle(0), { reply: '第一份读到了。' }],
+      在云端生成记录: [long('cloud'), { reply: '第二份记录好了。' }],
+      回来读两份: [middle(0), middle(1), { reply: '两份都读到了。' }],
+    }).map(answer => request => {
+      const plan = answer(request);
+      if (plan.kind === 'complete' && plan.responseText.endsWith('了。')) {
+        results = conversationOf(request).flatMap(({ role, content }) => (role === 'tool' ? [JSON.stringify(content)] : []));
+      }
+      if (plan.kind !== 'tool-call' || plan.toolName !== 'read_file') return plan;
+      const paths = [...new Set(Array.from(JSON.stringify(request.body).matchAll(/is saved at ([^"]+?\.txt)\./g), ([, file]) => file))];
+      return { ...plan, arguments: { ...plan.arguments, path: paths[plan.arguments.path as number] } };
+    }));
+    const main = page.getByRole('main');
+    const badge = page.getByTestId('conversation-location-badge');
+    const say = async (text: string, reply: string) => {
+      await sendMessage(page, text);
+      await expect(main.getByText(reply)).toBeVisible({ timeout: TASK_TIMEOUT });
+    };
+
+    await say('在电脑上生成记录', '第一份记录好了。');
+    expect(results).toEqual([expect.stringContaining('is saved at ')]);
+    expect(results[0]).not.toContain('desk line 6000');
+    await page.getByRole('button', { name: '这台电脑', exact: true }).click();
+    await page.getByRole('menuitem', { name: '交给云端继续' }).click();
+    await expect(badge).toHaveText('云端', { timeout: TASK_TIMEOUT });
+    await say('在云端读第一份', '第一份读到了。');
+    expect(results.at(-1)).toContain('desk line 6000');
+    await say('在云端生成记录', '第二份记录好了。');
+    await eventually(() => serverRuns().every(({ state }) => state === 'finished'), 'nothing runs on the server', TASK_TIMEOUT);
+    const kept = fs.readdirSync(path.join(server!.dataDir, 'workspaces'), { recursive: true, encoding: 'utf8' });
+    expect(kept.filter(file => file.includes('saved-results'))).toEqual([]);
+
+    await page.getByRole('button', { name: '云端', exact: true }).click();
+    await page.getByRole('menuitem', { name: '移回这台电脑' }).click();
+    await expect(badge).toHaveText('这台电脑', { timeout: TASK_TIMEOUT });
+    await say('回来读两份', '两份都读到了。');
+    expect(results.slice(-2)).toEqual([expect.stringContaining('desk line 6000'), expect.stringContaining('cloud line 6000')]);
+    await saveEvidence(page, 's7-long-results');
   });
 
   test('S7 finishes a move back after the application was closed, and brings the queued messages here with their files', async () => {

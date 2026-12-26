@@ -15,12 +15,14 @@ import { kickGoalDriver } from '@/core/goal/goalDriver';
 import { flushIndex, flushStreamSnapshots, flushWrites, loadIndex, loadMessages } from '@/core/session/conversationStorage';
 import { projectLedger } from '@/core/session/ledgerReader';
 import { latestRunRow } from '@/core/session/loadedMessageSanitizer';
+import { placeResults, savedResultNames } from '@/core/session/movedResults';
 import { sha256Hex } from '@/core/session/turnUndoRecord';
 import { format, getI18n } from '@/i18n';
 import { useChatStore } from '@/stores/chatStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useTaskExecutionStore } from '@/stores/taskExecutionStore';
 import { useToastStore } from '@/stores/toastStore';
+import { attachmentFolder, SAVED_RESULTS_GROUP } from './attachments';
 import { invokeCloud, isConnectionLoss } from './bridge';
 import { CloudDisconnectedError, CloudRpcError } from './client';
 import { cloudConnection } from './connection';
@@ -105,6 +107,12 @@ async function inputsOf(op: Operation, round: OperationRound, saved: ReadonlySet
   };
 }
 
+/** The names of the saved results among the files that go along. */
+function sentResults(upload: UploadRecord | undefined): Set<string> {
+  const prefix = `${attachmentFolder(SAVED_RESULTS_GROUP)}/`;
+  return new Set(upload?.attachments?.files.flatMap(({ path }) => (path.startsWith(prefix) ? [path.slice(prefix.length)] : [])));
+}
+
 /** Saves the conversation as it is now, which is what every attempt sends. */
 async function pack(op: Operation, round: OperationRound): Promise<true> {
   const id = localIdOf(op);
@@ -120,7 +128,12 @@ async function pack(op: Operation, round: OperationRound): Promise<true> {
   const meta = (await loadIndex()).entries[id];
   if (!meta) throw new MoveRefusedError('gone', 'The conversation is no longer on this computer');
   const { teamId: _teamId, ...unteamed } = meta;
-  const files = await readConversationFiles(await cloudTeamId(meta) ? meta : unteamed, op.subject);
+  const upload = op.upload && await round.host<UploadRecord>('upload.get', { serverId, clientRequestId: filesKey(op) });
+  const manifest = upload && uploadScans(upload).flatMap(part => part.files);
+  // The server knows the conversation by its own id, and writes the final place of each result.
+  const files = placeResults(await readConversationFiles(await cloudTeamId(meta) ? meta : unteamed, op.subject), {
+    conversationId: id, directory: `/conversations/${op.subject}/results`, held: sentResults(upload),
+  });
   const { messages } = projectLedger({
     ledgerText: files['messages.jsonl'], snapshotText: files['stream-snapshot.json'] && JSON.stringify(files['stream-snapshot.json']),
   });
@@ -133,8 +146,6 @@ async function pack(op: Operation, round: OperationRound): Promise<true> {
     inputs: await inputsOf(op, round, new Set(messages.filter(({ role }) => role === 'user').map(message => message.id))),
     ...(unfinishedTurn && { unfinishedTurn }),
   });
-  const upload = op.upload && await round.host<UploadRecord>('upload.get', { serverId, clientRequestId: filesKey(op) });
-  const manifest = upload && uploadScans(upload).flatMap(part => part.files);
   const params = {
     conversationId: op.subject, clientRequestId: requestIdOf(op), locationRevision: item?.locationRevision ?? 0,
     origin: { deviceId, ...(meta.workspacePath && { path: meta.workspacePath }) },
@@ -475,7 +486,8 @@ export async function moveToCloud(id: string, signal?: AbortSignal): Promise<voi
         ...(latestRunRow(messages)?.runState === 'stoppedForHandoff' && { unfinishedTurn: true }),
       },
     };
-    await invokeCloud('upload.prepareMove', { serverId, operation, root: entry.workspacePath ?? null, messageIds });
+    const resultNames = savedResultNames(await readConversationFiles(entry), id);
+    await invokeCloud('upload.prepareMove', { serverId, operation, root: entry.workspacePath ?? null, messageIds, resultNames });
     opened = true;
     begun.add(operation.opId);
     setQueueReadOnly(id, getI18n().cloudRun.localDispatchUnavailable);

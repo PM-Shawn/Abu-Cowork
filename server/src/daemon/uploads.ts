@@ -571,6 +571,9 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
       return prepareSavedChunks(deviceId, params.uploadId);
     },
 
+    /** What new files may take of the disk. */
+    freeBytes,
+
     /** What the computer shows before sending; nothing is recorded (tech plan §11.1). */
     estimate(deviceId: string, params: EstimateParams): EstimateResult {
       return {

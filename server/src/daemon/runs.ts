@@ -411,7 +411,7 @@ export class RunService {
   private readonly browserLogins: BrowserLogins;
   private readonly options: RunServiceOptions;
   private readonly runStates: RunStateStore;
-  private readonly turnRecords: TurnRecords;
+  readonly turnRecords: TurnRecords;
   private readonly reminders: Reminders;
   private readonly jobRecords: JobRecords;
   /** Background commands per environment, for the environment instance this daemon runs. */
@@ -613,6 +613,7 @@ export class RunService {
     await removeLeftoverConnectors(options.store.dataDir, options.connectorDriver, line => console.warn(line));
     const service = new RunService(options);
     service.dispatchPaused = pauseDispatch;
+    service.turnRecords.removeLeft();
     service.recoverEnvironments();
     service.goals.install();
     service.goals.recoverFiles();
@@ -775,7 +776,7 @@ export class RunService {
   }
 
   /** A conversation a computer gave back to the cloud has no run settings: before a run is made for it, it takes those a new task gets. */
-  private completeRunSettings(conversationId: string): void {
+  completeRunSettings(conversationId: string): void {
     const row = this.store.db.prepare('SELECT permission_mode, model FROM conversations WHERE id = ?').get(conversationId)!;
     const needs = { permissionMode: row.permission_mode === null, model: row.model === null };
     if (!needs.permissionMode && !needs.model) return;
@@ -1246,6 +1247,11 @@ export class RunService {
   listChanged(id: string, deviceId: string): void {
     const mirror = this.store.db.prepare('SELECT received_lines FROM conversation_mirrors WHERE conversation_id=? AND device_id=?').get(id, deviceId);
     this.options.events().publishEvent('conversation.mirrorChanged', id, { conversationId: id, receivedLines: Number(mirror?.received_lines ?? 0) });
+  }
+
+  /** The message file of a conversation gets `line`, as it is written there, at `fromLine`: whoever shows it reads it again. */
+  lineAdded(id: string, fromLine: number, line: string): void {
+    this.options.events().publishEvent('conversation.lines', id, { conversationId: id, fromLine, lines: [JSON.parse(line)] });
   }
 
   private startNextInput(id: string): boolean {

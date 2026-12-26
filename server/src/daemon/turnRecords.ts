@@ -182,6 +182,23 @@ export function createTurnRecords(store: Store, { copyLimitBytes = MAX_CONVERSAT
     else for (const name of storageOperation('List changes of a run', () => readdirSync(before))) if (!kept.has(name)) remove(join(before, name));
   }
 
+  /** Removes the records of the forgotten runs of a conversation. */
+  function removeForgotten(conversationId: string): void {
+    const runIds = store.db.prepare('SELECT run_id FROM forgotten_turns WHERE conversation_id = ?').all(conversationId).map(row => String(row.run_id));
+    const directory = directoryOf(conversationId);
+    if (existsSync(directory)) {
+      const index = loadIndex(conversationId);
+      const known = runIds.filter(id => index[id]);
+      for (const id of known) delete index[id];
+      if (known.length) saveIndex(conversationId, index);
+      for (const id of runIds) {
+        remove(join(directory, `${id}.json`));
+        remove(join(directory, id));
+      }
+    }
+    store.db.prepare('DELETE FROM forgotten_turns WHERE conversation_id = ?').run(conversationId);
+  }
+
   return {
     /** The run starts for the first time: its folder is listed. A later attempt of the run goes on with that list. */
     async begin(conversationId: string, runId: string): Promise<void> {
@@ -276,18 +293,21 @@ export function createTurnRecords(store: Store, { copyLimitBytes = MAX_CONVERSAT
       return turns;
     },
 
-    /** The messages of these runs left the conversation, and what they changed can no longer be restored. */
-    forget(conversationId: string, runIds: readonly string[]): void {
-      const directory = directoryOf(conversationId);
-      if (!existsSync(directory)) return;
-      const index = loadIndex(conversationId);
-      const known = runIds.filter(id => index[id]);
-      for (const id of known) delete index[id];
-      if (known.length) saveIndex(conversationId, index);
-      for (const id of runIds) {
-        remove(join(directory, `${id}.json`));
-        remove(join(directory, id));
-      }
+    /**
+     * The messages of these turns left the conversation, and what they changed can no longer be
+     * restored: their records go once the current transaction has committed, or at the next start.
+     * A turn that ran on a computer has no record here.
+     */
+    forget(conversationId: string, turnIds: readonly string[]): void {
+      const mark = store.db.prepare(`INSERT OR IGNORE INTO forgotten_turns (conversation_id, run_id)
+        SELECT conversation_id, id FROM runs WHERE conversation_id = ? AND id = ?`);
+      if (turnIds.reduce((marked, id) => marked + Number(mark.run(conversationId, id).changes), 0) === 0) return;
+      store.afterCommit(failed => { if (!failed) removeForgotten(conversationId); }, 'storage');
+    },
+
+    /** At start: removes the records a stop of the daemon left. */
+    removeLeft(): void {
+      for (const row of store.db.prepare('SELECT DISTINCT conversation_id FROM forgotten_turns').all()) removeForgotten(String(row.conversation_id));
     },
   };
 }

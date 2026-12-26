@@ -693,6 +693,31 @@ function applyCommand(s: Server, device: DeviceId, cmd: Command): Answer {
       addInput(c, { messageId: cmd.messageId, source: 'user', sender: device, sourceKind: 'send', sourceRequestId: cmd.requestId, attachments: cmd.attachments, large: cmd.large });
       return record(outcome({}), true);
     }
+    case 'rerun': {
+      if (c.writer.at !== 'cloud') return refuse(writerRefusal(c));
+      const waiting = c.inputs.some((i) => !i.hidden && (i.state === 'unstarted' || i.state === 'interrupted'));
+      if (hasOpenWork(c) || waiting || (c.goal === 'set' && !c.paused)) return refuse('busy');
+      if (cmd.version.seq !== c.seq || cmd.version.contentRevision !== c.contentRevision) return refuse('changed');
+      const from = c.ledger.indexOf(cmd.fromMessageId);
+      if (from === -1 || inputOf(c, cmd.fromMessageId)?.hidden) return refuse('notShown');
+      // The new message has its files before the ones it replaces release theirs.
+      if (cmd.attachments && !addUploadRef(s, cmd.fromMessageId, cmd.messageId, convId)) return err('attachmentsGone');
+      const removed = c.ledger.slice(from);
+      c.ledger = c.ledger.slice(0, from);
+      c.disk = [...c.ledger];
+      for (const messageId of removed) {
+        // A message the conversation brought from a computer has no row yet.
+        if (!inputOf(c, messageId)) addInput(c, { messageId, source: 'user', sender: null, sourceKind: 'server', sourceRequestId: null, state: 'done' });
+        const row = inputOf(c, messageId)!;
+        row.removed = true;
+        row.hasBody = false;
+        releaseUploadRef(s, c, messageId, convId);
+      }
+      c.writer.fromBackup = false;
+      c.paused = false;
+      addInput(c, { messageId: cmd.messageId, source: 'user', sender: device, sourceKind: 'rerun', sourceRequestId: cmd.requestId, attachments: cmd.attachments });
+      return record(outcome({}), true);
+    }
     case 'resendInterrupted': {
       if (c.writer.at !== 'cloud') return refuse(writerRefusal(c));
       if (c.move !== null || c.run !== null || (!c.paused && hasOpenWork(c))) return err('busy');
@@ -1060,6 +1085,7 @@ function shownInputs(c: Conversation, device: Holder): SnapshotInput[] {
       large: i.large,
       waits: i.waits,
       ...(i.launches.length > 0 ? { wasInterrupted: true } : {}),
+      ...(i.removed ? { removed: true as const } : {}),
     }));
 }
 
@@ -1243,6 +1269,7 @@ function applyPlain(s: Server, device: DeviceId, request: PlainRequest): Answer 
 const COMMAND_KINDS = new Set<string>([
   'create',
   'send',
+  'rerun',
   'resendInterrupted',
   'dropInterrupted',
   'toCloud',

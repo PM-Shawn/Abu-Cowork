@@ -182,11 +182,11 @@ function namedTask({ conversationId, messageId, attachmentsDigest }: CreateParam
     ? undefined : { conversationId, messageId, attachmentsDigest };
 }
 
-function sameDigest(a: string, b: string): boolean {
+export function sameDigest(a: string, b: string): boolean {
   return a.toLowerCase() === b.toLowerCase();
 }
 
-function attachmentsGone(message: string): RpcFailure {
+export function attachmentsGone(message: string): RpcFailure {
   return new RetryableRpcFailure(RpcErrorCode.attachmentsGone, message);
 }
 
@@ -556,7 +556,7 @@ function sendAttachments(store: Store, workspace: ConversationWorkspace, message
 }
 
 /** Checks that the files `names` are in the message's folder below `root`, each a file with no other link; `missing` is thrown otherwise. */
-function requireAttachmentFiles(root: string, messageId: string, names: readonly string[], missing: (message: string) => RpcFailure): void {
+export function requireAttachmentFiles(root: string, messageId: string, names: readonly string[], missing: (message: string) => RpcFailure): void {
   inFolder(root, [CLOUD_ATTACHMENT_DIR, messageId], () => {
     const entries = readdirSync('.');
     for (const name of names) {

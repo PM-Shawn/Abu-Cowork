@@ -52,6 +52,11 @@ function answer(store: Store, deviceId: string, { outcome, ...command }: Pick<Re
   return commandAnswer(store, deviceId, { ...command, outcome }, replayed);
 }
 
+/** The request was carried out or refused already, or the device took it back: nothing of it is left to do. */
+export function isConcluded(store: Store, { deviceId, params: { clientRequestId } }: DeviceRequest): boolean {
+  return recordedCommand(store, deviceId, clientRequestId) !== undefined || isRevokedRequest(store, deviceId, clientRequestId);
+}
+
 /**
  * Carries out a device's request about a conversation and records its outcome as the
  * conversation's next command, in one transaction. A request sent again gets the outcome it had,

@@ -20,7 +20,7 @@ export type Hold = 'none' | 'user' | 'undecided';
 export interface BroughtBy {
   deviceId: string;
   requestId?: string;
-  kind: 'create' | 'send' | 'toCloud' | 'goalSet';
+  kind: 'create' | 'send' | 'toCloud' | 'goalSet' | 'rerun';
 }
 
 /** What the run of an input starts with, besides its message. */
@@ -61,6 +61,8 @@ export interface InputRow {
   prep_attempt: number;
   prep_retry_at: number | null;
   prep_reason: string | null;
+  /** The conversation ran again from this message or an earlier one, and it is no part of it any more. */
+  removed: number;
 }
 
 type Preparation = Pick<InputRow, 'prep_attempt' | 'prep_retry_at' | 'prep_reason'>;
@@ -169,7 +171,7 @@ function lastPosition(store: Pick<Store, 'db'>, conversationId: string): number 
   return Number(store.db.prepare('SELECT COALESCE(MAX(position), 0) AS last FROM inputs WHERE conversation_id = ?').get(conversationId)!.last);
 }
 
-function insert(store: Pick<Store, 'db'>, row: Omit<InputRow, 'holder' | 'handoff_id' | 'received_at' | 'run_id' | keyof Preparation>): void {
+function insert(store: Pick<Store, 'db'>, row: Omit<InputRow, 'holder' | 'handoff_id' | 'received_at' | 'run_id' | 'removed' | keyof Preparation>): void {
   const seq = currentSeq(store, row.conversation_id);
   store.db.prepare(`INSERT INTO inputs (conversation_id, message_id, origin, source, hidden, goal_id, digest, body, attachments, fact, seen_fact, ran_in,
     position, state, steer_run_id, brought_by, source_seq, state_seq) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
@@ -209,6 +211,24 @@ export function addInput(store: Pick<Store, 'db'>, conversationId: string, input
 export function endInput(store: Pick<Store, 'db'>, row: InputRow, finished = false): void {
   update(store, row, { ...(finished && advance(row, 'finished', row.conversation_id)), state: 'ended', steer_run_id: null, body: null,
     prep_retry_at: null });
+}
+
+/**
+ * The conversation runs again from an earlier message, and these messages of the person leave it. One
+ * the conversation came with has no row yet: it gets one, so every device knows that it ran and left.
+ */
+export function removeInputs(store: Pick<Store, 'db'>, conversationId: string, messages: readonly { id: string; content: string }[]): void {
+  const mark = store.db.prepare('UPDATE inputs SET removed = 1, state_seq = ? WHERE conversation_id = ? AND message_id = ?');
+  for (const { id, content } of messages) {
+    if (!findInput(store, conversationId, id)) {
+      insert(store, {
+        conversation_id: conversationId, message_id: id, origin: '[]', source: 'user', hidden: 0, goal_id: null, digest: digestOfInput(content, []),
+        body: null, attachments: '[]', fact: 'finished', seen_fact: null, ran_in: conversationId, position: lastPosition(store, conversationId) + 1,
+        state: 'ended', steer_run_id: null, brought_by: null,
+      });
+    }
+    mark.run(currentSeq(store, conversationId), conversationId, id);
+  }
 }
 
 /**

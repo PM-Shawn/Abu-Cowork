@@ -24,7 +24,7 @@ export type InputState =
   | 'unstarted';
 
 export type InputSource = 'user' | 'handoff' | 'goal';
-export type SourceKind = 'create' | 'send' | 'toCloud' | 'goalSet' | 'server';
+export type SourceKind = 'create' | 'send' | 'rerun' | 'toCloud' | 'goalSet' | 'server';
 
 export interface Launch {
   runId: number;
@@ -47,6 +47,8 @@ export interface Input {
   handoff: string | null;
   received: boolean;
   inLedger: boolean;
+  // An accepted `rerun` took the message out of the message file; the row keeps its identity.
+  removed?: true;
   // The text and the attachment files of the message, as long as the server keeps them.
   hasBody: boolean;
   attachments: boolean;
@@ -131,6 +133,17 @@ export type RevokeMode = 'ifNotCommitted' | 'always';
 export type Command =
   | { kind: 'create'; requestId: string; conversationId?: string; messageId: string; digest: string; attachments: boolean }
   | { kind: 'send'; requestId: string; conversationId?: string; messageId: string; digest: string; attachments: boolean; large: boolean }
+  // `version`: the conversation the user saw when choosing to run it again from `fromMessageId`.
+  | {
+      kind: 'rerun';
+      requestId: string;
+      conversationId?: string;
+      fromMessageId: string;
+      version: { seq: number; contentRevision: number };
+      messageId: string;
+      digest: string;
+      attachments: boolean;
+    }
   | { kind: 'resendInterrupted'; requestId: string; conversationId?: string; targetMessageId: string; messageId: string }
   | { kind: 'dropInterrupted'; requestId: string; conversationId?: string; messageId: string }
   | {
@@ -238,6 +251,7 @@ export interface SnapshotInput {
   large: boolean;
   waits: boolean;
   wasInterrupted?: boolean;
+  removed?: true;
 }
 
 export interface Snapshot {
@@ -516,6 +530,9 @@ export interface Op {
   then: Then | null;
   // For releaseUpload: the record whose upload is being released.
   cause: string | null;
+  // followUp: the message runs the conversation again from an earlier one. It waits, repeats and is taken back as
+  // every later message is.
+  rerun?: { fromMessageId: string; version: { seq: number; contentRevision: number } };
   // createTask, followUp, toCloud
   attach: boolean;
   large: boolean;
@@ -801,6 +818,8 @@ export interface World {
   // package made has to give, by `${device}:${move request}:${package version}`.
   attached: string[];
   everInLedger: string[];
+  // Ghost: every message an accepted `rerun` took out of a server message file.
+  rerunRemoved: string[];
   history: Envelope[];
   truths: Record<DeviceId, Truth | null>;
   extraTruths: Record<DeviceId, Record<string, Truth | null>>;
@@ -835,6 +854,8 @@ export type Action =
   // user
   | { t: 'create'; d: DeviceId; attach?: boolean }
   | { t: 'followUp'; d: DeviceId; attach: boolean; large?: boolean; conversationId?: string }
+  // the user edits an earlier message, or asks for its reply again; `attach`: with the files of that message
+  | { t: 'rerun'; d: DeviceId; fromMessageId: string; attach: boolean; conversationId?: string }
   | { t: 'runHere'; d: DeviceId; conversationId?: string }
   | { t: 'returnOp'; d: DeviceId; conversationId?: string }
   // the user changes the attached files of a new task that has no answer yet and sends it again

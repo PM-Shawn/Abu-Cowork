@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { liveEvent, watchResult } from '../liveOutput.ts';
-import { conversationNow, inputRecord, inputState } from '../inputs.ts';
+import { conversationNow, inputAttachment, inputRecord, inputState } from '../inputs.ts';
 import { ack, base64, clientRequestId, id, jsonObject, jsonValue, mutation, sha256, timestamp, transfer, uint } from './common.ts';
 import { filePath } from './files.ts';
 
@@ -205,7 +205,7 @@ export const commandKind = z.enum([
   'goal.set', 'goal.edit', 'goal.pause', 'goal.resume', 'goal.clear', 'goal.continue',
   'approval.decide', 'question.answer', 'outcome.resolve', 'results.applied', 'mirror.first',
   'toCloud', 'toCloud.revoke', 'moveBack.request', 'moveBack.cancel', 'moveBack.revoke', 'moveBack.complete', 'reclaim', 'release',
-  'input.decide', 'input.revoke', 'continue', 'retryNow',
+  'input.decide', 'input.revoke', 'continue', 'retryNow', 'rerun',
 ]);
 export type CommandKind = z.output<typeof commandKind>;
 /** The outcome of a request this device sent: what the request was answered, or the refusal it got. */
@@ -324,6 +324,36 @@ export const taskMethods = {
       message: 'Only a message made from another one names what was seen of that one',
     }),
     result: z.union([ack, sentInput]),
+  },
+  // Runs a cloud conversation again from an earlier message of the person (servers advertising `rerun`):
+  // that message and everything after it leave the conversation, and `record`, the message made from
+  // it, runs in their place. `version` is the one the person saw: with another one nothing changes
+  // (`requestConflict`). `attachments` names the files the new message keeps, in the order of its
+  // record: `path` is a file of an earlier message, below `.abu-attachments/`, of which the server
+  // makes a copy under `name`. One that is gone or has changed answers `attachmentsGone`.
+  // `conversationBusy` while the conversation runs, moves, or has messages or a goal still to run.
+  'tasks.rerun': {
+    params: mutation({
+      conversationId: id,
+      fromMessageId: id,
+      version: z.strictObject({ seq: uint, contentRevision: uint }),
+      record: sentRecord,
+      attachments: z.array(z.strictObject({ path: filePath, name: inputAttachment.shape.name })).optional(),
+      seenFact: seenFact.unwrap().exclude(['never']),
+    }).refine(({ conversationId, record }) => record.conversationId === conversationId && record.goalId === undefined, {
+      message: 'The record is of a message of this conversation that sets no goal',
+    }).refine(({ conversationId, fromMessageId, record }) => {
+      const from = record.origin.at(-1);
+      return from?.conversationId === conversationId && from.messageId === fromMessageId;
+    }, { message: 'The message is made from the one the conversation runs again from' }).refine(({ record }) => record.body?.imageEdit === undefined, {
+      message: 'The message submits no image edit',
+    }).refine(({ record, attachments = [] }) => attachments.length === record.attachments.length
+      && attachments.every(({ name }, index) => name === record.attachments[index].name), {
+      message: 'The attachments are those of the record',
+    }).refine(({ record }) => record.body!.content.length > 0 || record.attachments.length > 0, {
+      message: 'A message requires text or at least one attachment',
+    }),
+    result: z.strictObject({ outcome: z.literal('accepted'), input: inputState, record: inputRecord, ...answered }),
   },
   // The model, the permission mode or the team the person picked in a cloud conversation; `teamId`
   // null takes the team away. A run in progress keeps its model and its team, and its next step

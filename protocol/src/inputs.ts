@@ -16,7 +16,7 @@ export const inputSource = z.enum(['user', 'goal', 'schedule', 'trigger', 'hando
 export type InputSource = z.output<typeof inputSource>;
 
 /** The request a device brings an input with. */
-export const inputSourceKind = z.enum(['create', 'send', 'toCloud', 'goalSet']);
+export const inputSourceKind = z.enum(['create', 'send', 'toCloud', 'goalSet', 'rerun']);
 export type InputSourceKind = z.output<typeof inputSourceKind>;
 
 /** Where the server has an input. */
@@ -76,6 +76,8 @@ export const inputPosition = z.strictObject({
   prepReason: z.string().optional(),
   prepAttempt: uint.optional(),
   prepRetryAt: timestamp.optional(),
+  /** The person ran the conversation again from this message or an earlier one, and it left the conversation. */
+  removed: z.literal(true).optional(),
 });
 export type InputPosition = z.output<typeof inputPosition>;
 

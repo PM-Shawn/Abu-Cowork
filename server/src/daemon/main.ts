@@ -41,6 +41,7 @@ import { registerRemoteMethods } from './remote';
 import { registerSnapshotMethod } from './snapshot';
 import { createUploads, registerUploadMethods, type Uploads } from './uploads';
 import { createTasks, markWriteBackPending, registerTaskMethods } from './workspaces';
+import { registerRerunMethod } from './rerun';
 import { registerTodoMethods } from './todoProposals';
 import { readTimezone, readWorkerSettings } from './workerSettings';
 import type { FileSource } from '@/types/trigger';
@@ -258,6 +259,7 @@ export async function startDaemon(input: DaemonOptions): Promise<Daemon> {
       registerInputMethods(started.router, store, () => runs);
       registerSnapshotMethod(started.router, store, () => runs);
       registerTaskMethods(started.router, createTasks(store, service, started.registry));
+      registerRerunMethod(started.router, store, service, uploads.freeBytes);
       registerTodoMethods(started.router, store);
       for (const method of ['devices.remove', 'devices.removeOthers', 'devices.signOut'] as const) {
         started.router.onCommitted(method, async () => {

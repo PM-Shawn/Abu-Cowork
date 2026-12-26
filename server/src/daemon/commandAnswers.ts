@@ -62,6 +62,11 @@ export function answerOf(store: Store, deviceId: string, { kind, conversationId,
       const { messageId, ...fixed } = result;
       return { ...fixed, input: inputNow(store, conversationId, messageId).state, ...answered };
     }
+    case 'rerun': {
+      const { messageId, ...fixed } = result;
+      const row = inputNow(store, conversationId, messageId);
+      return { ...fixed, input: row.state, record: recordOf(store, row), ...answered };
+    }
     case 'input.decide': {
       const { messageId, ...fixed } = result;
       return { ...fixed, ...(messageId !== undefined && { record: recordOf(store, inputNow(store, conversationId, messageId)) }), ...answered };

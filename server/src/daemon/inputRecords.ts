@@ -41,6 +41,7 @@ export function positionOf(store: Pick<Store, 'db'>, row: InputRow, deviceId: st
     ...(row.prep_reason !== null && {
       prepReason: row.prep_reason, prepAttempt: row.prep_attempt, ...(row.prep_retry_at !== null && { prepRetryAt: row.prep_retry_at }),
     }),
+    ...(row.removed === 1 && { removed: true as const }),
   };
 }
 

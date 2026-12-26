@@ -207,7 +207,12 @@ export class IdempotencyCache {
     try { return await reply; } finally { this.forwarding.delete(key); }
   }
 
-  async runPrepared(deviceId: string, method: string, params: Record<string, unknown>, prepare: () => Promise<void>, work: () => unknown) {
+  runPrepared(deviceId: string, method: string, params: Record<string, unknown>, prepare: () => Promise<void>, work: () => unknown) {
+    return this.whilePreparing(deviceId, method, params, () => this.prepareAndCommit(deviceId, method, params, prepare, work));
+  }
+
+  /** Carries out a request that prepares first; the same request, sent again meanwhile, shares its result. */
+  async whilePreparing(deviceId: string, method: string, params: Record<string, unknown>, carryOut: () => Promise<unknown>) {
     const key = JSON.stringify([deviceId, params.clientRequestId]);
     if (this.pending.has(key)) conflict();
     const digest = requestDigest(this.store, method, params);
@@ -216,7 +221,7 @@ export class IdempotencyCache {
       if (pending.digest !== digest) conflict();
       return pending.result;
     }
-    const result = this.prepareAndCommit(deviceId, method, params, prepare, work);
+    const result = carryOut();
     this.preparing.set(key, { digest, result });
     try { return await result; }
     finally { this.preparing.delete(key); }

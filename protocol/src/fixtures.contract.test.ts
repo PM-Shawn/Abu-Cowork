@@ -108,7 +108,7 @@ describe('protocol compatibility', () => {
 
   it('accepts mutually compatible versions', () => {
     expect(checkCompatibility(v1, { ...v1, protocolVersion: 2 })).toBe('ok');
-    expect(new Set(CAPABILITIES).size).toBe(23);
+    expect(new Set(CAPABILITIES).size).toBe(24);
     expect(CAPABILITIES).toContain('liveOutput');
   });
 

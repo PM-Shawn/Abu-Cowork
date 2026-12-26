@@ -216,18 +216,48 @@ describe('the space the copies take', () => {
 });
 
 describe('runs whose messages leave the conversation', () => {
+  const serverRun = (id: string) =>
+    fixture.store.db.prepare("INSERT INTO runs (id, conversation_id, source, state) VALUES (?, ?, 'user', 'finished')").run(id, ID);
+  const forgotten = () => fixture.store.db.prepare('SELECT run_id FROM forgotten_turns').all();
+
   it('leaves nothing of them and keeps the others', async () => {
     put('plan.md', 'one\n');
     await run('r1', { 'plan.md': 'two\n' });
     await run('r2', { 'plan.md': 'three\n' });
-    records.forget(ID, ['r2', 'never-ran']);
+    serverRun('r1');
+    serverRun('r2');
+    records.forget(ID, ['r2', 'ran-on-a-computer']);
     expect(readdirSync(changes).sort()).toEqual(['index.json', 'r1', 'r1.json']);
     expect(Object.keys(index())).toEqual(['r1']);
+    expect(forgotten()).toEqual([]);
   });
 
   it('does nothing for a conversation without records', () => {
+    serverRun('r1');
     records.forget(ID, ['r1']);
     expect(existsSync(changes)).toBe(false);
+    expect(forgotten()).toEqual([]);
+  });
+
+  it('keeps them while the change that forgets them is not committed', async () => {
+    put('plan.md', 'one\n');
+    await run('r1', { 'plan.md': 'two\n' });
+    serverRun('r1');
+    expect(() => fixture.store.transaction(() => {
+      records.forget(ID, ['r1']);
+      throw new Error('Refused');
+    })).toThrow('Refused');
+    expect(Object.keys(index())).toEqual(['r1']);
+    expect(forgotten()).toEqual([]);
+  });
+
+  it('removes what a stop of the daemon left at the next start', async () => {
+    put('plan.md', 'one\n');
+    await run('r1', { 'plan.md': 'two\n' });
+    fixture.store.db.prepare('INSERT INTO forgotten_turns (conversation_id, run_id) VALUES (?, ?)').run(ID, 'r1');
+    createTurnRecords(fixture.store).removeLeft();
+    expect(readdirSync(changes)).toEqual(['index.json']);
+    expect(forgotten()).toEqual([]);
   });
 });
 

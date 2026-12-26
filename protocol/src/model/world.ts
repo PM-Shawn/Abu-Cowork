@@ -67,6 +67,7 @@ export function emptyWorld(): World {
     lastAnswer: null,
     attached: [],
     everInLedger: [],
+    rerunRemoved: [],
     history: [],
     truths: { A: null, B: null },
     extraTruths: { A: {}, B: {} },
@@ -261,6 +262,7 @@ function audit(w: World, before: Server, device: DeviceId, opId: string, request
     }
   }
   let fromSavedCopy = w.fromSavedCopy;
+  let rerunRemoved = w.rerunRemoved;
   const worldAfter = { ...w, server: after };
   if (
     answer.type === 'ok' &&
@@ -341,6 +343,14 @@ function audit(w: World, before: Server, device: DeviceId, opId: string, request
           }
         }
       }
+    } else if (request.kind === 'rerun') {
+      const removed = beforeConv.ledger.filter((m) => !afterConv.ledger.includes(m));
+      markServerGuards((g) => g.kind === 'serverGoal' || (g.kind === 'serverLedger' && removed.includes(g.messageId!)));
+      fromSavedCopy = [...fromSavedCopy, { messageId: request.messageId, copyId: 'main', originMessageId: request.fromMessageId }];
+      preChange = mapPreChange(preChange, (item) =>
+        !item.deletedByUser && item.messageId !== null && removed.includes(item.messageId) ? { ...item, deletedByUser: true } : item,
+      );
+      rerunRemoved = [...new Set([...rerunRemoved, ...removed])];
     } else if (request.kind === 'send' || request.kind === 'goalSet') {
       if (!afterConv.paused || request.kind === 'goalSet') {
         markServerGuards((g) => g.kind === 'serverGoal');
@@ -517,6 +527,7 @@ function audit(w: World, before: Server, device: DeviceId, opId: string, request
       (request.kind === 'goalSet' ||
         request.kind === 'continue' ||
         request.kind === 'send' ||
+        request.kind === 'rerun' ||
         request.kind === 'resendInterrupted' ||
         request.kind === 'toCloud')
     ) {
@@ -609,7 +620,7 @@ function audit(w: World, before: Server, device: DeviceId, opId: string, request
       violations.push(`I7: a stop ended the run of ${beforeConv.run?.messageId}; the copy the user stopped showed ${op.seen ?? 'no run'}`);
     }
   }
-  return noteDeletion({ ...w, stable, violations, truths, extraTruths, packages, promised, goalWaits, waitHeld, waitPaused, lineGuards, preChange, fromSavedCopy });
+  return noteDeletion({ ...w, stable, violations, truths, extraTruths, packages, promised, goalWaits, waitHeld, waitPaused, lineGuards, preChange, fromSavedCopy, rerunRemoved });
 }
 
 function noteDeletion(w: World): World {
@@ -1320,9 +1331,31 @@ function reply(w: World, n: number): World | null {
   return withViolations(withDevice({ ...next, attached }, dev), problems);
 }
 
+/**
+ * I16: while a conversation stays in the cloud on one data line, its message file only grows. An accepted `rerun`
+ * alone takes messages off its end, and the same step brings the message that runs in their place.
+ */
+function noteMessageFiles(before: World, after: World): World {
+  if (before.server === after.server || before.server.epoch !== after.server.epoch) return after;
+  const problems: string[] = [];
+  const ids = ['this', ...Object.keys(before.server.spawned)];
+  for (const id of ids) {
+    const was = id === 'this' ? before.server.conv : before.server.spawned[id];
+    const is = id === 'this' ? after.server.conv : after.server.spawned[id];
+    if (!is || was.writer.at !== 'cloud' || is.writer.at !== 'cloud') continue;
+    const kept = was.ledger.filter((m, n) => is.ledger[n] === m).length;
+    if (kept === was.ledger.length) continue;
+    const brought = is.inputs.some((i) => i.sourceKind === 'rerun' && !was.inputs.some((x) => x.messageId === i.messageId));
+    const onlyShorter = is.ledger.length === kept && was.ledger.slice(kept).every((m) => is.inputs.some((i) => i.messageId === m && i.removed));
+    if (!brought || !onlyShorter) problems.push(`I16: the message file of ${id} went from ${was.ledger.join(',')} to ${is.ledger.join(',')}`);
+  }
+  return withViolations(after, problems);
+}
+
 /** One step of the world. Returns null when the action is not available or changes nothing. */
 export function step(w: World, a: Action): World | null {
-  const next = stepOnce(w, a);
+  const stepped = stepOnce(w, a);
+  const next = stepped && noteMessageFiles(w, stepped);
   return next && trackLineChanges(w, updateDeviceFiles(w, noteEverInLedger(noteWaits(noteGoal(w, noteOwn(w, next)))), a), a);
 }
 
@@ -1379,6 +1412,8 @@ function updateDeviceFiles(before: World, after: World, a: Action): World {
         }
       }
     }
+    // The computer keeps the files of the message it runs again with the record.
+    if (a.t === 'rerun' && a.d === d && a.attach) beforeSet.add(aDev.lastMessageId!);
     if (a.t === 'reply' || a.t === 'replyQuit') {
       const rep = before.replies[a.n];
       if (
@@ -3498,7 +3533,7 @@ export function check(w: World): string[] {
           for (const m of dev.own) {
             const fam = descendantIdsOf(w.fromSavedCopy, allOps, m);
             const keptOwn =
-              fam.some((fid) => dev.gone.includes(fid)) ||
+              fam.some((fid) => dev.gone.includes(fid) || w.rerunRemoved.includes(fid)) ||
               fam.some((fid) => inSavedCopy(dev, fid)) ||
               fam.some((fid) => Boolean(dev.copy?.ledger.includes(fid))) ||
               fam.some((fid) => srvConv.ledger.includes(fid)) ||
@@ -3574,8 +3609,11 @@ export function check(w: World): string[] {
               (fam.some((fid) => conv.ledger.includes(fid)) ||
                 conv.inputs.some((i) => fam.includes(i.messageId) && i.state !== 'withdrawn' && !(i.state === 'handed' && i.received))),
           );
+        // A message the user replaced by running the conversation again.
+        const replacedOnServer = dev.epoch === s.epoch && fam.some((fid) => replacedByRerun(s, fid));
         if (
           fam.some((fid) => dev.gone.includes(fid)) ||
+          replacedOnServer ||
           allDevSlots.some((sl) => sl.away.some((aid) => fam.includes(aid))) ||
           withdrawnOnServer ||
           deletedOnServer ||
@@ -3737,6 +3775,7 @@ function checkLineGuards(w: World): string[] {
         }
       } else {
         const kept =
+          replacedByRerun(s, g.messageId!) ||
           Boolean(dev.copy?.ledger.includes(g.messageId!)) ||
           Boolean(dev.otherCopy?.ledger.includes(g.messageId!)) ||
           Object.values(dev.extra).some((sl) => Boolean(sl.copy?.ledger.includes(g.messageId!)) || Boolean(sl.otherCopy?.ledger.includes(g.messageId!))) ||
@@ -3895,7 +3934,7 @@ function shownProblems(w: World, id: DeviceId): string[] {
       for (const m of dev.wrote) {
         if (dev.gone.includes(m) || dev.returned.some((r) => r.messageId === m)) continue;
         const input = srvConv.inputs.find((i) => i.messageId === m);
-        const kept = input === undefined ? srvConv.ledger.includes(m) : input.state !== 'withdrawn' && !(input.state === 'handed' && input.received);
+        const kept = input === undefined ? srvConv.ledger.includes(m) : !input.removed && input.state !== 'withdrawn' && !(input.state === 'handed' && input.received);
         if (!kept || srvConv.writer.at === 'deleted') continue;
         if (((dev.copy?.linked && copyCurrent(dev, convId)) || (dev.otherConversation && isOtherCurrent)) && dev.away.includes(m)) continue;
         mustList = true;
@@ -3937,7 +3976,7 @@ function stateHash(w: World): number {
   let cached = worldHashes.get(w);
   if (cached === undefined) {
     cached = hash(
-      `${serverHash(w.server)} ${partHash(w.devices.A)} ${partHash(w.devices.B)} ${partHash(w.requests)} ${partHash(w.replies)} ${partHash(w.stable)} ${w.deletedEpoch} ${partHash(w.deletedExtraEpochs)} ${partHash(w.violations)} ${partHash(w.attached)} ${partHash(w.everInLedger)} ${partHash(w.history)} ${partHash(w.truths)} ${partHash(w.extraTruths)} ${partHash(w.packages)} ${partHash(w.promised)} ${w.goalWaits} ${partHash(w.waitHeld)} ${partHash(w.waitPaused)} ${w.changeSeq} ${partHash(w.lineGuards)} ${partHash(w.preChange)} ${partHash(w.preChangeOrders)} ${partHash(w.totalExecs)} ${partHash(w.fromSavedCopy)} ${partHash(w.originals)} ${partHash(w.deviceFiles)}`,
+      `${serverHash(w.server)} ${partHash(w.devices.A)} ${partHash(w.devices.B)} ${partHash(w.requests)} ${partHash(w.replies)} ${partHash(w.stable)} ${w.deletedEpoch} ${partHash(w.deletedExtraEpochs)} ${partHash(w.violations)} ${partHash(w.attached)} ${partHash(w.everInLedger)} ${partHash(w.rerunRemoved)} ${partHash(w.history)} ${partHash(w.truths)} ${partHash(w.extraTruths)} ${partHash(w.packages)} ${partHash(w.promised)} ${w.goalWaits} ${partHash(w.waitHeld)} ${partHash(w.waitPaused)} ${w.changeSeq} ${partHash(w.lineGuards)} ${partHash(w.preChange)} ${partHash(w.preChangeOrders)} ${partHash(w.totalExecs)} ${partHash(w.fromSavedCopy)} ${partHash(w.originals)} ${partHash(w.deviceFiles)}`,
     );
     worldHashes.set(w, cached);
   }
@@ -4253,6 +4292,11 @@ function keptInCopyOrSpawned(state: World, item: PreChangeContent, onlyDevice?: 
   );
 }
 
+/** Whether the user ran a conversation of the server again from this message or an earlier one. */
+function replacedByRerun(s: Server, messageId: string): boolean {
+  return [s.conv, ...Object.values(s.spawned)].some((conv) => conv.inputs.some((i) => i.messageId === messageId && i.removed));
+}
+
 function atRestPreChange(w: World): string[] {
   const problems = checkPreChangeOrders(w);
   if (w.preChange.length === 0) return problems;
@@ -4260,7 +4304,7 @@ function atRestPreChange(w: World): string[] {
   const serverEntries: Array<[string, Conversation]> = [['this', s.conv], ...Object.entries(s.spawned)];
   const allOps = DEVICES.flatMap((d) => w.devices[d].ops);
   for (const item of w.preChange) {
-    if (item.deletedByUser) continue;
+    if (item.deletedByUser || replacedByRerun(s, item.messageId)) continue;
     const m = item.messageId;
     const roots = ancestorIdsOf(w.fromSavedCopy, m);
     const candidateIds = [...new Set(roots.flatMap((r) => descendantIdsOf(w.fromSavedCopy, allOps, r)))];
@@ -5483,6 +5527,8 @@ export function candidates(w: World, options: ExploreOptions): Action[] {
     if (dev.copy !== null) {
       list.push({ t: 'moveBack', d }, { t: 'stop', d }, { t: 'saveBackup', d });
       list.push({ t: 'followUp', d, attach: false }, { t: 'followUp', d, attach: true }, { t: 'followUp', d, attach: false, large: true });
+      const last = dev.copy.ledger.at(-1);
+      if (last !== undefined) list.push({ t: 'rerun', d, fromMessageId: last, attach: false });
       if (dev.copy.writable && !dev.copy.detached) {
         list.push({ t: 'toCloud', d, folder: false }, { t: 'toCloud', d, folder: true });
       }

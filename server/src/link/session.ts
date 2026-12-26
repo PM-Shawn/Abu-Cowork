@@ -5,7 +5,7 @@ import type { z } from 'zod';
 import { deviceByPublicKey, getDevice, recordDeviceSeen, touchDevice, type Device } from '../store/devices';
 import { getSetting } from '../store/settings';
 import { Conclusion } from '../daemon/commandAnswers';
-import { runCommand, type CommandTarget, type DeviceRequest } from '../daemon/deviceCommands';
+import { isConcluded, runCommand, type CommandTarget, type DeviceRequest } from '../daemon/deviceCommands';
 import { fatal, StorageFailure, type Store } from '../store/store';
 import type { ServerIdentity } from '../store/identity';
 import type { EventLog, EventRecord } from './events';
@@ -129,6 +129,21 @@ export class MethodRouter {
   ): void {
     this.register(method, handler as MethodHandler<M>);
     this.targets.set(method, target);
+  }
+
+  /**
+   * A command whose change depends on asynchronous work: `prepare` runs before its transaction, as
+   * for `registerPrepared`. A request with a recorded outcome, or one the device took back, prepares
+   * nothing. A refusal of the preparation is the refusal of the command.
+   */
+  registerPreparedCommand<M extends RpcMethod, P>(
+    method: M,
+    target: (params: Params<M>, context: MethodContext) => CommandTarget | undefined,
+    prepare: (params: Params<M>, context: MethodContext) => Promise<P>,
+    handler: (params: Params<M>, context: MethodContext, prepared: P) => Result<M> | Conclusion,
+  ): void {
+    this.registerCommand(method, target, (params, context) => handler(params, context, context.prepared as P));
+    this.preparations.set(method, prepare as MethodPreparation);
   }
 
   commandTarget(method: string) { return this.targets.get(method); }
@@ -656,10 +671,22 @@ export class Session {
       if (target) {
         const { deviceId } = context.device;
         const request = { deviceId, method: method as RpcMethod, params: params as DeviceRequest['params'] };
-        result = schemas.result.parse(await runCommand(this.deps.store, request, () => target(params as never, context), (command) => {
+        const carryOut = (work: () => unknown) => runCommand(this.deps.store, request, () => target(params as never, context), (command) => {
           context.command = command;
-          return invoke();
-        }, () => this.deps.idempotency.run(deviceId, method, params, invoke)));
+          return work();
+        }, () => this.deps.idempotency.run(deviceId, method, params, work));
+        const prepareAndCarryOut = async () => {
+          if (isConcluded(this.deps.store, request)) return carryOut(invoke);
+          const work = await prepare!(params as never, context).then((prepared) => {
+            context.prepared = prepared;
+            return invoke;
+          }, (error: unknown) => () => { throw error; });
+          // The device can be removed and the data replaced while the preparation waits.
+          context.device = currentDevice();
+          return carryOut(work);
+        };
+        result = schemas.result.parse(await (prepare
+          ? this.deps.idempotency.whilePreparing(deviceId, method, params, prepareAndCarryOut) : carryOut(invoke)));
       } else result = prepare ? await this.deps.idempotency.runPrepared(context.device.deviceId, method, params, async () => {
         context.prepared = await prepare(params as never, context);
         // The device can be removed and the data replaced while the preparation waits.

@@ -1587,6 +1587,7 @@ function driveOne(dev: Device, op: Op): Driven {
       if (op.attach && !op.uploaded) return upload(op.messageId);
       op.state = 'asked';
       op.asked = true;
+      if (op.rerun) return send({ kind: 'rerun', requestId: op.requestId, ...op.rerun, messageId: op.messageId!, digest: op.messageId!, attachments: op.attach });
       return send({ kind: 'send', requestId: op.requestId, messageId: op.messageId!, digest: op.messageId!, attachments: op.attach, large: op.large });
     }
     case 'resendInterrupted': {
@@ -1882,6 +1883,13 @@ function onAnswerInner(dev: Device, op: Op, opId: string, request: Request, answ
       case 'requestConflict':
         return `requestConflict for ${op.kind} ${op.requestId}`;
       case 'attachmentsGone':
+        // The files of the message to run again are not on the server any more: the user picks them again.
+        if (op.rerun) {
+          op.state = 'refused';
+          return null;
+        }
+        newUpload(dev, op);
+        return null;
       case 'uploadGone':
         newUpload(dev, op);
         return null;
@@ -1992,7 +2000,7 @@ function onAnswerInner(dev: Device, op: Op, opId: string, request: Request, answ
       return null;
     }
     case 'followUp': {
-      if (request.kind !== 'send' || op.state !== 'asked') return null;
+      if ((request.kind !== 'send' && request.kind !== 'rerun') || op.state !== 'asked') return null;
       if (outcome.result === 'accepted') {
         // Accepting and closing are one write; the attachment copy stays while the message can be returned.
         mark(dev, op.messageId, 'cloud');
@@ -2171,6 +2179,11 @@ function onAnswerInner(dev: Device, op: Op, opId: string, request: Request, answ
   }
 }
 
+/** The request that brings a later message to the server. */
+function sentAs(op: Op): 'send' | 'rerun' {
+  return op.rerun ? 'rerun' : 'send';
+}
+
 function blocksSending(dev: Device): boolean {
   return queueOps(dev).some(
     (o) => o.kind !== 'followUp' && o.kind !== 'revoke' && o.kind !== 'resendInterrupted' && o.kind !== 'dropInterrupted',
@@ -2229,7 +2242,7 @@ function actOn(dev: Device, action: Action, mayCreate: boolean): boolean {
   if (dev.conn === 'away' && !here.includes(action.t)) return false;
   // While disconnected, position changes, stops, deletes and server-side input revokes are disabled; new tasks,
   // follow-ups on a current cloud copy, local unsent returns, saved-copy actions and informed local runs remain available.
-  const offline = [...here, 'create', 'followUp', 'returnOp', 'cancelMove'];
+  const offline = [...here, 'create', 'followUp', 'rerun', 'returnOp', 'cancelMove'];
   if (dev.conn === 'off' && !offline.includes(action.t)) return false;
   switch (action.t) {
     case 'create': {
@@ -2283,6 +2296,21 @@ function actOn(dev: Device, action: Action, mayCreate: boolean): boolean {
         op.beginRequestId = nextId(dev, 'u');
         keepCopy(dev, messageId);
       }
+      return true;
+    }
+    case 'rerun': {
+      if (!inCloudCopy(dev) || queue.length > 0) return false;
+      const copy = dev.copy!;
+      const waits = copy.inputs.some((i) => ['queued', 'preparing', 'offered', 'unstarted', 'interrupted'].includes(i.state));
+      if (copy.version === null || copy.sent.length > 0 || copy.run !== null || waits || (copy.goal && !copy.paused)) return false;
+      if (!copy.ledger.includes(action.fromMessageId)) return false;
+      const messageId = nextId(dev, 'm');
+      dev.lastMessageId = messageId;
+      noteSeen(dev, messageId);
+      dev.messages.push({ messageId, mark: 'sending', attachments: action.attach, large: false });
+      // The files are on the server. The record keeps a copy here, for a message that comes back to the user.
+      openOp(dev, 'followUp', { messageId, attach: action.attach, uploaded: true, rerun: { fromMessageId: action.fromMessageId, version: { ...copy.version } } });
+      if (action.attach) keepCopy(dev, messageId);
       return true;
     }
     case 'runHere': {
@@ -2350,7 +2378,7 @@ function actOn(dev: Device, action: Action, mayCreate: boolean): boolean {
       }
       if (dev.conn !== 'home') return false;
       // Published attachments are cleared by the server, also after a refusal.
-      openOp(dev, 'revoke', { targetOp: target.id, targetKind: 'input', targetRequestId: target.requestId, sourceKind: 'send', messageId: target.messageId, mode: 'ifNotCommitted', then: 'return', epoch: target.epoch, pairing: target.pairing, basis: target.epoch });
+      openOp(dev, 'revoke', { targetOp: target.id, targetKind: 'input', targetRequestId: target.requestId, sourceKind: sentAs(target), messageId: target.messageId, mode: 'ifNotCommitted', then: 'return', epoch: target.epoch, pairing: target.pairing, basis: target.epoch });
       return true;
     }
     case 'returnInput': {
@@ -2473,7 +2501,7 @@ function actOn(dev: Device, action: Action, mayCreate: boolean): boolean {
       // never ran comes back to the user, and goes with the conversation only once the delete is done.
       for (const o of queue) {
         if (revokeOf(dev, o)) continue;
-        if (o.kind === 'followUp') openOp(dev, 'revoke', { targetOp: o.id, targetKind: 'input', targetRequestId: o.requestId, sourceKind: 'send', messageId: o.messageId, mode: 'ifNotCommitted', then: 'return', attach: o.attach, uploaded: true });
+        if (o.kind === 'followUp') openOp(dev, 'revoke', { targetOp: o.id, targetKind: 'input', targetRequestId: o.requestId, sourceKind: sentAs(o), messageId: o.messageId, mode: 'ifNotCommitted', then: 'return', attach: o.attach, uploaded: true });
         if (o.kind === 'toCloud') openOp(dev, 'revoke', { targetOp: o.id, targetKind: 'toCloud', targetRequestId: o.requestId });
         if (o.kind === 'toDevice' && o.state !== 'concluded') openOp(dev, 'revoke', { targetOp: o.id, targetKind: 'toDevice', targetRequestId: o.requestId });
       }
@@ -2642,7 +2670,7 @@ function actOn(dev: Device, action: Action, mayCreate: boolean): boolean {
       // Messages still waiting to be sent come back to the user before the stop is asked.
       for (const o of queue) {
         if (o.kind !== 'followUp' || revokeOf(dev, o)) continue;
-        openOp(dev, 'revoke', { targetOp: o.id, targetKind: 'input', targetRequestId: o.requestId, sourceKind: 'send', messageId: o.messageId, mode: 'ifNotCommitted', then: 'return' });
+        openOp(dev, 'revoke', { targetOp: o.id, targetKind: 'input', targetRequestId: o.requestId, sourceKind: sentAs(o), messageId: o.messageId, mode: 'ifNotCommitted', then: 'return' });
       }
       // The stop names the run the copy shows, also when it shows none.
       openOp(dev, 'stopTask', { seen: dev.copy!.run });
@@ -3060,6 +3088,8 @@ function reconcileReadOnlyCopy(dev: Device, roCopy: Copy | null, snapshot: Pick<
     if (snapshot !== null) {
       let prev = -1;
       for (const m of roCopy.ledger) {
+        // The user ran the conversation again from this message or an earlier one.
+        if (snapshot.inputs.some((i) => i.messageId === m && i.removed)) continue;
         const idx = snapshot.ledger.indexOf(m);
         if (idx === -1 || idx <= prev) {
           orderMatches = false;
@@ -3294,7 +3324,7 @@ function install(dev: Device, snapshot: Snapshot): boolean {
     }
   }
   const orderedSnapInputs = [...snapshot.inputs]
-    .filter((i) => i.state !== 'withdrawn')
+    .filter((i) => i.state !== 'withdrawn' && !i.removed)
     .sort((a, b) => a.position - b.position)
     .map((i) => i.messageId);
   if (!forOther) {
@@ -3362,7 +3392,7 @@ function install(dev: Device, snapshot: Snapshot): boolean {
   dev.attachmentCopies = dev.attachmentCopies.filter(({ messageId }) => {
     const confirmedFinalHere =
       snapshot.ledger.includes(messageId) ||
-      snapshot.inputs.some((i) => i.messageId === messageId && i.state === 'withdrawn');
+      snapshot.inputs.some((i) => i.messageId === messageId && (i.state === 'withdrawn' || i.removed));
     if (confirmedFinalHere) {
       return isAttachmentReferenced(dev, messageId, activeConvOf(dev));
     }
@@ -3429,7 +3459,7 @@ function shownFromCopy(copy: Copy | null): Array<{ messageId: string; label: Sho
   const shown: Array<{ messageId: string; label: ShownLabel }> = (copy?.ledger ?? []).map((messageId) => ({ messageId, label: 'message' }));
   const has = (id: string): boolean => shown.some((s) => s.messageId === id);
   for (const i of copy?.inputs ?? []) {
-    if (has(i.messageId)) continue;
+    if (has(i.messageId) || i.removed) continue;
     let label: ShownLabel | null = null;
     if (i.state === 'queued' || i.state === 'preparing' || i.state === 'offered') label = 'waiting';
     else if (i.state === 'started' && copy!.run === i.messageId) label = 'message';

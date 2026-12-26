@@ -7,6 +7,7 @@ import { DATA_EPOCH_SQL } from '../../store/settings';
 import { testStore } from '../../testing/fixtures';
 import { registerHandoffMethods } from '../handoff';
 import { registerInputMethods } from '../inputMethods';
+import { registerRerunMethod } from '../rerun';
 import { registerRunMethods, RunService } from '../runs';
 import { registerSnapshotMethod } from '../snapshot';
 import { localSpaceMeter, registerStorageMethods } from '../storage';
@@ -57,6 +58,8 @@ export async function openConversation(source: Pick<ReturnType<typeof testStore>
   registerInputMethods(router, store, runs);
   registerSnapshotMethod(router, store, runs);
   registerTaskMethods(router, createTasks(store, runs));
+  const disk = { freeBytes: 1024 ** 3 };
+  registerRerunMethod(router, store, runs, () => disk.freeBytes);
   registerHandoffMethods(router, store, runs, events, changes);
   const cleanDeleted = registerStorageMethods(router, store, service, driver, localSpaceMeter(dir), () => true, events.viewers);
   const registry = new SessionRegistry();
@@ -66,7 +69,7 @@ export async function openConversation(source: Pick<ReturnType<typeof testStore>
   mkdirSync(join(dir, 'conversations', ID, 'runs'), { recursive: true });
   mkdirSync(workspaceDirectory(dir, 'empty', ID), { recursive: true });
   return {
-    store, clock, events, service, driver, workers, router, registry, desk,
+    store, clock, events, service, driver, workers, router, registry, desk, disk,
     /** The sweep that removes the files of deleted conversations. */
     cleanDeleted,
     /** Moves the clocks on, and waits for the work of the run service. */

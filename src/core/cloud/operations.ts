@@ -45,7 +45,7 @@ interface KindRules {
 export const OPERATION_KINDS = {
   createTask: { methods: ['tasks.create'], required: ['conversationId'], changes: [...UPLOAD, ...ASK] },
   followUp: {
-    methods: ['tasks.send'], required: ['record'],
+    methods: ['tasks.send', 'tasks.rerun'], required: ['record'],
     changes: [...UPLOAD, ...ASK_OR_LEAVE, ...leftFrom('uploading', 'blocked'), ['refuse', 'concluded', 'refused']],
   },
   setGoal: { methods: ['goals.set'], required: ['record'], changes: ASK_OR_LEAVE },
@@ -132,6 +132,8 @@ export const localTask = z.strictObject({
   missing: z.array(id).min(1).optional(),
   /** The failed run the person tries again with this message. */
   retryOf: id.optional(),
+  /** The conversation runs again from an earlier message: with words the person has edited, or with the same ones. */
+  again: z.enum(['edit', 'same']).optional(),
   /** What the server said of the message when the person took it back from there. */
   record: inputRecord.optional(),
 });
@@ -414,8 +416,9 @@ export function messageOf({ kind, params }: Pick<Operation, 'kind' | 'params'>):
 /** The message of `op` as it waits here once the cloud does not run it. */
 export function offerOf(op: Operation): LocalOffer {
   if (!op.local) throw new Error(`A record of ${op.kind} keeps no message`);
+  const { again: _again, ...task } = op.local;
   return {
-    opId: op.opId, messageId: messageOf(op)!, task: op.local,
+    opId: op.opId, messageId: messageOf(op)!, task,
     ...(op.kind !== 'createTask' && { origin: { line: op.line, conversationId: op.subject } }),
   };
 }
@@ -471,14 +474,19 @@ export function openedOperation(value: NewOperation, position: number, completeR
 export const wasSent = (op: Operation) => op.askedAt !== undefined || op.publishedAt !== undefined;
 export const revokeOf = (all: readonly Operation[], op: Operation) => all.find(({ targetOpId }) => targetOpId === op.opId);
 
-/** What `inputs.revoke` calls the request of each kind that brings a message. */
-export const SOURCE_KINDS: Partial<Record<OperationKind, string>> = { createTask: 'create', followUp: 'send', setGoal: 'goalSet' };
+/** What `inputs.revoke` calls the request of a record that brings a message; undefined for any other record. */
+export function sourceKindOf({ kind, method }: Pick<Operation, 'kind' | 'method'>): string | undefined {
+  if (kind === 'createTask') return 'create';
+  if (kind === 'setGoal') return 'goalSet';
+  if (kind === 'followUp') return method === 'tasks.rerun' ? 'rerun' : 'send';
+  return undefined;
+}
 
 /** Asks the server to give the message of `op` back. */
 export const revokeFor = (op: Operation, mode: 'ifNotCommitted' | 'always', then: NonNullable<NewOperation['then']>): NewOperation => ({
   opId: crypto.randomUUID(), kind: 'revoke', line: op.line, method: 'inputs.revoke', targetOpId: op.opId, then,
   params: {
-    conversationId: op.subject, messageId: messageOf(op)!, sourceKind: SOURCE_KINDS[op.kind]!, sourceRequestId: op.params.clientRequestId,
+    conversationId: op.subject, messageId: messageOf(op)!, sourceKind: sourceKindOf(op)!, sourceRequestId: op.params.clientRequestId,
     mode, clientRequestId: crypto.randomUUID(),
   },
 });
@@ -504,7 +512,7 @@ export function checkTarget(all: readonly Operation[], op: Operation): void {
   if (target.state === 'concluded' || target.state === 'refused') throw new Error('The record already has its answer');
   if (revokeOf(all, target)) throw new Error('The record is being taken back already');
   const { params, method } = op;
-  const sourceKind = SOURCE_KINDS[target.kind];
+  const sourceKind = sourceKindOf(target);
   const names = method === 'inputs.revoke'
     ? sourceKind !== undefined && params.sourceKind === sourceKind && params.sourceRequestId === target.params.clientRequestId && params.messageId === messageOf(target)
     : params.targetRequestId === target.params.clientRequestId && method === `handoff.${target.kind}.revoke`;
@@ -738,11 +746,17 @@ export function runOf(record: InputRecord, running = false): KnownRun | undefine
  * others made from the same message count as ones that may have run from then on, whatever the
  * server answers.
  */
-export function confirmedRun({ kind, subject, params, local }: Pick<NewOperation, 'kind' | 'params' | 'local'> & { subject: string }): KnownRun | undefined {
+export function confirmedRun(
+  { kind, method, subject, params, local }: Pick<NewOperation, 'kind' | 'method' | 'params' | 'local'> & { subject: string },
+): KnownRun | undefined {
   if (kind === 'decideInput') {
     const { decision, seenFact, messageId, newMessageId } = params as { decision: string; seenFact: string; messageId: string; newMessageId?: string };
     if (decision !== 'send' || seenFact === 'never') return undefined;
     return { root: { conversationId: subject, messageId }, messageId: newMessageId ?? messageId, ranIn: subject };
+  }
+  if (method === 'tasks.rerun') {
+    const record = params.record as InputRecord;
+    return { root: rootOf(record), messageId: record.messageId, ranIn: subject };
   }
   const record = MESSAGE_KINDS.includes(kind) ? local?.record : undefined;
   return record && record.fact !== 'never' ? { root: rootOf(record), messageId: messageOf({ kind, params })!, ranIn: subject } : undefined;

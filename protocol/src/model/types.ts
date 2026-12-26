@@ -540,7 +540,8 @@ export interface Op {
   cause: string | null;
   // followUp: the message runs the conversation again from an earlier one. It waits, repeats and is taken back as
   // every later message is.
-  rerun?: { fromMessageId: string; version: { seq: number; contentRevision: number }; restore?: boolean };
+  // `same`: its words are those of the message it runs again, which stays in the conversation when this one does not run.
+  rerun?: { fromMessageId: string; version: { seq: number; contentRevision: number }; restore?: boolean; same?: boolean };
   // createTask, followUp, toCloud
   attach: boolean;
   large: boolean;
@@ -864,7 +865,7 @@ export type Action =
   | { t: 'followUp'; d: DeviceId; attach: boolean; large?: boolean; conversationId?: string }
   // the user edits an earlier message, or asks for its reply again; `attach`: with the files of that message;
   // `restore`: and has the files changed since then put back
-  | { t: 'rerun'; d: DeviceId; fromMessageId: string; attach: boolean; restore?: boolean; conversationId?: string }
+  | { t: 'rerun'; d: DeviceId; fromMessageId: string; attach: boolean; restore?: boolean; same?: boolean; conversationId?: string }
   | { t: 'runHere'; d: DeviceId; conversationId?: string }
   | { t: 'returnOp'; d: DeviceId; conversationId?: string }
   // the user changes the attached files of a new task that has no answer yet and sends it again

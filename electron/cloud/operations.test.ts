@@ -147,6 +147,13 @@ describe('what this computer asks of the server', () => {
         }];
       }),
       ['goals.resume', { conversationId: 'notes', goalId: 'goal', clientRequestId: uuid(1) }],
+      ['tasks.rerun', {
+        conversationId: 'notes', fromMessageId: 'asked', version: { seq: 1, contentRevision: 1 }, seenFact: 'finished', clientRequestId: uuid(1),
+        record: {
+          conversationId: 'notes', messageId: uuid(2), origin: [{ conversationId: 'notes', messageId: 'asked' }], source: 'user', hidden: false,
+          digest: 'a'.repeat(64), body: { content: 'Write it again', timestamp: 1 }, fact: 'never', attachments: [],
+        },
+      }],
       ...['handoff.toCloud.revoke', 'handoff.toDevice.revoke'].map(method => [method, { conversationId: 'notes', targetRequestId: uuid(2), clientRequestId: uuid(1) }] as [string, object]),
       ['handoff.toDevice.complete', { conversationId: 'notes', requestId: uuid(2), packageVersion: 4, clientRequestId: uuid(1) }],
     ];

@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createHash, randomUUID } from 'node:crypto';
-import { methods, portablePathKey, RpcErrorCode, type InputAttachment, type RerunPlan } from '@abu/protocol';
+import { attachmentsDigestSource, methods, portablePathKey, RpcErrorCode, type InputAttachment, type RerunPlan } from '@abu/protocol';
 import type { z } from 'zod';
 import { CLOUD_ATTACHMENT_DIR, CLOUD_WORKSPACE, messageWithAttachments } from '@/core/cloud/attachments';
 import { getMessageText } from '@/core/context/contextUtils';
@@ -29,7 +29,8 @@ import type { RunService } from './runs';
 import { conversationDirectory } from './runState';
 import { savedMessages } from './startFile';
 import {
-  attachmentsGone, cloudConversationWorkspace, rejectReservedConversationId, requireAttachmentFiles, sameDigest, type ConversationWorkspace,
+  attachmentRecords, attachmentsGone, cloudConversationWorkspace, rejectReservedConversationId, requireAttachmentFiles, sameDigest, sendAttachments,
+  type ConversationWorkspace,
 } from './workspaces';
 
 // `tasks.rerun`: a message of the person and all that follows it leave a cloud conversation, and the
@@ -129,6 +130,18 @@ async function copyFile(root: string, path: string, messageId: string, file: Inp
   }
 }
 
+/** Whether the files were uploaded for the new message, as those of a message sent later are. */
+function isUploaded({ record: { messageId }, attachments = [] }: RerunParams): boolean {
+  return attachments.some(({ path }) => path.startsWith(`${CLOUD_ATTACHMENT_DIR}/${messageId}/`));
+}
+
+function requireUploaded(store: Store, workspace: ConversationWorkspace, { record, attachments }: RerunParams): void {
+  const files = attachmentRecords(store, workspace, sendAttachments(store, workspace, record.messageId, attachments!.map(({ path }) => path), true));
+  if (attachmentsDigestSource(record.attachments) !== attachmentsDigestSource(files)) {
+    throw new RpcFailure(RpcErrorCode.invalidParams, 'The record is not of this message');
+  }
+}
+
 /** Records the copies as files the conversation has from a computer, so they are no results of the task. */
 function recordCopies(store: Store, deviceId: string, { kind, id }: ConversationWorkspace, conversationId: string, messageId: string,
   files: readonly InputAttachment[], executable: readonly boolean[]): void {
@@ -186,7 +199,10 @@ export function registerRerunMethods(router: MethodRouter, store: Store, runs: (
     const version = versionOf(store, conversationId);
     const { loopIds, laterTurnsCount } = redoScope(cutAt(store, conversationId, fromMessageId).messages, fromMessageId);
     const { restorable, wontRestore } = await assessRestore(store, runs().turnRecords, deviceId, conversationId, loopIds);
-    return { version, laterTurns: laterTurnsCount, willRestore: restorable.map(({ path, target }) => ({ path, target })), wontRestore };
+    return {
+      version, laterTurns: laterTurnsCount, wontRestore,
+      willRestore: restorable.map(({ path, before, target }) => ({ path, exists: before.kind === 'file', target })),
+    };
   }
   router.register('tasks.rerunPlan', ({ conversationId, fromMessageId }, { device: { deviceId } }) => planOf(deviceId, conversationId, fromMessageId));
 
@@ -194,13 +210,13 @@ export function registerRerunMethods(router: MethodRouter, store: Store, runs: (
    * Makes the copies of the files the new message keeps, then restores the files the person chose.
    * Whatever the request does not take effect with goes again, or back.
    */
-  async function prepare(params: RerunParams, context: MethodContext): Promise<boolean[]> {
+  async function prepare(params: RerunParams, context: MethodContext): Promise<boolean[] | undefined> {
     const { deviceId } = context.device;
     const { conversationId, fromMessageId, restore, clientRequestId: requestId } = params;
     const check = () => cutOf(store, deviceId, params, versionOf(store, conversationId));
     const { messages } = check();
     if (restore) requireRestorable(store, conversationId);
-    const executable = await copyAttachments(params, context);
+    const executable = isUploaded(params) ? undefined : await copyAttachments(params, context);
     if (!restore) return executable;
 
     const request = { conversationId, deviceId, requestId };
@@ -251,7 +267,8 @@ export function registerRerunMethods(router: MethodRouter, store: Store, runs: (
       const { seq, contentRevision } = versionOf(store, conversationId);
       const { messages, at } = cutOf(store, deviceId, params, { seq: seq - 1, contentRevision: contentRevision - 1 });
       const workspace = cloudConversationWorkspace(store, conversationId)!;
-      if (files.length > 0) requireAttachmentFiles(workspace.root, messageId, files.map(({ name }) => name), attachmentsGone);
+      if (!executable) requireUploaded(store, workspace, params);
+      else if (files.length > 0) requireAttachmentFiles(workspace.root, messageId, files.map(({ name }) => name), attachmentsGone);
 
       const { fromLine, line } = cutMessages(store, conversationId, fromMessageId, messages[at - 1]?.id);
       const leaving = inputsAmong(messages.slice(at));
@@ -270,7 +287,7 @@ export function registerRerunMethods(router: MethodRouter, store: Store, runs: (
         runs().completeRunSettings(conversationId);
       });
       if (files.length > 0) {
-        recordCopies(store, deviceId, workspace, conversationId, messageId, files, executable);
+        if (executable) recordCopies(store, deviceId, workspace, conversationId, messageId, files, executable);
         keepMessageFiles(store, conversationId, messageId);
       }
       if (restore) settleRestore(store, { conversationId, deviceId, requestId: clientRequestId });

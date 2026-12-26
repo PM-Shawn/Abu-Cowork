@@ -95,7 +95,7 @@ function beforeFirstRequest(state: ConversationText): ConversationText {
   return { ...state, input: state.input.replace(/- button "#% 已用":\n +- img/, '- img') };
 }
 
-/** Edit and regenerate need this computer to write the conversation: a cloud conversation hides both. */
+/** A cloud conversation runs again only once nothing waits on the server, and the queue of a stopped one does. */
 function withoutRedo(state: ConversationText): ConversationText {
   return { ...state, text: state.text.replace(/^ *- button "(?:编辑|重新生成)"\n?/gm, '').trimEnd() };
 }
@@ -179,9 +179,7 @@ test('U2 compares the reply, queue, stop, resume, failure and reconnect with thi
     await chooseRunLocation(page, '云端');
     await sendMessage(page, '占用名额');
     await eventually(() => server.query("SELECT id FROM runs WHERE state='running'").length === 1, 'the slot is occupied');
-    expect(await exercise('云端', local.running)).toEqual({
-      ...local, stopped: withoutRedo(local.stopped), resumed: withoutRedo(local.resumed),
-    });
+    expect(await exercise('云端', local.running)).toEqual({ ...local, stopped: withoutRedo(local.stopped) });
     const fail = async (location: '云端' | '这台电脑') => {
       await startNewTask(page);
       await chooseRunLocation(page, location);
@@ -191,7 +189,7 @@ test('U2 compares the reply, queue, stop, resume, failure and reconnect with thi
       return conversationText(page);
     };
     const failure = await fail('这台电脑');
-    expect(await fail('云端')).toEqual(withoutRedo(failure));
+    expect(await fail('云端')).toEqual(failure);
     // A message that never reached the server goes there by itself later, and this computer can take it over.
     await startNewTask(page);
     await chooseRunLocation(page, '云端');
@@ -205,6 +203,86 @@ test('U2 compares the reply, queue, stop, resume, failure and reconnect with thi
     await expect(page.getByTestId('conversation-location-badge')).toHaveText('这台电脑');
   } finally {
     gate.resolve();
+    if (desktop) await closeAbuElectron(desktop.app);
+    await server.stop();
+    await model.close();
+    removeElectronDataRoot(root);
+  }
+});
+
+test('edits a message and regenerates a reply as this computer does, with the files put back first', async () => {
+  test.setTimeout(300_000);
+  const FILE = '说明.txt';
+  const root = createElectronDataRoot();
+  const server = new CloudServer(root.rootDir, { port: 27937 });
+  // A model names a file by its full path on this computer and inside /workspace in the cloud.
+  const file = { path: FILE };
+  const edit = (to: string) => ({ tool: 'edit_file', input: { get path() { return file.path; }, old_content: '第一稿', new_content: to } });
+  const model = await startOpenAiMock(cloudTaskModel({
+    写第一稿: [{ tool: 'write_file', input: { get path() { return file.path; }, content: '第一稿\n' } }, { reply: '第一稿写好了。' }],
+    改成第二稿: [edit('第二稿'), { reply: '第二稿写好了。' }],
+    // Its edit finds the first draft only in a file that was put back before the run.
+    改成第三稿: [edit('第三稿'), { reply: '第三稿写好了。' }],
+  }));
+  let desktop: Desktop | undefined;
+  try {
+    await server.start();
+    desktop = await openAbu(root);
+    const { page, app } = desktop;
+    await configureLocalMockProvider(page, model.baseUrl, { supportsTools: true, permissionMode: 'autonomous' });
+    await pairAndCarry(page, server);
+    const transcript = page.locator('[data-chat-scroll-content]');
+    const dialog = page.getByTestId('redo-turn-dialog');
+    const again = page.getByRole('button', { name: '重新生成', exact: true });
+    const ended = async (reply: string, turns: number) => {
+      await expect(transcript.getByText(reply, { exact: true })).toBeVisible({ timeout });
+      await expect(again).toHaveCount(turns, { timeout });
+    };
+    const exercise = async (location: '云端' | '这台电脑') => {
+      await startNewTask(page);
+      await chooseRunLocation(page, location);
+      let folder: string | undefined;
+      if (location === '这台电脑') {
+        folder = makeFolder(root.rootDir, '说明', {});
+        await chooseComposerFolder(app, page, folder);
+      }
+      file.path = folder ? path.join(folder, FILE) : FILE;
+      await sendMessage(page, '写第一稿');
+      await ended('第一稿写好了。', 1);
+      folder ??= path.join(server.dataDir, 'workspaces',
+        server.query<{ id: string }>("SELECT workspace_id AS id FROM conversations WHERE location = 'cloud'")[0].id);
+      const text = () => fs.readFileSync(path.join(folder!, FILE), 'utf8');
+      await sendMessage(page, '改成第二稿');
+      await ended('第二稿写好了。', 2);
+      expect(text()).toBe('第二稿\n');
+
+      const second = page.locator('[data-message-id]').filter({ hasText: '改成第二稿' });
+      await second.getByRole('button', { name: '编辑', exact: true }).click();
+      await page.locator('[data-message-id]').getByRole('textbox').fill('改成第三稿');
+      await page.getByRole('button', { name: '保存并重发', exact: true }).click();
+      await expect(dialog.getByRole('checkbox', { name: '同时把文件恢复到这一轮开始之前' })).toBeChecked();
+      const edited = await dialog.ariaSnapshot();
+      await pressWhenSettled(dialog.getByRole('button', { name: '发送', exact: true }));
+      await ended('第三稿写好了。', 2);
+      await expect(dialog).toHaveCount(0);
+      await expect(second).toHaveCount(0);
+      await expect(transcript.getByText('第二稿写好了。', { exact: true })).toHaveCount(0);
+      expect(text()).toBe('第三稿\n');
+
+      await again.first().click();
+      await expect(dialog.getByTestId('redo-turn-will')).toContainText(FILE);
+      const regenerated = await dialog.ariaSnapshot();
+      await pressWhenSettled(dialog.getByRole('button', { name: '重新生成', exact: true }));
+      // The earlier reply has the same words, and it leaves together with the turn after it.
+      await expect(transcript.getByText('改成第三稿')).toHaveCount(0, { timeout });
+      await ended('第一稿写好了。', 1);
+      expect(text()).toBe('第一稿\n');
+      return { edited, regenerated };
+    };
+    const local = await exercise('这台电脑');
+    // The server has no trash.
+    expect(await exercise('云端')).toEqual({ ...local, regenerated: local.regenerated.replace('移到废纸篓', '删除') });
+  } finally {
     if (desktop) await closeAbuElectron(desktop.app);
     await server.stop();
     await model.close();

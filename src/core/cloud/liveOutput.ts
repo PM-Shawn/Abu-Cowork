@@ -29,6 +29,8 @@ export function mergeCloudMessages(previous: Message[], saved: Message[], termin
     const next = messages.get(old.id);
     if (next && (next.streamEnded || next.role !== 'assistant' || next.loopId !== old.loopId)) continue;
     if (!next) {
+      // The conversation ran again from an earlier message, and the turn of this reply left with it.
+      if (saved.length > 0 && !saved.some(({ loopId }) => loopId === old.loopId)) continue;
       // A later deletion must not restore a placeholder the server has already removed.
       const overlay = projected.get(old) ? { ...old } : old;
       projected.set(overlay, undefined);

@@ -53,7 +53,8 @@ export type { TurnUndoSkipReason };
 export interface PlannedFile {
   path: string;
   display: string;
-  action: TurnUndoAction;
+  /** `delete`: a file in the cloud, where there is no trash. */
+  action: TurnUndoAction | 'delete';
 }
 
 export interface SkippedFile {

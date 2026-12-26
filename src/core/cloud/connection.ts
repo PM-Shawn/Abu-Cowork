@@ -110,7 +110,7 @@ const compatibilityStatus: Record<Exclude<CompatibilityResult, 'ok'>, CloudStatu
   clientTooOld: 'clientTooOld',
 };
 
-const RUN_STARTS: ReadonlySet<string> = new Set(['tasks.create', 'tasks.send', 'goals.set', 'goals.resume', 'schedules.upsert', 'schedules.adopt']);
+const RUN_STARTS: ReadonlySet<string> = new Set(['tasks.create', 'tasks.send', 'tasks.rerun', 'goals.set', 'goals.resume', 'schedules.upsert', 'schedules.adopt']);
 
 /** The request can start a run, or names the team later runs work with. */
 function preparesRun(method: string, params: unknown): boolean {

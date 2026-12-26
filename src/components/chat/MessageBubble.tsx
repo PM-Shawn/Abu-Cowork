@@ -3,6 +3,8 @@ import type { Message, MessageContent } from '@/types';
 import MarkdownRenderer from './MarkdownRenderer';
 import ToolCallsGroup, { InlineToolResultImages } from './ToolCallsGroup';
 import { useChatStore, useActiveConversation } from '@/stores/chatStore';
+import { useCloudConversationId } from '@/hooks/useConversationMove';
+import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { useSettingsStore } from '@/stores/settingsStore';
 import { useWorkspaceStore } from '@/stores/workspaceStore';
 import { sendFeedback } from '@/utils/consoleFeedback';
@@ -28,7 +30,8 @@ import { getBaseName, loadLocalImage } from '@/utils/pathUtils';
 import { formatRelativeTime } from '@/utils/messageTime';
 import { rebuildImageAttachments } from './imageAttachmentRebuild';
 import RunErrorDetails from './RunErrorDetails';
-import { useCanRedoConversation, useRedoTurn } from './redoTurn';
+import { editsImage } from './cloudRedo';
+import { useCanRedoConversation, useRedoTurn, useRunsHere } from './redoTurn';
 import { reattachRoutingPrefix, retryTurn } from './retryTurn';
 import { ConversationBranchButton } from './ConversationBranchButton';
 import { isConversationBranchReply } from '@/core/session/conversationBranchHistory';
@@ -238,6 +241,8 @@ function ThinkingBlock({ thinking }: { thinking: string }) {
 // Message action toolbar
 interface MessageActionsProps {
   readOnly?: boolean;
+  /** Whether the turn can be redone now: edited, or its reply regenerated. */
+  canRedo: boolean;
   message: Message;
   /** Absent: the message offers no edit (a message steered into a run). */
   onEdit?: () => void;
@@ -263,9 +268,8 @@ function MessageTimestamp({ timestamp, className = '' }: { timestamp: number; cl
   );
 }
 
-function MessageActions({ message, onEdit, onRegenerate, isUser, conversationId, readOnly }: MessageActionsProps) {
+function MessageActions({ message, onEdit, onRegenerate, isUser, conversationId, readOnly, canRedo }: MessageActionsProps) {
   const { t } = useI18n();
-  const canRedo = useCanRedoConversation(conversationId) && !readOnly;
   const showTodosInbox = useLabsFlag(LABS_TODOS_INBOX);
   const [copied, setCopied] = useState(false);
   const [addedToTodos, setAddedToTodos] = useState(false);
@@ -434,8 +438,14 @@ export default function MessageBubble({
   const [isEditing, setIsEditing] = useState(false);
   const [isTextExpanded, setIsTextExpanded] = useState(false);
   const activeConv = useActiveConversation();
-  const writable = useCanRedoConversation(activeConv?.id);
-  const readOnly = locked || !writable;
+  const redoable = useCanRedoConversation(activeConv?.id);
+  const runsHere = useRunsHere(activeConv?.id);
+  // A message this computer still keeps is no part of the server's conversation.
+  const keptHere = useCloudTaskStore(s => !!activeConv && !!s.messages[activeConv.id]?.some(({ messageId }) => messageId === message.id));
+  const canRedo = !locked && redoable && (runsHere || !(keptHere || editsImage(activeConv?.messages ?? [], message)));
+  // What is typed stays while the connection is away or the server has not answered.
+  const inCloud = useCloudConversationId(activeConv?.id) !== undefined;
+  const readOnly = locked || !runsHere;
   const isConvRunning = cloudRunning || activeConv?.status === 'running';
   const hasRunFailure = message.runState === 'failed' || message.runState === 'connection-failed';
   // The application closed while this turn was running: what it produced is
@@ -496,13 +506,11 @@ export default function MessageBubble({
 
   const handleSaveEdit = async (newContent: string) => {
     if (!convId) return;
-    // Refuse before anything is deleted; the editor stays open so the edit survives.
-    if (!ensureConversationModelUsable(activeConv, t.chat)) return;
     const imageAttachments = rebuildImageAttachments(message.content, `edit-${Date.now()}`);
     // Re-attach the original routing prefix (@expert or /skill) so the
     // edited resend stays on the same agent / skill — otherwise the message
     // falls back to the default `general` route and the expert is lost.
-    const routedContent = reattachRoutingPrefix(newContent, message);
+    const route = (text: string) => reattachRoutingPrefix(text, message);
 
     // The cut is this message: it and every later message go, and the run writes it anew.
     await redo({
@@ -510,6 +518,7 @@ export default function MessageBubble({
       entry: 'edit-resend',
       cutMessageId: message.id,
       messageIds: [message.id],
+      asked: { words: newContent, route, images: imageAttachments },
       // The provider may have been removed while the question was open.
       canProceed: () => ensureConversationModelUsable(useChatStore.getState().conversations[convId], t.chat),
       // The editor closes only now that the edited message is sent. Until then it stays, with
@@ -518,7 +527,7 @@ export default function MessageBubble({
       onCommit: () => setIsEditing(false),
       start: (startHold) => {
         announceChatTurnScrollIntent({ conversationId: convId, source: 'edit-resend' });
-        return runAgentLoopDispatched(convId, routedContent, {
+        return runAgentLoopDispatched(convId, route(newContent), {
           initiatedBy: 'user',
           startHold,
           ...(imageAttachments ? { images: imageAttachments } : {}),
@@ -553,7 +562,6 @@ export default function MessageBubble({
 
   const handleRegenerate = async () => {
     if (!convId || !activeConv) return;
-    if (!ensureConversationModelUsable(activeConv, t.chat)) return;
     const messages = activeConv.messages;
 
     // Find the user message to regenerate from
@@ -588,7 +596,7 @@ export default function MessageBubble({
       // Re-attach the original @expert / /skill prefix so the regenerated
       // turn stays on the same route — the user message stored content is
       // post-routing cleanInput, so the prefix is otherwise lost.
-      const routedContent = reattachRoutingPrefix(userContent, targetUserMsg);
+      const route = (text: string) => reattachRoutingPrefix(text, targetUserMsg);
       const imageAttachments = rebuildImageAttachments(targetUserMsg.content, `regen-${Date.now()}`);
 
       // Delete from the user message onwards and regenerate.
@@ -597,11 +605,12 @@ export default function MessageBubble({
         entry: 'regenerate',
         cutMessageId: targetUserMsg.id,
         messageIds: [message.id, targetUserMsg.id],
+        asked: { words: userContent, route, images: imageAttachments },
         // The provider may have been removed while the question was open.
         canProceed: () => ensureConversationModelUsable(useChatStore.getState().conversations[convId], t.chat),
         start: (startHold) => {
           announceChatTurnScrollIntent({ conversationId: convId, source: 'regenerate' });
-          return runAgentLoopDispatched(convId, routedContent, {
+          return runAgentLoopDispatched(convId, route(userContent), {
             initiatedBy: 'user',
             startHold,
             ...(imageAttachments ? { images: imageAttachments } : {}),
@@ -636,6 +645,7 @@ export default function MessageBubble({
       <div className="flex items-center gap-2">
         <MessageActions
           readOnly={locked}
+          canRedo={canRedo}
           message={message}
           onEdit={() => {}}
           onRegenerate={handleRegenerate}
@@ -683,7 +693,7 @@ export default function MessageBubble({
               <span className="font-medium">{message.delegateAgent.name}</span>
             </div>
           )}
-          {isEditing && !readOnly ? (
+          {isEditing && !locked && (runsHere || inCloud) ? (
             <EditInput
               // Sending the edit cuts the run's steered messages too: the
               // editor starts from the request and what was steered into it.
@@ -743,7 +753,7 @@ export default function MessageBubble({
                 <div className="max-w-2xl">
                   <InlineMessage
                     tone="danger"
-                    action={!readOnly && !isConvRunning && (isOversizeFailure ? (
+                    action={canRedo && !isConvRunning && (isOversizeFailure ? (
                       <Button variant="secondary" size="sm" icon={AppIcons.newTaskFromMessage} onClick={handleNewConversationWithDraft}>
                         {t.chat.newConversationAction}
                       </Button>
@@ -792,7 +802,7 @@ export default function MessageBubble({
                 <div className="max-w-2xl">
                   <InlineMessage
                     tone="info"
-                    action={!readOnly && !isConvRunning && (activeConv?.teamId ? (
+                    action={(activeConv?.teamId ? !readOnly : canRedo) && !isConvRunning && (activeConv?.teamId ? (
                       <Button variant="secondary" size="sm" icon={AppIcons.continue} onClick={handleTeamResume}>
                         {t.team.resumeAfterRestartAction}
                       </Button>
@@ -811,6 +821,7 @@ export default function MessageBubble({
                 {!isConvRunning && (
                   <MessageActions
                     readOnly={locked}
+                    canRedo={canRedo}
                     conversationId={convId}
                     message={message}
                     // A steered message has no edit: the run it joined cannot be
@@ -865,6 +876,7 @@ export default function MessageBubble({
           <div className="mt-2 flex items-center gap-2">
             <MessageActions
               readOnly={locked}
+              canRedo={canRedo}
               message={message}
               onEdit={() => {}}
               onRegenerate={handleRegenerate}
@@ -921,6 +933,7 @@ export default function MessageBubble({
           <div className="mt-2 flex items-center gap-2">
             <MessageActions
               readOnly={locked}
+              canRedo={canRedo}
               message={message}
               onEdit={() => {}}
               onRegenerate={handleRegenerate}

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { planAgain, type RunAgain } from '@/core/cloud/runAgain';
 import { isCloudSendUnfinished, locallyWritable, subscribeToHandoffs } from '@/core/cloud/localDispatchHandoff';
 import { holdConversationStarts, type StartHold } from '@/core/agent/conversationStartHold';
 import { planRedoRestore, restoreForRedo } from '@/core/session/redoRestore';
@@ -10,21 +11,38 @@ import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { useToastStore } from '@/stores/toastStore';
 import { redoScope } from '@/utils/rewindImpact';
+import { announceChatTurnScrollIntent, type ChatTurnScrollIntentSource } from './chatTurnScrollIntent';
+import { cloudRedoPlace, shownPlan, startAgain, subscribeToCloudRedo } from './cloudRedo';
 import RedoTurnDialog, { type RedoEntry } from './RedoTurnDialog';
 
 export type RedoOutcome = 'started' | 'cancelled' | 'stopped';
 
-export function canRedoConversation(id: string): boolean {
+/** Whether this computer cuts the conversation and runs it again. */
+function runsHere(id: string): boolean {
   const state = useChatStore.getState();
   return locallyWritable(id, state.conversations[id], state.conversationIndex[id]);
 }
 
-export function useCanRedoConversation(id?: string): boolean {
+/** Whether a turn of the conversation can be redone now, by this computer or by the cloud. */
+export const canRedoConversation = (id: string): boolean => runsHere(id) || cloudRedoPlace(id) !== undefined;
+
+/** As `canRedoConversation`, for one this computer runs. */
+export function useRunsHere(id?: string): boolean {
   const writable = useChatStore(state => !id || locallyWritable(id, state.conversations[id], state.conversationIndex[id]));
-  const available = useSyncExternalStore(subscribeToHandoffs, () => !id || canRedoConversation(id));
+  const available = useSyncExternalStore(subscribeToHandoffs, () => !id || runsHere(id));
   const sending = useCloudTaskStore(state => !!id && isCloudSendUnfinished(id, state));
   return writable && available && !sending;
 }
+
+export function useCanRedoConversation(id?: string): boolean {
+  const here = useRunsHere(id);
+  const inCloud = useSyncExternalStore(subscribeToCloudRedo, () => !!id && cloudRedoPlace(id) !== undefined);
+  return here || inCloud;
+}
+
+const SCROLLS: Record<RedoEntry, ChatTurnScrollIntentSource> = {
+  'edit-resend': 'edit-resend', regenerate: 'regenerate', retry: 'run-retry', resend: 'run-retry',
+};
 
 export interface RedoRequest {
   conversationId: string;
@@ -33,7 +51,9 @@ export interface RedoRequest {
   cutMessageId: string;
   /** Messages the redo needs in the conversation: the one it was pressed on, the one it cuts at. */
   messageIds: string[];
-  /** Checked after the answer, before any file is restored: for example that the model is still usable. */
+  /** What the turn is asked, for a conversation the cloud runs. */
+  asked: Pick<RunAgain, 'words' | 'route' | 'images'>;
+  /** Checked before the question and after the answer, for a conversation this computer runs: that its model is usable. */
   canProceed: () => boolean;
   /** Called right before the conversation is cut: for example to close the message editor. */
   onCommit?: () => void;
@@ -61,6 +81,11 @@ interface Question {
  * The hold is handed to `start`; every other way out releases it here.
  * A file that was not restored stops the redo before the cut: the
  * conversation stays as it is and a notice says how many files were restored.
+ *
+ * In the cloud the server does the same in one step (`tasks.rerun`). Without
+ * files to restore the message is on its way at once. With them the question
+ * stays, busy, until the server has answered: it is asked again with the new
+ * plan when one of the files has changed.
  */
 export function useRedoTurn(): { redo: (request: RedoRequest) => Promise<RedoOutcome>; dialog: ReactNode } {
   const { t } = useI18n();
@@ -72,6 +97,8 @@ export function useRedoTurn(): { redo: (request: RedoRequest) => Promise<RedoOut
   // The option as last set; read after the answer, which arrives outside a render.
   const restoreFilesRef = useRef(false);
   const pending = useRef<Question | null>(null);
+  // Ends the wait for the server's answer; the message goes on without the page.
+  const leave = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     mounted.current = true;
@@ -79,6 +106,7 @@ export function useRedoTurn(): { redo: (request: RedoRequest) => Promise<RedoOut
       mounted.current = false;
       // The question leaves the page with its owner and is answered no.
       pending.current?.answer(false);
+      leave.current?.();
     };
   }, []);
 
@@ -107,14 +135,63 @@ export function useRedoTurn(): { redo: (request: RedoRequest) => Promise<RedoOut
     setOpen(true);
   }), [changeRestoreFiles]);
 
+  const redoInCloud = useCallback(async ({ conversationId, entry, cutMessageId, asked, onCommit }: RedoRequest): Promise<RedoOutcome> => {
+    const place = cloudRedoPlace(conversationId);
+    if (!place) {
+      useToastStore.getState().addToast({ type: 'info', title: t.cloud.sendUnavailable });
+      return 'cancelled';
+    }
+    const { cloudId, line, version } = place;
+    const dismiss = () => {
+      setBusy(false);
+      setOpen(false);
+    };
+    let plan = await planAgain({ line, cloudId, fromMessageId: cutMessageId }, version);
+    while (plan && mounted.current) {
+      const files = place.fromComputer ? { willRestore: [], wontRestore: [] } : shownPlan(plan);
+      let restore: string[] | undefined;
+      if (files.willRestore.length > 0 || plan.laterTurns > 0) {
+        if (!(await ask(entry, plan.laterTurns, files))) return 'cancelled';
+        if (restoreFilesRef.current && files.willRestore.length > 0) restore = files.willRestore.map(({ path }) => path);
+      }
+      if (!mounted.current || cloudRedoPlace(conversationId)?.cloudId !== cloudId) break;
+      if (restore) setBusy(true);
+      const started = await startAgain({
+        ...asked, localId: conversationId, cloudId, line, fromMessageId: cutMessageId, version: plan.version, restore,
+        again: entry === 'edit-resend' ? 'edit' : 'same',
+      });
+      if (!started) break;
+      if (!restore || !mounted.current) started.leave();
+      leave.current = started.leave;
+      const end = await started.end;
+      leave.current = null;
+      if (end.outcome === 'refused') {
+        dismiss();
+        return 'stopped';
+      }
+      if (end.outcome !== 'filesChanged') {
+        onCommit?.();
+        dismiss();
+        announceChatTurnScrollIntent({ conversationId, source: SCROLLS[entry] });
+        return 'started';
+      }
+      setBusy(false);
+      plan = end.plan;
+    }
+    dismiss();
+    return 'cancelled';
+  }, [ask, t]);
+
   const redo = useCallback(async (request: RedoRequest): Promise<RedoOutcome> => {
     const { conversationId } = request;
     const conversation = () => useChatStore.getState().conversations[conversationId];
-    if (!canRedoConversation(conversationId)) return 'cancelled';
+    if (!runsHere(conversationId)) return redoInCloud(request);
+    // Refused before anything is asked: the editor stays open, so the edit survives.
+    if (!request.canProceed()) return 'cancelled';
     const isRunning = () => conversation()?.status === 'running';
     const options: TurnUndoOptions = {
-      authorize: async path => canRedoConversation(conversationId) && await mayWrite(conversationId, path) && canRedoConversation(conversationId),
-      isConversationPresent: () => Boolean(conversation() && canRedoConversation(conversationId)),
+      authorize: async path => runsHere(conversationId) && await mayWrite(conversationId, path) && runsHere(conversationId),
+      isConversationPresent: () => Boolean(conversation() && runsHere(conversationId)),
     };
     const { loopIds, laterTurnsCount } = redoScope(conversation()?.messages ?? [], request.cutMessageId);
     // Read before the plan: the plan waits for a turn that has just ended, and a run that starts
@@ -147,7 +224,7 @@ export function useRedoTurn(): { redo: (request: RedoRequest) => Promise<RedoOut
       const stillRedoable = mounted.current
         && !(isRunning() && !ranWhenAsked)
         && current !== undefined
-        && canRedoConversation(conversationId)
+        && runsHere(conversationId)
         && [...request.messageIds, request.cutMessageId].every((id) => current.messages.some((m) => m.id === id))
         && redoScope(current.messages, request.cutMessageId).laterTurnsCount === laterTurnsCount
         && request.canProceed();
@@ -168,9 +245,9 @@ export function useRedoTurn(): { redo: (request: RedoRequest) => Promise<RedoOut
         if (!conversation()) return 'cancelled';
       }
 
-      if (!conversation() || !canRedoConversation(conversationId)) return 'cancelled';
+      if (!conversation() || !runsHere(conversationId)) return 'cancelled';
       request.onCommit?.();
-      if (!canRedoConversation(conversationId)) return 'cancelled';
+      if (!runsHere(conversationId)) return 'cancelled';
       useChatStore.getState().deleteMessagesFrom(conversationId, request.cutMessageId);
       // The records of the deleted turns go in the conversation's queue, ahead of the new turn's own work.
       void forgetTurns(conversationId, loopIds);
@@ -183,7 +260,7 @@ export function useRedoTurn(): { redo: (request: RedoRequest) => Promise<RedoOut
       hold.release();
       if (!handedToStart) dismiss();
     }
-  }, [ask, t]);
+  }, [ask, redoInCloud, t]);
 
   const dialog = question && (
     <RedoTurnDialog

@@ -136,6 +136,7 @@ function request(overrides: Partial<RedoRequest> = {}): RedoRequest {
     entry: 'regenerate',
     cutMessageId: 'u-loop-2',
     messageIds: ['u-loop-2'],
+    asked: { words: 'again', route: words => words },
     canProceed: () => true,
     start: vi.fn(async () => undefined),
     ...overrides,
@@ -431,13 +432,13 @@ describe('useRedoTurn', () => {
   it('checks canProceed before restoring', async () => {
     await conversationWithFiles();
     const start = vi.fn(async () => undefined);
-    const canProceed = vi.fn(() => false);
+    const canProceed = vi.fn(() => false).mockReturnValueOnce(true);
 
     const { outcome } = await open(request({ start, canProceed }));
     fireEvent.click(confirmButton());
 
     expect(await outcome).toBe('cancelled');
-    expect(canProceed).toHaveBeenCalledTimes(1);
+    expect(canProceed).toHaveBeenCalledTimes(2);
     expect(workspaceFiles()).toEqual(AFTER_THREE_TURNS);
     expect(messageIds()).toHaveLength(6);
     expect(start).not.toHaveBeenCalled();

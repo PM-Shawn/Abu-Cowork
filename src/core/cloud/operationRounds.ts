@@ -328,8 +328,9 @@ export class OperationRound {
     this.setBusy(op.opId, refusal?.code === RpcErrorCode.conversationBusy);
     if (!('refusal' in reply)) return { record: reply.record, result: reply.result };
     if (passes(reply.refusal)) throw new TryAgain();
-    // One request id stands for one request: this is an error of the program.
-    if (reply.refusal.code === RpcErrorCode.requestConflict) throw reply.refusal;
+    // One request id stands for one request: this is an error of the program. A request to run the
+    // conversation again is told this way as well that the conversation is another one than the person saw.
+    if (reply.refusal.code === RpcErrorCode.requestConflict && method !== 'tasks.rerun') throw reply.refusal;
     return { record: reply.record, refusal: reply.refusal };
   }
 

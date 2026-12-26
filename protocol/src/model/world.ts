@@ -1726,9 +1726,11 @@ function snapshotPreChange(before: World, changeAt: number, targetEpoch: number,
     const bc = before.server.conv;
     const bcLedger = committedLedgerOf(bc);
     const confirmedMainDelete = dev.erased || queueOps(dev, 'this').some(isConfirmedDelete);
+    // The words of a regenerated message on its way are those of the message it runs again, which is listed itself.
+    const regenerated = (m: string): boolean => dev.ops.some((o) => !o.closed && o.messageId === m && Boolean(o.rerun?.same));
     if (!confirmedMainDelete) {
       for (const m of dev.wrote) {
-        if (dev.gone.includes(m)) continue;
+        if (dev.gone.includes(m) || regenerated(m)) continue;
         const activelyHeldOnThisDev =
           inSavedCopy(dev, m) ||
           dev.held.some((h) => h.messageId === m) ||
@@ -1840,7 +1842,7 @@ function snapshotPreChange(before: World, changeAt: number, targetEpoch: number,
         }
       }
       const checkInput = (messageId: string, attFlag: boolean, knownComplete?: boolean): void => {
-        if (dev.gone.includes(messageId) || droppedByHandedHolder(messageId)) return;
+        if (dev.gone.includes(messageId) || regenerated(messageId) || droppedByHandedHolder(messageId)) return;
         if (sl.copy?.ledger.includes(messageId) || srvLedger.includes(messageId)) return;
         if (dev.copies.some((cp) => cp.ledger.includes(messageId))) return;
         const att =
@@ -5542,7 +5544,7 @@ export function candidates(w: World, options: ExploreOptions): Action[] {
       list.push({ t: 'moveBack', d }, { t: 'stop', d }, { t: 'saveBackup', d });
       list.push({ t: 'followUp', d, attach: false }, { t: 'followUp', d, attach: true }, { t: 'followUp', d, attach: false, large: true });
       const last = dev.copy.ledger.at(-1);
-      if (last !== undefined) list.push({ t: 'rerun', d, fromMessageId: last, attach: false });
+      if (last !== undefined) list.push({ t: 'rerun', d, fromMessageId: last, attach: false }, { t: 'rerun', d, fromMessageId: last, attach: false, same: true });
       if (dev.copy.writable && !dev.copy.detached) {
         list.push({ t: 'toCloud', d, folder: false }, { t: 'toCloud', d, folder: true });
       }

@@ -300,6 +300,14 @@ describe('cloud display boundary', () => {
     expect(chat().conversations.c.messages).toEqual([]);
   });
 
+  it('drops the unsaved reply of a turn that left the conversation', () => {
+    emit(event);
+    const shown = chat().conversations.c.messages;
+    const question = { ...message, id: 'question' };
+    expect(mergeCloudMessages(shown, [question]).map(m => m.id)).toEqual(['question', 'm']);
+    expect(mergeCloudMessages(shown, [{ ...question, id: 'edited', loopId: 'later' }]).map(m => m.id)).toEqual(['edited']);
+  });
+
   it('removes compacted blank replies and their steps without deleting saved or user messages', () => {
     emit({ ...event, frames: [frame, { ...frame, a: ['c', { ...part, id: 'empty', content: { at: 0, text: '' } }] },
       { p: 'exec', m: 'step', a: ['c', 'r', { id: 's', messageId: 'empty', type: 'tool', toolName: 'read', label: 'Read', source: 'agent', status: 'running' }] }] });

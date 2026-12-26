@@ -238,7 +238,8 @@ const restoreTarget = z.discriminatedUnion('kind', [
 const rerunPlan = z.strictObject({
   version: conversationVersion,
   laterTurns: uint,
-  willRestore: z.array(z.strictObject({ path: filePath, target: restoreTarget })),
+  // `exists`: whether the folder has the file now.
+  willRestore: z.array(z.strictObject({ path: filePath, exists: z.boolean(), target: restoreTarget })),
   wontRestore: z.array(z.strictObject({
     path: z.string().min(1), reason: z.enum(['by-command', 'changed-since', 'too-large', 'folder-gone', 'not-authorized']),
   })),
@@ -351,7 +352,8 @@ export const taskMethods = {
   // it, runs in their place. `version` is the one the person saw: with another one nothing changes
   // (`requestConflict`). `attachments` names the files the new message keeps, in the order of its
   // record: `path` is a file of an earlier message, below `.abu-attachments/`, of which the server
-  // makes a copy under `name`. One that is gone or has changed answers `attachmentsGone`.
+  // makes a copy under `name`. Files uploaded for the new message, as for `tasks.send`, are named at
+  // their place in its own folder, and then all of them are. One that is gone or has changed answers `attachmentsGone`.
   // `conversationBusy` while the conversation runs, moves, or has messages or a goal still to run.
   // `restore` names files of the task's folder, of those `tasks.rerunPlan` can restore: they go back
   // to what they held before the first turn that leaves, together with the messages or not at all.

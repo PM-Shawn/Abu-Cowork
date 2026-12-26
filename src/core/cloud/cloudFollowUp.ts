@@ -19,7 +19,7 @@ import { inMessageField } from './messageEdits';
 import { announce, cloudMessage, waitToReturn } from './messageHandlers';
 import { showHeldInputs } from './opRunner';
 import { currentRound, refreshOperations } from './operationRounds';
-import { isTaskOffer, revokeFor, revokeOf, SOURCE_KINDS, type LocalOffer, type LocalTask, type NewOperation, type Operation, type OperationKind } from './operations';
+import { isTaskOffer, revokeFor, revokeOf, sourceKindOf, type LocalOffer, type LocalTask, type NewOperation, type Operation, type OperationKind } from './operations';
 import { runTaskHere } from './runHere';
 import { failureOf, goOn, recordOf, takeBack } from './sendRecords';
 import type { UploadRecord } from './uploadRecords';
@@ -150,7 +150,7 @@ export async function stopCloudRun(cloudId: string, line: DataLine): Promise<voi
   }
   const seen = conversations[cloudId]?.activeInputId ?? null;
   await ask('stopTask', line, cloudId, all => [
-    ...all.filter(op => op.subject === cloudId && sameLine(op.line, line) && SOURCE_KINDS[op.kind] !== undefined && op.state !== 'concluded' && !revokeOf(all, op))
+    ...all.filter(op => op.subject === cloudId && sameLine(op.line, line) && sourceKindOf(op) !== undefined && op.state !== 'concluded' && !revokeOf(all, op))
       .map(op => revokeFor(op, 'ifNotCommitted', 'return')),
     request('stopTask', 'tasks.stop', line, cloudId, { seen }),
   ]);

@@ -20,8 +20,9 @@ import { useToastStore } from '@/stores/toastStore';
 import { addInput, findInput, holdAfter, type NewInput } from '../../server/src/daemon/inputs';
 import { conversationDirectory } from '../../server/src/daemon/runState';
 import { ID, openConversation } from '../../server/src/daemon/testing/conversationFixture';
-import { fileTransport, openFileSession } from '../../server/src/daemon/testing/fileServer';
+import { fileTransport, memoryBulk, openFileSession } from '../../server/src/daemon/testing/fileServer';
 import { registerTeamMethods } from '../../server/src/daemon/teams';
+import { createUploads, registerUploadMethods } from '../../server/src/daemon/uploads';
 import { registerCoreMethods } from '../../server/src/link/coreMethods';
 import { TransferRegistry } from '../../server/src/link/transfers';
 import { getSetting, setSetting } from '../../server/src/store/settings';
@@ -42,14 +43,17 @@ export async function openCloudHome(disk: Desk) {
   disk.fs = createMemoryConversationFs();
   const cloud = await openConversation(testStore());
   registerTeamMethods(cloud.router, cloud.store);
-  registerCoreMethods(cloud.router, {
-    store: cloud.store, registry: cloud.registry, transfers: new TransferRegistry(cloud.clock, () => 0), gate: () => undefined,
+  const space = () => 64 * 1024 ** 3;
+  const transfers = new TransferRegistry(cloud.clock, space);
+  registerCoreMethods(cloud.router, { store: cloud.store, registry: cloud.registry, transfers, gate: () => undefined });
+  registerUploadMethods(cloud.router, createUploads(cloud.store, transfers, space));
+  const served = fileTransport(cloud.store, {
+    router: cloud.router, registry: cloud.registry, events: cloud.events, name: 'Laptop', capabilities: ['inputs', 'rerun'],
   });
-  const served = fileTransport(cloud.store, { router: cloud.router, registry: cloud.registry, events: cloud.events, name: 'Laptop', capabilities: ['inputs'] });
   cloud.store.db.prepare('UPDATE conversations SET origin_device_id = ? WHERE id = ?').run(served.device.deviceId, ID);
   const office = await openFileSession(cloud.store, { router: cloud.router, events: cloud.events, registry: cloud.registry, name: 'Office' });
   const line: DataLine = { serverId: served.identity.serverId, deviceId: served.device.deviceId, dataEpoch: getSetting(cloud.store, 'dataEpoch')! };
-  const desk = operationDesk(line);
+  const desk = operationDesk(line, () => memoryBulk(transfers, line.deviceId));
   const network = {
     /** While set, the connection ends with the answer to this method, which nobody reads. */
     lost: null as string | null,

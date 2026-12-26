@@ -46,16 +46,13 @@ export async function retryTurn({ conversation, userMessage, entry, redo, chatTe
   redo: (request: RedoRequest) => Promise<RedoOutcome>;
   chatText: TranslationDict['chat'];
 }): Promise<void> {
-  if (conversation.readOnly || !canRedoConversation(conversation.id)) return;
-  if (!ensureConversationModelUsable(conversation, chatText)) return;
+  if (!canRedoConversation(conversation.id)) return;
   const conversationId = conversation.id;
   const images = rebuildImageAttachments(userMessage.content, `run-retry-${Date.now()}`);
   // The cut removes the messages steered into the run as well, so the run is
   // asked again with its request and everything steered into it.
-  const routedContent = reattachRoutingPrefix(
-    runRequestText(conversation.messages, userMessage, textOf(userMessage)),
-    userMessage,
-  );
+  const words = runRequestText(conversation.messages, userMessage, textOf(userMessage));
+  const route = (text: string) => reattachRoutingPrefix(text, userMessage);
 
   await redo({
     conversationId,
@@ -64,13 +61,14 @@ export async function retryTurn({ conversation, userMessage, entry, redo, chatTe
     // shares this loopId keeps that question and its answer.
     cutMessageId: userMessage.id,
     messageIds: [userMessage.id],
+    asked: { words, route, images },
     // The provider may have been removed while the question was open.
     canProceed: () => ensureConversationModelUsable(useChatStore.getState().conversations[conversationId], chatText),
     start: (startHold) => {
       announceChatTurnScrollIntent({ conversationId, source: 'run-retry' });
       // A retry is a human pressing a button: the run is attended even when the
       // conversation record carries a scheduler or trigger marker.
-      return runAgentLoopDispatched(conversationId, routedContent, {
+      return runAgentLoopDispatched(conversationId, route(words), {
         initiatedBy: 'user',
         startHold,
         ...(images ? { images } : {}),

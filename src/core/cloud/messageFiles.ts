@@ -76,14 +76,26 @@ function joined(parts: readonly string[]): string {
   return uint8ArrayToBase64(all);
 }
 
+/** A file of a message, copied into a conversation of this computer; `image` when the message shows it as one. */
+export interface FetchedFile { name: string; path: string; image?: ImageBlock }
+
+/** The files of the message in the order its record names them. */
+export async function fetchMessageFiles(line: DataLine, record: MessageWithFiles, localId: string): Promise<FetchedFile[]> {
+  const copies = await copyFiles(line, record, localId);
+  return record.attachments.map(({ name }) => {
+    const { path, parts } = copies.get(name)!;
+    const image = imageOf(path, parts);
+    return { name, path, ...(image && { image }) };
+  });
+}
+
 /** Reads the message with its files. Nothing is asked of the server's queue. */
 export async function localTaskOf(line: DataLine, record: InputRecord, localId: string): Promise<LocalTask> {
   const { body, attachments, goalId } = record;
   if (!body) throw new Error('The message has no words any more');
   const text = wordsOfMessage(body.content, attachments.map(({ name }) => name));
-  const copies = await copyFiles(line, record, localId);
-  const files = attachments.map(({ name }) => copies.get(name)!);
-  const images = files.flatMap(({ path, parts }) => imageOf(path, parts) ?? []);
+  const files = await fetchMessageFiles(line, record, localId);
+  const images = files.flatMap(({ image }) => image ?? []);
   const imagePaths = images.map(({ filePath }) => filePath!);
   return {
     conversationId: localId, timestamp: body.timestamp, text, imagePaths,

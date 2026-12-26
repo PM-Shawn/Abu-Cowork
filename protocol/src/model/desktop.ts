@@ -1117,6 +1117,19 @@ function pruneAttachmentCopies(dev: Device, confirmedFinalInConv?: string): void
   dev.attachmentCopies = dev.attachmentCopies.filter((x) => isAttachmentReferenced(dev, x.messageId, confirmedFinalInConv));
 }
 
+/** A later message the cloud does not run waits for the user. One with the words of a message that is still there leaves nothing. */
+function endUnsent(dev: Device, op: Op): void {
+  const messageId = op.messageId!;
+  if (op.rerun?.same) {
+    forget(dev, messageId);
+    if (!dev.gone.includes(messageId)) dev.gone.push(messageId);
+    releaseAttachmentCopyIfUnused(dev, messageId);
+  } else {
+    toReturned(dev, messageId);
+  }
+  op.closed = true;
+}
+
 function toReturned(dev: Device, messageId: string, attached?: boolean): void {
   const attachments =
     attached ?? dev.messages.find((m) => m.messageId === messageId)?.attachments ?? hasLocalAttachment(dev, messageId);
@@ -1435,7 +1448,8 @@ function finishRevoke(dev: Device, op: Op, result: 'neverSent' | 'neverReceived'
       return;
     }
     case 'return': {
-      if (notRun) toReturned(dev, messageId, op.attach || undefined);
+      if (notRun && target?.rerun?.same) endUnsent(dev, target);
+      else if (notRun) toReturned(dev, messageId, op.attach || undefined);
       else {
         mark(dev, messageId, 'cloud');
         stays();
@@ -1885,7 +1899,8 @@ function onAnswerInner(dev: Device, op: Op, opId: string, request: Request, answ
       case 'attachmentsGone':
         // The files of the message to run again are not on the server any more: the user picks them again.
         if (op.rerun) {
-          op.state = 'refused';
+          if (op.rerun.same) endUnsent(dev, op);
+          else op.state = 'refused';
           return null;
         }
         newUpload(dev, op);
@@ -1902,8 +1917,7 @@ function onAnswerInner(dev: Device, op: Op, opId: string, request: Request, answ
           }
           op.closed = true;
         } else if (op.kind === 'followUp' && op.messageId) {
-          toReturned(dev, op.messageId);
-          op.closed = true;
+          endUnsent(dev, op);
         } else if (op.kind === 'toCloud') {
           undoPackage(dev, op);
         } else {
@@ -2006,6 +2020,8 @@ function onAnswerInner(dev: Device, op: Op, opId: string, request: Request, answ
         mark(dev, op.messageId, 'cloud');
         noteSent(dev, [op.messageId], now.seq, 'message');
         op.closed = true;
+      } else if (op.rerun?.same) {
+        endUnsent(dev, op);
       } else {
         op.state = 'refused';
       }
@@ -2309,7 +2325,7 @@ function actOn(dev: Device, action: Action, mayCreate: boolean): boolean {
       noteSeen(dev, messageId);
       dev.messages.push({ messageId, mark: 'sending', attachments: action.attach, large: false });
       // The files are on the server. The record keeps a copy here, for a message that comes back to the user.
-      openOp(dev, 'followUp', { messageId, attach: action.attach, uploaded: true, rerun: { fromMessageId: action.fromMessageId, version: { ...copy.version }, ...(action.restore && { restore: true }) } });
+      openOp(dev, 'followUp', { messageId, attach: action.attach, uploaded: true, rerun: { fromMessageId: action.fromMessageId, version: { ...copy.version }, ...(action.restore && { restore: true }), ...(action.same && { same: true }) } });
       if (action.attach) keepCopy(dev, messageId);
       return true;
     }
@@ -2372,8 +2388,7 @@ function actOn(dev: Device, action: Action, mayCreate: boolean): boolean {
           : queue.find((o) => o.kind === 'followUp' && !revokeOf(dev, o) && o.resolved === null && canReturnLocally(o));
       if (!target || !target.messageId || !sameLine(dev, target)) return false;
       if (canReturnLocally(target)) {
-        toReturned(dev, target.messageId);
-        target.closed = true;
+        endUnsent(dev, target);
         return true;
       }
       if (dev.conn !== 'home') return false;

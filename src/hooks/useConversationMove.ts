@@ -36,7 +36,7 @@ export function useConversationPlace(id: string | null): ConversationPlace | nul
   });
 }
 
-function serverConversation(item: CloudConversationState | undefined, snapshot: CloudSnapshot, phase: HandoffState | undefined, writable: boolean) {
+export function serverConversation(item: CloudConversationState | undefined, snapshot: CloudSnapshot, phase: HandoffState | undefined, writable: boolean) {
   return !writable && (!phase || phase === 'cloud') && item?.location === 'cloud' && !!snapshot.server
     && (!item.serverId || item.serverId === snapshot.server.serverId);
 }

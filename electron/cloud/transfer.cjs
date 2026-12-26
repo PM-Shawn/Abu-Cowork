@@ -1224,19 +1224,23 @@ function createTransferHost(options) {
   }
 
   /** The same for a later message of a conversation, whose files go into a folder of that message. */
-  function laterMessage({ kind, params }, root, attachments) {
+  function laterMessage({ kind, method, params }, root, attachments) {
     const { attachmentFolder } = require('../../src/core/cloud/attachments.ts');
     const { inputDigestSource } = protocol();
     if (root !== null || (kind === 'setGoal' && attachments.length > 0)) throw hostError('invalid', 'The message takes no such files');
     const { record } = params;
     const group = record.messageId;
+    const again = method === 'tasks.rerun';
     return {
       messageId: group, sends: attachments.length > 0, upload: { key: randomUUID() }, group,
       complete(_scan, staged) {
-        const files = byName(staged?.files ?? []).map(({ name, size, sha256 }) => ({ name, size, sha256 }));
+        const sent = byName(staged?.files ?? []).map(({ name, size, sha256 }) => ({ name, size, sha256 }));
+        // Without files of this computer, the message that runs again names those the server has.
+        const files = again && sent.length === 0 ? record.attachments ?? [] : sent;
+        const place = ({ name }) => `${attachmentFolder(group)}/${name}`;
         return {
           ...params, record: { ...record, attachments: files, digest: textDigest(inputDigestSource(record.body.content, files)) },
-          ...(files.length > 0 && { attachments: files.map(({ name }) => `${attachmentFolder(group)}/${name}`) }),
+          ...(sent.length > 0 && { attachments: sent.map(file => again ? { path: place(file), name: file.name } : place(file)) }),
         };
       },
     };

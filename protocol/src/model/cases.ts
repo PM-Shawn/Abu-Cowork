@@ -4828,6 +4828,10 @@ group('running a cloud conversation again from an earlier message', () => {
     act({ t: 'rerun', d, fromMessageId, attach }),
     bind(label, `${d}.lastMessage`),
   ];
+  const regenerate = (d: DeviceId, fromMessageId: string, label: string): Step[] => [
+    act({ t: 'rerun', d, fromMessageId, attach: false, same: true }),
+    bind(label, `${d}.lastMessage`),
+  ];
   /** `$M` and `$m` ran in the cloud, and A shows both. */
   const twoTurns: Step[] = [...idle, look('A'), ...followUp('A', '$m'), x('A'), ...runToEnd, look('A')];
 
@@ -5077,6 +5081,53 @@ group('running a cloud conversation again from an earlier message', () => {
     eq('server.ledger', ['$M', '$n', '$b']),
     eq('starts.$n', 1),
     eq('starts.$b', 1),
+  );
+
+  add(
+    'RR-13: a regenerated message the server does not run leaves the conversation as it was, with no draft',
+    NONE,
+    twoTurns,
+    branch(
+      look('B'),
+      ...followUp('B', '$b'),
+      x('B'),
+      ...runToEnd,
+      ...regenerate('A', '$m', '$n'),
+      x('A'),
+      okIs({ result: 'refused', reason: 'changed' }),
+      settle,
+      eq('A.returned', []),
+      eq('server.ledger', ['$M', '$m', '$b']),
+      eq('starts.$b', 1),
+      notSee({ starts: { $n: 1 } }),
+    ),
+    branch(
+      connect('A', 'off'),
+      ...regenerate('A', '$m', '$n'),
+      act({ t: 'returnOp', d: 'A' }),
+      connect('A', 'home'),
+      settle,
+      eq('A.returned', []),
+      eq('A.shown', [{ messageId: '$M', label: 'message' }, { messageId: '$m', label: 'message' }]),
+      eq('server.ledger', ['$M', '$m']),
+      notSee({ starts: { $n: 1 } }),
+    ),
+    branch(
+      ...regenerate('A', '$m', '$n'),
+      act({ t: 'returnOp', d: 'A' }),
+      settle,
+      eq('A.returned', []),
+      eq('server.ledger', ['$M', '$m']),
+      notSee({ starts: { $n: 1 } }),
+    ),
+    regenerate('A', '$m', '$n'),
+    lost('A'),
+    okIs({ result: 'accepted' }),
+    act({ t: 'returnOp', d: 'A' }),
+    settle,
+    eq('A.returned', []),
+    eq('server.ledger', ['$M', '$n']),
+    eq('starts.$n', 1),
   );
 
   add(

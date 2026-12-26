@@ -524,7 +524,7 @@ export function registerTaskMethods(router: MethodRouter, tasks: Tasks): void {
  * message id, so the same request succeeds once the upload is done. With `sentAgain` every file
  * that is not there is refused with `attachmentsGone`: the computer uploads the files again.
  */
-function sendAttachments(store: Store, workspace: ConversationWorkspace, messageId: string, paths: readonly string[], sentAgain: boolean): string[] {
+export function sendAttachments(store: Store, workspace: ConversationWorkspace, messageId: string, paths: readonly string[], sentAgain: boolean): string[] {
   if (paths.length === 0) return [];
   const missing = (message: string) => (sentAgain ? attachmentsGone(message) : new RpcFailure(RpcErrorCode.invalidParams, message));
   const unfinished = (path: string) => (sentAgain ? attachmentsGone(`Attachment is not here: ${path}`)
@@ -591,7 +591,7 @@ function digestOfAttachments(attachments: readonly InputAttachment[]): string {
 }
 
 /** The files of a message, as its input records them. `paths` comes from `sendAttachments`. */
-function attachmentRecords(store: Store, workspace: ConversationWorkspace, paths: readonly string[]): InputAttachment[] {
+export function attachmentRecords(store: Store, workspace: ConversationWorkspace, paths: readonly string[]): InputAttachment[] {
   if (paths.length === 0) return [];
   const uploaded = store.db.prepare(workspace.kind === 'cloudFolder'
     ? "SELECT size, sha256 FROM cloud_folder_puts WHERE folder_id = ? AND path = ? AND state = 'published' ORDER BY rowid DESC LIMIT 1"

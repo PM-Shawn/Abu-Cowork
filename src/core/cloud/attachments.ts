@@ -41,6 +41,20 @@ function numbered(name: string, count: number): string {
   return dot > 0 ? `${name.slice(0, dot)} (${count})${name.slice(dot)}` : `${name} (${count})`;
 }
 
+/** `base`, or that name with a number when `taken` has one some computer holds as the same file. */
+function freeName(base: string, taken: Set<string>): string {
+  let name = base;
+  for (let count = 2; taken.has(portablePathKey(name)); count++) name = numbered(base, count);
+  taken.add(portablePathKey(name));
+  return name;
+}
+
+/** A name for each of `names`, so that all of them can be in one folder. */
+export function distinctNames(names: readonly string[]): string[] {
+  const taken = new Set<string>();
+  return names.map(name => freeName(name, taken));
+}
+
 /** The path of `file` inside `folder`, when the folder holds it. */
 function inside(folder: string, file: string): string | null {
   const root = slashes(folder).replace(/\/+$/u, '');
@@ -83,11 +97,7 @@ export function planCloudAttachments(
       named.push(`${CLOUD_WORKSPACE}/${relative}`);
       continue;
     }
-    const base = baseName(source);
-    let name = base;
-    // Two names some computer holds as one file get numbers apart.
-    for (let count = 2; taken.has(portablePathKey(name)); count++) name = numbered(base, count);
-    taken.add(portablePathKey(name));
+    const name = freeName(baseName(source), taken);
     staged.push({ source, name });
     named.push(`${CLOUD_WORKSPACE}/${attachmentFolder(group)}/${name}`);
   }

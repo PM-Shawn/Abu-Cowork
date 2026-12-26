@@ -68,13 +68,18 @@ function ended(messageId: string, files: Record<string, string> = {}, more: Part
   });
   f.store.db.prepare("UPDATE inputs SET state='ended', fact='finished', ran_in=?, body=NULL WHERE conversation_id=? AND message_id=?").run(ID, ID, messageId);
   if (attachments.length === 0) return;
+  uploaded(messageId, files);
+  keepMessageFiles(f.store, ID, messageId);
+}
+
+/** The files a computer has uploaded for a message. */
+function uploaded(messageId: string, files: Record<string, string>): void {
   for (const [name, text] of Object.entries(files)) {
     put(`${messageId}/${name}`, text);
     f.store.db.prepare("INSERT INTO file_manifests (workspace_id, path, kind, size, sha256, mtime, executable) VALUES (?, ?, 'file', ?, ?, 1, 0)")
       .run(ID, `.abu-attachments/${messageId}/${name}`, Buffer.byteLength(text), sha256(text));
   }
   recordMessageFiles(f.store, ID, messageId, null);
-  keepMessageFiles(f.store, ID, messageId);
 }
 
 interface Rerun {
@@ -339,6 +344,26 @@ describe('the files a message keeps', () => {
     await expect(client.call('tasks.rerun', params)).rejects.toMatchObject(refusal(RpcErrorCode.diskFull));
     f.disk.freeBytes = 4;
     await expect(client.call('tasks.rerun', params)).resolves.toMatchObject({ outcome: 'accepted' });
+  });
+
+  it('takes those a computer uploaded for the new message', async () => {
+    ended('m2', { 'old.txt': 'old' });
+    uploaded(NEW, { 'photo.png': 'photo' });
+    await rerun({ files: [{ path: `${NEW}/photo.png`, name: 'photo.png', text: 'photo' }] });
+    expect(readdirSync(inFolder(''))).toEqual([NEW]);
+    expect(readFileSync(inFolder(`${NEW}/photo.png`), 'utf8')).toBe('photo');
+    expect(row(NEW)?.attachments).toBe(JSON.stringify([attached('photo.png', 'photo')]));
+    expect(f.store.db.prepare('SELECT sent_at IS NOT NULL AS sent FROM attachment_messages WHERE message_id = ?').get(NEW)).toEqual({ sent: 1 });
+  });
+
+  it('changes nothing for an upload that is not there, or is another one than the record says', async () => {
+    const photo = { path: `${NEW}/photo.png`, name: 'photo.png', text: 'photo' };
+    const params = request({ files: [photo] });
+    await expect(client.call('tasks.rerun', params)).rejects.toMatchObject(refusal(RpcErrorCode.attachmentsGone));
+    uploaded(NEW, { 'photo.png': 'other' });
+    await expect(rerun({ files: [photo] })).rejects.toMatchObject(refusal(RpcErrorCode.invalidParams));
+    expect(shown()).toHaveLength(6);
+    expect(readFileSync(inFolder(`${NEW}/photo.png`), 'utf8')).toBe('other');
   });
 
   it('makes the copies anew after an attempt that did not end', async () => {

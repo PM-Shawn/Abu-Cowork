@@ -3,7 +3,8 @@
  * computer: later messages, goals, Stop, 「继续发送」 and decisions about single messages. All of it
  * can run again after the application closed in the middle.
  */
-import { RpcErrorCode, type RpcMethod } from '@abu/protocol';
+import { RpcErrorCode, type methods, type RerunPlan, type RpcMethod } from '@abu/protocol';
+import type { z } from 'zod';
 import { describeTransitionFailure } from '@/core/goal/goalCommand';
 import type { GoalTransitionResult } from '@/core/goal/goalTransitions';
 import { discardCloudImageEdit } from '@/core/media/mediaJobs';
@@ -106,17 +107,100 @@ async function askToSend(op: Operation, round: OperationRound): Promise<true> {
   return true;
 }
 
+/** What became of running a conversation again, for the page that waits for it. */
+export type RerunEnd =
+  | { outcome: 'accepted' | 'refused' }
+  /** One of the files to restore is another one by now: nothing has happened. */
+  | { outcome: 'filesChanged'; plan: RerunPlan }
+  /** The message goes on without the page. */
+  | { outcome: 'later' };
+
+/** The pages that keep the message until the answer is here. */
+const pages = new Map<string, (end: RerunEnd) => void>();
+
+/** The answer to the record `opId`, for a page that keeps its message; `leave` ends the wait. */
+export function waitForRerun(opId: string): { end: Promise<RerunEnd>; leave: () => void } {
+  let answer!: (end: RerunEnd) => void;
+  const end = new Promise<RerunEnd>(resolve => { answer = resolve; });
+  pages.set(opId, answer);
+  return { end, leave: () => tellPage(opId, { outcome: 'later' }) };
+}
+
+function tellPage(opId: string, end: RerunEnd): void {
+  pages.get(opId)?.(end);
+  pages.delete(opId);
+}
+
+type RerunRefusal = Refusal | Extract<z.output<(typeof methods)['tasks.rerun']['result']>, { outcome: 'filesChanged' | 'restoreFailed' }>;
+
+async function askToRunAgain(op: Operation, round: OperationRound): Promise<true> {
+  await round.prepareRun(op);
+  const reply = await round.ask(op, 'tasks.rerun', requestParams(op));
+  if ('refusal' in reply) {
+    const { code } = reply.refusal;
+    if (code === RpcErrorCode.attachmentsGone && op.upload) await round.newUpload(reply.record);
+    else if (code === RpcErrorCode.attachmentsGone || code === RpcErrorCode.requestConflict || code === RpcErrorCode.createAbandoned || code === RpcErrorCode.notFound) {
+      await round.conclude(reply.record, { accepted: false, answer: refusalOf(reply.refusal) });
+    } else throw reply.refusal;
+    return true;
+  }
+  const { result } = reply;
+  await round.conclude(reply.record, { accepted: result.outcome === 'accepted', answer: result, now: result.now });
+  return true;
+}
+
+/** Tells the person why the conversation did not run again. */
+async function rerunRefused({ op }: OperationEnd, answer: RerunRefusal): Promise<void> {
+  const t = getI18n();
+  if ('outcome' in answer) {
+    if (answer.outcome === 'restoreFailed') {
+      useToastStore.getState().addToast({ type: 'warning', title: format(t.chat.undoPartialNotice, { done: 0, notDone: answer.notDone.length }) });
+    } else if (!pages.has(op.opId)) notice('info', t.cloud.rerunFilesChanged);
+  } else if (answer.code === RpcErrorCode.requestConflict) {
+    await refreshConversation(op.line, op.subject);
+    notice('info', t.cloud.rerunChanged);
+  } else if (answer.code === RpcErrorCode.attachmentsGone) notice('error', t.cloud.rerunFilesGone);
+  else if (answer.code === RpcErrorCode.notFound) notice('error', refusalText(answer));
+}
+
+/** The words of a message that runs again unchanged are still in the conversation. */
+const isUnchanged = (op: Operation): boolean => op.local!.again === 'same';
+
+async function settleRerun(end: OperationEnd): Promise<Following | undefined> {
+  const { op, outcome, isNew } = end;
+  if (outcome!.accepted) {
+    const kept = await received(op, end);
+    return kept?.offer && isUnchanged(op) ? undefined : kept;
+  }
+  if (isNew) await rerunRefused(end, outcome!.answer as RerunRefusal);
+  // A page that waits still has the message in its editor.
+  return isUnchanged(op) || pages.has(op.opId) ? undefined : { offer: true };
+}
+
+function rerunEnd({ outcome }: OperationEnd, following: Following | undefined): RerunEnd {
+  if (outcome!.accepted) return { outcome: 'accepted' };
+  if (following?.offer) return { outcome: 'later' };
+  const answer = outcome!.answer as RerunRefusal;
+  return 'outcome' in answer && answer.outcome === 'filesChanged' ? { outcome: 'filesChanged', plan: answer.plan } : { outcome: 'refused' };
+}
+
+const isRerun = ({ method }: Operation): boolean => method === 'tasks.rerun';
+
 const followUp: OperationHandler = {
-  step: messageStep({ sendFiles, ask: askToSend }),
+  step: messageStep({ sendFiles, ask: (op, round) => (isRerun(op) ? askToRunAgain : askToSend)(op, round) }),
   async settle(end): Promise<Following | undefined> {
     const { op, outcome, isNew } = end;
     if (await deletedHere(op)) return undefined;
+    if (isRerun(op)) return settleRerun(end);
     if (outcome!.accepted) return received(op, end);
     const answer = outcome!.answer as Refusal;
     if (isNew && answer.code === RpcErrorCode.notFound) notice('error', refusalText(answer));
     return { offer: true };
   },
-  closed: closedMessage,
+  closed(end, following) {
+    closedMessage(end, following);
+    if (isRerun(end.op)) tellPage(end.op.opId, rerunEnd(end, following));
+  },
 };
 
 /**
@@ -225,15 +309,18 @@ export async function settleReturn(end: OperationEnd): Promise<Following | undef
   if (await deletedHere(target!)) return undefined;
   // The delete behind it never reaches a server this computer has left, so the conversation stays with its message.
   if (op.then === 'dropLocal' && !left) return undefined;
-  if ((outcome?.answer as { input?: string } | undefined)?.input !== 'committed') return { offer: true };
+  const unchanged = isUnchanged(target!);
+  if ((outcome?.answer as { input?: string } | undefined)?.input !== 'committed') return unchanged ? undefined : { offer: true };
   if (isNew && !outcome?.now?.deleted) notice('info', getI18n().cloud.messageReceived);
-  return received(target!, end);
+  const kept = await received(target!, end);
+  return kept?.offer && unchanged ? undefined : kept;
 }
 
 /** A message the person waited for goes into the message field, when nothing is there. */
 export async function closedReturn(end: OperationEnd, following: Following | undefined): Promise<void> {
   const { op, target } = end;
   closedMessage(end, following);
+  if (target) tellPage(target.opId, { outcome: 'later' });
   if (!returning.delete(op.opId) || !following?.offer) return;
   const { opId, local } = target ?? op;
   if (composerIsEmpty(local!.conversationId)) await editOffer(local!.conversationId, opId);

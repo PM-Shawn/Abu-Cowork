@@ -39,7 +39,7 @@ import { useI18n, format } from '@/i18n';
 import zhCN from '@/i18n/locales/zh-CN';
 import enUS from '@/i18n/locales/en-US';
 import { MessageErrorBoundary } from '@/components/common/ErrorBoundary';
-import { useCanRedoConversation, useRedoTurn } from './redoTurn';
+import { useCanRedoConversation, useRedoTurn, useRunsHere } from './redoTurn';
 import { retryTurn } from './retryTurn';
 import { useTaskExecutionStore } from '@/stores/taskExecutionStore';
 import { useBatchProgressStore } from '@/stores/batchProgressStore';
@@ -590,7 +590,9 @@ export default function MessageGroup({ conversationId, messages, failure, readOn
   const imageEditId = userMsg && localImageEdit(userMsg)?.id;
   const hasImageJob = useMediaJobStore((s) => imageEditId !== undefined && s.records[imageEditId] !== undefined);
   const activeConv = useActiveConversation();
-  const writable = useCanRedoConversation(conversationId);
+  const redoable = useCanRedoConversation(conversationId);
+  const runsHere = useRunsHere(conversationId);
+  const canRedo = redoable && (runsHere || !userMsg?.imageEditRequest);
   const activeConversationId = activeConv?.id ?? null;
   const teamLeader = useConversationTeamLeader(conversationId);
   const agentStatus = useChatStore((s) => getConversationAgentState(s.agentStates, activeConversationId).status);
@@ -1297,7 +1299,7 @@ export default function MessageGroup({ conversationId, messages, failure, readOn
           .filter((tc) => tc.name === TOOL_NAMES.ASK_USER_QUESTION && tc.userQuestionAnswers)
       : [];
     // The retry is a redo of the turn: like the other redo entries it waits until the conversation is at rest.
-    const onRetry = !readOnly && writable && seg.isLastGroup && hasError && !isStreaming && activeConv?.status !== 'running' ? handleRetry : undefined;
+    const onRetry = !readOnly && canRedo && seg.isLastGroup && hasError && !isStreaming && activeConv?.status !== 'running' ? handleRetry : undefined;
 
     return (
       <div key={`steps-${segIdx}`}>

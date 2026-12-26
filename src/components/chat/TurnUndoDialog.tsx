@@ -4,14 +4,15 @@ import { Dialog } from '@/components/ds/dialog';
 import { format, useI18n } from '@/i18n';
 import type { TranslationDict } from '@/i18n/types';
 import type {
-  TurnUndoAction,
+  PlannedFile,
   TurnUndoDirection,
   TurnUndoPlan,
   TurnUndoSkipReason,
 } from '@/core/session/turnUndo';
 
 // eslint-disable-next-line react-refresh/only-export-components
-export function actionLabel(t: TranslationDict, direction: TurnUndoDirection, action: TurnUndoAction): string {
+export function actionLabel(t: TranslationDict, direction: TurnUndoDirection, action: PlannedFile['action']): string {
+  if (action === 'delete') return t.chat.undoActionDelete;
   if (direction === 'undo') {
     if (action === 'trash') return t.chat.undoActionTrash;
     if (action === 'put-back') return t.chat.undoActionPutBack;

@@ -397,6 +397,7 @@ export interface TranslationDict {
     /** What undoing does to one file: a modified, a created and a deleted one. */
     undoActionWriteBefore: string;
     undoActionTrash: string;
+    undoActionDelete: string;
     undoActionPutBack: string;
     /** Heading of the files undoing leaves as they are. */
     undoWontRestore: string;
@@ -5020,6 +5021,9 @@ export interface TranslationDict {
     editAndSend: string;
     messageReceived: string;
     messageStateChanged: string;
+    rerunChanged: string;
+    rerunFilesChanged: string;
+    rerunFilesGone: string;
     taskLeftCloud: string;
     stoppedRunHadEnded: string;
     moveUnsentMessages: string;

@@ -127,7 +127,8 @@ describe('the plan of running again from a message', () => {
     await expect(plan()).resolves.toEqual({
       version: { seq: 4, contentRevision: expect.any(Number) }, laterTurns: 1, wontRestore: [],
       willRestore: [
-        { path: 'gone.md', target: file('kept words') }, { path: 'made/new.md', target: { kind: 'absent' } }, { path: 'report.md', target: file('first') },
+        { path: 'gone.md', exists: false, target: file('kept words') }, { path: 'made/new.md', exists: true, target: { kind: 'absent' } },
+        { path: 'report.md', exists: true, target: file('first') },
       ],
     });
     await expect(plan('m3')).resolves.toMatchObject({

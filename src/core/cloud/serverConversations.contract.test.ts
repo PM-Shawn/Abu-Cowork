@@ -1,7 +1,8 @@
 // @vitest-environment happy-dom
 import { methods } from '@abu/protocol';
-import { beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { useChatStore } from '@/stores/chatStore';
+import { recordlessShell } from '@/test/uploadRecordAnswers';
 import listed from '../../../protocol/fixtures/v1/conversations.list.response.json';
 import page from '../../../protocol/fixtures/v1/conversations.read.response.json';
 import { readTranscript } from './serverTranscript';
@@ -42,8 +43,11 @@ vi.mock('@/core/sidecar/sidecarManager', () => ({ request: vi.fn() }));
 beforeEach(() => {
   localStorage.clear();
   env.index = {};
+  vi.stubGlobal('__ABU_SHELL__', recordlessShell());
   useChatStore.setState({ conversationIndex: {} });
 });
+
+afterEach(() => { vi.unstubAllGlobals(); });
 
 it('shows the conversation the v1 list names as the server\'s own, and reads it again only once its revision changed', async () => {
   let result = methods['conversations.list'].result.parse(listed.result);

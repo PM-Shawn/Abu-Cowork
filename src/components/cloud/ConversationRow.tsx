@@ -18,7 +18,7 @@ import { cloudConnection } from '@/core/cloud/connection';
 import { resolveText } from '@/core/app/appBinding';
 import { getPlatformShortLabel } from '@/core/im/platformLabels';
 import type { ConversationMeta } from '@/core/session/conversationWriter';
-import { useCloudConversationId, useConversationPlace } from '@/hooks/useConversationMove';
+import { useCloudConversationId, useConversationDeletion, useConversationPlace } from '@/hooks/useConversationMove';
 import { appBindingShown } from '@/stores/appStore';
 import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore, type CloudConversationState } from '@/stores/cloudTaskStore';
@@ -31,6 +31,8 @@ function useRowStatus(id: string, cloudId: string | undefined) {
   const unread = useCloudTaskStore(s => cloudId && s.runHistory[cloudId]?.unread);
   const running = useChatStore(s => s.conversations[id]?.status === 'running');
   const local = useChatStore(s => s.unreadResults[id]);
+  const deleting = useConversationDeletion(id) !== undefined;
+  if (deleting) return { tone: 'neutral', label: cloud.deletingConversation } as const;
   if (task?.status === 'waiting') {
     const label = cloudRunStatusLabel(cloud, task.status, task.waitingFor, task.pendingDetail);
     if (label) return { tone: 'warning', label } as const;

@@ -4,7 +4,7 @@ import { format, useI18n } from '@/i18n';
 import { useConfirm } from '@/components/ds/confirm-context';
 import { cloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
 import { moveFailureText } from '@/core/cloud/moveFailureText';
-import { cloudConversationOf, conversationPlace, type ConversationPlace } from '@/core/cloud/conversationPlace';
+import { cloudConversationOf, conversationPlace, serverIdOf, type ConversationPlace } from '@/core/cloud/conversationPlace';
 import { useHandoffStore, type HandoffState } from '@/core/cloud/handoffStore';
 import { useChatStore } from '@/stores/chatStore';
 import { linkedCloudId, useCloudTaskStore, type CloudConversationState } from '@/stores/cloudTaskStore';
@@ -18,7 +18,7 @@ export function useConversationPlace(id: string | null): ConversationPlace | nul
     phase: s.conversations[id], moveBack: s.moveBacks[id], handOver: s.handOvers[id], sent: s.sent[id], named: s.serverConversations[id],
   } : null)));
   const cloudTasks = useCloudTaskStore(useShallow((s) => (id ? {
-    link: s.links[id], send: s.sends[id], uploadRequest: s.uploadRequests[id], listed: s.conversations,
+    link: s.links[id], send: s.sends[id], uploadRequest: s.uploadRequests[id], listed: s.conversations, copies: s.copies, deletions: s.deletions,
   } : null)));
   if (!id || !handoff || !cloudTasks) return null;
   const only = <T>(value: T | undefined): Record<string, T> => (value === undefined ? {} : { [id]: value });
@@ -29,7 +29,10 @@ export function useConversationPlace(id: string | null): ConversationPlace | nul
       conversations: only(handoff.phase), moveBacks: only(handoff.moveBack), handOvers: only(handoff.handOver),
       sent: only(handoff.sent), serverConversations: only(handoff.named),
     },
-    cloudTasks: { links: only(cloudTasks.link), sends: only(cloudTasks.send), uploadRequests: only(cloudTasks.uploadRequest), conversations: cloudTasks.listed },
+    cloudTasks: {
+      links: only(cloudTasks.link), sends: only(cloudTasks.send), uploadRequests: only(cloudTasks.uploadRequest),
+      conversations: cloudTasks.listed, copies: cloudTasks.copies, deletions: cloudTasks.deletions,
+    },
   });
 }
 
@@ -126,13 +129,34 @@ export function useOtherComputerConversations(): CloudConversationState[] {
   }, [snapshot, links, listed, listedUnder, handoff, index]);
 }
 
+/** The id the paired server knows the conversation `id` by, wherever it is. */
+function useServerId(id: string): string {
+  const { server } = useSyncExternalStore(cloudConnection.subscribe, cloudConnection.getSnapshot);
+  const link = useCloudTaskStore((s) => s.links[id]);
+  const named = useHandoffStore((s) => s.serverConversations[id]);
+  return serverIdOf(id, server?.serverId, { serverConversations: named ? { [id]: named } : {} }, { links: link ? { [id]: link } : {} });
+}
+
+/** What the server last said of the conversation `id` with its copy. */
+export function useServerCopy(id: string) {
+  const cloudId = useServerId(id);
+  return useCloudTaskStore((s) => s.copies[cloudId]);
+}
+
+/** The delete of the conversation `id` that is on record. */
+export function useConversationDeletion(id: string) {
+  const cloudId = useServerId(id);
+  const deletion = useCloudTaskStore((s) => s.deletions[cloudId]);
+  return useMemo(() => deletion && { ...deletion, cloudId }, [deletion, cloudId]);
+}
+
 /** The server's state of the conversation `id` while it is in the cloud: its run, queue place and wait. */
 export function useCloudConversationState(id: string | null | undefined): CloudConversationState | undefined {
   const cloudId = useCloudConversationId(id);
   return useCloudTaskStore((s) => (cloudId ? s.conversations[cloudId] : undefined));
 }
 
-/** 「交给云端继续」, 「移回这台电脑」 and the cancel of a move that waits for the step in progress. */
+/** 「交给云端继续」, 「移回这台电脑」, 「取回到这台电脑」 and the cancel of a move that waits for the step in progress. */
 export function useConversationMoves() {
   const { t } = useI18n();
   const confirm = useConfirm();
@@ -170,6 +194,14 @@ export function useConversationMoves() {
           await moveBackToThisComputer(id);
         } catch (error) {
           addToast({ type: 'error', title: t.cloud.moveToDevice, message: failureText(error) });
+        }
+      },
+      takeBack: async (id: string) => {
+        const { takeBackToThisComputer } = await import('@/core/cloud/moveBack');
+        try {
+          await takeBackToThisComputer(id);
+        } catch (error) {
+          addToast({ type: 'error', title: t.cloud.takeBackToDevice, message: failureText(error) });
         }
       },
       cancel: async (id: string, move: 'toCloud' | 'toDevice') => {

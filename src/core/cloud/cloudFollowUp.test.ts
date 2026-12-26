@@ -360,7 +360,7 @@ describe('a conversation in the cloud', () => {
       await during(sendFollowUp({ ...again, replaces: offered.opId }));
       await becomes('accepted');
       expect(shown()[0].messageId).toBe(again.messageId);
-      expect(desk.act('operations.offers')).toEqual([]);
+      expect(desk.act('operations.offers')).toMatchObject([{ messageId: again.messageId, accepted: { conversationId: 'cloud-notes' } }]);
       await expect(sendFollowUp({ ...message('And the April ones'), replaces: offered.opId })).rejects.toThrow('decided about already');
     });
 

@@ -21,7 +21,7 @@ import type { DataLine } from './dataLine';
 import { operationHandlers } from './operationHandlers';
 import { OperationRound, releaseUpload, type OperationEnd, type OperationHandler, type OperationHandlers } from './operationRounds';
 import type { LocalTask, Operation } from './operations';
-import { revokeFor } from './sendRecords';
+import { revokeFor } from './endingRequests';
 
 vi.mock('@/core/agent/agentLoopRunner', () => ({ findHandoffRunSessions: () => [], runAgentLoopDispatched: vi.fn() }));
 

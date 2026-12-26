@@ -8,7 +8,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { expect, test } from '@playwright/test';
 import type { ElectronApplication, Page } from 'playwright';
-import { closeAbuElectron, configureLocalMockProvider, createElectronDataRoot, removeElectronDataRoot, type ElectronDataRoot } from '../electronHelpers';
+import {
+  closeAbuElectron, configureLocalMockProvider, createElectronDataRoot, pressWhenSettled, removeElectronDataRoot, type ElectronDataRoot,
+} from '../electronHelpers';
 import { startOpenAiMock, type OpenAiMock } from '../openAiMock';
 import {
   answerOpenDialog,
@@ -307,6 +309,37 @@ test.describe('S7 交给云端继续', () => {
     await expect(next.locator('[data-chat-composer]')).toHaveValue('再看一遍附表');
     await expect(next.locator('[data-chat-input-area]').getByText('附表.pdf', { exact: true })).toBeVisible();
     await expect(waiting).toHaveCount(0);
+  });
+
+  test('S7 Given a move back that waits for a step, When the conversation is deleted, Then the step stops and nothing of it arrives here', async () => {
+    const page = await pairedDesktop(cloudTaskModel(SCRIPTS).map(answer => request => {
+      const plan = answer(request);
+      return plan.kind === 'complete' && plan.responseText === '总结补好了。' ? { kind: 'hold-open', partialText: '正在补总结' } : plan;
+    }));
+    await sendMessage(page, '整理这周的周报');
+    await expect(page.getByRole('main').getByText('周报的提纲列好了。')).toBeVisible({ timeout: TASK_TIMEOUT });
+    await page.getByRole('button', { name: '这台电脑', exact: true }).click();
+    await page.getByRole('menuitem', { name: '交给云端继续' }).click();
+    await expect(page.getByTestId('conversation-location-badge')).toHaveText('云端', { timeout: TASK_TIMEOUT });
+    await sendMessage(page, '再补一段总结');
+    await expect(page.getByRole('main').getByText('正在补总结')).toBeVisible({ timeout: TASK_TIMEOUT });
+    await page.getByRole('button', { name: '云端', exact: true }).click();
+    await page.getByRole('menuitem', { name: '移回这台电脑' }).click();
+    await expect(page.getByTestId('handoff-waiting')).toContainText('做完这一步后移回这台电脑');
+
+    const showSidebar = page.getByRole('button', { name: /^显示侧栏/ });
+    if (await showSidebar.isVisible()) await showSidebar.click();
+    const row = page.locator('[data-conversation-row]').filter({ hasText: '整理这周的周报' });
+    await row.first().hover();
+    await row.first().getByRole('button', { name: '更多操作' }).click();
+    await page.getByRole('menuitem', { name: '删除对话' }).click();
+    await pressWhenSettled(page.getByRole('alertdialog', { name: '删除这个对话？' }).getByRole('button', { name: '删除', exact: true }));
+
+    await expect(row).toHaveCount(0, { timeout: TASK_TIMEOUT });
+    expect(server!.query<{ location: string; deleted: number }>('SELECT location, deleted_at IS NOT NULL AS deleted FROM conversations'))
+      .toEqual([{ location: 'cloud', deleted: 1 }]);
+    await eventually(() => serverRuns().every(({ state }) => !['queued', 'running', 'waiting'].includes(state)), 'nothing runs on the server', TASK_TIMEOUT);
+    await expect(page.getByRole('region', { name: '通知' }).getByText(/没有移回|已将对话移回/)).toHaveCount(0);
   });
 
   test('S7 Given a conversation of this computer handed to the cloud, When a message is sent, Then it runs on the server and shows once, and after 移回这台电脑 the next message runs here', async () => {

@@ -12,7 +12,9 @@ import { invokeCloud } from './bridge';
 import { readMessages, watchAccepted } from './cloudFollowUp';
 import { sendFailure } from './cloudTaskRuntime';
 import { cloudConnection } from './connection';
+import { entryHere, showDeletions } from './conversationDeletion';
 import { lineOf, sameLine, type DataLine } from './dataLine';
+import { revokeFor } from './endingRequests';
 import { editOffer, readEdits, watchEdits } from './messageEdits';
 import { showMovesBack } from './moveBack';
 import { showHandOvers } from './moveToCloud';
@@ -20,7 +22,7 @@ import { deletedHere } from './operationHandlers';
 import { currentRound, refreshOperations, watchOperations } from './operationRounds';
 import { isTaskOffer, revokeOf, wasSent,type LocalOffer, type LocalTask, type NewOperation, type Operation } from './operations';
 import { endWaitToRunHere,messageOfTask, runTaskHere, startedHere, waitsToRunHere, waitToRunHere } from './runHere';
-import { connectionIsBack, endWaits, failureOf, goOn, reaches, recordOf, revokeFor, takeBack, waitAnew } from './sendRecords';
+import { connectionIsBack, endWaits, failureOf, goOn, reaches, recordOf, takeBack, waitAnew } from './sendRecords';
 import { uploadBytes, type CloudTaskRequest, type UploadRecord } from './uploadRecords';
 
 /** The first message of a conversation, and what the cloud runs it with. */
@@ -243,8 +245,12 @@ async function stands({ messageId, task }: LocalOffer): Promise<boolean> {
   return last?.id === messageId && last.runId === undefined;
 }
 
-/** The conversations here that a record or an offer belongs to. */
-const recorded = new Set<string>();
+/** Drops what the main process keeps of messages whose conversation was deleted here before the application closed. */
+async function forgetDeleted(): Promise<void> {
+  for (const id of await invokeCloud<string[]>('inputs.owners')) {
+    if (await entryHere(id) === undefined) await invokeCloud('operations.forget', { localConversationId: id });
+  }
+}
 
 /** Reads the records and offers, shows them, and takes back the tasks of conversations that were deleted here. */
 async function readSends(): Promise<void> {
@@ -252,11 +258,10 @@ async function readSends(): Promise<void> {
   const all = await invokeCloud<Operation[]>('operations.list');
   showMovesBack(all);
   showHandOvers(all);
+  showDeletions(all);
   const sends: Record<string, CloudSendState> = {};
   const dropped: Operation[] = [];
-  recorded.clear();
   for (const op of all) {
-    if (op.local) recorded.add(op.local.conversationId);
     if (op.kind !== 'createTask') continue;
     const revoke = revokeOf(all, op);
     if (await deletedHere(op.local!)) {
@@ -270,10 +275,11 @@ async function readSends(): Promise<void> {
   const offers: Record<string, LocalOffer> = {};
   const offered = await invokeCloud<LocalOffer[]>('operations.offers');
   for (const offer of offered) {
-    recorded.add(offer.task.conversationId);
     // `readMessages` shows the others.
     if (!isTaskOffer(offer)) continue;
-    if (await stands(offer)) offers[offer.task.conversationId] = offer;
+    // The conversation shows a task the server took; nothing is asked about it.
+    if (offer.accepted && !await deletedHere(offer.task)) continue;
+    if (!offer.accepted && await stands(offer)) offers[offer.task.conversationId] = offer;
     else await invokeCloud('operations.closeOffer', { opId: offer.opId });
   }
   useCloudTaskStore.getState().setTaskRecords(sends, offers);
@@ -316,13 +322,18 @@ export function watchSends(): { ready: Promise<void>; stop: () => void } {
     cloudConnection.subscribe(changed),
     useChatStore.subscribe((state, previous) => {
       if (state.conversationIndex === previous.conversationIndex) return;
-      const deleted = [...recorded].filter(id => previous.conversationIndex[id] && !state.conversationIndex[id]);
+      const deleted = Object.keys(previous.conversationIndex).filter(id => !state.conversationIndex[id]);
       // The record on disk is asked as well (`entryHere`), and the deletion takes its entry out later.
-      if (deleted.length > 0) void Promise.all(deleted.map(removeIndexEntry)).then(changed);
+      if (deleted.length > 0) {
+        void Promise.all(deleted.map(async id => {
+          await removeIndexEntry(id);
+          await invokeCloud('operations.forget', { localConversationId: id });
+        })).then(changed);
+      }
     }),
   ];
   return {
-    ready: read(),
+    ready: Promise.all([read(), forgetDeleted()]).then(() => {}),
     stop: () => {
       over = true;
       endWaits();

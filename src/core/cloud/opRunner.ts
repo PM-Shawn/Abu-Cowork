@@ -77,11 +77,6 @@ export async function transferredInputs(localConversationId: string, messageIds:
   return new Map(rows.map(row => [row.record.messageId, row]));
 }
 
-export async function acknowledgeInstalled(localConversationId: string, origin: CloudInputOrigin, installed: string[]) {
-  if (!installed.length) return;
-  await invokeCloud('inputs.save', { ...origin, localConversationId, inputs: [], installed });
-}
-
 export async function decideQueuedInput(localConversationId: string, item: QueuedInput, decision: 'drop' | 'send') {
   if (!getQueuedInputs(localConversationId).includes(item)) return;
   if (item.cloudOrigin && !await invokeCloud<boolean>('inputs.decide', {

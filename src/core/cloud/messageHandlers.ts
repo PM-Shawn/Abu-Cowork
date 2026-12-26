@@ -16,6 +16,7 @@ import { cloudConnection } from './connection';
 import { entryHere } from './conversationDeletion';
 import { messageStep, sendToCloudFolder, sendUpload } from './createTask';
 import { sameLine, type DataLine } from './dataLine';
+import { checkInstalled } from './installedMessages';
 import { composerIsEmpty, editOffer } from './messageEdits';
 import type { Following, OperationEnd, OperationHandler, OperationHandlers, OperationRound } from './operationRounds';
 import { messageOf, requestParams, type Operation } from './operations';
@@ -51,13 +52,25 @@ export function cloudMessage(op: Operation, state: CloudMessage['state']): Cloud
   return { opId: op.opId, messageId: messageOf(op)!, origin: { line: op.line, conversationId: op.subject }, task: op.local!, state };
 }
 
-/** The server has the message: the conversation shows it until its own copy does. */
-async function received(op: Operation, { outcome }: OperationEnd): Promise<undefined> {
-  const task = op.local!;
-  if (outcome?.now?.writer === 'cloud' && !outcome.now.deleted) {
-    useCloudTaskStore.getState().acceptMessage(task.conversationId, cloudMessage(op, 'accepted'));
-  }
-  if (task.imageEdit) await discardCloudImageEdit(task.conversationId, String(task.imageEdit.id));
+/**
+ * What this computer keeps of a message the server took: it stays until the copy of the
+ * conversation has it, and goes back to the person when the conversation was deleted.
+ */
+export function keptAs({ outcome }: OperationEnd): Following | undefined {
+  if (outcome?.now?.deleted) return { offer: true };
+  return outcome?.now?.writer === 'cloud' ? { accepted: true } : undefined;
+}
+
+async function received(op: Operation, end: OperationEnd): Promise<Following | undefined> {
+  const kept = keptAs(end);
+  const { conversationId, imageEdit } = op.local!;
+  if (!kept && imageEdit) await discardCloudImageEdit(conversationId, String(imageEdit.id));
+  return kept;
+}
+
+/** The copy here may have been written with the message before the main process began to keep it. */
+export function closedMessage({ op, target }: OperationEnd, following: Following | undefined): void {
+  if (following?.accepted) void checkInstalled((target ?? op).local!.conversationId);
 }
 
 type Refusal = { code: number; message: string };
@@ -102,6 +115,7 @@ const followUp: OperationHandler = {
     if (isNew && answer.code === RpcErrorCode.notFound) notice('error', refusalText(answer));
     return { offer: true };
   },
+  closed: closedMessage,
 };
 
 /**
@@ -141,6 +155,7 @@ const setGoal: OperationHandler = {
     if (isNew) notice('success', format(getI18n().chat.goal.created, { objective: op.local!.goalObjective! }));
     return received(op, end);
   },
+  closed: closedMessage,
 };
 
 const pause: OperationHandler = {
@@ -208,12 +223,14 @@ export async function settleReturn(end: OperationEnd): Promise<Following | undef
   const { op, target, outcome, isNew } = end;
   if (op.then === 'dropLocal' || await deletedHere(target!)) return undefined;
   if ((outcome?.answer as { input?: string } | undefined)?.input !== 'committed') return { offer: true };
-  if (isNew) notice('info', getI18n().cloud.messageReceived);
+  if (isNew && !outcome?.now?.deleted) notice('info', getI18n().cloud.messageReceived);
   return received(target!, end);
 }
 
 /** A message the person waited for goes into the message field, when nothing is there. */
-export async function closedReturn({ op, target }: OperationEnd, following: Following | undefined): Promise<void> {
+export async function closedReturn(end: OperationEnd, following: Following | undefined): Promise<void> {
+  const { op, target } = end;
+  closedMessage(end, following);
   if (!returning.delete(op.opId) || !following?.offer) return;
   const { opId, local } = target ?? op;
   if (composerIsEmpty(local!.conversationId)) await editOffer(local!.conversationId, opId);

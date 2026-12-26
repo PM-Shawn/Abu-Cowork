@@ -53,7 +53,11 @@ describe('a computer that is removed', () => {
     moves.stopQueue();
     const { requestId, packet } = await moves.moveTo(office);
     await moves.confirm(office, requestId, packet.inputs!.records.filter(({ messageId }) => messageId === 'confirmed'));
+    // What the other computers read when they hear of the change.
+    const heard: unknown[] = [];
+    f.events.listen(({ type, conversationId }) => { if (type === 'conversation.mirrorChanged') heard.push({ conversationId, epoch: conversation().location_epoch }); });
     remove(office);
+    expect(heard).toEqual([{ conversationId: ID, epoch: null }]);
     expect(conversation()).toMatchObject({ location: 'device', location_epoch: null });
     expect(rowOf('unconfirmed')).toEqual({ state: 'waiting', fact: 'mayHaveRun', holder: null });
     expect(rowOf('confirmed')).toMatchObject({ state: 'handed' });

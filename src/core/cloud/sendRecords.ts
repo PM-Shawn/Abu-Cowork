@@ -7,9 +7,10 @@ import type { CloudSendFailure } from '@/stores/cloudTaskStore';
 import { invokeCloud } from './bridge';
 import { sendFailure } from './cloudTaskRuntime';
 import { lineOf, sameLine, type DataLine } from './dataLine';
+import { revokeFor } from './endingRequests';
 import { operationHandlers } from './operationHandlers';
 import { closeUnsent, currentRound, operationsChanged, refreshOperations } from './operationRounds';
-import { messageOf, revokeOf, SOURCE_KINDS, wasSent, type NewOperation, type Operation } from './operations';
+import { revokeOf, wasSent, type NewOperation, type Operation } from './operations';
 
 /** How long the connection may be away before a send says so, and how long the server may take to give a message back. */
 export const AWAY_MS = 2_000;
@@ -21,14 +22,6 @@ export const reaches = (line: DataLine): boolean => {
   const current = lineOf(snapshot);
   return snapshot.status === 'connected' && current !== null && sameLine(current, line);
 };
-
-export const revokeFor = (op: Operation, mode: 'ifNotCommitted' | 'always', then: NonNullable<NewOperation['then']>): NewOperation => ({
-  opId: crypto.randomUUID(), kind: 'revoke', line: op.line, method: 'inputs.revoke', targetOpId: op.opId, then,
-  params: {
-    conversationId: op.subject, messageId: messageOf(op)!, sourceKind: SOURCE_KINDS[op.kind]!, sourceRequestId: op.params.clientRequestId,
-    mode, clientRequestId: crypto.randomUUID(),
-  },
-});
 
 /** Asks the server to give the message back; the answer decides what becomes of it. */
 export async function takeBack(op: Operation, mode: 'ifNotCommitted' | 'always', then: NonNullable<NewOperation['then']>): Promise<string> {

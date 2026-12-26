@@ -4,8 +4,8 @@ import { MenuItem } from '@/components/ds/menu';
 import { useConversationMoves, useConversationPlace } from '@/hooks/useConversationMove';
 
 /**
- * The conversation menu's 「交给云端继续」 or 「移回这台电脑」 (PRD S7), while a server is connected.
- * A move that waits for the step in progress shows as such, with 取消. What an item chooses is
+ * The conversation menu's 「交给云端继续」 or 「移回这台电脑」 (PRD S7), while a server is connected;
+ * 「取回到这台电脑」 for a conversation that nobody writes. A move that waits for the step in progress shows as such, with 取消. What an item chooses is
  * handed to `onChoose`, which runs it once the menu has gone: 交给云端继续 may ask a question.
  */
 export default function ConversationMoveMenuItems({ conversationId, onChoose }: {
@@ -35,9 +35,9 @@ export default function ConversationMoveMenuItems({ conversationId, onChoose }: 
       icon={move === 'toCloud' ? AppIcons.cloud : AppIcons.monitor}
       disabled={!place.moveAvailable}
       title={place.moveAvailable ? undefined : place.uploading ? t.cloud.uploading : t.cloudRun.localDispatchUnavailable}
-      onSelect={() => onChoose(() => { void (move === 'toCloud' ? moves.toCloud(conversationId) : moves.toDevice(conversationId)); })}
+      onSelect={() => onChoose(() => { void moves[move](conversationId); })}
     >
-      {move === 'toCloud' ? t.cloud.moveToCloud : t.cloud.moveToDevice}
+      {move === 'toCloud' ? t.cloud.moveToCloud : move === 'toDevice' ? t.cloud.moveToDevice : t.cloud.takeBackToDevice}
     </MenuItem>
   );
 }

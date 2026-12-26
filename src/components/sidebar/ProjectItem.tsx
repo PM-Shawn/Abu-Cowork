@@ -13,6 +13,7 @@ import { Menu, MenuItem, MenuSeparator } from '@/components/ds/menu';
 import { NavItem } from '@/components/ds/nav-item';
 import ConversationRow from '@/components/cloud/ConversationRow';
 import ConversationMoveMenuItems from '@/components/cloud/ConversationMoveMenuItems';
+import DeleteConversationMenuItem from '@/components/cloud/DeleteConversationMenuItem';
 import { RowMenus } from './RowMenus';
 import { conversationRowElement, useConversationRowFocus } from './conversationRowFocus';
 import { useDeleteConversation } from './useDeleteConversation';
@@ -220,9 +221,7 @@ export default function ProjectItem({ project, conversations, waitingIds, expand
       </MenuItem>
       <ConversationMoveMenuItems conversationId={convId} onChoose={(run) => { afterMenuClose.current = { run, holdFocus: false }; }} />
       <MenuSeparator />
-      <MenuItem icon={AppIcons.delete} tone="danger" onSelect={() => deletion.fromMenu(convId)}>
-        {t.sidebar.deleteConversation}
-      </MenuItem>
+      <DeleteConversationMenuItem conversationId={convId} onSelect={() => deletion.fromMenu(convId)} />
     </>
   );
 

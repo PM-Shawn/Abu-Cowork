@@ -38,7 +38,11 @@ export const pendingRequests = {
     z.strictObject({}), z.strictObject({ localConversationId: id, messageIds: z.array(id) }),
     // The messages of a move the server has not heard about, those that ended here among them.
     location.extend({ handoffId: id }),
+    // The messages of one conversation that the server has and its copy here does not show yet.
+    z.strictObject({ localConversationId: id }),
   ]),
+  /** The conversations of this computer that messages are kept for. */
+  'inputs.owners': z.strictObject({}),
   /**
    * The messages that came with a conversation from the cloud, in their order. `saved` are the
    * messages its files hold. `check` only compares them with what this computer has.

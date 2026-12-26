@@ -38,6 +38,7 @@ import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { readTextFile } from '@tauri-apps/plugin-fs';
 import ShareExportDialog from '@/components/share/ShareExportDialog';
 import ConversationMoveMenuItems from '@/components/cloud/ConversationMoveMenuItems';
+import DeleteConversationMenuItem from '@/components/cloud/DeleteConversationMenuItem';
 import { RowMenus } from './RowMenus';
 import { conversationRowElement, useConversationRowFocus } from './conversationRowFocus';
 import { useDeleteConversation } from './useDeleteConversation';
@@ -311,18 +312,16 @@ export default function Sidebar({ windowsWorkspaceHeader = false }: SidebarProps
             {t.project.removeFromProject}
           </MenuItem>
         )}
-        {!waiting && convMeta && <ConversationMoveMenuItems conversationId={convId} onChoose={(run) => { moveAfterClose.current = run; }} />}
+        {!waiting && <ConversationMoveMenuItems conversationId={convId} onChoose={(run) => { moveAfterClose.current = run; }} />}
         <MenuSeparator />
-        <MenuItem icon={AppIcons.delete} tone="danger" disabled={!!reason} title={reason} onSelect={() => {
+        <DeleteConversationMenuItem conversationId={convId} disabledReason={reason} onSelect={() => {
           if (convMeta) {
             deletion.fromMenu(convId, waiting ? id => id === cloudId && cloudConnection.getSnapshot().server?.serverId === serverId : undefined);
           } else if (mirror?.location === 'cloud') {
             const focusAfterDelete = rowFocus.capture(convId);
             serverDeleteAfterClose.current = () => { void askServerDelete(mirror.id, currentMirror, focusAfterDelete); };
           }
-        }}>
-          {t.sidebar.deleteConversation}
-        </MenuItem>
+        }} />
       </>
     );
   };

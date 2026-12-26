@@ -6,7 +6,7 @@
  * process loads this file directly.
  */
 import { z } from 'zod';
-import { conversationNow, handoffPayload, inputRecord, methods, teamDefinition } from '../../../protocol/src/index.ts';
+import { conversationNow, handoffPayload, inputRecord, methods, teamDefinition, type InputRecord } from '../../../protocol/src/index.ts';
 
 const id = z.string().min(1);
 const uint = z.int().nonnegative();
@@ -25,6 +25,8 @@ export type OperationEvent =
 type Change = readonly [event: OperationEvent, from: OperationState, to: OperationState];
 
 const ASK: Change[] = [['ask', 'prepared', 'asked'], ['ask', 'asked', 'asked'], ['conclude', 'asked', 'concluded']];
+/** This computer is connected to other server data: no answer comes any more. */
+const ASK_OR_LEAVE: Change[] = [...ASK, ['lineLeft', 'prepared', 'concluded'], ['lineLeft', 'asked', 'concluded']];
 const UPLOAD: Change[] = [
   ['publish', 'prepared', 'uploading'], ['publish', 'uploading', 'uploading'],
   ['uploadDone', 'uploading', 'prepared'], ['uploadBlocked', 'uploading', 'blocked'], ['retryUpload', 'blocked', 'prepared'],
@@ -74,10 +76,11 @@ export const OPERATION_KINDS = {
       ['filesInstalled', 'concluded', 'concluded'], ['filesInstalled', 'completing', 'completing'],
     ],
   },
-  reclaim: { methods: ['handoff.reclaim'], required: ['version'], changes: ASK },
-  deleteConversation: { methods: ['conversations.delete'], required: ['expectNow'], changes: ASK },
-  revoke: { methods: ['inputs.revoke', 'handoff.toCloud.revoke', 'handoff.toDevice.revoke'], required: [],
-    changes: [...ASK, ['lineLeft', 'prepared', 'concluded'], ['lineLeft', 'asked', 'concluded']] },
+  reclaim: {
+    methods: ['handoff.reclaim'], required: ['version'], changes: [...ASK_OR_LEAVE, ['filesInstalled', 'concluded', 'concluded']],
+  },
+  deleteConversation: { methods: ['conversations.delete'], required: ['expectNow'], changes: ASK_OR_LEAVE },
+  revoke: { methods: ['inputs.revoke', 'handoff.toCloud.revoke', 'handoff.toDevice.revoke'], required: [], changes: ASK_OR_LEAVE },
   releaseUpload: { methods: ['uploads.release'], required: [], changes: ASK },
 } as const satisfies Record<string, KindRules>;
 export type OperationKind = keyof typeof OPERATION_KINDS;
@@ -123,7 +126,10 @@ export type LocalTask = z.infer<typeof localTask>;
 /** The kinds that bring a message of the person. */
 const MESSAGE_KINDS: readonly string[] = ['createTask', 'followUp', 'setGoal'];
 
-/** A message the cloud does not run: it waits here until the person decides about it. */
+/**
+ * A message the cloud does not run: it waits here until the person decides about it. With
+ * `accepted` the server has it, and it is kept until the copy on this computer has it as well.
+ */
 export const localOffer = z.strictObject({
   opId: z.uuidv4(), messageId: id, task: localTask,
   /** The conversation of the server a later message was for; the message of a new task has none. */
@@ -132,6 +138,8 @@ export const localOffer = z.strictObject({
   aside: z.literal(true).optional(),
   /** The message field of its conversation holds it now; one message of a conversation at most. */
   editing: z.literal(true).optional(),
+  /** Where the server has it, and the `seq` of the conversation in the answer that said so. */
+  accepted: z.strictObject({ line, conversationId: id, seq: uint }).optional(),
 });
 export type LocalOffer = z.infer<typeof localOffer>;
 /** Whether it is the message of a new task, which stands in its conversation. */
@@ -167,9 +175,9 @@ export const operation = z.strictObject({
     completeRequestId: z.uuidv4(), handoffId: id.optional(), packageVersion: uint.optional(),
     /** The folder the person chose for the files the cloud changed. */
     folder: id.optional(),
-    /** The conversation is this computer's again: its files are never written from the package a second time. */
-    filesInstalled: z.literal(true).optional(),
   }).optional(),
+  /** The conversation of the move is this computer's: its files are never written from the server's a second time. */
+  installed: z.literal(true).optional(),
   handOver: handOver.optional(),
   /** The record a revoke takes back. */
   targetOpId: z.uuidv4().optional(),
@@ -203,6 +211,9 @@ export const operationChange = z.discriminatedUnion('event', [
 ]);
 export type OperationChange = z.infer<typeof operationChange>;
 
+/** A message that came from the queue of a conversation, as this computer shows it. */
+const messageDraft = z.strictObject({ messageId: id, opId: z.uuidv4(), task: localTask.omit({ record: true }) });
+
 export const operationRequests = {
   'operations.list': z.strictObject({}),
   'operations.get': z.strictObject({ opId: z.uuidv4() }),
@@ -219,14 +230,32 @@ export const operationRequests = {
   /** The upload row with the files of the record; null without files, and once the record is closed. */
   'operations.files': z.strictObject({ opId: z.uuidv4() }),
   /**
-   * `offer`: the message waits here until the person decides about it. `drafts`: so do the messages
-   * of a move to the cloud whose conversation the server took and then deleted, each as shown here.
+   * `offer`: the message waits here until the person decides about it. `accepted`: the server has
+   * it, and this computer keeps it until its copy does. `drafts`: the messages of a move to the
+   * cloud whose conversation the server took and then deleted wait here too, each as shown here.
    */
   'operations.finish': step.extend({
-    open: z.array(newOperation).optional(), offer: z.boolean().optional(),
-    drafts: z.array(z.strictObject({ messageId: id, opId: z.uuidv4(), task: localTask.omit({ record: true }) })).optional(),
+    open: z.array(newOperation).optional(), offer: z.boolean().optional(), accepted: z.boolean().optional(), drafts: z.array(messageDraft).optional(),
   }),
+  /** Closes a request to delete or to take back a conversation, unless it was sent. */
+  'operations.withdraw': z.strictObject({ opId: z.uuidv4() }),
   'operations.offers': z.strictObject({}),
+  /**
+   * The copy of the conversation on this computer holds the messages `messageIds`. `held` are those
+   * the server still had waiting at `seq`. Answers with the accepted messages that are kept no
+   * longer (`over`), and whether some wait for the person now (`offered`): the server had them in
+   * other data.
+   */
+  'operations.shown': z.strictObject({
+    localConversationId: id, line, conversationId: id, messageIds: z.array(id), held: z.array(id).optional(), seq: uint.optional(),
+  }),
+  /**
+   * The conversation was deleted on the server, and the accepted messages its copy never showed
+   * wait for the person. `drafts` are those a move had taken along, each as shown here.
+   */
+  'operations.keepAside': z.strictObject({ localConversationId: id, drafts: z.array(messageDraft) }),
+  /** The conversation was deleted on this computer, with every message kept here for it. */
+  'operations.forget': z.strictObject({ localConversationId: id }),
   'operations.closeOffer': z.strictObject({ opId: z.uuidv4() }),
   /** Keeps a message the person has not sent. */
   'operations.keepOffer': z.strictObject({ offer: localOffer.extend({ aside: z.literal(true) }).omit({ editing: true }) }),
@@ -444,7 +473,7 @@ export function changedOperation(op: Operation, change: OperationChange): Operat
     case 'uploadBlocked': return movedOn(op, change.event, { problem: change.problem });
     case 'retryUpload': return movedOn(op, change.event, { problem: undefined });
     case 'folderChosen': return movedOn(op, change.event, { moveBack: { ...op.moveBack!, folder: change.folder } });
-    case 'filesInstalled': return movedOn(op, change.event, { moveBack: { ...op.moveBack!, filesInstalled: true } });
+    case 'filesInstalled': return movedOn(op, change.event, { installed: true });
     case 'lineLeft': return movedOn(op, change.event, { outcome: { accepted: false, answer: {} } });
     case 'conclude': {
       const { now } = change.outcome;
@@ -526,6 +555,43 @@ export function taskIsThere(op: Operation, revoke: Operation | undefined): boole
   if (!revoke) return true;
   const answer = said.answer as { input?: string; conversation?: string };
   return answer.input === 'committed' && answer.conversation === 'kept';
+}
+
+/** Whether the server has the message `op` brings, as its answer or that of the revoke says. One deleted before a run had it counts as never taken. */
+export function messageTaken(op: Operation, revoke: Operation | undefined): boolean {
+  if (!MESSAGE_KINDS.includes(op.kind)) return false;
+  const answer = (revoke ?? op).outcome?.answer as { input?: string; record?: { fact?: string } } | undefined;
+  if (revoke) return answer?.input === 'committed';
+  return op.outcome?.accepted === true && !(deletedThere(op, revoke) && answer?.record?.fact === 'never');
+}
+
+/**
+ * The message of `op` once the server took it. It may have run there, which `record` says from
+ * then on. It is kept for the copy on this computer, or, with `gone`, offered to the person
+ * because the conversation was deleted.
+ */
+export function takenOffer(op: Operation, revoke: Operation | undefined, record: InputRecord, gone: boolean): LocalOffer {
+  const offer = offerOf(op);
+  const { now } = (revoke ?? op).outcome!;
+  return {
+    ...offer, task: { ...offer.task, record: mayHaveRunIn(record, op.subject) },
+    ...(!gone && { accepted: { line: op.line, conversationId: op.subject, seq: now!.seq } }),
+  };
+}
+
+/** The record of a message the conversation `conversationId` may have run. */
+export const mayHaveRunIn = (record: InputRecord, conversationId: string): InputRecord =>
+  ({ ...record, fact: 'mayHaveRun', ranIn: record.ranIn ?? conversationId });
+
+/** What becomes of an accepted message once the copy on this computer was written from the server. */
+export function acceptedAfter({ accepted, messageId }: LocalOffer, { line: shownLine, conversationId, messageIds, held, seq }: {
+  line: Operation['line']; conversationId: string; messageIds: readonly string[]; held?: readonly string[]; seq?: number;
+}): 'kept' | 'shown' | 'offered' {
+  if (messageIds.includes(messageId) || messageIds.includes(`steer-${messageId}`)) return 'shown';
+  // Other server data: a restored backup never had it.
+  if (accepted!.conversationId !== conversationId || !sameLine(accepted!.line, shownLine)) return 'offered';
+  // The server was past the message and has it neither in the conversation nor waiting: another device decided about it.
+  return seq !== undefined && seq >= accepted!.seq && held && !held.includes(messageId) ? 'shown' : 'kept';
 }
 
 /** Whether the server has no use for what the record uploaded, as its answer or that of the revoke says. */

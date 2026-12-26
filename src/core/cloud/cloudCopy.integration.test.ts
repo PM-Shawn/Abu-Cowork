@@ -7,7 +7,7 @@ import type { ConversationMeta } from '@/core/session/conversationStorage';
 import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import type { Message } from '@/types';
-import { uploadRecordAnswers } from '@/test/uploadRecordAnswers';
+import { NO_RECORDS, uploadRecordAnswers } from '@/test/uploadRecordAnswers';
 import { pendingDatabase } from '@/test/pendingDatabase';
 import { buildWorker } from '../../../scripts/build-worker.mjs';
 import { MethodRouter } from '../../../server/src/link/session';
@@ -20,7 +20,8 @@ import { cloudConnection, type CloudConnection } from './connection';
 import { cloudConversationOf } from './conversationPlace';
 import { lineOf } from './dataLine';
 import { readConversationFiles } from './conversationMirror';
-import { followConversationLines, packConversation, refreshCloudCopy, setReadOnly, setSent, useHandoffStore } from './handoff';
+import { followConversationLines, packConversation, refreshCloudCopy, setSent, useHandoffStore } from './handoff';
+import { setReadOnly } from './localCopy';
 
 // A conversation of this computer in the cloud — a cloud task it sent (S3) and a conversation it
 // moved there (S7) — against the real server methods, RunService, worker processes and SQLite:
@@ -82,7 +83,7 @@ describe('a conversation of this computer in the cloud', () => {
   beforeEach(() => {
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
     vi.setSystemTime(NOW);
-    const records = uploadRecordAnswers();
+    const records = { ...NO_RECORDS, ...uploadRecordAnswers() };
     const database = pendingDatabase();
     vi.stubGlobal('__ABU_SHELL__', { cloud: async (action: string, request: Record<string, unknown>) => ({
       ok: true, value: action.startsWith('inputs.') ? database.dispatch(action, request) : await records[action]!(request),

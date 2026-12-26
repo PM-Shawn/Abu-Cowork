@@ -17,6 +17,21 @@ import { fakeRequests } from '@/test/cloudRequests';
 import Sidebar from './Sidebar';
 import { conversationRowElement } from './conversationRowFocus';
 
+// The delete of a cloud conversation is a record of its own (`conversationDeletion.contract.test.ts`).
+// Here it is a boundary that does on this computer what its end does.
+vi.mock('@/core/cloud/conversationDeletion', async (original) => ({
+  ...await original<typeof import('@/core/cloud/conversationDeletion')>(),
+  deleteCloudConversation: async (cloudId: string) => {
+    const localId = Object.entries(tasks().links).find(([, link]) => link.cloudId === cloudId)?.[0];
+    tasks().forgetConversation(cloudId, { deletedHere: true });
+    if (localId) {
+      await invoke('background_command_stop_conversation', { conversationId: localId });
+      chat().deleteConversation(localId);
+    }
+    return 'deleted';
+  },
+}));
+
 const chat = useChatStore.getState;
 const tasks = useCloudTaskStore.getState;
 const language = getLanguageSetting();

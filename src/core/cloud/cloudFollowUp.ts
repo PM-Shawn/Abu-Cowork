@@ -14,13 +14,14 @@ import { cloudConnection } from './connection';
 import type { WaitingRow } from './copyMerge';
 import { entryHere } from './conversationDeletion';
 import { lineOf, sameLine, type DataLine } from './dataLine';
+import { revokeFor } from './endingRequests';
 import { localTaskOf } from './messageFiles';
 import { inMessageField } from './messageEdits';
 import { announce, cloudMessage, waitToReturn } from './messageHandlers';
 import { currentRound, refreshOperations } from './operationRounds';
 import { isTaskOffer, revokeOf, SOURCE_KINDS,type LocalOffer, type LocalTask, type NewOperation, type Operation, type OperationKind } from './operations';
 import { runTaskHere } from './runHere';
-import { failureOf, goOn, recordOf, revokeFor, takeBack } from './sendRecords';
+import { failureOf, goOn, recordOf, takeBack } from './sendRecords';
 import type { UploadRecord } from './uploadRecords';
 
 /** The server data the conversation was listed under, while this computer is still paired with it. A message can be sent to it offline. */
@@ -210,16 +211,22 @@ export const resumeCloudGoal = (cloudId: string, line: DataLine, goalId: string,
 
 /**
  * Whether the message of an offer has nowhere to wait any more: its conversation is neither on this
- * computer nor on the server, or a run of this computer took it right before the application closed.
+ * computer nor one only the server has, or a run of this computer took it right before the
+ * application closed. What becomes of a conversation the server has no longer is decided with its
+ * list (`keepServerConversations`).
  */
-async function offerIsOver({ messageId, task, origin }: LocalOffer): Promise<boolean> {
-  if (await entryHere(task.conversationId) !== undefined) {
-    await useChatStore.getState().loadConversation(task.conversationId);
-    return !!useChatStore.getState().conversations[task.conversationId]?.messages.some(({ id, runId }) => id === messageId && runId !== undefined);
-  }
-  const { listedUnder, conversations } = useCloudTaskStore.getState();
-  return task.conversationId !== origin?.conversationId
-    || (listedUnder !== undefined && sameLine(listedUnder, origin.line) && conversations[origin.conversationId] === undefined);
+async function offerIsOver({ messageId, task, origin, accepted }: LocalOffer): Promise<boolean> {
+  if (await entryHere(task.conversationId) === undefined) return task.conversationId !== (accepted ?? origin)?.conversationId;
+  if (accepted) return false;
+  await useChatStore.getState().loadConversation(task.conversationId);
+  return !!useChatStore.getState().conversations[task.conversationId]?.messages.some(({ id, runId }) => id === messageId && runId !== undefined);
+}
+
+/** Whether the conversation, or its queue, shows the message the server has accepted. */
+function isShown(localId: string, cloudId: string, messageId: string): boolean {
+  const item = useCloudTaskStore.getState().conversations[cloudId];
+  return !!useChatStore.getState().conversations[localId]?.messages.some(({ id }) => id === messageId)
+    || (item?.activeInputId !== messageId && !!item?.queuedInputs?.some(({ id }) => id === messageId));
 }
 
 async function messageShown(op: Operation, revoke: Operation | undefined): Promise<CloudMessage> {
@@ -249,24 +256,26 @@ export async function readMessages(all: readonly Operation[], offered: readonly 
       continue;
     }
     if (inMessageField(offer)) continue;
-    const { opId, messageId, origin, task, aside } = offer;
-    (messages[task.conversationId] ??= []).push({ opId, messageId, origin, task, state: 'offered', ...(aside && { aside }) });
+    const { opId, messageId, origin, task, aside, accepted } = offer;
+    if (accepted) {
+      const { line, conversationId } = accepted;
+      if (isShown(task.conversationId, conversationId, messageId)) continue;
+      (messages[task.conversationId] ??= []).push({ opId, messageId, origin: { line, conversationId }, task, state: 'accepted' });
+    } else (messages[task.conversationId] ??= []).push({ opId, messageId, origin, task, state: 'offered', ...(aside && { aside }) });
   }
-  for (const list of Object.values(messages)) list.sort((a, b) => a.task.timestamp - b.task.timestamp);
+  const last = ({ state }: CloudMessage) => state === 'accepted' ? 0 : 1;
+  for (const list of Object.values(messages)) list.sort((a, b) => last(a) - last(b) || a.task.timestamp - b.task.timestamp);
   useCloudTaskStore.getState().setMessageRecords(messages, asking);
 }
 
 /** Takes away the messages the server has accepted once the conversation, or its queue, shows them. */
 function dropShown(): void {
-  const { messages, conversations, dropMessages } = useCloudTaskStore.getState();
+  const { messages, dropMessages } = useCloudTaskStore.getState();
   for (const [localId, list] of Object.entries(messages)) {
     const accepted = list.filter(({ state }) => state === 'accepted');
     if (!accepted.length) continue;
-    const here = new Set(useChatStore.getState().conversations[localId]?.messages.map(({ id }) => id));
-    dropMessages(localId, new Set(accepted.filter(({ messageId, origin }) => {
-      const item = conversations[origin!.conversationId];
-      return here.has(messageId) || (item?.activeInputId !== messageId && item?.queuedInputs?.some(({ id }) => id === messageId));
-    }).map(({ messageId }) => messageId)));
+    dropMessages(localId, new Set(accepted.filter(({ messageId, origin }) => isShown(localId, origin!.conversationId, messageId))
+      .map(({ messageId }) => messageId)));
   }
 }
 

@@ -1,13 +1,19 @@
 /**
- * The move of a cloud conversation to this computer (`toDevice`). The main process keeps it as a
- * record, so it goes on from its last step after a lost connection or a restart. The conversation
- * is written here in two parts: what the saved package holds needs no connection, and the files of
- * its messages and the word to the server that they arrived follow with one.
+ * The two ways a conversation of the server comes to this computer. The main process keeps each as
+ * a record, so it goes on from its last step after a lost connection or a restart.
+ *
+ * - A move back (`toDevice`) from the cloud. The conversation is written here in two parts: what
+ *   the saved package holds needs no connection, and the files of its messages and the word to the
+ *   server that they arrived follow with one.
+ * - A take-back (`reclaim`) of a conversation that nobody writes: its place is one a restored
+ *   backup names, or its computer was removed. The server gives it to the first computer that asks.
  */
 import {
-  handoffPayload, RpcErrorCode, type ConversationNow, type MoveStage, type RpcMethod,
+  conversationSnapshot, handoffPayload, RpcErrorCode, type ConversationNow, type ConversationSnapshot, type methods, type MovedInputs, type MoveStage, type RpcMethod,
+  type TeamDefinition,
 } from '@abu/protocol';
-import { appDataDir } from '@tauri-apps/api/path';
+import { appDataDir, join } from '@tauri-apps/api/path';
+import type { z } from 'zod';
 import { runAgentLoopDispatched } from '@/core/agent/agentLoopRunner';
 import { agentRegistry } from '@/core/agent/registry';
 import { runQueuedInputs } from '@/core/agent/queuedInputRun';
@@ -18,9 +24,10 @@ import { armGoal } from '@/core/goal/goalActivation';
 import { kickGoalDriver } from '@/core/goal/goalDriver';
 import { sanitizeGoalState } from '@/core/goal/goalTypes';
 import { flushIndex, flushWrites, loadIndex, loadMessages, updateIndexEntry } from '@/core/session/conversationStorage';
+import { rendererConversationFs } from '@/core/session/conversationFsRenderer';
 import { createConversationPaths } from '@/core/session/conversationPaths';
 import { projectLedger } from '@/core/session/ledgerReader';
-import { placeResults } from '@/core/session/movedResults';
+import { placeResults, savedResultNames } from '@/core/session/movedResults';
 import { format, getI18n } from '@/i18n';
 import { useChatStore } from '@/stores/chatStore';
 import { showWriteBackInConversation, useCloudTaskStore } from '@/stores/cloudTaskStore';
@@ -29,19 +36,24 @@ import { invokeCloud, isConnectionLoss } from './bridge';
 import { CloudRpcError } from './client';
 import { cloudConnection } from './connection';
 import { deletedByThisComputer, entryHere } from './conversationDeletion';
-import { allowConversationMirror } from './conversationMirror';
+import { allowConversationMirror, readConversationFiles } from './conversationMirror';
+import { nobodyWrites } from './conversationPlace';
 import { addServedTeam } from './conversationTeams';
-import { readChunks } from './copyRead';
+import { readAnywhere, readChunks } from './copyRead';
 import { sameLine, type DataLine } from './dataLine';
+import { revokeOfMove } from './endingRequests';
 import {
-  arrivingTeam, claim, copyRefreshEnded, deps, holdsClaim, installFiles, listConversations, packagedTeamId, PairChangedError,
-  readCopyAfterMove, releaseClaim, setSent, state as setPhase, zEntry,
+  arrivingTeam, claim, copyRefreshEnded, deps, goByServerList, holdsClaim, installFiles, listConversations, packagedTeamId, PairChangedError,
+  readCopyAfterMove, refreshCloudCopy, releaseClaim, setSent, state as setPhase, zEntry,
 } from './handoff';
 import { currentInputOrigin, localConversationId, serverConversationId, setWritableOn, useHandoffStore, type HandoffState, type MoveBack } from './handoffStore';
+import { acknowledgeTaken } from './installedMessages';
 import { beginConversationHandoff } from './localDispatchHandoff';
 import { keepMessageFiles } from './messageFiles';
 import { logMoveFailure, MoveRefusedError } from './moveFailure';
-import { closeUnsent, refreshOperations, RoundEnded, TryAgain, type OperationEnd, type OperationHandler, type OperationRound } from './operationRounds';
+import {
+  closeUnsent, operationsChanged, refreshOperations, RoundEnded, TryAgain, type OperationEnd, type OperationHandler, type OperationRound,
+} from './operationRounds';
 import { receivedPackage, revokeOf, type NewOperation, type Operation, type StepResult } from './operations';
 import { queued, savePausedInputs } from './opRunner';
 import type { LocalInput } from './pendingOps';
@@ -53,6 +65,8 @@ type Outcome = NonNullable<Operation['outcome']>;
 
 const localIdOf = ({ subject, line }: Operation): string => localConversationId(subject, line.serverId);
 const requestIdOf = ({ params }: Operation): string => String(params.clientRequestId);
+/** What the server names the handing over of the messages by. */
+const handoffIdOf = (op: Operation): string => (op.kind === 'reclaim' ? requestIdOf(op) : op.moveBack!.handoffId!);
 const originOf = ({ line, subject }: Operation): CloudInputOrigin => ({ ...line, conversationId: subject });
 
 /** How the move ended or stands, from the answer of the move or of the request that took it back. */
@@ -143,21 +157,52 @@ async function packageOf({ opId }: Operation) {
 }
 type KeptPackage = Awaited<ReturnType<typeof packageOf>>;
 
-function messagesOf({ package: { files } }: KeptPackage) {
+type ConversationFiles = KeptPackage['package']['files'];
+
+/** A conversation as the server gives it to this computer. */
+interface Arriving {
+  files: ConversationFiles;
+  goal: unknown;
+  plannedSteps: readonly unknown[];
+  permissionMode: KeptPackage['package']['permissionMode'];
+  inputs: MovedInputs;
+  /** The definition of its team when this computer lacks it; null when the server has none. */
+  team: TeamDefinition | null | undefined;
+  /** The saved results that are on this computer. */
+  results: ReadonlySet<string>;
+  folder: string | null | undefined;
+  /** What the conversation says about its new place. */
+  notice: string;
+  /** Goes on with what the server had not finished; absent when everything waits for the person. */
+  goOn?: (rows: readonly Row[]) => void;
+}
+
+function usersIn(files: ConversationFiles): string[] {
   const snapshot = files['stream-snapshot.json'];
   const history = projectLedger({ ledgerText: files['messages.jsonl'], snapshotText: snapshot && JSON.stringify(snapshot) });
   if (history.corruptCount) throw new Error('Invalid conversation ledger');
-  return history.messages;
+  return history.messages.filter(({ role }) => role === 'user').map(message => message.id);
 }
 
 /** What `inputs.receive` is asked with. All messages wait for the person unless the conversation goes on here. */
-function arrivalOf(op: Operation, id: string, content: KeptPackage, goesOn: boolean) {
-  const { inputs } = content.package;
+const arrivalOf = (op: Operation, id: string, { files, inputs }: Pick<Arriving, 'files' | 'inputs'>, goesOn: boolean) => ({
+  ...originOf(op), localConversationId: id, handoffId: handoffIdOf(op),
+  inputs: goesOn ? inputs : { ...inputs, hold: 'user' as const }, saved: usersIn(files),
+});
+
+function inputsOf({ package: { inputs } }: KeptPackage): MovedInputs {
   if (!inputs) throw new Error('The package does not name its messages');
+  return inputs;
+}
+
+/** What the saved package of the move holds. */
+async function arrivingPackage(op: Operation, id: string): Promise<Arriving> {
+  const content = await packageOf(op);
+  const { files, goal, plannedSteps, permissionMode } = content.package;
   return {
-    ...originOf(op), localConversationId: id, handoffId: op.moveBack!.handoffId!,
-    inputs: goesOn ? inputs : { ...inputs, hold: 'user' as const },
-    saved: messagesOf(content).filter(({ role }) => role === 'user').map(message => message.id),
+    files, goal: goal?.state, plannedSteps, permissionMode, inputs: inputsOf(content), team: content.team,
+    results: new Set(content.results?.map(({ name }) => name)), folder: await folderOf(op, id, content),
+    notice: getI18n().cloudRun.movedToDevice, goOn: rows => goOnHere(id, requestIdOf(op), content.package, rows),
   };
 }
 
@@ -166,7 +211,7 @@ async function checkPackage(op: Operation, id: string, content: KeptPackage): Pr
   const { files, goal } = content.package;
   if (!zEntry(files['index.json'], op.subject)) throw new Error('The conversation package has no matching index entry');
   if (goal && !sanitizeGoalState(goal.state)) throw new Error('Invalid conversation goal');
-  await invokeCloud('inputs.receive', { ...arrivalOf(op, id, content, true), check: true });
+  await invokeCloud('inputs.receive', { ...arrivalOf(op, id, { files, inputs: inputsOf(content) }, true), check: true });
 }
 
 /** The folder the changed files go to: the one the person chose, else the one the conversation was sent from. */
@@ -219,11 +264,6 @@ async function fetchResults(op: Operation, round: OperationRound, id: string, { 
 
 /** The moves this computer took back because it could not write what arrived. */
 const unwritten = new Set<string>();
-
-const revokeOfMove = (op: Operation): NewOperation => ({
-  opId: crypto.randomUUID(), kind: 'revoke', line: op.line, method: 'handoff.toDevice.revoke', targetOpId: op.opId, then: 'none',
-  params: { conversationId: op.subject, targetRequestId: requestIdOf(op), clientRequestId: crypto.randomUUID() },
-});
 
 async function writeHere(op: Operation, round: OperationRound): Promise<true> {
   const id = localIdOf(op);
@@ -290,7 +330,7 @@ async function finishCompletion(op: Operation, round: OperationRound): Promise<t
 
 type Row = LocalInput;
 const rowsOf = (op: Operation, id: string): Promise<Row[]> =>
-  invokeCloud<Row[]>('inputs.list', { ...originOf(op), localConversationId: id, handoffId: op.moveBack!.handoffId! });
+  invokeCloud<Row[]>('inputs.list', { ...originOf(op), localConversationId: id, handoffId: handoffIdOf(op) });
 const isOpen = ({ state }: Row): boolean => state === 'queued' || state === 'waiting';
 
 /** Goes on with what the cloud had not finished: the turn it was in, then the queue, then the goal. */
@@ -314,11 +354,11 @@ function goOnHere(id: string, requestId: string, { unfinishedTurn, goal }: KeptP
 const installs = new Map<string, Promise<void>>();
 
 /**
- * Writes the conversation of a completed move from the saved package. The record says once it is
- * done, before anything runs, so the package never replaces what happened here since.
+ * Writes the conversation that is now this computer's. The record says once it is done, before
+ * anything runs, so what the server gave never replaces what happened here since.
  */
-function install(op: Operation, now: ConversationNow): Promise<void> {
-  if (op.moveBack!.filesInstalled) return Promise.resolve();
+function install(op: Operation, now: ConversationNow, read: (op: Operation, id: string) => Promise<Arriving> = arrivingPackage): Promise<void> {
+  if (op.installed) return Promise.resolve();
   const existing = installs.get(op.opId);
   if (existing) return existing;
   const id = localIdOf(op);
@@ -327,8 +367,8 @@ function install(op: Operation, now: ConversationNow): Promise<void> {
   const work = (async () => {
     // Another window of the same work may have ended since `op` was read.
     const current = await invokeCloud<Operation | null>('operations.get', { opId: op.opId });
-    if (!current || current.moveBack!.filesInstalled) return;
-    start = await writeConversation(current, id, now);
+    if (!current || current.installed) return;
+    start = await writeConversation(current, id, now, await read(current, id));
   })().finally(() => {
     installs.delete(op.opId);
     dispatch.release();
@@ -338,35 +378,35 @@ function install(op: Operation, now: ConversationNow): Promise<void> {
   return work;
 }
 
-async function writeConversation(op: Operation, id: string, now: ConversationNow): Promise<(() => void) | undefined> {
-  const content = await packageOf(op);
-  const packet = content.package;
+async function writeConversation(op: Operation, id: string, now: ConversationNow, arriving: Arriving): Promise<(() => void) | undefined> {
+  const { files, team, inputs } = arriving;
   const requestId = requestIdOf(op);
   const origin = originOf(op);
   const ours = isOurs(now);
-  const goesOn = now.writer === 'caller' && !now.deleted;
+  const writes = now.writer === 'caller' && !now.deleted;
+  // While the person's delete of the conversation waits, nothing of it starts.
+  const goesOn = writes && arriving.goOn !== undefined && !deletedByThisComputer(op.subject);
   if (ours) {
-    const meta = zEntry(packet.files['index.json'], op.subject);
-    const teamId = content.team === undefined ? packagedTeamId(packet.files['index.json'], op.subject)
-      : content.team ? await addServedTeam(content.team) : undefined;
+    const meta = zEntry(files['index.json'], op.subject);
+    const teamId = team === undefined ? packagedTeamId(files['index.json'], op.subject) : team ? await addServedTeam(team) : undefined;
     await copyRefreshEnded(id);
-    await installFiles(id, placeResults(packet.files, {
-      conversationId: op.subject, directory: createConversationPaths(await appDataDir()).resultsDir(id),
-      held: new Set(content.results?.map(({ name }) => name)),
+    await installFiles(id, placeResults(files, {
+      conversationId: op.subject, directory: createConversationPaths(await appDataDir()).resultsDir(id), held: arriving.results,
     }));
     const old = (await loadIndex()).entries[id];
     const messages = await loadMessages(id, { strictRead: true });
     const entry = {
-      ...old, ...meta, id, teamId, readOnly: false, permissionMode: packet.permissionMode,
-      workspacePath: await folderOf(op, id, content), goal: packet.goal ? sanitizeGoalState(packet.goal.state) : undefined,
+      ...old, ...meta, id, teamId, readOnly: false, permissionMode: arriving.permissionMode,
+      workspacePath: arriving.folder, goal: arriving.goal ? sanitizeGoalState(arriving.goal) : undefined,
       model: meta.model ?? old?.model, messageCount: messages.length,
     };
     await updateIndexEntry(entry);
     await flushIndex();
-    await invokeCloud('inputs.receive', arrivalOf(op, id, content, goesOn));
+    await invokeCloud('inputs.receive', arrivalOf(op, id, arriving, goesOn));
+    await acknowledgeTaken(id, origin, [...usersIn(files), ...inputs.records.map(({ messageId }) => messageId)], now.seq);
     if (sameCloudOrigin(origin, currentInputOrigin(id))) {
       setWritableOn(id, origin);
-      if (goesOn) allowConversationMirror(op.line.serverId, op.line.deviceId, op.subject);
+      if (writes) allowConversationMirror(op.line.serverId, op.line.deviceId, op.subject);
     } else setWritableOn(id);
     setSent(id);
     // Back on this computer: a cloud task sent from it is a conversation of this computer again.
@@ -377,27 +417,31 @@ async function writeConversation(op: Operation, id: string, now: ConversationNow
     });
     if (!messages.some(message => message.id === requestId)) {
       useChatStore.getState().addMessage(id, {
-        id: requestId, timestamp: Date.now(), role: 'system', content: getI18n().cloudRun.movedToDevice,
-        plannedSteps: packet.plannedSteps as never,
+        id: requestId, timestamp: Date.now(), role: 'system', content: arriving.notice,
+        plannedSteps: arriving.plannedSteps as never,
       });
       await flushWrites();
     }
-  } else await invokeCloud('inputs.receive', arrivalOf(op, id, content, false));
+  } else await invokeCloud('inputs.receive', arrivalOf(op, id, arriving, false));
   const { done } = await invokeCloud<StepResult>('operations.advance', { opId: op.opId, version: op.version, change: { event: 'filesInstalled' } });
   if (!done) throw new Error('The record of the move changed while the conversation was written');
   // The queue shows what the main process has now, in its order.
-  await savePausedInputs(id, origin, [], op.moveBack!.handoffId!);
+  await savePausedInputs(id, origin, [], handoffIdOf(op));
   setPhase(id, ours ? 'device' : 'cloud');
   if (!goesOn || !sameCloudOrigin(origin, currentInputOrigin(id))) return undefined;
   const rows = await rowsOf(op, id);
-  return () => goOnHere(id, requestId, packet, rows);
+  return () => { if (!deletedByThisComputer(op.subject)) arriving.goOn!(rows); };
 }
+
+/** Whether the person deleted the conversation here. One with the server's id may not have had an entry here before it was written. */
+const wasDeletedHere = async (op: Operation, id: string): Promise<boolean> =>
+  (id !== op.subject || op.installed === true) && await entryHere(id) === undefined;
 
 /** Fetches the files of the messages that came along, then tells the server that they arrived. */
 async function confirmInputs(op: Operation, id: string): Promise<void> {
   const origin = originOf(op);
   const target = { ...origin, localConversationId: id };
-  const handoffId = op.moveBack!.handoffId!;
+  const handoffId = handoffIdOf(op);
   let fetched = false;
   for (const { record, files, state } of await rowsOf(op, id)) {
     if (state === 'ended' || record.attachments.every(({ name }) => Object.hasOwn(files, name))) continue;
@@ -411,7 +455,8 @@ async function confirmInputs(op: Operation, id: string): Promise<void> {
     for (const row of rows.filter(isOpen)) updateQueuedInput(id, queued(row));
     // The message that waited for its files goes on, unless something runs or the person has to decide.
     const first = inQueue()[0];
-    if (first && !first.missingFiles && !isUserInputQueuePaused(id) && useChatStore.getState().conversations[id]?.status !== 'running') {
+    if (first && !first.missingFiles && !isUserInputQueuePaused(id) && !deletedByThisComputer(op.subject)
+      && useChatStore.getState().conversations[id]?.status !== 'running') {
       void runQueuedInputs(id, []);
     }
   }
@@ -425,12 +470,24 @@ async function confirmInputs(op: Operation, id: string): Promise<void> {
 }
 
 /** The person deleted the conversation here meanwhile: the server is told that its messages have ended. */
-async function dropInputs(op: Operation, content: KeptPackage): Promise<void> {
-  const records = content.package.inputs?.records ?? [];
+async function dropInputs(op: Operation, records: MovedInputs['records']): Promise<void> {
   if (records.length === 0) return;
   await cloudConnection.on(op.line).call('inputs.received', {
-    conversationId: op.subject, handoffId: op.moveBack!.handoffId!, records, endedIds: records.map(({ messageId }) => messageId),
+    conversationId: op.subject, handoffId: handoffIdOf(op), records, endedIds: records.map(({ messageId }) => messageId),
   });
+}
+
+/** Writes the conversation here and has the server know that its messages arrived. `records`: those it handed over. */
+async function arrive(
+  op: Operation, id: string, now: ConversationNow, records: () => MovedInputs['records'] | Promise<MovedInputs['records']>,
+  read?: (op: Operation, id: string) => Promise<Arriving>,
+): Promise<void> {
+  if (!await wasDeletedHere(op, id)) {
+    await install(op, now, read);
+    await confirmInputs(op, id);
+    if (!await wasDeletedHere({ ...op, installed: true }, id)) return;
+  }
+  await dropInputs(op, await records());
 }
 
 /** Why the conversation is still in the cloud, when the person did not take the move back. */
@@ -471,12 +528,7 @@ async function settle(end: OperationEnd): Promise<undefined> {
     return undefined;
   }
   const now = end.outcome!.now!;
-  // A conversation with the server's id may never have had an entry here.
-  if (id !== op.subject && await entryHere(id) === undefined) await dropInputs(op, await packageOf(op));
-  else {
-    await install(op, now);
-    await confirmInputs(op, id);
-  }
+  await arrive(op, id, now, async () => inputsOf(await packageOf(op)).records);
   forget(id);
   if (!isOurs(now)) await readCopyAfterMove(id);
   if (end.target === undefined) end.op = (await invokeCloud<Operation | null>('operations.get', { opId: op.opId }))!;
@@ -513,6 +565,107 @@ export const revokeMoveBack: OperationHandler = {
   closed({ target }) { if (target) unwritten.delete(target.opId); },
 };
 
+// ---- A conversation nobody writes ----
+
+const sameVersion = ({ version }: Pick<ConversationSnapshot, 'version'>, { params }: Operation): boolean => {
+  const { seq, contentRevision } = params.version as ConversationSnapshot['version'];
+  return version.seq === seq && version.contentRevision === contentRevision;
+};
+
+/**
+ * Asks for the conversation as the person saw it. A version the server has moved past cannot be
+ * taken any more, not even by a request still on its way, so what the server recorded of the
+ * request then is the last word.
+ */
+async function askForConversation(op: Operation, round: OperationRound): Promise<true> {
+  const read = await readAnywhere(callsOf(op, round).call, op.subject);
+  if (read && read !== 'deleted' && sameVersion(read, op)) {
+    const reply = await round.ask(op, 'handoff.reclaim');
+    if ('refusal' in reply) await round.conclude(reply.record, { accepted: false, answer: { code: reply.refusal.code } });
+    else if (!('place' in reply.result)) throw new Error('The server gave a conversation without saying where it is');
+    else await round.conclude(reply.record, { accepted: reply.result.place === 'taken', answer: reply.result, now: reply.result.now });
+    return true;
+  }
+  if (op.askedAt === undefined) {
+    if (!await round.host<boolean>('operations.withdraw', { opId: op.opId })) throw new TryAgain();
+    operationsChanged();
+    // The record is gone; the next connection reads the place and the copy again.
+    await staysThere(op, undefined, true).catch((error: unknown) => { if (!isConnectionLoss(error)) throw error; });
+    return true;
+  }
+  const found = await round.resultOf(op);
+  const answer = !found.known ? {} : found.outcome === 'refused' ? { code: found.refusalCode } : found.result;
+  await round.conclude(op, { accepted: (answer as Partial<Taken>).place === 'taken', answer, now: found.now });
+  return true;
+}
+
+/** The conversation did not come here: this computer shows where it is now. */
+async function staysThere(op: Operation, now: ConversationNow | undefined, isNew: boolean): Promise<void> {
+  const id = localIdOf(op);
+  if (isNew && !deletedByThisComputer(op.subject)) {
+    const { cloud } = getI18n();
+    const elsewhere = now?.writer === 'other' && now.deviceName !== undefined;
+    useToastStore.getState().addToast({
+      type: 'info', title: cloud.takeBackToDevice,
+      message: now?.deleted ? cloud.takeBackDeleted
+        : elsewhere ? format(cloud.taskContinuedElsewhere, { deviceName: now.deviceName! }) : cloud.takeBackChanged,
+    });
+  }
+  forget(id);
+  if (cloudConnection.getSnapshot().status !== 'connected') return;
+  await goByServerList(id);
+  await refreshCloudCopy(id);
+}
+
+type Taken = Extract<z.output<(typeof methods)['handoff.reclaim']['result']>, { place: 'taken' }>;
+
+/** What the server has of the conversation this computer has just taken; only this computer changes it now. */
+const arrivingTaken = ({ records, positions }: Taken) => async (op: Operation, id: string): Promise<Arriving> => {
+  const { call } = cloudConnection.on(op.line);
+  const read = await readAnywhere(call, op.subject);
+  const old = (await loadIndex()).entries[id];
+  // Deleted on another device meanwhile: the copy here is what is left of it.
+  if (read === 'deleted' && !old) throw new TryAgain();
+  // A snapshot that kept expiring is read again; only a deleted conversation is taken from its copy here.
+  if (!read) throw new TryAgain();
+  const files = read === 'deleted' ? conversationSnapshot.shape.files.parse(await readConversationFiles(old, op.subject)) : read.files;
+  const entry = (files['index.json'] as { entries: Record<string, { goal?: unknown; permissionMode?: Arriving['permissionMode'] }> }).entries[op.subject];
+  const directory = createConversationPaths(await appDataDir()).resultsDir(id);
+  const names = savedResultNames(files, op.subject);
+  const held = await Promise.all(names.map(async name => rendererConversationFs.exists(await join(directory, name))));
+  return {
+    files, goal: entry.goal, plannedSteps: [], permissionMode: entry.permissionMode ?? old?.permissionMode ?? 'standard',
+    inputs: {
+      hold: 'user', records,
+      positions: positions.map(({ messageId, position, seenFact }) => ({ messageId, state: 'waiting', position, ...(seenFact && { seenFact }) })),
+    },
+    team: await arrivingTeam({ call }, packagedTeamId(files['index.json'], op.subject)),
+    results: new Set(names.filter((_name, index) => held[index])), folder: old?.workspacePath, notice: getI18n().cloudRun.takenToDevice,
+  };
+};
+
+/** 「取回到这台电脑」. Nothing goes on by itself: every message waits for the person. */
+export const reclaim: OperationHandler = {
+  step: askForConversation,
+  async settle(end) {
+    const { op, outcome, isNew } = end;
+    const answer = outcome!.answer as Partial<Taken>;
+    if (answer.place !== 'taken') {
+      await staysThere(op, outcome!.now, isNew);
+      return undefined;
+    }
+    const now = outcome!.now!;
+    const id = localIdOf(op);
+    const taken = answer as Taken;
+    if (now.deleted && await entryHere(id) === undefined) await dropInputs(op, taken.records);
+    else await arrive(op, id, now, () => taken.records, arrivingTaken(taken));
+    forget(id);
+    if (!isOurs(now)) await readCopyAfterMove(id);
+    end.op = (await invokeCloud<Operation | null>('operations.get', { opId: op.opId }))!;
+    return undefined;
+  },
+};
+
 // ---- What the person sees and does ----
 
 export function isShownOn(line: DataLine): boolean {
@@ -527,8 +680,9 @@ export function showMovesBack(all: readonly Operation[]): void {
   const phases: Record<string, HandoffState> = {};
   const completed: { op: Operation; now: ConversationNow }[] = [];
   for (const op of all) {
-    if (op.kind !== 'toDevice') continue;
     const id = localIdOf(op);
+    if (op.kind === 'reclaim') moveBacks[id] = { opId: op.opId, ...(op.outcome?.accepted && { completed: true }) };
+    if (op.kind !== 'toDevice') continue;
     const revoke = revokeOf(all, op);
     const outcome = revoke?.outcome ?? op.outcome;
     if (outcome && stageOf(outcome).move !== 'completed') continue;
@@ -537,7 +691,7 @@ export function showMovesBack(all: readonly Operation[]): void {
     const phase = PHASES[op.state];
     if (!outcome && phase) phases[id] = phase;
     if (!outcome && op.state === 'needsFolder') useCloudTaskStore.getState().setNeedsFolder(id, true);
-    if (outcome && !op.moveBack!.filesInstalled) completed.push({ op, now: outcome.now! });
+    if (outcome && !op.installed) completed.push({ op, now: outcome.now! });
   }
   useHandoffStore.setState(({ conversations, moveBacks: before }) => {
     // A record that has gone since took its phase along.
@@ -580,6 +734,30 @@ export async function moveBackToThisComputer(id: string): Promise<void> {
     useHandoffStore.setState(({ moveBacks }) => ({ moveBacks: { ...moveBacks, [id]: { opId: operation.opId } } }));
   } finally {
     if (!opened && holdsClaim(id, token)) setPhase(id, 'cloud');
+    releaseClaim(id, token);
+  }
+  await refreshOperations();
+}
+
+/** 「取回到这台电脑」: takes the conversation as its copy here shows it. */
+export async function takeBackToThisComputer(id: string): Promise<void> {
+  const { serverId, deviceId, dataEpoch } = deps();
+  const subject = serverConversationId(id, serverId);
+  const copy = useCloudTaskStore.getState().copies[subject];
+  if (dataEpoch === undefined || !copy || !sameLine(copy.line, { serverId, deviceId, dataEpoch })) throw new PairChangedError();
+  if (useCloudTaskStore.getState().messages[id]?.some(({ state }) => state === 'sending' || state === 'returning')) {
+    throw new MoveRefusedError('unsentMessages', 'A message of the conversation is still being sent');
+  }
+  if (!nobodyWrites(copy.now)) throw new MoveRefusedError('gone', 'The conversation has a place on the server');
+  const token = claim(id);
+  try {
+    const operation: NewOperation = {
+      opId: crypto.randomUUID(), kind: 'reclaim', line: { serverId, deviceId, dataEpoch }, method: 'handoff.reclaim',
+      params: { conversationId: subject, version: copy.version, clientRequestId: crypto.randomUUID() },
+    };
+    await invokeCloud('operations.open', { operations: [operation] });
+    useHandoffStore.setState(({ moveBacks }) => ({ moveBacks: { ...moveBacks, [id]: { opId: operation.opId } } }));
+  } finally {
     releaseClaim(id, token);
   }
   await refreshOperations();

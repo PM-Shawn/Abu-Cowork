@@ -5069,6 +5069,12 @@ export interface TranslationDict {
     alreadyHandled: string;
     taskListFailed: string;
     deleteConversationUnreachable: string;
+    deleteConversationElsewhere: string;
+    deleteConversationOffline: string;
+    deletingConversation: string;
+    /** The delete waits for the messages of the conversation that are on their way to this computer. */
+    deletingConversationWaits: string;
+    cancelDeleteConversation: string;
     conversationDeletedElsewhere: string;
     confirmCompleted: string;
     retryStep: string;
@@ -5105,6 +5111,14 @@ export interface TranslationDict {
     waitingToMoveToCloud: string;
     waitingToMoveToDevice: string;
     cancellingMoveToDevice: string;
+    takeBackToDevice: string;
+    /** Above the composer of a conversation that nobody writes, beside 「取回到这台电脑」. */
+    takeBackAfterRestore: string;
+    takeBackAfterRestoreInCloud: string;
+    takeBackFromDevice: string;
+    /** The conversation changed between the page and the request. */
+    takeBackChanged: string;
+    takeBackDeleted: string;
     allowRemoteControl: string;
     allowRemoteControlHelp: string;
     accessibilityRequired: string;
@@ -5149,6 +5163,7 @@ export interface TranslationDict {
     deviceOutcomeUnknown: string;
     movedToCloud: string;
     movedToDevice: string;
+    takenToDevice: string;
     localCopyTitle: string;
     stepNotExecuted: string;
     expertUnfinished: string;

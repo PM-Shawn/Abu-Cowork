@@ -270,7 +270,10 @@ export class CloudConnection {
         }
         for (const listener of this.eventListeners) listener(event);
       });
-      if (this.deps.onConnected) await (await import('./handoff')).resumePendingHandoffs();
+      if (this.deps.onConnected) {
+        await (await import('./moveToCloud')).closeMovesElsewhere();
+        await (await import('./handoff')).resumePendingHandoffs();
+      }
     } catch (error) {
       // The state listener above already handles a connection that ended meanwhile.
       if (!isConnectionLoss(error)) throw error;

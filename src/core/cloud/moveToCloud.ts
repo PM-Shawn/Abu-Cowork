@@ -24,25 +24,27 @@ import { useTaskExecutionStore } from '@/stores/taskExecutionStore';
 import { useToastStore } from '@/stores/toastStore';
 import { attachmentFolder, SAVED_RESULTS_GROUP } from './attachments';
 import { invokeCloud, isConnectionLoss } from './bridge';
-import { CloudDisconnectedError, CloudRpcError } from './client';
+import { CloudRpcError } from './client';
 import { cloudConnection } from './connection';
-import { deleteCloudConversation, entryHere } from './conversationDeletion';
+import { deleteConversation, deletedByThisComputer, entryHere } from './conversationDeletion';
 import { readConversationFiles } from './conversationMirror';
 import { sendUpload } from './createTask';
 import { sameLine } from './dataLine';
+import { deletionOf, revokeOfMove } from './endingRequests';
 import {
   checkedCloudRequest, claim, cloudTeamId, deps, goByServerList, handOverOf, holdsClaim, listConversations, packConversation, PairChangedError,
-  refreshCloudCopy, releaseClaim, setReadOnly, setSent, state as setPhase,
+  refreshCloudCopy, releaseClaim, setSent, state as setPhase,
 } from './handoff';
 import { currentInputOrigin, listParams, serverConversationId, setWritableOn, useHandoffStore, type HandOver, type HandoffState } from './handoffStore';
+import { setReadOnly, standAlone } from './localCopy';
 import { beginConversationHandoff } from './localDispatchHandoff';
 import { taskOfQueued } from './messageEdits';
-import { isShownOn } from './moveBack';
+import { isShownOn, reclaim } from './moveBack';
 import { logMoveFailure, MoveNoSpaceError, MoveRefusedError } from './moveFailure';
 import { moveFailureText } from './moveFailureText';
 import {
   closeLeft, closeUnsent, refreshOperations, RoundEnded, TryAgain,
-  type MessageDraft, type OperationEnd, type OperationHandler, type OperationHandlers, type OperationRound,
+  type Following, type MessageDraft, type OperationEnd, type OperationHandler, type OperationHandlers, type OperationRound,
 } from './operationRounds';
 import { filesKey, requestParams, revokeOf, type NewOperation, type Operation } from './operations';
 import { queued, savePausedInputs, transferredInputs } from './opRunner';
@@ -64,11 +66,6 @@ const reasons = new Map<string, unknown>();
 const withdrawn = new Set<string>();
 /** Ends the wait for the step in progress, by conversation. */
 const cancellations = new Map<string, () => void>();
-
-const revokeOfMove = (op: Operation): NewOperation => ({
-  opId: crypto.randomUUID(), kind: 'revoke', line: op.line, method: 'handoff.toCloud.revoke', targetOpId: op.opId, then: 'none',
-  params: { conversationId: op.subject, targetRequestId: requestIdOf(op), clientRequestId: crypto.randomUUID() },
-});
 
 // ---- The steps with the server ----
 
@@ -213,14 +210,6 @@ function leaveQueue(id: string, origin: CloudInputOrigin, messageIds: readonly s
   }
 }
 
-/** The server deleted its conversation: the one here goes on by itself, and the server gets it under another id. */
-function standAlone(id: string, serverId: string): void {
-  setWritableOn(id);
-  useHandoffStore.setState(({ serverConversations }) => ({
-    serverConversations: { ...serverConversations, [id]: { serverId, conversationId: crypto.randomUUID() } },
-  }));
-}
-
 async function leaveForCloud({ op, id, now }: Ending, isNew: boolean): Promise<void> {
   const content = await invokeCloud<Package | null>('operations.package', { opId: op.opId });
   if (!content) throw new Error('The package of the move is missing');
@@ -267,15 +256,11 @@ async function keepDeleted({ op, id }: Ending, isNew: boolean): Promise<MessageD
 }
 
 /** The person deleted the conversation here while it was on its way. */
-async function deleteThere({ op, taken, now }: Ending): Promise<void> {
-  if (!taken || now?.deleted) return;
-  const deletion = await deleteCloudConversation(op.subject, op.line, async () => {});
-  if (deletion === 'unreachable') throw new CloudDisconnectedError();
-  if (deletion === 'refused') useToastStore.getState().addToast({ type: 'error', title: getI18n().sidebar.deleteConversationFailed });
-}
+const deleteThere = ({ op, taken, now }: Ending): Following | undefined =>
+  taken && !now?.deleted ? { open: [deletionOf(op.subject, op.line)] } : undefined;
 
 function tellWhy(op: Operation, end: OperationEnd): void {
-  if (!end.isNew || withdrawn.has(op.opId)) return;
+  if (!end.isNew || withdrawn.has(op.opId) || deletedByThisComputer(op.subject)) return;
   const t = getI18n();
   const code = (op.outcome?.answer as { code?: number } | undefined)?.code;
   const reason = reasons.get(op.opId) ?? (code === undefined ? new Error('The server did not take the conversation') : new CloudRpcError(code, ''));
@@ -287,6 +272,8 @@ async function goOnHere({ op, id, now }: Ending): Promise<void> {
   await showWaiting(id, originOf(op));
   const { armedGoalId } = op.handOver!;
   const asked = begun.delete(op.opId);
+  // The person is having it deleted: nothing of it goes on.
+  if (deletedByThisComputer(op.subject)) return;
   if (now && now.writer !== 'caller' && now.writer !== 'none') {
     await goByServerList(id);
     return;
@@ -299,10 +286,7 @@ async function goOnHere({ op, id, now }: Ending): Promise<void> {
 const settle: OperationHandler['settle'] = async end => {
   const ending = endingOf(end);
   const { op, id, taken, now } = ending;
-  if (await entryHere(id) === undefined) {
-    await deleteThere(ending);
-    return undefined;
-  }
+  if (await entryHere(id) === undefined) return deletedByThisComputer(op.subject) ? undefined : deleteThere(ending);
   if (taken && now?.deleted) return { drafts: await keepDeleted(ending, end.isNew) };
   if (taken) {
     await leaveForCloud(ending, end.isNew);
@@ -351,7 +335,7 @@ export const revokeMoveToCloud: OperationHandler = {
   closed,
 };
 
-const handlers: OperationHandlers = { toCloud, revoke: revokeMoveToCloud };
+const handlers: OperationHandlers = { toCloud, revoke: revokeMoveToCloud, deleteConversation, reclaim };
 
 // ---- What the records show ----
 
@@ -381,12 +365,16 @@ export function showHandOvers(all: readonly Operation[]): void {
   useHandoffStore.setState({ handOvers, conversations: { ...conversations, ...phases } });
 }
 
-/** Ends the moves to a server this computer is no longer paired with. Their conversations stay here. */
+/**
+ * Ends what nobody answers any more: the moves to a server this computer is no longer paired with,
+ * and each delete and take-back asked of other server data. Their conversations stay here.
+ */
 export async function closeMovesElsewhere(): Promise<void> {
   const paired = cloudConnection.getSnapshot().server;
   if (!paired) return;
   const all = await invokeCloud<Operation[]>('operations.list');
-  const left = all.filter(({ kind, line }) => kind === 'toCloud' && line.serverId !== paired.serverId);
+  const left = all.filter(({ kind, line }) => (kind === 'toCloud' && line.serverId !== paired.serverId)
+    || ((kind === 'deleteConversation' || kind === 'reclaim') && !isShownOn(line)));
   if (!left.length) return;
   for (const op of left) await closeLeft(revokeOf(all, op) ?? op, handlers);
   await refreshOperations();

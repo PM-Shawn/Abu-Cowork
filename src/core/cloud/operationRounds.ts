@@ -48,6 +48,8 @@ export interface Following {
   open?: NewOperation[];
   /** The cloud does not run the message, and it waits on this computer for the person's decision. */
   offer?: boolean;
+  /** The server has the message, and this computer keeps it until its copy of the conversation does. */
+  accepted?: boolean;
   /** The messages of a move to the cloud that wait here now, each as shown on this computer. */
   drafts?: MessageDraft[];
 }
@@ -297,12 +299,16 @@ export class OperationRound {
 
   /** Sends a request of the record, saved as sent before it leaves. Without `method`, its own request. */
   async ask<M extends RpcMethod>(op: Operation, method: M, params: Operation['params'] = op.params): Promise<Reply<M>> {
+    // What the person may still take back depends on whether the request has left.
+    const onSent = op.askedAt === undefined ? operationsChanged : undefined;
     const reply = await this.within(op, options =>
-      this.client.callRecorded({ opId: op.opId, version: op.version }, method, params as z.input<(typeof methods)[M]['params']>, options));
+      this.client.callRecorded({ opId: op.opId, version: op.version }, method, params as z.input<(typeof methods)[M]['params']>, { ...options, onSent }));
     if (!reply.sent) {
       if (reply.reason === 'otherLine') throw new RoundEnded();
-      if (reply.reason !== 'changed' && reply.reason !== 'notNext') throw new Error(`The record of ${op.kind} may not send ${method}: ${reply.reason}`);
-      // Another record goes first, or this one moved on: the records are read again at once.
+      if (reply.reason !== 'changed' && reply.reason !== 'notNext' && reply.reason !== 'notRead') {
+        throw new Error(`The record of ${op.kind} may not send ${method}: ${reply.reason}`);
+      }
+      // Another record goes first, this one moved on, or the conversation did: all is read again at once.
       this.loops.get(op.subject)!.overtaken = true;
       throw new TryAgain();
     }

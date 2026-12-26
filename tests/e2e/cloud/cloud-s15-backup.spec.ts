@@ -64,6 +64,8 @@ const SCRIPTS: Record<string, CloudStep[]> = {
     { tool: 'write_file', input: { path: 'result.md', content: '备份里的任务结果\n' } },
     { reply: '备份测试任务完成了。' },
   ],
+  整理报销单: [{ reply: '报销单整理好了。' }],
+  再核对一次金额: [{ reply: '金额核对好了。' }],
 };
 
 /** Stubs the Electron main process save dialog so 「立即备份」 writes to `filePath`. */
@@ -808,6 +810,44 @@ test.describe('S15 备份和恢复', () => {
     await expect(again).toHaveCount(0);
     expect(srv.query<{ name: string }>('SELECT name FROM cloud_folders WHERE deleted_at IS NULL ORDER BY name'))
       .toEqual([{ name: '恢复前就有的甲' }, { name: '恢复前新增的乙' }]);
+  });
+
+  test('S15 Given a cloud conversation of a restored backup, When 「取回到这台电脑」 is pressed, Then it goes on here', async () => {
+    mock = await startOpenAiMock(cloudTaskModel(SCRIPTS));
+    const srv = await startServer(PORT_ONE);
+    const { app, page, dataRoot } = await pairDesktop(srv, { withModel: true });
+    const main = page.getByRole('main');
+    await chooseRunLocation(page, '云端');
+    await sendMessage(page, '整理报销单');
+    await waitForTaskFinished(srv, '整理报销单');
+    await expect(main.getByText('报销单整理好了。')).toBeVisible({ timeout: TASK_TIMEOUT });
+    const place = () => srv.query<{ location: string; deleted: number | null }>('SELECT location, deleted_at AS deleted FROM conversations');
+    expect(place()).toEqual([{ location: 'cloud', deleted: null }]);
+
+    await openCloudSettingsPanel(page);
+    const archivePath = path.join(dataRoot.rootDir, 'take-back.abubackup');
+    await takeManualBackup(app!, page, archivePath, PASSWORD_ONE);
+    const restarts = srv.restartCount;
+    await triggerRestore(app!, page, archivePath, PASSWORD_ONE);
+    await eventually(() => srv.restartCount > restarts, 'server restarts after restore', TASK_TIMEOUT);
+    await srv.waitReady();
+    await closeSettings(page);
+
+    // The conversation stays where it is until the person takes it back.
+    const takeBack = page.getByTestId('take-back');
+    await expect(takeBack).toContainText('服务器恢复过备份，这个对话已暂停。', { timeout: TASK_TIMEOUT });
+    expect(place()).toEqual([{ location: 'cloud', deleted: null }]);
+    await saveEvidence(page, 's15-take-back');
+    await takeBack.getByRole('button', { name: '取回到这台电脑' }).click();
+    await expect(takeBack).toHaveCount(0, { timeout: TASK_TIMEOUT });
+    await expect(page.getByTestId('conversation-location-badge')).toHaveText('这台电脑', { timeout: TASK_TIMEOUT });
+    expect(place()).toEqual([{ location: 'device', deleted: null }]);
+
+    const runs = srv.query('SELECT id FROM runs').length;
+    await sendMessage(page, '再核对一次金额');
+    await expect(main.getByText('金额核对好了。')).toBeVisible({ timeout: TASK_TIMEOUT });
+    await expect(main.getByText('报销单整理好了。')).toHaveCount(1);
+    expect(srv.query('SELECT id FROM runs')).toHaveLength(runs);
   });
 
   test('S15 Given he switches to a new server and restores from backup, Then other devices reconnect using the new server pairing code', async () => {

@@ -10,9 +10,8 @@ import ToasterMount from '@/components/common/ToasterMount';
 import ChangedFilesCard from '@/components/chat/ChangedFilesCard';
 import { passSettleInterval } from '@/test/dsWindows';
 import { getLanguageSetting, initLanguage, type LanguageSetting } from '@/i18n';
-import { RpcErrorCode } from '@abu/protocol';
-import { CloudDisconnectedError, CloudRpcError, type PairedServer } from '@/core/cloud/client';
-import type { CloudSnapshot } from '@/core/cloud/connection';
+import type { PairedServer } from '@/core/cloud/client';
+import type { CloudDeletion } from '@/core/cloud/conversationDeletion';
 import { useHandoffStore } from '@/core/cloud/handoffStore';
 import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
@@ -27,6 +26,14 @@ vi.mock('@/core/session/conversationStorage', async () => {
   const actual = await vi.importActual<typeof import('@/core/session/conversationStorage')>('@/core/session/conversationStorage');
   return { ...actual, loadMessages: vi.fn(actual.loadMessages) };
 });
+
+// The delete of a cloud conversation is a record of its own (`conversationDeletion.contract.test.ts`).
+// Here it is a boundary: what is asked for, and what the sidebar does with each outcome.
+const cloud = vi.hoisted(() => ({ delete: vi.fn() }));
+vi.mock('@/core/cloud/conversationDeletion', async () => ({
+  ...await vi.importActual<typeof import('@/core/cloud/conversationDeletion')>('@/core/cloud/conversationDeletion'),
+  deleteCloudConversation: (cloudId: string, line: unknown) => cloud.delete(cloudId, line),
+}));
 
 // The main process as the renderer sees it: running background commands per conversation.
 const running = new Map<string, number>();
@@ -331,12 +338,9 @@ describe('useDeleteConversation and background commands', () => {
 
   describe('a conversation that is in the cloud', () => {
     const SERVER = { serverId: 'server', deviceId: 'office' } as PairedServer;
-    const unreachableNotice = () => within(screen.getByRole('region', { name: '通知' })).queryByText('连不上服务器，这个对话没有删除，稍后再试');
-    let status: CloudSnapshot['status'];
-    // What the server answers to `conversations.delete`, and the conversations it lists.
-    let answerDelete: () => Promise<unknown>;
-    let serverList: string[];
-    let call: ReturnType<typeof vi.fn>;
+    const LINE = { serverId: 'server', deviceId: 'office', dataEpoch: 'epoch-1' };
+    let line: typeof LINE;
+    let answerDelete: () => Promise<CloudDeletion>;
 
     /** A cloud task of this computer: the conversation `id` shows the server's conversation `task`. */
     function cloudTask() {
@@ -347,7 +351,8 @@ describe('useDeleteConversation and background commands', () => {
       });
       return id;
     }
-    const sent = () => call.mock.calls.map(([method, params]) => [method, (params as { id?: string }).id]);
+    /** The conversations of the server whose delete was asked for. */
+    const sent = () => cloud.delete.mock.calls.map(([cloudId]) => cloudId);
     const question = (title = '删除这个对话？') => screen.findByRole('alertdialog', { name: title });
     /** Chooses 删除会话 for a cloud conversation and answers the question with 删除. */
     async function deleteAndConfirm(deletion: ReturnType<typeof useDeleteConversation>, convId: string, words = { title: '删除这个对话？', yes: '删除' }) {
@@ -402,7 +407,7 @@ describe('useDeleteConversation and background commands', () => {
 
       await waitFor(() => expect(useChatStore.getState().conversationIndex[id]).toBeUndefined());
       expect(screen.queryByRole('alertdialog')).toBeNull();
-      expect(sent()).toEqual([['conversations.delete', 'task']]);
+      expect(sent()).toEqual(['task']);
     });
 
     it('is left alone when it has gone by the time the question is answered', async () => {
@@ -452,17 +457,20 @@ describe('useDeleteConversation and background commands', () => {
     });
 
     beforeEach(async () => {
-      status = 'connected';
-      answerDelete = async () => ({ ok: true });
-      serverList = [];
-      call = vi.fn(async (method: string) => (method === 'conversations.delete'
-        ? answerDelete()
-        : { items: serverList.map((id) => ({ id })), deletedIds: [], deletedCursor: 0 }));
+      line = LINE;
+      answerDelete = async () => 'deleted';
       // Loaded here, as the hook loads it with the first delete.
       const { cloudConnection } = await import('@/core/cloud/connection');
-      const { fakeRequests } = await import('@/test/cloudRequests');
-      vi.spyOn(cloudConnection, 'getSnapshot').mockImplementation(() => ({ status, server: SERVER, revision: 1, dataEpoch: 'epoch-1' }));
-      fakeRequests().call.mockImplementation(call as never);
+      const { localConversationShowing } = await import('@/core/cloud/conversationDeletion');
+      vi.spyOn(cloudConnection, 'getSnapshot').mockImplementation(() => ({ status: 'connected', server: SERVER, revision: 1, dataEpoch: line.dataEpoch }));
+      cloud.delete.mockReset().mockImplementation(async (cloudId: string) => {
+        const outcome = await answerDelete();
+        if (outcome !== 'deleted') return outcome;
+        // What is here goes with that delete.
+        const shownBy = localConversationShowing(cloudId);
+        if (shownBy !== undefined) useChatStore.getState().deleteConversation(shownBy);
+        return outcome;
+      });
       useCloudTaskStore.setState({
         links: {}, conversations: {}, goals: {}, sends: {}, uploadRequests: {}, writeBackTurns: {}, needsFolder: {}, resultFiles: {},
       });
@@ -471,82 +479,60 @@ describe('useDeleteConversation and background commands', () => {
 
     it('is deleted here only once the server has confirmed, and offers no undo', async () => {
       const id = cloudTask();
-      let confirm: (value: unknown) => void = () => undefined;
+      let confirm: (outcome: CloudDeletion) => void = () => undefined;
       answerDelete = () => new Promise((resolve) => { confirm = resolve; });
       const { result } = renderDeletion();
 
       await deleteAndConfirm(result.current, id);
 
-      await waitFor(() => expect(sent()).toEqual([['conversations.delete', 'task']]));
+      await waitFor(() => expect(sent()).toEqual(['task']));
       expect(useChatStore.getState().conversations[id]).toBeDefined();
-      expect(useCloudTaskStore.getState().conversations.task).toBeDefined();
 
-      await act(async () => { confirm({ ok: true }); });
+      await act(async () => { confirm('deleted'); });
 
       await waitFor(() => expect(useChatStore.getState().conversationIndex[id]).toBeUndefined());
-      expect(useCloudTaskStore.getState().conversations.task).toBeUndefined();
       expect(useCloudTaskStore.getState().links[id]).toBeUndefined();
       expect(useToastStore.getState().toasts).toEqual([]);
       expect(screen.queryByRole('alertdialog')).toBeNull();
     });
 
-    it('stays, with a notice, while the server cannot be reached', async () => {
+    it.each(['unreachable', 'refused', 'kept'] as const)('stays, with its background commands, when its delete ends as %s, and can be deleted again', async (outcome) => {
       const id = cloudTask();
-      status = 'offline';
+      running.set(id, 1);
+      const words = { title: '这段对话还有 1 个后台命令在运行', yes: '删除' };
+      answerDelete = async () => outcome;
       const { result } = renderDeletion();
 
-      await deleteAndConfirm(result.current, id);
+      await deleteAndConfirm(result.current, id, words);
 
-      await waitFor(() => expect(unreachableNotice()).not.toBeNull());
-      expect(sent()).toEqual([]);
+      await waitFor(() => expect(sent()).toEqual(['task']));
+      await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
+      expect(stopCalls()).toEqual([]);
       expect(useChatStore.getState().conversations[id]).toBeDefined();
-      expect(useCloudTaskStore.getState().links[id]).toEqual({ cloudId: 'task', serverId: 'server' });
-      expect(offer()).toBeNull();
-    });
-
-    it('stays, with the same notice, when the request got no answer and the server still lists it', async () => {
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-      const id = cloudTask();
-      answerDelete = async () => { throw new CloudDisconnectedError(); };
-      serverList = ['task'];
-      const { result } = renderDeletion();
-
-      await deleteAndConfirm(result.current, id);
-
-      await waitFor(() => expect(unreachableNotice()).not.toBeNull());
-      expect(sent()).toEqual([['conversations.delete', 'task'], ['conversations.list', undefined]]);
-      expect(useChatStore.getState().conversations[id]).toBeDefined();
-    });
-
-    it('is deleted when the request got no answer and the server no longer lists it', async () => {
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-      const id = cloudTask();
-      answerDelete = async () => { throw new CloudDisconnectedError(); };
-      const { result } = renderDeletion();
-
-      await deleteAndConfirm(result.current, id);
-
-      await waitFor(() => expect(useChatStore.getState().conversationIndex[id]).toBeUndefined());
-      expect(sent()).toEqual([['conversations.delete', 'task'], ['conversations.list', undefined]]);
+      // The delete itself tells how it ended.
       expect(useToastStore.getState().toasts).toEqual([]);
+
+      answerDelete = async () => 'deleted';
+      await deleteAndConfirm(result.current, id, words);
+      await waitFor(() => expect(useChatStore.getState().conversationIndex[id]).toBeUndefined());
     });
 
-    it('stays, with a notice to try again, when the server refuses', async () => {
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    it('names the server data it was shown from when the delete was chosen', async () => {
       const id = cloudTask();
-      answerDelete = async () => { throw new CloudRpcError(RpcErrorCode.requestConflict, 'This clientRequestId was already used for a different request'); };
       const { result } = renderDeletion();
 
-      await deleteAndConfirm(result.current, id);
+      await deleteFromMenu(result.current, id);
+      const asked = await question();
+      // The server took a restored backup while the question was open.
+      line = { ...LINE, dataEpoch: 'epoch-2' };
+      await act(async () => { fireEvent.click(within(asked).getByRole('button', { name: '删除' })); });
 
-      await waitFor(() => expect(failureNotice()).not.toBeNull());
-      expect(unreachableNotice()).toBeNull();
-      expect(useChatStore.getState().conversations[id]).toBeDefined();
+      await waitFor(() => expect(cloud.delete.mock.calls).toEqual([['task', LINE]]));
     });
 
     it('sends one request for a delete chosen twice', async () => {
       const id = cloudTask();
-      let confirm: (value: unknown) => void = () => undefined;
+      let confirm: (outcome: CloudDeletion) => void = () => undefined;
       answerDelete = () => new Promise((resolve) => { confirm = resolve; });
       const { result } = renderDeletion();
 
@@ -554,27 +540,10 @@ describe('useDeleteConversation and background commands', () => {
       await waitFor(() => expect(sent()).toHaveLength(1));
       await deleteFromMenu(result.current, id);
       expect(screen.queryByRole('alertdialog')).toBeNull();
-      await act(async () => { confirm({ ok: true }); });
+      await act(async () => { confirm('deleted'); });
 
       await waitFor(() => expect(useChatStore.getState().conversationIndex[id]).toBeUndefined());
-      expect(sent()).toEqual([['conversations.delete', 'task']]);
-    });
-
-    it('words the notice in English', async () => {
-      const previousLanguage = getLanguageSetting();
-      initLanguage('en-US');
-      try {
-        const id = cloudTask();
-        status = 'offline';
-        const { result } = renderDeletion();
-
-        await deleteAndConfirm(result.current, id, { title: 'Delete this conversation?', yes: 'Delete' });
-
-        await waitFor(() => expect(useToastStore.getState().toasts.map((toast) => [toast.type, toast.title]))
-          .toEqual([['error', "Can't reach the server. This conversation was not deleted. Try again later."]]));
-      } finally {
-        initLanguage(previousLanguage);
-      }
+      expect(sent()).toEqual(['task']);
     });
 
     it('sends nothing to the server for a conversation of this computer', async () => {
@@ -614,7 +583,7 @@ describe('useDeleteConversation and background commands', () => {
         conversations: { [id]: 'uploading' },
         handOvers: { [id]: { opId: 'move', serverId: 'server', deviceId: 'office', conversationId: id, asked: true } },
       });
-      let confirm: (value: unknown) => void = () => undefined;
+      let confirm: (outcome: CloudDeletion) => void = () => undefined;
       answerDelete = () => new Promise((resolve) => { confirm = resolve; });
       const { result } = renderDeletion();
 
@@ -624,41 +593,17 @@ describe('useDeleteConversation and background commands', () => {
       expect(useChatStore.getState().conversations[id]).toBeDefined();
       await act(async () => { fireEvent.click(within(asked).getByRole('button', { name: '删除' })); });
 
-      await waitFor(() => expect(sent()).toEqual([['conversations.delete', id]]));
+      await waitFor(() => expect(sent()).toEqual([id]));
       expect(useChatStore.getState().conversations[id]).toBeDefined();
-      await act(async () => { confirm({ ok: true }); });
+      await act(async () => { confirm('deleted'); });
       await waitFor(() => expect(useChatStore.getState().conversationIndex[id]).toBeUndefined());
       expect(offer()).toBeNull();
     });
 
-    it('keeps a conversation whose move to the cloud has been sent while the server cannot be reached', async () => {
-      const id = useChatStore.getState().createConversation();
-      useHandoffStore.setState({
-        conversations: { [id]: 'uploading' },
-        handOvers: { [id]: { opId: 'move', serverId: 'server', deviceId: 'office', conversationId: id, asked: true } },
-      });
-      status = 'offline';
-      const { result } = renderDeletion();
-
-      await deleteAndConfirm(result.current, id);
-
-      await waitFor(() => expect(unreachableNotice()).not.toBeNull());
-      expect(sent()).toEqual([]);
-      expect(useChatStore.getState().conversations[id]).toBeDefined();
-      expect(offer()).toBeNull();
-    });
-
-    it('is deleted on the server before its background commands are stopped, under a question that states their count', async () => {
+    it('is asked about under a title that states the count of its background commands', async () => {
       const id = cloudTask();
       const name = useChatStore.getState().conversationIndex[id].title;
       running.set(id, 2);
-      const order: string[] = [];
-      const mainProcess = vi.mocked(invoke).getMockImplementation()!;
-      vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
-        if (cmd === 'background_command_stop_conversation') order.push('stop commands');
-        return mainProcess(cmd, args as never);
-      });
-      answerDelete = async () => { order.push('server delete'); return { ok: true }; };
       const { result } = renderDeletion();
 
       await deleteFromMenu(result.current, id);
@@ -667,8 +612,7 @@ describe('useDeleteConversation and background commands', () => {
       expect(screen.getAllByRole('alertdialog')).toHaveLength(1);
       await act(async () => { fireEvent.click(within(asked).getByRole('button', { name: '删除' })); });
 
-      await waitFor(() => expect(useChatStore.getState().conversationIndex[id]).toBeUndefined());
-      expect(order).toEqual(['server delete', 'stop commands']);
+      await waitFor(() => expect(sent()).toEqual(['task']));
     });
 
     it('deletes on the server the cloud task a send created while the background commands of the conversation stopped', async () => {
@@ -691,24 +635,9 @@ describe('useDeleteConversation and background commands', () => {
       await act(async () => { answerStop(); });
 
       await waitFor(() => expect(useChatStore.getState().conversationIndex[id]).toBeUndefined());
-      expect(sent()).toEqual([['conversations.delete', 'task']]);
+      expect(sent()).toEqual(['task']);
       expect(useCloudTaskStore.getState().links[id]).toBeUndefined();
       expect(offer()).toBeNull();
-    });
-
-    it('keeps its background commands running when the server refuses', async () => {
-      vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-      const id = cloudTask();
-      running.set(id, 1);
-      answerDelete = async () => { throw new CloudRpcError(RpcErrorCode.requestConflict, 'This clientRequestId was already used for a different request'); };
-      const { result } = renderDeletion();
-
-      await deleteAndConfirm(result.current, id, { title: '这段对话还有 1 个后台命令在运行', yes: '删除' });
-
-      await waitFor(() => expect(failureNotice()).not.toBeNull());
-      expect(stopCalls()).toEqual([]);
-      expect(running.get(id)).toBe(1);
-      expect(useChatStore.getState().conversations[id]).toBeDefined();
     });
 
     it('leaves no record of the cloud task on this computer', async () => {
@@ -760,8 +689,7 @@ describe('useDeleteConversation and background commands', () => {
         await act(async () => { fireEvent.click(within(asked).getByRole('button', { name: '删除' })); });
 
         await expect(outcome).resolves.toBe(true);
-        expect(sent()).toEqual([['conversations.delete', 'task']]);
-        expect(stopCalls()).toEqual([['background_command_stop_conversation', { conversationId: id }]]);
+        expect(sent()).toEqual(['task']);
         expect(useChatStore.getState().conversationIndex[id]).toBeUndefined();
         expect(useToastStore.getState().toasts).toEqual([]);
       });
@@ -784,32 +712,30 @@ describe('useDeleteConversation and background commands', () => {
         expect(useChatStore.getState().conversations[id]).toBeDefined();
       });
 
-      it('states the running background commands of the conversation here, and leaves them running when the server refuses', async () => {
-        vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      it('states the running background commands of the conversation here, and leaves them running when the server does not delete it', async () => {
         const id = cloudTask();
         running.set(id, 2);
-        answerDelete = async () => { throw new CloudRpcError(RpcErrorCode.requestConflict, 'This clientRequestId was already used for a different request'); };
+        answerDelete = async () => 'refused';
         const { result } = renderDeletion();
 
         await expect(deleteFromStorage(result.current, 'task', '这段对话还有 2 个后台命令在运行')).resolves.toBe(false);
 
-        expect(failureNotice()).not.toBeNull();
         expect(stopCalls()).toEqual([]);
         expect(running.get(id)).toBe(2);
         expect(useChatStore.getState().conversations[id]).toBeDefined();
       });
 
-      it('lets a failure that is no answer and no loss of the connection through, keeps the conversation, and can be tried again', async () => {
+      it('lets a failure of the delete itself through, keeps the conversation, and can be tried again', async () => {
         const id = cloudTask();
-        answerDelete = async () => { throw new TypeError('The answer does not match its schema'); };
+        answerDelete = async () => { throw new TypeError('The record could not be saved'); };
         const { result } = renderDeletion();
 
-        await expect(deleteFromStorage(result.current, 'task')).rejects.toThrow('The answer does not match its schema');
+        await expect(deleteFromStorage(result.current, 'task')).rejects.toThrow('The record could not be saved');
         expect(stopCalls()).toEqual([]);
         expect(useChatStore.getState().conversations[id]).toBeDefined();
         expect(useToastStore.getState().toasts).toEqual([]);
 
-        answerDelete = async () => ({ ok: true });
+        answerDelete = async () => 'deleted';
         await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
         await expect(deleteFromStorage(result.current, 'task')).resolves.toBe(true);
         expect(useChatStore.getState().conversationIndex[id]).toBeUndefined();
@@ -824,10 +750,9 @@ describe('useDeleteConversation and background commands', () => {
 
         await expect(deleteFromStorage(result.current, 'remote')).resolves.toBe(true);
 
-        expect(sent()).toEqual([['conversations.delete', 'remote']]);
+        expect(sent()).toEqual(['remote']);
         expect(stopCalls()).toEqual([]);
         expect(useChatStore.getState().conversations[kept]).toBeDefined();
-        expect(useCloudTaskStore.getState().conversations.remote).toBeUndefined();
       });
 
       /** The delete of 占用空间, which lives in another part of the page than the sidebar's. */
@@ -839,7 +764,7 @@ describe('useDeleteConversation and background commands', () => {
 
       it('waits for the delete the sidebar has under way of the same conversation: it asks nothing and sends nothing', async () => {
         const id = cloudTask();
-        let confirm: (value: unknown) => void = () => undefined;
+        let confirm: (outcome: CloudDeletion) => void = () => undefined;
         answerDelete = () => new Promise((resolve) => { confirm = resolve; });
         const { result } = renderDeletion();
         const storage = renderStorageDeletion();
@@ -854,17 +779,16 @@ describe('useDeleteConversation and background commands', () => {
         });
         expect(screen.queryByRole('alertdialog')).toBeNull();
         expect(settled).toBe(false);
-        await act(async () => { confirm({ ok: true }); });
+        await act(async () => { confirm('deleted'); });
 
         await expect(outcome).resolves.toBe(true);
-        expect(sent()).toEqual([['conversations.delete', 'task']]);
-        expect(stopCalls()).toEqual([['background_command_stop_conversation', { conversationId: id }]]);
+        expect(sent()).toEqual(['task']);
         expect(useChatStore.getState().conversationIndex[id]).toBeUndefined();
       });
 
       it('leaves the sidebar nothing to start while its own delete of the conversation is under way', async () => {
         const id = cloudTask();
-        let confirm: (value: unknown) => void = () => undefined;
+        let confirm: (outcome: CloudDeletion) => void = () => undefined;
         answerDelete = () => new Promise((resolve) => { confirm = resolve; });
         const { result } = renderDeletion();
         const storage = renderStorageDeletion();
@@ -877,23 +801,11 @@ describe('useDeleteConversation and background commands', () => {
         await deleteFromMenu(result.current, id);
         await act(async () => {});
         expect(screen.queryByRole('alertdialog')).toBeNull();
-        await act(async () => { confirm({ ok: true }); });
+        await act(async () => { confirm('deleted'); });
 
         await expect(outcome).resolves.toBe(true);
-        expect(sent()).toEqual([['conversations.delete', 'task']]);
-        expect(stopCalls()).toHaveLength(1);
+        expect(sent()).toEqual(['task']);
         expect(offer()).toBeNull();
-      });
-
-      it('keeps both and says so while the server cannot be reached', async () => {
-        const id = cloudTask();
-        status = 'offline';
-        const { result } = renderDeletion();
-
-        await expect(deleteFromStorage(result.current, 'task')).resolves.toBe(false);
-
-        expect(unreachableNotice()).not.toBeNull();
-        expect(useChatStore.getState().conversations[id]).toBeDefined();
       });
     });
   });

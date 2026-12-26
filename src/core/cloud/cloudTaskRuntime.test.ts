@@ -25,7 +25,7 @@ vi.mock('@/core/session/conversationStorage', async (importOriginal) => {
   return { ...actual, loadIndex: vi.fn(actual.loadIndex), deleteConversationFiles: vi.fn(async () => {}) };
 });
 import { abortUpload } from './uploadPlan';
-import { ABANDON_REQUEST_ID, updatedUploadRecord, uploadRecordAnswers } from '@/test/uploadRecordAnswers';
+import { ABANDON_REQUEST_ID, NO_RECORDS, updatedUploadRecord, uploadRecordAnswers } from '@/test/uploadRecordAnswers';
 import {
   abandonCloudSend,
   cloudSendFailureReason,
@@ -72,10 +72,10 @@ function uploadRecord(overrides: Partial<UploadRecord> = {}): UploadRecord {
   } as UploadRecord;
 }
 
-/** The main process's side of `abu:cloud`, answering each action from `answers`. */
+/** The main process's side of `abu:cloud`, answering each action from `answers`; it keeps no record. */
 function installHost(answers: Record<string, (request: Record<string, unknown>) => unknown>) {
   const host = vi.fn(async (action: string, request: Record<string, unknown> = {}) => {
-    const answer = answers[action];
+    const answer = answers[action] ?? NO_RECORDS[action];
     if (!answer) throw new Error(`unexpected host action ${action}`);
     return { ok: true, value: await answer(request) };
   });
@@ -107,6 +107,9 @@ function preparingRecordHost(records: UploadRecord[] = [], answers: Record<strin
   return uploadRecordHost(records, { ...uploadRecordAnswers(records), ...answers });
 }
 
+/** A list the server gives names the deleted conversations as well; an answer here that names none stands for an empty list of them. */
+const withDeleted = (method: string, reply: unknown) => method === 'conversations.list' && reply ? { deletedIds: [], ...reply } : reply;
+
 /** A connection whose requests `call` answers; one bound to other server data than its snapshot's never reaches it. */
 function fakeConnection(answer: (method: string, params: Record<string, unknown>) => Promise<unknown>) {
   const snapshot: CloudSnapshot = { status: 'connected', revision: 1, server: SERVER, dataEpoch: 'epoch-1' };
@@ -124,7 +127,8 @@ function fakeConnection(answer: (method: string, params: Record<string, unknown>
     connect: vi.fn(async () => {}),
     call,
     on: (line: DataLine) => ({ call: (method: string, params: Record<string, unknown>) =>
-      sameLine(line, lineOf(connection.getSnapshot())!) ? connection.call(method, params) : Promise.reject(new CloudDataChangedError()) }),
+      sameLine(line, lineOf(connection.getSnapshot())!) ? connection.call(method, params).then((reply: unknown) => withDeleted(method, reply))
+        : Promise.reject(new CloudDataChangedError()) }),
   } as unknown as CloudConnection & { call: typeof call };
   const emit = (event: CloudEvent) => { for (const listener of eventListeners) listener(event); };
   return { connection, emit };
@@ -368,16 +372,17 @@ describe('cloud task runtime', () => {
 
       maintenance = false;
       vi.mocked(connection.call).mockClear();
-      const created = Promise.withResolvers<void>();
+      // The pass reads the write-backs last.
+      const over = Promise.withResolvers<void>();
       const answers = host.getMockImplementation()!;
       host.mockImplementation(async (action: string, sent: Record<string, unknown> = {}) => {
         const answer = await answers(action, sent);
-        if (action === 'upload.created') created.resolve();
+        if (action === 'writeBack.list') over.resolve();
         return answer;
       });
       const stop = startCloudTaskWatch(connection, recordingRecorder().recorder);
       try {
-        await created.promise;
+        await over.promise;
         expect(connection.call).toHaveBeenCalledWith('tasks.create', expect.objectContaining({ clientRequestId: record.createRequestId }));
         expect(useCloudTaskStore.getState().links['local-1']).toEqual({ cloudId: 'cloud-1', serverId: 's1' });
         expect(records).toEqual([]);
@@ -598,6 +603,7 @@ describe('cloud task runtime', () => {
         if (action === 'writeBack.list') { again.resolve(); return { ok: true, value: [] }; }
         if (action === 'upload.list') return { ok: true, value: records.map((entry) => ({ ...entry })) };
         if (action === 'upload.forget') { records.splice(0, 1); return { ok: true, value: null }; }
+        if (NO_RECORDS[action]) return { ok: true, value: NO_RECORDS[action]({}) };
         throw new Error(`unexpected host action ${action}`);
       });
       const restarted = startCloudTaskWatch(connection, recordingRecorder().recorder);
@@ -893,6 +899,7 @@ describe('cloud task runtime', () => {
         if (action === 'writeBack.list') { done.resolve(); return { ok: true, value: [] }; }
         if (action === 'upload.list') return { ok: true, value: kept.map((entry) => ({ ...entry })) };
         if (action === 'upload.forget') { kept.splice(0, 1); return { ok: true, value: null }; }
+        if (NO_RECORDS[action]) return { ok: true, value: NO_RECORDS[action](request) };
         throw new Error(`unexpected host action ${action} ${JSON.stringify(request)}`);
       });
       vi.mocked(connection.call).mockImplementation(async (method: string) => {
@@ -1138,6 +1145,7 @@ describe('cloud task runtime', () => {
   describe('startCloudTaskWatch', () => {
     it('deletes the read-only copies of this computer whose cloud task the server lists as deleted, and no conversation this computer writes', async () => {
       vi.useFakeTimers({ now: 1000 });
+      vi.mocked(invoke).mockResolvedValue(null);
       installHost({ 'upload.list': () => [], 'writeBack.list': () => [] });
       const entry = (id: string, readOnly = false) => ({ id, title: id, createdAt: 1, updatedAt: 1, messageCount: 1, ...(readOnly ? { readOnly } : {}) });
       const task = (cloudId: string, serverId = 's1') => ({ cloudId, serverId });

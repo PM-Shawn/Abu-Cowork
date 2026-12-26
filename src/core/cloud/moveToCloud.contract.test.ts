@@ -17,7 +17,7 @@ import { installDesktopGoalPorts } from '@/core/goal/desktopPorts';
 import { publishPluginActivation } from '@/core/plugin/activationPolicy';
 import { rendererConversationFs } from '@/core/session/conversationFsRenderer';
 import { createConversationPaths } from '@/core/session/conversationPaths';
-import { flushIndex, removeIndexEntry, updateIndexEntry } from '@/core/session/conversationStorage';
+import { flushIndex, loadIndex, removeIndexEntry, updateIndexEntry } from '@/core/session/conversationStorage';
 import { MISSING_NOTE, SPILL_NOTE_ENDING } from '@/core/session/toolResultFileReference';
 import { getI18n } from '@/i18n';
 import { useChatStore, waitForConversationPersistence } from '@/stores/chatStore';
@@ -210,7 +210,7 @@ describe('a conversation of this computer that moves to the cloud', { timeout: 6
     desk = operationDesk(line, () => memoryBulk(transfers, line.deviceId));
     await written();
     useHandoffStore.setState({ conversations: {}, moveBacks: {}, sent: {}, serverConversations: {}, writableOn: {}, handOvers: {} });
-    useCloudTaskStore.setState({ links: {}, conversations: {}, goals: {}, sends: {}, offers: {}, messages: {}, needsFolder: {}, uploadRequests: {} });
+    useCloudTaskStore.setState({ links: {}, conversations: {}, goals: {}, sends: {}, offers: {}, messages: {}, needsFolder: {}, uploadRequests: {}, deletions: {}, deletedHere: {} });
     useToastStore.setState({ toasts: [] });
     open();
     await connected();
@@ -576,7 +576,8 @@ describe('a conversation of this computer that moves to the cloud', { timeout: 6
       expect(phase()).toBe('cloud');
     }
     // No move is left claimed: the conversation moves as before once it is on this computer again.
-    useChatStore.setState({ conversationIndex: { [ID]: entryBefore } });
+    await vi.waitFor(async () => expect((await loadIndex()).entries[ID]).toBeUndefined());
+    await written();
     useHandoffStore.setState({ conversations: { [ID]: 'device' } });
     await moveToCloud(ID);
     await settled('cloud');

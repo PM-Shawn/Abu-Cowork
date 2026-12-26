@@ -101,7 +101,7 @@ export default function ConversationSearchModal({ open, onClose }: { open: boole
   const filtering = open && !!snapshot.server && location !== 'all';
   const handoff = useHandoffStore(s => filtering ? s : null);
   const cloudTasks = useCloudTaskStore(useShallow(s => filtering ? {
-    links: s.links, conversations: s.conversations, sends: s.sends, uploadRequests: s.uploadRequests,
+    links: s.links, conversations: s.conversations, sends: s.sends, uploadRequests: s.uploadRequests, copies: s.copies, deletions: s.deletions,
   } : null));
   const conversationIndex = useMemo(() => {
     if (!handoff || !cloudTasks) return index;

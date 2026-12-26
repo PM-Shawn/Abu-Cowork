@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { methods } from '../../../protocol/src/index.ts';
+import { methods, type InputRecord } from '../../../protocol/src/index.ts';
 import { CASES } from '../../../protocol/src/model/cases.ts';
 import { MODEL, runSequence } from '../../../protocol/src/model/runner.ts';
 import { DEVICES, type Op, type World } from '../../../protocol/src/model/types.ts';
 import { LINE, newOperation, nowOf, uuid } from '../../test/cloudOperations';
 import {
-  changedOperation, checkTarget, endedWith, GOVERNED_METHODS, handedOver, movedOn, nextOperation, offerOf, onlyByRecord, OPERATION_KINDS, openedOperation,
-  requestEvent, taskIsThere, writtenOperation, type NewOperation, type Operation, type OperationEvent, type OperationKind,
+  acceptedAfter, changedOperation, checkTarget, endedWith, GOVERNED_METHODS, handedOver, messageTaken, movedOn, nextOperation, offerOf, onlyByRecord,
+  OPERATION_KINDS, openedOperation, requestEvent, takenOffer, taskIsThere, writtenOperation, type NewOperation, type Operation, type OperationEvent, type OperationKind,
 } from './operations';
 
 const opened = (value: NewOperation, position = 1) => openedOperation(value, position, uuid(900 + position));
@@ -227,6 +227,71 @@ describe('taking a record back', () => {
     expect([answered('accepted'), answered('accepted', true)].map(op => taskIsThere(move, op))).toEqual([true, false]);
     // Its end without any answer: it was taken back before anything of it left.
     expect(handedOver(opened(newOperation('toCloud', 1)), { ...revoke(), state: 'prepared' })).toBe(false);
+  });
+});
+
+describe('a message the server took', () => {
+  const RECORD = newOperation('followUp', 1).params.record as InputRecord;
+  const local = { conversationId: 'here', content: 'Words of P', timestamp: 1, text: 'Words of P', imagePaths: [], filePaths: [], folderPath: null };
+  const message = opened(newOperation('followUp', 1, { local }));
+  const answered = (accepted: boolean, fact = 'never', now = nowOf()): Operation =>
+    ({ ...message, state: 'concluded', outcome: { accepted, answer: { record: { fact } }, now } });
+  const revoked = (input: string): Operation => ({
+    ...opened(newOperation('revoke', 2, { targetOpId: message.opId, then: 'return' }), 2), state: 'concluded',
+    outcome: { accepted: true, answer: { input }, now: nowOf({ seq: 12 }) },
+  });
+
+  it('is known from its own answer or that of its revoke', () => {
+    expect([answered(true), answered(false)].map(op => messageTaken(op, undefined))).toEqual([true, false]);
+    expect(['committed', 'withdrawn', 'neverReceived'].map(input => messageTaken(message, revoked(input)))).toEqual([true, false, false]);
+    expect(messageTaken({ ...opened(newOperation('stopTask', 1)), outcome: { accepted: true, answer: {}, now: nowOf() } }, undefined)).toBe(false);
+  });
+
+  it('counts as never taken when it was deleted there before a run had it', () => {
+    const gone = nowOf({ writer: 'none', deleted: true });
+    expect(messageTaken(answered(true, 'never', gone), undefined)).toBe(false);
+    expect(messageTaken(answered(true, 'mayHaveRun', gone), undefined)).toBe(true);
+  });
+
+  it('may have run from then on, and names where', () => {
+    const ran = { ...RECORD, fact: 'mayHaveRun', ranIn: 'notes' };
+    expect(takenOffer(answered(true), undefined, RECORD, false)).toEqual({
+      ...offerOf(message), task: { ...local, record: ran }, accepted: { line: LINE, conversationId: 'notes', seq: 9 },
+    });
+    expect(takenOffer(message, revoked('committed'), RECORD, false).accepted).toMatchObject({ seq: 12 });
+    expect(takenOffer(answered(true), undefined, { ...RECORD, fact: 'mayHaveRun', ranIn: 'elsewhere' }, true))
+      .toEqual({ ...offerOf(message), task: { ...local, record: { ...ran, ranIn: 'elsewhere' } } });
+  });
+
+  it('is kept until the copy on this computer shows it, or cannot show it any more', () => {
+    const kept = takenOffer(answered(true), undefined, RECORD, false);
+    const copy = { line: LINE, conversationId: 'notes', messageIds: ['other'] };
+    expect(acceptedAfter(kept, { ...copy, messageIds: ['other', 'P'] })).toBe('shown');
+    expect(acceptedAfter(kept, { ...copy, messageIds: ['steer-P'] })).toBe('shown');
+    expect(acceptedAfter(kept, copy)).toBe('kept');
+    // A copy read before the server took the message, and one that still has it waiting.
+    expect(acceptedAfter(kept, { ...copy, held: [], seq: 8 })).toBe('kept');
+    expect(acceptedAfter(kept, { ...copy, held: ['P'], seq: 9 })).toBe('kept');
+    expect(acceptedAfter(kept, { ...copy, held: [], seq: 9 })).toBe('shown');
+    expect(acceptedAfter(kept, { ...copy, line: { ...LINE, dataEpoch: 'data-2' }, held: [], seq: 99 })).toBe('offered');
+    expect(acceptedAfter(kept, { ...copy, conversationId: 'another' })).toBe('offered');
+  });
+});
+
+describe('a request to delete or to take back a conversation', () => {
+  it.each(['deleteConversation', 'reclaim'] as const)('ends without an answer once this computer is connected to other server data (%s)', kind => {
+    const op = opened(newOperation(kind, 1));
+    for (const before of [op, writtenOperation(op, 'ask', 5)]) {
+      expect(changedOperation(before, { event: 'lineLeft' })).toMatchObject({ state: 'concluded', outcome: { accepted: false, answer: {} } });
+    }
+  });
+
+  it('says of a conversation taken back that its files were written, once they were', () => {
+    const asked = writtenOperation(opened(newOperation('reclaim', 1)), 'ask', 5);
+    expect(() => changedOperation(asked, { event: 'filesInstalled' })).toThrow();
+    const taken = changedOperation(asked, { event: 'conclude', outcome: { accepted: true, answer: {}, now: nowOf({ writer: 'caller' }) } });
+    expect(taken.installed).toBeUndefined();
+    expect(changedOperation(taken, { event: 'filesInstalled' })).toMatchObject({ state: 'concluded', installed: true });
   });
 });
 

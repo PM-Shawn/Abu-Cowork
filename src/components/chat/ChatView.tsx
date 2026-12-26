@@ -112,12 +112,14 @@ import ConversationAppBadge from './ConversationAppBadge';
 import ConversationAppNotice from './ConversationAppNotice';
 import ConversationLocationMenu from '@/components/cloud/ConversationLocationMenu';
 import ConversationLocationBadge from '@/components/cloud/ConversationLocationBadge';
+import DeletingBar from '@/components/cloud/DeletingBar';
 import HandoffWaitingBar from '@/components/cloud/HandoffWaitingBar';
+import TakeBackBar from '@/components/cloud/TakeBackBar';
 import CloudSendNotice from '@/components/cloud/CloudSendNotice';
 import CloudMessageNotice from '@/components/cloud/CloudMessageNotice';
 import CloudTaskStatus, { CloudTaskFailure } from '@/components/cloud/CloudTaskStatusCard';
 import { cloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
-import { RpcErrorCode } from '@abu/protocol';
+import { RpcErrorCode, type ConversationSnapshot } from '@abu/protocol';
 import { isConnectionLoss } from '@/core/cloud/bridge';
 import { CloudDisconnectedError, CloudRpcError } from '@/core/cloud/client';
 import { lineOf, sameLine, type DataLine } from '@/core/cloud/dataLine';
@@ -135,8 +137,8 @@ import {
 import { currentDestination, sendNewTask } from '@/core/cloud/cloudSend';
 import { savedImagePaths } from '@/core/cloud/messageFiles';
 import type { LocalOffer, LocalTask } from '@/core/cloud/operations';
-import { acknowledgeInstalled } from '@/core/cloud/opRunner';
-import { useCloudConversationId, useIsCloudConversation } from '@/hooks/useConversationMove';
+import { acknowledgeInstalled } from '@/core/cloud/installedMessages';
+import { useCloudConversationId, useConversationDeletion, useConversationPlace, useIsCloudConversation } from '@/hooks/useConversationMove';
 import { useCloudTaskStore, type CloudConversationState, type CloudMessage } from '@/stores/cloudTaskStore';
 import { canQueueInCloud, sameCloudOrigin, getQueuedInputs, subscribeToInputQueue } from '@/core/agent/userInputQueue';
 import { appBindingShown, useAppsLabOn, useSelectedApp } from '@/stores/appStore';
@@ -317,6 +319,8 @@ function useServerConversation(item: CloudConversationState | undefined, snapsho
   const id = item?.id;
   const serverId = item?.serverId;
   const listRevision = item?.listRevision;
+  // No computer has it, so the server's copy is the conversation.
+  const heldByNone = item?.location === 'cloud' || item?.locationCurrent === false;
   // A compaction writes no reply to follow.
   const running = item?.location === 'cloud' && item.compaction?.state !== 'running'
     && (item.status === 'running' || item.status === 'waiting' || item.status === 'retrying');
@@ -381,11 +385,13 @@ function useServerConversation(item: CloudConversationState | undefined, snapsho
         }
       };
       let messages: Message[] | undefined;
-      if (givesSnapshots() && useCloudTaskStore.getState().conversations[id]?.location === 'cloud') {
+      let waiting: ConversationSnapshot | undefined;
+      if (givesSnapshots() && heldByNone) {
         const copy = await readSnapshot(call, id, current).catch(unread);
         if (!copy || !current()) return false;
         // A conversation that has left the cloud is read from the server's copy of the computer that has it.
         if (copy !== 'gone') {
+          waiting = copy;
           keepCopyState(server, id, copy);
           const files = filesOf(copy, id);
           messages = projectLedger({ ledgerText: files['messages.jsonl'], snapshotText: files['stream-snapshot.json'] && JSON.stringify(files['stream-snapshot.json']) }).messages;
@@ -398,8 +404,7 @@ function useServerConversation(item: CloudConversationState | undefined, snapsho
       const row = useCloudTaskStore.getState().conversations[id];
       if (!copy?.readOnly || !row || chat.activeConversationId !== id || chat.conversationIndex[id]) return false;
       if (row.listOrigin && row.listRevision === snapshot.revision) {
-        await acknowledgeInstalled(id, { ...row.listOrigin, conversationId: id },
-          messages.filter(message => message.role === 'user' && message.runState !== 'pending').map(message => message.id));
+        await acknowledgeInstalled(id, { ...row.listOrigin, conversationId: id }, messages, waiting);
         if (!current()) return false;
       }
       displayCloudConversation(id, { ...copy, title: row.title, updatedAt: row.updatedAt,
@@ -414,7 +419,7 @@ function useServerConversation(item: CloudConversationState | undefined, snapsho
     readRef.current = read;
     if (!localId || useCloudTaskStore.getState().runHistory[id]?.unread || supportsLiveOutput()) void read();
     return () => { generation++; readRef.current = null; if (stop) stop(); };
-  }, [id, serverId, listRevision, snapshot, localId]);
+  }, [id, serverId, listRevision, snapshot, localId, heldByNone]);
   // A final run.state can arrive without another conversation.lines event.
   useEffect(() => {
     if (unread && startedFor.current !== unread) void readRef.current?.();
@@ -474,6 +479,8 @@ export default function ChatView({
   const activeCloudGoalConversation = useCloudGoalConversation(activeConvId);
   const activeCloudGoal = useCloudTaskStore((s) => (activeCloudGoalConversation ? s.goals[activeCloudGoalConversation] : undefined));
   const sendingToCloud = useHandoffStore(s => Boolean(activeConvId && s.handOvers[activeConvId]));
+  const activePlace = useConversationPlace(activeConvId ?? null);
+  const deletion = useConversationDeletion(activeConvId ?? '');
   const imageRequestIds = activeConv?.messages.flatMap(message => message.imageEditRequest ? [message.imageEditRequest.id] : []).join(',') ?? '';
   useEffect(() => {
     if (activeConvId && imageRequestIds) void refreshMediaJobs(activeConvId);
@@ -2524,7 +2531,7 @@ export default function ChatView({
           {(activeCloudGoalConversation ? activeCloudGoal : activeConv.goal) && <GoalBar key={`goal-${activeConv.id}`} conversationId={activeConv.id} />}
           {/* Staged mid-task messages — cancellable pills at the composer's
               top-right edge; they enter the transcript when the loop drains them */}
-          {!mirror && <QueuedMessagesStrip conversationId={activeConv.id} locked={sendingToCloud} localReadOnly={activeConvIsCloud || activeConv.readOnly}
+          {!mirror && <QueuedMessagesStrip conversationId={activeConv.id} locked={sendingToCloud || Boolean(deletion)} localReadOnly={activeConvIsCloud || activeConv.readOnly}
             cloudOrigin={cloudOrigin}
             remote={waiting}
             copy={waiting && cloudCopy}
@@ -2569,6 +2576,8 @@ export default function ChatView({
           />}
           {activeConv.appBinding && appBindingShown(activeConv.appBinding, appsLabOn) && <ConversationAppNotice binding={activeConv.appBinding} />}
           <HandoffWaitingBar conversationId={activeConv.id} />
+          {!deletion && <TakeBackBar conversationId={activeConv.id} />}
+          <DeletingBar conversationId={activeConv.id} />
           {(activeConvIsCloud || activeConvNeedsFolder) && (
             <CloudTaskStatus
               key={activeConv.id}
@@ -2579,8 +2588,9 @@ export default function ChatView({
           )}
           {/* Server transcripts take follow-ups at the conversation's current location. */}
           {(sendingToCloud || (activeConv.readOnly && !activeConv.importedFrom && !activeConvIsCloud && !mirror))
-            ? <p role="status" className="text-ui text-label-secondary">{t.cloudRun.localDispatchUnavailable}</p>
-            : <ChatInput
+            ? !deletion && activePlace?.move !== 'takeBack'
+              && <p role="status" className="text-ui text-label-secondary">{t.cloudRun.localDispatchUnavailable}</p>
+            : !deletion && <ChatInput
                 variant="chat"
                 onSend={handleSend}
                 answeringCloudQuestion={cloudState?.waitingFor === 'question'}

@@ -118,6 +118,8 @@ export interface CallOptions {
    * carried the request out all the same.
    */
   signal?: AbortSignal;
+  /** Called once the request of a record has left, before its answer is there (`callRecorded`). */
+  onSent?: () => void;
 }
 
 /**
@@ -288,7 +290,7 @@ export class CloudClient {
    * Sends a request of a record. The answer comes with the record as it was saved; without one,
    * nothing was sent and the result says why. A refusal of the server is an answer as well.
    */
-  async callRecorded<M extends RpcMethod>(step: RecordStep, method: M, params: Params<M>, { signal }: CallOptions = {}): Promise<RecordedAnswer<M>> {
+  async callRecorded<M extends RpcMethod>(step: RecordStep, method: M, params: Params<M>, { signal, onSent }: CallOptions = {}): Promise<RecordedAnswer<M>> {
     const link = this.link;
     if (!link || this.state !== 'connected') throw new CloudDisconnectedError();
     if (!link.sendRecorded) throw new Error('This link keeps no records');
@@ -308,7 +310,11 @@ export class CloudClient {
     try {
       // The answer can arrive before the main process has reported the write.
       const [saved, answered] = await Promise.all([
-        link.sendRecorded(step, line).then(result => { if (!result.sent) unsent(); return result; }), answer,
+        link.sendRecorded(step, line).then(result => {
+          if (result.sent) onSent?.();
+          else unsent();
+          return result;
+        }), answer,
       ]);
       return saved.sent ? { ...saved, ...answered! } : saved;
     } finally {

@@ -51,6 +51,8 @@ export interface CloudConversationState {
   runId?: string;
   title: string;
   location: 'cloud' | 'device';
+  /** False for a place that only a restored backup, or a removed computer, stands for. */
+  locationCurrent?: boolean;
   deviceId?: string;
   deviceName?: string;
   remoteControl?: ListedConversations[number]['remoteControl'];
@@ -220,6 +222,13 @@ export interface CloudTaskLink {
   serverId: string;
 }
 
+/** A delete of a cloud conversation, as the main process keeps it. */
+export interface CloudDeletionRecord {
+  opId: string;
+  /** The request has gone out: it cannot be cancelled any more. */
+  asked: boolean;
+}
+
 interface CloudTaskState {
   /** Server conversation id → unfinished run (false) or unread end (true). Read ends have no entry. */
   runHistory: Record<string, { serverId?: string; dataEpoch?: string; unread: boolean }>;
@@ -262,6 +271,8 @@ interface CloudTaskState {
   resultFiles: Record<string, CloudResultFile[]>;
   /** Server conversation ids this computer had the server delete, until the next list is read. */
   deletedHere: Record<string, true>;
+  /** Server conversation id → its delete that the person asked for on this computer and that has not ended. */
+  deletions: Record<string, CloudDeletionRecord>;
   cloudFolders: CloudFolderSummary[];
   /** Whose list `conversations` was read as: the server, this computer's device there, and the server's data epoch. */
   listedUnder?: CloudListOrigin;
@@ -383,10 +394,8 @@ interface CloudTaskActions {
   /** What the main process keeps of new tasks: every send with a record, and every offer, takes the place of the earlier ones. */
   setTaskRecords: (sends: Record<string, CloudSendState>, offers: Record<string, LocalOffer>) => void;
   setOffer: (localId: string, offer: LocalOffer | null) => void;
-  /** What the main process keeps of later messages and other requests. The messages the server has accepted stay. */
+  /** What the main process keeps of later messages and other requests. */
   setMessageRecords: (messages: Record<string, CloudMessage[]>, asking: Record<string, CloudRequest[]>) => void;
-  /** The server has the message, and the conversation shows it from here until its own copy has it. */
-  acceptMessage: (localId: string, message: CloudMessage) => void;
   setCopy: (cloudId: string, copy: CloudCopy) => void;
   /** The conversation shows these messages itself, or shows them no more. */
   dropMessages: (localId: string, messageIds: ReadonlySet<string>) => void;
@@ -436,6 +445,7 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
       needsFolder: {},
       resultFiles: {},
       deletedHere: {},
+      deletions: {},
       cloudFolders: [],
 
       link: (localId, cloudId, serverId) => set((state) => ({ links: { ...state.links, [localId]: { cloudId, serverId } } })),
@@ -606,23 +616,7 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
         else next[localId] = offer;
         return { offers: next };
       }),
-      setMessageRecords: (records, asking) => set((state) => {
-        const messages = { ...records };
-        for (const [localId, before] of Object.entries(state.messages)) {
-          const accepted = before.filter((message) => message.state === 'accepted');
-          if (!accepted.length) continue;
-          const ids = new Set(accepted.map(({ messageId }) => messageId));
-          messages[localId] = [...accepted, ...(records[localId] ?? []).filter(({ messageId }) => !ids.has(messageId))];
-        }
-        return { messages, asking };
-      }),
-      acceptMessage: (localId, message) => set((state) => ({
-        messages: {
-          ...state.messages,
-          [localId]: [...(state.messages[localId] ?? []).filter(({ messageId }) => messageId !== message.messageId), message]
-            .sort((a, b) => Number(a.state !== 'accepted') - Number(b.state !== 'accepted')),
-        },
-      })),
+      setMessageRecords: (messages, asking) => set({ messages, asking }),
       setCopy: (cloudId, copy) => set((state) => ({ copies: { ...state.copies, [cloudId]: copy } })),
       dropMessages: (localId, messageIds) => set((state) => {
         const before = state.messages[localId];

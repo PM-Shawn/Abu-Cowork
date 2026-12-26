@@ -1,26 +1,35 @@
+import type { ConversationNow } from '@abu/protocol';
 import type { ConversationMeta } from '@/core/session/conversationStorage';
 import { linkedCloudId, type useCloudTaskStore } from '@/stores/cloudTaskStore';
 import type { PairedServer } from './client';
 import type { CloudSnapshot } from './connection';
+import { sameLine } from './dataLine';
 import type { HandoffState, useHandoffStore } from './handoffStore';
 
 type HandoffRecords = ReturnType<typeof useHandoffStore.getState>;
 type CloudTaskRecords = ReturnType<typeof useCloudTaskStore.getState>;
 
+/**
+ * Whether no computer writes the conversation and the server only knows its place from a restored
+ * backup, or from a computer that was removed: the first computer that asks takes it.
+ */
+export const nobodyWrites = ({ writer, fromBackup }: Pick<ConversationNow, 'writer' | 'fromBackup'>): boolean =>
+  fromBackup || writer === 'stale' || writer === 'callerStale';
+
 export interface ConversationPlaceInput {
   /** The connection's state, and the server this computer is paired with by its two ids. */
-  snapshot: { status: CloudSnapshot['status']; server: Pick<PairedServer, 'serverId' | 'deviceId'> | null };
+  snapshot: Pick<CloudSnapshot, 'status' | 'dataEpoch'> & { server: Pick<PairedServer, 'serverId' | 'deviceId'> | null };
   /** The conversation's entry in the index of this computer; undefined while it is not listed. */
   entry: Pick<ConversationMeta, 'readOnly' | 'importedFrom'> | undefined;
   handoff: Pick<HandoffRecords, 'conversations' | 'moveBacks' | 'handOvers' | 'sent' | 'serverConversations'>;
-  cloudTasks: Pick<CloudTaskRecords, 'links' | 'sends' | 'uploadRequests' | 'conversations'>;
+  cloudTasks: Pick<CloudTaskRecords, 'links' | 'sends' | 'uploadRequests' | 'conversations' | 'copies' | 'deletions'>;
 }
 
 export interface ConversationPlace {
   /** Where the conversation runs: the location tag beside its title. */
   location: 'device' | 'cloud';
-  /** The move the conversation menu offers: 「交给云端继续」 or 「移回这台电脑」; null offers none. */
-  move: 'toCloud' | 'toDevice' | null;
+  /** The move the conversation menu offers: 「交给云端继续」, 「移回这台电脑」 or 「取回到这台电脑」; null offers none. */
+  move: 'toCloud' | 'toDevice' | 'takeBack' | null;
   /** Whether the offered move can be chosen now: a move under way holds it. */
   moveAvailable: boolean;
   /** The move that waits for the step in progress to finish, which the user can cancel. */
@@ -48,7 +57,10 @@ export function conversationPlace(id: string, { snapshot, entry, handoff, cloudT
   const movable = snapshot.status === 'connected' && server !== null && entry !== undefined && !entry.importedFrom && !sending;
   let move: ConversationPlace['move'] = null;
   let moveAvailable = false;
-  if (movable && location === 'device') {
+  if (takesBack(id, { snapshot, entry, handoff, cloudTasks }) && !sending) {
+    move = 'takeBack';
+    moveAvailable = !handoff.moveBacks[id] && !cloudTasks.deletions[serverIdOf(id, server?.serverId, handoff, cloudTasks)];
+  } else if (movable && location === 'device') {
     const moving = (phase !== undefined && MOVING_TO_CLOUD.has(phase)) || handoff.handOvers[id] !== undefined;
     // A read-only copy that is no move under way cannot be sent: its record is another computer's.
     if (moving || !entry.readOnly) {
@@ -57,7 +69,8 @@ export function conversationPlace(id: string, { snapshot, entry, handoff, cloudT
     }
   } else if (movable && location === 'cloud') {
     move = 'toDevice';
-    moveAvailable = !(phase !== undefined && MOVING_TO_DEVICE.has(phase)) && !handoff.moveBacks[id];
+    moveAvailable = !(phase !== undefined && MOVING_TO_DEVICE.has(phase)) && !handoff.moveBacks[id]
+      && !cloudTasks.deletions[serverIdOf(id, server.serverId, handoff, cloudTasks)];
   }
   return {
     location,
@@ -91,6 +104,21 @@ export function cloudConversationOf(id: string, { snapshot, handoff, cloudTasks 
   return named?.serverId === server.serverId ? named.conversationId : id;
 }
 
+/** The id the paired server knows the conversation `id` of this computer by, wherever it is. */
+export function serverIdOf(
+  id: string, serverId: string | undefined, handoff: Pick<HandoffRecords, 'serverConversations'>, cloudTasks: Pick<CloudTaskRecords, 'links'>,
+): string {
+  const named = handoff.serverConversations[id];
+  return named !== undefined && named.serverId === serverId ? named.conversationId : linkedCloudId(cloudTasks.links, id, serverId) ?? id;
+}
+
+/** Whether the person can take the conversation back: the copy read under the present data says that nobody writes it. */
+function takesBack(id: string, { snapshot: { status, server, dataEpoch }, entry, handoff, cloudTasks }: ConversationPlaceInput): boolean {
+  if (status !== 'connected' || !server || dataEpoch === undefined || (entry && (!entry.readOnly || entry.importedFrom))) return false;
+  const copy = cloudTasks.copies[serverIdOf(id, server.serverId, handoff, cloudTasks)];
+  return copy !== undefined && sameLine(copy.line, { serverId: server.serverId, deviceId: server.deviceId, dataEpoch }) && nobodyWrites(copy.now);
+}
+
 function placeOf(
   id: string,
   phase: HandoffState | undefined,
@@ -105,9 +133,7 @@ function placeOf(
   const linked = linkedCloudId(cloudTasks.links, id, serverId);
   if (!linked && (cloudTasks.sends[id] || cloudTasks.uploadRequests[id])) return 'cloud';
   if (serverId === undefined) return 'device';
-  const named = handoff.serverConversations[id];
-  const cloudId = named?.serverId === serverId ? named.conversationId : linked ?? id;
-  const listed = cloudTasks.conversations[cloudId];
+  const listed = cloudTasks.conversations[serverIdOf(id, serverId, handoff, cloudTasks)];
   if (listed) return listed.location === 'cloud' ? 'cloud' : 'device';
   if (linked) return 'cloud';
   const sent = handoff.sent[id];

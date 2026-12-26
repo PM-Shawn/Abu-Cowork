@@ -1,11 +1,10 @@
 // @vitest-environment happy-dom
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { invoke } from '@tauri-apps/api/core';
-import { RpcErrorCode } from '@abu/protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import ToasterMount from '@/components/common/ToasterMount';
 import { DesignSystemProvider } from '@/components/ds/provider';
-import { CloudDisconnectedError, CloudRpcError, type CloudEvent, type PairedServer } from '@/core/cloud/client';
+import type { CloudEvent, PairedServer } from '@/core/cloud/client';
 import { cloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
 import { fakeRequests } from '@/test/cloudRequests';
 import { useHandoffStore } from '@/core/cloud/handoffStore';
@@ -15,7 +14,16 @@ import { useCloudTaskStore, type CloudConversationState } from '@/stores/cloudTa
 import { useToastStore } from '@/stores/toastStore';
 import CloudManagement from './CloudManagement';
 
+// The delete of a cloud conversation is a record of its own (`conversationDeletion.contract.test.ts`).
+// Here it is a boundary: what the page asks for, and what it shows after each outcome.
+const cloud = vi.hoisted(() => ({ delete: vi.fn() }));
+vi.mock('@/core/cloud/conversationDeletion', async (original) => ({
+  ...await original<typeof import('@/core/cloud/conversationDeletion')>(),
+  deleteCloudConversation: (cloudId: string, line: unknown) => cloud.delete(cloudId, line),
+}));
+
 const SERVER = { serverId: 'server', deviceId: 'office' } as PairedServer;
+const LINE = { serverId: 'server', deviceId: 'office', dataEpoch: 'epoch-1' };
 const listed = (id: string, location: 'cloud' | 'device'): CloudConversationState =>
   ({ id, title: id, location, status: 'finished', updatedAt: 1, serverId: 'server', ...(location === 'device' ? { deviceId: 'laptop' } : {}) });
 
@@ -23,30 +31,34 @@ describe('占用空间 in 设置 → 云端', () => {
   // The server as the computer sees it: the conversations it measures, and its free space.
   let stored: Array<{ conversationId: string; title: string; bytes: number }>;
   let status: CloudSnapshot['status'];
-  let answerDelete: (id: string) => Promise<unknown>;
   let call: ReturnType<typeof vi.fn>;
   let emit: (event: CloudEvent) => void;
-  // Running background commands of this computer per conversation, and what happened in which order.
+  // Running background commands of this computer per conversation.
   let running: Map<string, number>;
-  let order: string[];
   const sent = (method: string) => call.mock.calls.filter(([name]) => name === method).map(([, params]) => params as { id?: string });
-  const notice = (text: string) => within(screen.getByRole('region', { name: '通知' })).queryByText(text);
+  /** What a completed delete leaves on this computer. */
+  function leaves(id: string) {
+    const { links, forgetConversation } = useCloudTaskStore.getState();
+    const local = Object.keys(links).find((key) => links[key]!.cloudId === id);
+    if (local) useChatStore.setState((state) => { delete state.conversationIndex[local]; });
+    forgetConversation(id, { deletedHere: true });
+    return 'deleted';
+  }
 
   beforeEach(() => {
     initLanguage('zh-CN');
     status = 'connected';
-    order = [];
     running = new Map();
     stored = [
       { conversationId: 'report', title: '季度报告', bytes: 4_000_000 },
       { conversationId: 'draft', title: '草稿', bytes: 2_000_000 },
       { conversationId: 'laptop-notes', title: '笔记', bytes: 1_000 },
     ];
-    answerDelete = async (id) => {
+    cloud.delete.mockReset().mockImplementation(async (id: string) => {
       stored = stored.filter((item) => item.conversationId !== id);
-      return { ok: true };
-    };
-    call = vi.fn(async (method: string, params?: { id?: string }) => {
+      return leaves(id);
+    });
+    call = vi.fn(async (method: string) => {
       switch (method) {
         case 'settings.get': return { concurrency: 2, autoUpdate: false, autoBackup: false, backupKeySet: false };
         case 'storage.usage': return {
@@ -54,10 +66,6 @@ describe('占用空间 in 设置 → 云端', () => {
           totalBytes: 100_000_000, freeBytes: 100_000_000 - stored.reduce((sum, item) => sum + item.bytes, 0), capacityKind: 'disk',
         };
         case 'update.status': return { state: 'idle' };
-        case 'conversations.list': return { items: stored.map((item) => ({ id: item.conversationId })), deletedIds: [], deletedCursor: 0 };
-        case 'conversations.delete':
-          order.push('server delete');
-          return answerDelete(params!.id!);
         default: throw new Error(method);
       }
     });
@@ -70,17 +78,12 @@ describe('占用空间 in 设置 → 云端', () => {
     });
     vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
       const conversationId = (args as { conversationId?: string } | undefined)?.conversationId ?? '';
-      if (cmd === 'background_command_running_count') return running.get(conversationId) ?? 0;
-      if (cmd === 'background_command_stop_conversation') {
-        order.push('stop commands');
-        running.delete(conversationId);
-      }
-      return null;
+      return cmd === 'background_command_running_count' ? running.get(conversationId) ?? 0 : null;
     });
     useChatStore.setState({ conversations: {}, conversationIndex: {}, activeConversationId: null, loadFailures: {} });
     useHandoffStore.setState({ conversations: {}, moveBacks: {}, handOvers: {}, epochs: {}, sent: {}, serverConversations: {} });
     useCloudTaskStore.setState({
-      links: {}, goals: {}, sends: {}, uploadRequests: {}, writeBackTurns: {},
+      links: {}, goals: {}, sends: {}, uploadRequests: {}, writeBackTurns: {}, deletions: {}, deletedHere: {},
       conversations: { report: listed('report', 'cloud'), draft: listed('draft', 'cloud'), 'laptop-notes': listed('laptop-notes', 'device') },
     });
   });
@@ -160,8 +163,7 @@ describe('占用空间 in 设置 → 云端', () => {
 
     await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
     await act(async () => {});
-    expect(sent('conversations.delete')).toEqual([]);
-    expect(order).toEqual([]);
+    expect(cloud.delete).not.toHaveBeenCalled();
     expect(useChatStore.getState().conversationIndex[local]).toBeDefined();
     expect(deleteButton('季度报告')).toBeNull();
   });
@@ -173,22 +175,22 @@ describe('占用空间 in 设置 → 云端', () => {
     const question = await screen.findByRole('alertdialog', { name: '删除这个对话？' });
     expect(within(question).getByText('「季度报告」的结果和文件夹副本一起删除。')).toBeInTheDocument();
     expect(screen.getAllByRole('alertdialog')).toHaveLength(1);
-    expect(sent('conversations.delete')).toEqual([]);
+    expect(cloud.delete).not.toHaveBeenCalled();
     fireEvent.click(within(question).getByRole('button', { name: '取消' }));
 
     await waitFor(() => expect(screen.queryByRole('alertdialog')).toBeNull());
-    expect(sent('conversations.delete')).toEqual([]);
+    expect(cloud.delete).not.toHaveBeenCalled();
     expect(deleteButton('季度报告')).not.toBeNull();
   });
 
-  it('deletes the conversation on the server, with the conversation here that shows it, and reads the list and the free space again', async () => {
+  it('deletes the conversation that shows here as well, and reads the free space again', async () => {
     const local = localReport();
     await open();
     expect(screen.getByText('94 MB')).toBeInTheDocument();
     await confirmDelete('季度报告');
 
     await waitFor(() => expect(screen.queryByText('季度报告')).toBeNull());
-    expect(sent('conversations.delete')).toEqual([{ id: 'report', clientRequestId: expect.any(String) }]);
+    expect(cloud.delete).toHaveBeenCalledExactlyOnceWith('report', LINE);
     await waitFor(() => expect(screen.getByText('98 MB')).toBeInTheDocument());
     expect(sent('storage.usage')).toHaveLength(2);
     expect(useChatStore.getState().conversationIndex[local]).toBeUndefined();
@@ -199,7 +201,7 @@ describe('占用空间 in 设置 → 云端', () => {
   it('keeps showing a deleted conversation whose files the server has not removed, and reads the space again when the server says it changed', async () => {
     await open();
     // The server has deleted the conversation and still holds its files.
-    answerDelete = async () => ({ ok: true });
+    cloud.delete.mockImplementation(async (id: string) => leaves(id));
     await confirmDelete('草稿');
     await waitFor(() => expect(sent('storage.usage')).toHaveLength(2));
     await waitFor(() => expect(screen.getByText('草稿')).toBeInTheDocument());
@@ -219,10 +221,10 @@ describe('占用空间 in 设置 → 云端', () => {
     await open();
     // Two reads asked for in a row; the first answers last, with what the server held before.
     const answers: Array<(usage: unknown) => void> = [];
-    const serve = call.getMockImplementation() as (method: string, params?: { id?: string }) => Promise<unknown>;
-    call.mockImplementation(async (method: string, params?: { id?: string }) => (method === 'storage.usage'
+    const serve = call.getMockImplementation() as (method: string) => Promise<unknown>;
+    call.mockImplementation(async (method: string) => (method === 'storage.usage'
       ? new Promise((resolve) => { answers.push(resolve); })
-      : serve(method, params)));
+      : serve(method)));
     const measured = (names: string[], freeBytes: number) => ({
       conversations: names.map((title) => ({ conversationId: title, title, bytes: 1_000_000 })), cloudFolders: 0, backups: 0,
       totalBytes: 100_000_000, freeBytes, capacityKind: 'disk',
@@ -240,7 +242,7 @@ describe('占用空间 in 设置 → 云端', () => {
     expect(screen.getByText('99 MB')).toBeInTheDocument();
   });
 
-  it('states the running background commands of the conversation in its question, and stops them only once the server has deleted it', async () => {
+  it('states the running background commands of the conversation in its question', async () => {
     const local = localReport();
     running.set(local, 2);
     await open();
@@ -248,26 +250,32 @@ describe('占用空间 in 设置 → 云端', () => {
 
     const question = await screen.findByRole('alertdialog', { name: '这段对话还有 2 个后台命令在运行' });
     expect(within(question).getByText('「季度报告」的结果和文件夹副本一起删除。')).toBeInTheDocument();
-    expect(order).toEqual([]);
+    expect(cloud.delete).not.toHaveBeenCalled();
     fireEvent.click(within(question).getByRole('button', { name: '删除' }));
 
     await waitFor(() => expect(useChatStore.getState().conversationIndex[local]).toBeUndefined());
-    expect(order).toEqual(['server delete', 'stop commands']);
+    expect(cloud.delete).toHaveBeenCalledExactlyOnceWith('report', LINE);
   });
 
-  it('leaves the background commands running when the server refuses the delete', async () => {
-    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+  it.each(['refused', 'unreachable', 'kept'])('keeps the conversation, and offers its delete again, when it was not deleted (%s)', async (outcome) => {
     const local = localReport();
-    running.set(local, 1);
-    answerDelete = async () => { throw new CloudRpcError(RpcErrorCode.requestConflict, 'This clientRequestId was already used for a different request'); };
+    cloud.delete.mockResolvedValue(outcome);
     await open();
-    await confirmDelete('季度报告', '这段对话还有 1 个后台命令在运行');
+    await confirmDelete('季度报告');
 
-    await waitFor(() => expect(notice('没能删除这段对话，请再试一次')).not.toBeNull());
-    expect(order).toEqual(['server delete']);
-    expect(running.get(local)).toBe(1);
+    await waitFor(() => expect(cloud.delete).toHaveBeenCalledOnce());
+    await waitFor(() => expect(deleteButton('季度报告')).not.toHaveAttribute('aria-disabled', 'true'));
     expect(useChatStore.getState().conversationIndex[local]).toBeDefined();
-    expect(deleteButton('季度报告')).not.toBeNull();
+    expect(sent('storage.usage')).toHaveLength(1);
+  });
+
+  it('shows a delete that is on record as under way, and starts no other', async () => {
+    useCloudTaskStore.setState({ deletions: { report: { opId: 'delete-1', asked: true } } });
+    await open();
+    expect(deleteButton('季度报告')).toHaveAttribute('aria-disabled', 'true');
+    fireEvent.click(deleteButton('季度报告')!);
+    await act(async () => {});
+    expect(screen.queryByRole('alertdialog')).toBeNull();
   });
 
   it('offers no delete while the server is not connected', async () => {
@@ -279,21 +287,6 @@ describe('占用空间 in 设置 → 云端', () => {
     expect(screen.getByText('季度报告')).toBeVisible();
     expect(screen.queryByRole('button', { name: /^删除/ })).toBeNull();
     expect(sent('storage.usage')).toEqual([]);
-  });
-
-  it('keeps the conversation and says so when the connection drops under the delete and the server still lists it', async () => {
-    vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    const local = localReport();
-    // The request leaves and no answer comes; the connection is back at once.
-    answerDelete = async () => { throw new CloudDisconnectedError(); };
-    await open();
-    await confirmDelete('季度报告');
-
-    await waitFor(() => expect(notice('连不上服务器，这个对话没有删除，稍后再试')).not.toBeNull());
-    expect(sent('conversations.list')).toHaveLength(1);
-    expect(deleteButton('季度报告')).not.toBeNull();
-    expect(useChatStore.getState().conversationIndex[local]).toBeDefined();
-    expect(sent('storage.usage')).toHaveLength(1);
   });
 
   it('words the button and the question in English', async () => {

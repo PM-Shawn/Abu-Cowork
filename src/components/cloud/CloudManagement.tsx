@@ -453,7 +453,7 @@ function ManagementSections({ connection, server, connected, revision, restoreFo
                 {displayBytes(item.bytes, locale)}
                 {/* Only a conversation that is in the cloud now is deleted from here: one on a computer is that computer's. */}
                 {connected && inCloud(item.conversationId) && <Button size="sm" variant="secondary"
-                  aria-label={format(m.deleteConversation, { name: title })} busy={deleting === item.conversationId}
+                  aria-label={format(m.deleteConversation, { name: title })} busy={deleting === item.conversationId || cloudTasks.deletions[item.conversationId] !== undefined}
                   onClick={() => void deleteConversation(item.conversationId, title)}>{t.common.delete}</Button>}
               </span>
             </SettingRow>

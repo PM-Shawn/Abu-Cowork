@@ -561,6 +561,16 @@ function createCloudHost(options) {
         if (result.done) await copiesOfAttachments().dropUnused();
         return result;
       }
+      case 'operations.shown': {
+        const result = uploadRecords().operations.dispatch(action, request, sender);
+        if (result.over.length > 0) await copiesOfAttachments().dropUnused();
+        return result;
+      }
+      case 'operations.forget': {
+        uploadRecords().operations.dispatch(action, request, sender);
+        await copiesOfAttachments().dropUnused();
+        return null;
+      }
       case 'link.send': {
         const message = controlMessage(request.line);
         // Requests kept in a record go out through `operations.send` alone.

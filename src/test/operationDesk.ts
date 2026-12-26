@@ -7,6 +7,7 @@ import type { DataLine } from '@/core/cloud/dataLine';
 import type { Operation, SendResult, StepResult } from '@/core/cloud/operations';
 
 const load = createRequire(import.meta.url);
+const { createConnectionReads } = load('../../electron/cloud/connectionReads.cjs');
 const { createUploadRecords } = load('../../electron/cloud/uploadRecords.cjs');
 type ShellHost = typeof globalThis & { __ABU_SHELL__?: unknown };
 
@@ -35,6 +36,9 @@ export function operationDesk(line: DataLine, openBulk: () => Bulk = takesAll) {
   mkdirSync(resolve('.agent'), { recursive: true });
   const home = mkdtempSync(resolve('.agent/operation-desk-'));
   let { records, files } = open();
+  /** What the server has said on each connection, as the main process notes it. */
+  const reads = createConnectionReads();
+  let links = 0;
   let window = { isDestroyed: () => false };
   const shell = globalThis as ShellHost;
   const before = shell.__ABU_SHELL__;
@@ -101,14 +105,24 @@ export function operationDesk(line: DataLine, openBulk: () => Bulk = takesAll) {
     transport: (base: CloudTransport): CloudTransport => ({
       async open(server) {
         const link = await base.open(server);
+        const linkId = links += 1;
+        reads.opened(linkId);
         return {
           ...link,
+          async send(text) {
+            reads.asked(linkId, JSON.parse(text));
+            await link.send(text);
+          },
           async sendRecorded(step, text) {
-            const saved: SendResult = records.operations.markSent({ ...step, linkId: 1 }, JSON.parse(text), {
-              sender: window, server: line, reads: { dataEpoch: () => line.dataEpoch, version: () => undefined },
-            });
+            const saved: SendResult = records.operations.markSent({ ...step, linkId }, JSON.parse(text), { sender: window, server: line, reads });
             if (saved.sent) await link.send(text);
             return saved;
+          },
+          async read() {
+            const lines = await link.read();
+            if (Array.isArray(lines)) reads.received(linkId, lines);
+            else reads.ended(linkId);
+            return lines;
           },
         };
       },

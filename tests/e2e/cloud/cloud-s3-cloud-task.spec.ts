@@ -12,6 +12,7 @@ import {
   closeAbuElectron,
   configureLocalMockProvider,
   createElectronDataRoot,
+  pressWhenSettled,
   removeElectronDataRoot,
   type ElectronDataRoot,
 } from '../electronHelpers';
@@ -385,6 +386,56 @@ test.describe('S3 在云端开始任务', () => {
     await expect(next.getByTestId('cloud-message-notice')).toHaveCount(0);
     expect(toolResultsOf('再看一份附件')).toContain(ATTACHMENT_TEXT);
     expect(server!.query("SELECT i.state FROM inputs i JOIN conversations c ON c.id = i.conversation_id WHERE c.location = 'cloud'")).toHaveLength(2);
+  });
+
+  test('S3 Given a cloud conversation, When it is deleted, Then that waits for the server to be online, and it stays away after a restart', async () => {
+    const page = await prepare();
+    await chooseRunLocation(page, '云端');
+    await sendMessage(page, '写一份结果');
+    await cloudTaskFinished(server!, '写一份结果');
+    await expect(page.getByRole('main').getByText('结果写好了。')).toBeVisible({ timeout: TASK_TIMEOUT });
+    const deleted = () => server!.query<{ deleted: number | null }>('SELECT deleted_at AS deleted FROM conversations').map((row) => row.deleted !== null);
+    const showSidebar = page.getByRole('button', { name: /^显示侧栏/ });
+    if (await showSidebar.isVisible()) await showSidebar.click();
+    const row = page.locator('[data-conversation-row]').filter({ hasText: '写一份结果' });
+    const remove = page.getByRole('menuitem', { name: '删除对话' });
+    const openMenu = async () => {
+      await row.first().hover();
+      await row.first().getByRole('button', { name: '更多操作' }).click();
+    };
+
+    await server!.stop();
+    await expect(async () => {
+      await openMenu();
+      const reason = await remove.getAttribute('title');
+      await page.keyboard.press('Escape');
+      expect(reason).toBe('服务器没有在线，连上后才能删除云端对话');
+    }).toPass({ timeout: TASK_TIMEOUT });
+
+    await server!.start();
+    await expect(async () => {
+      await openMenu();
+      const waits = await remove.getAttribute('aria-disabled');
+      if (waits === 'true') await page.keyboard.press('Escape');
+      expect(waits).not.toBe('true');
+    }).toPass({ timeout: TASK_TIMEOUT });
+    await remove.click();
+    const question = page.getByRole('alertdialog', { name: '删除这个对话？' });
+    await expect(question.getByText(/的结果和文件夹副本一起删除。$/)).toBeVisible();
+    expect(deleted()).toEqual([false]);
+    await pressWhenSettled(question.getByRole('button', { name: '删除', exact: true }));
+    await expect(row).toHaveCount(0, { timeout: TASK_TIMEOUT });
+    expect(deleted()).toEqual([true]);
+    await expect(page.getByRole('region', { name: '通知' }).getByText('这个对话已在另一台设备上删除。')).toHaveCount(0);
+
+    await closeAbuElectron(app!);
+    app = undefined;
+    const reopened = await openAbu(dataRoot!);
+    app = reopened.app;
+    const show = reopened.page.getByRole('button', { name: /^显示侧栏/ });
+    if (await show.isVisible()) await show.click();
+    await eventually(() => server!.abu('devices', 'list').includes('在线'), 'the desktop connects again', TASK_TIMEOUT);
+    await expect(reopened.page.locator('[data-conversation-row]').filter({ hasText: '写一份结果' })).toHaveCount(0);
   });
 
   test('S3 Given no folder is chosen, Then the task runs in an empty folder on the server', async () => {

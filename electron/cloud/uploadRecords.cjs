@@ -281,23 +281,34 @@ function movingInputs(db) {
      * The server took them and the conversation was deleted there: each becomes an offer to the
      * person, with what `drafts` shows of it. Returns the offers in the order of the messages.
      */
-    toOffers(opId, drafts) {
-      const taken = rows(opId);
-      if (drafts.length !== taken.length) throw new Error('A message of the move has no draft');
-      return taken.map(row => {
-        const draft = drafts.find(({ messageId }) => messageId === row.message_id);
-        if (!draft || draft.task.conversationId !== row.local_conversation_id) throw new Error('A message of the move has no draft');
-        const record = JSON.parse(row.record);
-        closeInput(db, row, 'ended');
-        return {
-          opId: draft.opId, messageId: randomUUID(), aside: true,
-          origin: { line: { serverId: row.server_id, deviceId: row.device_id, dataEpoch: row.data_epoch }, conversationId: row.conversation_id },
-          task: { ...draft.task, record: { ...record, fact: 'mayHaveRun', ranIn: record.ranIn ?? row.conversation_id } },
-        };
-      });
+    toOffers: (opId, drafts) => offered(rows(opId), drafts),
+    /** The same for those the server has had since, and the copy here never showed. */
+    keptToOffers: (localId, drafts) => offered(db.prepare(`SELECT * FROM local_inputs WHERE local_conversation_id=? AND ${KEPT} ORDER BY position`)
+      .all(localId), drafts),
+    /** The conversation is deleted. What ran here stands in `started_here`, and a move to the cloud still needs the messages it took along. */
+    forget(localId) {
+      db.prepare('DELETE FROM local_inputs WHERE local_conversation_id=? AND op_id IS NULL').run(localId);
+      db.prepare('DELETE FROM sent_messages WHERE local_conversation_id=?').run(localId);
     },
   };
+  function offered(taken, drafts) {
+    if (drafts.length !== taken.length) throw new Error('A message of the move has no draft');
+    return taken.map(row => {
+      const draft = drafts.find(({ messageId }) => messageId === row.message_id);
+      if (!draft || draft.task.conversationId !== row.local_conversation_id) throw new Error('A message of the move has no draft');
+      const record = JSON.parse(row.record);
+      closeInput(db, row, 'ended');
+      return {
+        opId: draft.opId, messageId: randomUUID(), aside: true,
+        origin: { line: { serverId: row.server_id, deviceId: row.device_id, dataEpoch: row.data_epoch }, conversationId: row.conversation_id },
+        task: { ...draft.task, record: { ...record, fact: 'mayHaveRun', ranIn: record.ranIn ?? row.conversation_id } },
+      };
+    });
+  }
 }
+
+/** The rows of messages the server has and the conversation here does not show yet. */
+const KEPT = "accepted=1 AND op_id IS NULL AND state!='ended'";
 
 /** The messages of `src/core/cloud/pendingOps.ts`. `keepOffer` keeps one for the message field, in the same transaction. */
 function pendingActions(db, decode, keepOffer) {
@@ -415,7 +426,13 @@ function pendingActions(db, decode, keepOffer) {
       if (p.messageIds) return db.prepare(`SELECT * FROM local_inputs WHERE local_conversation_id=?
         AND message_id IN (SELECT value FROM json_each(?)) ORDER BY position`).all(p.localConversationId, JSON.stringify(p.messageIds)).map(read);
       if (p.handoffId) return ofMove(p);
+      if (p.localConversationId) {
+        return db.prepare(`SELECT * FROM local_inputs WHERE local_conversation_id=? AND ${KEPT} ORDER BY position`).all(p.localConversationId).map(read);
+      }
       return db.prepare("SELECT * FROM local_inputs WHERE state!='ended' AND accepted=0 ORDER BY position").all().map(read);
+    }
+    if (action === 'inputs.owners') {
+      return db.prepare('SELECT local_conversation_id AS id FROM local_inputs UNION SELECT local_conversation_id FROM sent_messages').all().map(({ id }) => id);
     }
     if (action === 'inputs.receive') return receive(p);
     if (action === 'inputs.confirm') {

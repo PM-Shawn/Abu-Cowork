@@ -372,7 +372,7 @@ describe('a conversation that moves back to this computer', { timeout: 60_000 },
       writes.resolve();
       open();
       await vi.waitFor(() => expect(entry()?.readOnly).toBe(false), { timeout: 15_000 });
-      await vi.waitFor(() => expect(desk.list()).toMatchObject([{ state: 'concluded', moveBack: { filesInstalled: true } }]));
+      await vi.waitFor(() => expect(desk.list()).toMatchObject([{ state: 'concluded', installed: true }]));
       reachable = true;
       await home();
       expect(onServer(id)!.received_at).not.toBeNull();

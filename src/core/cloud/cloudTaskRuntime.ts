@@ -29,7 +29,7 @@ import { CloudHostError, invokeCloud, isConnectionLoss, type CloudAction } from 
 import { cloudConnection, type CloudConnection, type CloudSnapshot } from './connection';
 import { lineOf } from './dataLine';
 import { isCurrentCloudConnection } from './currentConnection';
-import { confirmDeletionUnderWay, deleteCopyOfDeleted } from './conversationDeletion';
+import { deleteCopyOfDeleted, keepServerConversations } from './conversationDeletion';
 import { RpcErrorCode, events } from '@abu/protocol';
 import type { z } from 'zod';
 import { CloudDisconnectedError, CloudRpcError, type CloudEvent, type PairedServer } from './client';
@@ -631,9 +631,13 @@ export function startCloudTaskWatch(
     });
     const result = await deps.call('conversations.list', {}).catch((error: unknown) => listFailed(snapshot, error));
     if (received !== changes) return;
+    const dataEpoch = connection.connectionClock()?.hello.dataEpoch;
+    if (result && current(snapshot)) {
+      await keepServerConversations({ serverId: deps.serverId, deviceId: deps.deviceId, dataEpoch }, result, connection);
+      if (received !== changes) return;
+    }
     received = undefined;
     if (!current(snapshot)) return;
-    const dataEpoch = connection.connectionClock()?.hello.dataEpoch;
     if (result) {
       const deleted = new Set(result.deletedIds);
       useCloudTaskStore.getState().setConversations(result.items, snapshot, changes.filter((event) => !deleted.has(event.conversationId)),
@@ -642,9 +646,6 @@ export function startCloudTaskWatch(
       // answer came, or from another device) takes the read-only copy that shows it with it. A
       // conversation this computer writes stays and shows no cloud task any more.
       for (const cloudId of deleted) {
-        // A delete of this computer that is under way does what is left here itself: it stops the
-        // background commands of the conversation before it deletes it.
-        if (confirmDeletionUnderWay(cloudId, deps.serverId)) continue;
         const localId = localIdForCloud(useCloudTaskStore.getState().links, cloudId, deps.serverId);
         if (localId === undefined) continue;
         // `deleteCopyOfDeleted` reads the copy's entry, in the sidebar or on disk, and keeps one this

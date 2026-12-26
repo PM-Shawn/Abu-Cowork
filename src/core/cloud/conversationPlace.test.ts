@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import type { ConversationNow } from '@abu/protocol';
+import type { CloudCopy } from '@/stores/cloudTaskStore';
 import type { PairedServer } from './client';
 import { cloudConversationOf, conversationPlace, type ConversationPlaceInput } from './conversationPlace';
 
@@ -7,15 +9,16 @@ const SERVER = { serverId: 'server', deviceId: 'office' } as PairedServer;
 function input(patch: {
   status?: ConversationPlaceInput['snapshot']['status'];
   server?: PairedServer | null;
+  dataEpoch?: string;
   entry?: ConversationPlaceInput['entry'] | null;
   handoff?: Partial<ConversationPlaceInput['handoff']>;
   cloudTasks?: Partial<ConversationPlaceInput['cloudTasks']>;
 } = {}): ConversationPlaceInput {
   return {
-    snapshot: { status: patch.status ?? 'connected', server: patch.server === undefined ? SERVER : patch.server },
+    snapshot: { status: patch.status ?? 'connected', server: patch.server === undefined ? SERVER : patch.server, dataEpoch: patch.dataEpoch },
     entry: patch.entry === null ? undefined : patch.entry ?? { readOnly: false },
     handoff: { conversations: {}, moveBacks: {}, handOvers: {}, sent: {}, serverConversations: {}, ...patch.handoff },
-    cloudTasks: { links: {}, sends: {}, uploadRequests: {}, conversations: {}, ...patch.cloudTasks },
+    cloudTasks: { links: {}, sends: {}, uploadRequests: {}, conversations: {}, copies: {}, deletions: {}, ...patch.cloudTasks },
   };
 }
 
@@ -122,6 +125,31 @@ describe('conversationPlace', () => {
         expect(conversationPlace('notes', input({ entry: { readOnly: true }, handoff: { conversations: { notes: phase }, moveBacks: { notes: { opId: 'move' } } } })))
           .toMatchObject({ location: 'cloud', move: 'toDevice', moveAvailable: false, waiting: null });
       }
+    });
+
+    it('is offered to be taken back, in place of 移回这台电脑, once nobody writes it any more', () => {
+      const now = { writer: 'cloud', fromBackup: false } as ConversationNow;
+      const line = { serverId: 'server', deviceId: 'office', dataEpoch: 'epoch-1' };
+      const place = (seen: Partial<ConversationNow>, more: Parameters<typeof input>[0] = {}, copyLine = line) => conversationPlace('notes', input({
+        entry: { readOnly: true }, handoff: { sent: { notes: SENT }, ...more.handoff }, status: more.status, dataEpoch: 'epoch-1',
+        cloudTasks: { copies: { notes: { line: copyLine, now: { ...now, ...seen } } as unknown as CloudCopy }, ...more.cloudTasks },
+      }));
+      expect(place({})).toMatchObject({ move: 'toDevice' });
+      for (const seen of [{ fromBackup: true }, { writer: 'stale' }, { writer: 'callerStale' }] as const) {
+        expect(place(seen)).toMatchObject({ location: 'cloud', move: 'takeBack', moveAvailable: true });
+      }
+      // What was read under other data of the server says nothing about it now.
+      expect(place({ fromBackup: true }, {}, { ...line, dataEpoch: 'epoch-0' })).toMatchObject({ move: 'toDevice' });
+      expect(place({ fromBackup: true }, { status: 'offline' })).toMatchObject({ move: null });
+      expect(place({ fromBackup: true }, { handoff: { moveBacks: { notes: { opId: 'reclaim' } } } })).toMatchObject({ move: 'takeBack', moveAvailable: false });
+      expect(place({ fromBackup: true }, { cloudTasks: { deletions: { notes: { opId: 'delete', asked: false } } } }))
+        .toMatchObject({ move: 'takeBack', moveAvailable: false });
+    });
+
+    it('holds the menu item while its delete is on record', () => {
+      expect(conversationPlace('notes', input({
+        entry: { readOnly: true }, handoff: { sent: { notes: SENT } }, cloudTasks: { deletions: { notes: { opId: 'delete', asked: true } } },
+      }))).toMatchObject({ move: 'toDevice', moveAvailable: false });
     });
 
     it('shows where it is while no server is connected, with no move', () => {

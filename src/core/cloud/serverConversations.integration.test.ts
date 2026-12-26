@@ -6,6 +6,7 @@ import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { createMemoryConversationFs } from '@/test/conversationWriterMemoryFs';
 import { startCloudDesk } from '@/test/cloudDesk';
+import { recordlessShell } from '@/test/uploadRecordAnswers';
 import { setSetting } from '../../../server/src/store/settings';
 import { startAutomationConnection } from './automationConnection';
 import { CloudDisconnectedError, CloudRequestTimeoutError, COPY_REQUEST_TIMEOUT_MS } from './client';
@@ -46,7 +47,8 @@ beforeEach(async () => {
   desk.fullDisk.clear();
   desk.heldWrites.clear();
   desk.waitingWrites.clear();
-  vi.mocked(invoke).mockReset();
+  vi.mocked(invoke).mockReset().mockResolvedValue(null);
+  vi.stubGlobal('__ABU_SHELL__', recordlessShell());
   useChatStore.setState({ conversationIndex: {}, conversations: {} });
   useCloudTaskStore.setState({ links: {} });
   useHandoffStore.setState({ conversations: {}, moveBacks: {}, handOvers: {}, sent: {}, serverConversations: {} });
@@ -251,10 +253,6 @@ describe('the conversations the server started, over the real connection', () =>
   it('reads the new lines of a copy from the events the connection follows, and removes the copy once the server no longer gives it', async () => {
     await cloud.close();
     cloud = await startCloudDesk(desk, NOW, { followEvents: true });
-    vi.stubGlobal('__ABU_SHELL__', { cloud: async (action: string) => {
-      if (action !== 'operations.list') throw new Error(`unexpected host action ${action}`);
-      return { ok: true, value: [] };
-    } });
     cloud.scheduled('weekly-10',line('reply', 'Weekly report ready.'));
     await cloudConnection.start();
     await showServerConversations(session());

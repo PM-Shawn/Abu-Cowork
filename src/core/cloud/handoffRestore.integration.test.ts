@@ -4,7 +4,8 @@ import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
 import { afterEach, beforeEach, expect, it, onTestFinished, vi } from 'vitest';
-import { methods, RpcErrorCode } from '@abu/protocol';
+import { invoke } from '@tauri-apps/api/core';
+import { methods } from '@abu/protocol';
 import { useChatStore } from '@/stores/chatStore';
 import { dequeueNextUserInput, drainQueuedInputs, getQueuedInputs, isUserInputQueuePaused, resumeUserInputQueue } from '@/core/agent/userInputQueue';
 import { useTaskExecutionStore } from '@/stores/taskExecutionStore';
@@ -40,7 +41,7 @@ import packet from '../../../protocol/fixtures/v1/handoff.toCloud.request.json';
 import { packConversation, resumePendingHandoffs, useHandoffStore } from './handoff';
 import { setWritableOn } from './handoffStore';
 import { allowConversationMirror, readConversationFiles, watchConversationMirrors } from './conversationMirror';
-import { CloudDisconnectedError, type CloudClient, type PairedServer } from './client';
+import type { CloudClient, PairedServer } from './client';
 
 // A server restored from a portable backup and the computer that kept working after that
 // backup: the computer's renderer steps against the real server methods, RunService, SQLite
@@ -153,11 +154,22 @@ const location = async (call: typeof host.call) =>
 /** What the computer records of the server it checked last: its data number and the cursor of the deletions it read. */
 const checked = () => ({ [host.serverId]: { dataEpoch: host.dataEpoch, deletedCursor: expect.any(Number) } });
 
+/** The conversation as this computer shows it while nobody writes it: read-only, with nothing asked of the server. */
+const waitsForThePerson = () => {
+  expect(host.entry.readOnly).toBe(true);
+  for (const method of ['handoff.reclaim', 'handoff.release', 'conversations.mirror']) expect(host.call).not.toHaveBeenCalledWith(method, expect.anything());
+};
+
+/** The computer has no request on record. */
+const RECORDS: Record<string, unknown> = {
+  'mirror.watch': null, 'operations.list': [], 'operations.offers': [], 'operations.shown': { over: [], offered: false }, 'operations.forget': null,
+};
 let database: ReturnType<typeof pendingDatabase>;
 beforeEach(() => {
   database = pendingDatabase();
+  vi.mocked(invoke).mockResolvedValue(null);
   vi.stubGlobal('__ABU_SHELL__', { cloud: async (action: string, request: Record<string, unknown>) =>
-    ({ ok: true, value: action === 'mirror.watch' ? null : action === 'operations.list' ? [] : database.dispatch(action, request) }) });
+    ({ ok: true, value: action in RECORDS ? RECORDS[action] : database.dispatch(action, request) }) });
   vi.useFakeTimers();
   vi.setSystemTime(1800000000000);
   host.entry = { ...host.entry, readOnly: false };
@@ -172,7 +184,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-it('stops the cloud run of a conversation the computer took back after the backup the server was restored from', async () => {
+it('shows the restored conversation read-only, and keeps in a copy what this computer wrote in it after the backup', async () => {
   const { store, dispose, clock } = testStore();
   const live = await connect(store);
   try {
@@ -202,22 +214,26 @@ it('stops the cloud run of a conversation the computer took back after the backu
     files.set(createConversationPaths('/Users/testuser/.abu').messagesPath(id), lines.map(line => JSON.stringify(line) + '\n').join(''));
     const restored = await restore(store, staged, clock);
     try {
-      expect(await location(host.call)).toMatchObject({ location: 'cloud' });
+      host.call.mockClear();
       await resumePendingHandoffs();
-      // The server's copy of the conversation is the computer's, from its first line.
-      expect(await location(host.call)).toMatchObject({ location: 'device', deviceId, receivedLines: 2 });
-      expect(readFileSync(join(restored.store.dataDir, 'conversations', id, 'messages.jsonl'), 'utf8')).toContain('Written on the computer after the backup');
+      waitsForThePerson();
+      expect(await location(host.call)).toMatchObject({ location: 'cloud', locationCurrent: false });
+      const [copy] = Object.values(host.others);
+      expect(copy).toMatchObject({ title: 'Notes (copy on this computer)', readOnly: false });
+      expect((await loadMessages(copy.id, { strictRead: true })).map(message => message.content)).toEqual(lines.map(line => line.content));
       expect(restored.store.db.prepare("SELECT state,error FROM runs WHERE id='work'").get()).toEqual({ state: 'stopped', error: null });
       expect(restored.store.db.prepare("SELECT state FROM questions WHERE id='q'").get()).toEqual({ state: 'cancelled' });
       expect(await host.call('handoff.pending', {})).toEqual({ items: [], nextAfter: null });
       expect(await host.call('handoff.toDevice.complete', { conversationId: id, requestId, clientRequestId: newRequestId() })).toEqual({ state: 'cancelled' });
-      expect(host.entry.readOnly).toBe(false);
       expect(useHandoffStore.getState().epochs).toEqual(checked());
+      // A later connection saves no second copy.
+      await resumePendingHandoffs();
+      expect(Object.values(host.others)).toEqual([copy]);
     } finally { await restored.close(); }
   } finally { await live.close(); dispose(); }
 });
 
-it('takes back a conversation it gave to the cloud once a backup that holds the transfer is restored, when its cloud run has stopped', async () => {
+it('leaves a conversation it gave to the cloud, with its messages, to the person once a backup made during its cloud run is restored', async () => {
   const { store, dispose, clock } = testStore();
   const original = new OpeningDriver(join(store.dataDir, 'env'));
   const live = await connect(store, undefined, original);
@@ -241,74 +257,27 @@ it('takes back a conversation it gave to the cloud once a backup that holds the 
     const later = await snapshot(store);
     original.release.resolve();
     await live.close();
-    // Its place in the cloud comes from before the restore, so the computer takes the conversation
-    // back with the inputs it sent.
-    host.call.mockClear();
     host.entry = { ...host.entry, readOnly: true };
-    useHandoffStore.setState({ sent: { [id]: { serverId: host.serverId, deviceId, requestId, queuedInputs: params.package.queuedInputs!, messageCount: 1 } } });
-    const resumed = new OpeningDriver(join(later, 'env'));
-    const after = await restore(store, later, clock, resumed);
-    const deleting = Promise.withResolvers<void>();
-    const finishDeletion = Promise.withResolvers<void>();
+    const sent = { serverId: host.serverId, deviceId, requestId, queuedInputs: params.package.queuedInputs!, messageCount: 1 };
+    useHandoffStore.setState({ sent: { [id]: sent } });
+    const after = await restore(store, later, clock);
     try {
-      // Nothing goes on by itself after the restore; the user continues the conversation in the cloud.
       expect(after.service.activeRun(id)).toBeUndefined();
-      const waiting = after.store.db.prepare("SELECT message_id FROM inputs WHERE conversation_id=? AND state!='ended' ORDER BY position").all(id);
-      after.service.resumeInputs(id, { inputIds: waiting.map(row => String(row.message_id)) });
-      const run = after.service.activeRun(id)!;
-      expect(run.state).toBe('running');
-      await resumed.started.promise;
-      expect(await location(host.call)).toMatchObject({ location: 'cloud', locationCurrent: false });
       writeComputerLines();
+      host.call.mockClear();
       await resumePendingHandoffs();
-      expect(host.call).toHaveBeenCalledWith('handoff.reclaim', expect.objectContaining({ conversationId: id }));
-      expect(await location(host.call)).toMatchObject({ location: 'device', deviceId, locationCurrent: true });
-      // The server takes the computer's copy only once the cloud run of the transfer has stopped:
-      // until then the copy stays read-only, and the computer sends it again 30 seconds later.
-      expect(after.service.run(run.id)).toMatchObject({ state: 'running', stop_at_step_boundary: 1, error: 'restoredElsewhere' });
-      expect(after.store.db.prepare('SELECT 1 FROM conversation_mirrors WHERE conversation_id=?').get(id)).toBeUndefined();
-      expect(host.entry.readOnly).toBe(true);
-      // The mirror can proceed while the stopped run's writable layer is still being removed.
-      const destroy = resumed.destroy.bind(resumed);
-      vi.spyOn(resumed, 'destroy').mockImplementationOnce(async envId => {
-        deleting.resolve();
-        await finishDeletion.promise;
-        await destroy(envId);
-      });
-      resumed.release.resolve();
-      await deleting.promise;
-      expect(after.service.run(run.id)).toMatchObject({ state: 'stopped', error: 'restoredElsewhere' });
-      await vi.advanceTimersByTimeAsync(30_000);
-      await vi.waitFor(() => expect(host.entry.readOnly).toBe(false));
-      expect(needsEnvironmentCleanup(after.store, id)).toBe(true);
-      finishDeletion.resolve();
-      expect(getQueuedInputs(id).map(input => input.text)).toContain('Check the numbers.');
-      expect(useHandoffStore.getState().sent).toEqual({});
-      expect(await location(host.call)).toMatchObject({ location: 'device', deviceId, receivedLines: computerLines.length });
-      // The desktop host answers the request to watch the conversation files.
-      const shell = globalThis as typeof globalThis & { __ABU_SHELL__?: unknown };
-      shell.__ABU_SHELL__ = { cloud: async (action: string) => {
-        if (action !== 'mirror.watch') throw new Error('Unexpected host action: ' + action);
-        return { ok: true, value: null };
-      } };
-      const connection = new AbortController();
-      try {
-        await watchConversationMirrors({ call: host.call, hello: { dataEpoch: host.dataEpoch } } as unknown as CloudClient,
-          { serverId: host.serverId, deviceId } as PairedServer, connection.signal);
-      } finally {
-        connection.abort();
-        delete shell.__ABU_SHELL__;
-      }
-      expect(await location(host.call)).toMatchObject({ location: 'device', deviceId, receivedLines: computerLines.length });
-    } finally {
-      resumed.release.resolve();
-      finishDeletion.resolve();
-      await after.close();
-    }
+      waitsForThePerson();
+      expect(await location(host.call)).toMatchObject({ location: 'cloud', locationCurrent: false });
+      // The messages wait on the server, and the record of the transfer stays with the copy.
+      expect(after.store.db.prepare("SELECT state FROM inputs WHERE conversation_id=? AND message_id='follow-up-1'").get(id)).toEqual({ state: 'waiting' });
+      expect(getQueuedInputs(id)).toEqual([]);
+      expect(useHandoffStore.getState().sent).toEqual({ [id]: sent });
+      expect(after.service.activeRun(id)).toBeUndefined();
+    } finally { await after.close(); }
   } finally { original.release.resolve(); await live.close(); dispose(); }
 });
 
-it('takes back a read-only conversation that a server restored from before its transfer shows on this computer', async () => {
+it('leaves a conversation it gave to the cloud to the person when a server restored from before the transfer shows it on this computer', async () => {
   const { store, dispose, clock } = testStore();
   const live = await connect(store);
   try {
@@ -331,32 +300,18 @@ it('takes back a read-only conversation that a server restored from before its t
     expect(host.entry.readOnly).toBe(true);
     expect(getQueuedInputs(id)).toEqual([]);
     await live.close();
-    // Its copy shows that the cloud answered the first input before the server was restored.
-    const lines = [
-      { id: 'message-1', role: 'user', content: 'Collect the project notes.', timestamp: 1796860800000 },
-      { id: 'moved', role: 'system', content: 'Moved to the cloud', timestamp: 1796860809000 },
-      { id: 'follow-up-1', role: 'user', content: 'Check the numbers.', timestamp: 1796860810000 },
-      { id: 'cloud-2', role: 'assistant', content: 'The numbers add up.', timestamp: 1796860811000 },
-    ];
-    files.set(createConversationPaths('/Users/testuser/.abu').messagesPath(id), lines.map(line => JSON.stringify(line) + '\n').join(''));
+    writeComputerLines();
     const restored = await restore(store, earlier, clock);
     try {
-      expect(await location(host.call)).toMatchObject({ location: 'device', deviceId });
-      await resumePendingHandoffs();
-      expect(host.entry.readOnly).toBe(false);
-      expect(useChatStore.getState().conversationIndex[id].readOnly).toBe(false);
-      expect(getQueuedInputs(id).map(input => input.text)).toEqual(['Update the chart.']);
-      expect(useHandoffStore.getState().conversations[id]).toBe('device');
-      // The server's copy is the computer's again, from its first line.
-      expect(await location(host.call)).toMatchObject({ location: 'device', deviceId, receivedLines: 4 });
-      expect(readFileSync(join(restored.store.dataDir, 'conversations', id, 'messages.jsonl'), 'utf8')).toContain('The numbers add up.');
-      // A later connection finds nothing more to take back.
       host.call.mockClear();
       await resumePendingHandoffs();
-      expect(host.call).not.toHaveBeenCalledWith('conversations.mirror', expect.anything());
-      drainQueuedInputs(id);
-      await restorePendingInputs();
-      expect(getQueuedInputs(id).map(input => input.text)).toEqual(['Update the chart.']);
+      waitsForThePerson();
+      expect(await location(host.call)).toMatchObject({ location: 'device', deviceId, locationCurrent: false });
+      expect(useHandoffStore.getState().conversations[id]).toBe('device');
+      // What only this computer has of the transfer stays: its record, and the messages in the copy.
+      expect(useHandoffStore.getState().sent[id]).toMatchObject({ requestId, queuedInputs });
+      expect((await loadMessages(id, { strictRead: true })).map(message => message.id)).toEqual(computerLines.map(line => line.id));
+      expect(getQueuedInputs(id)).toEqual([]);
     } finally { await restored.close(); }
   } finally { await live.close(); dispose(); }
 });
@@ -379,8 +334,9 @@ it('keeps a read-only conversation that the server shows on another computer', a
 });
 
 /**
- * The computer gives the conversation to the cloud with `queuedInputs`, and then the server is restored from a backup taken before the transfer while the computer's
- * copy holds `lines`. Returns the inputs queued on the computer after it took the conversation back.
+ * The computer gives the conversation to the cloud with `queuedInputs`, and then the server is
+ * restored from a backup taken before the conversation reached it, while the computer's copy holds
+ * `lines`. Returns the inputs queued on the computer once the conversation is its own again.
  */
 async function takeBackAfterRestore(queuedInputs: { id: string; text: string; timestamp: number }[], lines: Record<string, unknown>[]) {
   const { store, dispose, clock } = testStore();
@@ -388,8 +344,6 @@ async function takeBackAfterRestore(queuedInputs: { id: string; text: string; ti
   try {
     live.use();
     const deviceId = host.deviceId;
-    store.db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,device_id,status,created_at,updated_at)
-      VALUES(?,'Notes','device',${DATA_EPOCH_SQL},?,'finished',1,2)`).run(id, deviceId);
     await resumePendingHandoffs();
     const earlier = await snapshot(store);
     const requestId = newRequestId();
@@ -403,6 +357,7 @@ async function takeBackAfterRestore(queuedInputs: { id: string; text: string; ti
     expect(useHandoffStore.getState().sent[id]).toMatchObject({ requestId, queuedInputs });
     await live.close();
     files.set(createConversationPaths('/Users/testuser/.abu').messagesPath(id), lines.map(line => JSON.stringify(line) + '\n').join(''));
+    clock.advance(60_000);
     const restored = await restore(store, earlier, clock);
     try {
       await resumePendingHandoffs();
@@ -476,87 +431,6 @@ it('keeps the record of an accepted transfer while the conversation is in the cl
     store.db.prepare('UPDATE conversations SET deleted_at=3 WHERE id=?').run(id);
     await resumePendingHandoffs();
     expect(useHandoffStore.getState().sent).toEqual({});
-  } finally { await live.close(); dispose(); }
-});
-
-it('leaves read-only a conversation another computer took back first after a restore, and takes back the others', async () => {
-  const { store, dispose, clock } = testStore();
-  const live = await connect(store);
-  try {
-    live.use();
-    const deviceId = host.deviceId;
-    const insert = store.db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,status,permission_mode,origin_device_id,created_at,updated_at)
-      VALUES(?,'Notes','cloud',${DATA_EPOCH_SQL},'finished','standard',?,1,?)`);
-    insert.run(id, deviceId, 3);
-    insert.run('conversation-3', deviceId, 2);
-    host.entry = { ...host.entry, readOnly: true };
-    await resumePendingHandoffs();
-    const staged = await snapshot(store);
-    await live.close();
-    // The computer took both conversations back before the backup was restored and can write them.
-    host.entry = { ...host.entry, readOnly: false };
-    host.others = { 'conversation-3': { ...host.entry, id: 'conversation-3', title: 'Plans' } };
-    const restored = await restore(store, staged, clock);
-    const office = await openFileSession(restored.store, { router: restored.router, events: restored.events, name: 'Office' });
-    try {
-      // Office takes the first conversation back after this computer read the list and before its own request.
-      const call = restored.desk.client.call.bind(restored.desk.client) as typeof host.call;
-      let raced = false;
-      host.call.mockImplementation(async (method: string, params: { conversationId?: string }) => {
-        if (method === 'handoff.reclaim' && params.conversationId === id && !raced) {
-          raced = true;
-          expect(await office.client.call('handoff.reclaim', { conversationId: id, clientRequestId: newRequestId() })).toEqual({ ok: true });
-        }
-        return call(method, params);
-      });
-      await resumePendingHandoffs();
-      expect(raced).toBe(true);
-      expect(host.entry.readOnly).toBe(true);
-      expect(useHandoffStore.getState().conversations[id]).toBe('cloud');
-      expect(await location(host.call)).toMatchObject({ location: 'device', deviceId: office.device.deviceId });
-      expect(host.others['conversation-3'].readOnly).toBe(false);
-      expect(useHandoffStore.getState().conversations['conversation-3']).toBe('device');
-      const items = ((await host.call('conversations.list', {})) as { items: { id: string; location: string; deviceId?: string }[] }).items;
-      expect(items.find(item => item.id === 'conversation-3')).toMatchObject({ location: 'device', deviceId });
-      expect(useHandoffStore.getState().epochs).toEqual(checked());
-    } finally { await office.close(); await restored.close(); }
-  } finally { await live.close(); dispose(); }
-});
-
-it('gives the server the title, time and index of a conversation it took back, older than the restored ones', async () => {
-  const { store, dispose, clock } = testStore();
-  const live = await connect(store);
-  try {
-    live.use();
-    const deviceId = host.deviceId;
-    store.db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,status,permission_mode,origin_device_id,created_at,updated_at)
-      VALUES(?,'Cloud title','cloud',${DATA_EPOCH_SQL},'waiting','standard',?,1,2)`).run(id, deviceId);
-    store.db.prepare("INSERT INTO runs(id,conversation_id,source,state,waiting_for,started_at) VALUES('work',?,'user','waiting','question',1)").run(id);
-    store.db.prepare("INSERT INTO questions(id,run_id,conversation_id,tool_use_id,prompt,revision,state,created_at) VALUES('q','work',?,'ask','{}',0,'pending',1)").run(id);
-    const folder = join(store.dataDir, 'conversations', id);
-    mkdirSync(join(folder, 'runs'), { recursive: true });
-    writeFileSync(join(folder, 'runs', 'work.json'), JSON.stringify({ message: 'Review the notes', hidden: false }));
-    writeFileSync(join(folder, 'index.json'), JSON.stringify({ version: 1, entries: { [id]: { id, title: 'Cloud title', createdAt: 1, updatedAt: 2 } } }));
-    host.entry = { ...host.entry, readOnly: true };
-    await resumePendingHandoffs();
-    const requestId = newRequestId();
-    await live.ready(() => live.desk.client.call('handoff.toDevice.request', { conversationId: id, deviceId, clientRequestId: requestId }));
-    const staged = await snapshot(store);
-    const restoredTime = Number(store.db.prepare('SELECT updated_at FROM conversations WHERE id=?').get(id)!.updated_at);
-    expect(await live.desk.client.call('handoff.toDevice.complete', { conversationId: id, requestId, clientRequestId: newRequestId() })).toEqual({ ok: true });
-    await live.close();
-    // The computer renamed the conversation and wrote in it, at a time before the backup's.
-    host.entry = { ...host.entry, readOnly: false, title: 'Renamed on the computer', updatedAt: restoredTime - 60 * 60_000 };
-    const lines = [{ id: 'first', role: 'user', content: 'Review the notes', timestamp: 1 }, { id: 'newer', role: 'user', content: 'Written on the computer', timestamp: 3 }];
-    files.set(createConversationPaths('/Users/testuser/.abu').messagesPath(id), lines.map(line => JSON.stringify(line) + '\n').join(''));
-    const restored = await restore(store, staged, clock);
-    try {
-      await resumePendingHandoffs();
-      expect(restored.store.db.prepare('SELECT title,location,status,updated_at FROM conversations WHERE id=?').get(id))
-        .toEqual({ title: 'Renamed on the computer', location: 'device', status: 'finished', updated_at: restoredTime - 60 * 60_000 });
-      const index = JSON.parse(readFileSync(join(restored.store.dataDir, 'conversations', id, 'index.json'), 'utf8'));
-      expect(index.entries[id]).toMatchObject({ title: 'Renamed on the computer', updatedAt: restoredTime - 60 * 60_000 });
-    } finally { await restored.close(); }
   } finally { await live.close(); dispose(); }
 });
 
@@ -640,7 +514,7 @@ it('keeps a stopped and cancelled transfer out of a restored mirror through rest
       expect(host.dataEpoch).not.toBe(dataEpoch);
       host.call.mockClear();
       await resumePendingHandoffs();
-      expect(host.entry.readOnly).toBe(false);
+      waitsForThePerson();
       expect.soft(getQueuedInputs(id).map(item => item.id)).not.toContain('P');
       drainQueuedInputs(id);
       database.restart();
@@ -648,6 +522,11 @@ it('keeps a stopped and cancelled transfer out of a restored mirror through rest
       await restorePendingInputs();
       expect.soft(getQueuedInputs(id).map(item => item.id)).not.toContain('P');
       expect(transferred()).toMatchObject([{ ...owner, state: 'ended' }]);
+      // This computer writes it again once the person took it back.
+      await host.call('handoff.reclaim', { conversationId: id, clientRequestId: newRequestId() });
+      await resumePendingHandoffs();
+      expect(host.entry.readOnly).toBe(false);
+      expect(getQueuedInputs(id).map(item => item.id)).not.toContain('P');
       await continueAndCheckMirror(restored.store);
     } finally { await restored.close(); }
   } finally { driver.release.resolve(); await live.close(); dispose(); }
@@ -783,28 +662,6 @@ it.each(['closed', 'open with live steps'])('takes back a conversation it sent t
   } finally { await live.close(); dispose(); }
 });
 
-it('takes back a conversation it can write when the restored server shows it on another computer from before the restore', async () => {
-  const { store, dispose } = testStore();
-  const live = await connect(store);
-  try {
-    live.use();
-    const deviceId = host.deviceId;
-    const office = registerDevice(store, { publicKey: 'office', name: 'Office', type: 'desktop', appVersion: '1', protocolVersion: 1 });
-    // The restored backup shows the conversation on Office, before this computer moved it back from the cloud.
-    store.db.prepare("INSERT INTO conversations(id,title,location,location_epoch,device_id,origin_device_id,status,created_at,updated_at) VALUES(?,'Notes','device','epoch-of-the-backup',?,?,'stopped',1,2)")
-      .run(id, office.deviceId, office.deviceId);
-    mkdirSync(join(store.dataDir, 'conversations', id), { recursive: true });
-    useHandoffStore.setState({ conversations: { [id]: 'device' }, epochs: { [host.serverId]: { dataEpoch: 'epoch-before-the-restore', deletedCursor: 0 } } });
-    writeComputerLines();
-    await resumePendingHandoffs();
-    expect(host.entry.readOnly).toBe(false);
-    expect(useHandoffStore.getState().conversations[id]).toBe('device');
-    expect(await location(host.call)).toMatchObject({ location: 'device', deviceId, locationCurrent: true, receivedLines: 2 });
-    expect(readFileSync(join(store.dataDir, 'conversations', id, 'messages.jsonl'), 'utf8')).toContain('The notes are collected.');
-    expect(useHandoffStore.getState().epochs).toEqual(checked());
-  } finally { await live.close(); dispose(); }
-});
-
 /**
  * The restored server shows the conversation on Office from before the restore, at location
  * revision 1; this computer later gave it to the cloud from revision 3.
@@ -821,21 +678,18 @@ async function sentAfterTheBackup(store: Store, office: string) {
   writeComputerLines();
 }
 
-it('writes a conversation whose transfer the restored server never received only after taking it back from the computer the backup shows', async () => {
+it('keeps read-only a conversation whose transfer the restored server never received, with the record of what it sent', async () => {
   const { store, dispose } = testStore();
   const live = await connect(store);
   try {
     live.use();
-    const deviceId = host.deviceId;
     const office = registerDevice(store, { publicKey: 'office', name: 'Office', type: 'desktop', appVersion: '1', protocolVersion: 1 });
     await sentAfterTheBackup(store, office.deviceId);
+    host.call.mockClear();
     await resumePendingHandoffs();
-    expect(host.call).toHaveBeenCalledWith('handoff.reclaim', expect.objectContaining({ conversationId: id }));
-    expect(await location(host.call)).toMatchObject({ location: 'device', deviceId, locationCurrent: true, receivedLines: 2 });
-    expect(host.entry.readOnly).toBe(false);
-    expect(useHandoffStore.getState().conversations[id]).toBe('device');
-    expect(getQueuedInputs(id).map(input => input.text)).toEqual(['Check the numbers.']);
-    expect(useHandoffStore.getState().sent).toEqual({});
+    waitsForThePerson();
+    expect(await location(host.call)).toMatchObject({ location: 'device', deviceId: office.deviceId, locationCurrent: false });
+    expect(useHandoffStore.getState().sent[id]).toMatchObject({ queuedInputs: queued });
   } finally { await live.close(); dispose(); }
 });
 
@@ -857,30 +711,29 @@ it('keeps read-only a conversation whose transfer the restored server never rece
   } finally { await office.close(); await live.close(); dispose(); }
 });
 
-it('goes on with the other conversations when taking one back fails, and takes that one back at the next connection', async () => {
+it('goes on with the other conversations when reading one fails, and handles that one at the next connection', async () => {
   const { store, dispose } = testStore();
   const live = await connect(store);
   try {
     live.use();
-    const deviceId = host.deviceId;
     const office = registerDevice(store, { publicKey: 'office', name: 'Office', type: 'desktop', appVersion: '1', protocolVersion: 1 });
     const insert = store.db.prepare("INSERT INTO conversations(id,title,location,location_epoch,device_id,status,created_at,updated_at) VALUES(?,'Notes','device','epoch-of-the-backup',?,'stopped',1,2)");
     insert.run(id, office.deviceId);
     insert.run('conversation-3', office.deviceId);
     host.others = { 'conversation-3': { ...host.entry, id: 'conversation-3', title: 'Plans' } };
+    writeComputerLines();
     const call = host.call.getMockImplementation()!;
-    host.call.mockImplementation(async (method: string, params: { conversationId?: string }) => {
-      if (method === 'handoff.reclaim' && params.conversationId === id) throw new Error('The connection dropped');
+    host.call.mockImplementation(async (method: string, params: { id?: string }) => {
+      if (method === 'conversations.read' && params.id === id) throw new Error('The connection dropped');
       return call(method, params);
     });
     await resumePendingHandoffs();
-    const items = () => (host.call('conversations.list', {}) as Promise<{ items: { id: string; deviceId?: string }[] }>).then(list => list.items);
-    expect((await items()).find(item => item.id === 'conversation-3')).toMatchObject({ deviceId });
-    expect((await items()).find(item => item.id === id)).toMatchObject({ deviceId: office.deviceId });
+    expect(host.entry.readOnly).toBe(false);
+    expect(host.others['conversation-3'].readOnly).toBe(true);
     expect(useHandoffStore.getState().epochs).toEqual(checked());
     host.call.mockImplementation(call);
     await resumePendingHandoffs();
-    expect((await items()).find(item => item.id === id)).toMatchObject({ deviceId });
+    expect(host.entry.readOnly).toBe(true);
   } finally { await live.close(); dispose(); }
 });
 
@@ -990,16 +843,8 @@ it('mirrors from the first line and then writes a read-only conversation the ser
     useChatStore.setState({ conversationIndex: { [id]: host.entry }, conversations: {} });
     useHandoffStore.setState({ conversations: { [id]: 'cloud' }, sent: { [id]: { serverId: host.serverId, deviceId, requestId: newRequestId(), queuedInputs: queued, messageCount: 1 } } });
     writeComputerLines();
-    const forward = host.call.getMockImplementation()!;
-    host.call.mockImplementation(async (method: string, params: object) => {
-      const result = await forward(method, params);
-      if (method === 'handoff.reclaim') throw new Error('The connection dropped after the server answered');
-      return result;
-    });
-    await resumePendingHandoffs();
-    expect(await location(forward)).toMatchObject({ location: 'device', deviceId, locationCurrent: true });
-    expect(host.entry.readOnly).toBe(true);
-    host.call.mockImplementation(forward);
+    await host.call('handoff.reclaim', { conversationId: id, clientRequestId: newRequestId() });
+    expect(await location(host.call)).toMatchObject({ location: 'device', deviceId, locationCurrent: true });
     host.call.mockClear();
     await resumePendingHandoffs();
     const mirrors = host.call.mock.calls.filter(([method]) => method === 'conversations.mirror');
@@ -1012,72 +857,6 @@ it('mirrors from the first line and then writes a read-only conversation the ser
     expect(host.entry.readOnly).toBe(false);
     expect(getQueuedInputs(id).map(input => input.text)).toEqual(['Check the numbers.']);
     expect(useHandoffStore.getState().sent).toEqual({});
-  } finally { await live.close(); dispose(); }
-});
-
-it('gives back to the cloud a conversation the restored server shows on this computer when the computer holds no copy to write, so another computer can move it back', async () => {
-  const { store, dispose } = testStore();
-  const live = await connect(store);
-  const office = await openFileSession(store, { router: live.router, events: live.events, name: 'Office' });
-  try {
-    live.use();
-    const deviceId = host.deviceId;
-    const other = 'conversation-4';
-    // The restored backup shows the conversation on this computer; the person removed its copy here since.
-    store.db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,device_id,origin_device_id,status,permission_mode,created_at,updated_at)
-      VALUES(?,'Plans','device','epoch-of-the-backup',?,?,'stopped','standard',1,2)`).run(other, deviceId, deviceId);
-    const folder = join(store.dataDir, 'conversations', other);
-    mkdirSync(folder, { recursive: true });
-    writeFileSync(join(folder, 'index.json'), JSON.stringify({ version: 1, entries: { [other]: { id: other, title: 'Plans', createdAt: 1, updatedAt: 2 } } }));
-    writeFileSync(join(folder, 'messages.jsonl'), JSON.stringify({ id: 'plans-1', role: 'user', content: 'Plan the trip', timestamp: 1 }) + '\n');
-    await resumePendingHandoffs();
-    expect(host.call).toHaveBeenCalledWith('handoff.release', expect.objectContaining({ conversationId: other }));
-    const listed = ((await host.call('conversations.list', {})) as { items: { id: string; locationRevision?: number }[] }).items.find(item => item.id === other);
-    expect(listed).toMatchObject({ location: 'cloud', locationCurrent: false });
-    expect(listed).not.toHaveProperty('deviceId');
-    // A later connection has nothing to give back.
-    host.call.mockClear();
-    await resumePendingHandoffs();
-    expect(host.call).not.toHaveBeenCalledWith('handoff.release', expect.anything());
-    // Office moves the conversation back from the cloud.
-    const requestId = newRequestId();
-    await live.ready(() => office.client.call('handoff.toDevice.request', { conversationId: other, deviceId: office.device.deviceId, locationRevision: listed!.locationRevision ?? 0, clientRequestId: requestId }));
-    expect(await office.client.call('handoff.toDevice.complete', { conversationId: other, requestId, clientRequestId: newRequestId() })).toEqual({ ok: true });
-    expect(store.db.prepare('SELECT location,device_id FROM conversations WHERE id=?').get(other)).toEqual({ location: 'device', device_id: office.device.deviceId });
-  } finally { await office.close(); await live.close(); dispose(); }
-});
-
-it.each([
-  ['a server that is still starting', false],
-  ['a server whose run of the conversation is stopping', true],
-])('takes a conversation back again 30 seconds after %s asked it to, within the same connection', async (_name, stopping) => {
-  const { store, dispose } = testStore();
-  let started = stopping;
-  const live = await connect(store, () => started);
-  try {
-    live.use();
-    const deviceId = host.deviceId;
-    const office = registerDevice(store, { publicKey: 'office', name: 'Office', type: 'desktop', appVersion: '1', protocolVersion: 1 });
-    store.db.prepare("INSERT INTO conversations(id,title,location,location_epoch,device_id,origin_device_id,status,created_at,updated_at) VALUES(?,'Notes','device','epoch-of-the-backup',?,?,'stopped',1,2)")
-      .run(id, office.deviceId, office.deviceId);
-    mkdirSync(join(store.dataDir, 'conversations', id), { recursive: true });
-    writeComputerLines();
-    if (stopping) store.db.prepare("INSERT INTO runs(id,conversation_id,source,state,stop_at_step_boundary) VALUES('stopping',?,'user','running',1)").run(id);
-    const reclaims = () => host.call.mock.calls.filter(([method]) => method === 'handoff.reclaim').length;
-    host.call.mockClear();
-    await resumePendingHandoffs();
-    expect(reclaims()).toBe(1);
-    await expect(host.call.mock.results.find((_, index) => host.call.mock.calls[index][0] === 'handoff.reclaim')!.value)
-      .rejects.toMatchObject({ code: RpcErrorCode.conversationBusy });
-    expect(await location(host.call)).toMatchObject({ location: 'device', deviceId: office.deviceId });
-    started = true;
-    store.db.prepare("UPDATE runs SET state='stopped' WHERE id='stopping'").run();
-    await vi.advanceTimersByTimeAsync(29_999);
-    expect(reclaims()).toBe(1);
-    await vi.advanceTimersByTimeAsync(1);
-    await vi.waitFor(() => expect(reclaims()).toBe(2));
-    await vi.waitFor(async () => expect(await location(host.call)).toMatchObject({ location: 'device', deviceId, locationCurrent: true, receivedLines: computerLines.length }));
-    expect(host.entry.readOnly).toBe(false);
   } finally { await live.close(); dispose(); }
 });
 
@@ -1128,13 +907,12 @@ it('reads each deletion once while the server keeps its data number, and every d
 });
 
 it.each(['Office gives it back first', 'this computer connects first', 'Office is unpaired first'] as const)(
-  'keeps a conversation on the computer that holds a copy to write when the restored server shows it on another computer and %s', async order => {
+  'keeps in a copy what this computer wrote when the restored server shows the conversation on another computer and %s', async order => {
     const { store, dispose } = testStore();
     const live = await connect(store);
     const office = await openFileSession(store, { router: live.router, events: live.events, name: 'Office' });
     try {
       live.use();
-      const deviceId = host.deviceId;
       // The restored backup shows the conversation on Office. Since that backup Office moved it to
       // the cloud and keeps a read-only copy, and this computer moved it back and went on writing.
       store.db.prepare(`INSERT INTO conversations(id,title,location,location_epoch,device_id,origin_device_id,status,created_at,updated_at)
@@ -1142,45 +920,27 @@ it.each(['Office gives it back first', 'this computer connects first', 'Office i
       mkdirSync(join(store.dataDir, 'conversations', id), { recursive: true });
       writeFileSync(join(store.dataDir, 'conversations', id, 'messages.jsonl'), JSON.stringify({ id: 'backup-1', role: 'user', content: 'From the backup', timestamp: 1 }) + '\n');
       writeComputerLines();
-      const release = () => office.client.call('handoff.release', { conversationId: id, clientRequestId: newRequestId() });
-      if (order === 'Office gives it back first') expect(await release()).toEqual({ ok: true });
+      if (order === 'Office gives it back first') {
+        expect(await office.client.call('handoff.release', { conversationId: id, clientRequestId: newRequestId() })).toEqual({ ok: true });
+      }
       if (order === 'Office is unpaired first') removeDevices(store, [office.device.deviceId]);
+      host.call.mockClear();
       await resumePendingHandoffs();
-      expect(await location(host.call)).toMatchObject({ location: 'device', deviceId, locationCurrent: true, receivedLines: computerLines.length });
-      expect(host.entry.readOnly).toBe(false);
-      const ledger = readFileSync(join(store.dataDir, 'conversations', id, 'messages.jsonl'), 'utf8');
-      expect(ledger).toContain('The notes are collected.');
-      expect(ledger).not.toContain('From the backup');
-      if (order === 'this computer connects first') expect(await release()).toEqual({ state: 'elsewhere' });
-      expect(await location(host.call)).toMatchObject({ location: 'device', deviceId });
+      waitsForThePerson();
+      expect(await location(host.call)).toMatchObject({ locationCurrent: false });
+      expect(readFileSync(join(store.dataDir, 'conversations', id, 'messages.jsonl'), 'utf8')).toContain('From the backup');
+      const [copy] = Object.values(host.others);
+      expect((await loadMessages(copy.id, { strictRead: true })).map(message => message.id)).toEqual(computerLines.map(line => line.id));
+      expect(useHandoffStore.getState().epochs).toEqual(checked());
     } finally { await office.close(); await live.close(); dispose(); }
   });
 
-/** Runs the computer's mirror of its conversations once, as a connection starts it. */
-async function mirrorOnce(deviceId: string) {
-  // The desktop host answers the request to watch the conversation files.
-  const shell = globalThis as typeof globalThis & { __ABU_SHELL__?: unknown };
-  shell.__ABU_SHELL__ = { cloud: async (action: string) => {
-    if (action !== 'mirror.watch') throw new Error('Unexpected host action: ' + action);
-    return { ok: true, value: null };
-  } };
-  const connection = new AbortController();
-  try {
-    await watchConversationMirrors({ call: host.call, hello: { dataEpoch: host.dataEpoch } } as unknown as CloudClient,
-      { serverId: host.serverId, deviceId } as PairedServer, connection.signal);
-  } finally {
-    connection.abort();
-    delete shell.__ABU_SHELL__;
-  }
-}
-
-it('takes back, and goes on mirroring, an imported conversation the restored server shows on this computer', async () => {
+it('leaves an imported conversation the restored server shows on this computer to the person, as one that can be taken back', async () => {
   const { store, dispose } = testStore();
   const live = await connect(store);
   const entry = host.entry;
   try {
     live.use();
-    host.call.mockClear();
     const deviceId = host.deviceId;
     host.entry = { ...host.entry, importedFrom: { schemaVersion: 1, importedAt: 1 } };
     useChatStore.setState({ conversationIndex: { [id]: host.entry }, conversations: {} });
@@ -1190,16 +950,13 @@ it('takes back, and goes on mirroring, an imported conversation the restored ser
       VALUES(?,'Notes','device','epoch-of-the-backup',?,'finished',1,2)`).run(id, deviceId);
     mkdirSync(join(store.dataDir, 'conversations', id), { recursive: true });
     writeComputerLines();
+    host.call.mockClear();
     await resumePendingHandoffs();
-    expect(host.call).not.toHaveBeenCalledWith('handoff.release', expect.anything());
-    expect(await location(host.call)).toMatchObject({ location: 'device', deviceId, locationCurrent: true, receivedLines: computerLines.length });
-    expect(host.entry.readOnly).toBe(false);
-    // A line written since reaches the server with the next mirror.
-    const later = { id: 'later-1', role: 'user', content: 'Written after the take-back.', timestamp: 1796860812000 };
-    files.set(createConversationPaths('/Users/testuser/.abu').messagesPath(id), [...computerLines, later].map(line => JSON.stringify(line) + '\n').join(''));
-    await mirrorOnce(deviceId);
-    expect(await location(host.call)).toMatchObject({ location: 'device', deviceId, receivedLines: computerLines.length + 1 });
-    expect(readFileSync(join(store.dataDir, 'conversations', id, 'messages.jsonl'), 'utf8')).toContain('Written after the take-back.');
+    waitsForThePerson();
+    // The copy of the server's conversation is read again and taken back like any other; what was imported is in the copy beside it.
+    expect(host.entry).not.toHaveProperty('importedFrom');
+    expect(useChatStore.getState().conversationIndex[id]).not.toHaveProperty('importedFrom');
+    expect(Object.values(host.others)).toMatchObject([{ readOnly: false, importedFrom: { schemaVersion: 1, importedAt: 1 } }]);
   } finally { host.entry = entry; await live.close(); dispose(); }
 });
 
@@ -1217,6 +974,7 @@ it('keeps a read-only copy read-only while the server has no room for its mirror
     useChatStore.setState({ conversationIndex: { [id]: host.entry }, conversations: {} });
     useHandoffStore.setState({ conversations: { [id]: 'cloud' }, sent: { [id]: { serverId: host.serverId, deviceId, requestId: newRequestId(), queuedInputs: queued, messageCount: 1 } } });
     writeComputerLines();
+    await host.call('handoff.reclaim', { conversationId: id, clientRequestId: newRequestId() });
     // The computer's other mirrors fill its room on the server.
     const reservation = PENDING_MIRROR_PREFIX + 'conversation-9';
     store.db.prepare('INSERT INTO settings(key,value,updated_at,updated_by_device_id) VALUES(?,?,1,?)').run(reservation, String(2 * 1024 ** 3), deviceId);
@@ -1234,61 +992,6 @@ it('keeps a read-only copy read-only while the server has no room for its mirror
     expect(useHandoffStore.getState().sent).toEqual({});
   } finally { await live.close(); dispose(); }
 });
-
-/** The rejections nobody handled while `body` ran. The test runner's own listeners step aside meanwhile. */
-async function unhandledDuring(body: () => Promise<void>): Promise<unknown[]> {
-  const reasons: unknown[] = [];
-  const record = (reason: unknown) => { reasons.push(reason); };
-  const runner = process.listeners('unhandledRejection');
-  process.removeAllListeners('unhandledRejection');
-  process.on('unhandledRejection', record);
-  try {
-    await body();
-    // A rejection is reported once the turn that settled it ends.
-    vi.useRealTimers();
-    for (let turn = 0; turn < 3; turn++) await new Promise(resolve => setImmediate(resolve));
-  } finally {
-    process.off('unhandledRejection', record);
-    for (const listener of runner) process.on('unhandledRejection', listener);
-  }
-  return reasons;
-}
-
-it.each(['the connection ends', 'the computer is unpaired'] as const)(
-  'leaves the conversations of a take-back sent again later to the next connection when %s during it', async ending => {
-    const { store, dispose } = testStore();
-    let started = false;
-    const live = await connect(store, () => started);
-    try {
-      live.use();
-      const deviceId = host.deviceId;
-      const office = registerDevice(store, { publicKey: 'office', name: 'Office', type: 'desktop', appVersion: '1', protocolVersion: 1 });
-      store.db.prepare("INSERT INTO conversations(id,title,location,location_epoch,device_id,origin_device_id,status,created_at,updated_at) VALUES(?,'Notes','device','epoch-of-the-backup',?,?,'stopped',1,2)")
-        .run(id, office.deviceId, office.deviceId);
-      mkdirSync(join(store.dataDir, 'conversations', id), { recursive: true });
-      writeComputerLines();
-      host.call.mockClear();
-      // The server is still starting: the take-back is sent again 30 seconds later.
-      await resumePendingHandoffs();
-      expect(host.call.mock.calls.filter(([method]) => method === 'handoff.reclaim')).toHaveLength(1);
-      started = true;
-      const forward = host.call.getMockImplementation()!;
-      host.call.mockImplementation(async (method: string, params: object) => {
-        if (ending === 'the connection ends') throw new CloudDisconnectedError();
-        // The person unpairs the computer while the list is on its way.
-        host.deviceId = 'another-pairing';
-        return forward(method, params);
-      });
-      expect(await unhandledDuring(async () => { await vi.advanceTimersByTimeAsync(30_000); })).toEqual([]);
-      expect(await location(forward)).toMatchObject({ location: 'device', deviceId: office.deviceId, locationCurrent: false });
-      expect(host.entry.readOnly).toBe(false);
-      // The next connection takes it back.
-      host.deviceId = deviceId;
-      host.call.mockImplementation(forward);
-      await resumePendingHandoffs();
-      expect(await location(host.call)).toMatchObject({ location: 'device', deviceId, locationCurrent: true, receivedLines: computerLines.length });
-    } finally { await live.close(); dispose(); }
-  });
 
 it.each([
   ['zh-CN', 'Notes（这台电脑上的副本）'],

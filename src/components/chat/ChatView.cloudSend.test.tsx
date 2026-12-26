@@ -39,7 +39,7 @@ import { publishPluginActivation } from '@/core/plugin/activationPolicy';
 import { expert, hireExperts } from '@/test/teamExperts';
 import { installDesktopGoalPorts } from '@/core/goal/desktopPorts';
 import { format, getI18n, getLanguageSetting, setLanguage } from '@/i18n';
-import { uploadRecordAnswers } from '@/test/uploadRecordAnswers';
+import { NO_RECORDS, uploadRecordAnswers } from '@/test/uploadRecordAnswers';
 import { pendingDatabase } from '@/test/pendingDatabase';
 import type { ImageEditDraft, ImageEditRequest } from '@/types/media';
 import { invokeElectronMedia } from '@/utils/electronHost';
@@ -136,7 +136,7 @@ function installHost() {
   let database: ReturnType<typeof pendingDatabase> | undefined;
   const host = vi.fn(async (action: string, request: Record<string, unknown> = {}) => {
     if (/^(ops|inputs)\./.test(action)) return { ok: true, value: (database ??= pendingDatabase()).dispatch(action, request) };
-    if (action === 'operations.list') return { ok: true, value: [] };
+    if (NO_RECORDS[action]) return { ok: true, value: NO_RECORDS[action](request) };
     if ((action === 'upload.prepareTask' && (request.operation as Opened).kind === 'createTask') || (action === 'upload.prepare' && request.workspace === undefined)) {
       return { ok: false, error: { code: 'stopped', message: 'stopped by the test' } };
     }
@@ -185,7 +185,7 @@ describe('ChatView cloud sends', () => {
     }));
     useEnterpriseStore.setState({ mode: { kind: 'personal' }, initialized: true });
     useToastStore.setState(useToastStore.getInitialState(), true);
-    useCloudTaskStore.setState({ links: {}, conversations: {}, goals: {}, sends: {}, messages: {}, asking: {}, uploadRequests: {}, cloudFolders: [], runHistory: {} });
+    useCloudTaskStore.setState({ links: {}, conversations: {}, goals: {}, sends: {}, messages: {}, asking: {}, uploadRequests: {}, cloudFolders: [], runHistory: {}, deletions: {}, deletedHere: {} });
     useRunLocationStore.setState({ lastRunLocation: 'cloud' });
     const snapshot: CloudSnapshot = { status: 'connected', server: SERVER, revision: 1, dataEpoch: 'epoch-1' };
     vi.spyOn(cloudConnection, 'getSnapshot').mockReturnValue(snapshot);
@@ -741,6 +741,17 @@ describe('ChatView cloud sends', () => {
         expect(opened()).toMatchObject([{ kind: 'retryNow', params: { messageId: 'first', attempt: 2 } }]);
       });
 
+      it('offers to take the conversation in view back once its computer was removed', async () => {
+        const device = { ...remote, location: 'device', status: 'stopped', deviceId: 'd2', deviceName: 'Office', remoteControl: 'offline' } as const;
+        await openRemote({ ...device, locationCurrent: true }, 'epoch-1');
+        expect(screen.queryByTestId('take-back')).toBeNull();
+        snapshot.now = { ...now, writer: 'stale', deviceName: 'Office' };
+        await act(async () => {
+          useCloudTaskStore.getState().setConversations([{ ...device, locationCurrent: false }], cloudConnection.getSnapshot(), [], 'epoch-1');
+        });
+        expect(screen.getByTestId('take-back')).toHaveTextContent('Office');
+      });
+
       it('reads the conversation again when what waits has changed', async () => {
         snapshot.records = [recordOf('one')];
         snapshot.positions = [place('one', 'waiting')];
@@ -1160,21 +1171,11 @@ describe('ChatView cloud sends', () => {
     });
 
     it('leaves it without that notice when a list read takes it away while the answer to the delete of this computer has not come', async () => {
-      const { deleteCloudConversation } = await import('@/core/cloud/conversationDeletion');
       // The delete was sent before the connection dropped; the list read after the reconnect comes first.
-      let answer: (value: { ok: true }) => void = () => {};
-      call.mockImplementation(async (method: string) => {
-        if (method === 'conversations.delete') return new Promise((resolve) => { answer = resolve; });
-        throw new Error(`unexpected ${method}`);
-      });
-      let outcome!: Promise<unknown>;
-      const notices = await noticesWhenRemoved(() => {
-        outcome = deleteCloudConversation(remote.id, { serverId: SERVER.serverId, deviceId: SERVER.deviceId, dataEpoch: 'epoch-1' });
+      expect(await noticesWhenRemoved(() => {
+        useCloudTaskStore.setState({ deletions: { [remote.id]: { opId: 'delete-1', asked: true } } });
         useCloudTaskStore.getState().setConversations([], cloudConnection.getSnapshot());
-      });
-      answer({ ok: true });
-      await expect(outcome).resolves.toBe('deleted');
-      expect(notices).toEqual([]);
+      })).toEqual([]);
     });
 
     it('says so when another device deleted the server conversation in view', async () => {

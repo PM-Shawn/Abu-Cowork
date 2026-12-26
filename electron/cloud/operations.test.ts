@@ -344,6 +344,24 @@ describe('what this computer asks of the server', () => {
     });
   });
 
+  it.each(['deleteConversation', 'reclaim'] as const)('withdraws a request to delete or take back a conversation until it is sent (%s)', async kind => {
+    const [first] = await main.open(newOperation(kind, 1));
+    expect(await main.act('operations.withdraw', { opId: first.opId })).toBe(true);
+    expect(await main.act('operations.withdraw', { opId: first.opId })).toBe(false);
+    const [second] = await main.open(newOperation(kind, 2));
+    const link = await main.connect();
+    await link.read('notes', nowOf());
+    const asked = sent(await link.send(second));
+    expect(await main.act('operations.withdraw', { opId: second.opId })).toBe(false);
+    expect(await main.get(second.opId)).toEqual(asked);
+  });
+
+  it('withdraws no other request', async () => {
+    const [op] = await main.open(newOperation('stopTask', 1));
+    await expect(main.act('operations.withdraw', { opId: op.opId })).rejects.toThrow('ends with an answer');
+    expect(await main.get(op.opId)).toEqual(op);
+  });
+
   describe('a later message', () => {
     const local = { conversationId: 'here', content: 'Words of P', timestamp: 1, text: 'Words of P', imagePaths: [], filePaths: [], folderPath: null };
     const offered = (n: number) => ({ opId: uuid(100 + n), messageId: 'P', task: local, origin: { line: LINE, conversationId: 'notes' } });
@@ -354,6 +372,62 @@ describe('what this computer asks of the server', () => {
       const [revoke] = await main.open({ ...taking, params: { ...taking.params, sourceRequestId: op.params.clientRequestId } });
       expect(await main.act('operations.finish', { opId: revoke.opId, version: revoke.version, offer: true })).toMatchObject({ done: true });
     }
+
+    describe('that the server took', () => {
+      const RAN = { messageId: 'P', fact: 'mayHaveRun', ranIn: 'notes' };
+      /** Message `n` as the server took it at `seq`, still kept here. */
+      async function taken(n: number, seq: number) {
+        const operation = newOperation('followUp', n, { local });
+        const messageId = `P${n}`;
+        const [op] = await main.open({ ...operation, params: { ...operation.params, record: { ...operation.params.record as object, messageId } } });
+        const link = await main.connect();
+        const answer = done(await main.advance(sent(await link.send(op)), accepted({ now: nowOf({ seq }) })));
+        expect(await main.act('operations.finish', { opId: answer.opId, version: answer.version, accepted: true })).toMatchObject({ done: true });
+        return { opId: op.opId, messageId };
+      }
+      const shown = (more: object) => main.act('operations.shown', { localConversationId: 'here', line: LINE, conversationId: 'notes', messageIds: [], ...more });
+      const kept = async () => (await main.act<{ messageId: string }[]>('operations.offers')).map(({ messageId }) => messageId);
+
+      it('is kept, after a restart as well, until the copy on this computer has it', async () => {
+        await taken(1, 9);
+        await taken(2, 11);
+        await restart();
+        expect(await main.act('operations.offers')).toMatchObject([1, 2].map(n => ({
+          messageId: `P${n}`, accepted: { line: LINE, conversationId: 'notes', seq: n === 1 ? 9 : 11 }, task: { record: { ...RAN, messageId: `P${n}` } },
+        })));
+        // Another conversation of this computer, and a copy read before the server had the second one.
+        expect(await shown({ localConversationId: 'other', messageIds: ['P1', 'P2'] })).toEqual({ over: [], offered: false });
+        expect(await shown({ messageIds: ['P1'], held: [], seq: 10 })).toMatchObject({ over: [{ messageId: 'P1' }], offered: false });
+        expect(await kept()).toEqual(['P2']);
+        // It is neither in the conversation nor waiting: another device decided about it.
+        expect(await shown({ held: [], seq: 11 })).toMatchObject({ over: [{ messageId: 'P2' }] });
+        expect(await kept()).toEqual([]);
+      });
+
+      it('is offered to the person once the server has other data', async () => {
+        await taken(1, 9);
+        expect(await shown({ line: { ...LINE, dataEpoch: 'data-2' }, held: [], seq: 99 })).toEqual({ over: [], offered: true });
+        const [offer] = await main.act<object[]>('operations.offers');
+        expect(offer).toMatchObject({ messageId: 'P1', task: { record: { fact: 'mayHaveRun', ranIn: 'notes' } } });
+        expect(offer).not.toHaveProperty('accepted');
+      });
+
+      it('is kept by no record whose message the server did not take', async () => {
+        const [op] = await main.open(newOperation('followUp', 1, { local }));
+        const link = await main.connect();
+        const refused = done(await main.advance(sent(await link.send(op)), { event: 'conclude', outcome: { accepted: false, answer: { code: -32005 }, now: nowOf() } }));
+        await expect(main.act('operations.finish', { opId: op.opId, version: refused.version, accepted: true })).rejects.toThrow('did not take the message');
+        expect(await main.get(op.opId)).toEqual(refused);
+      });
+
+      it('goes with the conversation the person deletes, and leaves those of others', async () => {
+        await taken(1, 9);
+        await main.act('operations.keepOffer', { offer: { opId: uuid(300), messageId: 'theirs', aside: true, task: { ...local, conversationId: 'other' } } });
+        await main.act('operations.forget', { localConversationId: 'here' });
+        await restart();
+        expect(await kept()).toEqual(['theirs']);
+      });
+    });
 
     it.each(['followUp', 'setGoal', 'stopTask', 'pause', 'continue', 'retryNow', 'decideInput', 'revoke'] as const)('goes out by its record alone (%s)', async kind => {
       const { method, params } = newOperation(kind, 1);
@@ -616,6 +690,43 @@ describe('what this computer asks of the server', () => {
         expect(await waiting()).toEqual([]);
       });
 
+      /** The move with `ids` that the server accepted; the copy here shows none of them yet. */
+      async function moved(...ids: string[]) {
+        await save(...ids);
+        const { op, params: request } = await packed(...ids);
+        const asked = sent(await (await main.connect()).send(op, op.method, request));
+        await main.finish(done(await main.advance(asked, accepted())));
+      }
+      const unseen = async () => (await main.act<LocalInput[]>('inputs.list', { localConversationId: 'notes' })).map(({ record }) => record.messageId);
+
+      it('offers those the copy never showed, in their order, when the conversation is deleted there later', async () => {
+        await moved('P', 'Q');
+        await restart();
+        expect(await unseen()).toEqual(['P', 'Q']);
+        await expect(main.act('operations.keepAside', { localConversationId: 'notes', drafts: drafts('P') })).rejects.toThrow('has no draft');
+        expect(await main.act('operations.offers')).toEqual([]);
+        await main.act('operations.keepAside', { localConversationId: 'notes', drafts: drafts('Q', 'P') });
+        expect(await main.act('operations.offers')).toMatchObject(['P', 'Q'].map(messageId => ({
+          aside: true, origin: { line: LINE, conversationId: 'notes' }, task: { text: messageId, record: { messageId, fact: 'mayHaveRun', ranIn: 'notes' } },
+        })));
+        expect(await unseen()).toEqual([]);
+      });
+
+      it('forgets them with the conversation, but none a move still holds', async () => {
+        await moved('P');
+        await save('Q');
+        await packed('Q');
+        expect(await main.act('inputs.owners')).toEqual(['notes']);
+        await main.act('operations.forget', { localConversationId: 'notes' });
+        expect(await rows('P', 'Q')).toMatchObject([{ record: { messageId: 'Q' } }]);
+      });
+
+      it('names no conversation once nothing is kept for it', async () => {
+        await moved('P');
+        await main.act('operations.forget', { localConversationId: 'notes' });
+        expect(await main.act('inputs.owners')).toEqual([]);
+      });
+
       it('takes no message that was decided about, and saves no package then', async () => {
         await save('P', 'Q');
         const [p, q] = await rows('P', 'Q');
@@ -644,7 +755,7 @@ describe('what this computer asks of the server', () => {
     const concluded = done(await main.advance(completing, accepted()));
     expect(await main.act('operations.package', { opId: op.opId })).toEqual(payload(4));
     const installed = done(await main.advance(concluded, { event: 'filesInstalled' }));
-    expect(installed).toMatchObject({ state: 'concluded', moveBack: { filesInstalled: true } });
+    expect(installed).toMatchObject({ state: 'concluded', installed: true });
     done(await main.finish(installed));
     expect(await main.act('operations.package', { opId: op.opId })).toBeNull();
   });
@@ -682,6 +793,6 @@ describe('what this computer asks of the server', () => {
       targetOpId: op.opId, method: 'handoff.toDevice.revoke', params: { conversationId: 'notes', targetRequestId: uuid(1), clientRequestId: uuid(2) },
     }));
     expect(await main.advance(completing, { event: 'packageChanged' })).toMatchObject({ done: false });
-    expect(done(await main.advance(completing, { event: 'filesInstalled' }))).toMatchObject({ state: 'completing', moveBack: { filesInstalled: true } });
+    expect(done(await main.advance(completing, { event: 'filesInstalled' }))).toMatchObject({ state: 'completing', installed: true });
   });
 });

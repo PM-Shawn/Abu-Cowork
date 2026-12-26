@@ -1,5 +1,5 @@
 /** Reads a conversation of the server as it is at one moment: its files, its messages and what it waits for. */
-import { conversationSnapshot, INPUT_CHUNK_BYTES, RpcErrorCode, type ConversationSnapshot } from '@abu/protocol';
+import { conversationSnapshot, INPUT_CHUNK_BYTES, RpcErrorCode, type ConversationNow, type ConversationSnapshot } from '@abu/protocol';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import type { ImageEditRequest } from '@/types/media';
 import { base64ToUint8Array } from '@/utils/base64';
@@ -49,24 +49,35 @@ async function readOnce(call: CloudClient['call'], conversationId: string): Prom
 }
 
 /**
- * `gone`: the conversation was deleted, or a computer has it. A run that writes it is waited for
- * while the connection holds. Null once the reading is no longer `wanted`.
+ * The conversation wherever it is. `deleted`: the server holds none. A run that writes it is waited
+ * for while the connection holds. Null once the reading is no longer `wanted`.
  */
-export async function readSnapshot(
+export async function readAnywhere(
   call: CloudClient['call'], conversationId: string, wanted: () => boolean = () => true,
-): Promise<ConversationSnapshot | 'gone' | null> {
+): Promise<ConversationSnapshot | 'deleted' | null> {
   for (let expired = 0; expired < COPY_ATTEMPTS;) {
     if (!wanted()) return null;
     const read = await readOnce(call, conversationId).then(undefined, (error: unknown) => {
-      if (refusedWith(error, RpcErrorCode.notFound)) return 'gone' as const;
+      if (refusedWith(error, RpcErrorCode.notFound)) return 'deleted' as const;
       if (refusedWith(error, RpcErrorCode.conversationBusy)) return 'writing' as const;
       throw error;
     });
     if (read === 'writing') await new Promise((resolve) => setTimeout(resolve, WRITE_WAIT_MS));
     else if (read === null) expired++;
-    else return read === 'gone' || read.now.writer !== 'cloud' ? 'gone' : read;
+    else return read;
   }
   throw new Error('The server copy kept changing while it was read');
+}
+
+/** Who writes a conversation that this computer shows as a copy: the cloud, or nobody until a computer takes it back. */
+const SHOWN_AS_COPY: ReadonlySet<ConversationNow['writer']> = new Set(['cloud', 'stale', 'callerStale']);
+
+/** As `readAnywhere`. `gone`: the conversation was deleted, or a computer has it. */
+export async function readSnapshot(
+  call: CloudClient['call'], conversationId: string, wanted?: () => boolean,
+): Promise<ConversationSnapshot | 'gone' | null> {
+  const read = await readAnywhere(call, conversationId, wanted);
+  return read === 'deleted' || (read && !SHOWN_AS_COPY.has(read.now.writer)) ? 'gone' : read;
 }
 
 /** Whether the connected server gives a conversation with its messages at one moment. */

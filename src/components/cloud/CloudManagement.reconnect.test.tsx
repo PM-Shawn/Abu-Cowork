@@ -3,54 +3,48 @@
 import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { invoke } from '@tauri-apps/api/core';
 import { useEffect, useSyncExternalStore } from 'react';
-import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import ToasterMount from '@/components/common/ToasterMount';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import { NO_CONVERSATION_ROW_FOCUS } from '@/components/sidebar/conversationRowFocus';
 import { useDeleteConversation, type DeleteConversation } from '@/components/sidebar/useDeleteConversation';
 import type { PairedServer } from '@/core/cloud/client';
+import { watchSends } from '@/core/cloud/cloudSend';
 import { startCloudTaskWatch } from '@/core/cloud/cloudTaskRuntime';
 import { cloudConnection } from '@/core/cloud/connection';
 import { deletedByThisComputer } from '@/core/cloud/conversationDeletion';
 import { useHandoffStore } from '@/core/cloud/handoffStore';
+import { holdUntilSendsRead } from '@/core/cloud/localDispatchHandoff';
+import { operationHandlers } from '@/core/cloud/operationHandlers';
+import { startRound } from '@/core/cloud/operationRounds';
 import { initLanguage } from '@/i18n';
 import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { useToastStore } from '@/stores/toastStore';
-import { scriptedServer } from '@/test/cloudLink';
+import { scriptedConnection, scriptedServer } from '@/test/cloudLink';
+import { LINE, nowOf } from '@/test/cloudOperations';
+import { createMemoryConversationFs } from '@/test/conversationWriterMemoryFs';
+import { operationDesk } from '@/test/operationDesk';
 import settings from '../../../protocol/fixtures/v1/settings.get.response.json';
 import CloudManagement from './CloudManagement';
 
 // The app's connection is the real one in everything but its link, which the scripted server
-// holds: its states, its requests in flight and its reconnecting are the connection's own.
-const wire = vi.hoisted(() => ({
-  server: { serverId: 'server', deviceId: 'office', serverName: 'Server', serverEndpointId: 'e1' },
-  open: (async () => { throw new Error('No scripted server'); }) as (server: unknown) => Promise<unknown>,
-}));
+// holds: its states, its requests in flight and its reconnecting are the connection's own. The
+// records of the main process are the real ones as well (`operationDesk`).
+const disk = await vi.hoisted(async () => (await import('@/test/cloudDeskFiles')).newDesk());
+vi.mock('@/core/session/conversationFsRenderer', async () => ({ rendererConversationFs: (await import('@/test/cloudDeskFiles')).deskFiles(disk) }));
+vi.mock('@/core/agent/agentLoopRunner', () => ({ findHandoffRunSessions: () => [], runAgentLoopDispatched: vi.fn() }));
 vi.mock('@/core/cloud/connection', async (original) => {
   const actual = await original<typeof import('@/core/cloud/connection')>();
-  return {
-    ...actual,
-    cloudConnection: new actual.CloudConnection({
-      register: async () => ({ kind: 'offline' }),
-      loadServer: async () => wire.server,
-      forgetServer: async () => null,
-      transport: { open: (server) => wire.open(server) as never },
-      cursor: () => ({ load: () => null, save: () => {} }),
-      zones: { cn: null, global: null },
-      appVersion: '0.63.0',
-      platform: () => 'darwin',
-      newRequestId: () => '7d1f0a2e-3c4b-4d5e-8f60-718293a4b5c6',
-    }),
-  };
+  const { deskConnection } = await import('@/test/cloudDeskFiles');
+  return { ...actual, cloudConnection: deskConnection(disk, actual.CloudConnection) };
 });
 
-const SERVER = wire.server as PairedServer;
+const SERVER = { serverId: LINE.serverId, deviceId: LINE.deviceId, serverName: 'Server', serverEndpointId: 'e1' } as PairedServer;
 const RECONNECT_MS = 1_000;
 
 describe('a delete whose answer is lost with the connection', () => {
-  const server = scriptedServer(SERVER);
-  wire.open = server.transport.open as never;
+  let server: ReturnType<typeof scriptedServer>;
   // The server's conversations: what it measures, and the ones it has deleted.
   let stored: Array<{ conversationId: string; title: string; bytes: number }>;
   let deleted: string[];
@@ -60,6 +54,7 @@ describe('a delete whose answer is lost with the connection', () => {
   let stopFails: boolean;
   let order: string[];
   let stopWatch: () => void;
+  let sends: ReturnType<typeof watchSends>;
   let sidebar: DeleteConversation;
 
   const advance = (ms = 0) => act(() => vi.advanceTimersByTimeAsync(ms));
@@ -75,8 +70,6 @@ describe('a delete whose answer is lost with the connection', () => {
       revision={snapshot.revision} connected={snapshot.status === 'connected'} />;
   }
 
-  beforeAll(async () => { await cloudConnection.start(); });
-
   beforeEach(async () => {
     vi.useFakeTimers();
     initLanguage('zh-CN');
@@ -89,10 +82,13 @@ describe('a delete whose answer is lost with the connection', () => {
     stopAnswer = undefined;
     stopFails = false;
     order = [];
-    server.requests.length = 0;
-    server.setReachable(true);
+    disk.fs = createMemoryConversationFs();
+    const desk = operationDesk(LINE);
+    server = scriptedServer(SERVER);
+    server.restore(LINE.dataEpoch);
     server.answerWith((method, params) => {
       switch (method) {
+        case 'handoff.pending': return { result: { items: [], nextAfter: null } };
         case 'settings.get': return { result: settings.result };
         case 'update.status': return { result: { state: 'idle' } };
         case 'cloudFolders.list': return { result: { items: [] } };
@@ -108,8 +104,10 @@ describe('a delete whose answer is lost with the connection', () => {
           deletedIds: deleted, deletedCursor: deleted.length,
         } };
         case 'conversations.delete': {
-          // The server commits the delete; the link is lost before its answer leaves.
+          // The server commits the delete; the link is lost before its answer leaves. The same
+          // request sent again gets the answer the first one had.
           const id = String(params.id);
+          if (deleted.includes(id)) return { result: { result: 'deleted', replayed: true, now: nowOf({ writer: 'none', deleted: true }) } };
           stored = stored.filter((item) => item.conversationId !== id);
           deleted = [...deleted, id];
           order.push('server delete');
@@ -119,9 +117,6 @@ describe('a delete whose answer is lost with the connection', () => {
         default: throw new Error(`Unexpected request ${method}`);
       }
     });
-    (globalThis as { __ABU_SHELL__?: unknown }).__ABU_SHELL__ = {
-      cloud: async (action: string) => ({ ok: true, value: action === 'upload.list' || action === 'writeBack.list' ? [] : null }),
-    };
     vi.mocked(invoke).mockImplementation(async (cmd: string, args?: unknown) => {
       const conversationId = (args as { conversationId?: string } | undefined)?.conversationId ?? '';
       if (cmd === 'background_command_running_count') return running.get(conversationId) ?? 0;
@@ -135,8 +130,18 @@ describe('a delete whose answer is lost with the connection', () => {
     });
     useChatStore.setState({ conversations: {}, conversationIndex: {}, activeConversationId: null, loadFailures: {} });
     useHandoffStore.setState({ conversations: {}, moveBacks: {}, handOvers: {}, epochs: {}, sent: {}, serverConversations: {} });
-    useCloudTaskStore.setState({ links: {}, goals: {}, sends: {}, uploadRequests: {}, writeBackTurns: {}, conversations: {}, deletedHere: {} });
-    await cloudConnection.connect();
+    useCloudTaskStore.setState({
+      links: {}, goals: {}, sends: {}, offers: {}, messages: {}, uploadRequests: {}, writeBackTurns: {}, conversations: {}, copies: {}, deletions: {}, deletedHere: {},
+    });
+    const connection = scriptedConnection(SERVER, desk.transport(server.transport), {
+      onConnected: (client, paired) => startRound(client, paired, {
+        onEvent: (listener) => connection.onEvent(listener), handlers: operationHandlers, prepareRuns: async () => {},
+      }),
+    });
+    disk.connection = connection;
+    sends = watchSends();
+    holdUntilSendsRead(sends.ready);
+    await cloudConnection.start();
     expect(cloudConnection.getSnapshot().status).toBe('connected');
     stopWatch = startCloudTaskWatch(cloudConnection);
     await vi.advanceTimersByTimeAsync(0);
@@ -145,11 +150,12 @@ describe('a delete whose answer is lost with the connection', () => {
   afterEach(async () => {
     stopAnswer?.resolve();
     stopWatch();
+    sends.stop();
+    cloudConnection.stop();
     act(() => { for (const toast of useToastStore.getState().toasts) useToastStore.getState().removeToast(toast.id); });
     cleanup();
     await vi.advanceTimersByTimeAsync(0);
     vi.mocked(invoke).mockReset();
-    delete (globalThis as { __ABU_SHELL__?: unknown }).__ABU_SHELL__;
     vi.useRealTimers();
     vi.restoreAllMocks();
     initLanguage('system');
@@ -166,6 +172,11 @@ describe('a delete whose answer is lost with the connection', () => {
     useChatStore.setState((state) => { state.conversationIndex[local].readOnly = true; });
     useCloudTaskStore.getState().link(local, 'report', SERVER.serverId);
     return local;
+  }
+  /** The request for `id` that lost its answer, and the same one sent again. */
+  function twice(id: string) {
+    const [{ clientRequestId }] = server.sent('conversations.delete');
+    return Array(2).fill({ id, expectNow: true, clientRequestId });
   }
   async function answerYes(title: string) {
     await advance();
@@ -202,7 +213,7 @@ describe('a delete whose answer is lost with the connection', () => {
     resolve();
     await advance();
     expect(useChatStore.getState().conversationIndex[local]).toBeUndefined();
-    expect(server.sent('conversations.delete')).toHaveLength(1);
+    expect(server.sent('conversations.delete')).toEqual(twice('report'));
     expect(useToastStore.getState().toasts).toEqual([]);
   });
 
@@ -218,8 +229,10 @@ describe('a delete whose answer is lost with the connection', () => {
     await advance(RECONNECT_MS);
     await advance();
 
-    expect(order).toEqual(['server delete', 'stop commands']);
+    // The list read meanwhile waited for the delete, then tried once itself.
+    expect(order).toEqual(['server delete', 'stop commands', 'stop commands']);
     expect(useChatStore.getState().conversationIndex[local]).toBeDefined();
+    expect(useToastStore.getState().toasts).toHaveLength(1);
     expect(running.get(local)).toBe(2);
     expect(notice('没能删除这段对话，请再试一次')).not.toBeNull();
   });
@@ -245,7 +258,7 @@ describe('a delete whose answer is lost with the connection', () => {
 
     expect(seenAsOwnDelete).toEqual([true]);
     expect(useCloudTaskStore.getState().conversations.remote).toBeUndefined();
-    expect(server.sent('conversations.delete')).toEqual([{ id: 'remote', clientRequestId: expect.any(String) }]);
+    expect(server.sent('conversations.delete')).toEqual(twice('remote'));
     // The management that returned with the connection shows the space as it is now.
     expect(screen.queryByText('远处的对话')).toBeNull();
     expect(screen.getByText('96 MB')).toBeInTheDocument();

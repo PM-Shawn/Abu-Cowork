@@ -37,7 +37,7 @@ describe('cloud tasks on this computer', () => {
     expect(restored.conversations).toEqual({});
   });
 
-  it('keeps a message on its way in memory only, and an accepted one until the conversation shows it', async () => {
+  it('keeps the messages of the main process in memory only', async () => {
     const { useCloudTaskStore } = await import('./cloudTaskStore');
     const store = useCloudTaskStore.getState();
     const message = (id: string) => ({
@@ -47,10 +47,8 @@ describe('cloud tasks on this computer', () => {
     });
     const shown = () => useCloudTaskStore.getState().messages.notes?.map(({ messageId, state }) => [messageId, state]);
     store.setMessageRecords({ notes: [message('a'), message('b')] }, {});
-    store.acceptMessage('notes', { ...message('a'), state: 'accepted' });
-    // The record of an accepted message is gone from the main process.
-    store.setMessageRecords({ notes: [message('b')] }, {});
-    expect(shown()?.sort()).toEqual([['a', 'accepted'], ['b', 'sending']]);
+    store.setMessageRecords({ notes: [{ ...message('a'), state: 'accepted' }, message('b')] }, {});
+    expect(shown()).toEqual([['a', 'accepted'], ['b', 'sending']]);
     store.dropMessages('notes', new Set(['a']));
     expect(shown()).toEqual([['b', 'sending']]);
     expect(JSON.parse(localStorage.getItem('abu-cloud-tasks')!).state).not.toHaveProperty('messages');

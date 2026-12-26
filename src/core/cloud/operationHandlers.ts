@@ -6,16 +6,16 @@ import { format, getI18n } from '@/i18n';
 import { useChatStore, waitForConversationPersistence } from '@/stores/chatStore';
 import type { CloudGoal } from '@/stores/cloudTaskStore';
 import { useToastStore } from '@/stores/toastStore';
-import { CloudDisconnectedError } from './client';
 import { joinConversation } from './cloudTaskRuntime';
-import { deleteCloudConversation, entryHere } from './conversationDeletion';
+import { deleteConversation, entryHere } from './conversationDeletion';
 import { stepCreateTask } from './createTask';
+import { deletionOf } from './endingRequests';
 import { keepCloudTaskConversation } from './handoff';
-import { closedReturn, messageHandlers, refreshConversation, settleReturn } from './messageHandlers';
-import { revokeMoveBack, toDevice } from './moveBack';
+import { closedMessage, closedReturn, keptAs, messageHandlers, refreshConversation, settleReturn } from './messageHandlers';
+import { reclaim, revokeMoveBack, toDevice } from './moveBack';
 import { revokeMoveToCloud, toCloud } from './moveToCloud';
 import { releaseUpload, type Following, type OperationEnd, type OperationHandler, type OperationHandlers } from './operationRounds';
-import type { LocalTask, Operation } from './operations';
+import { messageTaken, type LocalTask, type Operation } from './operations';
 import { endWaitToRunHere, messageOfTask, runTaskHere, startedHere, waitsToRunHere } from './runHere';
 import { evidenceOf, runHerePolicy } from './runHerePolicy';
 
@@ -67,13 +67,13 @@ async function settleTask(created: Operation, end: OperationEnd): Promise<Follow
       return { offer: true };
     case 'showCloudTask':
       await showCloudTask(created, end);
-      return undefined;
+      return keptAs(end);
     case 'explain':
       if (decision.notice === 'continuedElsewhere') {
         await showCloudTask(created, end);
         await note(messageId, task, format(t.cloud.taskContinuedElsewhere, { deviceName: decision.deviceName ?? '' }));
       } else await note(messageId, task, t.cloud.taskRanThenDeleted);
-      return undefined;
+      return keptAs(end);
     case 'confirmForceRunHere': throw new Error('An answer cannot leave the task unconfirmed');
   }
 }
@@ -86,11 +86,9 @@ const createTask: OperationHandler = {
     if (!await deletedHere(task)) return settleTask(op, end);
     // Deleted here before the answer arrived: the task goes as a cloud conversation does.
     if (!outcome!.accepted || outcome!.now!.deleted || outcome!.now!.writer === 'none') return undefined;
-    const deletion = await deleteCloudConversation(op.subject, op.line, async () => {});
-    if (deletion === 'unreachable') throw new CloudDisconnectedError();
-    if (deletion === 'refused') useToastStore.getState().addToast({ type: 'error', title: getI18n().sidebar.deleteConversationFailed });
-    return undefined;
+    return { open: [deletionOf(op.subject, op.line)] };
   },
+  closed: closedMessage,
 };
 
 const revoke: OperationHandler = {
@@ -139,12 +137,16 @@ const revoke: OperationHandler = {
       void closedReturn(end, following);
       return;
     }
+    closedMessage(end, following);
     const waited = waitsToRunHere(op.opId);
     endWaitToRunHere(op.opId);
-    if (!waited || !following?.offer) return;
+    // One that may have run in the cloud is asked about first.
+    if (!waited || !following?.offer || messageTaken(target!, op)) return;
     const { messageId, task } = taskOf(target);
     void runTaskHere(messageId, task, target!.opId);
   },
 };
 
-export const operationHandlers: OperationHandlers = { releaseUpload, createTask, revoke, toCloud, toDevice, ...messageHandlers };
+export const operationHandlers: OperationHandlers = {
+  releaseUpload, createTask, revoke, toCloud, toDevice, reclaim, deleteConversation, ...messageHandlers,
+};

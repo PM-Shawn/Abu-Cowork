@@ -1,6 +1,6 @@
 import { isConnectionLoss } from './bridge';
 import { cloudConnection } from './connection';
-import { confirmDeletionUnderWay, deleteCopyOfDeleted } from './conversationDeletion';
+import { deleteCopyOfDeleted } from './conversationDeletion';
 import { joinServerConversation, showServerConversation } from './handoff';
 import type { AutomationSession } from './scheduleLocation';
 import { forgetServerConversations, leaveCloud, readServerStarted, saveServerStarted, type ServerStartedRecord } from './serverStartedRecord';
@@ -63,8 +63,6 @@ async function show(session: AutomationSession): Promise<void> {
   const failures: unknown[] = [];
   let lost: unknown;
   for (const id of removing) {
-    // A delete of this computer under way takes the copy once this list confirms it.
-    if (deleted.has(id)) confirmDeletionUnderWay(id, server.serverId);
     const copy = { localId: id, cloudId: id, serverId: server.serverId, deviceId: server.deviceId, dataEpoch };
     const removed = await deleteCopyOfDeleted(copy).then(undefined, (error: unknown) => {
       failures.push(error);

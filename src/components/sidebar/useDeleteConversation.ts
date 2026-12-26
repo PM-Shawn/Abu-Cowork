@@ -35,14 +35,11 @@ import { UNDO_OFFER_MS } from './undoOffer';
  * by name, with one question wherever it is deleted from (one question, also when its record
  * cannot be read; its title states the running background commands of the conversation here),
  * once the menu has gone; the answer reads its place again. It is deleted on the server first
- * (`deleteCloudConversation`), which stops its run and removes its results and its folder copy;
- * only once the server has confirmed are the background commands here stopped and the
- * conversation deleted here, so a delete the server does not carry out stops nothing. Both steps
- * here belong to that delete: a list read meanwhile that names the conversation deleted leaves
- * it to them. No undo is offered for it. While the server cannot be reached the conversation
- * stays and a notice says so (`t.cloud.deleteConversationUnreachable`); a request the server
- * refuses leaves it with `t.sidebar.deleteConversationFailed`. The cloud task of a server this
- * computer is no longer paired with is a conversation of this computer.
+ * (`deleteCloudConversation`), which stops its run and removes its results and its folder copy.
+ * That delete is a record of the main process: it goes on after a lost answer or a restart, stops
+ * the background commands here and deletes the conversation here once the server has confirmed it,
+ * and tells the user when it ends another way. No undo is offered for it. The cloud task of a
+ * server this computer is no longer paired with is a conversation of this computer.
  */
 export interface DeleteConversation {
   /** For the menu item. */
@@ -132,15 +129,13 @@ export function useDeleteConversation(rowFocus: ConversationRowFocus, offersUndo
         return false;
       }
     };
-    // What is done here for a delete: the background commands of the conversation are stopped,
-    // the stop awaited, and the conversation deleted. `undo` offers to bring it back, where the
-    // place of the delete offers that. Resolves whether the conversation was deleted here.
-    const removeHere = async (convId: string, undo: boolean, focusAfterDelete?: () => void, stopped = false): Promise<boolean> => {
-      if (!stopped && !await stopCommands(convId)) return false;
+    // Deletes a conversation of this computer whose background commands have stopped, and offers to
+    // bring it back where the place of the delete does. Resolves whether it was deleted.
+    const removeHere = (convId: string, focusAfterDelete?: () => void): boolean => {
       if (chat().conversationIndex[convId] === undefined) return false;
       const current = latest.current;
       // Null for a conversation that is not in memory: nothing to offer back.
-      const json = undo && current.offersUndo ? chat().exportConversation(convId) : null;
+      const json = current.offersUndo ? chat().exportConversation(convId) : null;
       // The write-backs the conversation shows go with it, and come back with it.
       const writeBacks = json ? useCloudTaskStore.getState().writeBackTurns[convId] : undefined;
       const bringBack = () => {
@@ -164,14 +159,13 @@ export function useDeleteConversation(rowFocus: ConversationRowFocus, offersUndo
     };
     // The delete itself, once nothing is left to ask: of the conversation `convId` of this computer,
     // of the server's conversation `cloudId`, or of both when the first shows the second. A cloud
-    // conversation is deleted on the server first, and what is done here belongs to that delete
-    // (`deleteCloudConversation`), so a delete the server does not carry out stops nothing here and
-    // a list read meanwhile leaves the conversation to it. The server has removed the results and
-    // the folder copy of a cloud conversation: no undo for it. A cloud task a send asked for may be
-    // created, and join the conversation, while its background commands stop: the link is read
-    // again after the stop, and that task is deleted on the server with the conversation. `claim`
-    // takes the server's conversation into the delete, and `line` is the server data it was shown
-    // from when the user was asked. Resolves whether the delete happened where it was asked for first.
+    // conversation is deleted on the server first, and what is here goes with that delete
+    // (`deleteCloudConversation`), which also tells the user when it does not happen. The server has
+    // removed the results and the folder copy of a cloud conversation: no undo for it. A cloud task
+    // a send asked for may be created, and join the conversation, while its background commands
+    // stop: the link is read again after the stop, and that task is deleted on the server with the
+    // conversation. `claim` takes the server's conversation into the delete, and `line` is the
+    // server data it was shown from when the user was asked. Resolves whether the conversation is deleted.
     const carryOut = async (
       convId: string | undefined, cloudId: string | undefined, line: DataLine | null,
       claim: (cloudId: string) => boolean, focusAfterDelete?: () => void,
@@ -182,20 +176,13 @@ export function useDeleteConversation(rowFocus: ConversationRowFocus, offersUndo
       if (target === undefined) {
         if (convId === undefined || !await stopCommands(convId)) return false;
         target = cloudConversationShownBy(convId);
-        if (target === undefined) return removeHere(convId, true, focusAfterDelete, true);
+        if (target === undefined) return removeHere(convId, focusAfterDelete);
         if (!claim(target)) return false;
         targetLine = shownLine();
       }
-      const outcome = await deleteCloudConversation(target, targetLine, async () => {
-        if (convId !== undefined) await removeHere(convId, false, focusAfterDelete);
-      });
-      if (outcome === 'deleted') return true;
-      const words = latest.current.t;
-      useToastStore.getState().addToast({
-        type: 'error',
-        title: outcome === 'unreachable' ? words.cloud.deleteConversationUnreachable : words.sidebar.deleteConversationFailed,
-      });
-      return false;
+      if (await deleteCloudConversation(target, targetLine) !== 'deleted') return false;
+      if (convId !== undefined) focusAfterDelete?.();
+      return true;
     };
     const remove = async (
       convId: string, menuHasGone: boolean, focusAfterDelete: () => void,

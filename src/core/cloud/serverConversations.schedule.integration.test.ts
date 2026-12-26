@@ -8,6 +8,7 @@ import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { createMemoryConversationFs } from '@/test/conversationWriterMemoryFs';
 import { serveCloudDesk } from '@/test/cloudDesk';
+import { recordlessShell } from '@/test/uploadRecordAnswers';
 import type { ScheduledTask } from '@/types/schedule';
 import { startRunFixture, until, type RunFixture } from '../../../server/src/daemon/testing/runFixture';
 import { AutomationService } from '../../../server/src/scheduler/timer';
@@ -54,10 +55,7 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
   vi.setSystemTime(new Date('2026-03-05T00:59:30Z'));
   localStorage.clear();
-  vi.stubGlobal('__ABU_SHELL__', { cloud: async (action: string) => {
-    if (action !== 'operations.list') throw new Error(`unexpected host action ${action}`);
-    return { ok: true, value: [] };
-  } });
+  vi.stubGlobal('__ABU_SHELL__', recordlessShell());
   desk.fs = createMemoryConversationFs();
   useChatStore.setState({ conversationIndex: {}, conversations: {} });
   useCloudTaskStore.setState({ links: {} });

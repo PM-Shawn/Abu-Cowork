@@ -30,7 +30,7 @@ const plain = value => JSON.parse(JSON.stringify(value));
  */
 function createOperations(db, now, files, inputs) {
   const rules = require('../../src/core/cloud/operations.ts');
-  const { packageDigestSource } = require('../../protocol/src/index.ts');
+  const { inputDigestSource, packageDigestSource } = require('../../protocol/src/index.ts');
   /** Which window works on a record. A lease ends with its window, and with the application. */
   const leases = new Map();
 
@@ -74,6 +74,29 @@ function createOperations(db, now, files, inputs) {
     const offer = rules.localOffer.parse(plain(value));
     db.prepare('UPDATE local_offers SET body = ? WHERE op_id = ?').run(JSON.stringify(offer), offer.opId);
     return offer;
+  }
+
+  const acceptedOffers = localId => offers().filter(({ accepted, task }) => accepted && task.conversationId === localId);
+  const offerAgain = ({ accepted: _taken, ...offer }) => { saveOffer(offer); };
+
+  /** The message of `op` as the server records it. */
+  function inputOf(op) {
+    const { record, message: content, messageId } = op.params;
+    if (record) return record;
+    const { firstMessageFiles } = require('../../src/core/cloud/attachments.ts');
+    const { uploadScans } = require('../../src/core/cloud/uploadRecords.ts');
+    const kept = files.get('upload', rules.filesKey(op));
+    const sent = kept ? uploadScans(kept).flatMap(scan => scan.files) : [];
+    // An upload brings the folder of the task as well; into a cloud folder go the files of the message alone.
+    const own = op.upload?.key !== undefined ? firstMessageFiles(sent)
+      : sent.map(file => ({ ...file, name: file.path.slice(file.path.lastIndexOf('/') + 1) })).sort((a, b) => (a.name < b.name ? -1 : 1));
+    const attachments = own.map(({ name, size, sha256 }) => ({ name, size, sha256 }));
+    return {
+      conversationId: op.subject, messageId, origin: [], source: 'user', hidden: false,
+      ...(op.params.goal && { goalId: op.params.goal.goalId }),
+      digest: createHash('sha256').update(inputDigestSource(content, attachments)).digest('hex'),
+      body: { content, timestamp: op.local.timestamp }, attachments, fact: 'never',
+    };
   }
 
   /** Lets the server drop what `op` uploaded; the next upload of `op` waits for the answer. */
@@ -170,15 +193,45 @@ function createOperations(db, now, files, inputs) {
       saveOffer({ ...offer, task: { ...task, record: offer.task.record } });
       return true;
     }),
-    'operations.finish': ({ opId, version, open: following, offer, drafts }) => transaction(() => {
+    'operations.withdraw': ({ opId }) => transaction(() => {
+      const op = list().find(record => record.opId === opId);
+      if (!op) return false;
+      if (op.kind !== 'deleteConversation' && op.kind !== 'reclaim') throw new Error(`A record of ${op.kind} ends with an answer`);
+      if (op.state !== 'prepared') return false;
+      leases.delete(opId);
+      return db.prepare('DELETE FROM operations WHERE op_id = ?').run(opId).changes > 0;
+    }),
+    'operations.shown': ({ localConversationId, ...copy }) => transaction(() => {
+      const accepted = acceptedOffers(localConversationId).map(offer => ({ offer, after: rules.acceptedAfter(offer, copy) }));
+      const ending = after => accepted.filter(item => item.after === after).map(({ offer }) => offer);
+      for (const offer of ending('offered')) offerAgain(offer);
+      for (const { opId } of ending('shown')) db.prepare('DELETE FROM local_offers WHERE op_id = ?').run(opId);
+      return { over: ending('shown'), offered: ending('offered').length > 0 };
+    }),
+    'operations.keepAside': ({ localConversationId, drafts }) => transaction(() => {
+      for (const offer of inputs.keptToOffers(localConversationId, drafts)) keepOffer(offer);
+      for (const offer of acceptedOffers(localConversationId)) offerAgain(offer);
+      return null;
+    }),
+    'operations.forget': ({ localConversationId }) => transaction(() => {
+      for (const { opId, task } of offers()) {
+        if (task.conversationId === localConversationId) db.prepare('DELETE FROM local_offers WHERE op_id = ?').run(opId);
+      }
+      inputs.forget(localConversationId);
+      return null;
+    }),
+    'operations.finish': ({ opId, version, open: following, offer, accepted, drafts }) => transaction(() => {
       const all = list();
       const op = all.find(record => record.opId === opId);
       const end = op?.version === version ? rules.endedWith(all, op) : undefined;
       if (!end) return { done: false, record: op ?? null };
-      if (offer) {
+      if (offer || accepted) {
         const message = end.ended.find(record => record.local);
         if (!message) throw new Error('No message ends with the record');
-        keepOffer(rules.offerOf(message));
+        const revoke = message === op ? undefined : op;
+        const taken = rules.messageTaken(message, revoke);
+        if (accepted && !taken) throw new Error('The server did not take the message');
+        keepOffer(taken ? rules.takenOffer(message, revoke, inputOf(message), !accepted) : rules.offerOf(message));
       }
       const move = end.ended.find(record => record.kind === 'toCloud');
       if (move && rules.handedOver(move, move === op ? undefined : op)) {

@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createHash, randomUUID } from 'node:crypto';
-import { methods, portablePathKey, RpcErrorCode, type InputAttachment } from '@abu/protocol';
+import { methods, portablePathKey, RpcErrorCode, type InputAttachment, type RerunPlan } from '@abu/protocol';
 import type { z } from 'zod';
 import { CLOUD_ATTACHMENT_DIR, CLOUD_WORKSPACE, messageWithAttachments } from '@/core/cloud/attachments';
 import { getMessageText } from '@/core/context/contextUtils';
@@ -14,8 +14,8 @@ import { backupBusy } from '../backup/operation';
 import { RetryableRpcFailure, RpcFailure } from '../link/rpcFailure';
 import type { MethodContext, MethodRouter } from '../link/session';
 import { storageOperation, type Store } from '../store/store';
-import { Conclusion } from './commandAnswers';
-import { confirmPlace, requireHere } from './conversationNow';
+import { Conclusion, UnrecordedAnswer } from './commandAnswers';
+import { confirmPlace, conversationNow, requireHere } from './conversationNow';
 import { INCOMING, renameAfterCommit, requireFinishedFileOps } from './fileOps';
 import { LEDGER_FILENAME, readConversationGoal } from './goals';
 import { inFolder, requireEntryName } from './heldFolder';
@@ -23,6 +23,7 @@ import { digestOfInput, findInput, inputOrigin, openInputs, removeInputs, requir
 import { keepMessageFiles, recordMessageFiles, releaseMessageFiles, removeMessageFiles } from './messageFiles';
 import { requireNotMoving } from './moves';
 import { activeConversationRun } from './queue';
+import { assessRestore, endRestore, registerRestoreMethods, requireRestorable, restoreFiles, settleRestore } from './rerunRestore';
 import { openInFolder } from './results';
 import type { RunService } from './runs';
 import { conversationDirectory } from './runState';
@@ -44,27 +45,18 @@ function versionOf(store: Store, conversationId: string): Version {
   return { seq: Number(row.seq), contentRevision: Number(row.contentRevision) };
 }
 
-/**
- * What the request may do now: the messages of the conversation, and where the ones that leave
- * begin. `version` is the conversation's before this request.
- */
-function cutOf(store: Store, deviceId: string, params: RerunParams, version: Version): { messages: Message[]; at: number } {
-  const { conversationId, fromMessageId, record } = params;
-  requireHere(store, conversationId);
-  requireNotRevoked(store, deviceId, conversationId, record.messageId);
-  if (version.seq !== params.version.seq || version.contentRevision !== params.version.contentRevision) {
-    throw new RpcFailure(RpcErrorCode.requestConflict, 'The conversation has changed since the person saw it');
-  }
+/** Refuses a conversation that moves or still has something to run. */
+function requireIdle(store: Store, conversationId: string): void {
   requireNotMoving(store, conversationId);
   const writing = store.db.prepare('SELECT 1 FROM conversation_heads WHERE conversation_id = ? AND writing_run_id IS NOT NULL').get(conversationId);
   if (writing || activeConversationRun(store, conversationId) || openInputs(store, conversationId).length > 0
     || readConversationGoal(store, conversationId)?.state.phase === 'active') {
     throw new RetryableRpcFailure(RpcErrorCode.conversationBusy, 'The conversation still has something to run');
   }
-  if (findInput(store, conversationId, record.messageId)) throw new RpcFailure(RpcErrorCode.invalidParams, 'Duplicate input');
-  if (!sameDigest(record.digest, digestOfInput(record.body!.content, record.attachments))) {
-    throw new RpcFailure(RpcErrorCode.invalidParams, 'The record is not of this message');
-  }
+}
+
+/** The messages of the conversation, and where the ones that leave with `fromMessageId` begin. */
+function cutAt(store: Store, conversationId: string, fromMessageId: string): { messages: Message[]; at: number } {
   const messages = savedMessages(store, conversationId);
   const at = messages.findIndex(({ id }) => id === fromMessageId);
   const from = messages[at];
@@ -72,6 +64,22 @@ function cutOf(store: Store, deviceId: string, params: RerunParams, version: Ver
     throw new RpcFailure(RpcErrorCode.invalidParams, 'The conversation has no such message of the person to run again from');
   }
   return { messages, at };
+}
+
+/** What the request may do now (`cutAt`). `version` is the conversation's before this request. */
+function cutOf(store: Store, deviceId: string, params: RerunParams, version: Version): { messages: Message[]; at: number } {
+  const { conversationId, fromMessageId, record } = params;
+  requireHere(store, conversationId);
+  requireNotRevoked(store, deviceId, conversationId, record.messageId);
+  if (version.seq !== params.version.seq || version.contentRevision !== params.version.contentRevision) {
+    throw new RpcFailure(RpcErrorCode.requestConflict, 'The conversation has changed since the person saw it');
+  }
+  requireIdle(store, conversationId);
+  if (findInput(store, conversationId, record.messageId)) throw new RpcFailure(RpcErrorCode.invalidParams, 'Duplicate input');
+  if (!sameDigest(record.digest, digestOfInput(record.body!.content, record.attachments))) {
+    throw new RpcFailure(RpcErrorCode.invalidParams, 'The record is not of this message');
+  }
+  return cutAt(store, conversationId, fromMessageId);
 }
 
 /** The bytes of a file as they pass, checked at the end against what the message says about it. */
@@ -163,16 +171,56 @@ function cutMessages(store: Store, conversationId: string, from: string, last: s
   return { fromLine: kept.split('\n').length - 1, line };
 }
 
-export function registerRerunMethod(router: MethodRouter, store: Store, runs: () => RunService, freeBytes: () => number): void {
-  router.guard('tasks.rerun', ({ conversationId }) => {
-    rejectReservedConversationId(conversationId);
-    requireFinishedFileOps(store, conversationId);
-  });
+export function registerRerunMethods(router: MethodRouter, store: Store, runs: () => RunService, freeBytes: () => number): void {
+  for (const method of ['tasks.rerun', 'tasks.rerunPlan'] as const) {
+    router.guard(method, ({ conversationId }) => {
+      rejectReservedConversationId(conversationId);
+      requireFinishedFileOps(store, conversationId);
+    });
+  }
 
-  /** Makes the copies of the files the new message keeps. Without a message that names them they go again. */
-  async function prepare(params: RerunParams, { device: { deviceId }, afterTransaction }: MethodContext): Promise<boolean[]> {
+  async function planOf(deviceId: string, conversationId: string, fromMessageId: string): Promise<RerunPlan> {
+    requireHere(store, conversationId);
+    requireIdle(store, conversationId);
+    // Read first: a request with this version is refused when anything has changed since.
+    const version = versionOf(store, conversationId);
+    const { loopIds, laterTurnsCount } = redoScope(cutAt(store, conversationId, fromMessageId).messages, fromMessageId);
+    const { restorable, wontRestore } = await assessRestore(store, runs().turnRecords, deviceId, conversationId, loopIds);
+    return { version, laterTurns: laterTurnsCount, willRestore: restorable.map(({ path, target }) => ({ path, target })), wontRestore };
+  }
+  router.register('tasks.rerunPlan', ({ conversationId, fromMessageId }, { device: { deviceId } }) => planOf(deviceId, conversationId, fromMessageId));
+
+  /**
+   * Makes the copies of the files the new message keeps, then restores the files the person chose.
+   * Whatever the request does not take effect with goes again, or back.
+   */
+  async function prepare(params: RerunParams, context: MethodContext): Promise<boolean[]> {
+    const { deviceId } = context.device;
+    const { conversationId, fromMessageId, restore, clientRequestId: requestId } = params;
+    const check = () => cutOf(store, deviceId, params, versionOf(store, conversationId));
+    const { messages } = check();
+    if (restore) requireRestorable(store, conversationId);
+    const executable = await copyAttachments(params, context);
+    if (!restore) return executable;
+
+    const request = { conversationId, deviceId, requestId };
+    context.afterTransaction!(() => endRestore(store, request));
+    const outcome = await restoreFiles(store, runs().turnRecords, request, redoScope(messages, fromMessageId).loopIds, restore.paths, freeBytes(), () => {
+      check();
+      requireRestorable(store, conversationId);
+    });
+    if (outcome === 'restored') return executable;
+    const answered = () => ({ replayed: false, now: conversationNow(store, deviceId, conversationId) });
+    if (outcome === 'changed') {
+      const plan = await planOf(deviceId, conversationId, fromMessageId);
+      throw new UnrecordedAnswer(() => ({ outcome: 'filesChanged', plan, ...answered() }));
+    }
+    throw new UnrecordedAnswer(() => ({ outcome: 'restoreFailed', notDone: [outcome.failed], ...answered() }));
+  }
+
+  /** Without a message that names them the copies go again. Returns which of them are executable. */
+  async function copyAttachments(params: RerunParams, { afterTransaction }: MethodContext): Promise<boolean[]> {
     const { conversationId, record: { messageId, attachments: files }, attachments = [] } = params;
-    cutOf(store, deviceId, params, versionOf(store, conversationId));
     if (files.length === 0) return [];
     if (new Set(files.map(({ name }) => portablePathKey(name))).size < files.length) {
       throw new RpcFailure(RpcErrorCode.invalidParams, 'Two attachments have one name');
@@ -197,7 +245,7 @@ export function registerRerunMethod(router: MethodRouter, store: Store, runs: ()
 
   router.registerPreparedCommand('tasks.rerun', ({ conversationId }) => ({ conversationId, kind: 'rerun' }), prepare,
     (params, { device: { deviceId } }, executable) => {
-      const { conversationId, fromMessageId, record, seenFact, clientRequestId } = params;
+      const { conversationId, fromMessageId, record, seenFact, restore, clientRequestId } = params;
       const { messageId, attachments: files } = record;
       // The command has its own number already.
       const { seq, contentRevision } = versionOf(store, conversationId);
@@ -225,8 +273,10 @@ export function registerRerunMethod(router: MethodRouter, store: Store, runs: ()
         recordCopies(store, deviceId, workspace, conversationId, messageId, files, executable);
         keepMessageFiles(store, conversationId, messageId);
       }
+      if (restore) settleRestore(store, { conversationId, deviceId, requestId: clientRequestId });
       runs().turnRecords.forget(conversationId, redoScope(messages, fromMessageId).loopIds);
       runs().lineAdded(conversationId, fromLine, line);
       return new Conclusion({ outcome: 'accepted', messageId });
     });
+  registerRestoreMethods(router, store);
 }

@@ -149,11 +149,12 @@ export const fileMethods = {
   },
   /**
    * `revision` counts the runs whose results the folder holds; each run that ends adds one.
-   * `runId` is the last run that ended, whose reply shows what the write-back changed.
+   * `runId` is the last run that ended, whose reply shows what the write-back changed. `runIds`
+   * are the runs that ended since the last receipt, in order: the changes are theirs.
    */
   'results.changes': {
     params: z.strictObject({ conversationId: id }),
-    result: z.strictObject({ revision: resultRevision, runId: id.optional(), changes: fileChanges, excluded: z.array(excludedResult) }),
+    result: z.strictObject({ revision: resultRevision, runId: id.optional(), runIds: z.array(id).optional(), changes: fileChanges, excluded: z.array(excludedResult) }),
   },
   'results.get': {
     params: z.strictObject({ conversationId: id, path: filePath }),

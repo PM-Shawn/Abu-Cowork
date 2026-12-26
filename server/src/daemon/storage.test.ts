@@ -395,6 +395,7 @@ it('deletes conversation files, their search text, a private workspace and mirro
   const { deviceId } = registerDevice(store, { publicKey: 'desktop', type: 'desktop', name: 'Office', appVersion: '1', protocolVersion: 1 });
   store.db.prepare("INSERT INTO conversation_mirrors VALUES ('one',?,5,3,0)").run(deviceId);
   store.db.prepare("INSERT INTO mirror_chunks VALUES (?,'one','transfer',0,x'616263')").run(deviceId);
+  store.db.prepare("INSERT INTO rerun_restores VALUES ('one',?,'request','awaitingComputer','one','[]',0)").run(deviceId);
   const tokenHash = 'c'.repeat(64);
   store.db.prepare("INSERT INTO shares (share_id,token_hash,conversation_id,path,created_at) VALUES ('share',?,'one','file',0)").run(tokenHash);
   mkdirSync(join(store.dataDir, 'shares', tokenHash), { recursive: true });
@@ -418,6 +419,7 @@ it('deletes conversation files, their search text, a private workspace and mirro
   expect(existsSync(join(store.dataDir, 'cloud-folders/shared/file'))).toBe(true);
   expect(store.db.prepare('SELECT count(*) AS n FROM conversation_mirrors').get()).toEqual({ n: 0 });
   expect(store.db.prepare('SELECT count(*) AS n FROM mirror_chunks').get()).toEqual({ n: 0 });
+  expect(store.db.prepare('SELECT count(*) AS n FROM rerun_restores').get()).toEqual({ n: 0 });
 });
 
 it('refuses a linked Docker environment root and keeps unowned contents on retry', () => {

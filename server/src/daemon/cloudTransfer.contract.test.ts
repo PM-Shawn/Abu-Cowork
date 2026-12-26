@@ -57,6 +57,13 @@ function withInputs(packet: MovedPackage, records: InputRecord[], { waiting = []
     },
   };
 }
+it('has no results to write back from the runs before the folder was sent', async () => {
+  f.store.db.prepare("INSERT INTO runs(id, conversation_id, source, state, ended_at) VALUES('before', ?, 'user', 'finished', 1)").run(ID);
+  const { packet } = await moves.moveTo(f.desk);
+  await moves.giveToCloud(f.desk, packet, moves.uploadFolder(f.desk, { 'plan.txt': 'Monday' }));
+  expect(f.store.db.prepare('SELECT applied_run_id FROM conversations WHERE id = ?').get(ID)).toEqual({ applied_run_id: 'before' });
+});
+
 const savedLine = (id: string) => `${JSON.stringify({ id, role: 'user', content: `Words of ${id}`, timestamp: 1 })}\n`;
 
 /** A reply whose results are the files `names`, as a conversation that keeps them in `directory` refers to them. */

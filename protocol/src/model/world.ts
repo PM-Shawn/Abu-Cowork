@@ -648,6 +648,13 @@ function applyEvent(w: World, event: ServerEvent): World | null {
   const server = serverEvent(before, event);
   if (server === before) return null;
   let next: World = { ...w, server };
+  if (event.type === 'restoreCommit') {
+    // The server carries the request out by itself: the connection it came on may be gone, and its answer with it.
+    const [cid, conv] = [['this', server.conv] as const, ...Object.entries(server.spawned)].find(([, x]) => x.restoring?.ready)!;
+    const { device, request } = conv.restoring!;
+    const body = cid === 'this' ? request : { ...request, conversationId: cid };
+    return { ...serve(next, { from: device, epoch: server.epoch, pairing: server.pairing[device], session: -1, opId: '', body }), lastAnswer: w.lastAnswer };
+  }
   if (event.type === 'grant') {
     const convPairs: Array<[string, Conversation, Conversation]> = [
       ['this', before.conv, server.conv],
@@ -1334,6 +1341,7 @@ function reply(w: World, n: number): World | null {
 /**
  * I16: while a conversation stays in the cloud on one data line, its message file only grows. An accepted `rerun`
  * alone takes messages off its end, and the same step brings the message that runs in their place.
+ * I17: the files of a rerun are back in the folder exactly when its command was accepted, unless it is under way.
  */
 function noteMessageFiles(before: World, after: World): World {
   if (before.server === after.server || before.server.epoch !== after.server.epoch) return after;
@@ -1342,6 +1350,12 @@ function noteMessageFiles(before: World, after: World): World {
   for (const id of ids) {
     const was = id === 'this' ? before.server.conv : before.server.spawned[id];
     const is = id === 'this' ? after.server.conv : after.server.spawned[id];
+    for (const requestId of is?.restoring ? [] : (is?.restored ?? [])) {
+      if (!is.requests.some((r) => r.requestId === requestId && r.outcome.result === 'accepted')) problems.push(`I17: the files of ${requestId} are back and its rerun was not accepted`);
+    }
+    if (is && was.restoring && !is.restoring && is.requests.length > was.requests.length && !is.restored.includes(was.restoring.request.requestId)) {
+      problems.push(`I17: the rerun ${was.restoring.request.requestId} was accepted and its files are not back`);
+    }
     if (!is || was.writer.at !== 'cloud' || is.writer.at !== 'cloud') continue;
     const kept = was.ledger.filter((m, n) => is.ledger[n] === m).length;
     if (kept === was.ledger.length) continue;
@@ -5393,7 +5407,7 @@ function settleInner(start: World, memo?: Map<number, string[]>): { world: World
       passed.push(before);
     }
     flush();
-    for (const type of ['writeFile', 'writeCommit', 'takeSlot', 'grant', 'writeBegin', 'writeFile', 'writeCommit', 'runEnd', 'goalNext', 'moveReady'] as const) {
+    for (const type of ['restoreWrite', 'restoreCommit', 'writeFile', 'writeCommit', 'takeSlot', 'grant', 'writeBegin', 'writeFile', 'writeCommit', 'runEnd', 'goalNext', 'moveReady'] as const) {
       go({ t: 'event', event: { type } });
     }
     for (const d of DEVICES) {
@@ -5648,13 +5662,13 @@ export function candidates(w: World, options: ExploreOptions): Action[] {
   w.requests.forEach((_, n) => list.push({ t: 'serve', n }, { t: 'loseRequest', n }));
   w.replies.forEach((_, n) => list.push({ t: 'reply', n }, { t: 'replyQuit', n }, { t: 'loseReply', n }));
   if (room) w.history.forEach((_, n) => list.push({ t: 'replay', n }));
-  for (const type of ['takeSlot', 'prepFail', 'prepAbort', 'grant', 'writeBegin', 'writeFile', 'writeCommit', 'crash', 'runEnd', 'goalNext', 'moveReady', 'moveFail', 'otherDone', 'free'] as const) {
+  for (const type of ['takeSlot', 'prepFail', 'prepAbort', 'grant', 'writeBegin', 'writeFile', 'writeCommit', 'crash', 'restoreWrite', 'restoreCommit', 'runEnd', 'goalNext', 'moveReady', 'moveFail', 'otherDone', 'free'] as const) {
     list.push({ t: 'event', event: { type } });
   }
   // The server runs out of space while a computer is about to upload.
   if (DEVICES.some((d) => wantsUpload(w.devices[d]))) list.push({ t: 'event', event: { type: 'fill' } });
   const allConvs = [c, ...Object.values(s.spawned)];
-  const busy = allConvs.some((x) => x.run !== null || x.writing !== null || x.move !== null);
+  const busy = allConvs.some((x) => x.run !== null || x.writing !== null || x.move !== null || x.restoring !== null);
   if (busy && s.up) list.push({ t: 'event', event: { type: 'down' } });
   if (busy || !s.up) list.push({ t: 'event', event: { type: 'restart' } });
   if (allConvs.some((x) => x.move?.stage === 'ready') && s.clock < DAY + HOUR) list.push({ t: 'event', event: { type: 'advance', by: DAY + HOUR } });

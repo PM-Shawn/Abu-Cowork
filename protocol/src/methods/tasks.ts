@@ -224,6 +224,27 @@ const commandAnswer = z.union([
   z.strictObject({ ...askedCommand, outcome: z.literal('accepted'), result: jsonValue }),
 ]);
 
+/** The conversation as the person saw it. */
+const conversationVersion = z.strictObject({ seq: uint, contentRevision: uint });
+/** What a file holds once it is restored. */
+const restoreTarget = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('absent') }),
+  z.strictObject({ kind: z.literal('file'), sha256, size: uint }),
+]);
+/**
+ * What running a conversation again from a message does: how many turns after that one leave, and
+ * which files of the task's folder can go back to what they held before. Paths are relative to the folder.
+ */
+const rerunPlan = z.strictObject({
+  version: conversationVersion,
+  laterTurns: uint,
+  willRestore: z.array(z.strictObject({ path: filePath, target: restoreTarget })),
+  wontRestore: z.array(z.strictObject({
+    path: z.string().min(1), reason: z.enum(['by-command', 'changed-since', 'too-large', 'folder-gone', 'not-authorized']),
+  })),
+});
+export type RerunPlan = z.output<typeof rerunPlan>;
+
 export const taskMethods = {
   // `requestId`: the `clientRequestId` of a request about a conversation. Unknown when the server
   // recorded no outcome for it: it never arrived, or can be sent again. `conversationId` (servers
@@ -332,14 +353,22 @@ export const taskMethods = {
   // record: `path` is a file of an earlier message, below `.abu-attachments/`, of which the server
   // makes a copy under `name`. One that is gone or has changed answers `attachmentsGone`.
   // `conversationBusy` while the conversation runs, moves, or has messages or a goal still to run.
+  // `restore` names files of the task's folder, of those `tasks.rerunPlan` can restore: they go back
+  // to what they held before the first turn that leaves, together with the messages or not at all.
+  // `filesChanged` when one of them can no longer be restored, and `restoreFailed` when one could not
+  // be written: nothing has changed then, and the request leaves no record. `conversationBusy` too
+  // while results wait to be written back or another task runs in the same cloud folder.
   'tasks.rerun': {
     params: mutation({
       conversationId: id,
       fromMessageId: id,
-      version: z.strictObject({ seq: uint, contentRevision: uint }),
+      version: conversationVersion,
       record: sentRecord,
       attachments: z.array(z.strictObject({ path: filePath, name: inputAttachment.shape.name })).optional(),
       seenFact: seenFact.unwrap().exclude(['never']),
+      restore: z.strictObject({
+        paths: z.array(filePath).min(1).refine(paths => new Set(paths).size === paths.length, { message: 'A file is restored once' }),
+      }).optional(),
     }).refine(({ conversationId, record }) => record.conversationId === conversationId && record.goalId === undefined, {
       message: 'The record is of a message of this conversation that sets no goal',
     }).refine(({ conversationId, fromMessageId, record }) => {
@@ -353,7 +382,29 @@ export const taskMethods = {
     }).refine(({ record }) => record.body!.content.length > 0 || record.attachments.length > 0, {
       message: 'A message requires text or at least one attachment',
     }),
-    result: z.strictObject({ outcome: z.literal('accepted'), input: inputState, record: inputRecord, ...answered }),
+    result: z.discriminatedUnion('outcome', [
+      z.strictObject({ outcome: z.literal('accepted'), input: inputState, record: inputRecord, ...answered }),
+      z.strictObject({ outcome: z.literal('filesChanged'), plan: rerunPlan, ...answered, replayed: z.literal(false) }),
+      z.strictObject({ outcome: z.literal('restoreFailed'), notDone: z.array(filePath).min(1), ...answered, replayed: z.literal(false) }),
+    ]),
+  },
+  // What `tasks.rerun` from this message would do now. `conversationBusy` in the cases it names.
+  'tasks.rerunPlan': { params: z.strictObject({ conversationId: id, fromMessageId: id }), result: rerunPlan },
+  // What the file at `path` holds after the restore of `tasks.rerun`, for the computer the task's
+  // folder came from, until it reports with `rerun.restored`.
+  'rerun.target': {
+    params: z.strictObject({ conversationId: id, rerunRequestId: clientRequestId, path: filePath }),
+    result: z.strictObject({ data: z.base64() }),
+  },
+  // The computer the task's folder came from has done its part of the restore. A file it restored
+  // holds what the server has, and one it kept stays as it is there. Answered without effect when
+  // the server waits for no such report.
+  'rerun.restored': {
+    params: mutation({
+      conversationId: id, rerunRequestId: clientRequestId,
+      files: z.array(z.strictObject({ path: filePath, outcome: z.enum(['restored', 'kept']) })),
+    }),
+    result: ack,
   },
   // The model, the permission mode or the team the person picked in a cloud conversation; `teamId`
   // null takes the team away. A run in progress keeps its model and its team, and its next step

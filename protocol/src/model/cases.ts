@@ -26,7 +26,7 @@ const localWithFiles = (attached: string[], ...held: string[]): Start => ({ conv
 // ---- Steps ----
 
 const act = (a: Act): Step => ({ do: a });
-type EventType = 'takeSlot' | 'prepFail' | 'grant' | 'writeBegin' | 'writeFile' | 'writeCommit' | 'crash' | 'runEnd' | 'goalNext' | 'moveReady' | 'moveFail' | 'backup' | 'restore' | 'undoRestore' | 'restart';
+type EventType = 'takeSlot' | 'prepFail' | 'grant' | 'writeBegin' | 'writeFile' | 'writeCommit' | 'crash' | 'restoreWrite' | 'restoreCommit' | 'runEnd' | 'goalNext' | 'moveReady' | 'moveFail' | 'backup' | 'restore' | 'undoRestore' | 'restart';
 const ev = (type: EventType): Step => act({ t: 'event', event: { type } });
 const advance = (by: number): Step => act({ t: 'event', event: { type: 'advance', by } });
 const removeDevice = (device: DeviceId): Step => act({ t: 'event', event: { type: 'removeDevice', device } });
@@ -5031,5 +5031,100 @@ group('running a cloud conversation again from an earlier message', () => {
     eq('server.ledger', ['$M', '$n']),
     eq('starts.$m', 1),
     eq('starts.$n', 1),
+  );
+
+  /** A asked for a rerun that puts files back, and the server has registered them. */
+  const restoring: Step[] = [
+    ...twoTurns,
+    act({ t: 'rerun', d: 'A', fromMessageId: '$m', attach: false, restore: true }),
+    bind('$n', 'A.lastMessage'),
+    x('A'),
+    see({ server: { restoring: { written: false }, restored: [], ledger: ['$M', '$m'] } }),
+  ];
+  const carriedOut: Step[] = [settle, eq('server.ledger', ['$M', '$n']), eq('server.restoring', null), eq('starts.$n', 1), eq('A.returned', [])];
+
+  add(
+    'RR-9: a restart while files are put back leaves the messages and the files as they were, and the repeated request does both once',
+    NONE,
+    restoring,
+    branch(ev('restart'), eq('server.restoring', null), eq('server.restored', []), eq('server.ledger', ['$M', '$m']), carriedOut),
+    ev('restoreWrite'),
+    save('written'),
+    branch(ev('restart'), eq('server.restoring', null), eq('server.restored', []), eq('server.ledger', ['$M', '$m']), notSee({ starts: { $n: 1 } }), carriedOut),
+    ev('restoreCommit'),
+    compare('written', 'server.restored', 'same'),
+    eq('server.ledger', ['$M']),
+    ev('restart'),
+    compare('written', 'server.restored', 'same'),
+    carriedOut,
+  );
+
+  add(
+    'RR-10: while files are put back a message of another computer waits, and is sent after the rerun',
+    NONE,
+    twoTurns,
+    look('B'),
+    restoring.slice(twoTurns.length),
+    followUp('B', '$b'),
+    x('B'),
+    see({ answer: { type: 'error', code: 'busy' }, server: { ledger: ['$M', '$m'] } }),
+    ev('restoreWrite'),
+    x('B'),
+    see({ answer: { type: 'error', code: 'busy' } }),
+    ev('restoreCommit'),
+    eq('server.ledger', ['$M']),
+    settle,
+    eq('server.ledger', ['$M', '$n', '$b']),
+    eq('starts.$n', 1),
+    eq('starts.$b', 1),
+  );
+
+  add(
+    'RR-11: the server carries out a rerun it has begun when the computer leaves, and a late revoke takes nothing back',
+    NONE,
+    restoring,
+    ev('restoreWrite'),
+    act({ t: 'returnOp', d: 'A' }),
+    x('A'),
+    see({ answer: { type: 'error', code: 'busy' } }),
+    connect('A', 'off'),
+    ev('restoreCommit'),
+    eq('server.ledger', ['$M']),
+    connect('A', 'home'),
+    settle,
+    eq('server.ledger', ['$M', '$n']),
+    eq('A.returned', []),
+    eq('starts.$n', 1),
+  );
+
+  add(
+    'RR-12: a backup taken while files are put back restores the messages and the files from before the rerun',
+    NONE,
+    restoring,
+    ev('restoreWrite'),
+    ev('backup'),
+    ev('restoreCommit'),
+    save('done'),
+    ev('restore'),
+    eq('server.ledger', ['$M', '$m']),
+    eq('server.restoring', null),
+    eq('server.restored', []),
+    ev('undoRestore'),
+    eq('server.ledger', ['$M']),
+    compare('done', 'server.restored', 'same'),
+  );
+
+  add(
+    'RR-13: removing the computer whose rerun is under way puts the files back as they were',
+    NONE,
+    restoring,
+    ev('restoreWrite'),
+    removeDevice('A'),
+    eq('server.restoring', null),
+    eq('server.restored', []),
+    eq('server.ledger', ['$M', '$m']),
+    settle,
+    eq('server.ledger', ['$M', '$m']),
+    notSee({ starts: { $n: 1 } }),
   );
 });

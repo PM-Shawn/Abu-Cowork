@@ -143,6 +143,8 @@ export type Command =
       messageId: string;
       digest: string;
       attachments: boolean;
+      // The files the removed turns changed go back to what they held before.
+      restore?: boolean;
     }
   | { kind: 'resendInterrupted'; requestId: string; conversationId?: string; targetMessageId: string; messageId: string }
   | { kind: 'dropInterrupted'; requestId: string; conversationId?: string; messageId: string }
@@ -350,6 +352,10 @@ export interface Conversation {
   // The input whose worker has registered a write that is not committed yet, and whether its file is written.
   writing: string | null;
   written: boolean;
+  // A rerun that has registered the files it puts back, until its command is recorded; `ready` while it is carried out.
+  restoring: { device: DeviceId; request: Extract<Command, { kind: 'rerun' }>; written: boolean; ready: boolean } | null;
+  // The reruns whose files are back in the folder.
+  restored: string[];
 }
 
 export interface Upload {
@@ -425,6 +431,8 @@ export type ServerEvent =
   | { type: 'writeFile' }
   | { type: 'writeCommit' }
   | { type: 'crash' }
+  | { type: 'restoreWrite' }
+  | { type: 'restoreCommit' }
   | { type: 'runEnd' }
   | { type: 'goalNext' }
   | { type: 'moveReady' }
@@ -532,7 +540,7 @@ export interface Op {
   cause: string | null;
   // followUp: the message runs the conversation again from an earlier one. It waits, repeats and is taken back as
   // every later message is.
-  rerun?: { fromMessageId: string; version: { seq: number; contentRevision: number } };
+  rerun?: { fromMessageId: string; version: { seq: number; contentRevision: number }; restore?: boolean };
   // createTask, followUp, toCloud
   attach: boolean;
   large: boolean;
@@ -854,8 +862,9 @@ export type Action =
   // user
   | { t: 'create'; d: DeviceId; attach?: boolean }
   | { t: 'followUp'; d: DeviceId; attach: boolean; large?: boolean; conversationId?: string }
-  // the user edits an earlier message, or asks for its reply again; `attach`: with the files of that message
-  | { t: 'rerun'; d: DeviceId; fromMessageId: string; attach: boolean; conversationId?: string }
+  // the user edits an earlier message, or asks for its reply again; `attach`: with the files of that message;
+  // `restore`: and has the files changed since then put back
+  | { t: 'rerun'; d: DeviceId; fromMessageId: string; attach: boolean; restore?: boolean; conversationId?: string }
   | { t: 'runHere'; d: DeviceId; conversationId?: string }
   | { t: 'returnOp'; d: DeviceId; conversationId?: string }
   // the user changes the attached files of a new task that has no answer yet and sends it again

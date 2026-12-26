@@ -87,7 +87,8 @@ function unfinishedFailure(): RpcFailure {
   return new RpcFailure(RpcErrorCode.fileChangesUnfinished, 'The conversation has file changes that did not finish; they finish when the server restarts');
 }
 
-/** Refuses a request of a conversation whose file changes wait for the next start. */
+/** Refuses a request of a conversation whose file changes wait for the next start: those here, or files that go back to what they held (`recoverRestores`). */
 export function requireFinishedFileOps(store: Store, conversationId: string): void {
-  if (store.db.prepare('SELECT 1 FROM handoff_file_ops WHERE conversation_id=? LIMIT 1').get(conversationId)) throw unfinishedFailure();
+  if (store.db.prepare(`SELECT 1 FROM handoff_file_ops WHERE conversation_id=?
+    UNION ALL SELECT 1 FROM rerun_restores WHERE conversation_id=? AND state='restoring' LIMIT 1`).get(conversationId, conversationId)) throw unfinishedFailure();
 }

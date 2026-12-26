@@ -77,6 +77,8 @@ export function emptyConversation(): Conversation {
     disk: [],
     writing: null,
     written: false,
+    restoring: null,
+    restored: [],
   };
 }
 
@@ -648,6 +650,8 @@ function applyCommand(s: Server, device: DeviceId, cmd: Command): Answer {
     return ok(c, device, prior.outcome, true, messageId);
   }
   if (c.tombstones.some((t) => t.device === device && t.requestId === cmd.requestId)) return err('requestTerminated');
+  // While files are put back, every command waits, the one that asked for it included.
+  if (c.restoring !== null && !c.restoring.ready) return err('busy');
 
   // A write of a run the command ended is verified before the answer reads the conversation.
   const record = (result: Outcome, foreign: boolean): Answer => {
@@ -700,6 +704,12 @@ function applyCommand(s: Server, device: DeviceId, cmd: Command): Answer {
       if (cmd.version.seq !== c.seq || cmd.version.contentRevision !== c.contentRevision) return refuse('changed');
       const from = c.ledger.indexOf(cmd.fromMessageId);
       if (from === -1 || inputOf(c, cmd.fromMessageId)?.hidden) return refuse('notShown');
+      if (cmd.restore && c.restoring === null) {
+        // Registered before the first file is written. `restoreCommit` carries the command out; until then nothing answers it.
+        c.restoring = { device, request: cmd, written: false, ready: false };
+        return err('busy');
+      }
+      c.restoring = null;
       // The new message has its files before the ones it replaces release theirs.
       if (cmd.attachments && !addUploadRef(s, cmd.fromMessageId, cmd.messageId, convId)) return err('attachmentsGone');
       const removed = c.ledger.slice(from);
@@ -1376,6 +1386,10 @@ export function eventEnabled(s: Server, event: ServerEvent): boolean {
       return workerTarget(s, (x) => s.up && x.writing !== null && x.written) !== null;
     case 'crash':
       return workerTarget(s, (x) => s.up && x.run?.phase === 'running') !== null;
+    case 'restoreWrite':
+      return workerTarget(s, (x) => s.up && x.restoring !== null && !x.restoring.written) !== null;
+    case 'restoreCommit':
+      return workerTarget(s, (x) => s.up && x.restoring !== null && x.restoring.written) !== null;
     case 'runEnd':
       return (
         workerTarget(s, (x) => {
@@ -1450,6 +1464,13 @@ function verifyWrite(c: Conversation): void {
   c.written = false;
 }
 
+/** A rerun whose command was not recorded: its files hold again what they held before it. */
+function undoRestoring(c: Conversation): void {
+  const requestId = c.restoring?.request.requestId;
+  c.restored = c.restored.filter((r) => r !== requestId);
+  c.restoring = null;
+}
+
 // A write whose run has ended is verified on disk in the step that ended the run.
 function settleWrite(c: Conversation): void {
   if (c.writing !== null && c.run?.messageId !== c.writing) verifyWrite(c);
@@ -1472,6 +1493,7 @@ function adopt(s: Server, data: Saved): void {
   s.extraSnapshots = {};
   for (const [convId, r] of allConversationEntries(s)) {
     verifyWrite(r);
+    undoRestoring(r);
     if (r.writer.at === 'cloud') r.writer.fromBackup = true;
     if (r.writer.at === 'device') {
       r.writer.valid = false;
@@ -1666,6 +1688,17 @@ function applyEvent(s: Server, event: ServerEvent): void {
       target.run!.phase = 'queued';
       return;
     }
+    case 'restoreWrite': {
+      const target = workerTarget(s, (x) => s.up && x.restoring !== null && !x.restoring.written)!;
+      target.restoring!.written = true;
+      target.restored.push(target.restoring!.request.requestId);
+      return;
+    }
+    case 'restoreCommit': {
+      const target = workerTarget(s, (x) => s.up && x.restoring !== null && x.restoring.written)!;
+      target.restoring!.ready = true;
+      return;
+    }
     case 'runEnd': {
       const target = workerTarget(s, (x) => s.up && x.run?.phase === 'running' && !x.writing && inputOf(x, x.run.messageId) !== null)!;
       const tInput = inputOf(target, target.run!.messageId)!;
@@ -1760,6 +1793,7 @@ function applyEvent(s: Server, event: ServerEvent): void {
       // The files of a write the worker did not finish are verified before anything reads them.
       for (const x of allConversations(s)) {
         verifyWrite(x);
+        undoRestoring(x);
         if (x.run && x.run.phase !== 'held') {
           const xInput = inputOf(x, x.run.messageId);
           x.run.phase = 'queued';
@@ -1802,6 +1836,8 @@ function applyEvent(s: Server, event: ServerEvent): void {
         if (k.startsWith(`${event.device}:`)) delete s.extraSnapshots[k];
       }
       for (const [convId, conv] of allConversationEntries(s)) {
+        // The command of a removed computer is not carried out.
+        if (conv.restoring?.device === event.device) undoRestoring(conv);
         const hadMove = conv.move?.device === event.device;
         const hadWriter = conv.writer.at === 'device' && conv.writer.device === event.device;
         if (hadMove) {

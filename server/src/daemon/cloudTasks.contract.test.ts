@@ -175,6 +175,10 @@ it('lists the shared results and takes the shared receipt from the computer the 
   fixture.store.db.prepare(`INSERT INTO conversations (id, title, location, origin_device_id, origin_path, workspace_kind, workspace_id,
     status, write_back_pending, result_revision, created_at, updated_at) VALUES (?, 'Task', 'cloud', ?, '/Users/me/Reports', 'upload', ?,
     'finished', 1, ?, 1, 1)`).run(conversationId, session.device.deviceId, conversationId, changed.result.revision);
+  const run = fixture.store.db.prepare("INSERT INTO runs (id, conversation_id, source, state, ended_at) VALUES (?, ?, 'user', 'finished', 1)");
+  for (const id of ['run-1', 'run-2', 'run-3']) run.run(id, conversationId);
+  // The results of the first one were written back before.
+  fixture.store.db.prepare("UPDATE conversations SET applied_run_id = 'run-1' WHERE id = ?").run(conversationId);
   const base = changed.result.changes.filter((change) => change.kind !== 'created') as Array<{ path: string; baseSha256: string; size: number }>;
   for (const file of base) {
     fixture.store.db.prepare(`INSERT INTO file_manifests (workspace_id, path, kind, size, sha256, mtime, executable)

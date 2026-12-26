@@ -74,6 +74,7 @@ import {
 import { fitsTaskMemory, reclaimForStart, type PausedEnvironment } from './reclaim';
 import { commandOutputDirectory, commandOutputPath, decideInterruptedTurn, type RecoveryTexts } from './recovery';
 import { Reminders } from './reminders';
+import { recoverRestores } from './rerunRestore';
 import { openRunConnectors, removeLeftoverConnectors, type MigratedConnector, type RunConnectors, type SelectConnectorDriver } from './runConnectors';
 import { cloudFolderDeleted, rejectReservedConversationId } from './workspaces';
 import { conversationDirectory, InvalidRunState, makeDirectory, parseRunState, RUN_STATE_FILENAME, RunStateStore, type SavedRunState, syncDirectory } from './runState';
@@ -613,6 +614,7 @@ export class RunService {
     await removeLeftoverConnectors(options.store.dataDir, options.connectorDriver, line => console.warn(line));
     const service = new RunService(options);
     service.dispatchPaused = pauseDispatch;
+    await recoverRestores(options.store);
     service.turnRecords.removeLeft();
     service.recoverEnvironments();
     service.goals.install();

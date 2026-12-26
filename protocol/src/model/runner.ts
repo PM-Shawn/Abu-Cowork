@@ -427,6 +427,8 @@ export function viewOf(w: World): WorldView {
       uploads: s.uploads.map((u) => ({ conversation: u.conversation, messageId: u.messageId, used: u.used })),
       otherFiles: s.folder.filter((f) => f.conversation === 'other').map((f) => f.put),
       writing: c.writing,
+      restoring: c.restoring && { written: c.restoring.written },
+      restored: c.restored,
       snapshotsKept: DEVICES.filter((d) => s.snapshots[d] !== null),
     },
     A: deviceView(w.devices.A),

@@ -279,6 +279,9 @@ export function createTurnRecords(store: Store, { copyLimitBytes = MAX_CONVERSAT
       if (!dropped.includes(runId)) prune(conversationId, runId, record?.entries ?? []);
     },
 
+    /** The path of the copy of what a file held before the run, which may be gone. `hash` is that of the file's entry. */
+    copyBefore: (conversationId: string, runId: string, hash: string): string => join(beforeOf(conversationId, runId), hash),
+
     /** The runs a redo deletes, in the order given, with what each changed and its undo record. */
     async read(conversationId: string, runIds: readonly string[]): Promise<DeletedTurn[]> {
       const index = loadIndex(conversationId);

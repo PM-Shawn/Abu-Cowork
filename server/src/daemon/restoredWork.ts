@@ -14,6 +14,8 @@ import { savedInputIds } from './startFile';
  */
 export function settleRestoredWork(staged: Store, replaced: Store): void {
   staged.db.exec(`UPDATE runs SET stop_at_step_boundary = 1 WHERE state IN ${ACTIVE_STATES}`);
+  // What a computer did with its own files since the backup is unknown: the next results are compared as they are.
+  staged.db.exec("DELETE FROM rerun_restores WHERE state = 'awaitingComputer'");
   const kept = new Set(staged.db.prepare('SELECT id FROM conversations WHERE deleted_at IS NULL').all().map(({ id }) => String(id)));
   for (const { id } of staged.db.prepare("SELECT DISTINCT conversation_id AS id FROM inputs WHERE state != 'ended'").all()) {
     const conversationId = String(id);

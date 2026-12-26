@@ -27,15 +27,17 @@ import teamsSql from '../../migrations/0023_teams.sql?raw';
 import commandsSql from '../../migrations/0024_commands.sql?raw';
 import inputsSql from '../../migrations/0025_inputs.sql?raw';
 import rerunSql from '../../migrations/0026_rerun.sql?raw';
+import rerunRestoresSql from '../../migrations/0027_rerun_restores.sql?raw';
 import { createSecretBox, type SecretBox } from './secrets';
 
-export const SCHEMA_VERSION = 26;
+export const SCHEMA_VERSION = 27;
 const MIGRATIONS: readonly string[] = [
   initSql, automationsSql, externalOpsRemindedAtSql, cloudTransfersSql, handoffStorageSql,
   locationEpochSql, conversationFilesDeletedSql, attachmentMessagesSql, goalArmingSql, dockerOwnershipSql,
   taskEnvironmentsSql, environmentOperationsSql, environmentChangesSql, revisionsSql, backupLifecycleSql,
   taskCreateRequestsSql, runModelSql, contextUsageSql, runCompactionSql, imageEditsSql,
   libraryCommitsSql, todoProposalsSql, teamsSql, commandsSql, inputsSql, rerunSql,
+  rerunRestoresSql,
 ];
 /** The version whose migration adds `conversations.location_epoch`. */
 const LOCATION_EPOCH_VERSION = MIGRATIONS.indexOf(locationEpochSql) + 1;

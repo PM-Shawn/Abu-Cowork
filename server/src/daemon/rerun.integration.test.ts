@@ -9,7 +9,7 @@ import { buildWorker } from '../../../scripts/build-worker.mjs';
 import { MethodRouter, SessionRegistry } from '../link/session';
 import { newRequestId } from '../testing/linkFixture';
 import { digestOfInput, findInput } from './inputs';
-import { registerRerunMethod } from './rerun';
+import { registerRerunMethods } from './rerun';
 import { registerRunMethods } from './runs';
 import { openFileSession, type FileSession } from './testing/fileServer';
 import { endedRun, heldAnswer, runOf, runsOf, script, startRunFixture, until, type RunFixture } from './testing/runFixture';
@@ -47,7 +47,7 @@ async function open(answer: Parameters<typeof startRunFixture>[0]['answer']): Pr
   const runs = () => fixture.service;
   registerRunMethods(router, runs);
   registerTaskMethods(router, createTasks(fixture.store, runs));
-  registerRerunMethod(router, fixture.store, runs, () => 1024 ** 3);
+  registerRerunMethods(router, fixture.store, runs, () => 1024 ** 3);
   desk = await openFileSession(fixture.store, { router, events: fixture.events, registry: new SessionRegistry() });
   fixture.createConversation(ID);
   await fs.mkdir(path.join(fixture.store.dataDir, 'workspaces', ID), { recursive: true });
@@ -66,12 +66,13 @@ async function send(messageId: string, content: string): Promise<void> {
   await until(fixture, ended(messageId));
 }
 
-function rerun(from: string, messageId: string, content: string) {
+function rerun(from: string, messageId: string, content: string, paths?: string[]) {
   const { seq, contentRevision } = fixture.store.db.prepare(`SELECT h.seq, c.content_revision AS contentRevision FROM conversations c
     JOIN conversation_heads h ON h.conversation_id = c.id WHERE c.id = ?`).get(ID)!;
   return desk.client.call('tasks.rerun', {
     conversationId: ID, fromMessageId: from, version: { seq: Number(seq), contentRevision: Number(contentRevision) },
-    record: record(messageId, content, [from]), seenFact: 'finished', clientRequestId: newRequestId(),
+    record: record(messageId, content, [from]), seenFact: 'finished', ...(paths && { restore: { paths } }),
+    clientRequestId: newRequestId(),
   });
 }
 
@@ -104,6 +105,32 @@ it('runs the new message after the ones that stayed, and forgets what the others
   expect(lastRequest()).toContain('EDITED');
   expect(lastRequest()).not.toMatch(/SECOND|Second reply|THIRD|Third reply/u);
   expect(existsSync(changesOf(second))).toBe(false);
+}, 60_000);
+
+it('gives the new message the files as they were before the ones that left', async () => {
+  const write = (id: string, file: string, content: string) => ({ calls: [{ id, name: 'write_file', input: { path: file, content } }] });
+  const read = (id: string) => ({ calls: [{ id, name: 'read_file', input: { path: 'plan.md' } }] });
+  await open(script({
+    EDITED: [read('fourth-read'), 'Edited reply.'],
+    THIRD: [read('third-read'), write('third', 'plan.md', 'words of the third turn\n'), 'Third reply.'],
+    SECOND: [read('second-read'), write('second', 'plan.md', 'words of the second turn\n'), write('extra', 'extra.md', 'extra\n'), 'Second reply.'],
+    FIRST: [write('first', 'plan.md', 'words of the first turn\n'), 'First reply.'],
+  }));
+  fixture.store.db.prepare("UPDATE conversations SET permission_mode = 'autonomous' WHERE id = ?").run(ID);
+  const held = (name: string) => path.join(fixture.store.dataDir, 'workspaces', ID, name);
+  await send('m1', 'FIRST');
+  await send('m2', 'SECOND');
+  await send('m3', 'THIRD');
+  expect(readFileSync(held('plan.md'), 'utf8')).toBe('words of the third turn\n');
+
+  const plan = await desk.client.call('tasks.rerunPlan', { conversationId: ID, fromMessageId: 'm2' });
+  expect(plan).toMatchObject({ laterTurns: 1, willRestore: [{ path: 'extra.md', target: { kind: 'absent' } }, { path: 'plan.md' }], wontRestore: [] });
+  await expect(rerun('m2', 'm4', 'EDITED', plan.willRestore.map(({ path: name }) => name))).resolves.toMatchObject({ outcome: 'accepted' });
+  await until(fixture, ended('m4'));
+
+  expect(lastRequest()).toContain('words of the first turn');
+  expect(readFileSync(held('plan.md'), 'utf8')).toBe('words of the first turn\n');
+  expect(existsSync(held('extra.md'))).toBe(false);
 }, 60_000);
 
 it('goes on with the new message after the server started again', async () => {

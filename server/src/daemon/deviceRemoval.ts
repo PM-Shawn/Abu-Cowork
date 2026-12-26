@@ -1,6 +1,7 @@
 import type { Store } from '../store/store';
 import { endInput, unconfirmedInputs } from './inputs';
 import { activeHandoff, pendingKey } from './moves';
+import { dropRestoresOf } from './rerunRestore';
 import type { RunService } from './runs';
 
 /** The conversations a device has a part in: those it holds, those moving to it, and those with messages it was given and has not confirmed. */
@@ -33,6 +34,7 @@ export function leaveRemovedDevices(store: Store, runs: RunService): void {
  */
 export function leaveDevices(store: Store, runs: RunService, deviceIds: readonly string[]): void {
   for (const deviceId of deviceIds) {
+    dropRestoresOf(store, deviceId);
     for (const id of conversationsOf(store, deviceId)) {
       const place = store.db.prepare('SELECT location, device_id, deleted_at FROM conversations WHERE id = ?').get(id);
       const unconfirmed = unconfirmedInputs(store, id, deviceId);

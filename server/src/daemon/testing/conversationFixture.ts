@@ -7,7 +7,7 @@ import { DATA_EPOCH_SQL } from '../../store/settings';
 import { testStore } from '../../testing/fixtures';
 import { registerHandoffMethods } from '../handoff';
 import { registerInputMethods } from '../inputMethods';
-import { registerRerunMethod } from '../rerun';
+import { registerRerunMethods } from '../rerun';
 import { registerRunMethods, RunService } from '../runs';
 import { registerSnapshotMethod } from '../snapshot';
 import { localSpaceMeter, registerStorageMethods } from '../storage';
@@ -59,7 +59,7 @@ export async function openConversation(source: Pick<ReturnType<typeof testStore>
   registerSnapshotMethod(router, store, runs);
   registerTaskMethods(router, createTasks(store, runs));
   const disk = { freeBytes: 1024 ** 3 };
-  registerRerunMethod(router, store, runs, () => disk.freeBytes);
+  registerRerunMethods(router, store, runs, () => disk.freeBytes);
   registerHandoffMethods(router, store, runs, events, changes);
   const cleanDeleted = registerStorageMethods(router, store, service, driver, localSpaceMeter(dir), () => true, events.viewers);
   const registry = new SessionRegistry();

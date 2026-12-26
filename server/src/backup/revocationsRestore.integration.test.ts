@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { createReadStream, createWriteStream, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { createReadStream, createWriteStream, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
@@ -80,6 +80,17 @@ const decide = (messageId: string, seenFact: 'never' | 'mayHaveRun', decision: '
 const send = (messageId: string, clientRequestId = newRequestId()) => f.desk.client.call('tasks.send',
   { conversationId: ID, message: `Words of ${messageId}`, record: writtenRecord(messageId), clientRequestId });
 const office = () => openFileSession(f.store, { router: f.router, events: f.events, registry: f.registry, name: 'Office' });
+
+it('leaves no files for a computer that was to restore its own', async () => {
+  const REQUEST = '10000000-0000-4000-8000-000000000001';
+  const restores = () => join(f.store.dataDir, 'conversations', ID, 'restores');
+  mkdirSync(join(restores(), REQUEST, 'target'), { recursive: true });
+  f.store.db.prepare("INSERT INTO rerun_restores VALUES(?, ?, ?, 'awaitingComputer', ?, '[]', 1)").run(ID, f.desk.device.deviceId, REQUEST, ID);
+  const restore = await backup();
+  await restore();
+  expect(f.store.db.prepare('SELECT * FROM rerun_restores').all()).toEqual([]);
+  expect(readdirSync(restores())).toEqual([]);
+});
 
 /** A message with the file `notes.txt` that waits in the conversation, brought by `session` with `requestId`. */
 function addWithFile(messageId: string, session: FileSession, requestId = newRequestId()): string {

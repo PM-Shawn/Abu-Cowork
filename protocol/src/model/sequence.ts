@@ -131,6 +131,9 @@ export interface ServerView {
   // The input whose registered write is not committed yet.
   writing: string | null;
   // The computers whose snapshot read the server still keeps.
+  // A rerun that is putting files back, and the reruns whose files are back.
+  restoring: { written: boolean } | null;
+  restored: string[];
   snapshotsKept: DeviceId[];
 }
 

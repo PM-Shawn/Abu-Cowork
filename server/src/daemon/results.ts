@@ -9,7 +9,7 @@ import { RpcFailure } from '../link/rpcFailure';
 import type { TransferRegistry } from '../link/transfers';
 import type { Store } from '../store/store';
 import { inFolder, requireEntryName } from './heldFolder';
-import { nameKey, namesInside, rejectReservedConversationId, resolveInside, workspaceDirectory } from './workspaces';
+import { LAST_ENDED_RUN_SQL, nameKey, namesInside, rejectReservedConversationId, resolveInside, workspaceDirectory } from './workspaces';
 
 type ChangesResult = z.input<(typeof methods)['results.changes']['result']>;
 type Change = ChangesResult['changes'][number];
@@ -244,8 +244,10 @@ export function createResults(store: Store, transfers: TransferRegistry) {
     async changes(conversationId: string): Promise<ChangesResult> {
       const workspace = conversation(conversationId);
       if (workspace.kind === 'cloudFolder') throw new RpcFailure(RpcErrorCode.invalidParams, 'A cloud folder stays on the server');
-      const run = store.db.prepare('SELECT id FROM runs WHERE conversation_id = ? AND ended_at IS NOT NULL AND compaction IS NULL ORDER BY rowid DESC LIMIT 1')
-        .get(conversationId) as { id: string } | undefined;
+      const runId = store.db.prepare(`SELECT ${LAST_ENDED_RUN_SQL} AS id FROM conversations WHERE id = ?`).get(conversationId)!.id as string | null;
+      const runIds = store.db.prepare(`SELECT id FROM runs WHERE conversation_id = ? AND ended_at IS NOT NULL AND compaction IS NULL
+        AND rowid > COALESCE((SELECT a.rowid FROM runs a JOIN conversations c ON c.applied_run_id = a.id WHERE c.id = ?), 0) ORDER BY rowid`)
+        .all(conversationId, conversationId).map(({ id }) => String(id));
       const { entries: current, excluded } = await listFolder(workspace.root);
       const base = new Map((store.db.prepare('SELECT path, kind, size, sha256, executable, link_target FROM file_manifests WHERE workspace_id = ?')
         .all(workspace.id) as unknown as ManifestRow[]).map((row) => [nameKey(row.path), row]));
@@ -275,7 +277,7 @@ export function createResults(store: Store, transfers: TransferRegistry) {
         excluded.push({ path: change.path, reason: 'linkTarget' in change ? 'linkOutside' : 'unportableName' });
         return false;
       });
-      return { revision: workspace.revision, ...(run && { runId: run.id }), changes: valid.sort(byPath),
+      return { revision: workspace.revision, ...(runId !== null && { runId }), runIds, changes: valid.sort(byPath),
         excluded: excluded.sort(byPath).map((entry) => ({ name: shownName(entry.path), reason: entry.reason })) };
     },
 
@@ -316,7 +318,7 @@ export function createResults(store: Store, transfers: TransferRegistry) {
           remove.run(workspace.id, nameKey(file.path));
         }
       }
-      store.db.prepare('UPDATE conversations SET write_back_pending = 0 WHERE id = ?').run(params.conversationId);
+      store.db.prepare(`UPDATE conversations SET write_back_pending = 0, applied_run_id = ${LAST_ENDED_RUN_SQL} WHERE id = ?`).run(params.conversationId);
       return { ok: true as const };
     },
   };

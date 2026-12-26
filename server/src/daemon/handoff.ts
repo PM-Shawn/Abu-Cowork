@@ -37,7 +37,7 @@ import {
   activeHandoff, clearMove, closeMove, moveStageOf, nextPackageVersion, openMove, packageVersion, pendingHandoff, pendingKey, readyKey, readyMove, refusalKey,
   reservationKey, stagedFiles, type MoveEnd,
 } from './moves';
-import { rejectReservedConversationId, takeUpload, takeUploadedFolder, workspaceDirectory } from './workspaces';
+import { LAST_ENDED_RUN_SQL, rejectReservedConversationId, takeUpload, takeUploadedFolder, workspaceDirectory } from './workspaces';
 
 type Bundle = z.output<typeof methods['handoff.toCloud']['params']>['package'];
 type Changes = z.output<typeof methods['results.changes']['result']>['changes'];
@@ -287,7 +287,8 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
       VALUES (?,?,'cloud',${DATA_EPOCH_SQL},?,?,?,?,?,?,?,'queued',?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title,location='cloud',
       location_epoch=excluded.location_epoch,device_id=NULL,
       origin_device_id=excluded.origin_device_id,origin_path=excluded.origin_path,workspace_kind=excluded.workspace_kind,workspace_id=excluded.workspace_id,
-      permission_mode=excluded.permission_mode,model=excluded.model,team_id=excluded.team_id,context_usage=NULL,updated_at=excluded.updated_at`)
+      permission_mode=excluded.permission_mode,model=excluded.model,team_id=excluded.team_id,context_usage=NULL,updated_at=excluded.updated_at,
+      applied_run_id=${LAST_ENDED_RUN_SQL}`)
       .run(id, meta.title, device.deviceId, origin.path ?? null, uploadId ? 'upload' : 'empty', uploadId ?? id, packet.permissionMode, JSON.stringify(model), teamId, meta.createdAt, store.now());
     store.db.prepare('DELETE FROM conversation_mirrors WHERE conversation_id=?').run(id);
     increaseRevision(store, id, device.deviceId);

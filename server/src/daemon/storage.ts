@@ -322,6 +322,7 @@ export function deleteConversationFiles(store: Store, id: string, driver: EnvDri
     db.prepare(`UPDATE commands SET outcome=CASE kind WHEN 'create' THEN json_remove(outcome,'$.result.goal')
       WHEN 'goal.set' THEN json_replace(outcome,'$.result.goal.state.objective','-')
       ELSE json_replace(json_remove(outcome,'$.result.queuedInputs'),'$.result.goal',NULL) END WHERE conversation_id=?`).run(id);
+    db.prepare('DELETE FROM rerun_restores WHERE conversation_id=?').run(id);
     db.prepare("DELETE FROM storage_usage WHERE scope='conversation' AND scope_id=?").run(id);
     if (removeWorkspace) db.prepare('DELETE FROM file_manifests WHERE workspace_id=?').run(workspace);
   });

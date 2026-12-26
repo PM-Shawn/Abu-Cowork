@@ -2309,7 +2309,7 @@ function actOn(dev: Device, action: Action, mayCreate: boolean): boolean {
       noteSeen(dev, messageId);
       dev.messages.push({ messageId, mark: 'sending', attachments: action.attach, large: false });
       // The files are on the server. The record keeps a copy here, for a message that comes back to the user.
-      openOp(dev, 'followUp', { messageId, attach: action.attach, uploaded: true, rerun: { fromMessageId: action.fromMessageId, version: { ...copy.version } } });
+      openOp(dev, 'followUp', { messageId, attach: action.attach, uploaded: true, rerun: { fromMessageId: action.fromMessageId, version: { ...copy.version }, ...(action.restore && { restore: true }) } });
       if (action.attach) keepCopy(dev, messageId);
       return true;
     }

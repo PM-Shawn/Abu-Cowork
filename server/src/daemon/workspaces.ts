@@ -159,6 +159,10 @@ export function cloudConversationWorkspace(store: Store, conversationId: string)
   return { kind, id, root: workspaceDirectory(store.dataDir, kind, id) };
 }
 
+/** In a statement about a row of `conversations`: its last run that ended with results, or NULL. */
+export const LAST_ENDED_RUN_SQL = `(SELECT r.id FROM runs r WHERE r.conversation_id = conversations.id AND r.ended_at IS NOT NULL
+  AND r.compaction IS NULL ORDER BY r.rowid DESC LIMIT 1)`;
+
 /**
  * A run of a task whose folder came from a computer ended: that computer has results to write
  * back (tech plan §11.2). Each end is a new revision of the results: a receipt for an earlier

@@ -49,7 +49,7 @@ describe('task results', () => {
         const original = join(task.dir.path, 'original');
         writeFileSync(original, 'notes');
         linkSync(original, join(task.root, 'ς.txt'));
-        expect(await task.results.changes(task.id)).toEqual({ revision: 1, changes: [], excluded: [{ name: 'ς.txt', reason: 'hardLink' }] });
+        expect(await task.results.changes(task.id)).toEqual({ revision: 1, runIds: [], changes: [], excluded: [{ name: 'ς.txt', reason: 'hardLink' }] });
       } finally {
         task.dispose();
       }
@@ -72,7 +72,7 @@ describe('task results', () => {
       const task = taskFolder({ [NFC]: 'sample' });
       try {
         writeFileSync(join(task.root, NFD), 'sample');
-        expect(await task.results.changes(task.id)).toEqual({ revision: 1, changes: [], excluded: [] });
+        expect(await task.results.changes(task.id)).toEqual({ revision: 1, runIds: [], changes: [], excluded: [] });
       } finally {
         task.dispose();
       }
@@ -83,14 +83,14 @@ describe('task results', () => {
       try {
         writeFileSync(join(task.root, NFD), 'changed');
         expect(await task.results.changes(task.id)).toEqual({
-          revision: 1,
+          revision: 1, runIds: [],
           changes: [{ path: NFC, kind: 'modified', baseSha256: sha('sample'), newSha256: sha('changed'), size: 7, executable: false }],
           excluded: [],
         });
         await expect(task.results.get('desktop-a', task.id, NFC)).resolves.toMatchObject({ kind: 'download', offset: 0, revision: 1 });
         task.results.applied('desktop-a', { conversationId: task.id, revision: 1, clientRequestId: REQUEST,
           applied: [{ path: NFC, outcome: 'written', newSha256: sha('changed') }] });
-        expect(await task.results.changes(task.id)).toEqual({ revision: 1, changes: [], excluded: [] });
+        expect(await task.results.changes(task.id)).toEqual({ revision: 1, runIds: [], changes: [], excluded: [] });
       } finally {
         task.dispose();
       }
@@ -103,7 +103,7 @@ describe('task results', () => {
         linkSync(join(task.dir.path, 'outside.txt'), join(task.root, 'linked.txt'));
         symlinkSync('../../outside.txt', join(task.root, 'out.txt'));
         execFileSync('mkfifo', [join(task.root, 'pipe')]);
-        expect(await task.results.changes(task.id)).toEqual({ revision: 1, changes: [], excluded: [
+        expect(await task.results.changes(task.id)).toEqual({ revision: 1, runIds: [], changes: [], excluded: [
           { name: 'linked.txt', reason: 'hardLink' }, { name: 'out.txt', reason: 'linkOutside' }, { name: 'pipe', reason: 'special' },
         ] });
         await expect(task.results.get('desktop-a', task.id, 'linked.txt')).rejects.toThrow('linked.txt is not a file');
@@ -158,7 +158,7 @@ describe('task results', () => {
         writeFileSync(join(task.root, 'a:b.txt'), 'new');
         writeFileSync(join(task.root, 'kept.txt'), 'z');
         const listed = await task.results.changes(task.id);
-        expect(listed).toEqual({ revision: 1, changes: [], excluded: [
+        expect(listed).toEqual({ revision: 1, runIds: [], changes: [], excluded: [
           { name: 'AUX', reason: 'unportableName' }, { name: 'CON.txt', reason: 'unportableName' },
           { name: 'a:b.txt', reason: 'unportableName' }, { name: 'draft.', reason: 'unportableName' },
         ] });
@@ -188,7 +188,7 @@ describe('task results', () => {
       try {
         mkdirSync(join(task.root, 'aux'));
         writeFileSync(join(task.root, 'aux', 'notes.txt'), 'y');
-        expect(await task.results.changes(task.id)).toEqual({ revision: 1, changes: [], excluded: [{ name: 'aux', reason: 'unportableName' }] });
+        expect(await task.results.changes(task.id)).toEqual({ revision: 1, runIds: [], changes: [], excluded: [{ name: 'aux', reason: 'unportableName' }] });
       } finally {
         task.dispose();
       }
@@ -200,7 +200,7 @@ describe('task results', () => {
       try {
         writeFileSync(join(task.root, 'Report.txt'), 'one');
         writeFileSync(join(task.root, 'report.txt'), 'two');
-        expect(await task.results.changes(task.id)).toEqual({ revision: 1, changes: [], excluded: [
+        expect(await task.results.changes(task.id)).toEqual({ revision: 1, runIds: [], changes: [], excluded: [
           { name: 'Report.txt', reason: 'nameConflict' }, { name: 'report.txt', reason: 'nameConflict' },
         ] });
       } finally {
@@ -214,7 +214,7 @@ describe('task results', () => {
       try {
         writeFileSync(join(task.root, NFC), 'one');
         writeFileSync(join(task.root, NFD), 'two');
-        expect(await task.results.changes(task.id)).toEqual({ revision: 1, changes: [], excluded: [{ name: NFC, reason: 'nameConflict' }] });
+        expect(await task.results.changes(task.id)).toEqual({ revision: 1, runIds: [], changes: [], excluded: [{ name: NFC, reason: 'nameConflict' }] });
       } finally {
         task.dispose();
       }
@@ -247,14 +247,37 @@ describe('task results', () => {
         expect(task.results.applied('desktop-a', { conversationId: task.id, revision: listed.revision, clientRequestId: REQUEST,
           applied: [{ path: 'notes.txt', outcome: 'written', newSha256: sha('cloud') }] })).toEqual({ ok: true });
         expect(task.pending()).toBe(true);
-        expect(await task.results.changes(task.id)).toEqual({ revision: 2, excluded: [], changes: [
+        expect(await task.results.changes(task.id)).toEqual({ revision: 2, runIds: [], excluded: [], changes: [
           { path: 'notes.txt', kind: 'modified', baseSha256: sha('notes'), newSha256: sha('cloud again'), size: 11, executable: false },
         ] });
 
         task.results.applied('desktop-a', { conversationId: task.id, revision: 2, clientRequestId: '10000000-0000-4000-8000-000000000002',
           applied: [{ path: 'notes.txt', outcome: 'written', newSha256: sha('cloud again') }] });
         expect(task.pending()).toBe(false);
-        expect(await task.results.changes(task.id)).toEqual({ revision: 2, changes: [], excluded: [] });
+        expect(await task.results.changes(task.id)).toEqual({ revision: 2, runIds: [], changes: [], excluded: [] });
+      } finally {
+        task.dispose();
+      }
+    });
+
+    it('names the runs whose results have not been written back', async () => {
+      const task = taskFolder({ 'notes.txt': 'notes' });
+      const add = (id: string, endedAt: number | null, compaction: string | null = null) => task.store.db
+        .prepare("INSERT INTO runs (id, conversation_id, source, state, ended_at, compaction) VALUES (?, ?, 'user', ?, ?, ?)")
+        .run(id, task.id, endedAt === null ? 'running' : 'finished', endedAt, compaction);
+      const receive = (clientRequestId: string) => task.results.applied('desktop-a', { conversationId: task.id, revision: 1, clientRequestId, applied: [] });
+      try {
+        add('run-1', 1);
+        add('compacted', 2, 'done');
+        add('run-2', 3);
+        add('run-3', null);
+        expect(await task.results.changes(task.id)).toMatchObject({ runId: 'run-2', runIds: ['run-1', 'run-2'] });
+
+        receive(REQUEST);
+        expect(await task.results.changes(task.id)).toMatchObject({ runId: 'run-2', runIds: [] });
+
+        task.store.db.prepare("UPDATE runs SET state = 'finished', ended_at = 4 WHERE id = 'run-3'").run();
+        expect(await task.results.changes(task.id)).toMatchObject({ runId: 'run-3', runIds: ['run-3'] });
       } finally {
         task.dispose();
       }
@@ -275,7 +298,7 @@ describe('task results', () => {
         expect(() => heldEntries(task.root, ['reports'])).toThrow('reports is not inside a folder');
         await expect(readInFolder(task.root, ['reports'], 'secret.txt', 'reports/secret.txt')).rejects.toThrow('reports is not inside a folder');
         // Listed as a link out of the folder; nothing below it is read.
-        expect(await task.results.changes(task.id)).toEqual({ revision: 1, changes: [], excluded: [{ name: 'reports', reason: 'linkOutside' }] });
+        expect(await task.results.changes(task.id)).toEqual({ revision: 1, runIds: [], changes: [], excluded: [{ name: 'reports', reason: 'linkOutside' }] });
       } finally {
         task.dispose();
       }

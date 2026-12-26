@@ -12,7 +12,7 @@ export { MAX_EXCLUDED_NAME_BYTES, MAX_SPEED_TEST_BYTES } from './methods/files.t
 export { conversationSnapshot, INPUT_CHUNK_BYTES, type ConversationSnapshot } from './methods/inputs.ts';
 export * from './uploadSpace.ts';
 export { handoffPayload, type SavedResult } from './methods/handoff.ts';
-export { contextUsage, MIRROR_REQUEST_BYTES, MIRROR_CHUNK_BASE64_LENGTH, runFailureReason, type CommandKind, type CompactionOutcome } from './methods/tasks.ts';
+export { contextUsage, MIRROR_REQUEST_BYTES, MIRROR_CHUNK_BASE64_LENGTH, runFailureReason, type CommandKind, type CompactionOutcome, type RerunPlan } from './methods/tasks.ts';
 export { TASK_PREFERENCE_KEYS, taskPreferences } from './methods/library.ts';
 export type { TodoProposal } from './methods/todos.ts';
 export { deviceSkillList, type DeviceSkill } from './methods/deviceSkills.ts';

@@ -200,6 +200,45 @@ describe('redoing a turn in the cloud', { timeout: 60_000 }, () => {
     expect(added()).toHaveLength(1);
   });
 
+  describe('of a task this computer sent files for, without a folder', () => {
+    beforeEach(() => {
+      home.cloud.store.db.prepare("UPDATE conversations SET workspace_kind = 'upload', workspace_id = id, origin_device_id = ?, write_back_pending = 1 WHERE id = ?").run(home.line.deviceId, ID);
+      folder = workspaceDirectory(home.cloud.store.dataDir, 'upload', ID);
+    });
+    const restores = () => home.cloud.store.db.prepare('SELECT state FROM rerun_restores').all().map(({ state }) => state);
+
+    it('tells the server once its files are back, also after the application was opened again', async () => {
+      await changed();
+      const outcome = redo(request('regenerate', 'm2'));
+      expect(await dialog()).toHaveTextContent(`made.md${t().chat.undoActionDelete}`);
+      home.network.before['rerun.restored'] = () => new Promise(() => {});
+      await press(t().chat.redoRegenerateConfirm);
+      await expect(outcome).resolves.toBe('started');
+      await vi.waitFor(() => expect(home.network.asked).toContain('rerun.restored'));
+      expect([text('report.md'), text('made.md'), text('gone.md')]).toEqual(['first', undefined, 'kept words']);
+      expect(restores()).toEqual(['awaitingComputer']);
+
+      await home.reopen();
+      await home.connected();
+      await home.noRecords();
+      expect(restores()).toEqual([]);
+      expect(added()).toHaveLength(1);
+      expect(home.notices()).toEqual([]);
+    });
+
+    it('asks nothing about files when the person keeps them', async () => {
+      await changed();
+      const outcome = redo(request('regenerate', 'm2'));
+      fireEvent.click(within(await dialog()).getByRole('checkbox', { name: t().chat.redoRestoreFiles }));
+      await press(t().chat.redoRegenerateConfirm);
+      await expect(outcome).resolves.toBe('started');
+      await home.noRecords();
+      expect(text('report.md')).toBe('third');
+      expect(restores()).toEqual([]);
+      expect(home.network.asked).not.toContain('rerun.restored');
+    });
+  });
+
   it('asks again with the new plan when a file has changed since the question', async () => {
     await changed();
     const outcome = redo(request('edit-resend', 'm2', 'Better words'));

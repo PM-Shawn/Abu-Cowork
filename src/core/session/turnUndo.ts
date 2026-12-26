@@ -34,7 +34,7 @@ import {
   turnCopyPath,
   type FileSide,
 } from './turnChanges';
-import { compareDisplay, type TurnUndoSkipReason } from './turnRules';
+import { compareDisplay, type TurnUndoSkipReason as JudgedSkipReason } from './turnRules';
 import { sha256Hex, type TurnUndoEntry, type TurnUndoRecord } from './turnUndoRecord';
 
 export type TurnUndoDirection = 'undo' | 'reapply';
@@ -48,7 +48,11 @@ export type TurnUndoDirection = 'undo' | 'reapply';
  */
 export type TurnUndoAction = 'write-before' | 'write-after' | 'trash' | 'put-back';
 
-export type { TurnUndoSkipReason };
+/**
+ * Why a file is left as it is. 'not-on-server': the server, which restores its own copy with this one, does not have what the
+ * file held. 'written-together': a write-back brought the changes of several cloud turns at once, and some of these turns stay.
+ */
+export type TurnUndoSkipReason = JudgedSkipReason | 'not-on-server' | 'written-together';
 
 export interface PlannedFile {
   path: string;

@@ -169,6 +169,8 @@ function createWriteBackCopies(options) {
   /** Per turn, the tail of its entry writes: one write-back writes one file at a time. */
   const tails = new Map();
   const selectedFolders = new Map();
+  /** Where the content of a restored file is for the moment it is written into the person's folder. */
+  const restoringDir = path.join(options.appDataDir, 'cloud', 'restoring');
 
   /** Deletes the temporary names a publication or an undo left in folders when the app stopped. */
   function recover() {
@@ -181,8 +183,24 @@ function createWriteBackCopies(options) {
     return placeCopy(absolute, content, { publisher, current, names: temporaryNames });
   }
 
+  /** Gives a path that holds `current` the `content`; a file it takes away goes to the trash. */
+  async function give(absolute, content, current) {
+    if (content.kind === 'absent') {
+      await options.trash(absolute);
+      return 'done';
+    }
+    const outcome = await place(absolute, content, current);
+    if (outcome === 'differs') throw copiesError('invalid', 'The kept copy does not hold the recorded content');
+    if (outcome === 'taken') return 'changed';
+    return outcome === 'placed' ? 'done' : outcome;
+  }
+
+  function turnOf(conversationId, loopId) {
+    return path.join(conversationPaths.changesDir(conversationOf(conversationId)), loopOf(loopId));
+  }
+
   function turnDir(conversationId, loopId) {
-    return path.join(conversationPaths.changesDir(conversationOf(conversationId)), loopOf(loopId), 'write-back');
+    return path.join(turnOf(conversationId, loopId), 'write-back');
   }
 
   async function readEntries(dir) {
@@ -255,6 +273,16 @@ function createWriteBackCopies(options) {
       if (!(await lstatOrNull(parent))?.isDirectory()) return null;
     }
     return path.join(root, relative);
+  }
+
+  /** The file a write-back recorded as `recorded`; `absolute` is null when its folder is not where it was. */
+  async function fileOfTurn(conversationId, loopId, recorded) {
+    const dir = turnDir(conversationId, loopId);
+    const value = await readEntries(dir);
+    const entry = value?.entries.find((item) => item.path === recorded);
+    if (!entry) throw copiesError('invalid', 'The turn did not write this file');
+    const absolute = await targetOf(value, rootOf(dir, value), recorded);
+    return { dir, entry, absolute: absolute !== null && recordedPath(absolute) === recorded ? absolute : null };
   }
 
   return {
@@ -368,17 +396,130 @@ function createWriteBackCopies(options) {
       if (direction === 'undo' && current.kind === 'file') {
         if (!(await copyChecked(absolute, path.join(dir, 'after', entry.hash), current.sha256))) return 'changed';
       }
-      if (to.kind === 'absent') {
-        await options.trash(absolute);
-        return 'done';
+      return give(absolute, contentOf(to, path.join(dir, direction === 'undo' ? 'before' : 'after', entry.hash)), from);
+    },
+
+    /**
+     * What the file the write-back recorded as `path` holds now, and whether what it held before
+     * is kept. 'folderGone' when its folder is not where the write-back left it.
+     */
+    async inspect({ conversationId, loopId, path: recorded }) {
+      const { dir, absolute, entry } = await fileOfTurn(conversationId, loopId, recorded);
+      if (absolute === null) return { kind: 'folderGone' };
+      const beforeKept = entry.before.kind !== 'file' || (await lstatOrNull(path.join(dir, 'before', entry.hash))) !== null;
+      const { kind, sha256 } = await sideAt(absolute);
+      return { kind, ...(sha256 !== undefined && { sha256 }), beforeKept };
+    },
+
+    /**
+     * Gives one file what it held before the first of several turns that changed it in a row, in
+     * one step, while it still holds what the last of them left. `turns` are in order; at least one
+     * is a write-back, and any other names what the file held at its `start` and its `end`. A turn
+     * whose change is not undone yet keeps what it left under its own `after/`, for putting it back.
+     */
+    async restoreTurns({ conversationId, path: recorded, turns }) {
+      await recover();
+      const hash = pathHash(recorded);
+      const links = [];
+      for (const { loopId, writeBack, undone, start, end } of turns) {
+        if (!writeBack) {
+          links.push({ dir: turnOf(conversationId, loopId), undone, start, end });
+          continue;
+        }
+        const { dir, absolute, entry } = await fileOfTurn(conversationId, loopId, recorded);
+        links.push({ dir, absolute, undone, start: entry.before, end: undone ? entry.before : entry.after });
       }
-      const content = to.kind === 'symlink' ? to : { ...to, source: path.join(dir, direction === 'undo' ? 'before' : 'after', entry.hash) };
-      const outcome = await place(absolute, content, from);
-      if (outcome === 'differs') throw copiesError('invalid', 'The kept copy does not hold the recorded content');
-      if (outcome === 'taken') return 'changed';
-      return outcome === 'placed' ? 'done' : outcome;
+      const { absolute } = links.find((link) => link.absolute !== undefined) ?? {};
+      if (absolute === undefined) throw copiesError('invalid', 'No write-back is among the turns');
+      if (absolute === null) return 'folderGone';
+      const copyOf = (link, side) => path.join(link.dir, side, hash);
+      const [first] = links;
+      const last = links.at(-1);
+      const current = await sideAt(absolute);
+      if (!holds(current, last.end)) return 'changed';
+      for (const [index, link] of links.entries()) {
+        if (link.undone || link.end.kind !== 'file') continue;
+        if (await copyChecked(link === last ? absolute : copyOf(links[index + 1], 'before'), copyOf(link, 'after'), link.end.sha256)) continue;
+        if (link === last) return 'changed';
+        throw copiesError('invalid', 'The kept copy does not hold the recorded content');
+      }
+      const { mode } = current;
+      return give(absolute, contentOf({ mode, ...first.start }, copyOf(first, 'before')), current);
+    },
+
+    /**
+     * Gives the file `path` of the folder `root` the `target`, whose content is `data`, while it
+     * still holds `now`. A new file is executable when `executable` says so.
+     */
+    async restoreFile({ root, path: relative, now, target, data, executable }) {
+      const folder = path.resolve(root);
+      await recover();
+      const absolute = await targetOf({ root: folder }, folder, path.join(folder, relative));
+      if (absolute === null) return 'folderGone';
+      // The window names the folder: the file stays within the window's own file access.
+      assertAllowed(absolute, { picked: pickedLocations.list() });
+      const current = await sideAt(absolute);
+      if (holds(current, target)) return 'done';
+      if (!holds(current, now)) return 'changed';
+      if (target.kind === 'absent') return give(absolute, target, current);
+      await fs.mkdir(restoringDir, { recursive: true, mode: 0o700 });
+      const source = path.join(restoringDir, `${RESTORE_PREFIX}${randomUUID()}`);
+      temporaryNames.remember(source);
+      try {
+        await fs.writeFile(source, data, { mode: 0o600, flag: 'wx' });
+        return await give(absolute, { ...target, source, mode: current.mode ?? (executable ? 0o755 : 0o644) }, current);
+      } finally {
+        await fs.rm(source, { force: true });
+        temporaryNames.forget(source);
+        temporaryNames.release(source);
+      }
+    },
+
+    /**
+     * The files of the write-back that a later restore gave other content: undoing the write-back
+     * starts from what each holds `now`. One that holds what it held before is no change any more.
+     */
+    settle({ conversationId, loopId, files }) {
+      const dir = turnDir(conversationId, loopId);
+      return serialized(dir, async () => {
+        const value = await readEntries(dir);
+        if (!value) throw copiesError('invalid', 'No write-back copies for this turn');
+        const held = new Map(files.map((file) => [file.path, file.now]));
+        const entries = value.entries.map((entry) => {
+          const now = held.get(entry.path);
+          return now ? { ...entry, after: { ...now, ...(now.kind === 'file' && entry.after.mode !== undefined && { mode: entry.after.mode }) } } : entry;
+        });
+        const left = entries.filter((entry) => !held.has(entry.path) || !holds(entry.before, entry.after));
+        await writeEntries(dir, { ...value, entries: left });
+        for (const entry of entries) {
+          if (!left.includes(entry)) await fs.rm(path.join(dir, 'before', entry.hash), { force: true });
+        }
+      });
     },
   };
+}
+
+/** A side of an entry with the file its content is read from. */
+function contentOf(side, source) {
+  return side.kind === 'file' ? { ...side, source } : side;
+}
+
+const isSide = (value) => value?.kind === 'absent' || (value?.kind === 'file' && typeof value.sha256 === 'string' && /^[0-9a-f]{64}$/u.test(value.sha256));
+const isText = (value) => typeof value === 'string' && value !== '';
+
+/** What an `abu:cloud` action about restoring files names, or the refusal of one that names something else. */
+function checkedRestore(action, request) {
+  const { path: file, files, turns, root, now, target, data, executable } = request;
+  const named = {
+    'turnCopies.inspect': () => isText(file),
+    'turnCopies.restoreTurns': () => isText(file) && Array.isArray(turns) && turns.length > 0 && turns.every((turn) => typeof turn?.undone === 'boolean'
+      && typeof turn.writeBack === 'boolean' && (turn.writeBack || (isSide(turn.start) && isSide(turn.end)))),
+    'turnCopies.restoreFile': () => isText(root) && path.isAbsolute(root) && isText(file) && isSide(now) && isSide(target)
+      && (target.kind === 'absent' || (typeof data === 'string' && typeof executable === 'boolean')),
+    'turnCopies.settle': () => Array.isArray(files) && files.every((item) => isText(item?.path) && isSide(item.now)),
+  }[action];
+  if (!named()) throw copiesError('invalid', 'Invalid restore');
+  return request;
 }
 
 /**
@@ -387,6 +528,13 @@ function createWriteBackCopies(options) {
  */
 function dispatchTurnCopies(copies, action, request) {
   const { conversationId, loopId, direction } = request;
+  if (action === 'turnCopies.inspect') return copies.inspect(checkedRestore(action, request));
+  if (action === 'turnCopies.restoreTurns') return copies.restoreTurns(checkedRestore(action, request));
+  if (action === 'turnCopies.settle') return copies.settle(checkedRestore(action, request));
+  if (action === 'turnCopies.restoreFile') {
+    const { data, ...file } = checkedRestore(action, request);
+    return copies.restoreFile({ ...file, data: Buffer.from(data ?? '', 'base64') });
+  }
   if (action === 'turnCopies.chooseFolder') return copies.chooseFolder({ conversationId, loopId });
   if (direction !== 'undo' && direction !== 'reapply') throw copiesError('invalid', 'Invalid direction');
   if (action === 'turnCopies.restore') {

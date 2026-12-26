@@ -282,6 +282,7 @@ function deviceView(dev: Device): DeviceView {
     execs: { ...dev.execs },
     attachmentCopies: dev.attachmentCopies.map((x) => x.messageId),
     notices: [...dev.notices],
+    restoredHere: dev.restoredHere.length,
     otherConversation: dev.otherConversation,
     extra: Object.fromEntries(
       Object.entries(dev.extra ?? {}).map(([cid, sl]) => [
@@ -429,6 +430,7 @@ export function viewOf(w: World): WorldView {
       writing: c.writing,
       restoring: c.restoring && { written: c.restoring.written },
       restored: c.restored,
+      awaiting: c.awaiting.map((a) => a.device),
       snapshotsKept: DEVICES.filter((d) => s.snapshots[d] !== null),
     },
     A: deviceView(w.devices.A),

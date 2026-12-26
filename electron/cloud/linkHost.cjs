@@ -642,6 +642,10 @@ function createCloudHost(options) {
       }
       case 'turnCopies.chooseFolder':
       case 'turnCopies.assess':
+      case 'turnCopies.inspect':
+      case 'turnCopies.restoreTurns':
+      case 'turnCopies.restoreFile':
+      case 'turnCopies.settle':
       case 'turnCopies.restore': return require('./writeBackCopies.cjs').dispatchTurnCopies(writeBackCopies(), action, request);
       case 'library.snapshot': {
         const migration = options.libraryMigration;

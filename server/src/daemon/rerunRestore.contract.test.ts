@@ -266,7 +266,7 @@ describe('running again with files restored', () => {
 
   it('waits for results a computer still has to write back, for a backup and for space', async () => {
     await changed();
-    f.store.db.prepare('UPDATE conversations SET write_back_pending = 1 WHERE id = ?').run(ID);
+    f.store.db.prepare("UPDATE conversations SET write_back_pending = 1, origin_path = '/work' WHERE id = ?").run(ID);
     await expect(rerun(ALL)).rejects.toMatchObject(refusal(RpcErrorCode.conversationBusy));
     f.store.db.prepare('UPDATE conversations SET write_back_pending = 0 WHERE id = ?').run(ID);
 
@@ -389,8 +389,8 @@ describe('the computer the folder came from restores its own files', () => {
     expect(readdirSync(copies(requestId))).toEqual(['target']);
 
     put('report.md', 'by the new turn');
-    await expect(target('report.md')).resolves.toEqual({ data: Buffer.from('first').toString('base64') });
-    await expect(target('gone.md')).resolves.toEqual({ data: Buffer.from('kept words').toString('base64') });
+    await expect(target('report.md')).resolves.toEqual({ data: Buffer.from('first').toString('base64'), executable: false });
+    await expect(target('gone.md')).resolves.toEqual({ data: Buffer.from('kept words').toString('base64'), executable: false });
     await expect(target('made/new.md')).rejects.toMatchObject(refusal(RpcErrorCode.notFound));
     await expect(target('other.md')).rejects.toMatchObject(refusal(RpcErrorCode.notFound));
   });
@@ -401,7 +401,7 @@ describe('the computer the folder came from restores its own files', () => {
     f.store.db.prepare("INSERT INTO rerun_restores VALUES(?, ?, ?, 'awaitingComputer', 'folder-1', ?, 1)")
       .run(ID, deviceId, requestId, JSON.stringify([{ path: 'empty.md', hash: 'empty', before: { kind: 'absent' }, target: file(''), executable: false }]));
     writeFileSync(join(copies(requestId), 'target', 'empty'), '');
-    await expect(target('empty.md')).resolves.toEqual({ data: '' });
+    await expect(target('empty.md')).resolves.toEqual({ data: '', executable: false });
   });
 
   it('is compared from what it restored, and the server keeps nothing more for it', async () => {

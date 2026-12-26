@@ -203,6 +203,8 @@ export interface CloudWriteBackTurn {
   excluded?: WriteBackDone['excluded'];
   /** The run whose reply shows it, the `loopId` of that reply's messages; without one the last reply does. */
   runId?: string;
+  /** Every run whose results it wrote; `runId` stands for them in a record from before version 8. */
+  runIds?: string[];
   /** The folder the results were written into. */
   root?: string;
 }
@@ -655,7 +657,8 @@ export const useCloudTaskStore = create<CloudTaskStore>()(
       // v4: keep unfinished runs and unread ends through a restart.
       // v6: a write-back may name its run and its folder; a v5 record is read as it is.
       // v7: the main process keeps later messages that are on their way (`followUps` goes).
-      version: 7,
+      // v8: a write-back may name all its runs; a v7 record is read as it is.
+      version: 8,
       storage: createJSONStorage(() => recordStorage),
       migrate: async (persisted, version) => {
         let state = persisted as Pick<CloudTaskState, 'links' | 'writeBackTurns' | 'uploadRequests' | 'runHistory'> & { followUps?: unknown };
@@ -729,7 +732,7 @@ export function showWriteBackInConversation(localId: string, result: WriteBackRe
   if (result.loopId !== null || keptFiles.length > 0 || Object.keys(result.asideNames).length > 0 || result.excluded.length > 0) {
     store.addWriteBackTurn(localId, {
       loopId: result.loopId, asideNames: result.asideNames, keptFiles, excluded: result.excluded, root: result.root,
-      ...(result.runId !== undefined && { runId: result.runId }),
+      ...(result.runId !== undefined && { runId: result.runId }), ...(result.runIds && { runIds: result.runIds }),
     });
   }
 }

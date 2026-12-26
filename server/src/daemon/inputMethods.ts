@@ -210,7 +210,9 @@ export function registerInputRevocation(router: MethodRouter, store: Store, runs
     if (!row && sourceKind === 'toCloud') return accepted('neverReceived', 'none');
 
     const neverRan = row?.fact === 'never' && row.state !== 'handed';
-    if (row && !neverRan && mode === 'ifNotCommitted') return accepted('committed', isDeleted(store, conversationId) ? 'removed' : 'kept');
+    // The messages this one replaced have left the conversation, so it stays there, to be stopped or taken out of the queue.
+    const replacedOthers = sender?.kind === 'rerun' && row?.state !== 'ended';
+    if (row && (!neverRan || replacedOthers) && mode === 'ifNotCommitted') return accepted('committed', isDeleted(store, conversationId) ? 'removed' : 'kept');
 
     recordRevocation(store, { deviceId, conversationId, messageId, sourceKind, sourceRequestId, mode });
     if (row && row.state !== 'handed' && row.state !== 'ended') {

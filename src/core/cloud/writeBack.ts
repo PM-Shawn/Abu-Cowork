@@ -66,6 +66,8 @@ export type WriteBackResult =
     loopId: string | null;
     /** The run whose results these are; absent when the server names none. */
     runId?: string;
+    /** Every run whose results these are. */
+    runIds?: string[];
     /** Paths the task's folder holds that the results leave out (`results.changes`), with why. */
     excluded: ChangesResult['excluded'];
   };
@@ -95,12 +97,27 @@ async function savedRecord(deps: WriteBackDeps, conversationId: string): Promise
   return records.find((record) => record.conversationId === conversationId);
 }
 
+/** The last write-back of each conversation that has not ended. */
+const underWay = new Map<string, Promise<WriteBackResult>>();
+
+/** Resolves once no write-back of the conversation is under way, however it ended. */
+export async function writeBackEnded(conversationId: string): Promise<void> {
+  await Promise.allSettled([underWay.get(conversationId)]);
+}
+
 /**
  * Writes the results of `conversationId` into `root` (the folder it was sent from, or one the
- * person picked). Resumes the write-back the records hold for the conversation.
+ * person picked). Resumes the write-back the records hold for the conversation. The write-backs
+ * of one conversation follow each other.
  */
 export async function writeBack(deps: WriteBackDeps, conversationId: string, root: string): Promise<WriteBackResult> {
-  return writeBackPass(deps, conversationId, root, new Set());
+  const work = writeBackEnded(conversationId).then(() => writeBackPass(deps, conversationId, root, new Set()));
+  underWay.set(conversationId, work);
+  try {
+    return await work;
+  } finally {
+    if (underWay.get(conversationId) === work) underWay.delete(conversationId);
+  }
 }
 
 async function writeBackPass(deps: WriteBackDeps, conversationId: string, root: string, refreshed: Set<string>): Promise<WriteBackResult> {
@@ -190,7 +207,7 @@ async function writeBackPass(deps: WriteBackDeps, conversationId: string, root: 
   await deps.host('writeBack.forget', { serverId: deps.serverId, clientRequestId: record.clientRequestId });
   return {
     status: 'done', conversationId, root, applied, asideNames: record.asideNames, loopId: pending.length > 0 ? loopId : null,
-    ...(received.runId !== undefined && { runId: received.runId }),
+    ...(received.runId !== undefined && { runId: received.runId }), ...(received.runIds && { runIds: received.runIds }),
     excluded: [...received.excluded, ...(record.linksLeft ?? []).map((name) => ({ name, reason: 'linkOutside' as const }))],
   };
 }
@@ -288,11 +305,12 @@ export async function pendingWriteBacks(deps: CloudTaskDeps): Promise<Array<{ co
  * fails leaves the others to theirs: the failures are thrown once every conversation had its
  * turn, a single one as it is and several together in an `AggregateError`. A kept write-back the
  * server no longer waits for (its receipt was taken before the app could forget it, or the
- * conversation is gone) is forgotten first.
+ * conversation is gone) is forgotten first. One that `isHeld` waits.
  */
 export async function writeBackPending(
   deps: WriteBackDeps,
   show: (result: WriteBackResult) => void = () => {},
+  isHeld: (conversationId: string) => boolean = () => false,
 ): Promise<WriteBackResult[]> {
   const pending = await pendingWriteBacks(deps);
   const waiting = new Set(pending.map((item) => item.conversationId));
@@ -302,6 +320,7 @@ export async function writeBackPending(
   const results: WriteBackResult[] = [];
   const failures: unknown[] = [];
   for (const { conversationId, root } of pending) {
+    if (isHeld(conversationId)) continue;
     const [outcome] = await Promise.allSettled([writeBack(deps, conversationId, root)]);
     if (outcome.status === 'rejected') {
       failures.push(outcome.reason);

@@ -396,7 +396,7 @@ export const taskMethods = {
   // folder came from, until it reports with `rerun.restored`.
   'rerun.target': {
     params: z.strictObject({ conversationId: id, rerunRequestId: clientRequestId, path: filePath }),
-    result: z.strictObject({ data: z.base64() }),
+    result: z.strictObject({ data: z.base64(), executable: z.boolean() }),
   },
   // The computer the task's folder came from has done its part of the restore. A file it restored
   // holds what the server has, and one it kept stays as it is there. Answered without effect when

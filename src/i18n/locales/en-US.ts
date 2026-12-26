@@ -348,6 +348,8 @@ const enUS: TranslationDict = {
     undoReasonTooLarge: 'This file is too large, so its content from before the change was not saved',
     undoReasonFolderGone: 'The original folder is no longer there',
     undoReasonNotAuthorized: 'Abu is not authorized to write to this location right now',
+    undoReasonNotOnServer: 'The server does not have its content from before the change',
+    undoReasonWrittenTogether: 'The changes of several cloud turns were written to this computer together, so its content from before this turn was not saved',
     undoPartialNotice: '{done} restored, {notDone} not restored',
     reapplyPartialNotice: '{done} put back, {notDone} not put back',
     redoRegenerateTitle: 'Regenerate this turn?',

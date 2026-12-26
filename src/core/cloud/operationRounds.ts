@@ -296,8 +296,8 @@ export class OperationRound {
 
   /** The answer as it stands: one saved before this round is read again first, because the conversation went on since. */
   private async latest(op: Operation, outcome: NonNullable<Operation['outcome']>): Promise<NonNullable<Operation['outcome']>> {
-    // Neither of these is about a conversation.
-    if (this.concluded.has(op.opId) || op.kind === 'releaseUpload' || op.kind === 'backupSaved') return outcome;
+    // The answers of these tell nothing of a conversation.
+    if (this.concluded.has(op.opId) || op.kind === 'releaseUpload' || op.kind === 'backupSaved' || op.kind === 'restoreFiles') return outcome;
     const found = await this.resultOf(op);
     return { ...outcome, now: found.now, ...(found.known && found.outcome === 'accepted' && { answer: found.result }) };
   }

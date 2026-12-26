@@ -1,6 +1,7 @@
 import {
   acknowledgement,
   act,
+  apartOp,
   copyCurrent,
   detach,
   drive,
@@ -1341,11 +1342,21 @@ function reply(w: World, n: number): World | null {
 /**
  * I16: while a conversation stays in the cloud on one data line, its message file only grows. An accepted `rerun`
  * alone takes messages off its end, and the same step brings the message that runs in their place.
- * I17: the files of a rerun are back in the folder exactly when its command was accepted, unless it is under way.
+ * I17: the files of a rerun are back in the folder exactly when its command was accepted, unless it is under way,
+ * and a computer puts back its own files once the command was accepted.
  */
 function noteMessageFiles(before: World, after: World): World {
-  if (before.server === after.server || before.server.epoch !== after.server.epoch) return after;
   const problems: string[] = [];
+  for (const d of DEVICES) {
+    const dev = after.devices[d];
+    if (dev.epoch !== after.server.epoch) continue;
+    for (const requestId of dev.restoredHere.slice(before.devices[d].restoredHere.length)) {
+      const convs = [after.server.conv, ...Object.values(after.server.spawned)];
+      const accepted = convs.some((c) => c.writer.at === 'deleted' || c.requests.some((r) => r.requestId === requestId && r.outcome.result === 'accepted'));
+      if (!accepted) problems.push(`I17: ${d} put back the files of ${requestId} and its rerun was not accepted`);
+    }
+  }
+  if (before.server === after.server || before.server.epoch !== after.server.epoch) return withViolations(after, problems);
   const ids = ['this', ...Object.keys(before.server.spawned)];
   for (const id of ids) {
     const was = id === 'this' ? before.server.conv : before.server.spawned[id];
@@ -3325,7 +3336,7 @@ function stepOnce(w: World, a: Action): World | null {
       const idle =
         a.t === 'drive'
           ? allQueueOps(before).length === 0
-          : !before.ops.some((o) => !o.closed && (o.kind === 'releaseUpload' || (o.kind === 'backupSaved' && o.state === 'asked')));
+          : apartOp(before) === undefined;
       if (idle) return null;
       const dev = clone(before);
       const result = a.t === 'drive' ? drive(dev) : driveUpload(dev);
@@ -4035,6 +4046,12 @@ export function atRest(w: World): string[] {
     problems.push('I7: an input is left without a finished run while the queue can run');
   }
   if (canRun(s) && c.goal === 'set') problems.push('I7: the goal is set, the queue can run, and the goal gets no turn');
+  for (const { device, requestId } of [c, ...Object.values(s.spawned)].flatMap((x) => x.awaiting)) {
+    // A computer that left this server before it did anything with them does not come back to them.
+    const dev = w.devices[device];
+    const left = dev.conn !== 'home' || dev.epoch !== s.epoch || !dev.restoredHere.includes(requestId);
+    if (!left) problems.push(`I17: the server waits for what ${device} did with its files for ${requestId}`);
+  }
   for (const [convId, sc] of Object.entries(s.spawned)) {
     if (canRunConv(s, sc) && (sc.run !== null || sc.inputs.some((i) => i.state === 'queued' || i.state === 'preparing'))) {
       problems.push(`I7: cloud conversation ${convId} left an input without a finished run`);
@@ -4050,7 +4067,7 @@ export function atRest(w: World): string[] {
     }
     for (const o of dev.ops) {
       if (o.closed) continue;
-      if (o.kind === 'releaseUpload' || o.kind === 'localRun' || (o.kind === 'backupSaved' && o.state !== 'saving')) {
+      if (o.kind === 'releaseUpload' || o.kind === 'restoreFiles' || o.kind === 'localRun' || (o.kind === 'backupSaved' && o.state !== 'saving')) {
         problems.push(`I10: the ${o.kind} record of ${d} stays open`);
       }
       if (o.copyId !== null && o.state !== 'blocked') {
@@ -5544,7 +5561,7 @@ export function candidates(w: World, options: ExploreOptions): Action[] {
       list.push({ t: 'moveBack', d }, { t: 'stop', d }, { t: 'saveBackup', d });
       list.push({ t: 'followUp', d, attach: false }, { t: 'followUp', d, attach: true }, { t: 'followUp', d, attach: false, large: true });
       const last = dev.copy.ledger.at(-1);
-      if (last !== undefined) list.push({ t: 'rerun', d, fromMessageId: last, attach: false }, { t: 'rerun', d, fromMessageId: last, attach: false, same: true });
+      if (last !== undefined) list.push({ t: 'rerun', d, fromMessageId: last, attach: false }, { t: 'rerun', d, fromMessageId: last, attach: false, same: true }, { t: 'rerun', d, fromMessageId: last, attach: false, restore: true });
       if (dev.copy.writable && !dev.copy.detached) {
         list.push({ t: 'toCloud', d, folder: false }, { t: 'toCloud', d, folder: true });
       }

@@ -2045,6 +2045,61 @@ describe('cloud task runtime', () => {
       }
     });
 
+    it('writes no results into a folder whose files are still to go back, and writes them after that', async () => {
+      useCloudTaskStore.getState().link('local-1', 'cloud-1', 's1');
+      const files = [{ path: 'a.md', now: { kind: 'absent' }, target: { kind: 'absent' } }];
+      let records: object[] = [{ subject: 'cloud-1', ownFiles: { files } }, { subject: 'cloud-2', ownFiles: { files: [] } }];
+      installHost({
+        'operations.list': () => records,
+        'upload.list': () => [], 'writeBack.list': () => [], 'writeBack.folder': () => null, 'writeBack.save': () => null, 'writeBack.forget': () => null,
+        'writeBack.inspect': () => ({ rootExists: true, rootIdentity: { device: '1', inode: '2' }, files: {} }),
+      });
+      const { connection } = fakeConnection(async (method) => {
+        if (method === 'conversations.list') {
+          return { items: ['cloud-1', 'cloud-2'].map((id) => ({
+            id, title: id, location: 'cloud', status: 'finished', updatedAt: 1, workspaceKind: 'upload', origin: { deviceId: 'd1', path: `/work/${id}` }, writeBackPending: true,
+          })) };
+        }
+        if (method === 'cloudFolders.list') return { items: [] };
+        if (method === 'results.changes') return { revision: 1, runId: 'run-1', runIds: ['run-1'], changes: [], excluded: [] };
+        if (method === 'results.applied') return { ok: true };
+        throw new Error(`unexpected ${method}`);
+      });
+      const written = () => vi.mocked(connection.call).mock.calls.filter(([method]) => method === 'results.applied')
+        .map(([, params]) => (params as { conversationId: string }).conversationId);
+      const { recorder } = recordingRecorder();
+      const stop = startCloudTaskWatch(connection, recorder);
+      await vi.waitFor(() => expect(written()).toEqual(['cloud-2']));
+      await expect(writeBackToConversation(connection, 'cloud-1', '/work/cloud-1', recorder)).resolves.toBeNull();
+
+      records = [];
+      await expect(writeBackToConversation(connection, 'cloud-1', '/work/cloud-1', recorder)).resolves.toMatchObject({ status: 'done', runIds: ['run-1'] });
+      expect(written()).toEqual(['cloud-2', 'cloud-1']);
+      stop();
+    });
+
+    it('writes the results of one conversation one after the other', async () => {
+      installHost({
+        'operations.list': () => [], 'writeBack.list': () => [], 'writeBack.save': () => null, 'writeBack.forget': () => null,
+        'writeBack.inspect': () => ({ rootExists: true, rootIdentity: { device: '1', inode: '2' }, files: {} }),
+      });
+      const first = Promise.withResolvers<void>();
+      const asked: string[] = [];
+      const { connection } = fakeConnection(async (method) => {
+        asked.push(method);
+        if (method === 'results.applied') return { ok: true };
+        if (asked.length === 1) await first.promise;
+        return { revision: 1, runIds: [], changes: [], excluded: [] };
+      });
+      const { recorder } = recordingRecorder();
+      const writes = [1, 2].map(() => writeBackToConversation(connection, 'cloud-1', '/work', recorder));
+      await vi.waitFor(() => expect(asked).toEqual(['results.changes']));
+      first.reject(new CloudDisconnectedError());
+      await expect(writes[0]).rejects.toThrow(CloudDisconnectedError);
+      await expect(writes[1]).resolves.toMatchObject({ status: 'done' });
+      expect(asked).toEqual(['results.changes', 'results.changes', 'results.applied']);
+    });
+
     it('writes back a finished task as a turn of the local conversation', async () => {
       useCloudTaskStore.getState().link('local-1', 'cloud-1', 's1');
       const saved: unknown[] = [];

@@ -10,6 +10,7 @@ import { useToastStore } from '@/stores/toastStore';
 import { joinConversation } from './cloudTaskRuntime';
 import { deleteConversation, entryHere } from './conversationDeletion';
 import { stepCreateTask } from './createTask';
+import { restoreFiles } from './folderRestore';
 import { keepCloudTaskConversation } from './handoff';
 import { closedMessage, closedReturn, keptAs, messageHandlers, refreshConversation, settleReturn } from './messageHandlers';
 import { reclaim, revokeMoveBack, toDevice } from './moveBack';
@@ -170,5 +171,5 @@ const backupSaved: OperationHandler = {
 };
 
 export const operationHandlers: OperationHandlers = {
-  releaseUpload, backupSaved, createTask, revoke, toCloud, toDevice, reclaim, deleteConversation, ...messageHandlers,
+  releaseUpload, backupSaved, restoreFiles, createTask, revoke, toCloud, toDevice, reclaim, deleteConversation, ...messageHandlers,
 };

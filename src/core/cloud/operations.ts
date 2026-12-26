@@ -14,14 +14,14 @@ const jsonObject = z.record(z.string(), z.json());
 
 const operationState = z.enum([
   'prepared', 'uploading', 'blocked', 'packed', 'asked', 'concluded', 'refused',
-  'requested', 'receiving', 'received', 'needsFolder', 'completing', 'saving',
+  'requested', 'receiving', 'received', 'needsFolder', 'completing', 'saving', 'restoring',
 ]);
 export type OperationState = z.infer<typeof operationState>;
 
 /** What happens to a record. `publish`, `ask` and `complete` are requests written to the server. */
 export type OperationEvent =
   | 'publish' | 'uploadDone' | 'uploadBlocked' | 'retryUpload' | 'newUpload' | 'pack' | 'ask' | 'conclude' | 'refuse'
-  | 'moveAccepted' | 'packageSaved' | 'folderMissing' | 'folderChosen' | 'complete' | 'packageChanged' | 'filesInstalled' | 'fileSaved' | 'lineLeft';
+  | 'moveAccepted' | 'packageSaved' | 'folderMissing' | 'folderChosen' | 'complete' | 'packageChanged' | 'filesInstalled' | 'fileSaved' | 'filesRestored' | 'lineLeft';
 type Change = readonly [event: OperationEvent, from: OperationState, to: OperationState];
 
 const ASK: Change[] = [['ask', 'prepared', 'asked'], ['ask', 'asked', 'asked'], ['conclude', 'asked', 'concluded']];
@@ -85,6 +85,11 @@ export const OPERATION_KINDS = {
   deleteConversation: { methods: ['conversations.delete'], required: ['expectNow'], changes: ASK_OR_LEAVE },
   revoke: { methods: ['inputs.revoke', 'handoff.toCloud.revoke', 'handoff.toDevice.revoke'], required: [], changes: ASK_OR_LEAVE },
   releaseUpload: { methods: ['uploads.release'], required: [], changes: ASK_OR_LEAVE },
+  /** Gives files of the folder on this computer back what the server gave its own, and tells the server which. */
+  restoreFiles: {
+    methods: ['rerun.restored'], required: [],
+    changes: [['filesRestored', 'restoring', 'prepared'], ...leftFrom('restoring'), ...ASK_OR_LEAVE],
+  },
   /** Tells the server that a backup is in the file the person chose. It ends without a request when the file never got there. */
   backupSaved: {
     methods: ['backup.saved'], required: [],
@@ -174,6 +179,27 @@ const handOver = z.strictObject({
 
 const backupFile = z.strictObject({ path: id, sha256: z.hash('sha256') });
 
+/** What a path of a folder holds. */
+const folderSide = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('absent') }),
+  z.strictObject({ kind: z.literal('file'), sha256: z.hash('sha256') }),
+]);
+export type FolderSide = z.infer<typeof folderSide>;
+/** What running a conversation again takes back on this computer. */
+const ownFiles = z.strictObject({
+  /** The conversation here. */
+  conversationId: id,
+  /** The runs that leave the conversation. */
+  runs: z.array(id),
+  /** The folder of the task here. Without one the files are the server's alone. */
+  root: id.optional(),
+  /** The files that go back: what each holds as the person was asked, and what it is given. `path` is relative to the folder. */
+  files: z.array(z.strictObject({ path: id, now: folderSide, target: folderSide })),
+});
+export type OwnFiles = z.infer<typeof ownFiles>;
+const restoredFiles = z.array(z.strictObject({ path: id, outcome: z.enum(['restored', 'kept']) }));
+export type RestoredFiles = z.infer<typeof restoredFiles>;
+
 export const operation = z.strictObject({
   opId: z.uuidv4(),
   /** The order in which the records were made. */
@@ -198,6 +224,7 @@ export const operation = z.strictObject({
   handOver: handOver.optional(),
   /** Where a backup is saved on this computer, and what the file holds then. */
   backupFile: backupFile.optional(),
+  ownFiles: ownFiles.optional(),
   /** The record a revoke takes back. */
   targetOpId: z.uuidv4().optional(),
   then: then.optional(),
@@ -218,7 +245,7 @@ const newOperation = z.strictObject({
   /** The record has files to send first: into an upload begun with `key`, or into its cloud folder. */
   upload: z.strictObject({ key: z.uuidv4().optional() }).optional(),
   targetOpId: z.uuidv4().optional(), then: then.optional(), local: localTask.optional(), handOver: handOver.optional(),
-  backupFile: backupFile.optional(),
+  backupFile: backupFile.optional(), ownFiles: ownFiles.optional(),
 });
 export type NewOperation = z.infer<typeof newOperation>;
 
@@ -227,6 +254,7 @@ export const operationChange = z.discriminatedUnion('event', [
   z.strictObject({ event: z.enum(['uploadDone', 'retryUpload', 'refuse', 'moveAccepted', 'folderMissing', 'packageChanged', 'filesInstalled', 'fileSaved', 'lineLeft']) }),
   z.strictObject({ event: z.literal('uploadBlocked'), problem }),
   z.strictObject({ event: z.literal('folderChosen'), folder: id }),
+  z.strictObject({ event: z.literal('filesRestored'), files: restoredFiles }),
   z.strictObject({ event: z.literal('conclude'), outcome }),
 ]);
 export type OperationChange = z.infer<typeof operationChange>;
@@ -448,6 +476,9 @@ export function openedOperation(value: NewOperation, position: number, completeR
     throw new Error(`A record of ${kind} ${rest.local ? 'keeps no message' : 'keeps the message it takes back'}`);
   }
   if ((kind === 'backupSaved') !== (rest.backupFile !== undefined)) throw new Error('A record of a saved backup, and no other record, names its file');
+  if (kind === 'restoreFiles' ? !rest.ownFiles?.files.length : rest.ownFiles !== undefined && method !== 'tasks.rerun') {
+    throw new Error('A record that restores files, and none but the request that led to it, names them');
+  }
   if ((kind === 'toCloud') !== (rest.handOver !== undefined)) throw new Error('A move to the cloud, and no other record, names the conversation it takes along');
   if (kind === 'toCloud') {
     // The rest of its parameters comes with the package.
@@ -460,7 +491,7 @@ export function openedOperation(value: NewOperation, position: number, completeR
   const subjects: Partial<Record<OperationKind, unknown>> = {
     releaseUpload: `upload:${String(beginRequestId)}`, backupSaved: `backup:${String(named)}`, deleteConversation: named,
   };
-  const starts: Partial<Record<OperationKind, OperationState>> = { toDevice: 'requested', backupSaved: 'saving' };
+  const starts: Partial<Record<OperationKind, OperationState>> = { toDevice: 'requested', backupSaved: 'saving', restoreFiles: 'restoring' };
   return operation.parse({
     ...rest, kind, method, position, version: 1,
     subject: subjects[kind] ?? conversationId,
@@ -526,9 +557,12 @@ export function sameLine(a: Operation['line'], b: Operation['line']): boolean {
 /**
  * The record its conversation goes on with: the earliest, or the revoke that takes it back. `all` is in order.
  * A message whose files cannot be sent waits for the person, and holds back only the messages after it.
+ * Files of this computer that the server has restored with its own go first: nothing else is asked about the folder until then.
  */
 export function nextOperation(all: readonly Operation[], subject: string): Operation | undefined {
   const own = all.filter((op) => op.subject === subject);
+  const restoring = own.find(({ kind }) => kind === 'restoreFiles');
+  if (restoring) return restoring;
   const head = own.at(0);
   const revoke = head && revokeOf(all, head);
   if (revoke || head?.state !== 'blocked' || !MESSAGE_KINDS.includes(head.kind)) return revoke ?? head;
@@ -611,6 +645,7 @@ export function changedOperation(op: Operation, change: OperationChange): Operat
     case 'retryUpload': return movedOn(op, change.event, { problem: undefined });
     case 'folderChosen': return movedOn(op, change.event, { moveBack: { ...op.moveBack!, folder: change.folder } });
     case 'filesInstalled': return movedOn(op, change.event, { installed: true });
+    case 'filesRestored': return movedOn(op, change.event, { params: { ...op.params, files: change.files } });
     case 'lineLeft': return movedOn(op, change.event, { outcome: { accepted: false, answer: {}, left: true } });
     case 'conclude': {
       const { now } = change.outcome;
@@ -663,6 +698,14 @@ export function receivedOperation(op: Operation, value: Operation['params']): Op
 /** The request that lets the server drop what `op` uploaded. */
 export function releaseOf(op: Operation, opId: string): NewOperation {
   return { opId, kind: 'releaseUpload', line: op.line, method: 'uploads.release', params: { beginRequestId: op.upload!.key! } };
+}
+
+/** Restores the files of this computer that go back with those the server restored for `rerun`. */
+export function restoreOf(rerun: Operation): NewOperation {
+  return {
+    opId: crypto.randomUUID(), kind: 'restoreFiles', line: rerun.line, method: 'rerun.restored', ownFiles: rerun.ownFiles!,
+    params: { conversationId: rerun.subject, rerunRequestId: String(rerun.params.clientRequestId), files: [], clientRequestId: crypto.randomUUID() },
+  };
 }
 
 /** The name the main process keeps the files of a record under. */

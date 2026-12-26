@@ -193,6 +193,7 @@ export type PlainRequest =
   | { kind: 'uploadBegin'; beginRequestId: string; conversationId?: string; messageId: string | null }
   | { kind: 'uploadRelease'; beginRequestId: string; conversationId?: string }
   | { kind: 'backupSaved'; backupId: string }
+  | { kind: 'filesRestored'; conversationId?: string; rerunRequestId: string }
   | { kind: 'mirror'; conversationId?: string; ledger: string[] }
   | { kind: 'list'; conversationId?: string }
   | { kind: 'snapshot'; conversationId?: string; offset: number };
@@ -356,6 +357,8 @@ export interface Conversation {
   restoring: { device: DeviceId; request: Extract<Command, { kind: 'rerun' }>; written: boolean; ready: boolean } | null;
   // The reruns whose files are back in the folder.
   restored: string[];
+  // The accepted reruns whose computer has not told yet what it did with its own files.
+  awaiting: Array<{ device: DeviceId; requestId: string }>;
 }
 
 export interface Upload {
@@ -464,6 +467,7 @@ export type OpKind =
   | 'deleteConversation'
   | 'backupSaved'
   | 'releaseUpload'
+  | 'restoreFiles'
   | 'localRun';
 
 export type Then = 'runHere' | 'replace' | 'return' | 'dropLocal' | 'none';
@@ -698,6 +702,8 @@ export interface Device {
   movedOriginals: string[];
   // Handovers whose inputs this computer has stored, as `<handoff>/<messageId>`.
   took: string[];
+  // The reruns for which this computer put back the files of its own folder, each time it did.
+  restoredHere: string[];
   // What the application showed the user outside the conversation.
   notices: string[];
   // The sidebar lists the cloud conversation as one of its own, beside this computer's copy that is not linked

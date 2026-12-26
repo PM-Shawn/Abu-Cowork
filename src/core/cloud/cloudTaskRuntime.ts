@@ -42,6 +42,7 @@ import { finishMoveBack } from './moveBack';
 import { localConversationId, serverConversationId, useHandoffStore } from './handoffStore';
 import { cloudConversationOf } from './conversationPlace';
 import { followConversationTeams } from './conversationTeams';
+import type { Operation } from './operations';
 import {
   abortUpload,
   createCloudTask,
@@ -56,9 +57,11 @@ import { uploadBytes, type UploadRecord } from './uploadRecords';
 import {
   chooseSaveFolder,
   chooseWriteBackFolder,
+  pendingWriteBacks,
   turnRecorder,
   watchCloudTasks,
   writeBack,
+  writeBackEnded,
   writeBackPending,
   type WriteBackDeps,
   type WriteBackRecorder,
@@ -166,6 +169,41 @@ function conversationShowing(cloudId: string, server: { serverId: string; device
   return cloudConversationOf(localId, { snapshot: { server }, handoff, cloudTasks }) === cloudId ? localId : undefined;
 }
 
+/**
+ * The conversations that ran again and whose files on this computer go back with those of the
+ * server: results are written into the folder after that (`writeBackAfterRestore`). The server
+ * takes such a request only once the earlier results are written, so they come first (`writeWaitingResults`).
+ */
+async function restoringFiles(): Promise<Set<string>> {
+  const all = await invokeCloud<Operation[]>('operations.list');
+  return new Set(all.flatMap(({ subject, ownFiles }) => (ownFiles?.files.length ? [subject] : [])));
+}
+
+/**
+ * Writes the results of the conversation that are still to come to this computer, after a write-back
+ * of it that is under way. False when files of it are to go back first. A move back writes them itself.
+ */
+export async function writeWaitingResults(cloudId: string): Promise<boolean> {
+  const deps = createCloudTaskDeps(cloudConnection);
+  const localId = deps && conversationShowing(cloudId, deps);
+  if (!deps || !localId) return true;
+  const { conversations, moveBacks } = useHandoffStore.getState();
+  if (moveBacks[localId] || (conversations[localId] !== undefined && conversations[localId] !== 'cloud')) return true;
+  await writeBackEnded(cloudId);
+  const waiting = (await pendingWriteBacks(deps)).find(({ conversationId }) => conversationId === cloudId);
+  return !waiting || await writeBackToConversation(cloudConnection, cloudId, waiting.root) !== null;
+}
+
+/** The files of the conversation are back: writes the results that waited for them. */
+export async function writeBackAfterRestore(cloudId: string): Promise<void> {
+  try {
+    await writeWaitingResults(cloudId);
+  } catch (error) {
+    // The next connection writes them.
+    if (!isConnectionLoss(error)) throw error;
+  }
+}
+
 /** Writes the results of a cloud conversation into `root` and shows the outcome in its conversation. */
 export async function writeBackToConversation(
   connection: CloudConnection,
@@ -174,7 +212,7 @@ export async function writeBackToConversation(
   recorder: WriteBackRecorder = turnRecorder,
 ): Promise<WriteBackResult | null> {
   const base = createCloudTaskDeps(connection);
-  if (!base) return null;
+  if (!base || (await restoringFiles()).has(cloudId)) return null;
   const deps: WriteBackDeps = {
     ...base,
     recorder: localTurnRecorder(recorder, base),
@@ -684,7 +722,10 @@ export function startCloudTaskWatch(
     // the main process's records, each in its conversation. An upload whose step failed leaves the
     // write-backs to run; every failure is reported once both have run.
     failures.push(...await resumeUploads(deps));
-    const [writeBacks] = await Promise.allSettled([writeBackPending(writeDeps, (result) => showWriteBackResult(result, deps))]);
+    const restoring = await restoringFiles();
+    const [writeBacks] = await Promise.allSettled([
+      writeBackPending(writeDeps, (result) => showWriteBackResult(result, deps), (id) => restoring.has(id)),
+    ]);
     if (writeBacks.status === 'rejected') failures.push(writeBacks.reason);
     if (failures.length === 1) throw failures[0];
     if (failures.length > 1) throw new AggregateError(failures, 'Resuming cloud uploads and write-backs failed');

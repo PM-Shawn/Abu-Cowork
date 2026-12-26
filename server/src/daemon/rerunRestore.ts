@@ -121,7 +121,7 @@ Promise<{ restorable: Restorable[]; wontRestore: RerunPlan['wontRestore'] }> {
 /** Refuses a restore while a computer still has to write back what it would change, a backup reads the files, or a task uses the folder. */
 export function requireRestorable(store: Store, conversationId: string): void {
   if (backupBusy(store)) throw new RetryableRpcFailure(RpcErrorCode.maintenance, 'A backup is in progress');
-  if (store.db.prepare('SELECT 1 FROM conversations WHERE id = ? AND write_back_pending = 1').get(conversationId)) {
+  if (store.db.prepare('SELECT 1 FROM conversations WHERE id = ? AND write_back_pending = 1 AND origin_path IS NOT NULL').get(conversationId)) {
     throw new RetryableRpcFailure(RpcErrorCode.conversationBusy, 'The computer still has to write back the results');
   }
   const { kind, id } = cloudConversationWorkspace(store, conversationId)!;
@@ -331,7 +331,7 @@ export function registerRestoreMethods(router: MethodRouter, store: Store): void
     const file = row?.files.find(entry => entry.path === path);
     if (!row || file?.target.kind !== 'file') throw new RpcFailure(RpcErrorCode.notFound, 'The server keeps no such file for this computer');
     const bytes = storageOperation('Read copies of a restore', () => readFileSync(join(directoryOf(store, row), 'target', file.hash)));
-    return { data: bytes.toString('base64') };
+    return { data: bytes.toString('base64'), executable: file.executable };
   });
   router.register('rerun.restored', ({ conversationId, rerunRequestId: requestId, files }, { device: { deviceId } }) => {
     const row = awaited({ conversationId, deviceId, requestId });

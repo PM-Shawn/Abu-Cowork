@@ -38,6 +38,7 @@ export function operationParams(kind: OperationKind, conversationId: string, cli
     case 'revoke': return { method: 'inputs.revoke', params: { ...own, messageId: 'P', sourceKind: 'send', sourceRequestId: uuid(1), mode: 'ifNotCommitted' } };
     case 'releaseUpload': return { method: 'uploads.release', params: { beginRequestId: clientRequestId } };
     case 'backupSaved': return { method: 'backup.saved', params: { id: 'backup' } };
+    case 'restoreFiles': return { method: 'rerun.restored', params: { ...own, rerunRequestId: uuid(1), files: [] } };
   }
 }
 
@@ -47,7 +48,10 @@ export function newOperation(kind: OperationKind, n: number, more: Partial<NewOp
   return {
     opId: uuid(100 + n), kind, line: LINE, ...operationParams(kind, conversation, uuid(n)),
     ...(kind === 'toCloud' && { handOver: { localId: conversation } }),
-    ...(kind === 'backupSaved' && { backupFile: { path: '/chosen/Abu.abubackup', sha256: 'a'.repeat(64) } }), ...rest,
+    ...(kind === 'backupSaved' && { backupFile: { path: '/chosen/Abu.abubackup', sha256: 'a'.repeat(64) } }),
+    ...(kind === 'restoreFiles' && { ownFiles: {
+      conversationId: conversation, runs: ['run'], root: '/workspace', files: [{ path: 'a.md', now: { kind: 'file', sha256: sha256('new') }, target: { kind: 'absent' } }],
+    } }), ...rest,
   };
 }
 

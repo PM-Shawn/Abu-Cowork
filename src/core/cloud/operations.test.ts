@@ -6,7 +6,8 @@ import { DEVICES, type Op, type World } from '../../../protocol/src/model/types.
 import { LINE, newOperation, nowOf, uuid } from '../../test/cloudOperations';
 import {
   acceptedAfter, changedOperation, checkTarget, copiedOffer, endedWith, goesWithCopy, GOVERNED_METHODS, handedOver, isOnLine, messageTaken, movedOn, movedPaths,
-  nextOperation, offerOf, onlyByRecord, OPERATION_KINDS, openedOperation, requestEvent, takenOffer, taskIsThere, untakenOffer, writtenOperation, type LocalOffer, type NewOperation, type Operation, type OperationEvent, type OperationKind,
+  nextOperation, offerOf, onlyByRecord, OPERATION_KINDS, openedOperation, requestEvent, restoreOf, takenOffer, taskIsThere, untakenOffer, writtenOperation,
+  type LocalOffer, type NewOperation, type Operation, type OperationChange, type OperationEvent, type OperationKind,
 } from './operations';
 
 const opened = (value: NewOperation, position = 1) => openedOperation(value, position, uuid(900 + position));
@@ -57,7 +58,7 @@ describe('the steps of a record', () => {
     eachStep((before, after, action) => {
       if (action.t !== 'drive' || after.requests.length <= before.requests.length) return;
       const { from, opId } = after.requests.at(-1)!;
-      const ops = before.devices[from].ops.filter(op => !op.closed && !['releaseUpload', 'backupSaved', ELSEWHERE].includes(op.kind));
+      const ops = before.devices[from].ops.filter(op => !op.closed && !['releaseUpload', 'backupSaved', 'restoreFiles', ELSEWHERE].includes(op.kind));
       const sending = ops.find(op => op.id === opId);
       if (!sending) return;
       const records = ops.map((op: Op) => ({ opId: op.id, subject: op.conversationId, targetOpId: op.targetOp ?? undefined }) as Operation);
@@ -93,7 +94,8 @@ describe('a new record', () => {
   it.each(KINDS)('starts a record of %s with the whole of its request', kind => {
     const value = newOperation(kind, 1, kind === 'createTask' ? { upload: { key: uuid(50) } } : {});
     const op = opened(value);
-    expect(op).toMatchObject({ version: 1, state: { toDevice: 'requested', backupSaved: 'saving' }[kind as string] ?? 'prepared', params: value.params });
+    const starts: Partial<Record<OperationKind, string>> = { toDevice: 'requested', backupSaved: 'saving', restoreFiles: 'restoring' };
+    expect(op).toMatchObject({ version: 1, state: starts[kind] ?? 'prepared', params: value.params });
     expect(op.subject).toBe({ releaseUpload: `upload:${uuid(1)}`, backupSaved: 'backup:backup' }[kind as string] ?? 'notes');
     expect(op.askedAt ?? op.publishedAt ?? op.outcome).toBeUndefined();
   });
@@ -185,6 +187,12 @@ describe('taking a record back', () => {
     expect(nextOperation([followUp, later, stop], 'notes')).toBe(followUp);
     const back = revoke();
     expect(nextOperation([blocked, stop, back], 'notes')).toBe(back);
+  });
+
+  it('waits for the files of an earlier rerun, which go back before anything else of the conversation', () => {
+    const restore = opened(newOperation('restoreFiles', 3), 3);
+    expect(nextOperation([followUp, revoke(), restore], 'notes')).toBe(restore);
+    expect(nextOperation([followUp, { ...restore, subject: 'other' }], 'notes')).toBe(followUp);
   });
 
   it('goes before the record it takes back, and asks nothing when that one never left', () => {
@@ -283,7 +291,8 @@ describe('a message the server took', () => {
 describe('a record of server data this computer has left', () => {
   it.each(KINDS.filter(kind => kind !== 'createTask' && kind !== 'toCloud'))('ends without an answer, whether its request had gone out or not (%s)', kind => {
     const op = opened(newOperation(kind, 1, kind === 'revoke' ? { targetOpId: uuid(9), then: 'return' } : {}));
-    const ready = kind === 'backupSaved' ? changedOperation(op, { event: 'fileSaved' }) : op;
+    const first: Partial<Record<OperationKind, OperationChange>> = { backupSaved: { event: 'fileSaved' }, restoreFiles: { event: 'filesRestored', files: [] } };
+    const ready = first[kind] ? changedOperation(op, first[kind]) : op;
     for (const before of [op, writtenOperation(ready, 'ask', 5)]) {
       expect(changedOperation(before, { event: 'lineLeft' })).toMatchObject({ state: 'concluded', outcome: { accepted: false, answer: {}, left: true } });
     }
@@ -344,6 +353,26 @@ describe('a message in a copy of its conversation', () => {
     expect(copiedOffer({ ...offer, aside: undefined, editing: true }, 'copy', 'Q', folders)).toEqual({
       ...offer, messageId: 'Q', task: { ...task, conversationId: 'copy', filePaths: [`${folders.to}/outputs/a.txt`] },
     });
+  });
+});
+
+describe('a record that gives files back', () => {
+  const { ownFiles } = newOperation('restoreFiles', 1);
+
+  it('names the files, as no other record does but the rerun they come from', () => {
+    expect(() => opened(newOperation('restoreFiles', 1, { ownFiles: undefined }))).toThrow('names them');
+    expect(() => opened(newOperation('restoreFiles', 1, { ownFiles: { ...ownFiles!, files: [] } }))).toThrow('names them');
+    expect(() => opened(newOperation('followUp', 1, { ownFiles }))).toThrow('names them');
+    const outside = { ...ownFiles!, files: [{ ...ownFiles!.files[0], now: { kind: 'file', sha256: 'short' } }] } as typeof ownFiles;
+    expect(() => opened(newOperation('restoreFiles', 1, { ownFiles: outside }))).toThrow();
+  });
+
+  it('follows the rerun under a request of its own, and says what became of each file', () => {
+    const rerun = { ...opened(newOperation('followUp', 1)), ownFiles };
+    const op = openedOperation(restoreOf(rerun), 2, uuid(902));
+    expect(op).toMatchObject({ kind: 'restoreFiles', state: 'restoring', subject: 'notes', line: rerun.line, ownFiles, params: { rerunRequestId: rerun.params.clientRequestId, files: [] } });
+    const files = [{ path: 'a.md', outcome: 'kept' as const }];
+    expect(changedOperation(op, { event: 'filesRestored', files })).toMatchObject({ state: 'prepared', params: { files } });
   });
 });
 

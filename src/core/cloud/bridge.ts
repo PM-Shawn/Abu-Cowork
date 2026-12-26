@@ -34,7 +34,8 @@ export type CloudAction =
   | 'writeBack.folder' | 'writeBack.list' | 'writeBack.save' | 'writeBack.forget' | 'writeBack.chooseFolder' | 'writeBack.inspect' | 'writeBack.download'
   | 'writeBack.cached' | 'writeBack.releaseDownload'
   | 'writeBack.place' | 'writeBack.link' | 'writeBack.remove' | 'file.describe' | 'file.send' | 'file.chooseFolder' | 'file.save' | 'file.keep' | 'file.keepPart' | 'file.keepResult' | 'file.copyConversation'
-  | 'turnCopies.chooseFolder' | 'turnCopies.assess' | 'turnCopies.restore';
+  | 'turnCopies.chooseFolder' | 'turnCopies.assess' | 'turnCopies.restore'
+  | 'turnCopies.inspect' | 'turnCopies.restoreTurns' | 'turnCopies.restoreFile' | 'turnCopies.settle';
 
 export function showCloudDiskFull(): string {
   const title = getI18n().diagnostic.errMap.permDiskFull;

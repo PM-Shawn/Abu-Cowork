@@ -19,7 +19,7 @@ import type { DataLine } from './dataLine';
 import { fetchMessageFiles, savedImagePaths } from './messageFiles';
 import { refreshConversation, waitForRerun, type RerunEnd } from './messageHandlers';
 import { showHeldInputs } from './opRunner';
-import type { LocalTask, NewOperation, Operation } from './operations';
+import type { LocalTask, NewOperation, Operation, OwnFiles } from './operations';
 
 export interface RunAgain {
   /** The conversation of this computer that shows it, and its id on the server. */
@@ -38,6 +38,8 @@ export interface RunAgain {
   version: RerunPlan['version'];
   /** The files of the task that go back to what they held. */
   restore?: string[];
+  /** What this computer has of the turns that leave, and which files of its folder go back with those of the server. */
+  ownFiles: OwnFiles;
 }
 
 type InputAttachment = InputRecord['attachments'][number];
@@ -98,7 +100,7 @@ const withImages = (blocks: MessageContent[], text: string): Content => (blocks.
  * nobody can say how long that takes.
  */
 export async function runAgain(request: RunAgain): Promise<{ end: Promise<RerunEnd>; leave: () => void } | undefined> {
-  const { localId, cloudId, line, fromMessageId, again, version, restore } = request;
+  const { localId, cloudId, line, fromMessageId, again, version, restore, ownFiles } = request;
   const { copies } = useCloudTaskStore.getState();
   const records = copies[cloudId]?.records ?? [];
   const from = records.find(({ messageId }) => messageId === fromMessageId);
@@ -124,7 +126,7 @@ export async function runAgain(request: RunAgain): Promise<{ end: Promise<RerunE
     conversationId: localId, content: shown, timestamp, text: words, imagePaths, filePaths, folderPath: null, again,
   } as unknown as LocalTask;
   const operation = {
-    opId: crypto.randomUUID(), kind: 'followUp', line, method: 'tasks.rerun', local,
+    opId: crypto.randomUUID(), kind: 'followUp', line, method: 'tasks.rerun', local, ownFiles,
     params: {
       conversationId: cloudId, fromMessageId, version,
       record: {

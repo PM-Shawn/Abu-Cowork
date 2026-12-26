@@ -348,6 +348,8 @@ const zhCN: TranslationDict = {
     undoReasonTooLarge: '这份文件过大，没有保存修改前的内容',
     undoReasonFolderGone: '原来的文件夹已经不在',
     undoReasonNotAuthorized: '阿布现在没有这个位置的写入授权',
+    undoReasonNotOnServer: '服务器上没有保存修改前的内容',
+    undoReasonWrittenTogether: '云端几轮对话的改动是一起写回这台电脑的，没有单独保存这一轮之前的内容',
     undoPartialNotice: '已恢复 {done} 个，{notDone} 个没有恢复',
     reapplyPartialNotice: '已放回 {done} 个，{notDone} 个没有放回',
     redoRegenerateTitle: '重新生成这一轮？',

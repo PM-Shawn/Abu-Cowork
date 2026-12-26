@@ -292,8 +292,9 @@ describe('cloud tasks from this computer', () => {
     expect(await pendingWriteBacks(app.deps)).toEqual([{ conversationId, root }]);
     const undo = undoRecorder();
     const [result] = await writeBackPending(writeBackDeps(app.deps, undo.recorder));
+    const run = fixture.store.db.prepare('SELECT id FROM runs WHERE conversation_id = ?').get(conversationId)!.id;
     expect(result).toEqual({
-      status: 'done', conversationId, root, runId: fixture.store.db.prepare('SELECT id FROM runs WHERE conversation_id = ?').get(conversationId)!.id,
+      status: 'done', conversationId, root, runId: run, runIds: [run],
       applied: [
         { path: 'a.txt', outcome: 'savedAside' },
         { path: 'b.txt', outcome: 'savedAside' },
@@ -537,8 +538,8 @@ describe('cloud tasks from this computer', () => {
     hosts = [];
     const last = startApp({ writes });
     const result = await writeBack(writeBackDeps(last.deps, undoRecorder().recorder), sent.conversationId, root);
-    // Every file was already written: this pass changes nothing and records no turn.
-    expect(result).toEqual({ status: 'done', conversationId: sent.conversationId, root, runId: expect.any(String), asideNames: {}, loopId: null, excluded: [], applied: [
+    // Every file was already written and the server knows it: this pass changes nothing and records no turn.
+    expect(result).toEqual({ status: 'done', conversationId: sent.conversationId, root, runId: expect.any(String), runIds: [], asideNames: {}, loopId: null, excluded: [], applied: [
       { path: 'x.txt', outcome: 'written', newSha256: sha('X') }, { path: 'y.txt', outcome: 'written', newSha256: sha('Y') },
       { path: 'z.txt', outcome: 'written', newSha256: sha('Z') },
     ] });

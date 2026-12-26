@@ -72,6 +72,7 @@ export function emptyDevice(id: DeviceId): Device {
     localOriginals: [],
     movedOriginals: [],
     took: [],
+    restoredHere: [],
     notices: [],
     otherConversation: false,
     execs: {},
@@ -322,15 +323,15 @@ export function openOps(dev: Device): Op[] {
   return dev.ops.filter((o) => !o.closed);
 }
 
-/** The records of a conversation slot, in the order the user made them. Uploads, backups and local runs are objects of their own. */
+const APART: ReadonlySet<OpKind> = new Set(['releaseUpload', 'restoreFiles', 'localRun', 'backupSaved']);
+
+/** The records of a conversation slot, in the order the user made them. Uploads, files put back, backups and local runs are objects of their own. */
 export function queueOps(dev: Device, convId = activeConvOf(dev)): Op[] {
-  return dev.ops.filter(
-    (o) => !o.closed && o.conversationId === convId && o.kind !== 'releaseUpload' && o.kind !== 'localRun' && o.kind !== 'backupSaved',
-  );
+  return dev.ops.filter((o) => !o.closed && o.conversationId === convId && !APART.has(o.kind));
 }
 
 export function allQueueOps(dev: Device): Op[] {
-  return dev.ops.filter((o) => !o.closed && o.kind !== 'releaseUpload' && o.kind !== 'localRun' && o.kind !== 'backupSaved');
+  return dev.ops.filter((o) => !o.closed && !APART.has(o.kind));
 }
 
 /** Whether a delete record already holds a server conclusion confirming the conversation was deleted (§2.1.1). */
@@ -1397,12 +1398,20 @@ function installPackage(dev: Device, op: Op, now: Now): void {
   else op.state = 'concluded';
 }
 
+/** The server carried out the rerun `op` with its files: this computer puts back those of its own folder next. */
+function restoreOwnFiles(dev: Device, op: Op): void {
+  if (!op.rerun?.restore) return;
+  openOp(dev, 'restoreFiles', { conversationId: op.conversationId, targetRequestId: op.requestId, epoch: op.epoch, pairing: op.pairing });
+}
+
 function finishRevoke(dev: Device, op: Op, result: 'neverSent' | 'neverReceived' | 'withdrawn' | 'committed', now: Now | null): void {
   const target = dev.ops.find((o) => o.id === op.targetOp) ?? null;
   const messageId = op.messageId;
   const notRun = result !== 'committed';
   if (target) {
     if (notRun) giveUpUpload(dev, target);
+    // The server had the message, so it carried the rerun out.
+    if (result === 'withdrawn' || result === 'committed') restoreOwnFiles(dev, target);
     target.closed = true;
   }
   op.closed = true;
@@ -1785,15 +1794,24 @@ function driveOne(dev: Device, op: Op): Driven {
       return send({ kind: 'delete', requestId: op.requestId });
     }
     case 'releaseUpload':
+    case 'restoreFiles':
     case 'backupSaved':
     case 'localRun':
       return nothing;
   }
 }
 
-/** Releases of uploads and receipts of backups are handled apart from the conversation's queue. Off their data line they close with no request. */
+/** The record `driveUpload` goes on with. */
+export function apartOp(dev: Device): Op | undefined {
+  return dev.ops.find((o) => !o.closed && (o.kind === 'releaseUpload' || o.kind === 'restoreFiles' || (o.kind === 'backupSaved' && o.state === 'asked')));
+}
+
+/**
+ * Releases of uploads, files of this computer to put back and receipts of backups are handled apart from the
+ * conversation's queue. Off their data line they close with no request, and the files stay as they are.
+ */
 export function driveUpload(dev: Device): Driven {
-  const op = dev.ops.find((o) => !o.closed && (o.kind === 'releaseUpload' || (o.kind === 'backupSaved' && o.state === 'asked')));
+  const op = apartOp(dev);
   if (!op || dev.conn !== 'home' || dev.epoch === null) return { changed: false, opId: null, request: null };
   if (!onLine(dev, op)) {
     op.closed = true;
@@ -1802,6 +1820,11 @@ export function driveUpload(dev: Device): Driven {
   }
   op.asked = true;
   if (op.kind === 'backupSaved') return { changed: true, opId: op.id, request: { kind: 'backupSaved', backupId: op.requestId } };
+  if (op.kind === 'restoreFiles') {
+    // A file that is back already is left as it is, so the step can run again.
+    if (!dev.restoredHere.includes(op.targetRequestId!)) dev.restoredHere.push(op.targetRequestId!);
+    return { changed: true, opId: op.id, request: withConv(op.conversationId, { kind: 'filesRestored', rerunRequestId: op.targetRequestId! }) };
+  }
   return {
     changed: true,
     opId: op.id,
@@ -1964,7 +1987,7 @@ function onAnswerInner(dev: Device, op: Op, opId: string, request: Request, answ
     return takeFiles(dev, request.handoff, request.messageId, answer.found);
   }
   if (answer.type === 'ack') {
-    if (op.kind === 'backupSaved' && request.kind === 'backupSaved') {
+    if ((op.kind === 'backupSaved' && request.kind === 'backupSaved') || (op.kind === 'restoreFiles' && request.kind === 'filesRestored')) {
       op.closed = true;
       return null;
     }
@@ -2019,6 +2042,7 @@ function onAnswerInner(dev: Device, op: Op, opId: string, request: Request, answ
         // Accepting and closing are one write; the attachment copy stays while the message can be returned.
         mark(dev, op.messageId, 'cloud');
         noteSent(dev, [op.messageId], now.seq, 'message');
+        restoreOwnFiles(dev, op);
         op.closed = true;
       } else if (op.rerun?.same) {
         endUnsent(dev, op);
@@ -2189,6 +2213,7 @@ function onAnswerInner(dev: Device, op: Op, opId: string, request: Request, answ
       return null;
     }
     case 'releaseUpload':
+    case 'restoreFiles':
     case 'backupSaved':
     case 'localRun':
       return null;

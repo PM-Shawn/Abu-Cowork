@@ -538,11 +538,15 @@ async function readWriteBackCopies(dir: string, loopId: string): Promise<WriteBa
 async function uncapturedWriteBackFiles(turn: TurnScope, copies: WriteBackCopies, captured: TurnChangedFile[]): Promise<TurnChangedFile[]> {
   const home = await homeDirectory();
   const compared = new Set(captured.map((file) => file.path));
-  return copies.entries.filter((entry) => !compared.has(entry.path)).map((entry) => ({
-    path: entry.path,
-    display: displayPathOf(entry.path, turn.workspaceRoots, home),
-    status: entry.before === 'absent' ? 'created' : entry.after === 'absent' ? 'deleted' : 'modified',
-  }));
+  return copies.entries.filter((entry) => !compared.has(entry.path)).map((entry) => writeBackFileOf(entry, turn.workspaceRoots, home));
+}
+
+function writeBackFileOf({ path, before, after }: TurnUndoEntry, workspaceRoots: readonly string[], home: string): TurnChangedFile {
+  return {
+    path,
+    display: displayPathOf(path, workspaceRoots, home),
+    status: before === 'absent' ? 'created' : after === 'absent' ? 'deleted' : 'modified',
+  };
 }
 
 async function settleTurnContent(turn: TurnScope, entries: ManifestEntry[]): Promise<string[]> {
@@ -952,6 +956,46 @@ export async function saveUndoRecord(conversationId: string, dir: string, record
     await saveIndex(dir, index);
   }
   emitSaved(conversationId, record.loopId);
+}
+
+/**
+ * What a write-back changed, once a later restore gave files of it other
+ * content and the main process keeps it so: such a file is listed without line
+ * counts, and one that holds what it held before the write-back not at all.
+ */
+export async function refreshWriteBackTurn(conversationId: string, loopId: string): Promise<void> {
+  assertConversationId(conversationId);
+  assertLoopId(loopId);
+  await ensureRecovered(conversationId);
+  await enqueue(conversationId, async () => {
+    const dir = await changesDir(conversationId);
+    const copies = await readWriteBackCopies(dir, loopId);
+    const record = await loadUndoRecord(dir, loopId);
+    if (!copies || !record) return;
+    const listed = new Map(((await readTurnChanges(conversationId, loopId))?.files ?? []).map((file) => [file.path, file]));
+    const recorded = new Map(record.entries.map((entry) => [entry.path, entry]));
+    const home = await homeDirectory();
+    const files = copies.entries.map((entry): TurnChangedFile => {
+      const file = listed.get(entry.path);
+      if (file && recorded.get(entry.path)?.afterSha256 === entry.afterSha256) return file;
+      return writeBackFileOf(entry, [copies.root], home);
+    });
+    const index = await loadIndex(dir);
+    if (files.length === 0) {
+      await remove(turnFilePath(dir, loopId));
+      await removeTurnDir(dir, loopId);
+      delete index[loopId];
+    } else {
+      const saved = turnChangesOf(loopId, files);
+      const entries = copies.entries.map((entry) => ({ ...entry, ...(recorded.get(entry.path)?.last && { last: recorded.get(entry.path)!.last }) }));
+      const next: TurnUndoRecord = { ...record, entries };
+      await atomicWrite(turnFilePath(dir, loopId), JSON.stringify(saved));
+      await atomicWrite(undoRecordPath(dir, loopId), JSON.stringify(next));
+      putIndexEntry(index, loopId, indexEntryOf(saved), undoMarksOf(next, await measureCopies(dir, loopId)));
+    }
+    await saveIndex(dir, index);
+    emitSaved(conversationId, loopId);
+  });
 }
 
 /** @internal — exposed for unit tests only */

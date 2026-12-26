@@ -614,6 +614,7 @@ const CLOUD_ACTIONS = new Set([
   'writeBack.cached', 'writeBack.releaseDownload',
   'writeBack.place', 'writeBack.link', 'writeBack.remove', 'file.describe', 'file.send', 'file.chooseFolder', 'file.save', 'file.keep', 'file.keepPart', 'file.keepResult', 'file.copyConversation',
   'turnCopies.chooseFolder', 'turnCopies.assess', 'turnCopies.restore',
+  'turnCopies.inspect', 'turnCopies.restoreTurns', 'turnCopies.restoreFile', 'turnCopies.settle',
 ]);
 const cloudTakeoverEventCallbacks = new Set();
 

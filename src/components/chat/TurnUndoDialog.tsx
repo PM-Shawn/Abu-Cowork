@@ -29,6 +29,8 @@ export function reasonLabel(t: TranslationDict, direction: TurnUndoDirection, re
   if (reason === 'too-large') return t.chat.undoReasonTooLarge;
   if (reason === 'folder-gone') return t.chat.undoReasonFolderGone;
   if (reason === 'not-authorized') return t.chat.undoReasonNotAuthorized;
+  if (reason === 'not-on-server') return t.chat.undoReasonNotOnServer;
+  if (reason === 'written-together') return t.chat.undoReasonWrittenTogether;
   return direction === 'undo' ? t.chat.undoReasonChangedSince : t.chat.reapplyReasonChangedSince;
 }
 

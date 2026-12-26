@@ -390,10 +390,13 @@ describe('taking the request back', () => {
     expect(readFileSync(inFolder('m2/plan.txt'), 'utf8')).toBe('plan');
   });
 
-  it('keeps the messages out once the request was carried out', async () => {
+  it('leaves the new message in place of the others once the request was carried out', async () => {
     const params = request();
     await client.call('tasks.rerun', params);
-    await expect(revoke(params.clientRequestId)).resolves.toMatchObject({ outcome: 'accepted' });
+    const { state, body } = row(NEW)!;
+    await expect(revoke(params.clientRequestId)).resolves.toMatchObject({ outcome: 'accepted', input: 'committed', conversation: 'kept' });
     expect(shown()).toEqual(['m1', 'a1']);
+    expect(row(NEW)).toMatchObject({ state, body });
+    expect(body).not.toBeNull();
   });
 });

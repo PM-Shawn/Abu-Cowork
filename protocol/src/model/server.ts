@@ -79,6 +79,7 @@ export function emptyConversation(): Conversation {
     written: false,
     restoring: null,
     restored: [],
+    awaiting: [],
   };
 }
 
@@ -494,6 +495,7 @@ function deleteConversation(s: Server, convId = 'this'): void {
   }
   c.run = null;
   c.paused = false;
+  c.awaiting = [];
   c.writer = { at: 'deleted' };
   // The attachments of an input handed to a computer stay until that computer has them.
   removeUploads(
@@ -562,6 +564,10 @@ function applyRevokeInput(s: Server, device: Holder, cmd: Extract<Command, { kin
     });
     c.nextPosition += 1;
     revoke = 'neverReceived';
+  } else if (cmd.mode === 'ifNotCommitted' && input.sourceKind === 'rerun' && input.state !== 'withdrawn') {
+    // The messages this one replaced have left the conversation, so it stays there.
+    revoke = 'committed';
+    appended = false;
   } else if (
     !offeredInterrupted &&
     input.launches.length === 0 &&
@@ -712,6 +718,8 @@ function applyCommand(s: Server, device: DeviceId, cmd: Command): Answer {
       c.restoring = null;
       // The new message has its files before the ones it replaces release theirs.
       if (cmd.attachments && !addUploadRef(s, cmd.fromMessageId, cmd.messageId, convId)) return err('attachmentsGone');
+      // The folder came from the computer that asks, which puts back its own files next.
+      if (cmd.restore) c.awaiting.push({ device, requestId: cmd.requestId });
       const removed = c.ledger.slice(from);
       c.ledger = c.ledger.slice(0, from);
       c.disk = [...c.ledger];
@@ -1228,6 +1236,10 @@ function applyPlain(s: Server, device: DeviceId, request: PlainRequest): Answer 
     }
     case 'backupSaved':
       return { type: 'ack', accepted: true };
+    case 'filesRestored':
+      // Taken without effect when nothing waits for it.
+      c.awaiting = c.awaiting.filter((a) => a.device !== device || a.requestId !== request.rerunRequestId);
+      return { type: 'ack', accepted: true };
     case 'mirror': {
       const w = c.writer;
       if (w.at !== 'device' || w.device !== device || !w.valid) return { type: 'ack', accepted: false };
@@ -1494,6 +1506,8 @@ function adopt(s: Server, data: Saved): void {
   for (const [convId, r] of allConversationEntries(s)) {
     verifyWrite(r);
     undoRestoring(r);
+    // The computers left the data of these requests.
+    r.awaiting = [];
     if (r.writer.at === 'cloud') r.writer.fromBackup = true;
     if (r.writer.at === 'device') {
       r.writer.valid = false;
@@ -1838,6 +1852,7 @@ function applyEvent(s: Server, event: ServerEvent): void {
       for (const [convId, conv] of allConversationEntries(s)) {
         // The command of a removed computer is not carried out.
         if (conv.restoring?.device === event.device) undoRestoring(conv);
+        conv.awaiting = conv.awaiting.filter((a) => a.device !== event.device);
         const hadMove = conv.move?.device === event.device;
         const hadWriter = conv.writer.at === 'device' && conv.writer.device === event.device;
         if (hadMove) {

@@ -238,23 +238,24 @@ test('edits a message and regenerates a reply as this computer does, with the fi
       await expect(transcript.getByText(reply, { exact: true })).toBeVisible({ timeout });
       await expect(again).toHaveCount(turns, { timeout });
     };
-    const exercise = async (location: '云端' | '这台电脑') => {
+    const exercise = async (location: '云端' | '这台电脑', withFolder: boolean) => {
       await startNewTask(page);
       await chooseRunLocation(page, location);
       let folder: string | undefined;
-      if (location === '这台电脑') {
-        folder = makeFolder(root.rootDir, '说明', {});
+      if (withFolder) {
+        folder = makeFolder(root.rootDir, `说明-${location}`, { '旧稿.txt': '旧稿\n' });
         await chooseComposerFolder(app, page, folder);
       }
-      file.path = folder ? path.join(folder, FILE) : FILE;
+      file.path = folder && location === '这台电脑' ? path.join(folder, FILE) : FILE;
       await sendMessage(page, '写第一稿');
       await ended('第一稿写好了。', 1);
       folder ??= path.join(server.dataDir, 'workspaces',
-        server.query<{ id: string }>("SELECT workspace_id AS id FROM conversations WHERE location = 'cloud'")[0].id);
-      const text = () => fs.readFileSync(path.join(folder!, FILE), 'utf8');
+        server.query<{ id: string }>("SELECT workspace_id AS id FROM conversations WHERE location = 'cloud' ORDER BY rowid DESC")[0].id);
+      const text = () => fs.existsSync(path.join(folder!, FILE)) && fs.readFileSync(path.join(folder!, FILE), 'utf8');
       await sendMessage(page, '改成第二稿');
       await ended('第二稿写好了。', 2);
-      expect(text()).toBe('第二稿\n');
+      // The results of a cloud run come into a folder of this computer after its reply.
+      await expect.poll(text, { timeout }).toBe('第二稿\n');
 
       const second = page.locator('[data-message-id]').filter({ hasText: '改成第二稿' });
       await second.getByRole('button', { name: '编辑', exact: true }).click();
@@ -267,21 +268,24 @@ test('edits a message and regenerates a reply as this computer does, with the fi
       await expect(dialog).toHaveCount(0);
       await expect(second).toHaveCount(0);
       await expect(transcript.getByText('第二稿写好了。', { exact: true })).toHaveCount(0);
-      expect(text()).toBe('第三稿\n');
-
+      // Pressed at once: what the reply wrote is in the folder before the question comes.
       await again.first().click();
       await expect(dialog.getByTestId('redo-turn-will')).toContainText(FILE);
+      expect(text()).toBe('第三稿\n');
       const regenerated = await dialog.ariaSnapshot();
       await pressWhenSettled(dialog.getByRole('button', { name: '重新生成', exact: true }));
       // The earlier reply has the same words, and it leaves together with the turn after it.
       await expect(transcript.getByText('改成第三稿')).toHaveCount(0, { timeout });
       await ended('第一稿写好了。', 1);
-      expect(text()).toBe('第一稿\n');
+      await expect.poll(text, { timeout }).toBe('第一稿\n');
+      if (withFolder) expect(fs.readFileSync(path.join(folder, '旧稿.txt'), 'utf8')).toBe('旧稿\n');
       return { edited, regenerated };
     };
-    const local = await exercise('这台电脑');
+    const local = await exercise('这台电脑', true);
+    expect(await exercise('云端', true)).toEqual(local);
+    await expect.poll(() => server.query('SELECT state FROM rerun_restores'), { timeout }).toEqual([]);
     // The server has no trash.
-    expect(await exercise('云端')).toEqual({ ...local, regenerated: local.regenerated.replace('移到废纸篓', '删除') });
+    expect(await exercise('云端', false)).toEqual({ ...local, regenerated: local.regenerated.replace('移到废纸篓', '删除') });
   } finally {
     if (desktop) await closeAbuElectron(desktop.app);
     await server.stop();

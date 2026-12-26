@@ -2,17 +2,17 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type Re
 import { planAgain, type RunAgain } from '@/core/cloud/runAgain';
 import { isCloudSendUnfinished, locallyWritable, subscribeToHandoffs } from '@/core/cloud/localDispatchHandoff';
 import { holdConversationStarts, type StartHold } from '@/core/agent/conversationStartHold';
-import { planRedoRestore, restoreForRedo } from '@/core/session/redoRestore';
-import { forgetTurns } from '@/core/session/turnChanges';
-import type { TurnUndoOptions, TurnUndoPlan } from '@/core/session/turnUndo';
+import { forgetRemovedTurns } from '@/core/cloud/folderRestore';
+import { planRedoRestore, restoreForRedo, type RedoOptions } from '@/core/session/redoRestore';
+import type { TurnUndoPlan } from '@/core/session/turnUndo';
 import { mayWrite } from '@/hooks/useTurnChanges';
 import { format, useI18n } from '@/i18n';
 import { useChatStore } from '@/stores/chatStore';
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { useToastStore } from '@/stores/toastStore';
-import { redoScope } from '@/utils/rewindImpact';
+import { redoScope, removedChanges } from '@/utils/rewindImpact';
 import { announceChatTurnScrollIntent, type ChatTurnScrollIntentSource } from './chatTurnScrollIntent';
-import { cloudRedoPlace, shownPlan, startAgain, subscribeToCloudRedo } from './cloudRedo';
+import { cloudRedoPlace, filesOfRerun, placeWithResults, startAgain, subscribeToCloudRedo } from './cloudRedo';
 import RedoTurnDialog, { type RedoEntry } from './RedoTurnDialog';
 
 export type RedoOutcome = 'started' | 'cancelled' | 'stopped';
@@ -136,28 +136,33 @@ export function useRedoTurn(): { redo: (request: RedoRequest) => Promise<RedoOut
   }), [changeRestoreFiles]);
 
   const redoInCloud = useCallback(async ({ conversationId, entry, cutMessageId, asked, onCommit }: RedoRequest): Promise<RedoOutcome> => {
-    const place = cloudRedoPlace(conversationId);
+    let place = cloudRedoPlace(conversationId);
     if (!place) {
       useToastStore.getState().addToast({ type: 'info', title: t.cloud.sendUnavailable });
       return 'cancelled';
     }
+    if (place.sentFrom) place = await placeWithResults(conversationId, place.cloudId);
+    if (!place || !mounted.current) return 'cancelled';
     const { cloudId, line, version } = place;
     const dismiss = () => {
       setBusy(false);
       setOpen(false);
     };
+    const { loopIds } = redoScope(useChatStore.getState().conversations[conversationId]?.messages ?? [], cutMessageId);
     let plan = await planAgain({ line, cloudId, fromMessageId: cutMessageId }, version);
     while (plan && mounted.current) {
-      const files = place.fromComputer ? { willRestore: [], wontRestore: [] } : shownPlan(plan);
+      const { shown, ownFiles } = await filesOfRerun(conversationId, place, plan, loopIds);
+      if (!mounted.current) break;
       let restore: string[] | undefined;
-      if (files.willRestore.length > 0 || plan.laterTurns > 0) {
-        if (!(await ask(entry, plan.laterTurns, files))) return 'cancelled';
-        if (restoreFilesRef.current && files.willRestore.length > 0) restore = files.willRestore.map(({ path }) => path);
+      if (shown.willRestore.length > 0 || plan.laterTurns > 0) {
+        if (!(await ask(entry, plan.laterTurns, shown))) return 'cancelled';
+        if (restoreFilesRef.current && shown.willRestore.length > 0) restore = shown.willRestore.map(({ path }) => path);
       }
       if (!mounted.current || cloudRedoPlace(conversationId)?.cloudId !== cloudId) break;
       if (restore) setBusy(true);
       const started = await startAgain({
         ...asked, localId: conversationId, cloudId, line, fromMessageId: cutMessageId, version: plan.version, restore,
+        ownFiles: restore ? ownFiles : { ...ownFiles, files: [] },
         again: entry === 'edit-resend' ? 'edit' : 'same',
       });
       if (!started) break;
@@ -189,11 +194,14 @@ export function useRedoTurn(): { redo: (request: RedoRequest) => Promise<RedoOut
     // Refused before anything is asked: the editor stays open, so the edit survives.
     if (!request.canProceed()) return 'cancelled';
     const isRunning = () => conversation()?.status === 'running';
-    const options: TurnUndoOptions = {
+    const { loopIds: runs, laterTurnsCount } = redoScope(conversation()?.messages ?? [], request.cutMessageId);
+    // The results of cloud runs came to this computer as turns of their own.
+    const { loopIds, mixed } = removedChanges(runs, useCloudTaskStore.getState().writeBackTurns[conversationId] ?? []);
+    const options: RedoOptions = {
       authorize: async path => runsHere(conversationId) && await mayWrite(conversationId, path) && runsHere(conversationId),
       isConversationPresent: () => Boolean(conversation() && runsHere(conversationId)),
+      mixed,
     };
-    const { loopIds, laterTurnsCount } = redoScope(conversation()?.messages ?? [], request.cutMessageId);
     // Read before the plan: the plan waits for a turn that has just ended, and a run that starts
     // during that wait owns the conversation, as one that starts while the question is open does.
     const ranWhenAsked = isRunning();
@@ -250,7 +258,7 @@ export function useRedoTurn(): { redo: (request: RedoRequest) => Promise<RedoOut
       if (!runsHere(conversationId)) return 'cancelled';
       useChatStore.getState().deleteMessagesFrom(conversationId, request.cutMessageId);
       // The records of the deleted turns go in the conversation's queue, ahead of the new turn's own work.
-      void forgetTurns(conversationId, loopIds);
+      void forgetRemovedTurns(conversationId, runs);
       dismiss();
       handedToStart = true;
       await request.start(hold);

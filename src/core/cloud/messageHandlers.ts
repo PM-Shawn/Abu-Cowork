@@ -18,6 +18,7 @@ import { cloudConnection } from './connection';
 import { entryHere } from './conversationDeletion';
 import { messageStep, sendToCloudFolder, sendUpload } from './createTask';
 import { sameLine, type DataLine } from './dataLine';
+import { followRerun } from './folderRestore';
 import { checkInstalled } from './installedMessages';
 import { composerIsEmpty, editOffer } from './messageEdits';
 import type { Following, OperationEnd, OperationHandler, OperationHandlers, OperationRound } from './operationRounds';
@@ -170,7 +171,7 @@ async function settleRerun(end: OperationEnd): Promise<Following | undefined> {
   const { op, outcome, isNew } = end;
   if (outcome!.accepted) {
     const kept = await received(op, end);
-    return kept?.offer && isUnchanged(op) ? undefined : kept;
+    return followRerun(op, end, kept?.offer && isUnchanged(op) ? undefined : kept);
   }
   if (isNew) await rerunRefused(end, outcome!.answer as RerunRefusal);
   // A page that waits still has the message in its editor.
@@ -310,10 +311,13 @@ export async function settleReturn(end: OperationEnd): Promise<Following | undef
   // The delete behind it never reaches a server this computer has left, so the conversation stays with its message.
   if (op.then === 'dropLocal' && !left) return undefined;
   const unchanged = isUnchanged(target!);
-  if ((outcome?.answer as { input?: string } | undefined)?.input !== 'committed') return unchanged ? undefined : { offer: true };
+  const input = (outcome?.answer as { input?: string } | undefined)?.input;
+  // The server ran the conversation again for one it had, whatever became of the message after that.
+  const follow = (following?: Following) => (input === 'committed' || input === 'withdrawn' ? followRerun(target!, end, following) : following);
+  if (input !== 'committed') return follow(unchanged ? undefined : { offer: true });
   if (isNew && !outcome?.now?.deleted) notice('info', getI18n().cloud.messageReceived);
   const kept = await received(target!, end);
-  return kept?.offer && unchanged ? undefined : kept;
+  return follow(kept?.offer && unchanged ? undefined : kept);
 }
 
 /** A message the person waited for goes into the message field, when nothing is there. */

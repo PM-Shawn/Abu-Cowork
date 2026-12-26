@@ -9,10 +9,15 @@
  * the last one left: a file someone else changed between or after the turns is
  * left as it is.
  *
+ * A write-back of cloud results is a turn of its own, whose copies the main
+ * process keeps (`turnCopies.ts`): it reads and writes each file that such a
+ * turn changed.
+ *
  * The work runs in the conversation's settle queue, like an undo.
  */
 import { exists, mkdir, readFile, writeFile } from '@tauri-apps/plugin-fs';
 import { invoke } from '@tauri-apps/api/core';
+import { inspectTurnFile, restoreTurnFile, type FolderSide, type TurnFileNow } from '@/core/cloud/turnCopies';
 import { exists as fileExists } from '@/core/tools/fsBridge';
 import { writeFileAtomic } from '@/utils/atomicFs';
 import { getParentDir } from '@/utils/pathUtils';
@@ -32,7 +37,7 @@ import {
   whenTurnsEnded,
   type FileSide,
 } from './turnChanges';
-import { chainsOf, compareDisplay, judgeFile, undidEntry, type DeletedTurn, type FileChain, type JudgedFile } from './turnRules';
+import { chainsOf, compareDisplay, judgeFile, undidEntry, type DeletedTurn, type FileChain, type JudgedFile, type RecordedSide } from './turnRules';
 import {
   actionOf,
   holds,
@@ -48,10 +53,26 @@ import {
 } from './turnUndo';
 import { sha256Hex, type TurnUndoEntry, type TurnUndoRecord } from './turnUndoRecord';
 
-/** The verdict on one file, with what a restore does to its path. */
-export type RedoFile =
-  | (Extract<JudgedFile<FileSide>, { verdict: 'restore' }> & { action: TurnUndoAction })
-  | Exclude<JudgedFile<FileSide>, { verdict: 'restore' }>;
+export interface RedoOptions extends TurnUndoOptions {
+  /** The write-backs among the turns that also wrote results of turns that stay (`removedChanges`). */
+  mixed?: readonly string[];
+  /**
+   * For a conversation in the cloud: what the server gives a file, by its path
+   * here. The server has the content, so no copy here is needed, and it knows
+   * what the file held between two runs of one write-back.
+   */
+  serverTarget?: (path: string) => RecordedSide | undefined;
+}
+
+type Judged = JudgedFile<FileSide | TurnFileNow>;
+type Skipped = Omit<Extract<Judged, { verdict: 'skip' }>, 'reason'> & Pick<SkippedFile, 'reason'>;
+
+/** The verdict on one file, with what a restore does to its path and whether a turn that ran on this computer changed it. */
+export type RedoFile = { ranHere: boolean } & (
+  | (Extract<Judged, { verdict: 'restore' }> & { action: TurnUndoAction })
+  | Extract<Judged, { verdict: 'in-place' }>
+  | Skipped
+);
 
 export interface RedoAssessment {
   dir: string;
@@ -66,7 +87,6 @@ type RestoringFile = Extract<RedoFile, { verdict: 'restore' }>;
 /** 'changed': the file no longer holds what the last turn left, so it is left as it is. */
 type RedoOutcome = 'done' | 'changed' | 'not-authorized';
 
-const EMPTY_PLAN: TurnUndoPlan = { willRestore: [], wontRestore: [] };
 const EMPTY_RESULT: TurnUndoResult = { done: 0, notDone: [] };
 
 /** Rejects a malformed id, and a list that names a turn twice. */
@@ -80,30 +100,62 @@ function assertConfirmedPaths(confirmed: readonly string[]): void {
   if (new Set(confirmed).size !== confirmed.length) throw new Error('Redo confirmed paths repeat');
 }
 
-/** Judges one file of the computer by the turns that changed it (`judgeFile`). */
-async function judge(dir: string, chain: FileChain, authorize: TurnUndoOptions['authorize']): Promise<RedoFile | null> {
-  const file = await judgeFile<FileSide>(chain, {
-    folderExists: (path) => fileExists(getParentDir(path)),
-    read: (path) => readCurrentSide(path),
-    holds: (current, side) => holds(current, side.kind, side.sha256),
-    hasBeforeCopy: (link) => exists(turnCopyPath(dir, link.loopId, 'before', link.entry.hash)),
-    authorize: async (path) => authorize(path),
-  });
-  if (file?.verdict !== 'restore') return file;
-  // The file holds what the last link left, so that end is what the write starts from.
-  return { ...file, action: actionOf('undo', file.chain[file.chain.length - 1].end.kind, file.target.kind) };
+const isWriteBack = ({ record }: { record: TurnUndoRecord | null }): boolean => record?.copies === 'writeBack';
+
+/** Whether what the main process read is `side`; a link counts as a file whose content is its target, as in a record. */
+function holdsNow(now: TurnFileNow, side: RecordedSide): boolean {
+  if (side.kind === 'absent') return now.kind === 'absent';
+  return (now.kind === 'file' || now.kind === 'symlink') && now.sha256 === side.sha256;
 }
 
 /**
- * Merges the undo records of `loopIds`, in conversation order, into one
- * verdict per file. Reads only; asks `authorize` about each file that would be
+ * Judges one file of the computer by the turns that changed it (`judgeFile`).
+ * When the first of them is a write-back that also wrote results of turns
+ * that stay, only the server can tell what the file held between the two.
+ */
+async function judge(conversationId: string, dir: string, chain: FileChain, { authorize, mixed, serverTarget }: RedoOptions): Promise<RedoFile | null> {
+  const { path, display } = chain;
+  const ranHere = chain.turns.some((turn) => !isWriteBack(turn));
+  let { turns } = chain;
+  const [first, ...later] = turns;
+  if (mixed?.includes(first.loopId)) {
+    const target = serverTarget?.(path);
+    if (!target) return { path, display, ranHere, verdict: 'skip', reason: 'written-together' };
+    if (first.entry) turns = [{ ...first, entry: { ...first.entry, before: target.kind, beforeSha256: target.sha256 } }, ...later];
+  }
+  const writeBack = turns.find(isWriteBack);
+  let now: TurnFileNow | undefined;
+  const file = await judgeFile<FileSide | TurnFileNow>({ path, display, turns }, {
+    folderExists: async () => {
+      if (!writeBack) return fileExists(getParentDir(path));
+      now = await inspectTurnFile(conversationId, writeBack.loopId, path);
+      return now.kind !== 'folderGone';
+    },
+    read: async () => now ?? readCurrentSide(path),
+    holds: async (current, side) => ('state' in current ? holds(current, side.kind, side.sha256) : holdsNow(current, side)),
+    hasBeforeCopy: async (link) => {
+      if (serverTarget) return true;
+      if (!isWriteBack(link)) return exists(turnCopyPath(dir, link.loopId, 'before', link.entry.hash));
+      const held = await inspectTurnFile(conversationId, link.loopId, path);
+      return held.kind !== 'folderGone' && held.beforeKept;
+    },
+    authorize: async () => authorize(path),
+  });
+  if (file?.verdict !== 'restore') return file && { ...file, ranHere };
+  // The file holds what the last link left, so that end is what the write starts from.
+  return { ...file, ranHere, action: actionOf('undo', file.chain[file.chain.length - 1].end.kind, file.target.kind) };
+}
+
+/**
+ * Merges the undo records of `loopIds`, in the order in which these turns
+ * changed the files, into one verdict per file. Reads only; asks `authorize` about each file that would be
  * written. Turns that have nothing to restore give no file, without a read of
  * any turn. Runs in the conversation's settle queue, after `ensureRecovered`.
  */
 export async function assessRedo(
   conversationId: string,
   loopIds: readonly string[],
-  authorize: TurnUndoOptions['authorize'],
+  options: RedoOptions,
 ): Promise<RedoAssessment> {
   const dir = await changesDir(conversationId);
   const records = new Map<string, TurnUndoRecord>();
@@ -121,43 +173,50 @@ export async function assessRedo(
 
   const files: RedoFile[] = [];
   for (const chain of chainsOf(turns)) {
-    const file = await judge(dir, chain, authorize);
+    const file = await judge(conversationId, dir, chain, options);
     if (file) files.push(file);
   }
   return { dir, records, files: files.sort(compareDisplay) };
 }
 
 /**
+ * The verdicts of `assessRedo` right now. A turn of the conversation that is
+ * still open, as the one just redone is until its run has released it, is
+ * waited for and read after its settle.
+ */
+export async function judgeRedo(conversationId: string, loopIds: readonly string[], options: RedoOptions): Promise<RedoFile[]> {
+  assertConversationId(conversationId);
+  assertLoopIds(loopIds);
+  const isPresent = options.isConversationPresent ?? (() => true);
+  if (!isPresent()) return [];
+  await ensureRecovered(conversationId);
+  await whenTurnsEnded(conversationId);
+  return enqueue(conversationId, async () => (isPresent() ? (await assessRedo(conversationId, loopIds, options)).files : []));
+}
+
+/**
  * What restoring the files of a redo would do right now: the turn being
- * redone and the later turns it deletes, `loopIds` in conversation order. Each
+ * redone and the later turns it deletes, `loopIds` in the order of `removedChanges`. Each
  * file is listed once, with what it held before the first of these turns
  * changed it as its target. Reads only. A file already at its target is not
  * listed, nor is one whose chain has a turn without a readable undo record.
- * A turn of the conversation that is still open, as the one just redone is
- * until its run has released it, is waited for and read after its settle.
  */
 export async function planRedoRestore(
   conversationId: string,
   loopIds: readonly string[],
-  options: TurnUndoOptions,
+  options: RedoOptions,
 ): Promise<TurnUndoPlan> {
-  assertConversationId(conversationId);
-  assertLoopIds(loopIds);
-  const isPresent = options.isConversationPresent ?? (() => true);
-  if (!isPresent()) return EMPTY_PLAN;
-  await ensureRecovered(conversationId);
-  await whenTurnsEnded(conversationId);
-  return enqueue(conversationId, async () => {
-    if (!isPresent()) return EMPTY_PLAN;
-    const { files } = await assessRedo(conversationId, loopIds, options.authorize);
-    const willRestore: PlannedFile[] = [];
-    const wontRestore: SkippedFile[] = [];
-    for (const file of files) {
-      if (file.verdict === 'restore') willRestore.push({ path: file.path, display: file.display, action: file.action });
-      if (file.verdict === 'skip') wontRestore.push({ path: file.path, display: file.display, reason: file.reason });
-    }
-    return { willRestore, wontRestore };
-  });
+  const willRestore: PlannedFile[] = [];
+  const wontRestore: SkippedFile[] = [];
+  for (const file of await judgeRedo(conversationId, loopIds, options)) {
+    if (file.verdict === 'restore') willRestore.push({ path: file.path, display: file.display, action: file.action });
+    if (file.verdict === 'skip') wontRestore.push({ path: file.path, display: file.display, reason: file.reason });
+  }
+  return { willRestore, wontRestore };
+}
+
+function sideOf({ kind, sha256 }: RecordedSide): FolderSide {
+  return kind === 'absent' ? { kind } : { kind, sha256: sha256! };
 }
 
 function bytesOf(side: FileSide): Uint8Array {
@@ -173,13 +232,23 @@ function bytesOf(side: FileSide): Uint8Array {
  * read, each earlier one the copy the next link kept before its turn. Putting
  * any of these turns back later therefore writes what that turn left, as after
  * undoing them one by one. Each copy written must hold the recorded content.
+ * The main process does the same for a chain with a write-back.
  */
 async function restoreChainFile(
+  conversationId: string,
   dir: string,
   file: RestoringFile,
   authorize: TurnUndoOptions['authorize'],
 ): Promise<RedoOutcome> {
   const { chain, target } = file;
+  if (chain.some(isWriteBack)) {
+    if (!(await authorize(file.path))) return 'not-authorized';
+    const outcome = await restoreTurnFile(conversationId, file.path, chain.map((link) => ({
+      loopId: link.loopId, undone: undidEntry(link.record, link.entry),
+      ...(isWriteBack(link) ? { writeBack: true } : { writeBack: false, start: sideOf(link.start), end: sideOf(link.end) }),
+    })));
+    return outcome === 'done' ? 'done' : 'changed';
+  }
   const last = chain[chain.length - 1];
   const current = await readCurrentSide(file.path);
   if (!(await holds(current, last.end.kind, last.end.sha256))) return 'changed';
@@ -234,7 +303,7 @@ export async function restoreForRedo(
   conversationId: string,
   loopIds: readonly string[],
   confirmed: readonly string[],
-  options: TurnUndoOptions,
+  options: RedoOptions,
 ): Promise<TurnUndoResult> {
   assertConversationId(conversationId);
   assertLoopIds(loopIds);
@@ -246,7 +315,7 @@ export async function restoreForRedo(
   return enqueue(conversationId, async () => {
     if (!isPresent()) return EMPTY_RESULT;
     if (hasOpenTurn(conversationId)) throw new TurnUndoRefusedError('turn-running');
-    const { dir, records, files } = await assessRedo(conversationId, loopIds, options.authorize);
+    const { dir, records, files } = await assessRedo(conversationId, loopIds, options);
     const byPath = new Map(files.map((file) => [file.path, file]));
 
     const results = new Map<string, 'done' | 'failed'>();
@@ -270,7 +339,7 @@ export async function restoreForRedo(
         continue;
       }
       // One file at a time; a file that fails leaves the others to run.
-      const [outcome] = await Promise.allSettled([restoreChainFile(dir, file, options.authorize)]);
+      const [outcome] = await Promise.allSettled([restoreChainFile(conversationId, dir, file, options.authorize)]);
       if (outcome.status === 'fulfilled' && outcome.value === 'done') {
         done += 1;
         results.set(path, 'done');

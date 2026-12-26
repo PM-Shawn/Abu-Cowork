@@ -5166,7 +5166,7 @@ group('running a cloud conversation again from an earlier message', () => {
   );
 
   add(
-    'RR-13: removing the computer whose rerun is under way puts the files back as they were',
+    'RR-14: removing the computer whose rerun is under way puts the files back as they were',
     NONE,
     restoring,
     ev('restoreWrite'),
@@ -5177,5 +5177,69 @@ group('running a cloud conversation again from an earlier message', () => {
     settle,
     eq('server.ledger', ['$M', '$m']),
     notSee({ starts: { $n: 1 } }),
+  );
+
+  /** The server put its files back and carried the rerun out; A has not heard so. */
+  const accepted: Step[] = [...restoring, ev('restoreWrite'), ev('restoreCommit'), eq('server.awaiting', ['A']), eq('A.restoredHere', 0)];
+  const restoredOnce: Step[] = [settle, eq('server.awaiting', []), eq('A.restoredHere', 1),eq('server.ledger', ['$M', '$n']), eq('starts.$n', 1)];
+
+  add(
+    'RR-15: the computer puts back its own files once the server carried the rerun out, whenever it hears of it',
+    NONE,
+    look('B'),
+    accepted,
+    branch(x('A'), okIs({ result: 'accepted' }), eq('server.awaiting', ['A']), restoredOnce),
+    branch(lost('A'), restoredOnce),
+    branch(connect('A', 'off'), act({ t: 'quit', d: 'A' }), connect('A', 'home'), restoredOnce),
+    connect('A', 'off'),
+    // Another computer goes on meanwhile.
+    runToEnd,
+    look('B'),
+    followUp('B', '$b'),
+    x('B'),
+    okIs({ result: 'accepted' }),
+    runToEnd,
+    eq('server.awaiting', ['A']),
+    connect('A', 'home'),
+    settle,
+    eq('server.awaiting', []),
+    eq('A.restoredHere', 1),
+    eq('server.ledger', ['$M', '$n', '$b']),
+    eq('starts.$b', 1),
+  );
+
+  add(
+    'RR-16: a rerun the server carried out is not taken back: its message stays in the conversation, and the files of the computer are restored',
+    NONE,
+    accepted,
+    act({ t: 'returnOp', d: 'A' }),
+    x('A'),
+    see({ answer: { type: 'ok', outcome: { revoke: 'committed', conversation: 'kept' } } }),
+    settle,
+    eq('server.awaiting', []),
+    eq('A.restoredHere', 1),
+    eq('A.returned', []),
+    eq('server.ledger', ['$M', '$n']),
+    eq('starts.$n', 1),
+  );
+
+  add(
+    'RR-17: a computer that left the data of the server, or was removed, keeps its files as they are, and nothing waits for it',
+    NONE,
+    accepted,
+    branch(
+      connect('A', 'off'),
+      ev('backup'),
+      ev('restore'),
+      eq('server.awaiting', []),
+      connect('A', 'home'),
+      settle,
+      eq('A.restoredHere', 0),
+    ),
+    branch(x('A'), connect('A', 'off'), ev('backup'), ev('restore'), connect('A', 'home'), settle, eq('A.restoredHere', 0), eq('server.awaiting', [])),
+    removeDevice('A'),
+    eq('server.awaiting', []),
+    settle,
+    eq('A.restoredHere', 0),
   );
 });

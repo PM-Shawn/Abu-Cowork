@@ -130,10 +130,12 @@ export interface ServerView {
   otherFiles: string[];
   // The input whose registered write is not committed yet.
   writing: string | null;
-  // The computers whose snapshot read the server still keeps.
-  // A rerun that is putting files back, and the reruns whose files are back.
+  // A rerun that is putting files back, the reruns whose files are back, and the computers that have
+  // not told yet what they did with their own files.
   restoring: { written: boolean } | null;
   restored: string[];
+  awaiting: DeviceId[];
+  // The computers whose snapshot read the server still keeps.
   snapshotsKept: DeviceId[];
 }
 
@@ -188,6 +190,8 @@ export interface DeviceView {
   execs: Record<string, number>;
   attachmentCopies: string[];
   notices: string[];
+  // How many reruns the computer put back its own files for.
+  restoredHere: number;
   // The sidebar lists the cloud conversation beside this computer's copy, which is not linked to it.
   otherConversation: boolean;
   // Additional cloud conversations (such as saved local copies handed over to the cloud), keyed by conversation id.

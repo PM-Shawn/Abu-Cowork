@@ -261,6 +261,7 @@ export async function startAttempt(options: AttemptOptions): Promise<WorkerAttem
       case 'input.acceptSteering':
       case 'ledger.writing':
       case 'ledger.written':
+      case 'turn.capture':
         return { ok: true };
       case 'input.takeSteering':
         return { items: [] };

@@ -259,6 +259,8 @@ export const daemonMethods = {
   // The worker starts writing the conversation's files, and is done with it. A copy is read between two writes.
   'ledger.writing': { params: empty, result: ack },
   'ledger.written': { params: empty, result: ack },
+  // A file tool is about to write or remove this file; it does so once the daemon has kept what the file holds.
+  'turn.capture': { params: z.strictObject({ path: id }), result: ack },
   'state.load': { params: empty, result: z.strictObject({ revision: uint, state: jsonObject }).nullable() },
   'state.save': {
     params: z.strictObject({ expectedRevision: uint, state: jsonObject }),

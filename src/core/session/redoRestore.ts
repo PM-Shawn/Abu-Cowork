@@ -32,9 +32,9 @@ import {
   whenTurnsEnded,
   type FileSide,
 } from './turnChanges';
+import { chainsOf, compareDisplay, judgeFile, undidEntry, type DeletedTurn, type FileChain, type JudgedFile } from './turnRules';
 import {
   actionOf,
-  compareDisplay,
   holds,
   TurnUndoRefusedError,
   withLast,
@@ -45,40 +45,13 @@ import {
   type TurnUndoOptions,
   type TurnUndoPlan,
   type TurnUndoResult,
-  type TurnUndoSkipReason,
 } from './turnUndo';
 import { sha256Hex, type TurnUndoEntry, type TurnUndoRecord } from './turnUndoRecord';
 
-/** What a path held at one end of a turn: a file, with the SHA-256 of its content, or nothing. */
-export interface RecordedSide {
-  kind: 'file' | 'absent';
-  sha256: string | undefined;
-}
-
-/** One turn of a file's chain: its record, the file's entry in it, and what the file held when the turn began and ended. */
-export interface ChainLink {
-  loopId: string;
-  record: TurnUndoRecord;
-  entry: TurnUndoEntry;
-  start: RecordedSide;
-  /** For a turn that already undid this file, what the undo wrote: its start. */
-  end: RecordedSide;
-}
-
-interface FileBase {
-  path: string;
-  display: string;
-}
-
-/**
- * The verdict on one file. 'restore': it is written with `target`, which is
- * the start of the first link. 'in-place': it already holds `target`.
- * 'skip': it is left as it is, for `reason`.
- */
+/** The verdict on one file, with what a restore does to its path. */
 export type RedoFile =
-  | (FileBase & { verdict: 'restore'; action: TurnUndoAction; chain: ChainLink[]; target: RecordedSide; current: FileSide })
-  | (FileBase & { verdict: 'in-place'; chain: ChainLink[]; target: RecordedSide })
-  | (FileBase & { verdict: 'skip'; reason: TurnUndoSkipReason });
+  | (Extract<JudgedFile<FileSide>, { verdict: 'restore' }> & { action: TurnUndoAction })
+  | Exclude<JudgedFile<FileSide>, { verdict: 'restore' }>;
 
 export interface RedoAssessment {
   dir: string;
@@ -87,15 +60,6 @@ export interface RedoAssessment {
   /** Sorted by display path. A file of a turn without a readable undo record is not among them. */
   files: RedoFile[];
 }
-
-/** A turn that changed a file, with its record and the file's entry in it, when it has them. */
-interface ChainTurn {
-  loopId: string;
-  record: TurnUndoRecord | null;
-  entry: TurnUndoEntry | undefined;
-}
-
-type RecordedTurn = ChainTurn & { record: TurnUndoRecord };
 
 type RestoringFile = Extract<RedoFile, { verdict: 'restore' }>;
 
@@ -116,59 +80,18 @@ function assertConfirmedPaths(confirmed: readonly string[]): void {
   if (new Set(confirmed).size !== confirmed.length) throw new Error('Redo confirmed paths repeat');
 }
 
-/** Whether the turn has already undone its change to the entry's file. */
-function undidEntry(record: TurnUndoRecord, entry: TurnUndoEntry): boolean {
-  return record.state === 'undone' && entry.last === 'done';
-}
-
-function linkOf(loopId: string, record: TurnUndoRecord, entry: TurnUndoEntry): ChainLink {
-  const start: RecordedSide = { kind: entry.before, sha256: entry.beforeSha256 };
-  const end: RecordedSide = undidEntry(record, entry) ? start : { kind: entry.after, sha256: entry.afterSha256 };
-  return { loopId, record, entry, start, end };
-}
-
-function sameSide(a: RecordedSide, b: RecordedSide): boolean {
-  return a.kind === b.kind && a.sha256 === b.sha256;
-}
-
-/**
- * Judges one file by its chain; the first rule that applies decides. A file
- * one of whose turns has no readable undo record cannot go back to what it
- * held before the first turn, and gives null: it is neither listed nor written.
- */
-async function judge(
-  dir: string,
-  file: FileBase,
-  turns: ChainTurn[],
-  authorize: TurnUndoOptions['authorize'],
-): Promise<RedoFile | null> {
-  const recorded = turns.filter((turn): turn is RecordedTurn => turn.record !== null);
-  if (recorded.length < turns.length) return null;
-  const skip = (reason: TurnUndoSkipReason): RedoFile => ({ ...file, verdict: 'skip', reason });
-
-  const chain: ChainLink[] = [];
-  for (const turn of recorded) {
-    if (!turn.entry) return skip(turn.record.tooLarge?.includes(file.path) ? 'too-large' : 'by-command');
-    chain.push(linkOf(turn.loopId, turn.record, turn.entry));
-  }
-  for (let i = 1; i < chain.length; i++) {
-    if (!sameSide(chain[i - 1].end, chain[i].start)) return skip('changed-since');
-  }
-  if (!(await fileExists(getParentDir(file.path)))) return skip('folder-gone');
-
-  const first = chain[0];
-  const last = chain[chain.length - 1];
-  const target = first.start;
-  const current = await readCurrentSide(file.path);
-  if (await holds(current, target.kind, target.sha256)) return { ...file, verdict: 'in-place', chain, target };
-  if (!(await holds(current, last.end.kind, last.end.sha256))) return skip('changed-since');
-  if (target.kind === 'file' && !(await exists(turnCopyPath(dir, first.loopId, 'before', first.entry.hash)))) {
-    return skip('changed-since');
-  }
-  if (!(await authorize(file.path))) return skip('not-authorized');
+/** Judges one file of the computer by the turns that changed it (`judgeFile`). */
+async function judge(dir: string, chain: FileChain, authorize: TurnUndoOptions['authorize']): Promise<RedoFile | null> {
+  const file = await judgeFile<FileSide>(chain, {
+    folderExists: (path) => fileExists(getParentDir(path)),
+    read: (path) => readCurrentSide(path),
+    holds: (current, side) => holds(current, side.kind, side.sha256),
+    hasBeforeCopy: (link) => exists(turnCopyPath(dir, link.loopId, 'before', link.entry.hash)),
+    authorize: async (path) => authorize(path),
+  });
+  if (file?.verdict !== 'restore') return file;
   // The file holds what the last link left, so that end is what the write starts from.
-  const action = actionOf('undo', last.end.kind, target.kind);
-  return { ...file, verdict: 'restore', action, chain, target, current };
+  return { ...file, action: actionOf('undo', file.chain[file.chain.length - 1].end.kind, file.target.kind) };
 }
 
 /**
@@ -187,26 +110,18 @@ export async function assessRedo(
   const index = await readTurnIndex(conversationId);
   if (!loopIds.some((loopId) => index[loopId]?.restorable)) return { dir, records, files: [] };
 
-  const chains = new Map<string, { display: string | undefined; turns: ChainTurn[] }>();
+  const turns: DeletedTurn[] = [];
   for (const loopId of loopIds) {
     if (!index[loopId]) continue;
     const turnFiles = (await readTurnChanges(conversationId, loopId))?.files ?? [];
     const record = await loadUndoRecord(dir, loopId);
     if (record) records.set(loopId, record);
-    const entries = new Map((record?.entries ?? []).map((entry) => [entry.path, entry]));
-    const displays = new Map(turnFiles.map((turnFile) => [turnFile.path, turnFile.display]));
-    const paths = new Set([...displays.keys(), ...entries.keys(), ...(record?.tooLarge ?? [])]);
-    for (const path of paths) {
-      const chain = chains.get(path) ?? { display: undefined, turns: [] };
-      chain.display ??= displays.get(path);
-      chain.turns.push({ loopId, record, entry: entries.get(path) });
-      chains.set(path, chain);
-    }
+    turns.push({ loopId, files: turnFiles, record });
   }
 
   const files: RedoFile[] = [];
-  for (const [path, chain] of chains) {
-    const file = await judge(dir, { path, display: chain.display ?? path }, chain.turns, authorize);
+  for (const chain of chainsOf(turns)) {
+    const file = await judge(dir, chain, authorize);
     if (file) files.push(file);
   }
   return { dir, records, files: files.sort(compareDisplay) };

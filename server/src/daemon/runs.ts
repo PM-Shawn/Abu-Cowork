@@ -77,6 +77,7 @@ import { Reminders } from './reminders';
 import { openRunConnectors, removeLeftoverConnectors, type MigratedConnector, type RunConnectors, type SelectConnectorDriver } from './runConnectors';
 import { cloudFolderDeleted, rejectReservedConversationId } from './workspaces';
 import { conversationDirectory, InvalidRunState, makeDirectory, parseRunState, RUN_STATE_FILENAME, RunStateStore, type SavedRunState, syncDirectory } from './runState';
+import { createTurnRecords, type TurnRecords } from './turnRecords';
 import { openStartFile, readStartFile, savedInputIds, savedMessages, saveEndedInputs, startFilePath, startOfInput, writeStartFile, type StartFile } from './startFile';
 import {
   answerQuestion, beginOperation, cancelPending, completeOperation, currentWait, decideApproval, enterWait, lookupAnswers, lookupApproval,
@@ -410,6 +411,7 @@ export class RunService {
   private readonly browserLogins: BrowserLogins;
   private readonly options: RunServiceOptions;
   private readonly runStates: RunStateStore;
+  private readonly turnRecords: TurnRecords;
   private readonly reminders: Reminders;
   private readonly jobRecords: JobRecords;
   /** Background commands per environment, for the environment instance this daemon runs. */
@@ -550,6 +552,7 @@ export class RunService {
     this.store = options.store;
     this.browserLogins = options.browserLogins ?? new BrowserLogins(options.store);
     this.runStates = new RunStateStore(options.store);
+    this.turnRecords = createTurnRecords(options.store);
     this.environmentCleanup = cleanupWithRetry(this.store, 'Removing idle environment failed', id => this.checkIdleEnvironment(id));
     this.startupChecks = cleanupWithRetry(this.store, 'Runs waiting for environment inspection', id => this.inspectOnStartup(id), 'fixed');
     this.notifications = new NotifyRouter(options.store, options.events);
@@ -2325,6 +2328,11 @@ export class RunService {
         throw new Error('The stored automation permission ceiling is missing or invalid');
       }
     }
+    if (!start.compaction) {
+      await this.turnRecords.begin(conversationId, runId);
+      if (this.halted) return;
+      if (!this.currentAttempt(attempt)) return 'pause';
+    }
     attempt.connecting = openRunConnectors({
       connectors: selectedConnectors,
       reservations, signal: attempt.opening.signal,
@@ -2877,6 +2885,7 @@ export class RunService {
   private async completeEnd(conversationId: string, { runId, nextRound, notice }: PendingEnd): Promise<void> {
     const key = endPrefix + conversationId;
     await this.runStates.discardFile(conversationId, runId);
+    await this.turnRecords.settle(conversationId, runId);
     if (this.halted) return;
     // The registration blocks this conversation alone. Publish the end and dispatch
     // other runs without waiting for the driver. Recovery and preparation check on release.
@@ -3019,6 +3028,10 @@ export class RunService {
         return { ok: true };
       case 'ledger.written':
         this.store.transaction(() => finishWrite(this.store, conversationId));
+        return { ok: true };
+      case 'turn.capture':
+        requireActiveAttempt();
+        await this.turnRecords.capture(conversationId, runId, params.path as string);
         return { ok: true };
       case 'state.load':
         return this.trackStateOperation(this.runStates.load(conversationId, runId));

@@ -34,6 +34,7 @@ import {
   turnCopyPath,
   type FileSide,
 } from './turnChanges';
+import { compareDisplay, type TurnUndoSkipReason } from './turnRules';
 import { sha256Hex, type TurnUndoEntry, type TurnUndoRecord } from './turnUndoRecord';
 
 export type TurnUndoDirection = 'undo' | 'reapply';
@@ -47,7 +48,7 @@ export type TurnUndoDirection = 'undo' | 'reapply';
  */
 export type TurnUndoAction = 'write-before' | 'write-after' | 'trash' | 'put-back';
 
-export type TurnUndoSkipReason = 'by-command' | 'changed-since' | 'too-large' | 'folder-gone' | 'not-authorized';
+export type { TurnUndoSkipReason };
 
 export interface PlannedFile {
   path: string;
@@ -124,10 +125,6 @@ interface Assessment {
 
 const EMPTY_PLAN: TurnUndoPlan = { willRestore: [], wontRestore: [] };
 const EMPTY_RESULT: TurnUndoResult = { done: 0, notDone: [] };
-
-export function compareDisplay(a: { display: string }, b: { display: string }): number {
-  return a.display < b.display ? -1 : a.display > b.display ? 1 : 0;
-}
 
 /** Whether `current` is `kind`, and for a file, whether its content has the SHA-256 `contentHash`. */
 export async function holds(current: FileSide, kind: 'file' | 'absent', contentHash: string | undefined): Promise<boolean> {

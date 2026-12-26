@@ -336,6 +336,7 @@ export async function runWorkerAttempt(options: WorkerRunOptions): Promise<Worke
       }
       case 'snapshot.beforeAiEdit': {
         if (typeof params.path !== 'string') throw new Error('Snapshot path is required');
+        await daemon.request('turn.capture', { path: params.path });
         // The computer keeps a deleted file when the results are written back; the trash of the task holds it until then.
         if (record(params.opts).captureOnly === true) return null;
         const files = record(params.opts).files as ToolFileAccess | undefined;

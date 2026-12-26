@@ -30,6 +30,7 @@ import { handoffCheckpoint, heldRun, heldRunKey,restoreHeldRun, stagedLedger } f
 import { movedPosition, recordOf } from './inputRecords';
 import { holdOf, inputOfRun } from './inputs';
 import { checkMirrorQuota, conversationEntry, conversationFileSize, mirrorFitsQuota, mirrorStorageSize, recordMirrorCursor, writeConversationFile } from './mirrors';
+import { movedImageEdits, takeMovedImageEdits } from './movedImageEdits';
 import { movedResults, readMovedResult, takeMovedResults } from './movedResults';
 import { portableStep } from './movedStep';
 import {
@@ -256,7 +257,8 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
       else if (!takeUpload(store, device.deviceId, uploadId, id)) throw new RpcFailure(RpcErrorCode.invalidParams, 'Upload unavailable');
     } else makeDirectory(workspaceDirectory(store.dataDir, 'empty', id));
     const saved = new Set(messages.filter(message => message.role === 'user').map(message => message.id));
-    takeMovedFiles(store, id, uploadId, moved.inputs.filter(({ record: { messageId } }) => !saved.has(messageId) && !saved.has(`steer-${messageId}`)));
+    const waiting = moved.inputs.filter(({ record: { messageId } }) => !saved.has(messageId) && !saved.has(`steer-${messageId}`));
+    takeMovedFiles(store, id, uploadId, waiting);
     const dir = conversationDirectory(store.dataDir, id);
     makeDirectory(dir, 0o700);
     const locationNote = { id: randomUUID(), role: 'system', isSystem: true, content: getI18n().cloudRun.movedToCloud, timestamp: store.now(), plannedSteps: packet.plannedSteps };
@@ -295,6 +297,7 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
       service().queueHandoffInputs(id, packet.queuedInputs ?? [], continuation, broughtBy);
       return { ok: true };
     }
+    takeMovedImageEdits(store, id, waiting);
     service().bringInputs(id, moved.inputs, { hold: packet.inputs?.hold ?? 'none', saved, ...(packet.unfinishedTurn && { continuation }) }, broughtBy);
     // The file that is installed after the commit holds the goal as the messages left it.
     if (goal) writeConversationFile(dir, GOAL_FILENAME + INCOMING, JSON.stringify(readConversationGoal(store, id)!.state));
@@ -333,7 +336,7 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     if (current) entries[id].goal = current.state;
     else delete entries[id].goal;
     const rows = service().movingInputs(id);
-    const inputs: MovedInputs = { hold: holdOf(store, id), records: rows.map(recordOf), positions: rows.map(movedPosition) };
+    const inputs: MovedInputs = { hold: holdOf(store, id), records: rows.map(row => recordOf(store, row)), positions: rows.map(movedPosition) };
     const version = nextPackageVersion(store, id);
     // The turn the move stopped goes on there, unless its message goes along or it is a round of the goal.
     const held = heldRun(store, id);
@@ -364,7 +367,8 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
     const packet = files && bytes <= HANDOFF_LIMIT_BYTES ? bundle(id, true) : null;
     if (!packet) throw new RpcFailure(RpcErrorCode.diskFull, 'The conversation package exceeds its storage limit');
     const results = movedResults(store, id, packet.files);
-    const payload = JSON.stringify(handoffPayload.parse({ ...identity, package: packet, changes: files, results }));
+    const imageEdits = movedImageEdits(store, id, packet.files);
+    const payload = JSON.stringify(handoffPayload.parse({ ...identity, package: packet, changes: files, results, ...(imageEdits.length && { imageEdits }) }));
     const reserved = bytes + Buffer.byteLength(packet.files['messages.jsonl']);
     if (Buffer.byteLength(payload) > HANDOFF_LIMIT_BYTES || !mirrorFitsQuota(store, pending.deviceId, id, reserved)) {
       throw new RpcFailure(RpcErrorCode.diskFull, 'The conversation package exceeds its storage limit');

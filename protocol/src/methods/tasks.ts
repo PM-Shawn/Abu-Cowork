@@ -114,6 +114,8 @@ const conversationItem = z.strictObject({
   // The input of the queued, running or waiting run, a round of the goal included: what `tasks.stop` names as `seen`.
   activeInputId: id.optional(),
   queuedInputs: queuedInputs.optional(),
+  // The messages that went to another computer, `deviceName`, which has not confirmed them yet.
+  handedInputs: z.array(handoffQueuedInput.pick({ id: true, text: true, timestamp: true }).extend({ deviceName: id.optional() })).optional(),
   updatedAt: timestamp,
   // Grows with each change of the conversation on the server (its lines, title, state and time),
   // whatever the server's clock says: a computer reads its copy again when this differs from the

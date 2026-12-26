@@ -8,8 +8,7 @@ import { scriptedConnection, scriptedServer, type ScriptedReply } from '@/test/c
 import type { DataLine } from './dataLine';
 import { useHandoffStore } from './handoffStore';
 import hello from '../../../protocol/fixtures/v2/session.hello.response.json';
-import toCloud from '../../../protocol/fixtures/v1/handoff.toCloud.request.json';
-import { methods, RpcErrorCode } from '@abu/protocol';
+import { RpcErrorCode } from '@abu/protocol';
 import { getLanguageSetting, setLanguage } from '@/i18n';
 import { useToastStore } from '@/stores/toastStore';
 import { CloudConnection, RECONNECT_DELAYS_MS, type CloudConnectionDeps } from './connection';
@@ -99,33 +98,6 @@ describe('CloudConnection', () => {
       stop();
       connection.stop();
     }
-  });
-
-  it.each(['receipt timeout', 'send error'])('sends the measured request and closes the link after a handoff %s', async failure => {
-    const helloReply = Promise.withResolvers<string[]>();
-    const closed = Promise.withResolvers<{ closeCode: null }>();
-    let greeted = false;
-    const send = vi.fn(async (line: string) => {
-      const request = JSON.parse(line);
-      if (request.method === 'session.hello') helloReply.resolve([JSON.stringify({ ...hello, id: request.id })]);
-      else if (failure === 'send error') throw new Error('Transport lost');
-    });
-    const client = new CloudClient({ server: SERVER, appVersion: '1', platform: 'darwin', onReset: () => {},
-      cursor: { load: () => null, save: () => {} }, transport: { open: async () => ({
-        send, read: () => { if (greeted) return closed.promise; greeted = true; return helloReply.promise; },
-        close: () => closed.resolve({ closeCode: null }),
-      }) } });
-    await client.connect();
-    const request = client.prepareCall('handoff.toCloud', methods['handoff.toCloud'].params.parse(toCloud.params));
-    const receipt = expect(request.send()).rejects.toThrow();
-    expect(send).toHaveBeenLastCalledWith(request.line);
-    if (failure === 'receipt timeout') {
-      await vi.advanceTimersByTimeAsync(59_999);
-      expect(client.state).toBe('connected');
-      await vi.advanceTimersByTimeAsync(1);
-    }
-    await receipt;
-    expect(client.state).toBe('disconnected');
   });
 
   it('gives up a request whose caller withdraws it: the client keeps nothing of it and drops the answer that comes late', async () => {

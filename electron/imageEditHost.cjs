@@ -2,7 +2,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
-const { createHash } = require('node:crypto');
+const { createHash, randomUUID } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
 const sharp = require('sharp');
 const { createMediaJobHost } = require('./mediaJobHost.cjs');
@@ -208,6 +208,37 @@ function createImageEditHost({ root, scope, captures, assertConversation, assert
     }
   }
 
+  /**
+   * Prepares the edit `cloud`, made for a cloud task, to be carried out here: a request with an id
+   * of its own and the same instructions. `readPicture` reads one of its pictures, which stay as they are.
+   */
+  async function adoptCloud(cloud, backend, readPicture) {
+    const { conversationId } = cloud;
+    const capability = imageEditCapabilities(backend);
+    if (!backend?.apiKey || !capability.whole || backend.id !== cloud.backendId || capability.profileVersion !== cloud.capabilityVersion) {
+      throw new Error('The image service this edit was made for is not available on this computer');
+    }
+    const attachments = [];
+    let prepared = false;
+    try {
+      for (const { kind, width, height, fileRef } of cloud.attachmentRefs) {
+        const bytes = await readPicture(fileRef);
+        if (createHash('sha256').update(bytes).digest('hex') !== fileRef.contentDigest) throw new Error(`The ${kind} image of this edit has changed`);
+        attachments.push(captures.store(conversationId, fileRef.originalPath, kind, bytes, width, height));
+      }
+      const source = attachments.find(({ kind }) => kind === 'source');
+      const request = requestOf({ ...cloud, id: randomUUID() }, { attachment: source }, attachments, backend, capability);
+      assertConversation(conversationId);
+      const record = jobs.prepare(request);
+      prepared = true;
+      backends.set(requestKey(request), { ...backend });
+      for (const attachment of attachments) captures.retain(conversationId, attachment.fileRef);
+      return record;
+    } finally {
+      if (!prepared) for (const attachment of attachments) captures.release(conversationId, attachment.fileRef);
+    }
+  }
+
   async function prepare(draft, backend) {
       const { submission: input, capability } = checkSubmission(draft, backend);
       const existing = jobs.find(input.conversationId, input.id);
@@ -248,6 +279,7 @@ function createImageEditHost({ root, scope, captures, assertConversation, assert
   return {
     jobs,
     prepareCloud,
+    adoptCloud,
     discardPrepared(conversationId, requestId) {
       jobs.discardPrepared(conversationId, requestId);
       backends.delete(requestKey({ conversationId, id: requestId }));

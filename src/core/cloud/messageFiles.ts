@@ -11,6 +11,7 @@ import type { DataLine } from './dataLine';
 import type { LocalTask } from './operations';
 
 type ImageBlock = Extract<MessageContent, { type: 'image' }>;
+type MessageWithFiles = Pick<InputRecord, 'conversationId' | 'messageId' | 'attachments'>;
 
 /** The files the images of a message were saved to. An image that could not be saved is not sent without its picture. */
 export function savedImagePaths(content: string | MessageContent[]): string[] {
@@ -25,7 +26,7 @@ export function savedImagePaths(content: string | MessageContent[]): string[] {
  * Copies the files of the message into the conversation `localId` of this computer, and returns the
  * path and the parts of each by its name. `handoffId`: the move that brought the message here.
  */
-async function copyFiles(line: DataLine, record: InputRecord, localId: string, handoffId = '') {
+async function copyFiles(line: DataLine, record: MessageWithFiles, localId: string, handoffId = '') {
   const { conversationId, messageId, attachments } = record;
   const copies = new Map<string, { path: string; parts: string[] }>();
   const parts = new Map<string, string[]>();
@@ -49,8 +50,8 @@ async function copyFiles(line: DataLine, record: InputRecord, localId: string, h
   return copies;
 }
 
-/** Where the files of a message that came with a move are on this computer, by their names. */
-export async function keepMessageFiles(line: DataLine, record: InputRecord, localId: string, handoffId: string): Promise<Record<string, string>> {
+/** Where the files of a message are on this computer, by their names, once they are fetched. */
+export async function keepMessageFiles(line: DataLine, record: MessageWithFiles, localId: string, handoffId?: string): Promise<Record<string, string>> {
   const copies = await copyFiles(line, record, localId, handoffId);
   return Object.fromEntries([...copies].map(([name, { path }]) => [name, path]));
 }

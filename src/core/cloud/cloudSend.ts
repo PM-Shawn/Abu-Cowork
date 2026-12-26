@@ -23,6 +23,7 @@ import { currentRound, refreshOperations, watchOperations } from './operationRou
 import { isTaskOffer, revokeOf, wasSent,type LocalOffer, type LocalTask, type NewOperation, type Operation } from './operations';
 import { endWaitToRunHere,messageOfTask, runTaskHere, startedHere, waitsToRunHere, waitToRunHere } from './runHere';
 import { connectionIsBack, endWaits, failureOf, goOn, reaches, recordOf, takeBack, waitAnew } from './sendRecords';
+import { showStoppedRequests } from './stoppedRequests';
 import { uploadBytes, type CloudTaskRequest, type UploadRecord } from './uploadRecords';
 
 /** The first message of a conversation, and what the cloud runs it with. */
@@ -259,6 +260,7 @@ async function readSends(): Promise<void> {
   showMovesBack(all);
   showHandOvers(all);
   showDeletions(all);
+  showStoppedRequests(all);
   const sends: Record<string, CloudSendState> = {};
   const dropped: Operation[] = [];
   for (const op of all) {

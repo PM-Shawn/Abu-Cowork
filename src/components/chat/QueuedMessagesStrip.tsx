@@ -25,10 +25,11 @@ import { useChatStore } from '@/stores/chatStore';
 import type { WaitingRow } from '@/core/cloud/copyMerge';
 import type { CloudCopy, CloudRequest } from '@/stores/cloudTaskStore';
 import CloudWaitNote, { type SeenWait } from '@/components/cloud/CloudWaitNote';
+import MayHaveRun from '@/components/cloud/MayHaveRun';
 import { sendAgainQuestion } from '@/components/cloud/sendAgain';
 import { announceChatTurnScrollIntent } from './chatTurnScrollIntent';
 import { useI18n } from '@/i18n';
-import { discardPreparedImageEdit } from '@/core/media/mediaJobs';
+import { discardImageEdit } from '@/core/media/mediaJobs';
 import { useToastStore } from '@/stores/toastStore';
 
 /**
@@ -106,7 +107,8 @@ function QueuedMessagesStrip({
   const goingOn = !!asked?.some(({ kind }) => kind === 'continue');
   const isDecided = (id: string) => !!asked?.some(({ messageId }) => messageId === id);
 
-  const confirmAgain = (item: QueuedInput) => confirm(sendAgainQuestion(t, item.text));
+  const confirmAgain = (item: QueuedInput | WaitingRow) =>
+    confirm(sendAgainQuestion(t, item.text, conversationId, 'actions' in item ? item.record?.ranIn : item.ranIn));
 
   const change = async (row: WaitingRow, action: 'send' | 'return' | 'drop' | 'defer') => {
     if (!onChangeCloud || changing.current.has(row.id)) return;
@@ -224,13 +226,15 @@ function QueuedMessagesStrip({
                   if (row) return void change(row, 'drop');
                   if (qi.teamConfirmationRetryId) useTeamConfirmationStore.getState().revoke(qi.teamConfirmationRetryId);
                   void decideQueuedInput(conversationId, qi, 'drop');
-                  if (qi.imageEditRequest) void discardPreparedImageEdit(conversationId, qi.imageEditRequest.id).then(undefined, error => {
+                  if (qi.imageEditRequest) void discardImageEdit(conversationId, qi.imageEditRequest).then(undefined, error => {
                     useToastStore.getState().addToast({ type: 'error', title: t.media.editUnavailable, message: String(error) });
                   });
                 }}
               />}
             </div>
-            {qi.mayHaveRun && <p className="text-ui-sm text-label-tertiary">{t.cloud.mayHaveRun}</p>}
+            {qi.mayHaveRun && (
+              <p className="text-ui-sm text-label-tertiary"><MayHaveRun conversationId={conversationId} ranIn={row ? row.record?.ranIn : qi.ranIn} /></p>
+            )}
           </div>
         );
       })}

@@ -35,6 +35,8 @@ export interface QueuedInput {
   cloudOrigin?: CloudInputOrigin;
   paused?: boolean;
   mayHaveRun?: boolean;
+  /** The conversation it may have run in; absent for its own. */
+  ranIn?: string;
   /** The server handed the message over and does not know yet that it arrived. */
   unconfirmed?: boolean;
   /** Not all files of the message are on this computer yet. It starts once they are, and the ones behind it wait with it. */

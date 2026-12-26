@@ -3,7 +3,7 @@ import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { attachmentsDigestSource, packageDigestSource, type ConversationNow } from '../../protocol/src/index.ts';
-import type { Operation, OperationChange, SendResult, StepResult } from '../../src/core/cloud/operations';
+import { GOVERNED_METHODS, OPERATION_KINDS, type Operation, type OperationChange, type OperationKind, type SendResult, type StepResult } from '../../src/core/cloud/operations';
 import type { LocalInput } from '../../src/core/cloud/pendingOps';
 import { LINE, newOperation, nowOf, PACKAGE, uuid } from '../../src/test/cloudOperations';
 import { createCloudHost } from './linkHost.cjs';
@@ -135,6 +135,33 @@ describe('what this computer asks of the server', () => {
     await main.host.dispose();
     main = computer(dataDir);
   };
+
+  describe('every governed method is refused by the plain send', () => {
+    const kinds = (Object.keys(OPERATION_KINDS) as OperationKind[]).filter(kind => kind !== 'releaseUpload');
+    const requests: [method: string, params: object][] = [
+      ...kinds.map((kind): [string, object] => {
+        const { method, params } = newOperation(kind, 1);
+        return [method, {
+          ...params, ...(kind === 'createTask' && { workspace: { kind: 'empty' } }),
+          ...(kind === 'toCloud' && { package: PACKAGE, origin: { deviceId: LINE.deviceId, path: '/workspace' } }),
+        }];
+      }),
+      ['goals.resume', { conversationId: 'notes', goalId: 'goal', clientRequestId: uuid(1) }],
+      ...['handoff.toCloud.revoke', 'handoff.toDevice.revoke'].map(method => [method, { conversationId: 'notes', targetRequestId: uuid(2), clientRequestId: uuid(1) }] as [string, object]),
+      ['handoff.toDevice.complete', { conversationId: 'notes', requestId: uuid(2), packageVersion: 4, clientRequestId: uuid(1) }],
+    ];
+
+    it('names each of them', () => {
+      expect(new Set(requests.map(([method]) => method))).toEqual(GOVERNED_METHODS);
+    });
+
+    it.each(requests)('%s', async (method, params) => {
+      const link = await main.connect();
+      const line = `${JSON.stringify({ jsonrpc: '2.0', id: 9, method, dataEpoch: LINE.dataEpoch, params })}\n`;
+      await expect(main.act('link.send', { linkId: link.linkId, line })).rejects.toMatchObject({ code: 'invalid' });
+      expect(link.written).toEqual([]);
+    });
+  });
 
   describe('writing a request out', () => {
     it('saves the record as sent and writes the request, and does both again for the same record', async () => {
@@ -427,14 +454,6 @@ describe('what this computer asks of the server', () => {
         await restart();
         expect(await kept()).toEqual(['theirs']);
       });
-    });
-
-    it.each(['followUp', 'setGoal', 'stopTask', 'pause', 'continue', 'retryNow', 'decideInput', 'revoke'] as const)('goes out by its record alone (%s)', async kind => {
-      const { method, params } = newOperation(kind, 1);
-      const link = await main.connect();
-      const line = `${JSON.stringify({ jsonrpc: '2.0', id: 9, method, dataEpoch: LINE.dataEpoch, params })}\n`;
-      await expect(main.act('link.send', { linkId: link.linkId, line })).rejects.toMatchObject({ code: 'invalid' });
-      expect(link.written).toEqual([]);
     });
 
     it('waits here with the conversation it was for, several of one conversation as well', async () => {

@@ -309,6 +309,29 @@ describe('the end of a move', () => {
     expect(await listed(client)).toBeUndefined();
   });
 
+  it('shows the other computers the messages this one was given, until it confirms them', async () => {
+    twoWaiting();
+    const listed = async (session: FileSession['client']) => (await session.call('conversations.list', {})).items.find(({ id }) => id === ID)?.handedInputs;
+    const requestId = await moveReady();
+    expect(await listed(office.client)).toBeUndefined();
+    const { packageVersion } = await readPackage(requestId);
+    await complete(requestId, packageVersion);
+    const { name } = f.store.db.prepare('SELECT name FROM devices WHERE id=?').get(deviceId)!;
+    expect(await listed(office.client)).toEqual(['never', 'uncertain'].map(id => ({ id, text: `Words of ${id}`, timestamp: 1, deviceName: name })));
+    expect(await listed(client)).toBeUndefined();
+
+    const heard: string[] = [];
+    await office.client.subscribe(null, event => { heard.push(event.type); });
+    const received = () => client.call('inputs.received', { conversationId: ID, handoffId: requestId, records: [], endedIds: ['never', 'uncertain'] });
+    expect(await received()).toMatchObject({ accepted: true });
+    await vi.waitFor(() => { expect(heard.filter(type => type === 'conversation.mirrorChanged')).toHaveLength(1); });
+    expect(await listed(office.client)).toBeUndefined();
+    // Confirming once more changes nothing for the others.
+    await received();
+    await listed(office.client);
+    expect(heard.filter(type => type === 'conversation.mirrorChanged')).toHaveLength(1);
+  });
+
   it('leaves the conversation where it was, so the next move takes it', async () => {
     twoWaiting();
     await revoke(await moveReady());

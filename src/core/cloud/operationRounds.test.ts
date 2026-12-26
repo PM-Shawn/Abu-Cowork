@@ -258,7 +258,26 @@ describe('taking the records of this computer to their end', () => {
   it('fails on an answer that says the request id stands for another request', async () => {
     t.desk.open(newOperation('stopTask', 1));
     t.server.answerWith(() => refused(RpcErrorCode.requestConflict));
-    await expect((await t.connect()).drive('notes')).rejects.toMatchObject({ code: RpcErrorCode.requestConflict });
+    const round = await t.connect();
+    await expect(round.drive('notes')).rejects.toMatchObject({ code: RpcErrorCode.requestConflict });
     expect(t.desk.list()).toMatchObject([{ state: 'asked' }]);
+    expect(round.stopOf(uuid(101))).toMatchObject({ code: RpcErrorCode.requestConflict });
+  });
+
+  it('leaves a record that failed alone until the person has it tried again, and goes on with other conversations meanwhile', async () => {
+    t.desk.open(newOperation('stopTask', 1), newOperation('stopTask', 2, { conversation: 'other' }));
+    t.server.answerWith((_, params) => (params.conversationId === 'notes' ? refused(RpcErrorCode.requestConflict) : stopped()));
+    const round = await t.connect();
+    await expect(round.drive('notes')).rejects.toThrow();
+    await round.refresh();
+    round.wake('notes');
+    await settle(ANSWER_WAIT_MS);
+    expect(t.sent()).toEqual([['tasks.stop', uuid(1)], ['tasks.stop', uuid(2)]]);
+    t.server.answerWith(() => stopped());
+    round.resend('notes', uuid(101));
+    await settle();
+    expect(round.stopOf(uuid(101))).toBeUndefined();
+    expect(t.sent().at(-1)).toEqual(['tasks.stop', uuid(1)]);
+    expect(t.desk.list()).toEqual([]);
   });
 });

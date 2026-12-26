@@ -111,7 +111,7 @@ async function closeOffer({ opId }: CloudMessage): Promise<void> {
 }
 
 export async function dropMessage(localId: string, message: CloudMessage): Promise<void> {
-  if (message.task.imageEdit) await discardCloudImageEdit(localId, String(message.task.imageEdit.id));
+  if (message.task.imageEdit) await discardCloudImageEdit(localId, message.task.imageEdit as unknown as ImageEditRequest);
   await closeOffer(message);
 }
 
@@ -143,8 +143,9 @@ async function ask(kind: OperationKind, line: DataLine, cloudId: string, operati
  */
 export async function stopCloudRun(cloudId: string, line: DataLine): Promise<void> {
   const { asking, conversations } = useCloudTaskStore.getState();
-  if (askedOn(asking[cloudId], line).some(({ kind }) => kind === 'stopTask')) {
-    currentRound()?.resend(cloudId);
+  const asked = askedOn(asking[cloudId], line).find(({ kind }) => kind === 'stopTask');
+  if (asked) {
+    currentRound()?.resend(cloudId, asked.opId);
     return;
   }
   const seen = conversations[cloudId]?.activeInputId ?? null;

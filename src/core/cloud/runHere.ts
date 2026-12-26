@@ -10,6 +10,7 @@ import { useChatStore, waitForConversationPersistence } from '@/stores/chatStore
 import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { useToastStore } from '@/stores/toastStore';
 import type { Message } from '@/types';
+import type { ImageEditRequest } from '@/types/media';
 import { fileReferenceForPath } from '@/utils/fileReference';
 import { invokeCloud } from './bridge';
 import type { LocalOffer, LocalTask } from './operations';
@@ -34,6 +35,7 @@ export async function messageOfTask(messageId: string, task: LocalTask): Promise
   if (!useChatStore.getState().conversations[conversationId] || find()) return find();
   useChatStore.getState().addMessage(conversationId, {
     id: messageId, role: 'user', content: task.content as unknown as Message['content'], timestamp: task.timestamp,
+    ...(task.imageEdit && { imageEditRequest: task.imageEdit as unknown as ImageEditRequest }),
   });
   await waitForConversationPersistence(conversationId);
   return find();
@@ -52,10 +54,11 @@ export async function closeOffer({ opId, task }: Pick<LocalOffer, 'opId' | 'task
 
 const starting = new Set<string>();
 
-/** The words of the message, with the files of a goal's message, which shows its words alone. */
+/** The words of the message, with the files of a goal's message, which shows its words alone. The pictures of an image edit belong to the edit. */
 function requestOf(message: Message, { filePaths }: LocalTask): string {
   const words = wordsOf(message);
-  const files = filePaths.map(path => fileReferenceForPath(path)).filter(reference => reference !== null && !words.includes(reference));
+  const pictures = new Set(message.imageEditRequest?.attachmentRefs.map(({ fileRef }) => fileRef.originalPath));
+  const files = filePaths.filter(path => !pictures.has(path)).map(path => fileReferenceForPath(path)).filter(reference => reference !== null && !words.includes(reference));
   return [...files, words].filter(Boolean).join('\n\n');
 }
 
@@ -64,6 +67,7 @@ async function run(message: Message, task: LocalTask): Promise<void> {
   const result = await runAgentLoopDispatched(conversationId, requestOf(message, task), {
     handoffMessageId: message.id, loopId: message.id, initiatedBy: 'user',
     images: rebuildImageAttachments(message.content, `run-here-${message.id}`),
+    ...(message.imageEditRequest && { imageEditRequest: message.imageEditRequest }),
   });
   if (result.reason === 'error' && !result.messageTaken) {
     useChatStore.getState().updateUserMessageRun(conversationId, message.id, { state: 'failed', error: result.error });

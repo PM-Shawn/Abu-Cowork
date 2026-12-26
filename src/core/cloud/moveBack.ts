@@ -50,6 +50,7 @@ import { currentInputOrigin, localConversationId, serverConversationId, setWrita
 import { acknowledgeTaken } from './installedMessages';
 import { beginConversationHandoff } from './localDispatchHandoff';
 import { keepMessageFiles } from './messageFiles';
+import { picturesHere, placeImageEdits, type MovedPictures } from './movedImageEdits';
 import { logMoveFailure, MoveRefusedError } from './moveFailure';
 import {
   closeUnsent, operationsChanged, refreshOperations, RoundEnded, TryAgain, type OperationEnd, type OperationHandler, type OperationRound,
@@ -170,6 +171,8 @@ interface Arriving {
   team: TeamDefinition | null | undefined;
   /** The saved results that are on this computer. */
   results: ReadonlySet<string>;
+  /** The pictures of its image edits that are on this computer. */
+  pictures: MovedPictures;
   folder: string | null | undefined;
   /** What the conversation says about its new place. */
   notice: string;
@@ -202,6 +205,7 @@ async function arrivingPackage(op: Operation, id: string): Promise<Arriving> {
   return {
     files, goal: goal?.state, plannedSteps, permissionMode, inputs: inputsOf(content), team: content.team,
     results: new Set(content.results?.map(({ name }) => name)), folder: await folderOf(op, id, content),
+    pictures: await picturesHere(op.line.serverId, id, content.imageEdits ?? []),
     notice: getI18n().cloudRun.movedToDevice, goOn: rows => goOnHere(id, requestIdOf(op), content.package, rows),
   };
 }
@@ -262,6 +266,22 @@ async function fetchResults(op: Operation, round: OperationRound, id: string, { 
   return true;
 }
 
+/** Fetches the pictures of the image edits that can be carried out here. False when the move is over there. */
+async function fetchPictures(op: Operation, round: OperationRound, id: string, { imageEdits = [] }: KeptPackage): Promise<boolean> {
+  const here = await picturesHere(op.line.serverId, id, imageEdits);
+  for (const { messageId, attachments } of imageEdits) {
+    if (Object.keys(here.get(messageId)!).length === attachments.length) continue;
+    const fetched = await readNext(() => keepMessageFiles(op.line, { conversationId: op.subject, messageId, attachments }, id).then(() => true, (error: unknown) => {
+      if (error instanceof CloudRpcError && error.code === RpcErrorCode.notFound) return false;
+      throw error;
+    }));
+    if (fetched) continue;
+    if (await concludeWhenOver(op, round)) return false;
+    throw new Error('The server does not have the pictures of an image edit');
+  }
+  return true;
+}
+
 /** The moves this computer took back because it could not write what arrived. */
 const unwritten = new Set<string>();
 
@@ -271,7 +291,7 @@ async function writeHere(op: Operation, round: OperationRound): Promise<true> {
   try {
     const content = await packageOf(op);
     await checkPackage(op, id, content);
-    if (!await fetchResults(op, round, id, content)) return true;
+    if (!await fetchResults(op, round, id, content) || !await fetchPictures(op, round, id, content)) return true;
     written = await writeChanges(op, round, id, content);
   } catch (error) {
     if (error instanceof TryAgain || error instanceof RoundEnded) throw error;
@@ -390,7 +410,7 @@ async function writeConversation(op: Operation, id: string, now: ConversationNow
     const meta = zEntry(files['index.json'], op.subject);
     const teamId = team === undefined ? packagedTeamId(files['index.json'], op.subject) : team ? await addServedTeam(team) : undefined;
     await copyRefreshEnded(id);
-    await installFiles(id, placeResults(files, {
+    await installFiles(id, placeResults(placeImageEdits(files, arriving.pictures), {
       conversationId: op.subject, directory: createConversationPaths(await appDataDir()).resultsDir(id), held: arriving.results,
     }));
     const old = (await loadIndex()).entries[id];
@@ -640,7 +660,7 @@ const arrivingTaken = ({ records, positions }: Taken) => async (op: Operation, i
       positions: positions.map(({ messageId, position, seenFact }) => ({ messageId, state: 'waiting', position, ...(seenFact && { seenFact }) })),
     },
     team: await arrivingTeam({ call }, packagedTeamId(files['index.json'], op.subject)),
-    results: new Set(names.filter((_name, index) => held[index])), folder: old?.workspacePath, notice: getI18n().cloudRun.takenToDevice,
+    results: new Set(names.filter((_name, index) => held[index])), pictures: new Map(), folder: old?.workspacePath, notice: getI18n().cloudRun.takenToDevice,
   };
 };
 

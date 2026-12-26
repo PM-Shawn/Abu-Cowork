@@ -21,7 +21,7 @@ import { normalizeObjective } from '@/core/goal/goalTransitions';
 import { readConversationGoal } from './goals';
 import { readImageEdit, recordImageEdit } from './imageEdits';
 import { moveStageOf, requireNotMoving, unfinishedMove } from './moves';
-import { queuedInputsFor, queuePositions, runInputId } from './queue';
+import { handedInputsFor, queuedInputsFor, queuePositions, runInputId } from './queue';
 import { currentWait } from './waits';
 import { requireTeam, teamLabel } from './teams';
 import { readTurnResult } from './turnResult';
@@ -444,10 +444,12 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
       };
       return rows.map((row) => {
         const queuedInputs = row.location === 'cloud' ? queuedInputsFor(store, row.id) : [];
+        const handedInputs = handedInputsFor(store, row.id, deviceId);
         const goal = row.location === 'cloud' ? readConversationGoal(store, row.id) : null;
         return {
           id: row.id,
           ...(queuedInputs.length && { queuedInputs }),
+          ...(handedInputs.length && { handedInputs }),
           title: row.title,
           ...(row.location_revision !== null && { locationRevision: Number(row.location_revision) }),
           location: row.location,

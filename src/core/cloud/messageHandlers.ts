@@ -10,6 +10,7 @@ import { discardCloudImageEdit } from '@/core/media/mediaJobs';
 import { format, getI18n } from '@/i18n';
 import { useCloudTaskStore, type CloudGoal, type CloudMessage } from '@/stores/cloudTaskStore';
 import { useToastStore } from '@/stores/toastStore';
+import type { ImageEditRequest } from '@/types/media';
 import { CloudRpcError } from './client';
 import { cloudSendFailureReason, sendFailure } from './cloudTaskRuntime';
 import { cloudConnection } from './connection';
@@ -64,7 +65,7 @@ export function keptAs({ outcome }: OperationEnd): Following | undefined {
 async function received(op: Operation, end: OperationEnd): Promise<Following | undefined> {
   const kept = keptAs(end);
   const { conversationId, imageEdit } = op.local!;
-  if (!kept && imageEdit) await discardCloudImageEdit(conversationId, String(imageEdit.id));
+  if (!kept && imageEdit) await discardCloudImageEdit(conversationId, imageEdit as unknown as ImageEditRequest);
   return kept;
 }
 

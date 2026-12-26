@@ -343,9 +343,11 @@ function pendingActions(db, decode, keepOffer) {
     const digest = digestOf(item.text, attachments);
     if (previous && previous.digest !== digest) throw new Error('recordMismatch');
     const uncertain = item.mayHaveRun || previous?.fact === 'mayHaveRun';
+    const imageEdit = previous?.body?.imageEdit ?? item.imageEdit;
     const record = inputRecord.parse({
       messageId: item.id, conversationId: p.conversationId, source: 'user', hidden: false,
-      origin: previous?.origin ?? item.origin ?? [], digest, body: { content: item.text, timestamp: item.timestamp }, attachments,
+      origin: previous?.origin ?? item.origin ?? [], digest, attachments,
+      body: { content: item.text, timestamp: item.timestamp, ...(imageEdit && { imageEdit }) },
       fact: uncertain ? 'mayHaveRun' : 'never', ...(uncertain && { ranIn: previous?.ranIn ?? p.conversationId }),
     });
     db.prepare(`INSERT INTO local_inputs(local_conversation_id,server_id,device_id,data_epoch,conversation_id,message_id,record,files,state,handoff_id)
@@ -411,7 +413,8 @@ function pendingActions(db, decode, keepOffer) {
   function resend(p, row, messageId) {
     const { record } = read(row);
     if (find(p, messageId)) throw new Error('Duplicate local message');
-    const copy = save(p, { id: messageId, text: record.body.content, timestamp: record.body.timestamp, attachments: record.attachments, files: row.files,
+    const { content: text, timestamp, imageEdit } = record.body;
+    const copy = save(p, { id: messageId, text, timestamp, imageEdit, attachments: record.attachments, files: row.files,
       origin: [...record.origin, { conversationId: p.conversationId, messageId: p.messageId }] });
     close(row, 'ended');
     return copy;

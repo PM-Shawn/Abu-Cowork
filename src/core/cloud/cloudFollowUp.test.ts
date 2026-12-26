@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { RpcErrorCode, type InputRecord } from '@abu/protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runAgentLoopDispatched } from '@/core/agent/agentLoopRunner';
@@ -11,6 +11,7 @@ import { clearAllComposerDrafts, getComposerDraftKey, readComposerDraft, updateC
 import { useChatStore, waitForConversationPersistence } from '@/stores/chatStore';
 import { useCloudTaskStore, type CloudMessage } from '@/stores/cloudTaskStore';
 import { useToastStore } from '@/stores/toastStore';
+import { cloudImageEdit } from '@/test/cloudImageEdit';
 import { scriptedConnection, scriptedServer, type ScriptedReply } from '@/test/cloudLink';
 import { LINE, nowOf, uuid } from '@/test/cloudOperations';
 import { createMemoryConversationFs } from '@/test/conversationWriterMemoryFs';
@@ -380,6 +381,22 @@ describe('a conversation in the cloud', () => {
       await until(() => vi.mocked(runAgentLoopDispatched).mock.calls.length > 0);
       expect(runAgentLoopDispatched).toHaveBeenCalledExactlyOnceWith(localId, 'And the April ones', expect.objectContaining({ handoffMessageId: one.messageId }));
       await until(() => shown().length === 0);
+    });
+
+    it('runs an image edit here as an edit, whose picture is no file of the message', async () => {
+      script = (method, params) => (method === 'tasks.send' ? refused(RpcErrorCode.notFound) : working(method, params));
+      const picture = attached('image-edit-source.png');
+      const next = message('Make it green', { filePaths: [picture, attached()] });
+      const edit = cloudImageEdit(next.messageId, 'a'.repeat(64), { folder: dirname(picture) });
+      await during(sendFollowUp({ ...next, local: { ...next.local, imageEdit: edit as never } }));
+      const offered = await becomes('offered');
+      useCloudTaskStore.getState().unlink(localId);
+      await during(runMessageHere(offered));
+      await until(() => vi.mocked(runAgentLoopDispatched).mock.calls.length > 0);
+      const [, text, options] = vi.mocked(runAgentLoopDispatched).mock.calls[0];
+      expect(options).toMatchObject({ handoffMessageId: next.messageId, imageEditRequest: { id: next.messageId, messageId: next.messageId } });
+      expect(text).toContain('table.txt');
+      expect(text).not.toContain('image-edit-source.png');
     });
 
     it('deletes an offer on a press, and one whose conversation is gone by itself', async () => {

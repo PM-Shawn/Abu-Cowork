@@ -1234,12 +1234,15 @@ export class RunService {
       holdAfter(this.store, id, 'stop');
       appendEvent(this.store, id, 'device.removed', { deviceId });
       if (this.store.db.prepare("SELECT 1 FROM conversations WHERE id=? AND location='cloud'").get(id)) this.inputsChanged(id);
-      else {
-        // The other computers read the list again, which says that nobody writes the conversation now.
-        const mirror = this.store.db.prepare('SELECT received_lines FROM conversation_mirrors WHERE conversation_id=? AND device_id=?').get(id, deviceId);
-        this.options.events().publishEvent('conversation.mirrorChanged', id, { conversationId: id, receivedLines: Number(mirror?.received_lines ?? 0) });
-      }
+      // The list says that nobody writes the conversation now.
+      else this.listChanged(id, deviceId);
     });
+  }
+
+  /** What the list says of a conversation on the computer `deviceId` changed: the computers read it again. */
+  listChanged(id: string, deviceId: string): void {
+    const mirror = this.store.db.prepare('SELECT received_lines FROM conversation_mirrors WHERE conversation_id=? AND device_id=?').get(id, deviceId);
+    this.options.events().publishEvent('conversation.mirrorChanged', id, { conversationId: id, receivedLines: Number(mirror?.received_lines ?? 0) });
   }
 
   private startNextInput(id: string): boolean {

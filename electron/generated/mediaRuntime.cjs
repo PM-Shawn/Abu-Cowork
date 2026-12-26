@@ -48539,10 +48539,6 @@ function date4(params) {
   return _coercedDate(ZodDate, params);
 }
 
-// src/core/cloud/workspacePaths.ts
-var CLOUD_ATTACHMENT_DIR = ".abu-attachments";
-var CLOUD_WORKSPACE = "/workspace";
-
 // src/types/media.ts
 var identifier = external_exports.string().min(1).max(512);
 var digest = external_exports.string().regex(/^[a-f0-9]{64}$/);
@@ -48640,10 +48636,7 @@ function imageEditFileName(kind) {
   return `image-edit-${kind}.png`;
 }
 function isCloudImageEdit(request) {
-  return request.attachmentRefs.every(({ kind, fileRef }) => {
-    const path = fileRef.originalPath.replace(/\\/g, "/");
-    return path.startsWith(`${CLOUD_WORKSPACE}/${CLOUD_ATTACHMENT_DIR}/`) || path.endsWith(`/${request.id}/${imageEditFileName(kind)}`);
-  });
+  return request.id === request.messageId;
 }
 var imageEditSubmissionSchema = external_exports.object({
   id: identifier,
@@ -52950,6 +52943,10 @@ var zhCN = {
     stoppingTask: "正在停止…",
     resendStop: "再次发送停止",
     mayHaveRun: "这条可能已经执行过，结果没有写进对话。",
+    mayHaveRunInCloud: "这条可能已经在云端执行过，发送前可以先看看原来的云端对话。",
+    mayHaveRunElsewhere: "这条可能已经在另一份对话执行过，发送前可以先看看另一份对话。",
+    openThatConversation: "打开那个对话",
+    handedToDevice: "已经交给「{deviceName}」。",
     serverSpaceLow: "服务器剩余空间不足。",
     switchLocation: "切换运行位置",
     runRetrying: "模型响应慢，正在重试…",
@@ -53021,6 +53018,8 @@ var zhCN = {
     runHereAnyway: "仍然在这台电脑运行",
     keepWaitingForServer: "继续等待服务器",
     failedUnexpected: "出现了意外问题，请稍后再试。",
+    requestStopped: "云端有一项操作没有完成",
+    requestStoppedIn: "「{title}」：{reason}",
     cloudFileGone: "这个文件已经不在云端文件夹里了。",
     waitingApproval: "等你确认",
     waitingLocalStep: "下一步需要这台电脑",
@@ -58134,6 +58133,10 @@ The task was blocked by permissions at the "{mode}" tier: {list}. Raise the task
     stoppingTask: "Stopping…",
     resendStop: "Send stop again",
     mayHaveRun: "This message may have run without its result being saved in the conversation.",
+    mayHaveRunInCloud: "This message may have run in the cloud. Check the original cloud conversation before you send it.",
+    mayHaveRunElsewhere: "This message may have run in another conversation. Check that conversation before you send it.",
+    openThatConversation: "Open that conversation",
+    handedToDevice: "Handed over to “{deviceName}”.",
     serverSpaceLow: "The server is running low on space.",
     switchLocation: "Change run location",
     runRetrying: "Model slow to respond — retrying…",
@@ -58205,6 +58208,8 @@ The task was blocked by permissions at the "{mode}" tier: {list}. Raise the task
     runHereAnyway: "Run on this computer anyway",
     keepWaitingForServer: "Keep waiting for the server",
     failedUnexpected: "Something unexpected went wrong. Try again later.",
+    requestStopped: "A cloud action did not finish",
+    requestStoppedIn: "“{title}”: {reason}",
     cloudFileGone: "This file is no longer in the cloud folder.",
     waitingApproval: "Waiting for your approval",
     waitingLocalStep: "Next step needs this computer",

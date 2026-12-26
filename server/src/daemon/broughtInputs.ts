@@ -2,9 +2,9 @@ import { joinRecords, RpcErrorCode, type InputRecord, type MovedInputs } from '@
 import { CLOUD_ATTACHMENT_DIR, CLOUD_WORKSPACE, messageWithAttachments } from '@/core/cloud/attachments';
 import { RetryableRpcFailure, RpcFailure } from '../link/rpcFailure';
 import type { Store } from '../store/store';
-import { imageEditOf } from './imageEdits';
+import { readImageEdit } from './imageEdits';
 import { recordOf } from './inputRecords';
-import { digestOfInput, findInput, inputText, type BroughtInput, type InputRow } from './inputs';
+import { digestOfInput, findInput, type BroughtInput } from './inputs';
 import { keepMessageFiles, leavingMessageFiles, recordMessageFiles } from './messageFiles';
 
 // The messages a conversation brings when a computer gives it to the cloud, checked against what
@@ -15,10 +15,17 @@ function invalid(message: string): RpcFailure {
 }
 
 /** What the run is told: the words and the places of the files. The pictures of an image edit belong to the edit. */
-function textOf(store: Store, record: InputRecord, earlier: InputRow | undefined): string {
-  const { conversationId, messageId, attachments } = record;
-  if (earlier?.body && imageEditOf(store, conversationId, messageId)) return inputText(earlier);
-  return messageWithAttachments(record.body?.content ?? '', attachments.map(({ name }) => `${CLOUD_WORKSPACE}/${CLOUD_ATTACHMENT_DIR}/${messageId}/${name}`));
+function textOf(record: InputRecord): string {
+  const edit = movedImageEdit(record);
+  return messageWithAttachments(record.body?.content ?? '', filesOf(record).filter(file => !edit?.files.has(file)).map(file => `${CLOUD_WORKSPACE}/${file}`));
+}
+
+const filesOf = ({ messageId, attachments }: InputRecord): string[] => attachments.map(({ name }) => `${CLOUD_ATTACHMENT_DIR}/${messageId}/${name}`);
+
+/** The image edit the message submits. One that was sent again on a computer still names the message it was made from. */
+export function movedImageEdit(record: InputRecord): ReturnType<typeof readImageEdit> | undefined {
+  const { conversationId, messageId, body } = record;
+  return body?.imageEdit && readImageEdit(conversationId, messageId, { ...body.imageEdit, id: messageId, messageId }, filesOf(record));
 }
 
 /**
@@ -38,11 +45,11 @@ export function joinMoved(store: Store, conversationId: string, { records, posit
     if (record.body && digestOfInput(record.body.content, record.attachments) !== record.digest.toLowerCase()) throw invalid(`The record is not of the message ${messageId}`);
     const earlier = findInput(store, conversationId, messageId);
     if (earlier && earlier.state !== 'handed' && earlier.state !== 'ended') throw invalid(`The message ${messageId} is here already`);
-    const joined = earlier ? joinRecords(recordOf(earlier), record) : record;
-    if (!joined) return { mismatch: recordOf(earlier!) };
+    const joined = earlier ? joinRecords(recordOf(store, earlier), record) : record;
+    if (!joined) return { mismatch: recordOf(store, earlier!) };
     if (!joined.body && joined.fact !== 'finished') throw invalid(`The message ${messageId} has no words`);
     inputs.push({
-      record: joined, text: textOf(store, joined, earlier), waits: place.state !== 'queued' || joined.fact !== 'never', position: place.position,
+      record: joined, text: textOf(joined), waits: place.state !== 'queued' || joined.fact !== 'never', position: place.position,
       ...(place.seenFact && { seenFact: place.seenFact }),
     });
   }

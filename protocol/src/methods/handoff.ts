@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { conversationNow, inputPosition, inputRecord } from '../inputs.ts';
+import { conversationNow, inputAttachment, inputPosition, inputRecord } from '../inputs.ts';
 import { movedInputs, moveStage, unfinishedMoveStage } from '../moves.ts';
 import { ack, base64, clientRequestId, id, jsonObject, jsonValue, mutation, sha256, uint } from './common.ts';
 import { fileChanges } from './files.ts';
@@ -38,6 +38,8 @@ export const handoffPayload = z.strictObject({
   ...handoffIdentity, ...z.strictObject(packageIdentity).partial().shape, package: handoffPackage, changes: fileChanges,
   /** The saved results the conversation refers to, which `handoff.pending.readResult` gives. */
   results: z.array(savedResult).optional(),
+  /** The messages of the conversation whose image edit no service has been sent. `inputs.attachments.get` gives their pictures. */
+  imageEdits: z.array(z.strictObject({ messageId: id, attachments: z.array(inputAttachment) })).optional(),
 });
 export const localStepIdentity = { toolUseId: id, argsSha256: sha256 };
 export const localStepFields = {

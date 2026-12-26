@@ -124,7 +124,7 @@ export const localTask = z.strictObject({
 });
 export type LocalTask = z.infer<typeof localTask>;
 /** The kinds that bring a message of the person. */
-const MESSAGE_KINDS: readonly string[] = ['createTask', 'followUp', 'setGoal'];
+export const MESSAGE_KINDS: readonly string[] = ['createTask', 'followUp', 'setGoal'];
 
 /**
  * A message the cloud does not run: it waits here until the person decides about it. With
@@ -326,7 +326,7 @@ export function onlyByRecord(method: string, params: Record<string, unknown>): b
     case 'goals.set': return params.record !== undefined;
     case 'tasks.stop': return params.seen !== undefined;
     case 'goals.pause': return params.expectNow !== undefined;
-    default: return ['goals.resume', 'tasks.continue', 'tasks.retryNow', 'inputs.decide', 'inputs.revoke'].includes(method);
+    default: return GOVERNED_METHODS.has(method);
   }
 }
 

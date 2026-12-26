@@ -149,7 +149,7 @@ async function askForTask(op: Operation, round: OperationRound): Promise<true> {
 
 /** The steps of a record that brings a message: `sendFiles` as long as some are missing on the server, then `ask`. */
 export const messageStep = ({ sendFiles, ask }: Record<'sendFiles' | 'ask', (op: Operation, round: OperationRound) => Promise<true>>): OperationHandler['step'] => async (op, round) => {
-  if (op.state === 'blocked' || round.stopOf(op.opId) !== undefined) return false;
+  if (op.state === 'blocked') return false;
   try {
     if (!op.upload || op.upload.done) return await ask(op, round);
     // The server drops the files sent before first. The end of that record goes on with this one.

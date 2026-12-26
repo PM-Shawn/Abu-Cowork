@@ -19753,10 +19753,6 @@ function date4(params) {
   return _coercedDate(ZodDate, params);
 }
 
-// src/core/cloud/workspacePaths.ts
-var CLOUD_ATTACHMENT_DIR = ".abu-attachments";
-var CLOUD_WORKSPACE = "/workspace";
-
 // src/types/media.ts
 var identifier = external_exports.string().min(1).max(512);
 var digest = external_exports.string().regex(/^[a-f0-9]{64}$/);
@@ -19850,14 +19846,8 @@ var imageEditRequestSchema = external_exports.object({
     context.addIssue({ code: "custom", message: "A masked edit carries markup in its reference image" });
   }
 });
-function imageEditFileName(kind) {
-  return `image-edit-${kind}.png`;
-}
 function isCloudImageEdit(request) {
-  return request.attachmentRefs.every(({ kind, fileRef }) => {
-    const path = fileRef.originalPath.replace(/\\/g, "/");
-    return path.startsWith(`${CLOUD_WORKSPACE}/${CLOUD_ATTACHMENT_DIR}/`) || path.endsWith(`/${request.id}/${imageEditFileName(kind)}`);
-  });
+  return request.id === request.messageId;
 }
 var imageEditSubmissionSchema = external_exports.object({
   id: identifier,

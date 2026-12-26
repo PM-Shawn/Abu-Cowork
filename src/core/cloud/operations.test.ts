@@ -149,8 +149,10 @@ describe('a new record', () => {
   it('leaves to records every request that starts, stops or withdraws work', () => {
     for (const kind of KINDS) {
       const { method, params } = newOperation(kind, 1);
-      const governed = ['createTask', 'followUp', 'setGoal', 'pause', 'continue', 'retryNow', 'decideInput', 'stopTask', 'revoke'].includes(kind);
-      expect(onlyByRecord(method, params), kind).toBe(governed);
+      expect(onlyByRecord(method, params), kind).toBe(kind !== 'releaseUpload');
+    }
+    for (const method of ['handoff.toCloud.revoke', 'handoff.toDevice.revoke', 'handoff.toDevice.complete']) {
+      expect(onlyByRecord(method, { clientRequestId: uuid(1) }), method).toBe(true);
     }
     // The earlier forms of these requests are not kept in records.
     for (const method of ['tasks.create', 'tasks.send', 'tasks.stop', 'goals.set', 'goals.pause']) {

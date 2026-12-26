@@ -5,7 +5,7 @@ const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
 const { projectLedger } = require('./generated/ledgerReader.cjs');
-const { createConversationPaths, collectPresentedFiles, mediaFileRefSchema, mediaMimeType, foldLog } = require('./generated/mediaRuntime.cjs');
+const { createConversationPaths, collectPresentedFiles, isCloudImageEdit, mediaFileRefSchema, mediaMimeType, foldLog } = require('./generated/mediaRuntime.cjs');
 const { createMediaProtocol } = require('./mediaProtocol.cjs');
 const { createMediaCaptureStore, readControlledImage } = require('./mediaCaptureStore.cjs');
 const { createImageEditHost } = require('./imageEditHost.cjs');
@@ -283,9 +283,20 @@ function createMediaHost({ dataRoot, getConversation, onChange, assertCapacity =
       if (action === 'discard-cloud-edit') {
         return fs.promises.rm(cloudEditDirectory(request.conversationId, request.requestId), { recursive: true, force: true });
       }
+      if (action === 'adopt-cloud-edit') {
+        const { conversationId, messageId, backend } = request;
+        const message = messages(conversationId).find(item => item.id === messageId && item.role === 'user' && !item.inheritedFromBranch);
+        if (!message?.imageEditRequest || !isCloudImageEdit(message.imageEditRequest)) throw new Error('The message submits no image edit of a cloud task');
+        const outputs = fs.realpathSync(paths.outputsDir(conversationId));
+        // An edit from the server names the conversation by its id there.
+        return edits.adoptCloud({ ...message.imageEditRequest, conversationId }, backend, ({ originalPath }) => readControlledImage(originalPath, outputs));
+      }
       if (action === 'discard-prepared-edit') return discardPrepared(request.conversationId, request.requestId);
-      if (action === 'get-edit') return edits.jobs.get(request.conversationId, request.requestId);
-      if (action === 'detach-edit') return edits.jobs.detach(request.conversationId, request.requestId);
+      // Another computer carried out an edit that has no job here.
+      if (action === 'get-edit') return edits.jobs.find(request.conversationId, request.requestId) ?? null;
+      if (action === 'detach-edit') {
+        return edits.jobs.find(request.conversationId, request.requestId) ? edits.jobs.detach(request.conversationId, request.requestId) : null;
+      }
       if (action === 'retry-save') return edits.retrySave(request.conversationId, request.requestId);
       if (action === 'execute-edit') {
         if (messages(request.conversationId).some(message => message.inheritedFromBranch && message.imageEditRequest?.id === request.requestId)) {

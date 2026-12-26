@@ -25,12 +25,14 @@ import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { useDiscoveryStore } from '@/stores/discoveryStore';
 import { useTeamStore, type Team } from '@/stores/teamStore';
 import { useToastStore } from '@/stores/toastStore';
+import { cloudImageEdit } from '@/test/cloudImageEdit';
 import { expert, hireExperts } from '@/test/teamExperts';
 import { createMemoryConversationFs } from '@/test/conversationWriterMemoryFs';
 import { scriptedConnection } from '@/test/cloudLink';
 import { operationDesk } from '@/test/operationDesk';
 import type { Message } from '@/types';
 import { registerCoreMethods } from '../../../server/src/link/coreMethods';
+import { imageEditOf, recordImageEdit } from '../../../server/src/daemon/imageEdits';
 import { addInput, findInput } from '../../../server/src/daemon/inputs';
 import { conversationDirectory } from '../../../server/src/daemon/runState';
 import { ID, openConversation } from '../../../server/src/daemon/testing/conversationFixture';
@@ -355,6 +357,36 @@ describe('a conversation of this computer that moves to the cloud', { timeout: 6
     expect(waitsOnServer()).toEqual([{ id: next, state: 'waiting' }]);
     expect(JSON.parse(String(onServer(next)!.body))).toMatchObject({ content: 'Read the table' });
     expect(readFileSync(join(workspace(), '.abu-attachments', next, 'table.txt'), 'utf8')).toBe('a,b');
+  });
+
+  it('carries an image edit that came from the cloud back there, as one the server has not sent', async () => {
+    const next = randomUUID();
+    const folder = join(workspaceDirectory(cloud.store.dataDir, 'empty', ID), '.abu-attachments', next);
+    mkdirSync(folder, { recursive: true });
+    writeFileSync(join(folder, 'image-edit-source.png'), 'png');
+    cloud.store.db.prepare("UPDATE conversations SET location = 'cloud', device_id = NULL WHERE id = ?").run(ID);
+    writeFileSync(join(conversationDirectory(cloud.store.dataDir, ID), 'messages.jsonl'), `${JSON.stringify(FIRST)}\n`);
+    addInput(cloud.store, ID, {
+      messageId: next, source: 'user', hidden: false, content: 'Make it green', timestamp: 1,
+      attachments: [{ name: 'image-edit-source.png', size: 3, sha256: sha256('png') }],
+      broughtBy: { deviceId: line.deviceId, requestId: randomUUID(), kind: 'send' },
+    });
+    recordImageEdit(cloud.store, cloudImageEdit(next, sha256('png'), { conversationId: ID }));
+    cloud.store.db.prepare("INSERT OR IGNORE INTO conversation_heads(conversation_id, seq) VALUES(?, 0)").run(ID);
+    cloud.store.db.prepare("UPDATE conversation_heads SET hold = 'user' WHERE conversation_id = ?").run(ID);
+    useChatStore.setState({ conversationIndex: { [ID]: { ...entry(), readOnly: true } } });
+    useHandoffStore.setState({ conversations: { [ID]: 'cloud' } });
+    await moveBackToThisComputer(ID);
+    await settled('device');
+    await vi.waitFor(() => expect(queue()).toMatchObject([{ id: next, imageEditRequest: { id: next } }]));
+    expect(queue()[0].missingFiles).toBeUndefined();
+
+    await moveToCloud(ID);
+    await settled('cloud');
+    expect(waitsOnServer()).toEqual([{ id: next, state: 'waiting' }]);
+    expect(imageEditOf(cloud.store, ID, next)).toEqual(cloudImageEdit(next, sha256('png'), { conversationId: ID }));
+    expect(cloud.store.db.prepare('SELECT request_id AS id, state FROM image_edits').all()).toEqual([{ id: next, state: 'submitted' }]);
+    expect(readFileSync(join(workspace(), '.abu-attachments', next, 'image-edit-source.png'), 'utf8')).toBe('png');
   });
 
   describe('after the application quit', () => {

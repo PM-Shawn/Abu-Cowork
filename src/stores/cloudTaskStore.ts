@@ -47,6 +47,7 @@ export interface CloudConversationState {
   /** The message of the run that waits its turn, runs or waits for the person. */
   activeInputId?: string;
   queuedInputs?: ListedConversations[number]['queuedInputs'];
+  handedInputs?: ListedConversations[number]['handedInputs'];
   id: string;
   runId?: string;
   title: string;

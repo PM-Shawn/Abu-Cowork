@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { id, name, sha256, timestamp, uint } from './methods/common.ts';
+import { id, jsonObject, name, sha256, timestamp, uint } from './methods/common.ts';
 import { filePath } from './methods/files.ts';
 
 /** Whether an input may have run. It only moves forward. */
@@ -45,7 +45,8 @@ export const inputRecord = z.strictObject({
   goalId: id.optional(),
   /** SHA-256 of `inputDigestSource`. */
   digest: sha256,
-  body: z.strictObject({ content: z.string(), timestamp }).optional(),
+  /** `imageEdit`: the image edit the message submits, whose pictures are among its attachments. */
+  body: z.strictObject({ content: z.string(), timestamp, imageEdit: jsonObject.optional() }).optional(),
   attachments: z.array(inputAttachment),
   fact: inputFact,
   ranIn: id.optional(),

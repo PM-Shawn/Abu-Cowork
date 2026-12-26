@@ -49,8 +49,7 @@ import { collectPresentedFiles } from '@/utils/presentedFiles';
 import { isVideoFile } from '@/core/media/mediaTypes';
 import VideoPreview from '@/components/preview/VideoPreview';
 import { ImageEditStatus } from './ImageEditStatus';
-import { localImageEdit } from '@/core/media/mediaJobs';
-import { isCloudImageEdit } from '@/types/media';
+import { localImageEdit, useMediaJobStore } from '@/core/media/mediaJobs';
 import { collectTurnFilePaths, resolveFileMention } from '@/utils/turnFileMentions';
 import { usePresentFilesOnDisk } from '@/hooks/usePresentFilesOnDisk';
 import { parseSearchResults, stripSourcesBlock, parseSourcesFromText } from '@/utils/searchParser';
@@ -588,6 +587,8 @@ export default function MessageGroup({ conversationId, messages, failure, readOn
   // never taken for the request (a goal round's group starts with a step).
   const userMsg = messages[0]?.role === 'user' ? messages[0] : undefined;
   const assistantMsgs = messages.filter((m) => m.role === 'assistant');
+  const imageEditId = userMsg && localImageEdit(userMsg)?.id;
+  const hasImageJob = useMediaJobStore((s) => imageEditId !== undefined && s.records[imageEditId] !== undefined);
   const activeConv = useActiveConversation();
   const writable = useCanRedoConversation(conversationId);
   const activeConversationId = activeConv?.id ?? null;
@@ -1354,7 +1355,7 @@ export default function MessageGroup({ conversationId, messages, failure, readOn
       {userMsg && <MessageErrorBoundary><MessageBubble message={userMsg} readOnly={readOnly} cloudRunning={cloudRunning} failure={failure} /></MessageErrorBoundary>}
 
       {/* Multiple assistant messages grouped with single avatar */}
-      {(assistantMsgs.length > 0 || isStopped || (userMsg?.imageEditRequest && !isCloudImageEdit(userMsg.imageEditRequest))) && (
+      {(assistantMsgs.length > 0 || isStopped || hasImageJob) && (
         <div className="flex gap-3 w-full overflow-hidden group">
           {/* ABU Avatar - only shown once for the group (the leader's in a team conversation) */}
           <AssistantRowAvatar avatar={teamLeader ? <AgentAvatar agent={teamLeader.leader} size="md" round /> : undefined} name={teamLeader?.leaderName} />

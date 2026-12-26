@@ -63,6 +63,36 @@ export function savedResultNames(records: ConversationRecords, conversationId: s
 }
 
 /**
+ * The records with `change` made to their messages, which says whether it changed one. Lines of
+ * the ledger that do not match `mayHold` are left as they are.
+ */
+export function changeMessages<Records extends ConversationRecords>(
+  records: Records, mayHold: RegExp, change: (message: Partial<Message>) => boolean,
+): Records {
+  // The marks of the snapshot are lengths of the ledger, which move with the lines before them.
+  const moved: { end: number; by: number }[] = [];
+  let end = 0;
+  const lines = records['messages.jsonl'].split('\n').map((line) => {
+    end += line.length + 1;
+    if (!mayHold.test(line)) return line;
+    const message = JSON.parse(line) as Partial<Message>;
+    if (!change(message)) return line;
+    const changed = JSON.stringify(message);
+    moved.push({ end, by: changed.length - line.length });
+    return changed;
+  });
+  const shifted = (mark: number): number => moved.reduce((sum, { end: at, by }) => (at <= mark ? sum + by : sum), mark);
+
+  const snapshot = structuredClone(records['stream-snapshot.json']) as (Record<string, unknown> & { ledgerBytes?: number; entries?: StreamSnapshotEntry[] }) | null;
+  if (snapshot) {
+    snapshotMessages(snapshot).forEach(change);
+    if (snapshot.ledgerBytes !== undefined) snapshot.ledgerBytes = shifted(snapshot.ledgerBytes);
+    for (const entry of snapshot.entries ?? []) if (entry.stamp !== undefined) entry.stamp = shifted(entry.stamp);
+  }
+  return { ...records, 'messages.jsonl': lines.join('\n'), 'stream-snapshot.json': snapshot };
+}
+
+/**
  * The records with every saved result named by its place in `directory`. One that is not among
  * `held` has no file there, and the text says that it is unavailable.
  */
@@ -70,7 +100,7 @@ export function placeResults<Records extends ConversationRecords>(
   records: Records, { conversationId, directory, held }: { conversationId: string; directory: string; held: ReadonlySet<string> },
 ): Records {
   const root = directory.replace(/\\/g, '/').replace(/\/$/, '');
-  const place = (message: Partial<Message>): boolean => {
+  return changeMessages(records, MAY_NAME_RESULT, (message) => {
     const holders = holdersIn(message, conversationId);
     for (const { text, ref, write } of holders) {
       const name = nameOf(ref);
@@ -79,27 +109,5 @@ export function placeResults<Records extends ConversationRecords>(
         { relPath: ref.relPath, ...(missing && { missing }) });
     }
     return holders.length > 0;
-  };
-
-  // The marks of the snapshot are lengths of the ledger, which move with the lines before them.
-  const moved: { end: number; by: number }[] = [];
-  let end = 0;
-  const lines = records['messages.jsonl'].split('\n').map((line) => {
-    end += line.length + 1;
-    if (!MAY_NAME_RESULT.test(line)) return line;
-    const message = JSON.parse(line) as Partial<Message>;
-    if (!place(message)) return line;
-    const placed = JSON.stringify(message);
-    moved.push({ end, by: placed.length - line.length });
-    return placed;
   });
-  const shifted = (mark: number): number => moved.reduce((sum, change) => (change.end <= mark ? sum + change.by : sum), mark);
-
-  const snapshot = structuredClone(records['stream-snapshot.json']) as (Record<string, unknown> & { ledgerBytes?: number; entries?: StreamSnapshotEntry[] }) | null;
-  if (snapshot) {
-    snapshotMessages(snapshot).forEach(place);
-    if (snapshot.ledgerBytes !== undefined) snapshot.ledgerBytes = shifted(snapshot.ledgerBytes);
-    for (const entry of snapshot.entries ?? []) if (entry.stamp !== undefined) entry.stamp = shifted(entry.stamp);
-  }
-  return { ...records, 'messages.jsonl': lines.join('\n'), 'stream-snapshot.json': snapshot };
 }

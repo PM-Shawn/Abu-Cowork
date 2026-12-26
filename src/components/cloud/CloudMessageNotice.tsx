@@ -10,11 +10,12 @@ import { dropMessage, retryMessage, returnMessage } from '@/core/cloud/cloudFoll
 import { cloudSendFailureReason, formatCloudBytes } from '@/core/cloud/cloudTaskRuntime';
 import { editOffer } from '@/core/cloud/messageEdits';
 import type { CloudMessage } from '@/stores/cloudTaskStore';
+import MayHaveRun from './MayHaveRun';
 import { ranBefore, sendAgainQuestion } from './sendAgain';
 
-/** What the person reads under the message, and whether it goes on by itself. */
-function shown(t: TranslationDict, { state, busy, failure, space, task, aside }: CloudMessage): { text: string; goesOn: boolean } {
-  if (state === 'offered') return { text: ranBefore(task) ? t.cloud.mayHaveRun : aside ? t.cloud.messageUnsent : t.cloud.messageNotRun, goesOn: true };
+/** What the person reads under a message that has not run, and whether it goes on by itself. */
+function shown(t: TranslationDict, { state, busy, failure, space, aside }: CloudMessage): { text: string; goesOn: boolean } {
+  if (state === 'offered') return { text: aside ? t.cloud.messageUnsent : t.cloud.messageNotRun, goesOn: true };
   if (state === 'returning') return { text: failure?.kind === 'unconfirmed' ? t.cloud.messageReturnUnconfirmed : t.cloud.messageReturning, goesOn: true };
   if (space) return { text: format(t.cloud.attachmentsNotEnoughSpace, { needed: formatCloudBytes(space.neededBytes), free: formatCloudBytes(space.freeBytes) }), goesOn: false };
   if (failure?.kind === 'waiting') return { text: failure.asked ? t.cloud.messageCheckedOnceConnected : t.cloud.messageSendsOnceConnected, goesOn: true };
@@ -55,7 +56,7 @@ export default function CloudMessageNotice({ conversationId, message, onSend }: 
     return <p role="status" className="text-ui-sm text-label-tertiary" data-testid="cloud-message-notice">{text}</p>;
   }
   const send = async () => {
-    if (ranBefore(task) && !await confirm(sendAgainQuestion(t, task.text))) return;
+    if (ranBefore(task) && !await confirm(sendAgainQuestion(t, task.text, conversationId, task.record?.ranIn))) return;
     await onSend!();
   };
   const buttons = (
@@ -80,7 +81,7 @@ export default function CloudMessageNotice({ conversationId, message, onSend }: 
   return (
     <div className="max-w-2xl" data-testid="cloud-message-notice">
       <InlineMessage tone={goesOn ? 'info' : 'danger'} action={buttons}>
-        <p className="wrap-anywhere">{text}</p>
+        <p className="wrap-anywhere">{offered && ranBefore(task) ? <MayHaveRun conversationId={conversationId} ranIn={task.record?.ranIn} /> : text}</p>
       </InlineMessage>
     </div>
   );

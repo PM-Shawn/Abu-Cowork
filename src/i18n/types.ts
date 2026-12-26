@@ -4952,6 +4952,10 @@ export interface TranslationDict {
     stoppingTask: string;
     resendStop: string;
     mayHaveRun: string;
+    mayHaveRunInCloud: string;
+    mayHaveRunElsewhere: string;
+    openThatConversation: string;
+    handedToDevice: string;
     serverSpaceLow: string;
     switchLocation: string;
     runRetrying: string;
@@ -5027,6 +5031,8 @@ export interface TranslationDict {
     runHereAnyway: string;
     keepWaitingForServer: string;
     failedUnexpected: string;
+    requestStopped: string;
+    requestStoppedIn: string;
     cloudFileGone: string;
     waitingApproval: string;
     waitingLocalStep: string;

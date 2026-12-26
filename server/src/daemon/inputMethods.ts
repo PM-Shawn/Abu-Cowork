@@ -73,11 +73,11 @@ export function registerInputMethods(router: MethodRouter, store: Store, get: ()
     if (!row || row.hidden) return new Conclusion({ outcome: 'refused' });
     if (row.fact !== seenFact) {
       throw new UnrecordedAnswer(() => ({
-        outcome: 'factChanged', record: recordOf(findInput(store, conversationId, messageId)!), replayed: false, now: conversationNow(store, deviceId, conversationId),
+        outcome: 'factChanged', record: recordOf(store, findInput(store, conversationId, messageId)!), replayed: false, now: conversationNow(store, deviceId, conversationId),
       }));
     }
     const action = decision === 'send' && seenFact !== 'never' ? 'resend' : decision;
-    if (!actionsFor(recordOf(row), { at: 'cloud', state: row.state, stopping: isStopping(store, row), canSend: true }).includes(action)) {
+    if (!actionsFor(recordOf(store, row),{ at: 'cloud', state: row.state, stopping: isStopping(store, row), canSend: true }).includes(action)) {
       return new Conclusion({ outcome: 'refused', messageId });
     }
     if (decision === 'send' && unfinishedMove(store, conversationId)?.state === 'preparing') {
@@ -134,7 +134,7 @@ export function registerInputMethods(router: MethodRouter, store: Store, get: ()
     const received = [...new Set([...known.keys(), ...ended])].map(messageId => ({ row: handed(messageId), record: known.get(messageId) }));
     const joined = received.flatMap(({ row, record }) => {
       if (!row) return [];
-      const facts = record ? joinRecords(recordOf(row), record) : recordOf(row);
+      const facts = record ? joinRecords(recordOf(store, row), record) : recordOf(store, row);
       return facts ? [{ row, facts }] : [];
     });
     if (received.some(({ row }) => !row)) return refused('notHanded');
@@ -143,6 +143,8 @@ export function registerInputMethods(router: MethodRouter, store: Store, get: ()
     const deleted = isDeleted(store, conversationId);
     for (const { row, facts } of joined) receiveInput(store, row, facts, deleted || ended.has(row.message_id));
     store.db.prepare('UPDATE conversations SET content_revision = content_revision + 1 WHERE id = ?').run(conversationId);
+    // The other computers showed these messages as on their way.
+    if (!deleted && joined.some(({ row }) => row.received_at === null)) runs().listChanged(conversationId, deviceId);
     return { accepted: true, now: conversationNow(store, deviceId, conversationId) };
   }));
 

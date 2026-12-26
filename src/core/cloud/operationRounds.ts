@@ -146,14 +146,15 @@ export class OperationRound {
   }
 
   /** The record goes no further in this round: `reason` is what the person is shown. */
-  stop(op: Operation, reason: unknown): void {
-    this.stops.set(op.opId, reason);
+  stop({ opId }: Pick<Operation, 'opId'>, reason: unknown): void {
+    this.stops.set(opId, reason);
     operationsChanged();
   }
 
   /** The person has the record tried again. */
   async retry(opId: string): Promise<void> {
     this.stops.delete(opId);
+    operationsChanged();
     await this.refresh();
   }
 
@@ -214,7 +215,11 @@ export class OperationRound {
   }
 
   /** The person asks for the request again that has no answer yet: it goes out at once, under its own id. */
-  resend(subject: string): void {
+  resend(subject: string, opId: string): void {
+    if (this.stops.has(opId)) {
+      void this.retry(opId);
+      return;
+    }
     const loop = this.loops.get(subject);
     if (!loop) return;
     loop.overtaken = true;
@@ -240,7 +245,11 @@ export class OperationRound {
           wait = RETRY_MS;
         } catch (error) {
           if (error instanceof RoundEnded) return;
-          if (!(error instanceof TryAgain)) throw error;
+          if (!(error instanceof TryAgain)) {
+            // An error of the program or of the server: the person is told, and has the record tried again.
+            if (loop.current !== undefined) this.stop({ opId: loop.current }, error);
+            throw error;
+          }
           if (loop.overtaken) {
             wait = RETRY_MS;
             continue;
@@ -259,7 +268,7 @@ export class OperationRound {
     const all = await this.host<Operation[]>('operations.list');
     const op = nextOperation(all, subject);
     loop.current = op?.opId;
-    if (!op || !sameLine(op.line, this.line)) return false;
+    if (!op || !sameLine(op.line, this.line) || this.stops.has(op.opId)) return false;
     if (!await this.host<boolean>('operations.lease', { opId: op.opId })) return false;
     const handler = this.handlers[op.kind];
     if (!handler) throw new Error(`Nothing works on a record of ${op.kind}`);

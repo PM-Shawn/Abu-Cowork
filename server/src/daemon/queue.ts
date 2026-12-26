@@ -1,7 +1,7 @@
 import { getSetting } from '../store/settings';
 import type { Store } from '../store/store';
 import type { RunRow } from './runs';
-import { holdOf, inputBody, inputOfRun, inputText, isPending, openInputs } from './inputs';
+import { holdOf, inputBody, inputOfRun, inputText, isPending, openInputs, undeliveredInputs } from './inputs';
 
 /** The person's messages that wait, as the computers show them. */
 export function queuedInputsFor(store: Store, id: string) {
@@ -14,6 +14,15 @@ export function queuedInputsFor(store: Store, id: string) {
     ...((held || row.state === 'waiting') && { paused: true as const }), ...(row.fact === 'mayHaveRun' && { mayHaveRun: true as const }),
     ...(row.steer_run_id !== null && row.steer_run_id === active?.id ? { delivery: 'steer' as const } : {}),
   }));
+}
+
+/** The person's messages that another computer than `deviceId` was given and has not confirmed. */
+export function handedInputsFor(store: Store, id: string, deviceId: string | undefined) {
+  const nameOf = store.db.prepare('SELECT name FROM devices WHERE id = ?');
+  return undeliveredInputs(store, id).filter(row => !row.hidden && row.holder !== deviceId).map(row => {
+    const device = nameOf.get(row.holder) as { name: string } | undefined;
+    return { id: row.message_id, text: inputText(row), timestamp: inputBody(row).timestamp, ...(device?.name && { deviceName: device.name }) };
+  });
 }
 
 /** The person's message a run was started for. */

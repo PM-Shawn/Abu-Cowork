@@ -7,6 +7,7 @@ import type { ConversationSnapshot } from '@abu/protocol';
 import type { CloudInputOrigin } from '@/core/agent/userInputQueue';
 import { discardCloudImageEdit } from '@/core/media/mediaJobs';
 import type { Message } from '@/types';
+import type { ImageEditRequest } from '@/types/media';
 import { invokeCloud } from './bridge';
 import { operationsChanged } from './operationRounds';
 import type { LocalOffer } from './operations';
@@ -22,7 +23,7 @@ async function show(localId: string, { conversationId, ...line }: CloudInputOrig
     const { over, offered } = await invokeCloud<{ over: LocalOffer[]; offered: boolean }>('operations.shown', {
       localConversationId: localId, line, conversationId, ...shown,
     });
-    for (const { task: { imageEdit } } of over) if (imageEdit) await discardCloudImageEdit(localId, String(imageEdit.id));
+    for (const { task: { imageEdit } } of over) if (imageEdit) await discardCloudImageEdit(localId, imageEdit as unknown as ImageEditRequest);
     if (offered) operationsChanged();
   };
   written.set(localId, end);

@@ -114,6 +114,7 @@ import ConversationLocationMenu from '@/components/cloud/ConversationLocationMen
 import ConversationLocationBadge from '@/components/cloud/ConversationLocationBadge';
 import DeletingBar from '@/components/cloud/DeletingBar';
 import HandoffWaitingBar from '@/components/cloud/HandoffWaitingBar';
+import HandedMessages from '@/components/cloud/HandedMessages';
 import TakeBackBar from '@/components/cloud/TakeBackBar';
 import CloudSendNotice from '@/components/cloud/CloudSendNotice';
 import CloudMessageNotice from '@/components/cloud/CloudMessageNotice';
@@ -1281,7 +1282,7 @@ export default function ChatView({
         ...(edited && { replaces: edited.opId }),
       }));
       if (!saved) {
-        if (edit) await discardCloudImageEdit(activeConv.id, messageId);
+        if (edit) await discardCloudImageEdit(activeConv.id, edit.request);
         return false;
       }
       onAccepted?.();
@@ -1395,7 +1396,12 @@ export default function ChatView({
   const sendOffered = async (message: CloudMessage): Promise<void> => {
     if (!activeConvIsCloud) return runMessageHere(message);
     if (!cloudId || !messageLine) return;
-    const again = { messageId: crypto.randomUUID(), local: { ...message.task, timestamp: Date.now() }, replaces: message.opId };
+    const messageId = crypto.randomUUID();
+    const { imageEdit } = message.task;
+    const again = {
+      messageId, replaces: message.opId,
+      local: { ...message.task, timestamp: Date.now(), ...(imageEdit && { imageEdit: { ...imageEdit, id: messageId, messageId } }) },
+    };
     if (message.task.goalObjective !== undefined) await sendGoalToCloud(cloudId, messageLine, again);
     else await savesMessage(() => sendFollowUp({ ...again, cloudId, line: messageLine }));
   };
@@ -1741,7 +1747,7 @@ export default function ChatView({
     if (recordedSend === failedUser.id) return <CloudSendNotice key={failedUser.id} conversationId={activeConv.id} />;
     const onItsWay = unseen.find(({ messageId }) => messageId === failedUser.id);
     if (onItsWay) {
-      const sendable = activeConvIsCloud ? !!messageLine : !onItsWay.task.imageEdit && activeConv.status !== 'running';
+      const sendable = activeConvIsCloud ? !!messageLine : activeConv.status !== 'running';
       return <CloudMessageNotice key={failedUser.id} conversationId={activeConv.id} message={onItsWay} onSend={sendable ? () => sendOffered(onItsWay) : undefined} />;
     }
     if (!activeConvIsCloud) return;
@@ -2531,6 +2537,7 @@ export default function ChatView({
           {(activeCloudGoalConversation ? activeCloudGoal : activeConv.goal) && <GoalBar key={`goal-${activeConv.id}`} conversationId={activeConv.id} />}
           {/* Staged mid-task messages — cancellable pills at the composer's
               top-right edge; they enter the transcript when the loop drains them */}
+          <HandedMessages messages={(mirror ?? cloudState)?.handedInputs} />
           {!mirror && <QueuedMessagesStrip conversationId={activeConv.id} locked={sendingToCloud || Boolean(deletion)} localReadOnly={activeConvIsCloud || activeConv.readOnly}
             cloudOrigin={cloudOrigin}
             remote={waiting}

@@ -119,15 +119,26 @@ export function imageEditFileName(kind: ImageEditAttachment['kind']): string {
 }
 
 /**
- * Whether the server carries out this edit. Its pictures are the attachments of its message: on this
- * computer in a folder named after the edit, and in the task's folder also in that of the message it
- * was sent again from.
+ * Whether the edit was made for a cloud task. It has the id of its message, and its pictures are
+ * attachments of that message. An edit this computer carries out has an id of its own.
  */
-export function isCloudImageEdit(request: Pick<ImageEditRequest, 'id' | 'attachmentRefs'>): boolean {
-  return request.attachmentRefs.every(({ kind, fileRef }) => {
-    const path = fileRef.originalPath.replace(/\\/g, '/');
-    return path.startsWith(`${CLOUD_WORKSPACE}/${CLOUD_ATTACHMENT_DIR}/`) || path.endsWith(`/${request.id}/${imageEditFileName(kind)}`);
-  });
+export function isCloudImageEdit(request: Pick<ImageEditRequest, 'id' | 'messageId'>): boolean {
+  return request.id === request.messageId;
+}
+
+/** Whether the pictures of an edit made for a cloud task are on this computer, so that it can carry the edit out. */
+export function hasPicturesHere({ attachmentRefs }: Pick<ImageEditRequest, 'attachmentRefs'>): boolean {
+  return attachmentRefs.every(({ fileRef }) => !fileRef.originalPath.startsWith(`${CLOUD_WORKSPACE}/${CLOUD_ATTACHMENT_DIR}/`));
+}
+
+/** The edit with each of its pictures at the path `files` has under its name. */
+export function placeImageEdit(request: ImageEditRequest, files: Readonly<Record<string, string>>): ImageEditRequest {
+  return {
+    ...request,
+    attachmentRefs: request.attachmentRefs.map(attachment => ({
+      ...attachment, fileRef: { ...attachment.fileRef, originalPath: files[imageEditFileName(attachment.kind)] ?? attachment.fileRef.originalPath },
+    })),
+  };
 }
 
 export type ImageAspectRatio = '1:1' | '3:4' | '4:3' | '9:16' | '16:9';

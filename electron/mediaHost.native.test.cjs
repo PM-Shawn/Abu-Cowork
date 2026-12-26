@@ -67,7 +67,7 @@ test('a cloud edit keeps its pictures in the conversation until they are discard
   assert.deepEqual(files, [path.join(f.outputs, 'cloud-edits', id, 'image-edit-source.png')]);
   assert.equal(request.id, id);
   assert.ok(fs.existsSync(captured), 'the open draft still uses its capture');
-  await assert.rejects(f.host.dispatch(f.sender, 'get-edit', { conversationId: f.conversationId, requestId: id }), /unavailable/);
+  assert.equal(await f.host.dispatch(f.sender, 'get-edit', { conversationId: f.conversationId, requestId: id }), null);
   for (const requestId of ['..', '../../outputs', undefined]) {
     await assert.rejects(async () => f.host.dispatch(f.sender, 'discard-cloud-edit', { conversationId: f.conversationId, requestId }), /invalid/);
     await assert.rejects(f.host.dispatch(f.sender, 'prepare-cloud-edit', { draft: { ...draft, id: requestId }, backend }), /invalid/);
@@ -92,7 +92,60 @@ test('closing a window releases prepared requests which have no conversation mes
   const captured = f.host.resolveFile(f.conversationId, reference).path;
   f.sender.emit('render-process-gone');
   assert.equal(fs.existsSync(captured), false);
-  await assert.rejects(f.host.dispatch(f.sender, 'get-edit', { conversationId: f.conversationId, requestId: record.request.id }), /unavailable/);
+  const { conversationId } = f;
+  for (const action of ['get-edit', 'detach-edit']) {
+    assert.equal(await f.host.dispatch(f.sender, action, { conversationId, requestId: record.request.id }), null, 'nothing is known of an edit without a job here');
+  }
+});
+
+test('an edit made for a cloud task becomes one of this computer, with its instructions and pictures', async t => {
+  const f = await fixture(t);
+  const { conversationId } = f;
+  const id = '00000000-0000-4000-8000-000000000002';
+  const source = await f.host.dispatch(f.sender, 'capture', { conversationId, fileRef: { originalPath: f.filePath } });
+  const backend = { id: 'images', vendor: 'openai', model: 'gpt-image-2.5-sunburst', baseUrl: 'https://api.openai.com/v1', apiKey: 'test-boundary-credential' };
+  const { request } = await f.host.dispatch(f.sender, 'prepare-cloud-edit', { backend, draft: {
+    id, messageId: id, scope: f.host.scope, conversationId, sourceArtifactId: 'source-1', sourceCaptureId: source.fileRef.captureId,
+    sourceDigest: source.fileRef.contentDigest, source, activeTool: 'prompt', prompt: 'Make it green', comments: [], markup: [], region: [],
+  } });
+  // The server names the conversation by its own id.
+  persistRequest(f, { request: { ...request, conversationId: 'server-conversation' } });
+  const adopt = (more = {}) => f.host.dispatch(f.sender, 'adopt-cloud-edit', { conversationId, messageId: id, backend, ...more });
+  await assert.rejects(adopt({ backend: undefined }), /image service/);
+  await assert.rejects(adopt({ backend: { ...backend, id: 'other' } }), /image service/);
+  await assert.rejects(adopt({ messageId: 'other' }), /no image edit/);
+
+  const record = await adopt();
+  assert.notEqual(record.request.id, id);
+  assert.deepEqual(
+    { ...record.request, id, attachmentRefs: [], sourceCaptureId: '' },
+    { ...request, attachmentRefs: [], sourceCaptureId: '' });
+  assert.equal(record.job.generationState, 'prepared');
+  const picture = record.request.attachmentRefs[0].fileRef;
+  assert.equal(picture.contentDigest, request.attachmentRefs[0].fileRef.contentDigest);
+  persistRequest(f, record);
+  await f.host.dispatch(f.sender, 'discard-cloud-edit', { conversationId, requestId: id });
+  assert.ok(fs.existsSync(f.host.resolveFile(conversationId, picture).path), 'the edit has pictures of its own');
+  await assert.rejects(adopt(), /no image edit/, 'an edit is taken over once');
+});
+
+test('a cloud edit whose picture changed or lies outside the conversation is not taken over', async t => {
+  const f = await fixture(t);
+  const { conversationId } = f;
+  const id = '00000000-0000-4000-8000-000000000003';
+  const source = await f.host.dispatch(f.sender, 'capture', { conversationId, fileRef: { originalPath: f.filePath } });
+  const backend = { id: 'images', vendor: 'openai', model: 'gpt-image-2.5-sunburst', baseUrl: 'https://api.openai.com/v1', apiKey: 'test-boundary-credential' };
+  const { request, files } = await f.host.dispatch(f.sender, 'prepare-cloud-edit', { backend, draft: {
+    id, messageId: id, scope: f.host.scope, conversationId, sourceArtifactId: 'source-1', sourceCaptureId: source.fileRef.captureId,
+    sourceDigest: source.fileRef.contentDigest, source, activeTool: 'prompt', prompt: 'Make it green', comments: [], markup: [], region: [],
+  } });
+  const adopt = () => f.host.dispatch(f.sender, 'adopt-cloud-edit', { conversationId, messageId: id, backend });
+  const [picture] = request.attachmentRefs;
+  persistRequest(f, { request: { ...request, attachmentRefs: [{ ...picture, fileRef: { ...picture.fileRef, originalPath: f.filePath } }] } });
+  await assert.rejects(adopt(), /left its conversation/);
+  persistRequest(f, { request });
+  fs.appendFileSync(files[0], 'changed');
+  await assert.rejects(adopt(), /has changed/);
 });
 
 test('cancelled queued requests preserve a shared source until its last request is removed', async t => {
@@ -140,7 +193,7 @@ test('closing during asynchronous preparation releases the request when preparat
   f.sender.emit('render-process-gone');
   await assert.rejects(preparing, /window is unavailable/);
   assert.equal(fs.existsSync(captured), false);
-  await assert.rejects(f.host.dispatch(f.sender, 'get-edit', { conversationId: f.conversationId, requestId: 'edit-pending' }), /unavailable/);
+  assert.equal(await f.host.dispatch(f.sender, 'get-edit', { conversationId: f.conversationId, requestId: 'edit-pending' }), null);
 });
 
 test('restart retains recorded requests and removes abandoned preparations even when retention markers are incomplete', async t => {

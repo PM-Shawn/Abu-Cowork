@@ -54,7 +54,7 @@ export function answerOf(store: Store, deviceId: string, { kind, conversationId,
       const run = activeConversationRun(store, conversationId);
       const place = run && queuePositions(store).find(entry => entry.runId === run.id);
       const goal = goalNow(store, conversationId);
-      return { conversationId, input: row.state, record: recordOf(row), ...(run && { run: run.state }), ...(place && { queuePosition: place.position }),
+      return { conversationId, input: row.state, record: recordOf(store, row),...(run && { run: run.state }), ...(place && { queuePosition: place.position }),
         ...(goal && { goal }), ...answered };
     }
     case 'send':
@@ -64,7 +64,7 @@ export function answerOf(store: Store, deviceId: string, { kind, conversationId,
     }
     case 'input.decide': {
       const { messageId, ...fixed } = result;
-      return { ...fixed, ...(messageId !== undefined && { record: recordOf(inputNow(store, conversationId, messageId)) }), ...answered };
+      return { ...fixed, ...(messageId !== undefined && { record: recordOf(store, inputNow(store, conversationId, messageId)) }), ...answered };
     }
     case 'input.revoke': {
       const { messageId: _messageId, ...fixed } = result;
@@ -73,7 +73,7 @@ export function answerOf(store: Store, deviceId: string, { kind, conversationId,
     case 'reclaim': {
       if (result.place !== 'taken') return { ...result, ...answered };
       const rows = unconfirmedInputs(store, conversationId, deviceId);
-      return { ...result, records: rows.map(recordOf), positions: rows.map(row => positionOf(store, row, deviceId)), ...answered };
+      return { ...result, records: rows.map(row => recordOf(store, row)), positions: rows.map(row => positionOf(store, row, deviceId)), ...answered };
     }
     case 'retryNow':
       return { ...result, preparation: preparationOf(store, conversationId), ...answered };

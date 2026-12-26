@@ -40,7 +40,7 @@ export function conversationSnapshotOf(store: Store, runs: RunService, deviceId:
     preparation: preparationOf(store, conversationId),
     hold: now.hold,
     files,
-    records: rows.map(recordOf),
+    records: rows.map(row => recordOf(store, row)),
     positions: rows.map(row => positionOf(store, row, deviceId)),
   };
 }

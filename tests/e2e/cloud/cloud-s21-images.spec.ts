@@ -1,7 +1,8 @@
 /**
  * S21 云端任务处理和修改图片, in the real Electron shell against a real server
  * (tests/e2e/cloud/cloudHelpers.ts): a cloud task resizes a picture, its card offers 「修改图片」, and
- * an edit with a comment on the picture reaches the task with its pictures and instructions.
+ * an edit with a comment on the picture reaches the task with its pictures and instructions. After
+ * the conversation moved back, this computer carries the edit out; its image service is a stand-in.
  *
  * The request to the image service is covered by server/src/daemon/images.integration.test.ts:
  * a cloud task reaches no address of the machine this test runs on.
@@ -21,12 +22,14 @@ import {
 import { addRegionImageBackend, IMAGE_SERVICE_KEY } from '../imageServiceHelpers';
 import { CHAT_PLACEHOLDER, startOpenAiMock, type OpenAiMock } from '../openAiMock';
 import {
+  answerOpenDialog,
   buildCloudServer,
   buildTaskImage,
   chooseRunLocation,
   CloudServer,
   cloudTaskFinished,
   cloudTaskModel,
+  makeFolder,
   openAbu,
   pairAndCarry,
   requireDocker,
@@ -38,6 +41,7 @@ const PORT = 27932;
 const TASK_TIMEOUT = 90_000;
 const MAKE = '准备商品图片';
 const EDIT = '把背景换成绿色';
+const RESUME = '接着修改这张图片';
 
 interface SavedEdit {
   id: string;
@@ -71,10 +75,10 @@ test.describe('S21 云端任务处理和修改图片', () => {
     dataRoot = undefined;
   });
 
-  test('S21 Given a picture a cloud task made, When the user comments on it and sends an edit, Then the task receives the picture, the marked copy and the request, and the image service of this computer is on the server', async () => {
+  test('S21 Given a picture a cloud task made, When the user comments on it and sends an edit, Then the task receives the picture, the marked copy and the request, the image service of this computer is on the server, and this computer can carry the edit out after a move back', async () => {
     const picture = (await sharp({ create: { width: 80, height: 60, channels: 3, background: '#dbc6a0' } }).png().toBuffer()).toString('base64');
     dataRoot = createElectronDataRoot();
-    mock = await startOpenAiMock(cloudTaskModel({
+    const scripts: Parameters<typeof cloudTaskModel>[0] = {
       [MAKE]: [
         { tool: 'run_command', input: { command: `printf %s ${picture} | base64 -d > /workspace/coffee.png` } },
         { tool: 'process_image', input: { input_path: '/workspace/coffee.png', output_path: '/workspace/coffee-large.png', action: 'resize', width: 800, height: 600 } },
@@ -84,7 +88,8 @@ test.describe('S21 云端任务处理和修改图片', () => {
         { tool: 'run_command', input: { command: 'cd /workspace/.abu-attachments && sha256sum */image-edit-*.png' } },
         { reply: '修改要求收到了。' },
       ],
-    }));
+    };
+    mock = await startOpenAiMock(cloudTaskModel(scripts));
     server = new CloudServer(dataRoot.rootDir, { port: PORT });
     await server.start();
     const opened = await openAbu(dataRoot);
@@ -147,5 +152,44 @@ test.describe('S21 云端任务处理和修改图片', () => {
     expect(JSON.stringify(mock.requests)).not.toContain(IMAGE_SERVICE_KEY);
     const kept = fs.readdirSync(dataRoot.rootDir, { recursive: true, encoding: 'utf8' }).filter(name => /cloud-edits.+\.png$/.test(name));
     expect(kept).toEqual([]);
+
+    // The cloud has not sent the edit. Back on this computer it can be carried out, with its pictures and comments.
+    await app.evaluate((_electron, result) => {
+      const calls: string[] = [];
+      Object.assign(globalThis, { imageServiceCalls: calls });
+      const { fetch } = globalThis;
+      globalThis.fetch = async (input, init) => {
+        if (!String(input).startsWith('https://ark.cn-beijing.volces.com/')) return fetch(input, init);
+        calls.push(String(init!.body));
+        return Response.json({ data: [{ b64_json: result }] });
+      };
+    }, (await sharp({ create: { width: 800, height: 600, channels: 3, background: '#2f8f4e' } }).png().toBuffer()).toString('base64'));
+    await page.getByRole('button', { name: '云端', exact: true }).click();
+    await page.getByRole('menuitem', { name: '移回这台电脑' }).click();
+    const folder = makeFolder(dataRoot.rootDir, 'Pictures', {});
+    await answerOpenDialog(app, [folder]);
+    await page.getByTestId('cloud-task-status').getByRole('button', { name: '选择存放位置', exact: true }).click();
+    await expect(page.getByTestId('conversation-location-badge')).toHaveText('这台电脑', { timeout: TASK_TIMEOUT });
+    await expect(page.getByText('正在修改图片…')).toHaveCount(0);
+    scripts[RESUME] = [{ tool: 'edit_image', input: { request_id: edit.id } }, { reply: '背景换好了。' }];
+    await composer.fill(RESUME);
+    await composer.press('Enter');
+    await expect(page.getByRole('main').getByText('背景换好了。')).toBeVisible({ timeout: TASK_TIMEOUT });
+    const calls = await app.evaluate(() => (globalThis as unknown as { imageServiceCalls: string[] }).imageServiceCalls);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toContain(EDIT);
+    expect(calls[0]).toContain('保留包装文字');
+    expect((JSON.parse(calls[0]) as { image: string[] }).image).toHaveLength(2);
+    const told = mock.requests.map(request => JSON.stringify(request.body)).filter(body => body.includes(RESUME)).at(-1);
+    expect(told).toContain('Image edit completed. The application has displayed 1 image result(s)');
+    const shown = page.locator('.group\\/card').filter({ has: page.getByRole('img') }).last();
+    await expect.poll(() => shown.getByRole('img').first().evaluate(element => {
+      const image = element as HTMLImageElement;
+      const context = Object.assign(document.createElement('canvas'), { width: 1, height: 1 }).getContext('2d')!;
+      context.drawImage(image, 0, 0, 1, 1);
+      return [...context.getImageData(0, 0, 1, 1).data.slice(0, 3)];
+    }), { timeout: TASK_TIMEOUT }).toEqual([0x2f, 0x8f, 0x4e]);
+    await expect(page.getByRole('main').getByText('正在修改图片…')).toHaveCount(0);
+    await saveEvidence(page, 's21-image-edit-carried-out-here');
   });
 });

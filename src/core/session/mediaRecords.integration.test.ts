@@ -59,10 +59,10 @@ describe('media message records', () => {
   });
 
   it('branches a cloud edit as a message of its words, since its pictures stay on the server', () => {
-    const cloud: ImageEditRequest = { ...request, attachmentRefs: request.attachmentRefs.map(item => ({
-      ...item, fileRef: { ...item.fileRef, originalPath: `/workspace/.abu-attachments/${request.id}/image-edit-${item.kind}.png` },
+    const cloud: ImageEditRequest = { ...request, id: request.messageId, attachmentRefs: request.attachmentRefs.map(item => ({
+      ...item, fileRef: { ...item.fileRef, originalPath: `/workspace/.abu-attachments/${request.messageId}/image-edit-${item.kind}.png` },
     })) };
-    const tool = { id: 'edit-tool', name: 'edit_image', input: { request_id: request.id }, result: 'Image saved to: /workspace/abu-image-1.png' };
+    const tool = { id: 'edit-tool', name: 'edit_image', input: { request_id: cloud.id }, result: 'Image saved to: /workspace/abu-image-1.png' };
     const reply: Message = { id: 'reply', role: 'assistant', content: 'Ready', timestamp: 2, toolCalls: [tool] };
     let sequence = 0;
     const child = buildConversationBranchHistory({

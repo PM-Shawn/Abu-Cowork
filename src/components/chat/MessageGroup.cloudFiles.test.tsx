@@ -2,11 +2,12 @@
 /// <reference types="@testing-library/jest-dom" />
 import { act, cleanup, fireEvent, render as renderBare, screen, waitFor, within } from '@testing-library/react';
 import type { ReactElement } from 'react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import { cloudConnection, type CloudSnapshot } from '@/core/cloud/connection';
 import type { CloudResultFile } from '@/core/cloud/resultFiles';
 import * as imageEditing from '@/core/media/imageEditing';
+import { useMediaJobStore } from '@/core/media/mediaJobs';
 import { TOOL_NAMES } from '@/core/tools/toolNames';
 import { __testing as turnChangesCache } from '@/hooks/useTurnChanges';
 import { initLanguage } from '@/i18n';
@@ -15,7 +16,9 @@ import { useCloudTaskStore, type CloudWriteBackTurn } from '@/stores/cloudTaskSt
 import { usePreviewStore } from '@/stores/previewStore';
 import { useToastStore } from '@/stores/toastStore';
 import { useWorkProcessFoldStore } from '@/stores/workProcessFoldStore';
+import { cloudImageEdit } from '@/test/cloudImageEdit';
 import type { Conversation, Message } from '@/types';
+import type { ImageEditRequest } from '@/types/media';
 import MessageGroup from './MessageGroup';
 
 const exists = vi.fn<(path: string) => Promise<boolean>>();
@@ -190,26 +193,31 @@ describe('MessageGroup files of a cloud task', () => {
       useChatStore.setState({ conversationIndex: {} });
     });
 
-    it('shows no job of this computer for an edit the server carries out', () => {
+    it('shows the state of an image edit on the computer that carries it out only', () => {
       const messages = reply('run-1', []).slice(0, 1);
-      const request = (originalPath: string) => ({
-        schemaVersion: 1 as const, id: 'edit-1', scope: 'local', conversationId: 'cloud-1', messageId: 'run-1-user',
-        sourceArtifactId: 'image', sourceCaptureId: 'capture', sourceDigest: 'a'.repeat(64), prompt: 'Make it green',
-        comments: [], markup: [], region: [], backendId: 'images', capabilityVersion: '1',
-        attachmentRefs: [{ kind: 'source' as const, mimeType: 'image/png' as const, width: 8, height: 8, byteLength: 1,
-          fileRef: { originalPath, captureId: 'capture', contentDigest: 'a'.repeat(64) } }],
-      });
-      messages[0].imageEditRequest = request('/workspace/.abu-attachments/edit-1/image-edit-source.png');
-      setConversation(messages);
-      const { unmount } = render(group(messages));
-      expect(screen.queryByText('Editing image…')).toBeNull();
-      expect(screen.queryByRole('img', { name: 'Abu' })).toBeNull();
-      unmount();
-
-      const local = [{ ...messages[0], imageEditRequest: request('/captures/source.png') }];
-      setConversation(local);
-      render(group(local, { moved: true }));
-      expect(screen.getAllByText('Editing image…').length).toBeGreaterThan(0);
+      const cloud = cloudImageEdit('run-1-user', 'a'.repeat(64));
+      const own = { ...cloud, id: 'edit-1' };
+      const shown = (imageEditRequest: ImageEditRequest) => {
+        const edited = [{ ...messages[0], imageEditRequest }];
+        setConversation(edited);
+        render(group(edited, { moved: true }));
+        const texts = screen.queryAllByText('Editing image…').length;
+        const reply = screen.queryAllByRole('img', { name: 'Abu' }).length;
+        cleanup();
+        return texts > 0 || reply > 0;
+      };
+      expect(shown(cloud)).toBe(false);
+      // Another computer carries this one out.
+      expect(shown(own)).toBe(false);
+      onTestFinished(() => { useMediaJobStore.setState({ records: {} }); });
+      useMediaJobStore.setState({ records: { 'edit-1': {
+        request: own, artifacts: [],
+        job: {
+          schemaVersion: 1, id: 'job', requestId: 'edit-1', scope: 'local', conversationId: ID, attempt: 1,
+          generationState: 'running', waitState: 'waiting', sequence: 1, outputArtifactIds: [],
+        },
+      } } });
+      expect(shown(own)).toBe(true);
     });
 
     it('saves all results through one folder choice, and nothing when the choice is cancelled', async () => {

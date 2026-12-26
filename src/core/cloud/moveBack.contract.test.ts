@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import type { InputAttachment } from '@abu/protocol';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { runAgentLoopDispatched } from '@/core/agent/agentLoopRunner';
+import { runQueuedInputs } from '@/core/agent/queuedInputRun';
 import { drainQueuedInputs, getQueuedInputs } from '@/core/agent/userInputQueue';
 import { clearGoalActivation, isGoalArmed } from '@/core/goal/goalActivation';
 import { installDesktopGoalPorts } from '@/core/goal/desktopPorts';
@@ -19,11 +20,14 @@ import { useCloudTaskStore } from '@/stores/cloudTaskStore';
 import { useDiscoveryStore } from '@/stores/discoveryStore';
 import { useTeamStore, type Team } from '@/stores/teamStore';
 import { useToastStore } from '@/stores/toastStore';
+import { hasPicturesHere, type ImageEditRequest } from '@/types/media';
+import { cloudImageEdit } from '@/test/cloudImageEdit';
 import { expert, hireExperts } from '@/test/teamExperts';
 import { createMemoryConversationFs } from '@/test/conversationWriterMemoryFs';
 import { scriptedConnection } from '@/test/cloudLink';
 import { operationDesk } from '@/test/operationDesk';
 import { registerCoreMethods } from '../../../server/src/link/coreMethods';
+import { recordImageEdit } from '../../../server/src/daemon/imageEdits';
 import { addInput, findInput, holdAfter, type NewInput } from '../../../server/src/daemon/inputs';
 import { conversationDirectory } from '../../../server/src/daemon/runState';
 import { ID, openConversation } from '../../../server/src/daemon/testing/conversationFixture';
@@ -42,7 +46,7 @@ import { holdUntilSendsRead } from './localDispatchHandoff';
 import { cancelMoveBack, finishMoveBack, moveBackToThisComputer } from './moveBack';
 import { operationHandlers } from './operationHandlers';
 import { startRound } from './operationRounds';
-import { restorePendingInputs } from './opRunner';
+import { queuedInputActions, restorePendingInputs } from './opRunner';
 import { writeBack } from './writeBack';
 
 const disk = await vi.hoisted(async () => (await import('@/test/cloudDeskFiles')).newDesk());
@@ -278,6 +282,77 @@ describe('a conversation that moves back to this computer', { timeout: 60_000 },
     expect(readFileSync(path, 'utf8')).toBe('a,b');
     expect(asked.lastIndexOf('inputs.attachments.get')).toBeLessThan(asked.indexOf('inputs.received'));
     expect(onServer(next)!.received_at).not.toBeNull();
+  });
+
+  describe('with the edit of an image', () => {
+    let edits: string;
+    beforeEach(() => { edits = randomUUID(); });
+
+    /** The message `edits` submits an edit; its picture is on the server. */
+    function submitted(state = 'submitted') {
+      waiting(edits, { content: 'Make it green', attachments: withFile(edits, 'image-edit-source.png', 'png') });
+      recordImageEdit(cloud.store, cloudImageEdit(edits, sha256('png'), { conversationId: ID }));
+      cloud.store.db.prepare('UPDATE image_edits SET state = ?').run(state);
+    }
+    /** The turn that carries the edit out has begun. */
+    function begun(state?: string) {
+      submitted(state);
+      runOf(edits);
+      said({ id: edits, role: 'user', content: 'Make it green', imageEditRequest: cloudImageEdit(edits, sha256('png'), { conversationId: ID }) } as never);
+    }
+    const shownEdit = () => useChatStore.getState().conversations[ID].messages.find(({ id }) => id === edits)!.imageEditRequest!;
+    const pictureOf = (edit: ImageEditRequest) => edit.attachmentRefs[0].fileRef.originalPath;
+
+    it('runs a waiting one here, with its picture', async () => {
+      submitted();
+      await moveBackToThisComputer(ID);
+      await home();
+      await vi.waitFor(() => expect(runs()).toHaveLength(1));
+      expect(runs()[0]).toMatchObject({ text: 'Make it green', handoffMessageId: edits, imageEditRequest: { id: edits, messageId: edits, prompt: 'Make it green' } });
+      expect(runs()[0].images).toBeUndefined();
+      expect(readFileSync(pictureOf(runs()[0].imageEditRequest!), 'utf8')).toBe('png');
+    });
+
+    it('runs one that may have run as an edit of its own, once the person said so', async () => {
+      submitted();
+      cloud.store.db.prepare("UPDATE inputs SET fact = 'mayHaveRun', ran_in = ?, state = 'waiting'").run(ID);
+      await moveBackToThisComputer(ID);
+      await home();
+      expect(queue()).toMatchObject([{ id: edits, mayHaveRun: true, imageEditRequest: { id: edits } }]);
+      expect(queuedInputActions(queue()[0])).toEqual(['drop']);
+      await runQueuedInputs(ID, queue());
+      const [{ handoffMessageId, imageEditRequest }] = runs();
+      expect(handoffMessageId).not.toBe(edits);
+      expect(imageEditRequest).toMatchObject({ id: handoffMessageId, messageId: handoffMessageId });
+      expect(readFileSync(pictureOf(imageEditRequest!), 'utf8')).toBe('png');
+    });
+
+    it('can carry out the one of the turn it goes on with, whose picture it fetched before', async () => {
+      begun();
+      lost = 'inputs.attachments.get';
+      await moveBackToThisComputer(ID);
+      await home();
+      expect(hasPicturesHere(shownEdit())).toBe(true);
+      expect(readFileSync(pictureOf(shownEdit()), 'utf8')).toBe('png');
+      expect(asked.lastIndexOf('inputs.attachments.get')).toBeLessThan(asked.indexOf('handoff.toDevice.complete'));
+      expect(runs()).toMatchObject([{ hiddenHandoffMessage: true }]);
+    });
+
+    it('leaves one the service may have with the server', async () => {
+      begun('started');
+      await moveBackToThisComputer(ID);
+      await home();
+      expect(hasPicturesHere(shownEdit())).toBe(false);
+      expect(asked).not.toContain('inputs.attachments.get');
+    });
+
+    it('comes home without a picture the server no longer has', async () => {
+      begun();
+      rmSync(join(workspaceDirectory(cloud.store.dataDir, 'empty', ID), '.abu-attachments', edits), { recursive: true });
+      await moveBackToThisComputer(ID);
+      await home();
+      expect(hasPicturesHere(shownEdit())).toBe(false);
+    });
   });
 
   /** A reply on the server whose result `one.txt` is a file, beside one that is gone. */

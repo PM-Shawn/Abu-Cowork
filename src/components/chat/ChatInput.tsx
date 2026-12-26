@@ -93,6 +93,7 @@ import { stopSend } from '@/core/cloud/cloudSend';
 import { abandonCloudSend } from '@/core/cloud/cloudTaskRuntime';
 import PromoteToProjectHint from '@/components/chat/PromoteToProjectHint';
 import PermissionModeChip from '@/components/chat/PermissionModeChip';
+import MayHaveRun from '@/components/cloud/MayHaveRun';
 import { ranBefore, sendAgainQuestion } from '@/components/cloud/sendAgain';
 import { useConfirm } from '@/components/ds/confirm-context';
 import { sendEdited } from '@/core/cloud/messageEdits';
@@ -1882,8 +1883,8 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
     }
     if (askingAgainRef.current) return;
     askingAgainRef.current = true;
-    const { opId } = editing;
-    void confirm(sendAgainQuestion(t, text)).then((agreed) => {
+    const { opId, task } = editing;
+    void confirm(sendAgainQuestion(t, text, task.conversationId, task.record?.ranIn)).then((agreed) => {
       if (agreed && isMountedRef.current && currentDraftRef.current.editing?.opId === opId) sendNowRef.current();
     }).finally(() => { askingAgainRef.current = false; });
   };
@@ -2427,7 +2428,11 @@ export default function ChatInput({ variant, onSend, disabled: disabledByParent,
           />
         )}
 
-        {maySendAgain && <p role="status" className="px-3 pb-1 text-ui-sm text-label-tertiary">{t.cloud.mayHaveRun}</p>}
+        {maySendAgain && (
+          <p role="status" className="px-3 pb-1 text-ui-sm text-label-tertiary">
+            <MayHaveRun conversationId={editing.task.conversationId} ranIn={editing.task.record?.ranIn} />
+          </p>
+        )}
 
         {/* Input Card */}
         <div

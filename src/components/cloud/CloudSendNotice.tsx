@@ -8,6 +8,7 @@ import { focusComposer } from '@/components/chat/composerFocus';
 import { cloudSendFailureReason, formatCloudBytes } from '@/core/cloud/cloudTaskRuntime';
 import { putOfferBack, retrySend, runOfferHere, runSendHere } from '@/core/cloud/cloudSend';
 import { useCloudTaskStore, type CloudSendFailure } from '@/stores/cloudTaskStore';
+import MayHaveRun from './MayHaveRun';
 import { ranBefore, sendAgainQuestion } from './sendAgain';
 
 /** Goes on by itself once the server is back, so it is no failure. */
@@ -73,7 +74,7 @@ export default function CloudSendNotice({ conversationId }: { conversationId: st
       <InlineMessage tone="info" action={(
         <div className="flex items-center gap-2">
           <Button variant="secondary" size="sm" busy={acting} onClick={() => void act(async () => {
-            if (!again || await confirm(sendAgainQuestion(t, offer.task.text))) await runOfferHere(conversationId);
+            if (!again || await confirm(sendAgainQuestion(t, offer.task.text, conversationId, offer.task.record?.ranIn))) await runOfferHere(conversationId);
           })()}>
             {t.cloud.runOnThisComputer}
           </Button>
@@ -85,7 +86,7 @@ export default function CloudSendNotice({ conversationId }: { conversationId: st
           </Button>
         </div>
       )}>
-        {again ? t.cloud.mayHaveRun : t.cloud.taskNotRun}
+        {again ? <MayHaveRun conversationId={conversationId} ranIn={offer.task.record?.ranIn} /> : t.cloud.taskNotRun}
       </InlineMessage>
     </div>
   );

@@ -878,7 +878,7 @@ describe('ChatView cloud sends', () => {
       await act(async () => vi.advanceTimersByTimeAsync(8000));
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: '再次发送停止' })); });
       expect(opened(host)).toHaveLength(1);
-      expect(resend).toHaveBeenCalledExactlyOnceWith(remote.id);
+      expect(resend).toHaveBeenCalledExactlyOnceWith(remote.id, 'op-1');
       await change('offline', 2);
       expect(screen.getByText('正在重新连接')).toBeVisible();
       expect(screen.getByRole('button', { name: '正在停止…' })).toHaveAttribute('aria-disabled', 'true');
@@ -1248,6 +1248,20 @@ describe('ChatView cloud sends', () => {
       }
       expect(laterMessages()).toEqual([]);
       expect(runAgentLoopDispatched).not.toHaveBeenCalled();
+    });
+
+    it('shows the messages the other computer was given until it has confirmed them', async () => {
+      const reconnect = await openOfflineWait('approval');
+      const device = { ...remote, location: 'device', status: 'stopped', deviceId: 'd2', deviceName: 'Office', remoteControl: 'offline' } as const;
+      call.mockImplementation(async (method: string) => (method === 'conversations.read'
+        ? { lines: [], firstLine: 0, lastLine: -1, totalLines: 0 } : serveConversation(method)));
+      await reconnect(2, [{ ...device, handedInputs: [{ id: 'later', text: 'And the April ones', timestamp: 1, deviceName: 'Office' }] }]);
+      const handed = screen.getByTestId('handed-messages');
+      expect(handed).toHaveTextContent('And the April ones');
+      expect(handed).toHaveTextContent('已经交给「Office」。');
+      expect(within(handed).queryByRole('button')).toBeNull();
+      await reconnect(3, [device]);
+      expect(screen.queryByTestId('handed-messages')).toBeNull();
     });
 
     it('exports the open mirror while offline without rereading it or creating a local chat', async () => {

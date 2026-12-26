@@ -1,11 +1,12 @@
 // @vitest-environment happy-dom
 /// <reference types="@testing-library/jest-dom" />
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { DesignSystemProvider } from '@/components/ds/provider';
 import * as followUp from '@/core/cloud/cloudFollowUp';
 import { editOffer } from '@/core/cloud/messageEdits';
 import { format, getI18n } from '@/i18n';
+import { useChatStore } from '@/stores/chatStore';
 import type { CloudMessage } from '@/stores/cloudTaskStore';
 import { LINE } from '@/test/cloudOperations';
 import CloudMessageNotice from './CloudMessageNotice';
@@ -69,6 +70,19 @@ describe('CloudMessageNotice', () => {
     expect(send).not.toHaveBeenCalled();
     await act(async () => fireEvent.click(screen.getByRole('button', { name: t.cloud.retryStep })));
     expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('leads to the other conversation the message may have run in', async () => {
+    const switchConversation = vi.fn(async () => {});
+    useChatStore.setState({ conversationIndex: { second: { id: 'second', readOnly: false } as never }, switchConversation });
+    onTestFinished(() => { useChatStore.setState(useChatStore.getInitialState()); });
+    const send = vi.fn(async () => {});
+    show(message({ state: 'offered' }, { record: { fact: 'mayHaveRun', ranIn: 'second' } as CloudMessage['task']['record'] }), send);
+    expect(screen.getByTestId('cloud-message-notice')).toHaveTextContent(t.cloud.mayHaveRunElsewhere);
+    fireEvent.click(screen.getByRole('button', { name: t.cloud.openThatConversation }));
+    expect(switchConversation).toHaveBeenCalledExactlyOnceWith('second');
+    await act(async () => fireEvent.click(screen.getByRole('button', { name: t.cloud.sendMessage })));
+    expect(screen.getByRole('alertdialog')).toHaveTextContent(t.cloud.mayHaveRunElsewhere);
   });
 
   it('acts once per press, and again once that has ended', async () => {

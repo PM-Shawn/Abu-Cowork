@@ -775,6 +775,8 @@ interface ChatActions {
 
   // New message operations
   editMessage: (convId: string, messageId: string, newContent: string) => void;
+  /** The message submits `request` in the place of the image edit it had. */
+  setImageEditRequest: (convId: string, messageId: string, request: NonNullable<Message['imageEditRequest']>) => void;
   updateUserMessageRun: (
     convId: string,
     messageId: string,
@@ -2038,6 +2040,20 @@ export const useChatStore = create<ChatStore>()(withDisplay(
             });
           }),
         );
+      },
+
+      setImageEditRequest: (convId, messageId, request) => {
+        let updatedMessage: Message | undefined;
+        set((state) => {
+          const message = state.conversations[convId]?.messages.find((candidate) => candidate.id === messageId);
+          if (!message) return;
+          message.imageEditRequest = request;
+          updatedMessage = current(message);
+        });
+        if (!updatedMessage) throw new Error('The message of the image edit is not in the conversation');
+        const messageToPersist = updatedMessage;
+        trackConversationPersistence(convId, () => import('../core/session/conversationStorage')
+          .then(({ replaceMessageByIdStrict }) => replaceMessageByIdStrict(convId, messageToPersist)));
       },
 
       editMessage: (convId, messageId, newContent) => {

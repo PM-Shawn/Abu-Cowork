@@ -1,6 +1,7 @@
 import type { InputAttachment, InputPosition, InputRecord, MovedInputs, Preparation } from '@abu/protocol';
 import type { Store } from '../store/store';
 import { readConversationGoal } from './goals';
+import { imageEditOf } from './imageEdits';
 import { inputBody, inputOrigin, inputSender, openInputs, type InputRow } from './inputs';
 
 // The rows of `inputs` as the devices read them.
@@ -9,12 +10,13 @@ export function inputAttachments(row: InputRow): InputAttachment[] {
   return JSON.parse(row.attachments) as InputAttachment[];
 }
 
-export function recordOf(row: InputRow): InputRecord {
+export function recordOf(store: Store, row: InputRow): InputRecord {
   const words = row.body === null ? undefined : inputBody(row);
+  const imageEdit = words && imageEditOf(store, row.conversation_id, row.message_id);
   return {
     conversationId: row.conversation_id, messageId: row.message_id, origin: inputOrigin(row), source: row.source, hidden: row.hidden === 1,
     ...(row.goal_id !== null && { goalId: row.goal_id }), digest: row.digest,
-    ...(words && { body: { content: words.content, timestamp: words.timestamp } }), attachments: inputAttachments(row),
+    ...(words && { body: { content: words.content, timestamp: words.timestamp, ...(imageEdit && { imageEdit }) } }), attachments: inputAttachments(row),
     fact: row.fact, ...(row.ran_in !== null && { ranIn: row.ran_in }),
   };
 }

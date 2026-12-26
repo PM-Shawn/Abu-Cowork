@@ -401,9 +401,6 @@ export class CloudClient {
   private sendRequest<M extends RpcMethod>(link: CloudLink, id: number, method: M, line: string, signal?: AbortSignal): Promise<Result<M>> {
     // A request withdrawn before it leaves is not sent.
     if (signal?.aborted) return Promise.reject(new CloudRequestWithdrawnError());
-    const timeout = method === 'handoff.toCloud' ? setTimeout(() => {
-      if (this.link === link) this.close();
-    }, 60_000) : undefined;
     let withdraw: (() => void) | undefined;
     let unanswered: ReturnType<typeof setTimeout> | undefined;
     return new Promise<Result<M>>((resolve, reject) => {
@@ -428,10 +425,8 @@ export class CloudClient {
       link.send(line).catch((error: Error) => {
         this.pending.delete(id);
         reject(error);
-        if (method === 'handoff.toCloud' && this.link === link) this.close();
       });
     }).finally(() => {
-      clearTimeout(timeout);
       if (withdraw) signal?.removeEventListener('abort', withdraw);
       clearTimeout(unanswered);
     });

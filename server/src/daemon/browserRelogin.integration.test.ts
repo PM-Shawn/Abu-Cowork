@@ -13,6 +13,7 @@ import type { EnvDriver, EnvHandle } from '../env/driver';
 import { MethodRouter, type MethodContext } from '../link/session';
 import { TransferRegistry } from '../link/transfers';
 import type { Device } from '../store/devices';
+import { endChromium } from '../testing/chromium';
 import { testDir, testStore, type TestDir } from '../testing/fixtures';
 import { BrowserLogins } from './browserLogins';
 import { BrowserRelogin, registerBrowserReloginMethods } from './browserRelogin';
@@ -170,9 +171,7 @@ beforeEach(async () => {
 afterEach(async () => {
   await relogin.stop();
   vi.restoreAllMocks();
-  const exited = once(chrome, 'exit');
-  chrome.kill();
-  await exited;
+  await endChromium(chrome, join(fixture.dir.path, 'profile'));
   for (const pipe of pipes) pipe.destroy();
   await new Promise<void>((resolve, reject) => web.close(error => error ? reject(error) : resolve()));
   fixture.dispose();

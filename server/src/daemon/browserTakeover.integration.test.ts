@@ -17,6 +17,7 @@ import { IdempotencyCache } from '../link/idempotency';
 import { TransferRegistry } from '../link/transfers';
 import { registerDevice } from '../store/devices';
 import { createServerIdentity } from '../store/identity';
+import { endChromium } from '../testing/chromium';
 import { testDir, testStore } from '../testing/fixtures';
 import { BrowserLogins } from './browserLogins';
 import { registerBrowserTakeoverMethods } from './browserTakeover';
@@ -152,8 +153,7 @@ it('keeps the page across the reminder, accepts input from its paired owner and 
   } finally {
     await fixture.close();
     vi.useRealTimers();
-    chrome.kill();
-    await exited;
+    await endChromium(chrome, profile);
     browserPipe.destroy();
     hostPipe.destroy();
     await new Promise<void>((resolve, reject) => web.close(err => err ? reject(err) : resolve()));
@@ -185,7 +185,6 @@ it.each(['completed', 'retry'] as const)(
     const local = new LocalEnvDriver(join(dir.path, 'env'));
     const chrome = spawn(chromium.executablePath(), ['--headless', '--remote-debugging-pipe', '--no-first-run', '--disable-background-networking',
       '--user-data-dir=' + profile], { stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'] });
-    const exited = once(chrome, 'exit');
     const [hostPipe, browserPipe] = duplexPair();
     browserPipe.pipe(chrome.stdio[3] as Writable);
     (chrome.stdio[4] as Readable).pipe(browserPipe);
@@ -240,8 +239,7 @@ it.each(['completed', 'retry'] as const)(
     } finally {
       await fixture.close();
       vi.useRealTimers();
-      chrome.kill();
-      await exited;
+      await endChromium(chrome, profile);
       browserPipe.destroy();
       hostPipe.destroy();
       await new Promise<void>((resolve, reject) => web.close(err => err ? reject(err) : resolve()));
@@ -265,7 +263,6 @@ it('opens a page whose host name has an underscore', async () => {
   const local = new LocalEnvDriver(join(dir.path, 'env'));
   const chrome = spawn(chromium.executablePath(), ['--headless', '--remote-debugging-pipe', '--no-first-run', '--disable-background-networking',
     '--host-resolver-rules=MAP ci.build_server.internal 127.0.0.1', '--user-data-dir=' + profile], { stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'] });
-  const exited = once(chrome, 'exit');
   const [hostPipe, browserPipe] = duplexPair();
   browserPipe.pipe(chrome.stdio[3] as Writable);
   (chrome.stdio[4] as Readable).pipe(browserPipe);
@@ -294,8 +291,7 @@ it('opens a page whose host name has an underscore', async () => {
   } finally {
     await fixture.close();
     vi.useRealTimers();
-    chrome.kill();
-    await exited;
+    await endChromium(chrome, profile);
     browserPipe.destroy();
     hostPipe.destroy();
     await new Promise<void>((resolve, reject) => web.close(err => err ? reject(err) : resolve()));

@@ -1,6 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import * as fs from 'node:fs/promises';
-import { execFile, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import { createServer, type ServerResponse } from 'node:http';
@@ -30,6 +30,7 @@ import { createEventLog } from '../link/events';
 import { MAX_MEMORY_FILES } from '@/core/memdir/types';
 import { TransferRegistry } from '../link/transfers';
 import { openStore } from '../store/store';
+import { endChromium } from '../testing/chromium';
 import { manualClock } from '../testing/fixtures';
 import { externalInputDigest } from './externalOps';
 import { workerToolUseId } from './toolUseId';
@@ -310,31 +311,14 @@ function createEmbeddedReadObserver(stage: 'world' | 'read', change: () => Promi
   };
 }
 
-/**
- * Resolves once no helper process of a Chromium runs on its profile. The helpers (the storage and network services among
- * them) outlive the browser process for a moment and write into the profile meanwhile; every one names the profile on
- * its command line.
- */
-async function chromiumHelpersEnded(profile: string): Promise<void> {
-  const argument = '--user-data-dir=' + profile;
-  for (let check = 0; check < 100; check++) {
-    const listed = await new Promise<string>((resolve, reject) => execFile('ps', ['-ax', '-o', 'command='], { maxBuffer: 16 * 1024 * 1024 },
-      (error, stdout) => error ? reject(error) : resolve(stdout)));
-    if (!listed.split('\n').some(line => line.split(/\s+/).includes(argument))) return;
-    await delay(50);
-  }
-  throw new Error(`Chromium helpers still run on ${profile} 5 s after the browser process ended`);
-}
-
 /** A Chromium of the run's own, reached as the daemon reaches it: over the remote debugging pipe. */
 async function ownedChromium(root: string, args: string[] = [], observer?: BrowserCdpObserver) {
   const executable = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH ?? chromium.executablePath();
   await fs.access(executable);
   const child = spawn(executable, ['--headless', '--remote-debugging-pipe', '--no-first-run', '--disable-background-networking',
     '--user-data-dir=' + path.join(root, 'chromium'), ...args], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
-  const chromiumExit = once(child, 'close');
   const pipe = new BrowserPipe({ sink: child.stdio[3] as Writable, source: child.stdio[4] as Readable });
-  cleanups.push(async () => { pipe.close(); child.kill(); await chromiumExit; await chromiumHelpersEnded(path.join(root, 'chromium')); });
+  cleanups.push(async () => { pipe.close(); await endChromium(child, path.join(root, 'chromium')); });
   // The daemon's Chromium runs in the env and saves downloads under the env's home; this one runs on this machine, where
   // the env's home is a test directory. Each message to the browser ends with a NUL byte.
   let held = Buffer.alloc(0);
@@ -729,7 +713,7 @@ describe('worker', () => {
       let browserDiagnostics = '';
       child.stderr!.setEncoding('utf8').on('data', (chunk: string) => { browserDiagnostics += chunk; });
       const pipe = new BrowserPipe({ sink: child.stdio[3] as Writable, source: child.stdio[4] as Readable });
-      cleanups.push(async () => { pipe.close(); child.kill(); await chromiumExit; await chromiumHelpersEnded(path.join(run.root, 'chromium')); });
+      cleanups.push(async () => { pipe.close(); await endChromium(child, path.join(run.root, 'chromium')); });
       const options = run.options({ start: { permissionMode: 'autonomous' }, intercept: async (request, attempt) => {
         if (request.method === 'env.cdp') {
           const response = request.params.op === 'read' ? pipe.read() : pipe.write(String(request.params.data));

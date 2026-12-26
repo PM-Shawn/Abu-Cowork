@@ -1,11 +1,11 @@
 import { spawn } from 'node:child_process';
-import { once } from 'node:events';
 import { access } from 'node:fs/promises';
 import type { Readable, Writable } from 'node:stream';
 import { chromium } from 'playwright-core';
 import { expect, it } from 'vitest';
 import { BrowserPipe } from '../../daemon/browserPipe';
 import { Screencast } from '../../daemon/screencast';
+import { endChromium } from '../../testing/chromium';
 import { testDir } from '../../testing/fixtures';
 import type { DaemonChannel, DaemonParams } from '../daemonChannel';
 import { createNodeBrowserLifecycle } from './nodeBrowserLifecycle';
@@ -19,7 +19,6 @@ it('opens a private context over the environment pipe and inserts composed text 
   const dir = testDir();
   const child = spawn(executable, ['--headless', '--remote-debugging-pipe', '--no-first-run', '--user-data-dir=' + dir.path],
     { stdio: ['ignore', 'ignore', 'inherit', 'pipe', 'pipe'] });
-  const exited = once(child, 'exit');
   const pipe = new BrowserPipe({ sink: child.stdio[3] as Writable, source: child.stdio[4] as Readable });
   const controller = new AbortController();
   const request = async (_method: string, params: DaemonParams<'env.cdp'>) =>
@@ -55,8 +54,7 @@ it('opens a private context over the environment pipe and inserts composed text 
   } finally {
     controller.abort();
     pipe.close();
-    child.kill();
-    await exited;
+    await endChromium(child, dir.path);
     dir.remove();
   }
 }, 30_000);

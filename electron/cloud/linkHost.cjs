@@ -574,7 +574,8 @@ function createCloudHost(options) {
       case 'link.send': {
         const message = controlMessage(request.line);
         // Requests kept in a record go out through `operations.send` alone.
-        if ('method' in message && require('../../src/core/cloud/operations.ts').onlyByRecord(message.method, message.params)) {
+        if ('method' in message && require('../../src/core/cloud/operations.ts').onlyByRecord(message.method, message.params)
+          && !uploadRecords().operations.endsUnknownMove(message)) {
           throw hostError('invalid', 'Only a record sends this request');
         }
         const allowed = 'method' in message

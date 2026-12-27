@@ -46,7 +46,7 @@ import * as adminSocket from './adminSocket';
 import { locationRevision } from './conversationNow';
 import { readConversationGoal } from './goals';
 import { registerHandoffMethods } from './handoff';
-import { pendingHandoff } from './moves';
+import { packageVersion, pendingHandoff } from './moves';
 import { startDaemon } from './main';
 import { endInputs } from './inputs';
 import { createMigration } from './migration';
@@ -56,6 +56,7 @@ import { commandOutputDirectory, commandOutputPath } from './recovery';
 import { registerRunMethods, RunService } from './runs';
 import { localSpaceMeter, registerStorageMethods } from './storage';
 import * as workerProcess from './workerProcess';
+import { digestOfPackage, type MovedPackage, versionOf } from './testing/conversationMoves';
 import { openFileSession } from './testing/fileServer';
 import { LocalConnectorDriver, LocalEnvDriver } from './testing/localEnvDriver';
 import { waitForEnvironmentCleanup, waitForWorkerEnd } from './testing/runFixture';
@@ -382,8 +383,22 @@ async function moveBack(conversationId: string) {
   await f.desk.client.call('handoff.toDevice.request', {
     conversationId, deviceId: f.desk.device.deviceId, locationRevision: 0, clientRequestId: requestId,
   });
-  return () => f.desk.client.call('handoff.cancel', { conversationId, requestId, clientRequestId: newRequestId() });
+  return () => f.desk.client.call('handoff.toDevice.revoke', { conversationId, targetRequestId: requestId, clientRequestId: newRequestId() });
 }
+
+const reclaim = (conversationId: string, { client } = f.desk) =>
+  client.call('handoff.reclaim', { conversationId, version: versionOf(f.store, conversationId), clientRequestId: newRequestId() });
+
+/** The package of the shared fixture, whose message waits in the queue. */
+const { conversationId: GIVEN, package: PACKAGE } = methods['handoff.toCloud'].params.parse(handoffToCloudFixture.params);
+/** The same conversation in the middle of a turn, with no message waiting. */
+const MID_TURN: MovedPackage = { ...PACKAGE, inputs: undefined, unfinishedTurn: true };
+
+/** The computer gives the conversation of the shared fixture to the cloud. */
+const toCloudParams = (packet: MovedPackage, { store, desk } = f) => ({
+  conversationId: GIVEN, locationRevision: locationRevision(store, GIVEN), clientRequestId: newRequestId(),
+  origin: { deviceId: desk.device.deviceId }, package: packet, packageSha256: digestOfPackage(packet),
+});
 
 async function settle(worker: ReturnType<typeof observeWorkers>[number], stopReason: string) {
   await worker.handler.request('run.settled', { stopReason, roundsUsed: 1 });
@@ -429,7 +444,7 @@ async function revokeTask(id: string, action: 'reclaim' | 'delete') {
   const sweep = registerStorageMethods(f.router, f.store, f.service, f.local, localSpaceMeter(f.store.dataDir));
   if (action === 'reclaim') {
     f.store.db.prepare("UPDATE conversations SET location_epoch='old' WHERE id=?").run(id);
-    await f.desk.client.call('handoff.reclaim', { conversationId: id, clientRequestId: newRequestId() });
+    await reclaim(id);
   } else {
     await f.desk.client.call('conversations.delete', { id, clientRequestId: newRequestId() });
   }
@@ -901,7 +916,7 @@ it('retires a queued run reclaimed during acquisition before accepting another c
   expect(f.service.run(runId)).toMatchObject({ state: 'queued', stop_at_step_boundary: 0 });
   expect(f.service['attempts'].has(runId)).toBe(true);
 
-  expect(await f.desk.client.call('handoff.reclaim', { conversationId: id, clientRequestId: newRequestId() })).toEqual({ ok: true });
+  expect(await reclaim(id)).toMatchObject({ place: 'taken' });
   expect(f.service.run(runId)).toMatchObject({
     state: 'queued',
     stop_at_step_boundary: 1,
@@ -914,7 +929,6 @@ it('retires a queued run reclaimed during acquisition before accepting another c
 
   vi.spyOn(console, 'error').mockImplementation(() => {});
   const destroy = vi.spyOn(f.local, 'destroy').mockRejectedValue(new Error('Environment busy'));
-  const { package: packet } = methods['handoff.toCloud'].params.parse(handoffToCloudFixture.params);
 
   resetGoalDriverForTest();
   const service = await f.start();
@@ -938,19 +952,13 @@ it('retires a queued run reclaimed during acquisition before accepting another c
     await settle(workers[2], 'completed');
     await advance(0, service);
 
-    expect(await f.desk.client.call('handoff.toCloud', {
-      conversationId: id,
-      locationRevision: locationRevision(service.store, id),
-      clientRequestId: newRequestId(),
-      origin: { deviceId: f.desk.device.deviceId },
-      package: { ...packet, goal: null, queuedInputs: [{ id: 'q-input-1', text: 'New cloud turn', timestamp: 100 }] },
-    })).toEqual({ ok: true });
+    expect(await f.desk.client.call('handoff.toCloud', toCloudParams({ ...PACKAGE, goal: null }))).toMatchObject({ ok: true });
     await advance(0, service);
 
     const handedOff = service.activeRun(id);
     expect(handedOff?.id).toBeDefined();
     expect(handedOff?.id).not.toBe(runId);
-    expect(service.pendingHandoffInputs(id)).toEqual([]);
+    expect(service.queuedInputs(id)).toEqual([]);
 
     destroy.mockRestore();
     await advance(59_999, service);
@@ -1453,14 +1461,8 @@ it.each(['missing', 'replaced', 'missing before recreation', 'removed during rec
     mkdirSync(source, { recursive: true });
     writeFileSync(join(source, 'SKILL.md'), '---\nname: report\n---\nReport skill');
     const workers = observeWorkers();
-    const { conversationId: id, package: packet } = handoffToCloudFixture.params;
-    await f.desk.client.call('handoff.toCloud', {
-      conversationId: id,
-      locationRevision: 0,
-      clientRequestId: newRequestId(),
-      origin: { deviceId: f.desk.device.deviceId },
-      package: { ...packet, goal: null },
-    } as never);
+    const id = GIVEN;
+    await f.desk.client.call('handoff.toCloud', toCloudParams({ ...PACKAGE, goal: null, unfinishedTurn: true }));
     await advance();
     const run1Id = f.service.activeRun(id)!.id;
     expect(workers).toHaveLength(1);
@@ -1468,9 +1470,9 @@ it.each(['missing', 'replaced', 'missing before recreation', 'removed during rec
 
     // This test resumes a saved user turn. Its worker fixture supplies the
     // suspended state and the corresponding user row in the conversation.
-    const input = packet.queuedInputs[0];
+    const { messageId, body } = PACKAGE.inputs!.records[0];
     fs.appendFileSync(join(f.store.dataDir, 'conversations', id, 'messages.jsonl'),
-      JSON.stringify({ id: input.id, role: 'user', content: input.text, timestamp: input.timestamp, loopId: run1Id }) + '\n');
+      JSON.stringify({ id: messageId, role: 'user', content: body!.content, timestamp: body!.timestamp, loopId: run1Id }) + '\n');
 
     await workers[0].handler.request('state.save', {
       expectedRevision: 0, state: { status: 'suspended', loop: { execution: { plannedSteps: [] } } },
@@ -2098,25 +2100,23 @@ async function uploadedTask() {
   return id;
 }
 
-async function returnWithEmptyWorkspace(reclaim = false) {
-  const { conversationId: id, package: packet } = methods['handoff.toCloud'].params.parse(handoffToCloudFixture.params);
+async function returnWithEmptyWorkspace(taken = false) {
+  const id = GIVEN;
   const deviceId = f.desk.device.deviceId;
   const requestId = newRequestId();
-  if (reclaim) {
-    expect(await f.desk.client.call('handoff.reclaim', { conversationId: id, clientRequestId: requestId })).toEqual({ ok: true });
-  } else {
+  if (taken) expect(await reclaim(id)).toMatchObject({ place: 'taken' });
+  else {
     const ready = Promise.withResolvers<void>();
     const off = f.events.listen(event => { if (event.type === 'handoff.pendingChanged') ready.resolve(); });
     try {
       await f.desk.client.call('handoff.toDevice.request', { conversationId: id, locationRevision: 0, deviceId, clientRequestId: requestId });
       await ready.promise;
     } finally { off(); }
-    expect(await f.desk.client.call('handoff.toDevice.complete', { conversationId: id, requestId, clientRequestId: newRequestId() })).toEqual({ ok: true });
+    expect(await f.desk.client.call('handoff.toDevice.complete', {
+      conversationId: id, requestId, packageVersion: packageVersion(f.store, id)!, clientRequestId: newRequestId(),
+    })).toMatchObject({ ok: true, move: 'completed' });
   }
-  expect(await f.desk.client.call('handoff.toCloud', {
-    conversationId: id, locationRevision: locationRevision(f.store, id), clientRequestId: newRequestId(), origin: { deviceId },
-    package: { ...packet, goal: null, queuedInputs: undefined },
-  })).toEqual({ ok: true });
+  expect(await f.desk.client.call('handoff.toCloud', toCloudParams({ ...MID_TURN, goal: null }))).toMatchObject({ ok: true });
 }
 
 it('retains the old binding when a round trip completes before the terminal file cleanup', async () => {
@@ -2241,7 +2241,7 @@ for (const driver of ['local', 'Docker']) {
     } finally { gate.release(); }
     await advance();
     expect(f.service.activeRun(id)?.state).toBe('running');
-    expect(f.service.pendingHandoffInputs(id)).toEqual([]);
+    expect(f.service.queuedInputs(id)).toEqual([]);
     expect(destroy.mock.calls).toEqual([[id, environmentParameters(original)]]);
     expect(allocations.mock.invocationCallOrder[1]).toBeGreaterThan(destroy.mock.invocationCallOrder[0]);
     expect(f.local.environments.get(id)?.workspace).toBe(join(f.store.dataDir, 'workspaces', id));
@@ -2590,18 +2590,15 @@ it('defers listener publications until earlier events reach every observer', () 
 
 it.each(['success', 'failure'])('publishes a transferred run only after its start file write (%s)', async mode => {
   const workers = observeWorkers();
-  const { conversationId, package: packet } = handoffToCloudFixture.params;
-  const params = {
-    conversationId, locationRevision: 0, clientRequestId: newRequestId(),
-    origin: { deviceId: f.desk.device.deviceId }, package: { ...packet, queuedInputs: [] },
-  };
+  const conversationId = GIVEN;
+  const params = toCloudParams(MID_TURN);
   if (mode === 'failure') {
     obstructWrite('start');
     const line = JSON.stringify({ jsonrpc: '2.0', id: 93, method: 'handoff.toCloud', dataEpoch: f.desk.client.hello!.dataEpoch, params });
     await expect(f.dispatch(line)).rejects.toMatchObject({
       name: 'StorageFailure', cause: { code: 'EISDIR' },
     });
-  } else await f.desk.client.call('handoff.toCloud', params as never);
+  } else await f.desk.client.call('handoff.toCloud', params);
   await advance();
   expect(runEvents(conversationId)).toEqual(mode === 'failure' ? [] : ['queued', 'running']);
   expect(f.service.activeRun(conversationId)?.state).toBe(mode === 'failure' ? 'queued' : 'running');
@@ -3213,7 +3210,7 @@ it('pauses before requeueing a recovered run while dispatch is frozen', async ()
     const desk = await openFileSession(f.store, { router, events: f.events });
     try {
       f.store.db.prepare("UPDATE conversations SET location_epoch='old' WHERE id=?").run(id);
-      await desk.client.call('handoff.reclaim', { conversationId: id, clientRequestId: newRequestId() });
+      await reclaim(id, desk);
     } finally { await desk.close(); }
     await advance(0, service);
     expect(service.run(runId)).toMatchObject({ state: 'stopped', env_state: 'paused' });
@@ -3538,7 +3535,7 @@ it.each(['complete', 'stop'])('publishes stopped just once for a held run (%s)',
   expect(runEvents(id)).toEqual(['queued', 'stopped']);
   if (action === 'stop') await stopTask(id);
   else await f.desk.client.call('handoff.toDevice.complete', {
-    conversationId: id, requestId: items[0].requestId, clientRequestId: newRequestId(),
+    conversationId: id, requestId: items[0].requestId, packageVersion: packageVersion(f.store, id)!, clientRequestId: newRequestId(),
   });
   await advance();
   expect(runEvents(id)).toEqual(['queued', 'stopped']);
@@ -4062,18 +4059,15 @@ it('counts only worker time after an armed handoff waits in the queue', async ()
   const workers = observeWorkers();
   await createGoalTask(f);
   await advance();
-  const { conversationId, package: packet } = handoffToCloudFixture.params;
-  await f.desk.client.call('handoff.toCloud', {
-    conversationId, locationRevision: 0, clientRequestId: newRequestId(),
-    origin: { deviceId: f.desk.device.deviceId }, package: { ...packet, queuedInputs: [] },
-  } as never);
+  const conversationId = GIVEN;
+  await f.desk.client.call('handoff.toCloud', toCloudParams(MID_TURN));
   await advance(50_000);
   expect(workers).toHaveLength(1);
   await settle(workers[0], 'error');
   await advance();
   expect(workers).toHaveLength(2);
   await advance(2500);
-  await f.call('goals.pause', { conversationId, goalId: packet.goal.state.id });
+  await f.call('goals.pause', { conversationId, goalId: MID_TURN.goal!.state.id });
   expect(getGoal(conversationId)?.elapsedMs).toBe(7500);
 });
 
@@ -4343,16 +4337,13 @@ it('disarms a worker failure without a retryable LLM error', async () => {
 it('counts the first cloud interval of an armed handoff goal', async () => {
   const { spawn, started } = controlledWorker();
   try {
-    const { conversationId, package: packet } = handoffToCloudFixture.params;
-    await f.desk.client.call('handoff.toCloud', {
-      conversationId, locationRevision: 0, clientRequestId: newRequestId(),
-      origin: { deviceId: f.desk.device.deviceId }, package: { ...packet, queuedInputs: [] },
-    } as never);
+    const conversationId = GIVEN, { state } = MID_TURN.goal!;
+    await f.desk.client.call('handoff.toCloud', toCloudParams(MID_TURN));
     await started.promise;
     f.clock.advance(2500);
     await vi.advanceTimersByTimeAsync(2500);
-    await f.call('goals.pause', { conversationId, goalId: packet.goal.state.id });
-    expect(getGoal(conversationId)?.elapsedMs).toBe(packet.goal.state.elapsedMs + 2500);
+    await f.call('goals.pause', { conversationId, goalId: state.id });
+    expect(getGoal(conversationId)?.elapsedMs).toBe(Number(state.elapsedMs) + 2500);
   } finally { spawn.mockRestore(); }
 });
 
@@ -4383,7 +4374,7 @@ it('keeps a due retry intact during handoff and resumes it once after cancellati
   await vi.advanceTimersByTimeAsync(60_000);
   expect(readConversationGoal(f.store, conversationId)).toEqual(before);
   expect(f.service.activeRun(conversationId)).toBeUndefined();
-  await f.desk.client.call('handoff.cancel', { conversationId, requestId, clientRequestId: newRequestId() });
+  await f.desk.client.call('handoff.toDevice.revoke', { conversationId, targetRequestId: requestId, clientRequestId: newRequestId() });
   await vi.advanceTimersByTimeAsync(0);
   expect(getGoal(conversationId)?.roundsStarted).toBe(1);
   expect(f.service.activeRun(conversationId)?.source).toBe('goal');
@@ -4397,7 +4388,7 @@ it('leaves the goal file and events alone when reclaim stops a queued goal round
   f.published.length = 0;
   setSetting(f.store, 'dataEpoch', newRequestId());
   await f.desk.reconnect();
-  await f.desk.client.call('handoff.reclaim', { conversationId, clientRequestId: newRequestId() });
+  await reclaim(conversationId);
   expect(f.store.db.prepare('SELECT location FROM conversations WHERE id=?').get(conversationId)).toEqual({ location: 'device' });
   expect(f.service.goals.activations.get(conversationId)).toBeUndefined();
   expect.soft(readFileSync(path, 'utf8')).toBe(before);
@@ -4797,15 +4788,9 @@ it('writes goal.json and emits goal.changed only after the SQLite transaction co
 it('records goal_id and goal_revision on the first handoff run when transferring a conversation with a goal', async () => {
   const h = await open({ blockStart: true });
   try {
-    const { conversationId, package: packet } = handoffToCloudFixture.params;
-    expect(packet.goal).toMatchObject({ state: { id: 'goal-1', revision: 1 }, armed: true });
-    await h.desk.client.call('handoff.toCloud', {
-      conversationId,
-      locationRevision: 0,
-      clientRequestId: newRequestId(),
-      origin: { deviceId: h.desk.device.deviceId },
-      package: { ...packet, queuedInputs: [] },
-    } as never);
+    const conversationId = GIVEN;
+    expect(MID_TURN.goal).toMatchObject({ state: { id: 'goal-1', revision: 1 }, armed: true });
+    await h.desk.client.call('handoff.toCloud', toCloudParams(MID_TURN, h));
 
     expect(getGoal(conversationId)?.id).toBe('goal-1');
     expect(JSON.parse(readFileSync(join(h.store.dataDir, 'conversations', conversationId, 'goal.json'), 'utf8')).id).toBe('goal-1');

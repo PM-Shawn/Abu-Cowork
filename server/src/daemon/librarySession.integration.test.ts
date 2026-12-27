@@ -107,7 +107,7 @@ it('subscribes without offline library notifications and pulls the missed file',
   const scan = registerMigrationMethods(store, { endpointId: identity.endpointId, events, router, registry, transfers, stop: async () => {} }, () => {}, undefined);
   const { transport, serving } = sessionTransport(device, {
     store, identity, events, router, registry, idempotency: new IdempotencyCache(store),
-    versions: { serverVersion: '1', protocolVersion: 2, minClientProtocol: 2, capabilities: ['library'] },
+    versions: { serverVersion: '1', protocolVersion: 2, minClientProtocol: 2, capabilities: ['inputs', 'library'] },
   });
   const client = new CloudClient({
     server: { serverId: identity.serverId, serverEndpointId: identity.endpointId, serverName: 'Cloud', deviceId: device.deviceId },
@@ -147,7 +147,7 @@ it.each(['online', 'after reconnect'] as const)('applies shared setting deletion
   const events = createEventLog(store);
   const deps = { store, identity, events, router: new MethodRouter(), registry: new SessionRegistry(),
     idempotency: new IdempotencyCache(store),
-    versions: { serverVersion: '1', protocolVersion: 2, minClientProtocol: 2, capabilities: ['library', 'images', 'conversationTools'] } };
+    versions: { serverVersion: '1', protocolVersion: 2, minClientProtocol: 2, capabilities: ['inputs', 'library', 'images', 'conversationTools'] } };
   let preferencesApplied = 0;
   let permissionsSent = 0;
   registerMigrationMethods(store, { ...deps, endpointId: identity.endpointId, transfers: new TransferRegistry(clock), stop: async () => {} },

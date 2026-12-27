@@ -1,1 +1,0 @@
-{"jsonrpc":"2.0","id":1,"method":"handoff.readCopy","params":{"conversationId":"conversation-2","offset":0}}

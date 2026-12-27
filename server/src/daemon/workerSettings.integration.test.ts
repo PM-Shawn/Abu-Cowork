@@ -9,6 +9,7 @@ import { buildWorker } from '../../../scripts/build-worker.mjs';
 import { registerDevice, removeDevices } from '../store/devices';
 import { offeredTools, type ModelCall } from '../worker/testing/fakeModelServer';
 import { listDeviceTools } from './connectors';
+import { findInput } from './inputs';
 import { createMigration } from './migration';
 import { REMINDER_DELAY_MS } from './reminders';
 import { pendingItems } from './waits';
@@ -213,7 +214,7 @@ describe('worker settings from the desktops', () => {
     expect(fixture.model.calls).toEqual([]);
 
     await computer.preferences(preferences());
-    fixture.service.resumeInputs('a', { inputIds: [run.id] });
+    fixture.service.sendWaiting('a', findInput(fixture.store, 'a', run.id)!);
     await until(fixture, stateIs(fixture, 'a', 'finished'));
     expect(fixture.model.authorizations).toEqual(['Bearer synced-key-1']);
   }, 60_000);

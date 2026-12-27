@@ -5,7 +5,6 @@ import type { ImageEditRequest } from '@/types/media';
 import { base64ToUint8Array } from '@/utils/base64';
 import { invokeCloud } from './bridge';
 import { CloudRpcError, type CloudClient } from './client';
-import { cloudConnection } from './connection';
 import { copyFiles } from './copyMerge';
 import type { DataLine } from './dataLine';
 import { runOf } from './operations';
@@ -92,9 +91,6 @@ export async function readSnapshot(
   const read = await readAnywhere(call, conversationId, wanted);
   return read === 'deleted' || (read && !SHOWN_AS_COPY.has(read.now.writer)) ? 'gone' : read;
 }
-
-/** Whether the connected server gives a conversation with its messages at one moment. */
-export const givesSnapshots = (): boolean => cloudConnection.connectionClock()?.hello.capabilities?.includes('inputs') === true;
 
 /** The files of the snapshot for the conversation `localId`, with the image edit this computer sent as the message of the active run. */
 export function filesOf(snapshot: ConversationSnapshot, localId: string): ConversationSnapshot['files'] {

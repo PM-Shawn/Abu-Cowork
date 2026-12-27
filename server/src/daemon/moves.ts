@@ -18,7 +18,6 @@ import { PENDING_MIRROR_PREFIX } from './mirrors';
 export const pendingKey = (id: string) => 'handoff:pending:' + id;
 export const readyKey = (id: string) => 'handoff:ready:' + id;
 export const reservationKey = (id: string) => PENDING_MIRROR_PREFIX + id;
-export const refusalKey = (id: string, requestId: string) => 'handoff:refusal:' + JSON.stringify([id, requestId]);
 
 /** How long a package waits for its computer. */
 const COMPLETION_LIMIT_MS = 24 * 60 * 60_000;
@@ -136,12 +135,11 @@ export function closeMove(store: Store, id: string, end: MoveEnd, restore: () =>
   returnOffered(store, id, offeredPlaces(store, id));
   clearMove(store, id);
   restore();
-  const save = store.db.prepare(`INSERT INTO settings(key,value,updated_at,updated_by_device_id) VALUES(?,?,?,?)
-    ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at,updated_by_device_id=excluded.updated_by_device_id`);
   if (notice !== undefined) {
+    const save = store.db.prepare('INSERT INTO settings(key,value,updated_at,updated_by_device_id) VALUES(?,?,?,?)');
     save.run(pendingKey(id), move.id, store.now(), move.deviceId);
     save.run(readyKey(id), notice, store.now(), move.deviceId);
-  } else save.run(refusalKey(id, move.id), end.move === 'failed' ? 'diskFull' : 'cancelled', store.now(), move.deviceId);
+  }
   if (open && recorded) appendEvent(store, id, 'move.ended', { ...endDetails(store, move, end) }, { deviceId: move.deviceId, requestId: move.id });
   removeAfterCommit(store, id, stagedFiles(move.id));
   return { conversationId: id, requestId: move.id, deviceId: move.deviceId };

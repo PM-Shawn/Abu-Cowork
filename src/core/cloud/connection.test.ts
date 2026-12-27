@@ -43,8 +43,8 @@ describe('CloudConnection', () => {
     vi.unstubAllGlobals();
   });
 
-  it.each([[1, 'serverTooOld'], [3, 'clientTooOld']] as const)(
-    'stops at hello and displays the update direction for protocol %i', async (version, expected) => {
+  it.each([[1, ['inputs'], 'serverTooOld'], [2, [], 'serverTooOld'], [3, ['inputs'], 'clientTooOld'], [3, [], 'clientTooOld']] as const)(
+    'stops at hello and displays the update direction for protocol %i with the capabilities %j', async (version, capabilities, expected) => {
       const reply = Promise.withResolvers<string[]>();
       const closed = Promise.withResolvers<{ closeCode: null }>();
       const sent: string[] = [];
@@ -55,7 +55,7 @@ describe('CloudConnection', () => {
           sent.push(method);
           expect(params).toMatchObject({ protocolVersion: 2, minServerProtocol: 2 });
           reply.resolve([JSON.stringify({ ...hello, id, result: {
-            ...hello.result, serverId: SERVER.serverId, protocolVersion: version, minClientProtocol: version,
+            ...hello.result, serverId: SERVER.serverId, protocolVersion: version, minClientProtocol: version, capabilities,
           } })]);
         },
         read() {
@@ -176,19 +176,13 @@ describe('CloudConnection', () => {
       } finally { connection.stop(); }
     });
 
-    it('prepares for a queue that goes on, and for no other change of the queue', async () => {
-      const { connection, prepared, prepare } = await open();
-      prepared.resolve();
-      const change = (action: 'cancel' | 'defer' | 'resume') => connection.on(connection.currentLine()).call('tasks.queue', {
-        conversationId: 'c1', clientRequestId: ID,
-        change: action === 'resume' ? { action, inputIds: [ID] } : { action, inputId: ID },
-      });
+    it('prepares for no change of the queue', async () => {
+      const { connection, prepare } = await open();
       try {
-        await change('cancel');
-        await change('defer');
+        await connection.on(connection.currentLine()).call('tasks.queue', {
+          conversationId: 'c1', clientRequestId: ID, change: { action: 'defer', inputId: ID },
+        });
         expect(prepare).not.toHaveBeenCalled();
-        await change('resume');
-        expect(prepare).toHaveBeenCalledOnce();
       } finally { connection.stop(); }
     });
 
@@ -598,7 +592,7 @@ describe('CloudConnection', () => {
             pushReply(msg.id, {
               serverId: 's1', serverVersion: '0.63.0',
               protocolVersion: 2, minClientProtocol: 2, dataEpoch: 'e1', serverTime: 1_796_860_800_000,
-              capabilities: ['browserTakeover'],
+              capabilities: ['browserTakeover', 'inputs'],
             });
           } else if (msg.method === 'events.subscribe') {
             pushReply(msg.id, { currentSeq: 0 });

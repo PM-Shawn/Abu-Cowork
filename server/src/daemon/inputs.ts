@@ -84,8 +84,6 @@ export interface NewInput {
   broughtBy?: BroughtBy;
   /** The run whose next step may read it. */
   steerRunId?: string;
-  /** It may have run in this conversation before it came here. */
-  mayHaveRun?: boolean;
   /** The messages it was made from, the earliest first, and what the person was shown about them. */
   origin?: readonly InputIdentity[];
   seenFact?: InputFact;
@@ -190,10 +188,9 @@ export function addInput(store: Pick<Store, 'db'>, conversationId: string, input
   if (earlier && ((earlier.state !== 'ended' && earlier.state !== 'handed') || earlier.fact === 'finished')) {
     throw new RpcFailure(RpcErrorCode.invalidParams, 'Duplicate input');
   }
-  const known = earlier ?? { fact: 'never' as const, ran_in: null };
-  const facts = input.mayHaveRun && known.fact === 'never' ? advance(known, 'mayHaveRun', conversationId) : { fact: known.fact, ran_in: known.ran_in };
+  const { fact, ran_in } = earlier ?? { fact: 'never' as const, ran_in: null };
   const place = {
-    ...facts, body, position: lastPosition(store, conversationId) + 1, state: facts.fact === 'never' ? 'queued' as const : 'waiting' as const,
+    fact, ran_in, body, position: lastPosition(store, conversationId) + 1, state: fact === 'never' ? 'queued' as const : 'waiting' as const,
     steer_run_id: input.steerRunId ?? null,
   };
   if (earlier) {
@@ -232,15 +229,15 @@ export function removeInputs(store: Pick<Store, 'db'>, conversationId: string, m
 }
 
 /**
- * The person sends an input again that may have run, and knows it: a new input takes its place in
- * the queue. With `last` it goes to the end, brought by the request that says so.
+ * The person sends an input again that may have run, and knows it: a new input, brought by the
+ * request that says so, goes to the end of the queue.
  */
-export function resendInput(store: Pick<Store, 'db'>, row: InputRow, messageId: string, last?: { broughtBy: BroughtBy }): void {
+export function resendInput(store: Pick<Store, 'db'>, row: InputRow, messageId: string, broughtBy: BroughtBy): void {
   if (findInput(store, row.conversation_id, messageId)) throw new RpcFailure(RpcErrorCode.invalidParams, 'Duplicate input');
   insert(store, {
     ...row, message_id: messageId, origin: JSON.stringify([...inputOrigin(row), { conversationId: row.conversation_id, messageId: row.message_id }]),
     fact: 'never', seen_fact: 'mayHaveRun', ran_in: null, state: 'queued', steer_run_id: null,
-    ...(last && { position: lastPosition(store, row.conversation_id) + 1, brought_by: JSON.stringify(last.broughtBy) }),
+    position: lastPosition(store, row.conversation_id) + 1, brought_by: JSON.stringify(broughtBy),
   });
   endInput(store, row);
 }

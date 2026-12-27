@@ -118,9 +118,7 @@ const RUN_STARTS: ReadonlySet<string> = new Set(['tasks.create', 'tasks.send', '
 /** The request can start a run, or names the team later runs work with. */
 function preparesRun(method: string, params: unknown): boolean {
   if (method === 'tasks.configure') return !!(params as z.input<(typeof methods)['tasks.configure']['params']>).teamId;
-  if (method !== 'tasks.queue') return RUN_STARTS.has(method);
-  const { action } = (params as z.input<(typeof methods)['tasks.queue']['params']>).change;
-  return action === 'resume' || action === 'restore';
+  return RUN_STARTS.has(method);
 }
 
 export class CloudConnection {

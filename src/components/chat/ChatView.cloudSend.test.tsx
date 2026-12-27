@@ -23,6 +23,7 @@ import * as rounds from '@/core/cloud/operationRounds';
 import * as savedCopy from '@/core/cloud/savedCopy';
 import type { LocalOffer } from '@/core/cloud/operations';
 import { operationParams, uuid } from '@/test/cloudOperations';
+import { snapshotAnswer } from '@/test/cloudSnapshot';
 import { runFailureText } from '@/core/cloud/runFailure';
 import { useHandoffStore } from '@/core/cloud/handoffStore';
 import { useChatStore } from '@/stores/chatStore';
@@ -112,13 +113,13 @@ function sizeTranscript() {
   vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(80);
 }
 
-function cloudCopy(message: string) {
-  const files = {
+/** What the server gives of a conversation in the cloud that has `messages`. */
+function cloudCopy(messages: object[]) {
+  return snapshotAnswer({
     'index.json': { version: 1, entries: { 'cloud-9': { id: 'cloud-9', title: 'Reports', createdAt: 1, updatedAt: 2 } } },
-    'messages.jsonl': JSON.stringify({ id: 'first', role: 'user', content: message, timestamp: 1 }) + '\n',
+    'messages.jsonl': messages.map(message => `${JSON.stringify(message)}\n`).join(''),
     'stream-snapshot.json': null, 'checkpoint.json': null,
-  };
-  return { data: Buffer.from(JSON.stringify(files)).toString('base64'), nextOffset: null, snapshotId: 'copy' };
+  });
 }
 
 type Opened = { opId: string; kind: string; line: object; method: string; params: Record<string, unknown>; local?: Record<string, unknown> };
@@ -661,6 +662,7 @@ describe('ChatView cloud sends', () => {
     async function serveConversation(method: string) {
       if (method === 'cloudFolders.list') return { items: [] };
       if (method === 'teams.sync') return { lastPlans: [] };
+      if (method === 'conversations.snapshot') return cloudCopy([FIRST]);
       if (method === 'conversations.read') return { lines: [FIRST], firstLine: 0, lastLine: 0, totalLines: 1 };
       if (method === 'questions.answer') return { ok: true };
       throw new Error(`unexpected ${method}`);
@@ -822,7 +824,7 @@ describe('ChatView cloud sends', () => {
         : method === 'conversations.unwatch' ? { ok: true } : serveConversation(method));
       await openRemote({ ...remote, runId: 'r', compaction: { runId: 'r', state: 'running' } }, 'epoch-1');
       expect(screen.getAllByText(getI18n().chat.compressingContext).length).toBeGreaterThan(0);
-      expect(call).toHaveBeenCalledWith('conversations.read', expect.anything());
+      expect(call).toHaveBeenCalledWith('conversations.snapshot', { conversationId: 'remote', offset: 0 });
       expect(call).not.toHaveBeenCalledWith('conversations.watch', expect.anything());
       expect(useChatStore.getState().conversations.remote.status).toBe('idle');
     });
@@ -863,7 +865,7 @@ describe('ChatView cloud sends', () => {
         : method === 'conversations.unwatch' ? { ok: true } : serveConversation(method));
       await openRemote(remote, 'epoch-1');
       expect(call.mock.calls.map(([method]) => method).filter(method => method.startsWith('conversations.')))
-        .toEqual(['conversations.read', 'conversations.watch']);
+        .toEqual(['conversations.snapshot', 'conversations.watch']);
       const message = { id: 'a', loopId: 'r', timestamp: 2, content: 'Partial reply', isStreaming: true };
       await act(async () => {
         for (const receive of listeners) receive({ type: 'conversation.output', seq: 0, conversationId: remote.id,
@@ -943,8 +945,7 @@ describe('ChatView cloud sends', () => {
       vi.mocked(cloudConnection.getSnapshot).mockReturnValue({ status: 'connected', server: SERVER, revision: 1, dataEpoch: 'epoch-1' });
       const messages = [{ ...FIRST, loopId: 'r' },
         { id: 'a', role: 'assistant' as const, content, timestamp: FIRST.timestamp + 1, loopId: 'r', isStreaming: status === 'running' }];
-      call.mockImplementation(async method => method === 'conversations.read'
-        ? { lines: messages, firstLine: 0, lastLine: 1, totalLines: 2 } : serveConversation(method));
+      call.mockImplementation(async method => method === 'conversations.snapshot' ? cloudCopy(messages) : serveConversation(method));
       await openRemote({ ...remote, status, runId: 'r' });
       expect(screen.getAllByRole('img', { name: 'Abu' })).toHaveLength(1);
       await change('offline', 2);
@@ -960,8 +961,7 @@ describe('ChatView cloud sends', () => {
       vi.mocked(cloudConnection.getSnapshot).mockReturnValue({ status: 'connected', server: SERVER, revision: 1, dataEpoch: 'epoch-1' });
       const messages = [{ ...FIRST, loopId: 'r' },
         { id: 'a', role: 'assistant' as const, content, timestamp: FIRST.timestamp + 1, loopId: 'r', isStreaming: false, ...(ended && { streamEnded: true as const }) }];
-      call.mockImplementation(async method => method === 'conversations.read'
-        ? { lines: messages, firstLine: 0, lastLine: 1, totalLines: 2 } : serveConversation(method));
+      call.mockImplementation(async method => method === 'conversations.snapshot' ? cloudCopy(messages) : serveConversation(method));
       await openRemote({ ...remote, status, runId: 'r' });
       expect(screen.getAllByRole('img', { name: 'Abu' })).toHaveLength(1);
       expect(screen.queryAllByText('思考中')).toHaveLength(lines);
@@ -993,7 +993,7 @@ describe('ChatView cloud sends', () => {
       const state = useCloudTaskStore.getState;
       state().link(localId, 'cloud-9', SERVER.serverId);
       state().applyRunState({ conversationId: 'cloud-9', state: 'running' }, SERVER.serverId);
-      call.mockImplementation(async method => method === 'handoff.readCopy' ? cloudCopy('完成报告') : serveConversation(method));
+      call.mockImplementation(async method => method === 'conversations.snapshot' ? cloudCopy([{ ...FIRST, content: '完成报告' }]) : serveConversation(method));
       await act(async () => { render(<ChatView />); });
       await act(async () => { state().applyRunState({ conversationId: 'cloud-9', state: 'finished' }, SERVER.serverId); });
       expect(useChatStore.getState().conversations[localId].messages[0].content).toBe('完成报告');
@@ -1063,13 +1063,11 @@ describe('ChatView cloud sends', () => {
       let finish!: () => void;
       let fail!: (error: Error) => void;
       const pending = new Promise<void>((resolve, reject) => { finish = resolve; fail = reject; });
-      const read = local ? 'handoff.readCopy' : 'conversations.read';
       call.mockClear();
       call.mockImplementation(async method => {
-        if (method === read) {
+        if (method === 'conversations.snapshot') {
           await pending;
-          if (local) return cloudCopy('完成报告');
-          return { lines: [{ ...FIRST, content: '完成报告' }], firstLine: 0, lastLine: 0, totalLines: 1 };
+          return cloudCopy([{ ...FIRST, content: '完成报告' }]);
         }
         return serveConversation(method);
       });
@@ -1078,7 +1076,7 @@ describe('ChatView cloud sends', () => {
         else state().setConversations([{ ...item, status: mode === 'retry' ? 'failed' : 'finished' }], cloudConnection.getSnapshot());
       });
       expect(state().runHistory[item.id]?.unread).toBe(true);
-      expect(call.mock.calls.map(([method]) => method)).toContain(read);
+      expect(call.mock.calls.map(([method]) => method)).toContain('conversations.snapshot');
       if (mode === 'switch') await act(async () => { useChatStore.getState().createConversation(); });
       if (mode === 'retry') {
         await act(async () => { fail(new CloudDisconnectedError()); });
@@ -1100,7 +1098,7 @@ describe('ChatView cloud sends', () => {
       const pending = new Promise<void>((_, reject) => { fail = reject; });
       let first = true;
       call.mockImplementation(async method => {
-        if (method === 'conversations.read' && first) {
+        if (method === 'conversations.snapshot' && first) {
           first = false;
           await pending;
         }
@@ -1123,12 +1121,11 @@ describe('ChatView cloud sends', () => {
     });
 
     it('shares a single server transcript with the running step and plan only while open', async () => {
-      call.mockImplementation(async method => method === 'conversations.read' ? {
-        lines: [FIRST, { id: 'm2', role: 'assistant', content: '', timestamp: FIRST.timestamp + 1,
+      call.mockImplementation(async method => method === 'conversations.snapshot' ? cloudCopy([
+        FIRST, { id: 'm2', role: 'assistant', content: '', timestamp: FIRST.timestamp + 1,
           plannedSteps: [{ index: 1, description: 'Prepare report', status: 'in_progress' }],
-          toolCalls: [{ id: 'read', name: 'read_file', input: {} }] }],
-        firstLine: 0, lastLine: 1, totalLines: 2,
-      } : serveConversation(method));
+          toolCalls: [{ id: 'read', name: 'read_file', input: {} }] },
+      ]) : serveConversation(method));
       await openRemote();
       const panel = render(<><PanelTitleBar /><RightPanel /></>);
       const press = (name: string | RegExp) => fireEvent.click(screen.getByRole('button', { name }));
@@ -1139,7 +1136,7 @@ describe('ChatView cloud sends', () => {
       expect(panel.container).toHaveTextContent('Prepare report');
       expect(usePreviewStore.getState().currentConversationId).toBe(remote.id);
       expect(within(panel.container).getByText('Prepare report')).toBeVisible();
-      expect(call.mock.calls.filter(([method]) => method === 'conversations.read')).toHaveLength(1);
+      expect(call.mock.calls.filter(([method]) => method === 'conversations.snapshot')).toHaveLength(1);
       press('关闭 任务摘要');
       expect(usePreviewStore.getState().tabs).toHaveLength(0);
       press('隐藏面板');
@@ -1249,7 +1246,7 @@ describe('ChatView cloud sends', () => {
         expect(screen.queryByDisplayValue(remote.title)).toBeNull();
         expect(screen.queryByRole('group', { name: '等你确认' })).toBeNull();
         expect(useToastStore.getState().toasts).toHaveLength(0);
-        expect(call.mock.calls.filter(([method]) => method === 'conversations.read')).toHaveLength(revision);
+        expect(call.mock.calls.filter(([method]) => method === 'conversations.read')).toHaveLength(revision - 1);
         const badge = screen.getByTestId('conversation-location-badge').parentElement!;
         fireEvent.pointerMove(badge, { pointerType: 'mouse' });
         await act(() => vi.advanceTimersByTimeAsync(550));
@@ -1325,7 +1322,7 @@ describe('ChatView cloud sends', () => {
     it.each([true, false])('checks the new list before reading after reconnect (deleted: %s)', async (deleted) => {
       const change = watchConnection();
       await openRemote();
-      const reads = () => call.mock.calls.filter(([method]) => method === 'conversations.read');
+      const reads = () => call.mock.calls.filter(([method]) => method === 'conversations.snapshot');
       expect(reads()).toHaveLength(1);
       await change('offline', 1);
       await change('connected', 2);
@@ -1342,7 +1339,7 @@ describe('ChatView cloud sends', () => {
     it('shows a retryable load error when the server transcript cannot be read', async () => {
       let failed = false;
       call.mockImplementation(async (method: string) => {
-        if (method === 'conversations.read' && !failed) {
+        if (method === 'conversations.snapshot' && !failed) {
           failed = true;
           throw new Error('Unreadable transcript');
         }
@@ -1353,7 +1350,7 @@ describe('ChatView cloud sends', () => {
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: getI18n().common.retry })); });
       expect(screen.queryByRole('alert')).toBeNull();
       expect(screen.getByTitle('Report')).toBeInTheDocument();
-      expect(call.mock.calls.filter(([method]) => method === 'conversations.read')).toHaveLength(2);
+      expect(call.mock.calls.filter(([method]) => method === 'conversations.snapshot')).toHaveLength(2);
     });
 
     it('keeps the title of a server-only conversation read-only', async () => {
@@ -1374,7 +1371,7 @@ describe('ChatView cloud sends', () => {
       </>);
       await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Report/ })); });
       expect(screen.getByText('Format?')).toBeInTheDocument();
-      expect(call).toHaveBeenCalledWith('conversations.read', expect.objectContaining({ id: 'remote' }));
+      expect(call).toHaveBeenCalledWith('conversations.snapshot', { conversationId: 'remote', offset: 0 });
       fireEvent.change(document.querySelector('[data-chat-composer]')!, { target: { value: 'HTML' } });
       await pressEnter();
       expect(call).toHaveBeenCalledWith('questions.answer', expect.objectContaining({ questionId: 'q', answer: { chatReply: 'HTML' } }));

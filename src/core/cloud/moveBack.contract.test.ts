@@ -31,6 +31,7 @@ import { recordImageEdit } from '../../../server/src/daemon/imageEdits';
 import { addInput, findInput, holdAfter, type NewInput } from '../../../server/src/daemon/inputs';
 import { conversationDirectory } from '../../../server/src/daemon/runState';
 import { ID, openConversation } from '../../../server/src/daemon/testing/conversationFixture';
+import { mayHaveRun } from '../../../server/src/daemon/testing/conversationMoves';
 import { fileTransport, openFileSession, type FileSession } from '../../../server/src/daemon/testing/fileServer';
 import { registerTeamMethods, syncTeams } from '../../../server/src/daemon/teams';
 import { workspaceDirectory } from '../../../server/src/daemon/workspaces';
@@ -563,7 +564,8 @@ describe('a conversation that moves back to this computer', { timeout: 60_000 },
 
   it('says who ended the move, and why', async () => {
     const uncertain = randomUUID();
-    waiting(uncertain, { mayHaveRun: true }, true);
+    waiting(uncertain, {}, true);
+    mayHaveRun(cloud.store, ID, uncertain);
     changes = [CHANGE];
     vi.mocked(writeBack).mockResolvedValue({ status: 'needsFolder', conversationId: ID });
     await moveBackToThisComputer(ID);

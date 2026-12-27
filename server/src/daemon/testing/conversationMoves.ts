@@ -5,6 +5,7 @@ import { vi } from 'vitest';
 import { CLOUD_ATTACHMENT_DIR } from '@/core/cloud/attachments';
 import { handoffPayload, packageDigestSource, type InputRecord, type methods } from '@abu/protocol';
 import type { z } from 'zod';
+import type { Store } from '../../store/store';
 import { newRequestId } from '../../testing/linkFixture';
 import { addInput, digestOfInput, holdAfter, type NewInput } from '../inputs';
 import { unfinishedMove } from '../moves';
@@ -17,17 +18,34 @@ export type MovedPackage = TransferParams['package'];
 
 const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
 
+/** The digest that names the package in `handoff.toCloud`. */
+export const digestOfPackage = (packet: MovedPackage) => sha256(packageDigestSource(packet));
+
+/** The version every computer reads of the conversation now, as `handoff.reclaim` takes it. */
+export function versionOf(store: Pick<Store, 'db'>, conversationId: string): { seq: number; contentRevision: number } {
+  const row = store.db.prepare(`SELECT content_revision, (SELECT seq FROM conversation_heads WHERE conversation_id = id) AS seq
+    FROM conversations WHERE id = ?`).get(conversationId)!;
+  return { seq: Number(row.seq ?? 0), contentRevision: Number(row.content_revision) };
+}
+
+/** The message waits for the person, because it may have run in its conversation. */
+export function mayHaveRun(store: Pick<Store, 'db'>, conversationId: string, messageId: string): void {
+  store.db.prepare("UPDATE inputs SET fact = 'mayHaveRun', ran_in = conversation_id, state = 'waiting' WHERE conversation_id = ? AND message_id = ?")
+    .run(conversationId, messageId);
+}
+
 /** Moves of the fixture's conversation between the server and a computer, as the computer asks for them. */
 export function conversationMoves(f: Fixture) {
   const revision = async (session: FileSession) =>
     (await session.client.call('conversations.list', {})).items.find(({ id }) => id === ID)?.locationRevision ?? 0;
 
   /** A message of the person that waits in the conversation. */
-  function addWaiting(messageId: string, more: Partial<NewInput> = {}): void {
+  function addWaiting(messageId: string, { uncertain = false, ...more }: Partial<NewInput> & { uncertain?: boolean } = {}): void {
     addInput(f.store, ID, {
       messageId, source: 'user', hidden: false, content: `Words of ${messageId}`, timestamp: 1,
       broughtBy: { deviceId: f.desk.device.deviceId, requestId: newRequestId(), kind: 'send' }, ...more,
     });
+    if (uncertain) mayHaveRun(f.store, ID, messageId);
     f.store.db.prepare('INSERT OR IGNORE INTO conversation_heads(conversation_id, seq) VALUES(?, 0)').run(ID);
   }
 
@@ -41,9 +59,9 @@ export function conversationMoves(f: Fixture) {
       if (unfinishedMove(f.store, ID)?.state !== 'ready') throw new Error('The package is not ready');
     });
     const chunks: Buffer[] = [];
-    let packageVersion: number | undefined;
+    let packageVersion = 0;
     for (let offset: number | null = 0; offset !== null;) {
-      const answer: { data: string; nextOffset: number | null; packageVersion?: number } =
+      const answer: { data: string; nextOffset: number | null; packageVersion: number } =
         await session.client.call('handoff.pending.read', { conversationId: ID, requestId, offset });
       chunks.push(Buffer.from(answer.data, 'base64'));
       ({ nextOffset: offset, packageVersion } = answer);
@@ -56,7 +74,7 @@ export function conversationMoves(f: Fixture) {
   /** The computer gives the conversation to the cloud. */
   async function giveToCloud(session: FileSession, packet: MovedPackage, more: Partial<TransferParams> = {}) {
     return session.client.call('handoff.toCloud', {
-      conversationId: ID, locationRevision: await revision(session), package: packet, packageSha256: sha256(packageDigestSource(packet)),
+      conversationId: ID, locationRevision: await revision(session), package: packet, packageSha256: digestOfPackage(packet),
       origin: { deviceId: session.device.deviceId }, clientRequestId: newRequestId(), ...more,
     });
   }

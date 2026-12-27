@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { inputDigestSource } from '@abu/protocol';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { Store } from '../store/store';
+import { mayHaveRun } from './testing/conversationMoves';
 import { testStore } from '../testing/fixtures';
 import {
   acceptSteering, addInput, advance, continueQueue, conversationsWithQueue, endInput, endRetryWait, findInput, finishStopped, grantInput, handInputs,
@@ -61,12 +62,12 @@ describe('taking an input', () => {
     expect(() => add('one')).toThrow('Duplicate input');
   });
 
-  it('has one that may have run wait for the person, also when that is known from here alone', () => {
-    add('one', { mayHaveRun: true });
-    expect(row('one')).toMatchObject({ state: 'waiting', fact: 'mayHaveRun', ran_in: 'a' });
+  it('has one that may have run wait for the person when it comes back', () => {
+    add('one');
+    mayHaveRun(store, 'a', 'one');
     endInput(store, row('one'));
     add('one');
-    expect(row('one')).toMatchObject({ state: 'waiting', fact: 'mayHaveRun' });
+    expect(row('one')).toMatchObject({ state: 'waiting', fact: 'mayHaveRun', ran_in: 'a' });
   });
 });
 
@@ -93,13 +94,15 @@ describe('the queue', () => {
     expect(nextInput(store, 'a')?.message_id).toBe('two');
   });
 
-  it('sends one again as a new input at the same place, which names where it came from', () => {
-    add('one', { mayHaveRun: true });
+  it('sends one again as a new input at the end, which names where it came from and the request that brought it', () => {
+    add('one');
+    mayHaveRun(store, 'a', 'one');
     add('two');
-    resendInput(store, row('one'), 'one-again');
-    expect(order()).toEqual(['one-again', 'two']);
+    const broughtBy = { deviceId: 'desk', requestId: 'again', kind: 'send' as const };
+    resendInput(store, row('one'), 'one-again', broughtBy);
+    expect(order()).toEqual(['two', 'one-again']);
     expect(row('one-again')).toMatchObject({
-      state: 'queued', fact: 'never', ran_in: null, origin: JSON.stringify([{ conversationId: 'a', messageId: 'one' }]),
+      state: 'queued', fact: 'never', ran_in: null, brought_by: JSON.stringify(broughtBy), origin: JSON.stringify([{ conversationId: 'a', messageId: 'one' }]),
     });
     expect(inputText(row('one-again'))).toBe('Words of one');
     expect(row('one')).toMatchObject({ state: 'ended', fact: 'mayHaveRun', body: null });
@@ -241,7 +244,8 @@ it('hands the person\'s open messages to the computer and ends its own', () => {
   add('saved');
   run('saved');
   add('open');
-  add('uncertain', { mayHaveRun: true });
+  add('uncertain');
+  mayHaveRun(store, 'a', 'uncertain');
   add('hidden', { hidden: true, source: 'handoff' });
   holdAfter(store, 'a', 'failure');
   handInputs(store, 'a', 'desk', 'move-1', new Set(['saved']));
@@ -259,7 +263,8 @@ it('offers messages to a computer and puts them back as they stood', () => {
   add('retrying');
   run('retrying');
   retryInput(store, row('retrying'), 'environmentStartFailed');
-  add('uncertain', { mayHaveRun: true });
+  add('uncertain');
+  mayHaveRun(store, 'a', 'uncertain');
   add('later');
   const before = openInputs(store, 'a');
   const places = before.map(({ message_id: messageId, state, position }) => ({ messageId, state: state as 'queued' | 'waiting', position }));

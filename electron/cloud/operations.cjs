@@ -388,6 +388,10 @@ function createOperations(db, now, files, inputs) {
       return actions[action](rules.operationRequests[action].parse(request), sender);
     },
 
+    /** Whether the request ends a move to this computer that the server holds and no record here asked for. */
+    endsUnknownMove: ({ method, params }) => method === 'handoff.toDevice.revoke'
+      && !list().some(op => op.params.clientRequestId === params.targetRequestId),
+
     /**
      * Saves the record as sent when `message` is a request it may write to this connection now.
      * `server` and `reads` tell which data the connection reaches. The caller writes the request

@@ -18,7 +18,7 @@ import {
   sendQueuedInputAfterRun,
 } from '@/core/agent/userInputQueue';
 import { runQueuedInputs } from '@/core/agent/queuedInputRun';
-import { decideQueuedInput, queuedInputActions } from '@/core/cloud/opRunner';
+import { dropQueuedInput, queuedInputActions } from '@/core/cloud/opRunner';
 import { putInputBack, putWordsBack } from '@/core/cloud/messageEdits';
 import { focusComposer } from './composerFocus';
 import { useChatStore } from '@/stores/chatStore';
@@ -68,7 +68,7 @@ function QueuedMessagesStrip({
   copy?: CloudCopy;
   onChangeCloud?: (row: WaitingRow, action: 'send' | 'return' | 'drop' | 'defer') => Promise<void>;
   onRetryNow?: (wait: SeenWait) => Promise<void>;
-  onResumeCloud?: (items: QueuedInput[]) => Promise<boolean>;
+  onResumeCloud?: (rows: WaitingRow[]) => Promise<void>;
   offline?: boolean;
 }) {
   const { t } = useI18n();
@@ -91,7 +91,8 @@ function QueuedMessagesStrip({
   );
   if (visible.length === 0) return waitNote ? <div className="flex flex-col items-end">{waitNote}</div> : null;
   const held = remote?.filter(item => item.paused) ?? [];
-  const pending = held.length ? held : local.filter(item => localReadOnly || canRunQueuedInput(conversationId, item));
+  // The queue of a conversation in the cloud is the server's.
+  const pending = held.length || onResumeCloud ? held : local.filter(item => localReadOnly || canRunQueuedInput(conversationId, item));
   const isPaused = (pending.length > 0 && isUserInputQueuePaused(conversationId)) || held.length > 0;
   const pausedLine = (): string | undefined => {
     if (isRunning) return t.queueStrip.pausedWhileRunning;
@@ -104,7 +105,6 @@ function QueuedMessagesStrip({
     return copy.hold === 'user' && !noted ? t.queueStrip.paused : undefined;
   };
   const line = pausedLine();
-  const needsDesktop = localReadOnly && pending.some(item => !canQueueInCloud(item));
   const goingOn = !!asked?.some(({ kind }) => kind === 'continue');
   const isDecided = (id: string) => !!asked?.some(({ messageId }) => messageId === id);
 
@@ -138,7 +138,7 @@ function QueuedMessagesStrip({
   // 「继续队列」 sends the waiting messages as their own turns. While a task runs
   // that would hand them to it as new messages; they wait for it to end.
   const handleResume = async () => {
-    if (!isPaused || resuming.current || goingOn || isRunning || offline || needsDesktop) return;
+    if (!isPaused || resuming.current || goingOn || isRunning || offline) return;
     resuming.current = true;
     setIsResuming(true);
     try {
@@ -147,9 +147,7 @@ function QueuedMessagesStrip({
       }
       if (getQueuedInputs(conversationId) !== items) return;
       if (onResumeCloud) {
-        if (await onResumeCloud(pending) && !held.length) {
-          for (const item of pending) await decideQueuedInput(conversationId, item, 'send');
-        }
+        await onResumeCloud(held);
         return;
       }
       await runQueuedInputs(conversationId, pending, () => announceChatTurnScrollIntent({ conversationId, source: 'queue-resume' }));
@@ -226,7 +224,7 @@ function QueuedMessagesStrip({
                 onClick={() => {
                   if (row) return void change(row, 'drop');
                   if (qi.teamConfirmationRetryId) useTeamConfirmationStore.getState().revoke(qi.teamConfirmationRetryId);
-                  void decideQueuedInput(conversationId, qi, 'drop');
+                  void dropQueuedInput(conversationId, qi);
                   if (qi.imageEditRequest) void discardImageEdit(conversationId, qi.imageEditRequest).then(undefined, error => {
                     useToastStore.getState().addToast({ type: 'error', title: t.media.editUnavailable, message: String(error) });
                   });
@@ -241,7 +239,7 @@ function QueuedMessagesStrip({
       })}
       {waitNote}
       {failed && failureReason && <p className="max-w-3/4 text-ui-sm wrap-anywhere text-danger">{failureReason}</p>}
-      {isPaused && (!localReadOnly || onResumeCloud) && !locked && !needsDesktop && (
+      {isPaused && (!localReadOnly || onResumeCloud) && !locked && (
         <div className="flex items-center gap-2 text-ui-sm text-label-tertiary">
           {/* While another task runs the stopped reply is not what is on screen:
               the line says when the queue can go on, and is the button's reason. */}

@@ -111,7 +111,7 @@ describe.each([['a restore', false], ['undoing a restore', true]])('the messages
   it('wait for the person, as never run only when both data held them so', async () => {
     moves.addWaiting('untouched');
     moves.addWaiting('dropped');
-    moves.addWaiting('resent', { mayHaveRun: true });
+    moves.addWaiting('resent', { uncertain: true });
     moves.addWaiting('finished');
     moves.addWaiting('saved');
     f.store.db.prepare("UPDATE inputs SET prep_attempt = 2, prep_reason = 'startFailed' WHERE message_id = 'untouched'").run();

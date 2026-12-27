@@ -68,7 +68,7 @@ describe('a computer that is removed', () => {
       conversationId: ID, version: { seq: now.seq, contentRevision: now.contentRevision }, clientRequestId: newRequestId(),
     });
     expect(taken).toMatchObject({ place: 'taken', records: [{ messageId: 'unconfirmed', fact: 'mayHaveRun' }], now: { writer: 'caller' } });
-    expect(await moves.giveToCloud(f.desk, { ...packet, queuedInputs: undefined, inputs: undefined })).toMatchObject({ ok: true, now: { writer: 'cloud' } });
+    expect(await moves.giveToCloud(f.desk, { ...packet, inputs: undefined })).toMatchObject({ ok: true, now: { writer: 'cloud' } });
   });
 
   it('ends the move it asked for, and the conversation waits for the person', async () => {

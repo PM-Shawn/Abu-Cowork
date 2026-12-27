@@ -148,7 +148,7 @@ export interface EnqueueRequest {
   goal?: { goalId: string; revision: number; round: number };
   goalRoundBaseline?: { toolCalls: number };
   /** The id and time of a message that has its own; otherwise it takes the run's id. */
-  queuedInput?: Pick<HandoffInput, 'id' | 'timestamp'>;
+  queuedInput?: Pick<ReturnedInput, 'id' | 'timestamp'>;
   /** The input of the queue this run takes. */
   queued?: InputRow;
   /** The person's words where the run is told more than them, and the files they came with. */
@@ -180,7 +180,7 @@ const environmentLossMessage = {
   changed: 'Environment parameters changed',
 };
 
-type HandoffInput = NonNullable<z.output<typeof methods['handoff.toCloud']['params']>['package']['queuedInputs']>[number];
+type ReturnedInput = NonNullable<z.output<typeof methods['tasks.stop']['result']['options'][0]>['queuedInputs']>[number];
 /** A message of a device for a conversation whose run is not over. */
 export interface FollowUp {
   id: string;
@@ -803,26 +803,12 @@ export class RunService {
     return openInputs(this.store, id).filter(row => row.state !== 'running');
   }
 
-  /** The person's messages the conversation has not saved: what a stop gives back, or what a move takes along. */
-  private unsavedInputs(id: string, stopping: boolean): InputRow[] {
+  /** The person's messages the conversation has not saved, which a stop gives back. One a worker was given stays in the conversation. */
+  private unsavedInputs(id: string): InputRow[] {
     const rows = openInputs(this.store, id).filter(row => !row.hidden);
     if (rows.every(isPending)) return rows;
     const saved = this.savedInputIds(id);
-    return rows.filter(row => {
-      if (isPending(row)) return true;
-      if (isSaved(row, saved) || !isMessage(row)) return false;
-      // A worker was given it: a stop keeps it in the conversation, a move takes it along for the person to confirm.
-      return row.state !== 'running' || !stopping;
-    });
-  }
-
-  transferableInputs(id: string): HandoffInput[] {
-    const held = holdOf(this.store, id) !== 'none';
-    return this.unsavedInputs(id, false).map(row => {
-      const mayHaveRun = row.fact === 'mayHaveRun';
-      return { id: row.message_id, text: inputText(row), timestamp: inputBody(row).timestamp, ...(mayHaveRun && { mayHaveRun }),
-        ...((held || mayHaveRun || row.state === 'waiting') && { paused: true }) };
-    });
+    return rows.filter(row => isPending(row) || (!isSaved(row, saved) && isMessage(row) && row.state !== 'running'));
   }
 
   /** The messages a move of the conversation takes along. */
@@ -942,12 +928,6 @@ export class RunService {
     });
   }
 
-  pendingHandoffInputs(id: string): HandoffInput[] {
-    return openInputs(this.store, id).filter(row => !row.hidden && isPending(row)).map(row => ({
-      id: row.message_id, text: inputText(row), timestamp: inputBody(row).timestamp, ...(row.fact === 'mayHaveRun' && { mayHaveRun: true }),
-    }));
-  }
-
   private savedInputIds(id: string) {
     return savedInputIds(this.store, id);
   }
@@ -990,17 +970,14 @@ export class RunService {
     });
   }
 
-  changeInput(id: string, inputId: string, action: 'defer' | 'cancel'): void {
+  /** The message waits for a turn of its own. */
+  deferWaiting(id: string, inputId: string): void {
     this.store.transaction(() => {
       this.requireCloudConversation(id);
       const row = findInput(this.store, id, inputId);
       if (!row || row.hidden || !isPending(row)) return;
       const held = holdOf(this.store, id) !== 'none';
-      if (action === 'defer') deferInput(this.store, row);
-      else {
-        endInput(this.store, row);
-        holdAfter(this.store, id, 'drop');
-      }
+      deferInput(this.store, row);
       this.inputsChanged(id, held);
     });
   }
@@ -1043,7 +1020,7 @@ export class RunService {
   sendWaiting(id: string, row: InputRow, resent?: { messageId: string; broughtBy: BroughtBy }): void {
     this.store.transaction(() => {
       if (resent) {
-        resendInput(this.store, row, resent.messageId, { broughtBy: resent.broughtBy });
+        resendInput(this.store, row, resent.messageId, resent.broughtBy);
         resendImageEdit(this.store, id, row.message_id, resent.messageId);
       } else sendInput(this.store, row);
       this.completeRunSettings(id);
@@ -1130,39 +1107,6 @@ export class RunService {
     if (last) this.stageState(String(last.id));
   }
 
-  resumeInputs(id: string, request: HandoffInput[] | { inputIds: string[] }): void {
-    this.store.transaction(() => {
-      this.requireCloudConversation(id);
-      const rows = this.waitingInputs(id);
-      const visible = rows.filter(row => !row.hidden);
-      const restoring = Array.isArray(request);
-      const ids = restoring ? request.map(item => item.id) : request.inputIds;
-      const saved = this.savedInputIds(id);
-      const held = holdOf(this.store, id) !== 'none';
-      if (this.activeRun(id) || !ids.length || new Set(ids).size !== ids.length
-        || ids.some(key => saved.has(key) || saved.has(`steer-${key}`))
-        || (restoring ? rows.length !== 0 || ids.some(key => findInput(this.store, id, key)?.fact === 'finished')
-          : visible.length !== ids.length
-            || visible.some((row, i) => !(held || row.state === 'waiting') || !isPending(row) || row.message_id !== ids[i]))) {
-        throw new RpcFailure(RpcErrorCode.invalidParams, 'Cannot resume this queue');
-      }
-      if (restoring) {
-        for (const { id: messageId, text, timestamp, mayHaveRun } of request) {
-          addInput(this.store, id, { messageId, source: 'user', hidden: false, content: text, timestamp, mayHaveRun });
-        }
-      }
-      for (const row of openInputs(this.store, id)) {
-        if (row.state !== 'waiting' || row.fact !== 'mayHaveRun') continue;
-        const messageId = randomUUID();
-        resendInput(this.store, row, messageId);
-        resendImageEdit(this.store, id, row.message_id, messageId);
-      }
-      continueQueue(this.store, id);
-      holdAfter(this.store, id, 'continue');
-      this.startNextInput(id);
-    });
-  }
-
   /** Ends the messages the conversation has here, for one that is deleted or that a computer takes back. */
   private endInputs(id: string): void {
     this.store.transaction(() => {
@@ -1178,20 +1122,6 @@ export class RunService {
         if (goalId !== null) this.goals.pauseGoal(id, goalId, () => {});
       }
       this.store.afterCommit(() => this.checkIdleEnvironment(id));
-    });
-  }
-
-  /** Takes the messages a conversation came with, and goes on with its work after them. */
-  queueHandoffInputs(id: string, inputs: HandoffInput[], continuation: string, broughtBy?: BroughtBy): void {
-    this.store.transaction(() => {
-      for (const { id: messageId, text, timestamp, mayHaveRun } of inputs) {
-        if (findInput(this.store, id, messageId)?.fact === 'finished') continue;
-        addInput(this.store, id, { messageId, source: 'user', hidden: false, content: text, timestamp, mayHaveRun, broughtBy });
-      }
-      addInput(this.store, id, { messageId: randomUUID(), source: 'handoff', hidden: true, content: continuation, timestamp: this.store.now(), broughtBy });
-      if (inputs.some(input => input.paused && !input.mayHaveRun)) holdAfter(this.store, id, 'pausedHere');
-      holdAfter(this.store, id, 'toCloud');
-      this.startNextInput(id);
     });
   }
 
@@ -3430,11 +3360,11 @@ export class RunService {
   }
 
   /** `tasks.stop`: a running run is aborted by its worker, a queued or waiting one ends now. */
-  stopConversation(conversationId: string, by?: string): HandoffInput[] {
+  stopConversation(conversationId: string, by?: string): ReturnedInput[] {
     return this.store.transaction(() => {
       this.endMove(conversationId, { endedBy: 'stopped', by });
-      const returned = this.unsavedInputs(conversationId, true);
-      const inputs: HandoffInput[] = returned.map(row => ({
+      const returned = this.unsavedInputs(conversationId);
+      const inputs: ReturnedInput[] = returned.map(row => ({
         id: row.message_id, text: inputText(row), timestamp: inputBody(row).timestamp, ...(row.fact === 'mayHaveRun' && { mayHaveRun: true }),
       }));
       for (const row of returned) endInput(this.store, row);
@@ -3564,7 +3494,7 @@ export class RunService {
   pauseGoal(conversationId: string, goalId: string): GoalChange {
     return this.store.transaction(() => {
       this.requireCloudConversation(conversationId);
-      let queuedInputs: HandoffInput[] = [];
+      let queuedInputs: ReturnedInput[] = [];
       const result = this.goals.pauseGoal(conversationId, goalId, id => { queuedInputs = this.stopConversation(id); });
       const answer = this.goalAnswer(conversationId, result);
       return answer.ok && queuedInputs.length ? { ...answer, queuedInputs } : answer;
@@ -3595,13 +3525,11 @@ export class RunService {
 
   /**
    * `handoff.reclaim`: a computer continued the conversation after the backup the server was
-   * restored from. Its move back ends and its run stops with `restoredElsewhere`. With `handoffId`
-   * the messages of the person go to that computer, which confirms them under this id.
+   * restored from. Its move back ends and its run stops with `restoredElsewhere`. The messages of
+   * the person go to that computer, which confirms them under `handoffId`.
    */
-  reclaimConversation(conversationId: string, by: string, handoffId?: string): void {
-    this.endConversationWork(conversationId, { endedBy: 'reclaimed', by }, 'restoredElsewhere', () => {
-      if (handoffId !== undefined) this.handInputs(conversationId, by, handoffId);
-    });
+  reclaimConversation(conversationId: string, by: string, handoffId: string): void {
+    this.endConversationWork(conversationId, { endedBy: 'reclaimed', by }, 'restoredElsewhere', () => this.handInputs(conversationId, by, handoffId));
   }
 
   private endConversationWork(conversationId: string, end: MoveCause, reason?: RunFailureReason, hand?: () => void): void {
@@ -3915,9 +3843,7 @@ export function registerRunMethods(router: MethodRouter, get: () => RunService |
   router.guard('tasks.stop', ({ conversationId }) => finished(conversationId));
   router.guard('tasks.queue', ({ conversationId }) => finished(conversationId));
   router.registerCommand('tasks.queue', about('queue'), ({ conversationId, change }) => {
-    if (change.action === 'restore') runs().resumeInputs(conversationId, change.inputs);
-    else if (change.action === 'resume') runs().resumeInputs(conversationId, change);
-    else runs().changeInput(conversationId, change.inputId, change.action);
+    runs().deferWaiting(conversationId, change.inputId);
     return { ok: true };
   });
   router.guard('tasks.configure', ({ conversationId }) => finished(conversationId));

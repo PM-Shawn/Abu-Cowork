@@ -944,6 +944,7 @@ describe('connectors in cloud runs', () => {
           plannedSteps: [],
           permissionMode: 'standard',
         },
+        packageSha256: 'a'.repeat(64),
       })).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
 
       // New cloud task via RunService.enqueue, tasks.send and tasks.create(uploadId) are rejected.

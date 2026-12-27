@@ -60,8 +60,7 @@ function working(method: string, params: Record<string, unknown>): ScriptedReply
       },
     } };
     case 'handoff.pending': return { result: { items: [], nextAfter: null } };
-    case 'conversations.snapshot':
-    case 'handoff.readCopy': return refused(RpcErrorCode.notFound);
+    case 'conversations.snapshot': return refused(RpcErrorCode.notFound);
     case 'conversations.list': return { result: {
       items: [...created].map(id => ({
         id, title: 'Task', location: 'cloud', locationCurrent: true, status: 'queued', updatedAt: 1, contentRevision: 1, workspaceKind: 'upload',

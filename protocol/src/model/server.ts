@@ -1058,15 +1058,6 @@ function applyCommand(s: Server, device: DeviceId, cmd: Command): Answer {
       }
       return record(outcome({ place: 'taken', handed: handedTo(c, device) }), false);
     }
-    case 'release': {
-      const w = c.writer;
-      if (w.at === 'device' && !w.valid && w.fromBackup && w.device === device) {
-        c.writer = { at: 'cloud', fromBackup: true };
-        c.locationRevision += 1;
-        return record(outcome({ place: 'released' }), false);
-      }
-      return record(outcome({ place: 'elsewhere' }), false);
-    }
   }
 }
 
@@ -1307,7 +1298,6 @@ const COMMAND_KINDS = new Set<string>([
   'pause',
   'continue',
   'reclaim',
-  'release',
 ]);
 
 export function isCommand(request: Request): request is Command {

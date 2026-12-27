@@ -12,8 +12,6 @@ const line = z.strictObject({ serverId: id, deviceId: id, dataEpoch: id });
 const origin = line.extend({ conversationId: id });
 const location = origin.extend({ localConversationId: id });
 const target = location.extend({ messageId: id });
-/** A transfer recorded without an epoch. */
-const withoutEpoch = { dataEpoch: z.literal('') };
 const input = z.strictObject({
   id, text: z.string(), timestamp: z.int().nonnegative(), mayHaveRun: z.boolean().optional(), paused: z.boolean().optional(),
   cloudOrigin: origin.optional(),
@@ -23,7 +21,7 @@ const inputBatch = location.extend({ inputs: z.array(input) }).refine(
     && o.dataEpoch === p.dataEpoch && o.conversationId === p.conversationId)), 'Input owner mismatch');
 
 export const localInput = location.extend({
-  dataEpoch: id.optional(), record: inputRecord, position: z.int(), state: z.enum(['queued', 'waiting', 'running', 'ended']),
+  record: inputRecord, position: z.int(), state: z.enum(['queued', 'waiting', 'running', 'ended']),
   accepted: z.boolean(), opId: id.nullable(),
   /** Where the files of the message are on this computer, by their names. */
   files: z.record(z.string(), id),
@@ -52,19 +50,12 @@ export const pendingRequests = {
   'inputs.keepFiles': target.extend({ files: z.record(z.string(), id) }),
   /** The server knows that the messages of the move arrived. */
   'inputs.confirm': location.extend({ handoffId: id }),
-  'inputs.save': z.union([
-    inputBatch.safeExtend({ saved: z.array(id).optional(), installed: z.array(id).optional(), handoffId: id.optional() }),
-    inputBatch.safeExtend({
-      ...withoutEpoch, handoffId: id, saved: z.array(id),
-      inputs: z.array(input.extend({ cloudOrigin: origin.extend(withoutEpoch).optional() })),
-    }),
-  ]),
+  'inputs.save': inputBatch.safeExtend({ saved: z.array(id).optional(), installed: z.array(id).optional(), handoffId: id.optional() }),
   'inputs.decide': z.union([
-    target.extend({ decision: z.enum(['drop', 'send']) }),
-    target.extend({ ...withoutEpoch, decision: z.literal('drop') }),
+    target.extend({ decision: z.literal('drop') }),
     // The message as the message field holds it. The main process adds what it knows about it.
     target.extend({
-      dataEpoch: z.string(), decision: z.literal('return'),
+      decision: z.literal('return'),
       offer: z.strictObject({ opId: z.uuidv4(), task: localTask.omit({ record: true }) }),
     }).refine(({ localConversationId, offer }) => offer.task.conversationId === localConversationId, 'Input owner mismatch'),
   ]),

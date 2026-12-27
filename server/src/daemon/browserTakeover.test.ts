@@ -142,7 +142,7 @@ function withBrowserHandoff(test: (fixture: BrowserFixture, move: (id: string) =
         await ready.promise;
       } finally { off(); }
       expect(store.db.prepare('SELECT value FROM settings WHERE key=?').get('handoff:ready:' + conversationId)?.value).toBe('ready');
-      return () => desk.client.call('handoff.cancel', { conversationId, requestId, clientRequestId: newRequestId() });
+      return () => desk.client.call('handoff.toDevice.revoke', { conversationId, targetRequestId: requestId, clientRequestId: newRequestId() });
     }
     const stop = (conversationId: string) => desk.client.call('tasks.stop', { conversationId, clientRequestId: newRequestId() });
     try { await test(fixture, move, stop); } finally { await desk.close(); }
@@ -1042,7 +1042,7 @@ it('synchronizes conversations.status with runs.state while interruptBrowserRun 
       });
       const releaseB = Promise.withResolvers<void>();
       try {
-        await desk.client.call('handoff.cancel', { conversationId: 'a', requestId, clientRequestId: newRequestId() });
+        await desk.client.call('handoff.toDevice.revoke', { conversationId: 'a', targetRequestId: requestId, clientRequestId: newRequestId() });
         await opening.promise;
 
         // The run keeps its place in the queue until its environment is open again.

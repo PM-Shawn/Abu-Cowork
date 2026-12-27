@@ -109,7 +109,7 @@ describe('the conversations the server started, over the real connection', () =>
     await expect(second).resolves.toBeUndefined();
     expect(cloud.sent('conversations.list')).toHaveLength(2);
     // The second found the copy in place and read nothing again.
-    expect(cloud.sent('handoff.readCopy')).toHaveLength(1);
+    expect(cloud.sent('conversations.snapshot')).toHaveLength(1);
     expect(sidebar()['weekly-3']).toMatchObject({ readOnly: true });
   });
 
@@ -130,9 +130,9 @@ describe('the conversations the server started, over the real connection', () =>
     cloud.scheduled('second-5', line('two', 'Second report.'), NOW - 1);
     await cloudConnection.start();
     desk.fullDisk.add(INDEX);
-    const release = cloud.hold('handoff.readCopy', 'second-5');
+    const release = cloud.hold('conversations.snapshot', 'second-5');
     const showing = showServerConversations(session()).then(() => undefined, (error: unknown) => error);
-    await vi.waitFor(() => expect(cloud.sent('handoff.readCopy').map((params) => params.conversationId)).toEqual(['first-5', 'second-5']));
+    await vi.waitFor(() => expect(cloud.sent('conversations.snapshot').map((params) => params.conversationId)).toEqual(['first-5', 'second-5']));
     cloud.cut();
     release();
     expect(await showing).toMatchObject({ code: 'ENOSPC' });
@@ -199,9 +199,9 @@ describe('the conversations the server started, over the real connection', () =>
     cloud.scheduled('second-13', line('two', 'Second report.'), NOW - 1);
     await cloudConnection.start();
     // The answer to the first copy does not come, and the connection stays.
-    const releaseCopy = cloud.hold('handoff.readCopy', 'first-13');
+    const releaseCopy = cloud.hold('conversations.snapshot', 'first-13');
     const showing = showServerConversations(session()).then(() => undefined, (error: unknown) => error);
-    await vi.waitFor(() => expect(cloud.sent('handoff.readCopy')).toHaveLength(1));
+    await vi.waitFor(() => expect(cloud.sent('conversations.snapshot')).toHaveLength(1));
     await vi.advanceTimersByTimeAsync(COPY_REQUEST_TIMEOUT_MS);
     expect(await showing).toBeInstanceOf(CloudRequestTimeoutError);
     expect(sidebar()['first-13']).toBeUndefined();
@@ -290,9 +290,9 @@ describe('the conversations the server started, over the real connection', () =>
   it('says the connection ended for a lost connection, and the next connection shows the conversations', async () => {
     cloud.scheduled('weekly-8', line('reply', 'Weekly report ready.'));
     await cloudConnection.start();
-    const release = cloud.hold('handoff.readCopy');
+    const release = cloud.hold('conversations.snapshot');
     const showing = showServerConversations(session()).then(() => undefined, (error: unknown) => error);
-    await vi.waitFor(() => expect(cloud.sent('handoff.readCopy')).toHaveLength(1));
+    await vi.waitFor(() => expect(cloud.sent('conversations.snapshot')).toHaveLength(1));
     cloud.cut();
     release();
     expect(await showing).toBeInstanceOf(CloudDisconnectedError);

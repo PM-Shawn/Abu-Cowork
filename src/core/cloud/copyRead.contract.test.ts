@@ -11,7 +11,7 @@ import { fileTransport } from '../../../server/src/daemon/testing/fileServer';
 import { getSetting } from '../../../server/src/store/settings';
 import { invokeCloud } from './bridge';
 import { CloudClient, CloudRpcError } from './client';
-import { COPY_ATTEMPTS, filesOf, readChunks, readSnapshot, WRITE_WAIT_MS } from './copyRead';
+import { COPY_ATTEMPTS, filesOf, readSnapshot, WRITE_WAIT_MS } from './copyRead';
 import type { DataLine } from './dataLine';
 import { savePausedInputs } from './opRunner';
 
@@ -28,8 +28,6 @@ describe('reading a conversation of the server', () => {
     cloud = await openConversation();
     served = fileTransport(cloud.store, { router: cloud.router, registry: cloud.registry, events: cloud.events, name: 'Laptop' });
     line = { serverId: served.identity.serverId, deviceId: served.device.deviceId, dataEpoch: getSetting(cloud.store, 'dataEpoch')! };
-    // `handoff.readCopy` serves the computer the conversation came from.
-    cloud.store.db.prepare('UPDATE conversations SET origin_device_id = ? WHERE id = ?').run(line.deviceId, ID);
     useCloudTaskStore.setState({ messages: {} });
     client = new CloudClient({
       server: { serverId: line.serverId, serverEndpointId: served.identity.endpointId, serverName: 'Cloud', deviceId: line.deviceId },
@@ -59,19 +57,15 @@ describe('reading a conversation of the server', () => {
     return messageId;
   }
 
-  async function earlierCopy() {
-    const json = await readChunks(offset => call('handoff.readCopy', { conversationId: ID, offset }));
-    return JSON.parse(json!) as { 'messages.jsonl': string };
-  }
-
-  it('shows the same messages as the earlier copy, before a worker has saved the first and after', async () => {
+  it('shows a message before a worker has saved it, and after', async () => {
     const messageId = await send('Check it');
     await vi.waitFor(() => expect(cloud.workers).toHaveLength(1));
     const snapshot = await readSnapshot(call, ID);
     if (snapshot === null || snapshot === 'gone') throw new Error('The conversation is in the cloud');
     const messagesOf = (files: { 'messages.jsonl': string }) => projectLedger({ ledgerText: files['messages.jsonl'] }).messages;
-    expect(messagesOf(filesOf(snapshot, ID))).toMatchObject([{ id: messageId, content: 'Check it', runState: 'pending' }]);
-    expect(messagesOf(filesOf(snapshot, ID))).toEqual(messagesOf(await earlierCopy()));
+    expect(messagesOf(filesOf(snapshot, ID))).toEqual([
+      { id: messageId, role: 'user', content: 'Check it', timestamp: 5, loopId: snapshot.positions[0].runId, runState: 'pending' },
+    ]);
     expect(snapshot).toMatchObject({ run: messageId, hold: 'none', records: [{ messageId }], positions: [{ messageId, state: 'running' }] });
 
     cloud.workers[0].exit.resolve(1);
@@ -79,8 +73,9 @@ describe('reading a conversation of the server', () => {
     await vi.waitFor(async () => {
       const after = await readSnapshot(call, ID);
       if (after === null || after === 'gone') throw new Error('The conversation is in the cloud');
-      expect(messagesOf(filesOf(after, ID))).toMatchObject([{ id: messageId, content: 'Check it', runState: 'failed' }]);
-      expect(messagesOf(filesOf(after, ID))).toEqual(messagesOf(await earlierCopy()));
+      expect(messagesOf(filesOf(after, ID))).toMatchObject([
+        { id: messageId, role: 'user', content: 'Check it', timestamp: 5, loopId: snapshot.positions[0].runId, runState: 'failed' },
+      ]);
       expect(after.version.contentRevision).toBeGreaterThan(snapshot.version.contentRevision);
       expect(after).not.toHaveProperty('run');
     });

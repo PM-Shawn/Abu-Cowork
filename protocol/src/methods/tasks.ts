@@ -204,7 +204,7 @@ export const commandKind = z.enum([
   'create', 'abandonCreate', 'send', 'compact', 'queue', 'configure', 'stop', 'delete',
   'goal.set', 'goal.edit', 'goal.pause', 'goal.resume', 'goal.clear', 'goal.continue',
   'approval.decide', 'question.answer', 'outcome.resolve', 'results.applied', 'mirror.first',
-  'toCloud', 'toCloud.revoke', 'moveBack.request', 'moveBack.cancel', 'moveBack.revoke', 'moveBack.complete', 'reclaim', 'release',
+  'toCloud', 'toCloud.revoke', 'moveBack.request', 'moveBack.revoke', 'moveBack.complete', 'reclaim',
   'input.decide', 'input.revoke', 'continue', 'retryNow', 'rerun', 'expert.stop',
 ]);
 export type CommandKind = z.output<typeof commandKind>;
@@ -423,14 +423,8 @@ export const taskMethods = {
   // `/compact` in a cloud conversation with no run in progress. The compaction is a run of its own:
   // the answer names it, and its `run.state` tells how it ended.
   'tasks.compact': { params: conversationMutation, result: z.strictObject({ runId: id }) },
-  'tasks.queue': {
-    params: mutation({ conversationId: id, change: z.discriminatedUnion('action', [
-      z.strictObject({ action: z.enum(['cancel', 'defer']), inputId: id }),
-      z.strictObject({ action: z.literal('resume'), inputIds: z.array(id).min(1) }),
-      z.strictObject({ action: z.literal('restore'), inputs: z.array(handoffQueuedInput).min(1) }),
-    ]) }),
-    result: ack,
-  },
+  // The message waits for a turn of its own.
+  'tasks.queue': { params: mutation({ conversationId: id, change: z.strictObject({ action: z.literal('defer'), inputId: id }) }), result: ack },
   // `seen` (servers advertising `inputs`): the message of the run the person stops, null for a goal
   // between its rounds. Anything else that runs by now goes on, and the messages that wait stay on the server.
   'tasks.stop': {

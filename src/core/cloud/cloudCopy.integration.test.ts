@@ -14,6 +14,8 @@ import { pendingDatabase } from '@/test/pendingDatabase';
 import { buildWorker } from '../../../scripts/build-worker.mjs';
 import { MethodRouter } from '../../../server/src/link/session';
 import { registerHandoffMethods } from '../../../server/src/daemon/handoff';
+import { registerSnapshotMethod } from '../../../server/src/daemon/snapshot';
+import { digestOfPackage } from '../../../server/src/daemon/testing/conversationMoves';
 import { openFileSession, type FileSession } from '../../../server/src/daemon/testing/fileServer';
 import { runsOf, script, startRunFixture, until, type RunFixture } from '../../../server/src/daemon/testing/runFixture';
 import { createTasks, registerTaskMethods } from '../../../server/src/daemon/workspaces';
@@ -107,6 +109,7 @@ describe('a conversation of this computer in the cloud', () => {
     const router = new MethodRouter();
     registerTaskMethods(router, createTasks(fixture.store, () => fixture.service));
     registerHandoffMethods(router, fixture.store, () => fixture.service, fixture.events, async () => []);
+    registerSnapshotMethod(router, fixture.store, () => fixture.service);
     session = await openFileSession(fixture.store, { router, events: fixture.events });
     desk.serverId = session.identity.serverId;
     desk.deviceId = session.device.deviceId;
@@ -171,11 +174,11 @@ describe('a conversation of this computer in the cloud', () => {
   async function givenToCloud(id: string) {
     const { serverId, deviceId } = desk;
     const requestId = FIRST_REQUEST;
+    const packet = packConversation({
+      formatVersion: 1, files: await readConversationFiles(desk.index[id]), goal: null, todos: [], plannedSteps: [], permissionMode: 'standard', unfinishedTurn: true,
+    });
     await session.client.call('handoff.toCloud', {
-      conversationId: id, locationRevision: 0, origin: { deviceId }, clientRequestId: requestId,
-      package: packConversation({
-        formatVersion: 1, files: await readConversationFiles(desk.index[id]), goal: null, todos: [], plannedSteps: [], permissionMode: 'standard',
-      }),
+      conversationId: id, locationRevision: 0, origin: { deviceId }, clientRequestId: requestId, package: packet, packageSha256: digestOfPackage(packet),
     });
     await setReadOnly(id, true);
     setSent(id, { serverId, deviceId, requestId, queuedInputs: [], messageCount: desk.index[id].messageCount });

@@ -9,6 +9,7 @@ import { addInput, digestOfInput, findInput, inputOrigin, type NewInput } from '
 import { keepMessageFiles, recordMessageFiles } from './messageFiles';
 import { savedMessages } from './startFile';
 import { ID, openConversation } from './testing/conversationFixture';
+import { mayHaveRun } from './testing/conversationMoves';
 import type { FileSession } from './testing/fileServer';
 import { workspaceDirectory } from './workspaces';
 
@@ -214,7 +215,8 @@ describe('a request the server refuses', () => {
   });
 
   it('comes while a message waits, and is carried out once none does', async () => {
-    addInput(f.store, ID, { messageId: 'waits', source: 'user', hidden: false, content: 'Later', timestamp: 1, mayHaveRun: true });
+    addInput(f.store, ID, { messageId: 'waits', source: 'user', hidden: false, content: 'Later', timestamp: 1 });
+    mayHaveRun(f.store, ID, 'waits');
     const params = request();
     await unchanged(params, RpcErrorCode.conversationBusy);
     f.store.db.prepare("DELETE FROM inputs WHERE message_id = 'waits'").run();

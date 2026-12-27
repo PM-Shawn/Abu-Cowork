@@ -12,6 +12,7 @@ import { addInput, findInput, holdAfter, holdOf, openInputs, type NewInput } fro
 import { unfinishedMove } from './moves';
 import { conversationDirectory } from './runState';
 import { ID, openConversation } from './testing/conversationFixture';
+import { mayHaveRun, versionOf } from './testing/conversationMoves';
 import { openFileSession, type FileSession } from './testing/fileServer';
 import { LocalEnvDriver } from './testing/localEnvDriver';
 import { createTasks } from './workspaces';
@@ -62,7 +63,8 @@ const SENT_NEVER = newRequestId();
 /** Two messages behind a queue on hold: one that never ran, one that may have run. */
 function twoWaiting() {
   hold1('never', { broughtBy: { deviceId: office.device.deviceId, requestId: SENT_NEVER, kind: 'send' } });
-  hold1('uncertain', { mayHaveRun: true });
+  hold1('uncertain');
+  mayHaveRun(f.store, ID, 'uncertain');
   f.store.db.prepare('INSERT OR IGNORE INTO conversation_heads(conversation_id, seq) VALUES(?, 0)').run(ID);
   holdAfter(f.store, ID, 'stop');
 }
@@ -83,8 +85,8 @@ async function moveReady(locationRevision = 0): Promise<string> {
   return requestId;
 }
 const stage = (requestId: string, session = client) => session.call('commands.result', { requestId, conversationId: ID });
-const complete = (requestId: string, packageVersion?: number, clientRequestId = newRequestId()) =>
-  client.call('handoff.toDevice.complete', { conversationId: ID, requestId, ...(packageVersion !== undefined && { packageVersion }), clientRequestId });
+const complete = (requestId: string, packageVersion: number, clientRequestId = newRequestId()) =>
+  client.call('handoff.toDevice.complete', { conversationId: ID, requestId, packageVersion, clientRequestId });
 const revoke = (targetRequestId: string, clientRequestId = newRequestId()) =>
   client.call('handoff.toDevice.revoke', { conversationId: ID, targetRequestId, clientRequestId });
 
@@ -137,7 +139,6 @@ describe('the package of a move', () => {
           records: [{ messageId: 'never', fact: 'never', body: { content: 'Words of never' } }, { messageId: 'uncertain', fact: 'mayHaveRun' }],
           positions: [{ messageId: 'never', state: 'queued', position: before[0].position }, { messageId: 'uncertain', state: 'waiting', position: before[1].position }],
         },
-        queuedInputs: [{ id: 'never', paused: true }, { id: 'uncertain', mayHaveRun: true, paused: true }],
       },
     });
     expect([stateOf('never'), stateOf('uncertain')]).toEqual(['offered', 'offered']);
@@ -262,7 +263,7 @@ describe('the end of a move', () => {
     deleted: () => other().call('conversations.delete', { id: ID, clientRequestId: newRequestId() }),
     reclaimed: () => {
       f.store.db.prepare("UPDATE conversations SET location_epoch='before-the-restore' WHERE id=?").run(ID);
-      return other().call('handoff.reclaim', { conversationId: ID, clientRequestId: newRequestId() });
+      return other().call('handoff.reclaim', { conversationId: ID, version: versionOf(f.store, ID), clientRequestId: newRequestId() });
     },
     expired: async () => {
       await f.advance(DAY - 1);
@@ -467,7 +468,8 @@ describe('requests during a move', () => {
   });
 
   it('continues only a queue on hold that has something to run', async () => {
-    hold1('uncertain', { mayHaveRun: true });
+    hold1('uncertain');
+    mayHaveRun(f.store, ID, 'uncertain');
     f.store.db.prepare('INSERT OR IGNORE INTO conversation_heads(conversation_id, seq) VALUES(?, 0)').run(ID);
     holdAfter(f.store, ID, 'failure');
     const requestId = await moveReady();

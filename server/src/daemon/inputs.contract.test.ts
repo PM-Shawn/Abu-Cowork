@@ -13,6 +13,7 @@ import { imageEditOf, recordImageEdit } from './imageEdits';
 import { addInput, findInput, handInputs, holdAfter, holdOf, inputOrigin, inputText, openInputs, type NewInput } from './inputs';
 import { recordMessageFiles } from './messageFiles';
 import { ID, openConversation } from './testing/conversationFixture';
+import { mayHaveRun } from './testing/conversationMoves';
 import { openFileSession, type FileSession } from './testing/fileServer';
 import { LocalEnvDriver } from './testing/localEnvDriver';
 import { workspaceDirectory } from './workspaces';
@@ -58,12 +59,13 @@ function requestOf(messageId: string): string {
   return requests.get(messageId)!;
 }
 
-/** A message that waits for the person: with `mayHaveRun` one that may have run. */
-function waiting(messageId: string, mayHaveRun: boolean, more: Partial<NewInput> = {}) {
-  hold1(messageId, { mayHaveRun, ...more });
-  if (!mayHaveRun) f.store.db.prepare("UPDATE inputs SET state='waiting', prep_reason='startFailed' WHERE conversation_id=? AND message_id=?").run(ID, messageId);
+/** A message that waits for the person: with `uncertain` one that may have run. */
+function waiting(messageId: string, uncertain: boolean, more: Partial<NewInput> = {}) {
+  hold1(messageId, more);
+  if (uncertain) mayHaveRun(f.store, ID, messageId);
+  else f.store.db.prepare("UPDATE inputs SET state='waiting', prep_reason='startFailed' WHERE conversation_id=? AND message_id=?").run(ID, messageId);
   f.store.db.prepare('INSERT OR IGNORE INTO conversation_heads(conversation_id, seq) VALUES(?, 0)').run(ID);
-  holdAfter(f.store, ID, mayHaveRun ? 'failure' : 'prepFail');
+  holdAfter(f.store, ID, uncertain ? 'failure' : 'prepFail');
 }
 
 function recordFor(content: string, more: Partial<InputRecord> = {}, attachments: InputAttachment[] = []): InputRecord {
@@ -680,7 +682,7 @@ describe('conversations.snapshot', () => {
     const read = async () => conversationSnapshot.parse(JSON.parse(Buffer.from((await chunk({ offset: 0 })).data, 'base64').toString()));
     const requestId = await moveReady();
     expect((await read()).move).toEqual({ requestId, state: 'ready', mine: true });
-    await client.call('handoff.cancel', { conversationId: ID, requestId, clientRequestId: newRequestId() });
+    await client.call('handoff.toDevice.revoke', { conversationId: ID, targetRequestId: requestId, clientRequestId: newRequestId() });
     await send('one');
     await advance();
     expect(await read()).toMatchObject({ run: 'one', positions: [{ messageId: 'one', state: 'running' }] });

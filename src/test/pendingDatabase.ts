@@ -1,6 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { onTestFinished } from 'vitest';
 
 const { createUploadRecords } = createRequire(import.meta.url)('../../electron/cloud/uploadRecords.cjs');
@@ -23,6 +24,12 @@ export function pendingDatabase() {
     restart() {
       records.close();
       records = createUploadRecords(home);
+    },
+    /** The server has every message of the conversation, as a move to the cloud leaves them. */
+    taken(localConversationId: string) {
+      const db = new DatabaseSync(`${home}/cloud-transfers.sqlite`);
+      db.prepare('UPDATE local_inputs SET accepted = 1, server_may_hold = 1 WHERE local_conversation_id = ?').run(localConversationId);
+      db.close();
     },
     dispatch(action: string, request: Record<string, unknown>) {
       if (action.startsWith('operations.')) return records.operations.dispatch(action, request, window);

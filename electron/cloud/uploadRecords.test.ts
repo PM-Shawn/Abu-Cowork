@@ -31,6 +31,14 @@ describe('cloud transfer records', () => {
     await fs.rm(dataDir, { recursive: true, force: true });
   });
 
+  /** The server has every message here, as a move to the cloud leaves them. */
+  function takenByServer() {
+    const db = new DatabaseSync(path.join(dataDir, 'cloud-transfers.sqlite'));
+    db.exec(`UPDATE local_inputs SET accepted = 1, server_may_hold = 1;
+      INSERT INTO sent_messages(local_conversation_id, message_id, display) SELECT local_conversation_id, message_id, 'message' FROM local_inputs`);
+    db.close();
+  }
+
   it('rejects a contradictory nested owner before storing any input or reopening an ended identity', () => {
     const owner = { serverId: 'B', deviceId: 'D', dataEpoch: 'E', conversationId: 'X' };
     const location = { ...owner, localConversationId: 'local' };
@@ -272,7 +280,7 @@ describe('cloud transfer records', () => {
 
     it('take the place of the messages this computer gave to the cloud', () => {
       records.pending('inputs.save', { ...place, inputs: ['P', 'Q'].map(id => ({ id, text: `Words of ${id}`, timestamp: 1 })) });
-      for (const id of ['P', 'Q']) decide(id, 'send');
+      takenByServer();
       // The cloud is done with P.
       expect(places(receive(brought([{ id: 'Q' }, { id: 'N' }])))).toEqual([['Q', 'queued', 'never'], ['N', 'queued', 'never']]);
       const all = records.pending('inputs.list', { localConversationId: 'local', messageIds: ['P', 'Q', 'N'] }) as ReturnType<typeof receive>;
@@ -321,7 +329,7 @@ describe('cloud transfer records', () => {
     const records = createUploadRecords(dataDir);
     const receipt = { ...line, inputs: [{ id: 'B', text: 'Body', timestamp: 1 }] };
     records.pending('inputs.save', receipt);
-    records.pending('inputs.decide', { ...line, messageId: 'B', decision: 'send' });
+    takenByServer();
     const db = new DatabaseSync(path.join(dataDir, 'cloud-transfers.sqlite'));
     expect(records.pending('inputs.list', {})).toEqual([]);
     records.pending('inputs.save', { ...line, inputs: [], installed: ['A'] });

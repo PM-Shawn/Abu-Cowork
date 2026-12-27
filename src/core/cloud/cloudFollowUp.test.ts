@@ -69,8 +69,7 @@ function working(method: string, params: Record<string, unknown>): ScriptedReply
     case 'goals.pause':
     case 'goals.resume': return { result: { ok: true, goal: goal(String(params.goalId), 'Sort them all', method === 'goals.pause' ? 'paused' : 'active') } };
     case 'handoff.pending': return { result: { items: [], nextAfter: null } };
-    case 'conversations.snapshot':
-    case 'handoff.readCopy': return refused(RpcErrorCode.notFound);
+    case 'conversations.snapshot': return refused(RpcErrorCode.notFound);
     case 'conversations.list': return { result: { items: [listed()], deletedIds: [], deletedCursor: 0 } };
     default: throw new Error(`Unexpected request ${method}`);
   }

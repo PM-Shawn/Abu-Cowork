@@ -8,7 +8,7 @@ import { flushIndex, flushStreamSnapshots, flushWrites, loadIndex, loadMessages,
 import { projectLedger } from '@/core/session/ledgerReader';
 import { getQueuedInputs, removeQueuedInput, sameCloudOrigin } from '@/core/agent/userInputQueue';
 import { acknowledgeInstalled } from './installedMessages';
-import { savePausedInputs, transferredInputs } from './opRunner';
+import { savePausedInputs } from './opRunner';
 import { createLogger } from '@/core/logging/logger';
 import { isConversationHandoffActive, localRunEnd } from './localDispatchHandoff';
 import { MoveRefusedError } from './moveFailure';
@@ -18,7 +18,7 @@ import { cloudConnection } from './connection';
 import { lineOf, sameLine, type DataLine } from './dataLine';
 import { serverTeamId } from './conversationTeams';
 import { cloudTeamRefusal, teamsRead } from './teamSync';
-import { COPY_ATTEMPTS, filesOf, givesSnapshots, keepCopyState, readChunks, readSnapshot } from './copyRead';
+import { COPY_ATTEMPTS, filesOf, keepCopyState, readSnapshot } from './copyRead';
 import { mergeCloudMessages } from './liveOutput';
 import { deleteCopyOfDeleted } from './conversationDeletion';
 import { installFiles, setReadOnly, standAlone } from './localCopy';
@@ -243,7 +243,7 @@ export async function readCopyAfterMove(id: string): Promise<void> {
 }
 
 const copyShape = methods['handoff.toCloud'].params.shape.package.shape.files;
-interface ServerCopy { files: z.output<typeof copyShape>; snapshot?: ConversationSnapshot }
+interface ServerCopy { files: z.output<typeof copyShape>; snapshot: ConversationSnapshot }
 
 /** The data of the server as it was last greeted. */
 const lineTo = ({ serverId, deviceId }: Omit<DataLine, 'dataEpoch'>, dataEpoch: string | undefined): DataLine | undefined =>
@@ -253,7 +253,7 @@ const messagesIn = (files: ServerCopy['files']) => projectLedger({
 }).messages;
 /** The messages the server has of a conversation, by id. */
 const heldIn = ({ files, snapshot }: ServerCopy) => ({
-  messages: messagesIn(files).map(({ id }) => id), inputs: snapshot?.records.map(({ messageId }) => messageId) ?? [],
+  messages: messagesIn(files).map(({ id }) => id), inputs: snapshot.records.map(({ messageId }) => messageId),
 });
 
 /**
@@ -261,32 +261,8 @@ const heldIn = ({ files, snapshot }: ServerCopy) => ({
  * null when it expired midway and is to be read again. `gone`: deleted or moved since the list was read.
  */
 async function readServerCopy(host: CloudTaskDeps, cloudId: string, localId: string): Promise<ServerCopy | 'gone' | null> {
-  if (!givesSnapshots()) {
-    const files = await readCopyOnly(host, cloudId).then(undefined, (error: unknown) => {
-      if (error instanceof CloudRpcError && error.code === RpcErrorCode.notFound) return 'gone' as const;
-      throw error;
-    });
-    return files === null || files === 'gone' ? files : { files };
-  }
   const snapshot = await readSnapshot(host.call, cloudId);
   return snapshot === null || snapshot === 'gone' ? snapshot : { files: copyShape.parse(filesOf(snapshot, localId)), snapshot };
-}
-
-/** The files of a server without snapshots. */
-async function readCopyOnly(host: CloudTaskDeps, cloudId: string) {
-  let snapshotId: string | undefined;
-  const json = await readChunks(async offset => {
-    const part = await host.call('handoff.readCopy', snapshotId ? { conversationId: cloudId, offset, snapshotId } : { conversationId: cloudId, offset: 0 })
-      .then(undefined, (error: unknown) => {
-        if (offset && error instanceof CloudRpcError && error.code === RpcErrorCode.notFound) return null;
-        throw error;
-      });
-    if (!part) return null;
-    if (offset && part.snapshotId !== snapshotId) throw new Error('Cloud copy snapshot changed');
-    snapshotId = part.snapshotId;
-    return part;
-  });
-  return json === null ? null : copyShape.parse(JSON.parse(json));
 }
 
 /**
@@ -472,17 +448,11 @@ type ConversationEntry = Awaited<ReturnType<typeof loadIndex>>['entries'][string
 
 /** Reconcile the original identities, including ended and uncertain rows, before releasing the transfer. */
 async function recoverTransfer(id: string, move: SentMove, messages: Awaited<ReturnType<typeof loadMessages>>) {
+  const { serverId, deviceId, dataEpoch, conversationId = id } = move;
+  // A cloud task sent from the conversation took no messages along.
+  if (dataEpoch === undefined) return;
   const users = messages.filter(message => message.role === 'user').map(message => message.id);
-  const origin = move.queuedInputs[0]?.cloudOrigin ?? {
-    serverId: move.serverId, deviceId: move.deviceId, dataEpoch: move.dataEpoch ?? '',
-    conversationId: move.conversationId ?? id,
-  };
-  if (!origin.dataEpoch) {
-    const known = await transferredInputs(id, move.queuedInputs.map(item => item.id));
-    const unknown = move.queuedInputs.filter(item => !known.has(item.id));
-    await savePausedInputs(id, origin, unknown, move.requestId, users);
-    return;
-  }
+  const origin = { serverId, deviceId, dataEpoch, conversationId };
   await savePausedInputs(id, origin, move.queuedInputs, move.requestId, users);
 }
 
@@ -730,7 +700,7 @@ async function recoverPending(host: CloudTaskDeps): Promise<void> {
   for (const { conversationId, requestId } of listed) {
     if (asked.has(requestId)) continue;
     logger.warn('Ended a move to this computer that it has no record of', { conversationId: conversationId.slice(0, 128), requestId: requestId.slice(0, 128) });
-    await host.call('handoff.cancel', { conversationId, requestId, clientRequestId: crypto.randomUUID() });
+    await host.call('handoff.toDevice.revoke', { conversationId, targetRequestId: requestId, clientRequestId: crypto.randomUUID() });
   }
 }
 

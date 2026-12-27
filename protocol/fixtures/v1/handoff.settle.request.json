@@ -1,1 +1,0 @@
-{"jsonrpc":"2.0","id":1,"method":"handoff.settle","params":{"conversationId":"conversation-2","locationRevision":0,"requestId":"00000000-0000-4000-8000-000000000302"}}

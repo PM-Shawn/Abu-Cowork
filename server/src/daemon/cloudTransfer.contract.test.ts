@@ -50,7 +50,7 @@ function withInputs(packet: MovedPackage, records: InputRecord[], { waiting = []
   waiting?: string[]; hold?: 'none' | 'user'; seen?: Record<string, 'mayHaveRun' | 'finished'>;
 } = {}): MovedPackage {
   return {
-    ...packet, queuedInputs: undefined, inputs: {
+    ...packet, inputs: {
       hold, records, positions: records.map(({ messageId }, position) => ({
         messageId, position, state: waiting.includes(messageId) ? 'waiting' as const : 'queued' as const, ...(seen[messageId] && { seenFact: seen[messageId] }),
       })),
@@ -315,7 +315,7 @@ describe('a conversation taken back from the cloud', () => {
 
   it('gives the messages to the first computer that asks, which confirms them, and one of two gets it', async () => {
     moves.addWaiting('never');
-    moves.addWaiting('uncertain', { mayHaveRun: true });
+    moves.addWaiting('uncertain', { uncertain: true });
     moves.stopQueue();
     moves.restored();
     const seen = await version(f.desk);
@@ -347,17 +347,6 @@ describe('a conversation taken back from the cloud', () => {
     const requestId = newRequestId();
     await expect(take(f.desk, { version: { seq, contentRevision: contentRevision + 1 }, clientRequestId: requestId })).rejects.toEqual(refusal(RpcErrorCode.conversationBusy));
     expect(await take(f.desk, { version: { seq, contentRevision }, clientRequestId: newRequestId() })).toMatchObject({ place: 'taken' });
-  });
-
-  it('is given back with the word where it is, and only by the computer it is on', async () => {
-    await moves.moveTo(f.desk);
-    moves.restored();
-    const giveBack = (session: FileSession, clientRequestId = newRequestId()) =>
-      session.client.call('handoff.release', { conversationId: ID, expectNow: true, clientRequestId });
-    expect(await giveBack(office)).toMatchObject({ place: 'elsewhere' });
-    const requestId = newRequestId();
-    expect(await giveBack(f.desk, requestId)).toMatchObject({ place: 'released', replayed: false, now: { writer: 'cloud', fromBackup: true } });
-    expect(await giveBack(f.desk, requestId)).toMatchObject({ place: 'released', replayed: true });
   });
 
   it('comes to the cloud from another computer with the messages of its latest delivery', async () => {

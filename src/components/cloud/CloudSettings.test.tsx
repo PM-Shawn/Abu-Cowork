@@ -38,7 +38,7 @@ function fakeConnection(status: CloudSnapshot['status'], server: CloudSnapshot['
 
 function disconnectAfterRestoreReceipt() {
   const replies: Record<string, unknown> = {
-    'session.hello': { ...hello.result, capabilities: ['backup', 'devices'] },
+    'session.hello': { ...hello.result, capabilities: ['backup', 'devices', 'inputs'] },
     'events.subscribe': { currentSeq: 0 },
     'devices.list': { items: [] },
     'cloudFolders.list': { items: [] },

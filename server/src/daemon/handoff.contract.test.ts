@@ -8,7 +8,9 @@ import { MethodRouter } from '../link/session';
 import { removeDevices } from '../store/devices';
 import { newRequestId } from '../testing/linkFixture';
 import { registerHandoffMethods } from './handoff';
+import { packageVersion } from './moves';
 import { conversationDirectory } from './runState';
+import { registerSnapshotMethod } from './snapshot';
 import { openFileSession } from './testing/fileServer';
 import { startRunFixture } from './testing/runFixture';
 import { answerQuestion, beginOperation, enterWait } from './waits';
@@ -40,7 +42,7 @@ it('blocks move back when a delivered step becomes uncertain during preparation'
     const page = await office.client.call('handoff.pending', {});
     expect(page.items).toMatchObject([{ state: 'failed', message: getI18n().cloudRun.deviceOutcomeUnknown }]);
     expect(fixture.service.activeRun('notes')?.waiting_for).toBe('outcome');
-    await office.client.call('handoff.cancel', { conversationId: 'notes', requestId: page.items[0].requestId, clientRequestId: newRequestId() });
+    await office.client.call('handoff.toDevice.revoke', { conversationId: 'notes', targetRequestId: page.items[0].requestId, clientRequestId: newRequestId() });
     await expect(request()).rejects.toMatchObject({ code: RpcErrorCode.outcomeUnknown, message: getI18n().cloudRun.deviceOutcomeUnknown });
   } finally { scan.resolve([]); off(); await office.close(); await fixture.close(); }
 });
@@ -102,6 +104,7 @@ async function verifyPagedHandoff(content: string, expectedChunks: number) {
   const fixture = await startRunFixture({ scratch, workerPath: join(scratch, 'worker.mjs'), answer: () => 'Finished' });
   const router = new MethodRouter();
   registerHandoffMethods(router, fixture.store, () => fixture.service, fixture.events, async () => []);
+  registerSnapshotMethod(router, fixture.store, () => fixture.service);
   const office = await openFileSession(fixture.store, { router, events: fixture.events });
   const laptop = await openFileSession(fixture.store, { name: 'Laptop', router, events: fixture.events });
   const { conversationId, package: packet } = ready.params.payload;
@@ -121,7 +124,7 @@ async function verifyPagedHandoff(content: string, expectedChunks: number) {
     let copyOffset: number | null = 0;
     let snapshotId: string | undefined;
     do {
-      const chunk: z.output<typeof methods['handoff.readCopy']['result']> = await office.client.call('handoff.readCopy',
+      const chunk: z.output<typeof methods['conversations.snapshot']['result']> = await office.client.call('conversations.snapshot',
         snapshotId ? { conversationId, offset: copyOffset, snapshotId } : { conversationId, offset: 0 });
       snapshotId = chunk.snapshotId;
       copies.push(Buffer.from(chunk.data, 'base64'));
@@ -129,7 +132,7 @@ async function verifyPagedHandoff(content: string, expectedChunks: number) {
       copyOffset = chunk.nextOffset;
     } while (copyOffset !== null);
     expect(copies).toHaveLength(expectedChunks);
-    expect(JSON.parse(Buffer.concat(copies).toString())['messages.jsonl']).toBe(packet.files['messages.jsonl'] + JSON.stringify(message) + '\n');
+    expect(JSON.parse(Buffer.concat(copies).toString()).files['messages.jsonl']).toBe(packet.files['messages.jsonl'] + JSON.stringify(message) + '\n');
     const requestId = newRequestId();
     await office.client.call('handoff.toDevice.request', { conversationId, clientRequestId: requestId, deviceId: office.device.deviceId });
     expect(await sent.promise).toEqual({ conversationId, requestId, deviceId: office.device.deviceId });
@@ -153,7 +156,7 @@ async function verifyPagedHandoff(content: string, expectedChunks: number) {
     expect(fixture.store.db.prepare("SELECT type, payload FROM events WHERE type LIKE 'handoff.%'").all()).toEqual([{
       type: 'handoff.pendingChanged', payload: JSON.stringify({ conversationId, deviceId: office.device.deviceId, requestId }),
     }]);
-    await office.client.call('handoff.toDevice.complete', { conversationId, requestId, clientRequestId: newRequestId() });
+    await office.client.call('handoff.toDevice.complete', { conversationId, requestId, packageVersion: packageVersion(fixture.store, conversationId)!, clientRequestId: newRequestId() });
     expect(fixture.store.db.prepare('SELECT count(*) AS count FROM handoff_packages').get()).toEqual({ count: 0 });
     await expect(office.client.call('handoff.pending', {})).resolves.toEqual({ items: [], nextAfter: null });
   } finally {
@@ -165,17 +168,17 @@ async function verifyPagedHandoff(content: string, expectedChunks: number) {
   }
 }
 
-it('gives every computer a copy of a conversation the server started, and a computer\'s cloud task only to that computer', async () => {
+it('gives every computer a copy of a cloud conversation, whichever computer or the server started it', async () => {
   const scratch = join(process.cwd(), '.agent', 'daemon-run-tests');
   await mkdir(scratch, { recursive: true });
   const fixture = await startRunFixture({ scratch, workerPath: join(scratch, 'worker.mjs'), answer: () => 'Finished' });
   const router = new MethodRouter();
-  registerHandoffMethods(router, fixture.store, () => fixture.service, fixture.events, async () => []);
+  registerSnapshotMethod(router, fixture.store, () => fixture.service);
   const office = await openFileSession(fixture.store, { router, events: fixture.events });
   const laptop = await openFileSession(fixture.store, { name: 'Laptop', router, events: fixture.events });
   const line = JSON.stringify({ id: 'reply', role: 'assistant', timestamp: 1, content: 'Weekly report ready.' }) + '\n';
   const copy = async (client: typeof office.client, conversationId: string) =>
-    JSON.parse(Buffer.from((await client.call('handoff.readCopy', { conversationId, offset: 0 })).data, 'base64').toString());
+    JSON.parse(Buffer.from((await client.call('conversations.snapshot', { conversationId, offset: 0 })).data, 'base64').toString()).files;
   try {
     for (const id of ['scheduled', 'sent']) {
       fixture.createConversation(id, 'Weekly report');
@@ -184,10 +187,10 @@ it('gives every computer a copy of a conversation the server started, and a comp
     }
     fixture.store.db.prepare("UPDATE conversations SET origin_device_id=? WHERE id='sent'").run(office.device.deviceId);
     for (const client of [office.client, laptop.client]) {
-      expect(await copy(client, 'scheduled')).toMatchObject({ 'messages.jsonl': line, 'index.json': { entries: { scheduled: { title: 'Weekly report' } } } });
+      for (const id of ['scheduled', 'sent']) {
+        expect(await copy(client, id)).toMatchObject({ 'messages.jsonl': line, 'index.json': { entries: { [id]: { title: 'Weekly report' } } } });
+      }
     }
-    expect(await copy(office.client, 'sent')).toMatchObject({ 'messages.jsonl': line });
-    await expect(laptop.client.call('handoff.readCopy', { conversationId: 'sent', offset: 0 })).rejects.toMatchObject({ code: RpcErrorCode.notFound });
   } finally {
     await office.close();
     await laptop.close();
@@ -206,6 +209,7 @@ it('gives a copy of a removed computer\'s conversation that a restored backup ga
   });
   const router = new MethodRouter();
   registerHandoffMethods(router, fixture.store, () => fixture.service, fixture.events, async () => []);
+  registerSnapshotMethod(router, fixture.store, () => fixture.service);
   registerTaskMethods(router, createTasks(fixture.store, () => fixture.service));
   const office = await openFileSession(fixture.store, { router, events: fixture.events });
   const laptop = await openFileSession(fixture.store, { name: 'Laptop', router, events: fixture.events });
@@ -227,7 +231,7 @@ it('gives a copy of a removed computer\'s conversation that a restored backup ga
       chunks.push(Buffer.from(chunk.data, 'base64'));
       offset = chunk.nextOffset;
     }
-    await office.client.call('handoff.cancel', { conversationId: 'plan', requestId, clientRequestId: newRequestId() });
+    await office.client.call('handoff.toDevice.revoke', { conversationId: 'plan', targetRequestId: requestId, clientRequestId: newRequestId() });
     return events['handoff.ready'].parse(JSON.parse(Buffer.concat(chunks).toString())).package.permissionMode;
   };
   try {
@@ -240,9 +244,9 @@ it('gives a copy of a removed computer\'s conversation that a restored backup ga
     // It keeps no run settings of its own: it takes those a new task gets when it is used.
     expect(fixture.store.db.prepare("SELECT location,origin_device_id,permission_mode FROM conversations WHERE id='plan'").get())
       .toEqual({ location: 'cloud', origin_device_id: null, permission_mode: null });
-    const copy = await office.client.call('handoff.readCopy', { conversationId: 'plan', offset: 0 });
+    const copy = await office.client.call('conversations.snapshot', { conversationId: 'plan', offset: 0 });
     // The copy's index entry names the run settings the conversation takes, as its package does.
-    expect(JSON.parse(Buffer.from(copy.data, 'base64').toString()))
+    expect(JSON.parse(Buffer.from(copy.data, 'base64').toString()).files)
       .toMatchObject({ 'messages.jsonl': line, 'index.json': { entries: { plan: { permissionMode: 'smart' } } } });
     expect(await packaged()).toBe('smart');
     synced = 'autonomous';

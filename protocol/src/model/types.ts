@@ -179,8 +179,7 @@ export type Command =
   | { kind: 'goalSet'; requestId: string; conversationId?: string; messageId: string }
   | { kind: 'pause'; requestId: string; conversationId?: string }
   | { kind: 'continue'; requestId: string; conversationId?: string }
-  | { kind: 'reclaim'; requestId: string; conversationId?: string; version?: { seq: number; contentRevision: number } | null }
-  | { kind: 'release'; requestId: string; conversationId?: string };
+  | { kind: 'reclaim'; requestId: string; conversationId?: string; version?: { seq: number; contentRevision: number } | null };
 
 export type CommandKind = Command['kind'];
 
@@ -209,7 +208,7 @@ export interface Outcome {
   conversation: 'none' | 'removed' | 'kept' | null;
   target: 'neverReceived' | 'accepted' | 'refused' | null;
   move: MoveStage | null;
-  place: 'taken' | 'released' | 'elsewhere' | null;
+  place: 'taken' | 'elsewhere' | null;
   // reclaim, taken: the inputs handed to the computer that holds the conversation now and not received yet.
   handed: HandedInput[] | null;
 }

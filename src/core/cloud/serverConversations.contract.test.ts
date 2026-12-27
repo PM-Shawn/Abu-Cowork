@@ -2,6 +2,7 @@
 import { methods } from '@abu/protocol';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { useChatStore } from '@/stores/chatStore';
+import { snapshotAnswer } from '@/test/cloudSnapshot';
 import { recordlessShell } from '@/test/recordlessShell';
 import listed from '../../../protocol/fixtures/v1/conversations.list.response.json';
 import page from '../../../protocol/fixtures/v1/conversations.read.response.json';
@@ -55,17 +56,17 @@ it('shows the conversation the v1 list names as the server\'s own, and reads it 
   expect(own.map((item) => item.id)).toEqual(['conversation-8']);
   env.call.mockImplementation(async (method: string, params: { conversationId: string }) => {
     if (method === 'conversations.list') return result;
-    if (method !== 'handoff.readCopy') throw new Error('Unexpected call ' + method);
+    if (method !== 'conversations.snapshot') throw new Error('Unexpected call ' + method);
     const id = params.conversationId;
     const files = {
       'index.json': { version: 1, entries: { [id]: { id, title: 'Daily summary', createdAt: 1, updatedAt: 2, permissionMode: 'smart' } } },
       'messages.jsonl': JSON.stringify({ id: 'reply', role: 'assistant', content: 'Done.', timestamp: 2 }) + '\n',
       'stream-snapshot.json': null, 'checkpoint.json': null,
     };
-    return { data: Buffer.from(JSON.stringify(files)).toString('base64'), nextOffset: null, snapshotId: '00000000-0000-4000-8000-000000000007' };
+    return snapshotAnswer(files);
   });
   const session = { serverId: 'server', call: env.call } as never;
-  const reads = () => env.call.mock.calls.filter(([method]) => method === 'handoff.readCopy').map(([, params]) => params.conversationId);
+  const reads = () => env.call.mock.calls.filter(([method]) => method === 'conversations.snapshot').map(([, params]) => params.conversationId);
 
   await showServerConversations(session);
   expect(reads()).toEqual(['conversation-8']);

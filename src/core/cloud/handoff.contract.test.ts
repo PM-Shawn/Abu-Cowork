@@ -7,8 +7,8 @@ import { packConversation } from './handoff';
 it('carries the four conversation files, goal, plan and autonomy and checks the receiving format', () => {
   const packet = methods['handoff.toCloud'].params.parse(sent.params).package;
   expect(packConversation(packet)).toEqual(packet);
-  expect(packet.queuedInputs).toEqual([{ id: 'follow-up-1', text: 'Check the numbers.', timestamp: 1796860807000 }]);
-  expect(() => packConversation({ ...packet, queuedInputs: [{ id: 'invalid', text: '', timestamp: 0 }] })).toThrow();
+  expect(packet.inputs!.records.map(({ messageId, body }) => [messageId, body?.content])).toEqual([['follow-up-1', 'Check the numbers.']]);
+  expect(() => packConversation({ ...packet, inputs: { ...packet.inputs!, hold: 'later' as 'user' } })).toThrow();
   expect(() => packConversation({ ...packet, formatVersion: 2 })).toThrow();
   expect(() => packConversation({ ...packet, continuation: {} })).toThrow();
   expect(events['handoff.ready'].parse(ready.params.payload)).toMatchObject({

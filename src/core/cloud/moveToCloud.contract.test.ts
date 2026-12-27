@@ -207,7 +207,7 @@ describe('a conversation of this computer that moves to the cloud', { timeout: 6
     registerUploadMethods(cloud.router, createUploads(cloud.store, transfers, () => freeBytes));
     registerTeamMethods(cloud.router, cloud.store);
     registerCoreMethods(cloud.router, { store: cloud.store, registry: cloud.registry, transfers, gate: () => undefined });
-    served = fileTransport(cloud.store, { router: cloud.router, registry: cloud.registry, events: cloud.events, name: 'Laptop', capabilities: ['teams'] });
+    served = fileTransport(cloud.store, { router: cloud.router, registry: cloud.registry, events: cloud.events, name: 'Laptop', capabilities: ['inputs', 'teams'] });
     line = { serverId: served.identity.serverId, deviceId: served.device.deviceId, dataEpoch: getSetting(cloud.store, 'dataEpoch')! };
     cloud.store.db.prepare("UPDATE conversations SET location = 'device', device_id = ?, origin_device_id = ? WHERE id = ?").run(line.deviceId, line.deviceId, ID);
     desk = operationDesk(line, () => memoryBulk(transfers, line.deviceId));

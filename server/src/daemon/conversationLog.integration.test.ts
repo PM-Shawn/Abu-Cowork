@@ -8,6 +8,7 @@ import { MethodRouter } from '../link/session';
 import { TransferRegistry } from '../link/transfers';
 import { newRequestId } from '../testing/linkFixture';
 import { registerHandoffMethods } from './handoff';
+import { packageVersion } from './moves';
 import { createResults, registerResultMethods } from './results';
 import { registerRunMethods } from './runs';
 import { localSpaceMeter, registerStorageMethods } from './storage';
@@ -99,12 +100,12 @@ it('numbers what a computer asks and what the server does, from the creation to 
   await desk.client.call('handoff.toDevice.request', { conversationId: id, deviceId: desk.device.deviceId, locationRevision: 0, clientRequestId: requestId });
   await ready.promise;
   off();
-  const complete = { conversationId: id, requestId, clientRequestId: newRequestId() };
+  const complete = { conversationId: id, requestId, packageVersion: packageVersion(fixture.store, id)!, clientRequestId: newRequestId() };
   await desk.client.call('handoff.toDevice.complete', complete);
   expect(kinds(id, 15)).toEqual(['moveBack.request', 'move.ready', 'moveBack.complete']);
   // The same completion under its id or a new one changes nothing more.
-  expect(await desk.client.call('handoff.toDevice.complete', complete)).toEqual({ ok: true });
-  expect(await desk.client.call('handoff.toDevice.complete', { ...complete, clientRequestId: newRequestId() })).toEqual({ ok: true });
+  expect(await desk.client.call('handoff.toDevice.complete', complete)).toMatchObject({ ok: true, move: 'completed', replayed: true });
+  expect(await desk.client.call('handoff.toDevice.complete', { ...complete, clientRequestId: newRequestId() })).toMatchObject({ ok: true, move: 'completed' });
   expect(commands(id)).toHaveLength(18);
 }, 60_000);
 

@@ -111,7 +111,7 @@ export function renameDevice(store: Store, deviceId: string, name: string): void
  * to write takes it back with `handoff.reclaim`, until a message sent to it in the cloud sets the
  * place under the current number. The mirror cursor came with the backup and goes.
  */
-export function releaseToCloud(store: Pick<Store, 'db' | 'now'>, conversationId: string, deviceId: string): void {
+function releaseToCloud(store: Pick<Store, 'db' | 'now'>, conversationId: string, deviceId: string): void {
   store.db.prepare("UPDATE conversations SET location='cloud',device_id=NULL,status='finished' WHERE id=?").run(conversationId);
   store.db.prepare('DELETE FROM conversation_mirrors WHERE conversation_id=?').run(conversationId);
   store.db.prepare(`INSERT INTO settings(key,value,updated_at,updated_by_device_id) VALUES(?,'1',?,?)

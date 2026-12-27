@@ -89,20 +89,12 @@ describe('a request of a device', () => {
 
   it('that meets an unexpected error is refused for good where its command says so', () => {
     const requestId = newRequestId();
-    const recorded = vi.fn();
-    const target = { refusalOf: () => new RpcFailure(RpcErrorCode.internalError, 'The move failed'), recorded };
+    const target = { refusalOf: () => new RpcFailure(RpcErrorCode.internalError, 'The move failed') };
+    const work = vi.fn(() => { throw new Error('Broken'); });
     for (let time = 0; time < 2; time++) {
-      expect(() => ask(() => { throw new Error('Broken'); }, { requestId, target })).toThrow(expect.objectContaining({ code: RpcErrorCode.internalError }));
+      expect(() => ask(work, { requestId, target })).toThrow(expect.objectContaining({ code: RpcErrorCode.internalError }));
     }
-    expect(recorded.mock.calls).toEqual([[false]]);
-  });
-
-  it('leaves no command and no change when what goes with its record fails', () => {
-    const recorded = () => { throw new Error('No receipt'); };
-    const work = () => { fixture.store.db.exec("UPDATE conversations SET title='Changed' WHERE id='notes'"); };
-    expect(() => ask(work, { target: { recorded } })).toThrow('No receipt');
-    expect(head()).toBeUndefined();
-    expect(fixture.store.db.prepare("SELECT title FROM conversations WHERE id='notes'").get()).toEqual({ title: 'Notes' });
+    expect(work).toHaveBeenCalledOnce();
   });
 
   it('refused as a first mirror leaves no command', () => {

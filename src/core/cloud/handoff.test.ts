@@ -1,7 +1,9 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
-import { newOperation } from '@/test/cloudOperations';
+import { RpcErrorCode, type InputRecord } from '@abu/protocol';
+import { newOperation, operationParams, uuid } from '@/test/cloudOperations';
+import { snapshotAnswer } from '@/test/cloudSnapshot';
 import { pendingDatabase } from '@/test/pendingDatabase';
 import { useChatStore } from '@/stores/chatStore';
 import { useToastStore } from '@/stores/toastStore';
@@ -101,7 +103,7 @@ beforeEach(() => {
   env.call.mockImplementation(async (method: string) => {
     if (method === 'conversations.list') return { items: [], deletedIds: [], deletedCursor: 0 };
     if (method === 'handoff.pending') return { items: [], nextAfter: null };
-    if (method === 'handoff.readCopy') return { data: Buffer.from(JSON.stringify(packetFiles())).toString('base64'), nextOffset: null };
+    if (method === 'conversations.snapshot') return snapshotAnswer(packetFiles());
     return { ok: true };
   });
 });
@@ -168,9 +170,7 @@ it('keeps a new cloud task as a conversation in the cloud', async () => {
   installWriteBackHost(new Set([NOTES_FOLDER]), { root: NOTES_FOLDER });
   env.call.mockImplementation(async (method: string, params: { conversationId?: string }) => {
     if (method === 'conversations.list') return { items: [{ id: cloudId, location: 'cloud', locationRevision: 1 }], deletedIds: [], deletedCursor: 0 };
-    if (method === 'handoff.readCopy' && params.conversationId === cloudId) {
-      return { data: Buffer.from(JSON.stringify(cloudFiles())).toString('base64'), nextOffset: null };
-    }
+    if (method === 'conversations.snapshot' && params.conversationId === cloudId) return snapshotAnswer(cloudFiles());
     if (method === 'results.changes') return { revision: 1, changes: [REPORT], excluded: [] };
     return { ok: true };
   });
@@ -185,7 +185,7 @@ it('keeps a new cloud task as a conversation in the cloud', async () => {
     sent: { notes: { serverId: 'server', deviceId: 'office', requestId: expect.any(String), queuedInputs: [], messageCount: 1 } },
     serverConversations: { notes: { serverId: 'server', conversationId: cloudId } },
   });
-  expect(env.call).toHaveBeenCalledWith('handoff.readCopy', { conversationId: cloudId, offset: 0 });
+  expect(env.call).toHaveBeenCalledWith('conversations.snapshot', { conversationId: cloudId, offset: 0 });
   expect(useChatStore.getState().conversationIndex.notes).toMatchObject({ id: 'notes', title: 'Weekly report', readOnly: true });
   expect(useChatStore.getState().conversationIndex[cloudId]).toBeUndefined();
 });
@@ -198,7 +198,7 @@ it('rejects a recovered move that this computer never requested', async () => {
   expect(env.atomicWriteText).not.toHaveBeenCalled();
   expect(env.call).not.toHaveBeenCalledWith('handoff.pending.read', expect.anything());
   expect(env.dispatch).not.toHaveBeenCalled();
-  expect(env.call).toHaveBeenCalledWith('handoff.cancel', expect.objectContaining({ conversationId: 'notes', requestId: ready.requestId }));
+  expect(env.call).toHaveBeenCalledWith('handoff.toDevice.revoke', { conversationId: 'notes', targetRequestId: ready.requestId, clientRequestId: expect.any(String) });
 });
 
 it('keeps an open conversation read-only after a failed saved-message read and retries on reconnection', async () => {
@@ -237,7 +237,7 @@ it('makes the conversations it can write read-only once a restored server shows 
   env.call.mockImplementation(async (method: string) => {
     if (method === 'conversations.list') return { items: [...places].map(([id, place]) => ({ id, ...place })), deletedIds: [], deletedCursor: 0 };
     if (method === 'handoff.pending') return { items: [], nextAfter: null };
-    if (method === 'handoff.readCopy') return { data: Buffer.from(JSON.stringify(packetFiles())).toString('base64'), nextOffset: null };
+    if (method === 'conversations.snapshot') return snapshotAnswer(packetFiles());
     if (method === 'conversations.read') return { lines: [{ id: 'message' }], lastLine: 0, totalLines: 1 };
     return { ok: true };
   });
@@ -389,8 +389,8 @@ it('restarts an expired cloud copy at offset zero', async () => {
   const id = 'notes';
   useChatStore.setState({ conversationIndex: { notes: { ...env.meta, readOnly: true } } });
   env.call.mockResolvedValueOnce({ data: Buffer.from('old').toString('base64'), nextOffset: 3, snapshotId: 'old' })
-    .mockRejectedValueOnce(new CloudRpcError(-32004, 'Expired'))
-    .mockResolvedValueOnce({ data: Buffer.from(JSON.stringify(packetFiles())).toString('base64'), nextOffset: null, snapshotId: 'new' });
+    .mockRejectedValueOnce(new CloudRpcError(RpcErrorCode.snapshotExpired, 'Expired'))
+    .mockResolvedValueOnce(snapshotAnswer(packetFiles()));
   await refreshCloudCopy(id);
   expect(env.call.mock.calls.map(([, params]) => params)).toEqual([
     { conversationId: id, offset: 0 }, { conversationId: id, offset: 3, snapshotId: 'old' }, { conversationId: id, offset: 0 },
@@ -399,13 +399,15 @@ it('restarts an expired cloud copy at offset zero', async () => {
 });
 
 it('keeps the input of a message the server has not saved yet when it installs a copy', async () => {
-  const host = installHost({});
+  const host = installHost({ 'operations.ran': () => false });
   useChatStore.setState({ conversationIndex: { notes: { ...env.meta, readOnly: true } } });
-  const copy = { ...packetFiles(), 'messages.jsonl': packetFiles()['messages.jsonl']
-    + JSON.stringify({ id: 'waiting', role: 'user', content: 'Then the chart', timestamp: 2, loopId: 'run', runState: 'pending' }) + '\n' };
-  env.call.mockResolvedValueOnce({ data: Buffer.from(JSON.stringify(copy)).toString('base64'), nextOffset: null, snapshotId: 'copy' });
+  const record = operationParams('followUp', 'notes', uuid(1)).params.record as InputRecord;
+  env.call.mockResolvedValueOnce(snapshotAnswer(packetFiles(), {
+    run: record.messageId, records: [record], positions: [{ messageId: record.messageId, state: 'running', position: 1, runId: 'run', mine: true }],
+  }));
   await refreshCloudCopy('notes');
-  expect([...env.installedFiles.values()]).toContain(copy['messages.jsonl']);
+  const pending = { id: record.messageId, role: 'user', content: record.body!.content, timestamp: 1, loopId: 'run', runState: 'pending' };
+  expect([...env.installedFiles.values()]).toContain(`${packetFiles()['messages.jsonl']}${JSON.stringify(pending)}\n`);
   expect(host).toHaveBeenCalledWith('inputs.save', expect.objectContaining({ inputs: [], installed: ['message'] }));
 });
 
@@ -416,9 +418,9 @@ describe('a conversation the server started', () => {
     'messages.jsonl': reply, 'stream-snapshot.json': null, 'checkpoint.json': null,
   });
   const answerCopy = (copy: (() => object) | Error) => env.call.mockImplementation(async (method: string) => {
-    if (method !== 'handoff.readCopy') throw new Error('Unexpected call ' + method);
+    if (method !== 'conversations.snapshot') throw new Error('Unexpected call ' + method);
     if (copy instanceof Error) throw copy;
-    return { data: Buffer.from(JSON.stringify(copy())).toString('base64'), nextOffset: null, snapshotId: 'copy' };
+    return snapshotAnswer(copy());
   });
   const weekly = { id: 'weekly', title: 'Weekly report', updatedAt: 6 };
   const SHOWN_FROM = { serverId: 'server', deviceId: 'office', dataEpoch: 'epoch-1' };
@@ -441,7 +443,7 @@ describe('a conversation the server started', () => {
     // A copy already shown is read again.
     env.call.mockClear();
     expect(await showServerConversation(weekly, () => {})).toBe('shown');
-    expect(env.call).toHaveBeenCalledWith('handoff.readCopy', { conversationId: 'weekly', offset: 0 });
+    expect(env.call).toHaveBeenCalledWith('conversations.snapshot', { conversationId: 'weekly', offset: 0 });
   });
 
   it('takes the run settings the server gives a copy that has none of its own', async () => {
@@ -503,7 +505,7 @@ describe('the conversations the server started, as each connection shows them', 
   /** Conversation id → what the server answers to a read of its copy instead of the copy. */
   let refusals: Map<string, Error>;
   const session = { serverId: 'server', call: env.call } as never;
-  const reads = () => env.call.mock.calls.filter(([method]) => method === 'handoff.readCopy').map(([, params]) => params.conversationId);
+  const reads = () => env.call.mock.calls.filter(([method]) => method === 'conversations.snapshot').map(([, params]) => params.conversationId);
   const index = () => useChatStore.getState().conversationIndex;
 
   beforeEach(() => {
@@ -515,7 +517,7 @@ describe('the conversations the server started, as each connection shows them', 
     env.loadIndex.mockImplementation(async () => ({ version: 1, entries: { ...useChatStore.getState().conversationIndex } }));
     env.call.mockImplementation(async (method: string, params: { conversationId: string }) => {
       if (method === 'conversations.list') return { items: listed, deletedIds: deleted, deletedCursor: deleted.length };
-      if (method !== 'handoff.readCopy') throw new Error('Unexpected call ' + method);
+      if (method !== 'conversations.snapshot') throw new Error('Unexpected call ' + method);
       const refusal = refusals.get(params.conversationId);
       if (refusal) throw refusal;
       const id = params.conversationId;
@@ -523,7 +525,7 @@ describe('the conversations the server started, as each connection shows them', 
         'index.json': { version: 1, entries: { [id]: { id, title: 'Report ' + id, createdAt: 5, updatedAt: 6 } } },
         'messages.jsonl': reply(id), 'stream-snapshot.json': null, 'checkpoint.json': null,
       };
-      return { data: Buffer.from(JSON.stringify(files)).toString('base64'), nextOffset: null, snapshotId: 'copy-' + id };
+      return snapshotAnswer(files);
     });
   });
 
@@ -600,10 +602,10 @@ describe('the conversations the server started, as each connection shows them', 
     const answer = env.call.getMockImplementation()!;
     let attempts = 0;
     env.call.mockImplementation(async (method: string, params: { conversationId: string; offset?: number }) => {
-      if (method !== 'handoff.readCopy' || attempts >= 10) return answer(method, params);
+      if (method !== 'conversations.snapshot' || attempts >= 10) return answer(method, params);
       // A first part, then the snapshot has expired before the rest is read.
       if (params.offset === 0) { attempts += 1; return { data: Buffer.from('{"a').toString('base64'), nextOffset: 3, snapshotId: '00000000-0000-4000-8000-00000000000' + attempts % 10 }; }
-      throw new CloudRpcError(-32004, 'The conversation snapshot has expired');
+      throw new CloudRpcError(RpcErrorCode.snapshotExpired, 'The conversation snapshot has expired');
     });
     await expect(showServerConversations(session)).rejects.toThrow(/kept changing/);
     expect(attempts).toBe(3);
@@ -616,9 +618,9 @@ describe('the conversations the server started, as each connection shows them', 
     const answer = env.call.getMockImplementation()!;
     let attempts = 0;
     env.call.mockImplementation(async (method: string, params: { conversationId: string; offset?: number }) => {
-      if (method !== 'handoff.readCopy' || params.conversationId !== 'restless') return answer(method, params);
+      if (method !== 'conversations.snapshot' || params.conversationId !== 'restless') return answer(method, params);
       if (params.offset === 0) { attempts += 1; return { data: Buffer.from('{"a').toString('base64'), nextOffset: 3, snapshotId: '00000000-0000-4000-8000-00000000000' + attempts % 10 }; }
-      throw new CloudRpcError(-32004, 'The conversation snapshot has expired');
+      throw new CloudRpcError(RpcErrorCode.snapshotExpired, 'The conversation snapshot has expired');
     });
     listed = [started('restless', 7), started('report')];
     await expect(showServerConversations(session)).rejects.toThrow(/kept changing/);
@@ -659,7 +661,7 @@ describe('the conversations the server started, as each connection shows them', 
     // The computer is paired with another server while a copy is read.
     env.call.mockImplementation(async (method: string, params: { conversationId: string }) => {
       const result = await answer(method, params);
-      if (method === 'handoff.readCopy') env.serverId = 'other';
+      if (method === 'conversations.snapshot') env.serverId = 'other';
       return result;
     });
     expect(isConnectionLoss(await failure())).toBe(true);
@@ -918,7 +920,7 @@ describe('the conversations the server started, as each connection shows them', 
       await showServerConversations(session);
       const answer = env.call.getMockImplementation()!;
       env.call.mockImplementation(async (method: string, params: { conversationId: string }) => {
-        if (method !== 'handoff.readCopy') return answer(method, params);
+        if (method !== 'conversations.snapshot') return answer(method, params);
         // The answer of the server this computer was paired with arrives after the pairing changed.
         env.serverId = 'other';
         throw notFound();

@@ -8,7 +8,7 @@ import { operationDesk } from '@/test/operationDesk';
 import { clearInputQueue, getQueuedInputs, updateQueuedInput } from '@/core/agent/userInputQueue';
 import { copyToField, editOffer, putInputBack, putWordsBack, readEdits, watchEdits } from './messageEdits';
 import type { LocalOffer } from './operations';
-import { decideQueuedInput, restorePendingInputs, savePausedInputs } from './opRunner';
+import { dropQueuedInput, restorePendingInputs, savePausedInputs } from './opRunner';
 
 vi.mock('@/core/agent/agentLoopRunner', () => ({ findHandoffRunSessions: () => [], runAgentLoopDispatched: vi.fn() }));
 vi.mock('@/core/session/sessionDir', () => ({ getSessionOutputDir: vi.fn(async (id: string) => `/Users/demo/${id}/outputs`) }));
@@ -182,7 +182,7 @@ describe('a message in the message field of its conversation', () => {
     it('is not kept a second time when it was decided about meanwhile', async () => {
       await save();
       const waitingItem = item();
-      await decideQueuedInput(localId, waitingItem, 'drop');
+      await dropQueuedInput(localId, waitingItem);
       await putInputBack(localId, waitingItem);
       expect(field().text).toBe('');
       expect(kept()).toEqual([]);

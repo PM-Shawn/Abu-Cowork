@@ -128,7 +128,7 @@ export interface CallOptions {
  * itself; the connection stays, and a late answer is dropped.
  */
 export const COPY_REQUEST_TIMEOUT_MS = 60_000;
-const COPY_REQUESTS: ReadonlySet<RpcMethod> = new Set(['conversations.list', 'conversations.watch', 'conversations.unwatch', 'handoff.readCopy', 'handoff.pending.read', 'handoff.pending.readResult']);
+const COPY_REQUESTS: ReadonlySet<RpcMethod> = new Set(['conversations.list', 'conversations.watch', 'conversations.unwatch', 'conversations.snapshot', 'handoff.pending.read', 'handoff.pending.readResult']);
 
 export class CloudRequestTimeoutError extends Error {
   readonly method: RpcMethod;
@@ -262,10 +262,12 @@ export class CloudClient {
     }
     this.hello = hello;
     this.clockCorrection = hello.serverTime - Date.now();
-    const compatibility = checkCompatibility(
+    const versions = checkCompatibility(
       { protocolVersion: PROTOCOL_VERSION, minServerProtocol: MIN_SERVER_PROTOCOL },
       { protocolVersion: hello.protocolVersion, minClientProtocol: hello.minClientProtocol },
     );
+    // Every conversation in the cloud is read and changed with the messages the server keeps as records.
+    const compatibility = versions === 'ok' && !hello.capabilities.includes('inputs') ? 'serverTooOld' : versions;
     if (compatibility !== 'ok') {
       this.incompatibility = compatibility;
       this.link = null;

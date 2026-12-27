@@ -6,7 +6,7 @@ import { clearInputQueue, getQueuedInputs, type QueuedInput } from '@/core/agent
 import { LINE } from '@/test/cloudOperations';
 import { operationDesk } from '@/test/operationDesk';
 import { invokeCloud } from './bridge';
-import { decideQueuedInput, dispatchQueuedInput, queuedInputActions, restorePendingInputs, savePausedInputs, showHeldInputs } from './opRunner';
+import { dispatchQueuedInput, dropQueuedInput, queuedInputActions, restorePendingInputs, savePausedInputs, showHeldInputs } from './opRunner';
 
 const LOCAL = 'notes';
 const origin = { ...LINE, conversationId: 'cloud-1' };
@@ -37,7 +37,7 @@ describe('messages from the cloud that wait on this computer', () => {
 
   it('stay away once they were dropped', async () => {
     await save([{ id: 'A', text: 'Sort them', timestamp: 1 }, { id: 'B', text: 'Then this', timestamp: 2 }]);
-    await decideQueuedInput(LOCAL, getQueuedInputs(LOCAL)[0], 'drop');
+    await dropQueuedInput(LOCAL, getQueuedInputs(LOCAL)[0]);
     expect(words()).toEqual(['Then this']);
     await restart();
     expect(words()).toEqual(['Then this']);

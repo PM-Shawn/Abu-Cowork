@@ -354,9 +354,7 @@ function movingInputs(db) {
       const messageId = randomUUID();
       return {
         opId: draft.opId, messageId, aside: true,
-        ...(row.data_epoch && {
-          origin: { line: { serverId: row.server_id, deviceId: row.device_id, dataEpoch: row.data_epoch }, conversationId: row.conversation_id },
-        }),
+        origin: { line: { serverId: row.server_id, deviceId: row.device_id, dataEpoch: row.data_epoch }, conversationId: row.conversation_id },
         task: {
           ...draft.task, ...(missing.length && { missing }), ...(imageEdit && { imageEdit: { ...imageEdit, id: messageId, messageId } }),
           record: atServer ? { ...record, fact: 'mayHaveRun', ranIn: record.ranIn ?? row.conversation_id } : record,
@@ -385,15 +383,15 @@ function pendingActions(db, { keepOffer, noteRun, withKnownRun, dropRun }) {
   const { localInput, pendingRequests } = require('../../src/core/cloud/pendingOps.ts');
   const { inputRecord, joinRecords, rootOf } = require('../../protocol/src/index.ts');
   const scope = 'local_conversation_id=? AND server_id=? AND device_id=? AND data_epoch=? AND conversation_id=?';
-  const owner = p => [p.localConversationId, p.serverId, p.deviceId, p.dataEpoch ?? '', p.conversationId];
+  const owner = p => [p.localConversationId, p.serverId, p.deviceId, p.dataEpoch, p.conversationId];
   const find = (p, id) => db.prepare(`SELECT * FROM local_inputs WHERE ${scope} AND message_id=?`).get(...owner(p), id);
   const read = row => localInput.parse({
     localConversationId: row.local_conversation_id, serverId: row.server_id, deviceId: row.device_id,
-    dataEpoch: row.data_epoch || undefined, conversationId: row.conversation_id, position: row.position,
+    dataEpoch: row.data_epoch, conversationId: row.conversation_id, position: row.position,
     record: JSON.parse(row.record), state: row.state, accepted: !!row.accepted, opId: row.op_id,
     files: JSON.parse(row.files), handoffId: row.handoff_id, unconfirmed: !row.received && !!row.server_may_hold,
   });
-  const close = (row, state, accepted) => closeInput(db, row, state, accepted);
+  const close = (row, state) => closeInput(db, row, state);
   /** The row of the message. One of another conversation cannot be taken for it. */
   function own(p, messageId) {
     const prior = find(p, messageId);
@@ -528,7 +526,7 @@ function pendingActions(db, { keepOffer, noteRun, withKnownRun, dropRun }) {
       if (p.saved || p.installed) {
         const saved = new Set(p.saved ?? p.installed);
         for (const row of db.prepare(`SELECT * FROM local_inputs WHERE ${scope} AND state IN ('queued','waiting')`).all(...owner(p))) {
-          if (row.op_id || (!p.dataEpoch && row.handoff_id !== p.handoffId)) continue;
+          if (row.op_id) continue;
           if (saved.has(row.message_id) || saved.has('steer-' + row.message_id)) close(row, 'ended');
           else if (p.saved && row.accepted) {
             if (row.server_may_hold) {
@@ -546,18 +544,18 @@ function pendingActions(db, { keepOffer, noteRun, withKnownRun, dropRun }) {
     if (action === 'inputs.decide') {
       if (row.state === 'running') return false;
       // The server still has a message it handed over until it knows that it arrived.
-      if (p.decision !== 'send' && !row.received && row.server_may_hold) return false;
+      if (!row.received && row.server_may_hold) return false;
       if (p.decision === 'return') {
         const { record } = read(row);
         const { serverId, deviceId, dataEpoch, conversationId, offer: { opId, task } } = p;
         keepOffer({
           opId, messageId: record.fact === 'never' ? p.messageId : randomUUID(), aside: true, task: { ...task, record },
-          ...(dataEpoch && { origin: { line: { serverId, deviceId, dataEpoch }, conversationId } }),
+          origin: { line: { serverId, deviceId, dataEpoch }, conversationId },
         });
         close(row, 'ended');
         return true;
       }
-      close(row, p.decision === 'drop' ? 'ended' : 'waiting', p.decision === 'send');
+      close(row, 'ended');
       return true;
     }
     const record = read(row).record;

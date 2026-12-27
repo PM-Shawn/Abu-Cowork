@@ -4,10 +4,13 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { join, resolve } from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { methods } from '@abu/protocol';
 import { resetGoalDriverForTest } from '@/core/goal/goalDriver';
 import handoffToCloudFixture from '../../../protocol/fixtures/v1/handoff.toCloud.request.json';
 import { registerHandoffMethods } from '../daemon/handoff';
+import { registerInputMethods } from '../daemon/inputMethods';
 import { registerRunMethods, RunService } from '../daemon/runs';
+import { digestOfPackage } from '../daemon/testing/conversationMoves';
 import { openFileSession } from '../daemon/testing/fileServer';
 import { LocalConnectorDriver } from '../daemon/testing/localEnvDriver';
 import { pendingItems } from '../daemon/waits';
@@ -1118,7 +1121,7 @@ it('rebuilds an environment whose own container predates the isolated accounts i
 
 it('replaces the Docker environment for the next queued handoff input when skills verification fails on resume', async () => {
   const f = fixture();
-  const { conversationId: id, package: packet } = handoffToCloudFixture.params;
+  const { conversationId: id, package: packet } = methods['handoff.toCloud'].params.parse(handoffToCloudFixture.params);
   f.host.Mounts[0].VolumeOptions.Subpath = 'workspaces/' + id;
   const skillSource = join(f.dataDir, 'home/.abu/skills/report');
   mkdirSync(skillSource, { recursive: true });
@@ -1151,6 +1154,7 @@ it('replaces the Docker environment for the next queued handoff input when skill
     egress: () => { throw new Error('Unexpected worker request'); },
   });
   registerRunMethods(router, () => service);
+  registerInputMethods(router, store, () => service);
   registerHandoffMethods(router, store, () => service, events, async () => []);
   const desk = await openFileSession(store, { router, events, registry: new SessionRegistry() });
   const drain = async () => {
@@ -1167,7 +1171,8 @@ it('replaces the Docker environment for the next queued handoff input when skill
       clientRequestId: newRequestId(),
       origin: { deviceId: desk.device.deviceId },
       package: { ...packet, goal: null },
-    } as never);
+      packageSha256: digestOfPackage({ ...packet, goal: null }),
+    });
     await drain();
     const run1Id = service.activeRun(id)!.id;
     expect(workers).toHaveLength(1);
@@ -1196,14 +1201,14 @@ it('replaces the Docker environment for the next queued handoff input when skill
       error: expect.stringContaining('Skills ownership changed'),
     });
     const queue = service.queuedInputs(id);
-    expect(queue).toEqual([{ ...packet.queuedInputs[0], paused: true, mayHaveRun: true }]);
+    const { messageId, body } = packet.inputs!.records[0];
+    expect(queue).toEqual([{ id: messageId, text: body!.content, timestamp: body!.timestamp, paused: true, mayHaveRun: true }]);
     expect(service.activeRun(id)).toBeUndefined();
     expect(workers).toHaveLength(1);
 
-    await desk.client.call('tasks.queue', {
-      conversationId: id, clientRequestId: newRequestId(),
-      change: { action: 'resume', inputIds: queue.map(input => input.id) },
-    });
+    expect(await desk.client.call('inputs.decide', {
+      conversationId: id, messageId, seenFact: 'mayHaveRun', decision: 'send', newMessageId: 'follow-up-again', clientRequestId: newRequestId(),
+    })).toMatchObject({ outcome: 'accepted' });
     await drain();
     const run2 = service.activeRun(id);
     expect(run2?.id).not.toBe(run1Id);

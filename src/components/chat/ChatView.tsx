@@ -126,7 +126,7 @@ import { isConnectionLoss } from '@/core/cloud/bridge';
 import { CloudDisconnectedError, CloudRpcError } from '@/core/cloud/client';
 import { lineOf, sameLine, type DataLine } from '@/core/cloud/dataLine';
 import { waitingRows } from '@/core/cloud/copyMerge';
-import { filesOf, givesSnapshots, keepCopyState, readSnapshot } from '@/core/cloud/copyRead';
+import { filesOf, keepCopyState, readSnapshot } from '@/core/cloud/copyRead';
 import { projectLedger } from '@/core/session/ledgerReader';
 import { cloudChangeBlocked } from '@/hooks/useCloudRun';
 import {
@@ -143,7 +143,7 @@ import { acknowledgeInstalled } from '@/core/cloud/installedMessages';
 import { saveBeforeReplacing } from '@/core/cloud/savedCopy';
 import { useCloudConversationId, useConversationDeletion, useConversationPlace, useIsCloudConversation } from '@/hooks/useConversationMove';
 import { useCloudTaskStore, type CloudConversationState, type CloudMessage } from '@/stores/cloudTaskStore';
-import { canQueueInCloud, sameCloudOrigin, getQueuedInputs, subscribeToInputQueue } from '@/core/agent/userInputQueue';
+import { sameCloudOrigin, getQueuedInputs, subscribeToInputQueue } from '@/core/agent/userInputQueue';
 import { appBindingShown, useAppsLabOn, useSelectedApp } from '@/stores/appStore';
 import { GENERAL_APP_ID } from '@/types/app';
 import {
@@ -389,7 +389,7 @@ function useServerConversation(item: CloudConversationState | undefined, snapsho
       };
       let messages: Message[] | undefined;
       let waiting: ConversationSnapshot | undefined;
-      if (givesSnapshots() && heldByNone) {
+      if (heldByNone) {
         const copy = await readSnapshot(call, id, current).catch(unread);
         if (!copy || !current()) return false;
         // A conversation that has left the cloud is read from the server's copy of the computer that has it.
@@ -438,7 +438,7 @@ function useServerConversation(item: CloudConversationState | undefined, snapsho
   useEffect(() => {
     const before = waits.current;
     waits.current = { id, item, goal };
-    if (!id || before.id !== id || (before.item === item && before.goal === goal) || item?.location !== 'cloud' || !givesSnapshots()) return;
+    if (!id || before.id !== id || (before.item === item && before.goal === goal) || item?.location !== 'cloud') return;
     const copy = useCloudTaskStore.getState().copies[id];
     if (item.queuedInputs?.length || item.status === 'queued' || goal?.activation?.retry
       || copy?.preparation.message || copy?.preparation.goal || (copy && copy.hold !== 'none')) void readRef.current?.();
@@ -568,7 +568,6 @@ export default function ChatView({
   // The messages that wait on the server. A move that is being prepared takes no new one.
   const waiting = useMemo(() => waitsInCloud && waitingRows(waitsInCloud, cloudCopy, cloudCopy?.move?.state !== 'preparing'), [waitsInCloud, cloudCopy]);
   const sendingPhase = send?.phase;
-  const resumeRequests = useRef(new Map<string, string>());
   const reconnecting = !!cloudId && snapshot.status !== 'connected' && cloudState?.status !== 'waiting';
   const handoffUploading = useHandoffStore(s => !!activeConvId && s.conversations[activeConvId] === 'uploading');
   const preparingFiles = handoffUploading || sendingPhase === 'preparing' || sendingPhase === 'uploading' || cloudState?.status === 'uploading';
@@ -2558,24 +2557,10 @@ export default function ChatView({
             onRetryNow={cloudId ? async wait => {
               if (currentQueue() && messageLine) await retryNow(cloudId, messageLine, wait);
             } : undefined}
-            onResumeCloud={cloudId ? async inputs => {
-              if (!currentQueue() || !cloudOrigin
-                || inputs.some(input => !canQueueInCloud(input) || (input.cloudOrigin && !sameCloudOrigin(input.cloudOrigin, cloudOrigin)))) return false;
-              const held = cloudState?.queuedInputs?.filter(item => item.paused);
-              if (held?.length) {
-                if (!messageLine || held.length !== inputs.length || held.some(({ id }, index) => id !== inputs[index].id)) return false;
-                await continueCloud(cloudId, messageLine, held.filter(item => item.mayHaveRun).map(item => item.id));
-                return true;
-              }
-              const change = { action: 'restore' as const, inputs: inputs.map(({ id, text, timestamp, mayHaveRun }) =>
-                ({ id, text, timestamp, ...(mayHaveRun && { mayHaveRun: true as const }) })) };
-              const key = JSON.stringify([cloudOrigin, change]);
-              const clientRequestId = resumeRequests.current.get(key) ?? crypto.randomUUID();
-              resumeRequests.current.set(key, clientRequestId);
-              await cloudConnection.on(cloudOrigin).call('tasks.queue', { conversationId: cloudId, clientRequestId, change });
-              if (cloudConnection.getSnapshot() !== snapshot) return false;
-              resumeRequests.current.delete(key);
-              return true;
+            onResumeCloud={cloudId ? async rows => {
+              const held = cloudState?.queuedInputs?.filter(item => item.paused) ?? [];
+              if (!currentQueue() || !messageLine || held.length !== rows.length || held.some(({ id }, index) => id !== rows[index].id)) return;
+              await continueCloud(cloudId, messageLine, held.filter(item => item.mayHaveRun).map(item => item.id));
             } : undefined}
           />}
           {activeConv.appBinding && appBindingShown(activeConv.appBinding, appsLabOn) && <ConversationAppNotice binding={activeConv.appBinding} />}

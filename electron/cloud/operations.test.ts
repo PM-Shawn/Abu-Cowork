@@ -143,7 +143,7 @@ describe('what this computer asks of the server', () => {
         const { method, params } = newOperation(kind, 1);
         return [method, {
           ...params, ...(kind === 'createTask' && { workspace: { kind: 'empty' } }),
-          ...(kind === 'toCloud' && { package: PACKAGE, origin: { deviceId: LINE.deviceId, path: '/workspace' } }),
+          ...(kind === 'toCloud' && { package: PACKAGE, packageSha256: 'a'.repeat(64), origin: { deviceId: LINE.deviceId, path: '/workspace' } }),
         }];
       }),
       ['goals.resume', { conversationId: 'notes', goalId: 'goal', clientRequestId: uuid(1) }],
@@ -162,11 +162,20 @@ describe('what this computer asks of the server', () => {
       expect(new Set(requests.map(([method]) => method))).toEqual(GOVERNED_METHODS);
     });
 
+    const lineOf = (method: string, params: object) => `${JSON.stringify({ jsonrpc: '2.0', id: 9, method, dataEpoch: LINE.dataEpoch, params })}\n`;
+
     it.each(requests)('%s', async (method, params) => {
+      await main.open(newOperation('toDevice', 2));
       const link = await main.connect();
-      const line = `${JSON.stringify({ jsonrpc: '2.0', id: 9, method, dataEpoch: LINE.dataEpoch, params })}\n`;
-      await expect(main.act('link.send', { linkId: link.linkId, line })).rejects.toMatchObject({ code: 'invalid' });
+      await expect(main.act('link.send', { linkId: link.linkId, line: lineOf(method, params) })).rejects.toMatchObject({ code: 'invalid' });
       expect(link.written).toEqual([]);
+    });
+
+    it('but the end of a move to this computer that no record here asked for', async () => {
+      const link = await main.connect();
+      const params = { conversationId: 'notes', targetRequestId: uuid(2), clientRequestId: uuid(1) };
+      await main.act('link.send', { linkId: link.linkId, line: lineOf('handoff.toDevice.revoke', params) });
+      expect(link.written).toMatchObject([{ method: 'handoff.toDevice.revoke', params }]);
     });
   });
 

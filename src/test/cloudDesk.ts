@@ -19,6 +19,7 @@ import { registerHandoffMethods } from '../../server/src/daemon/handoff';
 import { createMigration } from '../../server/src/daemon/migration';
 import { RunService } from '../../server/src/daemon/runs';
 import { conversationDirectory } from '../../server/src/daemon/runState';
+import { registerSnapshotMethod } from '../../server/src/daemon/snapshot';
 import { localSpaceMeter, registerStorageMethods } from '../../server/src/daemon/storage';
 import { LocalConnectorDriver, LocalEnvDriver } from '../../server/src/daemon/testing/localEnvDriver';
 import { fileTransport, openFileSession, type FileSession } from '../../server/src/daemon/testing/fileServer';
@@ -55,6 +56,7 @@ export function serveCloudDesk(desk: Desk, server: CloudDeskServer, options: Clo
   const router = new MethodRouter();
   registerCoreMethods(router, { store, registry: new SessionRegistry(), transfers: new TransferRegistry(store.now, () => 0), gate: () => undefined });
   registerHandoffMethods(router, store, () => service, events, async () => []);
+  registerSnapshotMethod(router, store, () => service);
   registerTaskMethods(router, createTasks(store, () => service));
   registerStorageMethods(router, store, () => service, server.envDriver, localSpaceMeter(store.dataDir));
   registerBackupSettings(router, store);

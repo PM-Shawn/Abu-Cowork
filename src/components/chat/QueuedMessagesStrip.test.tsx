@@ -95,17 +95,13 @@ describe('QueuedMessagesStrip', () => {
 
   it('keeps paused cloud messages offline and resumes in order without local dispatch', async () => {
     const user = userEvent.setup();
-    const first = enqueueUserInput(CONV, 'first')!;
-    const second = enqueueUserInput(CONV, 'second')!;
-    pauseUserInputQueue(CONV);
-    const resume = vi.fn().mockResolvedValue(true);
-    const view = render(<QueuedMessagesStrip conversationId={CONV} localReadOnly onResumeCloud={resume} offline />);
+    const rows = ['first', 'second'].map((id): WaitingRow => ({ id, text: id, timestamp: 1, paused: true, actions: [] }));
+    const resume = vi.fn().mockResolvedValue(undefined);
+    const view = render(<QueuedMessagesStrip conversationId={CONV} localReadOnly onResumeCloud={resume} remote={rows} offline />);
     expect(screen.getByText('继续队列')).toHaveAttribute('aria-disabled', 'true');
-    expect(getQueuedInputs(CONV)).toEqual([first, second]);
-    view.rerender(<QueuedMessagesStrip conversationId={CONV} localReadOnly onResumeCloud={resume} />);
+    view.rerender(<QueuedMessagesStrip conversationId={CONV} localReadOnly onResumeCloud={resume} remote={rows} />);
     await user.click(screen.getByText('继续队列'));
-    expect(resume).toHaveBeenCalledWith([first, second]);
-    expect(getQueuedInputs(CONV)).toEqual([]);
+    expect(resume).toHaveBeenCalledWith(rows);
     expect(runAgentLoopDispatchedMock).not.toHaveBeenCalled();
   });
 

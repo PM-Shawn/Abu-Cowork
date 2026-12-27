@@ -6,19 +6,13 @@ import { RetryableRpcFailure, RpcFailure } from './rpcFailure';
 
 /** How long a `clientRequestId` keeps its answer (tech plan §8.1, "幂等"). */
 export const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
-/** How long the receipt of a move to the cloud (`handoff.settle`) and the refusal of a move back stay. */
-export const HANDOFF_RECORD_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-const REFUSAL_PREFIX = 'handoff:refusal:';
 
 export function pruneRequestResults(store: Store): void {
-  const expired = store.now() - HANDOFF_RECORD_TTL_MS;
-  const requestExpired = store.now() - IDEMPOTENCY_TTL_MS;
-  store.db.prepare('DELETE FROM handoff_receipts WHERE created_at <= ?').run(expired);
-  store.db.prepare('DELETE FROM settings WHERE substr(key,1,?)=? AND updated_at <= ?').run(REFUSAL_PREFIX.length, REFUSAL_PREFIX, expired);
-  store.db.prepare('DELETE FROM aborted_uploads WHERE aborted_at <= ?').run(requestExpired);
+  const expired = store.now() - IDEMPOTENCY_TTL_MS;
+  store.db.prepare('DELETE FROM aborted_uploads WHERE aborted_at <= ?').run(expired);
   // Keep both receipts for the current restore as long as a retry could replace its undo point.
   store.db.prepare(`DELETE FROM request_results WHERE created_at <= ?
-    AND NOT (json_extract(result,'$.result.stage') IS 'commit' AND json_extract(result,'$.result.dataEpoch') IS ${DATA_EPOCH_SQL})`).run(requestExpired);
+    AND NOT (json_extract(result,'$.result.stage') IS 'commit' AND json_extract(result,'$.result.dataEpoch') IS ${DATA_EPOCH_SQL})`).run(expired);
 }
 
 function canonical(value: unknown): unknown {
@@ -30,12 +24,11 @@ function canonical(value: unknown): unknown {
 }
 
 /**
- * A `tasks.create` that names its conversation, and a `handoff.toCloud` that names its package, is
- * the same request after the computer was paired anew or uploaded its folder again: the digests in
+ * A `tasks.create` that names its conversation, and a `handoff.toCloud`, is the same request after the computer was paired anew or uploaded its folder again: the digests in
  * it say what the folder, the files and the package hold.
  */
 function contentOf(method: string, content: Record<string, unknown>): Record<string, unknown> {
-  if (method === 'handoff.toCloud' && content.packageSha256 !== undefined) {
+  if (method === 'handoff.toCloud') {
     const { conversationId, locationRevision, packageSha256, manifestDigest } = content;
     return { conversationId, locationRevision, packageSha256, manifestDigest };
   }

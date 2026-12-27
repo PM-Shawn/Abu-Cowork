@@ -13,8 +13,6 @@ export interface CommandTarget {
   targetRequestId?: string;
   /** The refusal an unexpected error of the command is recorded as. Without it such an error records nothing. */
   refusalOf?: (error: unknown) => RpcFailure;
-  /** Runs with the command's record, in its transaction. */
-  recorded?: (accepted: boolean) => void;
 }
 
 export interface DeviceRequest {
@@ -102,7 +100,6 @@ export function runCommand(store: Store, request: DeviceRequest, target: () => C
     if (accepted && !OF_ITS_MAKER.has(kind) && !isRefusal(outcome)) {
       store.db.prepare('UPDATE conversation_heads SET foreign_seq = COALESCE(foreign_seq, ?) WHERE conversation_id = ?').run(seq, conversationId);
     }
-    command.recorded?.(accepted);
     return outcome;
   };
   return store.request(() => {

@@ -33,7 +33,7 @@ export function queued({ serverId, deviceId, dataEpoch, conversationId, record, 
     return reference;
   });
   return {
-    cloudOrigin: { serverId, deviceId, dataEpoch: dataEpoch ?? '', conversationId },
+    cloudOrigin: { serverId, deviceId, dataEpoch, conversationId },
     id: record.messageId, text: [references.join('\n'), wordsOfMessage(record.body.content, names)].filter(Boolean).join('\n\n'),
     timestamp: record.body.timestamp,
     ...(images.length && { images }),
@@ -93,10 +93,10 @@ export async function transferredInputs(localConversationId: string, messageIds:
   return new Map(rows.map(row => [row.record.messageId, row]));
 }
 
-export async function decideQueuedInput(localConversationId: string, item: QueuedInput, decision: 'drop' | 'send') {
+export async function dropQueuedInput(localConversationId: string, item: QueuedInput) {
   if (!getQueuedInputs(localConversationId).includes(item)) return;
   if (item.cloudOrigin && !await invokeCloud<boolean>('inputs.decide', {
-    ...item.cloudOrigin, localConversationId, messageId: item.id, decision,
+    ...item.cloudOrigin, localConversationId, messageId: item.id, decision: 'drop',
   })) return;
   removeQueuedInput(localConversationId, item.id, item);
 }

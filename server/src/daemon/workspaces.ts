@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { attachmentsDigestSource, methods, portablePathKey, RpcErrorCode, runFailureReason, type InputAttachment } from '@abu/protocol';
 import type { z } from 'zod';
 import { CLOUD_ATTACHMENT_DIR, CLOUD_WORKSPACE, firstMessageFiles, isAttachmentName, messageWithAttachments } from '@/core/cloud/attachments';
+import { isConversationId } from '@/core/session/conversationPaths';
 import { requestDigest } from '../link/idempotency';
 import type { MethodRouter, SessionRegistry } from '../link/session';
 import { RetryableRpcFailure, RpcFailure } from '../link/rpcFailure';
@@ -291,6 +292,8 @@ export function createTasks(store: Store, runs: () => RunService, sessions?: Ses
         }
         if (params.teamId !== undefined) requireTeam(store, params.teamId);
         rejectReservedConversationId(conversationId);
+        // The conversation's files are in a folder of this name.
+        if (!isConversationId(conversationId)) throw new RpcFailure(RpcErrorCode.invalidParams, 'Invalid conversation id');
         const workspace = workspaceFor(deviceId, conversationId, params.workspace);
         const attachments = task && firstAttachments(params, task);
         const now = store.now();

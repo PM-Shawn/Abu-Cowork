@@ -337,6 +337,23 @@ describe('the files a message keeps', () => {
     expect(existsSync(inFolder(NEW))).toBe(false);
   });
 
+  it.each([
+    ['leads out of the folder', () => '../../elsewhere'],
+    ['is a path of the server', () => join(folder, '..', 'elsewhere')],
+  ])('refuses a new message whose id %s, and leaves that folder alone', async (_what, id) => {
+    ended('m2', { 'plan.txt': 'plan' });
+    const other = join(folder, '..', 'elsewhere');
+    mkdirSync(other);
+    writeFileSync(join(other, 'kept.txt'), 'kept');
+    const params = request({ files: [plan], messageId: id() });
+    for (let sent = 0; sent < 2; sent += 1) {
+      await expect(client.call('tasks.rerun', params)).rejects.toMatchObject(refusal(RpcErrorCode.invalidParams));
+    }
+    expect(readFileSync(join(other, 'kept.txt'), 'utf8')).toBe('kept');
+    expect(f.store.db.prepare('SELECT message_id FROM attachment_messages WHERE message_id = ?').all(id())).toEqual([]);
+    expect(shown()).toHaveLength(6);
+  });
+
   it('says that the disk is full, and takes the same request once there is space', async () => {
     ended('m2', { 'plan.txt': 'plan' });
     f.disk.freeBytes = 3;

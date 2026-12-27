@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -124,6 +124,18 @@ describe('requests that carry the message as the computer keeps it', () => {
       known: true, kind: 'create', outcome: 'accepted', now: { writer: 'none', deleted: true }, result: { record: { messageId: 'first', fact: 'mayHaveRun' } },
     });
     await expect(client.call('tasks.create', { ...params, clientRequestId: newRequestId() })).rejects.toMatchObject(refusal(RpcErrorCode.notFound));
+  });
+
+  it('makes no task under an id that is no name of a folder', async () => {
+    f.store.db.prepare("INSERT INTO cloud_folders (id, name, created_at) VALUES ('folder', 'Reports', 1)").run();
+    const before = f.store.db.prepare('SELECT COUNT(*) AS count FROM conversations').get();
+    await expect(client.call('tasks.create', {
+      message: 'Prepare the report', permissionMode: 'standard', model: { providerId: 'p', modelId: 'm' }, workspace: { kind: 'cloudFolder', cloudFolderId: 'folder' },
+      origin: { deviceId }, conversationId: '../elsewhere', messageId: 'first', attachmentsDigest: sha256(attachmentsDigestSource([])), clientRequestId: newRequestId(),
+    })).rejects.toMatchObject(refusal(RpcErrorCode.invalidParams));
+    await advance();
+    expect(existsSync(join(f.store.dataDir, 'elsewhere'))).toBe(false);
+    expect(f.store.db.prepare('SELECT COUNT(*) AS count FROM conversations').get()).toEqual(before);
   });
 
   it('takes a message of a named task only with the attachments it names', async () => {

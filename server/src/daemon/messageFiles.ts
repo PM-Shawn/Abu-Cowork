@@ -3,7 +3,7 @@ import { CLOUD_ATTACHMENT_DIR } from '@/core/cloud/attachments';
 import { backupBusy } from '../backup/operation';
 import type { Workspace } from '../env/driver';
 import type { Store } from '../store/store';
-import { inFolder } from './heldFolder';
+import { inFolder, requireEntryName } from './heldFolder';
 import { inputOrigin, type InputRow } from './inputs';
 import { cloudConversationWorkspace, workspaceDirectory } from './workspaces';
 
@@ -13,6 +13,7 @@ import { cloudConversationWorkspace, workspaceDirectory } from './workspaces';
 
 /** The files are there for the message; it may still be sent, or never. */
 export function recordMessageFiles(store: Store, conversationId: string, messageId: string, uploadId: string | null): void {
+  requireEntryName(messageId);
   store.db.prepare('INSERT OR IGNORE INTO attachment_messages (conversation_id, message_id, committed_at, upload_id) VALUES (?, ?, ?, ?)')
     .run(conversationId, messageId, store.now(), uploadId);
 }
@@ -67,6 +68,7 @@ export function keepOnlyMessageFiles(store: Store, root: string, rows: readonly 
  * went with its conversation leaves only the records.
  */
 export function removeMessageFiles(store: Store, conversationId: string, messageId: string): void {
+  requireEntryName(messageId);
   const workspace = cloudConversationWorkspace(store, conversationId);
   const put = store.db.prepare(`SELECT p.folder_id FROM cloud_folder_puts p JOIN cloud_folders f ON f.id = p.folder_id
     WHERE p.conversation_id = ? AND p.message_id = ? AND f.deleted_at IS NULL LIMIT 1`).get(conversationId, messageId);

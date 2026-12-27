@@ -1,1 +1,0 @@
-{"jsonrpc":"2.0","id":1,"method":"goals.pause","params":{"conversationId":"conversation-1","goalId":"goal-1","expectNow":true,"clientRequestId":"00000000-0000-4000-8000-000000000306"}}

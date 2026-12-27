@@ -383,7 +383,7 @@ export function isSaved(row: InputRow, saved: ReadonlySet<string>): boolean {
 }
 
 /** A message of the person that the conversation shows; a goal shows its objective itself. */
-export function isMessage(row: InputRow): boolean {
+function isMessage(row: InputRow): boolean {
   return row.source === 'user' && !row.hidden && !inputBody(row).start?.goal;
 }
 

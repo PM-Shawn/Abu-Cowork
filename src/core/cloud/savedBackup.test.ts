@@ -56,7 +56,7 @@ async function save() {
 }
 
 /** The record as the application left it when it closed while the file was put in its place. */
-const interrupted = () => desk.open(newOperation('backupSaved', 1, { backupFile: { path: desk.backup.path, sha256: sha256(desk.backup.bytes) } }));
+const interrupted = () => desk.openBackup(newOperation('backupSaved', 1, { backupFile: { path: desk.backup.path, sha256: sha256(desk.backup.bytes) } }));
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'performance'] });
@@ -154,9 +154,8 @@ it.each(['missing', 'another one'])('tells the person after a restart that nothi
 });
 
 it('is closed without a request when this computer is connected to other server data', async () => {
-  const [{ opId, version }] = interrupted();
-  desk.act('operations.advance', { opId, version, change: { event: 'fileSaved' } });
-  desk.open(newOperation('backupSaved', 2, { params: { id: 'second' } }));
+  desk.fileSaved(interrupted());
+  desk.openBackup(newOperation('backupSaved', 2, { params: { id: 'second' } }));
   server.restore('data-2');
   open();
   await online();

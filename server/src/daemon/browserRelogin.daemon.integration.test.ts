@@ -392,6 +392,5 @@ it('refuses an upload id in the namespace of the sign-in browsers', async () => 
   const refused = { code: RpcErrorCode.invalidParams };
   await expect(session.call('uploads.put', { uploadId, chunkSha256: 'a'.repeat(64), clientRequestId: requestId() })).rejects.toMatchObject(refused);
   await expect(session.call('uploads.commit', { uploadId, clientRequestId: requestId() })).rejects.toMatchObject(refused);
-  await expect(session.call('uploads.abort', { uploadId, clientRequestId: requestId() })).rejects.toMatchObject(refused);
-  await expect(session.call('uploads.abort', { uploadId: 'Browser-Login-x', clientRequestId: requestId() })).rejects.toMatchObject(refused);
+  await expect(session.call('uploads.commit', { uploadId: 'Browser-Login-x', clientRequestId: requestId() })).rejects.toMatchObject(refused);
 });

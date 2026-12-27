@@ -11,16 +11,18 @@ import { createPayload } from '../backup/create';
 import { withBackupOperation } from '../backup/operation';
 import { prepareRestoreDatabase } from '../backup/restore';
 import { unpackPayload } from '../backup/verify';
-import { openStore } from '../store/store';
+import { openStore, type Store } from '../store/store';
 import { TransferRegistry } from '../link/transfers';
 import { testStore } from '../testing/fixtures';
 import { bulkUpload as send, memoryBulk, openFileSession, type FileSession, type MemoryBulk } from './testing/fileServer';
 import { IDEMPOTENCY_TTL_MS, pruneRequestResults } from '../link/idempotency';
 import { MethodRouter } from '../link/session';
 import { createCloudFolders, registerCloudFolderMethods } from './cloudFolders';
+import { addInput } from './inputs';
 import { keepMessageFiles } from './messageFiles';
+import { newTaskIds, sendParams, uploadedFolder } from './testing/requests';
 import { CHUNK_BYTES, createUploads, IDLE_SWEEP_MS, registerUploadMethods, RESERVED_BYTES, UPLOAD_IDLE_MS } from './uploads';
-import type { RunService } from './runs';
+import type { EnqueueRequest, RunService } from './runs';
 import { createTasks, registerTaskMethods } from './workspaces';
 
 const GIB = 1024 ** 3;
@@ -48,7 +50,19 @@ function linkEntry(path: string, linkTarget: string) {
   return { kind: 'symlink' as const, path, size: Buffer.byteLength(linkTarget), sha256: sha(linkTarget), mtime: MTIME, executable: false, chunks: [], linkTarget };
 }
 /** The runs of a task these tests create: queued, and never started. */
-const tasksRuns = { queueFollowUp: () => false, enqueue: () => 'run-1', queuePositionAfterCommit: () => undefined } as unknown as RunService;
+const tasksRuns = (store: Store) => ({
+  queueFollowUp: () => false,
+  enqueue: ({ conversationId, source, hidden, message, content: words, attachments, broughtBy, queuedInput }: EnqueueRequest) => {
+    addInput(store, conversationId, {
+      messageId: queuedInput!.id, timestamp: queuedInput!.timestamp, source, hidden, content: words ?? message, text: message, attachments, broughtBy,
+    });
+    return 'run-1';
+  },
+}) as unknown as RunService;
+const createTask = (desk: FileSession, workspace: ReturnType<typeof uploadedFolder>) => ({
+  message: 'Use it', permissionMode: 'standard' as const, model: { providerId: 'p', modelId: 'm' },
+  workspace, origin: { deviceId: desk.device.deviceId }, ...newTaskIds(),
+});
 
 describe('uploads', () => {
   let fixture: ReturnType<typeof testStore>;
@@ -64,7 +78,7 @@ describe('uploads', () => {
     const router = new MethodRouter();
     uploads = createUploads(fixture.store, transfers, () => available);
     registerUploadMethods(router, uploads);
-    registerTaskMethods(router, createTasks(fixture.store, () => tasksRuns));
+    registerTaskMethods(router, createTasks(fixture.store, () => tasksRuns(fixture.store)));
     session = await openFileSession(fixture.store, { router });
     bulk = memoryBulk(transfers, session.device.deviceId);
   });
@@ -87,8 +101,11 @@ describe('uploads', () => {
   const put = (uploadId: string, chunkSha256: string, clientRequestId = randomUUID()) =>
     session.client.call('uploads.put', { uploadId, chunkSha256, clientRequestId });
   const commit = (uploadId: string, clientRequestId = randomUUID()) => session.client.call('uploads.commit', { uploadId, clientRequestId });
-  const abort = (uploadId: string, client: FileSession['client'] = session.client) =>
-    client.call('uploads.abort', { uploadId, clientRequestId: randomUUID() });
+  const beginRequestOf = (uploadId: string) =>
+    String(fixture.store.db.prepare('SELECT client_request_id FROM uploads WHERE id = ?').get(uploadId)!.client_request_id);
+  /** The computer releases an upload the server holds, by the request that began it. */
+  const giveUp = (uploadId: string, client: FileSession['client'] = session.client) =>
+    client.call('uploads.release', { beginRequestId: beginRequestOf(uploadId) });
   const uploadIds = () => (fixture.store.db.prepare('SELECT id FROM uploads').all() as Array<{ id: string }>).map((row) => row.id);
   const workspace = (id: string) => join(fixture.store.dataDir, 'workspaces', id);
   const cached = (requestId: string) => fixture.store.db.prepare('SELECT result FROM request_results WHERE device_id = ? AND request_id = ?')
@@ -371,17 +388,15 @@ describe('uploads', () => {
     const running = withBackupOperation(fixture.store, () => backup.promise);
     try {
       // The backup's copy of the database names the folder and its manifest: both stay, and no request uses them.
-      expect(await abort(unused.uploadId)).toEqual({ ok: true });
-      expect(await abort(open.uploadId)).toEqual({ ok: true });
+      expect(await giveUp(unused.uploadId)).toEqual({ state: 'released' });
+      expect(await giveUp(open.uploadId)).toEqual({ state: 'released' });
       expect(existsSync(workspace(unused.uploadId))).toBe(true);
       expect(fixture.store.db.prepare('SELECT COUNT(*) AS count FROM file_manifests WHERE workspace_id = ?').get(unused.uploadId)).toEqual({ count: 1 });
       await expect(put(open.uploadId, sha(notes))).rejects.toMatchObject({ code: RpcErrorCode.notFound });
       await expect(commit(unused.uploadId)).rejects.toMatchObject({ code: RpcErrorCode.notFound });
       await expect(beginAnswer([fileEntry('open.txt', notes)], openRequest)).rejects.toMatchObject({ code: RpcErrorCode.alreadyHandled });
-      await expect(session.client.call('tasks.create', {
-        message: 'Use it', permissionMode: 'standard', model: { providerId: 'p', modelId: 'm' },
-        workspace: { kind: 'upload', uploadId: unused.uploadId }, origin: { deviceId: session.device.deviceId }, clientRequestId: randomUUID(),
-      })).rejects.toMatchObject({ code: RpcErrorCode.notFound });
+      await expect(session.client.call('tasks.create', createTask(session, uploadedFolder(fixture.store, unused.uploadId))))
+        .rejects.toMatchObject({ code: RpcErrorCode.uploadGone });
       fixture.clock.advance(UPLOAD_IDLE_MS + 1);
       await begin([fileEntry('later.txt', notes)]);
       expect(uploadIds()).toEqual(expect.arrayContaining([unused.uploadId, open.uploadId, idle.uploadId]));
@@ -407,133 +422,63 @@ describe('uploads', () => {
     const backup = Promise.withResolvers<void>();
     const running = withBackupOperation(fixture.store, () => backup.promise);
     try {
-      for (const { uploadId } of started) expect(await abort(uploadId)).toEqual({ ok: true });
+      for (const { uploadId } of started) expect(await giveUp(uploadId)).toEqual({ state: 'released' });
       // The ten given up keep their files for the backup, and leave their places free.
       expect(await begin([fileEntry('one-more.txt', notes)])).toMatchObject({ missing: [sha(notes)] });
       // A day later, with the backup still running, the folder is still given up.
       fixture.clock.advance(IDEMPOTENCY_TTL_MS + 1);
       await begin([fileEntry('a-day-later.txt', notes)]);
       expect(uploadIds()).toContain(unused.uploadId);
-      await expect(session.client.call('tasks.create', {
-        message: 'Use it', permissionMode: 'standard', model: { providerId: 'p', modelId: 'm' },
-        workspace: { kind: 'upload', uploadId: unused.uploadId }, origin: { deviceId: session.device.deviceId }, clientRequestId: randomUUID(),
-      })).rejects.toMatchObject({ code: RpcErrorCode.notFound });
+      await expect(session.client.call('tasks.create', createTask(session, uploadedFolder(fixture.store, unused.uploadId))))
+        .rejects.toMatchObject({ code: RpcErrorCode.uploadGone });
     } finally {
       backup.resolve();
       await running;
     }
     await begin([fileEntry('after.txt', notes)]);
     expect(uploadIds()).not.toContain(unused.uploadId);
-    // With its upload removed, the record of the request that began it ends with the receipts.
-    fixture.clock.advance(IDEMPOTENCY_TTL_MS + 1);
-    pruneRequestResults(fixture.store);
-    expect(fixture.store.db.prepare('SELECT COUNT(*) AS count FROM aborted_uploads').get()).toEqual({ count: 0 });
   });
 
-  it('gives up a folder committed for no task with its manifest, and refuses to give up an upload of another computer', async () => {
+  it('gives up a folder committed for no task with its manifest', async () => {
     const notes = Buffer.from('notes');
     const unused = await begin([fileEntry('notes.txt', notes)]);
     await uploadAll(unused.uploadId, [{ bytes: notes }], unused.missing);
     await commit(unused.uploadId);
-    expect(await abort(unused.uploadId)).toEqual({ ok: true });
+    expect(await giveUp(unused.uploadId)).toEqual({ state: 'released' });
     expect(uploadIds()).toEqual([]);
     expect(existsSync(workspace(unused.uploadId))).toBe(false);
     expect(fixture.store.db.prepare('SELECT COUNT(*) AS count FROM file_manifests WHERE workspace_id = ?').get(unused.uploadId)).toEqual({ count: 0 });
-    // An upload already gone is given up again with the same answer.
-    expect(await abort(unused.uploadId)).toEqual({ ok: true });
-
-    const open = await begin([fileEntry('a.txt', notes)]);
-    const other = await openFileSession(fixture.store, { router: session.router, name: 'other' });
-    try {
-      // Unknown and other-device upload ids both answer { ok: true } and touch nothing.
-      expect(await abort(randomUUID(), other.client)).toEqual({ ok: true });
-      expect(await abort(open.uploadId, other.client)).toEqual({ ok: true });
-    } finally { await other.close(); }
-    expect(uploadIds()).toEqual([open.uploadId]);
   });
 
-  it('gives up an upload by the request that began it, when the computer never got the answer of uploads.begin', async () => {
-    const notes = Buffer.from('notes');
-    const beginRequestId = randomUUID();
-    const lost = await begin([fileEntry('notes.txt', notes)], beginRequestId);
-    const abortBy = (id: string, client: FileSession['client'] = session.client) =>
-      client.call('uploads.abort', { beginRequestId: id, clientRequestId: randomUUID() });
-
-    const other = await openFileSession(fixture.store, { router: session.router, name: 'other' });
-    try {
-      // Unknown and other-device beginRequestIds both answer { ok: true } and touch nothing.
-      expect(await abortBy(randomUUID(), other.client)).toEqual({ ok: true });
-      expect(await abortBy(beginRequestId, other.client)).toEqual({ ok: true });
-    } finally { await other.close(); }
-    expect(uploadIds()).toEqual([lost.uploadId]);
-    expect(await abortBy(beginRequestId)).toEqual({ ok: true });
-    expect(uploadIds()).toEqual([]);
-    expect(existsSync(join(fixture.store.dataDir, 'uploads', lost.uploadId))).toBe(false);
-    // A request that never reached the server began nothing, and is answered the same.
-    expect(await abortBy(randomUUID())).toEqual({ ok: true });
-    // An upload is named one way.
-    expect(methods['uploads.abort'].params.safeParse({ uploadId: lost.uploadId, beginRequestId, clientRequestId: randomUUID() }).success).toBe(false);
-  });
-
-  it('records aborted beginRequestId so out-of-order and replayed uploads.begin fail with alreadyHandled and create no upload', async () => {
-    const outOfOrderId = randomUUID();
-    const bytes = Buffer.from('payload');
-    // Out-of-order: abort arrives before uploads.begin.
-    expect(await session.client.call('uploads.abort', { beginRequestId: outOfOrderId, clientRequestId: randomUUID() })).toEqual({ ok: true });
-    await expect(session.client.call('uploads.begin', {
-      files: [fileEntry('doc.txt', bytes)], clientRequestId: outOfOrderId,
-    })).rejects.toMatchObject({ code: RpcErrorCode.alreadyHandled });
-    expect(uploadIds()).toEqual([]);
-
-    // Replay: begin succeeds, abort removes it, then replayed begin with the same id is refused.
-    const replayedId = randomUUID();
-    const files = [fileEntry('doc.txt', bytes)];
-    const first = await begin(files, replayedId);
-    expect(await session.client.call('uploads.abort', { beginRequestId: replayedId, clientRequestId: randomUUID() })).toEqual({ ok: true });
-    expect(uploadIds()).toEqual([]);
-    expect(existsSync(join(fixture.store.dataDir, 'uploads', first.uploadId))).toBe(false);
-    await expect(session.client.call('uploads.begin', { files, clientRequestId: replayedId }))
-      .rejects.toMatchObject({ code: RpcErrorCode.alreadyHandled });
-    expect(uploadIds()).toEqual([]);
-
-    // Another device aborting the same beginRequestId does not block this device.
+  it('leaves the request id of an upload to a computer when another one released the same id', async () => {
     const sharedId = randomUUID();
-    const other = await openFileSession(fixture.store, { router: session.router, name: 'other-abort' });
+    const other = await openFileSession(fixture.store, { router: session.router, name: 'other' });
     try {
-      expect(await other.client.call('uploads.abort', { beginRequestId: sharedId, clientRequestId: randomUUID() })).toEqual({ ok: true });
+      expect(await other.client.call('uploads.release', { beginRequestId: sharedId })).toEqual({ state: 'released' });
     } finally { await other.close(); }
-    const begunBySelf = await begin([fileEntry('own.txt', bytes)], sharedId);
+    const begunBySelf = await begin([fileEntry('own.txt', Buffer.from('payload'))], sharedId);
     expect(uploadIds()).toEqual([begunBySelf.uploadId]);
-    expect(await abort(begunBySelf.uploadId)).toEqual({ ok: true });
-
-    // Aborted records are pruned by pruneRequestResults on the same TTL as request_results.
-    fixture.clock.advance(IDEMPOTENCY_TTL_MS - 1);
-    pruneRequestResults(fixture.store);
-    await expect(session.client.call('uploads.begin', { files, clientRequestId: outOfOrderId }))
-      .rejects.toMatchObject({ code: RpcErrorCode.alreadyHandled });
-    fixture.clock.advance(1);
-    pruneRequestResults(fixture.store);
-    const freshAfterExpiry = await begin(files, outOfOrderId);
-    expect(uploadIds()).toEqual([freshAfterExpiry.uploadId]);
+    expect(await giveUp(begunBySelf.uploadId)).toEqual({ state: 'released' });
+    expect(uploadIds()).toEqual([]);
+    expect(existsSync(join(fixture.store.dataDir, 'uploads', begunBySelf.uploadId))).toBe(false);
   });
 
-  it('keeps committing locked through the commit transaction so a concurrent abort cannot break commit or remove its workspace', async () => {
+  it('keeps committing locked through the commit transaction so a concurrent release cannot break commit or remove its workspace', async () => {
     const bytes = Buffer.from('hello');
     const beginRequestId = randomUUID();
     const started = await begin([fileEntry('hello.txt', bytes)], beginRequestId);
     await uploadAll(started.uploadId, [{ bytes }], started.missing);
 
-    // Direct assemble-to-commit window for a new-task upload: abort must see committing and leave files intact.
+    // Direct assemble-to-commit window for a new-task upload: a release must see committing and leave files intact.
     const assembled = await uploads.assemble(session.device.deviceId, started.uploadId);
     expect(assembled.moved).toBe(true);
-    expect(() => uploads.abortBegun(session.device.deviceId, beginRequestId)).toThrow(/being committed/);
-    expect(() => uploads.abort(session.device.deviceId, started.uploadId)).toThrow(/being committed/);
+    expect(uploads.release(session.device.deviceId, beginRequestId)).toEqual({ state: 'busy' });
     expect(existsSync(workspace(started.uploadId))).toBe(true);
     expect(uploads.commit(started.uploadId, assembled, () => {})).toEqual({ workspaceId: started.uploadId });
     expect(readFileSync(join(workspace(started.uploadId), 'hello.txt'), 'utf8')).toBe('hello');
   });
 
-  it('keeps committing locked through commit for conversation attachments when abort arrives mid-commit', async () => {
+  it('keeps committing locked through commit for conversation attachments when a release arrives mid-commit', async () => {
     fixture.store.db.prepare(`INSERT INTO conversations (id, title, location, origin_device_id, workspace_kind, workspace_id,
       status, write_back_pending, created_at, updated_at) VALUES ('conv-race', 'Task', 'cloud', ?, 'empty', 'conv-race', 'finished', 0, 1, 1)`)
       .run(session.device.deviceId);
@@ -547,7 +492,7 @@ describe('uploads', () => {
     if ('noSpace' in started) throw new Error('Expected space');
     await uploadAll(started.uploadId, [{ bytes }], started.missing);
 
-    // Direct assemble-to-commit window for a conversation attachment upload: abort must fail retryably and leave manifest intact.
+    // Direct assemble-to-commit window for a conversation attachment upload: a release changes nothing.
     const secondGroup = randomUUID();
     const secondBeginId = randomUUID();
     const secondStarted = await session.client.call('uploads.begin', {
@@ -557,33 +502,28 @@ describe('uploads', () => {
     await uploadAll(secondStarted.uploadId, [{ bytes }], secondStarted.missing);
     const assembled = await uploads.assemble(session.device.deviceId, secondStarted.uploadId);
     expect(assembled.moved).toBe(true);
-    expect(() => uploads.abortBegun(session.device.deviceId, secondBeginId)).toThrow(/being committed/);
+    expect(uploads.release(session.device.deviceId, secondBeginId)).toEqual({ state: 'busy' });
     expect(uploads.commit(secondStarted.uploadId, assembled, () => {})).toEqual({ workspaceId: secondStarted.uploadId });
     expect(readFileSync(join(workspace('conv-race'), '.abu-attachments', secondGroup, 'photo.png'), 'utf8')).toBe('photo');
 
-    // Concurrent RPC: fire commit and abort while commit is assembling / finishing.
+    // Concurrent RPC: fire commit and release while commit is assembling / finishing.
     const state = fixture.store.db.prepare('SELECT state FROM uploads WHERE id = ?');
     const commitCall = commit(started.uploadId);
     while ((state.get(started.uploadId) as { state: string }).state !== 'committing') {
       await new Promise((resolve) => setImmediate(resolve));
     }
-    const abortCall = session.client.call('uploads.abort', { beginRequestId, clientRequestId: randomUUID() });
-    const [commitResult, abortOutcome] = await Promise.allSettled([commitCall, abortCall]);
-    expect(commitResult).toEqual({ status: 'fulfilled', value: { workspaceId: started.uploadId } });
-    // Either abort hit the committing guard (retryable invalidParams) or arrived right after commit finished ({ ok: true }).
-    if (abortOutcome.status === 'rejected') {
-      expect(abortOutcome.reason).toMatchObject({ code: RpcErrorCode.invalidParams });
-    } else {
-      expect(abortOutcome.value).toEqual({ ok: true });
-    }
-    expect(readFileSync(join(workspace('conv-race'), '.abu-attachments', group, 'photo.png'), 'utf8')).toBe('photo');
+    const [committed, { state: released }] = await Promise.all([commitCall, session.client.call('uploads.release', { beginRequestId })]);
+    expect(committed).toEqual({ workspaceId: started.uploadId });
+    // The release met the commit and changed nothing, or came right after it and removed the files of a message that was never sent.
+    expect(['busy', 'released']).toContain(released);
+    expect(existsSync(join(workspace('conv-race'), '.abu-attachments', group, 'photo.png'))).toBe(released === 'busy');
   });
 
   it('refuses a chunk that arrives after its upload was given up, and keeps nothing of it', async () => {
     const bytes = Buffer.from('late');
     const started = await begin([fileEntry('late.txt', bytes)]);
     const offer = await put(started.uploadId, sha(bytes));
-    expect(await abort(started.uploadId)).toEqual({ ok: true });
+    expect(await giveUp(started.uploadId)).toEqual({ state: 'released' });
     expect(await send(bulk, offer, bytes)).toEqual({ ok: false, reason: 'unknownTransfer' });
     expect(existsSync(join(fixture.store.dataDir, 'uploads', started.uploadId))).toBe(false);
     expect(fixture.store.db.prepare('SELECT COUNT(*) AS count FROM upload_chunks').get()).toEqual({ count: 0 });
@@ -871,19 +811,19 @@ describe('uploads', () => {
       .all(workspaceId) as Array<{ path: string }>).map((row) => row.path);
 
     it('frees the place of each upload into a conversation the computer gives up, so the eleventh can begin', async () => {
-      insertConversation('conv-abort', 'empty', 'conv-abort');
-      mkdirSync(workspace('conv-abort'), { recursive: true });
+      insertConversation('conv-released', 'empty', 'conv-released');
+      mkdirSync(workspace('conv-released'), { recursive: true });
       const bytes = Buffer.from('x');
       const started = [];
-      for (let index = 0; index < 10; index++) started.push(await beginInto('conv-abort', randomUUID(), bytes));
-      await expect(beginInto('conv-abort', randomUUID(), bytes)).rejects.toMatchObject({ code: RpcErrorCode.tooManyUploads });
+      for (let index = 0; index < 10; index++) started.push(await beginInto('conv-released', randomUUID(), bytes));
+      await expect(beginInto('conv-released', randomUUID(), bytes)).rejects.toMatchObject({ code: RpcErrorCode.tooManyUploads });
       expect(await send(bulk, await put(started[0].uploadId, sha(bytes)), bytes)).toEqual({ ok: true });
 
-      for (const { uploadId } of started) expect(await abort(uploadId)).toEqual({ ok: true });
+      for (const { uploadId } of started) expect(await giveUp(uploadId)).toEqual({ state: 'released' });
       expect(uploadIds()).toEqual([]);
       expect(fixture.store.db.prepare('SELECT COUNT(*) AS count FROM upload_chunks').get()).toEqual({ count: 0 });
       expect(existsSync(join(fixture.store.dataDir, 'uploads', started[0].uploadId))).toBe(false);
-      expect(await beginInto('conv-abort', randomUUID(), bytes)).toHaveProperty('uploadId');
+      expect(await beginInto('conv-released', randomUUID(), bytes)).toHaveProperty('uploadId');
     });
 
     it('makes a backup taken while uploads are committed hold none of them, and a server restored from it starts', async () => {
@@ -922,19 +862,6 @@ describe('uploads', () => {
         expect(existsSync(join(staged, 'workspaces', 'conv-backup'))).toBe(true);
       } finally { restored.close(); }
       expect(uploadIds().sort()).toEqual([attachment.uploadId, folder.uploadId, open.uploadId].sort());
-    });
-
-    it('keeps attachments already committed into a conversation when the computer gives up their upload', async () => {
-      insertConversation('conv-kept', 'upload', 'ws-kept');
-      mkdirSync(workspace('ws-kept'), { recursive: true });
-      const group = randomUUID();
-      const bytes = Buffer.from('kept');
-      const started = await beginInto('conv-kept', group, bytes);
-      await uploadAll(started.uploadId, [{ bytes }], started.missing);
-      await commit(started.uploadId);
-      expect(await abort(started.uploadId)).toEqual({ ok: true });
-      expect(readFileSync(join(workspace('ws-kept'), '.abu-attachments', group, 'photo.png'), 'utf8')).toBe('kept');
-      expect(manifestPaths('ws-kept')).toEqual([`.abu-attachments/${group}/photo.png`]);
     });
 
     describe('uploads.release', () => {
@@ -1053,9 +980,10 @@ describe('uploads', () => {
         await uploadAll(started.uploadId, [{ bytes }], started.missing);
         await commit(started.uploadId);
       }
-      expect(await session.client.call('tasks.send', {
-        conversationId: 'conv-msg', message: 'Look', attachments: [`.abu-attachments/${sent}/draft.txt`], clientRequestId: sent,
-      })).toEqual({ ok: true });
+      const message = (messageId: string, words: string) => sendParams('conv-msg', words, {
+        messageId, files: [{ name: 'draft.txt', size: Buffer.byteLength(messageId), sha256: sha(messageId) }],
+      });
+      expect(await session.client.call('tasks.send', message(sent, 'Look'))).toMatchObject({ ok: true, input: 'queued' });
 
       fixture.clock.advance(UPLOAD_IDLE_MS - 1);
       await begin([fileEntry('first.txt', Buffer.from('1'))]);
@@ -1065,9 +993,7 @@ describe('uploads', () => {
       expect(readdirSync(join(workspace('ws-msg'), '.abu-attachments'))).toEqual([sent]);
       expect(manifestPaths('ws-msg')).toEqual([`.abu-attachments/${sent}/draft.txt`, 'keep.txt']);
       // A message sent later with the removed folder is refused, and the record of the folder is gone.
-      await expect(session.client.call('tasks.send', {
-        conversationId: 'conv-msg', message: 'Late', attachments: [`.abu-attachments/${unsent}/draft.txt`], clientRequestId: unsent,
-      })).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+      await expect(session.client.call('tasks.send', message(unsent, 'Late'))).rejects.toMatchObject({ code: RpcErrorCode.attachmentsGone });
     });
 
     it('answers a repeated begin and commit of an upload a task already works in', async () => {
@@ -1255,7 +1181,7 @@ describe('uploads', () => {
       const router = new MethodRouter();
       const restored = createUploads(store, transfers, () => available);
       registerUploadMethods(router, restored);
-      registerTaskMethods(router, createTasks(store, () => tasksRuns));
+      registerTaskMethods(router, createTasks(store, () => tasksRuns(store)));
       const desk = await openFileSession(store, { router });
       const serverBulk = memoryBulk(transfers, desk.device.deviceId);
       return {
@@ -1292,10 +1218,6 @@ describe('uploads', () => {
       };
     }
     const backupNow = () => snapshot();
-    const createTask = (desk: FileSession, uploadId: string, clientRequestId = randomUUID()) => ({
-      message: 'Use it', permissionMode: 'standard' as const, model: { providerId: 'p', modelId: 'm' },
-      workspace: { kind: 'upload' as const, uploadId }, origin: { deviceId: desk.device.deviceId }, clientRequestId,
-    });
     async function committed(bytes = Buffer.from('notes')) {
       const started = await begin([fileEntry('notes.txt', bytes)]);
       await uploadAll(started.uploadId, [{ bytes }], started.missing);
@@ -1305,13 +1227,14 @@ describe('uploads', () => {
     }
     const refusesTaskIn = async (server: Served, uploadId: string) => {
       expect(server.store.db.prepare('SELECT id FROM uploads WHERE id = ?').get(uploadId)).toBeUndefined();
-      await expect(server.desk.client.call('tasks.create', createTask(server.desk, uploadId))).rejects.toMatchObject({ code: RpcErrorCode.notFound });
+      await expect(server.desk.client.call('tasks.create', createTask(server.desk, { kind: 'upload', uploadId, manifestDigest: sha('notes') })))
+        .rejects.toMatchObject({ code: RpcErrorCode.uploadGone });
     };
 
     it('removes a folder the computer gave up more than a day before the restore', async () => {
       const { uploadId } = await committed();
       const restore = await backupNow();
-      expect(await abort(uploadId)).toEqual({ ok: true });
+      expect(await giveUp(uploadId)).toEqual({ state: 'released' });
       fixture.clock.advance(IDEMPOTENCY_TTL_MS + 60 * 60_000);
       pruneRequestResults(fixture.store);
       const server = await restore();
@@ -1326,7 +1249,7 @@ describe('uploads', () => {
       let undone: Served | undefined;
       try {
         expect(restored.store.db.prepare('SELECT id FROM uploads WHERE id = ?').get(uploadId)).toBeUndefined();
-        expect(await restored.desk.client.call('uploads.abort', { uploadId, clientRequestId: randomUUID() })).toEqual({ ok: true });
+        expect(await giveUp(uploadId, restored.desk.client)).toEqual({ state: 'released' });
         undone = await undo(restored.store);
         await refusesTaskIn(undone, uploadId);
       } finally {
@@ -1337,34 +1260,34 @@ describe('uploads', () => {
 
     it('creates the task again for a create request whose answer was lost when the restored data does not hold its task', async () => {
       const kept = await committed(Buffer.from('kept'));
-      const keptRequest = createTask(session, kept.uploadId);
-      const keptTask = await session.client.call('tasks.create', keptRequest);
+      const keptRequest = createTask(session, uploadedFolder(fixture.store, kept.uploadId));
+      await session.client.call('tasks.create', keptRequest);
       const restore = await backupNow();
       const { uploadId } = await committed();
-      const request = createTask(session, uploadId);
-      const lost = await session.client.call('tasks.create', request);
+      const request = createTask(session, uploadedFolder(fixture.store, uploadId));
+      await session.client.call('tasks.create', request);
       const server = await restore();
       try {
         // The task made before the backup keeps its answer.
-        expect(await server.desk.client.call('tasks.create', keptRequest)).toEqual(keptTask);
+        expect(await server.desk.client.call('tasks.create', keptRequest)).toMatchObject({ conversationId: keptRequest.conversationId, replayed: true });
         // The task whose answer was lost is not in the restored data, nor its folder: the computer sends the folder again.
         expect(server.store.db.prepare('SELECT id FROM uploads WHERE id = ?').get(uploadId)).toBeUndefined();
         const again = await server.upload(Buffer.from('notes'));
-        const made = await server.desk.client.call('tasks.create', { ...request, workspace: { kind: 'upload', uploadId: again } });
-        expect(made.conversationId).not.toBe(lost.conversationId);
+        expect(await server.desk.client.call('tasks.create', { ...request, workspace: uploadedFolder(server.store, again) }))
+          .toMatchObject({ conversationId: request.conversationId, replayed: false });
         expect((server.store.db.prepare('SELECT id FROM conversations').all() as Array<{ id: string }>).map(({ id }) => id).sort())
-          .toEqual([keptTask.conversationId, made.conversationId].sort());
+          .toEqual([keptRequest.conversationId, request.conversationId].sort());
       } finally { await server.close(); }
     });
 
     it('answers the commit of a folder the computer gave up as gone, also after a restore of a backup that holds it', async () => {
       const removed = await committed(Buffer.from('removed'));
-      expect(await abort(removed.uploadId)).toEqual({ ok: true });
+      expect(await giveUp(removed.uploadId)).toEqual({ state: 'released' });
       await expect(commit(removed.uploadId, removed.commitRequest)).rejects.toMatchObject({ code: RpcErrorCode.notFound });
 
       const { uploadId, commitRequest } = await committed();
       const restore = await backupNow();
-      expect(await abort(uploadId)).toEqual({ ok: true });
+      expect(await giveUp(uploadId)).toEqual({ state: 'released' });
       const server = await restore();
       try {
         await expect(server.desk.client.call('uploads.commit', { uploadId, clientRequestId: commitRequest }))
@@ -1372,17 +1295,15 @@ describe('uploads', () => {
       } finally { await server.close(); }
     });
 
-    it('leaves the folder of a task given up by the request that began it, and forgets the request after a day', async () => {
+    it('leaves the folder a task took to the task, and records no release of it', async () => {
       const notes = Buffer.from('notes');
       const beginRequest = randomUUID();
       const started = await begin([fileEntry('notes.txt', notes)], beginRequest);
       await uploadAll(started.uploadId, [{ bytes: notes }], started.missing);
       await commit(started.uploadId);
-      const { conversationId } = await session.client.call('tasks.create', createTask(session, started.uploadId));
-      expect(await session.client.call('uploads.abort', { beginRequestId: beginRequest, clientRequestId: randomUUID() })).toEqual({ ok: true });
-      fixture.clock.advance(10 * IDEMPOTENCY_TTL_MS);
-      pruneRequestResults(fixture.store);
-      expect(fixture.store.db.prepare('SELECT COUNT(*) AS count FROM aborted_uploads').get()).toEqual({ count: 0 });
+      const { conversationId } = await session.client.call('tasks.create', createTask(session, uploadedFolder(fixture.store, started.uploadId)));
+      expect(await session.client.call('uploads.release', { beginRequestId: beginRequest })).toEqual({ state: 'taken' });
+      expect(fixture.store.db.prepare('SELECT COUNT(*) AS count FROM released_uploads').get()).toEqual({ count: 0 });
       const restore = await backupNow();
       const server = await restore();
       try {
@@ -1419,7 +1340,7 @@ describe('uploads', () => {
     it('keeps a folder the computer gave up after the backup given up, and removes it', async () => {
       const { uploadId } = await committed();
       const restore = await backupNow();
-      expect(await abort(uploadId)).toEqual({ ok: true });
+      expect(await giveUp(uploadId)).toEqual({ state: 'released' });
       const server = await restore();
       try { await refusesTaskIn(server, uploadId); } finally { await server.close(); }
     });

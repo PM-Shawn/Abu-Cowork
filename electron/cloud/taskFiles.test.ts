@@ -2,10 +2,11 @@ import { createHash } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { attachmentsDigestSource, inputDigestSource, manifestDigestSource } from '../../protocol/src/index.ts';
+import { attachmentsDigestSource, inputDigestSource, manifestDigestSource, RpcErrorCode } from '../../protocol/src/index.ts';
 import type { NewOperation, Operation, StepResult } from '../../src/core/cloud/operations';
 import type { UploadRecord } from '../../src/core/cloud/uploadRecords';
-import { LINE, newOperation, nowOf, uuid } from '../../src/test/cloudOperations';
+import { answerTo, LINE, newOperation, nowOf, uuid } from '../../src/test/cloudOperations';
+import { readHello, serverReads } from '../../src/test/operationDesk';
 import { createAttachmentCopies } from './attachmentCopies.cjs';
 import { createPickedLocations } from './pickedLocations.cjs';
 import { createTemporaryNames } from './temporaryNames.cjs';
@@ -26,9 +27,12 @@ describe('the files of a new task', () => {
   let records: ReturnType<typeof createUploadRecords>;
   let host: ReturnType<typeof createTransferHost>;
   let copies: ReturnType<typeof createAttachmentCopies>;
+  let reads: ReturnType<typeof serverReads>;
   const window = {};
 
   function start() {
+    reads = serverReads();
+    readHello(reads, LINE, 1);
     records = createUploadRecords(dataDir);
     copies = createAttachmentCopies(dataDir, () => records.attachmentFolders());
     const picked = createPickedLocations(dataDir);
@@ -73,14 +77,15 @@ describe('the files of a new task', () => {
     host.dispatch('upload.prepareTask', {
       operation, then, root, attachments: sources.map(source => ({ source, name: path.basename(source) })),
     }, server) as Promise<Operation[]>;
-  const act = <T,>(action: string, request: object = {}) => records.operations.dispatch(action, request, window) as T;
+  const act = <T,>(action: string, request: object = {}) => records.operations.dispatch(action, request, { sender: window, server, reads }) as T;
   const filesOf = (op: Operation): UploadRecord | null => records.get('upload', op.upload?.key ?? op.opId);
   const send = (op: Operation, method: string, params: object): Operation => {
     act('operations.lease', { opId: op.opId });
     const result = records.operations.markSent({ opId: op.opId, version: op.version, linkId: 1 }, { method, params, dataEpoch: LINE.dataEpoch }, {
-      sender: window, server, reads: { dataEpoch: () => LINE.dataEpoch, version: () => undefined },
+      sender: window, server, reads,
     });
     expect(result).toMatchObject({ sent: true });
+    reads.asked(1, { id: 2, method, params }, op);
     return result.record;
   };
   const step = (action: string, op: Operation, more: object = {}): Operation => {
@@ -192,7 +197,10 @@ describe('the files of a new task', () => {
     const before = asked(op);
     await host.dispatch('upload.update', { clientRequestId: op.upload!.key, patch: { uploadId: 'upload-1', confirmed: [sha256('numbers')] } }, server);
     const first = filesOf(op)!;
-    const renewed = step('operations.newUpload', before);
+    const again = () => step('operations.newUpload', before);
+    expect(again).toThrow('The server still has the files');
+    reads.received(1, [JSON.stringify({ jsonrpc: '2.0', id: 2, error: { code: RpcErrorCode.uploadGone, message: 'The upload is gone' } })]);
+    const renewed = again();
     records.close();
     start();
     const kept = filesOf(renewed)!;
@@ -205,7 +213,12 @@ describe('the files of a new task', () => {
   });
 
   describe('when the record ends', () => {
-    const conclude = (op: Operation, outcome: object) => step('operations.advance', op, { change: { event: 'conclude', outcome } });
+    /** The server answers the request of the record. */
+    const conclude = (op: Operation, more: object = {}) => {
+      const method = op.kind === 'revoke' ? op.method : 'tasks.create';
+      reads.received(1, [JSON.stringify({ jsonrpc: '2.0', id: 2, result: answerTo(method, more) })]);
+      return step('operations.advance', op, { change: { event: 'conclude' } });
+    };
     const finish = async (op: Operation) => {
       expect(act<StepResult>('operations.finish', { opId: op.opId, version: op.version })).toMatchObject({ done: true });
       await copies.dropUnused();
@@ -214,7 +227,7 @@ describe('the files of a new task', () => {
     it('registers the folder of a task that exists for its results, and lets the files go', async () => {
       const [op] = await prepare(task({ kind: 'upload' }), folder, [picture]);
       const { scan } = filesOf(op)!;
-      await finish(conclude(asked(op), { accepted: true, answer: {}, now: nowOf() }));
+      await finish(conclude(asked(op)));
       expect(records.folder(LINE.serverId, op.subject)).toEqual({ root: scan!.root, ...scan!.identity });
       expect(filesOf(op)).toBeNull();
       expect(await fs.readdir(copies.home)).toEqual([]);
@@ -223,7 +236,7 @@ describe('the files of a new task', () => {
     it('registers the directory it read, also when another one has its path by the time the task exists', async () => {
       const [op] = await prepare(task({ kind: 'upload' }), folder);
       const { identity } = filesOf(op)!.scan!;
-      const taken = conclude(asked(op), { accepted: true, answer: {}, now: nowOf() });
+      const taken = conclude(asked(op));
       await fs.rename(folder, path.join(home, 'original'));
       await fs.mkdir(folder);
       await finish(taken);
@@ -233,14 +246,14 @@ describe('the files of a new task', () => {
 
     it('registers no folder for a task that sent only attachments', async () => {
       const [op] = await prepare(task({ kind: 'upload' }), null, [picture]);
-      await finish(conclude(asked(op), { accepted: true, answer: {}, now: nowOf() }));
+      await finish(conclude(asked(op)));
       expect(records.folder(LINE.serverId, op.subject)).toBeNull();
       expect(await fs.readdir(copies.home)).toEqual([]);
     });
 
     it('registers no folder for a task that was deleted meanwhile', async () => {
       const [op] = await prepare(task({ kind: 'upload' }), folder);
-      await finish(conclude(asked(op), { accepted: true, answer: {}, now: nowOf({ deleted: true }) }));
+      await finish(conclude(asked(op), { now: nowOf({ deleted: true }) }));
       expect(records.folder(LINE.serverId, op.subject)).toBeNull();
     });
 
@@ -254,7 +267,7 @@ describe('the files of a new task', () => {
         ...newOperation('revoke', 2, { conversation: op.subject }), method, targetOpId: op.opId, then: 'runHere',
         params: { ...params, sourceKind: 'create', sourceRequestId: op.params.clientRequestId },
       }] });
-      await finish(conclude(send(revoke, method, revoke.params), { accepted: true, answer: { outcome: 'accepted', input, conversation }, now: nowOf() }));
+      await finish(conclude(send(revoke, method, revoke.params), { input, conversation }));
       expect(records.folder(LINE.serverId, op.subject) !== null).toBe(there);
       expect(filesOf(op)).toBeNull();
       expect(await fs.readdir(copies.home)).toEqual([]);

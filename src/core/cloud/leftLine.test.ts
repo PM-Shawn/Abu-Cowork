@@ -35,6 +35,11 @@ describe('what is left of other server data', () => {
     await invokeCloud('inputs.save', { ...place(id), inputs: messageIds.map((messageId, n) => ({ id: messageId, text: `Words of ${messageId}`, timestamp: n })) });
     for (const row of await invokeCloud<LocalInput[]>('inputs.list', {})) if (row.localConversationId === id) restoreDequeuedUserInput(id, queued(row), true);
   }
+  /** This computer reached other server data, or has no server any more. */
+  async function leave(now: typeof RESTORED | typeof UNPAIRED) {
+    desk.pairedWith('dataEpoch' in now ? { ...LINE, dataEpoch: now.dataEpoch } : null);
+    await leaveOtherLines(() => now);
+  }
   function open(kind: OperationKind, n: number, more: Partial<NewOperation> & { conversation?: string } = {}): Operation {
     const [op] = desk.open(newOperation(kind, n, more)) as unknown as Operation[];
     return op;
@@ -57,7 +62,7 @@ describe('what is left of other server data', () => {
   it('is gone as a request, and a message of it stays for the person', async () => {
     for (const [n, kind] of (['pause', 'continue', 'decideInput', 'retryNow', 'stopTask'] as const).entries()) open(kind, n + 10);
     open('followUp', 1, { local: task('notes') });
-    await leaveOtherLines(() => RESTORED);
+    await leave(RESTORED);
     expect(await desk.list()).toEqual([]);
     expect(await offers()).toMatchObject([{ messageId: 'P', origin: { line: LINE, conversationId: 'notes' }, task: { text: 'Words of P' } }]);
     expect(useToastStore.getState().toasts).toEqual([]);
@@ -77,7 +82,7 @@ describe('what is left of other server data', () => {
     setWritableOn('notes', { ...LINE, conversationId: 'notes' });
     await wait('notes', 'Q', 'R');
     restoreDequeuedUserInput('notes', { id: 'typed', text: 'Typed here', timestamp: 3 }, true);
-    await leaveOtherLines(() => UNPAIRED);
+    await leave(UNPAIRED);
     expect(getQueuedInputs('notes').map(({ id }) => id)).toEqual(['typed']);
     expect((await offers()).map(offer => [offer.task.text, offer.task.record?.fact])).toEqual([['Words of Q', 'never'], ['Words of R', 'never']]);
   });
@@ -85,7 +90,7 @@ describe('what is left of other server data', () => {
   it('leaves a new task where it is', async () => {
     const { method, params } = newOperation('createTask', 1);
     open('createTask', 1, { method, params: { ...params, workspace: { kind: 'empty' } }, local: task('notes') });
-    await leaveOtherLines(() => RESTORED);
+    await leave(RESTORED);
     expect(await desk.list()).toMatchObject([{ kind: 'createTask', state: 'prepared' }]);
   });
 
@@ -93,7 +98,7 @@ describe('what is left of other server data', () => {
     const message = open('followUp', 1, { local: task('notes') });
     open('revoke', 2, { targetOpId: message.opId, then: 'dropLocal' });
     open('deleteConversation', 3);
-    await leaveOtherLines(() => RESTORED);
+    await leave(RESTORED);
     expect(await desk.list()).toEqual([]);
     expect(await offers()).toMatchObject([{ messageId: 'P' }]);
     expect(useToastStore.getState().toasts).toMatchObject([{ title: getI18n().cloud.deleteConversationUnreachable }]);

@@ -242,28 +242,6 @@ it('keeps the undo point until the next restore or for 30 days, and an undo make
   expect(store.db.prepare("SELECT bytes FROM storage_usage WHERE scope='backup' AND scope_id='undo'").get()?.bytes).toBe(lstatSync(undoDir).blocks * 512);
 });
 
-it('keeps the create requests a computer abandoned through a restore and its undo', async () => {
-  const s = server();
-  const identity = await key(s.store);
-  const archive = await createBackup(s.store, 'manual');
-  let store = s.store;
-  const lifecycle = { stopRuns: async () => {}, restart: () => {
-    store = openStore(join(s.dir, 'abu.db'), s.clock);
-    const opened = store;
-    cleanup.push(() => { if (opened.db.isOpen) opened.close(); });
-  } };
-  // Abandoned after the backup was made: the restored data never heard of it.
-  store.db.prepare("INSERT INTO abandoned_task_creates (device_id, request_id, abandoned_at) VALUES ('pc', 'create-1', 5)").run();
-  const abandoned = () => store.db.prepare('SELECT device_id, request_id, abandoned_at FROM abandoned_task_creates').all();
-  await restoreBackup(store, archive.path, identity, lifecycle);
-  expect(abandoned()).toEqual([{ device_id: 'pc', request_id: 'create-1', abandoned_at: 5 }]);
-  store.db.prepare("INSERT INTO abandoned_task_creates (device_id, request_id, abandoned_at) VALUES ('pc', 'create-2', 6)").run();
-  await undoRestore(store, lifecycle);
-  expect(abandoned()).toEqual([
-    { device_id: 'pc', request_id: 'create-1', abandoned_at: 5 }, { device_id: 'pc', request_id: 'create-2', abandoned_at: 6 },
-  ]);
-});
-
 it('keeps the undo point of the last restore when a later restore fails before or after its data is switched', async () => {
   const source = server();
   const identity = await key(source.store);

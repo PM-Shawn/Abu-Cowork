@@ -31,6 +31,7 @@ import { registerSnapshotMethod } from './snapshot';
 import { createTasks, registerTaskMethods } from './workspaces';
 import { digestOfPackage, versionOf } from './testing/conversationMoves';
 import { openFileSession } from './testing/fileServer';
+import { goalParams, sendParams, stopParams } from './testing/requests';
 import { LocalConnectorDriver, LocalEnvDriver } from './testing/localEnvDriver';
 import { mirrorConversation } from '@/core/cloud/conversationMirror';
 import { projectLedger } from '@/core/session/ledgerReader';
@@ -239,7 +240,7 @@ it('takes no folder the computer gave up into a conversation it sends to the clo
   // Given up while a backup ran: the folder and its record stay until the sweep after the backup.
   f.db.prepare(`INSERT INTO uploads (id, client_request_id, device_id, purpose, state, total_bytes, created_at, committed_at, last_active_at, manifest_digest)
     VALUES (?, ?, ?, 'task', 'committed', 0, 1, 1, 1, ?)`).run(uploadId, beginRequestId, f.deviceId, manifestDigest);
-  f.db.prepare('INSERT INTO abandoned_uploads (device_id, upload_id, abandoned_at) VALUES (?, ?, ?)').run(f.deviceId, uploadId, f.clock());
+  f.db.prepare('INSERT INTO released_uploads (device_id, begin_request_id, released_at) VALUES (?, ?, ?)').run(f.deviceId, beginRequestId, f.clock());
   await expect(f.desk.client.call('handoff.toCloud', transferOf({ uploadId, manifestDigest }))).rejects.toMatchObject({ code: RpcErrorCode.uploadGone });
   expect(f.db.prepare('SELECT target_id FROM uploads WHERE id = ?').get(uploadId)).toEqual({ target_id: null });
   expect(f.db.prepare('SELECT id FROM conversations WHERE id = ?').get(GIVEN.conversationId)).toBeUndefined();
@@ -323,8 +324,8 @@ it('starts no second move back for a request that comes again long after it was 
 
 it('takes a message refused while its conversation was moving once the move is cancelled, under the same request', async () => {
   const requestId = await f.requestReady(newRequestId());
-  const message = { conversationId: 'notes', message: 'Go on', clientRequestId: newRequestId() };
-  await expect(f.desk.client.call('tasks.send', message)).rejects.toMatchObject({ code: RpcErrorCode.alreadyHandled });
+  const message = sendParams('notes', 'Go on');
+  await expect(f.desk.client.call('tasks.send', message)).rejects.toMatchObject({ code: RpcErrorCode.conversationBusy });
   expect(await f.cancel(requestId)).toMatchObject(TAKEN_BACK);
   expect(await f.desk.client.call('tasks.send', message)).toMatchObject({ ok: true });
   expect(f.db.prepare("SELECT count(*) AS n FROM runs WHERE conversation_id='notes'").get()).toEqual({ n: 1 });
@@ -623,7 +624,7 @@ it('keeps in the cloud a conversation given back there once a message is sent to
     await moveHere();
     await f.backup()();
     removeDevices(f.store, [f.deviceId]);
-    await other.client.call('tasks.send', { conversationId: 'notes', message: 'Go on', clientRequestId: newRequestId() });
+    await other.client.call('tasks.send', sendParams('notes', 'Go on'));
     expect(place('notes')).toEqual({ location: 'cloud', device_id: null, location_epoch: getSetting(f.store, 'dataEpoch') });
     expect(await reclaim(other.client, 'notes')).toMatchObject({ place: 'inCloud' });
   } finally { await other.close(); }
@@ -900,15 +901,15 @@ it('starts no run of a transferred conversation and refuses its run requests whi
   f.db.prepare("INSERT INTO external_ops(id,run_id,conversation_id,tool_use_id,tool_name,input_digest,state,revision,started_at) VALUES('op',?,?,'tool-o','http_fetch','x','uncertain',0,1)").run(runId, id);
   const unfinished = { code: RpcErrorCode.fileChangesUnfinished, message: expect.stringContaining('did not finish') };
   const client = f.desk.client;
-  await expect(client.call('tasks.send', { conversationId: id, message: 'Go on', clientRequestId: newRequestId() })).rejects.toMatchObject(unfinished);
-  await expect(client.call('tasks.stop', { conversationId: id, clientRequestId: newRequestId() })).rejects.toMatchObject(unfinished);
+  await expect(client.call('tasks.send', sendParams(id, 'Go on'))).rejects.toMatchObject(unfinished);
+  await expect(client.call('tasks.stop', stopParams(f.service, id))).rejects.toMatchObject(unfinished);
   await expect(client.call('goals.continue', { conversationId: id, clientRequestId: newRequestId() })).rejects.toMatchObject(unfinished);
   // Attachments of a message go into the conversation's folder only once its file changes have finished.
   const begin = (request: { conversationId?: string }) => f.router.check('uploads.begin', { ...request, files: [], clientRequestId: newRequestId() }, f.desk.device);
   expect(() => begin({ conversationId: id })).toThrow(expect.objectContaining(unfinished));
   expect(() => begin({})).not.toThrow();
-  await expect(client.call('goals.set', { conversationId: id, objective: 'Go on', clientRequestId: newRequestId() })).rejects.toMatchObject(unfinished);
-  await expect(client.call('goals.pause', { conversationId: id, goalId: 'goal-1', clientRequestId: newRequestId() })).rejects.toMatchObject(unfinished);
+  await expect(client.call('goals.set', goalParams(id, 'Go on'))).rejects.toMatchObject(unfinished);
+  await expect(client.call('goals.pause', { conversationId: id, goalId: 'goal-1', expectNow: true, clientRequestId: newRequestId() })).rejects.toMatchObject(unfinished);
   await expect(client.call('goals.resume', { conversationId: id, goalId: 'goal-1', clientRequestId: newRequestId() })).rejects.toMatchObject(unfinished);
   await expect(client.call('goals.clear', { conversationId: id, goalId: 'goal-1', clientRequestId: newRequestId() })).rejects.toMatchObject(unfinished);
   await expect(client.call('approvals.decide', { approvalId: 'approval', revision: 0, allow: true, clientRequestId: newRequestId() })).rejects.toMatchObject(unfinished);
@@ -934,9 +935,10 @@ it('removes the transferred files no recorded change names at the next start', a
   expect(readdirSync(f.folder).filter(name => name.includes('.incoming'))).toEqual([]);
 });
 
-it('cancels a ready transfer before returning its queued inputs', async () => {
+it('cancels a ready transfer and keeps its queued inputs in the queue', async () => {
   const requestId = await f.prepareQuestion();
-  expect(await f.desk.client.call('tasks.stop', { conversationId: 'notes', clientRequestId: newRequestId() })).toMatchObject({ queuedInputs: [f.input] });
+  expect(await f.desk.client.call('tasks.stop', stopParams(f.service, 'notes'))).toMatchObject({ stopped: true, now: { hold: 'user' } });
+  expect(f.service.queuedInputs('notes')).toMatchObject([f.input]);
   expect(await f.complete(requestId)).toMatchObject({ state: 'superseded', endedBy: 'stopped' });
   expect(f.db.prepare('SELECT count(*) AS n FROM handoff_packages').get()).toEqual({ n: 0 });
 });
@@ -950,7 +952,8 @@ it('cancels a preparing transfer before its package can be published', async () 
   try {
     await f.desk.client.call('handoff.toDevice.request', { conversationId: 'notes', deviceId: f.deviceId, clientRequestId: requestId });
     await started.promise;
-    expect(await f.desk.client.call('tasks.stop', { conversationId: 'notes', clientRequestId: newRequestId() })).toMatchObject({ queuedInputs: [f.input] });
+    expect(await f.desk.client.call('tasks.stop', stopParams(f.service, 'notes'))).toMatchObject({ stopped: true, now: { hold: 'user' } });
+    expect(f.service.queuedInputs('notes')).toMatchObject([f.input]);
     scanned.resolve([]);
     expect(await f.complete(requestId)).toMatchObject({ state: 'superseded', endedBy: 'stopped' });
     expect(await f.desk.client.call('handoff.pending', {})).toEqual({ items: [], nextAfter: null });
@@ -965,10 +968,10 @@ function queueFirst(source: 'user' | 'handoff') {
   f.db.exec("INSERT INTO run_queue(run_id,enqueued_seq,enqueued_at) VALUES('first',1,1)");
 }
 
-it('returns a message whose run has not started', async () => {
+it('puts a message whose run has not started back into the queue', async () => {
   queueFirst('user');
-  expect(await f.desk.client.call('tasks.stop', { conversationId: 'notes', clientRequestId: newRequestId() }))
-    .toMatchObject({ queuedInputs: [{ id: 'first', text: 'First note', timestamp: 1 }] });
+  expect(await f.desk.client.call('tasks.stop', stopParams(f.service, 'notes'))).toMatchObject({ stopped: true, now: { hold: 'user' } });
+  expect(f.service.queuedInputs('notes')).toMatchObject([{ id: 'first', text: 'First note', timestamp: 1 }]);
 });
 
 const movedRunState = async () => {
@@ -1001,14 +1004,15 @@ it.each([
   const reply = { id: 'reply', runState: undefined };
   expect(await movedRunState()).toEqual([earlier, { id: 'original', runState }, reply]);
   // Stopping takes the move back as well; the next one carries the stop.
-  await f.desk.client.call('tasks.stop', { conversationId: 'notes', clientRequestId: newRequestId() });
+  await f.desk.client.call('tasks.stop', stopParams(f.service, 'notes'));
   expect(await movedRunState()).toEqual([earlier, { id: 'original', runState: 'interrupted' }, reply]);
 });
 
-it('returns the unstarted run before the remaining queue', async () => {
+it('puts the message of an unstarted run before the remaining queue', async () => {
   queueFirst('handoff');
   f.queueInput();
-  expect(f.service.stopConversation('notes')).toEqual([{ id: 'first', text: 'First note', timestamp: 1 }, f.input]);
+  f.service.stopConversation('notes');
+  expect(f.service.queuedInputs('notes')).toMatchObject([{ id: 'first', text: 'First note', timestamp: 1 }, f.input]);
 });
 
 it('installs the moved ledger at the next start when the daemon stops between the completion and its rename', async () => {

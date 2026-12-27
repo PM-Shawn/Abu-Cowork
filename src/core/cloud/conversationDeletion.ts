@@ -397,14 +397,8 @@ function deletionEnd({ outcome }: OperationEnd): CloudDeletion {
 export const deleteConversation: OperationHandler = {
   async step(op, round) {
     const reply = await round.ask(op, 'conversations.delete');
-    if ('refusal' in reply) {
-      logFailure('The server did not delete a conversation:', reply.refusal);
-      await round.conclude(reply.record, { accepted: false, answer: { code: reply.refusal.code } });
-      return true;
-    }
-    const { result } = reply;
-    if (!('result' in result)) throw new Error('The server deleted a conversation without saying what became of it');
-    await round.conclude(reply.record, { accepted: result.result !== 'refused', answer: result, now: result.now });
+    if ('refusal' in reply) logFailure('The server did not delete a conversation:', reply.refusal);
+    await round.conclude(reply.record);
     return true;
   },
   async settle(end) {

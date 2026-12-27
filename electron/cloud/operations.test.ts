@@ -2,10 +2,10 @@ import { createHash } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { attachmentsDigestSource, inputDigestSource, packageDigestSource, type ConversationNow } from '../../protocol/src/index.ts';
+import { attachmentsDigestSource, inputDigestSource, packageDigestSource, RpcErrorCode, type ConversationNow } from '../../protocol/src/index.ts';
 import { GOVERNED_METHODS, OPERATION_KINDS, type LocalOffer, type Operation, type OperationChange, type OperationKind, type SendResult, type StepResult } from '../../src/core/cloud/operations';
 import type { LocalInput } from '../../src/core/cloud/pendingOps';
-import { LINE, newOperation, nowOf, PACKAGE, uuid } from '../../src/test/cloudOperations';
+import { answerTo, LINE, newOperation, nowOf, PACKAGE, uuid } from '../../src/test/cloudOperations';
 import { createCloudHost } from './linkHost.cjs';
 import { createPickedLocations } from './pickedLocations.cjs';
 
@@ -68,14 +68,17 @@ function computer(dataDir: string) {
       await act('link.send', { linkId, line: lineOf(1, 'session.hello', {
         deviceId: LINE.deviceId, appVersion: '1.0.0', protocolVersion: 1, minServerProtocol: 1, platform: 'darwin', capabilities: [],
       }) });
-      const hear = async (id: number, result: object) => {
-        mine.answers.push(Buffer.from(`${JSON.stringify({ jsonrpc: '2.0', id, result })}\n`));
+      const told = async (id: number, answer: object) => {
+        mine.answers.push(Buffer.from(`${JSON.stringify({ jsonrpc: '2.0', id, ...answer })}\n`));
         return act('link.read', { linkId });
       };
+      const hear = (id: number, result: object) => told(id, { result });
+      const conclude = (op: Operation) => act<StepResult>('operations.advance', { opId: op.opId, version: op.version, change: { event: 'conclude' } });
+      let requests = 100;
       await hear(1, { serverId: LINE.serverId, serverVersion: '1.0.0', protocolVersion: 1, minClientProtocol: 1, capabilities: [], serverTime: 1, dataEpoch });
       mine.written.length = 0;
       return {
-        ...mine, linkId,
+        ...mine, linkId, told,
         /** Reads the conversation as the server has it at `now`, in `parts` parts. */
         async read(conversationId: string, now: ConversationNow, parts = 1) {
           for (let part = 0; part < parts; part += 1) {
@@ -88,7 +91,25 @@ function computer(dataDir: string) {
           mine.written.length = 0;
         },
         send: (op: Operation, method = op.method, params: object = op.params, more: { sender?: Window; dataEpoch?: string } = {}) =>
-          act<SendResult>('operations.send', { opId: op.opId, version: op.version, linkId, line: lineOf(7, method, params, more.dataEpoch ?? dataEpoch) }, more.sender),
+          act<SendResult>('operations.send', { opId: op.opId, version: op.version, linkId, line: lineOf(requests += 1, method, params, more.dataEpoch ?? dataEpoch) }, more.sender),
+        /** The server answers the request written last. */
+        hear: (more?: object) => hear(mine.written.at(-1)!.id, answerTo(mine.written.at(-1)!.method, more)),
+        /** The server answers the request written last, which is one of `op`, and the page says that the record can end. */
+        async answer(op: Operation, more?: object) {
+          await this.hear(more);
+          return conclude(op);
+        },
+        async refuse(op: Operation, code: number) {
+          await told(mine.written.at(-1)!.id, { error: { code, message: 'Refused' } });
+          return conclude(op);
+        },
+        /** What the server recorded of the request of `op`, as this connection reads it. */
+        async recorded(op: Operation, answer: object, requestId = op.params.clientRequestId) {
+          const id = requests += 1;
+          await act('link.send', { linkId, line: lineOf(id, 'commands.result', { conversationId: op.subject, requestId }, dataEpoch) });
+          mine.written.pop();
+          return hear(id, answer);
+        },
       };
     },
     async open(...operations: ReturnType<typeof newOperation>[]) {
@@ -111,7 +132,6 @@ const done = ({ done: ok, record }: StepResult): Operation => {
   expect(ok).toBe(true);
   return record!;
 };
-const accepted = (more: object = {}): OperationChange => ({ event: 'conclude', outcome: { accepted: true, answer: {}, now: nowOf(), ...more } });
 
 describe('what this computer asks of the server', () => {
   let dataDir: string;
@@ -134,6 +154,14 @@ describe('what this computer asks of the server', () => {
   const restart = async () => {
     await main.host.dispose();
     main = computer(dataDir);
+  };
+  /** This computer is paired as in `line` from now on, or not at all, and has read which data the server holds when `line` names it. */
+  const pairedWith = async (line: { deviceId: string; dataEpoch?: string } | null) => {
+    await restart();
+    const file = path.join(dataDir, 'server.json');
+    if (!line) return fs.rm(file);
+    await fs.writeFile(file, JSON.stringify({ deviceId: line.deviceId, serverId: LINE.serverId, serverName: 'Office', serverEndpointId: 'endpoint' }));
+    if (line.dataEpoch) await main.connect(line.dataEpoch);
   };
 
   describe('every governed method is refused by the plain send', () => {
@@ -171,6 +199,28 @@ describe('what this computer asks of the server', () => {
       expect(link.written).toEqual([]);
     });
 
+    it('and no request goes out without an id of its own', async () => {
+      const [op] = await main.open(newOperation('stopTask', 1));
+      const link = await main.connect();
+      const line = (method: string, params: object) => `${JSON.stringify({ jsonrpc: '2.0', id: null, method, dataEpoch: LINE.dataEpoch, params })}\n`;
+      await expect(main.act('link.send', { linkId: link.linkId, line: line('conversations.list', {}) })).rejects.toMatchObject({ code: 'invalid' });
+      await expect(main.act('operations.send', { opId: op.opId, version: op.version, linkId: link.linkId, line: line(op.method, op.params) }))
+        .rejects.toMatchObject({ code: 'invalid' });
+      expect(link.written).toEqual([]);
+      expect(await main.get(op.opId)).toMatchObject({ state: 'prepared' });
+    });
+
+    it('and no window tells of a saved backup', async () => {
+      const backup = newOperation('backupSaved', 1);
+      await expect(main.open(backup)).rejects.toThrow('Only the main process tells of a saved backup');
+      const [op] = await main.open(newOperation('stopTask', 2));
+      await expect(main.advance(op, { event: 'fileSaved' })).rejects.toThrow('Invalid');
+      const link = await main.connect();
+      const concluded = done(await link.answer(sent(await link.send(op))));
+      await expect(main.finish(concluded, [backup])).rejects.toThrow('Only the main process tells of a saved backup');
+      expect(await main.list()).toEqual([concluded]);
+    });
+
     it('but the end of a move to this computer that no record here asked for', async () => {
       const link = await main.connect();
       const params = { conversationId: 'notes', targetRequestId: uuid(2), clientRequestId: uuid(1) };
@@ -202,7 +252,7 @@ describe('what this computer asks of the server', () => {
       await refused(link.send({ ...op, version: 2 }), 'changed');
       await refused(link.send(op, 'tasks.stop', { ...op.params, seen: 'P' }), 'otherRequest');
       await refused(link.send(op, 'tasks.stop', { ...op.params, clientRequestId: uuid(9) }), 'otherRequest');
-      await refused(link.send(op, 'goals.pause', { conversationId: 'notes', goalId: 'goal', clientRequestId: uuid(1) }), 'notAllowed');
+      await refused(link.send(op, 'goals.pause', { conversationId: 'notes', goalId: 'goal', expectNow: true, clientRequestId: uuid(1) }), 'notAllowed');
       await refused(link.send(op, 'tasks.stop', op.params, { dataEpoch: 'data-2' }), 'otherLine');
       await refused(link.send(op, 'tasks.stop', op.params, { sender: { isDestroyed: () => false } }), 'notHeld');
       expect(await link.send({ ...op, opId: uuid(999) })).toEqual({ sent: false, record: null, reason: 'changed' });
@@ -253,7 +303,7 @@ describe('what this computer asks of the server', () => {
     sent(await link.send(other));
     const asked = sent(await link.send(first));
     expect(await link.send(second)).toMatchObject({ sent: false, reason: 'notNext' });
-    const concluded = done(await main.advance(asked, accepted()));
+    const concluded = done(await link.answer(asked));
     expect(await link.send(second)).toMatchObject({ sent: false, reason: 'notNext' });
     done(await main.finish(concluded));
     sent(await link.send(second));
@@ -264,7 +314,7 @@ describe('what this computer asks of the server', () => {
     const [op] = await main.open(newOperation('stopTask', 1));
     let link = await main.connect();
     const asked = sent(await link.send(op));
-    const concluded = done(await main.advance(asked, accepted({ answer: { ok: true } })));
+    const concluded = done(await link.answer(asked));
     await restart();
     expect(await main.get(op.opId)).toEqual(concluded);
     link = await main.connect();
@@ -312,6 +362,21 @@ describe('what this computer asks of the server', () => {
       sent(await link.send(ready, op.method, { ...op.params, workspace: { ...workspace, uploadId: 'upload-1' } }));
     });
 
+    it('keeps the files of a request that left until the server says that they are gone', async () => {
+      const [op] = await main.open(newOperation('followUp', 1, { upload: { key: KEY } }));
+      const link = await main.connect();
+      const uploading = sent(await link.send(op, 'uploads.begin', begin(KEY, { conversationId: 'notes' })));
+      const asked = sent(await link.send(done(await main.advance(uploading, { event: 'uploadDone' }))));
+      // The server refuses the files only now, after the message left.
+      const [first, last] = link.written.map(({ id }) => id);
+      await link.told(first, { error: { code: RpcErrorCode.invalidParams, message: 'Refused' } });
+      await expect(main.advance(asked, { event: 'conclude' })).rejects.toThrow('has given no answer');
+      const renew = () => main.act<StepResult>('operations.newUpload', { opId: op.opId, version: asked.version });
+      await expect(renew()).rejects.toThrow('The server still has the files');
+      await link.told(last, { error: { code: RpcErrorCode.attachmentsGone, message: 'Gone' } });
+      expect(done(await renew())).toMatchObject({ state: 'prepared', upload: { done: false } });
+    });
+
     it('uploads again under another request once the server has answered the release of the lost upload', async () => {
       const [op] = await main.open(newOperation('createTask', 1, { upload: { key: KEY } }));
       const link = await main.connect();
@@ -325,7 +390,7 @@ describe('what this computer asks of the server', () => {
       expect(await link.send(renewed, 'uploads.begin', begin(key))).toMatchObject({ reason: 'notAllowed' });
       expect(await main.act('operations.lease', { opId: release.opId })).toBe(true);
       const released = sent(await link.send(release));
-      await main.finish(done(await main.advance(released, { event: 'conclude', outcome: { accepted: true, answer: { state: 'released' } } })));
+      await main.finish(done(await link.answer(released)));
       sent(await link.send(renewed, 'uploads.begin', begin(key)));
     });
 
@@ -336,7 +401,7 @@ describe('what this computer asks of the server', () => {
       done(await main.advance(uploading, { event: 'uploadBlocked', problem: 'noSpace' }));
       const [revoke] = await main.open(newOperation('revoke', 2, { targetOpId: op.opId, then: 'return' }));
       const asked = sent(await link.send(revoke));
-      const answer = done(await main.advance(asked, accepted({ answer: { input: 'neverReceived' } })));
+      const answer = done(await link.answer(asked, { input: 'neverReceived' }));
       done(await main.finish(answer));
       expect(await main.list()).toMatchObject([{ opId: waiting.opId }, { kind: 'releaseUpload', params: { beginRequestId: KEY }, causeOpId: op.opId }]);
       sent(await link.send(waiting));
@@ -361,16 +426,83 @@ describe('what this computer asks of the server', () => {
     });
   });
 
+  describe('the end of a record', () => {
+    const conclude = { event: 'conclude' } as const;
+
+    it('comes from what this computer read, and carries nothing the page says', async () => {
+      const [op] = await main.open(newOperation('stopTask', 1));
+      const link = await main.connect();
+      const asked = sent(await link.send(op));
+      await expect(main.advance(asked, conclude)).rejects.toThrow('no answer that ends');
+      const outcome = { accepted: true, answer: { ok: true }, now: nowOf() };
+      await expect(main.advance(asked, { ...conclude, outcome } as never)).rejects.toThrow();
+      expect(await main.get(op.opId)).toEqual(asked);
+      const { answer, ...end } = done(await link.answer(asked, { stopped: false })).outcome!;
+      expect(end).toEqual({ accepted: true, now: nowOf() });
+      expect(answer).toMatchObject({ stopped: false });
+    });
+
+    it('needs the answer to its own request, and to the last one', async () => {
+      const [first, other] = await main.open(newOperation('stopTask', 1), newOperation('stopTask', 2, { conversation: 'other' }));
+      const link = await main.connect();
+      const waiting = sent(await link.send(first));
+      const answered = sent(await link.send(other));
+      await link.hear();
+      await expect(main.advance(waiting, conclude)).rejects.toThrow('no answer that ends');
+      const again = sent(await link.send(answered));
+      await expect(main.advance(again, conclude)).rejects.toThrow('no answer that ends');
+      done(await link.answer(again));
+    });
+
+    it('does not come from a refusal that says nothing lasting', async () => {
+      const [op] = await main.open(newOperation('stopTask', 1));
+      const link = await main.connect();
+      let asked = sent(await link.send(op));
+      for (const code of [RpcErrorCode.conversationBusy, RpcErrorCode.maintenance, RpcErrorCode.dataEpochChanged, RpcErrorCode.requestConflict]) {
+        await expect(link.refuse(asked, code)).rejects.toThrow('no answer that ends');
+        asked = sent(await link.send(asked));
+      }
+      expect(done(await link.refuse(asked, RpcErrorCode.notFound))).toMatchObject({ outcome: { accepted: false, answer: { code: RpcErrorCode.notFound } } });
+    });
+
+    it('is read of a move to this computer from what the server recorded of its own request', async () => {
+      const [op] = await main.open(newOperation('toDevice', 1));
+      const link = await main.connect();
+      const receiving = await taken(link, op);
+      const recorded = (move: string) => ({ known: true, seq: 9, now: nowOf(), kind: 'moveBack.request', outcome: 'accepted', result: { move, ...(move === 'ready' && { packageVersion: 4 }) } });
+      await link.recorded(op, recorded('cancelled'), uuid(9));
+      await expect(main.advance(receiving, conclude)).rejects.toThrow('no answer that ends');
+      for (const move of ['preparing', 'ready']) {
+        await link.recorded(op, recorded(move));
+        await expect(main.advance(receiving, conclude)).rejects.toThrow('no answer that ends');
+      }
+      await link.recorded(op, recorded('cancelled'));
+      expect(done(await main.advance(receiving, conclude))).toMatchObject({ outcome: { accepted: true, answer: { move: 'cancelled' } } });
+    });
+
+    it('goes to no second request under the id of one that waits', async () => {
+      const [op] = await main.open(newOperation('stopTask', 1));
+      const link = await main.connect();
+      const line = (id: number, method: string, params: object) => `${JSON.stringify({ jsonrpc: '2.0', id, method, dataEpoch: LINE.dataEpoch, params })}\n`;
+      const list = (id: number) => main.act('link.send', { linkId: link.linkId, line: line(id, 'conversations.list', {}) });
+      await list(7);
+      await expect(main.act('operations.send', { opId: op.opId, version: op.version, linkId: link.linkId, line: line(7, op.method, op.params) })).rejects.toMatchObject({ code: 'invalid' });
+      sent(await link.send(op));
+      await expect(list(link.written.at(-1)!.id)).rejects.toMatchObject({ code: 'invalid' });
+      expect(link.written.map(({ method }) => method)).toEqual(['conversations.list', 'tasks.stop']);
+    });
+  });
+
   describe('a record being taken back', () => {
     it('leaves the end of the record to the revoke, whatever arrives for the record', async () => {
       const [op] = await main.open(newOperation('followUp', 1));
       const link = await main.connect();
       const asked = sent(await link.send(op));
       const [revoke] = await main.open(newOperation('revoke', 2, { targetOpId: op.opId, then: 'return' }));
-      expect(await main.advance(asked, accepted())).toEqual({ done: false, record: asked });
+      expect(await link.answer(asked)).toEqual({ done: false, record: asked });
       expect(await link.send(asked)).toMatchObject({ sent: false, reason: 'notNext' });
       expect(await main.finish(revoke)).toEqual({ done: false, record: revoke });
-      const answered = done(await main.advance(sent(await link.send(revoke)), accepted({ answer: { input: 'withdrawn' } })));
+      const answered = done(await link.answer(sent(await link.send(revoke))));
       expect(await main.finish(asked)).toEqual({ done: false, record: asked });
       await main.finish(answered);
       expect(await main.list()).toEqual([]);
@@ -424,7 +556,7 @@ describe('what this computer asks of the server', () => {
         const messageId = `P${n}`;
         const [op] = await main.open({ ...operation, params: { ...operation.params, record: { ...operation.params.record as object, messageId } } });
         const link = await main.connect();
-        const answer = done(await main.advance(sent(await link.send(op)), accepted({ now: nowOf({ seq }) })));
+        const answer = done(await link.answer(sent(await link.send(op)), { now: nowOf({ seq }) }));
         expect(await main.act('operations.finish', { opId: answer.opId, version: answer.version, accepted: true })).toMatchObject({ done: true });
         return { opId: op.opId, messageId };
       }
@@ -458,7 +590,7 @@ describe('what this computer asks of the server', () => {
       it('is kept by no record whose message the server did not take', async () => {
         const [op] = await main.open(newOperation('followUp', 1, { local }));
         const link = await main.connect();
-        const refused = done(await main.advance(sent(await link.send(op)), { event: 'conclude', outcome: { accepted: false, answer: { code: -32005 }, now: nowOf() } }));
+        const refused = done(await link.refuse(sent(await link.send(op)), RpcErrorCode.notFound));
         await expect(main.act('operations.finish', { opId: op.opId, version: refused.version, accepted: true })).rejects.toThrow('did not take the message');
         expect(await main.get(op.opId)).toEqual(refused);
       });
@@ -558,7 +690,7 @@ describe('what this computer asks of the server', () => {
       const link = await main.connect();
       sent(await link.send(op));
       const [revoke] = await main.open(revokeOf(op, 2));
-      const answer = done(await main.advance(sent(await link.send(revoke)), accepted({ answer: { input: 'neverReceived' } })));
+      const answer = done(await link.answer(sent(await link.send(revoke)), { input: 'neverReceived' }));
       expect(await main.act('operations.offers')).toEqual([]);
       expect(await main.act('operations.finish', { opId: answer.opId, version: answer.version, offer: true })).toMatchObject({ done: true });
       expect(await main.list()).toEqual([]);
@@ -573,7 +705,7 @@ describe('what this computer asks of the server', () => {
     it('offers nothing of a record that holds no message', async () => {
       const [op] = await main.open(newOperation('stopTask', 1));
       const link = await main.connect();
-      const concluded = done(await main.advance(sent(await link.send(op)), accepted()));
+      const concluded = done(await link.answer(sent(await link.send(op))));
       await expect(main.act('operations.finish', { opId: concluded.opId, version: concluded.version, offer: true })).rejects.toThrow('No message ends with the record');
       expect(await main.get(op.opId)).toEqual(concluded);
     });
@@ -620,7 +752,7 @@ describe('what this computer asks of the server', () => {
       const other = sha256(attachmentsDigestSource([]));
       expect(await link.send(packed, op.method, { ...params, packageSha256: other, package: content })).toMatchObject({ reason: 'otherRequest' });
       const asked = sent(await link.send(packed, op.method, { ...params, package: content }));
-      await main.finish(done(await main.advance(asked, accepted())));
+      await main.finish(done(await link.answer(asked)));
       expect(await main.act('operations.package', { opId: op.opId })).toBeNull();
     });
 
@@ -664,7 +796,8 @@ describe('what this computer asks of the server', () => {
         await restart();
         expect(await rows('P', 'Q')).toMatchObject([{ opId: op.opId }, { opId: op.opId }]);
         await main.act('operations.lease', { opId: op.opId });
-        await main.finish(done(await main.advance(asked, accepted())));
+        const link = await main.connect();
+        await main.finish(done(await link.answer(sent(await link.send(asked, op.method, request)))));
         expect(await rows('P', 'Q')).toMatchObject([{ opId: null, accepted: true, record: { fact: 'never' } }, { opId: null, accepted: true }]);
         expect(await waiting()).toEqual(['later']);
       });
@@ -673,8 +806,11 @@ describe('what this computer asks of the server', () => {
         await save('P', 'Q');
         const before = await rows('P', 'Q');
         const { op, params: request } = await packed('P', 'Q');
-        const asked = sent(await (await main.connect()).send(op, op.method, request));
-        await main.finish(done(await main.advance(asked, { event: 'conclude', outcome: { accepted: false, answer: { code: -32005 }, now: nowOf({ writer: 'caller' }) } })));
+        const link = await main.connect();
+        const asked = sent(await link.send(op, op.method, request));
+        await expect(link.refuse(asked, RpcErrorCode.alreadyHandled)).rejects.toThrow('no answer that ends');
+        await link.recorded(asked, { known: false, revoked: false, now: nowOf({ writer: 'caller' }) });
+        await main.finish(done(await main.advance(asked, { event: 'conclude' })));
         expect(await rows('P', 'Q')).toEqual(before);
         expect(await waiting()).toEqual(['P', 'Q']);
       });
@@ -689,7 +825,7 @@ describe('what this computer asks of the server', () => {
           const [revoke] = await main.open(newOperation('revoke', 2, {
             method: 'handoff.toCloud.revoke', targetOpId: op.opId, params: { conversationId: 'notes', targetRequestId: uuid(1), clientRequestId: uuid(2) },
           }));
-          await main.finish(done(await main.advance(sent(await link.send(revoke)), accepted({ answer: { target } }))));
+          await main.finish(done(await link.answer(sent(await link.send(revoke)), { target })));
           expect(await main.list()).toEqual([]);
           if (target === 'neverReceived') expect(await rows('P')).toEqual(before);
           else expect(await rows('P')).toMatchObject([{ opId: null, accepted: true }]);
@@ -699,11 +835,16 @@ describe('what this computer asks of the server', () => {
       it('gives them back when this computer is connected to other server data, as ones that may have run once the request had left', async () => {
         await save('P');
         const before = await rows('P');
+        const RESTORED = { ...LINE, dataEpoch: 'data-2' };
         const unsent = await packed('P');
+        await expect(main.advance(unsent.op, { event: 'lineLeft' })).rejects.toThrow('still has the server data');
+        await main.connect(RESTORED.dataEpoch);
         await main.finish(done(await main.advance(unsent.op, { event: 'lineLeft' })));
         expect(await rows('P')).toEqual(before);
         const { op, params: request } = await packed('P');
         const asked = sent(await (await main.connect()).send(op, op.method, request));
+        await expect(main.advance(asked, { event: 'lineLeft' })).rejects.toThrow('still has the server data');
+        await main.connect(RESTORED.dataEpoch);
         await main.finish(done(await main.advance(asked, { event: 'lineLeft' })));
         expect(await main.list()).toEqual([]);
         expect(await rows('P')).toMatchObject([{ opId: null, accepted: false, state: 'waiting', record: { fact: 'mayHaveRun', ranIn: 'notes' } }]);
@@ -712,8 +853,9 @@ describe('what this computer asks of the server', () => {
       it('offers them to the person when the server took the conversation and deleted it', async () => {
         await save('P', 'Q');
         const { op, params: request } = await packed('P', 'Q');
-        const asked = sent(await (await main.connect()).send(op, op.method, request));
-        const concluded = done(await main.advance(asked, accepted({ now: nowOf({ writer: 'none', deleted: true }) })));
+        const link = await main.connect();
+        const asked = sent(await link.send(op, op.method, request));
+        const concluded = done(await link.answer(asked, { now: nowOf({ writer: 'none', deleted: true }) }));
         const finish = (more: object) => main.act<StepResult>('operations.finish', { opId: op.opId, version: concluded.version, ...more });
         await expect(finish({ drafts: drafts('P') })).rejects.toThrow('has no draft');
         expect(await main.get(op.opId)).toEqual(concluded);
@@ -729,8 +871,8 @@ describe('what this computer asks of the server', () => {
       async function moved(...ids: string[]) {
         await save(...ids);
         const { op, params: request } = await packed(...ids);
-        const asked = sent(await (await main.connect()).send(op, op.method, request));
-        await main.finish(done(await main.advance(asked, accepted())));
+        const link = await main.connect();
+        await main.finish(done(await link.answer(sent(await link.send(op, op.method, request)))));
       }
       const unseen = async () => (await main.act<LocalInput[]>('inputs.list', { localConversationId: 'notes' })).map(({ record }) => record.messageId);
 
@@ -748,7 +890,10 @@ describe('what this computer asks of the server', () => {
       });
 
       describe('once this computer has other server data', () => {
-        const leave = (line: object | null, ...ids: string[]) => main.act('operations.leaveLine', { localConversationId: 'notes', line, drafts: drafts(...ids) });
+        const leave = async (line: { deviceId: string; dataEpoch?: string } | null, ...ids: string[]) => {
+          await pairedWith(line);
+          await main.act('operations.leaveLine', { localConversationId: 'notes', drafts: drafts(...ids) });
+        };
         const left = async (leftFor: object | null) => (await main.act<LocalInput[]>('inputs.list', { leftFor })).map(({ record }) => record.messageId);
         const { dataEpoch: _dataEpoch, ...paired } = LINE;
 
@@ -824,7 +969,8 @@ describe('what this computer asks of the server', () => {
         it('takes along what other server data left, under new message ids and with the files of the copy', async () => {
           await moved('P');
           const picture = `${FOLDERS.from}/outputs/cloud/a.png`;
-          await main.act('operations.leaveLine', { localConversationId: 'notes', line: RESTORED, drafts: drafts('P').map(draft => ({ ...draft, task: { ...draft.task, imagePaths: [picture] } })) });
+          await main.connect(RESTORED.dataEpoch);
+          await main.act('operations.leaveLine', { localConversationId: 'notes', drafts: drafts('P').map(draft => ({ ...draft, task: { ...draft.task, imagePaths: [picture] } })) });
           const [before] = await main.act<LocalOffer[]>('operations.offers');
           await openCopy();
           await close(RESTORED);
@@ -835,7 +981,9 @@ describe('what this computer asks of the server', () => {
         });
 
         it('leaves the messages of the present data where they are, and takes them when the conversation leaves', async () => {
-          await main.act('operations.leaveLine', { localConversationId: 'notes', line: null, drafts: await moved('P').then(() => drafts('P')) });
+          await moved('P');
+          await pairedWith(null);
+          await main.act('operations.leaveLine', { localConversationId: 'notes', drafts: drafts('P') });
           await openCopy();
           await close(LINE);
           expect(await inside()).toEqual([['notes', 'P']]);
@@ -869,7 +1017,8 @@ describe('what this computer asks of the server', () => {
           expect(await had(RESTORED)).toBe(false);
           await moved('P');
           expect([await had(LINE), await had(RESTORED), await had(RESTORED, { waiting: true })]).toEqual([false, true, false]);
-          await main.act('operations.leaveLine', { localConversationId: 'notes', line: RESTORED, drafts: drafts('P') });
+          await main.connect(RESTORED.dataEpoch);
+          await main.act('operations.leaveLine', { localConversationId: 'notes', drafts: drafts('P') });
           expect([await had(RESTORED), await had(RESTORED, { waiting: true })]).toEqual([true, true]);
         });
       });
@@ -988,8 +1137,8 @@ describe('what this computer asks of the server', () => {
             conversationId: 'notes', clientRequestId: uuid(3), messageId: 'P', seenFact: 'mayHaveRun', decision: 'send', newMessageId: 'again',
           } }));
           expect(await offers()).toMatchObject([{ task: { record: { fact: 'mayHaveRun', ranIn: 'notes' } } }]);
-          const asked = sent(await (await main.connect()).send(op));
-          await main.finish(done(await main.advance(asked, { event: 'conclude', outcome: { accepted: false, answer: { code: -32005 }, now: nowOf() } })));
+          const link = await main.connect();
+          await main.finish(done(await link.refuse(sent(await link.send(op)), RpcErrorCode.alreadyHandled)));
           await restart();
           expect(await offers()).toMatchObject([{ task: { record: { fact: 'mayHaveRun', ranIn: 'notes' } } }]);
           expect(await rows('P')).toMatchObject([{ state: 'waiting', record: { fact: 'mayHaveRun', ranIn: 'notes' } }]);
@@ -1038,6 +1187,15 @@ describe('what this computer asks of the server', () => {
     });
   });
 
+  /** The move to this computer once the server has taken its request. */
+  async function taken(link: Awaited<ReturnType<typeof main.connect>>, op: Operation): Promise<Operation> {
+    const asked = sent(await link.send(op));
+    await expect(main.advance(asked, { event: 'moveAccepted' })).rejects.toThrow('has not taken the move');
+    await link.hear();
+    await expect(main.advance(asked, { event: 'conclude' })).rejects.toThrow('no answer that ends');
+    return done(await main.advance(asked, { event: 'moveAccepted' }));
+  }
+
   it('installs the package of a move to this computer before it completes the move', async () => {
     const [op] = await main.open(newOperation('toDevice', 1));
     const link = await main.connect();
@@ -1045,12 +1203,12 @@ describe('what this computer asks of the server', () => {
       conversationId: 'notes', requestId: uuid(1), packageVersion, clientRequestId: op.moveBack!.completeRequestId,
     });
     expect(await link.send(op, 'handoff.toDevice.complete', completion(4))).toMatchObject({ reason: 'notAllowed' });
-    const receiving = done(await main.advance(sent(await link.send(op)), { event: 'moveAccepted' }));
+    const receiving = await taken(link, op);
     const received = done(await main.act('operations.received', { opId: op.opId, version: receiving.version, package: payload(4) }));
     expect(received).toMatchObject({ state: 'received', moveBack: { handoffId: uuid(1), packageVersion: 4 } });
     expect(await link.send(received, 'handoff.toDevice.complete', completion(3))).toMatchObject({ reason: 'otherRequest' });
     const completing = sent(await link.send(received, 'handoff.toDevice.complete', completion(4)));
-    const concluded = done(await main.advance(completing, accepted()));
+    const concluded = done(await link.answer(completing));
     expect(await main.act('operations.package', { opId: op.opId })).toEqual(payload(4));
     const installed = done(await main.advance(concluded, { event: 'filesInstalled' }));
     expect(installed).toMatchObject({ state: 'concluded', installed: true });
@@ -1061,7 +1219,7 @@ describe('what this computer asks of the server', () => {
   it('takes a later version of a package in place of the earlier one, and only what this move asked for', async () => {
     const [op] = await main.open(newOperation('toDevice', 1));
     const link = await main.connect();
-    const receiving = done(await main.advance(sent(await link.send(op)), { event: 'moveAccepted' }));
+    const receiving = await taken(link, op);
     const receive = (at: Operation, content: object) => main.act('operations.received', { opId: op.opId, version: at.version, package: content });
     await expect(receive(receiving, { ...payload(4), requestId: uuid(9) })).rejects.toThrow('another request');
     await expect(receive(receiving, { ...payload(4), conversationId: 'other' })).rejects.toThrow('another request');
@@ -1082,7 +1240,7 @@ describe('what this computer asks of the server', () => {
   it('keeps what was installed of a move that was completed before it was taken back', async () => {
     const [op] = await main.open(newOperation('toDevice', 1));
     const link = await main.connect();
-    const receiving = done(await main.advance(sent(await link.send(op)), { event: 'moveAccepted' }));
+    const receiving = await taken(link, op);
     const received = done(await main.act('operations.received', { opId: op.opId, version: receiving.version, package: payload(4) }));
     const completing = sent(await link.send(received, 'handoff.toDevice.complete', {
       conversationId: 'notes', requestId: uuid(1), packageVersion: 4, clientRequestId: op.moveBack!.completeRequestId,

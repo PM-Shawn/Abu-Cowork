@@ -12,6 +12,7 @@ import { getSetting, setSetting } from '../store/settings';
 import type { ModelAnswer, ModelCall } from '../worker/testing/fakeModelServer';
 import { registerRunMethods } from './runs';
 import { openFileSession, type FileSession } from './testing/fileServer';
+import { goalParams, sendParams, stopParams } from './testing/requests';
 import { endedRun, heldAnswer, runOf, runsOf, runStates, startRunFixture, until, type RunFixture } from './testing/runFixture';
 import { createTasks, registerTaskMethods } from './workspaces';
 
@@ -59,7 +60,7 @@ describe('tasks.compact', () => {
     fixture.store.db.exec("UPDATE conversations SET status = 'finished'");
   }
 
-  const send = (message: string) => session.client.call('tasks.send', { conversationId: 'a', message, clientRequestId: randomUUID() });
+  const send = (message: string) => session.client.call('tasks.send', sendParams('a', message));
   const compact = (clientRequestId = randomUUID()) => session.client.call('tasks.compact', { conversationId: 'a', clientRequestId });
   const ended = (runId: string) => until(fixture, () => endedRun(fixture.published, 'a') === runId);
   const listed = async () => (await session.client.call('conversations.list', {})).items.find(item => item.id === 'a')!;
@@ -154,7 +155,7 @@ describe('tasks.compact', () => {
     await talk('FIRST_QUESTION', 'SECOND_QUESTION');
     const { runId } = await compact();
     await until(fixture, () => summaries().length === 1);
-    expect(await session.client.call('tasks.stop', { conversationId: 'a', clientRequestId: randomUUID() })).toEqual({ ok: true });
+    expect(await session.client.call('tasks.stop', stopParams(fixture.service, 'a'))).toMatchObject({ ok: true, stopped: true });
     await ended(runId);
     expect(await listed()).toMatchObject({ status: 'stopped', compaction: { runId, state: 'stopped' } });
     expect(dividers()).toEqual([]);
@@ -215,10 +216,10 @@ describe('tasks.compact', () => {
     await talk('FIRST_QUESTION', 'SECOND_QUESTION');
     const { runId } = await compact();
     await until(fixture, () => summaries().length === 1);
-    const set = await session.client.call('goals.set', { conversationId: 'a', objective: 'GOAL_OBJECTIVE', maxRounds: 1, clientRequestId: randomUUID() });
-    expect(set).toMatchObject({ ok: true, objectiveSent: false });
+    const set = await session.client.call('goals.set', goalParams('a', 'GOAL_OBJECTIVE', { maxRounds: 1 }));
+    expect(set).toMatchObject({ ok: true, input: 'queued', objectiveSent: true });
     held.release('SUMMARY_MARKER');
-    await until(fixture, () => runOf(fixture, 'a').source === 'goal' && turns().length === 3);
+    await until(fixture, () => turns().length === 3);
     expect(fixture.store.db.prepare('SELECT compaction FROM runs WHERE id = ?').get(runId)).toEqual({ compaction: 'done' });
     expect(text(turns()[2])).toContain('GOAL_OBJECTIVE');
   });

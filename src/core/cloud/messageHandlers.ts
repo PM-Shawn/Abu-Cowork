@@ -77,7 +77,6 @@ export function closedMessage({ op, target }: OperationEnd, following: Following
 }
 
 type Refusal = { code: number; message: string };
-const refusalOf = ({ code, message }: CloudRpcError): Refusal => ({ code, message });
 
 /** What the person reads about a request the server refused. */
 function refusalText({ code, message }: Refusal): string {
@@ -99,12 +98,11 @@ async function askToSend(op: Operation, round: OperationRound): Promise<true> {
     const { code } = reply.refusal;
     if (code === RpcErrorCode.attachmentsGone) await round.newUpload(reply.record);
     else if (code === RpcErrorCode.createAbandoned || code === RpcErrorCode.notFound) {
-      await round.conclude(reply.record, { accepted: false, answer: refusalOf(reply.refusal) });
+      await round.conclude(reply.record);
     } else throw reply.refusal;
     return true;
   }
-  if (!('now' in reply.result)) throw new Error('The server took the message without its record');
-  await round.conclude(reply.record, { accepted: true, answer: reply.result, now: reply.result.now });
+  await round.conclude(reply.record);
   return true;
 }
 
@@ -141,12 +139,11 @@ async function askToRunAgain(op: Operation, round: OperationRound): Promise<true
     const { code } = reply.refusal;
     if (code === RpcErrorCode.attachmentsGone && op.upload) await round.newUpload(reply.record);
     else if (code === RpcErrorCode.attachmentsGone || code === RpcErrorCode.requestConflict || code === RpcErrorCode.createAbandoned || code === RpcErrorCode.notFound) {
-      await round.conclude(reply.record, { accepted: false, answer: refusalOf(reply.refusal) });
+      await round.conclude(reply.record);
     } else throw reply.refusal;
     return true;
   }
-  const { result } = reply;
-  await round.conclude(reply.record, { accepted: result.outcome === 'accepted', answer: result, now: result.now });
+  await round.conclude(reply.record);
   return true;
 }
 
@@ -208,16 +205,11 @@ const followUp: OperationHandler = {
  * One request and its answer. A clear refusal ends the record as well: the person sees why and
  * asks anew.
  */
-function asks(method: RpcMethod, startsRun: boolean): OperationHandler['step'] {
+function asks(startsRun: boolean): OperationHandler['step'] {
   return async (op, round) => {
     if (startsRun && op.params.decision !== 'drop' && op.params.decision !== 'return') await round.prepareRun(op);
     const reply = await round.ask(op, op.method as RpcMethod);
-    if ('refusal' in reply) await round.conclude(reply.record, { accepted: false, answer: refusalOf(reply.refusal) });
-    else {
-      const result = reply.result as { ok?: boolean; now?: NonNullable<OperationEnd['outcome']>['now'] };
-      if (result.now === undefined && op.method === method) throw new Error(`The server answered ${method} without the state of the conversation`);
-      await round.conclude(reply.record, { accepted: result.ok !== false, answer: result, ...(result.now && { now: result.now }) });
-    }
+    await round.conclude(reply.record);
     return true;
   };
 }
@@ -232,7 +224,7 @@ function goalAnswer({ op, outcome, isNew }: OperationEnd): void {
 }
 
 const setGoal: OperationHandler = {
-  step: asks('goals.set', true),
+  step: asks(true),
   async settle(end) {
     goalAnswer(end);
     const { op, outcome, isNew } = end;
@@ -245,7 +237,7 @@ const setGoal: OperationHandler = {
 };
 
 const pause: OperationHandler = {
-  step: asks('goals.pause', false),
+  step: asks(false),
   async settle(end) {
     goalAnswer(end);
     if (announced.delete(end.op.opId) && end.outcome!.accepted) notice('success', getI18n().chat.goal.paused);
@@ -254,7 +246,7 @@ const pause: OperationHandler = {
 };
 
 const goOn: OperationHandler = {
-  step: asks('tasks.continue', true),
+  step: asks(true),
   async settle(end) {
     goalAnswer(end);
     const { op, outcome, isNew } = end;
@@ -267,7 +259,7 @@ const goOn: OperationHandler = {
 };
 
 const stopTask: OperationHandler = {
-  step: asks('tasks.stop', false),
+  step: asks(false),
   async settle({ op, outcome, isNew }) {
     if (!isNew) return undefined;
     const answer = outcome!.answer as Refusal | { stopped: boolean };
@@ -281,7 +273,7 @@ const stopTask: OperationHandler = {
 };
 
 const decideInput: OperationHandler = {
-  step: asks('inputs.decide', true),
+  step: asks(true),
   async settle({ op, outcome, isNew }) {
     const answer = outcome!.answer as Refusal | { outcome: string };
     if ('outcome' in answer && answer.outcome === 'accepted') return op.local && !await deletedHere(op) ? { offer: true } : undefined;
@@ -294,7 +286,7 @@ const decideInput: OperationHandler = {
 };
 
 const retryNow: OperationHandler = {
-  step: asks('tasks.retryNow', true),
+  step: asks(true),
   async settle({ outcome, isNew }) {
     const answer = outcome!.answer as Partial<Refusal>;
     if (isNew && answer.code !== undefined) notice('error', refusalText(answer as Refusal));

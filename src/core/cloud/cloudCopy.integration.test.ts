@@ -18,6 +18,7 @@ import { registerSnapshotMethod } from '../../../server/src/daemon/snapshot';
 import { digestOfPackage } from '../../../server/src/daemon/testing/conversationMoves';
 import { openFileSession, type FileSession } from '../../../server/src/daemon/testing/fileServer';
 import { runsOf, script, startRunFixture, until, type RunFixture } from '../../../server/src/daemon/testing/runFixture';
+import { sendParams } from '../../../server/src/daemon/testing/requests';
 import { createTasks, registerTaskMethods } from '../../../server/src/daemon/workspaces';
 import { joinConversation } from './cloudTaskRuntime';
 import { cloudConnection, type CloudConnection } from './connection';
@@ -37,7 +38,6 @@ const workerPath = path.join(scratch, 'worker.mjs');
 const MODEL = { providerId: 'test-provider', modelId: 'test-model' };
 const NOW = new Date('2026-12-11T08:00:00Z').getTime();
 const FIRST_REQUEST = '00000000-0000-4000-8000-0000000000f0';
-const FOLLOW_UP_REQUEST = '00000000-0000-4000-8000-0000000000f1';
 
 const desk = vi.hoisted(() => ({
   serverId: '', deviceId: '', call: undefined as unknown as (method: string, params: unknown) => Promise<unknown>,
@@ -211,7 +211,7 @@ describe('a conversation of this computer in the cloud', () => {
       .map(message => message.role)).not.toContain('system');
 
     // A message typed afterwards goes to the server as ChatView sends it.
-    await cloudConnection.on(lineOf(cloudConnection.getSnapshot())!).call('tasks.send', { conversationId: cloudId, message: 'HANDED_NOTES again', clientRequestId: FOLLOW_UP_REQUEST });
+    await cloudConnection.on(lineOf(cloudConnection.getSnapshot())!).call('tasks.send', sendParams(cloudId, 'HANDED_NOTES again'));
     await until(fixture, runsEnded(cloudId, 2));
     await showsInConversation('notes', ['assistant', 'FOLLOW_UP_MARKER']);
     const texts = shown('notes');

@@ -16,12 +16,14 @@ import { BrowserRelogin, registerBrowserReloginMethods, SIGN_IN_SESSION_MS } fro
 import { newRequestId } from '../testing/linkFixture';
 import { removeAfterCommit } from './fileOps';
 import { registerHandoffMethods } from './handoff';
+import { inputText, openInputs } from './inputs';
 import { pendingHandoff } from './moves';
 import { PENDING_MIRROR_PREFIX } from './mirrors';
 import { ending, queueHead, queuePositions } from './queue';
 import { registerRunMethods, RunService } from './runs';
 import { RunStateStore } from './runState';
 import { openFileSession } from './testing/fileServer';
+import { stopParams } from './testing/requests';
 import { endedRun, waitForEnvironmentCleanup } from './testing/runFixture';
 import { pendingItems } from './waits';
 import { createTasks, registerTaskMethods } from './workspaces';
@@ -144,7 +146,7 @@ function withBrowserHandoff(test: (fixture: BrowserFixture, move: (id: string) =
       expect(store.db.prepare('SELECT value FROM settings WHERE key=?').get('handoff:ready:' + conversationId)?.value).toBe('ready');
       return () => desk.client.call('handoff.toDevice.revoke', { conversationId, targetRequestId: requestId, clientRequestId: newRequestId() });
     }
-    const stop = (conversationId: string) => desk.client.call('tasks.stop', { conversationId, clientRequestId: newRequestId() });
+    const stop = (conversationId: string) => desk.client.call('tasks.stop', stopParams(fixture.service, conversationId));
     try { await test(fixture, move, stop); } finally { await desk.close(); }
   });
 }
@@ -219,7 +221,7 @@ it.each([false, true])('honors tasks.stop during cancelled handoff recovery with
       await cancel();
       await opening.promise;
       expect(fixture.service.run(runId)).toMatchObject({ state: 'running', stop_at_step_boundary: 0 });
-      expect(await stop('a')).toEqual({ ok: true });
+      expect(await stop('a')).toMatchObject({ ok: true, stopped: true });
       expect(fixture.service.run(runId)).toMatchObject({ state: 'stopped', stop_at_step_boundary: 1 });
     } finally { release.resolve(); }
     await vi.waitUntil(() => !ending(store, 'a'));
@@ -262,7 +264,9 @@ it('does not send worker.start when tasks.stop arrives during worker.settings', 
     const runId = fixture.enqueue('a');
     try {
       await settings.promise;
-      expect(await stop('a')).toEqual({ ok: true, queuedInputs: [expect.objectContaining({ id: runId, text: 'a' })] });
+      // No worker had the message, so it waits in the queue again.
+      expect(await stop('a')).toMatchObject({ ok: true, stopped: true, now: { hold: 'user' } });
+      expect(openInputs(fixture.store, 'a').map(row => [inputText(row), row.state])).toEqual([['a', 'queued']]);
     } finally { release.resolve(); }
     await vi.waitUntil(() => fixture.starts.length || fixture.service.run(runId).state === 'stopped');
     expect(fixture.starts).toEqual([]);

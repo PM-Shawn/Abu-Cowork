@@ -9,7 +9,6 @@ import { pipeline } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
 import { z } from 'zod';
 import { appendEvent } from '../daemon/conversationLog';
-import { deleteAbandonedTasks } from '../daemon/createRequests';
 import { applyFileOps } from '../daemon/fileOps';
 import { revokeAllHandoffs } from '../daemon/handoff';
 import { settleRestoredWork } from '../daemon/restoredWork';
@@ -209,22 +208,6 @@ export function prepareRestoreDatabase(store: Store, stagedDir: string, undo: bo
         WHERE method IS NULL OR substr(method,1,8)<>'uploads.'`).iterate()) {
         saveReceipt.run(row.device_id, row.request_id, row.digest, row.result, row.created_at, row.method, row.upload_id);
       }
-      // What a computer gave up stays given up in the data that takes the place of this data: a
-      // create request it abandoned deletes its task again, and an unfinished upload it abandoned
-      // is removed by the first upload sweep of that data.
-      const keepAbandoned = staged.db.prepare('INSERT OR IGNORE INTO abandoned_task_creates(device_id,request_id,abandoned_at) VALUES(?,?,?)');
-      for (const row of store.db.prepare('SELECT device_id,request_id,abandoned_at FROM abandoned_task_creates').iterate()) {
-        keepAbandoned.run(row.device_id, row.request_id, row.abandoned_at);
-      }
-      const keepAbandonedUpload = staged.db.prepare('INSERT OR IGNORE INTO abandoned_uploads(device_id,upload_id,abandoned_at) VALUES(?,?,?)');
-      for (const row of store.db.prepare('SELECT device_id,upload_id,abandoned_at FROM abandoned_uploads').iterate()) {
-        keepAbandonedUpload.run(row.device_id, row.upload_id, row.abandoned_at);
-      }
-      const keepAborted = staged.db.prepare('INSERT OR IGNORE INTO aborted_uploads(device_id,request_id,aborted_at) VALUES(?,?,?)');
-      for (const row of store.db.prepare('SELECT device_id,request_id,aborted_at FROM aborted_uploads').iterate()) {
-        keepAborted.run(row.device_id, row.request_id, row.aborted_at);
-      }
-      deleteAbandonedTasks(staged);
       mergeRevocations(staged, store);
       settleRestoredWork(staged, store);
       // The commands are those of the restored data; each conversation goes on from its last one.

@@ -5,8 +5,10 @@ import createRequest from '../../../protocol/fixtures/v1/tasks.create.request.js
 import { MethodRouter, type MethodContext } from '../link/session';
 import { removeDevices } from '../store/devices';
 import { testStore } from '../testing/fixtures';
-import type { RunService } from './runs';
+import { addInput } from './inputs';
+import type { EnqueueRequest, RunService } from './runs';
 import { openFileSession, type FileSession } from './testing/fileServer';
+import { newTaskIds } from './testing/requests';
 import { conversationTeamId, readTeam, registerTeamMethods, saveTeamPlan } from './teams';
 import { registerMirrorMethods } from './mirrors';
 import { createTasks, registerTaskMethods } from './workspaces';
@@ -26,7 +28,10 @@ describe('the teams of the computers', () => {
   beforeEach(async () => {
     fixture = testStore();
     router = new MethodRouter();
-    const runs = { enqueue: () => 'run-1', queuePositionAfterCommit: () => undefined } as unknown as RunService;
+    const runs = { enqueue: ({ conversationId, source, hidden, message, queuedInput, broughtBy }: EnqueueRequest) => {
+      addInput(fixture.store, conversationId, { messageId: queuedInput!.id, source, hidden, content: message, timestamp: queuedInput!.timestamp, broughtBy });
+      return 'run-1';
+    } } as unknown as RunService;
     registerTeamMethods(router, fixture.store);
     registerTaskMethods(router, createTasks(fixture.store, () => runs));
     office = await openFileSession(fixture.store, { router });
@@ -44,7 +49,7 @@ describe('the teams of the computers', () => {
   /** A task whose first run has ended. */
   async function create(teamId?: string) {
     const created = await office.client.call('tasks.create', methods['tasks.create'].params.parse({
-      ...createRequest.params, workspace: { kind: 'empty' }, origin: { deviceId: office.device.deviceId }, clientRequestId: randomUUID(), teamId,
+      ...createRequest.params, workspace: { kind: 'empty' }, origin: { deviceId: office.device.deviceId }, ...newTaskIds(), teamId,
     }));
     fixture.store.db.exec("UPDATE conversations SET status = 'finished'");
     return created;

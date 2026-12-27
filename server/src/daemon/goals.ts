@@ -577,13 +577,10 @@ export class ServerGoals {
     return editConversationGoal(conversationId, goalRef(goal), objective);
   }
 
-  /** `goals.pause`, as `/goal pause`: the round in progress stops and no other starts. */
-  pauseGoal(conversationId: string, goalId: string, stopRun = this.host.stopRun): GoalTransitionResult {
+  /** `goals.pause`, as `/goal pause`: no other round starts. The caller stops the one in progress. */
+  pauseGoal(conversationId: string, goalId: string): GoalTransitionResult {
     const goal = this.named(conversationId, goalId);
-    if ('ok' in goal) return goal;
-    const result = pauseConversationGoal(conversationId, goalRef(goal));
-    if (result.ok && this.host.hasActiveRun(conversationId)) stopRun(conversationId);
-    return result;
+    return 'ok' in goal ? goal : pauseConversationGoal(conversationId, goalRef(goal));
   }
 
   /** `goals.resume`, as `/goal resume [extra rounds]`: the goal starts its next round. */

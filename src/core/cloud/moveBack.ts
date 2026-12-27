@@ -91,20 +91,15 @@ const PHASES: Partial<Record<Operation['state'], HandoffState>> = {
   received: 'writingBack', needsFolder: 'needsFolder', completing: 'writingBack',
 };
 
-/** Where the server says the move is; `unknown` when it has no word of the request. */
-async function readStage(op: Operation, round: OperationRound): Promise<{ stage: MoveStage | 'unknown'; now: ConversationNow }> {
+/** Where the server says the move is; `over` when it has no word of the request any more, or refused it. */
+async function readStage(op: Operation, round: OperationRound): Promise<MoveStage | 'over'> {
   const found = await round.resultOf(op);
-  if (!found.known) return { stage: 'unknown', now: found.now };
-  if (found.outcome === 'refused') return { stage: { move: 'refused', moveCode: found.refusalCode }, now: found.now };
-  return { stage: found.result as unknown as MoveStage, now: found.now };
+  return found.known && found.outcome === 'accepted' ? found.result as unknown as MoveStage : 'over';
 }
-
-const conclude = (op: Operation, round: OperationRound, answer: MoveStage, now?: ConversationNow): Promise<void> =>
-  round.conclude(op, { accepted: answer.move !== 'refused', answer, ...(now && { now }) });
 
 async function request(op: Operation, round: OperationRound): Promise<true> {
   const reply = await round.ask(op, 'handoff.toDevice.request');
-  if ('refusal' in reply) await conclude(reply.record, round, { move: 'refused', moveCode: reply.refusal.code });
+  if ('refusal' in reply) await round.conclude(reply.record);
   else await round.change(reply.record, { event: 'moveAccepted' });
   return true;
 }
@@ -126,15 +121,10 @@ const callsOf = (op: Operation, round: OperationRound) => ({
 });
 
 async function receive(op: Operation, round: OperationRound): Promise<true> {
-  const { stage, now } = await readStage(op, round);
-  if (stage === 'unknown') {
-    // The server keeps a request for as long as a move can take.
-    await conclude(op, round, { move: 'superseded', endedBy: 'expired' }, now);
-    return true;
-  }
-  if (stage.move === 'preparing') throw new TryAgain();
-  if (stage.move !== 'ready') {
-    await conclude(op, round, stage, now);
+  const stage = await readStage(op, round);
+  if (stage !== 'over' && stage.move === 'preparing') throw new TryAgain();
+  if (stage === 'over' || stage.move !== 'ready') {
+    await round.conclude(op);
     return true;
   }
   const requestId = requestIdOf(op);
@@ -318,9 +308,9 @@ async function writeHere(op: Operation, round: OperationRound): Promise<true> {
 
 /** Closes the record when the move ended on the server. False while the server still holds the conversation for this computer. */
 async function concludeWhenOver(op: Operation, round: OperationRound): Promise<boolean> {
-  const { stage, now } = await readStage(op, round);
-  if (stage !== 'unknown' && (stage.move === 'ready' || stage.move === 'preparing')) return false;
-  await conclude(op, round, stage === 'unknown' ? { move: 'superseded', endedBy: 'expired' } : stage, now);
+  const stage = await readStage(op, round);
+  if (stage !== 'over' && (stage.move === 'ready' || stage.move === 'preparing')) return false;
+  await round.conclude(op);
   return true;
 }
 
@@ -331,28 +321,21 @@ async function complete(op: Operation, round: OperationRound): Promise<true> {
   });
   if ('refusal' in reply) throw reply.refusal;
   const { record, result } = reply;
-  if (!('now' in result)) throw new Error('The server answered the move without the state of the conversation');
-  if ('ok' in result) await conclude(record, round, { move: 'completed' }, result.now);
-  else {
-    const { state, replayed: _replayed, now, ...details } = result;
-    await goOnFrom(record, round, { move: state, ...details }, now);
-  }
+  if ('ok' in result) await round.conclude(record);
+  else await goOnFrom(record, round, { move: result.state, packageVersion: result.packageVersion });
   return true;
 }
 
 /** The completion was asked for and `stage` is where the move is. */
-async function goOnFrom(op: Operation, round: OperationRound, stage: MoveStage, now: ConversationNow): Promise<true> {
-  if (stage.move === 'preparing') throw new TryAgain();
-  if (stage.move !== 'ready') await conclude(op, round, stage, now);
+async function goOnFrom(op: Operation, round: OperationRound, stage: Pick<MoveStage, 'move' | 'packageVersion'> | 'over'): Promise<true> {
+  if (stage !== 'over' && stage.move === 'preparing') throw new TryAgain();
+  if (stage === 'over' || stage.move !== 'ready') await round.conclude(op);
   else if (stage.packageVersion === op.moveBack!.packageVersion) return complete(op, round);
   else await round.change(op, { event: 'packageChanged' });
   return true;
 }
 
-async function finishCompletion(op: Operation, round: OperationRound): Promise<true> {
-  const { stage, now } = await readStage(op, round);
-  return goOnFrom(op, round, stage === 'unknown' ? { move: 'superseded', endedBy: 'expired' } : stage, now);
-}
+const finishCompletion = async (op: Operation, round: OperationRound): Promise<true> => goOnFrom(op, round, await readStage(op, round));
 
 // ---- The conversation on this computer ----
 
@@ -590,8 +573,7 @@ export const revokeMoveBack: OperationHandler = {
   async step(op, round) {
     const reply = await round.ask(op, 'handoff.toDevice.revoke');
     if ('refusal' in reply) throw reply.refusal;
-    const { result } = reply;
-    await round.conclude(reply.record, { accepted: true, answer: result, now: result.now });
+    await round.conclude(reply.record);
     return true;
   },
   settle,
@@ -613,10 +595,7 @@ const sameVersion = ({ version }: Pick<ConversationSnapshot, 'version'>, { param
 async function askForConversation(op: Operation, round: OperationRound): Promise<true> {
   const read = await readAnywhere(callsOf(op, round).call, op.subject);
   if (read && read !== 'deleted' && sameVersion(read, op)) {
-    const reply = await round.ask(op, 'handoff.reclaim');
-    if ('refusal' in reply) await round.conclude(reply.record, { accepted: false, answer: { code: reply.refusal.code } });
-    else if (!('place' in reply.result)) throw new Error('The server gave a conversation without saying where it is');
-    else await round.conclude(reply.record, { accepted: reply.result.place === 'taken', answer: reply.result, now: reply.result.now });
+    await round.conclude((await round.ask(op, 'handoff.reclaim')).record);
     return true;
   }
   if (op.askedAt === undefined) {
@@ -626,9 +605,8 @@ async function askForConversation(op: Operation, round: OperationRound): Promise
     await staysThere(op, undefined, true).catch((error: unknown) => { if (!isConnectionLoss(error)) throw error; });
     return true;
   }
-  const found = await round.resultOf(op);
-  const answer = !found.known ? {} : found.outcome === 'refused' ? { code: found.refusalCode } : found.result;
-  await round.conclude(op, { accepted: (answer as Partial<Taken>).place === 'taken', answer, now: found.now });
+  await round.resultOf(op);
+  await round.conclude(op);
   return true;
 }
 

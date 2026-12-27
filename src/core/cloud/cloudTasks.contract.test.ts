@@ -60,8 +60,8 @@ function deps(results: Record<string, unknown>, answers: Partial<Record<CloudAct
 
 it('distinguishes immediate creation from position zero in v1', () => {
   const schema = methods['tasks.create'].result;
-  expect(schema.parse(created.result)).not.toHaveProperty('queuePosition');
-  expect(schema.parse({ ...created.result, queuePosition: 0 })).toHaveProperty('queuePosition', 0);
+  expect(schema.parse({ ...created.result, run: 'running', queuePosition: undefined }).queuePosition).toBeUndefined();
+  expect(schema.parse(created.result)).toHaveProperty('queuePosition', 0);
   expect(schema.safeParse({ ...created.result, queuePosition: -1 }).success).toBe(false);
 });
 

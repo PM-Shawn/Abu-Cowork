@@ -100,7 +100,7 @@ const revoke: OperationHandler = {
     if ('refusal' in reply) throw reply.refusal;
     const { result } = reply;
     if (result.outcome === 'refused') throw new Error(`The server refused to take the message back: ${result.refusalCode}`);
-    await round.conclude(reply.record, { accepted: true, answer: result, now: result.now });
+    await round.conclude(reply.record);
     return true;
   },
   async settle(end) {
@@ -158,14 +158,9 @@ const backupSaved: OperationHandler = {
       return true;
     }
     const reply = await round.ask(op, 'backup.saved');
-    if ('refusal' in reply) {
-      const { code } = reply.refusal;
-      // The server has no such backup any more.
-      if (code !== RpcErrorCode.notFound) throw reply.refusal;
-      await round.conclude(reply.record, { accepted: false, answer: { code } });
-      return true;
-    }
-    await round.conclude(reply.record, { accepted: true, answer: reply.result });
+    // With `notFound` the server has no such backup any more.
+    if ('refusal' in reply && reply.refusal.code !== RpcErrorCode.notFound) throw reply.refusal;
+    await round.conclude(reply.record);
     return true;
   },
 };

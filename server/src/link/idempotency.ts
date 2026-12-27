@@ -9,7 +9,6 @@ export const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
 
 export function pruneRequestResults(store: Store): void {
   const expired = store.now() - IDEMPOTENCY_TTL_MS;
-  store.db.prepare('DELETE FROM aborted_uploads WHERE aborted_at <= ?').run(expired);
   // Keep both receipts for the current restore as long as a retry could replace its undo point.
   store.db.prepare(`DELETE FROM request_results WHERE created_at <= ?
     AND NOT (json_extract(result,'$.result.stage') IS 'commit' AND json_extract(result,'$.result.dataEpoch') IS ${DATA_EPOCH_SQL})`).run(expired);

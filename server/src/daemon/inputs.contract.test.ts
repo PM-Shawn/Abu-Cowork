@@ -482,7 +482,7 @@ describe('tasks.continue', () => {
 
   it('goes on with the paused goal the person saw, and tells of another one', async () => {
     setGoal();
-    f.service.goals.pauseGoal(ID, 'goal-1', () => {});
+    f.service.goals.pauseGoal(ID, 'goal-1');
     const request = newRequestId();
     expect(await goOn('goal-0', request)).toMatchObject({ outcome: 'goalChanged', goal: { state: { id: 'goal-1', phase: 'paused' } } });
     expect(await goOn(undefined, request)).toMatchObject({ outcome: 'goalChanged' });
@@ -662,7 +662,7 @@ describe('conversations.snapshot', () => {
     waiting('one', true);
     hold1('two');
     setGoal();
-    f.service.goals.pauseGoal(ID, 'goal-1', () => {});
+    f.service.goals.pauseGoal(ID, 'goal-1');
     const { data, nextOffset, now } = await chunk({ offset: 0 });
     expect(nextOffset).toBeNull();
     const snapshot = conversationSnapshot.parse(JSON.parse(Buffer.from(data, 'base64').toString()));

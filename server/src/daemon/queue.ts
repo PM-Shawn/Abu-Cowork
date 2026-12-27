@@ -105,30 +105,27 @@ export function isStoppingWork(store: Store, id: string): boolean {
   return Boolean(store.db.prepare("SELECT 1 FROM runs WHERE conversation_id=? AND state='running' AND stop_at_step_boundary=1").get(id));
 }
 
-/** Only the tasks.create position estimate projects its own publication past commit. */
-export function nextRuns(
-  store: Store, slots: number, freshOnly: boolean, projectedRun?: string, inspecting?: ReadonlySet<string>,
-  candidates?: readonly string[],
-): string[] {
+/** The queued run that starts next. */
+function nextRun(store: Store, freshOnly: boolean, inspecting?: ReadonlySet<string>, candidates?: readonly string[]): string | undefined {
   const among = candidates ? JSON.stringify(candidates) : null;
-  return store.db.prepare(`SELECT q.run_id FROM run_queue q JOIN runs r ON r.id = q.run_id
+  const row = store.db.prepare(`SELECT q.run_id FROM run_queue q JOIN runs r ON r.id = q.run_id
     WHERE r.state = 'queued' AND ${freshOnly ? "r.state_revision IS NULL AND r.source != 'goal' AND" : ''}
       NOT (${MOVING_BACK}) AND NOT ${FILES_UNFINISHED} AND NOT ${END_UNFINISHED}
-      AND NOT ${environmentCleanupPending} AND (r.id = ? OR NOT ${UNPUBLISHED})
+      AND NOT ${environmentCleanupPending} AND NOT ${UNPUBLISHED}
       AND r.conversation_id NOT IN (SELECT value FROM json_each(?))
       AND (? IS NULL OR q.run_id IN (SELECT value FROM json_each(?)))
-    ORDER BY q.enqueued_seq LIMIT ?`).all(projectedRun ?? null, JSON.stringify(inspecting ? [...inspecting] : []), among, among, slots)
-    .map(row => String(row.run_id));
+    ORDER BY q.enqueued_seq LIMIT 1`).get(JSON.stringify(inspecting ? [...inspecting] : []), among, among);
+  return row && String(row.run_id);
 }
 
 /** A resident page may resume ahead of a blocked run, subject to the same checks: `candidates` limits the choice to those runs. */
 export function queueHead(store: Store, inspecting?: ReadonlySet<string>, candidates?: readonly string[]): string | undefined {
-  return nextRuns(store, 1, false, undefined, inspecting, candidates)[0];
+  return nextRun(store, false, inspecting, candidates);
 }
 
 /** Without settings, both continuations and automatic rounds keep their queue positions. */
 export function firstFreshInQueue(store: Store, inspecting?: ReadonlySet<string>): string | undefined {
-  return nextRuns(store, 1, true, undefined, inspecting)[0];
+  return nextRun(store, true, inspecting);
 }
 
 /** Each queued run with the number of runs ahead of it. */

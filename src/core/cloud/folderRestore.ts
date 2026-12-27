@@ -200,14 +200,9 @@ export const restoreFiles: OperationHandler = {
       return true;
     }
     const reply = await round.ask(op, 'rerun.restored');
-    if ('refusal' in reply) {
-      const { code } = reply.refusal;
-      // The server waits for no word about these files any more.
-      if (code !== RpcErrorCode.notFound) throw reply.refusal;
-      await round.conclude(reply.record, { accepted: false, answer: { code } });
-      return true;
-    }
-    await round.conclude(reply.record, { accepted: true, answer: reply.result });
+    // With `notFound` the server waits for no word about these files any more.
+    if ('refusal' in reply && reply.refusal.code !== RpcErrorCode.notFound) throw reply.refusal;
+    await round.conclude(reply.record);
     return true;
   },
   closed({ op, left }) {

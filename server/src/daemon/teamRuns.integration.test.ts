@@ -13,6 +13,7 @@ import type { ModelCall } from '../worker/testing/fakeModelServer';
 import { registerRunMethods } from './runs';
 import { conversationTeamId, readTeam, registerTeamMethods, syncTeams } from './teams';
 import { openFileSession, type FileSession } from './testing/fileServer';
+import { sendParams } from './testing/requests';
 import { runOf, startRunFixture, stateIs, until, type RunFixture } from './testing/runFixture';
 import { createTasks, registerTaskMethods } from './workspaces';
 
@@ -74,7 +75,7 @@ async function open(...answers: Array<string | typeof PLAN>) {
 }
 
 const sync = (...teams: TeamDefinition[]) => session.client.call('teams.sync', { teams, clientRequestId: randomUUID() });
-const send = (message: string) => session.client.call('tasks.send', { conversationId: 'a', message, clientRequestId: randomUUID() });
+const send = (message: string) => session.client.call('tasks.send', sendParams('a', message));
 const configure = (teamId: string | null) => session.client.call('tasks.configure', {
   conversationId: 'a', clientRequestId: randomUUID(), teamId,
 });

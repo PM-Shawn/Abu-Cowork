@@ -25,6 +25,7 @@ import * as runConnectors from './runConnectors';
 import * as workerProcess from './workerProcess';
 import { createTasks, registerTaskMethods } from './workspaces';
 import { openFileSession } from './testing/fileServer';
+import { newTaskIds, sendParams } from './testing/requests';
 import { offeredTools } from '../worker/testing/fakeModelServer';
 import { pendingItems } from './waits';
 import { heldAnswer, runOf, runStates, script, startRunFixture, stateIs, toolResults, until, type RunFixture } from './testing/runFixture';
@@ -950,16 +951,14 @@ describe('connectors in cloud runs', () => {
       // New cloud task via RunService.enqueue, tasks.send and tasks.create(uploadId) are rejected.
       expect(() => fixture.service.enqueue({ conversationId: id, source: 'user', message: 'Hello', hidden: false }))
         .toThrow(expect.objectContaining({ code: RpcErrorCode.invalidParams }));
-      await expect(desk.client.call('tasks.send', {
-        conversationId: id, message: 'Hello', clientRequestId: newRequestId(),
-      })).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+      await expect(desk.client.call('tasks.send', sendParams(id, 'Hello'))).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
       await expect(desk.client.call('tasks.create', {
         message: 'Hello',
         permissionMode: 'standard',
         model: { providerId: 'test-provider', modelId: 'test-model' },
-        workspace: { kind: 'upload', uploadId: id },
+        workspace: { kind: 'upload', uploadId: id, manifestDigest: 'a'.repeat(64) },
         origin: { deviceId: desk.device.deviceId },
-        clientRequestId: newRequestId(),
+        ...newTaskIds(),
       })).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
       await expect(desk.client.call('conversations.mirror', {
         id,

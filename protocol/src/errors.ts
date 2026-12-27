@@ -34,7 +34,7 @@ export const RpcErrorCode = {
   outcomeUnknown: -32011,
   focusChanged: -32012,
   inputFailed: -32013,
-  /** A request its computer took back (`tasks.abandonCreate`, `inputs.revoke`): it has no effect any more. */
+  /** A request its computer took back (`inputs.revoke`): it has no effect any more. */
   createAbandoned: -32014,
   /** The server is backing up, restoring, updating or stopping: send the request again once it is back. */
   maintenance: -32015,

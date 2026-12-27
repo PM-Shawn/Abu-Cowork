@@ -218,7 +218,7 @@ export function registerInputRevocation(router: MethodRouter, store: Store, runs
     if (row && row.state !== 'handed' && row.state !== 'ended') {
       endingMove(runs(), conversationId, { endedBy: 'messageWithdrawn', by: deviceId }, () => {
         const current = findInput(store, conversationId, messageId)!;
-        if (current.state === 'running') runs().stopWork(conversationId, runs().currentRun(conversationId)?.input_id ?? null);
+        if (current.state === 'running') runs().stopConversation(conversationId);
         else runs().withdrawInput(conversationId, current);
       });
     }

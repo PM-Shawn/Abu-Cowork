@@ -183,7 +183,7 @@ const page = z.strictObject({
 });
 const workspace = z.discriminatedUnion('kind', [
   // `manifestDigest`: SHA-256 of `manifestDigestSource` of the folder's files.
-  z.strictObject({ kind: z.literal('upload'), uploadId: id, manifestDigest: sha256.optional() }),
+  z.strictObject({ kind: z.literal('upload'), uploadId: id, manifestDigest: sha256 }),
   z.strictObject({ kind: z.literal('cloudFolder'), cloudFolderId: id }),
   z.strictObject({ kind: z.literal('empty') }),
 ]);
@@ -201,7 +201,7 @@ const sentInput = z.strictObject({ ok: z.literal(true), input: inputState, ...an
 
 /** What a device asks of a conversation. The server records each request as a numbered command of the conversation. */
 export const commandKind = z.enum([
-  'create', 'abandonCreate', 'send', 'compact', 'queue', 'configure', 'stop', 'delete',
+  'create', 'send', 'compact', 'queue', 'configure', 'stop', 'delete',
   'goal.set', 'goal.edit', 'goal.pause', 'goal.resume', 'goal.clear', 'goal.continue',
   'approval.decide', 'question.answer', 'outcome.resolve', 'results.applied', 'mirror.first',
   'toCloud', 'toCloud.revoke', 'moveBack.request', 'moveBack.revoke', 'moveBack.complete', 'reclaim',
@@ -294,58 +294,45 @@ export const taskMethods = {
       model: modelRef,
       workspace,
       origin: taskOrigin,
-      goal: z.strictObject({ objective: z.string().min(1).max(2000), goalId: id.optional() }).optional(),
+      goal: z.strictObject({ objective: z.string().min(1).max(2000), goalId: id }).optional(),
       // A team the server has (servers advertising `teams`).
       teamId: id.optional(),
-      // The ids the computer gave the conversation and its first message (servers advertising
-      // `inputs`). `attachmentsDigest`: SHA-256 of `attachmentsDigestSource` of the message's files.
-      conversationId: id.optional(),
-      messageId: id.optional(),
-      attachmentsDigest: sha256.optional(),
-    }).refine(({ conversationId, messageId, attachmentsDigest, workspace: folder, goal }) => {
-      const named = conversationId !== undefined;
-      return (messageId !== undefined) === named && (attachmentsDigest !== undefined) === named
-        && (folder.kind !== 'upload' || (folder.manifestDigest !== undefined) === named)
-        && (goal === undefined || (goal.goalId !== undefined) === named);
-    }, { message: 'A computer that names the conversation names its message, its goal and the digests of its files as well' }),
-    // `queuePosition` is there while the task waits in the queue: the tasks ahead of it, 0 at its head.
-    result: z.union([
-      z.strictObject({ conversationId: id, queuePosition: uint.optional(), goal: conversationGoal.optional() }),
-      // The answer to a request that names the conversation: where its first message is, also after it ended.
-      z.strictObject({
-        conversationId: id, input: inputState, record: inputRecord, run: runState.optional(),
-        queuePosition: uint.optional(), goal: conversationGoal.optional(), ...answered,
-      }),
-    ]),
+      // The ids the computer gave the conversation and its first message.
+      // `attachmentsDigest`: SHA-256 of `attachmentsDigestSource` of the message's files.
+      conversationId: id,
+      messageId: id,
+      attachmentsDigest: sha256,
+    }),
+    // Where the first message is, also after it ended. `queuePosition` is there while the task
+    // waits in the queue: the tasks ahead of it, 0 at its head.
+    result: z.strictObject({
+      conversationId: id, input: inputState, record: inputRecord, run: runState.optional(),
+      queuePosition: uint.optional(), goal: conversationGoal.optional(), ...answered,
+    }),
   },
-  // The computer gives up the `tasks.create` it sent with `clientRequestId` `createRequestId`:
-  // a task that request made is deleted as `conversations.delete` deletes one, and the request,
-  // arriving or sent again later, creates none (`createAbandoned`). Saying so again changes nothing.
-  'tasks.abandonCreate': { params: mutation({ createRequestId: clientRequestId }), result: ack },
   'tasks.send': {
-    // `attachments`: files already in the task's folder under `.abu-attachments/<clientRequestId>/`
+    // `record`: the message as the computer keeps it.
+    // `attachments`: files already in the task's folder under `.abu-attachments/<messageId>/`
     // (`uploads.begin` with `conversationId`, or `cloudFolders.files.put`). A message carries words, attachments or both.
     // `imageEdit` (servers advertising `images`): the image edit the message submits. Its `id` is the
-    // `clientRequestId`, and each of its pictures is the attachment `image-edit-<kind>.png`.
-    // `record` (servers advertising `inputs`): the message as the computer keeps it. The files and
-    // the image edit are then named by the id of the message, and the request has an id of its own.
+    // id of the message, and each of its pictures is the attachment `image-edit-<kind>.png`.
     params: mutation({
       conversationId: id,
       message: z.string(),
       attachments: z.array(filePath).optional(),
       imageEdit: jsonObject.optional(),
-      record: sentRecord.optional(),
+      record: sentRecord,
       seenFact,
     }).refine(({ message, imageEdit }) => message.trim().length > 0 || imageEdit === undefined, {
       message: 'An image edit requires text',
     }).refine(({ message, attachments }) => message.length > 0 || (attachments !== undefined && attachments.length > 0), {
       message: 'A message requires text or at least one attachment',
-    }).refine(({ conversationId, record }) => record === undefined || (record.conversationId === conversationId && record.goalId === undefined), {
+    }).refine(({ conversationId, record }) => record.conversationId === conversationId && record.goalId === undefined, {
       message: 'The record is of a message of this conversation that sets no goal',
-    }).refine(({ record, seenFact: seen }) => seen === undefined || (record !== undefined && record.origin.length > 0), {
+    }).refine(({ record, seenFact: seen }) => seen === undefined || record.origin.length > 0, {
       message: 'Only a message made from another one names what was seen of that one',
     }),
-    result: z.union([ack, sentInput]),
+    result: sentInput,
   },
   // Runs a cloud conversation again from an earlier message of the person (servers advertising `rerun`):
   // that message and everything after it leave the conversation, and `record`, the message made from
@@ -425,14 +412,11 @@ export const taskMethods = {
   'tasks.compact': { params: conversationMutation, result: z.strictObject({ runId: id }) },
   // The message waits for a turn of its own.
   'tasks.queue': { params: mutation({ conversationId: id, change: z.strictObject({ action: z.literal('defer'), inputId: id }) }), result: ack },
-  // `seen` (servers advertising `inputs`): the message of the run the person stops, null for a goal
-  // between its rounds. Anything else that runs by now goes on, and the messages that wait stay on the server.
+  // `seen`: the message of the run the person stops, null for a goal between its rounds.
+  // Anything else that runs by now goes on, and the messages that wait stay on the server.
   'tasks.stop': {
-    params: mutation({ conversationId: id, seen: id.nullable().optional() }),
-    result: z.union([
-      ack.extend({ queuedInputs: z.array(handoffQueuedInput).optional() }),
-      z.strictObject({ ok: z.literal(true), stopped: z.boolean(), ...answered }),
-    ]),
+    params: mutation({ conversationId: id, seen: id.nullable() }),
+    result: z.strictObject({ ok: z.literal(true), stopped: z.boolean(), ...answered }),
   },
   // Stops one expert of run `runId`. The run and its other experts go on. `stopped`: false when the run has ended by now.
   'tasks.stopExpert': {
@@ -441,10 +425,8 @@ export const taskMethods = {
   },
   'goals.continue': { params: conversationMutation, result: ack },
   // `/goal` in a cloud conversation. `replacesGoalId` names the unfinished goal the person
-  // agreed to replace; `objectiveSent` says whether the objective went to the conversation as
-  // the person's message (it does not while a run is in progress: the goal goes on after it).
-  // `record` (servers advertising `inputs`): that message with the id of the goal. It then always
-  // goes to the conversation, at the end of its queue. A refusal because another goal than
+  // agreed to replace. `record`: the objective as the person's message, with the id of the goal;
+  // it goes to the end of the conversation's queue. A refusal because another goal than
   // `replacesGoalId` is there tells that goal.
   'goals.set': {
     params: mutation({
@@ -452,16 +434,14 @@ export const taskMethods = {
       objective: z.string().min(1).max(2000),
       maxRounds: z.int().min(1).max(1000).optional(),
       replacesGoalId: id.optional(),
-      record: sentRecord.optional(),
+      record: sentRecord,
       seenFact,
-    }).refine(({ conversationId, record }) => record === undefined || (record.conversationId === conversationId && record.goalId !== undefined), {
+    }).refine(({ conversationId, record }) => record.conversationId === conversationId && record.goalId !== undefined, {
       message: 'The record is of a message of this conversation that names the goal',
-    }).refine(({ record, seenFact: seen }) => seen === undefined || (record !== undefined && record.origin.length > 0), {
+    }).refine(({ record, seenFact: seen }) => seen === undefined || record.origin.length > 0, {
       message: 'Only a message made from another one names what was seen of that one',
     }),
     result: z.union([
-      z.strictObject({ ok: z.literal(true), goal: conversationGoal, objectiveSent: z.boolean() }),
-      goalRefusal,
       sentInput.extend({ goal: conversationGoal, objectiveSent: z.literal(true) }),
       goalRefusal.extend({ goal: conversationGoal.nullable(), ...answered }),
     ]),
@@ -469,10 +449,9 @@ export const taskMethods = {
   // `goalId` is the goal the person acted on; another goal in its place refuses with `stale-revision`.
   // `/goal edit` and the goal bar's edit: the objective of the goal named; the run in progress goes on.
   'goals.edit': { params: mutation({ conversationId: id, goalId: id, objective: z.string().min(1).max(2000) }), result: goalChange },
-  // `expectNow` (servers advertising `inputs`): the round in progress stops with the goal, and the
-  // messages that wait stay on the server until the person continues the conversation.
-  'goals.pause': { params: mutation({ conversationId: id, goalId: id, expectNow: z.literal(true).optional() }), result: z.union([
-    z.strictObject({ ok: z.literal(true), goal: conversationGoal.nullable(), queuedInputs: z.array(handoffQueuedInput).optional() }), goalRefusal,
+  // The round in progress stops with the goal, and the messages that wait stay on the server until
+  // the person continues the conversation. `expectNow`: the answer carries `now`.
+  'goals.pause': { params: mutation({ conversationId: id, goalId: id, expectNow: z.literal(true) }), result: z.union([
     z.strictObject({ ok: z.literal(true), goal: conversationGoal.nullable(), ...answered }),
     goalRefusal.extend({ goal: conversationGoal.nullable(), ...answered }),
   ]) },

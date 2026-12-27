@@ -127,10 +127,10 @@ function createBackupHost(dataDir, links, dialogs, operations) {
   function place(stage, destination, { serverId, deviceId }, dataEpoch, transfer) {
     const records = operations();
     const opId = randomUUID();
-    const [{ version }] = records.dispatch('operations.open', { operations: [{
+    const { version } = records.openBackup({
       opId, kind: 'backupSaved', line: { serverId, deviceId, dataEpoch }, method: 'backup.saved', params: { id: transfer.id },
       backupFile: { path: destination, sha256: transfer.sha256.toLowerCase() },
-    }] });
+    });
     let placed = false;
     try {
       fs.renameSync(stage, destination);
@@ -138,7 +138,7 @@ function createBackupHost(dataDir, links, dialogs, operations) {
     } finally {
       if (!placed) records.dispatch('operations.withdraw', { opId });
     }
-    records.dispatch('operations.advance', { opId, version, change: { event: 'fileSaved' } });
+    records.fileSaved({ opId, version });
   }
   return {
     markRestoreSent,
@@ -210,7 +210,7 @@ function createBackupHost(dataDir, links, dialogs, operations) {
         if (state !== 'saving') return true;
         privatePaths.push(backupFile.path);
         const saved = fs.lstatSync(backupFile.path, { throwIfNoEntry: false })?.isFile() === true && await sha256Of(backupFile.path) === backupFile.sha256;
-        if (saved) records.dispatch('operations.advance', { opId, version, change: { event: 'fileSaved' } });
+        if (saved) records.fileSaved({ opId, version });
         else records.dispatch('operations.withdraw', { opId });
         return saved;
       }

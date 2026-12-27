@@ -4,7 +4,7 @@
  * One round belongs to one connection. The records of a conversation go one after the other, and
  * conversations do not wait for each other.
  */
-import { RpcErrorCode, type BulkUploadAck, type ConversationNow, type methods, type RpcMethod } from '@abu/protocol';
+import { RpcErrorCode, type BulkUploadAck, type methods, type RpcMethod } from '@abu/protocol';
 import type { z } from 'zod';
 import { invokeCloud, isConnectionLoss, type CloudAction } from './bridge';
 import {
@@ -83,11 +83,8 @@ export const releaseUpload: OperationHandler = {
       const { code } = reply.refusal;
       // The server holds nothing under the request any more.
       if (code !== RpcErrorCode.alreadyHandled && code !== RpcErrorCode.notFound) throw reply.refusal;
-      await round.conclude(reply.record, { accepted: false, answer: { code } });
-      return true;
-    }
-    if (reply.result.state === 'busy') throw new TryAgain();
-    await round.conclude(reply.record, { accepted: true, answer: reply.result });
+    } else if (reply.result.state === 'busy') throw new TryAgain();
+    await round.conclude(reply.record);
     return true;
   },
 };
@@ -369,9 +366,12 @@ export class OperationRound {
     throw passes(refusal) ? new TryAgain() : refusal;
   }
 
-  /** Saves the answer of the record. A record being taken back meanwhile goes by the answer of its revoke. */
-  async conclude(op: Operation, outcome: { accepted: boolean; answer: unknown; now?: ConversationNow }): Promise<void> {
-    if (await this.change(op, { event: 'conclude', outcome } as OperationChange)) this.concluded.add(op.opId);
+  /**
+   * The record has its answer, which the main process saves as it read it from the connection
+   * (`concludedOperation`). A record being taken back meanwhile goes by the answer of its revoke.
+   */
+  async conclude(op: Operation): Promise<void> {
+    if (await this.change(op, { event: 'conclude' })) this.concluded.add(op.opId);
   }
 
   /** One step of the record on this computer; undefined when the record is no longer the one read. */

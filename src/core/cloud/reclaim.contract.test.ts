@@ -149,6 +149,7 @@ describe('a conversation nobody writes that is taken back to this computer', { t
     home.offline();
     await home.reopen();
     writes.resolve();
+    home.desk.pairedWith(null);
     await leaveOtherLines(() => ({ server: null }));
     expect(home.entry()).toMatchObject({ title: 'Notes', readOnly: false });
     expect(home.desk.list()).toEqual([]);

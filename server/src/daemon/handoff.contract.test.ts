@@ -12,6 +12,7 @@ import { packageVersion } from './moves';
 import { conversationDirectory } from './runState';
 import { registerSnapshotMethod } from './snapshot';
 import { openFileSession } from './testing/fileServer';
+import { sendParams } from './testing/requests';
 import { startRunFixture } from './testing/runFixture';
 import { answerQuestion, beginOperation, enterWait } from './waits';
 import { createTasks, registerTaskMethods } from './workspaces';
@@ -251,7 +252,7 @@ it('gives a copy of a removed computer\'s conversation that a restored backup ga
     expect(await packaged()).toBe('smart');
     synced = 'autonomous';
     expect(await packaged()).toBe('autonomous');
-    await office.client.call('tasks.send', { conversationId: 'plan', message: 'Go on with the plan', clientRequestId: newRequestId() });
+    await office.client.call('tasks.send', sendParams('plan', 'Go on with the plan'));
     expect(fixture.store.db.prepare("SELECT permission_mode FROM conversations WHERE id='plan'").get()).toEqual({ permission_mode: 'autonomous' });
   } finally {
     await office.close();

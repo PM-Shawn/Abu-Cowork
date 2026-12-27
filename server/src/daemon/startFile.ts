@@ -1,6 +1,5 @@
 import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { methods } from '@abu/protocol';
 import { workerMethods } from '@abu/protocol/worker';
 import { z } from 'zod';
 import { projectLedger } from '@/core/session/ledgerReader';
@@ -20,7 +19,7 @@ const startFile = z.strictObject({
   connectors: z.array(z.string().min(1)).optional(),
   message: startFields.message.unwrap(),
   hidden: z.boolean(),
-  queuedInput: methods['tasks.stop'].result.options[0].shape.queuedInputs.unwrap().element.pick({ id: true, timestamp: true }).optional(),
+  queuedInput: z.strictObject({ id: z.string().min(1), timestamp: z.int().nonnegative() }).optional(),
   goal: startFields.goal,
   compaction: startFields.compaction,
   /** The team as it was when the run first started; every attempt works with it. */

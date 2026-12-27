@@ -108,6 +108,7 @@ describe('requests about messages', () => {
     const send = (record: unknown, more: object = {}) => methods['tasks.send'].params.safeParse(
       { conversationId: 'c1', message: 'words', record, clientRequestId, ...more }).success;
     expect(send(waiting)).toBe(true);
+    expect(send(undefined)).toBe(false);
     expect(send(mayHaveRun)).toBe(false);
     expect(send({ ...waiting, body: undefined })).toBe(false);
     expect(send({ ...waiting, conversationId: 'c2' })).toBe(false);
@@ -115,19 +116,29 @@ describe('requests about messages', () => {
     expect(send(waiting, { seenFact: 'mayHaveRun' })).toBe(false);
     expect(send({ ...waiting, origin: [{ conversationId: 'c0', messageId: 'm0' }] }, { seenFact: 'mayHaveRun' })).toBe(true);
     const goal = (record: unknown) => methods['goals.set'].params.safeParse({ conversationId: 'c1', objective: 'words', record, clientRequestId }).success;
+    expect(goal(undefined)).toBe(false);
     expect(goal(waiting)).toBe(false);
     expect(goal({ ...waiting, goalId: 'g1' })).toBe(true);
   });
 
-  it('create a named conversation with every name and digest or with none', () => {
+  it('stop what the person saw, and pause a goal with the state in the answer', () => {
+    const stop = (change: object) => methods['tasks.stop'].params.safeParse({ conversationId: 'c1', clientRequestId, ...change }).success;
+    expect(stop({})).toBe(false);
+    expect(stop({ seen: null })).toBe(true);
+    expect(stop({ seen: 'm1' })).toBe(true);
+    const pause = (change: object) => methods['goals.pause'].params.safeParse({ conversationId: 'c1', goalId: 'g1', clientRequestId, ...change }).success;
+    expect(pause({})).toBe(false);
+    expect(pause({ expectNow: true })).toBe(true);
+  });
+
+  it('create a conversation with every name and digest', () => {
     const create = (change: object) => methods['tasks.create'].params.safeParse({
       message: 'words', permissionMode: 'standard', model: { providerId: 'p', modelId: 'm' }, workspace: { kind: 'empty' },
       origin: { deviceId: 'd1' }, clientRequestId, ...change,
     }).success;
     const named = { conversationId: 'c1', messageId: 'm1', attachmentsDigest: DIGEST };
-    expect(create({})).toBe(true);
     expect(create(named)).toBe(true);
-    expect(create({ ...named, messageId: undefined })).toBe(false);
+    for (const name of Object.keys(named)) expect(create({ ...named, [name]: undefined }), name).toBe(false);
     expect(create({ ...named, workspace: { kind: 'upload', uploadId: 'u1' } })).toBe(false);
     expect(create({ ...named, workspace: { kind: 'upload', uploadId: 'u1', manifestDigest: DIGEST } })).toBe(true);
     expect(create({ ...named, goal: { objective: 'words' } })).toBe(false);

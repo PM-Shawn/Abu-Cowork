@@ -11,6 +11,7 @@ import { getSetting, setSetting } from '../store/settings';
 import type { ModelCall } from '../worker/testing/fakeModelServer';
 import { registerRunMethods } from './runs';
 import { openFileSession, type FileSession } from './testing/fileServer';
+import { sendParams } from './testing/requests';
 import { heldAnswer, runOf, startRunFixture, stateIs, toolResults, until, type RunFixture } from './testing/runFixture';
 import { pendingItems } from './waits';
 import { createTasks, registerTaskMethods } from './workspaces';
@@ -65,7 +66,7 @@ describe('tasks.configure', () => {
     fixture.store.db.exec("UPDATE conversations SET status = 'finished'");
   }
 
-  const send = (message: string) => session.client.call('tasks.send', { conversationId: 'a', message, clientRequestId: randomUUID() });
+  const send = (message: string) => session.client.call('tasks.send', sendParams('a', message));
   const configure = (change: { model?: typeof SECOND; permissionMode?: 'standard' | 'smart' | 'autonomous' }) =>
     session.client.call('tasks.configure', {
       conversationId: 'a', clientRequestId: randomUUID(), ...change,

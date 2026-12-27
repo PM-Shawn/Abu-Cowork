@@ -8,6 +8,7 @@ import {
 } from './index.ts';
 import type { PairFrame } from './index.ts';
 import completedWithoutConversation from '../fixtures/invalid/triggers.list.response.json' with { type: 'json' };
+import created from '../fixtures/v1/tasks.create.response.json' with { type: 'json' };
 
 // `worker/` holds the worker protocol, which `worker.contract.test.ts` checks.
 const fixtures = import.meta.glob<string>(['../fixtures/v1/**/*.json', '!../fixtures/v1/worker/**', '../fixtures/v2/*.json'], {
@@ -330,24 +331,17 @@ describe('RPC validation', () => {
   it('validates tasks.send attachments and rejects traversal or empty messages without attachments', () => {
     const clientRequestId = '00000000-0000-4000-8000-000000000105';
     const attachment = `.abu-attachments/${clientRequestId}/photo.png`;
-    expect(methods['tasks.send'].params.parse({
-      conversationId: 'conversation-1', message: 'Check this image.', attachments: [attachment], clientRequestId,
-    })).toEqual({
-      conversationId: 'conversation-1', message: 'Check this image.', attachments: [attachment], clientRequestId,
-    });
-    expect(methods['tasks.send'].params.safeParse({
-      conversationId: 'conversation-1', message: '', attachments: [attachment], clientRequestId,
-    }).success).toBe(true);
-    expect(methods['tasks.send'].params.safeParse({
-      conversationId: 'conversation-1', message: '', clientRequestId,
-    }).success).toBe(false);
-    expect(methods['tasks.send'].params.safeParse({
-      conversationId: 'conversation-1', message: '', attachments: [], clientRequestId,
-    }).success).toBe(false);
+    const record = {
+      conversationId: 'conversation-1', messageId: clientRequestId, origin: [], source: 'user', hidden: false, digest: 'a'.repeat(64),
+      body: { content: 'words', timestamp: 1 }, attachments: [], fact: 'never',
+    };
+    const accepts = (more: object) => methods['tasks.send'].params.safeParse({ conversationId: 'conversation-1', record, clientRequestId, ...more }).success;
+    expect(accepts({ message: 'Check this image.', attachments: [attachment] })).toBe(true);
+    expect(accepts({ message: '', attachments: [attachment] })).toBe(true);
+    expect(accepts({ message: '' })).toBe(false);
+    expect(accepts({ message: '', attachments: [] })).toBe(false);
     for (const badPath of ['../secret.txt', `.abu-attachments/${clientRequestId}/../other.png`, '/etc/passwd', '.abu-attachments\\photo.png']) {
-      expect(methods['tasks.send'].params.safeParse({
-        conversationId: 'conversation-1', message: 'Look', attachments: [badPath], clientRequestId,
-      }).success).toBe(false);
+      expect(accepts({ message: 'Look', attachments: [badPath] })).toBe(false);
     }
   });
 
@@ -366,16 +360,19 @@ describe('RPC validation', () => {
       model: { providerId: 'provider-1', modelId: 'claude-sonnet-4-6' },
       workspace: { kind: 'empty' },
       origin: { deviceId: 'device-1' },
-      goal: { objective: 'Prepare the weekly report.' },
+      goal: { objective: 'Prepare the weekly report.', goalId: 'goal-1' },
+      conversationId: 'conversation-1', messageId: 'message-1', attachmentsDigest: 'a'.repeat(64),
       clientRequestId: '00000000-0000-4000-8000-000000000103',
     };
+    const accepts = (goal: object) => methods['tasks.create'].params.safeParse({ ...params, goal: { ...params.goal, ...goal } }).success;
     expect(methods['tasks.create'].params.parse(params)).toEqual(params);
-    expect(methods['tasks.create'].params.safeParse({ ...params, goal: { objective: '' } }).success).toBe(false);
+    expect(accepts({ objective: '' })).toBe(false);
+    expect(accepts({ goalId: undefined })).toBe(false);
     const objective = 'a'.repeat(1999) + '🚀';
-    expect(methods['tasks.create'].params.safeParse({ ...params, goal: { objective } }).success).toBe(true);
-    expect(methods['tasks.create'].params.safeParse({ ...params, goal: { objective: objective + 'a' } }).success).toBe(false);
+    expect(accepts({ objective })).toBe(true);
+    expect(accepts({ objective: objective + 'a' })).toBe(false);
     const result = {
-      conversationId: 'conversation-1',
+      ...created.result,
       queuePosition: 0,
       goal: {
         state: {

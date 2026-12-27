@@ -479,6 +479,7 @@ describe('a conversation that moves back to this computer', { timeout: 60_000 },
       writes.resolve();
       const unpaired = { ...disk.connection.getSnapshot(), status: 'unpaired' as const, server: null, dataEpoch: undefined };
       vi.spyOn(disk.connection, 'getSnapshot').mockReturnValue(unpaired);
+      desk.pairedWith(null);
       await leaveOtherLines(() => unpaired);
       expect(entry()).toMatchObject({ readOnly: false });
       expect(desk.list()).toEqual([]);
@@ -494,6 +495,7 @@ describe('a conversation that moves back to this computer', { timeout: 60_000 },
       await vi.waitFor(() => expect(lost).toBeNull(), { timeout: 15_000 });
       reachable = false;
       await quit();
+      desk.pairedWith(null);
       await leaveOtherLines(() => ({ server: null }));
       expect(entry()).toMatchObject({ readOnly: true });
       expect(phase()).toBe('cloud');

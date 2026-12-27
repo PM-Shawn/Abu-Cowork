@@ -58,14 +58,18 @@ function createOperations(db, now, files, inputs) {
     return record;
   }
 
+  function add(value, causeOpId) {
+    const all = list();
+    const op = rules.openedOperation(value, (all.at(-1)?.position ?? 0) + 1, randomUUID());
+    rules.checkTarget(all, op);
+    const record = rules.operation.parse(plain({ ...op, causeOpId }));
+    db.prepare('INSERT INTO operations (position, op_id, body) VALUES (?, ?, ?)').run(record.position, record.opId, JSON.stringify(record));
+    return record;
+  }
+
   function open(values, causeOpId) {
-    for (const value of values) {
-      const all = list();
-      const op = rules.openedOperation(value, (all.at(-1)?.position ?? 0) + 1, randomUUID());
-      rules.checkTarget(all, op);
-      const record = rules.operation.parse(plain({ ...op, causeOpId }));
-      db.prepare('INSERT INTO operations (position, op_id, body) VALUES (?, ?, ?)').run(record.position, record.opId, JSON.stringify(record));
-    }
+    if (values.some(({ kind }) => kind === 'backupSaved')) throw new Error('Only the main process tells of a saved backup');
+    for (const value of values) add(value, causeOpId);
   }
 
   const offers = () => db.prepare('SELECT body FROM local_offers ORDER BY rowid').all().map(row => rules.localOffer.parse(JSON.parse(row.body)));
@@ -183,7 +187,7 @@ function createOperations(db, now, files, inputs) {
     'operations.list': () => list(),
     'operations.get': ({ opId }) => list().find(op => op.opId === opId) ?? null,
     'operations.open': ({ operations }) => transaction(() => begin(operations)),
-    'operations.lease': ({ opId }, sender) => {
+    'operations.lease': ({ opId }, { sender }) => {
       const holder = leases.get(opId);
       if (holder && holder !== sender && !holder.isDestroyed()) return false;
       if (!list().some(op => op.opId === opId)) return false;
@@ -192,13 +196,15 @@ function createOperations(db, now, files, inputs) {
     },
     // A record being taken back goes by the answer of its revoke, whatever arrives for its own request.
     // What this computer did with a move that was completed all the same is kept in either case.
-    'operations.advance': ({ change, ...at }) => step(at, (op, all) => (
-      rules.revokeOf(all, op) && change.event !== 'filesInstalled' ? undefined : rules.changedOperation(op, change))),
+    // What the server said comes from `reads`: the page tells that the record goes on, never with what.
+    'operations.advance': ({ change, ...at }, { server, reads }) => step(at, (op, all) => (
+      rules.revokeOf(all, op) && change.event !== 'filesInstalled' ? undefined
+        : rules.changedOperation(op, change, reads.answersTo(op), reads.present(server)))),
     'operations.uploadBegun': ({ uploadId, ...at }) => step(at, op => rules.begunUpload(op, uploadId)),
-    'operations.newUpload': at => step(at, (op, all) => {
+    'operations.newUpload': (at, { reads }) => step(at, (op, all) => {
       if (rules.revokeOf(all, op)) return undefined;
+      const next = rules.renewedUpload(op, randomUUID(), reads.answersTo(op));
       if (op.upload?.key !== undefined && op.publishedAt !== undefined) release(op);
-      const next = rules.renewedUpload(op, randomUUID());
       const kept = files.get('upload', rules.filesKey(op));
       if (kept) {
         // The same files again, under requests the server has not seen.
@@ -286,7 +292,8 @@ function createOperations(db, now, files, inputs) {
       for (const offer of acceptedOffers(localConversationId)) offerAgain(offer);
       return null;
     }),
-    'operations.leaveLine': ({ localConversationId, line, drafts }) => transaction(() => {
+    'operations.leaveLine': ({ localConversationId, drafts }, { server, reads }) => transaction(() => {
+      const line = reads.present(server);
       for (const offer of inputs.leftToOffers(localConversationId, line, drafts)) keepOffer(offer);
       for (const offer of acceptedOffers(localConversationId)) if (!rules.isOnLine(line, offer.accepted.line)) offerAgain(offer);
       return null;
@@ -322,7 +329,7 @@ function createOperations(db, now, files, inputs) {
     }),
     'operations.hadOther': ({ localConversationId, line, waiting }) => (!waiting && inputs.hadOther(localConversationId, line))
       || offers().some(({ task, origin }) => task.conversationId === localConversationId && origin && !rules.isOnLine(line, origin.line)),
-    'operations.finish': ({ opId, version, open: following, offer, accepted, drafts }) => transaction(() => {
+    'operations.finish': ({ opId, version, open: following, offer, accepted, drafts }, { reads }) => transaction(() => {
       const all = list();
       const op = all.find(record => record.opId === opId);
       const end = op?.version === version ? rules.endedWith(all, op) : undefined;
@@ -351,6 +358,7 @@ function createOperations(db, now, files, inputs) {
         }
         if (kept) files.remove('upload', kept.clientRequestId);
         leases.delete(record.opId);
+        reads.closed(record);
       }
       for (const record of end.left) release(record);
       if (following) open(following);
@@ -383,10 +391,16 @@ function createOperations(db, now, files, inputs) {
       });
     },
 
-    dispatch(action, request, sender) {
+    /** `at`: the window that asks, the paired server or null, and what the connections have read (`connectionReads.cjs`). */
+    dispatch(action, request, at) {
       if (!Object.hasOwn(actions, action)) throw new Error('Cloud: unsupported action');
-      return actions[action](rules.operationRequests[action].parse(request), sender);
+      return actions[action](rules.operationRequests[action].parse(request), at);
     },
+
+    /** Opens the record of a backup that `backup.cjs` puts in its place. */
+    openBackup: value => add(rules.newOperation.parse(value)),
+    /** The backup of the record is in its file (`backup.cjs`). */
+    fileSaved: at => step(at, op => rules.changedOperation(op, { event: 'fileSaved' }, {}, null)),
 
     /** Whether the request ends a move to this computer that the server holds and no record here asked for. */
     endsUnknownMove: ({ method, params }) => method === 'handoff.toDevice.revoke'

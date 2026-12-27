@@ -22,7 +22,7 @@ import { undoPoint } from '../backup/undo';
 import { backupBusy } from '../backup/operation';
 import { recordBackupChange } from '../backup/changes';
 import { rejectReservedConversationId } from './workspaces';
-import { abandonedTask, DELETED_AT_SQL } from './createRequests';
+import { DELETED_AT_SQL } from './createRequests';
 import { Conclusion } from './commandAnswers';
 import { conversationNow, isDeleted, markDeleted } from './conversationNow';
 import { registerInputRevocation } from './inputMethods';
@@ -598,20 +598,6 @@ export function registerStorageMethods(
     return new Conclusion({ result: 'deleted' });
   });
   registerInputRevocation(router, store, currentService, deleteConversation);
-  // The computer gave up a task it asked for: the request creates none from now on, also sent
-  // again after it made one, and a task it made is deleted as `conversations.delete` deletes one,
-  // unless the task is on another computer now. A restore keeps both (`deleteAbandonedTasks`).
-  // A request that made no task is recorded under its own id.
-  router.registerCommand('tasks.abandonCreate', ({ createRequestId }, { device }) => ({
-    conversationId: abandonedTask(store, device.deviceId, createRequestId) ?? createRequestId, kind: 'abandonCreate',
-  }), ({ createRequestId }, context) => {
-    const deviceId = requireDesktop(context);
-    store.db.prepare('INSERT OR IGNORE INTO abandoned_task_creates (device_id, request_id, abandoned_at) VALUES (?, ?, ?)')
-      .run(deviceId, createRequestId, store.now());
-    const made = abandonedTask(store, deviceId, createRequestId);
-    if (made) deleteConversation(made, () => deviceId);
-    return { ok: true };
-  });
   const cleaning = new Set<string>();
   // Conversations with files that a backup which started meanwhile still reads, or that a computer still has to fetch: a later sweep removes them.
   const deferred = new Set<string>();

@@ -56,7 +56,8 @@ describe('a copy of what other server data had', () => {
     const messageId = `left-${id}-${n}`;
     await invokeCloud('inputs.save', { ...LINE, conversationId: id, localConversationId: id, inputs: [{ id: messageId, text, timestamp: n }] });
     const task = { conversationId: id, content: text, timestamp: n, text, imagePaths: [], filePaths: [], folderPath: null };
-    desk.act('operations.leaveLine', { localConversationId: id, line: RESTORED, drafts: [{ opId: uuid(n), messageId, task }] });
+    desk.pairedWith(RESTORED);
+    desk.act('operations.leaveLine', { localConversationId: id, drafts: [{ opId: uuid(n), messageId, task }] });
   }
   /** The page after the application was closed and opened again. */
   async function reopen() {

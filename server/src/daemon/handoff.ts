@@ -168,7 +168,7 @@ export function registerHandoffMethods(router: MethodRouter, store: Store, servi
       const { mismatch: record } = moved;
       throw new UnrecordedAnswer(() => ({ outcome: 'recordMismatch', record, replayed: false, now: conversationNow(store, device.deviceId, id) }));
     }
-    if (uploadId) takeUploadedFolder(store, device.deviceId, id, { uploadId, manifestDigest });
+    if (uploadId) takeUploadedFolder(store, device.deviceId, id, { uploadId, manifestDigest: manifestDigest! });
     else makeDirectory(workspaceDirectory(store.dataDir, 'empty', id));
     const saved = new Set(messages.filter(message => message.role === 'user').map(message => message.id));
     const waiting = moved.inputs.filter(({ record: { messageId } }) => !saved.has(messageId) && !saved.has(`steer-${messageId}`));

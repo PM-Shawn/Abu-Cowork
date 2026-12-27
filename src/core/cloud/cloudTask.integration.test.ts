@@ -16,6 +16,7 @@ import { createCloudFolders, registerCloudFolderMethods } from '../../../server/
 import { createResults, registerResultMethods } from '../../../server/src/daemon/results';
 import { memoryBulk, openFileSession, type FileSession, type MemoryBulk } from '../../../server/src/daemon/testing/fileServer';
 import { runOf, script, startRunFixture, stateIs, until, type RunFixture } from '../../../server/src/daemon/testing/runFixture';
+import { sendParams } from '../../../server/src/daemon/testing/requests';
 import { pendingItems } from '../../../server/src/daemon/waits';
 import { createUploads, registerUploadMethods } from '../../../server/src/daemon/uploads';
 import { createTasks, registerTaskMethods } from '../../../server/src/daemon/workspaces';
@@ -24,7 +25,7 @@ import type { CloudAction } from './bridge';
 import { messageWithAttachments, planCloudAttachments } from './attachments';
 import { addFilesToCloudFolder, createCloudFolder, listCloudFolderFiles, saveCloudFolderFile } from './cloudFolders';
 import { RpcErrorCode, UPLOAD_ENTRY_BYTES } from '@abu/protocol';
-import { recordedTransport } from '@/test/operationDesk';
+import { recordedTransport, serverReads } from '@/test/operationDesk';
 import { stepCreateTask } from './createTask';
 import type { DataLine } from './dataLine';
 import { OperationRound, releaseUpload, type OperationEnd } from './operationRounds';
@@ -131,8 +132,10 @@ describe('cloud tasks from this computer', () => {
   let line: DataLine;
   /** The page of the app started last, and its records: the requests of records leave through them. */
   let page: { records: ReturnType<typeof createUploadRecords>; sender: { isDestroyed(): boolean } };
+  let reads: ReturnType<typeof serverReads>;
 
   beforeEach(async () => {
+    reads = serverReads();
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
     vi.setSystemTime(new Date('2026-12-10T08:00:00Z'));
     resetGoalDriverForTest();
@@ -162,7 +165,9 @@ describe('cloud tasks from this computer', () => {
     registerResultMethods(router, createResults(fixture.store, transfers));
     registerCloudFolderMethods(router, createCloudFolders(fixture.store, transfers));
     session = await openFileSession(fixture.store, {
-      router, events: fixture.events, through: recordedTransport(() => ({ operations: page.records.operations, sender: page.sender, line })),
+      router, events: fixture.events,
+      // The connection is there before the app: only its records come from the app.
+      through: recordedTransport(() => ({ get operations() { return page.records.operations; }, get sender() { return page.sender; }, line, reads })),
     });
     line = { serverId: session.identity.serverId, deviceId: session.device.deviceId, dataEpoch: getSetting(fixture.store, 'dataEpoch')! };
   }
@@ -202,7 +207,7 @@ describe('cloud tasks from this computer', () => {
         calls.push({ action, request });
         options.fail?.(action, request);
         const asked = structuredClone(request);
-        return structuredClone(await (action.startsWith('operations.') ? records.operations.dispatch(action, asked, sender) : host.dispatch(action, asked, line))) as T;
+        return structuredClone(await (action.startsWith('operations.') ? records.operations.dispatch(action, asked, { sender, server: line, reads }) : host.dispatch(action, asked, line))) as T;
       },
       serverId: line.serverId,
       deviceId: line.deviceId,
@@ -406,7 +411,7 @@ describe('cloud tasks from this computer', () => {
     await fs.writeFile(path.join(root, 'notes.txt'), 'cloud notes');
 
     // The second round compares with the first write-back: the same file is updated in place.
-    await session.client.call('tasks.send', { conversationId, message: 'TASK_FOLDER again', clientRequestId: randomUUID() });
+    await session.client.call('tasks.send', sendParams(conversationId, 'TASK_FOLDER again'));
     expect(await settle(conversationId)).toBe('finished');
     writes.length = 0;
     const second = await writeBack(writeBackDeps(app.deps, undoRecorder().recorder), conversationId, root);

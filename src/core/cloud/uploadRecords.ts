@@ -46,8 +46,9 @@ export const folderScanSchema = z.strictObject({
 });
 export type FolderScan = z.infer<typeof folderScanSchema>;
 
-/** What a person asks of a new task, without its files. */
-export type CloudTaskRequest = Pick<z.infer<typeof methods['tasks.create']['params']>, 'message' | 'permissionMode' | 'model' | 'goal' | 'teamId'>;
+/** What a person asks of a new task, without its files and the ids its record gets. */
+export type CloudTaskRequest = Pick<z.infer<typeof methods['tasks.create']['params']>, 'message' | 'permissionMode' | 'model' | 'teamId'>
+  & { goal?: { objective: string } };
 
 export const uploadStateSchema = z.enum(['uploading', 'noSpace']);
 

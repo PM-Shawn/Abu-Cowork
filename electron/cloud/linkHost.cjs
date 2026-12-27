@@ -507,6 +507,8 @@ function createCloudHost(options) {
     }
   }
 
+  const operationsOf = (action, request, sender) => uploadRecords().operations.dispatch(action, request, { sender, server: readServer(), reads });
+
   /** `sender` is the WebContents that asked; a takeover's screen stream belongs to it. */
   async function dispatch(action, request = {}, sender = null, privatePaths) {
     if (action.startsWith('backup.')) {
@@ -542,55 +544,61 @@ function createCloudHost(options) {
           await links().close(linkId);
           throw error;
         });
-        reads.opened(linkId);
+        reads.opened(linkId, server);
         return linkId;
       }
       case 'operations.send': {
         const step = require('../../src/core/cloud/operations.ts').operationRequests[action].parse(request);
         const message = controlMessage(step.line);
-        if (!('method' in message) || !('id' in message)) throw hostError('invalid', 'Expected a request');
+        // Under null the server also answers what it could not read.
+        if (!('method' in message) || !('id' in message) || message.id === null) throw hostError('invalid', 'Expected a request');
+        if (reads.waits(step.linkId, message.id)) throw hostError('invalid', 'Another request waits under this id');
         let result;
         await links().send(step.linkId, step.line, server => {
           result = uploadRecords().operations.markSent(step, message, { sender, server, reads });
+          if (result.sent) reads.asked(step.linkId, message, result.record);
           return result.sent;
         });
         return result;
       }
       case 'operations.finish': {
-        const result = uploadRecords().operations.dispatch(action, request, sender);
+        const result = operationsOf(action, request, sender);
         if (result.done) await copiesOfAttachments().dropUnused();
         return result;
       }
       case 'operations.shown': {
-        const result = uploadRecords().operations.dispatch(action, request, sender);
+        const result = operationsOf(action, request, sender);
         if (result.over.length > 0) await copiesOfAttachments().dropUnused();
         return result;
       }
       case 'operations.forget': {
-        uploadRecords().operations.dispatch(action, request, sender);
+        operationsOf(action, request, sender);
         await copiesOfAttachments().dropUnused();
         return null;
       }
       case 'link.send': {
         const message = controlMessage(request.line);
         // Requests kept in a record go out through `operations.send` alone.
-        if ('method' in message && require('../../src/core/cloud/operations.ts').onlyByRecord(message.method, message.params)
+        if ('method' in message && require('../../src/core/cloud/operations.ts').GOVERNED_METHODS.has(message.method)
           && !uploadRecords().operations.endsUnknownMove(message)) {
           throw hostError('invalid', 'Only a record sends this request');
         }
         const allowed = 'method' in message
-          ? message.method !== 'event' && !message.method.startsWith('pair.')
+          ? message.method !== 'event' && !message.method.startsWith('pair.') && message.id !== null
           : typeof message.id === 'string' && /^device-[1-9][0-9]*$/.test(message.id);
         if (!allowed) {
           throw hostError('invalid', 'Expected a desktop control request');
         }
+        if ('method' in message && 'id' in message && reads.waits(request.linkId, message.id)) throw hostError('invalid', 'Another request waits under this id');
         if (message.method === 'browser.takeover.input' || message.method === 'browserLogins.relogin.input') {
           takeovers().assertInput(message.params.transferId, message.params.input);
         }
-        const beforeWrite = message.method === 'backup.restore' && message.params.stage === 'prepare'
-          ? server => backups.markRestoreSent(server, message.params.clientRequestId, privatePaths) : undefined;
-        reads.asked(request.linkId, message);
-        return links().send(request.linkId, request.line, beforeWrite);
+        return links().send(request.linkId, request.line, (server) => {
+          if (message.method === 'backup.restore' && message.params.stage === 'prepare') {
+            backups.markRestoreSent(server, message.params.clientRequestId, privatePaths);
+          }
+          reads.asked(request.linkId, message);
+        });
       }
       case 'link.read': {
         const received = await links().read(request.linkId);
@@ -706,7 +714,7 @@ function createCloudHost(options) {
       // A copy of a conversation is made here, also without a server.
       case 'file.copyConversation': return transferHost().dispatch(action, request, readServer());
       default: {
-        if (action.startsWith('operations.')) return uploadRecords().operations.dispatch(action, request, sender);
+        if (action.startsWith('operations.')) return operationsOf(action, request, sender);
         if (action.startsWith('ops.') || action.startsWith('inputs.')) return uploadRecords().pending(action, request);
         if (!['upload.', 'writeBack.', 'file.'].some((prefix) => action.startsWith(prefix))) throw hostError('invalid', 'Cloud: unsupported action');
         const server = readServer();

@@ -136,7 +136,7 @@ function isUploaded({ record: { messageId }, attachments = [] }: RerunParams): b
 }
 
 function requireUploaded(store: Store, workspace: ConversationWorkspace, { record, attachments }: RerunParams): void {
-  const files = attachmentRecords(store, workspace, sendAttachments(store, workspace, record.messageId, attachments!.map(({ path }) => path), true));
+  const files = attachmentRecords(store, workspace, sendAttachments(store, workspace, record.messageId, attachments!.map(({ path }) => path)));
   if (attachmentsDigestSource(record.attachments) !== attachmentsDigestSource(files)) {
     throw new RpcFailure(RpcErrorCode.invalidParams, 'The record is not of this message');
   }
@@ -268,7 +268,7 @@ export function registerRerunMethods(router: MethodRouter, store: Store, runs: (
       const { messages, at } = cutOf(store, deviceId, params, { seq: seq - 1, contentRevision: contentRevision - 1 });
       const workspace = cloudConversationWorkspace(store, conversationId)!;
       if (!executable) requireUploaded(store, workspace, params);
-      else if (files.length > 0) requireAttachmentFiles(workspace.root, messageId, files.map(({ name }) => name), attachmentsGone);
+      else if (files.length > 0) requireAttachmentFiles(workspace.root, messageId, files.map(({ name }) => name));
 
       const { fromLine, line } = cutMessages(store, conversationId, fromMessageId, messages[at - 1]?.id);
       const leaving = inputsAmong(messages.slice(at));

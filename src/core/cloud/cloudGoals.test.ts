@@ -30,9 +30,10 @@ describe('applyCloudGoalCommand', () => {
     const truncated = 'a'.repeat(GOAL_OBJECTIVE_MAX_CHARS - 1) + '🚀';
     const longObjective = truncated + 'more';
     const schema = methods['tasks.create'].params.shape.goal.unwrap();
-    expect(schema.safeParse({ objective: truncated }).success).toBe(true);
-    expect(schema.safeParse({ objective: '🚀'.repeat(1500) }).success).toBe(true);
-    expect(schema.safeParse({ objective: longObjective }).success).toBe(false);
+    const accepts = (objective: string) => schema.safeParse({ objective, goalId: 'goal-1' }).success;
+    expect(accepts(truncated)).toBe(true);
+    expect(accepts('🚀'.repeat(1500))).toBe(true);
+    expect(accepts(longObjective)).toBe(false);
     const existingGoal = {
       state: {
         id: 'goal-1', revision: 1, objective: 'Old', phase: 'active' as const, maxRounds: 256, roundsStarted: 0,

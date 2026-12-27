@@ -138,12 +138,11 @@ async function askForTask(op: Operation, round: OperationRound): Promise<true> {
     const { code } = reply.refusal;
     if (code === RpcErrorCode.uploadGone || code === RpcErrorCode.attachmentsGone) await round.newUpload(reply.record);
     // The server keeps a withdrawal of the message, so it never runs it.
-    else if (code === RpcErrorCode.createAbandoned) await round.conclude(reply.record, { accepted: false, answer: { code } });
+    else if (code === RpcErrorCode.createAbandoned) await round.conclude(reply.record);
     else throw reply.refusal;
     return true;
   }
-  if (!('now' in reply.result)) throw new Error('The server created the task without its record');
-  await round.conclude(reply.record, { accepted: true, answer: reply.result, now: reply.result.now });
+  await round.conclude(reply.record);
   return true;
 }
 

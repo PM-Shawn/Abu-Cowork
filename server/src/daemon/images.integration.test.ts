@@ -16,6 +16,7 @@ import { TransferRegistry } from '../link/transfers';
 import { keepReceivedImage } from './images';
 import { createMigration } from './migration';
 import { bulkUpload, memoryBulk, openFileSession, type FileSession, type MemoryBulk } from './testing/fileServer';
+import { newTaskIds, sendParams } from './testing/requests';
 import { runOf, runStates, script, startRunFixture, stateIs, toolResults, until, type RunFixture } from './testing/runFixture';
 import { createUploads, registerUploadMethods } from './uploads';
 import { pendingItems } from './waits';
@@ -115,7 +116,7 @@ describe('pictures in a cloud task', () => {
   async function create(message: string) {
     ({ conversationId } = await session.client.call('tasks.create', {
       message, permissionMode: 'autonomous', model: { providerId: 'test-provider', modelId: 'test-model' }, workspace: { kind: 'empty' },
-      origin: { deviceId: session.device.deviceId }, clientRequestId: randomUUID(),
+      origin: { deviceId: session.device.deviceId }, ...newTaskIds(),
     }));
   }
 
@@ -153,7 +154,8 @@ describe('pictures in a cloud task', () => {
       }],
       backendId: 'main', capabilityVersion: imageEditCapabilities(BACKEND).profileVersion,
     };
-    await session.client.call('tasks.send', { conversationId, message: 'Make the cup green', attachments: [attached], imageEdit, clientRequestId: id });
+    const files = [{ name: 'image-edit-source.png', size: SOURCE.length, sha256: sha(SOURCE) }];
+    await session.client.call('tasks.send', { ...sendParams(conversationId, 'Make the cup green', { messageId: id, files }), imageEdit });
   }
 
   const EDIT_ID = '6f0f0f3e-9a55-4b7f-8d8e-4f6e0c1f2a3b';

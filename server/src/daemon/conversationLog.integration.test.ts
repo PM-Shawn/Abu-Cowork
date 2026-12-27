@@ -8,11 +8,13 @@ import { MethodRouter } from '../link/session';
 import { TransferRegistry } from '../link/transfers';
 import { newRequestId } from '../testing/linkFixture';
 import { registerHandoffMethods } from './handoff';
+import { inputText, openInputs } from './inputs';
 import { packageVersion } from './moves';
 import { createResults, registerResultMethods } from './results';
 import { registerRunMethods } from './runs';
 import { localSpaceMeter, registerStorageMethods } from './storage';
 import { openFileSession, type FileSession } from './testing/fileServer';
+import { goalParams, newTaskIds, sendParams, stopParams } from './testing/requests';
 import { runOf, script, startRunFixture, stateIs, until, type RunFixture } from './testing/runFixture';
 import { pendingItems } from './waits';
 import { createTasks, registerTaskMethods } from './workspaces';
@@ -60,7 +62,7 @@ afterEach(async () => {
 
 const create = () => desk.client.call('tasks.create', {
   message: 'TASK_A', permissionMode: 'standard', model: { providerId: 'test-provider', modelId: 'test-model' }, workspace: { kind: 'empty' },
-  origin: { deviceId: desk.device.deviceId }, clientRequestId: newRequestId(),
+  origin: { deviceId: desk.device.deviceId }, ...newTaskIds(),
 });
 const commands = (id: string) => fixture.store.db.prepare('SELECT seq,kind FROM commands WHERE conversation_id=? ORDER BY seq').all(id);
 /** The kinds of the commands after `from`; the numbers run on without a gap. */
@@ -88,7 +90,7 @@ it('numbers what a computer asks and what the server does, from the creation to 
   expect(kinds(id, 7)).toEqual(['approval.decide', 'input.requeued', 'input.running', 'input.ended']);
 
   await desk.client.call('tasks.configure', { conversationId: id, permissionMode: 'smart', clientRequestId: newRequestId() });
-  await desk.client.call('tasks.send', { conversationId: id, message: 'TASK_A', clientRequestId: newRequestId() });
+  await desk.client.call('tasks.send', sendParams(id, 'TASK_A'));
   await until(fixture, stateIs(fixture, id, 'finished'));
   expect(kinds(id, 11)).toEqual(['configure', 'send', 'input.running', 'input.ended']);
   const listed = (await desk.client.call('conversations.list', {})).items.find(item => item.id === id);
@@ -137,16 +139,16 @@ it('does not take an approval that comes again days later for the next one the t
 it('keeps the commands of a deleted conversation and drops the messages and goals in their results', async () => {
   const { conversationId: id } = await create();
   await waiting(id);
-  const send = newRequestId();
-  await desk.client.call('tasks.send', { conversationId: id, message: 'A private message', clientRequestId: send });
-  const stop = { conversationId: id, clientRequestId: newRequestId() };
-  expect(await desk.client.call('tasks.stop', stop)).toMatchObject({ ok: true, queuedInputs: [{ text: 'A private message' }] });
+  await desk.client.call('tasks.send', sendParams(id, 'A private message'));
+  const stop = stopParams(fixture.service, id);
+  expect(await desk.client.call('tasks.stop', stop)).toMatchObject({ ok: true, stopped: true, now: { hold: 'user' } });
   await until(fixture, stateIs(fixture, id, 'stopped'));
-  const goal = { conversationId: id, objective: 'TASK_A with a private goal', clientRequestId: newRequestId() };
-  const set = await desk.client.call('goals.set', goal);
-  await desk.client.call('tasks.send', { conversationId: id, message: 'Another private message', clientRequestId: newRequestId() });
-  const pause = { conversationId: id, goalId: set.ok ? set.goal!.state.id : '', clientRequestId: newRequestId() };
-  expect(await desk.client.call('goals.pause', pause)).toMatchObject({ ok: true, queuedInputs: [{ text: goal.objective }, { text: 'Another private message' }] });
+  const goal = goalParams(id, 'TASK_A with a private goal');
+  await desk.client.call('goals.set', goal);
+  await desk.client.call('tasks.send', sendParams(id, 'Another private message'));
+  const pause = { conversationId: id, goalId: goal.record.goalId, expectNow: true as const, clientRequestId: newRequestId() };
+  expect(await desk.client.call('goals.pause', pause)).toMatchObject({ ok: true, goal: { state: { phase: 'paused' } }, now: { hold: 'user' } });
+  expect(openInputs(fixture.store, id).map(inputText)).toEqual(['A private message', goal.objective, 'Another private message']);
   await until(fixture, stateIs(fixture, id, 'stopped'));
   const remove = { id, clientRequestId: newRequestId() };
   await desk.client.call('conversations.delete', remove);
@@ -157,6 +159,6 @@ it('keeps the commands of a deleted conversation and drops the messages and goal
   expect(JSON.stringify(fixture.store.db.prepare('SELECT outcome FROM commands').all())).not.toContain('private');
   expect(await desk.client.call('conversations.delete', remove)).toEqual({ ok: true });
   expect(await desk.client.call('goals.set', goal)).toMatchObject({ ok: true, goal: { state: { id: pause.goalId, objective: '-' } } });
-  expect(await desk.client.call('goals.pause', pause)).toEqual({ ok: true, goal: null });
+  expect(await desk.client.call('goals.pause', pause)).toMatchObject({ ok: true, goal: null, replayed: true, now: { deleted: true } });
   expect(await desk.client.call('commands.result', { requestId: stop.clientRequestId })).toMatchObject({ known: true, kind: 'stop', result: { ok: true } });
 }, 60_000);

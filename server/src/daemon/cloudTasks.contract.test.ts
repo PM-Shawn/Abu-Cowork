@@ -10,11 +10,7 @@ import applied from '../../../protocol/fixtures/v1/results.applied.request.json'
 import changed from '../../../protocol/fixtures/v1/results.changes.response.json';
 import gotten from '../../../protocol/fixtures/v1/results.get.response.json';
 import sendAttachmentsRequest from '../../../protocol/fixtures/v1/attachments/tasks.send.request.json';
-import sendResponse from '../../../protocol/fixtures/v1/tasks.send.response.json';
 import estimated from '../../../protocol/fixtures/v1/uploads.estimate.response.json';
-import abortRequest from '../../../protocol/fixtures/v1/uploads.abort.request.json';
-import abortResponse from '../../../protocol/fixtures/v1/uploads.abort.response.json';
-import abortByBeginRequest from '../../../protocol/fixtures/v1/beginLost/uploads.abort.request.json';
 import beginRequest from '../../../protocol/fixtures/v1/uploads.begin.request.json';
 import beginAttachmentsRequest from '../../../protocol/fixtures/v1/attachments/uploads.begin.request.json';
 import noSpace from '../../../protocol/fixtures/v1/noSpace/uploads.begin.response.json';
@@ -27,11 +23,13 @@ import { registerDevice, removeDevices } from '../store/devices';
 import { DATA_EPOCH_SQL } from '../store/settings';
 import { testStore } from '../testing/fixtures';
 import { createCloudFolders, registerCloudFolderMethods } from './cloudFolders';
+import { addInput } from './inputs';
 import { createMigration } from './migration';
 import { syncTeams } from './teams';
 import { createResults, registerResultMethods } from './results';
 import { LocalConnectorDriver, LocalEnvDriver } from './testing/localEnvDriver';
 import { bulkUpload, memoryBulk, openFileSession, type FileSession } from './testing/fileServer';
+import { sendParams } from './testing/requests';
 import { RunService, type EnqueueRequest } from './runs';
 import { createUploads, registerUploadMethods, RESERVED_BYTES } from './uploads';
 import { createTasks, registerTaskMethods, workspaceDirectory } from './workspaces';
@@ -212,23 +210,6 @@ it('answers a folder that does not fit with the shared noSpace response and keep
   }
 });
 
-it('gives up an upload named by the shared request and answers the shared response', async () => {
-  const begun = await session.client.call('uploads.begin', methods['uploads.begin'].params.parse(beginRequest.params));
-  if ('noSpace' in begun) throw new Error('Expected space for the folder');
-  const request = methods['uploads.abort'].params.parse(abortRequest.params);
-  expect(await session.client.call('uploads.abort', { ...request, uploadId: begun.uploadId })).toEqual(abortResponse.result);
-  expect(fixture.store.db.prepare('SELECT COUNT(*) AS count FROM uploads').get()).toEqual({ count: 0 });
-});
-
-it('gives up an upload by the shared request that began it and answers the shared response', async () => {
-  const begun = await session.client.call('uploads.begin', methods['uploads.begin'].params.parse(beginRequest.params));
-  if ('noSpace' in begun) throw new Error('Expected space for the folder');
-  const request = methods['uploads.abort'].params.parse(abortByBeginRequest.params);
-  expect(request).toMatchObject({ beginRequestId: beginRequest.params.clientRequestId });
-  expect(await session.client.call('uploads.abort', request)).toEqual(abortResponse.result);
-  expect(fixture.store.db.prepare('SELECT COUNT(*) AS count FROM uploads').get()).toEqual({ count: 0 });
-});
-
 it('answers the space before sending and offers the speed test as the shared response', async () => {
   const result = await session.client.call('uploads.estimate', { speedTest: true });
   expect(result).toEqual({ ...estimated.result, speedTest: { ...estimated.result.speedTest, transferId: expect.any(String) } });
@@ -250,7 +231,7 @@ it('answers tasks.send with the shared noModelConfigured error when neither the 
   try {
     fixture.store.db.prepare(`INSERT INTO conversations (id, title, location, location_epoch, status, created_at, updated_at)
       VALUES (?, 'Notes', 'cloud', 'before-restore', 'finished', 1, 2)`).run(sendRequest.params.conversationId);
-    await expect(desk.client.call('tasks.send', sendRequest.params)).rejects.toMatchObject({
+    await expect(desk.client.call('tasks.send', methods['tasks.send'].params.parse(sendRequest.params))).rejects.toMatchObject({
       code: RpcErrorCode.noModelConfigured,
       message: noModelError.error.message,
     });
@@ -261,6 +242,18 @@ it('answers tasks.send with the shared noModelConfigured error when neither the 
   }
 });
 
+/** A run service that keeps each message in the queue and starts nothing. */
+const takesMessages = (enqueued: EnqueueRequest[]) => () => ({
+  queueFollowUp: () => false,
+  enqueue: (request: EnqueueRequest) => {
+    enqueued.push(request);
+    const { conversationId, source, hidden, message, content, attachments, broughtBy } = request;
+    const { id: messageId, timestamp } = request.queuedInput!;
+    addInput(fixture.store, conversationId, { messageId, source, hidden, content: content!, text: message, timestamp, attachments, broughtBy });
+    return 'run-1';
+  },
+}) as never;
+
 it('accepts tasks.send with uploaded attachments and rejects invalid attachment paths without starting a run', async () => {
   const enqueued: EnqueueRequest[] = [];
   const available = RESERVED_BYTES + estimated.result.freeBytes;
@@ -268,18 +261,12 @@ it('accepts tasks.send with uploaded attachments and rejects invalid attachment 
   const transfers = new TransferRegistry(fixture.clock, () => available);
   const uploads = createUploads(fixture.store, transfers, () => available);
   registerUploadMethods(router, uploads);
-  registerTaskMethods(router, createTasks(fixture.store, () => ({
-    queueFollowUp: () => false,
-    enqueue: (request: EnqueueRequest) => {
-      enqueued.push(request);
-      return 'run-1';
-    },
-  }) as never));
+  registerTaskMethods(router, createTasks(fixture.store, takesMessages(enqueued)));
   const computer = await openFileSession(fixture.store, { router });
   const bulk = memoryBulk(transfers, computer.device.deviceId);
   try {
     const conversationId = sendAttachmentsRequest.params.conversationId;
-    const messageId = sendAttachmentsRequest.params.clientRequestId;
+    const { messageId, body, attachments: sentFiles } = sendAttachmentsRequest.params.record;
     fixture.store.db.prepare(`INSERT INTO conversations (id, title, location, origin_device_id, workspace_kind, workspace_id,
       permission_mode, model, status, write_back_pending, created_at, updated_at)
       VALUES (?, 'Task', 'cloud', ?, 'upload', ?, 'standard', '{"providerId":"p","modelId":"m"}', 'finished', 0, 1, 1)`)
@@ -300,7 +287,7 @@ it('accepts tasks.send with uploaded attachments and rejects invalid attachment 
     // Before commit, tasks.send rejects because the attachment is not committed yet. The refusal
     // is not kept for the message id: the same request is answered anew once the upload is committed.
     await expect(computer.client.call('tasks.send', methods['tasks.send'].params.parse(sendAttachmentsRequest.params)))
-      .rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+      .rejects.toMatchObject({ code: RpcErrorCode.attachmentsGone });
     expect(enqueued).toEqual([]);
 
     await computer.client.call('uploads.commit', {
@@ -311,13 +298,13 @@ it('accepts tasks.send with uploaded attachments and rejects invalid attachment 
     // Valid follow-up with uploaded attachment matches shared request and response fixtures. The
     // run gets one message, which names each attachment where the task sees it.
     expect(await computer.client.call('tasks.send', methods['tasks.send'].params.parse(sendAttachmentsRequest.params)))
-      .toEqual(sendResponse.result);
+      .toMatchObject({ ok: true, replayed: false, now: { writer: 'cloud' } });
     expect(enqueued).toEqual([{
       conversationId, source: 'user', hidden: false, createdByDeviceId: computer.device.deviceId,
-      queuedInput: { id: sendAttachmentsRequest.params.clientRequestId, timestamp: 1796860800000 },
+      queuedInput: { id: messageId, timestamp: body.timestamp }, origin: [], seenFact: undefined,
       message: messageWithAttachments(sendAttachmentsRequest.params.message, [`/workspace/${sendAttachmentsRequest.params.attachments[0]}`]),
       content: sendAttachmentsRequest.params.message,
-      attachments: [{ name: sendAttachmentsRequest.params.attachments[0].split('/')[2], size: expect.any(Number), sha256: expect.stringMatching(/^[0-9a-f]{64}$/) }],
+      attachments: sentFiles,
       broughtBy: { deviceId: computer.device.deviceId, requestId: sendAttachmentsRequest.params.clientRequestId, kind: 'send' },
     }]);
     enqueued.length = 0;
@@ -330,12 +317,13 @@ it('accepts tasks.send with uploaded attachments and rejects invalid attachment 
       VALUES ('ws-1', ?, 'file', 3, ?, 1, 0)`).run(`.abu-attachments/${aloneId}/Café.png`, 'd'.repeat(64));
     // The computer may spell the name in NFD; the server names the file as it was stored, in NFC.
     expect(await computer.client.call('tasks.send', {
-      conversationId, message: '', attachments: [`.abu-attachments/${aloneId}/${'Café.png'.normalize('NFD')}`], clientRequestId: aloneId,
-    })).toEqual(sendResponse.result);
+      ...sendParams(conversationId, '', { messageId: aloneId, files: [{ name: 'Café.png', size: 3, sha256: 'd'.repeat(64) }] }),
+      attachments: [`.abu-attachments/${aloneId}/${'Café.png'.normalize('NFD')}`],
+    })).toMatchObject({ ok: true, replayed: false });
     expect(enqueued.map((request) => request.message)).toEqual([`[Attachment: \`/workspace/.abu-attachments/${aloneId}/Café.png\`]`]);
     enqueued.length = 0;
 
-    // Prepare invalid filesystem entries under distinct message ids (each clientRequestId is unique).
+    // Prepare invalid filesystem entries under distinct message ids.
     const linkMsgId = '00000000-0000-4000-8000-000000000106';
     const dirMsgId = '00000000-0000-4000-8000-000000000109';
     const folderItselfMsgId = '00000000-0000-4000-8000-000000000110';
@@ -369,24 +357,29 @@ it('accepts tasks.send with uploaded attachments and rejects invalid attachment 
 
     // Path with '..' is rejected by the protocol schema.
     expect(methods['tasks.send'].params.safeParse({
-      conversationId, message: 'Bad', attachments: [`.abu-attachments/${linkMsgId}/../${messageId}/photo.png`], clientRequestId: linkMsgId,
+      ...sendParams(conversationId, 'Bad', { messageId: linkMsgId }), attachments: [`.abu-attachments/${linkMsgId}/../${messageId}/photo.png`],
     }).success).toBe(false);
 
-    // Path pointing to another message id's folder, symlink, symlinked folder, directory, folder itself, or missing file are all rejected with invalidParams.
-    const invalidCases: Array<[string, string]> = [
+    // A path in the folder of another message and the folder itself name no attachment of the message.
+    const foreign: Array<[string, string]> = [
       ['00000000-0000-4000-8000-000000000107', `.abu-attachments/${messageId}/photo.png`],
+      [folderItselfMsgId, `.abu-attachments/${folderItselfMsgId}`],
+    ];
+    // A symlink, a symlinked folder, a directory, a link and a missing file are no attachment that is here.
+    const missing: Array<[string, string]> = [
       [linkMsgId, `.abu-attachments/${linkMsgId}/link.png`],
       [symlinkFolderMsgId, `.abu-attachments/${symlinkFolderMsgId}/escape.png`],
       [dirMsgId, `.abu-attachments/${dirMsgId}/nested`],
-      [folderItselfMsgId, `.abu-attachments/${folderItselfMsgId}`],
       ['00000000-0000-4000-8000-000000000108', `.abu-attachments/00000000-0000-4000-8000-000000000108/missing.png`],
       [hardLinkMsgId, `.abu-attachments/${hardLinkMsgId}/copy.png`],
       [otherConversationMsgId, `.abu-attachments/${otherConversationMsgId}/theirs.png`],
     ];
-    for (const [reqId, attachmentPath] of invalidCases) {
-      await expect(computer.client.call('tasks.send', {
-        conversationId, message: 'Bad', attachments: [attachmentPath], clientRequestId: reqId,
-      })).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+    for (const [paths, code] of [[foreign, RpcErrorCode.invalidParams], [missing, RpcErrorCode.attachmentsGone]] as const) {
+      for (const [id, attachmentPath] of paths) {
+        await expect(computer.client.call('tasks.send', {
+          ...sendParams(conversationId, 'Bad', { messageId: id }), attachments: [attachmentPath],
+        }), attachmentPath).rejects.toMatchObject({ code });
+      }
     }
     expect(enqueued).toEqual([]);
   } finally {
@@ -402,13 +395,7 @@ it('accepts tasks.send with published cloud folder attachments and rejects unpub
   const router = new MethodRouter();
   const transfers = new TransferRegistry(fixture.clock, () => available);
   registerCloudFolderMethods(router, createCloudFolders(fixture.store, transfers, () => false));
-  registerTaskMethods(router, createTasks(fixture.store, () => ({
-    queueFollowUp: () => false,
-    enqueue: (request: EnqueueRequest) => {
-      enqueued.push(request);
-      return 'run-1';
-    },
-  }) as never));
+  registerTaskMethods(router, createTasks(fixture.store, takesMessages(enqueued)));
   const computer = await openFileSession(fixture.store, { router });
   const bulk = memoryBulk(transfers, computer.device.deviceId);
   try {
@@ -432,15 +419,13 @@ it('accepts tasks.send with published cloud folder attachments and rejects unpub
 
     // Offered and not sent: the file is not in the folder yet, and no run starts. The refusal is
     // not kept for the message id, so the same request succeeds once the file is published.
-    await expect(computer.client.call('tasks.send', {
-      conversationId, message: 'Look', attachments: [relPath], clientRequestId: msgId,
-    })).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+    const { size, sha256 } = beginAttachmentsRequest.params.files[0];
+    const look = sendParams(conversationId, 'Look', { messageId: msgId, files: [{ name: 'photo.png', size, sha256 }] });
+    await expect(computer.client.call('tasks.send', look)).rejects.toMatchObject({ code: RpcErrorCode.attachmentsGone });
     expect(enqueued).toEqual([]);
 
     expect(await bulkUpload(bulk, offer, bytes)).toEqual({ ok: true });
-    expect(await computer.client.call('tasks.send', {
-      conversationId, message: 'Look', attachments: [relPath], clientRequestId: msgId,
-    })).toEqual(sendResponse.result);
+    expect(await computer.client.call('tasks.send', look)).toMatchObject({ ok: true, replayed: false });
     expect(enqueued.map((request) => request.message)).toEqual([messageWithAttachments('Look', [`/workspace/${relPath}`])]);
   } finally {
     await bulk.close();

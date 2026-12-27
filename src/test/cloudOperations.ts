@@ -63,6 +63,24 @@ export function nowOf(more: Partial<ConversationNow> = {}): ConversationNow {
   });
 }
 
+/** What the server answers to a request of a record that it carries out. */
+export function answerTo(method: string, more: object = {}): object {
+  const answered = { replayed: false, now: nowOf() };
+  const answers: Record<string, object> = {
+    'uploads.release': { state: 'released' }, 'backup.saved': { ok: true }, 'rerun.restored': { ok: true }, 'handoff.toDevice.request': { ok: true },
+    'tasks.create': { conversationId: 'notes', input: 'queued', record: record('notes', 'P'), ...answered },
+    'tasks.send': { ok: true, input: 'queued', ...answered },
+    'tasks.stop': { ok: true, stopped: true, ...answered },
+    'inputs.revoke': { outcome: 'accepted', input: 'withdrawn', conversation: 'kept', ...answered },
+    'conversations.delete': { result: 'deleted', ...answered },
+    'handoff.toCloud': { ok: true, locationRevision: 3, ...answered },
+    'handoff.toCloud.revoke': { target: 'neverReceived', ...answered },
+    'handoff.toDevice.complete': { ok: true, move: 'completed', ...answered },
+    'handoff.reclaim': { place: 'taken', records: [], positions: [], locationRevision: 3, ...answered },
+  };
+  return { ...answers[method], ...more };
+}
+
 /** What a move to the cloud carries, with the digest its request names. */
 export const PACKAGE = {
   formatVersion: 1, goal: null, todos: [], plannedSteps: [], permissionMode: 'standard',

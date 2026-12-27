@@ -60,7 +60,7 @@ import { builtinDeviceTools, invokeLocalStep, lookupDeviceApproval, publishDevic
 import { activeHandoff, clearMove, closeMove, expiredMoves, requireNotMoving, type MoveCause } from './moves';
 import {
   acceptSteering, addInput, bringInput, continueQueue, conversationsWithQueue, deferInput, digestOfInput, endInput, endInputs, endRetryWait, endReturned, findInput, finishStopped,
-  grantInput, handInputs, holdAfter, holdOf, holdQueue, inputBody, inputOfRun, inputSender, inputText, isMessage, isPending, isSaved, movingInputs, nextInput, openInputs, prepareInput,
+  grantInput, handInputs, holdAfter, holdOf, holdQueue, inputBody, inputOfRun, inputSender, inputText, isPending, isSaved, movingInputs, nextInput, openInputs, prepareInput,
   requireNotRevoked, resendInput, retryInput, retryWaits, returnPrepared, returnUnconfirmed, saveInputStart, sendInput, settleInputs, takeInput, takeSteering, usesEnvironment,
   type BroughtBy, type BroughtInput, type Hold, type InputRow, type InputSource, type InputStart,
 } from './inputs';
@@ -69,7 +69,7 @@ import { heldRunKey, holdRun, restoreHeldRun, type HeldRun } from './heldRuns';
 import type { SessionRegistry } from '../link/session';
 import {
   ACTIVE_STATES, activeConversationRun, dequeue, ending, endPrefix, enqueue, firstFreshInQueue, queuedInputsFor, runInputId,
-  needsEnvironmentCleanup, nextRuns, publishPrefix, queueHead, queuePositions, slotCount, stoppedExperts, type QueuePlace,
+  needsEnvironmentCleanup, publishPrefix, queueHead, queuePositions, slotCount, stoppedExperts, type QueuePlace,
 } from './queue';
 import { fitsTaskMemory, reclaimForStart, type PausedEnvironment } from './reclaim';
 import { commandOutputDirectory, commandOutputPath, decideInterruptedTurn, type RecoveryTexts } from './recovery';
@@ -95,8 +95,7 @@ import { spawnWorker, WorkerRequestFailure, type WorkerProcess } from './workerP
 
 export type RunSource = 'user' | 'goal' | 'schedule' | 'trigger' | 'handoff' | 'resume';
 export type RunState = 'queued' | 'running' | 'waiting' | 'finished' | 'failed' | 'stopped' | 'stoppedForHandoff';
-type GoalSet = z.output<(typeof methods)['goals.set']['result']>;
-type GoalChange = z.output<(typeof methods)['goals.pause']['result']>;
+type GoalChange = z.output<(typeof methods)['goals.resume']['result']>;
 
 /** The settings a worker runs with: the full set the desktop synced, with its revision. */
 export interface WorkerSettings {
@@ -148,7 +147,7 @@ export interface EnqueueRequest {
   goal?: { goalId: string; revision: number; round: number };
   goalRoundBaseline?: { toolCalls: number };
   /** The id and time of a message that has its own; otherwise it takes the run's id. */
-  queuedInput?: Pick<ReturnedInput, 'id' | 'timestamp'>;
+  queuedInput?: Pick<FollowUp, 'id' | 'timestamp'>;
   /** The input of the queue this run takes. */
   queued?: InputRow;
   /** The person's words where the run is told more than them, and the files they came with. */
@@ -180,7 +179,6 @@ const environmentLossMessage = {
   changed: 'Environment parameters changed',
 };
 
-type ReturnedInput = NonNullable<z.output<typeof methods['tasks.stop']['result']['options'][0]>['queuedInputs']>[number];
 /** A message of a device for a conversation whose run is not over. */
 export interface FollowUp {
   id: string;
@@ -803,14 +801,6 @@ export class RunService {
     return openInputs(this.store, id).filter(row => row.state !== 'running');
   }
 
-  /** The person's messages the conversation has not saved, which a stop gives back. One a worker was given stays in the conversation. */
-  private unsavedInputs(id: string): InputRow[] {
-    const rows = openInputs(this.store, id).filter(row => !row.hidden);
-    if (rows.every(isPending)) return rows;
-    const saved = this.savedInputIds(id);
-    return rows.filter(row => isPending(row) || (!isSaved(row, saved) && isMessage(row) && row.state !== 'running'));
-  }
-
   /** The messages a move of the conversation takes along. */
   movingInputs(id: string): InputRow[] {
     return movingInputs(this.store, id, this.savedInputIds(id));
@@ -1006,7 +996,7 @@ export class RunService {
         throw new RetryableRpcFailure(RpcErrorCode.conversationBusy, 'The run is taking this message');
       }
       endInput(this.store, row);
-      if (row.goal_id !== null && row.source === 'user') this.goals.pauseGoal(id, row.goal_id, () => {});
+      if (row.goal_id !== null && row.source === 'user') this.goals.pauseGoal(id, row.goal_id);
       if (run?.input_id === row.message_id) this.stopRun(run.id);
       holdAfter(this.store, id, 'drop');
       this.inputsChanged(id, held);
@@ -1072,7 +1062,7 @@ export class RunService {
       if ((run?.input_id ?? null) !== seen || (!run && activeHandoff(this.store, id))) return { stopped: false };
       this.endMove(id, { endedBy: 'stopped', by });
       const activation = this.goals.activations.get(id);
-      if (activation?.armed) this.goals.pauseGoal(id, activation.goalId, () => {});
+      if (activation?.armed) this.goals.pauseGoal(id, activation.goalId);
       for (const row of openInputs(this.store, id)) if (row.source === 'goal' && row.hidden && isPending(row)) endInput(this.store, row);
       // The end of the move brings back a run it held.
       const active = this.activeRun(id);
@@ -1119,7 +1109,7 @@ export class RunService {
   handInputs(id: string, deviceId: string, handoffId: string): void {
     this.store.transaction(() => {
       for (const { goal_id: goalId } of handInputs(this.store, id, deviceId, handoffId, this.savedInputIds(id))) {
-        if (goalId !== null) this.goals.pauseGoal(id, goalId, () => {});
+        if (goalId !== null) this.goals.pauseGoal(id, goalId);
       }
       this.store.afterCommit(() => this.checkIdleEnvironment(id));
     });
@@ -1146,7 +1136,7 @@ export class RunService {
         if (row.fact === 'finished' || isSaved(row, saved)) endInput(this.store, row, true);
         else if (input.waits) goals.add(goalId ?? null);
       }
-      for (const goalId of goals) if (goalId !== null) this.goals.pauseGoal(id, goalId, () => {});
+      for (const goalId of goals) if (goalId !== null) this.goals.pauseGoal(id, goalId);
       if (hold === 'user') holdAfter(this.store, id, 'pausedHere');
       holdAfter(this.store, id, 'toCloud');
       if (this.startNextInput(id)) return;
@@ -1168,7 +1158,7 @@ export class RunService {
       }
       returnUnconfirmed(this.store, id, deviceId);
       const activation = this.goals.activations.get(id);
-      if (activation?.armed) this.goals.pauseGoal(id, activation.goalId, () => {});
+      if (activation?.armed) this.goals.pauseGoal(id, activation.goalId);
       const run = this.activeRun(id);
       if (run && !run.stop_at_step_boundary) this.stopRun(run.id);
       holdQueue(this.store, id);
@@ -1530,16 +1520,6 @@ export class RunService {
     const pages = new Set(this.waitingPages());
     return new Set([...this.inspecting, ...this.retries.keys(), ...Array.from(this.attempts.values())
       .filter(attempt => !pages.has(attempt)).map(attempt => attempt.conversationId)]);
-  }
-
-  queuePositionAfterCommit(runId: string): number | undefined {
-    const available = this.freeSlots();
-    const starting = new Set(nextRuns(this.store, available, !this.options.settings(), runId, this.unavailableConversations()));
-    if (starting.has(runId)) return undefined;
-    const queued = queuePositions(this.store).filter(entry => !starting.has(entry.runId));
-    const position = queued.findIndex(entry => entry.runId === runId);
-    if (position < 0) throw new Error(`Run ${runId} is missing from the queue`);
-    return position;
   }
 
   /** Lifecycle failures must reach the process. Event deliveries have their own observer policy. */
@@ -2852,7 +2832,10 @@ export class RunService {
       finishStopped(this.store, conversationId, runId);
       if (saved) this.options.events().publishEvent('conversation.lines', conversationId, { conversationId, fromLine: saved.fromLine, lines: saved.lines as never });
       const heldStop = this.store.db.prepare('DELETE FROM settings WHERE key=? RETURNING key').get(heldStopPrefix + runId);
-      if (!heldStop || (run.state !== 'stopped' && run.state !== 'stoppedForHandoff')) this.publishRunState(run);
+      if (!heldStop || (run.state !== 'stopped' && run.state !== 'stoppedForHandoff')) {
+        this.publishRunState(run);
+        finishWork(this.store, publishPrefix + runId);
+      }
       if (notice) this.notifications.notify(notice);
       // Another user run can be queued and stopped while the state file is being removed.
       const remaining = this.pendingEnds(conversationId).slice(1);
@@ -2861,7 +2844,9 @@ export class RunService {
         finishWork(this.store, key);
         const next = this.activeRun(conversationId)?.id ?? this.store.db.prepare(
           "SELECT json_extract(value,'$.runId') AS id FROM settings WHERE key=?").get(heldRunKey(conversationId))?.id;
-        if (next) this.publishPending(String(next));
+        // The state of a later run tells what waits in the conversation, in the place of this one's.
+        if (next && next !== runId) finishWork(this.store, publishPrefix + runId);
+        this.publishPending(String(next ?? runId));
       }
       this.publishQueue();
       recordWork(this.store, pumpPrefix + runId, nextRound);
@@ -3359,25 +3344,9 @@ export class RunService {
     });
   }
 
-  /** `tasks.stop`: a running run is aborted by its worker, a queued or waiting one ends now. */
-  stopConversation(conversationId: string, by?: string): ReturnedInput[] {
-    return this.store.transaction(() => {
-      this.endMove(conversationId, { endedBy: 'stopped', by });
-      const returned = this.unsavedInputs(conversationId);
-      const inputs: ReturnedInput[] = returned.map(row => ({
-        id: row.message_id, text: inputText(row), timestamp: inputBody(row).timestamp, ...(row.fact === 'mayHaveRun' && { mayHaveRun: true }),
-      }));
-      for (const row of returned) endInput(this.store, row);
-      for (const row of openInputs(this.store, conversationId)) if (isPending(row)) endInput(this.store, row);
-      this.store.afterCommit(() => this.checkIdleEnvironment(conversationId));
-      const run = this.activeRun(conversationId);
-      const activation = this.goals.activations.get(conversationId);
-      // The end of a run that started pauses the goal with the round it counts.
-      if (activation?.armed && (!run || run.started_at === null)) this.goals.pauseGoal(conversationId, activation.goalId, () => {});
-      if (run) this.stopRun(run.id);
-      holdAfter(this.store, conversationId, 'stop');
-      return inputs;
-    });
+  /** Stops what the conversation works on now (`stopWork`), whichever message it is for. */
+  stopConversation(conversationId: string, by?: string): void {
+    this.stopWork(conversationId, this.currentRun(conversationId)?.input_id ?? null, by);
   }
 
   /** The `/goal` requests take a conversation in the cloud that is not moving, as a run request does. */
@@ -3394,29 +3363,10 @@ export class RunService {
   }
 
   /**
-   * `goals.set`: the goal is set and armed. The objective goes to the conversation as the
-   * person's message when nothing runs; while a run is in progress the goal goes on after it.
+   * `goals.set`: the goal is set and armed under the id its message names, and the message goes to
+   * the end of the queue, during a run as well. The caller checked the message.
    */
-  setGoal(params: { conversationId: string; objective: string; maxRounds?: number; replacesGoalId?: string }, deviceId: string): GoalSet {
-    return this.store.transaction(() => {
-      const { conversationId } = params;
-      this.requireCloudConversation(conversationId);
-      const result = this.goals.setGoal(conversationId, params);
-      if (!result.ok) return { ok: false, error: result.error, ...(result.phase ? { phase: result.phase } : {}) };
-      const objectiveSent = !this.activeRun(conversationId) && this.waitingInputs(conversationId).length === 0;
-      if (objectiveSent) {
-        this.enqueue({ conversationId, source: 'user', message: result.goal.objective, hidden: false, goalId: result.goal.id,
-          createdByDeviceId: deviceId, broughtBy: { deviceId, kind: 'goalSet' } });
-      }
-      return { ok: true, goal: readConversationGoal(this.store, conversationId)!, objectiveSent };
-    });
-  }
-
-  /**
-   * The same with the message as the computer keeps it: the goal gets the id the message names, and
-   * the message goes to the end of the queue, during a run as well. The caller checked the message.
-   */
-  setGoalByMessage(conversationId: string, goal: { objective: string; maxRounds?: number; replacesGoalId?: string },
+  setGoal(conversationId: string, goal: { objective: string; maxRounds?: number; replacesGoalId?: string },
     message: Omit<FollowUp, 'text' | 'goalId'> & { goalId: string; deviceId: string }): GoalTransitionResult {
     return this.store.transaction(() => {
       const { deviceId, ...input } = message;
@@ -3482,22 +3432,12 @@ export class RunService {
   }
 
   /** Pauses the goal and stops the run in progress; the messages that wait keep their places, as after a Stop. */
-  pauseGoalAndHold(conversationId: string, goalId: string, by: string): GoalTransitionResult {
+  pauseGoal(conversationId: string, goalId: string, by: string): GoalTransitionResult {
     return this.store.transaction(() => {
       this.requireCloudConversation(conversationId);
-      const result = this.goals.pauseGoal(conversationId, goalId, () => {});
-      if (result.ok) this.stopWork(conversationId, this.currentRun(conversationId)?.input_id ?? null, by);
+      const result = this.goals.pauseGoal(conversationId, goalId);
+      if (result.ok) this.stopConversation(conversationId, by);
       return result;
-    });
-  }
-
-  pauseGoal(conversationId: string, goalId: string): GoalChange {
-    return this.store.transaction(() => {
-      this.requireCloudConversation(conversationId);
-      let queuedInputs: ReturnedInput[] = [];
-      const result = this.goals.pauseGoal(conversationId, goalId, id => { queuedInputs = this.stopConversation(id); });
-      const answer = this.goalAnswer(conversationId, result);
-      return answer.ok && queuedInputs.length ? { ...answer, queuedInputs } : answer;
     });
   }
 
@@ -3863,14 +3803,10 @@ export function registerRunMethods(router: MethodRouter, get: () => RunService |
   router.guard('outcomes.resolve', ({ opId }) => finishedItem('external_ops', opId));
   // The response is recorded with the change. The request awaits committed cleanup.
   router.registerCommand('tasks.stop', about('stop'), ({ conversationId, seen }, { device: { deviceId } }) => {
-    if (seen !== undefined) {
-      requireHere(runs().store, conversationId);
-      const { stopped } = runs().stopWork(conversationId, seen, deviceId);
-      confirmPlace(runs().store, conversationId);
-      return new Conclusion({ ok: true, stopped });
-    }
-    const queuedInputs = runs().stopConversation(conversationId, deviceId);
-    return { ok: true, ...(queuedInputs.length && { queuedInputs }) };
+    requireHere(runs().store, conversationId);
+    const { stopped } = runs().stopWork(conversationId, seen, deviceId);
+    confirmPlace(runs().store, conversationId);
+    return new Conclusion({ ok: true, stopped });
   });
   router.guard('tasks.stopExpert', ({ conversationId }) => finished(conversationId));
   router.registerCommand('tasks.stopExpert', about('expert.stop'), ({ conversationId, runId, expert }, { device: { deviceId } }) => {
@@ -3883,14 +3819,13 @@ export function registerRunMethods(router: MethodRouter, get: () => RunService |
   });
   router.registerCommand('goals.set', about('goal.set'), (params, { device: { deviceId } }) => {
     const { conversationId, objective, maxRounds, replacesGoalId, record, seenFact, clientRequestId } = params;
-    if (!record) return runs().setGoal(params, deviceId);
     const { store } = runs();
     requireNotRevoked(store, deviceId, conversationId, record.messageId);
     requireNotMoving(store, conversationId);
     if (record.body!.content !== objective || record.attachments.length > 0 || record.digest.toLowerCase() !== digestOfInput(objective, [])) {
       throw new RpcFailure(RpcErrorCode.invalidParams, 'The record is not of this message');
     }
-    const result = runs().setGoalByMessage(conversationId, { objective, maxRounds, replacesGoalId }, {
+    const result = runs().setGoal(conversationId, { objective, maxRounds, replacesGoalId }, {
       id: record.messageId, goalId: record.goalId!, content: objective, timestamp: record.body!.timestamp, origin: record.origin, seenFact, deviceId,
       broughtBy: { deviceId, requestId: clientRequestId, kind: 'goalSet' },
     });
@@ -3903,11 +3838,10 @@ export function registerRunMethods(router: MethodRouter, get: () => RunService |
   });
   router.registerCommand('goals.edit', about('goal.edit'),
     ({ conversationId, goalId, objective }) => runs().editGoal(conversationId, goalId, objective));
-  router.registerCommand('goals.pause', about('goal.pause'), ({ conversationId, goalId, expectNow }, { device: { deviceId } }) => {
-    if (!expectNow) return runs().pauseGoal(conversationId, goalId);
+  router.registerCommand('goals.pause', about('goal.pause'), ({ conversationId, goalId }, { device: { deviceId } }) => {
     const { store } = runs();
     requireNotMoving(store, conversationId);
-    const result = runs().pauseGoalAndHold(conversationId, goalId, deviceId);
+    const result = runs().pauseGoal(conversationId, goalId, deviceId);
     if (!result.ok) throw goalRefused(store, conversationId, deviceId, result);
     confirmPlace(store, conversationId);
     return new Conclusion({ ok: true, goal: readConversationGoal(store, conversationId) });

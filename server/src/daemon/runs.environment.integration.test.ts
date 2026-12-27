@@ -15,6 +15,7 @@ import type { ModelAnswer, ModelCall } from '../worker/testing/fakeModelServer';
 import { registerRunMethods } from './runs';
 import { localSpaceMeter, registerStorageMethods } from './storage';
 import { openFileSession } from './testing/fileServer';
+import { sendParams, stopParams } from './testing/requests';
 import { pendingItems } from './waits';
 import { createTasks, registerTaskMethods } from './workspaces';
 import {
@@ -101,9 +102,7 @@ describe.runIf(dockerServer && (process.platform === 'linux' || process.platform
       await fixture.restart();
     };
     const desk = await openFileSession(fixture.store, { router, events: fixture.events });
-    const send = (conversationId: string) => desk.client.call('tasks.send', {
-      conversationId, clientRequestId: newRequestId(), message: 'Prepare notes',
-    });
+    const send = (conversationId: string) => desk.client.call('tasks.send', sendParams(conversationId, 'Prepare notes'));
     const a = 'w8-' + newRequestId(), b = 'w8-' + newRequestId();
     onTestFinished(async () => {
       held.release('Done.');
@@ -243,7 +242,7 @@ describe.runIf(dockerServer && (process.platform === 'linux' || process.platform
     await expectEnd(fixture, b);
     expect(runStates(fixture.published, b).map(event => event.state)).toEqual(['queued', 'running', 'finished']);
     expect(fixture.store.db.prepare('SELECT * FROM run_queue').all()).toEqual([]);
-    expect(await desk.client.call('tasks.stop', { conversationId: a, clientRequestId: newRequestId() })).toEqual({ ok: true });
+    expect(await desk.client.call('tasks.stop', stopParams(fixture.service, a))).toMatchObject({ ok: true, stopped: false });
     await send(a);
     await until(fixture, () => fixture.model.calls.length === 3 || stateIs(fixture, a, 'failed')());
     expect(fixture.model.calls).toHaveLength(3);

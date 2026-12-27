@@ -15,6 +15,7 @@ import { ID, openConversation } from './testing/conversationFixture';
 import { mayHaveRun, versionOf } from './testing/conversationMoves';
 import { openFileSession, type FileSession } from './testing/fileServer';
 import { LocalEnvDriver } from './testing/localEnvDriver';
+import { sendParams, stopParams } from './testing/requests';
 import { createTasks } from './workspaces';
 
 // The move of a conversation to a computer, through real sessions and the real run service: what it
@@ -223,9 +224,11 @@ describe('the package of a move', () => {
   });
 
   it('leaves a round of the goal to the goal, and says nothing of a conversation that rests', async () => {
-    expect((await readPackage(await moveReady())).payload.package).not.toHaveProperty('unfinishedTurn');
+    const resting = await moveReady();
+    expect((await readPackage(resting)).payload.package).not.toHaveProperty('unfinishedTurn');
+    await revoke(resting);
     f.service.goals.setGoal(ID, { objective: 'Audit reports', goalId: 'goal-1' });
-    await client.call('tasks.stop', { conversationId: ID, clientRequestId: newRequestId() });
+    await client.call('tasks.stop', stopParams(f.service, ID));
     hold1('round', { goalId: 'goal-1', hidden: true });
     runWaitsFor('round');
     expect((await readPackage(await moveReady())).payload.package).not.toHaveProperty('unfinishedTurn');
@@ -253,12 +256,14 @@ describe('the package of a move', () => {
 
 describe('the end of a move', () => {
   const other = () => office.client;
+  /** A stop names the message whose run it ends, which the move holds. */
+  const oneRunning = () => { hold1('asked'); runWaitsFor('asked'); };
   const ends: Record<MoveEndedBy, () => Promise<unknown>> = {
     messageDecided: () => other().call('inputs.decide', { conversationId: ID, messageId: 'uncertain', seenFact: 'mayHaveRun', decision: 'drop', clientRequestId: newRequestId() }),
     messageWithdrawn: () => other().call('inputs.revoke', {
       conversationId: ID, messageId: 'never', sourceKind: 'send', sourceRequestId: SENT_NEVER, mode: 'ifNotCommitted', clientRequestId: newRequestId(),
     }),
-    stopped: () => other().call('tasks.stop', { conversationId: ID, clientRequestId: newRequestId() }),
+    stopped: () => other().call('tasks.stop', stopParams(f.service, ID)),
     continued: () => other().call('tasks.continue', { conversationId: ID, clientRequestId: newRequestId() }),
     deleted: () => other().call('conversations.delete', { id: ID, clientRequestId: newRequestId() }),
     reclaimed: () => {
@@ -276,6 +281,7 @@ describe('the end of a move', () => {
 
   it.each(Object.keys(ends) as MoveEndedBy[])('names its reason and device in every answer: %s', async endedBy => {
     twoWaiting();
+    if (endedBy === 'stopped') oneRunning();
     const requestId = await moveReady();
     const { packageVersion } = await readPackage(requestId);
     // The computer that asked learns of the end by its event and then asks for the reason.
@@ -294,9 +300,9 @@ describe('the end of a move', () => {
   });
 
   it('names no device when the computer that asked ends it itself', async () => {
-    twoWaiting();
+    oneRunning();
     const requestId = await moveReady();
-    await client.call('tasks.stop', { conversationId: ID, clientRequestId: newRequestId() });
+    await client.call('tasks.stop', stopParams(f.service, ID));
     expect((await stage(requestId) as { result: unknown }).result).toEqual({ move: 'superseded', endedBy: 'stopped' });
   });
 
@@ -440,7 +446,7 @@ describe('a move that is taken back', () => {
 
   it('refuses an id that asked for something else', async () => {
     const requestId = newRequestId();
-    await client.call('tasks.stop', { conversationId: ID, clientRequestId: requestId });
+    await client.call('tasks.stop', { ...stopParams(f.service, ID), clientRequestId: requestId });
     await expect(revoke(requestId)).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
   });
 
@@ -457,12 +463,12 @@ describe('a move that is taken back', () => {
 });
 
 describe('requests during a move', () => {
-  const sendTo = (session: FileSession['client'], messageId: string) => session.call('tasks.send', { conversationId: ID, message: messageId, clientRequestId: newRequestId() });
+  const sendTo = (session: FileSession['client'], message: string) => session.call('tasks.send', sendParams(ID, message));
 
   it('lets a message in once the move has ended', async () => {
     twoWaiting();
     const requestId = await moveReady();
-    await expect(sendTo(office.client, 'Hello')).rejects.toMatchObject({ code: RpcErrorCode.alreadyHandled });
+    await expect(sendTo(office.client, 'Hello')).rejects.toMatchObject({ code: RpcErrorCode.conversationBusy });
     await revoke(requestId);
     await expect(sendTo(office.client, 'Hello')).resolves.toMatchObject({ ok: true });
   });

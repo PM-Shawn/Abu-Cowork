@@ -164,13 +164,10 @@ async function ask(op: Operation, round: OperationRound): Promise<true> {
       await round.newUpload(reply.record);
       return true;
     }
-    const { now } = await round.resultOf(reply.record);
-    await round.conclude(reply.record, { accepted: false, answer: { code }, now });
-    return true;
+    // Where the conversation is now goes with the refusal.
+    await round.resultOf(reply.record);
   }
-  const { result } = reply;
-  if (!('now' in result) || !result.now) throw new Error('The server took the conversation without its state');
-  await round.conclude(reply.record, { accepted: 'ok' in result, answer: result, now: result.now });
+  await round.conclude(reply.record);
   return true;
 }
 
@@ -327,7 +324,7 @@ export const revokeMoveToCloud: OperationHandler = {
   async step(op, round) {
     const reply = await round.ask(op, 'handoff.toCloud.revoke');
     if ('refusal' in reply) throw reply.refusal;
-    await round.conclude(reply.record, { accepted: true, answer: reply.result, now: reply.result.now });
+    await round.conclude(reply.record);
     return true;
   },
   settle,

@@ -8,10 +8,14 @@ import { scriptedConnection, scriptedServer, type ScriptedReply } from '@/test/c
 import type { DataLine } from './dataLine';
 import { useHandoffStore } from './handoffStore';
 import hello from '../../../protocol/fixtures/v2/session.hello.response.json';
-import { RpcErrorCode } from '@abu/protocol';
+import sent from '../../../protocol/fixtures/v1/tasks.send.request.json';
+import taken from '../../../protocol/fixtures/v1/tasks.send.response.json';
+import { methods, RpcErrorCode } from '@abu/protocol';
 import { getLanguageSetting, setLanguage } from '@/i18n';
 import { useToastStore } from '@/stores/toastStore';
 import { CloudConnection, PREPARE_WAIT_MS, RECONNECT_DELAYS_MS, type CloudConnectionDeps } from './connection';
+
+const MESSAGE = methods['tasks.send'].params.parse(sent.params);
 
 const SERVER: PairedServer = { deviceId: 'd1', serverId: 's1', serverName: 'Office', serverEndpointId: 'e1', ownAddress: '127.0.0.1' };
 
@@ -138,10 +142,12 @@ describe('CloudConnection', () => {
 
   describe('beforeRuns', () => {
     const ID = '00000000-0000-4000-8000-000000000104';
-    const send = (connection: CloudConnection) => connection.on(connection.currentLine()).call('tasks.send', { conversationId: 'c1', message: 'Go on.', clientRequestId: ID });
+    const send = (connection: CloudConnection) => connection.on(connection.currentLine()).call('tasks.send', MESSAGE);
     async function open() {
       const server = scriptedServer(SERVER);
-      server.answerWith((method, { schedule }) => ({ result: method === 'schedules.upsert' ? { schedule } : { ok: true } }));
+      server.answerWith((method, { schedule }) => ({
+        result: method === 'schedules.upsert' ? { schedule } : method === 'tasks.send' ? taken.result : { ok: true },
+      }));
       const connection = scriptedConnection(SERVER, server.transport);
       const prepared = Promise.withResolvers<void>();
       const prepare = vi.fn(() => prepared.promise);
@@ -157,11 +163,11 @@ describe('CloudConnection', () => {
         await vi.advanceTimersByTimeAsync(0);
         expect(server.sent('tasks.send')).toHaveLength(0);
         prepared.resolve();
-        await expect(sending).resolves.toEqual({ ok: true });
+        await expect(sending).resolves.toEqual(taken.result);
         expect(server.sent('tasks.send')).toHaveLength(1);
 
         stopPreparing();
-        await expect(send(connection)).resolves.toEqual({ ok: true });
+        await expect(send(connection)).resolves.toEqual(taken.result);
       } finally { connection.stop(); }
     });
 
@@ -172,7 +178,7 @@ describe('CloudConnection', () => {
         await vi.advanceTimersByTimeAsync(PREPARE_WAIT_MS - 1);
         expect(server.sent('tasks.send')).toHaveLength(0);
         await vi.advanceTimersByTimeAsync(1);
-        await expect(sending).resolves.toEqual({ ok: true });
+        await expect(sending).resolves.toEqual(taken.result);
       } finally { connection.stop(); }
     });
 
@@ -340,7 +346,7 @@ describe('CloudConnection', () => {
     const connected = new CloudConnection(deps({ transport }));
     try {
       await connected.start();
-      await expect(connected.on(connected.currentLine()).call('tasks.send', { conversationId: 'notes', message: 'Hi', clientRequestId: '00000000-0000-4000-8000-000000000006' }))
+      await expect(connected.on(connected.currentLine()).call('tasks.send', MESSAGE))
         .rejects.toMatchObject({ code: RpcErrorCode.noModelConfigured, message: expectedMessage });
       expect(useToastStore.getState().toasts.map(toast => toast.title)).toContain(expectedMessage);
     } finally {

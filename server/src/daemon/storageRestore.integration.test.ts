@@ -2,7 +2,6 @@ import { copyFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Encrypter, generateX25519Identity, identityToRecipient } from 'age-encryption';
 import { afterEach, expect, it, vi } from 'vitest';
-import { RpcErrorCode } from '@abu/protocol';
 import { setBackupKey } from '../backup/create';
 import { createEventLog } from '../link/events';
 import { PairingService } from '../link/pairing';
@@ -16,6 +15,7 @@ import * as adminSocket from './adminSocket';
 import { startDaemon, type Daemon } from './main';
 import { openFileSession } from './testing/fileServer';
 import { LocalConnectorDriver, LocalEnvDriver } from './testing/localEnvDriver';
+import { newTaskIds } from './testing/requests';
 import { workspaceDirectory } from './workspaces';
 
 // The daemon as it starts (`startDaemon`), with its storage methods, its storage monitor and its
@@ -132,7 +132,7 @@ it('restores a backup taken before a delete, measures the conversation again, an
   }
 });
 
-it('keeps a task its computer abandoned after the backup deleted through the restore: it neither lists nor runs', async () => {
+it('keeps a task its computer took back after the backup deleted through the restore: it neither lists nor runs', async () => {
   const startedIn = process.cwd();
   const { dir, dataDir, start, backup, restore } = daemonOnDisk();
   let daemon: Daemon | undefined = await start();
@@ -143,16 +143,18 @@ it('keeps a task its computer abandoned after the backup deleted through the res
     const desk = await openFileSession(store, { ...link });
     const create = {
       message: 'Prepare the weekly report.', permissionMode: 'standard' as const, model: { providerId: 'p', modelId: 'm' },
-      workspace: { kind: 'empty' as const }, origin: { deviceId: desk.device.deviceId }, clientRequestId: newRequestId(),
+      workspace: { kind: 'empty' as const }, origin: { deviceId: desk.device.deviceId }, ...newTaskIds(),
     };
-    const abandon = { createRequestId: create.clientRequestId, clientRequestId: newRequestId() };
-    let conversationId: string;
+    const { conversationId, messageId } = create;
+    const revoke = {
+      conversationId, messageId, sourceKind: 'create' as const, sourceRequestId: create.clientRequestId, mode: 'always' as const, clientRequestId: newRequestId(),
+    };
     let saved: Awaited<ReturnType<typeof backup>>;
     try {
-      ({ conversationId } = await desk.client.call('tasks.create', create));
+      await desk.client.call('tasks.create', create);
       expect(store.db.prepare('SELECT state FROM runs WHERE conversation_id = ?').all(conversationId)).toEqual([{ state: 'queued' }]);
       saved = await backup(store);
-      expect(await desk.client.call('tasks.abandonCreate', abandon)).toEqual({ ok: true });
+      expect(await desk.client.call('inputs.revoke', revoke)).toMatchObject({ outcome: 'accepted', conversation: 'removed' });
     } finally { await desk.close(); }
     const restoring = daemon;
     daemon = undefined;
@@ -167,9 +169,9 @@ it('keeps a task its computer abandoned after the backup deleted through the res
       await vi.waitFor(() => expect(restored.store.db.prepare('SELECT state FROM runs WHERE conversation_id = ?').all(conversationId))
         .toEqual([{ state: 'stopped' }]));
       expect(restored.store.db.prepare('SELECT COUNT(*) AS count FROM run_queue').get()).toEqual({ count: 0 });
-      // The abandon sent again gets its answer; the create request stays refused.
-      expect(await after.client.call('tasks.abandonCreate', abandon)).toEqual({ ok: true });
-      await expect(after.client.call('tasks.create', create)).rejects.toMatchObject({ code: RpcErrorCode.createAbandoned });
+      // The revocation sent again gets its answer; the create request sent again brings nothing back.
+      expect(await after.client.call('inputs.revoke', revoke)).toMatchObject({ outcome: 'accepted', conversation: 'removed' });
+      expect(await after.client.call('tasks.create', create)).toMatchObject({ input: 'ended', replayed: true, now: { deleted: true } });
       // The storage monitor removes its files.
       await vi.waitFor(() => expect(existsSync(workspaceDirectory(dataDir, 'empty', conversationId))).toBe(false));
     } finally { await after.close(); }

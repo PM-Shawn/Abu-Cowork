@@ -573,6 +573,7 @@ describe('a conversation of this computer that moves to the cloud', { timeout: 6
     const snapshot = disk.connection.getSnapshot();
     const now = { ...snapshot, status: 'offline' as const, server: { ...snapshot.server!, serverId: 'another' } };
     vi.spyOn(disk.connection, 'getSnapshot').mockReturnValue(now);
+    desk.pairedWith({ serverId: 'another', deviceId: now.server.deviceId, dataEpoch: randomUUID() });
     await leaveOtherLines(() => now);
     expect(phase()).toBe('device');
     expect(queue()).toEqual([]);

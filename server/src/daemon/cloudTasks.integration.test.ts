@@ -11,6 +11,7 @@ import { TransferRegistry } from '../link/transfers';
 import { createCloudFolders, registerCloudFolderMethods } from './cloudFolders';
 import { createResults, registerResultMethods } from './results';
 import { bulkDownload, bulkUpload, memoryBulk, openFileSession, type FileSession, type MemoryBulk } from './testing/fileServer';
+import { newTaskIds, sendParams, uploadedFolder } from './testing/requests';
 import { runOf, script, startRunFixture, stateIs, until, type RunFixture } from './testing/runFixture';
 import { pendingItems } from './waits';
 import { CHUNK_BYTES, createUploads, registerUploadMethods } from './uploads';
@@ -93,7 +94,7 @@ describe('cloud tasks', () => {
 
   const create = (workspace: unknown, message: string) => session.client.call('tasks.create', {
     message, permissionMode: 'standard', model: { providerId: 'test-provider', modelId: 'test-model' }, workspace: workspace as never,
-    origin: { deviceId: session.device.deviceId, path: '/Users/me/Reports' }, clientRequestId: randomUUID(),
+    origin: { deviceId: session.device.deviceId, path: '/Users/me/Reports' }, ...newTaskIds(),
   });
   const changes = async (conversationId: string) => (await session.client.call('results.changes', { conversationId })).changes;
   const listed = async (conversationId: string) => (await session.client.call('conversations.list', {})).items.find((item) => item.id === conversationId);
@@ -113,11 +114,12 @@ describe('cloud tasks', () => {
       { entry: fileEntry('notes.txt', notes), bytes: notes },
       { entry: fileEntry('old.txt', old), bytes: old },
     ]);
-    const created = await create({ kind: 'upload', uploadId }, 'TASK_A');
+    const folder = uploadedFolder(fixture.store, uploadId);
+    const created = await create(folder, 'TASK_A');
     // It starts at once, so it has no place in the queue.
     expect(created).not.toHaveProperty('queuePosition');
     const { conversationId } = created;
-    await expect(create({ kind: 'upload', uploadId }, 'TASK_A')).rejects.toMatchObject({ code: RpcErrorCode.invalidParams });
+    await expect(create(folder, 'TASK_A')).rejects.toMatchObject({ code: RpcErrorCode.uploadGone });
     expect(await settle(conversationId)).toBe('finished');
 
     expect(await listed(conversationId)).toMatchObject({
@@ -144,7 +146,7 @@ describe('cloud tasks', () => {
     // A file saved aside keeps no base: it is still new for the next comparison.
     expect((await changes(conversationId)).map((change) => [change.path, change.kind])).toEqual([['ran.txt', 'created']]);
 
-    await session.client.call('tasks.send', { conversationId, message: 'TASK_B', clientRequestId: randomUUID() });
+    await session.client.call('tasks.send', sendParams(conversationId, 'TASK_B'));
     expect(await settle(conversationId)).toBe('finished');
     expect(await listed(conversationId)).toMatchObject({ writeBackPending: true });
     expect((await changes(conversationId)).find((change) => change.path === 'notes.txt')).toEqual({
@@ -172,7 +174,7 @@ describe('cloud tasks', () => {
     const backup = Promise.withResolvers<void>();
     const generating = withBackupOperation(fixture.store, () => backup.promise);
     await session.client.call('cloudFolders.delete', { folderId, clientRequestId: randomUUID() });
-    await expect(session.client.call('tasks.send', { conversationId: inFolder.conversationId, message: 'TASK_FOLDER', clientRequestId: randomUUID() }))
+    await expect(session.client.call('tasks.send', sendParams(inFolder.conversationId, 'TASK_FOLDER')))
       .rejects.toMatchObject({ code: RpcErrorCode.notFound, message: 'Cloud folder not found' });
     expect(runOf(fixture, inFolder.conversationId).state).toBe('finished');
     backup.resolve();
@@ -203,7 +205,7 @@ describe('cloud tasks', () => {
     }));
     const notes = Buffer.from('notes');
     const uploadId = await upload([{ entry: fileEntry('notes.txt', notes), bytes: notes }]);
-    const { conversationId } = await create({ kind: 'upload', uploadId }, 'TASK_INIT');
+    const { conversationId } = await create(uploadedFolder(fixture.store, uploadId), 'TASK_INIT');
     expect(await settle(conversationId)).toBe('finished');
 
     const photo = Buffer.from('png-');
@@ -220,12 +222,9 @@ describe('cloud tasks', () => {
     }
     await session.client.call('uploads.commit', { uploadId: begun.uploadId, clientRequestId: randomUUID() });
 
-    await session.client.call('tasks.send', {
-      conversationId,
-      message: 'Check these attachments',
-      attachments: [relPhoto, relDoc],
-      clientRequestId: msgId,
-    });
+    await session.client.call('tasks.send', sendParams(conversationId, 'Check these attachments', { messageId: msgId, files: [
+      { name: 'photo.png', size: photo.length, sha256: sha(photo) }, { name: 'extra.txt', size: doc.length, sha256: sha(doc) },
+    ] }));
     expect(await settle(conversationId)).toBe('finished');
 
     const followUpCall = fixture.model.calls.find((call) => JSON.stringify(call.messages).includes('Check these attachments'));

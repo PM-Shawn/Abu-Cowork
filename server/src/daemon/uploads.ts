@@ -9,7 +9,6 @@ import { CLOUD_ATTACHMENT_DIR } from '@/core/cloud/attachments';
 import { isReservedEnvironmentId, type Workspace } from '../env/driver';
 import type { MethodRouter } from '../link/session';
 import { backupBusy } from '../backup/operation';
-import { IDEMPOTENCY_TTL_MS } from '../link/idempotency';
 import { RetryableRpcFailure, RpcFailure } from '../link/rpcFailure';
 import type { TransferRegistry } from '../link/transfers';
 import type { Store } from '../store/store';
@@ -52,7 +51,7 @@ interface UploadRow {
    * assembled and moved into place meanwhile, and a daemon that stops in between finishes the
    * commit or opens the upload again when it starts (`settleCommit`).
    */
-  state: 'open' | 'committing' | 'committed' | 'aborted';
+  state: 'open' | 'committing' | 'committed';
   total_bytes: number;
 }
 
@@ -465,22 +464,16 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
     store.db.prepare('UPDATE uploads SET last_active_at = ? WHERE id = ?').run(store.now(), uploadId);
   }
 
-  function recordAbortedBegin(deviceId: string, beginRequestId: string): void {
-    store.db.prepare('INSERT OR IGNORE INTO aborted_uploads (device_id, request_id, aborted_at) VALUES (?, ?, ?)')
-      .run(deviceId, beginRequestId, store.now());
-  }
-
-  function isAbortedBegin(deviceId: string, beginRequestId: string): boolean {
-    return store.db.prepare(`SELECT 1 FROM aborted_uploads WHERE device_id = ? AND request_id = ? AND aborted_at > ?
-      UNION ALL SELECT 1 FROM released_uploads WHERE device_id = ? AND begin_request_id = ?`)
-      .get(deviceId, beginRequestId, store.now() - IDEMPOTENCY_TTL_MS, deviceId, beginRequestId) !== undefined;
+  function isReleased(deviceId: string, beginRequestId: string): boolean {
+    return store.db.prepare('SELECT 1 FROM released_uploads WHERE device_id = ? AND begin_request_id = ?')
+      .get(deviceId, beginRequestId) !== undefined;
   }
 
   /**
    * Removes an unfinished upload: the upload folder, a folder committed for no task and its
    * manifest, the records and what is kept in memory. Its place among the computer's unfinished
    * uploads is free again. The answers its requests got go with it: a `uploads.begin`, `put` or
-   * `commit` sent again finds the upload gone. The answer of `uploads.abort` stays.
+   * `commit` sent again finds the upload gone.
    */
   function discardUpload(uploadId: string, targetId: string | null): void {
     transfers.cancelUploadsIn(join(directory(uploadId), 'staging'));
@@ -589,8 +582,8 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
      */
     begin(deviceId: string, params: BeginParams): BeginResult {
       sweep();
-      if (isAbortedBegin(deviceId, params.clientRequestId)) {
-        throw new RpcFailure(RpcErrorCode.alreadyHandled, 'This upload was already aborted');
+      if (isReleased(deviceId, params.clientRequestId)) {
+        throw new RpcFailure(RpcErrorCode.alreadyHandled, 'This upload was already released');
       }
       const existing = store.db.prepare('SELECT id, device_id, target_id, state, total_bytes FROM uploads WHERE client_request_id = ?')
         .get(params.clientRequestId) as UploadRow | undefined;
@@ -634,51 +627,6 @@ export function createUploads(store: Store, transfers: TransferRegistry, availab
         VALUES (?, ?, ?, 'task', ?, 'open', ?, ?, ?, ?)`)
         .run(uploadId, params.clientRequestId, deviceId, params.conversationId ?? null, total, store.now(), store.now(), digest);
       return { uploadId, missing: missing(uploadId), freeBytes: free, capacityKind: 'disk' };
-    },
-
-    /**
-     * The computer gives up an upload it began (`uploads.abort`): an upload not committed yet, or
-     * a folder committed for no task, is given up for good (`abandoned_uploads`) and removed
-     * (`discardUpload`). Attachments committed into a conversation and a folder a task took stay
-     * and stay usable. An upload that is not here is given up as well, so the data a restore or
-     * an undo puts in place does not bring it back; one a commit of this process is assembling is
-     * answered after it. While a backup or a restore runs, the upload is given up at once and its
-     * files go with the sweep after it.
-     */
-    abort(deviceId: string, uploadId: string): { ok: true } {
-      let row = store.db.prepare('SELECT id, client_request_id, device_id, target_id, state, total_bytes FROM uploads WHERE id = ?')
-        .get(uploadId) as (UploadRow & { client_request_id: string }) | undefined;
-      if (row?.state === 'committing' && row.device_id === deviceId) {
-        if (committing.has(uploadId)) retryable('The upload is being committed');
-        settleCommit(uploadId);
-        row = store.db.prepare('SELECT id, client_request_id, device_id, target_id, state, total_bytes FROM uploads WHERE id = ?')
-          .get(uploadId) as (UploadRow & { client_request_id: string }) | undefined;
-      }
-      if (row?.device_id === deviceId && row.state === 'committed' && row.target_id !== null) return { ok: true };
-      store.db.prepare('INSERT OR IGNORE INTO abandoned_uploads (device_id, upload_id, abandoned_at) VALUES (?, ?, ?)')
-        .run(deviceId, uploadId, store.now());
-      if (!row || row.device_id !== deviceId) return { ok: true };
-      if (row.state === 'open' || (row.state === 'committed' && row.target_id === null)) {
-        recordAbortedBegin(deviceId, row.client_request_id);
-        transfers.cancelUploadsIn(join(directory(uploadId), 'staging'));
-        // A backup's copy of the database may already name the folder: the sweep after the backup removes it.
-        if (!backupBusy(store)) discardUpload(uploadId, row.target_id);
-      }
-      return { ok: true };
-    },
-
-    /**
-     * `abort` for an upload the computer knows by the `clientRequestId` of its `uploads.begin`
-     * alone, whose answer never arrived: the upload that request began, when it is here, is given
-     * up as `abort` gives it up. The aborted `beginRequestId` is kept for a day for this device so
-     * out-of-order or replayed `uploads.begin` calls create no upload.
-     */
-    abortBegun(deviceId: string, beginRequestId: string): { ok: true } {
-      const row = store.db.prepare('SELECT id, device_id FROM uploads WHERE client_request_id = ?')
-        .get(beginRequestId) as { id: string; device_id: string } | undefined;
-      if (row && row.device_id === deviceId) this.abort(deviceId, row.id);
-      recordAbortedBegin(deviceId, beginRequestId);
-      return { ok: true };
     },
 
     /**
@@ -805,20 +753,16 @@ export type Uploads = ReturnType<typeof createUploads>;
 
 export function registerUploadMethods(router: MethodRouter, uploads: Uploads): void {
   // No upload has an id in a namespace of environments that belong to no conversation.
-  const named = (params: { uploadId: string } | { beginRequestId: string }) => {
-    if ('uploadId' in params && isReservedEnvironmentId(params.uploadId)) invalid('Invalid upload id');
+  const named = ({ uploadId }: { uploadId: string }) => {
+    if (isReservedEnvironmentId(uploadId)) invalid('Invalid upload id');
   };
   router.guard('uploads.put', named);
   router.guard('uploads.commit', named);
-  router.guard('uploads.abort', named);
   router.register('uploads.estimate', (params, context) => uploads.estimate(context.device.deviceId, params));
   router.registerPrepared('uploads.begin', (params, context) => uploads.prepareBegin(context.device.deviceId, params),
     (params, context) => uploads.begin(context.device.deviceId, params));
   router.registerPrepared('uploads.put', (params, context) => uploads.preparePut(context.device.deviceId, params),
     (params, context) => uploads.put(context.device.deviceId, params));
-  router.register('uploads.abort', (params, context) => ('uploadId' in params
-    ? uploads.abort(context.device.deviceId, params.uploadId)
-    : uploads.abortBegun(context.device.deviceId, params.beginRequestId)));
   router.register('uploads.release', ({ beginRequestId }, context) => uploads.release(context.device.deviceId, beginRequestId));
   router.registerPrepared('uploads.commit',
     (params, context) => uploads.assemble(context.device.deviceId, params.uploadId, context.afterTransaction),

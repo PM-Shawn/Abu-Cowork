@@ -43,7 +43,7 @@ async function keepMessages(present: PresentLine): Promise<boolean> {
     for (const row of rows.filter(({ localConversationId }) => localConversationId === localId)) {
       drafts.push({ messageId: row.record.messageId, opId: crypto.randomUUID(), task: await taskOfQueued(localId, queued(row)) });
     }
-    await invokeCloud('operations.leaveLine', { localConversationId: localId, line: present, drafts });
+    await invokeCloud('operations.leaveLine', { localConversationId: localId, drafts });
     setQueueReadOnly(localId);
     for (const item of getQueuedInputs(localId)) {
       if (item.cloudOrigin && !isOnLine(present, item.cloudOrigin) && drafts.some(({ messageId }) => messageId === item.id)) {

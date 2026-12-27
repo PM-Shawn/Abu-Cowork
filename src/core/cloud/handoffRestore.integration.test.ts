@@ -23,7 +23,7 @@ import { TransferRegistry } from '../../../server/src/link/transfers';
 import { getLanguageSetting, setLanguage } from '@/i18n';
 import { appendMessage, flushWrites, loadMessages } from '@/core/session/conversationStorage';
 import { registerHandoffMethods } from '../../../server/src/daemon/handoff';
-import { addInput, digestOfInput } from '../../../server/src/daemon/inputs';
+import { addInput, digestOfInput, findInput } from '../../../server/src/daemon/inputs';
 import { registerMirrorMethods } from '../../../server/src/daemon/mirrors';
 import { packageVersion } from '../../../server/src/daemon/moves';
 import { needsEnvironmentCleanup } from '../../../server/src/daemon/queue';
@@ -33,6 +33,7 @@ import { RunService, registerRunMethods, startedRunService } from '../../../serv
 import { LocalConnectorDriver, LocalEnvDriver } from '../../../server/src/daemon/testing/localEnvDriver';
 import { digestOfPackage, versionOf, type MovedPackage } from '../../../server/src/daemon/testing/conversationMoves';
 import { openFileSession, type FileSession } from '../../../server/src/daemon/testing/fileServer';
+import { sendParams, stopParams } from '../../../server/src/daemon/testing/requests';
 import { createPayload } from '../../../server/src/backup/create';
 import { unpackPayload } from '../../../server/src/backup/verify';
 import { prepareRestoreDatabase } from '../../../server/src/backup/restore';
@@ -479,6 +480,14 @@ async function continueAndCheckMirror(store: Store) {
   expect.soft(readFileSync(join(store.dataDir, 'conversations', id, 'messages.jsonl'), 'utf8')).not.toContain('Private P');
 }
 
+/** The person stops the conversation and takes the messages that wait there back to this computer. */
+async function stopAndTakeMessages({ desk, service }: Pick<Awaited<ReturnType<typeof connect>>, 'desk' | 'service'>, owner: Parameters<typeof savePausedInputs>[1]) {
+  await desk.client.call('tasks.stop', stopParams(service, id));
+  const waiting = service.queuedInputs(id).map(({ id: messageId, text, timestamp }) => ({ id: messageId, text, timestamp }));
+  for (const { id: messageId } of waiting) service.withdrawInput(id, findInput(service.store, id, messageId)!);
+  await savePausedInputs(id, owner, waiting, newRequestId());
+}
+
 it('keeps a stopped and cancelled transfer out of a restored mirror through restart and resume', async () => {
   const { store, dispose, clock } = testStore();
   const driver = new OpeningDriver(join(store.dataDir, 'env'));
@@ -513,9 +522,7 @@ it('keeps a stopped and cancelled transfer out of a restored mirror through rest
     database.restart();
     const transferred = () => database.dispatch('inputs.list', { localConversationId: id, messageIds: ['P'] });
     expect.soft(transferred()).toMatchObject([{ ...owner, accepted: true, record: { messageId: 'P', body: { content: 'Private P' } } }]);
-    const stop = newRequestId();
-    const receipt = await live.desk.client.call('tasks.stop', { conversationId: id, clientRequestId: stop });
-    await savePausedInputs(id, { serverId, deviceId, dataEpoch, conversationId: id }, receipt.queuedInputs!, stop);
+    await stopAndTakeMessages(live, { serverId, deviceId, dataEpoch, conversationId: id });
     const paused = getQueuedInputs(id).find(item => item.id === 'P')!;
     expect(paused.text).toBe('Private P');
     await dropQueuedInput(id, paused);
@@ -561,9 +568,7 @@ it.each(['restore', 'server', 'device'])('isolates a stopped input on a writable
       addInput(store, id, { messageId: 'P', source: 'user', hidden: false, content: 'Private P', timestamp: 5 });
       live.service.inputsChanged(id);
     });
-    const stop = newRequestId();
-    const receipt = await live.desk.client.call('tasks.stop', { conversationId: id, clientRequestId: stop });
-    await savePausedInputs(id, { serverId, deviceId, dataEpoch, conversationId: id }, receipt.queuedInputs!, stop);
+    await stopAndTakeMessages(live, { serverId, deviceId, dataEpoch, conversationId: id });
     live.service.setUpdatePause(false);
     // The conversation moves back and is written here.
     const move = newRequestId();
@@ -1032,7 +1037,7 @@ it.each([
     const bindings = { triggerId: 'trigger-1', scheduledTaskId: 'schedule-1', imChannelId: 'im-1', imPlatform: 'feishu' };
     host.entry = { ...host.entry, ...bindings };
     // 3. Someone sends a message in the cloud, setting the place under the current data number.
-    expect(await office.client.call('tasks.send', { conversationId: id, message: 'Continue in the cloud', clientRequestId: newRequestId() })).toEqual({ ok: true });
+    expect(await office.client.call('tasks.send', sendParams(id, 'Continue in the cloud'))).toMatchObject({ ok: true });
     // 4. This computer connects: its copy is saved as a new local conversation before the original becomes read-only.
     // The in-process server switched the shared i18n singleton to its synced settings language when the run started.
     setLanguage(locale);
@@ -1081,7 +1086,7 @@ it('does not save a local copy when the server already holds every message of th
     writeFileSync(join(serverDir, 'messages.jsonl'), [backupLine, cloudLine].map(line => JSON.stringify(line) + '\n').join(''));
     removeDevices(store, [holder.deviceId]);
     files.set(createConversationPaths('/Users/testuser/.abu').messagesPath(id), JSON.stringify(backupLine) + '\n');
-    expect(await office.client.call('tasks.send', { conversationId: id, message: 'Continue in the cloud', clientRequestId: newRequestId() })).toEqual({ ok: true });
+    expect(await office.client.call('tasks.send', sendParams(id, 'Continue in the cloud'))).toMatchObject({ ok: true });
     host.call.mockClear();
     await resumePendingHandoffs();
     expect(host.call).toHaveBeenCalledWith('conversations.read', expect.objectContaining({ id }));
@@ -1114,7 +1119,7 @@ it('keeps the original conversation writable when saving the local copy fails, a
       { id: 'local-after-backup', role: 'user', content: 'Written on this computer after the backup', timestamp: 3 },
     ];
     files.set(createConversationPaths('/Users/testuser/.abu').messagesPath(id), localLines.map(line => JSON.stringify(line) + '\n').join(''));
-    expect(await office.client.call('tasks.send', { conversationId: id, message: 'Continue in the cloud', clientRequestId: newRequestId() })).toEqual({ ok: true });
+    expect(await office.client.call('tasks.send', sendParams(id, 'Continue in the cloud'))).toMatchObject({ ok: true });
     const originalSet = files.set.bind(files);
     let failed = false;
     files.set = ((key: string, value: string) => {

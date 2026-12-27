@@ -6,7 +6,10 @@
  * process loads this file directly.
  */
 import { z } from 'zod';
-import { conversationNow, handoffPayload, inputIdentity, inputRecord, methods, rootOf, teamDefinition, type InputRecord } from '../../../protocol/src/index.ts';
+import {
+  conversationNow, handoffPayload, inputIdentity, inputRecord, methods, moveStage, RpcErrorCode, rootOf, teamDefinition,
+  type ConversationNow, type InputRecord, type MoveStage,
+} from '../../../protocol/src/index.ts';
 
 const id = z.string().min(1);
 const uint = z.int().nonnegative();
@@ -37,7 +40,7 @@ const UPLOAD: Change[] = [
 interface KindRules {
   /** The methods of its original request. */
   methods: readonly (keyof typeof methods)[];
-  /** Parameters the protocol leaves optional and a record needs. */
+  /** Parameters without which no record is opened. */
   required: readonly string[];
   changes: readonly Change[];
 }
@@ -113,6 +116,7 @@ const problem = z.enum(['noSpace', 'tooManyUploads', 'sourceChanged', 'nameConfl
  * refusal. `left`: this computer left the data of the server before any answer came.
  */
 const outcome = z.strictObject({ accepted: z.boolean(), answer: z.json(), now: conversationNow.optional(), left: z.literal(true).optional() });
+type Outcome = z.infer<typeof outcome>;
 /** What the computer does once a revoke has its answer. */
 const then = z.enum(['runHere', 'replace', 'return', 'dropLocal', 'none']);
 
@@ -240,7 +244,7 @@ export const operation = z.strictObject({
 });
 export type Operation = z.infer<typeof operation>;
 
-const newOperation = z.strictObject({
+export const newOperation = z.strictObject({
   opId: z.uuidv4(), kind: operationKind, line, method: id, params: jsonObject,
   /** The record has files to send first: into an upload begun with `key`, or into its cloud folder. */
   upload: z.strictObject({ key: z.uuidv4().optional() }).optional(),
@@ -251,13 +255,15 @@ export type NewOperation = z.infer<typeof newOperation>;
 
 const step = z.strictObject({ opId: z.uuidv4(), version: z.int().positive() });
 export const operationChange = z.discriminatedUnion('event', [
-  z.strictObject({ event: z.enum(['uploadDone', 'retryUpload', 'refuse', 'moveAccepted', 'folderMissing', 'packageChanged', 'filesInstalled', 'fileSaved', 'lineLeft']) }),
+  z.strictObject({
+    event: z.enum(['uploadDone', 'retryUpload', 'conclude', 'refuse', 'moveAccepted', 'folderMissing', 'packageChanged', 'filesInstalled', 'lineLeft']),
+  }),
   z.strictObject({ event: z.literal('uploadBlocked'), problem }),
   z.strictObject({ event: z.literal('folderChosen'), folder: id }),
   z.strictObject({ event: z.literal('filesRestored'), files: restoredFiles }),
-  z.strictObject({ event: z.literal('conclude'), outcome }),
 ]);
-export type OperationChange = z.infer<typeof operationChange>;
+/** What a window may tell of a record, and `fileSaved`, which the main process finds out itself. */
+export type OperationChange = z.infer<typeof operationChange> | { event: 'fileSaved' };
 
 /** The server data this computer has now: without `dataEpoch` while the connection has not told it, null without a server. */
 export const presentLine = line.partial({ dataEpoch: true }).nullable();
@@ -322,10 +328,10 @@ export const operationRequests = {
    */
   'operations.keepAside': z.strictObject({ localConversationId: id, drafts: z.array(messageDraft) }),
   /**
-   * This computer has the server data `line` now, or none. The messages of the conversation that
-   * belong to other data wait for the person: the accepted ones, and those of `drafts`, each as shown here.
+   * The messages of the conversation that belong to other server data than this computer has now
+   * wait for the person: the accepted ones, and those of `drafts`, each as shown here.
    */
-  'operations.leaveLine': z.strictObject({ localConversationId: id, line: presentLine, drafts: z.array(messageDraft) }),
+  'operations.leaveLine': z.strictObject({ localConversationId: id, drafts: z.array(messageDraft) }),
   /** The conversation was deleted on this computer, with every message kept here for it. */
   'operations.forget': z.strictObject({ localConversationId: id }),
   /** `startedIn`: the message starts in this conversation of this computer. Answers whether the offer was still there. */
@@ -449,18 +455,6 @@ export function offerOf(op: Operation): LocalOffer {
     opId: op.opId, messageId: messageOf(op)!, task,
     ...(op.kind !== 'createTask' && { origin: { line: op.line, conversationId: op.subject } }),
   };
-}
-
-/** Whether a request can start, stop or withdraw work in a way only a record may ask for. */
-export function onlyByRecord(method: string, params: Record<string, unknown>): boolean {
-  switch (method) {
-    case 'tasks.create': return params.conversationId !== undefined;
-    case 'tasks.send':
-    case 'goals.set': return params.record !== undefined;
-    case 'tasks.stop': return params.seen !== undefined;
-    case 'goals.pause': return params.expectNow !== undefined;
-    default: return GOVERNED_METHODS.has(method);
-  }
 }
 
 /** A record at its start. */
@@ -635,8 +629,103 @@ export function writtenOperation(op: Operation, event: OperationEvent, now: numb
   return movedOn(op, event, event === 'ask' ? { askedAt: op.askedAt ?? now } : {});
 }
 
-/** The record after an answer or a step of this computer. */
-export function changedOperation(op: Operation, change: OperationChange): Operation {
+/** An answer to a request of a record, as the main process read it from the connection. */
+export type OwnAnswer = { method: string; result: unknown } | { method: string; refusal: { code: number; message: string } };
+/** What the server recorded of the original request of a record, and the conversation then (`commands.result`). */
+export type RecordedAnswer = Extract<z.output<(typeof methods)['commands.result']['result']>, { now: unknown }>;
+/** What the server said to a record: its last answer, and what it recorded. */
+export interface Answers { own?: OwnAnswer; recorded?: RecordedAnswer }
+
+/** The refusals that say nothing lasting about a request, whatever it asks. */
+const PASSING: readonly number[] = [RpcErrorCode.conversationBusy, RpcErrorCode.maintenance, RpcErrorCode.dataEpochChanged];
+/** The refusals that say the server has not the files a request names. */
+const FILES_GONE: readonly number[] = [RpcErrorCode.uploadGone, RpcErrorCode.attachmentsGone];
+/** The refusals that end a record. A request that is not listed ends with any that lasts. */
+const FINAL_REFUSALS: Readonly<Record<string, readonly number[]>> = {
+  'tasks.create': [RpcErrorCode.createAbandoned],
+  'tasks.send': [RpcErrorCode.createAbandoned, RpcErrorCode.notFound],
+  'tasks.rerun': [RpcErrorCode.createAbandoned, RpcErrorCode.notFound, RpcErrorCode.requestConflict, RpcErrorCode.attachmentsGone],
+  'inputs.revoke': [], 'handoff.toCloud.revoke': [], 'handoff.toDevice.revoke': [], 'handoff.toDevice.complete': [],
+  'uploads.release': [RpcErrorCode.alreadyHandled, RpcErrorCode.notFound],
+  'rerun.restored': [RpcErrorCode.notFound],
+  'backup.saved': [RpcErrorCode.notFound],
+};
+/** The answers that tell nothing of a conversation. */
+const WITHOUT_STATE: readonly string[] = ['uploads.release', 'rerun.restored', 'backup.saved', 'goals.resume'];
+
+function endsWith(op: Operation, method: string, code: number): boolean {
+  if (PASSING.includes(code)) return false;
+  // The files go to the server again.
+  if (op.upload && FILES_GONE.includes(code)) return false;
+  return FINAL_REFUSALS[method]?.includes(code) ?? code !== RpcErrorCode.requestConflict;
+}
+
+/** The end of a move to this computer, or undefined while the server still holds the conversation for it. */
+const endOfMove = (answer: MoveStage, now?: ConversationNow): Outcome | undefined =>
+  answer.move === 'preparing' || answer.move === 'ready' ? undefined : { accepted: answer.move !== 'refused', answer, ...(now && { now }) };
+
+/** What an answer to a request of the record means; undefined when the record goes on. */
+function fromOwn(op: Operation, own: OwnAnswer, recorded: RecordedAnswer | undefined): Outcome | undefined {
+  const { method } = own;
+  if ('refusal' in own) {
+    const { code, message } = own.refusal;
+    if (!endsWith(op, method, code)) return undefined;
+    if (op.kind === 'toDevice') return endOfMove({ move: 'refused', moveCode: code });
+    if (op.kind !== 'toCloud') return { accepted: false, answer: { code, message } };
+    // Whether the conversation goes on here depends on where it is now.
+    return recorded && { accepted: false, answer: { code, message }, now: recorded.now };
+  }
+  const result = methods[method as keyof typeof methods].result.parse(own.result) as Record<string, unknown> & { now?: ConversationNow };
+  const { now } = result;
+  if (method === 'handoff.toDevice.request') return undefined;
+  if (now === undefined && !WITHOUT_STATE.includes(method)) throw new Error(`The server answered ${method} without the state of the conversation`);
+  if (method === 'handoff.toDevice.complete') {
+    if ('ok' in result) return endOfMove({ move: 'completed' }, now);
+    const { state, replayed: _replayed, now: _now, ...details } = result;
+    return endOfMove(moveStage.parse({ move: state, ...details }), now);
+  }
+  if (method === 'uploads.release' ? result.state === 'busy' : method === 'inputs.revoke' && result.outcome === 'refused') return undefined;
+  const accepted: Partial<Record<string, boolean>> = {
+    'tasks.rerun': result.outcome === 'accepted', 'conversations.delete': result.result !== 'refused',
+    'handoff.toCloud': 'ok' in result, 'handoff.reclaim': result.place === 'taken',
+  };
+  return { accepted: accepted[method] ?? result.ok !== false, answer: result as Outcome['answer'], ...(now && { now }) };
+}
+
+/** What the server recorded of a request whose answer never arrived; undefined when that ends no record. */
+function fromRecorded(op: Operation, recorded: RecordedAnswer): Outcome | undefined {
+  const { now } = recorded;
+  if (op.kind === 'toDevice') {
+    // Until the server has taken the request it knows nothing of the move.
+    if (op.state === 'requested') return undefined;
+    // The server keeps a request for as long as a move can take.
+    if (!recorded.known) return endOfMove({ move: 'superseded', endedBy: 'expired' }, now);
+    return endOfMove(recorded.outcome === 'refused' ? { move: 'refused', moveCode: recorded.refusalCode } : moveStage.parse(recorded.result), now);
+  }
+  if (op.kind !== 'reclaim') return undefined;
+  if (recorded.known) {
+    if (recorded.outcome === 'refused') return { accepted: false, answer: { code: recorded.refusalCode }, now };
+    return { accepted: (recorded.result as { place: string }).place === 'taken', answer: recorded.result, now };
+  }
+  // A request still on its way is refused once the conversation is another one than the person saw.
+  const { seq, contentRevision } = op.params.version as { seq: number; contentRevision: number };
+  const passed = now.deleted || !['cloud', 'stale', 'callerStale'].includes(now.writer) || now.seq !== seq || now.contentRevision !== contentRevision;
+  return passed ? { accepted: false, answer: {}, now } : undefined;
+}
+
+/** The record with the last word of the server, which follows from `answers` alone. */
+export function concludedOperation(op: Operation, { own, recorded }: Answers): Operation {
+  const end = (own && fromOwn(op, own, recorded)) ?? (recorded && fromRecorded(op, recorded));
+  if (!end) throw new Error(`The server has given no answer that ends a record of ${op.kind}`);
+  const { now } = end;
+  if (now && (now.dataEpoch !== op.line.dataEpoch || now.pairing.deviceId !== op.line.deviceId)) {
+    throw new Error('The answer belongs to another data line');
+  }
+  return movedOn(op, 'conclude', { outcome: end });
+}
+
+/** The record after a step of this computer. `answers` and `present` are what the main process has read of the server. */
+export function changedOperation(op: Operation, change: OperationChange, answers: Answers, present: PresentLine): Operation {
   switch (change.event) {
     case 'uploadDone':
       if (op.kind !== 'followUp' && op.upload?.key !== undefined && op.upload.id === undefined) throw new Error('The server has not named the upload');
@@ -646,14 +735,13 @@ export function changedOperation(op: Operation, change: OperationChange): Operat
     case 'folderChosen': return movedOn(op, change.event, { moveBack: { ...op.moveBack!, folder: change.folder } });
     case 'filesInstalled': return movedOn(op, change.event, { installed: true });
     case 'filesRestored': return movedOn(op, change.event, { params: { ...op.params, files: change.files } });
-    case 'lineLeft': return movedOn(op, change.event, { outcome: { accepted: false, answer: {}, left: true } });
-    case 'conclude': {
-      const { now } = change.outcome;
-      if (now && (now.dataEpoch !== op.line.dataEpoch || now.pairing.deviceId !== op.line.deviceId)) {
-        throw new Error('The answer belongs to another data line');
-      }
-      return movedOn(op, change.event, { outcome: change.outcome });
-    }
+    case 'conclude': return concludedOperation(op, answers);
+    case 'moveAccepted':
+      if (!answers.own || 'refusal' in answers.own) throw new Error('The server has not taken the move');
+      return movedOn(op, change.event);
+    case 'lineLeft':
+      if (isOnLine(present, op.line)) throw new Error('This computer still has the server data of the record');
+      return movedOn(op, change.event, { outcome: { accepted: false, answer: {}, left: true } });
     default: return movedOn(op, change.event);
   }
 }
@@ -664,9 +752,13 @@ export function begunUpload(op: Operation, uploadId: string): Operation {
   return { ...op, upload: { ...op.upload, id: uploadId }, version: op.version + 1 };
 }
 
-/** The record with its files to send again, under another `uploads.begin` request where it uses one. */
-export function renewedUpload(op: Operation, key: string): Operation {
+/**
+ * The record with its files to send again, under another `uploads.begin` request where it uses one.
+ * Once its own request has left, only the word of the server that the files are gone leads there.
+ */
+export function renewedUpload(op: Operation, key: string, { own }: Answers): Operation {
   if (!op.upload) throw new Error('The record has no files');
+  if (op.state === 'asked' && !(own && 'refusal' in own && FILES_GONE.includes(own.refusal.code))) throw new Error('The server still has the files');
   return movedOn(op, 'newUpload', { upload: { ...(op.upload.key !== undefined && { key }), done: false }, problem: undefined });
 }
 

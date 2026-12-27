@@ -167,6 +167,8 @@ test('U2 compares the reply, queue, stop, resume, failure and reconnect with thi
       await stop.click();
       const resume = page.getByRole('button', { name: '继续队列', exact: true });
       await expect(resume).toBeEnabled({ timeout });
+      // The mark comes with the saved messages, which the cloud's copy here reads after the state of the run.
+      await expect(transcript.getByText(/^你在 \d+s 后停止了$/)).toBeVisible({ timeout });
       const stopped = await conversationText(page);
       await resume.click();
       await expect(transcript.getByText('收到说明')).toBeVisible({ timeout });

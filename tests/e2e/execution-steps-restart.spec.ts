@@ -137,10 +137,12 @@ function persistedMemberSteps(rootDir: string): Array<[string | undefined, numbe
   return (batchStep?.childSteps ?? []).map((child) => [child.toolName, child.batchTask?.index]);
 }
 
-/** The finished turn's work process is collapsed; expand it and return the member row. */
+/** The work process folds when the turn ends, after the final text shows; expand it and return the member row. */
 async function openMemberRow(page: Page) {
   const row = page.getByRole('button', { name: new RegExp(`^打开 ${MEMBER_TASK}.*已成功`) });
-  if (!(await row.isVisible())) await page.getByRole('button', { name: /^用时/ }).first().click();
+  const work = page.getByRole('button', { name: /^用时/ }).first();
+  await expect(work).toHaveAttribute('aria-expanded', 'false');
+  await work.click();
   await expect(row).toBeVisible();
   return row;
 }

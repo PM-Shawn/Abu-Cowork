@@ -4563,7 +4563,7 @@ function settleCurrentConn(start: World, d: DeviceId): World {
     if (w.server.up && w.devices[d].conn === 'home') {
       while (w.requests.length > 0) w = step(w, { t: 'serve', n: 0 }) ?? w;
       while (w.replies.length > 0) w = step(w, { t: 'reply', n: 0 }) ?? w;
-      for (const type of ['writeFile', 'writeCommit', 'takeSlot', 'grant', 'writeBegin', 'writeFile', 'writeCommit', 'runEnd'] as const) {
+      for (const type of ['restoreWrite', 'restoreCommit', 'writeFile', 'writeCommit', 'takeSlot', 'grant', 'writeBegin', 'writeFile', 'writeCommit', 'runEnd'] as const) {
         w = step(w, { t: 'event', event: { type } }) ?? w;
       }
     }

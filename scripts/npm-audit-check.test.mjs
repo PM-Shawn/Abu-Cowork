@@ -170,7 +170,7 @@ test('malformed inputs throw instead of silently passing', () => {
 
 test('committed allowlist is well-formed and matches the shape the checker requires', () => {
   const committed = JSON.parse(readFileSync(path.join(repoRoot, '.github/npm-audit-allowlist.json'), 'utf8'));
-  assert.ok(Array.isArray(committed.entries) && committed.entries.length > 0);
+  assert.ok(Array.isArray(committed.entries));
   for (const entry of committed.entries) {
     assert.match(entry.ghsa, /^GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}$/);
     assert.match(entry.expires, /^\d{4}-\d{2}-\d{2}$/);

@@ -262,10 +262,6 @@ async function createWindow(transitionWindow = null) {
     },
   });
   trackMediaFullscreen(win);
-  if (process.platform === 'win32') {
-    // Keep the main window protected until session exclusion is confirmed.
-    win.setContentProtection?.(true);
-  }
   attachEditContextMenu(win, Menu, {
     isZh: app.getLocale().toLowerCase().startsWith('zh'),
   });

@@ -999,6 +999,7 @@ fn handle(method: &str, params: &Value) -> Result<Value, HelperError> {
                         .and_then(|value| u32::try_from(value).ok()),
                     opt_str(params, "expected_window_id"),
                     opt_str(params, "excluded_main_window"),
+                    params.get("fresh_frame").and_then(Value::as_bool) == Some(true),
                 )?;
                 serde_json::to_value(result).map_err(|e| HelperError::internal(format!("serialize failed: {e}")))
             }
@@ -1051,6 +1052,7 @@ fn handle(method: &str, params: &Value) -> Result<Value, HelperError> {
                         .and_then(|value| u32::try_from(value).ok()),
                     opt_str(params, "expected_window_id"),
                     opt_str(params, "excluded_main_window"),
+                    params.get("fresh_frame").and_then(Value::as_bool) == Some(true),
                 )?;
                 serde_json::to_value(result).map_err(|e| HelperError::internal(format!("serialize failed: {e}")))
             }

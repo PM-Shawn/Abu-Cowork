@@ -195,6 +195,7 @@ const {
 } = require('./securityBoundary.cjs');
 const { wireRendererResourceCleanup } = require('./rendererLifecycle.cjs');
 const { createQuitGate } = require('./quitGate.cjs');
+const { createMainWindowCapture } = require('./mainWindowCapture.cjs');
 
 // Window-family state (Phase 2 slice D). `mainWindow` is set by main.cjs right
 // after createWindow() via setMainWindow(); `quitting` is the standard
@@ -209,7 +210,9 @@ let quitting = false;
 let quitGate = null;
 let sessionEnding = false;
 let computerUseGate = null;
-let sessionExclusionWindow = null;
+const mainWindowCapture = createMainWindowCapture({
+  readExclusionCapability: readCaptureSessionExclusionCapability,
+});
 let computerUseGrantStore = null;
 let unsubscribeNativeHelperEvents = null;
 let migrationStartupBlock = null;
@@ -268,21 +271,6 @@ function showMigrationRetryDialog(app) {
 /** @param {import('electron').BrowserWindow} win */
 function setMainWindow(win) {
   mainWindow = win;
-  sessionExclusionWindow = null;
-}
-
-async function prepareMainWindowCapture(win) {
-  let supported;
-  try {
-    supported = await readCaptureSessionExclusionCapability();
-  } catch (error) {
-    console.warn('[screen-capture] Capability check failed; keeping window content protection', error);
-    return;
-  }
-  if (supported && getMainWindow() === win) {
-    win.setContentProtection(false);
-    sessionExclusionWindow = win;
-  }
 }
 
 /**
@@ -1026,16 +1014,17 @@ function registerTauriHost(app, options = {}) {
             delete helperArgs[key];
           }
         }
-        const win = getMainWindow();
-        if (process.platform === 'win32' && win && sessionExclusionWindow === win) {
-          helperArgs.excludedMainWindow = `0x${win.getNativeWindowHandle().readBigUInt64LE().toString(16)}`;
+      }
+      const dispatch = async (captureArgs) => {
+        const result = nativeHelperDispatch(cmd, { ...helperArgs, ...captureArgs });
+        if (result === NATIVE_HELPER_MISS) {
+          throw new Error(`native helper does not own Computer Use command ${cmd}`);
         }
-      }
-      const result = nativeHelperDispatch(cmd, helperArgs);
-      if (result === NATIVE_HELPER_MISS) {
-        throw new Error(`native helper does not own Computer Use command ${cmd}`);
-      }
-      const value = await result;
+        return result;
+      };
+      const value = cmd.startsWith('capture_screen')
+        ? await mainWindowCapture.run(getMainWindow(), dispatch)
+        : await dispatch({});
       if (process.platform === 'win32') {
         if (cmd.startsWith('capture_screen')) updateComputerUseOverlayBounds(value);
         // Virtual cursor, click ripples and display-follow for the on-screen
@@ -2022,7 +2011,7 @@ function getStubbedCommands() {
 }
 
 module.exports = {
-  prepareMainWindowCapture,
+  prepareMainWindowCapture: mainWindowCapture.prepare,
   registerTauriHost,
   shouldAutoDeclineCuApprovals,
   osInternals,

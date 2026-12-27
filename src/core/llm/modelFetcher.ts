@@ -1,7 +1,7 @@
 import type { ModelInfo } from '@/types/provider';
 import type { ApiFormat } from '@/types';
 import { getTauriFetch } from './tauriFetch';
-import { normalizeBaseUrl, resolveOpenAIBaseUrl } from './urlUtils';
+import { appNameHeaders, isTrustedRouterUrl, normalizeBaseUrl, resolveOpenAIBaseUrl } from './urlUtils';
 import { deriveUiCaps } from './modelCapabilities';
 import { positiveInteger } from './contextWindow';
 import { safeFailureText } from './healthCheck';
@@ -127,6 +127,28 @@ const anthropicFetcher: ModelFetcher = {
 };
 
 /**
+ * TrustedRouter. Unlike OpenRouter, its default list also holds the image,
+ * video, speech and embedding models, so ask for text output. The rows report
+ * the model's window as `context_length`.
+ */
+const trustedRouterFetcher: ModelFetcher = {
+  name: 'trustedrouter',
+  match: (ctx) => isTrustedRouterUrl(resolveOpenAIBaseUrl(ctx.baseUrl)),
+  fetch: async (ctx, fetchFn) => {
+    const resolvedBase = resolveOpenAIBaseUrl(ctx.baseUrl);
+    const headers = appNameHeaders(resolvedBase);
+    if (ctx.apiKey) headers['Authorization'] = `Bearer ${ctx.apiKey}`;
+
+    const resp = await fetchFn(`${resolvedBase}/models?output_modalities=text`, { method: 'GET', headers });
+    if (!resp.ok) return failureForStatus(resp.status);
+
+    const data = await resp.json() as { data?: { id: string; context_length?: unknown }[] };
+    const models = toModelInfos((data.data ?? []).map((m) => ({ id: m.id, contextWindow: positiveInteger(m.context_length) })));
+    return { success: true, models };
+  },
+};
+
+/**
  * The always-match fallback: a plain OpenAI-compatible `GET {base}/models`.
  * Must stay LAST in `FETCHERS` — anything after it is unreachable.
  */
@@ -152,6 +174,7 @@ const openAICompatibleFetcher: ModelFetcher = {
 
 const FETCHERS: ModelFetcher[] = [
   anthropicFetcher,
+  trustedRouterFetcher,
   openAICompatibleFetcher, // always-match fallback — must be last
 ];
 

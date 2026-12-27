@@ -20,6 +20,19 @@ export function resolveOpenAIBaseUrl(raw: string | undefined | null): string {
   return base;
 }
 
+/** Whether a resolved base URL, or an endpoint below it, is TrustedRouter's API. */
+export function isTrustedRouterUrl(url: string): boolean {
+  return url.startsWith('https://api.trustedrouter.com/v1');
+}
+
+/**
+ * Fixed app-name header for TrustedRouter. It carries no user data and is not
+ * sent to any other host.
+ */
+export function appNameHeaders(url: string): Record<string, string> {
+  return isTrustedRouterUrl(url) ? { 'X-Title': 'Abu' } : {};
+}
+
 /**
  * Idempotently ensure a URL ends in exactly one /chat/completions,
  * stripping any repeats and preserving ?query / #fragment suffixes.

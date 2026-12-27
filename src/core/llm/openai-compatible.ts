@@ -12,7 +12,7 @@ import {
   LOCAL_FIRST_RESPONSE_TIMEOUT_MS,
 } from './heartbeat';
 import { createLogger } from '../logging/logger';
-import { buildFullChatUrl } from './urlUtils';
+import { appNameHeaders, buildFullChatUrl } from './urlUtils';
 import { applyModelRequestProcessors } from './modelRequestProcessors';
 import { resolveModelProfile } from './modelProfile';
 import { imageAcceptanceLimits } from './imagePolicy';
@@ -487,7 +487,7 @@ export class OpenAICompatibleAdapter implements LLMAdapter {
 
     applyModelRequestProcessors(body, { profile, hasTools });
 
-    const requestHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+    const requestHeaders: Record<string, string> = { 'Content-Type': 'application/json', ...appNameHeaders(fullUrl) };
     if (options.apiKey) {
       requestHeaders['Authorization'] = `Bearer ${options.apiKey}`;
     }

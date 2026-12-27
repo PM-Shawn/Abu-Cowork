@@ -126,8 +126,8 @@ export const fileMethods = {
   'uploads.put': { params: mutation({ uploadId: id, chunkSha256: sha256 }), result: uploadTransfer },
   'uploads.commit': { params: mutation({ uploadId: id }), result: z.strictObject({ workspaceId: id }) },
   /**
-   * The computer has no more use for what it uploaded with the `uploads.begin` `beginRequestId`
-   * (servers advertising `inputs`). `released`: nothing of it is used, it is removed, and the
+   * The computer has no more use for what it uploaded with the `uploads.begin` `beginRequestId`.
+   * `released`: nothing of it is used, it is removed, and the
    * request begins no upload any more. `taken`: a task or a sent message uses it, and it stays.
    * `busy`: it is being committed, and nothing changed.
    */
@@ -166,7 +166,7 @@ export const fileMethods = {
     params: z.strictObject({ folderId: id, path: filePath.optional() }),
     result: z.strictObject({ items: z.array(folderFile) }),
   },
-  // `conversationId` and `messageId` (servers advertising `inputs`): the message the file is attached
+  // `conversationId` and `messageId`: the message the file is attached
   // to. The conversation of a task that is still to be created is named as well.
   'cloudFolders.files.put': {
     params: mutation({ folderId: id, ...folderFile.shape, conversationId: id.optional(), messageId: id.optional() })

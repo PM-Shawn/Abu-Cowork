@@ -20,7 +20,7 @@ import { openInFolder } from './results';
 import { startedRunService, type RunService } from './runs';
 import { rejectReservedConversationId } from './workspaces';
 
-// The requests of servers advertising `inputs` about the messages of a conversation. What a
+// The requests about the messages of a conversation. What a
 // request may do follows from the message as it is now, not from what the device showed.
 
 const about = (kind: CommandKind) => ({ conversationId }: { conversationId: string }): CommandTarget => ({ conversationId, kind });

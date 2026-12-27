@@ -18,7 +18,7 @@ import { openFileSession, type FileSession } from './testing/fileServer';
 import { LocalEnvDriver } from './testing/localEnvDriver';
 import { workspaceDirectory } from './workspaces';
 
-// The requests of servers advertising `inputs`, through a real session and the real run service.
+// The requests about the messages of a conversation, through a real session and the real run service.
 // Only the worker process is a stand-in: it runs until a test ends it.
 
 const NOW = 1_796_860_800_000;

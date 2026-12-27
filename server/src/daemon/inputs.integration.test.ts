@@ -20,7 +20,7 @@ import { endedRun, heldAnswer, runOf, runsOf, script, startRunFixture, until, ty
 import * as workerProcess from './workerProcess';
 import { createTasks, registerTaskMethods } from './workspaces';
 
-// The requests of servers advertising `inputs` with real worker processes, a local task
+// The requests about the messages of a conversation with real worker processes, a local task
 // environment and a loopback model. The clock is fake: a wait ends only when a test advances it.
 
 const scratch = path.join(process.cwd(), '.agent', 'input-run-tests');

@@ -248,8 +248,8 @@ export type RerunPlan = z.output<typeof rerunPlan>;
 
 export const taskMethods = {
   // `requestId`: the `clientRequestId` of a request about a conversation. Unknown when the server
-  // recorded no outcome for it: it never arrived, or can be sent again. `conversationId` (servers
-  // advertising `inputs`) names the conversation of the request, and the answer tells its state.
+  // recorded no outcome for it: it never arrived, or can be sent again. `conversationId` names
+  // the conversation of the request, and the answer tells its state.
   'commands.result': {
     params: z.strictObject({ requestId: clientRequestId, conversationId: id.optional() }),
     result: z.union([commandResult, commandAnswer]),
@@ -272,7 +272,7 @@ export const taskMethods = {
     params: z.strictObject({ id, toolUseId: id }),
     result: transfer.extend({ kind: z.literal('toolResult') }),
   },
-  // With `expectNow` (servers advertising `inputs`) a conversation the server does not have, or that
+  // With `expectNow` a conversation the server does not have, or that
   // is another device's, is an answer as well. An id the server never had (`notHeld`) can no longer be created.
   'conversations.delete': {
     params: mutation({ id, expectNow: z.literal(true).optional() }),

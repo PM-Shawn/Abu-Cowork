@@ -5,7 +5,7 @@ import {
 import { base64, clientRequestId, id, jsonObject, mutation, uint } from './common.ts';
 import { conversationGoal } from './tasks.ts';
 
-// Methods of servers advertising `inputs`. Every answer carries `now`, read when it is given.
+// Methods about the messages a conversation waits with. Every answer carries `now`, read when it is given.
 // `replayed`: the request was carried out before, and this is its outcome with the present state.
 
 /** The most bytes of one chunk of a snapshot or of a message's files. */
